@@ -9,5 +9,5 @@
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["*.ts", "deploy/*.ts"]
+  "include": ["*.ts", "deploy/*.ts", "relay/*.ts"]
 }
