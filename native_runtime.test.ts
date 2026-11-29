@@ -92,6 +92,10 @@ test("loads the strict layers, canonical paths, normalized repositories and the 
   assert.match(config.workflows.get(repo)!.configRevision, /^[a-f0-9]{64}$/);
   assert.equal(trustedPath(f.repoRoot, config.trustedRoots, "worktree"), realpathSync.native(f.repoRoot));
   assert.equal(config.global.discordPresentation.timezone, "Asia/Shanghai");
+  assert.equal(config.global.transaction.approvalTimeoutSeconds, 3600);
+  const { approvalTimeoutSeconds: _legacy, ...transaction } = f.global.transaction;
+  writeFileSync(f.globalPath, JSON.stringify({ ...f.global, transaction }));
+  assert.equal(readNativeConfig(f.path).global.transaction.approvalTimeoutSeconds, undefined);
   assert.equal(resolveSecret(f.instance.discord.secretRef, { C1_DISCORD: secret }), secret);
 });
 
@@ -247,6 +251,15 @@ function childFixture(f: ReturnType<typeof fixture>) {
   const publicKeys = Object.fromEntries(Object.values(profiles).map(({ appId, privateKeyPath }) => [appId,
     createPublicKey(readFileSync(privateKeyPath)).export({ format: "pem", type: "spki" }),
   ]));
+  const tools = join(f.directory, "bin");
+  mkdirSync(tools);
+  writeFileSync(join(tools, "hc"), `#!/bin/sh
+case "$1" in
+  ls) printf '%s\\n' '{"terminals":[]}' ;;
+  run) printf '%s\\n' 't999' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
   const preload = join(f.directory, "fake-adapters.mjs");
   writeFileSync(preload, `
     import assert from 'node:assert/strict';
@@ -334,15 +347,27 @@ function childFixture(f: ReturnType<typeof fixture>) {
     };
     Client.prototype.login = async function (token) {
       assert.equal(token, discordToken);
+      this.rest.get = async (route) => {
+        assert.equal(route, '/channels/fake-day-anchor');
+        throw Object.assign(new Error('thread absent'), { status: 404 });
+      };
       this.rest.post = async (route, { body }) => {
-        assert.equal(route, '/channels/' + channel + '/messages');
-        assert.equal(body.enforce_nonce, true);
         if (mode === 'notify') {
-          assert.equal(body.content, 'https://github.com/owner/project/issues/1\\nissues/opened · open');
+          if (route === '/channels/' + channel + '/messages/fake-day-anchor/threads') {
+            assert.match(body.name, /^\\d{4}-\\d{2}-\\d{2}$/);
+            return { id: 'fake-day-anchor' };
+          }
+          assert.equal(body.enforce_nonce, true);
           assert.match(body.nonce, /^[a-f0-9]{24}$/);
+          assert.ok(body.content.endsWith('\\n\\n-# ' + body.nonce));
+          if (route === '/channels/' + channel + '/messages') return { id: 'fake-day-anchor' };
+          assert.equal(route, '/channels/fake-day-anchor/messages');
+          assert.ok(body.content.startsWith('https://github.com/owner/project/issues/1\\nissues/opened · open'));
           setTimeout(() => console.log('fake event notification complete'), 100);
           return { id: 'fake-event-notification' };
         }
+        assert.equal(route, '/channels/' + channel + '/messages');
+        assert.equal(body.enforce_nonce, true);
         assert.equal(body.content, 'legacy pending summary');
         console.log('fake send ' + body.nonce);
         if (mode === 'crash') await new Promise(() => {});
@@ -358,7 +383,7 @@ function childFixture(f: ReturnType<typeof fixture>) {
     Client.prototype.destroy = async function () { console.log('fake Discord disconnected'); };
   `);
   const args = ["--import", preload, entry, "--instance", f.path];
-  const options = (mode: string) => ({ cwd: f.directory, env: { HOME: home, USERPROFILE: home, C1_MODE: mode, C1_DISCORD: discordToken, C1_MAGPIE: magpieKey, C1_RELAY: relayToken } });
+  const options = (mode: string) => ({ cwd: f.directory, env: { HOME: home, USERPROFILE: home, PATH: `${tools}:/usr/bin:/bin`, C1_MODE: mode, C1_DISCORD: discordToken, C1_MAGPIE: magpieKey, C1_RELAY: relayToken } });
   return { args, options };
 }
 
@@ -430,16 +455,20 @@ test("native process recovers the same legacy announcement after process death, 
   assert.match(third.stdout, /fake GitHub token request[\s\S]*discord-project-bot ready[\s\S]*fake poll complete/);
 });
 
-test("native process ACKs the relay page and retains a frozen REVIEW intent for the transaction launcher", async (context) => {
+test("native process ACKs the relay page and hands a frozen REVIEW intent to the durable transaction store", async (context) => {
   const f = fixture(context);
   const { args, options } = childFixture(f);
   const result = await runUntil(args, options("relay"), "fake PR read complete", "SIGTERM");
   assert.equal(result.code, 0, result.stderr);
   using db = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
   assert.deepEqual({ ...db.prepare("SELECT persisted, acknowledged FROM event_cursor").get() }, { persisted: 1, acknowledged: 1 });
-  const pending = db.prepare("SELECT status, payload FROM event_routes").get();
-  assert.equal(pending?.status, "pending");
-  const { envelope } = JSON.parse(pending.payload as string);
+  const route = db.prepare("SELECT status, requestId, payload FROM event_routes").get()!;
+  assert.equal(route.status, "complete");
+  const tx = db.prepare("SELECT transactionId, requestId, envelope FROM transactions").get()!;
+  assert.equal(tx.requestId, route.requestId);
+  const envelope = JSON.parse(tx.envelope as string);
+  assert.deepEqual(envelope, JSON.parse(route.payload as string).envelope);
+  assert.equal(db.prepare("SELECT transactionId FROM active_ledger").get()!.transactionId, tx.transactionId);
   assert.deepEqual(envelope.object, { kind: "pull_request", number: 1, headSha: "a".repeat(40) });
   assert.equal(envelope.action, "REVIEW");
   assert.equal(envelope.role, "review");
@@ -452,6 +481,7 @@ test("native process routes a verified unmatched issue to Discord with a stable 
   assert.equal(result.code, 0, result.stderr);
   using db = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
   assert.deepEqual({ ...db.prepare("SELECT action, status FROM event_routes").get() }, { action: "NOTIFY", status: "complete" });
+  assert.equal(db.prepare("SELECT channel_id FROM discord_message_mappings WHERE message_id = 'fake-event-notification'").get()?.channel_id, "fake-day-anchor");
 });
 
 test("native startup rejects an uncovered review installation and suppresses credential-bearing adapter failures", (context) => {

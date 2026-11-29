@@ -28,13 +28,13 @@
     "callbackListener": {"$ref": "#/$defs/listener"},
     "transaction": {
       "type": "object", "additionalProperties": false,
-      "required": ["maxConcurrentTransactions", "leaseSeconds", "heartbeatSeconds", "dispatchTimeoutSeconds", "approvalTimeoutSeconds"],
+      "required": ["maxConcurrentTransactions", "leaseSeconds", "heartbeatSeconds", "dispatchTimeoutSeconds"],
       "properties": {
         "maxConcurrentTransactions": {"type": "integer", "minimum": 1},
         "leaseSeconds": {"$ref": "#/$defs/seconds"},
         "heartbeatSeconds": {"$ref": "#/$defs/seconds"},
         "dispatchTimeoutSeconds": {"$ref": "#/$defs/seconds"},
-        "approvalTimeoutSeconds": {"$ref": "#/$defs/seconds"}
+        "approvalTimeoutSeconds": {"$ref": "#/$defs/seconds", "deprecated": true}
       }
     },
     "relayTransport": {"enum": ["sse", "long-poll"]}

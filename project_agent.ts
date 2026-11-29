@@ -349,6 +349,16 @@ const SessionConversation = defineDocFamily<{ id: ConversationId | null }, null>
   checkpointWhen: () => true,
 });
 
+type BucketSnapshot = { version: number; entries: import("./durable_store.ts").LedgerEntry[] };
+const BucketLedger = defineDocFamily<BucketSnapshot, null>({
+  kind: "discord.bucket-ledger",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ version: -1, entries: [] }),
+  checkpointWhen: () => true,
+});
+
 export async function openProjectAgent({ statePath, models, modelRefs, prompts, github }: AgentOptions) {
   const host = new AbortController();
   const scopes = new Map<ConversationId, GitHubAskScope>();
@@ -498,6 +508,19 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
   }
 
   return {
+    openBucket: (hour: string, ledger: BucketSnapshot) => root.commit(async (tx) => {
+      const key = `utc-hour:${hour}`;
+      const bucket = await tx.doc(SessionConversation, key, null);
+      const checkpoint = await tx.doc(BucketLedger, key, null);
+      if (checkpoint.version < ledger.version) {
+        checkpoint.version = ledger.version;
+        checkpoint.entries = ledger.entries;
+      }
+      if (bucket.id) return bucket.id;
+      const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
+      bucket.id = id;
+      return id;
+    }, BACKGROUND_CONTEXT),
     ask: (request: AskRequest) => {
       const { question, replyHistory, onCancellation } = request;
       const repository = request.mode === "repository";

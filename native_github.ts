@@ -154,5 +154,5 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     if (response.status === 401 && tokens.get(repo) === pending) tokens.delete(repo);
     return response;
   };
-  return fetchRepository;
+  return Object.assign(fetchRepository, { isReviewAuthor: (login: string) => login.toLowerCase() === `${review.slug.toLowerCase()}[bot]` });
 }

@@ -85,7 +85,7 @@
 
 ## 全局控制面 Schema
 
-Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日边界，须由运行时校验为 IANA 时区。启用 `hourlyThreads` 时，仅在有内容后创建或复用当小时 Thread。审批超时及事务锁心跳由后台持久任务负责。两个本机端口须不同，心跳间隔须小于租期。`maxConcurrentTransactions` 限制不同事务同时推进的数量，单事务始终串行。
+Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日边界，须由运行时校验为 IANA 时区。`hourlyThreads.enabled` 为预留配置，默认为 `false`。回调默认监听 `127.0.0.1:5433`。两个本机端口须不同，心跳间隔须小于租期。`maxConcurrentTransactions` 在默认配置中为 2，限制不同事务同时推进的数量，单事务始终串行。`dispatchTimeoutSeconds` 限制运行器调用等待。审批无固定到期时间，也无定时催办。旧配置可保留 `approvalTimeoutSeconds`，运行时忽略该字段。
 
 ```json
 {
@@ -118,13 +118,13 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
     "callbackListener": {"$ref": "#/$defs/listener"},
     "transaction": {
       "type": "object", "additionalProperties": false,
-      "required": ["maxConcurrentTransactions", "leaseSeconds", "heartbeatSeconds", "dispatchTimeoutSeconds", "approvalTimeoutSeconds"],
+      "required": ["maxConcurrentTransactions", "leaseSeconds", "heartbeatSeconds", "dispatchTimeoutSeconds"],
       "properties": {
         "maxConcurrentTransactions": {"type": "integer", "minimum": 1},
         "leaseSeconds": {"$ref": "#/$defs/seconds"},
         "heartbeatSeconds": {"$ref": "#/$defs/seconds"},
         "dispatchTimeoutSeconds": {"$ref": "#/$defs/seconds"},
-        "approvalTimeoutSeconds": {"$ref": "#/$defs/seconds"}
+        "approvalTimeoutSeconds": {"$ref": "#/$defs/seconds", "deprecated": true}
       }
     },
     "relayTransport": {"enum": ["sse", "long-poll"]}
@@ -139,6 +139,8 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
 矩阵派发冻结 `matchKind: "matrix"`、命中行 `issueType` 和列 `issueStage`。回退行选出 `CONSULT` 或 `EXEC` 时冻结 `matchKind: "fallback"`、`issueType: null`、有效配置列 `issueStage` 和原因 `fallbackReason`，使用动作的默认描述。生成信封时确认配置摘要、动作及描述与实际选中的矩阵或回退单元一致。回退 `EXEC` 同样适用写入门。 [信封约定](control-execution-protocol.md#dispatch-envelope-v1)
 
 回源失败进入待重试的收件记录。处理 GitHub 不发独立 webhook 的字段变更时，控制面通过配置指定的 `reconcileSeconds` 周期性回读已知开放 Issue，对已验证的状态变化产生本机事件，复用订阅优先和语义去重。首次建立基线与重启恢复使用持久 Issue 状态快照，重启时不重复派发既有状态。
+
+审批配置引用实例中的 `approverGroup`。Discord 按钮及提及命令使用 `discordUserIds` 并核对服务器 ID。GitHub 正式 PR review 使用 `githubUserIds`，并回读 review 主体、提交 SHA 和生命周期。合并、关闭或 Stage 变化按当前状态收敛原授权依据。两个入口收到答复时均核验实时对象和事务。 [双入口审批](control-execution-protocol.md#discord-与-github-审批)
 
 矩阵只选择路由。执行端须独立回源确认 Issue 为 `open`、执行阶段合法、冻结范围完整，并查验有权人的 Discord 或 GitHub 批准证据覆盖本次工作，才可进入 `EXEC` 写路径。单凭巡检发现 `ready` 不能开工。证据缺失、关单或开闭与字段更新冲突时，阻断写入并等待或升级。
 
