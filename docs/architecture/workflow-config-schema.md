@@ -1,0 +1,255 @@
+# 工作流配置 Schema v1
+
+控制面从私有实例、全局参数、单仓工作流三层读取配置。各层使用 JSON Schema Draft 2020-12，加载后再验证跨文件引用、字段约束和本机信任边界。下面的 Schema 与样例描述目标实现。 [控制与执行协议](control-execution-protocol.md)
+
+| 层 | 目标位置 | 职责 |
+| --- | --- | --- |
+| 私有实例 | 本机 `settings.local.json`，由启动参数指定 | 连接地址、秘密引用、Discord 频道与审批组、受信路径和身份注册 |
+| 全局参数 | `config/control-plane.json` | 所有仓共享的时间、并行度、Discord 呈现及本机监听策略 |
+| 单仓工作流 | `config/workflows/` 内每仓一个 JSON，实例显式加载 | 仓标识、入口 Skill、角色、审批组及声明式事件路由 |
+
+配置按层解析，运行时将引用解析为本机可用资源。每个 workflow 的仓标识在实例内唯一，大小写按 GitHub 回源规范化。包含未知字段、解析失败、重复仓、越界路径或找不到角色时拒绝启动。外部事件无法动态装入配置或变更信任范围。
+
+## 私有实例 Schema
+
+实例文件仅由运行时和凭据管理员使用，权限 `0600`，位于受限目录并由 Git 忽略。仓内示例和测试只用假数据。`secretRef` 在本机 Keychain 或环境解析；`ghProfile` 对应本机已登记的 GitHub App 身份，启动校验 App 与安装范围。身份映射须相互独立，日志仅记录别名和非敏感状态。
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "stateDir", "globalConfig", "workflowConfigs", "relay", "discord", "magpie", "web", "trustedRoots", "githubApps", "approverGroups"],
+  "$defs": {
+    "path": {"type": "string", "pattern": "^/[^\\u0000]+$"},
+    "text": {"type": "string", "minLength": 1},
+    "secretRef": {"type": "string", "pattern": "^(keychain|env):.+$"},
+    "id": {"type": "string", "pattern": "^[1-9][0-9]*$"}
+  },
+  "properties": {
+    "version": {"const": 1},
+    "stateDir": {"$ref": "#/$defs/path"},
+    "globalConfig": {"$ref": "#/$defs/path"},
+    "workflowConfigs": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/path"}},
+    "trustedRoots": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/path"}},
+    "githubApps": {
+      "type": "object",
+      "minProperties": 2,
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["ghProfile"],
+        "properties": {"ghProfile": {"$ref": "#/$defs/text"}}
+      }
+    },
+    "approverGroups": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["discordUserIds", "githubUserIds"],
+        "properties": {
+          "discordUserIds": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+          "githubUserIds": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}}
+        }
+      }
+    },
+    "relay": {
+      "type": "object", "additionalProperties": false, "required": ["baseUrl", "consumerId", "secretRef"],
+      "properties": {
+        "baseUrl": {"type": "string", "format": "uri", "pattern": "^https://"},
+        "consumerId": {"$ref": "#/$defs/text"},
+        "secretRef": {"$ref": "#/$defs/secretRef"}
+      }
+    },
+    "discord": {
+      "type": "object", "additionalProperties": false, "required": ["guildId", "channelIds", "secretRef"],
+      "properties": {
+        "guildId": {"$ref": "#/$defs/id"},
+        "channelIds": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/id"}},
+        "secretRef": {"$ref": "#/$defs/secretRef"}
+      }
+    },
+    "magpie": {
+      "type": "object", "additionalProperties": false, "required": ["baseUrl", "model", "secretRef"],
+      "properties": {
+        "baseUrl": {"type": "string", "format": "uri", "pattern": "^http://127[.]0[.]0[.]1(:[0-9]+)?/"},
+        "model": {"$ref": "#/$defs/text"},
+        "secretRef": {"$ref": "#/$defs/secretRef"}
+      }
+    },
+    "web": {
+      "type": "object", "additionalProperties": false, "required": ["secretRef"],
+      "properties": {"secretRef": {"$ref": "#/$defs/secretRef"}}
+    }
+  }
+}
+```
+
+## 全局控制面 Schema
+
+Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日边界，须由运行时校验为 IANA 时区。启用 `hourlyThreads` 时，仅在有内容后创建或复用当小时 Thread。审批超时及事务锁心跳由后台持久任务负责。两个本机端口须不同，心跳间隔须小于租期。`maxConcurrentTransactions` 限制不同事务同时推进的数量，单事务始终串行。
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "bucketSeconds", "discordPresentation", "webListener", "callbackListener", "transaction", "relayTransport"],
+  "$defs": {
+    "seconds": {"type": "integer", "minimum": 1},
+    "listener": {
+      "type": "object", "additionalProperties": false, "required": ["host", "port"],
+      "properties": {"host": {"const": "127.0.0.1"}, "port": {"type": "integer", "minimum": 1024, "maximum": 65535}}
+    }
+  },
+  "properties": {
+    "version": {"const": 1},
+    "bucketSeconds": {"const": 3600},
+    "discordPresentation": {
+      "type": "object", "additionalProperties": false, "required": ["mode", "timezone", "hourlyThreads"],
+      "properties": {
+        "mode": {"enum": ["daily", "channel"], "default": "daily"},
+        "timezone": {"type": "string", "minLength": 1},
+        "hourlyThreads": {
+          "type": "object", "additionalProperties": false, "required": ["enabled"],
+          "properties": {"enabled": {"type": "boolean", "default": false}}
+        }
+      }
+    },
+    "webListener": {"$ref": "#/$defs/listener"},
+    "callbackListener": {"$ref": "#/$defs/listener"},
+    "transaction": {
+      "type": "object", "additionalProperties": false,
+      "required": ["maxConcurrentTransactions", "leaseSeconds", "heartbeatSeconds", "dispatchTimeoutSeconds", "approvalTimeoutSeconds"],
+      "properties": {
+        "maxConcurrentTransactions": {"type": "integer", "minimum": 1},
+        "leaseSeconds": {"$ref": "#/$defs/seconds"},
+        "heartbeatSeconds": {"$ref": "#/$defs/seconds"},
+        "dispatchTimeoutSeconds": {"$ref": "#/$defs/seconds"},
+        "approvalTimeoutSeconds": {"$ref": "#/$defs/seconds"}
+      }
+    },
+    "relayTransport": {"enum": ["sse", "long-poll"]}
+  }
+}
+```
+
+## 单仓工作流 Schema
+
+`actions` 中代理动作的描述由入口 Skill 解释，事件正文只作上下文。派发时固化配置内容摘要、路由结果和最终描述。首仓入口按冻结坐标区分反馈修正、建议实施、工具治理和测试执行，重试沿用该坐标，同步回源复核授权。`issue.primaryLabelPattern` 用于发现主标签。主标签缺失、冲突或未知时使用 `fallback`，分别记录原因 `missing_type`、`conflicting_type`、`unknown_type`。主标签有效而 stage 未识别时也用 `fallback`，原因记 `unknown_stage`。stage 未识别时取 `fallback[emptyStageKey]`，字段成功回源且值为空时按 `emptyStageKey` 匹配。异常回执保留原因和值。
+
+矩阵派发冻结 `matchKind: "matrix"`、命中行 `issueType` 和列 `issueStage`。回退行选出 `CONSULT` 或 `EXEC` 时冻结 `matchKind: "fallback"`、`issueType: null`、有效配置列 `issueStage` 和原因 `fallbackReason`，使用动作的默认描述。生成信封时确认配置摘要、动作及描述与实际选中的矩阵或回退单元一致。回退 `EXEC` 同样适用写入门。 [信封约定](control-execution-protocol.md#dispatch-envelope-v1)
+
+回源失败进入待重试的收件记录。处理 GitHub 不发独立 webhook 的字段变更时，控制面通过配置指定的 `reconcileSeconds` 周期性回读已知开放 Issue，对已验证的状态变化产生本机事件，复用订阅优先和语义去重。首次建立基线与重启恢复使用持久 Issue 状态快照，重启时不重复派发既有状态。
+
+矩阵只选择路由。执行端须独立回源确认 Issue 为 `open`、执行阶段合法、冻结范围完整，并查验有权人的 Discord 或 GitHub 批准证据覆盖本次工作，才可进入 `EXEC` 写路径。单凭巡检发现 `ready` 不能开工。证据缺失、关单或开闭与字段更新冲突时，阻断写入并等待或升级。
+
+加载时检查正则可编译、所有矩阵行的列集合等于 `stageKeys`、`emptyStageKey` 在集合内、矩阵行匹配标签正则、所有选择的动作都有说明，以及 `overrides` 的每个标签和列均存在，且相同坐标只出现一次。`overrides` 只补充已经确定的动作描述。执行与审查角色必须映射到不同的 GitHub App 身份。`entrySkill`、`repoRoot` 及解析后的实际 worktree 路径必须处于受信根内，符号链接及 `..` 按真实文件路径检查。配置失效、仓读不到、字段缺口和权限不足产生可审计结果。
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "repository", "repoRoot", "entrySkill", "identityProfiles", "discordChannel", "approval", "actions", "issue", "pullRequest"],
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "issueAction": {"enum": ["CONSULT", "EXEC", "NOTIFY", "SILENT"]},
+    "row": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/issueAction"}}
+  },
+  "properties": {
+    "version": {"const": 1},
+    "repository": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
+    "repoRoot": {"type": "string", "pattern": "^/"},
+    "entrySkill": {"type": "string", "pattern": "^/.+/SKILL[.]md$"},
+    "identityProfiles": {
+      "type": "object", "additionalProperties": false, "required": ["execution", "review"],
+      "properties": {"execution": {"$ref": "#/$defs/text"}, "review": {"$ref": "#/$defs/text"}}
+    },
+    "discordChannel": {"$ref": "#/$defs/text"},
+    "approval": {
+      "type": "object", "additionalProperties": false, "required": ["approverGroup", "discord", "github"],
+      "properties": {"approverGroup": {"$ref": "#/$defs/text"}, "discord": {"const": true}, "github": {"const": true}}
+    },
+    "actions": {
+      "type": "object", "additionalProperties": false, "required": ["CONSULT", "EXEC", "REVIEW", "NOTIFY", "SILENT"],
+      "properties": {
+        "CONSULT": {"$ref": "#/$defs/text"}, "EXEC": {"$ref": "#/$defs/text"}, "REVIEW": {"$ref": "#/$defs/text"},
+        "NOTIFY": {"$ref": "#/$defs/text"}, "SILENT": {"$ref": "#/$defs/text"}
+      }
+    },
+    "issue": {
+      "type": "object", "additionalProperties": false,
+      "required": ["primaryLabelPattern", "stageSource", "stageKeys", "emptyStageKey", "matrix", "fallback", "overrides"],
+      "properties": {
+        "primaryLabelPattern": {"$ref": "#/$defs/text"},
+        "stageSource": {
+          "type": "object", "additionalProperties": false, "required": ["kind", "field", "reconcileSeconds"],
+          "properties": {
+            "kind": {"const": "github-organization-issue-field"}, "field": {"$ref": "#/$defs/text"},
+            "reconcileSeconds": {"type": "integer", "minimum": 60}
+          }
+        },
+        "stageKeys": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/text"}},
+        "emptyStageKey": {"$ref": "#/$defs/text"},
+        "matrix": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/row"}},
+        "fallback": {"$ref": "#/$defs/row"},
+        "overrides": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["label", "stage", "description"],
+            "properties": {"label": {"$ref": "#/$defs/text"}, "stage": {"$ref": "#/$defs/text"}, "description": {"$ref": "#/$defs/text"}}
+          }
+        }
+      }
+    },
+    "pullRequest": {
+      "type": "object", "additionalProperties": false, "required": ["subscriptionFirst", "unsubscribed", "includeDrafts", "authors"],
+      "properties": {
+        "subscriptionFirst": {"const": true}, "unsubscribed": {"const": "REVIEW"},
+        "includeDrafts": {"const": true}, "authors": {"const": "all"}
+      }
+    }
+  }
+}
+```
+
+## dwbonk-design 完整实例
+
+`(空)` 是成功回源后 stage 无值的配置键。下列完整单仓文件使用真实仓标识、入口路径和两个 App 角色别名。实例层将 `dwbonk-design` Discord 频道别名和 `dwbonk-maintainers` 审批组名绑定到本服频道和实际授权主体。工作仓根据描述执行自己的 playbook，例如验收态需求的只读 audit。
+
+```json
+{
+  "version": 1,
+  "repository": "hardpixel-games/dwbonk-design",
+  "repoRoot": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design",
+  "entrySkill": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design/.agents/skills/dwbonk-mode/SKILL.md",
+  "identityProfiles": {"execution": "local-agent", "review": "grok-bot"},
+  "discordChannel": "dwbonk-design",
+  "approval": {"approverGroup": "dwbonk-maintainers", "discord": true, "github": true},
+  "actions": {
+    "CONSULT": "按仓内剧本作只读分析，返回结论、证据和需人裁定的问题。",
+    "EXEC": "回源核对授权和范围，按仓内剧本实施、验证与发起 PR。",
+    "REVIEW": "对当前可审查 head 进行独立 Standards 与 Spec 双轴审查，回读发布的原生 review。",
+    "NOTIFY": "向配置频道报告事件及状态。",
+    "SILENT": "仅记录路由收据。"
+  },
+  "issue": {
+    "primaryLabelPattern": "^type:",
+    "stageSource": {"kind": "github-organization-issue-field", "field": "stage", "reconcileSeconds": 300},
+    "stageKeys": ["(空)", "draft", "ready", "in-progress", "in-review", "acceptance", "done", "dropped"],
+    "emptyStageKey": "(空)",
+    "matrix": {
+      "type:design-feedback": {"(空)": "CONSULT", "draft": "CONSULT", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
+      "type:design-proposal": {"(空)": "CONSULT", "draft": "CONSULT", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
+      "type:requirement": {"(空)": "NOTIFY", "draft": "NOTIFY", "ready": "NOTIFY", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "CONSULT", "done": "NOTIFY", "dropped": "NOTIFY"},
+      "type:tooling": {"(空)": "CONSULT", "draft": "CONSULT", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
+      "type:test": {"(空)": "NOTIFY", "draft": "NOTIFY", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
+      "type:work-package": {"(空)": "SILENT", "draft": "SILENT", "ready": "SILENT", "in-progress": "SILENT", "in-review": "SILENT", "acceptance": "SILENT", "done": "NOTIFY", "dropped": "NOTIFY"}
+    },
+    "fallback": {"(空)": "NOTIFY", "draft": "NOTIFY", "ready": "NOTIFY", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
+    "overrides": [
+      {"label": "type:requirement", "stage": "acceptance", "description": "使用 python3 tools/playtest_issues.py audit --issues <Issue 编号> 对当前 Issue 作只读初筛，返回缺失项和证据，保留真人实机签字门。"}
+    ]
+  },
+  "pullRequest": {"subscriptionFirst": true, "unsubscribed": "REVIEW", "includeDrafts": true, "authors": "all"}
+}
+```

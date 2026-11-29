@@ -1,0 +1,55 @@
+# Durable Agent 控制面路线图
+
+目标是在一台 macOS Aqua 主机上完成 `dwbonk-design` 的真实端到端事务闭环，再以同一协议和声明式配置接入其他工作仓。阿里云边缘负责接收 GitHub 事件，Discord 提供交互和审批，本机 Web 提供完整观察，受信工作仓负责实际执行、独立审查与收尾。 [系统架构](architecture/system-architecture.md)
+
+非目标包括复建旧 Grok Bot 外环、容器或 Tailscale 运行链路、托管仓库工作区、在云端执行业务决策，以及替人合并、发布或作体验验收。初始 Discord 呈现采用按天或主频道模式。
+
+GitHub Issues 是具体任务票的唯一真源。下列六项提供建票时的目标、依赖、路径和验收判据。建票后把真实 Issue 链接填入相应标题或段落，工作记录、分派和证据写入 Issue。 [GitHub Issues](https://github.com/nantas/discord-bot/issues) · [当前状态](../STATUS.md)
+
+## 工作项依赖
+
+```mermaid
+flowchart TD
+  A[原生运行] --> C[事件路由]
+  B[云端收件箱] --> C
+  C --> D[持久事务]
+  D --> E[本机控制台]
+  D --> F[首仓闭环]
+  E --> F
+```
+
+### 原生运行与配置
+
+- 目标是在 Aqua 登录会话内稳定启动 Bot，直连本机 `hc`、`gh`、Magpie 和授信 worktree。此项无前置工作票。
+- 涉及 `discord_bot.ts`、`bot_settings.ts`、`project_agent.ts` 和本机私有 `settings.local.json`，以及全局、单仓配置入口。 [配置约定](architecture/workflow-config-schema.md)
+- 验收要求独立测试实例可启动、退出和恢复，Schema 拒绝未知字段与不可信路径，私有配置和状态目录不入库，日志无凭据，并回归现有问答、播报和旧 SQLite 升级。
+
+### 云端 Webhook 收件箱
+
+- 目标是在阿里云域名及 ECS 上提供验签、持久轻量指针、出站拉取和 ACK。此项无前置工作票。
+- 涉及 `relay/` 和其独立状态、健康检查与部署说明。 [收件箱设计](architecture/system-architecture.md#阿里云-webhook-收件箱)
+- 验收覆盖原始请求体验签、重复 Delivery、持久写入前后故障、无授权拉取、续游标、重复 ACK 和暂时离线后补收。ECS 无模型、工作仓或执行凭据。
+
+### 事件总线与配置路由
+
+- 目标是消费全部收件箱事件，优先匹配工作仓显式订阅，再按单仓配置路由未命中新事件。依赖原生运行和收件箱。
+- 涉及本地收件处理、事件与订阅 SQLite、`project_channels.ts` 及单仓工作流配置。 [控制与执行协议](architecture/control-execution-protocol.md) · [配置约定](architecture/workflow-config-schema.md)
+- 验收覆盖 48 个 Issue 矩阵单元、异常行、未订阅新 PR 与已订阅 PR、重复和乱序事件，以及两个仓仅靠配置区别路由。无主标签且该仓配置 `fallback.draft=CONSULT` 时，生成合法的冻结回退信封。命中订阅时用模型调用计数验证零唤醒，目标暂不可达或接收回执丢失时按原请求 ID 恢复。首次收到旧关闭 Delivery 时若 PR 已重开再关，核验原元组并跳过旧轮次。PR 新建触发未订阅审查与执行会话补订阅竞争时，同仓、同 PR、同 SHA 的独立审查跨事务只发布一次。
+
+### 持久事务与双入口审批
+
+- 目标是实现信封、工作仓回调、每小时 Bucket、Active Ledger、Discord 呈现和审批收敛。依赖事件总线。
+- 涉及 `discord_bot.ts`、`project_agent.ts`、`discord_mention.ts`、`discord_publish.ts`，以及事务、回调与审批 SQLite。
+- 验收覆盖 rollover 时在途工作与晚到回调、完成项移出台账、重启只恢复未完事务、Discord 默认无每小时空线程、同一审批跨入口竞争只提交一次，决定已提交但推进前崩溃时只消费一次。覆盖临时离线、原会话续接、进程永久退出后同事务换代接管或可见等待、过期令牌换发和接收回执丢失。验收要求旧代令牌失效，未经对账的旧回报不能覆盖当前 Phase 或确认另一角色的投递，同一合法回调重送返回原收据。
+
+### 本机只读 Web 控制台
+
+- 目标是使操作者可观察确定性路由与模型工作全过程。依赖持久事务。
+- 涉及 `web/`、本机认证及运行状态只读接口。 [Web 设计](architecture/system-architecture.md#本机只读-web-控制台)
+- 验收要求仅绑定 `127.0.0.1`，所有读取均鉴权，可查看当前 Bucket、Active Ledger、订阅、命名 Phase、完整上下文和 transcript。SSE 断开后工作持续，认证会话到期后流停止并须重新鉴权，重连恢复到最新已提交状态。外部正文按纯文本渲染，页面无写入与中止接口。
+
+### `dwbonk-design` 接入与端到端验收
+
+- 目标是用仓内入口 Skill 和 playbooks 完成首个真实闭环。依赖持久事务和本机控制台。
+- 涉及本仓单仓配置及 `dwbonk-design` 的 `.agents/skills/dwbonk-mode/SKILL.md`、`playbooks/`、现有治理文档及回归。 [工作仓改造清单](architecture/control-execution-protocol.md#dwbonk-design-接入清单)
+- 验收在授权测试仓与服务器验证冷启动路由、验收态需求 audit、任意来源 PR 独立双轴审查、真实 review 自动返工和新 SHA 复审、双渠道审批，以及人合并后工作仓自动收尾退订。回归覆盖仅巡检发现 `ready` 且缺授权、关闭 Issue 与 stage 更新间中断均无写入，以及 `ready` 重试期间标签变化时保留原剧本并复核授权。运行记录可由 Discord 与 Web 追溯。另用第二份测试仓配置证明控制面无逐仓条件分支。
