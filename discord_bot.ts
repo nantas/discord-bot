@@ -205,8 +205,8 @@ async function main() {
   starting = false;
   try {
     await discord.login(token);
-  } catch {
-    throw new Error("Discord 登录失败");
+  } catch (error) {
+    throw native ? new Error("Discord 登录失败") : error;
   }
 }
 

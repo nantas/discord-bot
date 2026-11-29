@@ -117,6 +117,20 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     return { value: token.token, expiresAt };
   }
 
+  function mintAndCache(repo: string, installation: Installation) {
+    const pending = mint(repo, installation).catch(() => {
+      tokens.delete(repo);
+      throw new Error("无法取得 GitHub App 只读凭据");
+    });
+    tokens.set(repo, pending);
+    return pending;
+  }
+
+  // Fail startup before Discord can report readiness if the installation lacks read permissions.
+  for (const [repo, installation] of installations) {
+    await mintAndCache(repo, installation);
+  }
+
   const fetchRepository: typeof fetch = async (input, options) => {
     const request = input instanceof Request ? input : undefined;
     const url = new URL(input instanceof Request ? input.url : input);
@@ -130,13 +144,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
       if (tokens.get(repo) === pending) tokens.delete(repo);
       pending = tokens.get(repo);
     }
-    if (!pending) {
-      pending = mint(repo, installation).catch(() => {
-        tokens.delete(repo);
-        throw new Error("无法取得 GitHub App 只读凭据");
-      });
-      tokens.set(repo, pending);
-    }
+    pending ??= mintAndCache(repo, installation);
     const { value } = await pending;
     const requestSignal = options?.signal ?? request?.signal;
     requestSignal?.throwIfAborted();

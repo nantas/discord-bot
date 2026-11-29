@@ -91,6 +91,18 @@ function readJson(text: string, location: string): unknown {
   }
 }
 
+// The URI schemas describe HTTP(S) service addresses. Check the original RFC 3986
+// authority, path, query and fragment before WHATWG parsing can normalize them.
+function isServiceUri(value: string) {
+  const parts = /^[a-z][a-z\d+.-]*:\/\/([^/?#]+)([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/i.exec(value);
+  if (!parts || /[^\x21-\x7e]|%(?![a-f\d]{2})/i.test(value)) return false;
+  const [, authority, path, query = "", fragment = ""] = parts;
+  return /^(?:[a-z\d._~!$&'()*+,;=:%-]*@)?(?:\[[a-f\d:.]+\]|[a-z\d._~!$&'()*+,;=%-]+)(?::\d*)?$/i.test(authority)
+    && /^(?:\/[a-z\d._~!$&'()*+,;=:@/%-]*)?$/i.test(path)
+    && [query, fragment].every((part) => /^[a-z\d._~!$&'()*+,;=:@/?%-]*$/i.test(part))
+    && URL.canParse(value);
+}
+
 // These schemas use a fixed subset of Draft 2020-12. Only static schema fields and array indices
 // appear in diagnostics, because an unrecognized field name can itself contain a secret.
 function validate(value: unknown, schema: Schema, root: Schema, location: string): void {
@@ -130,7 +142,7 @@ function validate(value: unknown, schema: Schema, root: Schema, location: string
     case "string":
       if (typeof value !== "string" || [...value].length < (schema.minLength ?? 0)) return reject();
       if (schema.pattern && !new RegExp(schema.pattern, "u").test(value)) reject();
-      if (schema.format === "uri" && (!URL.canParse(value) || /[\s\p{Cc}]/u.test(value))) reject();
+      if (schema.format === "uri" && !isServiceUri(value)) reject();
       break;
     case "integer":
       if (typeof value !== "number" || !Number.isSafeInteger(value) || value < (schema.minimum ?? -Infinity)
@@ -214,7 +226,8 @@ function readLayerFile(path: string, location: string) {
 
 function validateEndpoint(value: string, location: string, local: boolean) {
   const endpoint = new URL(value);
-  if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash
+  const authority = value.slice(value.indexOf("://") + 3).split("/", 1)[0];
+  if (authority.includes("@") || /[?#]/.test(value)
     || (local ? endpoint.protocol !== "http:" || endpoint.hostname !== "127.0.0.1" : endpoint.protocol !== "https:")) {
     invalid(location, "必须是无凭据、参数和片段的服务地址");
   }

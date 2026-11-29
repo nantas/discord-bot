@@ -12,6 +12,15 @@ import { openNativeState, readNativeConfig, resolveSecret, trustedPath } from ".
 const guild = "123456789012345678";
 const channel = "123456789012345679";
 const secret = "FAKE-PRIVATE-VALUE-DO-NOT-LOG";
+const installationToken = "FAKE-GITHUB-INSTALLATION-TOKEN";
+const discordToken = "FAKE-DISCORD-TOKEN";
+const magpieKey = "FAKE-MAGPIE-KEY";
+
+function assertNoCredentials(stdout: string, stderr: string) {
+  for (const value of [installationToken, discordToken, magpieKey]) {
+    assert.ok(!stdout.includes(value) && !stderr.includes(value), "child output contains a synthetic credential");
+  }
+}
 const repo = "owner/project";
 const id = "b".repeat(64);
 const workflowSchema = new URL("./docs/architecture/workflow-config-schema.md", import.meta.url);
@@ -190,6 +199,25 @@ test("enforces private file permissions and only accepts env and Keychain secret
   assert.throws(() => readNativeConfig(f.path), (error: Error) => /relay.baseUrl/.test(error.message) && !error.message.includes(secret));
 });
 
+test("rejects invalid raw URI characters and empty query or fragment delimiters", (context) => {
+  const f = fixture(context);
+  for (const endpoint of [
+    "https://relay.example.test\\api/",
+    "https://relay.example.test?",
+    "https://relay.example.test#",
+    "https://relay.example.test/with space",
+    "https://relay.example.test/<bad>",
+    "https://relay.example.test/%z0",
+  ]) {
+    f.instance.relay.baseUrl = endpoint;
+    f.save();
+    assert.throws(() => readNativeConfig(f.path), /relay.baseUrl/);
+  }
+  f.instance.relay.baseUrl = "https://relay.example.test/api/%7Ev1";
+  f.save();
+  assert.equal(readNativeConfig(f.path).instance.relay.baseUrl, f.instance.relay.baseUrl);
+});
+
 test("isolates state locks and refuses linked SQLite files", (context) => {
   const f = fixture(context);
   const lock = openNativeState(f.stateDir);
@@ -224,7 +252,9 @@ function childFixture(f: ReturnType<typeof fixture>) {
     import { verify } from 'node:crypto';
     import { Client, Events } from ${JSON.stringify(import.meta.resolve("discord.js"))};
     const mode = process.env.C1_MODE;
-    const secret = ${JSON.stringify(secret)};
+    const installationToken = ${JSON.stringify(installationToken)};
+    const discordToken = ${JSON.stringify(discordToken)};
+    const magpieKey = ${JSON.stringify(magpieKey)};
     const keys = ${JSON.stringify(publicKeys)};
     const channel = ${JSON.stringify(channel)};
     const guild = ${JSON.stringify(guild)};
@@ -234,13 +264,13 @@ function childFixture(f: ReturnType<typeof fixture>) {
       assert.equal(options.redirect, 'error');
       if (url.origin === 'http://127.0.0.1:3425') {
         assert.equal(url.pathname, '/v1/models');
-        assert.equal(auth, 'Bearer ' + secret);
-        if (mode === 'magpie-error') throw new Error(secret);
+        assert.equal(auth, 'Bearer ' + magpieKey);
+        if (mode === 'magpie-error') throw new Error(magpieKey);
         return Response.json({ data: [{ id: 'group/fake' }] });
       }
       assert.equal(url.origin, 'https://api.github.com');
       if (url.pathname === '/repos/owner/project/events') {
-        assert.equal(auth, 'Bearer ' + secret);
+        assert.equal(auth, 'Bearer ' + installationToken);
         setTimeout(() => console.log('fake poll complete'), 50);
         return Response.json([]);
       }
@@ -250,22 +280,24 @@ function childFixture(f: ReturnType<typeof fixture>) {
       if (url.pathname === '/app') {
         if (mode === 'interrupted') {
           console.log('fake app waiting');
-          await new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(new Error(secret)), { once: true }));
+          await new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(new Error(installationToken)), { once: true }));
         }
         return Response.json({ id: mode === 'wrong-app' ? 99 : Number(iss), slug: iss === '11' ? 'synthetic-local-agent' : 'synthetic-grok-bot' });
       }
       if (url.pathname === '/repos/owner/project/installation') {
-        return mode === 'denied' && iss === '12' ? new Response(secret, { status: 404 })
+        return mode === 'denied' && iss === '12' ? new Response(installationToken, { status: 404 })
           : Response.json({ app_id: Number(iss), id: Number(iss) + 100, suspended_at: null });
       }
       assert.equal(url.pathname, '/app/installations/111/access_tokens');
       assert.equal(iss, '11');
       assert.equal(options.method, 'POST');
       assert.deepEqual(JSON.parse(options.body), { repositories: ['project'], permissions: { contents: 'read', issues: 'read', pull_requests: 'read' } });
-      return Response.json({ token: secret, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+      console.log('fake GitHub token request');
+      if (mode === 'mint-denied') return new Response(installationToken, { status: 422 });
+      return Response.json({ token: installationToken, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
     };
     Client.prototype.login = async function (token) {
-      assert.equal(token, secret);
+      assert.equal(token, discordToken);
       this.rest.post = async (route, { body }) => {
         assert.equal(route, '/channels/' + channel + '/messages');
         assert.equal(body.content, 'legacy pending summary');
@@ -274,7 +306,8 @@ function childFixture(f: ReturnType<typeof fixture>) {
         if (mode === 'crash') await new Promise(() => {});
         return { id: 'fake-discord-message' };
       };
-      if (mode === 'discord-error') throw new Error(secret);
+      if (mode === 'discord-error') throw new Error(discordToken);
+      if (mode === 'legacy-login-error') throw new Error('legacy fake login diagnostic');
       this.emit(Events.ClientReady, {
         channels: { fetch: async (id) => ({ id, isSendable: () => true, isDMBased: () => false, guildId: guild }) },
         guilds: { fetch: async () => ({ commands: { fetch: async () => new Map() } }) },
@@ -283,7 +316,7 @@ function childFixture(f: ReturnType<typeof fixture>) {
     Client.prototype.destroy = async function () { console.log('fake Discord disconnected'); };
   `);
   const args = ["--import", preload, entry, "--instance", f.path];
-  const options = (mode: string) => ({ cwd: f.directory, env: { HOME: home, USERPROFILE: home, C1_MODE: mode, C1_DISCORD: secret, C1_MAGPIE: secret } });
+  const options = (mode: string) => ({ cwd: f.directory, env: { HOME: home, USERPROFILE: home, C1_MODE: mode, C1_DISCORD: discordToken, C1_MAGPIE: magpieKey } });
   return { args, options };
 }
 
@@ -321,8 +354,8 @@ async function runUntil(args: string[], options: ReturnType<ReturnType<typeof ch
     child.once("error", reject);
     child.once("close", (code, signal) => resolve({ code, signal }));
   }).finally(() => clearTimeout(kill));
+  assertNoCredentials(stdout, stderr);
   assert.ok(sent, `process did not reach marker ${marker}\n${stdout}\n${stderr}`);
-  assert.ok(!(stdout + stderr).includes(secret));
   return { ...result, stdout, stderr };
 }
 
@@ -350,6 +383,9 @@ test("native process recovers the same legacy announcement after process death, 
   assert.equal(third.code, 0, third.stderr);
   assert.match(third.stdout, /fake Discord disconnected/);
   assert.doesNotMatch(third.stdout, /fake send/);
+  const requests = third.stdout.split("\n").filter((line) => line === "fake GitHub token request");
+  assert.equal(requests.length, 1);
+  assert.match(third.stdout, /fake GitHub token request[\s\S]*discord-project-bot ready[\s\S]*fake poll complete/);
 });
 
 test("native startup rejects an uncovered review installation and suppresses credential-bearing adapter failures", (context) => {
@@ -361,11 +397,36 @@ test("native startup rejects an uncovered review installation and suppresses cre
     ["discord-error", /Discord 登录失败/],
   ] as const) {
     const result = spawnSync(process.execPath, args, { ...options(mode), encoding: "utf8", timeout: 5_000 });
+    assertNoCredentials(result.stdout, result.stderr);
     assert.equal(result.status, 1, result.stderr || String(result.error));
     assert.match(result.stderr, expected);
-    assert.ok(!(result.stdout + result.stderr).includes(secret));
     assert.doesNotMatch(result.stdout, /discord-project-bot ready/);
   }
+});
+
+test("native startup never declares readiness when GitHub denies the required read token", (context) => {
+  const { args, options } = childFixture(fixture(context));
+  const result = spawnSync(process.execPath, args, { ...options("mint-denied"), encoding: "utf8", timeout: 5_000 });
+  assertNoCredentials(result.stdout, result.stderr);
+  assert.equal(result.status, 1, result.stderr || String(result.error));
+  assert.match(result.stdout, /fake GitHub token request/);
+  assert.match(result.stderr, /^无法取得 GitHub App 只读凭据\s*$/);
+  assert.doesNotMatch(result.stdout, /discord-project-bot ready/);
+});
+
+test("legacy environment startup preserves Discord login diagnostics", (context) => {
+  const { args, options } = childFixture(fixture(context));
+  const childOptions = options("legacy-login-error");
+  const result = spawnSync(process.execPath, args.slice(0, 3), {
+    ...childOptions,
+    env: { ...childOptions.env, DISCORD_BOT_TOKEN: discordToken, DISCORD_GUILD_ID: guild, DISCORD_CHANNEL_ID: channel,
+      GITHUB_REPOS: repo, DISCORD_MODEL_PROVIDER: "magpie", DISCORD_ASK_MODEL: "group/fake", MAGPIE_API_KEY: magpieKey },
+    encoding: "utf8", timeout: 5_000,
+  });
+  assertNoCredentials(result.stdout, result.stderr);
+  assert.equal(result.status, 1, result.stderr || String(result.error));
+  assert.match(result.stderr, /legacy fake login diagnostic/);
+  assert.doesNotMatch(result.stdout, /discord-project-bot ready/);
 });
 
 test("SIGTERM cancels App startup before opening Discord or SQLite", async (context) => {
