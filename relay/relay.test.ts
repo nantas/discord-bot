@@ -119,7 +119,7 @@ test("verifies exact request bytes before parsing and enforces both body limits"
   assert.deepEqual(pulled.events.map((event: { deliveryId: string }) => event.deliveryId), ["raw", "exact-limit"]);
 });
 
-test("precommit error rolls back both event and receipt, while lost postcommit response survives restart", async (t) => {
+test("precommit failure rolls back, and redelivery after a postcommit 503 recovers the original sequence", async (t) => {
   let fault: "before" | "after" | undefined = "before";
   const relay = await fixture(t, {
     faults: {
@@ -202,17 +202,16 @@ test("requires matching credentials and enforces delivered bounds across restart
     { message: "consumer_identity_mismatch" });
 });
 
-test("long poll remains open until an event is committed", async (t) => {
+test("long poll remains open until an event is committed", { timeout: 5_000 }, async (t) => {
   const relay = await fixture(t);
   const requested = once(relay.server, "request");
-  const poll = relay.pull(0, auth, "wait=2");
-  let returned = false;
-  void poll.then(() => { returned = true; });
+  const poll = relay.pull(0, auth, "wait=20");
   const [, response] = await requested;
   assert.equal(response.headersSent, false);
-  assert.equal(returned, false);
+  const started = performance.now();
   await expectResponse(await relay.ingest("wake"), 202);
   const result = await expectResponse(await poll, 200);
+  assert.ok(performance.now() - started < 2_000, "expected commit to wake the pull well before the 20-second timeout");
   assert.equal(result.events[0].deliveryId, "wake");
   assert.equal(result.nextAfter, 1);
 });
@@ -275,7 +274,7 @@ test("receipt capacity backpressures new deliveries while a retained replay stil
   assert.ok(logs.some((record) => record.event === "relay_capacity" && record.status === "full" && record.receipts === 2));
 });
 
-test("public ingress rate limit preserves consumer access", async (t) => {
+test("the verified webhook rate limit preserves consumer access", async (t) => {
   const relay = await fixture(t, { limits: { webhookRatePerSecond: 1 } });
   const replies = await Promise.all([relay.ingest("one"), relay.ingest("two"), relay.ingest("three")]);
   assert.ok(replies.some((reply) => reply.status === 202));
@@ -286,6 +285,26 @@ test("public ingress rate limit preserves consumer access", async (t) => {
     await expectResponse(reply, 429, { error: "rate_limited" });
   }
   await expectResponse(await relay.pull(0), 200);
+});
+
+test("a flood of missing and invalid signatures cannot consume the verified webhook budget", async (t) => {
+  const relay = await fixture(t, { limits: { webhookRatePerSecond: 1 } });
+  const url = `${relay.base}/v1/github/webhook`;
+  const requests = [
+    fetch(url, { method: "POST", body: pushBody }),
+    ...Array.from({ length: 4 }, () => fetch(url, {
+      method: "POST", headers: deliveryHeaders("bad-signature", "different bytes"), body: pushBody,
+    })),
+  ];
+  const rejected = await Promise.all(requests);
+  assert.ok(rejected.some((reply) => reply.status === 401));
+  assert.ok(rejected.some((reply) => reply.status === 429));
+  for (const reply of rejected) {
+    if (reply.status === 429) assert.equal(reply.headers.get("retry-after"), "1");
+    await expectResponse(reply, reply.status === 429 ? 429 : 401,
+      { error: reply.status === 429 ? "rate_limited" : "invalid_signature" });
+  }
+  await expectResponse(await relay.ingest("verified-after-flood"), 202, { sequence: 1, duplicate: false });
 });
 
 test("persists the raw close tuple and projects signed context into minimal pointers", async (t) => {

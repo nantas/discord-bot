@@ -14,7 +14,7 @@
 | `RELAY_CONSUMER_TOKEN` | 本机持有的高熵 Bearer 令牌，独立于 webhook 密钥。轮换令牌时保留消费者 ID 和数据库。 |
 | `RELAY_PORT` | 回环监听端口，默认 `8080`。 |
 
-在 ECS 上用反向代理终止 TLS 并转发到 `127.0.0.1`。将 GitHub 仓库 webhook 的目标设置为 `https://<域名>/v1/github/webhook`，内容格式选 `application/json`。代理保持原始请求字节，转发 GitHub 签名头和消费鉴权头，将请求体上限与 relay 对齐，将读取超时设为超过 20 秒。关闭正文、请求头与 URL 查询串的日志采集。监控 `GET /healthz` 的 `capacity`，同时监控磁盘空间和 `relay_capacity`、`relay_request_failed`、`relay_maintenance_failed` 等结构化日志。健康检查在队列满时仍返回 200，让消费者继续拉取并 ACK。
+在 ECS 上用反向代理终止 TLS 并转发到 `127.0.0.1`。将 GitHub 仓库 webhook 的目标设置为 `https://<域名>/v1/github/webhook`，内容格式选 `application/json`。代理保持原始请求字节，转发 GitHub 签名头和消费鉴权头，将请求体上限与 relay 对齐，将读取超时设为超过 20 秒。为 webhook 路径按来源设置连接与请求速率上限。仅由 GitHub 投递时，可用其 Meta API（`GET https://api.github.com/meta`）的 `hooks` 网段在代理限制来源，并定期更新。此规则仅用于 webhook 路径，消费者继续通过自己的令牌鉴权。关闭正文、请求头与 URL 查询串的日志采集。监控 `GET /healthz` 的 `capacity`，同时监控磁盘空间和 `relay_capacity`、`relay_request_failed`、`relay_maintenance_failed` 等结构化日志。健康检查在队列满时仍返回 200，让消费者继续拉取并 ACK。
 
 | 可选环境变量 | 默认值 |
 | --- | --- |
@@ -23,9 +23,9 @@
 | `RELAY_MAX_RECEIPTS` | `100000` 条 Delivery 收据 |
 | `RELAY_EVENT_RETENTION_MS` | `86400000`（ACK 后 24 小时） |
 | `RELAY_RECEIPT_RETENTION_MS` | `604800000`（指针回收后 7 天） |
-| `RELAY_WEBHOOK_RATE` | 每秒 `20` 个请求，突发容量同值 |
+| `RELAY_WEBHOOK_RATE` | 已验签和未通过验签的请求各独立使用每秒 `20` 个请求的额度，突发容量同值 |
 
-容量达到任一上限的 80% 时产生告警。达到上限后，新投递返回 `503 queue_full`。并发收取 webhook 请求体最多 16 个，超出返回 `503 too_many_webhook_requests`。公共 webhook 超出速率返回 `429 rate_limited`。运维在 GitHub 的 Recent Deliveries 中检查失败并补投。未 ACK 的指针和相应收据始终保留。已 ACK 指针和过期收据在启动时、入队时及每 30 秒回收。收据过期后同一 Delivery 可重新入队，本机可按 Delivery 去重。
+容量达到任一上限的 80% 时产生告警。达到上限后，新投递返回 `503 queue_full`。并发收取 webhook 请求体最多 16 个，超出返回 `503 too_many_webhook_requests`。Webhook 请求超出所属额度时返回 `429 rate_limited`。有效签名在 HMAC 校验后才占用已验签额度。缺签名或签名无效只占用另一份额度。代理的来源控制仍用于保护读取请求体和验签所需的资源。运维在 GitHub 的 Recent Deliveries 中检查失败并补投。未 ACK 的指针和相应收据始终保留。已 ACK 指针和过期收据在启动时、入队时及每 30 秒回收。收据过期后同一 Delivery 可重新入队，本机可按 Delivery 去重。
 
 ## HTTP 协议
 

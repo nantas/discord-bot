@@ -90,8 +90,10 @@ export function createRelay(options: RelayOptions): Server {
   const waiting = new Set<() => void>();
   let capacityStatus: string | undefined;
   let webhookBodies = 0;
-  let rateTokens = limits.webhookRatePerSecond;
-  let rateRefilledAt = performance.now();
+  const webhookBudgets = {
+    verified: { tokens: limits.webhookRatePerSecond, refilledAt: performance.now() },
+    unverified: { tokens: limits.webhookRatePerSecond, refilledAt: performance.now() },
+  };
 
   function observeCapacity(): void {
     const capacity = store.capacity();
@@ -118,19 +120,27 @@ export function createRelay(options: RelayOptions): Server {
     }
   }
 
-  async function webhook(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  function chargeWebhook(res: ServerResponse, budget: keyof typeof webhookBudgets): void {
+    const bucket = webhookBudgets[budget];
     const refillTime = performance.now();
-    rateTokens = Math.min(limits.webhookRatePerSecond,
-      rateTokens + (refillTime - rateRefilledAt) * limits.webhookRatePerSecond / 1_000);
-    rateRefilledAt = refillTime;
-    if (rateTokens < 1) {
+    bucket.tokens = Math.min(limits.webhookRatePerSecond,
+      bucket.tokens + (refillTime - bucket.refilledAt) * limits.webhookRatePerSecond / 1_000);
+    bucket.refilledAt = refillTime;
+    if (bucket.tokens < 1) {
       res.setHeader("retry-after", "1");
       throw new RequestError(429, "rate_limited");
     }
-    rateTokens--;
+    bucket.tokens--;
+  }
 
+  function rejectSignature(res: ServerResponse): never {
+    chargeWebhook(res, "unverified");
+    throw new RequestError(401, "invalid_signature");
+  }
+
+  async function webhook(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const signature = header(req, "x-hub-signature-256");
-    if (!signature || !/^sha256=[a-fA-F0-9]{64}$/.test(signature)) throw new RequestError(401, "invalid_signature");
+    if (!signature || !/^sha256=[a-fA-F0-9]{64}$/.test(signature)) rejectSignature(res);
     if (webhookBodies >= maxWebhookBodies) {
       res.setHeader("retry-after", "1");
       throw new RequestError(503, "too_many_webhook_requests");
@@ -138,7 +148,8 @@ export function createRelay(options: RelayOptions): Server {
     webhookBodies++;
     const body = await readBody(req, limits.maxBodyBytes).finally(() => { webhookBodies--; });
     const expected = createHmac("sha256", options.webhookSecret).update(body).digest();
-    if (!timingSafeEqual(expected, Buffer.from(signature.slice(7), "hex"))) throw new RequestError(401, "invalid_signature");
+    if (!timingSafeEqual(expected, Buffer.from(signature.slice(7), "hex"))) rejectSignature(res);
+    chargeWebhook(res, "verified");
 
     const deliveryId = header(req, "x-github-delivery");
     const event = header(req, "x-github-event");
