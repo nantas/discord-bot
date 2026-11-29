@@ -27,6 +27,29 @@ export function createGitHubReviewReader(fetchRepository: typeof fetch): ReadGit
   };
 }
 
+export type ReadPublishedReview = (ref: ObjectRef, workflow: Workflow, headSha: string, reviewKey: string,
+  reviewId: number, signal?: AbortSignal) => Promise<boolean>;
+
+export function createPublishedReviewReader(fetchRepository: typeof fetch, isReviewAuthor: (login: string) => boolean): ReadPublishedReview {
+  return async (ref, workflow, headSha, reviewKey, reviewId, signal) => {
+    const response = await fetchRepository(`https://api.github.com/repos/${workflow.repository}/pulls/${ref.object.number}/reviews/${reviewId}`, {
+      headers: { Accept: "application/vnd.github+json" },
+      signal: AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (response.status === 404 || response.status === 410) return false;
+      throw new Error(`github_review_read_${response.status}`);
+    }
+    const review = jsonObject(await response.json());
+    const user = jsonObject(review?.user);
+    return review?.id === reviewId && review.commit_id === headSha &&
+      ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"].includes(String(review.state)) &&
+      user?.type === "Bot" && typeof user.login === "string" && isReviewAuthor(user.login) &&
+      typeof review.body === "string" && review.body.includes(`<!-- durable-review:${reviewKey} -->`);
+  };
+}
+
 async function timelineIncludes(fetchRepository: typeof fetch, path: string, matches: (event: Record<string, unknown>) => boolean,
   signal?: AbortSignal): Promise<boolean | undefined> {
   const requestSignal = AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]);

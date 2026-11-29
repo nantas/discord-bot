@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { Target } from "./event_store.ts";
+import type { ReviewRef, Target } from "./event_store.ts";
 import type { ObjectRef, ObjectState } from "./event_router.ts";
 import { GitHubObjectUnavailable } from "./event_github.ts";
 import { isSequence, jsonObject } from "./relay/pointer.ts";
@@ -29,16 +29,35 @@ function eventFilters(value: unknown) {
     return { event, actions };
   });
 }
-type CallbackEvidence = { ref?: ObjectRef; live?: ObjectState; version?: number };
+type ReviewOperation = { operation: "claim" | "begin" | "receipt"; ref: ReviewRef; reviewId?: number };
+type CallbackEvidence = { ref?: ObjectRef; live?: ObjectState; version?: number; review?: ReviewOperation };
 
 async function verify(runtime: DurableRuntime, scope: Scope, tx: Transaction, data: Record<string, unknown>): Promise<CallbackEvidence> {
   const signal = AbortSignal.timeout(8_000);
+  if (scope === "phase" && data.review !== undefined) {
+    const review = jsonObject(data.review);
+    if (!review || review.operation !== "claim" && review.operation !== "begin" && review.operation !== "receipt" ||
+      !isSequence(review.number) || !review.number || typeof review.headSha !== "string" || !/^[a-f0-9]{40}$/.test(review.headSha)) return bad();
+    const reviewId = review.operation === "receipt" ? review.reviewId : undefined;
+    if (review.operation === "receipt" && (!isSequence(reviewId) || !reviewId)) return bad();
+    const ref = await runtime.reviewCallbackState(tx, review.number, review.headSha, reviewId as number | undefined, signal);
+    return { review: { operation: review.operation, ref, reviewId: reviewId as number | undefined }, version: tx.version };
+  }
   if (scope === "approvals") {
     if (data.scope !== "work" && data.scope !== "pr-review" || (data.scope === "pr-review" && tx.ref.object.kind !== "pull_request")) return bad();
     text(data.question, 1_000);
     return { live: await runtime.approvalState(tx, signal), version: tx.version };
   }
-  if (scope !== "subscriptions" || data.operation !== "register" || data.object === undefined) return {};
+  if (scope !== "subscriptions" || data.operation !== "register") return {};
+  const auxiliary = tx.role === "review" && tx.ref.object.kind === "issue" && runtime.store.reviewTarget(tx, tx.sessionId);
+  if (auxiliary) {
+    const object = data.object === undefined ? undefined : jsonObject(data.object);
+    if (data.object !== undefined && (object?.kind !== "pull_request" || object.number !== auxiliary.pr_number)) {
+      throw new DurableError(403, "subscription_object_out_of_scope");
+    }
+    return { ref: { repository: tx.ref.repository, object: { kind: "pull_request", number: auxiliary.pr_number } } };
+  }
+  if (data.object === undefined) return {};
   const object = jsonObject(data.object);
   if (object?.kind === tx.ref.object.kind && object.number === tx.ref.object.number) return {};
   if (object?.kind !== "pull_request" || !isSequence(object.number) || !object.number) throw new DurableError(403, "subscription_object_out_of_scope");
@@ -51,6 +70,11 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
   if (evidence.version !== undefined && tx.version !== evidence.version) throw new DurableError(409, "transaction_changed");
   switch (scope) {
     case "phase": {
+      if (evidence.review) {
+        const { ref, operation, reviewId } = evidence.review;
+        return store.reviewClaim(ref, tx, operation, reviewId);
+      }
+      if (tx.role !== tx.envelope.role) throw new DurableError(403, "primary_session_required");
       if (data.status !== "running" && data.status !== "completed" || !isSequence(data.version)) return bad();
       if (data.version !== tx.version) throw new DurableError(409, "transaction_changed");
       if (tx.status === "waiting-approval" || store.readyApprovals(tx.transactionId).length) throw new DurableError(409, "approval_pending");

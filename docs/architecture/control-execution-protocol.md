@@ -114,7 +114,7 @@
 | POST 端点 | 入参与约束 | 持久结果 |
 | --- | --- | --- |
 | `/v1/callbacks/subscriptions` | `operation=register` 提供 `eventActions`，可明确指定由事务覆盖的 `object`。执行会话可登记 GitHub 时间线证实与其 Issue 关联的同仓 PR。`operation=unregister` 提供自己的 `subscriptionId`、`reason` 与 `evidenceRef`。 | 登记订阅及激活序号，或冻结匹配窗口并返回撤销收据。 |
-| `/v1/callbacks/phase` | `version`、`phase`、`status`、`summary`，可带 `checkpoint`、`heartbeat`、`effect` 和已持久接收的 `approvalRequestId`。 | 比较当前版本后更新事务与台账。终结前须处理待确认的副作用及审批。 |
+| `/v1/callbacks/phase` | `version`、`phase`、`status`、`summary`，可带 `checkpoint`、`heartbeat`、`effect` 和已持久接收的 `approvalRequestId`。审查会话可单独提交 `review`，含 `operation`（`claim`、`begin` 或 `receipt`）、PR `number`、`headSha`，确认时带 `reviewId`。 | 比较当前版本后更新事务与台账，或访问按仓 ID、PR 与 SHA 共享的审查登记。终结前须处理待确认的副作用及审批。 |
 | `/v1/callbacks/deliveries/ack` | `deliveryId`、`eventKey` 及原投递 `deliveryRequestId` 均须匹配发往该角色、会话与代际的投递。工作端持久接收后才发送。 | 仅确认该投递并返回接收收据。 |
 | `/v1/callbacks/approvals` | `question` 和 `scope`。`work` 适用于事务工作范围，`pr-review` 允许正式 GitHub review 参与当前 PR 决定。 | 返回持久 `approvalId` 和版本。 |
 | `/v1/callbacks/heartbeat` | 当前事务、角色、会话与代际。 | 返回续租时点以及当前 Phase、状态和版本。 |
@@ -126,7 +126,7 @@
 1. 顺序消费本机已持久记录的全部收件箱指针，按 Delivery 去重后，规范化仓、对象、事件和 action，检查受信仓。优先匹配工作仓通过 `subscribe` 持久注册的活跃订阅。启动、Issue 与 PR 关联、配置路由或旧锚点本身均不会创建订阅。
 2. 命中后在本地事务固化匹配结果和待投递记录，按匹配事务去重，使用 `hc send` 等适配器直投已注册的会话。每个事务只处理同一语义事件一次。工作端持久接收后单独调用 `ack-delivery`。接收回执丢失时按原投递请求 ID 查询或重送，由工作端返回原接收结果。该路径及恢复全程无外环 LLM 回合，禁止改走新事件路由。 [Herdr Core 终端协作机制](repo://my-wiki/20-synthesis/design-docs/durable-agents/stacks/herdr-core.md)
 3. 未命中的新事件由已注册仓配置确定性路由。Issue 读取当前 type 与 stage。属于 PR 的事件归一为 PR 目标，所有未订阅的新 PR 走 `REVIEW`，包括人类、Bot 与 draft。PR 处于关闭态时仍进入审查入口核对生命周期并回执，原生 review 只对可审查的当前 head 提交。未订阅派发与工作仓自循环共用按规范仓 ID、PR 编号及 head SHA 唯一的持久审查登记。竞争方原子认领，复用原运行和原生 review 收据。结果未知时按固定 SHA、审查身份及稳定审查键对账后才续跑，跨事务只发布一次。重开或 head 变化经回源区分。非事务事件无需创建模型回合。
-4. 首次分派后，工作仓在执行外部副作用之前订阅已有对象。新建 PR 一经获得编号立即订阅，随后按激活序号对账本地收件与 GitHub 当前状态，补齐创建和注册之间的空窗。补齐仅向已显式注册者投递，复用同一去重键。已订阅 PR 的工作仓对首个 head 自主发起独立审查，按仓、PR 与 SHA 同可能已开始的审查对账。执行角色与审查角色可以同时存在于同一事务，回调关联各自会话。规则明确事件所有者，每次变更只由持有事务锁的角色推进。
+4. 首次分派后，工作仓在执行外部副作用之前订阅已有对象。受信控制面可用 `DurableRuntime.bindReviewSession` 在 Issue 事务旁绑定已验证归属的 PR 审查会话，向该会话单独交付能力。审查会话先 `claim`，取得 `begin` 的 `publish` 许可后按当前 SHA 发布，正文带 `<!-- durable-review:<reviewKey> -->`。重试先查该标识和审查身份。提交 `receipt` 时控制面回读审查 ID、身份、SHA 和标识。新建 PR 一经获得编号立即订阅，随后按激活序号对账本地收件与 GitHub 当前状态，补齐创建和注册之间的空窗。补齐仅向已显式注册者投递，复用同一去重键。已订阅 PR 的工作仓对首个 head 自主发起独立审查，按仓、PR 与 SHA 同可能已开始的审查对账。执行角色与审查角色可以同时存在于同一事务，回调关联各自会话。规则明确事件所有者，每次变更只由持有事务锁的角色推进。
 5. 使用 GitHub 评论和 review 的不变 ID，PR head 与状态或关闭轮次，Issue 的已回源变更或有效路由状态转换构成语义键。晚到旧状态不覆盖更新事实。`pull_request.closed` 指针必须持久保留签名载荷原有的 `closed_at` 与 `merged`，连同 PR 身份绑定原关闭轮次。派发或收尾时回源比较当前状态与元组，只有当前关闭态与原轮次一致才可推进。PR 已重开或后来再次关闭时，旧轮次只记过期收据，即使这是其 Delivery 首次到达。晚到重投以已决记录吸收。新重开与历史订阅有明确代际，退订和完结后的合法新事件按配置重新路由。
 
 ## Discord 与 GitHub 审批
@@ -135,13 +135,13 @@
 
 GitHub 原生动作经 Webhook、`relay/` 和 EventBus 进入本机。正式 PR review 对 `pr-review` 范围表达批准或拒绝，控制面回读 review ID、当前 SHA、提交时间、`githubUserIds` 和人类身份。PR 合并、关闭以及 Issue Stage 或生命周期变化用于收敛已失效的审批依据。GitHub 评论继续按订阅规则投递，正文没有审批指令语义。审批回读与订阅直投独立推进。
 
-两个入口在同一事务中对同一 `approvalId` 比较待决状态及版本后写入批准或拒绝，保存渠道、原始证据和已校验主体。第一个有效决定生效，重复同结论返回原收据，冲突返回已生效结果并留审计记录。审批没有固定到期时间或定时催办。收到任何授权答复时回读活跃事务和当前 GitHub 对象，核验 SHA、生命周期轮次、Stage 及冻结范围。绑定依据变化后须取得新审批。审批消费收据、业务状态推进和后续投递意图一次持久提交。若决定已提交而推进前崩溃，重启重读未消费决定并推进原事务一次。决定或失效结果以稳定请求 ID 投递，工作仓持久接收后使用 Phase 回调确认。审批不授予工作仓执行合并、直推 `main`/`dev` 或打 tag 的能力。
+两个入口在同一事务中对同一 `approvalId` 比较待决状态及版本后写入批准或拒绝，保存渠道、原始证据和已校验主体。第一个有效决定生效，重复同结论返回原收据，冲突返回已生效结果并留审计记录。审批没有固定到期时间或定时催办。收到任何授权答复时回读活跃事务和当前 GitHub 对象，核验 SHA、生命周期轮次、Stage 及冻结范围。绑定依据变化后须取得新审批。审批消费收据、业务状态推进和后续投递意图一次持久提交。若决定已提交而推进前崩溃，重启重读未消费决定并推进原事务一次。每次发送未确认的审批决定前，控制面复核当前代际、授权主体、实时对象和 GitHub review 状态。GitHub 撤销 review 或对象变化时保留原决定收据，以另一稳定请求 ID 发送 `approval-invalidation`，由 `supersedesRequestId` 指向原投递。工作仓持久接收后使用 Phase 回调确认。审批不授予工作仓执行合并、直推 `main`/`dev` 或打 tag 的能力。
 
 ## 单事务串行与故障恢复
 
 - 每个事务有持久队列和一个带租约、心跳、`generation` 的锁。持锁应用回调时，再核验排队记录的来源角色、已认证的会话代际、当前绑定和操作权限。旧代待应用记录隔离留审计，由受信恢复方逐项显式对账后才可继承。未经对账的旧进度不能覆盖当前 Phase，接收确认不能跨角色。外部写入前核对代际、身份和对象状态。不同事务使用独立受信 worktree。
 - 订阅命中后按本机运行记录、会话探测和 checkpoint 判定去向。临时离线保留绑定并退避。确认原终端退出时，新建 `hc` 终端，优先以 `pi --session <id>` 续接原 Pi session，保留事务、代际和请求 ID。原 session 丢失时，以冻结信封、Issue 或 PR 链接和已提交 checkpoint 启动新 Pi session，在同一 SQLite 事务内递增 `generation`、撤销旧能力并更新会话、订阅和未确认投递绑定。`hc` 连接不可用时立即停止恢复并向 Discord 报告阻塞。
-- 缺少可用 checkpoint、旧 runner 状态不明或无法安全接管时，保留事件与原匹配，显示「等待恢复」。操作者可从 Discord 或 Web 查看原事务、阻塞原因和证据，再通过受信本机恢复入口确认旧 runner、工作区及 checkpoint 后重试接管。
+- 缺少可用 checkpoint、旧 runner 状态不明或无法安全接管时，保留事件与原匹配，显示「等待恢复」。受信本机控制面通过 `DurableRuntime.retryBlocked` 提供当前代际、版本及操作证据后重试。审计记录保留原阻塞状态及已对账收据。等待审批的会话保留租约和投递绑定，审批决议在重新取得执行并发名额后推进。
 - 调用 `hc`、GitHub 或 Discord 前持久化副作用意图、稳定请求 ID 和对账线索。超时先查原会话、对象、head、review 记录或发送回执，再从已提交 checkpoint 继续。新 owner 接手前确认旧 runner 已失效，防止并发重复写入。已证明安全或有幂等保证的动作才重放。无法判明结果时保留原事务并 `escalate`，禁止盲重发。
 - 重启恢复本地收件、未确认投递、待决审批和未完事务。已接收事件即使 ACK 丢失也由 Delivery 吸收。已结束事务移出 Active Ledger，历史收据仍服务去重。Pi Durable 会话恢复和外部执行工具恢复各自通过持久证据关联。 [运行时与恢复边界](repo://my-wiki/20-synthesis/design-docs/durable-agents/architecture/runtime-model.md)
 

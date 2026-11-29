@@ -361,12 +361,21 @@ export class EventStore {
       AND headSha = ? AND status = 'published'`).get(ref.repositoryId, ref.prNumber, ref.headSha);
   }
 
+  review(ref: ReviewRef): ReviewRow | undefined {
+    return this.db.prepare("SELECT transactionId, reviewKey, status, receipt FROM event_reviews WHERE repositoryId = ? AND prNumber = ? AND headSha = ?")
+      .get(ref.repositoryId, ref.prNumber, ref.headSha) as ReviewRow | undefined;
+  }
+
   claimReview(ref: ReviewRef, transactionId: string): ReviewRow {
     const reviewKey = stableKey("review", ref.repositoryId, ref.prNumber, ref.headSha);
     this.db.prepare("INSERT INTO event_reviews VALUES (?, ?, ?, ?, ?, 'claimed', NULL) ON CONFLICT DO NOTHING")
       .run(ref.repositoryId, ref.prNumber, ref.headSha, transactionId, reviewKey);
-    return this.db.prepare("SELECT transactionId, reviewKey, status, receipt FROM event_reviews WHERE reviewKey = ?")
-      .get(reviewKey) as ReviewRow;
+    return this.review(ref)!;
+  }
+
+  hasWorkerReviewClaim(reviewKey: string): boolean {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transaction_review_claims'").get()) return false;
+    return !!this.db.prepare("SELECT 1 FROM transaction_review_claims WHERE reviewKey = ?").get(reviewKey);
   }
 
   markPublishing(reviewKey: string): void {

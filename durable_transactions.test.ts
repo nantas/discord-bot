@@ -16,7 +16,7 @@ import { DurableStore } from "./durable_store.ts";
 import { EventBus } from "./event_bus.ts";
 import { createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createGitHubReviewReader, type ReadGitHubReview } from "./event_github.ts";
 import type { SequencedEvent } from "./event_relay.ts";
-import { eventIdentity, freezeEnvelope, routeIssue, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
+import { eventIdentity, freezeEnvelope, routeIssue, stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
 import type { Delivery, RouteIntent } from "./event_store.ts";
 import type { NativeConfig } from "./native_config.ts";
 import { openProjectAgent } from "./project_agent.ts";
@@ -32,12 +32,18 @@ const prState: PullRequestState = { kind: "pull_request", state: "open", headSha
 const guild = "42";
 const actor = { guildId: guild, id: "52", bot: false };
 
-function fixture(context: TestContext) {
+function fixture(context: TestContext, isolatedGit = false) {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), "durable-transactions-")));
   const path = join(folder, "events.sqlite3");
+  const repoRoot = isolatedGit ? join(folder, "repo") : folder;
+  if (isolatedGit) {
+    mkdirSync(repoRoot);
+    execFileSync("git", ["-C", repoRoot, "init", "-q"]);
+    execFileSync("git", ["-C", repoRoot, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "fixture", "--allow-empty"]);
+  }
   const doc = readFileSync(new URL("./docs/architecture/workflow-config-schema.md", import.meta.url), "utf8");
   const workflow = { ...JSON.parse([...doc.matchAll(/```json\n([\s\S]+?)\n```/g)].at(-1)![1]), repository: repository.fullName,
-    repoRoot: folder, entrySkill: realpathSync("prompts/durable-dispatch.md"), configRevision: "fixture-revision" } as Workflow;
+    repoRoot, entrySkill: realpathSync("prompts/durable-dispatch.md"), configRevision: "fixture-revision" } as Workflow;
   workflow.issue.fallback.draft = "CONSULT";
   const config = {
     global: JSON.parse(readFileSync(new URL("./config/control-plane.json", import.meta.url), "utf8")),
@@ -58,9 +64,13 @@ function fixture(context: TestContext) {
   let review: Awaited<ReturnType<ReadGitHubReview>>;
   let reads = 0;
   let failReview = false;
+  let failSend = false;
+  let reviewReadCount = 0;
+  let publishedReview = true;
+  const ledgerSnapshots = new Map<string, ReturnType<DurableStore["ledger"]>>();
   let reviewRead: (() => Promise<void>) | undefined;
   let probe: RunnerProbe = "live";
-  let session = true;
+  let session: boolean | (() => Promise<boolean>) = true;
   let startResult: RunnerStart | undefined;
   const launches: RunnerLaunch[] = [];
   const messages: { terminal: string; message: Record<string, unknown> }[] = [];
@@ -71,10 +81,13 @@ function fixture(context: TestContext) {
   const acknowledged: number[] = [];
   const runner: DurableRunner = {
     inspect: async (tx) => tx.terminal ? probe : "exited",
-    sessionExists: async () => session,
+    sessionExists: async () => typeof session === "boolean" ? session : session(),
     find: async () => "absent",
     async start(input) { launches.push(input); return startResult ?? { terminal: `terminal-${launches.length}` }; },
-    async send(terminal, text) { messages.push({ terminal, message: JSON.parse(text) }); },
+    async send(terminal, text) {
+      messages.push({ terminal, message: JSON.parse(text) });
+      if (failSend) { failSend = false; throw new Error("lost_send_receipt"); }
+    },
   };
   const presentation: DurablePresentation = {
     notify: async () => {}, approval: async (_, approval) => { approvals.push(approval.approvalId); },
@@ -88,11 +101,17 @@ function fixture(context: TestContext) {
       onInput: () => runtime.observeInput(), onObjectEvent: (...args) => runtime.queueGitHubEvent(...args),
       dispatch: (...args) => runtime.dispatch(...args), sendDelivery: (...args) => runtime.deliver(...args) }, () => now);
     const store = new DurableStore(bus.store, { now: () => now, leaseMs });
-    runtime = new DurableRuntime({ bus, store, config, runner, readObject, readLifecycle: async () => sameRound, readRelated: async () => related, readReview: async () => {
+    runtime = new DurableRuntime({ bus, store, config, runner, readObject, readLifecycle: async () => sameRound, readRelated: async () => related,
+      readPublishedReview: async () => publishedReview, readReview: async () => {
+      reviewReadCount++;
       if (failReview) throw new Error("review rate limit");
       await reviewRead?.();
       return review;
-    }, presentation, openBucket: async (hour) => { opened.push(hour); return opened.length; } });
+    }, presentation, worktrees: isolatedGit ? undefined : { path: () => folder, ensure: async () => {} }, openBucket: async (hour, ledger) => {
+      if (!opened.includes(hour)) opened.push(hour);
+      ledgerSnapshots.set(hour, ledger);
+      return opened.indexOf(hour) + 1;
+    } });
     return runtime;
   }
   reopen();
@@ -108,12 +127,13 @@ function fixture(context: TestContext) {
     return { ref, state, pointer, event, envelope, decision, requestId: envelope.requestId };
   }
   return { get bus() { return bus; }, get runtime() { return runtime; }, get store() { return runtime.store; }, get reads() { return reads; },
-    get now() { return now; }, path, config, workflow, folder, launches, messages, opened, blockers, approvals, events, acknowledged,
+    get now() { return now; }, get reviewReads() { return reviewReadCount; }, ledgerSnapshots, path, config, workflow, folder, launches, messages, opened, blockers, approvals, events, acknowledged,
     reopen, intent, advance: (ms: number) => { now += ms; }, set issue(state: IssueState) { liveIssue = state; },
     set pr(state: PullRequestState) { livePr = state; }, set lease(ms: number) { leaseMs = ms; },
     set sameRound(value: boolean) { sameRound = value; }, set related(value: boolean) { related = value; }, set review(value: typeof review) { review = value; }, set failReview(value: boolean) { failReview = value; },
+    set failSend(value: boolean) { failSend = value; }, set publishedReview(value: boolean) { publishedReview = value; },
     set reviewRead(value: typeof reviewRead) { reviewRead = value; }, set probe(value: RunnerProbe) { probe = value; },
-    set session(value: boolean) { session = value; }, set startResult(value: RunnerStart | undefined) { startResult = value; },
+    set session(value: typeof session) { session = value; }, set startResult(value: RunnerStart | undefined) { startResult = value; },
     async launch(ref?: ObjectRef) {
       const dispatch = intent(ref);
       await runtime.dispatch(dispatch, workflow);
@@ -358,7 +378,13 @@ test("transient hc offline preserves binding, a new terminal can resume Pi, miss
   assert.equal(f.launches[1].resume, true);
   assert.equal(f.launches[1].tx.piSession, original.piSession);
   assert.equal(f.store.transaction(id)?.generation, 1);
-  f.session = false;
+  mkdirSync(join(f.folder, "worker-sessions"), { mode: 0o700 });
+  const directory = join(f.folder, "worker-sessions", stableKey("worker-session", id));
+  mkdirSync(directory);
+  const transcript = join(directory, `${original.piSession}.jsonl`);
+  writeFileSync(transcript, '{"type":"session"');
+  const hc = openHcRunner(f.folder, 2_000);
+  f.session = () => hc.sessionExists(original);
   // Force a failed SQLite commit midway through handoff to prove no state is torn.
   f.bus.store.db.exec("CREATE TRIGGER break_handoff BEFORE UPDATE OF payload ON event_deliveries BEGIN SELECT RAISE(ABORT, 'test failure'); END");
   await f.runtime.processOnce();
@@ -463,6 +489,8 @@ test("Discord approval command and buttons enforce guild, version, actor, and di
   assert.deepEqual(parseApprovalMention(`<@!99> reject ${approvalId} needs more proof`, "99"), { approvalId, decision: "reject", reason: "needs more proof" });
   assert.deepEqual(parseApprovalMention(`<@99> approve ${approvalId}`, "99"), { approvalId, decision: "approve", reason: undefined });
   assert.equal(parseApprovalMention(`<@98> approve ${approvalId}`, "99"), undefined);
+  assert.equal(parseApprovalMention(`<@42>\tapprove ${approvalId}`, "42")?.approvalId, approvalId);
+  assert.equal(parseApprovalMention(`<@42>tapprove ${approvalId}`, "42"), undefined);
   const action = { decision: "reject" as const, evidence: "discord-test", reason: "needs more proof" };
   await assert.rejects(f.runtime.discordReply(approvalId, 1, { ...actor, guildId: "wrong" }, action), /invalid_approver/);
   await assert.rejects(f.runtime.discordReply(approvalId, 1, { ...actor, id: "wrong" }, action), /invalid_approver/);
@@ -552,6 +580,66 @@ test("a committed decision survives process loss before consumption and retries 
   assert.equal(select(f, "SELECT count(*) AS n FROM transaction_effects WHERE kind = 'approval-delivery' AND receipt IS NOT NULL")[0].n, 1);
 });
 
+test("an unacknowledged approval retry replaces stale authorization with a separately keyed invalidation", async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch(pr);
+  const post = await http(context, f);
+  const { body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
+  await f.runtime.discordReply(body.approvalId, body.version, actor, { decision: "approve", evidence: "discord-click" });
+  f.failSend = true;
+  await f.runtime.processOnce();
+  const original = structuredClone(f.messages[0].message);
+  assert.equal(original.type, "approval-decision");
+  assert.equal((original.receipt as { decision: string }).decision, "approve");
+  f.pr = { ...prState, headSha: "b".repeat(40) };
+  f.advance(16_000);
+  const reads = f.reads;
+  await f.runtime.processOnce();
+  assert.ok(f.reads > reads);
+  assert.deepEqual(f.messages[0].message, original);
+  assert.equal(f.messages.length, 2);
+  const notice = f.messages[1].message;
+  assert.equal(notice.type, "approval-invalidation");
+  assert.equal(notice.invalidated, "github_object_changed");
+  assert.equal(notice.receipt, null);
+  assert.notEqual(notice.requestId, original.requestId);
+  assert.equal(notice.supersedesRequestId, original.requestId);
+  assert.equal(f.store.approval(body.approvalId)?.receipt?.decision, "approve");
+});
+
+test("a native GitHub review dismissed before consumption is invalidated even when PR SHA is unchanged", async (context) => {
+  for (const webhook of [true, false]) await context.test(webhook ? "dismissal webhook received" : "dismissal webhook missing", async (child) => {
+    const f = fixture(child);
+    const { id, token } = await f.launch(pr);
+    const post = await http(child, f);
+    const { body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
+    f.advance(5_000);
+    const submitted = new Date(f.now).toISOString();
+    f.review = { actor: "61", decision: "approve", headSha: head, submittedAt: f.now };
+    f.probe = "offline";
+    routeEvent(f, pr, "pull_request_review", "submitted", { headSha: head, reviewId: 21, updatedAt: submitted });
+    await consume(f);
+    await f.runtime.processOnce();
+    assert.deepEqual(f.store.readyApprovals(id)[0]?.receipt?.review, { reviewId: 21, author: "61", headSha: head, state: "APPROVED" });
+    assert.equal(f.messages.length, 0);
+    f.review = undefined;
+    if (webhook) {
+      routeEvent(f, pr, "pull_request_review", "dismissed", { headSha: head, reviewId: 21, updatedAt: submitted });
+      await consume(f);
+      assert.equal(select(f, "SELECT * FROM native_action_events").length, 1);
+    }
+    const reads = f.reviewReads;
+    f.advance(16_000);
+    f.probe = "live";
+    await f.runtime.processOnce();
+    assert.ok(f.reviewReads > reads);
+    assert.equal(f.messages.length, 1);
+    assert.equal(f.messages[0].message.type, "approval-invalidation");
+    assert.equal(f.messages[0].message.invalidated, "github_review_invalidated");
+    assert.equal(f.store.approval(body.approvalId)?.receipt?.channel, "github");
+  });
+});
+
 test("a committed approval whose GitHub scope drifted before recovery is retained as history and delivered as invalidated", async (context) => {
   const f = fixture(context);
   const { id, token } = await f.launch(pr);
@@ -562,7 +650,7 @@ test("a committed approval whose GitHub scope drifted before recovery is retaine
   f.advance(61_000);
   f.reopen();
   await f.runtime.processOnce();
-  const sent = f.messages.find(({ message }) => message.type === "approval-decision")?.message;
+  const sent = f.messages.find(({ message }) => message.type === "approval-invalidation")?.message;
   assert.equal(sent?.invalidated, "github_object_changed");
   assert.equal(sent?.receipt, null);
   assert.equal(f.store.approval(body.approvalId)?.receipt?.decision, "approve");
@@ -660,6 +748,133 @@ test("GitHub native readers require human review identity, the submitted commit,
   assert.equal(await related(issue, 30, f.workflow), false);
 });
 
+test("an execution-linked review session and an unmatched PR route contend on the same EventBus claim", async (context) => {
+  const f = fixture(context);
+  const execution = await f.launch(issue);
+  f.related = true;
+  const linked = await f.runtime.bindReviewSession(execution.id, f.store.transaction(execution.id)!, pr.object.number, "linked-review", "terminal-review");
+  routeEvent(f, pr, "pull_request", "opened", { headSha: head, updatedAt: time });
+  await consume(f);
+  await f.runtime.processOnce();
+  const independent = f.launches.find(({ tx }) => tx.envelope.action === "REVIEW")!;
+  assert.ok(independent);
+  const post = await http(context, f);
+  const target = { number: pr.object.number, headSha: head };
+  const claim = (operation: string) => ({ ...target, operation });
+  const aux = (requestId: string, review: object) => post("phase", execution.id, linked.token, { ...linked.binding, requestId, review });
+  const direct = (requestId: string, review: object) => post("phase", independent.tx.transactionId, independent.token, { requestId, review });
+  assert.equal((await post("phase", execution.id, execution.token, { requestId: "bad-role", review: claim("claim") })).status, 403);
+  const [a, b] = await Promise.all([aux("claim-linked", claim("claim")), direct("claim-direct", claim("claim"))]);
+  assert.equal(a.status, 200);
+  assert.equal(b.status, 200);
+  assert.deepEqual([a.body.status, b.body.status].sort(), ["claimed", "pending"]);
+  assert.equal(a.body.reviewKey, b.body.reviewKey);
+  const winner = a.body.status === "claimed" ? aux : direct;
+  const loser = a.body.status === "claimed" ? direct : aux;
+  const [permit, blocked] = await Promise.all([winner("begin-winner", claim("begin")), loser("begin-loser", claim("begin"))]);
+  assert.equal(permit.body.status, "publish");
+  assert.equal(blocked.body.status, "pending");
+  assert.deepEqual(await f.bus.publishReview(pr, head, "separate-api-caller", {
+    reconcile: async () => assert.fail("worker already owns publication"),
+    publish: async () => assert.fail("worker already owns publication"),
+  }), { status: "pending" });
+  assert.equal((await winner("second-attempt", claim("begin"))).body.status, "pending");
+  f.publishedReview = false;
+  assert.equal((await winner("fake-receipt", { ...claim("receipt"), reviewId: 7 })).status, 409);
+  f.publishedReview = true;
+  assert.equal((await winner("receipt", { ...claim("receipt"), reviewId: 7 })).body.status, "published");
+  assert.deepEqual((await loser("check-result", claim("claim"))).body.receipt, { reviewId: 7 });
+  assert.equal(select(f, "SELECT * FROM event_reviews").length, 1);
+  assert.equal(select(f, "SELECT * FROM transaction_effects WHERE kind = 'review-publication'").length, 1);
+});
+
+test("two concurrent transactions use distinct verified Git worktrees and recover the same bindings", async (context) => {
+  const f = fixture(context, true);
+  const intents = [f.intent(issue, "first-workspace"), f.intent(issue, "second-workspace")];
+  await Promise.all(intents.map((value) => f.runtime.dispatch(value, f.workflow)));
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 2);
+  const [first, second] = f.launches.map(({ tx }) => tx.workspace);
+  assert.notEqual(first, second);
+  assert.notEqual(first, f.workflow.repoRoot);
+  assert.notEqual(second, f.workflow.repoRoot);
+  writeFileSync(join(first, "work-in-flight"), "first only");
+  assert.ok(!readdirSync(second).includes("work-in-flight"));
+  for (const { tx } of f.launches) assert.equal(f.store.transaction(tx.transactionId)?.workspace, tx.workspace);
+  f.reopen();
+  f.advance(61_000);
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 2);
+});
+
+test("a trusted operator can retry a parked transaction with compare-and-set evidence and preserved history", async (context) => {
+  const f = fixture(context);
+  const { id } = await f.launch();
+  f.probe = "unavailable";
+  await f.runtime.processOnce();
+  const blocked = f.store.transaction(id)!;
+  assert.equal(blocked.status, "waiting-human");
+  assert.throws(() => f.runtime.retryBlocked(id, { generation: blocked.generation, version: blocked.version - 1 }, "operator confirmed"), /transaction_changed/);
+  assert.throws(() => f.runtime.retryBlocked(id, blocked, ""), /invalid_recovery_evidence/);
+  const resumed = f.runtime.retryBlocked(id, blocked, "operator verified local hc recovered");
+  assert.equal(resumed.status, "running");
+  assert.equal(resumed.generation, blocked.generation);
+  const [audit] = select(f, "SELECT * FROM transaction_recovery_audit WHERE transactionId = ?", id);
+  assert.equal(JSON.parse(String(audit.history)).reason, "hc_unavailable");
+  assert.equal(JSON.parse(String(audit.evidence)).evidence, "operator verified local hc recovered");
+  f.probe = "live";
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(id)?.status, "running");
+  assert.equal(f.launches.length, 1);
+});
+
+test("parked approvals retain leases without taking slots and re-acquire before delivery", async (context) => {
+  const f = fixture(context);
+  const post = await http(context, f);
+  const parked: { id: string; approvalId: string }[] = [];
+  for (const serial of ["one", "two"]) {
+    const intent = f.intent(issue, serial);
+    await f.runtime.dispatch(intent, f.workflow);
+    await f.runtime.processOnce();
+    const id = intent.envelope!.transactionId;
+    const launch = f.launches.find(({ tx }) => tx.transactionId === id)!;
+    const { body, status } = await post("approvals", id, launch.token, { requestId: "approval", scope: "work", question: "Proceed?" });
+    assert.equal(status, 200);
+    parked.push({ id, approvalId: body.approvalId });
+    assert.equal((await post("heartbeat", id, launch.token, { requestId: "parked-heartbeat" })).status, 200);
+  }
+  for (const serial of ["three", "four"]) await f.runtime.dispatch(f.intent(issue, serial), f.workflow);
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 4);
+  const { id, approvalId } = parked[0];
+  await f.runtime.discordReply(approvalId, 1, actor, { decision: "approve", evidence: "discord-approve" });
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(id)?.status, "waiting-approval");
+  assert.equal(f.messages.length, 0);
+  const { tx, token } = f.launches.find(({ tx }) => !parked.some(({ id }) => id === tx.transactionId))!;
+  const current = f.store.transaction(tx.transactionId)!;
+  assert.equal((await post("phase", tx.transactionId, token, { requestId: "finish", status: "completed", version: current.version,
+    phase: "done", summary: "done" })).status, 200);
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(id)?.status, "running");
+  assert.equal(f.messages[0].message.type, "approval-decision");
+});
+
+test("the current bound Bucket refreshes the latest Active Ledger within the same UTC hour", async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch();
+  const [before] = select(f, "SELECT hour, conversation_id, ledger_version FROM hourly_buckets");
+  const post = await http(context, f);
+  const current = f.store.transaction(id)!;
+  assert.equal((await post("phase", id, token, { requestId: "local-update", phase: "实施", summary: "New summary", status: "running", version: current.version })).status, 200);
+  assert.equal(select(f, "SELECT ledger_version FROM hourly_buckets")[0].ledger_version, before.ledger_version);
+  await f.runtime.processOnce();
+  const [after] = select(f, "SELECT hour, conversation_id, ledger_version FROM hourly_buckets");
+  assert.equal(after.conversation_id, before.conversation_id);
+  assert.equal(after.ledger_version, f.store.ledger().version);
+  assert.equal(f.ledgerSnapshots.get(String(after.hour))?.entries[0].summary, "New summary");
+});
+
 test("the default runner hands Pi only its bound capability, role and stable session arguments", async (context) => {
   const f = fixture(context);
   const tools = join(f.folder, "bin");
@@ -700,10 +915,16 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.P
   assert.equal(first.leaked, false);
   assert.deepEqual(readdirSync(root).filter((name) => name.endsWith(".launch.json")), []);
   const directory = first.args[1];
-  writeFileSync(join(directory, `2026-01-01_${expected.tx.piSession}.jsonl`), "");
+  const transcript = join(directory, `2026-01-01_${expected.tx.piSession}.jsonl`);
+  writeFileSync(transcript, "");
+  assert.equal(await runner.sessionExists(expected.tx), false);
+  writeFileSync(transcript, '{"type":"session"');
+  assert.equal(await runner.sessionExists(expected.tx), false);
+  writeFileSync(transcript, JSON.stringify({ type: "session", version: 3, id: expected.tx.piSession,
+    cwd: expected.tx.workspace, timestamp: time }) + "\n");
   assert.equal(await runner.sessionExists(expected.tx), true);
   assert.deepEqual(await runner.start({ ...expected, tx: f.store.transaction(id)!, resume: true }), { terminal: "t999" });
   const resumed = launch();
-  assert.deepEqual(resumed.args.slice(2, 7), ["--session", expected.tx.piSession, "--skill", f.workflow.entrySkill, "--"]);
+  assert.deepEqual(resumed.args.slice(2, 8), ["--session", expected.tx.piSession, "--skill", f.workflow.entrySkill, "--no-approve", "--"]);
   assert.match(resumed.args.at(-1), /"resumed": true/);
 });

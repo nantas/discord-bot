@@ -377,6 +377,7 @@ export class EventBus {
   private async completeReview(ref: ObjectRef, workflow: Workflow, claim: ReviewClaim,
     row: ReturnType<EventStore["claimReview"]>, port: ReviewPort, signal?: AbortSignal): Promise<ReviewResult> {
     if (row.status === "published") return { status: "published", receipt: JSON.parse(row.receipt!) as ReviewReceipt };
+    if (this.store.hasWorkerReviewClaim(claim.reviewKey)) return { status: "pending" };
     if (row.status === "publishing") {
       const reconciled = await port.reconcile(claim);
       if (reconciled === "unknown") return { status: "pending" };
@@ -385,6 +386,7 @@ export class EventBus {
     }
     const current = await this.current(ref, workflow, signal);
     if (current.kind !== "pull_request" || current.state !== "open" || current.headSha !== claim.headSha) return { status: "stale" };
+    if (this.store.hasWorkerReviewClaim(claim.reviewKey)) return { status: "pending" };
     this.store.markPublishing(claim.reviewKey);
     return this.recordReview(claim, await port.publish(claim));
   }

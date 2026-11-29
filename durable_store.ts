@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { SQLInputValue } from "node:sqlite";
 import { issueFingerprint, stableKey, type DispatchEnvelope, type ObjectRef, type ObjectState } from "./event_router.ts";
-import type { EventStore, RouteIntent, Target } from "./event_store.ts";
+import type { EventStore, ReviewRef, RouteIntent, Target } from "./event_store.ts";
 
 export const callbackScopes = ["phase", "subscriptions", "deliveries/ack", "approvals", "heartbeat"] as const;
 export type Scope = typeof callbackScopes[number];
@@ -13,7 +13,9 @@ export type Transaction = Target & {
   waitingReason: string | null; summary: string; nextProbe: number;
 };
 export type ApprovalDecision = "approve" | "reject";
-export type ApprovalReply = { decision: ApprovalDecision; actor: string; channel: "discord" | "github"; evidence: string; reason?: string };
+export type ApprovalReply = { decision: ApprovalDecision; actor: string; channel: "discord" | "github"; evidence: string; reason?: string;
+  review?: { reviewId: number; author: string; headSha: string; state: "APPROVED" | "CHANGES_REQUESTED" };
+};
 export type Approval = {
   approvalId: string; transactionId: string; generation: number; version: number;
   scope: "work" | "pr-review"; question: string; approverGroup: string;
@@ -62,6 +64,17 @@ export class DurableStore {
       CREATE TABLE IF NOT EXISTS transaction_leases (
         transactionId TEXT PRIMARY KEY REFERENCES transactions(transactionId), owner TEXT NOT NULL,
         generation INTEGER NOT NULL, lease_until INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS transaction_review_sessions (
+        transactionId TEXT PRIMARY KEY REFERENCES transactions(transactionId), generation INTEGER NOT NULL,
+        sessionId TEXT NOT NULL, terminal TEXT, pr_number INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS transaction_review_claims (
+        reviewKey TEXT PRIMARY KEY, transactionId TEXT NOT NULL, sessionId TEXT NOT NULL, generation INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS transaction_recovery_audit (
+        transactionId TEXT NOT NULL REFERENCES transactions(transactionId), version INTEGER NOT NULL, generation INTEGER NOT NULL,
+        history TEXT NOT NULL, evidence TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(transactionId, version)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS transaction_capabilities (
         transactionId TEXT NOT NULL REFERENCES transactions(transactionId), generation INTEGER NOT NULL,
@@ -163,7 +176,8 @@ export class DurableStore {
       phase = excluded.phase, status = excluded.status, waiting_reason = excluded.waiting_reason, summary = excluded.summary,
       session_binding = excluded.session_binding, version = excluded.version, updated_at = excluded.updated_at`,
     id, tx.phase, tx.status, tx.waitingReason, tx.summary, JSON.stringify({ role: tx.role, sessionId: tx.sessionId,
-      generation: tx.generation, workspace: tx.workspace, piSession: tx.piSession, terminal: tx.terminal, terminalName: tx.terminalName }), tx.version, this.now());
+      generation: tx.generation, workspace: tx.workspace, piSession: tx.piSession, terminal: tx.terminal, terminalName: tx.terminalName,
+      review: this.get(`SELECT sessionId, terminal, pr_number FROM transaction_review_sessions WHERE transactionId = ? AND generation = ?`, id, tx.generation) ?? null }), tx.version, this.now());
     this.run("UPDATE ledger_revision SET version = version + 1");
   }
 
@@ -173,22 +187,23 @@ export class DurableStore {
     return { version, entries };
   }
 
+  private currentHour() { return new Date(this.now()).toISOString().slice(0, 13) + ":00:00Z"; }
+
   touchBucket() {
-    const now = this.now();
-    const hour = new Date(now).toISOString().slice(0, 13) + ":00:00Z";
-    const version = this.get("SELECT version FROM ledger_revision")!.version as number;
-    this.run(`INSERT INTO hourly_buckets VALUES (?, NULL, ?, ?) ON CONFLICT(hour)
-      DO UPDATE SET ledger_version = max(ledger_version, excluded.ledger_version)`, hour, version, now);
+    const hour = this.currentHour();
+    this.run("INSERT INTO hourly_buckets VALUES (?, NULL, 0, ?) ON CONFLICT(hour) DO NOTHING", hour, this.now());
     return hour;
   }
 
-  unboundBuckets(): string[] {
-    return this.events.db.prepare("SELECT hour FROM hourly_buckets WHERE conversation_id IS NULL ORDER BY hour").all().map(({ hour }) => hour as string);
+  bucketsToRefresh(): string[] {
+    return this.events.db.prepare(`SELECT hour FROM hourly_buckets WHERE conversation_id IS NULL OR
+      (hour = ? AND ledger_version < (SELECT version FROM ledger_revision)) ORDER BY hour`).all(this.currentHour())
+      .map(({ hour }) => hour as string);
   }
 
   bindBucket(hour: string, conversation: number, ledgerVersion: number) {
     this.run(`UPDATE hourly_buckets SET conversation_id = ?, ledger_version = max(ledger_version, ?)
-      WHERE hour = ? AND conversation_id IS NULL`, conversation, ledgerVersion, hour);
+      WHERE hour = ? AND (conversation_id IS NULL OR conversation_id = ?)`, conversation, ledgerVersion, hour, conversation);
   }
 
   phase(tx: Transaction, phase: string, status: Status, summary: string, checkpoint: string | null, reason: string | null) {
@@ -199,6 +214,11 @@ export class DurableStore {
     if (status === "completed") {
       this.run(`UPDATE approvals SET invalidated = 'transaction_completed', version = version + 1 WHERE transactionId = ?
         AND receipt IS NULL AND invalidated IS NULL`, tx.transactionId);
+      this.run(`DELETE FROM event_reviews WHERE transactionId = ? AND status = 'claimed' AND reviewKey IN
+        (SELECT reviewKey FROM transaction_review_claims WHERE transactionId = ?)`, tx.transactionId, tx.transactionId);
+      this.run(`DELETE FROM transaction_review_claims WHERE transactionId = ? AND NOT EXISTS
+        (SELECT 1 FROM event_reviews WHERE event_reviews.reviewKey = transaction_review_claims.reviewKey)`, tx.transactionId);
+      this.run("DELETE FROM transaction_review_sessions WHERE transactionId = ?", tx.transactionId);
       this.run("DELETE FROM transaction_leases WHERE transactionId = ?", tx.transactionId);
       this.run(`UPDATE event_subscriptions SET state = 'inactive', deactivationSequence = ?, deactivationPosition = ?,
         replayPending = 0 WHERE transactionId = ? AND state = 'active'`, this.events.cursor().persisted, this.events.inboxPosition(), tx.transactionId);
@@ -215,12 +235,17 @@ export class DurableStore {
       const now = this.now();
       const own = this.get("SELECT owner, lease_until FROM transaction_leases WHERE transactionId = ?", tx.transactionId);
       if (own && (own.lease_until as number) > now) return own.owner === owner;
-      const count = this.get("SELECT count(*) AS n FROM transaction_leases WHERE lease_until > ?", now)!.n as number;
-      if (count >= this.maxConcurrent) return false;
+      if (current.status !== "waiting-approval" && !this.executionSlotAvailable(tx.transactionId)) return false;
       return !!this.run(`INSERT INTO transaction_leases VALUES (?, ?, ?, ?, ?) ON CONFLICT(transactionId) DO UPDATE SET
         owner = excluded.owner, generation = excluded.generation, lease_until = excluded.lease_until,
         heartbeat_at = excluded.heartbeat_at`, tx.transactionId, owner, tx.generation, now + this.leaseMs, now);
     });
+  }
+
+  executionSlotAvailable(id: string) {
+    const row = this.get(`SELECT count(*) AS n FROM transaction_leases JOIN transactions USING(transactionId)
+      WHERE lease_until > ? AND transactions.status <> 'waiting-approval' AND transactionId <> ?`, this.now(), id)!;
+    return Number(row.n) < this.maxConcurrent;
   }
 
   lease(tx: Target) {
@@ -231,11 +256,37 @@ export class DurableStore {
   renew(tx: Target): number {
     const now = this.now();
     if (!this.run(`UPDATE transaction_leases SET heartbeat_at = ?, lease_until = ? WHERE transactionId = ? AND generation = ?
-      AND (lease_until > ? OR (SELECT count(*) FROM transaction_leases WHERE lease_until > ?) < ?)`,
-    now, now + this.leaseMs, tx.transactionId, tx.generation, now, now, this.maxConcurrent)) {
+      AND (lease_until > ? OR (SELECT status FROM transactions WHERE transactionId = ?) = 'waiting-approval'
+        OR (SELECT count(*) FROM transaction_leases JOIN transactions USING(transactionId)
+          WHERE lease_until > ? AND transactions.status <> 'waiting-approval') < ?)`,
+    now, now + this.leaseMs, tx.transactionId, tx.generation, now, tx.transactionId, now, this.maxConcurrent)) {
       throw new DurableError(409, "lease_unavailable");
     }
     return now + this.leaseMs;
+  }
+
+  retryBlocked(tx: Transaction, evidence: string, reconciled: ReadonlyMap<string, string>) {
+    this.events.atomic(() => {
+      const current = this.transaction(tx.transactionId);
+      if (!current || current.status !== "waiting-human" || tx.version !== current.version || tx.generation !== current.generation) {
+        throw new DurableError(409, "transaction_changed");
+      }
+      for (const [key, receipt] of reconciled) {
+        const effect = this.effect(key);
+        if (!effect || effect.transactionId !== tx.transactionId || effect.receipt || effect.kind !== "work" && effect.kind !== "runner-launch") {
+          throw new DurableError(409, "recovery_effect_mismatch");
+        }
+        this.finishEffect(key, receipt);
+      }
+      this.run("INSERT INTO transaction_recovery_audit VALUES (?, ?, ?, ?, ?, ?)", current.transactionId, current.version,
+        current.generation, JSON.stringify({ phase: current.phase, status: current.status, reason: current.waitingReason,
+          checkpoint: current.checkpoint, terminal: current.terminal }), JSON.stringify({ evidence, reconciled: [...reconciled] }), this.now());
+      const status = this.pendingApproval(current.transactionId) || this.readyApprovals(current.transactionId).length ? "waiting-approval" :
+        current.terminal ? "running" : "queued";
+      if (status !== "waiting-approval" && !this.executionSlotAvailable(current.transactionId)) throw new DurableError(409, "lease_unavailable");
+      this.phase(current, "重新核验恢复", status, current.summary, current.checkpoint, null);
+      this.defer(current.transactionId, 0);
+    });
   }
 
   defer(id: string, until: number) { this.run("UPDATE transactions SET nextProbe = ? WHERE transactionId = ?", until, id); }
@@ -250,16 +301,61 @@ export class DurableStore {
     return token;
   }
 
+  reviewTarget(tx: Transaction, sessionId: string) {
+    return this.get(`SELECT terminal, pr_number FROM transaction_review_sessions WHERE transactionId = ? AND generation = ? AND sessionId = ?`,
+      tx.transactionId, tx.generation, sessionId) as { terminal: string | null; pr_number: number } | undefined;
+  }
+
+  bindReviewSession(tx: Transaction, sessionId: string, number: number, terminal: string | null) {
+    return this.events.atomic(() => {
+      const current = this.transaction(tx.transactionId);
+      if (!current || current.version !== tx.version || current.generation !== tx.generation || current.role !== "execution" ||
+        current.status !== "running") throw new DurableError(409, "transaction_changed");
+      if (!this.run("INSERT INTO transaction_review_sessions VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        tx.transactionId, tx.generation, sessionId, terminal, number)) throw new DurableError(409, "review_session_bound");
+      const binding: Target = { transactionId: tx.transactionId, generation: tx.generation, role: "review", sessionId };
+      this.phase(current, current.phase, current.status, current.summary, current.checkpoint, current.waitingReason);
+      return { binding, token: this.issueToken(binding, ["phase", "subscriptions", "deliveries/ack"]) };
+    });
+  }
+
+  reviewClaim(ref: ReviewRef, tx: Transaction, operation: "claim" | "begin" | "receipt", reviewId?: number) {
+    const claim = operation === "claim" ? this.events.claimReview(ref, tx.transactionId) : this.events.review(ref);
+    if (!claim) throw new DurableError(409, "review_claim_required");
+    if (claim.status === "published") return { status: "published", reviewKey: claim.reviewKey, receipt: decode(claim.receipt) };
+    if (claim.transactionId !== tx.transactionId) return { status: "pending", reviewKey: claim.reviewKey };
+    if (tx.role !== "review" || tx.status !== "running") throw new DurableError(403, "review_session_required");
+    if (operation === "claim" && claim.status === "claimed") this.run(`INSERT INTO transaction_review_claims VALUES (?, ?, ?, ?)
+      ON CONFLICT DO NOTHING`, claim.reviewKey, tx.transactionId, tx.sessionId, tx.generation);
+    const binding = this.get(`SELECT 1 FROM transaction_review_claims WHERE reviewKey = ? AND transactionId = ?
+      AND sessionId = ? AND generation = ?`, claim.reviewKey, tx.transactionId, tx.sessionId, tx.generation);
+    if (!binding) return { status: "pending", reviewKey: claim.reviewKey };
+    if (operation === "begin" && claim.status === "claimed") {
+      this.events.markPublishing(claim.reviewKey);
+      this.beginEffect(claim.reviewKey, tx.transactionId, "review-publication", tx.sessionId);
+      return { status: "publish", reviewKey: claim.reviewKey };
+    }
+    if (operation === "receipt" && claim.status === "publishing" && reviewId !== undefined) {
+      const receipt = { reviewId };
+      this.events.finishReview(claim.reviewKey, receipt);
+      this.finishEffect(claim.reviewKey, JSON.stringify(receipt));
+      return { status: "published", reviewKey: claim.reviewKey, receipt };
+    }
+    return { status: claim.status === "claimed" ? "claimed" : "pending", reviewKey: claim.reviewKey };
+  }
+
   authenticate(binding: Target, token: string, scope: Scope): Transaction {
     const row = this.get(`SELECT digest, scopes FROM transaction_capabilities WHERE transactionId = ? AND generation = ?
       AND role = ? AND sessionId = ?`, binding.transactionId, binding.generation, binding.role, binding.sessionId);
     const matches = timingSafeEqual(digest(token), row ? row.digest as Uint8Array : noToken);
     const tx = this.transaction(binding.transactionId);
-    if (!matches || !row || !tx || tx.generation !== binding.generation || tx.role !== binding.role || tx.sessionId !== binding.sessionId) {
+    const primary = tx?.role === binding.role && tx.sessionId === binding.sessionId;
+    const secondary = tx?.role === "execution" && binding.role === "review" && this.reviewTarget(tx, binding.sessionId);
+    if (!matches || !row || !tx || tx.generation !== binding.generation || !primary && !secondary) {
       throw new DurableError(401, "invalid_capability");
     }
     if (!decode<Scope[]>(row.scopes).includes(scope)) throw new DurableError(403, "invalid_scope");
-    return tx;
+    return { ...tx, ...binding };
   }
 
   hasCallback(id: string, requestId: string): boolean {
@@ -295,6 +391,13 @@ export class DurableStore {
       generation, session, session, this.now(), tx.transactionId, tx.version, tx.generation)) throw new DurableError(409, "transaction_changed");
       const id = tx.transactionId;
       this.run("DELETE FROM transaction_capabilities WHERE transactionId = ? AND generation = ?", id, tx.generation);
+      this.run("DELETE FROM transaction_review_sessions WHERE transactionId = ? AND generation = ?", id, tx.generation);
+      this.run(`UPDATE event_subscriptions SET state = 'inactive', deactivationSequence = ?, deactivationPosition = ?, replayPending = 0
+        WHERE transactionId = ? AND generation = ? AND role <> ? AND state = 'active'`,
+        this.events.cursor().persisted, this.events.inboxPosition(), id, tx.generation, tx.role);
+      this.run(`UPDATE event_deliveries SET stale = 1 WHERE transactionId = ? AND receipt IS NULL AND json_extract(payload, '$.role') <> ?`, id, tx.role);
+      this.run(`DELETE FROM transaction_review_claims WHERE transactionId = ? AND generation = ? AND EXISTS
+        (SELECT 1 FROM event_reviews WHERE event_reviews.reviewKey = transaction_review_claims.reviewKey AND status = 'claimed')`, id, tx.generation);
       this.run("UPDATE transaction_leases SET generation = ? WHERE transactionId = ? AND generation = ?", generation, id, tx.generation);
       this.run(`UPDATE event_subscriptions SET sessionId = ?, generation = ? WHERE transactionId = ?
         AND role = ? AND sessionId = ? AND generation = ?`, session, generation, id, tx.role, tx.sessionId, tx.generation);
@@ -302,7 +405,7 @@ export class DurableStore {
         WHERE transactionId = ? AND receipt IS NULL AND json_extract(payload, '$.role') = ?
         AND json_extract(payload, '$.sessionId') = ? AND json_extract(payload, '$.generation') = ?`,
       session, generation, id, tx.role, tx.sessionId, tx.generation);
-      this.run("UPDATE approvals SET generation = ? WHERE transactionId = ? AND generation = ? AND invalidated IS NULL", generation, id, tx.generation);
+      this.run("UPDATE approvals SET generation = ? WHERE transactionId = ? AND generation = ?", generation, id, tx.generation);
       this.updateLedger(id);
       return this.transaction(id)!;
     });
@@ -397,14 +500,12 @@ export class DurableStore {
 
   invalidate(approval: Approval, reason: string) {
     if (!this.run(`UPDATE approvals SET invalidated = ?, version = version + 1 WHERE approvalId = ?
-      AND version = ? AND receipt IS NULL AND invalidated IS NULL`, reason, approval.approvalId, approval.version)) return false;
-    this.beginEffect(stableKey("approval-delivery", approval.approvalId), approval.transactionId, "approval-delivery", approval.approvalId);
+      AND version = ? AND invalidated IS NULL`, reason, approval.approvalId, approval.version)) return false;
+    const original = stableKey("approval-delivery", approval.approvalId);
+    const revoke = stableKey("approval-revocation", approval.approvalId);
+    this.beginEffect(revoke, approval.transactionId, "approval-revocation", approval.approvalId);
+    this.finishEffect(original, JSON.stringify({ supersededBy: revoke }));
     return true;
-  }
-
-  invalidateCommittedApproval(id: string, reason: string) {
-    this.run(`UPDATE approvals SET invalidated = ?, version = version + 1 WHERE approvalId = ? AND receipt IS NOT NULL
-      AND invalidated IS NULL`, reason, id);
   }
 
   readyApprovals(id: string): Approval[] {
@@ -417,7 +518,7 @@ export class DurableStore {
       const key = stableKey("approval-delivery", approval.approvalId);
       if (!this.run(`UPDATE approvals SET consumed_at = ? WHERE approvalId = ? AND consumed_at IS NULL AND receipt IS NOT NULL`,
         this.now(), approval.approvalId)) return;
-      this.beginEffect(key, tx.transactionId, "approval-delivery", approval.approvalId);
+      if (!this.approval(approval.approvalId)!.invalidated) this.beginEffect(key, tx.transactionId, "approval-delivery", approval.approvalId);
       this.phase(tx, tx.phase, "running", tx.summary, tx.checkpoint, null);
       return key;
     });

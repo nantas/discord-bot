@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { piSessionFile, piSessionUnrecoverableExit } from "./durable_runner.ts";
 import { randomUUID } from "node:crypto";
 import { constants, closeSync, fstatSync, openSync, readFileSync, unlinkSync } from "node:fs";
 
@@ -13,7 +14,7 @@ try {
   }
   input = JSON.parse(readFileSync(fd, "utf8")) as {
     token: string; callbackUrl: string; heartbeatSeconds: number; transactionId: string; sessionId: string;
-    generation: number; role: string; directory: string; piSession: string; resume: boolean; skill: string; input: object;
+    generation: number; role: string; directory: string; piSession: string; workspace: string; resume: boolean; skill: string; input: object;
     ghProfile: string; secretNames: string[];
   };
   unlinkSync(file);
@@ -25,7 +26,11 @@ const env: NodeJS.ProcessEnv = { ...process.env, DURABLE_CALLBACK_TOKEN: token, 
   DURABLE_ROLE: role, PI_GH_IDENTITY: input.ghProfile };
 for (const name of ["DISCORD_BOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
   "GH_CONFIG_DIR", "PI_GH_AUTH_EVIDENCE", ...input.secretNames]) delete env[name];
-const args = ["--session-dir", directory, resume ? "--session" : "--session-id", piSession, "--skill", skill];
+if (resume && !piSessionFile(directory, piSession, input.workspace)) {
+  console.error("durable_pi_session_unrecoverable");
+  process.exit(piSessionUnrecoverableExit);
+}
+const args = ["--session-dir", directory, resume ? "--session" : "--session-id", piSession, "--skill", skill, "--no-approve"];
 const prompt = readFileSync(new URL("./prompts/durable-dispatch.md", import.meta.url), "utf8").trim();
 args.push("--", `${prompt}\n\n${JSON.stringify({ entrySkill: skill, ...input.input, resumed: resume }, null, 2)}`);
 const worker = spawn("pi", args, { stdio: "inherit", env });

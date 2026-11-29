@@ -18,7 +18,7 @@ flowchart TD
 | --- | --- | --- |
 | 事件接入 | 阿里云域名及 ECS 上的 `relay/`，验签、入队、供本地主动拉取并 ACK | 轻量事件指针及收据 |
 | 本机控制面 | Node 24 与 Pi Durable，接收全部事件，确定性订阅匹配、配置路由、审批、定时推进、跟踪事务 | 本机控制 SQLite 与 Durable transcript，各自单一逻辑写入者 |
-| 工作仓执行 | 通过 `hc` 调起授信入口 Skill，并在其授信工作区中沿 playbook 执行、审查与收尾 | 工作仓会话、worktree 和 GitHub 上的证据 |
+| 工作仓执行 | 通过 `hc` 在事务专用受信 Git worktree 调起配置的入口 Skill，沿 playbook 执行、审查与收尾 | 工作仓会话、worktree 和 GitHub 上的证据 |
 | 人机界面 | Discord 呈现与审批，GitHub 原生审批来源，本机 `web/` 展示过程 | 审批与可观察状态由控制面持久化，界面可随时断开 |
 
 ## 目标目录与基线接口
@@ -49,7 +49,7 @@ ECS 的业务边界止于验签、持久排队和交付确认。Mac 本地先匹
 
 - **Bucket** 是本机控制面按 UTC 小时登记的 Pi Durable `conversation`。事件或认证回调到达时，以 `YYYY-MM-DDTHH:00:00Z` 创建记录并关联会话。进程重启复用同一小时的会话，空小时无需补建。新 Bucket 使用当前 Active Ledger 版本读取未完事务的摘要、Phase、等待条件和工作会话。
 - **Active Ledger** 以事务 ID 为主键，记录命名 Phase、状态、等待条件、摘要、会话绑定、版本和更新时间。回调和控制面状态变更提交时更新账项。事务终结后移出 Active Ledger，事务、回调和审批的历史收据保留于 `events.sqlite3`。启动时从台账恢复未完事务。
-- **边界切换**只改变新输入默认使用的 Bucket，事务与工作仓会话继续使用原身份。前一 Bucket 的在途运行正常结算，晚到回调更新事务而非旧会话摘要。新 Bucket 每次跟进、查询或汇报前重读当前台账版本。Bucket 初始化和记录指针使用稳定 ID 与幂等写入，模型生成继续由 Durable 恢复，`hc`、GitHub 和 Discord 副作用另按协议对账。
+- **边界切换**只改变新输入默认使用的 Bucket，事务与工作仓会话继续使用原身份。前一 Bucket 的在途运行正常结算，晚到回调更新当前台账。控制面在已有的当前 Bucket 中按版本刷新 Pi 快照，并在 Pi 提交后更新 `hourly_buckets.ledger_version`。实时读取以 SQLite Active Ledger 为准。Bucket 初始化和记录指针使用稳定 ID 与幂等写入，模型生成继续由 Durable 恢复，`hc`、GitHub 和 Discord 副作用另按协议对账。
 - **Discord Thread** 仅是 Discord 消息的呈现位置。初始 Discord 呈现支持 `daily` 按配置时区在有内容时复用当天线程，或 `channel` 直发主频道。`hourlyThreads.enabled` 预留且默认关闭，常态无每小时空 Thread。审批始终按持久审批 ID 查找，Thread 和 Bucket 可以各自轮换。Discord 与 GitHub 入口均回读当前对象及事务，审批没有固定到期时间或定时催办。 [双入口审批](control-execution-protocol.md#discord-与-github-审批)
 
 ## 本机只读 Web 控制台
