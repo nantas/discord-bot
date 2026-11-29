@@ -4,7 +4,7 @@
 
 非目标包括复建旧 Grok Bot 外环、容器或 Tailscale 运行链路、托管仓库工作区、在云端执行业务决策，以及替人合并、发布或作体验验收。初始 Discord 呈现采用按天或主频道模式。
 
-GitHub Issues 是具体任务票的唯一真源。下列六项提供建票时的目标、依赖、路径和验收判据。建票后把真实 Issue 链接填入相应标题或段落，工作记录、分派和证据写入 Issue。 [GitHub Issues](https://github.com/nantas/discord-bot/issues) · [当前状态](../STATUS.md)
+GitHub Issues 是具体任务票的唯一真源。工作项分为**功能开发主线（Waves 1–5）**和**独立并行的运维部署与测试仓验证线（[#11](https://github.com/nantas/discord-bot/issues/11)）**，下文记录目标、依赖、路径和验收判据；工作记录、分派和证据写入 Issue。 [GitHub Issues](https://github.com/nantas/discord-bot/issues) · [当前状态](../STATUS.md)
 
 ## 工作项依赖
 
@@ -16,17 +16,31 @@ flowchart TD
   D --> E[本机控制台]
   D --> F[首仓闭环]
   E --> F
+  A --> G[部署与测试仓验证线 #11]
+  B --> G
+  C --> G
+  G -.-> F
 ```
 
 ## 执行顺序
 
-每个里程碑在独立功能分支交付，通过 PR 合入 `main`。所有前置工作项通过验收并合入 `main` 后，才能启动对应的后续工作项。向后兼容与 SQLite 升级要求仅适用于已随 `main` 发布的 schema。
+每个里程碑在独立功能分支交付，通过 PR 合入 `main`。功能开发主线的前置工作项通过验收并合入 `main` 后，才能启动对应的后续工作项。向后兼容与 SQLite 升级要求仅适用于已随 `main` 发布的 schema。
 
-1. **Wave 1（可并行，已完成并合入 `main`）**交付 #1 原生运行与配置和 #2 云端 Webhook 收件箱（`relay/`）。
-2. **Wave 2（依赖 #1、#2）**交付 #3 事件总线与配置路由（`feat/event-bus`）。
+### 功能开发主线（Waves 1–5）
+
+1. **Wave 1（已完成并合入 `main`）**交付 #1 原生运行与配置和 #2 云端 Webhook 收件箱（`relay/`）。
+2. **Wave 2（已完成并合入 `main`，依赖 #1、#2）**交付 #3 事件总线与配置路由。
 3. **Wave 3（依赖 #3）**交付 #4 持久事务与双入口审批，提供 loopback 回调、事务锁与租约及换代、小时 Bucket、Active Ledger 和 Discord、GitHub 双渠道审批。
 4. **Wave 4（依赖 #4）**交付 #5 本机只读 Web 控制台（`web/`），仅绑定 `127.0.0.1`，所有观察接口均鉴权。
-5. **Wave 5（依赖 #4、#5）**交付 #6 `dwbonk-design` 接入与端到端验收，接入跨仓 Skill 与 playbooks，在真实授权环境验收闭环，并使用第二个测试仓验证纯配置接入。
+5. **Wave 5（依赖 #4、#5 和部署验证线）**交付 #6 `dwbonk-design` 接入与端到端验收，接入跨仓 Skill 与 playbooks，在真实授权环境验收闭环，并使用第二个测试仓验证纯配置接入。
+
+### 运维部署与测试仓验证线（独立并行，[#11](https://github.com/nantas/discord-bot/issues/11)）
+
+本线依托 #1–#3 基线，与 #4、#5 并行推进，不阻塞功能开发；真实环境操作须经人类明确授权。
+
+1. **Ops-1 阿里云 ECS relay/ 部署**：部署 `relay/`，配置 TLS 反向代理和 GitHub `hooks` 白名单，验证 `/healthz` 及真实测试仓 Webhook 的验签和入队。
+2. **Ops-2 本机 macOS Aqua Durable Agent 部署运行**：配置权限为 `0600` 的私有 `settings.local.json`（凭据通过 Keychain/env `secretRef` 引用）和 Aqua LaunchAgent，验证 `discord-project-bot ready`、重启恢复及零凭据泄漏。
+3. **Ops-3 测试仓库渐进式端到端验收**：立即基于 #1–#3 验证测试仓 Webhook → ECS Relay → 本机 EventBus → 声明式路由 / Discord NOTIFY；#4 合入后增量验证持久事务与审批，#5 合入后增量验证只读控制台。
 
 ### 原生运行与配置 ([#1](https://github.com/nantas/discord-bot/issues/1))
 
@@ -60,6 +74,12 @@ flowchart TD
 
 ### `dwbonk-design` 接入与端到端验收 ([#6](https://github.com/nantas/discord-bot/issues/6))
 
-- 目标是用仓内入口 Skill 和 playbooks 完成首个真实闭环。依赖持久事务和本机控制台。
+- 目标是用仓内入口 Skill 和 playbooks 完成首个真实闭环。依赖持久事务、本机控制台及部署验证线的基线运行环境。
 - 涉及本仓单仓配置及 `dwbonk-design` 的 `.agents/skills/dwbonk-mode/SKILL.md`、`playbooks/`、现有治理文档及回归。 [工作仓改造清单](architecture/control-execution-protocol.md#dwbonk-design-接入清单)
 - 验收在授权测试仓与服务器验证冷启动路由、验收态需求 audit、任意来源 PR 独立双轴审查、真实 review 自动返工和新 SHA 复审、双渠道审批，以及人合并后工作仓自动收尾退订。回归覆盖仅巡检发现 `ready` 且缺授权、关闭 Issue 与 stage 更新间中断均无写入，以及 `ready` 重试期间标签变化时保留原剧本并复核授权。运行记录可由 Discord 与 Web 追溯。另用第二份测试仓配置证明控制面无逐仓条件分支。
+
+### 运维部署与测试仓端到端验证线 ([#11](https://github.com/nantas/discord-bot/issues/11))
+
+- 目标是并行建立 ECS relay、本机 Aqua Durable Agent 运行环境，并基于 #1–#3 的基线渐进验证测试仓事件链路；与 #4、#5 并行，不阻塞功能开发。
+- 涉及 `relay/`、TLS 反向代理、GitHub `hooks` 白名单、本机私有配置及 Aqua LaunchAgent；真实环境操作须经人类明确授权。
+- 验收覆盖健康检查、真实 Webhook 验签入队、本机启动和重启恢复、无凭据泄漏，以及声明式路由和 Discord NOTIFY；#4、#5 合入后分别增量验证事务审批和只读控制台。
