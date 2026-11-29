@@ -27,6 +27,7 @@ export type LedgerEntry = {
 };
 export type Effect = { key: string; transactionId: string | null; kind: string; target: string; receipt: string | null; created_at: number };
 export type ReviewReconciliation = { key: string; reviewKey: string; result: ReviewReceipt | "absent" };
+type RunnerCrashReceipt = { exitCode: number; generation: number; version: number; terminal: string; consecutiveCrashes: number };
 export class DurableError extends Error {
   readonly status: number;
   constructor(status: number, code: string) { super(code); this.status = status; }
@@ -301,6 +302,44 @@ export class DurableStore {
       if (status !== "waiting-approval" && !this.executionSlotAvailable(current.transactionId)) throw new DurableError(409, "lease_unavailable");
       this.phase(current, "重新核验恢复", status, current.summary, current.checkpoint, null);
       this.defer(current.transactionId, 0);
+    });
+  }
+
+  recordRunnerCrash(tx: Transaction, owner: string, exitCode: number): "deferred" | "blocked" | "already-recorded" {
+    return this.events.atomic(() => {
+      const current = this.transaction(tx.transactionId);
+      const lease = this.lease(tx);
+      if (!current?.terminal || !current.terminalName || current.version !== tx.version || current.generation !== tx.generation ||
+        lease?.owner !== owner || lease.lease_until <= this.now()) throw new DurableError(409, "transaction_changed");
+      const id = current.transactionId;
+      const key = stableKey("runner-crash", id, current.terminalName);
+      if (!this.beginEffect(key, id, "runner-crash", current.terminalName)) return "already-recorded";
+
+      // A recovered or resumed Pi session can span several hc launches in the same generation.
+      const launch = this.get(`SELECT rowid, CASE WHEN json_valid(receipt) THEN json_extract(receipt, '$.boundVersion') END AS boundVersion
+        FROM transaction_effects WHERE transactionId = ? AND kind = 'runner-launch' AND target = ?`, id, current.terminalName);
+      const previousLaunch = launch && this.get(`SELECT target FROM transaction_effects WHERE transactionId = ? AND kind = 'runner-launch'
+        AND rowid < ? ORDER BY rowid DESC LIMIT 1`, id, launch.rowid as number);
+      const previousReceipt = previousLaunch && this.effect(stableKey("runner-crash", id, previousLaunch.target as string))?.receipt;
+      const previous = previousReceipt ? decode<RunnerCrashReceipt>(previousReceipt) : undefined;
+      const lastRetry = this.get("SELECT max(version) AS version FROM transaction_recovery_audit WHERE transactionId = ?", id);
+      const boundVersion = launch?.boundVersion;
+      // Binding the next terminal and each generation handoff advance the version once. Any further
+      // advance between the prior crash and this binding means progress was committed during recovery.
+      const priorStreak = previous && previous.version > Number(lastRetry?.version ?? 0) &&
+        boundVersion === previous.version + 1 + (current.generation - previous.generation) ? previous.consecutiveCrashes : 0;
+      // Older databases recorded just the terminal address. Count their first observed crash conservatively.
+      const consecutiveCrashes = typeof boundVersion !== "number" || current.version === boundVersion ? priorStreak + 1 : 0;
+      this.finishEffect(key, JSON.stringify({ exitCode, generation: current.generation, version: current.version,
+        terminal: current.terminal, consecutiveCrashes } satisfies RunnerCrashReceipt));
+
+      if (consecutiveCrashes >= 3) {
+        const reason = `runner_crash_limit: ${consecutiveCrashes} consecutive exits without progress (exit_code: ${exitCode}, terminal: ${current.terminal})`;
+        this.phase(current, "等待恢复", "waiting-human", current.summary, current.checkpoint, reason);
+        return "blocked";
+      }
+      this.defer(id, this.now() + (consecutiveCrashes === 2 ? 10_000 : 5_000));
+      return "deferred";
     });
   }
 
