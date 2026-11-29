@@ -17,6 +17,7 @@
 - 任何 `settings*.json` 都可能含密钥，禁止代理读取或输出其内容。测试、示例和联调记录使用自造假配置。凭据、个人访问令牌、认证文件及私有 transcript 均不得写入 Git、Issue 或日志。
 - 使用 Node.js 24、TypeScript 与 ESM。运行 `npm run typecheck` 和 `npm test`。新增测试文件须加入 `package.json` 的 `test` 脚本。SQLite schema 变更须向后兼容、迁移幂等，并补旧库升级测试。
 - 提示词只在 `prompts/*.md` 更新任务、风格和格式。固定护栏变更须通过代码审查。真实环境部署、迁移及正式凭据或配置变更须经明确授权。
+- 用户目标涉及将来可能重复执行的工作流时，完成任务后向用户确认是否添加 playbook，例如放在 `.agents/skills/bot-mode/playbooks/`。
 
 ## 指导思想与实战参考
 
