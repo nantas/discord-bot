@@ -85,6 +85,13 @@ export function isIssueTransition(pointer: EventPointer): boolean {
     ["opened", "closed", "reopened", "labeled", "unlabeled", "typed", "untyped"].includes(pointer.action ?? ""));
 }
 
+// The original inbox grouped opened and synchronize under a SHA-only key.
+export function legacyPullRequestHeadKey(pointer: EventPointer, state: ObjectState): string | undefined {
+  if (state.kind !== "pull_request" || pointer.object.kind !== "pull_request" || pointer.event !== "pull_request" ||
+    (pointer.action !== "opened" && pointer.action !== "synchronize") || pointer.commentId || pointer.reviewId) return;
+  return stableKey(pointer.repository.id, pointer.object.kind, pointer.object.number, pointer.event, "head", state.headSha);
+}
+
 export function eventIdentity(pointer: EventPointer, state: ObjectState, issueRevision: number): EventIdentity {
   const { repository, object, event, action = "received", deliveryId } = pointer;
   let identity: (string | number | boolean | null)[];

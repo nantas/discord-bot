@@ -8,7 +8,7 @@ import test, { type TestContext } from "node:test";
 import { EventBus, type EventBusPorts, type ReviewPort } from "./event_bus.ts";
 import { createGitHubObjectReader } from "./event_github.ts";
 import { createRelayTransport, type SequencedEvent } from "./event_relay.ts";
-import { routeIssue, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
+import { routeIssue, stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
 import type { Delivery, DeliveryAck, RouteIntent, Subscribe } from "./event_store.ts";
 import { normalizePointer } from "./relay/pointer.ts";
 import { createRelay } from "./relay/server.ts";
@@ -489,6 +489,73 @@ test("same-head reopen has a separate lifecycle route after an opened launch wit
   assert.deepEqual(f.routes.map(({ event }) => event.action), ["opened", "closed", "reopened"]);
   assert.equal(new Set(f.routes.map(({ requestId }) => requestId)).size, 3);
   assert.deepEqual(readRows(f.database, "SELECT reviewKey FROM event_reviews"), []);
+});
+
+test("a pending open lifecycle route goes stale when its PR closes on the same head", async (context) => {
+  for (const action of ["opened", "reopened"] as const) {
+    const attempts: string[] = [];
+    const f = fixture(context, { dispatch: async (intent) => {
+      attempts.push(intent.event.action);
+      if (attempts.length === 1) throw new Error("initial launch unavailable");
+    } });
+    f.events.push(event(1, pr, { action, headSha: head }));
+    await f.consume();
+    assert.deepEqual(attempts, [action]);
+    f.state = { ...prState, state: "closed", closedAt: later, updatedAt: later };
+    f.events.push(event(2, pr, { action: "closed", headSha: head, closed_at: later, merged: false, updatedAt: later }));
+    f.reopen();
+    await f.consume();
+    assert.deepEqual(attempts, [action, "closed"]);
+    assert.deepEqual(readRows(f.database, "SELECT status FROM event_routes ORDER BY rowid"), [{ status: "stale" }, { status: "complete" }]);
+  }
+});
+
+test("legacy SHA-only receipts dedupe the same action without consuming a synchronize after opened", async (context) => {
+  const f = fixture(context);
+  const secondPR: ObjectRef = { ...pr, object: { kind: "pull_request", number: pr.object.number + 1 } };
+  const filters = [{ event: "pull_request", actions: ["opened", "synchronize"] }];
+  const registration = sub(pr, { eventActions: filters });
+  f.bus.subscribe(registration);
+  f.bus.subscribe(sub(secondPR, { eventActions: filters, requestId: "second-sub" }));
+  f.state = { ...prState, headSha: nextHead, updatedAt: later };
+  f.events.push(event(1, pr, { action: "synchronize", headSha: nextHead }));
+  await f.consume();
+  f.state = prState;
+  f.bus.ackDelivery(f.deliveries[0]);
+  f.events.push(event(2, secondPR, { headSha: head }));
+  await f.consume();
+  assert.equal(f.deliveries.length, 2);
+  const oldReceipts = f.deliveries.map((delivery) => {
+    // Seed the pre-upgrade representation, including a delayed opened(A) observed on live head B.
+    const eventKey = stableKey(repo.id, "pull_request", delivery.ref.object.number, "pull_request", "head", nextHead);
+    const deliveryRequestId = stableKey("delivery", delivery.transactionId, eventKey);
+    const payload = { ...delivery, eventKey, deliveryRequestId, state: { ...prState, headSha: nextHead, updatedAt: later } };
+    const { deliveryId, transactionId, role, sessionId, generation } = delivery;
+    const ack = { deliveryRequestId, deliveryId, eventKey, transactionId, role, sessionId, generation };
+    const db = new DatabaseSync(f.database);
+    try {
+      db.prepare("UPDATE event_deliveries SET deliveryRequestId = ?, eventKey = ?, payload = ?, receipt = ? WHERE deliveryRequestId = ?")
+        .run(deliveryRequestId, eventKey, JSON.stringify(payload), JSON.stringify(ack), delivery.deliveryRequestId);
+      db.prepare("UPDATE event_inbox SET event = ?, state = ? WHERE deliveryId = ?")
+        .run(JSON.stringify({ deliveryId, eventKey, name: delivery.name, action: delivery.action }), JSON.stringify(payload.state), deliveryId);
+    } finally { db.close(); }
+    return ack;
+  });
+  f.reopen();
+  assert.deepEqual(f.bus.ackDelivery(oldReceipts[0]), oldReceipts[0]);
+  f.state = { ...prState, headSha: nextHead, updatedAt: later };
+  f.events.push(event(3, pr, { action: "synchronize", headSha: nextHead }),
+    event(4, secondPR, { action: "synchronize", headSha: nextHead }));
+  await f.consume();
+  assert.deepEqual(f.deliveries.map(({ deliveryId }) => deliveryId), ["delivery-1", "delivery-2", "delivery-4"]);
+  assert.deepEqual(readRows(f.database, "SELECT deliveryRequestId FROM event_deliveries ORDER BY rowid"),
+    [...oldReceipts, f.deliveries[2]].map(({ deliveryRequestId }) => ({ deliveryRequestId })));
+  const { subscriptionId } = f.bus.subscribe(registration);
+  f.bus.unsubscribe({ ...registration, requestId: "unsubscribe", subscriptionId, reason: "finished", evidenceRef: "receipt:done" });
+  f.events.push(event(5, pr, { action: "synchronize", headSha: nextHead }));
+  await f.consume();
+  assert.equal(f.routes.length, 0);
+  assert.deepEqual(readRows(f.database, "SELECT requestId FROM event_routes"), []);
 });
 
 test("a delayed opened pointer on the old head leaves the current synchronize available for direct delivery", async (context) => {

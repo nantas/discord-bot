@@ -3,7 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { resolveSecret, type NativeConfig, type openNativeState } from "./native_config.ts";
 import { GitHubObjectUnavailable } from "./event_github.ts";
 import { createRelayTransport, RelayCursorError, type RelayTransport } from "./event_relay.ts";
-import { eventIdentity, freezeEnvelope, isIssueTransition, isStale, issueFingerprint, routeIssue, stableKey,
+import { eventIdentity, freezeEnvelope, isIssueTransition, isStale, issueFingerprint, legacyPullRequestHeadKey, routeIssue, stableKey,
   type Decision, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
 import { accepts, EventStore, type Delivery, type DeliveryAck, type InboxRow, type ReviewClaim, type ReviewReceipt,
   type RouteIntent, type Subscribe, type Unsubscribe } from "./event_store.ts";
@@ -214,8 +214,10 @@ export class EventBus {
           if (!this.store.finishReplay(sub)) return;
           for (const row of this.store.replayEvents(sub)) {
             const pointer = JSON.parse(row.pointer) as EventPointer;
-            const event = JSON.parse(row.event!) as ReturnType<typeof eventIdentity>;
+            const storedEvent = JSON.parse(row.event!) as ReturnType<typeof eventIdentity>;
             const observed = JSON.parse(row.state!) as ObjectState;
+            const event = legacyPullRequestHeadKey(pointer, observed) === storedEvent.eventKey
+              ? eventIdentity(pointer, observed, 0) : storedEvent;
             const oldHead = state.kind === "pull_request" && observed.kind === "pull_request" &&
               pointer.event === "pull_request" && (pointer.action === "opened" || pointer.action === "synchronize") &&
               observed.headSha !== state.headSha;
@@ -249,10 +251,12 @@ export class EventBus {
         if (!workflow) continue;
         if (intent.envelope?.object.kind === "pull_request") {
           const current = await this.current(intent.ref, workflow, signal);
-          const oldCloseRound = intent.event.name === "pull_request" && intent.event.action === "closed" &&
-            (intent.state.kind !== "pull_request" || current.kind !== "pull_request" || current.state !== "closed" ||
-              current.closedAt !== intent.pointer.closed_at || current.merged !== intent.pointer.merged);
-          if (current.kind !== "pull_request" || current.headSha !== intent.envelope.object.headSha || oldCloseRound) {
+          // A delayed opened webhook may first be observed while closed and enter lifecycle review.
+          // An opened route frozen while open expires if its live lifecycle changes before launch.
+          const closedAfterOpening = intent.event.name === "pull_request" && intent.event.action === "opened" &&
+            intent.state.state === "open" && current.state === "closed";
+          if (current.kind !== "pull_request" || current.headSha !== intent.envelope.object.headSha ||
+            closedAfterOpening || isStale(intent.pointer, current)) {
             this.store.finishRoute(intent.requestId, "stale");
             continue;
           }
@@ -309,7 +313,7 @@ export class EventBus {
       const subscriptions = this.store.matching(row, ref, event);
       if (subscriptions.length) {
         for (const sub of subscriptions) this.store.deliver(sub, ref, state, event, pointer, row.position);
-      } else if (!this.store.wasDelivered(event.eventKey)) {
+      } else if (!this.store.wasDelivered(event.eventKey, pointer, state)) {
         const decision: Decision = state.kind === "issue" ? routeIssue(workflow, state) : {
           action: workflow.pullRequest.unsubscribed, description: workflow.actions.REVIEW, route: { configRevision: workflow.configRevision },
         };
