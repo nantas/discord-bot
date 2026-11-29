@@ -134,7 +134,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
   const fetchRepository: typeof fetch = async (input, options) => {
     const request = input instanceof Request ? input : undefined;
     const url = new URL(input instanceof Request ? input.url : input);
-    const repo = /^\/repos\/([a-z\d-]+\/[a-z\d_.-]+)\//.exec(url.pathname)?.[1];
+    const repo = /^\/repos\/([a-z\d-]+\/[a-z\d_.-]+)(?:\/|$)/.exec(url.pathname)?.[1];
     const installation = repo && installations.get(repo);
     if (url.origin !== api || url.username || url.password || !repo || !installation || (options?.method ?? request?.method ?? "GET") !== "GET") {
       throw new Error("GitHub 请求超出已验证的只读仓库范围");

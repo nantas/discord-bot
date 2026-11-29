@@ -1,0 +1,380 @@
+import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import type { EventPointer } from "./relay/pointer.ts";
+import { RelayCursorError, type SequencedEvent } from "./event_relay.ts";
+import { issueFingerprint, stableKey, type Decision, type DispatchEnvelope, type EventIdentity, type IssueState,
+  type ObjectRef, type ObjectState, type Role } from "./event_router.ts";
+
+export type Target = { transactionId: string; role: Role; sessionId: string; generation: number };
+export type EventFilter = { event: string; actions: string[] };
+// replayAfter is the durable transaction cursor captured before the object could produce events.
+export type Subscribe = Target & ObjectRef & { requestId: string; eventActions: EventFilter[]; replayAfter: number };
+export type Unsubscribe = Target & { requestId: string; subscriptionId: string; reason: string; evidenceRef: string };
+export type SubscriptionReceipt = { subscriptionId: string; activationSequence: number };
+export type UnsubscriptionReceipt = { subscriptionId: string; deactivationSequence: number };
+export type Delivery = Target & EventIdentity & {
+  deliveryRequestId: string; subscriptionId: string; ref: ObjectRef; state: ObjectState; pointer: EventPointer;
+};
+export type DeliveryAck = Target & Pick<Delivery, "deliveryRequestId" | "deliveryId" | "eventKey">;
+export type RouteIntent = {
+  requestId: string; ref: ObjectRef; state: ObjectState; event: EventIdentity;
+  decision: Decision; pointer: EventPointer; envelope?: DispatchEnvelope;
+};
+export type ReviewRef = { repositoryId: number; prNumber: number; headSha: string };
+export type ReviewReceipt = { reviewId: number };
+export type ReviewClaim = ReviewRef & { reviewKey: string; transactionId: string };
+
+type Cursor = { consumerId: string; persisted: number; acknowledged: number };
+export type InboxRow = {
+  position: number; sequence: number | null; pointer: string; status: string; event: string | null; state: string | null;
+};
+export type Subscription = Target & SubscriptionReceipt & {
+  repositoryId: number; repository: string; objectKind: ObjectRef["object"]["kind"]; objectNumber: number;
+  eventActions: string; activationPosition: number; replayAfter: number; deactivationPosition: number | null;
+};
+export type IssueSnapshot = {
+  repositoryId: number; repository: string; number: number; revision: number; fingerprint: string;
+  value: string | null; dueAt: number | null;
+};
+
+type ReviewRow = { transactionId: string; reviewKey: string; status: "claimed" | "publishing" | "published"; receipt: string | null };
+
+export class EventStore {
+  private readonly db: DatabaseSync;
+
+  constructor(path: string, consumerId: string) {
+    this.db = new DatabaseSync(path);
+    try {
+      this.db.exec(`
+        PRAGMA busy_timeout = 5000;
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = FULL;
+        CREATE TABLE IF NOT EXISTS event_cursor (
+          singleton INTEGER PRIMARY KEY CHECK (singleton = 1), consumerId TEXT NOT NULL,
+          persisted INTEGER NOT NULL DEFAULT 0, acknowledged INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS event_inbox (
+          position INTEGER PRIMARY KEY, sequence INTEGER UNIQUE, deliveryId TEXT NOT NULL,
+          repositoryId INTEGER NOT NULL, objectKind TEXT NOT NULL, objectNumber INTEGER,
+          pointer TEXT NOT NULL, status TEXT NOT NULL, event TEXT, state TEXT
+        ) STRICT;
+        CREATE UNIQUE INDEX IF NOT EXISTS event_inbox_delivery ON event_inbox(deliveryId) WHERE status <> 'duplicate';
+        CREATE INDEX IF NOT EXISTS event_inbox_pending ON event_inbox(position) WHERE status = 'pending';
+        CREATE INDEX IF NOT EXISTS event_inbox_object ON event_inbox(repositoryId, objectKind, objectNumber, sequence);
+        CREATE TABLE IF NOT EXISTS event_subscriptions (
+          subscriptionId TEXT PRIMARY KEY, repositoryId INTEGER NOT NULL, repository TEXT NOT NULL,
+          objectKind TEXT NOT NULL, objectNumber INTEGER NOT NULL, transactionId TEXT NOT NULL,
+          role TEXT NOT NULL, sessionId TEXT NOT NULL, generation INTEGER NOT NULL, eventActions TEXT NOT NULL,
+          activationSequence INTEGER NOT NULL, activationPosition INTEGER NOT NULL, replayAfter INTEGER NOT NULL,
+          deactivationSequence INTEGER, deactivationPosition INTEGER, state TEXT NOT NULL, replayPending INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS event_subscriptions_object ON event_subscriptions(repositoryId, objectKind, objectNumber);
+        CREATE INDEX IF NOT EXISTS event_subscriptions_replaying ON event_subscriptions(transactionId) WHERE replayPending = 1;
+        CREATE TABLE IF NOT EXISTS event_callback_receipts (
+          transactionId TEXT NOT NULL, requestId TEXT NOT NULL, payload TEXT NOT NULL, receipt TEXT NOT NULL,
+          PRIMARY KEY(transactionId, requestId)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS event_deliveries (
+          deliveryRequestId TEXT PRIMARY KEY, transactionId TEXT NOT NULL, eventKey TEXT NOT NULL,
+          payload TEXT NOT NULL, ordering INTEGER NOT NULL, receipt TEXT, stale INTEGER NOT NULL DEFAULT 0,
+          UNIQUE(transactionId, eventKey)
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS event_deliveries_event ON event_deliveries(eventKey);
+        CREATE INDEX IF NOT EXISTS event_deliveries_pending ON event_deliveries(transactionId, ordering) WHERE receipt IS NULL AND stale = 0;
+        CREATE TABLE IF NOT EXISTS event_routes (
+          routeKey TEXT PRIMARY KEY, eventKey TEXT NOT NULL, requestId TEXT NOT NULL UNIQUE, payload TEXT NOT NULL,
+          action TEXT NOT NULL, status TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS event_routes_event ON event_routes(eventKey);
+        CREATE INDEX IF NOT EXISTS event_routes_pending ON event_routes(action) WHERE status = 'pending';
+        CREATE TABLE IF NOT EXISTS event_reviews (
+          repositoryId INTEGER NOT NULL, prNumber INTEGER NOT NULL, headSha TEXT NOT NULL,
+          transactionId TEXT NOT NULL, reviewKey TEXT NOT NULL UNIQUE, status TEXT NOT NULL, receipt TEXT,
+          PRIMARY KEY(repositoryId, prNumber, headSha)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS event_issue_snapshots (
+          repositoryId INTEGER NOT NULL, repository TEXT NOT NULL, number INTEGER NOT NULL,
+          revision INTEGER NOT NULL DEFAULT 0, fingerprint TEXT NOT NULL DEFAULT '', value TEXT, dueAt INTEGER,
+          PRIMARY KEY(repositoryId, number)
+        ) STRICT;
+      `);
+      this.db.prepare("INSERT INTO event_cursor (singleton, consumerId) VALUES (1, ?) ON CONFLICT DO NOTHING").run(consumerId);
+      if (this.cursor().consumerId !== consumerId) throw new Error("event_consumer_identity_mismatch");
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  close(): void { this.db.close(); }
+
+  atomic<T>(run: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = run();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  cursor(): Cursor {
+    return this.db.prepare("SELECT consumerId, persisted, acknowledged FROM event_cursor").get() as Cursor;
+  }
+
+  private position(): number {
+    return this.db.prepare("SELECT coalesce(max(position), 0) AS value FROM event_inbox").get()!.value as number;
+  }
+
+  private insertEvent(pointer: EventPointer, sequence: number | null): void {
+    const seen = this.db.prepare("SELECT 1 FROM event_inbox WHERE deliveryId = ? AND status <> 'duplicate'").get(pointer.deliveryId);
+    this.db.prepare(`INSERT INTO event_inbox (sequence, deliveryId, repositoryId, objectKind, objectNumber, pointer, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(sequence, pointer.deliveryId, pointer.repository.id, pointer.object.kind,
+        "number" in pointer.object ? pointer.object.number : null, JSON.stringify(pointer), seen ? "duplicate" : "pending");
+  }
+
+  commitPage(after: number, events: SequencedEvent[]): number {
+    return this.atomic(() => {
+      if (this.cursor().persisted !== after) throw new Error("event_cursor_changed");
+      let sequence = after;
+      for (const { sequence: next, ...pointer } of events) {
+        if (next !== ++sequence) throw new RelayCursorError("sequence_gap", sequence);
+        this.insertEvent(pointer, next);
+      }
+      this.db.prepare("UPDATE event_cursor SET persisted = ?").run(sequence);
+      return sequence;
+    });
+  }
+
+  acknowledge(sequence: number): void {
+    const result = this.db.prepare("UPDATE event_cursor SET acknowledged = max(acknowledged, ?) WHERE persisted >= ?").run(sequence, sequence);
+    if (!result.changes) throw new Error("event_ack_not_persisted");
+  }
+
+  pendingEvents(): InboxRow[] {
+    return this.db.prepare("SELECT * FROM event_inbox WHERE status = 'pending' ORDER BY position LIMIT 100").all() as InboxRow[];
+  }
+
+  finish(row: InboxRow, status: string, event?: EventIdentity, state?: ObjectState): void {
+    this.db.prepare("UPDATE event_inbox SET status = ?, event = ?, state = ? WHERE position = ? AND status = 'pending'")
+      .run(status, event ? JSON.stringify(event) : null, state ? JSON.stringify(state) : null, row.position);
+  }
+
+  private callback<T>(target: Target & { requestId: string }, payload: object, apply: () => T): T {
+    return this.atomic(() => {
+      const prior = this.db.prepare("SELECT payload, receipt FROM event_callback_receipts WHERE transactionId = ? AND requestId = ?")
+        .get(target.transactionId, target.requestId);
+      const serialized = JSON.stringify(payload);
+      if (prior) {
+        if (prior.payload !== serialized) throw new Error("callback_request_conflict");
+        return JSON.parse(prior.receipt as string) as T;
+      }
+      const receipt = apply();
+      this.db.prepare("INSERT INTO event_callback_receipts VALUES (?, ?, ?, ?)")
+        .run(target.transactionId, target.requestId, serialized, JSON.stringify(receipt));
+      return receipt;
+    });
+  }
+
+  subscribe(input: Subscribe): SubscriptionReceipt {
+    const { repository, object, transactionId, role, sessionId, generation } = input;
+    const filters = new Map<string, Set<string>>();
+    for (const { event, actions } of input.eventActions) {
+      const all = filters.get(event) ?? new Set<string>();
+      actions.forEach((action) => all.add(action));
+      filters.set(event, all);
+    }
+    const eventActions = [...filters.keys()].sort().map((event) => ({ event, actions: [...filters.get(event)!].sort() }));
+    return this.callback(input, ["subscribe", repository.id, repository.fullName, object.kind, object.number,
+      role, sessionId, generation, eventActions, input.replayAfter], () => {
+      const activationSequence = this.cursor().persisted;
+      const { replayAfter } = input;
+      if (replayAfter > activationSequence) throw new Error("subscription_replay_cursor_ahead");
+      const subscriptionId = randomUUID();
+      this.db.prepare(`INSERT INTO event_subscriptions (subscriptionId, repositoryId, repository, objectKind, objectNumber,
+        transactionId, role, sessionId, generation, eventActions, activationSequence, activationPosition, replayAfter, state, replayPending)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1)`)
+        .run(subscriptionId, repository.id, repository.fullName, object.kind, object.number, transactionId, role,
+          sessionId, generation, JSON.stringify(eventActions), activationSequence, this.position(), replayAfter);
+      return { subscriptionId, activationSequence };
+    });
+  }
+
+  unsubscribe(input: Unsubscribe): UnsubscriptionReceipt {
+    const { subscriptionId, transactionId, role, sessionId, generation, reason, evidenceRef } = input;
+    return this.callback(input, ["unsubscribe", subscriptionId, role, sessionId, generation, reason, evidenceRef], () => {
+      const deactivationSequence = this.cursor().persisted;
+      const result = this.db.prepare(`UPDATE event_subscriptions SET state = 'inactive', deactivationSequence = ?,
+        deactivationPosition = ?, replayPending = 0 WHERE subscriptionId = ? AND transactionId = ? AND role = ?
+        AND sessionId = ? AND generation = ? AND state = 'active'`)
+        .run(deactivationSequence, this.position(), subscriptionId, transactionId, role, sessionId, generation);
+      if (!result.changes) throw new Error("subscription_binding_mismatch");
+      return { subscriptionId, deactivationSequence };
+    });
+  }
+
+  matching(row: InboxRow, ref: ObjectRef, event: EventIdentity): Subscription[] {
+    const matches = this.db.prepare(`SELECT * FROM event_subscriptions WHERE repositoryId = ? AND repository = ?
+      AND objectKind = ? AND objectNumber = ? AND (deactivationPosition IS NULL OR deactivationPosition >= ?)
+      AND (activationPosition < ? OR (replayAfter < ? AND activationSequence >= ?))
+      ORDER BY CASE role WHEN 'execution' THEN 0 ELSE 1 END, generation DESC, rowid DESC`)
+      .all(ref.repository.id, ref.repository.fullName, ref.object.kind, ref.object.number, row.position,
+        row.position, row.sequence, row.sequence) as Subscription[];
+    return matches.filter((subscription) => accepts(subscription, event));
+  }
+
+  pendingReplays(): Subscription[] {
+    return this.db.prepare("SELECT * FROM event_subscriptions WHERE replayPending = 1 AND state = 'active' ORDER BY rowid")
+      .all() as Subscription[];
+  }
+
+  replayEvents(sub: Subscription): InboxRow[] {
+    return this.db.prepare(`SELECT * FROM event_inbox WHERE repositoryId = ? AND objectKind = ? AND objectNumber = ?
+      AND sequence > ? AND sequence <= ? AND status = 'processed' ORDER BY sequence`)
+      .all(sub.repositoryId, sub.objectKind, sub.objectNumber, sub.replayAfter, sub.activationSequence) as InboxRow[];
+  }
+
+  replayReady(sub: Subscription): boolean {
+    return !this.db.prepare(`SELECT 1 FROM event_inbox WHERE status = 'pending' AND repositoryId = ?
+      AND objectKind = ? AND objectNumber = ? AND sequence > ? AND sequence <= ? LIMIT 1`)
+      .get(sub.repositoryId, sub.objectKind, sub.objectNumber, sub.replayAfter, sub.activationSequence);
+  }
+
+  finishReplay(sub: Subscription): boolean {
+    return !!this.db.prepare("UPDATE event_subscriptions SET replayPending = 0 WHERE subscriptionId = ? AND replayPending = 1")
+      .run(sub.subscriptionId).changes;
+  }
+
+  deliver(sub: Subscription, ref: ObjectRef, state: ObjectState, event: EventIdentity, pointer: EventPointer, ordering: number): void {
+    const { subscriptionId, transactionId, role, sessionId, generation } = sub;
+    if (transactionId === stableKey("transaction", event.eventKey) &&
+      this.db.prepare("SELECT 1 FROM event_routes WHERE eventKey = ?").get(event.eventKey)) return;
+    const deliveryRequestId = stableKey("delivery", transactionId, event.eventKey);
+    const delivery: Delivery = { ...event, subscriptionId, transactionId, role, sessionId, generation, deliveryRequestId, ref, state, pointer };
+    this.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(transactionId, eventKey) DO UPDATE SET stale = 0, ordering = excluded.ordering
+      WHERE event_deliveries.stale = 1 AND event_deliveries.receipt IS NULL`)
+      .run(deliveryRequestId, transactionId, event.eventKey, JSON.stringify(delivery), ordering);
+  }
+
+  wasDelivered(eventKey: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM event_deliveries WHERE eventKey = ? LIMIT 1").get(eventKey);
+  }
+
+  pendingDeliveries(): Delivery[] {
+    return (this.db.prepare(`SELECT payload FROM (
+      SELECT payload, ordering, row_number() OVER (PARTITION BY transactionId ORDER BY ordering, rowid) AS rank
+      FROM event_deliveries AS delivery WHERE receipt IS NULL AND stale = 0
+      AND NOT EXISTS (SELECT 1 FROM event_subscriptions WHERE replayPending = 1 AND transactionId = delivery.transactionId)
+    ) WHERE rank = 1 ORDER BY ordering`).all())
+      .map((row) => JSON.parse(row.payload as string) as Delivery);
+  }
+
+  staleDelivery(deliveryRequestId: string): void {
+    this.db.prepare("UPDATE event_deliveries SET stale = 1 WHERE deliveryRequestId = ? AND receipt IS NULL")
+      .run(deliveryRequestId);
+  }
+
+  ackDelivery(ack: DeliveryAck): DeliveryAck {
+    return this.atomic(() => {
+      const row = this.db.prepare("SELECT payload, receipt FROM event_deliveries WHERE deliveryRequestId = ?").get(ack.deliveryRequestId);
+      if (!row) throw new Error("delivery_receipt_mismatch");
+      const delivery = JSON.parse(row.payload as string) as Delivery;
+      const { deliveryRequestId, deliveryId, eventKey, transactionId, role, sessionId, generation } = delivery;
+      const receipt = { deliveryRequestId, deliveryId, eventKey, transactionId, role, sessionId, generation };
+      if ((Object.keys(receipt) as (keyof DeliveryAck)[]).some((field) => receipt[field] !== ack[field])) {
+        throw new Error("delivery_receipt_mismatch");
+      }
+      if (row.receipt === null) this.db.prepare("UPDATE event_deliveries SET receipt = ? WHERE deliveryRequestId = ?")
+        .run(JSON.stringify(receipt), deliveryRequestId);
+      return receipt;
+    });
+  }
+
+  route(intent: RouteIntent): void {
+    const status = intent.decision.action === "SILENT" ? "complete" : "pending";
+    const { state, ref, event } = intent;
+    const routeKey = state.kind === "pull_request" && state.state === "open"
+      ? stableKey("review-route", ref.repository.id, ref.object.number, state.headSha)
+      : event.eventKey;
+    this.db.prepare(`INSERT INTO event_routes VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT DO UPDATE SET status = excluded.status WHERE event_routes.status = 'stale'`)
+      .run(routeKey, event.eventKey, intent.requestId, JSON.stringify(intent), intent.decision.action, status);
+  }
+
+  pendingRoutes(actions: readonly Decision["action"][]): RouteIntent[] {
+    return this.db.prepare("SELECT payload FROM event_routes WHERE status = 'pending' AND action IN (SELECT value FROM json_each(?)) ORDER BY rowid")
+      .all(JSON.stringify(actions))
+      .map((row) => JSON.parse(row.payload as string) as RouteIntent);
+  }
+
+  finishRoute(requestId: string, status: "complete" | "stale"): void {
+    this.db.prepare("UPDATE event_routes SET status = ? WHERE requestId = ? AND status = 'pending'").run(status, requestId);
+  }
+
+  watchIssue(ref: ObjectRef, now: number): void {
+    this.db.prepare(`INSERT INTO event_issue_snapshots (repositoryId, repository, number, dueAt) VALUES (?, ?, ?, ?)
+      ON CONFLICT DO NOTHING`).run(ref.repository.id, ref.repository.fullName, ref.object.number, now);
+  }
+
+  dueIssues(now: number): IssueSnapshot[] {
+    return this.db.prepare("SELECT * FROM event_issue_snapshots WHERE dueAt <= ? ORDER BY dueAt").all(now) as IssueSnapshot[];
+  }
+
+  snapshot(ref: ObjectRef, state: IssueState, dueAt: number): { revision: number; changed: boolean; baseline: boolean } {
+    const fingerprint = issueFingerprint(state);
+    const row = this.db.prepare("SELECT * FROM event_issue_snapshots WHERE repositoryId = ? AND number = ?")
+      .get(ref.repository.id, ref.object.number) as IssueSnapshot;
+    const baseline = row.value === null;
+    const previous = row.value === null ? undefined : JSON.parse(row.value) as IssueState;
+    if (previous && Date.parse(previous.updatedAt) > Date.parse(state.updatedAt)) throw new Error("stale_github_issue_snapshot");
+    const changed = row.fingerprint !== fingerprint;
+    const revision = row.revision + Number(changed);
+    this.db.prepare(`UPDATE event_issue_snapshots SET repository = ?, revision = ?, fingerprint = ?, value = ?, dueAt = ?
+      WHERE repositoryId = ? AND number = ?`).run(ref.repository.fullName, revision, fingerprint, JSON.stringify(state),
+        state.state === "open" ? dueAt : null,
+        ref.repository.id, ref.object.number);
+    return { revision, changed, baseline };
+  }
+
+  queueSnapshot(ref: ObjectRef, state: IssueState, revision: number, now: number): void {
+    this.insertEvent({ ...ref, deliveryId: stableKey("snapshot", ref.repository.id, ref.object.number, revision),
+      receivedAt: new Date(now).toISOString(), event: "issue_snapshot", action: "changed", updatedAt: state.updatedAt }, null);
+    const position = this.position();
+    this.db.prepare("UPDATE event_inbox SET state = ?, event = ? WHERE position = ?")
+      .run(JSON.stringify(state), String(revision), position);
+  }
+
+  hasPublishedReview(ref: ReviewRef): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM event_reviews WHERE repositoryId = ? AND prNumber = ?
+      AND headSha = ? AND status = 'published'`).get(ref.repositoryId, ref.prNumber, ref.headSha);
+  }
+
+  claimReview(ref: ReviewRef, transactionId: string): ReviewRow {
+    const reviewKey = stableKey("review", ref.repositoryId, ref.prNumber, ref.headSha);
+    this.db.prepare("INSERT INTO event_reviews VALUES (?, ?, ?, ?, ?, 'claimed', NULL) ON CONFLICT DO NOTHING")
+      .run(ref.repositoryId, ref.prNumber, ref.headSha, transactionId, reviewKey);
+    return this.db.prepare("SELECT transactionId, reviewKey, status, receipt FROM event_reviews WHERE reviewKey = ?")
+      .get(reviewKey) as ReviewRow;
+  }
+
+  markPublishing(reviewKey: string): void {
+    const result = this.db.prepare("UPDATE event_reviews SET status = 'publishing' WHERE reviewKey = ? AND status = 'claimed'").run(reviewKey);
+    if (!result.changes) throw new Error("review_claim_changed");
+  }
+
+  retryReview(reviewKey: string): void {
+    this.db.prepare("UPDATE event_reviews SET status = 'claimed' WHERE reviewKey = ? AND status = 'publishing'").run(reviewKey);
+  }
+
+  finishReview(reviewKey: string, receipt: ReviewReceipt): void {
+    this.db.prepare("UPDATE event_reviews SET status = 'published', receipt = ? WHERE reviewKey = ? AND status = 'publishing'")
+      .run(JSON.stringify(receipt), reviewKey);
+  }
+}
+
+export function accepts(sub: Subscription, event: EventIdentity): boolean {
+  return (JSON.parse(sub.eventActions) as EventFilter[]).some((filter) => filter.event === event.name && filter.actions.includes(event.action));
+}
