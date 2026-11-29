@@ -19,6 +19,8 @@ import { projectChannels, type ProjectChannel } from "./project_channels.ts";
 import { openProjectFeed } from "./project_feed.ts";
 import { runProjectPoll } from "./project_poll.ts";
 import { loadProjectPrompts } from "./project_prompts.ts";
+import type { startWebConsole } from "./web/server.ts";
+import { renderWebConsolePage } from "./web/ui.ts";
 
 function errorName(error: unknown): string {
   return error instanceof Error ? error.name : "Unknown error";
@@ -37,6 +39,7 @@ let eventBus: EventBus | undefined;
 let eventTask: Promise<void> | undefined;
 let durableTask: Promise<void> | undefined;
 let callbacks: Awaited<ReturnType<typeof openDurableCallbacks>> | undefined;
+let webConsole: Awaited<ReturnType<typeof startWebConsole>> | undefined;
 let agent: Awaited<ReturnType<typeof openProjectAgent>> | undefined;
 let client: Client | undefined;
 let finishQuestions: (() => Promise<unknown>) | undefined;
@@ -51,9 +54,16 @@ function stop() {
   stopping = true;
   void exitAfterCleanup(async () => {
     try {
-      if (finishQuestions) questionsDone = Promise.race([finishQuestions(), sleep(5_000, undefined, { ref: false })]);
-      await questionsDone;
-      await Promise.allSettled([pollTask, eventTask, durableTask, callbacks?.close()]);
+      const [viewer, runtime] = await Promise.allSettled([
+        webConsole?.close(),
+        (async () => {
+          if (finishQuestions) questionsDone = Promise.race([finishQuestions(), sleep(5_000, undefined, { ref: false })]);
+          await questionsDone;
+          await Promise.allSettled([pollTask, eventTask, durableTask, callbacks?.close()]);
+        })(),
+      ]);
+      if (viewer.status === "rejected") throw viewer.reason;
+      if (runtime.status === "rejected") throw runtime.reason;
     } finally {
       try {
         await agent?.close();
@@ -126,7 +136,8 @@ async function main() {
   let durable: DurableRuntime | undefined;
   if (nativeSettings && state && githubFetcher) {
     const { config } = nativeSettings;
-    const { resolveSecret } = await import("./native_config.ts");
+    const { resolveSecret, resolveOperatorSecret } = await import("./native_config.ts");
+    const { secretRef: viewerSecretRef, operatorSecretRef } = config.instance.web;
     const [{ openNativeEventBus }, { createGitHubObjectReader, createGitHubReviewReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createPublishedReviewReader, createReviewPublicationReconciler }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
     const readObject = createGitHubObjectReader(githubFetcher, undefined, true);
     const reported = new Map<string, string>();
@@ -152,7 +163,20 @@ async function main() {
       reconcileReviewPublication: createReviewPublicationReconciler(githubFetcher, githubFetcher.isReviewAuthor), presentation: createDurablePresentation(store, config, discordPresentationPort(discord)),
       runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000), openBucket: projectAgent.openBucket });
     callbacks = await openDurableCallbacks(runtime, { ...config.global.callbackListener,
-      operatorSecret: () => resolveSecret(config.instance.web.secretRef) });
+      operatorSecret: operatorSecretRef ? () => {
+        const secret = resolveOperatorSecret(operatorSecretRef, viewerSecretRef);
+        webConsole?.registerRedactionSecret(secret);
+        return secret;
+      } : undefined });
+    const { startWebConsole } = await import("./web/server.ts");
+    const relayRef = config.instance.relay.secretRef;
+    const relaySecret = relayRef.startsWith("env:") ? process.env[relayRef.slice(4)] : () => resolveSecret(relayRef);
+    shutdown.signal.throwIfAborted();
+    webConsole = await startWebConsole({ ...config.global.webListener,
+      viewerSecret: () => resolveSecret(viewerSecretRef), operatorSecret: operatorSecretRef ? () => resolveSecret(operatorSecretRef) : undefined,
+      redactionSecrets: [relaySecret, token, env.MAGPIE_API_KEY?.trim(), githubToken],
+      stateDir: state.directory, statePath, renderPage: renderWebConsolePage });
+    shutdown.signal.throwIfAborted();
     discord.on(Events.InteractionCreate, (interaction) => {
       if (shutdown.signal.aborted || !interaction.isButton()) return;
       const command = parseApprovalButton(interaction.customId);

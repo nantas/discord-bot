@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import type { SQLInputValue } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { issueFingerprint, stableKey, type DispatchEnvelope, type ObjectRef, type ObjectState } from "./event_router.ts";
 import type { EventStore, ReviewReceipt, ReviewRef, RouteIntent, Target } from "./event_store.ts";
 
@@ -182,11 +182,13 @@ export class DurableStore {
     this.run("UPDATE ledger_revision SET version = version + 1");
   }
 
-  ledger() {
-    const version = this.get("SELECT version FROM ledger_revision")!.version as number;
-    const entries = this.events.db.prepare("SELECT * FROM active_ledger ORDER BY rowid").all() as LedgerEntry[];
+  static readLedger(db: DatabaseSync) {
+    const version = db.prepare("SELECT version FROM ledger_revision").get()!.version as number;
+    const entries = db.prepare("SELECT * FROM active_ledger ORDER BY rowid").all() as LedgerEntry[];
     return { version, entries };
   }
+
+  ledger() { return DurableStore.readLedger(this.events.db); }
 
   private currentHour() { return new Date(this.now()).toISOString().slice(0, 13) + ":00:00Z"; }
 
@@ -311,7 +313,7 @@ export class DurableStore {
   }
 
   issueToken(tx: Target, scopes: readonly Scope[] = callbackScopes): string {
-    const token = randomBytes(32).toString("base64url");
+    const token = `dcb_cap_${randomBytes(32).toString("base64url")}`;
     this.run(`INSERT INTO transaction_capabilities VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(transactionId, generation, role, sessionId)
       DO UPDATE SET digest = excluded.digest, scopes = excluded.scopes`, tx.transactionId, tx.generation, tx.role,
     tx.sessionId, digest(token), JSON.stringify(scopes));
