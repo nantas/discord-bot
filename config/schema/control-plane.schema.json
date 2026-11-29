@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "bucketSeconds", "discordPresentation", "webListener", "callbackListener", "transaction", "relayTransport"],
+  "$defs": {
+    "seconds": {"type": "integer", "minimum": 1},
+    "listener": {
+      "type": "object", "additionalProperties": false, "required": ["host", "port"],
+      "properties": {"host": {"const": "127.0.0.1"}, "port": {"type": "integer", "minimum": 1024, "maximum": 65535}}
+    }
+  },
+  "properties": {
+    "version": {"const": 1},
+    "bucketSeconds": {"const": 3600},
+    "discordPresentation": {
+      "type": "object", "additionalProperties": false, "required": ["mode", "timezone", "hourlyThreads"],
+      "properties": {
+        "mode": {"enum": ["daily", "channel"], "default": "daily"},
+        "timezone": {"type": "string", "minLength": 1},
+        "hourlyThreads": {
+          "type": "object", "additionalProperties": false, "required": ["enabled"],
+          "properties": {"enabled": {"type": "boolean", "default": false}}
+        }
+      }
+    },
+    "webListener": {"$ref": "#/$defs/listener"},
+    "callbackListener": {"$ref": "#/$defs/listener"},
+    "transaction": {
+      "type": "object", "additionalProperties": false,
+      "required": ["maxConcurrentTransactions", "leaseSeconds", "heartbeatSeconds", "dispatchTimeoutSeconds", "approvalTimeoutSeconds"],
+      "properties": {
+        "maxConcurrentTransactions": {"type": "integer", "minimum": 1},
+        "leaseSeconds": {"$ref": "#/$defs/seconds"},
+        "heartbeatSeconds": {"$ref": "#/$defs/seconds"},
+        "dispatchTimeoutSeconds": {"$ref": "#/$defs/seconds"},
+        "approvalTimeoutSeconds": {"$ref": "#/$defs/seconds"}
+      }
+    },
+    "relayTransport": {"enum": ["sse", "long-poll"]}
+  }
+}

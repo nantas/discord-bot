@@ -9,6 +9,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
 import { ConversationBusy, createRegistry, defineDoc, Harness, type ConversationId } from "@earendil-works/pi-durable";
+import { SQLITE_MIGRATIONS } from "@earendil-works/pi-durable/storage/sqlite";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
@@ -591,6 +592,41 @@ test("stores independent keyed sessions and replaces a missing legacy conversati
     }
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("upgrades a v1 Durable SQLite layout once and replays settled Q&A and announcements", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-durable-v1-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, "agent.sqlite3");
+  const signal = AbortSignal.timeout(10_000);
+  const question = githubQuestion("upgrade-ask", "owner/project", signal);
+  const batch = { batchId: "upgrade-batch", attempt: 1, kind: "announce" as const };
+  const summary = { ...batch, requestId: "announcement:upgrade-batch:1", repo: "owner/project", events: [], signal };
+  await withAgent(path, [fauxAssistantMessage("saved answer"), fauxAssistantMessage("saved summary")], async (agent) => {
+    assert.equal(await agent.ask(question), "saved answer");
+    assert.equal(await agent.summarize(summary), "saved summary");
+  });
+
+  // Reconstruct the real v1 task table with its original DDL and existing durable rows.
+  using legacy = new DatabaseSync(path);
+  const taskDdl = SQLITE_MIGRATIONS[0].statements.filter((sql) => /^(?:CREATE TABLE tasks\b|CREATE INDEX .*\bON tasks\b)/.test(sql));
+  assert.equal(taskDdl.length, 6);
+  legacy.exec("BEGIN; CREATE TEMP TABLE saved_tasks AS SELECT * FROM tasks; DROP TABLE tasks;");
+  for (const statement of taskDdl) legacy.exec(statement);
+  legacy.exec("INSERT INTO tasks SELECT * FROM saved_tasks; DROP TABLE saved_tasks; UPDATE durable_schema SET version = 1; COMMIT;");
+  assert.doesNotMatch(String(legacy.prepare("SELECT sql FROM sqlite_schema WHERE name = 'tasks'").get()?.sql), /sleeping/);
+  assert.ok(Number(legacy.prepare("SELECT count(*) AS count FROM tasks").get()?.count) > 0);
+
+  for (let restart = 0; restart < 2; restart++) {
+    await withAgent(path, [() => assert.fail("settled Durable work was already generated")], async (agent) => {
+      assert.equal(await agent.ask(question), "saved answer");
+      assert.deepEqual(await agent.inspectGeneration(batch, signal), { status: "settled", content: "saved summary" });
+      assert.equal(await agent.summarize(summary), "saved summary");
+    });
+    assert.equal(legacy.prepare("SELECT version FROM durable_schema").get()?.version, 2);
+    assert.match(String(legacy.prepare("SELECT sql FROM sqlite_schema WHERE name = 'tasks'").get()?.sql), /sleeping/);
+    assert.equal(legacy.prepare("PRAGMA quick_check").get()?.quick_check, "ok");
   }
 });
 

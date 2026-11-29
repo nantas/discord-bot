@@ -53,3 +53,25 @@ export function readBotSettings(path: string | undefined) {
   }
   return { env, channelRepos, askChannels };
 }
+
+export async function readNativeBotSettings(path: string) {
+  const { readNativeConfig, resolveSecret } = await import("./native_config.ts");
+  const config = readNativeConfig(path);
+  const { discord, magpie } = config.instance;
+  const channels = new Map<string, string[]>();
+  for (const workflow of config.workflows.values()) {
+    const id = discord.channelIds[workflow.discordChannel];
+    const repos = channels.get(id) ?? [];
+    repos.push(workflow.repository);
+    channels.set(id, repos);
+  }
+  const env: NodeJS.ProcessEnv = {
+    DISCORD_BOT_TOKEN: resolveSecret(discord.secretRef),
+    DISCORD_GUILD_ID: discord.guildId,
+    DISCORD_MODEL_PROVIDER: "magpie",
+    DISCORD_ASK_MODEL: magpie.model,
+    MAGPIE_BASE_URL: magpie.baseUrl,
+    MAGPIE_API_KEY: resolveSecret(magpie.secretRef),
+  };
+  return { config, env, channelRepos: Object.fromEntries(channels), askChannels: undefined };
+}

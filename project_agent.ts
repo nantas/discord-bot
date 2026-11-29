@@ -357,10 +357,24 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
   const registry = createRegistry();
   registry.install(extension);
   const storage = await openNodeSqliteStorage(statePath);
-  const harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
-  const root = await harness.root(BACKGROUND_CONTEXT);
-  const legacyConversations = await harness.snapshot(LegacyConversations, root.id, BACKGROUND_CONTEXT);
-  harness.resume();
+  let harness: Harness;
+  try {
+    harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  } catch (error) {
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+    throw error;
+  }
+  const { root, legacyConversations } = await (async () => {
+    try {
+      const root = await harness.root(BACKGROUND_CONTEXT);
+      const legacyConversations = await harness.snapshot(LegacyConversations, root.id, BACKGROUND_CONTEXT);
+      harness.resume();
+      return { root, legacyConversations };
+    } catch (error) {
+      await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+      throw error;
+    }
+  })();
 
   async function stopAsk(conversationId: ConversationId, submissionId: SubmissionId) {
     const context = BACKGROUND_CONTEXT;

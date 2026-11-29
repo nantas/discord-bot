@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "stateDir", "globalConfig", "workflowConfigs", "relay", "discord", "magpie", "web", "trustedRoots", "githubApps", "approverGroups"],
+  "$defs": {
+    "path": {"type": "string", "pattern": "^/[^\\u0000]+$"},
+    "text": {"type": "string", "minLength": 1},
+    "secretRef": {"type": "string", "pattern": "^(keychain|env):.+$"},
+    "id": {"type": "string", "pattern": "^[1-9][0-9]*$"}
+  },
+  "properties": {
+    "version": {"const": 1},
+    "stateDir": {"$ref": "#/$defs/path"},
+    "globalConfig": {"$ref": "#/$defs/path"},
+    "workflowConfigs": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/path"}},
+    "trustedRoots": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/path"}},
+    "githubApps": {
+      "type": "object",
+      "minProperties": 2,
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["ghProfile"],
+        "properties": {"ghProfile": {"$ref": "#/$defs/text"}}
+      }
+    },
+    "approverGroups": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["discordUserIds", "githubUserIds"],
+        "properties": {
+          "discordUserIds": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+          "githubUserIds": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}}
+        }
+      }
+    },
+    "relay": {
+      "type": "object", "additionalProperties": false, "required": ["baseUrl", "consumerId", "secretRef"],
+      "properties": {
+        "baseUrl": {"type": "string", "format": "uri", "pattern": "^https://"},
+        "consumerId": {"$ref": "#/$defs/text"},
+        "secretRef": {"$ref": "#/$defs/secretRef"}
+      }
+    },
+    "discord": {
+      "type": "object", "additionalProperties": false, "required": ["guildId", "channelIds", "secretRef"],
+      "properties": {
+        "guildId": {"$ref": "#/$defs/id"},
+        "channelIds": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/id"}},
+        "secretRef": {"$ref": "#/$defs/secretRef"}
+      }
+    },
+    "magpie": {
+      "type": "object", "additionalProperties": false, "required": ["baseUrl", "model", "secretRef"],
+      "properties": {
+        "baseUrl": {"type": "string", "format": "uri", "pattern": "^http://127[.]0[.]0[.]1(:[0-9]+)?/"},
+        "model": {"$ref": "#/$defs/text"},
+        "secretRef": {"$ref": "#/$defs/secretRef"}
+      }
+    },
+    "web": {
+      "type": "object", "additionalProperties": false, "required": ["secretRef"],
+      "properties": {"secretRef": {"$ref": "#/$defs/secretRef"}}
+    }
+  }
+}

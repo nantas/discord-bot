@@ -1,8 +1,9 @@
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Client, Events, GatewayIntentBits, type SendableChannels } from "discord.js";
 import { configureBotModels } from "./bot_models.ts";
 import { logReady } from "./bot_ready.ts";
-import { readBotSettings } from "./bot_settings.ts";
+import { readBotSettings, readNativeBotSettings } from "./bot_settings.ts";
 import { exitAfterCleanup } from "./bot_shutdown.ts";
 import { listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
 import { createAnnouncementPublisher } from "./discord_publish.ts";
@@ -22,14 +23,64 @@ function required(env: NodeJS.ProcessEnv, name: string) {
   return value;
 }
 
+const native = process.argv[2] === "--instance";
+const shutdown = new AbortController();
+let state: { close(): void } | undefined;
+let agent: Awaited<ReturnType<typeof openProjectAgent>> | undefined;
+let client: Client | undefined;
+let finishQuestions: (() => Promise<unknown>) | undefined;
+let questionsDone: Promise<unknown> | undefined;
+let pollTask: Promise<void> | undefined;
+let starting = true;
+let stopping = false;
+
+function stop() {
+  if (!shutdown.signal.aborted) shutdown.abort();
+  if (starting || stopping) return;
+  stopping = true;
+  void exitAfterCleanup(async () => {
+    try {
+      if (finishQuestions) questionsDone = Promise.race([finishQuestions(), sleep(5_000, undefined, { ref: false })]);
+      await questionsDone;
+      await pollTask;
+    } finally {
+      try {
+        await agent?.close();
+      } finally {
+        try {
+          await client?.destroy();
+        } finally {
+          state?.close();
+        }
+      }
+    }
+  });
+}
+
+function handleSignal() {
+  if (!shutdown.signal.aborted) stop();
+}
+
 function reportStartupError(error: unknown) {
-  console.error(error instanceof Error && error.constructor === Error ? error.message : `Discord Bot 启动失败 (${errorName(error)})`);
+  console.error(error instanceof Error && error.constructor === Error ? error.message : `Discord Bot 启动失败 (${native ? "运行时错误" : errorName(error)})`);
   process.exitCode = 1;
 }
 
 async function main() {
-  const settings = readBotSettings(process.argv[2]);
+  const instancePath = process.argv[3];
+  if (native && (!instancePath || process.argv.length !== 4)) throw new Error("用法：node discord_bot.ts --instance <私有实例配置>");
+  const nativeSettings = native ? await readNativeBotSettings(instancePath) : undefined;
+  const settings = nativeSettings ?? readBotSettings(process.argv[2]);
   const { env } = settings;
+  const githubFetcher = nativeSettings
+    ? await (await import("./native_github.ts")).openNativeGitHub(nativeSettings.config, shutdown.signal) : undefined;
+  shutdown.signal.throwIfAborted();
+  if (nativeSettings) {
+    const nativeState = (await import("./native_config.ts")).openNativeState(nativeSettings.config.instance.stateDir);
+    state = nativeState;
+    env.STATE_PATH = join(nativeState.directory, "github-discord.sqlite3");
+    env.DISCORD_ASK_STATE_PATH = join(nativeState.directory, "discord-ask.sqlite3");
+  }
   const token = required(env, "DISCORD_BOT_TOKEN");
   const guildId = required(env, "DISCORD_GUILD_ID");
   if (!/^\d{17,20}$/.test(guildId)) throw new Error("DISCORD_GUILD_ID 必须是 Discord ID");
@@ -40,41 +91,49 @@ async function main() {
   }
   const githubToken = env.GITHUB_TOKEN?.trim();
   const prompts = loadProjectPrompts(console.log);
-  const { models, modelRefs } = await configureBotModels(env, fetch, subscriptions.size > 0);
-  const askModel = `模型 ${modelRefs.ask.provider} 问答=${modelRefs.ask.modelId}`;
-  console.log(subscriptions.size ? `${askModel} 即时播报=${modelRefs.announce.modelId} 定时汇总=${modelRefs.digest.modelId}` : askModel);
+  const { models, modelRefs } = await configureBotModels(env, fetch, subscriptions.size > 0).catch((error: unknown) => {
+    throw native ? new Error("无法初始化 Magpie 模型") : error;
+  });
+  shutdown.signal.throwIfAborted();
+  if (!native) {
+    const askModel = `模型 ${modelRefs.ask.provider} 问答=${modelRefs.ask.modelId}`;
+    console.log(subscriptions.size ? `${askModel} 即时播报=${modelRefs.announce.modelId} 定时汇总=${modelRefs.digest.modelId}` : askModel);
+  }
   const statePath = messageStatePath(env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3");
-  const agent = await openProjectAgent({ models, modelRefs, prompts, statePath, github: { token: githubToken } });
-  console.log(`Pi Durable SQLite 路径为 ${statePath}`);
-  const client = new Client({
+  const projectAgent = agent = await openProjectAgent({ models, modelRefs, prompts, statePath, github: { token: githubToken, fetcher: githubFetcher } })
+    .catch((error: unknown) => { throw native ? new Error("无法打开 Pi Durable SQLite 状态") : error; });
+  shutdown.signal.throwIfAborted();
+  console.log(native ? "已打开 Pi Durable SQLite 状态" : `Pi Durable SQLite 路径为 ${statePath}`);
+  const discord = client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
     allowedMentions: { parse: [] },
   });
-  const shutdown = new AbortController();
-  let pollTask: Promise<void> | undefined;
-
   function fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number, includeAnnouncementDetails = false) {
     return fetchProjectActivity(repos, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
       token: githubToken,
+      fetcher: githubFetcher,
       limit,
       includeAnnouncementDetails,
     });
   }
 
-  client.on(Events.Error, (error) => console.error(`Discord 客户端错误 (${error.name})`));
-  const finishQuestions = listenForQuestions(client, {
+  function errorDetail(error: unknown) {
+    return native ? "运行时错误" : errorName(error);
+  }
+
+  discord.on(Events.Error, (error) => console.error(`Discord 客户端错误 (${errorDetail(error)})`));
+  finishQuestions = listenForQuestions(discord, {
     guildId,
     subscriptions,
     askChannels,
     shutdown: shutdown.signal,
     fetchActivity,
-    ask: agent.ask,
-    onError: (error) => console.error(`项目问答失败 (${errorName(error)})`),
+    ask: projectAgent.ask,
+    onError: (error) => console.error(`项目问答失败 (${errorDetail(error)})`),
   });
-  let questionsDone: Promise<unknown> | undefined;
 
-  client.once(Events.ClientReady, async (ready) => {
+  discord.once(Events.ClientReady, async (ready) => {
     if (shutdown.signal.aborted) return;
     try {
       const channelIds = [...subscriptions.keys(), ...askChannels];
@@ -92,11 +151,11 @@ async function main() {
       if (shutdown.signal.aborted) return;
       void removeLegacyAskCommand(
         async () => (await ready.guilds.fetch(guildId)).commands.fetch(),
-        (error) => console.error(`清理旧 /ask 命令失败 (${errorName(error)})`),
+        (error) => console.error(`清理旧 /ask 命令失败 (${errorDetail(error)})`),
       );
       if (subscriptions.size) {
         pollTask = pollActivity(channels.filter((channel) => channel !== undefined)).catch((error: unknown) => {
-          console.error(`播报循环退出 (${errorName(error)})`);
+          console.error(`播报循环退出 (${errorDetail(error)})`);
           process.exitCode = 1;
           stop();
         });
@@ -106,14 +165,14 @@ async function main() {
       console.log(`已连接服务器 ${guildId}，配置的频道为 ${channelIds.join(", ")}`);
     } catch (error) {
       if (shutdown.signal.aborted) return;
-      console.error(error instanceof Error && error.constructor === Error ? error.message : `Discord 初始化失败 (${errorName(error)})`);
+      console.error(!native && error instanceof Error && error.constructor === Error ? error.message : `Discord 初始化失败 (${errorDetail(error)})`);
       process.exitCode = 1;
       stop();
     }
   });
 
   function pollActivity(channels: readonly { channel: SendableChannels; subscription: ProjectChannel }[]) {
-    const publishAnnouncement = createAnnouncementPublisher(client.rest);
+    const publishAnnouncement = createAnnouncementPublisher(discord.rest);
     return runProjectPoll(channels.map(({ channel, subscription }) => ({
       channelId: channel.id,
       repos: subscription.repos,
@@ -125,47 +184,37 @@ async function main() {
         announcementTypes: subscription.announcementTypes,
         announcementIntervals: subscription.announcementIntervals,
         maxEventAgeMinutes: announcementMaxAgeMinutes,
-        summarize: agent.summarize,
-        summarizeDigest: agent.summarizeDigest,
-        inspectGeneration: agent.inspectGeneration,
-        abortGeneration: agent.abortGeneration,
+        summarize: projectAgent.summarize,
+        summarizeDigest: projectAgent.summarizeDigest,
+        inspectGeneration: projectAgent.inspectGeneration,
+        abortGeneration: projectAgent.abortGeneration,
         publish: ({ content, nonce }, signal) => publishAnnouncement(channel.id, { content: discordText(content), nonce }, signal),
-        onError: (source, reason) => console.error(`频道 ${channel.id} 的 ${source} 播报暂未完成 (${reason})`),
+        onError: (source, reason) => console.error(`频道 ${channel.id} 的 ${source} 播报暂未完成 (${native ? "运行时错误" : reason})`),
       }),
     })), {
       signal: shutdown.signal,
       fetchActivity: (repos, signal) => fetchActivity(repos, signal, 100, true),
-      onOpenError: (channelId, error) => console.error(`频道 ${channelId} 无法打开播报状态 (${String(error)})`),
-      onFetchError: (error) => console.error(`GitHub 轮询失败 (${errorName(error)})`),
-      onTickError: (error) => console.error(`GitHub 播报处理失败 (${errorName(error)})`),
+      onOpenError: (channelId, error) => console.error(`频道 ${channelId} 无法打开播报状态 (${native ? "运行时错误" : String(error)})`),
+      onFetchError: (error) => console.error(`GitHub 轮询失败 (${errorDetail(error)})`),
+      onTickError: (error) => console.error(`GitHub 播报处理失败 (${errorDetail(error)})`),
       beforeClose: () => questionsDone,
       onReady: logReady,
     });
   }
 
-  function stop() {
-    if (shutdown.signal.aborted) return;
-    void exitAfterCleanup(async () => {
-      shutdown.abort();
-      questionsDone = Promise.race([finishQuestions(), sleep(5_000, undefined, { ref: false })]);
-      try {
-        await questionsDone;
-        await pollTask;
-        await agent.close();
-      } finally {
-        await client.destroy();
-      }
-    });
-  }
-  process.on("SIGINT", stop);
-  process.on("SIGTERM", stop);
+  starting = false;
   try {
-    await client.login(token);
+    await discord.login(token);
   } catch (error) {
-    if (shutdown.signal.aborted) return;
-    reportStartupError(error);
-    stop();
+    throw native ? new Error("Discord 登录失败") : error;
   }
 }
 
-main().catch(reportStartupError);
+process.on("SIGINT", handleSignal);
+process.on("SIGTERM", handleSignal);
+main().catch((error: unknown) => {
+  if (shutdown.signal.aborted && !starting) return;
+  if (!shutdown.signal.aborted) reportStartupError(error);
+  starting = false;
+  stop();
+});
