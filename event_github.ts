@@ -4,22 +4,35 @@ import type { ObjectRef, ReadObject, Workflow } from "./event_router.ts";
 export type ReadIssueFields = (ref: ObjectRef, source: Workflow["issue"]["stageSource"], signal?: AbortSignal) =>
   Promise<{ stage: string | null; issueType?: string | null }>;
 
+export class GitHubObjectUnavailable extends Error {
+  readonly disposition: "object_not_found" | "object_gone";
+
+  constructor(status: 404 | 410) {
+    super(`github_event_read_${status}`);
+    this.disposition = status === 404 ? "object_not_found" : "object_gone";
+  }
+}
+
 // Use the repository-scoped fetch from openNativeGitHub.
 export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssueFields?: ReadIssueFields): ReadObject {
-  async function request(path: string, signal?: AbortSignal) {
+  async function request(path: string, signal?: AbortSignal, verifyRepository?: () => Promise<void>) {
     const response = await fetchRepository(`https://api.github.com${path}`, {
       headers: { Accept: "application/vnd.github+json" },
       signal: AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]),
     });
     if (!response.ok) {
       await response.body?.cancel();
+      if (verifyRepository && (response.status === 404 || response.status === 410)) {
+        await verifyRepository();
+        throw new GitHubObjectUnavailable(response.status);
+      }
       throw new Error(`github_event_read_${response.status}`);
     }
     return response;
   }
 
-  async function get(path: string, signal?: AbortSignal) {
-    return jsonObject(await (await request(path, signal)).json());
+  async function get(path: string, signal?: AbortSignal, verifyRepository?: () => Promise<void>) {
+    return jsonObject(await (await request(path, signal, verifyRepository)).json());
   }
 
   async function readStage(path: string, field: string, signal?: AbortSignal): Promise<string | null> {
@@ -42,9 +55,15 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
 
   return async (ref, workflow, signal) => {
     const repository = `/repos/${workflow.repository}`;
+    let repositoryCheck: Promise<void> | undefined;
+    function verifyRepository() {
+      return repositoryCheck ??= get(repository, signal).then((current) => {
+        if (current?.id !== ref.repository.id) throw new Error("github_object_repository_mismatch");
+      });
+    }
     const { kind, number } = ref.object;
     if (kind === "pull_request") {
-      const pr = await get(`${repository}/pulls/${number}`, signal);
+      const pr = await get(`${repository}/pulls/${number}`, signal, verifyRepository);
       const baseRepository = jsonObject(jsonObject(pr?.base)?.repo);
       const headSha = jsonObject(pr?.head)?.sha;
       if (baseRepository?.id !== ref.repository.id || pr?.number !== number ||
@@ -55,7 +74,7 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
       return { kind, state: pr.state, headSha, draft: pr.draft, merged: pr.merged, closedAt: pr.closed_at, updatedAt: pr.updated_at };
     }
     const issuePath = `${repository}/issues/${number}`;
-    const [issue, liveRepository] = await Promise.all([get(issuePath, signal), get(repository, signal)]);
+    const [issue] = await Promise.all([get(issuePath, signal, verifyRepository), verifyRepository()]);
     if (issue?.number !== number || issue.pull_request || (issue.state !== "open" && issue.state !== "closed") ||
       typeof issue.updated_at !== "string" || !Array.isArray(issue.labels) ||
       (issue.state === "closed" && typeof issue.closed_at !== "string")) throw new Error("invalid_github_issue_response");
@@ -64,7 +83,6 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
       if (typeof name !== "string") throw new Error("invalid_github_issue_label");
       return name;
     });
-    if (liveRepository?.id !== ref.repository.id) throw new Error("github_issue_repository_mismatch");
     const type = jsonObject(issue.type)?.name;
     if (issue.type != null && typeof type !== "string") throw new Error("invalid_github_issue_type");
     const fields = readIssueFields ? await readIssueFields(ref, workflow.issue.stageSource, signal) :

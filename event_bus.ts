@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveSecret, type NativeConfig, type openNativeState } from "./native_config.ts";
+import { GitHubObjectUnavailable } from "./event_github.ts";
 import { createRelayTransport, RelayCursorError, type RelayTransport } from "./event_relay.ts";
 import { eventIdentity, freezeEnvelope, isIssueTransition, isStale, issueFingerprint, routeIssue, stableKey,
   type Decision, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
@@ -163,16 +164,44 @@ export class EventBus {
     return current.headSha === work.state.headSha && current.state === work.state.state;
   }
 
-  private async process(signal?: AbortSignal): Promise<void> {
-    for (const row of this.store.pendingEvents()) {
-      if (signal?.aborted) return;
-      try {
-        await this.processEvent(row, signal);
-      } catch {
-        this.ports.onPending?.("event", String(row.position));
-        break;
+  private async processInbox(signal?: AbortSignal): Promise<void> {
+    const blocked = new Set<string>();
+    const throughPosition = this.store.inboxPosition();
+    let afterPosition = 0;
+    while (!signal?.aborted) {
+      const page = this.store.pendingEvents(afterPosition, throughPosition);
+      if (!page.length) return;
+      for (const row of page) {
+        if (signal?.aborted) return;
+        const pointer = JSON.parse(row.pointer) as EventPointer;
+        if (pointer.object.kind === "repository") {
+          this.store.finish(row, "ignored");
+          continue;
+        }
+        const ref: ObjectRef = { repository: pointer.repository, object: pointer.object };
+        const key = `${ref.repository.id}/${ref.object.kind}/${ref.object.number}`;
+        if (blocked.has(key)) continue;
+        try {
+          await this.processEvent(row, pointer, ref, signal);
+        } catch (error) {
+          if (signal?.aborted) return;
+          if (error instanceof GitHubObjectUnavailable) {
+            this.store.atomic(() => {
+              if (ref.object.kind === "issue") this.store.retireIssue(ref);
+              this.store.finish(row, error.disposition);
+            });
+          } else {
+            blocked.add(key);
+            this.ports.onPending?.("event", String(row.position));
+          }
+        }
       }
+      afterPosition = page[page.length - 1].position;
     }
+  }
+
+  private async process(signal?: AbortSignal): Promise<void> {
+    await this.processInbox(signal);
     for (const sub of this.store.pendingReplays()) {
       if (signal?.aborted) return;
       try {
@@ -196,8 +225,9 @@ export class EventBus {
           const event = eventIdentity(pointer, state, 0);
           if (accepts(sub, event)) this.store.deliver(sub, ref, state, event, pointer, sub.activationPosition);
         });
-      } catch {
-        this.ports.onPending?.("replay", sub.subscriptionId);
+      } catch (error) {
+        if (error instanceof GitHubObjectUnavailable) this.store.finishReplay(sub);
+        else this.ports.onPending?.("replay", sub.subscriptionId);
       }
     }
     for (const delivery of this.ports.sendDelivery ? this.store.pendingDeliveries() : []) {
@@ -207,8 +237,9 @@ export class EventBus {
         if (!workflow) continue;
         if (await this.validDelivery(delivery, workflow, signal)) await this.ports.sendDelivery!(delivery, signal);
         else this.store.staleDelivery(delivery.deliveryRequestId);
-      } catch {
-        this.ports.onPending?.("delivery", delivery.deliveryRequestId);
+      } catch (error) {
+        if (error instanceof GitHubObjectUnavailable) this.store.staleDelivery(delivery.deliveryRequestId);
+        else this.ports.onPending?.("delivery", delivery.deliveryRequestId);
       }
     }
     for (const intent of this.ports.dispatch ? this.store.pendingRoutes(this.ports.dispatchActions ?? dispatchActions) : []) {
@@ -242,8 +273,9 @@ export class EventBus {
         }
         await this.ports.dispatch!(intent, workflow, signal);
         this.store.finishRoute(intent.requestId, "complete");
-      } catch {
-        this.ports.onPending?.("dispatch", intent.requestId);
+      } catch (error) {
+        if (error instanceof GitHubObjectUnavailable) this.store.finishRoute(intent.requestId, "stale");
+        else this.ports.onPending?.("dispatch", intent.requestId);
       }
     }
     await this.reconcileIssues(signal);
@@ -255,10 +287,7 @@ export class EventBus {
       deliveryId: stableKey("registration", subscriptionId, version), event: "object_snapshot", action: "current" };
   }
 
-  private async processEvent(row: InboxRow, signal?: AbortSignal): Promise<void> {
-    const pointer = JSON.parse(row.pointer) as EventPointer;
-    if (pointer.object.kind === "repository") return this.store.finish(row, "ignored");
-    const ref: ObjectRef = { repository: pointer.repository, object: pointer.object };
+  private async processEvent(row: InboxRow, pointer: EventPointer, ref: ObjectRef, signal?: AbortSignal): Promise<void> {
     const workflow = this.workflow(ref);
     if (!workflow) return this.store.finish(row, "untrusted");
     if (ref.object.kind === "issue") this.watchIssue(ref);
@@ -305,8 +334,9 @@ export class EventBus {
           const snapshot = this.store.snapshot(ref, current, now + workflow.issue.stageSource.reconcileSeconds * 1_000);
           if (!snapshot.baseline && snapshot.changed) this.store.queueSnapshot(ref, current, snapshot.revision, now);
         });
-      } catch {
-        this.ports.onPending?.("snapshot", `${issue.repositoryId}/${issue.number}`);
+      } catch (error) {
+        if (error instanceof GitHubObjectUnavailable) this.store.retireIssue(ref);
+        else this.ports.onPending?.("snapshot", `${issue.repositoryId}/${issue.number}`);
       }
     }
   }

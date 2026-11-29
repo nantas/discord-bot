@@ -94,7 +94,7 @@ export function eventIdentity(pointer: EventPointer, state: ObjectState, issueRe
     identity = [event, action, pointer.reviewId, action === "edited" ? pointer.updatedAt ?? deliveryId : null];
   } else if (state.kind === "pull_request" && event === "pull_request") {
     if (action === "closed") identity = [event, action, pointer.closed_at!, pointer.merged!];
-    else if (action === "opened" || action === "synchronize") identity = [event, "head", state.headSha];
+    else if (action === "opened" || action === "synchronize") identity = [event, action, pointer.headSha ?? state.headSha];
     else identity = [event, action, state.headSha, pointer.updatedAt ?? state.updatedAt];
   } else if (state.kind === "issue" && action === "closed" && event === "issues") {
     identity = ["issue-close", state.closedAt ?? pointer.updatedAt ?? deliveryId];
@@ -125,7 +125,7 @@ export function isStale(pointer: EventPointer, state: ObjectState): boolean {
       pointer.closed_at !== state.closedAt || pointer.merged !== state.merged;
   }
   if (pointer.action === "reopened" && state.state !== "open") return true;
-  return pointer.action === "synchronize" && !!pointer.headSha && pointer.headSha !== state.headSha;
+  return (pointer.action === "opened" || pointer.action === "synchronize") && !!pointer.headSha && pointer.headSha !== state.headSha;
 }
 
 export function freezeEnvelope(workflow: Workflow, ref: ObjectRef, state: ObjectState, event: EventIdentity,

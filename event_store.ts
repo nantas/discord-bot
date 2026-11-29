@@ -124,7 +124,7 @@ export class EventStore {
     return this.db.prepare("SELECT consumerId, persisted, acknowledged FROM event_cursor").get() as Cursor;
   }
 
-  private position(): number {
+  inboxPosition(): number {
     return this.db.prepare("SELECT coalesce(max(position), 0) AS value FROM event_inbox").get()!.value as number;
   }
 
@@ -153,8 +153,9 @@ export class EventStore {
     if (!result.changes) throw new Error("event_ack_not_persisted");
   }
 
-  pendingEvents(): InboxRow[] {
-    return this.db.prepare("SELECT * FROM event_inbox WHERE status = 'pending' ORDER BY position LIMIT 100").all() as InboxRow[];
+  pendingEvents(afterPosition: number, throughPosition: number): InboxRow[] {
+    return this.db.prepare(`SELECT * FROM event_inbox WHERE status = 'pending' AND position > ? AND position <= ?
+      ORDER BY position LIMIT 100`).all(afterPosition, throughPosition) as InboxRow[];
   }
 
   finish(row: InboxRow, status: string, event?: EventIdentity, state?: ObjectState): void {
@@ -197,7 +198,7 @@ export class EventStore {
         transactionId, role, sessionId, generation, eventActions, activationSequence, activationPosition, replayAfter, state, replayPending)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1)`)
         .run(subscriptionId, repository.id, repository.fullName, object.kind, object.number, transactionId, role,
-          sessionId, generation, JSON.stringify(eventActions), activationSequence, this.position(), replayAfter);
+          sessionId, generation, JSON.stringify(eventActions), activationSequence, this.inboxPosition(), replayAfter);
       return { subscriptionId, activationSequence };
     });
   }
@@ -209,7 +210,7 @@ export class EventStore {
       const result = this.db.prepare(`UPDATE event_subscriptions SET state = 'inactive', deactivationSequence = ?,
         deactivationPosition = ?, replayPending = 0 WHERE subscriptionId = ? AND transactionId = ? AND role = ?
         AND sessionId = ? AND generation = ? AND state = 'active'`)
-        .run(deactivationSequence, this.position(), subscriptionId, transactionId, role, sessionId, generation);
+        .run(deactivationSequence, this.inboxPosition(), subscriptionId, transactionId, role, sessionId, generation);
       if (!result.changes) throw new Error("subscription_binding_mismatch");
       return { subscriptionId, deactivationSequence };
     });
@@ -296,7 +297,8 @@ export class EventStore {
   route(intent: RouteIntent): void {
     const status = intent.decision.action === "SILENT" ? "complete" : "pending";
     const { state, ref, event } = intent;
-    const routeKey = state.kind === "pull_request" && state.state === "open"
+    const routeKey = state.kind === "pull_request" && state.state === "open" &&
+      !(event.name === "pull_request" && event.action === "reopened")
       ? stableKey("review-route", ref.repository.id, ref.object.number, state.headSha)
       : event.eventKey;
     this.db.prepare(`INSERT INTO event_routes VALUES (?, ?, ?, ?, ?, ?)
@@ -317,6 +319,11 @@ export class EventStore {
   watchIssue(ref: ObjectRef, now: number): void {
     this.db.prepare(`INSERT INTO event_issue_snapshots (repositoryId, repository, number, dueAt) VALUES (?, ?, ?, ?)
       ON CONFLICT DO NOTHING`).run(ref.repository.id, ref.repository.fullName, ref.object.number, now);
+  }
+
+  retireIssue(ref: ObjectRef): void {
+    this.db.prepare("UPDATE event_issue_snapshots SET dueAt = NULL WHERE repositoryId = ? AND number = ?")
+      .run(ref.repository.id, ref.object.number);
   }
 
   dueIssues(now: number): IssueSnapshot[] {
@@ -342,7 +349,7 @@ export class EventStore {
   queueSnapshot(ref: ObjectRef, state: IssueState, revision: number, now: number): void {
     this.insertEvent({ ...ref, deliveryId: stableKey("snapshot", ref.repository.id, ref.object.number, revision),
       receivedAt: new Date(now).toISOString(), event: "issue_snapshot", action: "changed", updatedAt: state.updatedAt }, null);
-    const position = this.position();
+    const position = this.inboxPosition();
     this.db.prepare("UPDATE event_inbox SET state = ?, event = ? WHERE position = ?")
       .run(JSON.stringify(state), String(revision), position);
   }

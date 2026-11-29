@@ -210,6 +210,49 @@ test("pull and commit failures leave ACK untouched; lost ACK, restarts, duplicat
   assert.deepEqual(f.acks, [3, 3]);
 });
 
+test("verified 404 and 410 are terminal and a retryable object cannot block another repository across pages", async (context) => {
+  const second = { ...workflow(), repository: otherRepo.fullName };
+  const prInOtherRepo = { ...pr, repository: otherRepo };
+  let transient = true;
+  let retryableReads = 0;
+  const reader = createGitHubObjectReader(async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path === `/repos/${repo.fullName}`) return Response.json({ id: repo.id });
+    if (path.endsWith("/issues/12")) return new Response(null, { status: 410 });
+    if (path.endsWith("/issues/13")) return new Response(null, { status: 404 });
+    if (path === `/repos/${repo.fullName}/pulls/${pr.object.number}`) {
+      retryableReads++;
+      if (transient) return new Response(null, { status: 503 });
+    }
+    const id = path.startsWith(`/repos/${otherRepo.fullName}/`) ? otherRepo.id : repo.id;
+    return Response.json({ number: pr.object.number, base: { repo: { id } }, head: { sha: head },
+      state: "open", draft: false, merged: false, closed_at: null, updated_at: time });
+  });
+  const f = fixture(context, { readObject: reader }, new Map([[repo.fullName, workflow()], [otherRepo.fullName, second]]));
+  f.bus.subscribe(sub(prInOtherRepo));
+  f.events.push(event(1, issue, { action: "deleted" }), event(2, { ...issue, object: { kind: "issue", number: 13 } }));
+  for (let sequence = 3; sequence <= 100; sequence++) {
+    f.events.push(event(sequence, pr, { event: "issue_comment", action: "created", commentId: sequence }));
+  }
+  await f.bus.pullOnce(0);
+  f.events.push(event(101, prInOtherRepo, { event: "issue_comment", action: "created", commentId: 101 }));
+  await f.consume();
+  assert.equal(retryableReads, 1);
+  assert.deepEqual(f.deliveries.map(({ deliveryId, ref }) => [deliveryId, ref.repository.id]), [["delivery-101", otherRepo.id]]);
+  assert.equal(f.routes.length, 0);
+  assert.deepEqual(readRows(f.database, "SELECT status, count(*) AS count FROM event_inbox GROUP BY status ORDER BY status"), [
+    { status: "object_gone", count: 1 }, { status: "object_not_found", count: 1 }, { status: "pending", count: 98 },
+    { status: "processed", count: 1 },
+  ]);
+  assert.deepEqual(readRows(f.database, "SELECT dueAt FROM event_issue_snapshots ORDER BY number"), [{ dueAt: null }, { dueAt: null }]);
+  assert.deepEqual(f.acks, [100, 101]);
+  transient = false;
+  f.bus.ackDelivery(f.deliveries[0]);
+  await f.bus.processOnce();
+  assert.equal(f.routes.length, 1);
+  assert.deepEqual(readRows(f.database, "SELECT count(*) AS count FROM event_inbox WHERE status = 'pending'"), [{ count: 0 }]);
+});
+
 test("consumes a real signed relay delivery and normalizes PR issue comments", async (context) => {
   const f = fixture(context);
   const server = createRelay({ databasePath: join(f.directory, "relay.sqlite3"), webhookSecret: "hmac-token", consumerId: "unit", consumerToken: "pull-token" });
@@ -223,10 +266,12 @@ test("consumes a real signed relay delivery and normalizes PR issue comments", a
     "x-github-delivery": "comment-webhook", "x-github-event": "issue_comment",
   } })).status, 202);
   const delivered: Delivery[] = [];
-  const bus = new EventBus(join(f.directory, "live.sqlite3"), createRelayTransport(baseUrl, "unit", "pull-token"), f.workflows, {
+  let dispatchCalls = 0;
+  const database = join(f.directory, "live.sqlite3");
+  const bus = new EventBus(database, createRelayTransport(baseUrl, "unit", "pull-token"), f.workflows, {
     readObject: async () => prState,
     sendDelivery: async (item) => { delivered.push(item); },
-    dispatch: async () => { assert.fail("matched comment used model dispatch"); },
+    dispatch: async () => { dispatchCalls++; },
   });
   try {
     bus.subscribe(sub(pr));
@@ -236,6 +281,8 @@ test("consumes a real signed relay delivery and normalizes PR issue comments", a
     assert.equal(delivered.length, 1);
     assert.deepEqual(delivered[0].ref.object, pr.object);
     assert.equal(delivered[0].name, "issue_comment");
+    assert.equal(dispatchCalls, 0);
+    assert.deepEqual(readRows(database, "SELECT eventKey FROM event_routes"), []);
   } finally { bus.close(); }
 });
 
@@ -427,6 +474,34 @@ test("an open head has one unmatched review intent, and a previously superseded 
   assert.deepEqual(attempts[2], attempts[0]);
 });
 
+test("same-head reopen has a separate lifecycle route after an opened launch without a published review", async (context) => {
+  const f = fixture(context);
+  f.events.push(event(1, pr, { headSha: head }));
+  await f.consume();
+  f.state = { ...prState, state: "closed", closedAt: later, updatedAt: later };
+  f.events.push(event(2, pr, { action: "closed", headSha: head, closed_at: later, merged: false, updatedAt: later }));
+  await f.consume();
+  const reopenedAt = "2026-01-03T00:00:00Z";
+  f.state = { ...prState, updatedAt: reopenedAt };
+  f.events.push(event(3, pr, { action: "reopened", headSha: head, updatedAt: reopenedAt }),
+    event(4, pr, { action: "reopened", headSha: head, updatedAt: reopenedAt }));
+  await f.consume();
+  assert.deepEqual(f.routes.map(({ event }) => event.action), ["opened", "closed", "reopened"]);
+  assert.equal(new Set(f.routes.map(({ requestId }) => requestId)).size, 3);
+  assert.deepEqual(readRows(f.database, "SELECT reviewKey FROM event_reviews"), []);
+});
+
+test("a delayed opened pointer on the old head leaves the current synchronize available for direct delivery", async (context) => {
+  const f = fixture(context);
+  f.bus.subscribe(sub(pr, { eventActions: [{ event: "pull_request", actions: ["opened", "synchronize"] }] }));
+  f.state = { ...prState, headSha: nextHead, updatedAt: later };
+  f.events.push(event(1, pr, { headSha: head }), event(2, pr, { action: "synchronize", headSha: nextHead, updatedAt: later }));
+  await f.consume();
+  assert.deepEqual(f.deliveries.map(({ action, pointer }) => [action, pointer.headSha]), [["synchronize", nextHead]]);
+  assert.deepEqual(f.routes, []);
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_inbox ORDER BY position"), [{ status: "stale" }, { status: "processed" }]);
+});
+
 test("unmatched human, bot, draft and closed PRs use REVIEW; first arrival of original old close and old SHA is stale", async (context) => {
   const f = fixture(context, { readObject: async (ref) => ({ ...prState, draft: ref.object.number === 3,
     state: ref.object.number >= 4 ? "closed" : "open", closedAt: ref.object.number >= 4 ? later : null,
@@ -605,6 +680,8 @@ test("GitHub reader binds numeric repository identity and handles organization f
   assert.equal((await read(issue, workflow()) as IssueState).stage, null);
   status = 403;
   await assert.rejects(read(issue, workflow()), /github_event_read_403/);
+  status = 404; // The field endpoint can be inaccessible while the Issue still exists.
+  await assert.rejects(read(issue, workflow()), { name: "Error", message: "github_event_read_404" });
   repositoryId = 666;
-  await assert.rejects(read(issue, workflow()), /github_issue_repository_mismatch/);
+  await assert.rejects(read(issue, workflow()), /github_object_repository_mismatch/);
 });
