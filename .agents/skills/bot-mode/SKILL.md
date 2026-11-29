@@ -33,6 +33,7 @@ description: "为 nantas/discord-bot 选择工作流程和验收证据。用于�
 ## 仓库门禁
 
 - 需要改动仓库的任务须在 `~/worktrees/discord/<名称>` 下创建或使用隔离 worktree，使用 `feat/<name>` 或 `fix/<name>` 分支，依次实施、独立审查、修复和复审。禁止改动主工作区中他人的未提交文件。
+- 改动影响基线、运行状态、当前阻塞或接手入口时，必须在同一分支同步更新 [STATUS.md](../../../STATUS.md)，并与对应改动一起提交 PR。PR 描述须包含状态更新与验证证据；合并后不再单独补交状态更新。
 - 推送、开 PR、合并到 `main`、真实环境部署或迁移、变更正式凭据或配置，都须取得明确授权。
 - 禁止读取或输出匹配 `settings*.json` 的文件。测试、示例和联调用自造配置。凭据和私有 transcript 禁止写入 Git、Issue 或日志。
 - 使用 Node.js 24、TypeScript 和 ESM。运行 `npm run typecheck` 与 `npm test`，新增测试文件须注册到 [package.json](../../../package.json) 的 `test` 脚本。
