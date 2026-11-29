@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { EventPointer } from "./relay/pointer.ts";
 import { RelayCursorError, type SequencedEvent } from "./event_relay.ts";
-import { issueFingerprint, legacyPullRequestHeadKey, stableKey, type Decision, type DispatchEnvelope, type EventIdentity, type IssueState,
+import { issueFingerprint, stableKey, type Decision, type DispatchEnvelope, type EventIdentity, type IssueState,
   type ObjectRef, type ObjectState, type Role } from "./event_router.ts";
 
 export type Target = { transactionId: string; role: Role; sessionId: string; generation: number };
@@ -252,12 +252,6 @@ export class EventStore {
     const { subscriptionId, transactionId, role, sessionId, generation } = sub;
     if (transactionId === stableKey("transaction", event.eventKey) &&
       this.db.prepare("SELECT 1 FROM event_routes WHERE eventKey = ?").get(event.eventKey)) return;
-    const prior = this.legacyDelivery(pointer, state, transactionId);
-    if (prior) {
-      this.db.prepare(`UPDATE event_deliveries SET stale = 0, ordering = ?
-        WHERE deliveryRequestId = ? AND stale = 1 AND receipt IS NULL`).run(ordering, prior.deliveryRequestId);
-      return;
-    }
     const deliveryRequestId = stableKey("delivery", transactionId, event.eventKey);
     const delivery: Delivery = { ...event, subscriptionId, transactionId, role, sessionId, generation, deliveryRequestId, ref, state, pointer };
     this.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering) VALUES (?, ?, ?, ?, ?)
@@ -266,19 +260,8 @@ export class EventStore {
       .run(deliveryRequestId, transactionId, event.eventKey, JSON.stringify(delivery), ordering);
   }
 
-  // Keep legacy payloads and receipts intact so retries and ACK replay still use their original IDs.
-  private legacyDelivery(pointer: EventPointer, state: ObjectState, transactionId?: string) {
-    const key = legacyPullRequestHeadKey(pointer, state);
-    if (!key || state.kind !== "pull_request") return;
-    return this.db.prepare(`SELECT deliveryRequestId FROM event_deliveries WHERE eventKey = ?
-      AND (? IS NULL OR transactionId = ?) AND json_extract(payload, '$.action') = ?
-      AND coalesce(json_extract(payload, '$.pointer.headSha'), ?) = ? LIMIT 1`)
-      .get(key, transactionId ?? null, transactionId ?? null, pointer.action!, state.headSha, pointer.headSha ?? state.headSha);
-  }
-
-  wasDelivered(eventKey: string, pointer: EventPointer, state: ObjectState): boolean {
-    return !!this.db.prepare("SELECT 1 FROM event_deliveries WHERE eventKey = ? LIMIT 1").get(eventKey) ||
-      !!this.legacyDelivery(pointer, state);
+  wasDelivered(eventKey: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM event_deliveries WHERE eventKey = ? LIMIT 1").get(eventKey);
   }
 
   pendingDeliveries(): Delivery[] {
