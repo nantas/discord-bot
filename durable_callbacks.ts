@@ -139,7 +139,7 @@ const operatorPath = "/v1/operator/transactions/retry";
 const digest = (value: string) => createHash("sha256").update(value).digest();
 
 async function handle(request: IncomingMessage, response: ServerResponse, runtime: DurableRuntime,
-  operatorSecret: (() => string) | undefined, shutdown: AbortSignal) {
+  operatorSecret: (() => string | undefined) | undefined, shutdown: AbortSignal) {
   response.setHeader("content-type", "application/json");
   response.setHeader("cache-control", "no-store");
   const reply = (status: number, body: unknown) => { response.writeHead(status); response.end(JSON.stringify(body)); };
@@ -152,10 +152,10 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
     const token = /^Bearer (\S+)$/.exec(request.headers.authorization ?? "")?.[1];
     if (operator) {
       const hash = token && digest(token);
-      if (!hash || runtime.store.isWorkerCapabilityDigest(hash) || !timingSafeEqual(hash, digest(operatorSecret()))) {
-        throw new DurableError(401, "invalid_operator_credential");
-      }
-    } else if (!token || !/^[\w-]{43}$/.test(token)) throw new DurableError(401, "invalid_capability");
+      if (!hash || runtime.store.isWorkerCapabilityDigest(hash)) throw new DurableError(401, "invalid_operator_credential");
+      const configured = operatorSecret();
+      if (!configured || !timingSafeEqual(hash, digest(configured))) throw new DurableError(401, "invalid_operator_credential");
+    } else if (!token || !/^dcb_cap_[A-Za-z0-9_-]{43}$/.test(token)) throw new DurableError(401, "invalid_capability");
     if (!/^application\/json(?:\s*;|$)/i.test(request.headers["content-type"] ?? "")) throw new DurableError(415, "invalid_media_type");
     const chunks: Buffer[] = [];
     let bytes = 0;
@@ -200,7 +200,7 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
 }
 
 export async function openDurableCallbacks(runtime: DurableRuntime,
-  options: { host?: string; port?: number; operatorSecret?: () => string } = {}) {
+  options: { host?: string; port?: number; operatorSecret?: () => string | undefined } = {}) {
   const { host = "127.0.0.1", port = 5433, operatorSecret } = options;
   if (host !== "127.0.0.1") throw new Error("callback_listener_requires_loopback");
   const shutdown = new AbortController();

@@ -60,7 +60,10 @@
     },
     "web": {
       "type": "object", "additionalProperties": false, "required": ["secretRef"],
-      "properties": {"secretRef": {"$ref": "#/$defs/secretRef"}}
+      "properties": {
+        "secretRef": {"$ref": "#/$defs/secretRef", "description": "Read-only viewer credential."},
+        "operatorSecretRef": {"$ref": "#/$defs/secretRef", "description": "Optional operator retry credential. Its reference and resolved value must differ from the viewer credential."}
+      }
     }
   }
 }
