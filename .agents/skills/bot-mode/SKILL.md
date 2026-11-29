@@ -18,7 +18,15 @@ description: "为 nantas/discord-bot 选择工作流程和验收证据。用于�
 
 ## 选择工作流
 
-先查与目标匹配的仓内 playbook。`.agents/skills/bot-mode/playbooks/<kebab-name>.md` 是后续添加时使用的命名模式。没有匹配项时，通用工程原则与实施步骤查 `poteto-mode` 及其 playbooks。按技能名查找已安装的入口。没有适用剧本时，依照仓库约定完成最小可验收步骤。
+先查与目标匹配的仓内 playbook。本技能内置以下 playbook。
+
+| 剧本 | 适用场景 |
+| --- | --- |
+| [Relay 运维与验证](playbooks/relay-ops-and-verify.md) | 维护、排障、测试或核验获授权的 relay 部署、健康容量、消费与 ACK。 |
+| [本机 Durable Agent 运维](playbooks/durable-agent-ops.md) | 启动、巡检、恢复或验收本机原生 Bot 实例。 |
+| [本机只读 Web 控制台运维](playbooks/web-console-ops.md) | 启动、巡检、排查或验收本机 `web/` 控制台的监听、鉴权与 SSE。 |
+
+`.agents/skills/bot-mode/playbooks/<kebab-name>.md` 是后续添加时使用的命名模式。没有匹配项时，通用工程原则与实施步骤查 `poteto-mode` 及其 playbooks。按技能名查找已安装的入口。没有适用剧本时，依照仓库约定完成最小可验收步骤。
 
 回退到 `poteto-mode` 或组合使用 `nantas-mode` 时，`AGENTS.md` 的仓库门禁和用户授权优先于通用剧本的发布步骤及 `nantas-mode` 默认 C 类的推送、开 PR 动作。缺少明确授权时，完成本地验证即止，推送、开 PR 和合并留待授权。Pi + Herdr 的 Unit DAG、委派、独立审查编排与自主权限门遵循 `nantas-mode` 及其 playbooks。即使 `poteto-mode` 剧本自带委派指令，编排与委派仍以 `nantas-mode` 为准。
 
