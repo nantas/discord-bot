@@ -40,7 +40,7 @@ export type IssueSnapshot = {
 type ReviewRow = { transactionId: string; reviewKey: string; status: "claimed" | "publishing" | "published"; receipt: string | null };
 
 export class EventStore {
-  private readonly db: DatabaseSync;
+  readonly db: DatabaseSync;
 
   constructor(path: string, consumerId: string) {
     this.db = new DatabaseSync(path);
@@ -109,6 +109,8 @@ export class EventStore {
   close(): void { this.db.close(); }
 
   atomic<T>(run: () => T): T {
+    // Synchronous callers may already own the outer transaction (durable callbacks).
+    if (this.db.isTransaction) return run();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const result = run();

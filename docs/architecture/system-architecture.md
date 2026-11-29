@@ -30,7 +30,7 @@ flowchart TD
 | `discord_bot.ts`、`bot_settings.ts` | `discord_bot.ts` 为进程入口，无直接导出。沿用进程生命周期接入收件、定时器及控制面，按配置 Schema 演进 `readBotSettings`。 |
 | `project_agent.ts` | 沿用 `openProjectAgent` 的 Durable 初始化经验、`summaryRequestId` 的稳定请求身份与 `fetchProjectActivity` 的问答快照职责，增设控制面的 Bucket 会话入口。上游播报尝试使用各自一次性会话，既有问答按 Discord 回复链提供上下文。 |
 | `project_channels.ts`、`project_poll.ts`、`project_feed.ts` | 沿用 `projectChannels` 的频道解析、`planProjectPoll`、`runProjectPoll` 与 `openProjectFeed` 的周期性播报和状态恢复接口。既有 GitHub Events 轮询继续服务兼容播报，控制面派发只使用已收件的规范化事件。 |
-| `discord_mention.ts`、`discord_reply.ts`、`discord_publish.ts` | 复用 `listenForQuestions`、`discordReplyParts`、`sendDiscordReply`、`createAnnouncementPublisher` 对应的 Discord 事件接入、消息格式和发送经验。审批使用已认证 Discord 交互及持久审批记录。 |
+| `discord_mention.ts`、`discord_reply.ts`、`discord_publish.ts` | 复用 `listenForQuestions`、`discordReplyParts`、`sendDiscordReply`、`createAnnouncementPublisher` 对应的 Discord 事件接入、消息格式和发送经验。审批使用 Discord 按钮、提及命令及持久审批记录。GitHub 走原生动作，经收件箱进入同一审批状态机。 |
 | `config/`、`settings.local.json` | 目标全局和单仓配置及本机私有实例输入，启动时统一校验。 |
 | `prompts/`、`deploy/` | 前者保留上游问答与播报提示词。后者及镜像文件作为上游历史参考。 |
 
@@ -47,10 +47,10 @@ ECS 的业务边界止于验签、持久排队和交付确认。Mac 本地先匹
 
 ## Bucket conversation 与 Active Ledger
 
-- **Bucket** 是本机外环每一 UTC 小时的 Pi Durable `conversation`，由后台按稳定小时键触发 rollover。进程重启复用当前小时的已有会话，错过的空小时无需补建。新 Bucket 从 Active Ledger 载入未完事务的短摘要、最近 Phase、等待条件、工作会话、下一步及证据索引。历史 transcript 按会话保留，并按需查询。
-- **Active Ledger** 以事务 ID 为主键，保留对象、授权与审批状态、工作会话和 worktree 绑定、当前命名 Phase、截止时间、最近进度和下次跟进点。回报提交时以事务 ID 更新账项。事务终结后移出 Active Ledger，同时保存历史结果与去重收据。
+- **Bucket** 是本机控制面按 UTC 小时登记的 Pi Durable `conversation`。事件或认证回调到达时，以 `YYYY-MM-DDTHH:00:00Z` 创建记录并关联会话。进程重启复用同一小时的会话，空小时无需补建。新 Bucket 使用当前 Active Ledger 版本读取未完事务的摘要、Phase、等待条件和工作会话。
+- **Active Ledger** 以事务 ID 为主键，记录命名 Phase、状态、等待条件、摘要、会话绑定、版本和更新时间。回调和控制面状态变更提交时更新账项。事务终结后移出 Active Ledger，事务、回调和审批的历史收据保留于 `events.sqlite3`。启动时从台账恢复未完事务。
 - **边界切换**只改变新输入默认使用的 Bucket，事务与工作仓会话继续使用原身份。前一 Bucket 的在途运行正常结算，晚到回调更新事务而非旧会话摘要。新 Bucket 每次跟进、查询或汇报前重读当前台账版本。Bucket 初始化和记录指针使用稳定 ID 与幂等写入，模型生成继续由 Durable 恢复，`hc`、GitHub 和 Discord 副作用另按协议对账。
-- **Discord Thread** 仅是 Discord 消息的呈现位置。初始 Discord 呈现支持 `daily` 按配置时区在有内容时复用当天线程，或 `channel` 直发主频道。`hourlyThreads.enabled` 预留且默认关闭，常态无每小时空 Thread。审批始终按持久审批 ID 查找，Thread 和 Bucket 可以各自轮换。
+- **Discord Thread** 仅是 Discord 消息的呈现位置。初始 Discord 呈现支持 `daily` 按配置时区在有内容时复用当天线程，或 `channel` 直发主频道。`hourlyThreads.enabled` 预留且默认关闭，常态无每小时空 Thread。审批始终按持久审批 ID 查找，Thread 和 Bucket 可以各自轮换。Discord 与 GitHub 入口均回读当前对象及事务，审批没有固定到期时间或定时催办。 [双入口审批](control-execution-protocol.md#discord-与-github-审批)
 
 ## 本机只读 Web 控制台
 

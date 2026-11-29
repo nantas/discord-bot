@@ -12,8 +12,7 @@
     "maxConcurrentTransactions": 2,
     "leaseSeconds": 60,
     "heartbeatSeconds": 15,
-    "dispatchTimeoutSeconds": 120,
-    "approvalTimeoutSeconds": 3600
+    "dispatchTimeoutSeconds": 120
   },
   "relayTransport": "sse"
 }

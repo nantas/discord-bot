@@ -1,0 +1,45 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { constants, closeSync, fstatSync, openSync, readFileSync, unlinkSync } from "node:fs";
+
+// This local handoff keeps the capability out of hc command arguments and terminal metadata.
+const file = process.argv[2];
+const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+const stat = fstatSync(fd);
+let input;
+try {
+  if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 || stat.uid !== process.getuid?.() || stat.nlink !== 1) {
+    throw new Error("unsafe_runner_handoff");
+  }
+  input = JSON.parse(readFileSync(fd, "utf8")) as {
+    token: string; callbackUrl: string; heartbeatSeconds: number; transactionId: string; sessionId: string;
+    generation: number; role: string; directory: string; piSession: string; resume: boolean; skill: string; input: object;
+    ghProfile: string; secretNames: string[];
+  };
+  unlinkSync(file);
+} finally { closeSync(fd); }
+
+const { token, callbackUrl, heartbeatSeconds, transactionId, sessionId, generation, role, directory, piSession, resume, skill } = input;
+const env: NodeJS.ProcessEnv = { ...process.env, DURABLE_CALLBACK_TOKEN: token, DURABLE_CALLBACK_URL: callbackUrl,
+  DURABLE_TRANSACTION_ID: transactionId, DURABLE_SESSION_ID: sessionId, DURABLE_GENERATION: String(generation),
+  DURABLE_ROLE: role, PI_GH_IDENTITY: input.ghProfile };
+for (const name of ["DISCORD_BOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+  "GH_CONFIG_DIR", "PI_GH_AUTH_EVIDENCE", ...input.secretNames]) delete env[name];
+const args = ["--session-dir", directory, resume ? "--session" : "--session-id", piSession, "--skill", skill];
+const prompt = readFileSync(new URL("./prompts/durable-dispatch.md", import.meta.url), "utf8").trim();
+args.push("--", `${prompt}\n\n${JSON.stringify({ entrySkill: skill, ...input.input, resumed: resume }, null, 2)}`);
+const worker = spawn("pi", args, { stdio: "inherit", env });
+const stop = new AbortController();
+const timer = setInterval(() => {
+  void fetch(`${callbackUrl}/v1/callbacks/heartbeat`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ transactionId, sessionId, generation, role, requestId: randomUUID() }),
+    signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5_000)]),
+  }).then((response) => response.body?.cancel()).catch(() => {});
+}, heartbeatSeconds * 1000);
+for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
+  process.on(signal, () => { worker.kill(signal); });
+}
+worker.once("error", () => { process.exitCode = 1; stop.abort(); clearInterval(timer); });
+worker.once("exit", (code) => { process.exitCode = code ?? 1; stop.abort(); clearInterval(timer); });

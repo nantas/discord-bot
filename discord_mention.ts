@@ -15,6 +15,7 @@ type MentionOptions = {
   fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number): Promise<ProjectSnapshot>;
   ask: Awaited<ReturnType<typeof openProjectAgent>>["ask"];
   onError(error: unknown): void;
+  onApproval?(command: NonNullable<ReturnType<typeof parseApprovalMention>>, message: QuestionMessage): Promise<string>;
 };
 
 async function confirmCancellation(stop: () => Promise<void>, shutdown: AbortSignal, onError: MentionOptions["onError"]) {
@@ -33,15 +34,29 @@ async function confirmCancellation(stop: () => Promise<void>, shutdown: AbortSig
   }
 }
 
+export function parseApprovalMention(text: string, botId: string) {
+  const mention = new RegExp(`^<@!?${botId}>[\\\\t ]+`);
+  if (!mention.test(text)) return;
+  const command = text.replace(mention, "").trim();
+  const match = /^(approve|reject)[\t ]+([a-f\d]{64})(?:[\t ]+([\s\S]{1,1000}))?$/.exec(command);
+  if (!match || match[1] === "approve" && match[3]) return;
+  return { decision: match[1] as "approve" | "reject", approvalId: match[2], reason: match[3] };
+}
+
 type PendingQuestion = { verification?: Promise<boolean> };
 
 export function createMentionHandler(
-  { guildId, subscriptions, askChannels, shutdown, fetchActivity, fetchMessage, findCachedMessage, ask, onError }:
+  { guildId, subscriptions, askChannels, shutdown, fetchActivity, fetchMessage, findCachedMessage, ask, onError, onApproval }:
     MentionOptions & { fetchMessage: FetchMessage; findCachedMessage?: (channelId: string, messageId: string) => ReplyMessage | undefined },
 ) {
   const pending = new Map<string, PendingQuestion>();
   return async (message: QuestionMessage, botId: string, channel: QuestionChannel) => {
     if (shutdown.aborted || message.guildId !== guildId || message.system || message.webhookId || message.author.bot || message.author.id === botId) return;
+    const approval = onApproval && parseApprovalMention(message.content, botId);
+    if (approval) {
+      await sendDiscordReply(channel.sendPart, await onApproval(approval, message), shutdown);
+      return;
+    }
     const channelId = channel.threadParentId === undefined ? message.channelId : channel.threadParentId;
     if (!channelId) return;
     const subscription = subscriptions.get(channelId);

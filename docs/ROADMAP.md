@@ -64,7 +64,8 @@ flowchart TD
 
 - 目标是实现信封、工作仓回调、每小时 Bucket、Active Ledger、Discord 呈现和审批收敛。依赖事件总线。
 - 涉及 `discord_bot.ts`、`project_agent.ts`、`discord_mention.ts`、`discord_publish.ts`，以及事务、回调与审批 SQLite。
-- 验收覆盖 rollover 时在途工作与晚到回调、完成项移出台账、重启只恢复未完事务、Discord 默认无每小时空线程、同一审批跨入口竞争只提交一次，决定已提交但推进前崩溃时只消费一次。覆盖临时离线、原会话续接、进程永久退出后同事务换代接管或可见等待、过期令牌换发和接收回执丢失。验收要求旧代令牌失效，未经对账的旧回报不能覆盖当前 Phase 或确认另一角色的投递，同一合法回调重送返回原收据。
+- 验收覆盖有输入才创建 UTC 小时 Bucket、晚到回调更新当前台账、完成项移出台账，以及重启仅恢复未完事务。Discord 采用按天线程或主频道，审批提供带 ID 与版本的 Approve/Reject 按钮和提及命令，校验服务器与配置用户。GitHub 使用原生 review、合并及 Issue 状态或 Stage 变更，经 relay 与 EventBus 收敛。任意等待后收到答复均复核实时对象及事务。同一审批跨入口竞争只提交一次，决定落盘后崩溃只消费一次，无固定到期或催办。
+- 验收覆盖临时离线保留绑定、永久退出后以新 `hc` 终端续接原 Pi session、原 session 丢失后以冻结对象和 checkpoint 换代续接，以及 `hc` 不可用时停止恢复并向 Discord 报告。旧代令牌失效，订阅和未确认投递原子更新，未经对账的旧回报无法覆盖当前 Phase 或跨角色确认投递。重复的合法回调返回原收据。
 
 ### 本机只读 Web 控制台 ([#5](https://github.com/nantas/discord-bot/issues/5))
 

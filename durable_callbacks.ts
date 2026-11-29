@@ -1,0 +1,165 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Target } from "./event_store.ts";
+import type { ObjectRef, ObjectState } from "./event_router.ts";
+import { GitHubObjectUnavailable } from "./event_github.ts";
+import { isSequence, jsonObject } from "./relay/pointer.ts";
+import type { DurableRuntime } from "./durable_runtime.ts";
+import { callbackScopes, DurableError, type Scope, type Transaction } from "./durable_store.ts";
+
+function bad(): never { throw new DurableError(400, "invalid_callback"); }
+function text(value: unknown, limit = 256) {
+  if (typeof value !== "string" || !value.trim() || value.length > limit || value.includes("\0")) return bad();
+  return value;
+}
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object") return `{${Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    .map(([key, child]) => `${JSON.stringify(key)}:${canonical(child)}`).join(",")}}`;
+  return JSON.stringify(value);
+}
+function eventFilters(value: unknown) {
+  if (!Array.isArray(value) || !value.length || value.length > 30) return bad();
+  return value.map((entry) => {
+    const filter = jsonObject(entry);
+    if (!filter || !Array.isArray(filter.actions) || !filter.actions.length || filter.actions.length > 30) return bad();
+    const event = text(filter.event, 64);
+    const actions = filter.actions.map((action) => text(action, 64));
+    if (![event, ...actions].every((part) => /^[a-z0-9_]+$/.test(part))) return bad();
+    return { event, actions };
+  });
+}
+type CallbackEvidence = { ref?: ObjectRef; live?: ObjectState; version?: number };
+
+async function verify(runtime: DurableRuntime, scope: Scope, tx: Transaction, data: Record<string, unknown>): Promise<CallbackEvidence> {
+  const signal = AbortSignal.timeout(8_000);
+  if (scope === "approvals") {
+    if (data.scope !== "work" && data.scope !== "pr-review" || (data.scope === "pr-review" && tx.ref.object.kind !== "pull_request")) return bad();
+    text(data.question, 1_000);
+    return { live: await runtime.approvalState(tx, signal), version: tx.version };
+  }
+  if (scope !== "subscriptions" || data.operation !== "register" || data.object === undefined) return {};
+  const object = jsonObject(data.object);
+  if (object?.kind === tx.ref.object.kind && object.number === tx.ref.object.number) return {};
+  if (object?.kind !== "pull_request" || !isSequence(object.number) || !object.number) throw new DurableError(403, "subscription_object_out_of_scope");
+  return { ref: await runtime.relatedPullRequest(tx, object.number, signal), version: tx.version };
+}
+
+function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId: string, data: Record<string, unknown>, evidence: CallbackEvidence) {
+  const { bus, store } = runtime;
+  const binding: Target = { transactionId: tx.transactionId, role: tx.role, sessionId: tx.sessionId, generation: tx.generation };
+  if (evidence.version !== undefined && tx.version !== evidence.version) throw new DurableError(409, "transaction_changed");
+  switch (scope) {
+    case "phase": {
+      if (data.status !== "running" && data.status !== "completed" || !isSequence(data.version)) return bad();
+      if (data.version !== tx.version) throw new DurableError(409, "transaction_changed");
+      if (tx.status === "waiting-approval" || store.readyApprovals(tx.transactionId).length) throw new DurableError(409, "approval_pending");
+      const phase = text(data.phase);
+      const summary = text(data.summary, 8_000);
+      const checkpoint = data.checkpoint === undefined ? tx.checkpoint : text(data.checkpoint, 16_000);
+      if (data.approvalRequestId !== undefined) runtime.ackDecision(binding, text(data.approvalRequestId));
+      if (data.effect !== undefined) {
+        const effect = jsonObject(data.effect);
+        if (!effect) return bad();
+        const key = text(effect.key);
+        const expected = `work:${tx.transactionId}:`;
+        if (!key.startsWith(expected)) return bad();
+        const target = text(effect.target, 1000);
+        const existing = store.effect(key);
+        if (existing && (existing.transactionId !== tx.transactionId || existing.target !== target || existing.kind !== "work")) {
+          throw new DurableError(409, "effect_conflict");
+        }
+        if (!existing && effect.receipt !== undefined) throw new DurableError(409, "effect_intent_required");
+        if (!existing) store.beginEffect(key, tx.transactionId, "work", target);
+        else if (effect.receipt !== undefined) {
+          const receipt = text(effect.receipt, 8000);
+          if (existing.receipt && existing.receipt !== receipt) throw new DurableError(409, "effect_conflict");
+          store.finishEffect(key, receipt);
+        }
+      }
+      if (data.status === "completed" && store.unresolvedEffects(tx.transactionId).length) throw new DurableError(409, "effect_pending");
+      if (data.heartbeat === true && data.status === "running") store.renew(binding);
+      return store.phase(tx, phase, data.status, summary, checkpoint, null);
+    }
+    case "subscriptions": {
+      if (data.operation === "unregister") return bus.unsubscribe({ ...binding, requestId,
+        subscriptionId: text(data.subscriptionId), reason: text(data.reason), evidenceRef: text(data.evidenceRef, 1000) });
+      if (data.operation !== "register") return bad();
+      return bus.subscribe({ ...binding, ...evidence.ref ?? tx.ref, requestId, replayAfter: tx.replayAfter, eventActions: eventFilters(data.eventActions) });
+    }
+    case "deliveries/ack": {
+      const deliveryRequestId = text(data.deliveryRequestId);
+      if (store.events.db.prepare("SELECT stale FROM event_deliveries WHERE deliveryRequestId = ?").get(deliveryRequestId)?.stale === 1) {
+        throw new DurableError(409, "delivery_receipt_mismatch");
+      }
+      return bus.ackDelivery({ ...binding, deliveryRequestId, deliveryId: text(data.deliveryId), eventKey: text(data.eventKey) });
+    }
+    case "approvals": {
+      if (data.scope !== "work" && data.scope !== "pr-review" || (data.scope === "pr-review" && tx.ref.object.kind !== "pull_request")) return bad();
+      const workflow = runtime.workflow(tx);
+      if (!workflow || workflow.configRevision !== tx.envelope.route.configRevision) throw new DurableError(409, "workflow_binding_changed");
+      return store.openApproval(tx, requestId, data.scope, text(data.question, 1_000), workflow.approval.approverGroup, evidence.live!);
+    }
+    case "heartbeat": return { leaseUntil: store.renew(binding), version: tx.version, phase: tx.phase, status: tx.status };
+  }
+}
+
+async function handle(request: IncomingMessage, response: ServerResponse, runtime: DurableRuntime) {
+  response.setHeader("content-type", "application/json");
+  response.setHeader("cache-control", "no-store");
+  const reply = (status: number, body: unknown) => { response.writeHead(status); response.end(JSON.stringify(body)); };
+  try {
+    const port = request.socket.localPort;
+    if (request.headers.host !== `127.0.0.1:${port}` || request.headers.origin) throw new DurableError(403, "invalid_origin");
+    const scope = callbackScopes.find((path) => request.url === `/v1/callbacks/${path}`);
+    if (request.method !== "POST" || !scope) throw new DurableError(404, "unknown_callback");
+    const token = /^Bearer ([\w-]{43})$/.exec(request.headers.authorization ?? "")?.[1];
+    if (!token) throw new DurableError(401, "invalid_capability");
+    if (!/^application\/json(?:\s*;|$)/i.test(request.headers["content-type"] ?? "")) throw new DurableError(415, "invalid_media_type");
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+      bytes += chunk.length;
+      if (bytes > 64 * 1024) {
+        response.setHeader("connection", "close");
+        throw new DurableError(413, "callback_too_large");
+      }
+      chunks.push(chunk);
+    }
+    let data: Record<string, unknown> | undefined;
+    try { data = jsonObject(JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(Buffer.concat(chunks)))); }
+    catch { return bad(); }
+    if (!data || !isSequence(data.generation) || !data.generation || (data.role !== "execution" && data.role !== "review")) return bad();
+    const binding: Target = { transactionId: text(data.transactionId), role: data.role, sessionId: text(data.sessionId), generation: data.generation };
+    const requestId = text(data.requestId);
+    const tx = runtime.store.authenticate(binding, token, scope);
+    const evidence = runtime.store.hasCallback(tx.transactionId, requestId) ? {} : await verify(runtime, scope, tx, data);
+    const receipt = runtime.store.callback(binding, token, scope, requestId, canonical(data),
+      (current) => apply(runtime, scope, current, requestId, data, evidence));
+    reply(200, receipt);
+  } catch (error) {
+    if (error instanceof DurableError) return reply(error.status, { error: error.message });
+    if (error instanceof GitHubObjectUnavailable) return reply(409, { error: "github_object_changed" });
+    const code = error instanceof Error ? error.message : "";
+    if (["delivery_receipt_mismatch", "callback_request_conflict", "subscription_binding_mismatch", "subscription_replay_cursor_ahead"].includes(code)) {
+      return reply(409, { error: code });
+    }
+    reply(500, { error: "callback_failed" });
+  }
+}
+
+export async function openDurableCallbacks(runtime: DurableRuntime, options: { host?: string; port?: number } = {}) {
+  const { host = "127.0.0.1", port = 5433 } = options;
+  if (host !== "127.0.0.1") throw new Error("callback_listener_requires_loopback");
+  const server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 },
+    (request, response) => void handle(request, response, runtime));
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => { server.off("error", reject); resolve(); });
+  });
+  const { port: actual } = server.address() as AddressInfo;
+  return { url: `http://${host}:${actual}`, close: () => new Promise<void>((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+    server.closeAllConnections();
+  }) };
+}

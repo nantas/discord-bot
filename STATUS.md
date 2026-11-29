@@ -1,8 +1,12 @@
 # 项目状态
 
+## 持久事务
+
+工作项 #4 在 `feat/durable-transactions` 将事件总线派发接入持久事务、回环回调、UTC 小时 Bucket、Active Ledger 和双入口审批。控制面可通过 `hc` 与 Pi 接管未完事务。正式环境的跨仓闭环在首仓接入时验收。 [工作项 #4](https://github.com/nantas/discord-bot/issues/4) · [控制与执行协议](docs/architecture/control-execution-protocol.md)
+
 ## 事件总线
 
-工作项 #3 在 `feat/event-bus` 实现了原生 relay 消费、显式订阅直投、配置路由、Issue 字段快照和 PR 审查认领。原生进程可发送 `NOTIFY`，需工作会话的信封持久等待事务启动器接手。工作项 #4 从 `event_bus.ts` 接入经认证的订阅回调、直投和事务启动。 [工作项 #3](https://github.com/nantas/discord-bot/issues/3) · [原生运行与恢复](docs/native-runtime.md#启动和恢复)
+工作项 #3 在 `feat/event-bus` 实现了原生 relay 消费、显式订阅直投、配置路由、Issue 字段快照和 PR 审查认领。事件总线持久保存路由意图。工作项 #4 从 `event_bus.ts` 接入经认证的订阅回调、直投和事务启动。 [工作项 #3](https://github.com/nantas/discord-bot/issues/3) · [原生运行与恢复](docs/native-runtime.md#启动和恢复)
 
 ## 2026-11-28
 

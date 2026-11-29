@@ -11,6 +11,9 @@ import { isSequence, type EventPointer } from "./relay/pointer.ts";
 
 export type EventBusPorts = {
   readObject: ReadObject;
+  onInput?: () => void;
+  // Synchronous durable observers commit with routing and can reconcile independently.
+  onObjectEvent?: (pointer: EventPointer, ref: ObjectRef) => void;
   // Transport success is separate from the recipient's durable acceptance.
   sendDelivery?: (delivery: Delivery, signal?: AbortSignal) => Promise<void>;
   // Destinations persist this request ID before starting work and return the same result on retry.
@@ -58,7 +61,14 @@ export class EventBus {
     const cursor = this.store.cursor();
     if (cursor.persisted > cursor.acknowledged) await this.ack(cursor.persisted, signal);
     const events = await this.relay.pull(cursor.persisted, wait, signal);
-    if (events.length) await this.ack(this.store.commitPage(cursor.persisted, events), signal);
+    if (events.length) {
+      const sequence = this.store.atomic(() => {
+        const sequence = this.store.commitPage(cursor.persisted, events);
+        this.ports.onInput?.();
+        return sequence;
+      });
+      await this.ack(sequence, signal);
+    }
     return events.length;
   }
 
@@ -318,6 +328,7 @@ export class EventBus {
         const envelope = freezeEnvelope(workflow, ref, state, event, decision);
         this.store.route({ requestId: envelope?.requestId ?? stableKey("dispatch", event.eventKey), ref, state, event, decision, pointer, envelope });
       }
+      this.ports.onObjectEvent?.(pointer, ref);
       this.store.finish(row, "processed", event, state);
     });
   }
@@ -334,7 +345,10 @@ export class EventBus {
         if (current.kind !== "issue") throw new Error("invalid_issue_snapshot");
         this.store.atomic(() => {
           const snapshot = this.store.snapshot(ref, current, now + workflow.issue.stageSource.reconcileSeconds * 1_000);
-          if (!snapshot.baseline && snapshot.changed) this.store.queueSnapshot(ref, current, snapshot.revision, now);
+          if (!snapshot.baseline && snapshot.changed) {
+            this.store.queueSnapshot(ref, current, snapshot.revision, now);
+            this.ports.onInput?.();
+          }
         });
       } catch (error) {
         if (error instanceof GitHubObjectUnavailable) this.store.retireIssue(ref);

@@ -13,6 +13,7 @@ export type IssueState = {
   closedAt?: string | null;
   issueType?: string | null;
   stage: string | null;
+  scopeFingerprint?: string;
   updatedAt: string;
 };
 export type PullRequestState = {
@@ -22,6 +23,7 @@ export type PullRequestState = {
   draft: boolean;
   closedAt: string | null;
   merged: boolean;
+  scopeFingerprint?: string;
   updatedAt: string;
 };
 export type ObjectState = IssueState | PullRequestState;
@@ -44,7 +46,7 @@ export type DispatchEnvelope = Omit<Decision, "action"> & {
   requestId: string;
   repository: string;
   event: EventIdentity;
-  authorization: { source: "repository-policy"; evidenceRef: string };
+  authorization: { source: "repository-policy" | "approval"; evidenceRef: string };
 } & (
   | { action: "REVIEW"; role: "review"; object: { kind: "pull_request"; number: number; headSha: string } }
   | { action: "EXEC" | "CONSULT"; role: "execution"; object: { kind: "issue"; number: number }; route: IssueRoute }

@@ -8,6 +8,11 @@ import { exitAfterCleanup } from "./bot_shutdown.ts";
 import { listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
 import { createAnnouncementPublisher } from "./discord_publish.ts";
 import type { EventBus } from "./event_bus.ts";
+import { openDurableCallbacks } from "./durable_callbacks.ts";
+import { approvalFailure, createDurablePresentation, discordPresentationPort, parseApprovalButton } from "./durable_discord.ts";
+import { openHcRunner } from "./durable_runner.ts";
+import { DurableRuntime } from "./durable_runtime.ts";
+import { DurableStore } from "./durable_store.ts";
 import type { openNativeState } from "./native_config.ts";
 import { discordText, fetchProjectActivity, openProjectAgent } from "./project_agent.ts";
 import { projectChannels, type ProjectChannel } from "./project_channels.ts";
@@ -30,6 +35,8 @@ const shutdown = new AbortController();
 let state: ReturnType<typeof openNativeState> | undefined;
 let eventBus: EventBus | undefined;
 let eventTask: Promise<void> | undefined;
+let durableTask: Promise<void> | undefined;
+let callbacks: Awaited<ReturnType<typeof openDurableCallbacks>> | undefined;
 let agent: Awaited<ReturnType<typeof openProjectAgent>> | undefined;
 let client: Client | undefined;
 let finishQuestions: (() => Promise<unknown>) | undefined;
@@ -46,7 +53,7 @@ function stop() {
     try {
       if (finishQuestions) questionsDone = Promise.race([finishQuestions(), sleep(5_000, undefined, { ref: false })]);
       await questionsDone;
-      await Promise.all([pollTask, eventTask]);
+      await Promise.allSettled([pollTask, eventTask, durableTask, callbacks?.close()]);
     } finally {
       try {
         await agent?.close();
@@ -116,27 +123,44 @@ async function main() {
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
     allowedMentions: { parse: [] },
   });
+  let durable: DurableRuntime | undefined;
   if (nativeSettings && state && githubFetcher) {
     const { config } = nativeSettings;
-    const [{ openNativeEventBus }, { createGitHubObjectReader }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
-    const publish = createAnnouncementPublisher(discord.rest);
+    const [{ openNativeEventBus }, { createGitHubObjectReader, createGitHubReviewReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
+    const readObject = createGitHubObjectReader(githubFetcher, undefined, true);
     const reported = new Map<string, string>();
     eventBus = openNativeEventBus(config, state, {
-      readObject: createGitHubObjectReader(githubFetcher),
-      dispatchActions: ["NOTIFY"],
-      async dispatch(intent, workflow, signal) {
-        const { kind, number } = intent.ref.object;
-        const link = `https://github.com/${workflow.repository}/${kind === "issue" ? "issues" : "pull"}/${number}`;
-        await publish(config.instance.discord.channelIds[workflow.discordChannel], {
-          content: `${link}\n${intent.event.name}/${intent.event.action} · ${intent.state.state}`,
-          nonce: intent.requestId.slice(0, 24),
-        }, signal ?? shutdown.signal);
-      },
+      readObject,
+      onInput: () => durable!.observeInput(),
+      onObjectEvent: (...args) => durable!.queueGitHubEvent(...args),
+      dispatch: (...args) => durable!.dispatch(...args),
+      sendDelivery: (...args) => durable!.deliver(...args),
       onPending(operation, id) {
         if (reported.get(operation) === id) return;
         reported.set(operation, id);
         console.error(`事件总线待处理 (${operation})` + (operation === "relay" ? ` ${id}` : ""));
       },
+    });
+    const { leaseSeconds, maxConcurrentTransactions, dispatchTimeoutSeconds } = config.global.transaction;
+    const store = new DurableStore(eventBus.store, { leaseMs: leaseSeconds * 1000, maxConcurrent: maxConcurrentTransactions });
+    // openNativeState holds the process lock, so a successor can adopt the same lease owner.
+    const runtime = durable = new DurableRuntime({ bus: eventBus, store, config, readObject, owner: `native:${config.instance.relay.consumerId}`,
+      readReview: createGitHubReviewReader(githubFetcher), readLifecycle: createGitHubApprovalLifecycleReader(githubFetcher),
+      readRelated: createGitHubRelatedPullRequestReader(githubFetcher), presentation: createDurablePresentation(store, config, discordPresentationPort(discord)),
+      runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000), openBucket: projectAgent.openBucket });
+    callbacks = await openDurableCallbacks(runtime, config.global.callbackListener);
+    discord.on(Events.InteractionCreate, (interaction) => {
+      if (shutdown.signal.aborted || !interaction.isButton()) return;
+      const command = parseApprovalButton(interaction.customId);
+      if (!command) return;
+      void (async () => {
+        await interaction.deferReply({ flags: "Ephemeral" });
+        const receipt = await runtime.discordReply(command.approvalId, command.version,
+          { guildId: interaction.guildId, id: interaction.user.id, bot: interaction.user.bot },
+          { decision: command.decision, evidence: `discord-interaction:${interaction.id}` }, shutdown.signal)
+          .then((result) => result.decision === "approve" ? "已批准。" : "已拒绝。", approvalFailure);
+        await interaction.editReply(receipt);
+      })().catch(() => console.error("Discord 审批回复失败"));
     });
   }
   function fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number, includeAnnouncementDetails = false) {
@@ -161,6 +185,10 @@ async function main() {
     shutdown: shutdown.signal,
     fetchActivity,
     ask: projectAgent.ask,
+    onApproval: durable && ((command, message) => durable!.discordReply(command.approvalId, undefined,
+      { guildId: message.guildId, id: message.author.id, bot: message.author.bot ?? false },
+      { decision: command.decision, reason: command.reason, evidence: `discord-message:${message.id}` }, shutdown.signal)
+      .then((result) => result.decision === "approve" ? "已批准。" : "已拒绝。", approvalFailure)),
     onError: (error) => console.error(`项目问答失败 (${errorDetail(error)})`),
   });
 
@@ -186,6 +214,11 @@ async function main() {
       );
       eventTask = eventBus?.run(shutdown.signal).catch(() => {
         console.error("事件总线循环退出");
+        process.exitCode = 1;
+        stop();
+      });
+      durableTask = durable?.run(shutdown.signal).catch(() => {
+        console.error("持久事务循环退出");
         process.exitCode = 1;
         stop();
       });
