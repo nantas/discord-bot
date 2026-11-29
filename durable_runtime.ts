@@ -2,14 +2,14 @@ import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import type { EventBus } from "./event_bus.ts";
-import { GitHubObjectUnavailable, type ReadApprovalLifecycle, type ReadGitHubReview, type ReadPublishedReview, type ReadRelatedPullRequest } from "./event_github.ts";
+import { GitHubObjectUnavailable, type ReadApprovalLifecycle, type ReadGitHubReview, type ReadPublishedReview, type ReadRelatedPullRequest, type ReconcileReviewPublication } from "./event_github.ts";
 import { isStale, stableKey, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
 import type { Delivery, RouteIntent, Target } from "./event_store.ts";
 import { type NativeConfig } from "./native_config.ts";
 import { gitWorktrees, type WorktreeProvider } from "./durable_worktree.ts";
 import type { EventPointer } from "./relay/pointer.ts";
 import { runnerName, type DurableRunner } from "./durable_runner.ts";
-import { approvalFingerprint, DurableError, DurableStore, type Approval, type ApprovalReply, type Effect, type Transaction } from "./durable_store.ts";
+import { approvalFingerprint, DurableError, DurableStore, type Approval, type ApprovalReply, type Effect, type ReviewReconciliation, type Transaction } from "./durable_store.ts";
 
 export type DurablePresentation = {
   notify(intent: RouteIntent, workflow: Workflow, signal?: AbortSignal): Promise<void>;
@@ -27,6 +27,7 @@ export class DurableRuntime {
   private readonly readObject: ReadObject;
   private readonly readReview: ReadGitHubReview;
   private readonly readPublishedReview: ReadPublishedReview;
+  private readonly reconcileReviewPublication: ReconcileReviewPublication;
   private readonly readLifecycle: ReadApprovalLifecycle;
   private readonly readRelated: ReadRelatedPullRequest;
   private readonly presentation: DurablePresentation;
@@ -37,9 +38,10 @@ export class DurableRuntime {
   private readonly sending = new Set<string>();
   private readonly stepping = new Set<string>();
 
-  constructor({ bus, config, runner, readObject, readReview, readPublishedReview, readLifecycle, readRelated, presentation, openBucket, callbackUrl, store, owner, worktrees }: {
+  constructor({ bus, config, runner, readObject, readReview, readPublishedReview, reconcileReviewPublication, readLifecycle, readRelated, presentation, openBucket, callbackUrl, store, owner, worktrees }: {
     bus: EventBus; config: NativeConfig; runner: DurableRunner; readObject: ReadObject; readReview: ReadGitHubReview;
     readLifecycle: ReadApprovalLifecycle; readRelated: ReadRelatedPullRequest; readPublishedReview: ReadPublishedReview;
+    reconcileReviewPublication: ReconcileReviewPublication;
     presentation: DurablePresentation; openBucket: DurableRuntime["openBucket"]; callbackUrl?: string; store?: DurableStore; owner?: string; worktrees?: WorktreeProvider;
   }) {
     this.owner = owner ?? randomUUID();
@@ -50,6 +52,7 @@ export class DurableRuntime {
     this.readObject = readObject;
     this.readReview = readReview;
     this.readPublishedReview = readPublishedReview;
+    this.reconcileReviewPublication = reconcileReviewPublication;
     this.readLifecycle = readLifecycle;
     this.readRelated = readRelated;
     this.presentation = presentation;
@@ -178,7 +181,7 @@ export class DurableRuntime {
     }
     await Promise.all(this.store.active().map(async (tx) => {
       if (signal?.aborted) return;
-      if (this.sending.has(tx.transactionId)) return;
+      if (this.sending.has(tx.transactionId) || this.stepping.has(tx.transactionId)) return;
       this.stepping.add(tx.transactionId);
       try { await this.step(tx, signal); }
       catch (error) {
@@ -189,17 +192,54 @@ export class DurableRuntime {
   }
 
   // Only the trusted native control process exposes this method to its local operator.
-  retryBlocked(id: string, expected: { generation: number; version: number }, evidence: string,
-    reconciled: ReadonlyMap<string, string> = new Map()) {
+  async retryBlocked(id: string, expected: { generation: number; version: number }, evidence: string,
+    { reconciled = new Map<string, string>(), actor = "local-control", signal }: {
+      reconciled?: ReadonlyMap<string, string>; actor?: string; signal?: AbortSignal;
+    } = {}) {
     const tx = this.store.transaction(id);
-    if (!tx || tx.version !== expected.version || tx.generation !== expected.generation || this.stepping.has(id) || this.sending.has(id)) {
+    if (!tx || tx.status !== "waiting-human" || tx.version !== expected.version || tx.generation !== expected.generation || this.stepping.has(id) || this.sending.has(id)) {
       throw new DurableError(409, "transaction_changed");
     }
     if (!evidence.trim() || evidence.length > 8000 || [...reconciled.values()].some((value) => !value.trim() || value.length > 8000)) {
       throw new DurableError(400, "invalid_recovery_evidence");
     }
-    this.store.retryBlocked(tx, evidence, reconciled);
-    return this.store.transaction(id)!;
+    this.stepping.add(id);
+    try {
+      const reviews: ReviewReconciliation[] = [];
+      for (const effect of this.store.unresolvedEffects(id)) {
+        if (effect.kind !== "review-publication") continue;
+        reviews.push(await this.recoverReviewPublication(tx, effect, signal));
+      }
+      signal?.throwIfAborted();
+      this.store.retryBlocked(tx, evidence, reconciled, actor, reviews);
+      return this.store.transaction(id)!;
+    } finally { this.stepping.delete(id); }
+  }
+
+  private async recoverReviewPublication(tx: Transaction, effect: Effect, signal?: AbortSignal): Promise<ReviewReconciliation> {
+    const workflow = this.workflow(tx);
+    const pending = this.store.pendingReviewPublication(tx.transactionId, effect.key);
+    if (!pending || !workflow || pending.repositoryId !== tx.ref.repository.id || pending.generation !== tx.generation ||
+      workflow.configRevision !== tx.envelope.route.configRevision) throw new DurableError(409, "recovery_effect_mismatch");
+    const ref = { repository: tx.ref.repository, object: { kind: "pull_request" as const, number: pending.prNumber } };
+    const { reviewKey } = pending;
+    const live = await this.readObject(ref, workflow, signal);
+    if (live.kind !== "pull_request") throw new DurableError(409, "review_publication_unknown");
+    const result = await this.reconcileReviewPublication(ref, workflow, pending.headSha, reviewKey, signal);
+    if (result === "unknown") throw new DurableError(409, "review_publication_unknown");
+    if (result === "absent") {
+      const auxiliary = pending.sessionId === tx.sessionId ? undefined : this.store.reviewTarget(tx, pending.sessionId);
+      const probe = auxiliary?.terminal ? await this.runner.find(auxiliary.terminal, signal) :
+        pending.sessionId === tx.sessionId && tx.terminal ? await this.runner.inspect(tx, signal) : "unknown";
+      if (probe !== "absent" && probe !== "exited" && probe !== "session-unrecoverable") {
+        throw new DurableError(409, "review_publisher_not_confirmed_stopped");
+      }
+      // A POST could have landed between the first query and the terminal probe.
+      const confirmed = await this.reconcileReviewPublication(ref, workflow, pending.headSha, reviewKey, signal);
+      if (confirmed === "unknown") throw new DurableError(409, "review_publication_unknown");
+      return { key: effect.key, reviewKey, result: confirmed };
+    }
+    return { key: effect.key, reviewKey, result };
   }
 
   private halt(tx: Transaction, reason: string) {
@@ -247,6 +287,15 @@ export class DurableRuntime {
       return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
     }
     if (probe === "live") {
+      for (const effect of this.store.unresolvedEffects(tx.transactionId)) {
+        if (effect.kind !== "review-publication") continue;
+        const pending = this.store.pendingReviewPublication(tx.transactionId, effect.key);
+        if (!pending || pending.sessionId === tx.sessionId) continue;
+        const auxiliary = this.store.reviewTarget(tx, pending.sessionId);
+        if (auxiliary?.terminal && await this.runner.find(auxiliary.terminal, signal) === "absent") {
+          return this.halt(tx, `side_effect_unknown:${effect.key}`);
+        }
+      }
       return this.flushDecisions(this.store.transaction(tx.transactionId)!, signal);
     }
     const effects = this.store.unresolvedEffects(tx.transactionId).filter(({ kind }) => !["approval-delivery", "approval-revocation"].includes(kind));
@@ -291,7 +340,7 @@ export class DurableRuntime {
   private async flushDecisions(tx: Transaction, signal?: AbortSignal) {
     if (tx.status === "completed" || tx.status === "waiting-human") return;
     for (const approval of this.store.readyApprovals(tx.transactionId)) {
-      if (!this.store.executionSlotAvailable(tx.transactionId)) return;
+      if (!this.store.executionSlotAvailable(tx.transactionId)) break;
       const invalidation = approval.invalidated ?? await this.approvalInvalidation(tx, approval, signal);
       const consumed = this.store.events.atomic(() => {
         const current = this.store.transaction(tx.transactionId);
@@ -302,12 +351,13 @@ export class DurableRuntime {
         this.store.consume(current, approval);
         return true;
       });
-      if (!consumed) return;
+      if (!consumed) break;
     }
     if (tx.status === "waiting-approval" && !this.store.pendingApproval(tx.transactionId) && !this.store.readyApprovals(tx.transactionId).length) {
       this.store.events.atomic(() => {
         const current = this.store.transaction(tx.transactionId)!;
-        if (current.status === "waiting-approval" && this.store.executionSlotAvailable(tx.transactionId)) {
+        if (current.status === "waiting-approval" && !this.store.pendingApproval(tx.transactionId) &&
+          !this.store.readyApprovals(tx.transactionId).length && this.store.executionSlotAvailable(tx.transactionId)) {
           this.store.phase(current, current.phase, "running", current.summary, current.checkpoint, current.waitingReason);
         }
       });
@@ -349,7 +399,8 @@ export class DurableRuntime {
     }
     const current = this.store.transaction(tx.transactionId);
     const lease = this.store.lease(tx);
-    if (current?.generation !== tx.generation || current.status !== "running" || this.store.effect(effect.key)?.receipt ||
+    if (current?.generation !== tx.generation || (current.status !== "running" && !(revocation && current.status === "waiting-approval")) ||
+      this.store.effect(effect.key)?.receipt ||
       lease?.owner !== this.owner || lease.lease_until <= this.store.now()) return;
     await this.sendBound(current, effect.key, { type: revocation ? "approval-invalidation" : "approval-decision", requestId: effect.key,
       approvalId: approval.approvalId, transactionId: tx.transactionId, role: tx.role, sessionId: tx.sessionId,
@@ -359,7 +410,9 @@ export class DurableRuntime {
 
   ackDecision(tx: Target, requestId: string) {
     const effect = this.store.effect(requestId);
-    if (!effect || !["approval-delivery", "approval-revocation"].includes(effect.kind) || effect.transactionId !== tx.transactionId) {
+    const current = this.store.transaction(tx.transactionId);
+    if (!effect || !["approval-delivery", "approval-revocation"].includes(effect.kind) || effect.transactionId !== tx.transactionId ||
+      current?.role !== tx.role || current.sessionId !== tx.sessionId) {
       throw new DurableError(409, "approval_delivery_mismatch");
     }
     this.store.finishEffect(requestId, JSON.stringify(tx));
@@ -405,7 +458,7 @@ export class DurableRuntime {
         throw new DurableError(409, "approval_changed");
       }
       if (!live) {
-        this.invalidate(current, approval, "github_object_changed");
+        this.invalidate(approval, "github_object_changed");
         return;
       }
       if (reviewSha && (live.kind !== "pull_request" || live.headSha !== reviewSha || live.draft)) {
@@ -423,11 +476,8 @@ export class DurableRuntime {
     return result.receipt;
   }
 
-  private invalidate(tx: Transaction, approval: Approval, reason: string) {
+  private invalidate(approval: Approval, reason: string) {
     if (!this.store.invalidate(approval, reason)) return;
-    if (tx.status === "waiting-approval" && this.store.executionSlotAvailable(tx.transactionId)) {
-      this.store.phase(tx, tx.phase, "running", tx.summary, tx.checkpoint, reason);
-    }
     this.store.touchBucket();
   }
 
@@ -453,7 +503,7 @@ export class DurableRuntime {
         if (!(error instanceof GitHubObjectUnavailable)) continue;
         this.store.events.atomic(() => {
           for (const approval of this.store.objectApprovals(ref)) {
-            this.invalidate(this.store.transaction(approval.transactionId)!, approval, "github_object_changed");
+            this.invalidate(approval, "github_object_changed");
           }
           this.store.finishNativeAction(pointer.deliveryId);
         });
@@ -474,8 +524,7 @@ export class DurableRuntime {
         for (const approval of candidates) {
           const reopened = pointer.action === "reopened" && !!pointer.updatedAt && Date.parse(pointer.updatedAt) >= approval.requestedAt;
           if (approval.receipt || !reopened && approvalFingerprint(state) === approval.fingerprint) continue;
-          const tx = this.store.transaction(approval.transactionId)!;
-          this.invalidate(tx, approval, state.state === "closed" && state.kind === "pull_request" && state.merged ? "pr_merged" : "github_object_changed");
+          this.invalidate(approval, state.state === "closed" && state.kind === "pull_request" && state.merged ? "pr_merged" : "github_object_changed");
         }
       });
       return;
@@ -484,7 +533,7 @@ export class DurableRuntime {
       const claimed = candidates.filter(({ receipt }) => receipt?.review?.reviewId === pointer.reviewId);
       if (claimed.length && !await this.readReview(ref, workflow, pointer.reviewId, signal)) {
         this.store.events.atomic(() => {
-          for (const approval of claimed) this.invalidate(this.store.transaction(approval.transactionId)!, approval, "github_review_invalidated");
+          for (const approval of claimed) this.invalidate(approval, "github_review_invalidated");
         });
       }
       return;

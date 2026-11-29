@@ -1,3 +1,4 @@
+import type { ReviewReceipt } from "./event_store.ts";
 import { jsonObject } from "./relay/pointer.ts";
 import { stableKey, type ObjectRef, type ReadObject, type Workflow } from "./event_router.ts";
 
@@ -30,6 +31,15 @@ export function createGitHubReviewReader(fetchRepository: typeof fetch): ReadGit
 export type ReadPublishedReview = (ref: ObjectRef, workflow: Workflow, headSha: string, reviewKey: string,
   reviewId: number, signal?: AbortSignal) => Promise<boolean>;
 
+function isPublicationAuthor(review: Record<string, unknown>, headSha: string, isReviewAuthor: (login: string) => boolean) {
+  const user = jsonObject(review.user);
+  return review.commit_id === headSha && user?.type === "Bot" && typeof user.login === "string" && isReviewAuthor(user.login);
+}
+
+function hasReviewMarker(review: Record<string, unknown>, key: string) {
+  return typeof review.body === "string" && review.body.includes(`<!-- durable-review:${key} -->`);
+}
+
 export function createPublishedReviewReader(fetchRepository: typeof fetch, isReviewAuthor: (login: string) => boolean): ReadPublishedReview {
   return async (ref, workflow, headSha, reviewKey, reviewId, signal) => {
     const response = await fetchRepository(`https://api.github.com/repos/${workflow.repository}/pulls/${ref.object.number}/reviews/${reviewId}`, {
@@ -42,11 +52,45 @@ export function createPublishedReviewReader(fetchRepository: typeof fetch, isRev
       throw new Error(`github_review_read_${response.status}`);
     }
     const review = jsonObject(await response.json());
-    const user = jsonObject(review?.user);
-    return review?.id === reviewId && review.commit_id === headSha &&
-      ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"].includes(String(review.state)) &&
-      user?.type === "Bot" && typeof user.login === "string" && isReviewAuthor(user.login) &&
-      typeof review.body === "string" && review.body.includes(`<!-- durable-review:${reviewKey} -->`);
+    return review?.id === reviewId && ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"].includes(String(review.state)) &&
+      isPublicationAuthor(review, headSha, isReviewAuthor) && hasReviewMarker(review, reviewKey);
+  };
+}
+
+export type ReconcileReviewPublication = (ref: ObjectRef, workflow: Workflow, headSha: string, reviewKey: string,
+  signal?: AbortSignal) => Promise<ReviewReceipt | "absent" | "unknown">;
+
+export function createReviewPublicationReconciler(fetchRepository: typeof fetch, isReviewAuthor: (login: string) => boolean): ReconcileReviewPublication {
+  return async (ref, workflow, headSha, reviewKey, signal) => {
+    const path = `https://api.github.com/repos/${workflow.repository}/pulls/${ref.object.number}/reviews`;
+    const timeout = AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]);
+    let ambiguous = false;
+    for (let page = 1; ; page++) {
+      const response = await fetchRepository(`${path}?per_page=100&page=${page}`, {
+        headers: { Accept: "application/vnd.github+json" }, signal: timeout,
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return "unknown";
+      }
+      const items: unknown = await response.json();
+      if (!Array.isArray(items)) return "unknown";
+      for (const value of items) {
+        const review = jsonObject(value);
+        if (!review || !jsonObject(review.user) || typeof review.commit_id !== "string") {
+          ambiguous = true;
+          continue;
+        }
+        if (!isPublicationAuthor(review, headSha, isReviewAuthor)) continue;
+        const id = review.id;
+        if (hasReviewMarker(review, reviewKey) && ["APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"].includes(String(review.state)) &&
+          typeof id === "number" && Number.isSafeInteger(id) && id > 0 && typeof review.submitted_at === "string" &&
+          Number.isFinite(Date.parse(review.submitted_at))) return { reviewId: id };
+        ambiguous = true;
+      }
+      const link = response.headers.get("link");
+      if (!link || !/;\s*rel="next"/.test(link)) return ambiguous ? "unknown" : "absent";
+    }
   };
 }
 

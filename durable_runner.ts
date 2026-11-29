@@ -87,10 +87,13 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number): Durab
       if (!tx.terminal) return "exited";
       const list = await terminals(signal);
       if (!Array.isArray(list)) return list;
-      const terminal = list.find(({ address, name }) => address === tx.terminal || name === tx.terminalName);
-      if (!terminal) return "exited";
-      if (terminal.name !== tx.terminalName || terminal.address !== tx.terminal) return "unknown";
-      if (terminal.state === "finished") return terminal.exit_code === piSessionUnrecoverableExit ? "session-unrecoverable" : "exited";
+      const addressMatch = list.find(({ address }) => address === tx.terminal);
+      const liveNameMatch = list.find(({ state, name }) => state === "live" && name === tx.terminalName);
+      if (liveNameMatch && liveNameMatch.address !== tx.terminal) return "unknown";
+      if (!addressMatch) return "exited";
+      if (addressMatch.state === "finished") return addressMatch.exit_code === piSessionUnrecoverableExit ? "session-unrecoverable" : "exited";
+      const terminal = addressMatch;
+      if (terminal.name !== tx.terminalName) return "unknown";
       if (terminal.cwd && terminal.cwd !== tx.workspace) return "unknown";
       return active(terminal) ? "live" : "offline";
     },
@@ -100,7 +103,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number): Durab
     async find(name, signal) {
       const list = await terminals(signal);
       if (!Array.isArray(list)) return list === "unavailable" ? list : "unknown";
-      const terminal = list.find((candidate) => candidate.name === name && candidate.state === "live");
+      const terminal = list.find((candidate) => (candidate.name === name || candidate.address === name) && candidate.state === "live");
       return terminal ? { terminal: terminal.address } : "absent";
     },
     async start(input, signal) {

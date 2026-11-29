@@ -126,7 +126,8 @@ async function main() {
   let durable: DurableRuntime | undefined;
   if (nativeSettings && state && githubFetcher) {
     const { config } = nativeSettings;
-    const [{ openNativeEventBus }, { createGitHubObjectReader, createGitHubReviewReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createPublishedReviewReader }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
+    const { resolveSecret } = await import("./native_config.ts");
+    const [{ openNativeEventBus }, { createGitHubObjectReader, createGitHubReviewReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createPublishedReviewReader, createReviewPublicationReconciler }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
     const readObject = createGitHubObjectReader(githubFetcher, undefined, true);
     const reported = new Map<string, string>();
     eventBus = openNativeEventBus(config, state, {
@@ -147,9 +148,11 @@ async function main() {
     const runtime = durable = new DurableRuntime({ bus: eventBus, store, config, readObject, owner: `native:${config.instance.relay.consumerId}`,
       readReview: createGitHubReviewReader(githubFetcher), readLifecycle: createGitHubApprovalLifecycleReader(githubFetcher),
       readRelated: createGitHubRelatedPullRequestReader(githubFetcher),
-      readPublishedReview: createPublishedReviewReader(githubFetcher, githubFetcher.isReviewAuthor), presentation: createDurablePresentation(store, config, discordPresentationPort(discord)),
+      readPublishedReview: createPublishedReviewReader(githubFetcher, githubFetcher.isReviewAuthor),
+      reconcileReviewPublication: createReviewPublicationReconciler(githubFetcher, githubFetcher.isReviewAuthor), presentation: createDurablePresentation(store, config, discordPresentationPort(discord)),
       runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000), openBucket: projectAgent.openBucket });
-    callbacks = await openDurableCallbacks(runtime, config.global.callbackListener);
+    callbacks = await openDurableCallbacks(runtime, { ...config.global.callbackListener,
+      operatorSecret: () => resolveSecret(config.instance.web.secretRef) });
     discord.on(Events.InteractionCreate, (interaction) => {
       if (shutdown.signal.aborted || !interaction.isButton()) return;
       const command = parseApprovalButton(interaction.customId);

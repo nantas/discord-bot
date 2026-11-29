@@ -14,7 +14,7 @@ import { openHcRunner, type DurableRunner, type RunnerLaunch, type RunnerProbe, 
 import { DurableRuntime, type DurablePresentation } from "./durable_runtime.ts";
 import { DurableStore } from "./durable_store.ts";
 import { EventBus } from "./event_bus.ts";
-import { createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createGitHubReviewReader, type ReadGitHubReview } from "./event_github.ts";
+import { createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createGitHubReviewReader, createReviewPublicationReconciler, type ReadGitHubReview, type ReconcileReviewPublication } from "./event_github.ts";
 import type { SequencedEvent } from "./event_relay.ts";
 import { eventIdentity, freezeEnvelope, routeIssue, stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
 import type { Delivery, RouteIntent } from "./event_store.ts";
@@ -32,7 +32,7 @@ const prState: PullRequestState = { kind: "pull_request", state: "open", headSha
 const guild = "42";
 const actor = { guildId: guild, id: "52", bot: false };
 
-function fixture(context: TestContext, isolatedGit = false) {
+function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (folder: string, fallback: DurableRunner) => DurableRunner) {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), "durable-transactions-")));
   const path = join(folder, "events.sqlite3");
   const repoRoot = isolatedGit ? join(folder, "repo") : folder;
@@ -67,6 +67,7 @@ function fixture(context: TestContext, isolatedGit = false) {
   let failSend = false;
   let reviewReadCount = 0;
   let publishedReview = true;
+  let reconcilePublication: ReconcileReviewPublication = async () => "unknown";
   const ledgerSnapshots = new Map<string, ReturnType<DurableStore["ledger"]>>();
   let reviewRead: (() => Promise<void>) | undefined;
   let probe: RunnerProbe = "live";
@@ -101,8 +102,8 @@ function fixture(context: TestContext, isolatedGit = false) {
       onInput: () => runtime.observeInput(), onObjectEvent: (...args) => runtime.queueGitHubEvent(...args),
       dispatch: (...args) => runtime.dispatch(...args), sendDelivery: (...args) => runtime.deliver(...args) }, () => now);
     const store = new DurableStore(bus.store, { now: () => now, leaseMs });
-    runtime = new DurableRuntime({ bus, store, config, runner, readObject, readLifecycle: async () => sameRound, readRelated: async () => related,
-      readPublishedReview: async () => publishedReview, readReview: async () => {
+    runtime = new DurableRuntime({ bus, store, config, runner: runnerAdapter?.(folder, runner) ?? runner, readObject, readLifecycle: async () => sameRound, readRelated: async () => related,
+      readPublishedReview: async () => publishedReview, reconcileReviewPublication: (...args) => reconcilePublication(...args), readReview: async () => {
       reviewReadCount++;
       if (failReview) throw new Error("review rate limit");
       await reviewRead?.();
@@ -131,6 +132,7 @@ function fixture(context: TestContext, isolatedGit = false) {
     reopen, intent, advance: (ms: number) => { now += ms; }, set issue(state: IssueState) { liveIssue = state; },
     set pr(state: PullRequestState) { livePr = state; }, set lease(ms: number) { leaseMs = ms; },
     set sameRound(value: boolean) { sameRound = value; }, set related(value: boolean) { related = value; }, set review(value: typeof review) { review = value; }, set failReview(value: boolean) { failReview = value; },
+    set reconcilePublication(value: ReconcileReviewPublication) { reconcilePublication = value; },
     set failSend(value: boolean) { failSend = value; }, set publishedReview(value: boolean) { publishedReview = value; },
     set reviewRead(value: typeof reviewRead) { reviewRead = value; }, set probe(value: RunnerProbe) { probe = value; },
     set session(value: typeof session) { session = value; }, set startResult(value: RunnerStart | undefined) { startResult = value; },
@@ -640,6 +642,39 @@ test("a native GitHub review dismissed before consumption is invalidated even wh
   });
 });
 
+test("dismissal of a consumed review does not unpark a newer approval and its notice has a separate ACK", async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch(pr);
+  const post = await http(context, f);
+  const first = await post("approvals", id, token, { requestId: "approval-a", scope: "pr-review", question: "First?" });
+  f.advance(1000);
+  const submitted = new Date(f.now).toISOString();
+  f.review = { actor: "61", decision: "approve", headSha: head, submittedAt: f.now };
+  routeEvent(f, pr, "pull_request_review", "submitted", { headSha: head, reviewId: 21, updatedAt: submitted });
+  await consume(f);
+  await f.runtime.processOnce();
+  const original = f.messages.find(({ message }) => message.approvalId === first.body.approvalId)!.message;
+  assert.equal((await post("deliveries/ack", id, token, { requestId: "ack-a", approvalRequestId: original.requestId })).status, 200);
+  const second = await post("approvals", id, token, { requestId: "approval-b", scope: "work", question: "Second?" });
+  assert.equal(second.status, 200);
+  f.review = undefined;
+  routeEvent(f, pr, "pull_request_review", "dismissed", { headSha: head, reviewId: 21, updatedAt: submitted });
+  await consume(f);
+  await f.runtime.processOnce();
+  const parked = f.store.transaction(id)!;
+  assert.equal(parked.status, "waiting-approval");
+  assert.equal(f.store.pendingApproval(id)?.approvalId, second.body.approvalId);
+  const notice = f.messages.find(({ message }) => message.type === "approval-invalidation")!.message;
+  assert.equal(notice.approvalId, first.body.approvalId);
+  assert.equal((await post("deliveries/ack", id, token, { requestId: "ack-revocation", approvalRequestId: notice.requestId })).status, 200);
+  assert.equal((await post("phase", id, token, { requestId: "cannot-advance", version: parked.version,
+    status: "running", phase: "work", summary: "new work" })).body.error, "approval_pending");
+  const answer = await f.runtime.discordReply(second.body.approvalId, second.body.version, actor, { decision: "approve", evidence: "discord-b" });
+  assert.equal(answer.decision, "approve");
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(id)?.status, "running");
+});
+
 test("a committed approval whose GitHub scope drifted before recovery is retained as history and delivered as invalidated", async (context) => {
   const f = fixture(context);
   const { id, token } = await f.launch(pr);
@@ -788,6 +823,88 @@ test("an execution-linked review session and an unmatched PR route contend on th
   assert.equal(select(f, "SELECT * FROM transaction_effects WHERE kind = 'review-publication'").length, 1);
 });
 
+test("operator recovery reconciles a review whose publisher exited before its local receipt", async (context) => {
+  for (const landed of [false, true]) await context.test(landed ? "POST landed" : "POST never sent", async (child) => {
+    const f = fixture(child);
+    const { id, token } = await f.launch(pr);
+    const post = await http(child, f);
+    const review = { number: pr.object.number, headSha: head };
+    const claim = await post("phase", id, token, { requestId: "claim", review: { ...review, operation: "claim" } });
+    const begin = await post("phase", id, token, { requestId: "begin", review: { ...review, operation: "begin" } });
+    assert.equal(claim.body.status, "claimed");
+    assert.equal(begin.body.status, "publish");
+    f.probe = "exited";
+    await f.runtime.processOnce();
+    const waiting = f.store.transaction(id)!;
+    assert.equal(waiting.status, "waiting-human");
+    assert.equal(waiting.waitingReason, `side_effect_unknown:${begin.body.publicationId}`);
+    const reads: string[] = [];
+    let inaccessible = true;
+    const authored = { id: 67, user: { type: "Bot", login: "independent[bot]" }, commit_id: head, state: "COMMENTED",
+      body: `<!-- durable-review:${claim.body.reviewKey} -->`, submitted_at: time };
+    f.reconcilePublication = createReviewPublicationReconciler(async (input) => {
+      const url = new URL(String(input));
+      assert.equal(url.pathname, "/repos/sandbox/project/pulls/29/reviews");
+      const page = url.searchParams.get("page")!;
+      reads.push(page);
+      if (inaccessible) return new Response(null, { status: 403 });
+      if (page === "1") return Response.json([{ ...authored, user: { type: "Bot", login: "other[bot]" } },
+        { ...authored, commit_id: "b".repeat(40) }], { headers: { link: `<${url.origin}${url.pathname}?page=2>; rel="next"` } });
+      return Response.json(landed ? [authored] : []);
+    }, (login) => login === "independent[bot]");
+    await assert.rejects(f.runtime.retryBlocked(id, waiting, "GitHub evidence unavailable"), /review_publication_unknown/);
+    assert.equal(f.store.transaction(id)!.version, waiting.version);
+    assert.equal(f.bus.store.review({ repositoryId: repository.id, prNumber: pr.object.number, headSha: head })?.status, "publishing");
+    inaccessible = false;
+    if (!landed) {
+      f.probe = "live";
+      await assert.rejects(f.runtime.retryBlocked(id, waiting, "do not release live publisher"), /review_publisher_not_confirmed_stopped/);
+      f.probe = "exited";
+    }
+    reads.length = 0;
+    const resumed = await f.runtime.retryBlocked(id, waiting, "operator confirmed publisher exit");
+    assert.equal(resumed.status, "running");
+    assert.deepEqual(reads, landed ? ["1", "2"] : ["1", "2", "1", "2"]);
+    const original = await post("phase", id, token, { requestId: "begin", review: { ...review, operation: "begin" } });
+    assert.equal(original.body.error, "review_publication_settled");
+    const reconciled = f.store.effect(begin.body.publicationId as string)!;
+    assert.deepEqual(JSON.parse(reconciled.receipt!), landed ? { reviewId: 67 } : { released: true });
+    const competitor = f.intent(pr, "new-review-competitor");
+    await f.runtime.dispatch(competitor, f.workflow);
+    f.probe = "live";
+    await f.runtime.processOnce();
+    const candidate = f.launches.find(({ tx }) => tx.requestId === competitor.requestId)!;
+    const reused = await post("phase", candidate.tx.transactionId, candidate.token, { requestId: "new-claim", review: { ...review, operation: "claim" } });
+    if (landed) assert.deepEqual(reused.body.receipt, { reviewId: 67 });
+    else {
+      assert.equal(reused.body.status, "claimed");
+      const newBegin = await post("phase", candidate.tx.transactionId, candidate.token, { requestId: "new-begin", review: { ...review, operation: "begin" } });
+      assert.equal(newBegin.body.status, "publish");
+      assert.notEqual(newBegin.body.publicationId, begin.body.publicationId);
+    }
+  });
+});
+
+test("a stopped linked reviewer can reconcile a claim while the primary execution runner is still live", async (context) => {
+  const f = fixture(context);
+  const { id } = await f.launch(issue);
+  f.related = true;
+  const linked = await f.runtime.bindReviewSession(id, f.store.transaction(id)!, pr.object.number, "linked-review", "review-terminal");
+  const post = await http(context, f);
+  const review = { number: pr.object.number, headSha: head };
+  await post("phase", id, linked.token, { ...linked.binding, requestId: "claim", review: { ...review, operation: "claim" } });
+  const begin = await post("phase", id, linked.token, { ...linked.binding, requestId: "begin", review: { ...review, operation: "begin" } });
+  assert.equal(begin.body.status, "publish");
+  await f.runtime.processOnce();
+  const waiting = f.store.transaction(id)!;
+  assert.equal(waiting.status, "waiting-human");
+  assert.equal(waiting.waitingReason, `side_effect_unknown:${begin.body.publicationId}`);
+  f.reconcilePublication = async () => "absent";
+  const resumed = await f.runtime.retryBlocked(id, waiting, "linked reviewer terminal exited");
+  assert.equal(resumed.status, "running");
+  assert.equal(f.bus.store.review({ repositoryId: repository.id, prNumber: pr.object.number, headSha: head }), undefined);
+});
+
 test("two concurrent transactions use distinct verified Git worktrees and recover the same bindings", async (context) => {
   const f = fixture(context, true);
   const intents = [f.intent(issue, "first-workspace"), f.intent(issue, "second-workspace")];
@@ -814,9 +931,9 @@ test("a trusted operator can retry a parked transaction with compare-and-set evi
   await f.runtime.processOnce();
   const blocked = f.store.transaction(id)!;
   assert.equal(blocked.status, "waiting-human");
-  assert.throws(() => f.runtime.retryBlocked(id, { generation: blocked.generation, version: blocked.version - 1 }, "operator confirmed"), /transaction_changed/);
-  assert.throws(() => f.runtime.retryBlocked(id, blocked, ""), /invalid_recovery_evidence/);
-  const resumed = f.runtime.retryBlocked(id, blocked, "operator verified local hc recovered");
+  await assert.rejects(f.runtime.retryBlocked(id, { generation: blocked.generation, version: blocked.version - 1 }, "operator confirmed"), /transaction_changed/);
+  await assert.rejects(f.runtime.retryBlocked(id, blocked, ""), /invalid_recovery_evidence/);
+  const resumed = await f.runtime.retryBlocked(id, blocked, "operator verified local hc recovered");
   assert.equal(resumed.status, "running");
   assert.equal(resumed.generation, blocked.generation);
   const [audit] = select(f, "SELECT * FROM transaction_recovery_audit WHERE transactionId = ?", id);
@@ -826,6 +943,37 @@ test("a trusted operator can retry a parked transaction with compare-and-set evi
   await f.runtime.processOnce();
   assert.equal(f.store.transaction(id)?.status, "running");
   assert.equal(f.launches.length, 1);
+});
+
+test("loopback operator retry authenticates separately from worker callbacks and records the authenticated principal", async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch();
+  f.probe = "unavailable";
+  await f.runtime.processOnce();
+  const waiting = f.store.transaction(id)!;
+  const secret = "fixture-operator-and-viewer-secret";
+  let configuredSecret = secret;
+  const server = await openDurableCallbacks(f.runtime, { port: 0, operatorSecret: () => configuredSecret });
+  context.after(server.close);
+  const body = { transactionId: id, version: waiting.version, generation: waiting.generation, evidence: "operator verified local hc is up" };
+  const retry = (credential?: string, overrides: object = {}, headers: Record<string, string> = {}) =>
+    fetch(`${server.url}/v1/operator/transactions/retry`, { method: "POST", headers: {
+      "content-type": "application/json", ...(credential && { authorization: `Bearer ${credential}` }), ...headers,
+    }, body: JSON.stringify({ ...body, ...overrides }) });
+  for (const credential of [undefined, "wrong", token]) assert.equal((await retry(credential)).status, 401);
+  configuredSecret = token;
+  assert.equal((await retry(token)).status, 401);
+  configuredSecret = secret;
+  assert.equal((await retry(secret, {}, { origin: "https://another-origin.example" })).status, 403);
+  assert.equal((await retry(secret, { actor: "forged" })).status, 400);
+  assert.equal((await retry(secret, { version: waiting.version - 1 })).status, 409);
+  assert.equal(f.store.transaction(id)?.status, "waiting-human");
+  const response = await retry(secret);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { transactionId: id, version: waiting.version + 1, generation: waiting.generation, status: "running" });
+  assert.equal((await retry(secret)).status, 409);
+  const [entry] = select(f, "SELECT evidence FROM transaction_recovery_audit");
+  assert.deepEqual(JSON.parse(String(entry.evidence)), { actor: "loopback-operator", evidence: body.evidence, reconciled: [], reviews: [] });
 });
 
 test("parked approvals retain leases without taking slots and re-acquire before delivery", async (context) => {
@@ -873,6 +1021,51 @@ test("the current bound Bucket refreshes the latest Active Ledger within the sam
   assert.equal(after.conversation_id, before.conversation_id);
   assert.equal(after.ledger_version, f.store.ledger().version);
   assert.equal(f.ledgerSnapshots.get(String(after.hour))?.entries[0].summary, "New summary");
+});
+
+test("hc 0.1.22 finished records have no name and distinguish normal exits from unrecoverable Pi sessions", async (context) => {
+  for (const exitCode of [0, 1, 66]) await context.test(`exit ${exitCode}`, async (child) => {
+    let hc: DurableRunner;
+    const f = fixture(child, false, (folder, fallback) => {
+      hc = openHcRunner(folder, 2_000);
+      return { ...fallback, inspect: hc.inspect, sessionExists: hc.sessionExists };
+    });
+    let terminals = "[]";
+    const tools = join(f.folder, "bin");
+    mkdirSync(tools);
+    const list = join(tools, "hc");
+    const setTerminals = (items: object[]) => {
+      terminals = JSON.stringify(items);
+      writeFileSync(list, `#!/bin/sh\nprintf '%s\\n' '{"terminals":${terminals}}'\n`, { mode: 0o700 });
+    };
+    const path = process.env.PATH;
+    process.env.PATH = `${tools}:${path}`;
+    child.after(() => { process.env.PATH = path; });
+    setTerminals([]);
+    const { id, token } = await f.launch();
+    const tx = f.store.transaction(id)!;
+    const directory = join(f.folder, "worker-sessions", stableKey("worker-session", id));
+    mkdirSync(directory, { mode: 0o700 });
+    writeFileSync(join(directory, `${tx.piSession}.jsonl`), JSON.stringify({ type: "session", version: 3,
+      id: tx.piSession, cwd: tx.workspace, timestamp: time }) + "\n");
+    setTerminals([{ address: tx.terminal, name: "conflicting-live-name", cwd: tx.workspace, state: "live", status: "done" }]);
+    assert.equal(await hc!.inspect(tx), "unknown");
+    setTerminals([{ address: tx.terminal, agent: "node", cwd: tx.workspace, reason: "exited", state: "finished", exit_code: exitCode }]);
+    assert.equal(await hc!.inspect(tx), exitCode === 66 ? "session-unrecoverable" : "exited");
+    await f.runtime.processOnce();
+    assert.equal(f.launches.length, 2);
+    const next = f.store.transaction(id)!;
+    if (exitCode === 66) {
+      assert.equal(next.generation, tx.generation + 1);
+      assert.notEqual(next.piSession, tx.piSession);
+      const post = await http(child, f);
+      assert.equal((await post("heartbeat", id, token, { requestId: "stale", generation: tx.generation, sessionId: tx.sessionId })).status, 401);
+    } else {
+      assert.equal(next.generation, tx.generation);
+      assert.equal(next.piSession, tx.piSession);
+    }
+    assert.equal(f.launches[1].resume, exitCode !== 66);
+  });
 });
 
 test("the default runner hands Pi only its bound capability, role and stable session arguments", async (context) => {

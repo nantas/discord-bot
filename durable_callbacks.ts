@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { ReviewRef, Target } from "./event_store.ts";
@@ -72,7 +73,7 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
     case "phase": {
       if (evidence.review) {
         const { ref, operation, reviewId } = evidence.review;
-        return store.reviewClaim(ref, tx, operation, reviewId);
+        return store.reviewClaim(ref, tx, operation, requestId, reviewId);
       }
       if (tx.role !== tx.envelope.role) throw new DurableError(403, "primary_session_required");
       if (data.status !== "running" && data.status !== "completed" || !isSequence(data.version)) return bad();
@@ -112,6 +113,12 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
       return bus.subscribe({ ...binding, ...evidence.ref ?? tx.ref, requestId, replayAfter: tx.replayAfter, eventActions: eventFilters(data.eventActions) });
     }
     case "deliveries/ack": {
+      if (data.approvalRequestId !== undefined) {
+        if (data.deliveryRequestId !== undefined || data.deliveryId !== undefined || data.eventKey !== undefined) return bad();
+        const approvalRequestId = text(data.approvalRequestId);
+        runtime.ackDecision(binding, approvalRequestId);
+        return { approvalRequestId };
+      }
       const deliveryRequestId = text(data.deliveryRequestId);
       if (store.events.db.prepare("SELECT stale FROM event_deliveries WHERE deliveryRequestId = ?").get(deliveryRequestId)?.stale === 1) {
         throw new DurableError(409, "delivery_receipt_mismatch");
@@ -128,7 +135,11 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
   }
 }
 
-async function handle(request: IncomingMessage, response: ServerResponse, runtime: DurableRuntime) {
+const operatorPath = "/v1/operator/transactions/retry";
+const digest = (value: string) => createHash("sha256").update(value).digest();
+
+async function handle(request: IncomingMessage, response: ServerResponse, runtime: DurableRuntime,
+  operatorSecret: (() => string) | undefined, shutdown: AbortSignal) {
   response.setHeader("content-type", "application/json");
   response.setHeader("cache-control", "no-store");
   const reply = (status: number, body: unknown) => { response.writeHead(status); response.end(JSON.stringify(body)); };
@@ -136,9 +147,15 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
     const port = request.socket.localPort;
     if (request.headers.host !== `127.0.0.1:${port}` || request.headers.origin) throw new DurableError(403, "invalid_origin");
     const scope = callbackScopes.find((path) => request.url === `/v1/callbacks/${path}`);
-    if (request.method !== "POST" || !scope) throw new DurableError(404, "unknown_callback");
-    const token = /^Bearer ([\w-]{43})$/.exec(request.headers.authorization ?? "")?.[1];
-    if (!token) throw new DurableError(401, "invalid_capability");
+    const operator = request.url === operatorPath && operatorSecret !== undefined;
+    if (request.method !== "POST" || !scope && !operator) throw new DurableError(404, "unknown_callback");
+    const token = /^Bearer (\S+)$/.exec(request.headers.authorization ?? "")?.[1];
+    if (operator) {
+      const hash = token && digest(token);
+      if (!hash || runtime.store.isWorkerCapabilityDigest(hash) || !timingSafeEqual(hash, digest(operatorSecret()))) {
+        throw new DurableError(401, "invalid_operator_credential");
+      }
+    } else if (!token || !/^[\w-]{43}$/.test(token)) throw new DurableError(401, "invalid_capability");
     if (!/^application\/json(?:\s*;|$)/i.test(request.headers["content-type"] ?? "")) throw new DurableError(415, "invalid_media_type");
     const chunks: Buffer[] = [];
     let bytes = 0;
@@ -153,11 +170,21 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
     let data: Record<string, unknown> | undefined;
     try { data = jsonObject(JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(Buffer.concat(chunks)))); }
     catch { return bad(); }
-    if (!data || !isSequence(data.generation) || !data.generation || (data.role !== "execution" && data.role !== "review")) return bad();
+    if (!data || !isSequence(data.generation) || !data.generation) return bad();
+    shutdown.throwIfAborted();
+    if (operator) {
+      if (!isSequence(data.version) || !data.version || Object.keys(data).some((key) =>
+        !["transactionId", "generation", "version", "evidence"].includes(key))) return bad();
+      const result = await runtime.retryBlocked(text(data.transactionId), { generation: data.generation, version: data.version },
+        text(data.evidence, 8000), { actor: "loopback-operator", signal: AbortSignal.any([shutdown, AbortSignal.timeout(30_000)]) });
+      return reply(200, { transactionId: result.transactionId, generation: result.generation, version: result.version, status: result.status });
+    }
+    if (!scope || data.role !== "execution" && data.role !== "review") return bad();
     const binding: Target = { transactionId: text(data.transactionId), role: data.role, sessionId: text(data.sessionId), generation: data.generation };
     const requestId = text(data.requestId);
     const tx = runtime.store.authenticate(binding, token, scope);
     const evidence = runtime.store.hasCallback(tx.transactionId, requestId) ? {} : await verify(runtime, scope, tx, data);
+    shutdown.throwIfAborted();
     const receipt = runtime.store.callback(binding, token, scope, requestId, canonical(data),
       (current) => apply(runtime, scope, current, requestId, data, evidence));
     reply(200, receipt);
@@ -172,18 +199,28 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
   }
 }
 
-export async function openDurableCallbacks(runtime: DurableRuntime, options: { host?: string; port?: number } = {}) {
-  const { host = "127.0.0.1", port = 5433 } = options;
+export async function openDurableCallbacks(runtime: DurableRuntime,
+  options: { host?: string; port?: number; operatorSecret?: () => string } = {}) {
+  const { host = "127.0.0.1", port = 5433, operatorSecret } = options;
   if (host !== "127.0.0.1") throw new Error("callback_listener_requires_loopback");
-  const server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 },
-    (request, response) => void handle(request, response, runtime));
+  const shutdown = new AbortController();
+  const pending = new Set<Promise<void>>();
+  const server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (request, response) => {
+    const task = handle(request, response, runtime, operatorSecret, shutdown.signal);
+    pending.add(task);
+    void task.then(() => pending.delete(task), () => pending.delete(task));
+  });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, host, () => { server.off("error", reject); resolve(); });
   });
   const { port: actual } = server.address() as AddressInfo;
-  return { url: `http://${host}:${actual}`, close: () => new Promise<void>((resolve, reject) => {
-    server.close((error) => error ? reject(error) : resolve());
-    server.closeAllConnections();
-  }) };
+  return { url: `http://${host}:${actual}`, close: async () => {
+    shutdown.abort();
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    });
+    await Promise.allSettled(pending);
+  } };
 }

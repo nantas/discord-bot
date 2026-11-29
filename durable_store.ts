@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { SQLInputValue } from "node:sqlite";
 import { issueFingerprint, stableKey, type DispatchEnvelope, type ObjectRef, type ObjectState } from "./event_router.ts";
-import type { EventStore, ReviewRef, RouteIntent, Target } from "./event_store.ts";
+import type { EventStore, ReviewReceipt, ReviewRef, RouteIntent, Target } from "./event_store.ts";
 
 export const callbackScopes = ["phase", "subscriptions", "deliveries/ack", "approvals", "heartbeat"] as const;
 export type Scope = typeof callbackScopes[number];
@@ -26,6 +26,7 @@ export type LedgerEntry = {
   session_binding: string; version: number; updated_at: number;
 };
 export type Effect = { key: string; transactionId: string | null; kind: string; target: string; receipt: string | null; created_at: number };
+export type ReviewReconciliation = { key: string; reviewKey: string; result: ReviewReceipt | "absent" };
 export class DurableError extends Error {
   readonly status: number;
   constructor(status: number, code: string) { super(code); this.status = status; }
@@ -265,7 +266,8 @@ export class DurableStore {
     return now + this.leaseMs;
   }
 
-  retryBlocked(tx: Transaction, evidence: string, reconciled: ReadonlyMap<string, string>) {
+  retryBlocked(tx: Transaction, evidence: string, reconciled: ReadonlyMap<string, string>,
+    actor: string, reviews: ReviewReconciliation[]) {
     this.events.atomic(() => {
       const current = this.transaction(tx.transactionId);
       if (!current || current.status !== "waiting-human" || tx.version !== current.version || tx.generation !== current.generation) {
@@ -278,9 +280,20 @@ export class DurableStore {
         }
         this.finishEffect(key, receipt);
       }
+      for (const { key, reviewKey, result } of reviews) {
+        const pending = this.pendingReviewPublication(tx.transactionId, key);
+        if (!pending || pending.reviewKey !== reviewKey || pending.generation !== tx.generation) {
+          throw new DurableError(409, "recovery_effect_mismatch");
+        }
+        if (result === "absent") {
+          this.run("DELETE FROM transaction_review_claims WHERE reviewKey = ?", reviewKey);
+          this.run("DELETE FROM event_reviews WHERE reviewKey = ? AND transactionId = ? AND status = 'publishing'", reviewKey, tx.transactionId);
+        } else this.events.finishReview(reviewKey, result);
+        this.finishEffect(key, JSON.stringify(result === "absent" ? { released: true } : result));
+      }
       this.run("INSERT INTO transaction_recovery_audit VALUES (?, ?, ?, ?, ?, ?)", current.transactionId, current.version,
         current.generation, JSON.stringify({ phase: current.phase, status: current.status, reason: current.waitingReason,
-          checkpoint: current.checkpoint, terminal: current.terminal }), JSON.stringify({ evidence, reconciled: [...reconciled] }), this.now());
+          checkpoint: current.checkpoint, terminal: current.terminal }), JSON.stringify({ actor, evidence, reconciled: [...reconciled], reviews }), this.now());
       const status = this.pendingApproval(current.transactionId) || this.readyApprovals(current.transactionId).length ? "waiting-approval" :
         current.terminal ? "running" : "queued";
       if (status !== "waiting-approval" && !this.executionSlotAvailable(current.transactionId)) throw new DurableError(409, "lease_unavailable");
@@ -292,6 +305,10 @@ export class DurableStore {
   defer(id: string, until: number) { this.run("UPDATE transactions SET nextProbe = ? WHERE transactionId = ?", until, id); }
 
   release(id: string, owner: string) { this.run("DELETE FROM transaction_leases WHERE transactionId = ? AND owner = ?", id, owner); }
+
+  isWorkerCapabilityDigest(hash: Uint8Array): boolean {
+    return !!this.get("SELECT 1 FROM transaction_capabilities WHERE digest = ?", hash);
+  }
 
   issueToken(tx: Target, scopes: readonly Scope[] = callbackScopes): string {
     const token = randomBytes(32).toString("base64url");
@@ -319,7 +336,17 @@ export class DurableStore {
     });
   }
 
-  reviewClaim(ref: ReviewRef, tx: Transaction, operation: "claim" | "begin" | "receipt", reviewId?: number) {
+  pendingReviewPublication(id: string, key: string) {
+    return this.get(`SELECT event_reviews.reviewKey, repositoryId, prNumber, headSha, sessionId, generation
+      FROM transaction_effects AS effect JOIN event_reviews ON event_reviews.reviewKey IN (effect.target, effect.key)
+      JOIN transaction_review_claims USING(reviewKey)
+      WHERE effect.key = ? AND effect.transactionId = ? AND effect.kind = 'review-publication' AND effect.receipt IS NULL
+      AND event_reviews.transactionId = effect.transactionId AND event_reviews.status = 'publishing'
+      AND transaction_review_claims.transactionId = effect.transactionId`, key, id) as
+      (ReviewRef & { reviewKey: string; sessionId: string; generation: number }) | undefined;
+  }
+
+  reviewClaim(ref: ReviewRef, tx: Transaction, operation: "claim" | "begin" | "receipt", requestId: string, reviewId?: number) {
     const claim = operation === "claim" ? this.events.claimReview(ref, tx.transactionId) : this.events.review(ref);
     if (!claim) throw new DurableError(409, "review_claim_required");
     if (claim.status === "published") return { status: "published", reviewKey: claim.reviewKey, receipt: decode(claim.receipt) };
@@ -332,13 +359,17 @@ export class DurableStore {
     if (!binding) return { status: "pending", reviewKey: claim.reviewKey };
     if (operation === "begin" && claim.status === "claimed") {
       this.events.markPublishing(claim.reviewKey);
-      this.beginEffect(claim.reviewKey, tx.transactionId, "review-publication", tx.sessionId);
-      return { status: "publish", reviewKey: claim.reviewKey };
+      const publicationId = stableKey("review-publication", claim.reviewKey, tx.transactionId, requestId);
+      this.beginEffect(publicationId, tx.transactionId, "review-publication", claim.reviewKey);
+      return { status: "publish", reviewKey: claim.reviewKey, publicationId };
     }
     if (operation === "receipt" && claim.status === "publishing" && reviewId !== undefined) {
       const receipt = { reviewId };
+      const effect = this.get(`SELECT key FROM transaction_effects WHERE transactionId = ? AND kind = 'review-publication'
+        AND receipt IS NULL AND (target = ? OR key = ?)`, tx.transactionId, claim.reviewKey, claim.reviewKey);
+      if (!effect) throw new DurableError(409, "review_publication_missing");
       this.events.finishReview(claim.reviewKey, receipt);
-      this.finishEffect(claim.reviewKey, JSON.stringify(receipt));
+      this.finishEffect(effect.key as string, JSON.stringify(receipt));
       return { status: "published", reviewKey: claim.reviewKey, receipt };
     }
     return { status: claim.status === "claimed" ? "claimed" : "pending", reviewKey: claim.reviewKey };
@@ -369,8 +400,13 @@ export class DurableStore {
       const prior = this.get("SELECT digest, receipt FROM callback_receipts WHERE transactionId = ? AND requestId = ?", tx.transactionId, requestId);
       if (prior) {
         if (prior.digest !== hash) throw new DurableError(409, "callback_request_conflict");
+        const receipt = decode<Record<string, unknown>>(prior.receipt);
+        if (receipt.status === "publish") {
+          const key = (receipt.publicationId ?? receipt.reviewKey) as string;
+          if (!this.pendingReviewPublication(tx.transactionId, key)) throw new DurableError(409, "review_publication_settled");
+        }
         this.touchBucket();
-        return decode(prior.receipt);
+        return receipt;
       }
       if (tx.status === "completed" || tx.status === "waiting-human") throw new DurableError(409, "transaction_not_running");
       if (scope !== "heartbeat" && (this.lease(tx)?.lease_until ?? 0) <= this.now()) throw new DurableError(409, "lease_unavailable");
