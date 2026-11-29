@@ -1,12 +1,13 @@
 import { execFile } from "node:child_process";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { stableKey, type Workflow } from "./event_router.ts";
 import type { Transaction } from "./durable_store.ts";
 
-export type RunnerProbe = "live" | "offline" | "exited" | "session-unrecoverable" | "unavailable" | "unknown";
+export type RunnerProbe = "live" | "offline" | "exited" | "session-unrecoverable" | "unavailable" | "unknown" | { exitCode: number };
 export type RunnerStart = { terminal: string } | "unavailable" | "unknown";
 export type RunnerLaunch = {
   tx: Transaction; workflow: Workflow; name: string; resume: boolean; token: string; callbackUrl: string; heartbeatSeconds: number;
@@ -26,6 +27,31 @@ type Terminal = { address: string; name?: string; state: "live" | "finished"; cw
 export const piSessionUnrecoverableExit = 66;
 
 export function runnerName(effectKey: string) { return `durable-${effectKey.slice(0, 24)}`; }
+
+function runnerPath() {
+  const uid = process.getuid?.();
+  return [...new Set([dirname(process.execPath), ...(process.env.PATH ?? "").split(delimiter),
+    join(homedir(), ".pi", "agent", "bin"), join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin",
+    "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].filter((entry) => {
+    if (!isAbsolute(entry) || /\p{Cc}/u.test(entry)) return false;
+    try {
+      const stat = statSync(entry);
+      return stat.isDirectory() && (stat.uid === 0 || stat.uid === uid) && (stat.mode & 0o022) === 0;
+    } catch { return false; }
+  });
+}
+
+function piExecutable(paths: string[]) {
+  for (const directory of paths) {
+    const path = join(directory, "pi");
+    try {
+      if (!statSync(path).isFile()) continue;
+      accessSync(path, constants.X_OK);
+      return path;
+    } catch { /* Continue searching PATH. */ }
+  }
+  return "pi";
+}
 
 export function piSessionFile(directory: string, sessionId: string, workspace: string): string | undefined {
   if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return;
@@ -64,7 +90,8 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number): Durab
   }
   const sessionDir = (tx: Transaction) => join(root, stableKey("worker-session", tx.transactionId));
   async function hc(args: string[], signal?: AbortSignal) {
-    return (await exec("hc", args, { timeout: dispatchTimeoutMs, signal, maxBuffer: 2 * 1024 * 1024 })).stdout;
+    return (await exec("hc", args, { timeout: dispatchTimeoutMs, signal, maxBuffer: 2 * 1024 * 1024,
+      env: { ...process.env, PATH: runnerPath().join(delimiter) } })).stdout;
   }
   async function terminals(signal?: AbortSignal): Promise<Terminal[] | "unavailable" | "offline" | "unknown"> {
     let output: string;
@@ -91,7 +118,11 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number): Durab
       const liveNameMatch = list.find(({ state, name }) => state === "live" && name === tx.terminalName);
       if (liveNameMatch && liveNameMatch.address !== tx.terminal) return "unknown";
       if (!addressMatch) return "exited";
-      if (addressMatch.state === "finished") return addressMatch.exit_code === piSessionUnrecoverableExit ? "session-unrecoverable" : "exited";
+      if (addressMatch.state === "finished") {
+        const { exit_code: exitCode } = addressMatch;
+        if (exitCode === piSessionUnrecoverableExit) return "session-unrecoverable";
+        return exitCode && Number.isInteger(exitCode) ? { exitCode } : "exited";
+      }
       const terminal = addressMatch;
       if (terminal.name !== tx.terminalName) return "unknown";
       if (terminal.cwd && terminal.cwd !== tx.workspace) return "unknown";
@@ -114,9 +145,10 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number): Durab
       mkdirSync(directory, { mode: 0o700, recursive: true });
       const file = join(root, `${name}.launch.json`);
       const objectUrl = `https://github.com/${tx.envelope.repository}/${tx.ref.object.kind === "issue" ? "issues" : "pull"}/${tx.ref.object.number}`;
+      const paths = runnerPath();
       writeFileSync(file, JSON.stringify({ token, callbackUrl, heartbeatSeconds, sessionId: tx.sessionId, generation: tx.generation,
         role: tx.role, transactionId: tx.transactionId, directory, piSession: tx.piSession, workspace: tx.workspace,
-        resume, skill: workflow.entrySkill, ghProfile, secretNames,
+        resume, skill: workflow.entrySkill, ghProfile, secretNames, piBin: piExecutable(paths), path: paths.join(delimiter),
         input: { envelope: tx.envelope, objectUrl, checkpoint: tx.checkpoint } }), { mode: 0o600, flag: "wx" });
       try {
         const output = await hc(["run", "--bg", "--name", name, "--cwd", tx.workspace, "--no-parent", "--no-notify", "--",

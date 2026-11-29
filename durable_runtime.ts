@@ -231,7 +231,8 @@ export class DurableRuntime {
       const auxiliary = pending.sessionId === tx.sessionId ? undefined : this.store.reviewTarget(tx, pending.sessionId);
       const probe = auxiliary?.terminal ? await this.runner.find(auxiliary.terminal, signal) :
         pending.sessionId === tx.sessionId && tx.terminal ? await this.runner.inspect(tx, signal) : "unknown";
-      if (probe !== "absent" && probe !== "exited" && probe !== "session-unrecoverable") {
+      if (probe !== "absent" && probe !== "exited" && probe !== "session-unrecoverable" &&
+        !(typeof probe === "object" && "exitCode" in probe)) {
         throw new DurableError(409, "review_publisher_not_confirmed_stopped");
       }
       // A POST could have landed between the first query and the terminal probe.
@@ -300,6 +301,11 @@ export class DurableRuntime {
     }
     const effects = this.store.unresolvedEffects(tx.transactionId).filter(({ kind }) => !["approval-delivery", "approval-revocation"].includes(kind));
     if (effects.length) return this.halt(tx, `side_effect_unknown:${effects[0].key}`);
+    if (typeof probe === "object") {
+      const recovery = this.store.recordRunnerCrash(tx, this.owner, probe.exitCode);
+      if (recovery === "blocked") return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
+      if (recovery === "deferred") return;
+    }
     const resume = probe !== "session-unrecoverable" && !!tx.terminal && await this.runner.sessionExists(tx);
     if (tx.terminal && !resume) {
       // Recovery with no verified previous write boundary is unsafe once work started.
@@ -319,8 +325,8 @@ export class DurableRuntime {
       return this.store.issueToken(current);
     });
     if (!token) return this.halt(tx, `runner_launch_unknown:${key}`);
-    const { discord, relay, web, githubApps } = this.config.instance;
-    const secretNames = [discord, relay, web].flatMap(({ secretRef }) => secretRef?.startsWith("env:") ? [secretRef.slice(4)] : []);
+    const { discord, magpie, relay, web, githubApps } = this.config.instance;
+    const secretNames = [discord, magpie, relay, web].flatMap(({ secretRef }) => secretRef?.startsWith("env:") ? [secretRef.slice(4)] : []);
     const result = await this.runner.start({ tx, workflow, resume, token, name, callbackUrl: this.callbackUrl,
       ghProfile: githubApps[workflow.identityProfiles[tx.role]].ghProfile, secretNames,
       heartbeatSeconds: this.config.global.transaction.heartbeatSeconds }, signal);
@@ -333,7 +339,7 @@ export class DurableRuntime {
   private recordLaunch(tx: Transaction, key: string, terminal: string, name: string) {
     this.store.events.atomic(() => {
       this.store.bindTerminal(tx, terminal, name);
-      this.store.finishEffect(key, terminal);
+      this.store.finishEffect(key, JSON.stringify({ terminal, boundVersion: tx.version + 1 }));
     });
   }
 

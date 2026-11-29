@@ -15,7 +15,7 @@ try {
   input = JSON.parse(readFileSync(fd, "utf8")) as {
     token: string; callbackUrl: string; heartbeatSeconds: number; transactionId: string; sessionId: string;
     generation: number; role: string; directory: string; piSession: string; workspace: string; resume: boolean; skill: string; input: object;
-    ghProfile: string; secretNames: string[];
+    ghProfile: string; secretNames: string[]; piBin?: string; path?: string;
   };
   unlinkSync(file);
 } finally { closeSync(fd); }
@@ -23,7 +23,7 @@ try {
 const { token, callbackUrl, heartbeatSeconds, transactionId, sessionId, generation, role, directory, piSession, resume, skill } = input;
 const env: NodeJS.ProcessEnv = { ...process.env, DURABLE_CALLBACK_TOKEN: token, DURABLE_CALLBACK_URL: callbackUrl,
   DURABLE_TRANSACTION_ID: transactionId, DURABLE_SESSION_ID: sessionId, DURABLE_GENERATION: String(generation),
-  DURABLE_ROLE: role, PI_GH_IDENTITY: input.ghProfile };
+  DURABLE_ROLE: role, PI_GH_IDENTITY: input.ghProfile, PATH: input.path ?? process.env.PATH };
 for (const name of ["DISCORD_BOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
   "GH_CONFIG_DIR", "PI_GH_AUTH_EVIDENCE", ...input.secretNames]) delete env[name];
 if (resume && !piSessionFile(directory, piSession, input.workspace)) {
@@ -33,7 +33,7 @@ if (resume && !piSessionFile(directory, piSession, input.workspace)) {
 const args = ["--session-dir", directory, resume ? "--session" : "--session-id", piSession, "--skill", skill, "--no-approve"];
 const prompt = readFileSync(new URL("./prompts/durable-dispatch.md", import.meta.url), "utf8").trim();
 args.push("--", `${prompt}\n\n${JSON.stringify({ entrySkill: skill, ...input.input, resumed: resume }, null, 2)}`);
-const worker = spawn("pi", args, { stdio: "inherit", env });
+const worker = spawn(input.piBin ?? "pi", args, { stdio: "inherit", env });
 const stop = new AbortController();
 const timer = setInterval(() => {
   void fetch(`${callbackUrl}/v1/callbacks/heartbeat`, {
@@ -46,5 +46,10 @@ const timer = setInterval(() => {
 for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
   process.on(signal, () => { worker.kill(signal); });
 }
-worker.once("error", () => { process.exitCode = 1; stop.abort(); clearInterval(timer); });
+worker.once("error", (error: NodeJS.ErrnoException) => {
+  console.error("durable_pi_spawn_failed", error.code);
+  process.exitCode = error.code === "ENOENT" ? 127 : 1;
+  stop.abort();
+  clearInterval(timer);
+});
 worker.once("exit", (code) => { process.exitCode = code ?? 1; stop.abort(); clearInterval(timer); });

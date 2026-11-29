@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -50,6 +50,7 @@ function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (fol
     workflows: new Map([[repository.fullName, workflow]]), trustedRoots: [folder],
     instance: { discord: { guildId: guild, channelIds: { [workflow.discordChannel]: "parent-channel" }, secretRef: "env:FAKE_DISCORD" },
       relay: { secretRef: "env:FAKE_RELAY" }, web: { secretRef: "keychain:Fake Web" },
+      magpie: { baseUrl: "http://127.0.0.1:3425/v1", model: "group/fake", secretRef: "env:FAKE_MAGPIE" },
       githubApps: { [workflow.identityProfiles.execution]: { ghProfile: "local-agent" }, [workflow.identityProfiles.review]: { ghProfile: "grok-bot" } },
       approverGroups: { [workflow.approval.approverGroup]: { discordUserIds: [actor.id], githubUserIds: ["61"] } } },
   } as NativeConfig;
@@ -1023,7 +1024,7 @@ test("the current bound Bucket refreshes the latest Active Ledger within the sam
   assert.equal(f.ledgerSnapshots.get(String(after.hour))?.entries[0].summary, "New summary");
 });
 
-test("hc 0.1.22 finished records have no name and distinguish normal exits from unrecoverable Pi sessions", async (context) => {
+test("hc 0.1.22 finished records distinguish clean exits, crashes and unrecoverable Pi sessions", async (context) => {
   for (const exitCode of [0, 1, 66]) await context.test(`exit ${exitCode}`, async (child) => {
     let hc: DurableRunner;
     const f = fixture(child, false, (folder, fallback) => {
@@ -1051,8 +1052,13 @@ test("hc 0.1.22 finished records have no name and distinguish normal exits from 
     setTerminals([{ address: tx.terminal, name: "conflicting-live-name", cwd: tx.workspace, state: "live", status: "done" }]);
     assert.equal(await hc!.inspect(tx), "unknown");
     setTerminals([{ address: tx.terminal, agent: "node", cwd: tx.workspace, reason: "exited", state: "finished", exit_code: exitCode }]);
-    assert.equal(await hc!.inspect(tx), exitCode === 66 ? "session-unrecoverable" : "exited");
+    assert.deepEqual(await hc!.inspect(tx), exitCode === 66 ? "session-unrecoverable" : exitCode === 0 ? "exited" : { exitCode });
     await f.runtime.processOnce();
+    if (exitCode === 1) {
+      assert.equal(f.launches.length, 1);
+      f.advance(5_000);
+      await f.runtime.processOnce();
+    }
     assert.equal(f.launches.length, 2);
     const next = f.store.transaction(id)!;
     if (exitCode === 66) {
@@ -1068,23 +1074,142 @@ test("hc 0.1.22 finished records have no name and distinguish normal exits from 
   });
 });
 
-test("the default runner hands Pi only its bound capability, role and stable session arguments", async (context) => {
-  const f = fixture(context);
+test("startup exit 127 backs off across restarts and blocks after three consecutive crashes", async (context) => {
+  const f = fixture(context, false, (folder, fallback) => ({ ...fallback, inspect: openHcRunner(folder, 2_000).inspect }));
   const tools = join(f.folder, "bin");
   mkdirSync(tools);
+  const hc = join(tools, "hc");
+  const path = process.env.PATH;
+  process.env.PATH = `${tools}:${path}`;
+  context.after(() => { process.env.PATH = path; });
+  f.lease = 2_000;
+  f.session = false;
+  f.reopen();
+  const { id } = await f.launch();
+  // The deployed launch receipt held only the hc address.
+  f.bus.store.db.prepare("UPDATE transaction_effects SET receipt = ? WHERE transactionId = ? AND kind = 'runner-launch'")
+    .run("terminal-1", id);
+  const setCrash = () => {
+    const { terminal, workspace } = f.store.transaction(id)!;
+    const terminals = [{ address: terminal, cwd: workspace, state: "finished", exit_code: 127 }];
+    writeFileSync(hc, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ terminals })}'\n`, { mode: 0o700 });
+  };
+  for (const [generation, backoff] of [[1, 5_000], [2, 10_000]]) {
+    setCrash();
+    await f.runtime.processOnce();
+    assert.equal(f.store.transaction(id)?.nextProbe, f.now + backoff);
+    assert.equal(f.store.transaction(id)?.generation, generation);
+    f.reopen();
+    f.advance(backoff - 1);
+    await f.runtime.processOnce();
+    assert.equal(f.launches.length, generation);
+    assert.equal(f.store.transaction(id)?.generation, generation);
+    f.advance(1);
+    await f.runtime.processOnce();
+    assert.equal(f.launches.length, generation + 1);
+    assert.equal(f.store.transaction(id)?.generation, generation + 1);
+  }
+  setCrash();
+  await f.runtime.processOnce();
+  const blocked = f.store.transaction(id)!;
+  assert.equal(blocked.status, "waiting-human");
+  assert.match(blocked.waitingReason!, /runner_crash_limit: 3 consecutive exits without progress \(exit_code: 127, terminal: terminal-3\)/);
+  assert.deepEqual(f.blockers, [blocked.waitingReason]);
+  assert.equal(f.store.ledger().entries[0].waiting_reason, blocked.waitingReason);
+  const crashReceipts = () => select(f, "SELECT receipt FROM transaction_effects WHERE kind = 'runner-crash' ORDER BY rowid")
+    .map(({ receipt }) => JSON.parse(String(receipt)));
+  assert.deepEqual(crashReceipts().map(({ exitCode, generation, consecutiveCrashes, terminal }) =>
+    ({ exitCode, generation, consecutiveCrashes, terminal })), [1, 2, 3].map((generation) =>
+    ({ exitCode: 127, generation, consecutiveCrashes: generation, terminal: `terminal-${generation}` })));
+  f.advance(60_000);
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 3);
+  assert.equal(f.store.transaction(id)?.generation, 3);
+
+  await f.runtime.retryBlocked(id, blocked, "operator fixed the runner executable");
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 4);
+  setCrash();
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(id)?.nextProbe, f.now + 5_000);
+  assert.equal(crashReceipts().at(-1).consecutiveCrashes, 1);
+});
+
+test("runner phase progress resets the consecutive crash streak on the same Pi session", async (context) => {
+  const f = fixture(context);
+  const { id } = await f.launch();
+  const post = await http(context, f);
+  f.probe = { exitCode: 1 };
+  await f.runtime.processOnce();
+  f.advance(5_000);
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 2);
+  assert.equal(f.launches[1].resume, true);
+  assert.equal(f.store.transaction(id)?.generation, 1);
+  assert.equal((await post("phase", id, f.launches[1].token, { requestId: "progress", phase: "实施", summary: "Committed progress",
+    status: "running", version: f.store.transaction(id)?.version })).status, 200);
+  await f.runtime.processOnce();
+  f.advance(5_000);
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 3);
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(id)?.status, "running");
+  assert.equal(f.store.transaction(id)?.nextProbe, f.now + 5_000);
+  assert.deepEqual(select(f, "SELECT receipt FROM transaction_effects WHERE kind = 'runner-crash' ORDER BY rowid")
+    .map(({ receipt }) => JSON.parse(String(receipt)).consecutiveCrashes), [1, 0, 1]);
+});
+
+test("a phase callback committed during runner backoff resets the next crash streak", async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  const crashStreaks = () => select(f, "SELECT receipt FROM transaction_effects WHERE kind = 'runner-crash' ORDER BY rowid")
+    .map(({ receipt }) => JSON.parse(String(receipt)).consecutiveCrashes);
+
+  f.probe = { exitCode: 127 };
+  await f.runtime.processOnce();
+  assert.deepEqual(crashStreaks(), [1]);
+  const crashed = f.store.transaction(id)!;
+  assert.equal(crashed.nextProbe, f.now + 5_000);
+  f.advance(1_000);
+  assert.equal((await post("phase", id, token, { requestId: "late-progress", phase: "实施", summary: "Committed during backoff",
+    status: "running", version: crashed.version })).status, 200);
+  assert.equal(f.store.transaction(id)?.version, crashed.version + 1);
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 1);
+
+  f.advance(4_000);
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 2);
+  assert.equal(f.launches[1].resume, true);
+  await f.runtime.processOnce();
+  assert.deepEqual(crashStreaks(), [1, 1]);
+  assert.equal(f.store.transaction(id)?.nextProbe, f.now + 5_000);
+});
+
+test("the default runner resolves Pi and hands off a trusted PATH with configured secrets stripped", async (context) => {
+  const f = fixture(context);
+  const tools = join(f.folder, "bin");
+  const writableTools = join(f.folder, "writable-bin");
+  mkdirSync(tools, { mode: 0o700 });
+  mkdirSync(writableTools);
+  chmodSync(writableTools, 0o777);
+  writeFileSync(join(writableTools, "pi"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
   writeFileSync(join(tools, "hc"), `#!/bin/sh
 case "$1" in
   ls) printf '%s\\n' '{"terminals":[]}' ;;
-  run) printf '%s\\n' 't999' ;;
+  run) printf '%s\\n' "$@" > "$0.args"; printf '%s\\n' 't999' ;;
   *) exit 1 ;;
 esac
 `, { mode: 0o700 });
-  writeFileSync(join(tools, "pi"), `#!${process.execPath}
+  writeFileSync(join(tools, "pi"), `#!/usr/bin/env node
 console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.PI_GH_IDENTITY, generation: process.env.DURABLE_GENERATION,
-  installed: Boolean(process.env.DURABLE_CALLBACK_TOKEN), leaked: Boolean(process.env.FAKE_RELAY || process.env.FAKE_DISCORD || process.env.GITHUB_TOKEN) }));
+  path: process.env.PATH, node: process.execPath, installed: Boolean(process.env.DURABLE_CALLBACK_TOKEN),
+  leaked: Boolean(process.env.FAKE_RELAY || process.env.FAKE_DISCORD || process.env.GITHUB_TOKEN || process.env.DISCORD_BOT_TOKEN),
+  magpieAliasPresent: Object.hasOwn(process.env, "FAKE_MAGPIE") }));
 `, { mode: 0o700 });
   const path = process.env.PATH;
-  process.env.PATH = `${tools}:${path}`;
+  process.env.PATH = [writableTools, tools, ".", path ?? ""].join(delimiter);
   context.after(() => { process.env.PATH = path; });
   const { id } = await f.launch(pr);
   const expected = f.launches[0];
@@ -1094,9 +1219,27 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.P
   assert.equal(await runner.sessionExists(expected.tx), false);
   const handoff = join(root, `${expected.name}.launch.json`);
   const file = fileURLToPath(new URL("./durable_runner_child.ts", import.meta.url));
-  const launch = () => JSON.parse(execFileSync(process.execPath, [file, handoff], {
-    encoding: "utf8", env: { ...process.env, FAKE_RELAY: "fake", FAKE_DISCORD: "fake", GITHUB_TOKEN: "fake" },
-  }));
+  const launch = () => {
+    const hcArgs = readFileSync(join(tools, "hc.args"), "utf8").trimEnd().split("\n");
+    const [node, ...argv] = hcArgs.slice(hcArgs.indexOf("--") + 1);
+    assert.equal(node, process.execPath);
+    assert.deepEqual(argv, [file, handoff]);
+    const launchInput = JSON.parse(readFileSync(handoff, "utf8"));
+    assert.equal(launchInput.piBin, join(tools, "pi"));
+    const entries = launchInput.path.split(delimiter);
+    assert.equal(entries[0], dirname(process.execPath));
+    assert.ok(entries.includes(tools));
+    assert.ok(!entries.includes(writableTools));
+    assert.ok(entries.every(isAbsolute));
+    const result = JSON.parse(execFileSync(node, argv, { encoding: "utf8", env: {
+      PATH: "/usr/bin:/bin", FAKE_RELAY: "fake", FAKE_DISCORD: "fake", FAKE_MAGPIE: "fake",
+      GITHUB_TOKEN: "fake", DISCORD_BOT_TOKEN: "fake",
+    } }));
+    assert.equal(result.magpieAliasPresent, false);
+    assert.equal(result.path, launchInput.path);
+    assert.equal(result.node, process.execPath);
+    return result;
+  };
   const first = launch();
   assert.equal(first.args[2], "--session-id");
   assert.equal(first.args[3], expected.tx.piSession);
