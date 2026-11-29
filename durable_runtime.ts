@@ -320,7 +320,8 @@ export class DurableRuntime {
     });
     if (!token) return this.halt(tx, `runner_launch_unknown:${key}`);
     const { discord, relay, web, githubApps } = this.config.instance;
-    const secretNames = [discord, relay, web].flatMap(({ secretRef }) => secretRef?.startsWith("env:") ? [secretRef.slice(4)] : []);
+    const secretNames = [discord.secretRef, relay.secretRef, web.secretRef, web.operatorSecretRef]
+      .flatMap((ref) => ref?.startsWith("env:") ? [ref.slice(4)] : []);
     const result = await this.runner.start({ tx, workflow, resume, token, name, callbackUrl: this.callbackUrl,
       ghProfile: githubApps[workflow.identityProfiles[tx.role]].ghProfile, secretNames,
       heartbeatSeconds: this.config.global.transaction.heartbeatSeconds }, signal);

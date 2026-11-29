@@ -37,7 +37,7 @@ type PrivateInstance = {
   relay: { baseUrl: string; consumerId: string; secretRef: string };
   discord: { guildId: string; channelIds: Record<string, string>; secretRef: string };
   magpie: { baseUrl: string; model: string; secretRef: string };
-  web: { secretRef: string };
+  web: { secretRef: string; operatorSecretRef?: string };
 };
 
 type Listener = { host: "127.0.0.1"; port: number };
@@ -238,8 +238,11 @@ function validateInstance(instance: PrivateInstance) {
   validateEndpoint(instance.relay.baseUrl, "实例 relay.baseUrl", false);
   validateEndpoint(instance.magpie.baseUrl, "实例 magpie.baseUrl", true);
   absolutePath(instance.stateDir, "实例 stateDir");
-  for (const { secretRef } of [instance.discord, instance.magpie, instance.relay, instance.web]) {
-    if (!/^(?:env:[a-zA-Z_][a-zA-Z0-9_]*|keychain:[^\p{Cc}]+)$/u.test(secretRef)) {
+  const { secretRef: viewerSecretRef, operatorSecretRef } = instance.web;
+  if (operatorSecretRef === viewerSecretRef) invalid("实例 web.operatorSecretRef", "必须与 web.secretRef 不同");
+  const refs = [instance.discord.secretRef, instance.magpie.secretRef, instance.relay.secretRef, viewerSecretRef, operatorSecretRef];
+  for (const ref of refs) {
+    if (ref !== undefined && !/^(?:env:[a-zA-Z_][a-zA-Z0-9_]*|keychain:[^\p{Cc}]+)$/u.test(ref)) {
       invalid("实例 secretRef", "必须引用环境变量或 Keychain 服务");
     }
   }
@@ -344,6 +347,16 @@ export function resolveSecret(ref: string, env = process.env) {
   }
   if (!value?.trim()) return invalid("secretRef", "无法解析所引用的凭据");
   return value;
+}
+
+export function resolveOperatorSecret(operatorRef: string, viewerRef: string): string | undefined {
+  try {
+    const operator = resolveSecret(operatorRef);
+    return operator !== resolveSecret(viewerRef) ? operator : undefined;
+  } catch {
+    // An unavailable viewer credential prevents checking whether the operator credential is distinct.
+    return undefined;
+  }
 }
 
 export function openNativeState(path: string) {
