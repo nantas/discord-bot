@@ -14,10 +14,11 @@ const channel = "123456789012345679";
 const secret = "FAKE-PRIVATE-VALUE-DO-NOT-LOG";
 const installationToken = "FAKE-GITHUB-INSTALLATION-TOKEN";
 const discordToken = "FAKE-DISCORD-TOKEN";
+const relayToken = "FAKE-RELAY-TOKEN";
 const magpieKey = "FAKE-MAGPIE-KEY";
 
 function assertNoCredentials(stdout: string, stderr: string) {
-  for (const value of [installationToken, discordToken, magpieKey]) {
+  for (const value of [installationToken, discordToken, magpieKey, relayToken]) {
     assert.ok(!stdout.includes(value) && !stderr.includes(value), "child output contains a synthetic credential");
   }
 }
@@ -254,6 +255,7 @@ function childFixture(f: ReturnType<typeof fixture>) {
     const mode = process.env.C1_MODE;
     const installationToken = ${JSON.stringify(installationToken)};
     const discordToken = ${JSON.stringify(discordToken)};
+    const relayToken = ${JSON.stringify(relayToken)};
     const magpieKey = ${JSON.stringify(magpieKey)};
     const keys = ${JSON.stringify(publicKeys)};
     const channel = ${JSON.stringify(channel)};
@@ -268,7 +270,41 @@ function childFixture(f: ReturnType<typeof fixture>) {
         if (mode === 'magpie-error') throw new Error(magpieKey);
         return Response.json({ data: [{ id: 'group/fake' }] });
       }
+      if (url.origin === 'https://relay.example.test') {
+        assert.equal(auth, 'Bearer ' + relayToken);
+        assert.equal(options.headers['X-Relay-Consumer'], 'unit');
+        if (url.pathname === '/v1/ack') {
+          const { sequence } = JSON.parse(options.body);
+          assert.equal(sequence, 1);
+          return Response.json({ acknowledged: sequence });
+        }
+        assert.equal(url.pathname, '/v1/events');
+        const after = Number(url.searchParams.get('after'));
+        if ((mode === 'relay' || mode === 'notify') && after === 0) return Response.json({ nextAfter: 1, events: [{
+          sequence: 1, deliveryId: 'fake-opened', receivedAt: '2026-01-01T00:00:00Z',
+          repository: { id: 55, fullName: 'owner/project' }, object: { kind: mode === 'notify' ? 'issue' : 'pull_request', number: 1 },
+          event: mode === 'notify' ? 'issues' : 'pull_request', action: 'opened',
+        }] });
+        return Response.json({ events: [], nextAfter: after });
+      }
       assert.equal(url.origin, 'https://api.github.com');
+      if (mode === 'notify' && ['/repos/owner/project', '/repos/owner/project/issues/1',
+        '/repos/owner/project/issues/1/issue-field-values'].includes(url.pathname)) {
+        assert.equal(auth, 'Bearer ' + installationToken);
+        if (url.pathname === '/repos/owner/project') return Response.json({ id: 55 });
+        if (url.pathname === '/repos/owner/project/issues/1') {
+          return Response.json({ number: 1, state: 'open', labels: [], updated_at: '2026-01-01T00:00:00Z' });
+        }
+        if (url.pathname === '/repos/owner/project/issues/1/issue-field-values') {
+          return Response.json([{ issue_field_name: 'stage', data_type: 'single_select', value: 1, single_select_option: { name: 'ready' } }]);
+        }
+      }
+      if (url.pathname === '/repos/owner/project/pulls/1') {
+        assert.equal(auth, 'Bearer ' + installationToken);
+        setTimeout(() => console.log('fake PR read complete'), 100);
+        return Response.json({ number: 1, head: { sha: 'a'.repeat(40) }, base: { repo: { id: 55 } },
+          state: 'open', draft: true, closed_at: null, merged: false, updated_at: '2026-01-01T00:00:00Z' });
+      }
       if (url.pathname === '/repos/owner/project/events') {
         assert.equal(auth, 'Bearer ' + installationToken);
         setTimeout(() => console.log('fake poll complete'), 50);
@@ -300,8 +336,14 @@ function childFixture(f: ReturnType<typeof fixture>) {
       assert.equal(token, discordToken);
       this.rest.post = async (route, { body }) => {
         assert.equal(route, '/channels/' + channel + '/messages');
-        assert.equal(body.content, 'legacy pending summary');
         assert.equal(body.enforce_nonce, true);
+        if (mode === 'notify') {
+          assert.equal(body.content, 'https://github.com/owner/project/issues/1\\nissues/opened · open');
+          assert.match(body.nonce, /^[a-f0-9]{24}$/);
+          setTimeout(() => console.log('fake event notification complete'), 100);
+          return { id: 'fake-event-notification' };
+        }
+        assert.equal(body.content, 'legacy pending summary');
         console.log('fake send ' + body.nonce);
         if (mode === 'crash') await new Promise(() => {});
         return { id: 'fake-discord-message' };
@@ -316,7 +358,7 @@ function childFixture(f: ReturnType<typeof fixture>) {
     Client.prototype.destroy = async function () { console.log('fake Discord disconnected'); };
   `);
   const args = ["--import", preload, entry, "--instance", f.path];
-  const options = (mode: string) => ({ cwd: f.directory, env: { HOME: home, USERPROFILE: home, C1_MODE: mode, C1_DISCORD: discordToken, C1_MAGPIE: magpieKey } });
+  const options = (mode: string) => ({ cwd: f.directory, env: { HOME: home, USERPROFILE: home, C1_MODE: mode, C1_DISCORD: discordToken, C1_MAGPIE: magpieKey, C1_RELAY: relayToken } });
   return { args, options };
 }
 
@@ -386,6 +428,30 @@ test("native process recovers the same legacy announcement after process death, 
   const requests = third.stdout.split("\n").filter((line) => line === "fake GitHub token request");
   assert.equal(requests.length, 1);
   assert.match(third.stdout, /fake GitHub token request[\s\S]*discord-project-bot ready[\s\S]*fake poll complete/);
+});
+
+test("native process ACKs the relay page and retains a frozen REVIEW intent for the transaction launcher", async (context) => {
+  const f = fixture(context);
+  const { args, options } = childFixture(f);
+  const result = await runUntil(args, options("relay"), "fake PR read complete", "SIGTERM");
+  assert.equal(result.code, 0, result.stderr);
+  using db = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
+  assert.deepEqual({ ...db.prepare("SELECT persisted, acknowledged FROM event_cursor").get() }, { persisted: 1, acknowledged: 1 });
+  const pending = db.prepare("SELECT status, payload FROM event_routes").get();
+  assert.equal(pending?.status, "pending");
+  const { envelope } = JSON.parse(pending.payload as string);
+  assert.deepEqual(envelope.object, { kind: "pull_request", number: 1, headSha: "a".repeat(40) });
+  assert.equal(envelope.action, "REVIEW");
+  assert.equal(envelope.role, "review");
+});
+
+test("native process routes a verified unmatched issue to Discord with a stable nonce", async (context) => {
+  const f = fixture(context);
+  const { args, options } = childFixture(f);
+  const result = await runUntil(args, options("notify"), "fake event notification complete", "SIGTERM");
+  assert.equal(result.code, 0, result.stderr);
+  using db = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
+  assert.deepEqual({ ...db.prepare("SELECT action, status FROM event_routes").get() }, { action: "NOTIFY", status: "complete" });
 });
 
 test("native startup rejects an uncovered review installation and suppresses credential-bearing adapter failures", (context) => {

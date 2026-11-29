@@ -7,6 +7,8 @@ import { readBotSettings, readNativeBotSettings } from "./bot_settings.ts";
 import { exitAfterCleanup } from "./bot_shutdown.ts";
 import { listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
 import { createAnnouncementPublisher } from "./discord_publish.ts";
+import type { EventBus } from "./event_bus.ts";
+import type { openNativeState } from "./native_config.ts";
 import { discordText, fetchProjectActivity, openProjectAgent } from "./project_agent.ts";
 import { projectChannels, type ProjectChannel } from "./project_channels.ts";
 import { openProjectFeed } from "./project_feed.ts";
@@ -25,7 +27,9 @@ function required(env: NodeJS.ProcessEnv, name: string) {
 
 const native = process.argv[2] === "--instance";
 const shutdown = new AbortController();
-let state: { close(): void } | undefined;
+let state: ReturnType<typeof openNativeState> | undefined;
+let eventBus: EventBus | undefined;
+let eventTask: Promise<void> | undefined;
 let agent: Awaited<ReturnType<typeof openProjectAgent>> | undefined;
 let client: Client | undefined;
 let finishQuestions: (() => Promise<unknown>) | undefined;
@@ -42,7 +46,7 @@ function stop() {
     try {
       if (finishQuestions) questionsDone = Promise.race([finishQuestions(), sleep(5_000, undefined, { ref: false })]);
       await questionsDone;
-      await pollTask;
+      await Promise.all([pollTask, eventTask]);
     } finally {
       try {
         await agent?.close();
@@ -50,7 +54,11 @@ function stop() {
         try {
           await client?.destroy();
         } finally {
-          state?.close();
+          try {
+            eventBus?.close();
+          } finally {
+            state?.close();
+          }
         }
       }
     }
@@ -108,6 +116,29 @@ async function main() {
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
     allowedMentions: { parse: [] },
   });
+  if (nativeSettings && state && githubFetcher) {
+    const { config } = nativeSettings;
+    const [{ openNativeEventBus }, { createGitHubObjectReader }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
+    const publish = createAnnouncementPublisher(discord.rest);
+    const reported = new Map<string, string>();
+    eventBus = openNativeEventBus(config, state, {
+      readObject: createGitHubObjectReader(githubFetcher),
+      dispatchActions: ["NOTIFY"],
+      async dispatch(intent, workflow, signal) {
+        const { kind, number } = intent.ref.object;
+        const link = `https://github.com/${workflow.repository}/${kind === "issue" ? "issues" : "pull"}/${number}`;
+        await publish(config.instance.discord.channelIds[workflow.discordChannel], {
+          content: `${link}\n${intent.event.name}/${intent.event.action} · ${intent.state.state}`,
+          nonce: intent.requestId.slice(0, 24),
+        }, signal ?? shutdown.signal);
+      },
+      onPending(operation, id) {
+        if (reported.get(operation) === id) return;
+        reported.set(operation, id);
+        console.error(`事件总线待处理 (${operation})` + (operation === "relay" ? ` ${id}` : ""));
+      },
+    });
+  }
   function fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number, includeAnnouncementDetails = false) {
     return fetchProjectActivity(repos, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
@@ -153,6 +184,11 @@ async function main() {
         async () => (await ready.guilds.fetch(guildId)).commands.fetch(),
         (error) => console.error(`清理旧 /ask 命令失败 (${errorDetail(error)})`),
       );
+      eventTask = eventBus?.run(shutdown.signal).catch(() => {
+        console.error("事件总线循环退出");
+        process.exitCode = 1;
+        stop();
+      });
       if (subscriptions.size) {
         pollTask = pollActivity(channels.filter((channel) => channel !== undefined)).catch((error: unknown) => {
           console.error(`播报循环退出 (${errorDetail(error)})`);

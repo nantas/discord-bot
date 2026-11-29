@@ -1,0 +1,389 @@
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { resolveSecret, type NativeConfig, type openNativeState } from "./native_config.ts";
+import { GitHubObjectUnavailable } from "./event_github.ts";
+import { createRelayTransport, RelayCursorError, type RelayTransport } from "./event_relay.ts";
+import { eventIdentity, freezeEnvelope, isIssueTransition, isStale, issueFingerprint, routeIssue, stableKey,
+  type Decision, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
+import { accepts, EventStore, type Delivery, type DeliveryAck, type InboxRow, type ReviewClaim, type ReviewReceipt,
+  type RouteIntent, type Subscribe, type Unsubscribe } from "./event_store.ts";
+import { isSequence, type EventPointer } from "./relay/pointer.ts";
+
+export type EventBusPorts = {
+  readObject: ReadObject;
+  // Transport success is separate from the recipient's durable acceptance.
+  sendDelivery?: (delivery: Delivery, signal?: AbortSignal) => Promise<void>;
+  // Destinations persist this request ID before starting work and return the same result on retry.
+  dispatch?: (intent: RouteIntent, workflow: Workflow, signal?: AbortSignal) => Promise<void>;
+  dispatchActions?: readonly Decision["action"][];
+  onPending?: (operation: "relay" | "event" | "replay" | "delivery" | "dispatch" | "snapshot", id: string) => void;
+};
+
+export type ReviewPort = {
+  // Bind both operations to the configured independent review identity, head SHA and stable review key.
+  reconcile: (claim: ReviewClaim) => Promise<ReviewReceipt | "absent" | "unknown">;
+  publish: (claim: ReviewClaim) => Promise<ReviewReceipt>;
+};
+
+type ReviewResult = { status: "published"; receipt: ReviewReceipt } | { status: "pending" | "stale" };
+const dispatchActions = ["EXEC", "CONSULT", "REVIEW", "NOTIFY"] as const;
+
+export class EventBus {
+  readonly store: EventStore;
+  private readonly relay: RelayTransport;
+  private readonly workflows: ReadonlyMap<string, Workflow>;
+  private readonly ports: EventBusPorts;
+  private readonly now: () => number;
+  private readonly activeReviews = new Map<string, Promise<ReviewResult>>();
+  private pulling?: Promise<number>;
+  private processing?: Promise<void>;
+
+  constructor(path: string, relay: RelayTransport, workflows: ReadonlyMap<string, Workflow>, ports: EventBusPorts, now = Date.now) {
+    this.store = new EventStore(path, relay.consumerId);
+    this.relay = relay;
+    this.workflows = workflows;
+    this.ports = ports;
+    this.now = now;
+  }
+
+  close(): void { this.store.close(); }
+
+  // A failed commit never calls ACK. An interrupted ACK is retried from the durable cursor.
+  pullOnce(wait = 20, signal?: AbortSignal): Promise<number> {
+    this.pulling ??= this.pull(wait, signal).finally(() => { this.pulling = undefined; });
+    return this.pulling;
+  }
+
+  private async pull(wait: number, signal?: AbortSignal): Promise<number> {
+    const cursor = this.store.cursor();
+    if (cursor.persisted > cursor.acknowledged) await this.ack(cursor.persisted, signal);
+    const events = await this.relay.pull(cursor.persisted, wait, signal);
+    if (events.length) await this.ack(this.store.commitPage(cursor.persisted, events), signal);
+    return events.length;
+  }
+
+  private async ack(sequence: number, signal?: AbortSignal): Promise<void> {
+    await this.relay.ack(sequence, signal);
+    this.store.acknowledge(sequence);
+  }
+
+  private workflow(ref: ObjectRef): Workflow | undefined {
+    return this.workflows.get(ref.repository.fullName.toLowerCase());
+  }
+
+  private async current(ref: ObjectRef, workflow: Workflow, signal?: AbortSignal): Promise<ObjectState> {
+    const state = await this.ports.readObject(ref, workflow, signal);
+    if (state.kind !== ref.object.kind || !Number.isFinite(Date.parse(state.updatedAt)) ||
+      (state.state !== "open" && state.state !== "closed") ||
+      (state.kind === "issue" && ((state.stage !== null && typeof state.stage !== "string") ||
+        (state.closedAt != null && !Number.isFinite(Date.parse(state.closedAt))))) ||
+      (state.kind === "pull_request" && (!/^[0-9a-f]{40}$/.test(state.headSha) || typeof state.merged !== "boolean" ||
+        (state.state === "closed" && (!state.closedAt || !Number.isFinite(Date.parse(state.closedAt))))))) {
+      throw new Error("invalid_github_object_state");
+    }
+    return state;
+  }
+
+  // Callbacks supply these bindings from authenticated transaction state and authorize the object scope.
+  subscribe(input: Subscribe) {
+    if (!this.workflow(input) || !isSequence(input.repository.id) || !input.repository.id ||
+      !isSequence(input.object.number) || !input.object.number || (input.object.kind !== "issue" && input.object.kind !== "pull_request") ||
+      !input.transactionId || !input.sessionId || !input.requestId ||
+      !isSequence(input.generation) || (input.role !== "review" && input.role !== "execution") ||
+      !isSequence(input.replayAfter) || !input.eventActions.length ||
+      input.eventActions.some(({ event, actions }) => !/^[a-z0-9_]+$/.test(event) || !actions.length || actions.some((action) => !/^[a-z0-9_]+$/.test(action)))) {
+      throw new Error("invalid_event_subscription");
+    }
+    const repository = { ...input.repository, fullName: input.repository.fullName.toLowerCase() };
+    return this.store.subscribe({ ...input, repository });
+  }
+
+  unsubscribe(input: Unsubscribe) {
+    if (!input.requestId || !input.reason || !input.evidenceRef) throw new Error("invalid_event_unsubscription");
+    return this.store.unsubscribe(input);
+  }
+
+  ackDelivery(input: DeliveryAck) { return this.store.ackDelivery(input); }
+
+  watchIssue(ref: ObjectRef): void {
+    if (ref.object.kind !== "issue" || !this.workflow(ref)) throw new Error("invalid_issue_watch");
+    this.store.watchIssue(ref, this.now());
+  }
+
+  async run(signal: AbortSignal): Promise<void> {
+    const lifetime = new AbortController();
+    const stopping = AbortSignal.any([signal, lifetime.signal]);
+    const lanes = [this.runRelay(stopping), this.runProcessing(stopping)];
+    try {
+      await Promise.all(lanes);
+    } finally {
+      lifetime.abort();
+      await Promise.allSettled(lanes);
+    }
+  }
+
+  private async runRelay(signal: AbortSignal): Promise<void> {
+    while (!signal.aborted) {
+      try {
+        if (!await this.pullOnce(20, signal)) await delay(250, undefined, { signal });
+      } catch (error) {
+        if (signal.aborted) break;
+        const reason = error instanceof RelayCursorError ? `${error.code}${error.boundary === undefined ? "" : ` (${error.boundary})`}` : "transport";
+        this.ports.onPending?.("relay", reason);
+        await delay(1_000, undefined, { signal }).catch(() => {});
+      }
+    }
+  }
+
+  private async runProcessing(signal: AbortSignal): Promise<void> {
+    while (!signal.aborted) {
+      await this.processOnce(signal);
+      await delay(1_000, undefined, { signal }).catch(() => {});
+    }
+  }
+
+  processOnce(signal?: AbortSignal): Promise<void> {
+    this.processing ??= this.process(signal).finally(() => { this.processing = undefined; });
+    return this.processing;
+  }
+
+  private async validDelivery(work: Delivery, workflow: Workflow, signal?: AbortSignal) {
+    const prLifecycle = work.name === "pull_request" && ["opened", "closed", "reopened", "synchronize"].includes(work.action);
+    const issueLifecycle = work.name === "issues" && ["opened", "closed", "reopened"].includes(work.action);
+    const snapshot = work.name === "object_snapshot" || work.name === "issue_snapshot";
+    if (!prLifecycle && !issueLifecycle && !snapshot) return true;
+    const current = await this.current(work.ref, workflow, signal);
+    if (current.kind === "issue" && work.state.kind === "issue") {
+      if (snapshot) return issueFingerprint(current) === issueFingerprint(work.state);
+      return current.state === work.state.state && current.closedAt === work.state.closedAt && !isStale(work.pointer, current);
+    }
+    if (current.kind !== "pull_request" || work.state.kind !== "pull_request") return false;
+    if (work.action === "closed" || (snapshot && work.state.state === "closed")) {
+      return current.state === "closed" && current.merged === work.state.merged && current.closedAt === work.state.closedAt;
+    }
+    return current.headSha === work.state.headSha && current.state === work.state.state;
+  }
+
+  private async processInbox(signal?: AbortSignal): Promise<void> {
+    const blocked = new Set<string>();
+    const throughPosition = this.store.inboxPosition();
+    let afterPosition = 0;
+    while (!signal?.aborted) {
+      const page = this.store.pendingEvents(afterPosition, throughPosition);
+      if (!page.length) return;
+      for (const row of page) {
+        if (signal?.aborted) return;
+        const pointer = JSON.parse(row.pointer) as EventPointer;
+        if (pointer.object.kind === "repository") {
+          this.store.finish(row, "ignored");
+          continue;
+        }
+        const ref: ObjectRef = { repository: pointer.repository, object: pointer.object };
+        const key = `${ref.repository.id}/${ref.object.kind}/${ref.object.number}`;
+        if (blocked.has(key)) continue;
+        try {
+          await this.processEvent(row, pointer, ref, signal);
+        } catch (error) {
+          if (signal?.aborted) return;
+          if (error instanceof GitHubObjectUnavailable) {
+            this.store.atomic(() => {
+              if (ref.object.kind === "issue") this.store.retireIssue(ref);
+              this.store.finish(row, error.disposition);
+            });
+          } else {
+            blocked.add(key);
+            this.ports.onPending?.("event", String(row.position));
+          }
+        }
+      }
+      afterPosition = page[page.length - 1].position;
+    }
+  }
+
+  private async process(signal?: AbortSignal): Promise<void> {
+    await this.processInbox(signal);
+    for (const sub of this.store.pendingReplays()) {
+      if (signal?.aborted) return;
+      try {
+        const ref: ObjectRef = { repository: { id: sub.repositoryId, fullName: sub.repository },
+          object: { kind: sub.objectKind, number: sub.objectNumber } };
+        const workflow = this.workflow(ref);
+        if (!workflow || !this.store.replayReady(sub)) continue;
+        const state = await this.current(ref, workflow, signal);
+        this.store.atomic(() => {
+          if (!this.store.finishReplay(sub)) return;
+          for (const row of this.store.replayEvents(sub)) {
+            const pointer = JSON.parse(row.pointer) as EventPointer;
+            const event = JSON.parse(row.event!) as ReturnType<typeof eventIdentity>;
+            const observed = JSON.parse(row.state!) as ObjectState;
+            const oldHead = state.kind === "pull_request" && observed.kind === "pull_request" &&
+              pointer.event === "pull_request" && (pointer.action === "opened" || pointer.action === "synchronize") &&
+              observed.headSha !== state.headSha;
+            if (!oldHead && accepts(sub, event) && !isStale(pointer, state)) this.store.deliver(sub, ref, observed, event, pointer, row.position);
+          }
+          const pointer = this.replayPointer(ref, state, sub.subscriptionId);
+          const event = eventIdentity(pointer, state, 0);
+          if (accepts(sub, event)) this.store.deliver(sub, ref, state, event, pointer, sub.activationPosition);
+        });
+      } catch (error) {
+        if (error instanceof GitHubObjectUnavailable) this.store.finishReplay(sub);
+        else this.ports.onPending?.("replay", sub.subscriptionId);
+      }
+    }
+    for (const delivery of this.ports.sendDelivery ? this.store.pendingDeliveries() : []) {
+      if (signal?.aborted) return;
+      try {
+        const workflow = this.workflow(delivery.ref);
+        if (!workflow) continue;
+        if (await this.validDelivery(delivery, workflow, signal)) await this.ports.sendDelivery!(delivery, signal);
+        else this.store.staleDelivery(delivery.deliveryRequestId);
+      } catch (error) {
+        if (error instanceof GitHubObjectUnavailable) this.store.staleDelivery(delivery.deliveryRequestId);
+        else this.ports.onPending?.("delivery", delivery.deliveryRequestId);
+      }
+    }
+    for (const intent of this.ports.dispatch ? this.store.pendingRoutes(this.ports.dispatchActions ?? dispatchActions) : []) {
+      if (signal?.aborted) return;
+      try {
+        const workflow = this.workflow(intent.ref);
+        if (!workflow) continue;
+        if (intent.envelope?.object.kind === "pull_request") {
+          const current = await this.current(intent.ref, workflow, signal);
+          // A delayed opened webhook may first be observed while closed and enter lifecycle review.
+          // An opened route frozen while open expires if its live lifecycle changes before launch.
+          const closedAfterOpening = intent.event.name === "pull_request" && intent.event.action === "opened" &&
+            intent.state.state === "open" && current.state === "closed";
+          if (current.kind !== "pull_request" || current.headSha !== intent.envelope.object.headSha ||
+            closedAfterOpening || isStale(intent.pointer, current)) {
+            this.store.finishRoute(intent.requestId, "stale");
+            continue;
+          }
+          const reviewed = current.state === "open" && this.store.hasPublishedReview({ repositoryId: intent.ref.repository.id,
+            prNumber: intent.ref.object.number, headSha: current.headSha });
+          if (reviewed) {
+            this.store.finishRoute(intent.requestId, "complete");
+            continue;
+          }
+        }
+        if (intent.envelope?.action === "EXEC") {
+          const live = await this.current(intent.ref, workflow, signal);
+          if (live.kind !== "issue" || intent.state.kind !== "issue" || live.state !== "open" ||
+            issueFingerprint(live) !== issueFingerprint(intent.state)) {
+            this.ports.onPending?.("dispatch", intent.requestId);
+            continue;
+          }
+        }
+        await this.ports.dispatch!(intent, workflow, signal);
+        this.store.finishRoute(intent.requestId, "complete");
+      } catch (error) {
+        if (error instanceof GitHubObjectUnavailable) this.store.finishRoute(intent.requestId, "stale");
+        else this.ports.onPending?.("dispatch", intent.requestId);
+      }
+    }
+    await this.reconcileIssues(signal);
+  }
+
+  private replayPointer(ref: ObjectRef, state: ObjectState, subscriptionId: string): EventPointer {
+    const version = state.kind === "issue" ? issueFingerprint(state) : stableKey(state.headSha, state.state, state.closedAt, state.merged);
+    return { ...ref, receivedAt: new Date(this.now()).toISOString(),
+      deliveryId: stableKey("registration", subscriptionId, version), event: "object_snapshot", action: "current" };
+  }
+
+  private async processEvent(row: InboxRow, pointer: EventPointer, ref: ObjectRef, signal?: AbortSignal): Promise<void> {
+    const workflow = this.workflow(ref);
+    if (!workflow) return this.store.finish(row, "untrusted");
+    if (ref.object.kind === "issue") this.watchIssue(ref);
+    const state = await this.current(ref, workflow, signal);
+    if (isStale(pointer, state)) return this.store.finish(row, "stale");
+    this.store.atomic(() => {
+      let revision = 0;
+      if (state.kind === "issue") {
+        if (row.sequence === null) {
+          const observed = JSON.parse(row.state!) as typeof state;
+          if (issueFingerprint(observed) !== issueFingerprint(state)) return this.store.finish(row, "stale");
+          revision = Number(row.event);
+        } else if (isIssueTransition(pointer)) {
+          const snapshot = this.store.snapshot(ref, state, this.now() + workflow.issue.stageSource.reconcileSeconds * 1_000);
+          revision = snapshot.revision;
+        }
+      }
+      const event = eventIdentity(pointer, state, revision);
+      const subscriptions = this.store.matching(row, ref, event);
+      if (subscriptions.length) {
+        for (const sub of subscriptions) this.store.deliver(sub, ref, state, event, pointer, row.position);
+      } else if (!this.store.wasDelivered(event.eventKey)) {
+        const decision: Decision = state.kind === "issue" ? routeIssue(workflow, state) : {
+          action: workflow.pullRequest.unsubscribed, description: workflow.actions.REVIEW, route: { configRevision: workflow.configRevision },
+        };
+        const envelope = freezeEnvelope(workflow, ref, state, event, decision);
+        this.store.route({ requestId: envelope?.requestId ?? stableKey("dispatch", event.eventKey), ref, state, event, decision, pointer, envelope });
+      }
+      this.store.finish(row, "processed", event, state);
+    });
+  }
+
+  private async reconcileIssues(signal?: AbortSignal): Promise<void> {
+    const now = this.now();
+    for (const issue of this.store.dueIssues(now)) {
+      if (signal?.aborted) return;
+      const ref: ObjectRef = { repository: { id: issue.repositoryId, fullName: issue.repository }, object: { kind: "issue", number: issue.number } };
+      const workflow = this.workflow(ref);
+      if (!workflow) continue;
+      try {
+        const current = await this.current(ref, workflow, signal);
+        if (current.kind !== "issue") throw new Error("invalid_issue_snapshot");
+        this.store.atomic(() => {
+          const snapshot = this.store.snapshot(ref, current, now + workflow.issue.stageSource.reconcileSeconds * 1_000);
+          if (!snapshot.baseline && snapshot.changed) this.store.queueSnapshot(ref, current, snapshot.revision, now);
+        });
+      } catch (error) {
+        if (error instanceof GitHubObjectUnavailable) this.store.retireIssue(ref);
+        else this.ports.onPending?.("snapshot", `${issue.repositoryId}/${issue.number}`);
+      }
+    }
+  }
+
+  publishReview(ref: ObjectRef, headSha: string, transactionId: string, port: ReviewPort, signal?: AbortSignal): Promise<ReviewResult> {
+    const workflow = this.workflow(ref);
+    if (!workflow || ref.object.kind !== "pull_request" || !/^[0-9a-f]{40}$/.test(headSha) || !transactionId) {
+      throw new Error("invalid_review_target");
+    }
+    const review = { repositoryId: ref.repository.id, prNumber: ref.object.number, headSha };
+    const claim = this.store.claimReview(review, transactionId);
+    let active = this.activeReviews.get(claim.reviewKey);
+    if (!active) {
+      const run = () => this.completeReview(ref, workflow, { ...review, reviewKey: claim.reviewKey, transactionId: claim.transactionId },
+        claim, port, signal);
+      active = Promise.resolve().then(run).finally(() => { this.activeReviews.delete(claim.reviewKey); });
+      this.activeReviews.set(claim.reviewKey, active);
+    }
+    return active;
+  }
+
+  private async completeReview(ref: ObjectRef, workflow: Workflow, claim: ReviewClaim,
+    row: ReturnType<EventStore["claimReview"]>, port: ReviewPort, signal?: AbortSignal): Promise<ReviewResult> {
+    if (row.status === "published") return { status: "published", receipt: JSON.parse(row.receipt!) as ReviewReceipt };
+    if (row.status === "publishing") {
+      const reconciled = await port.reconcile(claim);
+      if (reconciled === "unknown") return { status: "pending" };
+      if (reconciled !== "absent") return this.recordReview(claim, reconciled);
+      this.store.retryReview(claim.reviewKey);
+    }
+    const current = await this.current(ref, workflow, signal);
+    if (current.kind !== "pull_request" || current.state !== "open" || current.headSha !== claim.headSha) return { status: "stale" };
+    this.store.markPublishing(claim.reviewKey);
+    return this.recordReview(claim, await port.publish(claim));
+  }
+
+  private recordReview(claim: ReviewClaim, receipt: ReviewReceipt): ReviewResult {
+    if (!isSequence(receipt.reviewId) || !receipt.reviewId) throw new Error("invalid_review_receipt");
+    this.store.finishReview(claim.reviewKey, receipt);
+    return { status: "published", receipt };
+  }
+}
+
+export function openNativeEventBus(config: NativeConfig, state: ReturnType<typeof openNativeState>, ports: EventBusPorts): EventBus {
+  const { baseUrl, consumerId, secretRef } = config.instance.relay;
+  return new EventBus(join(state.directory, "events.sqlite3"), createRelayTransport(baseUrl, consumerId, resolveSecret(secretRef)),
+    config.workflows, ports);
+}

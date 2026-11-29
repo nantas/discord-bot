@@ -1,0 +1,151 @@
+import { createHash } from "node:crypto";
+import type { NativeConfig } from "./native_config.ts";
+import type { EventPointer } from "./relay/pointer.ts";
+
+export type Workflow = NativeConfig["workflows"] extends ReadonlyMap<string, infer W> ? W : never;
+export type Role = "execution" | "review";
+export type EventObject = Exclude<EventPointer["object"], { kind: "repository" }>;
+export type ObjectRef = { repository: EventPointer["repository"]; object: EventObject };
+export type IssueState = {
+  kind: "issue";
+  state: "open" | "closed";
+  labels: string[];
+  closedAt?: string | null;
+  issueType?: string | null;
+  stage: string | null;
+  updatedAt: string;
+};
+export type PullRequestState = {
+  kind: "pull_request";
+  state: "open" | "closed";
+  headSha: string;
+  draft: boolean;
+  closedAt: string | null;
+  merged: boolean;
+  updatedAt: string;
+};
+export type ObjectState = IssueState | PullRequestState;
+export type ReadObject = (ref: ObjectRef, workflow: Workflow, signal?: AbortSignal) => Promise<ObjectState>;
+
+type IssueCoordinate = { configRevision: string; issueStage: string };
+export type IssueRoute = IssueCoordinate & (
+  | { matchKind: "matrix"; issueType: string }
+  | { matchKind: "fallback"; issueType: null; fallbackReason: "missing_type" | "conflicting_type" | "unknown_type" | "unknown_stage" }
+);
+export type Decision = {
+  action: keyof Workflow["actions"];
+  description: string;
+  route: IssueRoute | { configRevision: string };
+};
+export type EventIdentity = { deliveryId: string; eventKey: string; name: string; action: string };
+export type DispatchEnvelope = Omit<Decision, "action"> & {
+  version: 1;
+  transactionId: string;
+  requestId: string;
+  repository: string;
+  event: EventIdentity;
+  authorization: { source: "repository-policy"; evidenceRef: string };
+} & (
+  | { action: "REVIEW"; role: "review"; object: { kind: "pull_request"; number: number; headSha: string } }
+  | { action: "EXEC" | "CONSULT"; role: "execution"; object: { kind: "issue"; number: number }; route: IssueRoute }
+);
+
+export function routeIssue(workflow: Workflow, { labels, stage }: IssueState): Decision & { route: IssueRoute } {
+  const { issue, actions, configRevision } = workflow;
+  const pattern = new RegExp(issue.primaryLabelPattern);
+  const primary = [...new Set(labels.filter((label) => pattern.test(label)))];
+  const knownStage = stage === null || issue.stageKeys.includes(stage);
+  const issueStage = knownStage && stage !== null ? stage : issue.emptyStageKey;
+  const [label] = primary;
+  let fallbackReason: Extract<IssueRoute, { matchKind: "fallback" }>["fallbackReason"] | undefined;
+  if (!primary.length) fallbackReason = "missing_type";
+  else if (primary.length > 1) fallbackReason = "conflicting_type";
+  else if (!Object.hasOwn(issue.matrix, label)) fallbackReason = "unknown_type";
+  else if (!knownStage) fallbackReason = "unknown_stage";
+
+  if (fallbackReason) {
+    const action = issue.fallback[issueStage];
+    return { action, description: actions[action], route: { configRevision, issueStage, matchKind: "fallback", issueType: null, fallbackReason } };
+  }
+  const action = issue.matrix[label][issueStage];
+  const override = issue.overrides.find((entry) => entry.label === label && entry.stage === issueStage);
+  return { action, description: override?.description ?? actions[action], route: { configRevision, issueStage, matchKind: "matrix", issueType: label } };
+}
+
+export function stableKey(...parts: (string | number | boolean | null)[]): string {
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+export function issueFingerprint(state: IssueState): string {
+  return stableKey(state.state, state.closedAt ?? null, state.stage, state.issueType ?? null, ...[...new Set(state.labels)].sort());
+}
+
+export function isIssueTransition(pointer: EventPointer): boolean {
+  return pointer.event === "issue_snapshot" || (pointer.event === "issues" &&
+    ["opened", "closed", "reopened", "labeled", "unlabeled", "typed", "untyped"].includes(pointer.action ?? ""));
+}
+
+export function eventIdentity(pointer: EventPointer, state: ObjectState, issueRevision: number): EventIdentity {
+  const { repository, object, event, action = "received", deliveryId } = pointer;
+  let identity: (string | number | boolean | null)[];
+  if (pointer.commentId) {
+    identity = [event, action, pointer.commentId, action === "edited" ? pointer.updatedAt ?? deliveryId : null];
+  } else if (pointer.reviewId) {
+    identity = [event, action, pointer.reviewId, action === "edited" ? pointer.updatedAt ?? deliveryId : null];
+  } else if (state.kind === "pull_request" && event === "pull_request") {
+    if (action === "closed") identity = [event, action, pointer.closed_at!, pointer.merged!];
+    else if (action === "opened" || action === "synchronize") identity = [event, action, pointer.headSha ?? state.headSha];
+    else identity = [event, action, state.headSha, pointer.updatedAt ?? state.updatedAt];
+  } else if (state.kind === "issue" && action === "closed" && event === "issues") {
+    identity = ["issue-close", state.closedAt ?? pointer.updatedAt ?? deliveryId];
+  } else if (state.kind === "issue" && event === "issue_snapshot" && state.state === "closed" && state.closedAt) {
+    identity = ["issue-close", state.closedAt];
+  } else if (state.kind === "issue" && event === "issues" && action === "reopened") {
+    identity = ["issue-reopen", pointer.updatedAt ?? state.updatedAt];
+  } else if (isIssueTransition(pointer)) {
+    identity = ["issue-state", issueRevision];
+  } else {
+    identity = [event, action, pointer.updatedAt ?? deliveryId];
+  }
+  return { deliveryId, eventKey: stableKey(repository.id, object.kind, "number" in object ? object.number : 0, ...identity), name: event, action };
+}
+
+export function isStale(pointer: EventPointer, state: ObjectState): boolean {
+  if (state.kind === "issue") {
+    if (pointer.event !== "issues") return false;
+    if (pointer.action === "closed") {
+      return state.state !== "closed" || (!!pointer.updatedAt && !!state.closedAt &&
+        Date.parse(pointer.updatedAt) < Date.parse(state.closedAt));
+    }
+    return pointer.action === "reopened" && state.state !== "open";
+  }
+  if (pointer.event !== "pull_request") return false;
+  if (pointer.action === "closed") {
+    return state.state !== "closed" || !state.closedAt ||
+      pointer.closed_at !== state.closedAt || pointer.merged !== state.merged;
+  }
+  if (pointer.action === "reopened" && state.state !== "open") return true;
+  return (pointer.action === "opened" || pointer.action === "synchronize") && !!pointer.headSha && pointer.headSha !== state.headSha;
+}
+
+export function freezeEnvelope(workflow: Workflow, ref: ObjectRef, state: ObjectState, event: EventIdentity,
+  decision: Decision): DispatchEnvelope | undefined {
+  const transactionId = stableKey("transaction", event.eventKey);
+  const common = {
+    version: 1 as const,
+    transactionId,
+    requestId: stableKey("dispatch", transactionId),
+    repository: workflow.repository,
+    event,
+    authorization: { source: "repository-policy" as const, evidenceRef: `event-bus:${event.eventKey}:${workflow.configRevision}` },
+    description: decision.description,
+  };
+  if (decision.action === "REVIEW" && state.kind === "pull_request") {
+    return { ...common, action: "REVIEW", role: "review", route: { configRevision: workflow.configRevision },
+      object: { kind: "pull_request", number: ref.object.number, headSha: state.headSha } };
+  }
+  if ((decision.action === "EXEC" || decision.action === "CONSULT") && state.kind === "issue" && "matchKind" in decision.route) {
+    return { ...common, action: decision.action, role: "execution", route: decision.route,
+      object: { kind: "issue", number: ref.object.number } };
+  }
+}

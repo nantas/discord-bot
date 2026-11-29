@@ -18,6 +18,16 @@ flowchart TD
   E --> F
 ```
 
+## 执行顺序
+
+每个里程碑在独立功能分支交付，通过 PR 合入 `main`。所有前置工作项通过验收并合入 `main` 后，才能启动对应的后续工作项。向后兼容与 SQLite 升级要求仅适用于已随 `main` 发布的 schema。
+
+1. **Wave 1（可并行，已完成并合入 `main`）**交付 #1 原生运行与配置和 #2 云端 Webhook 收件箱（`relay/`）。
+2. **Wave 2（依赖 #1、#2）**交付 #3 事件总线与配置路由（`feat/event-bus`）。
+3. **Wave 3（依赖 #3）**交付 #4 持久事务与双入口审批，提供 loopback 回调、事务锁与租约及换代、小时 Bucket、Active Ledger 和 Discord、GitHub 双渠道审批。
+4. **Wave 4（依赖 #4）**交付 #5 本机只读 Web 控制台（`web/`），仅绑定 `127.0.0.1`，所有观察接口均鉴权。
+5. **Wave 5（依赖 #4、#5）**交付 #6 `dwbonk-design` 接入与端到端验收，接入跨仓 Skill 与 playbooks，在真实授权环境验收闭环，并使用第二个测试仓验证纯配置接入。
+
 ### 原生运行与配置 ([#1](https://github.com/nantas/discord-bot/issues/1))
 
 - 目标是在 Aqua 登录会话内稳定启动 Bot，直连本机 `hc`、`gh`、Magpie 和授信 worktree。此项无前置工作票。

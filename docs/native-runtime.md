@@ -6,8 +6,8 @@
 
 1. 将下面的示例填入私有目录下的 `settings.local.json`。示例地址、ID 和路径均为占位符。用 `chmod 600` 设置文件权限。
 2. `globalConfig` 可以指向仓库的 [全局参数](../config/control-plane.json)。`workflowConfigs` 指向逐仓 JSON。参考 [工作流配置约定及完整实例](architecture/workflow-config-schema.md)。启动时校验三层配置，解析仓库根与入口 Skill 的真实路径。每份单仓配置必须引用本实例已登记的 Discord 频道和审批组。
-3. 在 Pi 的 `~/.pi/agent/gh-agent-identity.json` 登记 `local-agent` 和 `grok-bot`，各自提供 `appId`、`slug` 和 `privateKeyPath`。密钥路径使用绝对路径或 `~/`。两个 App 都须安装到每个配置仓库。原有 GitHub 问答和播报通过 `local-agent` 的短期仓库只读令牌访问 GitHub，需有 Contents、Issues 和 Pull requests 读取权限。
-4. 为 Discord 和 Magpie 填写 `keychain:<服务名>` 或 `env:<环境变量名>`。Keychain 项须允许登录用户的 `/usr/bin/security` 读取。使用环境变量时由启动环境提供值。先验证手动启动，再配置用户 LaunchAgent。
+3. 在 Pi 的 `~/.pi/agent/gh-agent-identity.json` 登记 `local-agent` 和 `grok-bot`，各自提供 `appId`、`slug` 和 `privateKeyPath`。密钥路径使用绝对路径或 `~/`。两个 App 都须安装到每个配置仓库。GitHub 问答、播报及本机事件总线通过 `local-agent` 的短期仓库只读令牌访问 GitHub，需有 Contents、Issues 和 Pull requests 读取权限。Issue 路由还需能通过仓库的 issue-field-values API 读到配置的组织字段。
+4. 为 Relay、Discord 和 Magpie 填写 `keychain:<服务名>` 或 `env:<环境变量名>`。Keychain 项须允许登录用户的 `/usr/bin/security` 读取。使用环境变量时由启动环境提供值。先验证手动启动，再配置用户 LaunchAgent。
 
 ```json
 {
@@ -48,9 +48,11 @@
 node discord_bot.ts --instance "$HOME/Library/Application Support/Discord Bot/settings.local.json"
 ```
 
-原生实例把目录锁、问答库和逐频道播报库保存在 `stateDir`。两个独立实例使用不同的 `stateDir`，测试实例还应使用自己的 Discord 配置。`SIGTERM` 和 `SIGINT` 停止接入，等待现有工作清理并关闭连接。重启时使用相同 `stateDir`，沿用已有 SQLite 状态及未确认播报的 nonce。将旧实例切换到此布局时，先停止旧进程，再迁入现有问答库 `discord-ask.messages.sqlite3` 和逐频道播报库 `github-discord.<频道 ID>.sqlite3`。如果旧设置使用了自定义路径，按相应角色和频道匹配这两个文件名。仍有 WAL 的库请用 SQLite 的备份功能取得一致副本。
+原生实例把目录锁、事件库 `events.sqlite3`、问答库和逐频道播报库保存在 `stateDir`。两个独立实例使用不同的 `stateDir`，测试实例还应使用自己的 Discord 配置。`SIGTERM` 和 `SIGINT` 停止接入，等待现有工作清理并关闭连接。重启时使用相同 `stateDir`，沿用已有 SQLite 状态及未确认播报的 nonce。将旧实例切换到此布局时，先停止旧进程，再迁入现有问答库 `discord-ask.messages.sqlite3` 和逐频道播报库 `github-discord.<频道 ID>.sqlite3`。如果旧设置使用了自定义路径，按相应角色和频道匹配这两个文件名。仍有 WAL 的库请用 SQLite 的备份功能取得一致副本。
 
-`--instance` 加载三层配置。既有位置参数及环境变量启动方式继续适用。当前原生进程运行既有 Discord 问答与 GitHub 事件轮询播报。Relay 和 Web 凭据引用随配置校验，其客户端及监听端口由相应功能接线。
+`--instance` 加载三层配置。既有位置参数及环境变量启动方式继续适用。原生进程持续从 relay 长轮询，按显式订阅和单仓配置处理事件，向配置频道发送 `NOTIFY`，并持久保留待启动的 `EXEC`、`CONSULT` 和 `REVIEW` 信封。GitHub Events 轮询仍提供兼容播报。收到 `cursor_expired` 或 `cursor_ahead` 时，先对账本地和云端状态。续拉始终使用本地最后提交的游标。 [Relay HTTP 协议](../relay/README.md#http-协议)
+
+事务适配器用 `event_bus.ts` 的 `subscribe` 登记已认证的角色、会话和代际，并传入产生事件前已持久化的 `replayAfter` 游标。订阅 `object_snapshot/current` 可以接收注册时的当前对象快照。直投绑定原 `deliveryRequestId`，接收方持久化事件后用 `ackDelivery` 确认。独立新 PR 事务和已有执行事务通过同一个 `publishReview` 接口，以仓 ID、PR 编号和 SHA 共用审查收据。 [控制与执行协议](architecture/control-execution-protocol.md#订阅与投递)
 
 ## 用户 LaunchAgent 模板
 

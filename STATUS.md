@@ -1,5 +1,9 @@
 # 项目状态
 
+## 事件总线
+
+工作项 #3 在 `feat/event-bus` 实现了原生 relay 消费、显式订阅直投、配置路由、Issue 字段快照和 PR 审查认领。原生进程可发送 `NOTIFY`，需工作会话的信封持久等待事务启动器接手。工作项 #4 从 `event_bus.ts` 接入经认证的订阅回调、直投和事务启动。 [工作项 #3](https://github.com/nantas/discord-bot/issues/3) · [原生运行与恢复](docs/native-runtime.md#启动和恢复)
+
 ## 2026-11-28
 
 当前处于设计与治理基线落盘后的实施准备。现有 Bot 提供 GitHub 轮询、Discord 播报和 Pi Durable 问答。原生控制面、云端收件箱、执行回调、Bucket 台账及本机观察界面由路线图中的工作项交付。 [上游功能与运行说明](README.md)

@@ -1,0 +1,706 @@
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
+import { EventBus, type EventBusPorts, type ReviewPort } from "./event_bus.ts";
+import { createGitHubObjectReader } from "./event_github.ts";
+import { createRelayTransport, type SequencedEvent } from "./event_relay.ts";
+import { routeIssue, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
+import type { Delivery, DeliveryAck, RouteIntent, Subscribe } from "./event_store.ts";
+import { normalizePointer } from "./relay/pointer.ts";
+import { createRelay } from "./relay/server.ts";
+
+const repo = { id: 44, fullName: "hardpixel-games/dwbonk-design" };
+const otherRepo = { id: 45, fullName: "sandbox/another" };
+const issue: ObjectRef = { repository: repo, object: { kind: "issue", number: 12 } };
+const pr: ObjectRef = { repository: repo, object: { kind: "pull_request", number: 29 } };
+const head = "a".repeat(40);
+const nextHead = "b".repeat(40);
+const time = "2026-01-01T00:00:00Z";
+const later = "2026-01-02T00:00:00Z";
+const issueState: IssueState = { kind: "issue", state: "open", stage: null, labels: [], updatedAt: time };
+const prState: PullRequestState = { kind: "pull_request", state: "open", headSha: head, draft: false, updatedAt: time, merged: false, closedAt: null };
+
+function workflow(): Workflow {
+  const document = readFileSync(new URL("./docs/architecture/workflow-config-schema.md", import.meta.url), "utf8");
+  const instance = [...document.matchAll(/```json\n([\s\S]+?)\n```/g)].at(-1)![1];
+  return { ...JSON.parse(instance), configRevision: "revision-1" } as Workflow;
+}
+
+function event(sequence: number, ref: ObjectRef, extra: Partial<SequencedEvent> = {}): SequencedEvent {
+  return { ...ref, sequence, deliveryId: `delivery-${sequence}`, receivedAt: time, updatedAt: time,
+    event: ref.object.kind === "issue" ? "issues" : "pull_request", action: "opened", ...extra };
+}
+
+function fixture(context: TestContext, ports: Partial<EventBusPorts> = {}, workflows = new Map([[repo.fullName, workflow()]])) {
+  const directory = mkdtempSync(join(tmpdir(), "native-event-bus-"));
+  const database = join(directory, "inbox.sqlite3");
+  const events: SequencedEvent[] = [];
+  const acks: number[] = [];
+  const pulls: number[] = [];
+  const routes: RouteIntent[] = [];
+  const deliveries: Delivery[] = [];
+  const pending: string[] = [];
+  let state = { issue: structuredClone(issueState), pull_request: structuredClone(prState) };
+  let now = Date.parse(time);
+  let fault: "pull" | "ack" | "expired" | "ahead" | undefined;
+  let beforeAck: (() => void) | undefined;
+  let bus: EventBus;
+  const transport = createRelayTransport("https://relay.example.test/", "test-consumer", "fake-token", async (input, options) => {
+    const url = new URL(String(input));
+    const headers = new Headers(options?.headers);
+    assert.equal(headers.get("authorization"), "Bearer fake-token");
+    assert.equal(headers.get("x-relay-consumer"), "test-consumer");
+    assert.equal(options?.redirect, "error");
+    if (url.pathname === "/v1/ack") {
+      assert.equal(options?.method, "POST");
+      const { sequence } = JSON.parse(String(options?.body));
+      acks.push(sequence);
+      beforeAck?.();
+      if (fault === "ack") throw new Error("lost ack");
+      return Response.json({ acknowledged: sequence });
+    }
+    assert.equal(url.pathname, "/v1/events");
+    assert.equal(url.searchParams.get("limit"), "100");
+    const after = Number(url.searchParams.get("after"));
+    pulls.push(after);
+    if (fault === "pull") throw new Error("lost pull");
+    if (fault === "expired") return Response.json({ minAfter: 10 }, { status: 410 });
+    if (fault === "ahead") return Response.json({ maxAfter: 0 }, { status: 409 });
+    const page = events.filter((item) => item.sequence > after);
+    return Response.json({ events: page, nextAfter: page.at(-1)?.sequence ?? after });
+  });
+  function reopen() {
+    bus?.close();
+    bus = new EventBus(database, transport, workflows, {
+      readObject: async (ref) => structuredClone(state[ref.object.kind]),
+      dispatch: async (intent) => { routes.push(intent); },
+      sendDelivery: async (delivery) => { deliveries.push(delivery); },
+      onPending: (operation) => { pending.push(operation); }, ...ports,
+    }, () => now);
+    return bus;
+  }
+  reopen();
+  context.after(() => { bus.close(); rmSync(directory, { recursive: true, force: true }); });
+  return { get bus() { return bus; }, database, directory, events, acks, pulls, routes, deliveries, pending, workflows, reopen,
+    set fault(value: typeof fault) { fault = value; }, set beforeAck(value: typeof beforeAck) { beforeAck = value; },
+    set state(value: IssueState | PullRequestState) { if (value.kind === "issue") state.issue = value; else state.pull_request = value; },
+    advance() { now += 300_000; },
+    async consume() { await bus.pullOnce(0); await bus.processOnce(); },
+  };
+}
+
+function sub(ref: ObjectRef, changes: Partial<Subscribe> = {}): Subscribe {
+  return { ...ref, transactionId: "execution-transaction", requestId: "subscribe-request", role: "execution", sessionId: "execution-session",
+    generation: 2, replayAfter: 0, eventActions: [{ event: "issue_comment", actions: ["created", "edited"] }], ...changes };
+}
+
+function readRows(database: string, sql: string) {
+  const reader = new DatabaseSync(database);
+  try { return reader.prepare(sql).all().map((row) => ({ ...row })); } finally { reader.close(); }
+}
+
+test("all 48 documented issue cells and the requirement acceptance description", () => {
+  const w = workflow();
+  const stages = [null, "draft", "ready", "in-progress", "in-review", "acceptance", "done", "dropped"];
+  const expected = [
+    ["design-feedback", "CONSULT CONSULT EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
+    ["design-proposal", "CONSULT CONSULT EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
+    ["requirement", "NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY CONSULT NOTIFY NOTIFY"],
+    ["tooling", "CONSULT CONSULT EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
+    ["test", "NOTIFY NOTIFY EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
+    ["work-package", "SILENT SILENT SILENT SILENT SILENT SILENT NOTIFY NOTIFY"],
+  ];
+  for (const [name, actions] of expected) {
+    for (const [index, stage] of stages.entries()) {
+      const label = `type:${name}`;
+      const result = routeIssue(w, { ...issueState, labels: [label, "unrelated"], stage });
+      assert.equal(result.action, actions.split(" ")[index], `${label}/${stage}`);
+      assert.deepEqual(result.route, { configRevision: "revision-1", matchKind: "matrix", issueType: label, issueStage: stage ?? "(空)" });
+      if (label === "type:requirement" && stage === "acceptance") {
+        assert.equal(result.description, "使用 python3 tools/playtest_issues.py audit --issues <Issue 编号> 对当前 Issue 作只读初筛，返回缺失项和证据，保留真人实机签字门。");
+      } else assert.equal(result.description, w.actions[result.action]);
+    }
+  }
+});
+
+test("the four abnormal reasons use fallback and unknown differs from fetched empty stage", () => {
+  const w = workflow();
+  for (const [labels, stage, fallbackReason, issueStage] of [
+    [[], "draft", "missing_type", "draft"],
+    [["type:design-feedback", "type:tooling"], "ready", "conflicting_type", "ready"],
+    [["type:wrong"], "acceptance", "unknown_type", "acceptance"],
+    [["type:tooling"], "unsupported", "unknown_stage", "(空)"],
+  ] as const) {
+    const result = routeIssue(w, { ...issueState, labels: [...labels], stage });
+    assert.equal(result.action, "NOTIFY");
+    assert.deepEqual(result.route, { configRevision: "revision-1", matchKind: "fallback", issueType: null, issueStage, fallbackReason });
+  }
+  assert.equal(routeIssue(w, { ...issueState, labels: ["type:tooling"] }).action, "CONSULT");
+});
+
+test("two configured repos, untrusted repo, and fallback v1 envelope frozen through a failed dispatch and restart", async (context) => {
+  const one = workflow();
+  one.issue.fallback.draft = "CONSULT";
+  const two = { ...workflow(), repository: otherRepo.fullName };
+  const calls: RouteIntent[] = [];
+  const f = fixture(context, { dispatch: async (intent) => {
+    calls.push(intent);
+    if (calls.length === 1) throw new Error("lost dispatch receipt");
+  } }, new Map([[repo.fullName, one], [otherRepo.fullName, two]]));
+  f.state = { ...issueState, stage: "draft" };
+  f.events.push(event(1, { ...issue, repository: { ...repo, fullName: repo.fullName.toUpperCase() } }),
+    event(2, { ...issue, repository: otherRepo }), event(3, { ...issue, repository: { id: 100, fullName: "unknown/repo" } }));
+  await f.consume();
+  assert.deepEqual(calls.map((invocation) => invocation.decision.action), ["CONSULT", "NOTIFY"]);
+  const envelope = calls[0].envelope!;
+  assert.deepEqual(envelope, { version: 1, transactionId: envelope.transactionId, requestId: calls[0].requestId,
+    repository: repo.fullName, object: issue.object, action: "CONSULT", role: "execution", description: one.actions.CONSULT,
+    route: { configRevision: "revision-1", matchKind: "fallback", issueType: null, issueStage: "draft", fallbackReason: "missing_type" },
+    event: { deliveryId: "delivery-1", eventKey: envelope.event.eventKey, name: "issues", action: "opened" },
+    authorization: { source: "repository-policy", evidenceRef: `event-bus:${envelope.event.eventKey}:revision-1` },
+  });
+  for (const id of [envelope.transactionId, envelope.requestId, envelope.event.eventKey]) assert.match(id, /^[0-9a-f]{64}$/);
+  assert.equal(calls[1].envelope, undefined);
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_inbox ORDER BY position"), [{ status: "processed" }, { status: "processed" }, { status: "untrusted" }]);
+  one.actions.CONSULT = "changed description";
+  one.issue.fallback.draft = "SILENT";
+  one.configRevision = "revision-2";
+  f.reopen();
+  await f.bus.processOnce();
+  assert.deepEqual(calls[2], calls[0]);
+});
+
+test("pull and commit failures leave ACK untouched; lost ACK, restarts, duplicate deliveries and cursor errors retain progress", async (context) => {
+  const f = fixture(context);
+  f.events.push(event(1, issue), event(2, issue, { deliveryId: "delivery-1" }), event(3, issue, { action: "labeled" }));
+  f.fault = "pull";
+  await assert.rejects(f.bus.pullOnce(0), /lost pull/);
+  assert.equal(f.bus.store.cursor().persisted, 0);
+  assert.deepEqual(f.acks, []);
+  f.fault = undefined;
+  const db = new DatabaseSync(f.database);
+  db.exec("CREATE TRIGGER fail_commit BEFORE UPDATE OF persisted ON event_cursor BEGIN SELECT RAISE(ABORT, 'write interrupted'); END");
+  await assert.rejects(f.bus.pullOnce(0), /write interrupted/);
+  assert.deepEqual(readRows(f.database, "SELECT sequence FROM event_inbox"), []);
+  assert.deepEqual(f.acks, []);
+  db.exec("DROP TRIGGER fail_commit");
+  db.close();
+  f.fault = "ack";
+  f.beforeAck = () => assert.deepEqual(readRows(f.database, "SELECT sequence FROM event_inbox ORDER BY sequence"), [{ sequence: 1 }, { sequence: 2 }, { sequence: 3 }]);
+  await assert.rejects(f.bus.pullOnce(0), /lost ack/);
+  assert.deepEqual({ ...f.bus.store.cursor() }, { consumerId: "test-consumer", persisted: 3, acknowledged: 0 });
+  f.reopen();
+  f.fault = undefined;
+  await f.consume();
+  assert.deepEqual(f.acks, [3, 3]);
+  assert.deepEqual(f.pulls, [0, 0, 0, 3]);
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_inbox ORDER BY position"), [{ status: "processed" }, { status: "duplicate" }, { status: "processed" }]);
+  assert.equal(f.routes.length, 1);
+  f.events.push(event(5, issue), event(4, issue));
+  await assert.rejects(f.bus.pullOnce(0), { code: "sequence_gap", boundary: 4 });
+  f.fault = "expired";
+  await assert.rejects(f.bus.pullOnce(0), { code: "cursor_expired", boundary: 10 });
+  f.fault = "ahead";
+  await assert.rejects(f.bus.pullOnce(0), { code: "cursor_ahead", boundary: 0 });
+  assert.deepEqual({ ...f.bus.store.cursor() }, { consumerId: "test-consumer", persisted: 3, acknowledged: 3 });
+  assert.deepEqual(f.acks, [3, 3]);
+});
+
+test("verified 404 and 410 are terminal and a retryable object cannot block another repository across pages", async (context) => {
+  const second = { ...workflow(), repository: otherRepo.fullName };
+  const prInOtherRepo = { ...pr, repository: otherRepo };
+  let transient = true;
+  let retryableReads = 0;
+  const reader = createGitHubObjectReader(async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path === `/repos/${repo.fullName}`) return Response.json({ id: repo.id });
+    if (path.endsWith("/issues/12")) return new Response(null, { status: 410 });
+    if (path.endsWith("/issues/13")) return new Response(null, { status: 404 });
+    if (path === `/repos/${repo.fullName}/pulls/${pr.object.number}`) {
+      retryableReads++;
+      if (transient) return new Response(null, { status: 503 });
+    }
+    const id = path.startsWith(`/repos/${otherRepo.fullName}/`) ? otherRepo.id : repo.id;
+    return Response.json({ number: pr.object.number, base: { repo: { id } }, head: { sha: head },
+      state: "open", draft: false, merged: false, closed_at: null, updated_at: time });
+  });
+  const f = fixture(context, { readObject: reader }, new Map([[repo.fullName, workflow()], [otherRepo.fullName, second]]));
+  f.bus.subscribe(sub(prInOtherRepo));
+  f.events.push(event(1, issue, { action: "deleted" }), event(2, { ...issue, object: { kind: "issue", number: 13 } }));
+  for (let sequence = 3; sequence <= 100; sequence++) {
+    f.events.push(event(sequence, pr, { event: "issue_comment", action: "created", commentId: sequence }));
+  }
+  await f.bus.pullOnce(0);
+  f.events.push(event(101, prInOtherRepo, { event: "issue_comment", action: "created", commentId: 101 }));
+  await f.consume();
+  assert.equal(retryableReads, 1);
+  assert.deepEqual(f.deliveries.map(({ deliveryId, ref }) => [deliveryId, ref.repository.id]), [["delivery-101", otherRepo.id]]);
+  assert.equal(f.routes.length, 0);
+  assert.deepEqual(readRows(f.database, "SELECT status, count(*) AS count FROM event_inbox GROUP BY status ORDER BY status"), [
+    { status: "object_gone", count: 1 }, { status: "object_not_found", count: 1 }, { status: "pending", count: 98 },
+    { status: "processed", count: 1 },
+  ]);
+  assert.deepEqual(readRows(f.database, "SELECT dueAt FROM event_issue_snapshots ORDER BY number"), [{ dueAt: null }, { dueAt: null }]);
+  assert.deepEqual(f.acks, [100, 101]);
+  transient = false;
+  f.bus.ackDelivery(f.deliveries[0]);
+  await f.bus.processOnce();
+  assert.equal(f.routes.length, 1);
+  assert.deepEqual(readRows(f.database, "SELECT count(*) AS count FROM event_inbox WHERE status = 'pending'"), [{ count: 0 }]);
+});
+
+test("consumes a real signed relay delivery and normalizes PR issue comments", async (context) => {
+  const f = fixture(context);
+  const server = createRelay({ databasePath: join(f.directory, "relay.sqlite3"), webhookSecret: "hmac-token", consumerId: "unit", consumerToken: "pull-token" });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
+  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const payload = JSON.stringify({ repository: { id: repo.id, full_name: repo.fullName }, action: "created",
+    issue: { number: pr.object.number, pull_request: {} }, comment: { id: 91, updated_at: time } });
+  assert.equal((await fetch(`${baseUrl}/v1/github/webhook`, { method: "POST", body: payload, headers: {
+    "x-hub-signature-256": `sha256=${createHmac("sha256", "hmac-token").update(payload).digest("hex")}`,
+    "x-github-delivery": "comment-webhook", "x-github-event": "issue_comment",
+  } })).status, 202);
+  const delivered: Delivery[] = [];
+  let dispatchCalls = 0;
+  const database = join(f.directory, "live.sqlite3");
+  const bus = new EventBus(database, createRelayTransport(baseUrl, "unit", "pull-token"), f.workflows, {
+    readObject: async () => prState,
+    sendDelivery: async (item) => { delivered.push(item); },
+    dispatch: async () => { dispatchCalls++; },
+  });
+  try {
+    bus.subscribe(sub(pr));
+    assert.equal(await bus.pullOnce(0), 1);
+    await bus.processOnce();
+    assert.equal(bus.store.cursor().acknowledged, 1);
+    assert.equal(delivered.length, 1);
+    assert.deepEqual(delivered[0].ref.object, pr.object);
+    assert.equal(delivered[0].name, "issue_comment");
+    assert.equal(dispatchCalls, 0);
+    assert.deepEqual(readRows(database, "SELECT eventKey FROM event_routes"), []);
+  } finally { bus.close(); }
+});
+
+test("active subscription routing and recovery make zero model calls, reject mismatched receipts and dedupe per transaction", async (context) => {
+  let modelCalls = 0;
+  let unavailable = true;
+  const deliveryAttempts: Delivery[] = [];
+  const f = fixture(context, {
+    dispatch: async () => { modelCalls++; },
+    sendDelivery: async (delivery) => { deliveryAttempts.push(delivery); if (unavailable) throw new Error("target unavailable"); },
+  });
+  const registration = sub(pr);
+  const receipt = f.bus.subscribe(registration);
+  assert.deepEqual(f.bus.subscribe(registration), receipt);
+  assert.throws(() => f.bus.subscribe({ ...registration, generation: 3 }), /callback_request_conflict/);
+  f.bus.subscribe(sub(pr, { requestId: "review-sub", role: "review", sessionId: "review" }));
+  f.bus.subscribe(sub(pr, { transactionId: "second-transaction", sessionId: "second" }));
+  f.events.push(event(1, pr, { event: "issue_comment", action: "created", commentId: 41 }),
+    event(2, pr, { event: "issue_comment", action: "created", commentId: 41 }));
+  await f.consume();
+  assert.equal(modelCalls, 0);
+  assert.equal(deliveryAttempts.length, 2);
+  assert.deepEqual(new Set(deliveryAttempts.map(({ sessionId }) => sessionId)), new Set(["execution-session", "second"]));
+  unavailable = false;
+  f.reopen();
+  await f.bus.processOnce();
+  await f.bus.processOnce(); // Target accepted but its ACK was lost.
+  assert.deepEqual(deliveryAttempts.slice(2, 4), deliveryAttempts.slice(0, 2));
+  assert.deepEqual(deliveryAttempts.slice(4), deliveryAttempts.slice(0, 2));
+  for (const delivery of deliveryAttempts.slice(0, 2)) {
+    const ack: DeliveryAck = { ...delivery };
+    for (const mismatch of [{ deliveryRequestId: "wrong" }, { deliveryId: "wrong" }, { eventKey: "wrong" },
+      { role: "review" as const }, { sessionId: "wrong" }, { generation: 8 }, { transactionId: "wrong" }]) {
+      assert.throws(() => f.bus.ackDelivery({ ...ack, ...mismatch }), /delivery_receipt_mismatch/);
+    }
+    const response = f.bus.ackDelivery(ack);
+    assert.deepEqual(f.bus.ackDelivery(ack), response);
+  }
+  await f.bus.processOnce();
+  assert.equal(deliveryAttempts.length, 6);
+  assert.equal(modelCalls, 0);
+});
+
+test("gap replay uses persisted windows and live head; unsubscribe receipts freeze the cutoff", async (context) => {
+  const f = fixture(context);
+  f.events.push(event(1, pr, { headSha: head }));
+  await f.consume();
+  assert.equal(f.routes.length, 1);
+  f.state = { ...prState, headSha: nextHead, updatedAt: later };
+  const registration = sub(pr, { eventActions: [{ event: "pull_request", actions: ["opened", "synchronize"] },
+    { event: "object_snapshot", actions: ["current"] }] });
+  const receipt = f.bus.subscribe(registration);
+  assert.equal(receipt.activationSequence, 1);
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map((item) => [item.name, item.state.kind === "pull_request" && item.state.headSha]), [["object_snapshot", nextHead]]);
+  f.bus.ackDelivery(f.deliveries[0]);
+  f.events.push(event(2, pr, { action: "synchronize", headSha: nextHead, updatedAt: later }));
+  await f.consume();
+  assert.deepEqual(f.deliveries.map(({ name, action }) => [name, action]), [["object_snapshot", "current"], ["pull_request", "synchronize"]]);
+  f.bus.ackDelivery(f.deliveries[1]);
+  const leave = { ...registration, requestId: "unsub", subscriptionId: receipt.subscriptionId, reason: "finished", evidenceRef: "receipt:done" };
+  assert.throws(() => f.bus.unsubscribe({ ...leave, sessionId: "foreign" }), /subscription_binding_mismatch/);
+  assert.deepEqual(f.bus.unsubscribe(leave), { subscriptionId: receipt.subscriptionId, deactivationSequence: 2 });
+  assert.deepEqual(f.bus.unsubscribe(leave), { subscriptionId: receipt.subscriptionId, deactivationSequence: 2 });
+  assert.throws(() => f.bus.unsubscribe({ ...leave, reason: "changed" }), /callback_request_conflict/);
+  f.state = { ...prState, headSha: "c".repeat(40), updatedAt: later };
+  f.events.push(event(3, pr, { action: "synchronize", headSha: "c".repeat(40), updatedAt: later }));
+  await f.consume();
+  assert.equal(f.routes.length, 2);
+  assert.equal(new Set(f.deliveries.map((item) => item.deliveryRequestId)).size, 2);
+});
+
+test("subscription registration replays already-persisted comments and keeps successive deliveries in transaction order", async (context) => {
+  let failRead = false;
+  const f = fixture(context, { readObject: async () => {
+    if (failRead) throw new Error("temporary GitHub outage");
+    return prState;
+  } });
+  f.events.push(event(1, pr, { event: "issue_comment", action: "created", commentId: 51 }));
+  await f.bus.pullOnce(0);
+  assert.throws(() => f.bus.subscribe({ ...sub(pr), replayAfter: 2 }), /subscription_replay_cursor_ahead/);
+  assert.equal(f.bus.subscribe(sub(pr)).activationSequence, 1);
+  f.events.push(event(2, pr, { event: "issue_comment", action: "created", commentId: 52 }));
+  failRead = true;
+  await f.consume();
+  assert.equal(f.deliveries.length, 0);
+  assert.deepEqual(readRows(f.database, "SELECT position, status FROM event_inbox ORDER BY position"), [
+    { position: 1, status: "pending" }, { position: 2, status: "pending" },
+  ]);
+  failRead = false;
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map(({ deliveryId }) => deliveryId), ["delivery-1"]);
+  f.bus.ackDelivery(f.deliveries[0]);
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map(({ deliveryId }) => deliveryId), ["delivery-1", "delivery-2"]);
+  assert.equal(f.routes.length, 0);
+});
+
+test("a failed gap reconciliation holds live intents until earlier comments and the registration snapshot are delivered", async (context) => {
+  let reads = 0;
+  let failAt = -1;
+  const f = fixture(context, { readObject: async () => {
+    if (++reads === failAt) throw new Error("gap read unavailable");
+    return prState;
+  } });
+  f.events.push(event(1, pr, { event: "issue_comment", action: "created", commentId: 81 }));
+  await f.consume();
+  f.bus.subscribe(sub(pr, { eventActions: [{ event: "issue_comment", actions: ["created"] },
+    { event: "object_snapshot", actions: ["current"] }] }));
+  f.events.push(event(2, pr, { event: "issue_comment", action: "created", commentId: 82 }));
+  failAt = reads + 2;
+  await f.consume();
+  assert.equal(f.deliveries.length, 0);
+  assert.deepEqual(f.pending, ["replay"]);
+  for (let i = 0; i < 3; i++) {
+    await f.bus.processOnce();
+    assert.equal(f.deliveries.length, i + 1);
+    f.bus.ackDelivery(f.deliveries[i]);
+  }
+  assert.deepEqual(f.deliveries.map(({ pointer }) => [pointer.event, pointer.commentId]),
+    [["issue_comment", 81], ["object_snapshot", undefined], ["issue_comment", 82]]);
+});
+
+test("a reopened issue retires its unacknowledged old close delivery", async (context) => {
+  const f = fixture(context);
+  f.state = { ...issueState, state: "closed" };
+  f.bus.subscribe(sub(issue, { eventActions: [{ event: "issues", actions: ["closed", "reopened"] }] }));
+  f.events.push(event(1, issue, { action: "closed" }));
+  await f.consume();
+  f.state = { ...issueState, updatedAt: later };
+  f.events.push(event(2, issue, { action: "reopened", updatedAt: later }));
+  await f.consume();
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map(({ action }) => action), ["closed", "reopened"]);
+  assert.deepEqual(readRows(f.database, "SELECT stale FROM event_deliveries ORDER BY ordering"), [{ stale: 1 }, { stale: 0 }]);
+});
+
+test("an issue that reopens and closes again delivers the newer close even when the reopen is stale", async (context) => {
+  const f = fixture(context);
+  f.state = { ...issueState, state: "closed", closedAt: time };
+  f.bus.subscribe(sub(issue, { eventActions: [{ event: "issues", actions: ["closed", "reopened"] }] }));
+  f.events.push(event(1, issue, { action: "closed" }));
+  await f.consume();
+  f.state = { ...issueState, state: "closed", closedAt: later, updatedAt: later };
+  f.events.push(event(2, issue, { action: "reopened", updatedAt: "2026-01-01T12:00:00Z" }),
+    event(3, issue, { action: "closed", updatedAt: later }), event(4, issue, { action: "closed", updatedAt: time }));
+  await f.consume();
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map(({ deliveryId }) => deliveryId), ["delivery-1", "delivery-3"]);
+  assert.notEqual(f.deliveries[0].eventKey, f.deliveries[1].eventKey);
+  assert.deepEqual(readRows(f.database, "SELECT sequence FROM event_inbox WHERE status = 'stale' ORDER BY sequence"), [{ sequence: 2 }, { sequence: 4 }]);
+});
+
+test("a superseded direct PR intent is retired, while an invalidated frozen EXEC stays pending", async (context) => {
+  const attempts: RouteIntent[] = [];
+  const f = fixture(context, { dispatch: async (intent) => { attempts.push(intent); throw new Error("unavailable"); } });
+  f.bus.subscribe(sub(pr, { eventActions: [{ event: "pull_request", actions: ["synchronize"] }] }));
+  f.events.push(event(1, pr, { action: "synchronize", headSha: head }), event(2, issue));
+  f.state = { ...issueState, labels: ["type:tooling"], stage: "ready" };
+  await f.consume();
+  assert.equal(attempts[0].envelope?.action, "EXEC");
+  assert.equal(f.deliveries.length, 1);
+  f.state = { ...prState, headSha: nextHead, updatedAt: later };
+  f.state = { ...issueState, labels: ["type:tooling"], stage: "ready", state: "closed", updatedAt: later };
+  await f.bus.processOnce();
+  assert.equal(attempts.length, 1);
+  assert.equal(f.deliveries.length, 1);
+  assert.deepEqual(readRows(f.database, "SELECT stale FROM event_deliveries"), [{ stale: 1 }]);
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_routes"), [{ status: "pending" }]);
+});
+
+test("an open head has one unmatched review intent, and a previously superseded head can return with its original request", async (context) => {
+  const attempts: RouteIntent[] = [];
+  const f = fixture(context, { dispatch: async (intent) => {
+    attempts.push(intent);
+    if (attempts.length === 1) throw new Error("launcher unavailable");
+  } });
+  f.events.push(event(1, pr, { headSha: head }), event(2, pr, { event: "issue_comment", action: "created", commentId: 54 }));
+  await f.consume();
+  assert.equal(attempts.length, 1);
+  f.state = { ...prState, headSha: nextHead, updatedAt: later };
+  f.events.push(event(3, pr, { action: "synchronize", headSha: nextHead, updatedAt: later }));
+  await f.consume();
+  assert.equal(attempts.length, 2);
+  f.state = { ...prState, updatedAt: later };
+  f.events.push(event(4, pr, { action: "synchronize", headSha: head, updatedAt: later }));
+  await f.consume();
+  assert.equal(attempts.length, 3);
+  assert.deepEqual(attempts[2], attempts[0]);
+});
+
+test("same-head reopen has a separate lifecycle route after an opened launch without a published review", async (context) => {
+  const f = fixture(context);
+  f.events.push(event(1, pr, { headSha: head }));
+  await f.consume();
+  f.state = { ...prState, state: "closed", closedAt: later, updatedAt: later };
+  f.events.push(event(2, pr, { action: "closed", headSha: head, closed_at: later, merged: false, updatedAt: later }));
+  await f.consume();
+  const reopenedAt = "2026-01-03T00:00:00Z";
+  f.state = { ...prState, updatedAt: reopenedAt };
+  f.events.push(event(3, pr, { action: "reopened", headSha: head, updatedAt: reopenedAt }),
+    event(4, pr, { action: "reopened", headSha: head, updatedAt: reopenedAt }));
+  await f.consume();
+  assert.deepEqual(f.routes.map(({ event }) => event.action), ["opened", "closed", "reopened"]);
+  assert.equal(new Set(f.routes.map(({ requestId }) => requestId)).size, 3);
+  assert.deepEqual(readRows(f.database, "SELECT reviewKey FROM event_reviews"), []);
+});
+
+test("a pending open lifecycle route goes stale when its PR closes on the same head", async (context) => {
+  for (const action of ["opened", "reopened"] as const) {
+    const attempts: string[] = [];
+    const f = fixture(context, { dispatch: async (intent) => {
+      attempts.push(intent.event.action);
+      if (attempts.length === 1) throw new Error("initial launch unavailable");
+    } });
+    f.events.push(event(1, pr, { action, headSha: head }));
+    await f.consume();
+    assert.deepEqual(attempts, [action]);
+    f.state = { ...prState, state: "closed", closedAt: later, updatedAt: later };
+    f.events.push(event(2, pr, { action: "closed", headSha: head, closed_at: later, merged: false, updatedAt: later }));
+    f.reopen();
+    await f.consume();
+    assert.deepEqual(attempts, [action, "closed"]);
+    assert.deepEqual(readRows(f.database, "SELECT status FROM event_routes ORDER BY rowid"), [{ status: "stale" }, { status: "complete" }]);
+  }
+});
+
+test("a delayed opened pointer on the old head leaves the current synchronize available for direct delivery", async (context) => {
+  const f = fixture(context);
+  f.bus.subscribe(sub(pr, { eventActions: [{ event: "pull_request", actions: ["opened", "synchronize"] }] }));
+  f.state = { ...prState, headSha: nextHead, updatedAt: later };
+  f.events.push(event(1, pr, { headSha: head }), event(2, pr, { action: "synchronize", headSha: nextHead, updatedAt: later }));
+  await f.consume();
+  assert.deepEqual(f.deliveries.map(({ action, pointer }) => [action, pointer.headSha]), [["synchronize", nextHead]]);
+  assert.deepEqual(f.routes, []);
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_inbox ORDER BY position"), [{ status: "stale" }, { status: "processed" }]);
+});
+
+test("unmatched human, bot, draft and closed PRs use REVIEW; first arrival of original old close and old SHA is stale", async (context) => {
+  const f = fixture(context, { readObject: async (ref) => ({ ...prState, draft: ref.object.number === 3,
+    state: ref.object.number >= 4 ? "closed" : "open", closedAt: ref.object.number >= 4 ? later : null,
+    merged: ref.object.number >= 4, updatedAt: later }) });
+  const p = (number: number): ObjectRef => ({ repository: repo, object: { kind: "pull_request", number } });
+  const opened = (sequence: number, authorType: "User" | "Bot", draft: boolean): SequencedEvent => {
+    const payload = Buffer.from(JSON.stringify({ repository: { id: repo.id, full_name: repo.fullName }, action: "opened",
+      pull_request: { number: sequence, user: { type: authorType }, draft, head: { sha: head } } }));
+    const pointer = normalizePointer(payload, `delivery-${sequence}`, "pull_request", time);
+    assert.ok(pointer);
+    return { ...pointer, sequence };
+  };
+  f.events.push(opened(1, "User", false), opened(2, "Bot", false), opened(3, "Bot", true),
+    event(4, p(4), { action: "closed", headSha: head, closed_at: time, merged: false }),
+    event(5, p(4), { action: "closed", headSha: head, closed_at: later, merged: true }),
+    event(6, p(5), { headSha: head }), event(7, p(1), { action: "synchronize", headSha: nextHead }));
+  await f.consume();
+  assert.deepEqual(f.routes.map((intent) => [intent.envelope?.action, intent.envelope?.role, intent.ref.object.number]),
+    [1, 2, 3, 4, 5].map((number) => ["REVIEW", "review", number]));
+  assert.match(f.routes[0].decision.description, /Standards 与 Spec/);
+  assert.deepEqual(readRows(f.database, "SELECT sequence FROM event_inbox WHERE status = 'stale' ORDER BY position"), [{ sequence: 4 }, { sequence: 7 }]);
+});
+
+test("review claims coalesce competing routes and subscriptions, reconcile a lost result and permit a new SHA", async (context) => {
+  const f = fixture(context);
+  const published: { key: string; id: number }[] = [];
+  const reconciled: string[] = [];
+  let loseResult = true;
+  let unknown = true;
+  const port: ReviewPort = {
+    publish: async (claim) => {
+      published.push({ key: claim.reviewKey, id: published.length + 10 });
+      if (loseResult) throw new Error("remote result lost");
+      return { reviewId: published.at(-1)!.id };
+    },
+    reconcile: async ({ reviewKey }) => {
+      reconciled.push(reviewKey);
+      if (unknown) return "unknown";
+      const match = published.find(({ key }) => key === reviewKey);
+      return match ? { reviewId: match.id } : "absent";
+    },
+  };
+  f.events.push(event(1, pr, { headSha: head }));
+  await f.consume();
+  const transactionId = f.routes[0].envelope!.transactionId;
+  const one = f.bus.publishReview(pr, head, transactionId, port);
+  const registration = sub(pr, { replayAfter: 0, eventActions: [{ event: "pull_request", actions: ["opened"] }] });
+  f.bus.subscribe(registration);
+  const two = f.bus.publishReview(pr, head, registration.transactionId, port);
+  assert.equal(one, two);
+  assert.deepEqual((await Promise.allSettled([one, two])).map(({ status }) => status), ["rejected", "rejected"]);
+  assert.equal(published.length, 1);
+  f.reopen();
+  assert.deepEqual(await f.bus.publishReview(pr, head, registration.transactionId, port), { status: "pending" });
+  unknown = false;
+  assert.deepEqual(await f.bus.publishReview(pr, head, registration.transactionId, port), { status: "published", receipt: { reviewId: 10 } });
+  assert.deepEqual(reconciled, [published[0].key, published[0].key]);
+  assert.equal(published.length, 1);
+  f.state = { ...prState, headSha: nextHead, state: "closed", closedAt: later };
+  assert.deepEqual(await f.bus.publishReview(pr, nextHead, transactionId, port), { status: "stale" });
+  f.state = { ...prState, headSha: nextHead };
+  loseResult = false;
+  assert.deepEqual(await f.bus.publishReview(pr, nextHead, registration.transactionId, port), { status: "published", receipt: { reviewId: 11 } });
+  assert.notEqual(published[0].key, published[1].key);
+});
+
+test("execution can publish first and satisfies the later unmatched review while only proven absence permits retry", async (context) => {
+  const f = fixture(context);
+  let attempts = 0;
+  let originalKey: string | undefined;
+  const port: ReviewPort = {
+    async reconcile(claim) {
+      assert.equal(claim.reviewKey, originalKey);
+      return "absent";
+    },
+    async publish(claim) {
+      assert.equal(claim.transactionId, "execution-transaction");
+      if (++attempts === 1) {
+        originalKey = claim.reviewKey;
+        throw new Error("failed before publication");
+      }
+      assert.equal(claim.reviewKey, originalKey);
+      return { reviewId: 42 };
+    },
+  };
+  await assert.rejects(f.bus.publishReview(pr, head, "execution-transaction", port), /before publication/);
+  assert.deepEqual(await f.bus.publishReview(pr, head, "other-transaction", port), { status: "published", receipt: { reviewId: 42 } });
+  f.events.push(event(1, pr, { headSha: head }));
+  await f.consume();
+  assert.equal(f.routes.length, 0);
+  assert.equal(attempts, 2);
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_routes"), [{ status: "complete" }]);
+});
+
+test("snapshot polling persists a baseline, retries stage failure and sends verified transitions via the inbox across restarts", async (context) => {
+  let failed = false;
+  let stage: string | null = null;
+  let type: string | null = null;
+  let reads = 0;
+  const f = fixture(context, { readObject: async () => {
+    reads++;
+    if (failed) throw new Error("field service unavailable");
+    return { ...issueState, stage, issueType: type, labels: ["type:tooling"] };
+  } });
+  f.bus.watchIssue(issue);
+  await f.bus.processOnce();
+  assert.equal(reads, 1);
+  assert.equal(f.routes.length, 0);
+  f.reopen();
+  await f.bus.processOnce();
+  assert.equal(reads, 1);
+  f.advance();
+  failed = true;
+  stage = "ready";
+  await f.bus.processOnce();
+  assert.deepEqual(f.pending, ["snapshot"]);
+  assert.equal(f.routes.length, 0);
+  assert.deepEqual(readRows(f.database, "SELECT revision FROM event_issue_snapshots"), [{ revision: 1 }]);
+  failed = false;
+  await f.bus.processOnce();
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_inbox"), [{ status: "pending" }]);
+  f.reopen();
+  await f.bus.processOnce();
+  assert.deepEqual(f.routes.map((intent) => intent.decision.action), ["EXEC"]);
+  assert.equal(f.routes[0].event.name, "issue_snapshot");
+  f.bus.subscribe(sub(issue, { eventActions: [{ event: "issue_snapshot", actions: ["changed"] }] }));
+  f.advance();
+  type = "Task"; // Organization Issue type changed independently of the stage and webhook delivery.
+  await f.bus.processOnce();
+  await f.bus.processOnce();
+  assert.equal(f.deliveries.length, 1);
+  assert.equal(f.routes.length, 1);
+  f.bus.ackDelivery(f.deliveries[0]);
+  f.reopen();
+  f.advance();
+  await f.bus.processOnce();
+  await f.bus.processOnce();
+  assert.equal(f.deliveries.length, 1);
+  assert.equal(f.routes.length, 1);
+});
+
+test("an issue comment cannot consume a non-webhook change before its snapshot subscriber receives it", async (context) => {
+  const f = fixture(context);
+  f.bus.watchIssue(issue);
+  await f.bus.processOnce();
+  f.bus.subscribe(sub(issue, { eventActions: [{ event: "issue_comment", actions: ["created"] },
+    { event: "issue_snapshot", actions: ["changed"] }] }));
+  f.state = { ...issueState, stage: "ready" };
+  f.advance();
+  f.events.push(event(1, issue, { event: "issue_comment", action: "created", commentId: 81 }));
+  await f.consume();
+  assert.deepEqual(f.deliveries.map(({ name }) => name), ["issue_comment"]);
+  f.bus.ackDelivery(f.deliveries[0]);
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map(({ name }) => name), ["issue_comment", "issue_snapshot"]);
+  assert.equal(f.routes.length, 0);
+});
+
+test("GitHub reader binds numeric repository identity and handles organization field values and failed reads", async () => {
+  let stage: string | null = "acceptance";
+  let status = 200;
+  let repositoryId = repo.id;
+  const fetcher: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("issue-field-values")) {
+      return Response.json(stage ? [{ issue_field_name: "stage", data_type: "single_select", value: 81, single_select_option: { name: stage } }] : [], { status });
+    }
+    if (url.pathname.endsWith(`/issues/${issue.object.number}`)) {
+      return Response.json({ number: issue.object.number, state: "open", labels: [{ name: "type:requirement" }], type: { name: "Task" }, updated_at: time });
+    }
+    return Response.json({ id: repositoryId });
+  };
+  const read = createGitHubObjectReader(fetcher);
+  assert.deepEqual(await read(issue, workflow()), { kind: "issue", state: "open", labels: ["type:requirement"], closedAt: null, issueType: "Task", stage: "acceptance", updatedAt: time });
+  stage = null;
+  assert.equal((await read(issue, workflow()) as IssueState).stage, null);
+  status = 403;
+  await assert.rejects(read(issue, workflow()), /github_event_read_403/);
+  status = 404; // The field endpoint can be inaccessible while the Issue still exists.
+  await assert.rejects(read(issue, workflow()), { name: "Error", message: "github_event_read_404" });
+  repositoryId = 666;
+  await assert.rejects(read(issue, workflow()), /github_object_repository_mismatch/);
+});
