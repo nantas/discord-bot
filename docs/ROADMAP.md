@@ -30,7 +30,7 @@ flowchart TD
 
 1. **Wave 1（已完成并合入 `main`）**交付 #1 原生运行与配置和 #2 云端 Webhook 收件箱（`relay/`）。
 2. **Wave 2（已完成并合入 `main`，依赖 #1、#2）**交付 #3 事件总线与配置路由。
-3. **Wave 3（依赖 #3）**交付 #4 持久事务与双入口审批，提供 loopback 回调、事务锁与租约及换代、小时 Bucket、Active Ledger 和 Discord、GitHub 双渠道审批。
+3. **Wave 3（已完成并合入 `main`）**交付 #4 持久事务与双入口审批（PR #13 已合并），提供 loopback 回调、事务锁与租约及换代、小时 Bucket、Active Ledger 和 Discord、GitHub 双渠道审批。
 4. **Wave 4（依赖 #4）**交付 #5 本机只读 Web 控制台（`web/`），仅绑定 `127.0.0.1`，所有观察接口均鉴权。
 5. **Wave 5（依赖 #4、#5 和部署验证线）**交付 #6 `dwbonk-design` 接入与端到端验收，接入跨仓 Skill 与 playbooks，在真实授权环境验收闭环，并使用第二个测试仓验证纯配置接入。
 
@@ -38,9 +38,9 @@ flowchart TD
 
 本线依托 #1–#3 基线，与 #4、#5 并行推进，不阻塞功能开发；真实环境操作须经人类明确授权。
 
-1. **Ops-1 阿里云 ECS relay/ 部署**：部署 `relay/`，配置 TLS 反向代理和 GitHub `hooks` 白名单，验证 `/healthz` 及真实测试仓 Webhook 的验签和入队。
-2. **Ops-2 本机 macOS Aqua Durable Agent 部署运行**：配置权限为 `0600` 的私有 `settings.local.json`（凭据通过 Keychain/env `secretRef` 引用）和 Aqua LaunchAgent，验证 `discord-project-bot ready`、重启恢复及零凭据泄漏。
-3. **Ops-3 测试仓库渐进式端到端验收**：立即基于 #1–#3 验证测试仓 Webhook → ECS Relay → 本机 EventBus → 声明式路由 / Discord NOTIFY；#4 合入后增量验证持久事务与审批，#5 合入后增量验证只读控制台。
+1. **Ops-1（已完成，阿里云 ECS `webhook.myonantas.cn` 运行中）**：`relay/` 使用 TLS 反向代理和 GitHub `hooks` 白名单，已验证健康检查及测试仓 Webhook。
+2. **Ops-2（已完成，本机 Aqua LaunchAgent 运行中）**：本机 macOS Aqua Durable Agent 已部署，凭据保存在仓库外。
+3. **Ops-3 测试仓库渐进式端到端验收**：已完成 #1–#3 基线真实闭环：`nantas/durable-agent-e2e-sandbox` → ECS → 本机 EventBus → Discord 通知及 `@bot` 问答。现在可增量验证 #4 持久事务与审批，Wave 4 合入后增量验证 #5 只读控制台。
 
 ### 原生运行与配置 ([#1](https://github.com/nantas/discord-bot/issues/1))
 
