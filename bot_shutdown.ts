@@ -5,8 +5,8 @@ export async function exitAfterCleanup(cleanup: () => Promise<void>, timeoutMs =
   }, timeoutMs);
   try {
     await cleanup();
-  } catch (error) {
-    console.error(`Bot 关闭失败 (${String(error)})`);
+  } catch {
+    console.error("Bot 关闭失败");
     process.exitCode = 1;
   } finally {
     clearTimeout(deadline);

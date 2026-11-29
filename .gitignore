@@ -5,6 +5,10 @@ node_modules/
 /channels.test.json
 /channels.production.json
 settings.json
-settings.test.json
+settings.*.json
+state/
+.state/
+runtime.lock
+runtime.lock-*
 *.sqlite3
 *.sqlite3-*

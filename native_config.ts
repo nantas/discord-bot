@@ -1,0 +1,364 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync, type Stats } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+const draft = "https://json-schema.org/draft/2020-12/schema";
+
+type Schema = {
+  type?: "object" | "array" | "string" | "boolean" | "integer";
+  $ref?: string;
+  $defs?: Record<string, Schema>;
+  const?: unknown;
+  enum?: unknown[];
+  required?: string[];
+  properties?: Record<string, Schema>;
+  additionalProperties?: false | Schema;
+  items?: Schema;
+  minItems?: number;
+  uniqueItems?: boolean;
+  minProperties?: number;
+  minLength?: number;
+  pattern?: string;
+  format?: "uri";
+  minimum?: number;
+  maximum?: number;
+};
+
+type PrivateInstance = {
+  version: 1;
+  stateDir: string;
+  globalConfig: string;
+  workflowConfigs: string[];
+  trustedRoots: string[];
+  githubApps: Record<string, { ghProfile: string }>;
+  approverGroups: Record<string, { discordUserIds: string[]; githubUserIds: string[] }>;
+  relay: { baseUrl: string; consumerId: string; secretRef: string };
+  discord: { guildId: string; channelIds: Record<string, string>; secretRef: string };
+  magpie: { baseUrl: string; model: string; secretRef: string };
+  web: { secretRef: string };
+};
+
+type Listener = { host: "127.0.0.1"; port: number };
+type ControlPlane = {
+  version: 1;
+  bucketSeconds: 3600;
+  discordPresentation: { mode: "daily" | "channel"; timezone: string; hourlyThreads: { enabled: boolean } };
+  webListener: Listener;
+  callbackListener: Listener;
+  transaction: {
+    maxConcurrentTransactions: number;
+    leaseSeconds: number;
+    heartbeatSeconds: number;
+    dispatchTimeoutSeconds: number;
+    approvalTimeoutSeconds: number;
+  };
+  relayTransport: "sse" | "long-poll";
+};
+
+type IssueAction = "CONSULT" | "EXEC" | "NOTIFY" | "SILENT";
+type Workflow = {
+  version: 1;
+  repository: string;
+  repoRoot: string;
+  entrySkill: string;
+  identityProfiles: { execution: string; review: string };
+  discordChannel: string;
+  approval: { approverGroup: string; discord: true; github: true };
+  actions: Record<IssueAction | "REVIEW", string>;
+  issue: {
+    primaryLabelPattern: string;
+    stageSource: { kind: "github-organization-issue-field"; field: string; reconcileSeconds: number };
+    stageKeys: string[];
+    emptyStageKey: string;
+    matrix: Record<string, Record<string, IssueAction>>;
+    fallback: Record<string, IssueAction>;
+    overrides: { label: string; stage: string; description: string }[];
+  };
+  pullRequest: { subscriptionFirst: true; unsubscribed: "REVIEW"; includeDrafts: true; authors: "all" };
+};
+
+function invalid(location: string, problem: string): never {
+  throw new Error(`${location} ${problem}`);
+}
+
+function readJson(text: string, location: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    invalid(location, "必须是有效的 JSON");
+  }
+}
+
+// These schemas use a fixed subset of Draft 2020-12. Only static schema fields and array indices
+// appear in diagnostics, because an unrecognized field name can itself contain a secret.
+function validate(value: unknown, schema: Schema, root: Schema, location: string): void {
+  const reject = (problem = "不符合配置 Schema") => invalid(location, problem);
+  if (schema.$ref) {
+    const target = root.$defs?.[schema.$ref.slice("#/$defs/".length)];
+    if (!target || !schema.$ref.startsWith("#/$defs/")) reject();
+    validate(value, target!, root, location);
+  }
+  if (Object.hasOwn(schema, "const") && value !== schema.const) reject();
+  if (schema.enum && !schema.enum.includes(value)) reject();
+  switch (schema.type) {
+    case "object": {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return reject();
+      const entries = Object.entries(value);
+      if (entries.length < (schema.minProperties ?? 0)) reject();
+      for (const key of schema.required ?? []) {
+        if (!Object.hasOwn(value, key)) invalid(`${location}.${key}`, "缺少必填字段");
+      }
+      for (const [key, child] of entries) {
+        if (schema.properties && Object.hasOwn(schema.properties, key)) {
+          validate(child, schema.properties[key], root, `${location}.${key}`);
+        } else if (schema.additionalProperties === false) {
+          reject("包含未知的配置字段");
+        } else if (schema.additionalProperties) {
+          validate(child, schema.additionalProperties, root, `${location}.*`);
+        }
+      }
+      break;
+    }
+    case "array":
+      if (!Array.isArray(value) || value.length < (schema.minItems ?? 0)) return reject();
+      // All uniqueItems schemas used here contain only strings.
+      if (schema.uniqueItems && new Set(value).size !== value.length) reject();
+      if (schema.items) value.forEach((item, index) => validate(item, schema.items!, root, `${location}[${index}]`));
+      break;
+    case "string":
+      if (typeof value !== "string" || [...value].length < (schema.minLength ?? 0)) return reject();
+      if (schema.pattern && !new RegExp(schema.pattern, "u").test(value)) reject();
+      if (schema.format === "uri" && (!URL.canParse(value) || /[\s\p{Cc}]/u.test(value))) reject();
+      break;
+    case "integer":
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < (schema.minimum ?? -Infinity)
+        || value > (schema.maximum ?? Infinity)) reject();
+      break;
+    case "boolean":
+      if (typeof value !== "boolean") reject();
+      break;
+  }
+}
+
+function parseLayer<T>(text: string, layer: "instance" | "control-plane" | "workflow", location: string): T {
+  const schema = JSON.parse(readFileSync(new URL(`./config/schema/${layer}.schema.json`, import.meta.url), "utf8")) as Schema & { $schema: string };
+  if (schema.$schema !== draft) invalid(layer, "使用了不支持的 Schema 方言");
+  const value = readJson(text, location);
+  validate(value, schema, schema, location);
+  return value as T;
+}
+
+function absolutePath(path: string, location: string) {
+  if (!isAbsolute(path) || path.includes("\0") || path.split(sep).includes("..")) invalid(location, "必须是无上级目录跳转的绝对路径");
+}
+
+function realPath(path: string, location: string, directory: boolean) {
+  absolutePath(path, location);
+  try {
+    const canonical = realpathSync.native(path);
+    const stat = statSync(canonical);
+    if (directory ? stat.isDirectory() : stat.isFile()) return canonical;
+  } catch {
+    // System errors may include the input path.
+  }
+  return invalid(location, directory ? "必须指向可用目录" : "必须指向可用文件");
+}
+
+export function trustedPath(path: string, roots: readonly string[], kind: "repoRoot" | "entrySkill" | "worktree") {
+  const canonical = realPath(path, kind, kind !== "entrySkill");
+  if (roots.some((root) => {
+    const child = relative(root, canonical);
+    return child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
+  })) return canonical;
+  return invalid(kind, "超出受信路径");
+}
+
+function owned(stat: Stats) {
+  return process.getuid === undefined || stat.uid === process.getuid();
+}
+
+function readPrivateInstance(path: string) {
+  const location = "私有实例";
+  // The CLI path may be relative, but the referenced file must sit in a private directory.
+  if (path.split(sep).includes("..")) invalid(location, "路径不能包含上级目录跳转");
+  let fd: number | undefined;
+  try {
+    const directory = statSync(dirname(path));
+    if (!directory.isDirectory() || !owned(directory) || (directory.mode & 0o077) !== 0) {
+      return invalid(location, "必须位于当前用户的私有目录");
+    }
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || !owned(stat) || (stat.mode & 0o7777) !== 0o600) {
+      return invalid(location, "必须是当前用户拥有的 0600 普通文件");
+    }
+    return readFileSync(fd, "utf8");
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith(location)) throw error;
+    return invalid(location, "无法读取配置文件");
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function readLayerFile(path: string, location: string) {
+  const canonical = realPath(path, location, false);
+  try {
+    return { canonical, text: readFileSync(canonical, "utf8") };
+  } catch {
+    return invalid(location, "无法读取配置文件");
+  }
+}
+
+function validateEndpoint(value: string, location: string, local: boolean) {
+  const endpoint = new URL(value);
+  if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash
+    || (local ? endpoint.protocol !== "http:" || endpoint.hostname !== "127.0.0.1" : endpoint.protocol !== "https:")) {
+    invalid(location, "必须是无凭据、参数和片段的服务地址");
+  }
+}
+
+function validateInstance(instance: PrivateInstance) {
+  validateEndpoint(instance.relay.baseUrl, "实例 relay.baseUrl", false);
+  validateEndpoint(instance.magpie.baseUrl, "实例 magpie.baseUrl", true);
+  absolutePath(instance.stateDir, "实例 stateDir");
+  for (const { secretRef } of [instance.discord, instance.magpie, instance.relay, instance.web]) {
+    if (!/^(?:env:[a-zA-Z_][a-zA-Z0-9_]*|keychain:[^\p{Cc}]+)$/u.test(secretRef)) {
+      invalid("实例 secretRef", "必须引用环境变量或 Keychain 服务");
+    }
+  }
+  const profiles = Object.values(instance.githubApps).map(({ ghProfile }) => ghProfile);
+  if (new Set(profiles).size !== profiles.length) invalid("实例 githubApps", "GitHub App 配置必须相互独立");
+}
+
+function validateControlPlane(global: ControlPlane) {
+  const timezone = global.discordPresentation.timezone;
+  try {
+    // Intl also accepts numeric UTC offsets, which are not IANA zone names.
+    if (/^[+-]/.test(timezone)) throw new RangeError();
+    new Intl.DateTimeFormat("en", { timeZone: timezone });
+  } catch {
+    invalid("全局 discordPresentation.timezone", "必须是 IANA 时区");
+  }
+  if (global.webListener.port === global.callbackListener.port) invalid("全局监听端口", "必须不同");
+  if (global.transaction.heartbeatSeconds >= global.transaction.leaseSeconds) invalid("全局 transaction", "心跳间隔必须小于租期");
+}
+
+function validateWorkflow(workflow: Workflow, instance: PrivateInstance, location: string) {
+  const { execution, review } = workflow.identityProfiles;
+  if (!Object.hasOwn(instance.githubApps, execution) || !Object.hasOwn(instance.githubApps, review)
+    || instance.githubApps[execution].ghProfile !== "local-agent" || instance.githubApps[review].ghProfile !== "grok-bot") {
+    invalid(location, "执行角色必须引用 local-agent，审查角色必须引用 grok-bot");
+  }
+  if (!Object.hasOwn(instance.discord.channelIds, workflow.discordChannel)) invalid(location, "引用了未登记的 Discord 频道");
+  if (!Object.hasOwn(instance.approverGroups, workflow.approval.approverGroup)) invalid(location, "引用了未登记的审批组");
+
+  const { issue } = workflow;
+  const stages = new Set(issue.stageKeys);
+  if (!stages.has(issue.emptyStageKey)) invalid(location, "emptyStageKey 必须存在于 stageKeys");
+  let labelPattern: RegExp;
+  try {
+    labelPattern = new RegExp(issue.primaryLabelPattern);
+  } catch {
+    return invalid(location, "主标签正则无效");
+  }
+  if (Object.keys(issue.matrix).some((label) => !labelPattern.test(label))) invalid(location, "矩阵行必须匹配主标签正则");
+  for (const row of [...Object.values(issue.matrix), issue.fallback]) {
+    const keys = Object.keys(row);
+    if (keys.length !== stages.size || keys.some((key) => !stages.has(key))) invalid(location, "矩阵与回退行必须覆盖完整 stageKeys");
+  }
+  const coordinates = new Set<string>();
+  for (const { label, stage } of issue.overrides) {
+    const coordinate = JSON.stringify([label, stage]);
+    if (!Object.hasOwn(issue.matrix, label) || !stages.has(stage) || coordinates.has(coordinate)) {
+      invalid(location, "动作说明覆盖必须引用唯一的有效矩阵坐标");
+    }
+    coordinates.add(coordinate);
+  }
+}
+
+export function readNativeConfig(path: string) {
+  const instance = parseLayer<PrivateInstance>(readPrivateInstance(path), "instance", "私有实例");
+  validateInstance(instance);
+  const trustedRoots = instance.trustedRoots.map((root) => realPath(root, "实例 trustedRoots", true));
+  if (new Set(trustedRoots).size !== trustedRoots.length) invalid("实例 trustedRoots", "包含重复的真实路径");
+  const globalFile = readLayerFile(instance.globalConfig, "全局配置");
+  const global = parseLayer<ControlPlane>(globalFile.text, "control-plane", "全局配置");
+  validateControlPlane(global);
+
+  const workflows = new Map<string, Workflow & { configRevision: string }>();
+  const files = new Set([globalFile.canonical]);
+  for (const [index, file] of instance.workflowConfigs.entries()) {
+    const location = `仓库配置[${index}]`;
+    const { canonical, text } = readLayerFile(file, location);
+    if (files.has(canonical)) invalid(location, "重复载入配置文件");
+    files.add(canonical);
+    const workflow = parseLayer<Workflow>(text, "workflow", location);
+    const repository = workflow.repository.toLowerCase();
+    if (!/^[a-z0-9-]+\/[a-z0-9_.-]+$/.test(repository) || /\/\.{1,2}$/.test(repository)) invalid(location, "仓库标识无效");
+    if (workflows.has(repository)) invalid(location, "重复配置仓库");
+    validateWorkflow(workflow, instance, location);
+    workflows.set(repository, {
+      ...workflow,
+      repository,
+      repoRoot: trustedPath(workflow.repoRoot, trustedRoots, "repoRoot"),
+      entrySkill: trustedPath(workflow.entrySkill, trustedRoots, "entrySkill"),
+      configRevision: createHash("sha256").update(text).digest("hex"),
+    });
+  }
+  return { instance, global, trustedRoots, workflows };
+}
+
+export type NativeConfig = ReturnType<typeof readNativeConfig>;
+
+export function resolveSecret(ref: string, env = process.env) {
+  const separator = ref.indexOf(":");
+  const source = ref.slice(0, separator);
+  const name = ref.slice(separator + 1);
+  let value: string | undefined;
+  try {
+    if (source === "env" && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) value = env[name];
+    if (source === "keychain" && name && !/[\p{Cc}]/u.test(name) && process.platform === "darwin") {
+      value = execFileSync("/usr/bin/security", ["find-generic-password", "-w", "-s", name], {
+        encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5_000,
+      }).replace(/\r?\n$/, "");
+    }
+  } catch {
+    // Keychain output and exception details are private.
+  }
+  if (!value?.trim()) return invalid("secretRef", "无法解析所引用的凭据");
+  return value;
+}
+
+export function openNativeState(path: string) {
+  const location = "实例 stateDir";
+  let lock: DatabaseSync | undefined;
+  absolutePath(path, location);
+  const statePath = resolve(path);
+  try {
+    mkdirSync(statePath, { recursive: true, mode: 0o700 });
+    const stat = lstatSync(statePath);
+    if (!stat.isDirectory() || !owned(stat) || (stat.mode & 0o077) !== 0) return invalid(location, "必须是当前用户拥有的私有目录");
+    const directory = realpathSync.native(statePath);
+    // SQLite opens databases and sidecars by name. Reject links before it opens any native state.
+    for (const name of readdirSync(directory)) {
+      if (!/^(?:runtime\.lock|discord-ask\.messages\.sqlite3|github-discord(?:\.\d+)?\.sqlite3)(?:-(?:journal|wal|shm))?$/.test(name)) continue;
+      const file = lstatSync(join(directory, name), { throwIfNoEntry: false });
+      if (file && (!file.isFile() || !owned(file) || file.nlink !== 1)) return invalid(location, "包含不安全的状态文件");
+    }
+    // A separate SQLite lock releases on both clean exit and process death without a stale PID file.
+    lock = new DatabaseSync(join(directory, "runtime.lock"));
+    lock.exec("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;");
+    return { directory, close() {
+      const active = lock;
+      lock = undefined;
+      active?.close();
+    } };
+  } catch (error) {
+    lock?.close();
+    if (error instanceof Error && error.message.startsWith(location)) throw error;
+    return invalid(location, "无法打开状态或已有实例正在使用该目录");
+  }
+}

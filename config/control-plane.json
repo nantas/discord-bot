@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "bucketSeconds": 3600,
+  "discordPresentation": {
+    "mode": "daily",
+    "timezone": "Asia/Shanghai",
+    "hourlyThreads": { "enabled": false }
+  },
+  "webListener": { "host": "127.0.0.1", "port": 5432 },
+  "callbackListener": { "host": "127.0.0.1", "port": 5433 },
+  "transaction": {
+    "maxConcurrentTransactions": 2,
+    "leaseSeconds": 60,
+    "heartbeatSeconds": 15,
+    "dispatchTimeoutSeconds": 120,
+    "approvalTimeoutSeconds": 3600
+  },
+  "relayTransport": "sse"
+}

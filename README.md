@@ -2,6 +2,10 @@
 
 一个 Node.js 进程运行 Discord Bot 和 Pi Durable。每个项目频道可以订阅一批 GitHub 仓库，Bot 即时播报或定时汇总这些仓库的新事件。频道成员可以 @ Bot 查询同一批仓库的近期动态，也可以直接回复 Bot 的消息继续提问。问答从当前频道或线程的回复链获取上下文。
 
+## macOS 原生运行
+
+在 Aqua 登录会话中使用 `npm start -- --instance <私有实例配置>` 启动。三层配置、本机凭据、SQLite 恢复和用户 LaunchAgent 的设置见原生运行说明。 [macOS 原生运行说明](docs/native-runtime.md)
+
 ## 开发运行
 
 需要 Node.js 24+。`npm start` 直接运行 TypeScript 入口，无需预编译。在 Discord Developer Portal 创建应用，用 `bot` 安装范围将它加入服务器。在 **Bot > Privileged Gateway Intents** 中开启 **Message Content Intent**。给 Bot 授予 **View Channel**、**Send Messages**、**Read Message History** 和 **Send Messages in Threads** 权限。开启 Discord 开发者模式后，复制服务器和频道的 ID。 [Discord Developer Portal](https://discord.com/developers/applications)
