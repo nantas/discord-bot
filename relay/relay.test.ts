@@ -66,9 +66,8 @@ async function fixture(t: TestContext, overrides: Partial<RelayOptions> = {}) {
     restart: async () => { await stop(); return start(); },
     get server() { assert.ok(server); return server; },
     get base() { return base; },
-    ingest: (id: string, body = pushBody, event = "push") => fetch(`${base}/v1/github/webhook`, {
-      method: "POST", headers: deliveryHeaders(id, body, event), body,
-    }),
+    ingest: (id: string, body = pushBody, event = "push", headers?: Record<string, string>) =>
+      fetch(`${base}/v1/github/webhook`, { method: "POST", headers: { ...deliveryHeaders(id, body, event), ...headers }, body }),
     pull: (after: number, headers = auth, query = "wait=0") =>
       fetch(`${base}/v1/events?after=${after}&${query}`, { headers }),
     ack: (sequence: number, headers = auth) => fetch(`${base}/v1/ack`, {
@@ -287,24 +286,73 @@ test("the verified webhook rate limit preserves consumer access", async (t) => {
   await expectResponse(await relay.pull(0), 200);
 });
 
-test("a flood of missing and invalid signatures cannot consume the verified webhook budget", async (t) => {
-  const relay = await fixture(t, { limits: { webhookRatePerSecond: 1 } });
+test("a source over its limit receives 429 before sending a body while another source can ingest", async (t) => {
+  const relay = await fixture(t, { trustProxy: true, limits: { webhookRatePerSecond: 1, webhookSourceRatePerSecond: 1 } });
   const url = `${relay.base}/v1/github/webhook`;
-  const requests = [
-    fetch(url, { method: "POST", body: pushBody }),
-    ...Array.from({ length: 4 }, () => fetch(url, {
-      method: "POST", headers: deliveryHeaders("bad-signature", "different bytes"), body: pushBody,
-    })),
-  ];
-  const rejected = await Promise.all(requests);
-  assert.ok(rejected.some((reply) => reply.status === 401));
-  assert.ok(rejected.some((reply) => reply.status === 429));
-  for (const reply of rejected) {
-    if (reply.status === 429) assert.equal(reply.headers.get("retry-after"), "1");
-    await expectResponse(reply, reply.status === 429 ? 429 : 401,
-      { error: reply.status === 429 ? "rate_limited" : "invalid_signature" });
+  const invalid = deliveryHeaders("bad-signature", "different bytes");
+  await expectResponse(await fetch(url, {
+    method: "POST", headers: { ...invalid, "x-forwarded-for": "203.0.113.1, 192.0.2.1" }, body: pushBody,
+  }), 401, { error: "invalid_signature" });
+
+  const rejected = new Promise<{ status?: number; retryAfter?: string; body: string }>((resolve, reject) => {
+    const req = request(url, { method: "POST", headers: {
+      ...invalid, "x-forwarded-for": "203.0.113.2, ::ffff:192.0.2.1", "content-length": Buffer.byteLength(pushBody),
+    } }, (res) => {
+      res.setEncoding("utf8");
+      let body = "";
+      res.on("data", (chunk) => { body += chunk; });
+      res.on("end", () => {
+        resolve({ status: res.statusCode, retryAfter: res.headers["retry-after"], body });
+        req.destroy();
+      });
+      res.on("error", reject);
+    });
+    req.on("error", reject);
+    req.setTimeout(2_000, () => req.destroy(new Error("the server waited for an over-limit request body")));
+    req.flushHeaders();
+  });
+  const [limited, verified] = await Promise.all([
+    rejected,
+    relay.ingest("verified-from-another-source", pushBody, "push", { "x-forwarded-for": "192.0.2.2" }),
+  ]);
+  assert.equal(limited.status, 429);
+  assert.equal(limited.retryAfter, "1");
+  assert.deepEqual(JSON.parse(limited.body), { error: "rate_limited" });
+  await expectResponse(verified, 202, { sequence: 1, duplicate: false });
+});
+
+test("one source cannot occupy all concurrent webhook body reads", async (t) => {
+  const relay = await fixture(t, { trustProxy: true });
+  const url = `${relay.base}/v1/github/webhook`;
+  const stalledSource = { "x-forwarded-for": "192.0.2.1" };
+  for (let i = 0; i < 4; i++) {
+    const received = once(relay.server, "request");
+    const req = request(url, { method: "POST", headers: {
+      ...deliveryHeaders(`stalled-${i}`, pushBody), ...stalledSource, "content-length": Buffer.byteLength(pushBody),
+    } });
+    req.on("error", () => {});
+    t.after(() => req.destroy());
+    req.flushHeaders();
+    const [, response] = await received;
+    assert.equal(response.headersSent, false);
   }
-  await expectResponse(await relay.ingest("verified-after-flood"), 202, { sequence: 1, duplicate: false });
+  const [limited, verified] = await Promise.all([
+    relay.ingest("fifth-from-same-source", pushBody, "push", stalledSource),
+    relay.ingest("concurrent-other-source", pushBody, "push", { "x-forwarded-for": "192.0.2.2" }),
+  ]);
+  await expectResponse(limited, 429, { error: "too_many_source_webhooks" });
+  await expectResponse(verified, 202, { sequence: 1, duplicate: false });
+});
+
+test("forwarded headers cannot change the source budget without proxy trust", async (t) => {
+  const relay = await fixture(t, { limits: { webhookSourceRatePerSecond: 1 } });
+  const url = `${relay.base}/v1/github/webhook`;
+  await expectResponse(await fetch(url, {
+    method: "POST", headers: { "x-forwarded-for": "192.0.2.1" }, body: pushBody,
+  }), 401, { error: "invalid_signature" });
+  await expectResponse(await relay.ingest("ignored-forwarded-ip", pushBody, "push", {
+    "x-forwarded-for": "192.0.2.2",
+  }), 429, { error: "rate_limited" });
 });
 
 test("persists the raw close tuple and projects signed context into minimal pointers", async (t) => {

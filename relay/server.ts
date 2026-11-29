@@ -1,10 +1,10 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import { isIP, SocketAddress } from "node:net";
 import { fileURLToPath } from "node:url";
 import { isSequence, normalizePointer, parseJson } from "./pointer.ts";
 import { RelayStore } from "./store.ts";
-import type { StorageLimits } from "./store.ts";
 
 export const defaults = {
   maxBodyBytes: 2 * 1024 * 1024,
@@ -13,12 +13,19 @@ export const defaults = {
   eventRetentionMs: 24 * 60 * 60 * 1_000,
   receiptRetentionMs: 7 * 24 * 60 * 60 * 1_000,
   webhookRatePerSecond: 20,
+  webhookSourceRatePerSecond: 20,
 };
 
 const maxWaitSeconds = 20;
 const maxPageSize = 100;
 const maxWaitingPulls = 32;
 const maxWebhookBodies = 16;
+const maxWebhookBodiesPerSource = 4;
+const maxWebhookSources = 1024;
+const maxForwardedForLength = 1024;
+
+type TokenBucket = { tokens: number; refilledAt: number };
+type WebhookSource = TokenBucket & { reading: number };
 
 class RequestError extends Error {
   readonly status: number;
@@ -34,7 +41,8 @@ export type RelayOptions = {
   webhookSecret: string;
   consumerId: string;
   consumerToken: string;
-  limits?: Partial<StorageLimits & { maxBodyBytes: number; webhookRatePerSecond: number }>;
+  limits?: Partial<typeof defaults>;
+  trustProxy?: boolean;
   now?: () => number;
   log?: (record: Record<string, number | string>) => void;
   faults?: { beforeCommit?: () => void; afterCommit?: () => void };
@@ -43,6 +51,24 @@ export type RelayOptions = {
 function header(req: IncomingMessage, name: string): string | undefined {
   const values = req.headersDistinct[name];
   if (values?.length === 1) return values[0];
+}
+
+function webhookSourceAddress(req: IncomingMessage, trustProxy: boolean): string {
+  const peer = (req.socket.remoteAddress ?? "unknown").replace(/^::ffff:/, "");
+  const localProxy = peer === "127.0.0.1" || peer === "::1";
+  if (!trustProxy || !localProxy) return peer;
+
+  const forwarded = header(req, "x-forwarded-for");
+  if (!forwarded || forwarded.length > maxForwardedForLength) return peer;
+  // Trust one loopback proxy. Its immediate client is the rightmost forwarded hop.
+  const client = forwarded.slice(forwarded.lastIndexOf(",") + 1).trim();
+  const family = isIP(client);
+  if (family === 4) return client;
+  if (family === 6) {
+    const address = new SocketAddress({ address: client.split("%", 1)[0], family: "ipv6" }).address;
+    return address.startsWith("::ffff:") ? address.slice(7) : address;
+  }
+  return peer;
 }
 
 async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
@@ -90,10 +116,8 @@ export function createRelay(options: RelayOptions): Server {
   const waiting = new Set<() => void>();
   let capacityStatus: string | undefined;
   let webhookBodies = 0;
-  const webhookBudgets = {
-    verified: { tokens: limits.webhookRatePerSecond, refilledAt: performance.now() },
-    unverified: { tokens: limits.webhookRatePerSecond, refilledAt: performance.now() },
-  };
+  const webhookSources = new Map<string, WebhookSource>();
+  const verifiedBudget = { tokens: limits.webhookRatePerSecond, refilledAt: performance.now() };
 
   function observeCapacity(): void {
     const capacity = store.capacity();
@@ -120,11 +144,9 @@ export function createRelay(options: RelayOptions): Server {
     }
   }
 
-  function chargeWebhook(res: ServerResponse, budget: keyof typeof webhookBudgets): void {
-    const bucket = webhookBudgets[budget];
+  function chargeWebhook(res: ServerResponse, bucket: TokenBucket, rate: number): void {
     const refillTime = performance.now();
-    bucket.tokens = Math.min(limits.webhookRatePerSecond,
-      bucket.tokens + (refillTime - bucket.refilledAt) * limits.webhookRatePerSecond / 1_000);
+    bucket.tokens = Math.min(rate, bucket.tokens + (refillTime - bucket.refilledAt) * rate / 1_000);
     bucket.refilledAt = refillTime;
     if (bucket.tokens < 1) {
       res.setHeader("retry-after", "1");
@@ -133,23 +155,48 @@ export function createRelay(options: RelayOptions): Server {
     bucket.tokens--;
   }
 
-  function rejectSignature(res: ServerResponse): never {
-    chargeWebhook(res, "unverified");
-    throw new RequestError(401, "invalid_signature");
+  function sourceBudget(address: string): WebhookSource {
+    const existing = webhookSources.get(address);
+    if (existing) {
+      webhookSources.delete(address);
+      webhookSources.set(address, existing);
+      return existing;
+    }
+    if (webhookSources.size >= maxWebhookSources) {
+      for (const [key, source] of webhookSources) {
+        if (source.reading === 0) {
+          webhookSources.delete(key);
+          break;
+        }
+      }
+    }
+    const source = { tokens: limits.webhookSourceRatePerSecond, refilledAt: performance.now(), reading: 0 };
+    webhookSources.set(address, source);
+    return source;
   }
 
   async function webhook(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const source = sourceBudget(webhookSourceAddress(req, options.trustProxy === true));
+    chargeWebhook(res, source, limits.webhookSourceRatePerSecond);
     const signature = header(req, "x-hub-signature-256");
-    if (!signature || !/^sha256=[a-fA-F0-9]{64}$/.test(signature)) rejectSignature(res);
+    if (!signature || !/^sha256=[a-fA-F0-9]{64}$/.test(signature)) throw new RequestError(401, "invalid_signature");
+    if (source.reading >= maxWebhookBodiesPerSource) {
+      res.setHeader("retry-after", "1");
+      throw new RequestError(429, "too_many_source_webhooks");
+    }
     if (webhookBodies >= maxWebhookBodies) {
       res.setHeader("retry-after", "1");
       throw new RequestError(503, "too_many_webhook_requests");
     }
     webhookBodies++;
-    const body = await readBody(req, limits.maxBodyBytes).finally(() => { webhookBodies--; });
+    source.reading++;
+    const body = await readBody(req, limits.maxBodyBytes).finally(() => {
+      webhookBodies--;
+      source.reading--;
+    });
     const expected = createHmac("sha256", options.webhookSecret).update(body).digest();
-    if (!timingSafeEqual(expected, Buffer.from(signature.slice(7), "hex"))) rejectSignature(res);
-    chargeWebhook(res, "verified");
+    if (!timingSafeEqual(expected, Buffer.from(signature.slice(7), "hex"))) throw new RequestError(401, "invalid_signature");
+    chargeWebhook(res, verifiedBudget, limits.webhookRatePerSecond);
 
     const deliveryId = header(req, "x-github-delivery");
     const event = header(req, "x-github-event");
@@ -267,16 +314,18 @@ if (import.meta.main ?? (process.argv[1] === fileURLToPath(import.meta.url))) {
   try {
     const {
       RELAY_DB_PATH, RELAY_WEBHOOK_SECRET, RELAY_CONSUMER_ID, RELAY_CONSUMER_TOKEN,
-      RELAY_PORT = "8080",
+      RELAY_PORT = "8080", RELAY_TRUST_PROXY = "0",
     } = process.env;
     const port = Number(RELAY_PORT);
     if (!RELAY_DB_PATH || !RELAY_WEBHOOK_SECRET || !RELAY_CONSUMER_ID || !RELAY_CONSUMER_TOKEN ||
-      !Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("invalid_relay_config");
+      !Number.isInteger(port) || port < 1 || port > 65_535 ||
+      (RELAY_TRUST_PROXY !== "0" && RELAY_TRUST_PROXY !== "1")) throw new Error("invalid_relay_config");
     const limits: RelayOptions["limits"] = {};
     for (const [envKey, key] of [
       ["RELAY_MAX_BODY_BYTES", "maxBodyBytes"], ["RELAY_MAX_EVENTS", "maxEvents"],
       ["RELAY_MAX_RECEIPTS", "maxReceipts"], ["RELAY_EVENT_RETENTION_MS", "eventRetentionMs"],
       ["RELAY_RECEIPT_RETENTION_MS", "receiptRetentionMs"], ["RELAY_WEBHOOK_RATE", "webhookRatePerSecond"],
+      ["RELAY_WEBHOOK_SOURCE_RATE", "webhookSourceRatePerSecond"],
     ] as const) {
       const value = process.env[envKey];
       if (value !== undefined) {
@@ -287,7 +336,8 @@ if (import.meta.main ?? (process.argv[1] === fileURLToPath(import.meta.url))) {
     process.umask(0o077);
     const server = createRelay({
       databasePath: RELAY_DB_PATH, webhookSecret: RELAY_WEBHOOK_SECRET,
-      consumerId: RELAY_CONSUMER_ID, consumerToken: RELAY_CONSUMER_TOKEN, limits, log,
+      consumerId: RELAY_CONSUMER_ID, consumerToken: RELAY_CONSUMER_TOKEN,
+      trustProxy: RELAY_TRUST_PROXY === "1", limits, log,
     });
     server.once("error", () => {
       log({ event: "relay_listen_failed" });
