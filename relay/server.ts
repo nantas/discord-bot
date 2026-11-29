@@ -1,6 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import { fileURLToPath } from "node:url";
 import { isSequence, normalizePointer, parseJson } from "./pointer.ts";
 import { RelayStore } from "./store.ts";
 import type { StorageLimits } from "./store.ts";
@@ -250,7 +251,7 @@ export function createRelay(options: RelayOptions): Server {
   return server;
 }
 
-if (import.meta.main) {
+if (import.meta.main ?? (process.argv[1] === fileURLToPath(import.meta.url))) {
   const log: NonNullable<RelayOptions["log"]> = (record) => console.log(JSON.stringify(record));
   try {
     const {
