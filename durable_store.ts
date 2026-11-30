@@ -25,7 +25,9 @@ export type LedgerEntry = {
   transactionId: string; phase: string; status: Status; waiting_reason: string | null; summary: string;
   session_binding: string; version: number; updated_at: number;
 };
-export type Effect = { key: string; transactionId: string | null; kind: string; target: string; receipt: string | null; created_at: number };
+export type Effect = { key: string; transactionId: string | null; kind: string; target: string; receipt: string | null; created_at: number;
+  message_summary: string | null };
+export type DiscordMapping = { channel_id: string; message_id: string; thread_id: string | null };
 export type ReviewReconciliation = { key: string; reviewKey: string; result: ReviewReceipt | "absent" };
 type RunnerCrashReceipt = { exitCode: number; generation: number; version: number; terminal: string; consecutiveCrashes: number };
 export class DurableError extends Error {
@@ -36,6 +38,25 @@ export class DurableError extends Error {
 function digest(value: string) { return createHash("sha256").update(value).digest(); }
 function decode<T>(value: unknown): T { return JSON.parse(value as string) as T; }
 const noToken = Buffer.alloc(32);
+
+export const missingTimelineTime = -8640000000000000;
+export const missingContextTime = Number.MAX_SAFE_INTEGER;
+export function eventTimelineTime(createdAt: string, pointer: string, path: string, missing = missingTimelineTime) {
+  const millis = (value: string) => `CAST(round(unixepoch(${value}, 'subsec') * 1000) AS INTEGER)`;
+  // Malformed legacy pointers must not raise while an index over this expression is built or maintained.
+  const receivedAt = `CASE WHEN json_valid(${pointer}) THEN json_extract(${pointer}, '${path}') END`;
+  return `coalesce(${millis(createdAt)}, ${millis(receivedAt)}, ${missing})`;
+}
+
+export const eventTimelineSources = {
+  inbox: { table: "event_inbox", pointer: "pointer", path: "$.receivedAt" },
+  delivery: { table: "event_deliveries", pointer: "payload", path: "$.pointer.receivedAt" },
+} as const;
+
+// The original Discord writer keyed a sent approval as "approval-message:<approvalId>" (17-character prefix)
+// and its edit as "approval-view:<approvalId>:<version>" (14-character prefix, id up to the next colon).
+export const approvalMessageIdSql = (key: string) => `substr(${key}, 18)`;
+export const approvalViewIdSql = (key: string) => `substr(${key}, 15, instr(substr(${key}, 15), ':') - 1)`;
 
 export function approvalFingerprint(state: ObjectState): string {
   const lifecycle = state.kind === "issue" ? issueFingerprint(state) : stableKey(state.state, state.headSha, state.closedAt, state.merged, state.draft);
@@ -53,7 +74,8 @@ export class DurableStore {
     this.now = options.now ?? Date.now;
     this.leaseMs = options.leaseMs ?? 60_000;
     this.maxConcurrent = options.maxConcurrent ?? 2;
-    this.events.atomic(() => events.db.exec(`
+    this.events.atomic(() => {
+      events.db.exec(`
       CREATE TABLE IF NOT EXISTS transactions (
         transactionId TEXT PRIMARY KEY, requestId TEXT NOT NULL UNIQUE, envelope TEXT NOT NULL,
         repository TEXT NOT NULL, repository_id INTEGER NOT NULL, object_kind TEXT NOT NULL, object_number INTEGER NOT NULL,
@@ -101,7 +123,7 @@ export class DurableStore {
       CREATE UNIQUE INDEX IF NOT EXISTS approvals_pending ON approvals(transactionId) WHERE receipt IS NULL AND invalidated IS NULL;
       CREATE TABLE IF NOT EXISTS approval_audit (
         approvalId TEXT NOT NULL REFERENCES approvals(approvalId), evidence TEXT NOT NULL,
-        reply TEXT NOT NULL, outcome TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(approvalId, evidence)
+        reply TEXT NOT NULL, outcome TEXT NOT NULL, created_at INTEGER NOT NULL, transactionId TEXT, PRIMARY KEY(approvalId, evidence)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS active_ledger (
         transactionId TEXT PRIMARY KEY REFERENCES transactions(transactionId), phase TEXT NOT NULL,
@@ -119,7 +141,52 @@ export class DurableStore {
       CREATE TABLE IF NOT EXISTS discord_message_mappings (
         key TEXT PRIMARY KEY, channel_id TEXT NOT NULL, message_id TEXT NOT NULL, thread_id TEXT
       ) STRICT;
-    `));
+      `);
+      const columns = events.db.prepare("PRAGMA table_info(transaction_effects)").all();
+      if (!columns.some(({ name }) => name === "message_summary")) {
+        events.db.exec("ALTER TABLE transaction_effects ADD COLUMN message_summary TEXT");
+      }
+      const auditColumns = events.db.prepare("PRAGMA table_info(approval_audit)").all();
+      if (!auditColumns.some(({ name }) => name === "transactionId")) {
+        events.db.exec("ALTER TABLE approval_audit ADD COLUMN transactionId TEXT");
+      }
+      events.db.exec(`
+        -- SQLite appends ascending rowid to each index key. A reverse scan orders both keys descending.
+        CREATE INDEX IF NOT EXISTS transactions_updated ON transactions(updated_at);
+        CREATE INDEX IF NOT EXISTS transaction_effects_transaction_created ON transaction_effects(transactionId, created_at, key);
+        CREATE INDEX IF NOT EXISTS discord_message_mappings_thread ON discord_message_mappings(thread_id) WHERE thread_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS approvals_context ON approvals(transactionId, requestedAt);
+        CREATE INDEX IF NOT EXISTS approval_audit_context ON approval_audit(approvalId, created_at);
+        CREATE INDEX IF NOT EXISTS approval_audit_tx_time ON approval_audit(transactionId, created_at);
+        UPDATE approval_audit SET transactionId = (SELECT transactionId FROM approvals WHERE approvals.approvalId = approval_audit.approvalId)
+          WHERE transactionId IS NULL;
+        CREATE INDEX IF NOT EXISTS callback_receipts_context ON callback_receipts(transactionId, created_at);
+        CREATE INDEX IF NOT EXISTS event_deliveries_context ON event_deliveries(transactionId,
+          ${eventTimelineTime("created_at", "payload", "$.pointer.receivedAt", missingContextTime)});
+        CREATE INDEX IF NOT EXISTS transaction_effects_context ON transaction_effects(transactionId, created_at);
+        CREATE INDEX IF NOT EXISTS event_callback_receipts_context ON event_callback_receipts(transactionId);
+        CREATE INDEX IF NOT EXISTS transaction_recovery_audit_context ON transaction_recovery_audit(transactionId, created_at);
+        CREATE INDEX IF NOT EXISTS event_subscriptions_context ON event_subscriptions(transactionId);
+      `);
+      for (const { table, pointer, path } of Object.values(eventTimelineSources)) {
+        events.db.exec(`CREATE INDEX IF NOT EXISTS ${table}_timeline ON ${table}(${eventTimelineTime("created_at", pointer, path)})`);
+      }
+      // The original Discord writer omitted the transaction ID. Shared day threads and notifications have no owner.
+      events.db.exec(`CREATE INDEX IF NOT EXISTS transaction_effects_unlinked ON transaction_effects(kind, key) WHERE transactionId IS NULL`);
+      events.db.exec(`UPDATE transaction_effects AS e SET transactionId = coalesce(
+        CASE WHEN kind = 'discord-send' AND key GLOB 'approval-message:*' THEN
+          (SELECT transactionId FROM approvals WHERE approvalId = ${approvalMessageIdSql("e.key")})
+        WHEN kind = 'discord-edit' AND key GLOB 'approval-view:*:[1-9]*' THEN
+          (SELECT transactionId FROM approvals WHERE approvalId = ${approvalViewIdSql("e.key")})
+        WHEN kind = 'discord-approval-view' AND target GLOB 'approval-message:*' THEN
+          (SELECT transactionId FROM approvals WHERE approvalId = ${approvalMessageIdSql("e.target")})
+        WHEN kind = 'discord-send' AND key GLOB 'blocker:*:[1-9]*' THEN
+          (SELECT transactionId FROM transactions WHERE transactionId = substr(e.key, 9, instr(substr(e.key, 9), ':') - 1)) END,
+        e.transactionId)
+        WHERE e.transactionId IS NULL AND ((kind = 'discord-send' AND (key GLOB 'approval-message:*' OR key GLOB 'blocker:*:[1-9]*'))
+          OR (kind = 'discord-edit' AND key GLOB 'approval-view:*:[1-9]*')
+          OR (kind = 'discord-approval-view' AND target GLOB 'approval-message:*'));`);
+    });
   }
 
   queueNativeAction(deliveryId: string, pointer: object) {
@@ -226,7 +293,8 @@ export class DurableStore {
       this.run("DELETE FROM transaction_leases WHERE transactionId = ?", tx.transactionId);
       this.run(`UPDATE event_subscriptions SET state = 'inactive', deactivationSequence = ?, deactivationPosition = ?,
         replayPending = 0 WHERE transactionId = ? AND state = 'active'`, this.events.cursor().persisted, this.events.inboxPosition(), tx.transactionId);
-      this.run("UPDATE event_deliveries SET stale = 1 WHERE transactionId = ? AND receipt IS NULL", tx.transactionId);
+      this.run(`UPDATE event_deliveries SET stale = 1, updated_at = ?
+        WHERE transactionId = ? AND receipt IS NULL AND stale = 0`, new Date(this.now()).toISOString(), tx.transactionId);
     }
     this.updateLedger(tx.transactionId);
     return { version: tx.version + 1, phase, status };
@@ -472,16 +540,18 @@ export class DurableStore {
       this.run(`UPDATE event_subscriptions SET state = 'inactive', deactivationSequence = ?, deactivationPosition = ?, replayPending = 0
         WHERE transactionId = ? AND generation = ? AND role <> ? AND state = 'active'`,
         this.events.cursor().persisted, this.events.inboxPosition(), id, tx.generation, tx.role);
-      this.run(`UPDATE event_deliveries SET stale = 1 WHERE transactionId = ? AND receipt IS NULL AND json_extract(payload, '$.role') <> ?`, id, tx.role);
+      const timestamp = new Date(this.now()).toISOString();
+      this.run(`UPDATE event_deliveries SET stale = 1, updated_at = ? WHERE transactionId = ? AND receipt IS NULL AND stale = 0
+        AND json_extract(payload, '$.role') <> ?`, timestamp, id, tx.role);
       this.run(`DELETE FROM transaction_review_claims WHERE transactionId = ? AND generation = ? AND EXISTS
         (SELECT 1 FROM event_reviews WHERE event_reviews.reviewKey = transaction_review_claims.reviewKey AND status = 'claimed')`, id, tx.generation);
       this.run("UPDATE transaction_leases SET generation = ? WHERE transactionId = ? AND generation = ?", generation, id, tx.generation);
       this.run(`UPDATE event_subscriptions SET sessionId = ?, generation = ? WHERE transactionId = ?
         AND role = ? AND sessionId = ? AND generation = ?`, session, generation, id, tx.role, tx.sessionId, tx.generation);
-      this.run(`UPDATE event_deliveries SET payload = json_set(payload, '$.sessionId', ?, '$.generation', ?)
+      this.run(`UPDATE event_deliveries SET payload = json_set(payload, '$.sessionId', ?, '$.generation', ?), updated_at = ?
         WHERE transactionId = ? AND receipt IS NULL AND json_extract(payload, '$.role') = ?
         AND json_extract(payload, '$.sessionId') = ? AND json_extract(payload, '$.generation') = ?`,
-      session, generation, id, tx.role, tx.sessionId, tx.generation);
+      session, generation, timestamp, id, tx.role, tx.sessionId, tx.generation);
       this.run("UPDATE approvals SET generation = ? WHERE transactionId = ? AND generation = ?", generation, id, tx.generation);
       this.updateLedger(id);
       return this.transaction(id)!;
@@ -499,8 +569,19 @@ export class DurableStore {
     return this.get("SELECT * FROM transaction_effects WHERE key = ?", key) as Effect | undefined;
   }
 
-  beginEffect(key: string, id: string | null, kind: string, target: string): boolean {
-    return !!this.run("INSERT INTO transaction_effects VALUES (?, ?, ?, ?, NULL, ?) ON CONFLICT DO NOTHING", key, id, kind, target, this.now());
+  beginEffect(key: string, id: string | null, kind: string, target: string, summary: string | null = null): boolean {
+    return !!this.run(`INSERT INTO transaction_effects (key, transactionId, kind, target, created_at, message_summary)
+      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, key, id, kind, target, this.now(), summary);
+  }
+
+  recordDiscordEffect(key: string, receipt: string, mapping: DiscordMapping, transactionId: string | null, summary?: string | null) {
+    this.events.atomic(() => {
+      const { channel_id, message_id, thread_id } = mapping;
+      this.mapMessage(key, channel_id, message_id, thread_id);
+      this.run(`UPDATE transaction_effects SET receipt = ?, transactionId = coalesce(transactionId, ?),
+        message_summary = CASE WHEN ? THEN ? ELSE message_summary END WHERE key = ? AND receipt IS NULL`,
+      receipt, transactionId, Number(summary !== undefined), summary ?? null, key);
+    });
   }
 
   finishEffect(key: string, receipt: string): void {
@@ -512,12 +593,17 @@ export class DurableStore {
   }
 
   unresolvedEffects(id: string): Effect[] {
-    return this.events.db.prepare("SELECT * FROM transaction_effects WHERE transactionId = ? AND receipt IS NULL").all(id) as Effect[];
+    // Discord presentation reconciles its own intents independently of worker recovery and completion.
+    return this.events.db.prepare(`SELECT * FROM transaction_effects WHERE transactionId = ? AND receipt IS NULL
+      AND kind NOT IN ('discord-send', 'discord-edit', 'discord-thread', 'discord-approval-view')`).all(id) as Effect[];
   }
 
   mapping(key: string) {
-    return this.get("SELECT * FROM discord_message_mappings WHERE key = ?", key) as
-      { channel_id: string; message_id: string; thread_id: string | null } | undefined;
+    return this.get("SELECT * FROM discord_message_mappings WHERE key = ?", key) as DiscordMapping | undefined;
+  }
+
+  isDiscordThread(id: string) {
+    return !!this.get(`SELECT 1 FROM discord_message_mappings WHERE thread_id = ? AND key LIKE 'daily-thread:%'`, id);
   }
 
   mapMessage(key: string, channel: string, message: string, thread: string | null = null) {
@@ -570,8 +656,9 @@ export class DurableStore {
         AND receipt IS NULL AND invalidated IS NULL`, JSON.stringify(reply), approval.approvalId, approval.version);
     }
     const conflict = receipt.decision !== reply.decision;
-    this.run("INSERT INTO approval_audit VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING", approval.approvalId,
-      reply.evidence, JSON.stringify(reply), conflict ? "conflict" : current.receipt ? "duplicate" : "accepted", this.now());
+    this.run(`INSERT INTO approval_audit (approvalId, evidence, reply, outcome, created_at, transactionId)
+      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, current.approvalId, reply.evidence, JSON.stringify(reply),
+    conflict ? "conflict" : current.receipt ? "duplicate" : "accepted", this.now(), current.transactionId);
     return { receipt, conflict };
   }
 

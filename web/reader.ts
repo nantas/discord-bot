@@ -1,10 +1,10 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
 import type { BigIntStats, Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SQLOutputValue } from "node:sqlite";
-import { DurableStore } from "../durable_store.ts";
+import { approvalViewIdSql, eventTimelineSources, eventTimelineTime, missingContextTime, missingTimelineTime } from "../durable_store.ts";
 import { stableKey } from "../event_router.ts";
 import { redact } from "./redact.ts";
 
@@ -15,7 +15,15 @@ type DetailRow = Record<string, unknown>;
 type RowSource = {
   table: string; columns: string; payloads: Record<string, string>; join?: string; filter: string; params: SQLOutputValue[];
 };
-type RefFamily = "buckets" | "transactions" | "worker-sessions";
+export const inboxFilters = ["all", "subscribed", "unsubscribed", "delivered", "attention"] as const;
+export const transactionFilters = ["all", "active", "running", "queued", "waiting", "completed"] as const;
+export const timelineTypes = ["inbox", "delivery", "transaction", "message", "bucket"] as const;
+export const rawKinds = ["inbox", "delivery", "route", "transaction", "effect", "bucket-doc", "bucket-entry", "worker-entry", "callback"] as const;
+type InboxFilter = typeof inboxFilters[number];
+type TransactionFilter = typeof transactionFilters[number];
+type TimelineType = typeof timelineTypes[number];
+export type RawKind = typeof rawKinds[number];
+type RefFamily = "buckets" | "transactions" | "worker-sessions" | "raw";
 type Worker = { transactionId: string; workspace: string; piSession: string };
 type Source = "events" | "pi" | "transcripts" | "bucket";
 type TranscriptRevision = { stat: Stats; scanned: number; version: number };
@@ -26,6 +34,7 @@ export type ReaderOptions = {
   eventsPath?: string;
   now?: () => number;
   viewerSecret?: string;
+  discordGuildId?: string;
   redactionSecrets?: () => readonly string[];
 };
 
@@ -36,9 +45,172 @@ const maxPageBytes = 1024 * 1024;
 const maxDetailRecordBytes = 256 * 1024;
 const maxDetailPageBytes = 512 * 1024;
 const maxPageRows = 4096;
+const maxSummarySessionCache = 256;
 export const maxPageSize = 100;
-const visibleTransactions = `status <> 'completed' OR transactionId IN (
-  SELECT transactionId FROM transactions WHERE status = 'completed' ORDER BY updated_at DESC, transactionId LIMIT 100)`;
+const bucketColumns = "hour, conversation_id AS conversationId, ledger_version AS ledgerVersion, created_at AS createdAt";
+const launchSucceeded = `kind = 'runner-launch' AND CASE WHEN json_valid(receipt)
+  THEN json_extract(receipt, '$.started') IS NOT 0 ELSE receipt IS NOT NULL END`;
+const emptyInboxCounts = { total: 0, subscribed: 0, unsubscribed: 0, pending: 0, delivered: 0, attention: 0 };
+const emptyTransactionCounts = { total: 0, running: 0, queued: 0, waitingApproval: 0, waitingHuman: 0, completed: 0 };
+const bucketKeys = (hour: string) => [`utc-hour:${hour}`, JSON.stringify(`utc-hour:${hour}`)];
+const ledgerKind = "discord.bucket-ledger";
+const snowflake = (id: unknown): id is string => typeof id === "string" && /^\d{15,22}$/.test(id);
+
+function githubObjectUrl(repository: unknown, objectKind: unknown, objectNumber: unknown) {
+  if (typeof repository !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) ||
+    repository.split("/").some((part) => part === "." || part === "..") ||
+    typeof objectNumber !== "number" || !Number.isSafeInteger(objectNumber) || objectNumber < 1) return null;
+  const path = objectKind === "issue" ? "issues" : objectKind === "pull_request" ? "pull" : null;
+  return path && `https://github.com/${repository}/${path}/${objectNumber}`;
+}
+
+function discordMessageUrl(guildId: unknown, channelId: unknown, messageId: unknown, threadId: unknown) {
+  const channel = threadId ?? channelId;
+  if (!snowflake(guildId) || !snowflake(channel) || (messageId != null && !snowflake(messageId))) return null;
+  const path = `https://discord.com/channels/${guildId}/${channel}`;
+  return messageId == null ? path : `${path}/${messageId}`;
+}
+const numberKey = (value: string) => /^(?:0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : undefined;
+const isoTime = (value: number) => new Date(value).toISOString();
+export function validBucketHour(hour: string) {
+  return /^\d{4}-\d\d-\d\dT\d\d:00:00Z$/.test(hour) && Number.isFinite(Date.parse(hour)) &&
+    isoTime(Date.parse(hour)).replace(".000Z", "Z") === hour;
+}
+
+function validRawId(kind: RawKind, value: string, fromRef: boolean) {
+  if (kind === "worker-entry") return fromRef;
+  if (kind === "inbox" || kind === "callback") return numberKey(value) !== undefined;
+  if (kind === "bucket-entry") return fromRef && numberKey(value) !== undefined;
+  if (kind === "bucket-doc") {
+    if (value.startsWith("hour-")) return validBucketHour(value.slice(5));
+    if (value.startsWith("doc-")) return fromRef && numberKey(value.slice(4)) !== undefined;
+    if (value.startsWith("revision-")) return fromRef && numberKey(value.slice(9)) !== undefined;
+    return false;
+  }
+  return value.length > 0 && value.length <= 256 && (fromRef ? !/[\u0000-\u001f\u007f]/.test(value) : /^[\w.:-]+$/.test(value));
+}
+const jsonPath = (column: string, path: string) => `CASE WHEN json_valid(${column}) THEN json_extract(${column}, '${path}') END`;
+const jsonOrText = (column: string) => `CASE WHEN json_valid(${column}) THEN json(${column}) ELSE ${column} END`;
+// Durable writes JSON. Older document bodies may wrap the underlying object in a JSON string.
+const documentBody = (column: string) => `CASE WHEN json_valid(${column}) THEN CASE json_type(${column})
+  WHEN 'text' THEN json_extract(${column}, '$') ELSE ${column} END ELSE ${column} END`;
+
+function discordEffects(alias: string) {
+  // Keep absent IDs null and reject non-text values without returning large SQLite integers to JS.
+  const receiptId = (field: string) => {
+    const value = jsonPath(`${alias}.receipt`, `$.${field}`);
+    return `CASE typeof(${value}) WHEN 'null' THEN NULL WHEN 'text' THEN ${value} ELSE '' END`;
+  };
+  const channel = receiptId("channelId");
+  const message = receiptId("messageId");
+  const thread = receiptId("threadId");
+  const join = `LEFT JOIN discord_message_mappings m ON m.key = ${alias}.key
+    LEFT JOIN discord_message_mappings original ON m.key IS NULL AND original.key = CASE
+      WHEN ${alias}.kind = 'discord-approval-view' THEN ${alias}.target
+      WHEN ${alias}.kind = 'discord-edit' AND ${alias}.key GLOB 'approval-view:*:[1-9]*'
+        THEN 'approval-message:' || ${approvalViewIdSql(`${alias}.key`)} END`;
+  return {
+    join,
+    match: `(${alias}.kind GLOB 'discord*' OR m.key IS NOT NULL
+      OR ${channel} IS NOT NULL OR ${message} IS NOT NULL OR ${thread} IS NOT NULL)`,
+    completed: `(${alias}.receipt IS NOT NULL OR m.key IS NOT NULL)`,
+    channel: `coalesce(m.channel_id, original.channel_id, ${channel})`,
+    message: `coalesce(m.message_id, original.message_id, ${message})`,
+    thread: `coalesce(m.thread_id, original.thread_id, ${thread})`,
+  };
+}
+const sqlTime = (expression: string) => `CAST(round(unixepoch(${expression}, 'subsec') * 1000) AS INTEGER)`;
+const boundedText = (expression: string, bytes = 16 * 1024) => `CASE WHEN length(CAST((${expression}) AS BLOB)) <= ${bytes} THEN (${expression}) END`;
+const routeDecision = (column: string) => boundedText(jsonPath(column, "$.decision"));
+const pointerTime = (column: string, path = "$") => jsonPath(column, `${path}.receivedAt`);
+const pointerRepo = (column: string, path = "$") => boundedText(jsonPath(column, `${path}.repository.fullName`));
+const pointerObject = (column: string, path = "$") => boundedText(jsonPath(column, `${path}.object`));
+
+function visibleTransactionRows(db: DatabaseSync, columns: string) {
+  const rows = (comparison: "=" | "<>") => db.prepare(`SELECT ${columns} FROM transactions WHERE status ${comparison} 'completed'
+    ORDER BY updated_at DESC, transactionId LIMIT 100`).all();
+  return [...rows("<>"), ...rows("=")].sort((left, right) => Number(right.updatedAt) - Number(left.updatedAt) ||
+    Buffer.compare(Buffer.from(String(left.transactionId)), Buffer.from(String(right.transactionId))));
+}
+
+function orderedRows(db: DatabaseSync, columns: string, source: string, filter: string, time: string, rowid: string,
+  limit: number, before?: { time: number; rowid?: number; includeTies: boolean }) {
+  const read = (condition: string, order: string, count: number, ...args: number[]) =>
+    db.prepare(`SELECT ${columns} FROM ${source} WHERE (${filter}) ${condition} ORDER BY ${order} LIMIT ?`).all(...args, count);
+  const order = `${time} DESC, ${rowid} DESC`;
+  if (!before) return read("", order, limit);
+  // Seek within the cursor timestamp first so tied rows resume at the cursor rowid even through an
+  // expression index, where rowid is not part of the index key.
+  const tied = (): Row[] => {
+    if (!before.includeTies) return [];
+    return before.rowid === undefined ? read(`AND ${time} = ?`, `${rowid} DESC`, limit, before.time) :
+      read(`AND ${time} = ? AND ${rowid} < ?`, `${rowid} DESC`, limit, before.time, before.rowid);
+  };
+  const ties = tied();
+  if (ties.length === limit) return ties;
+  return [...ties, ...read(`AND ${time} < ?`, order, limit - ties.length, before.time)];
+}
+
+function cursorState(db: DatabaseSync | undefined) {
+  const row = db && hasTable(db, "event_cursor") ? db.prepare("SELECT persisted, acknowledged FROM event_cursor WHERE singleton = 1").get() : undefined;
+  return { persisted: Number(row?.persisted ?? 0), acknowledged: Number(row?.acknowledged ?? 0) };
+}
+
+function inboxMatch(db: DatabaseSync, alias = "i") {
+  const eventKey = jsonPath(`${alias}.event`, "$.eventKey");
+  const outcomeColumn = telemetry(db, "event_inbox", "match_outcome", alias);
+  const hasDeliveries = hasTable(db, "event_deliveries");
+  const hasRoutes = hasTable(db, "event_routes");
+  const delivery = (filter: string) => hasDeliveries ?
+    `EXISTS (SELECT 1 FROM event_deliveries d WHERE d.eventKey = ${eventKey} AND ${filter})` : "0";
+  const route = (filter: string) => hasRoutes ?
+    `EXISTS (SELECT 1 FROM event_routes r WHERE r.eventKey = ${eventKey} AND ${filter})` : "0";
+  const status = `${alias}.status`;
+  const outcome = `coalesce(${outcomeColumn}, CASE WHEN ${status} IN ('duplicate', 'untrusted', 'stale') THEN ${status}
+    WHEN ${status} IN ('object_gone', 'object_not_found') THEN 'stale'
+    WHEN ${status} = 'processed' AND ${delivery("1")} THEN 'subscribed'
+    WHEN ${status} = 'processed' AND ${route("1")} THEN 'unsubscribed' END)`;
+  return { eventKey, outcome, delivered: delivery("d.receipt IS NOT NULL AND d.stale = 0"),
+    attention: `(${outcome} IN ('untrusted', 'stale') OR ${delivery("d.stale = 1")} OR ${route("r.status = 'stale'")})` };
+}
+
+function hasColumn(db: DatabaseSync, table: string, column: string) {
+  return !!db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = ?").get(table, column);
+}
+
+function telemetry(db: DatabaseSync, table: string, column: string, alias = "") {
+  return hasColumn(db, table, column) ? `${alias}${alias ? "." : ""}${column}` : "NULL";
+}
+
+function pageResult<RowType, Item>(rows: RowType[], limit: number, item: (row: RowType) => Item, key: (row: RowType) => number[]) {
+  const hasMore = rows.length > limit;
+  const visible = rows.slice(0, limit);
+  return { items: visible.map(item), hasMore, nextCursor: hasMore ? key(visible.at(-1)!) : null };
+}
+
+function object(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function preview(value: unknown, max = 240) {
+  return typeof value === "string" ? value.trim().replace(/\s+/g, " ").slice(0, max) || null : null;
+}
+
+function transcriptSummary(value: unknown, fallbackKind = "entry") {
+  const record = object(value);
+  const model = Array.isArray(record.model) ? object(record.model[0]) : {};
+  const message = object(record.message);
+  const body = Object.keys(message).length ? message : Object.keys(model).length ? model : record;
+  const kind = typeof record.type === "string" ? record.type : typeof record.kind === "string" ? record.kind : fallbackKind;
+  const role = typeof body.role === "string" ? body.role : null;
+  const timestamp = body.timestamp ?? record.timestamp;
+  const parts = Array.isArray(body.content) ? body.content.map(object) : [];
+  const toolNames = [...new Set([body.toolName, record.toolName, ...parts.filter((part) => part.type === "toolCall" || part.type === "tool_use")
+    .map((part) => part.name)].map((name) => preview(name, 120)).filter((name): name is string => name !== null))].slice(0, 16);
+  return { kind, role, timestamp: typeof timestamp === "string" || typeof timestamp === "number" ? timestamp : null,
+    preview: preview(body.text ?? body.content ?? body.stdout ?? body.toolResult) ??
+      parts.map((part) => preview(part.text)).find(Boolean) ?? preview(record.text ?? record.input ?? record.message), toolNames };
+}
 
 function readOnly(path: string): DatabaseSync | undefined {
   if (path === ":memory:" || !lstatSync(path, { throwIfNoEntry: false })) return;
@@ -113,10 +285,51 @@ function scanRows(db: DatabaseSync, sources: RowSource[], { cursor, limit }: Pag
   return { items, nextCursor: null };
 }
 
-function jsonLines(fd: number, stat: Stats, { cursor, limit }: Page): PageResult<unknown> {
+type ContextSource = { table: string; kind: string; stamp?: string; content: string; filter: string; key: SQLOutputValue; join: string; rawId: string };
+
+function contextPage(db: DatabaseSync, sources: ContextSource[], { cursor, limit }: Page) {
+  const candidates = sources.flatMap(({ table, stamp, filter, key, join }, rank) => {
+    const read = (condition: string, order: string, count: number, ...args: number[]) => db.prepare(`
+      SELECT ${stamp ?? missingContextTime} AS stamp, s.rowid AS position FROM ${table} s ${join}
+      WHERE (${filter}) ${condition} ORDER BY ${order} LIMIT ?`).all(key, ...args, count)
+      .map((row) => ({ stamp: Number(row.stamp), rank, position: Number(row.position) }));
+    const count = limit + 1;
+    const order = stamp ? `${stamp}, s.rowid` : "s.rowid";
+    if (!cursor) return read("", order, count);
+    const [afterTime, afterRank, afterRow] = cursor;
+    const afterTie = rank === afterRank ? "AND s.rowid > ?" : "";
+    const tieArgs = rank === afterRank ? [afterRow] : [];
+    if (!stamp) {
+      if (afterTime < missingContextTime) return read("", order, count);
+      return rank < afterRank ? [] : read(afterTie, order, count, ...tieArgs);
+    }
+    // Seek the tied rowids separately from later timestamps to keep both queries indexable.
+    const tied = rank < afterRank ? [] : read(`AND ${stamp} = ? ${afterTie}`, "s.rowid", count, afterTime, ...tieArgs);
+    if (tied.length === count) return tied;
+    return [...tied, ...read(`AND ${stamp} > ?`, order, count - tied.length, afterTime)];
+  });
+  candidates.sort((a, b) => a.stamp - b.stamp || a.rank - b.rank || a.position - b.position);
+  const items = [];
+  let remainingBytes = maxDetailPageBytes;
+  for (const { stamp, rank, position } of candidates.slice(0, limit)) {
+    const { table, kind, content, join, rawId } = sources[rank];
+    const source = `FROM ${table} s ${join} WHERE s.rowid = ?`;
+    const bytes = Number(db.prepare(`SELECT coalesce(length(CAST((${content}) AS BLOB)), 0) AS bytes ${source}`).get(position)!.bytes);
+    if (items.length && bytes > remainingBytes) break;
+    const { rawId: rawKey, content: payload } = db.prepare(`SELECT ${rawId} AS rawId,
+      CASE WHEN ? THEN (${content}) END AS content ${source}`).get(Number(bytes <= maxDetailRecordBytes), position)!;
+    items.push({ kind, position, timestamp: stamp === missingContextTime ? null : stamp, rawId: rawKey,
+      content: bytes <= maxDetailRecordBytes ? decode(payload) : { truncated: true, bytes } });
+    remainingBytes = Math.max(0, remainingBytes - bytes);
+  }
+  const last = candidates[items.length - 1];
+  return { items, nextCursor: items.length < candidates.length ? [last.stamp, last.rank, last.position] : null };
+}
+
+function jsonLines(fd: number, stat: Stats, { cursor, limit }: Page): PageResult<{ content: unknown; offset?: number }> {
   const [dev, ino, offset, skip] = cursor ?? [stat.dev, stat.ino, 0, 0];
   if (dev !== stat.dev || ino !== stat.ino || offset > stat.size) throw new InvalidPageCursor();
-  const items: unknown[] = [];
+  const items: { content: unknown; offset?: number }[] = [];
   const stop = Math.min(stat.size, offset + maxPageBytes);
   const buffer = Buffer.alloc(stop - offset);
   const count = buffer.length ? readSync(fd, buffer, 0, buffer.length, offset) : 0;
@@ -127,9 +340,9 @@ function jsonLines(fd: number, stat: Stats, { cursor, limit }: Page): PageResult
     const newline = data.indexOf(10, start);
     if (newline < 0) break;
     if (!oversized && newline - start <= maxLineSize) {
-      try { items.push(JSON.parse(data.toString("utf8", start, newline))); } catch { /* malformed line */ }
+      try { items.push({ content: JSON.parse(data.toString("utf8", start, newline)), offset: offset + start }); } catch { /* malformed line */ }
     } else {
-      items.push({ type: "oversized_record", message: "Transcript record exceeds the display limit." });
+      items.push({ content: { type: "oversized_record", message: "Transcript record exceeds the display limit." } });
     }
     start = newline + 1;
     oversized = false;
@@ -149,7 +362,7 @@ function jsonLines(fd: number, stat: Stats, { cursor, limit }: Page): PageResult
 export class InvalidPageCursor extends Error {}
 
 export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir, "events.sqlite3"), now = Date.now,
-  viewerSecret, redactionSecrets }: ReaderOptions) {
+  viewerSecret, discordGuildId, redactionSecrets }: ReaderOptions) {
   let events: DatabaseSync | undefined;
   let pi: DatabaseSync | undefined;
   let closed = false;
@@ -183,21 +396,56 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     const display = redact(fields, redactionSecrets?.() ?? viewerSecret) as T;
     return { ...display, ref: navigationRef(family, id, owner) };
   }
+  function rawLink(kind: RawKind, id: string | number) {
+    const key = String(id);
+    const pathId = kind === "inbox" ? key : navigationRef("raw", key, kind);
+    return `/v1/view/raw/${kind}/${encodeURIComponent(pathId)}`;
+  }
+  function humanText(value: unknown, max?: number) {
+    return preview(redact(value, redactionSecrets?.() ?? viewerSecret), max);
+  }
+  function actionTarget(value: string | null) {
+    return value && redact(value, redactionSecrets?.() ?? viewerSecret) === value ? value : null;
+  }
+  const githubUrl = (repository: unknown, kind: unknown, number: unknown) => actionTarget(githubObjectUrl(repository, kind, number));
+  const discordUrl = ({ channelId, messageId, threadId }: Record<string, unknown>) =>
+    actionTarget(discordMessageUrl(discordGuildId, channelId, messageId, threadId));
   let transcriptSizes = new Map<string, TranscriptRevision>();
+  const summarySessions = new Map<string, { sessionId: string; name: string }>();
   const eventDb = () => closed ? undefined : events ??= readOnly(eventsPath);
   const piDb = () => closed ? undefined : pi ??= readOnly(statePath);
   const currentHour = () => new Date(now()).toISOString().slice(0, 13) + ":00:00Z";
 
-  function* transcriptFiles(worker: Worker) {
+  function* summarySessionNames(directory: string, sessionId: string, cachedName?: string) {
+    if (!sessionId || basename(sessionId) !== sessionId || sessionId.includes("\0")) return;
+    const directName = `${sessionId}.jsonl`;
+    yield directName;
+    if (cachedName && cachedName !== directName) yield cachedName;
+    // Pi also uses timestamp-prefixed filenames. Keep only matching names and
+    // close the directory before validating any candidate files.
+    const suffix = `_${directName}`;
+    const candidates: string[] = [];
+    try {
+      const entries = opendirSync(directory);
+      try {
+        for (let entry = entries.readSync(); entry; entry = entries.readSync()) {
+          if (entry.name !== cachedName && entry.name.endsWith(suffix)) candidates.push(entry.name);
+        }
+      } finally { entries.closeSync(); }
+    } catch (error) { if (missingPath(error)) return; throw error; }
+    yield* candidates.sort();
+  }
+
+  function* transcriptFiles(worker: Worker, sessionId?: string) {
     const directory = join(transcriptRoot, stableKey("worker-session", worker.transactionId));
     const pathStat = (path: string) => lstatSync(path, { bigint: true, throwIfNoEntry: false });
     let parent: BigIntStats;
     let root: BigIntStats;
     let folder: BigIntStats;
-    let names: string[];
     let rootPath: string;
     let directoryPath: string;
     let workspace: string;
+    let names: Iterable<string>;
     try {
       const parentPath = realpathSync(dirname(transcriptRoot));
       const initialParent = pathStat(parentPath);
@@ -212,13 +460,16 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
       directoryPath = join(rootPath, basename(directory));
       if (realpathSync(transcriptRoot) !== rootPath || realpathSync(directory) !== directoryPath) return;
       workspace = realpathSync(worker.workspace);
-      names = readdirSync(directory).filter((name) => name.endsWith(".jsonl") && !/\.launch\.json(?:l)?$/i.test(name)).sort();
+      const cached = sessionId === undefined ? undefined : summarySessions.get(worker.transactionId);
+      names = sessionId === undefined ? readdirSync(directory).filter((name) => name.endsWith(".jsonl")).sort() :
+        summarySessionNames(directoryPath, sessionId, cached && cached.sessionId === sessionId ? cached.name : undefined);
     } catch (error) { if (missingPath(error)) return; throw error; }
     // Directory timestamps also detect a replacement that was renamed back between identity checks.
     const stableDirectories = () => unchangedDirectory(parent, pathStat(dirname(rootPath))) &&
       unchangedDirectory(root, pathStat(transcriptRoot)) && unchangedDirectory(folder, pathStat(directory)) &&
       realpathSync(transcriptRoot) === rootPath && realpathSync(directory) === directoryPath;
     for (const name of names) {
+      if (/\.launch\.jsonl$/i.test(name)) continue;
       let fd: number | undefined;
       try {
         if (!stableDirectories()) return;
@@ -237,10 +488,17 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
         if (newline < 0) continue;
         const header = JSON.parse(buffer.subarray(0, newline).toString("utf8"));
         if (header?.type !== "session" || typeof header.id !== "string" || !header.id || header.id !== basename(header.id) ||
+          (sessionId !== undefined && header.id !== sessionId) ||
           (name !== `${header.id}.jsonl` && !name.endsWith(`_${header.id}.jsonl`)) || typeof header.cwd !== "string" ||
           !isAbsolute(header.cwd) || typeof header.timestamp !== "string" || !Number.isFinite(Date.parse(header.timestamp))) continue;
         if (realpathSync(header.cwd) !== workspace) continue;
+        if (sessionId !== undefined) {
+          summarySessions.delete(worker.transactionId);
+          summarySessions.set(worker.transactionId, { sessionId, name });
+          if (summarySessions.size > maxSummarySessionCache) summarySessions.delete(summarySessions.keys().next().value!);
+        }
         yield { fd, name, stat, header: header as { type: "session"; id: string; cwd: string; timestamp: string } };
+        if (sessionId !== undefined) return;
       } catch (error) {
         if (!(error instanceof SyntaxError) && !missingPath(error)) throw error;
       } finally { if (fd !== undefined) closeSync(fd); }
@@ -264,7 +522,8 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     const observed = new Map<string, TranscriptRevision>();
     if (db && hasTable(db, "transactions")) {
       const workers = db.prepare(`SELECT transactionId, workspace, piSession FROM transactions
-        WHERE ${visibleTransactions} ORDER BY transactionId`).all() as Worker[];
+        WHERE status <> 'completed' OR transactionId IN (SELECT transactionId FROM transactions WHERE status = 'completed'
+          ORDER BY updated_at DESC, transactionId LIMIT 100) ORDER BY transactionId`).all() as Worker[];
       let buffer: Buffer | undefined;
       for (const worker of workers) {
         for (const { fd, name, stat } of transcriptFiles(worker)) {
@@ -293,33 +552,297 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     const db = eventDb();
     const hour = currentHour();
     const empty = { currentHour: hour, bucket: null, buckets: [], ledger: { version: 0, entries: [] }, subscriptions: [],
-      historicalSubscriptions: [], transactions: [], recentRoutes: [], recentDeliveries: [] };
+      historicalSubscriptions: [], transactions: [], recentRoutes: [], recentDeliveries: [], cursor: cursorState(undefined),
+      inboxCounts: emptyInboxCounts, transactionCounts: emptyTransactionCounts };
     if (!db) return cleanFields(empty);
     return readTransaction(db, () => {
       const durable = hasTable(db, "transactions");
-      const bucketColumns = "hour, conversation_id AS conversationId, ledger_version AS ledgerVersion, created_at AS createdAt";
       const buckets = durable ? db.prepare(`SELECT ${bucketColumns} FROM hourly_buckets ORDER BY hour DESC LIMIT 100`).all() : [];
       const bucket = durable ? db.prepare(`SELECT ${bucketColumns} FROM hourly_buckets WHERE hour = ?`).get(hour) ?? null : null;
-      const ledger = durable ? DurableStore.readLedger(db) : empty.ledger;
+      const ledger = durable ? { version: db.prepare("SELECT version FROM ledger_revision").get()?.version ?? 0,
+        entries: db.prepare(`SELECT l.transactionId, l.phase, l.status, l.waiting_reason, l.summary,
+          ${boundedText("l.session_binding")} AS session_binding, l.version, l.updated_at,
+          t.repository, t.object_kind AS objectKind, t.object_number AS objectNumber, t.terminalName
+          FROM active_ledger l LEFT JOIN transactions t ON t.transactionId = l.transactionId ORDER BY l.rowid LIMIT 100`).all() } : empty.ledger;
+      const inbox = hasTable(db, "event_inbox") ? inboxMatch(db) : undefined;
+      const inboxCounts = inbox ? db.prepare(`SELECT count(*) AS total,
+        count(*) FILTER (WHERE ${inbox.outcome} = 'subscribed') AS subscribed,
+        count(*) FILTER (WHERE ${inbox.outcome} = 'unsubscribed') AS unsubscribed,
+        count(*) FILTER (WHERE i.status = 'pending') AS pending,
+        count(*) FILTER (WHERE ${inbox.delivered}) AS delivered,
+        count(*) FILTER (WHERE ${inbox.attention}) AS attention FROM event_inbox i`).get() : emptyInboxCounts;
+      const transactionCounts = durable ? db.prepare(`SELECT count(*) AS total,
+        count(*) FILTER (WHERE status = 'running') AS running, count(*) FILTER (WHERE status = 'queued') AS queued,
+        count(*) FILTER (WHERE status = 'waiting-approval') AS waitingApproval,
+        count(*) FILTER (WHERE status = 'waiting-human') AS waitingHuman,
+        count(*) FILTER (WHERE status = 'completed') AS completed FROM transactions`).get() : emptyTransactionCounts;
       const subscriptionRows = (state: "active" | "historical") => hasTable(db, "event_subscriptions") ? db.prepare(`SELECT * FROM event_subscriptions
-        WHERE state ${state === "active" ? "=" : "<>"} 'active' ORDER BY rowid DESC ${state === "active" ? "" : "LIMIT 100"}`)
+        WHERE state ${state === "active" ? "=" : "<>"} 'active' ORDER BY rowid DESC LIMIT 100`)
         .all().map((row) => unpack(row, "eventActions")) : [];
-      const transactions = durable ? db.prepare(`SELECT transactionId, repository, object_kind AS objectKind, object_number AS objectNumber,
-        head_sha AS headSha, phase, status, version, role, generation, waitingReason, summary, updated_at AS updatedAt,
+      const transactions = durable ? visibleTransactionRows(db, `transactionId, repository, object_kind AS objectKind, object_number AS objectNumber,
+        head_sha AS headSha, phase, status, version, role, generation, ${boundedText("waitingReason")} AS waitingReason,
+        ${boundedText("summary")} AS summary, updated_at AS updatedAt,
         (SELECT count(*) FROM approvals WHERE approvals.transactionId = transactions.transactionId) AS approvalCount,
-        (SELECT count(*) FROM transaction_recovery_audit WHERE transaction_recovery_audit.transactionId = transactions.transactionId) AS recoveryCount
-        FROM transactions WHERE ${visibleTransactions} ORDER BY updated_at DESC, transactionId`).all() : [];
-      const recentRoutes = hasTable(db, "event_routes") ? db.prepare(`SELECT routeKey, eventKey, requestId, action, status, payload
+        (SELECT count(*) FROM transaction_recovery_audit WHERE transaction_recovery_audit.transactionId = transactions.transactionId) AS recoveryCount`) : [];
+      const recentRoutes = hasTable(db, "event_routes") ? db.prepare(`SELECT routeKey, eventKey, requestId, action, status, ${boundedText("payload")} AS payload
         FROM event_routes ORDER BY rowid DESC LIMIT 50`).all().map((row) => unpack(row, "payload")) : [];
-      const recentDeliveries = hasTable(db, "event_deliveries") ? db.prepare(`SELECT deliveryRequestId, transactionId, eventKey, ordering, stale, payload, receipt
-        FROM event_deliveries ORDER BY rowid DESC LIMIT 50`).all().map((row) => unpack(row, "payload", "receipt")) : [];
-      return { ...cleanFields({ ...empty, currentHour: hour, subscriptions: subscriptionRows("active"),
+      const recentDeliveries = hasTable(db, "event_deliveries") ? db.prepare(`SELECT deliveryRequestId, transactionId, eventKey, ordering, stale,
+        ${boundedText("payload")} AS payload, ${boundedText("receipt")} AS receipt FROM event_deliveries ORDER BY rowid DESC LIMIT 50`).all().map((row) => unpack(row, "payload", "receipt")) : [];
+      return { ...cleanFields({ ...empty, cursor: cursorState(db), inboxCounts, transactionCounts, subscriptions: subscriptionRows("active"),
         historicalSubscriptions: subscriptionRows("historical"), recentRoutes, recentDeliveries }),
         bucket: bucket && withRef(bucket, "buckets", String(bucket.hour)),
         buckets: buckets.map((row) => withRef(row, "buckets", String(row.hour))),
-        ledger: { ...ledger, entries: ledger.entries.map((row) => withRef({ ...row, session_binding: decode(row.session_binding) },
-          "transactions", row.transactionId)) },
-        transactions: transactions.map((row) => withRef(row, "transactions", String(row.transactionId))) };
+        ledger: { ...ledger, entries: ledger.entries.map((row) => withRef({ ...row, session_binding: decode(row.session_binding),
+          githubUrl: githubUrl(row.repository, row.objectKind, row.objectNumber) }, "transactions", String(row.transactionId))) },
+        transactions: transactions.map((row) => withRef({ ...row, githubUrl: githubUrl(row.repository, row.objectKind, row.objectNumber) },
+          "transactions", String(row.transactionId))) };
+    });
+  }
+
+  function inbox(filter: InboxFilter, { cursor, limit }: Page) {
+    const db = eventDb();
+    if (!db || !hasTable(db, "event_inbox")) return { items: [], cursor: cursorState(db), nextCursor: null, hasMore: false };
+    return readTransaction(db, () => {
+      const match = inboxMatch(db);
+      const predicates = { all: "1", subscribed: `${match.outcome} = 'subscribed'`, unsubscribed: `${match.outcome} = 'unsubscribed'`,
+        delivered: match.delivered, attention: match.attention };
+      const rows = db.prepare(`SELECT i.position, i.sequence, i.deliveryId, i.status, ${match.outcome} AS matchOutcome,
+        ${match.eventKey} AS eventKey, ${sourceTime(db, "event_inbox", "i", "i.pointer")} AS timestampMs,
+        ${telemetry(db, "event_inbox", "updated_at", "i")} AS updatedAt,
+        ${pointerRepo("i.pointer")} AS repository, ${pointerObject("i.pointer")} AS objectRef,
+        ${boundedText(jsonPath("i.pointer", "$.event"))} AS event, ${boundedText(jsonPath("i.pointer", "$.action"))} AS action
+        FROM event_inbox i WHERE ${cursor ? "i.position < ? AND" : ""} ${predicates[filter]}
+        ORDER BY i.position DESC LIMIT ?`).all(...(cursor ?? []), limit + 1);
+      const deliveries = hasTable(db, "event_deliveries") ? db.prepare(`SELECT deliveryRequestId, transactionId, stale,
+        receipt IS NOT NULL AS acknowledged, ${telemetry(db, "event_deliveries", "acked_at")} AS ackedAt
+        FROM event_deliveries WHERE eventKey = ? ORDER BY ordering DESC, deliveryRequestId DESC LIMIT 31`) : undefined;
+      const routes = hasTable(db, "event_routes") ? db.prepare(`SELECT routeKey, requestId, action, status, ${routeDecision("payload")} AS decision
+        FROM event_routes WHERE eventKey = ? ORDER BY rowid DESC LIMIT 31`) : undefined;
+      return { ...pageResult(rows, limit, ({ timestampMs, ...row }) => {
+        const deliveryRows = row.eventKey ? deliveries?.all(row.eventKey) ?? [] : [];
+        const routeRows = row.eventKey ? routes?.all(row.eventKey) ?? [] : [];
+        const routeViews = routeRows.slice(0, 30).map((route) => ({ ...cleanFields(unpack(route, "decision")), rawUrl: rawLink("route", String(route.routeKey)) }));
+        const pointer = unpack(row, "objectRef");
+        const { kind, number } = object(pointer.objectRef);
+        return { ...cleanFields(pointer), githubUrl: githubUrl(row.repository, kind, number),
+          timestamp: timestampMs === null ? null : isoTime(Number(timestampMs)),
+          deliveries: deliveryRows.slice(0, 30).map((delivery) => ({ ...cleanFields(delivery), stale: !!delivery.stale,
+            acknowledged: !!delivery.acknowledged, transactionRef: navigationRef("transactions", String(delivery.transactionId)),
+            rawUrl: rawLink("delivery", String(delivery.deliveryRequestId)) })),
+          routes: routeViews, route: routeViews[0] ?? null, hasMoreDeliveries: deliveryRows.length > 30, hasMoreRoutes: routeRows.length > 30,
+          rawUrl: rawLink("inbox", Number(row.position)) };
+      }, (row) => [Number(row.position)]), cursor: cursorState(db) };
+    });
+  }
+
+  function transactions(status: TransactionFilter, { cursor, limit }: Page) {
+    const db = eventDb();
+    if (!db || !hasTable(db, "transactions")) return { items: [], nextCursor: null, hasMore: false };
+    const predicates = { all: "1", active: "t.status <> 'completed'", running: "t.status = 'running'", queued: "t.status = 'queued'",
+      waiting: "t.status IN ('waiting-approval', 'waiting-human')", completed: "t.status = 'completed'" };
+    const effects = discordEffects("e");
+    const rows = orderedRows(db, `t.rowid AS pageKey, t.transactionId, t.repository, t.object_kind AS objectKind,
+      t.object_number AS objectNumber, t.phase, t.status, t.terminal, t.terminalName,
+      ${boundedText("t.waitingReason")} AS waitingReason, ${boundedText("t.summary")} AS summary, t.updated_at AS updatedAt,
+      (coalesce(t.terminal, '') <> '' OR EXISTS (SELECT 1 FROM transaction_effects WHERE transactionId = t.transactionId AND ${launchSucceeded})) AS agentLaunched,
+      ((SELECT count(*) FROM transaction_effects e ${effects.join} WHERE e.transactionId = t.transactionId AND ${effects.match}) +
+        (SELECT count(*) FROM callback_receipts WHERE transactionId = t.transactionId)) AS messageCount`,
+      "transactions t", predicates[status], "t.updated_at", "t.rowid", limit + 1,
+      cursor && { time: cursor[0], rowid: cursor[1], includeTies: true });
+    return pageResult(rows, limit, ({ pageKey: _pageKey, ...row }) => ({ ...withRef({ ...row, agentLaunched: !!row.agentLaunched,
+      githubUrl: githubUrl(row.repository, row.objectKind, row.objectNumber), summary: humanText(row.summary),
+      waitingReason: humanText(row.waitingReason) }, "transactions", String(row.transactionId)),
+      rawUrl: rawLink("transaction", String(row.transactionId)) }), (row) => [Number(row.updatedAt), Number(row.pageKey)]);
+  }
+
+  function sourceTime(db: DatabaseSync, table: string, alias: string, pointer: string, path?: string) {
+    return `coalesce(${sqlTime(telemetry(db, table, "created_at", alias))}, ${sqlTime(pointerTime(pointer, path))})`;
+  }
+
+  function timeline(types: TimelineType[], { cursor, limit }: Page) {
+    const db = eventDb();
+    if (!db) return { items: [], nextCursor: null, hasMore: false };
+    return readTransaction(db, () => {
+      const rows: (Row & { category: TimelineType; rank: number; rawKind: RawKind; stamp: number; pageKey: number })[] = [];
+      function read(category: TimelineType, rank: number, rawKind: RawKind, table: string, time: string, fields: string,
+        condition = "1", join = "", ordered = false) {
+        if (!types.includes(category) || !hasTable(db!, table)) return;
+        const columns = `${time} AS stamp, s.rowid AS pageKey, ${fields}`;
+        const source = `${table} s ${join}`;
+        const found = ordered ? orderedRows(db!, columns, source, condition, time, "s.rowid", limit + 1,
+          cursor && { time: cursor[0], rowid: rank === cursor[1] ? cursor[2] : undefined, includeTies: rank <= cursor[1] }) :
+          db!.prepare(`SELECT ${columns} FROM ${source} WHERE ${condition} ${cursor ? `AND (${time}, ${rank}, s.rowid) < (?, ?, ?)` : ""}
+            ORDER BY stamp DESC, s.rowid DESC LIMIT ?`).all(...(cursor ?? []), limit + 1);
+        rows.push(...found.map((row) => ({ ...row, category, rank, rawKind, stamp: Number(row.stamp), pageKey: Number(row.pageKey) })));
+      }
+      function readEvents(category: "inbox" | "delivery", rank: number, fields: string) {
+        const { table, pointer, path } = eventTimelineSources[category];
+        const time = eventTimelineTime(telemetry(db!, table, "created_at", "s"), `s.${pointer}`, path);
+        read(category, rank, category, table, time, fields, "1", "", true);
+      }
+      if (types.includes("inbox") && hasTable(db, "event_inbox")) {
+        const match = inboxMatch(db, "s");
+        readEvents("inbox", 1, `s.position AS id, s.status,
+          ${boundedText(jsonPath("s.pointer", "$.event"))} AS title, ${match.outcome} AS summary, ${pointerRepo("s.pointer")} AS repository,
+          ${pointerObject("s.pointer")} AS objectRef, NULL AS transactionId, NULL AS bucketHour`);
+      }
+      if (types.includes("delivery") && hasTable(db, "event_deliveries")) {
+        readEvents("delivery", 2, `s.deliveryRequestId AS id,
+          CASE WHEN s.stale = 1 THEN 'stale' WHEN s.receipt IS NOT NULL THEN 'acknowledged' ELSE 'pending' END AS status,
+          'Subscription delivery' AS title, ${boundedText(jsonPath("s.payload", "$.action"))} AS summary,
+          ${pointerRepo("s.payload", "$.ref")} AS repository, ${pointerObject("s.payload", "$.ref")} AS objectRef,
+          s.transactionId, NULL AS bucketHour`);
+      }
+      read("transaction", 3, "transaction", "transactions", "s.updated_at", `s.transactionId AS id, s.status, s.phase AS title,
+        ${boundedText("s.summary")} AS summary, s.repository, json_object('kind', s.object_kind, 'number', s.object_number) AS objectRef,
+        s.transactionId, NULL AS bucketHour`, "1", "", true);
+      if (types.includes("message") && hasTable(db, "transactions") && hasTable(db, "transaction_effects")) {
+        const effects = discordEffects("s");
+        read("message", 4, "effect", "transaction_effects", "s.created_at", `s.key AS id,
+          CASE WHEN ${effects.completed} THEN 'completed' ELSE 'pending' END AS status,
+          s.kind AS title, ${boundedText(telemetry(db, "transaction_effects", "message_summary", "s"))} AS summary,
+          t.repository, CASE WHEN t.transactionId IS NOT NULL THEN json_object('kind', t.object_kind, 'number', t.object_number) END AS objectRef,
+          s.transactionId, NULL AS bucketHour`, effects.match,
+        `LEFT JOIN transactions t ON t.transactionId = s.transactionId ${effects.join}`);
+      }
+      if (types.includes("message") && hasTable(db, "transactions")) {
+        read("message", 5, "callback", "callback_receipts", "s.created_at", `s.rowid AS id, 'received' AS status, 'Worker callback' AS title,
+          ${boundedText(jsonPath("s.receipt", "$.phase"))} AS summary, t.repository,
+          json_object('kind', t.object_kind, 'number', t.object_number) AS objectRef, s.transactionId, NULL AS bucketHour`, "1",
+        "JOIN transactions t ON t.transactionId = s.transactionId");
+      }
+      const current = currentHour();
+      read("bucket", 6, "bucket-doc", "hourly_buckets", "s.created_at", `s.hour AS id, 'recorded' AS status,
+        'Hourly bucket' AS title, NULL AS summary, NULL AS repository, NULL AS objectRef, NULL AS transactionId, s.hour AS bucketHour`);
+      rows.sort((a, b) => b.stamp - a.stamp || b.rank - a.rank || b.pageKey - a.pageKey);
+      return pageResult(rows, limit, ({ stamp, pageKey, rank, rawKind, ...row }) => {
+        const id = String(row.id);
+        const status = row.category === "bucket" ? row.bucketHour === current ? "active" : "historical" : row.status;
+        const title = humanText(row.title) ?? (row.category === "inbox" ? "Webhook event" : row.category);
+        const fields = unpack({ ...row, id: `${row.category}:${rank}:${pageKey}`, title, status, summary: humanText(row.summary) }, "objectRef");
+        const { kind, number } = object(fields.objectRef);
+        return { ...cleanFields(fields), githubUrl: githubUrl(row.repository, kind, number),
+          timestamp: stamp === missingTimelineTime ? null : isoTime(stamp),
+          transactionRef: typeof row.transactionId === "string" ? navigationRef("transactions", row.transactionId) : null,
+          bucketRef: typeof row.bucketHour === "string" ? navigationRef("buckets", row.bucketHour) : null,
+          rawUrl: rawLink(rawKind, row.category === "bucket" ? `hour-${id}` : id) };
+      }, (row) => [row.stamp, row.rank, row.pageKey]);
+    });
+  }
+
+  function findLedger(storage: DatabaseSync | undefined, hour: string) {
+    if (!storage || !hasTable(storage, "documents")) return;
+    return storage.prepare(`SELECT id FROM documents WHERE scope_kind = 'session' AND key_value IN (?, ?) AND kind IN (?, ?)
+      AND retired_at IS NULL ORDER BY id DESC LIMIT 1`).get(...bucketKeys(hour), ledgerKind, JSON.stringify(ledgerKind));
+  }
+
+  function ledgerStats(storage: DatabaseSync, docId: SQLOutputValue) {
+    // BucketLedger checkpoints every change as a complete base in project_agent.ts.
+    return storage.prepare(`SELECT seq, ${jsonPath("body", "$.version")} AS version,
+      CASE WHEN json_valid(body) THEN json_array_length(body, '$.entries') ELSE 0 END AS entryCount
+      FROM (SELECT seq, ${documentBody("content")} AS body FROM document_revisions
+        WHERE document_id = ? AND kind = 'base' ORDER BY seq DESC LIMIT 1)`).get(docId);
+  }
+
+  function bucketItem(row: Row, persistedTransactionCount: number, current = currentHour()) {
+    const hour = String(row.hour);
+    const isCurrent = hour === current;
+    return { ...withRef({ ...row, isCurrent, lifecycleState: isCurrent ? "active" : "historical", persistedTransactionCount }, "buckets", hour),
+      rawUrl: rawLink("bucket-doc", `hour-${hour}`) };
+  }
+
+  function buckets({ cursor, limit }: Page) {
+    const db = eventDb();
+    if (!db || !hasTable(db, "hourly_buckets")) return { items: [], nextCursor: null, hasMore: false };
+    const rows = db.prepare(`SELECT ${bucketColumns} FROM hourly_buckets ${cursor ? "WHERE hour < ?" : ""} ORDER BY hour DESC LIMIT ?`)
+      .all(...(cursor ? [isoTime(cursor[0]).replace(".000Z", "Z")] : []), limit + 1);
+    const storage = piDb();
+    const current = currentHour();
+    const readPage = () => pageResult(rows, limit, (row) => {
+      const document = findLedger(storage, String(row.hour));
+      return bucketItem(row, document ? Number(ledgerStats(storage!, document.id)?.entryCount ?? 0) : 0, current);
+    }, (row) => [Date.parse(String(row.hour))]);
+    return storage ? readTransaction(storage, readPage) : readPage();
+  }
+
+  function bucketScope(storage: DatabaseSync) {
+    const tasks = hasTable(storage, "tasks");
+    const owners = (conversationId: string) => `EXISTS (WITH RECURSIVE owners(id) AS (
+      SELECT ${conversationId} UNION
+      SELECT c.owner_conversation_id FROM owners o JOIN conversations c ON c.id = o.id WHERE c.owner_conversation_id IS NOT NULL
+      ${tasks ? "UNION SELECT t.conversation_id FROM owners o JOIN conversations c ON c.id = o.id JOIN tasks t ON t.id = c.owner_task_id" : ""}
+    ) SELECT 1 FROM owners WHERE id = ?)`;
+    const documentOwner = tasks ? `CASE doc.scope_kind WHEN 'task' THEN (SELECT conversation_id FROM tasks WHERE id = doc.owner_id)
+      ELSE doc.owner_id END` : "doc.owner_id";
+    const documents = `(doc.scope_kind IN ('conversation'${tasks ? ", 'task'" : ""}) AND ${owners(documentOwner)})
+      OR (doc.scope_kind = 'session' AND doc.key_value IN (?, ?))`;
+    return { owners, documents };
+  }
+
+  function bucketOverview(hour: string) {
+    const db = eventDb();
+    if (!db || !hasTable(db, "hourly_buckets")) return;
+    const row = db.prepare(`SELECT ${bucketColumns} FROM hourly_buckets WHERE hour = ?`).get(hour);
+    if (!row) return;
+    const storage = piDb();
+    const contextStats = { entryCount: 0, documentCount: 0, documentRevisionCount: 0, persistedTransactionCount: 0 };
+    if (!storage || !hasTable(storage, "documents")) return { bucket: bucketItem(row, 0), persistedLedger: null, startupDocuments: [], contextStats };
+    return readTransaction(storage, () => {
+      const document = findLedger(storage, hour);
+      const stats = document && ledgerStats(storage, document.id);
+      const entryCount = Number(stats?.entryCount ?? 0);
+      const ledger = documentBody("rev.content");
+      const entries = stats ? storage.prepare(`SELECT ${boundedText(jsonPath("item.value", "$.transactionId"), 1024)} AS transactionId,
+        ${boundedText(jsonPath("item.value", "$.phase"))} AS phase, ${boundedText(jsonPath("item.value", "$.status"))} AS status,
+        ${boundedText(jsonPath("item.value", "$.waiting_reason"))} AS waitingReason,
+        ${boundedText(jsonPath("item.value", "$.summary"))} AS summary, ${jsonPath("item.value", "$.updated_at")} AS updatedAt,
+        ${jsonPath("item.value", "$.version")} AS version FROM document_revisions rev, json_each(CASE WHEN json_valid(${ledger}) THEN ${ledger} END, '$.entries') item
+        WHERE rev.document_id = ? AND rev.seq = ? AND item.type = 'object' LIMIT 100`).all(document!.id, stats.seq) : [];
+      const txMetadata = entries.length && hasTable(db, "transactions") ? db.prepare(`SELECT repository, object_kind AS objectKind,
+        object_number AS objectNumber FROM transactions WHERE transactionId = ?`) : undefined;
+      const persistedLedger = stats ? { version: stats.version, entryCount, hasMore: entryCount > entries.length,
+        entries: entries.map((entry) => {
+          const id = entry.transactionId;
+          const { repository = null, objectKind = null, objectNumber = null } = typeof id === "string" ? txMetadata?.get(id) ?? {} : {};
+          const fields = { ...entry, repository, objectKind, objectNumber, githubUrl: githubUrl(repository, objectKind, objectNumber),
+            summary: humanText(entry.summary), waitingReason: humanText(entry.waitingReason) };
+          return typeof id === "string" ? { ...withRef(fields, "transactions", id), rawUrl: rawLink("transaction", id) } : cleanFields(fields);
+        }), rawUrl: rawLink("bucket-doc", `doc-${document!.id}`) } : null;
+      const scope = bucketScope(storage);
+      const params = [row.conversationId, ...bucketKeys(hour)];
+      let remainingBytes = maxDetailPageBytes;
+      const readBody = storage.prepare("SELECT content FROM document_revisions WHERE document_id = ? AND seq = ?");
+      const startupDocuments = storage.prepare(`SELECT doc.id, doc.scope_kind AS scope, ${boundedText("doc.kind")} AS documentKind,
+        ${boundedText("doc.key_value")} AS key, ${boundedText(jsonPath("doc.record", "$.updatedAt"))} AS updatedAt,
+        rev.seq AS revision, length(CAST(rev.content AS BLOB)) AS contentBytes
+        FROM documents doc LEFT JOIN document_revisions rev ON rev.document_id = doc.id AND rev.seq = (
+          SELECT max(seq) FROM document_revisions WHERE document_id = doc.id)
+        WHERE (${scope.documents}) AND doc.retired_at IS NULL ORDER BY doc.id LIMIT 100`).all(...params).map(({ contentBytes, ...doc }) => {
+        const kind = decode(doc.documentKind);
+        const summary = kind === ledgerKind ? `Ledger revision ${stats?.version ?? "unknown"} · ${entryCount} transactions` :
+          kind === "discord.session-conversation" ? (row.conversationId === null ? "Conversation is unbound" : `Conversation ${row.conversationId}`) : kind;
+        let content: unknown = null;
+        if (contentBytes !== null) {
+          const bytes = Number(contentBytes);
+          const limit = Math.min(maxDetailRecordBytes, remainingBytes);
+          if (bytes > limit) content = { truncated: true, bytes };
+          else {
+            const decoded = decode(readBody.get(doc.id, doc.revision)!.content);
+            const normalized = typeof decoded === "string" && /^\s*[\[{]/.test(decoded) ? decode(decoded) : decoded;
+            content = cleanFields({ content: normalized }).content;
+            const size = Buffer.byteLength(JSON.stringify(content));
+            if (size > limit) content = { truncated: true, bytes };
+            else remainingBytes -= size;
+          }
+        }
+        return { ...cleanFields({ ...unpack(doc, "key"), kind, summary }), content, rawUrl: rawLink("bucket-doc", `doc-${doc.id}`) };
+      });
+      const entryStats = storage.prepare(`SELECT count(*) AS entryCount FROM entries WHERE ${scope.owners("conversation_id")}`).get(row.conversationId);
+      const documentStats = storage.prepare(`SELECT count(*) AS documentCount,
+        coalesce(sum((SELECT count(*) FROM document_revisions WHERE document_id = doc.id)), 0) AS documentRevisionCount
+        FROM documents doc WHERE ${scope.documents}`).get(...params);
+      return { bucket: bucketItem(row, entryCount), persistedLedger, startupDocuments,
+        contextStats: { ...contextStats, ...entryStats, ...documentStats, persistedTransactionCount: entryCount } };
     });
   }
 
@@ -330,30 +853,116 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     if (!bucket) return;
     const storage = piDb();
     const viewBucket = withRef(bucket, "buckets", hour);
-    if (!storage || bucket.conversationId === null) return { bucket: viewBucket, conversation: null, items: [], nextCursor: null };
+    if (!storage || !hasTable(storage, "conversations")) return { bucket: viewBucket, conversation: null, items: [], nextCursor: null, hasMore: false };
     return readTransaction(storage, () => {
-      const conversation = storage.prepare("SELECT record FROM conversations WHERE id = ?").get(bucket.conversationId);
-      const tasks = hasTable(storage, "tasks");
-      const inBucket = (conversationId: string) => `EXISTS (WITH RECURSIVE owners(id) AS (
-          SELECT ${conversationId} UNION
-          SELECT c.owner_conversation_id FROM owners o JOIN conversations c ON c.id = o.id WHERE c.owner_conversation_id IS NOT NULL
-          ${tasks ? "UNION SELECT t.conversation_id FROM owners o JOIN conversations c ON c.id = o.id JOIN tasks t ON t.id = c.owner_task_id" : ""}
-        ) SELECT 1 FROM owners WHERE id = ?)`;
-      const documentOwner = tasks ? `CASE doc.scope_kind WHEN 'task' THEN (SELECT conversation_id FROM tasks WHERE id = doc.owner_id)
-        ELSE doc.owner_id END` : "doc.owner_id";
+      const conversation = storage.prepare(`SELECT ${boundedText("record", maxDetailRecordBytes)} AS record FROM conversations WHERE id = ?`).get(bucket.conversationId);
+      const scope = bucketScope(storage);
       const { items, nextCursor } = scanRows(storage, [
         { table: "entries", columns: `'entry' AS kind, commit_seq AS seq, CAST(s.id AS TEXT) AS itemId,
           NULL AS document, NULL AS revisionKind, NULL AS documentVersion`, payloads: { content: "s.record" },
-          filter: inBucket("s.conversation_id"), params: [bucket.conversationId] },
-        { table: "document_revisions", columns: `'document' AS kind, s.seq, CAST(doc.id AS TEXT) AS itemId,
-          s.kind AS revisionKind, s.version AS documentVersion`, payloads: { content: "s.content", document: "doc.record" },
-        join: "CROSS JOIN documents doc ON doc.id = s.document_id",
-        filter: `(doc.scope_kind IN ('conversation'${tasks ? ", 'task'" : ""}) AND ${inBucket(documentOwner)})
-          OR (doc.scope_kind = 'session' AND doc.key_value = ? AND doc.kind IN (?, ?))`,
-        params: [bucket.conversationId, JSON.stringify(`utc-hour:${hour}`),
-          JSON.stringify("discord.bucket-ledger"), JSON.stringify("discord.session-conversation")] },
+          filter: scope.owners("s.conversation_id"), params: [bucket.conversationId] },
+        { table: "document_revisions", columns: `'document' AS kind, s.seq, CAST(doc.id AS TEXT) AS itemId, s.rowid AS revisionPosition,
+          s.kind AS revisionKind, s.version AS documentVersion, doc.kind AS documentKind`, payloads: { content: "s.content", document: "doc.record" },
+        join: "CROSS JOIN documents doc ON doc.id = s.document_id", filter: scope.documents,
+        params: [bucket.conversationId, ...bucketKeys(hour)] },
       ], page);
-      return { ...cleanFields({ conversation: conversation ? decode(conversation.record) : null, items }), bucket: viewBucket, nextCursor };
+      const transcript = items.map(({ revisionPosition, documentKind, ...row }) => {
+        const clean = cleanFields(row);
+        const details = transcriptSummary(clean.content, String(row.kind));
+        const kind = revisionPosition === undefined ? "bucket-entry" : "bucket-doc";
+        const rawUrl = rawLink(kind, revisionPosition === undefined ? String(row.itemId) : `revision-${revisionPosition}`);
+        return { ...clean, ...details, kind: row.kind, entryKind: details.kind,
+          preview: details.preview ?? preview(humanText(decode(documentKind as SQLOutputValue))), rawUrl };
+      });
+      return { ...cleanFields({ conversation: conversation ? decode(conversation.record) : null }), items: transcript,
+        bucket: viewBucket, nextCursor, hasMore: nextCursor !== null };
+    });
+  }
+
+  function agentStatus(db: DatabaseSync, id: string, row: Row) {
+    const launch = db.prepare(`SELECT created_at, ${jsonPath("receipt", "$.terminal")} AS terminal, target AS terminalName
+      FROM transaction_effects WHERE transactionId = ? AND ${launchSucceeded} ORDER BY created_at DESC, key DESC LIMIT 1`).get(id);
+    return { launched: !!row.terminal || !!launch, terminal: row.terminal ?? launch?.terminal ?? null,
+      terminalName: row.terminalName ?? launch?.terminalName ?? null, launchReceiptAt: launch?.created_at ?? null };
+  }
+
+  function sentMessages(db: DatabaseSync, transactionId: string) {
+    const discord = discordEffects("e");
+    const effects = db.prepare(`SELECT e.key AS id, e.kind, e.created_at AS timestamp,
+      CASE WHEN ${discord.completed} THEN 'completed' ELSE 'pending' END AS status,
+      ${discord.channel} AS channelId, ${discord.message} AS messageId, ${discord.thread} AS threadId,
+      ${boundedText(telemetry(db, "transaction_effects", "message_summary", "e"))} AS messageSummary,
+      e.rowid AS position FROM transaction_effects e ${discord.join}
+      WHERE e.transactionId = ? AND ${discord.match} ORDER BY e.created_at DESC, e.rowid DESC LIMIT 101`).all(transactionId)
+      .map((row) => ({ ...row, discordUrl: discordUrl(row) }));
+    const latestDiscordUrl = effects.find((effect) => effect.discordUrl)?.discordUrl ?? null;
+    const callbacks = db.prepare(`SELECT requestId AS id, 'callback' AS kind, created_at AS timestamp, rowid AS position,
+      NULL AS channelId, NULL AS messageId, NULL AS threadId, role, ${boundedText(jsonPath("receipt", "$.phase"))} AS phase,
+      ${boundedText(jsonPath("receipt", "$.status"))} AS status, ${boundedText(jsonPath("receipt", "$.summary"))} AS messageSummary
+      FROM callback_receipts WHERE transactionId = ? ORDER BY created_at DESC, rowid DESC LIMIT 101`).all(transactionId);
+    const rows: (Row & { discordUrl: string | null })[] = [...effects, ...callbacks.map((row) => ({ ...row, discordUrl: null }))];
+    rows.sort((left, right) => Number(right.timestamp) - Number(left.timestamp) ||
+      Number(right.kind === "callback") - Number(left.kind === "callback") || Number(right.position) - Number(left.position));
+    return { latestDiscordUrl, sentMessages: rows.slice(0, 100).map(({ position, discordUrl, ...row }) => ({ ...cleanFields(row), discordUrl,
+      messageSummary: humanText(row.messageSummary ?? row.phase ?? (row.kind === "callback" && `${row.role} callback` || null)),
+      rawUrl: row.kind === "callback" ? rawLink("callback", Number(position)) : rawLink("effect", String(row.id)) })),
+      sentMessagesHasMore: rows.length > 100 };
+  }
+
+  function transactionRow(db: DatabaseSync, id: string) {
+    return db.prepare(`SELECT transactionId, requestId, ${boundedText("envelope", maxDetailRecordBytes)} AS envelope,
+        repository, repository_id, object_kind, object_number, head_sha, ${boundedText("observed")} AS observed, phase, status,
+        version, ${boundedText("checkpoint", maxDetailRecordBytes)} AS checkpoint, role, sessionId, generation, workspace,
+        piSession, terminal, terminalName, replayAfter, ${boundedText("waitingReason")} AS waitingReason,
+        ${boundedText("summary")} AS summary, nextProbe, updated_at FROM transactions WHERE transactionId = ?`).get(id);
+  }
+
+  function latestWorkerSummary(worker: Worker) {
+    if (!worker.piSession || !worker.workspace) return null;
+    for (const { fd, stat } of transcriptFiles(worker, worker.piSession)) {
+      const offset = Math.max(0, stat.size - maxLineSize - chunkSize);
+      const buffer = Buffer.alloc(stat.size - offset);
+      const tail = buffer.subarray(0, buffer.length ? readSync(fd, buffer, 0, buffer.length, offset) : 0);
+      let end = tail.lastIndexOf(10);
+      while (end > 0) {
+        const previous = tail.lastIndexOf(10, end - 1);
+        if (previous < 0 && offset > 0) break;
+        if (end - previous - 1 <= maxLineSize) {
+          const record = object(decode(tail.toString("utf8", previous + 1, end)));
+          const role = object(record.message).role;
+          if (record.type === "message" && (role === "assistant" || role === "user")) {
+            const { preview } = transcriptSummary(redact(record, redactionSecrets?.() ?? viewerSecret));
+            if (preview) return preview;
+          }
+        }
+        end = previous;
+      }
+    }
+    return null;
+  }
+
+  function transactionOverviewFields(db: DatabaseSync, id: string, row: Row) {
+    const status = agentStatus(db, id, row);
+    const { latestDiscordUrl, ...messages } = sentMessages(db, id);
+    const url = githubUrl(row.repository, row.object_kind, row.object_number);
+    const terminal = status.terminal;
+    const attachCommand = typeof terminal === "string" && terminal.length <= 128 &&
+      /^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9][A-Za-z0-9_.-]*)?$/.test(terminal) ? actionTarget(`hc attach ${terminal}`) : null;
+    const links = { ...cleanFields({ workspace: row.workspace, terminal, terminalName: status.terminalName }),
+      githubUrl: url, discordUrl: latestDiscordUrl, attachCommand };
+    const summary = typeof row.piSession === "string" && typeof row.workspace === "string" ?
+      latestWorkerSummary({ transactionId: id, piSession: row.piSession, workspace: row.workspace }) : null;
+    return { transaction: withRef({ ...unpack(row, "envelope", "observed"), githubUrl: url }, "transactions", id),
+      agentStatus: { ...cleanFields(status), latestDiscordUrl }, links, latestWorkerSummary: summary,
+      ...messages, rawUrl: rawLink("transaction", id) };
+  }
+
+  function transactionOverview(id: string) {
+    const db = eventDb();
+    if (!db || !hasTable(db, "transactions")) return;
+    return readTransaction(db, () => {
+      const row = transactionRow(db, id);
+      return row && transactionOverviewFields(db, id, row);
     });
   }
 
@@ -361,49 +970,144 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     const db = eventDb();
     if (!db || !hasTable(db, "transactions")) return;
     return readTransaction(db, () => {
-      const row = db.prepare("SELECT * FROM transactions WHERE transactionId = ?").get(id);
+      const row = transactionRow(db, id);
       if (!row) return;
-      const source = (kind: string, table: string, content: string, filter = "s.transactionId = ?", key: SQLOutputValue = id, join?: string) =>
-        ({ table, columns: `'${kind}' AS kind, s.rowid AS position`, payloads: { content }, join, filter, params: [key] });
-      const { items, nextCursor } = scanRows(db, [
+      const source = (kind: string, table: string, content: string, { stamp, filter = "s.transactionId = ?", key = id, join = "", rawId = "NULL" }:
+        Partial<Omit<ContextSource, "kind" | "table" | "content">> = {}): ContextSource =>
+        ({ kind, table, content, stamp, filter, key, join, rawId });
+      const eventStamp = (table: string, path: string) => eventTimelineTime(telemetry(db, table, "created_at", "s"), "s.payload", path, missingContextTime);
+      const discord = discordEffects("s");
+      const { items, nextCursor } = contextPage(db, [
         source("approval", "approvals", `json_object('approvalId', approvalId, 'generation', generation, 'version', version,
           'scope', scope, 'question', question, 'approverGroup', approverGroup, 'fingerprint', fingerprint, 'requestedAt', requestedAt,
-          'receipt', json(receipt), 'invalidated', invalidated, 'consumedAt', consumed_at)`),
+          'receipt', ${jsonOrText("receipt")}, 'invalidated', invalidated, 'consumedAt', consumed_at)`, { stamp: "s.requestedAt" }),
         source("approvalAudit", "approval_audit", `json_object('approvalId', s.approvalId, 'evidence', evidence,
-          'reply', json(reply), 'outcome', outcome, 'createdAt', created_at)`, "a.transactionId = ?", id,
-        "CROSS JOIN approvals a ON a.approvalId = s.approvalId"),
+          'reply', ${jsonOrText("reply")}, 'outcome', outcome, 'createdAt', created_at)`, { stamp: "s.created_at" }),
         source("callback", "callback_receipts", `json_object('requestId', requestId, 'role', role, 'sessionId', sessionId,
-          'generation', generation, 'receipt', json(receipt), 'createdAt', created_at)`),
-        source("delivery", "event_deliveries", "json_object('payload', json(payload), 'receipt', json(receipt), 'stale', stale)"),
-        source("effect", "transaction_effects", `json_object('key', key, 'kind', kind, 'target', target, 'receipt', receipt, 'createdAt', created_at)`),
-        source("eventCallback", "event_callback_receipts", "json_object('requestId', requestId, 'payload', json(payload), 'receipt', json(receipt))"),
-        source("recovery", "transaction_recovery_audit", `json_object('version', version, 'generation', generation, 'history', json(history),
-          'evidence', json(evidence), 'createdAt', created_at)`),
-        source("route", "event_routes", "payload", "s.requestId = ?", row.requestId),
+          'generation', generation, 'receipt', ${jsonOrText("receipt")}, 'createdAt', created_at)`, { stamp: "s.created_at", rawId: "s.rowid" }),
+        source("delivery", "event_deliveries", `json_object('payload', ${jsonOrText("payload")}, 'receipt', ${jsonOrText("receipt")}, 'stale', stale)`,
+          { stamp: eventStamp("event_deliveries", "$.pointer.receivedAt"), rawId: "s.deliveryRequestId" }),
+        source("effect", "transaction_effects", `json_object('key', s.key, 'kind', s.kind, 'target', s.target, 'receipt', s.receipt,
+          'createdAt', s.created_at, 'channelId', ${discord.channel}, 'messageId', ${discord.message}, 'threadId', ${discord.thread},
+          'messageSummary', ${telemetry(db, "transaction_effects", "message_summary", "s")})`,
+        { stamp: "s.created_at", join: discord.join, rawId: "s.key" }),
+        source("eventCallback", "event_callback_receipts", `json_object('requestId', requestId, 'payload', ${jsonOrText("payload")}, 'receipt', ${jsonOrText("receipt")})`),
+        source("recovery", "transaction_recovery_audit", `json_object('version', version, 'generation', generation, 'history', ${jsonOrText("history")},
+          'evidence', ${jsonOrText("evidence")}, 'createdAt', created_at)`, { stamp: "s.created_at" }),
+        source("route", "event_routes", "payload", { stamp: eventStamp("event_routes", "$.pointer.receivedAt"),
+          filter: "s.requestId = ?", key: row.requestId, rawId: "s.routeKey" }),
         source("subscription", "event_subscriptions", `json_object('subscriptionId', subscriptionId, 'repository', repository,
-          'objectKind', objectKind, 'objectNumber', objectNumber, 'state', state, 'eventActions', json(eventActions), 'role', role,
+          'objectKind', objectKind, 'objectNumber', objectNumber, 'state', state, 'eventActions', ${jsonOrText("eventActions")}, 'role', role,
           'sessionId', sessionId, 'generation', generation, 'activationSequence', activationSequence, 'deactivationSequence', deactivationSequence)`),
       ], page);
-      return { ...cleanFields({ items }), transaction: withRef(unpack(row, "envelope", "observed"), "transactions", id), nextCursor };
+      const contextItems = items.map(({ rawId, ...item }) => {
+        const clean = { ...cleanFields(item), ...(item.kind === "effect" ? { discordUrl: discordUrl(object(item.content)) } : {}) };
+        return typeof rawId === "number" || typeof rawId === "string" ? { ...clean, rawUrl: rawLink(item.kind as RawKind, rawId) } : clean;
+      });
+      return { ...transactionOverviewFields(db, id, row), items: contextItems, nextCursor, hasMore: nextCursor !== null };
     });
   }
 
-  function transactionTranscript(id: string, page: Page, sessionId?: string) {
+  function findWorker(id: string) {
     const db = eventDb();
-    const worker = db && hasTable(db, "transactions") ? db.prepare("SELECT transactionId, workspace, piSession FROM transactions WHERE transactionId = ?")
+    return db && hasTable(db, "transactions") ? db.prepare("SELECT transactionId, workspace, piSession FROM transactions WHERE transactionId = ?")
       .get(id) as Worker | undefined : undefined;
+  }
+
+  function transactionTranscript(id: string, page: Page, sessionId?: string) {
+    const worker = findWorker(id);
     if (!worker) return;
     const wanted = sessionId ?? worker.piSession;
     const sessions = [];
-    let result: PageResult<unknown> | undefined;
+    let result: PageResult<DetailRow> | undefined;
     for (const { fd, stat, header } of transcriptFiles(worker)) {
       sessions.push(withRef(header, "worker-sessions", header.id, id));
-      if (header.id === wanted && !result) result = jsonLines(fd, stat, page);
+      if (header.id === wanted && !result) {
+        const read = jsonLines(fd, stat, page);
+        result = { nextCursor: read.nextCursor, items: read.items.map(({ content, offset }) => {
+          const clean = redact(content, redactionSecrets?.() ?? viewerSecret);
+          return { ...object(clean), ...transcriptSummary(clean),
+            rawUrl: offset === undefined ? null : rawLink("worker-entry", JSON.stringify([id, wanted, stat.dev, stat.ino, offset])) };
+        }) };
+      }
     }
     if (!result && page.cursor) throw new InvalidPageCursor();
     if (sessionId !== undefined && !result) return;
-    return { ...cleanFields({ transactionId: id, sessionId: wanted, items: result?.items ?? [] }), sessions,
-      nextCursor: result?.nextCursor ?? null };
+    return { ...cleanFields({ transactionId: id, sessionId: wanted }), items: result?.items ?? [], sessions,
+      nextCursor: result?.nextCursor ?? null, hasMore: result?.nextCursor != null };
+  }
+
+  function boundedRecord(db: DatabaseSync | undefined, table: string, predicate: string, value: SQLOutputValue, json: string[]) {
+    if (!db || !hasTable(db, table)) return;
+    // Table and predicate are internal constants. Column names come from SQLite metadata and are quoted as identifiers.
+    const columns = db.prepare("SELECT name FROM pragma_table_info(?)").all(table);
+    const bytes = columns.map(({ name }) => `coalesce(length(CAST("${String(name).replaceAll('"', '""')}" AS BLOB)), 0)`).join(" + ");
+    const size = db.prepare(`SELECT ${bytes} AS bytes FROM ${table} WHERE ${predicate} LIMIT 1`).get(value);
+    if (!size) return;
+    if (Number(size.bytes) > maxDetailRecordBytes) return { truncated: true, bytes: size.bytes };
+    const row = db.prepare(`SELECT * FROM ${table} WHERE ${predicate} LIMIT 1`).get(value);
+    return row && unpack(row, ...json.filter((column) => Object.hasOwn(row, column)));
+  }
+
+  function rawBucketDocument(key: string): unknown {
+    const storage = piDb();
+    if (key.startsWith("hour-")) {
+      const hour = key.slice(5);
+      const bucket = boundedRecord(eventDb(), "hourly_buckets", "hour = ?", hour, []);
+      if (!bucket) return;
+      const document = findLedger(storage, hour);
+      return document ? rawBucketDocument(`doc-${document.id}`) : bucket;
+    }
+    if (!storage) return;
+    if (key.startsWith("revision-")) return boundedRecord(storage, "document_revisions", "rowid = ?", Number(key.slice(9)), ["content"]);
+    const id = Number(key.slice(4));
+    return readTransaction(storage, () => {
+      const document = boundedRecord(storage, "documents", "id = ?", id, ["record", "key_value", "kind"]);
+      if (!document) return;
+      const revision = boundedRecord(storage, "document_revisions", `rowid = (SELECT rowid FROM document_revisions
+        WHERE document_id = ? ORDER BY seq DESC LIMIT 1)`, id, ["content"]);
+      return { document, revision: revision ?? null };
+    });
+  }
+
+  function rawWorkerEntry(key: string) {
+    // The encrypted reference is minted only for a complete line in a validated worker file.
+    const [id, sessionId, dev, ino, offset] = JSON.parse(key) as [string, string, number, number, number];
+    const worker = findWorker(id);
+    if (!worker) return;
+    for (const { fd, stat, header } of transcriptFiles(worker)) {
+      if (header.id !== sessionId || stat.dev !== dev || stat.ino !== ino || offset >= stat.size) continue;
+      const data = Buffer.alloc(Math.min(stat.size - offset, maxLineSize + 1));
+      const line = data.subarray(0, readSync(fd, data, 0, data.length, offset));
+      const newline = line.indexOf(10);
+      if (newline < 0) return;
+      try { return { record: JSON.parse(line.subarray(0, newline).toString("utf8")) }; } catch { return; }
+    }
+  }
+
+  function raw(kind: RawKind, lookup: string, id: string) {
+    if (!validRawId(kind, id, lookup.startsWith("~1."))) return { invalid: true } as const;
+    const events = eventDb();
+    const storage = kind === "bucket-entry" ? piDb() : undefined;
+    const read = () => {
+      switch (kind) {
+        case "inbox": return boundedRecord(events, "event_inbox", "position = ?", Number(id), ["pointer", "event", "state"]);
+        case "delivery": return boundedRecord(events, "event_deliveries", "deliveryRequestId = ?", id, ["payload", "receipt"]);
+        case "route": return boundedRecord(events, "event_routes", "routeKey = ?", id, ["payload"]);
+        case "transaction": return boundedRecord(events, "transactions", "transactionId = ?", id, ["envelope", "observed", "checkpoint"]);
+        case "effect": return boundedRecord(events, "transaction_effects", "key = ?", id, ["receipt"]);
+        case "callback": return boundedRecord(events, "callback_receipts", "rowid = ?", Number(id), ["receipt"]);
+        case "bucket-entry": return boundedRecord(storage, "entries", "id = ?", Number(id), ["record"]);
+        case "bucket-doc": return rawBucketDocument(id);
+        case "worker-entry": return rawWorkerEntry(id);
+      }
+    };
+    const db = storage ?? events;
+    const row = db ? readTransaction(db, read) : read();
+    if (row === undefined) return;
+    const redacted = redact(row, redactionSecrets?.() ?? viewerSecret);
+    const bytes = Buffer.byteLength(JSON.stringify(redacted));
+    return { data: bytes > maxDetailRecordBytes ? { truncated: true, bytes } : redacted } as const;
   }
 
   function close() {
@@ -412,7 +1116,8 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     try { events?.close(); } finally { pi?.close(); }
   }
 
-  return { revisions, snapshot, bucketTranscript, transactionContext, transactionTranscript, resolveRef, close };
+  return { revisions, snapshot, timeline, inbox, transactions, buckets, bucketOverview, bucketTranscript,
+    transactionOverview, transactionContext, transactionTranscript, raw, resolveRef, close };
 }
 
 export type WebReader = ReturnType<typeof openWebReader>;

@@ -17,8 +17,8 @@ import { EventBus } from "./event_bus.ts";
 import { createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createGitHubReviewReader, createReviewPublicationReconciler, type ReadGitHubReview, type ReconcileReviewPublication } from "./event_github.ts";
 import type { SequencedEvent } from "./event_relay.ts";
 import { eventIdentity, freezeEnvelope, routeIssue, stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
-import type { Delivery, RouteIntent } from "./event_store.ts";
-import type { NativeConfig } from "./native_config.ts";
+import { EventStore, type Delivery, type RouteIntent } from "./event_store.ts";
+import { createPreviewSecretCache, type NativeConfig } from "./native_config.ts";
 import { openProjectAgent } from "./project_agent.ts";
 import { loadProjectPrompts } from "./project_prompts.ts";
 
@@ -176,7 +176,9 @@ test("upgrades the exact deployed EventStore schema, preserving all eight tables
   const db = new DatabaseSync(":memory:");
   db.exec(ddl);
   db.exec(`INSERT INTO event_cursor VALUES (1, 'fixture', 3, 2);
-    INSERT INTO event_inbox VALUES (1, 3, 'delivery', 44, 'issue', 12, '{}', 'processed', '{}', '{}');
+    INSERT INTO event_inbox VALUES (1, 3, 'delivery', 44, 'issue', 12, '{}', 'processed', '{}', '{}'),
+      (2, NULL, 'delivery', 44, 'issue', 12, '{}', 'duplicate', NULL, NULL),
+      (3, NULL, 'gone', 44, 'issue', 13, '{}', 'object_gone', NULL, NULL);
     INSERT INTO event_subscriptions VALUES ('sub', 44, 'sandbox/project', 'issue', 12, 'tx', 'execution', 'session', 1, '[]', 3, 1, 0, NULL, NULL, 'active', 0);
     INSERT INTO event_callback_receipts VALUES ('tx','request','{}','{}');
     INSERT INTO event_deliveries VALUES ('work','tx','event','{}',1,'{}',0);
@@ -187,19 +189,98 @@ test("upgrades the exact deployed EventStore schema, preserving all eight tables
   const path = join(directory, "events.sqlite3");
   try {
     db.prepare("VACUUM INTO ?").run(path);
-    const bus = new EventBus(path, { consumerId: "fixture", pull: async () => [], ack: async () => {} }, new Map(),
-      { readObject: async () => issueState });
-    try {
-      const schema = "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE name LIKE 'event_%' OR tbl_name LIKE 'event_%' ORDER BY name";
-      new DurableStore(bus.store);
-      new DurableStore(bus.store);
-      assert.deepEqual(bus.store.db.prepare(schema).all(), db.prepare(schema).all());
-      for (const { name } of db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all()) {
-        assert.deepEqual(bus.store.db.prepare(`SELECT * FROM ${name}`).all(), db.prepare(`SELECT * FROM ${name}`).all());
-      }
-      assert.deepEqual(bus.store.db.prepare("SELECT * FROM active_ledger").all(), []);
-    } finally { bus.close(); }
+    const additions = new Map([
+      ["event_inbox", ["created_at", "updated_at", "match_outcome"]],
+      ["event_deliveries", ["created_at", "updated_at", "acked_at"]],
+      ["event_routes", ["created_at", "updated_at"]],
+    ]);
+    for (let open = 0; open < 2; open++) {
+      const store = new EventStore(path, "fixture");
+      try {
+        new DurableStore(store);
+        for (const { name } of db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all()) {
+          const table = String(name);
+          const columns = db.prepare(`PRAGMA table_info(${table})`).all();
+          const migrated = store.db.prepare(`PRAGMA table_info(${table})`).all();
+          assert.deepEqual(migrated.slice(0, columns.length), columns);
+          assert.deepEqual(migrated.slice(columns.length).map(({ name, type }) => [name, type]),
+            (additions.get(table) ?? []).map((name) => [name, "TEXT"]));
+          const projection = columns.map(({ name }) => name).join(", ");
+          assert.deepEqual(store.db.prepare(`SELECT ${projection} FROM ${table}`).all(), db.prepare(`SELECT * FROM ${table}`).all());
+        }
+        const index = "SELECT name, tbl_name, sql FROM sqlite_schema WHERE type = 'index' AND name = ?";
+        for (const { name } of db.prepare("SELECT name FROM sqlite_schema WHERE type = 'index'").all()) {
+          assert.deepEqual(store.db.prepare(index).get(name), db.prepare(index).get(name));
+        }
+        for (const [name, columns] of [
+          ["event_inbox_created", ["created_at", "position"]],
+          ["event_inbox_outcome_created", ["match_outcome", "created_at", "position"]],
+          ["event_deliveries_created", ["created_at", "deliveryRequestId"]],
+          ["event_routes_created", ["created_at", "routeKey"]],
+        ] as const) {
+          assert.deepEqual(store.db.prepare(`PRAGMA index_info(${name})`).all().map(({ name }) => name), columns);
+        }
+        const histories = store.db.prepare("SELECT created_at, updated_at, match_outcome FROM event_inbox ORDER BY position").all();
+        assert.deepEqual(histories.map((row) => ({ ...row })), [null, "duplicate", "stale"].map((match_outcome) =>
+          ({ created_at: null, updated_at: null, match_outcome })));
+        assert.deepEqual(store.db.prepare("SELECT * FROM active_ledger").all(), []);
+      } finally { store.close(); }
+    }
   } finally { db.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("reopens the deployed Discord effect and mapping schema with old receipts intact", (context) => {
+  const directory = mkdtempSync(join(tmpdir(), "discord-effect-upgrade-"));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, "events.sqlite3");
+  const baseline = execFileSync("git", ["show", "48dbc52:durable_store.ts"], { encoding: "utf8" });
+  const ddl = baseline.match(/events\.db\.exec\(`([\s\S]+?)`\)\);/)![1];
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(ddl);
+    db.exec(`INSERT INTO transaction_effects VALUES ('send-key', NULL, 'discord-send', 'channel', 'message', 123);
+      INSERT INTO discord_message_mappings VALUES ('send-key', 'channel', 'message', NULL);`);
+  } finally { db.close(); }
+  for (let open = 0; open < 2; open++) {
+    const events = new EventStore(path, "fixture");
+    try {
+      const store = new DurableStore(events);
+      assert.deepEqual({ ...store.effect("send-key") }, { key: "send-key", transactionId: null, kind: "discord-send",
+        target: "channel", receipt: "message", created_at: 123, message_summary: null });
+      assert.deepEqual({ ...store.mapping("send-key") }, { key: "send-key", channel_id: "channel", message_id: "message", thread_id: null });
+      assert.deepEqual(events.db.prepare("PRAGMA index_info(transaction_effects_transaction_created)").all().map(({ name }) => name),
+        ["transactionId", "created_at", "key"]);
+      assert.equal(events.db.prepare("PRAGMA index_info(discord_message_mappings_thread)").get()?.name, "thread_id");
+    } finally { events.close(); }
+  }
+});
+
+test("reopening a legacy approval audit preserves rows and backfills their transaction IDs", (context) => {
+  const f = fixture(context);
+  const issueIntent = f.intent();
+  const prIntent = f.intent(pr, "dispatch-pr");
+  const open = (intent: RouteIntent) => {
+    const tx = f.store.admit(intent, f.folder);
+    const approval = f.store.openApproval(tx, "legacy-approval", "work", "Approve work?", "maintainers", intent.state);
+    return { transactionId: tx.transactionId, approvalId: approval.approvalId };
+  };
+  const issueApproval = open(issueIntent);
+  const prApproval = open(prIntent);
+  const { db } = f.bus.store;
+  db.exec("DROP INDEX approval_audit_tx_time; ALTER TABLE approval_audit DROP COLUMN transactionId;");
+  const insert = db.prepare(`INSERT INTO approval_audit (rowid, approvalId, evidence, reply, outcome, created_at)
+    VALUES (?, ?, 'legacy-evidence', '{"decision":"approve"}', 'accepted', ?)`);
+  insert.run(5, issueApproval.approvalId, 123);
+  insert.run(9, prApproval.approvalId, 123);
+
+  for (let restart = 0; restart < 2; restart++) {
+    f.reopen();
+    assert.deepEqual(select(f, "SELECT rowid, * FROM approval_audit ORDER BY rowid").map((row) => ({ ...row })), [
+      { rowid: 5, ...issueApproval, evidence: "legacy-evidence", reply: '{"decision":"approve"}', outcome: "accepted", created_at: 123 },
+      { rowid: 9, ...prApproval, evidence: "legacy-evidence", reply: '{"decision":"approve"}', outcome: "accepted", created_at: 123 },
+    ]);
+    assert.deepEqual(select(f, "PRAGMA foreign_key_check(approval_audit)"), []);
+  }
 });
 
 test("five real loopback callbacks enforce binding, scope, strict delivery ACKs and immutable receipts", async (context) => {
@@ -508,6 +589,111 @@ test("Discord approval command and buttons enforce guild, version, actor, and di
   await view.approval(f.store.transaction(id)!, f.store.approval(approvalId)!);
   assert.equal(d.edits[0].disabled, true);
   assert.equal(d.edits[0].id, d.sends[1].id);
+  await view.approval(f.store.transaction(id)!, f.store.approval(approvalId)!);
+  assert.equal(d.edits.length, 1);
+  assert.deepEqual(select(f, `SELECT kind, channel_id, message_id, thread_id, message_summary
+    FROM transaction_effects JOIN discord_message_mappings USING(key) WHERE transactionId = ? ORDER BY transaction_effects.rowid`, id), [
+    { kind: "discord-send", channel_id: "parent-channel", message_id: "message-1", thread_id: null, message_summary: "2026-01-01" },
+    { kind: "discord-thread", channel_id: "parent-channel", message_id: "message-1", thread_id: "thread-message-1", message_summary: "2026-01-01" },
+    { kind: "discord-send", channel_id: "thread-message-1", message_id: "message-2", thread_id: "thread-message-1",
+      message_summary: `https://github.com/sandbox/project/issues/12 Proceed? 审批 ID ${approvalId}` },
+    { kind: "discord-edit", channel_id: "thread-message-1", message_id: "message-2", thread_id: "thread-message-1",
+      message_summary: `https://github.com/sandbox/project/issues/12 Proceed? 审批 ID ${approvalId} 已拒绝` },
+  ]);
+});
+
+test("Discord previews scrub credentials before truncation and reconcile the original send across restart", async (context) => {
+  const f = fixture(context);
+  f.config.global.discordPresentation.mode = "channel";
+  const d = fakeDiscord();
+  const tx = f.store.admit(f.intent(), f.folder);
+  const configuredSecret = "fake-literal-that-has-no-token-shape";
+  const credential = `dcb_cap_${"Q".repeat(43)}`;
+  const contextText = `恢复原因\n\n${configuredSecret} ${credential} ${"x".repeat(300)}`;
+  const secrets = () => [configuredSecret];
+  const view = () => createDurablePresentation(f.store, f.config, d.port, secrets);
+  const key = `blocker:${tx.transactionId}:${tx.version}`;
+  d.loseNext();
+  await assert.rejects(view().blocker({ ...tx, waitingReason: contextText }), /lost send ACK/);
+  const pending = f.store.effect(key)!;
+  assert.equal(pending.transactionId, tx.transactionId);
+  assert.equal(pending.receipt, null);
+  assert.equal(pending.message_summary?.length, 240);
+  assert.match(pending.message_summary!, /恢复原因 \[REDACTED\] \[REDACTED\] xxx/);
+  assert.ok(!JSON.stringify(pending).includes(configuredSecret));
+  assert.ok(!JSON.stringify(pending).includes(credential));
+  assert.deepEqual(f.store.unresolvedEffects(tx.transactionId), []);
+  assert.equal(f.store.mapping(key), undefined);
+  f.reopen();
+  await view().blocker({ ...tx, waitingReason: "new copy during recovery" });
+  assert.equal(d.sends.length, 1);
+  assert.equal(f.store.effect(key)?.receipt, "message-1");
+  assert.equal(f.store.effect(key)?.message_summary, pending.message_summary);
+  assert.deepEqual({ ...f.store.mapping(key) }, { key, channel_id: "parent-channel", message_id: "message-1", thread_id: null });
+  const nextVersion = tx.version + 1;
+  await createDurablePresentation(f.store, f.config, d.port, () => undefined)
+    .blocker({ ...tx, version: nextVersion, waitingReason: configuredSecret });
+  const withoutSummary = f.store.effect(`blocker:${tx.transactionId}:${nextVersion}`)!;
+  assert.equal(withoutSummary.receipt, "message-2");
+  assert.equal(withoutSummary.message_summary, null);
+});
+
+test("Discord blocker previews redact credentials joined by normalization before persisting them", async (context) => {
+  const f = fixture(context);
+  f.config.global.discordPresentation.mode = "channel";
+  const d = fakeDiscord();
+  const tx = f.store.admit(f.intent(), f.folder);
+  const configuredSecret = "synthetic-preview-credential";
+  const view = createDurablePresentation(f.store, f.config, d.port, () => [configuredSecret]);
+
+  await view.blocker({ ...tx, waitingReason: "恢复原因\nsynthetic-preview-`credential synthetic-preview-\u0000credential" });
+
+  const [{ message_summary }] = select(f, "SELECT message_summary FROM transaction_effects WHERE key = ?",
+    `blocker:${tx.transactionId}:${tx.version}`);
+  assert.equal(message_summary, `事务 ${tx.transactionId} 等待恢复 恢复原因 [REDACTED] [REDACTED]`);
+});
+
+test("operator authentication registers rotated viewer credentials before Discord previews are persisted", async (context) => {
+  const f = fixture(context);
+  f.config.global.discordPresentation.mode = "channel";
+  const viewerEnv = "DURABLE_PREVIEW_TEST_VIEWER";
+  const operatorEnv = "DURABLE_PREVIEW_TEST_OPERATOR";
+  const relayEnv = "DURABLE_PREVIEW_TEST_RELAY";
+  const initialViewer = "preview-original-viewer-fixture";
+  const rotatedViewer = "preview-rotated-viewer-fixture";
+  const operator = "preview-operator-fixture";
+  const relay = "preview-relay-fixture";
+  for (const [name, value] of [[viewerEnv, initialViewer], [operatorEnv, operator], [relayEnv, relay]]) {
+    const previous = process.env[name];
+    context.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+    process.env[name] = value;
+  }
+  f.config.instance.web = { secretRef: `env:${viewerEnv}`, operatorSecretRef: `env:${operatorEnv}` };
+  f.config.instance.relay.secretRef = `env:${relayEnv}`;
+  const { resolveOperatorCredential, presentationSecrets } = createPreviewSecretCache(f.config.instance, []);
+  const server = await openDurableCallbacks(f.runtime, { port: 0, operatorSecret: resolveOperatorCredential });
+  context.after(server.close);
+  const retry = () => fetch(`${server.url}/v1/operator/transactions/retry`, {
+    method: "POST", headers: { authorization: `Bearer ${operator}` },
+  });
+
+  process.env[viewerEnv] = rotatedViewer;
+  // Authentication succeeds and the handler reaches media-type validation before any retry runs.
+  assert.equal((await retry()).status, 415);
+  const tx = f.store.admit(f.intent(), f.folder);
+  const view = createDurablePresentation(f.store, f.config, fakeDiscord().port, presentationSecrets);
+  await view.blocker({ ...tx, waitingReason: `${initialViewer} ${rotatedViewer} ${operator} ${relay}` });
+  const [{ message_summary }] = select(f, "SELECT message_summary FROM transaction_effects WHERE key = ?",
+    `blocker:${tx.transactionId}:${tx.version}`);
+  assert.equal(message_summary, `事务 ${tx.transactionId} 等待恢复 [REDACTED] [REDACTED] [REDACTED] [REDACTED]`);
+
+  process.env[viewerEnv] = operator;
+  assert.equal((await retry()).status, 401);
+  delete process.env[viewerEnv];
+  assert.equal((await retry()).status, 401);
 });
 
 test("Discord and GitHub decisions race through real SQLite CAS, restart consumes the winning decision once", async (context) => {

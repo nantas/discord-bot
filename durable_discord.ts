@@ -4,7 +4,8 @@ import type { Workflow } from "./event_router.ts";
 import { stableKey } from "./event_router.ts";
 import type { NativeConfig } from "./native_config.ts";
 import type { DurablePresentation } from "./durable_runtime.ts";
-import { DurableError, type Approval, type ApprovalDecision, type DurableStore } from "./durable_store.ts";
+import { DurableError, type Approval, type ApprovalDecision, type DiscordMapping, type DurableStore } from "./durable_store.ts";
+import { redact } from "./web/redact.ts";
 
 export function approvalButtons(approval: Pick<Approval, "approvalId" | "version" | "receipt" | "invalidated">) {
   const disabled = !!(approval.receipt || approval.invalidated);
@@ -37,14 +38,24 @@ function dayKey(format: Intl.DateTimeFormat, now: number) {
   return ["year", "month", "day"].map((type) => parts.find((part) => part.type === type)!.value).join("-");
 }
 
-export function createDurablePresentation(store: DurableStore, config: NativeConfig, port: DiscordPresentationPort): DurablePresentation {
+export function createDurablePresentation(store: DurableStore, config: NativeConfig, port: DiscordPresentationPort,
+  knownSecrets: () => readonly string[] | undefined = () => []): DurablePresentation {
   const { mode, timezone } = config.global.discordPresentation;
   const date = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" });
-  const inFlight = new Map<string, Promise<{ channel_id: string; message_id: string; thread_id: string | null }>>();
+  const inFlight = new Map<string, Promise<DiscordMapping>>();
   const creatingThreads = new Map<string, Promise<string>>();
   const channelId = (workflow: Workflow) => config.instance.discord.channelIds[workflow.discordChannel];
 
-  async function send(key: string, channel: string, message: MessageInput, signal?: AbortSignal) {
+  function summarize(content: string) {
+    const secrets = knownSecrets();
+    if (!secrets) return null;
+    const safe = redact(content, secrets) as string;
+    const normalized = safe.replace(/`/g, "").replace(/\s+/g, " ").replace(/[\u0000-\u001f\u007f]/g, "").trim();
+    // Removing formatting and control characters can join fragments of a credential.
+    return (redact(normalized, secrets) as string).slice(0, 240).replace(/[\uD800-\uDBFF]$/u, "");
+  }
+
+  async function send(key: string, channel: string, message: MessageInput, transactionId: string | null, signal?: AbortSignal) {
     const saved = store.mapping(key);
     if (saved) return saved;
     let task = inFlight.get(key);
@@ -52,24 +63,24 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     task = (async () => {
       const nonce = stableKey("discord-message", key).slice(0, 24);
       const marker = `\n\n-# ${nonce}`;
-      const first = store.beginEffect(key, null, "discord-send", channel);
+      const summary = transactionId ? summarize(message.content) : null;
+      const first = store.beginEffect(key, transactionId, "discord-send", channel, summary);
       const effect = store.effect(key)!;
       // The original intent fixes the destination even if the retry happens the next day.
       channel = effect.target;
       const existing = first ? undefined : await port.find(channel, marker, effect.created_at, signal);
       if (!existing && !first && store.now() - effect.created_at < 30_000) throw new Error("discord_send_pending");
       const id = existing ?? await port.send(channel, { ...message, content: message.content.slice(0, 1900) + marker }, nonce, signal);
-      return store.events.atomic(() => {
-        store.mapMessage(key, channel, id);
-        store.finishEffect(key, id);
-        return store.mapping(key)!;
-      });
+      const mapping = { channel_id: channel, message_id: id, thread_id: store.isDiscordThread(channel) ? channel : null };
+      store.recordDiscordEffect(key, id, mapping, key.startsWith("daily-anchor:") ? null : transactionId,
+        existing ? undefined : summary);
+      return store.mapping(key)!;
     })().finally(() => inFlight.delete(key));
     inFlight.set(key, task);
     return task;
   }
 
-  async function destination(channel: string, signal?: AbortSignal) {
+  async function destination(channel: string, transactionId: string | null, signal?: AbortSignal) {
     if (mode === "channel") return channel;
     const day = dayKey(date, store.now());
     const key = `daily-thread:${channel}:${day}`;
@@ -78,32 +89,30 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     const current = creatingThreads.get(key);
     if (current) return current;
     const create = (async () => {
-      const anchor = await send(`daily-anchor:${channel}:${day}`, channel, { content: day }, signal);
-      store.beginEffect(key, null, "discord-thread", anchor.message_id);
+      const anchor = await send(`daily-anchor:${channel}:${day}`, channel, { content: day }, transactionId, signal);
+      store.beginEffect(key, transactionId, "discord-thread", anchor.message_id, day);
       const thread = await port.thread(channel, anchor.message_id, day, signal);
-      store.events.atomic(() => {
-        store.mapMessage(key, channel, anchor.message_id, thread);
-        store.finishEffect(key, thread);
-      });
+      store.recordDiscordEffect(key, thread, { channel_id: channel, message_id: anchor.message_id, thread_id: thread }, null);
       return thread;
     })().finally(() => creatingThreads.delete(key));
     creatingThreads.set(key, create);
     return create;
   }
 
-  async function post(key: string, parent: string, body: MessageInput, signal?: AbortSignal) {
+  async function post(key: string, parent: string, body: MessageInput, transactionId: string | null, signal?: AbortSignal) {
     const effect = store.effect(key);
-    return send(key, effect?.target ?? await destination(parent, signal), body, signal);
+    return send(key, effect?.target ?? await destination(parent, transactionId, signal), body, transactionId, signal);
   }
 
   return {
     async notify(intent, workflow, signal) {
       const { kind, number } = intent.ref.object;
       const url = `https://github.com/${workflow.repository}/${kind === "issue" ? "issues" : "pull"}/${number}`;
-      await post(`notify:${intent.requestId}`, channelId(workflow), { content: `${url}\n${intent.event.name}/${intent.event.action} · ${intent.state.state}` }, signal);
+      await post(`notify:${intent.requestId}`, channelId(workflow), { content: `${url}\n${intent.event.name}/${intent.event.action} · ${intent.state.state}` }, null, signal);
     },
     async approval(tx, approval, signal) {
       const key = `approval-view:${approval.approvalId}:${approval.version}`;
+      if (store.effect(key)?.receipt) return;
       const messageKey = `approval-message:${approval.approvalId}`;
       const workflow = config.workflows.get(tx.ref.repository.fullName);
       if (!workflow) return;
@@ -113,13 +122,17 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       const content = `${url}\n${approval.question}\n审批 ID \`${approval.approvalId}\`${result}`;
       const body = { content, components: approvalButtons(approval) };
       const recoverSend = !!store.effect(messageKey);
-      const prior = store.mapping(messageKey) ?? await post(messageKey, channelId(workflow), body, signal);
+      const prior = store.mapping(messageKey) ?? await post(messageKey, channelId(workflow), body, tx.transactionId, signal);
       if (recoverSend && result) {
-        store.beginEffect(key, null, "discord-edit", prior.message_id);
+        const summary = summarize(content);
+        store.beginEffect(key, tx.transactionId, "discord-edit", prior.message_id, summary);
         await port.edit(prior.channel_id, prior.message_id, body, signal);
+        const thread = prior.thread_id ?? (store.isDiscordThread(prior.channel_id) ? prior.channel_id : null);
+        store.recordDiscordEffect(key, "presented", { ...prior, thread_id: thread }, tx.transactionId, summary);
+        return;
       }
       store.events.atomic(() => {
-        store.beginEffect(key, null, "discord-approval-view", messageKey);
+        store.beginEffect(key, tx.transactionId, "discord-approval-view", messageKey);
         store.finishEffect(key, "presented");
       });
     },
@@ -128,7 +141,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       if (!workflow) return;
       await post(`blocker:${tx.transactionId}:${tx.version}`, channelId(workflow), {
         content: `事务 \`${tx.transactionId}\` 等待恢复\n${tx.waitingReason ?? ""}`,
-      }, signal);
+      }, tx.transactionId, signal);
     },
   };
 }

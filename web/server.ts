@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { InvalidPageCursor, maxPageSize, openWebReader } from "./reader.ts";
+import { inboxFilters, InvalidPageCursor, maxPageSize, openWebReader, rawKinds, timelineTypes, transactionFilters, validBucketHour } from "./reader.ts";
 import type { ReaderOptions } from "./reader.ts";
 import { createWebStream } from "./stream.ts";
 import type { StreamOptions } from "./stream.ts";
@@ -25,6 +25,7 @@ export type WebConsoleOptions = Omit<ReaderOptions, "viewerSecret" | "redactionS
   viewerSecret: string | (() => string);
   operatorSecret?: Secret;
   redactionSecrets?: readonly (Secret | undefined)[];
+  relayRedaction?: { startupSecret: string; refresh?: () => string | undefined };
   sessionTtlMs?: number;
   renderPage?: (nonce: string) => string;
 };
@@ -48,6 +49,21 @@ function onlyMethod(response: ServerResponse, method: string) {
 
 function integer(value: string): number | undefined {
   return /^(?:0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : undefined;
+}
+
+function queryAllowed(params: URLSearchParams, allowed: string[]) {
+  return [...params.keys()].every((key) => allowed.includes(key) && params.getAll(key).length === 1);
+}
+
+function member<T extends string>(values: readonly T[], input: string): input is T {
+  return (values as readonly string[]).includes(input);
+}
+
+function decodedId(raw: string) {
+  try {
+    const id = decodeURIComponent(raw);
+    if (id && id.length <= 1500 && !/[/\\\u0000-\u001f\u007f]/.test(id)) return id;
+  } catch { /* invalid percent encoding */ }
 }
 
 function availableSecret(secret: Secret | undefined) {
@@ -88,7 +104,9 @@ export async function startWebConsole(options: WebConsoleOptions) {
     !Number.isSafeInteger(sessionTtlMs) || sessionTtlMs < 1 || sessionTtlMs > maxTimeout) {
     throw new Error("invalid_web_console_options");
   }
-  const sources = [options.operatorSecret, ...(options.redactionSecrets ?? [])];
+  // A rotated relay credential is observed on each successful login, like the viewer and operator references.
+  const sources = [options.operatorSecret, options.relayRedaction?.startupSecret, options.relayRedaction?.refresh,
+    ...(options.redactionSecrets ?? [])];
   const resolvedSecrets = new Set<string>();
   function registerRedactionSecret(secret: string | undefined) {
     if (secret) resolvedSecrets.add(secret);
@@ -96,18 +114,36 @@ export async function startWebConsole(options: WebConsoleOptions) {
   for (const source of [viewerSecret, ...sources]) {
     if (typeof source === "string") registerRedactionSecret(source);
   }
-  const reader = openWebReader({ ...options, viewerSecret: undefined, redactionSecrets: () => [...resolvedSecrets] });
+  const { stateDir, statePath, eventsPath, now, discordGuildId } = options;
+  const reader = openWebReader({ stateDir, statePath, eventsPath, now, discordGuildId, redactionSecrets: () => [...resolvedSecrets] });
   const cursorKey = randomBytes(32);
   function cursorSignature(scope: string, payload: string) {
     return createHmac("sha256", cursorKey).update(scope).update("\0").update(payload).digest();
   }
   function pageCursor(raw: string | null, scope: string, size: number) {
     if (raw === null) return;
-    const match = /^([0-9.]{1,70})\.([A-Za-z0-9_-]{43})$/.exec(raw);
-    if (!match || !timingSafeEqual(cursorSignature(scope, match[1]), Buffer.from(match[2], "base64url"))) throw new InvalidPageCursor();
-    const cursor = match[1].split(".").map(integer);
-    if (cursor.length !== size || !cursor.every((part) => part !== undefined)) throw new InvalidPageCursor();
+    const match = /^([0-9.-]{1,90})\.([A-Za-z0-9_-]{43})$/.exec(raw);
+    if (!match) throw new InvalidPageCursor();
+    const signature = Buffer.from(match[2], "base64url");
+    if (signature.toString("base64url") !== match[2] || !timingSafeEqual(cursorSignature(scope, match[1]), signature)) throw new InvalidPageCursor();
+    const cursor = match[1].split(".").map((part) => part.startsWith("-") ? -(integer(part.slice(1)) ?? NaN) : integer(part));
+    if (cursor.length !== size || !cursor.every((part): part is number => Number.isSafeInteger(part))) throw new InvalidPageCursor();
     return cursor;
+  }
+  function sendPage<T extends { nextCursor: number[] | null }>(response: ServerResponse, params: URLSearchParams,
+    scope: string, size: number, read: (page: { cursor?: number[]; limit: number }) => T | undefined, defaultLimit = 30) {
+    const limit = integer(params.get("limit") ?? String(defaultLimit));
+    if (!limit) return error(response, 400, "invalid_view_parameters");
+    try {
+      const result = read({ cursor: pageCursor(params.get("cursor"), scope, size), limit: Math.min(limit, maxPageSize) });
+      if (result === undefined) return error(response, 404, "not_found");
+      const { nextCursor, ...data } = result;
+      const payload = nextCursor?.join(".");
+      return json(response, 200, { ...data, nextCursor: payload ? `${payload}.${cursorSignature(scope, payload).toString("base64url")}` : null });
+    } catch (cause) {
+      if (cause instanceof InvalidPageCursor) return error(response, 400, "invalid_view_cursor");
+      throw cause;
+    }
   }
   const stream = createWebStream(reader, options);
   const sessions = new Map<string, Session>();
@@ -253,37 +289,67 @@ export async function startWebConsole(options: WebConsoleOptions) {
         const ids = request.headersDistinct["last-event-id"];
         return events(response, session, token, ids ? (ids.length === 1 ? ids[0] : "invalid") : url.searchParams.get("cursor"));
       }
-      const view = /^\/v1\/view\/(buckets|transactions)\/([^/]+)\/(context|transcript)$/.exec(path);
+      const params = url.searchParams;
+      const pageKeys = ["cursor", "limit"];
+      if (path === "/v1/view/timeline") {
+        const requested = params.get("types")?.split(",") ?? timelineTypes;
+        const types = timelineTypes.filter((type) => requested.includes(type));
+        if (!queryAllowed(params, [...pageKeys, "types"]) || types.length !== requested.length) return error(response, 400, "invalid_view_parameters");
+        return sendPage(response, params, JSON.stringify(["timeline", ...types]), 3, (page) => reader.timeline(types, page));
+      }
+      if (path === "/v1/view/inbox") {
+        const filter = params.get("filter") ?? "all";
+        if (!queryAllowed(params, [...pageKeys, "filter"]) || !member(inboxFilters, filter)) return error(response, 400, "invalid_view_parameters");
+        return sendPage(response, params, `inbox:${filter}`, 1, (page) => reader.inbox(filter, page));
+      }
+      if (path === "/v1/view/transactions") {
+        const status = params.get("status") ?? "all";
+        if (!queryAllowed(params, [...pageKeys, "status"]) || !member(transactionFilters, status)) return error(response, 400, "invalid_view_parameters");
+        return sendPage(response, params, `transactions:${status}`, 2, (page) => reader.transactions(status, page));
+      }
+      if (path === "/v1/view/buckets") {
+        if (!queryAllowed(params, pageKeys)) return error(response, 400, "invalid_view_parameters");
+        return sendPage(response, params, "buckets", 1, reader.buckets);
+      }
+      if (path.startsWith("/v1/view/raw/")) {
+        const match = /^\/v1\/view\/raw\/([^/]+)\/([^/]+)$/.exec(path);
+        const kind = match?.[1] ?? "";
+        const lookup = match && decodedId(match[2]);
+        if (!lookup || !member(rawKinds, kind) || !queryAllowed(params, [])) return error(response, 400, "invalid_view_parameters");
+        const id = reader.resolveRef("raw", lookup, kind);
+        if (id === undefined) return error(response, 404, "not_found");
+        const result = reader.raw(kind, lookup, id);
+        if (result?.invalid) return error(response, 400, "invalid_view_parameters");
+        return result ? json(response, 200, result.data) : error(response, 404, "not_found");
+      }
+      const view = /^\/v1\/view\/(buckets|transactions)\/([^/]+)\/(context|transcript|overview)$/.exec(path);
       if (view) {
         const [, family, rawId, kind] = view;
-        const params = url.searchParams;
-        const limit = integer(params.get("limit") ?? "50");
-        const rawSession = params.get("sessionId") ?? undefined;
-        let lookup: string;
-        try { lookup = decodeURIComponent(rawId); } catch { return error(response, 400, "invalid_view_id"); }
-        if (!limit || params.has("offset") || !lookup || lookup.length > 1500 || /[/\\\u0000]/.test(lookup)) {
+        const bucket = family === "buckets";
+        if (bucket && kind === "context") return error(response, 404, "not_found");
+        const lookup = decodedId(rawId);
+        const workerTranscript = !bucket && kind === "transcript";
+        const allowed = kind === "overview" ? [] : workerTranscript ? [...pageKeys, "sessionId"] : pageKeys;
+        if (!lookup || !queryAllowed(params, allowed)) return error(response, 400, "invalid_view_parameters");
+        const id = reader.resolveRef(bucket ? "buckets" : "transactions", lookup);
+        if (id === undefined) return error(response, 404, "not_found");
+        if (bucket ? !validBucketHour(id) : !id || id.length > 256 || /[/\\\u0000-\u001f\u007f]/.test(id)) {
           return error(response, 400, "invalid_view_parameters");
         }
-        const id = reader.resolveRef(family === "buckets" ? "buckets" : "transactions", lookup);
-        if (id === undefined) return error(response, 404, "not_found");
-        if (!id || id.length > 256 || /[/\\\u0000]/.test(id)) return error(response, 400, "invalid_view_parameters");
-        const workerTranscript = family === "transactions" && kind === "transcript";
-        const sessionId = workerTranscript && rawSession !== undefined ? reader.resolveRef("worker-sessions", rawSession, id) : rawSession;
-        if (rawSession !== undefined && sessionId === undefined) return error(response, 404, "not_found");
-        const scope = JSON.stringify([family, id, kind, sessionId]);
-        try {
-          const page = { cursor: pageCursor(params.get("cursor"), scope, workerTranscript ? 4 : 2), limit: Math.min(limit, maxPageSize) };
-          const result = family === "buckets" ? (kind === "transcript" ? reader.bucketTranscript(id, page) : undefined) :
-            kind === "context" ? reader.transactionContext(id, page) : reader.transactionTranscript(id, page, sessionId);
-          if (result !== undefined) {
-            const { nextCursor, ...data } = result;
-            const payload = nextCursor?.join(".");
-            return json(response, 200, { ...data, nextCursor: payload ? `${payload}.${cursorSignature(scope, payload).toString("base64url")}` : null });
-          }
-        } catch (cause) {
-          if (cause instanceof InvalidPageCursor) return error(response, 400, "invalid_view_cursor");
-          throw cause;
+        if (kind === "overview") {
+          const overview = bucket ? reader.bucketOverview(id) : reader.transactionOverview(id);
+          return overview ? json(response, 200, overview) : error(response, 404, "not_found");
         }
+        const rawSession = params.get("sessionId");
+        const sessionId = rawSession === null ? undefined : reader.resolveRef("worker-sessions", rawSession, id);
+        if (rawSession !== null && sessionId === undefined) return error(response, 404, "not_found");
+        if (sessionId !== undefined && (!sessionId || sessionId.length > 256 || /[/\\\u0000-\u001f\u007f]/.test(sessionId))) {
+          return error(response, 400, "invalid_view_parameters");
+        }
+        const scope = JSON.stringify([family, id, kind, sessionId]);
+        const cursorSize = workerTranscript ? 4 : kind === "context" ? 3 : 2;
+        return sendPage(response, params, scope, cursorSize, (page) => bucket ? reader.bucketTranscript(id, page) :
+          kind === "context" ? reader.transactionContext(id, page) : reader.transactionTranscript(id, page, sessionId), kind === "context" ? 50 : 30);
       }
     }
     return error(response, 404, "not_found");

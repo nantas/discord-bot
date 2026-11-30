@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
 import fs, { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { request as httpRequest, ServerResponse } from "node:http";
@@ -9,13 +10,16 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { createContext, Script } from "node:vm";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { openDurableCallbacks } from "../durable_callbacks.ts";
 import type { DurableRuntime } from "../durable_runtime.ts";
 import { DurableStore } from "../durable_store.ts";
 import { stableKey } from "../event_router.ts";
 import { EventStore, type RouteIntent } from "../event_store.ts";
-import { readNativeConfig, resolveOperatorSecret } from "../native_config.ts";
+import { readNativeConfig, resolveOperatorSecret, resolveSecret } from "../native_config.ts";
+import { openProjectAgent } from "../project_agent.ts";
+import { loadProjectPrompts } from "../project_prompts.ts";
 import type { WebConsoleOptions } from "./server.ts";
 import { renderWebConsolePage } from "./ui.ts";
 
@@ -37,17 +41,22 @@ const sqliteProbe = `data:text/javascript,${encodeURIComponent(`
   import { DatabaseSync as NativeDatabaseSync } from "node:sqlite";
   export const opened = new Map();
   export const payloadReads = [];
+  export const queryPlans = [];
+  export const inspectedPaths = new Set();
   export class DatabaseSync extends NativeDatabaseSync {
     constructor(path, options) {
       super(path, options);
       opened.set(path, options?.readOnly);
+      this.path = path;
     }
     prepare(sql) {
       const statement = super.prepare(sql);
-      if (!sql.includes('s.rowid')) return statement;
+      const inspect = inspectedPaths.has(this.path) && /^(SELECT t[.]rowid|SELECT .* AS stamp, s[.]rowid)/.test(sql.trim());
+      if (!inspect && !sql.includes('s.rowid')) return statement;
       for (const method of ['all', 'get']) {
         const read = statement[method].bind(statement);
         statement[method] = (...args) => {
+          if (inspect) queryPlans.push(super.prepare('EXPLAIN QUERY PLAN ' + sql).all(...args).map(({ detail }) => detail));
           const result = read(...args);
           for (const row of Array.isArray(result) ? result : [result]) {
             for (const field of ['content', 'document']) {
@@ -67,7 +76,9 @@ const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
   return nextResolve(specifier, context);
 } });
 const { startWebConsole } = await import("./server.ts").finally(() => hooks.deregister());
-const { opened, payloadReads } = await import(sqliteProbe) as { opened: Map<string, boolean | undefined>; payloadReads: number[] };
+const { opened, payloadReads, queryPlans, inspectedPaths } = await import(sqliteProbe) as {
+  opened: Map<string, boolean | undefined>; payloadReads: number[]; queryPlans: string[][]; inspectedPaths: Set<string>;
+};
 
 function temporaryDirectory(t: TestContext) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "discord-web-")));
@@ -139,7 +150,8 @@ test("console binds only to IPv4 loopback and enforces viewer HTTP boundaries", 
     await assert.rejects(startWebConsole({ host, port: 0, stateDir, statePath: ":memory:", viewerSecret: viewer }), /invalid_web_console_host/);
   }
   const web = await consoleFixture(t, stateDir);
-  const paths = ["/", snapshotPath, eventsPath, bucketPath, contextPath, transcriptPath];
+  const paths = ["/", snapshotPath, eventsPath, bucketPath, contextPath, transcriptPath, "/v1/view/timeline",
+    "/v1/view/inbox", "/v1/view/transactions", "/v1/view/buckets", `/v1/view/buckets/${hour}/overview`, "/v1/view/raw/inbox/1"];
   for (const path of paths) {
     const response = await web.request(path);
     assert.equal(response.status, 401, path);
@@ -344,6 +356,9 @@ test("snapshot and paginated views expose committed SQLite and worker records wi
   const delivered = { ...intent.event, eventKey: "follow-up-edit", action: "edited" };
   f.events.deliver(binding, intent.ref, intent.state, delivered, { ...intent.pointer, action: "edited" }, 1);
   f.events.ackDelivery(f.events.pendingDeliveries()[0]);
+  const eventTime = new Date(time).toISOString();
+  f.events.db.prepare("UPDATE event_routes SET created_at = ? WHERE requestId = ?").run(eventTime, tx.requestId);
+  f.events.db.prepare("UPDATE event_deliveries SET created_at = ? WHERE transactionId = ?").run(eventTime, tx.transactionId);
   f.events.db.prepare("INSERT INTO transaction_capabilities VALUES (?, 1, 'execution', ?, ?, '[]')")
     .run(tx.transactionId, tx.sessionId, Buffer.from(digest, "hex"));
   f.events.db.prepare("INSERT INTO callback_receipts VALUES (?, 'callback-record', ?, 'execution', ?, 1, ?, 0)")
@@ -399,11 +414,11 @@ test("snapshot and paginated views expose committed SQLite and worker records wi
   assert.deepEqual(bucket.items[0].content, { text: "Nested task message" });
   const context = await collectPages<{ kind: string; content: Record<string, unknown> }>(web, contextPath, headers);
   assert.deepEqual(context.items.map(({ kind }) => kind),
-    ["approval", "callback", "delivery", "eventCallback", "eventCallback", "eventCallback", "route", "subscription", "subscription"]);
-  assert.equal(context.items[0].content.approvalId, approval.approvalId);
-  assert.equal(context.items[0].content.question, "Review the planned change?");
-  assert.equal(context.items[1].content.requestId, "callback-record");
-  assert.ok(!Object.hasOwn(context.items[1].content, "digest"));
+    ["callback", "approval", "delivery", "route", "eventCallback", "eventCallback", "eventCallback", "subscription", "subscription"]);
+  assert.equal(context.items[1].content.approvalId, approval.approvalId);
+  assert.equal(context.items[1].content.question, "Review the planned change?");
+  assert.equal(context.items[0].content.requestId, "callback-record");
+  assert.ok(!Object.hasOwn(context.items[0].content, "digest"));
   const contextMetadata = await readJson<{ transaction: { envelope: { event: { eventKey: string } }; observed: { labels: string[] } } }>(web, contextPath, headers);
   assert.equal(contextMetadata.transaction.envelope.event.eventKey, "event-active");
   assert.deepEqual(contextMetadata.transaction.observed.labels, ["type:task"]);
@@ -434,11 +449,13 @@ test("snapshot and paginated views expose committed SQLite and worker records wi
 });
 
 type Snapshot = {
-  cursor: number;
+  cursor: { persisted: number; acknowledged: number };
+  streamCursor: number;
   currentHour: string;
   bucket: { hour: string; ref: string } | null;
   buckets: { hour: string; ref: string }[];
-  ledger: { version: number; entries: { transactionId: string; phase: string; summary: string }[] };
+  ledger: { version: number; entries: { transactionId: string; phase: string; summary: string; ref: string;
+    repository: string; objectKind: string; objectNumber: number; githubUrl: string | null; terminalName: string | null }[] };
   transactions: { transactionId: string; ref: string; phase: string; status: string; approvalCount: number; summary: string }[];
   subscriptions: { subscriptionId: string }[];
   historicalSubscriptions: { subscriptionId: string }[];
@@ -446,11 +463,665 @@ type Snapshot = {
   recentDeliveries: { eventKey: string; receipt: { eventKey: string } }[];
 };
 
+test("inbox separates match outcome, successful delivery ACK, routing, and ignored pointers", async (t) => {
+  const f = storeFixture(t);
+  const { tx, intent } = f.admit("inbox-target");
+  f.events.db.exec("UPDATE event_cursor SET persisted = 9, acknowledged = 7");
+  const insert = f.events.db.prepare(`INSERT INTO event_inbox
+    (position, sequence, deliveryId, repositoryId, objectKind, objectNumber, pointer, status, event, match_outcome, created_at)
+    VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`);
+  const pointer = { ...intent.pointer, diagnostic: `Bearer ${"a".repeat(28)} ${viewer}`, nested: { token: "private-record" } };
+  const fixtures = [
+    [1, "processed", "subscribed", "acked"], [2, "processed", "unsubscribed", "routed"],
+    [3, "processed", "already_delivered", "unacked"], [4, "processed", "already_delivered", "stale-ack"],
+    [5, "untrusted", null, null], [6, "pending", null, null], [7, "ignored", null, null],
+    [8, "processed", null, "legacy-sub"], [9, "processed", null, "legacy-route"],
+    [10, "duplicate", null, null], [11, "object_gone", null, null],
+  ] as const;
+  for (const [position, status, outcome, eventKey] of fixtures) {
+    const object = status === "ignored" ? { kind: "repository" } : pointer.object;
+    insert.run(position, position, `delivery-${position}`, object.kind, "number" in object ? object.number : null,
+      JSON.stringify({ ...pointer, object, deliveryId: `delivery-${position}` }), status,
+      eventKey ? JSON.stringify({ ...intent.event, eventKey }) : null, outcome, position === 1 ? new Date(time).toISOString() : null);
+  }
+  const delivery = f.events.db.prepare(`INSERT INTO event_deliveries
+    (deliveryRequestId, transactionId, eventKey, payload, ordering, receipt, stale, acked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+  for (const [index, eventKey, acknowledged, stale] of [[1, "acked", true, 0], [3, "unacked", false, 0],
+    [4, "stale-ack", true, 1], [8, "legacy-sub", false, 0]] as const) {
+    delivery.run(`request-${index}`, tx.transactionId, eventKey, JSON.stringify({ ...intent, pointer }), index,
+      acknowledged ? JSON.stringify({ eventKey }) : null, stale, index === 1 ? hour : null);
+  }
+  const route = f.events.db.prepare(`INSERT INTO event_routes (routeKey, eventKey, requestId, payload, action, status)
+    VALUES (?, ?, ?, ?, 'CONSULT', 'complete')`);
+  route.run("route-2", "routed", "route-request-2", JSON.stringify(intent));
+  route.run("route-9", "legacy-route", "route-request-9", JSON.stringify(intent));
+  const web = await consoleFixture(t, f.stateDir);
+  const headers = await web.signIn();
+  type Inbox = { position: number; timestamp: string; status: string; matchOutcome: string | null; rawUrl: string;
+    deliveries: { transactionId: string; transactionRef: string; acknowledged: boolean; stale: boolean; ackedAt: string | null;
+      rawUrl: string }[];
+    route: { action: string; decision: { route: { matchKind: string } }; rawUrl: string } | null };
+  const path = "/v1/view/inbox";
+  const all = await collectPages<Inbox>(web, path, headers, 2);
+  assert.deepEqual(all.items.map(({ position }) => position), [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+  const page = await readJson<Page<Inbox> & { hasMore: boolean; cursor: Snapshot["cursor"] }>(web, `${path}?limit=1`, headers);
+  assert.equal(page.hasMore, true);
+  assert.deepEqual(page.cursor, { persisted: 9, acknowledged: 7 });
+  assert.deepEqual(Object.fromEntries(all.items.map((item) => [item.position, item.matchOutcome])), {
+    1: "subscribed", 2: "unsubscribed", 3: "already_delivered", 4: "already_delivered", 5: "untrusted", 6: null,
+    7: null, 8: "subscribed", 9: "unsubscribed", 10: "duplicate", 11: "stale",
+  });
+  const byPosition = new Map(all.items.map((item) => [item.position, item]));
+  assert.equal(byPosition.get(7)?.status, "ignored");
+  assert.equal(byPosition.get(6)?.status, "pending");
+  assert.equal(byPosition.get(2)?.timestamp, "2026-01-01T03:00:00.000Z");
+  const ack = byPosition.get(1)!.deliveries[0];
+  assert.deepEqual({ ...ack, rawUrl: undefined, deliveryRequestId: undefined, transactionRef: undefined }, {
+    transactionId: tx.transactionId, acknowledged: true, stale: false, ackedAt: hour, rawUrl: undefined, deliveryRequestId: undefined,
+    transactionRef: undefined,
+  });
+  assert.match(ack.transactionRef!, /^~1\.[A-Za-z0-9_-]+$/);
+  assert.equal(byPosition.get(3)!.deliveries[0].acknowledged, false);
+  assert.equal(byPosition.get(4)!.deliveries[0].stale, true);
+  const decision = byPosition.get(2)!.route!;
+  assert.equal(decision.action, "CONSULT");
+  assert.equal(decision.decision.route.matchKind, "matrix");
+  for (const [filter, positions] of Object.entries({ subscribed: [8, 1], unsubscribed: [9, 2], delivered: [1], attention: [11, 5, 4] })) {
+    const result = await collectPages<Inbox>(web, `${path}?filter=${filter}`, headers);
+    assert.deepEqual(result.items.map(({ position }) => position), positions, filter);
+  }
+  const summary = await readJson<Snapshot & { inboxCounts: unknown }>(web, snapshotPath, headers);
+  assert.deepEqual(summary.cursor, page.cursor);
+  assert.deepEqual(summary.inboxCounts, { total: 11, subscribed: 2, unsubscribed: 2, pending: 1, delivered: 1, attention: 3 });
+  assert.equal(byPosition.get(1)!.rawUrl, "/v1/view/raw/inbox/1");
+  const raw = await readJson<{ pointer: Record<string, unknown> }>(web, byPosition.get(1)!.rawUrl, headers);
+  assert.equal(raw.pointer.diagnostic, "[REDACTED] [REDACTED]");
+  assert.deepEqual(raw.pointer.nested, {});
+  const rawDelivery = await readJson<{ deliveryRequestId: string }>(web, ack.rawUrl, headers);
+  assert.equal(rawDelivery.deliveryRequestId, "request-1");
+  const rawRoute = await readJson<{ routeKey: string }>(web, decision.rawUrl, headers);
+  assert.equal(rawRoute.routeKey, "route-2");
+  for (const invalid of [`${path}?filter=unknown`, `${path}?filter=all&filter=all`, pagePath(`${path}?filter=subscribed`, page.nextCursor),
+    "/v1/view/raw/inbox/01", "/v1/view/raw/inbox/a%2Fb", "/v1/view/raw/unknown/1", "/v1/view/raw/inbox/1?token=ignored"]) {
+    assert.equal((await web.request(invalid, { headers })).status, 400, invalid);
+  }
+  assert.equal((await web.request("/v1/view/raw/inbox/999", { headers })).status, 404);
+  const rawResponse = await web.request(byPosition.get(1)!.rawUrl, { headers });
+  assert.match(rawResponse.headers.get("content-security-policy") ?? "", /default-src 'none'/);
+  for (const endpoint of [path, byPosition.get(1)!.rawUrl]) {
+    assert.equal((await web.request(endpoint, { headers, method: "POST" })).status, 405);
+    assert.equal((await web.request(endpoint, { headers: { ...headers, origin: "https://example.test" } })).status, 403);
+  }
+});
+
+test("timeline and list pages clamp limits, keep tied timestamps stable, and reject cross-view cursors", async (t) => {
+  const f = storeFixture(t);
+  const { tx, intent } = f.admit("active");
+  f.admit("queued");
+  f.store.phase(tx, "Running", "running", "Working on the issue", null, null);
+  const waiting = f.admit("waiting").tx;
+  f.store.phase(waiting, "Review", "waiting-approval", "Needs approval", null, "Check scope");
+  const blocked = f.admit("blocked").tx;
+  f.store.phase(blocked, "Recovery", "waiting-human", "Needs help", null, "Runner unavailable");
+  const done = f.admit("done").tx;
+  f.store.phase(done, "Finish", "completed", "Concluded", null, null);
+  f.store.touchBucket();
+  f.events.db.exec(`INSERT INTO hourly_buckets VALUES ('2026-01-01T02:00:00Z', NULL, 0, ${time - 3600_000})`);
+  const pointer = JSON.stringify({ ...intent.pointer, receivedAt: new Date(time).toISOString() });
+  f.events.db.prepare(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < 116)
+    INSERT INTO event_inbox (position, sequence, deliveryId, repositoryId, objectKind, objectNumber, pointer, status, created_at)
+    SELECT i, i, 'delivery-' || i, 1, 'issue', 42, ?, 'pending', CASE WHEN i % 2 = 0 THEN ? END FROM ids`)
+    .run(pointer, new Date(time).toISOString());
+  f.events.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering)
+    VALUES ('delivery-one', 'active', 'event-one', ?, 1)`).run(JSON.stringify({ ...intent, pointer: JSON.parse(pointer) }));
+  f.events.db.prepare(`INSERT INTO transaction_effects (key, transactionId, kind, target, receipt, created_at)
+    VALUES ('discord-one', 'active', 'discord-send', 'channel', 'complete', ?)`).run(time);
+  f.events.db.prepare(`INSERT INTO callback_receipts (transactionId, requestId, digest, role, sessionId, generation, receipt, created_at)
+    VALUES ('active', 'callback-one', 'secret-digest', 'execution', ?, 1, '{}', ?)`).run(tx.sessionId, time);
+  const web = await consoleFixture(t, f.stateDir);
+  const headers = await web.signIn();
+  type Entry = { id: string; category: string; timestamp: string; rawUrl: string; title: string };
+  const timelinePath = "/v1/view/timeline";
+  for (const path of [timelinePath, "/v1/view/inbox"]) {
+    assert.equal((await readJson<Page<Entry>>(web, path, headers)).items.length, 30);
+    const max = await readJson<Page<Entry> & { hasMore: boolean }>(web, `${path}?limit=1000`, headers);
+    assert.equal(max.items.length, 100);
+    assert.equal(max.hasMore, true);
+    const last = await readJson<Page<Entry> & { hasMore: boolean }>(web, pagePath(path, max.nextCursor, 100), headers);
+    assert.equal(last.items.length, path === timelinePath ? 26 : 16);
+    assert.equal(last.nextCursor, null);
+    assert.equal(last.hasMore, false);
+  }
+  const result = await collectPages<Entry>(web, timelinePath, headers, 9);
+  assert.equal(new Set(result.items.map(({ id }) => id)).size, 126);
+  assert.deepEqual(result.items.slice(0, 9).map(({ category }) => category),
+    ["bucket", "message", "message", "transaction", "transaction", "transaction", "transaction", "transaction", "delivery"]);
+  assert.ok(result.items.slice(0, -1).every(({ timestamp, title }) => timestamp === "2026-01-01T03:45:00.000Z" && !!title));
+  assert.equal(result.items.at(-1)?.timestamp, "2026-01-01T02:45:00.000Z");
+  assert.deepEqual(result.items.filter(({ category }) => category === "inbox").map(({ rawUrl }) => Number(rawUrl.split("/").at(-1))),
+    Array.from({ length: 116 }, (_, index) => 116 - index));
+  for (const entry of result.items.slice(0, 9)) await readJson(web, entry.rawUrl, headers);
+  const selection = await collectPages<Entry>(web, `${timelinePath}?types=delivery,message`, headers);
+  assert.deepEqual(selection.items.map(({ category }) => category), ["message", "message", "delivery"]);
+  const firstCursor = result.pages[0].nextCursor!;
+  assert.equal((await web.request(pagePath(`${timelinePath}?types=inbox`, firstCursor), { headers })).status, 400);
+  const base64url = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const alternate = firstCursor.slice(0, -1) + base64url[base64url.indexOf(firstCursor.at(-1)!) + 1];
+  assert.equal((await web.request(pagePath(timelinePath, alternate), { headers })).status, 400);
+  for (const query of ["types=", "types=inbox,inbox", "types=invalid", "limit=1.5", "limit=0", "limit=01", "cursor="]) {
+    assert.equal((await web.request(`${timelinePath}?${query}`, { headers })).status, 400, query);
+  }
+  const list = "/v1/view/transactions";
+  type TxItem = { transactionId: string; waitingReason: string | null };
+  for (const [status, ids] of Object.entries({ all: ["done", "blocked", "waiting", "queued", "active"],
+    active: ["blocked", "waiting", "queued", "active"], running: ["active"], queued: ["queued"], waiting: ["blocked", "waiting"], completed: ["done"] })) {
+    const transactions = await collectPages<TxItem>(web, `${list}?status=${status}`, headers);
+    assert.deepEqual(transactions.items.map(({ transactionId }) => transactionId), ids, status);
+  }
+  const snapshot = await readJson<Snapshot & { transactionCounts: unknown }>(web, snapshotPath, headers);
+  assert.deepEqual(snapshot.transactionCounts, { total: 5, running: 1, queued: 1, waitingApproval: 1, waitingHuman: 1, completed: 1 });
+});
+
+test("transaction and legacy timeline continuations seek indexed timestamps and tied rowids", async (t) => {
+  const f = storeFixture(t);
+  f.admit("original");
+  const { db } = f.events;
+  // Build old rows before reopening the stores, then verify the upgrade can be repeated.
+  db.exec(`DROP INDEX transactions_updated; DROP INDEX event_inbox_timeline; DROP INDEX event_deliveries_timeline;
+    WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < 6000)
+    INSERT INTO event_inbox (position, deliveryId, repositoryId, objectKind, pointer, status)
+    SELECT i, 'legacy-' || i, 1, 'issue', '{"receivedAt":"2026-01-01T03:45:00Z"}', 'processed' FROM ids;
+    INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering)
+    SELECT 'legacy-' || position, 'original', 'legacy-' || position, '{"pointer":{"receivedAt":"2026-01-01T03:45:00.000Z"}}',
+      position FROM event_inbox;
+    INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering)
+      VALUES ('legacy-broken', 'original', 'legacy-broken', 'malformed pointer', 7000);`);
+  f.admit("first-tie");
+  f.admit("second-tie");
+  db.exec("UPDATE transactions SET updated_at = updated_at - 1 WHERE transactionId = 'original'");
+  new DurableStore(f.events);
+  new DurableStore(f.events);
+  // A malformed legacy payload sorts to the unbounded tail instead of failing the index build.
+  assert.deepEqual(db.prepare(`SELECT coalesce(CAST(round(unixepoch(created_at, 'subsec') * 1000) AS INTEGER),
+    CAST(round(unixepoch(CASE WHEN json_valid(payload) THEN json_extract(payload, '$.pointer.receivedAt') END, 'subsec') * 1000) AS INTEGER),
+    -8640000000000000) AS stamp FROM event_deliveries WHERE deliveryRequestId = 'legacy-broken'`).get()?.stamp,
+    -8640000000000000);
+  assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN ('event_deliveries_timeline', 'event_inbox_timeline', 'transactions_updated') ORDER BY name")
+    .all().map(({ name }) => name), ["event_deliveries_timeline", "event_inbox_timeline", "transactions_updated"]);
+  const web = await consoleFixture(t, f.stateDir);
+  const headers = await web.signIn();
+  const path = join(f.stateDir, "events.sqlite3");
+  inspectedPaths.add(path);
+  t.after(() => inspectedPaths.delete(path));
+  const verifyPlans = (index: string, continuation: boolean) => {
+    const plans = queryPlans.splice(0).flat();
+    assert.ok(plans.length, "expected captured query plans");
+    assert.ok(plans.some((plan) => plan.includes(`USING INDEX ${index}`)), JSON.stringify(plans));
+    assert.ok(plans.every((plan) => !plan.includes("TEMP B-TREE")), JSON.stringify(plans));
+    if (continuation) assert.ok(plans.some((plan) => plan.includes(`USING INDEX ${index}`) && plan.includes("rowid<?")), JSON.stringify(plans));
+  };
+  for (const [category, index] of [["inbox", "event_inbox_timeline"], ["delivery", "event_deliveries_timeline"]]) {
+    const timeline = `/v1/view/timeline?types=${category}`;
+    const first = await readJson<Page<{ id: string }>>(web, pagePath(timeline, null, 1), headers);
+    verifyPlans(index, false);
+    const next = await readJson<Page<{ id: string }>>(web, pagePath(timeline, first.nextCursor, 1), headers);
+    verifyPlans(index, true);
+    assert.equal(first.items[0].id, `${category}:${category === "inbox" ? 1 : 2}:6000`);
+    assert.equal(next.items[0].id, `${category}:${category === "inbox" ? 1 : 2}:5999`);
+  }
+  const transactions = "/v1/view/transactions";
+  const first = await readJson<Page<{ transactionId: string }>>(web, pagePath(transactions, null, 1), headers);
+  verifyPlans("transactions_updated", false);
+  const next = await readJson<Page<{ transactionId: string }>>(web, pagePath(transactions, first.nextCursor, 2), headers);
+  verifyPlans("transactions_updated", true);
+  assert.equal(first.items[0].transactionId, "second-tie");
+  assert.deepEqual(next.items.map((row) => row.transactionId), ["first-tie", "original"]);
+});
+
+test("transaction context pages across Phase callbacks and receipts in chronological keyset order", async (t) => {
+  const f = storeFixture(t);
+  const { tx, intent } = f.admit("active");
+  const { db } = f.events;
+  const launchKey = stableKey("launch", tx.transactionId, tx.generation, null, tx.version);
+  const launchReceipt = { terminal: "worker-launch", boundVersion: tx.version + 1 };
+  db.prepare(`INSERT INTO transaction_effects (key, transactionId, kind, target, receipt, created_at)
+    VALUES (?, ?, 'runner-launch', ?, ?, ?)`).run(launchKey, tx.transactionId, launchReceipt.terminal, JSON.stringify(launchReceipt), time - 1);
+  const approval = f.store.openApproval(tx, "ask-approval", "work", "Review the planned change?", "maintainers", intent.state);
+  const addCallback = db.prepare(`INSERT INTO callback_receipts VALUES (?, ?, 'fixture-digest', 'execution', ?, ?, ?, ?)`);
+  for (let i = 0; i < 30; i++) {
+    const offset = i < 2 ? 2 - i : Math.min(i + 1, 27);
+    addCallback.run(tx.transactionId, `phase-${i}`, tx.sessionId, tx.generation,
+      JSON.stringify({ phase: `Phase ${i}`, status: "running", summary: `Completed step ${i}`, version: i + 1 }), time + offset);
+  }
+  const tiedTime = time + 27;
+  db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering)
+    VALUES ('follow-up', ?, 'follow-up', ?, 1)`).run(tx.transactionId,
+    JSON.stringify({ pointer: { ...intent.pointer, receivedAt: new Date(tiedTime).toISOString() } }));
+  db.prepare(`INSERT INTO approval_audit (approvalId, evidence, reply, outcome, created_at, transactionId)
+    VALUES (?, 'discord-interaction:fixture', 'Plain approval reply', 'recorded', ?, ?)`).run(approval.approvalId, tiedTime + 1, tx.transactionId);
+  db.prepare("INSERT INTO transaction_recovery_audit VALUES (?, 1, 1, '{}', 'Manual recovery evidence', ?)").run(tx.transactionId, tiedTime + 2);
+  f.events.route(intent);
+  db.prepare("UPDATE event_routes SET created_at = ? WHERE requestId = ?").run(new Date(tiedTime + 3).toISOString(), tx.requestId);
+  f.events.subscribe({ ...tx, ...intent.ref, replayAfter: 0, requestId: "subscribe", eventActions: [{ event: "issues", actions: ["edited"] }] });
+
+  const web = await consoleFixture(t, f.stateDir);
+  const headers = await web.signIn();
+  type Entry = { kind: string; position: number; timestamp: number | null; rawUrl?: string; content: Record<string, unknown> };
+  type ContextPage = Page<Entry> & { hasMore: boolean };
+  const first = await readJson<ContextPage>(web, pagePath(contextPath, null, 30), headers);
+  assert.equal(first.items.length, 30);
+  assert.equal(first.hasMore, true);
+  assert.ok(first.nextCursor);
+  const second = await readJson<ContextPage>(web, pagePath(contextPath, first.nextCursor, 30), headers);
+  assert.equal(second.hasMore, false);
+  assert.equal(second.nextCursor, null);
+  const entries = [...first.items, ...second.items];
+  assert.deepEqual(entries.map(({ kind, position, timestamp }) => [kind, position, timestamp]), [
+    ["effect", 1, time - 1], ["approval", 1, time], ["callback", 2, time + 1], ["callback", 1, time + 2],
+    ...Array.from({ length: 28 }, (_, i) => ["callback", i + 3, time + Math.min(i + 3, 27)]),
+    ["delivery", 1, tiedTime], ["approvalAudit", 1, tiedTime + 1], ["recovery", 1, tiedTime + 2], ["route", 1, tiedTime + 3],
+    ["eventCallback", 1, null], ["subscription", 1, null],
+  ]);
+  assert.deepEqual(first.items[0].content.receipt, JSON.stringify(launchReceipt));
+  assert.ok(first.items[0].rawUrl);
+  await readJson(web, first.items[0].rawUrl, headers);
+  assert.equal(second.items[0].content.requestId, "phase-28");
+  const approvalAudit = entries.find(({ kind }) => kind === "approvalAudit")!.content;
+  assert.deepEqual([approvalAudit.reply, approvalAudit.evidence], ["Plain approval reply", "discord-interaction:fixture"]);
+  assert.equal(entries.find(({ kind }) => kind === "recovery")!.content.evidence, "Manual recovery evidence");
+  const crossSourceTie = await readJson<ContextPage>(web, pagePath(contextPath, null, 32), headers);
+  assert.ok(crossSourceTie.nextCursor);
+  assert.deepEqual(crossSourceTie.items, entries.slice(0, 32));
+  const afterTie = await readJson<ContextPage>(web, pagePath(contextPath, crossSourceTie.nextCursor, 32), headers);
+  assert.deepEqual(afterTie.items, entries.slice(32));
+  const untimed = await readJson<ContextPage>(web, pagePath(contextPath, null, 37), headers);
+  assert.ok(untimed.nextCursor);
+  assert.deepEqual((await readJson<ContextPage>(web, pagePath(contextPath, untimed.nextCursor, 37), headers)).items, entries.slice(37));
+  const tampered = `9${first.nextCursor.slice(1)}`;
+  assert.equal((await web.request(pagePath(contextPath, tampered, 30), { headers })).status, 400);
+});
+
+test("the overview backfills legacy Discord approval views and reports pending edits with their original message link", async (t) => {
+  const f = storeFixture(t);
+  const { tx } = f.admit("active");
+  f.admit("unrelated");
+  const approvalId = stableKey("legacy approval");
+  const approvalSend = `approval-message:${approvalId}`;
+  const presentedView = `approval-view:${approvalId}:1`;
+  const approvalEdit = `approval-view:${approvalId}:2`;
+  const pendingEdit = `approval-view:${approvalId}:3`;
+  const mappedEdit = `approval-view:${approvalId}:4`;
+  const blockerSend = `blocker:${tx.transactionId}:3`;
+  const guild = "100000000000000001";
+  const channel = "100000000000000002";
+  const thread = "100000000000000003";
+  const message = "100000000000000004";
+  const { db } = f.events;
+  db.prepare(`INSERT INTO approvals (approvalId, transactionId, generation, version, scope, question, approverGroup, fingerprint, requestedAt)
+    VALUES (?, ?, 1, 2, 'work', 'Approve work?', 'group', 'fingerprint', ?)`).run(approvalId, tx.transactionId, time);
+  const add = db.prepare(`INSERT INTO transaction_effects (key, transactionId, kind, target, receipt, created_at)
+    VALUES (?, NULL, ?, ?, ?, ?)`);
+  add.run(approvalSend, "discord-send", channel, message, time);
+  add.run(presentedView, "discord-approval-view", approvalSend, "presented", time + 1);
+  add.run(approvalEdit, "discord-edit", message, "presented", time + 2);
+  add.run(pendingEdit, "discord-edit", message, null, time + 3);
+  add.run(mappedEdit, "discord-edit", message, null, time + 4);
+  add.run(blockerSend, "discord-send", channel, "blocker-message", time + 5);
+  add.run("blocker:unrelated:5", "discord-send", channel, "other-message", time + 5);
+  add.run("daily-thread:channel:2026-01-01", "discord-thread", channel, thread, time);
+  const map = db.prepare("INSERT INTO discord_message_mappings VALUES (?, ?, ?, ?)");
+  map.run(approvalSend, channel, message, thread);
+  map.run(mappedEdit, channel, message, thread);
+  map.run(blockerSend, channel, "blocker-message", thread);
+  db.prepare(`INSERT INTO callback_receipts VALUES (?, 'worker-phase', 'fixture-digest', 'execution', ?, 1, ?, ?)`).run(
+    tx.transactionId, tx.sessionId, JSON.stringify({ version: 2, phase: "Independent review", status: "running" }), time + 6);
+  new DurableStore(f.events);
+  new DurableStore(f.events);
+  const web = await consoleFixture(t, f.stateDir, { discordGuildId: guild });
+  const headers = await web.signIn();
+  const { transactions } = await readJson<Snapshot>(web, snapshotPath, headers);
+  const detail = `/v1/view/transactions/${transactions.find((row) => row.transactionId === tx.transactionId)!.ref}`;
+  const overviewPath = `${detail}/overview`;
+  assert.equal((await web.request(overviewPath)).status, 401);
+  assert.equal((await web.request(`${overviewPath}?limit=1`, { headers })).status, 400);
+  type Message = { id: string; kind: string; channelId: string | null; messageId: string | null; threadId: string | null;
+    discordUrl: string | null; messageSummary: string; phase?: string; status?: string };
+  type Overview = { transaction: unknown; agentStatus: unknown; sentMessages: Message[]; sentMessagesHasMore: boolean; rawUrl: string };
+  payloadReads.length = 0;
+  const overview = await readJson<Overview>(web, overviewPath, headers);
+  assert.deepEqual(payloadReads, []);
+  const { items, nextCursor: _next, hasMore: _more, ...fields } = await readJson<Overview & Page<{ kind: string }> & { hasMore: boolean }>(web, `${detail}/context`, headers);
+  assert.ok(items.some((row) => row.kind === "approval"));
+  assert.deepEqual(overview, fields);
+  assert.deepEqual(overview.sentMessages.map(({ id, kind, messageId, status }) => [id, kind, messageId, status]), [
+    ["worker-phase", "callback", null, "running"], [blockerSend, "discord-send", "blocker-message", "completed"],
+    [mappedEdit, "discord-edit", message, "completed"], [pendingEdit, "discord-edit", message, "pending"],
+    [approvalEdit, "discord-edit", message, "completed"], [presentedView, "discord-approval-view", message, "completed"],
+    [approvalSend, "discord-send", message, "completed"],
+  ]);
+  const pending = overview.sentMessages.find(({ id }) => id === pendingEdit)!;
+  assert.deepEqual([pending.channelId, pending.threadId, pending.discordUrl],
+    [channel, thread, `https://discord.com/channels/${guild}/${thread}/${message}`]);
+  const callback = overview.sentMessages[0];
+  assert.deepEqual([callback.phase, callback.status, callback.messageSummary], ["Independent review", "running", "Independent review"]);
+  assert.equal(overview.sentMessagesHasMore, false);
+});
+
+test("worker summaries find late directory entries and skip scans on direct and cached reads", async (t) => {
+  const f = storeFixture(t);
+  const { tx } = f.admit("active");
+  const message = (content: string) => ({ type: "message", message: { role: "assistant", content } });
+  for (let i = 0; i < 4096; i++) f.worker(tx.transactionId, `old-${i}`, message(`Historical summary ${i}`));
+  const { directory, path } = f.worker(tx.transactionId, tx.piSession, message("Current worker summary"));
+  const prefixed = join(directory, `2026-01-01_${tx.piSession}.jsonl`);
+  const web = await consoleFixture(t, f.stateDir);
+  const headers = await web.signIn();
+  const summary = async () => (await readJson<{ latestWorkerSummary: string | null }>(
+    web, "/v1/view/transactions/active/overview", headers)).latestWorkerSummary;
+  const openDirectory = fs.opendirSync;
+  const opendir = t.mock.method(fs, "opendirSync", (...args: Parameters<typeof openDirectory>) => {
+    const entries = openDirectory(...args);
+    if (args[0] === directory) {
+      const readEntry = entries.readSync.bind(entries);
+      let current: ReturnType<typeof readEntry> = null;
+      t.mock.method(entries, "readSync", () => {
+        // Put the real current entry last, independently of filesystem iteration order.
+        let entry = readEntry();
+        if (entry && join(directory, entry.name) === prefixed) {
+          current = entry;
+          entry = readEntry();
+        }
+        if (entry || !current) return entry;
+        const last = current;
+        current = null;
+        return last;
+      });
+    }
+    return entries;
+  });
+  const readdir = t.mock.method(fs, "readdirSync");
+  syncBuiltinESMExports();
+  t.after(() => { opendir.mock.restore(); readdir.mock.restore(); syncBuiltinESMExports(); });
+  const scans = () => [opendir, readdir].map((mock) => mock.mock.calls.filter(({ arguments: args }) => args[0] === directory).length);
+
+  assert.equal(await summary(), "Current worker summary");
+  assert.deepEqual(scans(), [0, 0]);
+  renameSync(path, prefixed);
+  assert.equal(await summary(), "Current worker summary");
+  assert.deepEqual(scans(), [1, 0]);
+  appendFileSync(prefixed, JSON.stringify(message("New worker summary")) + "\n");
+  for (let i = 0; i < 3; i++) assert.equal(await summary(), "New worker summary");
+  assert.deepEqual(scans(), [1, 0]);
+
+  const outside = join(f.stateDir, "outside.jsonl");
+  renameSync(prefixed, outside);
+  symlinkSync(outside, prefixed);
+  assert.equal(await summary(), null);
+  assert.deepEqual(scans(), [2, 0]);
+
+  f.events.db.prepare("UPDATE transactions SET piSession = ? WHERE transactionId = ?").run("new-session", tx.transactionId);
+  f.worker(tx.transactionId, "new-session", message("New generation summary"));
+  assert.equal(await summary(), "New generation summary");
+  assert.deepEqual(scans(), [2, 0]);
+});
+
+test("transaction views link Discord effects and callbacks and summarize the worker transcript", async (t) => {
+  const f = storeFixture(t);
+  const { tx } = f.admit("active");
+  f.admit("failed-launch");
+  f.admit("terminal-only");
+  f.events.db.exec("UPDATE transactions SET terminal = 'hc-live', terminalName = 'live' WHERE transactionId = 'terminal-only'");
+  const addEffect = f.events.db.prepare(`INSERT INTO transaction_effects
+    (key, transactionId, kind, target, receipt, created_at, message_summary) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  addEffect.run("launch", "active", "runner-launch", "hc-worker", '{"terminal":"worker-1","boundVersion":2}', time, null);
+  addEffect.run("upcoming", "active", "runner-launch", "hc-unconfirmed", null, time + 10, null);
+  addEffect.run("failed", "failed-launch", "runner-launch", "hc-failed", '{"started":false}', time, null);
+  addEffect.run("send", "active", "discord-send", "channel", "message-1", time + 1, `Sent update ${viewer}`);
+  addEffect.run("edit", "active", "discord-edit", "channel", "message-1", time + 2, "Edited update");
+  addEffect.run("thread", "active", "discord-thread", "channel", "thread-1", time + 3, "Opened thread");
+  addEffect.run("unresolved", "active", "discord-send", "channel", null, time + 4, "Unconfirmed send");
+  addEffect.run("other", "active", "work", "channel", "receipt", time + 4, "Different effect");
+  f.events.db.exec(`INSERT INTO discord_message_mappings (key, channel_id, message_id, thread_id) VALUES
+    ('send', 'channel', 'message-1', 'thread-1'), ('edit', 'channel', 'message-1', 'thread-1'), ('thread', 'channel', 'anchor', 'thread-1');`);
+  f.events.db.prepare(`INSERT INTO callback_receipts (transactionId, requestId, digest, role, sessionId, generation, receipt, created_at)
+    VALUES (?, 'worker-phase', 'fixture-digest', 'execution', ?, 1, ?, ?)`).run(tx.transactionId, tx.sessionId,
+    JSON.stringify({ phase: "Independent review", status: "running", summary: `Worker reported ${operator}`, cookie: "private-cookie" }), time + 4);
+  f.worker(tx.transactionId, tx.piSession, ...Array.from({ length: 110 }, (_, i) => ({ type: "message", message: {
+    role: "assistant", timestamp: time + i, content: [{ type: "text", text: `Result ${i} ${viewer}` }, { type: "toolCall", name: "inspect" }],
+  }, callbackToken: "hidden-token" })));
+  const web = await consoleFixture(t, f.stateDir);
+  const headers = await web.signIn();
+  type Tx = { transactionId: string; agentLaunched: boolean; messageCount: number; rawUrl: string };
+  const list = await readJson<Page<Tx>>(web, "/v1/view/transactions", headers);
+  assert.deepEqual(list.items.map(({ transactionId, agentLaunched, messageCount }) => [transactionId, agentLaunched, messageCount]),
+    [["terminal-only", true, 0], ["failed-launch", false, 0], ["active", true, 5]]);
+  type Sent = { id: string; kind: string; status: string; channelId: string | null; messageId: string | null; threadId: string | null;
+    messageSummary: string; rawUrl: string };
+  const context = await readJson<{ agentStatus: unknown; sentMessages: Sent[]; rawUrl: string }>(web, contextPath, headers);
+  assert.deepEqual(context.agentStatus, { launched: true, terminal: "worker-1", terminalName: "hc-worker", launchReceiptAt: time,
+    latestDiscordUrl: null });
+  assert.deepEqual(context.sentMessages.map(({ id, kind, channelId, messageId, threadId, messageSummary }) =>
+    [id, kind, channelId, messageId, threadId, messageSummary]), [
+    ["worker-phase", "callback", null, null, null, "Worker reported [REDACTED]"],
+    ["unresolved", "discord-send", null, null, null, "Unconfirmed send"],
+    ["thread", "discord-thread", "channel", "anchor", "thread-1", "Opened thread"],
+    ["edit", "discord-edit", "channel", "message-1", "thread-1", "Edited update"],
+    ["send", "discord-send", "channel", "message-1", "thread-1", "Sent update [REDACTED]"],
+  ]);
+  const callback = await readJson<{ receipt: Record<string, unknown> }>(web, context.sentMessages[0].rawUrl, headers);
+  assert.equal(callback.receipt.summary, "Worker reported [REDACTED]");
+  assert.ok(!Object.hasOwn(callback, "digest") && !Object.hasOwn(callback.receipt, "cookie"));
+  assert.equal(context.sentMessages[1].status, "pending");
+  const effect = await readJson<{ key: string; message_summary: string }>(web, context.sentMessages[4].rawUrl, headers);
+  assert.deepEqual([effect.key, effect.message_summary], ["send", "Sent update [REDACTED]"]);
+  assert.equal(context.rawUrl, list.items[2].rawUrl);
+  assert.equal((await readJson<{ transactionId: string }>(web, context.rawUrl, headers)).transactionId, "active");
+  type WorkerMessage = { role: string; kind: string; timestamp: number; preview: string; toolNames: string[]; rawUrl: string };
+  const first = await readJson<Page<WorkerMessage>>(web, transcriptPath, headers);
+  assert.equal(first.items.length, 30);
+  const message = first.items[1];
+  const { role, kind, timestamp, preview: text, toolNames } = message;
+  assert.deepEqual({ role, kind, timestamp, text, toolNames }, {
+    role: "assistant", kind: "message", timestamp: time, text: "Result 0 [REDACTED]", toolNames: ["inspect"],
+  });
+  const raw = await readJson<{ record: Record<string, unknown> }>(web, message.rawUrl, headers);
+  assert.ok(JSON.stringify(raw.record).includes("Result 0 [REDACTED]"));
+  assert.ok(!Object.hasOwn(raw.record, "callbackToken"));
+  const max = await readJson<Page<WorkerMessage>>(web, `${transcriptPath}?limit=1000`, headers);
+  assert.equal(max.items.length, 100);
+  const tail = await readJson<Page<WorkerMessage>>(web, pagePath(transcriptPath, max.nextCursor, 100), headers);
+  assert.equal(tail.items.length, 11);
+  assert.equal(tail.items[0].preview, "Result 99 [REDACTED]");
+  assert.equal(tail.nextCursor, null);
+});
+
+test("transaction navigation exposes validated action targets and the current worker's latest text", async (t) => {
+  const f = storeFixture(t);
+  const { tx, intent } = f.admit("active");
+  f.admit("unsafe");
+  const { db } = f.events;
+  db.exec(`UPDATE transactions SET terminal = 'lab/t17', terminalName = 'Worker 17' WHERE transactionId = 'active';
+    UPDATE transactions SET terminal = '-n; touch unsafe', repository = 'owner/..' WHERE transactionId = 'unsafe';`);
+  const guild = "100000000000000001";
+  const channel = "100000000000000002";
+  const thread = "100000000000000003";
+  const message = "100000000000000004";
+  const add = db.prepare(`INSERT INTO transaction_effects (key, transactionId, kind, target, receipt, created_at)
+    VALUES (?, 'active', ?, 'scene', ?, ?)`);
+  add.run("approval", "discord-approval", "sent", time);
+  add.run("progress", "discord-progress", JSON.stringify({ channelId: channel, threadId: thread, messageId: message }), time + 4);
+  add.run("mapped", "presentation", null, time + 1);
+  add.run("receipt", "notification", JSON.stringify({ channelId: channel }), time + 2);
+  add.run("unsafe-link", "discord-progress", JSON.stringify({ channelId: channel, messageId: "../bad" }), time + 5);
+  add.run("number-id", "discord-progress", `{"channelId":"${channel}","messageId":100000000000000005}`, time + 6);
+  db.prepare("INSERT INTO discord_message_mappings VALUES (?, ?, ?, NULL)").run("approval", channel, message);
+  db.prepare("INSERT INTO discord_message_mappings VALUES (?, ?, ?, NULL)").run("mapped", channel, message);
+  db.prepare(`INSERT INTO event_inbox (position, deliveryId, repositoryId, objectKind, pointer, status)
+    VALUES (1, ?, 1, 'pull_request', ?, 'pending')`).run(intent.pointer.deliveryId,
+    JSON.stringify({ ...intent.pointer, object: { kind: "pull_request", number: 23 } }));
+  const worker = f.worker(tx.transactionId, tx.piSession, { type: "message", message: { role: "assistant", content: "a".repeat(400_000) } },
+    { type: "message", message: { role: "user", content: `Verify next step ${viewer}` } },
+    { type: "message", message: { role: "assistant", content: [{ type: "toolCall", name: "status" }] } },
+    { type: "message", message: { role: "toolResult", content: "Cannot be the latest message summary" } });
+  appendFileSync(worker.path, '{"type":"message"');
+  f.worker(tx.transactionId, "old-session", { type: "message", message: { role: "assistant", content: "Old session" } });
+  const web = await consoleFixture(t, f.stateDir, { discordGuildId: guild });
+  const headers = await web.signIn();
+  type Message = { id: string; kind: string; discordUrl: string | null };
+  type Overview = { links: { githubUrl: string | null; discordUrl: string | null; workspace: string;
+    terminal: string; terminalName: string; attachCommand: string | null }; latestWorkerSummary: string | null;
+    transaction: { githubUrl: string | null }; agentStatus: { latestDiscordUrl: string | null }; sentMessages: Message[] };
+  const issueUrl = "https://github.com/owner/project/issues/42";
+  const pullUrl = "https://github.com/owner/project/pull/23";
+  const discordBase = `https://discord.com/channels/${guild}`;
+  const messageUrl = `${discordBase}/${thread}/${message}`;
+  const overviewPath = "/v1/view/transactions/active/overview";
+  const overview = await readJson<Overview>(web, overviewPath, headers);
+  assert.deepEqual(overview.links, { githubUrl: issueUrl, discordUrl: messageUrl, workspace: f.stateDir,
+    terminal: "lab/t17", terminalName: "Worker 17", attachCommand: "hc attach lab/t17" });
+  assert.equal(overview.transaction.githubUrl, issueUrl);
+  assert.equal(overview.agentStatus.latestDiscordUrl, messageUrl);
+  assert.equal(overview.latestWorkerSummary, "Verify next step [REDACTED]");
+  assert.deepEqual(overview.sentMessages.map(({ id, kind, discordUrl }) => [id, kind, discordUrl]), [
+    ["number-id", "discord-progress", null], ["unsafe-link", "discord-progress", null], ["progress", "discord-progress", messageUrl],
+    ["receipt", "notification", `${discordBase}/${channel}`], ["mapped", "presentation", `${discordBase}/${channel}/${message}`],
+    ["approval", "discord-approval", `${discordBase}/${channel}/${message}`],
+  ]);
+  const context = await readJson<Page<{ kind: string; discordUrl: string | null; content: { key: string } }>>(web, contextPath, headers);
+  assert.equal(context.items.find(({ kind, content }) => kind === "effect" && content.key === "progress")?.discordUrl, messageUrl);
+  const unsafe = await readJson<Overview>(web, "/v1/view/transactions/unsafe/overview", headers);
+  assert.equal(unsafe.links.githubUrl, null);
+  assert.equal(unsafe.links.attachCommand, null);
+  assert.equal(unsafe.latestWorkerSummary, null);
+  const list = await readJson<Page<{ transactionId: string; githubUrl: string | null }>>(web, "/v1/view/transactions", headers);
+  assert.deepEqual(list.items.map(({ transactionId, githubUrl }) => [transactionId, githubUrl]), [["unsafe", null], ["active", issueUrl]]);
+  const inbox = await readJson<Page<{ githubUrl: string | null }>>(web, "/v1/view/inbox", headers);
+  assert.equal(inbox.items[0].githubUrl, pullUrl);
+  const timeline = await readJson<Page<{ category: string; transactionId: string; githubUrl: string | null }>>(web, "/v1/view/timeline", headers);
+  assert.equal(timeline.items.find(({ category }) => category === "inbox")?.githubUrl, pullUrl);
+  assert.equal(timeline.items.find(({ category, transactionId }) => category === "transaction" && transactionId === "active")?.githubUrl, issueUrl);
+  const invalidGuild = await consoleFixture(t, f.stateDir, { discordGuildId: "not-a-guild" });
+  const noDiscord = await readJson<Overview>(invalidGuild, overviewPath, await invalidGuild.signIn());
+  assert.equal(noDiscord.links.discordUrl, null);
+  assert.ok(noDiscord.sentMessages.every(({ discordUrl }) => discordUrl === null));
+});
+
+test("bucket overview counts persisted ledger entries, startup documents, and owned transcript records", async (t) => {
+  const f = storeFixture(t);
+  const { tx } = f.admit("persisted");
+  const statePath = join(f.stateDir, "discord-ask.sqlite3");
+  const pi = await openNodeSqliteStorage(statePath);
+  await pi.close(BACKGROUND_CONTEXT);
+  const writer = new DatabaseSync(statePath);
+  t.after(() => writer.close());
+  writer.exec(`INSERT INTO conversations VALUES (2, NULL, NULL, '{}'), (3, 2, NULL, '{}'), (4, NULL, NULL, '{}');
+    INSERT INTO entries VALUES (11, 4, NULL, 1, '{"text":"Unrelated conversation"}');
+    INSERT INTO documents VALUES
+      (20, '"discord.session-conversation"', 1, '"utc-hour:${hour}"', 'session', 1, 2, NULL, '{}'),
+      (21, 'discord.bucket-ledger', 1, 'utc-hour:${hour}', 'session', 1, 2, NULL, '{}'),
+      (22, '"fixture.startup"', 0, '"startup-key"', 'conversation', 3, 3, NULL, '{}'),
+      (23, '"unrelated"', 0, '"private-key"', 'conversation', 4, 3, NULL, '{}');
+    INSERT INTO document_revisions VALUES (20, 2, 'base', 1, '{"id":2}'), (21, 3, 'base', 1, '{"version":1,"entries":[]}'),
+      (22, 3, 'base', 1, '{"mode":"observe"}'), (23, 3, 'base', 1, '{}');`);
+  const commit = writer.prepare("INSERT INTO document_revisions VALUES (21, 4, 'base', 1, ?)");
+  commit.run(JSON.stringify({ version: 2, entries: [{ transactionId: tx.transactionId, phase: "Review", status: "waiting-human",
+    waiting_reason: "Confirm scope", summary: `Ledger summary ${viewer}`, version: 3, updated_at: time, session_binding: "{}" }] }));
+  const addEntry = writer.prepare("INSERT INTO entries VALUES (?, 3, NULL, ?, ?)");
+  addEntry.run(10, 5, JSON.stringify({ model: [{ role: "assistant", timestamp: time, content: [{ type: "toolCall", name: "status" },
+    { type: "text", text: `Bucket reply ${operator}` }] }], secret: "private-entry" }));
+  addEntry.run(12, 6, JSON.stringify({ stdout: "界".repeat(100_000) }));
+  f.store.bindBucket(f.store.touchBucket(), 2, 2);
+  f.events.db.exec(`INSERT INTO hourly_buckets VALUES ('2026-01-01T02:00:00Z', NULL, 0, ${time - 3600_000})`);
+  const web = await consoleFixture(t, f.stateDir);
+  const headers = await web.signIn();
+  type Bucket = { hour: string; isCurrent: boolean; lifecycleState: string; persistedTransactionCount: number; rawUrl: string; ref: string };
+  const list = await collectPages<Bucket>(web, "/v1/view/buckets", headers);
+  assert.deepEqual(list.items.map(({ hour: key, isCurrent, lifecycleState, persistedTransactionCount }) =>
+    [key, isCurrent, lifecycleState, persistedTransactionCount]), [[hour, true, "active", 1], ["2026-01-01T02:00:00Z", false, "historical", 0]]);
+  const overviewPath = `/v1/view/buckets/${list.items[0].ref}/overview`;
+  type Ledger = { version: number; entryCount: number; entries: (Snapshot["ledger"]["entries"][number] & { waitingReason: string; rawUrl: string })[] };
+  type Doc = { scope: string; kind: string; key: string; revision: number; rawUrl: string; summary: string; content: unknown };
+  const overview = await readJson<{ bucket: Bucket; persistedLedger: Ledger; startupDocuments: Doc[]; contextStats: unknown }>(web, overviewPath, headers);
+  assert.deepEqual(overview.bucket, list.items[0]);
+  assert.equal(overview.persistedLedger.version, 2);
+  assert.equal(overview.persistedLedger.entryCount, 1);
+  const { ledger } = await readJson<Snapshot>(web, snapshotPath, headers);
+  const { repository, objectKind, objectNumber, githubUrl, terminalName, ref } = ledger.entries[0];
+  assert.deepEqual([repository, objectKind, objectNumber, githubUrl, terminalName],
+    ["owner/project", "issue", 42, "https://github.com/owner/project/issues/42", null]);
+  const { rawUrl: entryRawUrl, ...entry } = overview.persistedLedger.entries[0];
+  assert.deepEqual(entry, {
+    transactionId: "persisted", repository: "owner/project", objectKind: "issue", objectNumber: 42,
+    githubUrl: "https://github.com/owner/project/issues/42", ref, phase: "Review", status: "waiting-human",
+    waitingReason: "Confirm scope", summary: "Ledger summary [REDACTED]", version: 3, updatedAt: time,
+  });
+  assert.equal((await readJson<{ transactionId: string }>(web, entryRawUrl, headers)).transactionId, tx.transactionId);
+  assert.deepEqual(overview.startupDocuments.map(({ scope, kind, key, revision }) => [scope, kind, key, revision]), [
+    ["session", "discord.session-conversation", `utc-hour:${hour}`, 2], ["session", "discord.bucket-ledger", `utc-hour:${hour}`, 4],
+    ["conversation", "fixture.startup", "startup-key", 3],
+  ]);
+  assert.deepEqual(overview.contextStats, { entryCount: 2, documentCount: 3, documentRevisionCount: 4, persistedTransactionCount: 1 });
+  assert.equal(overview.startupDocuments[1].summary, "Ledger revision 2 · 1 transactions");
+  assert.deepEqual(overview.startupDocuments.map((doc) => doc.content), [{ id: 2 }, { version: 2, entries: [{ transactionId: tx.transactionId,
+    phase: "Review", status: "waiting-human", waiting_reason: "Confirm scope", summary: "Ledger summary [REDACTED]", version: 3,
+    updated_at: time, session_binding: "{}" }] }, { mode: "observe" }]);
+  const raw = await readJson<{ revision: { content: { version: number } } }>(web, list.items[0].rawUrl, headers);
+  assert.equal(raw.revision.content.version, 2);
+  const revise = writer.prepare("UPDATE document_revisions SET content = ? WHERE document_id = ? AND seq = ?");
+  revise.run(JSON.stringify(JSON.stringify(raw.revision.content)), 21, 4);
+  revise.run(JSON.stringify('{"id":2}'), 20, 2);
+  const wrapped = await readJson<typeof overview>(web, overviewPath, headers);
+  assert.deepEqual(wrapped.persistedLedger, overview.persistedLedger);
+  assert.deepEqual(wrapped.startupDocuments.map((doc) => doc.content), overview.startupDocuments.map((doc) => doc.content));
+  const oversizedBody = JSON.stringify({ log: "x".repeat(256 * 1024) });
+  revise.run(oversizedBody, 22, 3);
+  const bounded = await readJson<typeof overview>(web, overviewPath, headers);
+  assert.deepEqual(bounded.startupDocuments[2].content, { truncated: true, bytes: oversizedBody.length });
+  const first = await readJson<Page<{ role: string; kind: string; preview: string; toolNames: string[]; rawUrl: string }>>(web, `${bucketPath}?limit=1`, headers);
+  const item = first.items[0];
+  assert.deepEqual([item.role, item.kind, item.preview, item.toolNames], ["assistant", "entry", "Bucket reply [REDACTED]", ["status"]]);
+  const rawEntry = await readJson<{ record: Record<string, unknown> }>(web, item.rawUrl, headers);
+  assert.ok(!Object.hasOwn(rawEntry.record, "secret"));
+  const transcript = await collectPages<typeof item>(web, bucketPath, headers, 1);
+  const oversized = await readJson<{ truncated: boolean; bytes: number }>(web, transcript.items[1].rawUrl, headers);
+  assert.equal(oversized.truncated, true);
+  assert.ok(oversized.bytes > 256 * 1024);
+  assert.equal((await readJson<{ seq: number }>(web, transcript.items[2].rawUrl, headers)).seq, 2);
+  assert.equal((await web.request("/v1/view/raw/bucket-entry/11", { headers })).status, 400);
+  assert.equal((await web.request("/v1/view/buckets/2026-02-30T02:00:00Z/overview", { headers })).status, 400);
+  assert.equal((await web.request("/v1/view/buckets/2026-02-28T02:00:00Z/overview", { headers })).status, 404);
+});
+
+test("bucket overview reads documents checkpointed by the real Pi Durable writer", async (t) => {
+  const f = storeFixture(t);
+  f.admit("durable-checkpoint");
+  const model = { provider: "faux", modelId: "unused" };
+  const agent = await openProjectAgent({ statePath: join(f.stateDir, "discord-ask.sqlite3"), models: createModels(),
+    modelRefs: { ask: model, announce: model, digest: model }, prompts: loadProjectPrompts() });
+  t.after(() => agent.close());
+  const ledger = f.store.ledger();
+  const id = await agent.openBucket(hour, ledger);
+  f.store.bindBucket(f.store.touchBucket(), id, ledger.version);
+  const web = await consoleFixture(t, f.stateDir);
+  const overview = await readJson<{ persistedLedger: { version: number; entryCount: number }; startupDocuments: { kind: string; content: unknown }[] }>(
+    web, `/v1/view/buckets/${hour}/overview`, await web.signIn());
+  assert.equal(overview.persistedLedger.version, ledger.version);
+  assert.equal(overview.persistedLedger.entryCount, 1);
+  assert.deepEqual(overview.startupDocuments.find(({ kind }) => kind === "discord.session-conversation")?.content, { id });
+  assert.deepEqual(overview.startupDocuments.find(({ kind }) => kind === "discord.bucket-ledger")?.content,
+    { version: ledger.version, entries: ledger.entries.map((entry) => ({ ...entry })) });
+});
+
 test("short viewer secrets can overlap display IDs without breaking detail navigation", async (t) => {
   const f = storeFixture(t);
-  const id = stableKey("test transaction");
-  const secret = id.slice(10, 14);
-  const { tx } = f.admit(id);
+  const secret = "2026";
+  const id = `transaction-${secret}`;
+  const { tx, intent } = f.admit(id);
+  f.store.touchBucket();
+  f.events.db.prepare(`INSERT INTO event_inbox (position, deliveryId, repositoryId, objectKind, pointer, status, event)
+    VALUES (1, ?, 1, 'issue', ?, 'processed', ?)`).run(intent.event.deliveryId, JSON.stringify(intent.pointer), JSON.stringify(intent.event));
+  f.events.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering)
+    VALUES ('delivery-one', ?, ?, ?, 1)`).run(id, intent.event.eventKey, JSON.stringify(intent));
   const previous = `previous-${secret}-session`;
   f.worker(id, tx.piSession, { stdout: "Current result" });
   f.worker(id, previous, { stdout: "Previous result" });
@@ -467,6 +1138,27 @@ test("short viewer secrets can overlap display IDs without breaking detail navig
   const context = await readJson<{ transaction: { transactionId: string; ref: string } }>(web, `${base}/context`, headers);
   assert.equal(context.transaction.transactionId, transaction.transactionId);
   assert.equal(context.transaction.ref, transaction.ref);
+  const timeline = await readJson<Page<{ category: string; transactionId: string; transactionRef: string;
+    bucketHour: string; bucketRef: string }>>(web, "/v1/view/timeline", headers);
+  const openTransaction = async (ref: string) => {
+    assert.equal(ref, transaction.ref);
+    const detail = await readJson<typeof context>(web, `/v1/view/transactions/${encodeURIComponent(ref)}/context`, headers);
+    assert.equal(detail.transaction.transactionId, transaction.transactionId);
+  };
+  for (const category of ["transaction", "delivery"]) {
+    const item = timeline.items.find((row) => row.category === category)!;
+    assert.equal(item.transactionId, `transaction-[REDACTED]`);
+    await openTransaction(item.transactionRef);
+  }
+  const bucket = timeline.items.find((row) => row.category === "bucket")!;
+  assert.equal(bucket.bucketHour, "[REDACTED]-01-01T03:00:00Z");
+  assert.match(bucket.bucketRef, /^~1\.[A-Za-z0-9_-]+$/);
+  const overview = await readJson<{ bucket: { hour: string } }>(web, `/v1/view/buckets/${bucket.bucketRef}/overview`, headers);
+  assert.equal(overview.bucket.hour, bucket.bucketHour);
+  type Delivery = { transactionId: string; transactionRef: string };
+  const inbox = await readJson<Page<{ deliveries: Delivery[] }>>(web, "/v1/view/inbox", headers);
+  assert.equal(inbox.items[0].deliveries[0].transactionId, `transaction-[REDACTED]`);
+  await openTransaction(inbox.items[0].deliveries[0].transactionRef);
   type Item = { stdout?: string };
   const page = await readJson<Page<Item> & { sessions: { id: string; ref: string }[] }>(web, `${base}/transcript`, headers);
   assert.equal(page.items.at(-1)?.stdout, "Current result");
@@ -475,6 +1167,39 @@ test("short viewer secrets can overlap display IDs without breaking detail navig
   const history = await collectPages<Item>(web, `${base}/transcript?sessionId=${encodeURIComponent(session.ref)}`, headers);
   assert.equal(history.items.at(-1)?.stdout, "Previous result");
   assert.equal((await web.request(`/v1/view/buckets/${transaction.ref}/transcript`, { headers })).status, 404);
+});
+
+test("successful viewer login remembers a rotated Keychain relay secret", { skip: process.platform !== "darwin" }, async (t) => {
+  const f = storeFixture(t);
+  const initial = "relay-fixture-before";
+  const rotated = "relay-fixture-after";
+  f.admit("active", `Relay output ${initial} / ${rotated}`);
+  let keychainValue = initial;
+  const keychain = t.mock.method(childProcess, "execFileSync", (file: string, args: string[]) => {
+    assert.equal(file, "/usr/bin/security");
+    assert.deepEqual(args, ["find-generic-password", "-w", "-s", "fixture-relay"]);
+    return `${keychainValue}\n`;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { keychain.mock.restore(); syncBuiltinESMExports(); });
+  const sharedSecrets = new Set([initial]);
+  // The native wiring rereads the reference and shares the observed value with Discord redaction.
+  const refresh = () => {
+    const secret = resolveSecret("keychain:fixture-relay");
+    sharedSecrets.add(secret);
+    return secret;
+  };
+  const web = await consoleFixture(t, f.stateDir, { relayRedaction: { startupSecret: initial, refresh } });
+  assert.equal(keychain.mock.callCount(), 0);
+  const first = await web.signIn();
+  assert.equal((await readJson<Snapshot>(web, snapshotPath, first)).transactions[0].summary, `Relay output [REDACTED] / ${rotated}`);
+  keychainValue = rotated;
+  assert.equal((await web.login("wrong-viewer")).status, 401);
+  assert.equal(keychain.mock.callCount(), 1);
+  const second = await web.signIn();
+  assert.equal((await readJson<Snapshot>(web, snapshotPath, second)).transactions[0].summary, "Relay output [REDACTED] / [REDACTED]");
+  assert.deepEqual([...sharedSecrets], [initial, rotated]);
+  assert.equal(keychain.mock.callCount(), 2);
 });
 
 test("snapshot, details and SSE use cached redaction values without consulting lazy providers", async (t) => {
@@ -493,7 +1218,7 @@ test("snapshot, details and SSE use cached redaction values without consulting l
   for (const provider of providers) provider.mock.resetCalls();
   web.registerRedactionSecret(registered);
   const snapshot = await readJson<Snapshot>(web, snapshotPath, headers);
-  const stream = await openEvents(t, web, headers, snapshot.cursor);
+  const stream = await openEvents(t, web, headers, snapshot.streamCursor);
   assert.equal(await stream.next(), "comment");
   web.notify();
   await stream.disconnect();
@@ -526,8 +1251,10 @@ test("SQLite detail pages budget UTF-8 payloads and advance past oversized recor
   f.store.bindBucket(f.store.touchBucket(), 2, 4);
   const receipt = f.events.db.prepare("INSERT INTO callback_receipts VALUES (?, ?, 'fixture-digest', 'execution', ?, 1, ?, 0)");
   for (let i = 1; i <= 3; i++) receipt.run(tx.transactionId, `oversized-${i}`, tx.sessionId, oversized);
-  f.events.db.prepare("INSERT INTO event_deliveries VALUES ('delivery', ?, 'event', ?, 1, '{}', 0)").run(tx.transactionId, oversized);
-  f.events.db.prepare("INSERT INTO event_routes VALUES ('route', 'event', ?, ?, 'CONSULT', 'complete')").run(tx.requestId, oversized);
+  f.events.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering, receipt, stale)
+    VALUES ('delivery', ?, 'event', ?, 1, '{}', 0)`).run(tx.transactionId, oversized);
+  f.events.db.prepare(`INSERT INTO event_routes (routeKey, eventKey, requestId, payload, action, status)
+    VALUES ('route', 'event', ?, ?, 'CONSULT', 'complete')`).run(tx.requestId, oversized);
   const web = await consoleFixture(t, f.stateDir);
   const headers = await web.signIn();
   type Item = { kind: string; content: unknown };
@@ -548,7 +1275,7 @@ test("SQLite detail pages budget UTF-8 payloads and advance past oversized recor
   assert.deepEqual(payloadReads, Array(3).fill(Buffer.byteLength(normal)), "SQLite should transfer only the payloads included in the page");
 });
 
-test("SQLite detail pagination makes progress across sparse and empty continuation pages", async (t) => {
+test("SQLite context pagination seeks sparse transaction rows without empty continuation pages", async (t) => {
   const f = storeFixture(t);
   f.admit("active");
   f.admit("unrelated");
@@ -558,11 +1285,65 @@ test("SQLite detail pagination makes progress across sparse and empty continuati
   const web = await consoleFixture(t, f.stateDir);
   const headers = await web.signIn();
   type Item = { kind: string; content: { requestId: string } };
+  const path = join(f.stateDir, "events.sqlite3");
+  inspectedPaths.add(path);
+  t.after(() => inspectedPaths.delete(path));
+  queryPlans.length = 0;
   const result = await collectPages<Item>(web, contextPath, headers);
-  assert.ok(result.pages.some((page) => page.items.length === 0 && page.nextCursor !== null));
+  const callbackPlans = queryPlans.splice(0).flat().filter((step) => step.includes("callback_receipts_context") && !step.includes("event_callback"));
+  assert.ok(callbackPlans.some((step) => step.includes("created_at=? AND rowid>?")), JSON.stringify(callbackPlans));
+  assert.ok(callbackPlans.some((step) => step.includes("created_at>?")), JSON.stringify(callbackPlans));
+  assert.deepEqual(result.pages.map(({ items }) => items.length), [1, 1, 1]);
   assert.deepEqual(result.items.map(({ kind, content }) => [kind, content.requestId]),
     [["callback", "request-1"], ["callback", "request-8999"], ["callback", "request-9000"]]);
   assert.ok(!JSON.stringify(result.pages).includes("hidden-storage-digest"));
+});
+
+test("approval audit context seeks by transaction, timestamp, and tied rowid", async (t) => {
+  const f = storeFixture(t);
+  const active = f.admit("active");
+  const unrelated = f.admit("unrelated");
+  const reply = (approvalId: string, evidence: string) => f.store.recordDecision(f.store.approval(approvalId)!,
+    { decision: "approve", channel: "discord", actor: "fixture-reviewer", evidence });
+  const firstApproval = f.store.openApproval(active.tx, "first", "work", "Approve first?", "maintainers", active.intent.state);
+  reply(firstApproval.approvalId, "first-decision");
+  const otherApproval = f.store.openApproval(unrelated.tx, "other", "work", "Approve other?", "maintainers", unrelated.intent.state);
+  reply(otherApproval.approvalId, "other-decision");
+  reply(firstApproval.approvalId, "first-duplicate");
+  f.store.consume(f.store.transaction("active")!, f.store.approval(firstApproval.approvalId)!);
+  const secondApproval = f.store.openApproval(f.store.transaction("active")!, "second", "work", "Approve second?", "maintainers", active.intent.state);
+  reply(secondApproval.approvalId, "second-decision");
+  f.events.db.prepare("UPDATE approval_audit SET created_at = ? WHERE approvalId = ?").run(time + 1, secondApproval.approvalId);
+
+  const web = await consoleFixture(t, f.stateDir);
+  const headers = await web.signIn();
+  const path = join(f.stateDir, "events.sqlite3");
+  inspectedPaths.add(path);
+  t.after(() => inspectedPaths.delete(path));
+  queryPlans.length = 0;
+  const verifyPlans = (constraints: string[]) => {
+    const plans = queryPlans.splice(0).flat();
+    const seeks = plans.filter((step) => step.includes("approval_audit_tx_time"));
+    assert.equal(seeks.length, constraints.length, JSON.stringify(plans));
+    for (const constraint of constraints) {
+      assert.ok(seeks.some((step) => step.startsWith("SEARCH ") && step.endsWith(`(${constraint})`)), JSON.stringify(seeks));
+    }
+    assert.ok(plans.every((step) => !step.includes("TEMP B-TREE FOR ORDER BY")), JSON.stringify(plans));
+  };
+  type Item = { kind: string; timestamp: number; content: { approvalId: string; evidence: string } };
+  const first = await readJson<Page<Item>>(web, pagePath(contextPath, null, 3), headers);
+  verifyPlans(["transactionId=?"]);
+  assert.ok(first.nextCursor);
+  assert.equal(first.items.at(-1)?.content.evidence, "first-decision");
+  const next = await readJson<Page<Item>>(web, pagePath(contextPath, first.nextCursor, 3), headers);
+  verifyPlans(["transactionId=? AND created_at=? AND rowid>?", "transactionId=? AND created_at>?"]);
+  assert.equal(next.nextCursor, null);
+  assert.deepEqual([...first.items, ...next.items].filter(({ kind }) => kind === "approvalAudit")
+    .map(({ timestamp, content }) => [timestamp, content.approvalId, content.evidence]), [
+    [time, firstApproval.approvalId, "first-decision"],
+    [time, firstApproval.approvalId, "first-duplicate"],
+    [time + 1, secondApproval.approvalId, "second-decision"],
+  ]);
 });
 
 test("worker pagination bounds reads and resumes across an oversized unfinished JSONL line", async (t) => {
@@ -572,7 +1353,7 @@ test("worker pagination bounds reads and resumes across an oversized unfinished 
   appendFileSync(path, Buffer.alloc(3 * 1024 * 1024, "z"));
   const web = await consoleFixture(t, f.stateDir);
   const headers = await web.signIn();
-  type Item = { type?: string; stdout?: string };
+  type Item = { type?: string; stdout?: string; preview?: string; rawUrl?: string };
   const first = await readJson<Page<Item>>(web, pagePath(transcriptPath, null), headers);
   assert.equal(first.items[0].type, "session");
   assert.ok(first.nextCursor);
@@ -585,7 +1366,9 @@ test("worker pagination bounds reads and resumes across an oversized unfinished 
   syncBuiltinESMExports();
   try {
     const partial = await collectPages<Item>(web, transcriptPath, headers, 100, first.nextCursor);
-    assert.deepEqual(partial.items, [{ stdout: "Before the oversized line" }]);
+    assert.deepEqual(partial.items.map(({ stdout }) => stdout), ["Before the oversized line"]);
+    assert.equal(partial.items[0].preview, "Before the oversized line");
+    assert.match(partial.items[0].rawUrl ?? "", /^\/v1\/view\/raw\/worker-entry\/~1\./);
     assert.ok(partial.pages.some((page) => !page.items.length && page.nextCursor !== null));
     assert.ok(reads.every(({ length }) => length <= 1024 * 1024));
     assert.ok(reads.some(({ offset }) => offset !== null && offset >= 1024 * 1024));
@@ -786,8 +1569,8 @@ test("SSE hands off snapshot commits, prefers Last-Event-ID, resyncs, and leaves
   };
   advance("回源");
   // No explicit notification: the connection must sample commits made since the snapshot.
-  const stream = await openEvents(t, web, headers, initial.cursor);
-  const firstId = initial.cursor + 1;
+  const stream = await openEvents(t, web, headers, initial.streamCursor);
+  const firstId = initial.streamCursor + 1;
   assert.deepEqual(await stream.next(), { id: firstId, event: "changed", data: { sources: ["events"] } });
   advance("实施");
   web.notify();
@@ -795,7 +1578,7 @@ test("SSE hands off snapshot commits, prefers Last-Event-ID, resyncs, and leaves
   await stream.disconnect();
 
   // The stale query cursor would replay the first change as well. The header skips it.
-  const resumed = await openEvents(t, web, { ...headers, "Last-Event-ID": String(firstId) }, initial.cursor);
+  const resumed = await openEvents(t, web, { ...headers, "Last-Event-ID": String(firstId) }, initial.streamCursor);
   assert.deepEqual(await resumed.next(), { id: firstId + 1, event: "changed", data: { sources: ["events"] } });
   await resumed.disconnect();
   advance("独立审查");
@@ -803,17 +1586,17 @@ test("SSE hands off snapshot commits, prefers Last-Event-ID, resyncs, and leaves
   assert.equal(f.store.transaction(tx.transactionId)?.phase, "独立审查");
   assert.equal(f.store.ledger().entries[0].summary, "Committed 独立审查");
 
-  const stale = await openEvents(t, web, headers, initial.cursor);
+  const stale = await openEvents(t, web, headers, initial.streamCursor);
   assert.deepEqual(await stale.next(), { event: "resync", data: { cursor: firstId + 2 } });
   assert.equal(await stale.next(), null);
   const refreshed = await readJson<Snapshot>(web, snapshotPath, headers);
-  assert.equal(refreshed.cursor, firstId + 2);
+  assert.equal(refreshed.streamCursor, firstId + 2);
   assert.equal(refreshed.transactions[0].phase, "独立审查");
-  const live = await openEvents(t, web, headers, refreshed.cursor);
+  const live = await openEvents(t, web, headers, refreshed.streamCursor);
   assert.equal(await live.next(), "comment");
   advance("收尾");
   web.notify();
-  assert.deepEqual(await live.next(), { id: refreshed.cursor + 1, event: "changed", data: { sources: ["events"] } });
+  assert.deepEqual(await live.next(), { id: refreshed.streamCursor + 1, event: "changed", data: { sources: ["events"] } });
   await live.disconnect();
 });
 
@@ -824,20 +1607,42 @@ test("SSE observes newline-terminated transcript appends after a transaction com
   const web = await consoleFixture(t, f.stateDir, { pollIntervalMs: 20 });
   const headers = await web.signIn();
   const snapshot = await readJson<Snapshot>(web, snapshotPath, headers);
-  const stream = await openEvents(t, web, headers, snapshot.cursor);
+  const stream = await openEvents(t, web, headers, snapshot.streamCursor);
   assert.equal(await stream.next(), "comment");
   f.events.atomic(() => f.store.phase(tx, "收尾", "completed", "Finished", null, null));
-  assert.deepEqual(await stream.next(), { event: "changed", id: snapshot.cursor + 1, data: { sources: ["events"] } });
+  assert.deepEqual(await stream.next(), { event: "changed", id: snapshot.streamCursor + 1, data: { sources: ["events"] } });
   const complete = await readJson<Snapshot>(web, snapshotPath, headers);
   assert.equal(complete.transactions[0].status, "completed");
   appendFileSync(path, '{"stdout":"Late result"}');
   web.notify();
   const beforeNewline = await readJson<Snapshot>(web, snapshotPath, headers);
-  assert.equal(beforeNewline.cursor, complete.cursor);
+  assert.equal(beforeNewline.streamCursor, complete.streamCursor);
   appendFileSync(path, "\n");
-  assert.deepEqual(await stream.next(), { event: "changed", id: complete.cursor + 1, data: { sources: ["transcripts"] } });
+  assert.deepEqual(await stream.next(), { event: "changed", id: complete.streamCursor + 1, data: { sources: ["transcripts"] } });
   const page = await readJson<Page<{ stdout?: string }>>(web, "/v1/view/transactions/finished/transcript", headers);
   assert.equal(page.items.at(-1)?.stdout, "Late result");
+  await stream.disconnect();
+});
+
+test("SSE watches transcript appends for an incomplete transaction behind 101 newer incomplete transactions", async (t) => {
+  const f = storeFixture(t);
+  const { tx } = f.admit("oldest-active");
+  f.events.atomic(() => {
+    f.events.db.prepare("UPDATE transactions SET updated_at = ? WHERE transactionId = ?").run(time - 1, tx.transactionId);
+    for (let i = 0; i < 101; i++) f.admit(`newer-${i}`);
+  });
+  const { path } = f.worker(tx.transactionId, tx.piSession, { stdout: "Earlier result" });
+  const web = await consoleFixture(t, f.stateDir, { pollIntervalMs: 20 });
+  const headers = await web.signIn();
+  const snapshot = await readJson<Snapshot>(web, snapshotPath, headers);
+  assert.equal(snapshot.transactions.length, 100);
+  assert.ok(snapshot.transactions.every((row) => row.transactionId !== tx.transactionId));
+  const stream = await openEvents(t, web, headers, snapshot.streamCursor);
+  assert.equal(await stream.next(), "comment");
+  appendFileSync(path, '{"stdout":"Old transaction latest result"}\n');
+  assert.deepEqual(await stream.next(), { event: "changed", id: snapshot.streamCursor + 1, data: { sources: ["transcripts"] } });
+  const page = await readJson<Page<{ stdout?: string }>>(web, `/v1/view/transactions/${tx.transactionId}/transcript`, headers);
+  assert.equal(page.items.at(-1)?.stdout, "Old transaction latest result");
   await stream.disconnect();
 });
 
@@ -845,12 +1650,12 @@ test("an idle SSE stream ends when the session TTL expires and requires fresh lo
   const web = await consoleFixture(t, temporaryDirectory(t), { sessionTtlMs: 750 });
   const headers = await web.signIn();
   const snapshot = await readJson<Snapshot>(web, snapshotPath, headers);
-  const stream = await openEvents(t, web, headers, snapshot.cursor);
+  const stream = await openEvents(t, web, headers, snapshot.streamCursor);
   assert.equal(await stream.next(), "comment");
   assert.deepEqual(await stream.next(), { event: "auth_expired", data: {} });
   assert.equal(await stream.next(), null);
   assert.equal((await web.request(snapshotPath, { headers })).status, 401);
-  assert.equal((await web.request(`${eventsPath}?cursor=${snapshot.cursor}`, { headers })).status, 401);
+  assert.equal((await web.request(`${eventsPath}?cursor=${snapshot.streamCursor}`, { headers })).status, 401);
   const fresh = await web.signIn();
   assert.notEqual(fresh.cookie, headers.cookie);
   assert.equal((await web.request(snapshotPath, { headers: fresh })).status, 200);
@@ -869,7 +1674,7 @@ test("SSE stops replay immediately if the session expires between queued events"
     web.notify();
   }
   const latest = await readJson<Snapshot>(web, snapshotPath, headers);
-  assert.equal(latest.cursor, snapshot.cursor + 4);
+  assert.equal(latest.streamCursor, snapshot.streamCursor + 4);
   const started = Date.now();
   let expired = false;
   const clock = t.mock.method(Date, "now", () => started + (expired ? ttl + 1 : 0));
@@ -880,8 +1685,8 @@ test("SSE stops replay immediately if the session expires between queued events"
     return result;
   });
   try {
-    const stream = await openEvents(t, web, headers, snapshot.cursor);
-    assert.deepEqual(await stream.next(), { id: snapshot.cursor + 1, event: "changed", data: { sources: ["events"] } });
+    const stream = await openEvents(t, web, headers, snapshot.streamCursor);
+    assert.deepEqual(await stream.next(), { id: snapshot.streamCursor + 1, event: "changed", data: { sources: ["events"] } });
     assert.deepEqual(await stream.next(), { event: "auth_expired", data: {} });
     assert.equal(await stream.next(), null);
     assert.equal((await web.request(snapshotPath, { headers })).status, 401);
@@ -912,48 +1717,24 @@ test("the authenticated UI uses matching nonces and renders external text withou
     "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
   assert.deepEqual([...html.matchAll(/<(script|style)\b([^>]*)>/g)].map((match) => [match[1], match[2]]),
     [["style", ` nonce="${nonce}"`], ["script", ` nonce="${nonce}"`]]);
+  // Pagination is driven by the nonce script, so the shell ships no static load-more control.
   assert.ok(!/<form\b|\son\w+\s*=|javascript:/i.test(html));
   assert.deepEqual([...html.matchAll(/<button\b[^>]*>([^<]+)<\/button>/g)].map((match) => match[1]),
-    ["Sign out", "Close details", "Load more"]);
+    ["Sign out", "Close details"]);
+  assert.match(html, /<div id="active-view"[^>]*><\/div>/);
   const source = /<script\b[^>]*>([\s\S]*?)<\/script>/.exec(html)?.[1];
   assert.ok(source);
   assert.doesNotMatch(source, /\b(?:innerHTML|outerHTML|insertAdjacentHTML|createContextualFragment|DOMParser)\b/);
   const script = new Script(source, { filename: "web-console-inline.js" });
-  const created: Element[] = [];
-  class Element {
-    textContent = "";
-    children: Element[] = [];
-    readonly tag: string;
-    constructor(tag: string) { this.tag = tag; created.push(this); }
-    append(...children: Element[]) { this.children.push(...children); }
-    replaceChildren(...children: Element[]) { this.children = children; }
-    addEventListener() {}
-  }
-  const elements = new Map<string, Element>();
-  const ready = Promise.withResolvers<void>();
-  const snapshot = await readJson<Snapshot>(web, snapshotPath, headers);
-  const sandbox = createContext({ document: {
-    createElement: (tag: string) => new Element(tag),
-    createDocumentFragment: () => new Element("fragment"),
-    getElementById(id: string) {
-      if (!elements.has(id)) elements.set(id, new Element("fixture"));
-      return elements.get(id);
-    },
-  }, clearTimeout, setTimeout: () => ready.reject(new Error("UI rendering failed")),
-  fetch: async (path: string, request: RequestInit) => {
-    assert.equal(path, snapshotPath);
-    assert.equal(request.method, undefined);
-    return { ok: true, json: async () => snapshot };
-  }, EventSource: class {
-    constructor() { ready.resolve(); }
-    addEventListener() {}
-  }, external: hostileText });
-  script.runInContext(sandbox);
-  await ready.promise;
-  new Script('appendDetailItems([{ type: "toolResult", stdout: external }])').runInContext(sandbox);
-  assert.ok(created.some((element) => element.tag === "p" && element.textContent === hostileText));
-  assert.ok(created.some((element) => element.tag === "pre" && element.textContent.includes(hostileText)));
-  assert.ok(!created.some((element) => ["img", "form", "script", "iframe"].includes(element.tag)));
-  assert.deepEqual(created.filter((element) => element.tag === "button").map((element) => element.textContent),
-    ["View Bucket transcript", "Context", "Worker transcript"]);
+  // The shell carries no markup sink or write control; web/web_ui.test.ts executes the same
+  // script against a DOM fixture and proves external text reaches only textContent.
+  assert.doesNotMatch(source, /\b(?:innerHTML|outerHTML|insertAdjacentHTML|createContextualFragment|DOMParser|document\.write|eval|new Function)\b/);
+  assert.doesNotMatch(html, /<form\b|<button\b[^>]*(?:method|action)=|<a\b[^>]*href="\/v1\/(?:operator|callbacks)/i);
+  assert.doesNotMatch(source, /\/v1\/(?:operator|callbacks)\//);
+  const snapshot = await readJson<{ transactions: { summary: string }[] }>(web, snapshotPath, headers);
+  assert.equal(snapshot.transactions[0].summary, hostileText);
+  const raw = await web.request("/v1/view/raw/transaction/active", { headers });
+  assert.equal(raw.status, 200);
+  assert.match(raw.headers.get("content-type") ?? "", /^application\/json/);
+  assert.match(JSON.stringify(await raw.json()), /<img src=x onerror=alert\(1\)>/);
 });

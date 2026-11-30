@@ -5,7 +5,7 @@ import { GitHubObjectUnavailable } from "./event_github.ts";
 import { createRelayTransport, RelayCursorError, type RelayTransport } from "./event_relay.ts";
 import { eventIdentity, freezeEnvelope, isIssueTransition, isStale, issueFingerprint, routeIssue, stableKey,
   type Decision, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
-import { accepts, EventStore, type Delivery, type DeliveryAck, type InboxRow, type ReviewClaim, type ReviewReceipt,
+import { accepts, EventStore, type Delivery, type DeliveryAck, type InboxRow, type MatchOutcome, type ReviewClaim, type ReviewReceipt,
   type RouteIntent, type Subscribe, type Unsubscribe } from "./event_store.ts";
 import { isSequence, type EventPointer } from "./relay/pointer.ts";
 
@@ -42,7 +42,7 @@ export class EventBus {
   private processing?: Promise<void>;
 
   constructor(path: string, relay: RelayTransport, workflows: ReadonlyMap<string, Workflow>, ports: EventBusPorts, now = Date.now) {
-    this.store = new EventStore(path, relay.consumerId);
+    this.store = new EventStore(path, relay.consumerId, now);
     this.relay = relay;
     this.workflows = workflows;
     this.ports = ports;
@@ -185,7 +185,8 @@ export class EventBus {
         if (signal?.aborted) return;
         const pointer = JSON.parse(row.pointer) as EventPointer;
         if (pointer.object.kind === "repository") {
-          this.store.finish(row, "ignored");
+          const trusted = this.workflows.has(pointer.repository.fullName.toLowerCase());
+          this.store.finish(row, "ignored", trusted ? null : "untrusted");
           continue;
         }
         const ref: ObjectRef = { repository: pointer.repository, object: pointer.object };
@@ -198,7 +199,7 @@ export class EventBus {
           if (error instanceof GitHubObjectUnavailable) {
             this.store.atomic(() => {
               if (ref.object.kind === "issue") this.store.retireIssue(ref);
-              this.store.finish(row, error.disposition);
+              this.store.finish(row, error.disposition, "stale");
             });
           } else {
             blocked.add(key);
@@ -301,16 +302,16 @@ export class EventBus {
 
   private async processEvent(row: InboxRow, pointer: EventPointer, ref: ObjectRef, signal?: AbortSignal): Promise<void> {
     const workflow = this.workflow(ref);
-    if (!workflow) return this.store.finish(row, "untrusted");
+    if (!workflow) return this.store.finish(row, "untrusted", "untrusted");
     if (ref.object.kind === "issue") this.watchIssue(ref);
     const state = await this.current(ref, workflow, signal);
-    if (isStale(pointer, state)) return this.store.finish(row, "stale");
+    if (isStale(pointer, state)) return this.store.finish(row, "stale", "stale");
     this.store.atomic(() => {
       let revision = 0;
       if (state.kind === "issue") {
         if (row.sequence === null) {
           const observed = JSON.parse(row.state!) as typeof state;
-          if (issueFingerprint(observed) !== issueFingerprint(state)) return this.store.finish(row, "stale");
+          if (issueFingerprint(observed) !== issueFingerprint(state)) return this.store.finish(row, "stale", "stale");
           revision = Number(row.event);
         } else if (isIssueTransition(pointer)) {
           const snapshot = this.store.snapshot(ref, state, this.now() + workflow.issue.stageSource.reconcileSeconds * 1_000);
@@ -319,9 +320,16 @@ export class EventBus {
       }
       const event = eventIdentity(pointer, state, revision);
       const subscriptions = this.store.matching(row, ref, event);
+      let outcome: MatchOutcome = "unsubscribed";
       if (subscriptions.length) {
-        for (const sub of subscriptions) this.store.deliver(sub, ref, state, event, pointer, row.position);
-      } else if (!this.store.wasDelivered(event.eventKey)) {
+        let queued = false;
+        for (const sub of subscriptions) {
+          if (this.store.deliver(sub, ref, state, event, pointer, row.position)) queued = true;
+        }
+        outcome = !queued && this.store.wasDelivered(event.eventKey) ? "already_delivered" : "subscribed";
+      } else if (this.store.wasDelivered(event.eventKey)) {
+        outcome = "already_delivered";
+      } else {
         const decision: Decision = state.kind === "issue" ? routeIssue(workflow, state) : {
           action: workflow.pullRequest.unsubscribed, description: workflow.actions.REVIEW, route: { configRevision: workflow.configRevision },
         };
@@ -329,7 +337,7 @@ export class EventBus {
         this.store.route({ requestId: envelope?.requestId ?? stableKey("dispatch", event.eventKey), ref, state, event, decision, pointer, envelope });
       }
       this.ports.onObjectEvent?.(pointer, ref);
-      this.store.finish(row, "processed", event, state);
+      this.store.finish(row, "processed", outcome, event, state);
     });
   }
 
@@ -398,8 +406,9 @@ export class EventBus {
   }
 }
 
-export function openNativeEventBus(config: NativeConfig, state: ReturnType<typeof openNativeState>, ports: EventBusPorts): EventBus {
-  const { baseUrl, consumerId, secretRef } = config.instance.relay;
-  return new EventBus(join(state.directory, "events.sqlite3"), createRelayTransport(baseUrl, consumerId, resolveSecret(secretRef)),
+export function openNativeEventBus(config: NativeConfig, state: ReturnType<typeof openNativeState>, ports: EventBusPorts,
+  relaySecret = resolveSecret(config.instance.relay.secretRef)): EventBus {
+  const { baseUrl, consumerId } = config.instance.relay;
+  return new EventBus(join(state.directory, "events.sqlite3"), createRelayTransport(baseUrl, consumerId, relaySecret),
     config.workflows, ports);
 }
