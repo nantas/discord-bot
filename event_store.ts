@@ -25,8 +25,15 @@ export type ReviewReceipt = { reviewId: number };
 export type ReviewClaim = ReviewRef & { reviewKey: string; transactionId: string };
 
 type Cursor = { consumerId: string; persisted: number; acknowledged: number };
+export type MatchOutcome = "subscribed" | "unsubscribed" | "already_delivered" | "untrusted" | "stale" | "duplicate";
 export type InboxRow = {
   position: number; sequence: number | null; pointer: string; status: string; event: string | null; state: string | null;
+  created_at: string | null; updated_at: string | null; match_outcome: MatchOutcome | null;
+};
+const eventTelemetryColumns = {
+  event_inbox: ["created_at", "updated_at", "match_outcome"],
+  event_routes: ["created_at", "updated_at"],
+  event_deliveries: ["created_at", "updated_at", "acked_at"],
 };
 export type Subscription = Target & SubscriptionReceipt & {
   repositoryId: number; repository: string; objectKind: ObjectRef["object"]["kind"]; objectNumber: number;
@@ -41,8 +48,10 @@ type ReviewRow = { transactionId: string; reviewKey: string; status: "claimed" |
 
 export class EventStore {
   readonly db: DatabaseSync;
+  private readonly now: () => number;
 
-  constructor(path: string, consumerId: string) {
+  constructor(path: string, consumerId: string, now = Date.now) {
+    this.now = now;
     this.db = new DatabaseSync(path);
     try {
       this.db.exec(`
@@ -98,8 +107,28 @@ export class EventStore {
           PRIMARY KEY(repositoryId, number)
         ) STRICT;
       `);
-      this.db.prepare("INSERT INTO event_cursor (singleton, consumerId) VALUES (1, ?) ON CONFLICT DO NOTHING").run(consumerId);
-      if (this.cursor().consumerId !== consumerId) throw new Error("event_consumer_identity_mismatch");
+      this.atomic(() => {
+        this.db.prepare("INSERT INTO event_cursor (singleton, consumerId) VALUES (1, ?) ON CONFLICT DO NOTHING").run(consumerId);
+        if (this.cursor().consumerId !== consumerId) throw new Error("event_consumer_identity_mismatch");
+        for (const [table, columns] of Object.entries(eventTelemetryColumns)) {
+          const existing = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map(({ name }) => name));
+          for (const column of columns) {
+            if (existing.has(column)) continue;
+            this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+            if (column === "match_outcome") {
+              this.db.exec(`UPDATE event_inbox SET match_outcome = CASE
+                WHEN status IN ('stale', 'duplicate', 'untrusted') THEN status ELSE 'stale' END
+                WHERE status IN ('stale', 'duplicate', 'untrusted', 'object_gone', 'object_not_found')`);
+            }
+          }
+        }
+        this.db.exec(`
+          CREATE INDEX IF NOT EXISTS event_inbox_created ON event_inbox(created_at, position);
+          CREATE INDEX IF NOT EXISTS event_inbox_outcome_created ON event_inbox(match_outcome, created_at, position);
+          CREATE INDEX IF NOT EXISTS event_routes_created ON event_routes(created_at, routeKey);
+          CREATE INDEX IF NOT EXISTS event_deliveries_created ON event_deliveries(created_at, deliveryRequestId);
+        `);
+      });
     } catch (error) {
       this.db.close();
       throw error;
@@ -130,20 +159,25 @@ export class EventStore {
     return this.db.prepare("SELECT coalesce(max(position), 0) AS value FROM event_inbox").get()!.value as number;
   }
 
-  private insertEvent(pointer: EventPointer, sequence: number | null): void {
+  private timestamp() { return new Date(this.now()).toISOString(); }
+
+  private insertEvent(pointer: EventPointer, sequence: number | null, timestamp: string): void {
     const seen = this.db.prepare("SELECT 1 FROM event_inbox WHERE deliveryId = ? AND status <> 'duplicate'").get(pointer.deliveryId);
-    this.db.prepare(`INSERT INTO event_inbox (sequence, deliveryId, repositoryId, objectKind, objectNumber, pointer, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(sequence, pointer.deliveryId, pointer.repository.id, pointer.object.kind,
-        "number" in pointer.object ? pointer.object.number : null, JSON.stringify(pointer), seen ? "duplicate" : "pending");
+    this.db.prepare(`INSERT INTO event_inbox (sequence, deliveryId, repositoryId, objectKind, objectNumber, pointer, status,
+      created_at, updated_at, match_outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(sequence, pointer.deliveryId, pointer.repository.id, pointer.object.kind,
+        "number" in pointer.object ? pointer.object.number : null, JSON.stringify(pointer), seen ? "duplicate" : "pending",
+        timestamp, timestamp, seen ? "duplicate" : null);
   }
 
   commitPage(after: number, events: SequencedEvent[]): number {
     return this.atomic(() => {
       if (this.cursor().persisted !== after) throw new Error("event_cursor_changed");
       let sequence = after;
+      const timestamp = this.timestamp();
       for (const { sequence: next, ...pointer } of events) {
         if (next !== ++sequence) throw new RelayCursorError("sequence_gap", sequence);
-        this.insertEvent(pointer, next);
+        this.insertEvent(pointer, next, timestamp);
       }
       this.db.prepare("UPDATE event_cursor SET persisted = ?").run(sequence);
       return sequence;
@@ -160,9 +194,10 @@ export class EventStore {
       ORDER BY position LIMIT 100`).all(afterPosition, throughPosition) as InboxRow[];
   }
 
-  finish(row: InboxRow, status: string, event?: EventIdentity, state?: ObjectState): void {
-    this.db.prepare("UPDATE event_inbox SET status = ?, event = ?, state = ? WHERE position = ? AND status = 'pending'")
-      .run(status, event ? JSON.stringify(event) : null, state ? JSON.stringify(state) : null, row.position);
+  finish(row: InboxRow, status: string, outcome: MatchOutcome | null, event?: EventIdentity, state?: ObjectState): void {
+    this.db.prepare(`UPDATE event_inbox SET status = ?, event = ?, state = ?, match_outcome = ?, updated_at = ?
+      WHERE position = ? AND status = 'pending'`)
+      .run(status, event ? JSON.stringify(event) : null, state ? JSON.stringify(state) : null, outcome, this.timestamp(), row.position);
   }
 
   private callback<T>(target: Target & { requestId: string }, payload: object, apply: () => T): T {
@@ -250,16 +285,18 @@ export class EventStore {
       .run(sub.subscriptionId).changes;
   }
 
-  deliver(sub: Subscription, ref: ObjectRef, state: ObjectState, event: EventIdentity, pointer: EventPointer, ordering: number): void {
+  deliver(sub: Subscription, ref: ObjectRef, state: ObjectState, event: EventIdentity, pointer: EventPointer, ordering: number): boolean {
     const { subscriptionId, transactionId, role, sessionId, generation } = sub;
     if (transactionId === stableKey("transaction", event.eventKey) &&
-      this.db.prepare("SELECT 1 FROM event_routes WHERE eventKey = ?").get(event.eventKey)) return;
+      this.db.prepare("SELECT 1 FROM event_routes WHERE eventKey = ?").get(event.eventKey)) return false;
     const deliveryRequestId = stableKey("delivery", transactionId, event.eventKey);
     const delivery: Delivery = { ...event, subscriptionId, transactionId, role, sessionId, generation, deliveryRequestId, ref, state, pointer };
-    this.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(transactionId, eventKey) DO UPDATE SET stale = 0, ordering = excluded.ordering
+    const timestamp = this.timestamp();
+    return !!this.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(transactionId, eventKey) DO UPDATE
+      SET stale = 0, ordering = excluded.ordering, updated_at = excluded.updated_at
       WHERE event_deliveries.stale = 1 AND event_deliveries.receipt IS NULL`)
-      .run(deliveryRequestId, transactionId, event.eventKey, JSON.stringify(delivery), ordering);
+      .run(deliveryRequestId, transactionId, event.eventKey, JSON.stringify(delivery), ordering, timestamp, timestamp).changes;
   }
 
   wasDelivered(eventKey: string): boolean {
@@ -276,8 +313,8 @@ export class EventStore {
   }
 
   staleDelivery(deliveryRequestId: string): void {
-    this.db.prepare("UPDATE event_deliveries SET stale = 1 WHERE deliveryRequestId = ? AND receipt IS NULL")
-      .run(deliveryRequestId);
+    this.db.prepare("UPDATE event_deliveries SET stale = 1, updated_at = ? WHERE deliveryRequestId = ? AND receipt IS NULL AND stale = 0")
+      .run(this.timestamp(), deliveryRequestId);
   }
 
   ackDelivery(ack: DeliveryAck): DeliveryAck {
@@ -290,8 +327,11 @@ export class EventStore {
       if ((Object.keys(receipt) as (keyof DeliveryAck)[]).some((field) => receipt[field] !== ack[field])) {
         throw new Error("delivery_receipt_mismatch");
       }
-      if (row.receipt === null) this.db.prepare("UPDATE event_deliveries SET receipt = ? WHERE deliveryRequestId = ?")
-        .run(JSON.stringify(receipt), deliveryRequestId);
+      if (row.receipt === null) {
+        const timestamp = this.timestamp();
+        this.db.prepare("UPDATE event_deliveries SET receipt = ?, updated_at = ?, acked_at = ? WHERE deliveryRequestId = ?")
+          .run(JSON.stringify(receipt), timestamp, timestamp, deliveryRequestId);
+      }
       return receipt;
     });
   }
@@ -303,9 +343,11 @@ export class EventStore {
       !(event.name === "pull_request" && event.action === "reopened")
       ? stableKey("review-route", ref.repository.id, ref.object.number, state.headSha)
       : event.eventKey;
-    this.db.prepare(`INSERT INTO event_routes VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT DO UPDATE SET status = excluded.status WHERE event_routes.status = 'stale'`)
-      .run(routeKey, event.eventKey, intent.requestId, JSON.stringify(intent), intent.decision.action, status);
+    const timestamp = this.timestamp();
+    this.db.prepare(`INSERT INTO event_routes (routeKey, eventKey, requestId, payload, action, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at
+      WHERE event_routes.status = 'stale'`)
+      .run(routeKey, event.eventKey, intent.requestId, JSON.stringify(intent), intent.decision.action, status, timestamp, timestamp);
   }
 
   pendingRoutes(actions: readonly Decision["action"][]): RouteIntent[] {
@@ -315,7 +357,8 @@ export class EventStore {
   }
 
   finishRoute(requestId: string, status: "complete" | "stale"): void {
-    this.db.prepare("UPDATE event_routes SET status = ? WHERE requestId = ? AND status = 'pending'").run(status, requestId);
+    this.db.prepare("UPDATE event_routes SET status = ?, updated_at = ? WHERE requestId = ? AND status = 'pending'")
+      .run(status, this.timestamp(), requestId);
   }
 
   watchIssue(ref: ObjectRef, now: number): void {
@@ -349,8 +392,9 @@ export class EventStore {
   }
 
   queueSnapshot(ref: ObjectRef, state: IssueState, revision: number, now: number): void {
+    const timestamp = new Date(now).toISOString();
     this.insertEvent({ ...ref, deliveryId: stableKey("snapshot", ref.repository.id, ref.object.number, revision),
-      receivedAt: new Date(now).toISOString(), event: "issue_snapshot", action: "changed", updatedAt: state.updatedAt }, null);
+      receivedAt: timestamp, event: "issue_snapshot", action: "changed", updatedAt: state.updatedAt }, null, timestamp);
     const position = this.inboxPosition();
     this.db.prepare("UPDATE event_inbox SET state = ?, event = ? WHERE position = ?")
       .run(JSON.stringify(state), String(revision), position);

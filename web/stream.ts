@@ -44,7 +44,7 @@ export function createWebStream(reader: Pick<WebReader, "revisions" | "snapshot"
       // The revision sample precedes the read so an external commit racing the snapshot is covered by replay.
       refresh();
       const sampledCursor = cursor;
-      return { cursor: sampledCursor, ...reader.snapshot() };
+      return { ...reader.snapshot(), streamCursor: sampledCursor };
     },
     subscribe(lastId: number | undefined, listener: Listener) {
       refresh();

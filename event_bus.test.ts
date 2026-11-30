@@ -5,11 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
-import { EventBus, type EventBusPorts, type ReviewPort } from "./event_bus.ts";
+import { EventBus, openNativeEventBus, type EventBusPorts, type ReviewPort } from "./event_bus.ts";
 import { createGitHubObjectReader } from "./event_github.ts";
 import { createRelayTransport, type SequencedEvent } from "./event_relay.ts";
 import { routeIssue, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
 import type { Delivery, DeliveryAck, RouteIntent, Subscribe } from "./event_store.ts";
+import { openNativeState, type NativeConfig } from "./native_config.ts";
 import { normalizePointer } from "./relay/pointer.ts";
 import { createRelay } from "./relay/server.ts";
 
@@ -102,6 +103,32 @@ function readRows(database: string, sql: string) {
   const reader = new DatabaseSync(database);
   try { return reader.prepare(sql).all().map((row) => ({ ...row })); } finally { reader.close(); }
 }
+
+test("native event bus uses the registered relay credential without re-resolving it", async (context) => {
+  const directory = mkdtempSync(join(tmpdir(), "native-event-bus-relay-"));
+  const state = openNativeState(directory);
+  context.after(() => { state.close(); rmSync(directory, { recursive: true, force: true }); });
+  const relaySecret = "registered-relay-fixture";
+  const config = {
+    instance: { relay: { baseUrl: "https://relay.example.test/", consumerId: "test-consumer", secretRef: "env:invalid-ref-name" } },
+    workflows: new Map(),
+  } as NativeConfig;
+  const relayFetch = context.mock.method(globalThis, "fetch", async (_input: Parameters<typeof fetch>[0], options?: RequestInit) => {
+    assert.equal(new Headers(options?.headers).get("authorization"), `Bearer ${relaySecret}`);
+    return Response.json({ events: [], nextAfter: 0 });
+  });
+  const bus = openNativeEventBus(config, state, {
+    readObject: async () => assert.fail("unexpected object lookup"),
+    dispatch: async () => assert.fail("unexpected dispatch"),
+    sendDelivery: async () => assert.fail("unexpected delivery"),
+  }, relaySecret);
+  try {
+    await bus.pullOnce(0);
+    assert.equal(relayFetch.mock.callCount(), 1);
+  } finally {
+    bus.close();
+  }
+});
 
 test("all 48 documented issue cells and the requirement acceptance description", () => {
   const w = workflow();
@@ -208,6 +235,40 @@ test("pull and commit failures leave ACK untouched; lost ACK, restarts, duplicat
   await assert.rejects(f.bus.pullOnce(0), { code: "cursor_ahead", boundary: 0 });
   assert.deepEqual({ ...f.bus.store.cursor() }, { consumerId: "test-consumer", persisted: 3, acknowledged: 3 });
   assert.deepEqual(f.acks, [3, 3]);
+});
+
+test("inbox match telemetry and delivery and route timestamps survive retries and ACK", async (context) => {
+  let dispatchUnavailable = true;
+  const f = fixture(context, { dispatch: async () => { if (dispatchUnavailable) throw new Error("dispatch unavailable"); } });
+  f.bus.subscribe(sub(pr));
+  const comment = { event: "issue_comment", action: "created", commentId: 41 };
+  f.events.push(event(1, pr, comment), event(2, pr, { deliveryId: "delivery-1", ...comment }), event(3, pr, comment),
+    event(4, issue), event(5, { ...issue, repository: otherRepo }), event(6, pr, { headSha: nextHead }));
+  await f.bus.pullOnce(0);
+  const inbox = () => readRows(f.database, "SELECT match_outcome, created_at, updated_at FROM event_inbox ORDER BY position");
+  const createdAt = "2026-01-01T00:00:00.000Z";
+  assert.deepEqual(inbox(), [null, "duplicate", null, null, null, null].map((match_outcome) =>
+    ({ match_outcome, created_at: createdAt, updated_at: createdAt })));
+  f.advance();
+  await f.bus.processOnce();
+  const matchedAt = "2026-01-01T00:05:00.000Z";
+  assert.deepEqual(inbox(), ["subscribed", "duplicate", "already_delivered", "unsubscribed", "untrusted", "stale"]
+    .map((match_outcome) => ({ match_outcome, created_at: createdAt, updated_at: match_outcome === "duplicate" ? createdAt : matchedAt })));
+  const deliveryTimes = () => readRows(f.database, "SELECT created_at, updated_at, acked_at FROM event_deliveries");
+  const routeTimes = () => readRows(f.database, "SELECT status, created_at, updated_at FROM event_routes");
+  assert.deepEqual(deliveryTimes(), [{ created_at: matchedAt, updated_at: matchedAt, acked_at: null }]);
+  assert.deepEqual(routeTimes(), [{ status: "pending", created_at: matchedAt, updated_at: matchedAt }]);
+  assert.equal(f.deliveries.length, 1);
+  f.advance();
+  dispatchUnavailable = false;
+  await f.bus.processOnce();
+  f.bus.ackDelivery(f.deliveries[0]);
+  const ackedAt = "2026-01-01T00:10:00.000Z";
+  f.reopen();
+  f.advance();
+  f.bus.ackDelivery(f.deliveries[0]);
+  assert.deepEqual(deliveryTimes(), [{ created_at: matchedAt, updated_at: ackedAt, acked_at: ackedAt }]);
+  assert.deepEqual(routeTimes(), [{ status: "complete", created_at: matchedAt, updated_at: ackedAt }]);
 });
 
 test("verified 404 and 410 are terminal and a retryable object cannot block another repository across pages", async (context) => {
@@ -414,10 +475,16 @@ test("a reopened issue retires its unacknowledged old close delivery", async (co
   await f.consume();
   f.state = { ...issueState, updatedAt: later };
   f.events.push(event(2, issue, { action: "reopened", updatedAt: later }));
+  f.advance();
   await f.consume();
+  f.advance();
+  f.bus.store.staleDelivery(f.deliveries[0].deliveryRequestId);
   await f.bus.processOnce();
   assert.deepEqual(f.deliveries.map(({ action }) => action), ["closed", "reopened"]);
-  assert.deepEqual(readRows(f.database, "SELECT stale FROM event_deliveries ORDER BY ordering"), [{ stale: 1 }, { stale: 0 }]);
+  assert.deepEqual(readRows(f.database, "SELECT stale, created_at, updated_at, acked_at FROM event_deliveries ORDER BY ordering"), [
+    { stale: 1, created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:05:00.000Z", acked_at: null },
+    { stale: 0, created_at: "2026-01-01T00:05:00.000Z", updated_at: "2026-01-01T00:05:00.000Z", acked_at: null },
+  ]);
 });
 
 test("an issue that reopens and closes again delivers the newer close even when the reopen is stale", async (context) => {

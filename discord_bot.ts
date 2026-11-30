@@ -136,8 +136,11 @@ async function main() {
   let durable: DurableRuntime | undefined;
   if (nativeSettings && state && githubFetcher) {
     const { config } = nativeSettings;
-    const { resolveSecret, resolveOperatorSecret } = await import("./native_config.ts");
-    const { secretRef: viewerSecretRef, operatorSecretRef } = config.instance.web;
+    const { createPreviewSecretCache, resolveSecret } = await import("./native_config.ts");
+    const runtimeSecrets = [token, env.MAGPIE_API_KEY?.trim(), githubToken];
+    const { relaySecret, viewerSecret, operatorSecret, resolveOperatorCredential, presentationSecrets } =
+      createPreviewSecretCache(config.instance, runtimeSecrets);
+    const observedRelaySecrets = new Set<string>();
     const [{ openNativeEventBus }, { createGitHubObjectReader, createGitHubReviewReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createPublishedReviewReader, createReviewPublicationReconciler }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
     const readObject = createGitHubObjectReader(githubFetcher, undefined, true);
     const reported = new Map<string, string>();
@@ -152,7 +155,7 @@ async function main() {
         reported.set(operation, id);
         console.error(`事件总线待处理 (${operation})` + (operation === "relay" ? ` ${id}` : ""));
       },
-    });
+    }, relaySecret);
     const { leaseSeconds, maxConcurrentTransactions, dispatchTimeoutSeconds } = config.global.transaction;
     const store = new DurableStore(eventBus.store, { leaseMs: leaseSeconds * 1000, maxConcurrent: maxConcurrentTransactions });
     // openNativeState holds the process lock, so a successor can adopt the same lease owner.
@@ -160,22 +163,29 @@ async function main() {
       readReview: createGitHubReviewReader(githubFetcher), readLifecycle: createGitHubApprovalLifecycleReader(githubFetcher),
       readRelated: createGitHubRelatedPullRequestReader(githubFetcher),
       readPublishedReview: createPublishedReviewReader(githubFetcher, githubFetcher.isReviewAuthor),
-      reconcileReviewPublication: createReviewPublicationReconciler(githubFetcher, githubFetcher.isReviewAuthor), presentation: createDurablePresentation(store, config, discordPresentationPort(discord)),
+      reconcileReviewPublication: createReviewPublicationReconciler(githubFetcher, githubFetcher.isReviewAuthor),
+      presentation: createDurablePresentation(store, config, discordPresentationPort(discord), () => {
+        const secrets = presentationSecrets();
+        return secrets && [...secrets, ...observedRelaySecrets];
+      }),
       runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000), openBucket: projectAgent.openBucket });
     callbacks = await openDurableCallbacks(runtime, { ...config.global.callbackListener,
-      operatorSecret: operatorSecretRef ? () => {
-        const secret = resolveOperatorSecret(operatorSecretRef, viewerSecretRef);
+      operatorSecret: resolveOperatorCredential && (() => {
+        const secret = resolveOperatorCredential();
         webConsole?.registerRedactionSecret(secret);
         return secret;
-      } : undefined });
+      }) });
     const { startWebConsole } = await import("./web/server.ts");
-    const relayRef = config.instance.relay.secretRef;
-    const relaySecret = relayRef.startsWith("env:") ? process.env[relayRef.slice(4)] : () => resolveSecret(relayRef);
     shutdown.signal.throwIfAborted();
     webConsole = await startWebConsole({ ...config.global.webListener,
-      viewerSecret: () => resolveSecret(viewerSecretRef), operatorSecret: operatorSecretRef ? () => resolveSecret(operatorSecretRef) : undefined,
-      redactionSecrets: [relaySecret, token, env.MAGPIE_API_KEY?.trim(), githubToken],
-      stateDir: state.directory, statePath, renderPage: renderWebConsolePage });
+      viewerSecret, operatorSecret, redactionSecrets: runtimeSecrets,
+      // The transport keeps its startup value; Web login rereads the Keychain-backed reference.
+      relayRedaction: { startupSecret: relaySecret, refresh: config.instance.relay.secretRef.startsWith("keychain:") ? () => {
+        const secret = resolveSecret(config.instance.relay.secretRef);
+        observedRelaySecrets.add(secret);
+        return secret;
+      } : undefined },
+      stateDir: state.directory, statePath, discordGuildId: guildId, renderPage: renderWebConsolePage });
     shutdown.signal.throwIfAborted();
     discord.on(Events.InteractionCreate, (interaction) => {
       if (shutdown.signal.aborted || !interaction.isButton()) return;

@@ -349,14 +349,39 @@ export function resolveSecret(ref: string, env = process.env) {
   return value;
 }
 
-export function resolveOperatorSecret(operatorRef: string, viewerRef: string): string | undefined {
+export function resolveOperatorSecret(operatorRef: string, viewerRef: string, resolveCredential = resolveSecret): string | undefined {
   try {
-    const operator = resolveSecret(operatorRef);
-    return operator !== resolveSecret(viewerRef) ? operator : undefined;
+    const operator = resolveCredential(operatorRef);
+    return operator !== resolveCredential(viewerRef) ? operator : undefined;
   } catch {
     // An unavailable viewer credential prevents checking whether the operator credential is distinct.
     return undefined;
   }
+}
+
+export function createPreviewSecretCache({ web, relay }: Pick<PrivateInstance, "web" | "relay">,
+  runtimeSecrets: readonly (string | undefined)[]) {
+  const { secretRef: viewerRef, operatorSecretRef: operatorRef } = web;
+  const knownSecrets = new Set(runtimeSecrets.filter((value): value is string => !!value));
+  const unresolvedSecrets = new Set([viewerRef, ...(operatorRef ? [operatorRef] : [])]);
+  function resolveAndRemember(ref: string) {
+    const secret = resolveSecret(ref);
+    knownSecrets.add(secret);
+    unresolvedSecrets.delete(ref);
+    return secret;
+  }
+
+  // Retain old values for redaction and register new values as authentication observes them.
+  for (const ref of unresolvedSecrets) {
+    try { resolveAndRemember(ref); } catch { /* Suppress previews until every configured secret is known. */ }
+  }
+  return {
+    relaySecret: resolveAndRemember(relay.secretRef),
+    viewerSecret: () => resolveAndRemember(viewerRef),
+    operatorSecret: operatorRef ? () => resolveAndRemember(operatorRef) : undefined,
+    resolveOperatorCredential: operatorRef ? () => resolveOperatorSecret(operatorRef, viewerRef, resolveAndRemember) : undefined,
+    presentationSecrets: () => unresolvedSecrets.size ? undefined : [...knownSecrets],
+  };
 }
 
 export function openNativeState(path: string) {
