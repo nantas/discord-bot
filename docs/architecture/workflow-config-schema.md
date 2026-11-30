@@ -12,7 +12,7 @@
 
 ## 私有实例 Schema
 
-实例文件仅由运行时和凭据管理员使用，权限 `0600`，位于受限目录并由 Git 忽略。仓内示例和测试只用假数据。密钥引用在本机 Keychain 或环境解析。`web.secretRef` 用于只读控制台登录。配置 `web.operatorSecretRef` 后才启用操作员重试，两个引用及其解析值必须不同。`ghProfile` 对应本机已登记的 GitHub App 身份，启动校验 App 与安装范围。身份映射须相互独立，日志仅记录别名和非敏感状态。
+实例文件仅由运行时和凭据管理员使用，权限 `0600`，位于受限目录并由 Git 忽略。仓内示例和测试只用假数据。密钥引用在本机 Keychain 或环境解析。本机只读控制台默认直接打开。可选的 `web.secretRef` 用于凭据过滤，在启用 viewer 登录的实例中也用于认证。配置 `web.operatorSecretRef` 后才启用操作员重试，同时配置两个引用时，其引用及解析值必须不同。`ghProfile` 对应本机已登记的 GitHub App 身份，启动校验 App 与安装范围。身份映射须相互独立，日志仅记录别名和非敏感状态。
 
 ```json
 {
@@ -76,9 +76,9 @@
       }
     },
     "web": {
-      "type": "object", "additionalProperties": false, "required": ["secretRef"],
+      "type": "object", "additionalProperties": false,
       "properties": {
-        "secretRef": {"$ref": "#/$defs/secretRef", "description": "Read-only viewer credential."},
+        "secretRef": {"$ref": "#/$defs/secretRef", "description": "Optional read-only viewer credential."},
         "operatorSecretRef": {"$ref": "#/$defs/secretRef", "description": "Optional operator retry credential. Its reference and resolved value must differ from the viewer credential."}
       }
     }

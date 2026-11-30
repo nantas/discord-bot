@@ -17,17 +17,18 @@ const loginPage = `<!doctype html><html lang="en"><meta charset="utf-8"><title>V
 const defaultPage = `<!doctype html><html lang="en"><meta charset="utf-8"><title>Web Console</title>
 <a href="/v1/view/snapshot">Snapshot</a></html>`;
 
-type Secret = string | (() => string | undefined);
+type Secret = string | (() => string | undefined | Promise<string | undefined>);
 
 export type WebConsoleOptions = Omit<ReaderOptions, "viewerSecret" | "redactionSecrets"> & StreamOptions & {
   host: string;
   port: number;
-  viewerSecret: string | (() => string);
+  viewerSecret?: Secret;
+  requireViewerAuth?: boolean;
   operatorSecret?: Secret;
   redactionSecrets?: readonly (Secret | undefined)[];
-  relayRedaction?: { startupSecret: string; refresh?: () => string | undefined };
+  relayRedaction?: { startupSecret: string; refresh?: () => string | undefined | Promise<string | undefined> };
   sessionTtlMs?: number;
-  renderPage?: (nonce: string) => string;
+  renderPage?: (nonce: string, requireViewerAuth: boolean) => string;
 };
 
 type Session = { expires: number; timer: NodeJS.Timeout; streams: Set<(event: "auth_expired" | "closed") => void> };
@@ -66,8 +67,8 @@ function decodedId(raw: string) {
   } catch { /* invalid percent encoding */ }
 }
 
-function availableSecret(secret: Secret | undefined) {
-  try { return typeof secret === "function" ? secret() : secret; }
+async function availableSecret(secret: Secret | undefined) {
+  try { return typeof secret === "function" ? await secret() : secret; }
   catch { return undefined; }
 }
 
@@ -98,22 +99,38 @@ async function readSecret(request: IncomingMessage) {
 }
 
 export async function startWebConsole(options: WebConsoleOptions) {
-  const { host, port, viewerSecret, sessionTtlMs = 15 * 60_000, renderPage = () => defaultPage } = options;
+  const { host, port, viewerSecret, requireViewerAuth = false, sessionTtlMs = 15 * 60_000, renderPage = () => defaultPage } = options;
   if (host !== "127.0.0.1") throw new Error("invalid_web_console_host");
-  if (!Number.isInteger(port) || port < 0 || port > 65_535 || !viewerSecret ||
+  if (!Number.isInteger(port) || port < 0 || port > 65_535 || (requireViewerAuth && !viewerSecret) ||
     !Number.isSafeInteger(sessionTtlMs) || sessionTtlMs < 1 || sessionTtlMs > maxTimeout) {
     throw new Error("invalid_web_console_options");
   }
-  // A rotated relay credential is observed on each successful login, like the viewer and operator references.
   const sources = [options.operatorSecret, options.relayRedaction?.startupSecret, options.relayRedaction?.refresh,
     ...(options.redactionSecrets ?? [])];
   const resolvedSecrets = new Set<string>();
   function registerRedactionSecret(secret: string | undefined) {
     if (secret) resolvedSecrets.add(secret);
   }
+  async function refreshRedactionSecrets() {
+    await Promise.all(sources.map(async (source) => {
+      if (typeof source === "function") registerRedactionSecret(await availableSecret(source));
+    }));
+  }
+  const loginRefreshes = new Set<Promise<void>>();
+  let refreshInFlight: Promise<boolean> | undefined;
+  function refreshSecrets() {
+    return refreshInFlight ??= (async () => {
+      const configured = await availableSecret(viewerSecret);
+      if (viewerSecret !== undefined && !configured) return false;
+      registerRedactionSecret(configured);
+      await refreshRedactionSecrets();
+      return true;
+    })().finally(() => { refreshInFlight = undefined; });
+  }
   for (const source of [viewerSecret, ...sources]) {
     if (typeof source === "string") registerRedactionSecret(source);
   }
+  if (!requireViewerAuth) await refreshSecrets();
   const { stateDir, statePath, eventsPath, now, discordGuildId } = options;
   const reader = openWebReader({ stateDir, statePath, eventsPath, now, discordGuildId, redactionSecrets: () => [...resolvedSecrets] });
   const cursorKey = randomBytes(32);
@@ -147,6 +164,7 @@ export async function startWebConsole(options: WebConsoleOptions) {
   }
   const stream = createWebStream(reader, options);
   const sessions = new Map<string, Session>();
+  const directStreams = new Set<(event: "closed") => void>();
   let actualPort = port;
   let didClose = false;
 
@@ -170,17 +188,18 @@ export async function startWebConsole(options: WebConsoleOptions) {
 
   const cookie = (value: string, age: number) => `${sessionCookie}=${value}; Max-Age=${age}; HttpOnly; SameSite=Strict; Path=/`;
 
-  function events(response: ServerResponse, session: Session, token: string, rawId: string | null) {
+  function events(response: ServerResponse, session: Session | undefined, token: string, rawId: string | null) {
+    const expired = () => session !== undefined && session.expires <= Date.now();
     const lastId = rawId === null ? undefined : integer(rawId) ?? -1;
     const subscription = stream.subscribe(lastId, (change) => {
-      if (session.expires <= Date.now()) return revoke(token, "auth_expired");
+      if (expired()) return revoke(token, "auth_expired");
       if (response.writableLength > 256 * 1024) return response.destroy();
       send("changed", { sources: change.sources }, change.id);
     });
     function send(event: string, data: object, id?: number) {
       response.write(`${id === undefined ? "" : `id: ${id}\n`}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     }
-    if (session.expires <= Date.now()) {
+    if (expired()) {
       subscription.unsubscribe?.();
       revoke(token, "auth_expired");
       return error(response, 401, "unauthorized");
@@ -202,19 +221,21 @@ export async function startWebConsole(options: WebConsoleOptions) {
     function cleanup() {
       subscription.unsubscribe?.();
       clearInterval(heartbeat);
-      session.streams.delete(disconnect);
+      if (session) session.streams.delete(disconnect);
+      else directStreams.delete(disconnect);
     }
     const heartbeat = setInterval(() => {
-      if (session.expires <= Date.now()) return revoke(token, "auth_expired");
+      if (expired()) return revoke(token, "auth_expired");
       if (response.writableLength > 256 * 1024) return response.destroy();
       response.write(": keepalive\n\n");
     }, 15_000);
     heartbeat.unref();
-    session.streams.add(disconnect);
+    if (session) session.streams.add(disconnect);
+    else directStreams.add(disconnect);
     response.once("close", cleanup);
-    if (session.expires <= Date.now()) return revoke(token, "auth_expired");
+    if (expired()) return revoke(token, "auth_expired");
     for (const change of subscription.replay) {
-      if (session.expires <= Date.now()) return revoke(token, "auth_expired");
+      if (expired()) return revoke(token, "auth_expired");
       if (response.writableLength > 256 * 1024) return response.destroy();
       send("changed", { sources: change.sources }, change.id);
     }
@@ -250,7 +271,7 @@ export async function startWebConsole(options: WebConsoleOptions) {
     const loggedIn = session !== undefined && session.expires > Date.now();
     if (session && !loggedIn) revoke(token, "auth_expired");
 
-    if (path === "/v1/auth/session" || path === "/v1/auth/logout") {
+    if (requireViewerAuth && (path === "/v1/auth/session" || path === "/v1/auth/logout")) {
       if (request.method !== "POST") return onlyMethod(response, "POST");
       if (origin !== targetOrigin) return error(response, 403, "invalid_origin");
       if (url.search) return error(response, 400, "invalid_query");
@@ -265,16 +286,19 @@ export async function startWebConsole(options: WebConsoleOptions) {
         if (status === 413) response.setHeader("Connection", "close");
         return error(response, status, "invalid_credentials_body");
       }
-      const configured = availableSecret(viewerSecret);
+      const configured = await availableSecret(viewerSecret);
       if (!configured) return error(response, 503, "viewer_unavailable");
       registerRedactionSecret(configured);
       if (!timingSafeEqual(hash(configured), hash(secret))) {
         return form ? html(response, 401, loginPage) : error(response, 401, "unauthorized");
       }
       if (didClose) return error(response, 503, "viewer_unavailable");
-      for (const source of sources) {
-        if (typeof source === "function") registerRedactionSecret(availableSecret(source));
-      }
+      const refresh = refreshRedactionSecrets();
+      loginRefreshes.add(refresh);
+      try { await refresh; }
+      finally { loginRefreshes.delete(refresh); }
+      if (response.destroyed) return;
+      if (didClose) return error(response, 503, "viewer_unavailable");
       revoke(token, "auth_expired");
       response.setHeader("Set-Cookie", cookie(newSession(), Math.ceil(sessionTtlMs / 1_000)));
       return form ? response.writeHead(303, { Location: "/" }).end() : response.writeHead(204).end();
@@ -282,8 +306,20 @@ export async function startWebConsole(options: WebConsoleOptions) {
 
     if (path === "/" || path.startsWith("/v1/view/")) {
       if (request.method !== "GET") return onlyMethod(response, "GET");
-      if (!loggedIn || !session) return path === "/" ? html(response, 401, loginPage) : error(response, 401, "unauthorized");
-      if (path === "/") return html(response, 200, renderPage(nonce));
+      if (requireViewerAuth && !loggedIn) return path === "/" ? html(response, 401, loginPage) : error(response, 401, "unauthorized");
+      if (path === "/") return html(response, 200, renderPage(nonce, requireViewerAuth));
+      if (!requireViewerAuth) {
+        const available = await refreshSecrets();
+        if (response.destroyed) return;
+        if (!available || didClose) return error(response, 503, "viewer_unavailable");
+      } else {
+        while (loginRefreshes.size) {
+          await Promise.all(loginRefreshes);
+          if (response.destroyed) return;
+          if (didClose) return error(response, 503, "viewer_unavailable");
+          if (!session || sessions.get(token) !== session || session.expires <= Date.now()) return error(response, 401, "unauthorized");
+        }
+      }
       if (path === "/v1/view/snapshot") return json(response, 200, stream.snapshot());
       if (path === "/v1/view/events") {
         const ids = request.headersDistinct["last-event-id"];
@@ -383,6 +419,7 @@ export async function startWebConsole(options: WebConsoleOptions) {
     didClose = true;
     stream.close();
     for (const token of sessions.keys()) revoke(token, "closed");
+    for (const disconnect of directStreams) disconnect("closed");
     reader.close();
     closing = new Promise<void>((resolve, reject) => {
       const forceClose = setTimeout(() => server.closeAllConnections(), 1_000);

@@ -196,7 +196,24 @@ function preview(value: unknown, max = 240) {
   return typeof value === "string" ? value.trim().replace(/\s+/g, " ").slice(0, max) || null : null;
 }
 
-function transcriptSummary(value: unknown, fallbackKind = "entry") {
+const previewWords = new Intl.Segmenter(undefined, { granularity: "word" });
+function workerPreview(value: unknown) {
+  const text = typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "";
+  const max = 420;
+  if (text.length <= max) return text || null;
+  const limit = max - 1;
+  let end = 0;
+  for (const { index, segment } of previewWords.segment(text)) {
+    const through = index + segment.length;
+    if (through > limit) break;
+    end = through;
+  }
+  // Long unbroken strings still need a bounded preview. Drop a split surrogate pair.
+  const prefix = end ? text.slice(0, end) : text.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
+  return prefix.trimEnd() + "…";
+}
+
+function transcriptSummary(value: unknown, fallbackKind = "entry", summarize = preview) {
   const record = object(value);
   const model = Array.isArray(record.model) ? object(record.model[0]) : {};
   const message = object(record.message);
@@ -208,8 +225,8 @@ function transcriptSummary(value: unknown, fallbackKind = "entry") {
   const toolNames = [...new Set([body.toolName, record.toolName, ...parts.filter((part) => part.type === "toolCall" || part.type === "tool_use")
     .map((part) => part.name)].map((name) => preview(name, 120)).filter((name): name is string => name !== null))].slice(0, 16);
   return { kind, role, timestamp: typeof timestamp === "string" || typeof timestamp === "number" ? timestamp : null,
-    preview: preview(body.text ?? body.content ?? body.stdout ?? body.toolResult) ??
-      parts.map((part) => preview(part.text)).find(Boolean) ?? preview(record.text ?? record.input ?? record.message), toolNames };
+    preview: summarize(body.text ?? body.content ?? body.stdout ?? body.toolResult) ??
+      parts.map((part) => summarize(part.text)).find(Boolean) ?? summarize(record.text ?? record.input ?? record.message), toolNames };
 }
 
 function readOnly(path: string): DatabaseSync | undefined {
@@ -635,6 +652,22 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     });
   }
 
+  function triggerEventSql(db: DatabaseSync, alias: string) {
+    const envelope = `${alias}.envelope`;
+    const name = jsonPath(envelope, "$.event.name");
+    const action = jsonPath(envelope, "$.event.action");
+    const fromEnvelope = `nullif(${name}, '') || '.' || nullif(${action}, '')`;
+    if (!hasTable(db, "event_routes")) return fromEnvelope;
+    const fromRoute = (root: string, nameKey: string) => `nullif(${jsonPath("r.payload", `${root}.${nameKey}`)}, '') || '.' ||
+      nullif(${jsonPath("r.payload", `${root}.action`)}, '')`;
+    return `coalesce(${fromEnvelope}, (SELECT coalesce(${fromRoute("$.pointer", "event")}, ${fromRoute("$.event", "name")})
+      FROM event_routes r WHERE r.requestId = ${alias}.requestId))`;
+  }
+
+  function shortTransactionId(id: string) {
+    return actionTarget(id) ? id.slice(0, 8) : "[REDACTED]";
+  }
+
   function transactions(status: TransactionFilter, { cursor, limit }: Page) {
     const db = eventDb();
     if (!db || !hasTable(db, "transactions")) return { items: [], nextCursor: null, hasMore: false };
@@ -642,7 +675,8 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
       waiting: "t.status IN ('waiting-approval', 'waiting-human')", completed: "t.status = 'completed'" };
     const effects = discordEffects("e");
     const rows = orderedRows(db, `t.rowid AS pageKey, t.transactionId, t.repository, t.object_kind AS objectKind,
-      t.object_number AS objectNumber, t.phase, t.status, t.terminal, t.terminalName,
+      t.object_number AS objectNumber, t.phase, t.status, t.terminal, t.terminalName, t.generation,
+      ${triggerEventSql(db, "t")} AS triggerEvent,
       ${boundedText("t.waitingReason")} AS waitingReason, ${boundedText("t.summary")} AS summary, t.updated_at AS updatedAt,
       (coalesce(t.terminal, '') <> '' OR EXISTS (SELECT 1 FROM transaction_effects WHERE transactionId = t.transactionId AND ${launchSucceeded})) AS agentLaunched,
       ((SELECT count(*) FROM transaction_effects e ${effects.join} WHERE e.transactionId = t.transactionId AND ${effects.match}) +
@@ -651,7 +685,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
       cursor && { time: cursor[0], rowid: cursor[1], includeTies: true });
     return pageResult(rows, limit, ({ pageKey: _pageKey, ...row }) => ({ ...withRef({ ...row, agentLaunched: !!row.agentLaunched,
       githubUrl: githubUrl(row.repository, row.objectKind, row.objectNumber), summary: humanText(row.summary),
-      waitingReason: humanText(row.waitingReason) }, "transactions", String(row.transactionId)),
+      waitingReason: humanText(row.waitingReason), shortId: shortTransactionId(String(row.transactionId)) }, "transactions", String(row.transactionId)),
       rawUrl: rawLink("transaction", String(row.transactionId)) }), (row) => [Number(row.updatedAt), Number(row.pageKey)]);
   }
 
@@ -914,7 +948,8 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
         repository, repository_id, object_kind, object_number, head_sha, ${boundedText("observed")} AS observed, phase, status,
         version, ${boundedText("checkpoint", maxDetailRecordBytes)} AS checkpoint, role, sessionId, generation, workspace,
         piSession, terminal, terminalName, replayAfter, ${boundedText("waitingReason")} AS waitingReason,
-        ${boundedText("summary")} AS summary, nextProbe, updated_at FROM transactions WHERE transactionId = ?`).get(id);
+        ${boundedText("summary")} AS summary, nextProbe, updated_at, updated_at AS updatedAt,
+        ${triggerEventSql(db, "t")} AS triggerEvent FROM transactions t WHERE transactionId = ?`).get(id);
   }
 
   function latestWorkerSummary(worker: Worker) {
@@ -931,7 +966,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
           const record = object(decode(tail.toString("utf8", previous + 1, end)));
           const role = object(record.message).role;
           if (record.type === "message" && (role === "assistant" || role === "user")) {
-            const { preview } = transcriptSummary(redact(record, redactionSecrets?.() ?? viewerSecret));
+            const { preview } = transcriptSummary(redact(record, redactionSecrets?.() ?? viewerSecret), "entry", workerPreview);
             if (preview) return preview;
           }
         }
@@ -952,7 +987,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
       githubUrl: url, discordUrl: latestDiscordUrl, attachCommand };
     const summary = typeof row.piSession === "string" && typeof row.workspace === "string" ?
       latestWorkerSummary({ transactionId: id, piSession: row.piSession, workspace: row.workspace }) : null;
-    return { transaction: withRef({ ...unpack(row, "envelope", "observed"), githubUrl: url }, "transactions", id),
+    return { transaction: withRef({ ...unpack(row, "envelope", "observed"), githubUrl: url, shortId: shortTransactionId(id) }, "transactions", id),
       agentStatus: { ...cleanFields(status), latestDiscordUrl }, links, latestWorkerSummary: summary,
       ...messages, rawUrl: rawLink("transaction", id) };
   }

@@ -1,8 +1,9 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
 
 const draft = "https://json-schema.org/draft/2020-12/schema";
 
@@ -37,7 +38,7 @@ type PrivateInstance = {
   relay: { baseUrl: string; consumerId: string; secretRef: string };
   discord: { guildId: string; channelIds: Record<string, string>; secretRef: string };
   magpie: { baseUrl: string; model: string; secretRef: string };
-  web: { secretRef: string; operatorSecretRef?: string };
+  web: { secretRef?: string; operatorSecretRef?: string };
 };
 
 type Listener = { host: "127.0.0.1"; port: number };
@@ -239,7 +240,7 @@ function validateInstance(instance: PrivateInstance) {
   validateEndpoint(instance.magpie.baseUrl, "实例 magpie.baseUrl", true);
   absolutePath(instance.stateDir, "实例 stateDir");
   const { secretRef: viewerSecretRef, operatorSecretRef } = instance.web;
-  if (operatorSecretRef === viewerSecretRef) invalid("实例 web.operatorSecretRef", "必须与 web.secretRef 不同");
+  if (operatorSecretRef && operatorSecretRef === viewerSecretRef) invalid("实例 web.operatorSecretRef", "必须与 web.secretRef 不同");
   const refs = [instance.discord.secretRef, instance.magpie.secretRef, instance.relay.secretRef, viewerSecretRef, operatorSecretRef];
   for (const ref of refs) {
     if (ref !== undefined && !/^(?:env:[a-zA-Z_][a-zA-Z0-9_]*|keychain:[^\p{Cc}]+)$/u.test(ref)) {
@@ -330,29 +331,64 @@ export function readNativeConfig(path: string) {
 
 export type NativeConfig = ReturnType<typeof readNativeConfig>;
 
-export function resolveSecret(ref: string, env = process.env) {
+const execFileAsync = promisify(execFile);
+const keychainCommand = "/usr/bin/security";
+const keychainTimeout = 5_000;
+
+type SecretLocation = { source: "env"; name: string } | { source: "keychain"; args: string[] };
+
+function secretLocation(ref: string): SecretLocation | undefined {
   const separator = ref.indexOf(":");
   const source = ref.slice(0, separator);
   const name = ref.slice(separator + 1);
+  if (source === "env" && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) return { source, name };
+  if (source === "keychain" && name && !/[\p{Cc}]/u.test(name) && process.platform === "darwin") {
+    return { source, args: ["find-generic-password", "-w", "-s", name] };
+  }
+  return undefined;
+}
+
+function requiredSecret(value: string | undefined) {
+  if (!value?.trim()) return invalid("secretRef", "无法解析所引用的凭据");
+  return value;
+}
+
+export function resolveSecret(ref: string, env = process.env) {
+  const location = secretLocation(ref);
   let value: string | undefined;
   try {
-    if (source === "env" && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) value = env[name];
-    if (source === "keychain" && name && !/[\p{Cc}]/u.test(name) && process.platform === "darwin") {
-      value = execFileSync("/usr/bin/security", ["find-generic-password", "-w", "-s", name], {
-        encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5_000,
+    if (location?.source === "env") value = env[location.name];
+    if (location?.source === "keychain") {
+      value = execFileSync(keychainCommand, location.args, {
+        encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: keychainTimeout,
       }).replace(/\r?\n$/, "");
     }
   } catch {
     // Keychain output and exception details are private.
   }
-  if (!value?.trim()) return invalid("secretRef", "无法解析所引用的凭据");
-  return value;
+  return requiredSecret(value);
 }
 
-export function resolveOperatorSecret(operatorRef: string, viewerRef: string, resolveCredential = resolveSecret): string | undefined {
+export async function resolveSecretRefAsync(ref: string, env = process.env) {
+  const location = secretLocation(ref);
+  let value: string | undefined;
+  try {
+    if (location?.source === "env") value = env[location.name];
+    if (location?.source === "keychain") {
+      const lookup = execFileAsync(keychainCommand, location.args, { encoding: "utf8", timeout: keychainTimeout });
+      lookup.child.stdin?.end();
+      value = (await lookup).stdout.replace(/\r?\n$/, "");
+    }
+  } catch {
+    // Keychain output and exception details are private.
+  }
+  return requiredSecret(value);
+}
+
+export function resolveOperatorSecret(operatorRef: string, viewerRef: string | undefined, resolveCredential = resolveSecret): string | undefined {
   try {
     const operator = resolveCredential(operatorRef);
-    return operator !== resolveCredential(viewerRef) ? operator : undefined;
+    return viewerRef === undefined || operator !== resolveCredential(viewerRef) ? operator : undefined;
   } catch {
     // An unavailable viewer credential prevents checking whether the operator credential is distinct.
     return undefined;
@@ -363,13 +399,14 @@ export function createPreviewSecretCache({ web, relay }: Pick<PrivateInstance, "
   runtimeSecrets: readonly (string | undefined)[]) {
   const { secretRef: viewerRef, operatorSecretRef: operatorRef } = web;
   const knownSecrets = new Set(runtimeSecrets.filter((value): value is string => !!value));
-  const unresolvedSecrets = new Set([viewerRef, ...(operatorRef ? [operatorRef] : [])]);
-  function resolveAndRemember(ref: string) {
-    const secret = resolveSecret(ref);
+  const unresolvedSecrets = new Set([viewerRef, operatorRef].filter((ref): ref is string => ref !== undefined));
+  function remember(ref: string, secret: string) {
     knownSecrets.add(secret);
     unresolvedSecrets.delete(ref);
     return secret;
   }
+  const resolveAndRemember = (ref: string) => remember(ref, resolveSecret(ref));
+  const refreshAndRemember = async (ref: string) => remember(ref, await resolveSecretRefAsync(ref));
 
   // Retain old values for redaction and register new values as authentication observes them.
   for (const ref of unresolvedSecrets) {
@@ -377,8 +414,8 @@ export function createPreviewSecretCache({ web, relay }: Pick<PrivateInstance, "
   }
   return {
     relaySecret: resolveAndRemember(relay.secretRef),
-    viewerSecret: () => resolveAndRemember(viewerRef),
-    operatorSecret: operatorRef ? () => resolveAndRemember(operatorRef) : undefined,
+    viewerSecret: viewerRef ? () => refreshAndRemember(viewerRef) : undefined,
+    operatorSecret: operatorRef ? () => refreshAndRemember(operatorRef) : undefined,
     resolveOperatorCredential: operatorRef ? () => resolveOperatorSecret(operatorRef, viewerRef, resolveAndRemember) : undefined,
     presentationSecrets: () => unresolvedSecrets.size ? undefined : [...knownSecrets],
   };
