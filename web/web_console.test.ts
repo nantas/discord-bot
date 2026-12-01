@@ -115,11 +115,11 @@ async function readJson<T>(web: ConsoleFixture, path: string, headers: HeadersIn
   return response.json() as Promise<T>;
 }
 
-function storeFixture(t: TestContext) {
+function storeFixture(t: TestContext, now = () => time) {
   const stateDir = temporaryDirectory(t);
   const events = new EventStore(join(stateDir, "events.sqlite3"), "test-console");
   t.after(() => events.close());
-  const store = new DurableStore(events, { now: () => time });
+  const store = new DurableStore(events, { now });
   function admit(id: string, description = "Review the issue") {
     const ref = { repository: { id: 1, fullName: "owner/project" }, object: { kind: "issue" as const, number: 42 } };
     const event = { deliveryId: `delivery-${id}`, eventKey: `event-${id}`, name: "issues", action: "opened" };
@@ -627,6 +627,94 @@ test("timeline and list pages clamp limits, keep tied timestamps stable, and rej
   }
   const snapshot = await readJson<Snapshot & { transactionCounts: unknown }>(web, snapshotPath, headers);
   assert.deepEqual(snapshot.transactionCounts, { total: 5, running: 1, queued: 1, waitingApproval: 1, waitingHuman: 1, completed: 1 });
+});
+
+test("timeline folds heartbeat runs before pagination while transaction audit retains every receipt", async (t) => {
+  let now = time;
+  const f = storeFixture(t, () => now);
+  const { tx } = f.admit("active");
+  f.admit("other");
+  assert.ok(f.store.claim(tx, "fixture-runner"));
+  const bus = { subscribe: f.events.subscribe.bind(f.events) };
+  const service = await openDurableCallbacks({ bus, store: f.store } as DurableRuntime, { port: 0 });
+  t.after(service.close);
+  const token = f.store.issueToken(tx);
+  async function callback(scope: "phase" | "heartbeat" | "subscriptions", requestId: string, data = {}) {
+    const response = await fetch(`${service.url}/v1/callbacks/${scope}`, {
+      method: "POST", headers: { ...jsonHeaders, authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000),
+      body: JSON.stringify({ transactionId: tx.transactionId, sessionId: tx.sessionId, role: tx.role,
+        generation: tx.generation, requestId, ...data }),
+    });
+    assert.equal(response.status, 200, requestId);
+    return response.json();
+  }
+  const phase = { phase: "Validate", status: "running", summary: "Work progressed", heartbeat: true };
+  await callback("phase", "phase-start", { ...phase, version: tx.version });
+  const heartbeatIds = Array.from({ length: 36 }, (_, index) => `heartbeat-${index + 1}`);
+  for (const requestId of heartbeatIds) {
+    now++;
+    await callback("heartbeat", requestId);
+  }
+  const firstRunLatest = now;
+  // The version change matters even though the status and phase name remain the same.
+  await callback("phase", "phase-progress", { ...phase, version: tx.version + 1 });
+  const heartbeatBeforeSubscription = await callback("heartbeat", "heartbeat-before-subscription");
+  const subscription = await callback("subscriptions", "subscribe", {
+    operation: "register", eventActions: [{ event: "issues", actions: ["closed"] }],
+  });
+  assert.ok(subscription.subscriptionId);
+  assert.equal(subscription.activationSequence, 0);
+  await callback("heartbeat", "heartbeat-final");
+  const latestReceipt = await callback("heartbeat", "heartbeat-latest");
+  assert.deepEqual(latestReceipt, heartbeatBeforeSubscription);
+  assert.deepEqual(await callback("heartbeat", "heartbeat-latest"), latestReceipt);
+
+  const db = f.events.db;
+  const legacy = db.prepare("INSERT INTO callback_receipts VALUES (?, ?, 'fixture-digest', ?, ?, ?, ?, ?)");
+  const oldHeartbeat = { leaseUntil: time + 60_000, version: tx.version + 1, phase: "Validate", status: "running" };
+  legacy.run("other", "other-tx", tx.role, tx.sessionId, tx.generation, JSON.stringify(oldHeartbeat), time - 1);
+  legacy.run("active", "other-role", "review", tx.sessionId, tx.generation, JSON.stringify(oldHeartbeat), time - 1);
+  legacy.run("active", "other-session", tx.role, "old-session", tx.generation, JSON.stringify(oldHeartbeat), time - 1);
+  legacy.run("active", "other-generation", tx.role, tx.sessionId, tx.generation + 1, JSON.stringify(oldHeartbeat), time - 1);
+  legacy.run("active", "status-change", tx.role, tx.sessionId, tx.generation,
+    JSON.stringify({ ...oldHeartbeat, status: "waiting-approval" }), time - 2);
+  legacy.run("active", "before-status-change", tx.role, tx.sessionId, tx.generation, JSON.stringify(oldHeartbeat), time - 3);
+  legacy.run("active", "legacy-malformed", tx.role, tx.sessionId, tx.generation, "{", time - 4);
+  db.prepare(`INSERT INTO transaction_effects (key, transactionId, kind, target, receipt, created_at)
+    VALUES ('discord-update', 'active', 'discord-send', 'channel', 'complete', ?)`).run(time);
+
+  const web = await consoleFixture(t, f.stateDir);
+  const headers = await web.signIn();
+  type Item = { id: string; title: string; rawUrl: string; transactionId: string; status: string; summary: string; role: string; timestamp: string };
+  const path = "/v1/view/timeline?types=message";
+  const firstPage = await readJson<Page<Item>>(web, pagePath(path, null, 7), headers);
+  assert.deepEqual(firstPage.items.map(({ title }) => title), [
+    "Worker heartbeat", "Worker callback", "Worker heartbeat", "Worker callback", "Worker heartbeat", "Worker callback", "discord-send",
+  ]);
+  assert.equal(firstPage.items[4].timestamp, new Date(firstRunLatest).toISOString());
+  const { items } = await collectPages<Item>(web, path, headers, 2);
+  assert.deepEqual(items.slice(0, firstPage.items.length), firstPage.items);
+  assert.equal(new Set(items.map(({ id }) => id)).size, 14);
+  const records = await Promise.all(items.map((item) => readJson<{ requestId?: string; key?: string; receipt?: unknown }>(web, item.rawUrl, headers)));
+  assert.deepEqual(records.map(({ requestId, key }) => requestId ?? key), [
+    "heartbeat-latest", "subscribe", "heartbeat-before-subscription", "phase-progress", "heartbeat-36", "phase-start", "discord-update",
+    "other-generation", "other-session", "other-role", "other-tx", "status-change", "before-status-change", "legacy-malformed",
+  ]);
+  assert.deepEqual(records[0].receipt, latestReceipt);
+  assert.deepEqual(records[1].receipt, subscription);
+  assert.deepEqual(records[2].receipt, heartbeatBeforeSubscription);
+  assert.equal(items[9].role, "review");
+  assert.equal(items[10].transactionId, "other");
+  assert.deepEqual([items[11].status, items[11].summary], ["waiting-approval", "Validate"]);
+
+  const audit = await collectPages<{ kind: string; content: { requestId: string }; rawUrl: string }>(web, contextPath, headers, 10);
+  const heartbeats = audit.items.filter(({ kind, content }) => kind === "callback" && content.requestId.startsWith("heartbeat-"));
+  assert.deepEqual(heartbeats.map(({ content }) => content.requestId),
+    [...heartbeatIds, "heartbeat-before-subscription", "heartbeat-final", "heartbeat-latest"]);
+  const oldest = await readJson<{ requestId: string; receipt: typeof oldHeartbeat }>(web, heartbeats[0].rawUrl, headers);
+  assert.equal(oldest.requestId, "heartbeat-1");
+  assert.deepEqual({ ...oldest.receipt, leaseUntil: null }, { ...oldHeartbeat, leaseUntil: null });
+  assert.ok(oldest.receipt.leaseUntil > time);
 });
 
 test("transaction and legacy timeline continuations seek indexed timestamps and tied rowids", async (t) => {

@@ -19,7 +19,7 @@ flowchart TD
   A --> G[部署与测试仓验证线 #11]
   B --> G
   C --> G
-  G -.-> F
+  G -->|基线运行环境| F
 ```
 
 ## 执行顺序
@@ -31,8 +31,8 @@ flowchart TD
 1. **Wave 1（已完成并合入 `main`）**交付 #1 原生运行与配置和 #2 云端 Webhook 收件箱（`relay/`）。
 2. **Wave 2（已完成并合入 `main`，依赖 #1、#2）**交付 #3 事件总线与配置路由。
 3. **Wave 3（已完成并合入 `main`）**交付 #4 持久事务与双入口审批（PR #13 已合并），提供 loopback 回调、事务锁与租约及换代、小时 Bucket、Active Ledger 和 Discord、GitHub 双渠道审批。
-4. **Wave 4（依赖 #4）**交付 #5 本机只读 Web 控制台（`web/`），仅绑定 `127.0.0.1`，所有观察接口均鉴权。
-5. **Wave 5（依赖 #4、#5 和部署验证线）**交付 #6 `dwbonk-design` 接入与端到端验收，接入跨仓 Skill 与 playbooks，在真实授权环境验收闭环，并使用第二个测试仓验证纯配置接入。
+4. **Wave 4（已完成并合入 `main`，依赖 #4）**交付 #5 本机只读 Web 控制台（`web/`）及 #15 四视图。原生入口仅监听 `127.0.0.1` 并免登录读取。 [PR #16](https://github.com/nantas/discord-bot/pull/16) · [PR #20](https://github.com/nantas/discord-bot/pull/20) · [PR #21](https://github.com/nantas/discord-bot/pull/21)
+5. **Wave 5（依赖 #4、#5 和 #11 的基线运行环境）**交付 #6 `dwbonk-design` 接入与端到端验收，接入跨仓 Skill 与 playbooks，在真实授权环境验收闭环，并使用第二个测试仓验证纯配置接入。
 
 ### 运维部署与测试仓验证线（独立并行，[#11](https://github.com/nantas/discord-bot/issues/11)）
 
@@ -40,7 +40,7 @@ flowchart TD
 
 1. **Ops-1（已完成，阿里云 ECS `webhook.myonantas.cn` 运行中）**：`relay/` 使用 TLS 反向代理和 GitHub `hooks` 白名单，已验证健康检查及测试仓 Webhook。
 2. **Ops-2（已完成，本机 Aqua LaunchAgent 运行中）**：本机 macOS Aqua Durable Agent 已部署，凭据保存在仓库外。
-3. **Ops-3 测试仓库渐进式端到端验收**：已完成 #1–#3 基线真实闭环：`nantas/durable-agent-e2e-sandbox` → ECS → 本机 EventBus → Discord 通知及 `@bot` 问答。现在可增量验证 #4 持久事务与审批，Wave 4 合入后增量验证 #5 只读控制台。
+3. **Ops-3 测试仓库渐进式端到端验收**：已完成 #1–#3 基线真实闭环：`nantas/durable-agent-e2e-sandbox` → ECS → 本机 EventBus → Discord 通知及 `@bot` 问答。#4 持久事务与审批、#5 只读控制台均已合入 `main`。待获授权重启本机 `com.nantas.discord-bot` LaunchAgent 后，在 #11 增量进行真机验收。
 
 ### 原生运行与配置 ([#1](https://github.com/nantas/discord-bot/issues/1))
 
@@ -71,7 +71,9 @@ flowchart TD
 
 - 目标是使操作者可观察确定性路由与模型工作全过程。依赖持久事务。
 - 涉及 `web/`、本机认证及运行状态只读接口。 [Web 设计](architecture/system-architecture.md#本机只读-web-控制台)
-- 验收要求仅绑定 `127.0.0.1`，所有读取均鉴权，可查看当前 Bucket、Active Ledger、订阅、命名 Phase、完整上下文和 transcript。SSE 断开后工作持续，认证会话到期后流停止并须重新鉴权，重连恢复到最新已提交状态。外部正文按纯文本渲染，页面无写入与中止接口。
+- 原生入口 `discord_bot.ts` 固定传入 `requireViewerAuth: false`，仅绑定 `127.0.0.1`，免登录读取。启用 viewer 登录和 Cookie 会话由程序启动选项 `requireViewerAuth: true` 决定，实例和全局配置均无此字段。独立本地测试入口显式调用 `startWebConsole({ ..., requireViewerAuth: true })`，验证登录、会话到期时关闭 SSE 和重新登录后恢复读取。
+- 原生模式下，配置了 `web.secretRef` 且解析失败时，页面壳仍返回 `200`，快照、Raw JSON 和 SSE 返回 `503 viewer_unavailable`。操作员凭据或 relay 凭据刷新值解析失败时，只略过该次无法解析的值，数据读取继续使用已解析的值脱敏。
+- 可查看当前 Bucket、Active Ledger、订阅、命名 Phase、完整上下文和 transcript。SSE 断开后工作持续，重连恢复到最新已提交状态。外部正文按纯文本渲染，页面无写入与中止接口。
 
 ### `dwbonk-design` 接入与端到端验收 ([#6](https://github.com/nantas/discord-bot/issues/6))
 

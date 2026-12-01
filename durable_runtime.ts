@@ -8,7 +8,7 @@ import type { Delivery, RouteIntent, Target } from "./event_store.ts";
 import { type NativeConfig } from "./native_config.ts";
 import { gitWorktrees, type WorktreeProvider } from "./durable_worktree.ts";
 import type { EventPointer } from "./relay/pointer.ts";
-import { runnerName, type DurableRunner } from "./durable_runner.ts";
+import { piSessionUnrecoverableExit, runnerName, type DurableRunner } from "./durable_runner.ts";
 import { approvalFingerprint, DurableError, DurableStore, type Approval, type ApprovalReply, type Effect, type ReviewReconciliation, type Transaction } from "./durable_store.ts";
 
 export type DurablePresentation = {
@@ -139,7 +139,7 @@ export class DurableRuntime {
     if (tx?.status === "completed") return this.bus.store.staleDelivery(delivery.deliveryRequestId);
     if (!tx || tx.status !== "running" && tx.status !== "waiting-approval" || !tx.terminal ||
       tx.generation !== delivery.generation || tx.sessionId !== delivery.sessionId || tx.role !== delivery.role || this.stepping.has(tx.transactionId) ||
-      this.store.lease(tx)?.owner !== this.owner || (this.store.lease(tx)?.lease_until ?? 0) <= this.store.now()) return;
+      this.store.recordedRunnerExit(tx) || this.store.lease(tx)?.owner !== this.owner || (this.store.lease(tx)?.lease_until ?? 0) <= this.store.now()) return;
     // The worker ACKs after durable acceptance and deduplicates by the original deliveryRequestId.
     await this.sendBound(tx, delivery.deliveryRequestId, { type: "event-delivery", ...delivery }, signal);
   }
@@ -181,12 +181,13 @@ export class DurableRuntime {
     }
     await Promise.all(this.store.active().map(async (tx) => {
       if (signal?.aborted) return;
-      if (this.sending.has(tx.transactionId) || this.stepping.has(tx.transactionId)) return;
+      const retryKey = stableKey("transaction-step", tx.transactionId);
+      if (this.sending.has(tx.transactionId) || this.stepping.has(tx.transactionId) || this.retryAfter.has(retryKey)) return;
       this.stepping.add(tx.transactionId);
       try { await this.step(tx, signal); }
       catch (error) {
         if (signal?.aborted || error instanceof DurableError && error.status === 409) return;
-        this.store.defer(tx.transactionId, this.store.now() + 15_000);
+        this.retryAfter.set(retryKey, this.store.now() + 15_000);
       } finally { this.stepping.delete(tx.transactionId); }
     }));
   }
@@ -211,7 +212,7 @@ export class DurableRuntime {
         reviews.push(await this.recoverReviewPublication(tx, effect, signal));
       }
       signal?.throwIfAborted();
-      this.store.retryBlocked(tx, evidence, reconciled, actor, reviews);
+      this.store.retryBlocked(tx, evidence, reconciled, actor, reviews, this.owner);
       return this.store.transaction(id)!;
     } finally { this.stepping.delete(id); }
   }
@@ -243,51 +244,63 @@ export class DurableRuntime {
     return { key: effect.key, reviewKey, result };
   }
 
-  private halt(tx: Transaction, reason: string) {
-    this.store.events.atomic(() => {
-      const current = this.store.transaction(tx.transactionId);
-      if (!current || current.status === "completed" || current.generation !== tx.generation) return;
-      this.store.phase(current, "等待恢复", "waiting-human", current.summary, current.checkpoint, reason);
-      // Keep a live runner's lease until it expires, so a blocked runner is counted during handoff.
-    });
+  private halt(tx: Transaction, reason: string, exitCode?: number) {
+    this.store.halt(tx, this.owner, reason, exitCode);
+  }
+
+  private async checkWorktree(tx: Transaction, workflow: Workflow, create: boolean, signal?: AbortSignal) {
+    try {
+      await this.worktrees.ensure(workflow, tx.transactionId, tx.workspace, create, signal);
+      return true;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      this.halt(tx, "worktree_unavailable");
+      return false;
+    }
   }
 
   private async step(tx: Transaction, signal?: AbortSignal) {
     if (tx.status === "waiting-human") return this.presentation.blocker(tx, signal);
-    if (tx.nextProbe > this.store.now() || !this.store.claim(tx, this.owner)) return;
+    const now = this.store.now();
+    const lease = this.store.lease(tx);
+    if (tx.nextProbe > now || lease && lease.lease_until > now && lease.owner !== this.owner) return;
     const workflow = this.workflow(tx);
     if (!workflow || workflow.configRevision !== tx.envelope.route.configRevision || realpathSync(workflow.entrySkill) !== workflow.entrySkill) {
       return this.halt(tx, "workflow_binding_changed");
     }
-    try {
-      await this.worktrees.ensure(workflow, tx.transactionId, tx.workspace, tx.status === "queued" && tx.generation === 1 && !tx.terminal, signal);
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      return this.halt(tx, "worktree_unavailable");
-    }
     const pendingLaunch = this.store.unresolvedEffects(tx.transactionId).find(({ kind }) => kind === "runner-launch");
     if (pendingLaunch) {
       const found = await this.runner.find(pendingLaunch.target, signal);
-      if (typeof found === "object") return this.recordLaunch(tx, pendingLaunch.key, found.terminal, pendingLaunch.target);
+      if (typeof found === "object") {
+        return this.store.recordLaunch(tx, this.owner, pendingLaunch.key, pendingLaunch.target, found.terminal, { reconciling: true });
+      }
       this.halt(tx, found === "unavailable" ? "hc_unavailable" : `runner_launch_unknown:${pendingLaunch.key}`);
       return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
     }
-    if (tx.terminal === null && tx.generation === 1) {
-      try {
-        const live = await this.readObject(tx.ref, workflow, signal);
-        if (approvalFingerprint(live) !== approvalFingerprint(tx.observed)) return this.halt(tx, "dispatch_object_changed");
-      } catch (error) {
-        if (error instanceof GitHubObjectUnavailable) return this.halt(tx, "dispatch_object_unavailable");
-        throw error;
+    if (!tx.terminal) {
+      if (!this.store.claim(tx, this.owner, { execution: true })) return;
+      if (!await this.checkWorktree(tx, workflow, tx.status === "queued" && tx.generation === 1, signal)) return;
+      if (tx.generation === 1) {
+        try {
+          const live = await this.readObject(tx.ref, workflow, signal);
+          if (approvalFingerprint(live) !== approvalFingerprint(tx.observed)) return this.halt(tx, "dispatch_object_changed");
+        } catch (error) {
+          if (error instanceof GitHubObjectUnavailable) return this.halt(tx, "dispatch_object_unavailable");
+          throw error;
+        }
       }
+      return this.launch(tx, workflow, false, signal);
     }
+
+    // An existing binding can yield exit evidence even when it has no execution slot.
     const probe = await this.runner.inspect(tx, signal);
-    if (probe === "offline") return this.store.defer(tx.transactionId, this.store.now() + 15_000);
+    if (probe === "offline") return this.store.deferProbe(tx, this.owner, this.store.now() + 15_000);
     if (probe === "unavailable" || probe === "unknown") {
       this.halt(tx, probe === "unavailable" ? "hc_unavailable" : `runner_status_unknown:${tx.terminal}`);
       return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
     }
     if (probe === "live") {
+      if (this.store.recordedRunnerExit(tx)) return;
       for (const effect of this.store.unresolvedEffects(tx.transactionId)) {
         if (effect.kind !== "review-publication") continue;
         const pending = this.store.pendingReviewPublication(tx.transactionId, effect.key);
@@ -297,51 +310,50 @@ export class DurableRuntime {
           return this.halt(tx, `side_effect_unknown:${effect.key}`);
         }
       }
-      return this.flushDecisions(this.store.transaction(tx.transactionId)!, signal);
+      if (tx.status !== "waiting-approval" && !this.store.executionSlotAvailable(tx.transactionId)) return;
+      if (!await this.checkWorktree(tx, workflow, false, signal) || !this.store.claim(tx, this.owner)) return;
+      return this.flushDecisions(tx, signal);
     }
-    const effects = this.store.unresolvedEffects(tx.transactionId).filter(({ kind }) => !["approval-delivery", "approval-revocation"].includes(kind));
-    if (effects.length) return this.halt(tx, `side_effect_unknown:${effects[0].key}`);
-    if (typeof probe === "object") {
-      const recovery = this.store.recordRunnerCrash(tx, this.owner, probe.exitCode);
-      if (recovery === "blocked") return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
-      if (recovery === "deferred") return;
-    }
-    const resume = probe !== "session-unrecoverable" && !!tx.terminal && await this.runner.sessionExists(tx);
-    if (tx.terminal && !resume) {
-      // Recovery with no verified previous write boundary is unsafe once work started.
-      if (!tx.checkpoint && this.store.hasWorkEvidence(tx.transactionId)) return this.halt(tx, "missing_checkpoint");
-      tx = this.store.handoff(tx);
-    }
+    const exitCode = typeof probe === "object" ? probe.exitCode : probe === "session-unrecoverable" ? piSessionUnrecoverableExit :
+      this.store.recordedRunnerExit(tx)?.exitCode;
+    const unresolved = this.store.unresolvedEffects(tx.transactionId).find(({ kind }) => !["approval-delivery", "approval-revocation"].includes(kind));
+    if (unresolved) return this.halt(tx, `side_effect_unknown:${unresolved.key}`, exitCode);
+    const recovery = this.store.recordRunnerExit(tx, this.owner, exitCode);
+    if (recovery === "blocked") return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
+    if (recovery === "deferred" || !this.store.executionSlotAvailable(tx.transactionId)) return;
+    if (!await this.checkWorktree(tx, workflow, false, signal)) return;
+    const resume = recovery?.exitCode !== piSessionUnrecoverableExit && await this.runner.sessionExists(tx);
+    // Recovery with no verified previous write boundary is unsafe once work started.
+    if (!resume && !tx.checkpoint && this.store.hasWorkEvidence(tx.transactionId)) return this.halt(tx, "missing_checkpoint", recovery?.exitCode);
     await this.launch(tx, workflow, resume, signal);
   }
 
   private async launch(tx: Transaction, workflow: Workflow, resume: boolean, signal?: AbortSignal) {
-    const key = stableKey("launch", tx.transactionId, tx.generation, resume ? tx.terminal : null, tx.version);
-    const name = runnerName(key);
-    const token = this.store.events.atomic(() => {
-      const current = this.store.transaction(tx.transactionId);
-      if (!current || current.generation !== tx.generation || current.status === "completed" || current.status === "waiting-human" ||
-        !this.store.beginEffect(key, tx.transactionId, "runner-launch", name)) return;
-      return this.store.issueToken(current);
+    signal?.throwIfAborted();
+    const intent = this.store.events.atomic(() => {
+      if (this.store.unresolvedEffects(tx.transactionId).some(({ kind }) => !["approval-delivery", "approval-revocation"].includes(kind)) ||
+        !this.store.claim(tx, this.owner, { execution: true })) return;
+      const launchTx = tx.terminal && !resume ? this.store.handoff(tx) : tx;
+      const key = stableKey("launch", launchTx.transactionId, launchTx.generation, resume ? launchTx.terminal : null, launchTx.version);
+      const name = runnerName(key);
+      if (!this.store.beginEffect(key, launchTx.transactionId, "runner-launch", name)) throw new DurableError(409, "transaction_changed");
+      return { tx: launchTx, key, name, token: this.store.issueToken(launchTx) };
     });
-    if (!token) return this.halt(tx, `runner_launch_unknown:${key}`);
+    if (!intent) return;
+    tx = intent.tx;
+    const { key, name, token } = intent;
     const { discord, magpie, relay, web, githubApps } = this.config.instance;
     const secretNames = [discord.secretRef, magpie.secretRef, relay.secretRef, web.secretRef, web.operatorSecretRef]
       .flatMap((ref) => ref?.startsWith("env:") ? [ref.slice(4)] : []);
     const result = await this.runner.start({ tx, workflow, resume, token, name, callbackUrl: this.callbackUrl,
       ghProfile: githubApps[workflow.identityProfiles[tx.role]].ghProfile, secretNames,
       heartbeatSeconds: this.config.global.transaction.heartbeatSeconds }, signal);
-    if (typeof result === "object") return this.recordLaunch(tx, key, result.terminal, name);
-    if (result === "unavailable") this.store.finishEffect(key, JSON.stringify({ started: false, reason: "hc_unavailable" }));
-    this.halt(tx, result === "unavailable" ? "hc_unavailable" : `runner_launch_unknown:${key}`);
-    await this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
-  }
-
-  private recordLaunch(tx: Transaction, key: string, terminal: string, name: string) {
+    if (typeof result === "object") return this.store.recordLaunch(tx, this.owner, key, name, result.terminal);
     this.store.events.atomic(() => {
-      this.store.bindTerminal(tx, terminal, name);
-      this.store.finishEffect(key, JSON.stringify({ terminal, boundVersion: tx.version + 1 }));
+      this.halt(tx, result === "unavailable" ? "hc_unavailable" : `runner_launch_unknown:${key}`);
+      if (result === "unavailable") this.store.finishEffect(key, JSON.stringify({ started: false, reason: "hc_unavailable" }));
     });
+    await this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
   }
 
   private async flushDecisions(tx: Transaction, signal?: AbortSignal) {
@@ -350,22 +362,23 @@ export class DurableRuntime {
       if (!this.store.executionSlotAvailable(tx.transactionId)) break;
       const invalidation = approval.invalidated ?? await this.approvalInvalidation(tx, approval, signal);
       const consumed = this.store.events.atomic(() => {
-        const current = this.store.transaction(tx.transactionId);
         const lease = this.store.lease(tx);
-        if (!current || current.generation !== tx.generation || current.version !== tx.version || lease?.owner !== this.owner ||
-          lease.lease_until <= this.store.now() || !this.store.executionSlotAvailable(tx.transactionId)) return false;
-        if (invalidation) this.store.invalidate(this.store.approval(approval.approvalId)!, invalidation);
-        this.store.consume(current, approval);
+        if (lease?.owner !== this.owner || lease.lease_until <= this.store.now() ||
+          !this.store.claim(tx, this.owner, { execution: true })) return false;
+        if (invalidation) this.store.invalidate(approval, invalidation);
+        this.store.consume(tx, approval);
         return true;
       });
       if (!consumed) break;
+      tx = this.store.transaction(tx.transactionId)!;
     }
-    if (tx.status === "waiting-approval" && !this.store.pendingApproval(tx.transactionId) && !this.store.readyApprovals(tx.transactionId).length) {
+    if (tx.status === "waiting-approval") {
       this.store.events.atomic(() => {
-        const current = this.store.transaction(tx.transactionId)!;
-        if (current.status === "waiting-approval" && !this.store.pendingApproval(tx.transactionId) &&
-          !this.store.readyApprovals(tx.transactionId).length && this.store.executionSlotAvailable(tx.transactionId)) {
-          this.store.phase(current, current.phase, "running", current.summary, current.checkpoint, current.waitingReason);
+        const lease = this.store.lease(tx);
+        if (!this.store.pendingApproval(tx.transactionId) && !this.store.readyApprovals(tx.transactionId).length &&
+          lease?.owner === this.owner && lease.lease_until > this.store.now() && this.store.claim(tx, this.owner, { execution: true })) {
+          this.store.phase(tx, tx.phase, "running", tx.summary, tx.checkpoint, tx.waitingReason);
+          tx = this.store.transaction(tx.transactionId)!;
         }
       });
     }
@@ -396,23 +409,33 @@ export class DurableRuntime {
     if (approval.generation !== tx.generation) return;
     if (!revocation) {
       const invalidation = approval.invalidated ?? await this.approvalInvalidation(tx, approval, signal);
-      const current = this.store.transaction(tx.transactionId);
-      if (current?.generation !== tx.generation || current.status !== "running" || this.store.effect(effect.key)?.receipt) return;
+      const current = this.store.events.atomic(() => {
+        const bound = this.decisionTarget(tx, effect, false);
+        if (!bound) return;
+        const latest = this.store.approval(effect.target)!;
+        if (latest.version !== approval.version) return;
+        if (invalidation) this.store.invalidate(latest, invalidation);
+        if (!latest.invalidated && !invalidation) return bound;
+      });
+      if (!current) return;
       approval = this.store.approval(effect.target)!;
-      if (approval.invalidated || invalidation) {
-        if (invalidation) this.store.events.atomic(() => this.store.invalidate(approval, invalidation));
-        return;
-      }
     }
-    const current = this.store.transaction(tx.transactionId);
-    const lease = this.store.lease(tx);
-    if (current?.generation !== tx.generation || (current.status !== "running" && !(revocation && current.status === "waiting-approval")) ||
-      this.store.effect(effect.key)?.receipt ||
-      lease?.owner !== this.owner || lease.lease_until <= this.store.now()) return;
+    const current = this.decisionTarget(tx, effect, revocation);
+    if (!current) return;
     await this.sendBound(current, effect.key, { type: revocation ? "approval-invalidation" : "approval-decision", requestId: effect.key,
       approvalId: approval.approvalId, transactionId: tx.transactionId, role: tx.role, sessionId: tx.sessionId,
       generation: tx.generation, scope: approval.scope, receipt: revocation ? null : approval.receipt, invalidated: approval.invalidated,
       ...(revocation && { supersedesRequestId: stableKey("approval-delivery", approval.approvalId) }) }, signal);
+  }
+
+  private decisionTarget(tx: Transaction, effect: Effect, revocation: boolean) {
+    const current = this.store.transaction(tx.transactionId);
+    const lease = this.store.lease(tx);
+    if (current?.generation !== tx.generation || current.sessionId !== tx.sessionId || current.terminal !== tx.terminal ||
+      current.terminalName !== tx.terminalName || (current.status !== "running" && !(revocation && current.status === "waiting-approval")) ||
+      this.store.effect(effect.key)?.receipt || this.store.recordedRunnerExit(current) ||
+      lease?.owner !== this.owner || lease.lease_until <= this.store.now() || !revocation && !lease.counts_slot) return;
+    return current;
   }
 
   ackDecision(tx: Target, requestId: string) {

@@ -84,6 +84,11 @@ function seedEvents(stateDir) {
     events.db.prepare(`INSERT INTO callback_receipts VALUES (?, 'verify-callback', 'fixture-digest', 'review', ?, 2, ?, ?)`)
       .run(tx.transactionId, tx.sessionId, JSON.stringify({ phase: "等待确认", status: "waiting-human",
         summary: `Worker callback ${fakeSecret}`, output: "spreadsheet-column-".repeat(75) }), now + 2);
+    const heartbeat = events.db.prepare("INSERT INTO callback_receipts VALUES (?, ?, 'fixture-digest', 'review', ?, 1, ?, ?)");
+    for (let index = 1; index <= 40; index++) {
+      heartbeat.run(initial.transactionId, `verify-heartbeat-${index}`, initial.sessionId,
+        JSON.stringify({ leaseUntil: time + index + 60_000, version: 1, phase: "独立审查", status: "running" }), time + index);
+    }
     store.bindBucket(store.touchBucket(), 2, store.ledger().version);
     events.db.prepare("INSERT INTO hourly_buckets VALUES (?, 3, 0, ?)").run("2026-01-01T02:00:00Z", time - 3600_000);
     return store.ledger();

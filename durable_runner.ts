@@ -119,14 +119,15 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number): Durab
       if (liveNameMatch && liveNameMatch.address !== tx.terminal) return "unknown";
       if (!addressMatch) return "exited";
       if (addressMatch.state === "finished") {
+        // hc 0.1.22 omits the name from finished records. When provided it must still match.
+        if (addressMatch.cwd !== tx.workspace || addressMatch.name !== undefined && addressMatch.name !== tx.terminalName) return "unknown";
         const { exit_code: exitCode } = addressMatch;
         if (exitCode === piSessionUnrecoverableExit) return "session-unrecoverable";
-        return exitCode && Number.isInteger(exitCode) ? { exitCode } : "exited";
+        return typeof exitCode === "number" && Number.isInteger(exitCode) ? { exitCode } : "exited";
       }
-      const terminal = addressMatch;
-      if (terminal.name !== tx.terminalName) return "unknown";
-      if (terminal.cwd && terminal.cwd !== tx.workspace) return "unknown";
-      return active(terminal) ? "live" : "offline";
+      if (addressMatch.name !== tx.terminalName) return "unknown";
+      if (addressMatch.cwd && addressMatch.cwd !== tx.workspace) return "unknown";
+      return active(addressMatch) ? "live" : "offline";
     },
     async sessionExists(tx) {
       return piSessionFile(sessionDir(tx), tx.piSession, tx.workspace) !== undefined;

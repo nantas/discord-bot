@@ -693,26 +693,42 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     return `coalesce(${sqlTime(telemetry(db, table, "created_at", alias))}, ${sqlTime(pointerTime(pointer, path))})`;
   }
 
+  function callbackTimelineSource() {
+    // Older receipts have no scope column. Only the typed heartbeat response carries a lease expiry.
+    const receipt = "CASE WHEN json_valid(receipt) THEN receipt END";
+    const fieldIs = (key: string, type: string) => `json_type(${receipt}, '$.${key}') = '${type}'`;
+    const heartbeat = [fieldIs("leaseUntil", "integer"), fieldIs("version", "integer"),
+      fieldIs("phase", "text"), fieldIs("status", "text")].join(" AND ");
+    const state = ["phase", "status", "version"].map((key) => `json_extract(${receipt}, '$.${key}')`).join(", ");
+    // Find the last heartbeat in each run before applying the timeline cursor or limit.
+    return `(SELECT *, lead(heartbeatState) OVER (
+        PARTITION BY transactionId, role, sessionId, generation
+        ORDER BY created_at, rowid
+      ) AS nextHeartbeatState
+      FROM (SELECT rowid, created_at, transactionId, role, sessionId, generation, receipt,
+        CASE WHEN ${heartbeat} THEN json_array(${state}) END AS heartbeatState FROM callback_receipts)
+    ) s JOIN transactions t ON t.transactionId = s.transactionId`;
+  }
+
   function timeline(types: TimelineType[], { cursor, limit }: Page) {
     const db = eventDb();
     if (!db) return { items: [], nextCursor: null, hasMore: false };
     return readTransaction(db, () => {
       const rows: (Row & { category: TimelineType; rank: number; rawKind: RawKind; stamp: number; pageKey: number })[] = [];
       function read(category: TimelineType, rank: number, rawKind: RawKind, table: string, time: string, fields: string,
-        condition = "1", join = "", ordered = false) {
+        condition = "1", source = `${table} s`, ordered = false) {
         if (!types.includes(category) || !hasTable(db!, table)) return;
         const columns = `${time} AS stamp, s.rowid AS pageKey, ${fields}`;
-        const source = `${table} s ${join}`;
         const found = ordered ? orderedRows(db!, columns, source, condition, time, "s.rowid", limit + 1,
           cursor && { time: cursor[0], rowid: rank === cursor[1] ? cursor[2] : undefined, includeTies: rank <= cursor[1] }) :
-          db!.prepare(`SELECT ${columns} FROM ${source} WHERE ${condition} ${cursor ? `AND (${time}, ${rank}, s.rowid) < (?, ?, ?)` : ""}
+          db!.prepare(`SELECT ${columns} FROM ${source} WHERE (${condition}) ${cursor ? `AND (${time}, ${rank}, s.rowid) < (?, ?, ?)` : ""}
             ORDER BY stamp DESC, s.rowid DESC LIMIT ?`).all(...(cursor ?? []), limit + 1);
         rows.push(...found.map((row) => ({ ...row, category, rank, rawKind, stamp: Number(row.stamp), pageKey: Number(row.pageKey) })));
       }
       function readEvents(category: "inbox" | "delivery", rank: number, fields: string) {
         const { table, pointer, path } = eventTimelineSources[category];
         const time = eventTimelineTime(telemetry(db!, table, "created_at", "s"), `s.${pointer}`, path);
-        read(category, rank, category, table, time, fields, "1", "", true);
+        read(category, rank, category, table, time, fields, "1", undefined, true);
       }
       if (types.includes("inbox") && hasTable(db, "event_inbox")) {
         const match = inboxMatch(db, "s");
@@ -729,7 +745,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
       }
       read("transaction", 3, "transaction", "transactions", "s.updated_at", `s.transactionId AS id, s.status, s.phase AS title,
         ${boundedText("s.summary")} AS summary, s.repository, json_object('kind', s.object_kind, 'number', s.object_number) AS objectRef,
-        s.transactionId, NULL AS bucketHour`, "1", "", true);
+        s.transactionId, NULL AS bucketHour`, "1", undefined, true);
       if (types.includes("message") && hasTable(db, "transactions") && hasTable(db, "transaction_effects")) {
         const effects = discordEffects("s");
         read("message", 4, "effect", "transaction_effects", "s.created_at", `s.key AS id,
@@ -737,13 +753,16 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
           s.kind AS title, ${boundedText(telemetry(db, "transaction_effects", "message_summary", "s"))} AS summary,
           t.repository, CASE WHEN t.transactionId IS NOT NULL THEN json_object('kind', t.object_kind, 'number', t.object_number) END AS objectRef,
           s.transactionId, NULL AS bucketHour`, effects.match,
-        `LEFT JOIN transactions t ON t.transactionId = s.transactionId ${effects.join}`);
+        `transaction_effects s LEFT JOIN transactions t ON t.transactionId = s.transactionId ${effects.join}`);
       }
       if (types.includes("message") && hasTable(db, "transactions")) {
-        read("message", 5, "callback", "callback_receipts", "s.created_at", `s.rowid AS id, 'received' AS status, 'Worker callback' AS title,
+        read("message", 5, "callback", "callback_receipts", "s.created_at", `s.rowid AS id,
+          CASE WHEN s.heartbeatState IS NULL THEN 'received' ELSE ${boundedText(jsonPath("s.receipt", "$.status"))} END AS status,
+          CASE WHEN s.heartbeatState IS NULL THEN 'Worker callback' ELSE 'Worker heartbeat' END AS title,
+          CASE WHEN s.heartbeatState IS NOT NULL THEN s.role END AS role,
           ${boundedText(jsonPath("s.receipt", "$.phase"))} AS summary, t.repository,
-          json_object('kind', t.object_kind, 'number', t.object_number) AS objectRef, s.transactionId, NULL AS bucketHour`, "1",
-        "JOIN transactions t ON t.transactionId = s.transactionId");
+          json_object('kind', t.object_kind, 'number', t.object_number) AS objectRef, s.transactionId, NULL AS bucketHour`,
+        "s.heartbeatState IS NULL OR s.heartbeatState IS NOT s.nextHeartbeatState", callbackTimelineSource());
       }
       const current = currentHour();
       read("bucket", 6, "bucket-doc", "hourly_buckets", "s.created_at", `s.hour AS id, 'recorded' AS status,

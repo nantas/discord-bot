@@ -54,7 +54,9 @@ ECS 的业务边界止于验签、持久排队和交付确认。Mac 本地先匹
 
 ## 本机只读 Web 控制台
 
-`web/` 使用本机 HTTP，仅监听 `127.0.0.1`，所有页面、快照与 SSE 都鉴权。操作者使用本机独立 viewer 凭据换取短期会话 cookie。校验严格 Host 与同源请求，禁用跨域和共享缓存，避免在 URL 暴露凭据。授权 viewer 能看到完整已提交上下文和 transcript，包括可追溯的工具输出。外部正文按纯文本数据渲染，认证材料在进入可展示状态前过滤。会话到期断开 SSE，重连须重新鉴权。回调令牌与 viewer 凭据隔离。
+`web/` 使用本机 HTTP，仅监听 IPv4 `127.0.0.1`。原生入口 `discord_bot.ts` 固定传入 `requireViewerAuth: false`，页面和数据接口免登录，`POST /v1/auth/session` 和 `POST /v1/auth/logout` 返回 `404`。viewer 登录由程序启动选项 `requireViewerAuth: true` 启用，实例和全局配置均无此字段。独立本地测试入口显式调用 `startWebConsole({ ..., requireViewerAuth: true })`，验证以 viewer 凭据换取短期会话 Cookie，以及会话到期时关闭 SSE 并要求重新登录。
+
+原生模式下，配置了 `web.secretRef` 且解析失败时，页面壳仍返回 `200`，快照、Raw JSON 和 SSE 返回 `503 viewer_unavailable`。操作员凭据或 relay 凭据刷新值解析失败时，只略过该次无法解析的值，数据读取继续使用已解析的值脱敏。服务严格校验 Host 与请求来源，禁用跨域和共享缓存，viewer 登录凭据通过请求体提交。viewer 能看到已提交上下文和 transcript，包括可追溯的工具输出。外部正文按纯文本数据渲染。回调令牌与 viewer 凭据隔离。
 
 页面从 `GET /v1/view/snapshot` 获取当前 Bucket、Active Ledger、活跃订阅和命名 Phase，按需分页查看上下文、消息、工具结果及历史 transcript。`GET /v1/view/events` 以单调序号推送已提交状态变化，使用 `Last-Event-ID` 恢复。游标过期时重取快照并从其版本继续，避免快照和实时流之间漏更新。断开只释放 viewer 连接，不中止任何任务。接口只提供读取，审批始终由 Discord 或 GitHub 进入持久审批逻辑。
 

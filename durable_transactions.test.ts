@@ -148,8 +148,46 @@ function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (fol
 }
 
 type Fixture = ReturnType<typeof fixture>;
-function select(f: Fixture, sql: string, ...args: string[]) {
+function select(f: Fixture, sql: string, ...args: (string | number)[]) {
   return f.bus.store.db.prepare(sql).all(...args).map((row) => ({ ...row }));
+}
+function counted(f: Fixture) {
+  return Number(select(f, "SELECT count(*) AS n FROM transaction_leases WHERE lease_until > ? AND counts_slot = 1", f.now)[0].n);
+}
+// Occupies real independent execution slots without letting their runners advance.
+let peerSequence = 13;
+async function occupySlots(f: Fixture, count: number) {
+  const peers: string[] = [];
+  const prior = counted(f);
+  for (let index = 0; index < count; index++) {
+    const number = peerSequence++;
+    const intent = f.intent({ repository, object: { kind: "issue", number } }, `peer-${number}`);
+    await f.runtime.dispatch(intent, f.workflow);
+    const peerId = intent.envelope!.transactionId;
+    const peer = f.store.transaction(peerId)!;
+    assert.equal(f.store.claim(peer, "peer-owner"), true);
+    f.store.deferProbe(peer, "peer-owner", f.now + 300_000);
+    peers.push(peerId);
+  }
+  assert.equal(counted(f), prior + count);
+  return peers;
+}
+async function parkedApproval(f: Fixture, context: TestContext) {
+  const post = await http(context, f);
+  const { id, token } = await f.launch();
+  assert.equal((await post("approvals", id, token, { requestId: "approval", scope: "work", question: "Proceed?" })).status, 200);
+  const tx = f.store.transaction(id)!;
+  assert.equal(tx.status, "waiting-approval");
+  assert.equal(f.store.lease(tx)?.counts_slot, 0);
+  return { id, token, post, tx };
+}
+function recoveryState(f: Fixture, id: string) {
+  return {
+    transaction: f.store.transaction(id),
+    leases: select(f, "SELECT * FROM transaction_leases WHERE transactionId = ?", id),
+    effects: select(f, "SELECT * FROM transaction_effects WHERE transactionId = ? ORDER BY rowid", id),
+    capabilities: select(f, "SELECT * FROM transaction_capabilities WHERE transactionId = ? ORDER BY generation, role, sessionId", id),
+  };
 }
 async function http(context: TestContext, f: Fixture) {
   const server = await openDurableCallbacks(f.runtime, { port: 0 });
@@ -251,6 +289,44 @@ test("reopens the deployed Discord effect and mapping schema with old receipts i
       assert.deepEqual(events.db.prepare("PRAGMA index_info(transaction_effects_transaction_created)").all().map(({ name }) => name),
         ["transactionId", "created_at", "key"]);
       assert.equal(events.db.prepare("PRAGMA index_info(discord_message_mappings_thread)").get()?.name, "thread_id");
+    } finally { events.close(); }
+  }
+});
+
+test("deployed leases gain a slot flag mapped from their transaction status", (context) => {
+  const directory = mkdtempSync(join(tmpdir(), "lease-upgrade-"));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, "events.sqlite3");
+  const baseline = execFileSync("git", ["show", "4b18db9:durable_store.ts"], { encoding: "utf8" });
+  const ddl = baseline.match(/events\.db\.exec\(`([\s\S]+?)`\);/)![1];
+  assert.ok(!/counts_slot/.test(ddl), "the baseline schema predates the slot flag");
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(ddl);
+    db.exec(`INSERT INTO transactions VALUES
+      ('parked', 'request-parked', '{"version":1}', 'sandbox/project', 44, 'issue', 12, NULL, '{}', '等待审批', 'waiting-approval',
+        4, NULL, 'execution', 'session-parked', 1, '/workspace/parked', 'pi-parked', 'terminal-parked', 'name-parked', 0, 'Proceed?', 'summary', 0, 123),
+      ('working', 'request-working', '{"version":1}', 'sandbox/project', 44, 'issue', 13, NULL, '{}', '实施', 'running',
+        3, 'checkpoint', 'execution', 'session-working', 2, '/workspace/working', 'pi-working', 'terminal-working', 'name-working', 0, NULL, 'summary', 0, 123);
+      INSERT INTO transaction_leases VALUES ('parked', 'owner-parked', 1, 5000, 4000), ('working', 'owner-working', 2, 6000, 5000);`);
+  } finally { db.close(); }
+  let upgraded: Record<string, unknown>[] | undefined;
+  for (let open = 0; open < 2; open++) {
+    const events = new EventStore(path, "fixture");
+    try {
+      new DurableStore(events);
+      const columns = events.db.prepare("PRAGMA table_info(transaction_leases)").all();
+      assert.deepEqual(columns.slice(-1).map(({ name, type, notnull, dflt_value }) => [name, type, notnull, dflt_value]),
+        [["counts_slot", "INTEGER", 1, "1"]]);
+      const leases = events.db.prepare("SELECT * FROM transaction_leases ORDER BY transactionId").all()
+        .map(({ transactionId, owner, generation, lease_until, heartbeat_at, counts_slot }) =>
+          ({ transactionId, owner, generation, lease_until, heartbeat_at, counts_slot }));
+      assert.deepEqual(leases, [
+        { transactionId: "parked", owner: "owner-parked", generation: 1, lease_until: 5000, heartbeat_at: 4000, counts_slot: 0 },
+        { transactionId: "working", owner: "owner-working", generation: 2, lease_until: 6000, heartbeat_at: 5000, counts_slot: 1 },
+      ]);
+      if (upgraded) assert.deepEqual(leases, upgraded);
+      upgraded = leases;
     } finally { events.close(); }
   }
 });
@@ -1010,16 +1086,49 @@ test("an execution-linked review session and an unmatched PR route contend on th
   assert.equal(select(f, "SELECT * FROM transaction_effects WHERE kind = 'review-publication'").length, 1);
 });
 
+test("completing a primary review before publication invalidates its cached claim", async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch(pr);
+  const post = await http(context, f);
+  const claim = { requestId: "claim", review: { operation: "claim", number: pr.object.number, headSha: head } };
+  const original = await post("phase", id, token, claim);
+  assert.equal(original.status, 200);
+  assert.equal(original.body.status, "claimed");
+  assert.equal(select(f, "SELECT 1 FROM transaction_review_claims").length, 1);
+  assert.equal(select(f, "SELECT 1 FROM event_reviews").length, 1);
+  assert.equal((await post("phase", id, token, { requestId: "done", status: "completed", version: f.store.transaction(id)!.version,
+    phase: "done", summary: "No review needed" })).status, 200);
+  assert.equal(select(f, "SELECT 1 FROM transaction_review_claims").length, 0);
+  assert.equal(select(f, "SELECT 1 FROM event_reviews").length, 0);
+  assert.equal(select(f, "SELECT 1 FROM transaction_effects WHERE kind = 'review-publication'").length, 0);
+
+  f.reopen();
+  const replay = await http(context, f);
+  const released = { status: 409, body: { error: "review_claim_released" } };
+  assert.deepEqual(await replay("phase", id, token, { ...claim, review: { ...claim.review, headSha: "b".repeat(40) } }),
+    { status: 409, body: { error: "callback_request_conflict" } });
+  assert.deepEqual(await replay("phase", id, token, claim), released);
+
+  const competitor = f.intent(pr, "review-after-completion");
+  await f.runtime.dispatch(competitor, f.workflow);
+  await f.runtime.processOnce();
+  const next = f.launches[1];
+  assert.deepEqual(await replay("phase", next.tx.transactionId, next.token, { ...claim, requestId: "new-claim" }), original);
+  assert.deepEqual(await replay("phase", id, token, claim), released);
+});
+
 test("operator recovery reconciles a review whose publisher exited before its local receipt", async (context) => {
   for (const landed of [false, true]) await context.test(landed ? "POST landed" : "POST never sent", async (child) => {
     const f = fixture(child);
     const { id, token } = await f.launch(pr);
-    const post = await http(child, f);
+    let post = await http(child, f);
     const review = { number: pr.object.number, headSha: head };
     const claim = await post("phase", id, token, { requestId: "claim", review: { ...review, operation: "claim" } });
     const begin = await post("phase", id, token, { requestId: "begin", review: { ...review, operation: "begin" } });
     assert.equal(claim.body.status, "claimed");
     assert.equal(begin.body.status, "publish");
+    const originalClaim = { requestId: "claim", review: { ...review, operation: "claim" } };
+    assert.deepEqual(await post("phase", id, token, originalClaim), claim);
     f.probe = "exited";
     await f.runtime.processOnce();
     const waiting = f.store.transaction(id)!;
@@ -1056,6 +1165,27 @@ test("operator recovery reconciles a review whose publisher exited before its lo
     assert.equal(original.body.error, "review_publication_settled");
     const reconciled = f.store.effect(begin.body.publicationId as string)!;
     assert.deepEqual(JSON.parse(reconciled.receipt!), landed ? { reviewId: 67 } : { released: true });
+    if (landed) assert.deepEqual(await post("phase", id, token, originalClaim), claim);
+    else {
+      const staleClaim = { status: 409, body: { error: "review_claim_released" } };
+      assert.deepEqual(await post("phase", id, token, originalClaim), staleClaim);
+      assert.deepEqual(await post("phase", id, token, { ...originalClaim, extra: true }),
+        { status: 409, body: { error: "callback_request_conflict" } });
+      // Reclaim under the same still-authenticated binding, then release it for the competitor below.
+      const freshClaim = { ...originalClaim, requestId: "fresh-claim" };
+      assert.deepEqual(await post("phase", id, token, freshClaim), claim);
+      assert.deepEqual(await post("phase", id, token, originalClaim), staleClaim);
+      assert.deepEqual(await post("phase", id, token, freshClaim), claim);
+      const freshBegin = await post("phase", id, token, { requestId: "fresh-begin", review: { ...review, operation: "begin" } });
+      assert.equal(freshBegin.body.status, "publish");
+      await f.runtime.processOnce();
+      await f.runtime.retryBlocked(id, f.store.transaction(id)!, "second publisher also stopped before sending");
+      f.reopen();
+      post = await http(child, f);
+      assert.deepEqual(await post("phase", id, token, originalClaim), staleClaim);
+      assert.deepEqual(await post("phase", id, token, freshClaim), staleClaim);
+      f.advance(60_001);
+    }
     const competitor = f.intent(pr, "new-review-competitor");
     await f.runtime.dispatch(competitor, f.workflow);
     f.probe = "live";
@@ -1135,6 +1265,16 @@ test("a trusted operator can retry a parked transaction with compare-and-set evi
 test("loopback operator retry authenticates separately from worker callbacks and records the authenticated principal", async (context) => {
   const f = fixture(context);
   const { id, token } = await f.launch();
+  const workKey = `work:${id}:write-1`;
+  const reviewKey = "fixture-review-publication";
+  const settledKey = `work:${id}:already-settled`;
+  const foreign = f.intent(issue, "foreign-effect-owner");
+  await f.runtime.dispatch(foreign, f.workflow);
+  const foreignKey = `work:${foreign.envelope!.transactionId}:write-1`;
+  f.store.beginEffect(foreignKey, foreign.envelope!.transactionId, "work", "another object");
+  f.store.beginEffect(workKey, id, "work", "object");
+  f.store.beginEffect(settledKey, id, "work", "object");
+  f.store.finishEffect(settledKey, "first receipt");
   f.probe = "unavailable";
   await f.runtime.processOnce();
   const waiting = f.store.transaction(id)!;
@@ -1154,13 +1294,34 @@ test("loopback operator retry authenticates separately from worker callbacks and
   assert.equal((await retry(secret, {}, { origin: "https://another-origin.example" })).status, 403);
   assert.equal((await retry(secret, { actor: "forged" })).status, 400);
   assert.equal((await retry(secret, { version: waiting.version - 1 })).status, 409);
+  for (const reconciled of [null, [], "receipt", { [workKey]: 4 }, { [workKey]: " " }, { [workKey]: "x".repeat(8001) },
+    { "bad\0key": "receipt" }, { [workKey]: "bad\0receipt" }]) {
+    assert.equal((await retry(secret, { reconciled })).status, 400);
+  }
+  const receipt = "verified work result";
+  f.store.beginEffect(reviewKey, id, "review-publication", "review");
+  const forgedReview = await retry(secret, { reconciled: { [workKey]: receipt, [reviewKey]: "forged review" } });
+  assert.equal(forgedReview.status, 409);
+  assert.deepEqual(await forgedReview.json(), { error: "recovery_effect_mismatch" });
+  f.store.finishEffect(reviewKey, '{"reviewId":67}');
+  for (const badKey of ["missing-effect", foreignKey, settledKey]) {
+    const invalid = await retry(secret, { reconciled: { [workKey]: receipt, [badKey]: "other receipt" } });
+    assert.equal(invalid.status, 409);
+    assert.deepEqual(await invalid.json(), { error: "recovery_effect_mismatch" });
+    assert.equal(f.store.effect(workKey)?.receipt, null);
+  }
   assert.equal(f.store.transaction(id)?.status, "waiting-human");
-  const response = await retry(secret);
+  assert.equal(select(f, "SELECT * FROM transaction_recovery_audit").length, 0);
+  const response = await retry(secret, { reconciled: { [workKey]: receipt } });
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { transactionId: id, version: waiting.version + 1, generation: waiting.generation, status: "running" });
   assert.equal((await retry(secret)).status, 409);
   const [entry] = select(f, "SELECT evidence FROM transaction_recovery_audit");
-  assert.deepEqual(JSON.parse(String(entry.evidence)), { actor: "loopback-operator", evidence: body.evidence, reconciled: [], reviews: [] });
+  assert.deepEqual(JSON.parse(String(entry.evidence)), { actor: "loopback-operator", evidence: body.evidence,
+    reconciled: [[workKey, receipt]], reviews: [] });
+  assert.equal(f.store.effect(workKey)?.receipt, receipt);
+  assert.equal(f.store.effect(foreignKey)?.receipt, null);
+  assert.equal(f.store.effect(settledKey)?.receipt, "first receipt");
 });
 
 test("parked approvals retain leases without taking slots and re-acquire before delivery", async (context) => {
@@ -1210,54 +1371,712 @@ test("the current bound Bucket refreshes the latest Active Ledger within the sam
   assert.equal(f.ledgerSnapshots.get(String(after.hour))?.entries[0].summary, "New summary");
 });
 
-test("hc 0.1.22 finished records distinguish clean exits, crashes and unrecoverable Pi sessions", async (context) => {
+test("hc finished exits use the same persistent backoff and circuit breaker across restarts", async (context) => {
   for (const exitCode of [0, 1, 66]) await context.test(`exit ${exitCode}`, async (child) => {
     let hc: DurableRunner;
+    let afterProbe: (() => void) | undefined;
     const f = fixture(child, false, (folder, fallback) => {
-      hc = openHcRunner(folder, 2_000);
-      return { ...fallback, inspect: hc.inspect, sessionExists: hc.sessionExists };
+      // The fixture's process startup budget is independent of the fake clock used for backoff.
+      hc = openHcRunner(folder, 10_000);
+      return { ...fallback, async inspect(tx, signal) {
+        const result = await hc.inspect(tx, signal);
+        afterProbe?.();
+        return result;
+      }, sessionExists: hc.sessionExists };
     });
-    let terminals = "[]";
     const tools = join(f.folder, "bin");
     mkdirSync(tools);
     const list = join(tools, "hc");
-    const setTerminals = (items: object[]) => {
-      terminals = JSON.stringify(items);
-      writeFileSync(list, `#!/bin/sh\nprintf '%s\\n' '{"terminals":${terminals}}'\n`, { mode: 0o700 });
+    const setTerminals = (terminals: object[]) => {
+      writeFileSync(list, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ terminals })}'\n`, { mode: 0o700 });
     };
     const path = process.env.PATH;
     process.env.PATH = `${tools}:${path}`;
     child.after(() => { process.env.PATH = path; });
     setTerminals([]);
+    f.lease = 2_000;
+    f.reopen();
     const { id, token } = await f.launch();
-    const tx = f.store.transaction(id)!;
+    const initial = f.store.transaction(id)!;
     const directory = join(f.folder, "worker-sessions", stableKey("worker-session", id));
     mkdirSync(directory, { mode: 0o700 });
-    writeFileSync(join(directory, `${tx.piSession}.jsonl`), JSON.stringify({ type: "session", version: 3,
-      id: tx.piSession, cwd: tx.workspace, timestamp: time }) + "\n");
-    setTerminals([{ address: tx.terminal, name: "conflicting-live-name", cwd: tx.workspace, state: "live", status: "done" }]);
-    assert.equal(await hc!.inspect(tx), "unknown");
-    setTerminals([{ address: tx.terminal, agent: "node", cwd: tx.workspace, reason: "exited", state: "finished", exit_code: exitCode }]);
-    assert.deepEqual(await hc!.inspect(tx), exitCode === 66 ? "session-unrecoverable" : exitCode === 0 ? "exited" : { exitCode });
-    await f.runtime.processOnce();
-    if (exitCode === 1) {
-      assert.equal(f.launches.length, 1);
-      f.advance(5_000);
+    const finished = { address: initial.terminal, agent: "node", cwd: initial.workspace, reason: "exited", state: "finished", exit_code: exitCode };
+    if (exitCode === 0) {
+      setTerminals([{ ...finished, name: "conflicting-live-name", state: "live", status: "done" }]);
+      assert.equal(await hc!.inspect(initial), "unknown", "live record has the wrong name");
+      for (const [description, mismatch] of [
+        ["finished record lacks a cwd", { cwd: undefined }],
+        ["finished record has the wrong cwd", { cwd: join(initial.workspace, "other") }],
+        ["finished record has the wrong name", { name: "other-runner" }],
+      ] as const) {
+        setTerminals([{ ...finished, ...mismatch }]);
+        assert.equal(await hc!.inspect(initial), "unknown", description);
+      }
+      setTerminals([{ ...finished, address: "reused-address", name: initial.terminalName, state: "live" }, finished]);
+      assert.equal(await hc!.inspect(initial), "unknown", "runner name also identifies a live terminal at a different address");
+    }
+
+    for (const [index, backoff] of [5_000, 10_000, 0].entries()) {
+      const current = f.store.transaction(id)!;
+      writeFileSync(join(directory, `${current.piSession}.jsonl`), JSON.stringify({ type: "session", version: 3,
+        id: current.piSession, cwd: current.workspace, timestamp: time }) + "\n");
+      // hc 0.1.22 can omit the name from finished records.
+      setTerminals([{ ...finished, address: current.terminal, ...(index && { name: current.terminalName }) }]);
+      assert.deepEqual(await hc!.inspect(current), exitCode === 66 ? "session-unrecoverable" : { exitCode });
+      if (index === 0) {
+        f.advance(f.store.lease(current)!.lease_until - f.now - 1);
+        afterProbe = () => f.advance(2);
+      }
       await f.runtime.processOnce();
+      afterProbe = undefined;
+      if (!backoff) break;
+      assert.equal(f.store.transaction(id)?.nextProbe, f.now + backoff);
+      await f.runtime.processOnce();
+      assert.equal(f.launches.length, index + 1);
+      f.reopen();
+      // hc may no longer retain the finished record when the persisted backoff expires.
+      setTerminals([]);
+      f.advance(backoff - 1);
+      await f.runtime.processOnce();
+      assert.equal(f.launches.length, index + 1);
+      f.advance(1);
+      await f.runtime.processOnce();
+      assert.equal(f.launches.length, index + 2);
+      const next = f.store.transaction(id)!;
+      if (exitCode === 66) {
+        assert.equal(next.generation, current.generation + 1);
+        assert.notEqual(next.piSession, current.piSession);
+        if (index === 0) {
+          const post = await http(child, f);
+          assert.equal((await post("heartbeat", id, token, { requestId: "stale", generation: initial.generation, sessionId: initial.sessionId })).status, 401);
+        }
+      } else {
+        assert.equal(next.generation, current.generation);
+        assert.equal(next.piSession, current.piSession);
+      }
+      assert.equal(f.launches[index + 1].resume, exitCode !== 66);
     }
-    assert.equal(f.launches.length, 2);
-    const next = f.store.transaction(id)!;
-    if (exitCode === 66) {
-      assert.equal(next.generation, tx.generation + 1);
-      assert.notEqual(next.piSession, tx.piSession);
-      const post = await http(child, f);
-      assert.equal((await post("heartbeat", id, token, { requestId: "stale", generation: tx.generation, sessionId: tx.sessionId })).status, 401);
-    } else {
-      assert.equal(next.generation, tx.generation);
-      assert.equal(next.piSession, tx.piSession);
-    }
-    assert.equal(f.launches[1].resume, exitCode !== 66);
+    const blocked = f.store.transaction(id)!;
+    assert.equal(blocked.status, "waiting-human");
+    assert.match(blocked.waitingReason!, new RegExp(`runner_crash_limit: 3 consecutive exits without progress \\(exit_code: ${exitCode}, terminal: terminal-3\\)`));
+    assert.deepEqual(f.blockers, [blocked.waitingReason]);
+    assert.deepEqual(select(f, "SELECT receipt FROM transaction_effects WHERE kind = 'runner-crash' ORDER BY rowid")
+      .map(({ receipt }) => JSON.parse(String(receipt))).map((row) => [row.exitCode, row.consecutiveCrashes]), [[exitCode, 1], [exitCode, 2], [exitCode, 3]]);
+    f.reopen();
+    f.advance(60_000);
+    await f.runtime.processOnce();
+    assert.equal(f.launches.length, 3);
+    assert.deepEqual(f.store.transaction(id), blocked);
   });
+});
+
+test("operator reconciliation preserves exit 66 after hc drops the finished record", async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch();
+  const initial = f.store.transaction(id)!;
+  const post = await http(context, f);
+  const checkpoint = "verified pre-write checkpoint";
+  const effectKey = `work:${id}:write-1`;
+  assert.equal((await post("phase", id, token, { requestId: "prepare-work", version: initial.version, status: "running",
+    phase: "write", summary: "About to write", checkpoint, effect: { key: effectKey, target: "object" } })).status, 200);
+  assert.equal(f.store.effect(effectKey)?.receipt, null);
+  const prepared = f.store.transaction(id)!;
+  f.probe = { exitCode: 66 };
+  await f.runtime.processOnce();
+  const blocked = f.store.transaction(id)!;
+  assert.equal(blocked.status, "waiting-human");
+  assert.equal(blocked.waitingReason, `side_effect_unknown:${effectKey}`);
+  assert.equal(blocked.nextProbe, prepared.nextProbe);
+  assert.equal(blocked.generation, initial.generation);
+  const exits = () => select(f, "SELECT receipt FROM transaction_effects WHERE transactionId = ? AND kind = 'runner-crash'", id)
+    .map(({ receipt }) => JSON.parse(String(receipt)));
+  const expectedExit = { exitCode: 66, generation: initial.generation, version: prepared.version,
+    terminal: initial.terminal, consecutiveCrashes: 0 };
+  assert.deepEqual(exits(), [expectedExit]);
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 1);
+  assert.deepEqual(exits(), [expectedExit]);
+
+  f.probe = "exited";
+  f.session = true;
+  f.reopen();
+  f.advance(60_001);
+  const server = await openDurableCallbacks(f.runtime, { port: 0, operatorSecret: () => "fixture-operator-secret" });
+  context.after(server.close);
+  const response = await fetch(`${server.url}/v1/operator/transactions/retry`, { method: "POST", headers: {
+    authorization: "Bearer fixture-operator-secret", "content-type": "application/json",
+  }, body: JSON.stringify({ transactionId: id, generation: blocked.generation, version: blocked.version,
+    evidence: "Operator verified the effect", reconciled: { [effectKey]: "verified work result" } }) });
+  assert.equal(response.status, 200);
+  assert.equal(f.store.effect(effectKey)?.receipt, "verified work result");
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 2);
+  assert.equal(f.launches[1].resume, false);
+  assert.equal(f.launches[1].tx.checkpoint, checkpoint);
+  const next = f.store.transaction(id)!;
+  assert.equal(next.generation, initial.generation + 1);
+  assert.notEqual(next.piSession, initial.piSession);
+  const replay = await http(context, f);
+  assert.equal((await replay("heartbeat", id, token, { requestId: "old-generation", generation: initial.generation,
+    sessionId: initial.sessionId })).status, 401);
+  assert.deepEqual(exits(), [expectedExit]);
+});
+
+test("an exit crossing lease expiry is committed only for the same transaction and owner", async (context) => {
+  for (const change of ["none", "owner", "phase", "capacity"] as const) {
+    await context.test(change, async (child) => {
+      let duringProbe: (() => Promise<void>) | undefined;
+      const f = fixture(child, false, (_, fallback) => ({ ...fallback, inspect: async (tx, signal) => {
+        if (!duringProbe) return fallback.inspect(tx, signal);
+        const completeProbe = duringProbe;
+        duringProbe = undefined;
+        await completeProbe();
+        return "session-unrecoverable";
+      } }));
+      const { id, token } = await f.launch();
+      const post = await http(child, f);
+      const checkpoint = "verified pre-write checkpoint";
+      const effectKey = `work:${id}:write-1`;
+      assert.equal((await post("phase", id, token, { requestId: "prepare-work", version: f.store.transaction(id)!.version,
+        status: "running", phase: "write", summary: "About to write", checkpoint,
+        effect: { key: effectKey, target: "object" } })).status, 200);
+      assert.equal(f.store.effect(effectKey)?.receipt, null);
+      const prepared = f.store.transaction(id)!;
+      const lease = f.store.lease(prepared)!;
+      f.advance(lease.lease_until - f.now - 1);
+      f.probe = "exited";
+      const exits = () => select(f, "SELECT receipt FROM transaction_effects WHERE transactionId = ? AND kind = 'runner-crash'", id)
+        .map(({ receipt }) => JSON.parse(String(receipt)));
+      let remaining: number | undefined;
+      let competingClaim: boolean | undefined;
+      let phaseStatus: number | undefined;
+      const occupiedSlots: string[] = [];
+      duringProbe = async () => {
+        remaining = f.store.lease(prepared)!.lease_until - f.now;
+        if (change === "phase") {
+          phaseStatus = (await post("phase", id, token, { requestId: "new-phase", version: prepared.version,
+            status: "running", phase: "verify", summary: "Boundary advanced" })).status;
+        }
+        f.advance(2);
+        if (change === "owner") {
+          const events = new EventStore(f.path, "fake-consumer");
+          try {
+            const other = new DurableStore(events, { now: () => f.now });
+            competingClaim = other.claim(prepared, "replacement-owner");
+          } finally { events.close(); }
+        } else if (change === "capacity") {
+          for (const number of [13, 14]) {
+            const intent = f.intent({ repository, object: { kind: "issue", number } }, `capacity-${number}`);
+            await f.runtime.dispatch(intent, f.workflow);
+            const otherId = intent.envelope!.transactionId;
+            if (f.store.claim(f.store.transaction(otherId)!, "other-transaction-owner")) occupiedSlots.push(otherId);
+          }
+        }
+      };
+      await f.runtime.processOnce();
+      assert.equal(remaining, 1);
+      if (change === "owner") assert.equal(competingClaim, true);
+      if (change === "phase") assert.equal(phaseStatus, 200);
+      const current = f.store.transaction(id)!;
+      assert.equal(f.launches.length, 1);
+      assert.equal(current.nextProbe, prepared.nextProbe);
+      assert.equal(current.generation, 1);
+      assert.equal(f.store.effect(effectKey)?.receipt, null);
+      if (change === "owner" || change === "phase") {
+        assert.equal(current.status, "running");
+        assert.equal(current.waitingReason, null);
+        assert.deepEqual(exits(), []);
+        assert.equal(current.version, prepared.version + (change === "phase" ? 1 : 0));
+        if (change === "owner") {
+          assert.equal(f.store.lease(prepared)?.owner, "replacement-owner");
+          assert.ok(f.store.lease(prepared)!.lease_until > f.now);
+          assert.throws(() => f.store.recordRunnerExit(prepared, lease.owner, 66), { status: 409, message: "transaction_changed" });
+        }
+        return;
+      }
+
+      assert.equal(current.status, "waiting-human");
+      assert.equal(current.waitingReason, `side_effect_unknown:${effectKey}`);
+      // A confirmed exit releases its own execution slot even when no other slot is free.
+      assert.equal(current.nextProbe, prepared.nextProbe);
+      assert.equal(f.store.lease(prepared), undefined);
+      assert.ok(counted(f) <= f.store.maxConcurrent);
+      if (change === "capacity") {
+        assert.equal(occupiedSlots.length, f.store.maxConcurrent);
+        assert.equal(f.store.executionSlotAvailable(id), false);
+        assert.equal(counted(f), f.store.maxConcurrent);
+        // Release the peers as operators would: completed transactions leave the ledger and its slots.
+        for (const otherId of occupiedSlots) {
+          f.store.phase(f.store.transaction(otherId)!, "done", "completed", "done", null, null);
+        }
+      } else {
+        assert.equal(counted(f), 0);
+      }
+      const expectedExit = { exitCode: 66, generation: 1, version: prepared.version,
+        terminal: prepared.terminal, consecutiveCrashes: 0 };
+      assert.deepEqual(exits(), [expectedExit]);
+
+      f.session = true;
+      const operatorSecret = "fixture-operator-secret";
+      const server = await openDurableCallbacks(f.runtime, { port: 0, operatorSecret: () => operatorSecret });
+      child.after(server.close);
+      const response = await fetch(`${server.url}/v1/operator/transactions/retry`, { method: "POST", headers: {
+        authorization: `Bearer ${operatorSecret}`, "content-type": "application/json",
+      }, body: JSON.stringify({ transactionId: id, generation: current.generation, version: current.version,
+        evidence: "Operator verified the effect", reconciled: { [effectKey]: "verified work result" } }) });
+      assert.equal(response.status, 200);
+      assert.equal(f.store.effect(effectKey)?.receipt, "verified work result");
+      await f.runtime.processOnce();
+      assert.equal(f.store.transaction(id)?.generation, 2);
+      const launches = f.launches.filter(({ tx }) => tx.transactionId === id);
+      assert.equal(launches.length, 2);
+      assert.equal(launches[1].resume, false);
+      assert.equal(launches[1].tx.checkpoint, checkpoint);
+      assert.deepEqual(exits(), [expectedExit]);
+    });
+  }
+});
+
+test("a parked approval commits its exit at full capacity without a third slot", async (context) => {
+  let expire: (() => void) | undefined;
+  const f = fixture(context, false, (_, fallback) => ({ ...fallback, inspect: async (tx, signal) => {
+    const result = await fallback.inspect(tx, signal);
+    expire?.();
+    return result;
+  } }));
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  const checkpoint = "verified pre-write checkpoint";
+  const workKey = `work:${id}:write-1`;
+  assert.equal((await post("phase", id, token, { requestId: "prepare-work", version: f.store.transaction(id)!.version,
+    status: "running", phase: "write", summary: "About to write", checkpoint, effect: { key: workKey, target: "object" } })).status, 200);
+  assert.equal((await post("approvals", id, token, { requestId: "approval", scope: "work", question: "Proceed?" })).status, 200);
+  const parked = f.store.transaction(id)!;
+  assert.equal(parked.status, "waiting-approval");
+  assert.equal(f.store.lease(parked)?.counts_slot, 0);
+  const parkedLease = f.store.lease(parked)!;
+  f.advance(1_000);
+  const peers = await occupySlots(f, 2);
+  f.probe = { exitCode: 66 };
+  // The parked runner's lease expires while the probe is in flight; its peers stay valid.
+  expire = () => f.advance(parkedLease.lease_until - f.now + 1);
+  await f.runtime.processOnce();
+  expire = undefined;
+  const blocked = f.store.transaction(id)!;
+  assert.equal(blocked.status, "waiting-human");
+  assert.equal(blocked.waitingReason, `side_effect_unknown:${workKey}`);
+  assert.equal(blocked.nextProbe, parked.nextProbe);
+  const exits = select(f, "SELECT receipt FROM transaction_effects WHERE transactionId = ? AND kind = 'runner-crash'", id);
+  assert.equal(exits.length, 1);
+  assert.equal(JSON.parse(String(exits[0].receipt)).exitCode, 66);
+  assert.equal(f.store.lease(blocked), undefined);
+  assert.equal(counted(f), 2, "the confirmed exit never becomes a third execution slot");
+  assert.equal(f.launches.filter(({ tx }) => tx.transactionId === id).length, 1);
+
+  f.store.phase(f.store.transaction(peers[0])!, "done", "completed", "done", null, null);
+  await f.runtime.retryBlocked(id, blocked, "operator verified the work", { reconciled: new Map([[workKey, "verified work result"]]) });
+  f.session = true;
+  await f.runtime.processOnce();
+  const relaunched = f.store.transaction(id)!;
+  assert.equal(relaunched.generation, parked.generation + 1);
+  // The still-pending approval keeps the relaunched runner parked until a decision is consumed.
+  assert.equal(relaunched.status, "waiting-approval");
+  assert.ok(counted(f) <= f.store.maxConcurrent);
+  const launches = f.launches.filter(({ tx }) => tx.transactionId === id);
+  assert.equal(launches.length, 2);
+  assert.equal(launches[1].resume, false);
+  assert.equal(launches[1].tx.checkpoint, checkpoint);
+  assert.equal(relaunched.piSession, launches[1].tx.piSession);
+});
+
+test("a parked approval halts without an exit code inside two slots", async (context) => {
+  for (const expired of [false, true]) await context.test(expired ? "expired" : "active", async (child) => {
+    let expire: (() => void) | undefined;
+    const f = fixture(child, false, (_, fallback) => ({ ...fallback, inspect: async (tx, signal) => {
+      const result = await fallback.inspect(tx, signal);
+      expire?.();
+      return result;
+    } }));
+    const { id, tx: parked } = await parkedApproval(f, child);
+    f.advance(1_000);
+    await occupySlots(f, 2);
+    const lease = f.store.lease(parked)!;
+    if (expired) expire = () => f.advance(lease.lease_until - f.now + 1);
+    f.probe = "unknown";
+    await f.runtime.processOnce();
+    const halted = f.store.transaction(id)!;
+    assert.equal(halted.status, "waiting-human");
+    assert.equal(halted.waitingReason, `runner_status_unknown:${parked.terminal}`);
+    assert.equal(halted.nextProbe, parked.nextProbe);
+    assert.equal(counted(f), 2, "a parked lease never counts as a third slot");
+    const kept = f.store.lease(halted)!;
+    assert.equal(kept.counts_slot, 0);
+    assert.equal(kept.owner, lease.owner);
+    assert.equal(kept.generation, lease.generation);
+    assert.equal(kept.lease_until, lease.lease_until);
+    if (expired) assert.ok(kept.lease_until <= f.now); else assert.ok(kept.lease_until > f.now);
+    assert.equal(select(f, "SELECT count(*) AS n FROM transaction_effects WHERE kind = 'runner-crash'")[0].n, 0);
+  });
+});
+
+test("an exited primary runner's heartbeat keeps the original exclusion deadline", async (context) => {
+  const f = fixture(context);
+  f.lease = 2_000;
+  f.reopen();
+  const { id, token } = await f.launch();
+  f.related = true;
+  const linked = await f.runtime.bindReviewSession(id, f.store.transaction(id)!, pr.object.number, "linked-review", "review-terminal");
+  const post = await http(context, f);
+  const oldRequest = { requestId: "before-exit" };
+  const leaseUntil = f.now + 2_000;
+  const oldReceipt = await post("heartbeat", id, token, oldRequest);
+  assert.equal(oldReceipt.status, 200);
+  assert.equal(oldReceipt.body.leaseUntil, leaseUntil);
+  f.probe = { exitCode: 66 };
+  await f.runtime.processOnce();
+  const deferred = f.store.transaction(id)!;
+  assert.equal(deferred.nextProbe, f.now + 5_000);
+  assert.equal(f.store.recordedRunnerExit(deferred)?.exitCode, 66);
+  const lease = f.store.lease(deferred)!;
+  assert.equal(lease.counts_slot, 0);
+  assert.equal(lease.lease_until, leaseUntil);
+
+  f.advance(1);
+  const lateRequest = { requestId: "after-exit" };
+  const lateReceipt = await post("heartbeat", id, token, lateRequest);
+  assert.deepEqual(lateReceipt, { status: 200, body: { leaseUntil, version: deferred.version,
+    phase: deferred.phase, status: deferred.status } });
+  assert.deepEqual(f.store.lease(deferred), lease);
+  f.advance(2_000);
+  assert.ok(f.now < deferred.nextProbe);
+  const expiredRequest = { requestId: "expired-exclusion" };
+  assert.deepEqual(await post("heartbeat", id, token, expiredRequest),
+    { status: 409, body: { error: "lease_unavailable" } });
+  assert.deepEqual(f.store.lease(deferred), lease);
+  assert.equal(counted(f), 0);
+  assert.equal(f.store.hasCallback(id, expiredRequest.requestId), false);
+  assert.deepEqual(await post("heartbeat", id, token, oldRequest), oldReceipt);
+  assert.deepEqual(await post("heartbeat", id, token, lateRequest), lateReceipt);
+  assert.deepEqual(f.store.lease(deferred), lease);
+
+  // Explicitly grant this fixture reviewer a heartbeat scope to exercise the role check.
+  const reviewToken = f.store.issueToken(linked.binding, ["heartbeat"]);
+  const reviewReceipt = await post("heartbeat", id, reviewToken, { ...linked.binding, requestId: "review-heartbeat" });
+  assert.equal(reviewReceipt.status, 200);
+  assert.equal(reviewReceipt.body.leaseUntil, f.now + 2_000);
+  assert.equal(f.store.lease(deferred)?.counts_slot, 0);
+});
+
+test("halt after a recorded exit settles exclusion while preserving the probe blocker", async (context) => {
+  for (const review of ["none", "active", "expired"] as const) await context.test(review, async (child) => {
+    const f = fixture(child);
+    const { id, token } = await f.launch();
+    const post = await http(child, f);
+    f.related = true;
+    const initial = f.store.transaction(id)!;
+    const linked = review === "none" ? undefined : await f.runtime.bindReviewSession(id, initial, pr.object.number, "linked-review", "review-terminal");
+    f.probe = { exitCode: 66 };
+    await f.runtime.processOnce();
+    const deferred = f.store.transaction(id)!;
+    const recorded = f.store.recordedRunnerExit(deferred)!;
+    const lease = f.store.lease(deferred)!;
+    assert.equal(recorded.exitCode, 66);
+    assert.equal(deferred.nextProbe, f.now + 5_000);
+    assert.equal(lease.counts_slot, 0);
+    if (linked) {
+      const target = { number: pr.object.number, headSha: head };
+      const claim = await post("phase", id, linked.token, { ...linked.binding, requestId: "claim", review: { ...target, operation: "claim" } });
+      assert.equal(claim.status, 200);
+      const begin = await post("phase", id, linked.token, { ...linked.binding, requestId: "begin", review: { ...target, operation: "begin" } });
+      assert.equal(begin.status, 200);
+      assert.equal(begin.body.status, "publish");
+      assert.equal(f.store.effect(begin.body.publicationId)?.receipt, null);
+    }
+    f.advance(review === "expired" ? lease.lease_until - f.now : 5_000);
+    f.probe = "unavailable";
+    await f.runtime.processOnce();
+    const blocked = f.store.transaction(id)!;
+    assert.equal(blocked.status, "waiting-human");
+    assert.equal(blocked.waitingReason, "hc_unavailable");
+    assert.deepEqual(f.store.recordedRunnerExit(blocked), recorded);
+    assert.deepEqual(f.store.lease(blocked), review === "active" ? lease : undefined);
+    assert.equal(counted(f), 0);
+    const heartbeat = await post("heartbeat", id, token, { requestId: "halted-heartbeat" });
+    assert.deepEqual(heartbeat, review === "active" ? { status: 200, body: { leaseUntil: lease.lease_until,
+      version: blocked.version, phase: blocked.phase, status: "waiting-human" } } :
+      { status: 409, body: { error: "lease_unavailable" } });
+    assert.deepEqual(f.store.lease(blocked), review === "active" ? lease : undefined);
+    if (review === "none") {
+      assert.ok(f.now < lease.lease_until);
+      f.reopen();
+      const retried = await f.runtime.retryBlocked(id, blocked, "operator verified the old terminal exited");
+      assert.equal(retried.status, "running");
+      assert.equal(retried.generation, blocked.generation);
+      assert.equal(retried.nextProbe, 0);
+      assert.equal(f.store.lease(retried), undefined);
+    }
+  });
+});
+
+test("a parked approval starts only once after a slot frees", async (context) => {
+  for (const recorded of [false, true]) await context.test(recorded ? "recorded 66" : "resumable exit", async (child) => {
+    const f = fixture(child);
+    const { id, token, post, tx: before } = await parkedApproval(f, child);
+    const peers = await occupySlots(f, 2);
+    f.probe = recorded ? { exitCode: 66 } : "exited";
+    f.session = true;
+    const capabilities = select(f, "SELECT digest, scopes FROM transaction_capabilities ORDER BY generation, role");
+    await f.runtime.processOnce();
+    const waiting = f.store.transaction(id)!;
+    assert.equal(f.launches.filter(({ tx }) => tx.transactionId === id).length, 1);
+    assert.equal(select(f, "SELECT count(*) AS n FROM transaction_effects WHERE kind = 'runner-launch' AND receipt IS NULL")[0].n, 0);
+    assert.equal(waiting.generation, before.generation);
+    assert.equal(waiting.terminal, before.terminal);
+    assert.equal(waiting.terminalName, before.terminalName);
+    assert.equal(waiting.piSession, before.piSession);
+    if (recorded) assert.equal(waiting.status, "waiting-approval"); else assert.deepEqual(waiting, before);
+    assert.deepEqual(select(f, "SELECT digest, scopes FROM transaction_capabilities ORDER BY generation, role"), capabilities);
+    assert.equal(counted(f), 2);
+    // The parked session keeps its binding and lease while it waits for a slot.
+    assert.equal((await post("heartbeat", id, token, { requestId: "parked-heartbeat" })).status, 200);
+
+    const full = recoveryState(f, id);
+    if (recorded) {
+      assert.equal(f.store.recordedRunnerExit(waiting)?.exitCode, 66);
+      assert.equal(waiting.nextProbe, f.now + 5_000);
+      f.advance(5_000);
+      f.probe = "exited";
+    }
+    await f.runtime.processOnce();
+    assert.equal(counted(f), 2);
+    assert.equal(f.launches.filter(({ tx }) => tx.transactionId === id).length, 1);
+    assert.deepEqual(recoveryState(f, id), full);
+
+    f.store.phase(f.store.transaction(peers[0])!, "done", "completed", "done", null, null);
+    f.advance(5_001);
+    f.probe = "exited";
+    await f.runtime.processOnce();
+    const started = f.store.transaction(id)!;
+    const launches = f.launches.filter(({ tx }) => tx.transactionId === id);
+    assert.equal(launches.length, 2);
+    assert.ok(counted(f) <= f.store.maxConcurrent);
+    if (recorded) {
+      assert.equal(started.generation, before.generation + 1);
+      assert.notEqual(started.piSession, before.piSession);
+      assert.equal(launches[1].resume, false);
+    } else {
+      assert.equal(started.generation, before.generation);
+      assert.equal(started.piSession, before.piSession);
+      assert.equal(launches[1].resume, true);
+    }
+    assert.equal(counted(f), 2);
+    assert.equal((await post("heartbeat", id, token, { requestId: "stale-binding" })).status, 401);
+    assert.equal((await post("heartbeat", id, launches[1].token, { requestId: "new-binding" })).status, 200);
+  });
+});
+
+test("a running recovery makes no writes while both slots are occupied", async (context) => {
+  for (const recorded of [false, true]) await context.test(recorded ? "recorded 66" : "resumable exit", async (child) => {
+    const f = fixture(child);
+    const { id } = await f.launch();
+    const initial = f.store.transaction(id)!;
+    assert.equal(initial.status, "running");
+    if (recorded) {
+      await occupySlots(f, 1);
+      f.probe = { exitCode: 66 };
+      await f.runtime.processOnce();
+      const deferred = f.store.transaction(id)!;
+      assert.equal(f.store.recordedRunnerExit(deferred)?.exitCode, 66);
+      assert.equal(deferred.nextProbe, f.now + 5_000);
+      f.advance(5_000);
+      await occupySlots(f, 1);
+    } else {
+      f.advance(60_000);
+      await occupySlots(f, 2);
+    }
+    assert.equal(counted(f), 2);
+    const full = recoveryState(f, id);
+    f.probe = "exited";
+    f.session = true;
+    await f.runtime.processOnce();
+    assert.equal(counted(f), 2);
+    assert.equal(f.launches.filter(({ tx }) => tx.transactionId === id).length, 1);
+    assert.deepEqual(recoveryState(f, id), full);
+  });
+});
+
+test("a slot claimed during the recovery probe still blocks the start", async (context) => {
+  for (const status of ["running", "waiting-approval"] as const) await context.test(status, async (child) => {
+    const f = fixture(child);
+    const { id } = status === "running" ? await f.launch() : await parkedApproval(f, child);
+    if (status === "running") f.advance(60_000);
+    await occupySlots(f, 1);
+    const before = f.store.transaction(id)!;
+    assert.equal(before.status, status);
+    const snapshot = recoveryState(f, id);
+    f.probe = "exited";
+    let probes = 0;
+    f.session = async () => {
+      probes++;
+      assert.equal(counted(f), 1);
+      const intent = f.intent({ repository, object: { kind: "issue", number: peerSequence++ } }, "racing-peer");
+      await f.runtime.dispatch(intent, f.workflow);
+      const events = new EventStore(f.path, "fake-consumer");
+      try {
+        const competitor = new DurableStore(events, { now: () => f.now });
+        const peer = competitor.transaction(intent.envelope!.transactionId)!;
+        assert.equal(competitor.claim(peer, "racing-owner"), true);
+      } finally { events.close(); }
+      return true;
+    };
+    await f.runtime.processOnce();
+    assert.equal(probes, 1);
+    assert.equal(counted(f), 2);
+    assert.deepEqual(f.store.transaction(id), before);
+    assert.deepEqual(recoveryState(f, id), snapshot);
+    assert.equal(f.launches.filter(({ tx }) => tx.transactionId === id).length, 1);
+    assert.equal(select(f, "SELECT count(*) AS n FROM transaction_effects WHERE kind = 'runner-launch' AND receipt IS NULL")[0].n, 0);
+  });
+});
+
+test("a running exit at capacity frees its slot for late progress", async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  await occupySlots(f, 1);
+  const prepared = f.store.transaction(id)!;
+  const lease = f.store.lease(prepared)!;
+  assert.equal(lease.counts_slot, 1);
+  assert.equal(counted(f), 2);
+  f.probe = { exitCode: 1 };
+  await f.runtime.processOnce();
+  const deferred = f.store.transaction(id)!;
+  assert.equal(deferred.status, "running");
+  assert.equal(deferred.nextProbe, f.now + 5_000);
+  const downgraded = f.store.lease(deferred)!;
+  assert.deepEqual({ owner: downgraded.owner, counts_slot: downgraded.counts_slot, lease_until: downgraded.lease_until },
+    { owner: lease.owner, counts_slot: 0, lease_until: lease.lease_until });
+  assert.equal(counted(f), 1, "a backing-off exit releases its execution slot");
+  assert.equal((await post("phase", id, token, { requestId: "late-progress", phase: "实施", summary: "Late progress",
+    status: "running", version: deferred.version })).status, 200);
+  f.advance(5_000);
+  f.probe = "exited";
+  f.session = true;
+  await f.runtime.processOnce();
+  const resumed = f.store.transaction(id)!;
+  assert.equal(f.launches.filter(({ tx }) => tx.transactionId === id).length, 2);
+  assert.equal(f.store.lease(resumed)?.counts_slot, 1);
+  assert.ok(counted(f) <= f.store.maxConcurrent);
+  f.probe = { exitCode: 0 };
+  await f.runtime.processOnce();
+  assert.deepEqual(select(f, "SELECT receipt FROM transaction_effects WHERE kind = 'runner-crash' ORDER BY rowid")
+    .map(({ receipt }) => JSON.parse(String(receipt)).consecutiveCrashes), [1, 1]);
+});
+
+test("a raced exit observation never overwrites a newer durable snapshot", async (context) => {
+  for (const change of ["owner", "phase", "approval", "completion"] as const) {
+    await context.test(change, async (child) => {
+      let duringProbe: (() => Promise<void>) | undefined;
+      const f = fixture(child, false, (_, fallback) => ({ ...fallback, inspect: async (tx, signal) => {
+        if (!duringProbe) return fallback.inspect(tx, signal);
+        const complete = duringProbe;
+        duringProbe = undefined;
+        await complete();
+        return "session-unrecoverable";
+      } }));
+      const { id, token } = await f.launch();
+      const post = await http(child, f);
+      const prepared = f.store.transaction(id)!;
+      const lease = f.store.lease(prepared)!;
+      f.advance(lease.lease_until - f.now - 1);
+      f.probe = "exited";
+      duringProbe = async () => {
+        f.advance(2);
+        if (change === "owner") {
+          const events = new EventStore(f.path, "fake-consumer");
+          try { assert.equal(new DurableStore(events, { now: () => f.now }).claim(prepared, "replacement-owner"), true); }
+          finally { events.close(); }
+        } else if (change === "phase") {
+          assert.equal((await post("phase", id, token, { requestId: "race-phase", version: prepared.version,
+            status: "running", phase: "verify", summary: "Raced" })).status, 200);
+        } else if (change === "approval") {
+          f.bus.store.db.prepare(`INSERT INTO approvals VALUES ('raced-approval', ?, 1, 1, 'work', 'Proceed?',
+            'maintainers', 'fingerprint', ?, NULL, NULL, NULL)`).run(id, f.now);
+        } else {
+          f.store.phase(prepared, "done", "completed", "done", null, null);
+        }
+      };
+      await f.runtime.processOnce();
+      assert.equal(f.launches.filter(({ tx }) => tx.transactionId === id).length, 1);
+      assert.equal(select(f, "SELECT count(*) AS n FROM transaction_effects WHERE transactionId = ? AND kind = 'runner-crash'", id)[0].n, 0);
+      const current = f.store.transaction(id)!;
+      assert.equal(current.nextProbe, prepared.nextProbe);
+      assert.equal(current.status, change === "completion" ? "completed" : "running");
+      if (change === "owner") assert.equal(f.store.lease(current)?.owner, "replacement-owner");
+      else assert.equal(current.waitingReason, null);
+    });
+  }
+});
+
+test("a failing exit write rolls back its receipt, lease and deferral together", async (context) => {
+  const f = fixture(context);
+  const { id } = await f.launch();
+  const prepared = f.store.transaction(id)!;
+  const lease = f.store.lease(prepared)!;
+  f.bus.store.db.exec(`CREATE TRIGGER reject_exit_receipt BEFORE UPDATE ON transaction_effects
+    WHEN NEW.kind = 'runner-crash' BEGIN SELECT RAISE(ABORT, 'injected_write_failure'); END`);
+  f.probe = { exitCode: 1 };
+  await f.runtime.processOnce();
+  f.bus.store.db.exec("DROP TRIGGER reject_exit_receipt");
+  assert.equal(select(f, "SELECT count(*) AS n FROM transaction_effects WHERE kind = 'runner-crash'")[0].n, 0);
+  const current = f.store.transaction(id)!;
+  assert.equal(current.status, "running");
+  assert.equal(current.nextProbe, prepared.nextProbe);
+  const kept = f.store.lease(current)!;
+  assert.deepEqual({ counts_slot: kept.counts_slot, lease_until: kept.lease_until },
+    { counts_slot: lease.counts_slot, lease_until: lease.lease_until });
+});
+
+test("a failure writing nextProbe rolls back an already-written exit receipt and lease downgrade", async (context) => {
+  const f = fixture(context);
+  const { id } = await f.launch();
+  const tx = f.store.transaction(id)!;
+  const lease = f.store.lease(tx)!;
+  assert.equal(lease.counts_slot, 1);
+  const before = recoveryState(f, id);
+  f.bus.store.db.exec(`CREATE TRIGGER reject_exit_deferral BEFORE UPDATE OF nextProbe ON transactions
+    WHEN NEW.nextProbe > OLD.nextProbe BEGIN
+      SELECT CASE WHEN EXISTS (SELECT 1 FROM transaction_effects WHERE transactionId = NEW.transactionId
+        AND kind = 'runner-crash' AND json_extract(receipt, '$.exitCode') = 66)
+        AND EXISTS (SELECT 1 FROM transaction_leases WHERE transactionId = NEW.transactionId AND counts_slot = 0)
+      THEN RAISE(ABORT, 'injected_deferral_failure') ELSE RAISE(ABORT, 'exit_writes_not_visible') END;
+    END`);
+  assert.throws(() => f.store.recordRunnerExit(tx, lease.owner, 66), { message: "injected_deferral_failure" });
+  assert.deepEqual(recoveryState(f, id), before);
+  assert.equal(f.store.recordedRunnerExit(tx), undefined);
+  assert.equal(counted(f), 1);
+});
+
+test("committed completion is preserved after a runner exit and restart", async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  const completion = { requestId: "completed", status: "completed", version: f.store.transaction(id)!.version,
+    phase: "done", summary: "Work completed" };
+  const receipt = await post("phase", id, token, completion);
+  assert.equal(receipt.status, 200);
+  f.probe = { exitCode: 0 };
+  f.advance(60_000);
+  await f.runtime.processOnce();
+  f.reopen();
+  f.probe = "session-unrecoverable";
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.store.transaction(id)?.status, "completed");
+  assert.equal(f.store.ledger().entries.length, 0);
+  assert.equal(select(f, "SELECT 1 FROM transaction_effects WHERE kind = 'runner-crash'").length, 0);
+  const replay = await http(context, f);
+  assert.deepEqual(await replay("phase", id, token, completion), receipt);
 });
 
 test("startup exit 127 backs off across restarts and blocks after three consecutive crashes", async (context) => {
@@ -1345,7 +2164,7 @@ test("runner phase progress resets the consecutive crash streak on the same Pi s
     .map(({ receipt }) => JSON.parse(String(receipt)).consecutiveCrashes), [1, 0, 1]);
 });
 
-test("a phase callback committed during runner backoff resets the next crash streak", async (context) => {
+test("phase progress committed during backoff resets consecutive exits across exit codes", async (context) => {
   const f = fixture(context);
   const { id, token } = await f.launch();
   const post = await http(context, f);
@@ -1368,6 +2187,7 @@ test("a phase callback committed during runner backoff resets the next crash str
   await f.runtime.processOnce();
   assert.equal(f.launches.length, 2);
   assert.equal(f.launches[1].resume, true);
+  f.probe = { exitCode: 0 };
   await f.runtime.processOnce();
   assert.deepEqual(crashStreaks(), [1, 1]);
   assert.equal(f.store.transaction(id)?.nextProbe, f.now + 5_000);
