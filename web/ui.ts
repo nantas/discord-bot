@@ -169,7 +169,7 @@ const labels = {
   missing_type: "缺少主标签", conflicting_type: "主标签冲突", unknown_type: "未知主标签", unknown_stage: "未知阶段",
   eventCallback: "事件回执", recovery: "恢复记录", route: "路由决策", subscription: "订阅",
   "discord-send": "Discord 发送", "discord-edit": "Discord 编辑", "discord-thread": "Discord 线程",
-  "Subscription delivery": "订阅投递", "Worker callback": "Worker 回调", "Hourly bucket": "小时 Bucket",
+  "Subscription delivery": "订阅投递", "Worker callback": "Worker 回调", "Worker heartbeat": "Worker 心跳", "Hourly bucket": "小时 Bucket",
 };
 const statuses = {
   bad: ["stale", "untrusted", "attention"],
@@ -601,7 +601,7 @@ function jump(view, ref) {
 }
 function timelineRow(item) {
   return box("article", "card",
-    box("div", "line", box("div", "badges", pill(item.category), pill(item.status)), timestamp(item.timestamp)),
+    box("div", "line", box("div", "badges", pill(item.category), pill(item.status), item.role && pill(item.role)), timestamp(item.timestamp)),
     el("h3", label(item.title)),
     el("p", objectName(item.repository, item.objectRef) ?? item.bucketHour, "mono muted"), summary(item.summary),
     actions(externalLink(item.githubUrl, "前往 GitHub", "github"), jump("transactions", item.transactionRef ?? item.transactionId),

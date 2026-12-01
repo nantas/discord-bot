@@ -71,8 +71,10 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
   if (evidence.version !== undefined && tx.version !== evidence.version) throw new DurableError(409, "transaction_changed");
   switch (scope) {
     case "phase": {
+      const exited = store.primaryRunnerExited(tx);
       if (evidence.review) {
         const { ref, operation, reviewId } = evidence.review;
+        if (operation !== "receipt" && exited) throw new DurableError(409, "lease_unavailable");
         return store.reviewClaim(ref, tx, operation, requestId, reviewId);
       }
       if (tx.role !== tx.envelope.role) throw new DurableError(403, "primary_session_required");
@@ -95,15 +97,17 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
           throw new DurableError(409, "effect_conflict");
         }
         if (!existing && effect.receipt !== undefined) throw new DurableError(409, "effect_intent_required");
-        if (!existing) store.beginEffect(key, tx.transactionId, "work", target);
-        else if (effect.receipt !== undefined) {
+        if (!existing) {
+          if (exited) throw new DurableError(409, "lease_unavailable");
+          store.beginEffect(key, tx.transactionId, "work", target);
+        } else if (effect.receipt !== undefined) {
           const receipt = text(effect.receipt, 8000);
           if (existing.receipt && existing.receipt !== receipt) throw new DurableError(409, "effect_conflict");
           store.finishEffect(key, receipt);
         }
       }
       if (data.status === "completed" && store.unresolvedEffects(tx.transactionId).length) throw new DurableError(409, "effect_pending");
-      if (data.heartbeat === true && data.status === "running") store.renew(binding);
+      if (data.heartbeat === true && data.status === "running" && !exited) store.renew(tx);
       return store.phase(tx, phase, data.status, summary, checkpoint, null);
     }
     case "subscriptions": {
@@ -131,7 +135,7 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
       if (!workflow || workflow.configRevision !== tx.envelope.route.configRevision) throw new DurableError(409, "workflow_binding_changed");
       return store.openApproval(tx, requestId, data.scope, text(data.question, 1_000), workflow.approval.approverGroup, evidence.live!);
     }
-    case "heartbeat": return { leaseUntil: store.renew(binding), version: tx.version, phase: tx.phase, status: tx.status };
+    case "heartbeat": return { leaseUntil: store.renew(tx), version: tx.version, phase: tx.phase, status: tx.status };
   }
 }
 
@@ -174,9 +178,15 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
     shutdown.throwIfAborted();
     if (operator) {
       if (!isSequence(data.version) || !data.version || Object.keys(data).some((key) =>
-        !["transactionId", "generation", "version", "evidence"].includes(key))) return bad();
+        !["transactionId", "generation", "version", "evidence", "reconciled"].includes(key))) return bad();
+      const reconciled = new Map<string, string>();
+      if (data.reconciled !== undefined) {
+        const receipts = jsonObject(data.reconciled);
+        if (!receipts) return bad();
+        for (const [key, receipt] of Object.entries(receipts)) reconciled.set(text(key), text(receipt, 8000));
+      }
       const result = await runtime.retryBlocked(text(data.transactionId), { generation: data.generation, version: data.version },
-        text(data.evidence, 8000), { actor: "loopback-operator", signal: AbortSignal.any([shutdown, AbortSignal.timeout(30_000)]) });
+        text(data.evidence, 8000), { reconciled, actor: "loopback-operator", signal: AbortSignal.any([shutdown, AbortSignal.timeout(30_000)]) });
       return reply(200, { transactionId: result.transactionId, generation: result.generation, version: result.version, status: result.status });
     }
     if (!scope || data.role !== "execution" && data.role !== "review") return bad();
