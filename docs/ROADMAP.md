@@ -40,7 +40,7 @@ flowchart TD
 
 1. **Ops-1（已完成，阿里云 ECS `webhook.myonantas.cn` 运行中）**：`relay/` 使用 TLS 反向代理和 GitHub `hooks` 白名单，已验证健康检查及测试仓 Webhook。
 2. **Ops-2（已完成，本机 Aqua LaunchAgent 运行中）**：本机 macOS Aqua Durable Agent 已部署，凭据保存在仓库外。
-3. **Ops-3 测试仓库渐进式端到端验收**：已完成 #1–#3 基线真实闭环：`nantas/durable-agent-e2e-sandbox` → ECS → 本机 EventBus → Discord 通知及 `@bot` 问答。#4 持久事务与审批、#5 只读控制台均已合入 `main`。待获授权重启本机 `com.nantas.discord-bot` LaunchAgent 后，在 #11 增量进行真机验收。
+3. **Ops-3（已完成，[#11](https://github.com/nantas/discord-bot/issues/11) 已关闭）**：已在私有测试仓 `nantas/durable-agent-e2e-sandbox` 完成 #1–#5 全链路实机端到端验收，覆盖测试仓 Webhook → ECS → 本机 EventBus → Discord 通知及 `@bot` 问答、#4 双入口审批收敛（Discord 按钮与 GitHub 原生 PR Review）和 #5 本机只读 Web 控制台实时观察。 [实机验收证据](https://github.com/nantas/discord-bot/issues/11#issuecomment-7318507703)
 
 ### 原生运行与配置 ([#1](https://github.com/nantas/discord-bot/issues/1))
 
