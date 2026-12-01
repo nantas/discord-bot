@@ -1,6 +1,6 @@
 import { createPageWindow } from "./ui_window.ts";
 
-export function renderWebConsolePage(nonce: string): string {
+export function renderWebConsolePage(nonce: string, requireViewerAuth = false): string {
   const nonceAttribute = nonce.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
   return `<!doctype html>
 <html lang="zh-CN">
@@ -40,17 +40,14 @@ export function renderWebConsolePage(nonce: string): string {
   .line, .actions, .badges { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); }
   .line { justify-content: space-between; }
   .actions button, .actions a { font-size: .82rem; }
-  .scene-actions a { padding: .3rem .65rem; border: 1px solid #31415d; border-radius: .45rem; background: #172338; }
+  .scene-actions a { padding: .3rem .65rem; border: 1px solid #31415d; border-radius: .45rem; background: #172338; text-decoration: none; }
   .scene-actions a:hover, .scene-actions a:focus-visible { border-color: var(--accent); }
   .copy-choice { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--s1); max-width: 100%; }
   .copy-choice input { min-width: 0; max-width: 100%; font: inherit; }
   .waiting-reason { padding: var(--s2); border: 1px solid #634b2a; border-radius: .45rem; white-space: pre-wrap; }
   .reading-text { white-space: pre-wrap; }
-  .bucket-ledger { max-height: min(15rem, 35vh); overflow: auto; }
-  .bucket-ledger th { position: sticky; top: 0; background: var(--panel); }
   .bucket-content { display: grid; gap: var(--s3); align-items: start; }
   .bucket-content > section { min-width: 0; }
-  .document-body { max-height: 22rem; overflow: auto; }
   .document-field { align-self: start; }
   .document-field > dl, .document-field > ul { margin: 0; }
   .document-field > ul { padding-inline-start: 1.15rem; }
@@ -66,7 +63,8 @@ export function renderWebConsolePage(nonce: string): string {
   #view-nav { margin: 0 0 var(--s3); border-bottom: 1px solid var(--line); padding-bottom: var(--s2); }
   #view-nav button { padding: .5rem .8rem; }
   .panel { padding: var(--s3); }
-  .stack { display: grid; gap: var(--s2); align-content: start; }
+  .stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s2); align-content: start; min-width: 0; }
+  .stack > * { min-width: 0; }
   .split { display: grid; grid-template-columns: minmax(16rem, 1fr) minmax(0, 2fr); gap: var(--s3); align-items: start; }
   .filters { display: flex; flex-wrap: wrap; gap: var(--s1); }
   .filters button { border-radius: 99rem; font-size: .82rem; }
@@ -76,11 +74,12 @@ export function renderWebConsolePage(nonce: string): string {
   .bad { color: var(--red); background: #352027; border-color: #65404b; }
   .neutral { color: var(--muted); background: var(--raised); border-color: var(--line); }
   .phase { border-inline-start: 3px solid var(--accent); }
-  .summary { color: var(--muted); white-space: pre-wrap; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
-  .window { height: clamp(19rem, 65vh, 43rem); overflow: auto; scrollbar-gutter: stable; overflow-anchor: none; }
-  .compact .window { height: clamp(16rem, 48vh, 32rem); }
-  .row { height: var(--row-height); padding-bottom: var(--s1); }
-  .row > .card { height: 100%; overflow: auto; scrollbar-width: thin; background: var(--raised); }
+  .summary { color: var(--muted); white-space: pre-wrap; }
+  .window { min-height: 1px; max-height: clamp(12rem, calc(100dvh - 13rem), 48rem); overflow-y: auto; scrollbar-gutter: stable; overflow-anchor: none; }
+  .compact .window { max-height: clamp(12rem, 55dvh, 36rem); }
+  .window[data-fit-list] { max-height: none; }
+  .row { padding-bottom: var(--s1); }
+  .row > .card { background: var(--raised); }
   .row > .card[aria-current="true"] { border-color: var(--accent); }
   .row p + p { margin-top: .15rem; }
   .row .actions, .row details { margin-top: var(--s1); }
@@ -88,7 +87,7 @@ export function renderWebConsolePage(nonce: string): string {
   .skeleton { min-height: 3rem; border: 1px solid var(--line); border-radius: .5rem; padding: var(--s2); background: repeating-linear-gradient(105deg, var(--panel) 0 16%, var(--raised) 26%, var(--panel) 44%); }
   details { min-width: 0; }
   summary { cursor: pointer; color: var(--accent); }
-  dl { display: grid; grid-template-columns: minmax(5rem, auto) 1fr; gap: .2rem var(--s2); }
+  dl { display: grid; grid-template-columns: minmax(4rem, 30%) minmax(0, 1fr); gap: .2rem var(--s2); }
   .table-wrap { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; }
   th, td { border-bottom: 1px solid var(--line); padding: .35rem .5rem; text-align: start; vertical-align: top; }
@@ -97,14 +96,14 @@ export function renderWebConsolePage(nonce: string): string {
   pre { margin: 0; padding: var(--s2); color: var(--text); background: var(--bg); border-radius: .45rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   dialog { width: min(45rem, calc(100vw - 1.5rem)); height: 100dvh; max-height: 100dvh; margin: 0 0 0 auto; padding: var(--s3); color: var(--text); background: var(--panel); border: 1px solid var(--line); }
   dialog::backdrop { background: rgb(0 0 0 / .65); }
-  .select-line { display: flex; align-items: center; gap: var(--s2); }
-  .select-line select { min-width: 0; padding: .3rem; }
+  body:has(dialog[open]) { overflow: hidden; }
+  .select-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); min-width: 0; }
+  .select-line select { min-width: 0; max-width: 100%; flex: 1 1 12rem; padding: .3rem; }
   @media (min-width: 75rem) {
     .bucket-content { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
   }
   @media (max-width: 49rem) {
     .split { grid-template-columns: minmax(0, 1fr); }
-    .split > :first-child .window { height: 22rem; }
   }
 </style>
 </head>
@@ -113,7 +112,7 @@ export function renderWebConsolePage(nonce: string): string {
   <div class="shell">
     <div class="line">
       <h1>Durable Agent Console</h1>
-      <div class="actions"><span class="pill neutral" id="connection" role="status">正在连接</span><button id="logout" type="button">Sign out</button></div>
+      <div class="actions"><span class="pill neutral" id="connection" role="status">正在连接</span>${requireViewerAuth ? '<button id="logout" type="button">退出登录</button>' : ""}</div>
     </div>
     <div class="stats" id="stats" aria-label="运行状态">
       <section class="stat"><h2>Relay 游标</h2><p id="stat-relay">—</p></section>
@@ -352,7 +351,8 @@ function scope() {
 }
 
 function mountList(owner, host, options) {
-  const { render, fetchPage, onPage, itemKey, name, size = 30, rowHeight = 152, live = true, deferOffscreen = false } = options;
+  const { render, fetchPage, onPage, itemKey, name, size = 30, rowHeight = 152, live = true, deferOffscreen = false,
+    fitShortList = false } = options;
   const model = createPageWindow();
   const top = el("div");
   const bottom = el("div");
@@ -364,8 +364,6 @@ function mountList(owner, host, options) {
   viewport.tabIndex = 0;
   viewport.setAttribute("role", "region");
   viewport.setAttribute("aria-label", name);
-  // Numeric CSSOM assignments are permitted by CSP. The markup contains no style attributes.
-  viewport.style.setProperty("--row-height", rowHeight + "px");
   const state = el("div", null, "window-state");
   state.setAttribute("role", "status");
   const mounted = new Map();
@@ -400,7 +398,10 @@ function mountList(owner, host, options) {
     host.replaceChildren();
   });
   schedule();
-  return { redraw() { mounted.clear(); rows.replaceChildren(); schedule(); }, viewport };
+  return { redraw() {
+    for (const [item, row] of mounted) row.replaceChildren(render(item));
+    schedule();
+  }, viewport };
 
   function schedule() {
     if (frame != null || model.signal.aborted) return;
@@ -412,6 +413,8 @@ function mountList(owner, host, options) {
 
   function paint(scrollTop = viewport.scrollTop) {
     if (!visible || !viewport.clientHeight) return;
+    if (fitShortList && !model.hasNext && model.end <= 3) viewport.setAttribute("data-fit-list", "");
+    else viewport.removeAttribute("data-fit-list");
     const range = model.range(scrollTop, viewport.clientHeight, rowHeight);
     if (range.firstVisible < model.first && range.firstVisible < model.end) {
       model.clear();
@@ -430,6 +433,7 @@ function mountList(owner, host, options) {
     const wanted = new Set(items);
     for (const [item, row] of mounted) {
       if (wanted.has(item)) continue;
+      resize.unobserve(row);
       row.remove();
       mounted.delete(item);
     }
@@ -440,12 +444,23 @@ function mountList(owner, host, options) {
         row = box("div", "row", render(item));
         row.setAttribute("role", "listitem");
         mounted.set(item, row);
+        resize.observe(row);
       }
       if (row !== cursorNode) rows.insertBefore(row, cursorNode);
       cursorNode = row.nextSibling;
     }
-    top.style.height = first * rowHeight + "px";
-    bottom.style.height = Math.max(0, model.end - range.past) * rowHeight + "px";
+    const anchorOffset = model.offset(range.firstVisible, rowHeight);
+    let measured = false;
+    for (const [index, item] of items.entries()) {
+      if (model.measure(first + index, mounted.get(item).getBoundingClientRect().height, rowHeight)) measured = true;
+    }
+    // CSSOM spacer heights keep offscreen rows in the scroll range under the nonce CSP.
+    top.style.height = model.offset(first, rowHeight) + "px";
+    bottom.style.height = (model.offset(model.end, rowHeight) - model.offset(range.past, rowHeight)) + "px";
+    if (measured) {
+      if (scrollTop > 0 && scrollTop === viewport.scrollTop) viewport.scrollTop += model.offset(range.firstVisible, rowHeight) - anchorOffset;
+      schedule();
+    }
     if (busy) return;
     if (failed) return;
     if (needsScan) {
@@ -461,7 +476,7 @@ function mountList(owner, host, options) {
     if (model.signal.aborted) return;
     if (busy || !visible || !viewport.clientHeight) { pendingRefresh = true; return; }
     pendingRefresh = false;
-    const anchor = model.refreshAnchor(Math.floor(viewport.scrollTop / rowHeight));
+    const anchor = model.refreshAnchor(model.indexAt(viewport.scrollTop, rowHeight));
     void request(anchor?.cursor ?? null, anchor?.first ?? 0);
   }
 
@@ -483,7 +498,7 @@ function mountList(owner, host, options) {
         // page boundary. The old DOM keeps the scroll position during the read.
         let through = replaceAt + page.items.length;
         let next = page.nextCursor;
-        const bottomVisible = Math.ceil((viewport.scrollTop + viewport.clientHeight) / rowHeight);
+        const { pastVisible: bottomVisible } = model.range(viewport.scrollTop, viewport.clientHeight, rowHeight);
         while (visible && next !== null && through < bottomVisible && updates.length < 3) {
           const continuation = await fetchPage(next, model.signal);
           if (model.signal.aborted || model.end !== requestedEnd) return;
@@ -493,25 +508,26 @@ function mountList(owner, host, options) {
           if (!continuation.items.length) break;
         }
         const scrollTop = viewport.scrollTop;
-        if (itemKey && scrollTop > 0) {
-          const index = Math.floor(scrollTop / rowHeight);
-          const [anchor] = model.items(index, index + 1);
-          const key = anchor && itemKey(anchor);
-          const nextIndex = key == null ? -1 : page.items.findIndex((item) => itemKey(item) === key);
-          if (nextIndex !== -1) anchoredScroll = (replaceAt + nextIndex - index) * rowHeight + scrollTop;
-        }
+        const index = model.indexAt(scrollTop, rowHeight);
+        const withinRow = scrollTop - model.offset(index, rowHeight);
+        const [anchor] = model.items(index, index + 1);
+        const key = scrollTop > 0 && anchor ? itemKey?.(anchor) : undefined;
+        const nextIndex = key == null ? -1 : page.items.findIndex((item) => itemKey(item) === key);
         model.replaceFrom(replaceAt);
+        if (nextIndex !== -1) anchoredScroll = { index: replaceAt + nextIndex, withinRow };
       }
       for (const update of updates) model.append(update.page, update.cursor);
       onPage?.(page, cursor === null);
       const last = updates.at(-1).page;
       needsScan = !last.items.length && last.nextCursor !== null;
-      const maximum = Math.max(0, model.end * rowHeight - viewport.clientHeight);
-      if (anchoredScroll != null && anchoredScroll !== viewport.scrollTop) {
-        const scrollTop = Math.min(anchoredScroll, maximum);
-        // Lay out the new range first so a larger scrollTop fits after appended height changes.
-        paint(scrollTop);
-        viewport.scrollTop = scrollTop;
+      const maximum = Math.max(0, model.offset(model.end, rowHeight) - viewport.clientHeight);
+      if (anchoredScroll) {
+        const { index, withinRow } = anchoredScroll;
+        const target = Math.min(model.offset(index, rowHeight) + withinRow, maximum);
+        // Lay out the new range before placing the anchor in its measured row.
+        paint(target);
+        viewport.scrollTop = Math.min(model.offset(index, rowHeight) + withinRow,
+          Math.max(0, model.offset(model.end, rowHeight) - viewport.clientHeight));
       } else if (viewport.scrollTop > maximum) viewport.scrollTop = maximum;
     } catch (error) {
       if (model.signal.aborted || model.end !== requestedEnd) return;
@@ -644,11 +660,17 @@ function makeFeed(owner, config) {
   return headingPanel(config.name, filters(config.filters, "all", select, config.filterName), content);
 }
 
+function transactionIdentity(item) {
+  return box("p", "badges mono muted", el("span", item?.triggerEvent ?? "触发事件未记录"),
+    item?.generation == null ? undefined : el("span", "gen " + item.generation),
+    item?.shortId ? el("span", "#" + item.shortId) : undefined, timestamp(item?.updatedAt));
+}
 function transactionRow(item, selected, select) {
   const card = box("article", "card phase",
     box("div", "badges", pill(item.status), pill("phase", item.phase || "未记录阶段"),
       pill(item.agentLaunched ? "running" : "historical", item.agentLaunched ? "Agent 已启动" : "Agent 未启动")),
     el("h3", txObject(item) ?? "事务"),
+    transactionIdentity(item),
     el("p", [item.terminalName, "消息 " + (item.messageCount ?? 0)].filter(Boolean).join(" · "), "mono muted"),
     summary(item.waitingReason || item.summary),
     actions(button("查看详情", () => select(item.ref ?? item.transactionId)), externalLink(item.githubUrl, "前往 GitHub", "github"), rawButton(item.rawUrl)));
@@ -698,7 +720,7 @@ function splitView(owner, initial, bucket) {
     list?.dispose();
     list = scope();
     listView = remoteList(list, listHost, path, bucket ? {} : { status: key }, {
-      size: bucket ? 24 : 30, rowHeight: bucket ? 126 : 172, name,
+      size: bucket ? 24 : 30, rowHeight: bucket ? 126 : 172, name, fitShortList: !bucket,
       render: (item) => (bucket ? bucketRow : transactionRow)(item, selected, select),
     });
   }
@@ -785,13 +807,14 @@ function transcriptRow(item) {
   const document = item.kind === "document";
   const structured = document ? bucketDocument(item) : undefined;
   const tool = names.length > 0 || item.role === "toolResult" || item.role === "tool" || kind === "toolResult";
+  const longText = (recordText?.length ?? 0) > 600;
   const title = document ? (item.preview ?? "文档修订") : item.preview ?? (names.length ? names.join(" · ") : label(kind, "对话记录"));
   return box("article", "card",
     box("div", "line", box("div", "badges", pill(item.role ?? (document ? "document" : kind)), item.role && kind ? pill(kind) : undefined), timestamp(item.timestamp)),
-    !tool && !document && recordText ? el("p", recordText, "reading-text") : summary(title),
+    !tool && !document && recordText && !longText ? el("p", recordText, "reading-text") : summary(title),
     document ? fields([["提交序号", item.seq], ["版本", item.documentVersion], ["修订类型", item.revisionKind]]) : undefined,
     actions(rawButton(item.rawUrl)),
-    structured ?? (tool || (document && recordText && recordText !== item.preview) ? disclosure(tool ? "工具详情" : "展开正文",
+    structured ?? (tool || longText || (document && recordText && recordText !== item.preview) ? disclosure(tool ? "工具详情" : "展开正文",
       fields([["工具", names.length ? names.join(" · ") : undefined]]),
       recordText ? el("pre", recordText) : el("p", "完整记录可通过 Raw JSON 查看。", "muted")) : undefined));
 }
@@ -829,18 +852,19 @@ function showTransaction(owner, host, ref) {
     const attach = typeof attachCandidate === "string" && attachCandidate.length <= 138 &&
       /^hc attach [A-Za-z0-9][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9][A-Za-z0-9_.-]*)?/.exec(attachCandidate)?.[0] === attachCandidate ? attachCandidate : undefined;
     const scene = actions(externalLink(links?.githubUrl ?? overview.githubUrl ?? tx?.githubUrl, "前往 GitHub", "github"),
-      externalLink(links?.discordUrl, "前往 Discord 消息", "discord"), copyButton("复制 hc attach", attach),
-      copyButton("复制工作区路径", workspaceArg ? workspace : undefined), rawButton(overview.rawUrl));
+      externalLink(links?.discordUrl, "前往 Discord", "discord"), copyButton("复制 hc attach", attach),
+      copyButton("复制工作区路径", workspaceArg ? workspace : undefined),
+      copyButton("复制 cd 命令", workspaceArg ? "cd " + workspaceArg : undefined), rawButton(overview.rawUrl));
     if (scene) scene.className += " scene-actions";
     const waiting = ["waiting", "waiting-human", "waiting-approval"].includes(tx?.status);
     headline.replaceChildren(box("article", "card phase stack",
       el("h2", txObject(tx) ?? "事务详情"),
+      transactionIdentity(tx),
       box("div", "badges", pill(tx?.status), pill("phase", tx?.phase || "未记录阶段"),
         pill(launched ? "running" : "historical", launched ? "Agent 已启动" : "Agent 未启动")),
       waiting && tx?.waitingReason ? el("p", "等待原因 · " + tx.waitingReason, "warn waiting-reason") : undefined,
       scene ? group("前往处理现场", scene) : undefined,
       fields([["工作区", workspace], ["终端", terminalName ?? terminal]]),
-      actions(copyButton("复制 cd 命令", workspaceArg ? "cd " + workspaceArg : undefined)),
       tx?.summary ? el("p", tx.summary, "reading-text") : undefined,
       overview.latestWorkerSummary ? group("Agent 最新进展", el("p", overview.latestWorkerSummary, "reading-text")) : undefined));
   }
@@ -858,8 +882,12 @@ function showTransaction(owner, host, ref) {
       list?.dispose();
       list = scope();
       sessionRef = next;
-      remoteList(list, conversation, path + "/transcript", next ? { sessionId: next } : {}, {
+      mountList(list, conversation, {
         name: "Worker 对话", render: transcriptRow, deferOffscreen: true,
+        async fetchPage(cursor, signal) {
+          const result = await read(pageUrl(path + "/transcript", next ? { sessionId: next } : {}, cursor, 30), signal);
+          return { ...result, items: result.items.filter((item) => item.type !== "session" && item.kind !== "session") };
+        },
         onPage(result, head) {
           if (!head) return;
           const select = el("select");
@@ -1167,7 +1195,7 @@ function endSession() {
   outlet.replaceChildren();
   byId("layout").hidden = true;
   byId("stats").hidden = true;
-  logout.hidden = true;
+  if (logout) logout.hidden = true;
   connection("会话已结束");
   const signIn = byId("sign-in");
   signIn.hidden = false;
@@ -1176,7 +1204,7 @@ function endSession() {
 
 byId("close-detail").addEventListener("click", () => closeRaw());
 drawer.addEventListener("cancel", (event) => { event.preventDefault(); closeRaw(); });
-logout.addEventListener("click", async () => {
+logout?.addEventListener("click", async () => {
   logout.disabled = true;
   try {
     const response = await fetch("/v1/auth/logout", { method: "POST" });

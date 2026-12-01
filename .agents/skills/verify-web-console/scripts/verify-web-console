@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+SCRIPTS = Path(__file__).resolve().parent
+REPO = SCRIPTS.parents[3]
+TMP = Path('/tmp').resolve()
+PREFIX = 'verify-web-console-'
+DEFAULT_STATE = TMP / (PREFIX + str(os.getuid()) + '-' + hashlib.sha256(os.fsencode(REPO)).hexdigest()[:10])
+ARTIFACT_ROOT = TMP / 'verify-web-console-artifacts'
+HOUR = '2026-01-01T03:00:00Z'
+PR = 'fixture/console · PR #42'
+SNAPSHOT = '/v1/view/snapshot'
+FEATURES = ('overview-timeline', 'inbox-deliveries', 'transactions-scene', 'hourly-buckets', 'raw-json-and-layout')
+VIEWPORTS = ((1440, 900), (1024, 768), (390, 844))
+
+
+def check(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def is_within(path, directory):
+    # macOS volumes commonly treat case variants as aliases, including paths not yet created.
+    if sys.platform == 'darwin':
+        path = Path(str(path).casefold())
+        directory = Path(str(directory).casefold())
+    return path.is_relative_to(directory)
+
+
+def check_disjoint(directory, artifacts):
+    check(not is_within(artifacts, directory) and not is_within(directory, artifacts),
+          f'Artifacts and disposable state must use disjoint directories: {directory} and {artifacts}')
+
+
+def state_path():
+    path = Path(os.environ.get('VERIFY_DIR', DEFAULT_STATE)).absolute()
+    resolved = path.resolve()
+    check_disjoint(resolved, ARTIFACT_ROOT)
+    check_disjoint(resolved, ARTIFACT_ROOT.resolve())
+    check(path.parent.resolve() == TMP and re.fullmatch(PREFIX + r'[A-Za-z0-9_-]+', path.name)
+          and not path.is_symlink(), 'VERIFY_DIR must be a non-symlink /tmp/verify-web-console-<run-id> directory')
+    path = TMP / path.name
+    if path.exists():
+        stat = path.stat()
+        check(path.is_dir() and stat.st_uid == os.getuid() and stat.st_mode & 0o077 == 0,
+              f'Expected a private directory owned by this user: {path}')
+    return path
+
+
+def git_head():
+    return subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip()
+
+
+def source_fingerprint():
+    paths = [REPO / name for name in ('discord_bot.ts', 'native_config.ts', 'event_store.ts', 'durable_store.ts', 'event_router.ts')]
+    paths.append(SCRIPTS / 'serve-fixture.mjs')
+    paths.extend((REPO / 'web').glob('*.ts'))
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        digest.update(os.fsencode(path.relative_to(REPO)) + b'\0')
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def write_json(path, value):
+    pending = path.with_name(path.name + '.tmp')
+    pending.write_text(json.dumps(value, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    pending.replace(path)
+
+
+def load_state(directory):
+    state = json.loads((directory / 'state.json').read_text(encoding='utf-8'))
+    pid, port = state['pid'], state['port']
+    check(type(pid) is int and pid > 1 and 0 < port <= 65535
+          and state['url'] == f'http://127.0.0.1:{port}' and state['stateDir'] == str(directory)
+          and state['repo'] == str(REPO) and (directory / 'server.pid').read_text().strip() == str(pid),
+          f'Invalid instance receipt in {directory}')
+    return state
+
+
+def process_identity(pid, directory):
+    ps = subprocess.run(['ps', '-ww', '-p', str(pid), '-o', 'stat=', '-o', 'lstart=', '-o', 'command='],
+                        capture_output=True, text=True, env={**os.environ, 'LC_ALL': 'C'})
+    if ps.returncode == 1 and not ps.stdout.strip():
+        return None
+    ps.check_returncode()
+    status, record = ps.stdout.strip().split(maxsplit=1)
+    if status.startswith('Z'):
+        return None
+    if not record.endswith(f' {SCRIPTS / "serve-fixture.mjs"} {directory}'):
+        return ''
+    return record
+
+
+def verify_owner(state, directory):
+    pid, port = state['pid'], state['port']
+    check(process_identity(pid, directory) == state['identity'], f'PID {pid} is not the recorded fixture process')
+    listeners = subprocess.check_output(['lsof', '-nP', '-a', f'-iTCP:{port}', '-sTCP:LISTEN', '-Fpn'],
+                                        text=True).splitlines()
+    identity_fields = [field for field in listeners if field.startswith(('p', 'n'))]
+    check(identity_fields == [f'p{pid}', f'n127.0.0.1:{port}'], f'Unexpected listener ownership: {listeners}')
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+HTTP = build_opener(ProxyHandler({}), NoRedirect())
+
+
+def http(url, path, method='GET'):
+    request = Request(url + path, method=method)
+    try:
+        response = HTTP.open(request, timeout=3)
+    except HTTPError as error:
+        response = error
+    with response:
+        return response.status, response.headers, response.read()
+
+
+def snapshot(url):
+    status, _, body = http(url, SNAPSHOT)
+    check(status == 200, f'GET {SNAPSHOT} returned {status}')
+    content = json.loads(body)
+    check(content['currentHour'] == HOUR and len(content['transactions']) == 3
+          and content['cursor']['persisted'] == 3 and content['cursor']['acknowledged'] == 3,
+          'Snapshot did not contain the complete fixture')
+    return content
+
+
+def launch(directory):
+    directory.mkdir(mode=0o700)
+    process = None
+    log = directory / 'server.log'
+    try:
+        commit = git_head()
+        fingerprint = source_fingerprint()
+        with log.open('wb') as output:
+            process = subprocess.Popen([str(SCRIPTS / 'serve-fixture.mjs'), str(directory)], cwd=REPO,
+                                       stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True)
+        (directory / 'server.pid').write_text(str(process.pid) + '\n')
+        ready = directory / 'ready.json'
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and process.poll() is None and not ready.exists():
+            time.sleep(0.05)
+        check(process.poll() is None and ready.exists(), 'Fixture server did not report readiness')
+        port = json.loads(ready.read_text())['port']
+        identity = process_identity(process.pid, directory)
+        check(identity, 'Fixture server identity unavailable')
+        state = dict(url=f'http://127.0.0.1:{port}', pid=process.pid, port=port, stateDir=str(directory),
+                     gitHead=commit, sourceFingerprint=fingerprint, repo=str(REPO), identity=identity)
+        verify_owner(state, directory)
+        status, _, body = http(state['url'], '/')
+        check(status == 200 and b'<title>Durable Agent Console</title>' in body, 'Console root is not ready')
+        snapshot(state['url'])
+        check(source_fingerprint() == fingerprint, 'Web Console source files changed during launch')
+        write_json(directory / 'state.json', state)
+        print(f"ready {state['url']} PID={state['pid']} HEAD={commit} state={directory / 'state.json'}")
+    except BaseException:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        if log.exists():
+            print(log.read_text(errors='replace'), file=sys.stderr, end='')
+        shutil.rmtree(directory)
+        raise
+
+
+def doctor(state, directory):
+    verify_owner(state, directory)
+    check(git_head() == state['gitHead'], 'Git HEAD changed since launch')
+    check(source_fingerprint() == state.get('sourceFingerprint'), 'Web Console source fingerprint differs from launch; run cleanup and launch again')
+    status, headers, body = http(state['url'], '/')
+    check(status == 200 and headers.get('Cache-Control') == 'no-store', f'Unexpected root HTTP status/cache: {status}')
+    csp = headers.get('Content-Security-Policy', '')
+    pattern = (r"default-src 'none'; script-src 'nonce-([A-Za-z0-9+/]{24})'; style-src 'nonce-\1'; "
+               r"connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+    policy = re.fullmatch(pattern, csp)
+    check(policy and re.findall(rb'<(?:script|style)\b[^>]*>', body) == [
+        f'<style nonce="{policy[1]}">'.encode(), f'<script nonce="{policy[1]}">'.encode()], 'Unexpected root nonce policy or tags')
+    snapshot(state['url'])
+    post, post_headers, _ = http(state['url'], SNAPSHOT, 'POST')
+    check(post == 405 and post_headers.get('Allow') == 'GET', f'Unexpected snapshot POST status: {post}')
+    result = dict(url=state['url'], pid=state['pid'], port=state['port'], gitHead=state['gitHead'],
+                  sourceFingerprint=state['sourceFingerprint'], listener=f"127.0.0.1:{state['port']}", root=status, cache=headers['Cache-Control'],
+                  contentSecurityPolicy=csp, snapshotGet=200, snapshotPost=post, allow=post_headers['Allow'])
+    print(f"healthy {state['url']} PID={state['pid']} HEAD={state['gitHead']} root=200 no-store nonce-CSP snapshot=200 POST=405")
+    return result
+
+
+def cleanup(directory):
+    if not directory.exists():
+        print(f'clean {directory} is absent; proof artifacts preserved')
+        return
+    state = load_state(directory)
+    pid = state['pid']
+    identity = process_identity(pid, directory)
+    if identity is not None:
+        verify_owner(state, directory)
+        os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + 8
+        while process_identity(pid, directory) == identity and time.monotonic() < deadline:
+            time.sleep(0.05)
+        check(process_identity(pid, directory) != identity, f'PID {pid} is still running; retained the instance receipt')
+    shutil.rmtree(directory)
+    print(f'clean PID={pid} stopped; removed {directory}; proof artifacts preserved outside that directory')
+
+
+def prepare_artifact_root():
+    message = 'Default artifacts root must be a non-symlink directory owned by this user'
+    check(not ARTIFACT_ROOT.is_symlink(), message)
+    ARTIFACT_ROOT.mkdir(mode=0o700, exist_ok=True)
+    check(ARTIFACT_ROOT.is_dir() and ARTIFACT_ROOT.stat().st_uid == os.getuid(), message)
+    if ARTIFACT_ROOT.stat().st_mode & 0o7777 != 0o700:
+        ARTIFACT_ROOT.chmod(0o700)
+
+
+def artifacts_path(directory, requested):
+    root = ARTIFACT_ROOT.resolve()
+    artifacts = Path(requested).resolve() if requested else root
+    check_disjoint(directory, artifacts)
+    if is_within(artifacts, root):
+        prepare_artifact_root()
+    if not requested:
+        artifacts = Path(tempfile.mkdtemp(prefix='run-', dir=ARTIFACT_ROOT)).resolve()
+        check_disjoint(directory, artifacts)
+    artifacts.mkdir(parents=True, exist_ok=True)
+    check(not any(artifacts.iterdir()), f'Artifacts directory must be empty: {artifacts}')
+    return artifacts
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Verify this checkout’s read-only Web Console in isolated headless Chrome')
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('launch')
+    commands.add_parser('doctor')
+    browser = commands.add_parser('drive')
+    browser.add_argument('--feature', choices=('all', *FEATURES), default='all')
+    browser.add_argument('--artifacts', default=os.environ.get('ARTIFACTS_DIR'))
+    commands.add_parser('cleanup')
+    args = parser.parse_args()
+    directory = state_path()
+    if args.command == 'launch':
+        launch(directory)
+    elif args.command == 'cleanup':
+        cleanup(directory)
+    elif args.command == 'doctor':
+        doctor(load_state(directory), directory)
+    else:
+        state = load_state(directory)
+        drive(state, doctor(state, directory), args.feature, artifacts_path(directory, args.artifacts))
+
+
+LAYOUT = '''() => {
+  const rect = element => {
+    const {left, right, top, bottom, width, height} = element.getBoundingClientRect();
+    return {left, right, top, bottom, width, height};
+  };
+  const metrics = element => ({...rect(element), scrollHeight: element.scrollHeight, clientHeight: element.clientHeight,
+    scrollWidth: element.scrollWidth, clientWidth: element.clientWidth, overflowY: getComputedStyle(element).overflowY});
+  const sidebar = document.querySelector('[role="region"][aria-label="事务中心"]');
+  const scene = document.querySelector('.scene-actions');
+  const drawer = document.getElementById('drawer');
+  const raw = document.getElementById('raw-content');
+  const pageWidth = document.documentElement.scrollWidth;
+  const overflowingNodes = pageWidth === innerWidth ? [] : Array.from(document.querySelectorAll('body *'))
+    .filter(element => element.getBoundingClientRect().right > innerWidth + 1)
+    .slice(0, 25).map(element => ({tag: element.tagName, id: element.id, className: element.className,
+      text: element.textContent.trim().slice(0, 100), ...metrics(element)}));
+  return {
+    viewport: {width: innerWidth, height: innerHeight, scrollY}, pageWidth, overflowingNodes,
+    cards: Array.from(document.querySelectorAll('.row > .card'), metrics),
+    sidebar: sidebar && {...metrics(sidebar), cards: Array.from(sidebar.querySelectorAll('.row > .card'), card =>
+      ({...rect(card), text: card.innerText, datetime: card.querySelector('time')?.getAttribute('datetime')}))},
+    scene: scene && {...metrics(scene), actions: Array.from(scene.querySelectorAll('a,button'), element =>
+      ({...rect(element), label: element.textContent, href: element.getAttribute('href'),
+        rel: element.getAttribute('rel'), target: element.getAttribute('target')}))},
+    drawer: {open: drawer.open, width: drawer.scrollWidth, clientWidth: drawer.clientWidth,
+      rawWidth: raw.scrollWidth, rawClientWidth: raw.clientWidth, rawLength: raw.textContent.length, rawHidden: raw.hidden},
+  };
+}'''
+
+
+def inside(inner, outer):
+    return (inner['width'] > 0 and inner['height'] > 0 and inner['left'] >= outer['left'] - 1
+            and inner['right'] <= outer['right'] + 1 and inner['top'] >= outer['top'] - 1
+            and inner['bottom'] <= outer['bottom'] + 1)
+
+
+def button(root, name):
+    return root.get_by_role('button', name=name, exact=isinstance(name, str))
+
+
+def text(root, value):
+    return root.get_by_text(value, exact=True)
+
+
+def nav(page, name):
+    button(page.get_by_role('navigation', name='控制台视图'), name).click()
+
+
+def named_region(page, name):
+    return page.get_by_role('region', name=name, exact=True)
+
+
+def transaction_card(page, trigger):
+    return named_region(page, '事务中心').get_by_role('article').filter(has=text(page, trigger))
+
+
+def open_transaction(page):
+    nav(page, '事务中心')
+    button(transaction_card(page, 'issue_comment.created'), '查看详情').click()
+    page.get_by_role('heading', name=PR, level=2).wait_for()
+
+
+class Journey:
+    def __init__(self, page, feature, viewport, artifacts, base_url):
+        self.page = page
+        self.width, self.height = viewport
+        self.prefix = f'{feature}-{self.width}x{self.height}'
+        self.artifacts = artifacts
+        self.base_url = base_url
+        self.record = dict(feature=feature, viewport=list(viewport), checkpoints=[], consoleErrors=[], pageErrors=[],
+                           browserRequests=[], browserResponses=[])
+        page.on('console', lambda msg: self.record['consoleErrors'].append(msg.text) if msg.type == 'error' else None)
+        page.on('pageerror', lambda error: self.record['pageErrors'].append(str(error)))
+        page.on('request', lambda req: self.record['browserRequests'].append(dict(method=req.method, url=req.url)))
+        page.on('response', lambda res: self.record['browserResponses'].append(dict(status=res.status, url=res.url)))
+        page.add_init_script('''window.verificationCspViolations = [];
+          addEventListener('securitypolicyviolation', event => window.verificationCspViolations.push({
+            directive: event.effectiveDirective, blocked: event.blockedURI,
+          }));''')
+
+    def start(self):
+        page = self.page
+        response = page.goto(self.base_url, wait_until='domcontentloaded')
+        check(response and response.status == 200, 'Browser root did not return 200')
+        page.get_by_role('heading', name='Durable Agent Console').wait_for()
+        text(page.get_by_role('banner'), '实时连接').wait_for()
+        text(page, '持久化 3 · 已确认 3').wait_for()
+
+    def capture(self, name, *, full=False, enforce=True):
+        page = self.page
+        page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+        layout = page.evaluate(LAYOUT)
+        stem = f'{self.prefix}-{name}'
+        files = [f'{stem}.png', f'{stem}.aria.txt', f'{stem}.txt']
+        page.screenshot(path=self.artifacts / files[0], animations='disabled')
+        if full:
+            files.append(f'{stem}-full.png')
+            page.screenshot(path=self.artifacts / files[-1], full_page=True, animations='disabled')
+        (self.artifacts / files[1]).write_text(page.locator('body').aria_snapshot() + '\n', encoding='utf-8')
+        (self.artifacts / files[2]).write_text(page.locator('body').inner_text() + '\n', encoding='utf-8')
+        self.record['checkpoints'].append(dict(name=name, layout=layout, files=files))
+        if enforce:
+            check(layout['pageWidth'] == self.width, f'Horizontal page overflow at {name}: {layout["pageWidth"]}')
+            check(all(c['scrollHeight'] - c['clientHeight'] <= 1 and c['overflowY'] not in ('auto', 'scroll')
+                      for c in layout['cards']), f'Nested card scrolling at {name}')
+        return layout
+
+    def health(self):
+        self.record['cspViolations'] = self.page.evaluate('window.verificationCspViolations')
+        responses = self.record['browserResponses']
+        sse = [r['status'] for r in responses if urlsplit(r['url']).path == '/v1/view/events']
+        self.record['sseStatuses'] = sse
+        check(sse and set(sse) == {200}, f'Expected browser SSE 200, got {sse}')
+        check(any(r['status'] == 200 and urlsplit(r['url']).path == SNAPSHOT for r in responses), 'Browser snapshot did not return 200')
+        for metric in ('consoleErrors', 'pageErrors', 'cspViolations'):
+            check(not self.record[metric], f'{metric}: {self.record[metric]}')
+        check(all(r['method'] == 'GET' and r['url'].startswith(self.base_url + '/') for r in self.record['browserRequests']),
+              'Browser requested an external origin or used a non-GET method')
+
+
+def overview(journey):
+    page = journey.page
+    timeline = named_region(page, '总览与全局时间线')
+    page.get_by_role('table').get_by_role('cell', name='Confirm comment scope').wait_for()
+    timeline.get_by_role('heading', name='Worker 回调', exact=True).wait_for()
+    journey.capture('active-ledger-and-timeline', full=True)
+    button(page.get_by_role('group', name='时间线分类'), '发出消息').click()
+    card = timeline.get_by_role('article').filter(has=page.get_by_role('heading', name='Worker 回调', exact=True))
+    button(card, '查看事务').wait_for()
+    check(timeline.get_by_role('article').count() == 2, 'Message filter must show the two persisted outbound records')
+    journey.capture('timeline-message-filter')
+    button(card, '查看事务').click()
+    selected = page.get_by_role('article').filter(has=page.get_by_role('heading', name=PR, level=2))
+    text(selected, 'issue_comment.created').wait_for()
+    journey.capture('timeline-to-transaction')
+
+
+def inbox(journey):
+    page = journey.page
+    nav(page, '收件箱与投递')
+    deliveries = named_region(page, '收件箱与投递')
+    comment = deliveries.get_by_role('article').filter(has_text='issue_comment · created')
+    text(comment, re.compile('投递 ACK 已确认')).wait_for()
+    unused = deliveries.get_by_role('article').filter(has_text='pull_request · opened')
+    unused.get_by_text(re.compile('路由 REVIEW')).wait_for()
+    journey.capture('inbox-processed', full=True)
+    filters = page.get_by_role('group', name='收件匹配状态')
+    button(filters, '无人订阅').click()
+    unused.get_by_text(re.compile('路由决定 · 1')).click()
+    text(unused, 'Verify pull_request.opened').wait_for()
+    journey.capture('route-decision')
+    button(filters, '已投递').click()
+    disclosure = comment.locator('details').filter(has_text=re.compile('投递记录 · 1'))
+    disclosure.get_by_text(re.compile('投递记录 · 1')).click()
+    text(disclosure, 'ACK 已确认').wait_for()
+    check(deliveries.get_by_role('article').count() == 1, 'Delivered filter must show one inbox record')
+    journey.capture('delivery-ack')
+    button(disclosure, '查看事务').click()
+    selected = page.get_by_role('article').filter(has=page.get_by_role('heading', name=PR, level=2))
+    text(selected, 'pull_request.opened').wait_for()
+    journey.capture('delivery-to-transaction')
+
+
+def transactions(journey):
+    page = journey.page
+    nav(page, '事务中心')
+    expected = {'pull_request.opened': (1, 'openpr01', '00'), 'issue_comment.created': (2, 'comment2', '01'),
+                'pull_request.closed': (3, 'closepr3', '02')}
+    for trigger in expected:
+        transaction_card(page, trigger).wait_for()
+    listing = journey.capture('three-transactions', full=True)['sidebar']
+    check(listing and len(listing['cards']) == 3 and listing['scrollHeight'] - listing['clientHeight'] <= 1,
+          'Expected a fully expanded same-PR sidebar')
+    for trigger, (generation, short_id, second) in expected.items():
+        card, = [c for c in listing['cards'] if trigger in c['text']]
+        check(inside(card, listing) and PR in card['text'] and f'gen {generation}' in card['text']
+              and f'#{short_id}' in card['text'] and card['datetime'] == f'2026-01-01T03:45:{second}.000Z',
+              f'Sidebar identity or geometry failed for {trigger}: {card}')
+    button(transaction_card(page, 'issue_comment.created'), '查看详情').click()
+    page.get_by_role('heading', name=PR, level=2).wait_for()
+    worker = named_region(page, 'Worker 对话')
+    worker.scroll_into_view_if_needed()
+    text(worker, 'Worker found one scope question.').wait_for()
+    check(worker.get_by_role('article').count() == 4 and text(worker, '会话').count() == 0,
+          'Expected four worker turns with no session header card')
+    result = worker.get_by_role('article').filter(has_text='Scope reviewed.')
+    text(result, '工具详情').click()
+    result.locator('pre').filter(has_text='Scope reviewed.').wait_for()
+    journey.capture('worker-tool-result')
+    page.get_by_role('heading', name='前往处理现场').scroll_into_view_if_needed()
+    scene = journey.capture('scene-actions', full=True)['scene']
+    expected_labels = ['前往 GitHub', '前往 Discord', '复制 hc attach', '复制工作区路径', '复制 cd 命令', 'Raw JSON']
+    check(scene and [a['label'] for a in scene['actions']] == expected_labels
+          and all(inside(a, scene) for a in scene['actions']), 'Scene actions are missing or clipped')
+    links = [a for a in scene['actions'] if a['href']]
+    check([a['href'] for a in links] == ['https://github.com/fixture/console/pull/42',
+          'https://discord.com/channels/100000000000000001/100000000000000002/100000000000000003']
+          and all(a['rel'] == 'noopener noreferrer' and a['target'] == '_blank' for a in links), 'Scene links are unsafe or incorrect')
+    button(page, re.compile(r'^发出消息 \(2\)$')).click()
+    sent = named_region(page, '发出消息')
+    text(sent, 'Discord review update').wait_for()
+    text(sent, 'Worker callback [REDACTED]').wait_for()
+    journey.capture('sent-messages')
+    button(page, 'Phase 与回执时间线').click()
+    context = named_region(page, 'Phase 与回执时间线')
+    context.scroll_into_view_if_needed()
+    text(context, 'Worker callback [REDACTED]').wait_for()
+    journey.capture('phase-and-receipts')
+
+
+def buckets(journey):
+    page = journey.page
+    nav(page, 'Bucket 管理')
+    sidebar = named_region(page, 'Bucket 管理')
+    historical = '2026-01-01T02:00:00Z'
+    current_card = sidebar.get_by_role('article').filter(has=page.get_by_role('heading', name=HOUR, exact=True))
+    historical_card = sidebar.get_by_role('article').filter(has=page.get_by_role('heading', name=historical, exact=True))
+    historical_card.wait_for()
+    journey.capture('bucket-list', full=True)
+    button(current_card, '查看详情').click()
+    ledger = named_region(page, '本周期台账').get_by_role('table')
+    ledger.get_by_role('cell', name='Confirm comment scope').wait_for()
+    doc = text(page, 'Inspect the persisted review.')
+    doc.wait_for()
+    chat = text(named_region(page, '本周期 Agent 聊天记录'), 'Bucket review is ready for inspection.')
+    chat.wait_for()
+    page.evaluate('window.scrollTo(0, 0)')
+    first = {}
+    for label, locator in [('ledger', ledger), ('startupBody', doc), ('chat', chat)]:
+        rect = locator.bounding_box()
+        check(rect is not None, f'{label} is not rendered')
+        first[label] = dict(box=rect, fullyInViewport=rect['y'] >= 0 and rect['y'] + rect['height'] <= journey.height)
+    journey.record['bucketFirstScreen'] = first
+    journey.capture('bucket-initial-detail', full=True)
+    if journey.width == 1440:
+        check(all(item['fullyInViewport'] for item in first.values()), f'Desktop bucket content below first screen: {first}')
+    doc.scroll_into_view_if_needed()
+    journey.capture('startup-document-body')
+    button(historical_card, '查看详情').click()
+    text(named_region(page, '本周期 Agent 聊天记录'), 'Historical bucket handoff.').wait_for()
+    journey.capture('historical-bucket')
+    button(current_card, '查看详情').click()
+    button(named_region(page, '本周期台账'), '查看事务').click()
+    page.get_by_role('heading', name=PR, level=2).wait_for()
+    journey.capture('ledger-to-transaction')
+
+
+def raw_json(journey):
+    page = journey.page
+    open_transaction(page)
+    button(page, re.compile(r'^发出消息 \(2\)$')).click()
+    sent = named_region(page, '发出消息')
+    callback = sent.get_by_role('article').filter(has_text='Worker callback [REDACTED]')
+    opener = button(callback, 'Raw JSON')
+    opener.scroll_into_view_if_needed()
+    journey.capture('callback-before-open')
+    opener.click()
+    drawer = page.get_by_role('dialog', name='Raw JSON')
+    raw = drawer.locator('pre')
+    raw.wait_for()
+    content = json.loads(raw.inner_text())
+    receipt = content['receipt']
+    check(receipt['summary'] == 'Worker callback [REDACTED]' and receipt['output'] == 'spreadsheet-column-' * 75
+          and 'verify-web-console-synthetic-secret' not in raw.inner_text() and 'digest' not in content,
+          'Raw callback is missing, altered, or contains an unredacted credential')
+    geometry = journey.capture('raw-drawer-open', full=True)['drawer']
+    check(geometry['open'] and geometry['width'] == geometry['clientWidth']
+          and geometry['rawWidth'] == geometry['rawClientWidth'], f'Raw JSON drawer has horizontal overflow: {geometry}')
+    button(drawer, 'Close details').click()
+    check(opener.evaluate('element => document.activeElement === element'), 'Drawer did not restore opener focus')
+    geometry = journey.capture('raw-drawer-closed')['drawer']
+    check(not geometry['open'] and geometry['rawHidden'] and geometry['rawLength'] == 0, 'Raw drawer retained content on close')
+    opener.click()
+    raw.wait_for()
+    page.keyboard.press('Escape')
+    geometry = journey.capture('raw-drawer-escape')['drawer']
+    check(not geometry['open'] and geometry['rawHidden'] and geometry['rawLength'] == 0, 'Escape retained raw drawer content')
+
+
+def drive(state, doctor_report, feature, artifacts):
+    from playwright.sync_api import sync_playwright
+
+    print(f'proof artifacts: {artifacts}', flush=True)
+    report = dict(doctor=doctor_report, runs=[])
+    report_path = artifacts / 'report.json'
+    selected = dict(zip(FEATURES, (overview, inbox, transactions, buckets, raw_json)))
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel='chrome', headless=True)
+            report['chromeVersion'] = browser.version
+            try:
+                for name in FEATURES if feature == 'all' else (feature,):
+                    for width, height in VIEWPORTS:
+                        context = browser.new_context(viewport={'width': width, 'height': height}, device_scale_factor=1)
+                        try:
+                            page = context.new_page()
+                            page.set_default_timeout(8000)
+                            journey = Journey(page, name, (width, height), artifacts, state['url'])
+                            report['runs'].append(journey.record)
+                            try:
+                                journey.start()
+                                selected[name](journey)
+                                journey.health()
+                                journey.record['result'] = 'pass'
+                            except Exception as error:
+                                journey.record.update(result='fail', error=str(error))
+                                try:
+                                    journey.health()
+                                except Exception as health_error:
+                                    journey.record['healthError'] = str(health_error)
+                                try:
+                                    journey.capture('failure', enforce=False)
+                                except Exception as capture_error:
+                                    journey.record['captureError'] = str(capture_error)
+                            print(f"{name} {width}x{height}: {journey.record['result']}"
+                                  + (f" ({journey.record['error']})" if 'error' in journey.record else ''), flush=True)
+                            write_json(report_path, report)
+                        finally:
+                            context.close()
+            finally:
+                browser.close()
+    finally:
+        write_json(report_path, report)
+    check(all(run['result'] == 'pass' for run in report['runs']), f'Browser verification failed; see {report_path}')
+    print(f'passed {len(report["runs"])} browser journeys; report={report_path}')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f'verify-web-console: {error}', file=sys.stderr)
+        sys.exit(1)

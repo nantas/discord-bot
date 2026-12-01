@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import fs, { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { request as httpRequest, ServerResponse } from "node:http";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
@@ -88,7 +89,7 @@ function temporaryDirectory(t: TestContext) {
 
 async function consoleFixture(t: TestContext, stateDir: string, options: Partial<WebConsoleOptions> = {}) {
   const server = await startWebConsole({ stateDir, statePath: join(stateDir, "discord-ask.sqlite3"),
-    viewerSecret: viewer, operatorSecret: operator, now: () => time, pollIntervalMs: 60_000,
+    requireViewerAuth: true, viewerSecret: viewer, operatorSecret: operator, now: () => time, pollIntervalMs: 60_000,
     renderPage: renderWebConsolePage, ...options, host: "127.0.0.1", port: 0 });
   t.after(server.close);
   const origin = `http://127.0.0.1:${server.port}`;
@@ -149,6 +150,8 @@ test("console binds only to IPv4 loopback and enforces viewer HTTP boundaries", 
   for (const host of ["0.0.0.0", "::", "::1", "127.0.0.2", "localhost"]) {
     await assert.rejects(startWebConsole({ host, port: 0, stateDir, statePath: ":memory:", viewerSecret: viewer }), /invalid_web_console_host/);
   }
+  await assert.rejects(startWebConsole({ host: "127.0.0.1", port: 0, stateDir, statePath: ":memory:", requireViewerAuth: true }),
+    /invalid_web_console_options/);
   const web = await consoleFixture(t, stateDir);
   const paths = ["/", snapshotPath, eventsPath, bucketPath, contextPath, transcriptPath, "/v1/view/timeline",
     "/v1/view/inbox", "/v1/view/transactions", "/v1/view/buckets", `/v1/view/buckets/${hour}/overview`, "/v1/view/raw/inbox/1"];
@@ -252,7 +255,7 @@ test("instance configuration supports legacy viewers and requires distinct opera
       stageKeys: ["draft"], emptyStageKey: "draft", matrix: { "type:task": { draft: "CONSULT" } }, fallback: { draft: "NOTIFY" }, overrides: [] },
     pullRequest: { subscriptionFirst: true, includeDrafts: true, authors: "all", unsubscribed: "REVIEW" },
   }));
-  function save(web: { secretRef: string; operatorSecretRef?: string }) {
+  function save(web: { secretRef?: string; operatorSecretRef?: string }) {
     writeFileSync(instancePath, JSON.stringify({ version: 1, stateDir: join(directory, "state"), globalConfig, workflowConfigs: [workflow],
       trustedRoots: [directory], githubApps: { executor: { ghProfile: "local-agent" }, reviewer: { ghProfile: "grok-bot" } },
       approverGroups: { maintainers: { discordUserIds: ["1"], githubUserIds: ["2"] } },
@@ -263,6 +266,10 @@ test("instance configuration supports legacy viewers and requires distinct opera
   }
   const secretRef = "env:DISCORD_WEB_TEST_VIEWER";
   const operatorSecretRef = "env:DISCORD_WEB_TEST_OPERATOR";
+  save({});
+  assert.deepEqual(readNativeConfig(instancePath).instance.web, {});
+  save({ operatorSecretRef });
+  assert.deepEqual(readNativeConfig(instancePath).instance.web, { operatorSecretRef });
   save({ secretRef });
   assert.deepEqual(readNativeConfig(instancePath).instance.web, { secretRef });
   save({ secretRef, operatorSecretRef });
@@ -849,8 +856,9 @@ test("worker summaries find late directory entries and skip scans on direct and 
   renameSync(path, prefixed);
   assert.equal(await summary(), "Current worker summary");
   assert.deepEqual(scans(), [1, 0]);
-  appendFileSync(prefixed, JSON.stringify(message("New worker summary")) + "\n");
-  for (let i = 0; i < 3; i++) assert.equal(await summary(), "New worker summary");
+  const wholeWords = "progress ".repeat(46).trimEnd();
+  appendFileSync(prefixed, JSON.stringify(message(`${wholeWords} unfinished`)) + "\n");
+  for (let i = 0; i < 3; i++) assert.equal(await summary(), `${wholeWords}…`);
   assert.deepEqual(scans(), [1, 0]);
 
   const outside = join(f.stateDir, "outside.jsonl");
@@ -1135,9 +1143,12 @@ test("short viewer secrets can overlap display IDs without breaking detail navig
   assert.ok(!transaction.transactionId.includes(secret));
   assert.match(transaction.ref, /^~1\.[A-Za-z0-9_-]+$/);
   const base = `/v1/view/transactions/${encodeURIComponent(transaction.ref)}`;
-  const context = await readJson<{ transaction: { transactionId: string; ref: string } }>(web, `${base}/context`, headers);
+  const context = await readJson<{ transaction: { transactionId: string; shortId: string; ref: string } }>(web, `${base}/context`, headers);
   assert.equal(context.transaction.transactionId, transaction.transactionId);
   assert.equal(context.transaction.ref, transaction.ref);
+  assert.equal(context.transaction.shortId, "[REDACTED]");
+  const list = await readJson<Page<{ shortId: string; ref: string }>>(web, "/v1/view/transactions", headers);
+  assert.equal(list.items.find((item) => item.ref === transaction.ref)?.shortId, "[REDACTED]");
   const timeline = await readJson<Page<{ category: string; transactionId: string; transactionRef: string;
     bucketHour: string; bucketRef: string }>>(web, "/v1/view/timeline", headers);
   const openTransaction = async (ref: string) => {
@@ -1183,7 +1194,7 @@ test("successful viewer login remembers a rotated Keychain relay secret", { skip
   syncBuiltinESMExports();
   t.after(() => { keychain.mock.restore(); syncBuiltinESMExports(); });
   const sharedSecrets = new Set([initial]);
-  // The native wiring rereads the reference and shares the observed value with Discord redaction.
+  // A synchronous provider can still share the observed value with Discord redaction.
   const refresh = () => {
     const secret = resolveSecret("keychain:fixture-relay");
     sharedSecrets.add(secret);
@@ -1557,6 +1568,261 @@ async function openEvents(t: TestContext, web: ConsoleFixture, headers: Record<s
   return { next, disconnect: () => reader.cancel() };
 }
 
+test("the default loopback console serves the page, views and an SSE stream without cookies", async (t) => {
+  const f = storeFixture(t);
+  f.admit("active", `Read-only fixture ${viewer}`);
+  const web = await consoleFixture(t, f.stateDir, { requireViewerAuth: undefined, viewerSecret: () => viewer });
+  const root = await web.request("/");
+  assert.equal(root.status, 200);
+  assert.equal(root.headers.get("set-cookie"), null);
+  assert.equal(root.headers.get("cache-control"), "no-store");
+  assert.match(root.headers.get("content-security-policy") ?? "", /^default-src 'none'; script-src 'nonce-[^']+';/);
+  const markup = await root.text();
+  assert.match(markup, /Durable Agent Console/);
+  assert.doesNotMatch(markup, /<form\b|id="logout"/);
+  const snapshot = await readJson<Snapshot>(web, snapshotPath, {});
+  const stream = await openEvents(t, web, {}, snapshot.streamCursor);
+  assert.equal(await stream.next(), "comment");
+  const raw = await readJson<{ envelope: { description: string } }>(web, "/v1/view/raw/transaction/active", {});
+  assert.equal(raw.envelope.description, "Read-only fixture [REDACTED]");
+  assert.equal((await web.request(snapshotPath, { method: "POST" })).status, 405);
+  assert.equal((await web.request(eventsPath, { headers: { origin: "https://elsewhere.example" } })).status, 403);
+  assert.equal((await web.login()).status, 404);
+  await web.close();
+  assert.equal(await stream.next(), null);
+
+  const withoutReference = await consoleFixture(t, f.stateDir, { requireViewerAuth: false, viewerSecret: undefined });
+  assert.equal((await withoutReference.request("/")).status, 200);
+  await readJson<Snapshot>(withoutReference, snapshotPath, {});
+});
+
+test("default viewing fails closed while the configured viewer secret is unavailable and recovers", async (t) => {
+  const f = storeFixture(t);
+  f.admit("active", `Read-only fixture ${viewer}`);
+  let secret: string | undefined;
+  let throws = true;
+  const web = await consoleFixture(t, f.stateDir, { requireViewerAuth: undefined, viewerSecret: () => {
+    if (throws) throw new Error("fixture secret unavailable");
+    return secret;
+  } });
+
+  async function assertUnavailable(path: string) {
+    const response = await web.request(path);
+    assert.equal(response.status, 503, path);
+    assert.deepEqual(await response.json(), { error: "viewer_unavailable" });
+  }
+  assert.equal((await web.request("/")).status, 200);
+  await assertUnavailable(snapshotPath);
+  await assertUnavailable("/v1/view/raw/transaction/active");
+  await assertUnavailable(eventsPath);
+  throws = false;
+  await assertUnavailable(snapshotPath);
+
+  secret = viewer;
+  const snapshot = await readJson<Snapshot>(web, snapshotPath, {});
+  assert.equal(snapshot.transactions[0].summary, "Read-only fixture [REDACTED]");
+  const events = await openEvents(t, web, {}, snapshot.streamCursor);
+  assert.equal(await events.next(), "comment");
+  await events.disconnect();
+
+  secret = undefined;
+  await assertUnavailable(snapshotPath);
+  await assertUnavailable(eventsPath);
+});
+
+test("default viewing redacts previous and rotated viewer and redaction provider values without login", async (t) => {
+  const f = storeFixture(t);
+  const initialViewer = "viewer-fixture-before";
+  const rotatedViewer = "viewer-fixture-after";
+  const initialExtra = "redaction-fixture-before";
+  const rotatedExtra = "redaction-fixture-after";
+  let currentViewer = initialViewer;
+  let currentExtra = initialExtra;
+  f.admit("active", `Original values ${initialViewer} / ${initialExtra}`);
+  const web = await consoleFixture(t, f.stateDir, { requireViewerAuth: undefined, viewerSecret: () => currentViewer,
+    redactionSecrets: [() => currentExtra] });
+  const first = await readJson<Snapshot>(web, snapshotPath, {});
+  assert.equal(first.transactions[0].summary, "Original values [REDACTED] / [REDACTED]");
+
+  currentViewer = rotatedViewer;
+  currentExtra = rotatedExtra;
+  f.admit("rotated", `Rotated values ${initialViewer} / ${rotatedViewer} / ${initialExtra} / ${rotatedExtra}`);
+  const raw = await readJson<{ envelope: { description: string } }>(web, "/v1/view/raw/transaction/rotated", {});
+  assert.equal(raw.envelope.description, "Rotated values [REDACTED] / [REDACTED] / [REDACTED] / [REDACTED]");
+});
+
+test("authenticated Raw and SSE requests wait for a concurrent login to refresh redaction", async (t) => {
+  const f = storeFixture(t);
+  const initial = "login-redaction-before";
+  const rotated = "login-redaction-after";
+  f.admit("rotated", `Rotated ${initial} / ${rotated}`);
+  let lookup = async () => initial;
+  const viewerProvider = t.mock.fn(() => viewer);
+  const extraProvider = t.mock.fn(() => lookup());
+  const web = await consoleFixture(t, f.stateDir, { viewerSecret: viewerProvider, redactionSecrets: [extraProvider] });
+  const headers = await web.signIn();
+  const snapshot = await readJson<Snapshot>(web, snapshotPath, headers);
+  const started = Promise.withResolvers<void>();
+  const refreshed = Promise.withResolvers<string>();
+  lookup = () => {
+    started.resolve();
+    return refreshed.promise;
+  };
+  viewerProvider.mock.resetCalls();
+  extraProvider.mock.resetCalls();
+
+  const rawPath = "/v1/view/raw/transaction/rotated";
+  const ssePath = `${eventsPath}?cursor=${snapshot.streamCursor}`;
+  const rawStarted = Promise.withResolvers<ServerResponse>();
+  const sseStarted = Promise.withResolvers<ServerResponse>();
+  const requestStart = channel("http.server.request.start");
+  function onRequest(message: unknown) {
+    const { request, response } = message as { request: { url: string }; response: ServerResponse };
+    if (request.url === rawPath) rawStarted.resolve(response);
+    if (request.url === ssePath) sseStarted.resolve(response);
+  }
+  requestStart.subscribe(onRequest);
+  const login = web.login();
+  void login.catch(() => {});
+  type Raw = { envelope: { description: string } };
+  try {
+    await started.promise;
+    const reads = Promise.all([readJson<Raw>(web, rawPath, headers), openEvents(t, web, headers, snapshot.streamCursor)]);
+    void reads.catch(() => {});
+    const [rawResponse, sseResponse] = await Promise.all([rawStarted.promise, sseStarted.promise]);
+    assert.equal(rawResponse.headersSent, false, "Raw must wait for the pending login refresh");
+    assert.equal(sseResponse.headersSent, false, "SSE must wait for the pending login refresh");
+    refreshed.resolve(rotated);
+
+    const [raw, stream] = await reads;
+    assert.equal(await stream.next(), "comment");
+    await stream.disconnect();
+    assert.equal(raw.envelope.description, "Rotated [REDACTED] / [REDACTED]");
+    assert.equal((await login).status, 204);
+    assert.deepEqual([viewerProvider.mock.callCount(), extraProvider.mock.callCount()], [1, 1]);
+  } finally {
+    requestStart.unsubscribe(onRequest);
+    refreshed.resolve(rotated);
+  }
+
+  viewerProvider.mock.resetCalls();
+  extraProvider.mock.resetCalls();
+  const cached = await readJson<Raw>(web, rawPath, headers);
+  assert.equal(cached.envelope.description, "Rotated [REDACTED] / [REDACTED]");
+  assert.deepEqual([viewerProvider.mock.callCount(), extraProvider.mock.callCount()], [0, 0]);
+});
+
+test("async secret refresh coalesces view requests and fails closed before calling other providers", async (t) => {
+  const f = storeFixture(t);
+  const initialViewer = "async-viewer-before";
+  const rotatedViewer = "async-viewer-after";
+  const initialExtra = "async-redaction-before";
+  const rotatedExtra = "async-redaction-after";
+  const initialSummary = `Initial ${initialViewer} / ${initialExtra}`;
+  f.admit("active", initialSummary);
+  let viewerLookup = async () => initialViewer;
+  let extraLookup = async () => initialExtra;
+  const viewerProvider = t.mock.fn(() => viewerLookup());
+  const extraProvider = t.mock.fn(() => extraLookup());
+  const web = await consoleFixture(t, f.stateDir, { requireViewerAuth: false, viewerSecret: viewerProvider,
+    redactionSecrets: [extraProvider] });
+  const snapshot = await readJson<Snapshot>(web, snapshotPath, {});
+  assert.equal(snapshot.transactions[0].summary, "Initial [REDACTED] / [REDACTED]");
+  viewerProvider.mock.resetCalls();
+  extraProvider.mock.resetCalls();
+
+  f.admit("rotated", `Rotated ${initialViewer} / ${rotatedViewer} / ${initialExtra} / ${rotatedExtra}`);
+  const viewerStarted = Promise.withResolvers<void>();
+  const extraStarted = Promise.withResolvers<void>();
+  const viewerResult = Promise.withResolvers<string>();
+  const extraResult = Promise.withResolvers<string>();
+  viewerLookup = () => {
+    viewerStarted.resolve();
+    return viewerResult.promise;
+  };
+  extraLookup = () => {
+    extraStarted.resolve();
+    return extraResult.promise;
+  };
+
+  const eventRequest = Promise.withResolvers<void>();
+  const requestStart = channel("http.server.request.start");
+  function onRequest(message: unknown) {
+    const { request } = message as { request: { url: string } };
+    if (request.url.startsWith(`${eventsPath}?`)) eventRequest.resolve();
+  }
+  requestStart.subscribe(onRequest);
+  const rawPath = "/v1/view/raw/transaction/rotated";
+  const raw = readJson<{ envelope: { description: string } }>(web, rawPath, {});
+  const events = openEvents(t, web, {}, snapshot.streamCursor);
+  const responses = Promise.all([raw, events]);
+  void responses.catch(() => {});
+  try {
+    // Both requests have reached the server while the viewer provider is still pending.
+    await Promise.all([viewerStarted.promise, eventRequest.promise]);
+    assert.equal((await web.request("/")).status, 200);
+    assert.equal(viewerProvider.mock.callCount(), 1);
+    assert.equal(extraProvider.mock.callCount(), 0);
+    viewerResult.resolve(rotatedViewer);
+    await extraStarted.promise;
+    assert.equal((await web.request("/")).status, 200);
+    assert.equal(extraProvider.mock.callCount(), 1);
+  } finally {
+    requestStart.unsubscribe(onRequest);
+    viewerResult.resolve(rotatedViewer);
+    extraResult.resolve(rotatedExtra);
+  }
+  const [result, stream] = await responses;
+  await stream.disconnect();
+  assert.equal(result.envelope.description, "Rotated [REDACTED] / [REDACTED] / [REDACTED] / [REDACTED]");
+  assert.equal(viewerProvider.mock.callCount(), 1);
+  assert.equal(extraProvider.mock.callCount(), 1);
+
+  viewerLookup = async () => { throw new Error("fixture viewer unavailable"); };
+  const blockedExtra = Promise.withResolvers<string>();
+  extraLookup = () => blockedExtra.promise;
+  try {
+    for (const path of [snapshotPath, rawPath, eventsPath]) {
+      const response = await web.request(path);
+      assert.equal(response.status, 503, path);
+      assert.deepEqual(await response.json(), { error: "viewer_unavailable" });
+    }
+    assert.equal(extraProvider.mock.callCount(), 1);
+  } finally {
+    blockedExtra.resolve(rotatedExtra);
+  }
+});
+
+test("transaction list and detail identify separate events for the same PR, including a legacy route receipt", async (t) => {
+  const f = storeFixture(t);
+  const cases = [
+    { id: "11111111-opened", event: "pull_request", action: "opened", generation: 1 },
+    { id: "22222222-comment", event: "issue_comment", action: "created", generation: 4 },
+    { id: "33333333-closed", event: "pull_request", action: "closed", generation: 2 },
+  ];
+  const update = f.events.db.prepare(`UPDATE transactions SET object_kind = 'pull_request', object_number = 2,
+    envelope = ?, generation = ?, updated_at = ? WHERE transactionId = ?`);
+  for (const [index, fixture] of cases.entries()) {
+    const { intent } = f.admit(fixture.id);
+    const envelope = { ...intent.envelope, event: index === 1 ? undefined : { ...intent.event, name: fixture.event, action: fixture.action } };
+    update.run(JSON.stringify(envelope), fixture.generation, time + index, fixture.id);
+    if (index === 1) f.events.route({ ...intent, pointer: { ...intent.pointer, event: fixture.event, action: fixture.action } });
+  }
+  const web = await consoleFixture(t, f.stateDir, { requireViewerAuth: false });
+  type Identity = { triggerEvent: string; generation: number; shortId: string; updatedAt: number };
+  const list = await readJson<Page<Identity & { ref: string; objectNumber: number }>>(web, "/v1/view/transactions", {});
+  assert.equal(list.items.length, 3);
+  for (const [index, fixture] of cases.entries()) {
+    const { ref, objectNumber, ...item } = list.items[2 - index];
+    assert.equal(objectNumber, 2);
+    const expected = { triggerEvent: `${fixture.event}.${fixture.action}`, generation: fixture.generation,
+      shortId: fixture.id.slice(0, 8), updatedAt: time + index };
+    for (const key of Object.keys(expected) as (keyof Identity)[]) assert.equal(item[key], expected[key]);
+    const { transaction } = await readJson<{ transaction: Identity }>(web, `/v1/view/transactions/${ref}/overview`, {});
+    for (const key of Object.keys(expected) as (keyof Identity)[]) assert.equal(transaction[key], expected[key]);
+  }
+});
+
 test("SSE hands off snapshot commits, prefers Last-Event-ID, resyncs, and leaves durable writes running", async (t) => {
   const f = storeFixture(t);
   let tx = f.admit("active").tx;
@@ -1720,7 +1986,7 @@ test("the authenticated UI uses matching nonces and renders external text withou
   // Pagination is driven by the nonce script, so the shell ships no static load-more control.
   assert.ok(!/<form\b|\son\w+\s*=|javascript:/i.test(html));
   assert.deepEqual([...html.matchAll(/<button\b[^>]*>([^<]+)<\/button>/g)].map((match) => match[1]),
-    ["Sign out", "Close details"]);
+    ["退出登录", "Close details"]);
   assert.match(html, /<div id="active-view"[^>]*><\/div>/);
   const source = /<script\b[^>]*>([\s\S]*?)<\/script>/.exec(html)?.[1];
   assert.ok(source);

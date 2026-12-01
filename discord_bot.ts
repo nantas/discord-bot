@@ -136,7 +136,7 @@ async function main() {
   let durable: DurableRuntime | undefined;
   if (nativeSettings && state && githubFetcher) {
     const { config } = nativeSettings;
-    const { createPreviewSecretCache, resolveSecret } = await import("./native_config.ts");
+    const { createPreviewSecretCache, resolveSecretRefAsync } = await import("./native_config.ts");
     const runtimeSecrets = [token, env.MAGPIE_API_KEY?.trim(), githubToken];
     const { relaySecret, viewerSecret, operatorSecret, resolveOperatorCredential, presentationSecrets } =
       createPreviewSecretCache(config.instance, runtimeSecrets);
@@ -178,10 +178,10 @@ async function main() {
     const { startWebConsole } = await import("./web/server.ts");
     shutdown.signal.throwIfAborted();
     webConsole = await startWebConsole({ ...config.global.webListener,
-      viewerSecret, operatorSecret, redactionSecrets: runtimeSecrets,
-      // The transport keeps its startup value; Web login rereads the Keychain-backed reference.
-      relayRedaction: { startupSecret: relaySecret, refresh: config.instance.relay.secretRef.startsWith("keychain:") ? () => {
-        const secret = resolveSecret(config.instance.relay.secretRef);
+      requireViewerAuth: false, viewerSecret, operatorSecret, redactionSecrets: runtimeSecrets,
+      // Keep the startup credential and the current Keychain value in the redaction set.
+      relayRedaction: { startupSecret: relaySecret, refresh: config.instance.relay.secretRef.startsWith("keychain:") ? async () => {
+        const secret = await resolveSecretRefAsync(config.instance.relay.secretRef);
         observedRelaySecrets.add(secret);
         return secret;
       } : undefined },

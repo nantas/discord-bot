@@ -38,6 +38,7 @@ class Element {
   open = false;
   scrollTop = 0;
   clientHeight = 608;
+  className = "";
   attributes = new Map<string, string>();
   listeners = new Map<string, (event: Event) => void>();
   style = { height: "", setProperty() {} };
@@ -82,7 +83,7 @@ class Element {
   close() { this.open = false; }
   focus() {}
   select() { this.selected = true; }
-  getBoundingClientRect() { return { top: 0 }; }
+  getBoundingClientRect() { return { top: 0, height: 0 }; }
 }
 
 type Request = { path: string; signal: AbortSignal; resolve: (value: unknown) => void; fail: (status?: number) => void };
@@ -116,7 +117,7 @@ function uiFixture(detailVisible = true, clipboard?: (text: string) => Promise<v
     document: { createElement: (tag: string) => new Element(tag), getElementById: get },
     EventSource: TestStream, AbortController, URLSearchParams, window: { innerHeight: 1024 },
     navigator: { clipboard: clipboard && { writeText: clipboard } },
-    ResizeObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
     IntersectionObserver: class {
       target?: Element;
       readonly notify: Intersection;
@@ -190,6 +191,9 @@ test("the self-contained console shell preserves the nonce and avoids markup sin
   assert.doesNotMatch(source, /\sstyle\s*=|\son\w+\s*=|javascript:/i);
   assert.doesNotMatch(source, /\b(?:innerHTML|outerHTML|insertAdjacentHTML|createContextualFragment|DOMParser|document\.write|eval|new Function)\b/);
   assert.match(html, /<dialog id="drawer"[\s\S]+<pre id="raw-content"/);
+  assert.doesNotMatch(markup, /id="logout"/);
+  assert.match(renderWebConsolePage(nonce, true), /id="logout"/);
+  assert.doesNotMatch(markup, /\.row(?:\s*>\s*\.card)?\s*\{[^}]*(?:\boverflow\s*:|\bheight\s*:)/);
   for (const name of ["总览与全局时间线", "收件箱与投递", "事务中心", "Bucket 管理", "Raw JSON"]) assert.ok(html.includes(name));
 });
 
@@ -249,6 +253,50 @@ test("copy controls expose selected command text when the clipboard is unavailab
   assert.equal(fallback.selected, true);
   assert.equal(fallback.value, "hc attach space/term-12");
   assert.match(outlet.textContent, /请手动复制/);
+});
+
+test("the window uses measured row heights for visibility and spacers and forgets replaced measurements", () => {
+  const window = createPageWindow<number>(0);
+  window.append(page([1, 2, 3]), null);
+  assert.equal(window.measure(0, 145, 100), true);
+  assert.equal(window.measure(1, 40, 100), true);
+  assert.equal(window.measure(2, 185, 100), true);
+  assert.equal(window.offset(3, 100), 370);
+  assert.deepEqual(window.range(144, 41, 100), { first: 0, past: 2, firstVisible: 0, pastVisible: 2 });
+  assert.equal(window.indexAt(185, 100), 2);
+  window.replaceFrom(1);
+  window.append(page([4, 5]), null);
+  assert.equal(window.offset(3, 100), 345);
+});
+
+test("transactions show identity in the listing and header with all scene actions together", async () => {
+  const f = uiFixture();
+  const cases = ["pull_request.opened", "issue_comment.created", "pull_request.closed"].map((triggerEvent, index) =>
+    ({ ...tx, ref: `tx${index}`, triggerEvent, generation: index + 1, shortId: `test000${index}`, updatedAt: hour }));
+  await openView(f, "事务中心", "transactions?status=all&limit=30", page(cases));
+  const sidebar = f.viewport("事务中心");
+  assert.ok(sidebar.attributes.has("data-fit-list"));
+  const cards = sidebar.all((node) => node.tag === "article");
+  for (const [index, entry] of cases.entries()) {
+    assert.ok(cards[index].textContent.includes(entry.triggerEvent));
+    assert.ok(cards[index].textContent.includes(`gen ${entry.generation}#${entry.shortId}`));
+    assert.match(cards[index].querySelector("time").textContent, /03:00:00 UTC$/);
+  }
+  f.click("查看详情", cards[1]);
+  f.take("transactions/tx1/overview").resolve({ ...transactionDetails, transaction: cases[1], rawUrl,
+    links: { githubUrl, discordUrl, terminal: "space/worker", workspace: "/work tree" } });
+  await f.paint();
+  const header = f.get("active-view").all((node) => node.tag === "article").find((node) => node.querySelector("h2"))!;
+  assert.match(header.textContent, /issue_comment\.createdgen 2#test0001.*03:00:00 UTC/);
+  const bar = header.all((node) => node.className?.includes("scene-actions"))[0];
+  assert.deepEqual(bar.all((node) => ["a", "button"].includes(node.tag)).map((node) => node.textContent),
+    ["前往 GitHub", "前往 Discord", "复制 hc attach", "复制工作区路径", "复制 cd 命令", "Raw JSON"]);
+  f.take("transactions/tx1/transcript?limit=30").resolve({ ...page([{ type: "session", kind: "session" },
+    { type: "message", role: "assistant", message: { content: "Worker reply" } }]), sessions: [] });
+  await f.paint();
+  const chat = f.viewport("Worker 对话");
+  assert.equal(chat.all((node) => node.tag === "article").length, 1);
+  assert.match(chat.textContent, /Worker reply/);
 });
 
 test("the active window evicts payloads while scrolling through 1,500 items and clears on disposal", () => {

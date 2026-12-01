@@ -9,10 +9,48 @@ export function createPageWindow<T>(overscan = 8) {
   let nextCursor: string | null = null;
   let started = false;
   const lifetime = new AbortController();
+  const heights = new Map<number, number>();
+  let offsets: { index: number; delta: number }[] | undefined;
+
+  function measure(index: number, height: number, estimate: number) {
+    if (!(height > 0) || (heights.get(index) ?? 0) === height - estimate) return false;
+    if (height === estimate) heights.delete(index);
+    else heights.set(index, height - estimate);
+    offsets = undefined;
+    return true;
+  }
+
+  function offset(index: number, estimate: number) {
+    if (!offsets) {
+      let delta = 0;
+      offsets = [...heights].sort(([left], [right]) => left - right).map(([row, change]) => ({ index: row, delta: delta += change }));
+    }
+    let low = 0;
+    let high = offsets.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (offsets[middle].index < index) low = middle + 1;
+      else high = middle;
+    }
+    return index * estimate + (offsets[low - 1]?.delta ?? 0);
+  }
+
+  function indexAt(position: number, estimate: number) {
+    let low = 0;
+    let high = end;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (offset(middle, estimate) <= position) low = middle;
+      else high = middle - 1;
+    }
+    return low;
+  }
 
   function range(scrollTop: number, height: number, rowHeight: number) {
-    const firstVisible = Math.floor(scrollTop / rowHeight);
-    const pastVisible = Math.ceil((scrollTop + height) / rowHeight);
+    const firstVisible = indexAt(scrollTop, rowHeight);
+    const bottom = scrollTop + height;
+    const last = indexAt(bottom, rowHeight);
+    const pastVisible = Math.min(end, last + Number(offset(last, rowHeight) < bottom));
     return {
       first: Math.min(end, Math.max(0, firstVisible - overscan)),
       past: Math.min(end, pastVisible + overscan),
@@ -53,17 +91,21 @@ export function createPageWindow<T>(overscan = 8) {
   function replaceFrom(first: number) {
     pages = pages.filter((page) => page.first < first);
     end = first;
+    for (const index of heights.keys()) if (index >= first) heights.delete(index);
+    offsets = undefined;
   }
 
   function clear() {
     pages = [];
+    heights.clear();
+    offsets = undefined;
     end = 0;
     nextCursor = null;
     started = false;
   }
 
   return {
-    signal: lifetime.signal, range, append, trim, items, refreshAnchor, replaceFrom, clear,
+    signal: lifetime.signal, range, measure, offset, indexAt, append, trim, items, refreshAnchor, replaceFrom, clear,
     get end() { return end; },
     get first() { return pages[0]?.first ?? end; },
     get loaded() { return end - (pages[0]?.first ?? end); },

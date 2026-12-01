@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createPublicKey, generateKeyPairSync } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { openNativeState, readNativeConfig, resolveSecret, trustedPath } from "./native_config.ts";
+import { createPreviewSecretCache, openNativeState, readNativeConfig, resolveSecret, trustedPath } from "./native_config.ts";
 
 const guild = "123456789012345678";
 const channel = "123456789012345679";
@@ -97,6 +98,30 @@ test("loads the strict layers, canonical paths, normalized repositories and the 
   writeFileSync(f.globalPath, JSON.stringify({ ...f.global, transaction }));
   assert.equal(readNativeConfig(f.path).global.transaction.approvalTimeoutSeconds, undefined);
   assert.equal(resolveSecret(f.instance.discord.secretRef, { C1_DISCORD: secret }), secret);
+});
+
+test("native loopback viewer credentials are optional and operator authentication can stand alone", (context) => {
+  const f = fixture(context);
+  const { web: _legacyWeb, ...instance } = f.instance;
+  const operatorSecretRef = "env:C1_CONSOLE_OPERATOR";
+  for (const [name, value] of [["C1_CONSOLE_OPERATOR", secret], ["C1_CONSOLE_RELAY", relayToken]]) {
+    const previous = process.env[name];
+    context.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+    process.env[name] = value;
+  }
+  const relay = { ...instance.relay, secretRef: "env:C1_CONSOLE_RELAY" };
+  for (const webConfig of [{}, { operatorSecretRef }]) {
+    writeFileSync(f.path, JSON.stringify({ ...instance, relay, web: webConfig }));
+    const { instance: config } = readNativeConfig(f.path);
+    assert.deepEqual(config.web, webConfig);
+    const credentials = createPreviewSecretCache(config, []);
+    assert.equal(credentials.viewerSecret, undefined);
+    assert.equal(credentials.resolveOperatorCredential?.(), "operatorSecretRef" in webConfig ? secret : undefined);
+    assert.ok(credentials.presentationSecrets()?.includes(relayToken));
+  }
 });
 
 test("rejects unknown fields at nested levels in each layer, omitting both field and value", (context) => {
@@ -237,7 +262,9 @@ test("isolates state locks and refuses linked SQLite files", (context) => {
   assert.throws(() => openNativeState(f.stateDir), /不安全的状态文件/);
 });
 
-function childFixture(f: ReturnType<typeof fixture>) {
+async function childFixture(f: ReturnType<typeof fixture>) {
+  // The child exercises default viewing without a configured viewer credential.
+  writeFileSync(f.path, JSON.stringify({ ...f.instance, web: {} }));
   const home = join(f.directory, "home");
   const registry = join(home, ".pi", "agent");
   mkdirSync(registry, { recursive: true, mode: 0o700 });
@@ -273,6 +300,7 @@ esac
     const keys = ${JSON.stringify(publicKeys)};
     const channel = ${JSON.stringify(channel)};
     const guild = ${JSON.stringify(guild)};
+    const loopbackFetch = globalThis.fetch;
     globalThis.fetch = async (input, options) => {
       const url = new URL(input);
       const auth = new Headers(options.headers).get('authorization');
@@ -375,6 +403,14 @@ esac
       };
       if (mode === 'discord-error') throw new Error(discordToken);
       if (mode === 'legacy-login-error') throw new Error('legacy fake login diagnostic');
+      const consoleUrl = 'http://127.0.0.1:' + process.env.C1_WEB_PORT;
+      const home = await loopbackFetch(consoleUrl, { signal: AbortSignal.timeout(2000) });
+      assert.equal(home.status, 200);
+      assert.equal(home.headers.get('set-cookie'), null);
+      assert.doesNotMatch(await home.text(), /id="logout"|<form\\b/);
+      const snapshot = await loopbackFetch(consoleUrl + '/v1/view/snapshot', { signal: AbortSignal.timeout(2000) });
+      assert.equal(snapshot.status, 200);
+      await snapshot.json();
       this.emit(Events.ClientReady, {
         channels: { fetch: async (id) => ({ id, isSendable: () => true, isDMBased: () => false, guildId: guild }) },
         guilds: { fetch: async () => ({ commands: { fetch: async () => new Map() } }) },
@@ -382,8 +418,23 @@ esac
     };
     Client.prototype.destroy = async function () { console.log('fake Discord disconnected'); };
   `);
+  // Reserve two distinct loopback ports together, then release them before starting the child.
+  // The deployed LaunchAgent can own the default ports while the runtime tests run.
+  const listeners = [createServer(), createServer()];
+  try {
+    const [webPort, callbackPort] = await Promise.all(listeners.map((listener) => new Promise<number>((resolve, reject) => {
+      listener.once("error", reject);
+      listener.listen(0, "127.0.0.1", () => resolve((listener.address() as AddressInfo).port));
+    })));
+    f.global.webListener.port = webPort;
+    f.global.callbackListener.port = callbackPort;
+    writeFileSync(f.globalPath, JSON.stringify(f.global));
+  } finally {
+    await Promise.all(listeners.map((listener) => new Promise<void>((resolve) => listener.close(() => resolve()))));
+  }
   const args = ["--import", preload, entry, "--instance", f.path];
-  const options = (mode: string) => ({ cwd: f.directory, env: { HOME: home, USERPROFILE: home, PATH: `${tools}:/usr/bin:/bin`, C1_MODE: mode, C1_DISCORD: discordToken, C1_MAGPIE: magpieKey, C1_RELAY: relayToken } });
+  const options = (mode: string) => ({ cwd: f.directory, env: { HOME: home, USERPROFILE: home, PATH: `${tools}:/usr/bin:/bin`, C1_MODE: mode,
+    C1_DISCORD: discordToken, C1_MAGPIE: magpieKey, C1_RELAY: relayToken, C1_WEB_PORT: String(f.global.webListener.port) } });
   return { args, options };
 }
 
@@ -406,7 +457,7 @@ function seedLegacyFeed(f: ReturnType<typeof fixture>) {
   return path;
 }
 
-async function runUntil(args: string[], options: ReturnType<ReturnType<typeof childFixture>["options"]>, marker: string, finish: NodeJS.Signals) {
+async function runUntil(args: string[], options: ReturnType<Awaited<ReturnType<typeof childFixture>>["options"]>, marker: string, finish: NodeJS.Signals) {
   const child = spawn(process.execPath, args, options);
   let stdout = "";
   let stderr = "";
@@ -429,7 +480,7 @@ async function runUntil(args: string[], options: ReturnType<ReturnType<typeof ch
 test("native process recovers the same legacy announcement after process death, then drains SIGTERM and SIGINT", async (context) => {
   const f = fixture(context);
   const database = seedLegacyFeed(f);
-  const { args, options } = childFixture(f);
+  const { args, options } = await childFixture(f);
   const marker = `fake send ${id.slice(0, 24)}`;
   const first = await runUntil(args, options("crash"), marker, "SIGKILL");
   assert.equal(first.signal, "SIGKILL", first.stderr);
@@ -457,7 +508,7 @@ test("native process recovers the same legacy announcement after process death, 
 
 test("native process ACKs the relay page and hands a frozen REVIEW intent to the durable transaction store", async (context) => {
   const f = fixture(context);
-  const { args, options } = childFixture(f);
+  const { args, options } = await childFixture(f);
   const result = await runUntil(args, options("relay"), "fake PR read complete", "SIGTERM");
   assert.equal(result.code, 0, result.stderr);
   using db = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
@@ -476,7 +527,7 @@ test("native process ACKs the relay page and hands a frozen REVIEW intent to the
 
 test("native process routes a verified unmatched issue to Discord with a stable nonce", async (context) => {
   const f = fixture(context);
-  const { args, options } = childFixture(f);
+  const { args, options } = await childFixture(f);
   const result = await runUntil(args, options("notify"), "fake event notification complete", "SIGTERM");
   assert.equal(result.code, 0, result.stderr);
   using db = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
@@ -484,8 +535,8 @@ test("native process routes a verified unmatched issue to Discord with a stable 
   assert.equal(db.prepare("SELECT channel_id FROM discord_message_mappings WHERE message_id = 'fake-event-notification'").get()?.channel_id, "fake-day-anchor");
 });
 
-test("native startup rejects an uncovered review installation and suppresses credential-bearing adapter failures", (context) => {
-  const { args, options } = childFixture(fixture(context));
+test("native startup rejects an uncovered review installation and suppresses credential-bearing adapter failures", async (context) => {
+  const { args, options } = await childFixture(fixture(context));
   for (const [mode, expected] of [
     ["wrong-app", /GitHub App 身份验证失败/],
     ["denied", /未在配置仓库中有效安装/],
@@ -500,8 +551,8 @@ test("native startup rejects an uncovered review installation and suppresses cre
   }
 });
 
-test("native startup never declares readiness when GitHub denies the required read token", (context) => {
-  const { args, options } = childFixture(fixture(context));
+test("native startup never declares readiness when GitHub denies the required read token", async (context) => {
+  const { args, options } = await childFixture(fixture(context));
   const result = spawnSync(process.execPath, args, { ...options("mint-denied"), encoding: "utf8", timeout: 5_000 });
   assertNoCredentials(result.stdout, result.stderr);
   assert.equal(result.status, 1, result.stderr || String(result.error));
@@ -510,8 +561,8 @@ test("native startup never declares readiness when GitHub denies the required re
   assert.doesNotMatch(result.stdout, /discord-project-bot ready/);
 });
 
-test("legacy environment startup preserves Discord login diagnostics", (context) => {
-  const { args, options } = childFixture(fixture(context));
+test("legacy environment startup preserves Discord login diagnostics", async (context) => {
+  const { args, options } = await childFixture(fixture(context));
   const childOptions = options("legacy-login-error");
   const result = spawnSync(process.execPath, args.slice(0, 3), {
     ...childOptions,
@@ -527,7 +578,7 @@ test("legacy environment startup preserves Discord login diagnostics", (context)
 
 test("SIGTERM cancels App startup before opening Discord or SQLite", async (context) => {
   const f = fixture(context);
-  const { args, options } = childFixture(f);
+  const { args, options } = await childFixture(f);
   const result = await runUntil(args, options("interrupted"), "fake app waiting", "SIGTERM");
   assert.equal(result.code, 0, result.stderr);
   assert.doesNotMatch(result.stdout, /discord-project-bot ready|已打开 Pi Durable/);
