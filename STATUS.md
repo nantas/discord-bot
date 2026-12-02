@@ -14,19 +14,22 @@ PR #22 已合入 `main`（`044f6fb`），完成未完成事务退出码 0 或 66
 - Ops-2：本机 macOS Aqua LaunchAgent `com.nantas.discord-bot` 已平滑升级至 `044f6fb`，并原地完成真实 SQLite `counts_slot` 迁移，`env:` 密钥保存在仓库外。
 - Ops-3：已在私有测试仓 `nantas/durable-agent-e2e-sandbox` 完成 #1–#5 全链路实机验收，涵盖 Discord 按钮与 GitHub 原生 PR Review 双入口审批收敛、按钮自动置灰、跨 UTC 小时与跨日线程轮转、租约释放、12,378+ 条真实心跳折叠与 SSE 观察。
 
+[#23 自动回收 `durable-*` Herdr 终端](https://github.com/nantas/discord-bot/issues/23) 已在 `feat/durable-terminal-cleanup` 分支实现并通过本地验证，覆盖 `completed` 心跳返回 `200`、包装器优雅退出、按 `created_ms` 核验实例的 `runner_cleanup_queue` 自动回收、旧库幂等迁移与回归测试。协议已同步更新，合入和本机 LaunchAgent 升级待授权。 [控制与执行协议](docs/architecture/control-execution-protocol.md#herdr-终端回收)
+
 ## 已验证基线
 
 | 项目 | 结果 |
 | --- | --- |
 | 仓库 | `nantas/discord-bot` |
-| HEAD | `044f6fb`（PR #22 合入后的 `main`；本机 LaunchAgent 已平滑升级运行）。 |
+| `main` HEAD | `41e1eca`（PR #24 合入后）。 |
+| 本机 LaunchAgent | `044f6fb`（PR #22 合入后部署，后续升级待授权）。 |
 | Node.js / npm | `v24.22.1` / `11.19.1` |
 | Herdr / Pi | `hc 0.1.22` / `pi 1.7.0` |
 | 核心依赖 | `@earendil-works/pi-durable` 1.6.1、`discord.js` 14.28.1 |
 
 ## 接手指南
 
-1. [#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6) 是当前唯一开放的主线工单，已完成基于 `44b1df3` 的只读差距审计，优先项为工作仓 v1 入口和执行、审查两角色硬门禁；实施与联调等待跨仓及真实环境授权。仓内入口见 [bot-mode](.agents/skills/bot-mode/SKILL.md)。
+1. [#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6) 是下一项待推进的主线工单，已完成基于 `44b1df3` 的只读差距审计，优先项为工作仓 v1 入口和执行、审查两角色硬门禁；实施与联调等待跨仓及真实环境授权。仓内入口见 [bot-mode](.agents/skills/bot-mode/SKILL.md)。
 2. [#11 测试仓验证](https://github.com/nantas/discord-bot/issues/11) 已关闭；实机观察到两项非阻塞运维备注：跨海 Webhook 偶发 10 秒超时，以及非致命 `Discord 审批回复失败` 日志。 [实机验收证据](https://github.com/nantas/discord-bot/issues/11#issuecomment-7318507703)
 3. #15 已由 PR #20 关闭。后续控制台变更合入前，使用 `verify-web-console` 在真实 Chrome 中验证桌面和移动端流程并保留证据。 [#15](https://github.com/nantas/discord-bot/issues/15) · [浏览器验证入口](.agents/skills/verify-web-console/SKILL.md)
 4. 小时 Bucket 对话 `entries` 缺少生产写入器，待单列工单跟踪。该缺口不阻塞 #6 业务闭环，但影响真实 Bucket 聊天签收；实现前须明确入账消息映射。

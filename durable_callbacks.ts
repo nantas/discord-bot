@@ -193,7 +193,8 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
     const binding: Target = { transactionId: text(data.transactionId), role: data.role, sessionId: text(data.sessionId), generation: data.generation };
     const requestId = text(data.requestId);
     const tx = runtime.store.authenticate(binding, token, scope);
-    const evidence = runtime.store.hasCallback(tx.transactionId, requestId) ? {} : await verify(runtime, scope, tx, data);
+    const evidence = tx.status === "completed" || tx.status === "waiting-human" || runtime.store.hasCallback(tx.transactionId, requestId)
+      ? {} : await verify(runtime, scope, tx, data);
     shutdown.throwIfAborted();
     const receipt = runtime.store.callback(binding, token, scope, requestId, canonical(data),
       (current) => apply(runtime, scope, current, requestId, data, evidence));

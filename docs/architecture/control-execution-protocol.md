@@ -117,7 +117,9 @@
 | `/v1/callbacks/phase` | `version`、`phase`、`status`、`summary`，可带 `checkpoint`、`heartbeat`、`effect` 和已持久接收的 `approvalRequestId`。审查会话可单独提交 `review`，含 `operation`（`claim`、`begin` 或 `receipt`）、PR `number`、`headSha`，确认时带 `reviewId`。 | 比较当前版本后更新事务与台账，或访问按仓 ID、PR 与 SHA 共享的审查登记。终结前须处理待确认的副作用及审批。 |
 | `/v1/callbacks/deliveries/ack` | `deliveryId`、`eventKey` 及原投递 `deliveryRequestId` 均须匹配发往该角色、会话与代际的投递。主会话可单独提供 `approvalRequestId` 确认审批决定或撤销通知，包括等待另一项审批期间。 | 仅确认指定投递并返回接收收据。 |
 | `/v1/callbacks/approvals` | `question` 和 `scope`。`work` 适用于事务工作范围，`pr-review` 允许正式 GitHub review 参与当前 PR 决定。 | 返回持久 `approvalId` 和版本。 |
-| `/v1/callbacks/heartbeat` | 当前事务、角色、会话与代际。 | 返回续租时点以及当前 Phase、状态和版本。 |
+| `/v1/callbacks/heartbeat` | 当前事务、角色、会话与代际。 | 运行中的事务续租并返回 `200`，响应为 `{ leaseUntil, version, phase, status }`。 |
+
+事务进入 `completed` 后，鉴权通过且 `requestId` 没有历史收据的心跳返回 `200`，响应为 `{ leaseUntil: null, version, phase, status: "completed" }`。该请求不续租、不写入 `callback_receipts`，也不更新小时 Bucket。已有收据的 `requestId` 仍按原规则重放，载荷冲突返回 `409 callback_request_conflict`。`waiting-human` 的新心跳返回 `409 transaction_not_running`，但已有退出收据的主 runner 仍适用原宽限规则。`handoff` 撤销的旧代能力返回 `401 invalid_capability`。在 `completed` 或 `waiting-human` 状态，鉴权通过的新写入回调返回 `409 transaction_not_running`。
 
 命名 Phase 以可恢复边界为准，例如「回源」「实施」「独立审查」「等待审批」「返工」「收尾」。状态与 Phase 和证据同时提交。Web 与 Discord 在提交后读取。网络故障时，工作仓保留未确认回调的请求 ID 并重送原载荷。
 
@@ -144,6 +146,14 @@ GitHub 原生动作经 Webhook、`relay/` 和 EventBus 进入本机。正式 PR 
 - 缺少可用 checkpoint、旧 runner 状态不明或无法安全接管时，保留事件与原匹配，显示「等待恢复」。本机操作者通过回调监听端口的 `POST /v1/operator/transactions/retry` 提交 `transactionId`、当前 `generation`、`version` 和 `evidence`。配置 `web.operatorSecretRef` 后，该端点接受其对应的 Bearer 凭据。操作员凭据必须与 `web.secretRef` 对应的只读 viewer 凭据不同。请求可带 `reconciled` JSON 对象，键为当前事务未结算的副作用 `key`，值为核实收据字符串。键和值均须包含非空白字符且不得含 NUL，长度上限分别为 256 和 8,000 个 UTF-16 代码单元，不符合时返回 `400 invalid_callback`。此映射只接受 `work` 和 `runner-launch` 类型的副作用。任何一项校验失败时整批回滚。审计记录保留操作身份、原阻塞状态及已对账收据。审查发布结果未知时，先按配置 App、仓、PR、SHA 和标识查询 GitHub。已发布则落盘实际 review ID，确认未发布且旧发布会话已停止才释放认领。等待审批的会话保留租约和投递绑定，审批决议在重新取得执行并发名额后推进。
 - 调用 `hc`、GitHub 或 Discord 前持久化副作用意图、稳定请求 ID 和对账线索。超时先查原会话、对象、head、review 记录或发送回执，再从已提交 checkpoint 继续。新 owner 接手前确认旧 runner 已失效，防止并发重复写入。已证明安全或有幂等保证的动作才重放。无法判明结果时保留原事务并 `escalate`，禁止盲重发。
 - 重启恢复本地收件、未确认投递、待决审批和未完事务。已接收事件即使 ACK 丢失也由 Delivery 吸收。已结束事务移出 Active Ledger，历史收据仍服务去重。Pi Durable 会话恢复和外部执行工具恢复各自通过持久证据关联。 [运行时与恢复边界](repo://my-wiki/20-synthesis/design-docs/durable-agents/architecture/runtime-model.md)
+
+### Herdr 终端回收
+
+runner 包装器（`durable_runner_child.ts`）收到心跳 `200` 且 `status` 为 `completed`，或 `401 invalid_capability` 时，向 Pi 进程发送 `SIGTERM`，并在有限宽限期后对仍未退出的进程发送 `SIGKILL`。`409`、`5xx`、超时或网络错误均保留运行中的进程。
+
+控制面在提交 `completed`、`handoff` 或 `runner-crash` 退出收据的同一 SQLite 事务中，将相关终端登记到独立于 `transaction_effects` 的 `runner_cleanup_queue`，按 `(transactionId, generation, role, terminal)` 去重。完成和换代可以关闭存活终端再移除退出记录，崩溃收据只登记 `remove-finished`，仅移除已退出的终端。`waiting-human` 保留仍存活的终端供操作者检查。
+
+回收只操作已确认归属的 `durable-*` 终端，要求 `cwd` 精确匹配，并核对已持久化的 Herdr `created_ms`。旧记录缺少实例时间时，须能从 Herdr 名称确认归属。对 Herdr 返回的无名已退出终端，须同时具备持久化的 `durable-*` 名称和匹配的 `created_ms`，否则跳过。回收与审查会话绑定协调，保护已绑定的实例，并在回收开始时阻止同一终端的新绑定。 [#23](https://github.com/nantas/discord-bot/issues/23)
 
 ## dwbonk-design 接入清单
 

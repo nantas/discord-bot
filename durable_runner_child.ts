@@ -35,21 +35,55 @@ const prompt = readFileSync(new URL("./prompts/durable-dispatch.md", import.meta
 args.push("--", `${prompt}\n\n${JSON.stringify({ entrySkill: skill, ...input.input, resumed: resume }, null, 2)}`);
 const worker = spawn(input.piBin ?? "pi", args, { stdio: "inherit", env });
 const stop = new AbortController();
-const timer = setInterval(() => {
-  void fetch(`${callbackUrl}/v1/callbacks/heartbeat`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: JSON.stringify({ transactionId, sessionId, generation, role, requestId: randomUUID() }),
-    signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5_000)]),
-  }).then((response) => response.body?.cancel()).catch(() => {});
-}, heartbeatSeconds * 1000);
+const configuredGrace = Number(process.env.DURABLE_EXIT_GRACE_MS);
+const graceMs = Number.isInteger(configuredGrace) && configuredGrace > 0 && configuredGrace <= 2_147_483_647 ? configuredGrace : 5_000;
+let inFlight = false;
+let cleanShutdown = false;
+let graceTimer: NodeJS.Timeout | undefined;
+
+function stopHeartbeat() {
+  clearInterval(timer);
+  stop.abort();
+}
+
+async function heartbeat() {
+  if (inFlight) return;
+  inFlight = true;
+  try {
+    const response = await fetch(`${callbackUrl}/v1/callbacks/heartbeat`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ transactionId, sessionId, generation, role, requestId: randomUUID() }),
+      signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5_000)]),
+    });
+    if (response.status !== 200 && response.status !== 401) {
+      await response.body?.cancel();
+      return;
+    }
+    const body = await response.json();
+    const terminal = response.status === 200 ? body?.status === "completed" : body?.error === "invalid_capability";
+    if (!terminal || stop.signal.aborted || worker.exitCode !== null || worker.signalCode !== null) return;
+    cleanShutdown = true;
+    stopHeartbeat();
+    worker.kill("SIGTERM");
+    graceTimer = setTimeout(() => {
+      if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+    }, graceMs).unref();
+  } catch { /* A failed or malformed heartbeat does not end a worker session. */ }
+  finally { inFlight = false; }
+}
+
+const timer = setInterval(() => { void heartbeat(); }, heartbeatSeconds * 1000);
 for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
-  process.on(signal, () => { worker.kill(signal); });
+  process.on(signal, () => { if (!cleanShutdown) worker.kill(signal); });
 }
 worker.once("error", (error: NodeJS.ErrnoException) => {
   console.error("durable_pi_spawn_failed", error.code);
   process.exitCode = error.code === "ENOENT" ? 127 : 1;
-  stop.abort();
-  clearInterval(timer);
+  stopHeartbeat();
 });
-worker.once("exit", (code) => { process.exitCode = code ?? 1; stop.abort(); clearInterval(timer); });
+worker.once("exit", (code) => {
+  clearTimeout(graceTimer);
+  process.exitCode = code ?? (cleanShutdown ? 0 : 1);
+  stopHeartbeat();
+});
