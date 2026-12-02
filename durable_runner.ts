@@ -8,12 +8,20 @@ import { stableKey, type Workflow } from "./event_router.ts";
 import type { Transaction } from "./durable_store.ts";
 
 export type RunnerProbe = "live" | "offline" | "exited" | "session-unrecoverable" | "unavailable" | "unknown" | { exitCode: number };
-export type RunnerStart = { terminal: string } | "unavailable" | "unknown";
+export type RunnerStart = { terminal: string; createdMs?: number } | "unavailable" | "unknown";
 export type RunnerLaunch = {
   tx: Transaction; workflow: Workflow; name: string; resume: boolean; token: string; callbackUrl: string; heartbeatSeconds: number;
   ghProfile: string; secretNames: readonly string[];
 };
+export type RunnerCleanupTarget = { terminal: string; terminalName: string | null; terminalCreatedMs: number | null; workspace: string };
+export type RunnerCleanupObservation = { state: "live" | "finished"; name?: string; createdMs?: number };
+type RunnerCleanupOptions = { signal?: AbortSignal; authorize?: (observed: RunnerCleanupObservation) => boolean };
+export type RunnerCleanupMode = "close" | "remove-finished";
+export type RunnerCleanupResult = { status: "removed" | "skipped" | "unavailable" } | { status: "killed"; observedName?: string };
+
 export interface DurableRunner {
+  cleanup?(target: RunnerCleanupTarget, mode: RunnerCleanupMode, options?: RunnerCleanupOptions): Promise<RunnerCleanupResult>;
+  identify?(terminal: string, workspace: string, signal?: AbortSignal): Promise<{ terminalName: string; createdMs?: number } | null>;
   inspect(tx: Transaction, signal?: AbortSignal): Promise<RunnerProbe>;
   sessionExists(tx: Transaction): Promise<boolean>;
   find(name: string, signal?: AbortSignal): Promise<RunnerStart | "absent">;
@@ -23,7 +31,10 @@ export interface DurableRunner {
 
 const exec = promisify(execFile);
 const launcher = fileURLToPath(new URL("./durable_runner_child.ts", import.meta.url));
-type Terminal = { address: string; name?: string; state: "live" | "finished"; cwd?: string; status?: string; exit_code?: number };
+type Terminal = { address: string; name?: string; state: "live" | "finished"; cwd?: string; status?: string; exit_code?: number; created_ms?: number };
+const terminalAddress = /^t[0-9a-z]+$/;
+const durableName = (name: unknown): name is string => typeof name === "string" && /^durable-/.test(name);
+const terminalCreatedMs = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 export const piSessionUnrecoverableExit = 66;
 
 export function runnerName(effectKey: string) { return `durable-${effectKey.slice(0, 24)}`; }
@@ -76,7 +87,7 @@ export function piSessionFile(directory: string, sessionId: string, workspace: s
   }
 }
 
-export function openHcRunner(stateDir: string, dispatchTimeoutMs: number): DurableRunner {
+export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin = "hc"): DurableRunner & Required<Pick<DurableRunner, "cleanup">> {
   const root = join(stateDir, "worker-sessions");
   mkdirSync(root, { mode: 0o700, recursive: true });
   const stat = lstatSync(root);
@@ -90,7 +101,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number): Durab
   }
   const sessionDir = (tx: Transaction) => join(root, stableKey("worker-session", tx.transactionId));
   async function hc(args: string[], signal?: AbortSignal) {
-    return (await exec("hc", args, { timeout: dispatchTimeoutMs, signal, maxBuffer: 2 * 1024 * 1024,
+    return (await exec(hcBin, args, { timeout: dispatchTimeoutMs, signal, maxBuffer: 2 * 1024 * 1024,
       env: { ...process.env, PATH: runnerPath().join(delimiter) } })).stdout;
   }
   async function terminals(signal?: AbortSignal): Promise<Terminal[] | "unavailable" | "offline" | "unknown"> {
@@ -110,6 +121,50 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number): Durab
   }
   const active = (terminal: Terminal) => terminal.state === "live" && terminal.status !== "blocked";
   return {
+    async identify(terminal, workspace, signal) {
+      if (!terminalAddress.test(terminal) || !workspace) return null;
+      const list = await terminals(signal);
+      const entry = Array.isArray(list) && list.find(({ address }) => address === terminal);
+      if (!entry || entry.state !== "live" || entry.cwd !== workspace || !durableName(entry.name)) return null;
+      return { terminalName: entry.name, createdMs: terminalCreatedMs(entry.created_ms) };
+    },
+    async cleanup({ terminal, terminalName, terminalCreatedMs: expectedCreation, workspace }, mode, { signal, authorize } = {}) {
+      if (!terminalAddress.test(terminal) || !workspace || terminalName !== null && !durableName(terminalName)) {
+        return { status: "skipped" };
+      }
+      const list = await terminals(signal);
+      if (!Array.isArray(list)) return { status: "unavailable" };
+      const entry = list.find(({ address }) => address === terminal);
+      if (!entry) return { status: "removed" };
+      const createdMs = terminalCreatedMs(entry.created_ms);
+      if (entry.cwd !== workspace || expectedCreation !== null && createdMs !== expectedCreation ||
+        entry.state === "live" && mode === "remove-finished") return { status: "skipped" };
+      const matches = entry.state === "finished" && entry.name === undefined
+        ? terminalName !== null && expectedCreation !== null
+        : durableName(entry.name) && (terminalName === null || entry.name === terminalName);
+      if (!matches) return { status: "skipped" };
+      signal?.throwIfAborted();
+      if (authorize && !authorize({ state: entry.state, name: entry.name, createdMs })) return { status: "skipped" };
+      try {
+        if (entry.state === "live") {
+          await hc(["kill", terminal], signal);
+          return { status: "killed", observedName: entry.name };
+        }
+        await hc(["rm", terminal], signal);
+        return { status: "removed" };
+      } catch {
+        // The wrapper or another cleanup may have won the race after the listing.
+        const current = await terminals(signal);
+        if (Array.isArray(current)) {
+          const remaining = current.find(({ address }) => address === terminal);
+          if (!remaining) return { status: "removed" };
+          if (entry.state === "live" && remaining.state === "finished" && remaining.cwd === workspace &&
+            (createdMs === undefined || remaining.created_ms === createdMs) &&
+            (remaining.name === undefined || remaining.name === entry.name)) return { status: "killed", observedName: entry.name };
+        }
+        return { status: "unavailable" };
+      }
+    },
     async inspect(tx, signal) {
       if (!tx.terminal) return "exited";
       const list = await terminals(signal);
@@ -118,6 +173,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number): Durab
       const liveNameMatch = list.find(({ state, name }) => state === "live" && name === tx.terminalName);
       if (liveNameMatch && liveNameMatch.address !== tx.terminal) return "unknown";
       if (!addressMatch) return "exited";
+      if (tx.terminalCreatedMs !== null && terminalCreatedMs(addressMatch.created_ms) !== tx.terminalCreatedMs) return "unknown";
       if (addressMatch.state === "finished") {
         // hc 0.1.22 omits the name from finished records. When provided it must still match.
         if (addressMatch.cwd !== tx.workspace || addressMatch.name !== undefined && addressMatch.name !== tx.terminalName) return "unknown";
@@ -136,7 +192,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number): Durab
       const list = await terminals(signal);
       if (!Array.isArray(list)) return list === "unavailable" ? list : "unknown";
       const terminal = list.find((candidate) => (candidate.name === name || candidate.address === name) && candidate.state === "live");
-      return terminal ? { terminal: terminal.address } : "absent";
+      return terminal ? { terminal: terminal.address, createdMs: terminalCreatedMs(terminal.created_ms) } : "absent";
     },
     async start(input, signal) {
       const { tx, name, resume, workflow, token, callbackUrl, heartbeatSeconds, ghProfile, secretNames } = input;
@@ -152,11 +208,13 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number): Durab
         resume, skill: workflow.entrySkill, ghProfile, secretNames, piBin: piExecutable(paths), path: paths.join(delimiter),
         input: { envelope: tx.envelope, objectUrl, checkpoint: tx.checkpoint } }), { mode: 0o600, flag: "wx" });
       try {
-        const output = await hc(["run", "--bg", "--name", name, "--cwd", tx.workspace, "--no-parent", "--no-notify", "--",
+        const output = await hc(["run", "--json", "--bg", "--name", name, "--cwd", tx.workspace, "--no-parent", "--no-notify", "--",
           process.execPath, launcher, file], signal);
-        // hc run prints an address on current releases. Find by stable name for ambiguous output.
-        const address = /^(t[0-9a-z]+)\s*$/m.exec(output)?.[1];
-        if (address) return { terminal: address };
+        const result = JSON.parse(output) as { address?: unknown; created_ms?: unknown };
+        const createdMs = terminalCreatedMs(result.created_ms);
+        if (typeof result.address === "string" && terminalAddress.test(result.address) && createdMs !== undefined) {
+          return { terminal: result.address, createdMs };
+        }
       } catch { signal?.throwIfAborted(); }
       const found = await this.find(name, signal);
       // Once the launch command was attempted, losing the connection cannot prove it never started.

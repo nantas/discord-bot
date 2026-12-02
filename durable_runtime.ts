@@ -34,6 +34,9 @@ export class DurableRuntime {
   private readonly openBucket: (hour: string, ledger: ReturnType<DurableStore["ledger"]>) => Promise<number>;
   private readonly callbackUrl: string;
   private tick?: Promise<void>;
+  private cleanupTick?: Promise<void>;
+  private readonly terminatingTerminals = new Set<string>();
+  private readonly pendingReviewAdmissions = new Map<string, Set<{ invalidated: boolean }>>();
   private readonly retryAfter = new Map<string, number>();
   private readonly sending = new Set<string>();
   private readonly stepping = new Set<string>();
@@ -89,8 +92,26 @@ export class DurableRuntime {
     if (!tx || tx.version !== expected.version || tx.generation !== expected.generation) throw new DurableError(409, "transaction_changed");
     if (!Number.isSafeInteger(number) || number < 1 || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId) ||
       terminal !== null && !/^[a-z0-9_-]{1,32}$/.test(terminal)) throw new DurableError(400, "invalid_review_binding");
-    await this.relatedPullRequest(tx, number, signal);
-    return this.store.bindReviewSession(tx, sessionId, number, terminal);
+    if (!terminal) {
+      await this.relatedPullRequest(tx, number, signal);
+      return this.store.bindReviewSession(tx, sessionId, number, terminal);
+    }
+    if (this.terminatingTerminals.has(terminal)) throw new DurableError(409, "terminal_cleanup_in_progress");
+    const admission = { invalidated: false };
+    const pending = this.pendingReviewAdmissions.get(terminal) ?? new Set();
+    pending.add(admission);
+    this.pendingReviewAdmissions.set(terminal, pending);
+    try {
+      await this.relatedPullRequest(tx, number, signal);
+      const identity = await this.runner.identify?.(terminal, tx.workspace, signal);
+      if (admission.invalidated || this.terminatingTerminals.has(terminal)) {
+        throw new DurableError(409, "terminal_cleanup_in_progress");
+      }
+      return this.store.bindReviewSession(tx, sessionId, number, terminal, identity);
+    } finally {
+      pending.delete(admission);
+      if (!pending.size) this.pendingReviewAdmissions.delete(terminal);
+    }
   }
 
   async reviewCallbackState(tx: Transaction, number: number, headSha: string, reviewId?: number, signal?: AbortSignal) {
@@ -155,15 +176,55 @@ export class DurableRuntime {
   }
 
   async run(signal: AbortSignal) {
-    while (!signal.aborted) {
-      await this.processOnce(signal);
-      await delay(1_000, undefined, { signal }).catch(() => {});
-    }
+    try {
+      while (!signal.aborted) {
+        await this.processOnce(signal);
+        await delay(1_000, undefined, { signal }).catch(() => {});
+      }
+    } finally { await this.cleanupTick; }
   }
 
   processOnce(signal?: AbortSignal): Promise<void> {
-    this.tick ??= this.process(signal).finally(() => { this.tick = undefined; });
+    this.tick ??= this.process(signal).finally(() => {
+      this.tick = undefined;
+      if (!this.runner.cleanup || this.cleanupTick || signal?.aborted) return;
+      this.cleanupTick = this.drainRunnerCleanup(signal).catch(() => {
+        if (!signal?.aborted) console.warn("durable_runner_cleanup_queue_failed");
+      }).finally(() => { this.cleanupTick = undefined; });
+    });
     return this.tick;
+  }
+
+  private async drainRunnerCleanup(signal?: AbortSignal) {
+    for (const queued of this.store.dueRunnerCleanups(16)) {
+      if (signal?.aborted) return;
+      let entry = queued;
+      const { terminal, terminalName, terminalCreatedMs, workspace, mode, attempts } = entry;
+      let result;
+      try {
+        result = await this.runner.cleanup!({ terminal, terminalName, terminalCreatedMs, workspace }, mode, {
+          signal,
+          authorize: (observed) => {
+            if (this.store.runnerCleanupConflicts(entry, observed)) return false;
+            const verified = this.store.rememberRunnerCleanupIdentity(entry, observed);
+            if (!verified) return false;
+            entry = verified;
+            this.terminatingTerminals.add(terminal);
+            for (const admission of this.pendingReviewAdmissions.get(terminal) ?? []) admission.invalidated = true;
+            return true;
+          },
+        });
+      } catch { result = { status: "unavailable" } as const; }
+      finally { this.terminatingTerminals.delete(terminal); }
+      if (signal?.aborted && result.status === "unavailable") return;
+      if (result.status === "removed" || result.status === "skipped") this.store.finishRunnerCleanup(entry);
+      else if (result.status === "killed") this.store.finishRunnerCleanup(entry, 2_000);
+      else {
+        const delayMs = Math.min(300_000, 2_000 * 2 ** Math.min(attempts, 8));
+        this.store.finishRunnerCleanup(entry, delayMs);
+        console.warn("durable_runner_cleanup_unavailable", { mode, attempt: attempts + 1, delayMs });
+      }
+    }
   }
 
   private async process(signal?: AbortSignal) {
@@ -272,7 +333,9 @@ export class DurableRuntime {
     if (pendingLaunch) {
       const found = await this.runner.find(pendingLaunch.target, signal);
       if (typeof found === "object") {
-        return this.store.recordLaunch(tx, this.owner, pendingLaunch.key, pendingLaunch.target, found.terminal, { reconciling: true });
+        if (this.terminatingTerminals.has(found.terminal)) return;
+        return this.store.recordLaunch(tx, this.owner, pendingLaunch.key, pendingLaunch.target, found.terminal,
+          { reconciling: true, createdMs: found.createdMs });
       }
       this.halt(tx, found === "unavailable" ? "hc_unavailable" : `runner_launch_unknown:${pendingLaunch.key}`);
       return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
@@ -348,7 +411,10 @@ export class DurableRuntime {
     const result = await this.runner.start({ tx, workflow, resume, token, name, callbackUrl: this.callbackUrl,
       ghProfile: githubApps[workflow.identityProfiles[tx.role]].ghProfile, secretNames,
       heartbeatSeconds: this.config.global.transaction.heartbeatSeconds }, signal);
-    if (typeof result === "object") return this.store.recordLaunch(tx, this.owner, key, name, result.terminal);
+    if (typeof result === "object") {
+      if (this.terminatingTerminals.has(result.terminal)) return;
+      return this.store.recordLaunch(tx, this.owner, key, name, result.terminal, { createdMs: result.createdMs });
+    }
     this.store.events.atomic(() => {
       this.halt(tx, result === "unavailable" ? "hc_unavailable" : `runner_launch_unknown:${key}`);
       if (result === "unavailable") this.store.finishEffect(key, JSON.stringify({ started: false, reason: "hc_unavailable" }));

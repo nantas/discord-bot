@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { parseApprovalMention } from "./discord_mention.ts";
@@ -550,6 +553,7 @@ test("transient hc offline preserves binding, a new terminal can resume Pi, miss
   await f.runtime.processOnce();
   assert.equal(f.store.transaction(id)?.generation, 1);
   assert.equal(select(f, "SELECT generation FROM event_subscriptions")[0].generation, 1);
+  assert.deepEqual(select(f, "SELECT * FROM runner_cleanup_queue"), []);
   f.bus.store.db.exec("DROP TRIGGER break_handoff");
   f.advance(15_001);
   await f.runtime.processOnce();
@@ -2080,13 +2084,9 @@ test("committed completion is preserved after a runner exit and restart", async 
 });
 
 test("startup exit 127 backs off across restarts and blocks after three consecutive crashes", async (context) => {
-  const f = fixture(context, false, (folder, fallback) => ({ ...fallback, inspect: openHcRunner(folder, 2_000).inspect }));
-  const tools = join(f.folder, "bin");
-  mkdirSync(tools);
-  const hc = join(tools, "hc");
-  const path = process.env.PATH;
-  process.env.PATH = `${tools}:${path}`;
-  context.after(() => { process.env.PATH = path; });
+  const f = fixture(context, false, (folder, fallback) => ({ ...fallback,
+    inspect: openHcRunner(folder, 10_000, join(folder, "fake-startup-hc")).inspect }));
+  const hc = join(f.folder, "fake-startup-hc");
   f.lease = 2_000;
   f.session = false;
   f.reopen();
@@ -2204,7 +2204,7 @@ test("the default runner resolves Pi and hands off a trusted PATH with configure
   writeFileSync(join(tools, "hc"), `#!/bin/sh
 case "$1" in
   ls) printf '%s\\n' '{"terminals":[]}' ;;
-  run) printf '%s\\n' "$@" > "$0.args"; printf '%s\\n' 't999' ;;
+  run) printf '%s\\n' "$@" > "$0.args"; printf '%s\\n' '{"address":"t999","created_ms":0}' ;;
   *) exit 1 ;;
 esac
 `, { mode: 0o700 });
@@ -2220,13 +2220,14 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.P
   const { id } = await f.launch(pr);
   const expected = f.launches[0];
   const root = join(f.folder, "worker-sessions");
-  const runner = openHcRunner(f.folder, 2_000);
-  assert.deepEqual(await runner.start(expected), { terminal: "t999" });
+  const runner = openHcRunner(f.folder, 10_000, join(tools, "hc"));
+  assert.deepEqual(await runner.start(expected), { terminal: "t999", createdMs: 0 });
   assert.equal(await runner.sessionExists(expected.tx), false);
   const handoff = join(root, `${expected.name}.launch.json`);
   const file = fileURLToPath(new URL("./durable_runner_child.ts", import.meta.url));
   const launch = () => {
     const hcArgs = readFileSync(join(tools, "hc.args"), "utf8").trimEnd().split("\n");
+    assert.ok(hcArgs.includes("--json"));
     const [node, ...argv] = hcArgs.slice(hcArgs.indexOf("--") + 1);
     assert.equal(node, process.execPath);
     assert.deepEqual(argv, [file, handoff]);
@@ -2265,8 +2266,708 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.P
   writeFileSync(transcript, JSON.stringify({ type: "session", version: 3, id: expected.tx.piSession,
     cwd: expected.tx.workspace, timestamp: time }) + "\n");
   assert.equal(await runner.sessionExists(expected.tx), true);
-  assert.deepEqual(await runner.start({ ...expected, tx: f.store.transaction(id)!, resume: true }), { terminal: "t999" });
+  assert.deepEqual(await runner.start({ ...expected, tx: f.store.transaction(id)!, resume: true }), { terminal: "t999", createdMs: 0 });
   const resumed = launch();
   assert.deepEqual(resumed.args.slice(2, 8), ["--session", expected.tx.piSession, "--skill", f.workflow.entrySkill, "--no-approve", "--"]);
   assert.match(resumed.args.at(-1), /"resumed": true/);
+});
+
+function cleanupQueue(f: Fixture) {
+  return select(f, "SELECT * FROM runner_cleanup_queue ORDER BY terminal, id");
+}
+
+async function eventually(check: () => boolean, description: string) {
+  const deadline = Date.now() + 12_000;
+  while (!check() && Date.now() < deadline) await delay(10);
+  assert.ok(check(), description);
+}
+
+function fakeCleanupHc(folder: string) {
+  const bin = join(folder, "fake-cleanup-hc");
+  const state = `${bin}.json`;
+  const log = `${bin}.log`;
+  writeFileSync(log, "");
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const [command, ...args] = process.argv.slice(2);
+const file = process.argv[1];
+fs.appendFileSync(file + '.log', JSON.stringify([command, ...args]) + '\\n');
+const terminals = JSON.parse(fs.readFileSync(file + '.json', 'utf8'));
+const directiveFile = file + '.' + command + '.json';
+const directive = fs.existsSync(directiveFile) ? JSON.parse(fs.readFileSync(directiveFile, 'utf8')) : {};
+if (directive.gated) {
+  fs.unlinkSync(directiveFile);
+  const lock = new Int32Array(new SharedArrayBuffer(4));
+  while (!fs.existsSync(file + '.' + command + '.release')) Atomics.wait(lock, 0, 0, 10);
+  fs.unlinkSync(file + '.' + command + '.release');
+}
+if (directive.fail) {
+  if (directive.vanish) fs.writeFileSync(file + '.json', JSON.stringify(terminals.filter((entry) => entry.address !== args[0])));
+  process.exit(1);
+}
+if (command === 'ls' && args.join(' ') === '--all --json') {
+  console.log(JSON.stringify({ terminals }));
+} else {
+  const index = terminals.findIndex((entry) => entry.address === args[0]);
+  const entry = terminals[index];
+  if (args.length !== 1 || !entry) process.exit(1);
+  if (command === 'kill' && entry.state === 'live') {
+    entry.state = 'finished';
+    delete entry.name;
+  } else if (command === 'rm' && entry.state === 'finished') {
+    terminals.splice(index, 1);
+  } else process.exit(2);
+  fs.writeFileSync(file + '.json', JSON.stringify(terminals));
+}
+`, { mode: 0o700 });
+  type FakeTerminal = { address: string; cwd?: string; name?: string; state: "live" | "finished"; exit_code?: number; created_ms?: number };
+  const set = (terminals: FakeTerminal[]) => writeFileSync(state, JSON.stringify(terminals));
+  set([]);
+  return { bin, set, read: () => JSON.parse(readFileSync(state, "utf8")) as FakeTerminal[],
+    direct: (command: string, directive: { fail?: boolean; vanish?: boolean; gated?: boolean }) =>
+      writeFileSync(`${bin}.${command}.json`, JSON.stringify(directive)),
+    release: (command: string) => writeFileSync(`${bin}.${command}.release`, ""),
+    commands: (): string[][] => readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
+}
+
+const notRunning = { status: 409, body: { error: "transaction_not_running" } };
+const invalidCapability = { status: 401, body: { error: "invalid_capability" } };
+
+test("fresh completed heartbeats acknowledge completion without changing receipts, leases or hour buckets", async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  const oldRequest = { requestId: "pre-completion-heartbeat" };
+  const oldReceipt = await post("heartbeat", id, token, oldRequest);
+  assert.equal(oldReceipt.status, 200);
+  const tx = f.store.transaction(id)!;
+  const complete = { requestId: "complete", version: tx.version, phase: "done", status: "completed", summary: "Done" };
+  const completion = await post("phase", id, token, complete);
+  assert.deepEqual(completion, { status: 200, body: { version: tx.version + 1, phase: "done", status: "completed" } });
+  const receipts = select(f, "SELECT * FROM callback_receipts");
+  const buckets = select(f, "SELECT * FROM hourly_buckets");
+  const leases = select(f, "SELECT * FROM transaction_leases");
+  const expected = { status: 200, body: { leaseUntil: null, version: tx.version + 1, phase: "done", status: "completed" } };
+  assert.deepEqual(leases, []);
+  f.advance(3_600_000);
+  assert.deepEqual(await post("heartbeat", id, token, { requestId: "completed-heartbeat-1" }), expected);
+  assert.deepEqual(await post("heartbeat", id, token, { requestId: "completed-heartbeat-2" }), expected);
+  assert.deepEqual(await post("heartbeat", id, token, { requestId: "bad-binding", sessionId: "different-session" }), invalidCapability);
+  assert.deepEqual(await post("phase", id, token, { ...complete, requestId: "new-phase" }), notRunning);
+  assert.deepEqual(await post("approvals", id, token, { requestId: "late-approval", scope: "work", question: "Proceed?" }), notRunning);
+  assert.deepEqual(await post("subscriptions", id, token, { requestId: "late-subscription", operation: "register", object: pr.object }), notRunning);
+  assert.deepEqual(await post("deliveries/ack", id, token, { requestId: "late-ack", deliveryRequestId: "missing", deliveryId: "missing",
+    eventKey: "missing" }), notRunning);
+  assert.deepEqual(select(f, "SELECT * FROM hourly_buckets"), buckets);
+  assert.deepEqual(select(f, "SELECT * FROM transaction_leases"), leases);
+  assert.deepEqual(select(f, "SELECT * FROM callback_receipts"), receipts);
+  assert.deepEqual(await post("heartbeat", id, token, oldRequest), oldReceipt);
+  assert.deepEqual(await post("heartbeat", id, token, { ...oldRequest, changed: true }),
+    { status: 409, body: { error: "callback_request_conflict" } });
+  assert.deepEqual(await post("phase", id, token, complete), completion);
+});
+
+test("cleanup queue migration preserves a pre-cleanup transaction across reopen", (context) => {
+  const folder = mkdtempSync(join(tmpdir(), "runner-cleanup-upgrade-"));
+  context.after(() => rmSync(folder, { recursive: true, force: true }));
+  const path = join(folder, "events.sqlite3");
+  const baseline = execFileSync("git", ["show", "41e1eca:durable_store.ts"], { encoding: "utf8" });
+  const ddl = baseline.match(/events\.db\.exec\(`([\s\S]+?)`\);/)![1];
+  {
+    using db = new DatabaseSync(path);
+    db.exec(ddl);
+    db.exec(`INSERT INTO transactions VALUES
+      ('old', 'old-request', '{"version":1,"object":{"kind":"issue","number":12}}', 'sandbox/project', 44, 'issue', 12, NULL, '{}', 'running phase', 'running',
+      4, 'checkpoint', 'execution', 'old-session', 1, '/workspace/old', 'old-pi', 'told', 'durable-old', 0, NULL, 'summary', 0, 123);
+      INSERT INTO transaction_review_sessions VALUES ('old', 1, 'review-session', 'treview', 29);`);
+    assert.ok(db.prepare("PRAGMA table_info(transactions)").all().every(({ name }) => name !== "terminalCreatedMs"));
+    assert.ok(db.prepare("PRAGMA table_info(transaction_review_sessions)").all()
+      .every(({ name }) => name !== "terminalCreatedMs" && name !== "terminalName"));
+    assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'runner_cleanup_queue'").get(), undefined);
+  }
+  const expected = { id: 1, terminal: "told", terminalName: "durable-old", terminalCreatedMs: null, workspace: "/workspace/old",
+    transactionId: "old", generation: 1, role: "primary", mode: "close", reason: "handoff", attempts: 0, next_attempt_at: 1_000, created_at: 1_000 };
+  for (let open = 0; open < 3; open++) {
+    const events = new EventStore(path, "fixture");
+    try {
+      const store = new DurableStore(events, { now: () => 1_000 });
+      const tx = store.transaction("old")!;
+      assert.equal(tx.requestId, "old-request");
+      assert.equal(tx.checkpoint, "checkpoint");
+      assert.equal(tx.terminalCreatedMs, null);
+      assert.deepEqual(events.db.prepare("PRAGMA table_info(transactions)").all().filter(({ name }) => name === "terminalCreatedMs")
+        .map(({ type, notnull }) => [type, notnull]), [["INTEGER", 0]]);
+      assert.deepEqual(events.db.prepare("PRAGMA table_info(transaction_review_sessions)").all()
+        .filter(({ name }) => name === "terminalName" || name === "terminalCreatedMs")
+        .map(({ name, type, notnull }) => [name, type, notnull]), [["terminalName", "TEXT", 0], ["terminalCreatedMs", "INTEGER", 0]]);
+      if (open < 2) {
+        assert.equal(tx.terminal, "told");
+        assert.deepEqual({ ...events.db.prepare("SELECT * FROM transaction_review_sessions").get() }, {
+          transactionId: "old", generation: 1, sessionId: "review-session", terminal: "treview", pr_number: 29,
+          terminalName: null, terminalCreatedMs: null,
+        });
+        assert.deepEqual(store.dueRunnerCleanups(16), []);
+        if (open === 1) store.handoff(tx);
+      } else assert.equal(tx.generation, 2);
+      if (open > 0) assert.deepEqual(events.db.prepare("SELECT * FROM runner_cleanup_queue ORDER BY id").all().map((row) => ({ ...row })), [
+        expected, { ...expected, id: 2, terminal: "treview", terminalName: null, role: "review", reason: "handoff-review" },
+      ]);
+      assert.deepEqual(events.db.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally { events.close(); }
+  }
+});
+
+test("hc cleanup verifies live and finished terminals before touching them", { timeout: 30_000 }, async (context) => {
+  const f = fixture(context);
+  const hc = fakeCleanupHc(f.folder);
+  const { cleanup, find } = openHcRunner(f.folder, 10_000, hc.bin);
+  const workspace = f.folder;
+  const target = { terminal: "t123", terminalName: "durable-primary", terminalCreatedMs: 123, workspace };
+  const live = { address: target.terminal, name: target.terminalName, cwd: workspace, state: "live", created_ms: 123 } as const;
+  assert.deepEqual(await cleanup({ ...target, terminal: "--all" }, "close"), { status: "skipped" });
+  assert.deepEqual(await cleanup({ ...target, terminal: "t123\n" }, "close"), { status: "skipped" });
+  assert.deepEqual(await cleanup({ ...target, terminalName: "external" }, "close"), { status: "skipped" });
+  assert.deepEqual(hc.commands(), []);
+  hc.set([{ ...live, created_ms: Number.MAX_SAFE_INTEGER + 1 }]);
+  assert.equal((await find(target.terminalName) as { createdMs?: number }).createdMs, undefined);
+  hc.set([live]);
+  assert.deepEqual(await find(target.terminalName), { terminal: target.terminal, createdMs: 123 });
+  assert.deepEqual(await cleanup(target, "remove-finished"), { status: "skipped" });
+  for (const entry of [
+    { ...live, name: "durable-mismatch" }, { ...live, cwd: "/another/repo" }, { ...live, name: "external" },
+    { ...live, cwd: undefined }, { ...live, cwd: "" }, { ...live, created_ms: 124 },
+    { ...live, state: "finished" as const, name: "external" }, { ...live, state: "finished" as const, cwd: undefined },
+    { ...live, state: "finished" as const, name: undefined, created_ms: 124 },
+    { ...live, state: "finished" as const, name: undefined, created_ms: undefined },
+  ]) {
+    hc.set([entry]);
+    assert.deepEqual(await cleanup(target, "close"), { status: "skipped" });
+  }
+  for (const entry of [
+    { ...live, name: "external" }, { ...live, cwd: undefined }, { ...live, state: "finished" as const, name: undefined },
+    { ...live, state: "finished" as const, name: "external" },
+  ]) {
+    hc.set([entry]);
+    assert.deepEqual(await cleanup({ ...target, terminalName: null }, "close"), { status: "skipped" });
+  }
+  hc.set([{ ...live, name: undefined, state: "finished" }]);
+  assert.deepEqual(await cleanup({ ...target, terminalCreatedMs: null }, "close"), { status: "skipped" });
+  assert.deepEqual(await cleanup({ ...target, terminalCreatedMs: null, terminalName: null }, "close"), { status: "skipped" });
+  assert.ok(hc.commands().every(([command]) => command === "ls"));
+
+  hc.set([live]);
+  assert.deepEqual(await cleanup(target, "close"), { status: "killed", observedName: "durable-primary" });
+  assert.deepEqual(hc.read(), [{ address: target.terminal, cwd: workspace, state: "finished", created_ms: 123 }]);
+  assert.deepEqual(await cleanup(target, "close"), { status: "removed" });
+  assert.deepEqual(await cleanup(target, "close"), { status: "removed" });
+  hc.set([{ ...live, state: "finished", name: undefined }]);
+  assert.deepEqual(await cleanup(target, "remove-finished"), { status: "removed" });
+  hc.set([{ ...live, name: "durable-review" }]);
+  const auxiliary = { ...target, terminalName: null, terminalCreatedMs: null };
+  const result = await cleanup(auxiliary, "close");
+  assert.deepEqual(result, { status: "killed", observedName: "durable-review" });
+  assert.deepEqual(await cleanup(auxiliary, "close"), { status: "skipped" });
+  assert.deepEqual(await cleanup({ ...auxiliary, terminalName: "durable-review", terminalCreatedMs: 123 }, "close"), { status: "removed" });
+  assert.deepEqual(hc.commands().filter(([command]) => command !== "ls"), [
+    ["kill", "t123"], ["rm", "t123"], ["rm", "t123"], ["kill", "t123"], ["rm", "t123"],
+  ]);
+});
+
+function cleanupFixture(context: TestContext, useHcProbe = false, adapt?: (runner: DurableRunner) => DurableRunner) {
+  let hc: ReturnType<typeof fakeCleanupHc>;
+  let launched = 0;
+  const f = fixture(context, false, (folder, fallback) => {
+    hc ??= fakeCleanupHc(folder);
+    const runner = openHcRunner(folder, 10_000, hc.bin);
+    const adapter: DurableRunner = { ...fallback, cleanup: runner.cleanup, identify: runner.identify,
+      inspect: useHcProbe ? runner.inspect : fallback.inspect,
+      async start(input) {
+        await fallback.start(input);
+        const terminal = `t${++launched}`;
+        const createdMs = 1_000 + launched;
+        hc.set([...hc.read(), { address: terminal, name: input.name, cwd: input.tx.workspace, state: "live", created_ms: createdMs }]);
+        return { terminal, createdMs };
+      },
+    };
+    return adapt?.(adapter) ?? adapter;
+  });
+  return { f, hc: hc! };
+}
+
+test("completion atomically queues primary and review cleanup and remembers a verified review name", { timeout: 50_000 }, async (context) => {
+  for (const reviewName of ["durable-auxiliary", "external-auxiliary"]) {
+    await context.test(reviewName, async (child) => {
+      const { f, hc } = cleanupFixture(child);
+      const { id, token } = await f.launch();
+      const post = await http(child, f);
+      hc.set([...hc.read(), { address: "ta1", name: reviewName, cwd: f.folder, state: "live", created_ms: 2_001 }]);
+      const binding = f.store.transaction(id)!;
+      if (reviewName.startsWith("durable-")) f.store.bindReviewSession(binding, "linked-review", pr.object.number, "ta1");
+      else {
+        f.related = true;
+        await f.runtime.bindReviewSession(id, binding, pr.object.number, "linked-review", "ta1");
+        assert.deepEqual(select(f, "SELECT terminalName, terminalCreatedMs FROM transaction_review_sessions"), [
+          { terminalName: null, terminalCreatedMs: null },
+        ]);
+      }
+      const tx = f.store.transaction(id)!;
+      const complete = { requestId: "complete", version: tx.version, phase: "done", status: "completed", summary: "Complete" };
+      f.bus.store.db.exec(`CREATE TRIGGER reject_review_delete BEFORE DELETE ON transaction_review_sessions
+        BEGIN SELECT RAISE(ABORT, 'test failure'); END`);
+      assert.throws(() => f.store.phase(tx, "done", "completed", "Complete", null, null), /test failure/);
+      f.bus.store.db.exec("DROP TRIGGER reject_review_delete");
+      assert.deepEqual(cleanupQueue(f), []);
+      assert.equal(f.store.transaction(id)?.status, "running");
+      assert.equal((await post("phase", id, token, complete)).status, 200);
+      assert.deepEqual(cleanupQueue(f).map(({ terminal, terminalName, mode, reason }) => [terminal, terminalName, mode, reason]), [
+        [tx.terminal, tx.terminalName, "close", "completed"], ["ta1", null, "close", "completed-review"],
+      ]);
+      assert.deepEqual(select(f, "SELECT * FROM transaction_review_sessions"), []);
+      assert.deepEqual(f.store.unresolvedEffects(id), []);
+
+      // A fresh runtime picks up work committed before the previous process could start cleanup.
+      f.reopen();
+      await f.runtime.processOnce();
+      const ownsReview = reviewName.startsWith("durable-");
+      await eventually(() => {
+        const rows = cleanupQueue(f);
+        return rows.length === (ownsReview ? 2 : 1) && rows.every(({ attempts }) => attempts === 1);
+      }, "cleanup persisted the kill result and dropped any skipped entry");
+      assert.deepEqual(cleanupQueue(f).map(({ terminal, terminalName }) => [terminal, terminalName]), ownsReview
+        ? [["t1", tx.terminalName], ["ta1", reviewName]] : [["t1", tx.terminalName]]);
+      f.advance(2_000);
+      await f.runtime.processOnce();
+      await eventually(() => cleanupQueue(f).length === 0, "finished records were removed");
+      assert.deepEqual(hc.read().map(({ address, state }) => [address, state]), ownsReview ? [] : [["ta1", "live"]]);
+      assert.deepEqual(hc.commands().filter(([command]) => command !== "ls"), ownsReview
+        ? [["kill", "t1"], ["kill", "ta1"], ["rm", "t1"], ["rm", "ta1"]] : [["kill", "t1"], ["rm", "t1"]]);
+    });
+  }
+});
+
+test("handoff closes old primary and review terminals while generation two keeps running", { timeout: 30_000 }, async (context) => {
+  const { f, hc } = cleanupFixture(context);
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  f.store.bindReviewSession(f.store.transaction(id)!, "old-review", pr.object.number, "ta1");
+  hc.set([...hc.read(), { address: "ta1", name: "durable-old-review", cwd: f.folder, state: "live", created_ms: 2_001 }]);
+  const first = f.store.transaction(id)!;
+  f.probe = "exited";
+  f.session = false;
+  await f.runtime.processOnce();
+  const second = f.store.transaction(id)!;
+  assert.equal(second.generation, first.generation + 1);
+  assert.equal(second.terminal, "t2");
+  assert.deepEqual(cleanupQueue(f).map(({ terminal, mode, reason }) => [terminal, mode, reason]), [
+    ["t1", "close", "handoff"], ["ta1", "close", "handoff-review"],
+  ]);
+  assert.deepEqual(await post("heartbeat", id, token, { requestId: "old-heartbeat", generation: first.generation,
+    sessionId: first.sessionId }), invalidCapability);
+  assert.equal((await post("heartbeat", id, f.launches[1].token, { requestId: "new-heartbeat" })).status, 200);
+  f.probe = "live";
+  await eventually(() => cleanupQueue(f).every(({ attempts }) => attempts === 1), "handoff recorded both kills");
+  f.advance(2_000);
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f).length === 0, "handoff removed both finished terminals");
+  assert.deepEqual(hc.read(), [{ address: "t2", name: second.terminalName, cwd: f.folder, state: "live", created_ms: 1_002 }]);
+  assert.deepEqual(hc.commands().filter(([command]) => command !== "ls"),
+    [["kill", "t1"], ["kill", "ta1"], ["rm", "t1"], ["rm", "ta1"]]);
+});
+
+test("the crash receipt survives finished-terminal cleanup and still drives recovery", { timeout: 30_000 }, async (context) => {
+  const { f, hc } = cleanupFixture(context, true);
+  const { id } = await f.launch();
+  const tx = f.store.transaction(id)!;
+  hc.set([{ address: "t1", cwd: f.folder, state: "finished", exit_code: 66, created_ms: 1_001 }]);
+  await f.runtime.processOnce();
+  assert.deepEqual(cleanupQueue(f).map(({ terminal, terminalName, mode, reason }) => [terminal, terminalName, mode, reason]),
+    [["t1", tx.terminalName, "remove-finished", "runner-exit"]]);
+  await eventually(() => cleanupQueue(f).length === 0, "finished crashed terminal was removed");
+  assert.deepEqual(hc.read(), []);
+  const receipt = { exitCode: 66, generation: tx.generation, version: tx.version, terminal: tx.terminal, consecutiveCrashes: 1 };
+  assert.deepEqual(f.store.recordedRunnerExit(f.store.transaction(id)!), receipt);
+  assert.equal(f.store.transaction(id)?.nextProbe, f.now + 5_000);
+  f.advance(5_000);
+  await f.runtime.processOnce();
+  assert.equal(f.launches[1].resume, false, "a persisted exit 66 requires a fresh Pi session");
+  assert.equal(f.store.transaction(id)?.generation, tx.generation + 1);
+  assert.deepEqual(f.store.recordedRunnerExit(tx), receipt);
+  await eventually(() => cleanupQueue(f).length === 0, "handoff accepted the already-removed terminal");
+  assert.deepEqual(hc.commands().filter(([command]) => command !== "ls"), [["rm", "t1"]]);
+});
+
+test("cleanup jobs isolate transactions and generations that reused an address", async (context) => {
+  const { f, hc } = cleanupFixture(context);
+  const first = await f.launch();
+  const original = f.store.transaction(first.id)!;
+  f.store.recordRunnerExit(original, f.store.lease(original)!.owner, 1);
+  const [crash] = cleanupQueue(f);
+  assert.equal(crash.mode, "remove-finished");
+  const stale = f.store.dueRunnerCleanups(16)[0];
+  f.advance(10);
+  f.store.handoff(original);
+  const [upgraded] = cleanupQueue(f);
+  assert.deepEqual([upgraded.id, upgraded.mode, upgraded.next_attempt_at, upgraded.terminalCreatedMs], [crash.id, "close", f.now, 1_001]);
+  f.store.finishRunnerCleanup(stale);
+  assert.equal(cleanupQueue(f).length, 1);
+
+  const bindReusedAddress = (id: string, createdMs: number) => {
+    const tx = f.store.transaction(id)!;
+    const owner = f.store.lease(tx)?.owner ?? "test-owner";
+    assert.ok(f.store.claim(tx, owner));
+    const key = `launch-${createdMs}`;
+    const name = `durable-reused-${createdMs}`;
+    assert.ok(f.store.beginEffect(key, id, "runner-launch", name));
+    f.store.recordLaunch(tx, owner, key, name, "t1", { createdMs });
+    const bound = f.store.transaction(id)!;
+    f.store.phase(bound, "done", "completed", "Done", null, null);
+  };
+  bindReusedAddress(first.id, 2_001);
+  const other = f.store.admit(f.intent({ repository, object: { kind: "issue", number: 45 } }, "address-reuse"), f.folder);
+  bindReusedAddress(other.transactionId, 3_001);
+  const rows = cleanupQueue(f);
+  assert.equal(new Set(rows.map(({ id }) => id)).size, 3);
+  assert.deepEqual(rows.map(({ transactionId, generation, terminalCreatedMs }) => [transactionId, generation, terminalCreatedMs]), [
+    [first.id, 1, 1_001], [first.id, 2, 2_001], [other.transactionId, 1, 3_001],
+  ]);
+  hc.set([{ address: "t1", cwd: f.folder, state: "finished", created_ms: 3_001 }]);
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f).length === 0, "each instance was checked independently");
+  assert.deepEqual(hc.commands(), [["ls", "--all", "--json"], ["ls", "--all", "--json"], ["ls", "--all", "--json"], ["rm", "t1"]]);
+});
+
+test("binding captures the review instance before it finishes", async (context) => {
+  const { f, hc } = cleanupFixture(context);
+  const { id } = await f.launch();
+  f.related = true;
+  hc.set([...hc.read(), { address: "ta1", name: "durable-review", cwd: f.folder, state: "live", created_ms: 2_001 }]);
+  await f.runtime.bindReviewSession(id, f.store.transaction(id)!, pr.object.number, "linked-review", "ta1");
+  assert.deepEqual(select(f, "SELECT terminalName, terminalCreatedMs FROM transaction_review_sessions"), [
+    { terminalName: "durable-review", terminalCreatedMs: 2_001 },
+  ]);
+  hc.set(hc.read().map((entry) => ({ ...entry, name: undefined, state: "finished" })));
+  f.store.phase(f.store.transaction(id)!, "done", "completed", "Done", null, null);
+  assert.deepEqual(cleanupQueue(f).map(({ role, terminalCreatedMs }) => [role, terminalCreatedMs]), [["primary", 1_001], ["review", 2_001]]);
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f).length === 0, "finished reviewer was removed");
+  assert.deepEqual(hc.commands().filter(([command]) => command !== "ls"), [["rm", "t1"], ["rm", "ta1"]]);
+});
+
+test("review admission during cleanup listing protects the instance", async (context) => {
+  const { f, hc } = cleanupFixture(context);
+  const old = await f.launch();
+  // Use an independent running issue in the same fixture workspace.
+  const intent = f.intent({ repository, object: { kind: "issue", number: 45 } }, "second-issue");
+  await f.runtime.dispatch(intent, f.workflow);
+  await f.runtime.processOnce();
+  const current = f.store.transaction(intent.envelope!.transactionId)!;
+  f.related = true;
+  f.store.phase(f.store.transaction(old.id)!, "done", "completed", "Done", null, null);
+  hc.direct("ls", { gated: true });
+  await f.runtime.processOnce();
+  await eventually(() => hc.commands().some(([command]) => command === "ls"), "cleanup listed the old terminal");
+  // The fake logs command start before taking its gate. Wait until it consumes the gate directive.
+  await eventually(() => !existsSync(`${hc.bin}.ls.json`), "the cleanup listing is paused");
+  try {
+    await f.runtime.bindReviewSession(current.transactionId, current, pr.object.number, "admitted-review", "t1");
+    assert.deepEqual(select(f, "SELECT terminalCreatedMs FROM transaction_review_sessions"), [{ terminalCreatedMs: 1_001 }]);
+  } finally { hc.release("ls"); }
+  await eventually(() => cleanupQueue(f).length === 0, "the active binding caused cleanup to skip");
+  assert.ok(hc.commands().every(([command]) => command === "ls"));
+  assert.equal(hc.read().find(({ address }) => address === "t1")?.state, "live");
+});
+
+test("legacy review identity commits before kill and a concurrent bind is rejected", async (context) => {
+  let stopAfterKill = true;
+  const shutdown = new AbortController();
+  const identifyGate = Promise.withResolvers<void>();
+  const identificationStarted = Promise.withResolvers<void>();
+  const { f, hc } = cleanupFixture(context, false, (runner) => ({ ...runner,
+    async identify(...args) {
+      const identity = await runner.identify!(...args);
+      identificationStarted.resolve();
+      await identifyGate.promise;
+      return identity;
+    },
+    async cleanup(target, mode, options) {
+      const result = await runner.cleanup!(target, mode, options);
+      if (stopAfterKill && target.terminal === "ta1" && result.status === "killed") shutdown.abort();
+      return shutdown.signal.aborted && stopAfterKill ? { status: "unavailable" } : result;
+    },
+  }));
+  const old = await f.launch();
+  const intent = f.intent({ repository, object: { kind: "issue", number: 45 } }, "second-issue");
+  await f.runtime.dispatch(intent, f.workflow);
+  await f.runtime.processOnce();
+  const current = f.store.transaction(intent.envelope!.transactionId)!;
+  f.related = true;
+  f.store.bindReviewSession(f.store.transaction(old.id)!, "legacy-review", pr.object.number, "ta1");
+  hc.set([...hc.read().map((entry) => entry.address === "t1" ? { ...entry, state: "finished" as const, name: undefined } : entry),
+    { address: "ta1", name: "durable-review", cwd: f.folder, state: "live", created_ms: 2_001 }]);
+  const pendingBind = f.runtime.bindReviewSession(current.transactionId, current, pr.object.number, "pending-review", "ta1");
+  await identificationStarted.promise;
+  f.store.phase(f.store.transaction(old.id)!, "done", "completed", "Done", null, null);
+  hc.direct("kill", { gated: true });
+  await f.runtime.processOnce(shutdown.signal);
+  await eventually(() => hc.commands().some(([command]) => command === "kill"), "the fake kill was invoked");
+  try {
+    const [review] = cleanupQueue(f);
+    assert.deepEqual([review.terminal, review.terminalName, review.terminalCreatedMs, review.attempts], ["ta1", "durable-review", 2_001, 0]);
+    assert.equal(hc.read().find(({ address }) => address === "ta1")?.state, "live");
+    await assert.rejects(f.runtime.bindReviewSession(current.transactionId, current, pr.object.number, "late-review", "ta1"), /terminal_cleanup_in_progress/);
+    identifyGate.resolve();
+    await assert.rejects(pendingBind, /terminal_cleanup_in_progress/);
+  } finally { identifyGate.resolve(); hc.release("kill"); }
+  await eventually(() => shutdown.signal.aborted, "simulated stop after Herdr changed the terminal to finished");
+  assert.equal(cleanupQueue(f)[0].attempts, 0);
+  stopAfterKill = false;
+  f.reopen();
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f).length === 0, "the restarted runtime used the saved review identity");
+  assert.deepEqual(hc.commands().filter(([command]) => command !== "ls"), [["rm", "t1"], ["kill", "ta1"], ["rm", "ta1"]]);
+});
+
+test("a review admission observed before cleanup still rejects after the terminal is removed", { timeout: 30_000 }, async (context) => {
+  const observed = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { f, hc } = cleanupFixture(context, false, (runner) => ({ ...runner,
+    async identify(...args) {
+      const identity = await runner.identify!(...args);
+      assert.deepEqual(identity, { terminalName: "durable-review", createdMs: 2_001 });
+      observed.resolve();
+      await release.promise;
+      return identity;
+    },
+  }));
+  const old = await f.launch();
+  const intent = f.intent({ repository, object: { kind: "issue", number: 45 } }, "second-issue");
+  await f.runtime.dispatch(intent, f.workflow);
+  await f.runtime.processOnce();
+  const current = f.store.transaction(intent.envelope!.transactionId)!;
+  f.related = true;
+  f.store.bindReviewSession(f.store.transaction(old.id)!, "old-review", pr.object.number, "ta1");
+  hc.set([...hc.read(), { address: "ta1", name: "durable-review", cwd: f.folder, state: "live", created_ms: 2_001 }]);
+  const pending = f.runtime.bindReviewSession(current.transactionId, current, pr.object.number, "stale-review", "ta1");
+  const rejected = assert.rejects(pending, { status: 409, message: "terminal_cleanup_in_progress" });
+  try {
+    await Promise.race([observed.promise, pending]);
+    f.store.phase(f.store.transaction(old.id)!, "done", "completed", "Done", null, null);
+    await f.runtime.processOnce();
+    await eventually(() => cleanupQueue(f).every(({ attempts }) => attempts === 1), "cleanup finished sending both kills");
+    f.advance(2_000);
+    await f.runtime.processOnce();
+    await eventually(() => cleanupQueue(f).length === 0, "cleanup settled both finished terminals");
+    assert.deepEqual(hc.commands().filter(([, address]) => address === "ta1"), [["kill", "ta1"], ["rm", "ta1"]]);
+  } finally { release.resolve(); }
+  await rejected;
+  assert.deepEqual(select(f, "SELECT * FROM transaction_review_sessions"), []);
+});
+
+test("failed fake hc mutations back off and races with disappearing targets are idempotent", async (context) => {
+  const { f, hc } = cleanupFixture(context);
+  const { id } = await f.launch();
+  const warn = context.mock.method(console, "warn", () => {});
+  f.store.phase(f.store.transaction(id)!, "done", "completed", "Done", null, null);
+  hc.direct("kill", { fail: true });
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f)[0]?.attempts === 1, "unchanged live terminal was rescheduled");
+  assert.equal(cleanupQueue(f)[0].next_attempt_at, f.now + 2_000);
+  assert.equal(hc.read()[0].state, "live");
+  hc.set(hc.read().map((entry) => ({ ...entry, name: undefined, state: "finished" })));
+  hc.direct("rm", { fail: true });
+  f.advance(2_000);
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f)[0]?.attempts === 2, "unchanged finished record was rescheduled");
+  assert.equal(cleanupQueue(f)[0].next_attempt_at, f.now + 4_000);
+  hc.direct("rm", { fail: true, vanish: true });
+  f.advance(4_000);
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f).length === 0, "failed rm with an absent re-list was accepted");
+  assert.equal(warn.mock.callCount(), 2);
+  const runner = openHcRunner(f.folder, 10_000, hc.bin);
+  const target = { terminal: "t1", terminalName: "durable-test", terminalCreatedMs: 2_001, workspace: f.folder };
+  hc.set([{ address: "t1", name: "durable-test", created_ms: 2_001, cwd: f.folder, state: "live" }]);
+  hc.direct("kill", { fail: true, vanish: true });
+  assert.deepEqual(await runner.cleanup(target, "close"), { status: "removed" });
+});
+
+test("live waiting-human runners retain their terminal and reject fresh callbacks", async (context) => {
+  const { f, hc } = cleanupFixture(context);
+  const { id, token } = await f.launch();
+  const tx = f.store.transaction(id)!;
+  f.store.phase(tx, "waiting", "waiting-human", "Waiting for a human", tx.checkpoint, "blocked");
+  await f.runtime.processOnce();
+  assert.deepEqual(cleanupQueue(f), []);
+  assert.deepEqual(hc.commands(), []);
+  assert.equal(hc.read()[0].state, "live");
+  const post = await http(context, f);
+  for (const scope of ["heartbeat", "phase", "approvals", "subscriptions", "deliveries/ack"]) {
+    assert.deepEqual(await post(scope, id, token, { requestId: `waiting-${scope}` }), notRunning);
+  }
+});
+
+test("cleanup timeouts and exceptions back off without delaying transaction ticks", { timeout: 8_000 }, async (context) => {
+  let attempts = 0;
+  const firstAttempt = Promise.withResolvers<{ status: "unavailable" }>();
+  const f = fixture(context, false, (_, fallback) => ({ ...fallback, async cleanup() {
+    attempts++;
+    if (attempts === 1) return firstAttempt.promise;
+    if (attempts === 2) throw new Error("fixture message that must stay private");
+    return { status: "removed" };
+  } }));
+  const warn = context.mock.method(console, "warn", () => {});
+  const { id } = await f.launch();
+  const tx = f.store.transaction(id)!;
+  f.store.phase(tx, "done", "completed", "Done", null, null);
+  f.advance(3_600_000);
+  f.store.touchBucket();
+  await f.runtime.processOnce();
+  assert.equal(attempts, 1);
+  f.advance(3_600_000);
+  f.store.touchBucket();
+  await f.runtime.processOnce();
+  assert.equal(f.opened.length, 3, "runtime processing continued with cleanup pending");
+  assert.equal(attempts, 1);
+  firstAttempt.resolve({ status: "unavailable" });
+  await eventually(() => cleanupQueue(f)[0]?.attempts === 1, "unavailable cleanup was rescheduled");
+  assert.equal(cleanupQueue(f)[0].next_attempt_at, f.now + 2_000);
+  f.advance(1_999);
+  await f.runtime.processOnce();
+  assert.equal(attempts, 1);
+  f.advance(1);
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f)[0]?.attempts === 2, "thrown error was rescheduled");
+  assert.equal(cleanupQueue(f)[0].next_attempt_at, f.now + 4_000);
+  assert.deepEqual(warn.mock.calls.map(({ arguments: args }) => args), [
+    ["durable_runner_cleanup_unavailable", { mode: "close", attempt: 1, delayMs: 2_000 }],
+    ["durable_runner_cleanup_unavailable", { mode: "close", attempt: 2, delayMs: 4_000 }],
+  ]);
+  f.advance(4_000);
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f).length === 0, "cleanup succeeded after the backoff");
+  assert.equal(f.store.transaction(id)?.status, "completed");
+});
+
+test("runner child shuts down only on a completed or revoked heartbeat", { timeout: 65_000 }, async (context) => {
+  const cases: { name: string; status: number | null; body: string; exits: boolean;
+    ignoreTerm?: boolean; hold?: "timeout" | "body"; invalidGrace?: boolean }[] = [
+    { name: "completed", status: 200, body: '{"status":"completed","leaseUntil":null,"version":2,"phase":"done"}', exits: true },
+    { name: "revoked", status: 401, body: '{"error":"invalid_capability"}', exits: true },
+    { name: "ignores SIGTERM", status: 200, body: '{"status":"completed"}', exits: true, ignoreTerm: true },
+    { name: "waiting human", status: 409, body: '{"error":"transaction_not_running"}', exits: false },
+    { name: "lease unavailable", status: 409, body: '{"error":"lease_unavailable"}', exits: false },
+    { name: "server error", status: 500, body: '{"status":"completed"}', exits: false },
+    { name: "invalid JSON", status: 200, body: '{', exits: false },
+    { name: "other unauthorized error", status: 401, body: '{"error":"other"}', exits: false },
+    { name: "network error", status: null, body: "", exits: false },
+    { name: "heartbeat request times out", status: 409, body: '{"error":"transaction_not_running"}', exits: false, hold: "timeout" },
+    { name: "response body resolves as Pi exits", status: 200, body: '{"status":"completed"}', exits: true, hold: "body" },
+    { name: "invalid grace defaults and external signals do not repeat SIGTERM", status: 200, body: '{"status":"completed"}',
+      exits: true, ignoreTerm: true, invalidGrace: true },
+  ];
+  for (const { name, status, body, exits, ignoreTerm = false, hold, invalidGrace = false } of cases) {
+    await context.test(name, { timeout: 20_000 }, async (child) => {
+      const folder = mkdtempSync(join(tmpdir(), "runner-child-"));
+      const piBin = join(folder, "fake-pi");
+      const handoff = join(folder, "launch.json");
+      let requests = 0;
+      let timedOut = false;
+      const bodyPending = Promise.withResolvers<() => void>();
+      const ready = Promise.withResolvers<void>();
+      const server = createServer(async (request, response) => {
+        request.resume();
+        await ready.promise;
+        if (request.url !== "/v1/callbacks/heartbeat") {
+          response.writeHead(404).end();
+          return;
+        }
+        requests++;
+        if (hold === "timeout" && requests === 1) {
+          response.once("close", () => { timedOut = !response.writableEnded; });
+          return;
+        }
+        if (hold === "body" && requests === 1) {
+          response.writeHead(200, { "content-type": "application/json" }).flushHeaders();
+          response.write('{');
+          bodyPending.resolve(() => response.end('"status":"completed"}'));
+          return;
+        }
+        if (status === null) request.socket.destroy();
+        else response.writeHead(status, { "content-type": "application/json" }).end(body);
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      writeFileSync(piBin, `#!/usr/bin/env node
+process.on('SIGTERM', function onTerm() {
+  require('node:fs').writeSync(1, 'term\\n');
+  if (${Boolean(ignoreTerm)}) return;
+  process.off('SIGTERM', onTerm);
+  process.kill(process.pid, 'SIGTERM');
+});
+process.on('SIGUSR1', () => {
+  require('node:fs').writeSync(1, 'natural exit\\n');
+  process.exit(23);
+});
+console.log('ready ' + process.pid);
+setInterval(() => {}, 1000);
+`, { mode: 0o700 });
+      writeFileSync(handoff, JSON.stringify({ token: "fake", callbackUrl: `http://127.0.0.1:${address.port}`, heartbeatSeconds: 0.05,
+        transactionId: "test", sessionId: "session", generation: 1, role: "execution", directory: folder, piSession: "pi-session",
+        workspace: folder, resume: false, skill: "test-skill", input: {}, ghProfile: "test", secretNames: [], piBin,
+      }), { mode: 0o600 });
+      const launcher = fileURLToPath(new URL("./durable_runner_child.ts", import.meta.url));
+      const wrapper = spawn(process.execPath, [launcher, handoff], { cwd: folder, stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, DURABLE_EXIT_GRACE_MS: invalidGrace ? "-100" : "100" } });
+      const closed = once(wrapper, "close");
+      let stdout = "";
+      let stderr = "";
+      wrapper.stdout.setEncoding("utf8").on("data", (chunk) => {
+        stdout += chunk;
+        if (/^ready \d+\n/.test(stdout)) ready.resolve();
+      });
+      wrapper.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+      child.after(async () => {
+        ready.resolve();
+        if (wrapper.exitCode === null && wrapper.signalCode === null) {
+          wrapper.kill("SIGKILL");
+          const pid = Number(/^ready (\d+)\n/.exec(stdout)?.[1]);
+          if (pid) try { process.kill(pid, "SIGKILL"); } catch { /* Already exited. */ }
+        }
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await closed;
+        rmSync(folder, { force: true, recursive: true });
+      });
+      if (hold === "body") {
+        const finishBody = await bodyPending.promise;
+        const pid = Number(/^ready (\d+)\n/.exec(stdout)?.[1]);
+        process.kill(pid, "SIGUSR1");
+        await eventually(() => stdout.includes("natural exit\n"), "fake Pi exited with its own exit code");
+        finishBody();
+        assert.deepEqual(await closed, [23, null], stderr);
+        assert.match(stdout, /^ready \d+\nnatural exit\n$/);
+      } else if (exits) {
+        if (invalidGrace) {
+          await eventually(() => stdout.includes("term\n"), "clean shutdown sent SIGTERM");
+          const startedAt = performance.now();
+          await delay(200);
+          assert.equal(wrapper.exitCode, null);
+          assert.ok(wrapper.kill("SIGTERM"));
+          assert.deepEqual(await closed, [0, null], stderr);
+          assert.ok(performance.now() - startedAt >= 4_500, "invalid grace used the five-second default");
+        } else assert.deepEqual(await closed, [0, null], stderr);
+        assert.match(stdout, /^ready \d+\nterm\n$/);
+        assert.equal(requests, 1);
+      } else {
+        await eventually(() => requests >= 3, "worker continued heartbeating");
+        if (hold === "timeout") assert.equal(timedOut, true);
+        assert.equal(wrapper.exitCode, null);
+        assert.match(stdout, /^ready \d+\n$/);
+        wrapper.kill("SIGTERM");
+        assert.deepEqual(await closed, [1, null], stderr);
+      }
+    });
+  }
 });
