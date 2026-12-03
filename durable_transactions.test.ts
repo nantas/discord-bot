@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
@@ -18,6 +18,7 @@ import { formatHandoffFallback, parseHandoff, type Handoff } from "./durable_han
 import { openHcRunner, type DurableRunner, type RunnerLaunch, type RunnerProbe, type RunnerStart } from "./durable_runner.ts";
 import { DurableRuntime, type DurablePresentation } from "./durable_runtime.ts";
 import { DurableError, DurableStore } from "./durable_store.ts";
+import { gitWorktrees } from "./durable_worktree.ts";
 import { EventBus } from "./event_bus.ts";
 import { GitHubObjectUnavailable, createGitHubApprovalLifecycleReader, createGitHubApprovalReviewsReader, createGitHubRelatedPullRequestReader, createGitHubReviewReader, createReviewPublicationReconciler, type ReadApprovalReviews, type ReadGitHubReview, type ReconcileReviewPublication } from "./event_github.ts";
 import type { SequencedEvent } from "./event_relay.ts";
@@ -49,13 +50,34 @@ function pauseRead(context: TestContext) {
 
 function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (folder: string, fallback: DurableRunner) => DurableRunner,
   makePresentation?: (store: DurableStore, config: NativeConfig) => DurablePresentation) {
-  const folder = realpathSync(mkdtempSync(join(tmpdir(), "durable-transactions-")));
+  const folder = realpathSync(mkdtempSync(join(isolatedGit ? homedir() : tmpdir(), "durable-transactions-")));
   const path = join(folder, "events.sqlite3");
   const repoRoot = isolatedGit ? join(folder, "repo") : folder;
+  let isolatedWorktrees: ReturnType<typeof gitWorktrees> | undefined;
   if (isolatedGit) {
     mkdirSync(repoRoot);
     execFileSync("git", ["-C", repoRoot, "init", "-q"]);
     execFileSync("git", ["-C", repoRoot, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "fixture", "--allow-empty"]);
+    const wtParent = join(folder, "worktrees");
+    const trustFile = join(folder, "trust.json");
+    const wtBin = join(folder, "fake-wt");
+    writeFileSync(trustFile, JSON.stringify({ [folder]: true }));
+    writeFileSync(wtBin, `#!${process.execPath}
+const { execFileSync } = require('node:child_process');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const template = ${JSON.stringify(`${wtParent}/{{ repo }}/{{ branch | sanitize }}`)};
+if (args[0] === 'config') console.log(JSON.stringify({ user: { config: { 'worktree-path': template } } }));
+else if (args[0] === 'step') {
+  const [, branch, tpl] = args[4].match(/^\\{% set branch = "([^"]+)" %\\}(.*)$/);
+  console.log(JSON.stringify({ result: tpl.replace('{{ repo }}', path.basename(process.cwd())).replace('{{ branch | sanitize }}', branch.replaceAll('/', '-')) }));
+} else if (args[0] === 'switch') {
+  const workspace = JSON.parse(args[args.indexOf('--config-set') + 1].slice('worktree-path='.length));
+  execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-qb', args[2], workspace, args[4]]);
+  console.log(JSON.stringify({ path: workspace, branch: args[2] }));
+} else process.exitCode = 1;
+`, { mode: 0o700 });
+    isolatedWorktrees = gitWorktrees([folder], { wtBin, trustFile });
   }
   const doc = readFileSync(new URL("./docs/architecture/workflow-config-schema.md", import.meta.url), "utf8");
   const workflow = { ...JSON.parse([...doc.matchAll(/```json\n([\s\S]+?)\n```/g)].at(-1)![1]), repository: repository.fullName,
@@ -138,7 +160,7 @@ function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (fol
       if (failReview) throw new Error("review rate limit");
       await reviewRead?.(reviewId);
       return reviewById ? reviewById(reviewId) : review;
-    }, presentation: makePresentation?.(store, config) ?? presentation, worktrees: isolatedGit ? undefined : { path: () => folder, ensure: async () => {} }, openBucket,
+    }, presentation: makePresentation?.(store, config) ?? presentation, worktrees: isolatedWorktrees ?? { path: () => folder, ensure: async () => {} }, openBucket,
     async appendBucketEntries(entries, ledger, clock) {
       const writtenAt = clock();
       const hour = new Date(writtenAt).toISOString().slice(0, 13) + ":00:00Z";

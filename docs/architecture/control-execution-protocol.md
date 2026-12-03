@@ -196,7 +196,7 @@
 
 审批绑定事务、请求范围、对象或 head、审批组、版本及可选 `handoff`。人类决定支持四种兼容形态：`approve`、`reject`、`choice`（点击自定义 `HandoffOption` 按钮，附带命中的 `choice` 键）和 `reply`（开放式文本裁决，附带 `reason`）。
 
-- **Discord 按钮**：当 `handoff.options` 未提供时，消息附带原生 `Approve` / `Reject` 按钮（`custom_id: approval:<approve|reject>:<approvalId>:<version>`）；当 `handoff.options` 提供 1–4 项时，确定性代码按选项顺序生成对应按钮（`custom_id: approval:choice:<approvalId>:<version>:<optionId>`），决定生效或依据失效后禁用全部按钮。
+- **Discord 按钮**：当 `handoff.options` 未提供时，消息附带原生 `Approve` / `Reject` 按钮（`custom_id: approval:<approve|reject>:<approvalId>:<version>`）；当 `handoff.options` 提供 1–4 项时，确定性代码按选项顺序生成对应按钮（长度不超过 100 字符时使用 `approval:choice:<approvalId>:<version>:<optionId>`，超出 Discord 100 字符 `custom_id` 上限时自动改用可逆压缩编码 `approval:c:<43位base64url>:<version>:<optionId>`，解析端严格校验 32 字节还原），决定生效或依据失效后禁用全部按钮。
 - **Discord 提及命令**：支持 `@bot approve <approvalId> [note]`、`@bot reject <approvalId> [reason]` 以及 `@bot reply <approvalId> <text>`。所有 Discord 入口均核对配置服务器和 `approverGroup.discordUserIds`，`choice` 同时核对选项存在于该审批冻结的 `handoff.options`。
 
 GitHub 原生动作经 Webhook、`relay/` 和 EventBus 进入本机。正式 PR review 对 `pr-review` 范围表达批准或拒绝，控制面回读 review ID、当前 SHA、提交时间、`githubUserIds` 和人类身份。PR 合并、关闭以及 Issue Stage 或生命周期变化用于收敛已失效的审批依据。GitHub 评论继续按订阅规则投递，正文没有审批指令语义。审批回读与订阅直投独立推进。
