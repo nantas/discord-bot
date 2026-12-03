@@ -38,9 +38,9 @@ export function parseApprovalMention(text: string, botId: string) {
   const mention = /^<@!?(\d+)>[\t ]+/.exec(text);
   if (!mention || mention[1] !== botId) return;
   const command = text.slice(mention[0].length).trim();
-  const match = /^(approve|reject)[\t ]+([a-f\d]{64})(?:[\t ]+([\s\S]{1,1000}))?$/.exec(command);
-  if (!match || match[1] === "approve" && match[3]) return;
-  return { decision: match[1] as "approve" | "reject", approvalId: match[2], reason: match[3] };
+  const match = /^(approve|reject|reply)[\t ]+([a-f\d]{64})(?:[\t ]+([^\0]{1,1000}))?$/.exec(command);
+  if (!match || match[1] === "reply" && !match[3]?.trim()) return;
+  return { decision: match[1] as "approve" | "reject" | "reply", approvalId: match[2], reason: match[3] };
 }
 
 type PendingQuestion = { verification?: Promise<boolean> };

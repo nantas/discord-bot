@@ -4,12 +4,29 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { ApplicationCommandType, ChannelType, Client, ClientUser, Events, Guild, Message, MessageReferenceType, MessageType, Routes, TextChannel, type MessageReplyOptions, type RequestData, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
-import { createMentionHandler, listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
+import { createMentionHandler, listenForQuestions, messageStatePath, parseApprovalMention, removeLegacyAskCommand } from "./discord_mention.ts";
 import { untilAborted, type ReplyMessage, type SendReplyPart } from "./discord_reply.ts";
 import { fetchProjectActivity, openProjectAgent } from "./project_agent.ts";
 import { loadProjectPrompts } from "./project_prompts.ts";
 
 const botId = "123";
+
+test("approval mention commands bind the mentioned bot and cap optional or required text", () => {
+  const approvalId = "a".repeat(64);
+  for (const decision of ["approve", "reject", "reply"] as const) {
+    const command = `<@!${botId}> ${decision} ${approvalId}`;
+    const reason = "x".repeat(1000);
+    assert.deepEqual(parseApprovalMention(`${command} ${reason}`, botId), { decision, approvalId, reason });
+    assert.equal(parseApprovalMention(`${command} ${reason}x`, botId), undefined);
+    assert.equal(parseApprovalMention(`${command} a\0b`, botId), undefined);
+    assert.equal(parseApprovalMention(`prefix ${command} x`, botId), undefined);
+    assert.equal(parseApprovalMention(`${command} x`, "999"), undefined);
+    assert.equal(parseApprovalMention(command, botId)?.decision, decision === "reply" ? undefined : decision);
+  }
+  assert.equal(parseApprovalMention(`<@${botId}> reply ${approvalId}   `, botId), undefined);
+  assert.equal(parseApprovalMention(`<@${botId}> reply ${approvalId.slice(1)} x`, botId), undefined);
+  assert.equal(parseApprovalMention(`<@${botId}> reply ${approvalId}\nx`, botId), undefined);
+});
 const snapshot = { fetchedAt: "now", repositories: [{ repo: "owner/repo", events: [] }] };
 const botMessage: ReplyMessage = {
   id: "bot-answer", channelId: "channel", author: { id: botId, bot: true }, content: "Previous answer",

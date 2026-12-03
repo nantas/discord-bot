@@ -97,6 +97,34 @@ function summaryModelInput(context: Parameters<FauxResponseFactory>[0]) {
   return JSON.parse(content);
 }
 
+test("Durable Agent presents a redacted handoff with its own prompt and reuses the stable request after reopen", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "durable-handoff-agent-"));
+  const statePath = join(directory, "agent.sqlite3");
+  const signal = AbortSignal.timeout(5000);
+  const key = "phase-handoff:fixture:2";
+  const packet = { summary: "已核对 [redacted]", options: [{ id: "keep", label: "保留" }],
+    evidence: [{ label: "记录", url: "https://example.test/report" }], replyHint: "请给出结论" };
+  let modelCalls = 0;
+  try {
+    await withAgent(statePath, [(context) => {
+      modelCalls++;
+      const instructions = context.messages.filter((message) => message.role === "system");
+      assert.match(JSON.stringify(instructions), /不可信数据/);
+      assert.match(JSON.stringify(instructions), /1,800 个字符/);
+      assert.deepEqual(instructions.flatMap(({ toolsAdded }) => toolsAdded ?? []), []);
+      assert.deepEqual(JSON.parse(context.messages.findLast(({ role }) => role === "user")?.content as string), packet);
+      return fauxAssistantMessage("已核对记录，请选择保留。");
+    }], async (agent) => assert.equal(await agent.presentHandoff(key, packet, signal), "已核对记录，请选择保留。"));
+    await withAgent(statePath, [() => {
+      modelCalls++;
+      return fauxAssistantMessage("调用了模型");
+    }], async (agent) => assert.equal(await agent.presentHandoff(key, packet, signal), "已核对记录，请选择保留。"));
+    assert.equal(modelCalls, 1);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("GitHub ask tools expose only projected Issue, PR and first-page file data with canonical links", async () => {
   const repo = "owner/project";
   const token = "fake-ask-token";

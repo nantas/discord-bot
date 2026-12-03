@@ -9,7 +9,7 @@ import { listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./
 import { createAnnouncementPublisher } from "./discord_publish.ts";
 import type { EventBus } from "./event_bus.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
-import { approvalFailure, createDurablePresentation, discordPresentationPort, handleApprovalButtonInteraction } from "./durable_discord.ts";
+import { approvalFailure, approvalReceipt, createDurablePresentation, discordPresentationPort, handleApprovalButtonInteraction } from "./durable_discord.ts";
 import { openHcRunner } from "./durable_runner.ts";
 import { DurableRuntime } from "./durable_runtime.ts";
 import { DurableStore } from "./durable_store.ts";
@@ -169,7 +169,7 @@ async function main() {
       readRelated: createGitHubRelatedPullRequestReader(githubFetcher),
       readPublishedReview: createPublishedReviewReader(githubFetcher, githubFetcher.isReviewAuthor),
       reconcileReviewPublication: createReviewPublicationReconciler(githubFetcher, githubFetcher.isReviewAuthor),
-      presentation: createDurablePresentation(store, config, discordPresentationPort(discord), controlPlaneSecrets),
+      presentation: createDurablePresentation(store, config, discordPresentationPort(discord), controlPlaneSecrets, projectAgent.presentHandoff),
       runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000),
       openBucket: (hour, ledger) => projectAgent.openBucket(hour, ledger, controlPlaneSecrets, store.now),
       appendBucketEntries: (entries, ledger, now) => projectAgent.appendBucketEntries(entries, ledger, now, controlPlaneSecrets) });
@@ -221,7 +221,7 @@ async function main() {
     onApproval: durable && ((command, message) => durable!.discordReply(command.approvalId, undefined,
       { guildId: message.guildId, id: message.author.id, bot: message.author.bot ?? false },
       { decision: command.decision, reason: command.reason, evidence: `discord-message:${message.id}` }, shutdown.signal)
-      .then((result) => result.decision === "approve" ? "已批准。" : "已拒绝。", approvalFailure)),
+      .then((result) => approvalReceipt(result.decision), approvalFailure)),
     onError: (error) => console.error(`项目问答失败 (${errorDetail(error)})`),
   });
 

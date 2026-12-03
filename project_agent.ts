@@ -2,6 +2,8 @@ import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal, type Context } f
 import { AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, defineEntry, Harness, LiveDoc, type ConversationId, type SubmissionDraft, type SubmissionId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Models } from "@earendil-works/pi-ai/models";
+import { readFileSync } from "node:fs";
+import type { Handoff } from "./durable_handoff.ts";
 import type { BotModelRefs } from "./bot_models.ts";
 import { bucketEntryKind, redactBucketText, sanitizeBucketEntry, utcHour, type BucketEntry, type BucketEntryDraft,
   type BucketReceipt, type BucketSecrets } from "./bucket_entries.ts";
@@ -442,13 +444,15 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
 
   async function run({ sessionKey, requestId, input, signal, purpose, ask }: AgentRequest & {
     sessionKey: string;
-    input: AskInput | (() => Promise<AnnouncementInput | DigestInput>);
-    purpose: ProjectPurpose;
+    input: AskInput | Handoff | (() => Promise<AnnouncementInput | DigestInput>);
+    purpose: ProjectPurpose | "handoff";
     ask?: Pick<AskRequest, "onCancellation"> & { repos?: readonly string[] };
   }) {
     const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
     const configuration = {
-      model: modelRefs[purpose === "ask-general" ? "ask" : purpose], instructions: projectInstructions(prompts, purpose),
+      model: modelRefs[purpose === "ask-general" || purpose === "handoff" ? "ask" : purpose],
+      instructions: purpose === "handoff" ? readFileSync(new URL("./prompts/durable-handoff.md", import.meta.url), "utf8").trim() :
+        projectInstructions(prompts, purpose),
       extensions: ask?.repos ? [extension] : [], tools: ask?.repos ? tools : [],
     };
     const id = await root.commit(async (tx) => {
@@ -470,7 +474,7 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
     }, context);
     const conversation = await harness.conversation(id, context);
     if (!conversation) throw new Error("找不到对应的 Pi Durable 会话");
-    const draft = (value: AskInput | AnnouncementInput | DigestInput): SubmissionDraft => ({
+    const draft = (value: AskInput | Handoff | AnnouncementInput | DigestInput): SubmissionDraft => ({
       type: "input", requestId, whenBusy: "reject", content: JSON.stringify(value),
     });
     const lifetime = new AbortController();
@@ -579,6 +583,11 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
       }
       return pending.map(({ receipt }) => ({ ...receipt.saved! }));
     }, BACKGROUND_CONTEXT),
+    presentHandoff: (key: string, redactedHandoff: Handoff, signal: AbortSignal) => {
+      const requestId = `present:${key}`;
+      return run({ requestId, sessionKey: requestId, input: redactedHandoff, purpose: "handoff",
+        signal: AbortSignal.any([host.signal, signal]) });
+    },
     ask: (request: AskRequest) => {
       const { question, replyHistory, onCancellation } = request;
       const repository = request.mode === "repository";
