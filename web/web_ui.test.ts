@@ -724,6 +724,29 @@ test("Bucket transcript renders expandable structured document revisions as text
   assert.match(f.get("raw-content").textContent, /"waiting_reason"/);
 });
 
+test("Bucket lifecycle entries show category, time, truncation, plain text and Raw JSON", async () => {
+  const f = uiFixture();
+  await openView(f, "Bucket 管理", "buckets?limit=24", page([bucket]));
+  f.click("查看详情");
+  f.take("buckets/hour/overview").resolve(bucketDetails);
+  await f.paint();
+  const text = hostile + "🙂".repeat(4_000);
+  const record = { kind: "discord.bucket-entry", data: { text, category: "discord", eventTime: hour, truncated: true, originalBytes: 17000 } };
+  f.take("buckets/hour/transcript?limit=30").resolve({ ...page([{ kind: "entry", entryKind: record.kind, role: "discord", timestamp: hour,
+    preview: hostile, content: record, truncated: true, originalBytes: 17000, rawUrl: "/v1/view/raw/bucket-entry/test-ref" }]), bucket });
+  await f.paint();
+  const outlet = f.get("active-view");
+  assert.match(outlet.textContent, /Discord 通知.*控制面记录.*正文已截断到 16 KiB，原文 17000 字节。/s);
+  const card = outlet.all((node) => node.tag === "article" && node.textContent.includes("Discord 通知"))[0];
+  assert.equal((card.querySelector("time") as Element & { dateTime: string }).dateTime, "2026-01-01T03:00:00.000Z");
+  assert.equal(card.querySelector("pre").textContent, text);
+  assert.equal(card.all((node) => ["img", "script", "iframe"].includes(node.tag)).length, 0);
+  f.click("Raw JSON", card);
+  f.take("raw/bucket-entry/test-ref").resolve({ record });
+  await f.paint();
+  assert.match(f.get("raw-content").textContent, /discord\.bucket-entry/);
+});
+
 test("transaction Phase and receipt timeline appends items in server order", async () => {
   const f = uiFixture(false);
   await openView(f, "事务中心", "transactions?status=all&limit=30", page([tx]));

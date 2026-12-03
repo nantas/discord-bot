@@ -25,7 +25,7 @@ PR #22 已合入 `main`（`044f6fb`），完成未完成事务退出码 0 或 66
 | 项目 | 结果 |
 | --- | --- |
 | 仓库 | `nantas/discord-bot` |
-| `main` HEAD | `f643bd6`（PR #27 合入后）。 |
+| `main` HEAD | `c84c37a`（PR #28 合入后）。 |
 | 本机 LaunchAgent | `14f999f`（已启用 #23 终端自动回收，后续升级待授权）。 |
 | Node.js / npm | `v24.22.1` / `11.19.1` |
 | Herdr / Pi | `hc 0.1.22` / `pi 1.7.0` |
@@ -36,6 +36,6 @@ PR #22 已合入 `main`（`044f6fb`），完成未完成事务退出码 0 或 66
 1. [#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6) 已完成基于 `44b1df3` 的只读差距审计，本仓单仓配置与纯配置多仓验证已在本分支完成；剩余跨仓 `dwbonk-design` 改造与真实环境端到端验收待后续会话授权推进。仓内入口见 [discord-bot-domain](.agents/skills/discord-bot-domain/SKILL.md)。
 2. [#11 测试仓验证](https://github.com/nantas/discord-bot/issues/11) 已关闭；实机观察到的两项非阻塞备注——跨海 Webhook 超时兜底，以及 `Discord 审批回复失败` 的处理和无敏诊断——已在本分支完成代码加固。 [实机验收证据](https://github.com/nantas/discord-bot/issues/11#issuecomment-7318507703)
 3. #15 已由 PR #20 关闭。后续控制台变更合入前，使用 `verify-web-console` 在真实 Chrome 中验证桌面和移动端流程并保留证据。 [#15](https://github.com/nantas/discord-bot/issues/15) · [浏览器验证入口](.agents/skills/verify-web-console/SKILL.md)
-4. 小时 Bucket 对话 `entries` 缺少生产写入器，由 [#26](https://github.com/nantas/discord-bot/issues/26) 跟踪。该缺口不阻塞 #6 业务闭环，但影响真实 Bucket 聊天签收；实现前须明确入账消息映射。
+4. [#26](https://github.com/nantas/discord-bot/issues/26) 的小时 Bucket 生产写入器已在 `feat/bucket-entries-writer` 实现，记录控制面生命周期摘要并对齐只读控制台。独立 `@bot` 问答的历史检索另行设计。 [Bucket 入账契约](docs/architecture/system-architecture.md#bucket-conversation-与-active-ledger)
 
 具体工作、讨论和验收证据记录在 GitHub Issues。真实环境操作须经明确授权。 [协作约定](AGENTS.md) · [GitHub Issues](https://github.com/nantas/discord-bot/issues)

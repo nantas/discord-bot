@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { sanitizeBucketEntry, type BucketEntryDraft, type BucketSecrets } from "./bucket_entries.ts";
 import type { EventPointer } from "./relay/pointer.ts";
 import { RelayCursorError, type SequencedEvent } from "./event_relay.ts";
 import { issueFingerprint, stableKey, type Decision, type DispatchEnvelope, type EventIdentity, type IssueState,
@@ -49,9 +50,11 @@ type ReviewRow = { transactionId: string; reviewKey: string; status: "claimed" |
 export class EventStore {
   readonly db: DatabaseSync;
   private readonly now: () => number;
+  private readonly bucketSecrets: BucketSecrets;
 
-  constructor(path: string, consumerId: string, now = Date.now) {
+  constructor(path: string, consumerId: string, now = Date.now, bucketSecrets: BucketSecrets = () => []) {
     this.now = now;
+    this.bucketSecrets = bucketSecrets;
     this.db = new DatabaseSync(path);
     try {
       this.db.exec(`
@@ -96,6 +99,10 @@ export class EventStore {
         ) STRICT;
         CREATE INDEX IF NOT EXISTS event_routes_event ON event_routes(eventKey);
         CREATE INDEX IF NOT EXISTS event_routes_pending ON event_routes(action) WHERE status = 'pending';
+        CREATE TABLE IF NOT EXISTS bucket_entry_outbox (
+          key TEXT PRIMARY KEY, payload TEXT NOT NULL, ready INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS bucket_entry_outbox_ready ON bucket_entry_outbox(ready) WHERE ready = 1;
         CREATE TABLE IF NOT EXISTS event_reviews (
           repositoryId INTEGER NOT NULL, prNumber INTEGER NOT NULL, headSha TEXT NOT NULL,
           transactionId TEXT NOT NULL, reviewKey TEXT NOT NULL UNIQUE, status TEXT NOT NULL, receipt TEXT,
@@ -344,10 +351,25 @@ export class EventStore {
       ? stableKey("review-route", ref.repository.id, ref.object.number, state.headSha)
       : event.eventKey;
     const timestamp = this.timestamp();
-    this.db.prepare(`INSERT INTO event_routes (routeKey, eventKey, requestId, payload, action, status, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at
-      WHERE event_routes.status = 'stale'`)
-      .run(routeKey, event.eventKey, intent.requestId, JSON.stringify(intent), intent.decision.action, status, timestamp, timestamp);
+    this.atomic(() => {
+      const result = this.db.prepare(`INSERT INTO event_routes (routeKey, eventKey, requestId, payload, action, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at
+        WHERE event_routes.status = 'stale' RETURNING requestId`)
+        .get(routeKey, event.eventKey, intent.requestId, JSON.stringify(intent), intent.decision.action, status, timestamp, timestamp);
+      if (result?.requestId !== intent.requestId) return;
+      this.queueBucketEntry({ key: `route:${intent.pointer.deliveryId}`, category: "route", transactionId: intent.envelope?.transactionId ?? null,
+        eventTime: intent.pointer.receivedAt, text: `${intent.decision.action} · ${ref.repository.fullName} #${ref.object.number} · ${event.name}/${event.action}\n${intent.decision.description ?? ""}` });
+    });
+  }
+
+  queueBucketEntry({ key, ...entry }: BucketEntryDraft, ready = true) {
+    const payload = JSON.stringify(sanitizeBucketEntry(entry, this.bucketSecrets()));
+    this.db.prepare("INSERT INTO bucket_entry_outbox VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
+      .run(stableKey("bucket-entry", key), payload, Number(ready));
+  }
+
+  completeBucketEntry(key: string) {
+    this.db.prepare("UPDATE bucket_entry_outbox SET ready = 1 WHERE key = ? AND ready = 0").run(stableKey("bucket-entry", key));
   }
 
   pendingRoutes(actions: readonly Decision["action"][]): RouteIntent[] {

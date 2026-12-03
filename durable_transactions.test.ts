@@ -121,9 +121,14 @@ function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (fol
     };
     bus = new EventBus(path, { consumerId: "fake-consumer", pull: async (after) => events.filter(({ sequence }) => sequence > after),
       ack: async (sequence) => { acknowledged.push(sequence); } }, config.workflows, { readObject,
-      onInput: () => runtime.observeInput(), onObjectEvent: (...args) => runtime.queueGitHubEvent(...args),
+      onObjectEvent: (...args) => runtime.queueGitHubEvent(...args),
       dispatch: (...args) => runtime.dispatch(...args), sendDelivery: (...args) => runtime.deliver(...args) }, () => now);
     const store = new DurableStore(bus.store, { now: () => now, leaseMs });
+    const openBucket = async (hour: string, ledger: ReturnType<DurableStore["ledger"]>) => {
+      if (!opened.includes(hour)) opened.push(hour);
+      ledgerSnapshots.set(hour, ledger);
+      return opened.indexOf(hour) + 1;
+    };
     runtime = new DurableRuntime({ bus, store, config, runner: runnerAdapter?.(folder, runner) ?? runner, readObject, readApprovalReviews,
       readLifecycle: async () => typeof sameRound === "function" ? sameRound() : sameRound, readRelated: async () => related,
       readPublishedReview: async () => publishedReview, reconcileReviewPublication: (...args) => reconcilePublication(...args), readReview: async (_ref, _workflow, reviewId) => {
@@ -131,10 +136,12 @@ function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (fol
       if (failReview) throw new Error("review rate limit");
       await reviewRead?.(reviewId);
       return reviewById ? reviewById(reviewId) : review;
-    }, presentation, worktrees: isolatedGit ? undefined : { path: () => folder, ensure: async () => {} }, openBucket: async (hour, ledger) => {
-      if (!opened.includes(hour)) opened.push(hour);
-      ledgerSnapshots.set(hour, ledger);
-      return opened.indexOf(hour) + 1;
+    }, presentation, worktrees: isolatedGit ? undefined : { path: () => folder, ensure: async () => {} }, openBucket,
+    async appendBucketEntries(entries, ledger, clock) {
+      const writtenAt = clock();
+      const hour = new Date(writtenAt).toISOString().slice(0, 13) + ":00:00Z";
+      const conversation = await openBucket(hour, ledger);
+      return entries.map(() => ({ hour, conversation, ledgerVersion: ledger.version, writtenAt }));
     } });
     return runtime;
   }

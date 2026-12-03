@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import type { BucketSecrets } from "./bucket_entries.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveSecret, type NativeConfig, type openNativeState } from "./native_config.ts";
 import { GitHubObjectUnavailable } from "./event_github.ts";
@@ -11,7 +12,7 @@ import { isSequence, type EventPointer } from "./relay/pointer.ts";
 
 export type EventBusPorts = {
   readObject: ReadObject;
-  onInput?: () => void;
+  bucketSecrets?: BucketSecrets;
   // Synchronous durable observers commit with routing and can reconcile independently.
   onObjectEvent?: (pointer: EventPointer, ref: ObjectRef) => void;
   // Transport success is separate from the recipient's durable acceptance.
@@ -42,7 +43,7 @@ export class EventBus {
   private processing?: Promise<void>;
 
   constructor(path: string, relay: RelayTransport, workflows: ReadonlyMap<string, Workflow>, ports: EventBusPorts, now = Date.now) {
-    this.store = new EventStore(path, relay.consumerId, now);
+    this.store = new EventStore(path, relay.consumerId, now, ports.bucketSecrets);
     this.relay = relay;
     this.workflows = workflows;
     this.ports = ports;
@@ -62,11 +63,7 @@ export class EventBus {
     if (cursor.persisted > cursor.acknowledged) await this.ack(cursor.persisted, signal);
     const events = await this.relay.pull(cursor.persisted, wait, signal);
     if (events.length) {
-      const sequence = this.store.atomic(() => {
-        const sequence = this.store.commitPage(cursor.persisted, events);
-        this.ports.onInput?.();
-        return sequence;
-      });
+      const sequence = this.store.commitPage(cursor.persisted, events);
       await this.ack(sequence, signal);
     }
     return events.length;
@@ -353,10 +350,7 @@ export class EventBus {
         if (current.kind !== "issue") throw new Error("invalid_issue_snapshot");
         this.store.atomic(() => {
           const snapshot = this.store.snapshot(ref, current, now + workflow.issue.stageSource.reconcileSeconds * 1_000);
-          if (!snapshot.baseline && snapshot.changed) {
-            this.store.queueSnapshot(ref, current, snapshot.revision, now);
-            this.ports.onInput?.();
-          }
+          if (!snapshot.baseline && snapshot.changed) this.store.queueSnapshot(ref, current, snapshot.revision, now);
         });
       } catch (error) {
         if (error instanceof GitHubObjectUnavailable) this.store.retireIssue(ref);

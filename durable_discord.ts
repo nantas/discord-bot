@@ -6,7 +6,7 @@ import { stableKey } from "./event_router.ts";
 import type { NativeConfig } from "./native_config.ts";
 import type { DurablePresentation, DurableRuntime } from "./durable_runtime.ts";
 import { DurableError, type Approval, type ApprovalDecision, type DiscordMapping, type DurableStore } from "./durable_store.ts";
-import { redact } from "./web/redact.ts";
+import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 
 export function approvalButtons(approval: Pick<Approval, "approvalId" | "version" | "receipt" | "invalidated">) {
   const disabled = !!(approval.receipt || approval.invalidated);
@@ -118,7 +118,7 @@ function dayKey(format: Intl.DateTimeFormat, now: number) {
 }
 
 export function createDurablePresentation(store: DurableStore, config: NativeConfig, port: DiscordPresentationPort,
-  knownSecrets: () => readonly string[] | undefined = () => []): DurablePresentation {
+  knownSecrets: BucketSecrets = () => []): DurablePresentation {
   const { mode, timezone } = config.global.discordPresentation;
   const date = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" });
   const inFlight = new Map<string, Promise<DiscordMapping>>();
@@ -128,10 +128,25 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
   function summarize(content: string) {
     const secrets = knownSecrets();
     if (!secrets) return null;
-    const safe = redact(content, secrets) as string;
+    const safe = redactBucketText(content, secrets);
     const normalized = safe.replace(/`/g, "").replace(/\s+/g, " ").replace(/[\u0000-\u001f\u007f]/g, "").trim();
     // Removing formatting and control characters can join fragments of a credential.
-    return (redact(normalized, secrets) as string).slice(0, 240).replace(/[\uD800-\uDBFF]$/u, "");
+    return redactBucketText(normalized, secrets).slice(0, 240).replace(/[\uD800-\uDBFF]$/u, "");
+  }
+
+  function beginPresentation(key: string, transactionId: string | null, kind: "discord-send" | "discord-edit",
+    target: string, content: string, summary: string | null) {
+    return store.events.atomic(() => {
+      const first = store.beginEffect(key, transactionId, kind, target, summary);
+      if (!key.startsWith("daily-anchor:")) {
+        const effect = store.effect(key)!;
+        // An existing staged entry keeps the original send text when the effect is recovered.
+        const text = first || kind === "discord-edit" ? content : effect.message_summary ?? "Discord 通知";
+        store.events.queueBucketEntry({ key: `discord:${key}`, category: "discord", transactionId,
+          eventTime: new Date(effect.created_at).toISOString(), text: redactBucketText(text, knownSecrets()) }, false);
+      }
+      return first;
+    });
   }
 
   async function send(key: string, channel: string, message: MessageInput, transactionId: string | null, signal?: AbortSignal) {
@@ -143,7 +158,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       const nonce = stableKey("discord-message", key).slice(0, 24);
       const marker = `\n\n-# ${nonce}`;
       const summary = transactionId ? summarize(message.content) : null;
-      const first = store.beginEffect(key, transactionId, "discord-send", channel, summary);
+      const first = beginPresentation(key, transactionId, "discord-send", channel, message.content, summary);
       const effect = store.effect(key)!;
       // The original intent fixes the destination even if the retry happens the next day.
       channel = effect.target;
@@ -204,7 +219,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       const prior = store.mapping(messageKey) ?? await post(messageKey, channelId(workflow), body, tx.transactionId, signal);
       if (recoverSend && result) {
         const summary = summarize(content);
-        store.beginEffect(key, tx.transactionId, "discord-edit", prior.message_id, summary);
+        beginPresentation(key, tx.transactionId, "discord-edit", prior.message_id, content, summary);
         await port.edit(prior.channel_id, prior.message_id, body, signal);
         const thread = prior.thread_id ?? (store.isDiscordThread(prior.channel_id) ? prior.channel_id : null);
         store.recordDiscordEffect(key, "presented", { ...prior, thread_id: thread }, tx.transactionId, summary);

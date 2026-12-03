@@ -1199,13 +1199,40 @@ test("bucket overview reads documents checkpointed by the real Pi Durable writer
   const id = await agent.openBucket(hour, ledger);
   f.store.bindBucket(f.store.touchBucket(), id, ledger.version);
   const web = await consoleFixture(t, f.stateDir);
-  const overview = await readJson<{ persistedLedger: { version: number; entryCount: number }; startupDocuments: { kind: string; content: unknown }[] }>(
-    web, `/v1/view/buckets/${hour}/overview`, await web.signIn());
+  const headers = await web.signIn();
+  const overviewPath = `/v1/view/buckets/${hour}/overview`;
+  type BucketOverview = { persistedLedger: { version: number; entryCount: number };
+    startupDocuments: { kind: string; content: unknown }[]; contextStats: { entryCount: number; documentCount: number } };
+  const before = await readJson<BucketOverview>(web, overviewPath, headers);
+  const text = `<script>throw 1</script>
+${"🙂".repeat(4_100)}`;
+  f.events.queueBucketEntry({ key: "phase:fixture", category: "phase", transactionId: null, eventTime: hour, text });
+  const entries = f.store.pendingBucketEntries();
+  const receipts = await agent.appendBucketEntries(entries, ledger, () => Date.parse(hour));
+  f.store.finishBucketEntries(entries, receipts);
+  assert.ok(receipts.every(({ conversation }) => conversation === id));
+  const overview = await readJson<BucketOverview>(web, overviewPath, headers);
   assert.equal(overview.persistedLedger.version, ledger.version);
   assert.equal(overview.persistedLedger.entryCount, 1);
   assert.deepEqual(overview.startupDocuments.find(({ kind }) => kind === "discord.session-conversation")?.content, { id });
   assert.deepEqual(overview.startupDocuments.find(({ kind }) => kind === "discord.bucket-ledger")?.content,
     { version: ledger.version, entries: ledger.entries.map((entry) => ({ ...entry })) });
+  assert.deepEqual(overview.startupDocuments, before.startupDocuments);
+  assert.equal(overview.contextStats.documentCount, before.contextStats.documentCount);
+  assert.equal(overview.contextStats.entryCount, 2);
+  const transcript = await readJson<Page<{ entryKind: string; kind: string; role: string; timestamp: string; preview: string;
+    rawUrl: string; truncated?: boolean; originalBytes?: number }>>(web, `/v1/view/buckets/${hour}/transcript`, headers);
+  const phase = transcript.items.find(({ role }) => role === "phase")!;
+  assert.ok(phase);
+  assert.deepEqual([phase.kind, phase.entryKind, phase.role, phase.timestamp, phase.truncated, phase.originalBytes],
+    ["entry", "discord.bucket-entry", "phase", hour, true, Buffer.byteLength(text)]);
+  assert.ok(phase.preview.startsWith("<script>throw 1</script>"));
+  assert.match(phase.rawUrl, /^\/v1\/view\/raw\/bucket-entry\//);
+  const raw = await readJson<{ record: { kind: string; data: { text: string; truncated: boolean } } }>(web, phase.rawUrl, headers);
+  assert.equal(raw.record.kind, "discord.bucket-entry");
+  assert.equal(raw.record.data.truncated, true);
+  assert.ok(text.startsWith(raw.record.data.text));
+  assert.ok(Buffer.byteLength(raw.record.data.text) <= 16 * 1024);
 });
 
 test("short viewer secrets can overlap display IDs without breaking detail navigation", async (t) => {
