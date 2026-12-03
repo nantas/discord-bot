@@ -168,6 +168,7 @@ const labels = {
   approval: "审批", approvalAudit: "审批审计", callback: "Worker 回调", effect: "执行记录",
   missing_type: "缺少主标签", conflicting_type: "主标签冲突", unknown_type: "未知主标签", unknown_stage: "未知阶段",
   eventCallback: "事件回执", recovery: "恢复记录", route: "路由决策", subscription: "订阅",
+  dispatch: "事务派发", phase: "Phase", blocker: "阻塞", discord: "Discord 通知", "discord.bucket-entry": "控制面记录",
   "discord-send": "Discord 发送", "discord-edit": "Discord 编辑", "discord-thread": "Discord 线程",
   "Subscription delivery": "订阅投递", "Worker callback": "Worker 回调", "Worker heartbeat": "Worker 心跳", "Hourly bucket": "小时 Bucket",
 };
@@ -770,6 +771,7 @@ function contextRow(item) {
 }
 
 function readableEntryText(item) {
+  if (item.entryKind === "discord.bucket-entry" && typeof item.content?.data?.text === "string") return item.content.data.text;
   const record = item.message ?? item.model?.[0] ?? item.content?.message ?? item.content?.model?.[0] ?? item.content ?? item;
   const text = record.text ?? record.stdout ?? record.toolResult ?? record.content;
   if (typeof text === "string") return text.slice(0, 6000);
@@ -813,6 +815,7 @@ function transcriptRow(item) {
     box("div", "line", box("div", "badges", pill(item.role ?? (document ? "document" : kind)), item.role && kind ? pill(kind) : undefined), timestamp(item.timestamp)),
     !tool && !document && recordText && !longText ? el("p", recordText, "reading-text") : summary(title),
     document ? fields([["提交序号", item.seq], ["版本", item.documentVersion], ["修订类型", item.revisionKind]]) : undefined,
+    item.truncated && typeof item.originalBytes === "number" ? el("p", "正文已截断到 16 KiB，原文 " + item.originalBytes + " 字节。", "muted") : undefined,
     actions(rawButton(item.rawUrl)),
     structured ?? (tool || longText || (document && recordText && recordText !== item.preview) ? disclosure(tool ? "工具详情" : "展开正文",
       fields([["工具", names.length ? names.join(" · ") : undefined]]),

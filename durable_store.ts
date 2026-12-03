@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import { utcHour, type BucketCategory, type BucketEntryDraft, type BucketReceipt } from "./bucket_entries.ts";
 import { issueFingerprint, stableKey, type DispatchEnvelope, type ObjectRef, type ObjectState } from "./event_router.ts";
 import type { EventStore, ReviewReceipt, ReviewRef, RouteIntent, Target } from "./event_store.ts";
 import type { RunnerCleanupMode, RunnerCleanupObservation, RunnerCleanupTarget } from "./durable_runner.ts";
@@ -247,7 +248,10 @@ export class DurableStore {
       JSON.stringify(envelope), intent.ref.repository.fullName.toLowerCase(), intent.ref.repository.id, envelope.object.kind,
       envelope.object.number, "headSha" in envelope.object ? envelope.object.headSha : null, JSON.stringify(intent.state),
       role, session, workspace, session, this.events.cursor().persisted, envelope.description, this.now());
-      if (inserted) this.updateLedger(transactionId);
+      if (inserted) {
+        this.updateLedger(transactionId);
+        this.bucketEntry(`tx:${transactionId}`, "dispatch", transactionId, `创建事务 · ${intent.decision.action}\n${envelope.description}`);
+      }
       const tx = this.transaction(transactionId);
       if (!tx || tx.requestId !== requestId || JSON.stringify(tx.envelope) !== JSON.stringify(envelope)) {
         throw new Error("dispatch_request_conflict");
@@ -293,17 +297,38 @@ export class DurableStore {
 
   ledger() { return DurableStore.readLedger(this.events.db); }
 
-  private currentHour() { return new Date(this.now()).toISOString().slice(0, 13) + ":00:00Z"; }
+  private bucketEntry(key: string, category: BucketCategory, transactionId: string | null, text: string,
+    eventTime = new Date(this.now()).toISOString()) {
+    this.events.queueBucketEntry({ key, category, transactionId, text, eventTime });
+  }
+
+  pendingBucketEntries(): BucketEntryDraft[] {
+    return this.events.db.prepare("SELECT key, payload FROM bucket_entry_outbox WHERE ready = 1 ORDER BY rowid LIMIT 32").all()
+      .map(({ key, payload }) => ({ ...decode<Omit<BucketEntryDraft, "key">>(payload), key: key as string }));
+  }
+
+  finishBucketEntries(entries: BucketEntryDraft[], receipts: BucketReceipt[]) {
+    if (entries.length !== receipts.length) throw new Error("bucket_receipt_count_mismatch");
+    this.events.atomic(() => {
+      for (const { hour, conversation, ledgerVersion, writtenAt } of receipts) {
+        const bucket = this.get("SELECT conversation_id, ledger_version FROM hourly_buckets WHERE hour = ?", hour);
+        if (!bucket) this.run("INSERT INTO hourly_buckets VALUES (?, ?, ?, ?)", hour, conversation, ledgerVersion, writtenAt);
+        else if (bucket.conversation_id !== null && bucket.conversation_id !== conversation) throw new Error("bucket_conversation_mismatch");
+        else if (bucket.conversation_id === null || Number(bucket.ledger_version) < ledgerVersion) this.bindBucket(hour, conversation, ledgerVersion);
+      }
+      for (const { key } of entries) this.run("DELETE FROM bucket_entry_outbox WHERE key = ? AND ready = 1", key);
+    });
+  }
 
   touchBucket() {
-    const hour = this.currentHour();
+    const hour = utcHour(this.now());
     this.run("INSERT INTO hourly_buckets VALUES (?, NULL, 0, ?) ON CONFLICT(hour) DO NOTHING", hour, this.now());
     return hour;
   }
 
   bucketsToRefresh(): string[] {
-    return this.events.db.prepare(`SELECT hour FROM hourly_buckets WHERE conversation_id IS NULL OR
-      (hour = ? AND ledger_version < (SELECT version FROM ledger_revision)) ORDER BY hour`).all(this.currentHour())
+    return this.events.db.prepare(`SELECT hour FROM hourly_buckets WHERE hour = ? AND
+      conversation_id IS NOT NULL AND ledger_version < (SELECT version FROM ledger_revision)`).all(utcHour(this.now()))
       .map(({ hour }) => hour as string);
   }
 
@@ -318,10 +343,16 @@ export class DurableStore {
         version = version + 1, updated_at = ? WHERE transactionId = ? AND version = ? AND status <> 'completed'`,
       phase, status, summary, checkpoint, reason, this.now(), tx.transactionId, tx.version);
       if (!changed) throw new DurableError(409, "transaction_changed");
+      const category = status === "waiting-human" ? "blocker" : tx.status === "waiting-human" ? "recovery" : "phase";
+      this.bucketEntry(`phase:${tx.transactionId}:${tx.generation}:${tx.version + 1}`, category, tx.transactionId,
+        `${phase} · ${status}\n${[summary, reason].filter(Boolean).join("\n")}`);
       if (status === "completed") {
         this.queueClosedRunners(tx, "completed");
-        this.run(`UPDATE approvals SET invalidated = 'transaction_completed', version = version + 1 WHERE transactionId = ?
-          AND receipt IS NULL AND invalidated IS NULL`, tx.transactionId);
+        const invalidated = this.events.db.prepare(`UPDATE approvals SET invalidated = 'transaction_completed', version = version + 1
+          WHERE transactionId = ? AND receipt IS NULL AND invalidated IS NULL RETURNING approvalId, version`).all(tx.transactionId);
+        for (const { approvalId, version } of invalidated) {
+          this.bucketEntry(`approval-invalidation:${approvalId}:${version}`, "approval", tx.transactionId, "审批失效 · 事务已完成");
+        }
         this.run(`DELETE FROM event_reviews WHERE transactionId = ? AND status = 'claimed' AND reviewKey IN
           (SELECT reviewKey FROM transaction_review_claims WHERE transactionId = ?)`, tx.transactionId, tx.transactionId);
         this.run(`DELETE FROM transaction_review_claims WHERE transactionId = ? AND NOT EXISTS
@@ -570,6 +601,7 @@ export class DurableStore {
       }
       this.settleExitLease(tx, owner, now, true);
       this.defer(id, now + (consecutiveCrashes === 2 ? 10_000 : 5_000));
+      this.bucketEntry(key, "recovery", id, `运行器退出，等待重试 · exit ${exitCode}`);
       return "deferred";
     });
   }
@@ -722,7 +754,6 @@ export class DurableStore {
             throw new DurableError(409, "review_claim_released");
           }
         }
-        this.touchBucket();
         return receipt;
       }
       if (scope === "heartbeat" && tx.status === "completed") {
@@ -735,7 +766,6 @@ export class DurableStore {
       const receipt = apply(tx);
       this.run("INSERT INTO callback_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?)", tx.transactionId, requestId, hash,
         tx.role, tx.sessionId, tx.generation, JSON.stringify(receipt), this.now());
-      this.touchBucket();
       return receipt;
     });
   }
@@ -768,6 +798,7 @@ export class DurableStore {
       session, generation, timestamp, id, tx.role, tx.sessionId, tx.generation);
       this.run("UPDATE approvals SET generation = ? WHERE transactionId = ? AND generation = ?", generation, id, tx.generation);
       this.updateLedger(id);
+      this.bucketEntry(`handoff:${id}:${generation}`, "recovery", id, `事务换代 · ${tx.generation} → ${generation}`);
       return this.transaction(id)!;
     });
   }
@@ -787,6 +818,8 @@ export class DurableStore {
         version = version + 1, updated_at = ? WHERE transactionId = ?`, terminal, name, createdMs ?? null, now, tx.transactionId);
       this.updateLedger(tx.transactionId);
       this.finishEffect(key, JSON.stringify({ terminal, boundVersion: tx.version + 1 }));
+      this.bucketEntry(`launch:${key}`, tx.status === "queued" ? "dispatch" : "recovery", tx.transactionId,
+        `${tx.status === "queued" ? "派发" : "恢复"}工作会话 · 第 ${tx.generation} 代`);
     });
   }
 
@@ -803,9 +836,10 @@ export class DurableStore {
     this.events.atomic(() => {
       const { channel_id, message_id, thread_id } = mapping;
       this.mapMessage(key, channel_id, message_id, thread_id);
-      this.run(`UPDATE transaction_effects SET receipt = ?, transactionId = coalesce(transactionId, ?),
+      const changed = this.run(`UPDATE transaction_effects SET receipt = ?, transactionId = coalesce(transactionId, ?),
         message_summary = CASE WHEN ? THEN ? ELSE message_summary END WHERE key = ? AND receipt IS NULL`,
       receipt, transactionId, Number(summary !== undefined), summary ?? null, key);
+      if (changed) this.events.completeBucketEntry(`discord:${key}`);
     });
   }
 
@@ -836,15 +870,18 @@ export class DurableStore {
   }
 
   openApproval(tx: Transaction, requestId: string, scope: Approval["scope"], question: string, group: string, live: ObjectState) {
-    if (this.pendingApproval(tx.transactionId) || this.readyApprovals(tx.transactionId).length) {
-      throw new DurableError(409, "approval_already_open");
-    }
-    const approvalId = stableKey("approval", tx.transactionId, requestId);
-    this.run("INSERT INTO approvals VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, NULL, NULL, NULL)", approvalId, tx.transactionId,
-      tx.generation, scope, question, group, approvalFingerprint(live), this.now());
-    this.phase(tx, "等待审批", "waiting-approval", tx.summary, tx.checkpoint, question);
-    this.run("UPDATE transaction_leases SET counts_slot = 0 WHERE transactionId = ? AND generation = ?", tx.transactionId, tx.generation);
-    return { approvalId, version: 1 };
+    return this.events.atomic(() => {
+      if (this.pendingApproval(tx.transactionId) || this.readyApprovals(tx.transactionId).length) {
+        throw new DurableError(409, "approval_already_open");
+      }
+      const approvalId = stableKey("approval", tx.transactionId, requestId);
+      this.run("INSERT INTO approvals VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, NULL, NULL, NULL)", approvalId, tx.transactionId,
+        tx.generation, scope, question, group, approvalFingerprint(live), this.now());
+      this.phase(tx, "等待审批", "waiting-approval", tx.summary, tx.checkpoint, question);
+      this.run("UPDATE transaction_leases SET counts_slot = 0 WHERE transactionId = ? AND generation = ?", tx.transactionId, tx.generation);
+      this.bucketEntry(`approval-request:${approvalId}`, "approval", tx.transactionId, `请求审批 · ${scope}\n${question}`);
+      return { approvalId, version: 1 };
+    });
   }
 
   presentationApprovals(): Approval[] {
@@ -876,32 +913,40 @@ export class DurableStore {
     ref.object.kind, ref.object.number).map((row) => this.readApproval(row)!);
   }
 
-  recordDecision(approval: Approval, reply: ApprovalReply) {
-    const current = this.approval(approval.approvalId)!;
-    if (current.invalidated || current.generation !== approval.generation ||
-      (current.version !== approval.version && !(current.receipt && current.version === approval.version + 1))) {
-      throw new DurableError(409, "approval_changed");
-    }
-    const receipt = current.receipt ?? reply;
-    if (!current.receipt) {
-      this.run(`UPDATE approvals SET receipt = ?, version = version + 1 WHERE approvalId = ? AND version = ?
-        AND receipt IS NULL AND invalidated IS NULL`, JSON.stringify(reply), approval.approvalId, approval.version);
-    }
-    const conflict = receipt.decision !== reply.decision;
-    this.run(`INSERT INTO approval_audit (approvalId, evidence, reply, outcome, created_at, transactionId)
-      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, current.approvalId, reply.evidence, JSON.stringify(reply),
-    conflict ? "conflict" : current.receipt ? "duplicate" : "accepted", this.now(), current.transactionId);
-    return { receipt, conflict };
+  recordDecision(approval: Approval, reply: ApprovalReply, eventTime?: string) {
+    return this.events.atomic(() => {
+      const current = this.approval(approval.approvalId)!;
+      if (current.invalidated || current.generation !== approval.generation ||
+        (current.version !== approval.version && !(current.receipt && current.version === approval.version + 1))) {
+        throw new DurableError(409, "approval_changed");
+      }
+      const receipt = current.receipt ?? reply;
+      if (!current.receipt) {
+        this.run(`UPDATE approvals SET receipt = ?, version = version + 1 WHERE approvalId = ? AND version = ?
+          AND receipt IS NULL AND invalidated IS NULL`, JSON.stringify(reply), approval.approvalId, approval.version);
+        this.bucketEntry(`approval-decision:${approval.approvalId}:${approval.version + 1}`, "approval", current.transactionId,
+          `审批决定 · ${reply.channel} · ${reply.decision}${reply.reason ? `\n${reply.reason}` : ""}`, eventTime);
+      }
+      const conflict = receipt.decision !== reply.decision;
+      this.run(`INSERT INTO approval_audit (approvalId, evidence, reply, outcome, created_at, transactionId)
+        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, current.approvalId, reply.evidence, JSON.stringify(reply),
+      conflict ? "conflict" : current.receipt ? "duplicate" : "accepted", this.now(), current.transactionId);
+      return { receipt, conflict };
+    });
   }
 
-  invalidate(approval: Approval, reason: string) {
-    if (!this.run(`UPDATE approvals SET invalidated = ?, version = version + 1 WHERE approvalId = ?
-      AND version = ? AND invalidated IS NULL`, reason, approval.approvalId, approval.version)) return false;
-    const original = stableKey("approval-delivery", approval.approvalId);
-    const revoke = stableKey("approval-revocation", approval.approvalId);
-    this.beginEffect(revoke, approval.transactionId, "approval-revocation", approval.approvalId);
-    this.finishEffect(original, JSON.stringify({ supersededBy: revoke }));
-    return true;
+  invalidate(approval: Approval, reason: string, eventTime?: string) {
+    return this.events.atomic(() => {
+      if (!this.run(`UPDATE approvals SET invalidated = ?, version = version + 1 WHERE approvalId = ?
+        AND version = ? AND invalidated IS NULL`, reason, approval.approvalId, approval.version)) return false;
+      const original = stableKey("approval-delivery", approval.approvalId);
+      const revoke = stableKey("approval-revocation", approval.approvalId);
+      this.beginEffect(revoke, approval.transactionId, "approval-revocation", approval.approvalId);
+      this.finishEffect(original, JSON.stringify({ supersededBy: revoke }));
+      this.bucketEntry(`approval-invalidation:${approval.approvalId}:${approval.version + 1}`, "approval", approval.transactionId,
+        `审批失效 · ${reason}`, eventTime);
+      return true;
+    });
   }
 
   readyApprovals(id: string): Approval[] {

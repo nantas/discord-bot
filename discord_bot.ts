@@ -141,12 +141,16 @@ async function main() {
     const { relaySecret, viewerSecret, operatorSecret, resolveOperatorCredential, presentationSecrets } =
       createPreviewSecretCache(config.instance, runtimeSecrets);
     const observedRelaySecrets = new Set<string>();
+    const controlPlaneSecrets = () => {
+      const secrets = presentationSecrets();
+      return secrets && [...secrets, ...observedRelaySecrets];
+    };
     const [{ openNativeEventBus }, { createGitHubObjectReader, createGitHubReviewReader, createGitHubApprovalReviewsReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createPublishedReviewReader, createReviewPublicationReconciler }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
     const readObject = createGitHubObjectReader(githubFetcher, undefined, true);
     const reported = new Map<string, string>();
     eventBus = openNativeEventBus(config, state, {
       readObject,
-      onInput: () => durable!.observeInput(),
+      bucketSecrets: controlPlaneSecrets,
       onObjectEvent: (...args) => durable!.queueGitHubEvent(...args),
       dispatch: (...args) => durable!.dispatch(...args),
       sendDelivery: (...args) => durable!.deliver(...args),
@@ -165,11 +169,10 @@ async function main() {
       readRelated: createGitHubRelatedPullRequestReader(githubFetcher),
       readPublishedReview: createPublishedReviewReader(githubFetcher, githubFetcher.isReviewAuthor),
       reconcileReviewPublication: createReviewPublicationReconciler(githubFetcher, githubFetcher.isReviewAuthor),
-      presentation: createDurablePresentation(store, config, discordPresentationPort(discord), () => {
-        const secrets = presentationSecrets();
-        return secrets && [...secrets, ...observedRelaySecrets];
-      }),
-      runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000), openBucket: projectAgent.openBucket });
+      presentation: createDurablePresentation(store, config, discordPresentationPort(discord), controlPlaneSecrets),
+      runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000),
+      openBucket: (hour, ledger) => projectAgent.openBucket(hour, ledger, controlPlaneSecrets, store.now),
+      appendBucketEntries: (entries, ledger, now) => projectAgent.appendBucketEntries(entries, ledger, now, controlPlaneSecrets) });
     callbacks = await openDurableCallbacks(runtime, { ...config.global.callbackListener,
       operatorSecret: resolveOperatorCredential && (() => {
         const secret = resolveOperatorCredential();

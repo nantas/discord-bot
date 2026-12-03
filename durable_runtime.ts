@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import type { BucketEntryDraft, BucketReceipt } from "./bucket_entries.ts";
 import type { EventBus } from "./event_bus.ts";
 import { GitHubObjectUnavailable, type ReadApprovalLifecycle, type ReadApprovalReviews, type ReadGitHubReview, type ReadPublishedReview, type ReadRelatedPullRequest, type ReconcileReviewPublication } from "./event_github.ts";
 import { isStale, stableKey, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
@@ -32,7 +33,9 @@ export class DurableRuntime {
   private readonly readLifecycle: ReadApprovalLifecycle;
   private readonly readRelated: ReadRelatedPullRequest;
   private readonly presentation: DurablePresentation;
-  private readonly openBucket: (hour: string, ledger: ReturnType<DurableStore["ledger"]>) => Promise<number>;
+  private readonly openBucket: (hour: string, ledger: ReturnType<DurableStore["ledger"]>) => Promise<number | undefined>;
+  private readonly appendBucketEntries?: (entries: readonly BucketEntryDraft[], ledger: ReturnType<DurableStore["ledger"]>,
+    now: () => number) => Promise<BucketReceipt[]>;
   private readonly callbackUrl: string;
   private tick?: Promise<void>;
   private cleanupTick?: Promise<void>;
@@ -43,12 +46,13 @@ export class DurableRuntime {
   private readonly sending = new Set<string>();
   private readonly stepping = new Set<string>();
 
-  constructor({ bus, config, runner, readObject, readReview, readApprovalReviews, readPublishedReview, reconcileReviewPublication, readLifecycle, readRelated, presentation, openBucket, callbackUrl, store, owner, worktrees }: {
+  constructor({ bus, config, runner, readObject, readReview, readApprovalReviews, readPublishedReview, reconcileReviewPublication, readLifecycle, readRelated, presentation, openBucket, appendBucketEntries, callbackUrl, store, owner, worktrees }: {
     bus: EventBus; config: NativeConfig; runner: DurableRunner; readObject: ReadObject; readReview: ReadGitHubReview;
     readApprovalReviews?: ReadApprovalReviews;
     readLifecycle: ReadApprovalLifecycle; readRelated: ReadRelatedPullRequest; readPublishedReview: ReadPublishedReview;
     reconcileReviewPublication: ReconcileReviewPublication;
-    presentation: DurablePresentation; openBucket: DurableRuntime["openBucket"]; callbackUrl?: string; store?: DurableStore; owner?: string; worktrees?: WorktreeProvider;
+    presentation: DurablePresentation; openBucket: DurableRuntime["openBucket"]; appendBucketEntries?: DurableRuntime["appendBucketEntries"];
+    callbackUrl?: string; store?: DurableStore; owner?: string; worktrees?: WorktreeProvider;
   }) {
     this.owner = owner ?? randomUUID();
     this.bus = bus;
@@ -64,6 +68,7 @@ export class DurableRuntime {
     this.readRelated = readRelated;
     this.presentation = presentation;
     this.openBucket = openBucket;
+    this.appendBucketEntries = appendBucketEntries;
     this.callbackUrl = callbackUrl ?? `http://127.0.0.1:${config.global.callbackListener.port}`;
     this.store = store ?? new DurableStore(bus.store, { leaseMs: config.global.transaction.leaseSeconds * 1000,
       maxConcurrent: config.global.transaction.maxConcurrentTransactions });
@@ -149,11 +154,8 @@ export class DurableRuntime {
     this.store.events.atomic(() => {
       this.store.admit(admitted, workspace);
       this.bus.store.finishRoute(intent.requestId, "complete");
-      this.store.touchBucket();
     });
   }
-
-  observeInput() { this.store.touchBucket(); }
 
   async deliver(delivery: Delivery, signal?: AbortSignal) {
     let tx = this.store.transaction(delivery.transactionId);
@@ -231,12 +233,27 @@ export class DurableRuntime {
     }
   }
 
+  private async flushBucketEntries() {
+    if (!this.appendBucketEntries) return;
+    const entries = this.store.pendingBucketEntries();
+    if (!entries.length) return;
+    try {
+      const receipts = await this.appendBucketEntries(entries, this.store.ledger(), this.store.now);
+      this.store.finishBucketEntries(entries, receipts);
+    } catch {
+      console.warn("durable_bucket_flush_failed");
+    }
+  }
+
   private async process(signal?: AbortSignal) {
+    if (signal?.aborted) return;
     for (const [key, time] of this.retryAfter) if (time <= this.store.now()) this.retryAfter.delete(key);
+    await this.flushBucketEntries();
     for (const hour of this.store.bucketsToRefresh()) {
       if (signal?.aborted) return;
       const ledger = this.store.ledger();
-      this.store.bindBucket(hour, await this.openBucket(hour, ledger), ledger.version);
+      const conversation = await this.openBucket(hour, ledger);
+      if (conversation !== undefined) this.store.bindBucket(hour, conversation, ledger.version);
     }
     await this.reconcileNativeActions(signal);
     await this.reconcileOpenApprovals(signal);
@@ -256,6 +273,7 @@ export class DurableRuntime {
         this.retryAfter.set(retryKey, this.store.now() + 15_000);
       } finally { this.stepping.delete(tx.transactionId); }
     }));
+    if (!signal?.aborted) await this.flushBucketEntries();
   }
 
   // Only the trusted native control process exposes this method to its local operator.
@@ -569,7 +587,7 @@ export class DurableRuntime {
     return { reason: "github_object_changed" };
   }
 
-  private async resolve(approval: Approval, reply: ApprovalReply, signal?: AbortSignal) {
+  private async resolve(approval: Approval, reply: ApprovalReply, signal?: AbortSignal, eventTime?: string) {
     const tx = this.store.transaction(approval.transactionId)!;
     if (!this.authorized(tx, approval, reply.channel, reply.actor)) throw new DurableError(403, "invalid_approver");
     const { live, reason } = await this.liveApprovalObject(tx, approval, signal);
@@ -581,25 +599,18 @@ export class DurableRuntime {
         throw new DurableError(409, "approval_changed");
       }
       if (!live) {
-        this.invalidate(approval, reason);
+        this.store.invalidate(approval, reason, eventTime);
         return;
       }
       if (staleReview) throw new DurableError(409, "github_review_stale");
       if (current.status !== "waiting-approval" && !this.store.approval(approval.approvalId)?.receipt) {
         throw new DurableError(409, "transaction_not_waiting_approval");
       }
-      const decision = this.store.recordDecision(approval, reply);
-      this.store.touchBucket();
-      return decision;
+      return this.store.recordDecision(approval, reply, eventTime);
     });
     if (!result) throw new DurableError(409, "github_object_changed");
     if (result.conflict) throw new DurableError(409, "approval_decision_conflict");
     return result.receipt;
-  }
-
-  private invalidate(approval: Approval, reason: string) {
-    if (!this.store.invalidate(approval, reason)) return;
-    this.store.touchBucket();
   }
 
   queueGitHubEvent(pointer: EventPointer, ref: ObjectRef) {
@@ -624,7 +635,7 @@ export class DurableRuntime {
         if (!(error instanceof GitHubObjectUnavailable)) continue;
         this.store.events.atomic(() => {
           for (const approval of this.store.objectApprovals(ref)) {
-            this.invalidate(approval, "github_object_changed");
+            this.store.invalidate(approval, "github_object_changed", pointer.receivedAt);
           }
           this.store.finishNativeAction(pointer.deliveryId);
         });
@@ -702,8 +713,7 @@ export class DurableRuntime {
       this.store.events.atomic(() => {
         const current = this.pendingApprovalSnapshot(approval);
         if (!current) return;
-        this.store.recordDecision(current, this.githubReviewReply(tx.ref, candidate.reviewId, verified));
-        this.store.touchBucket();
+        this.store.recordDecision(current, this.githubReviewReply(tx.ref, candidate.reviewId, verified), new Date(verified.submittedAt).toISOString());
       });
       return;
     }
@@ -713,7 +723,7 @@ export class DurableRuntime {
     signal?.throwIfAborted();
     this.store.events.atomic(() => {
       const current = this.pendingApprovalSnapshot(approval);
-      if (current) this.invalidate(current, reason);
+      if (current) this.store.invalidate(current, reason);
     });
   }
 
@@ -738,7 +748,7 @@ export class DurableRuntime {
         for (const approval of candidates) {
           const reopened = pointer.action === "reopened" && !!pointer.updatedAt && Date.parse(pointer.updatedAt) >= approval.requestedAt;
           if (approval.receipt || !reopened && approvalFingerprint(state) === approval.fingerprint) continue;
-          this.invalidate(approval, state.state === "closed" && state.kind === "pull_request" && state.merged ? "pr_merged" : "github_object_changed");
+          this.store.invalidate(approval, state.state === "closed" && state.kind === "pull_request" && state.merged ? "pr_merged" : "github_object_changed", pointer.receivedAt);
         }
       });
       return;
@@ -747,7 +757,7 @@ export class DurableRuntime {
       const claimed = candidates.filter(({ receipt }) => receipt?.review?.reviewId === pointer.reviewId);
       if (claimed.length && !await this.readReview(ref, workflow, pointer.reviewId, signal)) {
         this.store.events.atomic(() => {
-          for (const approval of claimed) this.invalidate(approval, "github_review_invalidated");
+          for (const approval of claimed) this.store.invalidate(approval, "github_review_invalidated", pointer.receivedAt);
         });
       }
       return;
@@ -760,7 +770,7 @@ export class DurableRuntime {
     for (const approval of candidates) {
       if (approval.scope !== "pr-review" || review.submittedAt < approval.requestedAt) continue;
       try {
-        await this.resolve(approval, this.githubReviewReply(ref, pointer.reviewId, review), signal);
+        await this.resolve(approval, this.githubReviewReply(ref, pointer.reviewId, review), signal, new Date(review.submittedAt).toISOString());
       } catch (error) { if (!(error instanceof DurableError)) throw error; }
     }
   }

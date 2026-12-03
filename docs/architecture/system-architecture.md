@@ -47,9 +47,11 @@ ECS 的业务边界止于验签、持久排队和交付确认。Mac 本地先匹
 
 ## Bucket conversation 与 Active Ledger
 
-- **Bucket** 是本机控制面按 UTC 小时登记的 Pi Durable `conversation`。事件或认证回调到达时，以 `YYYY-MM-DDTHH:00:00Z` 创建记录并关联会话。进程重启复用同一小时的会话，空小时无需补建。新 Bucket 使用当前 Active Ledger 版本读取未完事务的摘要、Phase、等待条件和工作会话。
+- **Bucket** 是本机控制面按 UTC 小时登记的 Pi Durable `conversation`。第一条控制面记录入账时，以 `YYYY-MM-DDTHH:00:00Z` 关联当前小时的会话，并保存当前 Active Ledger 快照，包含未完事务的摘要、Phase、等待条件和工作会话。重启复用同小时的会话，空小时不补建。
+- **入账范围**包括 `EXEC`、`CONSULT`、`REVIEW`、`NOTIFY`、`SILENT` 路由决定，事务创建和派发，命名 Phase、完成、阻塞、换代与恢复，审批请求、接受的决定和失效，以及已有回执的 Discord 控制面通知、审批呈现和阻塞消息。心跳和独立 `@bot` 问答不入账。
+- **写入与恢复**在同一笔 `events.sqlite3` 业务提交中保存待写条目。条目正文先按控制面已知凭据集合脱敏，包括清理经 Unicode 规范化或被空白、反引号与控制字符分隔的凭据。凭据集合未就绪时用脱敏占位符代替正文。脱敏后的正文以完整 UTF-8 码点截断至 16 KiB，超限时记录 `truncated` 和截断前的 `originalBytes`。Pi Durable 在同一笔提交中追加 `discord.bucket-entry` 和跨小时语义键收据，全程无需模型。控制面仅在 Pi 提交后确认待写记录，跨库中断后重放原收据。Web 控制台读取时继续脱敏。 [#26](https://github.com/nantas/discord-bot/issues/26)
 - **Active Ledger** 以事务 ID 为主键，记录命名 Phase、状态、等待条件、摘要、会话绑定、版本和更新时间。回调和控制面状态变更提交时更新账项。事务终结后移出 Active Ledger，事务、回调和审批的历史收据保留于 `events.sqlite3`。启动时从台账恢复未完事务。
-- **边界切换**只改变新输入默认使用的 Bucket，事务与工作仓会话继续使用原身份。前一 Bucket 的在途运行正常结算，晚到回调更新当前台账。控制面在已有的当前 Bucket 中按版本刷新 Pi 快照，并在 Pi 提交后更新 `hourly_buckets.ledger_version`。实时读取以 SQLite Active Ledger 为准。Bucket 初始化和记录指针使用稳定 ID 与幂等写入，模型生成继续由 Durable 恢复，`hc`、GitHub 和 Discord 副作用另按协议对账。
+- **边界切换**以 Pi Durable 接纳条目时的当前 UTC 小时为准。迟到的回调、审批和通知保留原事务 ID 与事件时间，追加到当前会话，历史会话及其快照保持原样。跨小时重放已入账条目时，补齐原会话的记录指针并确认待写记录。控制面在已有的当前 Bucket 中按版本刷新 Pi 快照，并在 Pi 提交后更新 `hourly_buckets.ledger_version`。实时读取以 SQLite Active Ledger 为准。`hc`、GitHub 和 Discord 副作用另按协议对账。
 - **Discord Thread** 仅是 Discord 消息的呈现位置。初始 Discord 呈现支持 `daily` 按配置时区在有内容时复用当天线程，或 `channel` 直发主频道。`hourlyThreads.enabled` 预留且默认关闭，常态无每小时空 Thread。审批始终按持久审批 ID 查找，Thread 和 Bucket 可以各自轮换。Discord 与 GitHub 入口均回读当前对象及事务，审批没有固定到期时间或定时催办。 [双入口审批](control-execution-protocol.md#discord-与-github-审批)
 
 ## 本机只读 Web 控制台

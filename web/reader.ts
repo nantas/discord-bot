@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { SQLOutputValue } from "node:sqlite";
 import { approvalViewIdSql, eventTimelineSources, eventTimelineTime, missingContextTime, missingTimelineTime } from "../durable_store.ts";
 import { stableKey } from "../event_router.ts";
+import { bucketEntryKind } from "../bucket_entries.ts";
 import { redact } from "./redact.ts";
 
 type Row = Record<string, SQLOutputValue>;
@@ -215,6 +216,13 @@ function workerPreview(value: unknown) {
 
 function transcriptSummary(value: unknown, fallbackKind = "entry", summarize = preview) {
   const record = object(value);
+  if (record.kind === bucketEntryKind) {
+    const entry = object(record.data);
+    return { kind: bucketEntryKind, role: typeof entry.category === "string" ? entry.category : null,
+      timestamp: typeof entry.eventTime === "string" ? entry.eventTime : null, preview: summarize(entry.text), toolNames: [],
+      ...(entry.truncated === true && { truncated: true, originalBytes: entry.originalBytes }),
+    };
+  }
   const model = Array.isArray(record.model) ? object(record.model[0]) : {};
   const message = object(record.message);
   const body = Object.keys(message).length ? message : Object.keys(model).length ? model : record;
