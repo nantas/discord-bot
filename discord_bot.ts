@@ -9,7 +9,7 @@ import { listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./
 import { createAnnouncementPublisher } from "./discord_publish.ts";
 import type { EventBus } from "./event_bus.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
-import { approvalFailure, createDurablePresentation, discordPresentationPort, parseApprovalButton } from "./durable_discord.ts";
+import { approvalFailure, createDurablePresentation, discordPresentationPort, handleApprovalButtonInteraction } from "./durable_discord.ts";
 import { openHcRunner } from "./durable_runner.ts";
 import { DurableRuntime } from "./durable_runtime.ts";
 import { DurableStore } from "./durable_store.ts";
@@ -141,7 +141,7 @@ async function main() {
     const { relaySecret, viewerSecret, operatorSecret, resolveOperatorCredential, presentationSecrets } =
       createPreviewSecretCache(config.instance, runtimeSecrets);
     const observedRelaySecrets = new Set<string>();
-    const [{ openNativeEventBus }, { createGitHubObjectReader, createGitHubReviewReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createPublishedReviewReader, createReviewPublicationReconciler }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
+    const [{ openNativeEventBus }, { createGitHubObjectReader, createGitHubReviewReader, createGitHubApprovalReviewsReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createPublishedReviewReader, createReviewPublicationReconciler }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
     const readObject = createGitHubObjectReader(githubFetcher, undefined, true);
     const reported = new Map<string, string>();
     eventBus = openNativeEventBus(config, state, {
@@ -160,7 +160,8 @@ async function main() {
     const store = new DurableStore(eventBus.store, { leaseMs: leaseSeconds * 1000, maxConcurrent: maxConcurrentTransactions });
     // openNativeState holds the process lock, so a successor can adopt the same lease owner.
     const runtime = durable = new DurableRuntime({ bus: eventBus, store, config, readObject, owner: `native:${config.instance.relay.consumerId}`,
-      readReview: createGitHubReviewReader(githubFetcher), readLifecycle: createGitHubApprovalLifecycleReader(githubFetcher),
+      readReview: createGitHubReviewReader(githubFetcher), readApprovalReviews: createGitHubApprovalReviewsReader(githubFetcher),
+      readLifecycle: createGitHubApprovalLifecycleReader(githubFetcher),
       readRelated: createGitHubRelatedPullRequestReader(githubFetcher),
       readPublishedReview: createPublishedReviewReader(githubFetcher, githubFetcher.isReviewAuthor),
       reconcileReviewPublication: createReviewPublicationReconciler(githubFetcher, githubFetcher.isReviewAuthor),
@@ -189,16 +190,7 @@ async function main() {
     shutdown.signal.throwIfAborted();
     discord.on(Events.InteractionCreate, (interaction) => {
       if (shutdown.signal.aborted || !interaction.isButton()) return;
-      const command = parseApprovalButton(interaction.customId);
-      if (!command) return;
-      void (async () => {
-        await interaction.deferReply({ flags: "Ephemeral" });
-        const receipt = await runtime.discordReply(command.approvalId, command.version,
-          { guildId: interaction.guildId, id: interaction.user.id, bot: interaction.user.bot },
-          { decision: command.decision, evidence: `discord-interaction:${interaction.id}` }, shutdown.signal)
-          .then((result) => result.decision === "approve" ? "已批准。" : "已拒绝。", approvalFailure);
-        await interaction.editReply(receipt);
-      })().catch(() => console.error("Discord 审批回复失败"));
+      void handleApprovalButtonInteraction(runtime, interaction, { signal: shutdown.signal });
     });
   }
   function fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number, includeAnnouncementDetails = false) {

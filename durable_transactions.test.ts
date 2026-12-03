@@ -10,14 +10,15 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createModels } from "@earendil-works/pi-ai/models";
+import { DiscordAPIError, MessageFlags, type InteractionDeferReplyOptions } from "discord.js";
 import { parseApprovalMention } from "./discord_mention.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
-import { approvalButtons, createDurablePresentation, parseApprovalButton, type DiscordPresentationPort } from "./durable_discord.ts";
+import { approvalButtonDiagnostic, approvalButtons, createDurablePresentation, handleApprovalButtonInteraction, parseApprovalButton, type DiscordPresentationPort } from "./durable_discord.ts";
 import { openHcRunner, type DurableRunner, type RunnerLaunch, type RunnerProbe, type RunnerStart } from "./durable_runner.ts";
 import { DurableRuntime, type DurablePresentation } from "./durable_runtime.ts";
-import { DurableStore } from "./durable_store.ts";
+import { DurableError, DurableStore } from "./durable_store.ts";
 import { EventBus } from "./event_bus.ts";
-import { createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createGitHubReviewReader, createReviewPublicationReconciler, type ReadGitHubReview, type ReconcileReviewPublication } from "./event_github.ts";
+import { GitHubObjectUnavailable, createGitHubApprovalLifecycleReader, createGitHubApprovalReviewsReader, createGitHubRelatedPullRequestReader, createGitHubReviewReader, createReviewPublicationReconciler, type ReadApprovalReviews, type ReadGitHubReview, type ReconcileReviewPublication } from "./event_github.ts";
 import type { SequencedEvent } from "./event_relay.ts";
 import { eventIdentity, freezeEnvelope, routeIssue, stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
 import { EventStore, type Delivery, type RouteIntent } from "./event_store.ts";
@@ -34,6 +35,16 @@ const issueState: IssueState = { kind: "issue", state: "open", stage: "draft", l
 const prState: PullRequestState = { kind: "pull_request", state: "open", headSha: head, draft: false, updatedAt: time, merged: false, closedAt: null };
 const guild = "42";
 const actor = { guildId: guild, id: "52", bot: false };
+
+function pauseRead(context: TestContext) {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  context.after(() => release.resolve());
+  return { started: started.promise, release: release.resolve, async wait() {
+    started.resolve();
+    await release.promise;
+  } };
+}
 
 function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (folder: string, fallback: DurableRunner) => DurableRunner) {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), "durable-transactions-")));
@@ -63,9 +74,11 @@ function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (fol
   let leaseMs = 60_000;
   let liveIssue = { ...issueState };
   let livePr = { ...prState };
-  let sameRound = true;
+  let sameRound: boolean | (() => Promise<boolean | undefined>) = true;
   let related = false;
   let review: Awaited<ReturnType<ReadGitHubReview>>;
+  let readApprovalReviews: ReadApprovalReviews | undefined;
+  let beforeObjectRead: ((ref: ObjectRef) => void) | undefined;
   let reads = 0;
   let failReview = false;
   let failSend = false;
@@ -73,7 +86,8 @@ function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (fol
   let publishedReview = true;
   let reconcilePublication: ReconcileReviewPublication = async () => "unknown";
   const ledgerSnapshots = new Map<string, ReturnType<DurableStore["ledger"]>>();
-  let reviewRead: (() => Promise<void>) | undefined;
+  let reviewRead: ((reviewId: number) => Promise<void>) | undefined;
+  let reviewById: ((reviewId: number) => ReturnType<ReadGitHubReview>) | undefined;
   let probe: RunnerProbe = "live";
   let session: boolean | (() => Promise<boolean>) = true;
   let startResult: RunnerStart | undefined;
@@ -100,18 +114,23 @@ function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (fol
   };
   function reopen() {
     bus?.close();
-    const readObject = async (ref: ObjectRef) => { reads++; return { ...(ref.object.kind === "issue" ? liveIssue : livePr) }; };
+    const readObject = async (ref: ObjectRef) => {
+      reads++;
+      beforeObjectRead?.(ref);
+      return { ...(ref.object.kind === "issue" ? liveIssue : livePr) };
+    };
     bus = new EventBus(path, { consumerId: "fake-consumer", pull: async (after) => events.filter(({ sequence }) => sequence > after),
       ack: async (sequence) => { acknowledged.push(sequence); } }, config.workflows, { readObject,
       onInput: () => runtime.observeInput(), onObjectEvent: (...args) => runtime.queueGitHubEvent(...args),
       dispatch: (...args) => runtime.dispatch(...args), sendDelivery: (...args) => runtime.deliver(...args) }, () => now);
     const store = new DurableStore(bus.store, { now: () => now, leaseMs });
-    runtime = new DurableRuntime({ bus, store, config, runner: runnerAdapter?.(folder, runner) ?? runner, readObject, readLifecycle: async () => sameRound, readRelated: async () => related,
-      readPublishedReview: async () => publishedReview, reconcileReviewPublication: (...args) => reconcilePublication(...args), readReview: async () => {
+    runtime = new DurableRuntime({ bus, store, config, runner: runnerAdapter?.(folder, runner) ?? runner, readObject, readApprovalReviews,
+      readLifecycle: async () => typeof sameRound === "function" ? sameRound() : sameRound, readRelated: async () => related,
+      readPublishedReview: async () => publishedReview, reconcileReviewPublication: (...args) => reconcilePublication(...args), readReview: async (_ref, _workflow, reviewId) => {
       reviewReadCount++;
       if (failReview) throw new Error("review rate limit");
-      await reviewRead?.();
-      return review;
+      await reviewRead?.(reviewId);
+      return reviewById ? reviewById(reviewId) : review;
     }, presentation, worktrees: isolatedGit ? undefined : { path: () => folder, ensure: async () => {} }, openBucket: async (hour, ledger) => {
       if (!opened.includes(hour)) opened.push(hour);
       ledgerSnapshots.set(hour, ledger);
@@ -135,13 +154,16 @@ function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (fol
     get now() { return now; }, get reviewReads() { return reviewReadCount; }, ledgerSnapshots, path, config, workflow, folder, launches, messages, opened, blockers, approvals, events, acknowledged,
     reopen, intent, advance: (ms: number) => { now += ms; }, set issue(state: IssueState) { liveIssue = state; },
     set pr(state: PullRequestState) { livePr = state; }, set lease(ms: number) { leaseMs = ms; },
-    set sameRound(value: boolean) { sameRound = value; }, set related(value: boolean) { related = value; }, set review(value: typeof review) { review = value; }, set failReview(value: boolean) { failReview = value; },
+    set sameRound(value: typeof sameRound) { sameRound = value; }, set related(value: boolean) { related = value; }, set review(value: typeof review) { review = value; },
+    set reviewById(value: typeof reviewById) { reviewById = value; }, set failReview(value: boolean) { failReview = value; },
     set reconcilePublication(value: ReconcileReviewPublication) { reconcilePublication = value; },
+    set beforeObjectRead(value: typeof beforeObjectRead) { beforeObjectRead = value; },
+    set approvalReviews(value: ReadApprovalReviews) { readApprovalReviews = value; },
     set failSend(value: boolean) { failSend = value; }, set publishedReview(value: boolean) { publishedReview = value; },
     set reviewRead(value: typeof reviewRead) { reviewRead = value; }, set probe(value: RunnerProbe) { probe = value; },
     set session(value: typeof session) { session = value; }, set startResult(value: RunnerStart | undefined) { startResult = value; },
-    async launch(ref?: ObjectRef) {
-      const dispatch = intent(ref);
+    async launch(ref?: ObjectRef, serial?: string) {
+      const dispatch = intent(ref, serial);
       await runtime.dispatch(dispatch, workflow);
       await runtime.processOnce();
       const id = dispatch.envelope!.transactionId;
@@ -682,6 +704,127 @@ test("Discord approval command and buttons enforce guild, version, actor, and di
   ]);
 });
 
+function approvalClick(decision: "approve" | "reject" = "approve") {
+  const approvalId = "a".repeat(64);
+  const calls: unknown[][] = [];
+  const diagnostics: ReturnType<typeof approvalButtonDiagnostic>[] = [];
+  const runtime = {
+    async discordReply(...args: Parameters<DurableRuntime["discordReply"]>) {
+      calls.push(["decision", ...args]);
+      return { ...args[3], actor: args[2].id, channel: "discord" as const };
+    },
+  };
+  const interaction = {
+    id: "click", customId: `approval:${decision}:${approvalId}:1`, guildId: guild, user: { id: actor.id, bot: false },
+    async deferReply(options: InteractionDeferReplyOptions) { calls.push(["defer", options]); },
+    async editReply(receipt: string) { calls.push(["edit", receipt]); },
+  };
+  const options = { retryDelayMs: 1, onDiagnostic: (diagnostic: ReturnType<typeof approvalButtonDiagnostic>) => diagnostics.push(diagnostic) };
+  return { approvalId, runtime, interaction, options, calls, diagnostics };
+}
+
+test("Discord approval buttons acknowledge ephemerally before committing and map decisions and DurableErrors", async () => {
+  for (const decision of ["approve", "reject"] as const) {
+    const { approvalId, runtime, interaction, options, calls, diagnostics } = approvalClick(decision);
+    await handleApprovalButtonInteraction(runtime, interaction, options);
+    assert.deepEqual(calls, [["defer", { flags: MessageFlags.Ephemeral }],
+      ["decision", approvalId, 1, actor, { decision, evidence: "discord-interaction:click" }, undefined],
+      ["edit", decision === "approve" ? "已批准。" : "已拒绝。"]]);
+    assert.deepEqual(diagnostics, []);
+  }
+  const { runtime, interaction, options, calls, diagnostics } = approvalClick();
+  runtime.discordReply = async () => { throw new DurableError(403, "invalid_approver"); };
+  await handleApprovalButtonInteraction(runtime, interaction, options);
+  assert.deepEqual(calls, [["defer", { flags: MessageFlags.Ephemeral }], ["edit", "你没有该审批的权限。"]]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test("Discord approval defer failure leaves the decision untouched and logs only safe metadata", async () => {
+  const { runtime, interaction, options, calls, diagnostics } = approvalClick();
+  const secret = "fake-credential-in-defer-error";
+  interaction.deferReply = async () => { throw Object.assign(new Error(secret), {
+    name: `https://discord.example/${secret}`, status: 502, code: "ECONNRESET", headers: { authorization: secret },
+  }); };
+  await handleApprovalButtonInteraction(runtime, interaction, options);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(diagnostics, [{ stage: "defer", name: "Error", status: 502, code: "ECONNRESET" }]);
+  assert.equal(JSON.stringify(diagnostics).includes(secret), false);
+  assert.deepEqual(approvalButtonDiagnostic("reply", { constructor: { name: `https://discord.example/${secret}` },
+    code: "ECONNRESET\nBearer token", status: 400.5, message: secret, stack: secret }), { stage: "reply" });
+});
+
+test("Discord approval diagnostics reject arbitrary codes and class names, including real Discord API error bodies", () => {
+  const marker = "SYNTHETIC_PRIVATE_MARKER";
+  const body = { message: marker, code: marker } as unknown as ConstructorParameters<typeof DiscordAPIError>[0];
+  const apiError = new DiscordAPIError(body, marker, 400, "PATCH", `https://discord.example/${marker}`, {});
+  class SYNTHETIC_PRIVATE_MARKER extends Error {
+    code = 918273;
+    status = 600;
+  }
+  const diagnostics = [approvalButtonDiagnostic("reply", apiError), approvalButtonDiagnostic("defer", new SYNTHETIC_PRIVATE_MARKER(marker))];
+  assert.deepEqual(diagnostics, [{ stage: "reply", name: "DiscordAPIError", status: 400 }, { stage: "defer" }]);
+  assert.equal(JSON.stringify(diagnostics).includes(marker), false);
+});
+
+test("Discord approval receipt retries one transient failure and reports terminal and exhausted failures safely", async (context) => {
+  for (const [label, first, second, expectedAttempts] of [
+    ["transient success", { status: 503 }, undefined, 2],
+    ["HTTP 4xx", { status: 429 }, undefined, 1],
+    ...[10062, 10015, 40060, 50027, "InteractionAlreadyReplied", "InteractionNotReplied"].map((code) => [`Discord ${code}`, { code }, undefined, 1] as const),
+    ["transient exhausted", { code: "ETIMEDOUT" }, { status: 502, code: "ECONNRESET" }, 2],
+  ] as const) await context.test(label, async () => {
+    const { runtime, interaction, options, calls, diagnostics } = approvalClick();
+    const secret = "fake-credential-in-reply-error";
+    const edit = interaction.editReply;
+    let attempts = 0;
+    interaction.editReply = async (receipt) => {
+      await edit(receipt);
+      const fields = attempts++ === 0 ? first : second;
+      if (fields) throw Object.assign(new Error(secret), { ...fields, url: `https://discord.example/${secret}`, body: secret });
+    };
+    await handleApprovalButtonInteraction(runtime, interaction, options);
+    assert.equal(attempts, expectedAttempts);
+    assert.equal(calls.filter(([operation]) => operation === "decision").length, 1);
+    assert.deepEqual(calls.filter(([operation]) => operation === "edit"), Array.from({ length: expectedAttempts }, () => ["edit", "已批准。"]));
+    const failure = expectedAttempts === 1 ? first : second;
+    assert.deepEqual(diagnostics, failure ? [{ stage: "reply", name: "Error", ...failure }] : []);
+    assert.equal(JSON.stringify(diagnostics).includes(secret), false);
+  });
+});
+
+test("Discord approval retains the decision when cancellation arrives before the first receipt edit", async () => {
+  const { runtime, interaction, options, calls, diagnostics } = approvalClick();
+  const controller = new AbortController();
+  const decision = runtime.discordReply;
+  runtime.discordReply = async (...args) => {
+    const result = await decision(...args);
+    controller.abort();
+    return result;
+  };
+  await handleApprovalButtonInteraction(runtime, interaction, { ...options, signal: controller.signal });
+  assert.deepEqual(calls.map(([operation]) => operation), ["defer", "decision"]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test("aborting the Discord reply backoff prevents retry without replaying the decision", async () => {
+  const { runtime, interaction, options, calls, diagnostics } = approvalClick();
+  const controller = new AbortController();
+  const edit = interaction.editReply;
+  const firstEdit = Promise.withResolvers<void>();
+  interaction.editReply = async (receipt) => {
+    await edit(receipt);
+    firstEdit.resolve();
+    throw Object.assign(new Error("fake-credential-in-abort"), { status: 503 });
+  };
+  const handling = handleApprovalButtonInteraction(runtime, interaction, { ...options, signal: controller.signal, retryDelayMs: 10_000 });
+  await firstEdit.promise;
+  await Promise.resolve();
+  controller.abort();
+  await handling;
+  assert.deepEqual(calls.map(([operation]) => operation), ["defer", "decision", "edit"]);
+  assert.deepEqual(diagnostics, [{ stage: "reply", name: "Error", status: 503 }]);
+});
+
 test("Discord previews scrub credentials before truncation and reconcile the original send across restart", async (context) => {
   const f = fixture(context);
   f.config.global.discordPresentation.mode = "channel";
@@ -877,19 +1020,36 @@ test("an unacknowledged approval retry replaces stale authorization with a separ
 });
 
 test("a native GitHub review dismissed before consumption is invalidated even when PR SHA is unchanged", async (context) => {
-  for (const webhook of [true, false]) await context.test(webhook ? "dismissal webhook received" : "dismissal webhook missing", async (child) => {
+  const scenarios = [["webhook", true], ["webhook", false], ["polling", true], ["polling", false]] as const;
+  for (const [source, webhook] of scenarios) await context.test(`${source} commit, dismissal webhook ${webhook ? "received" : "missing"}`, async (child) => {
     const f = fixture(child);
+    const details = pauseRead(child);
+    const review = { actor: "61", decision: "approve" as const, headSha: head, submittedAt: f.now + 5_000 };
+    if (source === "polling") {
+      f.approvalReviews = async () => [{ ...review, reviewId: 21 }];
+      f.reviewRead = () => details.wait();
+      f.reopen();
+    }
     const { id, token } = await f.launch(pr);
     const post = await http(child, f);
     const { body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
     f.advance(5_000);
     const submitted = new Date(f.now).toISOString();
-    f.review = { actor: "61", decision: "approve", headSha: head, submittedAt: f.now };
+    f.review = review;
     f.probe = "offline";
-    routeEvent(f, pr, "pull_request_review", "submitted", { headSha: head, reviewId: 21, updatedAt: submitted });
-    await consume(f);
-    await f.runtime.processOnce();
-    assert.deepEqual(f.store.readyApprovals(id)[0]?.receipt?.review, { reviewId: 21, author: "61", headSha: head, state: "APPROVED" });
+    if (source === "webhook") {
+      routeEvent(f, pr, "pull_request_review", "submitted", { headSha: head, reviewId: 21, updatedAt: submitted });
+      await consume(f);
+      await f.runtime.processOnce();
+    } else {
+      f.advance(f.workflow.issue.stageSource.reconcileSeconds * 1000 - 5_000);
+      const ticking = f.runtime.processOnce();
+      await details.started;
+      details.release();
+      await ticking;
+    }
+    const original = f.store.readyApprovals(id)[0]?.receipt;
+    assert.deepEqual(original?.review, { reviewId: 21, author: "61", headSha: head, state: "APPROVED" });
     assert.equal(f.messages.length, 0);
     f.review = undefined;
     if (webhook) {
@@ -904,8 +1064,19 @@ test("a native GitHub review dismissed before consumption is invalidated even wh
     assert.ok(f.reviewReads > reads);
     assert.equal(f.messages.length, 1);
     assert.equal(f.messages[0].message.type, "approval-invalidation");
-    assert.equal(f.messages[0].message.invalidated, "github_review_invalidated");
+    const notice = f.messages[0].message;
+    assert.equal(notice.invalidated, "github_review_invalidated");
     assert.equal(f.store.approval(body.approvalId)?.receipt?.channel, "github");
+    assert.deepEqual(f.store.approval(body.approvalId)?.receipt, original);
+    assert.equal(f.store.approval(body.approvalId)?.version, 3);
+    assert.equal(notice.requestId, stableKey("approval-revocation", body.approvalId));
+    assert.equal(notice.supersedesRequestId, stableKey("approval-delivery", body.approvalId));
+    assert.deepEqual(select(f, "SELECT key FROM transaction_effects WHERE kind = 'approval-revocation'"), [{ key: notice.requestId }]);
+    assert.deepEqual(select(f, "SELECT outcome, evidence FROM approval_audit"), [{ outcome: "accepted", evidence: original?.evidence }]);
+    assert.equal((await post("deliveries/ack", id, token, { requestId: "ack-revocation", approvalRequestId: notice.requestId })).status, 200);
+    f.advance(16_000);
+    await f.runtime.processOnce();
+    assert.equal(f.messages.length, 1);
   });
 });
 
@@ -986,6 +1157,652 @@ test("GitHub review read failures preserve explicit delivery and later settle th
   assert.equal(select(f, "SELECT * FROM approval_audit").length, 1);
 });
 
+test("a missed review webhook is reconciled only when due, using the earliest authorized current-head review across pages", async (context) => {
+  const f = fixture(context);
+  const requestedAt = f.now;
+  const submittedAt = requestedAt + 2_000;
+  const iso = (value: number) => new Date(value).toISOString();
+  function review(id: number, submitted = submittedAt, state = "APPROVED") {
+    return { id, submitted_at: iso(submitted), commit_id: head, user: { id: 61, type: "User", login: "maintainer" }, state };
+  }
+  const reviewsPath = `https://api.github.com/repos/${repository.fullName}/pulls/${pr.object.number}/reviews?per_page=100`;
+  const requests: string[] = [];
+  const secondPage = pauseRead(context);
+  let dismissed = false;
+  f.approvalReviews = createGitHubApprovalReviewsReader(async (url, init) => {
+    const path = String(url);
+    requests.push(path);
+    assert.ok(init?.signal);
+    if (path === reviewsPath) return Response.json([
+      { ...review(1, requestedAt), user: { id: 61, type: "Bot", login: "automation" } },
+      { ...review(2, requestedAt), user: { id: 61, type: "User", login: "automation[bot]" } },
+      { ...review(3, requestedAt), commit_id: "b".repeat(40) },
+      review(4, requestedAt - 1_000),
+      { ...review(5, requestedAt), user: { id: 62, type: "User", login: "unlisted" } },
+      review(6, requestedAt, "COMMENTED"),
+      review(21, submittedAt - 1_000),
+      review(50),
+    ], { headers: { Link: `<${reviewsPath}&page=2>; rel="next", <${reviewsPath}&page=2>; rel="last"` } });
+    assert.equal(path, `${reviewsPath}&page=2`);
+    await secondPage.wait();
+    return Response.json([review(9, submittedAt + 1_000), review(22, submittedAt, "CHANGES_REQUESTED")]);
+  });
+  const detailIds: number[] = [];
+  f.reviewById = async (id) => {
+    detailIds.push(id);
+    if (id === 21) return dismissed ? undefined : { actor: "61", headSha: head, submittedAt: submittedAt - 1_000, decision: "approve" };
+    if (id === 22) return { actor: "61", headSha: head, submittedAt, decision: "reject" };
+    if (id === 23) return { actor: "61", headSha: head, submittedAt, decision: "reject" };
+    if (id === 24) return { actor: "61", headSha: head, submittedAt, decision: "approve" };
+    assert.fail(`unexpected review detail ${id}`);
+  };
+  f.reopen();
+  const { id, token } = await f.launch(pr);
+  const post = await http(context, f);
+  const { status, body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
+  assert.equal(status, 200);
+  const approvalId: string = body.approvalId;
+  assert.equal(f.store.openApprovals()[0]?.requestedAt, requestedAt);
+  const interval = f.workflow.issue.stageSource.reconcileSeconds * 1000;
+  const reads = f.reads;
+  await f.runtime.processOnce();
+  f.advance(interval - 1);
+  await f.runtime.processOnce();
+  assert.equal(f.reads, reads);
+  assert.deepEqual(requests, []);
+  assert.equal(f.store.approval(approvalId)?.receipt, null);
+  assert.equal(f.messages.length, 0);
+
+  f.advance(1);
+  f.reopen();
+  const ticking = f.runtime.processOnce();
+  await secondPage.started;
+  try {
+    assert.equal(f.store.pendingApproval(id)?.approvalId, approvalId);
+    dismissed = true;
+  } finally {
+    secondPage.release();
+    await ticking;
+  }
+  assert.deepEqual(requests, [reviewsPath, `${reviewsPath}&page=2`]);
+  assert.deepEqual(detailIds.slice(0, 2), [21, 22]);
+  assert.equal(f.store.approval(approvalId)?.version, 2);
+  assert.equal(f.store.approval(approvalId)?.invalidated, null);
+  const chosen = { channel: "github", actor: "61", decision: "reject",
+    evidence: `github-review:${repository.id}:${pr.object.number}:22`, review: { reviewId: 22, author: "61", headSha: head, state: "CHANGES_REQUESTED" } };
+  assert.deepEqual(f.store.approval(approvalId)?.receipt, chosen);
+  assert.deepEqual(f.store.openApprovals(), []);
+  assert.equal(select(f, "SELECT count(*) AS n FROM native_action_events")[0].n, 0);
+
+  routeEvent(f, pr, "pull_request_review", "submitted", { headSha: head, reviewId: 22, updatedAt: iso(submittedAt) });
+  await consume(f);
+  assert.equal(select(f, "SELECT count(*) AS n FROM native_action_events")[0].n, 1);
+  await f.runtime.processOnce();
+  assert.equal(select(f, "SELECT count(*) AS n FROM native_action_events")[0].n, 0);
+  assert.deepEqual(select(f, "SELECT outcome, evidence FROM approval_audit"), [{ outcome: "accepted", evidence: chosen.evidence }]);
+  assert.deepEqual(f.store.approval(approvalId)?.receipt, chosen);
+  for (const reviewId of [23, 24]) {
+    routeEvent(f, pr, "pull_request_review", "submitted", { headSha: head, reviewId, updatedAt: iso(submittedAt) });
+    await consume(f);
+  }
+  await f.runtime.processOnce();
+  assert.deepEqual(select(f, "SELECT outcome, evidence FROM approval_audit ORDER BY rowid"), [
+    { outcome: "accepted", evidence: chosen.evidence },
+    { outcome: "duplicate", evidence: `github-review:${repository.id}:${pr.object.number}:23` },
+    { outcome: "conflict", evidence: `github-review:${repository.id}:${pr.object.number}:24` },
+  ]);
+  assert.deepEqual(f.store.approval(approvalId)?.receipt, chosen);
+  assert.equal(f.store.approval(approvalId)?.version, 2);
+  assert.equal(requests.length, 2);
+});
+
+test("approval reconciliation preserves review order on a detail failure and skips changed detail on retry", async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch(pr);
+  const post = await http(context, f);
+  const { status, body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
+  assert.equal(status, 200);
+  const review = { actor: "61", headSha: head, submittedAt: f.now + 1_000, decision: "approve" as const };
+  const details: number[] = [];
+  let failFirst = true;
+  const firstDetail = pauseRead(context);
+  f.approvalReviews = async () => [{ ...review, reviewId: 22 }, { ...review, reviewId: 21 }];
+  f.reviewById = async (reviewId) => {
+    details.push(reviewId);
+    if (reviewId === 22) return review;
+    assert.equal(reviewId, 21);
+    if (failFirst) {
+      await firstDetail.wait();
+      throw new Error("temporary detail failure");
+    }
+    return { ...review, decision: "reject" };
+  };
+  f.reopen();
+  const interval = f.workflow.issue.stageSource.reconcileSeconds * 1000;
+  f.advance(interval);
+  const ticking = f.runtime.processOnce();
+  await firstDetail.started;
+  firstDetail.release();
+  await ticking;
+  assert.deepEqual(details, [21]);
+  assert.equal(f.store.approval(body.approvalId)?.receipt, null);
+  assert.equal(f.store.approval(body.approvalId)?.version, 1);
+  assert.equal(f.store.approval(body.approvalId)?.invalidated, null);
+  assert.deepEqual(select(f, "SELECT outcome FROM approval_audit"), []);
+  failFirst = false;
+  f.advance(interval);
+  await f.runtime.processOnce();
+  assert.deepEqual(details.slice(1, 3), [21, 22]);
+  assert.equal(f.store.approval(body.approvalId)?.receipt?.review?.reviewId, 22);
+});
+
+test("approval reconciliation skips a review dismissed during pre-commit lifecycle verification", { timeout: 5000 }, async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch(pr);
+  const post = await http(context, f);
+  const { status, body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
+  assert.equal(status, 200);
+  const first = { actor: "61", headSha: head, submittedAt: f.now + 1_000, decision: "approve" as const };
+  const second = { ...first, submittedAt: f.now + 2_000, decision: "reject" as const };
+  f.approvalReviews = async () => [{ ...first, reviewId: 21 }, { ...second, reviewId: 22 }];
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  context.after(() => release.resolve());
+  let lifecycleReads = 0;
+  f.sameRound = async () => {
+    if (++lifecycleReads === 2) {
+      started.resolve();
+      await release.promise;
+    }
+    return true;
+  };
+  let dismissed = false;
+  const detailIds: number[] = [];
+  f.reviewById = async (reviewId) => {
+    detailIds.push(reviewId);
+    if (reviewId === 21) return dismissed ? undefined : first;
+    assert.equal(reviewId, 22);
+    return second;
+  };
+  f.reopen();
+  f.advance(f.workflow.issue.stageSource.reconcileSeconds * 1000);
+  const ticking = f.runtime.processOnce();
+  await started.promise;
+  try {
+    assert.equal(f.store.pendingApproval(id)?.approvalId, body.approvalId);
+    dismissed = true;
+  } finally {
+    release.resolve();
+    await ticking;
+  }
+  assert.deepEqual(detailIds.slice(0, 2), [21, 22]);
+  const approval = f.store.approval(body.approvalId);
+  assert.equal(approval?.version, 2);
+  assert.equal(approval?.invalidated, null);
+  assert.equal(approval?.receipt?.review?.reviewId, 22);
+  assert.equal(approval?.receipt?.decision, "reject");
+  assert.deepEqual(select(f, "SELECT outcome, evidence FROM approval_audit"), [
+    { outcome: "accepted", evidence: `github-review:${repository.id}:${pr.object.number}:22` },
+  ]);
+});
+
+test("Discord can win while approval reconciliation reads a review and its queued webhook remains idempotent", { timeout: 5000 }, async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch(pr);
+  const post = await http(context, f);
+  const { status, body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
+  assert.equal(status, 200);
+  const review = { actor: "61", headSha: head, submittedAt: f.now + 1_000, decision: "reject" as const };
+  f.approvalReviews = async () => [{ ...review, reviewId: 21 }, { ...review, reviewId: 22 }];
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  context.after(() => release.resolve());
+  const details: number[] = [];
+  f.reviewById = async (reviewId) => {
+    details.push(reviewId);
+    started.resolve();
+    await release.promise;
+    return review;
+  };
+  f.reopen();
+  f.advance(f.workflow.issue.stageSource.reconcileSeconds * 1000);
+  const ticking = f.runtime.processOnce();
+  await started.promise;
+  try {
+    routeEvent(f, pr, "pull_request_review", "submitted", { headSha: head, reviewId: 21, updatedAt: new Date(review.submittedAt).toISOString() });
+    await consume(f);
+    assert.equal(select(f, "SELECT count(*) AS n FROM native_action_events")[0].n, 1);
+    await f.runtime.discordReply(body.approvalId, 1, actor, { decision: "approve", evidence: "discord-first" });
+  } finally {
+    release.resolve();
+    await ticking;
+  }
+  assert.deepEqual(details, [21]);
+  assert.equal(f.store.approval(body.approvalId)?.version, 2);
+  assert.deepEqual(select(f, "SELECT outcome, evidence FROM approval_audit"), [{ outcome: "accepted", evidence: "discord-first" }]);
+  await f.runtime.processOnce();
+  assert.deepEqual(details, [21, 21]);
+  assert.deepEqual(select(f, "SELECT outcome, evidence FROM approval_audit ORDER BY rowid"), [
+    { outcome: "accepted", evidence: "discord-first" }, { outcome: "conflict", evidence: `github-review:${repository.id}:${pr.object.number}:21` },
+  ]);
+  assert.equal(f.store.approval(body.approvalId)?.receipt?.evidence, "discord-first");
+  assert.equal(select(f, "SELECT count(*) AS n FROM native_action_events")[0].n, 0);
+});
+
+test("polling stops at the suspended read when Discord commits first", async (context) => {
+  for (const stage of ["review list", "candidate lifecycle", "dismissed detail", "valid same decision", "valid opposite decision"] as const) {
+    await context.test(stage, async (child) => {
+      const f = fixture(child);
+      const { id, token } = await f.launch(pr);
+      const post = await http(child, f);
+      const { status, body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
+      assert.equal(status, 200);
+      const first = { actor: "61", headSha: head, submittedAt: f.now + 1_000, decision: "approve" as const };
+      const second = { ...first, submittedAt: f.now + 2_000 };
+      const paused = pauseRead(child);
+      const details: number[] = [];
+      let inRound = 0;
+      let dismissed = false;
+      f.approvalReviews = async () => {
+        if (stage === "review list") await paused.wait();
+        return [{ ...first, reviewId: 21 }, { ...second, reviewId: 22 }];
+      };
+      f.sameRound = async () => {
+        if (stage === "candidate lifecycle" && ++inRound === 2) await paused.wait();
+        return true;
+      };
+      f.reviewById = async (reviewId) => {
+        details.push(reviewId);
+        if (reviewId === 22) return second;
+        if (stage !== "review list" && stage !== "candidate lifecycle") await paused.wait();
+        return dismissed ? undefined : first;
+      };
+      f.reopen();
+      f.probe = "offline";
+      f.advance(f.workflow.issue.stageSource.reconcileSeconds * 1000);
+      const ticking = f.runtime.processOnce();
+      await paused.started;
+      const decision = stage === "valid opposite decision" ? "reject" : "approve";
+      const expected = { decision, evidence: "discord-first", actor: actor.id, channel: "discord" };
+      try {
+        assert.deepEqual(await f.runtime.discordReply(body.approvalId, 1, actor, { decision, evidence: expected.evidence }), expected);
+        dismissed = stage === "candidate lifecycle" || stage === "dismissed detail";
+      } finally {
+        paused.release();
+        await ticking;
+      }
+      assert.deepEqual(details, stage === "review list" || stage === "candidate lifecycle" ? [] : [21]);
+      assert.deepEqual(f.store.approval(body.approvalId)?.receipt, expected);
+      assert.equal(f.store.approval(body.approvalId)?.version, 2);
+      assert.equal(f.store.approval(body.approvalId)?.invalidated, null);
+      assert.deepEqual(select(f, "SELECT outcome, evidence FROM approval_audit"), [{ outcome: "accepted", evidence: expected.evidence }]);
+      assert.deepEqual(select(f, "SELECT key FROM transaction_effects WHERE kind = 'approval-revocation'"), []);
+    });
+  }
+});
+
+test("polling discards review detail when the pending snapshot changes or the tick is cancelled", async (context) => {
+  for (const change of ["invalidation", "completed", "waiting-human", "approval version", "approval generation",
+    "transaction generation", "abort", "abort after Discord"] as const) {
+    await context.test(change, async (child) => {
+      const f = fixture(child);
+      const { id, token } = await f.launch(pr);
+      const post = await http(child, f);
+      const { status, body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
+      assert.equal(status, 200);
+      const approvalId: string = body.approvalId;
+      const first = { actor: "61", headSha: head, submittedAt: f.now + 1_000, decision: "approve" as const };
+      const paused = pauseRead(child);
+      const details: number[] = [];
+      f.approvalReviews = async () => [{ ...first, reviewId: 21 }, { ...first, reviewId: 22 }];
+      f.reviewById = async (reviewId) => {
+        details.push(reviewId);
+        if (reviewId === 21) await paused.wait();
+        return first;
+      };
+      f.reopen();
+      f.probe = "offline";
+      const controller = new AbortController();
+      f.advance(f.workflow.issue.stageSource.reconcileSeconds * 1000);
+      const ticking = f.runtime.processOnce(controller.signal);
+      await paused.started;
+      const db = f.store.events.db;
+      const view = () => ({ approval: f.store.approval(approvalId), audit: select(f, "SELECT * FROM approval_audit"),
+        effects: select(f, "SELECT * FROM transaction_effects WHERE kind IN ('approval-delivery', 'approval-revocation')"),
+        tx: select(f, "SELECT status, generation FROM transactions WHERE transactionId = ?", id) });
+      try {
+        const discord = change === "abort after Discord" ? await f.runtime.discordReply(approvalId, 1, actor,
+          { decision: "approve", evidence: "discord-first" }) : null;
+        switch (change) {
+          case "invalidation": assert.equal(f.store.invalidate(f.store.approval(approvalId)!, "github_object_changed"), true); break;
+          case "completed":
+          case "waiting-human": db.prepare("UPDATE transactions SET status = ? WHERE transactionId = ?").run(change, id); break;
+          case "approval version": db.prepare("UPDATE approvals SET version = version + 1 WHERE approvalId = ?").run(approvalId); break;
+          case "approval generation": db.prepare("UPDATE approvals SET generation = generation + 1 WHERE approvalId = ?").run(approvalId); break;
+          case "transaction generation": db.prepare("UPDATE transactions SET generation = generation + 1 WHERE transactionId = ?").run(id); break;
+          case "abort":
+          case "abort after Discord": controller.abort(); break;
+        }
+        const expected = view();
+        assert.deepEqual(expected.approval?.receipt, discord);
+        assert.equal(expected.audit.length, discord ? 1 : 0);
+        paused.release();
+        await ticking;
+        assert.deepEqual(details, [21]);
+        assert.deepEqual(view(), expected);
+        if (change === "waiting-human") {
+          assert.equal(f.store.pendingApproval(id)?.approvalId, approvalId);
+          const reads = f.reads;
+          f.advance(f.workflow.issue.stageSource.reconcileSeconds * 1000);
+          await f.runtime.processOnce();
+          assert.equal(f.reads, reads);
+          assert.deepEqual(view(), expected);
+        }
+      } finally {
+        paused.release();
+        await ticking;
+      }
+    });
+  }
+});
+
+test("a lifecycle merge after an open PR read records pr_merged in the tick and Discord paths", async (context) => {
+  for (const source of ["polling", "Discord"]) await context.test(source, async (child) => {
+    const f = fixture(child);
+    const { id, token } = await f.launch(pr);
+    const post = await http(child, f);
+    const { status, body } = await post("approvals", id, token, { requestId: "approval", scope: "work", question: "Accept?" });
+    assert.equal(status, 200);
+    f.sameRound = async () => {
+      f.pr = { ...prState, state: "closed", merged: true, closedAt: new Date(f.now).toISOString() };
+      return false;
+    };
+    const reads = f.reads;
+    if (source === "polling") {
+      f.advance(f.workflow.issue.stageSource.reconcileSeconds * 1000);
+      await f.runtime.processOnce();
+    } else {
+      await assert.rejects(f.runtime.discordReply(body.approvalId, 1, actor, { decision: "approve", evidence: "discord-click" }), /github_object_changed/);
+    }
+    assert.equal(f.reads, reads + 2);
+    assert.equal(f.store.approval(body.approvalId)?.invalidated, "pr_merged");
+    assert.equal(f.store.approval(body.approvalId)?.receipt, null);
+  });
+});
+
+test("polling rechecks the object when the approval timeline is unavailable", async (context) => {
+  for (const [code, object] of [[404, "unchanged"], [410, "unchanged"], [404, "merged"],
+    [410, "closed"], [404, "missing"]] as const) {
+    await context.test(`${code}, ${object}`, async (child) => {
+      const f = fixture(child);
+      const { id, token } = await f.launch(pr);
+      const post = await http(child, f);
+      const { status, body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
+      assert.equal(status, 200);
+      const requestedAt = f.now;
+      const review = { actor: "61", headSha: head, submittedAt: requestedAt + 1_000, decision: "approve" as const };
+      let timelineReads = 0;
+      let reviewLists = 0;
+      let timelineAvailable = false;
+      const timeline = createGitHubApprovalLifecycleReader(async (url) => {
+        assert.equal(new URL(String(url)).pathname, `/repos/${repository.fullName}/issues/${pr.object.number}/timeline`);
+        timelineReads++;
+        if (timelineAvailable) return Response.json([]);
+        if (object === "missing") f.beforeObjectRead = () => { throw new GitHubObjectUnavailable(404); };
+        if (object === "merged" || object === "closed") {
+          f.pr = { ...prState, state: "closed", merged: object === "merged", closedAt: new Date(f.now).toISOString() };
+        }
+        return new Response(null, { status: code });
+      });
+      f.sameRound = () => timeline(pr, f.workflow, requestedAt);
+      f.approvalReviews = async () => {
+        reviewLists++;
+        return [{ ...review, reviewId: 21 }];
+      };
+      f.review = review;
+      f.reopen();
+      if (object === "unchanged") f.probe = "offline";
+      const interval = f.workflow.issue.stageSource.reconcileSeconds * 1000;
+      const reads = f.reads;
+      f.advance(interval);
+      await f.runtime.processOnce();
+      assert.equal(timelineReads, 1);
+      assert.equal(f.reads, reads + 2);
+      assert.equal(reviewLists, 0);
+      assert.equal(f.reviewReads, 0);
+      assert.equal(f.store.approval(body.approvalId)?.receipt, null);
+      assert.deepEqual(select(f, "SELECT outcome FROM approval_audit"), []);
+
+      if (object !== "unchanged") {
+        const reason = object === "merged" ? "pr_merged" : "github_object_changed";
+        assert.equal(f.store.approval(body.approvalId)?.version, 2);
+        assert.equal(f.store.approval(body.approvalId)?.invalidated, reason);
+        assert.deepEqual(f.messages.map(({ message }) => [message.type, message.invalidated]), [["approval-invalidation", reason]]);
+        return;
+      }
+
+      const pending = f.store.approval(body.approvalId);
+      assert.equal(pending?.version, 1);
+      assert.equal(pending?.invalidated, null);
+      assert.equal(f.messages.length, 0);
+      assert.deepEqual(select(f, "SELECT key FROM transaction_effects WHERE kind = 'approval-revocation'"), []);
+      timelineAvailable = true;
+      f.advance(interval - 1);
+      await f.runtime.processOnce();
+      assert.equal(timelineReads, 1);
+      assert.deepEqual(f.store.approval(body.approvalId), pending);
+      f.advance(1);
+      await f.runtime.processOnce();
+      assert.equal(timelineReads, 3);
+      assert.equal(reviewLists, 1);
+      assert.equal(f.reviewReads, 1);
+      assert.equal(f.store.approval(body.approvalId)?.version, 2);
+      assert.equal(f.store.approval(body.approvalId)?.invalidated, null);
+      const evidence = `github-review:${repository.id}:${pr.object.number}:21`;
+      assert.equal(f.store.approval(body.approvalId)?.receipt?.evidence, evidence);
+      assert.deepEqual(select(f, "SELECT outcome, evidence FROM approval_audit"), [{ outcome: "accepted", evidence }]);
+      assert.equal(f.messages.length, 0);
+    });
+  }
+});
+
+test("periodic lifecycle invalidation cannot overwrite a concurrent Discord approval", { timeout: 5000 }, async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch(pr);
+  const post = await http(context, f);
+  const { status, body } = await post("approvals", id, token, { requestId: "approval", scope: "work", question: "Accept?" });
+  assert.equal(status, 200);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  context.after(() => release.resolve());
+  let lifecycleReads = 0;
+  f.sameRound = async () => {
+    if (++lifecycleReads > 1) return true;
+    started.resolve();
+    await release.promise;
+    f.pr = { ...prState, state: "closed", merged: true, closedAt: new Date(f.now).toISOString() };
+    return false;
+  };
+  f.probe = "offline";
+  f.advance(f.workflow.issue.stageSource.reconcileSeconds * 1000);
+  const ticking = f.runtime.processOnce();
+  await started.promise;
+  try {
+    await f.runtime.discordReply(body.approvalId, 1, actor, { decision: "approve", evidence: "discord-first" });
+    assert.equal(f.store.approval(body.approvalId)?.version, 2);
+  } finally {
+    release.resolve();
+    await ticking;
+  }
+  assert.equal(f.store.approval(body.approvalId)?.version, 2);
+  assert.equal(f.store.approval(body.approvalId)?.invalidated, null);
+  assert.equal(f.store.approval(body.approvalId)?.receipt?.evidence, "discord-first");
+  assert.deepEqual(select(f, "SELECT kind FROM transaction_effects WHERE kind = 'approval-revocation'"), []);
+});
+
+test("an unavailable review list immediately rechecks whether the PR changed or disappeared", async (context) => {
+  for (const [scenario, code, expected] of [["unchanged", 404, null], ["unchanged", 410, null],
+    ["unavailable", 410, "github_object_changed"], ["merged", 404, "pr_merged"]] as const) {
+    await context.test(`${scenario} after ${code}`, async (child) => {
+      const f = fixture(child);
+      const { id, token } = await f.launch(pr);
+      const post = await http(child, f);
+      const { status, body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
+      assert.equal(status, 200);
+      const listing = pauseRead(child);
+      f.approvalReviews = createGitHubApprovalReviewsReader(async () => {
+        await listing.wait();
+        return new Response(null, { status: code });
+      });
+      f.reopen();
+      f.advance(f.workflow.issue.stageSource.reconcileSeconds * 1000);
+      const reads = f.reads;
+      const ticking = f.runtime.processOnce();
+      await listing.started;
+      try {
+        if (scenario === "unavailable") f.beforeObjectRead = () => { throw new GitHubObjectUnavailable(410); };
+        if (scenario === "merged") f.pr = { ...prState, state: "closed", merged: true, closedAt: new Date(f.now).toISOString() };
+      } finally {
+        listing.release();
+        await ticking;
+      }
+      assert.equal(f.reads, reads + 2);
+      assert.equal(f.store.approval(body.approvalId)?.invalidated, expected);
+      assert.equal(f.store.approval(body.approvalId)?.receipt, null);
+      assert.equal(f.store.approval(body.approvalId)?.version, expected ? 2 : 1);
+      assert.deepEqual(select(f, "SELECT outcome FROM approval_audit"), []);
+    });
+  }
+});
+
+test("approval reconciliation invalidates missing, changed, closed and merged objects without a webhook", async (context) => {
+  for (const scenario of ["missing", "head changed", "reopened", "closed", "merged", "merged while listing reviews"]) await context.test(scenario, async (child) => {
+    const f = fixture(child);
+    const { id, token } = await f.launch(pr);
+    const post = await http(child, f);
+    const { status, body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
+    assert.equal(status, 200);
+    let reviewRequests = 0;
+    const mergedWhileListing = scenario === "merged while listing reviews";
+    f.approvalReviews = async () => {
+      reviewRequests++;
+      if (!mergedWhileListing) return [];
+      f.pr = { ...prState, state: "closed", closedAt: new Date(f.now).toISOString(), merged: true };
+      return [{ reviewId: 21, actor: "61", headSha: head, submittedAt: f.now, decision: "approve" }];
+    };
+    if (mergedWhileListing) f.reviewById = async () => ({ actor: "61", headSha: head, submittedAt: f.now, decision: "approve" });
+    f.reopen();
+    const interval = f.workflow.issue.stageSource.reconcileSeconds * 1000;
+    f.advance(interval - 1);
+    if (scenario === "missing") f.beforeObjectRead = () => { throw new GitHubObjectUnavailable(404); };
+    else if (scenario === "head changed") f.pr = { ...prState, headSha: "b".repeat(40) };
+    else if (scenario === "reopened") f.sameRound = false;
+    else if (!mergedWhileListing) f.pr = { ...prState, state: "closed", closedAt: new Date(f.now).toISOString(), merged: scenario === "merged" };
+    await f.runtime.processOnce();
+    assert.equal(f.store.pendingApproval(id)?.approvalId, body.approvalId);
+    f.advance(1);
+    await f.runtime.processOnce();
+    const reason = scenario === "merged" || mergedWhileListing ? "pr_merged" : "github_object_changed";
+    assert.equal(f.store.approval(body.approvalId)?.invalidated, reason);
+    assert.equal(f.store.approval(body.approvalId)?.receipt, null);
+    assert.deepEqual(f.store.openApprovals(), []);
+    assert.equal(reviewRequests, Number(mergedWhileListing));
+    assert.ok(f.messages.some(({ message }) => message.type === "approval-invalidation" && message.invalidated === reason));
+  });
+});
+
+test("polling invalidates object changes during the review list before reading candidate detail", async (context) => {
+  for (const change of ["missing", "closed", "merged", "head", "draft", "round", "scope"] as const) {
+    await context.test(change, async (child) => {
+      const f = fixture(child);
+      const { id, token } = await f.launch(pr);
+      const post = await http(child, f);
+      const { status, body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
+      assert.equal(status, 200);
+      const listing = pauseRead(child);
+      const submittedAt = f.now + 1_000;
+      f.approvalReviews = async () => {
+        await listing.wait();
+        return [{ reviewId: 21, actor: "61", headSha: head, submittedAt, decision: "approve" }];
+      };
+      f.reopen();
+      f.advance(f.workflow.issue.stageSource.reconcileSeconds * 1000);
+      const ticking = f.runtime.processOnce();
+      await listing.started;
+      try {
+        assert.equal(f.store.pendingApproval(id)?.approvalId, body.approvalId);
+        switch (change) {
+          case "missing": f.beforeObjectRead = () => { throw new GitHubObjectUnavailable(404); }; break;
+          case "closed":
+          case "merged": f.pr = { ...prState, state: "closed", merged: change === "merged", closedAt: new Date(f.now).toISOString() }; break;
+          case "head": f.pr = { ...prState, headSha: "b".repeat(40) }; break;
+          case "draft": f.pr = { ...prState, draft: true }; break;
+          case "round": f.sameRound = false; break;
+          case "scope": f.pr = { ...prState, scopeFingerprint: "changed-scope" }; break;
+        }
+      } finally {
+        listing.release();
+        await ticking;
+      }
+      const reason = change === "merged" ? "pr_merged" : "github_object_changed";
+      assert.equal(f.reviewReads, 0);
+      assert.equal(f.store.approval(body.approvalId)?.receipt, null);
+      assert.equal(f.store.approval(body.approvalId)?.invalidated, reason);
+      assert.equal(f.store.approval(body.approvalId)?.version, 2);
+      assert.deepEqual(select(f, "SELECT outcome FROM approval_audit"), []);
+      assert.deepEqual(f.messages.map(({ message }) => [message.type, message.invalidated]), [["approval-invalidation", reason]]);
+    });
+  }
+});
+
+test("one approval's transient read failure leaves other approvals and transaction ticks progressing, then retries at the next interval", async (context) => {
+  const f = fixture(context);
+  const post = await http(context, f);
+  const peer = { repository, object: { kind: "pull_request", number: pr.object.number + 1 } } as const;
+  const primaryTx = await f.launch(pr);
+  const first = await post("approvals", primaryTx.id, primaryTx.token, { requestId: "first", scope: "pr-review", question: "First?" });
+  const peerTx = await f.launch(peer, "peer-approval");
+  const second = await post("approvals", peerTx.id, peerTx.token, { requestId: "second", scope: "pr-review", question: "Second?" });
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  const requests: number[] = [];
+  let failFirst = true;
+  const submittedAt = f.now + 1_000;
+  f.approvalReviews = async (ref) => {
+    requests.push(ref.object.number);
+    if (ref.object.number === pr.object.number && failFirst) throw new Error("transient GitHub review read timeout");
+    return [{ reviewId: ref.object.number, actor: "61", headSha: head, submittedAt, decision: "approve" }];
+  };
+  f.review = { actor: "61", headSha: head, submittedAt, decision: "approve" };
+  f.reopen();
+  const interval = f.workflow.issue.stageSource.reconcileSeconds * 1000;
+  f.advance(interval);
+  await f.runtime.processOnce();
+  assert.deepEqual(requests, [pr.object.number, peer.object.number]);
+  assert.equal(f.store.approval(first.body.approvalId)?.receipt, null);
+  assert.equal(f.store.approval(second.body.approvalId)?.receipt?.decision, "approve");
+  assert.ok(f.messages.some(({ message }) => message.type === "approval-decision" && message.approvalId === second.body.approvalId));
+
+  failFirst = false;
+  f.advance(interval - 1);
+  await f.runtime.processOnce();
+  assert.deepEqual(requests, [pr.object.number, peer.object.number]);
+  assert.equal(f.store.approval(first.body.approvalId)?.receipt, null);
+  f.advance(1);
+  await f.runtime.processOnce();
+  assert.deepEqual(requests, [pr.object.number, peer.object.number, pr.object.number]);
+  assert.equal(f.store.approval(first.body.approvalId)?.receipt?.decision, "approve");
+});
+
+test("GitHub approval review lists distinguish unavailable objects and temporary HTTP failures", async (context) => {
+  const f = fixture(context);
+  for (const status of [404, 410, 503]) {
+    const reader = createGitHubApprovalReviewsReader(async () => new Response("untrusted body", { status }));
+    if (status < 500) assert.equal(await reader(pr, f.workflow), undefined);
+    else await assert.rejects(reader(pr, f.workflow), /github_review_read_503/);
+  }
+});
+
 test("approval revalidates changed SHA, closed rounds, authorized GitHub actor and Stage", async (context) => {
   for (const scenario of ["sha", "closed-round", "unapproved-actor", "merged", "stage"] as const) {
     await context.test(scenario, async (child) => {
@@ -1014,7 +1831,7 @@ test("approval revalidates changed SHA, closed rounds, authorized GitHub actor a
       if (scenario === "sha" || scenario === "closed-round") {
         const reads = f.reads;
         await assert.rejects(f.runtime.discordReply(approvalId, 1, actor, { decision: "approve", evidence: `discord-${scenario}` }), /github_object_changed/);
-        assert.equal(f.reads, reads + 1);
+        assert.equal(f.reads, reads + (scenario === "closed-round" ? 2 : 1));
       } else {
         await consume(f);
         await f.runtime.processOnce();
@@ -1044,6 +1861,10 @@ test("GitHub native readers require human review identity, the submitted commit,
   const timeline = createGitHubApprovalLifecycleReader(read([{ event: "reopened", created_at: time }], "/repos/sandbox/project/issues/29/timeline"));
   assert.equal(await timeline(pr, f.workflow, Date.parse(time) - 1), false);
   assert.equal(await timeline(pr, f.workflow, Date.parse(time) + 1_000), true);
+  for (const status of [404, 410]) {
+    const unavailable = createGitHubApprovalLifecycleReader(async () => new Response(null, { status }));
+    assert.equal(await unavailable(pr, f.workflow, Date.parse(time)), undefined, `HTTP ${status}`);
+  }
   const related = createGitHubRelatedPullRequestReader(read([{ event: "cross-referenced", source: { issue: { number: 29,
     repository_url: "https://api.github.com/repos/sandbox/project", pull_request: {} } } }], "/repos/sandbox/project/issues/12/timeline"));
   assert.equal(await related(issue, 29, f.workflow), true);

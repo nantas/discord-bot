@@ -1,9 +1,10 @@
-import { ButtonStyle, ComponentType, Routes, type APIActionRowComponent, type APIButtonComponentWithCustomId,
-  type APIMessage, type Client, type REST } from "discord.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { ButtonStyle, ComponentType, MessageFlags, Routes, type APIActionRowComponent, type APIButtonComponentWithCustomId,
+  type APIMessage, type ButtonInteraction, type Client, type InteractionDeferReplyOptions, type REST } from "discord.js";
 import type { Workflow } from "./event_router.ts";
 import { stableKey } from "./event_router.ts";
 import type { NativeConfig } from "./native_config.ts";
-import type { DurablePresentation } from "./durable_runtime.ts";
+import type { DurablePresentation, DurableRuntime } from "./durable_runtime.ts";
 import { DurableError, type Approval, type ApprovalDecision, type DiscordMapping, type DurableStore } from "./durable_store.ts";
 import { redact } from "./web/redact.ts";
 
@@ -22,6 +23,84 @@ export function parseApprovalButton(id: string) {
   const match = /^approval:(approve|reject):([a-f\d]{64}):([1-9]\d{0,8})$/.exec(id);
   if (!match) return;
   return { decision: match[1] as ApprovalDecision, approvalId: match[2], version: Number(match[3]) };
+}
+
+type ApprovalButtonStage = "defer" | "reply";
+type ApprovalButtonInteraction = Pick<ButtonInteraction, "customId" | "id" | "guildId"> & {
+  user: Pick<ButtonInteraction["user"], "id" | "bot">;
+  deferReply(options: InteractionDeferReplyOptions): Promise<unknown>;
+  editReply(receipt: string): Promise<unknown>;
+};
+
+const approvalErrorNames = ["DiscordAPIError", "HTTPError", "DiscordjsError", "AbortError", "TimeoutError", "TypeError", "Error"] as const;
+const terminalApprovalReplyCodes = [10062, 10015, 40060, 50027, "InteractionAlreadyReplied", "InteractionNotReplied", "ABORT_ERR"] as const;
+const approvalDiagnosticCodes = [...terminalApprovalReplyCodes, 50013, 50001,
+  "ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EPIPE", "ECONNABORTED",
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET"] as const;
+
+function approvalErrorFields(error: unknown) {
+  if (!error || typeof error !== "object") return {};
+  const fields = error as { constructor?: { name?: unknown }; status?: unknown; code?: unknown };
+  return { name: error instanceof DOMException ? error.name : fields.constructor?.name, status: fields.status, code: fields.code };
+}
+
+export function approvalButtonDiagnostic(stage: ApprovalButtonStage, error: unknown) {
+  const fields = approvalErrorFields(error);
+  const name = approvalErrorNames.find((name) => name === fields.name);
+  const code = approvalDiagnosticCodes.find((code) => code === fields.code);
+  const status = fields.status;
+  return { stage, ...(name && { name }), ...(code !== undefined && { code }),
+    ...(typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 && { status }) };
+}
+
+export async function handleApprovalButtonInteraction(runtime: Pick<DurableRuntime, "discordReply">, interaction: ApprovalButtonInteraction,
+  { signal, retryDelayMs = 500, onDiagnostic = (diagnostic) => console.error("Discord 审批回复失败", diagnostic) }: {
+    signal?: AbortSignal; retryDelayMs?: number; onDiagnostic?: (diagnostic: ReturnType<typeof approvalButtonDiagnostic>) => void;
+  } = {}) {
+  const command = parseApprovalButton(interaction.customId);
+  if (!command || signal?.aborted) return;
+  try {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  } catch (error) {
+    onDiagnostic(approvalButtonDiagnostic("defer", error));
+    return;
+  }
+  if (signal?.aborted) return;
+
+  let receipt: string;
+  try {
+    const result = await runtime.discordReply(command.approvalId, command.version,
+      { guildId: interaction.guildId, id: interaction.user.id, bot: interaction.user.bot },
+      { decision: command.decision, evidence: `discord-interaction:${interaction.id}` }, signal);
+    receipt = result.decision === "approve" ? "已批准。" : "已拒绝。";
+  } catch (error) {
+    receipt = approvalFailure(error);
+  }
+
+  if (signal?.aborted) return;
+  try {
+    await interaction.editReply(receipt);
+  } catch (error) {
+    const diagnostic = approvalButtonDiagnostic("reply", error);
+    const { status, code, name } = approvalErrorFields(error);
+    if (signal?.aborted || name === "AbortError" || typeof status === "number" && status >= 400 && status < 500 ||
+      terminalApprovalReplyCodes.some((terminalCode) => terminalCode === code)) {
+      onDiagnostic(diagnostic);
+      return;
+    }
+    try {
+      await delay(retryDelayMs, undefined, { signal });
+      signal?.throwIfAborted();
+    } catch {
+      onDiagnostic(diagnostic);
+      return;
+    }
+    try {
+      await interaction.editReply(receipt);
+    } catch (retryError) {
+      onDiagnostic(approvalButtonDiagnostic("reply", retryError));
+    }
+  }
 }
 
 type Components = ReturnType<typeof approvalButtons>;
