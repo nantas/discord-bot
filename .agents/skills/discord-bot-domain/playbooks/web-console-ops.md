@@ -25,7 +25,7 @@
    node --test --test-timeout=10000 web/web_console.test.ts
    ```
 
-7. **移交代码修复。** 若需改代码，按仓库约定在 `~/worktrees/discord/<名称>` 或当前由 `wt` 管理的隔离工作树使用 `fix/<名称>` 或 `feat/<名称>` 分支处理。附上脱敏复现、预期结果和测试结果。重跑控制台测试、`npm run typecheck` 和 `npm test`。 [领域包](../SKILL.md#domain-gates)
+7. **移交代码修复。** 若需改代码，按仓库约定在 `~/worktrees/discord/<名称>` 下的隔离工作树使用 `fix/<名称>` 或 `feat/<名称>` 分支处理。附上脱敏复现、预期结果和测试结果。重跑控制台测试、`npm run typecheck` 和 `npm test`。 [领域包](../SKILL.md#domain-gates)
 
 ## 交付条件
 

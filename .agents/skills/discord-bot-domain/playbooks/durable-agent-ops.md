@@ -40,7 +40,7 @@
    node --test --test-timeout=10000 native_runtime.test.ts event_bus.test.ts durable_transactions.test.ts
    ```
 
-6. **将代码缺陷交给隔离工作树流程。** 先在本地整理失败环节、脱敏证据和可复现条件。已获对应 GitHub Issue 的写入授权时，将证据发布到该 Issue。未获授权时在本地交付证据，待批准后再写入 Issue。在 `~/worktrees/discord/<名称>` 或当前由 `wt` 管理的隔离工作树使用 `fix/<名称>` 或 `feat/<名称>` 分支实施。用自造配置复跑定向用例，并运行 `npm run typecheck` 与 `npm test`。真实部署、推送和合并按仓库授权规则执行。 [仓库协作约定](../../../../AGENTS.md) · [领域包](../SKILL.md)
+6. **将代码缺陷交给隔离工作树流程。** 先在本地整理失败环节、脱敏证据和可复现条件。已获对应 GitHub Issue 的写入授权时，将证据发布到该 Issue。未获授权时在本地交付证据，待批准后再写入 Issue。在 `~/worktrees/discord/<名称>` 下的隔离工作树使用 `fix/<名称>` 或 `feat/<名称>` 分支实施。用自造配置复跑定向用例，并运行 `npm run typecheck` 与 `npm test`。真实部署、推送和合并按仓库授权规则执行。 [仓库协作约定](../../../../AGENTS.md) · [领域包](../SKILL.md)
 
 ## 交付条件
 

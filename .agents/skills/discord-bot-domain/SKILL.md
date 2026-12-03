@@ -12,8 +12,8 @@ description: 为宿主（如 $nantas-mode）提供 Discord Bot 仓库的领域�
 ## Task Binding
 
 - GitHub Issues 是工作票、分工、讨论和验收证据的唯一任务系统。功能开发、缺陷修复、运维验收和协议、权限或架构变更须绑定相关 Issue。复用已有 Issue，缺少时获准后建单，并在路线图对应工作项链接真实 Issue。只读调查、独立审查和无需单独跟踪的仓内文档整理可标为 `未建单`。仓内禁止维护本地 Issue 文件。
-- Lead 列出开放工作票 `gh issue list --repo nantas/discord-bot --state open --limit 20`，再用 `gh issue view <N> --repo nantas/discord-bot --comments` 核对范围、负责人、依赖及验收判据。就绪时记录相关 Issue 的编号与核对结果，或记录免绑定理由。
-- Lead 在目标仓用 `git status -sb` 和 `git worktree list` 确认分支、工作树归属和工作区状态。写入在 `~/worktrees/discord/<名称>` 或当前由 `wt` 管理的隔离工作树进行，使用 `feat/<名称>` 或 `fix/<名称>` 分支。
+- Lead 用 `gh issue list --repo nantas/discord-bot --state open --limit 20` 查看开放工单，用 `gh issue list --repo nantas/discord-bot --state open --search "<关键词>"` 搜索可复用工单，再用 `gh issue view <N> --repo nantas/discord-bot --comments` 核对范围、负责人、依赖及验收判据。缺少可复用工单时，获明确授权后运行 `gh issue create --repo nantas/discord-bot --title "<标题>" --body-file "<脱敏草稿路径>"`。就绪时记录 Issue 编号与核对结果，或记录免绑定理由。
+- Lead 在目标仓用 `git status -sb` 和 `git worktree list` 确认分支、工作树归属和工作区状态。写入在 `~/worktrees/discord/<名称>` 下的隔离工作树进行，使用 `feat/<名称>` 或 `fix/<名称>` 分支。
 - 写入任务的 D7 `Scope` 带 `Task Anchor`，记录 Issue 编号或 `未建单`、分支与工作树路径、基线 SHA、权威文档路径和就绪证据。基线、运行状态、阻塞或接手入口变化时，在同一分支同步 `STATUS.md`，有关联 Issue 则附链接。获准开 PR 时，状态更新纳入同一 PR，描述中写明状态更新和验证证据。目标或依赖变化时同步路线图。
 
 ## Domain Gates
@@ -22,7 +22,7 @@ description: 为宿主（如 $nantas-mode）提供 Discord Bot 仓库的领域�
 | --- | --- | --- |
 | 推送个人分支、开 PR 或合并到 `main` | 有权人明确授权，记入 `D-Gate Queue` | 本仓推送和开 PR 须经明确授权，覆盖宿主默认 C 类许可。记录目标分支或 PR、待批准的提交 SHA、验证与审查记录。授权依据存入审批记录。缺少授权时交付本地提交和验证。 |
 | 真实环境部署、启动、停止、重启、迁移、正式凭据或配置变更、触发真实测试事件 | 有权人逐项明确授权，E 类 | 记录授权依据、目标实例、操作范围、预期结果与脱敏验证证据。授权后执行批准范围内的操作。 |
-| 跨仓写入，或将证据与决策写入 GitHub Issues | 有权人明确授权，记入 `D-Gate Queue` | 记录授权依据、目标仓或 Issue、拟写内容和脱敏证据。未获授权时在本地交付脱敏草稿。 |
+| 跨仓写入、创建 GitHub Issue，或将证据与决策写入 GitHub Issues | 有权人明确授权，记入 `D-Gate Queue` | 记录授权依据、目标仓或 Issue、拟写内容和脱敏证据。未获授权时在本地交付脱敏草稿。 |
 | 协议、权限、架构或固定护栏变更，或缺少权威验收判据 | 有权人裁定，记入 `F-Arbitration` | 提交待裁定项及现有证据。先在相关 Issue 记录协议、权限或架构决定，再同步架构文档和受影响的验收判据。Issue 写入仍须授权。固定护栏变更须有代码审查证据。 |
 
 ## Verification
@@ -38,7 +38,7 @@ description: 为宿主（如 $nantas-mode）提供 Discord Bot 仓库的领域�
 | `web/` 控制台真实 Chrome | 仓库根目录 | `.agents/skills/verify-web-console/scripts/verify-web-console launch && .agents/skills/verify-web-console/scripts/verify-web-console doctor && .agents/skills/verify-web-console/scripts/verify-web-console drive --feature all && .agents/skills/verify-web-console/scripts/verify-web-console cleanup` | 用一次性数据在无头 Chrome 验证。记录 `healthy`、退出码和 `report.json` 路径。链中途失败时单独执行 Cleanup。 [浏览器验收](../verify-web-console/SKILL.md) |
 | SQLite schema 和迁移 | 仓库根目录 | 按变更运行对应定向测试，再运行 `npm test`。 | 退出 0。旧库升级保留数据，重复迁移结果一致。 |
 | `prompts/*.md` | 仓库根目录 | 用自造输入运行受影响的提示词。 | 核对任务、风格和输出格式。固定护栏改动附代码审查证据。 |
-| 文档、技能和领域包 | 仓库根目录 | 检查相对链接、frontmatter 和任务路由。运行 `git ls-files -- ':(glob)**/worker.md'` 与 `git grep -n -E 'hc_[[:alnum:]_]+\|worker\.md' -- .agents/skills/discord-bot-domain/playbooks`。 | 相对链接均有效，入口可按任务选中流程。前一个 Git 命令退出 0 且输出为空，后一个退出 1 且无匹配。 |
+| 文档、技能和领域包 | 仓库根目录 | 检查相对链接、frontmatter 和任务路由。运行 `git ls-files -- ':(glob)**/worker.md'` 与 `git grep -n -E -e 'hc_[[:alnum:]_]+' -e 'worker\.md' -- .agents/skills/discord-bot-domain/playbooks`。 | 相对链接均有效，入口可按任务选中流程。前一个 Git 命令退出 0 且输出为空，后一个退出 1 且无匹配。 |
 
 ## Domain Playbooks & Redlines
 
@@ -49,7 +49,7 @@ description: 为宿主（如 $nantas-mode）提供 Discord Bot 仓库的领域�
 | 本机只读控制台的监听、读取鉴权或 SSE | [本机只读 Web 控制台运维](playbooks/web-console-ops.md) |
 | 控制台 UI、无障碍、响应式布局、SSE 或读取 API 的真实 Chrome 证据 | [verify-web-console](../verify-web-console/SKILL.md) |
 
-任务完成后，先向用户确认，再将可重复且已验证的业务步骤写入 `.agents/skills/discord-bot-domain/playbooks/<kebab-name>.md`，并验证入口路由。
+执行其他任务时，只记录 playbook 的问题和具体例子。任务完成并经用户确认后，在独立变更中新增或修订 `.agents/skills/discord-bot-domain/playbooks/<kebab-name>.md`，并验证入口路由。
 
 1. 禁止读取或输出 `settings*.json`、真实凭据、会话 Cookie 和私有 transcript。测试、示例与联调用自造配置。Git、Issue 和日志只记录脱敏证据。
 2. 推送、开 PR 或合并到 `main` 须经有权人明确授权。

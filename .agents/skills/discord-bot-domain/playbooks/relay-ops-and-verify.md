@@ -18,7 +18,7 @@
 5. **核验获授权的生产部署或重启。** 确认服务管理器用专用非 root 用户运行 `node /opt/relay/server.ts`。使用 Node.js 24，零 npm 依赖，`store.ts`、`pointer.ts` 与入口文件同目录。服务固定绑定 `127.0.0.1`，`RELAY_PORT` 默认 `8080`。
    - 由明确获授权的操作者在私有服务环境注入 `RELAY_DB_PATH`、`RELAY_WEBHOOK_SECRET`、`RELAY_CONSUMER_ID`、`RELAY_CONSUMER_TOKEN`。数据库路径使用持久本地磁盘的绝对路径，父目录预先创建且仅授权运行用户，同一数据库只运行一个 relay 进程。Webhook 密钥与 GitHub 配置一致，消费令牌独立于签名密钥，消费者 ID 与数据库永久绑定。
    - 单个回环 Caddy TLS 代理前置时设 `RELAY_TRUST_PROXY=1`。复核第 3 步的代理配置。部署或重启完成后复查 `/healthz` 的状态与容量，确认日志和 Git 中无密钥及令牌。
-6. **转入代码改动。** 根因需要修改 `relay/` 时，在隔离工作树的 `fix/<名称>` 或 `feat/<名称>` 分支实施。记录脱敏复现条件，按原验收判据复测。完成后运行 `node --test --test-timeout=10000 relay/relay.test.ts`、`npm run typecheck` 和 `npm test`。 [领域包](../SKILL.md)
+6. **转入代码改动。** 根因需要修改 `relay/` 时，在 `~/worktrees/discord/<名称>` 下的隔离工作树使用 `fix/<名称>` 或 `feat/<名称>` 分支实施。记录脱敏复现条件，按原验收判据复测。完成后运行 `node --test --test-timeout=10000 relay/relay.test.ts`、`npm run typecheck` 和 `npm test`。 [领域包](../SKILL.md)
 
 ## 交付条件
 
