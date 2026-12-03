@@ -49,7 +49,7 @@ description: 为宿主（如 $nantas-mode）提供 Discord Bot 仓库的领域�
 | 本机只读控制台的监听、读取鉴权或 SSE | [本机只读 Web 控制台运维](playbooks/web-console-ops.md) |
 | 控制台 UI、无障碍、响应式布局、SSE 或读取 API 的真实 Chrome 证据 | [verify-web-console](../verify-web-console/SKILL.md) |
 
-执行其他任务时，只记录 playbook 的问题和具体例子。任务完成并经用户确认后，在独立变更中新增或修订 `.agents/skills/discord-bot-domain/playbooks/<kebab-name>.md`，并验证入口路由。
+执行其他任务时保持技能文件不变，只记录 playbook 的问题和具体例子。任务完成并经用户确认后，在独立变更中将可重复且已验证的业务步骤整理为新增或修订的 `.agents/skills/discord-bot-domain/playbooks/<kebab-name>.md`，并验证入口路由。
 
 1. 禁止读取或输出 `settings*.json`、真实凭据、会话 Cookie 和私有 transcript。测试、示例与联调用自造配置。Git、Issue 和日志只记录脱敏证据。
 2. 推送、开 PR 或合并到 `main` 须经有权人明确授权。
