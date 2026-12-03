@@ -14,13 +14,13 @@ description: 为宿主（如 $nantas-mode）提供 Discord Bot 仓库的领域�
 - GitHub Issues 是工作票、分工、讨论和验收证据的唯一任务系统。功能开发、缺陷修复、运维验收和协议、权限或架构变更须绑定相关 Issue。复用已有 Issue，缺少时获准后建单，并在路线图对应工作项链接真实 Issue。只读调查、独立审查和无需单独跟踪的仓内文档整理可标为 `未建单`。仓内禁止维护本地 Issue 文件。
 - Lead 用 `gh issue list --repo nantas/discord-bot --state open --limit 20` 查看开放工单，用 `gh issue list --repo nantas/discord-bot --state open --search "<关键词>"` 搜索可复用工单，再用 `gh issue view <N> --repo nantas/discord-bot --comments` 核对范围、负责人、依赖及验收判据。缺少可复用工单时，获明确授权后运行 `gh issue create --repo nantas/discord-bot --title "<标题>" --body-file "<脱敏草稿路径>"`。就绪时记录 Issue 编号与核对结果，或记录免绑定理由。
 - Lead 在目标仓用 `git status -sb` 和 `git worktree list` 确认分支、工作树归属和工作区状态。写入在 `~/worktrees/discord/<名称>` 下的隔离工作树进行，使用 `feat/<名称>` 或 `fix/<名称>` 分支。
-- 写入任务的 D7 `Scope` 带 `Task Anchor`，记录 Issue 编号或 `未建单`、分支与工作树路径、基线 SHA、权威文档路径和就绪证据。基线、运行状态、阻塞或接手入口变化时，在同一分支同步 `STATUS.md`，有关联 Issue 则附链接。获准开 PR 时，状态更新纳入同一 PR，描述中写明状态更新和验证证据。目标或依赖变化时同步路线图。
+- 写入任务的 D7 `Scope` 带 `Task Anchor`，记录 Issue 编号或 `未建单`、分支与工作树路径、基线 SHA、权威文档路径和就绪证据。基线、运行状态、阻塞或接手入口变化时，在同一分支同步 `STATUS.md`，有关联 Issue 则附链接。创建 PR 时，状态更新纳入同一 PR，描述中写明状态更新和验证证据。目标或依赖变化时同步路线图。
 
 ## Domain Gates
 
 | 触发 | 裁定或审批人 | 证据与动作 |
 | --- | --- | --- |
-| 推送个人分支、开 PR 或合并到 `main` | 有权人明确授权，记入 `D-Gate Queue` | 本仓推送和开 PR 须经明确授权，覆盖宿主默认 C 类许可。记录目标分支或 PR、待批准的提交 SHA、验证与审查记录。授权依据存入审批记录。缺少授权时交付本地提交和验证。 |
+| 合并 PR 到 `main` 或合入后清理 | 有权人审阅 PR 后明确授权，记入 `D-Gate Queue` | 完成本地验证与独立复审后，可推送个人 `feat/` 或 `fix/` 分支并创建 PR 供人工审阅（遵循宿主 C 类许可）；门禁设在 PR 创建之后。PR 描述附目标分支、提交 SHA、验证与审查记录。未经明确授权，禁止合并到 `main` 或直接向 `main` 推送。 |
 | 真实环境部署、启动、停止、重启、迁移、正式凭据或配置变更、触发真实测试事件 | 有权人逐项明确授权，E 类 | 记录授权依据、目标实例、操作范围、预期结果与脱敏验证证据。授权后执行批准范围内的操作。 |
 | 跨仓写入、创建 GitHub Issue，或将证据与决策写入 GitHub Issues | 有权人明确授权，记入 `D-Gate Queue` | 记录授权依据、目标仓或 Issue、拟写内容和脱敏证据。未获授权时在本地交付脱敏草稿。 |
 | 协议、权限、架构或固定护栏变更，或缺少权威验收判据 | 有权人裁定，记入 `F-Arbitration` | 提交待裁定项及现有证据。先在相关 Issue 记录协议、权限或架构决定，再同步架构文档和受影响的验收判据。Issue 写入仍须授权。固定护栏变更须有代码审查证据。 |
@@ -52,7 +52,7 @@ description: 为宿主（如 $nantas-mode）提供 Discord Bot 仓库的领域�
 执行其他任务时保持技能文件不变，只记录 playbook 的问题和具体例子。任务完成并经用户确认后，在独立变更中将可重复且已验证的业务步骤整理为新增或修订的 `.agents/skills/discord-bot-domain/playbooks/<kebab-name>.md`，并验证入口路由。
 
 1. 禁止读取或输出 `settings*.json`、真实凭据、会话 Cookie 和私有 transcript。测试、示例与联调用自造配置。Git、Issue 和日志只记录脱敏证据。
-2. 推送、开 PR 或合并到 `main` 须经有权人明确授权。
+2. 完成本地验证与独立复审后可推送个人分支并创建 PR 供人工审阅；未经有权人明确授权，禁止合并到 `main` 或直接向 `main` 推送。
 3. 真实环境部署、启停、重启、迁移、正式凭据或配置变更及触发真实测试事件须经有权人明确授权。
 4. 只在 `feat/` 或 `fix/` 分支的隔离工作树写入。禁止改动主工作区中他人的未提交文件。
 5. 诊断客户端禁止对生产 relay 发出 `GET /v1/events` 或 `POST /v1/ack`。两条接口可能推进持久游标，导致 Bot 遇到 `410 cursor_expired` 并漏收事件。

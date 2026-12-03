@@ -16,7 +16,7 @@ PR #22 已合入 `main`（`044f6fb`），完成未完成事务退出码 0 或 66
 
 [#23 自动回收 `durable-*` Herdr 终端](https://github.com/nantas/discord-bot/issues/23) 已在 `feat/durable-terminal-cleanup` 分支实现并通过本地验证，覆盖 `completed` 心跳返回 `200`、包装器优雅退出、按 `created_ms` 核验实例的 `runner_cleanup_queue` 自动回收、旧库幂等迁移与回归测试。协议已同步更新，合入和本机 LaunchAgent 升级待授权。 [控制与执行协议](docs/architecture/control-execution-protocol.md#herdr-终端回收)
 
-仓内 Bot 工作流已迁入领域包，`AGENTS.md` 已挂载新入口。 [Discord Bot 领域包](.agents/skills/discord-bot-domain/SKILL.md) · [协作约定](AGENTS.md)
+仓内 Bot 工作流已迁入领域包，`AGENTS.md` 已挂载新入口，并将合入门禁调整至 PR 创建后。 [Discord Bot 领域包](.agents/skills/discord-bot-domain/SKILL.md) · [协作约定](AGENTS.md)
 
 ## 已验证基线
 
