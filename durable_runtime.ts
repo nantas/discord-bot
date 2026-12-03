@@ -560,11 +560,12 @@ export class DurableRuntime {
     const first = await this.readApprovalObject(tx, approval, workflow, signal);
     if (!first.live) return first;
     const sameRound = await this.readLifecycle(tx.ref, workflow, approval.requestedAt, signal);
-    if (sameRound) return recheckUnchanged ? this.readApprovalObject(tx, approval, workflow, signal) : first;
-    if (first.live.kind === "pull_request") {
+    if (sameRound === true) return recheckUnchanged ? this.readApprovalObject(tx, approval, workflow, signal) : first;
+    if (sameRound === undefined || first.live.kind === "pull_request") {
       const current = await this.readApprovalObject(tx, approval, workflow, signal);
       if (current.reason) return current;
     }
+    if (sameRound === undefined) throw new Error("github_lifecycle_unavailable");
     return { reason: "github_object_changed" };
   }
 

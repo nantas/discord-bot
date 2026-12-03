@@ -156,7 +156,7 @@ async function timelineIncludes(fetchRepository: typeof fetch, path: string, mat
   }
 }
 
-export type ReadApprovalLifecycle = (ref: ObjectRef, workflow: Workflow, since: number, signal?: AbortSignal) => Promise<boolean>;
+export type ReadApprovalLifecycle = (ref: ObjectRef, workflow: Workflow, since: number, signal?: AbortSignal) => Promise<boolean | undefined>;
 
 export function createGitHubApprovalLifecycleReader(fetchRepository: typeof fetch): ReadApprovalLifecycle {
   return async (ref, workflow, since, signal) => {
@@ -167,7 +167,7 @@ export function createGitHubApprovalLifecycleReader(fetchRepository: typeof fetc
       if (!Number.isFinite(timestamp)) throw new Error("invalid_github_lifecycle_event");
       return timestamp >= Math.floor(since / 1000) * 1000;
     }, signal);
-    return changed === false;
+    return changed === undefined ? undefined : !changed;
   };
 }
 

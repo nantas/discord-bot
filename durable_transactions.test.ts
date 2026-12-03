@@ -74,7 +74,7 @@ function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (fol
   let leaseMs = 60_000;
   let liveIssue = { ...issueState };
   let livePr = { ...prState };
-  let sameRound: boolean | (() => Promise<boolean>) = true;
+  let sameRound: boolean | (() => Promise<boolean | undefined>) = true;
   let related = false;
   let review: Awaited<ReturnType<ReadGitHubReview>>;
   let readApprovalReviews: ReadApprovalReviews | undefined;
@@ -1530,6 +1530,82 @@ test("a lifecycle merge after an open PR read records pr_merged in the tick and 
   });
 });
 
+test("polling rechecks the object when the approval timeline is unavailable", async (context) => {
+  for (const [code, object] of [[404, "unchanged"], [410, "unchanged"], [404, "merged"],
+    [410, "closed"], [404, "missing"]] as const) {
+    await context.test(`${code}, ${object}`, async (child) => {
+      const f = fixture(child);
+      const { id, token } = await f.launch(pr);
+      const post = await http(child, f);
+      const { status, body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
+      assert.equal(status, 200);
+      const requestedAt = f.now;
+      const review = { actor: "61", headSha: head, submittedAt: requestedAt + 1_000, decision: "approve" as const };
+      let timelineReads = 0;
+      let reviewLists = 0;
+      let timelineAvailable = false;
+      const timeline = createGitHubApprovalLifecycleReader(async (url) => {
+        assert.equal(new URL(String(url)).pathname, `/repos/${repository.fullName}/issues/${pr.object.number}/timeline`);
+        timelineReads++;
+        if (timelineAvailable) return Response.json([]);
+        if (object === "missing") f.beforeObjectRead = () => { throw new GitHubObjectUnavailable(404); };
+        if (object === "merged" || object === "closed") {
+          f.pr = { ...prState, state: "closed", merged: object === "merged", closedAt: new Date(f.now).toISOString() };
+        }
+        return new Response(null, { status: code });
+      });
+      f.sameRound = () => timeline(pr, f.workflow, requestedAt);
+      f.approvalReviews = async () => {
+        reviewLists++;
+        return [{ ...review, reviewId: 21 }];
+      };
+      f.review = review;
+      f.reopen();
+      if (object === "unchanged") f.probe = "offline";
+      const interval = f.workflow.issue.stageSource.reconcileSeconds * 1000;
+      const reads = f.reads;
+      f.advance(interval);
+      await f.runtime.processOnce();
+      assert.equal(timelineReads, 1);
+      assert.equal(f.reads, reads + 2);
+      assert.equal(reviewLists, 0);
+      assert.equal(f.reviewReads, 0);
+      assert.equal(f.store.approval(body.approvalId)?.receipt, null);
+      assert.deepEqual(select(f, "SELECT outcome FROM approval_audit"), []);
+
+      if (object !== "unchanged") {
+        const reason = object === "merged" ? "pr_merged" : "github_object_changed";
+        assert.equal(f.store.approval(body.approvalId)?.version, 2);
+        assert.equal(f.store.approval(body.approvalId)?.invalidated, reason);
+        assert.deepEqual(f.messages.map(({ message }) => [message.type, message.invalidated]), [["approval-invalidation", reason]]);
+        return;
+      }
+
+      const pending = f.store.approval(body.approvalId);
+      assert.equal(pending?.version, 1);
+      assert.equal(pending?.invalidated, null);
+      assert.equal(f.messages.length, 0);
+      assert.deepEqual(select(f, "SELECT key FROM transaction_effects WHERE kind = 'approval-revocation'"), []);
+      timelineAvailable = true;
+      f.advance(interval - 1);
+      await f.runtime.processOnce();
+      assert.equal(timelineReads, 1);
+      assert.deepEqual(f.store.approval(body.approvalId), pending);
+      f.advance(1);
+      await f.runtime.processOnce();
+      assert.equal(timelineReads, 3);
+      assert.equal(reviewLists, 1);
+      assert.equal(f.reviewReads, 1);
+      assert.equal(f.store.approval(body.approvalId)?.version, 2);
+      assert.equal(f.store.approval(body.approvalId)?.invalidated, null);
+      const evidence = `github-review:${repository.id}:${pr.object.number}:21`;
+      assert.equal(f.store.approval(body.approvalId)?.receipt?.evidence, evidence);
+      assert.deepEqual(select(f, "SELECT outcome, evidence FROM approval_audit"), [{ outcome: "accepted", evidence }]);
+      assert.equal(f.messages.length, 0);
+    });
+  }
+});
+
 test("periodic lifecycle invalidation cannot overwrite a concurrent Discord approval", { timeout: 5000 }, async (context) => {
   const f = fixture(context);
   const { id, token } = await f.launch(pr);
@@ -1785,6 +1861,10 @@ test("GitHub native readers require human review identity, the submitted commit,
   const timeline = createGitHubApprovalLifecycleReader(read([{ event: "reopened", created_at: time }], "/repos/sandbox/project/issues/29/timeline"));
   assert.equal(await timeline(pr, f.workflow, Date.parse(time) - 1), false);
   assert.equal(await timeline(pr, f.workflow, Date.parse(time) + 1_000), true);
+  for (const status of [404, 410]) {
+    const unavailable = createGitHubApprovalLifecycleReader(async () => new Response(null, { status }));
+    assert.equal(await unavailable(pr, f.workflow, Date.parse(time)), undefined, `HTTP ${status}`);
+  }
   const related = createGitHubRelatedPullRequestReader(read([{ event: "cross-referenced", source: { issue: { number: 29,
     repository_url: "https://api.github.com/repos/sandbox/project", pull_request: {} } } }], "/repos/sandbox/project/issues/12/timeline"));
   assert.equal(await related(issue, 29, f.workflow), true);
