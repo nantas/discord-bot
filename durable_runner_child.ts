@@ -14,7 +14,7 @@ try {
   }
   input = JSON.parse(readFileSync(fd, "utf8")) as {
     token: string; callbackUrl: string; heartbeatSeconds: number; transactionId: string; sessionId: string;
-    generation: number; role: string; directory: string; piSession: string; workspace: string; resume: boolean; skill: string; input: object;
+    generation: number; role: string; directory: string; piSession: string; workspace: string; resume: boolean; skill: string; repoRoot: string; input: object;
     ghProfile: string; secretNames: string[]; piBin?: string; path?: string;
   };
   unlinkSync(file);
@@ -32,7 +32,21 @@ if (resume && !piSessionFile(directory, piSession, input.workspace)) {
 }
 const args = ["--session-dir", directory, resume ? "--session" : "--session-id", piSession, "--skill", skill, "--no-approve"];
 const prompt = readFileSync(new URL("./prompts/durable-dispatch.md", import.meta.url), "utf8").trim();
-args.push("--", `${prompt}\n\n${JSON.stringify({ entrySkill: skill, ...input.input, resumed: resume }, null, 2)}`);
+function readSkillName() {
+  let markdown;
+  try { markdown = readFileSync(skill, "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  const header = /^---\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m.exec(markdown);
+  if (!header || header.index !== 0) return;
+  const names = header[1].split(/\r?\n/).filter((line) => /^name[ \t]*:/.test(line));
+  if (names.length === 1) return /^name:[ \t]*([a-z0-9][a-z0-9-]{0,63})[ \t]*$/.exec(names[0])?.[1];
+}
+const skillName = resume ? undefined : readSkillName();
+const dispatch = { ...input.input, entrySkill: skill, repoRoot: input.repoRoot, resumed: resume };
+args.push("--", `${skillName ? `/skill:${skillName}\n\n` : ""}${prompt}\n\n${JSON.stringify(dispatch, null, 2)}`);
 const worker = spawn(input.piBin ?? "pi", args, { stdio: "inherit", env });
 const stop = new AbortController();
 const configuredGrace = Number(process.env.DURABLE_EXIT_GRACE_MS);

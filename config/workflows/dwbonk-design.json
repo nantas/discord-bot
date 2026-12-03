@@ -2,14 +2,14 @@
   "version": 1,
   "repository": "hardpixel-games/dwbonk-design",
   "repoRoot": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design",
-  "entrySkill": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design/.agents/skills/dwbonk-mode/SKILL.md",
+  "entrySkill": "/Users/nantas-agent/.agents/skills/nantas-mode/SKILL.md",
   "identityProfiles": {"execution": "local-agent", "review": "grok-bot"},
   "discordChannel": "dwbonk-design",
   "approval": {"approverGroup": "dwbonk-maintainers", "discord": true, "github": true},
   "actions": {
-    "CONSULT": "按仓内剧本作只读分析，返回结论、证据和需人裁定的问题。",
-    "EXEC": "回源核对授权和范围，按仓内剧本实施、验证与发起 PR。",
-    "REVIEW": "对当前可审查 head 进行独立 Standards 与 Spec 双轴审查，回读发布的原生 review。",
+    "CONSULT": "按目标仓领域包执行只读分析并通过通用交接协议回报。",
+    "EXEC": "按目标仓领域包核对授权、推进实施并通过通用交接协议回报。",
+    "REVIEW": "按目标仓领域包对当前 PR head 执行审查并通过通用交接协议回报。",
     "NOTIFY": "向配置频道报告事件及状态。",
     "SILENT": "仅记录路由收据。"
   },
@@ -27,9 +27,7 @@
       "type:work-package": {"(空)": "SILENT", "draft": "SILENT", "ready": "SILENT", "in-progress": "SILENT", "in-review": "SILENT", "acceptance": "SILENT", "done": "NOTIFY", "dropped": "NOTIFY"}
     },
     "fallback": {"(空)": "NOTIFY", "draft": "NOTIFY", "ready": "NOTIFY", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
-    "overrides": [
-      {"label": "type:requirement", "stage": "acceptance", "description": "使用 python3 tools/playtest_issues.py audit --issues <Issue 编号> 对当前 Issue 作只读初筛，返回缺失项和证据，保留真人实机签字门。"}
-    ]
+    "overrides": []
   },
   "pullRequest": {"subscriptionFirst": true, "unsubscribed": "REVIEW", "includeDrafts": true, "authors": "all"}
 }

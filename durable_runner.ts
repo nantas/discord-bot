@@ -205,7 +205,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       const paths = runnerPath();
       writeFileSync(file, JSON.stringify({ token, callbackUrl, heartbeatSeconds, sessionId: tx.sessionId, generation: tx.generation,
         role: tx.role, transactionId: tx.transactionId, directory, piSession: tx.piSession, workspace: tx.workspace,
-        resume, skill: workflow.entrySkill, ghProfile, secretNames, piBin: piExecutable(paths), path: paths.join(delimiter),
+        resume, skill: workflow.entrySkill, repoRoot: workflow.repoRoot, ghProfile, secretNames, piBin: piExecutable(paths), path: paths.join(delimiter),
         input: { envelope: tx.envelope, objectUrl, checkpoint: tx.checkpoint } }), { mode: 0o600, flag: "wx" });
       try {
         const output = await hc(["run", "--json", "--bg", "--name", name, "--cwd", tx.workspace, "--no-parent", "--no-notify", "--",

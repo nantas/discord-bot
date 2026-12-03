@@ -1,6 +1,7 @@
-import { execFile } from "node:child_process";
-import { lstatSync, mkdirSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { execFile, execFileSync } from "node:child_process";
+import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import type { Workflow } from "./event_router.ts";
 import { trustedPath } from "./native_config.ts";
@@ -10,42 +11,144 @@ export interface WorktreeProvider {
   ensure(workflow: Workflow, transactionId: string, workspace: string, allowCreate: boolean, signal?: AbortSignal): Promise<void>;
 }
 
-const exec = promisify(execFile);
+interface WorktreeOptions {
+  wtBin?: string;
+  trustFile?: string;
+  worktreeParentOverride?: string;
+}
 
-export function gitWorktrees(roots: readonly string[]): WorktreeProvider {
-  function path(workflow: Workflow, id: string) {
-    if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("invalid_worktree_identity");
-    const repo = trustedPath(workflow.repoRoot, roots, "repoRoot");
-    let parent = dirname(repo);
-    try { parent = trustedPath(parent, roots, "worktree"); }
-    catch { parent = repo; }
-    return join(parent, ".durable-worktrees", id);
+const exec = promisify(execFile);
+const temporaryRoots = ["/tmp", "/private/tmp", "/var/folders"];
+
+function gitEnv() {
+  const env = { ...process.env };
+  for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]) delete env[key];
+  return env;
+}
+
+function contains(parent: string, path: string) {
+  const child = relative(parent, path);
+  return child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
+}
+
+function checkNonTemporary(path: string) {
+  for (const root of temporaryRoots) {
+    if (contains(root, path) || lstatSync(root, { throwIfNoEntry: false }) && contains(realpathSync.native(root), path)) {
+      throw new Error("temporary_worktree_path");
+    }
   }
+}
+
+function absolutePath(path: string) {
+  const expanded = path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
+  if (!isAbsolute(expanded) || /[\x00-\x1f]/.test(path) || path.split(sep).includes("..")) {
+    throw new Error("invalid_worktree_path");
+  }
+  return normalize(expanded).replace(/\/$/, "") || sep;
+}
+
+function plannedRealpath(path: string): string {
+  if (lstatSync(path, { throwIfNoEntry: false })) return realpathSync.native(path);
+  return join(plannedRealpath(dirname(path)), basename(path));
+}
+
+function checkedPath(path: string, roots: readonly string[]) {
+  const literal = absolutePath(path);
+  checkNonTemporary(literal);
+  const canonical = plannedRealpath(literal);
+  checkNonTemporary(canonical);
+  if (!roots.some((root) => contains(root, canonical))) throw new Error("untrusted_worktree_path");
+  return canonical;
+}
+
+function checkPiTrust(parent: string, trustFile: string) {
+  const entries: unknown = JSON.parse(readFileSync(trustFile, "utf8"));
+  if (typeof entries !== "object" || entries === null || Array.isArray(entries)) throw new Error("invalid_worktree_trust");
+  const trust = entries as Record<string, unknown>;
+  for (let directory = parent; ; directory = dirname(directory)) {
+    if (Object.hasOwn(trust, directory)) {
+      if (trust[directory] === true) return;
+      break;
+    }
+    if (directory === dirname(directory)) break;
+  }
+  throw new Error("untrusted_worktree_parent");
+}
+
+function transactionBranch(id: string) {
+  if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("invalid_worktree_identity");
+  return `durable/${id.slice(0, 12)}`;
+}
+
+export function gitWorktrees(roots: readonly string[], options: WorktreeOptions = {}): WorktreeProvider {
+  const wt = options.wtBin ?? "wt";
+  const trustFile = options.trustFile ?? join(homedir(), ".pi", "agent", "trust.json");
+
+  function plan(repo: string, branch: string) {
+    const run = (args: string[]) => JSON.parse(execFileSync(wt, args, {
+      cwd: repo, env: gitEnv(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5_000,
+    }));
+    const config = options.worktreeParentOverride === undefined ? run(["config", "show", "--format", "json"]) : undefined;
+    const template: unknown = options.worktreeParentOverride === undefined
+      ? config?.user?.config?.["worktree-path"] ?? config?.system?.config?.["worktree-path"]
+      : `${options.worktreeParentOverride}/{{ branch | sanitize }}`;
+    if (typeof template !== "string") throw new Error("worktree_path_not_configured");
+    const prefix = template.split(/\{[{%#]/, 1)[0];
+    absolutePath(prefix);
+    const base = checkedPath(process.env.PI_WORKTREE_ROOT || (prefix.endsWith(sep) ? prefix : dirname(prefix)), roots);
+    checkPiTrust(base, trustFile);
+    const { result } = run(["step", "eval", "--format", "json", `{% set branch = "${branch}" %}${template}`]);
+    if (typeof result !== "string") throw new Error("invalid_worktree_path");
+    const workspace = checkedPath(result, roots);
+    const parent = checkedPath(dirname(absolutePath(result)), roots);
+    if (parent !== dirname(workspace) || !contains(base, parent) || workspace === repo) throw new Error("worktree_binding_changed");
+    checkPiTrust(parent, trustFile);
+    return workspace;
+  }
+
   async function git(cwd: string, args: string[], signal?: AbortSignal) {
-    const env = { ...process.env };
-    for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]) delete env[key];
-    return (await exec("git", ["-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], { env, timeout: 30_000, signal })).stdout.trim();
+    return (await exec("git", ["-c", "core.hooksPath=/dev/null", ...args], { cwd, env: gitEnv(), timeout: 30_000, signal })).stdout;
   }
+
   return {
-    path,
+    path(workflow, id) {
+      return plan(trustedPath(workflow.repoRoot, roots, "repoRoot"), transactionBranch(id));
+    },
     async ensure(workflow, id, workspace, allowCreate, signal) {
-      if (workspace !== path(workflow, id)) throw new Error("worktree_binding_changed");
-      const container = dirname(workspace);
-      if (allowCreate && !lstatSync(container, { throwIfNoEntry: false })) mkdirSync(container, { mode: 0o700, recursive: true });
-      if (trustedPath(container, roots, "worktree") !== container || !lstatSync(container).isDirectory()) throw new Error("worktree_binding_changed");
-      const repo = workflow.repoRoot;
-      const common = await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal);
-      const listed = async () => (await git(repo, ["worktree", "list", "--porcelain", "-z"], signal))
-        .split("\0").includes(`worktree ${workspace}`);
+      signal?.throwIfAborted();
+      const branch = transactionBranch(id);
+      const repo = trustedPath(workflow.repoRoot, roots, "repoRoot");
+      const parent = dirname(workspace);
+      const legacy = !allowCreate && basename(workspace) === id && basename(parent) === ".durable-worktrees";
+      if (workspace === repo || allowCreate && workspace !== plan(repo, branch)) throw new Error("worktree_binding_changed");
+      if (!legacy) {
+        if (checkedPath(workspace, roots) !== workspace || checkedPath(parent, roots) !== parent) throw new Error("worktree_binding_changed");
+        checkPiTrust(parent, trustFile);
+      }
+
+      const registration = async () => (await git(repo, ["worktree", "list", "--porcelain", "-z"], signal))
+        .split("\0\0").slice(1).map((record) => record.split("\0"))
+        .find(([entry]) => entry === `worktree ${workspace}`);
       if (!lstatSync(workspace, { throwIfNoEntry: false })) {
-        if (!allowCreate || await listed()) throw new Error("worktree_missing");
-        await git(repo, ["worktree", "add", "--detach", "--", workspace, "HEAD"], signal);
+        if (!allowCreate || await registration()) throw new Error("worktree_missing");
+        // Pin Worktrunk to the checked path even if local configuration changes during creation.
+        if (workspace.includes("{")) throw new Error("invalid_worktree_path");
+        mkdirSync(parent, { mode: 0o700, recursive: true });
+        if (trustedPath(parent, roots, "worktree") !== parent) throw new Error("worktree_binding_changed");
+        const { stdout } = await exec(wt, ["switch", "--create", branch, "--base", "HEAD", "--no-cd", "--format", "json",
+          "--no-hooks", "--config-set", `worktree-path=${JSON.stringify(workspace)}`], { cwd: repo, env: gitEnv(), timeout: 30_000, signal });
+        const result = JSON.parse(stdout);
+        if (typeof result.path !== "string" || !isAbsolute(result.path) || checkedPath(result.path, roots) !== workspace ||
+          checkedPath(dirname(result.path), roots) !== parent || result.branch !== branch) throw new Error("worktree_binding_changed");
+        checkPiTrust(parent, trustFile);
       }
-      if (trustedPath(workspace, roots, "worktree") !== workspace || !await listed() ||
-        realpathSync(await git(workspace, ["rev-parse", "--show-toplevel"], signal)) !== workspace ||
-        realpathSync(await git(workspace, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal)) !== realpathSync(common)) {
-        throw new Error("worktree_binding_changed");
-      }
+      const registered = await registration();
+      if (!registered || allowCreate && !registered.includes(`branch refs/heads/${branch}`)) throw new Error("worktree_binding_changed");
+      const common = await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal);
+      if (trustedPath(parent, roots, "worktree") !== parent || trustedPath(workspace, roots, "worktree") !== workspace ||
+        realpathSync.native((await git(workspace, ["rev-parse", "--show-toplevel"], signal)).trimEnd()) !== workspace ||
+        realpathSync.native((await git(workspace, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal)).trimEnd()) !==
+          realpathSync.native(common.trimEnd())) throw new Error("worktree_binding_changed");
     },
   };
 }
