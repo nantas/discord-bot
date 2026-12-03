@@ -1,8 +1,10 @@
 # 本机只读 Web 控制台运维
 
-启动、巡检、排查或验收本机 `web/` 时使用。验收结果须覆盖回环监听、访问控制、只读边界和 SSE 恢复。 [当前基线](../../../../STATUS.md) · [服务实现](../../../../web/server.ts)
+## 触发条件与输入
 
-## 执行步骤
+启动、巡检、排查或验收本机 `web/` 时使用。记录目标 Bot 实例、运维人员确认的监听端口和相关 Issue。验收结果须覆盖回环监听、访问控制、只读边界和 SSE 恢复。 [当前基线](../../../../STATUS.md) · [服务实现](../../../../web/server.ts)
+
+## 业务步骤
 
 1. **确认范围与授权。** 只读巡检可直接检查已运行实例。真实环境启动、重启、部署、迁移及正式凭据或配置变更须先取得明确授权。联调用自造配置和凭据。禁止读取或输出 `settings*.json`。真实凭据仅由获授权的操作者在本机表单输入，代理不得读取或输出。凭据、会话 cookie 和私有 transcript 禁止写入 Git、Issue 或日志。 [仓库约定](../../../../AGENTS.md)
 2. **检查宿主进程和监听。** 在 macOS Aqua 登录会话中检查本机 Bot。使用 LaunchAgent 的实例可用下列命令查看 PID 和退出状态。`startWebConsole` 随原生 Bot 启动，无独立 CLI。获准手动启动时，在仓库根目录用 Node.js 24 运行 `node discord_bot.ts --instance "$instance_config"`，其中 `instance_config` 为运维人员提供的私有实例文件路径。已有实例运行时沿用其进程。将 `web_port` 设为运维人员确认的 `config.global.webListener.port`。`5432` 是基线目标，验收采用实际配置。核对 `lsof` 中 LISTEN 的 PID 属于目标 Bot，且地址仅为 IPv4 `127.0.0.1`。无监听时检查原生启动路径、脱敏启动错误和端口占用。 [原生运行手册](../../../../docs/native-runtime.md)
@@ -23,4 +25,10 @@
    node --test --test-timeout=10000 web/web_console.test.ts
    ```
 
-7. **移交代码修复。** 若需改代码，按仓库约定在 `~/worktrees/discord/<名称>` 下的 `fix/<名称>` 或 `feat/<名称>` 隔离工作树处理。附上脱敏复现、预期结果和测试结果。依次实施、独立审查、修复和复审。重跑控制台测试、`npm run typecheck` 和 `npm test`。 [Bot mode 仓库门禁](../SKILL.md#仓库门禁)
+7. **移交代码修复。** 若需改代码，按仓库约定在 `~/worktrees/discord/<名称>` 或当前由 `wt` 管理的隔离工作树使用 `fix/<名称>` 或 `feat/<名称>` 分支处理。附上脱敏复现、预期结果和测试结果。重跑控制台测试、`npm run typecheck` 和 `npm test`。 [领域包](../SKILL.md#domain-gates)
+
+## 交付条件
+
+- 记录目标实例、监听地址和 PID、鉴权与只读检查、SSE 重连结果。证据包含实际命令、退出码和脱敏结果。
+- 需要真实 Chrome 验收时，附实际执行的功能、视口和 `report.json` 路径。
+- 需要代码修复时，移交脱敏复现、预期结果和本地检查结果。

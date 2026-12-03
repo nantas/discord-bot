@@ -2,6 +2,10 @@
 
 本仓在 macOS Aqua 用户会话中运行原生 Durable Agent 与 Discord Bot，负责接收事件、调度和跟踪工作仓事务。`relay/` 是阿里云上的薄收件箱，`web/` 是本机只读控制台。`deploy/`、容器文件和 README 中的容器运行说明保留作为上游历史参考。
 
+## Domain Pack
+
+规划前读取[本仓领域包](.agents/skills/discord-bot-domain/SKILL.md)。
+
 ## 新会话必读顺序
 
 1. 先读 [STATUS.md](STATUS.md)，确认当前基线、阻塞和接手入口。
@@ -17,7 +21,7 @@
 - 任何 `settings*.json` 都可能含密钥，禁止代理读取或输出其内容。测试、示例和联调记录使用自造假配置。凭据、个人访问令牌、认证文件及私有 transcript 均不得写入 Git、Issue 或日志。
 - 使用 Node.js 24、TypeScript 与 ESM。运行 `npm run typecheck` 和 `npm test`。新增测试文件须加入 `package.json` 的 `test` 脚本。SQLite schema 变更须向后兼容、迁移幂等，并补旧库升级测试。
 - 提示词只在 `prompts/*.md` 更新任务、风格和格式。固定护栏变更须通过代码审查。真实环境部署、迁移及正式凭据或配置变更须经明确授权。
-- 用户目标涉及将来可能重复执行的工作流时，完成任务后向用户确认是否添加 playbook，例如放在 `.agents/skills/bot-mode/playbooks/`。
+- 用户目标涉及将来可能重复执行的工作流时，完成任务后向用户确认是否添加 playbook，例如放在 `.agents/skills/discord-bot-domain/playbooks/`。
 
 ## 指导思想与实战参考
 
