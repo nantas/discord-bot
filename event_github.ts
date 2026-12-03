@@ -2,8 +2,28 @@ import type { ReviewReceipt } from "./event_store.ts";
 import { jsonObject } from "./relay/pointer.ts";
 import { stableKey, type ObjectRef, type ReadObject, type Workflow } from "./event_router.ts";
 
+type HumanApprovalReview = { actor: string; headSha: string; submittedAt: number; decision: "approve" | "reject" };
+type ListedApprovalReview = HumanApprovalReview & { reviewId: number };
+
 export type ReadGitHubReview = (ref: ObjectRef, workflow: Workflow, reviewId: number, signal?: AbortSignal) =>
-  Promise<{ actor: string; headSha: string; submittedAt: number; decision: "approve" | "reject" } | undefined>;
+  Promise<HumanApprovalReview | undefined>;
+
+export type ReadApprovalReviews = (ref: ObjectRef, workflow: Workflow, signal?: AbortSignal) =>
+  Promise<ListedApprovalReview[] | undefined>;
+
+function parseHumanApprovalReview(value: unknown): ListedApprovalReview | undefined {
+  const review = jsonObject(value);
+  const reviewId = review?.id;
+  const user = jsonObject(review?.user);
+  const headSha = review?.commit_id;
+  const submittedAt = typeof review?.submitted_at === "string" ? Date.parse(review.submitted_at) : NaN;
+  if (!review || typeof reviewId !== "number" || !Number.isSafeInteger(reviewId) || reviewId < 1 ||
+    user?.type !== "User" || typeof user.login !== "string" || /\[bot\]$/i.test(user.login) ||
+    typeof user.id !== "number" || !Number.isSafeInteger(user.id) || user.id < 1 ||
+    typeof headSha !== "string" || !/^[a-f0-9]{40}$/.test(headSha) || !Number.isFinite(submittedAt)) return;
+  if (review.state !== "APPROVED" && review.state !== "CHANGES_REQUESTED") return;
+  return { reviewId, actor: String(user.id), headSha, submittedAt, decision: review.state === "APPROVED" ? "approve" : "reject" };
+}
 
 export function createGitHubReviewReader(fetchRepository: typeof fetch): ReadGitHubReview {
   return async (ref, workflow, reviewId, signal) => {
@@ -16,15 +36,35 @@ export function createGitHubReviewReader(fetchRepository: typeof fetch): ReadGit
       if (response.status === 404 || response.status === 410) return;
       throw new Error(`github_review_read_${response.status}`);
     }
-    const review = jsonObject(await response.json());
-    const user = jsonObject(review?.user);
-    const headSha = review?.commit_id;
-    const submittedAt = typeof review?.submitted_at === "string" ? Date.parse(review.submitted_at) : NaN;
-    if (review?.id !== reviewId || user?.type !== "User" || typeof user.login !== "string" || /\[bot\]$/i.test(user.login) ||
-      typeof user.id !== "number" || !Number.isSafeInteger(user.id) || user.id < 1 ||
-      typeof headSha !== "string" || !/^[a-f0-9]{40}$/.test(headSha) || !Number.isFinite(submittedAt)) return;
-    if (review.state !== "APPROVED" && review.state !== "CHANGES_REQUESTED") return;
-    return { actor: String(user.id), headSha, submittedAt, decision: review.state === "APPROVED" ? "approve" : "reject" };
+    const review = parseHumanApprovalReview(await response.json());
+    if (!review || review.reviewId !== reviewId) return;
+    const { actor, headSha, submittedAt, decision } = review;
+    return { actor, headSha, submittedAt, decision };
+  };
+}
+
+export function createGitHubApprovalReviewsReader(fetchRepository: typeof fetch): ReadApprovalReviews {
+  return async (ref, workflow, signal) => {
+    const path = `https://api.github.com/repos/${workflow.repository}/pulls/${ref.object.number}/reviews?per_page=100`;
+    const requestSignal = AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]);
+    const reviews: ListedApprovalReview[] = [];
+    for (let page = 1; ; page++) {
+      const response = await fetchRepository(page === 1 ? path : `${path}&page=${page}`, {
+        headers: { Accept: "application/vnd.github+json" }, signal: requestSignal,
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        if (response.status === 404 || response.status === 410) return;
+        throw new Error(`github_review_read_${response.status}`);
+      }
+      const entries: unknown = await response.json();
+      if (!Array.isArray(entries)) throw new Error("invalid_github_reviews");
+      for (const value of entries) {
+        const review = parseHumanApprovalReview(value);
+        if (review) reviews.push(review);
+      }
+      if (!/;\s*rel="next"/.test(response.headers.get("link") ?? "")) return reviews;
+    }
   };
 }
 

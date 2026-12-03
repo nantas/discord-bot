@@ -863,6 +863,12 @@ export class DurableStore {
     return this.readApproval(this.get("SELECT * FROM approvals WHERE transactionId = ? AND receipt IS NULL AND invalidated IS NULL", id));
   }
 
+  openApprovals(): Approval[] {
+    return this.events.db.prepare(`SELECT approvals.* FROM approvals JOIN transactions USING(transactionId)
+      WHERE approvals.receipt IS NULL AND approvals.invalidated IS NULL AND transactions.status <> 'completed'
+      AND approvals.generation = transactions.generation ORDER BY approvals.rowid`).all().map((row) => this.readApproval(row)!);
+  }
+
   objectApprovals(ref: ObjectRef): Approval[] {
     return this.events.db.prepare(`SELECT approvals.* FROM approvals JOIN transactions USING(transactionId)
       WHERE repository_id = ? AND repository = ? AND object_kind = ? AND object_number = ? AND invalidated IS NULL

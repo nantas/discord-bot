@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "repository": "hardpixel-games/dwbonk-design",
+  "repoRoot": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design",
+  "entrySkill": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design/.agents/skills/dwbonk-mode/SKILL.md",
+  "identityProfiles": {"execution": "local-agent", "review": "grok-bot"},
+  "discordChannel": "dwbonk-design",
+  "approval": {"approverGroup": "dwbonk-maintainers", "discord": true, "github": true},
+  "actions": {
+    "CONSULT": "按仓内剧本作只读分析，返回结论、证据和需人裁定的问题。",
+    "EXEC": "回源核对授权和范围，按仓内剧本实施、验证与发起 PR。",
+    "REVIEW": "对当前可审查 head 进行独立 Standards 与 Spec 双轴审查，回读发布的原生 review。",
+    "NOTIFY": "向配置频道报告事件及状态。",
+    "SILENT": "仅记录路由收据。"
+  },
+  "issue": {
+    "primaryLabelPattern": "^type:",
+    "stageSource": {"kind": "github-organization-issue-field", "field": "stage", "reconcileSeconds": 300},
+    "stageKeys": ["(空)", "draft", "ready", "in-progress", "in-review", "acceptance", "done", "dropped"],
+    "emptyStageKey": "(空)",
+    "matrix": {
+      "type:design-feedback": {"(空)": "CONSULT", "draft": "CONSULT", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
+      "type:design-proposal": {"(空)": "CONSULT", "draft": "CONSULT", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
+      "type:requirement": {"(空)": "NOTIFY", "draft": "NOTIFY", "ready": "NOTIFY", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "CONSULT", "done": "NOTIFY", "dropped": "NOTIFY"},
+      "type:tooling": {"(空)": "CONSULT", "draft": "CONSULT", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
+      "type:test": {"(空)": "NOTIFY", "draft": "NOTIFY", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
+      "type:work-package": {"(空)": "SILENT", "draft": "SILENT", "ready": "SILENT", "in-progress": "SILENT", "in-review": "SILENT", "acceptance": "SILENT", "done": "NOTIFY", "dropped": "NOTIFY"}
+    },
+    "fallback": {"(空)": "NOTIFY", "draft": "NOTIFY", "ready": "NOTIFY", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
+    "overrides": [
+      {"label": "type:requirement", "stage": "acceptance", "description": "使用 python3 tools/playtest_issues.py audit --issues <Issue 编号> 对当前 Issue 作只读初筛，返回缺失项和证据，保留真人实机签字门。"}
+    ]
+  },
+  "pullRequest": {"subscriptionFirst": true, "unsubscribed": "REVIEW", "includeDrafts": true, "authors": "all"}
+}
