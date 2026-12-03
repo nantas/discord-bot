@@ -371,6 +371,16 @@ const BucketEntryReceipt = defineDocFamily<{ saved: BucketReceipt | null }, null
   checkpointWhen: () => true,
 });
 
+function redactSessionBinding(binding: string, secrets: ReturnType<BucketSecrets>) {
+  try {
+    return JSON.stringify(JSON.parse(binding, (_key, value: unknown) =>
+      typeof value === "string" ? redactBucketText(value, secrets) : value));
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return redactBucketText(binding, secrets);
+  }
+}
+
 async function ensureBucket(tx: Tx, hour: string, ledger: BucketSnapshot, secrets: ReturnType<BucketSecrets>) {
   const key = `utc-hour:${hour}`;
   const bucket = await tx.doc(SessionConversation, key, null);
@@ -380,6 +390,7 @@ async function ensureBucket(tx: Tx, hour: string, ledger: BucketSnapshot, secret
     checkpoint.entries = ledger.entries.map((entry) => ({ ...entry,
       phase: redactBucketText(entry.phase, secrets), summary: redactBucketText(entry.summary, secrets),
       waiting_reason: entry.waiting_reason === null ? null : redactBucketText(entry.waiting_reason, secrets),
+      session_binding: redactSessionBinding(entry.session_binding, secrets),
     }));
   }
   if (bucket.id) return bucket.id;

@@ -635,7 +635,7 @@ export class DurableRuntime {
         if (!(error instanceof GitHubObjectUnavailable)) continue;
         this.store.events.atomic(() => {
           for (const approval of this.store.objectApprovals(ref)) {
-            this.store.invalidate(approval, "github_object_changed");
+            this.store.invalidate(approval, "github_object_changed", pointer.receivedAt);
           }
           this.store.finishNativeAction(pointer.deliveryId);
         });

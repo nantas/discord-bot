@@ -12,6 +12,7 @@ import { DurableRuntime } from "./durable_runtime.ts";
 import { DurableStore } from "./durable_store.ts";
 import { EventBus } from "./event_bus.ts";
 import type { SequencedEvent } from "./event_relay.ts";
+import { GitHubObjectUnavailable } from "./event_github.ts";
 import { eventIdentity, freezeEnvelope, routeIssue, type IssueState, type ObjectRef, type Workflow } from "./event_router.ts";
 import { EventStore } from "./event_store.ts";
 import type { NativeConfig } from "./native_config.ts";
@@ -54,6 +55,7 @@ async function fixture(t: TestContext, ask = false) {
   let runtime: DurableRuntime;
   let presentation: ReturnType<typeof createDurablePresentation>;
   let sendFailure = false;
+  let objectUnavailable = false;
   const sent = new Map<string, string>();
   const deliveries: SequencedEvent[] = [];
   const port: DiscordPresentationPort = {
@@ -79,7 +81,10 @@ async function fixture(t: TestContext, ask = false) {
     bus?.close();
     await agent?.close();
     agent = await openProjectAgent({ statePath, models, modelRefs: { ask: model, announce: model, digest: model }, prompts: loadProjectPrompts() });
-    const readObject = async () => issue;
+    const readObject = async () => {
+      if (objectUnavailable) throw new GitHubObjectUnavailable(410);
+      return issue;
+    };
     bus = new EventBus(eventsPath, { consumerId: "fixture", pull: async (after) => deliveries.filter(({ sequence }) => sequence > after),
       ack: async () => {} }, config.workflows, { readObject, bucketSecrets: knownSecrets,
       dispatch: (...args) => runtime.dispatch(...args) }, clock);
@@ -117,7 +122,8 @@ async function fixture(t: TestContext, ask = false) {
   }
   return { get agent() { return agent; }, get store() { return runtime.store; }, get runtime() { return runtime; }, get bus() { return bus; },
     get presentation() { return presentation; }, get now() { return clock(); }, set now(value) { now = value; },
-    entries, bucketRows, reopen, pointer, intent, deliveries, sent, workflow, failSend: () => { sendFailure = true; } };
+    entries, bucketRows, reopen, pointer, intent, deliveries, sent, workflow, statePath,
+    failSend: () => { sendFailure = true; }, markObjectGone: () => { objectUnavailable = true; } };
 }
 
 test("pre-entry SQLite upgrades keep existing control-plane rows and the outbox survives reopening", (t) => {
@@ -145,6 +151,70 @@ test("pre-entry SQLite upgrades keep existing control-plane rows and the outbox 
       assert.equal(store.pendingBucketEntries().length, 1);
     } finally { events.close(); }
   }
+});
+
+test("Pi Ledger removes workspace credentials while preserving structured session bindings", async (t) => {
+  const f = await fixture(t);
+  const tx = f.store.admit(f.intent("CONSULT"), `/fixture/${relayCredential}`);
+  f.store.phase(tx, "Review", "waiting-human", "Check the workspace", null, null);
+  await f.runtime.processOnce();
+  using db = new DatabaseSync(f.statePath, { readOnly: true });
+  const revisions = db.prepare(`SELECT rev.content FROM document_revisions rev JOIN documents doc ON doc.id = rev.document_id
+    WHERE doc.kind = ? ORDER BY rev.seq`).all(JSON.stringify("discord.bucket-ledger"));
+  assert.ok(revisions.length > 0);
+  const staged = f.store.ledger().entries[0];
+  assert.equal(JSON.parse(staged.session_binding).workspace, `/fixture/${relayCredential}`);
+  for (const { content } of revisions) {
+    const encoded = content as string;
+    assert.ok(!encoded.includes(relayCredential), "Pi ledger revision contains an unredacted workspace");
+    const wrapper = JSON.parse(encoded);
+    const ledger = typeof wrapper === "string" ? JSON.parse(wrapper) : wrapper;
+    assert.deepEqual(JSON.parse(ledger.entries[0].session_binding),
+      { ...JSON.parse(staged.session_binding), workspace: "/fixture/[REDACTED]" });
+  }
+});
+
+test("a legacy unbound pointer survives upgrade without opening an empty Pi conversation", async (t) => {
+  const f = await fixture(t);
+  assert.equal(f.store.touchBucket(), h1);
+  f.bus.store.db.exec("DROP TABLE bucket_entry_outbox");
+  await f.reopen();
+  using db = new DatabaseSync(f.statePath, { readOnly: true });
+  const initial = db.prepare("SELECT count(*) AS n FROM conversations").get()?.n;
+  await f.runtime.processOnce();
+  assert.deepEqual(f.bucketRows(), [{ hour: h1, conversation: null, ledger_version: 0 }]);
+  assert.deepEqual(f.entries(), []);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM conversations").get()?.n, initial);
+
+  f.deliveries.push({ sequence: 1, ...f.pointer("first-entry-after-upgrade") });
+  await f.bus.pullOnce();
+  await f.bus.processOnce();
+  await f.runtime.processOnce();
+  const [entry] = f.entries();
+  assert.equal(f.entries().length, 1);
+  assert.equal(entry.data.category, "route");
+  assert.deepEqual(f.bucketRows(), [{ hour: h1, conversation: entry.conversation, ledger_version: 0 }]);
+});
+
+test("delayed GitHub 410 invalidation keeps its pointer timestamp across rollover", async (t) => {
+  const f = await fixture(t);
+  const tx = f.store.admit(f.intent("CONSULT"), f.workflow.repoRoot);
+  const approval = f.store.openApproval(tx, "gone-approval", "work", "Continue?", f.workflow.approval.approverGroup, issue);
+  await f.runtime.processOnce();
+  const historical = f.entries();
+  const receivedAt = "2026-01-01T01:59:50Z";
+  f.now = Date.parse(receivedAt);
+  f.runtime.queueGitHubEvent({ ...f.pointer("github-gone"), action: "closed", receivedAt }, ref);
+  f.now = Date.parse(h2);
+  f.markObjectGone();
+  await f.runtime.processOnce();
+  assert.equal(f.store.approval(approval.approvalId)?.invalidated, "github_object_changed");
+  const [prior, active] = f.bucketRows();
+  assert.deepEqual([prior.hour, active.hour], [h1, h2]);
+  assert.deepEqual(f.entries().filter(({ conversation }) => conversation === prior.conversation), historical);
+  const invalidations = f.entries().filter(({ data }) => data.text === "审批失效 · github_object_changed");
+  assert.deepEqual(invalidations.map(({ conversation, data }) => [conversation, data.transactionId, Date.parse(data.eventTime)]),
+    [[active.conversation, tx.transactionId, Date.parse(receivedAt)]]);
 });
 
 test("all route actions write one summary per committed delivery", async (t) => {

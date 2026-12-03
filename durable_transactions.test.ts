@@ -3648,11 +3648,11 @@ test("cleanup timeouts and exceptions back off without delaying transaction tick
   const tx = f.store.transaction(id)!;
   f.store.phase(tx, "done", "completed", "Done", null, null);
   f.advance(3_600_000);
-  f.store.touchBucket();
+  f.bus.store.route(f.intent(issue, "cleanup-hour-two"));
   await f.runtime.processOnce();
   assert.equal(attempts, 1);
   f.advance(3_600_000);
-  f.store.touchBucket();
+  f.bus.store.route(f.intent(issue, "cleanup-hour-three"));
   await f.runtime.processOnce();
   assert.equal(f.opened.length, 3, "runtime processing continued with cleanup pending");
   assert.equal(attempts, 1);

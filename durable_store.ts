@@ -328,7 +328,7 @@ export class DurableStore {
 
   bucketsToRefresh(): string[] {
     return this.events.db.prepare(`SELECT hour FROM hourly_buckets WHERE hour = ? AND
-      (conversation_id IS NULL OR ledger_version < (SELECT version FROM ledger_revision))`).all(utcHour(this.now()))
+      conversation_id IS NOT NULL AND ledger_version < (SELECT version FROM ledger_revision)`).all(utcHour(this.now()))
       .map(({ hour }) => hour as string);
   }
 
