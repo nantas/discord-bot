@@ -1,6 +1,10 @@
 # 本机 Durable Agent 运维
 
+## 触发条件与输入
+
 在 macOS Aqua 登录会话中启动、巡检、恢复或验证 `discord_bot.ts --instance` 时使用。验收时确认实例就绪，并用同一条 Delivery 或事务 ID 串起 relay、本地收件、路由与预期结果。 [当前状态](../../../../STATUS.md) · [原生运行说明](../../../../docs/native-runtime.md)
+
+## 业务步骤
 
 1. **确认目标和授权。** 记录目标实例、症状、预期结果和相关 Issue。只读巡检可直接进行。真实实例启动、停止、重启、迁移、正式配置或凭据变更，以及触发真实测试事件，须取得明确授权。使用自造配置进行本地复现。 [运维验收 #11](https://github.com/nantas/discord-bot/issues/11)
 
@@ -18,7 +22,7 @@
 
    手动验证时，确认无其他实例占用目标目录，再执行 `npm start -- --instance "$instance_config"` 或 `node discord_bot.ts --instance "$instance_config"`。前台用 `SIGINT` 或 `SIGTERM` 干净停止。`runtime.lock` 保证同一 `stateDir` 只有一个进程写入，锁文件存在本身不能证明进程仍持锁。重启复用原目录，独立测试实例使用自己的 `stateDir` 和 Discord 配置。状态库包括 `events.sqlite3`、`discord-ask.messages.sqlite3` 和 `github-discord.<channelId>.sqlite3`。
 
-4. **定位事件、事务或游标故障。** 检查 relay HTTPS 和 Magpie `127.0.0.1` HTTP 的可达性。可用 `curl -sS --max-time 5 -o /dev/null -w '%{http_code}\n' "$relay_events_url"` 查看无凭据请求的 HTTP 状态。`relay_events_url` 指向部署的 `/v1/events`，`401` 表示端点可达。对已知的 Magpie 回环地址同样检查 HTTP 响应，只验证连通性。遇到运行器无法启动时，核对 LaunchAgent 的 Node 路径和 `PATH` 是否覆盖 `hc`、`gh` 及其子进程依赖。
+4. **定位事件、事务或游标故障。** 检查 relay HTTPS 和 Magpie `127.0.0.1` HTTP 的可达性。生产 relay 用 `GET /healthz` 检查可达性。在隔离本地测试实例中，将 `relay_events_url` 设为该实例的 `/v1/events` 地址，运行 `curl -sS --max-time 5 -o /dev/null -w '%{http_code}\n' "$relay_events_url"` 检查无凭据请求。返回 `401` 表示端点可达并要求认证。对已知的 Magpie 回环地址同样检查 HTTP 响应，只验证连通性。遇到运行器无法启动时，核对 LaunchAgent 的 Node 路径和 `PATH` 是否覆盖 `hc`、`gh` 及其子进程依赖。
 
    按 Delivery 查 relay 接收、本地 `event_inbox`、落盘后 ACK 和路由收据。命中订阅时追踪原 `deliveryRequestId` 及接收确认。涉及事务时核对当前会话与 `generation`、Active Ledger 中的 Phase、checkpoint 和待确认投递或审批。外部动作结果未知时先核对实际收据，再决定能否沿用原请求继续。 [控制与执行协议](../../../../docs/architecture/control-execution-protocol.md)
 
@@ -36,4 +40,10 @@
    node --test --test-timeout=10000 native_runtime.test.ts event_bus.test.ts durable_transactions.test.ts
    ```
 
-6. **将代码缺陷交给隔离工作树流程。** 先在本地整理失败环节、脱敏证据和可复现条件。已获对应 GitHub Issue 的写入授权时，将证据发布到该 Issue。未获授权时在本地交付证据，待批准后再写入 Issue。在 `~/worktrees/discord/<名称>` 下使用 `fix/<名称>` 或 `feat/<名称>` 分支实施，依次独立审查、修复和复审。用自造配置复跑定向用例，并运行 `npm run typecheck` 与 `npm test`。真实部署、推送和合并按仓库授权规则执行。 [仓库协作约定](../../../../AGENTS.md)
+6. **将代码缺陷交给隔离工作树流程。** 先在本地整理失败环节、脱敏证据和可复现条件。已获对应 GitHub Issue 的写入授权时，将证据发布到该 Issue。未获授权时在本地交付证据，待批准后再写入 Issue。在 `~/worktrees/discord/<名称>` 下的隔离工作树使用 `fix/<名称>` 或 `feat/<名称>` 分支实施。用自造配置复跑定向用例，并运行 `npm run typecheck` 与 `npm test`。真实部署、PR 创建与合并按仓库授权规则执行。 [仓库协作约定](../../../../AGENTS.md) · [领域包](../SKILL.md)
+
+## 交付条件
+
+- 记录目标实例、授权范围、实际命令、退出码和脱敏证据。定向回归通过。
+- 实机验收时提供服务就绪证据，并用同一 Delivery 或事务 ID 关联落盘、ACK、路由和预期结果。涉及恢复时补充游标对账或 checkpoint 证据。
+- 需要代码修复时，移交脱敏复现条件、预期结果与本地检查结果。

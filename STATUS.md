@@ -16,6 +16,8 @@ PR #22 已合入 `main`（`044f6fb`），完成未完成事务退出码 0 或 66
 
 [#23 自动回收 `durable-*` Herdr 终端](https://github.com/nantas/discord-bot/issues/23) 已在 `feat/durable-terminal-cleanup` 分支实现并通过本地验证，覆盖 `completed` 心跳返回 `200`、包装器优雅退出、按 `created_ms` 核验实例的 `runner_cleanup_queue` 自动回收、旧库幂等迁移与回归测试。协议已同步更新，合入和本机 LaunchAgent 升级待授权。 [控制与执行协议](docs/architecture/control-execution-protocol.md#herdr-终端回收)
 
+仓内 Bot 工作流已迁入领域包，`AGENTS.md` 已挂载新入口，并将合入门禁调整至 PR 创建后。 [Discord Bot 领域包](.agents/skills/discord-bot-domain/SKILL.md) · [协作约定](AGENTS.md)
+
 ## 已验证基线
 
 | 项目 | 结果 |
@@ -29,7 +31,7 @@ PR #22 已合入 `main`（`044f6fb`），完成未完成事务退出码 0 或 66
 
 ## 接手指南
 
-1. [#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6) 是下一项待推进的主线工单，已完成基于 `44b1df3` 的只读差距审计，优先项为工作仓 v1 入口和执行、审查两角色硬门禁；实施与联调等待跨仓及真实环境授权。仓内入口见 [bot-mode](.agents/skills/bot-mode/SKILL.md)。
+1. [#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6) 是下一项待推进的主线工单，已完成基于 `44b1df3` 的只读差距审计，优先项为工作仓 v1 入口和执行、审查两角色硬门禁；实施与联调等待跨仓及真实环境授权。仓内入口见 [discord-bot-domain](.agents/skills/discord-bot-domain/SKILL.md)。
 2. [#11 测试仓验证](https://github.com/nantas/discord-bot/issues/11) 已关闭；实机观察到两项非阻塞运维备注：跨海 Webhook 偶发 10 秒超时，以及非致命 `Discord 审批回复失败` 日志。 [实机验收证据](https://github.com/nantas/discord-bot/issues/11#issuecomment-7318507703)
 3. #15 已由 PR #20 关闭。后续控制台变更合入前，使用 `verify-web-console` 在真实 Chrome 中验证桌面和移动端流程并保留证据。 [#15](https://github.com/nantas/discord-bot/issues/15) · [浏览器验证入口](.agents/skills/verify-web-console/SKILL.md)
 4. 小时 Bucket 对话 `entries` 缺少生产写入器，待单列工单跟踪。该缺口不阻塞 #6 业务闭环，但影响真实 Bucket 聊天签收；实现前须明确入账消息映射。
