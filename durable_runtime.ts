@@ -568,19 +568,12 @@ export class DurableRuntime {
     return { reason: "github_object_changed" };
   }
 
-  private async resolve(approval: Approval, reply: ApprovalReply, signal?: AbortSignal, reviewSha?: string,
-    verifyReview?: () => Promise<boolean>) {
+  private async resolve(approval: Approval, reply: ApprovalReply, signal?: AbortSignal) {
     const tx = this.store.transaction(approval.transactionId)!;
     if (!this.authorized(tx, approval, reply.channel, reply.actor)) throw new DurableError(403, "invalid_approver");
     const { live, reason } = await this.liveApprovalObject(tx, approval, signal);
     signal?.throwIfAborted();
-    const staleReview = live && reviewSha && (live.kind !== "pull_request" || live.headSha !== reviewSha || live.draft);
-    // For polled candidates, verify the review after all other GitHub reads and immediately before the CAS.
-    if (live && !staleReview && verifyReview) {
-      const verified = await verifyReview();
-      signal?.throwIfAborted();
-      if (!verified) throw new DurableError(409, "github_review_invalidated");
-    }
+    const staleReview = live && reply.review && (live.kind !== "pull_request" || live.headSha !== reply.review.headSha || live.draft);
     const result = this.store.events.atomic(() => {
       const current = this.store.transaction(tx.transactionId)!;
       if (current.generation !== tx.generation || approval.generation !== current.generation || approval.invalidated) {
@@ -644,9 +637,10 @@ export class DurableRuntime {
     for (const id of this.approvalReconcileAfter.keys()) if (!openIds.has(id)) this.approvalReconcileAfter.delete(id);
     for (const approval of approvals) {
       if (signal?.aborted) return;
-      const tx = this.store.transaction(approval.transactionId)!;
+      const tx = this.store.transaction(approval.transactionId);
+      if (!tx || tx.generation !== approval.generation || tx.status !== "waiting-approval") continue;
       const workflow = this.workflow(tx);
-      if (!workflow || tx.generation !== approval.generation) continue;
+      if (!workflow) continue;
       const interval = workflow.issue.stageSource.reconcileSeconds * 1000;
       const now = this.store.now();
       const due = this.approvalReconcileAfter.get(approval.approvalId) ?? approval.requestedAt + interval;
@@ -660,13 +654,27 @@ export class DurableRuntime {
     }
   }
 
+  private pendingApprovalSnapshot(approval: Approval) {
+    const current = this.store.approval(approval.approvalId);
+    const tx = this.store.transaction(approval.transactionId);
+    if (current && tx && current.receipt === null && current.invalidated === null && current.version === approval.version &&
+      current.generation === approval.generation && tx.generation === approval.generation && tx.status === "waiting-approval") return current;
+  }
+
   private async reconcileApproval(tx: Transaction, approval: Approval, workflow: Workflow, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (!this.pendingApprovalSnapshot(approval)) return;
     const { live, reason } = await this.liveApprovalObject(tx, approval, signal, false);
+    signal?.throwIfAborted();
+    if (!this.pendingApprovalSnapshot(approval)) return;
     if (!live) return this.invalidatePendingApproval(approval, reason, signal);
     if (live.kind !== "pull_request" || live.draft || approval.scope !== "pr-review" || !this.readApprovalReviews) return;
     const reviews = await this.readApprovalReviews(tx.ref, workflow, signal);
+    signal?.throwIfAborted();
+    if (!this.pendingApprovalSnapshot(approval)) return;
     if (!reviews) {
       const current = await this.readApprovalObject(tx, approval, workflow, signal);
+      signal?.throwIfAborted();
       if (current.reason) this.invalidatePendingApproval(approval, current.reason, signal);
       return;
     }
@@ -675,32 +683,45 @@ export class DurableRuntime {
       .sort((a, b) => a.submittedAt - b.submittedAt || a.reviewId - b.reviewId);
     for (const candidate of candidates) {
       signal?.throwIfAborted();
-      try {
-        await this.resolveGitHubReview(tx.ref, approval, candidate.reviewId, candidate, signal, async () => {
-          const verified = await this.readReview(tx.ref, workflow, candidate.reviewId, signal);
-          return !!verified && verified.actor === candidate.actor && verified.headSha === candidate.headSha &&
-            verified.submittedAt === candidate.submittedAt && verified.decision === candidate.decision;
-        });
-        return;
-      } catch (error) {
-        if (!(error instanceof DurableError) || error.message !== "github_review_invalidated") throw error;
+      if (!this.pendingApprovalSnapshot(approval)) return;
+      const currentObject = await this.liveApprovalObject(tx, approval, signal);
+      signal?.throwIfAborted();
+      if (!this.pendingApprovalSnapshot(approval)) return;
+      if (!currentObject.live) return this.invalidatePendingApproval(approval, currentObject.reason, signal);
+      if (currentObject.live.kind !== "pull_request" || currentObject.live.draft || currentObject.live.headSha !== candidate.headSha) return;
+
+      // Keep review detail as the last remote read before committing the pending snapshot.
+      const verified = await this.readReview(tx.ref, workflow, candidate.reviewId, signal);
+      signal?.throwIfAborted();
+      if (!verified || verified.actor !== candidate.actor || verified.headSha !== candidate.headSha ||
+        verified.submittedAt !== candidate.submittedAt || verified.decision !== candidate.decision) {
+        if (!this.pendingApprovalSnapshot(approval)) return;
+        continue;
       }
+      this.store.events.atomic(() => {
+        const current = this.pendingApprovalSnapshot(approval);
+        if (!current) return;
+        this.store.recordDecision(current, this.githubReviewReply(tx.ref, candidate.reviewId, verified));
+        this.store.touchBucket();
+      });
+      return;
     }
   }
 
   private invalidatePendingApproval(approval: Approval, reason: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
     this.store.events.atomic(() => {
-      if (this.store.transaction(approval.transactionId)?.generation === approval.generation) this.invalidate(approval, reason);
+      const current = this.pendingApprovalSnapshot(approval);
+      if (current) this.invalidate(current, reason);
     });
   }
 
-  private resolveGitHubReview(ref: ObjectRef, approval: Approval, reviewId: number,
-    review: NonNullable<Awaited<ReturnType<ReadGitHubReview>>>, signal?: AbortSignal, verifyReview?: () => Promise<boolean>) {
-    return this.resolve(approval, { channel: "github", actor: review.actor, decision: review.decision,
+  private githubReviewReply(ref: ObjectRef, reviewId: number,
+    review: NonNullable<Awaited<ReturnType<ReadGitHubReview>>>): ApprovalReply {
+    return { channel: "github", actor: review.actor, decision: review.decision,
       evidence: `github-review:${ref.repository.id}:${ref.object.number}:${reviewId}`,
       review: { reviewId, author: review.actor, headSha: review.headSha,
-        state: review.decision === "approve" ? "APPROVED" : "CHANGES_REQUESTED" } }, signal, review.headSha, verifyReview);
+        state: review.decision === "approve" ? "APPROVED" : "CHANGES_REQUESTED" } };
   }
 
   private isLifecycleEvent(pointer: EventPointer) {
@@ -738,7 +759,7 @@ export class DurableRuntime {
     for (const approval of candidates) {
       if (approval.scope !== "pr-review" || review.submittedAt < approval.requestedAt) continue;
       try {
-        await this.resolveGitHubReview(ref, approval, pointer.reviewId, review, signal);
+        await this.resolve(approval, this.githubReviewReply(ref, pointer.reviewId, review), signal);
       } catch (error) { if (!(error instanceof DurableError)) throw error; }
     }
   }
