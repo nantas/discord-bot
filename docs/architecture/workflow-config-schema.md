@@ -137,7 +137,7 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
 
 ## 单仓工作流 Schema
 
-`actions` 中代理动作的描述由入口 Skill 解释，事件正文只作上下文。派发时固化配置内容摘要、路由结果和最终描述。首仓入口按冻结坐标区分反馈修正、建议实施、工具治理和测试执行，重试沿用该坐标，同步回源复核授权。`issue.primaryLabelPattern` 用于发现主标签。主标签缺失、冲突或未知时使用 `fallback`，分别记录原因 `missing_type`、`conflicting_type`、`unknown_type`。主标签有效而 stage 未识别时也用 `fallback`，原因记 `unknown_stage`。stage 未识别时取 `fallback[emptyStageKey]`，字段成功回源且值为空时按 `emptyStageKey` 匹配。异常回执保留原因和值。
+`actions` 只提供通用路由动作标签，具体业务工作流、门禁和验证命令全部由目标仓领域包维护，控制面不复制工作仓规范。派发时固化配置内容摘要、路由结果、通用描述及受信 `repoRoot`，由宿主入口 Lead 从 `repoRoot/AGENTS.md` 挂载领域包并自主选择对应剧本。`issue.primaryLabelPattern` 用于发现主标签。主标签缺失、冲突或未知时使用 `fallback`，分别记录原因 `missing_type`、`conflicting_type`、`unknown_type`。主标签有效而 stage 未识别时也用 `fallback`，原因记 `unknown_stage`。stage 未识别时取 `fallback[emptyStageKey]`，字段成功回源且值为空时按 `emptyStageKey` 匹配。异常回执保留原因和值。
 
 矩阵派发冻结 `matchKind: "matrix"`、命中行 `issueType` 和列 `issueStage`。回退行选出 `CONSULT` 或 `EXEC` 时冻结 `matchKind: "fallback"`、`issueType: null`、有效配置列 `issueStage` 和原因 `fallbackReason`，使用动作的默认描述。生成信封时确认配置摘要、动作及描述与实际选中的矩阵或回退单元一致。回退 `EXEC` 同样适用写入门。 [信封约定](control-execution-protocol.md#dispatch-envelope-v1)
 
@@ -219,21 +219,21 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
 
 ## dwbonk-design 完整实例
 
-`(空)` 是成功回源后 stage 无值的配置键。下列完整单仓文件使用真实仓标识、入口路径和两个 App 角色别名。实例层将 `dwbonk-design` Discord 频道别名和 `dwbonk-maintainers` 审批组名绑定到本服频道和实际授权主体。工作仓根据描述执行自己的 playbook，例如验收态需求的只读 audit。
+`(空)` 是成功回源后 stage 无值的配置键。下列完整单仓文件使用真实仓标识、全局宿主入口 `nantas-mode`、受信 `repoRoot` 与两个 App 角色别名。实例层将 `dwbonk-design` Discord 频道别名和 `dwbonk-maintainers` 审批组名绑定到本服频道和实际授权主体，并确保 `trustedRoots` 包含全局宿主技能目录、工作仓目录及 Worktrunk 父目录。`actions` 仅保留通用路由说明，`overrides` 留空，全部业务剧本映射、2A/2B 审查分流与门禁由 `dwbonk-design` 仓内领域包维护。
 
 ```json
 {
   "version": 1,
   "repository": "hardpixel-games/dwbonk-design",
   "repoRoot": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design",
-  "entrySkill": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design/.agents/skills/dwbonk-mode/SKILL.md",
+  "entrySkill": "/Users/nantas-agent/.agents/skills/nantas-mode/SKILL.md",
   "identityProfiles": {"execution": "local-agent", "review": "grok-bot"},
   "discordChannel": "dwbonk-design",
   "approval": {"approverGroup": "dwbonk-maintainers", "discord": true, "github": true},
   "actions": {
-    "CONSULT": "按仓内剧本作只读分析，返回结论、证据和需人裁定的问题。",
-    "EXEC": "回源核对授权和范围，按仓内剧本实施、验证与发起 PR。",
-    "REVIEW": "对当前可审查 head 进行独立 Standards 与 Spec 双轴审查，回读发布的原生 review。",
+    "CONSULT": "按目标仓领域包执行只读分析并通过通用交接协议回报。",
+    "EXEC": "按目标仓领域包核对授权、推进实施并通过通用交接协议回报。",
+    "REVIEW": "按目标仓领域包对当前 PR head 执行审查并通过通用交接协议回报。",
     "NOTIFY": "向配置频道报告事件及状态。",
     "SILENT": "仅记录路由收据。"
   },
@@ -251,9 +251,7 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
       "type:work-package": {"(空)": "SILENT", "draft": "SILENT", "ready": "SILENT", "in-progress": "SILENT", "in-review": "SILENT", "acceptance": "SILENT", "done": "NOTIFY", "dropped": "NOTIFY"}
     },
     "fallback": {"(空)": "NOTIFY", "draft": "NOTIFY", "ready": "NOTIFY", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
-    "overrides": [
-      {"label": "type:requirement", "stage": "acceptance", "description": "使用 python3 tools/playtest_issues.py audit --issues <Issue 编号> 对当前 Issue 作只读初筛，返回缺失项和证据，保留真人实机签字门。"}
-    ]
+    "overrides": []
   },
   "pullRequest": {"subscriptionFirst": true, "unsubscribed": "REVIEW", "includeDrafts": true, "authors": "all"}
 }
