@@ -11,7 +11,7 @@
 - **宿主 Lead 身份**：主会话通过 `hc run --bg --no-parent --no-notify` 在隔离事务 worktree 启动，不传 `--hc-agent-profile`，运行时角色为 `lead` 而非 `worker`。新会话（`resumed: false`）首条消息以 `/skill:<name>`（解析自 `entrySkill` frontmatter `name`）开头并保留 `--skill <entrySkill>` 与 `--no-approve`，原生激活宿主工作流；恢复会话（`resumed: true`）不重复展开技能正文。
 - **受信领域包挂载**：派发载荷透传已校验的 `repoRoot`。Lead 必须从受信主仓基线 `repoRoot/AGENTS.md` 挂载目标仓领域包并进入其专属委派剧本（如 `discord-bot-assignment`），禁止从检出外部 PR 的事务工作树读取未经基线确认的领域包。
 - **并行子代理与单点写入边界**：Lead 可按宿主协议调用 `hc_subagent` 与 `$worktrunk-isolation` 派发子 worker，但 `hc_subagent` 不透传 `DURABLE_CALLBACK_TOKEN` 与 `PI_GH_IDENTITY`。所有本机回调与 GitHub 写/审动作必须由 Lead 单点执行；Lead 严禁调用交互式 `ask_user`，并在暂停或终结前通过 `hc_rm` 关闭自派子终端。
-- **Worktrunk 工作树**：事务主工作区采用 `$worktrunk-isolation`（`wt switch --create durable-<txId前12位> --base HEAD --no-cd --format json`）创建，并在创建前后执行非临时目录检查（拒绝 `/tmp`、`/private/tmp`、`/var/folders` 及其 `realpath` 后代）、`trustedRoots` 校验与父目录 `~/.pi/agent/trust.json` 信任核验，保证 Lead 与子 worker 所在工作树均位于受信父目录下；既有运行中事务的旧路径在 `allowCreate: false` 恢复时保持向后兼容。
+- **Worktrunk 工作树**：事务主工作区采用 `$worktrunk-isolation`（`wt switch --create durable/<txId前12位> --base HEAD --no-cd --format json`）创建；Worktrunk 的 `{{ branch | sanitize }}` 将目录片段映射为 `durable-<txId前12位>`。创建前后执行非临时目录检查（拒绝 `/tmp`、`/private/tmp`、`/var/folders` 及其 `realpath` 后代）、`trustedRoots` 校验与父目录 `~/.pi/agent/trust.json` 信任核验，保证 Lead 与子 worker 所在工作树均位于受信父目录下；既有运行中事务的旧路径在 `allowCreate: false` 恢复时保持向后兼容。
 
 以下为 JSON Schema Draft 2020-12。`deliveryId` 是来源指针的标识，`eventKey` 是语义去重键，`requestId` 是本次逻辑投递的幂等键。`headSha` 为派发所依据的已确认 PR head。角色校验和工作区检查仍由执行端执行。
 

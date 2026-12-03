@@ -160,12 +160,16 @@ test("runner activates a safe frontmatter skill name only on fresh start and pre
     const args: string[] = JSON.parse(execFileSync(process.execPath, [launcher, handoff], { encoding: "utf8" }));
     assert.deepEqual(args.slice(2, 8), [resume ? "--session" : "--session-id", piSession, "--skill", skill, "--no-approve", "--"]);
     const prompt = args[8];
+    const dispatchPrompt = readFileSync(new URL("./prompts/durable-dispatch.md", import.meta.url), "utf8").trim();
+    assert.ok(prompt.includes(dispatchPrompt + "\n\n{"));
     const dispatch = JSON.parse(prompt.slice(prompt.lastIndexOf("\n\n{") + 2));
     assert.deepEqual(dispatch, { entrySkill: skill, repoRoot, resumed: resume, checkpoint: { phase: "fixture" } });
     return prompt;
   }
   const valid = "---\r\nname: nantas-mode\r\ndescription: Host workflow\r\n---\r\n# Workflow";
-  assert.match(launch(valid, false), /^\/skill:nantas-mode\n\n/);
+  const freshPrompt = launch(valid, false);
+  assert.ok(freshPrompt.startsWith("/skill:nantas-mode "));
+  assert.ok(!freshPrompt.startsWith("/skill:nantas-mode\n"));
   assert.doesNotMatch(launch(valid, true), /^\/skill:/);
   for (const markdown of ["# Body\n" + valid, "---\nname: nantas-mode\nname: duplicate\n---\n",
     "---\nname: nantas-mode /injected\n---\n", "---\nname: nantas-mode", "---\nname: Nantas-mode\n---\n"]) {
