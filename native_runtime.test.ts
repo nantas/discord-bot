@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createPublicKey, generateKeyPairSync } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
@@ -30,7 +30,11 @@ const entry = fileURLToPath(new URL("./discord_bot.ts", import.meta.url));
 
 function fixture(context: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), "discord-native-"));
-  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const worktreeScratch = realpathSync(mkdtempSync(join(homedir(), "discord-native-wt-")));
+  context.after(() => {
+    rmSync(directory, { recursive: true, force: true });
+    rmSync(worktreeScratch, { recursive: true, force: true });
+  });
   const root = join(directory, "trusted");
   const repoRoot = join(root, "repository");
   const skillPath = join(repoRoot, "SKILL.md");
@@ -73,7 +77,7 @@ function fixture(context: TestContext) {
     writeFileSync(workflowPath, JSON.stringify(workflow));
   }
   save();
-  return { directory, path, stateDir, root, repoRoot, skillPath, instance, global, workflow, workflowPath, globalPath, save };
+  return { directory, worktreeScratch, path, stateDir, root, repoRoot, skillPath, instance, global, workflow, workflowPath, globalPath, save };
 }
 
 test("runtime schemas are the documented Draft 2020-12 schemas", () => {
@@ -264,10 +268,12 @@ test("isolates state locks and refuses linked SQLite files", (context) => {
 
 async function childFixture(f: ReturnType<typeof fixture>) {
   // The child exercises default viewing without a configured viewer credential.
-  writeFileSync(f.path, JSON.stringify({ ...f.instance, web: {} }));
+  const trustedRoots = [...new Set([...f.instance.trustedRoots, f.worktreeScratch])];
+  writeFileSync(f.path, JSON.stringify({ ...f.instance, trustedRoots, web: {} }));
   const home = join(f.directory, "home");
   const registry = join(home, ".pi", "agent");
   mkdirSync(registry, { recursive: true, mode: 0o700 });
+  writeFileSync(join(registry, "trust.json"), JSON.stringify({ [f.worktreeScratch]: true }), { mode: 0o600 });
   const profiles = Object.fromEntries(["local-agent", "grok-bot"].map((profile, index) => {
     const path = join(registry, `${profile}.pem`);
     const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -286,6 +292,16 @@ case "$1" in
   run) printf '%s\\n' 't999' ;;
   *) exit 1 ;;
 esac
+`, { mode: 0o700 });
+  writeFileSync(join(tools, "wt"), `#!${process.execPath}
+const path = require('node:path');
+const args = process.argv.slice(2);
+const template = ${JSON.stringify(`${f.worktreeScratch}/{{ repo }}/{{ branch | sanitize }}`)};
+if (args[0] === 'config') console.log(JSON.stringify({ user: { config: { 'worktree-path': template } } }));
+else if (args[0] === 'step') {
+  const [, branch, tpl] = args[4].match(/^\\{% set branch = "([^"]+)" %\\}(.*)$/);
+  console.log(JSON.stringify({ result: tpl.replace('{{ repo }}', path.basename(process.cwd())).replace('{{ branch | sanitize }}', branch.replaceAll('/', '-')) }));
+} else process.exitCode = 1;
 `, { mode: 0o700 });
   const preload = join(f.directory, "fake-adapters.mjs");
   writeFileSync(preload, `

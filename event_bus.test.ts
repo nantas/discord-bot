@@ -147,11 +147,13 @@ test("all 48 documented issue cells and the requirement acceptance description",
       const result = routeIssue(w, { ...issueState, labels: [label, "unrelated"], stage });
       assert.equal(result.action, actions.split(" ")[index], `${label}/${stage}`);
       assert.deepEqual(result.route, { configRevision: "revision-1", matchKind: "matrix", issueType: label, issueStage: stage ?? "(空)" });
-      if (label === "type:requirement" && stage === "acceptance") {
-        assert.equal(result.description, "使用 python3 tools/playtest_issues.py audit --issues <Issue 编号> 对当前 Issue 作只读初筛，返回缺失项和证据，保留真人实机签字门。");
-      } else assert.equal(result.description, w.actions[result.action]);
+      assert.equal(result.description, w.actions[result.action]);
     }
   }
+  const overridden = routeIssue({ ...w, issue: { ...w.issue, overrides: [{ label: "type:requirement", stage: "acceptance", description: "custom override" }] } },
+    { ...issueState, labels: ["type:requirement"], stage: "acceptance" });
+  assert.equal(overridden.action, "CONSULT");
+  assert.equal(overridden.description, "custom override");
 });
 
 test("the four abnormal reasons use fallback and unknown differs from fetched empty stage", () => {
@@ -607,7 +609,7 @@ test("unmatched human, bot, draft and closed PRs use REVIEW; first arrival of or
   await f.consume();
   assert.deepEqual(f.routes.map((intent) => [intent.envelope?.action, intent.envelope?.role, intent.ref.object.number]),
     [1, 2, 3, 4, 5].map((number) => ["REVIEW", "review", number]));
-  assert.match(f.routes[0].decision.description, /Standards 与 Spec/);
+  assert.equal(f.routes[0].decision.description, workflow().actions.REVIEW);
   assert.deepEqual(readRows(f.database, "SELECT sequence FROM event_inbox WHERE status = 'stale' ORDER BY position"), [{ sequence: 4 }, { sequence: 7 }]);
 });
 

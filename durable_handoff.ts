@@ -1,0 +1,72 @@
+export type HandoffOption = { id: string; label: string; description?: string; recommended?: boolean };
+export type HandoffEvidence = { label: string; url?: string; detail?: string };
+export type Handoff = {
+  gate?: string; summary: string; question?: string; options?: HandoffOption[]; evidence?: HandoffEvidence[]; replyHint?: string;
+};
+
+function fields(value: unknown, allowed: readonly string[]): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value) &&
+    Object.keys(value).every((key) => allowed.includes(key));
+}
+
+function text(value: unknown, limit: number): value is string {
+  return typeof value === "string" && value.length > 0 && !value.includes("\0") &&
+    (value.length <= limit || [...value].length <= limit);
+}
+
+function optionalText(value: unknown, limit: number) {
+  return value === undefined || text(value, limit);
+}
+
+function option(value: unknown): value is HandoffOption {
+  return fields(value, ["id", "label", "description", "recommended"]) &&
+    typeof value.id === "string" && /^[A-Za-z0-9_-]{1,32}(?![\s\S])/.test(value.id) && text(value.label, 80) &&
+    optionalText(value.description, 300) && (value.recommended === undefined || typeof value.recommended === "boolean");
+}
+
+function evidence(value: unknown): value is HandoffEvidence {
+  return fields(value, ["label", "url", "detail"]) && text(value.label, 120) && optionalText(value.detail, 400) &&
+    (value.url === undefined || typeof value.url === "string" && value.url.startsWith("https://") && !value.url.includes("\0"));
+}
+
+export function parseHandoff(value: unknown): Handoff | undefined {
+  if (!fields(value, ["gate", "summary", "question", "options", "evidence", "replyHint"]) || !text(value.summary, 2000) ||
+    !optionalText(value.gate, 120) || !optionalText(value.question, 1000) || !optionalText(value.replyHint, 300)) return;
+  const { options, evidence: links } = value;
+  if (options !== undefined && (!Array.isArray(options) || options.length < 1 || options.length > 4 ||
+    ![...options].every(option) || new Set(options.map(({ id }) => id)).size !== options.length)) return;
+  if (links !== undefined && (!Array.isArray(links) || links.length > 10 || ![...links].every(evidence))) return;
+  return value as Handoff;
+}
+
+export function truncateHandoffText(value: string, limit: number, suffix = "") {
+  if (value.length <= limit) return value;
+  return value.slice(0, limit - suffix.length).replace(/[\uD800-\uDBFF]$/, "") + suffix;
+}
+
+export function formatHandoffFallback(handoff: Handoff, limit = 1800): string {
+  const line = (value: string, max: number) => truncateHandoffText(value.replace(/\s+/g, " ").trim(), max, "…");
+  const gate = handoff.gate ? `**交接** ${line(handoff.gate, 70)}\n` : "";
+  const question = handoff.question ? `\n**问题** ${line(handoff.question, 220)}` : "";
+  const hint = handoff.replyHint ? `\n**回复方式** ${line(handoff.replyHint, 130)}` : "";
+  const options = handoff.options?.map(({ label, description, recommended }) =>
+    `- ${line(label, 80)}${recommended ? "（推荐）" : ""}${description ? ` · ${line(description, 48)}` : ""}`).join("\n");
+  const choices = options ? `\n**选项**\n${options}` : "";
+  const fixed = gate.length + question.length + choices.length + hint.length;
+  const summary = line(handoff.summary, Math.max(1, Math.min(700, limit - fixed - (handoff.evidence?.length ? 160 : 0))));
+  let content = `${gate}${summary}${question}${choices}${hint}`;
+  if (handoff.evidence?.length) {
+    let sources = "\n**证据**";
+    for (const { label, url, detail } of handoff.evidence) {
+      const title = `\n- ${line(label, 85)}`;
+      const link = url && /^https:\/\/[^\s<>]+$/.test(url) ? ` <${url}>` : "";
+      const note = detail ? ` · ${line(detail, 85)}` : "";
+      if (content.length + sources.length + title.length > limit) break;
+      sources += title;
+      if (content.length + sources.length + link.length <= limit) sources += link;
+      if (content.length + sources.length + note.length <= limit) sources += note;
+    }
+    if (sources.includes("\n- ")) content += sources;
+  }
+  return truncateHandoffText(content || "交接", limit, "…");
+}

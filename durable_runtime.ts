@@ -10,12 +10,13 @@ import { type NativeConfig } from "./native_config.ts";
 import { gitWorktrees, type WorktreeProvider } from "./durable_worktree.ts";
 import type { EventPointer } from "./relay/pointer.ts";
 import { piSessionUnrecoverableExit, runnerName, type DurableRunner } from "./durable_runner.ts";
-import { approvalFingerprint, DurableError, DurableStore, type Approval, type ApprovalReply, type Effect, type ReviewReconciliation, type Transaction } from "./durable_store.ts";
+import { approvalFingerprint, DurableError, DurableStore, type Approval, type ApprovalReply, type Effect, type PhaseHandoffRecord, type ReviewReconciliation, type Transaction } from "./durable_store.ts";
 
 export type DurablePresentation = {
   notify(intent: RouteIntent, workflow: Workflow, signal?: AbortSignal): Promise<void>;
   approval(tx: Transaction, approval: Approval, signal?: AbortSignal): Promise<void>;
   blocker(tx: Transaction, signal?: AbortSignal): Promise<void>;
+  handoff?(tx: Transaction, item: PhaseHandoffRecord, signal?: AbortSignal): Promise<void>;
 };
 
 export class DurableRuntime {
@@ -261,6 +262,17 @@ export class DurableRuntime {
       if (signal?.aborted) return;
       const tx = this.store.transaction(approval.transactionId)!;
       await this.presentation.approval(tx, approval, signal).catch(() => {});
+    }
+    if (this.presentation.handoff) {
+      // Phase messages remain pending independently of the transaction lifecycle.
+      for (const item of this.store.pendingPhaseHandoffs()) {
+        if (signal?.aborted) return;
+        const tx = this.store.transaction(item.transactionId)!;
+        try {
+          await this.presentation.handoff(tx, item, signal);
+          this.store.markPhaseHandoffPresented(item.handoffKey);
+        } catch { /* Retain the pending item for Discord receipt reconciliation. */ }
+      }
     }
     await Promise.all(this.store.active().map(async (tx) => {
       if (signal?.aborted) return;
@@ -538,7 +550,7 @@ export class DurableRuntime {
   }
 
   async discordReply(id: string, version: number | undefined, actor: { id: string; guildId: string | null; bot: boolean },
-    action: Pick<ApprovalReply, "decision" | "evidence" | "reason">, signal?: AbortSignal) {
+    action: Pick<ApprovalReply, "decision" | "evidence" | "reason" | "choice">, signal?: AbortSignal) {
     if (actor.bot || actor.guildId !== this.config.instance.discord.guildId) throw new DurableError(403, "invalid_approver");
     const approval = this.store.approval(id);
     if (!approval) throw new DurableError(404, "approval_not_found");

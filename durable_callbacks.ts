@@ -5,6 +5,7 @@ import type { ReviewRef, Target } from "./event_store.ts";
 import type { ObjectRef, ObjectState } from "./event_router.ts";
 import { GitHubObjectUnavailable } from "./event_github.ts";
 import { isSequence, jsonObject } from "./relay/pointer.ts";
+import { parseHandoff, type Handoff } from "./durable_handoff.ts";
 import type { DurableRuntime } from "./durable_runtime.ts";
 import { callbackScopes, DurableError, type Scope, type Transaction } from "./durable_store.ts";
 
@@ -12,6 +13,10 @@ function bad(): never { throw new DurableError(400, "invalid_callback"); }
 function text(value: unknown, limit = 256) {
   if (typeof value !== "string" || !value.trim() || value.length > limit || value.includes("\0")) return bad();
   return value;
+}
+function optionalHandoff(value: unknown) {
+  if (value === undefined) return null;
+  return parseHandoff(value) ?? bad();
 }
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -31,11 +36,13 @@ function eventFilters(value: unknown) {
   });
 }
 type ReviewOperation = { operation: "claim" | "begin" | "receipt"; ref: ReviewRef; reviewId?: number };
-type CallbackEvidence = { ref?: ObjectRef; live?: ObjectState; version?: number; review?: ReviewOperation };
+type CallbackEvidence = { ref?: ObjectRef; live?: ObjectState; version?: number; review?: ReviewOperation;
+  handoff?: Handoff | null; question?: string };
 
 async function verify(runtime: DurableRuntime, scope: Scope, tx: Transaction, data: Record<string, unknown>): Promise<CallbackEvidence> {
   const signal = AbortSignal.timeout(8_000);
   if (scope === "phase" && data.review !== undefined) {
+    if (data.handoff !== undefined) return bad();
     const review = jsonObject(data.review);
     if (!review || review.operation !== "claim" && review.operation !== "begin" && review.operation !== "receipt" ||
       !isSequence(review.number) || !review.number || typeof review.headSha !== "string" || !/^[a-f0-9]{40}$/.test(review.headSha)) return bad();
@@ -46,8 +53,9 @@ async function verify(runtime: DurableRuntime, scope: Scope, tx: Transaction, da
   }
   if (scope === "approvals") {
     if (data.scope !== "work" && data.scope !== "pr-review" || (data.scope === "pr-review" && tx.ref.object.kind !== "pull_request")) return bad();
-    text(data.question, 1_000);
-    return { live: await runtime.approvalState(tx, signal), version: tx.version };
+    const handoff = optionalHandoff(data.handoff);
+    const question = data.question === undefined && handoff ? undefined : text(data.question, 1_500);
+    return { live: await runtime.approvalState(tx, signal), version: tx.version, handoff, question };
   }
   if (scope !== "subscriptions" || data.operation !== "register") return {};
   const auxiliary = tx.role === "review" && tx.ref.object.kind === "issue" && runtime.store.reviewTarget(tx, tx.sessionId);
@@ -83,6 +91,7 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
       if (tx.status === "waiting-approval" || store.readyApprovals(tx.transactionId).length) throw new DurableError(409, "approval_pending");
       const phase = text(data.phase);
       const summary = text(data.summary, 8_000);
+      const handoff = optionalHandoff(data.handoff);
       const checkpoint = data.checkpoint === undefined ? tx.checkpoint : text(data.checkpoint, 16_000);
       if (data.approvalRequestId !== undefined) runtime.ackDecision(binding, text(data.approvalRequestId));
       if (data.effect !== undefined) {
@@ -108,7 +117,7 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
       }
       if (data.status === "completed" && store.unresolvedEffects(tx.transactionId).length) throw new DurableError(409, "effect_pending");
       if (data.heartbeat === true && data.status === "running" && !exited) store.renew(tx);
-      return store.phase(tx, phase, data.status, summary, checkpoint, null);
+      return store.phase(tx, phase, data.status, summary, checkpoint, null, handoff);
     }
     case "subscriptions": {
       if (data.operation === "unregister") return bus.unsubscribe({ ...binding, requestId,
@@ -133,7 +142,7 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
       if (data.scope !== "work" && data.scope !== "pr-review" || (data.scope === "pr-review" && tx.ref.object.kind !== "pull_request")) return bad();
       const workflow = runtime.workflow(tx);
       if (!workflow || workflow.configRevision !== tx.envelope.route.configRevision) throw new DurableError(409, "workflow_binding_changed");
-      return store.openApproval(tx, requestId, data.scope, text(data.question, 1_000), workflow.approval.approverGroup, evidence.live!);
+      return store.openApproval(tx, requestId, data.scope, evidence.question, workflow.approval.approverGroup, evidence.live!, evidence.handoff);
     }
     case "heartbeat": return { leaseUntil: store.renew(tx), version: tx.version, phase: tx.phase, status: tx.status };
   }

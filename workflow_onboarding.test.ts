@@ -18,7 +18,7 @@ import { normalizePointer } from "./relay/pointer.ts";
 const primaryRepo = { id: 44, fullName: "hardpixel-games/dwbonk-design" };
 const sandboxRepo = { id: 83, fullName: "sandbox/field-lab" };
 const repoRoot = "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design";
-const skill = ".agents/skills/dwbonk-mode/SKILL.md";
+const hostSkill = "/Users/nantas-agent/.agents/skills/nantas-mode/SKILL.md";
 const primaryFile = readFileSync(new URL("./config/workflows/dwbonk-design.json", import.meta.url), "utf8");
 const globalFile = new URL("./config/control-plane.json", import.meta.url);
 const document = new URL("./docs/architecture/workflow-config-schema.md", import.meta.url);
@@ -35,8 +35,10 @@ function fixture(context: TestContext) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "workflow-onboarding-")));
   context.after(() => rmSync(directory, { force: true, recursive: true }));
   const primaryRoot = join(directory, "primary");
+  mkdirSync(primaryRoot);
   const sandboxRoot = join(directory, "sandbox");
-  const primarySkill = join(primaryRoot, skill);
+  const hostSkillsRoot = join(directory, "host-skills");
+  const primarySkill = join(hostSkillsRoot, "nantas-mode/SKILL.md");
   const sandboxSkill = join(sandboxRoot, ".agents/skills/field-lab/SKILL.md");
   for (const entry of [primarySkill, sandboxSkill]) {
     mkdirSync(dirname(entry), { recursive: true });
@@ -69,7 +71,7 @@ function fixture(context: TestContext) {
   const globalConfig = join(directory, "control-plane.json");
   const path = join(directory, "instance.json");
   const primaryText = primaryFile
-    .replace(JSON.stringify(join(repoRoot, skill)), JSON.stringify(primarySkill))
+    .replace(JSON.stringify(hostSkill), JSON.stringify(primarySkill))
     .replace(JSON.stringify(repoRoot), JSON.stringify(primaryRoot));
   const sandboxText = JSON.stringify(sandbox);
   writeFileSync(primaryPath, primaryText);
@@ -78,7 +80,7 @@ function fixture(context: TestContext) {
   writeFileSync(globalConfig, JSON.stringify({ ...global, discordPresentation: { ...global.discordPresentation, mode: "channel" } }));
   const instance: NativeConfig["instance"] = {
     version: 1, stateDir: join(directory, "state"), globalConfig, workflowConfigs: [primaryPath, sandboxPath],
-    trustedRoots: [primaryRoot, sandboxRoot],
+    trustedRoots: [primaryRoot, sandboxRoot, hostSkillsRoot],
     githubApps: { "local-agent": { ghProfile: "local-agent" }, "grok-bot": { ghProfile: "grok-bot" } },
     approverGroups: {
       "dwbonk-maintainers": { discordUserIds: [primaryApprover], githubUserIds: ["61"] },
@@ -106,7 +108,8 @@ test("the checked-in deployment workflow matches the documented example and load
   assert.deepEqual(checkedIn, JSON.parse(example[1]));
   assert.equal(checkedIn.repository, primaryRepo.fullName);
   assert.equal(checkedIn.repoRoot, repoRoot);
-  assert.equal(checkedIn.entrySkill, join(repoRoot, skill));
+  assert.equal(checkedIn.entrySkill, hostSkill);
+  assert.deepEqual(checkedIn.issue.overrides, []);
 
   const f = fixture(context);
   assert.deepEqual(f.primaryWorkflow, { ...checkedIn, repoRoot: f.primaryRoot, entrySkill: f.primarySkill, configRevision: f.primaryRevision });
@@ -130,9 +133,7 @@ test("all 48 checked-in Issue matrix cells return the documented action, route c
     const actions = row.split(" ") as IssueAction[];
     for (const [index, stage] of stages.entries()) {
       const action = actions[index];
-      const description = label === "type:requirement" && stage === "acceptance"
-        ? "使用 python3 tools/playtest_issues.py audit --issues <Issue 编号> 对当前 Issue 作只读初筛，返回缺失项和证据，保留真人实机签字门。"
-        : primaryWorkflow.actions[action];
+      const description = primaryWorkflow.actions[action];
       assert.deepEqual(routeIssue(primaryWorkflow, { ...issueState, labels: [label, "unrelated"], stage }), {
         action, description, route: { configRevision: primaryRevision, matchKind: "matrix", issueType: label, issueStage: stage ?? "(空)" },
       }, `${label} / ${stage ?? "(空)"}`);

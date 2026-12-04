@@ -3,20 +3,22 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { DiscordAPIError, MessageFlags, type InteractionDeferReplyOptions } from "discord.js";
-import { parseApprovalMention } from "./discord_mention.ts";
+import { ButtonStyle, DiscordAPIError, MessageFlags, MessageType, type InteractionDeferReplyOptions } from "discord.js";
+import { createMentionHandler, parseApprovalMention } from "./discord_mention.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
-import { approvalButtonDiagnostic, approvalButtons, createDurablePresentation, handleApprovalButtonInteraction, parseApprovalButton, type DiscordPresentationPort } from "./durable_discord.ts";
+import { approvalButtonDiagnostic, approvalButtons, approvalReceipt, createDurablePresentation, handleApprovalButtonInteraction, parseApprovalButton, type DiscordPresentationPort } from "./durable_discord.ts";
+import { formatHandoffFallback, parseHandoff, type Handoff } from "./durable_handoff.ts";
 import { openHcRunner, type DurableRunner, type RunnerLaunch, type RunnerProbe, type RunnerStart } from "./durable_runner.ts";
 import { DurableRuntime, type DurablePresentation } from "./durable_runtime.ts";
 import { DurableError, DurableStore } from "./durable_store.ts";
+import { gitWorktrees } from "./durable_worktree.ts";
 import { EventBus } from "./event_bus.ts";
 import { GitHubObjectUnavailable, createGitHubApprovalLifecycleReader, createGitHubApprovalReviewsReader, createGitHubRelatedPullRequestReader, createGitHubReviewReader, createReviewPublicationReconciler, type ReadApprovalReviews, type ReadGitHubReview, type ReconcileReviewPublication } from "./event_github.ts";
 import type { SequencedEvent } from "./event_relay.ts";
@@ -46,14 +48,36 @@ function pauseRead(context: TestContext) {
   } };
 }
 
-function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (folder: string, fallback: DurableRunner) => DurableRunner) {
-  const folder = realpathSync(mkdtempSync(join(tmpdir(), "durable-transactions-")));
+function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (folder: string, fallback: DurableRunner) => DurableRunner,
+  makePresentation?: (store: DurableStore, config: NativeConfig) => DurablePresentation) {
+  const folder = realpathSync(mkdtempSync(join(isolatedGit ? homedir() : tmpdir(), "durable-transactions-")));
   const path = join(folder, "events.sqlite3");
   const repoRoot = isolatedGit ? join(folder, "repo") : folder;
+  let isolatedWorktrees: ReturnType<typeof gitWorktrees> | undefined;
   if (isolatedGit) {
     mkdirSync(repoRoot);
     execFileSync("git", ["-C", repoRoot, "init", "-q"]);
     execFileSync("git", ["-C", repoRoot, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "fixture", "--allow-empty"]);
+    const wtParent = join(folder, "worktrees");
+    const trustFile = join(folder, "trust.json");
+    const wtBin = join(folder, "fake-wt");
+    writeFileSync(trustFile, JSON.stringify({ [folder]: true }));
+    writeFileSync(wtBin, `#!${process.execPath}
+const { execFileSync } = require('node:child_process');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const template = ${JSON.stringify(`${wtParent}/{{ repo }}/{{ branch | sanitize }}`)};
+if (args[0] === 'config') console.log(JSON.stringify({ user: { config: { 'worktree-path': template } } }));
+else if (args[0] === 'step') {
+  const [, branch, tpl] = args[4].match(/^\\{% set branch = "([^"]+)" %\\}(.*)$/);
+  console.log(JSON.stringify({ result: tpl.replace('{{ repo }}', path.basename(process.cwd())).replace('{{ branch | sanitize }}', branch.replaceAll('/', '-')) }));
+} else if (args[0] === 'switch') {
+  const workspace = JSON.parse(args[args.indexOf('--config-set') + 1].slice('worktree-path='.length));
+  execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-qb', args[2], workspace, args[4]]);
+  console.log(JSON.stringify({ path: workspace, branch: args[2] }));
+} else process.exitCode = 1;
+`, { mode: 0o700 });
+    isolatedWorktrees = gitWorktrees([folder], { wtBin, trustFile });
   }
   const doc = readFileSync(new URL("./docs/architecture/workflow-config-schema.md", import.meta.url), "utf8");
   const workflow = { ...JSON.parse([...doc.matchAll(/```json\n([\s\S]+?)\n```/g)].at(-1)![1]), repository: repository.fullName,
@@ -136,7 +160,7 @@ function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (fol
       if (failReview) throw new Error("review rate limit");
       await reviewRead?.(reviewId);
       return reviewById ? reviewById(reviewId) : review;
-    }, presentation, worktrees: isolatedGit ? undefined : { path: () => folder, ensure: async () => {} }, openBucket,
+    }, presentation: makePresentation?.(store, config) ?? presentation, worktrees: isolatedWorktrees ?? { path: () => folder, ensure: async () => {} }, openBucket,
     async appendBucketEntries(entries, ledger, clock) {
       const writtenAt = clock();
       const hour = new Date(writtenAt).toISOString().slice(0, 13) + ":00:00Z";
@@ -624,14 +648,14 @@ test("hc unavailability and unknown runner or side effect outcomes halt with rec
 });
 
 function fakeDiscord() {
-  const sends: { channel: string; content: string; id: string; nonce: string }[] = [];
+  const sends: { channel: string; content: string; id: string; nonce: string; components?: ReturnType<typeof approvalButtons> }[] = [];
   const threads: string[] = [];
   const edits: { channel: string; id: string; disabled: boolean }[] = [];
   let lose = false;
   const port: DiscordPresentationPort = {
     async send(channel, message, nonce) {
       const id = `message-${sends.length + 1}`;
-      sends.push({ channel, content: message.content, id, nonce });
+      sends.push({ channel, content: message.content, id, nonce, components: message.components });
       if (lose) { lose = false; throw new Error("lost send ACK"); }
       return id;
     },
@@ -641,6 +665,129 @@ function fakeDiscord() {
   };
   return { port, sends, threads, edits, loseNext: () => { lose = true; } };
 }
+
+const handoffFixture: Handoff = {
+  gate: "自定义评估", summary: "提交评估结论", question: "采用哪个方案？",
+  options: [{ id: "use-a", label: "方案甲", recommended: true }, { id: "b".repeat(32), label: "方案乙" },
+    { id: "use-c", label: "方案丙" }, { id: "other", label: "再讨论" }],
+  evidence: [{ label: "原始记录", url: "https://example.test/report", detail: "可复核数据" }], replyHint: "可补充理由。",
+};
+
+test("Handoff validation enforces the documented shape and boundary lengths", () => {
+  assert.deepEqual(parseHandoff(handoffFixture), handoffFixture);
+  assert.ok(parseHandoff({ summary: "😀".repeat(2000), gate: "x".repeat(120), question: "x".repeat(1000), replyHint: "x".repeat(300),
+    options: [{ id: "x".repeat(32), label: "x".repeat(80), description: "x".repeat(300), recommended: false }],
+    evidence: Array.from({ length: 10 }, () => ({ label: "x".repeat(120), detail: "x".repeat(400) })) }));
+  for (const entry of [null, [], {}, { summary: "" }, { summary: "x".repeat(2001) }, { ...handoffFixture, status: "ready" },
+    { ...handoffFixture, gate: "x".repeat(121) }, { ...handoffFixture, question: "x".repeat(1001) }, { ...handoffFixture, replyHint: "x".repeat(301) },
+    { ...handoffFixture, options: [] }, { ...handoffFixture, options: [...handoffFixture.options!, { id: "fifth", label: "Fifth" }] },
+    { ...handoffFixture, options: [handoffFixture.options![0], { ...handoffFixture.options![0], label: "重复" }] },
+    ...[{ id: "unsafe\n" }, { id: "x".repeat(33) }, { label: "x".repeat(81) }, { description: "x".repeat(301) },
+      { label: "a\0b" }, { recommended: "yes" }, { custom: true }].map((bad) => ({ ...handoffFixture, options: [{ id: "x", label: "x", ...bad }] })),
+    ...[{ url: "http://example.test" }, { url: "https://example.test/\0" }, { detail: "a\0b" }, { path: "elsewhere" },
+      { label: "x".repeat(121) }, { detail: "x".repeat(401) }].map((bad) => ({ ...handoffFixture, evidence: [{ label: "x", ...bad }] })),
+    { ...handoffFixture, evidence: Array.from({ length: 11 }, () => ({ label: "x" })) }, { ...handoffFixture, summary: "a\0b" }]) {
+    assert.equal(parseHandoff(entry), undefined);
+  }
+  const long = formatHandoffFallback({ ...handoffFixture, summary: "😀".repeat(2000), evidence: [{ label: "长链接", url: `https://example.test/${"a".repeat(2000)}` }] });
+  assert.ok(long.length <= 1800);
+  assert.doesNotMatch(long, /[\uD800-\uDFFF]/u);
+  assert.match(long, /方案乙[\s\S]+长链接/);
+  assert.doesNotMatch(long, /https:\/\//);
+});
+
+test("upgrades old approval rows and creates the independent phase handoff outbox idempotently", async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  const { body, status } = await post("approvals", id, token, { requestId: "legacy", scope: "work", question: "Legacy question" });
+  assert.equal(status, 200);
+  f.store.events.db.exec("ALTER TABLE approvals DROP COLUMN handoff; DROP TABLE phase_handoffs");
+  assert.ok(!select(f, "PRAGMA table_info(approvals)").some(({ name }) => name === "handoff"));
+  for (let pass = 0; pass < 2; pass++) {
+    f.reopen();
+    assert.equal(select(f, "PRAGMA table_info(approvals)").filter(({ name, type, notnull }) => name === "handoff" && type === "TEXT" && notnull === 0).length, 1);
+    assert.equal(f.store.approval(body.approvalId)?.question, "Legacy question");
+    assert.equal(f.store.approval(body.approvalId)?.handoff, null);
+    assert.deepEqual(f.store.pendingPhaseHandoffs(), []);
+    assert.equal(select(f, "SELECT strict FROM pragma_table_list WHERE name = 'phase_handoffs'")[0].strict, 1);
+  }
+});
+
+test("phase handoffs persist atomically and recover a lost Discord receipt after completion and restart", async (context) => {
+  const discord = fakeDiscord();
+  const f = fixture(context, false, undefined, (store, config) => {
+    config.global.discordPresentation.mode = "channel";
+    return createDurablePresentation(store, config, discord.port);
+  });
+  const { id, token } = await f.launch();
+  let post = await http(context, f);
+  const phase = (requestId: string, status: "running" | "completed", handoff?: Handoff) => ({ requestId,
+    phase: requestId, status, version: f.store.transaction(id)!.version, summary: "worker progress", handoff });
+  assert.equal((await post("phase", id, token, phase("intermediate", "running"))).status, 200);
+  await f.runtime.processOnce();
+  assert.equal(discord.sends.length, 0);
+  const running = phase("running-op", "running", handoffFixture);
+  assert.deepEqual(await post("phase", id, token, { ...running, handoff: { ...handoffFixture, extra: true } }),
+    { status: 400, body: { error: "invalid_callback" } });
+  f.store.events.db.exec("CREATE TRIGGER reject_handoff BEFORE INSERT ON phase_handoffs BEGIN SELECT raise(ABORT, 'fixture'); END");
+  assert.equal((await post("phase", id, token, running)).status, 500);
+  assert.equal(f.store.transaction(id)?.version, running.version);
+  assert.deepEqual(f.store.pendingPhaseHandoffs(), []);
+  assert.equal(f.store.hasCallback(id, running.requestId), false);
+  f.store.events.db.exec("DROP TRIGGER reject_handoff");
+  const committed = await post("phase", id, token, running);
+  assert.equal(committed.status, 200);
+  assert.deepEqual(await post("phase", id, token, running), committed);
+  const [queued] = f.store.pendingPhaseHandoffs();
+  assert.equal(queued.handoffKey, `phase-handoff:${id}:${running.version + 1}`);
+  assert.deepEqual(queued.handoff, handoffFixture);
+  assert.ok(f.store.pendingBucketEntries().some(({ key, text }) => key === stableKey("bucket-entry", queued.handoffKey) && text.includes(handoffFixture.summary)));
+  await f.runtime.processOnce();
+  assert.equal(discord.sends.length, 1);
+  assert.match(discord.sends[0].content, /提交评估结论[\s\S]+https:\/\/example.test\/report/);
+  const completed = phase("finished", "completed", { summary: "已结束" });
+  assert.equal((await post("phase", id, token, completed)).status, 200);
+  assert.equal(f.store.transaction(id)?.status, "completed");
+  discord.loseNext();
+  await f.runtime.processOnce();
+  assert.equal(discord.sends.length, 2);
+  assert.equal(f.store.unresolvedEffects(id).length, 0);
+  assert.equal(f.store.pendingPhaseHandoffs()[0].status, "completed");
+  f.reopen();
+  post = await http(context, f);
+  assert.equal((await post("phase", id, token, completed)).status, 200);
+  await f.runtime.processOnce();
+  await f.runtime.processOnce();
+  assert.equal(discord.sends.length, 2);
+  assert.match(discord.sends[1].content, /已结束/);
+  assert.deepEqual(f.store.pendingPhaseHandoffs(), []);
+  assert.equal(select(f, "SELECT count(*) AS n FROM phase_handoffs WHERE presented_at IS NOT NULL")[0].n, 2);
+});
+
+test("phase rendering receives redacted data and uses the same fallback when the renderer throws or times out", async (context) => {
+  const discord = fakeDiscord();
+  const f = fixture(context);
+  const { id } = await f.launch();
+  const tx = f.store.transaction(id)!;
+  f.config.global.discordPresentation.mode = "channel";
+  const secrets = () => ["fixture-private-token"];
+  const handoff = { ...handoffFixture, summary: "检查 fixture-private-token" };
+  const rendererSummaries: string[] = [];
+  const render = createDurablePresentation(f.store, f.config, discord.port, secrets, async (key, safe, signal) => {
+    rendererSummaries.push(safe.summary);
+    if (key === "error") throw new Error("renderer failed");
+    assert.ok(signal);
+    return new Promise<string>(() => {});
+  }, 10);
+  for (const key of ["error", "timeout"]) {
+    await render.handoff!(tx, { handoffKey: key, transactionId: id, phase: tx.phase, status: tx.status, version: tx.version,
+      generation: tx.generation, handoff, created_at: f.now, presented_at: null });
+  }
+  assert.deepEqual(rendererSummaries, Array(2).fill("检查 [REDACTED]"));
+  const content = discord.sends.map(({ content }) => content.split("\n\n-# ")[0]);
+  assert.deepEqual(content, Array(2).fill(formatHandoffFallback({ ...handoff, summary: "检查 [REDACTED]" })));
+});
 
 test("Discord uses configured local days and channel mode, reconciling sends across restart", async (context) => {
   const f = fixture(context);
@@ -709,6 +856,100 @@ test("Discord approval command and buttons enforce guild, version, actor, and di
     { kind: "discord-edit", channel_id: "thread-message-1", message_id: "message-2", thread_id: "thread-message-1",
       message_summary: `https://github.com/sandbox/project/issues/12 Proceed? 审批 ID ${approvalId} 已拒绝` },
   ]);
+});
+
+test("Handoff approvals render bound choice buttons and deliver the exact choice receipt", async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  assert.equal((await post("approvals", id, token, { requestId: "missing", scope: "work" })).status, 400);
+  assert.equal((await post("approvals", id, token, { requestId: "oversized", scope: "work", question: "q".repeat(1501), handoff: handoffFixture })).status, 400);
+  const { body, status } = await post("approvals", id, token, { requestId: "choose", scope: "work", handoff: handoffFixture });
+  assert.equal(status, 200);
+  const approval = f.store.approval(body.approvalId)!;
+  assert.equal(approval.question, handoffFixture.question);
+  assert.deepEqual(approval.handoff, handoffFixture);
+  const d = fakeDiscord();
+  f.config.global.discordPresentation.mode = "channel";
+  const view = createDurablePresentation(f.store, f.config, d.port, undefined, async () => "模型已组织交接内容");
+  await view.approval(f.store.transaction(id)!, approval);
+  const buttons = d.sends[0].components![0].components;
+  const longest = handoffFixture.options![1].id;
+  const encoded = Buffer.from(approval.approvalId, "hex").toString("base64url");
+  assert.match(d.sends[0].content, /模型已组织交接内容[\s\S]+@bot reply/);
+  assert.deepEqual(buttons.map(({ label, style, disabled }) => [label, style, disabled]), [
+    ["方案甲", ButtonStyle.Success, false], ["方案乙", ButtonStyle.Primary, false],
+    ["方案丙", ButtonStyle.Primary, false], ["再讨论", ButtonStyle.Primary, false],
+  ]);
+  assert.equal(buttons[0].custom_id, `approval:choice:${approval.approvalId}:1:use-a`);
+  assert.equal(buttons[1].custom_id, `approval:c:${encoded}:1:${longest}`);
+  assert.deepEqual(parseApprovalButton(buttons[0].custom_id), { approvalId: approval.approvalId, version: 1, decision: "choice", choice: "use-a" });
+  for (const length of [2, 3]) {
+    const handoff = { ...handoffFixture, options: handoffFixture.options!.slice(0, length) };
+    assert.equal(approvalButtons({ ...approval, handoff })[0].components.length, length);
+  }
+  const wide = approvalButtons({ ...approval, version: 999999999 })[0].components[1];
+  assert.ok(wide.custom_id.length <= 100);
+  assert.deepEqual(parseApprovalButton(wide.custom_id), { approvalId: approval.approvalId, version: 999999999, decision: "choice", choice: longest });
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const malformed = encoded.slice(0, -1) + alphabet[alphabet.indexOf(encoded.at(-1)!) + 1];
+  for (const input of [`approval:choice:${approval.approvalId}:1:${longest}`, `approval:c:${malformed}:1:use-a`,
+    `approval:c:${encoded.slice(1)}:1:use-a`, `approval:c:${encoded}:01:use-a`, `${buttons[0].custom_id}\n`]) {
+    assert.equal(parseApprovalButton(input), undefined);
+  }
+  await assert.rejects(f.runtime.discordReply(approval.approvalId, 1, actor, { decision: "choice", choice: "unknown", evidence: "bad-choice" }),
+    { status: 400, message: "invalid_approval_choice" });
+  assert.equal(f.store.approval(approval.approvalId)?.receipt, null);
+  const responses: string[] = [];
+  await handleApprovalButtonInteraction(f.runtime, { id: "option-click", customId: buttons[1].custom_id, guildId: guild,
+    user: { id: actor.id, bot: false }, deferReply: async () => {}, editReply: async (reply) => { responses.push(reply); } });
+  assert.deepEqual(responses, ["已提交选择。"]);
+  await assert.rejects(f.runtime.discordReply(approval.approvalId, 1, actor, { decision: "choice", choice: "use-a", evidence: "conflict" }),
+    /approval_decision_conflict/);
+  await f.runtime.processOnce();
+  assert.deepEqual(f.messages.find(({ message }) => message.type === "approval-decision")?.message.receipt,
+    { decision: "choice", choice: longest, actor: actor.id, channel: "discord", evidence: "discord-interaction:option-click" });
+  await view.approval(f.store.transaction(id)!, f.store.approval(approval.approvalId)!);
+  assert.equal(d.edits[0].disabled, true);
+});
+
+test("Discord approval mentions carry notes, reasons and free replies through to Lead", async (context) => {
+  for (const [decision, reason, response] of [["approve", "keep the tests", "已批准。"], ["reject", "needs proof", "已拒绝。"],
+    ["reply", "Use the alternative plan.\nPlease include the evidence.", "已提交回复。"]] as const) {
+    await context.test(decision, async (child) => {
+      const f = fixture(child);
+      const { id, token } = await f.launch();
+      const post = await http(child, f);
+      const handoff = { summary: "s".repeat(2000) };
+      const question = decision === "reply" ? undefined : "q".repeat(1500);
+      const { status, body } = await post("approvals", id, token, { requestId: "approval", scope: "work", handoff, question });
+      assert.equal(status, 200);
+      const approvalId = body.approvalId as string;
+      assert.equal(f.store.approval(approvalId)?.question, question ?? "s".repeat(1500));
+      if (decision === "reply") {
+        await assert.rejects(f.runtime.discordReply(approvalId, undefined, actor, { decision, evidence: "empty", reason: "  " }), /invalid_approval_reply/);
+      }
+      const handler = createMentionHandler({ guildId: guild, subscriptions: new Map(), askChannels: new Set(),
+        shutdown: new AbortController().signal, fetchActivity: async () => assert.fail("unexpected activity"),
+        fetchMessage: async () => assert.fail("unexpected fetch"), ask: async () => assert.fail("unexpected question"),
+        onError: assert.fail, onApproval: async (command, message) => {
+          const result = await f.runtime.discordReply(command.approvalId, undefined,
+            { guildId: message.guildId, id: message.author.id, bot: message.author.bot ?? false },
+            { decision: command.decision, reason: command.reason, evidence: `discord-message:${message.id}` });
+          return approvalReceipt(result.decision);
+        },
+      });
+      const responses: string[] = [];
+      await handler({ id: "answer", guildId: guild, channelId: "channel", author: { id: actor.id, bot: false },
+        content: `<@99> ${decision} ${approvalId} ${reason}`, webhookId: null, system: false, type: MessageType.Default, reference: null }, "99", {
+        sendTyping: async () => {}, sendPart: async ({ content }) => { responses.push(content!); return { id: "receipt" }; },
+      });
+      assert.deepEqual(responses, [response]);
+      await f.runtime.processOnce();
+      assert.deepEqual(f.messages.find(({ message }) => message.type === "approval-decision")?.message.receipt,
+        { decision, reason, actor: actor.id, channel: "discord", evidence: "discord-message:answer" });
+    });
+  }
 });
 
 function approvalClick(decision: "approve" | "reject" = "approve") {

@@ -1,6 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { ButtonStyle, ComponentType, MessageFlags, Routes, type APIActionRowComponent, type APIButtonComponentWithCustomId,
   type APIMessage, type ButtonInteraction, type Client, type InteractionDeferReplyOptions, type REST } from "discord.js";
+import { untilAborted } from "./discord_reply.ts";
+import { formatHandoffFallback, truncateHandoffText, type Handoff } from "./durable_handoff.ts";
 import type { Workflow } from "./event_router.ts";
 import { stableKey } from "./event_router.ts";
 import type { NativeConfig } from "./native_config.ts";
@@ -8,21 +10,34 @@ import type { DurablePresentation, DurableRuntime } from "./durable_runtime.ts";
 import { DurableError, type Approval, type ApprovalDecision, type DiscordMapping, type DurableStore } from "./durable_store.ts";
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 
-export function approvalButtons(approval: Pick<Approval, "approvalId" | "version" | "receipt" | "invalidated">) {
+export function approvalButtons(approval: Pick<Approval, "approvalId" | "version" | "receipt" | "invalidated" | "handoff">,
+  safeLabel = (label: string) => label) {
   const disabled = !!(approval.receipt || approval.invalidated);
-  const button = (action: ApprovalDecision, label: string, style: ButtonStyle.Success | ButtonStyle.Danger): APIButtonComponentWithCustomId => ({
-    type: ComponentType.Button, style, label, custom_id: `approval:${action}:${approval.approvalId}:${approval.version}`, disabled,
+  const { approvalId, version } = approval;
+  const button = (custom_id: string, label: string, style: APIButtonComponentWithCustomId["style"]): APIButtonComponentWithCustomId => ({
+    type: ComponentType.Button, style, label, custom_id, disabled,
   });
-  return [{
-    type: ComponentType.ActionRow,
-    components: [button("approve", "Approve", ButtonStyle.Success), button("reject", "Reject", ButtonStyle.Danger)],
-  }] satisfies APIActionRowComponent<APIButtonComponentWithCustomId>[];
+  const options = approval.handoff?.options;
+  const components = options?.length ? options.map(({ label, id, recommended }) => {
+    const fullId = `approval:choice:${approvalId}:${version}:${id}`;
+    const customId = fullId.length <= 100 ? fullId : `approval:c:${Buffer.from(approvalId, "hex").toString("base64url")}:${version}:${id}`;
+    return button(customId, truncateHandoffText(safeLabel(label), 80), recommended ? ButtonStyle.Success : ButtonStyle.Primary);
+  }) : [button(`approval:approve:${approvalId}:${version}`, "Approve", ButtonStyle.Success),
+    button(`approval:reject:${approvalId}:${version}`, "Reject", ButtonStyle.Danger)];
+  return [{ type: ComponentType.ActionRow, components }] satisfies APIActionRowComponent<APIButtonComponentWithCustomId>[];
 }
 
-export function parseApprovalButton(id: string) {
-  const match = /^approval:(approve|reject):([a-f\d]{64}):([1-9]\d{0,8})$/.exec(id);
-  if (!match) return;
-  return { decision: match[1] as ApprovalDecision, approvalId: match[2], version: Number(match[3]) };
+export function parseApprovalButton(id: string): { decision: ApprovalDecision; approvalId: string; version: number; choice?: string } | undefined {
+  if (id.length > 100) return;
+  const legacy = /^approval:(approve|reject):([a-f\d]{64}):([1-9]\d{0,8})(?![\s\S])/.exec(id);
+  if (legacy) return { decision: legacy[1] as "approve" | "reject", approvalId: legacy[2], version: Number(legacy[3]) };
+  const full = /^approval:choice:([a-f\d]{64}):([1-9]\d{0,8}):([A-Za-z0-9_-]{1,32})(?![\s\S])/.exec(id);
+  if (full) return { decision: "choice", approvalId: full[1], version: Number(full[2]), choice: full[3] };
+  const compact = /^approval:c:([A-Za-z0-9_-]{43}):([1-9]\d{0,8}):([A-Za-z0-9_-]{1,32})(?![\s\S])/.exec(id);
+  if (!compact) return;
+  const bytes = Buffer.from(compact[1], "base64url");
+  if (bytes.length !== 32 || bytes.toString("base64url") !== compact[1]) return;
+  return { decision: "choice", approvalId: bytes.toString("hex"), version: Number(compact[2]), choice: compact[3] };
 }
 
 type ApprovalButtonStage = "defer" | "reply";
@@ -71,8 +86,8 @@ export async function handleApprovalButtonInteraction(runtime: Pick<DurableRunti
   try {
     const result = await runtime.discordReply(command.approvalId, command.version,
       { guildId: interaction.guildId, id: interaction.user.id, bot: interaction.user.bot },
-      { decision: command.decision, evidence: `discord-interaction:${interaction.id}` }, signal);
-    receipt = result.decision === "approve" ? "已批准。" : "已拒绝。";
+      { decision: command.decision, evidence: `discord-interaction:${interaction.id}`, ...command.choice && { choice: command.choice } }, signal);
+    receipt = approvalReceipt(result.decision);
   } catch (error) {
     receipt = approvalFailure(error);
   }
@@ -117,8 +132,10 @@ function dayKey(format: Intl.DateTimeFormat, now: number) {
   return ["year", "month", "day"].map((type) => parts.find((part) => part.type === type)!.value).join("-");
 }
 
+type HandoffRenderer = (key: string, handoff: Handoff, signal: AbortSignal) => Promise<string | null>;
+
 export function createDurablePresentation(store: DurableStore, config: NativeConfig, port: DiscordPresentationPort,
-  knownSecrets: BucketSecrets = () => []): DurablePresentation {
+  knownSecrets: BucketSecrets = () => [], presentHandoff?: HandoffRenderer, renderTimeoutMs = 5_000): DurablePresentation {
   const { mode, timezone } = config.global.discordPresentation;
   const date = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" });
   const inFlight = new Map<string, Promise<DiscordMapping>>();
@@ -198,7 +215,35 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     return send(key, effect?.target ?? await destination(parent, transactionId, signal), body, transactionId, signal);
   }
 
+  async function render(key: string, handoff: Handoff, limit: number, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const secrets = knownSecrets();
+    const safe: Handoff = JSON.parse(JSON.stringify(handoff), (_key, value: unknown) =>
+      typeof value === "string" ? redactBucketText(value, secrets) : value);
+    if (presentHandoff) {
+      const timeout = new AbortController();
+      const deadline = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+      const timer = setTimeout(() => timeout.abort(), renderTimeoutMs);
+      try {
+        const generated = await untilAborted(deadline, async () => presentHandoff(key, safe, deadline)).catch(() => null);
+        signal?.throwIfAborted();
+        const clean = typeof generated === "string" && redactBucketText(generated.replace(/\0/g, "").trim(), knownSecrets());
+        if (clean && clean.length <= Math.min(1800, limit)) return clean;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return formatHandoffFallback(safe, limit);
+  }
+
   return {
+    async handoff(tx, item, signal) {
+      if (store.mapping(item.handoffKey)) return;
+      const workflow = config.workflows.get(tx.ref.repository.fullName);
+      if (!workflow) throw new Error("handoff_workflow_unavailable");
+      const content = await render(item.handoffKey, item.handoff, 1800, signal);
+      await post(item.handoffKey, channelId(workflow), { content }, tx.transactionId, signal);
+    },
     async notify(intent, workflow, signal) {
       const { kind, number } = intent.ref.object;
       const url = `https://github.com/${workflow.repository}/${kind === "issue" ? "issues" : "pull"}/${number}`;
@@ -210,11 +255,19 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       const messageKey = `approval-message:${approval.approvalId}`;
       const workflow = config.workflows.get(tx.ref.repository.fullName);
       if (!workflow) return;
-      const result = approval.invalidated ? "\n审批依据已失效" : approval.receipt ? `\n已${approval.receipt.decision === "approve" ? "批准" : "拒绝"}` : "";
+      const result = approval.invalidated ? "\n审批依据已失效" : approval.receipt ? `\n${approvalReceipt(approval.receipt.decision).slice(0, -1)}` : "";
       const { kind, number } = tx.ref.object;
       const url = `https://github.com/${workflow.repository}/${kind === "issue" ? "issues" : "pull"}/${number}`;
-      const content = `${url}\n${approval.question}\n审批 ID \`${approval.approvalId}\`${result}`;
-      const body = { content, components: approvalButtons(approval) };
+      const idLine = `\n审批 ID \`${approval.approvalId}\``;
+      let content = `${url}\n${approval.question}${idLine}${result}`;
+      if (approval.handoff) {
+        const safeQuestion = approval.question !== truncateHandoffText(approval.handoff.question ?? approval.handoff.summary, 1500)
+          ? `${truncateHandoffText(redactBucketText(approval.question, knownSecrets()), 300, "…")}\n` : "";
+        const prefix = `${url}\n${safeQuestion}`;
+        const footer = result ? idLine + result : `${idLine}\n可点击按钮或使用 \`@bot reply ${approval.approvalId} <文本>\`。`;
+        content = prefix + await render(messageKey, approval.handoff, 1900 - prefix.length - footer.length, signal) + footer;
+      }
+      const body = { content, components: approvalButtons(approval, approval.handoff ? (label) => redactBucketText(label, knownSecrets()) : undefined) };
       const recoverSend = !!store.effect(messageKey);
       const prior = store.mapping(messageKey) ?? await post(messageKey, channelId(workflow), body, tx.transactionId, signal);
       if (recoverSend && result) {
@@ -286,10 +339,16 @@ export function discordPresentationPort(client: Pick<Client, "rest" | "user">): 
   };
 }
 
+export function approvalReceipt(decision: ApprovalDecision) {
+  return { approve: "已批准。", reject: "已拒绝。", choice: "已提交选择。", reply: "已提交回复。" }[decision];
+}
+
 export function approvalFailure(error: unknown) {
   const code = error instanceof DurableError ? error.message : "";
   if (code === "invalid_approver") return "你没有该审批的权限。";
   if (code === "approval_decision_conflict") return "该审批已收到不同决定。";
+  if (code === "invalid_approval_choice") return "该审批没有此选项。";
+  if (code === "invalid_approval_reply") return "请输入有效的回复文本。";
   if (code === "approval_not_found") return "找不到该审批。";
   if (code === "github_object_changed" || code === "approval_changed" || code === "approval_version_changed") return "该审批的依据已变更。";
   return "暂时无法处理审批。";
