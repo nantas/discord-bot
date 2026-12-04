@@ -119,6 +119,19 @@ test("validates optional Git short branch names when loading workflow configurat
   }
 });
 
+test("project resource trust is opt-in and accepts only booleans", (context) => {
+  const f = fixture(context);
+  assert.equal(readNativeConfig(f.path).workflows.get(repo)?.trustProjectResources, undefined);
+  for (const trustProjectResources of [true, false]) {
+    writeFileSync(f.workflowPath, JSON.stringify({ ...f.workflow, trustProjectResources }));
+    assert.equal(readNativeConfig(f.path).workflows.get(repo)?.trustProjectResources, trustProjectResources);
+  }
+  for (const trustProjectResources of [null, "true", 1, [], {}]) {
+    writeFileSync(f.workflowPath, JSON.stringify({ ...f.workflow, trustProjectResources }));
+    assert.throws(() => readNativeConfig(f.path), /仓库配置\[0\]\.trustProjectResources/, JSON.stringify(trustProjectResources));
+  }
+});
+
 test("native loopback viewer credentials are optional and operator authentication can stand alone", (context) => {
   const f = fixture(context);
   const { web: _legacyWeb, ...instance } = f.instance;

@@ -61,14 +61,16 @@ function checkedPath(path: string, roots: readonly string[]) {
   return canonical;
 }
 
-function checkPiTrust(parent: string, trustFile: string) {
+function checkPiTrust(target: string, trustFile: string) {
   const entries: unknown = JSON.parse(readFileSync(trustFile, "utf8"));
   if (typeof entries !== "object" || entries === null || Array.isArray(entries)) throw new Error("invalid_worktree_trust");
   const trust = entries as Record<string, unknown>;
-  for (let directory = parent; ; directory = dirname(directory)) {
+  for (let directory = target; ; directory = dirname(directory)) {
     if (Object.hasOwn(trust, directory)) {
-      if (trust[directory] === true) return;
-      break;
+      const decision = trust[directory];
+      if (decision === true) return;
+      if (decision === false) break;
+      if (decision !== null) throw new Error("invalid_worktree_trust");
     }
     if (directory === dirname(directory)) break;
   }
@@ -103,6 +105,7 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
     const parent = checkedPath(dirname(absolutePath(result)), roots);
     if (parent !== dirname(workspace) || !contains(base, parent) || workspace === repo) throw new Error("worktree_binding_changed");
     checkPiTrust(parent, trustFile);
+    checkPiTrust(workspace, trustFile);
     return workspace;
   }
 
@@ -126,6 +129,7 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
       if (!legacy) {
         if (checkedPath(workspace, roots) !== workspace || checkedPath(parent, roots) !== parent) throw new Error("worktree_binding_changed");
         checkPiTrust(parent, trustFile);
+        checkPiTrust(workspace, trustFile);
       }
 
       const registration = async () => (await git(repo, ["worktree", "list", "--porcelain", "-z"], signal))
@@ -171,7 +175,6 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
         const result = JSON.parse(stdout);
         if (typeof result.path !== "string" || !isAbsolute(result.path) || checkedPath(result.path, roots) !== workspace ||
           checkedPath(dirname(result.path), roots) !== parent || result.branch !== branch) throw new Error("worktree_binding_changed");
-        checkPiTrust(parent, trustFile);
       }
       const registered = await registration();
       if (!registered || allowCreate && !registered.includes(`branch refs/heads/${branch}`)) throw new Error("worktree_binding_changed");
@@ -180,6 +183,10 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
         realpathSync.native((await git(workspace, ["rev-parse", "--show-toplevel"], signal)).trimEnd()) !== workspace ||
         realpathSync.native((await git(workspace, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal)).trimEnd()) !==
           realpathSync.native(common.trimEnd())) throw new Error("worktree_binding_changed");
+      if (!legacy) {
+        checkPiTrust(parent, trustFile);
+        checkPiTrust(workspace, trustFile);
+      }
     },
   };
 }

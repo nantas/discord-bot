@@ -65,6 +65,7 @@ type Workflow = {
   repository: string;
   repoRoot: string;
   baseBranch?: string;
+  trustProjectResources?: boolean;
   entrySkill: string;
   identityProfiles: { execution: string; review: string };
   discordChannel: string;

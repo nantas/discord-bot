@@ -15,7 +15,7 @@ try {
   input = JSON.parse(readFileSync(fd, "utf8")) as {
     token: string; callbackUrl: string; heartbeatSeconds: number; transactionId: string; sessionId: string;
     generation: number; role: string; directory: string; piSession: string; workspace: string; resume: boolean; skill: string;
-    repoRoot: string; baseBranch?: string; input: object;
+    repoRoot: string; baseBranch?: string; trustProjectResources?: boolean; input: object;
     ghProfile: string; secretNames: string[]; piBin?: string; path?: string;
   };
   unlinkSync(file);
@@ -31,7 +31,9 @@ if (resume && !piSessionFile(directory, piSession, input.workspace)) {
   console.error("durable_pi_session_unrecoverable");
   process.exit(piSessionUnrecoverableExit);
 }
-const args = ["--session-dir", directory, resume ? "--session" : "--session-id", piSession, "--skill", skill, "--no-approve"];
+const args = ["--session-dir", directory, resume ? "--session" : "--session-id", piSession, "--skill", skill];
+const trustProjectResources = input.trustProjectResources === true && role === "execution";
+if (!trustProjectResources) args.push("--no-approve");
 const prompt = readFileSync(new URL("./prompts/durable-dispatch.md", import.meta.url), "utf8").trim();
 function readSkillName() {
   let markdown;

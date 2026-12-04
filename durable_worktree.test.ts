@@ -37,7 +37,7 @@ function fixture(t: TestContext) {
   writeFileSync(trustFile, JSON.stringify({ [root]: true }));
   writeFileSync(configFile, JSON.stringify({ template: `${parent}/{{ repo }}/{{ branch | sanitize }}` }));
   writeFileSync(wtBin, `#!${process.execPath}
-const { appendFileSync, readFileSync } = require('node:fs');
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs');
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');
 const file = process.argv[1];
@@ -51,6 +51,11 @@ else if (args[0] === 'step') {
 } else if (args[0] === 'switch') {
   const workspace = JSON.parse(args[args.indexOf('--config-set') + 1].slice('worktree-path='.length));
   execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-qb', args[2], workspace, args[4]]);
+  if (config.revokeWorkspaceTrust) {
+    const trustFile = path.join(path.dirname(file), 'trust.json');
+    const trust = JSON.parse(readFileSync(trustFile, 'utf8'));
+    writeFileSync(trustFile, JSON.stringify({ ...trust, [workspace]: false }));
+  }
   console.log(JSON.stringify({ path: config.returnPath ?? workspace, branch: args[2] }));
 } else process.exitCode = 1;
 `, { mode: 0o700 });
@@ -226,6 +231,38 @@ test("parent trust fails closed on missing, malformed, false and non-boolean ent
   assert.ok(f.commands().every(({ args }) => args[0] !== "switch"));
 });
 
+test("the nearest workspace or parent trust decision can deny creation and recovery", async (t) => {
+  const f = fixture(t);
+  const workspace = join(f.parent, "repo", workspaceName);
+  const parent = dirname(workspace);
+  const saveTrust = (entries: Record<string, unknown>) => writeFileSync(f.trustFile, JSON.stringify({ [f.root]: true, ...entries }));
+  for (const denied of [workspace, parent]) {
+    saveTrust({ [f.parent]: true, [denied]: false });
+    assert.throws(() => f.provider.path(f.workflow, id), /untrusted_worktree_parent/);
+    await assert.rejects(f.provider.ensure(f.workflow, id, workspace, true), /untrusted_worktree_parent/);
+  }
+  assert.ok(f.commands().every(({ args }) => args[0] !== "switch"));
+  saveTrust({ [parent]: true, [workspace]: "true" });
+  assert.throws(() => f.provider.path(f.workflow, id), /invalid_worktree_trust/);
+  saveTrust({ [parent]: null, [workspace]: null });
+  assert.equal(f.provider.path(f.workflow, id), workspace);
+  await f.provider.ensure(f.workflow, id, workspace, true);
+  await f.provider.ensure(f.workflow, id, workspace, false);
+  for (const denied of [workspace, parent]) {
+    saveTrust({ [f.parent]: true, [denied]: false });
+    await assert.rejects(f.provider.ensure(f.workflow, id, workspace, false), /untrusted_worktree_parent/);
+  }
+});
+
+test("revoking workspace trust during creation prevents launch and subsequent recovery", async (t) => {
+  const f = fixture(t);
+  const workspace = f.provider.path(f.workflow, id);
+  writeFileSync(f.configFile, JSON.stringify({ template: `${f.parent}/{{ repo }}/{{ branch | sanitize }}`, revokeWorkspaceTrust: true }));
+  await assert.rejects(f.provider.ensure(f.workflow, id, workspace, true), /untrusted_worktree_parent/);
+  assert.ok(existsSync(join(workspace, ".git")));
+  await assert.rejects(f.provider.ensure(f.workflow, id, workspace, false), /untrusted_worktree_parent/);
+});
+
 test("trusted parents and checkout paths are checked on both sides of creation", async (t) => {
   const f = fixture(t);
   const outside = scratch(t, homedir());
@@ -268,15 +305,17 @@ test("runner activates a safe frontmatter skill name only on fresh start and pre
   const launcher = fileURLToPath(new URL("./durable_runner_child.ts", import.meta.url));
   writeFileSync(piBin, `#!${process.execPath}\nconsole.log(JSON.stringify(process.argv.slice(2)));\n`, { mode: 0o700 });
   writeFileSync(join(directory, `${piSession}.jsonl`), JSON.stringify({ type: "session", version: 3, id: piSession, cwd: workspace, timestamp: "2026-05-01T00:00:00Z" }) + "\n");
-  function launch(markdown: string, resume: boolean) {
+  function launch(markdown: string, resume: boolean, options: { role?: string; trustProjectResources?: unknown } = {},
+    approvalFlags = ["--no-approve"]) {
     writeFileSync(skill, markdown);
     writeFileSync(handoff, JSON.stringify({ token: "fake", callbackUrl: "http://127.0.0.1:1", heartbeatSeconds: 60,
       transactionId: id, sessionId: "session", generation: 1, role: "execution", directory, piSession, workspace, resume, skill,
-      repoRoot, ghProfile: "test", secretNames: [], piBin, input: { checkpoint: { phase: "fixture" }, repoRoot: workspace },
+      repoRoot, ghProfile: "test", secretNames: [], piBin, input: { checkpoint: { phase: "fixture" }, repoRoot: workspace }, ...options,
     }), { mode: 0o600 });
     const args: string[] = JSON.parse(execFileSync(process.execPath, [launcher, handoff], { encoding: "utf8" }));
-    assert.deepEqual(args.slice(2, 8), [resume ? "--session" : "--session-id", piSession, "--skill", skill, "--no-approve", "--"]);
-    const prompt = args[8];
+    assert.deepEqual(args.slice(0, -1), ["--session-dir", directory, resume ? "--session" : "--session-id", piSession,
+      "--skill", skill, ...approvalFlags, "--"]);
+    const prompt = args.at(-1)!;
     const dispatchPrompt = readFileSync(new URL("./prompts/durable-dispatch.md", import.meta.url), "utf8").trim();
     assert.ok(prompt.includes(dispatchPrompt + "\n\n{"));
     const dispatch = JSON.parse(prompt.slice(prompt.lastIndexOf("\n\n{") + 2));
@@ -288,6 +327,12 @@ test("runner activates a safe frontmatter skill name only on fresh start and pre
   assert.ok(freshPrompt.startsWith("/skill:nantas-mode "));
   assert.ok(!freshPrompt.startsWith("/skill:nantas-mode\n"));
   assert.doesNotMatch(launch(valid, true), /^\/skill:/);
+  for (const resume of [false, true]) {
+    launch(valid, resume, { trustProjectResources: false });
+    launch(valid, resume, { trustProjectResources: "true" });
+    launch(valid, resume, { trustProjectResources: true }, []);
+    launch(valid, resume, { role: "review", trustProjectResources: true });
+  }
   for (const markdown of ["# Body\n" + valid, "---\nname: nantas-mode\nname: duplicate\n---\n",
     "---\nname: nantas-mode /injected\n---\n", "---\nname: nantas-mode", "---\nname: Nantas-mode\n---\n"]) {
     assert.doesNotMatch(launch(markdown, false), /^\/skill:/);

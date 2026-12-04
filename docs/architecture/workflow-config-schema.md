@@ -137,6 +137,8 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
 
 ## 单仓工作流 Schema
 
+`trustProjectResources` 是可选布尔值，默认为 `false`。`dwbonk-design` 显式配置为 `true`。仅 `execution` 角色可在非旧版事务工作树通过 `trustedRoots` 和工作区级 `~/.pi/agent/trust.json` 校验后省略 `--no-approve`，由 Pi 再独立复核信任并应用 `project_trust` 钩子。`review` 及其余情况始终传入 `--no-approve`。控制面从不传入 `--approve`。 [工作树隔离](control-execution-protocol.md#lead-启动领域挂载与-worktree-隔离)
+
 `actions` 只提供通用路由动作标签，具体业务工作流、门禁和验证命令全部由目标仓领域包维护，控制面不复制工作仓规范。派发时固化配置内容摘要、路由结果、通用描述及受信 `repoRoot`。配置 `baseBranch` 时，宿主 Lead 从受信远端基线创建的事务工作树读取 `AGENTS.md` 并挂载领域包。省略时从 `repoRoot/AGENTS.md` 挂载。`issue.primaryLabelPattern` 用于发现主标签。主标签缺失、冲突或未知时使用 `fallback`，分别记录原因 `missing_type`、`conflicting_type`、`unknown_type`。主标签有效而 stage 未识别时也用 `fallback`，原因记 `unknown_stage`。stage 未识别时取 `fallback[emptyStageKey]`，字段成功回源且值为空时按 `emptyStageKey` 匹配。异常回执保留原因和值。
 
 矩阵派发冻结 `matchKind: "matrix"`、命中行 `issueType` 和列 `issueStage`。回退行选出 `CONSULT` 或 `EXEC` 时冻结 `matchKind: "fallback"`、`issueType: null`、有效配置列 `issueStage` 和原因 `fallbackReason`，使用动作的默认描述。生成信封时确认配置摘要、动作及描述与实际选中的矩阵或回退单元一致。回退 `EXEC` 同样适用写入门。 [信封约定](control-execution-protocol.md#dispatch-envelope-v1)
@@ -167,6 +169,7 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
     "repository": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
     "repoRoot": {"type": "string", "pattern": "^/"},
     "baseBranch": {"$ref": "#/$defs/text"},
+    "trustProjectResources": {"type": "boolean"},
     "entrySkill": {"type": "string", "pattern": "^/.+/SKILL[.]md$"},
     "identityProfiles": {
       "type": "object", "additionalProperties": false, "required": ["execution", "review"],
@@ -230,6 +233,7 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
   "repository": "hardpixel-games/dwbonk-design",
   "repoRoot": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design",
   "baseBranch": "dev",
+  "trustProjectResources": true,
   "entrySkill": "/Users/nantas-agent/.agents/skills/nantas-mode/SKILL.md",
   "identityProfiles": {"execution": "local-agent", "review": "grok-bot"},
   "discordChannel": "dwbonk-design",

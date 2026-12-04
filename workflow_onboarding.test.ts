@@ -109,12 +109,18 @@ test("the checked-in deployment workflow matches the documented example and load
   assert.equal(checkedIn.repository, primaryRepo.fullName);
   assert.equal(checkedIn.repoRoot, repoRoot);
   assert.equal(checkedIn.baseBranch, "dev");
+  assert.equal(checkedIn.trustProjectResources, true);
   assert.equal(checkedIn.entrySkill, hostSkill);
   assert.deepEqual(checkedIn.issue.overrides, []);
 
   const f = fixture(context);
   assert.deepEqual(f.primaryWorkflow, { ...checkedIn, repoRoot: f.primaryRoot, entrySkill: f.primarySkill, configRevision: f.primaryRevision });
   assert.equal(Object.hasOwn(f.sandboxWorkflow, "baseBranch"), false);
+  assert.equal(f.sandboxWorkflow.trustProjectResources, undefined);
+  writeFileSync(f.sandboxPath, JSON.stringify({ ...f.sandbox, trustProjectResources: false }));
+  assert.equal(readNativeConfig(f.path).workflows.get(sandboxRepo.fullName)?.trustProjectResources, false);
+  writeFileSync(f.sandboxPath, JSON.stringify({ ...f.sandbox, trustProjectResources: "true" }));
+  assert.throws(() => readNativeConfig(f.path), /仓库配置\[1\]\.trustProjectResources/);
 
   writeFileSync(f.sandboxPath, JSON.stringify({ ...f.sandbox, baseBranch: "release.lock/dev" }));
   assert.throws(() => readNativeConfig(f.path), /仓库配置\[1\]\.baseBranch/);
