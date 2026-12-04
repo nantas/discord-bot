@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,6 +39,16 @@ export const piSessionUnrecoverableExit = 66;
 
 export function runnerName(effectKey: string) { return `durable-${effectKey.slice(0, 24)}`; }
 
+export function isTrustedPathDirectory(stat: Pick<Stats, "isDirectory" | "uid" | "gid" | "mode">,
+  uid: number | undefined, platform: NodeJS.Platform): boolean {
+  if (!stat.isDirectory()) return false;
+  if (stat.uid !== 0 && (uid === undefined || stat.uid !== uid)) return false;
+  if ((stat.mode & 0o002) !== 0) return false;
+  if ((stat.mode & 0o020) === 0) return true;
+  // macOS Homebrew uses the privileged admin group (gid 80).
+  return stat.gid === 0 || (platform === "darwin" && stat.gid === 80);
+}
+
 function runnerPath() {
   const uid = process.getuid?.();
   return [...new Set([dirname(process.execPath), ...(process.env.PATH ?? "").split(delimiter),
@@ -46,8 +56,7 @@ function runnerPath() {
     "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].filter((entry) => {
     if (!isAbsolute(entry) || /\p{Cc}/u.test(entry)) return false;
     try {
-      const stat = statSync(entry);
-      return stat.isDirectory() && (stat.uid === 0 || stat.uid === uid) && (stat.mode & 0o022) === 0;
+      return isTrustedPathDirectory(statSync(entry), uid, process.platform);
     } catch { return false; }
   });
 }
