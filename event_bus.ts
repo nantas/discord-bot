@@ -231,16 +231,11 @@ export class EventBus {
               pointer.event === "pull_request" && (pointer.action === "opened" || pointer.action === "synchronize") &&
               observed.headSha !== state.headSha;
             if (oldHead || isStale(pointer, state)) continue;
-            const counterpartKey = snapshotEvent?.eventKey !== eventKey ? snapshotEvent?.eventKey : undefined;
             if (accepts(sub, event)) {
-              if (!counterpartKey || !this.store.hasDelivery(sub.transactionId, counterpartKey)) {
-                this.store.deliver(sub, ref, observed, event, pointer, row.position);
-              }
-            } else if (snapshotEvent && accepts(sub, snapshotEvent) &&
-              (!counterpartKey || !this.store.hasDelivery(sub.transactionId, eventKey)) &&
-              !this.store.isRouteTrigger(sub.transactionId, eventKey)) {
+              this.store.deliver(sub, ref, observed, event, pointer, row.position, snapshotEvent?.eventKey);
+            } else if (snapshotEvent && accepts(sub, snapshotEvent) && !this.store.isRouteTrigger(sub.transactionId, eventKey)) {
               const snapshotPointer: EventPointer = { ...pointer, event: "issue_snapshot", action: "changed" };
-              this.store.deliver(sub, ref, observed, snapshotEvent, snapshotPointer, row.position);
+              this.store.deliver(sub, ref, observed, snapshotEvent, snapshotPointer, row.position, eventKey);
             }
           }
           const pointer = this.replayPointer(ref, state, sub.subscriptionId);
@@ -345,16 +340,14 @@ export class EventBus {
       if (webhookSubs.length || snapshotSubs.length) {
         let queued = false;
         for (const sub of webhookSubs) {
-          if ((!counterpartKey || !this.store.hasDelivery(sub.transactionId, counterpartKey)) &&
-            this.store.deliver(sub, ref, state, event, pointer, row.position)) queued = true;
+          if (this.store.deliver(sub, ref, state, event, pointer, row.position, counterpartKey)) queued = true;
         }
         if (snapshotEvent && snapshotPointer) {
           // Transactions matching both forms prefer the webhook, including reopens with distinct keys.
           const webhookTransactions = new Set(webhookSubs.map((sub) => sub.transactionId));
           for (const sub of snapshotSubs) {
             if (!webhookTransactions.has(sub.transactionId) &&
-              (!counterpartKey || !this.store.hasDelivery(sub.transactionId, event.eventKey)) &&
-              this.store.deliver(sub, ref, state, snapshotEvent, snapshotPointer, row.position)) queued = true;
+              this.store.deliver(sub, ref, state, snapshotEvent, snapshotPointer, row.position, event.eventKey)) queued = true;
           }
         }
         outcome = !queued && wasDelivered() ? "already_delivered" : "subscribed";
