@@ -104,6 +104,21 @@ test("loads the strict layers, canonical paths, normalized repositories and the 
   assert.equal(resolveSecret(f.instance.discord.secretRef, { C1_DISCORD: secret }), secret);
 });
 
+test("validates optional Git short branch names when loading workflow configuration", (context) => {
+  const f = fixture(context);
+  assert.equal(Object.hasOwn(readNativeConfig(f.path).workflows.get(repo)!, "baseBranch"), false);
+  for (const baseBranch of ["dev", "release/2026.12", "release/1.2-rc"]) {
+    writeFileSync(f.workflowPath, JSON.stringify({ ...f.workflow, baseBranch }));
+    assert.equal(readNativeConfig(f.path).workflows.get(repo)?.baseBranch, baseBranch);
+  }
+  for (const baseBranch of [null, 42, "", "HEAD", "--upload-pack=x", "/dev", "dev/", "dev.", "dev.lock",
+    "a..b", "a//b", "a@{1}", "a/.b", "a.lock/b", "a b", "a\tb", "a\nb", "a\u00a0b", "a\u007fb", "a\u0085b",
+    ...["~", "^", ":", "?", "*", "[", "\\"].map((character) => `a${character}b`)]) {
+    writeFileSync(f.workflowPath, JSON.stringify({ ...f.workflow, baseBranch }));
+    assert.throws(() => readNativeConfig(f.path), /仓库配置\[0\]\.baseBranch/, JSON.stringify(baseBranch));
+  }
+});
+
 test("native loopback viewer credentials are optional and operator authentication can stand alone", (context) => {
   const f = fixture(context);
   const { web: _legacyWeb, ...instance } = f.instance;
@@ -372,8 +387,15 @@ else if (args[0] === 'step') {
       assert.equal(verify('RSA-SHA256', Buffer.from(head + '.' + claims), keys[iss], Buffer.from(signature, 'base64url')), true);
       if (url.pathname === '/app') {
         if (mode === 'interrupted') {
-          console.log('fake app waiting');
-          await new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(new Error(installationToken)), { once: true }));
+          await new Promise((_, reject) => {
+            // Keep the child alive while this simulated network request is pending.
+            const pendingRequest = setInterval(() => {}, 1_000);
+            options.signal.addEventListener('abort', () => {
+              clearInterval(pendingRequest);
+              reject(new Error(installationToken));
+            }, { once: true });
+            console.log('fake app waiting');
+          });
         }
         return Response.json({ id: mode === 'wrong-app' ? 99 : Number(iss), slug: iss === '11' ? 'synthetic-local-agent' : 'synthetic-grok-bot' });
       }

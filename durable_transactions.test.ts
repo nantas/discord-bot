@@ -80,8 +80,9 @@ else if (args[0] === 'step') {
     isolatedWorktrees = gitWorktrees([folder], { wtBin, trustFile });
   }
   const doc = readFileSync(new URL("./docs/architecture/workflow-config-schema.md", import.meta.url), "utf8");
-  const workflow = { ...JSON.parse([...doc.matchAll(/```json\n([\s\S]+?)\n```/g)].at(-1)![1]), repository: repository.fullName,
-    repoRoot, entrySkill: realpathSync("prompts/durable-dispatch.md"), configRevision: "fixture-revision" } as Workflow;
+  const { baseBranch: _deploymentBase, ...example } = JSON.parse([...doc.matchAll(/```json\n([\s\S]+?)\n```/g)].at(-1)![1]);
+  const workflow = { ...example, repository: repository.fullName, repoRoot,
+    entrySkill: realpathSync("prompts/durable-dispatch.md"), configRevision: "fixture-revision" } as Workflow;
   workflow.issue.fallback.draft = "CONSULT";
   const config = {
     global: JSON.parse(readFileSync(new URL("./config/control-plane.json", import.meta.url), "utf8")),
@@ -3332,7 +3333,7 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.P
   assert.equal(await runner.sessionExists(expected.tx), false);
   const handoff = join(root, `${expected.name}.launch.json`);
   const file = fileURLToPath(new URL("./durable_runner_child.ts", import.meta.url));
-  const launch = () => {
+  const launch = (baseBranch?: string) => {
     const hcArgs = readFileSync(join(tools, "hc.args"), "utf8").trimEnd().split("\n");
     assert.ok(hcArgs.includes("--json"));
     const [node, ...argv] = hcArgs.slice(hcArgs.indexOf("--") + 1);
@@ -3340,6 +3341,8 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.P
     assert.deepEqual(argv, [file, handoff]);
     const launchInput = JSON.parse(readFileSync(handoff, "utf8"));
     assert.equal(launchInput.piBin, join(tools, "pi"));
+    assert.equal(Object.hasOwn(launchInput, "baseBranch"), baseBranch !== undefined);
+    assert.equal(launchInput.baseBranch, baseBranch);
     const entries = launchInput.path.split(delimiter);
     assert.equal(entries[0], dirname(process.execPath));
     assert.ok(entries.includes(tools));
@@ -3354,6 +3357,10 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.P
     assert.equal(result.magpieAliasPresent, false);
     assert.equal(result.path, launchInput.path);
     assert.equal(result.node, process.execPath);
+    const prompt = result.args.at(-1);
+    const dispatch = JSON.parse(prompt.slice(prompt.lastIndexOf("\n\n{") + 2));
+    assert.equal(Object.hasOwn(dispatch, "baseBranch"), baseBranch !== undefined);
+    assert.equal(dispatch.baseBranch, baseBranch);
     return result;
   };
   const first = launch();
@@ -3379,6 +3386,9 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.P
   const resumed = launch();
   assert.deepEqual(resumed.args.slice(2, 8), ["--session", expected.tx.piSession, "--skill", f.workflow.entrySkill, "--no-approve", "--"]);
   assert.match(resumed.args.at(-1), /"resumed": true/);
+
+  assert.deepEqual(await runner.start({ ...expected, workflow: { ...expected.workflow, baseBranch: "dev" } }), { terminal: "t999", createdMs: 0 });
+  launch("dev");
 });
 
 function cleanupQueue(f: Fixture) {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gitWorktrees } from "./durable_worktree.ts";
@@ -79,6 +79,123 @@ test("Worktrunk creates a transaction branch from repository HEAD at the checked
   assert.equal(creates.length, 1);
   assert.deepEqual(creates[0].args.slice(0, 8), ["switch", "--create", branch, "--base", "HEAD", "--no-cd", "--format", "json"]);
   assert.ok(existsSync(join(workspace, ".git")));
+});
+
+function remoteRepository(t: TestContext) {
+  const f = fixture(t);
+  const repo = f.workflow.repoRoot;
+  const origin = join(f.root, "origin.git");
+  const writer = join(f.root, "writer");
+  const targetRef = "refs/remotes/origin/dev";
+  const commit = (cwd: string, message: string) => git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+    "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", message);
+  const trackedFile = "tracked.txt";
+  writeFileSync(join(repo, trackedFile), "baseline\n");
+  git(repo, "add", trackedFile);
+  commit(repo, "tracked baseline");
+  git(repo, "branch", "-M", "local-work");
+  const localHead = git(repo, "rev-parse", "HEAD");
+  git(f.root, "init", "-q", "--bare", origin);
+  git(origin, "fetch", "-q", repo, "refs/heads/local-work:refs/heads/dev");
+  git(repo, "remote", "add", "origin", origin);
+  git(repo, "fetch", "-q", "origin", "dev");
+  assert.equal(git(repo, "rev-parse", targetRef), localHead);
+  git(f.root, "clone", "-q", "--branch", "dev", origin, writer);
+  writeFileSync(join(writer, trackedFile), "remote update\n");
+  git(writer, "add", trackedFile);
+  commit(writer, "advance origin dev");
+  git(origin, "fetch", "-q", writer, "refs/heads/dev:refs/heads/dev");
+  const remoteHead = git(origin, "rev-parse", "refs/heads/dev");
+  assert.notEqual(remoteHead, localHead);
+  return { ...f, repo, origin, targetRef, localHead, remoteHead, trackedFile, workflow: { ...f.workflow, baseBranch: "dev" } };
+}
+
+test("Worktrunk creates from freshly fetched origin/dev without changing the local branch, index or files", async (t) => {
+  const f = remoteRepository(t);
+  const file = join(f.repo, f.trackedFile);
+  writeFileSync(file, "staged edit\n");
+  git(f.repo, "add", f.trackedFile);
+  writeFileSync(file, "unstaged edit\n");
+  const fetchHead = readFileSync(join(f.repo, ".git", "FETCH_HEAD"), "utf8");
+  const status = git(f.repo, "status", "--porcelain");
+  assert.equal(status, "MM tracked.txt");
+  git(f.repo, "config", "--replace-all", "remote.origin.fetch", "+refs/heads/dev:refs/heads/custom-destination");
+
+  const tools = join(f.root, "bin");
+  const gitBin = execFileSync("which", ["git"], { encoding: "utf8" }).trimEnd();
+  const gitLog = join(f.root, "git-fetch-prompt");
+  mkdirSync(tools);
+  writeFileSync(join(tools, "git"), `#!${process.execPath}
+const { writeFileSync } = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+if (args[2] === 'fetch') writeFileSync(${JSON.stringify(gitLog)}, String(process.env.GIT_TERMINAL_PROMPT));
+process.exitCode = spawnSync(${JSON.stringify(gitBin)}, args, { stdio: 'inherit' }).status ?? 1;
+`, { mode: 0o700 });
+  const path = process.env.PATH;
+  const prompt = process.env.GIT_TERMINAL_PROMPT;
+  process.env.PATH = [tools, path ?? ""].join(delimiter);
+  process.env.GIT_TERMINAL_PROMPT = "1";
+  t.after(() => {
+    process.env.PATH = path;
+    if (prompt === undefined) delete process.env.GIT_TERMINAL_PROMPT;
+    else process.env.GIT_TERMINAL_PROMPT = prompt;
+  });
+
+  const workspace = f.provider.path(f.workflow, id);
+  await f.provider.ensure(f.workflow, id, workspace, true);
+  assert.equal(readFileSync(gitLog, "utf8"), "0");
+  assert.equal(git(f.repo, "rev-parse", f.targetRef), f.remoteHead);
+  assert.equal(git(workspace, "rev-parse", "HEAD"), f.remoteHead);
+  assert.equal(readFileSync(join(workspace, f.trackedFile), "utf8"), "remote update\n");
+  assert.equal(f.commands().find(({ args }) => args[0] === "switch").args[4], f.remoteHead);
+  assert.equal(git(f.repo, "branch", "--show-current"), "local-work");
+  assert.equal(git(f.repo, "rev-parse", "HEAD"), f.localHead);
+  assert.equal(git(f.repo, "branch", "--list", "custom-destination"), "");
+  assert.equal(readFileSync(join(f.repo, ".git", "FETCH_HEAD"), "utf8"), fetchHead);
+  assert.equal(git(f.repo, "status", "--porcelain"), status);
+  assert.equal(git(f.repo, "show", `:${f.trackedFile}`), "staged edit");
+  assert.equal(readFileSync(file, "utf8"), "unstaged edit\n");
+
+  git(f.repo, "remote", "set-url", "origin", join(f.root, "unavailable.git"));
+  await f.provider.ensure(f.workflow, id, workspace, false);
+  assert.equal(git(workspace, "rev-parse", "HEAD"), f.remoteHead);
+});
+
+test("invalid base branches are rejected at runtime before creating a worktree", async (t) => {
+  const f = fixture(t);
+  const workspace = f.provider.path(f.workflow, id);
+  for (const baseBranch of ["--upload-pack=x", "a..b", "/dev", "dev.lock"]) {
+    await assert.rejects(f.provider.ensure({ ...f.workflow, baseBranch }, id, workspace, true), /invalid_worktree_base_branch/);
+  }
+  assert.equal(existsSync(workspace), false);
+  assert.ok(f.commands().every(({ args }) => args[0] !== "switch"));
+});
+
+test("a symbolic remote tracking ref cannot move the local branch", async (t) => {
+  const f = remoteRepository(t);
+  const workspace = f.provider.path(f.workflow, id);
+  git(f.repo, "symbolic-ref", f.targetRef, "refs/heads/local-work");
+  await assert.rejects(f.provider.ensure(f.workflow, id, workspace, true), /worktree_base_ref_unavailable/);
+  assert.equal(git(f.repo, "rev-parse", "HEAD"), f.localHead);
+  assert.equal(existsSync(workspace), false);
+  assert.ok(f.commands().every(({ args }) => args[0] !== "switch"));
+});
+
+test("a missing remote branch or failed fetch cannot create a worktree from stale local refs", async (t) => {
+  const f = remoteRepository(t);
+  const workspace = f.provider.path(f.workflow, id);
+  git(f.repo, "update-ref", "refs/remotes/origin/missing", f.localHead);
+  await assert.rejects(f.provider.ensure({ ...f.workflow, baseBranch: "missing" }, id, workspace, true), /worktree_base_fetch_failed/);
+  git(f.repo, "remote", "set-url", "origin", join(f.root, "unavailable.git"));
+  await assert.rejects(f.provider.ensure(f.workflow, id, workspace, true), /worktree_base_fetch_failed/);
+  assert.equal(git(f.repo, "rev-parse", f.targetRef), f.localHead);
+  git(f.repo, "remote", "remove", "origin");
+  symlinkSync(f.origin, join(f.repo, "origin"));
+  await assert.rejects(f.provider.ensure(f.workflow, id, workspace, true), /worktree_base_fetch_failed/);
+  assert.equal(git(f.repo, "branch", "--list", branch), "");
+  assert.equal(existsSync(workspace), false);
+  assert.ok(f.commands().every(({ args }) => args[0] !== "switch"));
 });
 
 test("temporary planned paths and symlink aliases are rejected before creation", (t) => {

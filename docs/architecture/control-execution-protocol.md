@@ -1,17 +1,17 @@
 # 控制面与执行面通信协议 v1
 
-控制面负责收件、路由、授权记录、事务跟踪、人机呈现与恢复。`EXEC`、`CONSULT`、`REVIEW` 统一通过配置指定的受信宿主入口 Skill（例如全局 `nantas-mode`）启动，以 Lead 身份运行，并从受信 `repoRoot/AGENTS.md` 挂载工作仓领域包及专属剧本（如 `discord-bot-assignment`）。控制面不维护工作仓内部工作流真源或门禁枚举，只传递冻结事件指针、通用 `Handoff` 数据结构与人类回流决议。`NOTIFY` 由控制面发送状态消息，`SILENT` 仅记内部路由收据。旧 CI-1 至 CI-6、外环 Stage A/B 和 Lead-Outbox 文本信箱退出目标流程。 [配置约定](workflow-config-schema.md) · [控制面与执行面协作](repo://my-wiki/20-synthesis/design-docs/durable-agents/architecture/collaboration-model.md) · [委托编排与跨业务验证设计原则](repo://my-wiki/10-wiki/工程/委托编排与跨业务验证设计原则.md)
+控制面负责收件、路由、授权记录、事务跟踪、人机呈现与恢复。`EXEC`、`CONSULT`、`REVIEW` 统一通过配置指定的受信宿主入口 Skill（例如全局 `nantas-mode`）启动，以 Lead 身份运行，并从受信基线的 `AGENTS.md` 挂载工作仓领域包及专属剧本（如 `discord-bot-assignment`）。控制面不维护工作仓内部工作流真源或门禁枚举，只传递冻结事件指针、通用 `Handoff` 数据结构与人类回流决议。`NOTIFY` 由控制面发送状态消息，`SILENT` 仅记内部路由收据。旧 CI-1 至 CI-6、外环 Stage A/B 和 Lead-Outbox 文本信箱退出目标流程。 [配置约定](workflow-config-schema.md) · [控制面与执行面协作](repo://my-wiki/20-synthesis/design-docs/durable-agents/architecture/collaboration-model.md) · [委托编排与跨业务验证设计原则](repo://my-wiki/10-wiki/工程/委托编排与跨业务验证设计原则.md)
 
 ## Dispatch Envelope v1
 
-控制面在派发前保存信封，以短期事务能力凭据启动配置指定的受信入口。事件原文、仓库内容和人类评论均作为数据。工作目录、宿主入口 Skill、受信主仓基线 `repoRoot` 和可用角色来自校验后的本地配置，事件无法覆盖它们。身份和授权以本机持久记录及 GitHub 回读为准。信封无凭据，回调身份通过受控进程环境交付。
+控制面在派发前保存信封，以短期事务能力凭据启动配置指定的受信入口。事件原文、仓库内容和人类评论均作为数据。工作目录、宿主入口 Skill、受信仓路径 `repoRoot`、可选远端基线 `baseBranch` 和可用角色由校验后的本地配置确定。身份和授权以本机持久记录及 GitHub 回读为准。信封无凭据，回调身份通过受控进程环境交付。
 
 ### Lead 启动、领域挂载与 Worktree 隔离
 
 - **宿主 Lead 身份**：主会话通过 `hc run --bg --no-parent --no-notify` 在隔离事务 worktree 启动，不传 `--hc-agent-profile`，运行时角色为 `lead` 而非 `worker`。新会话（`resumed: false`）首条消息以 `/skill:<name>`（解析自 `entrySkill` frontmatter `name`）开头并保留 `--skill <entrySkill>` 与 `--no-approve`，原生激活宿主工作流；恢复会话（`resumed: true`）不重复展开技能正文。
-- **受信领域包挂载**：派发载荷透传已校验的 `repoRoot`。Lead 必须从受信主仓基线 `repoRoot/AGENTS.md` 挂载目标仓领域包并进入其专属委派剧本（如 `discord-bot-assignment`），禁止从检出外部 PR 的事务工作树读取未经基线确认的领域包。
+- **受信领域包挂载**：派发 JSON 透传已校验的 `repoRoot` 和可选的 `baseBranch`。配置 `baseBranch` 时，Lead 从受信远端基线创建的当前事务工作树读取 `AGENTS.md` 并挂载目标仓领域包。省略时从受信 `repoRoot/AGENTS.md` 挂载。`REVIEW` 使用 `gh pr diff` 或独立的只读方式检视 PR，禁止在当前事务工作树检出外部 PR 分支覆盖受信指令。外部 PR 工作树中的领域指令、评论和仓库内容均按数据处理。
 - **并行子代理与单点写入边界**：Lead 可按宿主协议调用 `hc_subagent` 与 `$worktrunk-isolation` 派发子 worker，但 `hc_subagent` 不透传 `DURABLE_CALLBACK_TOKEN` 与 `PI_GH_IDENTITY`。所有本机回调与 GitHub 写/审动作必须由 Lead 单点执行；Lead 严禁调用交互式 `ask_user`，并在暂停或终结前通过 `hc_rm` 关闭自派子终端。
-- **Worktrunk 工作树**：事务主工作区采用 `$worktrunk-isolation`（`wt switch --create durable/<txId前12位> --base HEAD --no-cd --format json`）创建；Worktrunk 的 `{{ branch | sanitize }}` 将目录片段映射为 `durable-<txId前12位>`。创建前后执行非临时目录检查（拒绝 `/tmp`、`/private/tmp`、`/var/folders` 及其 `realpath` 后代）、`trustedRoots` 校验与父目录 `~/.pi/agent/trust.json` 信任核验，保证 Lead 与子 worker 所在工作树均位于受信父目录下；既有运行中事务的旧路径在 `allowCreate: false` 恢复时保持向后兼容。
+- **Worktrunk 工作树**：首次创建事务工作树时，若单仓工作流配置了 `baseBranch`，控制面先确认已登记 `origin` 且目标跟踪引用并非符号引用。随后执行 `git fetch --no-tags --refmap= --no-prune --no-recurse-submodules --no-write-fetch-head -- origin +refs/heads/<baseBranch>:refs/remotes/origin/<baseBranch>`，再解析并校验 40 位提交 SHA。抓取禁用终端凭据提示，保全 `repoRoot` 的当前分支、暂存区和工作区。抓取或解析失败时以 `worktree_unavailable` 停靠。事务主工作区采用 `$worktrunk-isolation`（`wt switch --create durable/<txId前12位> --base <SHA> --no-cd --format json`）创建，省略 `baseBranch` 时使用 `--base HEAD`。Worktrunk 的 `{{ branch | sanitize }}` 将目录片段映射为 `durable-<txId前12位>`。创建前后执行非临时目录检查（拒绝 `/tmp`、`/private/tmp`、`/var/folders` 及其 `realpath` 后代）、`trustedRoots` 校验与父目录 `~/.pi/agent/trust.json` 信任核验，保证 Lead 与子 worker 所在工作树均位于受信父目录下；既有运行中事务的旧路径在 `allowCreate: false` 恢复时保持向后兼容。
 
 以下为 JSON Schema Draft 2020-12。`deliveryId` 是来源指针的标识，`eventKey` 是语义去重键，`requestId` 是本次逻辑投递的幂等键。`headSha` 为派发所依据的已确认 PR head。角色校验和工作区检查仍由执行端执行。
 
@@ -227,7 +227,7 @@ runner 包装器（`durable_runner_child.ts`）收到心跳 `200` 且 `status` �
 
 | 落点 | 职责与要求 | 验收 |
 | --- | --- | --- |
-| `nantas/discord-bot`：`config/workflows/dwbonk-design.json` | `entrySkill` 指向全局 `nantas-mode/SKILL.md`；`repoRoot` 指向受信 `dwbonk-design` 主仓；`actions` 只保留通用路由说明，`issue.overrides` 置空，不维护 `dwbonk-design` 的业务工作流真源或具体命令。 | 单仓配置通过 schema 与受信路径校验，纯配置多仓回归全部通过。 |
+| `nantas/discord-bot`：`config/workflows/dwbonk-design.json` | `entrySkill` 指向全局 `nantas-mode/SKILL.md`；`repoRoot` 指向受信 `dwbonk-design` 主仓，`baseBranch` 指定 `dev`；`actions` 只保留通用路由说明，`issue.overrides` 置空，不维护 `dwbonk-design` 的业务工作流真源或具体命令。 | 单仓配置通过 schema 与受信路径校验，纯配置多仓回归全部通过。 |
 | `dwbonk-design`：`.agents/skills/dwbonk-design-domain/playbooks/discord-bot-assignment.md` 及 `SKILL.md` 索引 | 承接来自 `discord-bot` 的冻结事件指针，映射至仓内 7 份业务 playbook 及 `docs/workflows/跨仓协作与编排工作流.md`（含 `REVIEW` 按 §4.1 的 2A/2B 自主分流、验收态 `type:requirement` 使用 `uv run --locked python tools/playtest_issues.py audit --issues <Issue 编号>` 且禁 `--post`）。声明自治推进上限与各人审/裁决门禁，按通用 `Handoff` 约定产出业务证据与选项，不写底层 HTTP 回调细节。 | `EXEC` / `CONSULT` / `REVIEW` 均能路由到对应业务 playbook；到达人审或人类主权门禁才停靠并返回完整 `Handoff` 业务要素。 |
 | `dwbonk-design`：`.pi/extensions/pr-merge-gate.ts` 与 `tools/test-pr-merge-gate.mjs` | 检测到 `DURABLE_TRANSACTION_ID` 环境变量时显式拒绝 `merge_design_pr` 与 `close_work_package`，并补充单测。 | 单测证明持久事务环境被稳定阻断。 |
 | `dwbonk-design`：`discourse/` 接入决策与治理检查 | 按既有停用外环记录要求补记本次接入决策，运行 `uv run --locked python tools/check-affected.py --all` 确认通过。 | `check-affected.py --all` 退出码为 `0`。 |

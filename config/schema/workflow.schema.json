@@ -12,6 +12,7 @@
     "version": {"const": 1},
     "repository": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
     "repoRoot": {"type": "string", "pattern": "^/"},
+    "baseBranch": {"$ref": "#/$defs/text"},
     "entrySkill": {"type": "string", "pattern": "^/.+/SKILL[.]md$"},
     "identityProfiles": {
       "type": "object", "additionalProperties": false, "required": ["execution", "review"],

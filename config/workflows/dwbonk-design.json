@@ -2,6 +2,7 @@
   "version": 1,
   "repository": "hardpixel-games/dwbonk-design",
   "repoRoot": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design",
+  "baseBranch": "dev",
   "entrySkill": "/Users/nantas-agent/.agents/skills/nantas-mode/SKILL.md",
   "identityProfiles": {"execution": "local-agent", "review": "grok-bot"},
   "discordChannel": "dwbonk-design",

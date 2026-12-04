@@ -137,7 +137,7 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
 
 ## 单仓工作流 Schema
 
-`actions` 只提供通用路由动作标签，具体业务工作流、门禁和验证命令全部由目标仓领域包维护，控制面不复制工作仓规范。派发时固化配置内容摘要、路由结果、通用描述及受信 `repoRoot`，由宿主入口 Lead 从 `repoRoot/AGENTS.md` 挂载领域包并自主选择对应剧本。`issue.primaryLabelPattern` 用于发现主标签。主标签缺失、冲突或未知时使用 `fallback`，分别记录原因 `missing_type`、`conflicting_type`、`unknown_type`。主标签有效而 stage 未识别时也用 `fallback`，原因记 `unknown_stage`。stage 未识别时取 `fallback[emptyStageKey]`，字段成功回源且值为空时按 `emptyStageKey` 匹配。异常回执保留原因和值。
+`actions` 只提供通用路由动作标签，具体业务工作流、门禁和验证命令全部由目标仓领域包维护，控制面不复制工作仓规范。派发时固化配置内容摘要、路由结果、通用描述及受信 `repoRoot`。配置 `baseBranch` 时，宿主 Lead 从受信远端基线创建的事务工作树读取 `AGENTS.md` 并挂载领域包。省略时从 `repoRoot/AGENTS.md` 挂载。`issue.primaryLabelPattern` 用于发现主标签。主标签缺失、冲突或未知时使用 `fallback`，分别记录原因 `missing_type`、`conflicting_type`、`unknown_type`。主标签有效而 stage 未识别时也用 `fallback`，原因记 `unknown_stage`。stage 未识别时取 `fallback[emptyStageKey]`，字段成功回源且值为空时按 `emptyStageKey` 匹配。异常回执保留原因和值。
 
 矩阵派发冻结 `matchKind: "matrix"`、命中行 `issueType` 和列 `issueStage`。回退行选出 `CONSULT` 或 `EXEC` 时冻结 `matchKind: "fallback"`、`issueType: null`、有效配置列 `issueStage` 和原因 `fallbackReason`，使用动作的默认描述。生成信封时确认配置摘要、动作及描述与实际选中的矩阵或回退单元一致。回退 `EXEC` 同样适用写入门。 [信封约定](control-execution-protocol.md#dispatch-envelope-v1)
 
@@ -148,6 +148,8 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
 矩阵只选择路由。执行端须独立回源确认 Issue 为 `open`、执行阶段合法、冻结范围完整，并查验有权人的 Discord 或 GitHub 批准证据覆盖本次工作，才可进入 `EXEC` 写路径。单凭巡检发现 `ready` 不能开工。证据缺失、关单或开闭与字段更新冲突时，阻断写入并等待或升级。
 
 加载时检查正则可编译、所有矩阵行的列集合等于 `stageKeys`、`emptyStageKey` 在集合内、矩阵行匹配标签正则、所有选择的动作都有说明，以及 `overrides` 的每个标签和列均存在，且相同坐标只出现一次。`overrides` 只补充已经确定的动作描述。执行与审查角色必须映射到不同的 GitHub App 身份。`entrySkill`、`repoRoot` 及解析后的实际 worktree 路径必须处于受信根内，符号链接及 `..` 按真实文件路径检查。配置失效、仓读不到、字段缺口和权限不足产生可审计结果。
+
+可选的 `baseBranch` 是受信 `repoRoot` 的 `origin` 上的 Git 短分支名，例如 `dev` 或 `release/2026.12`。配置载入与工作树准备时均校验分支名。创建事务工作树前，控制面对该分支执行非交互式 `git fetch --no-tags`，将其同步到对应的 `origin` 跟踪引用并解析为 40 位提交 SHA，再将该 SHA 传给 Worktrunk。同步保全 `repoRoot` 的当前分支、暂存区和工作区。抓取或 SHA 解析失败时，事务停靠于 `worktree_unavailable`。省略 `baseBranch` 时以本地 `HEAD` 创建事务工作树。恢复时继续使用既有工作树。 [工作树隔离](control-execution-protocol.md#lead-启动领域挂载与-worktree-隔离)
 
 ```json
 {
@@ -164,6 +166,7 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
     "version": {"const": 1},
     "repository": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
     "repoRoot": {"type": "string", "pattern": "^/"},
+    "baseBranch": {"$ref": "#/$defs/text"},
     "entrySkill": {"type": "string", "pattern": "^/.+/SKILL[.]md$"},
     "identityProfiles": {
       "type": "object", "additionalProperties": false, "required": ["execution", "review"],
@@ -226,6 +229,7 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
   "version": 1,
   "repository": "hardpixel-games/dwbonk-design",
   "repoRoot": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design",
+  "baseBranch": "dev",
   "entrySkill": "/Users/nantas-agent/.agents/skills/nantas-mode/SKILL.md",
   "identityProfiles": {"execution": "local-agent", "review": "grok-bot"},
   "discordChannel": "dwbonk-design",
