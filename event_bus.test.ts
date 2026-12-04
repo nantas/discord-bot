@@ -903,6 +903,99 @@ test("a routed reopen never replays its own snapshot and dual subscribers prefer
   assert.equal(readRows(f.database, "SELECT eventKey FROM event_deliveries").length, 2);
 });
 
+test("reopen routing uses the receipt for the exact webhook across restart", async (context) => {
+  for (const scenario of ["delayed duplicate", "second reopen"]) {
+    await context.test(scenario, async (child) => {
+      const f = fixture(child);
+      const open: IssueState = { ...issueState, stage: "ready", labels: ["type:tooling"], closedAt: null };
+      f.state = { ...open, state: "closed", closedAt: time };
+      f.bus.watchIssue(issue);
+      await f.bus.processOnce();
+      const subscription = sub(issue, { eventActions: [{ event: "issue_snapshot", actions: ["changed"] }] });
+      const receipt = f.bus.subscribe(subscription);
+      await f.bus.processOnce();
+      f.state = { ...open, ...(scenario === "delayed duplicate" ? { stage: "draft" } : {}), updatedAt: later };
+      f.events.push(event(1, issue, { action: "reopened", updatedAt: later }));
+      await f.consume();
+      const snapshotKey = stableKey(repo.id, "issue", issue.object.number, "issue-state", 2);
+      assert.deepEqual(f.deliveries.map(({ name, eventKey }) => [name, eventKey]), [["issue_snapshot", snapshotKey]]);
+      assert.equal(f.routes.length, 0);
+      f.bus.ackDelivery(f.deliveries[0]);
+      f.bus.unsubscribe({ ...subscription, ...receipt, requestId: "stop", reason: "done", evidenceRef: "receipt" });
+      f.reopen();
+
+      const at = "2026-01-03T00:00:00Z";
+      const next = "2026-01-04T00:00:00Z";
+      if (scenario === "delayed duplicate") {
+        f.state = { ...open, updatedAt: at };
+        f.events.push(event(2, issue, { action: "status_changed", updatedAt: at }));
+        await f.consume();
+        assert.deepEqual(readRows(f.database, "SELECT revision FROM event_issue_snapshots"), [{ revision: 3 }]);
+        assert.deepEqual(f.routes.map(({ event, decision }) => [event.action, decision.action]), [["status_changed", "EXEC"]]);
+        f.events.push(event(3, issue, { action: "reopened", updatedAt: later }));
+      } else {
+        f.state = { ...open, updatedAt: next };
+        f.events.push(event(2, issue, { action: "closed", updatedAt: at }),
+          event(3, issue, { action: "reopened", updatedAt: next }));
+      }
+      await f.consume();
+      assert.deepEqual(f.routes.map(({ event, decision }) => [event.action, decision.action]),
+        [[scenario === "delayed duplicate" ? "status_changed" : "reopened", "EXEC"]]);
+      assert.deepEqual(readRows(f.database, "SELECT status, match_outcome FROM event_inbox ORDER BY sequence"), [
+        { status: "processed", match_outcome: "subscribed" },
+        scenario === "delayed duplicate" ? { status: "processed", match_outcome: "unsubscribed" } : { status: "stale", match_outcome: "stale" },
+        { status: "processed", match_outcome: scenario === "delayed duplicate" ? "already_delivered" : "unsubscribed" },
+      ]);
+      assert.deepEqual(readRows(f.database, "SELECT eventKey FROM event_deliveries"), [{ eventKey: snapshotKey }]);
+      assert.equal(readRows(f.database, "SELECT eventKey FROM event_routes").length, 1);
+    });
+  }
+});
+
+test("separate replay filters share one reopen delivery per transaction and support legacy inbox rows", async (context) => {
+  const snapshotFilter = { event: "issue_snapshot", actions: ["changed"] };
+  const webhookFilter = { event: "issues", actions: ["reopened"] };
+  for (const [scenario, filters] of [
+    ["snapshot filter first", [snapshotFilter, webhookFilter]],
+    ["webhook filter first", [webhookFilter, snapshotFilter]],
+    ["legacy inbox row", [webhookFilter]],
+  ] as const) {
+    await context.test(scenario, async (child) => {
+      const f = fixture(child);
+      const open: IssueState = { ...issueState, stage: "ready", labels: ["type:tooling"], closedAt: null };
+      f.state = { ...open, state: "closed", closedAt: time };
+      f.bus.watchIssue(issue);
+      await f.bus.processOnce();
+      f.state = { ...open, updatedAt: later };
+      f.events.push(event(1, issue, { action: "reopened", updatedAt: later }));
+      await f.consume();
+      const snapshotField = "SELECT json_type(event, '$.snapshotEvent') AS snapshot FROM event_inbox WHERE sequence = 1";
+      assert.deepEqual(readRows(f.database, snapshotField), [{ snapshot: "object" }]);
+      if (scenario === "legacy inbox row") {
+        const writer = new DatabaseSync(f.database);
+        try { writer.exec("UPDATE event_inbox SET event = json_remove(event, '$.snapshotEvent') WHERE sequence = 1"); }
+        finally { writer.close(); }
+        assert.deepEqual(readRows(f.database, snapshotField), [{ snapshot: null }]);
+        f.reopen();
+      }
+      for (const filter of filters) {
+        f.bus.subscribe(sub(issue, { requestId: `replay-${filter.event}`, eventActions: [filter] }));
+      }
+      await f.bus.processOnce();
+      const [{ event: name, actions: [action] }] = filters;
+      const expectedKey = name === "issue_snapshot" ? stableKey(repo.id, "issue", issue.object.number, "issue-state", 2) :
+        stableKey(repo.id, "issue", issue.object.number, "issue-reopen", later);
+      assert.deepEqual(f.deliveries.map((delivery) => [delivery.name, delivery.action, delivery.eventKey]), [[name, action, expectedKey]]);
+      const rows = readRows(f.database, "SELECT transactionId, eventKey, payload FROM event_deliveries");
+      assert.deepEqual(rows.map(({ transactionId, eventKey }) => ({ transactionId, eventKey })),
+        [{ transactionId: "execution-transaction", eventKey: expectedKey }]);
+      assert.equal(Object.hasOwn(JSON.parse(rows[0].payload as string), "snapshotEvent"), false);
+      assert.equal(Object.hasOwn(f.deliveries[0], "snapshotEvent"), false);
+      assert.deepEqual(f.pending, []);
+    });
+  }
+});
+
 test("snapshot polling persists a baseline, retries stage failure and sends verified transitions via the inbox across restarts", async (context) => {
   let failed = false;
   let stage: string | null = null;

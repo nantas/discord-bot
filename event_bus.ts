@@ -231,9 +231,14 @@ export class EventBus {
               pointer.event === "pull_request" && (pointer.action === "opened" || pointer.action === "synchronize") &&
               observed.headSha !== state.headSha;
             if (oldHead || isStale(pointer, state)) continue;
+            const counterpartKey = snapshotEvent?.eventKey !== eventKey ? snapshotEvent?.eventKey : undefined;
             if (accepts(sub, event)) {
-              this.store.deliver(sub, ref, observed, event, pointer, row.position);
-            } else if (snapshotEvent && accepts(sub, snapshotEvent) && !this.store.isRouteTrigger(sub.transactionId, eventKey)) {
+              if (!counterpartKey || !this.store.hasDelivery(sub.transactionId, counterpartKey)) {
+                this.store.deliver(sub, ref, observed, event, pointer, row.position);
+              }
+            } else if (snapshotEvent && accepts(sub, snapshotEvent) &&
+              (!counterpartKey || !this.store.hasDelivery(sub.transactionId, eventKey)) &&
+              !this.store.isRouteTrigger(sub.transactionId, eventKey)) {
               const snapshotPointer: EventPointer = { ...pointer, event: "issue_snapshot", action: "changed" };
               this.store.deliver(sub, ref, observed, snapshotEvent, snapshotPointer, row.position);
             }
@@ -314,7 +319,6 @@ export class EventBus {
     if (isStale(pointer, state)) return this.store.finish(row, "stale", "stale");
     this.store.atomic(() => {
       let revision = 0;
-      let currentSnapshotEvent: EventIdentity | undefined;
       let snapshotEvent: EventIdentity | undefined;
       let snapshotPointer: EventPointer | undefined;
       if (state.kind === "issue") {
@@ -325,33 +329,31 @@ export class EventBus {
         } else if (isIssueTransition(pointer)) {
           const snapshot = this.store.snapshot(ref, state, this.now() + workflow.issue.stageSource.reconcileSeconds * 1_000);
           revision = snapshot.revision;
-          if (revision > 0) {
-            const currentSnapshotPointer: EventPointer = { ...pointer, event: "issue_snapshot", action: "changed" };
-            currentSnapshotEvent = eventIdentity(currentSnapshotPointer, state, revision);
-            if (!snapshot.baseline && snapshot.changed) {
-              snapshotPointer = currentSnapshotPointer;
-              snapshotEvent = currentSnapshotEvent;
-            }
+          if (!snapshot.baseline && snapshot.changed) {
+            snapshotPointer = { ...pointer, event: "issue_snapshot", action: "changed" };
+            snapshotEvent = eventIdentity(snapshotPointer, state, revision);
           }
         }
       }
       const event = eventIdentity(pointer, state, revision);
       const webhookSubs = this.store.matching(row, ref, event);
       const snapshotSubs = snapshotEvent ? this.store.matching(row, ref, snapshotEvent) : [];
+      const counterpartKey = snapshotEvent?.eventKey !== event.eventKey ? snapshotEvent?.eventKey : undefined;
       const wasDelivered = () => this.store.wasDelivered(event.eventKey) ||
-        (currentSnapshotEvent !== undefined && currentSnapshotEvent.eventKey !== event.eventKey &&
-          this.store.wasDelivered(currentSnapshotEvent.eventKey));
+        (counterpartKey !== undefined && this.store.wasDelivered(counterpartKey));
       let outcome: MatchOutcome = "unsubscribed";
       if (webhookSubs.length || snapshotSubs.length) {
         let queued = false;
         for (const sub of webhookSubs) {
-          if (this.store.deliver(sub, ref, state, event, pointer, row.position)) queued = true;
+          if ((!counterpartKey || !this.store.hasDelivery(sub.transactionId, counterpartKey)) &&
+            this.store.deliver(sub, ref, state, event, pointer, row.position)) queued = true;
         }
         if (snapshotEvent && snapshotPointer) {
-          // Reopen has a separate semantic key. Keep the webhook delivery for transactions that match both.
+          // Transactions matching both forms prefer the webhook, including reopens with distinct keys.
           const webhookTransactions = new Set(webhookSubs.map((sub) => sub.transactionId));
           for (const sub of snapshotSubs) {
             if (!webhookTransactions.has(sub.transactionId) &&
+              (!counterpartKey || !this.store.hasDelivery(sub.transactionId, event.eventKey)) &&
               this.store.deliver(sub, ref, state, snapshotEvent, snapshotPointer, row.position)) queued = true;
           }
         }

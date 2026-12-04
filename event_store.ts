@@ -310,8 +310,20 @@ export class EventStore {
       .run(deliveryRequestId, transactionId, event.eventKey, JSON.stringify(delivery), ordering, timestamp, timestamp).changes;
   }
 
+  hasDelivery(transactionId: string, eventKey: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM event_deliveries WHERE transactionId = ? AND eventKey = ? LIMIT 1")
+      .get(transactionId, eventKey);
+  }
+
   wasDelivered(eventKey: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM event_deliveries WHERE eventKey = ? LIMIT 1").get(eventKey);
+    return !!this.db.prepare(`SELECT 1 FROM event_deliveries WHERE eventKey = ?
+      UNION ALL
+      SELECT 1 FROM event_inbox AS inbox
+      JOIN event_deliveries AS delivery
+        ON delivery.eventKey = CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.snapshotEvent.eventKey') END
+      WHERE inbox.status = 'processed' AND inbox.event IS NOT NULL
+        AND CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.eventKey') END = ?
+      LIMIT 1`).get(eventKey, eventKey);
   }
 
   pendingDeliveries(): Delivery[] {
