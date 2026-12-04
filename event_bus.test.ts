@@ -8,7 +8,7 @@ import test, { type TestContext } from "node:test";
 import { EventBus, openNativeEventBus, type EventBusPorts, type ReviewPort } from "./event_bus.ts";
 import { createGitHubObjectReader } from "./event_github.ts";
 import { createRelayTransport, type SequencedEvent } from "./event_relay.ts";
-import { routeIssue, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
+import { routeIssue, stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
 import type { Delivery, DeliveryAck, RouteIntent, Subscribe } from "./event_store.ts";
 import { openNativeState, type NativeConfig } from "./native_config.ts";
 import { normalizePointer } from "./relay/pointer.ts";
@@ -682,6 +682,51 @@ test("execution can publish first and satisfies the later unmatched review while
   assert.equal(f.routes.length, 0);
   assert.equal(attempts, 2);
   assert.deepEqual(readRows(f.database, "SELECT status FROM event_routes"), [{ status: "complete" }]);
+});
+
+test("issue status webhooks share the creation revision and route only when the live stage changes", async (context) => {
+  for (const [first, second] of [["status_changed", "opened"], ["opened", "status_changed"]]) {
+    await context.test(`${first} before ${second}`, async (child) => {
+      const f = fixture(child);
+      f.state = { ...issueState, labels: ["type:tooling"], stage: "draft" };
+      const deliver = async (action: string, updatedAt = time) => {
+        const sequence = f.events.length + 1;
+        const payload = Buffer.from(JSON.stringify({ action, repository: { id: repo.id, full_name: repo.fullName },
+          issue: { number: issue.object.number, updated_at: updatedAt } }));
+        const pointer = normalizePointer(payload, `delivery-${sequence}`, "issues", updatedAt);
+        assert.ok(pointer);
+        f.events.push({ ...pointer, sequence });
+        await f.consume();
+      };
+      const readRevision = () => readRows(f.database, "SELECT revision FROM event_issue_snapshots");
+      const readRoutes = () => readRows(f.database, "SELECT eventKey FROM event_routes ORDER BY rowid");
+      const readInbox = () => readRows(f.database, "SELECT json_extract(event, '$.eventKey') AS eventKey FROM event_inbox ORDER BY sequence");
+      const creationKey = stableKey(repo.id, "issue", issue.object.number, "issue-state", 1);
+      for (const [index, action] of [first, second, "labeled"].entries()) {
+        await deliver(action);
+        assert.deepEqual(readRevision(), [{ revision: 1 }]);
+        assert.deepEqual(readRoutes(), [{ eventKey: creationKey }]);
+        assert.deepEqual(readInbox(), Array.from({ length: index + 1 }, () => ({ eventKey: creationKey })));
+      }
+      assert.deepEqual(f.routes.map(({ event }) => event.action), [first]);
+
+      f.state = { ...issueState, labels: ["type:tooling"], stage: "ready", updatedAt: later };
+      await deliver("status_changed", later);
+      const stageKey = stableKey(repo.id, "issue", issue.object.number, "issue-state", 2);
+      const expectedRoutes = [{ eventKey: creationKey }, { eventKey: stageKey }];
+      assert.deepEqual(readRevision(), [{ revision: 2 }]);
+      assert.deepEqual(readRoutes(), expectedRoutes);
+      assert.deepEqual(f.routes.map(({ event, envelope }) => [event.action, envelope?.action]), [[first, "CONSULT"], ["status_changed", "EXEC"]]);
+
+      const repeatedAt = "2026-01-03T00:00:00Z";
+      f.state = { ...issueState, labels: ["type:tooling"], stage: "ready", updatedAt: repeatedAt };
+      await deliver("status_changed", repeatedAt);
+      assert.deepEqual(readRevision(), [{ revision: 2 }]);
+      assert.deepEqual(readRoutes(), expectedRoutes);
+      assert.deepEqual(readInbox().map(({ eventKey }) => eventKey), [creationKey, creationKey, creationKey, stageKey, stageKey]);
+      assert.equal(f.routes.length, 2);
+    });
+  }
 });
 
 test("snapshot polling persists a baseline, retries stage failure and sends verified transitions via the inbox across restarts", async (context) => {

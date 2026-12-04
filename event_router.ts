@@ -84,7 +84,7 @@ export function issueFingerprint(state: IssueState): string {
 
 export function isIssueTransition(pointer: EventPointer): boolean {
   return pointer.event === "issue_snapshot" || (pointer.event === "issues" &&
-    ["opened", "closed", "reopened", "labeled", "unlabeled", "typed", "untyped"].includes(pointer.action ?? ""));
+    ["opened", "closed", "reopened", "labeled", "unlabeled", "typed", "untyped", "status_changed"].includes(pointer.action ?? ""));
 }
 
 export function eventIdentity(pointer: EventPointer, state: ObjectState, issueRevision: number): EventIdentity {
