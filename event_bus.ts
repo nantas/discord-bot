@@ -5,7 +5,7 @@ import { resolveSecret, type NativeConfig, type openNativeState } from "./native
 import { GitHubObjectUnavailable } from "./event_github.ts";
 import { createRelayTransport, RelayCursorError, type RelayTransport } from "./event_relay.ts";
 import { eventIdentity, freezeEnvelope, isIssueTransition, isStale, issueFingerprint, routeIssue, stableKey,
-  type Decision, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
+  type Decision, type EventIdentity, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
 import { accepts, EventStore, type Delivery, type DeliveryAck, type InboxRow, type MatchOutcome, type ReviewClaim, type ReviewReceipt,
   type RouteIntent, type Subscribe, type Unsubscribe } from "./event_store.ts";
 import { isSequence, type EventPointer } from "./relay/pointer.ts";
@@ -30,6 +30,7 @@ export type ReviewPort = {
 };
 
 type ReviewResult = { status: "published"; receipt: ReviewReceipt } | { status: "pending" | "stale" };
+type StoredInboxEvent = EventIdentity & { snapshotEvent?: EventIdentity };
 const dispatchActions = ["EXEC", "CONSULT", "REVIEW", "NOTIFY"] as const;
 
 export class EventBus {
@@ -222,12 +223,20 @@ export class EventBus {
           if (!this.store.finishReplay(sub)) return;
           for (const row of this.store.replayEvents(sub)) {
             const pointer = JSON.parse(row.pointer) as EventPointer;
-            const event = JSON.parse(row.event!) as ReturnType<typeof eventIdentity>;
+            const stored = JSON.parse(row.event!) as StoredInboxEvent;
+            const { deliveryId, eventKey, name, action, snapshotEvent } = stored;
+            const event: EventIdentity = { deliveryId, eventKey, name, action };
             const observed = JSON.parse(row.state!) as ObjectState;
             const oldHead = state.kind === "pull_request" && observed.kind === "pull_request" &&
               pointer.event === "pull_request" && (pointer.action === "opened" || pointer.action === "synchronize") &&
               observed.headSha !== state.headSha;
-            if (!oldHead && accepts(sub, event) && !isStale(pointer, state)) this.store.deliver(sub, ref, observed, event, pointer, row.position);
+            if (oldHead || isStale(pointer, state)) continue;
+            if (accepts(sub, event)) {
+              this.store.deliver(sub, ref, observed, event, pointer, row.position);
+            } else if (snapshotEvent && accepts(sub, snapshotEvent) && !this.store.isRouteTrigger(sub.transactionId, eventKey)) {
+              const snapshotPointer: EventPointer = { ...pointer, event: "issue_snapshot", action: "changed" };
+              this.store.deliver(sub, ref, observed, snapshotEvent, snapshotPointer, row.position);
+            }
           }
           const pointer = this.replayPointer(ref, state, sub.subscriptionId);
           const event = eventIdentity(pointer, state, 0);
@@ -305,6 +314,8 @@ export class EventBus {
     if (isStale(pointer, state)) return this.store.finish(row, "stale", "stale");
     this.store.atomic(() => {
       let revision = 0;
+      let currentSnapshotEvent: EventIdentity | undefined;
+      let snapshotEvent: EventIdentity | undefined;
       let snapshotPointer: EventPointer | undefined;
       if (state.kind === "issue") {
         if (row.sequence === null) {
@@ -314,17 +325,22 @@ export class EventBus {
         } else if (isIssueTransition(pointer)) {
           const snapshot = this.store.snapshot(ref, state, this.now() + workflow.issue.stageSource.reconcileSeconds * 1_000);
           revision = snapshot.revision;
-          if (!snapshot.baseline && snapshot.changed) {
-            snapshotPointer = { ...pointer, event: "issue_snapshot", action: "changed" };
+          if (revision > 0) {
+            const currentSnapshotPointer: EventPointer = { ...pointer, event: "issue_snapshot", action: "changed" };
+            currentSnapshotEvent = eventIdentity(currentSnapshotPointer, state, revision);
+            if (!snapshot.baseline && snapshot.changed) {
+              snapshotPointer = currentSnapshotPointer;
+              snapshotEvent = currentSnapshotEvent;
+            }
           }
         }
       }
       const event = eventIdentity(pointer, state, revision);
       const webhookSubs = this.store.matching(row, ref, event);
-      const snapshotEvent = snapshotPointer && eventIdentity(snapshotPointer, state, revision);
       const snapshotSubs = snapshotEvent ? this.store.matching(row, ref, snapshotEvent) : [];
       const wasDelivered = () => this.store.wasDelivered(event.eventKey) ||
-        (snapshotEvent !== undefined && snapshotEvent.eventKey !== event.eventKey && this.store.wasDelivered(snapshotEvent.eventKey));
+        (currentSnapshotEvent !== undefined && currentSnapshotEvent.eventKey !== event.eventKey &&
+          this.store.wasDelivered(currentSnapshotEvent.eventKey));
       let outcome: MatchOutcome = "unsubscribed";
       if (webhookSubs.length || snapshotSubs.length) {
         let queued = false;
@@ -350,7 +366,8 @@ export class EventBus {
         this.store.route({ requestId: envelope?.requestId ?? stableKey("dispatch", event.eventKey), ref, state, event, decision, pointer, envelope });
       }
       this.ports.onObjectEvent?.(pointer, ref);
-      this.store.finish(row, "processed", outcome, event, state);
+      const storedEvent: StoredInboxEvent = snapshotEvent ? { ...event, snapshotEvent } : event;
+      this.store.finish(row, "processed", outcome, storedEvent, state);
     });
   }
 

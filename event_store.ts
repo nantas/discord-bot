@@ -292,10 +292,14 @@ export class EventStore {
       .run(sub.subscriptionId).changes;
   }
 
+  isRouteTrigger(transactionId: string, eventKey: string): boolean {
+    return transactionId === stableKey("transaction", eventKey) &&
+      !!this.db.prepare("SELECT 1 FROM event_routes WHERE eventKey = ?").get(eventKey);
+  }
+
   deliver(sub: Subscription, ref: ObjectRef, state: ObjectState, event: EventIdentity, pointer: EventPointer, ordering: number): boolean {
     const { subscriptionId, transactionId, role, sessionId, generation } = sub;
-    if (transactionId === stableKey("transaction", event.eventKey) &&
-      this.db.prepare("SELECT 1 FROM event_routes WHERE eventKey = ?").get(event.eventKey)) return false;
+    if (this.isRouteTrigger(transactionId, event.eventKey)) return false;
     const deliveryRequestId = stableKey("delivery", transactionId, event.eventKey);
     const delivery: Delivery = { ...event, subscriptionId, transactionId, role, sessionId, generation, deliveryRequestId, ref, state, pointer };
     const timestamp = this.timestamp();
