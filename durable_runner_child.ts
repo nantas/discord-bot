@@ -14,7 +14,8 @@ try {
   }
   input = JSON.parse(readFileSync(fd, "utf8")) as {
     token: string; callbackUrl: string; heartbeatSeconds: number; transactionId: string; sessionId: string;
-    generation: number; role: string; directory: string; piSession: string; workspace: string; resume: boolean; skill: string; repoRoot: string; input: object;
+    generation: number; role: string; directory: string; piSession: string; workspace: string; resume: boolean; skill: string;
+    repoRoot: string; baseBranch?: string; input: object;
     ghProfile: string; secretNames: string[]; piBin?: string; path?: string;
   };
   unlinkSync(file);
@@ -45,7 +46,7 @@ function readSkillName() {
   if (names.length === 1) return /^name:[ \t]*([a-z0-9][a-z0-9-]{0,63})[ \t]*$/.exec(names[0])?.[1];
 }
 const skillName = resume ? undefined : readSkillName();
-const dispatch = { ...input.input, entrySkill: skill, repoRoot: input.repoRoot, resumed: resume };
+const dispatch = { ...input.input, entrySkill: skill, repoRoot: input.repoRoot, baseBranch: input.baseBranch, resumed: resume };
 args.push("--", `${skillName ? `/skill:${skillName} ` : ""}${prompt}\n\n${JSON.stringify(dispatch, null, 2)}`);
 const worker = spawn(input.piBin ?? "pi", args, { stdio: "inherit", env });
 const stop = new AbortController();

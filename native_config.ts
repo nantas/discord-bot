@@ -64,6 +64,7 @@ type Workflow = {
   version: 1;
   repository: string;
   repoRoot: string;
+  baseBranch?: string;
   entrySkill: string;
   identityProfiles: { execution: string; review: string };
   discordChannel: string;
@@ -264,7 +265,16 @@ function validateControlPlane(global: ControlPlane) {
   if (global.transaction.heartbeatSeconds >= global.transaction.leaseSeconds) invalid("全局 transaction", "心跳间隔必须小于租期");
 }
 
+export function isGitBranchName(value: unknown): value is string {
+  if (typeof value !== "string" || !value || value === "HEAD" || /^[-/]|[/.]$/.test(value) ||
+    /\.\.|\/\/|@\{|[\s\p{Cc}~^:?*\[\\]/u.test(value)) return false;
+  return value.split("/").every((part) => !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
 function validateWorkflow(workflow: Workflow, instance: PrivateInstance, location: string) {
+  if (workflow.baseBranch !== undefined && !isGitBranchName(workflow.baseBranch)) {
+    invalid(`${location}.baseBranch`, "必须是合法的 Git 短分支名");
+  }
   const { execution, review } = workflow.identityProfiles;
   if (!Object.hasOwn(instance.githubApps, execution) || !Object.hasOwn(instance.githubApps, review)
     || instance.githubApps[execution].ghProfile !== "local-agent" || instance.githubApps[review].ghProfile !== "grok-bot") {

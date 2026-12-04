@@ -108,11 +108,16 @@ test("the checked-in deployment workflow matches the documented example and load
   assert.deepEqual(checkedIn, JSON.parse(example[1]));
   assert.equal(checkedIn.repository, primaryRepo.fullName);
   assert.equal(checkedIn.repoRoot, repoRoot);
+  assert.equal(checkedIn.baseBranch, "dev");
   assert.equal(checkedIn.entrySkill, hostSkill);
   assert.deepEqual(checkedIn.issue.overrides, []);
 
   const f = fixture(context);
   assert.deepEqual(f.primaryWorkflow, { ...checkedIn, repoRoot: f.primaryRoot, entrySkill: f.primarySkill, configRevision: f.primaryRevision });
+  assert.equal(Object.hasOwn(f.sandboxWorkflow, "baseBranch"), false);
+
+  writeFileSync(f.sandboxPath, JSON.stringify({ ...f.sandbox, baseBranch: "release.lock/dev" }));
+  assert.throws(() => readNativeConfig(f.path), /仓库配置\[1\]\.baseBranch/);
 });
 
 test("all 48 checked-in Issue matrix cells return the documented action, route coordinates and description", (context) => {

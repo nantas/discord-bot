@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import type { Workflow } from "./event_router.ts";
-import { trustedPath } from "./native_config.ts";
+import { isGitBranchName, trustedPath } from "./native_config.ts";
 
 export interface WorktreeProvider {
   path(workflow: Workflow, transactionId: string): string;
@@ -21,7 +21,7 @@ const exec = promisify(execFile);
 const temporaryRoots = ["/tmp", "/private/tmp", "/var/folders"];
 
 function gitEnv() {
-  const env = { ...process.env };
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
   for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]) delete env[key];
   return env;
 }
@@ -116,6 +116,8 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
     },
     async ensure(workflow, id, workspace, allowCreate, signal) {
       signal?.throwIfAborted();
+      const { baseBranch } = workflow;
+      if (baseBranch !== undefined && !isGitBranchName(baseBranch)) throw new Error("invalid_worktree_base_branch");
       const branch = transactionBranch(id);
       const repo = trustedPath(workflow.repoRoot, roots, "repoRoot");
       const parent = dirname(workspace);
@@ -133,9 +135,38 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
         if (!allowCreate || await registration()) throw new Error("worktree_missing");
         // Pin Worktrunk to the checked path even if local configuration changes during creation.
         if (workspace.includes("{")) throw new Error("invalid_worktree_path");
+        let base = "HEAD";
+        if (baseBranch !== undefined) {
+          const remoteRef = `refs/remotes/origin/${baseBranch}`;
+          // Fetch dereferences a symbolic destination, which could move a local branch.
+          const symbolic = await git(repo, ["symbolic-ref", "--quiet", "--no-recurse", remoteRef], signal).then(
+            () => true, (error: unknown) => {
+              signal?.throwIfAborted();
+              if ((error as { code?: number | string }).code !== 1) throw new Error("worktree_base_ref_unavailable");
+              return false;
+            });
+          if (symbolic) throw new Error("worktree_base_ref_unavailable");
+          try {
+            // Require a configured remote because Git also accepts a relative path here.
+            await git(repo, ["remote", "get-url", "origin"], signal);
+            // Fetch only the explicit destination, independent of the remote fetch configuration.
+            await git(repo, ["fetch", "--no-tags", "--refmap=", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head",
+              "--", "origin", `+refs/heads/${baseBranch}:${remoteRef}`], signal);
+          } catch {
+            signal?.throwIfAborted();
+            throw new Error("worktree_base_fetch_failed");
+          }
+          try {
+            base = (await git(repo, ["rev-parse", "--verify", "--end-of-options", `${remoteRef}^{commit}`], signal)).trimEnd();
+          } catch {
+            signal?.throwIfAborted();
+            throw new Error("worktree_base_commit_unavailable");
+          }
+          if (!/^[a-f0-9]{40}$/.test(base)) throw new Error("worktree_base_commit_unavailable");
+        }
         mkdirSync(parent, { mode: 0o700, recursive: true });
         if (trustedPath(parent, roots, "worktree") !== parent) throw new Error("worktree_binding_changed");
-        const { stdout } = await exec(wt, ["switch", "--create", branch, "--base", "HEAD", "--no-cd", "--format", "json",
+        const { stdout } = await exec(wt, ["switch", "--create", branch, "--base", base, "--no-cd", "--format", "json",
           "--no-hooks", "--config-set", `worktree-path=${JSON.stringify(workspace)}`], { cwd: repo, env: gitEnv(), timeout: 30_000, signal });
         const result = JSON.parse(stdout);
         if (typeof result.path !== "string" || !isAbsolute(result.path) || checkedPath(result.path, roots) !== workspace ||
