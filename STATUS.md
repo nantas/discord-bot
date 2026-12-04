@@ -32,7 +32,7 @@ PR #22 已合入 `main`（`044f6fb`），完成未完成事务退出码 0 或 66
 | `main` HEAD | `13daaee`（PR #31 合入后）。 |
 | 本机 LaunchAgent | `13daaee`，原 SQLite 数据库已幂等完成 `approvals.handoff` 列与 `phase_handoffs` 表迁移。 |
 | Node.js / npm | `v24.22.1` / `11.19.1` |
-| Herdr / Pi | `hc 0.1.22` / `pi 1.8.0` |
+| Herdr / Pi | `hc 0.1.23` / `pi 1.8.0` |
 | 核心依赖 | `@earendil-works/pi-durable` 1.6.1、`discord.js` 14.28.1 |
 
 ## 接手指南
