@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
@@ -15,7 +15,7 @@ import { createMentionHandler, parseApprovalMention } from "./discord_mention.ts
 import { openDurableCallbacks } from "./durable_callbacks.ts";
 import { approvalButtonDiagnostic, approvalButtons, approvalReceipt, createDurablePresentation, handleApprovalButtonInteraction, parseApprovalButton, type DiscordPresentationPort } from "./durable_discord.ts";
 import { formatHandoffFallback, parseHandoff, type Handoff } from "./durable_handoff.ts";
-import { openHcRunner, type DurableRunner, type RunnerLaunch, type RunnerProbe, type RunnerStart } from "./durable_runner.ts";
+import { isTrustedPathDirectory, openHcRunner, type DurableRunner, type RunnerLaunch, type RunnerProbe, type RunnerStart } from "./durable_runner.ts";
 import { DurableRuntime, type DurablePresentation } from "./durable_runtime.ts";
 import { DurableError, DurableStore } from "./durable_store.ts";
 import { gitWorktrees } from "./durable_worktree.ts";
@@ -3262,13 +3262,51 @@ test("phase progress committed during backoff resets consecutive exits across ex
   assert.equal(f.store.transaction(id)?.nextProbe, f.now + 5_000);
 });
 
+test("runner PATH requires a trusted directory owner and limits group write access to privileged groups", () => {
+  const uid = 501;
+  const directory = { isDirectory: () => true, uid, gid: 20, mode: 0o755 };
+
+  assert.equal(isTrustedPathDirectory(directory, uid, "darwin"), true);
+  assert.equal(isTrustedPathDirectory({ ...directory, mode: 0o700 }, uid, "darwin"), true);
+  for (const mode of [0o777, 0o1777, 0o757]) {
+    for (const gid of [0, 20, 80]) {
+      assert.equal(isTrustedPathDirectory({ ...directory, uid: 0, gid, mode }, uid, "darwin"), false,
+        `world-writable directory with mode ${mode.toString(8)} and gid ${gid}`);
+    }
+  }
+
+  const groupWritable = { ...directory, mode: 0o775 };
+  assert.equal(isTrustedPathDirectory({ ...groupWritable, gid: 0 }, uid, "darwin"), true);
+  assert.equal(isTrustedPathDirectory({ ...groupWritable, gid: 0 }, uid, "linux"), true);
+  assert.equal(isTrustedPathDirectory({ ...groupWritable, gid: 80 }, uid, "darwin"), true);
+  assert.equal(isTrustedPathDirectory({ ...groupWritable, gid: 80 }, uid, "linux"), false);
+  assert.equal(isTrustedPathDirectory(groupWritable, uid, "darwin"), false);
+  assert.equal(isTrustedPathDirectory({ ...groupWritable, gid: 1000 }, uid, "linux"), false);
+  assert.equal(isTrustedPathDirectory({ ...directory, uid: 502 }, uid, "darwin"), false);
+  assert.equal(isTrustedPathDirectory({ ...groupWritable, uid: 502, gid: 80 }, uid, "darwin"), false);
+  assert.equal(isTrustedPathDirectory({ ...directory, isDirectory: () => false }, uid, "darwin"), false);
+  assert.equal(isTrustedPathDirectory({ ...directory, uid: 0 }, undefined, "darwin"), true);
+  assert.equal(isTrustedPathDirectory(directory, undefined, "darwin"), false);
+});
+
 test("the default runner resolves Pi and hands off a trusted PATH with configured secrets stripped", async (context) => {
   const f = fixture(context);
   const tools = join(f.folder, "bin");
   const writableTools = join(f.folder, "writable-bin");
+  const groupWritableTools = join(f.folder, "group-writable-bin");
   mkdirSync(tools, { mode: 0o700 });
   mkdirSync(writableTools);
   chmodSync(writableTools, 0o777);
+  mkdirSync(groupWritableTools);
+  chmodSync(groupWritableTools, 0o775);
+  const fixtureGid = statSync(groupWritableTools).gid;
+  const fixtureHasPrivilegedGroup = fixtureGid === 0 || (process.platform === "darwin" && fixtureGid === 80);
+  const homebrewBin = "/opt/homebrew/bin";
+  const homebrew = process.platform === "darwin" && existsSync(homebrewBin) &&
+    statSync(homebrewBin, { throwIfNoEntry: false });
+  const homebrewIsTrusted = homebrew && homebrew.isDirectory() &&
+    (homebrew.uid === 0 || homebrew.uid === process.getuid?.()) && (homebrew.mode & 0o002) === 0 &&
+    ((homebrew.mode & 0o020) === 0 || homebrew.gid === 0 || homebrew.gid === 80);
   writeFileSync(join(writableTools, "pi"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
   writeFileSync(join(tools, "hc"), `#!/bin/sh
 case "$1" in
@@ -3284,7 +3322,7 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.P
   magpieAliasPresent: Object.hasOwn(process.env, "FAKE_MAGPIE") }));
 `, { mode: 0o700 });
   const path = process.env.PATH;
-  process.env.PATH = [writableTools, tools, ".", path ?? ""].join(delimiter);
+  process.env.PATH = [writableTools, groupWritableTools, tools, ".", path ?? ""].join(delimiter);
   context.after(() => { process.env.PATH = path; });
   const { id } = await f.launch(pr);
   const expected = f.launches[0];
@@ -3306,6 +3344,8 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.P
     assert.equal(entries[0], dirname(process.execPath));
     assert.ok(entries.includes(tools));
     assert.ok(!entries.includes(writableTools));
+    assert.equal(entries.includes(groupWritableTools), fixtureHasPrivilegedGroup);
+    if (homebrewIsTrusted) assert.ok(entries.includes(homebrewBin));
     assert.ok(entries.every(isAbsolute));
     const result = JSON.parse(execFileSync(node, argv, { encoding: "utf8", env: {
       PATH: "/usr/bin:/bin", FAKE_RELAY: "fake", FAKE_DISCORD: "fake", FAKE_MAGPIE: "fake",

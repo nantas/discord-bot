@@ -20,7 +20,7 @@ PR #22 已合入 `main`（`044f6fb`），完成未完成事务退出码 0 或 66
 
 [PR #29](https://github.com/nantas/discord-bot/pull/29) 已合入 `main`（`c2fde7d`），完成 [#26](https://github.com/nantas/discord-bot/issues/26) 小时 Bucket 控制面生命周期条目写入与只读控制台对齐。
 
-[#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6) 已在 `feat/issue-6-handoff-protocol` 分支完成通用 `Handoff` 人机交接协议（零业务枚举、SQLite 幂等迁移、动态按钮与 `@bot reply`/`approve [note]`、Durable Agent 呈现与确定性兜底）、全局 `nantas-mode` Lead 启动与受信 `repoRoot` 挂载、Worktrunk（`$worktrunk-isolation`）事务工作树隔离，以及 `config/workflows/dwbonk-design.json` 去业务真源化；架构与协议文档已同步落盘。`dwbonk-design` 仓侧适配已建伴随工单 [hardpixel-games/dwbonk-design#198](https://github.com/hardpixel-games/dwbonk-design/issues/198)。
+[#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6) 的通用 `Handoff` 人机交接协议、`nantas-mode` Lead 派发、受信 `repoRoot` 挂载和 Worktrunk 事务隔离已随本仓 PR #31 合入 `main`。`dwbonk-design` 仓侧适配已随伴随 PR #200 合入。最小受控实机端到端闭环已通过。本分支 `fix/macos-homebrew-runner-path` 修复了实机验证发现的 `runnerPath()` 剔除 macOS Homebrew 目录 `/opt/homebrew/bin`（权限 `0775`，属组 `admin`）的问题。 [本仓 PR #31](https://github.com/nantas/discord-bot/pull/31) · [伴随 PR #200](https://github.com/hardpixel-games/dwbonk-design/pull/200)
 
 仓内 Bot 工作流已迁入领域包，`AGENTS.md` 已挂载新入口，并将合入门禁调整至 PR 创建后。 [Discord Bot 领域包](.agents/skills/discord-bot-domain/SKILL.md) · [协作约定](AGENTS.md)
 
@@ -29,15 +29,15 @@ PR #22 已合入 `main`（`044f6fb`），完成未完成事务退出码 0 或 66
 | 项目 | 结果 |
 | --- | --- |
 | 仓库 | `nantas/discord-bot` |
-| `main` HEAD | `c2fde7d`（PR #29 合入后）。 |
-| 本机 LaunchAgent | `14f999f`（已启用 #23 终端自动回收，后续升级待授权）。 |
+| `main` HEAD | `13daaee`（PR #31 合入后）。 |
+| 本机 LaunchAgent | `13daaee`，原 SQLite 数据库已幂等完成 `approvals.handoff` 列与 `phase_handoffs` 表迁移。 |
 | Node.js / npm | `v24.22.1` / `11.19.1` |
-| Herdr / Pi | `hc 0.1.22` / `pi 1.7.0` |
+| Herdr / Pi | `hc 0.1.22` / `pi 1.8.0` |
 | 核心依赖 | `@earendil-works/pi-durable` 1.6.1、`discord.js` 14.28.1 |
 
 ## 接手指南
 
-1. [#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6)：本仓通用 `Handoff` 协议、Lead 派发、Worktrunk 隔离与设计文档已在 `feat/issue-6-handoff-protocol` 实现并待 PR 审阅；跨仓剧本与门禁加固由 [hardpixel-games/dwbonk-design#198](https://github.com/hardpixel-games/dwbonk-design/issues/198) 跟踪，完成后再授权推进本机 LaunchAgent 升级与真实环境端到端验收。仓内入口见 [discord-bot-domain](.agents/skills/discord-bot-domain/SKILL.md)。
+1. #6 已通过最小受控实机端到端闭环。待 `fix/macos-homebrew-runner-path` 的修复 PR 合入，并获授权将本机 LaunchAgent 升级至含修复的版本后，按前置项推进 `dwbonk-design` 正式接入实机验收。 [#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6) · [伴随工单 #198](https://github.com/hardpixel-games/dwbonk-design/issues/198) · [仓内入口](.agents/skills/discord-bot-domain/SKILL.md)
 2. [#11 测试仓验证](https://github.com/nantas/discord-bot/issues/11) 已关闭；实机观察到的两项非阻塞备注——跨海 Webhook 超时兜底，以及 `Discord 审批回复失败` 的处理和无敏诊断——已随 PR #28 合入 `main`。 [实机验收证据](https://github.com/nantas/discord-bot/issues/11#issuecomment-7318507703)
 3. #15 已由 PR #20 关闭。后续控制台变更合入前，使用 `verify-web-console` 在真实 Chrome 中验证桌面和移动端流程并保留证据。 [#15](https://github.com/nantas/discord-bot/issues/15) · [浏览器验证入口](.agents/skills/verify-web-console/SKILL.md)
 4. [#26](https://github.com/nantas/discord-bot/issues/26) 已随 PR #29 合入 `main`；独立 `@bot` 问答的历史 Bucket 只读检索由 [#30](https://github.com/nantas/discord-bot/issues/30) 跟踪。 [Bucket 入账契约](docs/architecture/system-architecture.md#bucket-conversation-与-active-ledger)
