@@ -305,6 +305,7 @@ export class EventBus {
     if (isStale(pointer, state)) return this.store.finish(row, "stale", "stale");
     this.store.atomic(() => {
       let revision = 0;
+      let snapshotPointer: EventPointer | undefined;
       if (state.kind === "issue") {
         if (row.sequence === null) {
           const observed = JSON.parse(row.state!) as typeof state;
@@ -313,18 +314,33 @@ export class EventBus {
         } else if (isIssueTransition(pointer)) {
           const snapshot = this.store.snapshot(ref, state, this.now() + workflow.issue.stageSource.reconcileSeconds * 1_000);
           revision = snapshot.revision;
+          if (!snapshot.baseline && snapshot.changed) {
+            snapshotPointer = { ...pointer, event: "issue_snapshot", action: "changed" };
+          }
         }
       }
       const event = eventIdentity(pointer, state, revision);
-      const subscriptions = this.store.matching(row, ref, event);
+      const webhookSubs = this.store.matching(row, ref, event);
+      const snapshotEvent = snapshotPointer && eventIdentity(snapshotPointer, state, revision);
+      const snapshotSubs = snapshotEvent ? this.store.matching(row, ref, snapshotEvent) : [];
+      const wasDelivered = () => this.store.wasDelivered(event.eventKey) ||
+        (snapshotEvent !== undefined && snapshotEvent.eventKey !== event.eventKey && this.store.wasDelivered(snapshotEvent.eventKey));
       let outcome: MatchOutcome = "unsubscribed";
-      if (subscriptions.length) {
+      if (webhookSubs.length || snapshotSubs.length) {
         let queued = false;
-        for (const sub of subscriptions) {
+        for (const sub of webhookSubs) {
           if (this.store.deliver(sub, ref, state, event, pointer, row.position)) queued = true;
         }
-        outcome = !queued && this.store.wasDelivered(event.eventKey) ? "already_delivered" : "subscribed";
-      } else if (this.store.wasDelivered(event.eventKey)) {
+        if (snapshotEvent && snapshotPointer) {
+          // Reopen has a separate semantic key. Keep the webhook delivery for transactions that match both.
+          const webhookTransactions = new Set(webhookSubs.map((sub) => sub.transactionId));
+          for (const sub of snapshotSubs) {
+            if (!webhookTransactions.has(sub.transactionId) &&
+              this.store.deliver(sub, ref, state, snapshotEvent, snapshotPointer, row.position)) queued = true;
+          }
+        }
+        outcome = !queued && wasDelivered() ? "already_delivered" : "subscribed";
+      } else if (wasDelivered()) {
         outcome = "already_delivered";
       } else {
         const decision: Decision = state.kind === "issue" ? routeIssue(workflow, state) : {

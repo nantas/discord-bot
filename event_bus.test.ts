@@ -729,6 +729,66 @@ test("issue status webhooks share the creation revision and route only when the 
   }
 });
 
+test("a status webhook gives snapshot subscribers first chance to receive a verified stage change", async (context) => {
+  const snapshotFilter = { event: "issue_snapshot", actions: ["changed"] };
+  const webhookFilter = { event: "issues", actions: ["status_changed"] };
+  const cases = [
+    { name: "snapshot only", filters: [snapshotFilter], expectedDelivery: snapshotFilter },
+    { name: "both filters", filters: [snapshotFilter, webhookFilter], expectedDelivery: webhookFilter },
+    { name: "no subscription", filters: [], expectedDelivery: null },
+  ];
+  for (const { name, filters, expectedDelivery } of cases) {
+    await context.test(name, async (child) => {
+      const f = fixture(child);
+      f.state = { ...issueState, stage: "draft", labels: ["type:tooling"] };
+      f.bus.watchIssue(issue);
+      await f.bus.processOnce();
+      if (filters.length) f.bus.subscribe(sub(issue, { eventActions: filters }));
+      await f.bus.processOnce();
+      assert.equal(f.deliveries.length, 0);
+      assert.equal(f.routes.length, 0);
+
+      f.state = { ...issueState, stage: "ready", labels: ["type:tooling"], updatedAt: later };
+      f.events.push(event(1, issue, { action: "status_changed", updatedAt: later }));
+      await f.consume();
+      const assertStageChange = () => {
+        assert.deepEqual(f.deliveries.map(({ name, action, pointer }) => [name, action, pointer.event, pointer.action]),
+          expectedDelivery ? [[expectedDelivery.event, expectedDelivery.actions[0], expectedDelivery.event, expectedDelivery.actions[0]]] : []);
+        assert.deepEqual(f.routes.map(({ envelope }) => envelope?.action), expectedDelivery ? [] : ["EXEC"]);
+      };
+      assertStageChange();
+      for (const delivery of f.deliveries) f.bus.ackDelivery(delivery);
+      f.advance();
+      await f.bus.processOnce();
+      await f.bus.processOnce();
+      assertStageChange();
+      assert.equal(readRows(f.database, "SELECT eventKey FROM event_deliveries").length, expectedDelivery ? 1 : 0);
+      assert.equal(readRows(f.database, "SELECT eventKey FROM event_routes").length, expectedDelivery ? 0 : 1);
+    });
+  }
+});
+
+test("a reopen reaches snapshot-only subscribers and keeps the webhook identity for a dual subscriber", async (context) => {
+  const f = fixture(context);
+  f.state = { ...issueState, state: "closed", closedAt: time, stage: "ready", labels: ["type:tooling"] };
+  f.bus.watchIssue(issue);
+  await f.bus.processOnce();
+  const snapshotFilter = { event: "issue_snapshot", actions: ["changed"] };
+  f.bus.subscribe(sub(issue, { eventActions: [snapshotFilter, { event: "issues", actions: ["reopened"] }] }));
+  f.bus.subscribe(sub(issue, { transactionId: "snapshot-transaction", eventActions: [snapshotFilter] }));
+  await f.bus.processOnce();
+
+  f.state = { ...issueState, closedAt: null, stage: "ready", labels: ["type:tooling"], updatedAt: later };
+  f.events.push(event(1, issue, { action: "reopened", updatedAt: later }));
+  await f.consume();
+  assert.deepEqual(f.deliveries.map(({ transactionId, name, action, eventKey }) => [transactionId, name, action, eventKey]), [
+    ["execution-transaction", "issues", "reopened", stableKey(repo.id, "issue", issue.object.number, "issue-reopen", later)],
+    ["snapshot-transaction", "issue_snapshot", "changed", stableKey(repo.id, "issue", issue.object.number, "issue-state", 2)],
+  ]);
+  assert.equal(readRows(f.database, "SELECT eventKey FROM event_deliveries").length, 2);
+  assert.equal(f.routes.length, 0);
+});
+
 test("snapshot polling persists a baseline, retries stage failure and sends verified transitions via the inbox across restarts", async (context) => {
   let failed = false;
   let stage: string | null = null;

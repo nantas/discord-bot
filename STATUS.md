@@ -24,7 +24,7 @@ PR #22 已合入 `main`（`044f6fb`），完成未完成事务退出码 0 或 66
 
 PR #33 已合入 `main`（`3fbc642`），启动 Lead 前自动同步已配置的远端基线。`dwbonk-design` 从 `origin/dev` 抓取提交并按 SHA 创建受信事务工作树，Lead 从该工作树挂载领域包。同步失败时事务停靠于 `worktree_unavailable`。远端基线自动同步已在实机生效，`dwbonk-design#202` 已通过真实端到端事务闭环。 [PR #33](https://github.com/nantas/discord-bot/pull/33) · [工作树隔离](docs/architecture/control-execution-protocol.md#lead-启动领域挂载与-worktree-隔离) · [实机工单 #202](https://github.com/hardpixel-games/dwbonk-design/issues/202)
 
-本分支修复新建 Issue 连续收到 `issues/status_changed`、`opened` 和 `labeled` 时重复启动事务的问题。回源状态相同时三种投递共用一个路由，实际 Stage 变化会由 `status_changed` 立即触发新路由，并在审批依据变化时使待决审批失效。 [#6](https://github.com/nantas/discord-bot/issues/6)
+本分支修复新建 Issue 连续收到 `issues/status_changed`、`opened` 和 `labeled` 时重复启动事务的问题。回源状态相同时三种投递共用一个路由，`status_changed` 确认 Stage 变化后立即匹配原始 webhook 和 `issue_snapshot/changed` 订阅。命中订阅时每个事务只接收一次，未命中的新变化按配置路由。审批依据变化时，待决审批失效。 [#6](https://github.com/nantas/discord-bot/issues/6)
 
 仓内 Bot 工作流已迁入领域包，`AGENTS.md` 已挂载新入口，并将合入门禁调整至 PR 创建后。 [Discord Bot 领域包](.agents/skills/discord-bot-domain/SKILL.md) · [协作约定](AGENTS.md)
 
