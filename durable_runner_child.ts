@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { piSessionFile, piSessionUnrecoverableExit } from "./durable_runner.ts";
 import { randomUUID } from "node:crypto";
 import { constants, closeSync, fstatSync, openSync, readFileSync, unlinkSync } from "node:fs";
+import { basename, dirname } from "node:path";
 
 // This local handoff keeps the capability out of hc command arguments and terminal metadata.
 const file = process.argv[2];
@@ -32,7 +33,8 @@ if (resume && !piSessionFile(directory, piSession, input.workspace)) {
   process.exit(piSessionUnrecoverableExit);
 }
 const args = ["--session-dir", directory, resume ? "--session" : "--session-id", piSession, "--skill", skill];
-const trustProjectResources = input.trustProjectResources === true && role === "execution";
+const trustProjectResources = input.trustProjectResources === true && role === "execution" &&
+  basename(dirname(input.workspace)) !== ".durable-worktrees";
 if (!trustProjectResources) args.push("--no-approve");
 const prompt = readFileSync(new URL("./prompts/durable-dispatch.md", import.meta.url), "utf8").trim();
 function readSkillName() {

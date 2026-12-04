@@ -231,6 +231,33 @@ test("parent trust fails closed on missing, malformed, false and non-boolean ent
   assert.ok(f.commands().every(({ args }) => args[0] !== "switch"));
 });
 
+test("equivalent trust paths use the first non-null decision in file order", (t) => {
+  const f = fixture(t);
+  const workspace = join(f.parent, "repo", workspaceName);
+  const rootWithSlash = `${f.root}/`;
+  const workspaceWithSlash = `${workspace}/`;
+  const saveTrust = (entries: Record<string, boolean | null>) => writeFileSync(f.trustFile, JSON.stringify(entries));
+  const plan = () => f.provider.path(f.workflow, id);
+  saveTrust({ [rootWithSlash]: true });
+  assert.equal(plan(), workspace);
+  saveTrust({ [rootWithSlash]: true, [workspaceWithSlash]: false, [workspace]: true });
+  assert.throws(plan, { message: "untrusted_worktree_parent" });
+  saveTrust({ [rootWithSlash]: true, [workspace]: true, [workspaceWithSlash]: false });
+  assert.equal(plan(), workspace);
+  saveTrust({ [rootWithSlash]: true, [workspace]: null, [workspaceWithSlash]: false });
+  assert.throws(plan, { message: "untrusted_worktree_parent" });
+});
+
+test("trust files accept a leading UTF-8 BOM and validate unrelated entries before allowing a path", (t) => {
+  const f = fixture(t);
+  const workspace = join(f.parent, "repo", workspaceName);
+  const plan = () => f.provider.path(f.workflow, id);
+  writeFileSync(f.trustFile, "\uFEFF" + JSON.stringify({ [f.root]: true }));
+  assert.equal(plan(), workspace);
+  writeFileSync(f.trustFile, JSON.stringify({ [f.root]: true, "/example/other": 7 }));
+  assert.throws(plan, { message: "invalid_worktree_trust" });
+});
+
 test("the nearest workspace or parent trust decision can deny creation and recovery", async (t) => {
   const f = fixture(t);
   const workspace = join(f.parent, "repo", workspaceName);
@@ -298,15 +325,18 @@ test("runner activates a safe frontmatter skill name only on fresh start and pre
   const skill = join(directory, "SKILL.md");
   const workspace = join(directory, "workspace");
   mkdirSync(workspace);
+  const legacy = join(directory, ".durable-worktrees", id);
+  mkdirSync(legacy, { recursive: true });
   const repoRoot = join(directory, "trusted-repo");
   const piSession = "fixture-session";
   const piBin = join(directory, "fake-pi");
   const handoff = join(directory, "launch.json");
   const launcher = fileURLToPath(new URL("./durable_runner_child.ts", import.meta.url));
   writeFileSync(piBin, `#!${process.execPath}\nconsole.log(JSON.stringify(process.argv.slice(2)));\n`, { mode: 0o700 });
-  writeFileSync(join(directory, `${piSession}.jsonl`), JSON.stringify({ type: "session", version: 3, id: piSession, cwd: workspace, timestamp: "2026-05-01T00:00:00Z" }) + "\n");
-  function launch(markdown: string, resume: boolean, options: { role?: string; trustProjectResources?: unknown } = {},
+  function launch(markdown: string, resume: boolean, options: { role?: string; trustProjectResources?: unknown; workspace?: string } = {},
     approvalFlags = ["--no-approve"]) {
+    writeFileSync(join(directory, `${piSession}.jsonl`), JSON.stringify({ type: "session", version: 3, id: piSession,
+      cwd: options.workspace ?? workspace, timestamp: "2026-05-01T00:00:00Z" }) + "\n");
     writeFileSync(skill, markdown);
     writeFileSync(handoff, JSON.stringify({ token: "fake", callbackUrl: "http://127.0.0.1:1", heartbeatSeconds: 60,
       transactionId: id, sessionId: "session", generation: 1, role: "execution", directory, piSession, workspace, resume, skill,
@@ -332,6 +362,7 @@ test("runner activates a safe frontmatter skill name only on fresh start and pre
     launch(valid, resume, { trustProjectResources: "true" });
     launch(valid, resume, { trustProjectResources: true }, []);
     launch(valid, resume, { role: "review", trustProjectResources: true });
+    launch(valid, resume, { workspace: legacy, trustProjectResources: true });
   }
   for (const markdown of ["# Body\n" + valid, "---\nname: nantas-mode\nname: duplicate\n---\n",
     "---\nname: nantas-mode /injected\n---\n", "---\nname: nantas-mode", "---\nname: Nantas-mode\n---\n"]) {

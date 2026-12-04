@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { Workflow } from "./event_router.ts";
 import { isGitBranchName, trustedPath } from "./native_config.ts";
@@ -61,16 +61,29 @@ function checkedPath(path: string, roots: readonly string[]) {
   return canonical;
 }
 
+// Match Pi 1.8.0's pathsEqual, including case folding on Windows.
+function trustPathKey(path: string) {
+  const resolved = resolve(path);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 function checkPiTrust(target: string, trustFile: string) {
-  const entries: unknown = JSON.parse(readFileSync(trustFile, "utf8"));
+  const raw = readFileSync(trustFile, "utf8");
+  const entries: unknown = JSON.parse(raw.startsWith("\uFEFF") ? raw.slice(1) : raw);
   if (typeof entries !== "object" || entries === null || Array.isArray(entries)) throw new Error("invalid_worktree_trust");
-  const trust = entries as Record<string, unknown>;
+  const trust: Record<string, boolean | null> = {};
+  for (const [key, value] of Object.entries(entries)) {
+    if (value !== true && value !== false && value !== null) throw new Error("invalid_worktree_trust");
+    trust[key] = value;
+  }
+  const keys = Object.keys(trust);
   for (let directory = target; ; directory = dirname(directory)) {
-    if (Object.hasOwn(trust, directory)) {
-      const decision = trust[directory];
-      if (decision === true) return;
-      if (decision === false) break;
-      if (decision !== null) throw new Error("invalid_worktree_trust");
+    const path = trustPathKey(directory);
+    // The first non-null decision for equivalent keys wins in Pi's key order.
+    for (const key of keys) {
+      if (trustPathKey(key) !== path) continue;
+      if (trust[key] === true) return;
+      if (trust[key] === false) throw new Error("untrusted_worktree_parent");
     }
     if (directory === dirname(directory)) break;
   }
