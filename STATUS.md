@@ -22,7 +22,9 @@ PR #22 已合入 `main`（`044f6fb`），完成未完成事务退出码 0 或 66
 
 [#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6) 的通用 `Handoff` 人机交接协议、`nantas-mode` Lead 派发、受信 `repoRoot` 挂载和 Worktrunk 事务隔离已随本仓 PR #31 合入 `main`。`dwbonk-design` 仓侧适配已随伴随 PR #200 合入。最小受控实机端到端闭环已通过。PR #32 已修复 `runnerPath()` 对受信 macOS Homebrew 目录 `/opt/homebrew/bin` 的识别。 [本仓 PR #31](https://github.com/nantas/discord-bot/pull/31) · [伴随 PR #200](https://github.com/hardpixel-games/dwbonk-design/pull/200) · [PR #32](https://github.com/nantas/discord-bot/pull/32)
 
-本分支 `feat/worktree-remote-base-sync` 在启动 Lead 前自动同步已配置的远端基线。`dwbonk-design` 从 `origin/dev` 抓取提交并按 SHA 创建受信事务工作树，Lead 从该工作树挂载领域包。同步失败时事务停靠于 `worktree_unavailable`。 [#6](https://github.com/nantas/discord-bot/issues/6) · [工作树隔离](docs/architecture/control-execution-protocol.md#lead-启动领域挂载与-worktree-隔离)
+PR #33 已合入 `main`（`3fbc642`），启动 Lead 前自动同步已配置的远端基线。`dwbonk-design` 从 `origin/dev` 抓取提交并按 SHA 创建受信事务工作树，Lead 从该工作树挂载领域包。同步失败时事务停靠于 `worktree_unavailable`。远端基线自动同步已在实机生效，`dwbonk-design#202` 已通过真实端到端事务闭环。 [PR #33](https://github.com/nantas/discord-bot/pull/33) · [工作树隔离](docs/architecture/control-execution-protocol.md#lead-启动领域挂载与-worktree-隔离) · [实机工单 #202](https://github.com/hardpixel-games/dwbonk-design/issues/202)
+
+本分支修复新建 Issue 连续收到 `issues/status_changed`、`opened` 和 `labeled` 时重复启动事务的问题。回源状态相同时三种投递共用一个路由，`status_changed` 确认 Stage 变化后立即匹配原始 webhook 和 `issue_snapshot/changed` 订阅。命中订阅时每个事务只接收一次，未命中的新变化按配置路由。审批依据变化时，待决审批失效。 [#6](https://github.com/nantas/discord-bot/issues/6)
 
 仓内 Bot 工作流已迁入领域包，`AGENTS.md` 已挂载新入口，并将合入门禁调整至 PR 创建后。 [Discord Bot 领域包](.agents/skills/discord-bot-domain/SKILL.md) · [协作约定](AGENTS.md)
 
@@ -31,15 +33,15 @@ PR #22 已合入 `main`（`044f6fb`），完成未完成事务退出码 0 或 66
 | 项目 | 结果 |
 | --- | --- |
 | 仓库 | `nantas/discord-bot` |
-| `main` HEAD | `0ecaddb`（PR #32 合入后）。 |
-| 本机 LaunchAgent | `0ecaddb`，原 SQLite 数据库已幂等完成 `approvals.handoff` 列与 `phase_handoffs` 表迁移。 |
+| `main` HEAD | `3fbc642`（PR #33 合入后）。 |
+| 本机 LaunchAgent | `3fbc642`，远端基线自动同步已生效，原 SQLite 数据库已幂等完成 `approvals.handoff` 列与 `phase_handoffs` 表迁移。 |
 | Node.js / npm | `v24.22.1` / `11.19.1` |
 | Herdr / Pi | `hc 0.1.23` / `pi 1.8.0` |
 | 核心依赖 | `@earendil-works/pi-durable` 1.6.1、`discord.js` 14.28.1 |
 
 ## 接手指南
 
-1. #6 已通过最小受控实机端到端闭环。按前置项验证启动前远端基线自动同步，获运行授权后推进 `dwbonk-design` 正式接入实机验收。 [#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6) · [伴随工单 #198](https://github.com/hardpixel-games/dwbonk-design/issues/198) · [仓内入口](.agents/skills/discord-bot-domain/SKILL.md)
+1. #6 已验证启动前远端基线自动同步，并通过 `dwbonk-design#202` 真实端到端事务闭环。新建 Issue 重复触发修复的本地回归覆盖两种投递顺序、Stage 迁移和待决审批失效。 [实机工单 #202](https://github.com/hardpixel-games/dwbonk-design/issues/202) · [#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6) · [伴随工单 #198](https://github.com/hardpixel-games/dwbonk-design/issues/198) · [仓内入口](.agents/skills/discord-bot-domain/SKILL.md)
 2. [#11 测试仓验证](https://github.com/nantas/discord-bot/issues/11) 已关闭；实机观察到的两项非阻塞备注——跨海 Webhook 超时兜底，以及 `Discord 审批回复失败` 的处理和无敏诊断——已随 PR #28 合入 `main`。 [实机验收证据](https://github.com/nantas/discord-bot/issues/11#issuecomment-7318507703)
 3. #15 已由 PR #20 关闭。后续控制台变更合入前，使用 `verify-web-console` 在真实 Chrome 中验证桌面和移动端流程并保留证据。 [#15](https://github.com/nantas/discord-bot/issues/15) · [浏览器验证入口](.agents/skills/verify-web-console/SKILL.md)
 4. [#26](https://github.com/nantas/discord-bot/issues/26) 已随 PR #29 合入 `main`；独立 `@bot` 问答的历史 Bucket 只读检索由 [#30](https://github.com/nantas/discord-bot/issues/30) 跟踪。 [Bucket 入账契约](docs/architecture/system-architecture.md#bucket-conversation-与-active-ledger)

@@ -8,7 +8,7 @@ import test, { type TestContext } from "node:test";
 import { EventBus, openNativeEventBus, type EventBusPorts, type ReviewPort } from "./event_bus.ts";
 import { createGitHubObjectReader } from "./event_github.ts";
 import { createRelayTransport, type SequencedEvent } from "./event_relay.ts";
-import { routeIssue, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
+import { routeIssue, stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
 import type { Delivery, DeliveryAck, RouteIntent, Subscribe } from "./event_store.ts";
 import { openNativeState, type NativeConfig } from "./native_config.ts";
 import { normalizePointer } from "./relay/pointer.ts";
@@ -682,6 +682,387 @@ test("execution can publish first and satisfies the later unmatched review while
   assert.equal(f.routes.length, 0);
   assert.equal(attempts, 2);
   assert.deepEqual(readRows(f.database, "SELECT status FROM event_routes"), [{ status: "complete" }]);
+});
+
+test("issue status webhooks share the creation revision and route only when the live stage changes", async (context) => {
+  for (const [first, second] of [["status_changed", "opened"], ["opened", "status_changed"]]) {
+    await context.test(`${first} before ${second}`, async (child) => {
+      const f = fixture(child);
+      f.state = { ...issueState, labels: ["type:tooling"], stage: "draft" };
+      const deliver = async (action: string, updatedAt = time) => {
+        const sequence = f.events.length + 1;
+        const payload = Buffer.from(JSON.stringify({ action, repository: { id: repo.id, full_name: repo.fullName },
+          issue: { number: issue.object.number, updated_at: updatedAt } }));
+        const pointer = normalizePointer(payload, `delivery-${sequence}`, "issues", updatedAt);
+        assert.ok(pointer);
+        f.events.push({ ...pointer, sequence });
+        await f.consume();
+      };
+      const readRevision = () => readRows(f.database, "SELECT revision FROM event_issue_snapshots");
+      const readRoutes = () => readRows(f.database, "SELECT eventKey FROM event_routes ORDER BY rowid");
+      const readInbox = () => readRows(f.database, "SELECT json_extract(event, '$.eventKey') AS eventKey FROM event_inbox ORDER BY sequence");
+      const creationKey = stableKey(repo.id, "issue", issue.object.number, "issue-state", 1);
+      for (const [index, action] of [first, second, "labeled"].entries()) {
+        await deliver(action);
+        assert.deepEqual(readRevision(), [{ revision: 1 }]);
+        assert.deepEqual(readRoutes(), [{ eventKey: creationKey }]);
+        assert.deepEqual(readInbox(), Array.from({ length: index + 1 }, () => ({ eventKey: creationKey })));
+      }
+      assert.deepEqual(f.routes.map(({ event }) => event.action), [first]);
+
+      f.state = { ...issueState, labels: ["type:tooling"], stage: "ready", updatedAt: later };
+      await deliver("status_changed", later);
+      const stageKey = stableKey(repo.id, "issue", issue.object.number, "issue-state", 2);
+      const expectedRoutes = [{ eventKey: creationKey }, { eventKey: stageKey }];
+      assert.deepEqual(readRevision(), [{ revision: 2 }]);
+      assert.deepEqual(readRoutes(), expectedRoutes);
+      assert.deepEqual(f.routes.map(({ event, envelope }) => [event.action, envelope?.action]), [[first, "CONSULT"], ["status_changed", "EXEC"]]);
+
+      const repeatedAt = "2026-01-03T00:00:00Z";
+      f.state = { ...issueState, labels: ["type:tooling"], stage: "ready", updatedAt: repeatedAt };
+      await deliver("status_changed", repeatedAt);
+      assert.deepEqual(readRevision(), [{ revision: 2 }]);
+      assert.deepEqual(readRoutes(), expectedRoutes);
+      assert.deepEqual(readInbox().map(({ eventKey }) => eventKey), [creationKey, creationKey, creationKey, stageKey, stageKey]);
+      assert.equal(f.routes.length, 2);
+    });
+  }
+});
+
+test("a status webhook gives snapshot subscribers first chance to receive a verified stage change", async (context) => {
+  const snapshotFilter = { event: "issue_snapshot", actions: ["changed"] };
+  const webhookFilter = { event: "issues", actions: ["status_changed"] };
+  const cases = [
+    { name: "snapshot only", filters: [snapshotFilter], expectedDelivery: snapshotFilter },
+    { name: "both filters", filters: [snapshotFilter, webhookFilter], expectedDelivery: webhookFilter },
+    { name: "no subscription", filters: [], expectedDelivery: null },
+  ];
+  for (const { name, filters, expectedDelivery } of cases) {
+    await context.test(name, async (child) => {
+      const f = fixture(child);
+      f.state = { ...issueState, stage: "draft", labels: ["type:tooling"] };
+      f.bus.watchIssue(issue);
+      await f.bus.processOnce();
+      if (filters.length) f.bus.subscribe(sub(issue, { eventActions: filters }));
+      await f.bus.processOnce();
+      assert.equal(f.deliveries.length, 0);
+      assert.equal(f.routes.length, 0);
+
+      f.state = { ...issueState, stage: "ready", labels: ["type:tooling"], updatedAt: later };
+      f.events.push(event(1, issue, { action: "status_changed", updatedAt: later }));
+      await f.consume();
+      const assertStageChange = () => {
+        assert.deepEqual(f.deliveries.map(({ name, action, pointer }) => [name, action, pointer.event, pointer.action]),
+          expectedDelivery ? [[expectedDelivery.event, expectedDelivery.actions[0], expectedDelivery.event, expectedDelivery.actions[0]]] : []);
+        assert.deepEqual(f.routes.map(({ envelope }) => envelope?.action), expectedDelivery ? [] : ["EXEC"]);
+      };
+      assertStageChange();
+      for (const delivery of f.deliveries) f.bus.ackDelivery(delivery);
+      f.advance();
+      await f.bus.processOnce();
+      await f.bus.processOnce();
+      assertStageChange();
+      assert.equal(readRows(f.database, "SELECT eventKey FROM event_deliveries").length, expectedDelivery ? 1 : 0);
+      assert.equal(readRows(f.database, "SELECT eventKey FROM event_routes").length, expectedDelivery ? 0 : 1);
+    });
+  }
+});
+
+test("a reopen reaches snapshot-only subscribers and keeps the webhook identity for a dual subscriber", async (context) => {
+  const f = fixture(context);
+  f.state = { ...issueState, state: "closed", closedAt: time, stage: "ready", labels: ["type:tooling"] };
+  f.bus.watchIssue(issue);
+  await f.bus.processOnce();
+  const snapshotFilter = { event: "issue_snapshot", actions: ["changed"] };
+  f.bus.subscribe(sub(issue, { eventActions: [snapshotFilter, { event: "issues", actions: ["reopened"] }] }));
+  f.bus.subscribe(sub(issue, { transactionId: "snapshot-transaction", eventActions: [snapshotFilter] }));
+  await f.bus.processOnce();
+
+  f.state = { ...issueState, closedAt: null, stage: "ready", labels: ["type:tooling"], updatedAt: later };
+  f.events.push(event(1, issue, { action: "reopened", updatedAt: later }));
+  await f.consume();
+  assert.deepEqual(f.deliveries.map(({ transactionId, name, action, eventKey }) => [transactionId, name, action, eventKey]), [
+    ["execution-transaction", "issues", "reopened", stableKey(repo.id, "issue", issue.object.number, "issue-reopen", later)],
+    ["snapshot-transaction", "issue_snapshot", "changed", stableKey(repo.id, "issue", issue.object.number, "issue-state", 2)],
+  ]);
+  assert.equal(readRows(f.database, "SELECT eventKey FROM event_deliveries").length, 2);
+  assert.equal(f.routes.length, 0);
+});
+
+test("acknowledged issue snapshots absorb webhook redeliveries across restart", async (context) => {
+  for (const action of ["status_changed", "closed", "reopened"]) {
+    await context.test(action, async (child) => {
+      const f = fixture(child);
+      const open: IssueState = { ...issueState, stage: "draft", labels: ["type:tooling"], closedAt: null };
+      f.state = action === "reopened" ? { ...open, state: "closed", closedAt: time } : open;
+      f.bus.watchIssue(issue);
+      await f.bus.processOnce();
+      f.bus.subscribe(sub(issue, { eventActions: [{ event: "issue_snapshot", actions: ["changed"] }] }));
+      f.state = { ...open, stage: "ready", updatedAt: later,
+        ...(action === "closed" ? { state: "closed", closedAt: later } : {}) };
+      f.events.push(event(1, issue, { action, updatedAt: later }));
+      await f.consume();
+      assert.deepEqual(f.deliveries.map(({ name, action }) => [name, action]), [["issue_snapshot", "changed"]]);
+      f.bus.ackDelivery(f.deliveries[0]);
+      f.reopen();
+
+      f.events.push(event(2, issue, { action, updatedAt: later }));
+      await f.consume();
+      f.advance();
+      await f.bus.processOnce();
+      await f.bus.processOnce();
+      assert.equal(f.deliveries.length, 1);
+      assert.equal(readRows(f.database, "SELECT eventKey FROM event_deliveries").length, 1);
+      assert.deepEqual(readRows(f.database, "SELECT eventKey FROM event_routes"), []);
+      assert.deepEqual(f.routes, []);
+      assert.deepEqual(readRows(f.database, `SELECT match_outcome, json_type(event, '$.snapshotEvent') AS snapshot
+        FROM event_inbox ORDER BY sequence`), [
+        { match_outcome: "subscribed", snapshot: "object" }, { match_outcome: "already_delivered", snapshot: null },
+      ]);
+
+      if (action === "reopened") {
+        const closedAt = "2026-01-03T00:00:00Z";
+        const reopenedAt = "2026-01-04T00:00:00Z";
+        f.state = { ...open, stage: "ready", state: "closed", closedAt, updatedAt: closedAt };
+        f.events.push(event(3, issue, { action: "closed", updatedAt: closedAt }));
+        await f.consume();
+        assert.equal(f.deliveries.length, 2);
+        f.bus.ackDelivery(f.deliveries[1]);
+        f.state = { ...open, stage: "ready", updatedAt: reopenedAt };
+        f.events.push(event(4, issue, { action: "reopened", updatedAt: reopenedAt }));
+        await f.consume();
+        assert.deepEqual(f.deliveries.map(({ name, action, eventKey }) => [name, action, eventKey]), [
+          ["issue_snapshot", "changed", stableKey(repo.id, "issue", issue.object.number, "issue-state", 2)],
+          ["issue_snapshot", "changed", stableKey(repo.id, "issue", issue.object.number, "issue-close", closedAt)],
+          ["issue_snapshot", "changed", stableKey(repo.id, "issue", issue.object.number, "issue-state", 4)],
+        ]);
+        assert.deepEqual(readRows(f.database, "SELECT revision FROM event_issue_snapshots"), [{ revision: 4 }]);
+        assert.deepEqual(readRows(f.database, "SELECT eventKey FROM event_routes"), []);
+        assert.deepEqual(f.routes, []);
+      }
+    });
+  }
+});
+
+test("explicit replay matches a verified stage change before and after processing", async (context) => {
+  const snapshotFilter = { event: "issue_snapshot", actions: ["changed"] };
+  const webhookFilter = { event: "issues", actions: ["status_changed"] };
+  for (const timing of ["before", "after"]) {
+    for (const dual of [false, true]) {
+      await context.test(`${timing} processing, ${dual ? "both filters" : "snapshot filter"}`, async (child) => {
+        const f = fixture(child);
+        f.state = { ...issueState, stage: "draft", labels: ["type:tooling"] };
+        f.bus.watchIssue(issue);
+        await f.bus.processOnce();
+        f.state = { ...issueState, stage: "ready", labels: ["type:tooling"], updatedAt: later };
+        f.events.push(event(1, issue, { action: "status_changed", updatedAt: later }));
+        await f.bus.pullOnce(0);
+        if (timing === "after") {
+          await f.bus.processOnce();
+          f.reopen();
+        }
+        const receipt = f.bus.subscribe(sub(issue, { replayAfter: 0, eventActions: dual ? [snapshotFilter, webhookFilter] : [snapshotFilter] }));
+        assert.equal(receipt.activationSequence, 1);
+        await f.bus.processOnce();
+        assert.deepEqual(readRows(f.database, "SELECT activationSequence, replayAfter, replayPending FROM event_subscriptions"),
+          [{ activationSequence: 1, replayAfter: 0, replayPending: 0 }]);
+        const expected = dual ? ["issues", "status_changed"] : ["issue_snapshot", "changed"];
+        assert.deepEqual(f.deliveries.map(({ name, action, pointer }) => [name, action, pointer.event, pointer.action]),
+          [[...expected, ...expected]]);
+        const rows = readRows(f.database, "SELECT payload FROM event_deliveries");
+        assert.equal(rows.length, 1);
+        assert.equal(Object.hasOwn(f.deliveries[0], "snapshotEvent"), false);
+        assert.equal(Object.hasOwn(JSON.parse(rows[0].payload as string), "snapshotEvent"), false);
+      });
+    }
+  }
+});
+
+test("a routed reopen never replays its own snapshot and dual subscribers prefer the distinct webhook key", async (context) => {
+  const f = fixture(context);
+  const ready: IssueState = { ...issueState, stage: "ready", labels: ["type:tooling"], closedAt: null };
+  f.state = { ...ready, state: "closed", closedAt: time };
+  f.bus.watchIssue(issue);
+  await f.bus.processOnce();
+  f.state = { ...ready, updatedAt: later };
+  f.events.push(event(1, issue, { action: "reopened", updatedAt: later }));
+  await f.consume();
+  assert.deepEqual(f.routes.map(({ envelope }) => envelope?.action), ["EXEC"]);
+  const origin = f.routes[0].envelope!.transactionId;
+  const snapshotFilter = { event: "issue_snapshot", actions: ["changed"] };
+  f.bus.subscribe(sub(issue, { transactionId: origin, eventActions: [snapshotFilter] }));
+  f.bus.subscribe(sub(issue, { transactionId: "snapshot-transaction", eventActions: [snapshotFilter] }));
+  f.bus.subscribe(sub(issue, { eventActions: [snapshotFilter, { event: "issues", actions: ["reopened"] }] }));
+  await f.bus.processOnce();
+  const byTransaction = new Map(f.deliveries.map(({ transactionId, name, action, eventKey }) => [transactionId, [name, action, eventKey]]));
+  assert.deepEqual(byTransaction, new Map([
+    ["snapshot-transaction", ["issue_snapshot", "changed", stableKey(repo.id, "issue", issue.object.number, "issue-state", 2)]],
+    ["execution-transaction", ["issues", "reopened", stableKey(repo.id, "issue", issue.object.number, "issue-reopen", later)]],
+  ]));
+  assert.equal(f.deliveries.length, 2);
+  assert.equal(readRows(f.database, "SELECT eventKey FROM event_deliveries").length, 2);
+});
+
+test("reopen routing uses the receipt for the exact webhook across restart", async (context) => {
+  for (const scenario of ["delayed duplicate", "second reopen"]) {
+    await context.test(scenario, async (child) => {
+      const f = fixture(child);
+      const open: IssueState = { ...issueState, stage: "ready", labels: ["type:tooling"], closedAt: null };
+      f.state = { ...open, state: "closed", closedAt: time };
+      f.bus.watchIssue(issue);
+      await f.bus.processOnce();
+      const subscription = sub(issue, { eventActions: [{ event: "issue_snapshot", actions: ["changed"] }] });
+      const receipt = f.bus.subscribe(subscription);
+      await f.bus.processOnce();
+      f.state = { ...open, ...(scenario === "delayed duplicate" ? { stage: "draft" } : {}), updatedAt: later };
+      f.events.push(event(1, issue, { action: "reopened", updatedAt: later }));
+      await f.consume();
+      const snapshotKey = stableKey(repo.id, "issue", issue.object.number, "issue-state", 2);
+      assert.deepEqual(f.deliveries.map(({ name, eventKey }) => [name, eventKey]), [["issue_snapshot", snapshotKey]]);
+      assert.equal(f.routes.length, 0);
+      f.bus.ackDelivery(f.deliveries[0]);
+      f.bus.unsubscribe({ ...subscription, ...receipt, requestId: "stop", reason: "done", evidenceRef: "receipt" });
+      f.reopen();
+
+      const at = "2026-01-03T00:00:00Z";
+      const next = "2026-01-04T00:00:00Z";
+      if (scenario === "delayed duplicate") {
+        f.state = { ...open, updatedAt: at };
+        f.events.push(event(2, issue, { action: "status_changed", updatedAt: at }));
+        await f.consume();
+        assert.deepEqual(readRows(f.database, "SELECT revision FROM event_issue_snapshots"), [{ revision: 3 }]);
+        assert.deepEqual(f.routes.map(({ event, decision }) => [event.action, decision.action]), [["status_changed", "EXEC"]]);
+        f.events.push(event(3, issue, { action: "reopened", updatedAt: later }));
+      } else {
+        f.state = { ...open, updatedAt: next };
+        f.events.push(event(2, issue, { action: "closed", updatedAt: at }),
+          event(3, issue, { action: "reopened", updatedAt: next }));
+      }
+      await f.consume();
+      assert.deepEqual(f.routes.map(({ event, decision }) => [event.action, decision.action]),
+        [[scenario === "delayed duplicate" ? "status_changed" : "reopened", "EXEC"]]);
+      assert.deepEqual(readRows(f.database, "SELECT status, match_outcome FROM event_inbox ORDER BY sequence"), [
+        { status: "processed", match_outcome: "subscribed" },
+        scenario === "delayed duplicate" ? { status: "processed", match_outcome: "unsubscribed" } : { status: "stale", match_outcome: "stale" },
+        { status: "processed", match_outcome: scenario === "delayed duplicate" ? "already_delivered" : "unsubscribed" },
+      ]);
+      assert.deepEqual(readRows(f.database, "SELECT eventKey FROM event_deliveries"), [{ eventKey: snapshotKey }]);
+      assert.equal(readRows(f.database, "SELECT eventKey FROM event_routes").length, 1);
+    });
+  }
+});
+
+test("separate replay filters share one reopen delivery per transaction and support legacy inbox rows", async (context) => {
+  const snapshotFilter = { event: "issue_snapshot", actions: ["changed"] };
+  const webhookFilter = { event: "issues", actions: ["reopened"] };
+  for (const [scenario, filters] of [
+    ["snapshot filter first", [snapshotFilter, webhookFilter]],
+    ["webhook filter first", [webhookFilter, snapshotFilter]],
+    ["legacy inbox row", [webhookFilter]],
+  ] as const) {
+    await context.test(scenario, async (child) => {
+      const f = fixture(child);
+      const open: IssueState = { ...issueState, stage: "ready", labels: ["type:tooling"], closedAt: null };
+      f.state = { ...open, state: "closed", closedAt: time };
+      f.bus.watchIssue(issue);
+      await f.bus.processOnce();
+      f.state = { ...open, updatedAt: later };
+      f.events.push(event(1, issue, { action: "reopened", updatedAt: later }));
+      await f.consume();
+      const snapshotField = "SELECT json_type(event, '$.snapshotEvent') AS snapshot FROM event_inbox WHERE sequence = 1";
+      assert.deepEqual(readRows(f.database, snapshotField), [{ snapshot: "object" }]);
+      if (scenario === "legacy inbox row") {
+        const writer = new DatabaseSync(f.database);
+        try { writer.exec("UPDATE event_inbox SET event = json_remove(event, '$.snapshotEvent') WHERE sequence = 1"); }
+        finally { writer.close(); }
+        assert.deepEqual(readRows(f.database, snapshotField), [{ snapshot: null }]);
+        f.reopen();
+      }
+      for (const filter of filters) {
+        f.bus.subscribe(sub(issue, { requestId: `replay-${filter.event}`, eventActions: [filter] }));
+      }
+      await f.bus.processOnce();
+      const [{ event: name, actions: [action] }] = filters;
+      const expectedKey = name === "issue_snapshot" ? stableKey(repo.id, "issue", issue.object.number, "issue-state", 2) :
+        stableKey(repo.id, "issue", issue.object.number, "issue-reopen", later);
+      assert.deepEqual(f.deliveries.map((delivery) => [delivery.name, delivery.action, delivery.eventKey]), [[name, action, expectedKey]]);
+      const rows = readRows(f.database, "SELECT transactionId, eventKey, payload FROM event_deliveries");
+      assert.deepEqual(rows.map(({ transactionId, eventKey }) => ({ transactionId, eventKey })),
+        [{ transactionId: "execution-transaction", eventKey: expectedKey }]);
+      assert.equal(Object.hasOwn(JSON.parse(rows[0].payload as string), "snapshotEvent"), false);
+      assert.equal(Object.hasOwn(f.deliveries[0], "snapshotEvent"), false);
+      assert.deepEqual(f.pending, []);
+    });
+  }
+});
+
+test("a transaction that acknowledged a reopen snapshot skips a webhook redelivered in a later row", async (context) => {
+  for (const mode of ["live", "replay"] as const) {
+    await context.test(mode, async (child) => {
+      const f = fixture(child);
+      const open: IssueState = { ...issueState, stage: "ready", labels: ["type:tooling"], closedAt: null };
+      f.state = { ...open, state: "closed", closedAt: time };
+      f.bus.watchIssue(issue);
+      await f.bus.processOnce();
+      f.bus.subscribe(sub(issue, { eventActions: [{ event: "issue_snapshot", actions: ["changed"] }] }));
+      await f.bus.processOnce();
+      f.state = { ...open, updatedAt: later };
+      f.events.push(event(1, issue, { action: "reopened", updatedAt: later }));
+      await f.consume();
+      const snapshotKey = stableKey(repo.id, "issue", issue.object.number, "issue-state", 2);
+      assert.deepEqual(f.deliveries.map(({ name, eventKey }) => ({ name, eventKey })),
+        [{ name: "issue_snapshot", eventKey: snapshotKey }]);
+      f.bus.ackDelivery(f.deliveries[0]);
+      f.reopen();
+
+      const webhook = sub(issue, { requestId: "webhook-filter", replayAfter: 1,
+        eventActions: [{ event: "issues", actions: ["reopened"] }] });
+      if (mode === "live") f.bus.subscribe(webhook);
+      f.events.push(event(2, issue, { action: "reopened", updatedAt: later }));
+      await f.consume();
+      if (mode === "replay") {
+        assert.equal(f.bus.subscribe(webhook).activationSequence, 2);
+        await f.bus.processOnce();
+      }
+
+      assert.deepEqual(readRows(f.database, `SELECT sequence, match_outcome, json_type(event, '$.snapshotEvent') AS snapshot
+        FROM event_inbox ORDER BY sequence`), [
+        { sequence: 1, match_outcome: "subscribed", snapshot: "object" },
+        { sequence: 2, match_outcome: "already_delivered", snapshot: null },
+      ]);
+      assert.deepEqual(readRows(f.database, `SELECT transactionId, eventKey, receipt IS NOT NULL AS acknowledged FROM event_deliveries`),
+        [{ transactionId: webhook.transactionId, eventKey: snapshotKey, acknowledged: 1 }]);
+      assert.equal(f.deliveries.length, 1);
+      assert.deepEqual(f.bus.store.pendingReplays(), []);
+      assert.deepEqual(f.pending, []);
+      assert.deepEqual(f.routes, []);
+    });
+  }
+});
+
+test("replaying a reopen revives an unacknowledged stale delivery with the same key", async (context) => {
+  const f = fixture(context);
+  f.state = { ...issueState, state: "closed", closedAt: time };
+  f.bus.watchIssue(issue);
+  await f.bus.processOnce();
+  const webhook = sub(issue, { eventActions: [{ event: "issues", actions: ["reopened"] }] });
+  f.bus.subscribe(webhook);
+  await f.bus.processOnce();
+  f.state = { ...issueState, updatedAt: later };
+  f.events.push(event(1, issue, { action: "reopened", updatedAt: later }));
+  await f.consume();
+  assert.equal(f.deliveries.length, 1);
+  const { deliveryRequestId } = f.deliveries[0];
+  f.bus.store.staleDelivery(deliveryRequestId);
+  const deliveryRows = "SELECT deliveryRequestId, stale, receipt FROM event_deliveries";
+  assert.deepEqual(readRows(f.database, deliveryRows), [{ deliveryRequestId, stale: 1, receipt: null }]);
+
+  f.reopen();
+  f.bus.subscribe({ ...webhook, requestId: "replay-reopen" });
+  await f.bus.processOnce();
+  assert.deepEqual(readRows(f.database, deliveryRows), [{ deliveryRequestId, stale: 0, receipt: null }]);
+  assert.deepEqual(f.deliveries.map((delivery) => delivery.deliveryRequestId), [deliveryRequestId, deliveryRequestId]);
+  assert.deepEqual(f.pending, []);
 });
 
 test("snapshot polling persists a baseline, retries stage failure and sends verified transitions via the inbox across restarts", async (context) => {

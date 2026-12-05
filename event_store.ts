@@ -292,10 +292,16 @@ export class EventStore {
       .run(sub.subscriptionId).changes;
   }
 
-  deliver(sub: Subscription, ref: ObjectRef, state: ObjectState, event: EventIdentity, pointer: EventPointer, ordering: number): boolean {
+  isRouteTrigger(transactionId: string, eventKey: string): boolean {
+    return transactionId === stableKey("transaction", eventKey) &&
+      !!this.db.prepare("SELECT 1 FROM event_routes WHERE eventKey = ?").get(eventKey);
+  }
+
+  deliver(sub: Subscription, ref: ObjectRef, state: ObjectState, event: EventIdentity, pointer: EventPointer, ordering: number,
+    counterpartKey?: string): boolean {
     const { subscriptionId, transactionId, role, sessionId, generation } = sub;
-    if (transactionId === stableKey("transaction", event.eventKey) &&
-      this.db.prepare("SELECT 1 FROM event_routes WHERE eventKey = ?").get(event.eventKey)) return false;
+    if (this.isRouteTrigger(transactionId, event.eventKey) ||
+      this.hasCounterpartDelivery(transactionId, event.eventKey, counterpartKey)) return false;
     const deliveryRequestId = stableKey("delivery", transactionId, event.eventKey);
     const delivery: Delivery = { ...event, subscriptionId, transactionId, role, sessionId, generation, deliveryRequestId, ref, state, pointer };
     const timestamp = this.timestamp();
@@ -306,8 +312,32 @@ export class EventStore {
       .run(deliveryRequestId, transactionId, event.eventKey, JSON.stringify(delivery), ordering, timestamp, timestamp).changes;
   }
 
+  private hasCounterpartDelivery(transactionId: string, eventKey: string, counterpartKey?: string): boolean {
+    if (counterpartKey && counterpartKey !== eventKey &&
+      this.db.prepare("SELECT 1 FROM event_deliveries WHERE transactionId = ? AND eventKey = ?").get(transactionId, counterpartKey)) {
+      return true;
+    }
+    return !!this.db.prepare(`WITH inbox_keys AS (
+      SELECT CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.eventKey') END AS webhookKey,
+        CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.snapshotEvent.eventKey') END AS snapshotKey
+      FROM event_inbox AS inbox WHERE inbox.status = 'processed' AND inbox.event IS NOT NULL
+    )
+    SELECT 1 FROM inbox_keys AS inbox JOIN event_deliveries AS delivery
+      ON (inbox.webhookKey = :eventKey AND delivery.eventKey = inbox.snapshotKey)
+        OR (inbox.snapshotKey = :eventKey AND delivery.eventKey = inbox.webhookKey)
+    WHERE delivery.transactionId = :transactionId AND delivery.eventKey <> :eventKey
+    LIMIT 1`).get({ transactionId, eventKey });
+  }
+
   wasDelivered(eventKey: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM event_deliveries WHERE eventKey = ? LIMIT 1").get(eventKey);
+    return !!this.db.prepare(`SELECT 1 FROM event_deliveries WHERE eventKey = ?
+      UNION ALL
+      SELECT 1 FROM event_inbox AS inbox
+      JOIN event_deliveries AS delivery
+        ON delivery.eventKey = CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.snapshotEvent.eventKey') END
+      WHERE inbox.status = 'processed' AND inbox.event IS NOT NULL
+        AND CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.eventKey') END = ?
+      LIMIT 1`).get(eventKey, eventKey);
   }
 
   pendingDeliveries(): Delivery[] {
