@@ -5,12 +5,12 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
-import { ConversationBusy, createRegistry, defineDoc, Harness, type ConversationId } from "@earendil-works/pi-durable";
 import { SQLITE_MIGRATIONS } from "@earendil-works/pi-durable/storage/sqlite";
-import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { createDialogueBuckets } from "./dialogue_bucket.ts";
+import { DurableStore } from "./durable_store.ts";
+import { EventStore } from "./event_store.ts";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
 import { fetchProjectActivity, openProjectAgent, type ProjectEvent, type ProjectSnapshot, type SummarizeRequest } from "./project_agent.ts";
@@ -29,13 +29,13 @@ const fetchedAt = "2026-01-01T00:00:00.000Z";
 type ProjectAgent = Awaited<ReturnType<typeof openProjectAgent>>;
 
 async function withAgent(statePath: string, responses: FauxResponseStep[], run: (agent: ProjectAgent) => Promise<void>,
-  github?: Parameters<typeof openProjectAgent>[0]["github"],
+  github?: Parameters<typeof openProjectAgent>[0]["github"], dialogue?: Parameters<typeof openProjectAgent>[0]["dialogue"],
 ) {
   const models = createModels();
   const faux = fauxProvider({ models: Object.values(modelRefs).map(({ modelId }) => ({ id: modelId })) });
   models.setProvider(faux.provider);
   faux.setResponses(responses);
-  const agent = await openProjectAgent({ statePath, models, modelRefs, prompts: loadProjectPrompts(), github });
+  const agent = await openProjectAgent({ statePath, models, modelRefs, prompts: loadProjectPrompts(), github, dialogue });
   try {
     await run(agent);
   } finally {
@@ -43,12 +43,36 @@ async function withAgent(statePath: string, responses: FauxResponseStep[], run: 
   }
 }
 
-function githubQuestion(sessionKey: string, repo: string, signal = AbortSignal.timeout(5_000)) {
-  return {
-    mode: "repository" as const, sessionKey, requestId: sessionKey, question: `Look up #1 in ${repo}`,
-    snapshot: { fetchedAt, repositories: [{ repo, events: [] }, { repo: "another/private", events: [] }] },
-    repos: [repo], replyHistory: [], signal,
-  };
+async function withDialogueAgent(responses: FauxResponseStep[], run: (dialogue: (messageId: string, repo: string) => Promise<string>) => Promise<void>,
+  github?: Parameters<typeof openProjectAgent>[0]["github"]) {
+  const events = new EventStore(":memory:", "dialogue-tests");
+  const store = new DurableStore(events);
+  let service: ReturnType<typeof createDialogueBuckets>;
+  const answers: string[] = [];
+  try {
+    await withAgent(":memory:", responses, async agent => {
+      service = createDialogueBuckets({ store, eventsPath: ":memory:", agent,
+        secrets: () => github?.token ? [github.token] : [], allowedReposAt: () => ["owner/project"],
+        shutdown: AbortSignal.timeout(10_000), onError: assert.fail,
+        port: { find: async () => undefined, send: async (_channel, _target, _marker, _nonce, text) => {
+          answers.push(text);
+          return "sent-" + answers.length;
+        } },
+      });
+      agent.resume();
+      await run(async (messageId, repo) => {
+        await service.accept({ guildId: "guild", parentChannelId: "channel", actualChannelId: "channel", messageId,
+          authorId: "user", text: "Look up #1 in " + repo, allowedRepos: [repo] });
+        return answers.at(-1)!;
+      });
+    }, github, () => service);
+  } finally { events.close(); }
+}
+
+async function dialogueAnswer(agent: ProjectAgent, requestId: string, text: string, signal: AbortSignal) {
+  const conversation = await agent.openDialogue("test-channel", signal);
+  return agent.runDialogue(conversation, requestId, text, async () => ({ requestId, scope: "", submissionId: null,
+    protocols: "", ledger: "", rollover: "", replyTarget: "" }), () => {}, signal);
 }
 
 function githubCall(name: string, repo: string, number: number, id: string) {
@@ -125,7 +149,7 @@ test("Durable Agent presents a redacted handoff with its own prompt and reuses t
   }
 });
 
-test("GitHub ask tools expose only projected Issue, PR and first-page file data with canonical links", async () => {
+test("Dialogue GitHub tools expose only projected Issue, PR and first-page file data with canonical links", async () => {
   const repo = "owner/project";
   const token = "fake-ask-token";
   const api = `https://api.github.com/repos/${repo}`;
@@ -154,9 +178,9 @@ test("GitHub ask tools expose only projected Issue, PR and first-page file data 
       default: return assert.fail("unexpected external request");
     }
   };
-  await withAgent(":memory:", [(context) => {
+  await withDialogueAgent([(context) => {
     const tools = context.messages.flatMap((message) => message.role === "system" ? message.toolsAdded ?? [] : []);
-    assert.deepEqual(tools.map(({ name }) => name).sort(), ["get_issue", "get_pull_request", "list_pull_request_files"]);
+    assert.deepEqual(tools.map(({ name }) => name).sort(), ["get_issue", "get_pull_request", "list_pull_request_files", "search_ledger_history"]);
     assert.match(tools.find(({ name }) => name === "list_pull_request_files")?.description ?? "", /省略补丁和完整 diff/);
     return fauxAssistantMessage([
       githubCall("get_issue", "OWNER/PROJECT", 1, "issue"), githubCall("get_issue", repo, 2, "issue-alias"),
@@ -170,33 +194,33 @@ test("GitHub ask tools expose only projected Issue, PR and first-page file data 
       assert.doesNotMatch(output, /example\.invalid|fake-ask-token|raw response field|raw patch/);
       assert.ok(Buffer.byteLength(output) <= 24 * 1024);
     }
-    const issue = JSON.parse(outputs.issue.output);
+    const issue = JSON.parse(outputs.issue.output.split("\n")[1]);
     const { body, ...fields } = issue;
     assert.deepEqual(fields, { kind: "issue", number: 1, url: `${web}/issues/1`, title: "Issue title", state: "open", author: "author" });
-    assert.match(body, /^See \[链接已省略\] and \[已隐藏\]/);
+    assert.match(body, /^See \[链接已省略\] and \[REDACTED\]/);
     assert.equal(body.length, 1600);
     assert.ok(body.endsWith("…"));
-    const alias = JSON.parse(outputs["issue-alias"].output);
+    const alias = JSON.parse(outputs["issue-alias"].output.split("\n")[1]);
     assert.equal(alias.kind, "pull_request");
     assert.equal(alias.url, `${web}/pull/2`);
     assert.equal(Object.hasOwn(alias, "merged"), false);
-    assert.deepEqual(JSON.parse(outputs.pr.output), {
+    assert.deepEqual(JSON.parse(outputs.pr.output.split("\n")[1]), {
       kind: "pull_request", number: 2, url: `${web}/pull/2`, title: "Issue title", state: "closed", author: "author", merged: false,
     });
-    const { files, ...page } = JSON.parse(outputs.files.output);
+    const { files, ...page } = JSON.parse(outputs.files.output.split("\n")[1]);
     assert.deepEqual(page, { url: `${web}/pull/2/files`, patchesIncluded: false, page: 1, pageSize: 10, pagination: "more" });
     assert.equal(files.length, 10);
     assert.deepEqual(files[0], { path: "src/0.ts", status: "renamed", previousPath: "old.ts", additions: 2, deletions: 4, changes: 6 });
     assert.equal(files[9].path.length, 240);
     assert.ok(files[9].path.endsWith("…"));
     return fauxAssistantMessage("verified");
-  }], async (agent) => {
-    assert.equal(await agent.ask(githubQuestion("projection", repo)), "verified");
+  }], async (question) => {
+    assert.equal(await question("projection", repo), "verified");
   }, { token, fetcher });
   assert.deepEqual(requests.sort(), ["issues/1", "issues/2", "pulls/2", "pulls/2/files?per_page=10"].map((path) => `${api}/${path}`));
 });
 
-test("GitHub ask tools refuse unsubscribed repositories and malformed parameters without any GET", async () => {
+test("Dialogue GitHub tools refuse unsubscribed repositories and malformed parameters without any GET", async () => {
   const repo = "owner/project";
   const denied = githubCall("get_issue", "another/private", 1, "unsubscribed");
   const inputs = [
@@ -206,22 +230,22 @@ test("GitHub ask tools refuse unsubscribed repositories and malformed parameters
   const calls = inputs.map(([repo, number], index) => fauxToolCall("get_issue", { repo, number }, { id: `invalid-${index}` }));
   calls.push(fauxToolCall("get_issue", { repo, number: 1, url: "https://example.invalid" }, { id: "extra" }));
   let gets = 0;
-  await withAgent(":memory:", [fauxAssistantMessage([denied, ...calls], { stopReason: "toolUse" }), (context) => {
+  await withDialogueAgent([fauxAssistantMessage([denied, ...calls], { stopReason: "toolUse" }), (context) => {
     const outputs = toolResults(context);
     assert.equal(Object.keys(outputs).length, calls.length + 1);
-    assert.deepEqual(outputs.unsubscribed, { error: true, output: "当前频道未订阅该仓库。" });
+    assert.deepEqual(outputs.unsubscribed, { error: true, output: "当前回合没有该仓库的查询授权，或已达到查询次数上限。" });
     for (const call of calls) {
       assert.equal(outputs[call.id].error, true);
       assert.doesNotMatch(outputs[call.id].output, /example\.invalid|redirect=yes/);
     }
     return fauxAssistantMessage("unauthorized");
-  }], async (agent) => {
-    assert.equal(await agent.ask(githubQuestion("invalid", repo)), "unauthorized");
+  }], async (question) => {
+    assert.equal(await question("invalid", repo), "unauthorized");
   }, { fetcher: async () => { gets++; return Response.json(fakeIssue(1)); } });
   assert.equal(gets, 0);
 });
 
-test("GitHub ask tools bound parallel GETs and return safe errors for HTTP failures, redirects and large bodies", async () => {
+test("Dialogue GitHub tools bound parallel GETs and return safe errors for HTTP failures, redirects and large bodies", async () => {
   const repo = "owner/project";
   const payload = new TextEncoder().encode("x".repeat(300 * 1024));
   const responseCanceled = Promise.withResolvers<void>();
@@ -242,7 +266,7 @@ test("GitHub ask tools bound parallel GETs and return safe errors for HTTP failu
     }));
   };
   const calls = Array.from({ length: 8 }, (_, index) => githubCall("get_issue", repo, index + 1, `status-${index + 1}`));
-  await withAgent(":memory:", [fauxAssistantMessage(calls, { stopReason: "toolUse" }), (context) => {
+  await withDialogueAgent([fauxAssistantMessage(calls, { stopReason: "toolUse" }), (context) => {
     const outputs = toolResults(context);
     assert.equal(Object.keys(outputs).length, 8);
     assert.match(outputs["status-1"].output, /凭证无效/);
@@ -260,367 +284,13 @@ test("GitHub ask tools bound parallel GETs and return safe errors for HTTP failu
   }, fauxAssistantMessage(githubCall("get_issue", repo, 9, "rate-limit"), { stopReason: "toolUse" }), (context) => {
     assert.deepEqual(toolResults(context)["rate-limit"], { error: true, output: "GitHub 请求频率达到限制，请稍后再试。" });
     return fauxAssistantMessage("rate limited");
-  }], async (agent) => {
-    assert.equal(await agent.ask(githubQuestion("limits", repo)), "limited");
+  }], async (question) => {
+    assert.equal(await question("limits", repo), "limited");
     await responseCanceled.promise;
     assert.equal(gets, 6);
-    assert.equal(await agent.ask(githubQuestion("rate-limit", repo)), "rate limited");
+    assert.equal(await question("rate-limit", repo), "rate limited");
   }, { fetcher });
   assert.equal(gets, 7);
-});
-
-test("GitHub ask authorization stays with the original request across channels, busy admission and canceled replay", async () => {
-  const firstRepo = "owner/first";
-  const secondRepo = "owner/second";
-  const firstStarted = Promise.withResolvers<AbortSignal>();
-  const secondStarted = Promise.withResolvers<AbortSignal>();
-  const finishFirst = Promise.withResolvers<void>();
-  const finishSecond = Promise.withResolvers<void>();
-  const calls: string[] = [];
-  const fetcher: typeof fetch = async (target, options) => {
-    const url = String(target);
-    calls.push(url);
-    assert.ok(options?.signal);
-    if (url.endsWith(`${firstRepo}/issues/1`)) {
-      firstStarted.resolve(options.signal);
-      await finishFirst.promise;
-    } else if (url.endsWith(`${secondRepo}/issues/1`)) {
-      secondStarted.resolve(options.signal);
-      await finishSecond.promise;
-    }
-    return Response.json(fakeIssue(Number(url.split("/").at(-1))));
-  };
-  const askBoth = (allowed: string, denied: string) => fauxAssistantMessage([
-    githubCall("get_issue", allowed, 1, "allowed"), githubCall("get_issue", denied, 1, "denied"),
-  ], { stopReason: "toolUse" });
-  function checkBoth(context: Parameters<FauxResponseFactory>[0], allowed: string) {
-    const { allowed: result, denied } = toolResults(context);
-    assert.equal(result.error, false);
-    assert.equal(JSON.parse(result.output).url, `https://github.com/${allowed}/issues/1`);
-    assert.deepEqual(denied, { error: true, output: "当前频道未订阅该仓库。" });
-  }
-  await withAgent(":memory:", [askBoth(firstRepo, secondRepo), askBoth(secondRepo, firstRepo), (context) => {
-    checkBoth(context, secondRepo);
-    return fauxAssistantMessage("second channel");
-  }, (context) => {
-    checkBoth(context, firstRepo);
-    return fauxAssistantMessage(githubCall("get_issue", firstRepo, 2, "after-replay"), { stopReason: "toolUse" });
-  }, (context) => {
-    assert.equal(toolResults(context)["after-replay"].error, false);
-    return fauxAssistantMessage("first channel");
-  }], async (agent) => {
-    const original = githubQuestion("first-channel", firstRepo);
-    const first = agent.ask(original);
-    const firstSignal = await Promise.race([firstStarted.promise, first]);
-    assert.ok(firstSignal instanceof AbortSignal);
-    const second = agent.ask(githubQuestion("second-channel", secondRepo));
-    try {
-      assert.ok(await Promise.race([secondStarted.promise, second]) instanceof AbortSignal);
-      const controller = new AbortController();
-      const replay = agent.ask({ ...original, repos: [secondRepo], signal: controller.signal, onCancellation: () => assert.fail("replay canceled original") });
-      const canceledReplay = assert.rejects(replay, { name: "AbortError" });
-      await assert.rejects(agent.ask({ ...original, requestId: "busy", repos: [secondRepo] }), ConversationBusy);
-      controller.abort();
-      await canceledReplay;
-      assert.equal(firstSignal.aborted, false);
-      finishSecond.resolve();
-      assert.equal(await second, "second channel");
-      finishFirst.resolve();
-      assert.equal(await first, "first channel");
-    } finally {
-      finishFirst.resolve();
-      finishSecond.resolve();
-      await Promise.allSettled([first, second]);
-    }
-  }, { fetcher });
-  assert.deepEqual(calls, [
-    `https://api.github.com/repos/${firstRepo}/issues/1`, `https://api.github.com/repos/${secondRepo}/issues/1`,
-    `https://api.github.com/repos/${firstRepo}/issues/2`,
-  ]);
-});
-
-test("an expired GitHub authorization cannot be renewed by a replay or cancel a later submission", async () => {
-  const repo = "owner/project";
-  const modelStarted = Promise.withResolvers<void>();
-  const oldModel = Promise.withResolvers<void>();
-  const newFetch = Promise.withResolvers<AbortSignal>();
-  const finishNew = Promise.withResolvers<void>();
-  const revoked = Promise.withResolvers<() => Promise<void>>();
-  const timeout = new AbortController();
-  const calls: string[] = [];
-  await withAgent(":memory:", [async () => {
-    modelStarted.resolve();
-    await oldModel.promise;
-    return fauxAssistantMessage(githubCall("get_issue", repo, 1, "expired"), { stopReason: "toolUse" });
-  }, (context) => {
-    assert.deepEqual(toolResults(context).expired, { error: true, output: "这次问答的 GitHub 查询授权已失效。" });
-    return fauxAssistantMessage("expired scope");
-  }, fauxAssistantMessage(githubCall("get_issue", repo, 2, "new"), { stopReason: "toolUse" }), (context) => {
-    assert.equal(toolResults(context).new.error, false);
-    return fauxAssistantMessage("new scope");
-  }], async (agent) => {
-    const request = githubQuestion("same-conversation", repo, timeout.signal);
-    const old = agent.ask({ ...request, onCancellation: revoked.resolve });
-    const canceled = assert.rejects(old, { name: "TimeoutError" });
-    let fresh: Promise<string | null> | undefined;
-    try {
-      await Promise.race([modelStarted.promise, canceled]);
-      timeout.abort(new DOMException("question deadline", "TimeoutError"));
-      await canceled;
-      const stopOld = await revoked.promise;
-      const active = { ...request, signal: AbortSignal.timeout(5_000) };
-      const replay = agent.ask(active);
-      oldModel.resolve();
-      assert.equal(await replay, "expired scope");
-      fresh = agent.ask({ ...active, requestId: "new-submission" });
-      const fetchSignal = await Promise.race([newFetch.promise, fresh]);
-      assert.ok(fetchSignal instanceof AbortSignal);
-      await stopOld();
-      assert.equal(fetchSignal.aborted, false);
-      finishNew.resolve();
-      assert.equal(await fresh, "new scope");
-    } finally {
-      oldModel.resolve();
-      finishNew.resolve();
-      await Promise.allSettled([old, fresh]);
-    }
-  }, { fetcher: async (url, options) => {
-    calls.push(String(url));
-    assert.ok(options?.signal);
-    newFetch.resolve(options.signal);
-    await finishNew.promise;
-    return Response.json(fakeIssue(2));
-  } });
-  assert.deepEqual(calls, [`https://api.github.com/repos/${repo}/issues/2`]);
-});
-
-for (const timeout of [false, true]) test(`GitHub ask cancels a stalled response body on ${timeout ? "tool timeout" : "question cancellation"}`, async ({ mock }) => {
-  const repo = "owner/project";
-  const request = new AbortController();
-  const tool = new AbortController();
-  const nativeTimeout = AbortSignal.timeout;
-  if (timeout) mock.method(AbortSignal, "timeout", (ms: number) => ms === 8_000 ? tool.signal : nativeTimeout(ms));
-  const bodyReading = Promise.withResolvers<void>();
-  const bodyCanceled = Promise.withResolvers<void>();
-  let getSignal: AbortSignal | null | undefined;
-  const responses: FauxResponseStep[] = [fauxAssistantMessage(githubCall("get_issue", repo, 1, "timeout"), { stopReason: "toolUse" })];
-  if (timeout) responses.push((context) => {
-    assert.deepEqual(toolResults(context).timeout, { error: true, output: "GitHub 查询超时。" });
-    return fauxAssistantMessage("timed out safely");
-  });
-  await withAgent(":memory:", responses, async (agent) => {
-    const result = agent.ask(githubQuestion("stalled-body", repo, request.signal));
-    try {
-      await Promise.race([bodyReading.promise, result]);
-      assert.equal(getSignal?.aborted, false);
-      if (timeout) {
-        tool.abort(new DOMException("tool deadline", "TimeoutError"));
-        assert.equal(await result, "timed out safely");
-        assert.equal(request.signal.aborted, false);
-      } else {
-        request.abort();
-        await assert.rejects(result, { name: "AbortError" });
-      }
-      assert.equal(getSignal?.aborted, true);
-      await bodyCanceled.promise;
-    } finally {
-      request.abort();
-      await Promise.allSettled([result]);
-    }
-  }, { fetcher: async (_url, options) => {
-    getSignal = options?.signal;
-    return new Response(new ReadableStream({
-      pull() { bodyReading.resolve(); },
-      cancel() { bodyCanceled.resolve(); },
-    }, { highWaterMark: 0 }));
-  } });
-});
-
-test("GitHub tool execution interrupted by closing cannot replay or make new GETs after restart", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "discord-ask-tools-"));
-  const statePath = join(directory, "agent.sqlite3");
-  const repo = "owner/project";
-  const request = githubQuestion("interrupted", repo);
-  const bodyReading = Promise.withResolvers<void>();
-  const bodyCanceled = Promise.withResolvers<void>();
-  let beforeRestart = 0;
-  let afterRestart = 0;
-  try {
-    await withAgent(statePath, [fauxAssistantMessage(githubCall("get_issue", repo, 1, "interrupted"), { stopReason: "toolUse" })], async (agent) => {
-      const result = agent.ask(request);
-      const rejected = assert.rejects(result);
-      await Promise.race([bodyReading.promise, result]);
-      await agent.close();
-      await bodyCanceled.promise;
-      await rejected;
-    }, { fetcher: async () => {
-      beforeRestart++;
-      return new Response(new ReadableStream({
-        pull() { bodyReading.resolve(); },
-        cancel() { bodyCanceled.resolve(); },
-      }, { highWaterMark: 0 }));
-    } });
-    await withAgent(statePath, [(context) => {
-      assert.equal(toolResults(context).interrupted.error, true);
-      return fauxAssistantMessage(githubCall("get_issue", repo, 1, "recovered-call"), { stopReason: "toolUse" });
-    }, (context) => {
-      assert.deepEqual(toolResults(context)["recovered-call"], { error: true, output: "这次问答的 GitHub 查询授权已失效。" });
-      return fauxAssistantMessage("recovered without GitHub");
-    }], async (agent) => {
-      assert.equal(await agent.ask(request), "recovered without GitHub");
-    }, { fetcher: async () => { afterRestart++; return Response.json(fakeIssue(1)); } });
-    assert.equal(beforeRestart, 1);
-    assert.equal(afterRestart, 0);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test("message requests deduplicate across restart and keep messages and users separate", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "discord-ask-"));
-  const statePath = join(directory, "agent.sqlite3");
-  const request = {
-    mode: "repository" as const,
-    sessionKey: "guild:channel:user:scope:message-1",
-    requestId: "message-1",
-    question: "What's new?",
-    repos: ["owner/project"],
-    snapshot: { fetchedAt, repositories: [{ repo: "owner/project", events: [] }] },
-    replyHistory: [],
-    signal: AbortSignal.timeout(10_000),
-  };
-  try {
-    await withAgent(statePath, [fauxAssistantMessage([fauxText("first answer")])], async (agent) => {
-      assert.equal(await agent.ask(request), "first answer");
-    });
-    const isolatedAnswer: FauxResponseFactory = (context) => {
-      assert.equal(context.messages.filter((message) => message.role === "user").length, 1);
-      assert.doesNotMatch(JSON.stringify(context.messages), /first answer/);
-      return fauxAssistantMessage([fauxText("isolated answer")]);
-    };
-    await withAgent(statePath, [isolatedAnswer, isolatedAnswer], async (agent) => {
-      assert.equal(await agent.ask(request), "first answer");
-      assert.equal(await agent.ask({
-        ...request, sessionKey: "guild:channel:user:scope:message-2", requestId: "message-2", question: "Any more details?",
-      }), "isolated answer");
-      assert.equal(await agent.ask({ ...request, sessionKey: "guild:channel:other-user:scope:message-1" }), "isolated answer");
-    });
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test("general ask persists and replays only the question and history with no GitHub snapshot or tools", async (context) => {
-  const directory = await mkdtemp(join(tmpdir(), "discord-ask-general-"));
-  context.after(() => rm(directory, { recursive: true, force: true }));
-  const statePath = join(directory, "agent.sqlite3");
-  const started = Promise.withResolvers<void>();
-  const answer = Promise.withResolvers<void>();
-  const request = {
-    mode: "general" as const,
-    sessionKey: "guild:channel:user:general:question", requestId: "question", question: "请解释递归。",
-    replyHistory: [{ authorType: "bot" as const, authorId: "bot", messageId: "prior", content: "前文介绍了函数。" }],
-    signal: AbortSignal.timeout(10_000),
-  };
-  let gets = 0;
-  const github = { fetcher: async () => { gets++; return Response.json(fakeIssue(1)); } };
-  await withAgent(statePath, [async (context, _options, _state, model) => {
-    assert.equal(model.id, modelRefs.ask.modelId);
-    const input = context.messages.findLast(({ role }) => role === "user")?.content;
-    assert.equal(typeof input, "string");
-    assert.deepEqual(JSON.parse(String(input)), { question: request.question, replyHistory: request.replyHistory });
-    const system = context.messages.filter((message) => message.role === "system");
-    assert.deepEqual(system.flatMap(({ toolsAdded }) => toolsAdded ?? []), []);
-    assert.match(JSON.stringify(system), /本频道无法查询或核实 GitHub/);
-    started.resolve();
-    await answer.promise;
-    return fauxAssistantMessage("递归是函数调用自身。");
-  }], async (agent) => {
-    const original = agent.ask(request);
-    try {
-      await Promise.race([started.promise, original]);
-      const controller = new AbortController();
-      const replay = agent.ask({ ...request, signal: controller.signal, onCancellation: () => assert.fail("replay canceled the original") });
-      const canceledReplay = assert.rejects(replay, { name: "AbortError" });
-      await assert.rejects(agent.ask({ ...request, requestId: "same-session-busy" }), ConversationBusy);
-      controller.abort();
-      await canceledReplay;
-    } finally {
-      answer.resolve();
-      assert.equal(await original, "递归是函数调用自身。");
-    }
-  }, github);
-  await withAgent(statePath, [() => assert.fail("a settled general request must replay from SQLite")], async (agent) => {
-    assert.equal(await agent.ask(request), "递归是函数调用自身。");
-  }, github);
-  assert.equal(gets, 0);
-});
-
-test("stores independent keyed sessions and replaces a missing legacy conversation without affecting other keys", async ({ mock }) => {
-  const directory = await mkdtemp(join(tmpdir(), "discord-session-index-"));
-  const statePath = join(directory, "agent.sqlite3");
-  const legacySession = "guild:channel:user:scope:legacy";
-  const missingSession = "guild:channel:user:scope:missing";
-  const missingId = 100_000 as ConversationId;
-  const newSession = "guild:channel:user:scope:new";
-  const warn = mock.method(console, "warn", () => {});
-  const legacyIndex = defineDoc<Record<string, ConversationId>>({
-    kind: "discord.ask-conversations", version: 1, scope: "conversation", history: "latest", fork: "initial",
-    initial: () => ({}), checkpointWhen: () => false,
-  });
-  try {
-    const storage = await openNodeSqliteStorage(statePath);
-    const harness = await Harness.open(storage, { models: createModels(), registry: createRegistry() }, BACKGROUND_CONTEXT);
-    let previousId: ConversationId;
-    try {
-      const root = await harness.root(BACKGROUND_CONTEXT);
-      previousId = await root.commit(async (tx) => {
-        const index = await tx.doc(legacyIndex, root.id);
-        const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
-        index[legacySession] = id;
-        index[missingSession] = missingId;
-        return id;
-      }, BACKGROUND_CONTEXT);
-    } finally {
-      await harness.close(BACKGROUND_CONTEXT);
-    }
-
-    await withAgent(statePath, [fauxAssistantMessage("Recovered"), fauxAssistantMessage("Existing"), fauxAssistantMessage("New")], async (agent) => {
-      const request = {
-        mode: "repository" as const,
-        question: "What changed?",
-        repos: ["owner/project"],
-        snapshot: { fetchedAt, repositories: [{ repo: "owner/project", events: [] }] },
-        replyHistory: [],
-        signal: AbortSignal.timeout(10_000),
-      };
-      assert.equal(await agent.ask({ ...request, sessionKey: missingSession, requestId: "missing" }), "Recovered");
-      assert.equal(await agent.ask({ ...request, sessionKey: legacySession, requestId: "legacy" }), "Existing");
-      assert.equal(await agent.ask({ ...request, sessionKey: newSession, requestId: "new" }), "New");
-      assert.equal(await agent.ask({ ...request, sessionKey: missingSession, requestId: "missing" }), "Recovered");
-    });
-    assert.equal(warn.mock.callCount(), 1);
-    assert.ok(String(warn.mock.calls[0].arguments[0]).includes(missingSession));
-
-    const db = new DatabaseSync(statePath, { readOnly: true });
-    try {
-      const rows = db.prepare(`
-        SELECT json_extract(documents.key_value, '$') AS key, document_revisions.content AS content
-        FROM documents JOIN document_revisions ON documents.id = document_revisions.document_id
-        WHERE documents.kind = ? AND documents.family = 1
-        ORDER BY documents.key_value
-      `).all(JSON.stringify("discord.session-conversation"));
-      assert.deepEqual(rows.map(({ key }) => key), [legacySession, missingSession, newSession]);
-      const ids = rows.map(({ content }) => JSON.parse(String(content)).id);
-      assert.equal(ids[0], previousId);
-      assert.ok(!ids.includes(missingId));
-      assert.equal(new Set(ids).size, 3);
-    } finally {
-      db.close();
-    }
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
 });
 
 test("upgrades a v1 Durable SQLite layout once and replays settled Q&A and announcements", async (context) => {
@@ -628,11 +298,10 @@ test("upgrades a v1 Durable SQLite layout once and replays settled Q&A and annou
   context.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, "agent.sqlite3");
   const signal = AbortSignal.timeout(10_000);
-  const question = githubQuestion("upgrade-ask", "owner/project", signal);
   const batch = { batchId: "upgrade-batch", attempt: 1, kind: "announce" as const };
   const summary = { ...batch, requestId: "announcement:upgrade-batch:1", repo: "owner/project", events: [], signal };
   await withAgent(path, [fauxAssistantMessage("saved answer"), fauxAssistantMessage("saved summary")], async (agent) => {
-    assert.equal(await agent.ask(question), "saved answer");
+    assert.equal(await dialogueAnswer(agent, "upgrade-dialogue", "saved question", signal), "saved answer");
     assert.equal(await agent.summarize(summary), "saved summary");
   });
 
@@ -648,7 +317,7 @@ test("upgrades a v1 Durable SQLite layout once and replays settled Q&A and annou
 
   for (let restart = 0; restart < 2; restart++) {
     await withAgent(path, [() => assert.fail("settled Durable work was already generated")], async (agent) => {
-      assert.equal(await agent.ask(question), "saved answer");
+      assert.equal(await dialogueAnswer(agent, "upgrade-dialogue", "saved question", signal), "saved answer");
       assert.deepEqual(await agent.inspectGeneration(batch, signal), { status: "settled", content: "saved summary" });
       assert.equal(await agent.summarize(summary), "saved summary");
     });
@@ -1402,11 +1071,7 @@ test("the shared agent announces only new events and retries a saved Discord sen
       assert.equal(model.id, modelRefs.ask.modelId);
       const input = context.messages.findLast(({ role }) => role === "user")?.content;
       assert.ok(typeof input === "string");
-      assert.deepEqual(JSON.parse(input), {
-        question: "What changed?",
-        githubSnapshot: snapshot,
-        replyHistory: [{ authorType: "user", authorId: "user", messageId: "message-1", content: "Earlier question" }],
-      });
+      assert.equal(input, "What changed?");
       assert.doesNotMatch(JSON.stringify(context.messages), /project announcement/);
       return fauxAssistantMessage([fauxText("project answer")]);
     };
@@ -1421,16 +1086,7 @@ test("the shared agent announces only new events and retries a saved Discord sen
       });
       try {
         await feed.tick(snapshot, signal);
-        assert.equal(await agent.ask({
-          mode: "repository",
-          sessionKey: "guild:channel:user:scope:message-2",
-          requestId: "message-2",
-          question: "What changed?",
-          repos: [repo],
-          snapshot,
-          replyHistory: [{ authorType: "user", authorId: "user", messageId: "message-1", content: "Earlier question" }],
-          signal,
-        }), "project answer");
+        assert.equal(await dialogueAnswer(agent, "message-2", "What changed?", signal), "project answer");
       } finally {
         feed.close();
       }

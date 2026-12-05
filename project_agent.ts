@@ -1,13 +1,13 @@
 import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
-import { AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, Harness, LiveDoc, type ConversationId, type SubmissionDraft, type SubmissionId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
+import { AssistantEntry, configure, createRegistry, defineDocFamily, Harness, type ConversationId, type SubmissionDraft, type SubmissionId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Models } from "@earendil-works/pi-ai/models";
 import { readFileSync } from "node:fs";
 import type { Handoff } from "./durable_handoff.ts";
 import type { BotModelRefs } from "./bot_models.ts";
-import { githubAskTools, type GitHubAskScope } from "./github_ask_tools.ts";
+import { DialogueProjection, dialogueExtension, type DialogueAgent, type ExtendDialogueTools, type createDialogueBuckets } from "./dialogue_bucket.ts";
 import { cancelGitHubBody, fetchGitHubResponse, githubHeaders, githubText, readGitHubJson, type GitHubRestOptions } from "./github_rest.ts";
-import { projectInstructions, type ProjectPrompts, type ProjectPurpose } from "./project_prompts.ts";
+import { projectInstructions, type ProjectPrompts } from "./project_prompts.ts";
 
 export type ProjectEvent = {
   id: string;
@@ -41,6 +41,8 @@ export type ProjectSnapshot = {
 type AgentOptions = {
   statePath: string; models: Models; modelRefs: BotModelRefs; prompts: ProjectPrompts;
   github?: GitHubRestOptions;
+  dialogue?: () => ReturnType<typeof createDialogueBuckets> | undefined;
+  extendDialogueTools?: ExtendDialogueTools;
 };
 type AgentRequest = { requestId: string; signal: AbortSignal };
 type BatchAttempt = { batchId: string; attempt: number };
@@ -58,21 +60,12 @@ function generationSessionKey(generation: SummaryGeneration) {
   const { batchId, attempt } = generation;
   return generation.kind === "announce" ? `announce:batch:${batchId}:${attempt}` : `digest:${generation.channelId}:${batchId}:${attempt}`;
 }
-export type ReplyHistoryEntry = { authorType: "user" | "bot"; authorId: string; messageId: string; content: string };
-type AskInput = { question: string; replyHistory: ReplyHistoryEntry[]; githubSnapshot?: ProjectSnapshot };
 type AnnouncementInput = { repository: string; newEvents: ProjectEvent[] };
 type DigestInput = {
   eventType: ProjectEvent["type"];
   newEvents: DigestEvent[];
   omitted?: { total: number; byRepository: { repo: string; count: number; url: string }[] };
 };
-type AskRequest = AgentRequest & {
-  sessionKey: string;
-  question: string;
-  replyHistory: ReplyHistoryEntry[];
-  // Lets the caller report the deadline before the conversation confirms it is idle.
-  onCancellation?(stop: () => Promise<void>): void;
-} & ({ mode: "repository"; snapshot: ProjectSnapshot; repos: readonly string[] } | { mode: "general" });
 export type SummarizeRequest = BatchRequest & {
   repo: string;
   events: ProjectEvent[];
@@ -332,16 +325,6 @@ async function summaryText(tx: Tx, result: SubmissionRecord) {
     .map((part) => part.text).join("\n").trim() || null;
 }
 
-const LegacyConversations = defineDoc<Record<string, ConversationId>>({
-  kind: "discord.ask-conversations",
-  version: 1,
-  scope: "conversation",
-  history: "latest",
-  fork: "initial",
-  initial: () => ({}),
-  checkpointWhen: () => false,
-});
-
 const SessionConversation = defineDocFamily<{ id: ConversationId | null }, null>({
   kind: "discord.session-conversation",
   version: 1,
@@ -351,11 +334,10 @@ const SessionConversation = defineDocFamily<{ id: ConversationId | null }, null>
   checkpointWhen: () => true,
 });
 
-export async function openProjectAgent({ statePath, models, modelRefs, prompts, github }: AgentOptions) {
+export async function openProjectAgent({ statePath, models, modelRefs, prompts, github, dialogue, extendDialogueTools }: AgentOptions) {
   const host = new AbortController();
-  const scopes = new Map<ConversationId, GitHubAskScope>();
   const summaryAdmissions = new Map<string, Promise<SubmissionId>>();
-  const { extension, tools } = githubAskTools(scopes, host.signal, github);
+  const extension = dialogueExtension(projectInstructions(prompts, "dialogue"), dialogue ?? (() => undefined), host.signal, github, extendDialogueTools);
   const registry = createRegistry();
   registry.install(extension);
   const storage = await openNodeSqliteStorage(statePath);
@@ -366,131 +348,74 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
     await storage.close(BACKGROUND_CONTEXT).catch(() => {});
     throw error;
   }
-  const { root, legacyConversations } = await (async () => {
+  const root = await (async () => {
     try {
       const root = await harness.root(BACKGROUND_CONTEXT);
-      const legacyConversations = await harness.snapshot(LegacyConversations, root.id, BACKGROUND_CONTEXT);
-      harness.resume();
-      return { root, legacyConversations };
+      if (!dialogue) harness.resume();
+      return root;
     } catch (error) {
       await harness.close(BACKGROUND_CONTEXT).catch(() => {});
       throw error;
     }
   })();
 
-  async function stopAsk(conversationId: ConversationId, submissionId: SubmissionId) {
-    const context = BACKGROUND_CONTEXT;
-    const submission = await harness.submission(submissionId, context);
-    if (await submission?.abort(context) !== "already_placed") return;
-    for (;;) {
-      const live = await harness.snapshot(LiveDoc, conversationId, context);
-      if (!live?.run?.inputs.includes(submissionId)) return;
-      const { taskId } = live.run;
-      // Abort only this generation, even if a later request has started by the time the abort runs.
-      await harness.abortTask(taskId, context);
-      await harness.waitForTask(taskId, context);
-    }
-  }
-
-  async function run({ sessionKey, requestId, input, signal, purpose, ask }: AgentRequest & {
-    sessionKey: string;
-    input: AskInput | Handoff | (() => Promise<AnnouncementInput | DigestInput>);
-    purpose: ProjectPurpose | "handoff";
-    ask?: Pick<AskRequest, "onCancellation"> & { repos?: readonly string[] };
-  }) {
-    const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
-    const configuration = {
-      model: modelRefs[purpose === "ask-general" || purpose === "handoff" ? "ask" : purpose],
-      instructions: purpose === "handoff" ? readFileSync(new URL("./prompts/durable-handoff.md", import.meta.url), "utf8").trim() :
-        projectInstructions(prompts, purpose),
-      extensions: ask?.repos ? [extension] : [], tools: ask?.repos ? tools : [],
-    };
-    const id = await root.commit(async (tx) => {
+  async function openConversation(sessionKey: string, configuration: Parameters<typeof configure>[2], context: Context) {
+    const id = await root.commit(async tx => {
       const session = await tx.doc(SessionConversation, sessionKey, null);
       if (session.id) return session.id;
-      if (purpose === "ask" && legacyConversations && Object.hasOwn(legacyConversations, sessionKey)) {
-        const legacyId = legacyConversations[sessionKey];
-        if (Number.isSafeInteger(legacyId) && legacyId > root.id && await tx.conversation(legacyId)) {
-          session.id = legacyId;
-          return legacyId;
-        }
-        console.warn(`Pi Durable 旧会话索引指向不存在的会话 (${sessionKey})`);
-      }
       const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
-      // A reattached batch keeps the configuration stored with its attempt.
-      if (!ask) await configure(tx, id, configuration);
+      await configure(tx, id, configuration);
       session.id = id;
       return id;
     }, context);
     const conversation = await harness.conversation(id, context);
     if (!conversation) throw new Error("找不到对应的 Pi Durable 会话");
-    const draft = (value: AskInput | Handoff | AnnouncementInput | DigestInput): SubmissionDraft => ({
+    return conversation;
+  }
+
+  async function run({ sessionKey, requestId, input, signal, purpose }: AgentRequest & {
+    sessionKey: string;
+    input: Handoff | (() => Promise<AnnouncementInput | DigestInput>);
+    purpose: "announce" | "digest" | "handoff";
+  }) {
+    const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
+    const conversation = await openConversation(sessionKey, {
+      model: modelRefs[purpose === "handoff" ? "ask" : purpose],
+      instructions: purpose === "handoff" ? readFileSync(new URL("./prompts/durable-handoff.md", import.meta.url), "utf8").trim() :
+        projectInstructions(prompts, purpose),
+      extensions: [], tools: [],
+    }, context);
+    const id = conversation.id;
+    const draft = (value: Handoff | AnnouncementInput | DigestInput): SubmissionDraft => ({
       type: "input", requestId, whenBusy: "reject", content: JSON.stringify(value),
     });
-    const lifetime = new AbortController();
-    let scope: GitHubAskScope | undefined;
-    let admittedSubmissionId: SubmissionId | undefined;
-    try {
-      let submission;
-      if (typeof input !== "function") {
-        const repos = ask?.repos && new Set(ask.repos.map((repo) => repo.toLowerCase()));
-        const submissionId = await conversation.commit(async (tx) => {
-          const existing = await tx.submissionByRequest(id, requestId);
-          if (existing) return existing.id;
-          const submissionId = await conversation.admit(tx, draft(input));
-          await configure(tx, id, configuration);
-          signal.throwIfAborted();
-          admittedSubmissionId = submissionId;
-          if (repos) {
-            // The run can start on publication, before commit() returns to this caller.
-            scope = { submissionId, repos, signal: AbortSignal.any([signal, lifetime.signal]), gets: 0 };
-            scopes.set(id, scope);
-          }
-          return submissionId;
-        }, context);
-        submission = await harness.submission(submissionId, context);
-        if (!submission) throw new Error("找不到对应的 Pi Durable 提交");
-      } else {
+    signal.throwIfAborted();
+    const key = `${id}:${requestId}`;
+    const pending = summaryAdmissions.get(key);
+    let submissionId: SubmissionId;
+    if (pending) {
+      submissionId = await awaitWithContext(pending, context);
+    } else {
+      // The first caller owns preparation. Other callers can stop waiting independently.
+      const admission = Promise.resolve().then(async () => {
+        const existingId = await conversation.commit(async (tx) => (await tx.submissionByRequest(id, requestId))?.id, context);
+        if (existingId !== undefined) return existingId;
+        const value = typeof input === "function" ? await input() : input;
         signal.throwIfAborted();
-        const key = `${id}:${requestId}`;
-        const pending = summaryAdmissions.get(key);
-        let submissionId: SubmissionId;
-        if (pending) {
-          submissionId = await awaitWithContext(pending, context);
-        } else {
-          // The first caller owns preparation. Other callers can stop waiting independently.
-          const admission = Promise.resolve().then(async () => {
-            const existingId = await conversation.commit(async (tx) => (await tx.submissionByRequest(id, requestId))?.id, context);
-            if (existingId !== undefined) return existingId;
-            const value = await input();
-            signal.throwIfAborted();
-            return (await conversation.submit(draft(value), context)).id;
-          });
-          summaryAdmissions.set(key, admission);
-          try {
-            submissionId = await admission;
-          } finally {
-            if (summaryAdmissions.get(key) === admission) summaryAdmissions.delete(key);
-          }
-        }
-        submission = await harness.submission(submissionId, context);
-        if (!submission) throw new Error("找不到对应的 Pi Durable 提交");
+        return (await conversation.submit(draft(value), context)).id;
+      });
+      summaryAdmissions.set(key, admission);
+      try {
+        submissionId = await admission;
+      } finally {
+        if (summaryAdmissions.get(key) === admission) summaryAdmissions.delete(key);
       }
-      const result = await submission.wait(context);
-      signal.throwIfAborted();
-      return await conversation.commit((tx) => summaryText(tx, result), context);
-    } catch (error) {
-      if (signal.aborted && admittedSubmissionId !== undefined) {
-        const submissionId = admittedSubmissionId;
-        const stop = () => stopAsk(id, submissionId);
-        if (ask?.onCancellation) ask.onCancellation(stop);
-        else await stop();
-      }
-      throw error;
-    } finally {
-      lifetime.abort();
-      if (scope && scopes.get(id) === scope) scopes.delete(id);
     }
+    const submission = await harness.submission(submissionId, context);
+    if (!submission) throw new Error("找不到对应的 Pi Durable 提交");
+    const result = await submission.wait(context);
+    signal.throwIfAborted();
+    return await conversation.commit((tx) => summaryText(tx, result), context);
   }
 
   async function findGeneration(generation: SummaryGeneration, context: Context) {
@@ -507,15 +432,32 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
       return run({ requestId, sessionKey: requestId, input: redactedHandoff, purpose: "handoff",
         signal: AbortSignal.any([host.signal, signal]) });
     },
-    ask: (request: AskRequest) => {
-      const { question, replyHistory, onCancellation } = request;
-      const repository = request.mode === "repository";
-      return run({
-        ...request,
-        input: repository ? { question, githubSnapshot: request.snapshot, replyHistory } : { question, replyHistory },
-        purpose: repository ? "ask" : "ask-general",
-        ask: { repos: repository ? request.repos : undefined, onCancellation },
-      });
+    resume: () => harness.resume(),
+    async openDialogue(key: string, signal: AbortSignal) {
+      return (await openConversation("dialogue:" + key, {
+        model: modelRefs.ask, extensions: [extension], tools: extension.tools ?? [],
+      }, withAbortSignal(AbortSignal.any([signal, host.signal]), BACKGROUND_CONTEXT))).id;
+    },
+    async runDialogue(id, requestId, content, project, onAdmitted, signal) {
+      const context = withAbortSignal(AbortSignal.any([signal, host.signal]), BACKGROUND_CONTEXT);
+      const conversation = await harness.conversation(id, context);
+      if (!conversation) throw new Error("dialogue_conversation_missing");
+      let submissionId = await conversation.commit(async tx => (await tx.submissionByRequest(id, requestId))?.id, context);
+      if (submissionId === undefined) {
+        const projection = await project();
+        submissionId = await conversation.commit(async tx => {
+          const existing = await tx.submissionByRequest(id, requestId);
+          if (existing) return existing.id;
+          const admitted = await conversation.admit(tx, { type: "input", requestId, content, whenBusy: "followUp" });
+          Object.assign(await tx.doc(DialogueProjection, id), projection, { submissionId: admitted });
+          return admitted;
+        }, context);
+      }
+      onAdmitted(submissionId);
+      const submission = await harness.submission(submissionId, context);
+      if (!submission) throw new Error("dialogue_submission_missing");
+      const result = await submission.wait(context);
+      return await conversation.commit(tx => summaryText(tx, result), context);
     },
     summarize: ({ repo, events, batchId, attempt, lookupDetails = false, ...request }: SummarizeRequest) => run({
       ...request,
@@ -564,7 +506,7 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
       host.abort();
       return harness.close(BACKGROUND_CONTEXT);
     },
-  };
+  } satisfies DialogueAgent & Record<string, unknown>;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {

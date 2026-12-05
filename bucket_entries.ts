@@ -75,23 +75,8 @@ export function rebuildBucketLedgerIndex(db: DatabaseSync) {
   }
 }
 
-const separator = "[\\s`\\p{Cc}\\p{Cf}]*";
-const ignorable = /[\s`\p{Cc}\p{Cf}]/gu;
-
 export function redactBucketText(text: string, secrets: ReturnType<BucketSecrets>) {
-  if (!secrets) return "[REDACTED]";
-  const normalized = text.normalize("NFKC");
-  const splitSecrets = [...new Set(secrets.map((secret) => secret.normalize("NFKC").replace(ignorable, "")))]
-    .filter(Boolean).sort((left, right) => right.length - left.length)
-    .map((secret) => [...secret].map((character) => character.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(separator));
-  if (splitSecrets.length) {
-    const splitPattern = new RegExp(splitSecrets.join("|"), "gu");
-    const clean = text.replace(splitPattern, "[REDACTED]");
-    const normalizedClean = normalized.replace(splitPattern, "[REDACTED]");
-    // Preserve the original text unless Unicode normalization is needed to remove a secret.
-    text = normalizedClean === clean.normalize("NFKC") ? clean : normalizedClean;
-  }
-  return (redact(text, secrets) as string).toWellFormed();
+  return secrets ? (redact(text, secrets) as string).toWellFormed() : "[REDACTED]";
 }
 
 export function sanitizeBucketEntry({ text, ...entry }: BucketEntry, secrets: ReturnType<BucketSecrets>): BucketEntry {

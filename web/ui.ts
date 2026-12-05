@@ -702,14 +702,21 @@ function splitView(owner, initial, bucket) {
   let listView;
   let filter;
   let moveFocus = false;
-  function select(ref) {
+  function select(ref, dialogue) {
     if (ref === selected) return;
     closeRaw(false);
     detail?.dispose();
     detail = scope();
     selected = ref;
     listView?.redraw();
-    if (bucket) showBucket(detail, detailHost, ref);
+    if (dialogue) {
+      const chat = el("div", null, "compact");
+      detailHost.replaceChildren(el("h2", "频道对话 · " + dialogue.hour),
+        el("p", [dialogue.parentChannelId, ...(dialogue.allowedRepos ?? [])].join(" · "), "mono muted"), chat);
+      remoteList(detail, chat, "dialogue-buckets/" + encodeURIComponent(ref) + "/transcript", {}, {
+        name: "频道对话记录", render: transcriptRow,
+      });
+    } else if (bucket) showBucket(detail, detailHost, ref);
     else showTransaction(detail, detailHost, ref);
     if (moveFocus) {
       detailHost.tabIndex = -1;
@@ -722,14 +729,27 @@ function splitView(owner, initial, bucket) {
     filter = key;
     list?.dispose();
     list = scope();
-    listView = remoteList(list, listHost, path, bucket ? {} : { status: key }, {
-      size: bucket ? 24 : 30, rowHeight: bucket ? 126 : 172, name, fitShortList: !bucket,
-      render: (item) => (bucket ? bucketRow : transactionRow)(item, selected, select),
-    });
+    if (key === "dialogue") {
+      listView = remoteList(list, listHost, "dialogue-buckets", {}, { name: "频道对话 Bucket", size: 24, rowHeight: 126,
+        render: item => {
+          const card = box("article", "card", el("h3", item.hour, "mono"),
+            el("p", [item.parentChannelId, ...(item.allowedRepos ?? [])].join(" · "), "mono muted"),
+            actions(button("查看频道对话", () => select(item.ref, item))));
+          if (selected === item.ref) card.setAttribute("aria-current", "true");
+          return card;
+        },
+      });
+    } else {
+      listView = remoteList(list, listHost, path, bucket ? {} : { status: key }, {
+        size: bucket ? 24 : 30, rowHeight: bucket ? 126 : 172, name, fitShortList: !bucket,
+        render: item => (bucket ? bucketRow : transactionRow)(item, selected, select),
+      });
+    }
   }
   owner.refreshers.add(() => { list?.refresh(); detail?.refresh(); });
   owner.cleanups.push(() => { list?.dispose(); detail?.dispose(); });
-  if (!bucket) listPanel.append(filters([["all", "全部"], ...["active", "running", "queued", "waiting", "completed"].map((key) => [key, label(key)])], "all", load, "事务状态"));
+  if (bucket) listPanel.append(filters([["all", "控制面总账与历史会话"], ["dialogue", "频道对话 Bucket"]], "all", load, "Bucket 类型"));
+  else listPanel.append(filters([["all", "全部"], ...["active", "running", "queued", "waiting", "completed"].map((key) => [key, label(key)])], "all", load, "事务状态"));
   listPanel.append(listHost);
   load("all");
   if (initial) select(initial);

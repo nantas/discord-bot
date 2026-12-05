@@ -9,7 +9,7 @@ export type NoticeLifecycle = "open" | "resolved" | "invalidated" | "superseded"
 export type HumanNotice = {
   kind: "approval" | "blocker" | "phase-handoff" | "notify"; object: ObjectMeta;
   disposition: NoticeDisposition; lifecycle: NoticeLifecycle; badge: string; summary: string; handoff?: Handoff;
-  transactionId?: string; approvalId?: string; phase?: string; waitingReason?: string
+  transactionId?: string; approvalId?: string; handoffKey?: string; phase?: string; waitingReason?: string
 };
 export type PresentationSlot = {
   pending_sync?: number;

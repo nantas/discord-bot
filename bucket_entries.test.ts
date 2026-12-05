@@ -232,8 +232,10 @@ test("real lifecycle commits write scoped entries and leave heartbeats and stand
   const currentToken = f.store.issueToken(complete);
   assert.deepEqual(f.store.callback(complete, currentToken, "heartbeat", "after-finish", "heartbeat-payload", () => assert.fail("completed heartbeat")),
     { phase: "完成", status: "completed", version: complete.version, leaseUntil: null });
-  assert.equal(await f.agent.ask({ mode: "general", sessionKey: "ask:synthetic", requestId: "ask-one", question: "Standalone question",
-    replyHistory: [], signal: AbortSignal.timeout(5_000) }), "Standalone answer");
+  const signal = AbortSignal.timeout(5_000);
+  const dialogue = await f.agent.openDialogue("synthetic", signal);
+  assert.equal(await f.agent.runDialogue(dialogue, "dialogue:one", "Standalone question", async () => ({ requestId: "dialogue:one",
+    submissionId: null, scope: "", protocols: "", ledger: "", rollover: "", replyTarget: "" }), () => {}, signal), "Standalone answer");
   await f.runtime.processOnce();
   assert.deepEqual(f.bucketRows(), []);
   assert.deepEqual(f.entries(), entries);

@@ -45,6 +45,7 @@ type Listener = { host: "127.0.0.1"; port: number };
 type ControlPlane = {
   version: 1;
   bucketSeconds: 3600;
+  channels?: Record<string, { directChat?: boolean }>;
   discordPresentation: { mode: "daily" | "channel"; timezone: string; mentionApprovers?: boolean; hourlyThreads: { enabled: boolean } };
   webListener: Listener;
   callbackListener: Listener;
@@ -316,6 +317,9 @@ export function readNativeConfig(path: string) {
   const globalFile = readLayerFile(instance.globalConfig, "全局配置");
   const global = parseLayer<ControlPlane>(globalFile.text, "control-plane", "全局配置");
   validateControlPlane(global);
+  for (const alias of Object.keys(global.channels ?? {})) {
+    if (!Object.hasOwn(instance.discord.channelIds, alias)) throw new Error(`全局配置引用未知 Discord 频道别名：${alias}`);
+  }
 
   const workflows = new Map<string, Workflow & { configRevision: string }>();
   const files = new Set([globalFile.canonical]);

@@ -1216,9 +1216,9 @@ test("Discord approval mentions carry notes, reasons and free replies through to
       if (decision === "reply") {
         await assert.rejects(f.runtime.discordReply(approvalId, undefined, actor, { decision, evidence: "empty", reason: "  " }), /invalid_approval_reply/);
       }
-      const handler = createMentionHandler({ guildId: guild, subscriptions: new Map(), askChannels: new Set(),
-        shutdown: new AbortController().signal, fetchActivity: async () => assert.fail("unexpected activity"),
-        fetchMessage: async () => assert.fail("unexpected fetch"), ask: async () => assert.fail("unexpected question"),
+      const handler = createMentionHandler({ guildId: guild, allowedReposAt: () => [], directChat: new Set(["channel"]),
+        isDedicatedThread: () => false, shutdown: new AbortController().signal,
+        fetchMessage: async () => assert.fail("unexpected fetch"), accept: async () => assert.fail("unexpected dialogue"),
         onError: assert.fail, onApproval: async (command, message) => {
           const result = await f.runtime.discordReply(command.approvalId, undefined,
             { guildId: message.guildId, id: message.author.id, bot: message.author.bot ?? false },
@@ -1229,7 +1229,7 @@ test("Discord approval mentions carry notes, reasons and free replies through to
       const responses: string[] = [];
       await handler({ id: "answer", guildId: guild, channelId: "channel", author: { id: actor.id, bot: false },
         content: `<@99> ${decision} ${approvalId} ${reason}`, webhookId: null, system: false, type: MessageType.Default, reference: null }, "99", {
-        sendTyping: async () => {}, sendPart: async ({ content }) => { responses.push(content!); return { id: "receipt" }; },
+        sendPart: async ({ content }) => { responses.push(content!); return { id: "receipt" }; },
       });
       assert.deepEqual(responses, [response]);
       await f.runtime.processOnce();

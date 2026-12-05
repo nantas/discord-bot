@@ -347,6 +347,18 @@ export async function startWebConsole(options: WebConsoleOptions) {
         if (!queryAllowed(params, pageKeys)) return error(response, 400, "invalid_view_parameters");
         return sendPage(response, params, "buckets", 1, reader.buckets);
       }
+      if (path === "/v1/view/dialogue-buckets") {
+        if (!queryAllowed(params, pageKeys)) return error(response, 400, "invalid_view_parameters");
+        return sendPage(response, params, "dialogue-buckets", 1, reader.dialogueBuckets);
+      }
+      const dialogueView = /^\/v1\/view\/dialogue-buckets\/([^/]+)\/transcript$/.exec(path);
+      if (dialogueView) {
+        const ref = decodedId(dialogueView[1]);
+        if (!ref || !queryAllowed(params, pageKeys)) return error(response, 400, "invalid_view_parameters");
+        const id = reader.resolveRef("dialogue-buckets", ref);
+        if (!id || !/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) return error(response, 404, "not_found");
+        return sendPage(response, params, `dialogue-buckets:${id}`, 2, page => reader.dialogueTranscript(Number(id), page));
+      }
       if (path.startsWith("/v1/view/raw/")) {
         const match = /^\/v1\/view\/raw\/([^/]+)\/([^/]+)$/.exec(path);
         const kind = match?.[1] ?? "";

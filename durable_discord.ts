@@ -306,13 +306,13 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     await withSlot(slotKey, async () => {
       if (store.effect(key)?.receipt && !store.pendingPresentation(key)) return;
       const prior = store.getPresentationSlot(slotKey);
-      const digest = stableKey(JSON.stringify({ ...notice, transactionId: undefined }));
+      const digest = stableKey(JSON.stringify({ ...notice, transactionId: undefined, handoffKey: undefined }));
       const txId = notice.transactionId ?? null;
       if (prior?.digest === digest && JSON.parse(prior.last_notice_json).lifecycle === notice.lifecycle) {
         store.events.atomic(() => {
           store.beginEffect(key, txId, "discord-edit", target);
-          if (notice.kind === "phase-handoff" && JSON.parse(prior.last_notice_json).transactionId !== notice.transactionId) {
-            retired = store.upsertPresentationSlot({...prior, last_notice_json: JSON.stringify(notice), updated_at: store.now()});
+          if (notice.kind === "phase-handoff" && prior.last_notice_json !== JSON.stringify(notice)) {
+            retired = store.upsertPresentationSlot({ ...prior, last_notice_json: JSON.stringify(notice), updated_at: store.now() });
           }
           store.finishEffect(key, "unchanged");
           store.completePresentation(key);
@@ -367,7 +367,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       await present(item.handoffKey, channelId(workflow), {
         kind: "phase-handoff", ...noticeDisposition("phase-handoff", item.handoff), lifecycle: "open",
         object: objectMeta(tx.ref, tx.objectTitle), summary: item.handoff.summary, handoff: item.handoff,
-        transactionId: tx.transactionId, phase: item.phase,
+        transactionId: tx.transactionId, phase: item.phase, handoffKey: item.handoffKey,
       }, undefined, signal);
     },
     async notify(intent, workflow, signal) {
@@ -510,6 +510,41 @@ export function discordPresentationPort(client: Pick<Client, "rest" | "user">): 
     },
   };
 }
+
+export function resolveReplyTargetContext(store: DurableStore, channel: string, message: string, allowedRepos: readonly string[]) {
+  const db = store.events.db;
+  const slots = db.prepare(`SELECT last_notice_json FROM presentation_slots s
+    WHERE s.thread_id = ? AND s.message_id = ? AND EXISTS (
+      SELECT 1 FROM discord_message_mappings m WHERE m.channel_id = s.thread_id AND m.message_id = s.message_id
+    ) LIMIT 2`).all(channel, message);
+  if (slots.length !== 1) return;
+  const notice = JSON.parse(String(slots[0].last_notice_json)) as HumanNotice;
+  const tx = notice.transactionId ? store.transaction(notice.transactionId) : undefined;
+  const repository = notice.object.repository.toLowerCase();
+  if (!allowedRepos.includes(repository) || (notice.transactionId && (!tx ||
+    tx.ref.repository.fullName.toLowerCase() !== repository || tx.ref.object.kind !== notice.object.kind ||
+    tx.ref.object.number !== notice.object.number))) return;
+  const approval = notice.approvalId ? store.approval(notice.approvalId) : undefined;
+  if (notice.kind === "approval" && (!approval || !tx || approval.transactionId !== tx.transactionId)) return;
+  // For older slots, the exact presentation receipt identifies the handoff row.
+  const handoffs = notice.kind === "phase-handoff" && tx ? db.prepare(`SELECT h.status, h.phase, h.handoff FROM phase_handoffs h
+    WHERE h.transactionId = ? AND h.phase = ? AND (h.handoffKey = ? OR (? IS NULL AND EXISTS (
+      SELECT 1 FROM discord_message_mappings m WHERE m.key = h.handoffKey AND m.channel_id = ? AND m.message_id = ?
+    ))) ORDER BY h.created_at DESC, h.rowid DESC LIMIT 2`).all(tx.transactionId, notice.phase ?? null,
+      notice.handoffKey ?? null, notice.handoffKey ?? null, channel, message) : [];
+  const handoff = handoffs.length === 1 ? handoffs[0] : undefined;
+  return {
+    cardKind: notice.kind, lifecycle: notice.lifecycle, repository,
+    object: { kind: notice.object.kind, number: notice.object.number, title: tx ? tx.objectTitle ?? null : notice.object.title },
+    transaction: tx && { id: tx.transactionId, status: tx.status, phase: tx.phase },
+    approval: approval && { status: approval.invalidated ? "invalidated" : approval.receipt ? "resolved" : "pending",
+      decision: approval.receipt?.decision, question: approval.question },
+    handoff: handoff && { status: handoff.status, phase: handoff.phase,
+      summary: (JSON.parse(String(handoff.handoff)) as { summary: string }).summary },
+  };
+}
+
+export type ReplyTargetContext = NonNullable<ReturnType<typeof resolveReplyTargetContext>>;
 
 export async function handleNoticeDetailInteraction(store: DurableStore, config: NativeConfig, interaction: ButtonInteraction,
   secrets: BucketSecrets, consoleUrl: string) {

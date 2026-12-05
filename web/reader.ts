@@ -24,7 +24,7 @@ type InboxFilter = typeof inboxFilters[number];
 type TransactionFilter = typeof transactionFilters[number];
 type TimelineType = typeof timelineTypes[number];
 export type RawKind = typeof rawKinds[number];
-type RefFamily = "buckets" | "transactions" | "worker-sessions" | "raw";
+type RefFamily = "buckets" | "dialogue-buckets" | "transactions" | "worker-sessions" | "raw";
 type Worker = { transactionId: string; workspace: string; piSession: string };
 type Source = "events" | "pi" | "transcripts" | "bucket";
 type TranscriptRevision = { stat: Stats; scanned: number; version: number };
@@ -625,10 +625,26 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     return typeof value === "string" ? redactBucketText(value, secrets) : null;
   }
 
+  function dialogueBucketRow(row: Row) {
+    const { position, allowedRepos, ...fields } = row;
+    return withRef({ ...fields, allowedRepos: decode(allowedRepos) }, "dialogue-buckets", String(position));
+  }
+
+  const dialogueColumns = `rowid AS position, guild_id AS guildId, parent_channel_id AS parentChannelId, utc_hour AS hour,
+    allowed_repos_json AS allowedRepos, conversation_id AS conversationId, created_at AS createdAt, updated_at AS updatedAt`;
+
+  function dialogueBuckets({ cursor, limit }: Page) {
+    const db = eventDb();
+    if (!db || !hasTable(db, "dialogue_buckets")) return { items: [], nextCursor: null, hasMore: false };
+    const rows = db.prepare(`SELECT ${dialogueColumns} FROM dialogue_buckets WHERE rowid < ? ORDER BY rowid DESC LIMIT ?`)
+      .all(cursor?.[0] ?? Number.MAX_SAFE_INTEGER, limit + 1);
+    return pageResult(rows, limit, dialogueBucketRow, row => [Number(row.position)]);
+  }
+
   function snapshot(): Record<string, unknown> {
     const db = eventDb();
     const hour = currentHour();
-    const empty = { currentHour: hour, bucket: null, buckets: [], ledger: { version: 0, entries: [] }, subscriptions: [],
+    const empty = { currentHour: hour, bucket: null, buckets: [], dialogueBuckets: [], ledger: { version: 0, entries: [] }, subscriptions: [],
       historicalSubscriptions: [], transactions: [], recentRoutes: [], recentDeliveries: [], cursor: cursorState(undefined),
       inboxCounts: emptyInboxCounts, transactionCounts: emptyTransactionCounts };
     if (!db) return cleanFields(empty);
@@ -669,6 +685,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
         historicalSubscriptions: subscriptionRows("historical"), recentRoutes, recentDeliveries }),
         bucket: bucket && withRef(bucket, "buckets", String(bucket.hour)),
         buckets: buckets.map((row) => withRef(row, "buckets", String(row.hour))),
+        dialogueBuckets: dialogueBuckets({ limit: 100 }).items,
         ledger: { ...ledger, entries: ledger.entries.map((row) => withRef({ ...row, session_binding: decode(row.session_binding),
           githubUrl: githubUrl(row.repository, row.objectKind, row.objectNumber) }, "transactions", String(row.transactionId))) },
         transactions: transactions.map((row) => withRef({ ...row, githubUrl: githubUrl(row.repository, row.objectKind, row.objectNumber) },
@@ -1021,6 +1038,28 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     });
   }
 
+  function dialogueTranscript(position: number, page: Page) {
+    const db = eventDb();
+    if (!db || !hasTable(db, "dialogue_buckets")) return;
+    const row = db.prepare(`SELECT ${dialogueColumns} FROM dialogue_buckets WHERE rowid = ?`).get(position);
+    if (!row) return;
+    const bucket = dialogueBucketRow(row);
+    const storage = piDb();
+    if (!storage || row.conversationId === null || !hasTable(storage, "entries")) {
+      return { bucket, items: [], nextCursor: null, hasMore: false };
+    }
+    return readTransaction(storage, () => {
+      const { items, nextCursor } = scanRows(storage, [{ table: "entries",
+        columns: `'entry' AS kind, commit_seq AS seq, CAST(s.id AS TEXT) AS itemId`,
+        payloads: { content: "s.record" }, filter: "s.conversation_id = ?", params: [row.conversationId] }], page);
+      return { bucket, items: items.map(item => {
+        const clean = cleanFields(item);
+        const details = transcriptSummary(clean.content, "entry");
+        return { ...clean, ...details, kind: "entry", entryKind: details.kind, rawUrl: rawLink("bucket-entry", String(item.itemId)) };
+      }), nextCursor, hasMore: nextCursor !== null };
+    });
+  }
+
   function agentStatus(db: DatabaseSync, id: string, row: Row) {
     const launch = db.prepare(`SELECT created_at, ${jsonPath("receipt", "$.terminal")} AS terminal, target AS terminalName
       FROM transaction_effects WHERE transactionId = ? AND ${launchSucceeded} ORDER BY created_at DESC, key DESC LIMIT 1`).get(id);
@@ -1265,7 +1304,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     try { events?.close(); } finally { pi?.close(); }
   }
 
-  return { revisions, snapshot, timeline, inbox, transactions, buckets, bucketOverview, hourlyLedger, bucketTranscript,
+  return { revisions, snapshot, timeline, inbox, transactions, buckets, bucketOverview, hourlyLedger, bucketTranscript, dialogueBuckets, dialogueTranscript,
     transactionOverview, transactionContext, transactionTranscript, raw, resolveRef, close };
 }
 

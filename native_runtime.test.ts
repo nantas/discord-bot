@@ -88,6 +88,20 @@ test("runtime schemas are the documented Draft 2020-12 schemas", () => {
   }
 });
 
+test("directChat accepts only a boolean for a configured Discord alias and defaults off", (context) => {
+  const f = fixture(context);
+  assert.equal(readNativeConfig(f.path).global.channels, undefined);
+  const configure = (channels: unknown) => writeFileSync(f.globalPath, JSON.stringify({ ...f.global, channels }));
+  configure({ project: {} });
+  assert.equal(readNativeConfig(f.path).global.channels?.project.directChat ?? false, false);
+  configure({ project: { directChat: true } });
+  assert.equal(readNativeConfig(f.path).global.channels?.project.directChat, true);
+  configure({ missing: { directChat: false } });
+  assert.throws(() => readNativeConfig(f.path), /未知 Discord 频道别名/);
+  configure({ project: { directChat: "true" } });
+  assert.throws(() => readNativeConfig(f.path), /directChat/);
+});
+
 test("loads the strict layers, canonical paths, normalized repositories and the frozen workflow revision", (context) => {
   const f = fixture(context);
   const config = readNativeConfig(f.path);

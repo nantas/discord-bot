@@ -170,6 +170,27 @@ export class DurableStore {
       CREATE TABLE IF NOT EXISTS hourly_buckets (
         hour TEXT PRIMARY KEY, conversation_id INTEGER, ledger_version INTEGER NOT NULL, created_at INTEGER NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS dialogue_buckets (
+        guild_id TEXT NOT NULL, parent_channel_id TEXT NOT NULL, scope_hash TEXT NOT NULL, utc_hour TEXT NOT NULL,
+        conversation_id INTEGER, allowed_repos_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, parent_channel_id, scope_hash, utc_hour), UNIQUE (conversation_id)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS dialogue_turns (
+        discord_message_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, parent_channel_id TEXT NOT NULL,
+        actual_channel_id TEXT NOT NULL, scope_hash TEXT NOT NULL, utc_hour TEXT NOT NULL,
+        conversation_id INTEGER, request_id TEXT NOT NULL UNIQUE, submission_id INTEGER, author_id TEXT NOT NULL,
+        inbound_text TEXT NOT NULL, reference_message_id TEXT, status TEXT NOT NULL CHECK(status IN ('queued','outbox','done','withheld')),
+        reply_segments_json TEXT NOT NULL DEFAULT '[]', sent_message_ids_json TEXT NOT NULL DEFAULT '[]',
+        attempted_segments INTEGER NOT NULL DEFAULT 0, github_calls INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        FOREIGN KEY (guild_id, parent_channel_id, scope_hash, utc_hour)
+          REFERENCES dialogue_buckets(guild_id, parent_channel_id, scope_hash, utc_hour)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS dialogue_turns_bucket ON dialogue_turns(guild_id, parent_channel_id, scope_hash, utc_hour, created_at);
+      CREATE INDEX IF NOT EXISTS dialogue_turns_unfinished ON dialogue_turns(created_at) WHERE status IN ('queued','outbox');
+      CREATE TABLE IF NOT EXISTS dialogue_threads (
+        thread_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, parent_channel_id TEXT NOT NULL, created_at INTEGER NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS native_action_events (
         delivery_id TEXT PRIMARY KEY, pointer TEXT NOT NULL
       ) STRICT;
@@ -233,6 +254,8 @@ export class DurableStore {
         -- SQLite appends ascending rowid to each index key. A reverse scan orders both keys descending.
         CREATE INDEX IF NOT EXISTS transactions_updated ON transactions(updated_at);
         CREATE INDEX IF NOT EXISTS transaction_effects_transaction_created ON transaction_effects(transactionId, created_at, key);
+        CREATE INDEX IF NOT EXISTS discord_message_mappings_target ON discord_message_mappings(channel_id, message_id);
+        CREATE INDEX IF NOT EXISTS presentation_slots_discord_target ON presentation_slots(thread_id, message_id);
         CREATE INDEX IF NOT EXISTS discord_message_mappings_thread ON discord_message_mappings(thread_id) WHERE thread_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS approvals_context ON approvals(transactionId, requestedAt);
         CREATE INDEX IF NOT EXISTS approval_audit_context ON approval_audit(approvalId, created_at);
@@ -1018,6 +1041,15 @@ export class DurableStore {
 
   mapping(key: string) {
     return this.get("SELECT * FROM discord_message_mappings WHERE key = ?", key) as DiscordMapping | undefined;
+  }
+
+  registerDialogueThread(thread: string, guild: string, parent: string) {
+    this.run(`INSERT INTO dialogue_threads (thread_id, guild_id, parent_channel_id, created_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(thread_id) DO NOTHING`, thread, guild, parent, this.now());
+  }
+
+  isDedicatedDialogueThread(thread: string, guild: string, parent: string) {
+    return !!this.get("SELECT 1 FROM dialogue_threads WHERE thread_id = ? AND guild_id = ? AND parent_channel_id = ?", thread, guild, parent);
   }
 
   isDiscordThread(id: string) {
