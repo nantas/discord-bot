@@ -5,7 +5,7 @@
 | 层 | 目标位置 | 职责 |
 | --- | --- | --- |
 | 私有实例 | 本机 `settings.local.json`，由启动参数指定 | 连接地址、秘密引用、Discord 频道与审批组、受信路径和身份注册 |
-| 全局参数 | `config/control-plane.json` | 所有仓共享的时间、并行度、Discord 呈现及本机监听策略 |
+| 全局参数 | `config/control-plane.json` | 所有仓共享的时间、并行度、Discord 呈现、频道对话及本机监听策略 |
 | 单仓工作流 | `config/workflows/` 内每仓一个 JSON，实例显式加载 | 仓标识、入口 Skill、角色、审批组及声明式事件路由 |
 
 配置按层解析，运行时将引用解析为本机可用资源。每个 workflow 的仓标识在实例内唯一，大小写按 GitHub 回源规范化。包含未知字段、解析失败、重复仓、越界路径或找不到角色时拒绝启动。外部事件无法动态装入配置或变更信任范围。
@@ -88,7 +88,9 @@
 
 ## 全局控制面 Schema
 
-Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日边界，须由运行时校验为 IANA 时区。`hourlyThreads.enabled` 为预留配置，默认为 `false`。回调默认监听 `127.0.0.1:5433`。两个本机端口须不同，心跳间隔须小于租期。`maxConcurrentTransactions` 在默认配置中为 2，限制不同事务同时推进的数量，单事务始终串行。`dispatchTimeoutSeconds` 限制运行器调用等待。审批无固定到期时间，也无定时催办。旧配置可保留 `approvalTimeoutSeconds`，运行时忽略该字段。
+频道对话 Bucket 使用 UTC 小时键，SQLite 连续总账跨小时保留。`timezone` 只决定 Discord `daily` 的自然日边界，须由运行时校验为 IANA 时区。`hourlyThreads.enabled` 为预留配置，默认为 `false`。回调默认监听 `127.0.0.1:5433`。两个本机端口须不同，心跳间隔须小于租期。`maxConcurrentTransactions` 在默认配置中为 2，限制不同事务同时推进的数量，单事务始终串行。`dispatchTimeoutSeconds` 限制运行器调用等待。审批无固定到期时间，也无定时催办。旧配置可保留 `approvalTimeoutSeconds`，运行时忽略该字段。
+
+`config/control-plane.json` 可通过 `channels` 按频道别名设置对话选项。别名须对应实例的 `discord.channelIds`，单仓工作流通过 `discordChannel` 引用该别名。映射中的 `directChat` 是可选布尔值，省略 `channels`、该频道条目或字段时均为 `false`。设为 `true` 后，该父频道允许免 `@bot` 发起对话，跳过显式 `@其他人类` 和 `//` 旁白。线程仍按各自的对话触发规则处理。`directChat` 仅影响对话触发，仓库范围始终由父频道关联的工作流决定。 [Discord 入口](system-architecture.md#discord-消息状态与入口)
 
 ```json
 {
@@ -106,6 +108,13 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
   "properties": {
     "version": {"const": 1},
     "bucketSeconds": {"const": 3600},
+    "channels": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "properties": {"directChat": {"type": "boolean", "default": false}}
+      }
+    },
     "discordPresentation": {
       "type": "object", "additionalProperties": false, "required": ["mode", "timezone", "hourlyThreads"],
       "properties": {
@@ -148,11 +157,15 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
 
 审批配置引用实例中的 `approverGroup`。Discord 按钮及提及命令使用 `discordUserIds` 并核对服务器 ID。GitHub 正式 PR review 使用 `githubUserIds`，并回读 review 主体、提交 SHA 和生命周期。合并、关闭或 Stage 变化按当前状态收敛原授权依据。两个入口收到答复时均核验实时对象和事务。 [双入口审批](control-execution-protocol.md#discord-与-github-审批)
 
-矩阵只选择路由。执行端须独立回源确认 Issue 为 `open`、执行阶段合法、冻结范围完整，并查验有权人的 Discord 或 GitHub 批准证据覆盖本次工作，才可进入 `EXEC` 写路径。单凭巡检发现 `ready` 不能开工。证据缺失、关单或开闭与字段更新冲突时，阻断写入并等待或升级。
+GitHub webhook 的 Issue 矩阵负责选择路由。执行端须独立回源确认 Issue 为 `open`、执行阶段合法、冻结范围完整，并查验有权人的 Discord 或 GitHub 批准证据覆盖本次工作，才可进入 `EXEC` 写路径。单凭巡检发现 `ready` 不能开工。证据缺失、关单或开闭与字段更新冲突时，阻断写入并等待或升级。
 
 加载时检查正则可编译、所有矩阵行的列集合等于 `stageKeys`、`emptyStageKey` 在集合内、矩阵行匹配标签正则、所有选择的动作都有说明，以及 `overrides` 的每个标签和列均存在，且相同坐标只出现一次。`overrides` 只补充已经确定的动作描述。执行与审查角色必须映射到不同的 GitHub App 身份。`entrySkill`、`repoRoot` 及解析后的实际 worktree 路径必须处于受信根内，符号链接及 `..` 按真实文件路径检查。配置失效、仓读不到、字段缺口和权限不足产生可审计结果。
 
 可选的 `baseBranch` 是受信 `repoRoot` 的 `origin` 上的 Git 短分支名，例如 `dev` 或 `release/2026.12`。配置载入与工作树准备时均校验分支名。创建事务工作树前，控制面对该分支执行非交互式 `git fetch --no-tags`，将其同步到对应的 `origin` 跟踪引用并解析为 40 位提交 SHA，再将该 SHA 传给 Worktrunk。同步保全 `repoRoot` 的当前分支、暂存区和工作区。抓取或 SHA 解析失败时，事务停靠于 `worktree_unavailable`。省略 `baseBranch` 时以本地 `HEAD` 创建事务工作树。恢复时继续使用既有工作树。 [工作树隔离](control-execution-protocol.md#lead-启动领域挂载与-worktree-隔离)
+
+`botProtocolPath` 是可选的仓库相对路径，例如 `.agents/skills/example-domain/bot-protocol.md`。配置后须同时指定 `baseBranch`。拒绝绝对路径、空路径段、`.`、`..`、反斜线及控制字符，运行时仅从 `origin/<baseBranch>` 的常规 Git blob 加载。省略时继续支持该仓的既有事件工作流。受信协议是对话派发冻结 `protocolRevision` 的前提。 [仓内 Bot 协议](control-execution-protocol.md#仓内-bot-协议)
+
+`allowedIssueTargetRepos` 是可选的 `owner/repo` 字符串数组。省略时运行时使用 `[workflow.repository]`。比较时使用 GitHub 规范仓标识，空数组表示该工作流没有可建单目标。取值用于校验 `scope: "issue-create"` 的目标仓，跨仓转派同样须满足原工作流白名单。 [对话派发与审批门禁](control-execution-protocol.md#对话派发与审批门禁)
 
 ```json
 {
@@ -160,6 +173,7 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "repository", "repoRoot", "entrySkill", "identityProfiles", "discordChannel", "approval", "actions", "issue", "pullRequest"],
+  "dependentRequired": {"botProtocolPath": ["baseBranch"]},
   "$defs": {
     "text": {"type": "string", "minLength": 1},
     "issueAction": {"enum": ["CONSULT", "EXEC", "NOTIFY", "SILENT"]},
@@ -170,6 +184,11 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
     "repository": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
     "repoRoot": {"type": "string", "pattern": "^/"},
     "baseBranch": {"$ref": "#/$defs/text"},
+    "botProtocolPath": {"$ref": "#/$defs/text"},
+    "allowedIssueTargetRepos": {
+      "type": "array", "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"}
+    },
     "trustProjectResources": {"type": "boolean"},
     "entrySkill": {"type": "string", "pattern": "^/.+/SKILL[.]md$"},
     "identityProfiles": {
