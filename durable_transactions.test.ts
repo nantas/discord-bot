@@ -4306,6 +4306,34 @@ test("completion atomically queues primary and review cleanup and remembers a ve
   }
 });
 
+test("Herdr workspace occupancy covers child directories and fails closed for an unresolved live cwd", async (context) => {
+  const f = fixture(context);
+  const hc = fakeCleanupHc(f.folder);
+  const { hasTerminalAtWorkspace } = openHcRunner(f.folder, 10_000, hc.bin);
+  const workspace = join(f.folder, "workspace");
+  const child = join(workspace, "child");
+  const sibling = join(f.folder, "workspace-sibling");
+  const alias = join(f.folder, "workspace-alias");
+  mkdirSync(child, { recursive: true });
+  mkdirSync(sibling);
+  symlinkSync(workspace, alias);
+  for (const state of ["live", "finished"] as const) {
+    hc.set([{ address: "t1", state, cwd: `${workspace}/child/../child` }]);
+    assert.equal(await hasTerminalAtWorkspace(workspace), "occupied");
+    hc.set([{ address: "t1", state, cwd: join(alias, "child") }]);
+    assert.equal(await hasTerminalAtWorkspace(workspace), "occupied");
+  }
+  hc.set([{ address: "t1", state: "live", cwd: sibling }]);
+  assert.equal(await hasTerminalAtWorkspace(workspace), "clear");
+  hc.set([{ address: "t1", state: "live", cwd: alias }]);
+  rmSync(alias);
+  assert.equal(await hasTerminalAtWorkspace(workspace), "unavailable");
+  hc.set([{ address: "t1", state: "finished", cwd: alias }]);
+  assert.equal(await hasTerminalAtWorkspace(workspace), "clear");
+  hc.set([{ address: "t1", state: "live", cwd: join(workspace, "removed-child") }]);
+  assert.equal(await hasTerminalAtWorkspace(workspace), "occupied");
+});
+
 test("worktree cleanup survives restart and waits for both bound and unrelated Herdr terminals", async (context) => {
   const { f, hc } = cleanupFixture(context, false, undefined, true);
   const warnings = context.mock.method(console, "warn", () => {});
@@ -4316,8 +4344,9 @@ test("worktree cleanup survives restart and waits for both bound and unrelated H
   const branch = `durable/${id.slice(0, 12)}`;
   const git = (...args: string[]) => execFileSync("git", args, { cwd: f.workflow.repoRoot, encoding: "utf8" }).trimEnd();
   const workspaceAlias = join(f.folder, "herdr-workspace-alias");
+  mkdirSync(join(workspace, "child"));
   symlinkSync(workspace, workspaceAlias);
-  const foreign = { address: "tf1", cwd: workspaceAlias, state: "finished" } as const;
+  const foreign = { address: "tf1", cwd: join(workspaceAlias, "child"), state: "finished" } as const;
   hc.set([...hc.read(), foreign]);
   const complete = { requestId: "complete", version: tx.version, phase: "done", status: "completed", summary: "Complete" };
   assert.equal((await post("phase", id, token, complete)).status, 200);
@@ -4392,7 +4421,7 @@ test("worktree cleanup keeps active or waiting-human work and permanently blocks
   const blocked = worktreeQueue(f);
   assert.equal(blocked[0].blocked_reason, "dirty_worktree");
   assert.equal(blocked[0].attempts, 0);
-  assert.deepEqual(warnings.mock.calls.map(({ arguments: args }) => args), [["durable_worktree_cleanup_blocked"]]);
+  assert.deepEqual(warnings.mock.calls.map(({ arguments: args }) => args), [["durable_worktree_cleanup_blocked", { reason: "dirty_worktree" }]]);
   assert.equal(readFileSync(dirty, "utf8"), "private fixture contents");
   rmSync(dirty);
   f.advance(300_000);

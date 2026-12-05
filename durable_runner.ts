@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { stableKey, type Workflow } from "./event_router.ts";
@@ -99,7 +99,12 @@ export function piSessionFile(directory: string, sessionId: string, workspace: s
 
 function realTerminalPath(path: string) {
   try { return realpathSync.native(path); }
-  catch { return resolve(path); }
+  catch { return undefined; }
+}
+
+function containsTerminalPath(workspace: string, cwd: string) {
+  const child = relative(workspace, cwd);
+  return child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
 }
 
 export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin = "hc"): DurableRunner &
@@ -143,11 +148,18 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       const list = await terminals(signal, true);
       if (!Array.isArray(list)) return "unavailable";
       const normalized = resolve(workspace);
-      const canonical = realTerminalPath(workspace);
+      const canonical = realTerminalPath(workspace) ?? normalized;
       let unknownCwd = false;
-      for (const { cwd } of list) {
-        if (typeof cwd !== "string" || !isAbsolute(cwd)) unknownCwd = true;
-        else if (cwd === workspace || resolve(cwd) === normalized || realTerminalPath(cwd) === canonical) return "occupied";
+      for (const { cwd, state } of list) {
+        if (typeof cwd !== "string" || !isAbsolute(cwd)) {
+          unknownCwd = true;
+          continue;
+        }
+        const normalizedCwd = resolve(cwd);
+        if (cwd === workspace || containsTerminalPath(normalized, normalizedCwd) || containsTerminalPath(canonical, normalizedCwd)) return "occupied";
+        const canonicalCwd = realTerminalPath(cwd);
+        if (canonicalCwd && (containsTerminalPath(canonical, canonicalCwd) || containsTerminalPath(normalized, canonicalCwd))) return "occupied";
+        if (!canonicalCwd && state === "live") unknownCwd = true;
       }
       return unknownCwd ? "unavailable" : "clear";
     },

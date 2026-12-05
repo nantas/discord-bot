@@ -331,6 +331,11 @@ test("cleanup removes only the transaction worktree and ref with hooks disabled,
   const { repoRoot } = f.workflow;
   const workspace = f.provider.path(f.workflow, id);
   await f.provider.ensure(f.workflow, id, workspace, true);
+  const gitDir = git(workspace, "rev-parse", "--absolute-git-dir");
+  writeFileSync(join(gitDir, "COMMIT_EDITMSG"), "previous commit message\n");
+  writeFileSync(join(repoRoot, ".git", "info", "exclude"), "\nartifact-cache\n", { flag: "a" });
+  writeFileSync(join(workspace, "artifact-cache"), "disposable ignored output\n");
+  assert.equal(git(workspace, "status", "--porcelain", "--untracked-files=all"), "");
   const mainHead = git(repoRoot, "rev-parse", "HEAD");
   const other = join(f.root, "human-worktree");
   git(repoRoot, "worktree", "add", "-qb", "human", other, "HEAD");
@@ -382,6 +387,15 @@ test("cleanup refuses dirty, locked, busy, misbound and untrusted worktrees", as
   git(workspace, "add", tracked);
   assert.deepEqual(await cleanup(), blocked("dirty_worktree"));
   git(workspace, "restore", "--staged", "--worktree", tracked);
+  for (const flag of ["assume-unchanged", "skip-worktree"]) {
+    git(workspace, "update-index", `--${flag}`, tracked);
+    writeFileSync(join(workspace, tracked), "hidden local edit\n");
+    assert.equal(git(workspace, "status", "--porcelain", "--untracked-files=all"), "");
+    assert.deepEqual(await cleanup(), blocked("dirty_worktree"));
+    assert.equal(readFileSync(join(workspace, tracked), "utf8"), "hidden local edit\n");
+    git(workspace, "update-index", `--no-${flag}`, tracked);
+    git(workspace, "restore", "--worktree", tracked);
+  }
   writeFileSync(join(workspace, "untracked"), "untracked\n");
   assert.deepEqual(await cleanup(), blocked("dirty_worktree"));
   rmSync(join(workspace, "untracked"));
@@ -392,6 +406,13 @@ test("cleanup refuses dirty, locked, busy, misbound and untrusted worktrees", as
     else writeFileSync(path, `${git(workspace, "rev-parse", "HEAD")}\n`);
     assert.deepEqual(await cleanup(), blocked("worktree_in_progress"));
     rmSync(path, { recursive: true });
+  }
+  for (const lock of ["index.lock", "HEAD.lock"]) {
+    const lockFile = join(gitDir, lock);
+    writeFileSync(lockFile, "");
+    assert.deepEqual(await cleanup(), blocked("worktree_in_progress"));
+    assert.ok(existsSync(lockFile));
+    rmSync(lockFile);
   }
   git(workspace, "switch", "-qc", "other-branch");
   assert.deepEqual(await cleanup(), blocked("unexpected_branch"));
@@ -414,7 +435,12 @@ test("cleanup verifies both the detached HEAD and the transaction ref against th
   const blocked = { status: "blocked", reason: "unpushed_commits" };
   const cleanup = () => f.provider.cleanup(f.workflow, id, workspace);
   git(workspace, "switch", "-q", "--detach", f.remoteHead);
+  git(f.repo, "symbolic-ref", "refs/remotes/origin/not-pushed", ref);
+  assert.equal(git(f.repo, "rev-list", "--count", privateTip, "--not", "--remotes=origin"), "0");
   assert.deepEqual(await cleanup(), blocked);
+  assert.deepEqual(await f.provider.cleanup({ ...f.workflow, baseBranch: undefined }, id, workspace), blocked);
+  assert.equal(git(f.repo, "rev-parse", branch), privateTip);
+  assert.ok(existsSync(workspace));
   git(f.repo, "update-ref", ref, f.remoteHead);
   git(workspace, "switch", "-q", "--detach", privateTip);
   assert.deepEqual(await cleanup(), blocked);
@@ -424,9 +450,43 @@ test("cleanup verifies both the detached HEAD and the transaction ref against th
   git(f.repo, "fetch", "-q", "origin", "delivered");
   git(f.repo, "update-ref", "-d", f.targetRef);
   assert.deepEqual(await cleanup(), blocked);
+  git(f.repo, "symbolic-ref", f.targetRef, "refs/remotes/origin/delivered");
+  assert.deepEqual(await cleanup(), blocked);
+  git(f.repo, "symbolic-ref", "--delete", f.targetRef);
   git(f.repo, "update-ref", f.targetRef, f.remoteHead);
   assert.deepEqual(await cleanup(), { status: "removed" });
   assert.equal(git(f.repo, "rev-parse", "refs/heads/local-work"), privateTip);
+});
+
+test("cleanup blocks when untracked status output would exceed the Git command buffer", async (t) => {
+  const root = scratch(t, tmpdir());
+  const workflow = repository(join(root, "repo"));
+  const workspace = join(root, ".durable-worktrees", id);
+  git(workflow.repoRoot, "worktree", "add", "-qb", branch, workspace, "HEAD");
+  const file = (number: number) => join(workspace, `${number}-${"x".repeat(215)}`);
+  for (let number = 0; number < 5_000; number++) writeFileSync(file(number), "");
+  const provider = gitWorktrees([root]);
+  assert.deepEqual(await provider.cleanup(workflow, id, workspace), { status: "blocked", reason: "dirty_worktree" });
+  assert.ok(existsSync(file(0)));
+  assert.ok(existsSync(file(4_999)));
+  assert.equal(git(workspace, "branch", "--show-current"), branch);
+});
+
+test("cleanup stops retrying a clean worktree with an initialized submodule", async (t) => {
+  const root = scratch(t, tmpdir());
+  const workflow = repository(join(root, "repo"));
+  const submodule = repository(join(root, "submodule"));
+  const workspace = join(root, ".durable-worktrees", id);
+  git(workflow.repoRoot, "-c", "protocol.file.allow=always", "submodule", "add", "-q", submodule.repoRoot, "library");
+  git(workflow.repoRoot, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgSign=false",
+    "-c", "core.hooksPath=/dev/null", "commit", "-qm", "add submodule");
+  git(workflow.repoRoot, "worktree", "add", "-qb", branch, workspace, "HEAD");
+  git(workspace, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--quiet");
+  assert.equal(git(workspace, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"), "");
+  const provider = gitWorktrees([root]);
+  assert.deepEqual(await provider.cleanup(workflow, id, workspace), { status: "blocked", reason: "worktree_submodules" });
+  assert.ok(existsSync(join(workspace, "library", ".git")));
+  assert.equal(git(workspace, "branch", "--show-current"), branch);
 });
 
 test("cleanup falls back when Worktrunk lacks a flag and reclaims a controlled legacy worktree", async (t) => {

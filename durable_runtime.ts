@@ -7,7 +7,7 @@ import { GitHubObjectUnavailable, type ReadApprovalLifecycle, type ReadApprovalR
 import { isGitHubRef, isStale, stableKey, type DiscordDispatchEnvelope, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
 import type { Delivery, RouteIntent, Target } from "./event_store.ts";
 import { type NativeConfig } from "./native_config.ts";
-import { gitWorktrees, type WorktreeCleanupResult, type WorktreeProvider } from "./durable_worktree.ts";
+import { gitWorktrees, worktreeCleanupBlockReasons, type WorktreeCleanupResult, type WorktreeProvider } from "./durable_worktree.ts";
 import type { EventPointer } from "./relay/pointer.ts";
 import { piSessionUnrecoverableExit, runnerName, type DurableRunner } from "./durable_runner.ts";
 import { approvalFingerprint, DurableError, DurableStore, type Approval, type ApprovalReply, type DiscordDispatchScope, type Effect, type PhaseHandoffRecord, type ReviewReconciliation, type Transaction } from "./durable_store.ts";
@@ -321,7 +321,10 @@ export class DurableRuntime {
         console.warn("durable_worktree_cleanup_unavailable", { reason: unavailableReason, attempt: attempts + 1, delayMs });
       } else {
         this.store.finishWorktreeCleanup(entry, result);
-        if (result.status === "blocked") console.warn("durable_worktree_cleanup_blocked");
+        if (result.status === "blocked") {
+          const reason = worktreeCleanupBlockReasons.has(result.reason) ? result.reason : "unknown_reason";
+          console.warn("durable_worktree_cleanup_blocked", { reason });
+        }
       }
     }
   }

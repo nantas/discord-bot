@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
@@ -98,8 +98,60 @@ function transactionBranch(id: string) {
   return `durable/${id.slice(0, 12)}`;
 }
 
-class CleanupBlocked extends Error {}
+const blockedReasons = ["invalid_base_branch", "main_worktree", "unmanaged_worktree", "untrusted_worktree", "unexpected_ref",
+  "worktree_in_progress", "worktree_binding_changed", "dirty_worktree", "unexpected_branch", "unregistered_worktree",
+  "locked_worktree", "branch_in_use", "unpushed_commits", "worktree_submodules", "workflow_missing"] as const;
+export const worktreeCleanupBlockReasons: ReadonlySet<string> = new Set(blockedReasons);
+
+class CleanupBlocked extends Error {
+  readonly reason: (typeof blockedReasons)[number];
+  constructor(reason: (typeof blockedReasons)[number]) {
+    super(reason);
+    this.reason = reason;
+  }
+}
 class WorktrunkUnavailable extends Error {}
+
+const gitHooksDisabled = ["-c", "core.hooksPath=/dev/null"];
+const cleanupGitSettings = ["--no-replace-objects", "-c", "core.fsmonitor=false"];
+
+function scanGit(cwd: string, args: string[], inspect: (chunk: string) => boolean, signal?: AbortSignal): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const timeout = AbortSignal.timeout(30_000);
+    const child = spawn("git", [...gitHooksDisabled, ...cleanupGitSettings, ...args], {
+      cwd, env: gitEnv(), stdio: ["ignore", "pipe", "pipe"], signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    let matched = false;
+    let failure: unknown;
+    child.stderr.resume();
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      if (matched || failure) return;
+      try { matched = inspect(chunk); }
+      catch (error) { failure = error; }
+      if (matched || failure) child.kill();
+    });
+    child.once("error", reject);
+    child.once("close", (code) => {
+      if (failure) reject(failure);
+      else if (matched || code === 0) resolve(matched);
+      else reject(new Error("git_scan_failed"));
+    });
+  });
+}
+
+function scanRecords(delimiter: string, inspect: (record: string) => boolean) {
+  let pending = "";
+  return (chunk: string) => {
+    const records = (pending + chunk).split(delimiter);
+    pending = records.pop()!;
+    return records.some(inspect);
+  };
+}
+
+function submoduleRemovalRefused(error: unknown) {
+  const { stderr } = error as { stderr?: string };
+  return /working trees containing submodules cannot be (?:moved or )?removed|worktree contains submodules/i.test(stderr ?? "");
+}
 
 const objectId = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const operationFiles = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"];
@@ -152,8 +204,14 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
     return evaluation.workspace(await run(evaluation.args));
   }
 
-  async function git(cwd: string, args: string[], signal?: AbortSignal) {
-    return (await exec("git", ["-c", "core.hooksPath=/dev/null", ...args], { cwd, env: gitEnv(), timeout: 30_000, signal })).stdout;
+  async function git(cwd: string, args: string[], signal?: AbortSignal, input?: string) {
+    const command = exec("git", [...gitHooksDisabled, ...args], { cwd, env: gitEnv(), timeout: 30_000, signal });
+    if (input !== undefined) {
+      // An early Git failure can close stdin. The command promise reports its exit separately.
+      command.child.stdin!.on("error", () => {});
+      command.child.stdin!.end(input);
+    }
+    return (await command).stdout;
   }
 
   async function clean(workflow: Workflow, id: string, workspace: string, signal?: AbortSignal): Promise<WorktreeCleanupResult> {
@@ -190,7 +248,7 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
         throw error;
       }
     };
-    const run = (args: string[], cwd = repo) => git(cwd, ["--no-replace-objects", "-c", "core.fsmonitor=false", ...args], signal);
+    const run = (args: string[], cwd = repo, input?: string) => git(cwd, [...cleanupGitSettings, ...args], signal, input);
     const worktrees = async () => {
       const output = await run(["worktree", "list", "--porcelain", "-z"]);
       if (!output.endsWith("\0\0")) throw new Error();
@@ -226,7 +284,9 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
     const gitDirectory = async (cwd: string, option: "--git-dir" | "--git-common-dir") =>
       realpathSync.native((await run(["rev-parse", "--path-format=absolute", option], cwd)).trimEnd());
     const checkOperation = (gitDir: string) => {
-      if (operationFiles.some((file) => exists(join(gitDir, file)))) throw new CleanupBlocked("worktree_in_progress");
+      if (operationFiles.some((file) => exists(join(gitDir, file))) || readdirSync(gitDir).some((name) => name.endsWith(".lock"))) {
+        throw new CleanupBlocked("worktree_in_progress");
+      }
     };
     const pointsToWorkspace = (gitDir: string) => {
       const pointer = join(gitDir, "gitdir");
@@ -239,11 +299,18 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
         await gitDirectory(workspace, "--git-common-dir") !== common) throw new CleanupBlocked("worktree_binding_changed");
       const gitDir = await gitDirectory(workspace, "--git-dir");
       if (dirname(gitDir) !== join(common, "worktrees") || !pointsToWorkspace(gitDir)) throw new CleanupBlocked("worktree_binding_changed");
-      // Check Git operation state even if an unfinished operation has left the tree clean.
+      // Index flags can hide tracked edits from porcelain status.
       checkOperation(gitDir);
-      if (await run(["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], workspace)) {
+      if (await scanGit(workspace, ["ls-files", "-v", "-z"], scanRecords("\0", (record) => /^[a-zS]/.test(record)), signal) ||
+        await scanGit(workspace, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], (chunk) => chunk.length > 0, signal)) {
         throw new CleanupBlocked("dirty_worktree");
       }
+      if (exists(join(gitDir, "modules")) || await scanGit(workspace, ["ls-files", "--stage", "-z"], scanRecords("\0", (record) => {
+        if (!record.startsWith("160000 ")) return false;
+        const submodule = join(workspace, record.slice(record.indexOf("\t") + 1));
+        return !!lstatSync(submodule, { throwIfNoEntry: false })?.isDirectory() && exists(join(submodule, ".git"));
+      }), signal)) throw new CleanupBlocked("worktree_submodules");
+      checkOperation(gitDir);
       const headRef = (await run(["rev-parse", "--symbolic-full-name", "HEAD"], workspace)).trimEnd();
       if (headRef !== "HEAD" && headRef !== ref) throw new CleanupBlocked("unexpected_branch");
       return commit(workspace, "HEAD");
@@ -289,10 +356,23 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
       if (entries.some((other) => other !== entry && other.branch === ref)) throw new CleanupBlocked("branch_in_use");
       const tips = new Set([head, verifiedBranchSha].filter((sha) => sha !== undefined));
       if (tips.size) {
-        if (baseBranch !== undefined && !await refSha(`refs/remotes/origin/${baseBranch}`)) throw new CleanupBlocked("unpushed_commits");
-        const localBase = baseBranch === undefined ? [await commit(repo, "HEAD")] : [];
+        const bases = new Set<string>();
+        const origin = "refs/remotes/origin/";
+        let baseBranchFound = false;
+        await scanGit(repo, ["for-each-ref", "--format=%(refname)%00%(symref)%00%(objectname)%00%(objecttype)", "refs/remotes/origin"],
+          scanRecords("\n", (record) => {
+            const [name, symbolic, sha, type] = record.split("\0");
+            if (name.startsWith(origin) && symbolic === "" && type === "commit" && objectId.test(sha)) {
+              bases.add(sha);
+              if (name === `${origin}${baseBranch}`) baseBranchFound = true;
+            }
+            return false;
+          }), signal);
+        if (baseBranch === undefined) bases.add(await commit(repo, "HEAD"));
+        else if (!baseBranchFound) throw new CleanupBlocked("unpushed_commits");
+        const exclusions = [...bases].map((sha) => `^${sha}\n`).join("");
         for (const sha of tips) {
-          if ((await run(["rev-list", "--count", sha, "--not", ...localBase, "--remotes=origin"])).trimEnd() !== "0") {
+          if ((await run(["rev-list", "--count", "--stdin"], repo, `${sha}\n${exclusions}`)).trimEnd() !== "0") {
             throw new CleanupBlocked("unpushed_commits");
           }
         }
@@ -310,6 +390,7 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
             });
           } catch (error) {
             signal?.throwIfAborted();
+            if (submoduleRemovalRefused(error)) throw new CleanupBlocked("worktree_submodules");
             const failure = error as { code?: string | number; stderr?: string };
             useGit = failure.code === "ENOENT" || failure.code === "EACCES" ||
               /(?:unexpected argument|unrecognized (?:option|subcommand)|unknown (?:flag|option|command))[^\n]*(?:--foreground|--no-hooks|--no-delete-branch|remove)/i.test(failure.stderr ?? "");
@@ -329,7 +410,8 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
       return { status: "removed" };
     } catch (error) {
       signal?.throwIfAborted();
-      return error instanceof CleanupBlocked ? { status: "blocked", reason: error.message } : { status: "unavailable" };
+      if (error instanceof CleanupBlocked) return { status: "blocked", reason: error.reason };
+      return submoduleRemovalRefused(error) ? { status: "blocked", reason: "worktree_submodules" } : { status: "unavailable" };
     }
   }
 
