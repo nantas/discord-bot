@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { stableKey, type Workflow } from "./event_router.ts";
@@ -212,9 +212,11 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       const file = join(root, `${name}.launch.json`);
       const objectUrl = `https://github.com/${tx.envelope.repository}/${tx.ref.object.kind === "issue" ? "issues" : "pull"}/${tx.ref.object.number}`;
       const paths = runnerPath();
+      const trustProjectResources = workflow.trustProjectResources === true && tx.role === "execution" &&
+        basename(dirname(tx.workspace)) !== ".durable-worktrees";
       writeFileSync(file, JSON.stringify({ token, callbackUrl, heartbeatSeconds, sessionId: tx.sessionId, generation: tx.generation,
         role: tx.role, transactionId: tx.transactionId, directory, piSession: tx.piSession, workspace: tx.workspace,
-        resume, skill: workflow.entrySkill, repoRoot: workflow.repoRoot, baseBranch: workflow.baseBranch,
+        resume, skill: workflow.entrySkill, repoRoot: workflow.repoRoot, baseBranch: workflow.baseBranch, trustProjectResources,
         ghProfile, secretNames, piBin: piExecutable(paths), path: paths.join(delimiter),
         input: { envelope: tx.envelope, objectUrl, checkpoint: tx.checkpoint } }), { mode: 0o600, flag: "wx" });
       try {

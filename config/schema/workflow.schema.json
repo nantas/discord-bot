@@ -13,6 +13,7 @@
     "repository": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
     "repoRoot": {"type": "string", "pattern": "^/"},
     "baseBranch": {"$ref": "#/$defs/text"},
+    "trustProjectResources": {"type": "boolean"},
     "entrySkill": {"type": "string", "pattern": "^/.+/SKILL[.]md$"},
     "identityProfiles": {
       "type": "object", "additionalProperties": false, "required": ["execution", "review"],

@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { Workflow } from "./event_router.ts";
 import { isGitBranchName, trustedPath } from "./native_config.ts";
@@ -61,14 +61,29 @@ function checkedPath(path: string, roots: readonly string[]) {
   return canonical;
 }
 
-function checkPiTrust(parent: string, trustFile: string) {
-  const entries: unknown = JSON.parse(readFileSync(trustFile, "utf8"));
+// Match Pi 1.8.0's pathsEqual, including case folding on Windows.
+function trustPathKey(path: string) {
+  const resolved = resolve(path);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function checkPiTrust(target: string, trustFile: string) {
+  const raw = readFileSync(trustFile, "utf8");
+  const entries: unknown = JSON.parse(raw.startsWith("\uFEFF") ? raw.slice(1) : raw);
   if (typeof entries !== "object" || entries === null || Array.isArray(entries)) throw new Error("invalid_worktree_trust");
-  const trust = entries as Record<string, unknown>;
-  for (let directory = parent; ; directory = dirname(directory)) {
-    if (Object.hasOwn(trust, directory)) {
-      if (trust[directory] === true) return;
-      break;
+  const trust: Record<string, boolean | null> = {};
+  for (const [key, value] of Object.entries(entries)) {
+    if (value !== true && value !== false && value !== null) throw new Error("invalid_worktree_trust");
+    trust[key] = value;
+  }
+  const keys = Object.keys(trust);
+  for (let directory = target; ; directory = dirname(directory)) {
+    const path = trustPathKey(directory);
+    // The first non-null decision for equivalent keys wins in Pi's key order.
+    for (const key of keys) {
+      if (trustPathKey(key) !== path) continue;
+      if (trust[key] === true) return;
+      if (trust[key] === false) throw new Error("untrusted_worktree_parent");
     }
     if (directory === dirname(directory)) break;
   }
@@ -103,6 +118,7 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
     const parent = checkedPath(dirname(absolutePath(result)), roots);
     if (parent !== dirname(workspace) || !contains(base, parent) || workspace === repo) throw new Error("worktree_binding_changed");
     checkPiTrust(parent, trustFile);
+    checkPiTrust(workspace, trustFile);
     return workspace;
   }
 
@@ -126,6 +142,7 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
       if (!legacy) {
         if (checkedPath(workspace, roots) !== workspace || checkedPath(parent, roots) !== parent) throw new Error("worktree_binding_changed");
         checkPiTrust(parent, trustFile);
+        checkPiTrust(workspace, trustFile);
       }
 
       const registration = async () => (await git(repo, ["worktree", "list", "--porcelain", "-z"], signal))
@@ -171,7 +188,6 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
         const result = JSON.parse(stdout);
         if (typeof result.path !== "string" || !isAbsolute(result.path) || checkedPath(result.path, roots) !== workspace ||
           checkedPath(dirname(result.path), roots) !== parent || result.branch !== branch) throw new Error("worktree_binding_changed");
-        checkPiTrust(parent, trustFile);
       }
       const registered = await registration();
       if (!registered || allowCreate && !registered.includes(`branch refs/heads/${branch}`)) throw new Error("worktree_binding_changed");
@@ -180,6 +196,10 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
         realpathSync.native((await git(workspace, ["rev-parse", "--show-toplevel"], signal)).trimEnd()) !== workspace ||
         realpathSync.native((await git(workspace, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal)).trimEnd()) !==
           realpathSync.native(common.trimEnd())) throw new Error("worktree_binding_changed");
+      if (!legacy) {
+        checkPiTrust(parent, trustFile);
+        checkPiTrust(workspace, trustFile);
+      }
     },
   };
 }
