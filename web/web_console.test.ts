@@ -864,7 +864,7 @@ test("the overview backfills legacy Discord approval views and reports pending e
   add.run(blockerSend, "discord-send", channel, "blocker-message", time + 5);
   add.run("blocker:unrelated:5", "discord-send", channel, "other-message", time + 5);
   add.run("daily-thread:channel:2026-01-01", "discord-thread", channel, thread, time);
-  const map = db.prepare("INSERT INTO discord_message_mappings VALUES (?, ?, ?, ?)");
+  const map = db.prepare("INSERT INTO discord_message_mappings (key,channel_id,message_id,thread_id) VALUES (?, ?, ?, ?)");
   map.run(approvalSend, channel, message, thread);
   map.run(mappedEdit, channel, message, thread);
   map.run(blockerSend, channel, "blocker-message", thread);
@@ -1050,8 +1050,8 @@ test("transaction navigation exposes validated action targets and the current wo
   add.run("receipt", "notification", JSON.stringify({ channelId: channel }), time + 2);
   add.run("unsafe-link", "discord-progress", JSON.stringify({ channelId: channel, messageId: "../bad" }), time + 5);
   add.run("number-id", "discord-progress", `{"channelId":"${channel}","messageId":100000000000000005}`, time + 6);
-  db.prepare("INSERT INTO discord_message_mappings VALUES (?, ?, ?, NULL)").run("approval", channel, message);
-  db.prepare("INSERT INTO discord_message_mappings VALUES (?, ?, ?, NULL)").run("mapped", channel, message);
+  db.prepare("INSERT INTO discord_message_mappings (key,channel_id,message_id) VALUES (?, ?, ?)").run("approval", channel, message);
+  db.prepare("INSERT INTO discord_message_mappings (key,channel_id,message_id) VALUES (?, ?, ?)").run("mapped", channel, message);
   db.prepare(`INSERT INTO event_inbox (position, deliveryId, repositoryId, objectKind, pointer, status)
     VALUES (1, ?, 1, 'pull_request', ?, 'pending')`).run(intent.pointer.deliveryId,
     JSON.stringify({ ...intent.pointer, object: { kind: "pull_request", number: 23 } }));

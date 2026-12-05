@@ -1,3 +1,4 @@
+import type { HumanNotice, PresentationSlot } from "./durable_notice.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { utcHour, type BucketCategory, type BucketEntryDraft, type BucketReceipt } from "./bucket_entries.ts";
@@ -6,10 +7,18 @@ import type { EventStore, ReviewReceipt, ReviewRef, RouteIntent, Target } from "
 import { truncateHandoffText, type Handoff } from "./durable_handoff.ts";
 import type { RunnerCleanupMode, RunnerCleanupObservation, RunnerCleanupTarget } from "./durable_runner.ts";
 
+// SQLite uses this identity for phase cards across daily threads. Other notice kinds keep their own slots.
+const phaseSlotGroup = `json_array(json_extract(last_notice_json,'$.object.repository'), json_extract(last_notice_json,'$.object.kind'),
+  json_extract(last_notice_json,'$.object.number'), coalesce(json_extract(last_notice_json,'$.handoff.gate'), ''))`;
+const resolveActionSlot = `UPDATE presentation_slots SET pending_sync = 1,
+  last_notice_json = json_set(last_notice_json,'$.lifecycle','resolved','$.badge','已结束')`;
+const openAction = `disposition = 'action' AND json_extract(last_notice_json,'$.lifecycle') = 'open'`;
+
 export const callbackScopes = ["phase", "subscriptions", "deliveries/ack", "approvals", "heartbeat"] as const;
 export type Scope = typeof callbackScopes[number];
 export type Status = "queued" | "running" | "waiting-approval" | "waiting-human" | "completed";
 export type Transaction = Target & {
+  objectTitle: string | null;
   requestId: string; envelope: DispatchEnvelope; ref: ObjectRef; observed: ObjectState;
   phase: string; status: Status; version: number; checkpoint: string | null;
   workspace: string; piSession: string; terminal: string | null; terminalName: string | null; terminalCreatedMs: number | null; replayAfter: number;
@@ -34,7 +43,7 @@ export type LedgerEntry = {
 };
 export type Effect = { key: string; transactionId: string | null; kind: string; target: string; receipt: string | null; created_at: number;
   message_summary: string | null };
-export type DiscordMapping = { channel_id: string; message_id: string; thread_id: string | null };
+export type DiscordMapping = { format_version?: "legacy" | "v2"; channel_id: string; message_id: string; thread_id: string | null };
 export type ReviewReconciliation = { key: string; reviewKey: string; result: ReviewReceipt | "absent" };
 type RunnerCrashReceipt = { exitCode: number; generation: number; version: number; terminal: string; consecutiveCrashes: number };
 type Lease = { owner: string; generation: number; lease_until: number; counts_slot: number };
@@ -164,6 +173,19 @@ export class DurableStore {
       CREATE TABLE IF NOT EXISTS native_action_events (
         delivery_id TEXT PRIMARY KEY, pointer TEXT NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS presentation_closed_objects (
+        repository TEXT NOT NULL, object_kind TEXT NOT NULL, object_number INTEGER NOT NULL,
+        PRIMARY KEY (repository, object_kind, object_number)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS presentation_pending (
+        effect_key TEXT PRIMARY KEY, destination TEXT NOT NULL, notice_json TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS presentation_slots (
+        slot_key TEXT PRIMARY KEY, channel_id TEXT NOT NULL, thread_id TEXT NOT NULL, message_id TEXT NOT NULL,
+        disposition TEXT NOT NULL, digest TEXT NOT NULL, update_count INTEGER NOT NULL DEFAULT 1,
+        format_version TEXT NOT NULL DEFAULT 'v2', last_notice_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        pending_sync INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS discord_message_mappings (
         key TEXT PRIMARY KEY, channel_id TEXT NOT NULL, message_id TEXT NOT NULL, thread_id TEXT
       ) STRICT;
@@ -171,6 +193,19 @@ export class DurableStore {
       if (!events.db.prepare("PRAGMA table_info(transactions)").all().some(({ name }) => name === "terminalCreatedMs")) {
         events.db.exec("ALTER TABLE transactions ADD COLUMN terminalCreatedMs INTEGER");
       }
+      if (!events.db.prepare("PRAGMA table_info(transactions)").all().some(({ name }) => name === "object_title")) {
+        events.db.exec("ALTER TABLE transactions ADD COLUMN object_title TEXT");
+      }
+      if (!events.db.prepare("PRAGMA table_info(discord_message_mappings)").all().some(({ name }) => name === "format_version")) {
+        events.db.exec("ALTER TABLE discord_message_mappings ADD COLUMN format_version TEXT NOT NULL DEFAULT 'legacy'");
+      }
+      if (!events.db.prepare("PRAGMA table_info(presentation_slots)").all().some(({name}) => name === "pending_sync")) {
+        events.db.exec(`ALTER TABLE presentation_slots ADD COLUMN pending_sync INTEGER NOT NULL DEFAULT 0;
+          UPDATE presentation_slots SET pending_sync = 1, last_notice_json = json_set(last_notice_json,'$.badge',
+            CASE json_extract(last_notice_json,'$.lifecycle') WHEN 'superseded' THEN '已更新 · 见最新消息' ELSE '已结束' END)
+          WHERE disposition = 'action' AND json_extract(last_notice_json,'$.lifecycle') IN ('superseded','resolved')`);
+      }
+      events.db.exec("CREATE INDEX IF NOT EXISTS presentation_slots_pending_sync ON presentation_slots(updated_at) WHERE pending_sync = 1");
       const reviewColumns = events.db.prepare("PRAGMA table_info(transaction_review_sessions)").all();
       if (!reviewColumns.some(({ name }) => name === "terminalName")) {
         events.db.exec("ALTER TABLE transaction_review_sessions ADD COLUMN terminalName TEXT");
@@ -233,6 +268,11 @@ export class DurableStore {
     });
   }
 
+  updateObjectTitle(ref: ObjectRef, title: string) {
+    this.run(`UPDATE transactions SET object_title = ? WHERE repository_id = ? AND object_kind = ? AND object_number = ? AND object_title IS NOT ?`,
+      title, ref.repository.id, ref.object.kind, ref.object.number, title);
+  }
+
   queueNativeAction(deliveryId: string, pointer: object) {
     this.run("INSERT INTO native_action_events VALUES (?, ?) ON CONFLICT DO NOTHING", deliveryId, JSON.stringify(pointer));
   }
@@ -262,6 +302,7 @@ export class DurableStore {
       JSON.stringify(envelope), intent.ref.repository.fullName.toLowerCase(), intent.ref.repository.id, envelope.object.kind,
       envelope.object.number, "headSha" in envelope.object ? envelope.object.headSha : null, JSON.stringify(intent.state),
       role, session, workspace, session, this.events.cursor().persisted, envelope.description, this.now());
+      if (intent.state.title != null) this.run("UPDATE transactions SET object_title = ? WHERE transactionId = ?", intent.state.title, transactionId);
       if (inserted) {
         this.updateLedger(transactionId);
         this.bucketEntry(`tx:${transactionId}`, "dispatch", transactionId, `创建事务 · ${intent.decision.action}\n${envelope.description}`);
@@ -281,7 +322,7 @@ export class DurableStore {
       FROM transactions WHERE transactionId = ?`, id);
     if (!row) return;
     const envelope = decode<DispatchEnvelope>(row.envelope);
-    return { ...row, envelope, observed: decode(row.observed),
+    return { ...row, objectTitle: row.object_title, envelope, observed: decode(row.observed),
       ref: { repository: { id: row.repository_id as number, fullName: row.repository as string },
         object: { kind: envelope.object.kind, number: envelope.object.number } } } as Transaction;
   }
@@ -358,6 +399,11 @@ export class DurableStore {
         version = version + 1, updated_at = ? WHERE transactionId = ? AND version = ? AND status <> 'completed'`,
       phase, status, summary, checkpoint, reason, this.now(), tx.transactionId, tx.version);
       if (!changed) throw new DurableError(409, "transaction_changed");
+      if (phase !== tx.phase || status === "completed") {
+        this.run(`${resolveActionSlot}
+          WHERE ${openAction} AND json_extract(last_notice_json,'$.transactionId') = ?
+          AND json_extract(last_notice_json,'$.phase') <> ?`, tx.transactionId, phase);
+      }
       const category = status === "waiting-human" ? "blocker" : tx.status === "waiting-human" ? "recovery" : "phase";
       this.bucketEntry(`phase:${tx.transactionId}:${tx.generation}:${tx.version + 1}`, category, tx.transactionId,
         `${phase} · ${status}\n${[summary, reason].filter(Boolean).join("\n")}`);
@@ -388,6 +434,12 @@ export class DurableStore {
       this.updateLedger(tx.transactionId);
       return { version: tx.version + 1, phase, status };
     });
+  }
+
+  phaseHandoff(transactionId: string, phase?: string) {
+    const row = this.get(`SELECT * FROM phase_handoffs WHERE transactionId = ? AND (? IS NULL OR phase = ?)
+      ORDER BY version DESC, rowid DESC LIMIT 1`, transactionId, phase ?? null, phase ?? null);
+    return row && ({ ...row, handoff: decode<Handoff>(row.handoff) } as PhaseHandoffRecord);
   }
 
   pendingPhaseHandoffs(): PhaseHandoffRecord[] {
@@ -865,7 +917,7 @@ export class DurableStore {
   recordDiscordEffect(key: string, receipt: string, mapping: DiscordMapping, transactionId: string | null, summary?: string | null) {
     this.events.atomic(() => {
       const { channel_id, message_id, thread_id } = mapping;
-      this.mapMessage(key, channel_id, message_id, thread_id);
+      this.mapMessage(key, channel_id, message_id, thread_id, mapping.format_version);
       const changed = this.run(`UPDATE transaction_effects SET receipt = ?, transactionId = coalesce(transactionId, ?),
         message_summary = CASE WHEN ? THEN ? ELSE message_summary END WHERE key = ? AND receipt IS NULL`,
       receipt, transactionId, Number(summary !== undefined), summary ?? null, key);
@@ -887,6 +939,114 @@ export class DurableStore {
       AND kind NOT IN ('discord-send', 'discord-edit', 'discord-thread', 'discord-approval-view')`).all(id) as Effect[];
   }
 
+  pendingPresentation(key: string) {
+    return this.get("SELECT destination,notice_json FROM presentation_pending WHERE effect_key=?",key) as
+      {destination: string; notice_json: string} | undefined;
+  }
+
+  stagePresentation(key: string, destination: string, noticeJson: string) {
+    this.run("INSERT INTO presentation_pending VALUES (?, ?, ?) ON CONFLICT DO NOTHING",key,destination,noticeJson);
+    return this.pendingPresentation(key)!;
+  }
+
+  completePresentation(key: string) {
+    this.run("DELETE FROM presentation_pending WHERE effect_key=?",key);
+  }
+
+  getPresentationSlot(key: string) {
+    return this.get("SELECT * FROM presentation_slots WHERE slot_key = ?", key) as PresentationSlot | undefined;
+  }
+
+  // Rank before filtering lifecycle or disposition: a newer FYI or closed card suppresses older actions.
+  listOpenPresentationSlots(channel: string) {
+    return this.events.db.prepare(`SELECT slots.* FROM presentation_slots slots JOIN (SELECT rowid AS slot_row, row_number() OVER (
+      PARTITION BY CASE WHEN json_extract(last_notice_json,'$.kind') = 'phase-handoff' THEN ${phaseSlotGroup} ELSE slot_key END
+      ORDER BY updated_at DESC, rowid DESC) AS ordinal FROM presentation_slots WHERE channel_id = ?) ranked ON ranked.slot_row = slots.rowid
+      WHERE ordinal = 1 AND json_extract(last_notice_json,'$.lifecycle') = 'open'
+      AND NOT (disposition = 'action' AND EXISTS (SELECT 1 FROM transactions
+        WHERE transactionId = json_extract(last_notice_json,'$.transactionId') AND status = 'completed'
+        AND phase <> json_extract(last_notice_json,'$.phase'))) ORDER BY updated_at DESC`).all(channel) as PresentationSlot[];
+  }
+
+  recoveredBlockerSlots() {
+    return this.events.db.prepare(`SELECT s.* FROM presentation_slots s JOIN transactions owner
+      ON owner.transactionId = json_extract(s.last_notice_json,'$.transactionId')
+      WHERE s.disposition = 'recover' AND json_extract(s.last_notice_json,'$.lifecycle') = 'open'
+      AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.repository_id = owner.repository_id AND t.object_kind = owner.object_kind
+        AND t.object_number = owner.object_number AND t.status = 'waiting-human')`).all() as PresentationSlot[];
+  }
+
+  observePresentationObject(ref: ObjectRef, state: ObjectState['state']) {
+    const repository = ref.repository.fullName.toLowerCase();
+    const {kind, number} = ref.object;
+    if (state === 'open') {
+      this.run('DELETE FROM presentation_closed_objects WHERE repository = ? AND object_kind = ? AND object_number = ?', repository, kind, number);
+      return;
+    }
+    this.events.atomic(() => {
+      this.run('INSERT OR IGNORE INTO presentation_closed_objects VALUES (?, ?, ?)', repository, kind, number);
+      this.run(`${resolveActionSlot} WHERE ${openAction}
+        AND lower(json_extract(last_notice_json,'$.object.repository')) = ? AND json_extract(last_notice_json,'$.object.kind') = ?
+        AND json_extract(last_notice_json,'$.object.number') = ?`, repository, kind, number);
+    });
+  }
+
+  pendingPresentationSlotSyncs(): PresentationSlot[] {
+    return this.events.db.prepare("SELECT * FROM presentation_slots WHERE pending_sync = 1 ORDER BY updated_at, rowid").all() as PresentationSlot[];
+  }
+
+  acknowledgeSlotSync(slot: PresentationSlot) {
+    this.run(`UPDATE presentation_slots SET pending_sync = 0 WHERE slot_key = ? AND message_id = ? AND digest = ?
+      AND updated_at = ? AND last_notice_json = ? AND pending_sync = 1`, slot.slot_key, slot.message_id, slot.digest, slot.updated_at, slot.last_notice_json);
+  }
+
+  presentationMarker(slot: PresentationSlot) {
+    // Phase handoff sends and in-place edits use their effect key to render the footer.
+    const mapping = this.get(`SELECT key FROM discord_message_mappings WHERE channel_id = ? AND message_id = ?
+      AND key NOT LIKE 'slot-sync:%' ORDER BY rowid DESC LIMIT 1`, slot.thread_id, slot.message_id);
+    return `m:${stableKey("discord-message", String(mapping?.key ?? slot.message_id)).slice(0,12)}`;
+  }
+
+  upsertPresentationSlot(slot: PresentationSlot) {
+    return this.events.atomic(() => this.writePresentationSlot(slot));
+  }
+
+  private writePresentationSlot(slot: PresentationSlot) {
+    let pending = 0;
+    let retired: PresentationSlot[] = [];
+    const notice = JSON.parse(slot.last_notice_json) as HumanNotice;
+    if (notice.kind === 'phase-handoff') {
+      const {repository, kind, number} = notice.object;
+      const gate = notice.handoff?.gate ?? '';
+      retired = this.events.db.prepare(`UPDATE presentation_slots SET pending_sync = (disposition = 'action'),
+        last_notice_json = json_set(last_notice_json,'$.lifecycle','superseded','$.badge','已更新 · 见最新消息')
+        WHERE channel_id = ? AND slot_key <> ? AND json_extract(last_notice_json,'$.kind') = 'phase-handoff'
+        AND ${phaseSlotGroup} = json_array(?, ?, CAST(? AS INTEGER), ?) AND json_extract(last_notice_json,'$.lifecycle') = 'open' RETURNING *`)
+        .all(slot.channel_id, slot.slot_key, repository, kind, number, gate).filter(row => row.pending_sync === 1) as PresentationSlot[];
+      // A delayed Discord receipt can arrive after its phase changed or after GitHub reported closure.
+      if (notice.disposition === 'action') {
+        const closed = this.get('SELECT 1 FROM presentation_closed_objects WHERE repository = ? AND object_kind = ? AND object_number = ?', repository.toLowerCase(), kind, number);
+        const moved = this.get(`SELECT 1 FROM transactions WHERE transactionId = ? AND phase <> ? AND
+          (status = 'completed' OR EXISTS (SELECT 1 FROM phase_handoffs WHERE transactionId = transactions.transactionId AND phase = ?))`,
+        notice.transactionId ?? null, notice.phase ?? null, notice.phase ?? null);
+        if ((closed || moved) && notice.lifecycle === 'open') {
+          notice.lifecycle = 'resolved';
+          notice.badge = '已结束';
+          pending = 1;
+        }
+      }
+    }
+    this.run(`INSERT INTO presentation_slots (slot_key, channel_id, thread_id, message_id, disposition, digest,
+      update_count, format_version, last_notice_json, created_at, updated_at, pending_sync) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(slot_key) DO UPDATE SET message_id=excluded.message_id, disposition=excluded.disposition,
+      digest=excluded.digest, update_count=excluded.update_count, format_version=excluded.format_version,
+      last_notice_json=excluded.last_notice_json, updated_at=excluded.updated_at, pending_sync=excluded.pending_sync`,
+    slot.slot_key, slot.channel_id, slot.thread_id, slot.message_id, slot.disposition, slot.digest, slot.update_count,
+    slot.format_version, JSON.stringify(notice), slot.created_at, slot.updated_at, pending);
+    if (pending) retired.push(this.getPresentationSlot(slot.slot_key)!);
+    return retired;
+  }
+
   mapping(key: string) {
     return this.get("SELECT * FROM discord_message_mappings WHERE key = ?", key) as DiscordMapping | undefined;
   }
@@ -895,8 +1055,9 @@ export class DurableStore {
     return !!this.get(`SELECT 1 FROM discord_message_mappings WHERE thread_id = ? AND key LIKE 'daily-thread:%'`, id);
   }
 
-  mapMessage(key: string, channel: string, message: string, thread: string | null = null) {
-    this.run("INSERT INTO discord_message_mappings VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", key, channel, message, thread);
+  mapMessage(key: string, channel: string, message: string, thread: string | null = null, format: "legacy" | "v2" = "legacy") {
+    this.run(`INSERT INTO discord_message_mappings (key,channel_id,message_id,thread_id,format_version)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, key, channel, message, thread, format);
   }
 
   openApproval(tx: Transaction, requestId: string, scope: Approval["scope"], question: string | undefined, group: string, live: ObjectState,
@@ -930,6 +1091,15 @@ export class DurableStore {
       handoff: row.handoff === null ? null : decode<Handoff>(row.handoff) } as Approval | undefined;
   }
 
+  resolveApprovalId(id: string): string {
+    if (/^[a-f0-9]{64}$/.test(id)) return id;
+    if (!/^[a-f0-9]{8,63}$/.test(id)) throw new DurableError(404, "approval_not_found");
+    const rows = this.events.db.prepare("SELECT approvalId FROM approvals WHERE approvalId LIKE ? LIMIT 2").all(id + "%");
+    if (!rows.length) throw new DurableError(404, "approval_not_found");
+    if (rows.length > 1) throw new DurableError(409, "approval_id_ambiguous");
+    return String(rows[0].approvalId);
+  }
+
   approval(id: string) { return this.readApproval(this.get("SELECT * FROM approvals WHERE approvalId = ?", id)); }
 
   pendingApproval(id: string) {
@@ -959,7 +1129,7 @@ export class DurableStore {
       if (reply.decision === "choice" && !current.handoff?.options?.some(({ id }) => id === reply.choice)) {
         throw new DurableError(400, "invalid_approval_choice");
       }
-      if (reply.decision === "reply" && (!reply.reason?.trim() || reply.reason.length > 1000 || reply.reason.includes("\0"))) {
+      if (reply.decision === "reply" && (!reply.reason?.trim() || reply.reason.length > (reply.evidence.startsWith("discord-modal:") ? 1500 : 1000) || reply.reason.includes("\0"))) {
         throw new DurableError(400, "invalid_approval_reply");
       }
       const receipt = current.receipt ?? reply;

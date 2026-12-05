@@ -1,6 +1,10 @@
 export type HandoffOption = { id: string; label: string; description?: string; recommended?: boolean };
 export type HandoffEvidence = { label: string; url?: string; detail?: string };
 export type Handoff = {
+  intent?: "action" | "deferred" | "info";
+  headline?: string;
+  blockedBy?: string[];
+  nextStep?: string;
   gate?: string; summary: string; question?: string; options?: HandoffOption[]; evidence?: HandoffEvidence[]; replyHint?: string;
 };
 
@@ -30,7 +34,11 @@ function evidence(value: unknown): value is HandoffEvidence {
 }
 
 export function parseHandoff(value: unknown): Handoff | undefined {
-  if (!fields(value, ["gate", "summary", "question", "options", "evidence", "replyHint"]) || !text(value.summary, 2000) ||
+  if (!fields(value, ["gate", "summary", "question", "options", "evidence", "replyHint", "intent", "headline", "blockedBy", "nextStep"]) || !text(value.summary, 2000) ||
+    (value.intent !== undefined && value.intent !== "action" && value.intent !== "deferred" && value.intent !== "info") ||
+    !optionalText(value.headline, 140) || !optionalText(value.nextStep, 240) ||
+    (value.blockedBy !== undefined && (!Array.isArray(value.blockedBy) || value.blockedBy.length > 5 ||
+      ![...value.blockedBy].every((item) => text(item, 160)))) ||
     !optionalText(value.gate, 120) || !optionalText(value.question, 1000) || !optionalText(value.replyHint, 300)) return;
   const { options, evidence: links } = value;
   if (options !== undefined && (!Array.isArray(options) || options.length < 1 || options.length > 4 ||

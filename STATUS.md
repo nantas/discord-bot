@@ -2,6 +2,8 @@
 
 ## 当前状态
 
+`feat/human-notice-v2` 已实现确定性 Discord Components V2 卡片、交接分级与降噪、原生审批 Modal、审批短 ID 和个人 `/inbox`。分支待独立审查。 [#37](https://github.com/nantas/discord-bot/issues/37)
+
 功能开发主线 Waves 1–4 已合入 `main`：#1 原生运行与配置（PR #7）、#2 云端 Webhook 收件箱（PR #9）、#3 事件总线与配置路由（PR #10）、#4 持久事务与双入口审批（PR #13）、#5 本机只读 Web 控制台（PR #16）。PR #17 修复了 `hc` 运行器的 Pi/PATH 解析与崩溃退避。PR #18 引入仓内 `bot-mode` 和运维 playbook，PR #19 要求在同一 PR 同步项目状态。 [路线图](docs/ROADMAP.md) · [控制与执行协议](docs/architecture/control-execution-protocol.md) · [PR #19](https://github.com/nantas/discord-bot/pull/19)
 
 PR #20 交付面向人工监管的四视图 Web 控制台并关闭 #15。PR #21 将只读控制台改为本机默认免登录、保留可选登录，修复浏览器交互和移动端布局，并加入真实浏览器验证流程。 [PR #20](https://github.com/nantas/discord-bot/pull/20) · [PR #21](https://github.com/nantas/discord-bot/pull/21) · [verify-web-console](.agents/skills/verify-web-console/SKILL.md)

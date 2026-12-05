@@ -267,7 +267,8 @@ test("real lifecycle commits write scoped entries and leave heartbeats and stand
   const entries = f.entries();
   assert.ok(entries.some(({ data }) => data.text.startsWith("SILENT")), JSON.stringify(entries.map(({ data }) => data.text)));
   assert.deepEqual(entries.map(({ data }) => data.category), ["route", "dispatch", "dispatch", "phase", "phase", "approval", "discord",
-    "approval", "discord", "phase", "approval", "blocker", "discord", "recovery", "recovery", "phase", "route", "discord", "route", "discord"]);
+    "approval", "discord", "phase", "approval", "blocker", "discord", "recovery", "recovery", "phase", "route", "discord", "route", "discord", "discord"]);
+  assert.match(entries.at(-1)!.data.text, /阻塞已恢复/);
   assert.equal(entries.filter(({ data }) => data.text.includes("Committed progress") && data.text.startsWith("实施")).length, 1);
   for (const text of ["请求审批", "审批决定 · discord · approve", "审批失效 · scope_changed", "重新核验恢复", "事务换代", "完成 · completed", "NOTIFY", "SILENT"]) {
     assert.ok(entries.some(({ data }) => data.text.includes(text)), text);
@@ -372,7 +373,7 @@ test("delayed phase, approval, and a reconciled Discord send append to the curre
   const written = f.entries().filter(({ conversation }) => conversation === current.conversation);
   assert.equal(written.filter(({ data }) => data.text.includes("Delayed phase") && data.eventTime === latePhaseTime && data.transactionId === id).length, 1);
   assert.equal(written.filter(({ data }) => data.text.startsWith("审批决定 · github") && data.eventTime === eventTime && data.transactionId === id).length, 1);
-  assert.equal(written.filter(({ data }) => data.category === "discord" && data.text.includes("issues/opened") && data.eventTime === latePhaseTime).length, 1);
+  assert.equal(written.filter(({ data }) => data.category === "discord" && data.text.includes("议题已创建") && data.eventTime === latePhaseTime).length, 1);
   assert.equal(f.sent.size, 2, "the lost receipt was reconciled without sending a second notification");
   f.store.phase(tx(), "完成", "completed", "Done", null, null);
   await f.runtime.processOnce();

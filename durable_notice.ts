@@ -1,0 +1,78 @@
+import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
+import type { Handoff } from "./durable_handoff.ts";
+import type { ObjectRef } from "./event_router.ts";
+import type { RouteIntent } from "./event_store.ts";
+
+export type ObjectMeta = { repository: string; kind: "issue" | "pull_request"; number: number; title: string | null; url: string };
+export type NoticeDisposition = "decide" | "recover" | "action" | "fyi";
+export type NoticeLifecycle = "open" | "resolved" | "invalidated" | "superseded";
+export type HumanNotice = {
+  kind: "approval" | "blocker" | "phase-handoff" | "notify"; object: ObjectMeta;
+  disposition: NoticeDisposition; lifecycle: NoticeLifecycle; badge: string; summary: string; handoff?: Handoff;
+  transactionId?: string; approvalId?: string; phase?: string; waitingReason?: string
+};
+export type PresentationSlot = {
+  pending_sync?: number;
+  slot_key: string; channel_id: string; thread_id: string; message_id: string; disposition: NoticeDisposition;
+  digest: string; update_count: number; format_version: "legacy" | "v2"; last_notice_json: string; created_at: number; updated_at: number
+};
+
+export function objectMeta(ref: ObjectRef, title?: string | null): ObjectMeta {
+  const { kind, number } = ref.object;
+  const repository = ref.repository.fullName;
+  return { repository, kind, number, title: title ?? null, url: `https://github.com/${repository}/${kind === "issue" ? "issues" : "pull"}/${number}` };
+}
+
+export function noticeDisposition(kind: HumanNotice["kind"], handoff?: Handoff): Pick<HumanNotice, "badge" | "disposition"> {
+  if (kind === "approval") return { disposition: "decide", badge: "需你拍板" };
+  if (kind === "blocker") return { disposition: "recover", badge: "阻塞待恢复" };
+  if (kind === "phase-handoff") {
+    if (handoff?.blockedBy?.length) return { disposition: "fyi", badge: "已暂缓 · 前置未结案" };
+    if (handoff?.intent === "deferred") return { disposition: "fyi", badge: "已暂缓" };
+    if (handoff?.intent === "action") return { disposition: "action", badge: "待你实操" };
+  }
+  return { disposition: "fyi", badge: "仅知会" };
+}
+
+const reasons: Record<string, string> = {
+  workflow_binding_changed: "工作流绑定已变更。请核对事务对应的仓库和工作流配置，再重试。",
+  worktree_unavailable: "事务工作树不可用。请检查受信路径、远端分支和访问权限，再重试。",
+  runner_circuit_open: "运行器已连续退出。请检查运行日志并修复退出原因，再恢复事务。",
+  hc_unavailable: "无法连接 Herdr。请确认本机 Herdr 服务和登录会话可用，再恢复事务。",
+  runner_launch_unknown: "运行器启动结果待核实。请核对原终端与启动收据，再决定是否重试。",
+  runner_status_unknown: "运行器状态待核实。请检查原终端是否仍在执行，再恢复事务。",
+  side_effect_unknown: "外部操作结果待核实。请查验目标和操作收据后再恢复，避免重复执行。",
+  missing_checkpoint: "缺少恢复检查点。请核实已完成的操作并补齐恢复依据。",
+  dispatch_object_changed: "派发依据已变化。请在 GitHub 核对当前对象与原事务范围。",
+  dispatch_object_unavailable: "无法读取派发对象。请检查对象是否可访问及仓库权限。",
+  dispatch_failed: "任务派发失败。请核对运行器状态和派发收据，再恢复事务。",
+};
+export function waitingReasonText(reason: string | null) {
+  const code = reason?.split(":",1)[0] ?? "";
+  return Object.hasOwn(reasons, code) ? reasons[code] : "事务需要人工恢复。请查看技术详情，核实最后一次操作的收据后重试。";
+}
+
+export function plainText(value: string, max: number) {
+  return Array.from(value.replace(/\s+/g, " ").trim()).slice(0, max).join("");
+}
+
+export function conciseText(value: string, max = 340) {
+  const withoutHashes = value.replace(/\b[a-f\d]{40,64}\b/gi, "");
+  const prose = withoutHashes.split(/\r?\n/).filter(line => !/^\s*(?:```|\$ |(?:git|gh|npm|node|uv|python3?|curl|hc)\s)/.test(line)).join(" ");
+  return plainText(prose, max) || plainText(withoutHashes, max) || plainText(value, max);
+}
+export function sanitizeControlPlaneText(value: string, secrets: ReturnType<BucketSecrets>) {
+  return redactBucketText(value, secrets);
+}
+export function noticeSummary(notice: HumanNotice) {
+  const title = [notice.object.repository + "#" + notice.object.number, plainText(notice.object.title ?? "", 140)].filter(Boolean).join(" ");
+  return `${notice.badge} · ${title}\n${conciseText(notice.handoff?.headline ?? notice.summary)}`;
+}
+export function notifySummary(intent: RouteIntent): string | null {
+  const { name, action } = intent.event;
+  if (name === "issue_comment" && action === "edited") return null;
+  if (name === "issues" && ["field_added", "field_removed", "field_updated", "edited"].includes(action)) return intent.changeSummary?.trim() || null;
+  const actions: Record<string, string> = { opened: "已创建", closed: "已关闭", reopened: "已重新打开", labeled: "已添加标签", unlabeled: "已移除标签", synchronize: "已更新提交", changed: "状态已变更", status_changed: "状态已变更", created: "已新增", submitted: "已提交" };
+  const object = name === "issue_comment" ? "评论" : name === "pull_request_review" ? "审查意见" : intent.state.kind === "issue" ? "议题" : "拉取请求";
+  return `${object}${actions[action] ?? `有更新（${action}）`}`;
+}

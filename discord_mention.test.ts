@@ -24,7 +24,8 @@ test("approval mention commands bind the mentioned bot and cap optional or requi
     assert.equal(parseApprovalMention(command, botId)?.decision, decision === "reply" ? undefined : decision);
   }
   assert.equal(parseApprovalMention(`<@${botId}> reply ${approvalId}   `, botId), undefined);
-  assert.equal(parseApprovalMention(`<@${botId}> reply ${approvalId.slice(1)} x`, botId), undefined);
+  for (const size of [8, 63]) assert.equal(parseApprovalMention(`<@${botId}> reply ${approvalId.slice(0,size)} x`, botId)?.approvalId, approvalId.slice(0,size));
+  for (const invalid of [approvalId.slice(0,7), `${approvalId}a`, "abcDEF12"]) assert.equal(parseApprovalMention(`<@${botId}> reply ${invalid} x`, botId), undefined);
   assert.equal(parseApprovalMention(`<@${botId}> reply ${approvalId}\nx`, botId), undefined);
 });
 const snapshot = { fetchedAt: "now", repositories: [{ repo: "owner/repo", events: [] }] };

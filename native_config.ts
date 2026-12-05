@@ -45,7 +45,7 @@ type Listener = { host: "127.0.0.1"; port: number };
 type ControlPlane = {
   version: 1;
   bucketSeconds: 3600;
-  discordPresentation: { mode: "daily" | "channel"; timezone: string; hourlyThreads: { enabled: boolean } };
+  discordPresentation: { mode: "daily" | "channel"; timezone: string; mentionApprovers?: boolean; hourlyThreads: { enabled: boolean } };
   webListener: Listener;
   callbackListener: Listener;
   transaction: {

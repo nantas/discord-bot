@@ -18,6 +18,7 @@ export type Delivery = Target & EventIdentity & {
 };
 export type DeliveryAck = Target & Pick<Delivery, "deliveryRequestId" | "deliveryId" | "eventKey">;
 export type RouteIntent = {
+  changeSummary?: string;
   requestId: string; ref: ObjectRef; state: ObjectState; event: EventIdentity;
   decision: Decision; pointer: EventPointer; envelope?: DispatchEnvelope;
 };
@@ -371,6 +372,18 @@ export class EventStore {
       }
       return receipt;
     });
+  }
+
+  issueChangeSummary(ref: ObjectRef, state: ObjectState, position: number) {
+    const row = this.db.prepare(`SELECT state FROM event_inbox WHERE repositoryId = ? AND objectKind = 'issue' AND objectNumber = ?
+      AND status = 'processed' AND position < ? AND state IS NOT NULL ORDER BY position DESC LIMIT 1`).get(ref.repository.id,ref.object.number,position);
+    if (!row || state.kind !== "issue") return;
+    const previous = JSON.parse(String(row.state)) as IssueState;
+    const changes = [];
+    if (previous.title != null && state.title != null && previous.title !== state.title) changes.push("议题标题已更新");
+    if (previous.stage !== state.stage) changes.push(`阶段从 ${previous.stage ?? "未设置"} 变为 ${state.stage ?? "未设置"}`);
+    if (previous.issueType !== state.issueType) changes.push(`类型变为 ${state.issueType ?? "未设置"}`);
+    return changes.join("，") || undefined;
   }
 
   route(intent: RouteIntent): void {

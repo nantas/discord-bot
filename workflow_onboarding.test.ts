@@ -298,9 +298,9 @@ test("two independent workflows share one control plane with distinct routing, D
     action: "SILENT", description: f.sandbox.actions.SILENT,
     route: { configRevision: f.sandboxRevision, matchKind: "matrix", issueType: "lab/experiment", issueStage: "untriaged" },
   });
-  assert.deepEqual(plane.sends.map(({ channel, content }) => [channel, content.split("\n")[0]]), [
-    [primaryChannel, `https://github.com/${primaryRepo.fullName}/issues/2`],
-    [sandboxChannel, `https://github.com/${sandboxRepo.fullName}/issues/3`],
+  assert.deepEqual(plane.sends.map(({ channel, content }) => [channel, content.split("\n")[0].trim()]), [
+    [primaryChannel, `仅知会 · ${primaryRepo.fullName}#2`],
+    [sandboxChannel, `仅知会 · ${sandboxRepo.fullName}#3`],
   ]);
 
   const [primary, sandbox, primaryFallback, sandboxFallback, sandboxNotify] = plane.routes;
@@ -337,7 +337,7 @@ test("two independent workflows share one control plane with distinct routing, D
     assert.ok(approval);
     await plane.presentation.approval(plane.store.transaction(tx.transactionId)!, approval);
     assert.equal(plane.sends.at(-1)?.channel, channel);
-    assert.match(plane.sends.at(-1)!.content, new RegExp(approvalId));
+    assert.equal(JSON.parse(plane.store.listOpenPresentationSlots(channel).find(slot => slot.disposition === "decide")!.last_notice_json).approvalId, approvalId);
 
     const reply = { decision: "approve", evidence: "synthetic Discord approval" } as const;
     await assert.rejects(plane.runtime.discordReply(approvalId, version, { id: denied, guildId, bot: false }, reply), /invalid_approver/);

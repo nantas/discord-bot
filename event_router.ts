@@ -7,6 +7,7 @@ export type Role = "execution" | "review";
 export type EventObject = Exclude<EventPointer["object"], { kind: "repository" }>;
 export type ObjectRef = { repository: EventPointer["repository"]; object: EventObject };
 export type IssueState = {
+  title?: string | null;
   kind: "issue";
   state: "open" | "closed";
   labels: string[];
@@ -17,6 +18,7 @@ export type IssueState = {
   updatedAt: string;
 };
 export type PullRequestState = {
+  title?: string | null;
   kind: "pull_request";
   state: "open" | "closed";
   headSha: string;

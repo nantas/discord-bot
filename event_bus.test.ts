@@ -1139,12 +1139,12 @@ test("GitHub reader binds numeric repository identity and handles organization f
       return Response.json(stage ? [{ issue_field_name: "stage", data_type: "single_select", value: 81, single_select_option: { name: stage } }] : [], { status });
     }
     if (url.pathname.endsWith(`/issues/${issue.object.number}`)) {
-      return Response.json({ number: issue.object.number, state: "open", labels: [{ name: "type:requirement" }], type: { name: "Task" }, updated_at: time });
+      return Response.json({ number: issue.object.number, title: "测试标题", state: "open", labels: [{ name: "type:requirement" }], type: { name: "Task" }, updated_at: time });
     }
     return Response.json({ id: repositoryId });
   };
   const read = createGitHubObjectReader(fetcher);
-  assert.deepEqual(await read(issue, workflow()), { kind: "issue", state: "open", labels: ["type:requirement"], closedAt: null, issueType: "Task", stage: "acceptance", updatedAt: time });
+  assert.deepEqual(await read(issue, workflow()), { kind: "issue", title: "测试标题", state: "open", labels: ["type:requirement"], closedAt: null, issueType: "Task", stage: "acceptance", updatedAt: time });
   stage = null;
   assert.equal((await read(issue, workflow()) as IssueState).stage, null);
   status = 403;

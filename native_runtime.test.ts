@@ -438,10 +438,20 @@ else if (args[0] === 'step') {
           }
           assert.equal(body.enforce_nonce, true);
           assert.match(body.nonce, /^[a-f0-9]{24}$/);
-          assert.ok(body.content.endsWith('\\n\\n-# ' + body.nonce));
-          if (route === '/channels/' + channel + '/messages') return { id: 'fake-day-anchor' };
+          const marker = 'm:' + body.nonce.slice(0, 12);
+          if (route === '/channels/' + channel + '/messages') {
+            assert.match(body.content, /^📅 \\d{4}-\\d{2}-\\d{2} · project/);
+            assert.ok(body.content.endsWith('-# anchor · ' + marker));
+            return { id: 'fake-day-anchor' };
+          }
           assert.equal(route, '/channels/fake-day-anchor/messages');
-          assert.ok(body.content.startsWith('https://github.com/owner/project/issues/1\\nissues/opened · open'));
+          assert.equal(body.content, undefined);
+          assert.equal(body.flags, 32768 | 4096);
+          assert.deepEqual(body.allowed_mentions, {parse:[]});
+          const components = body.components[0].components;
+          assert.equal(components[0].accessory.url, 'https://github.com/owner/project/issues/1');
+          assert.ok(components[2].content.includes('议题已创建'));
+          assert.ok(components.at(-1).content.endsWith(marker));
           setTimeout(() => console.log('fake event notification complete'), 100);
           return { id: 'fake-event-notification' };
         }
