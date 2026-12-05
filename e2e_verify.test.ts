@@ -239,6 +239,36 @@ test("observe uses only safe evidence pages, classifies confirmed issues and dis
   await assert.rejects(observe({ baseUrl: "https://relay.example.test" }), /127\.0\.0\.1/);
 });
 
+test("observe removes entire header-bearing fields, including double-encoded JSON with a trailing backslash", { timeout: 15_000 }, async context => {
+  const normal = "Reviewed the onboarding result";
+  const summaries = [
+    JSON.stringify(JSON.stringify({ Authorization: "Digest fixture\\", Cookie: "sid=FAKE2" })),
+    JSON.stringify({ Cookie: "sid=FAKE1; csrf=FAKE2", Authorization: "Digest FAKE3" }),
+    "heading\nCookie: sid=FAKE1; csrf=FAKE2\ncontinuation FAKE3",
+    'Authorization\n"\n: Digest FAKE3',
+    normal,
+  ];
+  const baseUrl = await loopback(context, (req, res) => {
+    if (req.url === "/v1/view/snapshot") return json(res, { dialogueBuckets: [], transactions: summaries.map((_, i) => ({
+      transactionId: `tx-${i}`, objectKind: "discord_request", ref: `sample-${i}`, summary: summaries[i],
+      phase: i === 0 ? "Cookie=sid=FAKE4; csrf=FAKE5" : "done",
+    })) });
+    const ref = req.url?.match(/^\/v1\/view\/transactions\/sample-([0-4])\/evidence$/);
+    assert.ok(ref);
+    json(res, { latestWorkerSummary: null, items: [] });
+  });
+  const jsonReport = await main(["observe", "--base-url", baseUrl]);
+  const markdownReport = await main(["observe", "--base-url", baseUrl, "--markdown"]);
+  for (const report of [jsonReport, markdownReport]) {
+    assert.equal(report.code, 0);
+    assert.doesNotMatch(report.output, /FAKE[1-5]|fixture|sid=|csrf=/);
+    assert.ok(report.output.includes(normal));
+  }
+  const requests = JSON.parse(jsonReport.output).discordRequests;
+  assert.deepEqual(requests.map((item: { summary: string }) => item.summary), [...Array(4).fill("[REDACTED]"), normal]);
+  assert.equal(requests[0].phase, "[REDACTED]");
+});
+
 test("health probes snapshot and promptly disconnects SSE, emitting only safe status and log metrics", { timeout: 15_000 }, async context => {
   const root = temporary(context);
   let sseClosed: () => void;
@@ -432,10 +462,9 @@ test("CLI rejects unknown flags with JSON, and rollout defaults to a dry run", {
   assert.equal(direct.applied, false);
   assert.deepEqual(redact({ [`Bearer ${token}`]: [otherPath, `github_pat_faketoken`, `Set-Cookie: sid=FAKE1; csrf=FAKE2`],
     authorization: "Bearer fake",
-    harmless: "Discord Bot onboarding evidence" }), { "[REDACTED]": ["[LOCAL PATH]", "[REDACTED]", "Cookie: [REDACTED]"], authorization: "[REDACTED]", harmless: "Discord Bot onboarding evidence" });
+    harmless: "Discord Bot onboarding evidence" }), { "[REDACTED]": ["[LOCAL PATH]", "[REDACTED]", "[REDACTED]"], authorization: "[REDACTED]", harmless: "Discord Bot onboarding evidence" });
   const credentials = { "Set-Cookie": 'sid=FAKE6; csrf="FAKE7"', Authorization: "Digest FAKE8", status: "safe" };
-  const sanitized = { "Set-Cookie": "[REDACTED]", Authorization: "[REDACTED]", status: "safe" };
-  assert.equal(redact(JSON.stringify(credentials)), JSON.stringify(sanitized));
-  assert.equal(redact(JSON.stringify(JSON.stringify(credentials))), JSON.stringify(JSON.stringify(sanitized)));
-  assert.equal(redact("Authorization=Digest FAKE9; nonce=FAKE10"), "Authorization: [REDACTED]");
+  assert.equal(redact(JSON.stringify(credentials)), "[REDACTED]");
+  assert.equal(redact(JSON.stringify(JSON.stringify(credentials))), "[REDACTED]");
+  assert.equal(redact("Authorization=Digest FAKE9; nonce=FAKE10"), "[REDACTED]");
 });

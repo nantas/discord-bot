@@ -38,21 +38,19 @@ const credentialPatterns = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
 ];
 
-function scrubText(value) {
-  value = value
-    .replace(/\\"((?:set-)?cookie|authorization)\\"\s*:\s*\\"(?:[^"\\]|\\{2,}"|\\[^"\\]|\\\\)*\\"/gi, '\\"$1\\":\\"[REDACTED]\\"')
-    .replace(/"((?:set-)?cookie|authorization)"\s*:\s*"(?:[^"\\]|\\.)*"/gi, '"$1":"[REDACTED]"')
-    .replace(/\b(?:set-)?cookie\s*[:=]\s*[^\r\n]+/gi, 'Cookie: [REDACTED]')
-    .replace(/\bauthorization\s*[:=]\s*[^\r\n]+/gi, 'Authorization: [REDACTED]');
+const sensitiveHeader = /(?:^|[\s"'\\,;({\[])(?:(?:set-)?cookie|authorization)\s*["'\\]*\s*[:=]/i;
+
+function redactText(value) {
+  value = value.split(/\r?\n/).map(line => sensitiveHeader.test(line) ? '[REDACTED]' : line).join('\n');
   for (const pattern of credentialPatterns) value = value.replace(pattern, '[REDACTED]');
   return value.replace(/(?:file:\/\/)?(?:\/|%2f)(?:Users|Volumes)(?:\/|%2f)[^\r\n"'`<>\]),;]*/gi, '[LOCAL PATH]');
 }
 
 export function redact(value) {
-  if (typeof value === 'string') return scrubText(value);
+  if (typeof value === 'string') return sensitiveHeader.test(value) ? '[REDACTED]' : redactText(value);
   if (Array.isArray(value)) return value.map(redact);
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [scrubText(key),
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [redactText(key),
       /^(?:set-cookie|cookie|authorization)$/i.test(key) ? '[REDACTED]' : redact(entry)]));
   }
   return value;
@@ -346,7 +344,7 @@ export async function rollout({ apply = false, baseUrl, label = 'com.nantas.disc
 const discordUrl = value => typeof value === 'string' && discordUrlPattern.test(value) ? value : null;
 const channel = value => discordUrl(value)?.match(discordUrlPattern)[1] ?? null;
 function issueUrls(value) {
-  if (typeof value === 'string') return scrubText(value).match(issueUrlPattern) ?? [];
+  if (typeof value === 'string') return redact(value).match(issueUrlPattern) ?? [];
   if (Array.isArray(value)) return value.flatMap(issueUrls);
   if (value && typeof value === 'object') return Object.values(value).flatMap(issueUrls);
   return [];
@@ -404,7 +402,7 @@ function exactIssueUrl(value) {
 function confirmedCompletionUrl(receipt) {
   const explicit = exactIssueUrl(receipt.createdIssueUrl ?? receipt.issueUrl);
   if (explicit) return explicit;
-  const summary = typeof receipt.summary === 'string' ? receipt.summary : '';
+  const summary = typeof receipt.summary === 'string' ? redact(receipt.summary) : '';
   return exactIssueUrl(summary.match(
     /(?:^|\n)\s*(?:created\s+(?:the\s+)?(?:github\s+)?issue(?:\s+#\d+)?|(?:github\s+)?issue(?:\s+#\d+)?\s+(?:was\s+)?created|已创建\s*(?:GitHub\s*)?(?:Issue|工单))\s*[:：]?\s*<?(https:\/\/github\.com\/[^\s<>]+)>?(?:\s|$)/i)?.[1]?.replace(/[.,;]+$/, ''));
 }
@@ -478,7 +476,6 @@ export async function observe({ since, baseUrl, fetcher = fetch } = {}) {
 }
 
 const markdownCell = value => String(value ?? '—')
-  .replace(/\b(?:Cookie|Authorization): \[REDACTED\]/g, '[REDACTED]')
   .replace(/[\r\n\u0000-\u001f]/g, ' ').replace(/[\\`*_{}\[\]<>|@]/g, '\\$&');
 export function observeMarkdown(observation) {
   const { since, dialogueBuckets, discordRequests, evidenceEndpointStatus, channelDriftCount, warnings } = redact(observation);
@@ -514,8 +511,8 @@ export function observeMarkdown(observation) {
     for (const url of tx.createdIssueUrls) sections.push(`- Created Issue <${url}>`);
     for (const url of tx.mentionedIssueUrls) sections.push(`- Mentioned Issue <${url}>`);
   }
-  const draft = scrubText(sections.join('\n'));
-  requireThat(draft === scrubText(draft), 'Markdown contains unredacted evidence');
+  const draft = redactText(sections.join('\n'));
+  requireThat(draft === redactText(draft), 'Markdown contains unredacted evidence');
   return draft;
 }
 
