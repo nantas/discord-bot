@@ -284,21 +284,31 @@ export function isBotProtocolPath(value: string) {
     value.split("/").every((part) => part && part !== "." && part !== "..");
 }
 
-function validateWorkflow(workflow: Workflow, instance: PrivateInstance, location: string) {
+// Instance bindings are checked separately. Standalone workflow validation never reads private configuration.
+export function parseWorkflowConfig(text: string, location = "仓库配置"): Workflow & { configRevision: string } {
+  const workflow = parseLayer<Workflow>(text, "workflow", location);
+  const repository = workflow.repository.toLowerCase();
+  if (!isRepositoryName(repository)) invalid(location, "仓库标识无效");
+  const allowedIssueTargetRepos = (workflow.allowedIssueTargetRepos ?? [repository]).map(repo => repo.toLowerCase());
+  if (allowedIssueTargetRepos.some(repo => !isRepositoryName(repo)) || new Set(allowedIssueTargetRepos).size !== allowedIssueTargetRepos.length) {
+    invalid(`${location}.allowedIssueTargetRepos`, "必须包含唯一的规范仓库标识");
+  }
+  absolutePath(workflow.repoRoot, "repoRoot");
+  absolutePath(workflow.entrySkill, "entrySkill");
+  validateWorkflow(workflow, location);
+  return { ...workflow, repository, allowedIssueTargetRepos, configRevision: createHash("sha256").update(text).digest("hex") };
+}
+
+function validateWorkflow(workflow: Workflow, location: string) {
   if (workflow.botProtocolPath !== undefined && (!workflow.baseBranch || !isBotProtocolPath(workflow.botProtocolPath))) {
     invalid(`${location}.botProtocolPath`, "必须是安全的仓库相对路径且同时配置 baseBranch");
   }
   if (workflow.baseBranch !== undefined && !isGitBranchName(workflow.baseBranch)) {
     invalid(`${location}.baseBranch`, "必须是合法的 Git 短分支名");
   }
-  const { execution, review } = workflow.identityProfiles;
-  if (!Object.hasOwn(instance.githubApps, execution) || !Object.hasOwn(instance.githubApps, review)
-    || instance.githubApps[execution].ghProfile !== "local-agent" || instance.githubApps[review].ghProfile !== "grok-bot") {
+  if (workflow.identityProfiles.execution === workflow.identityProfiles.review) {
     invalid(location, "执行角色必须引用 local-agent，审查角色必须引用 grok-bot");
   }
-  if (!Object.hasOwn(instance.discord.channelIds, workflow.discordChannel)) invalid(location, "引用了未登记的 Discord 频道");
-  if (!Object.hasOwn(instance.approverGroups, workflow.approval.approverGroup)) invalid(location, "引用了未登记的审批组");
-
   const { issue } = workflow;
   const stages = new Set(issue.stageKeys);
   if (!stages.has(issue.emptyStageKey)) invalid(location, "emptyStageKey 必须存在于 stageKeys");
@@ -342,22 +352,19 @@ export function readNativeConfig(path: string) {
     const { canonical, text } = readLayerFile(file, location);
     if (files.has(canonical)) invalid(location, "重复载入配置文件");
     files.add(canonical);
-    const workflow = parseLayer<Workflow>(text, "workflow", location);
-    const repository = workflow.repository.toLowerCase();
-    if (!isRepositoryName(repository)) invalid(location, "仓库标识无效");
-    const allowedIssueTargetRepos = (workflow.allowedIssueTargetRepos ?? [repository]).map((repo) => repo.toLowerCase());
-    if (allowedIssueTargetRepos.some((repo) => !isRepositoryName(repo)) || new Set(allowedIssueTargetRepos).size !== allowedIssueTargetRepos.length) {
-      invalid(`${location}.allowedIssueTargetRepos`, "必须包含唯一的规范仓库标识");
-    }
+    const workflow = parseWorkflowConfig(text, location);
+    const { repository, identityProfiles: { execution, review } } = workflow;
     if (workflows.has(repository)) invalid(location, "重复配置仓库");
-    validateWorkflow(workflow, instance, location);
+    if (!Object.hasOwn(instance.githubApps, execution) || !Object.hasOwn(instance.githubApps, review)
+      || instance.githubApps[execution].ghProfile !== "local-agent" || instance.githubApps[review].ghProfile !== "grok-bot") {
+      invalid(location, "执行角色必须引用 local-agent，审查角色必须引用 grok-bot");
+    }
+    if (!Object.hasOwn(instance.discord.channelIds, workflow.discordChannel)) invalid(location, "引用了未登记的 Discord 频道");
+    if (!Object.hasOwn(instance.approverGroups, workflow.approval.approverGroup)) invalid(location, "引用了未登记的审批组");
     workflows.set(repository, {
       ...workflow,
-      repository,
-      allowedIssueTargetRepos,
       repoRoot: trustedPath(workflow.repoRoot, trustedRoots, "repoRoot"),
       entrySkill: trustedPath(workflow.entrySkill, trustedRoots, "entrySkill"),
-      configRevision: createHash("sha256").update(text).digest("hex"),
     });
   }
   return { instance, global, trustedRoots, workflows };

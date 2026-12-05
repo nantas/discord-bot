@@ -37,9 +37,9 @@ PR #36 修复新建 Issue 连续收到 `issues/status_changed`、`opened` 和 `l
 | 项目 | 结果 |
 | --- | --- |
 | 仓库 | `nantas/discord-bot` |
-| `main` HEAD | `a6ea651`（[PR #39](https://github.com/nantas/discord-bot/pull/39) 合入后）。 |
+| `main` HEAD | `83ef8a2`（[#43](https://github.com/nantas/discord-bot/issues/43) 本机只读巡检）。 |
 | `dwbonk-design` `origin/dev` | `41070db`（[PR #206](https://github.com/hardpixel-games/dwbonk-design/pull/206) 合入后）。 |
-| 本机 LaunchAgent | `3fbc642`，远端基线自动同步已生效，原 SQLite 数据库已幂等完成 `approvals.handoff` 列与 `phase_handoffs` 表迁移。 |
+| 本机 LaunchAgent | [#43](https://github.com/nantas/discord-bot/issues/43) 只读巡检确认服务就绪、快照和 SSE 正常、持久游标与 ACK 一致。历史部署 `3fbc642` 已验证远端基线自动同步，并完成 `approvals.handoff` 列与 `phase_handoffs` 表的幂等迁移。 |
 | Node.js / npm | `v24.22.1` / `11.19.1` |
 | Herdr / Pi | `hc 0.1.23` / `pi 1.8.0` |
 | 核心依赖 | `@earendil-works/pi-durable` 1.6.1、`discord.js` 14.28.1 |
@@ -50,5 +50,7 @@ PR #36 修复新建 Issue 连续收到 `issues/status_changed`、`opened` 和 `l
 2. [#11 测试仓验证](https://github.com/nantas/discord-bot/issues/11) 已关闭；实机观察到的两项非阻塞备注——跨海 Webhook 超时兜底，以及 `Discord 审批回复失败` 的处理和无敏诊断——已随 PR #28 合入 `main`。 [实机验收证据](https://github.com/nantas/discord-bot/issues/11#issuecomment-7318507703)
 3. #15 已由 PR #20 关闭。后续控制台变更合入前，使用 `verify-web-console` 在真实 Chrome 中验证桌面和移动端流程并保留证据。 [#15](https://github.com/nantas/discord-bot/issues/15) · [浏览器验证入口](.agents/skills/verify-web-console/SKILL.md)
 4. [#26](https://github.com/nantas/discord-bot/issues/26) 已随 PR #29 合入 `main`；连续总账只读检索和频道对话已随 PR #39 合入 `main`。 [#30](https://github.com/nantas/discord-bot/issues/30) · [#34](https://github.com/nantas/discord-bot/issues/34) · [PR #39](https://github.com/nantas/discord-bot/pull/39) · [Bucket 入账契约](docs/architecture/system-architecture.md#bucket-conversation-与-active-ledger)
+
+5. 发版或接入新仓时使用端到端验收剧本。合并前核对受信远端基线并执行隔离验证，实机验收后用 `observe --markdown` 生成脱敏草稿。`dwbonk-design` 的频道漂移跟踪见 #42。 [验收剧本](.agents/skills/discord-bot-domain/playbooks/e2e-onboarding-verify.md) · [#43](https://github.com/nantas/discord-bot/issues/43) · [#42](https://github.com/nantas/discord-bot/issues/42)
 
 具体工作、讨论和验收证据记录在 GitHub Issues。真实环境操作须经明确授权。 [协作约定](AGENTS.md) · [GitHub Issues](https://github.com/nantas/discord-bot/issues)
