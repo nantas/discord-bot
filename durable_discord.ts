@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { ButtonStyle, ComponentType, MessageFlags, SeparatorSpacingSize, TextInputStyle, Routes, type ModalSubmitInteraction, type ChatInputCommandInteraction, type APIActionRowComponent, type APIButtonComponentWithCustomId,
   type APIMessage, type ButtonInteraction, type Client, type InteractionDeferReplyOptions, type REST } from "discord.js";
-import { conciseText, plainText, noticeDisposition, noticeSummary, notifySummary, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice } from "./durable_notice.ts";
+import { conciseText, plainText, noticeDisposition, noticeSummary, notifySummary, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
 import { truncateHandoffText } from "./durable_handoff.ts";
 import type { Workflow } from "./event_router.ts";
 import { stableKey } from "./event_router.ts";
@@ -253,6 +253,35 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
   }
 
   const slotWork = new Map<string, Promise<void>>();
+  async function withSlot(key: string, work: () => Promise<void>) {
+    const previous = slotWork.get(key);
+    const task = (async () => { await previous?.catch(() => {}); await work(); })();
+    slotWork.set(key, task);
+    try { await task; } finally { if (slotWork.get(key) === task) slotWork.delete(key); }
+  }
+
+  async function syncRetiredSlot(slot: PresentationSlot, signal?: AbortSignal) {
+    await withSlot(slot.slot_key, async () => {
+      const current = store.getPresentationSlot(slot.slot_key);
+      if (!current?.pending_sync || current.message_id !== slot.message_id || current.digest !== slot.digest ||
+        current.updated_at !== slot.updated_at || current.last_notice_json !== slot.last_notice_json) return;
+      const notice = JSON.parse(slot.last_notice_json) as HumanNotice;
+      const key = `slot-sync:${stableKey(slot.slot_key, slot.message_id, slot.digest, slot.updated_at, notice.lifecycle)}`;
+      const sanitizeText = (value: string) => sanitizeControlPlaneText(value, knownSecrets());
+      const content = sanitizeText(noticeSummary(notice));
+      const summary = summarize(content);
+      const txId = notice.transactionId ?? null;
+      beginPresentation(key, txId, "discord-edit", slot.message_id, content, summary);
+      const card = {notice, marker: store.presentationMarker(slot), count: slot.update_count};
+      await port.edit(slot.thread_id, slot.message_id, {content, sanitizeText, ...(slot.format_version === "v2" && {card})}, signal);
+      store.events.atomic(() => {
+        store.acknowledgeSlotSync(slot);
+        store.recordDiscordEffect(key, "presented", {channel_id: slot.thread_id, thread_id: slot.thread_id === slot.channel_id ? null : slot.thread_id,
+          message_id: slot.message_id, format_version: slot.format_version}, txId, summary);
+      });
+    });
+  }
+
   async function present(key: string, parent: string, raw: HumanNotice, approval?: Approval, signal?: AbortSignal) {
     if (store.effect(key)?.receipt && !store.pendingPresentation(key)) return;
     const secrets = knownSecrets();
@@ -269,9 +298,8 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     notice = JSON.parse(plan.notice_json) as HumanNotice;
     const slotKind = notice.kind === "phase-handoff" ? `progress:${notice.handoff?.gate ?? ""}` : notice.kind;
     const slotKey = stableKey(target, notice.object.repository, notice.object.kind, notice.object.number, notice.approvalId ?? slotKind);
-    const previous = slotWork.get(slotKey);
-    const task = (async () => {
-      await previous?.catch(() => { });
+    let retired: PresentationSlot[] = [];
+    await withSlot(slotKey, async () => {
       if (store.effect(key)?.receipt && !store.pendingPresentation(key)) return;
       const prior = store.getPresentationSlot(slotKey);
       const digest = stableKey(JSON.stringify({ ...notice, transactionId: undefined }));
@@ -280,7 +308,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
         store.events.atomic(() => {
           store.beginEffect(key, txId, "discord-edit", target);
           if (notice.kind === "phase-handoff" && JSON.parse(prior.last_notice_json).transactionId !== notice.transactionId) {
-            store.upsertPresentationSlot({...prior, last_notice_json: JSON.stringify(notice), updated_at: store.now()});
+            retired = store.upsertPresentationSlot({...prior, last_notice_json: JSON.stringify(notice), updated_at: store.now()});
           }
           store.finishEffect(key, "unchanged");
           store.completePresentation(key);
@@ -314,18 +342,21 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       }
       store.events.atomic(() => {
         store.completePresentation(key);
-        store.upsertPresentationSlot({
+        retired = store.upsertPresentationSlot({
           slot_key: slotKey, channel_id: parent, thread_id: target, message_id: messageId, disposition: notice.disposition,
           digest, update_count: count, format_version: editId ? format : store.mapping(messageKey)?.format_version ?? "v2", last_notice_json: JSON.stringify(notice), created_at: prior?.created_at ?? store.now(), updated_at: store.now()
         });
         if (editId) store.recordDiscordEffect(key, "presented", { channel_id: target, message_id: messageId, thread_id: target === parent ? null : target, format_version: format }, txId, summarize(content));
         else if (key !== messageKey) { store.beginEffect(key, txId, "discord-approval-view", messageKey); store.finishEffect(key, "presented"); }
       });
-    })();
-    slotWork.set(slotKey, task);
-    try { await task; } finally { if (slotWork.get(slotKey) === task) slotWork.delete(slotKey); }
+    });
+    for (const slot of retired) {
+      if (signal?.aborted) return;
+      await syncRetiredSlot(slot, signal).catch(() => {}); // processOnce retries the durable pending row.
+    }
   }
   return {
+    syncRetiredSlot,
     async handoff(tx, item, signal) {
       const workflow = config.workflows.get(tx.ref.repository.fullName);
       if (!workflow) throw new Error("handoff_workflow_unavailable");

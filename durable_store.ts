@@ -10,6 +10,8 @@ import type { RunnerCleanupMode, RunnerCleanupObservation, RunnerCleanupTarget }
 // SQLite uses this identity for phase cards across daily threads. Other notice kinds keep their own slots.
 const phaseSlotGroup = `json_array(json_extract(last_notice_json,'$.object.repository'), json_extract(last_notice_json,'$.object.kind'),
   json_extract(last_notice_json,'$.object.number'), coalesce(json_extract(last_notice_json,'$.handoff.gate'), ''))`;
+const resolveActionSlot = `UPDATE presentation_slots SET pending_sync = 1,
+  last_notice_json = json_set(last_notice_json,'$.lifecycle','resolved','$.badge','已结束')`;
 const openAction = `disposition = 'action' AND json_extract(last_notice_json,'$.lifecycle') = 'open'`;
 
 export const callbackScopes = ["phase", "subscriptions", "deliveries/ack", "approvals", "heartbeat"] as const;
@@ -181,7 +183,8 @@ export class DurableStore {
       CREATE TABLE IF NOT EXISTS presentation_slots (
         slot_key TEXT PRIMARY KEY, channel_id TEXT NOT NULL, thread_id TEXT NOT NULL, message_id TEXT NOT NULL,
         disposition TEXT NOT NULL, digest TEXT NOT NULL, update_count INTEGER NOT NULL DEFAULT 1,
-        format_version TEXT NOT NULL DEFAULT 'v2', last_notice_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        format_version TEXT NOT NULL DEFAULT 'v2', last_notice_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        pending_sync INTEGER NOT NULL DEFAULT 0
       ) STRICT;
       CREATE TABLE IF NOT EXISTS discord_message_mappings (
         key TEXT PRIMARY KEY, channel_id TEXT NOT NULL, message_id TEXT NOT NULL, thread_id TEXT
@@ -196,6 +199,13 @@ export class DurableStore {
       if (!events.db.prepare("PRAGMA table_info(discord_message_mappings)").all().some(({ name }) => name === "format_version")) {
         events.db.exec("ALTER TABLE discord_message_mappings ADD COLUMN format_version TEXT NOT NULL DEFAULT 'legacy'");
       }
+      if (!events.db.prepare("PRAGMA table_info(presentation_slots)").all().some(({name}) => name === "pending_sync")) {
+        events.db.exec(`ALTER TABLE presentation_slots ADD COLUMN pending_sync INTEGER NOT NULL DEFAULT 0;
+          UPDATE presentation_slots SET pending_sync = 1, last_notice_json = json_set(last_notice_json,'$.badge',
+            CASE json_extract(last_notice_json,'$.lifecycle') WHEN 'superseded' THEN '已更新 · 见最新消息' ELSE '已结束' END)
+          WHERE disposition = 'action' AND json_extract(last_notice_json,'$.lifecycle') IN ('superseded','resolved')`);
+      }
+      events.db.exec("CREATE INDEX IF NOT EXISTS presentation_slots_pending_sync ON presentation_slots(updated_at) WHERE pending_sync = 1");
       const reviewColumns = events.db.prepare("PRAGMA table_info(transaction_review_sessions)").all();
       if (!reviewColumns.some(({ name }) => name === "terminalName")) {
         events.db.exec("ALTER TABLE transaction_review_sessions ADD COLUMN terminalName TEXT");
@@ -390,7 +400,7 @@ export class DurableStore {
       phase, status, summary, checkpoint, reason, this.now(), tx.transactionId, tx.version);
       if (!changed) throw new DurableError(409, "transaction_changed");
       if (phase !== tx.phase || status === "completed") {
-        this.run(`UPDATE presentation_slots SET last_notice_json = json_set(last_notice_json,'$.lifecycle','resolved')
+        this.run(`${resolveActionSlot}
           WHERE ${openAction} AND json_extract(last_notice_json,'$.transactionId') = ?
           AND json_extract(last_notice_json,'$.phase') <> ?`, tx.transactionId, phase);
       }
@@ -975,41 +985,66 @@ export class DurableStore {
     }
     this.events.atomic(() => {
       this.run('INSERT OR IGNORE INTO presentation_closed_objects VALUES (?, ?, ?)', repository, kind, number);
-      this.run(`UPDATE presentation_slots SET last_notice_json = json_set(last_notice_json,'$.lifecycle','resolved') WHERE ${openAction}
+      this.run(`${resolveActionSlot} WHERE ${openAction}
         AND lower(json_extract(last_notice_json,'$.object.repository')) = ? AND json_extract(last_notice_json,'$.object.kind') = ?
         AND json_extract(last_notice_json,'$.object.number') = ?`, repository, kind, number);
     });
   }
 
+  pendingPresentationSlotSyncs(): PresentationSlot[] {
+    return this.events.db.prepare("SELECT * FROM presentation_slots WHERE pending_sync = 1 ORDER BY updated_at, rowid").all() as PresentationSlot[];
+  }
+
+  acknowledgeSlotSync(slot: PresentationSlot) {
+    this.run(`UPDATE presentation_slots SET pending_sync = 0 WHERE slot_key = ? AND message_id = ? AND digest = ?
+      AND updated_at = ? AND last_notice_json = ? AND pending_sync = 1`, slot.slot_key, slot.message_id, slot.digest, slot.updated_at, slot.last_notice_json);
+  }
+
+  presentationMarker(slot: PresentationSlot) {
+    // Phase handoff sends and in-place edits use their effect key to render the footer.
+    const mapping = this.get(`SELECT key FROM discord_message_mappings WHERE channel_id = ? AND message_id = ?
+      AND key NOT LIKE 'slot-sync:%' ORDER BY rowid DESC LIMIT 1`, slot.thread_id, slot.message_id);
+    return `m:${stableKey("discord-message", String(mapping?.key ?? slot.message_id)).slice(0,12)}`;
+  }
+
   upsertPresentationSlot(slot: PresentationSlot) {
-    this.events.atomic(() => this.writePresentationSlot(slot));
+    return this.events.atomic(() => this.writePresentationSlot(slot));
   }
 
   private writePresentationSlot(slot: PresentationSlot) {
+    let pending = 0;
+    let retired: PresentationSlot[] = [];
     const notice = JSON.parse(slot.last_notice_json) as HumanNotice;
     if (notice.kind === 'phase-handoff') {
       const {repository, kind, number} = notice.object;
       const gate = notice.handoff?.gate ?? '';
-      this.run(`UPDATE presentation_slots SET last_notice_json = json_set(last_notice_json,'$.lifecycle','superseded')
+      retired = this.events.db.prepare(`UPDATE presentation_slots SET pending_sync = (disposition = 'action'),
+        last_notice_json = json_set(last_notice_json,'$.lifecycle','superseded','$.badge','已更新 · 见最新消息')
         WHERE channel_id = ? AND slot_key <> ? AND json_extract(last_notice_json,'$.kind') = 'phase-handoff'
-        AND ${phaseSlotGroup} = json_array(?, ?, CAST(? AS INTEGER), ?) AND json_extract(last_notice_json,'$.lifecycle') = 'open'`,
-      slot.channel_id, slot.slot_key, repository, kind, number, gate);
+        AND ${phaseSlotGroup} = json_array(?, ?, CAST(? AS INTEGER), ?) AND json_extract(last_notice_json,'$.lifecycle') = 'open' RETURNING *`)
+        .all(slot.channel_id, slot.slot_key, repository, kind, number, gate).filter(row => row.pending_sync === 1) as PresentationSlot[];
       // A delayed Discord receipt can arrive after its phase changed or after GitHub reported closure.
       if (notice.disposition === 'action') {
         const closed = this.get('SELECT 1 FROM presentation_closed_objects WHERE repository = ? AND object_kind = ? AND object_number = ?', repository.toLowerCase(), kind, number);
         const moved = this.get(`SELECT 1 FROM transactions WHERE transactionId = ? AND phase <> ? AND
           (status = 'completed' OR EXISTS (SELECT 1 FROM phase_handoffs WHERE transactionId = transactions.transactionId AND phase = ?))`,
         notice.transactionId ?? null, notice.phase ?? null, notice.phase ?? null);
-        if (closed || moved) notice.lifecycle = 'resolved';
+        if ((closed || moved) && notice.lifecycle === 'open') {
+          notice.lifecycle = 'resolved';
+          notice.badge = '已结束';
+          pending = 1;
+        }
       }
     }
     this.run(`INSERT INTO presentation_slots (slot_key, channel_id, thread_id, message_id, disposition, digest,
-      update_count, format_version, last_notice_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      update_count, format_version, last_notice_json, created_at, updated_at, pending_sync) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(slot_key) DO UPDATE SET message_id=excluded.message_id, disposition=excluded.disposition,
       digest=excluded.digest, update_count=excluded.update_count, format_version=excluded.format_version,
-      last_notice_json=excluded.last_notice_json, updated_at=excluded.updated_at`,
+      last_notice_json=excluded.last_notice_json, updated_at=excluded.updated_at, pending_sync=excluded.pending_sync`,
     slot.slot_key, slot.channel_id, slot.thread_id, slot.message_id, slot.disposition, slot.digest, slot.update_count,
-    slot.format_version, JSON.stringify(notice), slot.created_at, slot.updated_at);
+    slot.format_version, JSON.stringify(notice), slot.created_at, slot.updated_at, pending);
+    if (pending) retired.push(this.getPresentationSlot(slot.slot_key)!);
+    return retired;
   }
 
   mapping(key: string) {

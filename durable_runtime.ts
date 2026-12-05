@@ -17,6 +17,7 @@ export type DurablePresentation = {
   notify(intent: RouteIntent, workflow: Workflow, signal?: AbortSignal): Promise<void>;
   approval(tx: Transaction, approval: Approval, signal?: AbortSignal): Promise<void>;
   blocker(tx: Transaction, signal?: AbortSignal): Promise<void>;
+  syncRetiredSlot?(slot: PresentationSlot, signal?: AbortSignal): Promise<void>;
   resolveBlocker?(slot: PresentationSlot, signal?: AbortSignal): Promise<void>;
   handoff?(tx: Transaction, item: PhaseHandoffRecord, signal?: AbortSignal): Promise<void>;
 };
@@ -294,6 +295,12 @@ export class DurableRuntime {
       for (const slot of this.store.recoveredBlockerSlots()) {
         if (signal?.aborted) return;
         await this.presentation.resolveBlocker(slot, signal).catch(() => {}); // Leave the open slot for the next tick.
+      }
+    }
+    if (this.presentation.syncRetiredSlot) {
+      for (const slot of this.store.pendingPresentationSlotSyncs()) {
+        if (signal?.aborted) return;
+        await this.presentation.syncRetiredSlot(slot, signal).catch(() => {}); // Keep pending until Discord acknowledges the edit.
       }
     }
     if (!signal?.aborted) await this.flushBucketEntries();

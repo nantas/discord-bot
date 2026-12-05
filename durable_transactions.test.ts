@@ -964,6 +964,85 @@ test("legacy blocker resolution patches the original plain message without V2 fl
   assert.equal(edits,1); assert.equal(f.store.recoveredBlockerSlots().length,0);
 });
 
+test("retired action cards patch their original Discord message and retry durable edits after restart", async context => {
+  for (const scenario of ["cross-day", "phase", "closed", "closed-legacy"]) {
+    for (const loseAck of [false,true]) await context.test(`${scenario}, lost acknowledgement=${loseAck}`, async t => {
+      const discord = fakeDiscord();
+      const patches: {channel:string; id:string; payload:ReturnType<typeof renderNoticePayload>}[] = [];
+      let fail = loseAck;
+      const f = fixture(t, false, undefined, (store,config) => createDurablePresentation(store,config,{...discord.port,
+        async edit(channel,id,input) {
+          patches.push({channel,id,payload:renderNoticePayload(input,true)});
+          if (fail) {fail=false; throw new Error("lost PATCH acknowledgement");}
+        },
+      }));
+      const first = f.store.admit(f.intent(),f.folder);
+      const retiredByPhase = scenario === "phase";
+      f.store.phase(first,"signoff",retiredByPhase ? "running" : "completed","检查",null,null,{gate:"deploy",intent:"action",summary:"请操作"});
+      await f.runtime.processOnce();
+      const original = f.store.listOpenPresentationSlots("parent-channel").find(slot => slot.disposition === "action")!;
+      assert.ok(original);
+      const marker= f.store.presentationMarker(original);
+      assert.equal(patches.length,0,"terminal CONSULT handoffs remain actionable");
+      if (scenario === "closed-legacy") f.store.events.db.prepare("UPDATE presentation_slots SET format_version='legacy' WHERE slot_key=?").run(original.slot_key);
+      if (scenario === "cross-day") {
+        f.advance(86_400_000);
+        const next = f.store.admit(f.intent(issue,"day2"),f.folder);
+        const handoff: Handoff = {gate:"deploy",intent:"info",summary:"已完成"};
+        f.store.phase(next,"done","completed","已完成",null,null,handoff);
+        const item = f.store.pendingPhaseHandoffs()[0];
+        // Call the actual presenter without a runtime tick to prove the immediate cross-thread PATCH.
+        const view = createDurablePresentation(f.store,f.config,{...discord.port,async edit(channel,id,input) {
+          patches.push({channel,id,payload:renderNoticePayload(input,true)});
+          if (fail) {fail=false;throw new Error("temporary edit failure");}
+        }});
+        await view.handoff!(f.store.transaction(next.transactionId)!,item);
+        f.store.markPhaseHandoffPresented(item.handoffKey);
+      } else {
+        if (retiredByPhase) f.store.phase(f.store.transaction(first.transactionId)!,"done","completed","完成",null,null);
+        else f.store.observePresentationObject(issue,"closed");
+        assert.equal(f.store.pendingPresentationSlotSyncs().length,1);
+        await f.runtime.processOnce();
+      }
+      assert.equal(patches.length,1);
+      assert.equal(f.store.getPresentationSlot(original.slot_key)?.pending_sync,loseAck ? 1 : 0);
+      f.reopen();
+      await f.runtime.processOnce(); await f.runtime.processOnce();
+      assert.equal(patches.length,loseAck ? 2 : 1);
+      assert.equal(f.store.pendingPresentationSlotSyncs().length,0);
+      for (const {channel,id,payload} of patches) {
+        assert.equal(channel,original.thread_id); assert.equal(id,original.message_id);
+        assert.deepEqual(payload.allowed_mentions,{parse:[]});
+        assert.match(JSON.stringify(payload),scenario === "cross-day" ? /已更新 · 见最新消息/ : /已结束/);
+        if (scenario === "closed-legacy") {assert.equal(payload.flags,undefined); assert.ok(payload.content);}
+        else {
+          const container=JSON.parse(JSON.stringify(payload)).components[0];
+          assert.equal(container.accent_color,0x6B7280);
+          assert.ok(container.components.at(-1).content.endsWith(marker));
+          assert.equal(payload.flags,MessageFlags.IsComponentsV2); assert.equal(payload.content,undefined);
+        }
+      }
+    });
+  }
+});
+
+test("pending slot migration queues previously retired cards exactly once and ignores stale acknowledgements", context => {
+  const f = fixture(context);
+  const slot = {slot_key:"fixture",channel_id:"channel",thread_id:"thread",message_id:"message",disposition:"action" as const,
+    digest:"old",update_count:1,format_version:"v2" as const,last_notice_json:JSON.stringify({kind:"phase-handoff",object:{repository:"fixture/project",kind:"issue",number:1},
+      lifecycle:"resolved",badge:"待你实操",disposition:"action",summary:"验收"}),created_at:f.now,updated_at:f.now};
+  f.store.upsertPresentationSlot(slot);
+  f.store.events.db.exec("DROP INDEX presentation_slots_pending_sync; ALTER TABLE presentation_slots DROP COLUMN pending_sync");
+  f.reopen();
+  const [pending] = f.store.pendingPresentationSlotSyncs();
+  assert.equal(JSON.parse(pending.last_notice_json).badge,"已结束");
+  f.store.events.db.prepare("UPDATE presentation_slots SET updated_at=updated_at+1 WHERE slot_key=?").run(slot.slot_key);
+  f.store.acknowledgeSlotSync(pending);
+  assert.equal(f.store.pendingPresentationSlotSyncs().length,1);
+  f.store.acknowledgeSlotSync(f.store.pendingPresentationSlotSyncs()[0]);
+  f.reopen(); assert.deepEqual(f.store.pendingPresentationSlotSyncs(),[]);
+});
+
 test("action inbox follows phase, daily handoff replacement and GitHub closure, preserving terminal CONSULT work", async context => {
   const f = fixture(context);
   const discord = fakeDiscord();

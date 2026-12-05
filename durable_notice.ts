@@ -12,6 +12,7 @@ export type HumanNotice = {
   transactionId?: string; approvalId?: string; phase?: string; waitingReason?: string
 };
 export type PresentationSlot = {
+  pending_sync?: number;
   slot_key: string; channel_id: string; thread_id: string; message_id: string; disposition: NoticeDisposition;
   digest: string; update_count: number; format_version: "legacy" | "v2"; last_notice_json: string; created_at: number; updated_at: number
 };
