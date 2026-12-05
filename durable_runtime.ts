@@ -674,14 +674,30 @@ export class DurableRuntime {
     return { reason: "github_object_changed" };
   }
 
+  private recordedDiscordDecision(approval: Approval, reply: ApprovalReply, eventTime?: string) {
+    if (reply.channel !== "discord") return;
+    const latest = this.store.approval(approval.approvalId);
+    if (latest?.receipt) return this.store.recordDecision(latest, reply, eventTime);
+  }
+
+  private decisionReceipt(result: ReturnType<DurableStore["recordDecision"]>) {
+    if (result.conflict) throw new DurableError(409, "approval_decision_conflict");
+    return result.receipt;
+  }
+
   private async resolve(approval: Approval, reply: ApprovalReply, signal?: AbortSignal, eventTime?: string) {
     const tx = this.store.transaction(approval.transactionId)!;
     if (!this.authorized(tx, approval, reply.channel, reply.actor)) throw new DurableError(403, "invalid_approver");
+    signal?.throwIfAborted();
+    const recorded = this.recordedDiscordDecision(approval, reply, eventTime);
+    if (recorded) return this.decisionReceipt(recorded);
     if (approval.scope === "discord-exec" || approval.scope === "tx-recovery") return this.resolveControlApproval(tx, approval, reply, signal);
     const { live, reason } = await this.liveApprovalObject(tx, approval, signal);
     signal?.throwIfAborted();
     const staleReview = live && reply.review && (live.kind !== "pull_request" || live.headSha !== reply.review.headSha || live.draft);
     const result = this.store.events.atomic(() => {
+      const recorded = this.recordedDiscordDecision(approval, reply, eventTime);
+      if (recorded) return recorded;
       const current = this.store.transaction(tx.transactionId)!;
       if (current.generation !== tx.generation || approval.generation !== current.generation || approval.invalidated ||
         (approval.binding && current.version !== tx.version)) {
@@ -703,8 +719,7 @@ export class DurableRuntime {
       return this.store.recordDecision(approval, reply, eventTime);
     });
     if (!result) throw new DurableError(409, "github_object_changed");
-    if (result.conflict) throw new DurableError(409, "approval_decision_conflict");
-    return result.receipt;
+    return this.decisionReceipt(result);
   }
 
   private async resolveControlApproval(tx: Transaction, approval: Approval, reply: ApprovalReply, signal?: AbortSignal) {
@@ -712,11 +727,6 @@ export class DurableRuntime {
     const recovery = approval.scope === "tx-recovery";
     const expectedStatus = recovery ? "waiting-human" : "waiting-approval";
     const effectKeys = approval.binding?.recovery?.effectKeys ?? [];
-    if (approval.receipt) {
-      const result = this.store.recordDecision(approval, reply);
-      if (result.conflict) throw new DurableError(409, "approval_decision_conflict");
-      return result.receipt;
-    }
     if (tx.status !== expectedStatus || tx.generation !== approval.generation || tx.version !== approval.binding?.transactionVersion ||
       recovery && JSON.stringify(this.recoveryKeys(tx.transactionId)) !== JSON.stringify(effectKeys)) {
       throw new DurableError(409, "approval_changed");
@@ -731,12 +741,13 @@ export class DurableRuntime {
     }
     const reviews = recovery && reply.decision === "approve" ? await this.recoverReviewPublications(tx, signal) : [];
     signal?.throwIfAborted();
-    return this.store.events.atomic(() => {
+    const result = this.store.events.atomic(() => {
+      const recorded = this.recordedDiscordDecision(approval, reply);
+      if (recorded) return recorded;
       const current = this.store.transaction(tx.transactionId)!;
       if (current.version !== tx.version || current.generation !== tx.generation || current.status !== expectedStatus ||
         recovery && JSON.stringify(this.recoveryKeys(tx.transactionId)) !== JSON.stringify(effectKeys)) throw new DurableError(409, "approval_changed");
       const result = this.store.recordDecision(approval, reply);
-      if (result.conflict) throw new DurableError(409, "approval_decision_conflict");
       this.store.consumeControlApproval(approval);
       if (recovery && reply.decision === "approve") {
         const reconciled = new Map(effectKeys.map(key => [key, approval.approvalId]));
@@ -745,8 +756,9 @@ export class DurableRuntime {
         const status = reply.decision === "approve" ? "queued" : "completed";
         this.store.phase(current, reply.decision === "approve" ? "dispatch" : "派发未获批准", status, current.summary, null, null);
       }
-      return result.receipt;
+      return result;
     });
+    return this.decisionReceipt(result);
   }
 
   queueGitHubEvent(pointer: EventPointer, ref: ObjectRef, title?: string | null, state?: ObjectState["state"]) {

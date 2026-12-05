@@ -2858,6 +2858,111 @@ test("issue-create callback delivers approval only for the current normalized dr
   assert.equal(f.reads, 0, "Discord approvals never query a synthetic GitHub object number");
 });
 
+test("Discord decision redelivery after Phase progress preserves worker approval receipts", async (context) => {
+  for (const scope of ["issue-create", "work", "pr-review"]) await context.test(scope, async (child) => {
+    const f = fixture(child);
+    let id: string;
+    if (scope === "pr-review") {
+      ({ id } = await f.launch(pr));
+    } else {
+      const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+      ({ transactionId: id } = await service.dispatch(dialogueTurn(), { repository: repository.fullName,
+        action: scope === "issue-create" ? "ISSUE_CREATE" : "EXEC", summary: "Prepare the work" }));
+      await f.runtime.processOnce();
+    }
+    const token = f.launches.at(-1)!.token;
+    const post = await http(child, f);
+    const input = scope === "issue-create" ? { targetRepository: repository.fullName,
+      draft: { title: "Approved title", body: "Approved body" }, handoff: { summary: "Approve the Issue draft" } } : { question: "Proceed?" };
+    const approval = await post("approvals", id, token, { requestId: "approval", scope, ...input });
+    assert.equal(approval.status, 200);
+    const { approvalId, version } = approval.body;
+    const decision = { decision: "approve", evidence: "discord-interaction:7010" } as const;
+    const original = await f.runtime.discordReply(approvalId, version, actor, decision);
+    if (scope === "issue-create") assert.equal(original.issueCreate?.draftHash, approval.body.draftHash);
+    await f.runtime.processOnce();
+    const delivery = f.messages.find(({ message }) => message.type === "approval-decision")!.message;
+    assert.deepEqual(delivery.receipt, original);
+    const tx = f.store.transaction(id)!;
+    const progress = await post("phase", id, token, { requestId: "progress", status: "running", version: tx.version,
+      phase: "Work in progress", summary: "Decision received", approvalRequestId: delivery.requestId });
+    assert.equal(progress.status, 200);
+    const deliveryKey = stableKey("approval-delivery", approvalId);
+    const acknowledged = f.store.effect(deliveryKey)?.receipt;
+    assert.ok(acknowledged);
+    const stored = f.store.approval(approvalId);
+    const reads = f.reads;
+    await assert.rejects(f.runtime.discordReply(approvalId, version, { ...actor, id: "63" }, decision),
+      { status: 403, message: "invalid_approver" });
+    await assert.rejects(f.runtime.discordReply(approvalId, version, actor, { decision: "reject", evidence: "discord-interaction:7011" }),
+      { status: 409, message: "approval_decision_conflict" });
+    assert.deepEqual(await f.runtime.discordReply(approvalId, version, actor, decision), original);
+    assert.equal(f.reads, reads);
+    assert.deepEqual(f.store.approval(approvalId), stored);
+    assert.equal(stored?.invalidated, null);
+    assert.equal(f.store.effect(deliveryKey)?.receipt, acknowledged);
+    assert.equal(f.store.effect(stableKey("approval-revocation", approvalId)), undefined);
+    assert.equal(f.store.transaction(id)?.version, tx.version + 1);
+  });
+});
+
+test("concurrent control approval replies keep the first persisted decision and apply its effect once", async (context) => {
+  for (const scope of ["tx-recovery", "discord-exec"]) {
+    for (const secondDecision of ["approve", "reject"] as const) await context.test(`${scope}: approve vs ${secondDecision}`, async (child) => {
+      const f = fixture(child);
+      let id: string;
+      let approvalId: string;
+      let workKey: string | undefined;
+      if (scope === "tx-recovery") {
+        ({ id } = await f.launch());
+        workKey = `work:${id}:pending`;
+        f.store.beginEffect(workKey, id, "work", "fixture-object");
+        f.probe = "unavailable";
+        await f.runtime.processOnce();
+        ({ approvalId } = f.runtime.proposeRecovery(id, [repository.fullName], "Verified pending work"));
+      } else {
+        const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+        const proposal = await service.dispatch(dialogueTurn(undefined, "63"), { repository: repository.fullName, action: "EXEC", summary: "Implement the change" });
+        ({ transactionId: id } = proposal);
+        approvalId = proposal.approvalId!;
+      }
+      const before = f.store.transaction(id)!;
+      const approve = { decision: "approve", evidence: "discord-interaction:7020" } as const;
+      const reject = { decision: "reject", evidence: "discord-interaction:7021" } as const;
+      const decisions = await Promise.allSettled([
+        f.runtime.discordReply(approvalId, 1, actor, approve),
+        f.runtime.discordReply(approvalId, 1, actor, secondDecision === "approve" ? approve : reject),
+      ]);
+      // Recovery approval awaits reconciliation. A concurrent rejection can commit before it returns.
+      const rejectedRecovery = scope === "tx-recovery" && secondDecision === "reject";
+      const winner = rejectedRecovery ? 1 : 0;
+      const receipt = f.store.approval(approvalId)!.receipt;
+      assert.deepEqual(receipt, { ...(rejectedRecovery ? reject : approve), channel: "discord", actor: actor.id });
+      assert.deepEqual(decisions[winner], { status: "fulfilled", value: receipt });
+      if (secondDecision === "approve") assert.deepEqual(decisions[1], decisions[0]);
+      else {
+        const losing = decisions[1 - winner];
+        assert.equal(losing.status, "rejected");
+        assert.equal(losing.reason.status, 409);
+        assert.equal(losing.reason.message, "approval_decision_conflict");
+      }
+      assert.equal(f.store.approval(approvalId)?.version, 2);
+      assert.equal(f.store.approval(approvalId)?.invalidated, null);
+      assert.equal(f.store.transaction(id)?.version, before.version + (rejectedRecovery ? 0 : 1));
+      if (workKey) {
+        assert.equal(f.store.transaction(id)?.status, rejectedRecovery ? "waiting-human" : "running");
+        assert.equal(f.store.effect(workKey)?.receipt, rejectedRecovery ? null : approvalId);
+        assert.equal(select(f, "SELECT * FROM transaction_recovery_audit WHERE transactionId = ?", id).length, rejectedRecovery ? 0 : 1);
+      } else {
+        assert.equal(f.store.transaction(id)?.status, "queued");
+        await f.runtime.processOnce();
+        await f.runtime.processOnce();
+        assert.equal(f.launches.filter(launch => launch.tx.transactionId === id).length, 1);
+      }
+    });
+  }
+});
+
 test("a Discord REVIEW can register native publication only for its frozen PR and live head", async (context) => {
   const f = fixture(context);
   const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
