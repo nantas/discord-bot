@@ -133,6 +133,34 @@ test("validates optional Git short branch names when loading workflow configurat
   }
 });
 
+test("bot protocol path requires a safe repository-relative path and remote base branch", (context) => {
+  const f = fixture(context);
+  const path = ".agents/skills/repo-domain/bot-protocol.md";
+  const read = (values: object) => {
+    writeFileSync(f.workflowPath, JSON.stringify({ ...f.workflow, ...values }));
+    return readNativeConfig(f.path).workflows.get(repo)!;
+  };
+  assert.equal(read({ botProtocolPath: path, baseBranch: "dev" }).botProtocolPath, path);
+  assert.throws(() => read({ botProtocolPath: path }), /baseBranch|botProtocolPath/);
+  for (const botProtocolPath of ["", "/proto", "./proto", "nested/../proto", "nested//proto", "nested/proto/", "nested\\proto", "C:/proto", "proto\u0085", "proto\n"]) {
+    assert.throws(() => read({ botProtocolPath, baseBranch: "dev" }), /botProtocolPath/, JSON.stringify(botProtocolPath));
+  }
+});
+
+test("issue targets default to the canonical workflow repository and preserve an explicit empty allowlist", (context) => {
+  const f = fixture(context);
+  const read = (allowedIssueTargetRepos?: unknown) => {
+    writeFileSync(f.workflowPath, JSON.stringify({ ...f.workflow, allowedIssueTargetRepos }));
+    return readNativeConfig(f.path).workflows.get(repo)!.allowedIssueTargetRepos;
+  };
+  assert.deepEqual(read(), [repo]);
+  assert.deepEqual(read([]), []);
+  assert.deepEqual(read(["Sibling/Some_Repo"]), ["sibling/some_repo"]);
+  for (const invalid of [null, ["foo"], ["foo/.."], ["foo/p", "Foo/P"], ["foo/p", "foo/p"], [" foo/p"], ["foo/p\n"], [42]]) {
+    assert.throws(() => read(invalid), /allowedIssueTargetRepos/, JSON.stringify(invalid));
+  }
+});
+
 test("project resource trust is opt-in and accepts only booleans", (context) => {
   const f = fixture(context);
   assert.equal(readNativeConfig(f.path).workflows.get(repo)?.trustProjectResources, undefined);

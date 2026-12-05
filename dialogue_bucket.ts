@@ -19,7 +19,7 @@ export type DialogueInput = {
 type Bucket = { guild_id: string; parent_channel_id: string; scope_hash: string; utc_hour: string;
   conversation_id: ConversationId | null; allowed_repos_json: string };
 type Turn = Omit<Bucket, "allowed_repos_json"> & {
-  discord_message_id: string; actual_channel_id: string; request_id: string; submission_id: SubmissionId | null;
+  discord_message_id: string; actual_channel_id: string; author_id: string; request_id: string; submission_id: SubmissionId | null;
   inbound_text: string; reference_message_id: string | null; status: "queued" | "outbox" | "done" | "withheld";
   reply_segments_json: string; sent_message_ids_json: string; attempted_segments: number; created_at: number;
 };
@@ -66,6 +66,7 @@ const filters = {
 
 type ResolveToolScope = (api: ToolExecutionApi, context: Context, tool: string) => Promise<{
   requestId: string; submissionId: SubmissionId; allowedRepos: readonly string[];
+  guildId: string; parentChannelId: string; channelId: string; messageId: string; authorId: string;
 } | undefined>;
 export type ExtendDialogueTools = (resolveScope: ResolveToolScope) => readonly ToolRegistration[];
 
@@ -104,8 +105,8 @@ export function dialogueExtension(prompt: string, service: () => ReturnType<type
   if (extendTools) tools.push(...extendTools(async (api, context, tool) => {
     const request = await currentRequest(api, context, tool);
     if (!request?.submissionId) return;
-    const allowedRepos = service()?.toolScope(api.conversationId, request);
-    if (allowedRepos) return { requestId: request.requestId, submissionId: request.submissionId, allowedRepos };
+    const scope = service()?.toolTurn(api.conversationId, request);
+    if (scope) return { requestId: request.requestId, submissionId: request.submissionId, ...scope };
   }));
   return defineExtension({ name: "discord-dialogue", sections, tools });
 }
@@ -262,6 +263,13 @@ export function createDialogueBuckets({ store, eventsPath, agent, port, secrets,
   return {
     secrets,
     toolScope: (conversation: ConversationId, request: Projection) => lookupRequest(conversation, request)?.repos,
+    toolTurn(conversation: ConversationId, request: Projection) {
+      const scope = lookupRequest(conversation, request);
+      if (!scope) return;
+      const { turn, repos } = scope;
+      return { allowedRepos: repos, guildId: turn.guild_id, parentChannelId: turn.parent_channel_id,
+        channelId: turn.actual_channel_id, messageId: turn.discord_message_id, authorId: turn.author_id };
+    },
     authorize(conversation: ConversationId, request: Projection, repo: string) {
       const match = lookupRequest(conversation, request);
       return !!match?.repos.includes(repo) && db.prepare("UPDATE dialogue_turns SET github_calls = github_calls + 1 WHERE request_id = ? AND github_calls < 6")

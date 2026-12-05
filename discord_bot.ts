@@ -2,6 +2,8 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Client, Events, GatewayIntentBits, PermissionFlagsBits, Routes, type APIMessage, type SendableChannels } from "discord.js";
 import { createDialogueBuckets } from "./dialogue_bucket.ts";
+import { createBotProtocolLoader } from "./bot_protocol.ts";
+import { dialogueDispatch, dialogueDispatchTools } from "./dialogue_dispatch.ts";
 import type { BucketSecrets } from "./bucket_entries.ts";
 import { EventStore } from "./event_store.ts";
 import { configureBotModels } from "./bot_models.ts";
@@ -137,8 +139,11 @@ async function main() {
   }
   const statePath = messageStatePath(env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3");
   let dialogue: ReturnType<typeof createDialogueBuckets> | undefined;
+  let dispatcher: ReturnType<typeof dialogueDispatch> | undefined;
+  let protocols: ReturnType<typeof createBotProtocolLoader> | undefined;
   const projectAgent = agent = await openProjectAgent({ models, modelRefs, prompts, statePath,
-    github: { token: githubToken, fetcher: githubFetcher }, dialogue: () => dialogue })
+    github: { token: githubToken, fetcher: githubFetcher }, dialogue: () => dialogue,
+    extendDialogueTools: nativeSettings ? dialogueDispatchTools(() => dispatcher) : undefined })
     .catch((error: unknown) => { throw native ? new Error("无法打开 Pi Durable SQLite 状态") : error; });
   shutdown.signal.throwIfAborted();
   console.log(native ? "已打开 Pi Durable SQLite 状态" : `Pi Durable SQLite 路径为 ${statePath}`);
@@ -186,6 +191,16 @@ async function main() {
     dialogueSecrets = controlPlaneSecrets;
     // openNativeState holds the process lock, so a successor can adopt the same lease owner.
     const runtime = durable = new DurableRuntime({ bus: eventBus, store, config, readObject, owner: `native:${config.instance.relay.consumerId}`,
+      async readRepositoryId(workflow, signal) {
+        const response = await githubFetcher(`https://api.github.com/repos/${workflow.repository}`, { signal });
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw new Error("review_repository_unavailable");
+        }
+        const identity = await response.json() as { full_name?: string; id?: number } | null;
+        if (identity?.full_name?.toLowerCase() !== workflow.repository || typeof identity?.id !== "number") throw new Error("review_repository_unavailable");
+        return identity.id;
+      },
       readReview: createGitHubReviewReader(githubFetcher), readApprovalReviews: createGitHubApprovalReviewsReader(githubFetcher),
       readLifecycle: createGitHubApprovalLifecycleReader(githubFetcher),
       readRelated: createGitHubRelatedPullRequestReader(githubFetcher),
@@ -193,6 +208,8 @@ async function main() {
       reconcileReviewPublication: createReviewPublicationReconciler(githubFetcher, githubFetcher.isReviewAuthor),
       presentation: createDurablePresentation(store, config, discordPresentationPort(discord), controlPlaneSecrets),
       runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000) });
+    protocols = createBotProtocolLoader(config.workflows, controlPlaneSecrets);
+    dispatcher = dialogueDispatch(runtime, protocols.resolve, controlPlaneSecrets);
     callbacks = await openDurableCallbacks(runtime, { ...config.global.callbackListener,
       operatorSecret: resolveOperatorCredential && (() => {
         const secret = resolveOperatorCredential();
@@ -252,7 +269,7 @@ async function main() {
   const receiptStore = dialogueStore ?? new DurableStore(compatibilityEvents = new EventStore(dialogueEventsPath, "discord-dialogue"));
   const service = dialogue = createDialogueBuckets({ store: receiptStore, eventsPath: dialogueEventsPath, agent: projectAgent,
     secrets: dialogueSecrets, allowedReposAt: (guild, parent) => guild === guildId ? allowedReposAt(parent) : undefined,
-    shutdown: shutdown.signal, onError: dialogueError,
+    shutdown: shutdown.signal, onError: dialogueError, resolveBotProtocols: protocols?.project,
     port: {
       async find(id, marker, since, signal) {
         const channel = await untilAborted(signal, () => discord.channels.fetch(id));

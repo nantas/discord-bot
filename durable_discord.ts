@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { ButtonStyle, ComponentType, MessageFlags, SeparatorSpacingSize, TextInputStyle, Routes, type ModalSubmitInteraction, type ChatInputCommandInteraction, type APIActionRowComponent, type APIButtonComponentWithCustomId,
   type APIMessage, type ButtonInteraction, type Client, type InteractionDeferReplyOptions, type REST } from "discord.js";
-import { conciseText, plainText, noticeDisposition, noticeSummary, notifySummary, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
+import { conciseText, plainText, noticeDisposition, noticeSummary, notifySummary, objectLabel, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
 import { truncateHandoffText } from "./durable_handoff.ts";
 import type { Workflow } from "./event_router.ts";
 import { stableKey } from "./event_router.ts";
@@ -91,7 +91,7 @@ export async function handleApprovalModalButton(store: DurableStore, config: Nat
     await interaction.reply({ flags: MessageFlags.Ephemeral, content: "你没有该审批的权限。" });
     return;
   }
-  if (approval.receipt || approval.invalidated || !tx || tx.generation !== approval.generation || tx.status !== "waiting-approval" || tx.envelope.route.configRevision !== workflow.configRevision) {
+  if (approval.receipt || approval.invalidated || !tx || tx.generation !== approval.generation || tx.status !== (approval.scope === "tx-recovery" ? "waiting-human" : "waiting-approval") || tx.envelope.route.configRevision !== workflow.configRevision) {
     await interaction.reply({ flags: MessageFlags.Ephemeral, content: "该审批已结案或依据已变更。" });
     return;
   }
@@ -301,7 +301,8 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     const target = plan.destination;
     notice = JSON.parse(plan.notice_json) as HumanNotice;
     const slotKind = notice.kind === "phase-handoff" ? `progress:${notice.handoff?.gate ?? ""}` : notice.kind;
-    const slotKey = stableKey(target, notice.object.repository, notice.object.kind, notice.object.number, notice.approvalId ?? slotKind);
+    const slotKey = stableKey(target, notice.object.repository, notice.object.kind,
+      notice.object.kind === "discord_request" ? notice.transactionId ?? notice.object.url : notice.object.number, notice.approvalId ?? slotKind);
     let retired: PresentationSlot[] = [];
     await withSlot(slotKey, async () => {
       if (store.effect(key)?.receipt && !store.pendingPresentation(key)) return;
@@ -377,10 +378,14 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     async approval(tx, approval, signal) {
       const workflow = config.workflows.get(tx.ref.repository.fullName);
       if (!workflow) return;
+      const issue = approval.binding?.issue;
+      const recovery = approval.binding?.recovery;
+      const preview = issue ? `目标仓库 ${issue.targetRepository}\n标题 ${issue.draft.title}\n${issue.draft.labels?.length ? `标签 ${issue.draft.labels.join("、")}\n` : ""}\n${issue.draft.body}` : undefined;
       await present(`approval-view:${approval.approvalId}:${approval.version}`, channelId(workflow), {
         kind: "approval", object: objectMeta(tx.ref, tx.objectTitle), ...noticeDisposition("approval"),
         lifecycle: approval.invalidated ? "invalidated" : approval.receipt ? "resolved" : "open", badge: approval.invalidated ? "已失效" : approval.receipt ? approvalReceipt(approval.receipt.decision).slice(0, -1) : "需你拍板",
-        summary: approval.handoff?.summary ?? approval.question, handoff: { ...approval.handoff, summary: approval.handoff?.summary ?? approval.question, question: approval.question }, transactionId: tx.transactionId, approvalId: approval.approvalId
+        summary: approval.handoff?.summary ?? approval.question, handoff: { ...approval.handoff, summary: approval.handoff?.summary ?? approval.question, question: approval.question },
+        approvalPreview: preview ?? (recovery ? approval.question : undefined), transactionId: tx.transactionId, approvalId: approval.approvalId
       }, approval, signal);
     },
     async resolveBlocker(slot, signal) {
@@ -427,9 +432,9 @@ export function renderNoticePayload(message: MessageInput, editing = false) {
   const tone = notice.lifecycle === "open" ? disposition : "fyi";
   const sanitizeText = message.sanitizeText ?? ((value: string) => value);
   const text = (content: string) => ({ type: ComponentType.TextDisplay, content: sanitizeText(content) });
-  const header = text(`### ${{ recover: "🔴", decide: "🟠", action: "🔵", fyi: "⚪" }[tone]} ${badge} · ${object.repository.split("/").at(-1)}#${object.number} ${plainText(object.title ?? "", 140)}`.trim());
+  const header = text(`### ${{ recover: "🔴", decide: "🟠", action: "🔵", fyi: "⚪" }[tone]} ${badge} · ${objectLabel(object)} ${plainText(object.title ?? "", 140)}`.trim());
   const url = URL.canParse(object.url) && new URL(object.url);
-  const title = url && url.protocol === "https:" ? { type: ComponentType.Section, components: [header], accessory: { type: ComponentType.Button, style: ButtonStyle.Link, url: object.url, label: object.kind === "issue" ? "打开 Issue" : "打开 PR" } } : header;
+  const title = url && url.protocol === "https:" ? { type: ComponentType.Section, components: [header], accessory: { type: ComponentType.Button, style: ButtonStyle.Link, url: object.url, label: object.kind === "discord_request" ? "打开 Discord 消息" : object.kind === "issue" ? "打开 Issue" : "打开 PR" } } : header;
   const users = !editing && (tone === "recover" || tone === "decide") ? mentionUsers?.slice(0, 100) : undefined;
   const lines = [conciseText(handoff?.headline ?? notice.summary) || "查看技术详情了解进展。"];
   const speakers = users?.filter(id => /^[1-9]\d{0,19}$/.test(id)).slice(0, 20);
@@ -439,7 +444,8 @@ export function renderNoticePayload(message: MessageInput, editing = false) {
   const question = conciseText(handoff?.question ?? "");
   if (next) lines.push(`**下一步** ${next}`);
   if (blocked) lines.push(`**前置阻塞** ${blocked}`);
-  if (question) lines.push(`**问题** ${question}`);
+  if (question && !notice.approvalPreview) lines.push(`**问题** ${question}`);
+  if (notice.approvalPreview) lines.push(truncateHandoffText(notice.approvalPreview, 2200, "…"));
   for (const option of handoff?.options ?? []) lines.push(`- ${plainText(option.label, 34)}${option.description ? ` · ${plainText(option.description, 56)}` : ""}`);
   const buttons = message.components?.flatMap(row => row.components) ?? [];
   const add = (label: string, custom_id: string, disabled = false) => buttons.push({ type: ComponentType.Button, style: ButtonStyle.Secondary, label, custom_id, disabled });
@@ -560,7 +566,10 @@ export async function handleNoticeDetailInteraction(store: DurableStore, config:
     return;
   }
   const handoff = approval ? approval.handoff : store.phaseHandoff(tx.transactionId, match[3])?.handoff;
-  const detail = sanitizeControlPlaneText([`### 技术详情`, handoff?.summary ?? approval?.question ?? tx.summary,
+  const issue = approval?.binding?.issue;
+  const draft = issue && [`目标仓库 ${issue.targetRepository}`, `草案哈希 ${issue.draftHash}`, `标题 ${issue.draft.title}`,
+    issue.draft.labels?.length && `标签 ${issue.draft.labels.join("、")}`, issue.draft.body].filter(Boolean).join("\n");
+  const detail = sanitizeControlPlaneText([`### 技术详情`, handoff?.summary ?? approval?.question ?? tx.summary, draft,
     ...(handoff?.evidence ?? []).map(e => [e.label, e.detail, e.url].filter(Boolean).join("\n")),
     `事务 ID ${tx.transactionId}`, approval && `审批 ID ${approval.approvalId}`, tx.waitingReason && `恢复原因 ${tx.waitingReason}`, `本机控制台 ${consoleUrl}`].filter(Boolean).join("\n\n"), secrets());
   let remaining = detail;
@@ -591,7 +600,7 @@ export async function handleInboxCommandInteraction(store: DurableStore, config:
   const groups: string[][] = [[], [], []];
   function add(group: number, object: HumanNotice["object"], summary: string, channel?: string, message?: string) {
     const url = channel && message ? `https://discord.com/channels/${interaction.guildId}/${channel}/${message}` : object.url;
-    const name = `${object.repository.split("/").at(-1)}#${object.number} ${plainText(object.title ?? "", 95)}`.trim();
+    const name = `${objectLabel(object)} ${plainText(object.title ?? "", 95)}`.trim();
     groups[group].push(clean(`${name} · ${conciseText(summary, 120)} [查看](<${url}>)`));
   }
   const channels = new Set([...workflows.values()].map(w => config.instance.discord.channelIds[w.discordChannel]));

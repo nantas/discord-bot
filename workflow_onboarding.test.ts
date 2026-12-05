@@ -114,7 +114,8 @@ test("the checked-in deployment workflow matches the documented example and load
   assert.deepEqual(checkedIn.issue.overrides, []);
 
   const f = fixture(context);
-  assert.deepEqual(f.primaryWorkflow, { ...checkedIn, repoRoot: f.primaryRoot, entrySkill: f.primarySkill, configRevision: f.primaryRevision });
+  assert.deepEqual(f.primaryWorkflow, { ...checkedIn, repoRoot: f.primaryRoot, entrySkill: f.primarySkill,
+    allowedIssueTargetRepos: [primaryRepo.fullName], configRevision: f.primaryRevision });
   assert.equal(Object.hasOwn(f.sandboxWorkflow, "baseBranch"), false);
   assert.equal(f.sandboxWorkflow.trustProjectResources, undefined);
   writeFileSync(f.sandboxPath, JSON.stringify({ ...f.sandbox, trustProjectResources: false }));
@@ -272,7 +273,7 @@ test("two independent workflows share one control plane with distinct routing, D
   const f = fixture(context);
   assert.deepEqual([...f.config.workflows.keys()], [primaryRepo.fullName, sandboxRepo.fullName]);
   assert.notEqual(f.primaryRevision, f.sandboxRevision);
-  assert.deepEqual(f.sandboxWorkflow, { ...f.sandbox, configRevision: f.sandboxRevision });
+  assert.deepEqual(f.sandboxWorkflow, { ...f.sandbox, allowedIssueTargetRepos: [sandboxRepo.fullName], configRevision: f.sandboxRevision });
   const plane = controlPlane(context, f);
   // The exact same labels and stage select different matrix actions in the two repositories.
   const labeled = { ...issueState, labels: ["type:tooling", "lab/experiment"], stage: "draft" };

@@ -66,6 +66,8 @@ type Workflow = {
   repository: string;
   repoRoot: string;
   baseBranch?: string;
+  botProtocolPath?: string;
+  allowedIssueTargetRepos?: string[];
   trustProjectResources?: boolean;
   entrySkill: string;
   identityProfiles: { execution: string; review: string };
@@ -273,7 +275,19 @@ export function isGitBranchName(value: unknown): value is string {
   return value.split("/").every((part) => !part.startsWith(".") && !part.endsWith(".lock"));
 }
 
+export function isRepositoryName(value: string) {
+  return /^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(value) && !/\/\.{1,2}$/.test(value) && !/\p{Cc}/u.test(value);
+}
+
+export function isBotProtocolPath(value: string) {
+  return !/[\\\p{Cc}]/u.test(value) && !/^[a-z]:/i.test(value) &&
+    value.split("/").every((part) => part && part !== "." && part !== "..");
+}
+
 function validateWorkflow(workflow: Workflow, instance: PrivateInstance, location: string) {
+  if (workflow.botProtocolPath !== undefined && (!workflow.baseBranch || !isBotProtocolPath(workflow.botProtocolPath))) {
+    invalid(`${location}.botProtocolPath`, "必须是安全的仓库相对路径且同时配置 baseBranch");
+  }
   if (workflow.baseBranch !== undefined && !isGitBranchName(workflow.baseBranch)) {
     invalid(`${location}.baseBranch`, "必须是合法的 Git 短分支名");
   }
@@ -330,12 +344,17 @@ export function readNativeConfig(path: string) {
     files.add(canonical);
     const workflow = parseLayer<Workflow>(text, "workflow", location);
     const repository = workflow.repository.toLowerCase();
-    if (!/^[a-z0-9-]+\/[a-z0-9_.-]+$/.test(repository) || /\/\.{1,2}$/.test(repository)) invalid(location, "仓库标识无效");
+    if (!isRepositoryName(repository)) invalid(location, "仓库标识无效");
+    const allowedIssueTargetRepos = (workflow.allowedIssueTargetRepos ?? [repository]).map((repo) => repo.toLowerCase());
+    if (allowedIssueTargetRepos.some((repo) => !isRepositoryName(repo)) || new Set(allowedIssueTargetRepos).size !== allowedIssueTargetRepos.length) {
+      invalid(`${location}.allowedIssueTargetRepos`, "必须包含唯一的规范仓库标识");
+    }
     if (workflows.has(repository)) invalid(location, "重复配置仓库");
     validateWorkflow(workflow, instance, location);
     workflows.set(repository, {
       ...workflow,
       repository,
+      allowedIssueTargetRepos,
       repoRoot: trustedPath(workflow.repoRoot, trustedRoots, "repoRoot"),
       entrySkill: trustedPath(workflow.entrySkill, trustedRoots, "entrySkill"),
       configRevision: createHash("sha256").update(text).digest("hex"),

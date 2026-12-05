@@ -210,7 +210,8 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       const directory = sessionDir(tx);
       mkdirSync(directory, { mode: 0o700, recursive: true });
       const file = join(root, `${name}.launch.json`);
-      const objectUrl = `https://github.com/${tx.envelope.repository}/${tx.ref.object.kind === "issue" ? "issues" : "pull"}/${tx.ref.object.number}`;
+      const objectUrl = tx.ref.object.kind === "discord_request" ? tx.ref.object.sourceMessageUrl
+        : `https://github.com/${tx.envelope.repository}/${tx.ref.object.kind === "issue" ? "issues" : "pull"}/${tx.ref.object.number}`;
       const paths = runnerPath();
       const trustProjectResources = workflow.trustProjectResources === true && tx.role === "execution" &&
         basename(dirname(tx.workspace)) !== ".durable-worktrees";

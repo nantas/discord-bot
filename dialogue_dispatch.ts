@@ -1,0 +1,127 @@
+import { defineTool } from "@earendil-works/pi-durable";
+import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
+import type { ExtendDialogueTools } from "./dialogue_bucket.ts";
+import type { DurableRuntime } from "./durable_runtime.ts";
+import { DurableError, type DiscordDispatchScope } from "./durable_store.ts";
+import { stableKey, type DiscordDispatchAction, type DiscordDispatchEnvelope } from "./event_router.ts";
+import { isRepositoryName } from "./native_config.ts";
+
+type ProtocolResolver = (repository: string) => Promise<{ protocolRevision: string } | undefined>;
+type Turn = Pick<DiscordDispatchScope, "guildId" | "parentChannelId" | "channelId" | "messageId"> & {
+  authorId: string; allowedRepos: readonly string[];
+};
+const actions: readonly DiscordDispatchAction[] = ["CONSULT", "REVIEW", "EXEC", "ISSUE_CREATE"];
+
+export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: ProtocolResolver, secrets: BucketSecrets) {
+  const { config } = runtime;
+  function repository(value: unknown) {
+    if (typeof value !== "string" || !isRepositoryName(value)) throw new DurableError(400, "invalid_repository");
+    return value.toLowerCase();
+  }
+  function requestText(value: unknown) {
+    const credentials = secrets();
+    if (!credentials || typeof value !== "string" || !value.trim() || value.length > 1000 || value.includes("\0")) {
+      throw new DurableError(400, "invalid_request_summary");
+    }
+    return redactBucketText(value.trim(), credentials);
+  }
+  function verifyTurn(turn: Turn) {
+    if (turn.guildId !== config.instance.discord.guildId ||
+      ![turn.guildId, turn.parentChannelId, turn.channelId, turn.messageId, turn.authorId].every(id => /^[1-9][0-9]*$/.test(id))) {
+      throw new DurableError(403, "invalid_discord_requester");
+    }
+  }
+  return {
+    async dispatch(turn: Turn, { repository: originName, targetRepository, action, summary, pullRequestNumber }: Record<string, unknown>) {
+      verifyTurn(turn);
+      const origin = config.workflows.get(repository(originName));
+      if (!origin || !turn.allowedRepos.includes(origin.repository)) throw new DurableError(403, "repository_out_of_scope");
+      if (!actions.includes(action as DiscordDispatchAction)) throw new DurableError(400, "invalid_dispatch_action");
+      const selected = action as DiscordDispatchAction;
+      if (pullRequestNumber !== undefined && (selected !== "REVIEW" || typeof pullRequestNumber !== "number" ||
+        !Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1)) throw new DurableError(400, "invalid_review_target");
+      const scopeSummary = requestText(summary);
+      let workflow = origin;
+      let issueTargetRepository: string | undefined;
+      if (selected === "ISSUE_CREATE") {
+        issueTargetRepository = targetRepository === undefined ? origin.repository : repository(targetRepository);
+        if (!(origin.allowedIssueTargetRepos ?? [origin.repository]).includes(issueTargetRepository)) {
+          throw new DurableError(403, "issue_target_not_allowed");
+        }
+        const sibling = config.workflows.get(issueTargetRepository);
+        if (sibling) workflow = sibling;
+      } else if (targetRepository !== undefined) throw new DurableError(400, "unexpected_issue_target");
+      const { guildId, parentChannelId, channelId, messageId, authorId } = turn;
+      const scope: DiscordDispatchScope = { guildId, parentChannelId, channelId, messageId, originatingRepository: origin.repository,
+        originatingConfigRevision: origin.configRevision, issueTargetRepository, pullRequestNumber: pullRequestNumber as number | undefined };
+      const eventKey = stableKey("discord-request", guildId, parentChannelId, channelId, messageId, authorId,
+        origin.repository, workflow.repository, issueTargetRepository ?? null, scope.pullRequestNumber ?? null, selected, scopeSummary);
+      const transactionId = stableKey("transaction", eventKey);
+      const needsApproval = selected === "EXEC" && !config.instance.approverGroups[workflow.approval.approverGroup]?.discordUserIds.includes(authorId);
+      const existing = runtime.existingDiscordDispatch(transactionId);
+      if (existing) return existing;
+      const protocol = await resolveProtocol(workflow.repository);
+      if (!protocol || !/^[a-f0-9]{40}$/.test(protocol.protocolRevision)) throw new DurableError(409, "bot_protocol_unavailable");
+      const receipt = stableKey("discord-authorization", eventKey, workflow.configRevision, origin.configRevision, protocol.protocolRevision);
+      const data = {
+        version: 1 as const, repository: workflow.repository, transactionId, requestId: stableKey("dispatch", transactionId),
+        object: { kind: "discord_request" as const, summary: scopeSummary, targetRepository: workflow.repository,
+          requester: { discordUserId: authorId, authorizationReceipt: receipt },
+          sourceMessageUrl: `https://discord.com/channels/${guildId}/${channelId}/${messageId}`, protocolRevision: protocol.protocolRevision },
+        route: { configRevision: workflow.configRevision },
+        event: { deliveryId: messageId, eventKey, name: "discord_request", action: selected },
+        authorization: needsApproval ? { source: "approval" as const, evidenceRef: stableKey("discord-exec", transactionId, 1, 1) }
+          : { source: "repository-policy" as const, evidenceRef: receipt },
+        description: selected === "ISSUE_CREATE" ? `为 ${issueTargetRepository} 起草 Issue 并提交明确的草案审批。\n${scopeSummary}`
+          : `${workflow.actions[selected]}\n${scope.pullRequestNumber ? `PR #${scope.pullRequestNumber}\n` : ""}${scopeSummary}`,
+      };
+      const envelope: DiscordDispatchEnvelope = selected === "REVIEW" ? { ...data, action: selected, role: "review" }
+        : { ...data, action: selected, role: "execution" };
+      return runtime.dispatchDiscord(envelope, workflow, scope, needsApproval);
+    },
+    recover(turn: Turn, { transactionId, summary }: Record<string, unknown>) {
+      verifyTurn(turn);
+      if (typeof transactionId !== "string" || !/^[a-f0-9]{64}$/.test(transactionId)) throw new DurableError(400, "invalid_transaction");
+      const approval = runtime.proposeRecovery(transactionId, turn.allowedRepos, requestText(summary));
+      return { transactionId, approvalId: approval.approvalId };
+    },
+  };
+}
+
+export function dialogueDispatchTools(service: () => ReturnType<typeof dialogueDispatch> | undefined): ExtendDialogueTools {
+  return resolveScope => [
+    defineTool({
+      name: "dispatch_repo_task", description: "在频道授权范围内提交仓库任务。建单可指定发起工作流白名单中的目标仓。返回事务与可能的前置审批 ID。",
+      parameters: { type: "object", additionalProperties: false, required: ["repository", "action", "summary"], properties: {
+        repository: { type: "string" }, action: { enum: actions }, summary: { type: "string", maxLength: 1000 }, targetRepository: { type: "string" },
+        pullRequestNumber: { type: "integer", minimum: 1, description: "REVIEW 明确指定的原生审查目标。" },
+      } }, replay: "safe", callers: ["model"],
+      async execute(args, api, context) {
+        try {
+          const turn = await resolveScope(api, context, "dispatch_repo_task");
+          const dispatcher = service();
+          if (turn && dispatcher) return { output: [{ type: "text", text: JSON.stringify(await dispatcher.dispatch(turn, args as Record<string, unknown>)) }] };
+        } catch (error) {
+          if (error instanceof DurableError) return { isError: true, output: [{ type: "text", text: error.message }] };
+        }
+        return { isError: true, output: [{ type: "text", text: "当前回合无法提交仓库任务。" }] };
+      },
+    }),
+    defineTool({
+      name: "propose_tx_recovery", description: "提出当前频道内阻塞事务的恢复请求，由人类核实待对账的外部操作并明确批准。",
+      parameters: { type: "object", additionalProperties: false, required: ["transactionId", "summary"], properties: {
+        transactionId: { type: "string" }, summary: { type: "string", maxLength: 1000 },
+      } }, replay: "safe", callers: ["model"],
+      async execute(args, api, context) {
+        try {
+          const turn = await resolveScope(api, context, "propose_tx_recovery");
+          const dispatcher = service();
+          if (turn && dispatcher) return { output: [{ type: "text", text: JSON.stringify(dispatcher.recover(turn, args as Record<string, unknown>)) }] };
+        } catch (error) {
+          if (error instanceof DurableError) return { isError: true, output: [{ type: "text", text: error.message }] };
+        }
+        return { isError: true, output: [{ type: "text", text: "当前回合无法提交恢复提案。" }] };
+      },
+    }),
+  ];
+}

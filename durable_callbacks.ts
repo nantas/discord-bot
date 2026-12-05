@@ -2,12 +2,13 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { ReviewRef, Target } from "./event_store.ts";
-import type { ObjectRef, ObjectState } from "./event_router.ts";
+import { isGitHubRef, type ObjectRef } from "./event_router.ts";
 import { GitHubObjectUnavailable } from "./event_github.ts";
 import { isSequence, jsonObject } from "./relay/pointer.ts";
 import { parseHandoff, type Handoff } from "./durable_handoff.ts";
 import type { DurableRuntime } from "./durable_runtime.ts";
-import { callbackScopes, DurableError, type Scope, type Transaction } from "./durable_store.ts";
+import { isRepositoryName } from "./native_config.ts";
+import { callbackScopes, DurableError, type IssueDraftBinding, type Scope, type Transaction } from "./durable_store.ts";
 
 function bad(): never { throw new DurableError(400, "invalid_callback"); }
 function text(value: unknown, limit = 256) {
@@ -36,8 +37,33 @@ function eventFilters(value: unknown) {
   });
 }
 type ReviewOperation = { operation: "claim" | "begin" | "receipt"; ref: ReviewRef; reviewId?: number };
-type CallbackEvidence = { ref?: ObjectRef; live?: ObjectState; version?: number; review?: ReviewOperation;
-  handoff?: Handoff | null; question?: string };
+type CallbackEvidence = { ref?: ObjectRef; live?: Transaction["observed"]; version?: number; review?: ReviewOperation;
+  handoff?: Handoff | null; question?: string; issue?: IssueDraftBinding };
+
+function issueDraft(data: Record<string, unknown>): IssueDraftBinding {
+  const value = jsonObject(data.draft);
+  const targetRepository = text(data.targetRepository).toLowerCase();
+  if (!isRepositoryName(targetRepository) || !value || Object.keys(value).some(key => !["title", "body", "labels"].includes(key))) return bad();
+  const title = text(value.title, 256).normalize("NFC").trim();
+  const body = text(value.body, 48 * 1024).normalize("NFC").replace(/\r\n?/g, "\n").trim();
+  if (/[\r\n\p{Cc}]/u.test(title)) return bad();
+  const inputLabels = value.labels;
+  if (inputLabels !== undefined && (!Array.isArray(inputLabels) || inputLabels.length > 50)) return bad();
+  const labels = [...new Set((inputLabels ?? []).map(label => text(label, 50).normalize("NFC").trim()))].sort();
+  if (labels.some(label => /\p{Cc}/u.test(label))) return bad();
+  const draft = { title, body, ...(labels.length ? { labels } : {}) };
+  return { targetRepository, draft, draftHash: createHash("sha256").update(canonical(draft)).digest("hex") };
+}
+
+function approvalScope(data: Record<string, unknown>, tx: Transaction) {
+  const { scope } = data;
+  if (scope === "work" || scope === "pr-review" && tx.ref.object.kind === "pull_request") {
+    if (data.draft !== undefined || data.targetRepository !== undefined) return bad();
+    return scope;
+  }
+  if (scope === "issue-create" && tx.role === "execution") return scope;
+  return bad();
+}
 
 async function verify(runtime: DurableRuntime, scope: Scope, tx: Transaction, data: Record<string, unknown>): Promise<CallbackEvidence> {
   const signal = AbortSignal.timeout(8_000);
@@ -52,12 +78,19 @@ async function verify(runtime: DurableRuntime, scope: Scope, tx: Transaction, da
     return { review: { operation: review.operation, ref, reviewId: reviewId as number | undefined }, version: tx.version };
   }
   if (scope === "approvals") {
-    if (data.scope !== "work" && data.scope !== "pr-review" || (data.scope === "pr-review" && tx.ref.object.kind !== "pull_request")) return bad();
+    const approval = approvalScope(data, tx);
     const handoff = optionalHandoff(data.handoff);
     const question = data.question === undefined && handoff ? undefined : text(data.question, 1_500);
-    return { live: await runtime.approvalState(tx, signal), version: tx.version, handoff, question };
+    let issue: IssueDraftBinding | undefined;
+    if (approval === "issue-create") {
+      if (!handoff) return bad();
+      issue = issueDraft(data);
+      runtime.assertIssueTarget(tx, issue.targetRepository);
+    }
+    return { live: await runtime.approvalState(tx, signal), version: tx.version, handoff, question, issue };
   }
   if (scope !== "subscriptions" || data.operation !== "register") return {};
+  if (!isGitHubRef(tx.ref)) throw new DurableError(403, "subscription_object_out_of_scope");
   const auxiliary = tx.role === "review" && tx.ref.object.kind === "issue" && runtime.store.reviewTarget(tx, tx.sessionId);
   if (auxiliary) {
     const object = data.object === undefined ? undefined : jsonObject(data.object);
@@ -123,7 +156,9 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
       if (data.operation === "unregister") return bus.unsubscribe({ ...binding, requestId,
         subscriptionId: text(data.subscriptionId), reason: text(data.reason), evidenceRef: text(data.evidenceRef, 1000) });
       if (data.operation !== "register") return bad();
-      return bus.subscribe({ ...binding, ...evidence.ref ?? tx.ref, requestId, replayAfter: tx.replayAfter, eventActions: eventFilters(data.eventActions) });
+      const ref = evidence.ref ?? tx.ref;
+      if (!isGitHubRef(ref)) throw new DurableError(403, "subscription_object_out_of_scope");
+      return bus.subscribe({ ...binding, ...ref, requestId, replayAfter: tx.replayAfter, eventActions: eventFilters(data.eventActions) });
     }
     case "deliveries/ack": {
       if (data.approvalRequestId !== undefined) {
@@ -139,10 +174,11 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
       return bus.ackDelivery({ ...binding, deliveryRequestId, deliveryId: text(data.deliveryId), eventKey: text(data.eventKey) });
     }
     case "approvals": {
-      if (data.scope !== "work" && data.scope !== "pr-review" || (data.scope === "pr-review" && tx.ref.object.kind !== "pull_request")) return bad();
+      const approval = approvalScope(data, tx);
       const workflow = runtime.workflow(tx);
       if (!workflow || workflow.configRevision !== tx.envelope.route.configRevision) throw new DurableError(409, "workflow_binding_changed");
-      return store.openApproval(tx, requestId, data.scope, evidence.question, workflow.approval.approverGroup, evidence.live!, evidence.handoff);
+      if (evidence.issue) runtime.assertIssueTarget(tx, evidence.issue.targetRepository);
+      return store.openApproval(tx, requestId, approval, evidence.question, workflow.approval.approverGroup, evidence.live!, evidence.handoff, evidence.issue);
     }
     case "heartbeat": return { leaseUntil: store.renew(tx), version: tx.version, phase: tx.phase, status: tx.status };
   }

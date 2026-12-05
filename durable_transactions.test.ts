@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { dialogueDispatch } from "./dialogue_dispatch.ts";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -145,6 +147,7 @@ else if (args[0] === 'step') {
       dispatch: (...args) => runtime.dispatch(...args), sendDelivery: (...args) => runtime.deliver(...args) }, () => now);
     const store = new DurableStore(bus.store, { now: () => now, leaseMs });
     runtime = new DurableRuntime({ bus, store, config, runner: runnerAdapter?.(folder, runner) ?? runner, readObject, readApprovalReviews,
+      readRepositoryId: async () => repository.id,
       readLifecycle: async () => typeof sameRound === "function" ? sameRound() : sameRound, readRelated: async () => related,
       readPublishedReview: async () => publishedReview, reconcileReviewPublication: (...args) => reconcilePublication(...args), readReview: async (_ref, _workflow, reviewId) => {
       reviewReadCount++;
@@ -189,6 +192,11 @@ else if (args[0] === 'step') {
 }
 
 type Fixture = ReturnType<typeof fixture>;
+async function approveRecovery(f: Fixture, transactionId: string) {
+  const proposal = f.runtime.proposeRecovery(transactionId, [f.workflow.repository], "Verified the external effect");
+  await f.runtime.discordReply(proposal.approvalId, proposal.version, actor, { decision: "approve", evidence: "discord-interaction:7001" });
+  return proposal.approvalId;
+}
 function select(f: Fixture, sql: string, ...args: (string | number)[]) {
   return f.bus.store.db.prepare(sql).all(...args).map((row) => ({ ...row }));
 }
@@ -658,13 +666,21 @@ test("upgrades old approval rows and creates the independent phase handoff outbo
   const post = await http(context, f);
   const { body, status } = await post("approvals", id, token, { requestId: "legacy", scope: "work", question: "Legacy question" });
   assert.equal(status, 200);
-  f.store.events.db.exec("ALTER TABLE approvals DROP COLUMN handoff; DROP TABLE phase_handoffs");
+  f.store.events.db.exec(`ALTER TABLE approvals DROP COLUMN handoff; ALTER TABLE approvals DROP COLUMN binding;
+    ALTER TABLE transactions DROP COLUMN discord_scope; DROP TABLE phase_handoffs;
+    DROP INDEX approvals_worker_pending; DROP INDEX approvals_recovery_pending;
+    CREATE UNIQUE INDEX approvals_pending ON approvals(transactionId) WHERE receipt IS NULL AND invalidated IS NULL;`);
   assert.ok(!select(f, "PRAGMA table_info(approvals)").some(({ name }) => name === "handoff"));
   for (let pass = 0; pass < 2; pass++) {
     f.reopen();
     assert.equal(select(f, "PRAGMA table_info(approvals)").filter(({ name, type, notnull }) => name === "handoff" && type === "TEXT" && notnull === 0).length, 1);
     assert.equal(f.store.approval(body.approvalId)?.question, "Legacy question");
     assert.equal(f.store.approval(body.approvalId)?.handoff, null);
+    assert.equal(f.store.approval(body.approvalId)?.binding, undefined);
+    assert.equal(f.store.transaction(id)?.discordScope, undefined);
+    assert.deepEqual(select(f, `SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN
+      ('approvals_pending', 'approvals_worker_pending', 'approvals_recovery_pending') ORDER BY name`).map(row => row.name),
+      ["approvals_recovery_pending", "approvals_worker_pending"]);
     assert.deepEqual(f.store.pendingPhaseHandoffs(), []);
     assert.equal(select(f, "SELECT strict FROM pragma_table_list WHERE name = 'phase_handoffs'")[0].strict, 1);
   }
@@ -2704,15 +2720,184 @@ test("loopback operator retry authenticates separately from worker callbacks and
   assert.equal(f.store.transaction(id)?.status, "waiting-human");
   assert.equal(select(f, "SELECT * FROM transaction_recovery_audit").length, 0);
   const response = await retry(secret, { reconciled: { [workKey]: receipt } });
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { transactionId: id, version: waiting.version + 1, generation: waiting.generation, status: "running" });
-  assert.equal((await retry(secret)).status, 409);
+  assert.equal(response.status, 409);
+  assert.deepEqual(await response.json(), { error: "recovery_receipt_required" });
+  const approved = await approveRecovery(f, id);
+  assert.equal(f.store.transaction(id)?.version, waiting.version + 1);
+  assert.equal(f.store.transaction(id)?.generation, waiting.generation);
+  assert.equal(f.store.transaction(id)?.status, "running");
+  assert.equal((await retry(secret, { reconciled: { [workKey]: approved } })).status, 409);
   const [entry] = select(f, "SELECT evidence FROM transaction_recovery_audit");
-  assert.deepEqual(JSON.parse(String(entry.evidence)), { actor: "loopback-operator", evidence: body.evidence,
-    reconciled: [[workKey, receipt]], reviews: [] });
-  assert.equal(f.store.effect(workKey)?.receipt, receipt);
+  assert.deepEqual(JSON.parse(String(entry.evidence)), { actor: actor.id, evidence: "discord-interaction:7001",
+    reconciled: [[workKey, approved]], reviews: [] });
+  assert.equal(f.store.effect(workKey)?.receipt, approved);
   assert.equal(f.store.effect(foreignKey)?.receipt, null);
   assert.equal(f.store.effect(settledKey)?.receipt, "first receipt");
+});
+
+const dialogueTurn = (allowedRepos = [repository.fullName], authorId = actor.id) => ({
+  guildId: guild, parentChannelId: "81", channelId: "82", messageId: "803", authorId, allowedRepos,
+});
+
+test("dialogue dispatch freezes trusted context for all four gate levels", async (context) => {
+  const f = fixture(context);
+  const sibling = "sandbox/sibling";
+  const other = "sandbox/unconfigured";
+  const workflow = { ...f.workflow, repository: sibling, configRevision: "sibling-revision", allowedIssueTargetRepos: ["another/repo"] };
+  f.config.workflows.set(sibling, workflow);
+  f.workflow.allowedIssueTargetRepos = [repository.fullName, sibling, other];
+  const turn = dialogueTurn([repository.fullName, sibling]);
+  const protocol = { protocolRevision: "c".repeat(40) };
+  let available = false;
+  const service = dialogueDispatch(f.runtime, async () => available ? protocol : undefined, () => ["fake-input-secret"]);
+  const args = { repository: repository.fullName, summary: "Requested work with fake-input-secret" };
+  await assert.rejects(service.dispatch(turn, { ...args, action: "CONSULT" }), /bot_protocol_unavailable/);
+  available = true;
+  for (const action of ["CONSULT", "REVIEW", "EXEC", "ISSUE_CREATE"]) {
+    const request = { ...args, action };
+    const result = await service.dispatch(turn, request);
+    const tx = f.store.transaction(result.transactionId)!;
+    assert.equal(tx.status, "queued");
+    assert.equal(tx.envelope.action, action);
+    assert.equal(tx.envelope.role, action === "REVIEW" ? "review" : "execution");
+    assert.deepEqual(tx.envelope.route, { configRevision: f.workflow.configRevision });
+    assert.equal(tx.envelope.object.kind, "discord_request");
+    if (tx.envelope.object.kind !== "discord_request") throw new Error("unexpected_fixture_object");
+    assert.equal(tx.envelope.object.targetRepository, repository.fullName);
+    assert.equal(tx.envelope.object.protocolRevision, protocol.protocolRevision);
+    assert.equal(tx.envelope.object.sourceMessageUrl, `https://discord.com/channels/${guild}/82/803`);
+    assert.equal(tx.envelope.object.requester.discordUserId, actor.id);
+    assert.equal(tx.envelope.object.summary, "Requested work with [REDACTED]");
+    assert.deepEqual(await service.dispatch(turn, request), result);
+  }
+  const hold = await service.dispatch(dialogueTurn(turn.allowedRepos, "63"), { ...args, action: "EXEC" });
+  const tx = f.store.transaction(hold.transactionId)!;
+  const approval = f.store.approval(hold.approvalId!)!;
+  assert.equal(tx.status, "waiting-approval");
+  assert.equal(tx.envelope.authorization.source, "approval");
+  assert.equal(tx.envelope.authorization.evidenceRef, approval.approvalId);
+  await f.runtime.processOnce();
+  assert.equal(f.launches.some(launch => launch.tx.transactionId === tx.transactionId), false);
+  assert.ok(f.approvals.includes(approval.approvalId));
+  await assert.rejects(f.runtime.discordReply(approval.approvalId, 1, { ...actor, id: "63" }, { decision: "approve", evidence: "bad-click" }), /invalid_approver/);
+  const approved = { decision: "approve", evidence: "click" } as const;
+  await f.runtime.discordReply(approval.approvalId, 1, actor, approved);
+  await f.runtime.discordReply(approval.approvalId, 1, actor, approved);
+  assert.equal(f.store.transaction(tx.transactionId)?.status, "queued");
+  assert.equal(f.store.transaction(tx.transactionId)?.version, 2);
+  assert.equal(f.reads, 0);
+  const issueRequest = { ...args, action: "ISSUE_CREATE" };
+  const cross = await service.dispatch(dialogueTurn(), { ...issueRequest, targetRepository: sibling });
+  const crossTx = f.store.transaction(cross.transactionId)!;
+  assert.equal(crossTx.envelope.repository, sibling);
+  assert.equal(crossTx.discordScope?.originatingRepository, repository.fullName);
+  assert.equal(crossTx.discordScope?.issueTargetRepository, sibling);
+  f.runtime.assertIssueTarget(crossTx, sibling);
+  assert.throws(() => f.runtime.assertIssueTarget(crossTx, "another/repo"), /issue_target_not_allowed/);
+  const fallback = await service.dispatch(turn, { ...issueRequest, targetRepository: other });
+  assert.equal(f.store.transaction(fallback.transactionId)?.envelope.repository, repository.fullName);
+  assert.equal(f.store.transaction(fallback.transactionId)?.discordScope?.issueTargetRepository, other);
+  await assert.rejects(service.dispatch(turn, { ...issueRequest, targetRepository: "another/repo" }), /issue_target_not_allowed/);
+  await assert.rejects(service.dispatch(dialogueTurn(), { ...args, repository: sibling, action: "CONSULT" }), /repository_out_of_scope/);
+});
+
+test("issue-create callback delivers approval only for the current normalized draft and target", async (context) => {
+  const discord = fakeDiscord();
+  const cards: ReturnType<typeof renderNoticePayload>[] = [];
+  const f = fixture(context, false, undefined, (store, config) => {
+    config.global.discordPresentation.mode = "channel";
+    return createDurablePresentation(store, config, { ...discord.port, async send(channel, message, nonce, signal) {
+      cards.push(renderNoticePayload(message));
+      return discord.port.send(channel, message, nonce, signal);
+    } });
+  });
+  const sibling = "sandbox/sibling";
+  const extra = "sandbox/sibling-only";
+  f.workflow.allowedIssueTargetRepos = [sibling];
+  f.config.workflows.set(sibling, { ...f.workflow, repository: sibling, configRevision: "sibling-revision", allowedIssueTargetRepos: [extra] });
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: "c".repeat(40) }), () => []);
+  const { transactionId: id } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, targetRepository: sibling,
+    action: "ISSUE_CREATE", summary: "Draft an issue" });
+  await f.runtime.processOnce();
+  const token = f.launches.at(-1)!.token;
+  const post = await http(context, f);
+  const draft = { title: "  First title  ", body: " First line\r\nSecond line\r\n", labels: [" feature ", "bug", "bug"] };
+  const input = { scope: "issue-create", targetRepository: sibling, handoff: { summary: "Review this draft" }, draft };
+  const denied = await post("approvals", id, token, { ...input, requestId: "denied", targetRepository: extra });
+  assert.equal(denied.status, 403);
+  const first = await post("approvals", id, token, { ...input, requestId: "draft-1" });
+  assert.equal(first.status, 200);
+  const hash = createHash("sha256").update('{"body":"First line\\nSecond line","labels":["bug","feature"],"title":"First title"}').digest("hex");
+  assert.equal(first.body.draftHash, hash);
+  assert.equal(first.body.targetRepository, sibling);
+  assert.deepEqual(f.store.approval(first.body.approvalId)?.binding?.issue?.draft,
+    { title: "First title", body: "First line\nSecond line", labels: ["bug", "feature"] });
+  await f.runtime.processOnce();
+  const card = JSON.stringify(cards.at(-1));
+  assert.match(card, /"accent_color":16096779/);
+  assert.match(card, /sandbox\/sibling/);
+  assert.match(card, /First title/);
+  assert.match(card, /First line\\nSecond line/);
+  await f.runtime.discordReply(first.body.approvalId, 1, actor, { decision: "reply", reason: "Please revise the title", evidence: "reply-1" });
+  await f.runtime.processOnce();
+  assert.equal((f.messages.at(-1)?.message.receipt as { issueCreate?: unknown }).issueCreate, undefined);
+  await assert.rejects(f.runtime.discordReply(first.body.approvalId, 1, actor, { decision: "approve", evidence: "old-click" }), /approval_decision_conflict/);
+  const revised = await post("approvals", id, token, { ...input, requestId: "draft-2", draft: { ...draft, title: "Revised title" } });
+  assert.equal(revised.status, 200);
+  assert.notEqual(revised.body.draftHash, hash);
+  const approval = f.store.approval(revised.body.approvalId)!;
+  await f.runtime.discordReply(approval.approvalId, approval.version, actor, { decision: "approve", evidence: "approved-revision" });
+  await f.runtime.processOnce();
+  const last = f.messages.at(-1)?.message;
+  assert.equal(last?.scope, "issue-create");
+  assert.deepEqual((last?.receipt as { issueCreate?: unknown }).issueCreate, { approvalId: approval.approvalId, transactionId: id,
+    generation: approval.generation, version: approval.binding!.transactionVersion, targetRepository: sibling, draftHash: revised.body.draftHash });
+  const newer = await post("approvals", id, token, { ...input, requestId: "draft-3", draft: { ...draft, title: "New direction" } });
+  assert.equal(newer.status, 200);
+  assert.equal(f.store.approval(approval.approvalId)?.invalidated, "issue_draft_superseded");
+  assert.equal(f.reads, 0, "Discord approvals never query a synthetic GitHub object number");
+});
+
+test("a Discord REVIEW can register native publication only for its frozen PR and live head", async (context) => {
+  const f = fixture(context);
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const { transactionId: id } = await service.dispatch(dialogueTurn(), { repository: repository.fullName,
+    action: "REVIEW", summary: "Review the PR", pullRequestNumber: pr.object.number });
+  await f.runtime.processOnce();
+  const token = f.launches.at(-1)!.token;
+  const post = await http(context, f);
+  const claim = (requestId: string, number: number, headSha: string) => post("phase", id, token,
+    { requestId, review: { operation: "claim", number, headSha } });
+  assert.equal((await claim("wrong-pr", pr.object.number + 1, head)).status, 403);
+  assert.equal((await claim("wrong-head", pr.object.number, "b".repeat(40))).status, 409);
+  const response = await claim("current-head", pr.object.number, head);
+  assert.equal(response.status, 200);
+  assert.equal(response.body.reviewKey, stableKey("review", repository.id, pr.object.number, head));
+});
+
+test("recovery proposals reject stale versions, forged receipts, and out-of-scope transactions", async (context) => {
+  const f = fixture(context);
+  const { id } = await f.launch();
+  const key = `work:${id}:pending`;
+  f.store.beginEffect(key, id, "work", "fixture-object");
+  f.probe = "unavailable";
+  await f.runtime.processOnce();
+  const tx = f.store.transaction(id)!;
+  const service = dialogueDispatch(f.runtime, async () => undefined, () => []);
+  assert.throws(() => service.recover(dialogueTurn([]), { transactionId: id, summary: "Check runner" }), /transaction_not_found/);
+  const request = { transactionId: id, summary: "Check runner" };
+  const proposed = service.recover(dialogueTurn(), request);
+  assert.deepEqual(f.store.approval(proposed.approvalId)?.binding?.recovery?.effectKeys, [key]);
+  await f.runtime.processOnce();
+  assert.ok(f.approvals.includes(proposed.approvalId));
+  await assert.rejects(f.runtime.retryBlocked(id, tx, "Verified", { reconciled: new Map([[key, proposed.approvalId]]) }), /recovery_receipt_required/);
+  f.store.phase(tx, "still blocked", "waiting-human", tx.summary, tx.checkpoint, tx.waitingReason);
+  await assert.rejects(f.runtime.discordReply(proposed.approvalId, 1, actor, { decision: "approve", evidence: "stale" }), /approval_changed/);
+  const current = service.recover(dialogueTurn(), request);
+  assert.notEqual(current.approvalId, proposed.approvalId);
+  await f.runtime.discordReply(current.approvalId, 1, actor, { decision: "approve", evidence: "current" });
+  assert.equal(f.store.effect(key)?.receipt, current.approvalId);
+  assert.equal(f.store.transaction(id)?.status, "running");
 });
 
 test("parked approvals retain leases without taking slots and re-acquire before delivery", async (context) => {
@@ -2889,14 +3074,8 @@ test("operator reconciliation preserves exit 66 after hc drops the finished reco
   f.session = true;
   f.reopen();
   f.advance(60_001);
-  const server = await openDurableCallbacks(f.runtime, { port: 0, operatorSecret: () => "fixture-operator-secret" });
-  context.after(server.close);
-  const response = await fetch(`${server.url}/v1/operator/transactions/retry`, { method: "POST", headers: {
-    authorization: "Bearer fixture-operator-secret", "content-type": "application/json",
-  }, body: JSON.stringify({ transactionId: id, generation: blocked.generation, version: blocked.version,
-    evidence: "Operator verified the effect", reconciled: { [effectKey]: "verified work result" } }) });
-  assert.equal(response.status, 200);
-  assert.equal(f.store.effect(effectKey)?.receipt, "verified work result");
+  const approvalId = await approveRecovery(f, id);
+  assert.equal(f.store.effect(effectKey)?.receipt, approvalId);
   await f.runtime.processOnce();
   assert.equal(f.launches.length, 2);
   assert.equal(f.launches[1].resume, false);
@@ -3005,15 +3184,8 @@ test("an exit crossing lease expiry is committed only for the same transaction a
       assert.deepEqual(exits(), [expectedExit]);
 
       f.session = true;
-      const operatorSecret = "fixture-operator-secret";
-      const server = await openDurableCallbacks(f.runtime, { port: 0, operatorSecret: () => operatorSecret });
-      child.after(server.close);
-      const response = await fetch(`${server.url}/v1/operator/transactions/retry`, { method: "POST", headers: {
-        authorization: `Bearer ${operatorSecret}`, "content-type": "application/json",
-      }, body: JSON.stringify({ transactionId: id, generation: current.generation, version: current.version,
-        evidence: "Operator verified the effect", reconciled: { [effectKey]: "verified work result" } }) });
-      assert.equal(response.status, 200);
-      assert.equal(f.store.effect(effectKey)?.receipt, "verified work result");
+      const approvalId = await approveRecovery(f, id);
+      assert.equal(f.store.effect(effectKey)?.receipt, approvalId);
       await f.runtime.processOnce();
       assert.equal(f.store.transaction(id)?.generation, 2);
       const launches = f.launches.filter(({ tx }) => tx.transactionId === id);
@@ -3062,7 +3234,8 @@ test("a parked approval commits its exit at full capacity without a third slot",
   assert.equal(f.launches.filter(({ tx }) => tx.transactionId === id).length, 1);
 
   f.store.phase(f.store.transaction(peers[0])!, "done", "completed", "done", null, null);
-  await f.runtime.retryBlocked(id, blocked, "operator verified the work", { reconciled: new Map([[workKey, "verified work result"]]) });
+  const recoveryApproval = await approveRecovery(f, id);
+  assert.equal(f.store.effect(workKey)?.receipt, recoveryApproval);
   f.session = true;
   await f.runtime.processOnce();
   const relaunched = f.store.transaction(id)!;

@@ -273,6 +273,7 @@ function timestamp(value) {
 function dateText(value) { return timestamp(value)?.textContent; }
 function summary(value) { return value ? el("p", label(value), "summary") : undefined; }
 function objectName(repository, objectRef) {
+  if (objectRef?.kind === "discord_request") return [repository, "Discord 请求"].filter(Boolean).join(" · ");
   if (!repository && !objectRef?.number) return;
   const kind = objectRef?.kind === "pull_request" ? "PR" : objectRef?.kind === "issue" ? "Issue" : objectRef?.kind;
   return [repository, objectRef?.number == null ? undefined : (kind || "#") + (kind ? " #" : "") + objectRef.number].filter(Boolean).join(" · ");
