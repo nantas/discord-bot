@@ -38,7 +38,7 @@ const credentialPatterns = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
 ];
 
-const sensitiveHeader = /(?:^|[\s"'\\,;({\[])(?:(?:set-)?cookie|authorization)\s*["'\\]*\s*[:=]/i;
+const sensitiveHeader = /\b(?:(?:set-)?cookie|authorization)\s*["'`\\]*\s*[:=]/i;
 
 function redactText(value) {
   value = value.split(/\r?\n/).map(line => sensitiveHeader.test(line) ? '[REDACTED]' : line).join('\n');

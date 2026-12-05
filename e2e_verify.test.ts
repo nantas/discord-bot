@@ -246,6 +246,8 @@ test("observe removes entire header-bearing fields, including double-encoded JSO
     JSON.stringify({ Cookie: "sid=FAKE1; csrf=FAKE2", Authorization: "Digest FAKE3" }),
     "heading\nCookie: sid=FAKE1; csrf=FAKE2\ncontinuation FAKE3",
     'Authorization\n"\n: Digest FAKE3',
+    'Recorded header `Cookie: sid=FAKE2; csrf=FAKE3`',
+    'Recorded header `Cookie`: sid=FAKE6',
     normal,
   ];
   const baseUrl = await loopback(context, (req, res) => {
@@ -253,19 +255,19 @@ test("observe removes entire header-bearing fields, including double-encoded JSO
       transactionId: `tx-${i}`, objectKind: "discord_request", ref: `sample-${i}`, summary: summaries[i],
       phase: i === 0 ? "Cookie=sid=FAKE4; csrf=FAKE5" : "done",
     })) });
-    const ref = req.url?.match(/^\/v1\/view\/transactions\/sample-([0-4])\/evidence$/);
-    assert.ok(ref);
+    const ref = req.url?.match(/^\/v1\/view\/transactions\/sample-(\d+)\/evidence$/);
+    assert.ok(ref && Number(ref[1]) < summaries.length);
     json(res, { latestWorkerSummary: null, items: [] });
   });
   const jsonReport = await main(["observe", "--base-url", baseUrl]);
   const markdownReport = await main(["observe", "--base-url", baseUrl, "--markdown"]);
   for (const report of [jsonReport, markdownReport]) {
     assert.equal(report.code, 0);
-    assert.doesNotMatch(report.output, /FAKE[1-5]|fixture|sid=|csrf=/);
+    assert.doesNotMatch(report.output, /FAKE[1-6]|fixture|sid=|csrf=/);
     assert.ok(report.output.includes(normal));
   }
   const requests = JSON.parse(jsonReport.output).discordRequests;
-  assert.deepEqual(requests.map((item: { summary: string }) => item.summary), [...Array(4).fill("[REDACTED]"), normal]);
+  assert.deepEqual(requests.map((item: { summary: string }) => item.summary), [...Array(summaries.length - 1).fill("[REDACTED]"), normal]);
   assert.equal(requests[0].phase, "[REDACTED]");
 });
 
