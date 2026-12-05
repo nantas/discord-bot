@@ -9,7 +9,6 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { createModels } from "@earendil-works/pi-ai/models";
 import { ButtonStyle, DiscordAPIError, MessageFlags, MessageType, type InteractionDeferReplyOptions } from "discord.js";
 import { createMentionHandler, parseApprovalMention } from "./discord_mention.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
@@ -25,8 +24,6 @@ import type { SequencedEvent } from "./event_relay.ts";
 import { eventIdentity, freezeEnvelope, routeIssue, stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
 import { EventStore, type Delivery, type RouteIntent } from "./event_store.ts";
 import { createPreviewSecretCache, type NativeConfig } from "./native_config.ts";
-import { openProjectAgent } from "./project_agent.ts";
-import { loadProjectPrompts } from "./project_prompts.ts";
 
 const repository = { id: 44, fullName: "sandbox/project" };
 const issue = { repository, object: { kind: "issue", number: 12 } } as const;
@@ -110,7 +107,6 @@ else if (args[0] === 'step') {
   let reviewReadCount = 0;
   let publishedReview = true;
   let reconcilePublication: ReconcileReviewPublication = async () => "unknown";
-  const ledgerSnapshots = new Map<string, ReturnType<DurableStore["ledger"]>>();
   let reviewRead: ((reviewId: number) => Promise<void>) | undefined;
   let reviewById: ((reviewId: number) => ReturnType<ReadGitHubReview>) | undefined;
   let probe: RunnerProbe = "live";
@@ -118,7 +114,6 @@ else if (args[0] === 'step') {
   let startResult: RunnerStart | undefined;
   const launches: RunnerLaunch[] = [];
   const messages: { terminal: string; message: Record<string, unknown> }[] = [];
-  const opened: string[] = [];
   const blockers: string[] = [];
   const approvals: string[] = [];
   const events: SequencedEvent[] = [];
@@ -149,11 +144,6 @@ else if (args[0] === 'step') {
       onObjectEvent: (...args) => runtime.queueGitHubEvent(...args),
       dispatch: (...args) => runtime.dispatch(...args), sendDelivery: (...args) => runtime.deliver(...args) }, () => now);
     const store = new DurableStore(bus.store, { now: () => now, leaseMs });
-    const openBucket = async (hour: string, ledger: ReturnType<DurableStore["ledger"]>) => {
-      if (!opened.includes(hour)) opened.push(hour);
-      ledgerSnapshots.set(hour, ledger);
-      return opened.indexOf(hour) + 1;
-    };
     runtime = new DurableRuntime({ bus, store, config, runner: runnerAdapter?.(folder, runner) ?? runner, readObject, readApprovalReviews,
       readLifecycle: async () => typeof sameRound === "function" ? sameRound() : sameRound, readRelated: async () => related,
       readPublishedReview: async () => publishedReview, reconcileReviewPublication: (...args) => reconcilePublication(...args), readReview: async (_ref, _workflow, reviewId) => {
@@ -161,13 +151,7 @@ else if (args[0] === 'step') {
       if (failReview) throw new Error("review rate limit");
       await reviewRead?.(reviewId);
       return reviewById ? reviewById(reviewId) : review;
-    }, presentation: makePresentation?.(store, config) ?? presentation, worktrees: isolatedWorktrees ?? { path: () => folder, ensure: async () => {} }, openBucket,
-    async appendBucketEntries(entries, ledger, clock) {
-      const writtenAt = clock();
-      const hour = new Date(writtenAt).toISOString().slice(0, 13) + ":00:00Z";
-      const conversation = await openBucket(hour, ledger);
-      return entries.map(() => ({ hour, conversation, ledgerVersion: ledger.version, writtenAt }));
-    } });
+    }, presentation: makePresentation?.(store, config) ?? presentation, worktrees: isolatedWorktrees ?? { path: () => folder, ensure: async () => {} } });
     return runtime;
   }
   reopen();
@@ -183,7 +167,7 @@ else if (args[0] === 'step') {
     return { ref, state, pointer, event, envelope, decision, requestId: envelope.requestId };
   }
   return { get bus() { return bus; }, get runtime() { return runtime; }, get store() { return runtime.store; }, get reads() { return reads; },
-    get now() { return now; }, get reviewReads() { return reviewReadCount; }, ledgerSnapshots, path, config, workflow, folder, launches, messages, opened, blockers, approvals, events, acknowledged,
+    get now() { return now; }, get reviewReads() { return reviewReadCount; }, path, config, workflow, folder, launches, messages, blockers, approvals, events, acknowledged,
     reopen, intent, advance: (ms: number) => { now += ms; }, set issue(state: IssueState) { liveIssue = state; },
     set pr(state: PullRequestState) { livePr = state; }, set lease(ms: number) { leaseMs = ms; },
     set sameRound(value: typeof sameRound) { sameRound = value; }, set related(value: boolean) { related = value; }, set review(value: typeof review) { review = value; },
@@ -475,58 +459,27 @@ test("five real loopback callbacks enforce binding, scope, strict delivery ACKs 
   assert.equal(JSON.stringify(select(f, "SELECT * FROM transactions")).includes(token), false);
 });
 
-test("UTC rollover only on input, late callbacks update the new ledger, and completed transactions retain receipts", async (context) => {
+test("late callbacks use original commit time and completed transactions retain receipts", async (context) => {
   const f = fixture(context);
-  await f.runtime.processOnce();
-  assert.deepEqual(f.opened, []);
   const { id, token } = await f.launch();
-  assert.deepEqual(f.opened, ["2026-01-01T15:00:00Z"]);
   f.advance(7200_000);
   f.reopen();
   await f.runtime.processOnce();
   assert.equal(f.launches.length, 1);
-  assert.deepEqual(f.opened, ["2026-01-01T15:00:00Z"]);
   const post = await http(context, f);
   const lease = await post("heartbeat", id, token, { requestId: "recover-heartbeat" });
   assert.equal(lease.status, 200);
   const phase = await post("phase", id, token, { requestId: "late", phase: "收尾", summary: "Done", status: "completed", version: lease.body.version });
   assert.equal(phase.status, 200);
-  await f.runtime.processOnce();
-  assert.deepEqual(f.opened, ["2026-01-01T15:00:00Z", "2026-01-01T17:00:00Z"]);
   assert.deepEqual(f.store.ledger().entries, []);
-  const [old, current] = select(f, "SELECT hour, ledger_version FROM hourly_buckets ORDER BY hour");
-  assert.equal(current.ledger_version, f.store.ledger().version);
-  assert.ok(Number(current.ledger_version) > Number(old.ledger_version));
   assert.equal(f.store.transaction(id)?.status, "completed");
   assert.equal(select(f, "SELECT * FROM callback_receipts WHERE requestId = 'late'").length, 1);
   f.reopen();
   await f.runtime.processOnce();
-  assert.equal(f.opened.length, 2);
+  assert.deepEqual(select(f, "SELECT hour FROM hourly_buckets"), []);
+  const [entry] = select(f, "SELECT payload FROM bucket_entry_outbox WHERE json_extract(payload, '$.category') = 'phase'");
+  assert.equal(JSON.parse(String(entry.payload)).eventTime, new Date(f.now).toISOString());
   assert.equal(f.launches.length, 1);
-});
-
-test("a UTC bucket reuses the same Pi Durable 1.6.1 conversation across process reopen without a schema change", async (context) => {
-  const f = fixture(context);
-  const statePath = join(f.folder, "durable.sqlite3");
-  const model = { provider: "faux", modelId: "unused" };
-  const open = () => openProjectAgent({ statePath, models: createModels(), modelRefs: { ask: model, announce: model, digest: model },
-    prompts: loadProjectPrompts() });
-  const schema = () => {
-    using db = new DatabaseSync(statePath, { readOnly: true });
-    return db.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'table' ORDER BY name").all();
-  };
-  const initial = await open();
-  const baseline = schema();
-  const hour = "2026-01-01T15:00:00Z";
-  const id = await initial.openBucket(hour, f.store.ledger());
-  await initial.close();
-  f.store.admit(f.intent(), f.folder);
-  const restarted = await open();
-  try {
-    assert.equal(await restarted.openBucket(hour, f.store.ledger()), id);
-    assert.notEqual(await restarted.openBucket("2026-01-01T16:00:00Z", f.store.ledger()), id);
-    assert.deepEqual(schema(), baseline);
-  } finally { await restarted.close(); }
 });
 
 test("transaction leases reject concurrent owners and enforce independently acquired global slots", (context) => {
@@ -745,7 +698,9 @@ test("phase handoffs persist atomically and recover a lost Discord receipt after
   const [queued] = f.store.pendingPhaseHandoffs();
   assert.equal(queued.handoffKey, `phase-handoff:${id}:${running.version + 1}`);
   assert.deepEqual(queued.handoff, handoffFixture);
-  assert.ok(f.store.pendingBucketEntries().some(({ key, text }) => key === stableKey("bucket-entry", queued.handoffKey) && text.includes(handoffFixture.summary)));
+  const entry = f.bus.store.db.prepare("SELECT payload FROM bucket_entry_outbox WHERE key = ? AND ready = 1")
+    .get(stableKey("bucket-entry", queued.handoffKey));
+  assert.ok(entry && JSON.parse(String(entry.payload)).text.includes(handoffFixture.summary));
   await f.runtime.processOnce();
   assert.equal(discord.sends.length, 1);
   assert.match(discord.sends[0].content, /提交评估结论/);
@@ -2792,19 +2747,16 @@ test("parked approvals retain leases without taking slots and re-acquire before 
   assert.equal(f.messages[0].message.type, "approval-decision");
 });
 
-test("the current bound Bucket refreshes the latest Active Ledger within the same UTC hour", async (context) => {
+test("phase callbacks commit the Active Ledger and continuous ledger before a runtime tick", async (context) => {
   const f = fixture(context);
   const { id, token } = await f.launch();
-  const [before] = select(f, "SELECT hour, conversation_id, ledger_version FROM hourly_buckets");
   const post = await http(context, f);
   const current = f.store.transaction(id)!;
   assert.equal((await post("phase", id, token, { requestId: "local-update", phase: "实施", summary: "New summary", status: "running", version: current.version })).status, 200);
-  assert.equal(select(f, "SELECT ledger_version FROM hourly_buckets")[0].ledger_version, before.ledger_version);
-  await f.runtime.processOnce();
-  const [after] = select(f, "SELECT hour, conversation_id, ledger_version FROM hourly_buckets");
-  assert.equal(after.conversation_id, before.conversation_id);
-  assert.equal(after.ledger_version, f.store.ledger().version);
-  assert.equal(f.ledgerSnapshots.get(String(after.hour))?.entries[0].summary, "New summary");
+  assert.equal(f.store.ledger().entries[0].summary, "New summary");
+  const [entry] = select(f, "SELECT payload FROM bucket_entry_outbox WHERE json_extract(payload, '$.category') = 'phase' AND ready = 1");
+  assert.match(JSON.parse(String(entry.payload)).text, /New summary/);
+  assert.deepEqual(select(f, "SELECT hour FROM hourly_buckets"), []);
 });
 
 test("hc finished exits use the same persistent backoff and circuit breaker across restarts", async (context) => {
@@ -4339,7 +4291,8 @@ test("cleanup timeouts and exceptions back off without delaying transaction tick
   f.advance(3_600_000);
   f.bus.store.route(f.intent(issue, "cleanup-hour-three"));
   await f.runtime.processOnce();
-  assert.equal(f.opened.length, 3, "runtime processing continued with cleanup pending");
+  assert.equal(select(f, "SELECT * FROM bucket_entry_outbox WHERE json_extract(payload, '$.category') = 'route' AND ready = 1").length, 2,
+    "runtime processing continued with cleanup pending");
   assert.equal(attempts, 1);
   firstAttempt.resolve({ status: "unavailable" });
   await eventually(() => cleanupQueue(f)[0]?.attempts === 1, "unavailable cleanup was rescheduled");

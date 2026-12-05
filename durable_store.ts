@@ -1,7 +1,7 @@
 import type { HumanNotice, PresentationSlot } from "./durable_notice.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { utcHour, type BucketCategory, type BucketEntryDraft, type BucketReceipt } from "./bucket_entries.ts";
+import { rebuildBucketLedgerIndex, type BucketCategory } from "./bucket_entries.ts";
 import { issueFingerprint, stableKey, type DispatchEnvelope, type ObjectRef, type ObjectState } from "./event_router.ts";
 import type { EventStore, ReviewReceipt, ReviewRef, RouteIntent, Target } from "./event_store.ts";
 import { truncateHandoffText, type Handoff } from "./durable_handoff.ts";
@@ -352,45 +352,14 @@ export class DurableStore {
 
   ledger() { return DurableStore.readLedger(this.events.db); }
 
-  private bucketEntry(key: string, category: BucketCategory, transactionId: string | null, text: string,
+  private bucketEntry(key: string, category: BucketCategory, transactionId: string, text: string,
     eventTime = new Date(this.now()).toISOString()) {
-    this.events.queueBucketEntry({ key, category, transactionId, text, eventTime });
+    const row = this.get("SELECT repository, object_kind, object_number FROM transactions WHERE transactionId = ?", transactionId)!;
+    this.events.queueBucketEntry({ key, category, transactionId, text, eventTime,
+      repository: row.repository as string, objectKind: row.object_kind as string, objectNumber: row.object_number as number });
   }
 
-  pendingBucketEntries(): BucketEntryDraft[] {
-    return this.events.db.prepare("SELECT key, payload FROM bucket_entry_outbox WHERE ready = 1 ORDER BY rowid LIMIT 32").all()
-      .map(({ key, payload }) => ({ ...decode<Omit<BucketEntryDraft, "key">>(payload), key: key as string }));
-  }
-
-  finishBucketEntries(entries: BucketEntryDraft[], receipts: BucketReceipt[]) {
-    if (entries.length !== receipts.length) throw new Error("bucket_receipt_count_mismatch");
-    this.events.atomic(() => {
-      for (const { hour, conversation, ledgerVersion, writtenAt } of receipts) {
-        const bucket = this.get("SELECT conversation_id, ledger_version FROM hourly_buckets WHERE hour = ?", hour);
-        if (!bucket) this.run("INSERT INTO hourly_buckets VALUES (?, ?, ?, ?)", hour, conversation, ledgerVersion, writtenAt);
-        else if (bucket.conversation_id !== null && bucket.conversation_id !== conversation) throw new Error("bucket_conversation_mismatch");
-        else if (bucket.conversation_id === null || Number(bucket.ledger_version) < ledgerVersion) this.bindBucket(hour, conversation, ledgerVersion);
-      }
-      for (const { key } of entries) this.run("DELETE FROM bucket_entry_outbox WHERE key = ? AND ready = 1", key);
-    });
-  }
-
-  touchBucket() {
-    const hour = utcHour(this.now());
-    this.run("INSERT INTO hourly_buckets VALUES (?, NULL, 0, ?) ON CONFLICT(hour) DO NOTHING", hour, this.now());
-    return hour;
-  }
-
-  bucketsToRefresh(): string[] {
-    return this.events.db.prepare(`SELECT hour FROM hourly_buckets WHERE hour = ? AND
-      conversation_id IS NOT NULL AND ledger_version < (SELECT version FROM ledger_revision)`).all(utcHour(this.now()))
-      .map(({ hour }) => hour as string);
-  }
-
-  bindBucket(hour: string, conversation: number, ledgerVersion: number) {
-    this.run(`UPDATE hourly_buckets SET conversation_id = ?, ledger_version = max(ledger_version, ?)
-      WHERE hour = ? AND (conversation_id IS NULL OR conversation_id = ?)`, conversation, ledgerVersion, hour, conversation);
-  }
+  rebuildLedgerIndex() { rebuildBucketLedgerIndex(this.events.db); }
 
   phase(tx: Transaction, phase: string, status: Status, summary: string, checkpoint: string | null, reason: string | null,
     handoff: Handoff | null = null) {
@@ -921,7 +890,7 @@ export class DurableStore {
       const changed = this.run(`UPDATE transaction_effects SET receipt = ?, transactionId = coalesce(transactionId, ?),
         message_summary = CASE WHEN ? THEN ? ELSE message_summary END WHERE key = ? AND receipt IS NULL`,
       receipt, transactionId, Number(summary !== undefined), summary ?? null, key);
-      if (changed) this.events.completeBucketEntry(`discord:${key}`);
+      if (changed) this.events.completeBucketEntry(`discord:${key}`, channel_id);
     });
   }
 

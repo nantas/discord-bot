@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { SQLOutputValue } from "node:sqlite";
 import { approvalViewIdSql, eventTimelineSources, eventTimelineTime, missingContextTime, missingTimelineTime } from "../durable_store.ts";
 import { stableKey } from "../event_router.ts";
-import { bucketEntryKind } from "../bucket_entries.ts";
+import { bucketEntryKind, ledgerField, ledgerHour, ledgerTime, redactBucketText } from "../bucket_entries.ts";
 import { redact } from "./redact.ts";
 
 type Row = Record<string, SQLOutputValue>;
@@ -18,8 +18,8 @@ type RowSource = {
 };
 export const inboxFilters = ["all", "subscribed", "unsubscribed", "delivered", "attention"] as const;
 export const transactionFilters = ["all", "active", "running", "queued", "waiting", "completed"] as const;
-export const timelineTypes = ["inbox", "delivery", "transaction", "message", "bucket"] as const;
-export const rawKinds = ["inbox", "delivery", "route", "transaction", "effect", "bucket-doc", "bucket-entry", "worker-entry", "callback"] as const;
+export const timelineTypes = ["inbox", "delivery", "transaction", "message", "bucket", "ledger"] as const;
+export const rawKinds = ["inbox", "delivery", "route", "transaction", "effect", "bucket-doc", "bucket-entry", "worker-entry", "callback", "ledger-entry"] as const;
 type InboxFilter = typeof inboxFilters[number];
 type TransactionFilter = typeof transactionFilters[number];
 type TimelineType = typeof timelineTypes[number];
@@ -81,7 +81,7 @@ export function validBucketHour(hour: string) {
 function validRawId(kind: RawKind, value: string, fromRef: boolean) {
   if (kind === "worker-entry") return fromRef;
   if (kind === "inbox" || kind === "callback") return numberKey(value) !== undefined;
-  if (kind === "bucket-entry") return fromRef && numberKey(value) !== undefined;
+  if (kind === "bucket-entry" || kind === "ledger-entry") return fromRef && numberKey(value) !== undefined;
   if (kind === "bucket-doc") {
     if (value.startsWith("hour-")) return validBucketHour(value.slice(5));
     if (value.startsWith("doc-")) return fromRef && numberKey(value.slice(4)) !== undefined;
@@ -573,6 +573,58 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     return { events: String(eventVersion), pi: `${piVersion}:${commitSeq}`, transcripts, bucket: currentHour() };
   }
 
+  function hourlyRows(db: DatabaseSync, limit: number, hour?: string, before?: string) {
+    const comparison = hour ? "= ?" : before ? "< ?" : "IS NOT NULL";
+    const selection = hour ?? before;
+    const params = () => selection ? [selection] : [];
+    const legacy = hasTable(db, "hourly_buckets");
+    const ledger = hasTable(db, "bucket_entry_outbox");
+    const hourKey = ledgerHour("payload");
+    const queries = [];
+    const bindings: (string | number)[] = [];
+    if (legacy) {
+      queries.push(`SELECT hour FROM hourly_buckets WHERE hour ${comparison}`);
+      bindings.push(...params());
+    }
+    if (ledger) {
+      queries.push(`SELECT ${hourKey} AS hour FROM bucket_entry_outbox WHERE ready = 1 AND ${hourKey} ${comparison}
+        GROUP BY ${hourKey}`);
+      bindings.push(...params());
+    }
+    if (!queries.length) return [];
+    const rows = db.prepare(`SELECT hour FROM (${queries.join(" UNION ")}) ORDER BY hour DESC LIMIT ?`).all(...bindings, limit);
+    const oldRow = legacy && db.prepare(`SELECT ${bucketColumns} FROM hourly_buckets WHERE hour = ?`);
+    const ledgerCount = ledger && db.prepare(`SELECT count(*) AS count, min(${ledgerTime("payload")}) AS createdAt
+      FROM bucket_entry_outbox WHERE ready = 1 AND ${hourKey} = ?`);
+    return rows.map(({ hour }) => {
+      const aggregate = ledgerCount ? ledgerCount.get(hour) : undefined;
+      const old = oldRow ? oldRow.get(hour) : undefined;
+      return { ...{ hour, conversationId: null, ledgerVersion: null, createdAt: aggregate?.createdAt ?? null }, ...old,
+        ledgerEntryCount: aggregate?.count ?? 0 };
+    });
+  }
+
+  function ledgerSource(db: DatabaseSync) {
+    const entry = (field: Parameters<typeof ledgerField>[1]) => ledgerField("s.payload", field);
+    const tx = hasTable(db, "transactions");
+    const attr = (field: string) => {
+      const column = telemetry(db, "bucket_entry_outbox", field, "s");
+      return tx ? `coalesce(${column}, t.${field})` : column;
+    };
+    return { source: `bucket_entry_outbox s ${tx ? `LEFT JOIN transactions t ON t.transactionId = ${entry("transactionId")}` : ""}`,
+      fields: `s.rowid AS id, 'recorded' AS status, ${entry("category")} AS title,
+        ${boundedText(entry("text"), 16 * 1024)} AS summary, ${attr("repository")} AS repository,
+        json_object('kind', ${attr("object_kind")}, 'number', ${attr("object_number")}) AS objectRef,
+        ${telemetry(db, "bucket_entry_outbox", "channel_id", "s")} AS channelId,
+        ${entry("transactionId")} AS transactionId, ${entry("truncated")} AS truncated,
+        ${entry("originalBytes")} AS originalBytes, ${ledgerHour("s.payload")} AS bucketHour` };
+  }
+
+  function ledgerText(value: unknown) {
+    const secrets = redactionSecrets?.() ?? (viewerSecret ? [viewerSecret] : []);
+    return typeof value === "string" ? redactBucketText(value, secrets) : null;
+  }
+
   function snapshot(): Record<string, unknown> {
     const db = eventDb();
     const hour = currentHour();
@@ -582,8 +634,8 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     if (!db) return cleanFields(empty);
     return readTransaction(db, () => {
       const durable = hasTable(db, "transactions");
-      const buckets = durable ? db.prepare(`SELECT ${bucketColumns} FROM hourly_buckets ORDER BY hour DESC LIMIT 100`).all() : [];
-      const bucket = durable ? db.prepare(`SELECT ${bucketColumns} FROM hourly_buckets WHERE hour = ?`).get(hour) ?? null : null;
+      const buckets = hourlyRows(db, 100);
+      const bucket = hourlyRows(db, 1, hour)[0] ?? null;
       const ledger = durable ? { version: db.prepare("SELECT version FROM ledger_revision").get()?.version ?? 0,
         entries: db.prepare(`SELECT l.transactionId, l.phase, l.status, l.waiting_reason, l.summary,
           ${boundedText("l.session_binding")} AS session_binding, l.version, l.updated_at,
@@ -775,12 +827,18 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
       const current = currentHour();
       read("bucket", 6, "bucket-doc", "hourly_buckets", "s.created_at", `s.hour AS id, 'recorded' AS status,
         'Hourly bucket' AS title, NULL AS summary, NULL AS repository, NULL AS objectRef, NULL AS transactionId, s.hour AS bucketHour`);
+      if (types.includes("ledger") && hasTable(db, "bucket_entry_outbox")) {
+        const { source, fields } = ledgerSource(db);
+        const stamp = ledgerTime("s.payload");
+        read("ledger", 7, "ledger-entry", "bucket_entry_outbox", stamp, fields, `s.ready = 1 AND ${stamp} IS NOT NULL`, source, true);
+      }
       rows.sort((a, b) => b.stamp - a.stamp || b.rank - a.rank || b.pageKey - a.pageKey);
       return pageResult(rows, limit, ({ stamp, pageKey, rank, rawKind, ...row }) => {
         const id = String(row.id);
         const status = row.category === "bucket" ? row.bucketHour === current ? "active" : "historical" : row.status;
         const title = humanText(row.title) ?? (row.category === "inbox" ? "Webhook event" : row.category);
-        const fields = unpack({ ...row, id: `${row.category}:${rank}:${pageKey}`, title, status, summary: humanText(row.summary) }, "objectRef");
+        const summary = row.category === "ledger" ? humanText(ledgerText(row.summary)) : humanText(row.summary);
+        const fields = unpack({ ...row, id: `${row.category}:${rank}:${pageKey}`, title, status, summary }, "objectRef");
         const { kind, number } = object(fields.objectRef);
         return { ...cleanFields(fields), githubUrl: githubUrl(row.repository, kind, number),
           timestamp: stamp === missingTimelineTime ? null : isoTime(stamp),
@@ -814,9 +872,8 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
 
   function buckets({ cursor, limit }: Page) {
     const db = eventDb();
-    if (!db || !hasTable(db, "hourly_buckets")) return { items: [], nextCursor: null, hasMore: false };
-    const rows = db.prepare(`SELECT ${bucketColumns} FROM hourly_buckets ${cursor ? "WHERE hour < ?" : ""} ORDER BY hour DESC LIMIT ?`)
-      .all(...(cursor ? [isoTime(cursor[0]).replace(".000Z", "Z")] : []), limit + 1);
+    if (!db) return { items: [], nextCursor: null, hasMore: false };
+    const rows = readTransaction(db, () => hourlyRows(db, limit + 1, undefined, cursor && isoTime(cursor[0]).replace(".000Z", "Z")));
     const storage = piDb();
     const current = currentHour();
     const readPage = () => pageResult(rows, limit, (row) => {
@@ -842,8 +899,8 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
 
   function bucketOverview(hour: string) {
     const db = eventDb();
-    if (!db || !hasTable(db, "hourly_buckets")) return;
-    const row = db.prepare(`SELECT ${bucketColumns} FROM hourly_buckets WHERE hour = ?`).get(hour);
+    if (!db) return;
+    const row = readTransaction(db, () => hourlyRows(db, 1, hour)[0]);
     if (!row) return;
     const storage = piDb();
     const contextStats = { entryCount: 0, documentCount: 0, documentRevisionCount: 0, persistedTransactionCount: 0 };
@@ -907,14 +964,38 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     });
   }
 
+  function hourlyLedger(hour: string, { cursor, limit }: Page) {
+    const db = eventDb();
+    if (!db) return;
+    return readTransaction(db, () => {
+      const bucket = hourlyRows(db, 1, hour)[0];
+      if (!bucket) return;
+      if (!bucket.ledgerEntryCount) return { items: [], nextCursor: null, hasMore: false };
+      const { source, fields } = ledgerSource(db);
+      const stamp = ledgerTime("s.payload");
+      const start = Date.parse(hour);
+      const params = [start, start + 3_600_000, ...(cursor ?? []), limit + 1];
+      const rows = db.prepare(`SELECT ${fields}, ${stamp} AS stamp FROM ${source}
+        WHERE s.ready = 1 AND ${stamp} >= ? AND ${stamp} < ? ${cursor ? `AND (${stamp}, s.rowid) < (?, ?)` : ""}
+        ORDER BY stamp DESC, s.rowid DESC LIMIT ?`).all(...params);
+      return pageResult(rows, limit, ({ stamp, id, bucketHour: _currentHour, ...row }) => {
+        const fields = unpack({ ...row, summary: ledgerText(row.summary) }, "objectRef");
+        const { kind, number } = object(fields.objectRef);
+        return { ...cleanFields(fields), category: "ledger", timestamp: isoTime(Number(stamp)),
+          githubUrl: githubUrl(row.repository, kind, number),
+          transactionRef: typeof row.transactionId === "string" ? navigationRef("transactions", row.transactionId) : null,
+          rawUrl: rawLink("ledger-entry", Number(id)) };
+      }, ({ stamp, id }) => [Number(stamp), Number(id)]);
+    });
+  }
+
   function bucketTranscript(hour: string, page: Page) {
     const db = eventDb();
-    const bucket = db && hasTable(db, "hourly_buckets") ? db.prepare(`SELECT hour, conversation_id AS conversationId,
-      ledger_version AS ledgerVersion, created_at AS createdAt FROM hourly_buckets WHERE hour = ?`).get(hour) : undefined;
+    const bucket = db && readTransaction(db, () => hourlyRows(db, 1, hour)[0]);
     if (!bucket) return;
     const storage = piDb();
     const viewBucket = withRef(bucket, "buckets", hour);
-    if (!storage || !hasTable(storage, "conversations")) return { bucket: viewBucket, conversation: null, items: [], nextCursor: null, hasMore: false };
+    if (bucket.ledgerVersion === null || !storage || !hasTable(storage, "conversations")) return { bucket: viewBucket, conversation: null, items: [], nextCursor: null, hasMore: false };
     return readTransaction(storage, () => {
       const conversation = storage.prepare(`SELECT ${boundedText("record", maxDetailRecordBytes)} AS record FROM conversations WHERE id = ?`).get(bucket.conversationId);
       const scope = bucketScope(storage);
@@ -1115,7 +1196,8 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     const storage = piDb();
     if (key.startsWith("hour-")) {
       const hour = key.slice(5);
-      const bucket = boundedRecord(eventDb(), "hourly_buckets", "hour = ?", hour, []);
+      const db = eventDb();
+      const bucket = db && hourlyRows(db, 1, hour)[0];
       if (!bucket) return;
       const document = findLedger(storage, hour);
       return document ? rawBucketDocument(`doc-${document.id}`) : bucket;
@@ -1160,6 +1242,11 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
         case "effect": return boundedRecord(events, "transaction_effects", "key = ?", id, ["receipt"]);
         case "callback": return boundedRecord(events, "callback_receipts", "rowid = ?", Number(id), ["receipt"]);
         case "bucket-entry": return boundedRecord(storage, "entries", "id = ?", Number(id), ["record"]);
+        case "ledger-entry": {
+          const row = boundedRecord(events, "bucket_entry_outbox", "rowid = ? AND ready = 1", Number(id), ["payload"]);
+          const payload = object(row?.payload);
+          return row && (typeof payload.text === "string" ? { ...row, payload: { ...payload, text: ledgerText(payload.text) } } : row);
+        }
         case "bucket-doc": return rawBucketDocument(id);
         case "worker-entry": return rawWorkerEntry(id);
       }
@@ -1178,7 +1265,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     try { events?.close(); } finally { pi?.close(); }
   }
 
-  return { revisions, snapshot, timeline, inbox, transactions, buckets, bucketOverview, bucketTranscript,
+  return { revisions, snapshot, timeline, inbox, transactions, buckets, bucketOverview, hourlyLedger, bucketTranscript,
     transactionOverview, transactionContext, transactionTranscript, raw, resolveRef, close };
 }
 

@@ -151,6 +151,10 @@ async function main() {
     eventBus = openNativeEventBus(config, state, {
       readObject,
       bucketSecrets: controlPlaneSecrets,
+      ledgerChannel: (repository) => {
+        const workflow = config.workflows.get(repository);
+        return workflow && config.instance.discord.channelIds[workflow.discordChannel];
+      },
       onObjectEvent: (...args) => durable!.queueGitHubEvent(...args),
       dispatch: (...args) => durable!.dispatch(...args),
       sendDelivery: (...args) => durable!.deliver(...args),
@@ -170,9 +174,7 @@ async function main() {
       readPublishedReview: createPublishedReviewReader(githubFetcher, githubFetcher.isReviewAuthor),
       reconcileReviewPublication: createReviewPublicationReconciler(githubFetcher, githubFetcher.isReviewAuthor),
       presentation: createDurablePresentation(store, config, discordPresentationPort(discord), controlPlaneSecrets),
-      runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000),
-      openBucket: (hour, ledger) => projectAgent.openBucket(hour, ledger, controlPlaneSecrets, store.now),
-      appendBucketEntries: (entries, ledger, now) => projectAgent.appendBucketEntries(entries, ledger, now, controlPlaneSecrets) });
+      runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000) });
     callbacks = await openDurableCallbacks(runtime, { ...config.global.callbackListener,
       operatorSecret: resolveOperatorCredential && (() => {
         const secret = resolveOperatorCredential();

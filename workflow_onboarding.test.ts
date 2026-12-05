@@ -202,7 +202,7 @@ function controlPlane(context: TestContext, f: ReturnType<typeof fixture>) {
   runtime = new DurableRuntime({ bus, store, config: f.config, readObject, readLifecycle: async () => true,
     readRelated: async () => assert.fail("unexpected related PR lookup"), readReview: async () => assert.fail("unexpected review lookup"),
     readPublishedReview: async () => assert.fail("unexpected published review lookup"),
-    reconcileReviewPublication: async () => assert.fail("unexpected review reconciliation"), presentation, openBucket: async () => 1,
+    reconcileReviewPublication: async () => assert.fail("unexpected review reconciliation"), presentation,
     runner: {
       start: async () => assert.fail("unexpected runner launch"), send: async () => assert.fail("unexpected runner message"),
       inspect: async () => assert.fail("unexpected runner inspection"), sessionExists: async () => assert.fail("unexpected session lookup"),

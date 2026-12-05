@@ -1,12 +1,10 @@
 import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
-import { AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, defineEntry, Harness, LiveDoc, type ConversationId, type SubmissionDraft, type SubmissionId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
+import { AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, Harness, LiveDoc, type ConversationId, type SubmissionDraft, type SubmissionId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Models } from "@earendil-works/pi-ai/models";
 import { readFileSync } from "node:fs";
 import type { Handoff } from "./durable_handoff.ts";
 import type { BotModelRefs } from "./bot_models.ts";
-import { bucketEntryKind, redactBucketText, sanitizeBucketEntry, utcHour, type BucketEntry, type BucketEntryDraft,
-  type BucketReceipt, type BucketSecrets } from "./bucket_entries.ts";
 import { githubAskTools, type GitHubAskScope } from "./github_ask_tools.ts";
 import { cancelGitHubBody, fetchGitHubResponse, githubHeaders, githubText, readGitHubJson, type GitHubRestOptions } from "./github_rest.ts";
 import { projectInstructions, type ProjectPrompts, type ProjectPurpose } from "./project_prompts.ts";
@@ -353,54 +351,6 @@ const SessionConversation = defineDocFamily<{ id: ConversationId | null }, null>
   checkpointWhen: () => true,
 });
 
-type BucketSnapshot = { version: number; entries: import("./durable_store.ts").LedgerEntry[] };
-const BucketLedger = defineDocFamily<BucketSnapshot, null>({
-  kind: "discord.bucket-ledger",
-  version: 1,
-  scope: "session",
-  family: true,
-  initial: () => ({ version: -1, entries: [] }),
-  checkpointWhen: () => true,
-});
-
-const ControlPlaneEntry = defineEntry<BucketEntry>(bucketEntryKind);
-const BucketEntryReceipt = defineDocFamily<{ saved: BucketReceipt | null }, null>({
-  kind: "discord.bucket-entry-receipt",
-  version: 1,
-  scope: "session",
-  family: true,
-  initial: () => ({ saved: null }),
-  checkpointWhen: () => true,
-});
-
-function redactSessionBinding(binding: string, secrets: ReturnType<BucketSecrets>) {
-  try {
-    return JSON.stringify(JSON.parse(binding, (_key, value: unknown) =>
-      typeof value === "string" ? redactBucketText(value, secrets) : value));
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return redactBucketText(binding, secrets);
-  }
-}
-
-async function ensureBucket(tx: Tx, hour: string, ledger: BucketSnapshot, secrets: ReturnType<BucketSecrets>) {
-  const key = `utc-hour:${hour}`;
-  const bucket = await tx.doc(SessionConversation, key, null);
-  const checkpoint = await tx.doc(BucketLedger, key, null);
-  if (checkpoint.version < ledger.version) {
-    checkpoint.version = ledger.version;
-    checkpoint.entries = ledger.entries.map((entry) => ({ ...entry,
-      phase: redactBucketText(entry.phase, secrets), summary: redactBucketText(entry.summary, secrets),
-      waiting_reason: entry.waiting_reason === null ? null : redactBucketText(entry.waiting_reason, secrets),
-      session_binding: redactSessionBinding(entry.session_binding, secrets),
-    }));
-  }
-  if (bucket.id) return bucket.id;
-  const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
-  bucket.id = id;
-  return id;
-}
-
 export async function openProjectAgent({ statePath, models, modelRefs, prompts, github }: AgentOptions) {
   const host = new AbortController();
   const scopes = new Map<ConversationId, GitHubAskScope>();
@@ -551,38 +501,7 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
     return conversation;
   }
 
-  function openBucket(hour: string, ledger: BucketSnapshot): Promise<number>;
-  function openBucket(hour: string, ledger: BucketSnapshot, bucketSecrets: BucketSecrets, now: () => number): Promise<number | undefined>;
-  function openBucket(hour: string, ledger: BucketSnapshot, bucketSecrets: BucketSecrets = () => [], now?: () => number): Promise<number | undefined> {
-    return root.commit<number | undefined>(async (tx) => {
-      if (now && utcHour(now()) !== hour) return;
-      return ensureBucket(tx, hour, ledger, bucketSecrets());
-    }, BACKGROUND_CONTEXT);
-  }
-
   return {
-    openBucket,
-    appendBucketEntries: (entries: readonly BucketEntryDraft[], ledger: BucketSnapshot, now: () => number,
-      bucketSecrets: BucketSecrets = () => []) => root.commit(async (tx) => {
-      // Session documents outside the hour and conversation scopes deduplicate even after rollover.
-      const pending = [];
-      for (const { key, ...entry } of entries) {
-        const receipt = await tx.doc(BucketEntryReceipt, `bucket-receipt:${key}`, null);
-        pending.push({ receipt, entry });
-      }
-      if (pending.some(({ receipt }) => !receipt.saved)) {
-        const writtenAt = now();
-        const hour = utcHour(writtenAt);
-        const secrets = bucketSecrets();
-        const conversation = await ensureBucket(tx, hour, ledger, secrets);
-        for (const { receipt, entry } of pending) {
-          if (receipt.saved) continue;
-          await tx.appendEntry(ControlPlaneEntry, conversation, { data: sanitizeBucketEntry(entry, secrets) });
-          receipt.saved = { hour, conversation, ledgerVersion: ledger.version, writtenAt };
-        }
-      }
-      return pending.map(({ receipt }) => ({ ...receipt.saved! }));
-    }, BACKGROUND_CONTEXT),
     presentHandoff: (key: string, redactedHandoff: Handoff, signal: AbortSignal) => {
       const requestId = `present:${key}`;
       return run({ requestId, sessionKey: requestId, input: redactedHandoff, purpose: "handoff",

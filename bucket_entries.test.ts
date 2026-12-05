@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText } from "@earendil-works/pi-ai/providers/faux";
-import { type BucketEntry } from "./bucket_entries.ts";
+import { type BucketEntry, type BucketAttribution } from "./bucket_entries.ts";
 import { createDurablePresentation, type DiscordPresentationPort } from "./durable_discord.ts";
 import { DurableRuntime } from "./durable_runtime.ts";
 import { DurableStore } from "./durable_store.ts";
@@ -14,6 +14,7 @@ import { EventBus } from "./event_bus.ts";
 import type { SequencedEvent } from "./event_relay.ts";
 import { GitHubObjectUnavailable } from "./event_github.ts";
 import { eventIdentity, freezeEnvelope, routeIssue, type IssueState, type ObjectRef, type Workflow } from "./event_router.ts";
+import { searchLedgerHistory } from "./ledger_search.ts";
 import { EventStore } from "./event_store.ts";
 import type { NativeConfig } from "./native_config.ts";
 import { openProjectAgent } from "./project_agent.ts";
@@ -86,7 +87,7 @@ async function fixture(t: TestContext, ask = false) {
       return issue;
     };
     bus = new EventBus(eventsPath, { consumerId: "fixture", pull: async (after) => deliveries.filter(({ sequence }) => sequence > after),
-      ack: async () => {} }, config.workflows, { readObject, bucketSecrets: knownSecrets,
+      ack: async () => {} }, config.workflows, { readObject, bucketSecrets: knownSecrets, ledgerChannel: () => "456",
       dispatch: (...args) => runtime.dispatch(...args) }, clock);
     const store = new DurableStore(bus.store, { now: clock });
     presentation = createDurablePresentation(store, config, port, knownSecrets);
@@ -95,9 +96,7 @@ async function fixture(t: TestContext, ask = false) {
       readPublishedReview: async () => false, reconcileReviewPublication: async () => "unknown",
       worktrees: { path: () => folder, ensure: async () => {} },
       runner: { inspect: async (tx) => tx.terminal ? "live" : "exited", sessionExists: async () => true,
-        find: async () => "absent", start: async () => ({ terminal: "bucket-worker" }), send: async () => {} },
-      openBucket: (hour, ledger) => agent.openBucket(hour, ledger, knownSecrets, clock),
-      appendBucketEntries: (entries, ledger, now) => agent.appendBucketEntries(entries, ledger, now, knownSecrets) });
+        find: async () => "absent", start: async () => ({ terminal: "bucket-worker" }), send: async () => {} } });
   }
   t.after(async () => { bus?.close(); await agent?.close(); rmSync(folder, { recursive: true, force: true }); });
   await reopen();
@@ -112,6 +111,10 @@ async function fixture(t: TestContext, ask = false) {
     return { pointer: input, event, decision, envelope, ref, state: issue, requestId: envelope?.requestId ?? deliveryId };
   }
   function entries() {
+    return bus.store.db.prepare("SELECT payload, repository, channel_id AS channelId, object_kind AS objectKind, object_number AS objectNumber FROM bucket_entry_outbox WHERE ready = 1 ORDER BY rowid").all()
+      .map(({ payload, ...attribution }) => ({ data: JSON.parse(payload as string) as BucketEntry, attribution: attribution as BucketAttribution }));
+  }
+  function piEntries() {
     using db = new DatabaseSync(statePath, { readOnly: true });
     return db.prepare("SELECT conversation_id AS conversation, record FROM entries ORDER BY id").all()
       .map(({ conversation, record }) => ({ conversation, ...JSON.parse(record as string) as { kind: string; data: BucketEntry } }));
@@ -122,78 +125,27 @@ async function fixture(t: TestContext, ask = false) {
   }
   return { get agent() { return agent; }, get store() { return runtime.store; }, get runtime() { return runtime; }, get bus() { return bus; },
     get presentation() { return presentation; }, get now() { return clock(); }, set now(value) { now = value; },
-    entries, bucketRows, reopen, pointer, intent, deliveries, sent, workflow, statePath,
+    entries, piEntries, bucketRows, reopen, pointer, intent, deliveries, sent, workflow, statePath, eventsPath,
     failSend: () => { sendFailure = true; }, markObjectGone: () => { objectUnavailable = true; } };
 }
 
-test("pre-entry SQLite upgrades keep existing control-plane rows and the outbox survives reopening", (t) => {
-  const folder = mkdtempSync(join(tmpdir(), "bucket-migration-"));
-  t.after(() => rmSync(folder, { recursive: true, force: true }));
-  const path = join(folder, "events.sqlite3");
-  const old = new EventStore(path, "old-consumer");
-  const durable = new DurableStore(old);
-  old.commitPage(0, [{ sequence: 1, ...ref, event: "issues", action: "opened", receivedAt: eventTime, deliveryId: "pre-upgrade" }]);
-  old.db.prepare(`INSERT INTO event_routes (routeKey, eventKey, requestId, payload, action, status)
-    VALUES ('old-route', 'old-event', 'old-request', '{}', 'SILENT', 'complete')`).run();
-  durable.touchBucket();
-  old.db.exec("DROP TABLE bucket_entry_outbox");
-  const rows = (events: EventStore) => [events.cursor(), ...["event_inbox", "event_routes", "hourly_buckets"].map((table) =>
-    events.db.prepare(`SELECT * FROM ${table}`).all())];
-  const snapshot = rows(old);
-  old.close();
-  for (let open = 0; open < 2; open++) {
-    const events = new EventStore(path, "old-consumer");
-    try {
-      const store = new DurableStore(events);
-      assert.deepEqual(rows(events), snapshot);
-      if (open === 0) events.queueBucketEntry({ key: "route:upgrade", category: "route", transactionId: null, eventTime, text: "SILENT" });
-      assert.equal(store.pendingBucketEntries()[0].text, "SILENT");
-      assert.equal(store.pendingBucketEntries().length, 1);
-    } finally { events.close(); }
-  }
-});
-
-test("Pi Ledger removes workspace credentials while preserving structured session bindings", async (t) => {
+test("a legacy unbound hour survives upgrade without new Pi conversation creation", async (t) => {
   const f = await fixture(t);
-  const tx = f.store.admit(f.intent("CONSULT"), `/fixture/${relayCredential}`);
-  f.store.phase(tx, "Review", "waiting-human", "Check the workspace", null, null);
-  await f.runtime.processOnce();
-  using db = new DatabaseSync(f.statePath, { readOnly: true });
-  const revisions = db.prepare(`SELECT rev.content FROM document_revisions rev JOIN documents doc ON doc.id = rev.document_id
-    WHERE doc.kind = ? ORDER BY rev.seq`).all(JSON.stringify("discord.bucket-ledger"));
-  assert.ok(revisions.length > 0);
-  const staged = f.store.ledger().entries[0];
-  assert.equal(JSON.parse(staged.session_binding).workspace, `/fixture/${relayCredential}`);
-  for (const { content } of revisions) {
-    const encoded = content as string;
-    assert.ok(!encoded.includes(relayCredential), "Pi ledger revision contains an unredacted workspace");
-    const wrapper = JSON.parse(encoded);
-    const ledger = typeof wrapper === "string" ? JSON.parse(wrapper) : wrapper;
-    assert.deepEqual(JSON.parse(ledger.entries[0].session_binding),
-      { ...JSON.parse(staged.session_binding), workspace: "/fixture/[REDACTED]" });
-  }
-});
-
-test("a legacy unbound pointer survives upgrade without opening an empty Pi conversation", async (t) => {
-  const f = await fixture(t);
-  assert.equal(f.store.touchBucket(), h1);
-  f.bus.store.db.exec("DROP TABLE bucket_entry_outbox");
+  f.bus.store.db.prepare("INSERT INTO hourly_buckets VALUES (?, NULL, 0, ?)").run(h1, f.now);
+  const original = f.bucketRows();
   await f.reopen();
   using db = new DatabaseSync(f.statePath, { readOnly: true });
-  const initial = db.prepare("SELECT count(*) AS n FROM conversations").get()?.n;
-  await f.runtime.processOnce();
-  assert.deepEqual(f.bucketRows(), [{ hour: h1, conversation: null, ledger_version: 0 }]);
-  assert.deepEqual(f.entries(), []);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM conversations").get()?.n, initial);
-
+  const count = () => db.prepare("SELECT count(*) AS n FROM conversations").get()?.n;
+  const baseline = count();
   f.deliveries.push({ sequence: 1, ...f.pointer("first-entry-after-upgrade") });
   await f.bus.pullOnce();
   await f.bus.processOnce();
   await f.runtime.processOnce();
-  const [entry] = f.entries();
   assert.equal(f.entries().length, 1);
-  assert.equal(entry.data.category, "route");
-  assert.deepEqual(f.bucketRows(), [{ hour: h1, conversation: entry.conversation, ledger_version: 0 }]);
+  assert.equal(f.entries()[0].data.category, "route");
+  assert.deepEqual(f.bucketRows(), original);
+  assert.deepEqual(f.piEntries(), []);
+  assert.equal(count(), baseline);
 });
 
 test("delayed GitHub 410 invalidation keeps its pointer timestamp across rollover", async (t) => {
@@ -209,12 +161,11 @@ test("delayed GitHub 410 invalidation keeps its pointer timestamp across rollove
   f.markObjectGone();
   await f.runtime.processOnce();
   assert.equal(f.store.approval(approval.approvalId)?.invalidated, "github_object_changed");
-  const [prior, active] = f.bucketRows();
-  assert.deepEqual([prior.hour, active.hour], [h1, h2]);
-  assert.deepEqual(f.entries().filter(({ conversation }) => conversation === prior.conversation), historical);
+  assert.deepEqual(f.bucketRows(), []);
+  assert.deepEqual(f.entries().slice(0, historical.length), historical);
   const invalidations = f.entries().filter(({ data }) => data.text === "审批失效 · github_object_changed");
-  assert.deepEqual(invalidations.map(({ conversation, data }) => [conversation, data.transactionId, Date.parse(data.eventTime)]),
-    [[active.conversation, tx.transactionId, Date.parse(receivedAt)]]);
+  assert.deepEqual(invalidations.map(({ data }) => [data.transactionId, Date.parse(data.eventTime)]),
+    [[tx.transactionId, Date.parse(receivedAt)]]);
 });
 
 test("all route actions write one summary per committed delivery", async (t) => {
@@ -261,9 +212,8 @@ test("real lifecycle commits write scoped entries and leave heartbeats and stand
     decision: { ...notify.decision, action: "SILENT" as const } };
   f.bus.store.route(silent);
   assert.equal(f.bus.store.db.prepare("SELECT action FROM event_routes WHERE requestId = ?").get(silent.requestId)?.action, "SILENT");
-  assert.ok(f.store.pendingBucketEntries().some(({ text }) => text.startsWith("SILENT")));
+  assert.ok(f.entries().some(({ data }) => data.text.startsWith("SILENT")));
   await f.runtime.processOnce();
-  assert.deepEqual(f.store.pendingBucketEntries(), []);
   const entries = f.entries();
   assert.ok(entries.some(({ data }) => data.text.startsWith("SILENT")), JSON.stringify(entries.map(({ data }) => data.text)));
   assert.deepEqual(entries.map(({ data }) => data.category), ["route", "dispatch", "dispatch", "phase", "phase", "approval", "discord",
@@ -273,7 +223,9 @@ test("real lifecycle commits write scoped entries and leave heartbeats and stand
   for (const text of ["请求审批", "审批决定 · discord · approve", "审批失效 · scope_changed", "重新核验恢复", "事务换代", "完成 · completed", "NOTIFY", "SILENT"]) {
     assert.ok(entries.some(({ data }) => data.text.includes(text)), text);
   }
-  assert.deepEqual(f.bucketRows().map(({ hour }) => hour), [h1]);
+  assert.deepEqual(f.bucketRows(), []);
+  for (const { attribution } of entries) assert.deepEqual(attribution,
+    { repository: ref.repository.fullName, objectKind: "issue", objectNumber: 11, channelId: "456" });
 
   f.now = Date.parse(h2);
   const complete = tx();
@@ -283,20 +235,20 @@ test("real lifecycle commits write scoped entries and leave heartbeats and stand
   assert.equal(await f.agent.ask({ mode: "general", sessionKey: "ask:synthetic", requestId: "ask-one", question: "Standalone question",
     replyHistory: [], signal: AbortSignal.timeout(5_000) }), "Standalone answer");
   await f.runtime.processOnce();
-  assert.deepEqual(f.bucketRows().map(({ hour }) => hour), [h1]);
-  assert.deepEqual(f.entries().filter(({ kind }) => kind === "discord.bucket-entry"), entries);
-  assert.ok(f.entries().length > entries.length, "standalone ask has its own real Pi entries");
+  assert.deepEqual(f.bucketRows(), []);
+  assert.deepEqual(f.entries(), entries);
+  assert.ok(f.piEntries().length > 0, "standalone ask has real Pi entries");
+  assert.ok(!f.piEntries().some(({ kind }) => kind === "discord.bucket-entry"));
 });
 
-test("pre-write redaction and UTF-8 byte limits hold in both SQLite stores", async (t) => {
+test("pre-write redaction and UTF-8 byte limits hold in the continuous ledger", async (t) => {
   const f = await fixture(t);
   const input = `${credential} ${splitCredential} ${normalizedRelay}\n${"字🙂".repeat(4_100)}`;
   const prefix = "Phase · completed\n";
   const clean = `${prefix}[REDACTED] [REDACTED] [REDACTED]\n${"字🙂".repeat(4_100)}`;
   const tx = f.store.admit(f.intent("CONSULT"), "/fixture");
   f.store.phase(tx, "Phase", "completed", input, null, null);
-  const saved = f.store.pendingBucketEntries().find(({ category }) => category === "phase")!;
-  const { key: _key, ...expected } = saved;
+  const saved = f.entries().find(({ data }) => data.category === "phase")!.data;
   assert.ok(saved.text.startsWith(`${prefix}[REDACTED] [REDACTED] [REDACTED]`));
   assert.equal(saved.truncated, true);
   assert.equal(saved.originalBytes, Buffer.byteLength(clean));
@@ -305,42 +257,34 @@ test("pre-write redaction and UTF-8 byte limits hold in both SQLite stores", asy
   assert.ok(clean.startsWith(saved.text));
   assert.equal(saved.text, saved.text.toWellFormed());
   await f.runtime.processOnce();
-  assert.deepEqual(f.entries().find(({ data }) => data.category === "phase")?.data, expected);
+  assert.deepEqual(f.entries().find(({ data }) => data.category === "phase")?.data, saved);
+  assert.deepEqual(f.piEntries(), []);
 });
 
-test("crash after Pi commit replays across UTC hours without duplicate entries or empty hours", async (t) => {
+test("duplicate relay delivery after restart keeps one indexed event at the original time", async (t) => {
   const f = await fixture(t);
   const pointer = f.pointer("duplicate-relay");
   f.deliveries.push({ sequence: 1, ...pointer });
   await f.bus.pullOnce();
   await f.bus.processOnce();
-  const queued = f.store.pendingBucketEntries();
-  assert.equal(queued.length, 1);
-  // Fail the events.sqlite3 transaction after Pi has durably appended, including on an immediate retry.
-  f.bus.store.db.exec(`CREATE TEMP TRIGGER crash_before_outbox_ack BEFORE DELETE ON bucket_entry_outbox
-    BEGIN SELECT RAISE(ABORT, 'simulated crash at the outbox acknowledgement'); END`);
-  const warn = t.mock.method(console, "warn", () => {});
-  await f.runtime.processOnce();
-  assert.deepEqual(warn.mock.calls.map(({ arguments: args }) => args), [["durable_bucket_flush_failed"], ["durable_bucket_flush_failed"]]);
-  assert.deepEqual(f.store.pendingBucketEntries(), queued);
-  assert.deepEqual(f.bucketRows(), []);
   const prior = f.entries();
   assert.equal(prior.length, 1);
   assert.equal(prior[0].data.eventTime, eventTime);
-
   f.now = Date.parse(h2);
   await f.reopen();
   f.deliveries.push({ sequence: 2, ...pointer });
   await f.bus.pullOnce();
   await f.bus.processOnce();
   await f.runtime.processOnce();
-  assert.deepEqual(f.store.pendingBucketEntries(), []);
   assert.deepEqual(f.entries(), prior);
-  assert.deepEqual(f.bucketRows().map(({ hour, conversation }) => ({ hour, conversation })), [{ hour: h1, conversation: prior[0].conversation }]);
+  assert.deepEqual(f.bucketRows(), []);
   assert.equal(f.bus.store.db.prepare("SELECT status FROM event_inbox WHERE sequence = 2").get()?.status, "duplicate");
+  const scope = { allowedRepos: [ref.repository.fullName], secrets: knownSecrets };
+  assert.equal(searchLedgerHistory(f.eventsPath, scope, { hour: h1, query: "SILENT" }).items.length, 1);
+  assert.equal(searchLedgerHistory(f.eventsPath, scope, { hour: h2, query: "SILENT" }).items.length, 0);
 });
 
-test("delayed phase, approval, and a reconciled Discord send append to the current UTC hour", async (t) => {
+test("delayed phase, approval, and a reconciled Discord send keep original event times and unacknowledged sends stay hidden", async (t) => {
   const f = await fixture(t);
   const route = f.intent("CONSULT");
   await f.runtime.dispatch(route, f.workflow);
@@ -359,7 +303,10 @@ test("delayed phase, approval, and a reconciled Discord send append to the curre
   const notify = f.intent("NOTIFY");
   f.failSend();
   await assert.rejects(f.presentation.notify(notify, f.workflow), /simulated lost send receipt/);
-  assert.equal(f.store.pendingBucketEntries().filter(({ category }) => category === "discord").length, 0);
+  assert.equal(f.entries().filter(({ data }) => data.category === "discord").length, 1);
+  assert.equal(f.bus.store.db.prepare("SELECT count(*) AS count FROM bucket_entry_outbox WHERE ready = 0").get()?.count, 1);
+  const scope = { allowedRepos: [ref.repository.fullName], secrets: knownSecrets };
+  assert.equal(searchLedgerHistory(f.eventsPath, scope, { category: "discord", query: "议题已创建" }).items.length, 0);
   const latePhaseTime = new Date(f.now).toISOString();
   f.now = Date.parse(h2);
   await f.reopen();
@@ -368,18 +315,17 @@ test("delayed phase, approval, and a reconciled Discord send append to the curre
   await f.runtime.processOnce();
   assert.deepEqual(f.bucketRows().slice(0, 1), priorRows);
   assert.deepEqual(f.entries().slice(0, priorEntries.length), priorEntries);
-  const current = f.bucketRows()[1];
-  assert.equal(current.hour, h2);
-  const written = f.entries().filter(({ conversation }) => conversation === current.conversation);
+  const written = f.entries().slice(priorEntries.length);
   assert.equal(written.filter(({ data }) => data.text.includes("Delayed phase") && data.eventTime === latePhaseTime && data.transactionId === id).length, 1);
   assert.equal(written.filter(({ data }) => data.text.startsWith("审批决定 · github") && data.eventTime === eventTime && data.transactionId === id).length, 1);
   assert.equal(written.filter(({ data }) => data.category === "discord" && data.text.includes("议题已创建") && data.eventTime === latePhaseTime).length, 1);
+  assert.equal(searchLedgerHistory(f.eventsPath, scope, { category: "discord", query: "议题已创建", hour: h1 }).items.length, 1);
   assert.equal(f.sent.size, 2, "the lost receipt was reconciled without sending a second notification");
   f.store.phase(tx(), "完成", "completed", "Done", null, null);
   await f.runtime.processOnce();
   f.now = Date.parse(h3);
   await f.runtime.processOnce();
-  assert.deepEqual(f.bucketRows().map(({ hour }) => hour), [h1, h2]);
+  assert.deepEqual(f.bucketRows(), []);
 });
 
 test("a live heartbeat across rollover renews the lease without opening a Bucket or staging an entry", async (t) => {
@@ -393,8 +339,7 @@ test("a live heartbeat across rollover renews the lease without opening a Bucket
   f.now = Date.parse(h2);
   const deadline = f.store.callback(tx, token, "heartbeat", "live-heartbeat", "heartbeat-payload", (current) => f.store.renew(current));
   assert.equal(deadline, f.now + 60_000);
-  assert.deepEqual(f.store.pendingBucketEntries(), []);
   await f.runtime.processOnce();
   assert.deepEqual(f.entries(), prior);
-  assert.deepEqual(f.bucketRows().map(({ hour }) => hour), [h1]);
+  assert.deepEqual(f.bucketRows(), []);
 });

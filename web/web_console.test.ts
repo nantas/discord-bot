@@ -11,7 +11,6 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { createContext, Script } from "node:vm";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels } from "@earendil-works/pi-ai/models";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { openDurableCallbacks } from "../durable_callbacks.ts";
 import type { DurableRuntime } from "../durable_runtime.ts";
@@ -19,8 +18,6 @@ import { DurableStore } from "../durable_store.ts";
 import { stableKey } from "../event_router.ts";
 import { EventStore, type RouteIntent } from "../event_store.ts";
 import { readNativeConfig, resolveOperatorSecret, resolveSecret } from "../native_config.ts";
-import { openProjectAgent } from "../project_agent.ts";
-import { loadProjectPrompts } from "../project_prompts.ts";
 import type { WebConsoleOptions } from "./server.ts";
 import { renderWebConsolePage } from "./ui.ts";
 
@@ -142,7 +139,10 @@ function storeFixture(t: TestContext, now = () => time) {
     writeFileSync(path, [header, ...items].map((item) => JSON.stringify(item) + "\n").join(""));
     return { path, directory, header };
   }
-  return { stateDir, events, store, admit, worker };
+  function legacyBucket(conversationId: number | null = null, version = 0) {
+    events.db.prepare("INSERT INTO hourly_buckets VALUES (?, ?, ?, ?)").run(hour, conversationId, version, now());
+  }
+  return { stateDir, events, store, admit, worker, legacyBucket };
 }
 
 test("console binds only to IPv4 loopback and enforces viewer HTTP boundaries", async (t) => {
@@ -385,7 +385,7 @@ test("snapshot and paginated views expose committed SQLite and worker records wi
     INSERT INTO entries VALUES (10, 6, NULL, 1, '{"text":"Nested task message"}'), (11, 4, NULL, 2, '{"text":"Unrelated conversation"}');
     INSERT INTO documents VALUES (20, '"test-document"', 0, '"test-key"', 'task', 5, 2, NULL, '{}');`);
   writer.prepare("INSERT INTO document_revisions VALUES (20, 2, 'base', 0, ?)").run(JSON.stringify({ toolResult: output }));
-  f.store.bindBucket(f.store.touchBucket(), 2, 4);
+  f.legacyBucket(2, 4);
   const web = await consoleFixture(t, f.stateDir);
   const headers = await web.signIn();
 
@@ -396,7 +396,7 @@ test("snapshot and paginated views expose committed SQLite and worker records wi
   assert.ok(snapshot.bucket);
   assert.match(snapshot.bucket.ref, /^~1\.[A-Za-z0-9_-]+$/);
   const { ref: bucketRef, ...bucketFields } = snapshot.bucket;
-  assert.deepEqual(bucketFields, { hour, conversationId: 2, ledgerVersion: 4, createdAt: time });
+  assert.deepEqual(bucketFields, { hour, conversationId: 2, ledgerVersion: 4, createdAt: time, ledgerEntryCount: 6 });
   assert.deepEqual(snapshot.buckets, [snapshot.bucket]);
   assert.equal(snapshot.ledger.version, 4);
   assert.deepEqual(snapshot.ledger.entries.map(({ transactionId, phase }) => ({ transactionId, phase })),
@@ -572,7 +572,7 @@ test("timeline and list pages clamp limits, keep tied timestamps stable, and rej
   f.store.phase(blocked, "Recovery", "waiting-human", "Needs help", null, "Runner unavailable");
   const done = f.admit("done").tx;
   f.store.phase(done, "Finish", "completed", "Concluded", null, null);
-  f.store.touchBucket();
+  f.legacyBucket();
   f.events.db.exec(`INSERT INTO hourly_buckets VALUES ('2026-01-01T02:00:00Z', NULL, 0, ${time - 3600_000})`);
   const pointer = JSON.stringify({ ...intent.pointer, receivedAt: new Date(time).toISOString() });
   f.events.db.prepare(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < 116)
@@ -595,13 +595,14 @@ test("timeline and list pages clamp limits, keep tied timestamps stable, and rej
     assert.equal(max.items.length, 100);
     assert.equal(max.hasMore, true);
     const last = await readJson<Page<Entry> & { hasMore: boolean }>(web, pagePath(path, max.nextCursor, 100), headers);
-    assert.equal(last.items.length, path === timelinePath ? 26 : 16);
+    assert.equal(last.items.length, path === timelinePath ? 35 : 16);
     assert.equal(last.nextCursor, null);
     assert.equal(last.hasMore, false);
   }
   const result = await collectPages<Entry>(web, timelinePath, headers, 9);
-  assert.equal(new Set(result.items.map(({ id }) => id)).size, 126);
-  assert.deepEqual(result.items.slice(0, 9).map(({ category }) => category),
+  assert.equal(new Set(result.items.map(({ id }) => id)).size, 135);
+  assert.deepEqual(result.items.slice(0, 9).map(({ category }) => category), Array(9).fill("ledger"));
+  assert.deepEqual(result.items.slice(9, 18).map(({ category }) => category),
     ["bucket", "message", "message", "transaction", "transaction", "transaction", "transaction", "transaction", "delivery"]);
   assert.ok(result.items.slice(0, -1).every(({ timestamp, title }) => timestamp === "2026-01-01T03:45:00.000Z" && !!title));
   assert.equal(result.items.at(-1)?.timestamp, "2026-01-01T02:45:00.000Z");
@@ -1126,12 +1127,23 @@ test("bucket overview counts persisted ledger entries, startup documents, and ow
   addEntry.run(10, 5, JSON.stringify({ model: [{ role: "assistant", timestamp: time, content: [{ type: "toolCall", name: "status" },
     { type: "text", text: `Bucket reply ${operator}` }] }], secret: "private-entry" }));
   addEntry.run(12, 6, JSON.stringify({ stdout: "界".repeat(100_000) }));
-  f.store.bindBucket(f.store.touchBucket(), 2, 2);
-  f.events.db.exec(`INSERT INTO hourly_buckets VALUES ('2026-01-01T02:00:00Z', NULL, 0, ${time - 3600_000})`);
+  f.legacyBucket(2, 2);
+  f.events.db.exec(`INSERT INTO hourly_buckets VALUES ('2026-01-01T02:00:00Z', NULL, 0, ${time - 3600_000});
+    CREATE TEMP TABLE old_outbox AS SELECT key, payload, ready FROM bucket_entry_outbox;
+    DROP TABLE bucket_entry_outbox;
+    DROP TABLE bucket_entry_fts;
+    CREATE TABLE bucket_entry_outbox (key TEXT PRIMARY KEY, payload TEXT NOT NULL, ready INTEGER NOT NULL) STRICT;
+    INSERT INTO bucket_entry_outbox SELECT * FROM old_outbox;
+    DROP TABLE old_outbox;`);
+  const migrated = new EventStore(join(f.stateDir, "events.sqlite3"), "test-console");
+  migrated.close();
   const web = await consoleFixture(t, f.stateDir);
   const headers = await web.signIn();
   type Bucket = { hour: string; isCurrent: boolean; lifecycleState: string; persistedTransactionCount: number; rawUrl: string; ref: string };
-  const list = await collectPages<Bucket>(web, "/v1/view/buckets", headers);
+  const list = await collectPages<Bucket & { ledgerEntryCount: number }>(web, "/v1/view/buckets", headers);
+  assert.deepEqual(list.items.map(({ ledgerEntryCount }) => ledgerEntryCount), [1, 0]);
+  const migratedLedger = await collectPages<{ repository: string; transactionId: string }>(web, `/v1/view/buckets/${hour}/ledger`, headers);
+  assert.deepEqual(migratedLedger.items.map(({ repository, transactionId }) => [repository, transactionId]), [["owner/project", "persisted"]]);
   assert.deepEqual(list.items.map(({ hour: key, isCurrent, lifecycleState, persistedTransactionCount }) =>
     [key, isCurrent, lifecycleState, persistedTransactionCount]), [[hour, true, "active", 1], ["2026-01-01T02:00:00Z", false, "historical", 0]]);
   const overviewPath = `/v1/view/buckets/${list.items[0].ref}/overview`;
@@ -1188,51 +1200,40 @@ test("bucket overview counts persisted ledger entries, startup documents, and ow
   assert.equal((await web.request("/v1/view/buckets/2026-02-28T02:00:00Z/overview", { headers })).status, 404);
 });
 
-test("bucket overview reads documents checkpointed by the real Pi Durable writer", async (t) => {
+test("continuous ledger drives timeline, UTC hours, redacted raw details and SSE without Pi storage", async (t) => {
   const f = storeFixture(t);
-  f.admit("durable-checkpoint");
-  const model = { provider: "faux", modelId: "unused" };
-  const agent = await openProjectAgent({ statePath: join(f.stateDir, "discord-ask.sqlite3"), models: createModels(),
-    modelRefs: { ask: model, announce: model, digest: model }, prompts: loadProjectPrompts() });
-  t.after(() => agent.close());
-  const ledger = f.store.ledger();
-  const id = await agent.openBucket(hour, ledger);
-  f.store.bindBucket(f.store.touchBucket(), id, ledger.version);
-  const web = await consoleFixture(t, f.stateDir);
+  const earlier = "2026-01-01T02:59:59.987Z";
+  f.events.queueBucketEntry({ key: "ledger:earlier", category: "route", transactionId: null, repository: "owner/project",
+    objectKind: "issue", objectNumber: 42, eventTime: earlier, text: "Late route" });
+  f.events.queueBucketEntry({ key: "ledger:current", category: "phase", transactionId: null, eventTime: hour, text: "Phase finished" });
+  const split = operator.slice(0, 1) + "\u200b`" + operator.slice(1);
+  f.events.queueBucketEntry({ key: "ledger:discord", category: "discord", transactionId: null, eventTime: hour,
+    repository: "owner/project", text: `<script>record</script> ${split}` }, false);
+  const web = await consoleFixture(t, f.stateDir, { pollIntervalMs: 20 });
   const headers = await web.signIn();
-  const overviewPath = `/v1/view/buckets/${hour}/overview`;
-  type BucketOverview = { persistedLedger: { version: number; entryCount: number };
-    startupDocuments: { kind: string; content: unknown }[]; contextStats: { entryCount: number; documentCount: number } };
-  const before = await readJson<BucketOverview>(web, overviewPath, headers);
-  const text = `<script>throw 1</script>
-${"🙂".repeat(4_100)}`;
-  f.events.queueBucketEntry({ key: "phase:fixture", category: "phase", transactionId: null, eventTime: hour, text });
-  const entries = f.store.pendingBucketEntries();
-  const receipts = await agent.appendBucketEntries(entries, ledger, () => Date.parse(hour));
-  f.store.finishBucketEntries(entries, receipts);
-  assert.ok(receipts.every(({ conversation }) => conversation === id));
-  const overview = await readJson<BucketOverview>(web, overviewPath, headers);
-  assert.equal(overview.persistedLedger.version, ledger.version);
-  assert.equal(overview.persistedLedger.entryCount, 1);
-  assert.deepEqual(overview.startupDocuments.find(({ kind }) => kind === "discord.session-conversation")?.content, { id });
-  assert.deepEqual(overview.startupDocuments.find(({ kind }) => kind === "discord.bucket-ledger")?.content,
-    { version: ledger.version, entries: ledger.entries.map((entry) => ({ ...entry })) });
-  assert.deepEqual(overview.startupDocuments, before.startupDocuments);
-  assert.equal(overview.contextStats.documentCount, before.contextStats.documentCount);
-  assert.equal(overview.contextStats.entryCount, 2);
-  const transcript = await readJson<Page<{ entryKind: string; kind: string; role: string; timestamp: string; preview: string;
-    rawUrl: string; truncated?: boolean; originalBytes?: number }>>(web, `/v1/view/buckets/${hour}/transcript`, headers);
-  const phase = transcript.items.find(({ role }) => role === "phase")!;
-  assert.ok(phase);
-  assert.deepEqual([phase.kind, phase.entryKind, phase.role, phase.timestamp, phase.truncated, phase.originalBytes],
-    ["entry", "discord.bucket-entry", "phase", hour, true, Buffer.byteLength(text)]);
-  assert.ok(phase.preview.startsWith("<script>throw 1</script>"));
-  assert.match(phase.rawUrl, /^\/v1\/view\/raw\/bucket-entry\//);
-  const raw = await readJson<{ record: { kind: string; data: { text: string; truncated: boolean } } }>(web, phase.rawUrl, headers);
-  assert.equal(raw.record.kind, "discord.bucket-entry");
-  assert.equal(raw.record.data.truncated, true);
-  assert.ok(text.startsWith(raw.record.data.text));
-  assert.ok(Buffer.byteLength(raw.record.data.text) <= 16 * 1024);
+  const initial = await readJson<Snapshot>(web, snapshotPath, headers);
+  const before = await collectPages<{ hour: string; conversationId: number | null; ledgerEntryCount: number }>(web, "/v1/view/buckets", headers);
+  assert.deepEqual(before.items.map(({ hour, conversationId, ledgerEntryCount }) => [hour, conversationId, ledgerEntryCount]),
+    [[hour, null, 1], ["2026-01-01T02:00:00Z", null, 1]]);
+  type Item = { title: string; summary: string; timestamp: string; channelId: string | null; rawUrl: string; githubUrl: string | null };
+  const url = "/v1/view/timeline?types=ledger";
+  assert.deepEqual((await collectPages<Item>(web, url, headers)).items.map(({ title }) => title), ["phase", "route"]);
+  const stream = await openEvents(t, web, headers, initial.streamCursor);
+  assert.equal(await stream.next(), "comment");
+  f.events.completeBucketEntry("ledger:discord", "12345");
+  assert.deepEqual(await stream.next(), { id: initial.streamCursor + 1, event: "changed", data: { sources: ["events"] } });
+  await stream.disconnect();
+  const timeline = (await collectPages<Item>(web, url, headers)).items;
+  assert.deepEqual(timeline.map(({ title, timestamp }) => [title, timestamp]), [["discord", new Date(hour).toISOString()],
+    ["phase", new Date(hour).toISOString()], ["route", earlier]]);
+  assert.equal(timeline[2].githubUrl, "https://github.com/owner/project/issues/42");
+  assert.equal(timeline[0].summary, "<script>record</script> [REDACTED]");
+  const ledger = await collectPages<Item>(web, `/v1/view/buckets/${hour}/ledger`, headers);
+  assert.deepEqual(ledger.items.map(({ rawUrl, channelId }) => [rawUrl, channelId]), [[timeline[0].rawUrl, "12345"], [timeline[1].rawUrl, null]]);
+  const raw = await readJson<{ payload: { text: string } }>(web, ledger.items[0].rawUrl, headers);
+  assert.equal(raw.payload.text, "<script>record</script> [REDACTED]");
+  assert.equal((await web.request(`/v1/view/buckets/${hour}/ledger`, { headers, method: "POST" })).status, 405);
+  assert.equal(f.events.db.prepare("SELECT count(*) AS count FROM hourly_buckets").get()?.count, 0);
 });
 
 test("short viewer secrets can overlap display IDs without breaking detail navigation", async (t) => {
@@ -1240,7 +1241,7 @@ test("short viewer secrets can overlap display IDs without breaking detail navig
   const secret = "2026";
   const id = `transaction-${secret}`;
   const { tx, intent } = f.admit(id);
-  f.store.touchBucket();
+  f.legacyBucket();
   f.events.db.prepare(`INSERT INTO event_inbox (position, deliveryId, repositoryId, objectKind, pointer, status, event)
     VALUES (1, ?, 1, 'issue', ?, 'processed', ?)`).run(intent.event.deliveryId, JSON.stringify(intent.pointer), JSON.stringify(intent.event));
   f.events.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering)
@@ -1335,7 +1336,7 @@ test("snapshot, details and SSE use cached redaction values without consulting l
   const unfiltered = `before${viewer}${operator}${lazySecret}${registered}after`;
   const { tx } = f.admit("active", unfiltered);
   f.worker(tx.transactionId, tx.piSession, { stdout: unfiltered });
-  f.store.touchBucket();
+  f.legacyBucket();
   const providers = [viewer, operator, lazySecret].map((secret) => t.mock.fn(() => secret));
   const web = await consoleFixture(t, f.stateDir, { viewerSecret: providers[0], operatorSecret: providers[1], redactionSecrets: [providers[2]] });
   assert.deepEqual(providers.map((provider) => provider.mock.callCount()), [0, 0, 0]);
@@ -1374,7 +1375,7 @@ test("SQLite detail pages budget UTF-8 payloads and advance past oversized recor
   for (let i = 1; i <= 3; i++) entry.run(i, i, normal);
   for (let i = 4; i <= 6; i++) entry.run(i, i, oversized);
   writer.prepare("INSERT INTO document_revisions VALUES (20, 8, 'base', 0, ?)").run(oversized);
-  f.store.bindBucket(f.store.touchBucket(), 2, 4);
+  f.legacyBucket(2, 4);
   const receipt = f.events.db.prepare("INSERT INTO callback_receipts VALUES (?, ?, 'fixture-digest', 'execution', ?, 1, ?, 0)");
   for (let i = 1; i <= 3; i++) receipt.run(tx.transactionId, `oversized-${i}`, tx.sessionId, oversized);
   f.events.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering, receipt, stale)
@@ -2082,7 +2083,7 @@ test("SSE stops replay immediately if the session expires between queued events"
 test("the authenticated UI uses matching nonces and renders external text without write controls", async (t) => {
   const f = storeFixture(t);
   f.admit("active", hostileText);
-  f.store.touchBucket();
+  f.legacyBucket();
   const web = await consoleFixture(t, f.stateDir);
   const headers = await web.signIn();
   const response = await web.request("/", { headers });

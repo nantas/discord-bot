@@ -192,21 +192,25 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
   }
 
   function beginPresentation(key: string, transactionId: string | null, kind: "discord-send" | "discord-edit",
-    target: string, content: string, summary: string | null) {
+    target: string, content: string, summary: string | null, object?: HumanNotice["object"]) {
     return store.events.atomic(() => {
       const first = store.beginEffect(key, transactionId, kind, target, summary);
       if (!key.startsWith("daily-anchor:")) {
         const effect = store.effect(key)!;
         // An existing staged entry keeps the original send text when the effect is recovered.
         const text = first || kind === "discord-edit" ? content : effect.message_summary ?? "Discord 通知";
+        const ref = transactionId ? store.transaction(transactionId)?.ref : undefined;
         store.events.queueBucketEntry({ key: `discord:${key}`, category: "discord", transactionId,
+          repository: ref?.repository.fullName ?? object?.repository, objectKind: ref?.object.kind ?? object?.kind,
+          objectNumber: ref?.object.number ?? object?.number,
           eventTime: new Date(effect.created_at).toISOString(), text: redactBucketText(text, knownSecrets()) }, false);
       }
       return first;
     });
   }
 
-  async function send(key: string, channel: string, message: MessageInput, transactionId: string | null, signal?: AbortSignal) {
+  async function send(key: string, channel: string, message: MessageInput, transactionId: string | null, signal?: AbortSignal,
+    object?: HumanNotice["object"]) {
     const saved = store.mapping(key);
     if (saved) return saved;
     let task = inFlight.get(key);
@@ -215,7 +219,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       const nonce = stableKey("discord-message", key).slice(0, 24);
       const marker = `m:${nonce.slice(0,12)}`;
       const summary = transactionId ? summarize(message.content) : null;
-      const first = beginPresentation(key, transactionId, "discord-send", channel, message.content, summary);
+      const first = beginPresentation(key, transactionId, "discord-send", channel, message.content, summary, object);
       const effect = store.effect(key)!;
       // The original intent fixes the destination even if the retry happens the next day.
       channel = effect.target;
@@ -330,10 +334,10 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       let messageId: string;
       if (editId) {
         messageId = editId;
-        beginPresentation(key, txId, "discord-edit", editId, content, summarize(content));
+        beginPresentation(key, txId, "discord-edit", editId, content, summarize(content), raw.object);
         await port.edit(target, editId, format === "legacy" ? { content, components: message.components } : message, signal);
       } else {
-        messageId = (await send(messageKey, target, message, txId, signal)).message_id;
+        messageId = (await send(messageKey, target, message, txId, signal, raw.object)).message_id;
       }
       if (escalate) {
         const old = JSON.parse(prior.last_notice_json) as HumanNotice;

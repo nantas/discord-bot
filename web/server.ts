@@ -358,11 +358,11 @@ export async function startWebConsole(options: WebConsoleOptions) {
         if (result?.invalid) return error(response, 400, "invalid_view_parameters");
         return result ? json(response, 200, result.data) : error(response, 404, "not_found");
       }
-      const view = /^\/v1\/view\/(buckets|transactions)\/([^/]+)\/(context|transcript|overview)$/.exec(path);
+      const view = /^\/v1\/view\/(buckets|transactions)\/([^/]+)\/(context|transcript|overview|ledger)$/.exec(path);
       if (view) {
         const [, family, rawId, kind] = view;
         const bucket = family === "buckets";
-        if (bucket && kind === "context") return error(response, 404, "not_found");
+        if (bucket && kind === "context" || !bucket && kind === "ledger") return error(response, 404, "not_found");
         const lookup = decodedId(rawId);
         const workerTranscript = !bucket && kind === "transcript";
         const allowed = kind === "overview" ? [] : workerTranscript ? [...pageKeys, "sessionId"] : pageKeys;
@@ -384,8 +384,10 @@ export async function startWebConsole(options: WebConsoleOptions) {
         }
         const scope = JSON.stringify([family, id, kind, sessionId]);
         const cursorSize = workerTranscript ? 4 : kind === "context" ? 3 : 2;
-        return sendPage(response, params, scope, cursorSize, (page) => bucket ? reader.bucketTranscript(id, page) :
-          kind === "context" ? reader.transactionContext(id, page) : reader.transactionTranscript(id, page, sessionId), kind === "context" ? 50 : 30);
+        return sendPage(response, params, scope, cursorSize, (page) => {
+          if (bucket) return kind === "ledger" ? reader.hourlyLedger(id, page) : reader.bucketTranscript(id, page);
+          return kind === "context" ? reader.transactionContext(id, page) : reader.transactionTranscript(id, page, sessionId);
+        }, kind === "context" ? 50 : kind === "ledger" ? 20 : 30);
       }
     }
     return error(response, 404, "not_found");

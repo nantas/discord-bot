@@ -2,7 +2,6 @@ import { notifySummary, type PresentationSlot } from "./durable_notice.ts";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import type { BucketEntryDraft, BucketReceipt } from "./bucket_entries.ts";
 import type { EventBus } from "./event_bus.ts";
 import { GitHubObjectUnavailable, type ReadApprovalLifecycle, type ReadApprovalReviews, type ReadGitHubReview, type ReadPublishedReview, type ReadRelatedPullRequest, type ReconcileReviewPublication } from "./event_github.ts";
 import { isStale, stableKey, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
@@ -37,9 +36,6 @@ export class DurableRuntime {
   private readonly readLifecycle: ReadApprovalLifecycle;
   private readonly readRelated: ReadRelatedPullRequest;
   private readonly presentation: DurablePresentation;
-  private readonly openBucket: (hour: string, ledger: ReturnType<DurableStore["ledger"]>) => Promise<number | undefined>;
-  private readonly appendBucketEntries?: (entries: readonly BucketEntryDraft[], ledger: ReturnType<DurableStore["ledger"]>,
-    now: () => number) => Promise<BucketReceipt[]>;
   private readonly callbackUrl: string;
   private tick?: Promise<void>;
   private cleanupTick?: Promise<void>;
@@ -50,12 +46,12 @@ export class DurableRuntime {
   private readonly sending = new Set<string>();
   private readonly stepping = new Set<string>();
 
-  constructor({ bus, config, runner, readObject, readReview, readApprovalReviews, readPublishedReview, reconcileReviewPublication, readLifecycle, readRelated, presentation, openBucket, appendBucketEntries, callbackUrl, store, owner, worktrees }: {
+  constructor({ bus, config, runner, readObject, readReview, readApprovalReviews, readPublishedReview, reconcileReviewPublication, readLifecycle, readRelated, presentation, callbackUrl, store, owner, worktrees }: {
     bus: EventBus; config: NativeConfig; runner: DurableRunner; readObject: ReadObject; readReview: ReadGitHubReview;
     readApprovalReviews?: ReadApprovalReviews;
     readLifecycle: ReadApprovalLifecycle; readRelated: ReadRelatedPullRequest; readPublishedReview: ReadPublishedReview;
     reconcileReviewPublication: ReconcileReviewPublication;
-    presentation: DurablePresentation; openBucket: DurableRuntime["openBucket"]; appendBucketEntries?: DurableRuntime["appendBucketEntries"];
+    presentation: DurablePresentation;
     callbackUrl?: string; store?: DurableStore; owner?: string; worktrees?: WorktreeProvider;
   }) {
     this.owner = owner ?? randomUUID();
@@ -71,8 +67,6 @@ export class DurableRuntime {
     this.readLifecycle = readLifecycle;
     this.readRelated = readRelated;
     this.presentation = presentation;
-    this.openBucket = openBucket;
-    this.appendBucketEntries = appendBucketEntries;
     this.callbackUrl = callbackUrl ?? `http://127.0.0.1:${config.global.callbackListener.port}`;
     this.store = store ?? new DurableStore(bus.store, { leaseMs: config.global.transaction.leaseSeconds * 1000,
       maxConcurrent: config.global.transaction.maxConcurrentTransactions });
@@ -240,28 +234,9 @@ export class DurableRuntime {
     }
   }
 
-  private async flushBucketEntries() {
-    if (!this.appendBucketEntries) return;
-    const entries = this.store.pendingBucketEntries();
-    if (!entries.length) return;
-    try {
-      const receipts = await this.appendBucketEntries(entries, this.store.ledger(), this.store.now);
-      this.store.finishBucketEntries(entries, receipts);
-    } catch {
-      console.warn("durable_bucket_flush_failed");
-    }
-  }
-
   private async process(signal?: AbortSignal) {
     if (signal?.aborted) return;
     for (const [key, time] of this.retryAfter) if (time <= this.store.now()) this.retryAfter.delete(key);
-    await this.flushBucketEntries();
-    for (const hour of this.store.bucketsToRefresh()) {
-      if (signal?.aborted) return;
-      const ledger = this.store.ledger();
-      const conversation = await this.openBucket(hour, ledger);
-      if (conversation !== undefined) this.store.bindBucket(hour, conversation, ledger.version);
-    }
     await this.reconcileNativeActions(signal);
     await this.reconcileOpenApprovals(signal);
     for (const approval of this.store.presentationApprovals()) {
@@ -303,7 +278,6 @@ export class DurableRuntime {
         await this.presentation.syncRetiredSlot(slot, signal).catch(() => {}); // Keep pending until Discord acknowledges the edit.
       }
     }
-    if (!signal?.aborted) await this.flushBucketEntries();
   }
 
   // Only the trusted native control process exposes this method to its local operator.
