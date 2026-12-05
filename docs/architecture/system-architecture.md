@@ -17,9 +17,9 @@ flowchart TD
 | 层 | 位置与职责 | 持久化边界 |
 | --- | --- | --- |
 | 事件接入 | 阿里云域名及 ECS 上的 `relay/`，验签、入队、供本地主动拉取并 ACK | 轻量事件指针及收据 |
-| 本机控制面 | Node 24 与 Pi Durable，接收全部事件，确定性订阅匹配、配置路由、审批与通用 `Handoff` 状态机、Durable Agent 人机呈现、定时推进、跟踪事务 | 本机控制 SQLite 与 Durable transcript，各自单一逻辑写入者 |
+| 本机控制面 | Node 24 与 Pi Durable，接收全部事件，确定性订阅匹配、配置路由、审批与通用 `Handoff` 状态机、确定性 `HumanNotice` 投影、定时推进、跟踪事务 | 本机控制 SQLite 与 Durable transcript，各自单一逻辑写入者 |
 | 工作仓执行 | 通过 `hc` 在 `$worktrunk-isolation` 创建的事务专用受信 Git worktree 以 Lead 身份调起全局宿主 Skill（如 `nantas-mode`），从受信 `repoRoot` 挂载工作仓领域包并沿专属剧本执行、审查与收尾 | 工作仓会话、worktree 和 GitHub 上的证据 |
-| 人机界面 | Discord 呈现（由 Durable Agent 组织通用 `Handoff` 表达，确定性代码守住鉴权与按钮绑定）、按钮/提及多选项及自由文本回应、GitHub 原生审批来源、本机 `web/` 展示过程 | 审批、交接与可观察状态由控制面持久化，界面可随时断开 |
+| 人机界面 | Discord Components V2 呈现（`HumanNotice` 确定性投影、持久槽位更新及按钮鉴权）、按钮/提及多选项及自由文本回应、GitHub 原生审批来源、本机 `web/` 展示过程 | 审批、交接与可观察状态由控制面持久化，界面可随时断开 |
 
 ## 目标目录与基线接口
 
@@ -28,7 +28,7 @@ flowchart TD
 | `relay/` | 目标新增目录。独立部署薄 HTTP 服务和队列，凭据及 SQLite 与 Mac 隔离。 |
 | `web/` | 目标新增目录。只读 UI、HTTP 读模型及 SSE 展示。 |
 | `discord_bot.ts`、`bot_settings.ts` | `discord_bot.ts` 为进程入口，无直接导出。沿用进程生命周期接入收件、定时器及控制面，按配置 Schema 演进 `readBotSettings`。 |
-| `project_agent.ts` | 沿用 `openProjectAgent` 的 Durable 初始化经验、`summaryRequestId` 的稳定请求身份与 `fetchProjectActivity` 的问答快照职责，增设控制面的 Bucket 会话入口与通用 `Handoff` 的 Discord 呈现入口（`presentHandoff`，超时或模型故障时自动降级至确定性模板）。上游播报尝试使用各自一次性会话，既有问答按 Discord 回复链提供上下文。 |
+| `project_agent.ts` | 沿用 `openProjectAgent` 的 Durable 初始化经验、`summaryRequestId` 的稳定请求身份与 `fetchProjectActivity` 的问答快照职责，增设控制面的 Bucket 会话入口。Discord 发送热路径由 `durable_discord.ts` 直接生成卡片，省去模型调用及其五秒等待。上游播报尝试使用各自一次性会话，既有问答按 Discord 回复链提供上下文。 |
 | `project_channels.ts`、`project_poll.ts`、`project_feed.ts` | 沿用 `projectChannels` 的频道解析、`planProjectPoll`、`runProjectPoll` 与 `openProjectFeed` 的周期性播报和状态恢复接口。既有 GitHub Events 轮询继续服务兼容播报，控制面派发只使用已收件的规范化事件。 |
 | `discord_mention.ts`、`discord_reply.ts`、`discord_publish.ts` | 复用 `listenForQuestions`、`discordReplyParts`、`sendDiscordReply`、`createAnnouncementPublisher` 对应的 Discord 事件接入、消息格式和发送经验。审批使用 Discord 按钮、提及命令及持久审批记录。GitHub 走原生动作，经收件箱进入同一审批状态机。 |
 | `config/`、`settings.local.json` | 目标全局和单仓配置及本机私有实例输入，启动时统一校验。 |
@@ -53,6 +53,10 @@ ECS 的业务边界止于验签、持久排队和交付确认。Mac 本地先匹
 - **Active Ledger** 以事务 ID 为主键，记录命名 Phase、状态、等待条件、摘要、会话绑定、版本和更新时间。回调和控制面状态变更提交时更新账项。事务终结后移出 Active Ledger，事务、回调和审批的历史收据保留于 `events.sqlite3`。启动时从台账恢复未完事务。
 - **边界切换**以 Pi Durable 接纳条目时的当前 UTC 小时为准。迟到的回调、审批和通知保留原事务 ID 与事件时间，追加到当前会话，历史会话及其快照保持原样。跨小时重放已入账条目时，补齐原会话的记录指针并确认待写记录。控制面在已有的当前 Bucket 中按版本刷新 Pi 快照，并在 Pi 提交后更新 `hourly_buckets.ledger_version`。实时读取以 SQLite Active Ledger 为准。`hc`、GitHub 和 Discord 副作用另按协议对账。
 - **Discord Thread** 仅是 Discord 消息的呈现位置。初始 Discord 呈现支持 `daily` 按配置时区在有内容时复用当天线程，或 `channel` 直发主频道。`hourlyThreads.enabled` 预留且默认关闭，常态无每小时空 Thread。审批始终按持久审批 ID 查找，Thread 和 Bucket 可以各自轮换。Discord 与 GitHub 入口均回读当前对象及事务，审批没有固定到期时间或定时催办。 [双入口审批](control-execution-protocol.md#discord-与-github-审批)
+
+### Discord 消息状态与入口
+
+`transactions.object_title` 保存 GitHub 对象标题。`presentation_slots` 记录线程内卡片、摘要和更新次数，`presentation_pending` 在 Discord 回复丢失时保留待对账投影。消息映射记录 `legacy` 或 `v2` 格式。可操作审批经按钮、原生 Modal 或提及命令汇入同一版本校验和持久收据。`/inbox` 从 SQLite 读取当前待办并私下回复，技术详情按需展示证据。
 
 ## 本机只读 Web 控制台
 

@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { ButtonStyle, ComponentType, MessageFlags, SeparatorSpacingSize, Routes, type APIActionRowComponent, type APIButtonComponentWithCustomId,
+import { ButtonStyle, ComponentType, MessageFlags, SeparatorSpacingSize, TextInputStyle, Routes, type ModalSubmitInteraction, type ChatInputCommandInteraction, type APIActionRowComponent, type APIButtonComponentWithCustomId,
   type APIMessage, type ButtonInteraction, type Client, type InteractionDeferReplyOptions, type REST } from "discord.js";
 import { conciseText, noticeDisposition, noticeSummary, notifySummary, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice } from "./durable_notice.ts";
 import { truncateHandoffText } from "./durable_handoff.ts";
@@ -68,12 +68,56 @@ export function approvalButtonDiagnostic(stage: ApprovalButtonStage, error: unkn
     ...(typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 && { status }) };
 }
 
-export async function handleApprovalButtonInteraction(runtime: Pick<DurableRuntime, "discordReply">, interaction: ApprovalButtonInteraction,
-  { signal, retryDelayMs = 500, onDiagnostic = (diagnostic) => console.error("Discord 审批回复失败", diagnostic) }: {
-    signal?: AbortSignal; retryDelayMs?: number; onDiagnostic?: (diagnostic: ReturnType<typeof approvalButtonDiagnostic>) => void;
-  } = {}) {
+type ApprovalInteractionOptions = { signal?: AbortSignal; retryDelayMs?: number;
+  onDiagnostic?: (diagnostic: ReturnType<typeof approvalButtonDiagnostic>) => void };
+
+export function handleApprovalButtonInteraction(runtime: Pick<DurableRuntime, "discordReply">, interaction: ApprovalButtonInteraction,
+  options: ApprovalInteractionOptions = {}) {
   const command = parseApprovalButton(interaction.customId);
-  if (!command || signal?.aborted) return;
+  if (!command) return;
+  return respondToApproval(interaction, () => runtime.discordReply(command.approvalId, command.version,
+    { guildId: interaction.guildId, id: interaction.user.id, bot: interaction.user.bot },
+    { decision: command.decision, evidence: `discord-interaction:${interaction.id}`, ...command.choice && { choice: command.choice } }, options.signal), options);
+}
+
+export async function handleApprovalModalButton(store: DurableStore, config: NativeConfig, interaction: ButtonInteraction) {
+  const match = /^approval-modal:([a-f0-9]{64})$/.exec(interaction.customId);
+  if (!match) return;
+  const approval = store.approval(match[1]);
+  const tx = approval && store.transaction(approval.transactionId);
+  const workflow = tx && config.workflows.get(tx.ref.repository.fullName);
+  if (interaction.guildId !== config.instance.discord.guildId || interaction.user.bot || !workflow || !approval ||
+    workflow.approval.approverGroup !== approval.approverGroup || !config.instance.approverGroups[approval.approverGroup]?.discordUserIds.includes(interaction.user.id)) {
+    await interaction.reply({ flags: MessageFlags.Ephemeral, content: "你没有该审批的权限。" });
+    return;
+  }
+  if (approval.receipt || approval.invalidated || !tx || tx.generation !== approval.generation || tx.status !== "waiting-approval" || tx.envelope.route.configRevision !== workflow.configRevision) {
+    await interaction.reply({ flags: MessageFlags.Ephemeral, content: "该审批已结案或依据已变更。" });
+    return;
+  }
+  await interaction.showModal({ custom_id: `approval-modal-submit:${approval.approvalId}:${approval.version}`, title: "附意见回复审批", components: [
+    { type: ComponentType.ActionRow, components: [{ type: ComponentType.TextInput, custom_id: "reply_text", label: "审批意见或补充说明", style: TextInputStyle.Paragraph, required: true, min_length: 1, max_length: 1500 }] },
+    { type: ComponentType.ActionRow, components: [{ type: ComponentType.TextInput, custom_id: "decision_override", label: "动作（留空=回复，可填 approve / reject）", style: TextInputStyle.Short, required: false, max_length: 16 }] },
+  ] });
+}
+
+export function handleApprovalModalSubmit(runtime: Pick<DurableRuntime, "discordReply">, interaction: ModalSubmitInteraction, options: ApprovalInteractionOptions = {}) {
+  const match = /^approval-modal-submit:([a-f0-9]{64}):([1-9]\d{0,8})$/.exec(interaction.customId);
+  if (!match) return;
+  return respondToApproval(interaction, async () => {
+    const reason = interaction.fields.getTextInputValue("reply_text").trim();
+    const override = interaction.fields.getTextInputValue("decision_override").trim();
+    if (!reason || reason.length > 1500 || reason.includes("\0")) throw new DurableError(400, "invalid_approval_reply");
+    const decision = !override ? "reply" : ["approve","批准"].includes(override) ? "approve" : ["reject","拒绝"].includes(override) ? "reject" : undefined;
+    if (!decision) throw new DurableError(400,"invalid_modal_decision");
+    return runtime.discordReply(match[1], Number(match[2]), { guildId: interaction.guildId, id: interaction.user.id, bot: interaction.user.bot },
+      { decision, reason, evidence: `discord-modal:${interaction.id}` }, options.signal);
+  }, options);
+}
+
+async function respondToApproval(interaction: ApprovalButtonInteraction, decide: () => Promise<{decision: ApprovalDecision}>,
+  { signal, retryDelayMs = 500, onDiagnostic = diagnostic => console.error("Discord 审批回复失败", diagnostic) }: ApprovalInteractionOptions) {
+  if (signal?.aborted) return;
   try {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   } catch (error) {
@@ -84,9 +128,7 @@ export async function handleApprovalButtonInteraction(runtime: Pick<DurableRunti
 
   let receipt: string;
   try {
-    const result = await runtime.discordReply(command.approvalId, command.version,
-      { guildId: interaction.guildId, id: interaction.user.id, bot: interaction.user.bot },
-      { decision: command.decision, evidence: `discord-interaction:${interaction.id}`, ...command.choice && { choice: command.choice } }, signal);
+    const result = await decide();
     receipt = approvalReceipt(result.decision);
   } catch (error) {
     receipt = approvalFailure(error);
@@ -225,7 +267,8 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     const plan = store.stagePresentation(key, destinationId, JSON.stringify(notice));
     const target = plan.destination;
     notice = JSON.parse(plan.notice_json) as HumanNotice;
-    const slotKey = stableKey(target, notice.object.repository, notice.object.kind, notice.object.number, notice.approvalId ?? notice.handoff?.gate ?? (notice.kind === "notify" ? "notify" : "progress"));
+    const slotKind = notice.kind === "phase-handoff" ? `progress:${notice.handoff?.gate ?? ""}` : notice.kind;
+    const slotKey = stableKey(target, notice.object.repository, notice.object.kind, notice.object.number, notice.approvalId ?? slotKind);
     const previous = slotWork.get(slotKey);
     const task = (async () => {
       await previous?.catch(() => { });
@@ -436,6 +479,62 @@ export async function handleNoticeDetailInteraction(store: DurableStore, config:
   }
 }
 
+export async function handleInboxCommandInteraction(store: DurableStore, config: NativeConfig, interaction: ChatInputCommandInteraction,
+  secrets: BucketSecrets, consoleUrl: string) {
+  if (interaction.commandName !== "inbox") return;
+  if (interaction.guildId !== config.instance.discord.guildId || interaction.user.bot) {
+    await interaction.reply({ flags: MessageFlags.Ephemeral, content: "此命令仅供配置服务器中的用户使用。" });
+    return;
+  }
+  const workflows = new Map([...config.workflows].filter(([, workflow]) =>
+    config.instance.approverGroups[workflow.approval.approverGroup]?.discordUserIds.includes(interaction.user.id)));
+  const credentials = secrets();
+  const clean = (value: string) => sanitizeControlPlaneText(value, credentials);
+  const groups: string[][] = [[], [], []];
+  function add(group: number, object: HumanNotice["object"], summary: string, channel?: string, message?: string) {
+    const url = channel && message ? `https://discord.com/channels/${interaction.guildId}/${channel}/${message}` : object.url;
+    const name = `${object.repository.split("/").at(-1)}#${object.number} ${conciseText(object.title ?? "", 95)}`.trim();
+    groups[group].push(clean(`${name} · ${conciseText(summary, 120)} [查看](<${url}>)`));
+  }
+  const channels = new Set([...workflows.values()].map(w => config.instance.discord.channelIds[w.discordChannel]));
+  const slots = [...channels].flatMap(channel => store.listOpenPresentationSlots(channel))
+    .map(slot => ({slot, notice: JSON.parse(slot.last_notice_json) as HumanNotice}));
+  for (const tx of store.active()) {
+    if (tx.status !== "waiting-human" || !workflows.has(tx.ref.repository.fullName)) continue;
+    const mapping = store.mapping(`blocker:${tx.transactionId}:${tx.version}`);
+    const prior = mapping ?? slots.find(({notice}) => notice.kind === "blocker" && notice.transactionId === tx.transactionId)?.slot;
+    add(0, objectMeta(tx.ref, tx.objectTitle), waitingReasonText(tx.waitingReason), prior?.thread_id ?? prior?.channel_id, prior?.message_id);
+  }
+  for (const approval of store.openApprovals()) {
+    const tx = store.transaction(approval.transactionId);
+    if (!tx || workflows.get(tx.ref.repository.fullName)?.approval.approverGroup !== approval.approverGroup) continue;
+    const mapping = store.mapping(`approval-message:${approval.approvalId}`);
+    add(1, objectMeta(tx.ref, tx.objectTitle), approval.handoff?.headline ?? approval.question, mapping?.thread_id ?? mapping?.channel_id, mapping?.message_id);
+  }
+  for (const {slot,notice} of slots) {
+    if (slot.disposition !== "action") continue;
+    if (workflows.has(notice.object.repository)) add(2, notice.object, notice.handoff?.nextStep ?? notice.handoff?.headline ?? notice.summary, slot.thread_id, slot.message_id);
+  }
+  const names = ["🔴 阻塞待恢复", "🟠 需你拍板", "🔵 待你实操"];
+  let content = "### 我的待办";
+  let count = 0;
+  const total = groups.reduce((sum, items) => sum + items.length, 0);
+  const footer = clean(`本机控制台 ${consoleUrl}`);
+  outer: for (const [index, items] of groups.entries()) {
+    for (const [number, item] of items.entries()) {
+      const line = `${number === 0 ? `\n\n**${names[index]}**` : ""}\n${item}`;
+      if (content.length + line.length + footer.length + 80 >= 4000) break outer;
+      content += line;
+      count++;
+    }
+  }
+  if (!total) content += "\n当前没有待你处理的事项。";
+  if (count < total) content += `\n另有 ${total - count} 项，请打开控制台查看。`;
+  content += `\n-# ${footer}`;
+  await interaction.reply({ flags: MessageFlags.Ephemeral | MessageFlags.IsComponentsV2, allowedMentions: {parse:[]},
+    components: [{type: ComponentType.Container, components: [{type: ComponentType.TextDisplay, content}]}] });
+}
+
 export function approvalReceipt(decision: ApprovalDecision) {
   return { approve: "已批准。", reject: "已拒绝。", choice: "已提交选择。", reply: "已提交回复。" }[decision];
 }
@@ -445,7 +544,9 @@ export function approvalFailure(error: unknown) {
   if (code === "invalid_approver") return "你没有该审批的权限。";
   if (code === "approval_decision_conflict") return "该审批已收到不同决定。";
   if (code === "invalid_approval_choice") return "该审批没有此选项。";
+  if (code === "invalid_modal_decision") return "动作请留空或填写 approve、reject、批准、拒绝。";
   if (code === "invalid_approval_reply") return "请输入有效的回复文本。";
+  if (code === "approval_id_ambiguous") return "审批短 ID 存在歧义，请使用更长前缀或点击卡片按钮。";
   if (code === "approval_not_found") return "找不到该审批。";
   if (code === "github_object_changed" || code === "approval_changed" || code === "approval_version_changed") return "该审批的依据已变更。";
   return "暂时无法处理审批。";

@@ -9,7 +9,7 @@ import { listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./
 import { createAnnouncementPublisher } from "./discord_publish.ts";
 import type { EventBus } from "./event_bus.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
-import { approvalFailure, approvalReceipt, createDurablePresentation, discordPresentationPort, handleApprovalButtonInteraction, handleNoticeDetailInteraction } from "./durable_discord.ts";
+import { approvalFailure, approvalReceipt, createDurablePresentation, discordPresentationPort, handleApprovalButtonInteraction, handleNoticeDetailInteraction, handleApprovalModalButton, handleApprovalModalSubmit, handleInboxCommandInteraction } from "./durable_discord.ts";
 import { openHcRunner } from "./durable_runner.ts";
 import { DurableRuntime } from "./durable_runtime.ts";
 import { DurableStore } from "./durable_store.ts";
@@ -191,15 +191,20 @@ async function main() {
       } : undefined },
       stateDir: state.directory, statePath, discordGuildId: guildId, renderPage: renderWebConsolePage });
     shutdown.signal.throwIfAborted();
+    const consoleUrl = `http://${config.global.webListener.host}:${config.global.webListener.port}/`;
     discord.on(Events.InteractionCreate, (interaction) => {
-      if (shutdown.signal.aborted || !interaction.isButton()) return;
-      if (interaction.customId.startsWith("detail:")) {
-        const { host, port } = config.global.webListener;
-        void handleNoticeDetailInteraction(store, config, interaction, controlPlaneSecrets, `http://${host}:${port}/`)
-          .catch(() => console.error("Discord 技术详情回复失败"));
-        return;
+      if (shutdown.signal.aborted) return;
+      const options = {signal: shutdown.signal};
+      const failed = () => console.error("Discord 交互回复失败");
+      if (interaction.isModalSubmit()) {
+        void handleApprovalModalSubmit(runtime, interaction, options)?.catch(failed);
+      } else if (interaction.isChatInputCommand() && interaction.commandName === "inbox") {
+        void handleInboxCommandInteraction(store, config, interaction, controlPlaneSecrets, consoleUrl).catch(failed);
+      } else if (interaction.isButton()) {
+        if (interaction.customId.startsWith("detail:")) void handleNoticeDetailInteraction(store, config, interaction, controlPlaneSecrets, consoleUrl).catch(failed);
+        else if (interaction.customId.startsWith("approval-modal:")) void handleApprovalModalButton(store, config, interaction).catch(failed);
+        else void handleApprovalButtonInteraction(runtime, interaction, options)?.catch(failed);
       }
-      void handleApprovalButtonInteraction(runtime, interaction, { signal: shutdown.signal });
     });
   }
   function fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number, includeAnnouncementDetails = false) {
@@ -247,6 +252,11 @@ async function main() {
         return subscription ? { channel, subscription } : undefined;
       }));
       if (shutdown.signal.aborted) return;
+      if (durable) {
+        void ready.guilds.fetch(guildId).then(guild => guild.commands.create({ name: "inbox",
+          description: "查看当前待你处理的阻塞、审批与实操清单（仅自己可见）" }))
+          .catch(() => console.error("注册 /inbox 命令失败"));
+      }
       void removeLegacyAskCommand(
         async () => (await ready.guilds.fetch(guildId)).commands.fetch(),
         (error) => console.error(`清理旧 /ask 命令失败 (${errorDetail(error)})`),

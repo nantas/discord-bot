@@ -6,6 +6,8 @@
 
 GitHub Issues 是具体任务票的唯一真源。工作项分为**功能开发主线（Waves 1–5）**和**独立并行的运维部署与测试仓验证线（[#11](https://github.com/nantas/discord-bot/issues/11)）**，下文记录目标、依赖、路径和验收判据；工作记录、分派和证据写入 Issue。 [GitHub Issues](https://github.com/nantas/discord-bot/issues) · [当前状态](../STATUS.md)
 
+Discord 通知呈现由对象标题、通用 Handoff v1.1 和持久审批收据驱动。验收覆盖旧库升级、分级静音、卡片合并、原生 Modal 与按优先级展示的 `/inbox`。 [#37](https://github.com/nantas/discord-bot/issues/37)
+
 ## 工作项依赖
 
 ```mermaid

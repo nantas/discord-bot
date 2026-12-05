@@ -13,7 +13,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { ButtonStyle, DiscordAPIError, MessageFlags, MessageType, type InteractionDeferReplyOptions } from "discord.js";
 import { createMentionHandler, parseApprovalMention } from "./discord_mention.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
-import { approvalButtonDiagnostic, approvalButtons, approvalReceipt, createDurablePresentation, handleApprovalButtonInteraction, handleNoticeDetailInteraction, renderNoticePayload, parseApprovalButton, type DiscordPresentationPort } from "./durable_discord.ts";
+import { approvalButtonDiagnostic, approvalButtons, approvalReceipt, createDurablePresentation, handleApprovalButtonInteraction, handleNoticeDetailInteraction, handleApprovalModalButton, handleApprovalModalSubmit, handleInboxCommandInteraction, approvalFailure, renderNoticePayload, parseApprovalButton, type DiscordPresentationPort } from "./durable_discord.ts";
 import { formatHandoffFallback, parseHandoff, type Handoff } from "./durable_handoff.ts";
 import { isTrustedPathDirectory, openHcRunner, type DurableRunner, type RunnerLaunch, type RunnerProbe, type RunnerStart } from "./durable_runner.ts";
 import { DurableRuntime, type DurablePresentation } from "./durable_runtime.ts";
@@ -843,6 +843,94 @@ test("legacy approval edits stay plain text and details require the bound guild 
   const json = JSON.stringify(replies[2]);
   for (const text of [handoff.summary,head,"git show","https://example.test/report",approval.approvalId,tx.transactionId,"http://127.0.0.1:5432/","[REDACTED]"]) assert.ok(json.includes(text),text);
   assert.ok(!json.includes("fixture-private"));
+});
+
+test("approval modal opens immediately for the assigned group and submit uses the frozen version", async context => {
+  const f = fixture(context);
+  const tx = f.store.admit(f.intent(), f.folder);
+  const {approvalId,version} = f.store.openApproval(tx,"modal","work","继续？",f.workflow.approval.approverGroup,issueState);
+  const opened: string[] = [];
+  const rejected: unknown[] = [];
+  const button = {customId:`approval-modal:${approvalId}`,guildId:guild,user:{id:actor.id,bot:false},
+    showModal:async (data:unknown) => {opened.push(JSON.stringify(data));}, reply:async (data:unknown) => {rejected.push(data);}};
+  const show = (input:typeof button) => handleApprovalModalButton(f.store,f.config,input as unknown as Parameters<typeof handleApprovalModalButton>[2]);
+  await show({...button,guildId:"foreign"});
+  await show({...button,user:{id:"foreign",bot:false}});
+  await show({...button,user:{id:actor.id,bot:true}});
+  await show(button);
+  assert.equal(rejected.length,3);
+  assert.equal(opened.length,1);
+  for (const value of [`approval-modal-submit:${approvalId}:${version}`,"reply_text","decision_override","附意见回复审批"]) assert.ok(opened[0].includes(value));
+  const submit = async (override:string, reason:string, user=actor.id, revision=version) => {
+    const steps:string[] = [];
+    const interaction = {customId:`approval-modal-submit:${approvalId}:${revision}`,guildId:guild,user:{id:user,bot:false},id:"cmd",
+      fields:{getTextInputValue:(key:string) => {assert.equal(steps[0],"deferred"); return key === "reply_text" ? reason : override;}},
+      deferReply:async (p:{flags:number}) => {assert.equal(p.flags,MessageFlags.Ephemeral);steps.push("deferred");},
+      editReply:async (text:string) => {steps.push(text);}};
+    await handleApprovalModalSubmit(f.runtime,interaction as unknown as Parameters<typeof handleApprovalModalSubmit>[1]);
+    return steps[1];
+  };
+  assert.match(await submit("other","text"),/动作/);
+  assert.match(await submit("","  "),/有效/);
+  assert.match(await submit("approve","note","bad"),/权限/);
+  assert.match(await submit("reject","note",actor.id,version+1),/变更/);
+  const note = "字".repeat(1500);
+  assert.equal(await submit("",note),"已提交回复。");
+  assert.equal(f.store.approval(approvalId)?.receipt?.reason,note);
+  assert.equal(f.store.approval(approvalId)?.receipt?.evidence,"discord-modal:cmd");
+  await show(button);
+  assert.equal(rejected.length,4);
+  for (const [input,decision] of [["批准","approve"],["拒绝","reject"],["approve","approve"],["reject","reject"]]) {
+    const interaction = {customId:`approval-modal-submit:${approvalId}:1`,guildId:guild,user:{id:actor.id},id:"x",fields:{getTextInputValue:(k:string)=>k === "reply_text" ? "意见" : input},deferReply:async()=>{},editReply:async()=>{}};
+    let seen:string|undefined;
+    await handleApprovalModalSubmit({discordReply:async (_id,_v,_a,r)=>{seen=r.decision;return {...r,actor:actor.id,channel:"discord"};}},interaction as unknown as Parameters<typeof handleApprovalModalSubmit>[1]);
+    assert.equal(seen,decision);
+  }
+});
+
+test("approval mention resolves a unique prefix and rejects ambiguous prefixes",async context => {
+  const f = fixture(context);
+  const tx = f.store.admit(f.intent(),f.folder);
+  const {approvalId} = f.store.openApproval(tx,"prefix","work","继续？",f.workflow.approval.approverGroup,issueState);
+  const prefix = approvalId.slice(0,8);
+  assert.equal(parseApprovalMention(`<@99> reply ${prefix} 通过`,"99")?.approvalId,prefix);
+  assert.equal(f.store.resolveApprovalId(prefix),approvalId);
+  assert.throws(()=>f.store.resolveApprovalId("not-hex!"),/approval_not_found/);
+  assert.equal((await f.runtime.discordReply(prefix,undefined,actor,{decision:"reply",reason:"通过",evidence:"fixture"})).decision,"reply");
+  const second = prefix + (approvalId[8] === "0" ? "1" : "0") + approvalId.slice(9);
+  f.store.events.db.prepare(`INSERT INTO approvals (approvalId,transactionId,generation,version,scope,question,approverGroup,fingerprint,requestedAt)
+    SELECT ?,transactionId,generation,version,scope,question,approverGroup,fingerprint,requestedAt FROM approvals WHERE approvalId=?`).run(second,approvalId);
+  assert.throws(()=>f.store.resolveApprovalId(prefix), e=> approvalFailure(e).includes("歧义"));
+  assert.equal(f.store.resolveApprovalId(approvalId.slice(0,9)),approvalId);
+});
+
+test("personal inbox orders authorized open items, redacts text, and bounds overflow",async context => {
+  const f = fixture(context);
+  const request = async (user=actor.id) => {
+    let response: {flags:number;components:{components:{content:string}[]}[];allowedMentions:unknown}|undefined;
+    const command = {commandName:"inbox",guildId:guild,user:{id:user,bot:false},reply:async (p:NonNullable<typeof response>)=>{response=p;}};
+    await handleInboxCommandInteraction(f.store,f.config,command as unknown as Parameters<typeof handleInboxCommandInteraction>[2],()=>["fake-private"],"http://127.0.0.1:5432/");
+    assert.ok(response); assert.equal(response.flags,MessageFlags.Ephemeral|MessageFlags.IsComponentsV2);
+    assert.deepEqual(response.allowedMentions,{parse:[]}); return response.components[0].components[0].content;
+  };
+  assert.match(await request(),/没有待你处理/);
+  f.config.global.discordPresentation.mode = "channel";
+  const intent=f.intent(); intent.state.title="标题 fake-private";
+  const tx=f.store.admit(intent,f.folder);
+  const view=createDurablePresentation(f.store,f.config,fakeDiscord().port,()=>["fake-private"]);
+  await view.handoff!(tx,{transactionId:tx.transactionId,generation:1,version:1,phase:"test",status:"running",created_at:f.now,presented_at:null,handoffKey:"action",handoff:{intent:"action",summary:"实操"}});
+  const {approvalId}=f.store.openApproval(tx,"inbox","work","审批 fake-private",f.workflow.approval.approverGroup,issueState);
+  f.store.mapMessage(`approval-message:${approvalId}`,"chan","approval-msg","thread");
+  f.store.phase(f.store.transaction(tx.transactionId)!,"恢复","waiting-human","检查",null,"worktree_unavailable");
+  await view.blocker(f.store.transaction(tx.transactionId)!);
+  const content=await request();
+  assert.match(content,/阻塞待恢复[\s\S]*需你拍板[\s\S]*待你实操/);
+  assert.match(content,/discord\.com\/channels\/42\/thread\/approval-msg/);
+  assert.match(content,/标题 \[REDACTED\]/); assert.doesNotMatch(content,/fake-private/);
+  assert.match(await request("not-approver"),/没有待你处理/);
+  const action=f.store.listOpenPresentationSlots("parent-channel").find(s=>s.disposition === "action")!;
+  for(let n=0;n<120;n++) f.store.upsertPresentationSlot({...action,slot_key:`more:${n}`});
+  const many=await request(); assert.ok(many.length<4000); assert.match(many,/另有 \d+ 项.*控制台/s);
 });
 
 test("Discord uses configured local days and channel mode, reconciling sends across restart", async (context) => {

@@ -115,7 +115,7 @@
 
 `repository-policy` 的证据指向配置版本与已回源事实，可授权既定范围内的只读核查或独立审查。Issue 的 `EXEC` 只选定写路径。实际写入前执行端独立回源核验 Issue 仍为 `open`、执行阶段合法、冻结范围完整，以及存在有权人对该 Issue 与范围的 Discord 或 GitHub 批准收据。首次领工还须核对 `ready` 和审批绑定的冻结范围版本。证据缺失、失效、关单或开闭与字段冲突均阻断写入并等待或升级。需要补批时使用 `escalate`，持久记录 `approval` 证据后从原事务继续。`CONSULT` 只读，不修改工作树、Issue 或 PR，由控制面呈现分析结果。`REVIEW` 可用审查身份发布绑定审查 SHA 的原生 review。
 
-## 通用人机交接数据结构（`Handoff`）
+## 通用人机交接数据结构（`Handoff` v1.1）
 
 控制面不枚举业务仓的门禁类型或停靠场景，只将事务生命周期（`running`、`waiting-approval`、`completed`）与业务仓自定义的人机交接内容解耦。工作仓在任意需要向人类汇报、请示裁决或提交审核的边界，均可携带同一通用 `Handoff` 结构：
 
@@ -126,6 +126,10 @@
   "additionalProperties": false,
   "required": ["summary"],
   "properties": {
+    "intent": {"enum": ["action", "deferred", "info"]},
+    "headline": {"type": "string", "minLength": 1, "maxLength": 140},
+    "blockedBy": {"type": "array", "maxItems": 5, "items": {"type": "string", "minLength": 1, "maxLength": 160}},
+    "nextStep": {"type": "string", "minLength": 1, "maxLength": 240},
     "gate": {"type": "string", "minLength": 1, "maxLength": 120},
     "summary": {"type": "string", "minLength": 1, "maxLength": 2000},
     "question": {"type": "string", "minLength": 1, "maxLength": 1000},
@@ -167,7 +171,24 @@
 - `options` 中的 `id` 在同一 `Handoff` 内须唯一；`gate` 与 `replyHint` 为业务仓自由文本，控制面不做枚举限制。
 - 需要人类通过本机接口回流决议以唤醒当前事务继续时，随 `POST /v1/callbacks/approvals` 提交 `handoff`（事务进入 `waiting-approval`）。
 - 不阻塞等待本机接口回流时（事务保持 `running` 订阅外部事件，或提交 `completed` 结束释放终端），随 `POST /v1/callbacks/phase` 提交 `handoff`；未携带 `handoff` 的中间进度不向 Discord 发消息。
-- 收到已提交的 `handoff` 后，控制面将脱敏后的结构化数据交给本仓 Durable Agent（`project_agent.ts` 与 `prompts/durable-handoff.md`）判断并生成清晰的 Discord 中文呈现文本；Durable Agent 超时或不可用时自动降级到确定性模板，确保人机通道不因模型故障阻塞。所有鉴权、防重放、按钮 `custom_id` 绑定与发信幂等均由确定性代码守住。
+- 旧工作仓继续提交 v1 数据。采用 v1.1 的工作仓可用 `headline` 写一句结论，用 `nextStep` 说明接手人要做什么，将前置条件放入 `blockedBy`。需要实际操作时给出 `intent: "action"`，工作暂缓时给出 `"deferred"`，纯告知可用 `"info"`。证据与命令保留在 `summary` 或 `evidence`。
+
+### Discord 通知投影与交互
+
+控制面将事务、审批、交接和有变更摘要的通知确定性投影为脱敏的 `HumanNotice`。卡片标题使用仓库简称、对象编号及最近回源的标题。空字段回声和评论编辑仅保留收件记录。
+
+| 级别 | 触发与呈现 |
+| --- | --- |
+| 红 · recover | 事务等待恢复，显示原因和恢复指引。 |
+| 橙 · decide | 等待审批，保留版本绑定的决定按钮。 |
+| 蓝 · action | 阶段交接明确要求人工实操，且前置项为空。 |
+| 灰 · fyi | 状态通知和其他交接。前置项非空显示「已暂缓 · 前置未结案」，显式 deferred 显示「已暂缓」。 |
+
+同线程和对象按审批 ID、交接 gate 或通知种类复用 Living Card。相同摘要静默去重，变化时就地更新并累计次数。行动等级升级时发新卡，旧卡标灰。审批结案或失效后原卡标灰并禁用决定按钮。旧消息继续按 SQLite 记录的 legacy 格式编辑。Components V2 的蓝、灰消息携带 `SuppressNotifications`，所有编辑禁用提及。可用 `discordPresentation.mentionApprovers` 为新红、橙卡启用审批组定向提及。
+
+「技术详情」在配置频道或其线程中返回仅点击者可见的完整摘要、证据、事务或审批 ID、等待原因和本机控制台地址。「附意见回复…」直接打开原生 Modal，可提交 1–1500 字的意见，动作留空即回复，也可填写 approve、reject、批准或拒绝。提交时按冻结版本与当前授权重新校验。
+
+提及命令接受 8–64 位小写十六进制审批 ID，前缀必须唯一，歧义时要求更长前缀。配置服务器中的 `/inbox` 私下列出调用者所属审批组的恢复、审批、实操事项，按此顺序显示，并链接原消息或 GitHub 对象。超出消息长度时显示省略数量及本机控制台地址。
 
 ## 本机回调
 

@@ -556,7 +556,7 @@ export class DurableRuntime {
   async discordReply(id: string, version: number | undefined, actor: { id: string; guildId: string | null; bot: boolean },
     action: Pick<ApprovalReply, "decision" | "evidence" | "reason" | "choice">, signal?: AbortSignal) {
     if (actor.bot || actor.guildId !== this.config.instance.discord.guildId) throw new DurableError(403, "invalid_approver");
-    const approval = this.store.approval(id);
+    const approval = this.store.approval(this.store.resolveApprovalId(id));
     if (!approval) throw new DurableError(404, "approval_not_found");
     if (version !== undefined && (approval.receipt ? version !== approval.version - 1 : version !== approval.version)) {
       throw new DurableError(409, "approval_version_changed");

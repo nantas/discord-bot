@@ -20,6 +20,7 @@ test("Handoff v1.1 optional fields validate code points and bounds", () => {
 });
 
 test("notice disposition, waiting guidance and filtering", () => {
+  assert.deepEqual(noticeDisposition("phase-handoff", {summary:"以后进行", intent:"deferred"}), {disposition:"fyi",badge:"已暂缓"});
   assert.deepEqual(noticeDisposition("phase-handoff", { summary: "x", intent: "action", blockedBy: ["依赖"] }), { disposition: "fyi", badge: "已暂缓 · 前置未结案" });
   assert.equal(noticeDisposition("phase-handoff", { summary: "x", intent: "action" }).disposition, "action");
   assert.equal(noticeDisposition("phase-handoff", { summary: "x" }).disposition, "fyi");
@@ -38,6 +39,10 @@ test("V2 payloads respect Discord field, button, color and notification constrai
   for (const [kind, disposition, color] of [["approval", "decide", 0xF59E0B], ["blocker", "recover", 0xEF4444], ["phase-handoff", "action", 0x3B82F6], ["notify", "fyi", 0x6B7280]] as const) {
     const notice: HumanNotice = { kind, disposition, object, lifecycle: "open", badge: "徽标", summary: handoff.summary, handoff, transactionId: id, ...kind === "approval" && { approvalId: id } };
     const input = { content: "日志摘要", card: { notice, marker, count: 2, mentionUsers: ["123"] }, components: kind === "approval" ? approvalButtons({ approvalId: id, version: 1, receipt: null, invalidated: null, handoff }) : undefined };
+    for (const lifecycle of ["resolved","invalidated","superseded"] as const) {
+      const closed = renderNoticePayload({...input,card:{...input.card,notice:{...notice,lifecycle}}},true);
+      assert.equal(JSON.parse(JSON.stringify(closed)).components[0].accent_color,0x6B7280);
+    }
     const payload = renderNoticePayload(input);
     assert.ok(!("content" in payload) && !("embeds" in payload));
     assert.equal(payload.flags, MessageFlags.IsComponentsV2 | (["action", "fyi"].includes(disposition) ? MessageFlags.SuppressNotifications : 0));

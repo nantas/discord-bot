@@ -111,6 +111,7 @@ Bucket 使用 UTC 小时键。`timezone` 只决定 Discord `daily` 的自然日�
       "properties": {
         "mode": {"enum": ["daily", "channel"], "default": "daily"},
         "timezone": {"type": "string", "minLength": 1},
+        "mentionApprovers": {"type": "boolean", "default": false},
         "hourlyThreads": {
           "type": "object", "additionalProperties": false, "required": ["enabled"],
           "properties": {"enabled": {"type": "boolean", "default": false}}

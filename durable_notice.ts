@@ -27,6 +27,7 @@ export function noticeDisposition(kind: HumanNotice["kind"], handoff?: Handoff):
   if (kind === "blocker") return { disposition: "recover", badge: "阻塞待恢复" };
   if (kind === "phase-handoff") {
     if (handoff?.blockedBy?.length) return { disposition: "fyi", badge: "已暂缓 · 前置未结案" };
+    if (handoff?.intent === "deferred") return { disposition: "fyi", badge: "已暂缓" };
     if (handoff?.intent === "action") return { disposition: "action", badge: "待你实操" };
   }
   return { disposition: "fyi", badge: "仅知会" };

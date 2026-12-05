@@ -992,6 +992,15 @@ export class DurableStore {
       handoff: row.handoff === null ? null : decode<Handoff>(row.handoff) } as Approval | undefined;
   }
 
+  resolveApprovalId(id: string): string {
+    if (/^[a-f0-9]{64}$/.test(id)) return id;
+    if (!/^[a-f0-9]{8,63}$/.test(id)) throw new DurableError(404, "approval_not_found");
+    const rows = this.events.db.prepare("SELECT approvalId FROM approvals WHERE approvalId LIKE ? LIMIT 2").all(id + "%");
+    if (!rows.length) throw new DurableError(404, "approval_not_found");
+    if (rows.length > 1) throw new DurableError(409, "approval_id_ambiguous");
+    return String(rows[0].approvalId);
+  }
+
   approval(id: string) { return this.readApproval(this.get("SELECT * FROM approvals WHERE approvalId = ?", id)); }
 
   pendingApproval(id: string) {
@@ -1021,7 +1030,7 @@ export class DurableStore {
       if (reply.decision === "choice" && !current.handoff?.options?.some(({ id }) => id === reply.choice)) {
         throw new DurableError(400, "invalid_approval_choice");
       }
-      if (reply.decision === "reply" && (!reply.reason?.trim() || reply.reason.length > 1000 || reply.reason.includes("\0"))) {
+      if (reply.decision === "reply" && (!reply.reason?.trim() || reply.reason.length > (reply.evidence.startsWith("discord-modal:") ? 1500 : 1000) || reply.reason.includes("\0"))) {
         throw new DurableError(400, "invalid_approval_reply");
       }
       const receipt = current.receipt ?? reply;
