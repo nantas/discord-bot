@@ -1123,7 +1123,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     return null;
   }
 
-  function transactionOverviewFields(db: DatabaseSync, id: string, row: Row) {
+  function transactionOverviewFields(db: DatabaseSync, id: string, row: Row, { includeTranscriptSummary = true } = {}) {
     const status = agentStatus(db, id, row);
     const { latestDiscordUrl, ...messages } = sentMessages(db, id);
     const url = githubUrl(row.repository, row.object_kind, row.object_number);
@@ -1132,7 +1132,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
       /^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9][A-Za-z0-9_.-]*)?$/.test(terminal) ? actionTarget(`hc attach ${terminal}`) : null;
     const links = { ...cleanFields({ workspace: row.workspace, terminal, terminalName: status.terminalName }),
       githubUrl: url, discordUrl: latestDiscordUrl, attachCommand };
-    const summary = typeof row.piSession === "string" && typeof row.workspace === "string" ?
+    const summary = includeTranscriptSummary && typeof row.piSession === "string" && typeof row.workspace === "string" ?
       latestWorkerSummary({ transactionId: id, piSession: row.piSession, workspace: row.workspace }) : null;
     return { transaction: withRef({ ...unpack(row, "envelope", "observed"), githubUrl: url, shortId: shortTransactionId(id) }, "transactions", id),
       agentStatus: { ...cleanFields(status), latestDiscordUrl }, links, latestWorkerSummary: summary,
@@ -1148,7 +1148,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     });
   }
 
-  function transactionContext(id: string, page: Page) {
+  function transactionDetails(id: string, page: Page, evidenceOnly: boolean) {
     const db = eventDb();
     if (!db || !hasTable(db, "transactions")) return;
     return readTransaction(db, () => {
@@ -1159,7 +1159,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
         ({ kind, table, content, stamp, filter, key, join, rawId });
       const eventStamp = (table: string, path: string) => eventTimelineTime(telemetry(db, table, "created_at", "s"), "s.payload", path, missingContextTime);
       const discord = discordEffects("s");
-      const { items, nextCursor } = contextPage(db, [
+      const sources = [
         source("approval", "approvals", `json_object('approvalId', approvalId, 'generation', generation, 'version', version,
           'scope', scope, 'question', question, 'approverGroup', approverGroup, 'fingerprint', fingerprint, 'requestedAt', requestedAt,
           'receipt', ${jsonOrText("receipt")}, 'invalidated', invalidated, 'consumedAt', consumed_at)`, { stamp: "s.requestedAt" }),
@@ -1181,13 +1181,24 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
         source("subscription", "event_subscriptions", `json_object('subscriptionId', subscriptionId, 'repository', repository,
           'objectKind', objectKind, 'objectNumber', objectNumber, 'state', state, 'eventActions', ${jsonOrText("eventActions")}, 'role', role,
           'sessionId', sessionId, 'generation', generation, 'activationSequence', activationSequence, 'deactivationSequence', deactivationSequence)`),
-      ], page);
+      ];
+      const evidenceKinds = ["approval", "approvalAudit", "callback", "effect"];
+      const { items, nextCursor } = contextPage(db, evidenceOnly ? sources.filter(({ kind }) => evidenceKinds.includes(kind)) : sources, page);
       const contextItems = items.map(({ rawId, ...item }) => {
         const clean = { ...cleanFields(item), ...(item.kind === "effect" ? { discordUrl: discordUrl(object(item.content)) } : {}) };
         return typeof rawId === "number" || typeof rawId === "string" ? { ...clean, rawUrl: rawLink(item.kind as RawKind, rawId) } : clean;
       });
-      return { ...transactionOverviewFields(db, id, row), items: contextItems, nextCursor, hasMore: nextCursor !== null };
+      return { ...transactionOverviewFields(db, id, row, { includeTranscriptSummary: !evidenceOnly }),
+        items: contextItems, nextCursor, hasMore: nextCursor !== null };
     });
+  }
+
+  function transactionContext(id: string, page: Page) {
+    return transactionDetails(id, page, false);
+  }
+
+  function transactionEvidence(id: string, page: Page) {
+    return transactionDetails(id, page, true);
   }
 
   function findWorker(id: string) {
@@ -1305,7 +1316,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
   }
 
   return { revisions, snapshot, timeline, inbox, transactions, buckets, bucketOverview, hourlyLedger, bucketTranscript, dialogueBuckets, dialogueTranscript,
-    transactionOverview, transactionContext, transactionTranscript, raw, resolveRef, close };
+    transactionOverview, transactionContext, transactionEvidence, transactionTranscript, raw, resolveRef, close };
 }
 
 export type WebReader = ReturnType<typeof openWebReader>;
