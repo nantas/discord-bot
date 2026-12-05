@@ -26,11 +26,18 @@ function redactText(value: string): string {
 /** Redact structured data and credentials printed inside model or tool text. */
 export function redact(value: unknown, knownSecrets: string | readonly string[] = []): unknown {
   const values = typeof knownSecrets === "string" ? [knownSecrets] : knownSecrets;
-  const literals = [...new Set(values.filter(Boolean))].sort((left, right) => right.length - left.length);
-  const literalPattern = literals.length ? new RegExp(literals.map((secret) => secret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g") : undefined;
+  const secrets = [...new Set(values.map(secret => secret.normalize("NFKC").replace(/[\s`\p{Cc}\p{Cf}]/gu, "")))]
+    .filter(Boolean).sort((left, right) => right.length - left.length);
+  const pieces = secrets.map(secret => [...secret].map(character => character.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("[\\s`\\p{Cc}\\p{Cf}]*"));
+  const secretPattern = pieces.length ? new RegExp(pieces.join("|"), "gu") : undefined;
   const clean = (text: string) => {
-    const withoutCapabilities = text.replaceAll(callbackCapability, hidden);
-    return redactText(literalPattern ? withoutCapabilities.replaceAll(literalPattern, hidden) : withoutCapabilities);
+    if (secretPattern) {
+      const original = text.replaceAll(secretPattern, hidden);
+      const normalized = text.normalize("NFKC").replaceAll(secretPattern, hidden);
+      text = normalized === original.normalize("NFKC") ? original : normalized;
+    }
+    return redactText(text.replaceAll(callbackCapability, hidden));
   };
   function visit(input: unknown, depth: number): unknown {
     if (depth > 128) return hidden;

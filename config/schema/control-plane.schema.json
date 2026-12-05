@@ -13,6 +13,13 @@
   "properties": {
     "version": {"const": 1},
     "bucketSeconds": {"const": 3600},
+    "channels": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "properties": {"directChat": {"type": "boolean", "default": false}}
+      }
+    },
     "discordPresentation": {
       "type": "object", "additionalProperties": false, "required": ["mode", "timezone", "hourlyThreads"],
       "properties": {

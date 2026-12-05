@@ -1,15 +1,15 @@
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 import type { Handoff } from "./durable_handoff.ts";
-import type { ObjectRef } from "./event_router.ts";
+import type { TransactionRef } from "./event_router.ts";
 import type { RouteIntent } from "./event_store.ts";
 
-export type ObjectMeta = { repository: string; kind: "issue" | "pull_request"; number: number; title: string | null; url: string };
+export type ObjectMeta = { repository: string; kind: TransactionRef["object"]["kind"]; number: number; title: string | null; url: string };
 export type NoticeDisposition = "decide" | "recover" | "action" | "fyi";
 export type NoticeLifecycle = "open" | "resolved" | "invalidated" | "superseded";
 export type HumanNotice = {
   kind: "approval" | "blocker" | "phase-handoff" | "notify"; object: ObjectMeta;
   disposition: NoticeDisposition; lifecycle: NoticeLifecycle; badge: string; summary: string; handoff?: Handoff;
-  transactionId?: string; approvalId?: string; phase?: string; waitingReason?: string
+  transactionId?: string; approvalId?: string; handoffKey?: string; phase?: string; waitingReason?: string; approvalPreview?: string
 };
 export type PresentationSlot = {
   pending_sync?: number;
@@ -17,10 +17,17 @@ export type PresentationSlot = {
   digest: string; update_count: number; format_version: "legacy" | "v2"; last_notice_json: string; created_at: number; updated_at: number
 };
 
-export function objectMeta(ref: ObjectRef, title?: string | null): ObjectMeta {
+export function objectMeta(ref: TransactionRef, title?: string | null): ObjectMeta {
   const { kind, number } = ref.object;
   const repository = ref.repository.fullName;
-  return { repository, kind, number, title: title ?? null, url: `https://github.com/${repository}/${kind === "issue" ? "issues" : "pull"}/${number}` };
+  const url = ref.object.kind === "discord_request" ? ref.object.sourceMessageUrl
+    : `https://github.com/${repository}/${kind === "issue" ? "issues" : "pull"}/${number}`;
+  return { repository, kind, number, title: title ?? null, url };
+}
+
+export function objectLabel(object: ObjectMeta) {
+  const repo = object.repository.split("/").at(-1);
+  return object.kind === "discord_request" ? `${repo} · Discord` : `${repo}#${object.number}`;
 }
 
 export function noticeDisposition(kind: HumanNotice["kind"], handoff?: Handoff): Pick<HumanNotice, "badge" | "disposition"> {
@@ -65,7 +72,9 @@ export function sanitizeControlPlaneText(value: string, secrets: ReturnType<Buck
   return redactBucketText(value, secrets);
 }
 export function noticeSummary(notice: HumanNotice) {
-  const title = [notice.object.repository + "#" + notice.object.number, plainText(notice.object.title ?? "", 140)].filter(Boolean).join(" ");
+  const { repository, kind, number } = notice.object;
+  const label = kind === "discord_request" ? `${repository} · Discord` : `${repository}#${number}`;
+  const title = [label, plainText(notice.object.title ?? "", 140)].filter(Boolean).join(" ");
   return `${notice.badge} · ${title}\n${conciseText(notice.handoff?.headline ?? notice.summary)}`;
 }
 export function notifySummary(intent: RouteIntent): string | null {

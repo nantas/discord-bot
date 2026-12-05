@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { sanitizeBucketEntry, type BucketEntryDraft, type BucketSecrets } from "./bucket_entries.ts";
+import { ledgerField, migrateBucketLedger, sanitizeBucketEntry, type BucketEntryDraft, type BucketSecrets } from "./bucket_entries.ts";
 import type { EventPointer } from "./relay/pointer.ts";
 import { RelayCursorError, type SequencedEvent } from "./event_relay.ts";
 import { issueFingerprint, stableKey, type Decision, type DispatchEnvelope, type EventIdentity, type IssueState,
@@ -52,10 +52,13 @@ export class EventStore {
   readonly db: DatabaseSync;
   private readonly now: () => number;
   private readonly bucketSecrets: BucketSecrets;
+  private readonly ledgerChannel?: (repository: string) => string | undefined;
 
-  constructor(path: string, consumerId: string, now = Date.now, bucketSecrets: BucketSecrets = () => []) {
+  constructor(path: string, consumerId: string, now = Date.now, bucketSecrets: BucketSecrets = () => [],
+    ledgerChannel?: (repository: string) => string | undefined) {
     this.now = now;
     this.bucketSecrets = bucketSecrets;
+    this.ledgerChannel = ledgerChannel;
     this.db = new DatabaseSync(path);
     try {
       this.db.exec(`
@@ -130,6 +133,9 @@ export class EventStore {
             }
           }
         }
+        const upgraded = !this.db.prepare("PRAGMA table_info(bucket_entry_outbox)").all().some(({ name }) => name === "repository");
+        migrateBucketLedger(this.db);
+        if (upgraded) this.attributeLegacyRoutes();
         this.db.exec(`
           CREATE INDEX IF NOT EXISTS event_inbox_created ON event_inbox(created_at, position);
           CREATE INDEX IF NOT EXISTS event_inbox_outcome_created ON event_inbox(match_outcome, created_at, position);
@@ -141,6 +147,40 @@ export class EventStore {
       this.db.close();
       throw error;
     }
+  }
+
+  private attributeLegacyRoutes() {
+    const legacy = new Map(this.db.prepare(`SELECT key, ${ledgerField("payload", "category")} AS category
+      FROM bucket_entry_outbox WHERE repository IS NULL AND ${ledgerField("payload", "category")} IN ('route', 'discord')`)
+      .all().map(({ key, category }) => [key as string, category]));
+    if (!legacy.size) return;
+    const hasEffects = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transaction_effects'").get();
+    const notify = hasEffects && this.db.prepare("SELECT 1 FROM transaction_effects WHERE key = ? AND kind IN ('discord-send', 'discord-edit')");
+    const candidates = new Map<string, [string, string, number] | null>();
+    const collect = (semanticKey: string, category: string, ref: [string, string, number]) => {
+      const key = stableKey("bucket-entry", semanticKey);
+      if (legacy.get(key) !== category) return;
+      const previous = candidates.get(key);
+      if (previous === null) return;
+      candidates.set(key, previous && previous.some((value, index) => value !== ref[index]) ? null : ref);
+    };
+    for (const row of this.db.prepare("SELECT requestId, payload FROM event_routes").iterate()) {
+      let intent: Partial<RouteIntent>;
+      try { intent = JSON.parse(row.payload as string) as Partial<RouteIntent>; } catch { continue; }
+      const repository = intent?.ref?.repository?.fullName;
+      const kind = intent?.ref?.object?.kind;
+      const number = intent?.ref?.object?.number;
+      if (typeof repository !== "string" || (kind !== "issue" && kind !== "pull_request") ||
+        typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) continue;
+      const ref: [string, string, number] = [repository, kind, number];
+      const delivery = intent.pointer?.deliveryId;
+      if (typeof delivery === "string") collect(`route:${delivery}`, "route", ref);
+      const effect = `notify:${row.requestId}`;
+      if (intent.decision?.action === "NOTIFY" && notify && notify.get(effect)) collect(`discord:${effect}`, "discord", ref);
+    }
+    const attribute = this.db.prepare(`UPDATE bucket_entry_outbox SET repository = ?, object_kind = ?, object_number = ?
+      WHERE key = ? AND (object_kind IS NULL OR object_kind IS ?) AND (object_number IS NULL OR object_number IS ?)`);
+    for (const [key, ref] of candidates) if (ref) attribute.run(...ref, key, ref[1], ref[2]);
   }
 
   close(): void { this.db.close(); }
@@ -401,18 +441,26 @@ export class EventStore {
         .get(routeKey, event.eventKey, intent.requestId, JSON.stringify(intent), intent.decision.action, status, timestamp, timestamp);
       if (result?.requestId !== intent.requestId) return;
       this.queueBucketEntry({ key: `route:${intent.pointer.deliveryId}`, category: "route", transactionId: intent.envelope?.transactionId ?? null,
+        repository: ref.repository.fullName, objectKind: ref.object.kind, objectNumber: ref.object.number,
         eventTime: intent.pointer.receivedAt, text: `${intent.decision.action} · ${ref.repository.fullName} #${ref.object.number} · ${event.name}/${event.action}\n${intent.decision.description ?? ""}` });
     });
   }
 
-  queueBucketEntry({ key, ...entry }: BucketEntryDraft, ready = true) {
+  queueBucketEntry({ key, repository, channelId, objectKind, objectNumber, ...entry }: BucketEntryDraft, ready = true) {
     const payload = JSON.stringify(sanitizeBucketEntry(entry, this.bucketSecrets()));
-    this.db.prepare("INSERT INTO bucket_entry_outbox VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
-      .run(stableKey("bucket-entry", key), payload, Number(ready));
+    this.db.prepare(`INSERT INTO bucket_entry_outbox (key, payload, ready, repository, channel_id, object_kind, object_number)
+      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET
+        repository = coalesce(bucket_entry_outbox.repository, excluded.repository),
+        channel_id = coalesce(bucket_entry_outbox.channel_id, excluded.channel_id),
+        object_kind = coalesce(bucket_entry_outbox.object_kind, excluded.object_kind),
+        object_number = coalesce(bucket_entry_outbox.object_number, excluded.object_number)
+      WHERE bucket_entry_outbox.ready = 0 AND excluded.ready = 0`).run(stableKey("bucket-entry", key), payload, Number(ready),
+        repository ?? null, channelId ?? (repository && this.ledgerChannel?.(repository)) ?? null, objectKind ?? null, objectNumber ?? null);
   }
 
-  completeBucketEntry(key: string) {
-    this.db.prepare("UPDATE bucket_entry_outbox SET ready = 1 WHERE key = ? AND ready = 0").run(stableKey("bucket-entry", key));
+  completeBucketEntry(key: string, channelId: string) {
+    this.db.prepare("UPDATE bucket_entry_outbox SET ready = 1, channel_id = ? WHERE key = ? AND ready = 0")
+      .run(channelId, stableKey("bucket-entry", key));
   }
 
   pendingRoutes(actions: readonly Decision["action"][]): RouteIntent[] {

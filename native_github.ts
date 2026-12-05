@@ -60,7 +60,8 @@ async function appRequest(fetcher: typeof fetch, app: App, path: string, signal:
   return record(await response.json());
 }
 
-export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal, fetcher: typeof fetch = fetch) {
+export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal, fetcher: typeof fetch = fetch,
+  observeReadCredential?: (value: string) => void) {
   let profiles: Record<string, unknown> | undefined;
   try {
     const entry = JSON.parse(readFileSync(join(homedir(), ".pi", "agent", "gh-agent-identity.json"), "utf8"));
@@ -104,7 +105,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     installations.set(repo, executionInstallation);
   }
 
-  // Existing Q&A and polling use short-lived repository-scoped read credentials. The review
+  // Dialogue and polling use short-lived repository-scoped read credentials. The review
   // identity is validated independently and has no access to these compatibility requests.
   const tokens = new Map<string, Promise<Token>>();
   async function mint(repo: string, installation: Installation): Promise<Token> {
@@ -114,6 +115,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     });
     const expiresAt = typeof token?.expires_at === "string" ? Date.parse(token.expires_at) : NaN;
     if (typeof token?.token !== "string" || !token.token || !(expiresAt > Date.now())) throw new Error("GitHub App 凭据无效");
+    observeReadCredential?.(token.token);
     return { value: token.token, expiresAt };
   }
 

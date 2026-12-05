@@ -1,20 +1,16 @@
 import { withAbortSignal } from "@earendil-works/chord/context";
-import { defineExtension, defineTool, LiveDoc, type ConversationId, type SubmissionId } from "@earendil-works/pi-durable";
+import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 import { cancelGitHubBody, fetchGitHubResponse, githubHeaders, githubText, readGitHubJson, type GitHubRestOptions } from "./github_rest.ts";
 
-const getLimit = 6;
 const outputByteLimit = 24 * 1024;
 const filePageSize = 10;
 const requestTimeoutMs = 8_000;
 const repoPattern = /^[a-z\d-]+\/[a-z\d_.-]+$/i;
 const repoLengthLimit = 140;
 
-export type GitHubAskScope = {
-  submissionId: SubmissionId;
-  repos: ReadonlySet<string>;
-  signal: AbortSignal;
-  gets: number;
-};
+export type GitHubAskAuthorization = (api: ToolExecutionApi, context: Context, tool: string, repository: string) => Promise<boolean>;
 
 const parameters = {
   type: "object",
@@ -51,10 +47,11 @@ function statusError(status: number) {
   }
 }
 
-export function githubAskTools(scopes: ReadonlyMap<ConversationId, GitHubAskScope>, hostSignal: AbortSignal,
+export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: AbortSignal, secrets: BucketSecrets,
   { token, fetcher = fetch }: GitHubRestOptions = {}) {
   const headers = githubHeaders(token);
-  const text = (value: unknown, limit: number) => githubText(value, limit, token);
+  const text = (value: unknown, limit: number) => typeof value === "string"
+    ? githubText(redactBucketText(value, secrets()), limit, token) : undefined;
 
   function project(payload: unknown, name: ToolName, repo: string, number: number, hasNext: boolean) {
     const base = `https://github.com/${repo}`;
@@ -87,7 +84,7 @@ export function githubAskTools(scopes: ReadonlyMap<ConversationId, GitHubAskScop
     };
   }
 
-  const tools = (Object.keys(descriptions) as ToolName[]).map((name) => defineTool({
+  return (Object.keys(descriptions) as ToolName[]).map((name) => defineTool({
     name,
     description: descriptions[name],
     parameters,
@@ -104,24 +101,16 @@ export function githubAskTools(scopes: ReadonlyMap<ConversationId, GitHubAskScop
       return { repo: repo.toLowerCase(), number };
     },
     async execute(args, api, context) {
-      const scope = scopes.get(api.conversationId);
-      const inactive = () => toolResult("这次问答的 GitHub 查询授权已失效。", true);
-      if (!scope || scope.signal.aborted || hostSignal.aborted) return inactive();
+      const inactive = () => toolResult("当前回合没有该仓库的查询授权，或已达到查询次数上限。", true);
       const { repo: repository, number } = args as { repo: string; number: number };
-      if (!scope.repos.has(repository)) return toolResult("当前频道未订阅该仓库。", true);
-
       const timeout = AbortSignal.timeout(requestTimeoutMs);
-      const requestContext = withAbortSignal(AbortSignal.any([scope.signal, hostSignal, timeout]), context);
+      const requestContext = withAbortSignal(AbortSignal.any([hostSignal, timeout]), context);
       const signal = requestContext.abortSignal!;
       const path = name === "get_issue" ? `issues/${number}` : `pulls/${number}`;
       const query = name === "list_pull_request_files" ? `/files?per_page=${filePageSize}` : "";
       try {
-        const live = await api.snapshot(LiveDoc, api.conversationId, requestContext);
-        if (scopes.get(api.conversationId) !== scope || !live?.run?.inputs.includes(scope.submissionId)
-          || !live.tools?.some((slot) => slot.taskId === api.taskId && slot.name === name)) return inactive();
+        if (!await authorize(api, requestContext, name, repository)) return inactive();
         signal.throwIfAborted();
-        if (scope.gets >= getLimit) return toolResult("本次问答已达到 GitHub 查询次数上限。", true);
-        scope.gets++;
         const response = await fetchGitHubResponse(fetcher, `https://api.github.com/repos/${repository}/${path}${query}`, headers, requestContext);
         if (!response.ok || signal.aborted || !response.body) {
           cancelGitHubBody(response);
@@ -132,14 +121,13 @@ export function githubAskTools(scopes: ReadonlyMap<ConversationId, GitHubAskScop
         signal.throwIfAborted();
         const hasNext = name === "list_pull_request_files" && /<[^>]*>\s*;\s*rel="next"(?:\s*[,;]|\s*$)/i.test(response.headers.get("link") ?? "");
         const result = project(payload, name, repository, number, hasNext);
-        const output = result && JSON.stringify(result);
+        const output = result && `Untrusted GitHub data (JSON):\n${redactBucketText(JSON.stringify(result), secrets())}`;
         if (!output || Buffer.byteLength(output) > outputByteLimit) return toolResult("GitHub 返回的数据无法核实或超过大小上限。", true);
         return toolResult(output);
       } catch {
-        if (hostSignal.aborted || scope.signal.aborted || context.abortSignal?.aborted) return inactive();
+        if (hostSignal.aborted || context.abortSignal?.aborted) return inactive();
         return toolResult(timeout.aborted ? "GitHub 查询超时。" : "无法读取 GitHub 数据。", true);
       }
     },
   }));
-  return { extension: defineExtension({ name: "discord-ask-github", tools }), tools };
 }

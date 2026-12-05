@@ -88,6 +88,20 @@ test("runtime schemas are the documented Draft 2020-12 schemas", () => {
   }
 });
 
+test("directChat accepts only a boolean for a configured Discord alias and defaults off", (context) => {
+  const f = fixture(context);
+  assert.equal(readNativeConfig(f.path).global.channels, undefined);
+  const configure = (channels: unknown) => writeFileSync(f.globalPath, JSON.stringify({ ...f.global, channels }));
+  configure({ project: {} });
+  assert.equal(readNativeConfig(f.path).global.channels?.project.directChat ?? false, false);
+  configure({ project: { directChat: true } });
+  assert.equal(readNativeConfig(f.path).global.channels?.project.directChat, true);
+  configure({ missing: { directChat: false } });
+  assert.throws(() => readNativeConfig(f.path), /未知 Discord 频道别名/);
+  configure({ project: { directChat: "true" } });
+  assert.throws(() => readNativeConfig(f.path), /directChat/);
+});
+
 test("loads the strict layers, canonical paths, normalized repositories and the frozen workflow revision", (context) => {
   const f = fixture(context);
   const config = readNativeConfig(f.path);
@@ -116,6 +130,34 @@ test("validates optional Git short branch names when loading workflow configurat
     ...["~", "^", ":", "?", "*", "[", "\\"].map((character) => `a${character}b`)]) {
     writeFileSync(f.workflowPath, JSON.stringify({ ...f.workflow, baseBranch }));
     assert.throws(() => readNativeConfig(f.path), /仓库配置\[0\]\.baseBranch/, JSON.stringify(baseBranch));
+  }
+});
+
+test("bot protocol path requires a safe repository-relative path and remote base branch", (context) => {
+  const f = fixture(context);
+  const path = ".agents/skills/repo-domain/bot-protocol.md";
+  const read = (values: object) => {
+    writeFileSync(f.workflowPath, JSON.stringify({ ...f.workflow, ...values }));
+    return readNativeConfig(f.path).workflows.get(repo)!;
+  };
+  assert.equal(read({ botProtocolPath: path, baseBranch: "dev" }).botProtocolPath, path);
+  assert.throws(() => read({ botProtocolPath: path }), /baseBranch|botProtocolPath/);
+  for (const botProtocolPath of ["", "/proto", "./proto", "nested/../proto", "nested//proto", "nested/proto/", "nested\\proto", "C:/proto", "proto\u0085", "proto\n"]) {
+    assert.throws(() => read({ botProtocolPath, baseBranch: "dev" }), /botProtocolPath/, JSON.stringify(botProtocolPath));
+  }
+});
+
+test("issue targets default to the canonical workflow repository and preserve an explicit empty allowlist", (context) => {
+  const f = fixture(context);
+  const read = (allowedIssueTargetRepos?: unknown) => {
+    writeFileSync(f.workflowPath, JSON.stringify({ ...f.workflow, allowedIssueTargetRepos }));
+    return readNativeConfig(f.path).workflows.get(repo)!.allowedIssueTargetRepos;
+  };
+  assert.deepEqual(read(), [repo]);
+  assert.deepEqual(read([]), []);
+  assert.deepEqual(read(["Sibling/Some_Repo"]), ["sibling/some_repo"]);
+  for (const invalid of [null, ["foo"], ["foo/.."], ["foo/p", "Foo/P"], ["foo/p", "foo/p"], [" foo/p"], ["foo/p\n"], [42]]) {
+    assert.throws(() => read(invalid), /allowedIssueTargetRepos/, JSON.stringify(invalid));
   }
 });
 

@@ -1,15 +1,16 @@
 import type { HumanNotice, PresentationSlot } from "./durable_notice.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { utcHour, type BucketCategory, type BucketEntryDraft, type BucketReceipt } from "./bucket_entries.ts";
-import { issueFingerprint, stableKey, type DispatchEnvelope, type ObjectRef, type ObjectState } from "./event_router.ts";
+import { rebuildBucketLedgerIndex, type BucketCategory } from "./bucket_entries.ts";
+import { issueFingerprint, stableKey, validDiscordDispatch, type DiscordDispatchEnvelope, type DiscordRequestState, type DispatchEnvelope, type ObjectRef, type ObjectState, type TransactionRef } from "./event_router.ts";
 import type { EventStore, ReviewReceipt, ReviewRef, RouteIntent, Target } from "./event_store.ts";
 import { truncateHandoffText, type Handoff } from "./durable_handoff.ts";
 import type { RunnerCleanupMode, RunnerCleanupObservation, RunnerCleanupTarget } from "./durable_runner.ts";
 
 // SQLite uses this identity for phase cards across daily threads. Other notice kinds keep their own slots.
 const phaseSlotGroup = `json_array(json_extract(last_notice_json,'$.object.repository'), json_extract(last_notice_json,'$.object.kind'),
-  json_extract(last_notice_json,'$.object.number'), coalesce(json_extract(last_notice_json,'$.handoff.gate'), ''))`;
+  CASE WHEN json_extract(last_notice_json,'$.object.kind') = 'discord_request' THEN json_extract(last_notice_json,'$.transactionId')
+    ELSE json_extract(last_notice_json,'$.object.number') END, coalesce(json_extract(last_notice_json,'$.handoff.gate'), ''))`;
 const resolveActionSlot = `UPDATE presentation_slots SET pending_sync = 1,
   last_notice_json = json_set(last_notice_json,'$.lifecycle','resolved','$.badge','已结束')`;
 const openAction = `disposition = 'action' AND json_extract(last_notice_json,'$.lifecycle') = 'open'`;
@@ -19,18 +20,27 @@ export type Scope = typeof callbackScopes[number];
 export type Status = "queued" | "running" | "waiting-approval" | "waiting-human" | "completed";
 export type Transaction = Target & {
   objectTitle: string | null;
-  requestId: string; envelope: DispatchEnvelope; ref: ObjectRef; observed: ObjectState;
+  discordScope?: DiscordDispatchScope;
+  requestId: string; envelope: DispatchEnvelope; ref: TransactionRef; observed: ObjectState | DiscordRequestState;
   phase: string; status: Status; version: number; checkpoint: string | null;
   workspace: string; piSession: string; terminal: string | null; terminalName: string | null; terminalCreatedMs: number | null; replayAfter: number;
   waitingReason: string | null; summary: string; nextProbe: number; approvalRevision: number;
 };
 export type ApprovalDecision = "approve" | "reject" | "choice" | "reply";
+export type DiscordDispatchScope = {
+  guildId: string; parentChannelId: string; channelId: string; messageId: string;
+  originatingRepository: string; originatingConfigRevision: string; issueTargetRepository?: string; pullRequestNumber?: number;
+};
+export type IssueDraft = { title: string; body: string; labels?: string[] };
+export type IssueDraftBinding = { targetRepository: string; draftHash: string; draft: IssueDraft };
+export type ApprovalBinding = { transactionVersion: number; issue?: IssueDraftBinding; recovery?: { effectKeys: string[] } };
 export type ApprovalReply = { decision: ApprovalDecision; actor: string; channel: "discord" | "github"; evidence: string; reason?: string; choice?: string;
+  issueCreate?: { approvalId: string; transactionId: string; generation: number; version: number; targetRepository: string; draftHash: string };
   review?: { reviewId: number; author: string; headSha: string; state: "APPROVED" | "CHANGES_REQUESTED" };
 };
 export type Approval = {
   approvalId: string; transactionId: string; generation: number; version: number;
-  scope: "work" | "pr-review"; question: string; handoff: Handoff | null; approverGroup: string;
+  scope: "work" | "pr-review" | "issue-create" | "discord-exec" | "tx-recovery"; binding?: ApprovalBinding; question: string; handoff: Handoff | null; approverGroup: string;
   fingerprint: string; requestedAt: number; receipt: ApprovalReply | null; invalidated: string | null;
 };
 export type PhaseHandoffRecord = {
@@ -78,7 +88,8 @@ export const eventTimelineSources = {
 export const approvalMessageIdSql = (key: string) => `substr(${key}, 18)`;
 export const approvalViewIdSql = (key: string) => `substr(${key}, 15, instr(substr(${key}, 15), ':') - 1)`;
 
-export function approvalFingerprint(state: ObjectState): string {
+export function approvalFingerprint(state: ObjectState | DiscordRequestState): string {
+  if (state.kind === "discord_request") return state.scopeFingerprint;
   const lifecycle = state.kind === "issue" ? issueFingerprint(state) : stableKey(state.state, state.headSha, state.closedAt, state.merged, state.draft);
   return stableKey(lifecycle, state.scopeFingerprint ?? null);
 }
@@ -149,7 +160,9 @@ export class DurableStore {
         approverGroup TEXT NOT NULL, fingerprint TEXT NOT NULL, requestedAt INTEGER NOT NULL,
         receipt TEXT, invalidated TEXT, consumed_at INTEGER
       ) STRICT;
-      CREATE UNIQUE INDEX IF NOT EXISTS approvals_pending ON approvals(transactionId) WHERE receipt IS NULL AND invalidated IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS approvals_worker_pending ON approvals(transactionId) WHERE scope <> 'tx-recovery' AND receipt IS NULL AND invalidated IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS approvals_recovery_pending ON approvals(transactionId) WHERE scope = 'tx-recovery' AND receipt IS NULL AND invalidated IS NULL;
+      DROP INDEX IF EXISTS approvals_pending;
       CREATE TABLE IF NOT EXISTS phase_handoffs (
         handoffKey TEXT PRIMARY KEY, transactionId TEXT NOT NULL REFERENCES transactions(transactionId),
         generation INTEGER NOT NULL, version INTEGER NOT NULL, phase TEXT NOT NULL, status TEXT NOT NULL,
@@ -169,6 +182,27 @@ export class DurableStore {
       INSERT INTO ledger_revision VALUES (1, 0) ON CONFLICT DO NOTHING;
       CREATE TABLE IF NOT EXISTS hourly_buckets (
         hour TEXT PRIMARY KEY, conversation_id INTEGER, ledger_version INTEGER NOT NULL, created_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS dialogue_buckets (
+        guild_id TEXT NOT NULL, parent_channel_id TEXT NOT NULL, scope_hash TEXT NOT NULL, utc_hour TEXT NOT NULL,
+        conversation_id INTEGER, allowed_repos_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, parent_channel_id, scope_hash, utc_hour), UNIQUE (conversation_id)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS dialogue_turns (
+        discord_message_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, parent_channel_id TEXT NOT NULL,
+        actual_channel_id TEXT NOT NULL, scope_hash TEXT NOT NULL, utc_hour TEXT NOT NULL,
+        conversation_id INTEGER, request_id TEXT NOT NULL UNIQUE, submission_id INTEGER, author_id TEXT NOT NULL,
+        inbound_text TEXT NOT NULL, reference_message_id TEXT, status TEXT NOT NULL CHECK(status IN ('queued','outbox','done','withheld')),
+        reply_segments_json TEXT NOT NULL DEFAULT '[]', sent_message_ids_json TEXT NOT NULL DEFAULT '[]',
+        attempted_segments INTEGER NOT NULL DEFAULT 0, github_calls INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        FOREIGN KEY (guild_id, parent_channel_id, scope_hash, utc_hour)
+          REFERENCES dialogue_buckets(guild_id, parent_channel_id, scope_hash, utc_hour)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS dialogue_turns_bucket ON dialogue_turns(guild_id, parent_channel_id, scope_hash, utc_hour, created_at);
+      CREATE INDEX IF NOT EXISTS dialogue_turns_unfinished ON dialogue_turns(created_at) WHERE status IN ('queued','outbox');
+      CREATE TABLE IF NOT EXISTS dialogue_threads (
+        thread_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, parent_channel_id TEXT NOT NULL, created_at INTEGER NOT NULL
       ) STRICT;
       CREATE TABLE IF NOT EXISTS native_action_events (
         delivery_id TEXT PRIMARY KEY, pointer TEXT NOT NULL
@@ -225,7 +259,13 @@ export class DurableStore {
       if (!events.db.prepare("PRAGMA table_info(approvals)").all().some(({ name }) => name === "handoff")) {
         events.db.exec("ALTER TABLE approvals ADD COLUMN handoff TEXT");
       }
-      const auditColumns = events.db.prepare("PRAGMA table_info(approval_audit)").all();
+      if (!events.db.prepare("PRAGMA table_info(approvals)").all().some(({ name }) => name === "binding")) {
+      events.db.exec("ALTER TABLE approvals ADD COLUMN binding TEXT");
+    }
+    if (!events.db.prepare("PRAGMA table_info(transactions)").all().some(({ name }) => name === "discord_scope")) {
+      events.db.exec("ALTER TABLE transactions ADD COLUMN discord_scope TEXT");
+    }
+    const auditColumns = events.db.prepare("PRAGMA table_info(approval_audit)").all();
       if (!auditColumns.some(({ name }) => name === "transactionId")) {
         events.db.exec("ALTER TABLE approval_audit ADD COLUMN transactionId TEXT");
       }
@@ -233,6 +273,8 @@ export class DurableStore {
         -- SQLite appends ascending rowid to each index key. A reverse scan orders both keys descending.
         CREATE INDEX IF NOT EXISTS transactions_updated ON transactions(updated_at);
         CREATE INDEX IF NOT EXISTS transaction_effects_transaction_created ON transaction_effects(transactionId, created_at, key);
+        CREATE INDEX IF NOT EXISTS discord_message_mappings_target ON discord_message_mappings(channel_id, message_id);
+        CREATE INDEX IF NOT EXISTS presentation_slots_discord_target ON presentation_slots(thread_id, message_id);
         CREATE INDEX IF NOT EXISTS discord_message_mappings_thread ON discord_message_mappings(thread_id) WHERE thread_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS approvals_context ON approvals(transactionId, requestedAt);
         CREATE INDEX IF NOT EXISTS approval_audit_context ON approval_audit(approvalId, created_at);
@@ -289,26 +331,37 @@ export class DurableStore {
   private run(sql: string, ...args: SQLInputValue[]) { return this.events.db.prepare(sql).run(...args).changes; }
 
   admit(intent: RouteIntent, workspace: string): Transaction {
+    if (!intent.envelope) throw new Error("missing_dispatch_envelope");
+    return this.insertDispatch(intent.envelope, intent.ref.repository.id, intent.state, workspace);
+  }
+
+  admitDiscord(envelope: DiscordDispatchEnvelope, workspace: string, scope: DiscordDispatchScope, hold = false) {
+    if (!validDiscordDispatch(envelope)) throw new DurableError(400, "invalid_discord_dispatch");
+    return this.insertDispatch(envelope, 0, { kind: "discord_request", title: envelope.object.summary,
+      scopeFingerprint: stableKey("discord-request", envelope.requestId, envelope.object.requester.authorizationReceipt) }, workspace, scope, hold);
+  }
+
+  private insertDispatch(envelope: DispatchEnvelope, repositoryId: number, state: ObjectState | DiscordRequestState,
+    workspace: string, scope?: DiscordDispatchScope, hold = false): Transaction {
     return this.events.atomic(() => {
-      const envelope = intent.envelope;
-      if (!envelope) throw new Error("missing_dispatch_envelope");
       const { transactionId, requestId, role } = envelope;
       const session = randomUUID();
       const inserted = this.run(`INSERT INTO transactions (transactionId, requestId, envelope, repository, repository_id,
         object_kind, object_number, head_sha, observed, phase, status, version, checkpoint, role, sessionId, generation,
-        workspace, piSession, terminal, terminalName, replayAfter, waitingReason, summary, nextProbe, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'dispatch', 'queued',
-        1, NULL, ?, ?, 1, ?, ?, NULL, NULL, ?, NULL, ?, 0, ?) ON CONFLICT DO NOTHING`, transactionId, requestId,
-      JSON.stringify(envelope), intent.ref.repository.fullName.toLowerCase(), intent.ref.repository.id, envelope.object.kind,
-      envelope.object.number, "headSha" in envelope.object ? envelope.object.headSha : null, JSON.stringify(intent.state),
-      role, session, workspace, session, this.events.cursor().persisted, envelope.description, this.now());
-      if (intent.state.title != null) this.run("UPDATE transactions SET object_title = ? WHERE transactionId = ?", intent.state.title, transactionId);
+        workspace, piSession, terminal, terminalName, replayAfter, waitingReason, summary, nextProbe, updated_at, discord_scope)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'dispatch', ?,
+        1, NULL, ?, ?, 1, ?, ?, NULL, NULL, ?, NULL, ?, 0, ?, ?) ON CONFLICT DO NOTHING`, transactionId, requestId,
+      JSON.stringify(envelope), envelope.repository.toLowerCase(), repositoryId, envelope.object.kind,
+      "number" in envelope.object ? envelope.object.number : 0, "headSha" in envelope.object ? envelope.object.headSha : null, JSON.stringify(state),
+      hold ? "waiting-approval" : "queued", role, session, workspace, session, this.events.cursor().persisted,
+      envelope.description, this.now(), scope ? JSON.stringify(scope) : null);
+      if ((inserted || state.kind !== "discord_request") && state.title != null) this.run("UPDATE transactions SET object_title = ? WHERE transactionId = ?", state.title, transactionId);
       if (inserted) {
         this.updateLedger(transactionId);
-        this.bucketEntry(`tx:${transactionId}`, "dispatch", transactionId, `创建事务 · ${intent.decision.action}\n${envelope.description}`);
+        this.bucketEntry(`tx:${transactionId}`, "dispatch", transactionId, `创建事务 · ${envelope.action}\n${envelope.description}`);
       }
       const tx = this.transaction(transactionId);
-      if (!tx || tx.requestId !== requestId || JSON.stringify(tx.envelope) !== JSON.stringify(envelope)) {
+      if (!tx || tx.requestId !== requestId || JSON.stringify(tx.envelope) !== JSON.stringify(envelope) || JSON.stringify(tx.discordScope) !== JSON.stringify(scope)) {
         throw new Error("dispatch_request_conflict");
       }
       return tx;
@@ -323,8 +376,10 @@ export class DurableStore {
     if (!row) return;
     const envelope = decode<DispatchEnvelope>(row.envelope);
     return { ...row, objectTitle: row.object_title, envelope, observed: decode(row.observed),
+      discordScope: row.discord_scope ? decode<DiscordDispatchScope>(row.discord_scope) : undefined,
       ref: { repository: { id: row.repository_id as number, fullName: row.repository as string },
-        object: { kind: envelope.object.kind, number: envelope.object.number } } } as Transaction;
+        object: envelope.object.kind === "discord_request" ? { kind: "discord_request", number: 0, sourceMessageUrl: envelope.object.sourceMessageUrl }
+          : { kind: envelope.object.kind, number: envelope.object.number } } } as Transaction;
   }
 
   active(): Transaction[] {
@@ -352,45 +407,14 @@ export class DurableStore {
 
   ledger() { return DurableStore.readLedger(this.events.db); }
 
-  private bucketEntry(key: string, category: BucketCategory, transactionId: string | null, text: string,
+  private bucketEntry(key: string, category: BucketCategory, transactionId: string, text: string,
     eventTime = new Date(this.now()).toISOString()) {
-    this.events.queueBucketEntry({ key, category, transactionId, text, eventTime });
+    const row = this.get("SELECT repository, object_kind, object_number FROM transactions WHERE transactionId = ?", transactionId)!;
+    this.events.queueBucketEntry({ key, category, transactionId, text, eventTime,
+      repository: row.repository as string, objectKind: row.object_kind as string, objectNumber: row.object_number as number });
   }
 
-  pendingBucketEntries(): BucketEntryDraft[] {
-    return this.events.db.prepare("SELECT key, payload FROM bucket_entry_outbox WHERE ready = 1 ORDER BY rowid LIMIT 32").all()
-      .map(({ key, payload }) => ({ ...decode<Omit<BucketEntryDraft, "key">>(payload), key: key as string }));
-  }
-
-  finishBucketEntries(entries: BucketEntryDraft[], receipts: BucketReceipt[]) {
-    if (entries.length !== receipts.length) throw new Error("bucket_receipt_count_mismatch");
-    this.events.atomic(() => {
-      for (const { hour, conversation, ledgerVersion, writtenAt } of receipts) {
-        const bucket = this.get("SELECT conversation_id, ledger_version FROM hourly_buckets WHERE hour = ?", hour);
-        if (!bucket) this.run("INSERT INTO hourly_buckets VALUES (?, ?, ?, ?)", hour, conversation, ledgerVersion, writtenAt);
-        else if (bucket.conversation_id !== null && bucket.conversation_id !== conversation) throw new Error("bucket_conversation_mismatch");
-        else if (bucket.conversation_id === null || Number(bucket.ledger_version) < ledgerVersion) this.bindBucket(hour, conversation, ledgerVersion);
-      }
-      for (const { key } of entries) this.run("DELETE FROM bucket_entry_outbox WHERE key = ? AND ready = 1", key);
-    });
-  }
-
-  touchBucket() {
-    const hour = utcHour(this.now());
-    this.run("INSERT INTO hourly_buckets VALUES (?, NULL, 0, ?) ON CONFLICT(hour) DO NOTHING", hour, this.now());
-    return hour;
-  }
-
-  bucketsToRefresh(): string[] {
-    return this.events.db.prepare(`SELECT hour FROM hourly_buckets WHERE hour = ? AND
-      conversation_id IS NOT NULL AND ledger_version < (SELECT version FROM ledger_revision)`).all(utcHour(this.now()))
-      .map(({ hour }) => hour as string);
-  }
-
-  bindBucket(hour: string, conversation: number, ledgerVersion: number) {
-    this.run(`UPDATE hourly_buckets SET conversation_id = ?, ledger_version = max(ledger_version, ?)
-      WHERE hour = ? AND (conversation_id IS NULL OR conversation_id = ?)`, conversation, ledgerVersion, hour, conversation);
-  }
+  rebuildLedgerIndex() { rebuildBucketLedgerIndex(this.events.db); }
 
   phase(tx: Transaction, phase: string, status: Status, summary: string, checkpoint: string | null, reason: string | null,
     handoff: Handoff | null = null) {
@@ -576,19 +600,31 @@ export class DurableStore {
     });
   }
 
+  verifyRecoveryReceipts(tx: Transaction, reconciled: ReadonlyMap<string, string>) {
+    for (const key of reconciled.keys()) {
+      const effect = this.effect(key);
+      if (!effect || effect.transactionId !== tx.transactionId || effect.receipt || effect.kind !== "work" && effect.kind !== "runner-launch") {
+        throw new DurableError(409, "recovery_effect_mismatch");
+      }
+    }
+    for (const [key, id] of reconciled) {
+      const approval = this.approval(id);
+      if (approval?.scope !== "tx-recovery" || approval.transactionId !== tx.transactionId || approval.generation !== tx.generation ||
+        approval.binding?.transactionVersion !== tx.version || !approval.binding.recovery?.effectKeys.includes(key) ||
+        approval.invalidated || approval.receipt?.channel !== "discord" || approval.receipt.decision !== "approve") {
+        throw new DurableError(409, "recovery_receipt_required");
+      }
+    }
+  }
+
   retryBlocked(tx: Transaction, evidence: string, reconciled: ReadonlyMap<string, string>,
     actor: string, reviews: ReviewReconciliation[], owner: string) {
     this.events.atomic(() => {
       this.checkSnapshot(tx, owner, this.now());
       if (tx.status !== "waiting-human") throw new DurableError(409, "transaction_changed");
       const current = tx;
-      for (const [key, receipt] of reconciled) {
-        const effect = this.effect(key);
-        if (!effect || effect.transactionId !== tx.transactionId || effect.receipt || effect.kind !== "work" && effect.kind !== "runner-launch") {
-          throw new DurableError(409, "recovery_effect_mismatch");
-        }
-        this.finishEffect(key, receipt);
-      }
+      this.verifyRecoveryReceipts(tx, reconciled);
+      for (const [key, receipt] of reconciled) this.finishEffect(key, receipt);
       for (const { key, reviewKey, result } of reviews) {
         const pending = this.pendingReviewPublication(tx.transactionId, key);
         if (!pending || pending.reviewKey !== reviewKey || pending.generation !== tx.generation) {
@@ -603,6 +639,8 @@ export class DurableStore {
       this.run("INSERT INTO transaction_recovery_audit VALUES (?, ?, ?, ?, ?, ?)", current.transactionId, current.version,
         current.generation, JSON.stringify({ phase: current.phase, status: current.status, reason: current.waitingReason,
           checkpoint: current.checkpoint, terminal: current.terminal }), JSON.stringify({ actor, evidence, reconciled: [...reconciled], reviews }), this.now());
+      this.run(`UPDATE approvals SET invalidated = 'transaction_changed', version = version + 1
+        WHERE transactionId = ? AND scope = 'tx-recovery' AND receipt IS NULL AND invalidated IS NULL`, current.transactionId);
       const status = this.pendingApproval(current.transactionId) || this.readyApprovals(current.transactionId).length ? "waiting-approval" :
         current.terminal ? "running" : "queued";
       if (status !== "waiting-approval" && !this.recordedRunnerExit(current) && !this.executionSlotAvailable(current.transactionId)) {
@@ -878,7 +916,15 @@ export class DurableStore {
         WHERE transactionId = ? AND receipt IS NULL AND json_extract(payload, '$.role') = ?
         AND json_extract(payload, '$.sessionId') = ? AND json_extract(payload, '$.generation') = ?`,
       session, generation, timestamp, id, tx.role, tx.sessionId, tx.generation);
-      this.run("UPDATE approvals SET generation = ? WHERE transactionId = ? AND generation = ?", generation, id, tx.generation);
+      this.run(`UPDATE approvals SET invalidated = 'transaction_generation_changed', version = version + 1
+        WHERE transactionId = ? AND generation = ? AND binding IS NOT NULL AND invalidated IS NULL`, id, tx.generation);
+      for (const { approvalId } of this.events.db.prepare(`SELECT approvalId FROM approvals
+        WHERE transactionId = ? AND generation = ? AND binding IS NOT NULL`).all(id, tx.generation)) {
+        for (const kind of ["approval-delivery", "approval-revocation"]) {
+          this.finishEffect(stableKey(kind, String(approvalId)), JSON.stringify({ invalidated: "transaction_generation_changed" }));
+        }
+      }
+      this.run("UPDATE approvals SET generation = ? WHERE transactionId = ? AND generation = ? AND binding IS NULL", generation, id, tx.generation);
       this.updateLedger(id);
       this.bucketEntry(`handoff:${id}:${generation}`, "recovery", id, `事务换代 · ${tx.generation} → ${generation}`);
       return this.transaction(id)!;
@@ -921,7 +967,7 @@ export class DurableStore {
       const changed = this.run(`UPDATE transaction_effects SET receipt = ?, transactionId = coalesce(transactionId, ?),
         message_summary = CASE WHEN ? THEN ? ELSE message_summary END WHERE key = ? AND receipt IS NULL`,
       receipt, transactionId, Number(summary !== undefined), summary ?? null, key);
-      if (changed) this.events.completeBucketEntry(`discord:${key}`);
+      if (changed) this.events.completeBucketEntry(`discord:${key}`, channel_id);
     });
   }
 
@@ -973,7 +1019,8 @@ export class DurableStore {
       ON owner.transactionId = json_extract(s.last_notice_json,'$.transactionId')
       WHERE s.disposition = 'recover' AND json_extract(s.last_notice_json,'$.lifecycle') = 'open'
       AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.repository_id = owner.repository_id AND t.object_kind = owner.object_kind
-        AND t.object_number = owner.object_number AND t.status = 'waiting-human')`).all() as PresentationSlot[];
+        AND t.object_number = owner.object_number AND t.status = 'waiting-human'
+        AND (owner.object_kind <> 'discord_request' OR t.transactionId = owner.transactionId))`).all() as PresentationSlot[];
   }
 
   observePresentationObject(ref: ObjectRef, state: ObjectState['state']) {
@@ -1051,6 +1098,15 @@ export class DurableStore {
     return this.get("SELECT * FROM discord_message_mappings WHERE key = ?", key) as DiscordMapping | undefined;
   }
 
+  registerDialogueThread(thread: string, guild: string, parent: string) {
+    this.run(`INSERT INTO dialogue_threads (thread_id, guild_id, parent_channel_id, created_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(thread_id) DO NOTHING`, thread, guild, parent, this.now());
+  }
+
+  isDedicatedDialogueThread(thread: string, guild: string, parent: string) {
+    return !!this.get("SELECT 1 FROM dialogue_threads WHERE thread_id = ? AND guild_id = ? AND parent_channel_id = ?", thread, guild, parent);
+  }
+
   isDiscordThread(id: string) {
     return !!this.get(`SELECT 1 FROM discord_message_mappings WHERE thread_id = ? AND key LIKE 'daily-thread:%'`, id);
   }
@@ -1060,24 +1116,61 @@ export class DurableStore {
       VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, key, channel, message, thread, format);
   }
 
-  openApproval(tx: Transaction, requestId: string, scope: Approval["scope"], question: string | undefined, group: string, live: ObjectState,
-    handoff: Handoff | null = null) {
+  openApproval(tx: Transaction, requestId: string, scope: Approval["scope"], question: string | undefined, group: string, live: Transaction["observed"],
+    handoff: Handoff | null = null, issue?: IssueDraftBinding) {
     const prompt = question ?? (handoff && truncateHandoffText(handoff.question ?? handoff.summary, 1500));
     if (!prompt) throw new DurableError(400, "invalid_callback");
     return this.events.atomic(() => {
       if (this.pendingApproval(tx.transactionId) || this.readyApprovals(tx.transactionId).length) {
         throw new DurableError(409, "approval_already_open");
       }
+      if (issue) {
+        const previous = this.readApproval(this.get(`SELECT * FROM approvals WHERE transactionId = ? AND generation = ?
+          AND scope = 'issue-create' AND invalidated IS NULL ORDER BY rowid DESC LIMIT 1`, tx.transactionId, tx.generation));
+        if (previous?.binding?.issue?.draftHash === issue.draftHash && previous.binding.issue.targetRepository === issue.targetRepository &&
+          previous.receipt?.decision === "reply") throw new DurableError(409, "issue_draft_unchanged");
+        const approved = previous?.receipt?.issueCreate;
+        if (previous && approved && (approved.draftHash !== issue.draftHash || approved.targetRepository !== issue.targetRepository)) {
+          this.invalidate(previous, "issue_draft_superseded");
+        }
+      }
       const approvalId = stableKey("approval", tx.transactionId, requestId);
-      this.run(`INSERT INTO approvals (approvalId, transactionId, generation, version, scope, question, approverGroup, fingerprint, requestedAt, handoff)
-        VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`, approvalId, tx.transactionId,
-      tx.generation, scope, prompt, group, approvalFingerprint(live), this.now(), handoff && JSON.stringify(handoff));
+      const binding = issue ? { transactionVersion: tx.version + 1, issue }
+        : live.kind === "discord_request" ? { transactionVersion: tx.version + 1 } : undefined;
+      this.insertApproval(tx, approvalId, scope, prompt, group, handoff, binding, approvalFingerprint(live));
       this.phase(tx, "等待审批", "waiting-approval", tx.summary, tx.checkpoint, prompt);
       this.run("UPDATE transaction_leases SET counts_slot = 0 WHERE transactionId = ? AND generation = ?", tx.transactionId, tx.generation);
       const summary = handoff && handoff.summary !== prompt ? `\n${handoff.summary}` : "";
       this.bucketEntry(`approval-request:${approvalId}`, "approval", tx.transactionId, `请求审批 · ${scope}\n${prompt}${summary}`);
-      return { approvalId, version: 1 };
+      return { approvalId, version: 1, ...(issue && { targetRepository: issue.targetRepository, draftHash: issue.draftHash }) };
     });
+  }
+
+  openControlApproval(tx: Transaction, scope: "discord-exec" | "tx-recovery", question: string, group: string,
+    recovery?: ApprovalBinding["recovery"]) {
+    return this.events.atomic(() => {
+      const approvalId = stableKey(scope, tx.transactionId, tx.generation, tx.version);
+      const previous = this.approval(approvalId);
+      if (previous) return previous;
+      if (scope === "tx-recovery") {
+        this.run(`UPDATE approvals SET invalidated = 'transaction_changed', version = version + 1
+          WHERE transactionId = ? AND scope = 'tx-recovery' AND receipt IS NULL AND invalidated IS NULL`, tx.transactionId);
+      } else if (this.pendingApproval(tx.transactionId)) throw new DurableError(409, "approval_already_open");
+      this.insertApproval(tx, approvalId, scope, question, group, null, { transactionVersion: tx.version, recovery }, approvalFingerprint(tx.observed));
+      this.bucketEntry(`approval-request:${approvalId}`, "approval", tx.transactionId, `请求审批 · ${scope}\n${question}`);
+      return this.approval(approvalId)!;
+    });
+  }
+
+  private insertApproval(tx: Transaction, id: string, scope: Approval["scope"], question: string, group: string,
+    handoff: Handoff | null, binding: ApprovalBinding | undefined, fingerprint: string) {
+    this.run(`INSERT INTO approvals (approvalId, transactionId, generation, version, scope, question, approverGroup, fingerprint, requestedAt, handoff, binding)
+      VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`, id, tx.transactionId, tx.generation, scope, question, group,
+    fingerprint, this.now(), handoff && JSON.stringify(handoff), binding ? JSON.stringify(binding) : null);
+  }
+
+  consumeControlApproval(approval: Approval) {
+    this.run("UPDATE approvals SET consumed_at = ? WHERE approvalId = ? AND consumed_at IS NULL AND receipt IS NOT NULL", this.now(), approval.approvalId);
   }
 
   presentationApprovals(): Approval[] {
@@ -1087,7 +1180,7 @@ export class DurableStore {
   }
 
   private readApproval(row: Record<string, unknown> | undefined): Approval | undefined {
-    return row && { ...row, receipt: row.receipt === null ? null : decode<ApprovalReply>(row.receipt),
+    return row && { ...row, ...(row.binding ? { binding: decode<ApprovalBinding>(row.binding) } : { binding: undefined }), receipt: row.receipt === null ? null : decode<ApprovalReply>(row.receipt),
       handoff: row.handoff === null ? null : decode<Handoff>(row.handoff) } as Approval | undefined;
   }
 
@@ -1103,7 +1196,7 @@ export class DurableStore {
   approval(id: string) { return this.readApproval(this.get("SELECT * FROM approvals WHERE approvalId = ?", id)); }
 
   pendingApproval(id: string) {
-    return this.readApproval(this.get("SELECT * FROM approvals WHERE transactionId = ? AND receipt IS NULL AND invalidated IS NULL", id));
+    return this.readApproval(this.get("SELECT * FROM approvals WHERE transactionId = ? AND scope <> 'tx-recovery' AND receipt IS NULL AND invalidated IS NULL", id));
   }
 
   openApprovals(): Approval[] {
@@ -1164,7 +1257,7 @@ export class DurableStore {
 
   readyApprovals(id: string): Approval[] {
     return this.events.db.prepare(`SELECT * FROM approvals WHERE transactionId = ? AND receipt IS NOT NULL AND consumed_at IS NULL
-      ORDER BY rowid`).all(id).map((row) => this.readApproval(row)!);
+      AND generation = (SELECT generation FROM transactions WHERE transactionId = approvals.transactionId) ORDER BY rowid`).all(id).map((row) => this.readApproval(row)!);
   }
 
   consume(tx: Transaction, approval: Approval) {

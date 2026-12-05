@@ -1,6 +1,5 @@
 import { addAbortListener } from "node:events";
 import { MessageReferenceType, MessageType, type MessageReference, type MessageReplyOptions } from "discord.js";
-import type { ReplyHistoryEntry } from "./project_agent.ts";
 
 export type ReplyMessage = {
   id: string;
@@ -56,34 +55,6 @@ export async function fetchReply(
   } catch {
     // Deleted or inaccessible messages end the chain at the last available reply.
   }
-}
-
-export async function readReplyHistory(
-  message: ReplyMessage,
-  botId: string,
-  fetchMessage: FetchMessage,
-  signal: AbortSignal,
-  firstReply?: ReplyMessage,
-): Promise<ReplyHistoryEntry[]> {
-  const history: ReplyHistoryEntry[] = [];
-  const visited = new Set([message.id]);
-  let current = message;
-  let remaining = 6000;
-  for (let hop = 0; hop < 8 && remaining > 0; hop++) {
-    const target = (hop === 0 ? firstReply : undefined) ?? await fetchReply(current, fetchMessage, signal, visited);
-    if (!target) break;
-    visited.add(target.id);
-    current = target;
-    const fromBot = isBotReplyTarget(target, botId);
-    if (target.system || target.webhookId || (target.author.bot && !fromBot)) continue;
-
-    const text = stripBotMention(target.content, botId);
-    const content = text.slice(0, remaining).replace(/[\uD800-\uDBFF]$/u, "");
-    history.push({ authorType: fromBot ? "bot" : "user", authorId: target.author.id, messageId: target.id, content });
-    if (text.length >= remaining) break;
-    remaining -= content.length;
-  }
-  return history.reverse();
 }
 
 const discordReplyLimit = 1900;

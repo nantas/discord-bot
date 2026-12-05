@@ -13,6 +13,7 @@ import { isSequence, type EventPointer } from "./relay/pointer.ts";
 export type EventBusPorts = {
   readObject: ReadObject;
   bucketSecrets?: BucketSecrets;
+  ledgerChannel?: (repository: string) => string | undefined;
   // Synchronous durable observers commit with routing and can reconcile independently.
   onObjectEvent?: (pointer: EventPointer, ref: ObjectRef, title?: string | null, state?: ObjectState["state"]) => void;
   // Transport success is separate from the recipient's durable acceptance.
@@ -44,7 +45,7 @@ export class EventBus {
   private processing?: Promise<void>;
 
   constructor(path: string, relay: RelayTransport, workflows: ReadonlyMap<string, Workflow>, ports: EventBusPorts, now = Date.now) {
-    this.store = new EventStore(path, relay.consumerId, now, ports.bucketSecrets);
+    this.store = new EventStore(path, relay.consumerId, now, ports.bucketSecrets, ports.ledgerChannel);
     this.relay = relay;
     this.workflows = workflows;
     this.ports = ports;

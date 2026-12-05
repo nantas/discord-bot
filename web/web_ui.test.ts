@@ -533,6 +533,53 @@ test("Bucket detail shows the persisted ledger, readable startup documents, and 
   f.take("transactions/tx1/overview");
 });
 
+test("Bucket management switches to channel dialogue and renders the scoped transcript as plain text", async () => {
+  const f = uiFixture();
+  await openView(f, "Bucket 管理", "buckets?limit=24", page([bucket]));
+  f.click("频道对话 Bucket");
+  await f.paint();
+  f.take("dialogue-buckets?limit=24").resolve(page([{ ref: "dialogue-ref", hour, parentChannelId: "123456789012345678",
+    allowedRepos: ["org/repo"], conversationId: 4 }]));
+  await f.paint();
+  f.click("查看频道对话");
+  await f.paint();
+  f.take("dialogue-buckets/dialogue-ref/transcript?limit=30").resolve(page([{ kind: "entry", role: "assistant", preview: hostile,
+    rawUrl: "/v1/view/raw/bucket-entry/item" }]));
+  await f.paint();
+  const outlet = f.get("active-view");
+  assert.match(outlet.textContent, /频道对话 · .*123456789012345678.*org\/repo/s);
+  const transcript = f.viewport("频道对话记录");
+  assert.ok(transcript.textContent.includes(hostile));
+  assert.equal(transcript.all(node => ["img", "script"].includes(node.tag)).length, 0);
+  f.click("Raw JSON", transcript);
+  f.take("raw/bucket-entry/item").resolve({ message: hostile });
+  await f.paint();
+  assert.match(f.get("raw-content").textContent, /"message"/);
+});
+
+test("an SQLite-only hour displays ledger records as plain text and opens their raw payload", async () => {
+  const f = uiFixture();
+  const current = { ...bucket, ledgerEntryCount: 2, conversationId: null, ledgerVersion: null };
+  await openView(f, "Bucket 管理", "buckets?limit=24", page([current]));
+  f.click("查看详情");
+  f.take("buckets/hour/overview").resolve({ bucket: current, persistedLedger: null, startupDocuments: [] });
+  await f.paint();
+  f.take("buckets/hour/transcript?limit=30").resolve(page());
+  await f.paint();
+  const entry = { category: "ledger", status: "recorded", title: "phase", timestamp: hour, summary: hostile,
+    truncated: true, originalBytes: 17000, rawUrl: "/v1/view/raw/ledger-entry/test-ref" };
+  f.take("buckets/hour/ledger?limit=20").resolve(page([entry]));
+  await f.paint();
+  const view = f.viewport("本小时控制面总账");
+  assert.match(view.textContent, /控制面总账.*Phase.*17000/s);
+  assert.ok(view.textContent.includes(hostile));
+  assert.equal(view.all((node) => ["img", "script"].includes(node.tag)).length, 0);
+  f.click("Raw JSON", view);
+  f.take("raw/ledger-entry/test-ref").resolve({ payload: { text: hostile } });
+  await f.paint();
+  assert.match(f.get("raw-content").textContent, /"payload"/);
+});
+
 async function openView(f: ReturnType<typeof uiFixture>, name: string, path: string, data: unknown) {
   f.take("snapshot").resolve(snapshot);
   await f.paint();

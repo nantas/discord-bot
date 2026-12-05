@@ -1,11 +1,17 @@
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Client, Events, GatewayIntentBits, type SendableChannels } from "discord.js";
+import { Client, Events, GatewayIntentBits, PermissionFlagsBits, Routes, type APIMessage, type SendableChannels } from "discord.js";
+import { createDialogueBuckets } from "./dialogue_bucket.ts";
+import { createBotProtocolLoader } from "./bot_protocol.ts";
+import { dialogueDispatch, dialogueDispatchTools } from "./dialogue_dispatch.ts";
+import type { BucketSecrets } from "./bucket_entries.ts";
+import { EventStore } from "./event_store.ts";
 import { configureBotModels } from "./bot_models.ts";
 import { logReady } from "./bot_ready.ts";
 import { readBotSettings, readNativeBotSettings } from "./bot_settings.ts";
 import { exitAfterCleanup } from "./bot_shutdown.ts";
 import { listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
+import { untilAborted } from "./discord_reply.ts";
 import { createAnnouncementPublisher } from "./discord_publish.ts";
 import type { EventBus } from "./event_bus.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
@@ -36,6 +42,8 @@ const native = process.argv[2] === "--instance";
 const shutdown = new AbortController();
 let state: ReturnType<typeof openNativeState> | undefined;
 let eventBus: EventBus | undefined;
+let compatibilityEvents: EventStore | undefined;
+let dialogueTask: Promise<void> | undefined;
 let eventTask: Promise<void> | undefined;
 let durableTask: Promise<void> | undefined;
 let callbacks: Awaited<ReturnType<typeof openDurableCallbacks>> | undefined;
@@ -59,7 +67,7 @@ function stop() {
         (async () => {
           if (finishQuestions) questionsDone = Promise.race([finishQuestions(), sleep(5_000, undefined, { ref: false })]);
           await questionsDone;
-          await Promise.allSettled([pollTask, eventTask, durableTask, callbacks?.close()]);
+          await Promise.allSettled([pollTask, eventTask, durableTask, dialogueTask, callbacks?.close()]);
         })(),
       ]);
       if (viewer.status === "rejected") throw viewer.reason;
@@ -73,6 +81,7 @@ function stop() {
         } finally {
           try {
             eventBus?.close();
+            compatibilityEvents?.close();
           } finally {
             state?.close();
           }
@@ -97,8 +106,12 @@ async function main() {
   const nativeSettings = native ? await readNativeBotSettings(instancePath) : undefined;
   const settings = nativeSettings ?? readBotSettings(process.argv[2]);
   const { env } = settings;
+  const githubReadCredentials = new Set<string>();
   const githubFetcher = nativeSettings
-    ? await (await import("./native_github.ts")).openNativeGitHub(nativeSettings.config, shutdown.signal) : undefined;
+    ? await (await import("./native_github.ts")).openNativeGitHub(nativeSettings.config, shutdown.signal, undefined, value => {
+      githubReadCredentials.add(value);
+      webConsole?.registerRedactionSecret(value);
+    }) : undefined;
   shutdown.signal.throwIfAborted();
   if (nativeSettings) {
     const nativeState = (await import("./native_config.ts")).openNativeState(nativeSettings.config.instance.stateDir);
@@ -125,7 +138,12 @@ async function main() {
     console.log(subscriptions.size ? `${askModel} 即时播报=${modelRefs.announce.modelId} 定时汇总=${modelRefs.digest.modelId}` : askModel);
   }
   const statePath = messageStatePath(env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3");
-  const projectAgent = agent = await openProjectAgent({ models, modelRefs, prompts, statePath, github: { token: githubToken, fetcher: githubFetcher } })
+  let dialogue: ReturnType<typeof createDialogueBuckets> | undefined;
+  let dispatcher: ReturnType<typeof dialogueDispatch> | undefined;
+  let protocols: ReturnType<typeof createBotProtocolLoader> | undefined;
+  const projectAgent = agent = await openProjectAgent({ models, modelRefs, prompts, statePath,
+    github: { token: githubToken, fetcher: githubFetcher }, dialogue: () => dialogue,
+    extendDialogueTools: nativeSettings ? dialogueDispatchTools(() => dispatcher) : undefined })
     .catch((error: unknown) => { throw native ? new Error("无法打开 Pi Durable SQLite 状态") : error; });
   shutdown.signal.throwIfAborted();
   console.log(native ? "已打开 Pi Durable SQLite 状态" : `Pi Durable SQLite 路径为 ${statePath}`);
@@ -134,6 +152,9 @@ async function main() {
     allowedMentions: { parse: [] },
   });
   let durable: DurableRuntime | undefined;
+  let dialogueStore: DurableStore | undefined;
+  let dialogueEventsPath = statePath.replace(/\.messages\.sqlite3$/, ".dialogue.sqlite3");
+  let dialogueSecrets: BucketSecrets = () => [token, env.MAGPIE_API_KEY?.trim(), githubToken].filter((value): value is string => !!value);
   if (nativeSettings && state && githubFetcher) {
     const { config } = nativeSettings;
     const { createPreviewSecretCache, resolveSecretRefAsync } = await import("./native_config.ts");
@@ -143,7 +164,7 @@ async function main() {
     const observedRelaySecrets = new Set<string>();
     const controlPlaneSecrets = () => {
       const secrets = presentationSecrets();
-      return secrets && [...secrets, ...observedRelaySecrets];
+      return secrets && [...secrets, ...observedRelaySecrets, ...githubReadCredentials];
     };
     const [{ openNativeEventBus }, { createGitHubObjectReader, createGitHubReviewReader, createGitHubApprovalReviewsReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createPublishedReviewReader, createReviewPublicationReconciler }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
     const readObject = createGitHubObjectReader(githubFetcher, undefined, true);
@@ -151,6 +172,10 @@ async function main() {
     eventBus = openNativeEventBus(config, state, {
       readObject,
       bucketSecrets: controlPlaneSecrets,
+      ledgerChannel: (repository) => {
+        const workflow = config.workflows.get(repository);
+        return workflow && config.instance.discord.channelIds[workflow.discordChannel];
+      },
       onObjectEvent: (...args) => durable!.queueGitHubEvent(...args),
       dispatch: (...args) => durable!.dispatch(...args),
       sendDelivery: (...args) => durable!.deliver(...args),
@@ -161,18 +186,30 @@ async function main() {
       },
     }, relaySecret);
     const { leaseSeconds, maxConcurrentTransactions, dispatchTimeoutSeconds } = config.global.transaction;
-    const store = new DurableStore(eventBus.store, { leaseMs: leaseSeconds * 1000, maxConcurrent: maxConcurrentTransactions });
+    const store = dialogueStore = new DurableStore(eventBus.store, { leaseMs: leaseSeconds * 1000, maxConcurrent: maxConcurrentTransactions });
+    dialogueEventsPath = join(state.directory, "events.sqlite3");
+    dialogueSecrets = controlPlaneSecrets;
     // openNativeState holds the process lock, so a successor can adopt the same lease owner.
     const runtime = durable = new DurableRuntime({ bus: eventBus, store, config, readObject, owner: `native:${config.instance.relay.consumerId}`,
+      async readRepositoryId(workflow, signal) {
+        const response = await githubFetcher(`https://api.github.com/repos/${workflow.repository}`, { signal });
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw new Error("review_repository_unavailable");
+        }
+        const identity = await response.json() as { full_name?: string; id?: number } | null;
+        if (identity?.full_name?.toLowerCase() !== workflow.repository || typeof identity?.id !== "number") throw new Error("review_repository_unavailable");
+        return identity.id;
+      },
       readReview: createGitHubReviewReader(githubFetcher), readApprovalReviews: createGitHubApprovalReviewsReader(githubFetcher),
       readLifecycle: createGitHubApprovalLifecycleReader(githubFetcher),
       readRelated: createGitHubRelatedPullRequestReader(githubFetcher),
       readPublishedReview: createPublishedReviewReader(githubFetcher, githubFetcher.isReviewAuthor),
       reconcileReviewPublication: createReviewPublicationReconciler(githubFetcher, githubFetcher.isReviewAuthor),
       presentation: createDurablePresentation(store, config, discordPresentationPort(discord), controlPlaneSecrets),
-      runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000),
-      openBucket: (hour, ledger) => projectAgent.openBucket(hour, ledger, controlPlaneSecrets, store.now),
-      appendBucketEntries: (entries, ledger, now) => projectAgent.appendBucketEntries(entries, ledger, now, controlPlaneSecrets) });
+      runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000) });
+    protocols = createBotProtocolLoader(config.workflows, controlPlaneSecrets);
+    dispatcher = dialogueDispatch(runtime, protocols.resolve, controlPlaneSecrets);
     callbacks = await openDurableCallbacks(runtime, { ...config.global.callbackListener,
       operatorSecret: resolveOperatorCredential && (() => {
         const secret = resolveOperatorCredential();
@@ -182,7 +219,7 @@ async function main() {
     const { startWebConsole } = await import("./web/server.ts");
     shutdown.signal.throwIfAborted();
     webConsole = await startWebConsole({ ...config.global.webListener,
-      requireViewerAuth: false, viewerSecret, operatorSecret, redactionSecrets: runtimeSecrets,
+      requireViewerAuth: false, viewerSecret, operatorSecret, redactionSecrets: [...runtimeSecrets, ...githubReadCredentials],
       // Keep the startup credential and the current Keychain value in the redaction set.
       relayRedaction: { startupSecret: relaySecret, refresh: config.instance.relay.secretRef.startsWith("keychain:") ? async () => {
         const secret = await resolveSecretRefAsync(config.instance.relay.secretRef);
@@ -222,22 +259,60 @@ async function main() {
   }
 
   discord.on(Events.Error, (error) => console.error(`Discord 客户端错误 (${errorDetail(error)})`));
+  const instanceChannels = nativeSettings?.config.instance.discord.channelIds ?? {};
+  const configured = new Set([...Object.values(instanceChannels), ...subscriptions.keys(), ...askChannels]);
+  const directChat = new Set(Object.entries(nativeSettings?.config.global.channels ?? {}).flatMap(([alias, value]) =>
+    value.directChat ? [instanceChannels[alias]] : []));
+  const allowedReposAt = (parent: string) => configured.has(parent) ? subscriptions.get(parent)?.repos ?? [] : undefined;
+  const dialogueError = (error: unknown) => console.error(`频道对话处理失败 (${errorDetail(error)})`);
+  const presentationPort = discordPresentationPort(discord);
+  const receiptStore = dialogueStore ?? new DurableStore(compatibilityEvents = new EventStore(dialogueEventsPath, "discord-dialogue"));
+  const service = dialogue = createDialogueBuckets({ store: receiptStore, eventsPath: dialogueEventsPath, agent: projectAgent,
+    secrets: dialogueSecrets, allowedReposAt: (guild, parent) => guild === guildId ? allowedReposAt(parent) : undefined,
+    shutdown: shutdown.signal, onError: dialogueError, resolveBotProtocols: protocols?.project,
+    port: {
+      async find(id, marker, since, signal) {
+        const channel = await untilAborted(signal, () => discord.channels.fetch(id));
+        const user = discord.user;
+        // Discord can return empty history without this permission. That cannot prove a missing send.
+        if (!user || !channel || !("permissionsFor" in channel) || channel.guildId !== guildId ||
+          !channel.permissionsFor(user)?.has(PermissionFlagsBits.ReadMessageHistory)) throw new Error("discord_read_history_unavailable");
+        return presentationPort.find(id, marker, since, signal);
+      },
+      async send(channel, target, marker, nonce, text, signal) {
+        const message = await discord.rest.post(Routes.channelMessages(channel), { signal, body: {
+          content: `${text}\n-# ${marker}`, nonce, enforce_nonce: true,
+          allowed_mentions: { parse: [], replied_user: false },
+          message_reference: { message_id: target, fail_if_not_exists: false },
+        } }) as APIMessage;
+        if (typeof message.id !== "string") throw new Error("discord_message_unknown");
+        return message.id;
+      },
+    },
+  });
+  projectAgent.resume();
   finishQuestions = listenForQuestions(discord, {
-    guildId,
-    subscriptions,
-    askChannels,
+    guildId, allowedReposAt, directChat,
+    isDedicatedThread: service.isDedicatedThread,
+    isMappedBotMessage: (channel, message) => !!receiptStore.events.db.prepare(
+      "SELECT 1 FROM discord_message_mappings WHERE channel_id = ? AND message_id = ? LIMIT 1").get(channel, message),
     shutdown: shutdown.signal,
-    fetchActivity,
-    ask: projectAgent.ask,
+    accept: service.accept,
     onApproval: durable && ((command, message) => durable!.discordReply(command.approvalId, undefined,
       { guildId: message.guildId, id: message.author.id, bot: message.author.bot ?? false },
       { decision: command.decision, reason: command.reason, evidence: `discord-message:${message.id}` }, shutdown.signal)
       .then((result) => approvalReceipt(result.decision), approvalFailure)),
-    onError: (error) => console.error(`项目问答失败 (${errorDetail(error)})`),
+    onError: dialogueError,
   });
 
   discord.once(Events.ClientReady, async (ready) => {
     if (shutdown.signal.aborted) return;
+    dialogueTask = (async () => {
+      while (!shutdown.signal.aborted) {
+        await service.recover();
+        await sleep(10_000, undefined, { signal: shutdown.signal, ref: false });
+      }
+    })().catch(error => { if (!shutdown.signal.aborted) dialogueError(error); });
     try {
       const channelIds = [...subscriptions.keys(), ...askChannels];
       const channels = await Promise.all(channelIds.map(async (channelId) => {

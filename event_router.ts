@@ -42,17 +42,46 @@ export type Decision = {
   route: IssueRoute | { configRevision: string };
 };
 export type EventIdentity = { deliveryId: string; eventKey: string; name: string; action: string };
-export type DispatchEnvelope = Omit<Decision, "action"> & {
+export type DiscordDispatchAction = "CONSULT" | "REVIEW" | "EXEC" | "ISSUE_CREATE";
+export type DiscordRequest = {
+  kind: "discord_request";
+  summary: string;
+  targetRepository: string;
+  requester: { discordUserId: string; authorizationReceipt: string };
+  sourceMessageUrl: string;
+  protocolRevision: string;
+};
+export type DiscordRequestRef = { repository: { id: 0; fullName: string }; object: { kind: "discord_request"; number: 0; sourceMessageUrl: string } };
+export type TransactionRef = ObjectRef | DiscordRequestRef;
+export type DiscordRequestState = { kind: "discord_request"; title: string; scopeFingerprint: string };
+export function isGitHubRef(ref: TransactionRef): ref is ObjectRef { return ref.object.kind !== "discord_request"; }
+
+type EnvelopeBase = Omit<Decision, "action" | "route"> & {
   version: 1;
   transactionId: string;
   requestId: string;
   repository: string;
   event: EventIdentity;
   authorization: { source: "repository-policy" | "approval"; evidenceRef: string };
-} & (
-  | { action: "REVIEW"; role: "review"; object: { kind: "pull_request"; number: number; headSha: string } }
+};
+export type GitHubDispatchEnvelope = EnvelopeBase & (
+  | { action: "REVIEW"; role: "review"; object: { kind: "pull_request"; number: number; headSha: string }; route: { configRevision: string } }
   | { action: "EXEC" | "CONSULT"; role: "execution"; object: { kind: "issue"; number: number }; route: IssueRoute }
 );
+
+export type DiscordDispatchEnvelope = EnvelopeBase & { object: DiscordRequest; route: { configRevision: string } } & (
+  | { action: "REVIEW"; role: "review" }
+  | { action: Exclude<DiscordDispatchAction, "REVIEW">; role: "execution" }
+);
+export type DispatchEnvelope = GitHubDispatchEnvelope | DiscordDispatchEnvelope;
+
+export function validDiscordDispatch(envelope: DiscordDispatchEnvelope) {
+  const { action, role, object, route } = envelope;
+  return ["CONSULT", "REVIEW", "EXEC", "ISSUE_CREATE"].includes(action) && role === (action === "REVIEW" ? "review" : "execution") &&
+    object.targetRepository === envelope.repository && object.summary.trim() && object.requester.authorizationReceipt.trim() &&
+    /^[1-9][0-9]*$/.test(object.requester.discordUserId) && /^https:\/\/discord\.com\/channels\/[1-9][0-9]*\/[1-9][0-9]*\/[1-9][0-9]*$/.test(object.sourceMessageUrl) &&
+    /^[a-f0-9]{40}$/.test(object.protocolRevision) && Object.keys(route).length === 1 && route.configRevision.trim();
+}
 
 export function routeIssue(workflow: Workflow, { labels, stage }: IssueState): Decision & { route: IssueRoute } {
   const { issue, actions, configRevision } = workflow;
@@ -133,7 +162,7 @@ export function isStale(pointer: EventPointer, state: ObjectState): boolean {
 }
 
 export function freezeEnvelope(workflow: Workflow, ref: ObjectRef, state: ObjectState, event: EventIdentity,
-  decision: Decision): DispatchEnvelope | undefined {
+  decision: Decision): GitHubDispatchEnvelope | undefined {
   const transactionId = stableKey("transaction", event.eventKey);
   const common = {
     version: 1 as const,
