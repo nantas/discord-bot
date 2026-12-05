@@ -156,10 +156,9 @@ function json(res: ServerResponse, data: object) {
 
 test("observe uses only safe evidence pages, classifies confirmed issues and distinguishes historical drift", { timeout: 15_000 }, async context => {
   const visited: string[] = [];
-  const cookie = "Cookie: sid=FAKE1; csrf=FAKE2";
   const row = (ref: string, updatedAt: string | number, objectKind = "discord_request") => ({ ref, objectKind, updatedAt,
-    transactionId: 'tx-' + ref, repository: "fixture/repo", approvalCount: 1, status: "completed", phase: cookie,
-    summary: "Authorization: Bearer FAKE3 and trailing sensitive values", version: 4 });
+    transactionId: 'tx-' + ref, repository: "fixture/repo", approvalCount: 1, status: "completed",
+    phase: "Cookie=sid=FAKE4; csrf=FAKE5", summary: JSON.stringify({ Cookie: "sid=FAKE1; csrf=FAKE2", Authorization: "Digest FAKE3" }), version: 4 });
   const request = (ref: string, action: string) => ({ transaction: { ...row(ref, recent), shortId: ref, envelope: { action, object: source } },
     latestWorkerSummary: null });
   const issueUrl = (number: number) => 'https://github.com/fixture/repo/issues/' + number;
@@ -188,6 +187,7 @@ test("observe uses only safe evidence pages, classifies confirmed issues and dis
       { kind: "callback", content: { receipt: { status: "failed", summary: 'Created issue: ' + issueUrl(10) } } },
       { kind: "effect", content: { kind: "work", receipt: 'See ' + issueUrl(11) + ' ' + otherPath } },
       { kind: "callback", content: { receipt: { status: "completed", summary: 'Reviewed ' + issueUrl(12) } } },
+      { kind: "effect", content: { kind: "work", key: "work:t:inspect-existing", receipt: issueUrl(13) } },
     ], nextCursor: null });
     if (path === "/v1/view/transactions/consult/evidence") return json(res, { ...request("consult", "CONSULT"),
       links: { discordUrl: discord(12) }, items: [] });
@@ -220,20 +220,20 @@ test("observe uses only safe evidence pages, classifies confirmed issues and dis
   assert.equal(issue.approvalAudits[0].reply.actorId, "4");
   assert.equal(issue.approvalAudits[0].reply.draftHash, rev);
   assert.deepEqual(issue.createdIssueUrls, [7, 8].map(issueUrl));
-  assert.deepEqual(issue.mentionedIssueUrls, [6, 9, 10, 11, 12].map(issueUrl));
+  assert.deepEqual(issue.mentionedIssueUrls, [6, 9, 10, 11, 12, 13].map(issueUrl));
   const markdown = observeMarkdown(report);
   assert.match(markdown, /\*\*channelDrift\*\*/);
   assert.match(markdown, /Created Issue <https:\/\/github.com\/fixture\/repo\/issues\/7>/);
   assert.match(markdown, /Mentioned Issue <https:\/\/github.com\/fixture\/repo\/issues\/9>/);
   for (const output of [JSON.stringify(report), markdown]) for (const privateValue of ["/Volumes/", "/Users/", credential, slack, token, privateText,
-    "FAKE1", "FAKE2", "FAKE3", "sid=", "csrf=", "trailing sensitive values"]) assert.ok(!output.includes(privateValue));
+    "FAKE1", "FAKE2", "FAKE3", "FAKE4", "FAKE5", "sid=", "csrf="]) assert.ok(!output.includes(privateValue));
   assert.deepEqual(visited, ["/v1/view/snapshot", "/v1/view/transactions/issue/evidence", "/v1/view/transactions/issue/evidence?cursor=signed.cursor",
     "/v1/view/transactions/consult/evidence", "/v1/view/transactions/missing/evidence"]);
   const jsonCli = await main(["observe", "--base-url", baseUrl, "--since", recent]);
   const markdownCli = await main(["observe", "--base-url", baseUrl, "--since", recent, "--markdown"]);
   assert.equal(jsonCli.code, 0);
   assert.equal(markdownCli.code, 0);
-  for (const { output } of [jsonCli, markdownCli]) assert.doesNotMatch(output, /FAKE[123]|sid=|csrf=/);
+  for (const { output } of [jsonCli, markdownCli]) assert.doesNotMatch(output, /FAKE[1-5]|sid=|csrf=/);
   assert.equal((await observe({ baseUrl })).discordRequests.length, 4);
   await assert.rejects(observe({ since: "tomorrow", baseUrl }), /ISO/);
   await assert.rejects(observe({ baseUrl: "https://relay.example.test" }), /127\.0\.0\.1/);
@@ -405,6 +405,22 @@ test("cleanup check delegates merged worktrees without extra files, reports bloc
   assert.equal(git(root, "rev-parse", "dev"), git(root, "rev-parse", "main"));
 });
 
+test("a fresh rollout CLI boot needs no npm package resolution", { timeout: 15_000 }, () => {
+  const blockPackages = `import { registerHooks } from 'node:module';
+    registerHooks({ resolve(specifier, context, next) {
+      if (!/^(?:node:|file:|\\.{1,2}\\/|\\/)/.test(specifier) || specifier.includes('/node_modules/')) {
+        throw Object.assign(new Error('test package unavailable'), { code: 'ERR_MODULE_NOT_FOUND' });
+      }
+      return next(specifier, context);
+    } });`;
+  const hook = `data:text/javascript,${encodeURIComponent(blockPackages)}`;
+  const output = execFileSync(process.execPath, ["--import", hook, cli.pathname, "rollout"], { encoding: "utf8" });
+  const result = JSON.parse(output);
+  assert.equal(result.ok, true);
+  assert.equal(result.applied, false);
+  assert.doesNotMatch(output, /ERR_MODULE_NOT_FOUND/);
+});
+
 test("CLI rejects unknown flags with JSON, and rollout defaults to a dry run", { timeout: 15_000 }, async () => {
   const exec = () => assert.fail("dry run must not invoke a command");
   assert.equal((await rollout({ exec })).applied, false);
@@ -417,4 +433,9 @@ test("CLI rejects unknown flags with JSON, and rollout defaults to a dry run", {
   assert.deepEqual(redact({ [`Bearer ${token}`]: [otherPath, `github_pat_faketoken`, `Set-Cookie: sid=FAKE1; csrf=FAKE2`],
     authorization: "Bearer fake",
     harmless: "Discord Bot onboarding evidence" }), { "[REDACTED]": ["[LOCAL PATH]", "[REDACTED]", "Cookie: [REDACTED]"], authorization: "[REDACTED]", harmless: "Discord Bot onboarding evidence" });
+  const credentials = { "Set-Cookie": 'sid=FAKE6; csrf="FAKE7"', Authorization: "Digest FAKE8", status: "safe" };
+  const sanitized = { "Set-Cookie": "[REDACTED]", Authorization: "[REDACTED]", status: "safe" };
+  assert.equal(redact(JSON.stringify(credentials)), JSON.stringify(sanitized));
+  assert.equal(redact(JSON.stringify(JSON.stringify(credentials))), JSON.stringify(JSON.stringify(sanitized)));
+  assert.equal(redact("Authorization=Digest FAKE9; nonce=FAKE10"), "Authorization: [REDACTED]");
 });

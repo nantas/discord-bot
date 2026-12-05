@@ -7,8 +7,6 @@ import { basename, join, posix, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { parseWorkflowConfig } from '../../../../native_config.ts';
-import { readOnboardingWorkflow, resolveOnboardingProtocol, runIsolatedWorkflowOnboarding } from '../../../../workflow_onboarding_runner.ts';
 
 const checkout = fileURLToPath(new URL('../../../../', import.meta.url));
 const safeRemove = join(homedir(), '.pi/agent/skills/worktrunk-isolation/scripts/wt-safe-remove.sh');
@@ -41,8 +39,11 @@ const credentialPatterns = [
 ];
 
 function scrubText(value) {
-  value = value.replace(/\b(?:set-)?cookie\s*:\s*[^\r\n]+/gi, 'Cookie: [REDACTED]')
-    .replace(/\bauthorization\s*:\s*[^\r\n]+/gi, 'Authorization: [REDACTED]');
+  value = value
+    .replace(/\\"((?:set-)?cookie|authorization)\\"\s*:\s*\\"(?:[^"\\]|\\{2,}"|\\[^"\\]|\\\\)*\\"/gi, '\\"$1\\":\\"[REDACTED]\\"')
+    .replace(/"((?:set-)?cookie|authorization)"\s*:\s*"(?:[^"\\]|\\.)*"/gi, '"$1":"[REDACTED]"')
+    .replace(/\b(?:set-)?cookie\s*[:=]\s*[^\r\n]+/gi, 'Cookie: [REDACTED]')
+    .replace(/\bauthorization\s*[:=]\s*[^\r\n]+/gi, 'Authorization: [REDACTED]');
   for (const pattern of credentialPatterns) value = value.replace(pattern, '[REDACTED]');
   return value.replace(/(?:file:\/\/)?(?:\/|%2f)(?:Users|Volumes)(?:\/|%2f)[^\r\n"'`<>\]),;]*/gi, '[LOCAL PATH]');
 }
@@ -89,6 +90,9 @@ async function publicWorkflowPath(alias, repoRoot) {
 
 export async function preflight({ workflow: alias, offline = false, repoRoot = checkout, exec = command } = {}) {
   const workflowPath = await publicWorkflowPath(alias, repoRoot);
+  const [{ parseWorkflowConfig }, { readOnboardingWorkflow, resolveOnboardingProtocol }] = await Promise.all([
+    import('../../../../native_config.ts'), import('../../../../workflow_onboarding_runner.ts'),
+  ]);
   const workflow = parseWorkflowConfig(readOnboardingWorkflow(workflowPath));
   requireThat(workflow.baseBranch && workflow.botProtocolPath, 'workflow requires baseBranch and botProtocolPath');
   const git = gitAt(exec, workflow.repoRoot);
@@ -122,10 +126,11 @@ export async function preflight({ workflow: alias, offline = false, repoRoot = c
     protocolPath: workflow.botProtocolPath, protocolRevision: revision, protocolBytes: bytes, assignment, skill };
 }
 
-export async function isolated({ workflow, repoRoot = checkout, run = runIsolatedWorkflowOnboarding } = {}) {
+export async function isolated({ workflow, repoRoot = checkout, run } = {}) {
   const workflowPath = await publicWorkflowPath(workflow, repoRoot);
   try {
-    return { workflow, ...await run({ workflowPath }) };
+    const onboarding = run ?? (await import('../../../../workflow_onboarding_runner.ts')).runIsolatedWorkflowOnboarding;
+    return { workflow, ...await onboarding({ workflowPath }) };
   } catch (error) {
     // Runtime assertions can include protocol text or private checkout paths.
     throw new VerificationError('isolated onboarding did not pass', { cause: error });
@@ -411,7 +416,7 @@ function summarizeIssues(items, action, links, summary) {
     if (item.kind !== 'effect' && item.kind !== 'callback') continue;
     const { kind, key, receipt, target } = object(item.content);
     for (const url of issueUrls([receipt, target])) mentioned.add(url);
-    const work = item.kind === 'effect' && kind === 'work' && (action === 'ISSUE_CREATE' || /(?:^|:)issue-create(?:$|:)/.test(key));
+    const work = item.kind === 'effect' && kind === 'work' && typeof key === 'string' && /:issue-create$/i.test(key);
     const completed = item.kind === 'callback' && action === 'ISSUE_CREATE' && receipt?.status === 'completed';
     const url = work ? exactIssueUrl(receipt) : completed ? confirmedCompletionUrl(receipt) : null;
     if (url) created.add(url);
