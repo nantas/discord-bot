@@ -11,7 +11,6 @@ import type { Workflow } from "./event_router.ts";
 const id = "0123456789abcdef".repeat(4);
 const branch = "durable/0123456789ab";
 const workspaceName = "durable-0123456789ab";
-const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trimEnd();
 
 function poisonedGitRouting(repo: string) {
   return {
@@ -25,6 +24,14 @@ function poisonedGitRouting(repo: string) {
     GIT_NAMESPACE: "unrelated",
     GIT_SUPER_PREFIX: "wrong-superproject/",
   };
+}
+
+const gitRoutingNames = Object.keys(poisonedGitRouting("."));
+
+function git(cwd: string, ...args: string[]) {
+  const env = { ...process.env };
+  for (const name of gitRoutingNames) delete env[name];
+  return execFileSync("git", args, { cwd, encoding: "utf8", env }).trimEnd();
 }
 
 function scratch(t: TestContext, root: string) {
@@ -57,7 +64,7 @@ const path = require('node:path');
 const file = process.argv[1];
 const args = process.argv.slice(2);
 const config = JSON.parse(readFileSync(file + '.config', 'utf8'));
-const routing = ${JSON.stringify(Object.keys(poisonedGitRouting("unused")))}.filter(k => Object.hasOwn(process.env, k));
+const routing = ${JSON.stringify(gitRoutingNames)}.filter(k => Object.hasOwn(process.env, k));
 appendFileSync(file + '.log', JSON.stringify({ args, cwd: process.cwd(), routing }) + '\\n');
 if (args[0] === 'config') console.log(JSON.stringify({ user: { config: { 'worktree-path': config.template } } }));
 else if (args[0] === 'step') {
