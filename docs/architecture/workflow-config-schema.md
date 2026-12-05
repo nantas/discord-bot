@@ -253,6 +253,7 @@ GitHub webhook 的 Issue 矩阵负责选择路由。执行端须独立回源确�
   "repository": "hardpixel-games/dwbonk-design",
   "repoRoot": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design",
   "baseBranch": "dev",
+  "botProtocolPath": ".agents/skills/dwbonk-design-domain/bot-protocol.md",
   "trustProjectResources": true,
   "entrySkill": "/Users/nantas-agent/.agents/skills/nantas-mode/SKILL.md",
   "identityProfiles": {"execution": "local-agent", "review": "grok-bot"},

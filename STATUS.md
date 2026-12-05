@@ -2,7 +2,9 @@
 
 ## 当前状态
 
-`feat/human-notice-v2` 已实现确定性 Discord Components V2 卡片、交接分级与降噪、原生审批 Modal、审批短 ID 和个人 `/inbox`。分支待独立审查。 [#37](https://github.com/nantas/discord-bot/issues/37)
+PR #38 与 PR #39 已合入 `main`（`a6ea651`）。PR #38 交付 Discord Components V2 动态卡片、交接分级、原生审批 Modal、审批短 ID 和个人 `/inbox`。PR #39 交付连续总账全文检索、按频道划分的对话 Bucket、受信 Bot 协议加载、四级对话派发与 `issue-create` 草案审批。 [#37](https://github.com/nantas/discord-bot/issues/37) · [PR #38](https://github.com/nantas/discord-bot/pull/38) · [#30](https://github.com/nantas/discord-bot/issues/30) · [#34](https://github.com/nantas/discord-bot/issues/34) · [PR #39](https://github.com/nantas/discord-bot/pull/39)
+
+`hardpixel-games/dwbonk-design` 的 `dev` 已合入 Bot 协议与配套派发剧本（`41070db`）。本次配置变更将协议接入 `dwbonk-design` 工作流。配置合入后，本机 LaunchAgent 等待操作员重启生效。 [接入工单 #6](https://github.com/nantas/discord-bot/issues/6) · [伴随工单 #205](https://github.com/hardpixel-games/dwbonk-design/issues/205) · [PR #206](https://github.com/hardpixel-games/dwbonk-design/pull/206)
 
 功能开发主线 Waves 1–4 已合入 `main`：#1 原生运行与配置（PR #7）、#2 云端 Webhook 收件箱（PR #9）、#3 事件总线与配置路由（PR #10）、#4 持久事务与双入口审批（PR #13）、#5 本机只读 Web 控制台（PR #16）。PR #17 修复了 `hc` 运行器的 Pi/PATH 解析与崩溃退避。PR #18 引入仓内 `bot-mode` 和运维 playbook，PR #19 要求在同一 PR 同步项目状态。 [路线图](docs/ROADMAP.md) · [控制与执行协议](docs/architecture/control-execution-protocol.md) · [PR #19](https://github.com/nantas/discord-bot/pull/19)
 
@@ -26,7 +28,7 @@ PR #22 已合入 `main`（`044f6fb`），完成未完成事务退出码 0 或 66
 
 PR #33 已合入 `main`（`3fbc642`），启动 Lead 前自动同步已配置的远端基线。`dwbonk-design` 从 `origin/dev` 抓取提交并按 SHA 创建受信事务工作树，Lead 从该工作树挂载领域包。同步失败时事务停靠于 `worktree_unavailable`。远端基线自动同步已在实机生效，`dwbonk-design#202` 已通过真实端到端事务闭环。 [PR #33](https://github.com/nantas/discord-bot/pull/33) · [工作树隔离](docs/architecture/control-execution-protocol.md#lead-启动领域挂载与-worktree-隔离) · [实机工单 #202](https://github.com/hardpixel-games/dwbonk-design/issues/202)
 
-本分支修复新建 Issue 连续收到 `issues/status_changed`、`opened` 和 `labeled` 时重复启动事务的问题。回源状态相同时三种投递共用一个路由，`status_changed` 确认 Stage 变化后立即匹配原始 webhook 和 `issue_snapshot/changed` 订阅。命中订阅时每个事务只接收一次，未命中的新变化按配置路由。审批依据变化时，待决审批失效。 [#6](https://github.com/nantas/discord-bot/issues/6)
+PR #36 修复新建 Issue 连续收到 `issues/status_changed`、`opened` 和 `labeled` 时重复启动事务的问题。回源状态相同时三种投递共用一个路由，`status_changed` 确认 Stage 变化后立即匹配原始 webhook 和 `issue_snapshot/changed` 订阅。命中订阅时每个事务只接收一次，未命中的新变化按配置路由。审批依据变化时，待决审批失效。 [#6](https://github.com/nantas/discord-bot/issues/6) · [PR #36](https://github.com/nantas/discord-bot/pull/36)
 
 仓内 Bot 工作流已迁入领域包，`AGENTS.md` 已挂载新入口，并将合入门禁调整至 PR 创建后。 [Discord Bot 领域包](.agents/skills/discord-bot-domain/SKILL.md) · [协作约定](AGENTS.md)
 
@@ -35,7 +37,8 @@ PR #33 已合入 `main`（`3fbc642`），启动 Lead 前自动同步已配置的
 | 项目 | 结果 |
 | --- | --- |
 | 仓库 | `nantas/discord-bot` |
-| `main` HEAD | `3fbc642`（PR #33 合入后）。 |
+| `main` HEAD | `a6ea651`（[PR #39](https://github.com/nantas/discord-bot/pull/39) 合入后）。 |
+| `dwbonk-design` `origin/dev` | `41070db`（[PR #206](https://github.com/hardpixel-games/dwbonk-design/pull/206) 合入后）。 |
 | 本机 LaunchAgent | `3fbc642`，远端基线自动同步已生效，原 SQLite 数据库已幂等完成 `approvals.handoff` 列与 `phase_handoffs` 表迁移。 |
 | Node.js / npm | `v24.22.1` / `11.19.1` |
 | Herdr / Pi | `hc 0.1.23` / `pi 1.8.0` |
@@ -46,6 +49,6 @@ PR #33 已合入 `main`（`3fbc642`），启动 Lead 前自动同步已配置的
 1. #6 已验证启动前远端基线自动同步，并通过 `dwbonk-design#202` 真实端到端事务闭环。新建 Issue 重复触发修复的本地回归覆盖两种投递顺序、Stage 迁移和待决审批失效。 [实机工单 #202](https://github.com/hardpixel-games/dwbonk-design/issues/202) · [#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6) · [伴随工单 #198](https://github.com/hardpixel-games/dwbonk-design/issues/198) · [仓内入口](.agents/skills/discord-bot-domain/SKILL.md)
 2. [#11 测试仓验证](https://github.com/nantas/discord-bot/issues/11) 已关闭；实机观察到的两项非阻塞备注——跨海 Webhook 超时兜底，以及 `Discord 审批回复失败` 的处理和无敏诊断——已随 PR #28 合入 `main`。 [实机验收证据](https://github.com/nantas/discord-bot/issues/11#issuecomment-7318507703)
 3. #15 已由 PR #20 关闭。后续控制台变更合入前，使用 `verify-web-console` 在真实 Chrome 中验证桌面和移动端流程并保留证据。 [#15](https://github.com/nantas/discord-bot/issues/15) · [浏览器验证入口](.agents/skills/verify-web-console/SKILL.md)
-4. [#26](https://github.com/nantas/discord-bot/issues/26) 已随 PR #29 合入 `main`；独立 `@bot` 问答的历史 Bucket 只读检索由 [#30](https://github.com/nantas/discord-bot/issues/30) 跟踪。 [Bucket 入账契约](docs/architecture/system-architecture.md#bucket-conversation-与-active-ledger)
+4. [#26](https://github.com/nantas/discord-bot/issues/26) 已随 PR #29 合入 `main`；连续总账只读检索和频道对话已随 PR #39 合入 `main`。 [#30](https://github.com/nantas/discord-bot/issues/30) · [#34](https://github.com/nantas/discord-bot/issues/34) · [PR #39](https://github.com/nantas/discord-bot/pull/39) · [Bucket 入账契约](docs/architecture/system-architecture.md#bucket-conversation-与-active-ledger)
 
 具体工作、讨论和验收证据记录在 GitHub Issues。真实环境操作须经明确授权。 [协作约定](AGENTS.md) · [GitHub Issues](https://github.com/nantas/discord-bot/issues)
