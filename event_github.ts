@@ -260,7 +260,7 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
       }
       const baseRef = jsonObject(pr.base)?.ref;
       const scopeFingerprint = stableKey(textOrNull(pr.title), textOrNull(pr.body), textOrNull(baseRef));
-      return { kind, state: pr.state, headSha, draft: pr.draft, merged: pr.merged, closedAt: pr.closed_at, updatedAt: pr.updated_at,
+      return { kind, title: textOrNull(pr.title), state: pr.state, headSha, draft: pr.draft, merged: pr.merged, closedAt: pr.closed_at, updatedAt: pr.updated_at,
         ...(includeApprovalScope && { scopeFingerprint }) };
     }
     const issuePath = `${repository}/issues/${number}`;
@@ -277,7 +277,7 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
     if (issue.type != null && typeof type !== "string") throw new Error("invalid_github_issue_type");
     const fields = readIssueFields ? await readIssueFields(ref, workflow.issue.stageSource, signal) :
       { stage: await readStage(issuePath, workflow.issue.stageSource.field, signal) };
-    return { kind, state: issue.state, labels, closedAt: typeof issue.closed_at === "string" ? issue.closed_at : null,
+    return { kind, title: textOrNull(issue.title), state: issue.state, labels, closedAt: typeof issue.closed_at === "string" ? issue.closed_at : null,
       issueType: typeof type === "string" ? type : null, ...fields, updatedAt: issue.updated_at,
       ...(includeApprovalScope && { scopeFingerprint: stableKey(textOrNull(issue.title), textOrNull(issue.body)) }) };
   };

@@ -1,3 +1,4 @@
+import type { PresentationSlot } from "./durable_notice.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { utcHour, type BucketCategory, type BucketEntryDraft, type BucketReceipt } from "./bucket_entries.ts";
@@ -10,6 +11,7 @@ export const callbackScopes = ["phase", "subscriptions", "deliveries/ack", "appr
 export type Scope = typeof callbackScopes[number];
 export type Status = "queued" | "running" | "waiting-approval" | "waiting-human" | "completed";
 export type Transaction = Target & {
+  objectTitle: string | null;
   requestId: string; envelope: DispatchEnvelope; ref: ObjectRef; observed: ObjectState;
   phase: string; status: Status; version: number; checkpoint: string | null;
   workspace: string; piSession: string; terminal: string | null; terminalName: string | null; terminalCreatedMs: number | null; replayAfter: number;
@@ -34,7 +36,7 @@ export type LedgerEntry = {
 };
 export type Effect = { key: string; transactionId: string | null; kind: string; target: string; receipt: string | null; created_at: number;
   message_summary: string | null };
-export type DiscordMapping = { channel_id: string; message_id: string; thread_id: string | null };
+export type DiscordMapping = { format_version?: "legacy" | "v2"; channel_id: string; message_id: string; thread_id: string | null };
 export type ReviewReconciliation = { key: string; reviewKey: string; result: ReviewReceipt | "absent" };
 type RunnerCrashReceipt = { exitCode: number; generation: number; version: number; terminal: string; consecutiveCrashes: number };
 type Lease = { owner: string; generation: number; lease_until: number; counts_slot: number };
@@ -164,12 +166,26 @@ export class DurableStore {
       CREATE TABLE IF NOT EXISTS native_action_events (
         delivery_id TEXT PRIMARY KEY, pointer TEXT NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS presentation_pending (
+        effect_key TEXT PRIMARY KEY, destination TEXT NOT NULL, notice_json TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS presentation_slots (
+        slot_key TEXT PRIMARY KEY, channel_id TEXT NOT NULL, thread_id TEXT NOT NULL, message_id TEXT NOT NULL,
+        disposition TEXT NOT NULL, digest TEXT NOT NULL, update_count INTEGER NOT NULL DEFAULT 1,
+        format_version TEXT NOT NULL DEFAULT 'v2', last_notice_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS discord_message_mappings (
         key TEXT PRIMARY KEY, channel_id TEXT NOT NULL, message_id TEXT NOT NULL, thread_id TEXT
       ) STRICT;
       `);
       if (!events.db.prepare("PRAGMA table_info(transactions)").all().some(({ name }) => name === "terminalCreatedMs")) {
         events.db.exec("ALTER TABLE transactions ADD COLUMN terminalCreatedMs INTEGER");
+      }
+      if (!events.db.prepare("PRAGMA table_info(transactions)").all().some(({ name }) => name === "object_title")) {
+        events.db.exec("ALTER TABLE transactions ADD COLUMN object_title TEXT");
+      }
+      if (!events.db.prepare("PRAGMA table_info(discord_message_mappings)").all().some(({ name }) => name === "format_version")) {
+        events.db.exec("ALTER TABLE discord_message_mappings ADD COLUMN format_version TEXT NOT NULL DEFAULT 'legacy'");
       }
       const reviewColumns = events.db.prepare("PRAGMA table_info(transaction_review_sessions)").all();
       if (!reviewColumns.some(({ name }) => name === "terminalName")) {
@@ -233,6 +249,11 @@ export class DurableStore {
     });
   }
 
+  updateObjectTitle(ref: ObjectRef, title: string) {
+    this.run(`UPDATE transactions SET object_title = ? WHERE repository_id = ? AND object_kind = ? AND object_number = ? AND object_title IS NOT ?`,
+      title, ref.repository.id, ref.object.kind, ref.object.number, title);
+  }
+
   queueNativeAction(deliveryId: string, pointer: object) {
     this.run("INSERT INTO native_action_events VALUES (?, ?) ON CONFLICT DO NOTHING", deliveryId, JSON.stringify(pointer));
   }
@@ -262,6 +283,7 @@ export class DurableStore {
       JSON.stringify(envelope), intent.ref.repository.fullName.toLowerCase(), intent.ref.repository.id, envelope.object.kind,
       envelope.object.number, "headSha" in envelope.object ? envelope.object.headSha : null, JSON.stringify(intent.state),
       role, session, workspace, session, this.events.cursor().persisted, envelope.description, this.now());
+      if (intent.state.title != null) this.run("UPDATE transactions SET object_title = ? WHERE transactionId = ?", intent.state.title, transactionId);
       if (inserted) {
         this.updateLedger(transactionId);
         this.bucketEntry(`tx:${transactionId}`, "dispatch", transactionId, `创建事务 · ${intent.decision.action}\n${envelope.description}`);
@@ -281,7 +303,7 @@ export class DurableStore {
       FROM transactions WHERE transactionId = ?`, id);
     if (!row) return;
     const envelope = decode<DispatchEnvelope>(row.envelope);
-    return { ...row, envelope, observed: decode(row.observed),
+    return { ...row, objectTitle: row.object_title, envelope, observed: decode(row.observed),
       ref: { repository: { id: row.repository_id as number, fullName: row.repository as string },
         object: { kind: envelope.object.kind, number: envelope.object.number } } } as Transaction;
   }
@@ -388,6 +410,12 @@ export class DurableStore {
       this.updateLedger(tx.transactionId);
       return { version: tx.version + 1, phase, status };
     });
+  }
+
+  phaseHandoff(transactionId: string, phase?: string) {
+    const row = this.get(`SELECT * FROM phase_handoffs WHERE transactionId = ? AND (? IS NULL OR phase = ?)
+      ORDER BY version DESC, rowid DESC LIMIT 1`, transactionId, phase ?? null, phase ?? null);
+    return row && ({ ...row, handoff: decode<Handoff>(row.handoff) } as PhaseHandoffRecord);
   }
 
   pendingPhaseHandoffs(): PhaseHandoffRecord[] {
@@ -865,7 +893,7 @@ export class DurableStore {
   recordDiscordEffect(key: string, receipt: string, mapping: DiscordMapping, transactionId: string | null, summary?: string | null) {
     this.events.atomic(() => {
       const { channel_id, message_id, thread_id } = mapping;
-      this.mapMessage(key, channel_id, message_id, thread_id);
+      this.mapMessage(key, channel_id, message_id, thread_id, mapping.format_version);
       const changed = this.run(`UPDATE transaction_effects SET receipt = ?, transactionId = coalesce(transactionId, ?),
         message_summary = CASE WHEN ? THEN ? ELSE message_summary END WHERE key = ? AND receipt IS NULL`,
       receipt, transactionId, Number(summary !== undefined), summary ?? null, key);
@@ -887,6 +915,39 @@ export class DurableStore {
       AND kind NOT IN ('discord-send', 'discord-edit', 'discord-thread', 'discord-approval-view')`).all(id) as Effect[];
   }
 
+  pendingPresentation(key: string) {
+    return this.get("SELECT destination,notice_json FROM presentation_pending WHERE effect_key=?",key) as
+      {destination: string; notice_json: string} | undefined;
+  }
+
+  stagePresentation(key: string, destination: string, noticeJson: string) {
+    this.run("INSERT INTO presentation_pending VALUES (?, ?, ?) ON CONFLICT DO NOTHING",key,destination,noticeJson);
+    return this.pendingPresentation(key)!;
+  }
+
+  completePresentation(key: string) {
+    this.run("DELETE FROM presentation_pending WHERE effect_key=?",key);
+  }
+
+  getPresentationSlot(key: string) {
+    return this.get("SELECT * FROM presentation_slots WHERE slot_key = ?", key) as PresentationSlot | undefined;
+  }
+
+  listOpenPresentationSlots(channel: string) {
+    return this.events.db.prepare(`SELECT * FROM presentation_slots WHERE channel_id = ?
+      AND json_extract(last_notice_json, '$.lifecycle') = 'open' ORDER BY updated_at DESC`).all(channel) as PresentationSlot[];
+  }
+
+  upsertPresentationSlot(slot: PresentationSlot) {
+    this.run(`INSERT INTO presentation_slots (slot_key, channel_id, thread_id, message_id, disposition, digest,
+      update_count, format_version, last_notice_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(slot_key) DO UPDATE SET message_id=excluded.message_id, disposition=excluded.disposition,
+      digest=excluded.digest, update_count=excluded.update_count, format_version=excluded.format_version,
+      last_notice_json=excluded.last_notice_json, updated_at=excluded.updated_at`,
+    slot.slot_key, slot.channel_id, slot.thread_id, slot.message_id, slot.disposition, slot.digest, slot.update_count,
+    slot.format_version, slot.last_notice_json, slot.created_at, slot.updated_at);
+  }
+
   mapping(key: string) {
     return this.get("SELECT * FROM discord_message_mappings WHERE key = ?", key) as DiscordMapping | undefined;
   }
@@ -895,8 +956,9 @@ export class DurableStore {
     return !!this.get(`SELECT 1 FROM discord_message_mappings WHERE thread_id = ? AND key LIKE 'daily-thread:%'`, id);
   }
 
-  mapMessage(key: string, channel: string, message: string, thread: string | null = null) {
-    this.run("INSERT INTO discord_message_mappings VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", key, channel, message, thread);
+  mapMessage(key: string, channel: string, message: string, thread: string | null = null, format: "legacy" | "v2" = "legacy") {
+    this.run(`INSERT INTO discord_message_mappings (key,channel_id,message_id,thread_id,format_version)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, key, channel, message, thread, format);
   }
 
   openApproval(tx: Transaction, requestId: string, scope: Approval["scope"], question: string | undefined, group: string, live: ObjectState,

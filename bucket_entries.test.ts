@@ -372,7 +372,7 @@ test("delayed phase, approval, and a reconciled Discord send append to the curre
   const written = f.entries().filter(({ conversation }) => conversation === current.conversation);
   assert.equal(written.filter(({ data }) => data.text.includes("Delayed phase") && data.eventTime === latePhaseTime && data.transactionId === id).length, 1);
   assert.equal(written.filter(({ data }) => data.text.startsWith("审批决定 · github") && data.eventTime === eventTime && data.transactionId === id).length, 1);
-  assert.equal(written.filter(({ data }) => data.category === "discord" && data.text.includes("issues/opened") && data.eventTime === latePhaseTime).length, 1);
+  assert.equal(written.filter(({ data }) => data.category === "discord" && data.text.includes("议题已创建") && data.eventTime === latePhaseTime).length, 1);
   assert.equal(f.sent.size, 2, "the lost receipt was reconciled without sending a second notification");
   f.store.phase(tx(), "完成", "completed", "Done", null, null);
   await f.runtime.processOnce();

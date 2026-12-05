@@ -13,7 +13,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { ButtonStyle, DiscordAPIError, MessageFlags, MessageType, type InteractionDeferReplyOptions } from "discord.js";
 import { createMentionHandler, parseApprovalMention } from "./discord_mention.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
-import { approvalButtonDiagnostic, approvalButtons, approvalReceipt, createDurablePresentation, handleApprovalButtonInteraction, parseApprovalButton, type DiscordPresentationPort } from "./durable_discord.ts";
+import { approvalButtonDiagnostic, approvalButtons, approvalReceipt, createDurablePresentation, handleApprovalButtonInteraction, handleNoticeDetailInteraction, renderNoticePayload, parseApprovalButton, type DiscordPresentationPort } from "./durable_discord.ts";
 import { formatHandoffFallback, parseHandoff, type Handoff } from "./durable_handoff.ts";
 import { isTrustedPathDirectory, openHcRunner, type DurableRunner, type RunnerLaunch, type RunnerProbe, type RunnerStart } from "./durable_runner.ts";
 import { DurableRuntime, type DurablePresentation } from "./durable_runtime.ts";
@@ -342,7 +342,9 @@ test("reopens the deployed Discord effect and mapping schema with old receipts i
       const store = new DurableStore(events);
       assert.deepEqual({ ...store.effect("send-key") }, { key: "send-key", transactionId: null, kind: "discord-send",
         target: "channel", receipt: "message", created_at: 123, message_summary: null });
-      assert.deepEqual({ ...store.mapping("send-key") }, { key: "send-key", channel_id: "channel", message_id: "message", thread_id: null });
+      assert.deepEqual({ ...store.mapping("send-key") }, { key: "send-key", channel_id: "channel", message_id: "message", thread_id: null, format_version: "legacy" });
+      assert.ok(events.db.prepare("SELECT * FROM pragma_table_info('transactions') WHERE name='object_title'").get());
+      assert.deepEqual(store.listOpenPresentationSlots("channel"), []);
       assert.deepEqual(events.db.prepare("PRAGMA index_info(transaction_effects_transaction_created)").all().map(({ name }) => name),
         ["transactionId", "created_at", "key"]);
       assert.equal(events.db.prepare("PRAGMA index_info(discord_message_mappings_thread)").get()?.name, "thread_id");
@@ -746,7 +748,7 @@ test("phase handoffs persist atomically and recover a lost Discord receipt after
   assert.ok(f.store.pendingBucketEntries().some(({ key, text }) => key === stableKey("bucket-entry", queued.handoffKey) && text.includes(handoffFixture.summary)));
   await f.runtime.processOnce();
   assert.equal(discord.sends.length, 1);
-  assert.match(discord.sends[0].content, /提交评估结论[\s\S]+https:\/\/example.test\/report/);
+  assert.match(discord.sends[0].content, /提交评估结论/);
   const completed = phase("finished", "completed", { summary: "已结束" });
   assert.equal((await post("phase", id, token, completed)).status, 200);
   assert.equal(f.store.transaction(id)?.status, "completed");
@@ -766,7 +768,7 @@ test("phase handoffs persist atomically and recover a lost Discord receipt after
   assert.equal(select(f, "SELECT count(*) AS n FROM phase_handoffs WHERE presented_at IS NOT NULL")[0].n, 2);
 });
 
-test("phase rendering receives redacted data and uses the same fallback when the renderer throws or times out", async (context) => {
+test("deterministic phase rendering redacts secrets and silently deduplicates equivalent notices", async (context) => {
   const discord = fakeDiscord();
   const f = fixture(context);
   const { id } = await f.launch();
@@ -774,20 +776,73 @@ test("phase rendering receives redacted data and uses the same fallback when the
   f.config.global.discordPresentation.mode = "channel";
   const secrets = () => ["fixture-private-token"];
   const handoff = { ...handoffFixture, summary: "检查 fixture-private-token" };
-  const rendererSummaries: string[] = [];
-  const render = createDurablePresentation(f.store, f.config, discord.port, secrets, async (key, safe, signal) => {
-    rendererSummaries.push(safe.summary);
-    if (key === "error") throw new Error("renderer failed");
-    assert.ok(signal);
-    return new Promise<string>(() => {});
-  }, 10);
+  const render = createDurablePresentation(f.store, f.config, discord.port, secrets);
   for (const key of ["error", "timeout"]) {
     await render.handoff!(tx, { handoffKey: key, transactionId: id, phase: tx.phase, status: tx.status, version: tx.version,
       generation: tx.generation, handoff, created_at: f.now, presented_at: null });
   }
-  assert.deepEqual(rendererSummaries, Array(2).fill("检查 [REDACTED]"));
-  const content = discord.sends.map(({ content }) => content.split("\n\n-# ")[0]);
-  assert.deepEqual(content, Array(2).fill(formatHandoffFallback({ ...handoff, summary: "检查 [REDACTED]" })));
+  assert.equal(discord.sends.length, 1);
+  assert.match(discord.sends[0].content, /检查 \[REDACTED\]/);
+  assert.equal(discord.edits.length, 0);
+});
+
+test("Living Card survives restart, edits a changed digest, and supersedes a card on escalation", async context => {
+  const f = fixture(context);
+  const intent = f.intent();
+  intent.state.title = "验收对象";
+  const tx = f.store.admit(intent,f.folder);
+  assert.equal(tx.objectTitle,"验收对象");
+  f.config.global.discordPresentation.mode = "channel";
+  const discord = fakeDiscord();
+  const payloads: string[] = [];
+  const port: DiscordPresentationPort = {...discord.port, async edit(channel,id,message,signal) {
+    payloads.push(JSON.stringify(renderNoticePayload(message,true)));
+    await discord.port.edit(channel,id,message,signal);
+  }};
+  const post = (key:string, handoff:Handoff) => createDurablePresentation(f.store,f.config,port).handoff!(tx,{
+    transactionId:tx.transactionId, generation:tx.generation,version:tx.version,phase:"检查",status:tx.status,
+    created_at:f.now,presented_at:null,handoffKey:key,handoff,
+  });
+  await post("first",{summary:"记录 1"});
+  f.reopen();
+  await post("duplicate",{summary:"记录 1"});
+  assert.equal(f.store.effect("duplicate")?.receipt,"unchanged");
+  await post("second",{summary:"记录 2"});
+  await post("third",{summary:"验证",intent:"action"});
+  assert.equal(discord.sends.length,2);
+  assert.deepEqual(discord.edits.map(edit => edit.id),["message-1","message-1"]);
+  assert.match(payloads[0],/已合并 2 次更新/);
+  assert.match(payloads[1],/已更新 · 见最新消息/);
+  const slots = f.store.listOpenPresentationSlots("parent-channel");
+  assert.equal(slots.length,1);
+  assert.equal(slots[0].message_id,"message-2");
+  assert.equal(slots[0].disposition,"action");
+});
+
+test("legacy approval edits stay plain text and details require the bound guild and channel",async context => {
+  const f = fixture(context);
+  const tx = f.store.admit(f.intent(),f.folder);
+  const handoff = {summary:"技术摘要",evidence:[{label:"可复核",detail:`git show ${head} fixture-private`,url:"https://example.test/report"}]};
+  const approval = f.store.openApproval(tx,"test-details","work","继续？",f.workflow.approval.approverGroup,issueState,handoff);
+  const frozen = f.store.approval(approval.approvalId)!;
+  f.store.mapMessage(`approval-message:${approval.approvalId}`,"parent-channel","old");
+  const discord = fakeDiscord();
+  const view = createDurablePresentation(f.store,f.config,{...discord.port,async edit(channel,id,message) {
+    assert.equal(channel,"parent-channel"); assert.equal(id,"old");
+    const payload = renderNoticePayload(message,true);
+    assert.equal(payload.flags,undefined); assert.match(payload.content!,/已失效/);
+  }});
+  await view.approval(tx,{...frozen,invalidated:"stale",version:2});
+  const replies:{flags:number}[] = [];
+  const interaction = {customId:`detail:approval:${approval.approvalId}`,guildId:guild,channelId:"parent-channel",user:{bot:false},
+    reply:async (p:{flags:number})=>{replies.push(p);}};
+  const detail = (channelId:string,guildId:string) => handleNoticeDetailInteraction(f.store,f.config,
+    {...interaction,channelId,guildId} as unknown as Parameters<typeof handleNoticeDetailInteraction>[2],()=>["fixture-private"],"http://127.0.0.1:5432/");
+  await detail("other",guild); await detail("parent-channel","foreign"); await detail("parent-channel",guild);
+  assert.deepEqual(replies.map(r=>r.flags),[MessageFlags.Ephemeral,MessageFlags.Ephemeral,MessageFlags.Ephemeral|MessageFlags.IsComponentsV2]);
+  const json = JSON.stringify(replies[2]);
+  for (const text of [handoff.summary,head,"git show","https://example.test/report",approval.approvalId,tx.transactionId,"http://127.0.0.1:5432/","[REDACTED]"]) assert.ok(json.includes(text),text);
+  assert.ok(!json.includes("fixture-private"));
 });
 
 test("Discord uses configured local days and channel mode, reconciling sends across restart", async (context) => {
@@ -850,12 +905,12 @@ test("Discord approval command and buttons enforce guild, version, actor, and di
   assert.equal(d.edits.length, 1);
   assert.deepEqual(select(f, `SELECT kind, channel_id, message_id, thread_id, message_summary
     FROM transaction_effects JOIN discord_message_mappings USING(key) WHERE transactionId = ? ORDER BY transaction_effects.rowid`, id), [
-    { kind: "discord-send", channel_id: "parent-channel", message_id: "message-1", thread_id: null, message_summary: "2026-01-01" },
+    { kind: "discord-send", channel_id: "parent-channel", message_id: "message-1", thread_id: null, message_summary: "📅 2026-01-01 · project" },
     { kind: "discord-thread", channel_id: "parent-channel", message_id: "message-1", thread_id: "thread-message-1", message_summary: "2026-01-01" },
     { kind: "discord-send", channel_id: "thread-message-1", message_id: "message-2", thread_id: "thread-message-1",
-      message_summary: `https://github.com/sandbox/project/issues/12 Proceed? 审批 ID ${approvalId}` },
+      message_summary: "需你拍板 · sandbox/project#12 Proceed?" },
     { kind: "discord-edit", channel_id: "thread-message-1", message_id: "message-2", thread_id: "thread-message-1",
-      message_summary: `https://github.com/sandbox/project/issues/12 Proceed? 审批 ID ${approvalId} 已拒绝` },
+      message_summary: "已拒绝 · sandbox/project#12 Proceed?" },
   ]);
 });
 
@@ -872,12 +927,12 @@ test("Handoff approvals render bound choice buttons and deliver the exact choice
   assert.deepEqual(approval.handoff, handoffFixture);
   const d = fakeDiscord();
   f.config.global.discordPresentation.mode = "channel";
-  const view = createDurablePresentation(f.store, f.config, d.port, undefined, async () => "模型已组织交接内容");
+  const view = createDurablePresentation(f.store, f.config, d.port);
   await view.approval(f.store.transaction(id)!, approval);
   const buttons = d.sends[0].components![0].components;
   const longest = handoffFixture.options![1].id;
   const encoded = Buffer.from(approval.approvalId, "hex").toString("base64url");
-  assert.match(d.sends[0].content, /模型已组织交接内容[\s\S]+@bot reply/);
+  assert.match(d.sends[0].content, /需你拍板/);
   assert.deepEqual(buttons.map(({ label, style, disabled }) => [label, style, disabled]), [
     ["方案甲", ButtonStyle.Success, false], ["方案乙", ButtonStyle.Primary, false],
     ["方案丙", ButtonStyle.Primary, false], ["再讨论", ButtonStyle.Primary, false],
@@ -1090,8 +1145,8 @@ test("Discord previews scrub credentials before truncation and reconcile the ori
   const pending = f.store.effect(key)!;
   assert.equal(pending.transactionId, tx.transactionId);
   assert.equal(pending.receipt, null);
-  assert.equal(pending.message_summary?.length, 240);
-  assert.match(pending.message_summary!, /恢复原因 \[REDACTED\] \[REDACTED\] xxx/);
+  assert.ok(pending.message_summary!.length <= 240);
+  assert.match(pending.message_summary!, /阻塞待恢复/);
   assert.ok(!JSON.stringify(pending).includes(configuredSecret));
   assert.ok(!JSON.stringify(pending).includes(credential));
   assert.deepEqual(f.store.unresolvedEffects(tx.transactionId), []);
@@ -1101,7 +1156,7 @@ test("Discord previews scrub credentials before truncation and reconcile the ori
   assert.equal(d.sends.length, 1);
   assert.equal(f.store.effect(key)?.receipt, "message-1");
   assert.equal(f.store.effect(key)?.message_summary, pending.message_summary);
-  assert.deepEqual({ ...f.store.mapping(key) }, { key, channel_id: "parent-channel", message_id: "message-1", thread_id: null });
+  assert.deepEqual({ ...f.store.mapping(key) }, { key, channel_id: "parent-channel", message_id: "message-1", thread_id: null, format_version: "v2" });
   const nextVersion = tx.version + 1;
   await createDurablePresentation(f.store, f.config, d.port, () => undefined)
     .blocker({ ...tx, version: nextVersion, waitingReason: configuredSecret });
@@ -1122,7 +1177,8 @@ test("Discord blocker previews redact credentials joined by normalization before
 
   const [{ message_summary }] = select(f, "SELECT message_summary FROM transaction_effects WHERE key = ?",
     `blocker:${tx.transactionId}:${tx.version}`);
-  assert.equal(message_summary, `事务 ${tx.transactionId} 等待恢复 恢复原因 [REDACTED] [REDACTED]`);
+  assert.match(String(message_summary), /阻塞待恢复/);
+  assert.match(f.store.listOpenPresentationSlots("parent-channel")[0].last_notice_json, /恢复原因.*REDACTED.*REDACTED/s);
 });
 
 test("operator authentication registers rotated viewer credentials before Discord previews are persisted", async (context) => {
@@ -1160,7 +1216,8 @@ test("operator authentication registers rotated viewer credentials before Discor
   await view.blocker({ ...tx, waitingReason: `${initialViewer} ${rotatedViewer} ${operator} ${relay}` });
   const [{ message_summary }] = select(f, "SELECT message_summary FROM transaction_effects WHERE key = ?",
     `blocker:${tx.transactionId}:${tx.version}`);
-  assert.equal(message_summary, `事务 ${tx.transactionId} 等待恢复 [REDACTED] [REDACTED] [REDACTED] [REDACTED]`);
+  assert.match(String(message_summary), /阻塞待恢复/);
+  assert.match(f.store.listOpenPresentationSlots("parent-channel")[0].last_notice_json, /\[REDACTED\] \[REDACTED\] \[REDACTED\] \[REDACTED\]/);
 
   process.env[viewerEnv] = operator;
   assert.equal((await retry()).status, 401);

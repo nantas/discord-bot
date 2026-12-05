@@ -9,7 +9,7 @@ import { listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./
 import { createAnnouncementPublisher } from "./discord_publish.ts";
 import type { EventBus } from "./event_bus.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
-import { approvalFailure, approvalReceipt, createDurablePresentation, discordPresentationPort, handleApprovalButtonInteraction } from "./durable_discord.ts";
+import { approvalFailure, approvalReceipt, createDurablePresentation, discordPresentationPort, handleApprovalButtonInteraction, handleNoticeDetailInteraction } from "./durable_discord.ts";
 import { openHcRunner } from "./durable_runner.ts";
 import { DurableRuntime } from "./durable_runtime.ts";
 import { DurableStore } from "./durable_store.ts";
@@ -169,7 +169,7 @@ async function main() {
       readRelated: createGitHubRelatedPullRequestReader(githubFetcher),
       readPublishedReview: createPublishedReviewReader(githubFetcher, githubFetcher.isReviewAuthor),
       reconcileReviewPublication: createReviewPublicationReconciler(githubFetcher, githubFetcher.isReviewAuthor),
-      presentation: createDurablePresentation(store, config, discordPresentationPort(discord), controlPlaneSecrets, projectAgent.presentHandoff),
+      presentation: createDurablePresentation(store, config, discordPresentationPort(discord), controlPlaneSecrets),
       runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000),
       openBucket: (hour, ledger) => projectAgent.openBucket(hour, ledger, controlPlaneSecrets, store.now),
       appendBucketEntries: (entries, ledger, now) => projectAgent.appendBucketEntries(entries, ledger, now, controlPlaneSecrets) });
@@ -193,6 +193,12 @@ async function main() {
     shutdown.signal.throwIfAborted();
     discord.on(Events.InteractionCreate, (interaction) => {
       if (shutdown.signal.aborted || !interaction.isButton()) return;
+      if (interaction.customId.startsWith("detail:")) {
+        const { host, port } = config.global.webListener;
+        void handleNoticeDetailInteraction(store, config, interaction, controlPlaneSecrets, `http://${host}:${port}/`)
+          .catch(() => console.error("Discord 技术详情回复失败"));
+        return;
+      }
       void handleApprovalButtonInteraction(runtime, interaction, { signal: shutdown.signal });
     });
   }

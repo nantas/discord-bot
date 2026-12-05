@@ -1,3 +1,4 @@
+import { notifySummary } from "./durable_notice.ts";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
@@ -141,7 +142,10 @@ export class DurableRuntime {
   }
 
   async dispatch(intent: RouteIntent, workflow: Workflow, signal?: AbortSignal) {
-    if (intent.decision.action === "NOTIFY") return this.presentation.notify(intent, workflow, signal);
+    if (intent.decision.action === "NOTIFY") {
+      if (notifySummary(intent)) await this.presentation.notify(intent, workflow, signal);
+      return;
+    }
     const workspace = this.worktrees.path(workflow, intent.envelope!.transactionId);
     let admitted = intent;
     if (!intent.state.scopeFingerprint) {
@@ -625,7 +629,8 @@ export class DurableRuntime {
     return result.receipt;
   }
 
-  queueGitHubEvent(pointer: EventPointer, ref: ObjectRef) {
+  queueGitHubEvent(pointer: EventPointer, ref: ObjectRef, title?: string | null) {
+    if (title != null) this.store.updateObjectTitle(ref, title);
     if (!this.store.objectApprovals(ref).length) return;
     const review = pointer.event === "pull_request_review" && ["submitted", "dismissed"].includes(pointer.action ?? "");
     if (review || this.isLifecycleEvent(pointer)) this.store.queueNativeAction(pointer.deliveryId, pointer);
