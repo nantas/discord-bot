@@ -904,6 +904,109 @@ test("approval mention resolves a unique prefix and rejects ambiguous prefixes",
   assert.equal(f.store.resolveApprovalId(approvalId.slice(0,9)),approvalId);
 });
 
+test("blocker resolution waits for all transactions on the object, then retries a gray edit after restart", async context => {
+  const discord = fakeDiscord();
+  let fail = true;
+  const resolved: ReturnType<typeof renderNoticePayload>[] = [];
+  const f = fixture(context, false, undefined, (store, config) => {
+    config.global.discordPresentation.mode = "channel";
+    return createDurablePresentation(store, config, {...discord.port, async edit(channel, id, input, signal) {
+      if (input.card?.notice.lifecycle === "resolved") {
+        if (fail) { fail = false; throw new Error("temporary PATCH failure"); }
+        resolved.push(renderNoticePayload(input,true));
+      }
+      await discord.port.edit(channel,id,input,signal);
+    }});
+  });
+  const one = f.store.admit(f.intent(issue,"first"),f.folder);
+  const two = f.store.admit(f.intent(issue,"second"),f.folder);
+  for (const tx of [one,two]) f.store.phase(tx,"检查","waiting-human","等待",null,"worktree_unavailable");
+  await f.runtime.processOnce();
+  const slot = () => f.store.listOpenPresentationSlots("parent-channel").find(s => s.disposition === "recover");
+  const original = slot()!;
+  assert.ok(original);
+  await f.runtime.retryBlocked(one.transactionId, f.store.transaction(one.transactionId)!, "已核实");
+  await f.runtime.processOnce();
+  assert.equal(slot()?.message_id, original.message_id);
+  assert.equal(resolved.length,0);
+  f.store.phase(f.store.transaction(two.transactionId)!,"完成","completed","已结束",null,null);
+  await f.runtime.processOnce();
+  assert.ok(slot(),"failed PATCH keeps the retry intent open");
+  f.reopen();
+  await f.runtime.processOnce();
+  await f.runtime.processOnce();
+  assert.equal(resolved.length,1);
+  assert.equal(JSON.parse(JSON.stringify(resolved[0])).components[0].accent_color,0x6B7280);
+  assert.deepEqual(resolved[0].allowed_mentions,{parse:[]});
+  assert.equal(slot(),undefined);
+  const closed = f.store.getPresentationSlot(original.slot_key)!;
+  assert.equal(closed.message_id,original.message_id);
+  assert.equal(JSON.parse(closed.last_notice_json).lifecycle,"resolved");
+  assert.equal(JSON.parse(closed.last_notice_json).badge,"阻塞已恢复");
+});
+
+test("legacy blocker resolution patches the original plain message without V2 flags", async context => {
+  const f = fixture(context);
+  const tx = f.store.admit(f.intent(),f.folder);
+  const object = {repository: "sandbox/project",kind:"issue",number:12,title:"标题",url:"https://github.com/sandbox/project/issues/12"};
+  const notice = {kind:"blocker",disposition:"recover",lifecycle:"open",badge:"阻塞待恢复",object,summary:"等待",transactionId:tx.transactionId};
+  const slot = {slot_key:"legacy",channel_id:"parent-channel",thread_id:"old-thread",message_id:"old-message",disposition:"recover" as const,
+    digest:"old",update_count:1,format_version:"legacy" as const,last_notice_json:JSON.stringify(notice),created_at:f.now,updated_at:f.now};
+  f.store.upsertPresentationSlot(slot);
+  let edits = 0;
+  const port = {...fakeDiscord().port, async edit(channel:string,message:string,input:Parameters<DiscordPresentationPort["edit"]>[2]) {
+    assert.equal(channel,slot.thread_id); assert.equal(message,slot.message_id);
+    const payload = renderNoticePayload(input,true);
+    assert.match(payload.content!,/阻塞已恢复/); assert.equal(payload.flags,undefined); assert.deepEqual(payload.allowed_mentions,{parse:[]});
+    edits++;
+  }};
+  await createDurablePresentation(f.store,f.config,port).resolveBlocker!(slot);
+  assert.equal(edits,1); assert.equal(f.store.recoveredBlockerSlots().length,0);
+});
+
+test("action inbox follows phase, daily handoff replacement and GitHub closure, preserving terminal CONSULT work", async context => {
+  const f = fixture(context);
+  const discord = fakeDiscord();
+  const view = () => createDurablePresentation(f.store,f.config,discord.port);
+  const tx = f.store.admit(f.intent(),f.folder);
+  assert.equal(tx.envelope.action,"CONSULT");
+  const inbox = async () => {
+    let content = "";
+    const interaction = {commandName:"inbox",guildId:guild,user:{id:actor.id,bot:false},reply:async (data:{components:{components:{content:string}[]}[]}) => {content=data.components[0].components[0].content;}};
+    await handleInboxCommandInteraction(f.store,f.config,interaction as unknown as Parameters<typeof handleInboxCommandInteraction>[2],()=>[],"http://127.0.0.1:5432/");
+    return content;
+  };
+  const present = async (transactionId:string, phase:string, status:"running"|"completed", intent:"action"|"info", key:string) => {
+    const handoff: Handoff = {intent, gate:"deploy",summary:key};
+    f.store.phase(f.store.transaction(transactionId)!,phase,status,key,null,null,handoff);
+    const item = f.store.pendingPhaseHandoffs().find(item=>item.handoff.summary===key)!;
+    await view().handoff!(f.store.transaction(transactionId)!,item);
+    f.store.markPhaseHandoffPresented(item.handoffKey);
+  };
+  await present(tx.transactionId,"deploy","running","action","中间待办");
+  assert.match(await inbox(),/中间待办/);
+  f.store.phase(f.store.transaction(tx.transactionId)!,"done","completed","结束",null,null);
+  assert.doesNotMatch(await inbox(),/中间待办/);
+  const terminal = f.store.admit(f.intent(issue,"terminal"),f.folder);
+  await present(terminal.transactionId,"signoff","completed","action","终态待办");
+  assert.match(await inbox(),/终态待办/);
+  const day1 = f.store.listOpenPresentationSlots("parent-channel").find(s=>s.disposition==="action")!;
+  f.advance(86_400_000);
+  const next = f.store.admit(f.intent(issue,"day2"),f.folder);
+  await present(next.transactionId,"followup","running","info","仅作通知");
+  assert.equal(JSON.parse(f.store.getPresentationSlot(day1.slot_key)!.last_notice_json).lifecycle,"superseded");
+  // Simulate two open historical rows from an older database. The newer FYI still wins the inbox read.
+  f.bus.store.db.prepare(`UPDATE presentation_slots SET last_notice_json = json_set(last_notice_json,'$.lifecycle','open') WHERE slot_key = ?`).run(day1.slot_key);
+  assert.doesNotMatch(await inbox(),/终态待办/);
+  await present(next.transactionId,"external","completed","action","对象待办");
+  assert.match(await inbox(),/对象待办/);
+  f.issue={...issueState,state:"closed",closedAt:time};
+  f.events.push({sequence:1,receivedAt:time,deliveryId:"closed-action",event:"issues",action:"closed",...issue});
+  await f.bus.pullOnce(); await f.bus.processOnce();
+  f.reopen();
+  assert.doesNotMatch(await inbox(),/对象待办/);
+});
+
 test("personal inbox orders authorized open items, redacts text, and bounds overflow",async context => {
   const f = fixture(context);
   const request = async (user=actor.id) => {
@@ -918,7 +1021,9 @@ test("personal inbox orders authorized open items, redacts text, and bounds over
   const intent=f.intent(); intent.state.title="标题 fake-private";
   const tx=f.store.admit(intent,f.folder);
   const view=createDurablePresentation(f.store,f.config,fakeDiscord().port,()=>["fake-private"]);
-  await view.handoff!(tx,{transactionId:tx.transactionId,generation:1,version:1,phase:"test",status:"running",created_at:f.now,presented_at:null,handoffKey:"action",handoff:{intent:"action",summary:"实操"}});
+  const actionTx = f.store.admit(f.intent(issue,"external-todo"), f.folder);
+  f.store.phase(actionTx,"test","completed","已交接",null,null);
+  await view.handoff!(f.store.transaction(actionTx.transactionId)!,{transactionId:actionTx.transactionId,generation:1,version:2,phase:"test",status:"completed",created_at:f.now,presented_at:null,handoffKey:"action",handoff:{intent:"action",summary:"实操"}});
   const {approvalId}=f.store.openApproval(tx,"inbox","work","审批 fake-private",f.workflow.approval.approverGroup,issueState);
   f.store.mapMessage(`approval-message:${approvalId}`,"chan","approval-msg","thread");
   f.store.phase(f.store.transaction(tx.transactionId)!,"恢复","waiting-human","检查",null,"worktree_unavailable");
@@ -929,7 +1034,11 @@ test("personal inbox orders authorized open items, redacts text, and bounds over
   assert.match(content,/标题 \[REDACTED\]/); assert.doesNotMatch(content,/fake-private/);
   assert.match(await request("not-approver"),/没有待你处理/);
   const action=f.store.listOpenPresentationSlots("parent-channel").find(s=>s.disposition === "action")!;
-  for(let n=0;n<120;n++) f.store.upsertPresentationSlot({...action,slot_key:`more:${n}`});
+  for (let n=0; n<120; n++) {
+    const notice = JSON.parse(action.last_notice_json);
+    notice.handoff.gate = `gate-${n}`;
+    f.store.upsertPresentationSlot({...action, slot_key:`more:${n}`, last_notice_json:JSON.stringify(notice)});
+  }
   const many=await request(); assert.ok(many.length<4000); assert.match(many,/另有 \d+ 项.*控制台/s);
 });
 

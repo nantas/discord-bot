@@ -1,4 +1,4 @@
-import type { PresentationSlot } from "./durable_notice.ts";
+import type { HumanNotice, PresentationSlot } from "./durable_notice.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { utcHour, type BucketCategory, type BucketEntryDraft, type BucketReceipt } from "./bucket_entries.ts";
@@ -6,6 +6,11 @@ import { issueFingerprint, stableKey, type DispatchEnvelope, type ObjectRef, typ
 import type { EventStore, ReviewReceipt, ReviewRef, RouteIntent, Target } from "./event_store.ts";
 import { truncateHandoffText, type Handoff } from "./durable_handoff.ts";
 import type { RunnerCleanupMode, RunnerCleanupObservation, RunnerCleanupTarget } from "./durable_runner.ts";
+
+// SQLite uses this identity for phase cards across daily threads. Other notice kinds keep their own slots.
+const phaseSlotGroup = `json_array(json_extract(last_notice_json,'$.object.repository'), json_extract(last_notice_json,'$.object.kind'),
+  json_extract(last_notice_json,'$.object.number'), coalesce(json_extract(last_notice_json,'$.handoff.gate'), ''))`;
+const openAction = `disposition = 'action' AND json_extract(last_notice_json,'$.lifecycle') = 'open'`;
 
 export const callbackScopes = ["phase", "subscriptions", "deliveries/ack", "approvals", "heartbeat"] as const;
 export type Scope = typeof callbackScopes[number];
@@ -165,6 +170,10 @@ export class DurableStore {
       ) STRICT;
       CREATE TABLE IF NOT EXISTS native_action_events (
         delivery_id TEXT PRIMARY KEY, pointer TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS presentation_closed_objects (
+        repository TEXT NOT NULL, object_kind TEXT NOT NULL, object_number INTEGER NOT NULL,
+        PRIMARY KEY (repository, object_kind, object_number)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS presentation_pending (
         effect_key TEXT PRIMARY KEY, destination TEXT NOT NULL, notice_json TEXT NOT NULL
@@ -380,6 +389,11 @@ export class DurableStore {
         version = version + 1, updated_at = ? WHERE transactionId = ? AND version = ? AND status <> 'completed'`,
       phase, status, summary, checkpoint, reason, this.now(), tx.transactionId, tx.version);
       if (!changed) throw new DurableError(409, "transaction_changed");
+      if (phase !== tx.phase || status === "completed") {
+        this.run(`UPDATE presentation_slots SET last_notice_json = json_set(last_notice_json,'$.lifecycle','resolved')
+          WHERE ${openAction} AND json_extract(last_notice_json,'$.transactionId') = ?
+          AND json_extract(last_notice_json,'$.phase') <> ?`, tx.transactionId, phase);
+      }
       const category = status === "waiting-human" ? "blocker" : tx.status === "waiting-human" ? "recovery" : "phase";
       this.bucketEntry(`phase:${tx.transactionId}:${tx.generation}:${tx.version + 1}`, category, tx.transactionId,
         `${phase} · ${status}\n${[summary, reason].filter(Boolean).join("\n")}`);
@@ -933,19 +947,69 @@ export class DurableStore {
     return this.get("SELECT * FROM presentation_slots WHERE slot_key = ?", key) as PresentationSlot | undefined;
   }
 
+  // Rank before filtering lifecycle or disposition: a newer FYI or closed card suppresses older actions.
   listOpenPresentationSlots(channel: string) {
-    return this.events.db.prepare(`SELECT * FROM presentation_slots WHERE channel_id = ?
-      AND json_extract(last_notice_json, '$.lifecycle') = 'open' ORDER BY updated_at DESC`).all(channel) as PresentationSlot[];
+    return this.events.db.prepare(`SELECT slots.* FROM presentation_slots slots JOIN (SELECT rowid AS slot_row, row_number() OVER (
+      PARTITION BY CASE WHEN json_extract(last_notice_json,'$.kind') = 'phase-handoff' THEN ${phaseSlotGroup} ELSE slot_key END
+      ORDER BY updated_at DESC, rowid DESC) AS ordinal FROM presentation_slots WHERE channel_id = ?) ranked ON ranked.slot_row = slots.rowid
+      WHERE ordinal = 1 AND json_extract(last_notice_json,'$.lifecycle') = 'open'
+      AND NOT (disposition = 'action' AND EXISTS (SELECT 1 FROM transactions
+        WHERE transactionId = json_extract(last_notice_json,'$.transactionId') AND status = 'completed'
+        AND phase <> json_extract(last_notice_json,'$.phase'))) ORDER BY updated_at DESC`).all(channel) as PresentationSlot[];
+  }
+
+  recoveredBlockerSlots() {
+    return this.events.db.prepare(`SELECT s.* FROM presentation_slots s JOIN transactions owner
+      ON owner.transactionId = json_extract(s.last_notice_json,'$.transactionId')
+      WHERE s.disposition = 'recover' AND json_extract(s.last_notice_json,'$.lifecycle') = 'open'
+      AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.repository_id = owner.repository_id AND t.object_kind = owner.object_kind
+        AND t.object_number = owner.object_number AND t.status = 'waiting-human')`).all() as PresentationSlot[];
+  }
+
+  observePresentationObject(ref: ObjectRef, state: ObjectState['state']) {
+    const repository = ref.repository.fullName.toLowerCase();
+    const {kind, number} = ref.object;
+    if (state === 'open') {
+      this.run('DELETE FROM presentation_closed_objects WHERE repository = ? AND object_kind = ? AND object_number = ?', repository, kind, number);
+      return;
+    }
+    this.events.atomic(() => {
+      this.run('INSERT OR IGNORE INTO presentation_closed_objects VALUES (?, ?, ?)', repository, kind, number);
+      this.run(`UPDATE presentation_slots SET last_notice_json = json_set(last_notice_json,'$.lifecycle','resolved') WHERE ${openAction}
+        AND lower(json_extract(last_notice_json,'$.object.repository')) = ? AND json_extract(last_notice_json,'$.object.kind') = ?
+        AND json_extract(last_notice_json,'$.object.number') = ?`, repository, kind, number);
+    });
   }
 
   upsertPresentationSlot(slot: PresentationSlot) {
+    this.events.atomic(() => this.writePresentationSlot(slot));
+  }
+
+  private writePresentationSlot(slot: PresentationSlot) {
+    const notice = JSON.parse(slot.last_notice_json) as HumanNotice;
+    if (notice.kind === 'phase-handoff') {
+      const {repository, kind, number} = notice.object;
+      const gate = notice.handoff?.gate ?? '';
+      this.run(`UPDATE presentation_slots SET last_notice_json = json_set(last_notice_json,'$.lifecycle','superseded')
+        WHERE channel_id = ? AND slot_key <> ? AND json_extract(last_notice_json,'$.kind') = 'phase-handoff'
+        AND ${phaseSlotGroup} = json_array(?, ?, CAST(? AS INTEGER), ?) AND json_extract(last_notice_json,'$.lifecycle') = 'open'`,
+      slot.channel_id, slot.slot_key, repository, kind, number, gate);
+      // A delayed Discord receipt can arrive after its phase changed or after GitHub reported closure.
+      if (notice.disposition === 'action') {
+        const closed = this.get('SELECT 1 FROM presentation_closed_objects WHERE repository = ? AND object_kind = ? AND object_number = ?', repository.toLowerCase(), kind, number);
+        const moved = this.get(`SELECT 1 FROM transactions WHERE transactionId = ? AND phase <> ? AND
+          (status = 'completed' OR EXISTS (SELECT 1 FROM phase_handoffs WHERE transactionId = transactions.transactionId AND phase = ?))`,
+        notice.transactionId ?? null, notice.phase ?? null, notice.phase ?? null);
+        if (closed || moved) notice.lifecycle = 'resolved';
+      }
+    }
     this.run(`INSERT INTO presentation_slots (slot_key, channel_id, thread_id, message_id, disposition, digest,
       update_count, format_version, last_notice_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(slot_key) DO UPDATE SET message_id=excluded.message_id, disposition=excluded.disposition,
       digest=excluded.digest, update_count=excluded.update_count, format_version=excluded.format_version,
       last_notice_json=excluded.last_notice_json, updated_at=excluded.updated_at`,
     slot.slot_key, slot.channel_id, slot.thread_id, slot.message_id, slot.disposition, slot.digest, slot.update_count,
-    slot.format_version, slot.last_notice_json, slot.created_at, slot.updated_at);
+    slot.format_version, JSON.stringify(notice), slot.created_at, slot.updated_at);
   }
 
   mapping(key: string) {

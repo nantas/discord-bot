@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { ButtonStyle, ComponentType, MessageFlags, SeparatorSpacingSize, TextInputStyle, Routes, type ModalSubmitInteraction, type ChatInputCommandInteraction, type APIActionRowComponent, type APIButtonComponentWithCustomId,
   type APIMessage, type ButtonInteraction, type Client, type InteractionDeferReplyOptions, type REST } from "discord.js";
-import { conciseText, noticeDisposition, noticeSummary, notifySummary, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice } from "./durable_notice.ts";
+import { conciseText, plainText, noticeDisposition, noticeSummary, notifySummary, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice } from "./durable_notice.ts";
 import { truncateHandoffText } from "./durable_handoff.ts";
 import type { Workflow } from "./event_router.ts";
 import { stableKey } from "./event_router.ts";
@@ -21,7 +21,7 @@ export function approvalButtons(approval: Pick<Approval, "approvalId" | "version
   const components = options?.length ? options.map(({ label, id, recommended }) => {
     const fullId = `approval:choice:${approvalId}:${version}:${id}`;
     const customId = fullId.length <= 100 ? fullId : `approval:c:${Buffer.from(approvalId, "hex").toString("base64url")}:${version}:${id}`;
-    return button(customId, truncateHandoffText(safeLabel(label), 34), recommended ? ButtonStyle.Success : ButtonStyle.Primary);
+    return button(customId, truncateHandoffText(plainText(safeLabel(label), 34), 34), recommended ? ButtonStyle.Success : ButtonStyle.Primary);
   }) : [button(`approval:approve:${approvalId}:${version}`, "Approve", ButtonStyle.Success),
     button(`approval:reject:${approvalId}:${version}`, "Reject", ButtonStyle.Danger)];
   return [{ type: ComponentType.ActionRow, components }] satisfies APIActionRowComponent<APIButtonComponentWithCustomId>[];
@@ -276,9 +276,12 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       const prior = store.getPresentationSlot(slotKey);
       const digest = stableKey(JSON.stringify({ ...notice, transactionId: undefined }));
       const txId = notice.transactionId ?? null;
-      if (prior?.digest === digest) {
+      if (prior?.digest === digest && JSON.parse(prior.last_notice_json).lifecycle === notice.lifecycle) {
         store.events.atomic(() => {
           store.beginEffect(key, txId, "discord-edit", target);
+          if (notice.kind === "phase-handoff" && JSON.parse(prior.last_notice_json).transactionId !== notice.transactionId) {
+            store.upsertPresentationSlot({...prior, last_notice_json: JSON.stringify(notice), updated_at: store.now()});
+          }
           store.finishEffect(key, "unchanged");
           store.completePresentation(key);
         });
@@ -345,6 +348,28 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
         summary: approval.handoff?.summary ?? approval.question, handoff: { ...approval.handoff, summary: approval.handoff?.summary ?? approval.question, question: approval.question }, transactionId: tx.transactionId, approvalId: approval.approvalId
       }, approval, signal);
     },
+    async resolveBlocker(slot, signal) {
+      const previous = JSON.parse(slot.last_notice_json) as HumanNotice;
+      const notice: HumanNotice = {...previous, disposition: "fyi", lifecycle: "resolved", badge: "阻塞已恢复",
+        summary: "该对象的事务已解除阻塞。", handoff: undefined, waitingReason: undefined};
+      const key = `blocker-resolved:${slot.slot_key}:${slot.message_id}:${slot.digest}`;
+      const sanitizeText = (value: string) => sanitizeControlPlaneText(value, knownSecrets());
+      const content = sanitizeText(noticeSummary(notice));
+      const summary = summarize(content);
+      const txId = notice.transactionId ?? null;
+      beginPresentation(key, txId, "discord-edit", slot.message_id, content, summary);
+      const marker = `m:${stableKey("discord-message", key).slice(0,12)}`;
+      await port.edit(slot.thread_id, slot.message_id, {content, sanitizeText,
+        ...(slot.format_version === "v2" && {card: {notice, marker, count: slot.update_count}})}, signal);
+      store.events.atomic(() => {
+        const current = store.getPresentationSlot(slot.slot_key);
+        if (current?.message_id === slot.message_id && current.digest === slot.digest) {
+          store.upsertPresentationSlot({...slot, disposition: "fyi", digest: stableKey(key), last_notice_json: JSON.stringify(notice), updated_at: store.now()});
+        }
+        store.recordDiscordEffect(key, "resolved", {channel_id: slot.thread_id, thread_id: slot.thread_id === slot.channel_id ? null : slot.thread_id,
+          message_id: slot.message_id, format_version: slot.format_version}, txId, summary);
+      });
+    },
     async blocker(tx, signal) {
       const workflow = config.workflows.get(tx.ref.repository.fullName);
       if (!workflow) return;
@@ -367,17 +392,20 @@ export function renderNoticePayload(message: MessageInput, editing = false) {
   const tone = notice.lifecycle === "open" ? disposition : "fyi";
   const sanitizeText = message.sanitizeText ?? ((value: string) => value);
   const text = (content: string) => ({ type: ComponentType.TextDisplay, content: sanitizeText(content) });
-  const header = text(`### ${{ recover: "🔴", decide: "🟠", action: "🔵", fyi: "⚪" }[tone]} ${badge} · ${object.repository.split("/").at(-1)}#${object.number} ${conciseText(object.title ?? "", 140)}`.trim());
+  const header = text(`### ${{ recover: "🔴", decide: "🟠", action: "🔵", fyi: "⚪" }[tone]} ${badge} · ${object.repository.split("/").at(-1)}#${object.number} ${plainText(object.title ?? "", 140)}`.trim());
   const url = URL.canParse(object.url) && new URL(object.url);
   const title = url && url.protocol === "https:" ? { type: ComponentType.Section, components: [header], accessory: { type: ComponentType.Button, style: ButtonStyle.Link, url: object.url, label: object.kind === "issue" ? "打开 Issue" : "打开 PR" } } : header;
   const users = !editing && (tone === "recover" || tone === "decide") ? mentionUsers?.slice(0, 100) : undefined;
   const lines = [conciseText(handoff?.headline ?? notice.summary) || "查看技术详情了解进展。"];
   const speakers = users?.filter(id => /^[1-9]\d{0,19}$/.test(id)).slice(0, 20);
   if (speakers?.length) lines.push(speakers.map(id => `<@${id}>`).join(" "));
-  if (handoff?.nextStep) lines.push(`**下一步** ${conciseText(handoff.nextStep)}`);
-  if (handoff?.blockedBy?.length) lines.push(`**前置阻塞** ${handoff.blockedBy.map(s => conciseText(s, 100)).join("，")}`);
-  if (handoff?.question) lines.push(`**问题** ${conciseText(handoff.question)}`);
-  for (const option of handoff?.options ?? []) lines.push(`- ${conciseText(option.label, 34)}${option.description ? ` · ${conciseText(option.description, 56)}` : ""}`);
+  const next = conciseText(handoff?.nextStep ?? "");
+  const blocked = handoff?.blockedBy?.map(s => conciseText(s, 100)).filter(Boolean).join("，");
+  const question = conciseText(handoff?.question ?? "");
+  if (next) lines.push(`**下一步** ${next}`);
+  if (blocked) lines.push(`**前置阻塞** ${blocked}`);
+  if (question) lines.push(`**问题** ${question}`);
+  for (const option of handoff?.options ?? []) lines.push(`- ${plainText(option.label, 34)}${option.description ? ` · ${plainText(option.description, 56)}` : ""}`);
   const buttons = message.components?.flatMap(row => row.components) ?? [];
   const add = (label: string, custom_id: string, disabled = false) => buttons.push({ type: ComponentType.Button, style: ButtonStyle.Secondary, label, custom_id, disabled });
   if (notice.approvalId) { add("附意见回复…", `approval-modal:${notice.approvalId}`, notice.lifecycle !== "open"); add("技术详情", `detail:approval:${notice.approvalId}`); }
@@ -388,7 +416,7 @@ export function renderNoticePayload(message: MessageInput, editing = false) {
   const rows = [];
   for (let i = 0;i < buttons.length;i += 5) rows.push({ type: ComponentType.ActionRow, components: buttons.slice(i, i + 5) });
   const short = (notice.approvalId ?? notice.transactionId)?.slice(0, 8) ?? `#${object.number}`;
-  const footer = text(`-# ${conciseText(handoff?.gate ?? notice.kind, 60)} · ${short} · ${count > 1 ? `已合并 ${count} 次更新` : "首次发布"}`);
+  const footer = text(`-# ${plainText(handoff?.gate ?? notice.kind, 60)} · ${short} · ${count > 1 ? `已合并 ${count} 次更新` : "首次发布"}`);
   footer.content += ` · ${marker}`;
   return {
     flags: MessageFlags.IsComponentsV2 | (!editing && (tone === "action" || tone === "fyi") ? MessageFlags.SuppressNotifications : 0), allowed_mentions: speakers?.length ? { parse: [], users: speakers } : allowed_mentions,
@@ -493,7 +521,7 @@ export async function handleInboxCommandInteraction(store: DurableStore, config:
   const groups: string[][] = [[], [], []];
   function add(group: number, object: HumanNotice["object"], summary: string, channel?: string, message?: string) {
     const url = channel && message ? `https://discord.com/channels/${interaction.guildId}/${channel}/${message}` : object.url;
-    const name = `${object.repository.split("/").at(-1)}#${object.number} ${conciseText(object.title ?? "", 95)}`.trim();
+    const name = `${object.repository.split("/").at(-1)}#${object.number} ${plainText(object.title ?? "", 95)}`.trim();
     groups[group].push(clean(`${name} · ${conciseText(summary, 120)} [查看](<${url}>)`));
   }
   const channels = new Set([...workflows.values()].map(w => config.instance.discord.channelIds[w.discordChannel]));

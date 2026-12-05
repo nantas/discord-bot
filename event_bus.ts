@@ -14,7 +14,7 @@ export type EventBusPorts = {
   readObject: ReadObject;
   bucketSecrets?: BucketSecrets;
   // Synchronous durable observers commit with routing and can reconcile independently.
-  onObjectEvent?: (pointer: EventPointer, ref: ObjectRef, title?: string | null) => void;
+  onObjectEvent?: (pointer: EventPointer, ref: ObjectRef, title?: string | null, state?: ObjectState["state"]) => void;
   // Transport success is separate from the recipient's durable acceptance.
   sendDelivery?: (delivery: Delivery, signal?: AbortSignal) => Promise<void>;
   // Destinations persist this request ID before starting work and return the same result on retry.
@@ -362,7 +362,7 @@ export class EventBus {
           ? this.store.issueChangeSummary(ref, state, row.position) : undefined;
         this.store.route({ ...(changeSummary && {changeSummary}), requestId: envelope?.requestId ?? stableKey("dispatch", event.eventKey), ref, state, event, decision, pointer, envelope });
       }
-      this.ports.onObjectEvent?.(pointer, ref, state.title);
+      this.ports.onObjectEvent?.(pointer, ref, state.title, state.state);
       const storedEvent: StoredInboxEvent = snapshotEvent ? { ...event, snapshotEvent } : event;
       this.store.finish(row, "processed", outcome, storedEvent, state);
     });

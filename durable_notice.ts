@@ -51,15 +51,20 @@ export function waitingReasonText(reason: string | null) {
   return Object.hasOwn(reasons, code) ? reasons[code] : "事务需要人工恢复。请查看技术详情，核实最后一次操作的收据后重试。";
 }
 
+export function plainText(value: string, max: number) {
+  return Array.from(value.replace(/\s+/g, " ").trim()).slice(0, max).join("");
+}
+
 export function conciseText(value: string, max = 340) {
-  return Array.from(value.split(/\r?\n/).filter(line => !/^\s*(?:```|\$ |(?:git|gh|npm|node|uv|python3?|curl|hc)\s)/.test(line))
-    .join(" ").replace(/\b[a-f\d]{40,64}\b/gi, "").replace(/\s+/g, " ").trim()).slice(0, max).join("");
+  const withoutHashes = value.replace(/\b[a-f\d]{40,64}\b/gi, "");
+  const prose = withoutHashes.split(/\r?\n/).filter(line => !/^\s*(?:```|\$ |(?:git|gh|npm|node|uv|python3?|curl|hc)\s)/.test(line)).join(" ");
+  return plainText(prose, max) || plainText(withoutHashes, max) || plainText(value, max);
 }
 export function sanitizeControlPlaneText(value: string, secrets: ReturnType<BucketSecrets>) {
   return redactBucketText(value, secrets);
 }
 export function noticeSummary(notice: HumanNotice) {
-  const title = [notice.object.repository + "#" + notice.object.number, notice.object.title].filter(Boolean).join(" ");
+  const title = [notice.object.repository + "#" + notice.object.number, plainText(notice.object.title ?? "", 140)].filter(Boolean).join(" ");
   return `${notice.badge} · ${title}\n${conciseText(notice.handoff?.headline ?? notice.summary)}`;
 }
 export function notifySummary(intent: RouteIntent): string | null {

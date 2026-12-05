@@ -64,6 +64,17 @@ test("V2 payloads respect Discord field, button, color and notification constrai
   }
 });
 
+test("tool-prefixed titles, options and actionable instructions remain readable", () => {
+  const notice: HumanNotice = {kind:"phase-handoff", disposition:"action", badge:"待你实操", lifecycle:"open",
+    object:{...object,title:"git worktree cleanup on crash"}, summary:"检查", handoff:{summary:"检查", nextStep:"gh pr review #42",
+      blockedBy:["  "], question:"\t", gate:"git review", options:[{id:"a",label:"npm test",description:"node report"}]}};
+  const json = JSON.stringify(renderNoticePayload({content:"",card:{notice,marker,count:1}}));
+  for (const value of ["git worktree cleanup on crash", "**下一步** gh pr review #42", "npm test", "node report", "git review"]) assert.ok(json.includes(value),value);
+  assert.doesNotMatch(json,/\*\*前置阻塞\*\*|\*\*问题\*\*/);
+  notice.handoff!.nextStep = "  ";
+  assert.doesNotMatch(JSON.stringify(renderNoticePayload({content:"",card:{notice,marker,count:1}})),/\*\*下一步\*\*/);
+});
+
 test("history reconciles markers in owned nested TextDisplays and legacy plain text", async () => {
   const old = "a".repeat(24);
   const rest = { get: async () => [{ id: "foreign", author: { id: "other" }, content: marker }, { id: "card", author: { id: "bot" }, components: [{ components: [{ components: [{ content: `-# note · ${marker}` }] }] }] }, { id: "old", author: { id: "bot" }, content: `legacy\n\n-# ${old}` }] };

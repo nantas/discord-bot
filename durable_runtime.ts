@@ -1,4 +1,4 @@
-import { notifySummary } from "./durable_notice.ts";
+import { notifySummary, type PresentationSlot } from "./durable_notice.ts";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
@@ -17,6 +17,7 @@ export type DurablePresentation = {
   notify(intent: RouteIntent, workflow: Workflow, signal?: AbortSignal): Promise<void>;
   approval(tx: Transaction, approval: Approval, signal?: AbortSignal): Promise<void>;
   blocker(tx: Transaction, signal?: AbortSignal): Promise<void>;
+  resolveBlocker?(slot: PresentationSlot, signal?: AbortSignal): Promise<void>;
   handoff?(tx: Transaction, item: PhaseHandoffRecord, signal?: AbortSignal): Promise<void>;
 };
 
@@ -289,6 +290,12 @@ export class DurableRuntime {
         this.retryAfter.set(retryKey, this.store.now() + 15_000);
       } finally { this.stepping.delete(tx.transactionId); }
     }));
+    if (this.presentation.resolveBlocker) {
+      for (const slot of this.store.recoveredBlockerSlots()) {
+        if (signal?.aborted) return;
+        await this.presentation.resolveBlocker(slot, signal).catch(() => {}); // Leave the open slot for the next tick.
+      }
+    }
     if (!signal?.aborted) await this.flushBucketEntries();
   }
 
@@ -629,7 +636,8 @@ export class DurableRuntime {
     return result.receipt;
   }
 
-  queueGitHubEvent(pointer: EventPointer, ref: ObjectRef, title?: string | null) {
+  queueGitHubEvent(pointer: EventPointer, ref: ObjectRef, title?: string | null, state?: ObjectState["state"]) {
+    if (state) this.store.observePresentationObject(ref, state);
     if (title != null) this.store.updateObjectTitle(ref, title);
     if (!this.store.objectApprovals(ref).length) return;
     const review = pointer.event === "pull_request_review" && ["submitted", "dismissed"].includes(pointer.action ?? "");
