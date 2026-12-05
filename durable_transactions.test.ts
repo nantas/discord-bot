@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { dialogueDispatch } from "./dialogue_dispatch.ts";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
@@ -74,6 +74,8 @@ else if (args[0] === 'step') {
   const workspace = JSON.parse(args[args.indexOf('--config-set') + 1].slice('worktree-path='.length));
   execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-qb', args[2], workspace, args[4]]);
   console.log(JSON.stringify({ path: workspace, branch: args[2] }));
+} else if (args[0] === 'remove' && args.slice(1, 4).join(' ') === '--foreground --no-hooks --no-delete-branch') {
+  execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'worktree', 'remove', '--', args[4]]);
 } else process.exitCode = 1;
 `, { mode: 0o700 });
     isolatedWorktrees = gitWorktrees([folder], { wtBin, trustFile });
@@ -4019,6 +4021,10 @@ function cleanupQueue(f: Fixture) {
   return select(f, "SELECT * FROM runner_cleanup_queue ORDER BY terminal, id");
 }
 
+function worktreeQueue(f: Fixture) {
+  return select(f, "SELECT * FROM worktree_cleanup_queue ORDER BY transactionId");
+}
+
 async function eventually(check: () => boolean, description: string) {
   const deadline = Date.now() + 12_000;
   while (!check() && Date.now() < deadline) await delay(10);
@@ -4122,11 +4128,15 @@ test("cleanup queue migration preserves a pre-cleanup transaction across reopen"
     db.exec(`INSERT INTO transactions VALUES
       ('old', 'old-request', '{"version":1,"object":{"kind":"issue","number":12}}', 'sandbox/project', 44, 'issue', 12, NULL, '{}', 'running phase', 'running',
       4, 'checkpoint', 'execution', 'old-session', 1, '/workspace/old', 'old-pi', 'told', 'durable-old', 0, NULL, 'summary', 0, 123);
+      INSERT INTO transactions SELECT 'historical', 'historical-request', envelope, repository, repository_id, object_kind, object_number,
+        head_sha, observed, 'done', 'completed', version, checkpoint, role, sessionId, generation, '/workspace/historical', piSession,
+        NULL, NULL, replayAfter, waitingReason, summary, nextProbe, updated_at FROM transactions WHERE transactionId = 'old';
       INSERT INTO transaction_review_sessions VALUES ('old', 1, 'review-session', 'treview', 29);`);
     assert.ok(db.prepare("PRAGMA table_info(transactions)").all().every(({ name }) => name !== "terminalCreatedMs"));
     assert.ok(db.prepare("PRAGMA table_info(transaction_review_sessions)").all()
       .every(({ name }) => name !== "terminalCreatedMs" && name !== "terminalName"));
     assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'runner_cleanup_queue'").get(), undefined);
+    assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'worktree_cleanup_queue'").get(), undefined);
   }
   const expected = { id: 1, terminal: "told", terminalName: "durable-old", terminalCreatedMs: null, workspace: "/workspace/old",
     transactionId: "old", generation: 1, role: "primary", mode: "close", reason: "handoff", attempts: 0, next_attempt_at: 1_000, created_at: 1_000 };
@@ -4136,6 +4146,11 @@ test("cleanup queue migration preserves a pre-cleanup transaction across reopen"
       const store = new DurableStore(events, { now: () => 1_000 });
       const tx = store.transaction("old")!;
       assert.equal(tx.requestId, "old-request");
+      assert.equal(store.transaction("historical")?.status, "completed");
+      assert.deepEqual(events.db.prepare("SELECT * FROM worktree_cleanup_queue").all(), []);
+      assert.equal(events.db.prepare("PRAGMA table_list('worktree_cleanup_queue')").get()?.strict, 1);
+      assert.equal(events.db.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND name = 'worktree_cleanup_due'").get()?.name,
+        "worktree_cleanup_due");
       assert.equal(tx.checkpoint, "checkpoint");
       assert.equal(tx.terminalCreatedMs, null);
       assert.deepEqual(events.db.prepare("PRAGMA table_info(transactions)").all().filter(({ name }) => name === "terminalCreatedMs")
@@ -4216,14 +4231,14 @@ test("hc cleanup verifies live and finished terminals before touching them", { t
   ]);
 });
 
-function cleanupFixture(context: TestContext, useHcProbe = false, adapt?: (runner: DurableRunner) => DurableRunner) {
+function cleanupFixture(context: TestContext, useHcProbe = false, adapt?: (runner: DurableRunner) => DurableRunner, isolatedGit = false) {
   let hc: ReturnType<typeof fakeCleanupHc>;
   let launched = 0;
-  const f = fixture(context, false, (folder, fallback) => {
+  const f = fixture(context, isolatedGit, (folder, fallback) => {
     hc ??= fakeCleanupHc(folder);
     const runner = openHcRunner(folder, 10_000, hc.bin);
     const adapter: DurableRunner = { ...fallback, cleanup: runner.cleanup, identify: runner.identify,
-      inspect: useHcProbe ? runner.inspect : fallback.inspect,
+      hasTerminalAtWorkspace: runner.hasTerminalAtWorkspace, inspect: useHcProbe ? runner.inspect : fallback.inspect,
       async start(input) {
         await fallback.start(input);
         const terminal = `t${++launched}`;
@@ -4260,8 +4275,11 @@ test("completion atomically queues primary and review cleanup and remembers a ve
       assert.throws(() => f.store.phase(tx, "done", "completed", "Complete", null, null), /test failure/);
       f.bus.store.db.exec("DROP TRIGGER reject_review_delete");
       assert.deepEqual(cleanupQueue(f), []);
+      assert.deepEqual(worktreeQueue(f), []);
       assert.equal(f.store.transaction(id)?.status, "running");
       assert.equal((await post("phase", id, token, complete)).status, 200);
+      assert.deepEqual(worktreeQueue(f).map(({ transactionId, workspace, status, reason }) => [transactionId, workspace, status, reason]),
+        [[id, tx.workspace, "pending", "completed"]]);
       assert.deepEqual(cleanupQueue(f).map(({ terminal, terminalName, mode, reason }) => [terminal, terminalName, mode, reason]), [
         [tx.terminal, tx.terminalName, "close", "completed"], ["ta1", null, "close", "completed-review"],
       ]);
@@ -4286,6 +4304,174 @@ test("completion atomically queues primary and review cleanup and remembers a ve
         ? [["kill", "t1"], ["kill", "ta1"], ["rm", "t1"], ["rm", "ta1"]] : [["kill", "t1"], ["rm", "t1"]]);
     });
   }
+});
+
+test("worktree cleanup survives restart and waits for both bound and unrelated Herdr terminals", async (context) => {
+  const { f, hc } = cleanupFixture(context, false, undefined, true);
+  const warnings = context.mock.method(console, "warn", () => {});
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  const tx = f.store.transaction(id)!;
+  const { workspace } = tx;
+  const branch = `durable/${id.slice(0, 12)}`;
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: f.workflow.repoRoot, encoding: "utf8" }).trimEnd();
+  const workspaceAlias = join(f.folder, "herdr-workspace-alias");
+  symlinkSync(workspace, workspaceAlias);
+  const foreign = { address: "tf1", cwd: workspaceAlias, state: "finished" } as const;
+  hc.set([...hc.read(), foreign]);
+  const complete = { requestId: "complete", version: tx.version, phase: "done", status: "completed", summary: "Complete" };
+  assert.equal((await post("phase", id, token, complete)).status, 200);
+  assert.deepEqual(f.store.dueWorktreeCleanups(16), []);
+  assert.ok(existsSync(workspace));
+  f.reopen();
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f)[0]?.attempts === 1, "bound terminal was stopped");
+  assert.equal(worktreeQueue(f)[0]?.attempts, 0);
+  assert.ok(existsSync(workspace));
+
+  f.advance(2_000);
+  await f.runtime.processOnce();
+  await eventually(() => worktreeQueue(f)[0]?.attempts === 1, "foreign finished terminal prevented worktree removal");
+  assert.deepEqual(cleanupQueue(f), []);
+  assert.deepEqual(hc.read(), [foreign]);
+  assert.equal(worktreeQueue(f)[0]?.next_attempt_at, f.now + 2_000);
+  assert.ok(existsSync(workspace));
+  assert.equal(git("for-each-ref", "--format=%(refname:short)", `refs/heads/${branch}`), branch);
+  assert.deepEqual(warnings.mock.calls.map(({ arguments: args }) => args), [
+    ["durable_worktree_cleanup_unavailable", { reason: "terminal_occupied", attempt: 1, delayMs: 2_000 }],
+  ]);
+
+  hc.set([]);
+  hc.direct("ls", { fail: true });
+  f.advance(2_000);
+  await f.runtime.processOnce();
+  await eventually(() => worktreeQueue(f)[0]?.attempts === 2, "an unavailable terminal inventory deferred cleanup again");
+  assert.equal(worktreeQueue(f)[0]?.next_attempt_at, f.now + 4_000);
+  assert.ok(existsSync(workspace));
+  assert.deepEqual(warnings.mock.calls.at(-1)?.arguments, [
+    "durable_worktree_cleanup_unavailable", { reason: "terminal_inventory_unavailable", attempt: 2, delayMs: 4_000 },
+  ]);
+  hc.direct("ls", {});
+  f.advance(4_000);
+  await f.runtime.processOnce();
+  await eventually(() => worktreeQueue(f).length === 0, "worktree and branch reclaimed after terminal removal");
+  assert.equal(existsSync(workspace), false);
+  assert.equal(git("branch", "--list", branch), "");
+  assert.equal(f.store.transaction(id)?.status, "completed");
+  assert.equal(f.store.transaction(id)?.version, tx.version + 1);
+});
+
+test("worktree cleanup keeps active or waiting-human work and permanently blocks dirty checkout removal", async (context) => {
+  const { f } = cleanupFixture(context, false, undefined, true);
+  const warnings = context.mock.method(console, "warn", () => {});
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  const running = f.store.transaction(id)!;
+  const { workspace } = running;
+  const dirty = join(workspace, "private-staged-or-untracked.txt");
+  await f.runtime.processOnce();
+  assert.ok(existsSync(workspace));
+  assert.deepEqual(worktreeQueue(f), []);
+  f.probe = "unavailable";
+  await f.runtime.processOnce();
+  const waiting = f.store.transaction(id)!;
+  assert.equal(waiting.status, "waiting-human");
+  assert.deepEqual(worktreeQueue(f), []);
+  assert.ok(existsSync(workspace));
+  assert.equal((await f.runtime.retryBlocked(id, waiting, "operator restored the runner")).status, "running");
+  f.probe = "live";
+  writeFileSync(dirty, "private fixture contents");
+  const resumed = f.store.transaction(id)!;
+  assert.equal((await post("phase", id, token, { requestId: "resume-complete", version: resumed.version,
+    phase: "done", status: "completed", summary: "Complete" })).status, 200);
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f)[0]?.attempts === 1, "bound terminal was stopped");
+  f.advance(2_000);
+  await f.runtime.processOnce();
+  await eventually(() => worktreeQueue(f)[0]?.status === "blocked", "dirty worktree cleanup was blocked");
+  const blocked = worktreeQueue(f);
+  assert.equal(blocked[0].blocked_reason, "dirty_worktree");
+  assert.equal(blocked[0].attempts, 0);
+  assert.deepEqual(warnings.mock.calls.map(({ arguments: args }) => args), [["durable_worktree_cleanup_blocked"]]);
+  assert.equal(readFileSync(dirty, "utf8"), "private fixture contents");
+  rmSync(dirty);
+  f.advance(300_000);
+  assert.deepEqual(f.store.dueWorktreeCleanups(16), []);
+  await f.runtime.processOnce();
+  assert.deepEqual(worktreeQueue(f), blocked);
+  assert.ok(existsSync(workspace));
+  assert.equal(f.store.transaction(id)?.status, "completed");
+});
+
+test("a clean worktree is reclaimed after waiting-human resumes and completes", async (context) => {
+  const { f } = cleanupFixture(context, false, undefined, true);
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  const { workspace } = f.store.transaction(id)!;
+  f.probe = "unavailable";
+  await f.runtime.processOnce();
+  const waiting = f.store.transaction(id)!;
+  assert.equal(waiting.status, "waiting-human");
+  assert.deepEqual(worktreeQueue(f), []);
+  assert.ok(existsSync(workspace));
+  const resumed = await f.runtime.retryBlocked(id, waiting, "operator restored the runner");
+  f.probe = "live";
+  assert.equal((await post("phase", id, token, { requestId: "resume-complete", version: resumed.version,
+    phase: "done", status: "completed", summary: "Complete" })).status, 200);
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f)[0]?.attempts === 1, "bound terminal was stopped");
+  f.advance(2_000);
+  await f.runtime.processOnce();
+  await eventually(() => worktreeQueue(f).length === 0, "the resumed transaction's clean worktree was reclaimed");
+  assert.equal(existsSync(workspace), false);
+});
+
+test("declining a held dispatch queues cleanup exactly once even without a launched runner", async (context) => {
+  const f = fixture(context);
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const { transactionId, approvalId } = await service.dispatch(dialogueTurn([repository.fullName], "63"), {
+    repository: repository.fullName, action: "EXEC", summary: "A held dispatch",
+  });
+  const tx = f.store.transaction(transactionId)!;
+  assert.equal(tx.status, "waiting-approval");
+  assert.deepEqual(worktreeQueue(f), []);
+  const reply = { decision: "reject", evidence: "discord-decline" } as const;
+  await f.runtime.discordReply(approvalId!, 1, actor, reply);
+  await f.runtime.discordReply(approvalId!, 1, actor, reply);
+  assert.equal(f.store.transaction(transactionId)?.status, "completed");
+  assert.deepEqual(f.store.dueWorktreeCleanups(16).map((entry) => ({ ...entry })), [{ transactionId, workspace: tx.workspace, attempts: 0 }]);
+  assert.deepEqual(cleanupQueue(f), []);
+});
+
+test("cleanup readiness rechecks competing transactions, review bindings and runner cleanup by workspace or transaction", (context) => {
+  const f = fixture(context);
+  const tx = f.store.admit(f.intent(), f.folder);
+  f.store.phase(tx, "done", "completed", "Complete", null, null);
+  const [entry] = f.store.dueWorktreeCleanups(16);
+  const db = f.bus.store.db;
+  const sharedWorkspace = f.store.admit(f.intent(issue, "same-workspace"), tx.workspace);
+  const assertHeld = () => {
+    assert.deepEqual(f.store.dueWorktreeCleanups(16), []);
+    assert.equal(f.store.worktreeCleanupReady(entry), false);
+  };
+  assertHeld();
+  db.prepare("UPDATE transactions SET workspace = ? WHERE transactionId = ?").run(join(f.folder, "other"), sharedWorkspace.transactionId);
+  db.prepare(`INSERT INTO transaction_review_sessions (transactionId, generation, sessionId, pr_number) VALUES (?, ?, ?, ?)`)
+    .run(tx.transactionId, tx.generation, tx.sessionId, pr.object.number);
+  assertHeld();
+  db.prepare("DELETE FROM transaction_review_sessions WHERE transactionId = ?").run(tx.transactionId);
+  for (const [transactionId, workspace] of [[sharedWorkspace.transactionId, tx.workspace], [tx.transactionId, join(f.folder, "other")]]) {
+    db.prepare(`INSERT INTO runner_cleanup_queue (terminal, workspace, transactionId, generation, role, mode, reason, next_attempt_at, created_at)
+      VALUES ('t1', ?, ?, 1, 'primary', 'close', 'completed', ?, ?)`).run(workspace, transactionId, f.now + 30_000, f.now);
+    assertHeld();
+    db.exec("DELETE FROM runner_cleanup_queue");
+  }
+  assert.deepEqual(f.store.dueWorktreeCleanups(16), [entry]);
+  assert.equal(f.store.worktreeCleanupReady(entry), true);
+  f.store.finishWorktreeCleanup(entry, { status: "retry", delayMs: 10_000 });
+  f.store.finishWorktreeCleanup(entry, { status: "removed" });
+  assert.equal(worktreeQueue(f)[0].attempts, 1);
+  assertHeld();
 });
 
 test("handoff closes old primary and review terminals while generation two keeps running", { timeout: 30_000 }, async (context) => {

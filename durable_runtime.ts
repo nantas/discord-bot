@@ -7,7 +7,7 @@ import { GitHubObjectUnavailable, type ReadApprovalLifecycle, type ReadApprovalR
 import { isGitHubRef, isStale, stableKey, type DiscordDispatchEnvelope, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
 import type { Delivery, RouteIntent, Target } from "./event_store.ts";
 import { type NativeConfig } from "./native_config.ts";
-import { gitWorktrees, type WorktreeProvider } from "./durable_worktree.ts";
+import { gitWorktrees, type WorktreeCleanupResult, type WorktreeProvider } from "./durable_worktree.ts";
 import type { EventPointer } from "./relay/pointer.ts";
 import { piSessionUnrecoverableExit, runnerName, type DurableRunner } from "./durable_runner.ts";
 import { approvalFingerprint, DurableError, DurableStore, type Approval, type ApprovalReply, type DiscordDispatchScope, type Effect, type PhaseHandoffRecord, type ReviewReconciliation, type Transaction } from "./durable_store.ts";
@@ -249,15 +249,18 @@ export class DurableRuntime {
   processOnce(signal?: AbortSignal): Promise<void> {
     this.tick ??= this.process(signal).finally(() => {
       this.tick = undefined;
-      if (!this.runner.cleanup || this.cleanupTick || signal?.aborted) return;
+      if ((!this.runner.cleanup && !this.worktrees.cleanup) || this.cleanupTick || signal?.aborted) return;
       this.cleanupTick = this.drainRunnerCleanup(signal).catch(() => {
         if (!signal?.aborted) console.warn("durable_runner_cleanup_queue_failed");
+      }).then(() => this.drainWorktreeCleanup(signal)).catch(() => {
+        if (!signal?.aborted) console.warn("durable_worktree_cleanup_queue_failed");
       }).finally(() => { this.cleanupTick = undefined; });
     });
     return this.tick;
   }
 
   private async drainRunnerCleanup(signal?: AbortSignal) {
+    if (!this.runner.cleanup) return;
     for (const queued of this.store.dueRunnerCleanups(16)) {
       if (signal?.aborted) return;
       let entry = queued;
@@ -285,6 +288,40 @@ export class DurableRuntime {
         const delayMs = Math.min(300_000, 2_000 * 2 ** Math.min(attempts, 8));
         this.store.finishRunnerCleanup(entry, delayMs);
         console.warn("durable_runner_cleanup_unavailable", { mode, attempt: attempts + 1, delayMs });
+      }
+    }
+  }
+
+  private async drainWorktreeCleanup(signal?: AbortSignal) {
+    if (!this.worktrees.cleanup || signal?.aborted) return;
+    for (const entry of this.store.dueWorktreeCleanups(16)) {
+      if (signal?.aborted) return;
+      if (!this.store.worktreeCleanupReady(entry)) continue;
+      const { transactionId, workspace, attempts } = entry;
+      let result: WorktreeCleanupResult = { status: "unavailable" };
+      let unavailableReason = "terminal_inventory_unavailable";
+      try {
+        const occupancy = await this.runner.hasTerminalAtWorkspace?.(workspace, signal);
+        if (signal?.aborted) return;
+        if (!this.store.worktreeCleanupReady(entry)) continue;
+        if (occupancy === "occupied") unavailableReason = "terminal_occupied";
+        if (occupancy === "clear") {
+          const tx = this.store.transaction(transactionId);
+          const workflow = tx && this.workflow(tx);
+          unavailableReason = "worktree_provider_unavailable";
+          result = workflow
+            ? await this.worktrees.cleanup(workflow, transactionId, workspace, signal)
+            : { status: "blocked", reason: "workflow_missing" };
+        }
+      } catch { /* Retry without forwarding command or provider errors to the log. */ }
+      if (signal?.aborted && result.status === "unavailable") return;
+      if (result.status === "unavailable") {
+        const delayMs = Math.min(300_000, 2_000 * 2 ** Math.min(attempts, 8));
+        this.store.finishWorktreeCleanup(entry, { status: "retry", delayMs });
+        console.warn("durable_worktree_cleanup_unavailable", { reason: unavailableReason, attempt: attempts + 1, delayMs });
+      } else {
+        this.store.finishWorktreeCleanup(entry, result);
+        if (result.status === "blocked") console.warn("durable_worktree_cleanup_blocked");
       }
     }
   }

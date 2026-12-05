@@ -291,6 +291,16 @@ runner 包装器（`durable_runner_child.ts`）收到心跳 `200` 且 `status` �
 
 回收只操作已确认归属的 `durable-*` 终端，要求 `cwd` 精确匹配，并核对已持久化的 Herdr `created_ms`。旧记录缺少实例时间时，须能从 Herdr 名称确认归属。对 Herdr 返回的无名已退出终端，须同时具备持久化的 `durable-*` 名称和匹配的 `created_ms`，否则跳过。回收与审查会话绑定协调，保护已绑定的实例，并在回收开始时阻止同一终端的新绑定。 [#23](https://github.com/nantas/discord-bot/issues/23)
 
+### 事务工作树回收
+
+事务进入 `completed` 时，同一笔 SQLite 提交将事务工作区登记到独立的 `worktree_cleanup_queue`。旧库升级只增加队列和索引。历史完成事务保留原样。运行中、待审批及 `waiting-human` 的事务保留工作区，供检查或恢复。等待中的事务恢复后进入 `completed` 时再登记。事务状态、历史和完成收据在后台回收期间保持可读。 [#46](https://github.com/nantas/discord-bot/issues/46)
+
+控制面在独立的回收循环中先处理 Herdr 终端，再处理到期工作树。存在同事务或同路径的终端回收记录、占用同路径的未完成事务或本事务审查绑定时，保留工作区。回收前还必须确认 Herdr 中没有当前目录指向该工作区的存活终端或已退出记录。终端占用、清单不可用及暂时性命令故障按退避重试。安全检查失败时队列保留 `blocked` 状态和原因，停止自动重试。告警只记录固定状态和重试信息。
+
+Git 回收仅接受受信仓下关联到该事务的工作树。Worktrunk 路径必须等于当前计划的 `durable-<事务 ID 前 12 位>`，并通过非临时目录、`trustedRoots` 和 Pi 信任检查。旧版 `.durable-worktrees/<完整事务 ID>` 路径也受 `trustedRoots` 和 Git 归属校验约束。主工作树、未确认归属的工作树、有锁、附着在其他分支、有未提交改动或 Git 操作进行中的工作树均保留。工作树 `HEAD` 与 `refs/heads/durable/<事务 ID 前 12 位>` 各自必须没有独有提交。配置了 `baseBranch` 时，本地须有 `origin/<baseBranch>` 跟踪引用，提交须可从 `origin` 跟踪引用到达。省略 `baseBranch` 时，也允许从受信仓当前 `HEAD` 到达的提交。
+
+回收以禁用钩子的非强制操作移除工作树。目录已消失时仅可移除该事务自身经核验的可修剪登记。再次清点工作树，确认没有任何工作树检出该事务分支后，按先前核验的提交 SHA 原子删除该分支引用。工作树、登记和目标分支均已消失时，重复执行视为成功。
+
 ## dwbonk-design 接入清单
 
 `hardpixel-games/dwbonk-design` 已收敛为「宿主（全局 `nantas-mode`）+ 领域包（`.agents/skills/dwbonk-design-domain/SKILL.md`）」结构，旧 `dwbonk-mode`、`worker.md`、`tx-*.md` 与 `Grok-Bot外环事务工作流规范.md` 已退出。工作仓侧改动的跟踪工单为 [hardpixel-games/dwbonk-design#198](https://github.com/hardpixel-games/dwbonk-design/issues/198)。
