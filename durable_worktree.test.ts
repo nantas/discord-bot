@@ -13,6 +13,20 @@ const branch = "durable/0123456789ab";
 const workspaceName = "durable-0123456789ab";
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trimEnd();
 
+function poisonedGitRouting(repo: string) {
+  return {
+    GIT_DIR: join(repo, ".git"),
+    GIT_WORK_TREE: repo,
+    GIT_COMMON_DIR: join(repo, ".git"),
+    GIT_INDEX_FILE: join(repo, ".git", "index"),
+    GIT_OBJECT_DIRECTORY: join(repo, ".git", "objects"),
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: join(repo, "alternate-objects"),
+    GIT_PREFIX: "wrong-directory/",
+    GIT_NAMESPACE: "unrelated",
+    GIT_SUPER_PREFIX: "wrong-superproject/",
+  };
+}
+
 function scratch(t: TestContext, root: string) {
   const dir = realpathSync.native(mkdtempSync(join(root, "durable-test-")));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -43,7 +57,8 @@ const path = require('node:path');
 const file = process.argv[1];
 const args = process.argv.slice(2);
 const config = JSON.parse(readFileSync(file + '.config', 'utf8'));
-appendFileSync(file + '.log', JSON.stringify({ args, cwd: process.cwd(), dirty: ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'].some(k => process.env[k] !== undefined) }) + '\\n');
+const routing = ${JSON.stringify(Object.keys(poisonedGitRouting("unused")))}.filter(k => Object.hasOwn(process.env, k));
+appendFileSync(file + '.log', JSON.stringify({ args, cwd: process.cwd(), routing }) + '\\n');
 if (args[0] === 'config') console.log(JSON.stringify({ user: { config: { 'worktree-path': config.template } } }));
 else if (args[0] === 'step') {
   const [, branch, template] = args[4].match(/^\u007b% set branch = "([^"]+)" %\u007d(.*)$/);
@@ -65,22 +80,34 @@ else if (args[0] === 'step') {
   };
 }
 
-test("Worktrunk creates a transaction branch from repository HEAD at the checked template path", async (t) => {
+test("Worktrunk creates and verifies the target worktree despite inherited Git routing", async (t) => {
   const f = fixture(t);
-  for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]) {
-    const original = process.env[key];
-    process.env[key] = "/ignored";
-    t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original; });
-  }
-  const workspace = f.provider.path(f.workflow, id);
-  assert.equal(workspace, join(f.parent, "repo", workspaceName));
+  const unrelated = repository(join(f.root, "unrelated")).repoRoot;
+  const poison = poisonedGitRouting(unrelated);
+  const original = { ...process.env };
+  const workspace = join(f.parent, "repo", workspaceName);
   assert.equal(existsSync(dirname(workspace)), false);
-  await f.provider.ensure(f.workflow, id, workspace, true);
-  await f.provider.ensure(f.workflow, id, workspace, true);
-  await f.provider.ensure(f.workflow, id, workspace, false);
-  const commands = f.commands();
-  assert.ok(commands.every(({ cwd, dirty }) => cwd === f.workflow.repoRoot && !dirty));
-  const creates = commands.filter(({ args }) => args[0] === "switch");
+  Object.assign(process.env, poison);
+  try {
+    assert.equal(f.provider.path(f.workflow, id), workspace);
+    await f.provider.ensure(f.workflow, id, workspace, true);
+    await f.provider.ensure(f.workflow, id, workspace, true);
+    await f.provider.ensure(f.workflow, id, workspace, false);
+  } finally {
+    for (const key of Object.keys(poison)) {
+      if (original[key] === undefined) delete process.env[key];
+      else process.env[key] = original[key];
+    }
+  }
+  for (const { cwd, routing } of f.commands()) {
+    assert.equal(cwd, f.workflow.repoRoot);
+    assert.deepEqual(routing, []);
+  }
+  assert.equal(git(workspace, "branch", "--show-current"), branch);
+  assert.equal(git(workspace, "rev-parse", "HEAD"), git(f.workflow.repoRoot, "rev-parse", "HEAD"));
+  assert.equal(git(workspace, "rev-parse", "--path-format=absolute", "--git-common-dir"), join(f.workflow.repoRoot, ".git"));
+  assert.equal(git(unrelated, "branch", "--list", branch), "");
+  const creates = f.commands().filter(({ args }) => args[0] === "switch");
   assert.equal(creates.length, 1);
   assert.deepEqual(creates[0].args.slice(0, 8), ["switch", "--create", branch, "--base", "HEAD", "--no-cd", "--format", "json"]);
   assert.ok(existsSync(join(workspace, ".git")));
@@ -318,6 +345,35 @@ test("legacy recovery verifies the stored linked worktree without invoking Workt
   await assert.rejects(provider.ensure(workflow, id, unrelated, false), /worktree_binding_changed/);
   rmSync(legacy, { recursive: true });
   await assert.rejects(provider.ensure(workflow, id, legacy, false), /worktree_missing/);
+});
+
+test("runner strips inherited Git routing and commit identity while passing the Pi GitHub profile", (t) => {
+  const directory = scratch(t, tmpdir());
+  const piBin = join(directory, "fake-pi");
+  const handoff = join(directory, "launch.json");
+  const launcher = fileURLToPath(new URL("./durable_runner_child.ts", import.meta.url));
+  const poison = {
+    ...poisonedGitRouting(join(directory, "unrelated")),
+    GIT_AUTHOR_NAME: "Stale Author",
+    GIT_AUTHOR_EMAIL: "stale-author@example.test",
+    GIT_AUTHOR_DATE: "2001-01-01T00:00:00Z",
+    GIT_COMMITTER_NAME: "Stale Committer",
+    GIT_COMMITTER_EMAIL: "stale-committer@example.test",
+    GIT_COMMITTER_DATE: "2002-01-01T00:00:00Z",
+  };
+  writeFileSync(piBin, `#!${process.execPath}
+const leaked = ${JSON.stringify(Object.keys(poison))}.filter(k => Object.hasOwn(process.env, k));
+console.log(JSON.stringify({ leaked, profile: process.env.PI_GH_IDENTITY }));
+`, { mode: 0o700 });
+  writeFileSync(handoff, JSON.stringify({ token: "fake", callbackUrl: "http://127.0.0.1:1", heartbeatSeconds: 60,
+    transactionId: id, sessionId: "session", generation: 1, role: "execution", directory, piSession: "fixture-session",
+    workspace: directory, resume: false, skill: join(directory, "missing-skill.md"), repoRoot: directory,
+    ghProfile: "local-agent", secretNames: [], piBin, input: {},
+  }), { mode: 0o600 });
+  const result = execFileSync(process.execPath, [launcher, handoff], { cwd: directory, encoding: "utf8",
+    env: { ...poison, PI_GH_IDENTITY: "stale-profile" },
+  });
+  assert.deepEqual(JSON.parse(result), { leaked: [], profile: "local-agent" });
 });
 
 test("runner activates a safe frontmatter skill name only on fresh start and preserves the trusted repoRoot", (t) => {

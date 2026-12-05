@@ -3,6 +3,7 @@ import { piSessionFile, piSessionUnrecoverableExit } from "./durable_runner.ts";
 import { randomUUID } from "node:crypto";
 import { constants, closeSync, fstatSync, openSync, readFileSync, unlinkSync } from "node:fs";
 import { basename, dirname } from "node:path";
+import { stripGitRoutingEnv } from "./durable_worktree.ts";
 
 // This local handoff keeps the capability out of hc command arguments and terminal metadata.
 const file = process.argv[2];
@@ -26,8 +27,11 @@ const { token, callbackUrl, heartbeatSeconds, transactionId, sessionId, generati
 const env: NodeJS.ProcessEnv = { ...process.env, DURABLE_CALLBACK_TOKEN: token, DURABLE_CALLBACK_URL: callbackUrl,
   DURABLE_TRANSACTION_ID: transactionId, DURABLE_SESSION_ID: sessionId, DURABLE_GENERATION: String(generation),
   DURABLE_ROLE: role, PI_GH_IDENTITY: input.ghProfile, PATH: input.path ?? process.env.PATH };
+stripGitRoutingEnv(env);
+// Pi selects its Git identity from the transaction profile after spawn.
 for (const name of ["DISCORD_BOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-  "GH_CONFIG_DIR", "PI_GH_AUTH_EVIDENCE", ...input.secretNames]) delete env[name];
+  "GH_CONFIG_DIR", "PI_GH_AUTH_EVIDENCE", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
+  "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", ...input.secretNames]) delete env[name];
 if (resume && !piSessionFile(directory, piSession, input.workspace)) {
   console.error("durable_pi_session_unrecoverable");
   process.exit(piSessionUnrecoverableExit);
