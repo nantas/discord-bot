@@ -154,62 +154,87 @@ function json(res: ServerResponse, data: object) {
   res.end(JSON.stringify(data));
 }
 
-test("observe follows context pages, handles overview fallback, detects drift, and drafts redacted evidence", { timeout: 15_000 }, async context => {
+test("observe uses only safe evidence pages, classifies confirmed issues and distinguishes historical drift", { timeout: 15_000 }, async context => {
   const visited: string[] = [];
+  const cookie = "Cookie: sid=FAKE1; csrf=FAKE2";
   const row = (ref: string, updatedAt: string | number, objectKind = "discord_request") => ({ ref, objectKind, updatedAt,
-    transactionId: `tx-${ref}`, repository: "fixture/repo", approvalCount: 1, status: "completed", phase: "done", version: 4 });
+    transactionId: 'tx-' + ref, repository: "fixture/repo", approvalCount: 1, status: "completed", phase: cookie,
+    summary: "Authorization: Bearer FAKE3 and trailing sensitive values", version: 4 });
   const request = (ref: string, action: string) => ({ transaction: { ...row(ref, recent), shortId: ref, envelope: { action, object: source } },
-    latestWorkerSummary: privateText });
+    latestWorkerSummary: null });
+  const issueUrl = (number: number) => 'https://github.com/fixture/repo/issues/' + number;
+  const summarize = (path: string) => path === "/v1/view/transactions/issue/evidence" ? { ...request("issue", "ISSUE_CREATE"),
+    agentStatus: { latestDiscordUrl: discord(11) }, links: { discordUrl: discord(12), githubUrl: issueUrl(6) },
+    sentMessages: [{ discordUrl: discord(12), messageSummary: privateText }], items: [
+      { kind: "approval", content: { approvalId: "approval-1", scope: "issue-create", question: privateText,
+        receipt: { decision: "approve", evidence: privateText, issueCreate: { version: 4, draftHash: rev, targetRepository: "fixture/repo" } } } },
+      { kind: "approvalAudit", content: { approvalId: "approval-1", outcome: 'accepted ' + credential + ' ' + slack + ' ' + token,
+        reply: { text: privateText, actorId: "4", issueCreate: { version: 4, draftHash: rev, targetRepository: "fixture/repo" } } } },
+    ], nextCursor: "signed.cursor" } : null;
   const baseUrl = await loopback(context, (req, res) => {
     const path = req.url ?? "";
     visited.push(path);
     if (path === "/v1/view/snapshot") return json(res, {
-      dialogueBuckets: [old, recent].map((stamp, i) => ({ hour: stamp, parentChannelId: "11", allowedRepos: [i ? `fixture/repo ${localPath}` : "fixture/old"],
+      dialogueBuckets: [old, recent].map((stamp, i) => ({ hour: stamp, parentChannelId: "11", allowedRepos: [i ? 'fixture/repo ' + localPath : "fixture/old"],
         createdAt: stamp, updatedAt: stamp, transcript: privateText })),
-      transactions: [row("old", old), row("issue", Date.parse(recent)), row("consult", recent), row("pr", recent, "pull_request")],
+      transactions: [row("old", old), row("issue", Date.parse(recent)), row("consult", recent), row("missing", recent), row("pr", recent, "pull_request")],
     });
-    if (path === "/v1/view/transactions/issue/context") return json(res, { ...request("issue", "ISSUE_CREATE"),
-      agentStatus: { latestDiscordUrl: discord(11) }, links: { discordUrl: discord(11), githubUrl: "https://github.com/fixture/repo/issues/6" },
-      sentMessages: [{ discordUrl: discord(12), messageSummary: privateText }], items: [
-        { kind: "approval", content: { approvalId: "approval-1", scope: "issue-create", question: privateText,
-          received: token, receipt: { decision: "approve", draftHash: rev, targetRepository: "fixture/repo", evidence: privateText } } },
-        { kind: "approvalAudit", content: { approvalId: "approval-1", outcome: `accepted ${credential} ${slack} ${token}`, reply: { text: privateText, actorId: "4" } } },
-      ], nextCursor: "signed.cursor" });
-    if (path === "/v1/view/transactions/issue/context?cursor=signed.cursor") return json(res, { items: [
-      { kind: "effect", content: { kind: "work", receipt: `Issue https://github.com/fixture/repo/issues/7, ${otherPath}` } },
-      { kind: "effect", content: { kind: "notify", receipt: { issue: "https://github.com/fixture/repo/issues/8", token: credential } } },
-      { kind: "effect", content: { kind: "other", target: "https://github.com/fixture/repo/issues/99" } },
+    const initial = summarize(path);
+    if (initial) return json(res, initial);
+    if (path === "/v1/view/transactions/issue/evidence?cursor=signed.cursor") return json(res, { latestWorkerSummary: null, items: [
+      { kind: "effect", content: { kind: "work", key: "work:42:issue-create", receipt: issueUrl(7) } },
+      { kind: "callback", content: { receipt: { status: "completed", summary: 'Created issue: ' + issueUrl(8) } } },
+      { kind: "effect", content: { kind: "work", target: issueUrl(9), receipt: null } },
+      { kind: "callback", content: { receipt: { status: "failed", summary: 'Created issue: ' + issueUrl(10) } } },
+      { kind: "effect", content: { kind: "work", receipt: 'See ' + issueUrl(11) + ' ' + otherPath } },
+      { kind: "callback", content: { receipt: { status: "completed", summary: 'Reviewed ' + issueUrl(12) } } },
     ], nextCursor: null });
-    if (path === "/v1/view/transactions/consult/overview") return json(res, { ...request("consult", "CONSULT"),
-      links: { discordUrl: discord(11) } });
-    if (path === "/v1/view/transactions/old/context") return json(res, request("old", "EXEC"));
+    if (path === "/v1/view/transactions/consult/evidence") return json(res, { ...request("consult", "CONSULT"),
+      links: { discordUrl: discord(12) }, items: [] });
+    if (path === "/v1/view/transactions/old/evidence") return json(res, { ...request("old", "EXEC"), items: [] });
+    assert.equal(path, "/v1/view/transactions/missing/evidence");
     res.writeHead(404).end();
   });
   const report = await observe({ since: recent, baseUrl });
+  assert.equal(report.evidenceEndpointStatus, "unavailable_pre_rollout");
   assert.equal(report.dialogueBuckets.length, 1);
   assert.equal(report.dialogueBuckets[0].hour, recent);
   assert.equal(report.dialogueBuckets[0].allowedRepos[0], "fixture/repo [LOCAL PATH]");
-  assert.equal(report.discordRequests.length, 2);
-  const [issue, consult] = report.discordRequests;
-  assert.equal(issue.channelDrift, true);
+  assert.equal(report.discordRequests.length, 3);
+  const [issue, consult, missing] = report.discordRequests;
+  assert.equal(issue.channelDrift, false);
   assert.equal(issue.latestChannelId, "11");
-  assert.deepEqual(issue.driftedChannels, ["12"]);
-  assert.equal(consult.channelDrift, false);
+  assert.deepEqual(issue.historicalDriftedChannels, ["12"]);
+  assert.equal(consult.channelDrift, true);
+  assert.equal(consult.latestChannelId, "12");
+  assert.deepEqual(consult.driftedChannels, ["12"]);
+  assert.equal(missing.evidenceEndpointStatus, "unavailable_pre_rollout");
+  assert.equal(missing.status, "completed");
   assert.equal(report.channelDriftCount, 1);
-  assert.deepEqual(report.warnings.map((warning: { type: string }) => warning.type), ["channelDrift", "contextUnavailable"]);
+  assert.deepEqual(report.warnings.map((warning: { type: string }) => warning.type), ["channelDrift", "unavailable_pre_rollout"]);
   assert.equal(issue.protocolRevision, rev);
   assert.equal(issue.approvals[0].receipt.decision, "approve");
+  assert.equal(issue.approvals[0].receipt.version, 4);
+  assert.equal(issue.approvals[0].receipt.targetRepository, "fixture/repo");
+  assert.equal(issue.approvals[0].receipt.draftHash, rev);
   assert.equal(issue.approvalAudits[0].reply.actorId, "4");
-  assert.deepEqual(issue.createdIssueUrls, [6, 7, 8].map(number => `https://github.com/fixture/repo/issues/${number}`));
+  assert.equal(issue.approvalAudits[0].reply.draftHash, rev);
+  assert.deepEqual(issue.createdIssueUrls, [7, 8].map(issueUrl));
+  assert.deepEqual(issue.mentionedIssueUrls, [6, 9, 10, 11, 12].map(issueUrl));
   const markdown = observeMarkdown(report);
   assert.match(markdown, /\*\*channelDrift\*\*/);
   assert.match(markdown, /Created Issue <https:\/\/github.com\/fixture\/repo\/issues\/7>/);
-  for (const output of [JSON.stringify(report), markdown]) for (const privateValue of ["/Volumes/", "/Users/", credential, slack, token, privateText]) {
-    assert.ok(!output.includes(privateValue));
-  }
-  assert.deepEqual(visited, ["/v1/view/snapshot", "/v1/view/transactions/issue/context", "/v1/view/transactions/issue/context?cursor=signed.cursor",
-    "/v1/view/transactions/consult/context", "/v1/view/transactions/consult/overview"]);
-  assert.equal((await observe({ baseUrl })).discordRequests.length, 3);
+  assert.match(markdown, /Mentioned Issue <https:\/\/github.com\/fixture\/repo\/issues\/9>/);
+  for (const output of [JSON.stringify(report), markdown]) for (const privateValue of ["/Volumes/", "/Users/", credential, slack, token, privateText,
+    "FAKE1", "FAKE2", "FAKE3", "sid=", "csrf=", "trailing sensitive values"]) assert.ok(!output.includes(privateValue));
+  assert.deepEqual(visited, ["/v1/view/snapshot", "/v1/view/transactions/issue/evidence", "/v1/view/transactions/issue/evidence?cursor=signed.cursor",
+    "/v1/view/transactions/consult/evidence", "/v1/view/transactions/missing/evidence"]);
+  const jsonCli = await main(["observe", "--base-url", baseUrl, "--since", recent]);
+  const markdownCli = await main(["observe", "--base-url", baseUrl, "--since", recent, "--markdown"]);
+  assert.equal(jsonCli.code, 0);
+  assert.equal(markdownCli.code, 0);
+  for (const { output } of [jsonCli, markdownCli]) assert.doesNotMatch(output, /FAKE[123]|sid=|csrf=/);
+  assert.equal((await observe({ baseUrl })).discordRequests.length, 4);
   await assert.rejects(observe({ since: "tomorrow", baseUrl }), /ISO/);
   await assert.rejects(observe({ baseUrl: "https://relay.example.test" }), /127\.0\.0\.1/);
 });
@@ -227,29 +252,48 @@ test("health probes snapshot and promptly disconnects SSE, emitting only safe st
     res.once("close", sseClosed);
   });
   const exec = async (file: string, args: string[]) => {
-    if (file === "/bin/bash") {
-      assert.ok(args.at(-1)?.endsWith(serviceLabel));
-      return { code: 0, stdout: `\tstate = running\n\tpid = 345\n\tlast exit code = 0\n\tstdout path = /tmp/stdout.log\n\tstderr path = /tmp/stderr.log\n\t\tAUTH => ${credential}\n` };
+    if (file === "/bin/launchctl") {
+      assert.deepEqual(args, ["list"]);
+      return { code: 0, stdout: 'PID\tStatus\tLabel\n987\t0\tcom.example.other\n345\t0\t' + serviceLabel + '\n' };
     }
     assert.equal(file, "git");
-    if (args.includes("worktree")) return { code: 0, stdout: `worktree ${realpathSync(root)}\0HEAD ${rev}\0branch refs/heads/main\0\0` };
+    if (args.includes("worktree")) return { code: 0, stdout: 'worktree ' + realpathSync(root) + '\0HEAD ' + rev + '\0branch refs/heads/main\0\0' };
     return { code: 0, stdout: args.includes("status") ? "" : args.includes("--abbrev-ref") ? "main\n" : rev };
   };
-  const result = await health({ baseUrl, label: serviceLabel, repoRoot: root, exec, readLog: async (path: string) => ({
-    text: path.endsWith("stdout.log") ? `discord-project-bot ready ${credential}` : `Error: ${localPath}\nWARNING\nFATAL: ${token}` }) });
+  const readLog = async (path: string) => {
+    assert.ok(["/tmp/stdout.log", "/tmp/stderr.log"].includes(path));
+    return { complete: true, text: path.endsWith("stdout.log") ? 'discord-project-bot ready ' + credential : 'Error: ' + localPath + '\nWARNING\nFATAL: ' + token };
+  };
+  const options = { baseUrl, label: serviceLabel, repoRoot: root, exec, readLog, stdoutLog: "/tmp/stdout.log", stderrLog: "/tmp/stderr.log" };
+  const result = await health(options);
   await aborted;
   assert.deepEqual(result, { healthy: true, repo: { sha: rev, branch: "main", clean: true }, launchAgent: { state: "running", pid: 345, lastExitCode: 0 },
-    logs: { readySeen: true, stderrErrorCount: 2 }, snapshot: { status: 200, ok: true, transactionCounts: { total: 4, running: 2 }, inboxCounts: { total: 8 },
+    logs: { logReadable: { stdout: true, stderr: true }, measurementWindow: { mode: "retained_tail", maxBytesPerLog: 262144, complete: true },
+      readySeen: true, stderrErrorCount: 2 }, snapshot: { status: 200, ok: true, transactionCounts: { total: 4, running: 2 }, inboxCounts: { total: 8 },
       dialogueBucketsCount: 1, cursor: { persisted: 15, acknowledged: 12, lag: 3 }, streamCursor: 987 },
     sse: { status: 200, contentType: "text/event-stream", ok: true } });
+  const markdown = await main(["health", "--markdown", "--stdout-log", "/tmp/stdout.log", "--stderr-log", "/tmp/stderr.log"], options);
+  assert.equal(markdown.code, 0);
+  assert.match(markdown.output, /^## E2E health/);
+  assert.match(markdown.output, /"stderrErrorCount": 2/);
+  const unreadable = await health({ ...options, readLog: async () => ({ text: null, marker: null, complete: false }) });
+  assert.equal(unreadable.healthy, false);
+  assert.deepEqual(unreadable.logs.logReadable, { stdout: false, stderr: false });
+  assert.equal(unreadable.logs.readySeen, null);
+  assert.equal(unreadable.logs.stderrErrorCount, null);
 });
 
-test("authorized rollout waits for the original PID, installs the new lockfile, and verifies the replacement", { timeout: 15_000 }, async context => {
+test("rollout retries failed dependency installation before touching the LaunchAgent", { timeout: 15_000 }, async context => {
   const repoRoot = realpathSync(temporary(context));
+  const stampFile = join(repoRoot, ".git/e2e-verify-npm-ci.sha256");
+  const lockFile = join(repoRoot, "node_modules/.package-lock.json");
   const changes: string[] = [];
   let head = rev;
   let pid = 345;
   let oldAlive = true;
+  let installedLockfile = false;
+  let npmRuns = 0;
+  let stamp: string | null = null;
   const update = "9".repeat(40);
   const baseUrl = await loopback(context, (req, res) => {
     if (req.url === "/v1/view/snapshot") return json(res, { cursor: { persisted: 12, acknowledged: 12 }, dialogueBuckets: [],
@@ -259,20 +303,24 @@ test("authorized rollout waits for the original PID, installs the new lockfile, 
   });
   const exec = async (file: string, args: string[]) => {
     let stdout = "";
-    if (file === "/bin/bash") {
-      stdout = `\tstate = ${pid ? "running" : "stopped"}\n\tpid = ${pid}\n\tlast exit code = 0\n\tstdout path = /tmp/stdout.log\n`;
-    } else if (file === "/bin/launchctl") {
-      changes.push(args[0]);
-      if (args[0] === "kill") { assert.equal(args[1], "SIGTERM"); pid = 0; }
-      else { assert.equal(args[0], "kickstart"); assert.equal(oldAlive, false); pid = 346; }
+    if (file === "/bin/launchctl") {
+      if (args[0] === "list") stdout = (pid || '-') + '\t0\t' + serviceLabel + '\n';
+      else {
+        changes.push(args[0]);
+        if (args[0] === "kill") { assert.equal(args[1], "SIGTERM"); pid = 0; }
+        else { assert.equal(args[0], "kickstart"); assert.equal(oldAlive, false); pid = 346; }
+      }
     } else if (file === "npm") {
       assert.deepEqual(args, ["ci"]);
       changes.push("npm ci");
+      // Even if npm leaves a lockfile behind, the absent stamp must require a retry.
+      installedLockfile = true;
+      if (++npmRuns === 1) return { code: 1, stdout: "" };
     } else {
       assert.equal(file, "git");
       const [subcommand, ...rest] = args.slice(2);
-      if (subcommand === "worktree") stdout = `worktree ${repoRoot}\0HEAD ${head}\0branch refs/heads/main\0\0`;
-      if (subcommand === "rev-parse") stdout = rest.includes("--abbrev-ref") ? "main" : head;
+      if (subcommand === "worktree") stdout = 'worktree ' + repoRoot + '\0HEAD ' + head + '\0branch refs/heads/main\0\0';
+      if (subcommand === "rev-parse") stdout = rest.includes("--git-path") ? stampFile : rest.includes("--abbrev-ref") ? "main" : head;
       if (subcommand === "pull") {
         assert.deepEqual(rest, ["--ff-only", "origin", "main"]);
         changes.push("pull");
@@ -281,14 +329,34 @@ test("authorized rollout waits for the original PID, installs the new lockfile, 
     }
     return { code: 0, stdout };
   };
-  const result = await rollout({ apply: true, repoRoot, baseUrl, label: serviceLabel, exec,
-    read: async () => head, readLog: async (path: string, since?: object) => ({ text: path && since ? "discord-project-bot ready" : "", marker: {} }),
-    alive: (value: number) => { assert.equal(value, 345); return oldAlive; }, wait: async () => { oldAlive = false; } });
-  assert.deepEqual(changes, ["pull", "npm ci", "kill", "kickstart"]);
+  const containsLog = (path: string) => path.endsWith("stdout.log") || path.endsWith("stderr.log");
+  const options = { apply: true, repoRoot, baseUrl, label: serviceLabel, exec, read: async () => head,
+    readStamp: async (path: string) => { assert.equal(path, stampFile); return stamp; },
+    writeStamp: async (path: string, value: string) => { assert.equal(path, stampFile); stamp = value.trim(); changes.push("stamp"); },
+    removeStamp: async (path: string) => { assert.equal(path, stampFile); stamp = null; },
+    hasInstalledLockfile: async (path: string) => { assert.equal(path, lockFile); return installedLockfile; },
+    readLog: async (path: string, since?: object) => {
+      assert.ok(containsLog(path));
+      return { text: path.endsWith("stdout.log") && since ? "discord-project-bot ready" : "", marker: {}, complete: true };
+    },
+    alive: (value: number) => { assert.equal(value, 345); return oldAlive; }, wait: async () => { oldAlive = false; } };
+  await assert.rejects(rollout(options), /npm ci failed/);
+  assert.equal(stamp, null);
+  assert.equal(pid, 345);
+  assert.deepEqual(changes, ["pull", "npm ci"]);
+  const result = await rollout(options);
+  assert.deepEqual(changes, ["pull", "npm ci", "pull", "npm ci", "stamp", "kill", "kickstart"]);
   assert.equal(result.applied, true);
-  assert.equal(result.lockfileChanged, true);
+  assert.equal(result.lockfileChanged, false);
+  assert.equal(result.ranNpmCi, true);
+  assert.match(stamp!, /^[0-9a-f]{64}$/);
   assert.equal(result.health.launchAgent.pid, 346);
   assert.equal(result.health.repo.sha, update);
+  assert.equal(result.health.logs.measurementWindow.mode, "since_restart");
+
+  pid = 345;
+  await assert.rejects(rollout({ ...options, readLog: async () => ({ text: null, marker: null, complete: false }) }), /logs must be readable/);
+  assert.deepEqual(changes.slice(7), ["pull"], "matching successful stamp and installed lockfile allow skipping npm ci, but unreadable logs prevent restart");
 });
 
 test("cleanup check delegates merged worktrees without extra files, reports blocks, and leaves refs and trees intact", { timeout: 15_000 }, async context => {
@@ -300,21 +368,25 @@ test("cleanup check delegates merged worktrees without extra files, reports bloc
   git(root, "add", ".gitignore");
   git(root, "commit", "-qm", "Initial fixture");
   const add = (branch: string) => {
-    const path = join(tmp, branch);
+    const path = join(tmp, branch.replace('/', '-'));
     git(root, "worktree", "add", "-qb", branch, path);
     return path;
   };
-  const ready = add("merged");
+  const ready = add("feat/merged");
   mkdirSync(join(ready, "node_modules"));
   writeFileSync(join(ready, "node_modules/dependency"), "ignored dependency");
-  const blocked = add("extra");
+  const blocked = add("feat/extra");
   writeFileSync(join(blocked, "local-artifact"), "operator data");
-  const untracked = add("untracked");
+  const untracked = add("fix/untracked");
   writeFileSync(join(untracked, "new file"), "operator data");
-  const unmerged = add("unmerged");
+  const unmerged = add("feat/unmerged");
   git(unmerged, "commit", "--allow-empty", "-qm", "Unmerged fixture");
-  git(root, "branch", "unattached");
-  git(root, "branch", "unmerged-detached", "unmerged");
+  git(root, "branch", "fix/unattached");
+  git(root, "branch", "feat/unmerged-detached", "feat/unmerged");
+  git(root, "branch", "release", "feat/unmerged");
+  git(root, "branch", "dev");
+  const maintenance = add("long-lived");
+  await assert.rejects(cleanup({ repoRoot: root, target: "release" }), /cleanup target must be refs\/heads\/main/);
   const delegates: string[][] = [];
   const removalScript = "/fixture/wt-safe-remove.sh";
   const result = await cleanup({ repoRoot: root, removalScript, exec: async (file: string, args: string[], options: { cwd: string }) => {
@@ -324,12 +396,13 @@ test("cleanup check delegates merged worktrees without extra files, reports bloc
     catch (error) { return { code: (error as { status: number }).status, stdout: "" }; }
   } });
   assert.equal(result.applied, false);
-  assert.deepEqual(delegates, [["--check", "merged", "--target", "main"]]);
+  assert.deepEqual(delegates, [["--check", "feat/merged", "--target", "refs/heads/main"]]);
   assert.deepEqual(Object.fromEntries(result.worktrees.map(({ branch, status }: { branch: string; status: string }) => [branch, status])),
-    { merged: "ready", extra: "blocked", untracked: "blocked", unmerged: "unmerged" });
-  assert.deepEqual(result.branches, [{ branch: "unattached", status: "ready" }]);
-  for (const path of [ready, blocked, untracked, unmerged]) assert.ok(existsSync(path));
-  assert.equal(git(root, "rev-parse", "unattached"), git(root, "rev-parse", "main"));
+    { "feat/merged": "ready", "feat/extra": "blocked", "fix/untracked": "blocked", "feat/unmerged": "unmerged" });
+  assert.deepEqual(result.branches, [{ branch: "fix/unattached", status: "ready" }]);
+  for (const path of [ready, blocked, untracked, unmerged, maintenance]) assert.ok(existsSync(path));
+  assert.equal(git(root, "rev-parse", "fix/unattached"), git(root, "rev-parse", "main"));
+  assert.equal(git(root, "rev-parse", "dev"), git(root, "rev-parse", "main"));
 });
 
 test("CLI rejects unknown flags with JSON, and rollout defaults to a dry run", { timeout: 15_000 }, async () => {
@@ -341,6 +414,7 @@ test("CLI rejects unknown flags with JSON, and rollout defaults to a dry run", {
   const direct = JSON.parse(execFileSync(process.execPath, [cli.pathname, "rollout"], { encoding: "utf8" }));
   assert.equal(direct.ok, true);
   assert.equal(direct.applied, false);
-  assert.deepEqual(redact({ [`Bearer ${token}`]: [otherPath, `github_pat_faketoken`, `Cookie: fixture`],
-    harmless: "Discord Bot onboarding evidence" }), { "[REDACTED]": ["[LOCAL PATH]", "[REDACTED]", "[REDACTED]"], harmless: "Discord Bot onboarding evidence" });
+  assert.deepEqual(redact({ [`Bearer ${token}`]: [otherPath, `github_pat_faketoken`, `Set-Cookie: sid=FAKE1; csrf=FAKE2`],
+    authorization: "Bearer fake",
+    harmless: "Discord Bot onboarding evidence" }), { "[REDACTED]": ["[LOCAL PATH]", "[REDACTED]", "Cookie: [REDACTED]"], authorization: "[REDACTED]", harmless: "Discord Bot onboarding evidence" });
 });

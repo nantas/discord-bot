@@ -903,6 +903,65 @@ test("the overview backfills legacy Discord approval views and reports pending e
   assert.equal(overview.sentMessagesHasMore, false);
 });
 
+test("transaction evidence and observe detail fetches open zero worker transcript files", async t => {
+  const f = storeFixture(t);
+  const { tx } = f.admit("evidence-active");
+  f.events.db.prepare(`UPDATE transactions SET object_kind = 'discord_request',
+    envelope = json_set(envelope, '$.object.kind', 'discord_request') WHERE transactionId = ?`).run(tx.transactionId);
+  f.events.db.prepare(`INSERT INTO callback_receipts VALUES (?, 'phase-done', 'fixture-digest', 'execution', ?, 1, ?, ?)`).run(
+    tx.transactionId, tx.sessionId, JSON.stringify({ status: "completed", summary: "Fixture completion" }), time);
+  f.store.beginEffect(`work:${tx.transactionId}:evidence`, tx.transactionId, "work", "fixture target");
+  const { path: transcript } = f.worker(tx.transactionId, tx.piSession,
+    { type: "message", message: { role: "assistant", content: "Synthetic private worker summary" } });
+  const web = await consoleFixture(t, f.stateDir, { requireViewerAuth: false });
+  const { transactions } = await readJson<Snapshot>(web, snapshotPath, {});
+  const ref = transactions.find(row => row.transactionId === tx.transactionId)!.ref;
+  const detail = `/v1/view/transactions/${ref}`;
+  const open = fs.openSync;
+  let transcriptOpens = 0;
+  const probe = t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    if (args[0] === transcript) transcriptOpens++;
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const { openWebReader } = await import("./reader.ts");
+    const reader = openWebReader({ stateDir: f.stateDir, statePath: join(f.stateDir, "discord-ask.sqlite3") });
+    try {
+      assert.equal(reader.transactionEvidence(tx.transactionId, { limit: 10 })?.latestWorkerSummary, null);
+      assert.equal(transcriptOpens, 0);
+    } finally { reader.close(); }
+    type EvidencePage = Page<{ kind: string }> & { latestWorkerSummary: string | null };
+    const first = await readJson<EvidencePage>(web, `${detail}/evidence?limit=1`, {});
+    assert.equal(first.latestWorkerSummary, null);
+    assert.ok(first.nextCursor);
+    const second = await readJson<EvidencePage>(web, `${detail}/evidence?cursor=${first.nextCursor}`, {});
+    assert.equal(second.latestWorkerSummary, null);
+    assert.deepEqual([...first.items, ...second.items].map(item => item.kind).sort(), ["callback", "effect"]);
+    assert.equal((await web.request(`${detail}/context?cursor=${first.nextCursor}`)).status, 400);
+    assert.equal((await web.request(`${detail}/evidence`, { method: "POST" })).status, 405);
+    assert.equal(transcriptOpens, 0);
+    // @ts-expect-error The standalone CLI uses native ESM JavaScript.
+    const { observe } = await import("../.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs");
+    const visited: string[] = [];
+    const report = await observe({ baseUrl: web.origin, fetcher: async (url: URL, init: RequestInit) => {
+      visited.push(url.pathname);
+      const before = transcriptOpens;
+      const response = await fetch(url, init);
+      if (url.pathname.endsWith("/evidence")) assert.equal(transcriptOpens, before);
+      return response;
+    } });
+    assert.equal(report.evidenceEndpointStatus, "available");
+    assert.deepEqual(visited, [snapshotPath, `${detail}/evidence`]);
+    const overview = await readJson<{ latestWorkerSummary: string | null }>(web, `${detail}/overview`, {});
+    assert.equal(overview.latestWorkerSummary, "Synthetic private worker summary");
+    assert.ok(transcriptOpens > 0, "positive control must observe a real overview opening the transcript");
+  } finally {
+    probe.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("worker summaries find late directory entries and skip scans on direct and cached reads", async (t) => {
   const f = storeFixture(t);
   const { tx } = f.admit("active");

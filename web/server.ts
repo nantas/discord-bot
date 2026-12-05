@@ -370,11 +370,12 @@ export async function startWebConsole(options: WebConsoleOptions) {
         if (result?.invalid) return error(response, 400, "invalid_view_parameters");
         return result ? json(response, 200, result.data) : error(response, 404, "not_found");
       }
-      const view = /^\/v1\/view\/(buckets|transactions)\/([^/]+)\/(context|transcript|overview|ledger)$/.exec(path);
+      const view = /^\/v1\/view\/(buckets|transactions)\/([^/]+)\/(context|evidence|transcript|overview|ledger)$/.exec(path);
       if (view) {
         const [, family, rawId, kind] = view;
         const bucket = family === "buckets";
-        if (bucket && kind === "context" || !bucket && kind === "ledger") return error(response, 404, "not_found");
+        const contextItems = kind === "context" || kind === "evidence";
+        if (bucket && contextItems || !bucket && kind === "ledger") return error(response, 404, "not_found");
         const lookup = decodedId(rawId);
         const workerTranscript = !bucket && kind === "transcript";
         const allowed = kind === "overview" ? [] : workerTranscript ? [...pageKeys, "sessionId"] : pageKeys;
@@ -395,11 +396,12 @@ export async function startWebConsole(options: WebConsoleOptions) {
           return error(response, 400, "invalid_view_parameters");
         }
         const scope = JSON.stringify([family, id, kind, sessionId]);
-        const cursorSize = workerTranscript ? 4 : kind === "context" ? 3 : 2;
+        const cursorSize = workerTranscript ? 4 : contextItems ? 3 : 2;
         return sendPage(response, params, scope, cursorSize, (page) => {
           if (bucket) return kind === "ledger" ? reader.hourlyLedger(id, page) : reader.bucketTranscript(id, page);
+          if (kind === "evidence") return reader.transactionEvidence(id, page);
           return kind === "context" ? reader.transactionContext(id, page) : reader.transactionTranscript(id, page, sessionId);
-        }, kind === "context" ? 50 : kind === "ledger" ? 20 : 30);
+        }, contextItems ? 50 : kind === "ledger" ? 20 : 30);
       }
     }
     return error(response, 404, "not_found");

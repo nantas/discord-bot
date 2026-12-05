@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants, open, readFile, realpath } from 'node:fs/promises';
+import { constants, open, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, posix, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -16,6 +16,9 @@ const execute = promisify(execFile);
 const shaPattern = /^[0-9a-f]{40}$/;
 const snapshotPath = '/v1/view/snapshot';
 const eventsPath = '/v1/view/events';
+const defaultStdoutLog = join(homedir(), '.config/discord-bot/logs/stdout.log');
+const defaultStderrLog = join(homedir(), '.config/discord-bot/logs/stderr.log');
+const logLimit = 256 * 1024;
 const issueUrlPattern = /https:\/\/github\.com\/[a-z0-9-]+\/[a-z0-9_.-]+\/issues\/[1-9]\d*(?![\w/%-])/gi;
 const discordUrlPattern = /^https:\/\/discord\.com\/channels\/(?:\d+|@me)\/(\d+)\/\d+$/;
 const object = value => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
@@ -32,12 +35,14 @@ const credentialPatterns = [
   /\b(?:bearer|basic)[ \t]+[a-z0-9._~+\/=-]+|\bbot[ \t]+[a-z0-9._~+\/=-]{15,}/gi,
   /\b(?:gh[pousr]_|github_pat_|xox[a-z0-9]*-|AIza|sk-(?:proj-|live-|test-)?|AKIA|ASIA)[a-z0-9_-]+/gi,
   /\b(?:mfa\.[\w-]{20,}|[\w-]{23,28}\.[\w-]{6,8}\.[\w-]{20,})\b/g,
-  /\b(?:authorization|password|passwd|api[-_ ]?key|(?:access|refresh|discord|bot)[-_ ]?token|secret|token|set-cookie|cookie)["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;<>]+)/gi,
+  /\b(?:password|passwd|api[-_ ]?key|(?:access|refresh|discord|bot)[-_ ]?token|secret|token)["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;<>]+)/gi,
   /\bhttps?:\/\/[^\s/<>]+:[^\s/<>]+@/gi,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
 ];
 
 function scrubText(value) {
+  value = value.replace(/\b(?:set-)?cookie\s*:\s*[^\r\n]+/gi, 'Cookie: [REDACTED]')
+    .replace(/\bauthorization\s*:\s*[^\r\n]+/gi, 'Authorization: [REDACTED]');
   for (const pattern of credentialPatterns) value = value.replace(pattern, '[REDACTED]');
   return value.replace(/(?:file:\/\/)?(?:\/|%2f)(?:Users|Volumes)(?:\/|%2f)[^\r\n"'`<>\]),;]*/gi, '[LOCAL PATH]');
 }
@@ -46,7 +51,8 @@ export function redact(value) {
   if (typeof value === 'string') return scrubText(value);
   if (Array.isArray(value)) return value.map(redact);
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [scrubText(key), redact(entry)]));
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [scrubText(key),
+      /^(?:set-cookie|cookie|authorization)$/i.test(key) ? '[REDACTED]' : redact(entry)]));
   }
   return value;
 }
@@ -185,61 +191,68 @@ function launchTarget(label) {
   return `gui/${process.getuid()}/${label}`;
 }
 
-async function launchInfo(exec, target) {
-  // Filter in the subprocess so LaunchAgent environment and arguments never reach Node.
-  const script = 'set -o pipefail; /bin/launchctl print "$1" | /usr/bin/awk \'/^\\t(state|pid|last exit code|stdout path|stderr path) = /\'';
-  const result = await exec('/bin/bash', ['-c', script, 'launch-agent-info', target]);
-  const values = Object.fromEntries(result.stdout.split('\n').filter(line => /^\t(?:state|pid|last exit code|stdout path|stderr path) = /.test(line))
-    .map(line => { const split = line.indexOf(' = '); return [line.slice(1, split), line.slice(split + 3)]; }));
-  return { state: values.state ?? null, pid: /^\d+$/.test(values.pid) ? Number(values.pid) : null,
-    lastExitCode: /^-?\d+$/.test(values['last exit code']) ? Number(values['last exit code']) : null,
-    stdoutPath: values['stdout path'], stderrPath: values['stderr path'] };
+async function launchInfo(exec, label) {
+  const result = await exec('/bin/launchctl', ['list']);
+  for (const line of result.stdout.split('\n')) {
+    const [pidField, exitField, candidate] = line.trim().split(/\s+/);
+    if (result.code !== 0 || candidate !== label) continue;
+    const pid = /^[1-9]\d*$/.test(pidField) ? Number(pidField) : null;
+    return { state: pid ? 'running' : 'stopped', pid, lastExitCode: /^-?\d+$/.test(exitField) ? Number(exitField) : null };
+  }
+  return { state: null, pid: null, lastExitCode: null };
 }
 
 async function logTail(path, since) {
-  if (!path || !/^[\w.-]+\.log$/.test(basename(path))) return { text: '', marker: null };
+  const unreadable = { text: null, marker: null, complete: false };
+  if (!/^[\w.-]+\.log$/.test(basename(path))) return unreadable;
   let file;
   try {
     file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = await file.stat();
-    const { size, dev, ino, nlink } = stat;
-    if (!stat.isFile() || nlink !== 1) return { text: '', marker: null };
+    const metadata = await file.stat();
+    const { size, dev, ino, nlink } = metadata;
+    if (!metadata.isFile() || nlink !== 1) return unreadable;
     const continued = since?.dev === dev && since?.ino === ino && since.size <= size;
-    const start = Math.max(0, size - 256 * 1024, continued ? since.size : 0);
+    const windowStart = continued ? since.size : 0;
+    const start = Math.max(windowStart, size - logLimit);
     const buffer = Buffer.alloc(size - start);
     const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
-    return { text: buffer.subarray(0, bytesRead).toString('utf8'), marker: { size, dev, ino } };
+    return { text: buffer.subarray(0, bytesRead).toString('utf8'), marker: { size, dev, ino },
+      complete: start === windowStart && bytesRead === buffer.length && (!since || continued) };
   } catch (error) {
-    if (['ENOENT', 'ELOOP', 'EACCES'].includes(error.code)) return { text: '', marker: null };
+    if (['ENOENT', 'ELOOP', 'EACCES', 'EPERM', 'ENOTDIR'].includes(error.code)) return unreadable;
     throw error;
   } finally { await file?.close(); }
 }
 
-async function logSummary(info, readLog, logSince = {}) {
-  const [stdout, stderr] = await Promise.all([readLog(info.stdoutPath, logSince.stdout), readLog(info.stderrPath, logSince.stderr)]);
-  return { readySeen: stdout.text.includes('discord-project-bot ready'),
-    stderrErrorCount: stderr.text.split(/\r?\n/).filter(line => /\b(?:error|fatal|exception|uncaught|unhandled)\b/i.test(line)).length };
+async function logSummary(stdoutLog, stderrLog, readLog, logSince) {
+  const [stdout, stderr] = await Promise.all([readLog(stdoutLog, logSince?.stdout), readLog(stderrLog, logSince?.stderr)]);
+  const logReadable = { stdout: typeof stdout.text === 'string', stderr: typeof stderr.text === 'string' };
+  return { logReadable, measurementWindow: { mode: logSince ? 'since_restart' : 'retained_tail', maxBytesPerLog: logLimit,
+    complete: stdout.complete === true && stderr.complete === true },
+    readySeen: logReadable.stdout ? stdout.text.includes('discord-project-bot ready') : null,
+    stderrErrorCount: logReadable.stderr ? stderr.text.split(/\r?\n/).filter(line => /\b(?:[a-z]*error|fatal|exception|uncaught|unhandled)\b/i.test(line)).length : null };
 }
 
 function numericCounts(value) {
   return Object.fromEntries(Object.entries(object(value)).filter(([, count]) => Number.isSafeInteger(count) && count >= 0));
 }
 
-export async function health({ baseUrl, label = 'com.nantas.discord-bot', repoRoot, exec = command, fetcher = fetch, readLog = logTail, logSince } = {}) {
+export async function health({ baseUrl, label = 'com.nantas.discord-bot', repoRoot, exec = command, fetcher = fetch,
+  stdoutLog = defaultStdoutLog, stderrLog = defaultStderrLog, readLog = logTail, logSince } = {}) {
   const get = consoleClient(baseUrl, fetcher);
-  const target = launchTarget(label);
+  launchTarget(label);
   const root = await primaryCheckout(exec, repoRoot);
   const [repo, info, snapshot, sse] = await Promise.all([
-    repoHealth(exec, root), launchInfo(exec, target), get(snapshotPath).then(response => responseJson(response, 'snapshot')), sseProbe(get),
+    repoHealth(exec, root), launchInfo(exec, label), get(snapshotPath).then(response => responseJson(response, 'snapshot')), sseProbe(get),
   ]);
   const { state, pid, lastExitCode } = info;
-  const logs = await logSummary(info, readLog, logSince);
+  const logs = await logSummary(stdoutLog, stderrLog, readLog, logSince);
   const { persisted, acknowledged } = object(snapshot.cursor);
   const snapshotOk = Number.isSafeInteger(persisted) && Number.isSafeInteger(acknowledged) &&
     Array.isArray(snapshot.dialogueBuckets) && Number.isSafeInteger(snapshot.transactionCounts?.total) &&
     Number.isSafeInteger(snapshot.inboxCounts?.total) && Number.isSafeInteger(snapshot.streamCursor);
   const healthy = shaPattern.test(repo.sha) && repo.branch === 'main' && repo.clean && state === 'running' && pid > 0 &&
-    lastExitCode === 0 && logs.readySeen && snapshotOk && sse.ok;
+    lastExitCode === 0 && logs.readySeen === true && logs.logReadable.stderr && snapshotOk && sse.ok;
   return { healthy, repo, launchAgent: { state, pid, lastExitCode }, logs, snapshot: { status: 200, ok: snapshotOk,
     transactionCounts: numericCounts(snapshot.transactionCounts), inboxCounts: numericCounts(snapshot.inboxCounts),
     dialogueBucketsCount: list(snapshot.dialogueBuckets).length, cursor: { persisted: scalar(persisted), acknowledged: scalar(acknowledged),
@@ -252,48 +265,73 @@ function processAlive(pid) {
   catch (error) { if (error.code === 'ESRCH') return false; throw error; }
 }
 
+async function readInstallStamp(path) {
+  try { return (await readFile(path, 'utf8')).trim(); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
+async function installedLockfileExists(path) {
+  try { return (await stat(path)).isFile(); }
+  catch (error) { if (['ENOENT', 'ENOTDIR'].includes(error.code)) return false; throw error; }
+}
+
 export async function rollout({ apply = false, baseUrl, label = 'com.nantas.discord-bot', repoRoot,
-  exec = command, fetcher = fetch, readLog = logTail, read = readFile, alive = processAlive, wait = delay } = {}) {
+  stdoutLog = defaultStdoutLog, stderrLog = defaultStderrLog, exec = command, fetcher = fetch, readLog = logTail,
+  read = readFile, readStamp = readInstallStamp, hasInstalledLockfile = installedLockfileExists,
+  removeStamp = rm, writeStamp = writeFile, alive = processAlive, wait = delay } = {}) {
   const target = launchTarget(label);
   consoleOrigin(baseUrl);
-  const plan = ['verify clean primary main', 'git pull --ff-only origin main', 'npm ci if lockfile changed',
+  const plan = ['verify clean primary main', 'git pull --ff-only origin main', 'validate installed dependencies or run npm ci',
     'request SIGTERM and wait for old PID to exit', 'kickstart if stopped', 'verify new PID and health'];
   if (!apply) return { applied: false, label, plan };
   const cwd = await primaryCheckout(exec, repoRoot);
   const repo = await repoHealth(exec, cwd);
   requireThat(repo.branch === 'main' && repo.clean, 'rollout requires a clean primary main checkout');
-  const before = await launchInfo(exec, target);
+  const before = await launchInfo(exec, label);
   requireThat(before.state === 'running' && before.pid > 0, 'rollout requires a running LaunchAgent');
   const git = gitAt(exec, cwd);
   const lockHash = async () => createHash('sha256').update(await read(join(cwd, 'package-lock.json'))).digest('hex');
   const beforeHash = await lockHash();
   await git(['pull', '--ff-only', 'origin', 'main'], 'fast-forward pull failed', 120_000);
   const fetched = (await git(['rev-parse', '--verify', 'FETCH_HEAD'], 'could not inspect fetched main')).trim();
-  const lockfileChanged = beforeHash !== await lockHash();
-  if (lockfileChanged) await checked(exec, 'npm', ['ci'], { cwd, timeout: 180_000 }, 'npm ci failed');
+  const currentHash = await lockHash();
+  const lockfileChanged = beforeHash !== currentHash;
+  const stamp = (await git(['rev-parse', '--path-format=absolute', '--git-path', 'e2e-verify-npm-ci.sha256'],
+    'could not locate dependency installation stamp')).trim();
+  const installedLockfile = join(cwd, 'node_modules', '.package-lock.json');
+  const dependenciesInstalled = await readStamp(stamp) === currentHash && await hasInstalledLockfile(installedLockfile);
+  if (!dependenciesInstalled) {
+    await removeStamp(stamp, { force: true });
+    await checked(exec, 'npm', ['ci'], { cwd, timeout: 180_000 }, 'npm ci failed');
+    requireThat(await hasInstalledLockfile(installedLockfile), 'npm ci did not produce the installed package lockfile');
+    await writeStamp(stamp, currentHash + '\n', { flag: 'wx', mode: 0o600 });
+  }
   const prepared = await repoHealth(exec, cwd);
   requireThat(prepared.branch === 'main' && prepared.clean && prepared.sha === fetched, 'primary checkout does not match fetched main');
-  const current = await launchInfo(exec, target);
+  const current = await launchInfo(exec, label);
   requireThat(current.pid === before.pid && current.state === 'running', 'LaunchAgent changed during rollout preparation');
-  const [stdout, stderr] = await Promise.all([readLog(current.stdoutPath), readLog(current.stderrPath)]);
+  const [stdout, stderr] = await Promise.all([readLog(stdoutLog), readLog(stderrLog)]);
+  requireThat(stdout.marker && stderr.marker && typeof stdout.text === 'string' && typeof stderr.text === 'string',
+    'LaunchAgent logs must be readable before restart');
   const logSince = { stdout: stdout.marker, stderr: stderr.marker };
   await checked(exec, '/bin/launchctl', ['kill', 'SIGTERM', target], {}, 'could not request LaunchAgent shutdown');
   for (let attempt = 0; attempt < 30 && alive(before.pid); attempt++) await wait(1000);
   requireThat(!alive(before.pid), 'old LaunchAgent PID did not exit');
-  let replacement = await launchInfo(exec, target);
+  let replacement = await launchInfo(exec, label);
   for (let attempt = 0; attempt < 3 && !replacement.pid; attempt++) {
     await wait(1000);
-    replacement = await launchInfo(exec, target);
+    replacement = await launchInfo(exec, label);
   }
   if (!replacement.pid) await checked(exec, '/bin/launchctl', ['kickstart', target], {}, 'could not kickstart LaunchAgent');
   for (let attempt = 0; attempt < 30; attempt++) {
     let status;
-    try { status = await health({ baseUrl, label, repoRoot: cwd, exec, fetcher, readLog, logSince }); }
+    try { status = await health({ baseUrl, label, repoRoot: cwd, exec, fetcher, stdoutLog, stderrLog, readLog, logSince }); }
     catch (error) {
       if (!(error instanceof VerificationError || error instanceof TypeError || error.name === 'TimeoutError')) throw error;
     }
-    if (status?.healthy && status.repo.sha === fetched && status.launchAgent.pid !== before.pid && status.logs.stderrErrorCount === 0) {
-      return { applied: true, lockfileChanged, previousPid: before.pid, health: status };
+    if (status?.healthy && status.repo.sha === fetched && status.launchAgent.pid !== before.pid &&
+      status.logs.measurementWindow.complete && status.logs.stderrErrorCount === 0) {
+      return { applied: true, lockfileChanged, ranNpmCi: !dependenciesInstalled, previousPid: before.pid, health: status };
     }
     await wait(1000);
   }
@@ -303,74 +341,104 @@ export async function rollout({ apply = false, baseUrl, label = 'com.nantas.disc
 const discordUrl = value => typeof value === 'string' && discordUrlPattern.test(value) ? value : null;
 const channel = value => discordUrl(value)?.match(discordUrlPattern)[1] ?? null;
 function issueUrls(value) {
-  if (typeof value === 'string') return value.match(issueUrlPattern) ?? [];
+  if (typeof value === 'string') return scrubText(value).match(issueUrlPattern) ?? [];
   if (Array.isArray(value)) return value.flatMap(issueUrls);
   if (value && typeof value === 'object') return Object.values(value).flatMap(issueUrls);
   return [];
 }
 
+function issueCreateBinding(reply) {
+  return { ...fields(reply?.issueCreate, ['draftHash', 'targetRepository']), version: scalar(reply?.issueCreate?.version ?? reply?.version) };
+}
+
 function approvalEvidence(item) {
   const content = object(item.content);
-  const receipt = object(content.receipt);
+  const reply = object(content.receipt);
   return { ...fields(content, ['approvalId', 'scope', 'status', 'generation', 'version', 'requestedAt', 'consumedAt', 'invalidated']),
     receipt: typeof content.receipt === 'object' && content.receipt ?
-      fields(receipt, ['id', 'status', 'decision', 'choice', 'version', 'channel', 'actor', 'actorId', 'draftHash', 'targetRepository']) :
+      { ...fields(reply, ['id', 'status', 'decision', 'choice', 'version', 'channel', 'actor', 'actorId']), ...issueCreateBinding(reply) } :
       typeof content.receipt === 'string' && /^(?:approved|rejected|pending|invalidated)$/.test(content.receipt) ? content.receipt : null };
 }
 
 function auditEvidence(item) {
   const content = object(item.content);
+  const reply = object(content.reply);
   return { ...fields(content, ['approvalId', 'outcome', 'createdAt']),
-    reply: fields(object(content.reply), ['decision', 'choice', 'source', 'channel', 'actor', 'actorId']) };
+    reply: { ...fields(reply, ['decision', 'choice', 'source', 'channel', 'actor', 'actorId']), ...issueCreateBinding(reply) } };
 }
 
-async function transactionContext(get, ref) {
+async function transactionEvidence(get, ref) {
   requireThat(typeof ref === 'string' && ref && ref !== '.' && ref !== '..', 'snapshot transaction has no valid view ref');
-  const path = `/v1/view/transactions/${encodeURIComponent(ref)}`;
-  const first = await get(`${path}/context`);
+  const path = `/v1/view/transactions/${encodeURIComponent(ref)}/evidence`;
+  const first = await get(path);
   if (first.status === 404) {
     await first.body?.cancel();
-    const overview = await get(`${path}/overview`);
-    if (overview.status === 404) { await overview.body?.cancel(); return { contextAvailable: false, missing: true, items: [] }; }
-    return { ...await responseJson(overview, 'transaction overview'), contextAvailable: false };
+    return { evidenceEndpointStatus: 'unavailable_pre_rollout', items: [] };
   }
-  const context = await responseJson(first, 'transaction context');
-  const items = [...list(context.items)];
+  const evidence = await responseJson(first, 'transaction evidence');
+  requireThat(Array.isArray(evidence.items) && evidence.latestWorkerSummary === null, 'unexpected transaction evidence shape');
+  const items = [...evidence.items];
   const cursors = new Set();
-  let cursor = context.nextCursor;
+  let cursor = evidence.nextCursor;
   while (cursor) {
-    requireThat(typeof cursor === 'string' && !cursors.has(cursor) && cursors.size < 200, 'invalid or excessive transaction context pagination');
+    requireThat(typeof cursor === 'string' && !cursors.has(cursor) && cursors.size < 200, 'invalid or excessive transaction evidence pagination');
     cursors.add(cursor);
-    const page = await responseJson(await get(`${path}/context?cursor=${encodeURIComponent(cursor)}`), 'transaction context');
-    items.push(...list(page.items));
+    const page = await responseJson(await get(`${path}?cursor=${encodeURIComponent(cursor)}`), 'transaction evidence');
+    requireThat(Array.isArray(page.items) && page.latestWorkerSummary === null, 'unexpected transaction evidence shape');
+    items.push(...page.items);
     cursor = page.nextCursor;
   }
-  return { ...context, items, contextAvailable: true };
+  return { ...evidence, items, evidenceEndpointStatus: 'available' };
+}
+
+function exactIssueUrl(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  return issueUrls(text)[0] === text ? text : null;
+}
+
+function confirmedCompletionUrl(receipt) {
+  const explicit = exactIssueUrl(receipt.createdIssueUrl ?? receipt.issueUrl);
+  if (explicit) return explicit;
+  const summary = typeof receipt.summary === 'string' ? receipt.summary : '';
+  return exactIssueUrl(summary.match(
+    /(?:^|\n)\s*(?:created\s+(?:the\s+)?(?:github\s+)?issue(?:\s+#\d+)?|(?:github\s+)?issue(?:\s+#\d+)?\s+(?:was\s+)?created|已创建\s*(?:GitHub\s*)?(?:Issue|工单))\s*[:：]?\s*<?(https:\/\/github\.com\/[^\s<>]+)>?(?:\s|$)/i)?.[1]?.replace(/[.,;]+$/, ''));
+}
+
+function summarizeIssues(items, action, links, summary) {
+  const created = new Set();
+  const mentioned = new Set(issueUrls([links.githubUrl, summary]));
+  for (const item of items) {
+    if (item.kind !== 'effect' && item.kind !== 'callback') continue;
+    const { kind, key, receipt, target } = object(item.content);
+    for (const url of issueUrls([receipt, target])) mentioned.add(url);
+    const work = item.kind === 'effect' && kind === 'work' && (action === 'ISSUE_CREATE' || /(?:^|:)issue-create(?:$|:)/.test(key));
+    const completed = item.kind === 'callback' && action === 'ISSUE_CREATE' && receipt?.status === 'completed';
+    const url = work ? exactIssueUrl(receipt) : completed ? confirmedCompletionUrl(receipt) : null;
+    if (url) created.add(url);
+  }
+  return { createdIssueUrls: [...created], mentionedIssueUrls: [...mentioned].filter(url => !created.has(url)) };
 }
 
 function summarizeRequest(row, detail) {
   const tx = { ...row, ...object(detail.transaction) };
   const envelope = object(tx.envelope ?? detail.envelope);
   const links = object(detail.links);
-  const effects = list(detail.items).filter(item => item.kind === 'effect');
   const sourceMessageUrl = discordUrl(envelope.object?.sourceMessageUrl ?? tx.sourceMessageUrl ?? detail.sourceMessageUrl);
-  const sentUrls = list(detail.sentMessages).map(sent => discordUrl(sent.discordUrl ?? sent.url));
-  const linkedUrls = [detail.latestDiscordUrl, detail.agentStatus?.latestDiscordUrl, tx.latestDiscordUrl, links.discordUrl,
-    ...sentUrls, ...effects.map(effect => effect.discordUrl)].map(discordUrl).filter(Boolean);
-  const latestDiscordUrl = linkedUrls[0] ?? null;
+  const latestDiscordUrl = discordUrl(detail.latestDiscordUrl ?? detail.agentStatus?.latestDiscordUrl ?? tx.latestDiscordUrl ?? links.discordUrl);
   const sourceChannelId = channel(sourceMessageUrl);
   const latestChannelId = channel(latestDiscordUrl);
-  const driftedChannels = sourceChannelId ? [...new Set(linkedUrls.map(channel).filter(id => id !== sourceChannelId))] : [];
+  const channelDrift = Boolean(sourceChannelId && latestChannelId && sourceChannelId !== latestChannelId);
+  const historicalDriftedChannels = sourceChannelId ? [...new Set(list(detail.sentMessages)
+    .map(sent => discordUrl(sent.discordUrl ?? sent.url)).filter(url => url !== latestDiscordUrl)
+    .map(channel).filter(id => id && id !== sourceChannelId))] : [];
   const approvals = list(detail.items).filter(item => item.kind === 'approval').map(approvalEvidence);
-  return { ...fields(tx, ['transactionId', 'shortId', 'repository', 'status', 'phase', 'version', 'updatedAt']),
+  return { ...fields(tx, ['transactionId', 'shortId', 'repository', 'status', 'phase', 'version', 'updatedAt', 'summary']),
     action: scalar(envelope.action), protocolRevision: scalar(envelope.object?.protocolRevision),
     approvalCount: Number.isSafeInteger(row.approvalCount) ? row.approvalCount : approvals.length, approvals,
     approvalAudits: list(detail.items).filter(item => item.kind === 'approvalAudit').map(auditEvidence),
-    createdIssueUrls: [...new Set([...issueUrls(links.githubUrl), ...effects.flatMap(({ content, receipt }) => {
-      const effect = object(content);
-      return [...issueUrls(effect.receipt ?? receipt), ...(effect.kind === 'work' ? issueUrls(effect.target) : [])];
-    })])], sourceMessageUrl, latestDiscordUrl, contextAvailable: detail.contextAvailable,
-    channelDrift: driftedChannels.length > 0, sourceChannelId, latestChannelId, driftedChannels };
+    ...summarizeIssues(list(detail.items), envelope.action, links, tx.summary), sourceMessageUrl, latestDiscordUrl,
+    evidenceEndpointStatus: detail.evidenceEndpointStatus, channelDrift, sourceChannelId, latestChannelId,
+    driftedChannels: channelDrift ? [latestChannelId] : [], historicalDriftedChannels };
 }
 
 export async function observe({ since, baseUrl, fetcher = fetch } = {}) {
@@ -388,29 +456,37 @@ export async function observe({ since, baseUrl, fetcher = fetch } = {}) {
   const warnings = [];
   for (const row of snapshot.transactions) {
     if (row.objectKind !== 'discord_request' || !after(row.updatedAt)) continue;
-    const detail = await transactionContext(get, row.ref);
+    const detail = await transactionEvidence(get, row.ref);
     const tx = summarizeRequest(row, detail);
     discordRequests.push(tx);
     if (tx.channelDrift) warnings.push({ type: 'channelDrift', transactionId: tx.transactionId,
       sourceChannelId: tx.sourceChannelId, latestChannelId: tx.latestChannelId, driftedChannels: tx.driftedChannels });
-    if (!tx.contextAvailable) warnings.push({ type: detail.missing ? 'transactionUnavailable' : 'contextUnavailable', transactionId: tx.transactionId });
+    if (tx.evidenceEndpointStatus === 'unavailable_pre_rollout') {
+      warnings.push({ type: 'unavailable_pre_rollout', transactionId: tx.transactionId,
+        note: 'The console did not serve the evidence endpoint. Snapshot fields are available; transaction evidence is unavailable.' });
+    }
   }
-  return redact({ since: since ?? null, dialogueBuckets, discordRequests,
+  const evidenceEndpointStatus = warnings.some(warning => warning.type === 'unavailable_pre_rollout') ? 'unavailable_pre_rollout' :
+    discordRequests.length ? 'available' : 'not_requested';
+  return redact({ since: since ?? null, dialogueBuckets, discordRequests, evidenceEndpointStatus,
     channelDriftCount: discordRequests.filter(tx => tx.channelDrift).length, warnings });
 }
 
-const markdownCell = value => String(value ?? '—').replace(/[\r\n\u0000-\u001f]/g, ' ').replace(/[\\`*_{}\[\]<>|@]/g, '\\$&');
+const markdownCell = value => String(value ?? '—')
+  .replace(/\b(?:Cookie|Authorization): \[REDACTED\]/g, '[REDACTED]')
+  .replace(/[\r\n\u0000-\u001f]/g, ' ').replace(/[\\`*_{}\[\]<>|@]/g, '\\$&');
 export function observeMarkdown(observation) {
-  const { since, dialogueBuckets, discordRequests, channelDriftCount, warnings } = redact(observation);
+  const { since, dialogueBuckets, discordRequests, evidenceEndpointStatus, channelDriftCount, warnings } = redact(observation);
   const sections = ['## Discord Bot onboarding evidence', '', `Since: ${markdownCell(since ?? 'current snapshot')}`,
-    `Dialogue buckets: ${dialogueBuckets.length} · Discord requests: ${discordRequests.length} · Channel drift: ${channelDriftCount}`];
+    `Dialogue buckets: ${dialogueBuckets.length} · Discord requests: ${discordRequests.length} · Channel drift: ${channelDriftCount}`,
+    `Evidence endpoint: ${evidenceEndpointStatus}`];
   if (warnings.length) {
     sections.push('', '### Warnings', '');
     for (const warning of warnings) {
       const id = markdownCell(warning.transactionId);
       sections.push(warning.type === 'channelDrift' ?
         `- **channelDrift** for ${id}. Source channel ${warning.sourceChannelId}, latest channel ${warning.latestChannelId ?? 'unavailable'}, drifted channels ${warning.driftedChannels.join(', ')}.` :
-        `- ${markdownCell(warning.type)} for ${id}. Approval and effect evidence may be incomplete.`);
+        `- ${markdownCell(warning.type)} for ${id}. ${markdownCell(warning.note)}`);
     }
   }
   if (dialogueBuckets.length) {
@@ -426,9 +502,12 @@ export function observeMarkdown(observation) {
     for (const approval of tx.approvals) sections.push(`  - ${[approval.approvalId, approval.scope,
       approval.status ?? approval.receipt?.decision ?? approval.receipt?.choice ?? (approval.invalidated ? 'invalidated' : approval.consumedAt ? 'consumed' : approval.receipt ? 'recorded' : 'pending')].map(markdownCell).join(' · ')}`);
     for (const audit of tx.approvalAudits) sections.push(`  - Audit ${[audit.approvalId, audit.outcome, audit.createdAt].map(markdownCell).join(' · ')}`);
+    if (tx.summary) sections.push(`- Summary ${markdownCell(tx.summary)}.`);
+    if (tx.historicalDriftedChannels.length) sections.push(`- Historical Discord channels ${tx.historicalDriftedChannels.join(', ')}.`);
     if (tx.sourceMessageUrl) sections.push(`- Source message <${tx.sourceMessageUrl}>`);
     if (tx.latestDiscordUrl) sections.push(`- Latest Discord message <${tx.latestDiscordUrl}>`);
     for (const url of tx.createdIssueUrls) sections.push(`- Created Issue <${url}>`);
+    for (const url of tx.mentionedIssueUrls) sections.push(`- Mentioned Issue <${url}>`);
   }
   const draft = scrubText(sections.join('\n'));
   requireThat(draft === scrubText(draft), 'Markdown contains unredacted evidence');
@@ -436,23 +515,23 @@ export function observeMarkdown(observation) {
 }
 
 export async function cleanup({ apply = false, target = 'main', repoRoot, exec = command, removalScript = safeRemove } = {}) {
-  requireThat(typeof target === 'string' && target && !target.startsWith('-'), 'invalid cleanup target');
+  const mainRef = 'refs/heads/main';
+  requireThat(target === 'main' || target === mainRef, 'cleanup target must be refs/heads/main');
   const root = apply ? await primaryCheckout(exec, repoRoot) : repoRoot ?? checkout;
   const git = gitAt(exec, root);
   const gitOptions = { cwd: root };
-  const targetSha = (await git(['rev-parse', '--verify', '--end-of-options', `${target}^{commit}`], 'could not resolve cleanup target')).trim();
-  const targetRef = (await git(['rev-parse', '--symbolic-full-name', '--verify', '--end-of-options', target], 'could not identify cleanup target ref')).trim();
-  requireThat(/^refs\/(?:heads|remotes)\//.test(targetRef), 'cleanup target must resolve to a branch');
+  await git(['rev-parse', '--verify', mainRef], 'could not resolve local main');
+  const temporaryBranch = branch => /^(?:feat|fix)\//.test(branch);
   const readTrees = async () => worktrees(await git(['worktree', 'list', '--porcelain', '-z'], 'could not list worktrees'));
   const merged = async ref => {
-    const { code } = await exec('git', ['--no-optional-locks', '--no-replace-objects', 'merge-base', '--is-ancestor', ref, targetSha], gitOptions);
+    const { code } = await exec('git', ['--no-optional-locks', '--no-replace-objects', 'merge-base', '--is-ancestor', ref, mainRef], gitOptions);
     requireThat(code === 0 || code === 1, 'could not prove cleanup ancestry');
     return code === 0;
   };
   const trees = await readTrees();
   const worktreeResults = [];
   for (const tree of trees.slice(1)) {
-    if (!tree.branch || `refs/heads/${tree.branch}` === targetRef) continue;
+    if (!temporaryBranch(tree.branch)) continue;
     const branch = tree.branch;
     if (!await merged(`refs/heads/${branch}`)) { worktreeResults.push({ branch, status: 'unmerged' }); continue; }
     if (tree.unavailable) { worktreeResults.push({ branch, status: 'blocked', reason: 'locked or prunable' }); continue; }
@@ -460,7 +539,7 @@ export async function cleanup({ apply = false, target = 'main', repoRoot, exec =
       '--ignore-submodules=none', '--no-renames'], 'could not inventory worktree');
     const blockedEntries = inventory.split('\0').filter(entry => entry && !/^(?:!!|\?\?) node_modules\//.test(entry)).length;
     if (blockedEntries) { worktreeResults.push({ branch, status: 'blocked', reason: 'files outside node_modules or tracked changes', blockedEntries }); continue; }
-    const result = await exec(removalScript, [apply ? '--apply' : '--check', branch, '--target', target], gitOptions);
+    const result = await exec(removalScript, [apply ? '--apply' : '--check', branch, '--target', mainRef], gitOptions);
     const status = apply ? 'removed' : 'ready';
     worktreeResults.push(result.code === 0 ? { branch, status } : { branch, status: 'blocked', reason: 'safe removal rejected worktree' });
   }
@@ -470,22 +549,23 @@ export async function cleanup({ apply = false, target = 'main', repoRoot, exec =
   const branchResults = [];
   for (const ref of branches) {
     const branch = ref.slice('refs/heads/'.length);
-    if (ref === targetRef || attached.has(branch) || !await merged(ref)) continue;
+    if (!temporaryBranch(branch) || attached.has(branch) || !await merged(ref)) continue;
     if (!apply) { branchResults.push({ branch, status: 'ready' }); continue; }
     const result = await exec('git', ['branch', '-d', '--', branch], gitOptions);
     branchResults.push(result.code === 0 ? { branch, status: 'removed' } : { branch, status: 'blocked', reason: 'git rejected branch deletion' });
   }
-  return { applied: apply, target, worktrees: worktreeResults, branches: branchResults };
+  return { applied: apply, target: mainRef, worktrees: worktreeResults, branches: branchResults };
 }
 
 const commands = { preflight, isolated, health, rollout, observe, cleanup };
+const healthFlags = { 'base-url': 'value', label: 'value', 'repo-root': 'value', 'stdout-log': 'value', 'stderr-log': 'value' };
 const flags = {
   preflight: { workflow: 'value', offline: true }, isolated: { workflow: 'value' },
-  health: { 'base-url': 'value', label: 'value', 'repo-root': 'value' }, rollout: { apply: true, 'base-url': 'value', label: 'value', 'repo-root': 'value' },
-  observe: { since: 'value', markdown: true, 'base-url': 'value' }, cleanup: { apply: true, check: true, target: 'value', 'repo-root': 'value' },
+  health: healthFlags, rollout: { ...healthFlags, apply: true },
+  observe: { since: 'value', 'base-url': 'value' }, cleanup: { apply: true, check: true, target: 'value', 'repo-root': 'value' },
 };
 
-export async function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2), dependencies = {}) {
   const [name, ...args] = argv;
   try {
     requireThat(Object.hasOwn(commands, name), 'usage: e2e-verify.mjs <preflight|isolated|health|rollout|observe|cleanup> [options]');
@@ -494,8 +574,8 @@ export async function main(argv = process.argv.slice(2)) {
       const flag = args[i];
       const key = flag.slice(2);
       const option = key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-      requireThat(flag.startsWith('--') && Object.hasOwn(flags[name], key) && !Object.hasOwn(opts, option), 'unknown or duplicate option');
-      if (flags[name][key] === true) opts[option] = true;
+      requireThat(flag.startsWith('--') && (key === 'markdown' || Object.hasOwn(flags[name], key)) && !Object.hasOwn(opts, option), 'unknown or duplicate option');
+      if (key === 'markdown' || flags[name][key] === true) opts[option] = true;
       else {
         const value = args[++i];
         requireThat(value && !value.startsWith('--'), `missing value for --${key}`);
@@ -503,10 +583,12 @@ export async function main(argv = process.argv.slice(2)) {
       }
     }
     requireThat(!(opts.apply && opts.check), '--apply and --check are mutually exclusive');
-    const result = await commands[name](opts);
+    const result = await commands[name]({ ...dependencies, ...opts });
     const failed = name === 'health' && !result.healthy || name === 'cleanup' && opts.apply &&
       [...result.worktrees, ...result.branches].some(item => item.status === 'blocked');
-    const output = opts.markdown ? observeMarkdown(result) : JSON.stringify(redact({ ok: !failed, command: name, ...result }), null, 2);
+    const json = JSON.stringify(redact({ ok: !failed, command: name, ...result }), null, 2);
+    const output = !opts.markdown ? json : name === 'observe' ? observeMarkdown(result) :
+      `## E2E ${name}\n\n${json.split('\n').map(line => `    ${line}`).join('\n')}`;
     return { output, code: failed ? 1 : 0 };
   } catch (error) {
     const message = error instanceof VerificationError || name === 'preflight' && error.constructor === Error ? error.message :

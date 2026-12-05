@@ -51,6 +51,6 @@ PR #36 修复新建 Issue 连续收到 `issues/status_changed`、`opened` 和 `l
 3. #15 已由 PR #20 关闭。后续控制台变更合入前，使用 `verify-web-console` 在真实 Chrome 中验证桌面和移动端流程并保留证据。 [#15](https://github.com/nantas/discord-bot/issues/15) · [浏览器验证入口](.agents/skills/verify-web-console/SKILL.md)
 4. [#26](https://github.com/nantas/discord-bot/issues/26) 已随 PR #29 合入 `main`；连续总账只读检索和频道对话已随 PR #39 合入 `main`。 [#30](https://github.com/nantas/discord-bot/issues/30) · [#34](https://github.com/nantas/discord-bot/issues/34) · [PR #39](https://github.com/nantas/discord-bot/pull/39) · [Bucket 入账契约](docs/architecture/system-architecture.md#bucket-conversation-与-active-ledger)
 
-5. 发版或接入新仓时使用端到端验收剧本。合并前核对受信远端基线并执行隔离验证，实机验收后用 `observe --markdown` 生成脱敏草稿。`dwbonk-design` 的频道漂移跟踪见 #42。 [验收剧本](.agents/skills/discord-bot-domain/playbooks/e2e-onboarding-verify.md) · [#43](https://github.com/nantas/discord-bot/issues/43) · [#42](https://github.com/nantas/discord-bot/issues/42)
+5. 发版或接入新仓时使用端到端验收剧本。合并前核对受信远端基线并执行隔离验证，实机验收后用 `observe --markdown` 生成脱敏草稿。旧服务返回 `unavailable_pre_rollout` 时，草稿只包含快照字段。正式上线后再采集事务证据。`dwbonk-design` 的频道漂移跟踪见 #42。 [验收剧本](.agents/skills/discord-bot-domain/playbooks/e2e-onboarding-verify.md) · [#43](https://github.com/nantas/discord-bot/issues/43) · [#42](https://github.com/nantas/discord-bot/issues/42)
 
 具体工作、讨论和验收证据记录在 GitHub Issues。真实环境操作须经明确授权。 [协作约定](AGENTS.md) · [GitHub Issues](https://github.com/nantas/discord-bot/issues)
