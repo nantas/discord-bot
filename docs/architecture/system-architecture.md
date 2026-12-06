@@ -53,6 +53,10 @@ ECS 的业务边界止于验签、持久排队和交付确认。Mac 本地先匹
 
 总账记录路由决定（`EXEC`、`CONSULT`、`REVIEW`、`NOTIFY`、`SILENT`）、事务创建和派发、命名 Phase、`Handoff`、完成、阻塞、换代、恢复、审批请求和结果，以及有收据的 Discord 控制面呈现。心跳和人类问答各有独立记录。Active Ledger 以事务 ID 为主键，记录未完事务的 Phase、状态、等待条件、摘要、会话绑定、版本和更新时间，随状态变更原子更新并供启动恢复。终结事务移出 Active Ledger，其历史记录和去重收据保留于 SQLite。
 
+### 事务工作区的保留与回收
+
+控制面保留未完成事务的隔离 Git 工作树，包括 `waiting-human` 事务。进入 `completed` 的 SQLite 提交同时写入 `worktree_cleanup_queue`，重启后继续处理持久待办。后台回收先清理终端，再检查工作区占用、Git 归属、工作区状态及提交可达性。通过检查后移除事务工作树及对应的本地 `durable/<12 位十六进制>` 分支。遇到活动终端或暂时不可用时退避重试，安全条件不符时保留工作区和队列阻塞原因。事务历史及完成状态独立于回收结果。 [回收协议](control-execution-protocol.md#事务工作树回收)
+
 ### 频道对话 Bucket
 
 Pi Durable `Conversation` 按 `(guildId, parentChannelId, scopeHash, utcHour)` 建立单层对话 Bucket。父频道与其线程共享频道作用域，`scopeHash` 从规范化、排序并去重后的频道 `allowedRepos` 集合确定性计算。`allowedRepos` 来自受信配置中的频道与工作流映射。`utcHour` 取入站被接纳时的 UTC 小时，重试复用已登记的键。只有通过 Discord 对话路由的真实人类消息才创建 Bucket。

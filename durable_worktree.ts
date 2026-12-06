@@ -1,14 +1,17 @@
-import { execFile, execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { Workflow } from "./event_router.ts";
 import { isGitBranchName, trustedPath } from "./native_config.ts";
 
+export type WorktreeCleanupResult = { status: "removed" } | { status: "blocked"; reason: string } | { status: "unavailable"; reason?: string };
+
 export interface WorktreeProvider {
   path(workflow: Workflow, transactionId: string): string;
   ensure(workflow: Workflow, transactionId: string, workspace: string, allowCreate: boolean, signal?: AbortSignal): Promise<void>;
+  cleanup?(workflow: Workflow, transactionId: string, workspace: string, signal?: AbortSignal): Promise<WorktreeCleanupResult>;
 }
 
 interface WorktreeOptions {
@@ -111,15 +114,72 @@ function transactionBranch(id: string) {
   return `durable/${id.slice(0, 12)}`;
 }
 
-export function gitWorktrees(roots: readonly string[], options: WorktreeOptions = {}): WorktreeProvider {
+const blockedReasons = ["invalid_base_branch", "main_worktree", "unmanaged_worktree", "untrusted_worktree", "unexpected_ref",
+  "worktree_in_progress", "worktree_binding_changed", "dirty_worktree", "unexpected_branch", "unregistered_worktree",
+  "locked_worktree", "branch_in_use", "unpushed_commits", "worktree_submodules", "workflow_missing"] as const;
+export const worktreeCleanupBlockReasons: ReadonlySet<string> = new Set(blockedReasons);
+
+class CleanupBlocked extends Error {
+  readonly reason: (typeof blockedReasons)[number];
+  constructor(reason: (typeof blockedReasons)[number]) {
+    super(reason);
+    this.reason = reason;
+  }
+}
+class WorktrunkUnavailable extends Error {}
+
+const gitHooksDisabled = ["-c", "core.hooksPath=/dev/null"];
+const cleanupGitSettings = ["--no-replace-objects", "-c", "core.fsmonitor=false"];
+
+function scanGit(cwd: string, args: string[], inspect: (chunk: string) => boolean, signal?: AbortSignal): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const timeout = AbortSignal.timeout(30_000);
+    const child = spawn("git", [...gitHooksDisabled, ...cleanupGitSettings, ...args], {
+      cwd, env: gitEnv(), stdio: ["ignore", "pipe", "pipe"], signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    let matched = false;
+    let failure: unknown;
+    child.stderr.resume();
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      if (matched || failure) return;
+      try { matched = inspect(chunk); }
+      catch (error) { failure = error; }
+      if (matched || failure) child.kill();
+    });
+    child.once("error", reject);
+    child.once("close", (code) => {
+      if (failure) reject(failure);
+      else if (matched || code === 0) resolve(matched);
+      else reject(new Error("git_scan_failed"));
+    });
+  });
+}
+
+function scanRecords(delimiter: string, inspect: (record: string) => boolean) {
+  let pending = "";
+  return (chunk: string) => {
+    const records = (pending + chunk).split(delimiter);
+    pending = records.pop()!;
+    return records.some(inspect);
+  };
+}
+
+function submoduleRemovalRefused(error: unknown) {
+  const { stderr } = error as { stderr?: string };
+  return /working trees containing submodules cannot be (?:moved or )?removed|worktree contains submodules/i.test(stderr ?? "");
+}
+
+const objectId = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+const operationFiles = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"];
+const exists = (path: string) => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+
+export function gitWorktrees(roots: readonly string[], options: WorktreeOptions = {}): WorktreeProvider & Required<Pick<WorktreeProvider, "cleanup">> {
   const wt = options.wtBin ?? "wt";
   const trustFile = options.trustFile ?? join(homedir(), ".pi", "agent", "trust.json");
+  const planConfig = ["config", "show", "--format", "json"];
 
-  function plan(repo: string, branch: string) {
-    const run = (args: string[]) => JSON.parse(execFileSync(wt, args, {
-      cwd: repo, env: gitEnv(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5_000,
-    }));
-    const config = options.worktreeParentOverride === undefined ? run(["config", "show", "--format", "json"]) : undefined;
+  function planEvaluation(repo: string, branch: string, configOutput: string | undefined) {
+    const config = configOutput === undefined ? undefined : JSON.parse(configOutput);
     const template: unknown = options.worktreeParentOverride === undefined
       ? config?.user?.config?.["worktree-path"] ?? config?.system?.config?.["worktree-path"]
       : `${options.worktreeParentOverride}/{{ branch | sanitize }}`;
@@ -128,21 +188,251 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
     absolutePath(prefix);
     const base = checkedPath(process.env.PI_WORKTREE_ROOT || (prefix.endsWith(sep) ? prefix : dirname(prefix)), roots);
     checkPiTrust(base, trustFile);
-    const { result } = run(["step", "eval", "--format", "json", `{% set branch = "${branch}" %}${template}`]);
-    if (typeof result !== "string") throw new Error("invalid_worktree_path");
-    const workspace = checkedPath(result, roots);
-    const parent = checkedPath(dirname(absolutePath(result)), roots);
-    if (parent !== dirname(workspace) || !contains(base, parent) || workspace === repo) throw new Error("worktree_binding_changed");
-    checkPiTrust(parent, trustFile);
-    checkPiTrust(workspace, trustFile);
-    return workspace;
+    return {
+      args: ["step", "eval", "--format", "json", `{% set branch = "${branch}" %}${template}`],
+      workspace(output: string) {
+        const { result } = JSON.parse(output);
+        if (typeof result !== "string") throw new Error("invalid_worktree_path");
+        const workspace = checkedPath(result, roots);
+        const parent = checkedPath(dirname(absolutePath(result)), roots);
+        if (parent !== dirname(workspace) || !contains(base, parent) || workspace === repo) throw new Error("worktree_binding_changed");
+        checkPiTrust(parent, trustFile);
+        checkPiTrust(workspace, trustFile);
+        return workspace;
+      },
+    };
   }
 
-  async function git(cwd: string, args: string[], signal?: AbortSignal) {
-    return (await exec("git", ["-c", "core.hooksPath=/dev/null", ...args], { cwd, env: gitEnv(), timeout: 30_000, signal })).stdout;
+  function plan(repo: string, branch: string) {
+    const run = (args: string[]) => execFileSync(wt, args, {
+      cwd: repo, env: gitEnv(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5_000,
+    });
+    const evaluation = planEvaluation(repo, branch, options.worktreeParentOverride === undefined ? run(planConfig) : undefined);
+    return evaluation.workspace(run(evaluation.args));
+  }
+
+  async function cleanupPlan(repo: string, branch: string, signal?: AbortSignal) {
+    const run = async (args: string[]) => {
+      try { return (await exec(wt, args, { cwd: repo, env: gitEnv(), timeout: 5_000, signal })).stdout; }
+      catch { signal?.throwIfAborted(); throw new WorktrunkUnavailable(); }
+    };
+    const evaluation = planEvaluation(repo, branch, options.worktreeParentOverride === undefined ? await run(planConfig) : undefined);
+    return evaluation.workspace(await run(evaluation.args));
+  }
+
+  async function git(cwd: string, args: string[], signal?: AbortSignal, input?: string) {
+    const command = exec("git", [...gitHooksDisabled, ...args], { cwd, env: gitEnv(), timeout: 30_000, signal });
+    if (input !== undefined) {
+      // An early Git failure can close stdin. The command promise reports its exit separately.
+      command.child.stdin!.on("error", () => {});
+      command.child.stdin!.end(input);
+    }
+    return (await command).stdout;
+  }
+
+  async function clean(workflow: Workflow, id: string, workspace: string, signal?: AbortSignal): Promise<WorktreeCleanupResult> {
+    signal?.throwIfAborted();
+    let repo: string;
+    let branch: string;
+    let legacy: boolean;
+    const { baseBranch } = workflow;
+    if (baseBranch !== undefined && !isGitBranchName(baseBranch)) return { status: "blocked", reason: "invalid_base_branch" };
+    try {
+      repo = trustedPath(workflow.repoRoot, roots, "repoRoot");
+      branch = transactionBranch(id);
+      if (workspace === repo) return { status: "blocked", reason: "main_worktree" };
+      legacy = basename(workspace) === id && basename(dirname(workspace)) === ".durable-worktrees";
+      const literal = absolutePath(workspace);
+      const canonical = legacy ? plannedRealpath(literal) : checkedPath(literal, roots);
+      if (canonical !== workspace || !roots.some((root) => contains(root, canonical))) throw new Error();
+      if (!legacy && (basename(workspace) !== branch.replace("/", "-") || await cleanupPlan(repo, branch, signal) !== workspace)) {
+        return { status: "blocked", reason: "unmanaged_worktree" };
+      }
+    } catch (error) {
+      signal?.throwIfAborted();
+      return error instanceof WorktrunkUnavailable
+        ? { status: "unavailable", reason: "worktrunk_unavailable" }
+        : { status: "blocked", reason: "untrusted_worktree" };
+    }
+
+    const ref = `refs/heads/${branch}`;
+    const sameWorkspace = (path: string) => {
+      if (path === workspace) return true;
+      try { return plannedRealpath(path) === workspace; }
+      catch (error) {
+        if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+        throw error;
+      }
+    };
+    const run = (args: string[], cwd = repo, input?: string) => git(cwd, [...cleanupGitSettings, ...args], signal, input);
+    const worktrees = async () => {
+      const output = await run(["worktree", "list", "--porcelain", "-z"]);
+      if (!output.endsWith("\0\0")) throw new Error();
+      return output.slice(0, -2).split("\0\0").map((record) => {
+        const [entry, ...fields] = record.split("\0");
+        if (!entry.startsWith("worktree ") || !isAbsolute(entry.slice(9))) throw new Error();
+        return { path: entry.slice(9), fields, branch: fields.find((value) => value.startsWith("branch "))?.slice(7),
+          head: fields.find((value) => value.startsWith("HEAD "))?.slice(5) };
+      });
+    };
+    const refSha = async (name: string) => {
+      const refs = await run(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", name]);
+      for (const line of refs.trimEnd().split("\n")) {
+        const [candidate, sha, symbolic] = line.split("\0");
+        if (candidate !== name) continue;
+        if (!objectId.test(sha) || symbolic !== "") throw new CleanupBlocked("unexpected_ref");
+        return sha;
+      }
+      // for-each-ref omits dangling symbolic refs, which still occupy the name.
+      try { await run(["symbolic-ref", "--quiet", "--no-recurse", name]); }
+      catch (error) {
+        signal?.throwIfAborted();
+        if ((error as { code?: number }).code === 1) return undefined;
+        throw error;
+      }
+      throw new CleanupBlocked("unexpected_ref");
+    };
+    const commit = async (cwd: string, revision: string) => {
+      const sha = (await run(["rev-parse", "--verify", "--end-of-options", `${revision}^{commit}`], cwd)).trimEnd();
+      if (!objectId.test(sha)) throw new Error();
+      return sha;
+    };
+    const gitDirectory = async (cwd: string, option: "--git-dir" | "--git-common-dir") =>
+      realpathSync.native((await run(["rev-parse", "--path-format=absolute", option], cwd)).trimEnd());
+    const checkOperation = (gitDir: string) => {
+      if (operationFiles.some((file) => exists(join(gitDir, file))) || readdirSync(gitDir).some((name) => name.endsWith(".lock"))) {
+        throw new CleanupBlocked("worktree_in_progress");
+      }
+    };
+    const pointsToWorkspace = (gitDir: string) => {
+      const pointer = join(gitDir, "gitdir");
+      return lstatSync(pointer, { throwIfNoEntry: false })?.isFile() &&
+        resolve(gitDir, readFileSync(pointer, "utf8").trimEnd()) === join(workspace, ".git");
+    };
+    const checkPresent = async (common: string) => {
+      if (trustedPath(workspace, roots, "worktree") !== workspace ||
+        realpathSync.native((await run(["rev-parse", "--show-toplevel"], workspace)).trimEnd()) !== workspace ||
+        await gitDirectory(workspace, "--git-common-dir") !== common) throw new CleanupBlocked("worktree_binding_changed");
+      const gitDir = await gitDirectory(workspace, "--git-dir");
+      if (dirname(gitDir) !== join(common, "worktrees") || !pointsToWorkspace(gitDir)) throw new CleanupBlocked("worktree_binding_changed");
+      // Index flags can hide tracked edits from porcelain status.
+      checkOperation(gitDir);
+      if (await scanGit(workspace, ["ls-files", "-v", "-z"], scanRecords("\0", (record) => /^[a-zS]/.test(record)), signal) ||
+        await scanGit(workspace, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], (chunk) => chunk.length > 0, signal)) {
+        throw new CleanupBlocked("dirty_worktree");
+      }
+      if (exists(join(gitDir, "modules")) || await scanGit(workspace, ["ls-files", "--stage", "-z"], scanRecords("\0", (record) => {
+        if (!record.startsWith("160000 ")) return false;
+        const submodule = join(workspace, record.slice(record.indexOf("\t") + 1));
+        return !!lstatSync(submodule, { throwIfNoEntry: false })?.isDirectory() && exists(join(submodule, ".git"));
+      }), signal)) throw new CleanupBlocked("worktree_submodules");
+      checkOperation(gitDir);
+      const headRef = (await run(["rev-parse", "--symbolic-full-name", "HEAD"], workspace)).trimEnd();
+      if (headRef !== "HEAD" && headRef !== ref) throw new CleanupBlocked("unexpected_branch");
+      return commit(workspace, "HEAD");
+    };
+    const checkMissing = async (common: string, head: string) => {
+      // Check the missing worktree's own Git metadata before removing its registration.
+      const parent = join(common, "worktrees");
+      const candidates = readdirSync(parent, { withFileTypes: true }).filter((entry) => entry.isDirectory())
+        .map(({ name }) => join(parent, name)).filter(pointsToWorkspace);
+      if (candidates.length !== 1) throw new CleanupBlocked("worktree_binding_changed");
+      checkOperation(candidates[0]);
+      const staged = await run(["--git-dir", candidates[0], "diff", "--cached", "--name-only", "--no-ext-diff", head, "--"]);
+      if (staged) throw new CleanupBlocked("dirty_worktree");
+    };
+
+    try {
+      const entries = await worktrees();
+      if (sameWorkspace(entries[0].path)) throw new CleanupBlocked("main_worktree");
+      const registered = entries.slice(1).filter((entry) => sameWorkspace(entry.path));
+      if (registered.length > 1 || registered.length && registered[0].path !== workspace) throw new CleanupBlocked("worktree_binding_changed");
+      const entry = registered[0];
+      const present = exists(workspace);
+      if (present && !entry) throw new CleanupBlocked("unregistered_worktree");
+      let head: string | undefined;
+      let common: string | undefined;
+      if (entry) {
+        if (entry.fields.some((field) => /^locked(?: |$)/.test(field))) throw new CleanupBlocked("locked_worktree");
+        if (entry.branch !== ref && (entry.branch !== undefined || !entry.fields.includes("detached"))) {
+          throw new CleanupBlocked("unexpected_branch");
+        }
+        if (!entry.head || !objectId.test(entry.head)) throw new CleanupBlocked("worktree_binding_changed");
+        common = await gitDirectory(repo, "--git-common-dir");
+        if (present) head = await checkPresent(common);
+        else {
+          if (!entry.fields.some((field) => /^prunable(?: |$)/.test(field))) throw new CleanupBlocked("worktree_binding_changed");
+          await checkMissing(common, entry.head);
+          head = entry.head;
+        }
+        if (head !== entry.head) throw new CleanupBlocked("worktree_binding_changed");
+      }
+      const verifiedBranchSha = await refSha(ref);
+      if (!entry && !verifiedBranchSha) return { status: "removed" };
+      if (entries.some((other) => other !== entry && other.branch === ref)) throw new CleanupBlocked("branch_in_use");
+      const tips = new Set([head, verifiedBranchSha].filter((sha) => sha !== undefined));
+      if (tips.size) {
+        const bases = new Set<string>();
+        const origin = "refs/remotes/origin/";
+        let baseBranchFound = false;
+        await scanGit(repo, ["for-each-ref", "--format=%(refname)%00%(symref)%00%(objectname)%00%(objecttype)", "refs/remotes/origin"],
+          scanRecords("\n", (record) => {
+            const [name, symbolic, sha, type] = record.split("\0");
+            if (name.startsWith(origin) && symbolic === "" && type === "commit" && objectId.test(sha)) {
+              bases.add(sha);
+              if (name === `${origin}${baseBranch}`) baseBranchFound = true;
+            }
+            return false;
+          }), signal);
+        if (baseBranch === undefined) bases.add(await commit(repo, "HEAD"));
+        else if (!baseBranchFound) throw new CleanupBlocked("unpushed_commits");
+        const exclusions = [...bases].map((sha) => `^${sha}\n`).join("");
+        for (const sha of tips) {
+          if ((await run(["rev-list", "--count", "--stdin"], repo, `${sha}\n${exclusions}`)).trimEnd() !== "0") {
+            throw new CleanupBlocked("unpushed_commits");
+          }
+        }
+      }
+      if (entry) {
+        if (present) {
+          if (await checkPresent(common!) !== head) throw new CleanupBlocked("worktree_binding_changed");
+        } else if (exists(workspace)) throw new CleanupBlocked("worktree_binding_changed");
+        let useGit = legacy || !present;
+        if (!useGit) {
+          try {
+            await exec(wt, ["remove", "--foreground", "--no-hooks", "--no-delete-branch", workspace], {
+              cwd: repo, timeout: 30_000, signal,
+              env: { ...gitEnv(), GIT_CONFIG_PARAMETERS: "'core.hooksPath=/dev/null' 'core.fsmonitor=false'" },
+            });
+          } catch (error) {
+            signal?.throwIfAborted();
+            if (submoduleRemovalRefused(error)) throw new CleanupBlocked("worktree_submodules");
+            const failure = error as { code?: string | number; stderr?: string };
+            useGit = failure.code === "ENOENT" || failure.code === "EACCES" ||
+              /(?:unexpected argument|unrecognized (?:option|subcommand)|unknown (?:flag|option|command))[^\n]*(?:--foreground|--no-hooks|--no-delete-branch|remove)/i.test(failure.stderr ?? "");
+            if (useGit && await checkPresent(common!) !== head) throw new CleanupBlocked("worktree_binding_changed");
+            // Any other error might have occurred after removal. Check the actual registration below.
+          }
+        }
+        if (useGit) await run(["worktree", "remove", "--", workspace]);
+      }
+      const remaining = await worktrees();
+      if (remaining.some((registered) => sameWorkspace(registered.path)) || exists(workspace)) {
+        return { status: "unavailable", reason: "worktree_remove_unconfirmed" };
+      }
+      if (remaining.some(({ branch }) => branch === ref)) throw new CleanupBlocked("branch_in_use");
+      if (verifiedBranchSha) await run(["update-ref", "--no-deref", "-d", ref, verifiedBranchSha]);
+      else if (await refSha(ref)) return { status: "unavailable", reason: "worktree_ref_changed" };
+      return { status: "removed" };
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof CleanupBlocked) return { status: "blocked", reason: error.reason };
+      return submoduleRemovalRefused(error) ? { status: "blocked", reason: "worktree_submodules" } : { status: "unavailable" };
+    }
   }
 
   return {
+    cleanup: clean,
     path(workflow, id) {
       return plan(trustedPath(workflow.repoRoot, roots, "repoRoot"), transactionBranch(id));
     },

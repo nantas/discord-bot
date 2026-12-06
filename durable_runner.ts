@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { stableKey, type Workflow } from "./event_router.ts";
@@ -21,6 +21,7 @@ export type RunnerCleanupResult = { status: "removed" | "skipped" | "unavailable
 
 export interface DurableRunner {
   cleanup?(target: RunnerCleanupTarget, mode: RunnerCleanupMode, options?: RunnerCleanupOptions): Promise<RunnerCleanupResult>;
+  hasTerminalAtWorkspace?(workspace: string, signal?: AbortSignal): Promise<"occupied" | "clear" | "unavailable">;
   identify?(terminal: string, workspace: string, signal?: AbortSignal): Promise<{ terminalName: string; createdMs?: number } | null>;
   inspect(tx: Transaction, signal?: AbortSignal): Promise<RunnerProbe>;
   sessionExists(tx: Transaction): Promise<boolean>;
@@ -96,7 +97,18 @@ export function piSessionFile(directory: string, sessionId: string, workspace: s
   }
 }
 
-export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin = "hc"): DurableRunner & Required<Pick<DurableRunner, "cleanup">> {
+function realTerminalPath(path: string) {
+  try { return realpathSync.native(path); }
+  catch { return undefined; }
+}
+
+function containsTerminalPath(workspace: string, cwd: string) {
+  const child = relative(workspace, cwd);
+  return child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
+}
+
+export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin = "hc"): DurableRunner &
+  Required<Pick<DurableRunner, "cleanup" | "hasTerminalAtWorkspace">> {
   const root = join(stateDir, "worker-sessions");
   mkdirSync(root, { mode: 0o700, recursive: true });
   const stat = lstatSync(root);
@@ -113,7 +125,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
     return (await exec(hcBin, args, { timeout: dispatchTimeoutMs, signal, maxBuffer: 2 * 1024 * 1024,
       env: { ...process.env, PATH: runnerPath().join(delimiter) } })).stdout;
   }
-  async function terminals(signal?: AbortSignal): Promise<Terminal[] | "unavailable" | "offline" | "unknown"> {
+  async function terminals(signal?: AbortSignal, requireComplete = false): Promise<Terminal[] | "unavailable" | "offline" | "unknown"> {
     let output: string;
     try { output = await hc(["ls", "--all", "--json"], signal); }
     catch (error) {
@@ -123,6 +135,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
     }
     try {
       const response = JSON.parse(output) as { terminals?: Terminal[]; hidden_finished?: number };
+      if (requireComplete && response.hidden_finished !== undefined && response.hidden_finished !== 0) return "unknown";
       if (!Array.isArray(response.terminals) || response.terminals.some((t) => typeof t.address !== "string" ||
         (t.state !== "live" && t.state !== "finished"))) return "unknown";
       return response.terminals;
@@ -130,6 +143,26 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
   }
   const active = (terminal: Terminal) => terminal.state === "live" && terminal.status !== "blocked";
   return {
+    async hasTerminalAtWorkspace(workspace, signal) {
+      if (!isAbsolute(workspace)) return "unavailable";
+      const list = await terminals(signal, true);
+      if (!Array.isArray(list)) return "unavailable";
+      const normalized = resolve(workspace);
+      const canonical = realTerminalPath(workspace) ?? normalized;
+      let unknownCwd = false;
+      for (const { cwd, state } of list) {
+        if (typeof cwd !== "string" || !isAbsolute(cwd)) {
+          unknownCwd = true;
+          continue;
+        }
+        const normalizedCwd = resolve(cwd);
+        if (cwd === workspace || containsTerminalPath(normalized, normalizedCwd) || containsTerminalPath(canonical, normalizedCwd)) return "occupied";
+        const canonicalCwd = realTerminalPath(cwd);
+        if (canonicalCwd && (containsTerminalPath(canonical, canonicalCwd) || containsTerminalPath(normalized, canonicalCwd))) return "occupied";
+        if (!canonicalCwd && state === "live") unknownCwd = true;
+      }
+      return unknownCwd ? "unavailable" : "clear";
+    },
     async identify(terminal, workspace, signal) {
       if (!terminalAddress.test(terminal) || !workspace) return null;
       const list = await terminals(signal);

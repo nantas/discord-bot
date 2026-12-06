@@ -60,6 +60,16 @@ type Lease = { owner: string; generation: number; lease_until: number; counts_sl
 type RunnerCleanupEntry = RunnerCleanupTarget & {
   id: number; transactionId: string; generation: number; role: "primary" | "review"; mode: RunnerCleanupMode; attempts: number;
 };
+type WorktreeCleanupEntry = { transactionId: string; workspace: string; attempts: number };
+type WorktreeCleanupOutcome = { status: "removed" } | { status: "blocked"; reason: string } | { status: "retry"; delayMs: number };
+
+const worktreeCleanupEligible = `q.status = 'pending' AND q.next_attempt_at <= ?
+  AND EXISTS (SELECT 1 FROM transactions t WHERE t.transactionId = q.transactionId
+    AND t.status = 'completed' AND t.workspace = q.workspace)
+  AND NOT EXISTS (SELECT 1 FROM runner_cleanup_queue r WHERE r.transactionId = q.transactionId OR r.workspace = q.workspace)
+  AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.workspace = q.workspace AND t.status <> 'completed')
+  AND NOT EXISTS (SELECT 1 FROM transaction_review_sessions s WHERE s.transactionId = q.transactionId)`;
+
 export class DurableError extends Error {
   readonly status: number;
   constructor(status: number, code: string) { super(code); this.status = status; }
@@ -129,6 +139,12 @@ export class DurableStore {
         UNIQUE(transactionId, generation, role, terminal)
       ) STRICT;
       CREATE INDEX IF NOT EXISTS runner_cleanup_due ON runner_cleanup_queue(next_attempt_at);
+      CREATE TABLE IF NOT EXISTS worktree_cleanup_queue (
+        transactionId TEXT PRIMARY KEY REFERENCES transactions(transactionId), workspace TEXT NOT NULL, reason TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'blocked')), blocked_reason TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS worktree_cleanup_due ON worktree_cleanup_queue(status, next_attempt_at);
       CREATE TABLE IF NOT EXISTS transaction_review_sessions (
         transactionId TEXT PRIMARY KEY REFERENCES transactions(transactionId), generation INTEGER NOT NULL,
         sessionId TEXT NOT NULL, terminal TEXT, pr_number INTEGER NOT NULL
@@ -439,6 +455,9 @@ export class DurableStore {
       }
       if (status === "completed") {
         this.queueClosedRunners(tx, "completed");
+        const now = this.now();
+        this.run(`INSERT INTO worktree_cleanup_queue (transactionId, workspace, reason, next_attempt_at, created_at, updated_at)
+          SELECT transactionId, workspace, 'completed', ?, ?, ? FROM transactions WHERE transactionId = ?`, now, now, now, tx.transactionId);
         const invalidated = this.events.db.prepare(`UPDATE approvals SET invalidated = 'transaction_completed', version = version + 1
           WHERE transactionId = ? AND receipt IS NULL AND invalidated IS NULL RETURNING approvalId, version`).all(tx.transactionId);
         for (const { approvalId, version } of invalidated) {
@@ -498,6 +517,29 @@ export class DurableStore {
       WHERE transactionId = ? AND generation = ? AND terminal IS NOT NULL`, tx.transactionId, tx.generation) as
       Omit<RunnerCleanupTarget, "workspace"> | undefined;
     if (review) this.queueRunnerCleanup(tx, review, "review", "close", `${reason}-review`);
+  }
+
+  dueWorktreeCleanups(limit: number): WorktreeCleanupEntry[] {
+    return this.events.db.prepare(`SELECT q.transactionId, q.workspace, q.attempts FROM worktree_cleanup_queue q
+      WHERE ${worktreeCleanupEligible} ORDER BY q.next_attempt_at, q.transactionId LIMIT ?`)
+      .all(this.now(), limit) as WorktreeCleanupEntry[];
+  }
+
+  worktreeCleanupReady(entry: WorktreeCleanupEntry): boolean {
+    return !!this.get(`SELECT 1 FROM worktree_cleanup_queue q
+      WHERE q.transactionId = ? AND q.workspace = ? AND q.attempts = ? AND ${worktreeCleanupEligible}`,
+    entry.transactionId, entry.workspace, entry.attempts, this.now());
+  }
+
+  finishWorktreeCleanup(entry: WorktreeCleanupEntry, outcome: WorktreeCleanupOutcome) {
+    const match = "WHERE transactionId = ? AND workspace = ? AND attempts = ? AND status = 'pending'";
+    const binding = [entry.transactionId, entry.workspace, entry.attempts];
+    const now = this.now();
+    if (outcome.status === "removed") this.run(`DELETE FROM worktree_cleanup_queue ${match}`, ...binding);
+    else if (outcome.status === "blocked") this.run(`UPDATE worktree_cleanup_queue SET status = 'blocked', blocked_reason = ?,
+      updated_at = ? ${match}`, outcome.reason, now, ...binding);
+    else this.run(`UPDATE worktree_cleanup_queue SET attempts = attempts + 1, next_attempt_at = ?, updated_at = ? ${match}`,
+      now + outcome.delayMs, now, ...binding);
   }
 
   dueRunnerCleanups(limit: number): RunnerCleanupEntry[] {
