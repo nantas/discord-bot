@@ -29,6 +29,7 @@ export type ReviewClaim = ReviewRef & { reviewKey: string; transactionId: string
 
 type Cursor = { consumerId: string; persisted: number; acknowledged: number };
 export type MatchOutcome = "subscribed" | "unsubscribed" | "already_delivered" | "untrusted" | "stale" | "duplicate";
+export type StoredInboxEvent = EventIdentity & { snapshotEvent?: EventIdentity; snapshotIndependent?: boolean };
 export type InboxRow = {
   position: number; sequence: number | null; pointer: string; status: string; event: string | null; state: string | null;
   created_at: string | null; updated_at: string | null; match_outcome: MatchOutcome | null;
@@ -284,7 +285,7 @@ export class EventStore {
       ORDER BY position LIMIT 100`).all(afterPosition, throughPosition) as InboxRow[];
   }
 
-  finish(row: InboxRow, status: string, outcome: MatchOutcome | null, event?: EventIdentity, state?: ObjectState): void {
+  finish(row: InboxRow, status: string, outcome: MatchOutcome | null, event?: StoredInboxEvent, state?: ObjectState): void {
     this.db.prepare(`UPDATE event_inbox SET status = ?, event = ?, state = ?, match_outcome = ?, updated_at = ?
       WHERE position = ? AND status = 'pending'`)
       .run(status, event ? JSON.stringify(event) : null, state ? JSON.stringify(state) : null, outcome, this.timestamp(), row.position);
@@ -404,6 +405,7 @@ export class EventStore {
       SELECT CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.eventKey') END AS webhookKey,
         CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.snapshotEvent.eventKey') END AS snapshotKey
       FROM event_inbox AS inbox WHERE inbox.status = 'processed' AND inbox.event IS NOT NULL
+        AND CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.snapshotIndependent') END IS NOT 1
     )
     SELECT 1 FROM inbox_keys AS inbox JOIN event_deliveries AS delivery
       ON (inbox.webhookKey = :eventKey AND delivery.eventKey = inbox.snapshotKey)
@@ -419,6 +421,7 @@ export class EventStore {
       JOIN event_deliveries AS delivery
         ON delivery.eventKey = CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.snapshotEvent.eventKey') END
       WHERE inbox.status = 'processed' AND inbox.event IS NOT NULL
+        AND CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.snapshotIndependent') END IS NOT 1
         AND CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.eventKey') END = ?
       LIMIT 1`).get(eventKey, eventKey);
   }
