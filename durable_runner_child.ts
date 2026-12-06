@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { piSessionFile, piSessionUnrecoverableExit } from "./durable_runner.ts";
 import { randomUUID } from "node:crypto";
-import { constants, closeSync, fstatSync, openSync, readFileSync, unlinkSync } from "node:fs";
+import { constants, closeSync, fstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { stripGitRoutingEnv } from "./durable_worktree.ts";
 
@@ -22,6 +22,19 @@ try {
   };
   unlinkSync(file);
 } finally { closeSync(fd); }
+
+const terminal = process.env.HC_TERMINAL_ID;
+if (terminal && /^[a-z0-9][a-z0-9_-]*$/i.test(terminal)) {
+  const receipt = `${file}.receipt`;
+  const temporary = `${receipt}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, JSON.stringify({ terminal, workspace: input.workspace,
+      transactionId: input.transactionId, generation: input.generation }), { mode: 0o600, flag: "wx" });
+    renameSync(temporary, receipt);
+  } catch {
+    try { unlinkSync(temporary); } catch { /* Receipt publication is best effort. */ }
+  }
+}
 
 const { token, callbackUrl, heartbeatSeconds, transactionId, sessionId, generation, role, directory, piSession, resume, skill } = input;
 const env: NodeJS.ProcessEnv = { ...process.env, DURABLE_CALLBACK_TOKEN: token, DURABLE_CALLBACK_URL: callbackUrl,

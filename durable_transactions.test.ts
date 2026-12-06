@@ -3397,6 +3397,112 @@ test("ambiguous CONSULT launch persists named cleanup and closes the orphan afte
   assert.deepEqual(cleanups, [terminal, terminal]);
 });
 
+test("a lost hc launch acknowledgement recovers a nameless runner that exited immediately", async t => {
+  for (const withReceipt of [true, false]) await t.test(withReceipt ? "child receipt" : "pre-launch inventory", async child => {
+    const workspace = "/fixture/fast-consult-exit";
+    const previous = { address: "t41", cwd: workspace, state: "finished" as const, created_ms: 41 };
+    const finished = { address: "t42", cwd: workspace, state: "finished" as const, created_ms: 42, exit_code: 1 };
+    let hc!: ReturnType<typeof fakeCleanupHc>;
+    let removed = 0;
+    const f = fixture(child, false, folder => {
+      hc = fakeCleanupHc(folder);
+      hc.set([previous]);
+      hc.loseLaunchAcknowledgement(finished, withReceipt);
+      return openHcRunner(folder, 5_000, hc.bin);
+    }, undefined, {
+      path: () => workspace, ensure: async () => {},
+      async cleanup(_workflow, _id, cwd) {
+        assert.equal(cwd, workspace);
+        assert.deepEqual(hc.read(), []);
+        removed++;
+        return { status: "removed" };
+      },
+    });
+    writeFileSync(join(f.folder, "pi"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    const path = process.env.PATH;
+    process.env.PATH = `${f.folder}${delimiter}${path ?? ""}`;
+    child.after(() => { process.env.PATH = path; });
+
+    const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+    const { transactionId } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Inspect" });
+    await f.runtime.processOnce();
+    const tx = f.store.transaction(transactionId)!;
+    assert.equal(tx.status, "running");
+    assert.equal(tx.terminal, finished.address);
+    assert.equal(tx.terminalCreatedMs, finished.created_ms);
+    assert.deepEqual(hc.read(), [previous, finished]);
+    assert.deepEqual(hc.commands().map(([command]) => command), withReceipt ? ["ls", "run", "ls"] : ["ls", "run", "ls", "ls"]);
+    const root = join(f.folder, "worker-sessions");
+    const receipt = join(root, `${tx.terminalName}.launch.json.receipt`);
+    if (withReceipt) {
+      assert.equal(statSync(receipt).mode & 0o777, 0o600);
+      assert.deepEqual(JSON.parse(readFileSync(receipt, "utf8")), { terminal: finished.address, workspace, transactionId, generation: tx.generation });
+    } else assert.equal(existsSync(receipt), false);
+    await delay(0);
+    await f.runtime.processOnce();
+    await eventually(() => hc.read().length === 1 && cleanupQueue(f).length === 0 && worktreeQueue(f)[0]?.attempts === 1,
+      "removed the bound terminal and waited for the older terminal to clear");
+    assert.deepEqual(hc.read(), [previous]);
+    assert.deepEqual(hc.commands().filter(([command]) => command === "rm"), [["rm", finished.address]]);
+    assert.equal(removed, 0);
+    assert.deepEqual(readdirSync(root).filter(name => name.includes(".launch.json")), []);
+
+    hc.set([]);
+    await delay(0);
+    f.advance(2_000);
+    await f.runtime.processOnce();
+    await eventually(() => removed === 1 && worktreeQueue(f).length === 0, "removed the worktree after the workspace cleared");
+    assert.equal(cleanupQueue(f).length, 0);
+    assert.deepEqual(hc.read(), []);
+  });
+});
+
+test("an unidentified nameless finished terminal keeps CONSULT cleanup pending until it clears", async t => {
+  const workspace = "/fixture/unidentified-consult-exit";
+  const unknown = { address: "t42", cwd: workspace, state: "finished" as const, created_ms: 42, exit_code: 1 };
+  let runner!: ReturnType<typeof openHcRunner>;
+  let hc!: ReturnType<typeof fakeCleanupHc>;
+  let removed = 0;
+  const f = fixture(t, false, folder => {
+    hc = fakeCleanupHc(folder);
+    hc.set([unknown]);
+    hc.direct("run", { fail: true });
+    runner = openHcRunner(folder, 5_000, hc.bin);
+    return runner;
+  }, undefined, {
+    path: () => workspace, ensure: async () => {},
+    async cleanup() { removed++; return { status: "removed" }; },
+  });
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const { transactionId } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Inspect" });
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(transactionId)?.status, "completed");
+  await eventually(() => cleanupQueue(f)[0]?.attempts === 1, "queued reconciliation for the ambiguous launch");
+  const [{ terminal: name }] = cleanupQueue(f);
+  assert.ok(typeof name === "string");
+  const receipt = join(f.folder, "worker-sessions", `${name}.launch.json.receipt`);
+  assert.equal(existsSync(receipt), false);
+  assert.equal(await runner.find(name, undefined, workspace), "unknown");
+  writeFileSync(receipt, JSON.stringify({ terminal: unknown.address, workspace, transactionId, generation: 1 }));
+  chmodSync(receipt, 0o644);
+  f.advance(2_000);
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f)[0]?.attempts === 2, "retained runner cleanup after the second lookup");
+  assert.equal(cleanupQueue(f).length, 1);
+  assert.deepEqual(hc.read(), [unknown]);
+  assert.equal(hc.commands().some(([command]) => command === "rm"), false);
+  assert.equal(removed, 0);
+
+  hc.set([]);
+  await delay(0);
+  f.advance(4_000);
+  await f.runtime.processOnce();
+  await eventually(() => removed === 1 && worktreeQueue(f).length === 0, "released cleanup once Herdr confirmed the workspace was clear");
+  assert.equal(cleanupQueue(f).length, 0);
+  assert.equal(hc.commands().some(([command]) => command === "rm"), false);
+  assert.equal(existsSync(receipt), false);
+});
+
 test("dialogue dispatch freezes trusted context for all four gate levels", async (context) => {
   const f = fixture(context);
   const sibling = "sandbox/sibling";
@@ -5000,6 +5106,15 @@ if (directive.fail) {
 }
 if (command === 'ls' && args.join(' ') === '--all --json') {
   console.log(JSON.stringify({ terminals }));
+} else if (command === 'run' && directive.finished) {
+  const [node, ...childArgs] = args.slice(args.indexOf('--') + 1);
+  const { status } = require('node:child_process').spawnSync(node, childArgs, {
+    env: { ...process.env, HC_TERMINAL_ID: directive.withReceipt ? directive.finished.address : '' },
+  });
+  if (status !== directive.finished.exit_code) throw new Error('unexpected child exit');
+  fs.writeFileSync(file + '.json', JSON.stringify([...terminals, directive.finished]));
+  if (directive.withReceipt) process.exit(1);
+  console.log('invalid launch response');
 } else {
   const index = terminals.findIndex((entry) => entry.address === args[0]);
   const entry = terminals[index];
@@ -5019,6 +5134,8 @@ if (command === 'ls' && args.join(' ') === '--all --json') {
   return { bin, set, read: () => JSON.parse(readFileSync(state, "utf8")) as FakeTerminal[],
     direct: (command: string, directive: { fail?: boolean; vanish?: boolean; gated?: boolean }) =>
       writeFileSync(`${bin}.${command}.json`, JSON.stringify(directive)),
+    loseLaunchAcknowledgement: (finished: FakeTerminal, withReceipt: boolean) =>
+      writeFileSync(`${bin}.run.json`, JSON.stringify({ finished, withReceipt })),
     release: (command: string) => writeFileSync(`${bin}.${command}.release`, ""),
     commands: (): string[][] => readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
 }
