@@ -393,9 +393,9 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
       const baseRef = jsonObject(pr.base)?.ref;
       const scopeFingerprint = stableKey(textOrNull(pr.title), textOrNull(pr.body), textOrNull(baseRef));
       const author = readAuthor(pr.user);
-      const mergedBy = readAuthor(pr.merged_by);
+      const mergedBy = pr.merged_by == null ? undefined : readAuthor(pr.merged_by) ?? null;
       return { kind, title: textOrNull(pr.title), state: pr.state, headSha, draft: pr.draft, merged: pr.merged, closedAt: pr.closed_at, updatedAt: pr.updated_at,
-        ...(author && { author }), ...(mergedBy && { mergedBy }), ...(includeApprovalScope && { scopeFingerprint }) };
+        ...(author && { author }), ...(mergedBy !== undefined && { mergedBy }), ...(includeApprovalScope && { scopeFingerprint }) };
     }
     const issuePath = `${repository}/issues/${number}`;
     const [issue] = await Promise.all([get(issuePath, signal, verifyRepository), verifyRepository()]);

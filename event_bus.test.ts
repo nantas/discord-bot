@@ -333,8 +333,9 @@ test("PR activity retries transient reads, skips unverified and self-authored ac
     event(15, pr, { event: "pull_request_review_thread", action: "resolved" }),
     { ...inline(16, 89), action: "deleted" }, { ...comment(17, 94), action: "edited" });
   await f.consume();
-  assert.equal(announcements.length, 2);
-  assert.deepEqual(f.pending, ["event"]);
+  assert.equal(announcements.length, 4);
+  assert.deepEqual(f.pending, ["pr_broadcast"]);
+  assert.deepEqual(readRows(f.database, "SELECT position FROM event_pr_broadcasts WHERE status = 'pending'"), [{ position: 3 }]);
   f.reopen();
   await f.bus.processOnce();
   await f.bus.processOnce();
@@ -342,11 +343,174 @@ test("PR activity retries transient reads, skips unverified and self-authored ac
   assert.deepEqual(announcements.map(({ id, url }) => [id, url]), [
     [stableKey("pr-review-comment-feed", repo.id, pr.object.number, 79), `${publicPR}#discussion_r79`],
     [stableKey("pr-review-comment-feed", repo.id, pr.object.number, 80), `${publicPR}#discussion_r80`],
-    [stableKey("pr-review-feed", repo.id, pr.object.number, 81), `${publicPR}#pullrequestreview-81`],
     [stableKey("pr-review-feed", repo.id, pr.object.number, 86), `${publicPR}#pullrequestreview-86`],
     [stableKey("pr-issue-comment-feed", repo.id, pr.object.number, 90), `${publicPR}#issuecomment-90`],
+    [stableKey("pr-review-feed", repo.id, pr.object.number, 81), `${publicPR}#pullrequestreview-81`],
   ]);
-  assert.deepEqual(f.pending, ["event", "event"]);
+  assert.deepEqual(f.pending, ["pr_broadcast", "pr_broadcast"]);
+  assert.deepEqual(readRows(f.database, "SELECT status, count(*) AS count FROM event_pr_broadcasts GROUP BY status ORDER BY status"),
+    [{ status: "sent", count: 5 }, { status: "skipped", count: 7 }]);
+});
+
+test("a stale REVIEW route releases the external comment broadcast even when the PR head changed before dispatch", async context => {
+  const announcements: ProjectEvent[] = [];
+  let reads = 0;
+  let detailReads = 0;
+  const fetcher: typeof fetch = async input => {
+    if (String(input).endsWith("/issues/comments/7")) {
+      detailReads++;
+      assert.ok(reads >= 2, "comment detail follows REVIEW validation");
+      return Response.json({ id: 7, issue_url: apiIssue, user: outside, body: "Still belongs to the PR" });
+    }
+    assert.equal(String(input), apiPR);
+    return Response.json({ number: pr.object.number, base: { repo: { id: repo.id } }, head: { sha: ++reads === 1 ? head : nextHead },
+      state: "open", draft: false, merged: false, closed_at: null, updated_at: time, user: outside });
+  };
+  const f = fixture(context, { readObject: createGitHubObjectReader(fetcher), pullRequestActivity: activityReaders(fetcher),
+    enqueueAnnouncement: (_workflow, announcement) => announcements.push(announcement) });
+  f.events.push(event(1, pr, { event: "issue_comment", action: "created", commentId: 7 }));
+  await f.consume();
+  assert.equal(detailReads, 1);
+  assert.equal(f.routes.length, 0);
+  assert.deepEqual(readRows(f.database, "SELECT status, review_dispatched FROM event_routes"), [{ status: "stale", review_dispatched: 0 }]);
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_pr_broadcasts"), [{ status: "sent" }]);
+  assert.deepEqual(announcements.map(({ url, actor }) => [url, actor]), [[`${publicPR}#issuecomment-7`, outside.login]]);
+});
+
+test("PR activity waits for its own pending REVIEW across restart and suppresses it only after dispatch", async context => {
+  const announcements: ProjectEvent[] = [];
+  let detailReads = 0;
+  let unavailable = true;
+  let dispatched = 0;
+  const ports: Partial<EventBusPorts> = {
+    async dispatch() { if (unavailable) throw new Error("admission temporarily unavailable"); dispatched++; },
+    pullRequestActivity: activityReaders(async () => {
+      detailReads++;
+      return Response.json({ id: 7, issue_url: apiIssue, user: outside });
+    }), enqueueAnnouncement: (_workflow, announcement) => announcements.push(announcement),
+  };
+  const f = fixture(context, ports);
+  f.events.push(event(1, pr, { event: "issue_comment", action: "created", commentId: 7 }));
+  await f.consume();
+  assert.equal(detailReads, 0);
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_pr_broadcasts"), [{ status: "pending" }]);
+  f.reopen();
+  unavailable = false;
+  await f.bus.processOnce();
+  assert.equal(dispatched, 1);
+  assert.equal(detailReads, 0);
+  assert.deepEqual(announcements, []);
+  assert.deepEqual(readRows(f.database, "SELECT status, review_dispatched FROM event_routes"), [{ status: "complete", review_dispatched: 1 }]);
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_pr_broadcasts"), [{ status: "skipped" }]);
+});
+
+test("comment details returning HTTP 503 leave subscription delivery and a later PR close free to proceed", async context => {
+  let unavailable = true;
+  let attempt = 0;
+  const f = fixture(context, { pullRequestActivity: activityReaders(async input => {
+    assert.ok(String(input).endsWith("/issues/comments/7"));
+    attempt++;
+    return unavailable ? new Response(null, { status: 503 }) : Response.json({ id: 7, issue_url: apiIssue, user: outside });
+  }), enqueueAnnouncement: (_workflow, announcement) => announcements.push(announcement) });
+  const announcements: ProjectEvent[] = [];
+  f.state = { ...prState, state: "closed", merged: true, closedAt: time };
+  f.bus.subscribe(sub(pr, { eventActions: [{ event: "issue_comment", actions: ["created"] }, { event: "pull_request", actions: ["closed"] }] }));
+  f.events.push(event(1, pr, { event: "issue_comment", action: "created", commentId: 7 }),
+    event(2, pr, { action: "closed", closed_at: time, merged: true }));
+  await f.consume();
+  assert.deepEqual(readRows(f.database, "SELECT sequence, status FROM event_inbox ORDER BY sequence"),
+    [{ sequence: 1, status: "processed" }, { sequence: 2, status: "processed" }]);
+  assert.deepEqual(f.deliveries.map(({ action }) => action), ["created"]);
+  f.bus.ackDelivery(f.deliveries[0]);
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map(({ action }) => action), ["created", "closed"]);
+  assert.deepEqual(f.pending, ["pr_broadcast", "pr_broadcast"]);
+  assert.deepEqual(readRows(f.database, "SELECT position, status FROM event_pr_broadcasts ORDER BY position"),
+    [{ position: 1, status: "pending" }, { position: 2, status: "skipped" }]);
+  f.reopen();
+  unavailable = false;
+  await f.bus.processOnce();
+  assert.equal(attempt, 3);
+  assert.deepEqual(announcements.map(({ url }) => url), [`${publicPR}#issuecomment-7`]);
+});
+
+test("a later routing pass can deliver an event while a PR broadcast detail request is outstanding", { timeout: 3_000 }, async context => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const closedDelivered = Promise.withResolvers<void>();
+  context.signal.addEventListener("abort", () => release.resolve(), { once: true });
+  const f = fixture(context, {
+    async sendDelivery(delivery) { if ("action" in delivery && delivery.action === "closed") closedDelivered.resolve(); },
+    enqueueAnnouncement: () => assert.fail("unavailable detail should stay pending"),
+    pullRequestActivity: activityReaders(async () => {
+      started.resolve();
+      await release.promise;
+      return new Response(null, { status: 503 });
+    }),
+  });
+  f.bus.subscribe(sub(pr, { eventActions: [{ event: "pull_request", actions: ["closed"] }, { event: "issue_comment", actions: ["created"] }] }));
+  f.events.push(event(1, pr, { event: "issue_comment", action: "created", commentId: 7 }));
+  await f.bus.pullOnce(0);
+  const firstPass = f.bus.processOnce();
+  await started.promise;
+  const [delivered] = f.bus.store.pendingDeliveries();
+  assert.ok("action" in delivered && delivered.action === "created");
+  f.bus.ackDelivery(delivered);
+  f.state = { ...prState, state: "closed", closedAt: later, updatedAt: later };
+  f.events.push(event(2, pr, { action: "closed", closed_at: later, merged: false }));
+  await f.bus.pullOnce(0);
+  const secondPass = f.bus.processOnce();
+  await closedDelivered.promise;
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_inbox ORDER BY sequence"), [{ status: "processed" }, { status: "processed" }]);
+  release.resolve();
+  await Promise.all([firstPass, secondPass]);
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_pr_broadcasts"), [{ status: "pending" }]);
+});
+
+test("merge broadcasts fall back to the PR author only when GitHub supplies no merger", async context => {
+  for (const [mergedBy, expected] of [[{ id: local.id, login: null }, undefined], [{ id: outside.id, login: null }, undefined],
+    ["invalid merger", undefined], [undefined, outside.login], [null, outside.login]] as const) {
+    const announcements: ProjectEvent[] = [];
+    const fetcher = async () => Response.json({ number: pr.object.number, base: { repo: { id: repo.id } },
+      head: { sha: head }, state: "closed", draft: false, merged: true, closed_at: time, updated_at: time, user: outside, merged_by: mergedBy });
+    const f = fixture(context, { readObject: createGitHubObjectReader(fetcher), pullRequestActivity: activityReaders(),
+      enqueueAnnouncement: (_workflow, announcement) => announcements.push(announcement) });
+    f.bus.subscribe(sub(pr, { eventActions: [{ event: "pull_request", actions: ["closed"] }] }));
+    f.events.push(event(1, pr, { action: "closed", closed_at: time, merged: true }));
+    await f.consume();
+    assert.deepEqual(announcements.map(({ actor }) => actor), expected ? [expected] : []);
+    assert.deepEqual(f.deliveries.map(({ action }) => action), ["closed"]);
+  }
+});
+
+test("legacy REVIEW routes upgrade once with indexed head coverage backed by actual transaction receipts", async context => {
+  const f = fixture(context);
+  f.events.push(event(1, pr, { action: "reopened" }));
+  await f.consume();
+  const [launched] = f.routes;
+  const other = { ...pr, object: { kind: "pull_request", number: pr.object.number + 1 } } as const;
+  await f.bus.publishReview(other, head, "existing-review", { reconcile: async () => "absent", publish: async () => ({ reviewId: 100 }) });
+  f.events.push(event(2, other));
+  await f.consume();
+  assert.equal(f.routes.length, 1);
+  const db = f.bus.store.db;
+  db.exec(`DROP TABLE event_pr_broadcasts;
+    DROP INDEX event_routes_review_head;
+    ALTER TABLE event_routes DROP COLUMN review_dispatched;
+    ALTER TABLE event_routes DROP COLUMN review_repository_id;
+    ALTER TABLE event_routes DROP COLUMN review_pr_number;
+    ALTER TABLE event_routes DROP COLUMN review_head_sha;
+    CREATE TABLE transactions (requestId TEXT PRIMARY KEY);`);
+  db.prepare("INSERT INTO transactions VALUES (?)").run(launched.requestId);
+  for (let pass = 0; pass < 2; pass++) {
+    f.reopen();
+    assert.ok(f.bus.store.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'event_pr_broadcasts'").get());
+    assert.deepEqual(readRows(f.database, "SELECT status, review_dispatched FROM event_routes ORDER BY rowid"),
+      [{ status: "complete", review_dispatched: 1 }, { status: "complete", review_dispatched: 0 }]);
+    const coverage = (prNumber: number) => f.bus.store.reviewRouteCoverage("another-event", null, { repositoryId: repo.id, prNumber, headSha: head });
+    assert.equal(coverage(pr.object.number), "dispatched");
+    assert.equal(coverage(other.object.number), undefined);
+  }
 });
 
 test("PR activity readers reject mismatched object IDs and cross-repository or cross-PR resources", async () => {

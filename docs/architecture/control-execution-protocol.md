@@ -263,9 +263,9 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 
 ### Discord 通知投影与交互
 
-原生主频道播报非本机作者的 PR 动态。PR 的 `opened`、`ready_for_review`、`reopened` 须处于打开且非草稿状态。`closed` 只播报已合并的 PR，作者以合并者为准，缺失时使用 PR 作者。Review 只播报 `submitted` 且权威状态为 `APPROVED`、`CHANGES_REQUESTED` 或 `COMMENTED` 的事件。PR 对话评论及行内评论只播报 `created`。作者须经回源验证。暂时读取失败会重试，404 或 410 作为对象缺失处理。
+原生主频道播报非本机作者的 PR 动态。PR 的 `opened`、`ready_for_review`、`reopened` 须处于打开且非草稿状态。`closed` 只播报已合并的 PR，作者以合并者为准，缺失时使用 PR 作者。Review 只播报 `submitted` 且权威状态为 `APPROVED`、`CHANGES_REQUESTED` 或 `COMMENTED` 的事件。PR 对话评论及行内评论只播报 `created`。作者须经回源验证。GitHub 返回不可验证的合并者时跳过播报，仅在合并者字段为空时才使用 PR 作者。路由提交时原子登记符合条件的播报候选，随后独立回源读取 Review 或评论详情。暂时读取失败时仅重试该候选，订阅投递和后续事件可继续处理。404 或 410 作为对象缺失处理。
 
-创建行内评论时回源检查父 Review。已提交的外部 Review 与所属外部评论共享仓 ID、PR 编号及 Review ID 派生的持久公告键。父 Review 缺失时，使用评论 ID 派生公告键及独立评论链接。`PENDING` 状态跳过播报。触发 `REVIEW` 派发的事件由事务卡呈现。打开类生命周期事件也由覆盖同一 head 的既有 `REVIEW` 路由、事务或已发布审查去重。订阅投递仍由事件总线处理。 [#74](https://github.com/nantas/discord-bot/issues/74)
+创建行内评论时回源检查父 Review。已提交的外部 Review 与所属外部评论共享仓 ID、PR 编号及 Review ID 派生的持久公告键。父 Review 缺失时，使用评论 ID 派生公告键及独立评论链接。`PENDING` 状态跳过播报。候选等待相关 `REVIEW` 路由结算。实际接收事务后，事件由事务卡呈现。路由失效或未派发事务时，继续处理候选。打开类生命周期事件也由覆盖同一 head 的既有 `REVIEW` 事务或已发布审查去重。 [#74](https://github.com/nantas/discord-bot/issues/74)
 
 控制面将事务、审批、交接和有变更摘要的通知确定性投影为脱敏的 `HumanNotice`。GitHub 卡片标题使用仓库简称、对象编号及最近回源的标题。`discord_request` 卡片用冻结的动作标签及首个非空行的首句作为对象标题，短句最多 48 个 Unicode 码点。工具的可选 `title` 最多 120 字符，用一句话概括用户请求，`summary` 保留给 Lead 的完整执行指令。历史请求或省略 `title` 的请求从 `summary` 生成短标题。正文的「任务说明」保留最多 1000 字符的完整请求，审批预览使用正文的剩余预算。请求与正文首段相同时合并显示。冻结信封保留完整请求，技术详情可查看原始说明。空字段回声和评论编辑仅保留收件记录。
 

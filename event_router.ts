@@ -26,7 +26,8 @@ export type GitHubAuthor = { id: number; login: string };
 export type PullRequestState = {
   title?: string | null;
   author?: GitHubAuthor;
-  mergedBy?: GitHubAuthor;
+  // Undefined means GitHub omitted the merge actor; null means it supplied an unverifiable one.
+  mergedBy?: GitHubAuthor | null;
   kind: "pull_request";
   state: "open" | "closed";
   headSha: string;

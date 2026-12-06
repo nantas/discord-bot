@@ -872,9 +872,10 @@ test("upgrades the exact deployed EventStore schema, preserving all eight tables
     const additions = new Map([
       ["event_inbox", ["created_at", "updated_at", "match_outcome"]],
       ["event_deliveries", ["created_at", "updated_at", "acked_at"]],
-      ["event_routes", ["created_at", "updated_at"]],
+      ["event_routes", ["created_at", "updated_at", "review_dispatched", "review_repository_id", "review_pr_number", "review_head_sha"]],
       ["event_issue_snapshots", ["close_revision"]],
     ]);
+    const addedIntegerColumns = new Set(["close_revision", "review_dispatched", "review_repository_id", "review_pr_number"]);
     for (let open = 0; open < 2; open++) {
       const store = new EventStore(path, "fixture");
       try {
@@ -885,7 +886,7 @@ test("upgrades the exact deployed EventStore schema, preserving all eight tables
           const migrated = store.db.prepare(`PRAGMA table_info(${table})`).all();
           assert.deepEqual(migrated.slice(0, columns.length), columns);
           assert.deepEqual(migrated.slice(columns.length).map(({ name, type }) => [name, type]),
-            (additions.get(table) ?? []).map((name) => [name, name === "close_revision" ? "INTEGER" : "TEXT"]));
+            (additions.get(table) ?? []).map((name) => [name, addedIntegerColumns.has(name) ? "INTEGER" : "TEXT"]));
           const projection = columns.map(({ name }) => name).join(", ");
           assert.deepEqual(store.db.prepare(`SELECT ${projection} FROM ${table}`).all(), db.prepare(`SELECT * FROM ${table}`).all());
         }
@@ -898,6 +899,8 @@ test("upgrades the exact deployed EventStore schema, preserving all eight tables
           ["event_inbox_outcome_created", ["match_outcome", "created_at", "position"]],
           ["event_deliveries_created", ["created_at", "deliveryRequestId"]],
           ["event_routes_created", ["created_at", "routeKey"]],
+          ["event_routes_review_head", ["review_repository_id", "review_pr_number", "review_head_sha"]],
+          ["event_pr_broadcasts_pending", ["position"]],
         ] as const) {
           assert.deepEqual(store.db.prepare(`PRAGMA index_info(${name})`).all().map(({ name }) => name), columns);
         }

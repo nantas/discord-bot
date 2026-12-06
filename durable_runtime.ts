@@ -296,7 +296,7 @@ export class DurableRuntime {
       const workspace = this.dispatchWorkspace(envelope, workflow);
       const tx = this.store.admit(admitted, workspace);
       if (!workspace && tx.status === "queued") this.halt(tx, "worktree_unavailable");
-      this.bus.store.finishRoute(intent.requestId, "complete");
+      this.bus.store.finishRoute(intent.requestId, "complete", action === "REVIEW");
     });
   }
 

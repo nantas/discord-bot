@@ -4,7 +4,7 @@ import { ledgerField, migrateBucketLedger, sanitizeBucketEntry, type BucketEntry
 import type { EventPointer } from "./relay/pointer.ts";
 import { RelayCursorError, type SequencedEvent } from "./event_relay.ts";
 import { issueFingerprint, stableKey, type Decision, type DiscordDispatchEnvelope, type DispatchEnvelope, type EventIdentity, type IssueState,
-  type ObjectRef, type ObjectState, type Role } from "./event_router.ts";
+  type ObjectRef, type ObjectState, type PullRequestState, type Role } from "./event_router.ts";
 
 export type Target = { transactionId: string; role: Role; sessionId: string; generation: number };
 export type EventFilter = { event: string; actions: string[] };
@@ -23,6 +23,8 @@ export type RouteIntent = {
   requestId: string; ref: ObjectRef; state: ObjectState; event: EventIdentity;
   decision: Decision; pointer: EventPointer; envelope?: DispatchEnvelope;
 };
+export type PullRequestBroadcast = { position: number; reviewRequestId: string | null; pointer: EventPointer;
+  event: EventIdentity; state: PullRequestState };
 export type ReviewRef = { repositoryId: number; prNumber: number; headSha: string };
 export type ReviewReceipt = { reviewId: number };
 export type ReviewClaim = ReviewRef & { reviewKey: string; transactionId: string };
@@ -105,6 +107,10 @@ export class EventStore {
         ) STRICT;
         CREATE INDEX IF NOT EXISTS event_routes_event ON event_routes(eventKey);
         CREATE INDEX IF NOT EXISTS event_routes_pending ON event_routes(action) WHERE status = 'pending';
+        CREATE TABLE IF NOT EXISTS event_pr_broadcasts (
+          position INTEGER PRIMARY KEY, review_request_id TEXT, status TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'skipped'))
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS event_pr_broadcasts_pending ON event_pr_broadcasts(position) WHERE status = 'pending';
         CREATE TABLE IF NOT EXISTS bucket_entry_outbox (
           key TEXT PRIMARY KEY, payload TEXT NOT NULL, ready INTEGER NOT NULL
         ) STRICT;
@@ -135,6 +141,7 @@ export class EventStore {
             }
           }
         }
+        this.migrateReviewRouteCoverage();
         if (!this.db.prepare("PRAGMA table_info(event_issue_snapshots)").all().some(({ name }) => name === "close_revision")) {
           this.db.exec(`ALTER TABLE event_issue_snapshots ADD COLUMN close_revision INTEGER;
             UPDATE event_issue_snapshots SET close_revision = revision
@@ -153,6 +160,27 @@ export class EventStore {
     } catch (error) {
       this.db.close();
       throw error;
+    }
+  }
+
+  private migrateReviewRouteCoverage() {
+    const columns = this.db.prepare("PRAGMA table_info(event_routes)").all();
+    if (columns.some(({ name }) => name === "review_dispatched")) return;
+    this.db.exec(`
+      ALTER TABLE event_routes ADD COLUMN review_dispatched INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE event_routes ADD COLUMN review_repository_id INTEGER;
+      ALTER TABLE event_routes ADD COLUMN review_pr_number INTEGER;
+      ALTER TABLE event_routes ADD COLUMN review_head_sha TEXT;
+      UPDATE event_routes SET review_repository_id = json_extract(payload, '$.ref.repository.id'),
+        review_pr_number = json_extract(payload, '$.ref.object.number'), review_head_sha = json_extract(payload, '$.state.headSha')
+      WHERE action = 'REVIEW' AND json_extract(payload, '$.state.state') = 'open';
+      CREATE INDEX event_routes_review_head ON event_routes(review_repository_id, review_pr_number, review_head_sha)
+        WHERE review_repository_id IS NOT NULL;
+    `);
+    if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transactions'").get()) {
+      // Old REVIEW routes could complete without dispatch when a review already existed.
+      this.db.exec(`UPDATE event_routes SET review_dispatched = 1 WHERE action = 'REVIEW' AND status = 'complete'
+        AND EXISTS (SELECT 1 FROM transactions WHERE transactions.requestId = event_routes.requestId)`);
     }
   }
 
@@ -482,7 +510,7 @@ export class EventStore {
     return changes.join("，") || undefined;
   }
 
-  route(intent: RouteIntent): void {
+  route(intent: RouteIntent): string | undefined {
     const status = intent.decision.action === "SILENT" ? "complete" : "pending";
     const { state, ref, event } = intent;
     const routeKey = state.kind === "pull_request" && state.state === "open" &&
@@ -490,15 +518,20 @@ export class EventStore {
       ? stableKey("review-route", ref.repository.id, ref.object.number, state.headSha)
       : event.eventKey;
     const timestamp = this.timestamp();
-    this.atomic(() => {
-      const result = this.db.prepare(`INSERT INTO event_routes (routeKey, eventKey, requestId, payload, action, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at
+    const reviewHead = intent.decision.action === "REVIEW" && state.kind === "pull_request" && state.state === "open" ? state.headSha : null;
+    return this.atomic(() => {
+      const result = this.db.prepare(`INSERT INTO event_routes (routeKey, eventKey, requestId, payload, action, status, created_at, updated_at,
+        review_repository_id, review_pr_number, review_head_sha)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at
         WHERE event_routes.status = 'stale' RETURNING requestId`)
-        .get(routeKey, event.eventKey, intent.requestId, JSON.stringify(intent), intent.decision.action, status, timestamp, timestamp);
-      if (result?.requestId !== intent.requestId) return;
-      this.queueBucketEntry({ key: `route:${intent.pointer.deliveryId}`, category: "route", transactionId: intent.envelope?.transactionId ?? null,
-        repository: ref.repository.fullName, objectKind: ref.object.kind, objectNumber: ref.object.number,
-        eventTime: intent.pointer.receivedAt, text: `${intent.decision.action} · ${ref.repository.fullName} #${ref.object.number} · ${event.name}/${event.action}\n${intent.decision.description ?? ""}` });
+        .get(routeKey, event.eventKey, intent.requestId, JSON.stringify(intent), intent.decision.action, status, timestamp, timestamp,
+          reviewHead ? ref.repository.id : null, reviewHead ? ref.object.number : null, reviewHead);
+      if (result?.requestId === intent.requestId) {
+        this.queueBucketEntry({ key: `route:${intent.pointer.deliveryId}`, category: "route", transactionId: intent.envelope?.transactionId ?? null,
+          repository: ref.repository.fullName, objectKind: ref.object.kind, objectNumber: ref.object.number,
+          eventTime: intent.pointer.receivedAt, text: `${intent.decision.action} · ${ref.repository.fullName} #${ref.object.number} · ${event.name}/${event.action}\n${intent.decision.description ?? ""}` });
+      }
+      return result?.requestId as string | undefined;
     });
   }
 
@@ -525,24 +558,42 @@ export class EventStore {
       .map((row) => JSON.parse(row.payload as string) as RouteIntent);
   }
 
-  hasReviewRoute(eventKey: string, dispatchesReview: boolean, openHead?: ReviewRef): boolean {
-    const pending = Number(dispatchesReview);
-    if (this.db.prepare(`SELECT 1 FROM event_routes WHERE eventKey = ? AND action = 'REVIEW'
-      AND (status = 'complete' OR (? AND status = 'pending'))`).get(eventKey, pending)) return true;
-    if (!openHead) return false;
-    const { repositoryId, prNumber, headSha } = openHead;
-    // Reopens have their own route key and can also establish coverage of the head.
-    return !!this.db.prepare(`SELECT 1 FROM event_routes WHERE action = 'REVIEW'
-      AND (status = 'complete' OR (? AND status = 'pending')) AND (routeKey = ? OR (routeKey = eventKey AND
-        json_extract(payload, '$.event.name') = 'pull_request' AND json_extract(payload, '$.event.action') = 'reopened' AND
-        json_extract(payload, '$.ref.repository.id') = ? AND json_extract(payload, '$.ref.object.number') = ? AND
-        json_extract(payload, '$.state.headSha') = ?
-      )) LIMIT 1`).get(pending, stableKey("review-route", repositoryId, prNumber, headSha), repositoryId, prNumber, headSha);
+  reviewRouteCoverage(eventKey: string, requestId: string | null, openHead?: ReviewRef): "dispatched" | "pending" | undefined {
+    const relevant = "AND (review_dispatched = 1 OR status = 'pending')";
+    const rows = this.db.prepare(`SELECT review_dispatched FROM event_routes WHERE action = 'REVIEW' AND eventKey = ? ${relevant}`).all(eventKey);
+    if (requestId) {
+      const row = this.db.prepare(`SELECT review_dispatched FROM event_routes WHERE action = 'REVIEW' AND requestId = ? ${relevant}`).get(requestId);
+      if (row) rows.push(row);
+    }
+    if (openHead) {
+      const row = this.db.prepare(`SELECT review_dispatched FROM event_routes WHERE review_repository_id = ? AND review_pr_number = ?
+        AND review_head_sha = ? ${relevant} ORDER BY review_dispatched DESC LIMIT 1`).get(openHead.repositoryId, openHead.prNumber, openHead.headSha);
+      if (row) rows.push(row);
+    }
+    if (rows.some(({ review_dispatched }) => review_dispatched === 1)) return "dispatched";
+    if (rows.length) return "pending";
   }
 
-  finishRoute(requestId: string, status: "complete" | "stale"): void {
-    this.db.prepare("UPDATE event_routes SET status = ?, updated_at = ? WHERE requestId = ? AND status = 'pending'")
-      .run(status, this.timestamp(), requestId);
+  finishRoute(requestId: string, status: "complete" | "stale", reviewDispatched = false): void {
+    this.db.prepare("UPDATE event_routes SET status = ?, updated_at = ?, review_dispatched = ? WHERE requestId = ? AND status = 'pending'")
+      .run(status, this.timestamp(), Number(reviewDispatched), requestId);
+  }
+
+  queuePullRequestBroadcast(position: number, reviewRequestId: string | undefined): void {
+    this.db.prepare(`INSERT INTO event_pr_broadcasts (position, review_request_id, status) VALUES (?, ?, 'pending')`)
+      .run(position, reviewRequestId ?? null);
+  }
+
+  pendingPullRequestBroadcasts(): PullRequestBroadcast[] {
+    return this.db.prepare(`SELECT b.position, b.review_request_id, i.pointer, i.event, i.state FROM event_pr_broadcasts b
+      JOIN event_inbox i USING (position) WHERE b.status = 'pending' ORDER BY b.position`).all().map(row => ({
+        position: row.position as number, reviewRequestId: row.review_request_id as string | null,
+        pointer: JSON.parse(row.pointer as string), event: JSON.parse(row.event as string), state: JSON.parse(row.state as string),
+      }));
+  }
+
+  finishPullRequestBroadcast(position: number, status: "sent" | "skipped"): void {
+    this.db.prepare("UPDATE event_pr_broadcasts SET status = ? WHERE position = ? AND status = 'pending'").run(status, position);
   }
 
   watchIssue(ref: ObjectRef, now: number): void {

@@ -107,11 +107,11 @@ test("self authors match only verified App and human identities plus explicit ex
     unverified: { botUserId: 43, authorName: "omitted-actor" },
     human: { login: "Human-Login", authorName: "Human-Alias", githubUserId: 44, userId: 45 },
   }, new Map([["local-agent", { slug: "Local-App" }], ["grok-bot", { slug: "Review-App" }]]), ["Extra-Login", "46"]);
-  for (const login of ["local-app[BOT]", "review-app[bot]", "EXEC-LOGIN", "Human-Login", "human-alias", "extra-login"]) {
+  for (const login of ["local-app[BOT]", "review-app[bot]", "Human-Login", "human-alias", "extra-login"]) {
     assert.equal(isSelfAuthor({ login }), true, login);
   }
   for (const id of [41, "42", 44, "45", 46, "46"]) assert.equal(isSelfAuthor({ login: "renamed", id }), true, String(id));
-  for (const author of [undefined, {}, { login: "Reviewer Display Name" }, { login: "omitted-actor", id: 43 },
+  for (const author of [undefined, {}, { login: "exec-login", id: 8 }, { login: "Reviewer Display Name" }, { login: "omitted-actor", id: 43 },
     { login: "46", id: "046" }, { login: "review-app" }]) assert.equal(isSelfAuthor(author), false, JSON.stringify(author));
   const humanDisplayName = createSelfAuthorMatcher({ human: { authorName: "A Human", userId: Number.MAX_SAFE_INTEGER + 1 } }, new Map());
   assert.equal(humanDisplayName({ login: "A Human", id: Number.MAX_SAFE_INTEGER + 1 }), false);
@@ -748,8 +748,9 @@ test("native process ACKs the relay page and hands a frozen REVIEW intent to the
   assert.equal(result.code, 0, result.stderr);
   using db = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
   assert.deepEqual({ ...db.prepare("SELECT persisted, acknowledged FROM event_cursor").get() }, { persisted: 1, acknowledged: 1 });
-  const route = db.prepare("SELECT status, requestId, payload FROM event_routes").get()!;
+  const route = db.prepare("SELECT status, requestId, payload, review_dispatched FROM event_routes").get()!;
   assert.equal(route.status, "complete");
+  assert.equal(route.review_dispatched, 1);
   const tx = db.prepare("SELECT transactionId, requestId, envelope FROM transactions").get()!;
   assert.equal(tx.requestId, route.requestId);
   const envelope = JSON.parse(tx.envelope as string);

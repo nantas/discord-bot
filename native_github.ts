@@ -32,7 +32,6 @@ export function createSelfAuthorMatcher(profiles: unknown, verifiedApps: Readonl
   for (const [profile, app] of verifiedApps) {
     logins.add(`${app.slug.toLowerCase()}[bot]`);
     const entry = record(entries?.[profile]);
-    addLogin(entry?.authorName);
     addId(entry?.botUserId);
   }
   const human = record(entries?.human);
