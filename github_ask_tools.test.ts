@@ -124,6 +124,38 @@ base_sha: ${"cd".repeat(20)}
 contract_hash: ${hash}
 -->`;
 
+const provenance = `<!-- pi-agent-turn -->
+<!-- pi-provenance: {"actor":"local-agent","mode":"human-authorized","trigger":"synthetic test","auth_evidence":"test grant","tx":"test-session"} -->`;
+const banner = "> 🛡️ **[Human-Authorized Agent Action]** `local-agent` · Trigger `synthetic test` · Session `test-session` · Authorization `test grant`";
+
+for (const [description, body, expected] of [
+  ["after agent provenance and its banner", `\n${provenance}\n\n${banner}\n\n${contractHeader}\n\n## Summary`, hash],
+  ["after agent provenance without a banner", `${provenance}\n\n${contractHeader}`, hash],
+  ["from reordered feedback fields", `<!-- dwbonk-contract:v1\nsource_ref: owner/project#42\ncontract_hash: ${hash.toUpperCase()}\nkind: workflow-feedback\nbase_sha: ${"CD".repeat(20)}\n-->`, hash],
+  ["omitted after a paragraph", `${provenance}\n\n${banner}\n\nIssue summary.\n\n${contractHeader}`, undefined],
+  ["omitted after a heading", `## Summary\n\n${contractHeader}`, undefined],
+  ["omitted within a fenced code block", `\`\`\`html\n${contractHeader}\n\`\`\``, undefined],
+  ["omitted within an indented code block", contractHeader.replace(/^/gm, "    "), undefined],
+  ["omitted after a regular block quote", `> Issue summary.\n\n${contractHeader}`, undefined],
+  ["omitted with an unknown field", contractHeader.replace("-->", "unexpected: value\n-->"), undefined],
+  ["omitted with a duplicate field", contractHeader.replace("-->", "kind: work-package\n-->"), undefined],
+  ["omitted with multiple contract headers", `${contractHeader}\n\n${contractHeader}`, undefined],
+  ["omitted with a missing required field", contractHeader.replace(/^kind:.*\n/m, ""), undefined],
+  ["omitted with an empty source_ref", contractHeader.replace("-->", "source_ref: \n-->"), undefined],
+  ["omitted with angle brackets in source_ref", contractHeader.replace("-->", "source_ref: <owner/project#42>\n-->"), undefined],
+] as const) {
+  test(`issue contractHash ${description}`, async () => {
+    const item = { ...issue(1), body };
+    const f = fixture(async input => Response.json(new URL(String(input)).pathname.endsWith("/issues") ? [item] : item));
+    const { data: list } = read(await f.call("list_issues", { repo }));
+    const { data: detail } = read(await f.call("get_issue", { repo, number: 1 }));
+    for (const result of [list.items[0], detail]) {
+      if (expected === undefined) assert.equal(Object.hasOwn(result, "contractHash"), false);
+      else assert.equal(result.contractHash, expected);
+    }
+  });
+}
+
 test("list_issues filters the current page by label and live Stage and reports incomplete Stage reads", async () => {
   const fetcher: typeof fetch = async input => {
     const url = new URL(String(input));

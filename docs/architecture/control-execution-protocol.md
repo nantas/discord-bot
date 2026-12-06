@@ -171,7 +171,7 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 
 `get_issue` 查询实时标签、可用的原生 `issueType` 和组织 `stage`。`list_issues` 支持 `state`（默认 `open`）、单个 `label` 或已有的 `labels` 列表，以及页码和每页条数。配置了组织阶段字段的仓库可以用 `stage` 精确筛选当前页。查询复用频道仓库白名单和回合配额。人类可打开返回的 GitHub Issue 链接修改阶段。
 
-两个工具从正文开头的契约头读取 `contractHash`，按原文返回其中的 64 位十六进制哈希。控制面原样读取该字段。
+两个工具仅从正文顶部前导区内唯一的 v1 契约头读取 `contractHash`，并将 64 位十六进制哈希统一为小写。前导区允许空白、Agent 来源标记 `pi-agent-turn` 和 `pi-provenance`，以及紧随来源标记的引用横幅。普通正文、标题或代码块开始时结束解析。契约头要求 `kind`、`base_sha`、`contract_hash` 三项，可附加单行非空且不含尖括号的 `source_ref`。字段顺序任意，出现重复字段或未知字段时省略 `contractHash`。
 
 ```html
 <!-- dwbonk-contract:v1

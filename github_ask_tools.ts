@@ -56,8 +56,34 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 function contractHash(body: unknown) {
   if (typeof body !== "string") return;
-  const header = /^\s*<!-- dwbonk-contract:v1\r?\nkind:[ \t]+[^\s<>][^\r\n<>]*\r?\nbase_sha:[ \t]+[a-fA-F0-9]{40}[ \t]*\r?\ncontract_hash:[ \t]+([a-fA-F0-9]{64})[ \t]*\r?\n[ \t]*-->/.exec(body);
-  return header?.[1];
+  const lines = body.split(/\r\n?|\n/);
+  let hash: string | undefined;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    if (!line.trim() || /^ {0,3}<!-- pi-agent-turn -->[ \t]*$/.test(line)) continue;
+    if (/^ {0,3}<!-- pi-provenance: [^<>]+ -->[ \t]*$/.test(line)) {
+      // The identity formatter separates the metadata and optional quote banner with a blank line.
+      while (lines[index + 1]?.trim() === "") index++;
+      while (/^ {0,3}> /.test(lines[index + 1] ?? "")) index++;
+      continue;
+    }
+    if (!/^ {0,3}<!-- dwbonk-contract:v1[ \t]*$/.test(line)) break;
+    if (hash !== undefined) return;
+    const fields = new Map<string, string>();
+    for (index++; index < lines.length && !/^[ \t]*-->[ \t]*$/.test(lines[index]); index++) {
+      const field = /^(kind|base_sha|contract_hash|source_ref):[ \t]+([^\s<>][^<>\u2028\u2029]*)$/.exec(lines[index]);
+      if (!field || fields.has(field[1])) return;
+      const name = field[1];
+      const value = field[2].trimEnd();
+      if ((name === "base_sha" && !/^[a-f\d]{40}$/i.test(value))
+        || (name === "contract_hash" && !/^[a-f\d]{64}$/i.test(value))) return;
+      fields.set(name, value);
+    }
+    if (index === lines.length || !fields.has("kind") || !fields.has("base_sha")) return;
+    hash = fields.get("contract_hash")?.toLowerCase();
+    if (!hash) return;
+  }
+  return hash;
 }
 
 function boundedInteger(value: unknown, maximum: number): value is number {
