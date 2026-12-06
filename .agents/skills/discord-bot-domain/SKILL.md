@@ -48,5 +48,5 @@ description: Discord Bot 仓库的任务绑定、权限门禁和验收入口。�
 
 ## Redlines
 
-- 测试、示例和联调用自造数据。禁止代理读取或输出 `settings*.json`、私有实例配置、LaunchAgent 环境值、真实凭据、会话 Cookie 和私有 transcript。Git、Issue 和日志只记录脱敏证据。
+- 测试、示例和联调用自造数据。禁止代理读取或输出 `settings*.json`、私有实例配置、LaunchAgent 环境值、真实凭据、令牌（含 PAT）和会话 Cookie。事故诊断可在本机只读检查 `worker-sessions/` 下的 JSONL，仅提取脱敏后的模型、工具和回调轨迹。禁止把原始 transcript 或密钥写入 Git、Issue、PR 或日志。 [会话排障](playbooks/durable-agent-ops.md#审查运行器会话排障)
 - 生产 relay 的 `GET /v1/events` 和 `POST /v1/ack` 只由配置好的消费者调用。 [消费与游标对账](playbooks/relay-ops-and-verify.md#消费与游标对账)

@@ -147,6 +147,7 @@
         "leaseSeconds": {"$ref": "#/$defs/seconds"},
         "heartbeatSeconds": {"$ref": "#/$defs/seconds"},
         "dispatchTimeoutSeconds": {"$ref": "#/$defs/seconds"},
+        "runnerModel": {"type": "string", "minLength": 1, "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},
         "unclosedTurnGraceSeconds": {"$ref": "#/$defs/seconds", "default": 60},
         "blockedGraceSeconds": {"$ref": "#/$defs/seconds", "default": 30},
         "errorGraceSeconds": {"$ref": "#/$defs/seconds", "default": 15},
@@ -160,6 +161,8 @@
   }
 }
 ```
+
+`transaction.runnerModel` 是可选的 Pi 模型标识，须非空且不含空白或控制字符。配置后，执行和审查 Lead 均使用 `pi --model <runnerModel>` 启动及恢复。省略时沿用 Pi 的模型选择。
 
 `transaction` 的生命周期阈值以秒为单位，省略时使用 Schema 列出的默认值。`bucketSchedule.timezone` 使用 IANA 时区，`boundaries` 按每天窗口起始小时升序排列。显式 `bucketSchedule` 优先。仅保留 `bucketSeconds: 3600` 的旧配置继续按 UTC 小时分桶，两个字段均省略时使用北京八窗。
 

@@ -57,6 +57,7 @@ type ControlPlane = {
     leaseSeconds: number;
     heartbeatSeconds: number;
     dispatchTimeoutSeconds: number;
+    runnerModel?: string;
     /** @deprecated Accepted for existing configs. Approval has no fixed expiry. */
     approvalTimeoutSeconds?: number;
   };

@@ -82,7 +82,8 @@ const worktreeCleanupEligible = `q.status = 'pending' AND q.next_attempt_at <= ?
 
 export class DurableError extends Error {
   readonly status: number;
-  constructor(status: number, code: string) { super(code); this.status = status; }
+  readonly detail?: string;
+  constructor(status: number, code: string, detail?: string) { super(code); this.status = status; this.detail = detail; }
 }
 
 function digest(value: string) { return createHash("sha256").update(value).digest(); }

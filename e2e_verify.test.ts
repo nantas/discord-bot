@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { stableKey } from "./event_router.ts";
+import { cleanupLiveReviewTerminals, runLiveReview, LiveReviewError } from "./live_review_e2e.ts";
+import { fixturePr, fixtureReviewId, readFakeGitHub } from "./live_review_gh.ts";
 import test, { type TestContext } from "node:test";
 // @ts-expect-error The standalone CLI uses native ESM JavaScript.
 import { audit, auditMarkdown, cleanup, health, isolated, main, observe, observeMarkdown, preflight, redact, rollout } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
@@ -137,12 +141,164 @@ test("isolated uses the configured repository without changing its dirty worktre
   assert.deepEqual(result.dispatches, ["CONSULT", "EXEC-approved", "EXEC-direct", "REVIEW", "ISSUE_CREATE"]);
   assert.equal(result.draftHash, "518ad43175b98e99ea760004bed9462948a0ccef1c65764215eccad9a41728ac");
   assert.equal(result.recovery, "running");
+  assert.equal(result.reviewProtocol, "published");
+  assert.equal(result.runnerModel, "magpie/group/leader");
   assert.equal(result.snapshot, 200);
   assert.equal(result.sse, "changed");
   assert.equal(result.tempCleaned, true);
   assert.equal(result.targetRepoCleanUnchanged, true);
   assert.equal(git(f.target, "status", "--porcelain"), before);
 });
+
+test("live-review CLI validates arguments and forwards a public workflow", async context => {
+  const f = onboardingFixture(context);
+  const exit = await main(["live-review", "--workflow", "fixture", "--timeout", "12"], { repoRoot: f.root,
+    runLive: async ({ workflowPath, timeoutSeconds, signal }: { workflowPath: string; timeoutSeconds: number; signal: AbortSignal }) => {
+      assert.equal(workflowPath, realpathSync(f.workflowPath));
+      assert.equal(timeoutSeconds, 12);
+      assert.equal(signal.aborted, false);
+      return { status: "completed" };
+    } });
+  assert.equal(exit.code, 0, exit.output);
+  assert.equal(JSON.parse(exit.output).status, "completed");
+  for (const timeout of ["0", "1e3", "3610"]) {
+    const invalid = await main(["live-review", "--workflow", "fixture", "--timeout", timeout], { repoRoot: f.root });
+    assert.equal(invalid.code, 1);
+    assert.match(invalid.output, /--timeout must be an integer/);
+  }
+});
+
+test("live-review cleanup removes only sandbox terminals and their children", async () => {
+  const root = "/fixtures/live-review";
+  const calls: string[] = [];
+  const terminals = [
+    { address: "t2", state: "live" as "live" | "finished", parent: "t1" },
+    { address: "t1", state: "live" as "live" | "finished", cwd: join(root, "base") },
+    { address: "t3", state: "finished" as const, cwd: `${root}-different` },
+  ];
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: [...terminals], complete: true }) }, async (op, address) => {
+    calls.push(`${op} ${address}`);
+    const index = terminals.findIndex(item => item.address === address);
+    if (op === "kill") terminals[index].state = "finished";
+    else terminals.splice(index, 1);
+  });
+  assert.deepEqual(calls.sort(), ["kill t1", "kill t2", "rm t1", "rm t2"]);
+  assert.deepEqual(terminals.map(item => item.address), ["t3"]);
+});
+
+for (const publication of ["api-fields", "api-input", "pr-review", "blocked"] as const) {
+  test(`live-review isolates the runner and cleans up after ${publication}`, async context => {
+    const f = onboardingFixture(context);
+    writeFileSync(join(f.target, "README.md"), "# Fixture\n\nSee the protocol.\n");
+    f.updateBaseline();
+    const before = git(f.target, "rev-parse", "HEAD");
+    const parent = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-parent-"));
+    context.after(() => rmSync(parent, { recursive: true, force: true }));
+    let root: string | undefined;
+    let cleaned = false;
+    let task: Promise<unknown> | undefined;
+    const fakeCredential = "ghp_" + "x".repeat(36);
+    let callbackToken: string | undefined;
+    const run = runLiveReview({ workflowPath: f.workflowPath, sandboxParent: parent, timeoutSeconds: 6,
+      async cleanup(box) { await task; assert.ok(existsSync(box.root)); cleaned = true; },
+      runnerFactory(box, model) {
+        root = box.root;
+        assert.equal(model, "magpie/group/leader");
+        assert.equal(statSync(box.gh).mode & 0o777, 0o700);
+        assert.equal(git(box.workflow.repoRoot, "rev-parse", "HEAD"), before);
+        const gh = (args: string[], input?: string) => execFileSync(box.gh, args, { input, cwd: box.workflow.repoRoot, encoding: "utf8",
+          env: { PATH: process.env.PATH, GITHUB_TOKEN: fakeCredential }, stdio: ["pipe", "pipe", "pipe"] }).trim();
+        assert.match(gh(["--version"]), /2\.106\.1 \(e2e-shim\)/);
+        assert.deepEqual(JSON.parse(gh(["pr", "view", String(fixturePr), "--json", "number,headRefOid"])),
+          { number: fixturePr, headRefOid: box.headSha });
+        assert.match(gh(["pr", "diff", String(fixturePr)]), /\+<!-- Synthetic documentation review/);
+        assert.throws(() => gh(["api", "repos/other/project/pulls/1/reviews", "-H", `Authorization: Bearer ${fakeCredential}`]));
+        const endpoint = `repos/${box.workflow.repository}/pulls/${fixturePr}/reviews`;
+        assert.deepEqual(JSON.parse(gh(["api", endpoint, "--paginate"])), []);
+        assert.throws(() => gh(["api", endpoint, "-f", "event=COMMENT", "-F", `commit_id=${box.base}`]));
+        return { async start({ tx, callbackUrl, token, model: launched }) {
+          callbackToken = token;
+          assert.equal(launched, model);
+          assert.equal(tx.workspace, box.workflow.repoRoot);
+          const sessionDir = join(box.stateDir, "worker-sessions", stableKey("worker-session", tx.transactionId));
+          mkdirSync(sessionDir, { recursive: true });
+          const session = [
+            { type: "session", id: tx.piSession, cwd: tx.workspace, timestamp: box.state.updatedAt },
+            { type: "model_change", provider: "magpie", modelId: "group/leader" },
+            { type: "message", message: { role: "assistant", content: [{ type: "toolCall", name: "bash",
+              arguments: { command: `curl /v1/callbacks/phase -H 'Authorization: Bearer ${token}'` } }] } },
+          ];
+          writeFileSync(join(sessionDir, `${tx.piSession}.jsonl`), session.map(item => JSON.stringify(item)).join("\n") + "\n");
+          task = (async () => {
+            async function request(scope: string, id: string, data = {}) {
+              return fetch(`${callbackUrl}/v1/callbacks/${scope}`, { method: "POST", signal: AbortSignal.timeout(1_500),
+                headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+                body: JSON.stringify({ requestId: id, transactionId: tx.transactionId, sessionId: tx.sessionId,
+                  generation: tx.generation, role: tx.role, ...data }) });
+            }
+            // The runtime commits the runner binding after start returns.
+            await delay(25);
+            const heartbeat = await request("heartbeat", "version");
+            assert.equal(heartbeat.status, 200);
+            const { version } = await heartbeat.json();
+            const phase = (id: string, data: object) => request("phase", id, data);
+            if (publication === "blocked") {
+              const blocked = await phase("blocked", { phase: "review", version, status: "waiting-human", summary: "blocked",
+                waitingReason: `Tool failed with Bearer ${fakeCredential}`, handoff: { summary: `Check ${fakeCredential}` } });
+              assert.equal(blocked.status, 200);
+              return;
+            }
+            const review = { number: fixturePr, headSha: box.headSha };
+            const claim = await phase("claim", { review: { ...review, operation: "claim" } });
+            assert.equal(claim.status, 200);
+            const { reviewKey } = await claim.json();
+            const begin = await phase("begin", { review: { ...review, operation: "begin" } });
+            assert.equal((await begin.json()).status, "publish");
+            const body = `Synthetic review. <!-- durable-review:${reviewKey} -->`;
+            if (publication === "api-fields") {
+              assert.equal(Number(gh(["api", endpoint, "-X", "POST", "-f", "event=COMMENT", "-F", `commit_id=${box.headSha}`,
+                "-f", `body=${body}`, "--jq", ".id"])), fixtureReviewId);
+            } else if (publication === "api-input") {
+              assert.equal(Number(gh(["api", endpoint, "--input", "-", "--jq", ".id"], JSON.stringify({ event: "REQUEST_CHANGES",
+                commit_id: box.headSha, body }))), fixtureReviewId);
+            } else {
+              assert.match(gh(["pr", "review", String(fixturePr), "--approve", "--body-file", "-"], body), /Submitted synthetic review/);
+            }
+            assert.equal(gh(["api", endpoint, "--jq", ".[0].commit_id"]), box.headSha);
+            assert.throws(() => gh(["pr", "review", String(fixturePr), "--comment", "--body", "Duplicate review"]));
+            assert.deepEqual(readFakeGitHub(box.statePath).reviews.map(review => review.body), [body]);
+            const receipt = await phase("receipt", { review: { ...review, operation: "receipt", reviewId: fixtureReviewId } });
+            assert.equal((await receipt.json()).status, "published");
+            const final = await phase("final", { phase: "review", status: "completed", version, summary: "published", handoff: { summary: "published" } });
+            assert.equal(final.status, 200);
+          })();
+          void task.catch(() => {});
+          return { terminal: "t999" };
+        }, inspect: async () => "live", sessionExists: async () => true, find: async () => "absent",
+        send: async () => assert.fail("unexpected runner send") };
+      } });
+    if (publication === "blocked") {
+      await assert.rejects(run, error => {
+        assert.ok(error instanceof LiveReviewError);
+        const report = JSON.stringify(error.diagnostic);
+        assert.match(report, /waiting-human/);
+        assert.match(report, /"callback":"phase"/);
+        assert.match(report, /"command":"unsupported"|"outcome":"denied"/);
+        assert.ok(!report.includes(fakeCredential) && callbackToken && !report.includes(callbackToken));
+        return true;
+      });
+    } else {
+      const result = await run;
+      assert.equal(result.status, "completed");
+      assert.equal(result.reviewId, fixtureReviewId);
+      assert.equal(result.sandboxCleaned, true);
+    }
+    assert.ok(root && !existsSync(root));
+    assert.ok(cleaned);
+    assert.equal(git(f.target, "rev-parse", "HEAD"), before);
+    assert.equal(git(f.target, "status", "--porcelain"), "");
+  });
+}
 
 async function loopback(context: TestContext, handler: (req: IncomingMessage, res: ServerResponse) => void) {
   const server = createServer(handler);

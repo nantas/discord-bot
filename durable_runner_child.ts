@@ -18,7 +18,7 @@ try {
     token: string; callbackUrl: string; heartbeatSeconds: number; transactionId: string; sessionId: string;
     generation: number; role: string; directory: string; piSession: string; workspace: string; resume: boolean; skill: string;
     repoRoot: string; baseBranch?: string; trustProjectResources?: boolean; input: object;
-    ghProfile: string; secretNames: string[]; piBin?: string; path?: string;
+    ghProfile: string; secretNames: string[]; model?: string; piBin?: string; path?: string;
   };
   unlinkSync(file);
 } finally { closeSync(fd); }
@@ -50,6 +50,7 @@ if (resume && !piSessionFile(directory, piSession, input.workspace)) {
   process.exit(piSessionUnrecoverableExit);
 }
 const args = ["--session-dir", directory, resume ? "--session" : "--session-id", piSession, "--skill", skill];
+if (input.model !== undefined) args.push("--model", input.model);
 const trustProjectResources = input.trustProjectResources === true && role === "execution" &&
   basename(dirname(input.workspace)) !== ".durable-worktrees";
 if (!trustProjectResources) args.push("--no-approve");

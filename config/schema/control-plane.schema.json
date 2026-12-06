@@ -50,6 +50,7 @@
         "leaseSeconds": {"$ref": "#/$defs/seconds"},
         "heartbeatSeconds": {"$ref": "#/$defs/seconds"},
         "dispatchTimeoutSeconds": {"$ref": "#/$defs/seconds"},
+        "runnerModel": {"type": "string", "minLength": 1, "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},
         "unclosedTurnGraceSeconds": {"$ref": "#/$defs/seconds", "default": 60},
         "blockedGraceSeconds": {"$ref": "#/$defs/seconds", "default": 30},
         "errorGraceSeconds": {"$ref": "#/$defs/seconds", "default": 15},

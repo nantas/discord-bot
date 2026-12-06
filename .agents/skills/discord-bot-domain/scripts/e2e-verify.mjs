@@ -136,6 +136,27 @@ export async function isolated({ workflow, repoRoot = checkout, run } = {}) {
   }
 }
 
+export async function liveReview({ workflow, timeout = '240', repoRoot = checkout, runLive } = {}) {
+  requireThat(/^[1-9]\d*$/.test(timeout) && Number(timeout) <= 3600, '--timeout must be an integer between 1 and 3600 seconds');
+  const workflowPath = await publicWorkflowPath(workflow, repoRoot);
+  const { runLiveReview, LiveReviewError } = await import('../../../../live_review_e2e.ts');
+  const signals = new AbortController();
+  const interrupt = () => signals.abort();
+  process.once('SIGINT', interrupt);
+  process.once('SIGTERM', interrupt);
+  try {
+    return { workflow, ...await (runLive ?? runLiveReview)({ workflowPath, timeoutSeconds: Number(timeout), signal: signals.signal }) };
+  } catch (error) {
+    if (!(error instanceof LiveReviewError)) throw new VerificationError('live-review sandbox setup or cleanup failed');
+    const failure = new VerificationError(error.message);
+    failure.diagnostic = error.diagnostic;
+    throw failure;
+  } finally {
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', interrupt);
+  }
+}
+
 function consoleOrigin(baseUrl) {
   const origin = new URL(baseUrl ?? 'http://127.0.0.1:5432');
   requireThat(origin.protocol === 'http:' && origin.hostname === '127.0.0.1' && !origin.username && !origin.password &&
@@ -767,10 +788,10 @@ export async function cleanup({ apply = false, target = 'origin/main', repoRoot,
   return { applied: apply, target: targetRef, worktrees: worktreeResults, branches: branchResults };
 }
 
-const commands = { preflight, isolated, health, audit, rollout, observe, cleanup };
+const commands = { preflight, isolated, "live-review": liveReview, health, audit, rollout, observe, cleanup };
 const healthFlags = { 'base-url': 'value', label: 'value', 'repo-root': 'value', 'stdout-log': 'value', 'stderr-log': 'value' };
 const flags = {
-  preflight: { workflow: 'value', offline: true }, isolated: { workflow: 'value' },
+  preflight: { workflow: 'value', offline: true }, isolated: { workflow: 'value' }, 'live-review': { workflow: 'value', timeout: 'value' },
   health: healthFlags, audit: { 'base-url': 'value', markdown: true }, rollout: { ...healthFlags, apply: true },
   observe: { since: 'value', 'base-url': 'value' }, cleanup: { apply: true, check: true, target: 'value', 'repo-root': 'value' },
 };
@@ -778,7 +799,7 @@ const flags = {
 export async function main(argv = process.argv.slice(2), dependencies = {}) {
   const [name, ...args] = argv;
   try {
-    requireThat(Object.hasOwn(commands, name), 'usage: e2e-verify.mjs <preflight|isolated|health|audit|rollout|observe|cleanup> [options]');
+    requireThat(Object.hasOwn(commands, name), 'usage: e2e-verify.mjs <preflight|isolated|live-review|health|audit|rollout|observe|cleanup> [options]');
     const opts = {};
     for (let i = 0; i < args.length; i++) {
       const flag = args[i];
@@ -803,7 +824,7 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
   } catch (error) {
     const message = error instanceof VerificationError || name === 'preflight' && error.constructor === Error ? error.message :
       error.name === 'TimeoutError' ? 'local verification timed out' : 'verification failed';
-    return { output: JSON.stringify(redact({ ok: false, error: message }), null, 2), code: 1 };
+    return { output: JSON.stringify(redact({ ok: false, error: message, diagnostic: error instanceof VerificationError ? error.diagnostic : undefined }), null, 2), code: 1 };
   }
 }
 

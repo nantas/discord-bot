@@ -20,6 +20,8 @@ import { EventBus } from "./event_bus.ts";
 import type { SequencedEvent } from "./event_relay.ts";
 import type { ObjectRef, ObjectState, ReadObject, Workflow } from "./event_router.ts";
 import type { RouteIntent } from "./event_store.ts";
+import type { ReadPublishedReview } from "./event_github.ts";
+import { stableKey } from "./event_router.ts";
 import { parseWorkflowConfig, readNativeConfig, type NativeConfig } from "./native_config.ts";
 import { openProjectAgent } from "./project_agent.ts";
 import { loadProjectPrompts } from "./project_prompts.ts";
@@ -109,8 +111,14 @@ export function createOnboardingFixture(resources: AsyncDisposableStack, workflo
     sandbox, sandboxPath, sandboxWorkflow, sandboxRevision: revision(sandboxText) };
 }
 
-export function createControlPlane(f: ReturnType<typeof createOnboardingFixture>, { runner, secrets = () => [], now = Date.now }: {
-  runner?: DurableRunner; secrets?: () => string[]; now?: () => number;
+export function openedReview(repository: string, number: number, headSha: string, updatedAt: string): SequencedEvent {
+  return { repository: { fullName: repository, id: 999001 }, object: { kind: "pull_request", number }, sequence: 1,
+    deliveryId: "e2e-review-opened", receivedAt: updatedAt, updatedAt, event: "pull_request", action: "opened", headSha };
+}
+
+export function createControlPlane(f: ReturnType<typeof createOnboardingFixture>, { runner, secrets = () => [], now = Date.now,
+  readPublishedReview = async () => assert.fail("unexpected published review lookup") }: {
+  runner?: DurableRunner; secrets?: () => string[]; now?: () => number; readPublishedReview?: ReadPublishedReview;
 } = {}) {
   const events: SequencedEvent[] = [];
   const states = new Map<string, ObjectState>();
@@ -155,7 +163,7 @@ export function createControlPlane(f: ReturnType<typeof createOnboardingFixture>
   }, secrets);
   runtime = new DurableRuntime({ bus, store, config: f.config, readObject, readLifecycle: async () => true,
     readRelated: async () => assert.fail("unexpected related PR lookup"), readReview: async () => assert.fail("unexpected review lookup"),
-    readPublishedReview: async () => assert.fail("unexpected published review lookup"),
+    readPublishedReview,
     reconcileReviewPublication: async () => assert.fail("unexpected review reconciliation"), presentation,
     runner: runner ?? {
       start: async () => assert.fail("unexpected runner launch"), send: async () => assert.fail("unexpected runner message"),
@@ -283,7 +291,12 @@ export async function runProtocolOnboarding(f: ReturnType<typeof createOnboardin
     sessionExists: async () => true,
     find: async () => "absent",
   };
-  const { runtime, store, cards, eventsPath } = createControlPlane(f, { runner, secrets, now });
+  let nativeReview: { number: number; headSha: string; reviewId: number; marker: string } | undefined;
+  const plane = createControlPlane(f, { runner, secrets, now,
+    readPublishedReview: async (ref, workflow, headSha, key, reviewId) => workflow.repository === repository &&
+      nativeReview?.number === ref.object.number && nativeReview.headSha === headSha && nativeReview.reviewId === reviewId &&
+      nativeReview.marker === `<!-- durable-review:${key} -->` });
+  const { runtime, store, cards, eventsPath } = plane;
   const callbacks = await openDurableCallbacks(runtime, { port: 0 });
   f.resources.defer(callbacks.close);
   const transaction = (id: string) => {
@@ -301,9 +314,9 @@ export async function runProtocolOnboarding(f: ReturnType<typeof createOnboardin
     });
     return { status: response.status, body: await response.json() };
   }
-  async function complete(id: string, summary: string) {
+  async function complete(id: string, summary: string, phase = "done") {
     const result = await callback("phase", id, { requestId: "complete", status: "completed", version: transaction(id).version,
-      phase: "done", summary, handoff: { intent: "info", summary } });
+      phase, summary, handoff: { intent: "info", summary } });
     assert.equal(result.status, 200, JSON.stringify(result.body));
     assert.equal(transaction(id).status, "completed");
   }
@@ -612,7 +625,47 @@ export async function runProtocolOnboarding(f: ReturnType<typeof createOnboardin
   const eventsAlias = await get("/api/events");
   assert.equal(snapshotAlias.status, 404);
   assert.equal(eventsAlias.status, 404);
+  const number = 999001;
+  const headSha = "9".repeat(40);
+  const pointer = openedReview(repository, number, headSha, eventTime);
+  plane.add(pointer, { kind: "pull_request", state: "open", headSha, draft: false, closedAt: null, merged: false, updatedAt: eventTime });
+  await plane.consume();
+  const eventReview = plane.routes.find(route => route.pointer.deliveryId === pointer.deliveryId)?.envelope;
+  assert.equal(eventReview?.action, "REVIEW");
+  assert.equal(eventReview?.role, "review");
+  const id = eventReview.transactionId;
+  await runtime.processOnce();
+  assert.equal(transaction(id).status, "running");
+  assert.equal(launches.find(({ tx }) => tx.transactionId === id)?.model, "magpie/group/leader");
+  const valid = { operation: "claim", number, headSha };
+  const malformed = [
+    [{ review: { ...valid, operation: "secret-like-invalid-input" } }, "review.operation must be claim, begin or receipt"],
+    [{ review: { ...valid, number: 0 } }, "review.number must be a positive integer"],
+    [{ review: { ...valid, headSha: "A".repeat(40) } }, "review.headSha must be 40 lowercase hexadecimal characters"],
+    [{ review: { ...valid, operation: "receipt" } }, "review.reviewId must be a positive integer for receipt"],
+    [{ review: valid, handoff: { summary: "unexpected" } }, "handoff must be omitted for review operations"],
+    [{ status: "waiting-human", version: transaction(id).version, phase: "review", summary: "blocked" },
+      "waiting-human requires waitingReason and handoff"],
+  ] as const;
+  for (const [index, [body, detail]] of malformed.entries()) {
+    assert.deepEqual(await callback("phase", id, { requestId: `invalid-review-${index}`, ...body }),
+      { status: 400, body: { error: "invalid_callback", detail } });
+  }
+  const postReview = (operation: string, reviewId?: number) => callback("phase", id, { requestId: operation,
+    review: { operation, number, headSha, reviewId } });
+  const reviewKey = stableKey("review", pointer.repository.id, number, headSha);
+  assert.deepEqual(await postReview("claim"), { status: 200, body: { status: "claimed", reviewKey } });
+  const begin = await postReview("begin");
+  assert.equal(begin.status, 200);
+  assert.equal(begin.body.status, "publish");
+  assert.equal(begin.body.reviewKey, reviewKey);
+  assert.match(begin.body.publicationId, /^[a-f0-9]{64}$/);
+  nativeReview = { number, headSha, reviewId: 990001, marker: `<!-- durable-review:${reviewKey} -->` };
+  assert.deepEqual(await postReview("receipt", 990001), { status: 200, body: { status: "published", reviewKey, receipt: { reviewId: 990001 } } });
+  await complete(id, "Webhook review published", "review");
+  assert.equal(store.phaseHandoff(id)?.handoff.summary, "Webhook review published");
   return { protocolRevision: expected.protocolRevision, protocolBytes, turns: turns.length, ledgerScope: allowedRepos,
+    reviewProtocol: "published", runnerModel: "magpie/group/leader",
     dispatches: ["CONSULT", "EXEC-approved", "EXEC-direct", "REVIEW", "ISSUE_CREATE"], draftHash, recovery: "running",
     snapshot: 200, ledger: 200, transcript: 200, sse: "changed", apiAliases: [snapshotAlias.status, eventsAlias.status] };
 }

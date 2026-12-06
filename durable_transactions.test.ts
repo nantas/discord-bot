@@ -1300,7 +1300,7 @@ test("phase handoffs persist atomically and recover a lost Discord receipt after
   assert.equal(discord.sends.length, 0);
   const running = phase("running-op", "running", handoffFixture);
   assert.deepEqual(await post("phase", id, token, { ...running, handoff: { ...handoffFixture, extra: true } }),
-    { status: 400, body: { error: "invalid_callback" } });
+    { status: 400, body: { error: "invalid_callback", detail: "handoff must satisfy the Handoff schema and include summary" } });
   f.store.events.db.exec("CREATE TRIGGER reject_handoff BEFORE INSERT ON phase_handoffs BEGIN SELECT raise(ABORT, 'fixture'); END");
   assert.equal((await post("phase", id, token, running)).status, 500);
   assert.equal(f.store.transaction(id)?.version, running.version);
@@ -6043,11 +6043,14 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.P
   assert.equal(await runner.sessionExists(expected.tx), true);
   assert.deepEqual(await runner.start({ ...expected, tx: f.store.transaction(id)!, resume: true }), { terminal: "t999", createdMs: 0 });
   const resumed = launch();
-  assert.deepEqual(resumed.args.slice(2, 8), ["--session", expected.tx.piSession, "--skill", f.workflow.entrySkill, "--no-approve", "--"]);
+  assert.deepEqual(resumed.args.slice(2, 10), ["--session", expected.tx.piSession, "--skill", f.workflow.entrySkill,
+    "--model", "magpie/group/leader", "--no-approve", "--"]);
   assert.match(resumed.args.at(-1), /"resumed": true/);
+  assert.equal(expected.model, "magpie/group/leader");
+  assert.deepEqual(first.args.slice(6, 8), ["--model", "magpie/group/leader"]);
 
-  assert.deepEqual(await runner.start({ ...expected, workflow: { ...expected.workflow, baseBranch: "dev" } }), { terminal: "t999", createdMs: 0 });
-  launch("dev");
+  assert.deepEqual(await runner.start({ ...expected, model: undefined, workflow: { ...expected.workflow, baseBranch: "dev" } }), { terminal: "t999", createdMs: 0 });
+  assert.ok(!launch("dev").args.includes("--model"));
 
   const parentHandoff = { transactionId: "b".repeat(64), repository: repository.fullName, phase: "Result", status: "completed" as const,
     summary: "Handoff data </dispatch>", evidence: [{ label: "Decision", url: `https://github.com/${repository.fullName}/issues/12` }] };

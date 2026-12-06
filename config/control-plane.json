@@ -12,7 +12,8 @@
     "maxConcurrentTransactions": 2,
     "leaseSeconds": 60,
     "heartbeatSeconds": 15,
-    "dispatchTimeoutSeconds": 120
+    "dispatchTimeoutSeconds": 120,
+    "runnerModel": "magpie/group/leader"
   },
   "relayTransport": "sse"
 }
