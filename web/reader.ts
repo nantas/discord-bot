@@ -715,8 +715,8 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
         WHERE state ${state === "active" ? "=" : "<>"} 'active' ORDER BY rowid DESC LIMIT 100`)
         .all().map((row) => unpack(row, "eventActions")) : [];
       const transactions = durable ? visibleTransactionRows(db, `transactionId, repository, object_kind AS objectKind, object_number AS objectNumber,
-        head_sha AS headSha, phase, status, version, role, generation, ${boundedText("waitingReason")} AS waitingReason,
-        ${boundedText("summary")} AS summary, updated_at AS updatedAt, ${lifecycleFields(db, at)},
+        head_sha AS headSha, phase, status, version, role, generation, terminal, terminalName,
+        ${boundedText("waitingReason")} AS waitingReason, ${boundedText("summary")} AS summary, updated_at AS updatedAt, ${lifecycleFields(db, at)},
         (SELECT count(*) FROM approvals WHERE approvals.transactionId = t.transactionId) AS approvalCount,
         (SELECT count(*) FROM transaction_recovery_audit WHERE transaction_recovery_audit.transactionId = t.transactionId) AS recoveryCount`) : [];
       const recentRoutes = hasTable(db, "event_routes") ? db.prepare(`SELECT routeKey, eventKey, requestId, action, status, ${boundedText("payload")} AS payload

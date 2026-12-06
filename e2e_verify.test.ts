@@ -706,6 +706,38 @@ test("audit excludes remote Durable Agent terminals from local reclamation candi
   assert.deepEqual(result.durableTerminals, []);
 });
 
+test("audit reports current Herdr presence separately from last runner observation", async () => {
+  const waitingHuman = ["t2g9", "t2ft", "t2fc"].map((terminal, i) => ({
+    terminal, status: "waiting-human", shortId: `parked-${i}`, hcState: "live", hcStatus: "working",
+  }));
+  const fetcher = async () => Response.json({ transactions: waitingHuman });
+  const run = (inventory: unknown) => audit({ fetcher,
+    exec: async () => ({ code: 0, stdout: JSON.stringify(inventory) }),
+  });
+  const empty = await run({ terminals: [] });
+  assert.equal(auditMarkdown(empty).match(/absent（上次观测: live · working）/g)?.length, 3, auditMarkdown(empty));
+  for (const [i, row] of empty.unfinishedTransactions.waitingHuman.entries()) {
+    assert.equal(row.terminal, waitingHuman[i].terminal);
+    assert.deepEqual(row.currentTerminal, { state: "absent" });
+    assert.deepEqual(row.lastRunnerObservation, { state: "live", status: "working" });
+  }
+
+  const terminal = { address: "t2g9", state: "live", status: "idle" };
+  const present = await run({ terminals: [terminal] });
+  assert.deepEqual(present.unfinishedTransactions.waitingHuman[0].currentTerminal, terminal);
+  assert.deepEqual(present.unfinishedTransactions.waitingHuman[0].lastRunnerObservation, { state: "live", status: "working" });
+  assert.match(auditMarkdown(present), /t2g9 · live · idle/);
+  const finished = await run({ terminals: [{ ...terminal, state: "finished", status: "done" }] });
+  assert.deepEqual(finished.unfinishedTransactions.waitingHuman[0].currentTerminal, { ...terminal, state: "finished", status: "done" });
+
+  for (const inventory of [{ terminals: [terminal], hidden_finished: 1 }, { terminals: null }]) {
+    const unknown = await run(inventory);
+    assert.deepEqual(unknown.unfinishedTransactions.waitingHuman.map((row: { currentTerminal: unknown }) => row.currentTerminal),
+      [{ state: "unknown" }, { state: "unknown" }, { state: "unknown" }]);
+    assert.doesNotMatch(auditMarkdown(unknown), /\| live · working \|/);
+  }
+});
+
 test("audit reconciles terminals and unfinished transactions using only the Herdr list and snapshot", async () => {
   const runningId = "111111111111" + "a".repeat(52);
   const parkedId = "222222222222" + "b".repeat(52);
@@ -768,7 +800,8 @@ test("audit reconciles terminals and unfinished transactions using only the Herd
     waitingHuman: ["222222222222"], waitingApproval: ["approval"], waitingExternal: ["external"], running: ["111111111111"], queued: ["queued"],
   });
   assert.deepEqual(unfinished.running[0], { shortId: "111111111111", repository: "example/repo", objectKind: "pull_request", objectNumber: 4,
-    status: "running", phase: "review", waitingReason: null, queuePosition: null, queueBlockReason: null, hcState: "live", hcStatus: "done",
+    status: "running", phase: "review", waitingReason: null, queuePosition: null, queueBlockReason: null,
+    lastRunnerObservation: { state: "live", status: "done" }, currentTerminal: { address: "t4", state: "live", status: "done" },
     stalledSince: 1200, stallReason: "[REDACTED]", terminal: "t4" });
   assert.equal(unfinished.waitingHuman[0].terminal, "t6");
   assert.equal(unfinished.waitingHuman[0].waitingReason, "Worktree [LOCAL PATH]");
