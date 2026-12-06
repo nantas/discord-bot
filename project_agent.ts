@@ -165,7 +165,6 @@ function relatedIssueNumbers(repo: string, value: unknown): number[] {
     const numbers = new Set<number>();
     const prefix = /^ {0,3}(?:[-*+][ \t]+)?\**(?:(关联(?:[ \t]*(?:Issues?|工单))?|Related[ \t]+Issues?)\**[ \t]*[:：][ \t]*\**[ \t]*|(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[ \t]+)/imy;
     const plainToken = /[^\s[\]<>,;，；、：]+/y;
-    const linkGap = /[ \t]*/y;
     const issuePath = /^(?:(?:https:\/\/github\.com\/|\/)?([\w.-]+\/[\w.-]+)\/|\/)?issues\/(\d+)(?:\/?|#issuecomment-\d+)$/i;
     const bareIssue = /^(?:([\w.-]+\/[\w.-]+))?#(\d+)$/i;
     const add = (target: string, fromLink: boolean) => {
@@ -191,15 +190,12 @@ function relatedIssueNumbers(repo: string, value: unknown): number[] {
         const labelEnd = balancedMarkdownEnd(body, cursor, "[");
         if (labelEnd === undefined) break;
         cursor = labelEnd;
-        linkGap.lastIndex = labelEnd;
-        linkGap.exec(body);
-        const open = body[linkGap.lastIndex];
-        if (open === "[" || open === "(") {
-          const end = balancedMarkdownEnd(body, linkGap.lastIndex, open);
+        // Adjacent bracketed labels are separate items. Only an immediate '(' opens a destination.
+        if (body[labelEnd] === "(") {
+          const end = balancedMarkdownEnd(body, labelEnd, "(");
           if (end === undefined) break;
           cursor = end;
-          // Inspect only adjacent inline link destinations. Labels and reference links are opaque.
-          if (eligible && open === "(" && linkGap.lastIndex === labelEnd) {
+          if (eligible) {
             const destination = body.slice(labelEnd + 1, end - 1)
               .match(/^[ \t]*(?:<([^<>\s]+)>|([^<>\s]+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?[ \t]*$/);
             if (destination) add(destination[1] ?? destination[2], true);

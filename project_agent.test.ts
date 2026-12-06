@@ -486,6 +486,8 @@ test("announcements take Markdown Issue references from link destinations only",
   const bodies = [
     "Related Issues: [section](#168)",
     "Related Issues: [see [discussion] of #168 here](https://github.com/other/project/issues/99)",
+    "Related Issues: [note] [section](#168)",
+    "Related Issues: [note][section](#168)",
     "Related Issues: [invalid [label] with #168](/owner/project/issues/168",
     "Related Issues: [invalid [label] with #168](wrong #168)",
     "[Link across lines\nFixes #168\n](https://github.com/other/project/issues/99)",
@@ -510,7 +512,7 @@ test("announcements take Markdown Issue references from link destinations only",
   await withAgent(":memory:", [(context) => {
     const { newEvents }: { newEvents: ProjectEvent[] } = summaryModelInput(context);
     assert.deepEqual(newEvents.filter(({ type }) => type === "PullRequestEvent").map(({ relatedIssueNumbers }) => relatedIssueNumbers),
-      [undefined, undefined, undefined, undefined, undefined, undefined, [168], [168], [169]]);
+      [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, [168], [168], [169]]);
     return fauxAssistantMessage("Grouped announcement");
   }], async (agent) => {
     assert.equal(await agent.summarize({ repo, events: activity.events, signal: AbortSignal.timeout(5_000),
