@@ -66,7 +66,7 @@ const filters = {
 
 type ResolveToolScope = (api: ToolExecutionApi, context: Context, tool: string) => Promise<{
   requestId: string; submissionId: SubmissionId; allowedRepos: readonly string[];
-  guildId: string; parentChannelId: string; channelId: string; messageId: string; authorId: string;
+  guildId: string; parentChannelId: string; channelId: string; messageId: string; authorId: string; referenceMessageId?: string;
 } | undefined>;
 export type ExtendDialogueTools = (resolveScope: ResolveToolScope) => readonly ToolRegistration[];
 
@@ -268,7 +268,8 @@ export function createDialogueBuckets({ store, eventsPath, agent, port, secrets,
       if (!scope) return;
       const { turn, repos } = scope;
       return { allowedRepos: repos, guildId: turn.guild_id, parentChannelId: turn.parent_channel_id,
-        channelId: turn.actual_channel_id, messageId: turn.discord_message_id, authorId: turn.author_id };
+        channelId: turn.actual_channel_id, messageId: turn.discord_message_id, authorId: turn.author_id,
+        referenceMessageId: turn.reference_message_id ?? undefined };
     },
     authorize(conversation: ConversationId, request: Projection, repo: string) {
       const match = lookupRequest(conversation, request);

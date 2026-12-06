@@ -2,13 +2,14 @@ import { defineTool } from "@earendil-works/pi-durable";
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 import type { ExtendDialogueTools } from "./dialogue_bucket.ts";
 import type { DurableRuntime } from "./durable_runtime.ts";
+import { resolveReplyTargetContext } from "./durable_discord.ts";
 import { DurableError, type DiscordDispatchScope } from "./durable_store.ts";
 import { stableKey, type DiscordDispatchAction, type DiscordDispatchEnvelope } from "./event_router.ts";
 import { isRepositoryName } from "./native_config.ts";
 
 type ProtocolResolver = (repository: string) => Promise<{ protocolRevision: string } | undefined>;
 type Turn = Pick<DiscordDispatchScope, "guildId" | "parentChannelId" | "channelId" | "messageId"> & {
-  authorId: string; allowedRepos: readonly string[];
+  authorId: string; allowedRepos: readonly string[]; referenceMessageId?: string;
 };
 const actions: readonly DiscordDispatchAction[] = ["CONSULT", "REVIEW", "EXEC", "ISSUE_CREATE"];
 
@@ -32,7 +33,7 @@ export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: Proto
     }
   }
   return {
-    async dispatch(turn: Turn, { repository: originName, targetRepository, action, summary, pullRequestNumber }: Record<string, unknown>) {
+    async dispatch(turn: Turn, { repository: originName, targetRepository, action, summary, pullRequestNumber, issueNumber }: Record<string, unknown>) {
       verifyTurn(turn);
       const origin = config.workflows.get(repository(originName));
       if (!origin || !turn.allowedRepos.includes(origin.repository)) throw new DurableError(403, "repository_out_of_scope");
@@ -40,6 +41,14 @@ export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: Proto
       const selected = action as DiscordDispatchAction;
       if (pullRequestNumber !== undefined && (selected !== "REVIEW" || typeof pullRequestNumber !== "number" ||
         !Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1)) throw new DurableError(400, "invalid_review_target");
+      if (issueNumber !== undefined && (selected !== "EXEC" || typeof issueNumber !== "number" ||
+        !Number.isSafeInteger(issueNumber) || issueNumber < 1)) throw new DurableError(400, "invalid_exec_target");
+      const repliedIssue = selected === "EXEC" && turn.referenceMessageId
+        ? resolveReplyTargetContext(runtime.store, turn.channelId, turn.referenceMessageId, turn.allowedRepos)?.createdIssue : undefined;
+      if (repliedIssue && (repliedIssue.repository !== origin.repository || issueNumber !== undefined && issueNumber !== repliedIssue.issueNumber)) {
+        throw new DurableError(403, "reply_issue_target_mismatch");
+      }
+      const execIssue = repliedIssue?.issueNumber ?? issueNumber;
       const scopeSummary = requestText(summary);
       let workflow = origin;
       let issueTargetRepository: string | undefined;
@@ -55,10 +64,11 @@ export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: Proto
       const scope: DiscordDispatchScope = { guildId, parentChannelId, channelId, messageId, originatingRepository: origin.repository,
         originatingConfigRevision: origin.configRevision, issueTargetRepository, pullRequestNumber: pullRequestNumber as number | undefined };
       const eventKey = stableKey("discord-request", guildId, parentChannelId, channelId, messageId, authorId,
-        origin.repository, workflow.repository, issueTargetRepository ?? null, scope.pullRequestNumber ?? null, selected, scopeSummary);
+        origin.repository, workflow.repository, issueTargetRepository ?? null, scope.pullRequestNumber ?? null, selected, scopeSummary,
+        ...(execIssue === undefined ? [] : [execIssue]));
       const transactionId = stableKey("transaction", eventKey);
       const needsApproval = selected === "EXEC" && !config.instance.approverGroups[workflow.approval.approverGroup]?.discordUserIds.includes(authorId);
-      const existing = runtime.existingDiscordDispatch(transactionId);
+      const existing = runtime.existingDiscordDispatch(transactionId, eventKey);
       if (existing) return existing;
       const protocol = await resolveProtocol(workflow.repository);
       if (!protocol || !/^[a-f0-9]{40}$/.test(protocol.protocolRevision)) throw new DurableError(409, "bot_protocol_unavailable");
@@ -67,13 +77,14 @@ export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: Proto
         version: 1 as const, repository: workflow.repository, transactionId, requestId: stableKey("dispatch", transactionId),
         object: { kind: "discord_request" as const, summary: scopeSummary, targetRepository: workflow.repository,
           requester: { discordUserId: authorId, authorizationReceipt: receipt },
-          sourceMessageUrl: `https://discord.com/channels/${guildId}/${channelId}/${messageId}`, protocolRevision: protocol.protocolRevision },
+          sourceMessageUrl: `https://discord.com/channels/${guildId}/${channelId}/${messageId}`, protocolRevision: protocol.protocolRevision,
+          ...(execIssue !== undefined && { issueNumber: execIssue }) },
         route: { configRevision: workflow.configRevision },
         event: { deliveryId: messageId, eventKey, name: "discord_request", action: selected },
         authorization: needsApproval ? { source: "approval" as const, evidenceRef: stableKey("discord-exec", transactionId, 1, 1) }
           : { source: "repository-policy" as const, evidenceRef: receipt },
         description: selected === "ISSUE_CREATE" ? `为 ${issueTargetRepository} 起草 Issue 并提交明确的草案审批。\n${scopeSummary}`
-          : `${workflow.actions[selected]}\n${scope.pullRequestNumber ? `PR #${scope.pullRequestNumber}\n` : ""}${scopeSummary}`,
+          : `${workflow.actions[selected]}\n${scope.pullRequestNumber ? `PR #${scope.pullRequestNumber}\n` : ""}${execIssue ? `Issue #${execIssue}\n` : ""}${scopeSummary}`,
       };
       const envelope: DiscordDispatchEnvelope = selected === "REVIEW" ? { ...data, action: selected, role: "review" }
         : { ...data, action: selected, role: "execution" };
@@ -95,6 +106,7 @@ export function dialogueDispatchTools(service: () => ReturnType<typeof dialogueD
       parameters: { type: "object", additionalProperties: false, required: ["repository", "action", "summary"], properties: {
         repository: { type: "string" }, action: { enum: actions }, summary: { type: "string", maxLength: 1000 }, targetRepository: { type: "string" },
         pullRequestNumber: { type: "integer", minimum: 1, description: "REVIEW 明确指定的原生审查目标。" },
+        issueNumber: { type: "integer", minimum: 1, description: "EXEC 指定的 Issue 编号。回复建单完成卡时使用该卡 Issue。" },
       } }, replay: "safe", callers: ["model"],
       async execute(args, api, context) {
         try {

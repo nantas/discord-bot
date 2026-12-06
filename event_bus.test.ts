@@ -9,7 +9,7 @@ import { EventBus, openNativeEventBus, type EventBusPorts, type ReviewPort } fro
 import { createGitHubObjectReader } from "./event_github.ts";
 import { createRelayTransport, type SequencedEvent } from "./event_relay.ts";
 import { routeIssue, stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
-import type { Delivery, DeliveryAck, RouteIntent, Subscribe } from "./event_store.ts";
+import type { Delivery, DeliveryAck, GitHubDelivery, RouteIntent, Subscribe } from "./event_store.ts";
 import { openNativeState, type NativeConfig } from "./native_config.ts";
 import { normalizePointer } from "./relay/pointer.ts";
 import { createRelay } from "./relay/server.ts";
@@ -43,7 +43,7 @@ function fixture(context: TestContext, ports: Partial<EventBusPorts> = {}, workf
   const acks: number[] = [];
   const pulls: number[] = [];
   const routes: RouteIntent[] = [];
-  const deliveries: Delivery[] = [];
+  const deliveries: GitHubDelivery[] = [];
   const pending: string[] = [];
   let state = { issue: structuredClone(issueState), pull_request: structuredClone(prState) };
   let now = Date.parse(time);
@@ -79,7 +79,7 @@ function fixture(context: TestContext, ports: Partial<EventBusPorts> = {}, workf
     bus = new EventBus(database, transport, workflows, {
       readObject: async (ref) => structuredClone(state[ref.object.kind]),
       dispatch: async (intent) => { routes.push(intent); },
-      sendDelivery: async (delivery) => { deliveries.push(delivery); },
+      sendDelivery: async (delivery) => { assert.ok("pointer" in delivery); deliveries.push(delivery); },
       onPending: (operation) => { pending.push(operation); }, ...ports,
     }, () => now);
     return bus;
@@ -328,12 +328,12 @@ test("consumes a real signed relay delivery and normalizes PR issue comments", a
     "x-hub-signature-256": `sha256=${createHmac("sha256", "hmac-token").update(payload).digest("hex")}`,
     "x-github-delivery": "comment-webhook", "x-github-event": "issue_comment",
   } })).status, 202);
-  const delivered: Delivery[] = [];
+  const delivered: GitHubDelivery[] = [];
   let dispatchCalls = 0;
   const database = join(f.directory, "live.sqlite3");
   const bus = new EventBus(database, createRelayTransport(baseUrl, "unit", "pull-token"), f.workflows, {
     readObject: async () => prState,
-    sendDelivery: async (item) => { delivered.push(item); },
+    sendDelivery: async (item) => { assert.ok("pointer" in item); delivered.push(item); },
     dispatch: async () => { dispatchCalls++; },
   });
   try {

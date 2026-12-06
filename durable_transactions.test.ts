@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { ButtonStyle, DiscordAPIError, MessageFlags, MessageType, type InteractionDeferReplyOptions } from "discord.js";
 import { createMentionHandler, parseApprovalMention } from "./discord_mention.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
-import { approvalButtonDiagnostic, approvalButtons, approvalReceipt, createDurablePresentation, handleApprovalButtonInteraction, handleNoticeDetailInteraction, handleApprovalModalButton, handleApprovalModalSubmit, handleInboxCommandInteraction, approvalFailure, renderNoticePayload, parseApprovalButton, type DiscordPresentationPort } from "./durable_discord.ts";
+import { approvalButtonDiagnostic, approvalButtons, approvalReceipt, createDurablePresentation, handleApprovalButtonInteraction, handleNoticeDetailInteraction, handleApprovalModalButton, handleApprovalModalSubmit, handleInboxCommandInteraction, approvalFailure, renderNoticePayload, parseApprovalButton, resolveReplyTargetContext, type DiscordPresentationPort } from "./durable_discord.ts";
 import { formatHandoffFallback, parseHandoff, type Handoff } from "./durable_handoff.ts";
 import { isTrustedPathDirectory, openHcRunner, type DurableRunner, type RunnerLaunch, type RunnerProbe, type RunnerStart } from "./durable_runner.ts";
 import { DurableRuntime, type DurablePresentation } from "./durable_runtime.ts";
@@ -670,7 +670,7 @@ test("upgrades old approval rows and creates the independent phase handoff outbo
   assert.equal(status, 200);
   f.store.events.db.exec(`ALTER TABLE approvals DROP COLUMN handoff; ALTER TABLE approvals DROP COLUMN binding;
     ALTER TABLE transactions DROP COLUMN discord_scope; DROP TABLE phase_handoffs;
-    DROP INDEX approvals_worker_pending; DROP INDEX approvals_recovery_pending;
+    DROP INDEX approvals_worker_pending_v2; DROP INDEX approvals_recovery_pending;
     CREATE UNIQUE INDEX approvals_pending ON approvals(transactionId) WHERE receipt IS NULL AND invalidated IS NULL;`);
   assert.ok(!select(f, "PRAGMA table_info(approvals)").some(({ name }) => name === "handoff"));
   for (let pass = 0; pass < 2; pass++) {
@@ -681,8 +681,8 @@ test("upgrades old approval rows and creates the independent phase handoff outbo
     assert.equal(f.store.approval(body.approvalId)?.binding, undefined);
     assert.equal(f.store.transaction(id)?.discordScope, undefined);
     assert.deepEqual(select(f, `SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN
-      ('approvals_pending', 'approvals_worker_pending', 'approvals_recovery_pending') ORDER BY name`).map(row => row.name),
-      ["approvals_recovery_pending", "approvals_worker_pending"]);
+      ('approvals_pending', 'approvals_worker_pending', 'approvals_worker_pending_v2', 'approvals_recovery_pending') ORDER BY name`).map(row => row.name),
+      ["approvals_recovery_pending", "approvals_worker_pending_v2"]);
     assert.deepEqual(f.store.pendingPhaseHandoffs(), []);
     assert.equal(select(f, "SELECT strict FROM pragma_table_list WHERE name = 'phase_handoffs'")[0].strict, 1);
   }
@@ -2858,6 +2858,208 @@ test("issue-create callback delivers approval only for the current normalized dr
   assert.equal(newer.status, 200);
   assert.equal(f.store.approval(approval.approvalId)?.invalidated, "issue_draft_superseded");
   assert.equal(f.reads, 0, "Discord approvals never query a synthetic GitHub object number");
+});
+
+test("legacy Discord mappings and pending worker approvals survive repeat migrations", context => {
+  const f = fixture(context);
+  f.store.mapMessage("old-card", "80", "111", null, "v2");
+  f.store.events.db.exec(`ALTER TABLE discord_message_mappings DROP COLUMN target_repository;
+    ALTER TABLE discord_message_mappings DROP COLUMN issue_number;
+    DROP INDEX approvals_worker_pending_v2;
+    CREATE UNIQUE INDEX approvals_worker_pending ON approvals(transactionId)
+      WHERE scope <> 'tx-recovery' AND receipt IS NULL AND invalidated IS NULL;`);
+  const tx = f.store.admit(f.intent(), f.folder);
+  const approval = f.store.openApproval(tx, "legacy", "work", "Existing request", f.workflow.approval.approverGroup, tx.observed);
+  for (let pass = 0; pass < 2; pass++) {
+    f.reopen();
+    assert.deepEqual({ ...f.store.mapping("old-card") }, { key: "old-card", channel_id: "80", message_id: "111", thread_id: null, format_version: "v2" });
+    assert.deepEqual(select(f, "SELECT target_repository, issue_number FROM discord_message_mappings WHERE key = 'old-card'"),
+      [{ target_repository: null, issue_number: null }]);
+    assert.equal(f.store.mappedIssue("old-card", "80", "111"), undefined);
+    assert.equal(f.store.pendingApproval(tx.transactionId)?.approvalId, approval.approvalId);
+    assert.equal(select(f, `SELECT count(*) AS count FROM sqlite_schema WHERE name = 'approvals_worker_pending_v2'`)[0].count, 1);
+    assert.equal(select(f, `SELECT count(*) AS count FROM sqlite_schema WHERE name = 'approvals_worker_pending'`)[0].count, 0);
+  }
+});
+
+test("approved ISSUE_CREATE completion binds the new Issue to its card and constrains Reply EXEC", async context => {
+  const discord = fakeDiscord();
+  const f = fixture(context, false, undefined, (store, config) => {
+    config.global.discordPresentation.mode = "channel";
+    config.instance.discord.channelIds[config.workflows.get(repository.fullName)!.discordChannel] = "82";
+    return createDurablePresentation(store, config, discord.port);
+  });
+  const sibling = "sandbox/created-here";
+  f.workflow.allowedIssueTargetRepos = [sibling];
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const { transactionId: id } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, targetRepository: sibling,
+    action: "ISSUE_CREATE", summary: "Draft an Issue" });
+  await f.runtime.processOnce();
+  const token = f.launches.at(-1)!.token;
+  const post = await http(context, f);
+  const { status, body: approval } = await post("approvals", id, token, { requestId: "draft", scope: "issue-create",
+    targetRepository: sibling.toUpperCase(), draft: { title: "Draft", body: "Approved content" }, handoff: { summary: "Draft for approval" } });
+  assert.equal(status, 200);
+  await f.runtime.discordReply(approval.approvalId, approval.version, actor, { decision: "approve", evidence: "discord-interaction:7002" });
+  await f.runtime.processOnce();
+  const deliveredApproval = f.messages.find(({ message }) => message.type === "approval-decision")!.message;
+  const issueUrl = `https://github.com/${sibling.toUpperCase()}/issues/73`;
+  const progress = await post("phase", id, token, { requestId: "progress", version: f.store.transaction(id)!.version, status: "running",
+    phase: "publish", summary: "Publishing", approvalRequestId: deliveredApproval.requestId, handoff: { summary: "Publishing",
+      evidence: [{ label: "Candidate", url: issueUrl }] } });
+  assert.equal(progress.status, 200);
+  await f.runtime.processOnce();
+  const oldCard = discord.sends.at(-1)!;
+  assert.equal(resolveReplyTargetContext(f.store, oldCard.channel, oldCard.id, [repository.fullName, sibling])?.createdIssue, undefined);
+  const finish = await post("phase", id, token, { requestId: "complete", version: f.store.transaction(id)!.version, status: "completed",
+    phase: "publish", summary: "Created the Issue", handoff: { summary: "Created the Issue", evidence: [
+      { label: "Unrelated reference", url: `https://github.com/${repository.fullName}/issues/73` },
+      { label: "Lookalike", url: `https://github.com.evil.test/${sibling}/issues/72` },
+      { label: "Created", url: issueUrl },
+    ] } });
+  assert.equal(finish.status, 200);
+  discord.loseNext();
+  await f.runtime.processOnce();
+  const card = discord.sends.at(-1)!;
+  assert.notEqual(card.id, oldCard.id);
+  assert.equal(resolveReplyTargetContext(f.store, card.channel, card.id, [sibling]), undefined);
+  f.reopen();
+  await f.runtime.processOnce();
+  assert.equal(discord.sends.at(-1)?.id, card.id);
+  const completedHandoff = f.store.phaseHandoff(id)!;
+  const completedTx = f.store.transaction(id)!;
+  for (const urls of [[`https://github.com/${repository.fullName}/issues/73`],
+    [`https://github.com/${sibling}/issues/0`], [`https://github.com/${sibling}/issues/9007199254740992`],
+    [`https://github.com/${sibling}/issues/73`, `https://github.com/${sibling}/issues/74`]]) {
+    const handoff = { summary: "Potentially ambiguous result", evidence: urls.map(url => ({ label: "Issue", url })) };
+    assert.equal(f.store.completedIssue(completedTx, { ...completedHandoff, handoff }), undefined);
+  }
+  assert.deepEqual(f.store.mappedIssue(completedHandoff.handoffKey, card.channel, card.id), { repository: sibling, issueNumber: 73 });
+  assert.equal(resolveReplyTargetContext(f.store, card.channel, card.id, [repository.fullName]), undefined);
+  assert.equal(resolveReplyTargetContext(f.store, "other-channel", card.id, [sibling]), undefined);
+  const reply = resolveReplyTargetContext(f.store, card.channel, card.id, [sibling]);
+  assert.equal(reply?.repository, sibling);
+  assert.deepEqual(reply?.object, { kind: "issue", number: 73, title: null });
+  assert.deepEqual(reply?.createdIssue, { repository: sibling, issueNumber: 73 });
+  assert.equal(reply?.transaction, undefined);
+  const dispatcher = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const turn = { ...dialogueTurn([repository.fullName, sibling]), referenceMessageId: card.id, messageId: "804" };
+  const args = { action: "EXEC", summary: "Add a repro detail" };
+  await assert.rejects(dispatcher.dispatch(turn, { ...args, repository: sibling }), /repository_out_of_scope/);
+  await assert.rejects(dispatcher.dispatch(turn, { ...args, repository: repository.fullName }), /reply_issue_target_mismatch/);
+  f.config.workflows.set(sibling, { ...f.workflow, repository: sibling });
+  await assert.rejects(dispatcher.dispatch(turn, { ...args, repository: sibling, issueNumber: 74 }), /reply_issue_target_mismatch/);
+  const result = await dispatcher.dispatch(turn, { ...args, repository: sibling });
+  const envelope = f.store.transaction(result.transactionId)?.envelope;
+  assert.equal(envelope?.repository, sibling);
+  assert.equal(envelope?.object.kind === "discord_request" && envelope.object.issueNumber, 73);
+});
+
+test("EXEC issue supplements use the active primary session, preserve approvals, and survive a lost ACK", async context => {
+  const f = fixture(context);
+  f.issue = { ...issueState, stage: "ready", labels: ["type:tooling"] };
+  const { id, token } = await f.launch();
+  assert.equal(f.store.transaction(id)?.envelope.action, "EXEC");
+  const makeDispatcher = () => dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  let dispatcher = makeDispatcher();
+  const args = { repository: repository.fullName, action: "EXEC", issueNumber: issue.object.number, summary: "Record the extra evidence" };
+  const trustedTurn = dialogueTurn();
+  const untrustedTurn = { ...dialogueTurn([repository.fullName], "63"), messageId: "804" };
+  const [direct, replay] = await Promise.all([dispatcher.dispatch(trustedTurn, args), dispatcher.dispatch(trustedTurn, args)]);
+  assert.deepEqual(direct, { transactionId: id, action: "EXEC", disposition: "merged" });
+  assert.deepEqual(replay, direct);
+  const post = await http(context, f);
+  const active = f.store.transaction(id)!;
+  const premature = await post("phase", id, token, { requestId: "finish", phase: "done", status: "completed", version: active.version, summary: "Done" });
+  assert.deepEqual(premature, { status: 409, body: { error: "discord_supplement_pending" } });
+  const workerGate = await post("approvals", id, token, { requestId: "work-approval", scope: "work", question: "May I proceed?" });
+  assert.equal(workerGate.status, 200);
+  const held = await dispatcher.dispatch(untrustedTurn, args);
+  assert.deepEqual(held, { transactionId: id, action: "EXEC", disposition: "pending-approval", approvalId: held.approvalId });
+  assert.ok(held.approvalId);
+  assert.equal(f.store.pendingApproval(id)?.approvalId, workerGate.body.approvalId);
+  assert.equal(f.store.events.pendingDeliveries().length, 1);
+  assert.deepEqual(await dispatcher.dispatch(untrustedTurn, args), held);
+  await assert.rejects(f.runtime.discordReply(held.approvalId, 1, { ...actor, id: "63" }, { decision: "approve", evidence: "untrusted" }), /invalid_approver/);
+  await f.runtime.discordReply(held.approvalId, 1, actor, { decision: "approve", evidence: "discord-interaction:7003" });
+  assert.equal(f.store.transaction(id)?.status, "waiting-approval");
+  assert.equal(f.store.pendingApproval(id)?.approvalId, workerGate.body.approvalId);
+  assert.equal(select(f, "SELECT count(*) AS count FROM transactions")[0].count, 1);
+  assert.equal(select(f, "SELECT count(*) AS count FROM event_deliveries")[0].count, 2);
+  const reads = f.reads;
+  f.failSend = true;
+  await f.bus.processOnce();
+  const first = f.messages.at(-1)!;
+  assert.equal(first.terminal, f.store.transaction(id)?.terminalName);
+  assert.equal(first.message.type, "event-delivery");
+  assert.equal(first.message.transactionId, id);
+  assert.equal(first.message.role, active.role);
+  assert.equal(first.message.sessionId, active.sessionId);
+  assert.equal(first.message.generation, active.generation);
+  f.reopen();
+  f.advance(60_000);
+  dispatcher = makeDispatcher();
+  await f.runtime.processOnce();
+  await f.bus.processOnce();
+  assert.deepEqual(f.messages.at(-1), first);
+  const { deliveryId, eventKey, deliveryRequestId } = first.message;
+  const recoveredPost = await http(context, f);
+  const ack = await recoveredPost("deliveries/ack", id, token, { requestId: "acked", deliveryId, eventKey, deliveryRequestId });
+  assert.equal(ack.status, 200);
+  await f.bus.processOnce();
+  const second = f.messages.at(-1)!.message;
+  assert.notEqual(second.deliveryRequestId, deliveryRequestId);
+  const supplement = second.supplement as { authorization: object; object: { issueNumber: number; summary: string } };
+  assert.deepEqual(supplement.authorization, { source: "approval", evidenceRef: held.approvalId });
+  assert.equal(supplement.object.issueNumber, issue.object.number);
+  assert.equal(supplement.object.summary, args.summary);
+  assert.equal(f.reads, reads);
+  assert.deepEqual(await dispatcher.dispatch(trustedTurn, args), direct);
+  assert.equal(f.launches.length, 1);
+});
+
+test("EXEC with an explicit Issue dispatches once with a frozen Issue target and existing orange gates", async context => {
+  const discord = fakeDiscord();
+  const f = fixture(context, false, undefined, (store, config) => createDurablePresentation(store, config, discord.port));
+  const dispatcher = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const args = { repository: repository.fullName, action: "EXEC", summary: "Add requested context" };
+  for (const invalid of [0, -5, 2.5, "7", Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(dispatcher.dispatch(dialogueTurn(), { ...args, issueNumber: invalid }), /invalid_exec_target/);
+  }
+  await assert.rejects(dispatcher.dispatch(dialogueTurn(), { ...args, action: "REVIEW", issueNumber: 7 }), /invalid_exec_target/);
+  await assert.rejects(dispatcher.dispatch(dialogueTurn(), { ...args, repository: "other/repo", issueNumber: 7 }), /repository_out_of_scope/);
+  const requests = [{ ...args, issueNumber: 702 }, { ...args, issueNumber: 703 }];
+  const [direct, held] = await Promise.all([dispatcher.dispatch(dialogueTurn(), requests[0]),
+    dispatcher.dispatch(dialogueTurn([repository.fullName], "63"), requests[1])]);
+  assert.equal(direct.disposition, "dispatched");
+  assert.equal(direct.approvalId, undefined);
+  assert.equal(held.disposition, "dispatched");
+  assert.ok(held.approvalId);
+  assert.equal(f.store.transaction(direct.transactionId)?.status, "queued");
+  assert.equal(f.store.transaction(held.transactionId)?.status, "waiting-approval");
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.launches[0].tx.transactionId, direct.transactionId);
+  const card = discord.sends.find(({ components }) => components?.[0].components.some(button => button.custom_id.includes(held.approvalId!)));
+  assert.match(card?.content ?? "", /Issue #703/);
+  await f.runtime.discordReply(held.approvalId, 1, actor, { decision: "approve", evidence: "discord-interaction:7004" });
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 2);
+  for (const [index, launch] of f.launches.entries()) {
+    assert.equal(launch.tx.envelope.object.kind, "discord_request");
+    if (launch.tx.envelope.object.kind !== "discord_request") throw new Error("unexpected_fixture_object");
+    assert.equal(launch.tx.envelope.object.issueNumber, requests[index].issueNumber);
+    assert.equal(launch.tx.envelope.object.summary, args.summary);
+  }
+  f.issue = { ...issueState, stage: "ready", labels: ["type:tooling"], scopeFingerprint: "frozen-scope" };
+  const webhook = f.intent({ repository, object: { kind: "issue", number: requests[0].issueNumber } });
+  assert.equal(webhook.envelope?.action, "EXEC");
+  await assert.rejects(f.runtime.dispatch(webhook, f.workflow), /issue_exec_active/);
+  assert.equal(f.store.transaction(webhook.envelope!.transactionId), undefined);
+  const additional = await dispatcher.dispatch({ ...dialogueTurn(), messageId: "805" }, { ...requests[0], summary: "One more detail" });
+  assert.deepEqual(additional, { transactionId: direct.transactionId, action: "EXEC", disposition: "merged" });
+  assert.equal(select(f, "SELECT count(*) AS count FROM transactions")[0].count, 2);
+  assert.equal(f.reads, 0);
 });
 
 test("Discord decision redelivery after Phase progress preserves worker approval receipts", async (context) => {

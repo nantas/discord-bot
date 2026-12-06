@@ -50,6 +50,7 @@ export type DiscordRequest = {
   requester: { discordUserId: string; authorizationReceipt: string };
   sourceMessageUrl: string;
   protocolRevision: string;
+  issueNumber?: number;
 };
 export type DiscordRequestRef = { repository: { id: 0; fullName: string }; object: { kind: "discord_request"; number: 0; sourceMessageUrl: string } };
 export type TransactionRef = ObjectRef | DiscordRequestRef;
@@ -79,6 +80,7 @@ export function validDiscordDispatch(envelope: DiscordDispatchEnvelope) {
   const { action, role, object, route } = envelope;
   return ["CONSULT", "REVIEW", "EXEC", "ISSUE_CREATE"].includes(action) && role === (action === "REVIEW" ? "review" : "execution") &&
     object.targetRepository === envelope.repository && object.summary.trim() && object.requester.authorizationReceipt.trim() &&
+    (object.issueNumber === undefined || action === "EXEC" && Number.isSafeInteger(object.issueNumber) && object.issueNumber > 0) &&
     /^[1-9][0-9]*$/.test(object.requester.discordUserId) && /^https:\/\/discord\.com\/channels\/[1-9][0-9]*\/[1-9][0-9]*\/[1-9][0-9]*$/.test(object.sourceMessageUrl) &&
     /^[a-f0-9]{40}$/.test(object.protocolRevision) && Object.keys(route).length === 1 && route.configRevision.trim();
 }
