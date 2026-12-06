@@ -128,9 +128,9 @@ const pointerRepo = (column: string, path = "$") => boundedText(jsonPath(column,
 const pointerObject = (column: string, path = "$") => boundedText(jsonPath(column, `${path}.object`));
 
 function visibleTransactionRows(db: DatabaseSync, columns: string) {
-  const rows = (comparison: "=" | "<>") => db.prepare(`SELECT ${columns} FROM transactions WHERE status ${comparison} 'completed'
+  const rows = (comparison: "IN" | "NOT IN") => db.prepare(`SELECT ${columns} FROM transactions WHERE status ${comparison} ('completed', 'cancelled')
     ORDER BY updated_at DESC, transactionId LIMIT 100`).all();
-  return [...rows("<>"), ...rows("=")].sort((left, right) => Number(right.updatedAt) - Number(left.updatedAt) ||
+  return [...rows("NOT IN"), ...rows("IN")].sort((left, right) => Number(right.updatedAt) - Number(left.updatedAt) ||
     Buffer.compare(Buffer.from(String(left.transactionId)), Buffer.from(String(right.transactionId))));
 }
 
@@ -547,7 +547,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     const observed = new Map<string, TranscriptRevision>();
     if (db && hasTable(db, "transactions")) {
       const workers = db.prepare(`SELECT transactionId, workspace, piSession FROM transactions
-        WHERE status <> 'completed' OR transactionId IN (SELECT transactionId FROM transactions WHERE status = 'completed'
+        WHERE status NOT IN ('completed', 'cancelled') OR transactionId IN (SELECT transactionId FROM transactions WHERE status IN ('completed', 'cancelled')
           ORDER BY updated_at DESC, transactionId LIMIT 100) ORDER BY transactionId`).all() as Worker[];
       let buffer: Buffer | undefined;
       for (const worker of workers) {
@@ -748,8 +748,8 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
   function transactions(status: TransactionFilter, { cursor, limit }: Page) {
     const db = eventDb();
     if (!db || !hasTable(db, "transactions")) return { items: [], nextCursor: null, hasMore: false };
-    const predicates = { all: "1", active: "t.status <> 'completed'", running: "t.status = 'running'", queued: "t.status = 'queued'",
-      waiting: "t.status IN ('waiting-approval', 'waiting-human')", completed: "t.status = 'completed'" };
+    const predicates = { all: "1", active: "t.status NOT IN ('completed', 'cancelled')", running: "t.status = 'running'", queued: "t.status = 'queued'",
+      waiting: "t.status IN ('waiting-approval', 'waiting-human', 'waiting-external')", completed: "t.status = 'completed'" };
     const effects = discordEffects("e");
     const rows = orderedRows(db, `t.rowid AS pageKey, t.transactionId, t.repository, t.object_kind AS objectKind,
       t.object_number AS objectNumber, t.phase, t.status, t.terminal, t.terminalName, t.generation,

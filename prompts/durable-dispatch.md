@@ -16,7 +16,11 @@
 
 - 当前事务需要人类答复才继续时，向 `/v1/callbacks/approvals` 提交 `scope` 和 `handoff`，等待原事务收到 `approve`、`reject`、`choice` 或 `reply`。决议落盘后确认接收，并回源复核对象和授权再继续。
 - 收到 `event-delivery` 中的 `supplement` 时，按 `deliveryRequestId` 去重，核对目标仓、Issue 与当前事务。持久接收后用 `/v1/callbacks/deliveries/ack` 确认，按当前事务的动作、授权和目标仓剧本处理补充。需要新增业务授权时沿现有门禁升级。
-- 已登记订阅、保持 `running` 等待外部事件，或以 `completed` 结束事务时，向 `/v1/callbacks/phase` 提交对应状态和 `handoff`。完成前确认待投递的补充，结清副作用与待确认审批，按领域流程撤销已结束的订阅。
+- 等待已订阅的外部事件时，先登记订阅，再向 `/v1/callbacks/phase` 提交 `status: "waiting-external"`。收到事件后原会话会按需恢复。
+- 因阻塞或缺少上下文需要人工介入时，提交 `status: "waiting-human"`，带上 `waitingReason` 和 `handoff`。
+- 结束事务时提交 `status: "completed"` 和 `handoff`。完成前确认待投递的补充，结清副作用与待确认审批，按领域流程撤销已结束的订阅。
+
+停靠或完成提交成功后，控制面释放执行槽并关闭终端。仍为 `running` 且没有活跃子终端时结束回合，宽限过后会自动转为 `waiting-human`，原因是 `runner_unclosed_turn`。
 
 ## 本机回调与写入护栏
 

@@ -55,6 +55,8 @@ Relay 的 Release 指针保留 ID、tag 和发布时间。控制面使用仓级�
 
 ## Bucket conversation 与 Active Ledger
 
+生命周期分为三层。Active Ledger 持久保存逻辑事务，其数量独立于执行并发。Herdr 与 Pi 按需启动，仅在事务运行期间占用执行名额。对话与治理使用 `Asia/Shanghai` 自然窗口 `00:00–08:00`、`08:00–12:00`，以及 `12:00–24:00` 每两小时一窗。窗口切换时清理已退出终端和孤儿资源，并按频道汇总需要人介入的未完成事务。新窗口首次互动注入未完成事务摘要。自然窗口协调与摘要投递由后续 Bucket 工作接入。 [#64](https://github.com/nantas/discord-bot/issues/64)
+
 ### 连续控制面总账
 
 `events.sqlite3` 中的 `bucket_entry_outbox` 演进为连续总账，是历史检索与 Web 时间线的唯一事实来源。在同一笔业务提交中按稳定语义键持久化条目，保留事件时间、分类、可空的事务 ID 和脱敏摘要，并在已知时写入 `repository`、`channel_id`、`object_kind`、`object_number`。Discord 呈现条目在取得发送或编辑收据后可见。迟到事件保留原事件时间。新条目停止向全局 `utc-hour` Pi Durable 会话双写。SQLite FTS5 索引从总账的已提交、可见条目重建，检索通过只读接口执行，索引不承担事实存储职责。SQLite 升级保留旧库数据并可重复运行。 [#34 决策](https://github.com/nantas/discord-bot/issues/34#issuecomment-7434108496) · [#30 决策](https://github.com/nantas/discord-bot/issues/30#issuecomment-7434108594)
@@ -63,7 +65,7 @@ Relay 的 Release 指针保留 ID、tag 和发布时间。控制面使用仓级�
 
 ### 事务工作区的保留与回收
 
-控制面保留未完成事务的隔离 Git 工作树，包括 `waiting-human` 事务。进入 `completed` 的 SQLite 提交同时写入 `worktree_cleanup_queue`，重启后继续处理持久待办。后台回收先清理终端，再检查工作区占用、Git 归属、工作区状态及提交可达性。通过检查后移除事务工作树及对应的本地 `durable/<12 位十六进制>` 分支。遇到活动终端或暂时不可用时退避重试，安全条件不符时保留工作区和队列阻塞原因。事务历史及完成状态独立于回收结果。 [回收协议](control-execution-protocol.md#事务工作树回收)
+控制面保留未完成事务的隔离 Git 工作树，包括 `waiting-human` 事务。进入 `completed` 或 `cancelled` 的 SQLite 提交同时写入 `worktree_cleanup_queue`，重启后继续处理持久待办。后台回收先清理终端，再检查工作区占用、Git 归属、工作区状态及提交可达性。通过检查后移除事务工作树及对应的本地 `durable/<12 位十六进制>` 分支。遇到活动终端或暂时不可用时退避重试，安全条件不符时保留工作区和队列阻塞原因。事务历史及完成状态独立于回收结果。 [回收协议](control-execution-protocol.md#事务工作树回收)
 
 ### 频道对话 Bucket
 

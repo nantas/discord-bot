@@ -7,6 +7,10 @@ export type BucketCategory = "route" | "dispatch" | "phase" | "blocker" | "recov
 export type BucketEntry = {
   category: BucketCategory;
   transactionId: string | null;
+  generation?: number;
+  sessionId?: string;
+  piSession?: string;
+  terminal?: string | null;
   eventTime: string;
   text: string;
   truncated?: true;
@@ -32,7 +36,8 @@ export const ledgerTime = (column: string) =>
 
 export const ledgerHour = (column: string) => `strftime('%Y-%m-%dT%H:00:00Z', ${ledgerTime(column)} / 1000.0, 'unixepoch')`;
 
-const indexText = (column: string) => ledgerField(column, "text");
+const indexText = (column: string) => `concat_ws(' ', ${ledgerField(column, "text")}, ${ledgerField(column, "generation")},
+  ${ledgerField(column, "sessionId")}, ${ledgerField(column, "piSession")}, ${ledgerField(column, "terminal")})`;
 const populateIndex = `INSERT INTO bucket_entry_fts(rowid, text)
   SELECT rowid, ${indexText("payload")} FROM bucket_entry_outbox WHERE ready = 1`;
 
@@ -44,6 +49,11 @@ export function migrateBucketLedger(db: DatabaseSync) {
   }
   const indexExists = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'bucket_entry_fts'").get();
   const time = ledgerTime("payload");
+  const trigger = db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'bucket_ledger_insert'").get();
+  if (typeof trigger?.sql === "string" && !trigger.sql.includes("$.sessionId")) {
+    // Historical rows have no session fields, so their existing terms remain valid.
+    db.exec("DROP TRIGGER IF EXISTS bucket_ledger_insert; DROP TRIGGER IF EXISTS bucket_ledger_update");
+  }
   db.exec(`
     CREATE INDEX IF NOT EXISTS bucket_ledger_time ON bucket_entry_outbox(${time}) WHERE ready = 1;
     CREATE INDEX IF NOT EXISTS bucket_ledger_hour ON bucket_entry_outbox(${ledgerHour("payload")}) WHERE ready = 1;

@@ -5,6 +5,7 @@ import { rebuildBucketLedgerIndex, type BucketCategory } from "./bucket_entries.
 import { issueFingerprint, stableKey, validDiscordDispatch, type DiscordDispatchEnvelope, type DiscordRequestState, type DispatchEnvelope, type ObjectRef, type ObjectState, type TransactionRef } from "./event_router.ts";
 import type { EventStore, ReviewReceipt, ReviewRef, RouteIntent, Target } from "./event_store.ts";
 import { truncateHandoffText, type Handoff } from "./durable_handoff.ts";
+import type { LifecycleState, QueueBlockReason, RunnerObservation } from "./durable_lifecycle.ts";
 import type { RunnerCleanupMode, RunnerCleanupObservation, RunnerCleanupTarget } from "./durable_runner.ts";
 
 // SQLite uses this identity for phase cards across daily threads. Other notice kinds keep their own slots.
@@ -20,8 +21,11 @@ const openAction = `disposition = 'action' AND json_extract(last_notice_json,'$.
 
 export const callbackScopes = ["phase", "subscriptions", "deliveries/ack", "approvals", "heartbeat"] as const;
 export type Scope = typeof callbackScopes[number];
-export type Status = "queued" | "running" | "waiting-approval" | "waiting-human" | "completed";
-export type Transaction = Target & {
+export type Status = "queued" | "running" | "waiting-approval" | "waiting-external" | "waiting-human" | "completed" | "cancelled";
+export const terminalStatus = (status: Status) => status === "completed" || status === "cancelled";
+export type Transaction = Target & LifecycleState & {
+  hcObservedAt: number | null;
+  readyAt: number; queueOrder: number; resuming: boolean; queueBlockReason: QueueBlockReason | null; queuePosition: number | null;
   objectTitle: string | null;
   discordScope?: DiscordDispatchScope;
   requestId: string; envelope: DispatchEnvelope; ref: TransactionRef; observed: ObjectState | DiscordRequestState;
@@ -60,7 +64,7 @@ export type Effect = { key: string; transactionId: string | null; kind: string; 
   message_summary: string | null };
 export type DiscordMapping = { format_version?: "legacy" | "v2"; channel_id: string; message_id: string; thread_id: string | null };
 export type ReviewReconciliation = { key: string; reviewKey: string; result: ReviewReceipt | "absent" };
-type RunnerCrashReceipt = { exitCode: number; generation: number; version: number; terminal: string; consecutiveCrashes: number };
+type RunnerCrashReceipt = { exitCode?: number; generation: number; version: number; terminal: string; consecutiveCrashes: number };
 type Lease = { owner: string; generation: number; lease_until: number; counts_slot: number };
 type RunnerCleanupEntry = RunnerCleanupTarget & {
   id: number; transactionId: string; generation: number; role: "primary" | "review"; mode: RunnerCleanupMode; attempts: number;
@@ -70,9 +74,9 @@ type WorktreeCleanupOutcome = { status: "removed" } | { status: "blocked"; reaso
 
 const worktreeCleanupEligible = `q.status = 'pending' AND q.next_attempt_at <= ?
   AND EXISTS (SELECT 1 FROM transactions t WHERE t.transactionId = q.transactionId
-    AND t.status = 'completed' AND t.workspace = q.workspace)
+    AND t.status IN ('completed', 'cancelled') AND t.workspace = q.workspace)
   AND NOT EXISTS (SELECT 1 FROM runner_cleanup_queue r WHERE r.transactionId = q.transactionId OR r.workspace = q.workspace)
-  AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.workspace = q.workspace AND t.status <> 'completed')
+  AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.workspace = q.workspace AND t.status NOT IN ('completed', 'cancelled'))
   AND NOT EXISTS (SELECT 1 FROM transaction_review_sessions s WHERE s.transactionId = q.transactionId)`;
 
 export class DurableError extends Error {
@@ -150,6 +154,12 @@ export class DurableStore {
         attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS worktree_cleanup_due ON worktree_cleanup_queue(status, next_attempt_at);
+      CREATE TABLE IF NOT EXISTS transaction_sessions (
+        launch_key TEXT PRIMARY KEY, transactionId TEXT NOT NULL REFERENCES transactions(transactionId), generation INTEGER NOT NULL,
+        role TEXT NOT NULL, sessionId TEXT NOT NULL, piSession TEXT, terminal TEXT, terminalName TEXT,
+        started_at INTEGER NOT NULL, closed_at INTEGER, close_reason TEXT
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS transaction_sessions_history ON transaction_sessions(transactionId, generation, started_at);
       CREATE TABLE IF NOT EXISTS transaction_review_sessions (
         transactionId TEXT PRIMARY KEY REFERENCES transactions(transactionId), generation INTEGER NOT NULL,
         sessionId TEXT NOT NULL, terminal TEXT, pr_number INTEGER NOT NULL
@@ -282,6 +292,30 @@ export class DurableStore {
           UPDATE transaction_leases SET counts_slot = 0 WHERE transactionId IN
             (SELECT transactionId FROM transactions WHERE status = 'waiting-approval');`);
       }
+      const transactionColumns = new Set(events.db.prepare("PRAGMA table_info(transactions)").all().map(({ name }) => name));
+      for (const [name, type] of Object.entries({ last_progress_at: "INTEGER", stalled_since: "INTEGER", stall_reason: "TEXT",
+        ready_at: "INTEGER", resuming: "INTEGER NOT NULL DEFAULT 0", queue_block_reason: "TEXT", queue_position: "INTEGER",
+        hc_state: "TEXT", hc_status: "TEXT", hc_turn: "TEXT", hc_active_children: "INTEGER",
+        hc_finished_children: "TEXT", hc_observed_at: "INTEGER" })) {
+        if (!transactionColumns.has(name)) events.db.exec(`ALTER TABLE transactions ADD COLUMN ${name} ${type}`);
+      }
+      if (!transactionColumns.has("last_progress_at")) {
+        events.db.exec(`UPDATE transactions SET last_progress_at = updated_at, ready_at = updated_at;
+          INSERT INTO transaction_sessions (launch_key, transactionId, generation, role, sessionId, piSession, terminal, terminalName,
+            started_at, closed_at, close_reason)
+          SELECT 'legacy:' || transactionId, transactionId, generation, role, sessionId, piSession, terminal, terminalName,
+            updated_at, CASE WHEN status = 'completed' THEN updated_at END, CASE WHEN status = 'completed' THEN status END
+          FROM transactions WHERE terminal IS NOT NULL;
+          INSERT INTO transaction_sessions (launch_key, transactionId, generation, role, sessionId, terminal, terminalName, started_at)
+          SELECT 'legacy-review:' || s.transactionId, s.transactionId, s.generation, 'review', s.sessionId, s.terminal, s.terminalName, t.updated_at
+          FROM transaction_review_sessions s JOIN transactions t USING(transactionId);
+          UPDATE transaction_leases SET counts_slot = 0 WHERE counts_slot <> 0 AND (lease_until <= ${Math.trunc(this.now())}
+            OR transactionId IN (SELECT transactionId FROM transactions WHERE status <> 'running'));`);
+        for (const tx of this.active()) {
+          if (tx.status.startsWith("waiting-")) this.parkRunners(tx, tx.waitingReason ?? tx.status);
+          if (tx.status === "running" && this.recordedRunnerExit(tx)) this.markQueued(tx.transactionId, tx.nextProbe);
+        }
+      }
       const columns = events.db.prepare("PRAGMA table_info(transaction_effects)").all();
       if (!columns.some(({ name }) => name === "message_summary")) {
         events.db.exec("ALTER TABLE transaction_effects ADD COLUMN message_summary TEXT");
@@ -378,13 +412,13 @@ export class DurableStore {
       const session = randomUUID();
       const inserted = this.run(`INSERT INTO transactions (transactionId, requestId, envelope, repository, repository_id,
         object_kind, object_number, head_sha, observed, phase, status, version, checkpoint, role, sessionId, generation,
-        workspace, piSession, terminal, terminalName, replayAfter, waitingReason, summary, nextProbe, updated_at, discord_scope)
+        workspace, piSession, terminal, terminalName, replayAfter, waitingReason, summary, nextProbe, updated_at, discord_scope, ready_at, last_progress_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'dispatch', ?,
-        1, NULL, ?, ?, 1, ?, ?, NULL, NULL, ?, NULL, ?, 0, ?, ?) ON CONFLICT DO NOTHING`, transactionId, requestId,
+        1, NULL, ?, ?, 1, ?, ?, NULL, NULL, ?, NULL, ?, 0, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, transactionId, requestId,
       JSON.stringify(envelope), envelope.repository.toLowerCase(), repositoryId, envelope.object.kind,
       "number" in envelope.object ? envelope.object.number : 0, "headSha" in envelope.object ? envelope.object.headSha : null, JSON.stringify(state),
       hold ? "waiting-approval" : "queued", role, session, workspace, session, this.events.cursor().persisted,
-      envelope.description, this.now(), scope ? JSON.stringify(scope) : null);
+      envelope.description, this.now(), scope ? JSON.stringify(scope) : null, this.now(), this.now());
       if ((inserted || state.kind !== "discord_request") && state.title != null) this.run("UPDATE transactions SET object_title = ? WHERE transactionId = ?", state.title, transactionId);
       if (inserted) {
         this.updateLedger(transactionId);
@@ -400,12 +434,14 @@ export class DurableStore {
 
   transaction(id: string): Transaction | undefined {
     // Approval decisions can advance without changing the worker's Phase version.
-    const row = this.get(`SELECT transactions.*, (SELECT coalesce(sum(version), 0) FROM approvals
+    const row = this.get(`SELECT transactions.*, transactions.rowid AS queueOrder, (SELECT coalesce(sum(version), 0) FROM approvals
       WHERE approvals.transactionId = transactions.transactionId) AS approvalRevision
       FROM transactions WHERE transactionId = ?`, id);
     if (!row) return;
     const envelope = decode<DispatchEnvelope>(row.envelope);
     return { ...row, objectTitle: row.object_title, envelope, observed: decode(row.observed),
+      lastProgressAt: row.last_progress_at, stalledSince: row.stalled_since, stallReason: row.stall_reason, hcObservedAt: row.hc_observed_at,
+      readyAt: row.ready_at, resuming: row.resuming === 1, queueBlockReason: row.queue_block_reason, queuePosition: row.queue_position,
       discordScope: row.discord_scope ? decode<DiscordDispatchScope>(row.discord_scope) : undefined,
       ref: { repository: { id: row.repository_id as number, fullName: row.repository as string },
         object: envelope.object.kind === "discord_request" ? { kind: "discord_request", number: 0, sourceMessageUrl: envelope.object.sourceMessageUrl }
@@ -425,7 +461,7 @@ export class DurableStore {
     const discordNumber = kind === "issue" ? "json_extract(envelope, '$.object.issueNumber')"
       : "coalesce(json_extract(envelope, '$.object.pullRequestNumber'), json_extract(discord_scope, '$.pullRequestNumber'))";
     const row = this.get(`SELECT transactionId FROM transactions
-      WHERE repository = ? AND status <> 'completed' AND (json_extract(envelope, '$.action') = 'CONSULT') = ?
+      WHERE repository = ? AND status NOT IN ('completed', 'cancelled') AND (json_extract(envelope, '$.action') = 'CONSULT') = ?
         AND (? = 0 OR status <> 'waiting-human')
         AND ((object_kind = ? AND object_number = ?) OR (object_kind = 'discord_request' AND ${discordNumber} = ?))
       ORDER BY (json_extract(envelope, '$.action') = 'EXEC') DESC, rowid LIMIT 1`,
@@ -454,7 +490,7 @@ export class DurableStore {
 
   private updateLedger(id: string): void {
     const tx = this.transaction(id)!;
-    if (tx.status === "completed") this.run("DELETE FROM active_ledger WHERE transactionId = ?", id);
+    if (terminalStatus(tx.status)) this.run("DELETE FROM active_ledger WHERE transactionId = ?", id);
     else this.run(`INSERT INTO active_ledger VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(transactionId) DO UPDATE SET
       phase = excluded.phase, status = excluded.status, waiting_reason = excluded.waiting_reason, summary = excluded.summary,
       session_binding = excluded.session_binding, version = excluded.version, updated_at = excluded.updated_at`,
@@ -473,9 +509,11 @@ export class DurableStore {
   ledger() { return DurableStore.readLedger(this.events.db); }
 
   private bucketEntry(key: string, category: BucketCategory, transactionId: string, text: string,
-    eventTime = new Date(this.now()).toISOString()) {
+    eventTime = new Date(this.now()).toISOString(), session?: Pick<Transaction, "generation" | "sessionId" | "piSession" | "terminal">) {
     const row = this.get("SELECT repository, object_kind, object_number FROM transactions WHERE transactionId = ?", transactionId)!;
-    this.events.queueBucketEntry({ key, category, transactionId, text, eventTime,
+    this.events.queueBucketEntry({ key, category, transactionId, text, eventTime, ...session && {
+      generation: session.generation, sessionId: session.sessionId, piSession: session.piSession, terminal: session.terminal,
+    },
       repository: row.repository as string, objectKind: row.object_kind as string, objectNumber: row.object_number as number });
   }
 
@@ -485,32 +523,40 @@ export class DurableStore {
     handoff: Handoff | null = null) {
     return this.events.atomic(() => {
       const changed = this.run(`UPDATE transactions SET phase = ?, status = ?, summary = ?, checkpoint = ?, waitingReason = ?,
-        version = version + 1, updated_at = ? WHERE transactionId = ? AND version = ? AND status <> 'completed'`,
-      phase, status, summary, checkpoint, reason, this.now(), tx.transactionId, tx.version);
+        version = version + 1, updated_at = ?, last_progress_at = ?, stalled_since = NULL, stall_reason = NULL,
+        queue_position = NULL, queue_block_reason = NULL
+        WHERE transactionId = ? AND version = ? AND generation = ? AND status NOT IN ('completed', 'cancelled')`,
+      phase, status, summary, checkpoint, reason, this.now(), this.now(), tx.transactionId, tx.version, tx.generation);
       if (!changed) throw new DurableError(409, "transaction_changed");
-      if (phase !== tx.phase || status === "completed") {
+      if (status === "queued" && tx.status !== "queued") {
+        this.run("UPDATE transactions SET ready_at = ?, resuming = 1, nextProbe = 0 WHERE transactionId = ?", this.now(), tx.transactionId);
+      }
+      if (status !== "running") {
+        this.run("UPDATE transaction_leases SET counts_slot = 0 WHERE transactionId = ? AND counts_slot = 1", tx.transactionId);
+        if (tx.status === "running" || terminalStatus(status)) this.parkRunners(tx, reason ?? status);
+      }
+      if (phase !== tx.phase || terminalStatus(status)) {
         this.run(`${resolveActionSlot}
           WHERE ${openAction} AND json_extract(last_notice_json,'$.transactionId') = ?
           AND json_extract(last_notice_json,'$.phase') <> ?`, tx.transactionId, phase);
       }
       const category = status === "waiting-human" ? "blocker" : tx.status === "waiting-human" ? "recovery" : "phase";
       this.bucketEntry(`phase:${tx.transactionId}:${tx.generation}:${tx.version + 1}`, category, tx.transactionId,
-        `${phase} · ${status}\n${[summary, reason].filter(Boolean).join("\n")}`);
+        `${phase} · ${status}\n${[summary, reason].filter(Boolean).join("\n")}`, undefined, status.startsWith("waiting-") || terminalStatus(status) ? tx : undefined);
       if (handoff) {
         const key = `phase-handoff:${tx.transactionId}:${tx.version + 1}`;
         this.run(`INSERT INTO phase_handoffs VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
           key, tx.transactionId, tx.generation, tx.version + 1, phase, status, JSON.stringify(handoff), this.now());
-        this.bucketEntry(key, "phase", tx.transactionId, `交接 · ${phase} · ${status}\n${handoff.summary}`);
+        this.bucketEntry(key, "phase", tx.transactionId, `交接 · ${phase} · ${status}\n${handoff.summary}`, undefined, tx);
       }
-      if (status === "completed") {
-        this.queueClosedRunners(tx, "completed");
+      if (terminalStatus(status)) {
         const now = this.now();
         this.run(`INSERT INTO worktree_cleanup_queue (transactionId, workspace, reason, next_attempt_at, created_at, updated_at)
-          SELECT transactionId, workspace, 'completed', ?, ?, ? FROM transactions WHERE transactionId = ? AND workspace <> ''`, now, now, now, tx.transactionId);
-        const invalidated = this.events.db.prepare(`UPDATE approvals SET invalidated = 'transaction_completed', version = version + 1
-          WHERE transactionId = ? AND receipt IS NULL AND invalidated IS NULL RETURNING approvalId, version`).all(tx.transactionId);
+          SELECT transactionId, workspace, ?, ?, ?, ? FROM transactions WHERE transactionId = ? AND workspace <> ''`, status, now, now, now, tx.transactionId);
+        const invalidated = this.events.db.prepare(`UPDATE approvals SET invalidated = ?, version = version + 1
+          WHERE transactionId = ? AND receipt IS NULL AND invalidated IS NULL RETURNING approvalId, version`).all(`transaction_${status}`, tx.transactionId);
         for (const { approvalId, version } of invalidated) {
-          this.bucketEntry(`approval-invalidation:${approvalId}:${version}`, "approval", tx.transactionId, "审批失效 · 事务已完成");
+          this.bucketEntry(`approval-invalidation:${approvalId}:${version}`, "approval", tx.transactionId, status === "completed" ? "审批失效 · 事务已完成" : "审批失效 · 事务已取消");
         }
         this.run(`DELETE FROM event_reviews WHERE transactionId = ? AND status = 'claimed' AND reviewKey IN
           (SELECT reviewKey FROM transaction_review_claims WHERE transactionId = ?)`, tx.transactionId, tx.transactionId);
@@ -580,13 +626,28 @@ export class DurableStore {
     target.terminal, target.terminalName, target.terminalCreatedMs, tx.workspace, tx.transactionId, tx.generation, role, mode, reason, now, now);
   }
 
-  private queueClosedRunners(tx: Transaction, reason: "completed" | "handoff") {
+  private queueClosedRunners(tx: Transaction, reason: string) {
     const { terminal, terminalName, terminalCreatedMs } = tx;
-    if (terminal && terminalName) this.queueRunnerCleanup(tx, { terminal, terminalName, terminalCreatedMs }, "primary", "close", reason);
+    if (terminal && (reason === "handoff" || !this.recordedRunnerExit(tx))) {
+      this.queueRunnerCleanup(tx, { terminal, terminalName, terminalCreatedMs }, "primary", "close", reason);
+    }
     const review = this.get(`SELECT terminal, terminalName, terminalCreatedMs FROM transaction_review_sessions
       WHERE transactionId = ? AND generation = ? AND terminal IS NOT NULL`, tx.transactionId, tx.generation) as
       Omit<RunnerCleanupTarget, "workspace"> | undefined;
     if (review) this.queueRunnerCleanup(tx, review, "review", "close", `${reason}-review`);
+    this.run(`UPDATE transaction_sessions SET closed_at = ?, close_reason = ? WHERE transactionId = ?
+      AND generation = ? AND closed_at IS NULL`, this.now(), reason, tx.transactionId, tx.generation);
+  }
+
+  private parkRunners(tx: Transaction, reason: string) {
+    this.queueClosedRunners(tx, reason);
+    if (this.run(`DELETE FROM transaction_review_sessions WHERE transactionId = ? AND generation = ?`, tx.transactionId, tx.generation)) {
+      this.run(`UPDATE event_subscriptions SET state = 'inactive', deactivationSequence = ?, deactivationPosition = ?, replayPending = 0
+        WHERE transactionId = ? AND generation = ? AND role <> ? AND state = 'active'`,
+      this.events.cursor().persisted, this.events.inboxPosition(), tx.transactionId, tx.generation, tx.role);
+      this.run(`UPDATE event_deliveries SET stale = 1, updated_at = ? WHERE transactionId = ? AND receipt IS NULL AND stale = 0
+        AND json_extract(payload, '$.role') <> ?`, new Date(this.now()).toISOString(), tx.transactionId, tx.role);
+    }
   }
 
   dueWorktreeCleanups(limit: number): WorktreeCleanupEntry[] {
@@ -634,7 +695,7 @@ export class DurableStore {
     if (this.get(`SELECT 1 FROM transaction_review_sessions WHERE ${sameInstance}`, ...binding)) return true;
     // The crashed primary may still be bound during recovery. It can only authorize removal of its own finished record.
     const removingCrash = entry.mode === "remove-finished" && entry.role === "primary" && observed.state === "finished";
-    return !!this.get(`SELECT 1 FROM transactions WHERE status <> 'completed' AND ${sameInstance}
+    return !!this.get(`SELECT 1 FROM transactions WHERE status = 'running' AND ${sameInstance}
       AND NOT (? AND transactionId = ? AND generation = ? AND terminalName IS ?)`,
     ...binding, Number(removingCrash), entry.transactionId, entry.generation, entry.terminalName);
   }
@@ -657,47 +718,123 @@ export class DurableStore {
       this.now() + delayMs, ...binding);
   }
 
-  private checkSnapshot(tx: Transaction, owner: string, now: number) {
+  private checkSnapshot(tx: Transaction, owner: string, now: number, claiming = false) {
     const current = this.transaction(tx.transactionId);
     const lease = this.get("SELECT * FROM transaction_leases WHERE transactionId = ?", tx.transactionId) as Lease | undefined;
-    if (!current || current.status === "completed" || current.status !== tx.status || current.generation !== tx.generation ||
+    if (!current || terminalStatus(current.status) || current.status !== tx.status || current.generation !== tx.generation ||
       current.version !== tx.version || current.terminal !== tx.terminal || current.terminalName !== tx.terminalName ||
       current.terminalCreatedMs !== tx.terminalCreatedMs ||
       current.approvalRevision !== tx.approvalRevision ||
-      lease && lease.lease_until > now && (lease.owner !== owner || lease.generation !== tx.generation)) {
+      lease && lease.lease_until > now && (lease.owner !== owner || lease.generation !== tx.generation) &&
+        !(claiming && current.status === "queued" && !lease.counts_slot)) {
       throw new DurableError(409, "transaction_changed");
     }
     return { current, lease };
   }
 
-  claim(tx: Transaction, owner: string, { execution = false } = {}): boolean {
+  claim(tx: Transaction, owner: string): boolean {
     return this.events.atomic(() => {
       const now = this.now();
       let snapshot;
-      try { snapshot = this.checkSnapshot(tx, owner, now); }
+      try { snapshot = this.checkSnapshot(tx, owner, now, true); }
       catch (error) {
         if (error instanceof DurableError && error.status === 409) return false;
         throw error;
       }
       const { current, lease } = snapshot;
-      if (current.status === "waiting-human" || current.nextProbe > now) return false;
-      const countsSlot = execution || current.status !== "waiting-approval" ||
-        lease?.generation === current.generation && lease.counts_slot === 1;
-      if (countsSlot && !this.executionSlotAvailable(tx.transactionId, now)) return false;
-      if (!execution && lease && lease.lease_until > now && Number(countsSlot) === lease.counts_slot) return true;
+      if (current.nextProbe > now || current.status !== "running" && current.status !== "queued") return false;
+      if (!this.executionSlotAvailable(tx.transactionId, now)) return false;
+      if (current.status === "queued") {
+        this.run(`UPDATE transactions SET status = 'running', queue_position = NULL, queue_block_reason = NULL
+          WHERE transactionId = ?`, tx.transactionId);
+        this.updateLedger(tx.transactionId);
+      }
+      if (lease && lease.lease_until > now && lease.counts_slot) return true;
       this.run(`INSERT INTO transaction_leases (transactionId, owner, generation, lease_until, heartbeat_at, counts_slot)
         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(transactionId) DO UPDATE SET owner = excluded.owner,
-        generation = excluded.generation, lease_until = excluded.lease_until, heartbeat_at = excluded.heartbeat_at,
-        counts_slot = excluded.counts_slot`, tx.transactionId, owner, tx.generation, now + this.leaseMs, now, Number(countsSlot));
+        generation = excluded.generation, lease_until = excluded.lease_until,
+        heartbeat_at = CASE WHEN transaction_leases.lease_until > excluded.heartbeat_at AND transaction_leases.generation = excluded.generation
+          THEN transaction_leases.heartbeat_at ELSE excluded.heartbeat_at END,
+        counts_slot = excluded.counts_slot`, tx.transactionId, owner, tx.generation, now + this.leaseMs, now, 1);
       return true;
     });
+  }
+
+  executionCapacity() {
+    const row = this.get(`SELECT count(*) AS used, count(*) FILTER (WHERE json_extract(t.envelope, '$.action') = 'CONSULT') AS consultUsed
+      FROM transaction_leases l JOIN transactions t USING(transactionId)
+      WHERE l.lease_until > ? AND l.counts_slot = 1 AND t.status = 'running'`, this.now())!;
+    return { limit: this.maxConcurrent, used: Number(row.used), consultUsed: Number(row.consultUsed) };
+  }
+
+  expireExecutionSlots() {
+    this.run("UPDATE transaction_leases SET counts_slot = 0 WHERE counts_slot = 1 AND lease_until <= ?", this.now());
+  }
+
+  markQueued(id: string, nextProbe = 0) {
+    if (this.run(`UPDATE transactions SET status = 'queued', ready_at = ?, resuming = 1, nextProbe = ?,
+      stalled_since = NULL, stall_reason = NULL, queue_position = NULL, queue_block_reason = NULL
+      WHERE transactionId = ? AND status NOT IN ('queued', 'completed', 'cancelled')`, Math.max(this.now(), nextProbe), nextProbe, id)) {
+      this.run("UPDATE transaction_leases SET counts_slot = 0 WHERE transactionId = ? AND counts_slot = 1", id);
+      this.updateLedger(id);
+    }
+  }
+
+  hasPendingDelivery(tx: Transaction) {
+    return !!this.get(`SELECT 1 FROM event_deliveries WHERE transactionId = ? AND receipt IS NULL AND stale = 0
+      AND json_extract(payload, '$.generation') = ? AND json_extract(payload, '$.sessionId') = ? AND json_extract(payload, '$.role') = ?`,
+    tx.transactionId, tx.generation, tx.sessionId, tx.role);
+  }
+
+  runnerClosePending(id: string) {
+    return !!this.get("SELECT 1 FROM runner_cleanup_queue WHERE transactionId = ? AND mode = 'close'", id);
+  }
+
+  recordQueuePlacement(id: string, position: number, reason: QueueBlockReason | null) {
+    this.run(`UPDATE transactions SET queue_position = ?, queue_block_reason = ? WHERE transactionId = ? AND status = 'queued'
+      AND (queue_position IS NOT ? OR queue_block_reason IS NOT ?)`, position, reason, id, position, reason);
+  }
+
+  recordRunnerObservation(tx: Transaction, obs: RunnerObservation) {
+    const live = obs.state === "live" ? obs : undefined;
+    const state = obs.state === "missing" && !obs.inventoryComplete ? "missing-incomplete" : obs.state;
+    const status = live?.hcStatus ?? null;
+    const turn = live?.turn === undefined ? null : String(live.turn);
+    const children = live?.activeChildren ?? null;
+    const finished = live ? JSON.stringify(live.recentFinishedChildren) : null;
+    const now = this.now();
+    this.run(`UPDATE transactions SET hc_state = ?, hc_status = ?, hc_turn = ?, hc_active_children = ?, hc_finished_children = ?,
+      hc_observed_at = ?, last_progress_at = CASE WHEN ? = 'live' AND
+        ((? = 'working' AND hc_status IS NOT 'working') OR (? IS NOT NULL AND hc_turn IS NOT ?) OR
+         (? IS NOT NULL AND hc_active_children IS NOT ?) OR (? IS NOT NULL AND hc_finished_children IS NOT ?))
+        THEN ? ELSE last_progress_at END
+      WHERE transactionId = ? AND generation = ? AND version = ? AND status = 'running' AND
+        (hc_state IS NOT ? OR hc_status IS NOT ? OR hc_turn IS NOT ? OR hc_active_children IS NOT ? OR hc_finished_children IS NOT ?)`,
+    state, status, turn, children, finished, now, state, status, turn, turn, children, children, finished, finished, now,
+    tx.transactionId, tx.generation, tx.version, state, status, turn, children, finished);
+    return this.transaction(tx.transactionId)!;
+  }
+
+  recordStall(tx: Transaction, reason: LifecycleState["stallReason"], since: number | null) {
+    this.run(`UPDATE transactions SET stall_reason = ?, stalled_since = ? WHERE transactionId = ? AND generation = ? AND version = ?
+      AND status = 'running' AND (stall_reason IS NOT ? OR stalled_since IS NOT ?)`,
+    reason, since, tx.transactionId, tx.generation, tx.version, reason, since);
+  }
+
+  noteProgress(tx: Target) {
+    this.run("UPDATE transactions SET last_progress_at = ? WHERE transactionId = ? AND generation = ? AND status = 'running'",
+      this.now(), tx.transactionId, tx.generation);
+  }
+
+  sessions(id: string) {
+    return this.events.db.prepare("SELECT * FROM transaction_sessions WHERE transactionId = ? ORDER BY started_at, rowid").all(id);
   }
 
   executionSlotAvailable(id: string, now = this.now()) {
     const row = this.get(`SELECT count(*) AS n, count(*) FILTER (WHERE json_extract(t.envelope, '$.action') = 'CONSULT') AS consults,
       (SELECT json_extract(envelope, '$.action') FROM transactions WHERE transactionId = ?) AS action
       FROM transaction_leases l JOIN transactions t ON t.transactionId = l.transactionId
-      WHERE l.lease_until > ? AND l.counts_slot = 1 AND l.transactionId <> ?`, id, now, id)!;
+      WHERE l.lease_until > ? AND l.counts_slot = 1 AND t.status = 'running' AND l.transactionId <> ?`, id, now, id)!;
     return Number(row.n) < this.maxConcurrent &&
       (row.action !== "CONSULT" || Number(row.consults) < Math.max(1, this.maxConcurrent - 1));
   }
@@ -711,14 +848,11 @@ export class DurableStore {
     return this.events.atomic(() => {
       const now = this.now();
       const lease = this.lease(tx);
-      if (this.primaryRunnerExited(tx)) {
-        if (!lease || lease.lease_until <= now) throw new DurableError(409, "lease_unavailable");
-        return lease.lease_until;
-      }
-      if (!lease || lease.lease_until <= now && lease.counts_slot && !this.executionSlotAvailable(tx.transactionId, now)) {
+      if (tx.status !== "running" || this.primaryRunnerExited(tx) || !lease ||
+        (!lease.counts_slot || lease.lease_until <= now) && !this.executionSlotAvailable(tx.transactionId, now)) {
         throw new DurableError(409, "lease_unavailable");
       }
-      this.run(`UPDATE transaction_leases SET heartbeat_at = ?, lease_until = ? WHERE transactionId = ? AND generation = ?`,
+      this.run(`UPDATE transaction_leases SET heartbeat_at = ?, lease_until = ?, counts_slot = 1 WHERE transactionId = ? AND generation = ?`,
         now, now + this.leaseMs, tx.transactionId, tx.generation);
       return now + this.leaseMs;
     });
@@ -765,13 +899,28 @@ export class DurableStore {
           checkpoint: current.checkpoint, terminal: current.terminal }), JSON.stringify({ actor, evidence, reconciled: [...reconciled], reviews }), this.now());
       this.run(`UPDATE approvals SET invalidated = 'transaction_changed', version = version + 1
         WHERE transactionId = ? AND scope = 'tx-recovery' AND receipt IS NULL AND invalidated IS NULL`, current.transactionId);
-      const status = this.pendingApproval(current.transactionId) || this.readyApprovals(current.transactionId).length ? "waiting-approval" :
-        current.terminal ? "running" : "queued";
-      if (status !== "waiting-approval" && !this.recordedRunnerExit(current) && !this.executionSlotAvailable(current.transactionId)) {
-        throw new DurableError(409, "lease_unavailable");
+      this.phase(current, "重新核验恢复", "waiting-approval", current.summary, current.checkpoint, null);
+      if (!this.pendingApproval(current.transactionId)) this.markQueued(current.transactionId);
+    });
+  }
+
+  cancelTransaction(tx: Transaction, reason: string, actor: string) {
+    return this.events.atomic(() => {
+      const current = this.transaction(tx.transactionId);
+      if (!current || terminalStatus(current.status) || current.generation !== tx.generation || current.version !== tx.version) {
+        throw new DurableError(409, "transaction_changed");
       }
-      this.phase(current, "重新核验恢复", status, current.summary, current.checkpoint, null);
-      this.defer(current.transactionId, 0);
+      for (const effect of this.unresolvedEffects(tx.transactionId)) {
+        if (effect.kind !== "runner-launch") continue;
+        this.queueRunnerCleanup(current, { terminal: effect.target, terminalName: effect.target, terminalCreatedMs: null },
+          "primary", "close", "operator_cancelled");
+        this.finishEffect(effect.key, JSON.stringify({ status: "cleanup_queued" }));
+      }
+      this.run("INSERT INTO transaction_recovery_audit VALUES (?, ?, ?, ?, ?, ?)", tx.transactionId, tx.version, tx.generation,
+        JSON.stringify({ phase: current.phase, status: current.status, reason: current.waitingReason }),
+        JSON.stringify({ actor, reason }), this.now());
+      this.phase(current, "已取消", "cancelled", reason, current.checkpoint, "operator_cancelled", { intent: "info", summary: reason });
+      return this.transaction(tx.transactionId)!;
     });
   }
 
@@ -787,7 +936,7 @@ export class DurableStore {
     return tx.role === tx.envelope.role && this.recordedRunnerExit(tx) !== undefined;
   }
 
-  halt(tx: Transaction, owner: string, reason: string, exitCode?: number) {
+  halt(tx: Transaction, owner: string, reason: string, exitCode?: number, diagnostic?: string) {
     this.events.atomic(() => {
       if (exitCode !== undefined) {
         this.recordRunnerExit(tx, owner, exitCode, reason);
@@ -801,11 +950,11 @@ export class DurableStore {
         return;
       }
       if (current.envelope.action === "CONSULT") this.completeConsultFailure(current, reason);
-      else this.phase(current, "等待恢复", "waiting-human", current.summary, current.checkpoint, reason);
+      else this.phase(current, "等待恢复", "waiting-human", diagnostic ? `${current.summary}\n${diagnostic}` : current.summary, current.checkpoint, reason);
     });
   }
 
-  recordRunnerExit(tx: Transaction, owner: string, exitCode?: number, blocker?: string): "deferred" | "blocked" | "completed" | { exitCode: number } | undefined {
+  recordRunnerExit(tx: Transaction, owner: string, exitCode?: number, blocker?: string, closeTerminal = false): "deferred" | "blocked" | "completed" | { exitCode?: number } {
     return this.events.atomic(() => {
       const { transactionId: id, terminal, terminalName, generation, version } = tx;
       const now = this.now();
@@ -821,8 +970,6 @@ export class DurableStore {
         return { exitCode: recorded.exitCode };
       }
       if (this.effect(key)) throw new DurableError(409, "transaction_changed");
-      if (exitCode === undefined && blocker && tx.envelope.action === "CONSULT") return this.blockRunnerExit(tx, owner, now, blocker);
-      if (exitCode === undefined) return;
       this.beginEffect(key, id, "runner-crash", terminalName);
 
       // A recovered or resumed Pi session can span several hc launches in the same generation.
@@ -839,17 +986,21 @@ export class DurableStore {
       const priorStreak = previous && previous.version > Number(lastRetry?.version ?? 0) &&
         boundVersion === previous.version + 1 + (generation - previous.generation) ? previous.consecutiveCrashes : 0;
       // Older databases recorded just the terminal address. Count their first observed crash conservatively.
-      const consecutiveCrashes = typeof boundVersion !== "number" || version === boundVersion ? priorStreak + 1 : 0;
+      const session = this.get("SELECT started_at FROM transaction_sessions WHERE transactionId = ? AND terminalName = ? ORDER BY rowid DESC LIMIT 1", id, terminalName);
+      const observedProgress = typeof session?.started_at === "number" && tx.lastProgressAt > session.started_at;
+      const consecutiveCrashes = !observedProgress && (typeof boundVersion !== "number" || version === boundVersion) ? priorStreak + 1 : 0;
       this.finishEffect(key, JSON.stringify({ exitCode, generation, version, terminal, consecutiveCrashes } satisfies RunnerCrashReceipt));
-      this.queueRunnerCleanup(tx, { terminal, terminalName, terminalCreatedMs: tx.terminalCreatedMs }, "primary", "remove-finished", "runner-exit");
+      this.queueRunnerCleanup(tx, { terminal, terminalName, terminalCreatedMs: tx.terminalCreatedMs }, "primary",
+        closeTerminal ? "close" : "remove-finished", "runner-exit");
+      this.parkRunners(tx, "runner-exit");
       if (tx.envelope.action === "CONSULT") return this.completeConsultFailure(tx, blocker ?? "runner_exited");
       if (blocker || consecutiveCrashes >= 3) {
         return this.blockRunnerExit(tx, owner, now, blocker ??
-          `runner_crash_limit: ${consecutiveCrashes} consecutive exits without progress (exit_code: ${exitCode}, terminal: ${terminal})`);
+          `runner_circuit_open: ${consecutiveCrashes} consecutive exits without progress (exit_code: ${exitCode ?? "unknown"}, terminal: ${terminal})`);
       }
       this.settleExitLease(tx, owner, now, true);
-      this.defer(id, now + (consecutiveCrashes === 2 ? 10_000 : 5_000));
-      this.bucketEntry(key, "recovery", id, `运行器退出，等待重试 · exit ${exitCode}`);
+      this.markQueued(id, now + (consecutiveCrashes === 2 ? 10_000 : 5_000));
+      this.bucketEntry(key, "recovery", id, `运行器退出，等待重试 · exit ${exitCode ?? "unknown"}`, undefined, tx);
       return "deferred";
     });
   }
@@ -922,6 +1073,12 @@ export class DurableStore {
       tx.transactionId, tx.generation, sessionId) as { terminal: string | null; pr_number: number } | undefined;
   }
 
+  historicalReviewTarget(tx: Transaction, sessionId: string) {
+    return this.get(`SELECT terminal FROM transaction_sessions WHERE transactionId = ? AND generation = ? AND role = 'review'
+      AND sessionId = ? ORDER BY started_at DESC, rowid DESC LIMIT 1`, tx.transactionId, tx.generation, sessionId) as
+      { terminal: string | null } | undefined;
+  }
+
   bindReviewSession(tx: Transaction, sessionId: string, number: number, terminal: string | null,
     identity?: { terminalName: string; createdMs?: number } | null) {
     return this.events.atomic(() => {
@@ -933,6 +1090,9 @@ export class DurableStore {
         ON CONFLICT DO NOTHING`, tx.transactionId, tx.generation, sessionId, terminal, number, identity?.terminalName ?? null,
       identity?.createdMs ?? null)) throw new DurableError(409, "review_session_bound");
       const binding: Target = { transactionId: tx.transactionId, generation: tx.generation, role: "review", sessionId };
+      this.run(`INSERT INTO transaction_sessions (launch_key, transactionId, generation, role, sessionId, terminal, terminalName, started_at)
+        VALUES (?, ?, ?, 'review', ?, ?, ?, ?)`, stableKey("review-session", tx.transactionId, tx.generation, sessionId),
+      tx.transactionId, tx.generation, sessionId, terminal, identity?.terminalName ?? null, this.now());
       this.phase(current, current.phase, current.status, current.summary, current.checkpoint, current.waitingReason);
       return { binding, token: this.issueToken(binding, ["phase", "subscriptions", "deliveries/ack"]) };
     });
@@ -1002,6 +1162,7 @@ export class DurableStore {
       const prior = this.get("SELECT rowid, digest, receipt FROM callback_receipts WHERE transactionId = ? AND requestId = ?", tx.transactionId, requestId);
       if (prior) {
         if (prior.digest !== hash) throw new DurableError(409, "callback_request_conflict");
+        if (scope === "heartbeat" && tx.status !== "running") throw new DurableError(409, "transaction_not_running");
         const receipt = decode<Record<string, unknown>>(prior.receipt);
         if (receipt.status === "publish") {
           const key = (receipt.publicationId ?? receipt.reviewKey) as string;
@@ -1010,7 +1171,7 @@ export class DurableStore {
         if (receipt.status === "claimed") {
           const reviewKey = receipt.reviewKey as string;
           // Completion removes unpublished claims without writing a publication receipt, including in older databases.
-          const removedOnCompletion = tx.status === "completed" && !this.get(`SELECT 1 FROM transaction_review_claims
+          const removedOnCompletion = terminalStatus(tx.status) && !this.get(`SELECT 1 FROM transaction_review_claims
             WHERE reviewKey = ? AND transactionId = ? AND sessionId = ? AND generation = ?`, reviewKey, tx.transactionId, tx.sessionId, tx.generation);
           // A release settles the earlier claim even if the same binding acquires the review again.
           // Link through the original begin receipt to account for releases made by older versions.
@@ -1027,14 +1188,13 @@ export class DurableStore {
         }
         return receipt;
       }
-      if (scope === "heartbeat" && tx.status === "completed") {
-        return { leaseUntil: null, version: tx.version, phase: tx.phase, status: tx.status };
+      if (scope === "heartbeat" && tx.status !== "running") {
+        return { ok: true, leaseUntil: null, directive: "shutdown", version: tx.version, phase: tx.phase, status: tx.status };
       }
-      if (tx.status === "completed" || tx.status === "waiting-human" && !(scope === "heartbeat" && this.primaryRunnerExited(tx))) {
-        throw new DurableError(409, "transaction_not_running");
-      }
+      if (tx.status !== "running") throw new DurableError(409, "transaction_not_running");
       if (scope !== "heartbeat" && (this.lease(tx)?.lease_until ?? 0) <= this.now()) throw new DurableError(409, "lease_unavailable");
       const receipt = apply(tx);
+      if (scope === "phase" || scope === "deliveries/ack") this.noteProgress(tx);
       this.run("INSERT INTO callback_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?)", tx.transactionId, requestId, hash,
         tx.role, tx.sessionId, tx.generation, JSON.stringify(receipt), this.now());
       return receipt;
@@ -1078,7 +1238,7 @@ export class DurableStore {
       }
       this.run("UPDATE approvals SET generation = ? WHERE transactionId = ? AND generation = ? AND binding IS NULL", generation, id, tx.generation);
       this.updateLedger(id);
-      this.bucketEntry(`handoff:${id}:${generation}`, "recovery", id, `事务换代 · ${tx.generation} → ${generation}`);
+      this.bucketEntry(`handoff:${id}:${generation}`, "recovery", id, `事务换代 · ${tx.generation} → ${generation}`, undefined, tx);
       return this.transaction(id)!;
     });
   }
@@ -1088,18 +1248,23 @@ export class DurableStore {
   } = {}) {
     this.events.atomic(() => {
       const now = this.now();
+      const current = this.transaction(tx.transactionId);
+      if (tx.status === "queued" && current?.status === "running") tx = { ...tx, status: "running" };
       const { lease } = this.checkSnapshot(tx, owner, now);
       const effect = this.effect(key);
       if (!reconciling && (lease?.owner !== owner || lease.generation !== tx.generation) ||
         !effect || effect.transactionId !== tx.transactionId || effect.kind !== "runner-launch" || effect.target !== name ||
         effect.receipt !== null || tx.status === "waiting-human") throw new DurableError(409, "transaction_changed");
       this.run(`UPDATE transactions SET terminal = ?, terminalName = ?, terminalCreatedMs = ?,
-        status = CASE WHEN status = 'queued' THEN 'running' ELSE status END,
-        version = version + 1, updated_at = ? WHERE transactionId = ?`, terminal, name, createdMs ?? null, now, tx.transactionId);
+        status = 'running', version = version + 1, updated_at = ?, last_progress_at = ?, stalled_since = NULL, stall_reason = NULL,
+        hc_state = NULL, hc_status = NULL, hc_turn = NULL, hc_active_children = NULL, hc_finished_children = NULL, hc_observed_at = NULL
+        WHERE transactionId = ?`, terminal, name, createdMs ?? null, now, now, tx.transactionId);
+      this.run(`INSERT INTO transaction_sessions (launch_key, transactionId, generation, role, sessionId, piSession, terminal, terminalName, started_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, key, tx.transactionId, tx.generation, tx.role, tx.sessionId, tx.piSession, terminal, name, now);
       this.updateLedger(tx.transactionId);
       this.finishEffect(key, JSON.stringify({ terminal, boundVersion: tx.version + 1 }));
-      this.bucketEntry(`launch:${key}`, tx.status === "queued" ? "dispatch" : "recovery", tx.transactionId,
-        `${tx.status === "queued" ? "派发" : "恢复"}工作会话 · 第 ${tx.generation} 代`);
+      this.bucketEntry(`launch:${key}`, tx.resuming ? "recovery" : "dispatch", tx.transactionId,
+        `${tx.resuming ? "恢复" : "派发"}工作会话 · 第 ${tx.generation} 代`, undefined, { ...tx, terminal });
     });
   }
 
@@ -1396,14 +1561,14 @@ export class DurableStore {
 
   openApprovals(): Approval[] {
     return this.events.db.prepare(`SELECT approvals.* FROM approvals JOIN transactions USING(transactionId)
-      WHERE approvals.receipt IS NULL AND approvals.invalidated IS NULL AND transactions.status <> 'completed'
+      WHERE approvals.receipt IS NULL AND approvals.invalidated IS NULL AND transactions.status NOT IN ('completed', 'cancelled')
       AND approvals.generation = transactions.generation ORDER BY approvals.rowid`).all().map((row) => this.readApproval(row)!);
   }
 
   objectApprovals(ref: ObjectRef): Approval[] {
     return this.events.db.prepare(`SELECT approvals.* FROM approvals JOIN transactions USING(transactionId)
       WHERE repository_id = ? AND repository = ? AND object_kind = ? AND object_number = ? AND invalidated IS NULL
-      AND scope <> 'discord-supplement' AND transactions.status <> 'completed' ORDER BY approvals.rowid`).all(ref.repository.id, ref.repository.fullName.toLowerCase(),
+      AND scope <> 'discord-supplement' AND transactions.status NOT IN ('completed', 'cancelled') ORDER BY approvals.rowid`).all(ref.repository.id, ref.repository.fullName.toLowerCase(),
     ref.object.kind, ref.object.number).map((row) => this.readApproval(row)!);
   }
 

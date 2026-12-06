@@ -10,8 +10,9 @@ import type { Delivery, RouteIntent, Target } from "./event_store.ts";
 import { type NativeConfig } from "./native_config.ts";
 import { gitWorktrees, worktreeCleanupBlockReasons, type WorktreeCleanupResult, type WorktreeProvider } from "./durable_worktree.ts";
 import type { EventPointer } from "./relay/pointer.ts";
-import { parentHandoffContext, piSessionUnrecoverableExit, runnerName, type DurableRunner } from "./durable_runner.ts";
-import { approvalFingerprint, DurableError, DurableStore, type Approval, type ApprovalReply, type DiscordDispatchScope, type Effect, type PhaseHandoffRecord, type ReviewReconciliation, type Transaction } from "./durable_store.ts";
+import { parentHandoffContext, piSessionUnrecoverableExit, runnerName, type DurableRunner, type RunnerInventory } from "./durable_runner.ts";
+import { evaluateRunnerLifecycle, planAdmitQueue, type QueueCandidate, type RunnerObservation } from "./durable_lifecycle.ts";
+import { approvalFingerprint, DurableError, DurableStore, terminalStatus, type Approval, type ApprovalReply, type DiscordDispatchScope, type Effect, type PhaseHandoffRecord, type ReviewReconciliation, type Transaction } from "./durable_store.ts";
 
 export type DurablePresentation = {
   notify(intent: RouteIntent, workflow: Workflow, signal?: AbortSignal): Promise<void>;
@@ -49,6 +50,8 @@ export class DurableRuntime {
   private readonly secrets: BucketSecrets;
   private tick?: Promise<void>;
   private cleanupTick?: Promise<void>;
+  private wake?: AbortController;
+  private wakeRequested = false;
   private readonly terminatingTerminals = new Set<string>();
   private readonly pendingReviewAdmissions = new Map<string, Set<{ invalidated: boolean }>>();
   private readonly retryAfter = new Map<string, number>();
@@ -302,8 +305,13 @@ export class DurableRuntime {
       const auxiliary = this.store.reviewTarget(tx, delivery.sessionId);
       if (auxiliary) tx = { ...tx, role: "review", sessionId: delivery.sessionId, terminal: auxiliary.terminal, terminalName: null };
     }
-    if (tx?.status === "completed") return this.bus.store.staleDelivery(delivery.deliveryRequestId);
-    if (!tx || tx.status !== "running" && tx.status !== "waiting-approval" || !tx.terminal ||
+    if (tx && terminalStatus(tx.status)) return this.bus.store.staleDelivery(delivery.deliveryRequestId);
+    if (tx?.status === "waiting-external" && tx.generation === delivery.generation && tx.sessionId === delivery.sessionId && tx.role === delivery.role) {
+      this.store.events.atomic(() => this.store.markQueued(delivery.transactionId));
+      this.scheduleSoon();
+      return;
+    }
+    if (!tx || tx.status !== "running" || !tx.terminal ||
       tx.generation !== delivery.generation || tx.sessionId !== delivery.sessionId || tx.role !== delivery.role || this.stepping.has(tx.transactionId) ||
       this.store.recordedRunnerExit(tx) || this.store.lease(tx)?.owner !== this.owner || (this.store.lease(tx)?.lease_until ?? 0) <= this.store.now()) return;
     if ("supplement" in delivery && !this.authorizedSupplement(tx, delivery.supplement)) {
@@ -324,11 +332,20 @@ export class DurableRuntime {
     finally { this.sending.delete(tx.transactionId); }
   }
 
+  scheduleSoon() {
+    this.wakeRequested = true;
+    this.wake?.abort();
+  }
+
   async run(signal: AbortSignal) {
     try {
       while (!signal.aborted) {
+        this.wakeRequested = false;
         await this.processOnce(signal);
-        await delay(1_000, undefined, { signal }).catch(() => {});
+        if (this.wakeRequested || signal.aborted) continue;
+        this.wake = new AbortController();
+        await delay(1_000, undefined, { signal: AbortSignal.any([signal, this.wake.signal]) }).catch(() => {});
+        this.wake = undefined;
       }
     } finally { await this.cleanupTick; }
   }
@@ -336,14 +353,19 @@ export class DurableRuntime {
   processOnce(signal?: AbortSignal): Promise<void> {
     this.tick ??= this.process(signal).finally(() => {
       this.tick = undefined;
-      if ((!this.runner.cleanup && !this.worktrees.cleanup) || this.cleanupTick || signal?.aborted) return;
-      this.cleanupTick = this.drainRunnerCleanup(signal).catch(() => {
+      void this.sweepOrphanTerminals(signal);
+    });
+    return this.tick;
+  }
+
+  sweepOrphanTerminals(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.resolve();
+    this.cleanupTick ??= this.drainRunnerCleanup(signal).catch(() => {
         if (!signal?.aborted) console.warn("durable_runner_cleanup_queue_failed");
       }).then(() => this.drainWorktreeCleanup(signal)).catch(() => {
         if (!signal?.aborted) console.warn("durable_worktree_cleanup_queue_failed");
-      }).finally(() => { this.cleanupTick = undefined; });
-    });
-    return this.tick;
+    }).finally(() => { this.cleanupTick = undefined; });
+    return this.cleanupTick;
   }
 
   private async drainRunnerCleanup(signal?: AbortSignal) {
@@ -382,7 +404,10 @@ export class DurableRuntime {
       } catch { result = { status: "unavailable" } as const; }
       finally { this.terminatingTerminals.delete(terminal); }
       if (signal?.aborted && result.status === "unavailable") return;
-      if (result.status === "removed" || result.status === "skipped") this.store.finishRunnerCleanup(entry);
+      if (result.status === "removed" || result.status === "skipped") {
+        this.store.finishRunnerCleanup(entry);
+        if (entry.mode === "close") this.scheduleSoon();
+      }
       else if (result.status === "killed") this.store.finishRunnerCleanup(entry, 2_000);
       else {
         const delayMs = this.cleanupDelay(attempts);
@@ -454,17 +479,29 @@ export class DurableRuntime {
         } catch { /* Retain the pending item for Discord receipt reconciliation. */ }
       }
     }
-    await Promise.all(this.store.active().map(async (tx) => {
+    this.store.expireExecutionSlots();
+    const active = this.store.active();
+    const inventory = active.some(tx => tx.status === "running") && this.runner.listInventory
+      ? await this.runner.listInventory(signal).catch(() => "offline" as const) : undefined;
+    for (const tx of active) {
       if (signal?.aborted) return;
-      const retryKey = stableKey("transaction-step", tx.transactionId);
-      if (this.sending.has(tx.transactionId) || this.stepping.has(tx.transactionId) || this.retryAfter.has(retryKey)) return;
-      this.stepping.add(tx.transactionId);
-      try { await this.step(tx, signal); }
-      catch (error) {
-        if (signal?.aborted || error instanceof DurableError && error.status === 409) return;
-        this.retryAfter.set(retryKey, this.store.now() + 15_000);
-      } finally { this.stepping.delete(tx.transactionId); }
-    }));
+      await this.stepSafely(tx, () => this.reconcile(tx, inventory, signal), signal);
+    }
+    // Keep identity-checked physical cleanup independent of slot release and admission.
+    void this.sweepOrphanTerminals(signal);
+    const now = this.store.now();
+    const plan = (time: number) => planAdmitQueue(this.store.active().filter(tx => tx.status === "queued")
+      .map(tx => this.queueCandidate(tx, time)), this.store.executionCapacity(), time, this.config.global.transaction);
+    for (const { id } of plan(now)) {
+      if (signal?.aborted) return;
+      const tx = this.store.transaction(id);
+      if (tx?.status === "queued" && !this.queueCandidate(tx, now).blocked && this.store.executionSlotAvailable(id)) {
+        await this.stepSafely(tx, () => this.admit(tx, signal), signal);
+      }
+    }
+    for (const { id, queuePosition, queueBlockReason } of plan(this.store.now())) {
+      this.store.recordQueuePlacement(id, queuePosition, queueBlockReason);
+    }
     if (this.presentation.resolveBlocker) {
       for (const slot of this.store.recoveredBlockerSlots()) {
         if (signal?.aborted) return;
@@ -498,8 +535,18 @@ export class DurableRuntime {
       const reviews = await this.recoverReviewPublications(tx, signal);
       signal?.throwIfAborted();
       this.store.retryBlocked(tx, evidence, reconciled, actor, reviews, this.owner);
+      this.scheduleSoon();
       return this.store.transaction(id)!;
     } finally { this.stepping.delete(id); }
+  }
+
+  cancelTransaction(id: string, expected: { generation: number; version: number }, reason: string, actor: string) {
+    const tx = this.store.transaction(id);
+    if (!tx || tx.generation !== expected.generation || tx.version !== expected.version) throw new DurableError(409, "transaction_changed");
+    if (!reason.trim() || reason.length > 8000 || reason.includes("\0")) throw new DurableError(400, "invalid_cancel_reason");
+    const cancelled = this.store.cancelTransaction(tx, reason, actor);
+    this.scheduleSoon();
+    return cancelled;
   }
 
   private async recoverReviewPublications(tx: Transaction, signal?: AbortSignal) {
@@ -523,7 +570,7 @@ export class DurableRuntime {
     const result = await this.reconcileReviewPublication(ref, workflow, pending.headSha, reviewKey, signal);
     if (result === "unknown") throw new DurableError(409, "review_publication_unknown");
     if (result === "absent") {
-      const auxiliary = pending.sessionId === tx.sessionId ? undefined : this.store.reviewTarget(tx, pending.sessionId);
+      const auxiliary = pending.sessionId === tx.sessionId ? undefined : this.store.reviewTarget(tx, pending.sessionId) ?? this.store.historicalReviewTarget(tx, pending.sessionId);
       const probe = auxiliary?.terminal ? await this.runner.find(auxiliary.terminal, signal) :
         pending.sessionId === tx.sessionId && tx.terminal ? await this.runner.inspect(tx, signal) : "unknown";
       if (probe !== "absent" && probe !== "exited" && probe !== "session-unrecoverable" &&
@@ -538,8 +585,9 @@ export class DurableRuntime {
     return { key: effect.key, reviewKey, result };
   }
 
-  private halt(tx: Transaction, reason: string, exitCode?: number) {
-    this.store.halt(tx, this.owner, reason, exitCode);
+  private halt(tx: Transaction, reason: string, exitCode?: number, diagnostic?: string) {
+    this.store.halt(tx, this.owner, reason, exitCode, diagnostic);
+    this.scheduleSoon();
   }
 
   private async checkWorktree(tx: Transaction, workflow: Workflow, create: boolean, signal?: AbortSignal) {
@@ -553,30 +601,149 @@ export class DurableRuntime {
     }
   }
 
-  private async step(tx: Transaction, signal?: AbortSignal) {
+  private async stepSafely(tx: Transaction, step: () => unknown, signal?: AbortSignal) {
+    const id = tx.transactionId;
+    const retryKey = stableKey("transaction-step", id);
+    if (this.sending.has(id) || this.stepping.has(id) || this.retryAfter.has(retryKey)) return;
+    this.stepping.add(id);
+    try { await step(); }
+    catch (error) {
+      if (signal?.aborted || error instanceof DurableError && error.status === 409) return;
+      this.retryAfter.set(retryKey, this.store.now() + 15_000);
+    } finally { this.stepping.delete(id); }
+  }
+
+  private queueCandidate(tx: Transaction, now: number): QueueCandidate {
+    const id = tx.transactionId;
+    const lease = this.store.lease(tx);
+    const workflow = this.workflow(tx);
+    const blocked = tx.nextProbe > now || this.retryAfter.has(stableKey("transaction-step", id)) ? "retry_backoff" :
+      lease?.counts_slot && lease.lease_until > now && lease.owner !== this.owner || this.sending.has(id) || this.stepping.has(id) ? "lease_held" :
+      this.runner.cleanup && this.store.runnerClosePending(id) ? "runner_cleanup_pending" :
+      this.store.unresolvedEffects(id).some(({ kind }) => !["approval-delivery", "approval-revocation"].includes(kind)) ? "unresolved_effects" :
+      !workflow || workflow.configRevision !== tx.envelope.route.configRevision ? "workflow_unavailable" : undefined;
+    return { id, readyAt: tx.readyAt, order: tx.queueOrder, consult: tx.envelope.action === "CONSULT", blocked,
+      priority: tx.resuming ? "resuming" : tx.envelope.object.kind === "discord_request" ? "discord_request" : "queued" };
+  }
+
+  private async reconcile(tx: Transaction, inventory: RunnerInventory | undefined, signal?: AbortSignal) {
+    const id = tx.transactionId;
+    tx = this.store.transaction(id)!;
     if (tx.status === "waiting-human") {
       if (tx.envelope.action === "CONSULT") return this.store.completeParkedConsult(tx);
       return this.presentation.blocker(tx, signal);
     }
-    if (tx.status === "waiting-approval" && !tx.terminal && tx.envelope.object.kind === "discord_request" &&
-      tx.envelope.action === "EXEC" && tx.envelope.authorization.source === "approval" && tx.generation === 1) return;
+    const pendingControlApproval = !tx.terminal && tx.envelope.object.kind === "discord_request" &&
+      tx.envelope.action === "EXEC" && tx.envelope.authorization.source === "approval";
+    if (tx.status === "waiting-approval" && !pendingControlApproval && !this.store.pendingApproval(id) ||
+      tx.status === "waiting-external" && this.store.hasPendingDelivery(tx)) {
+      this.store.events.atomic(() => this.store.markQueued(id));
+      return;
+    }
+    if (tx.status === "queued" && tx.envelope.action === "CONSULT") {
+      const workflow = this.workflow(tx);
+      if (!workflow || workflow.configRevision !== tx.envelope.route.configRevision) return this.halt(tx, "workflow_binding_changed");
+    }
+    if (tx.status !== "running") return;
     const now = this.store.now();
     const lease = this.store.lease(tx);
     if (tx.nextProbe > now || lease && lease.lease_until > now && lease.owner !== this.owner) return;
-    let workflow: Workflow | undefined;
-    let validBinding = false;
-    try {
-      workflow = this.workflow(tx);
-      if (workflow && workflow.configRevision === tx.envelope.route.configRevision && realpathSync(workflow.entrySkill) === workflow.entrySkill) {
-        if (tx.envelope.action === "CONSULT") {
-          accessSync(workflow.entrySkill, constants.R_OK);
-          validBinding = statSync(workflow.entrySkill).isFile();
-        } else validBinding = true;
-      }
-    } catch (error) {
-      if (tx.envelope.action !== "CONSULT") throw error;
+    if (this.store.recordedRunnerExit(tx)) {
+      this.store.events.atomic(() => this.store.markQueued(id, tx.nextProbe));
+      return;
     }
-    if (!workflow || !validBinding) return this.halt(tx, "workflow_binding_changed");
+    const pendingLaunch = this.store.unresolvedEffects(id).find(({ kind }) => kind === "runner-launch");
+    if (pendingLaunch) {
+      const found = inventory !== undefined && this.runner.findFromInventory
+        ? this.runner.findFromInventory(pendingLaunch.target, inventory, tx.workspace)
+        : await this.runner.find(pendingLaunch.target, signal).catch(() => "unavailable" as const);
+      signal?.throwIfAborted();
+      if (typeof found === "object") {
+        if (this.terminatingTerminals.has(found.terminal) || !this.store.claim(tx, this.owner)) return;
+        return this.store.recordLaunch(tx, this.owner, pendingLaunch.key, pendingLaunch.target, found.terminal,
+          { reconciling: true, createdMs: found.createdMs });
+      }
+      this.halt(tx, found === "unavailable" ? "hc_unavailable" : `runner_launch_unknown:${pendingLaunch.key}`);
+      if (tx.envelope.action !== "CONSULT") return this.presentation.blocker(this.store.transaction(id)!, signal);
+      return;
+    }
+    if (!tx.terminal) return;
+    const obs = inventory !== undefined && this.runner.inspectFromInventory
+      ? this.runner.inspectFromInventory(tx, inventory) : await this.observeLegacyRunner(tx, signal);
+    signal?.throwIfAborted();
+    const current = this.store.recordRunnerObservation(tx, obs);
+    if (current.version !== tx.version || current.generation !== tx.generation || current.status !== "running") return;
+    tx = current;
+    // A complete inventory can temporarily omit a newly bound terminal.
+    if (obs.state === "missing" && obs.inventoryComplete && now - (tx.hcObservedAt ?? now) < this.cleanupDelay(0)) return;
+    if (obs.state === "mismatch" || obs.state === "unavailable" && (inventory === "unavailable" || inventory === undefined)) {
+      this.halt(tx, obs.state === "unavailable" ? "hc_unavailable" : `runner_status_unknown:${tx.terminal}`);
+      if (tx.envelope.action !== "CONSULT") return this.presentation.blocker(this.store.transaction(id)!, signal);
+      return;
+    }
+    const decision = evaluateRunnerLifecycle(tx, obs, now, this.config.global.transaction);
+    if (decision.action === "stall") {
+      this.store.recordStall(tx, decision.reason, decision.since);
+      return;
+    }
+    if (decision.action === "halt") {
+      const tail = decision.captureTail && tx.terminal && await this.runner.readTail?.(tx.terminalName ?? tx.terminal, signal, this.secrets());
+      signal?.throwIfAborted();
+      this.halt(tx, decision.reason, undefined, tail || undefined);
+      if (tx.envelope.action !== "CONSULT") return this.presentation.blocker(this.store.transaction(id)!, signal);
+      return;
+    }
+    if (decision.action === "recover-exit") {
+      const unresolved = this.store.unresolvedEffects(id).find(({ kind }) => !["approval-delivery", "approval-revocation"].includes(kind));
+      const result = this.store.recordRunnerExit(tx, this.owner, decision.exitCode,
+        unresolved && `side_effect_unknown:${unresolved.key}`, decision.closeTerminal);
+      if (result === "blocked") return this.presentation.blocker(this.store.transaction(id)!, signal);
+      return;
+    }
+    if (decision.action !== "healthy") return;
+    this.store.recordStall(tx, null, null);
+    const workflow = this.boundWorkflow(tx);
+    if (!workflow) return this.halt(tx, "workflow_binding_changed");
+    for (const effect of this.store.unresolvedEffects(id)) {
+      if (effect.kind !== "review-publication") continue;
+      const pending = this.store.pendingReviewPublication(id, effect.key);
+      if (!pending || pending.sessionId === tx.sessionId) continue;
+      const auxiliary = this.store.reviewTarget(tx, pending.sessionId);
+      if (!auxiliary?.terminal) continue;
+      const aux = inventory !== undefined && this.runner.findFromInventory
+        ? this.runner.findFromInventory(auxiliary.terminal, inventory) : await this.runner.find(auxiliary.terminal, signal);
+      if (aux === "absent") return this.halt(tx, `side_effect_unknown:${effect.key}`);
+    }
+    if (!this.store.executionSlotAvailable(id) || !await this.checkWorktree(tx, workflow, false, signal) || !this.store.claim(tx, this.owner)) return;
+    return this.flushDecisions(tx, signal);
+  }
+
+  private async observeLegacyRunner(tx: Transaction, signal?: AbortSignal): Promise<RunnerObservation> {
+    const probe = await this.runner.inspect(tx, signal);
+    if (probe === "live") return { state: "live", hcStatus: "working", activeChildren: 0, recentFinishedChildren: [] };
+    if (probe === "unavailable") return { state: "unavailable" };
+    if (probe === "unknown") return { state: "mismatch" };
+    if (probe === "offline") return { state: "missing", inventoryComplete: false };
+    return { state: "finished", exitCode: typeof probe === "object" ? probe.exitCode :
+      probe === "session-unrecoverable" ? piSessionUnrecoverableExit : undefined };
+  }
+
+  private boundWorkflow(tx: Transaction): Workflow | undefined {
+    const workflow = this.workflow(tx);
+    if (!workflow || workflow.configRevision !== tx.envelope.route.configRevision) return;
+    try {
+      if (realpathSync(workflow.entrySkill) !== workflow.entrySkill) return;
+      if (tx.envelope.action === "CONSULT") {
+        accessSync(workflow.entrySkill, constants.R_OK);
+        if (!statSync(workflow.entrySkill).isFile()) return;
+      }
+      return workflow;
+    } catch { return undefined; }
+  }
+
+  private async admit(tx: Transaction, signal?: AbortSignal) {
+    const workflow = this.boundWorkflow(tx);
+    if (!workflow) return this.halt(tx, "workflow_binding_changed");
     if (!tx.terminal && tx.envelope.object.kind === "discord_request" && tx.envelope.action === "EXEC") {
       const group = this.config.instance.approverGroups[workflow.approval.approverGroup];
       const approval = tx.envelope.authorization.source === "approval" ? this.store.approval(tx.envelope.authorization.evidenceRef) : undefined;
@@ -586,80 +753,30 @@ export class DurableRuntime {
         : tx.envelope.object.requester.discordUserId;
       if (!approver || !group?.discordUserIds.includes(approver)) return this.halt(tx, "workflow_binding_changed");
     }
-    const pendingLaunch = this.store.unresolvedEffects(tx.transactionId).find(({ kind }) => kind === "runner-launch");
-    if (pendingLaunch) {
-      const found = await this.runner.find(pendingLaunch.target, signal).catch(error => {
-        if (signal?.aborted || tx.envelope.action !== "CONSULT") throw error;
-        return "unavailable" as const;
-      });
-      signal?.throwIfAborted();
-      if (typeof found === "object") {
-        if (this.terminatingTerminals.has(found.terminal)) return;
-        return this.store.recordLaunch(tx, this.owner, pendingLaunch.key, pendingLaunch.target, found.terminal,
-          { reconciling: true, createdMs: found.createdMs });
+    if (!await this.checkWorktree(tx, workflow, !tx.terminal && tx.generation === 1, signal)) return;
+    if (!tx.terminal && tx.generation === 1 && isGitHubRef(tx.ref)) {
+      try {
+        const live = await this.readObject(tx.ref, workflow, signal);
+        if (approvalFingerprint(live) !== approvalFingerprint(tx.observed)) return this.halt(tx, "dispatch_object_changed");
+      } catch (error) {
+        if (error instanceof GitHubObjectUnavailable) return this.halt(tx, "dispatch_object_unavailable");
+        throw error;
       }
-      this.halt(tx, found === "unavailable" ? "hc_unavailable" : `runner_launch_unknown:${pendingLaunch.key}`);
-      if (tx.envelope.action !== "CONSULT") return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
-      return;
     }
-    if (!tx.terminal) {
-      if (!this.store.claim(tx, this.owner, { execution: true })) return;
-      if (!await this.checkWorktree(tx, workflow, tx.status === "queued" && tx.generation === 1, signal)) return;
-      if (tx.generation === 1 && isGitHubRef(tx.ref)) {
-        try {
-          const live = await this.readObject(tx.ref, workflow, signal);
-          if (approvalFingerprint(live) !== approvalFingerprint(tx.observed)) return this.halt(tx, "dispatch_object_changed");
-        } catch (error) {
-          if (error instanceof GitHubObjectUnavailable) return this.halt(tx, "dispatch_object_unavailable");
-          throw error;
-        }
-      }
-      return this.launch(tx, workflow, false, signal);
-    }
-
-    // An existing binding can yield exit evidence even when it has no execution slot.
-    const probe = await this.runner.inspect(tx, signal);
-    if (probe === "offline") return this.store.deferProbe(tx, this.owner, this.store.now() + 15_000);
-    if (probe === "unavailable" || probe === "unknown") {
-      this.halt(tx, probe === "unavailable" ? "hc_unavailable" : `runner_status_unknown:${tx.terminal}`);
-      if (tx.envelope.action !== "CONSULT") return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
-      return;
-    }
-    if (probe === "live") {
-      if (this.store.recordedRunnerExit(tx)) return;
-      for (const effect of this.store.unresolvedEffects(tx.transactionId)) {
-        if (effect.kind !== "review-publication") continue;
-        const pending = this.store.pendingReviewPublication(tx.transactionId, effect.key);
-        if (!pending || pending.sessionId === tx.sessionId) continue;
-        const auxiliary = this.store.reviewTarget(tx, pending.sessionId);
-        if (auxiliary?.terminal && await this.runner.find(auxiliary.terminal, signal) === "absent") {
-          return this.halt(tx, `side_effect_unknown:${effect.key}`);
-        }
-      }
-      if (tx.status !== "waiting-approval" && !this.store.executionSlotAvailable(tx.transactionId)) return;
-      if (!await this.checkWorktree(tx, workflow, false, signal) || !this.store.claim(tx, this.owner)) return;
-      return this.flushDecisions(tx, signal);
-    }
-    const exitCode = typeof probe === "object" ? probe.exitCode : probe === "session-unrecoverable" ? piSessionUnrecoverableExit :
-      this.store.recordedRunnerExit(tx)?.exitCode;
-    const unresolved = this.store.unresolvedEffects(tx.transactionId).find(({ kind }) => !["approval-delivery", "approval-revocation"].includes(kind));
-    if (unresolved) return this.halt(tx, `side_effect_unknown:${unresolved.key}`, exitCode);
-    if (exitCode === undefined && tx.envelope.action === "CONSULT") return this.halt(tx, "runner_exited");
-    const recovery = this.store.recordRunnerExit(tx, this.owner, exitCode);
-    if (recovery === "blocked") return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
-    if (recovery === "deferred" || recovery === "completed" || !this.store.executionSlotAvailable(tx.transactionId)) return;
-    if (!await this.checkWorktree(tx, workflow, false, signal)) return;
-    const resume = recovery?.exitCode !== piSessionUnrecoverableExit && await this.runner.sessionExists(tx);
-    // Recovery with no verified previous write boundary is unsafe once work started.
-    if (!resume && !tx.checkpoint && this.store.hasWorkEvidence(tx.transactionId)) return this.halt(tx, "missing_checkpoint", recovery?.exitCode);
+    const exitCode = this.store.recordedRunnerExit(tx)?.exitCode;
+    const resume = !!tx.terminal && exitCode !== piSessionUnrecoverableExit && await this.runner.sessionExists(tx);
+    if (tx.terminal && !resume && !tx.checkpoint && this.store.hasWorkEvidence(tx.transactionId)) return this.halt(tx, "missing_checkpoint");
     await this.launch(tx, workflow, resume, signal);
+    const current = this.store.transaction(tx.transactionId);
+    if (current?.status === "running" && current.terminal && !this.store.recordedRunnerExit(current)) await this.flushDecisions(current, signal);
   }
 
   private async launch(tx: Transaction, workflow: Workflow, resume: boolean, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const intent = this.store.events.atomic(() => {
       if (this.store.unresolvedEffects(tx.transactionId).some(({ kind }) => !["approval-delivery", "approval-revocation"].includes(kind)) ||
-        !this.store.claim(tx, this.owner, { execution: true })) return;
+        !this.store.claim(tx, this.owner)) return;
+      tx = this.store.transaction(tx.transactionId)!;
       const launchTx = tx.terminal && !resume ? this.store.handoff(tx) : tx;
       const key = stableKey("launch", launchTx.transactionId, launchTx.generation, resume ? launchTx.terminal : null, launchTx.version);
       const name = runnerName(key);
@@ -695,30 +812,19 @@ export class DurableRuntime {
   }
 
   private async flushDecisions(tx: Transaction, signal?: AbortSignal) {
-    if (tx.status === "completed" || tx.status === "waiting-human") return;
+    if (tx.status !== "running") return;
     for (const approval of this.store.readyApprovals(tx.transactionId)) {
-      if (!this.store.executionSlotAvailable(tx.transactionId)) break;
       const invalidation = approval.invalidated ?? await this.approvalInvalidation(tx, approval, signal);
       const consumed = this.store.events.atomic(() => {
         const lease = this.store.lease(tx);
-        if (lease?.owner !== this.owner || lease.lease_until <= this.store.now() ||
-          !this.store.claim(tx, this.owner, { execution: true })) return false;
+        if (lease?.owner !== this.owner || lease.lease_until <= this.store.now() || !lease.counts_slot ||
+          !this.store.claim(tx, this.owner)) return false;
         if (invalidation) this.store.invalidate(approval, invalidation);
         this.store.consume(tx, approval);
         return true;
       });
       if (!consumed) break;
       tx = this.store.transaction(tx.transactionId)!;
-    }
-    if (tx.status === "waiting-approval") {
-      this.store.events.atomic(() => {
-        const lease = this.store.lease(tx);
-        if (!this.store.pendingApproval(tx.transactionId) && !this.store.readyApprovals(tx.transactionId).length &&
-          lease?.owner === this.owner && lease.lease_until > this.store.now() && this.store.claim(tx, this.owner, { execution: true })) {
-          this.store.phase(tx, tx.phase, "running", tx.summary, tx.checkpoint, tx.waitingReason);
-          tx = this.store.transaction(tx.transactionId)!;
-        }
-      });
     }
     for (const effect of this.store.unresolvedEffects(tx.transactionId)) {
       if (effect.kind === "approval-delivery") await this.sendDecision(tx, effect, signal);
@@ -750,7 +856,7 @@ export class DurableRuntime {
     if (!revocation) {
       const invalidation = approval.invalidated ?? await this.approvalInvalidation(tx, approval, signal);
       const current = this.store.events.atomic(() => {
-        const bound = this.decisionTarget(tx, effect, false);
+        const bound = this.decisionTarget(tx, effect);
         if (!bound) return;
         const latest = this.store.approval(effect.target)!;
         if (latest.version !== approval.version) return;
@@ -760,7 +866,7 @@ export class DurableRuntime {
       if (!current) return;
       approval = this.store.approval(effect.target)!;
     }
-    const current = this.decisionTarget(tx, effect, revocation);
+    const current = this.decisionTarget(tx, effect);
     if (!current) return;
     await this.sendBound(current, effect.key, { type: revocation ? "approval-invalidation" : "approval-decision", requestId: effect.key,
       approvalId: approval.approvalId, transactionId: tx.transactionId, role: tx.role, sessionId: tx.sessionId,
@@ -768,13 +874,13 @@ export class DurableRuntime {
       ...(revocation && { supersedesRequestId: stableKey("approval-delivery", approval.approvalId) }) }, signal);
   }
 
-  private decisionTarget(tx: Transaction, effect: Effect, revocation: boolean) {
+  private decisionTarget(tx: Transaction, effect: Effect) {
     const current = this.store.transaction(tx.transactionId);
     const lease = this.store.lease(tx);
     if (current?.generation !== tx.generation || current.sessionId !== tx.sessionId || current.terminal !== tx.terminal ||
-      current.terminalName !== tx.terminalName || (current.status !== "running" && !(revocation && current.status === "waiting-approval")) ||
+      current.terminalName !== tx.terminalName || current.status !== "running" ||
       this.store.effect(effect.key)?.receipt || this.store.recordedRunnerExit(current) ||
-      lease?.owner !== this.owner || lease.lease_until <= this.store.now() || !revocation && !lease.counts_slot) return;
+      lease?.owner !== this.owner || lease.lease_until <= this.store.now() || !lease.counts_slot) return;
     return current;
   }
 
@@ -828,7 +934,8 @@ export class DurableRuntime {
   private async liveApprovalObject(tx: Transaction, approval: Approval, signal?: AbortSignal, recheckUnchanged = true) {
     const workflow = this.workflow(tx)!;
     if (approval.binding && (approval.generation !== tx.generation || (tx.version !== approval.binding.transactionVersion &&
-      !(approval.receipt && tx.status === "running" && tx.version === approval.binding.transactionVersion + 1)))) return { reason: "approval_changed" };
+      !(approval.receipt && tx.status === "running" &&
+        (tx.version === approval.binding.transactionVersion + 1 || tx.resuming && tx.version === approval.binding.transactionVersion + 2))))) return { reason: "approval_changed" };
     if (approval.binding?.issue) {
       try { this.assertIssueTarget(tx, approval.binding.issue.targetRepository); }
       catch { return { reason: "issue_target_not_allowed" }; }
@@ -892,6 +999,7 @@ export class DurableRuntime {
       return this.store.recordDecision(approval, reply, eventTime);
     });
     if (!result) throw new DurableError(409, "github_object_changed");
+    this.scheduleSoon();
     return this.decisionReceipt(result);
   }
 
@@ -899,7 +1007,7 @@ export class DurableRuntime {
     const workflow = this.workflow(tx);
     const number = tx.envelope.object.kind === "discord_request" ? tx.envelope.object.issueNumber
       : tx.envelope.object.kind === "issue" ? tx.envelope.object.number : undefined;
-    if (tx.status !== "completed" && tx.envelope.action !== "CONSULT" && request.action === "EXEC" &&
+    if (!terminalStatus(tx.status) && tx.envelope.action !== "CONSULT" && request.action === "EXEC" &&
       workflow?.repository === request.repository && number !== undefined &&
       number === request.object.issueNumber && request.route.configRevision === workflow.configRevision &&
       tx.envelope.route.configRevision === workflow.configRevision) return workflow;
@@ -970,6 +1078,7 @@ export class DurableRuntime {
       }
       return result;
     });
+    this.scheduleSoon();
     return this.decisionReceipt(result);
   }
 
@@ -978,7 +1087,10 @@ export class DurableRuntime {
     if (title != null) this.store.updateObjectTitle(ref, title);
     if (!this.store.objectApprovals(ref).length) return;
     const review = pointer.event === "pull_request_review" && ["submitted", "dismissed"].includes(pointer.action ?? "");
-    if (review || this.isLifecycleEvent(pointer)) this.store.queueNativeAction(pointer.deliveryId, pointer);
+    if (review || this.isLifecycleEvent(pointer)) {
+      this.store.queueNativeAction(pointer.deliveryId, pointer);
+      this.scheduleSoon();
+    }
   }
 
   private async reconcileNativeActions(signal?: AbortSignal) {

@@ -110,6 +110,14 @@
   "properties": {
     "version": {"const": 1},
     "bucketSeconds": {"const": 3600},
+    "bucketSchedule": {
+      "type": "object", "additionalProperties": false, "required": ["timezone", "boundaries"],
+      "properties": {
+        "timezone": {"type": "string", "minLength": 1},
+        "boundaries": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 0, "maximum": 23}}
+      },
+      "default": {"timezone": "Asia/Shanghai", "boundaries": [0, 8, 12, 14, 16, 18, 20, 22]}
+    },
     "channels": {
       "type": "object",
       "additionalProperties": {
@@ -139,6 +147,11 @@
         "leaseSeconds": {"$ref": "#/$defs/seconds"},
         "heartbeatSeconds": {"$ref": "#/$defs/seconds"},
         "dispatchTimeoutSeconds": {"$ref": "#/$defs/seconds"},
+        "unclosedTurnGraceSeconds": {"$ref": "#/$defs/seconds", "default": 60},
+        "blockedGraceSeconds": {"$ref": "#/$defs/seconds", "default": 30},
+        "errorGraceSeconds": {"$ref": "#/$defs/seconds", "default": 15},
+        "progressTimeoutSeconds": {"$ref": "#/$defs/seconds", "default": 3600},
+        "queueAgingSeconds": {"$ref": "#/$defs/seconds", "default": 900},
         "approvalTimeoutSeconds": {"$ref": "#/$defs/seconds", "deprecated": true}
       }
     },
@@ -147,6 +160,8 @@
   }
 }
 ```
+
+`transaction` 的生命周期阈值以秒为单位，省略时使用 Schema 列出的默认值。`bucketSchedule.timezone` 使用 IANA 时区，`boundaries` 按每天窗口起始小时升序排列。既有 `bucketSeconds: 3600` 配置仍有效。
 
 ## 单仓工作流 Schema
 

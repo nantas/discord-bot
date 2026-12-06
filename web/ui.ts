@@ -162,7 +162,7 @@ const labels = {
   untrusted: "不受信", stale: "已过期", duplicate: "重复", attention: "需关注", ignored: "已忽略",
   pending: "待处理", processed: "已处理", received: "已接收", acknowledged: "已确认",
   active: "活跃", historical: "历史", running: "运行中", queued: "排队中", completed: "已完成",
-  waiting: "等待中", "waiting-approval": "等待审批", "waiting-human": "等待人工",
+  waiting: "等待中", "waiting-approval": "等待审批", "waiting-external": "等待外部事件", "waiting-human": "等待人工", cancelled: "已取消",
   user: "用户", assistant: "Agent", system: "系统", toolResult: "工具结果", tool: "工具",
   session: "会话", document: "文档", entry: "记录",
   approval: "审批", approvalAudit: "审批审计", callback: "Worker 回调", effect: "执行记录",
@@ -174,7 +174,7 @@ const labels = {
 };
 const statuses = {
   bad: ["stale", "untrusted", "attention"],
-  warn: ["pending", "queued", "waiting", "waiting-human", "waiting-approval"],
+  warn: ["pending", "queued", "waiting", "waiting-human", "waiting-approval", "waiting-external"],
   good: ["active", "running", "completed", "acknowledged", "delivered", "subscribed", "already_delivered"],
   neutral: ["unsubscribed", "ignored", "historical", "duplicate"],
 };
@@ -882,7 +882,7 @@ function showTransaction(owner, host, ref) {
       copyButton("复制工作区路径", workspaceArg ? workspace : undefined),
       copyButton("复制 cd 命令", workspaceArg ? "cd " + workspaceArg : undefined), rawButton(overview.rawUrl));
     if (scene) scene.className += " scene-actions";
-    const waiting = ["waiting", "waiting-human", "waiting-approval"].includes(tx?.status);
+    const waiting = ["waiting", "waiting-human", "waiting-approval", "waiting-external"].includes(tx?.status);
     headline.replaceChildren(box("article", "card phase stack",
       el("h2", txObject(tx) ?? "事务详情"),
       transactionIdentity(tx),

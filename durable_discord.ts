@@ -7,7 +7,7 @@ import type { Workflow } from "./event_router.ts";
 import { stableKey } from "./event_router.ts";
 import type { NativeConfig } from "./native_config.ts";
 import type { DurablePresentation, DurableRuntime } from "./durable_runtime.ts";
-import { DurableError, type Approval, type ApprovalDecision, type CreatedIssue, type DiscordMapping, type DurableStore } from "./durable_store.ts";
+import { DurableError, terminalStatus, type Approval, type ApprovalDecision, type CreatedIssue, type DiscordMapping, type DurableStore } from "./durable_store.ts";
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 
 export function approvalButtons(approval: Pick<Approval, "approvalId" | "version" | "receipt" | "invalidated" | "handoff">,
@@ -92,7 +92,7 @@ export async function handleApprovalModalButton(store: DurableStore, config: Nat
     return;
   }
   const status = tx?.status;
-  const canOpen = approval.scope === "discord-supplement" ? status !== "completed"
+  const canOpen = approval.scope === "discord-supplement" ? !!status && !terminalStatus(status)
     : status === (approval.scope === "tx-recovery" ? "waiting-human" : "waiting-approval");
   if (!tx || !canOpen || approval.receipt || approval.invalidated || tx.generation !== approval.generation ||
     tx.envelope.route.configRevision !== workflow.configRevision) {
@@ -453,6 +453,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       if (!workflow) throw new Error("handoff_workflow_unavailable");
       await present(item.handoffKey, channelId(workflow), {
         kind: "phase-handoff", ...noticeDisposition("phase-handoff", item.handoff), lifecycle: "open",
+        ...(item.status === "waiting-external" ? { badge: "等待外部事件" } : item.status === "cancelled" ? { badge: "已取消" } : {}),
         object: objectMeta(tx.ref, tx.objectTitle, tx.envelope.action), summary: item.handoff.summary, handoff: item.handoff,
         requestSummary: tx.envelope.object.kind === "discord_request" ? tx.envelope.object.summary : undefined,
         transactionId: tx.transactionId, phase: item.phase, handoffKey: item.handoffKey,

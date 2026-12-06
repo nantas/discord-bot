@@ -79,6 +79,13 @@ export function consultFailureSummary(reason: string) {
   const failure: Record<string, string> = {
     worktree_unavailable: "事务工作树不可用。请检查受信路径、远端分支和访问权限。",
     runner_crash_limit: "运行器连续退出。请检查运行日志。",
+  runner_circuit_open: "运行器连续退出，已停止自动重试。请检查运行日志。",
+  runner_unclosed_turn: "运行器回合已结束，事务仍未提交完成或等待状态。",
+  runner_blocked: "运行器持续阻塞，已暂停事务。",
+  runner_progress_timeout: "运行器长时间没有提交进展，已暂停事务。",
+  operator_cancelled: "操作员已取消事务。",
+  "waiting-external": "等待外部事件",
+  cancelled: "已取消",
     runner_exited: "运行器在提交结果前退出。请检查运行日志。",
     hc_unavailable: "无法连接 Herdr。请检查本机服务和登录会话。",
     runner_launch_unknown: "运行器启动结果未确认。请检查运行日志。",

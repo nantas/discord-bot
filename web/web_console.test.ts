@@ -714,7 +714,7 @@ test("timeline folds heartbeat runs before pagination while transaction audit re
     [...heartbeatIds, "heartbeat-before-subscription", "heartbeat-final", "heartbeat-latest"]);
   const oldest = await readJson<{ requestId: string; receipt: typeof oldHeartbeat }>(web, heartbeats[0].rawUrl, headers);
   assert.equal(oldest.requestId, "heartbeat-1");
-  assert.deepEqual({ ...oldest.receipt, leaseUntil: null }, { ...oldHeartbeat, leaseUntil: null });
+  assert.deepEqual({ ...oldest.receipt, leaseUntil: null }, { ...oldHeartbeat, leaseUntil: null, ok: true, directive: "continue" });
   assert.ok(oldest.receipt.leaseUntil > time);
 });
 
