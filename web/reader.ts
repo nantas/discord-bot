@@ -17,7 +17,7 @@ type RowSource = {
   table: string; columns: string; payloads: Record<string, string>; join?: string; filter: string; params: SQLOutputValue[];
 };
 export const inboxFilters = ["all", "subscribed", "unsubscribed", "delivered", "attention"] as const;
-export const transactionFilters = ["all", "active", "running", "queued", "waiting", "completed"] as const;
+export const transactionFilters = ["all", "active", "running", "queued", "waiting", "waiting-approval", "waiting-external", "waiting-human", "completed", "cancelled"] as const;
 export const timelineTypes = ["inbox", "delivery", "transaction", "message", "bucket", "ledger"] as const;
 export const rawKinds = ["inbox", "delivery", "route", "transaction", "effect", "bucket-doc", "bucket-entry", "worker-entry", "callback", "ledger-entry"] as const;
 type InboxFilter = typeof inboxFilters[number];
@@ -26,7 +26,7 @@ type TimelineType = typeof timelineTypes[number];
 export type RawKind = typeof rawKinds[number];
 type RefFamily = "buckets" | "dialogue-buckets" | "transactions" | "worker-sessions" | "raw";
 type Worker = { transactionId: string; workspace: string; piSession: string };
-type Source = "events" | "pi" | "transcripts" | "bucket";
+type Source = "events" | "pi" | "transcripts" | "bucket" | "slots";
 type TranscriptRevision = { stat: Stats; scanned: number; version: number };
 export type Revisions = Record<Source, string>;
 export type ReaderOptions = {
@@ -34,6 +34,7 @@ export type ReaderOptions = {
   statePath: string;
   eventsPath?: string;
   now?: () => number;
+  maxConcurrentTransactions?: number;
   viewerSecret?: string;
   discordGuildId?: string;
   redactionSecrets?: () => readonly string[];
@@ -52,7 +53,7 @@ const bucketColumns = "hour, conversation_id AS conversationId, ledger_version A
 const launchSucceeded = `kind = 'runner-launch' AND CASE WHEN json_valid(receipt)
   THEN json_extract(receipt, '$.started') IS NOT 0 ELSE receipt IS NOT NULL END`;
 const emptyInboxCounts = { total: 0, subscribed: 0, unsubscribed: 0, pending: 0, delivered: 0, attention: 0 };
-const emptyTransactionCounts = { total: 0, running: 0, queued: 0, waitingApproval: 0, waitingHuman: 0, completed: 0 };
+const emptyTransactionCounts = { total: 0, running: 0, queued: 0, waitingApproval: 0, waitingHuman: 0, waitingExternal: 0, completed: 0, cancelled: 0 };
 const bucketKeys = (hour: string) => [`utc-hour:${hour}`, JSON.stringify(`utc-hour:${hour}`)];
 const ledgerKind = "discord.bucket-ledger";
 const snowflake = (id: unknown): id is string => typeof id === "string" && /^\d{15,22}$/.test(id);
@@ -128,9 +129,9 @@ const pointerRepo = (column: string, path = "$") => boundedText(jsonPath(column,
 const pointerObject = (column: string, path = "$") => boundedText(jsonPath(column, `${path}.object`));
 
 function visibleTransactionRows(db: DatabaseSync, columns: string) {
-  const rows = (comparison: "=" | "<>") => db.prepare(`SELECT ${columns} FROM transactions WHERE status ${comparison} 'completed'
+  const rows = (comparison: "IN" | "NOT IN") => db.prepare(`SELECT ${columns} FROM transactions t WHERE status ${comparison} ('completed', 'cancelled')
     ORDER BY updated_at DESC, transactionId LIMIT 100`).all();
-  return [...rows("<>"), ...rows("=")].sort((left, right) => Number(right.updatedAt) - Number(left.updatedAt) ||
+  return [...rows("NOT IN"), ...rows("IN")].sort((left, right) => Number(right.updatedAt) - Number(left.updatedAt) ||
     Buffer.compare(Buffer.from(String(left.transactionId)), Buffer.from(String(right.transactionId))));
 }
 
@@ -387,7 +388,7 @@ function jsonLines(fd: number, stat: Stats, { cursor, limit }: Page): PageResult
 export class InvalidPageCursor extends Error {}
 
 export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir, "events.sqlite3"), now = Date.now,
-  viewerSecret, discordGuildId, redactionSecrets }: ReaderOptions) {
+  viewerSecret, discordGuildId, redactionSecrets, maxConcurrentTransactions = 2 }: ReaderOptions) {
   let events: DatabaseSync | undefined;
   let pi: DatabaseSync | undefined;
   let closed = false;
@@ -470,6 +471,8 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     let rootPath: string;
     let directoryPath: string;
     let workspace: string;
+    let workspaceMissing = false;
+    if (!isAbsolute(worker.workspace)) return;
     let names: Iterable<string>;
     try {
       const parentPath = realpathSync(dirname(transcriptRoot));
@@ -484,7 +487,12 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
       rootPath = join(parentPath, basename(transcriptRoot));
       directoryPath = join(rootPath, basename(directory));
       if (realpathSync(transcriptRoot) !== rootPath || realpathSync(directory) !== directoryPath) return;
-      workspace = realpathSync(worker.workspace);
+      try { workspace = realpathSync(worker.workspace); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        workspace = resolve(worker.workspace);
+        workspaceMissing = true;
+      }
       const cached = sessionId === undefined ? undefined : summarySessions.get(worker.transactionId);
       names = sessionId === undefined ? readdirSync(directory).filter((name) => name.endsWith(".jsonl")).sort() :
         summarySessionNames(directoryPath, sessionId, cached && cached.sessionId === sessionId ? cached.name : undefined);
@@ -516,7 +524,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
           (sessionId !== undefined && header.id !== sessionId) ||
           (name !== `${header.id}.jsonl` && !name.endsWith(`_${header.id}.jsonl`)) || typeof header.cwd !== "string" ||
           !isAbsolute(header.cwd) || typeof header.timestamp !== "string" || !Number.isFinite(Date.parse(header.timestamp))) continue;
-        if (realpathSync(header.cwd) !== workspace) continue;
+        if ((workspaceMissing ? resolve(header.cwd) : realpathSync(header.cwd)) !== workspace) continue;
         if (sessionId !== undefined) {
           summarySessions.delete(worker.transactionId);
           summarySessions.set(worker.transactionId, { sessionId, name });
@@ -532,7 +540,8 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
 
   function revisions(): Revisions {
     const db = eventDb();
-    // Sample the commit version before reading dependent state. A commit during this read is observed next time.
+    // SQLite data_version fingerprints all committed event DB writes, including transaction
+    // telemetry, leases and session history. Sample it first to cover races with snapshot reads.
     const eventVersion = db?.prepare("PRAGMA data_version").get()?.data_version ?? 0;
     const piStorage = piDb();
     const piVersion = piStorage?.prepare("PRAGMA data_version").get()?.data_version ?? 0;
@@ -547,7 +556,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     const observed = new Map<string, TranscriptRevision>();
     if (db && hasTable(db, "transactions")) {
       const workers = db.prepare(`SELECT transactionId, workspace, piSession FROM transactions
-        WHERE status <> 'completed' OR transactionId IN (SELECT transactionId FROM transactions WHERE status = 'completed'
+        WHERE status NOT IN ('completed', 'cancelled') OR transactionId IN (SELECT transactionId FROM transactions WHERE status IN ('completed', 'cancelled')
           ORDER BY updated_at DESC, transactionId LIMIT 100) ORDER BY transactionId`).all() as Worker[];
       let buffer: Buffer | undefined;
       for (const worker of workers) {
@@ -570,7 +579,9 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     }
     transcriptSizes = observed;
     const transcripts = JSON.stringify([...observed].map(([key, { version }]) => [key, version]));
-    return { events: String(eventVersion), pi: `${piVersion}:${commitSeq}`, transcripts, bucket: currentHour() };
+    // Lease expiry can change slot utilization without a SQLite commit.
+    const slots = db ? JSON.stringify(liveLeases(db, now()).map(row => [row.transactionId, row.leaseUntil])) : "[]";
+    return { events: String(eventVersion), pi: `${piVersion}:${commitSeq}`, transcripts, bucket: currentHour(), slots };
   }
 
   function hourlyRows(db: DatabaseSync, limit: number, hour?: string, before?: string) {
@@ -641,12 +652,42 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     return pageResult(rows, limit, dialogueBucketRow, row => [Number(row.position)]);
   }
 
+  function hasCountedLeases(db: DatabaseSync) {
+    return hasTable(db, "transaction_leases") && hasColumn(db, "transaction_leases", "counts_slot");
+  }
+
+  const liveSlot = "counts_slot = 1 AND lease_until > ?";
+  function liveLeases(db: DatabaseSync, at: number, holders = false) {
+    if (!hasCountedLeases(db)) return [];
+    const details = holders ? `, t.object_kind AS objectKind, t.status, t.phase, t.terminal, ${jsonPath("t.envelope", "$.action")} AS action,
+      ${["hc_state AS hcState", "hc_status AS hcStatus", "stalled_since AS stalledSince", "stall_reason AS stallReason"].map(mapping => {
+        const [column, name] = mapping.split(" AS ");
+        return `${telemetry(db, "transactions", column, "t")} AS ${name}`;
+      }).join(", ")}` : "";
+    return db.prepare(`SELECT l.transactionId, l.lease_until AS leaseUntil${details} FROM transaction_leases l
+      ${holders ? "JOIN transactions t ON t.transactionId = l.transactionId" : ""} WHERE ${liveSlot} ORDER BY l.transactionId`).all(at);
+  }
+
+  function lifecycleFields(db: DatabaseSync, at: number) {
+    const counts = hasCountedLeases(db) ? `EXISTS (SELECT 1 FROM transaction_leases l WHERE l.transactionId = t.transactionId
+      AND ${liveSlot.replace("?", String(Math.trunc(at)))})` : "0";
+    const fields = Object.entries({ queue_position: "queuePosition", ready_at: "readyAt", queue_block_reason: "queueBlockReason",
+      hc_state: "hcState", hc_status: "hcStatus", hc_turn: "hcTurn", hc_active_children: "hcActiveChildren",
+      hc_finished_children: "hcFinishedChildren", hc_observed_at: "hcObservedAt", stalled_since: "stalledSince",
+      stall_reason: "stallReason", last_progress_at: "lastProgressAt" });
+    return [`${counts} AS countsSlot`, ...fields.map(([column, name]) => `${telemetry(db, "transactions", column, "t")} AS ${name}`)].join(", ");
+  }
+
+  const emptySlots = { used: 0, limit: maxConcurrentTransactions, consultUsed: 0,
+    consultLimit: Math.max(1, maxConcurrentTransactions - 1), stalledCount: 0, holders: [] };
+
   function snapshot(): Record<string, unknown> {
     const db = eventDb();
     const hour = currentHour();
+    const at = now();
     const empty = { currentHour: hour, bucket: null, buckets: [], dialogueBuckets: [], ledger: { version: 0, entries: [] }, subscriptions: [],
       historicalSubscriptions: [], transactions: [], recentRoutes: [], recentDeliveries: [], cursor: cursorState(undefined),
-      inboxCounts: emptyInboxCounts, transactionCounts: emptyTransactionCounts };
+      inboxCounts: emptyInboxCounts, transactionCounts: emptyTransactionCounts, slots: emptySlots };
     if (!db) return cleanFields(empty);
     return readTransaction(db, () => {
       const durable = hasTable(db, "transactions");
@@ -668,27 +709,32 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
         count(*) FILTER (WHERE status = 'running') AS running, count(*) FILTER (WHERE status = 'queued') AS queued,
         count(*) FILTER (WHERE status = 'waiting-approval') AS waitingApproval,
         count(*) FILTER (WHERE status = 'waiting-human') AS waitingHuman,
-        count(*) FILTER (WHERE status = 'completed') AS completed FROM transactions`).get() : emptyTransactionCounts;
+        count(*) FILTER (WHERE status = 'waiting-external') AS waitingExternal,
+        count(*) FILTER (WHERE status = 'completed') AS completed, count(*) FILTER (WHERE status = 'cancelled') AS cancelled FROM transactions`).get() : emptyTransactionCounts;
       const subscriptionRows = (state: "active" | "historical") => hasTable(db, "event_subscriptions") ? db.prepare(`SELECT * FROM event_subscriptions
         WHERE state ${state === "active" ? "=" : "<>"} 'active' ORDER BY rowid DESC LIMIT 100`)
         .all().map((row) => unpack(row, "eventActions")) : [];
       const transactions = durable ? visibleTransactionRows(db, `transactionId, repository, object_kind AS objectKind, object_number AS objectNumber,
         head_sha AS headSha, phase, status, version, role, generation, ${boundedText("waitingReason")} AS waitingReason,
-        ${boundedText("summary")} AS summary, updated_at AS updatedAt,
-        (SELECT count(*) FROM approvals WHERE approvals.transactionId = transactions.transactionId) AS approvalCount,
-        (SELECT count(*) FROM transaction_recovery_audit WHERE transaction_recovery_audit.transactionId = transactions.transactionId) AS recoveryCount`) : [];
+        ${boundedText("summary")} AS summary, updated_at AS updatedAt, ${lifecycleFields(db, at)},
+        (SELECT count(*) FROM approvals WHERE approvals.transactionId = t.transactionId) AS approvalCount,
+        (SELECT count(*) FROM transaction_recovery_audit WHERE transaction_recovery_audit.transactionId = t.transactionId) AS recoveryCount`) : [];
       const recentRoutes = hasTable(db, "event_routes") ? db.prepare(`SELECT routeKey, eventKey, requestId, action, status, ${boundedText("payload")} AS payload
         FROM event_routes ORDER BY rowid DESC LIMIT 50`).all().map((row) => unpack(row, "payload")) : [];
       const recentDeliveries = hasTable(db, "event_deliveries") ? db.prepare(`SELECT deliveryRequestId, transactionId, eventKey, ordering, stale,
         ${boundedText("payload")} AS payload, ${boundedText("receipt")} AS receipt FROM event_deliveries ORDER BY rowid DESC LIMIT 50`).all().map((row) => unpack(row, "payload", "receipt")) : [];
+      const leases = durable ? liveLeases(db, at, true) : [];
       return { ...cleanFields({ ...empty, cursor: cursorState(db), inboxCounts, transactionCounts, subscriptions: subscriptionRows("active"),
         historicalSubscriptions: subscriptionRows("historical"), recentRoutes, recentDeliveries }),
+        slots: { ...emptySlots, used: leases.length, consultUsed: leases.filter(row => row.action === "CONSULT").length,
+          stalledCount: leases.filter(row => row.stalledSince != null).length, holders: leases.map(({ action: _action, ...row }) =>
+            withRef(row, "transactions", String(row.transactionId))) },
         bucket: bucket && withRef(bucket, "buckets", String(bucket.hour)),
         buckets: buckets.map((row) => withRef(row, "buckets", String(row.hour))),
         dialogueBuckets: dialogueBuckets({ limit: 100 }).items,
         ledger: { ...ledger, entries: ledger.entries.map((row) => withRef({ ...row, session_binding: decode(row.session_binding),
           githubUrl: githubUrl(row.repository, row.objectKind, row.objectNumber) }, "transactions", String(row.transactionId))) },
-        transactions: transactions.map((row) => withRef({ ...row, githubUrl: githubUrl(row.repository, row.objectKind, row.objectNumber) },
+        transactions: transactions.map((row) => withRef({ ...unpack(row, "hcFinishedChildren"), countsSlot: !!row.countsSlot, githubUrl: githubUrl(row.repository, row.objectKind, row.objectNumber) },
           "transactions", String(row.transactionId))) };
     });
   }
@@ -748,19 +794,19 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
   function transactions(status: TransactionFilter, { cursor, limit }: Page) {
     const db = eventDb();
     if (!db || !hasTable(db, "transactions")) return { items: [], nextCursor: null, hasMore: false };
-    const predicates = { all: "1", active: "t.status <> 'completed'", running: "t.status = 'running'", queued: "t.status = 'queued'",
-      waiting: "t.status IN ('waiting-approval', 'waiting-human')", completed: "t.status = 'completed'" };
+    const predicate = status === "all" ? "1" : status === "active" ? "t.status NOT IN ('completed', 'cancelled')" :
+      status === "waiting" ? "t.status IN ('waiting-approval', 'waiting-human', 'waiting-external')" : `t.status = '${status}'`;
     const effects = discordEffects("e");
     const rows = orderedRows(db, `t.rowid AS pageKey, t.transactionId, t.repository, t.object_kind AS objectKind,
       t.object_number AS objectNumber, t.phase, t.status, t.terminal, t.terminalName, t.generation,
-      ${triggerEventSql(db, "t")} AS triggerEvent,
+      ${triggerEventSql(db, "t")} AS triggerEvent, ${lifecycleFields(db, now())},
       ${boundedText("t.waitingReason")} AS waitingReason, ${boundedText("t.summary")} AS summary, t.updated_at AS updatedAt,
       (coalesce(t.terminal, '') <> '' OR EXISTS (SELECT 1 FROM transaction_effects WHERE transactionId = t.transactionId AND ${launchSucceeded})) AS agentLaunched,
       ((SELECT count(*) FROM transaction_effects e ${effects.join} WHERE e.transactionId = t.transactionId AND ${effects.match}) +
         (SELECT count(*) FROM callback_receipts WHERE transactionId = t.transactionId)) AS messageCount`,
-      "transactions t", predicates[status], "t.updated_at", "t.rowid", limit + 1,
+      "transactions t", predicate, "t.updated_at", "t.rowid", limit + 1,
       cursor && { time: cursor[0], rowid: cursor[1], includeTies: true });
-    return pageResult(rows, limit, ({ pageKey: _pageKey, ...row }) => ({ ...withRef({ ...row, agentLaunched: !!row.agentLaunched,
+    return pageResult(rows, limit, ({ pageKey: _pageKey, ...row }) => ({ ...withRef({ ...unpack(row, "hcFinishedChildren"), countsSlot: !!row.countsSlot, agentLaunched: !!row.agentLaunched,
       githubUrl: githubUrl(row.repository, row.objectKind, row.objectNumber), summary: humanText(row.summary),
       waitingReason: humanText(row.waitingReason), shortId: shortTransactionId(String(row.transactionId)) }, "transactions", String(row.transactionId)),
       rawUrl: rawLink("transaction", String(row.transactionId)) }), (row) => [Number(row.updatedAt), Number(row.pageKey)]);
@@ -1096,7 +1142,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
         version, ${boundedText("checkpoint", maxDetailRecordBytes)} AS checkpoint, role, sessionId, generation, workspace,
         piSession, terminal, terminalName, replayAfter, ${boundedText("waitingReason")} AS waitingReason,
         ${boundedText("summary")} AS summary, nextProbe, updated_at, updated_at AS updatedAt,
-        ${triggerEventSql(db, "t")} AS triggerEvent FROM transactions t WHERE transactionId = ?`).get(id);
+        ${triggerEventSql(db, "t")} AS triggerEvent, ${lifecycleFields(db, now())} FROM transactions t WHERE transactionId = ?`).get(id);
   }
 
   function latestWorkerSummary(worker: Worker) {
@@ -1134,7 +1180,11 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
       githubUrl: url, discordUrl: latestDiscordUrl, attachCommand };
     const summary = includeTranscriptSummary && typeof row.piSession === "string" && typeof row.workspace === "string" ?
       latestWorkerSummary({ transactionId: id, piSession: row.piSession, workspace: row.workspace }) : null;
-    return { transaction: withRef({ ...unpack(row, "envelope", "observed"), githubUrl: url, shortId: shortTransactionId(id) }, "transactions", id),
+    const sessions = hasTable(db, "transaction_sessions") ? db.prepare(`SELECT generation, role, sessionId, piSession, terminal, terminalName,
+      started_at AS startedAt, closed_at AS closedAt, close_reason AS closeReason FROM transaction_sessions WHERE transactionId = ?
+      ORDER BY generation, started_at, launch_key`).all(id) : [];
+    return { transaction: withRef({ ...unpack(row, "envelope", "observed", "hcFinishedChildren"), countsSlot: !!row.countsSlot, githubUrl: url, shortId: shortTransactionId(id) }, "transactions", id),
+      sessions: sessions.map(cleanFields),
       agentStatus: { ...cleanFields(status), latestDiscordUrl }, links, latestWorkerSummary: summary,
       ...messages, rawUrl: rawLink("transaction", id) };
   }

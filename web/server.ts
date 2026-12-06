@@ -131,8 +131,9 @@ export async function startWebConsole(options: WebConsoleOptions) {
     if (typeof source === "string") registerRedactionSecret(source);
   }
   if (!requireViewerAuth) await refreshSecrets();
-  const { stateDir, statePath, eventsPath, now, discordGuildId } = options;
-  const reader = openWebReader({ stateDir, statePath, eventsPath, now, discordGuildId, redactionSecrets: () => [...resolvedSecrets] });
+  const { stateDir, statePath, eventsPath, now, discordGuildId, maxConcurrentTransactions } = options;
+  const reader = openWebReader({ stateDir, statePath, eventsPath, now, discordGuildId, maxConcurrentTransactions,
+    redactionSecrets: () => [...resolvedSecrets] });
   const cursorKey = randomBytes(32);
   function cursorSignature(scope: string, payload: string) {
     return createHmac("sha256", cursorKey).update(scope).update("\0").update(payload).digest();

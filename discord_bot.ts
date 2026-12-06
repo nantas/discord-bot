@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Client, Events, GatewayIntentBits, PermissionFlagsBits, Routes, type APIMessage, type SendableChannels } from "discord.js";
 import { createDialogueBuckets } from "./dialogue_bucket.ts";
+import { createBucketRollover } from "./durable_notice.ts";
 import { createBotProtocolLoader } from "./bot_protocol.ts";
 import { dialogueDispatch, dialogueDispatchTools } from "./dialogue_dispatch.ts";
 import type { BucketSecrets } from "./bucket_entries.ts";
@@ -44,6 +45,7 @@ let state: ReturnType<typeof openNativeState> | undefined;
 let eventBus: EventBus | undefined;
 let compatibilityEvents: EventStore | undefined;
 let dialogueTask: Promise<void> | undefined;
+let rolloverTask: Promise<void> | undefined;
 let eventTask: Promise<void> | undefined;
 let durableTask: Promise<void> | undefined;
 let callbacks: Awaited<ReturnType<typeof openDurableCallbacks>> | undefined;
@@ -67,7 +69,7 @@ function stop() {
         (async () => {
           if (finishQuestions) questionsDone = Promise.race([finishQuestions(), sleep(5_000, undefined, { ref: false })]);
           await questionsDone;
-          await Promise.allSettled([announcementTask, eventTask, durableTask, dialogueTask, callbacks?.close()]);
+          await Promise.allSettled([announcementTask, eventTask, durableTask, dialogueTask, rolloverTask, callbacks?.close()]);
         })(),
       ]);
       if (viewer.status === "rejected") throw viewer.reason;
@@ -237,7 +239,7 @@ async function main() {
         observedRelaySecrets.add(secret);
         return secret;
       } : undefined },
-      stateDir: state.directory, statePath, discordGuildId: guildId, renderPage: renderWebConsolePage });
+      stateDir: state.directory, statePath, discordGuildId: guildId, maxConcurrentTransactions, renderPage: renderWebConsolePage });
     shutdown.signal.throwIfAborted();
     const consoleUrl = `http://${config.global.webListener.host}:${config.global.webListener.port}/`;
     discord.on(Events.InteractionCreate, (interaction) => {
@@ -278,18 +280,20 @@ async function main() {
   const dialogueError = (error: unknown) => console.error(`频道对话处理失败 (${errorDetail(error)})`);
   const presentationPort = discordPresentationPort(discord);
   const receiptStore = dialogueStore ?? new DurableStore(compatibilityEvents = new EventStore(dialogueEventsPath, "discord-dialogue"));
-  const service = dialogue = createDialogueBuckets({ store: receiptStore, eventsPath: dialogueEventsPath, agent: projectAgent,
+  const bucketSchedule = nativeSettings?.config.global.bucketSchedule;
+  async function findBotMessage(id: string, marker: string, since: number, signal: AbortSignal) {
+    const channel = await untilAborted(signal, () => discord.channels.fetch(id));
+    const user = discord.user;
+    // Empty history without this permission cannot prove a missing send.
+    if (!user || !channel || !("permissionsFor" in channel) || channel.guildId !== guildId ||
+      !channel.permissionsFor(user)?.has(PermissionFlagsBits.ReadMessageHistory)) throw new Error("discord_read_history_unavailable");
+    return presentationPort.find(id, marker, since, signal);
+  }
+  const service = dialogue = createDialogueBuckets({ store: receiptStore, eventsPath: dialogueEventsPath, agent: projectAgent, bucketSchedule,
     secrets: dialogueSecrets, allowedReposAt: (guild, parent) => guild === guildId ? allowedReposAt(parent) : undefined,
     shutdown: shutdown.signal, onError: dialogueError, resolveBotProtocols: protocols?.project,
     port: {
-      async find(id, marker, since, signal) {
-        const channel = await untilAborted(signal, () => discord.channels.fetch(id));
-        const user = discord.user;
-        // Discord can return empty history without this permission. That cannot prove a missing send.
-        if (!user || !channel || !("permissionsFor" in channel) || channel.guildId !== guildId ||
-          !channel.permissionsFor(user)?.has(PermissionFlagsBits.ReadMessageHistory)) throw new Error("discord_read_history_unavailable");
-        return presentationPort.find(id, marker, since, signal);
-      },
+      find: findBotMessage,
       async send(channel, target, marker, nonce, text, signal) {
         const message = await discord.rest.post(Routes.channelMessages(channel), { signal, body: {
           content: `${text}\n-# ${marker}`, nonce, enforce_nonce: true,
@@ -339,6 +343,23 @@ async function main() {
       }));
       if (shutdown.signal.aborted) return;
       if (durable) {
+        const runtime = durable;
+        const rollover = createBucketRollover({ store: receiptStore, schedule: bucketSchedule, channels: subscriptions,
+          sweep: signal => runtime.sweepOrphanTerminals(signal), secrets: dialogueSecrets, onError: dialogueError,
+          port: { find: findBotMessage, async send(channel, content, nonce, signal) {
+            const message = await discord.rest.post(Routes.channelMessages(channel), { signal, body: {
+              content, nonce, enforce_nonce: true, allowed_mentions: { parse: [] },
+            } }) as APIMessage;
+            if (typeof message.id !== "string") throw new Error("discord_message_unknown");
+            return message.id;
+          } },
+        });
+        rolloverTask = (async () => {
+          while (!shutdown.signal.aborted) {
+            await rollover(shutdown.signal).catch(error => { if (!shutdown.signal.aborted) dialogueError(error); });
+            await sleep(10_000, undefined, { signal: shutdown.signal, ref: false });
+          }
+        })().catch(error => { if (!shutdown.signal.aborted) dialogueError(error); });
         void ready.guilds.fetch(guildId).then(guild => guild.commands.create({ name: "inbox",
           description: "查看当前待你处理的阻塞、审批与实操清单（仅自己可见）" }))
           .catch(() => console.error("注册 /inbox 命令失败"));

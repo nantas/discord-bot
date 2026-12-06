@@ -55,6 +55,8 @@ Relay 的 Release 指针保留 ID、tag 和发布时间。控制面使用仓级�
 
 ## Bucket conversation 与 Active Ledger
 
+生命周期分为三层。Active Ledger 持久保存逻辑事务，其数量独立于执行并发。Herdr 与 Pi 按需启动，仅在事务运行期间占用执行名额。对话与治理默认使用 `Asia/Shanghai` 自然窗口 `00:00–08:00`、`08:00–12:00`，以及 `12:00–24:00` 每两小时一窗。控制面定时检测窗口切换并清理已退出终端和孤儿资源。项目频道有待人工或待审批事务，或未完成事务及其阻塞情况自上次播报后发生变化时，按频道发送一次提醒，夜间窗口同样适用。频道和窗口起点共同标识持久收据。 [#64](https://github.com/nantas/discord-bot/issues/64)
+
 ### 连续控制面总账
 
 `events.sqlite3` 中的 `bucket_entry_outbox` 演进为连续总账，是历史检索与 Web 时间线的唯一事实来源。在同一笔业务提交中按稳定语义键持久化条目，保留事件时间、分类、可空的事务 ID 和脱敏摘要，并在已知时写入 `repository`、`channel_id`、`object_kind`、`object_number`。Discord 呈现条目在取得发送或编辑收据后可见。迟到事件保留原事件时间。新条目停止向全局 `utc-hour` Pi Durable 会话双写。SQLite FTS5 索引从总账的已提交、可见条目重建，检索通过只读接口执行，索引不承担事实存储职责。SQLite 升级保留旧库数据并可重复运行。 [#34 决策](https://github.com/nantas/discord-bot/issues/34#issuecomment-7434108496) · [#30 决策](https://github.com/nantas/discord-bot/issues/30#issuecomment-7434108594)
@@ -63,13 +65,13 @@ Relay 的 Release 指针保留 ID、tag 和发布时间。控制面使用仓级�
 
 ### 事务工作区的保留与回收
 
-控制面保留未完成事务的隔离 Git 工作树，包括 `waiting-human` 事务。进入 `completed` 的 SQLite 提交同时写入 `worktree_cleanup_queue`，重启后继续处理持久待办。后台回收先清理终端，再检查工作区占用、Git 归属、工作区状态及提交可达性。通过检查后移除事务工作树及对应的本地 `durable/<12 位十六进制>` 分支。遇到活动终端或暂时不可用时退避重试，安全条件不符时保留工作区和队列阻塞原因。事务历史及完成状态独立于回收结果。 [回收协议](control-execution-protocol.md#事务工作树回收)
+控制面保留未完成事务的隔离 Git 工作树，包括 `waiting-human` 事务。进入 `completed` 或 `cancelled` 的 SQLite 提交同时写入 `worktree_cleanup_queue`，重启后继续处理持久待办。后台回收先清理终端，再检查工作区占用、Git 归属、工作区状态及提交可达性。通过检查后移除事务工作树及对应的本地 `durable/<12 位十六进制>` 分支。遇到活动终端或暂时不可用时退避重试，安全条件不符时保留工作区和队列阻塞原因。事务历史及完成状态独立于回收结果。 [回收协议](control-execution-protocol.md#事务工作树回收)
 
 ### 频道对话 Bucket
 
-Pi Durable `Conversation` 按 `(guildId, parentChannelId, scopeHash, utcHour)` 建立单层对话 Bucket。父频道与其线程共享频道作用域，`scopeHash` 从规范化、排序并去重后的频道 `allowedRepos` 集合确定性计算。`allowedRepos` 来自受信配置中的频道与工作流映射。`utcHour` 取入站被接纳时的 UTC 小时，重试复用已登记的键。只有通过 Discord 对话路由的真实人类消息才创建 Bucket。
+Pi Durable `Conversation` 按 `(guildId, parentChannelId, scopeHash, utcHour)` 建立单层对话 Bucket。父频道与其线程共享频道作用域，`scopeHash` 从规范化、排序并去重后的频道 `allowedRepos` 集合确定性计算。`allowedRepos` 来自受信配置中的频道与工作流映射。`utcHour` 保存入站被接纳时所在窗口的 UTC 起点，重试复用已登记的键。只有通过 Discord 对话路由的真实人类消息才创建 Bucket。
 
-每个模型回合开始前，以确定性方式投影 `prompts/*.md` 中的系统提示、`allowedRepos` 对应的受信 Bot 协议、当前作用域的 Active Ledger 和近期总账条目、以及当前消息的 `ReplyTargetContext`（有可解析的回复目标时）。同一 Bucket 内沿用已提交对话历史。跨 UTC 整点后的首个回合仅携带上一 UTC 小时同一服务器、父频道及仓库作用域的最后 N 轮脱敏对话，按原顺序注入，并受固定条数和体积上限约束。没有同作用域上小时会话时尾注为空。每次投影和工具调用都使用经校验的当前频道作用域。 [Bot 协议](control-execution-protocol.md#仓内-bot-协议)
+每个模型回合开始前，以确定性方式投影 `prompts/*.md` 中的系统提示、`allowedRepos` 对应的受信 Bot 协议、当前作用域的 Active Ledger 和近期总账条目、以及当前消息的 `ReplyTargetContext`（有可解析的回复目标时）。同一 Bucket 内沿用已提交对话历史。新窗口的首个回合注入作用域内全部未完成事务的脱敏摘要，以及上一自然窗口同一服务器、父频道及仓库作用域的最后 N 轮脱敏对话。历史对话按原顺序注入，并受固定条数和体积上限约束。每次投影和工具调用都使用经校验的当前频道作用域。 [Bot 协议](control-execution-protocol.md#仓内-bot-协议)
 
 SQLite `dialogue_turns` 以入站 `discordMessageId` 去重。控制面先持久登记入站与所选 Bucket，再以稳定请求 ID 向 Pi 提交并绑定 `submissionId`。同一 Bucket 的回合串行处理。发送前持久化输出与各分段的稳定发送标识，发送成功后保存出站 Discord 消息 ID。重启从原 Bucket 和请求 ID 对账 Pi 提交，复用已产出的回答。Discord 回执未知时先按原目标和稳定标识对账，确认缺失后才补发该分段。既有一次性 `projectAgent.ask` 对话路径由这一入口替代并移除。
 
@@ -83,7 +85,7 @@ SQLite `dialogue_turns` 以入站 `discordMessageId` 去重。控制面先持久
 | 每日播报 Thread | 仅 `@bot` 或直接 Reply 给 Bot 触发。每日播报按配置时区复用当天线程，`channel` 模式的播报直发主频道。 |
 | 专属对话 Thread | 普通发言可免提及续聊，忽略显式 `@其他人类`。 |
 
-线程采用父频道的授权范围。Discord Thread 的呈现周期与 UTC 对话 Bucket 各自独立。`hourlyThreads.enabled` 为预留配置，默认关闭。 [频道配置](workflow-config-schema.md#全局控制面-schema)
+线程采用父频道的授权范围。Discord Thread 的呈现周期和对话 Bucket 窗口分别配置。`hourlyThreads.enabled` 为预留配置，默认关闭。 [频道配置](workflow-config-schema.md#全局控制面-schema)
 
 Discord 对话派单（`discord_request`）的交接、审批和阻塞卡发回原主频道或仍可用的原线程。控制面校验冻结消息链接、配置服务器、工作流父频道及已记录的来源范围。校验失败或线程不可用时，按目标工作流的播报配置投递。若播报所用的每日线程正是不可用的源线程，则发到目标工作流的主频道。首次在原频道或原线程发卡时，使用 `message_reference` 引用原消息，并设 `fail_if_not_exists: false`，原消息删除后仍可投递。同一张卡后续就地编辑，无需附带引用。卡片以冻结的动作标签和首句短标题标识请求，正文的「任务说明」展示原请求并按卡片长度截断，技术详情可查看完整原始说明。GitHub Issue 和 PR 继续按播报配置投递。 [Discord 通知投影与交互](control-execution-protocol.md#discord-通知投影与交互)
 

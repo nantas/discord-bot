@@ -118,6 +118,7 @@ export function renderWebConsolePage(nonce: string, requireViewerAuth = false): 
       <section class="stat"><h2>Relay 游标</h2><p id="stat-relay">—</p></section>
       <section class="stat"><h2>收件箱</h2><p id="stat-inbox">—</p></section>
       <section class="stat"><h2>事务</h2><p id="stat-tx">—</p></section>
+      <section class="stat" id="slots-overview" hidden><h2>执行槽位</h2><div id="stat-slots" class="badges"></div></section>
       <section class="stat"><h2>当前 Bucket（UTC）</h2><p id="stat-hour" class="mono">—</p></section>
     </div>
   </div>
@@ -162,7 +163,10 @@ const labels = {
   untrusted: "不受信", stale: "已过期", duplicate: "重复", attention: "需关注", ignored: "已忽略",
   pending: "待处理", processed: "已处理", received: "已接收", acknowledged: "已确认",
   active: "活跃", historical: "历史", running: "运行中", queued: "排队中", completed: "已完成",
-  waiting: "等待中", "waiting-approval": "等待审批", "waiting-human": "等待人工",
+  waiting: "等待中", "waiting-approval": "等待审批", "waiting-external": "等待外部事件", "waiting-human": "等待人工", cancelled: "已取消",
+  slots_full: "槽位已满", consult_slot_cap: "咨询并发上限", retry_backoff: "退避冷却中", unresolved_effects: "待收敛副作用",
+  pending_terminal_close: "等待原终端关闭", runner_cleanup_pending: "等待原终端关闭", lease_held: "执行租约占用中", workflow_unavailable: "工作流不可用",
+  runner_unclosed_turn: "回合结束后未提交状态", runner_blocked: "终端持续阻塞", runner_progress_timeout: "长时间没有进展",
   user: "用户", assistant: "Agent", system: "系统", toolResult: "工具结果", tool: "工具",
   session: "会话", document: "文档", entry: "记录",
   approval: "审批", approvalAudit: "审批审计", callback: "Worker 回调", effect: "执行记录",
@@ -174,9 +178,9 @@ const labels = {
 };
 const statuses = {
   bad: ["stale", "untrusted", "attention"],
-  warn: ["pending", "queued", "waiting", "waiting-human", "waiting-approval"],
+  warn: ["pending", "queued", "waiting", "waiting-human", "waiting-approval", "waiting-external"],
   good: ["active", "running", "completed", "acknowledged", "delivered", "subscribed", "already_delivered"],
-  neutral: ["unsubscribed", "ignored", "historical", "duplicate"],
+  neutral: ["unsubscribed", "ignored", "historical", "duplicate", "cancelled"],
 };
 const utc = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "medium", timeZone: "UTC" });
 let active;
@@ -668,6 +672,12 @@ function transactionIdentity(item) {
     item?.generation == null ? undefined : el("span", "gen " + item.generation),
     item?.shortId ? el("span", "#" + item.shortId) : undefined, timestamp(item?.updatedAt));
 }
+function queueStatus(item) {
+  if (!item || !(item.status === "queued" || item.status?.startsWith("waiting-"))) return;
+  const details = [item.queuePosition == null ? null : "排队第 " + item.queuePosition + " 位",
+    item.queueBlockReason ? label(item.queueBlockReason) : null].filter(Boolean);
+  if (details.length) return el("p", details.join(" · "), "warn");
+}
 function transactionRow(item, selected, select) {
   const card = box("article", "card phase",
     box("div", "badges", pill(item.status), pill("phase", item.phase || "未记录阶段"),
@@ -675,6 +685,7 @@ function transactionRow(item, selected, select) {
     el("h3", txObject(item) ?? "事务"),
     transactionIdentity(item),
     el("p", [item.terminalName, "消息 " + (item.messageCount ?? 0)].filter(Boolean).join(" · "), "mono muted"),
+    queueStatus(item),
     summary(item.waitingReason || item.summary),
     actions(button("查看详情", () => select(item.ref ?? item.transactionId)), externalLink(item.githubUrl, "前往 GitHub", "github"), rawButton(item.rawUrl)));
   if (selected === (item.ref ?? item.transactionId)) card.setAttribute("aria-current", "true");
@@ -750,7 +761,7 @@ function splitView(owner, initial, bucket) {
   owner.refreshers.add(() => { list?.refresh(); detail?.refresh(); });
   owner.cleanups.push(() => { list?.dispose(); detail?.dispose(); });
   if (bucket) listPanel.append(filters([["all", "控制面总账与历史会话"], ["dialogue", "频道对话 Bucket"]], "all", load, "Bucket 类型"));
-  else listPanel.append(filters([["all", "全部"], ...["active", "running", "queued", "waiting", "completed"].map((key) => [key, label(key)])], "all", load, "事务状态"));
+  else listPanel.append(filters([["all", "全部"], ...["active", "running", "queued", "waiting", "waiting-approval", "waiting-external", "waiting-human", "completed", "cancelled"].map((key) => [key, label(key)])], "all", load, "事务状态"));
   listPanel.append(listHost);
   load("all");
   if (initial) select(initial);
@@ -882,15 +893,31 @@ function showTransaction(owner, host, ref) {
       copyButton("复制工作区路径", workspaceArg ? workspace : undefined),
       copyButton("复制 cd 命令", workspaceArg ? "cd " + workspaceArg : undefined), rawButton(overview.rawUrl));
     if (scene) scene.className += " scene-actions";
-    const waiting = ["waiting", "waiting-human", "waiting-approval"].includes(tx?.status);
+    const waiting = ["waiting", "waiting-human", "waiting-approval", "waiting-external"].includes(tx?.status);
+    const sessions = overview.sessions ?? [];
+    const sessionTable = sessions.length ? dataTable(["代次", "角色", "Pi 会话", "会话 ID", "终端", "启动时间", "关闭时间", "关闭原因"],
+      sessions.map((session) => [session.generation, session.role, session.piSession, session.sessionId,
+        [session.terminal, session.terminalName !== session.terminal && session.terminalName].filter(Boolean).join(" · "),
+        dateText(session.startedAt), dateText(session.closedAt), session.closeReason])) : undefined;
+    if (sessionTable) {
+      sessionTable.tabIndex = 0;
+      sessionTable.setAttribute("role", "region");
+      sessionTable.setAttribute("aria-label", "会话历史");
+    }
     headline.replaceChildren(box("article", "card phase stack",
       el("h2", txObject(tx) ?? "事务详情"),
       transactionIdentity(tx),
       box("div", "badges", pill(tx?.status), pill("phase", tx?.phase || "未记录阶段"),
         pill(launched ? "running" : "historical", launched ? "Agent 已启动" : "Agent 未启动")),
       waiting && tx?.waitingReason ? el("p", "等待原因 · " + tx.waitingReason, "warn waiting-reason") : undefined,
+      queueStatus(tx),
       scene ? group("前往处理现场", scene) : undefined,
       fields([["工作区", workspace], ["终端", terminalName ?? terminal]]),
+      (tx?.hcState != null || tx?.hcObservedAt != null || tx?.lastProgressAt != null || tx?.stalledSince != null) ? group("Herdr 状态",
+        fields([["终端状态", tx.hcState], ["回合状态", tx.hcStatus], ["回合", tx.hcTurn], ["运行子终端", tx.hcActiveChildren],
+          ["结束子终端", tx.hcFinishedChildren], ["观测时间", dateText(tx.hcObservedAt)], ["最近进展", dateText(tx.lastProgressAt)],
+          ["停滞起点", dateText(tx.stalledSince)], ["停滞原因", tx.stallReason ? label(tx.stallReason) : null]])) : undefined,
+      sessionTable ? group("会话历史", sessionTable) : undefined,
       tx?.summary ? el("p", tx.summary, "reading-text") : undefined,
       overview.latestWorkerSummary ? group("Agent 最新进展", el("p", overview.latestWorkerSummary, "reading-text")) : undefined));
   }
@@ -1108,8 +1135,12 @@ function showView(key, ref) {
   }
   if (key === "timeline") {
     const ledger = box("div", "stack", activeLedger(latestSnapshot));
-    owner.refreshers.add(() => ledger.replaceChildren(activeLedger(latestSnapshot)));
-    outlet.replaceChildren(box("div", "stack", headingPanel("Active Ledger", ledger),
+    const slots = box("div", null, slotHolders(latestSnapshot));
+    owner.refreshers.add(() => {
+      ledger.replaceChildren(activeLedger(latestSnapshot));
+      slots.replaceChildren(...[slotHolders(latestSnapshot)].filter(Boolean));
+    });
+    outlet.replaceChildren(box("div", "stack", slots, headingPanel("Active Ledger", ledger),
       makeFeed(owner, { path: key, parameter: "types", omitAll: true, name: views[key], render: timelineRow,
         filters: [["all", "全部"], ...["inbox", "delivery", "transaction", "message", "bucket", "ledger"].map((value) => [value, label(value)])], filterName: "时间线分类" })));
   } else if (key === "inbox") {
@@ -1118,6 +1149,17 @@ function showView(key, ref) {
   } else {
     outlet.replaceChildren(splitView(owner, ref, key === "buckets"));
   }
+}
+
+function slotHolders(snapshot) {
+  const holders = snapshot?.slots?.holders ?? [];
+  if (!holders.length) return;
+  return headingPanel("槽位占用", dataTable(["事务", "Phase", "终端", "状态", "租约到期"], holders.map((holder) => [
+    button(holder.transactionId?.slice(0, 12) ?? "查看事务", () => showView("transactions", holder.ref ?? holder.transactionId)),
+    holder.phase, holder.terminal, box("div", "badges", pill(holder.status),
+      holder.hcStatus ? el("span", holder.hcStatus) : undefined, holder.stalledSince != null ? pill("attention", "停滞") : undefined),
+    dateText(holder.leaseUntil),
+  ])));
 }
 
 function activeLedger(snapshot) {
@@ -1153,7 +1195,11 @@ function updateCounters(snapshot) {
   const count = (value) => value ?? "—";
   byId("stat-relay").textContent = "持久化 " + count(cursor.persisted) + " · 已确认 " + count(cursor.acknowledged);
   byId("stat-inbox").textContent = "已订阅 " + count(inbox.subscribed) + " · 无人订阅 " + count(inbox.unsubscribed) + " · 已投递 " + count(inbox.delivered) + " · 需关注 " + count(inbox.attention);
-  byId("stat-tx").textContent = "运行 " + count(tx.running) + " · 排队 " + count(tx.queued) + " · 等待 " + count((tx.waitingApproval ?? 0) + (tx.waitingHuman ?? 0)) + " · 完成 " + count(tx.completed);
+  byId("stat-tx").textContent = "运行 " + count(tx.running) + " · 排队 " + count(tx.queued) + " · 等待 " + count((tx.waitingApproval ?? 0) + (tx.waitingHuman ?? 0) + (tx.waitingExternal ?? 0)) + " · 完成 " + count(tx.completed) + " · 取消 " + count(tx.cancelled);
+  const slots = snapshot.slots;
+  byId("slots-overview").hidden = !slots;
+  if (slots) byId("stat-slots").replaceChildren(el("span", slots.used + " / " + slots.limit),
+    ...[slots.stalledCount > 0 ? pill("attention", "停滞 " + slots.stalledCount) : undefined].filter(Boolean));
   byId("stat-hour").textContent = snapshot.currentHour;
 }
 function connect(cursor) {

@@ -217,7 +217,7 @@ test("real lifecycle commits write scoped entries and leave heartbeats and stand
   const entries = f.entries();
   assert.ok(entries.some(({ data }) => data.text.startsWith("SILENT")), JSON.stringify(entries.map(({ data }) => data.text)));
   assert.deepEqual(entries.map(({ data }) => data.category), ["route", "dispatch", "dispatch", "phase", "phase", "approval", "discord",
-    "approval", "discord", "phase", "approval", "blocker", "discord", "recovery", "recovery", "phase", "route", "discord", "route", "discord", "discord"]);
+    "approval", "discord", "recovery", "phase", "approval", "blocker", "discord", "recovery", "recovery", "phase", "route", "discord", "route", "discord", "discord"]);
   assert.match(entries.at(-1)!.data.text, /阻塞已恢复/);
   assert.equal(entries.filter(({ data }) => data.text.includes("Committed progress") && data.text.startsWith("实施")).length, 1);
   for (const text of ["请求审批", "审批决定 · discord · approve", "审批失效 · scope_changed", "重新核验恢复", "事务换代", "完成 · completed", "NOTIFY", "SILENT"]) {
@@ -231,7 +231,7 @@ test("real lifecycle commits write scoped entries and leave heartbeats and stand
   const complete = tx();
   const currentToken = f.store.issueToken(complete);
   assert.deepEqual(f.store.callback(complete, currentToken, "heartbeat", "after-finish", "heartbeat-payload", () => assert.fail("completed heartbeat")),
-    { phase: "完成", status: "completed", version: complete.version, leaseUntil: null });
+    { ok: true, directive: "shutdown", phase: "完成", status: "completed", version: complete.version, leaseUntil: null });
   const signal = AbortSignal.timeout(5_000);
   const dialogue = await f.agent.openDialogue("synthetic", signal);
   assert.equal(await f.agent.runDialogue(dialogue, "dialogue:one", "Standalone question", async () => ({ requestId: "dialogue:one",
@@ -293,14 +293,14 @@ test("delayed phase, approval, and a reconciled Discord send keep original event
   await f.runtime.processOnce();
   const id = route.envelope!.transactionId;
   const tx = () => f.store.transaction(id)!;
-  const approval = f.store.openApproval(tx(), "first-approval", "work", "Inspect next hour?", f.workflow.approval.approverGroup, issue);
-  await f.runtime.processOnce();
   const priorRows = f.bucketRows();
   const priorEntries = f.entries();
   const binding = tx();
   const token = f.store.issueToken(binding);
   f.store.callback(binding, token, "phase", "late-phase", "payload", (current) =>
-    f.store.phase(current, "复核", "waiting-approval", "Delayed phase", null, null));
+    f.store.phase(current, "复核", "running", "Delayed phase", null, null));
+  const approval = f.store.openApproval(tx(), "first-approval", "work", "Inspect next hour?", f.workflow.approval.approverGroup, issue);
+  await f.runtime.processOnce();
   f.store.recordDecision(f.store.approval(approval.approvalId)!, { decision: "approve", actor: "101", channel: "github", evidence: "fixture-review" }, eventTime);
   const notify = f.intent("NOTIFY");
   f.failSend();
@@ -318,7 +318,7 @@ test("delayed phase, approval, and a reconciled Discord send keep original event
   assert.deepEqual(f.bucketRows().slice(0, 1), priorRows);
   assert.deepEqual(f.entries().slice(0, priorEntries.length), priorEntries);
   const written = f.entries().slice(priorEntries.length);
-  assert.equal(written.filter(({ data }) => data.text.includes("Delayed phase") && data.eventTime === latePhaseTime && data.transactionId === id).length, 1);
+  assert.equal(written.filter(({ data }) => data.text.startsWith("复核 · running\nDelayed phase") && data.eventTime === latePhaseTime && data.transactionId === id).length, 1);
   assert.equal(written.filter(({ data }) => data.text.startsWith("审批决定 · github") && data.eventTime === eventTime && data.transactionId === id).length, 1);
   assert.equal(written.filter(({ data }) => data.category === "discord" && data.text.includes("议题已创建") && data.eventTime === latePhaseTime).length, 1);
   assert.equal(searchLedgerHistory(f.eventsPath, scope, { category: "discord", query: "议题已创建", hour: h1 }).items.length, 1);

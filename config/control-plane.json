@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "bucketSeconds": 3600,
+  "bucketSchedule": { "timezone": "Asia/Shanghai", "boundaries": [0, 8, 12, 14, 16, 18, 20, 22] },
   "discordPresentation": {
     "mode": "daily",
     "timezone": "Asia/Shanghai",

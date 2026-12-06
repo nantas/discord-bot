@@ -99,6 +99,27 @@ test("object reconciliation defaults to 900 seconds and validates an explicit in
   }
 });
 
+test("lifecycle settings retain legacy UTC hours and default new configurations to Beijing windows", context => {
+  const f = fixture(context);
+  const loaded = readNativeConfig(f.path).global;
+  assert.equal(loaded.bucketSeconds, 3600);
+  assert.deepEqual(loaded.bucketSchedule, { timezone: "UTC", boundaries: [...Array(24).keys()] });
+  const { bucketSeconds: _legacy, ...withoutLegacy } = f.global;
+  writeFileSync(f.globalPath, JSON.stringify(withoutLegacy));
+  assert.deepEqual(readNativeConfig(f.path).global.bucketSchedule, { timezone: "Asia/Shanghai", boundaries: [0, 8, 12, 14, 16, 18, 20, 22] });
+  assert.deepEqual(loaded.transaction, { ...f.global.transaction, unclosedTurnGraceSeconds: 60, blockedGraceSeconds: 30,
+    errorGraceSeconds: 15, progressTimeoutSeconds: 3600, queueAgingSeconds: 900 });
+  const write = (transaction: object, bucketSchedule: object) => writeFileSync(f.globalPath, JSON.stringify({ ...f.global, transaction, bucketSchedule }));
+  const schedule = { timezone: "Europe/London", boundaries: [0, 12] };
+  write({ ...f.global.transaction, blockedGraceSeconds: 20 }, schedule);
+  assert.equal(readNativeConfig(f.path).global.transaction.blockedGraceSeconds, 20);
+  assert.deepEqual(readNativeConfig(f.path).global.bucketSchedule, schedule);
+  write(f.global.transaction, { ...schedule, boundaries: [12, 0] });
+  assert.throws(() => readNativeConfig(f.path), /bucketSchedule\.boundaries/);
+  write({ ...f.global.transaction, queueAgingSeconds: 0 }, schedule);
+  assert.throws(() => readNativeConfig(f.path), /queueAgingSeconds/);
+});
+
 test("directChat accepts only a boolean for a configured Discord alias and defaults off", (context) => {
   const f = fixture(context);
   assert.equal(readNativeConfig(f.path).global.channels, undefined);

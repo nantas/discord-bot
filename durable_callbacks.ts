@@ -135,12 +135,15 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
         return store.reviewClaim(ref, tx, operation, requestId, reviewId);
       }
       if (tx.role !== tx.envelope.role) throw new DurableError(403, "primary_session_required");
-      if (data.status !== "running" && data.status !== "completed" || !isSequence(data.version)) return bad();
+      if (data.status !== "running" && data.status !== "completed" && data.status !== "waiting-external" &&
+        data.status !== "waiting-human" || !isSequence(data.version)) return bad();
       if (data.version !== tx.version) throw new DurableError(409, "transaction_changed");
       if (tx.status === "waiting-approval" || store.readyApprovals(tx.transactionId).length) throw new DurableError(409, "approval_pending");
       const phase = text(data.phase);
       const summary = text(data.summary, 8_000);
       const handoff = optionalHandoff(data.handoff);
+      const reason = data.waitingReason === undefined ? null : text(data.waitingReason, 1500);
+      if (data.status === "waiting-human" && (!reason || !handoff)) return bad();
       const checkpoint = data.checkpoint === undefined ? tx.checkpoint : text(data.checkpoint, 16_000);
       if (data.approvalRequestId !== undefined) runtime.ackDecision(binding, text(data.approvalRequestId));
       if (data.effect !== undefined) {
@@ -169,7 +172,7 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
         if (store.hasPendingSupplement(tx.transactionId)) throw new DurableError(409, "discord_supplement_pending");
       }
       if (data.heartbeat === true && data.status === "running" && !exited) store.renew(tx);
-      return store.phase(tx, phase, data.status, summary, checkpoint, null, handoff);
+      return store.phase(tx, phase, data.status, summary, checkpoint, reason, handoff);
     }
     case "subscriptions": {
       if (data.operation === "unregister") return bus.unsubscribe({ ...binding, requestId,
@@ -199,11 +202,12 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
       if (evidence.issue) runtime.assertIssueTarget(tx, evidence.issue.targetRepository);
       return store.openApproval(tx, requestId, approval, evidence.question, workflow.approval.approverGroup, evidence.live!, evidence.handoff, evidence.issue);
     }
-    case "heartbeat": return { leaseUntil: store.renew(tx), version: tx.version, phase: tx.phase, status: tx.status };
+    case "heartbeat": return { ok: true, leaseUntil: store.renew(tx), directive: "continue", version: tx.version, phase: tx.phase, status: tx.status };
   }
 }
 
 const operatorPath = "/v1/operator/transactions/retry";
+const cancelPath = "/v1/operator/cancel";
 const digest = (value: string) => createHash("sha256").update(value).digest();
 
 async function handle(request: IncomingMessage, response: ServerResponse, runtime: DurableRuntime,
@@ -215,7 +219,8 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
     const port = request.socket.localPort;
     if (request.headers.host !== `127.0.0.1:${port}` || request.headers.origin) throw new DurableError(403, "invalid_origin");
     const scope = callbackScopes.find((path) => request.url === `/v1/callbacks/${path}`);
-    const operator = request.url === operatorPath && operatorSecret !== undefined;
+    const cancel = request.url === cancelPath;
+    const operator = (cancel || request.url === operatorPath) && operatorSecret !== undefined;
     if (request.method !== "POST" || !scope && !operator) throw new DurableError(404, "unknown_callback");
     const token = /^Bearer (\S+)$/.exec(request.headers.authorization ?? "")?.[1];
     if (operator) {
@@ -240,6 +245,13 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
     catch { return bad(); }
     if (!data || !isSequence(data.generation) || !data.generation) return bad();
     shutdown.throwIfAborted();
+    if (operator && cancel) {
+      if (!isSequence(data.version) || !data.version || Object.keys(data).some(key =>
+        !["transactionId", "generation", "version", "reason"].includes(key))) return bad();
+      const result = runtime.cancelTransaction(text(data.transactionId), { generation: data.generation, version: data.version },
+        text(data.reason, 8000), "loopback-operator");
+      return reply(200, { transactionId: result.transactionId, generation: result.generation, version: result.version, status: result.status });
+    }
     if (operator) {
       if (!isSequence(data.version) || !data.version || Object.keys(data).some((key) =>
         !["transactionId", "generation", "version", "evidence", "reconciled"].includes(key))) return bad();
@@ -257,12 +269,13 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
     const binding: Target = { transactionId: text(data.transactionId), role: data.role, sessionId: text(data.sessionId), generation: data.generation };
     const requestId = text(data.requestId);
     const tx = runtime.store.authenticate(binding, token, scope);
-    const evidence = tx.status === "completed" || tx.status === "waiting-human" || runtime.store.hasCallback(tx.transactionId, requestId)
+    const evidence = tx.status !== "running" || runtime.store.hasCallback(tx.transactionId, requestId)
       ? {} : await verify(runtime, scope, tx, data);
     shutdown.throwIfAborted();
     const receipt = runtime.store.callback(binding, token, scope, requestId, canonical(data),
       (current) => apply(runtime, scope, current, requestId, data, evidence));
     reply(200, receipt);
+    if (scope === "approvals" || scope === "phase" && data.status !== undefined && data.status !== "running") runtime.scheduleSoon();
   } catch (error) {
     if (error instanceof DurableError) return reply(error.status, { error: error.message });
     if (error instanceof GitHubObjectUnavailable) return reply(409, { error: "github_object_changed" });

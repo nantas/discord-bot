@@ -4,6 +4,8 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFi
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
+import { beijingBucketSchedule, hourlyBucketSchedule, type BucketSchedule } from "./bucket_schedule.ts";
+import { lifecycleDefaults, type LifecyclePolicy } from "./durable_lifecycle.ts";
 
 const draft = "https://json-schema.org/draft/2020-12/schema";
 
@@ -44,12 +46,13 @@ type PrivateInstance = {
 type Listener = { host: "127.0.0.1"; port: number };
 type ControlPlane = {
   version: 1;
-  bucketSeconds: 3600;
+  bucketSeconds?: 3600;
+  bucketSchedule?: BucketSchedule;
   channels?: Record<string, { directChat?: boolean }>;
   discordPresentation: { mode: "daily" | "channel"; timezone: string; mentionApprovers?: boolean; hourlyThreads: { enabled: boolean } };
   webListener: Listener;
   callbackListener: Listener;
-  transaction: {
+  transaction: LifecyclePolicy & {
     maxConcurrentTransactions: number;
     leaseSeconds: number;
     heartbeatSeconds: number;
@@ -266,6 +269,18 @@ function validateControlPlane(global: ControlPlane) {
   } catch {
     invalid("全局 discordPresentation.timezone", "必须是 IANA 时区");
   }
+  if (global.bucketSchedule) {
+    const { timezone, boundaries } = global.bucketSchedule;
+    try {
+      if (/^[+-]/.test(timezone)) throw new RangeError();
+      new Intl.DateTimeFormat("en", { timeZone: timezone });
+    } catch {
+      invalid("全局 bucketSchedule.timezone", "必须是 IANA 时区");
+    }
+    if (boundaries.some((hour, index) => index > 0 && hour <= boundaries[index - 1])) {
+      invalid("全局 bucketSchedule.boundaries", "必须按小时升序排列");
+    }
+  }
   if (global.webListener.port === global.callbackListener.port) invalid("全局监听端口", "必须不同");
   if (global.transaction.heartbeatSeconds >= global.transaction.leaseSeconds) invalid("全局 transaction", "心跳间隔必须小于租期");
 }
@@ -342,6 +357,8 @@ export function readNativeConfig(path: string) {
   const globalFile = readLayerFile(instance.globalConfig, "全局配置");
   const global = parseLayer<ControlPlane>(globalFile.text, "control-plane", "全局配置");
   global.objectReconcileSeconds ??= 900;
+  global.transaction = { ...lifecycleDefaults, ...global.transaction };
+  global.bucketSchedule ??= global.bucketSeconds === undefined ? beijingBucketSchedule : hourlyBucketSchedule;
   validateControlPlane(global);
   for (const alias of Object.keys(global.channels ?? {})) {
     if (!Object.hasOwn(instance.discord.channelIds, alias)) throw new Error(`全局配置引用未知 Discord 频道别名：${alias}`);

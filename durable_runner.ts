@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { stableKey, type Workflow } from "./event_router.ts";
 import { redactBucketText, truncateUtf8, type BucketSecrets } from "./bucket_entries.ts";
 import { projectHandoffContext } from "./durable_handoff.ts";
+import type { HcTurnStatus, RunnerObservation } from "./durable_lifecycle.ts";
 import type { DurableStore, Transaction } from "./durable_store.ts";
 
 export type RunnerProbe = "live" | "offline" | "exited" | "session-unrecoverable" | "unavailable" | "unknown" | { exitCode: number };
@@ -37,6 +38,10 @@ export interface DurableRunner {
   hasTerminalAtWorkspace?(workspace: string, signal?: AbortSignal): Promise<"occupied" | "clear" | "unavailable">;
   identify?(terminal: string, workspace: string, signal?: AbortSignal): Promise<{ terminalName: string; createdMs?: number } | null>;
   inspect(tx: Transaction, signal?: AbortSignal): Promise<RunnerProbe>;
+  listInventory?(signal?: AbortSignal): Promise<RunnerInventory>;
+  inspectFromInventory?(tx: Transaction, snapshot: RunnerInventory): RunnerObservation;
+  findFromInventory?(name: string, snapshot: RunnerInventory, workspace?: string): RunnerStart | "absent";
+  readTail?(terminal: string, signal?: AbortSignal, secrets?: ReturnType<BucketSecrets>): Promise<string | undefined>;
   sessionExists(tx: Transaction): Promise<boolean>;
   find(name: string, signal?: AbortSignal, cleanupWorkspace?: string): Promise<RunnerStart | "absent">;
   retireLaunchReceipt?(name: string | null): void;
@@ -46,7 +51,10 @@ export interface DurableRunner {
 
 const exec = promisify(execFile);
 const launcher = fileURLToPath(new URL("./durable_runner_child.ts", import.meta.url));
-type Terminal = { address: string; name?: string; state: "live" | "finished"; cwd?: string; status?: string; exit_code?: number; created_ms?: number };
+type Terminal = { address: string; name?: string; state: "live" | "finished"; cwd?: string; status?: string;
+  exit_code?: number; created_ms?: number; turn?: unknown; parent?: string };
+export type RunnerInventory = { terminals: Terminal[]; complete: boolean } | "unavailable" | "offline" | "unknown";
+const turnStatuses = new Set<HcTurnStatus>(["working", "done", "idle", "blocked", "error"]);
 const terminalAddress = /^t[0-9a-z]+$/;
 const durableName = (name: unknown): name is string => typeof name === "string" && /^durable-/.test(name);
 const terminalCreatedMs = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
@@ -122,7 +130,7 @@ function containsTerminalPath(workspace: string, cwd: string) {
 }
 
 export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin = "hc"): DurableRunner &
-  Required<Pick<DurableRunner, "cleanup" | "hasTerminalAtWorkspace">> {
+  Required<Pick<DurableRunner, "cleanup" | "hasTerminalAtWorkspace" | "listInventory" | "inspectFromInventory" | "findFromInventory" | "readTail">> {
   const root = join(stateDir, "worker-sessions");
   mkdirSync(root, { mode: 0o700, recursive: true });
   const stat = lstatSync(root);
@@ -139,7 +147,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
     return (await exec(hcBin, args, { timeout: dispatchTimeoutMs, signal, maxBuffer: 2 * 1024 * 1024,
       env: { ...process.env, PATH: runnerPath().join(delimiter) } })).stdout;
   }
-  async function inventory(signal?: AbortSignal): Promise<{ terminals: Terminal[]; complete: boolean } | "unavailable" | "offline" | "unknown"> {
+  async function inventory(signal?: AbortSignal): Promise<RunnerInventory> {
     let output: string;
     try { output = await hc(["ls", "--all", "--json"], signal); }
     catch (error) {
@@ -180,8 +188,72 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
     } catch { /* Reconcile from inventory when the receipt cannot be verified. */ }
     finally { if (fd !== undefined) closeSync(fd); }
   }
-  const active = (terminal: Terminal) => terminal.state === "live" && terminal.status !== "blocked";
+  function inspectFromInventory(tx: Transaction, snapshot: RunnerInventory): RunnerObservation {
+    if (typeof snapshot === "string") return snapshot === "unknown" ? { state: "mismatch" } : { state: "unavailable" };
+    const { terminals: list, complete } = snapshot;
+    const entry = list.find(({ address }) => address === tx.terminal);
+    if (list.some(({ address, state, name }) => state === "live" && name !== undefined && name === tx.terminalName && address !== tx.terminal)) {
+      return { state: "mismatch" };
+    }
+    if (!entry) return { state: "missing", inventoryComplete: complete };
+    const createdMs = terminalCreatedMs(entry.created_ms);
+    if (tx.terminalCreatedMs !== null && createdMs !== tx.terminalCreatedMs ||
+      (entry.state === "finished" || entry.cwd !== undefined) && entry.cwd !== tx.workspace ||
+      (entry.state === "live" || entry.name !== undefined) && entry.name !== tx.terminalName) return { state: "mismatch" };
+    if (entry.state === "finished") {
+      return { state: "finished", exitCode: Number.isInteger(entry.exit_code) ? entry.exit_code : undefined };
+    }
+    const children = list.filter(({ parent }) => parent === entry.address);
+    const turn = typeof entry.turn === "number" || typeof entry.turn === "string" ? entry.turn : undefined;
+    const status = entry.status as HcTurnStatus;
+    const activeChildIds = children.filter(({ state }) => state === "live").map(({ address }) => address).sort();
+    return { state: "live", hcStatus: turnStatuses.has(status) ? status : "unknown", turn, inventoryComplete: complete,
+      activeChildren: activeChildIds.length, activeChildIds,
+      recentFinishedChildren: children.filter(({ state }) => state === "finished").map(({ address }) => address).sort(),
+      name: entry.name, createdMs };
+  }
+
+  function findFromInventory(name: string, snapshot: RunnerInventory, cleanupWorkspace?: string): RunnerStart | "absent" {
+    const list = typeof snapshot === "string" ? snapshot : cleanupWorkspace && !snapshot.complete ? "unknown" : snapshot.terminals;
+    if (!Array.isArray(list)) return list === "unavailable" ? list : "unknown";
+    if (cleanupWorkspace !== undefined) {
+      const inWorkspace = list.filter(candidate => candidate.cwd === cleanupWorkspace);
+      const matches = inWorkspace.filter(candidate => candidate.name === name);
+      if (matches.length > 1) return "unknown";
+      if (matches.length === 1) return { terminal: matches[0].address, createdMs: terminalCreatedMs(matches[0].created_ms) };
+
+      const address = readReceipt(receiptPath(name), cleanupWorkspace);
+      if (address) {
+        const terminal = inWorkspace.find(candidate => candidate.address === address && candidate.name === undefined);
+        if (terminal) {
+          const createdMs = terminalCreatedMs(terminal.created_ms);
+          if (terminal.state === "live" || createdMs !== undefined) return { terminal: terminal.address, createdMs };
+          return "unknown";
+        }
+      }
+      // Herdr 0.1.22 omits finished names. Occupancy alone cannot authorize cleanup.
+      if (inWorkspace.some(candidate => candidate.state === "finished" && candidate.name === undefined)) return "unknown";
+      return "absent";
+    }
+    const terminal = list.find((candidate) => (candidate.name === name || candidate.address === name) && candidate.state === "live");
+    return terminal ? { terminal: terminal.address, createdMs: terminalCreatedMs(terminal.created_ms) } : "absent";
+  }
   return {
+    listInventory: inventory,
+    inspectFromInventory,
+    findFromInventory,
+    async readTail(terminal, signal, secrets) {
+      if (!/^durable-[a-f0-9]{24}$/.test(terminal) && !terminalAddress.test(terminal)) return;
+      try {
+        const { stdout } = await exec(hcBin, ["read", terminal], {
+          timeout: Math.min(dispatchTimeoutMs, 2_000), signal, maxBuffer: 128 * 1024,
+          env: { ...process.env, PATH: runnerPath().join(delimiter) },
+        });
+        const cleaned = stdout.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\p{Cc}\p{Cf}]/gu, c => c === "\n" || c === "\t" ? c : "");
+        const text = redactBucketText(cleaned, secrets).trim().split("\n").slice(-12).join("\n");
+        return truncateUtf8(text.slice(-2000), 4000) || undefined;
+      } catch { return undefined; }
+    },
     async hasTerminalAtWorkspace(workspace, signal) {
       if (!isAbsolute(workspace)) return "unavailable";
       const list = await terminals(signal, true);
@@ -252,51 +324,23 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
     },
     async inspect(tx, signal) {
       if (!tx.terminal) return "exited";
-      const list = await terminals(signal);
-      if (!Array.isArray(list)) return list;
-      const addressMatch = list.find(({ address }) => address === tx.terminal);
-      const liveNameMatch = list.find(({ state, name }) => state === "live" && name === tx.terminalName);
-      if (liveNameMatch && liveNameMatch.address !== tx.terminal) return "unknown";
-      if (!addressMatch) return "exited";
-      if (tx.terminalCreatedMs !== null && terminalCreatedMs(addressMatch.created_ms) !== tx.terminalCreatedMs) return "unknown";
-      if (addressMatch.state === "finished") {
-        // hc 0.1.22 omits the name from finished records. When provided it must still match.
-        if (addressMatch.cwd !== tx.workspace || addressMatch.name !== undefined && addressMatch.name !== tx.terminalName) return "unknown";
-        const { exit_code: exitCode } = addressMatch;
-        if (exitCode === piSessionUnrecoverableExit) return "session-unrecoverable";
-        return typeof exitCode === "number" && Number.isInteger(exitCode) ? { exitCode } : "exited";
+      const snapshot = await inventory(signal);
+      if (typeof snapshot === "string") return snapshot;
+      const result = inspectFromInventory(tx, snapshot);
+      if (result.state === "mismatch") return "unknown";
+      if (result.state === "live") return result.hcStatus === "blocked" ? "offline" : "live";
+      if (result.state === "missing") return result.inventoryComplete ? "exited" : "offline";
+      if (result.state === "finished") {
+        if (result.exitCode === piSessionUnrecoverableExit) return "session-unrecoverable";
+        return result.exitCode === undefined ? "exited" : { exitCode: result.exitCode };
       }
-      if (addressMatch.name !== tx.terminalName) return "unknown";
-      if (addressMatch.cwd && addressMatch.cwd !== tx.workspace) return "unknown";
-      return active(addressMatch) ? "live" : "offline";
+      return "unavailable";
     },
     async sessionExists(tx) {
       return piSessionFile(sessionDir(tx), tx.piSession, tx.workspace) !== undefined;
     },
     async find(name, signal, cleanupWorkspace) {
-      const list = await terminals(signal, cleanupWorkspace !== undefined);
-      if (!Array.isArray(list)) return list === "unavailable" ? list : "unknown";
-      if (cleanupWorkspace !== undefined) {
-        const inWorkspace = list.filter(candidate => candidate.cwd === cleanupWorkspace);
-        const matches = inWorkspace.filter(candidate => candidate.name === name);
-        if (matches.length > 1) return "unknown";
-        if (matches.length === 1) return { terminal: matches[0].address, createdMs: terminalCreatedMs(matches[0].created_ms) };
-
-        const address = readReceipt(receiptPath(name), cleanupWorkspace);
-        if (address) {
-          const terminal = inWorkspace.find(candidate => candidate.address === address && candidate.name === undefined);
-          if (terminal) {
-            const createdMs = terminalCreatedMs(terminal.created_ms);
-            if (terminal.state === "live" || createdMs !== undefined) return { terminal: terminal.address, createdMs };
-            return "unknown";
-          }
-        }
-        // Herdr 0.1.22 omits finished names. Occupancy alone cannot authorize cleanup.
-        if (inWorkspace.some(candidate => candidate.state === "finished" && candidate.name === undefined)) return "unknown";
-        return "absent";
-      }
-      const terminal = list.find((candidate) => (candidate.name === name || candidate.address === name) && candidate.state === "live");
-      return terminal ? { terminal: terminal.address, createdMs: terminalCreatedMs(terminal.created_ms) } : "absent";
+      return findFromInventory(name, await inventory(signal), cleanupWorkspace);
     },
     retireLaunchReceipt(name) {
       unlinkReceipt(receiptPath(name));

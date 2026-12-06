@@ -274,10 +274,11 @@ test("observe removes entire header-bearing fields, including double-encoded JSO
 test("health probes snapshot and promptly disconnects SSE, emitting only safe status and log metrics", { timeout: 15_000 }, async context => {
   const root = temporary(context);
   let sseClosed: () => void;
+  let slots: object | undefined;
   const aborted = new Promise<void>(resolve => { sseClosed = resolve; });
   const baseUrl = await loopback(context, (req, res) => {
     if (req.url === "/v1/view/snapshot") return json(res, { cursor: { persisted: 15, acknowledged: 12 }, dialogueBuckets: [{}],
-      transactionCounts: { total: 4, running: 2, secret: credential }, inboxCounts: { total: 8 }, streamCursor: 987 });
+      transactionCounts: { total: 4, running: 2, secret: credential }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], slots });
     assert.equal(req.url, "/v1/view/events");
     res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
     res.write("event: hello\ndata: {}\n\n");
@@ -299,7 +300,7 @@ test("health probes snapshot and promptly disconnects SSE, emitting only safe st
   const options = { baseUrl, label: serviceLabel, repoRoot: root, exec, readLog, stdoutLog: "/tmp/stdout.log", stderrLog: "/tmp/stderr.log" };
   const result = await health(options);
   await aborted;
-  assert.deepEqual(result, { healthy: true, repo: { sha: rev, branch: "main", clean: true }, launchAgent: { state: "running", pid: 345, lastExitCode: 0 },
+  assert.deepEqual(result, { healthy: true, slots: null, slotWarnings: [], repo: { sha: rev, branch: "main", clean: true }, launchAgent: { state: "running", pid: 345, lastExitCode: 0 },
     logs: { logReadable: { stdout: true, stderr: true }, measurementWindow: { mode: "retained_tail", maxBytesPerLog: 262144, complete: true },
       readySeen: true, stderrErrorCount: 2 }, snapshot: { status: 200, ok: true, transactionCounts: { total: 4, running: 2 }, inboxCounts: { total: 8 },
       dialogueBucketsCount: 1, cursor: { persisted: 15, acknowledged: 12, lag: 3 }, streamCursor: 987 },
@@ -313,6 +314,27 @@ test("health probes snapshot and promptly disconnects SSE, emitting only safe st
   assert.deepEqual(unreadable.logs.logReadable, { stdout: false, stderr: false });
   assert.equal(unreadable.logs.readySeen, null);
   assert.equal(unreadable.logs.stderrErrorCount, null);
+
+  slots = { used: 1, limit: 2, consultUsed: 1, consultLimit: 1, stalledCount: 0, holders: [{ transactionId: "first", status: "running" }] };
+  const normal = await health(options);
+  assert.equal(normal.healthy, true);
+  assert.equal(normal.slots.used, 1);
+  assert.equal(normal.slots.allSlotsStalled, false);
+  assert.deepEqual(normal.slotWarnings, []);
+  slots = { used: 2, limit: 2, stalledCount: 0, holders: [{ transactionId: "first", stalledSince: 0 },
+    { transactionId: "second", stalledSince: 42, stallReason: "runner_unclosed_turn" }] };
+  const wedged = await health(options);
+  assert.equal(wedged.healthy, false);
+  assert.equal(wedged.slots.allSlotsStalled, true);
+  assert.deepEqual(wedged.slotWarnings.map((warning: { type: string }) => warning.type), ["stalledSlotHolder", "stalledSlotHolder", "allSlotsStalled"]);
+  const observeReport = await observe({ baseUrl });
+  assert.equal(observeReport.slots.stalledCount, 2);
+  assert.deepEqual(observeReport.warnings, wedged.slotWarnings);
+  assert.match(observeMarkdown(observeReport), /Execution slots: 2\/2 · Stalled: 2.*allSlotsStalled/s);
+  slots = { used: 2, limit: 2, stalledCount: 2 };
+  assert.equal((await health(options)).healthy, false);
+  slots = { used: 2, limit: 2, stalledCount: 1 };
+  assert.equal((await health(options)).healthy, true);
 });
 
 test("rollout retries failed dependency installation before touching the LaunchAgent", { timeout: 15_000 }, async context => {

@@ -6,6 +6,8 @@ import test, { type TestContext } from "node:test";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
 import { MessageType } from "discord.js";
+import { createBucketClock, hourlyBucketSchedule } from "./bucket_schedule.ts";
+import { createBucketRollover } from "./durable_notice.ts";
 import { createDialogueBuckets, type DialogueInput, type DialoguePort, type ExtendDialogueTools } from "./dialogue_bucket.ts";
 import { dialogueDispatchTools } from "./dialogue_dispatch.ts";
 import { createMentionHandler } from "./discord_mention.ts";
@@ -51,7 +53,7 @@ function fixture(t: TestContext) {
     },
   };
   async function start(responses: FauxResponseStep[], fetcher?: typeof fetch, resolveBotProtocols?: (repos: readonly string[]) => string,
-    issueStageField?: GitHubAskOptions["issueStageField"], extendDialogueTools?: ExtendDialogueTools) {
+    issueStageField?: GitHubAskOptions["issueStageField"], extendDialogueTools?: ExtendDialogueTools, bucketSchedule = hourlyBucketSchedule) {
     const model = { provider: "faux", modelId: "faux-dialogue" };
     const models = createModels();
     const faux = fauxProvider({ models: [{ id: model.modelId }] });
@@ -63,7 +65,7 @@ function fixture(t: TestContext) {
       prompts: loadProjectPrompts(), github: { fetcher, issueStageField }, dialogue: () => service, extendDialogueTools });
     service = createDialogueBuckets({ store, eventsPath, agent, port, secrets, shutdown: shutdown.signal,
       allowedReposAt: (guild, parent) => guild === "guild" ? scopes.get(parent) : undefined,
-      onError: error => errors.push(error), resolveBotProtocols });
+      onError: error => errors.push(error), resolveBotProtocols, bucketSchedule });
     agent.resume();
     return {
       ...service, close: () => { shutdown.abort(); return agent.close(); },
@@ -107,7 +109,7 @@ test("normalizes channel scope, shares turns with threads, and seeds only the ne
     assert.deepEqual(userTexts(context), ["current-hour"]);
     const tail = sections(context).dialogue_rollover;
     assert.ok(Buffer.byteLength(tail) <= 8192);
-    assert.match(tail, /previous UTC hour dialogue/);
+    assert.match(tail, /previous bucket dialogue/);
     assert.doesNotMatch(tail, /prior-0|prior-1|other-channel|fixture-/);
     assert.match(tail, /prior-6.*answer-6.*prior-7.*answer-7/s);
     assert.match(tail, /\[REDACTED\]/);
@@ -438,12 +440,128 @@ test("dialogue dispatch limits a parallel tool batch per human turn", async t =>
   } finally { await service.close(); }
 });
 
+test("Beijing bucket starts and previous starts follow all eight local boundaries", () => {
+  const clock = createBucketClock();
+  const starts = ["2026-01-31T14:00:00Z", "2026-01-31T16:00:00Z", "2026-02-01T00:00:00Z", "2026-02-01T04:00:00Z",
+    "2026-02-01T06:00:00Z", "2026-02-01T08:00:00Z", "2026-02-01T10:00:00Z", "2026-02-01T12:00:00Z", "2026-02-01T14:00:00Z"];
+  const labels = ["00:00–08:00", "08:00–12:00", "12:00–14:00", "14:00–16:00", "16:00–18:00", "18:00–20:00", "20:00–22:00", "22:00–24:00"];
+  for (let i = 1; i < starts.length; i++) {
+    const at = Date.parse(starts[i]);
+    assert.equal(clock.bucketWindowStart(at - 1), starts[i - 1]);
+    assert.equal(clock.bucketWindowStart(at), starts[i]);
+    assert.equal(clock.previousBucketWindowStart(at), starts[i - 1]);
+    assert.equal(clock.label(at), `${labels[i - 1]} CST`);
+  }
+  const fractional = createBucketClock({ timezone: "Asia/Kolkata", boundaries: [0, 12] });
+  assert.equal(fractional.bucketWindowStart(Date.parse("2026-02-01T07:00:00Z")), "2026-02-01T06:30:00Z");
+});
+
+function admitPending(f: ReturnType<typeof fixture>, id: string, repo = visible) {
+  const route = intent();
+  return f.store.admit({ ...route, envelope: { ...route.envelope!, repository: repo, transactionId: id, requestId: `request-${id}` } }, "/fixture");
+}
+
+test("a new natural window seeds the complete scoped unfinished ledger and the preceding conversation", async t => {
+  const f = fixture(t);
+  for (let i = 0; i < 15; i++) admitPending(f, `pending-${i}`);
+  admitPending(f, "other-repo", privateRepo);
+  admitPending(f, "finished");
+  admitPending(f, "abandoned");
+  f.db.exec(`UPDATE transactions SET status = 'completed' WHERE transactionId = 'finished';
+    UPDATE transactions SET status = 'cancelled' WHERE transactionId = 'abandoned';
+    UPDATE transactions SET status = 'waiting-human', waitingReason = 'Confirm scope' WHERE transactionId = 'pending-14'`);
+  const clock = ["2026-01-31T16:05:00Z", "2026-02-01T00:01:00Z", "2026-02-01T04:01:00Z", "2026-02-01T06:01:00Z"];
+  const observed: Record<string, string>[] = [];
+  const service = await f.start(clock.map((_, i) => (context: Parameters<FauxResponseFactory>[0]) => {
+    observed.push(sections(context));
+    return fauxAssistantMessage(`reply window ${i}`);
+  }), undefined, undefined, undefined, undefined, { timezone: "Asia/Shanghai", boundaries: [0, 8, 12, 14, 16, 18, 20, 22] });
+  try {
+    for (const [i, time] of clock.entries()) {
+      f.setTime(time);
+      await service.accept(`message-${i}`, `ask in window ${i}`);
+    }
+    assert.deepEqual(f.errors, []);
+    assert.equal(observed.length, clock.length);
+    for (const [i, projection] of observed.entries()) {
+      const items = JSON.parse(projection.dialogue_unfinished.split("\n").find(line => line.startsWith("["))!);
+      assert.deepEqual(items.map((row: { transactionId: string }) => row.transactionId).sort(), Array.from({ length: 15 }, (_, j) => `pending-${j}`).sort());
+      assert.equal(items.find((row: { transactionId: string }) => row.transactionId === "pending-14").waitingReason, "Confirm scope");
+      if (i === 0) assert.equal(projection.dialogue_rollover, undefined);
+      else assert.match(projection.dialogue_rollover, new RegExp(`ask in window ${i - 1}.*reply window ${i - 1}`, "s"));
+    }
+  } finally { await service.close(); }
+});
+
+test("rollover sweeps before reminders, reconciles lost receipts across restarts and keeps nighttime reminders", async t => {
+  const f = fixture(t);
+  admitPending(f, "visible-tx");
+  admitPending(f, "other-repo", privateRepo);
+  admitPending(f, "human-tx");
+  admitPending(f, "approval-tx");
+  f.db.exec(`UPDATE transactions SET status = 'completed' WHERE transactionId IN ('human-tx', 'approval-tx');
+    UPDATE transactions SET status = 'waiting-human' WHERE transactionId = 'other-repo'`);
+  const signal = new AbortController().signal;
+  const sent: { channel: string; content: string }[] = [];
+  let swept = 0;
+  let loseFirstReceipt = true;
+  function start() {
+    return createBucketRollover({ store: f.store, channels: new Map([["parent", { repos: [visible] }]]), secrets: f.secrets,
+      sweep: async () => { swept++; }, onError: error => f.errors.push(error), port: {
+        async find(channel, marker) { assert.equal(channel, "parent"); return sent.find(row => row.content.endsWith(marker)) ? "found" : undefined; },
+        async send(channel, content) {
+          assert.ok(swept > 0);
+          sent.push({ channel, content });
+          if (loseFirstReceipt) { loseFirstReceipt = false; throw new Error("Discord response lost"); }
+          return `sent-${sent.length}`;
+        },
+      } });
+  }
+  f.setTime("2026-02-01T04:00:00Z");
+  await start()(signal);
+  assert.equal(f.errors.length, 1);
+  assert.equal(sent.length, 1);
+  f.reopen();
+  let tick = start();
+  await Promise.all([tick(signal), tick(signal)]);
+  assert.equal(swept, 2);
+  assert.equal(sent.length, 1);
+  f.setTime("2026-02-01T06:00:00Z");
+  await tick(signal);
+  assert.equal(swept, 3);
+  assert.equal(sent.length, 1);
+  f.db.exec("UPDATE transactions SET queue_block_reason = 'slots_full' WHERE transactionId = 'visible-tx'");
+  f.setTime("2026-02-01T08:00:00Z");
+  await tick(signal);
+  assert.match(sent[1].content, /16:00–18:00 CST.*排队中 1/s);
+  f.db.prepare("UPDATE transactions SET status = 'waiting-human', waitingReason = ? WHERE transactionId = 'human-tx'")
+    .run(`确认范围 ${"字".repeat(48)} ${secret}`);
+  f.db.exec("UPDATE transactions SET status = 'waiting-approval', waitingReason = '批准范围' WHERE transactionId = 'approval-tx'");
+  f.setTime("2026-02-01T14:00:00Z");
+  await tick(signal);
+  f.setTime("2026-02-01T16:00:00Z");
+  await tick(signal);
+  assert.equal(sent.length, 4);
+  assert.match(sent[3].content, /00:00–08:00 CST.*等待人工.*human-tx.*确认范围.*等待审批.*approval-tx.*批准范围.*运行中 0.*排队中 1.*等待外部事件 0/s);
+  assert.match(sent[3].content, /\[REDACTED\]/);
+  assert.doesNotMatch(JSON.stringify(sent), /other-repo|owner\/private|fixture-opaque/);
+  f.reopen();
+  tick = start();
+  await tick(signal);
+  assert.equal(sent.length, 4);
+  f.db.exec("UPDATE transactions SET status = 'completed' WHERE repository = 'owner/visible'");
+  f.setTime("2026-02-02T00:00:00Z");
+  await tick(signal);
+  assert.equal(sent.length, 4, "a channel with no unfinished transactions stays silent");
+  assert.equal(f.db.prepare("SELECT count(*) AS count FROM dialogue_buckets").get()?.count, 0);
+});
+
 test("legacy migration preserves transactions, hourly buckets and message mappings across repeated opens", t => {
   const f = fixture(t);
   f.store.admit(intent(), "/fixture");
   f.store.mapMessage("existing", "parent", "old-message");
   f.db.exec(`INSERT INTO hourly_buckets VALUES ('2026-02-01T09:00:00Z', 2, 3, 4);
-    DROP TABLE dialogue_turns; DROP TABLE dialogue_buckets; DROP TABLE dialogue_threads; DROP INDEX discord_message_mappings_target`);
+    DROP TABLE dialogue_turns; DROP TABLE dialogue_buckets; DROP TABLE bucket_channel_reminders; DROP TABLE dialogue_threads; DROP INDEX discord_message_mappings_target`);
   for (let i = 0; i < 2; i++) {
     f.reopen();
     assert.equal(f.store.mapping("existing")?.message_id, "old-message");

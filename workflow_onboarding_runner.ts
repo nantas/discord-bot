@@ -296,7 +296,7 @@ export async function runProtocolOnboarding(f: ReturnType<typeof createOnboardin
     return tx;
   };
   async function callback(path: string, id: string, body: object) {
-    const launch = launches.find(({ tx }) => tx.transactionId === id);
+    const launch = launches.findLast(({ tx }) => tx.transactionId === id);
     assert.ok(launch, `missing launch for ${id}`);
     const { sessionId, generation, role } = transaction(id);
     const response = await fetch(`${callbacks.url}/v1/callbacks/${path}`, {
@@ -533,8 +533,12 @@ export async function runProtocolOnboarding(f: ReturnType<typeof createOnboardin
   unavailable = undefined;
   const recoveryDecision = { ...reply, evidence: "discord-interaction:903" };
   await runtime.discordReply(recovery.approvalId, recoveryApproval.version, maintainer, recoveryDecision);
-  assert.equal(transaction(exec.transactionId).status, "running");
+  assert.equal(transaction(exec.transactionId).status, "queued");
   assert.equal(transaction(exec.transactionId).version, blocked.version + 1);
+  await runtime.processOnce();
+  assert.equal(transaction(exec.transactionId).status, "running");
+  assert.equal(transaction(exec.transactionId).piSession, blocked.piSession);
+  assert.equal(launches.findLast(({ tx }) => tx.transactionId === exec.transactionId)?.resume, true);
   assert.equal(store.effect(workKey)?.receipt, recovery.approvalId);
   const audit = store.events.db.prepare("SELECT evidence FROM transaction_recovery_audit WHERE transactionId = ?").get(exec.transactionId);
   assert.deepEqual(JSON.parse(String(audit?.evidence)), { actor: maintainer.id, evidence: recoveryDecision.evidence,

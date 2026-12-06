@@ -82,6 +82,16 @@ function stopHeartbeat() {
   stop.abort();
 }
 
+function shutdown() {
+  if (stop.signal.aborted || worker.exitCode !== null || worker.signalCode !== null) return;
+  cleanShutdown = true;
+  stopHeartbeat();
+  worker.kill("SIGTERM");
+  graceTimer = setTimeout(() => {
+    if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+  }, graceMs).unref();
+}
+
 async function heartbeat() {
   if (inFlight) return;
   inFlight = true;
@@ -92,26 +102,24 @@ async function heartbeat() {
       body: JSON.stringify({ transactionId, sessionId, generation, role, requestId: randomUUID() }),
       signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5_000)]),
     });
+    if (response.status === 409) {
+      shutdown();
+      await response.body?.cancel();
+      return;
+    }
     if (response.status !== 200 && response.status !== 401) {
       await response.body?.cancel();
       return;
     }
     const body = await response.json();
-    const terminal = response.status === 200 ? body?.status === "completed" : body?.error === "invalid_capability";
-    if (!terminal || stop.signal.aborted || worker.exitCode !== null || worker.signalCode !== null) return;
-    cleanShutdown = true;
-    stopHeartbeat();
-    worker.kill("SIGTERM");
-    graceTimer = setTimeout(() => {
-      if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
-    }, graceMs).unref();
+    if (response.status === 200 ? body?.directive === "shutdown" || body?.status === "completed" : body?.error === "invalid_capability") shutdown();
   } catch { /* A failed or malformed heartbeat does not end a worker session. */ }
   finally { inFlight = false; }
 }
 
 const timer = setInterval(() => { void heartbeat(); }, heartbeatSeconds * 1000);
 for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
-  process.on(signal, () => { if (!cleanShutdown) worker.kill(signal); });
+  process.on(signal, shutdown);
 }
 worker.once("error", (error: NodeJS.ErrnoException) => {
   console.error("durable_pi_spawn_failed", error.code);
@@ -120,6 +128,6 @@ worker.once("error", (error: NodeJS.ErrnoException) => {
 });
 worker.once("exit", (code) => {
   clearTimeout(graceTimer);
-  process.exitCode = code ?? (cleanShutdown ? 0 : 1);
+  process.exitCode = cleanShutdown ? 0 : code ?? 1;
   stopHeartbeat();
 });
