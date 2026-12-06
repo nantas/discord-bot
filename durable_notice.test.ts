@@ -82,11 +82,19 @@ test("Discord request titles keep the first sentence and at most 48 Unicode code
   }
   assert.equal(discordRequestTitle("Read durable_discord.ts and v1.1 first. Then reply", "REVIEW"),
     "[REVIEW] Read durable_discord.ts and v1.1 first");
-  assert.equal(discordRequestTitle("Read v1.1. This continues"), "Read v1.1. This continues");
+  assert.equal(discordRequestTitle("Read v1.1. This continues"), "Read v1.1");
+  const spoofed = discordRequestTitle("[EXEC] Check the release", "CONSULT");
+  assert.equal(spoofed, "[CONSULT] [EXEC] Check the release");
+  assert.equal(discordRequestTitle(spoofed), spoofed);
+  assert.equal(discordRequestTitle(spoofed, "CONSULT"), spoofed);
+  assert.equal(discordRequestTitle("[CONSULT]word", "CONSULT"), "[CONSULT] [CONSULT]word");
+  assert.equal(discordRequestTitle("Review PR #42. Then deploy.", "CONSULT"), "[CONSULT] Review PR #42");
+  assert.equal(discordRequestTitle("1. First item. Second item.", "CONSULT"), "[CONSULT] 1. First item");
   for (const action of ["CONSULT", "REVIEW", "EXEC", "ISSUE_CREATE"]) {
     const short = discordRequestTitle("😀".repeat(49), action);
     assert.equal(short, `[${action}] ${"😀".repeat(47)}…`);
-    assert.equal(discordRequestTitle(short, "CONSULT"), short);
+    assert.equal(discordRequestTitle(short, action), short);
+    assert.equal(discordRequestTitle(short), short);
   }
   assert.equal(discordRequestTitle("😀".repeat(48)), "😀".repeat(48));
   assert.equal(discordRequestTitle("  \n  ", "EXEC"), "[EXEC]");
@@ -102,14 +110,19 @@ test("Discord request cards shorten legacy titles and reference the source only 
   assert.equal(object.title, "[CONSULT] 检查发版");
   assert.equal(objectMeta(ref).title, null);
   const notice: HumanNotice = { kind: "phase-handoff", disposition: "fyi", lifecycle: "open", badge: "仅知会",
-    object: { ...object, title }, summary: title };
+    object: { ...object, title }, summary: "审核完成", requestSummary: title };
   assert.equal(noticeSummary(notice).split("\n")[0], "仅知会 · fixture/repo · Discord 检查发版");
-  const input = { content: "", card: { notice, marker, count: 1 }, replyTo: { messageId: "803" } };
+  const input = { content: "", card: { notice: { ...notice, object }, marker, count: 1 }, replyTo: { messageId: "803" } };
   const payload = renderNoticePayload(input);
   assert.deepEqual(payload.message_reference, { message_id: "803", fail_if_not_exists: false });
-  const [, header, body] = JSON.stringify(payload).match(/(###[^"]+)[\s\S]*?(剩余任务说明 下一行)/) ?? [];
-  assert.equal(header, "### ⚪ 仅知会 · repo · Discord 检查发版");
-  assert.equal(body, "剩余任务说明 下一行");
+  const [header, , body] = JSON.parse(JSON.stringify(payload)).components[0].components;
+  assert.equal(header.components[0].content, "### ⚪ 仅知会 · repo · Discord [CONSULT] 检查发版");
+  assert.equal(body.content, `审核完成\n**任务说明** ${title}`);
+  const legacy = renderNoticePayload({ ...input, card: { ...input.card, notice } });
+  assert.equal(JSON.parse(JSON.stringify(legacy)).components[0].components[0].components[0].content,
+    "### ⚪ 仅知会 · repo · Discord 检查发版");
+  const duplicate = renderNoticePayload({ ...input, card: { ...input.card, notice: { ...notice, requestSummary: " 审核完成 " } } });
+  assert.equal(JSON.parse(JSON.stringify(duplicate)).components[0].components[2].content, "审核完成");
   assert.ok(!("message_reference" in renderNoticePayload(input, true)));
 
   const calls: unknown[] = [];
@@ -148,7 +161,7 @@ test("Discord channel lookup distinguishes unavailable threads from transient er
   }
   result = { id: "82", type: 0 };
   assert.deepEqual(await port.channel!("82", signal), { id: "82", guildId: undefined, parentId: undefined, isThread: false, available: true });
-  for (const failure of [{ status: 404 }, { status: 403 }, { code: 10003 }, { code: 50001 }, { code: 50013 }]) {
+  for (const failure of [{ status: 404 }, { status: 403 }, { code: 10003 }, { code: 50001 }, { code: 50013 }, { code: 50083 }]) {
     error = failure;
     assert.equal(await port.channel!("82", signal), undefined);
   }

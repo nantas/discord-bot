@@ -1037,6 +1037,17 @@ export class DurableStore {
     return this.pendingPresentation(key)!;
   }
 
+  retargetUnconfirmedPresentation(key: string, messageKey: string, fromTarget: string, toTarget: string): boolean {
+    return this.events.atomic(() => {
+      const effect = this.effect(messageKey);
+      if (fromTarget === toTarget || this.mapping(messageKey) ||
+        (effect && (effect.receipt !== null || effect.kind !== "discord-send" || effect.target !== fromTarget))) return false;
+      if (!this.run("UPDATE presentation_pending SET destination = ? WHERE effect_key = ? AND destination = ?", toTarget, key, fromTarget)) return false;
+      this.run(`DELETE FROM transaction_effects WHERE key = ? AND kind = 'discord-send' AND target = ? AND receipt IS NULL`, messageKey, fromTarget);
+      return true;
+    });
+  }
+
   completePresentation(key: string) {
     this.run("DELETE FROM presentation_pending WHERE effect_key=?",key);
   }

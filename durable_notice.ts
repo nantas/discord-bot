@@ -9,7 +9,7 @@ export type NoticeLifecycle = "open" | "resolved" | "invalidated" | "superseded"
 export type HumanNotice = {
   kind: "approval" | "blocker" | "phase-handoff" | "notify"; object: ObjectMeta;
   disposition: NoticeDisposition; lifecycle: NoticeLifecycle; badge: string; summary: string; handoff?: Handoff;
-  transactionId?: string; approvalId?: string; handoffKey?: string; phase?: string; waitingReason?: string; approvalPreview?: string
+  transactionId?: string; approvalId?: string; handoffKey?: string; phase?: string; waitingReason?: string; approvalPreview?: string; requestSummary?: string
 };
 export type PresentationSlot = {
   pending_sync?: number;
@@ -19,12 +19,15 @@ export type PresentationSlot = {
 
 export function discordRequestTitle(title: string | null | undefined, action?: string): string {
   const firstLine = title?.split(/\r\n|[\n\r\u2028\u2029]/).map(line => line.trim()).find(Boolean) ?? "";
-  const prefix = /^\[(CONSULT|REVIEW|EXEC|ISSUE_CREATE)\]/.exec(firstLine);
-  const label = prefix?.[0] ?? (action && /^(?:CONSULT|REVIEW|EXEC|ISSUE_CREATE)$/.test(action) ? `[${action}]` : "");
-  const sentence = firstLine.slice(prefix?.[0].length ?? 0).split(/[。！？!?]|(?<!\d)\.(?=\s|$)/u, 1)[0];
-  const points = Array.from(sentence.replace(/\s+/g, " ").trim());
+  const prefix = /^\[(CONSULT|REVIEW|EXEC|ISSUE_CREATE)\](?:\s+|$)/.exec(firstLine);
+  const knownAction = action && /^(?:CONSULT|REVIEW|EXEC|ISSUE_CREATE)$/.test(action) ? action : undefined;
+  const label = knownAction ?? prefix?.[1];
+  const start = prefix?.[1] === label ? prefix?.[0].length ?? 0 : 0;
+  const normalized = firstLine.slice(start).replace(/\s+/g, " ").trim();
+  const sentence = /^(?:\d+\.\s+)?[^\r\n]*?(?=[。！？!?]|\.(?=\s|$)|$)/u.exec(normalized)?.[0].trimEnd() ?? "";
+  const points = Array.from(sentence);
   const short = points.length > 48 ? `${points.slice(0, 47).join("")}…` : points.join("");
-  return [label, short].filter(Boolean).join(" ");
+  return [label && `[${label}]`, short].filter(Boolean).join(" ");
 }
 
 export function objectMeta(ref: TransactionRef, title?: string | null, action?: string): ObjectMeta {
