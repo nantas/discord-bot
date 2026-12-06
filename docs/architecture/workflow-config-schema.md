@@ -156,7 +156,7 @@
 
 矩阵派发冻结 `matchKind: "matrix"`、命中行 `issueType` 和列 `issueStage`。回退行选出 `CONSULT` 或 `EXEC` 时冻结 `matchKind: "fallback"`、`issueType: null`、有效配置列 `issueStage` 和原因 `fallbackReason`，使用动作的默认描述。生成信封时确认配置摘要、动作及描述与实际选中的矩阵或回退单元一致。回退 `EXEC` 同样适用写入门。 [信封约定](control-execution-protocol.md#dispatch-envelope-v1)
 
-GitHub 对话工具复用 `issue.stageSource.field` 作为仓库的组织阶段字段。`get_issue` 和 `list_issues` 在当前回合的授权仓库范围内读取该字段。调用 `list_issues` 时可将 `includeStage` 设为 `false` 跳过。 [对话只读工具](system-architecture.md#只读历史检索与控制面工具)
+GitHub 对话工具复用 `issue.stageSource.field` 作为仓库的组织阶段字段。`get_issue` 和 `list_issues` 在当前回合的授权仓库范围内读取该字段。调用 `list_issues` 时可传 `stage` 精确筛选当前页，也可将 `includeStage` 设为 `false` 跳过阶段读取。传入 `stage` 时须保留阶段读取。 [对话只读工具](system-architecture.md#只读历史检索与控制面工具)
 
 回源失败进入待重试的收件记录。处理 GitHub 不发独立 webhook 的字段变更时，控制面通过配置指定的 `reconcileSeconds` 周期性回读已知开放 Issue，对已验证的状态变化产生本机事件，复用订阅优先和语义去重。首次建立基线与重启恢复使用持久 Issue 状态快照，重启时不重复派发既有状态。
 
@@ -277,12 +277,12 @@ GitHub webhook 的 Issue 矩阵负责选择路由。执行端须独立回源确�
     "stageKeys": ["(空)", "draft", "ready", "in-progress", "in-review", "acceptance", "done", "dropped"],
     "emptyStageKey": "(空)",
     "matrix": {
-      "type:design-feedback": {"(空)": "CONSULT", "draft": "CONSULT", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
-      "type:design-proposal": {"(空)": "CONSULT", "draft": "CONSULT", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
+      "type:design-feedback": {"(空)": "CONSULT", "draft": "NOTIFY", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
+      "type:design-proposal": {"(空)": "CONSULT", "draft": "NOTIFY", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
       "type:requirement": {"(空)": "NOTIFY", "draft": "NOTIFY", "ready": "NOTIFY", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "CONSULT", "done": "NOTIFY", "dropped": "NOTIFY"},
-      "type:tooling": {"(空)": "CONSULT", "draft": "CONSULT", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
+      "type:tooling": {"(空)": "CONSULT", "draft": "NOTIFY", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
       "type:test": {"(空)": "NOTIFY", "draft": "NOTIFY", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
-      "type:work-package": {"(空)": "SILENT", "draft": "SILENT", "ready": "SILENT", "in-progress": "SILENT", "in-review": "SILENT", "acceptance": "SILENT", "done": "NOTIFY", "dropped": "NOTIFY"}
+      "type:work-package": {"(空)": "CONSULT", "draft": "NOTIFY", "ready": "EXEC", "in-progress": "SILENT", "in-review": "SILENT", "acceptance": "SILENT", "done": "NOTIFY", "dropped": "NOTIFY"}
     },
     "fallback": {"(空)": "NOTIFY", "draft": "NOTIFY", "ready": "NOTIFY", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
     "overrides": []

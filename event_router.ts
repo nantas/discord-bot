@@ -14,6 +14,7 @@ export type IssueState = {
   closedAt?: string | null;
   issueType?: string | null;
   stage: string | null;
+  contractHash?: string;
   scopeFingerprint?: string;
   updatedAt: string;
 };
@@ -69,7 +70,7 @@ type EnvelopeBase = Omit<Decision, "action" | "route"> & {
 };
 export type GitHubDispatchEnvelope = EnvelopeBase & (
   | { action: "REVIEW"; role: "review"; object: { kind: "pull_request"; number: number; headSha: string }; route: { configRevision: string } }
-  | { action: "EXEC" | "CONSULT"; role: "execution"; object: { kind: "issue"; number: number }; route: IssueRoute }
+  | { action: "EXEC" | "CONSULT"; role: "execution"; object: { kind: "issue"; number: number; contractHash?: string }; route: IssueRoute }
 );
 
 export type DiscordDispatchEnvelope = EnvelopeBase & { object: DiscordRequest; route: { configRevision: string } } & (
@@ -186,6 +187,6 @@ export function freezeEnvelope(workflow: Workflow, ref: ObjectRef, state: Object
   }
   if ((decision.action === "EXEC" || decision.action === "CONSULT") && state.kind === "issue" && "matchKind" in decision.route) {
     return { ...common, action: decision.action, role: "execution", route: decision.route,
-      object: { kind: "issue", number: ref.object.number } };
+      object: { kind: "issue", number: ref.object.number, ...(state.contractHash !== undefined && { contractHash: state.contractHash }) } };
   }
 }

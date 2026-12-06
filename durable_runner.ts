@@ -315,6 +315,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       const paths = runnerPath();
       const trustProjectResources = workflow.trustProjectResources === true && tx.role === "execution" &&
         basename(dirname(tx.workspace)) !== ".durable-worktrees";
+      // Pass the full frozen envelope on both initial launch and recovery, including optional Issue contract evidence.
       writeFileSync(file, JSON.stringify({ token, callbackUrl, heartbeatSeconds, sessionId: tx.sessionId, generation: tx.generation,
         role: tx.role, transactionId: tx.transactionId, directory, piSession: tx.piSession, workspace: tx.workspace,
         resume, skill: workflow.entrySkill, repoRoot: workflow.repoRoot, baseBranch: workflow.baseBranch, trustProjectResources,

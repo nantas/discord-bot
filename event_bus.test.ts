@@ -254,12 +254,12 @@ test("all 48 documented issue cells and the requirement acceptance description",
   const w = workflow();
   const stages = [null, "draft", "ready", "in-progress", "in-review", "acceptance", "done", "dropped"];
   const expected = [
-    ["design-feedback", "CONSULT CONSULT EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
-    ["design-proposal", "CONSULT CONSULT EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
+    ["design-feedback", "CONSULT NOTIFY EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
+    ["design-proposal", "CONSULT NOTIFY EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
     ["requirement", "NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY CONSULT NOTIFY NOTIFY"],
-    ["tooling", "CONSULT CONSULT EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
+    ["tooling", "CONSULT NOTIFY EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
     ["test", "NOTIFY NOTIFY EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
-    ["work-package", "SILENT SILENT SILENT SILENT SILENT SILENT NOTIFY NOTIFY"],
+    ["work-package", "CONSULT NOTIFY EXEC SILENT SILENT SILENT NOTIFY NOTIFY"],
   ];
   for (const [name, actions] of expected) {
     for (const [index, stage] of stages.entries()) {
@@ -836,7 +836,8 @@ test("issue status webhooks share the creation revision and route only when the 
       const expectedRoutes = [{ eventKey: creationKey }, { eventKey: stageKey }];
       assert.deepEqual(readRevision(), [{ revision: 2 }]);
       assert.deepEqual(readRoutes(), expectedRoutes);
-      assert.deepEqual(f.routes.map(({ event, envelope }) => [event.action, envelope?.action]), [[first, "CONSULT"], ["status_changed", "EXEC"]]);
+      assert.deepEqual(f.routes.map(({ event, decision, envelope }) => [event.action, decision.action, envelope?.action]),
+        [[first, "NOTIFY", undefined], ["status_changed", "EXEC", "EXEC"]]);
 
       const repeatedAt = "2026-01-03T00:00:00Z";
       f.state = { ...issueState, labels: ["type:tooling"], stage: "ready", updatedAt: repeatedAt };
@@ -1247,6 +1248,31 @@ test("an issue comment cannot consume a non-webhook change before its snapshot s
   await f.bus.processOnce();
   assert.deepEqual(f.deliveries.map(({ name }) => name), ["issue_comment", "issue_snapshot"]);
   assert.equal(f.routes.length, 0);
+});
+
+test("Issue EXEC freezes the live contract hash when Markdown contains examples and omits invalid or absent headers", async context => {
+  const hash = "ab".repeat(32);
+  const header = `<!-- contract:v1\nkind: tooling\nbase_sha: ${head}\ncontract_hash: ${hash}\n-->`;
+  const cases = [
+    { body: header, contractHash: hash },
+    { body: header + "\n\nUse `<!-- contract:v1` as the opening line.", contractHash: hash },
+    { body: header + "\n\n> ```markdown\n> <!-- dwbonk-contract:v1\n> ```", contractHash: hash },
+    { body: header + "\n\nA second header follows.\n\n<!-- contract:v1" },
+    { body: header + "\n\n> <!-- contract:v1" },
+    { body: "Legacy Issue without a contract" },
+  ].map((candidate, index) => ({ ...candidate, ref: { ...issue, object: { kind: "issue" as const, number: issue.object.number + index } } }));
+  const readObject = createGitHubObjectReader(async input => {
+    const { pathname } = new URL(String(input));
+    if (pathname === `/repos/${repo.fullName}`) return Response.json({ id: repo.id });
+    const number = Number(pathname.split("/").at(-1));
+    return Response.json({ number, state: "open", labels: [{ name: "type:tooling" }], updated_at: time,
+      body: cases.find(({ ref }) => ref.object.number === number)?.body });
+  }, async () => ({ stage: "ready" }));
+  const f = fixture(context, { readObject });
+  f.events.push(...cases.map(({ ref }, index) => event(index + 1, ref)));
+  await f.consume();
+  assert.deepEqual(f.routes.map(({ envelope }) => [envelope?.action, envelope?.object]),
+    cases.map(({ ref, contractHash }) => ["EXEC", { ...ref.object, ...(contractHash && { contractHash }) }]));
 });
 
 test("GitHub reader binds numeric repository identity and handles organization field values and failed reads", async () => {

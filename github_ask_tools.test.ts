@@ -4,6 +4,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { BucketSecrets } from "./bucket_entries.ts";
 import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
+import { readIssueContractHash } from "./issue_contract.ts";
 
 const repo = "owner/project";
 const web = `https://github.com/${repo}`;
@@ -115,6 +116,113 @@ test("list_issues projects configured Stage values across pages and distinguishe
   assert.ok(!Object.hasOwn(skipped, "stageField"));
   assert.ok(skipped.items.every((item: object) => !Object.hasOwn(item, "stage")));
   assert.equal(f.requests.length, 11);
+});
+
+const hash = "ab".repeat(32);
+const contractHeader = `<!-- dwbonk-contract:v1
+kind: work-package
+base_sha: ${"cd".repeat(20)}
+contract_hash: ${hash}
+-->`;
+
+const provenance = `<!-- pi-agent-turn -->
+<!-- pi-provenance: {"actor":"local-agent","mode":"human-authorized","trigger":"draft -> ready","auth_evidence":"test grant","tx":"test-session"} -->`;
+const banner = "> 🛡️ **[Human-Authorized Agent Action]** `local-agent` · Trigger `draft -> ready` · Session `test-session` · Authorization `test grant`";
+
+for (const [description, body, expected] of [
+  ["after agent provenance and its banner", `\n${provenance}\n\n${banner}\n\n${contractHeader}\n\n## Summary`, hash],
+  ["after agent provenance without a banner", `${provenance}\n\n${contractHeader}`, hash],
+  ["from reordered fields with ordinary angle brackets", `<!-- contract:v1
+source_ref: <https://github.com/owner/project/issues/42>
+contract_hash: ${hash}
+kind: tooling
+base_sha: ${"cd".repeat(20)}
+-->`, hash],
+  ["from a sibling repository header", contractHeader.replace("dwbonk-contract", "sibling-team-contract"), hash],
+  ["omitted after a paragraph", `${provenance}\n\n${banner}\n\nIssue summary.\n\n${contractHeader}`, undefined],
+  ["omitted after a heading", `## Summary\n\n${contractHeader}`, undefined],
+  ["omitted within a fenced code block", `\`\`\`html\n${contractHeader}\n\`\`\``, undefined],
+  ["omitted within an indented code block", contractHeader.replace(/^/gm, "    "), undefined],
+  ["omitted after a regular block quote", `> Issue summary.\n\n${contractHeader}`, undefined],
+  ["omitted with an unknown field", contractHeader.replace("-->", "unexpected: value\n-->"), undefined],
+  ["omitted with a duplicate field", contractHeader.replace("-->", "kind: work-package\n-->"), undefined],
+  ["omitted with multiple contract headers", `${contractHeader}\n\n${contractHeader}`, undefined],
+  ["omitted with a missing required field", contractHeader.replace(/^kind:.*\n/m, ""), undefined],
+  ["omitted with an empty source_ref", contractHeader.replace("-->", "source_ref: \n-->"), undefined],
+  ["with fenced examples after the valid header", `${contractHeader}\n\n~~~html\n${contractHeader}\n~~~\n\n${"```"}html\n${contractHeader}\n${"```"}`, hash],
+  ["with an indented example after the valid header", `${contractHeader}\n\n${contractHeader.replace(/^/gm, "    ")}`, hash],
+  ["with a single-backtick inline example", contractHeader + "\n\nUse `<!-- contract:v1` as the opening line.", hash],
+  ["with a multiline code span delimited by matching runs", contractHeader + "\n\nUse ``the opening\nline <!-- contract:v1 containing ``` inside`` here.", hash],
+  ["with a quoted code span whose second line omits its quote marker", contractHeader + "\n\n> Use `the example\nwith <!-- contract:v1 inside` here.", hash],
+  ["with a quoted fenced example", contractHeader + "\n\n> ```markdown\n> <!-- dwbonk-contract:v1\n> ```", hash],
+  ["with nested quoted fences and indented examples", contractHeader + "\n\n> > ~~~~\n> > ~~~\n> > <!-- contract:v1\n> > ~~~~\n> \n>     <!-- contract:v1", hash],
+  ["omitted with a regular quoted second header", contractHeader + "\n\n> <!-- contract:v1", undefined],
+  ["omitted when a quoted fence ends with its container", contractHeader + "\n\n> > ~~~\n> > <!-- contract:v1\n> <!-- contract:v1", undefined],
+  ["omitted with an unmatched code delimiter", contractHeader + "\n\nUse ``<!-- contract:v1` as the opening line.", undefined],
+  ["omitted when a bare header follows a code span", contractHeader + "\n\nUse `<!-- contract:v1` here. <!-- contract:v1", undefined],
+  ["omitted when a standalone HTML comment interrupts a paragraph", contractHeader + "\n\nUse `an example\n<!-- contract:v1\n-->\nend`.", undefined],
+  ["omitted when code delimiters are separated by a paragraph", contractHeader + "\n\nUse `an example\n\n<!-- contract:v1`", undefined],
+  ["omitted with a second header after ordinary content", `${contractHeader}\n\n## Summary\n\n${contractHeader.replace("dwbonk-contract", "sibling-contract")}`, undefined],
+  ["omitted with an uppercase contract hash", contractHeader.replace(hash, hash.toUpperCase()), undefined],
+  ["omitted with an uppercase base SHA", contractHeader.replace("cd".repeat(20), "CD".repeat(20)), undefined],
+  ["omitted with an indented opener", ` ${contractHeader}`, undefined],
+  ["omitted with an indented field", contractHeader.replace("kind: ", " kind: "), undefined],
+  ["omitted with an indented closer", contractHeader.replace("-->", " -->"), undefined],
+  ["omitted with a tab separator", contractHeader.replace("kind: ", "kind:\t"), undefined],
+  ["omitted with a double space separator", contractHeader.replace("kind: ", "kind:  "), undefined],
+  ["omitted with an illegal kind", contractHeader.replace("work-package", "TOOLING_1"), undefined],
+  ["omitted with a comment opener in source_ref", contractHeader.replace("-->", "source_ref: ref <!-- example\n-->"), undefined],
+  ["omitted with a comment closer in source_ref", contractHeader.replace("-->", "source_ref: ref --> example\n-->"), undefined],
+  ["omitted with a comment opener in provenance", `${provenance.replace("draft -> ready", "draft <!-- ready")}\n${contractHeader}`, undefined],
+  ["omitted with an early closer in provenance", `${provenance.replace("draft -> ready", "draft --> ready")}\n${contractHeader}`, undefined],
+  ["omitted with content after provenance closes", `${provenance} extra\n${contractHeader}`, undefined],
+] as const) {
+  test(`issue contractHash ${description}`, async () => {
+    assert.equal(readIssueContractHash(body), expected);
+    const item = { ...issue(1), body };
+    const f = fixture(async input => Response.json(new URL(String(input)).pathname.endsWith("/issues") ? [item] : item));
+    const { data: list } = read(await f.call("list_issues", { repo }));
+    const { data: detail } = read(await f.call("get_issue", { repo, number: 1 }));
+    for (const result of [list.items[0], detail]) {
+      if (expected === undefined) assert.equal(Object.hasOwn(result, "contractHash"), false);
+      else assert.equal(result.contractHash, expected);
+    }
+  });
+}
+
+test("list_issues filters the current page by label and live Stage and reports incomplete Stage reads", async () => {
+  const fetcher: typeof fetch = async input => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/issues")) {
+      return Response.json([{ ...issue(1), body: contractHeader }, issue(2), issue(3), issue(4),
+        { ...issue(5), pull_request: {} }], next);
+    }
+    const number = Number(url.pathname.split("/").at(-2));
+    if (number === 4) return new Response("unavailable", { status: 403 });
+    return Response.json([field(["draft", "ready", null][number - 1])]);
+  };
+  const options = { repo, label: " type:work-package ", stage: " draft ", page: 2 };
+  const f = fixture(fetcher, { issueStageField: () => "Workflow Stage" });
+  const { data } = read(await f.call("list_issues", options));
+  assert.deepEqual(Object.fromEntries(f.requests[0].searchParams), { state: "open", per_page: "20", page: "2", labels: "type:work-package" });
+  assert.equal(data.stageFilter, "draft");
+  assert.equal(data.pagination, "more");
+  assert.equal(data.filteredPullRequests, 1);
+  assert.equal(data.stageUnavailableCount, 1);
+  assert.deepEqual(data.items, [{ number: 1, url: `${web}/issues/1`, title: "Issue 1", state: "open", labels: ["type:task"],
+    author: "author", updatedAt, stage: "draft", contractHash: hash }]);
+  assert.equal(f.authorizations.length, 1);
+
+  const unconfigured = fixture(fetcher);
+  const { data: degraded } = read(await unconfigured.call("list_issues", options));
+  assert.equal(degraded.stageStatus, "unconfigured");
+  assert.deepEqual(degraded.items, []);
+  assert.equal(unconfigured.requests.length, 1);
+  for (const invalid of [{ stage: "draft\n" }, { stage: " ", label: "bug" }, { stage: "draft", includeStage: false },
+    { label: 123 }, { label: "bug", labels: ["bug"] }]) {
+    await assert.rejects(f.call("list_issues", { repo, ...invalid }));
+  }
+  assert.equal(f.authorizations.length, 1);
 });
 
 test("list_issues limits Stage concurrency, total requests and pagination per issue", async () => {
@@ -433,7 +541,9 @@ test("get_issue and get_pull_request enrich single objects and skip Stage for PR
     }
     const number = Number(path.split("/").at(-1));
     if (path.includes("/pulls/")) return Response.json({ ...issue(number), draft: false, merged: false });
-    return Response.json({ ...issue(number), ...(number === 4 && { pull_request: {} }) });
+    return Response.json({ ...issue(number), type: { name: "Task" },
+      body: number === 2 ? contractHeader.replace(hash, "0".repeat(63)) : contractHeader.replaceAll("\n", "\r\n"),
+      ...(number === 4 && { pull_request: {} }) });
   }, { issueStageField: () => "Workflow Stage" });
   for (const [number, stage] of [[1, "ready"], [2, null], [3, undefined], [4, undefined]] as const) {
     const { data } = read(await f.call("get_issue", { repo, number }));
@@ -441,6 +551,8 @@ test("get_issue and get_pull_request enrich single objects and skip Stage for PR
     assert.equal(data.updatedAt, updatedAt);
     assert.equal(data.stage, stage);
     assert.equal(data.stageStatus, number === 3 ? "unavailable" : undefined);
+    assert.equal(data.issueType, number === 4 ? undefined : "Task");
+    assert.equal(data.contractHash, number === 2 || number === 4 ? undefined : hash);
     if (number === 4) assert.equal(data.url, `${web}/pull/4`);
   }
   const { data: pr } = read(await f.call("get_pull_request", { repo, number: 4 }));
