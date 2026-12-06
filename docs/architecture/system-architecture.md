@@ -51,7 +51,7 @@ ECS 的业务边界止于验签、持久排队和交付确认。Mac 本地先匹
 
 Relay 的 Release 指针保留 ID、tag 和发布时间。控制面使用仓级只读凭据回查已发布且非草稿的 Release，以 ID 或编码后的 tag 查找，并核对返回的仓和 tag。版本发布按仓名忽略大小写归组，按发布时间及数字感知 tag 排序，原生模式将同一频道 60 秒内收到的 Release 合并汇总。只有存在可用 Release 说明的批次才要求模型返回中文结构化摘要。版本范围、分类标题和规范发布链接由程序生成。
 
-对象对账在启动及此后每 `objectReconcileSeconds` 秒执行。每个工作流仓读取最新一页 Release（最多 10 条）及最近 24 小时更新的开放 Issue/PR。24 小时内发布的 Release 也按稳定身份去重。首次发现的对象写入原收件箱，经过相同的回源与路由，且不推进 Relay 序号，迟到 Webhook 和重复扫描沿用已有记录。窗口内已关闭的 Issue/PR、较旧的 Release 及中间状态变化仍需各自的 Webhook 或现有已知 Issue 字段对账。事件收件箱和播报队列沿用既有 SQLite schema。 [#54](https://github.com/nantas/discord-bot/issues/54)
+对象对账在启动及此后每 `objectReconcileSeconds` 秒执行。每个工作流仓读取最新一页 Release（最多 10 条）及最近 24 小时创建且仍开放的 Issue/PR。Issue/PR 列表按更新时间筛查，再按创建时间确定补收范围。24 小时内发布的 Release 也按稳定身份去重。首次发现的对象写入原收件箱，经过相同的回源与路由，且不推进 Relay 序号，迟到 Webhook 和重复扫描沿用已有记录。窗口内已关闭的 Issue/PR、较旧的 Release 及中间状态变化仍需各自的 Webhook 或现有已知 Issue 字段对账。事件收件箱和播报队列沿用既有 SQLite schema。 [#54](https://github.com/nantas/discord-bot/issues/54)
 
 ## Bucket conversation 与 Active Ledger
 

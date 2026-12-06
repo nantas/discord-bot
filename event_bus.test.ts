@@ -113,7 +113,9 @@ test("object discovery restores new Release, Issue and PR after restart and igno
   const requests: URL[] = [];
   const release = { id: 50, tag_name: "release/v2", published_at: time, draft: false, prerelease: false,
     url: `${base}/releases/50`, author: { login: "release-author" } };
-  const issueEntry = { number: issue.object.number, updated_at: time, state: "open", repository_url: base, user: { login: "issue-author" } };
+  const issueEntry = { number: issue.object.number, created_at: time, updated_at: time,
+    state: "open", repository_url: base, user: { login: "issue-author" } };
+  const historical = { ...issueEntry, number: 42, created_at: "2020-01-01T00:00:00Z" };
   const f = fixture(context, {
     readRecentObjects: createRecentGitHubObjectsReader(async (input) => {
       const url = new URL(String(input));
@@ -127,8 +129,10 @@ test("object discovery restores new Release, Issue and PR after restart and igno
       assert.equal(url.pathname, `/repos/${repo.fullName}/issues`);
       assert.equal(url.searchParams.get("state"), "open");
       assert.equal(url.searchParams.get("sort"), "updated");
-      if (url.searchParams.get("page") === "2") return Response.json([{ ...issueEntry, number: pr.object.number, pull_request: {} }]);
-      return Response.json([issueEntry], { headers: { Link: `<${url}&page=2>; rel="next"` } });
+      if (url.searchParams.get("page") === "2") return Response.json([
+        { ...issueEntry, number: pr.object.number, pull_request: {} }, { ...historical, number: 43, pull_request: {} },
+      ]);
+      return Response.json([historical, issueEntry], { headers: { Link: `<${url}&page=2>; rel="next"` } });
     }),
     enqueueAnnouncement: (_workflow, item) => announcements.push(item),
   });
@@ -140,7 +144,8 @@ test("object discovery restores new Release, Issue and PR after restart and igno
     { type: "ReleaseEvent", actor: "release-author", url: `https://github.com/${repo.fullName}/releases/tag/release%2Fv2` },
     { type: "IssuesEvent", actor: "issue-author", url: `https://github.com/${repo.fullName}/issues/12` },
   ]);
-  assert.deepEqual(f.routes.map(({ decision }) => decision.action), ["REVIEW"]);
+  assert.deepEqual(f.routes.map(({ decision, ref }) => ({ action: decision.action, number: ref.object.number })),
+    [{ action: "REVIEW", number: pr.object.number }]);
   assert.deepEqual({ ...f.bus.store.cursor() }, { consumerId: "test-consumer", persisted: 0, acknowledged: 0 });
 
   const published = normalizePointer(Buffer.from(JSON.stringify({ repository: { id: repo.id, full_name: repo.fullName },
@@ -184,6 +189,29 @@ test("an expired relay cursor resumes at the retained boundary and forwards elig
   assert.deepEqual({ ...f.bus.store.cursor() }, { consumerId: "test-consumer", persisted: 11, acknowledged: 11 });
   assert.deepEqual(received.map(({ type, ref, url }) => ({ type, ref, url })),
     [{ type: "PushEvent", ref: "main", url: `https://github.com/${repo.fullName}/commit/${head}` }]);
+});
+
+test("notification projection redacts an Issue title and summary when credentials are unavailable", async (context) => {
+  const announcements: ProjectEvent[] = [];
+  const f = fixture(context, { bucketSecrets: () => undefined, enqueueAnnouncement: (_workflow, item) => announcements.push(item) });
+  f.state = { ...issueState, title: "synthetic secret in title" };
+  f.events.push(event(1, issue));
+  await f.consume();
+  assert.deepEqual(announcements.map(({ title, changeSummary }) => ({ title, changeSummary })),
+    [{ title: "[REDACTED]", changeSummary: "[REDACTED]" }]);
+});
+
+test("notification routing keeps edited comments and no-change field echoes silent", async (context) => {
+  const announcements: ProjectEvent[] = [];
+  const f = fixture(context, { enqueueAnnouncement: (_workflow, item) => announcements.push(item) });
+  f.events.push(event(1, issue));
+  await f.consume();
+  f.events.push(event(2, issue, { event: "issue_comment", action: "edited", commentId: 90 }),
+    event(3, issue, { action: "field_updated" }));
+  await f.consume();
+  assert.deepEqual(announcements.map(({ action }) => action), ["opened"]);
+  assert.deepEqual(readRows(f.database, "SELECT action, status FROM event_routes ORDER BY rowid"),
+    Array.from({ length: 3 }, () => ({ action: "NOTIFY", status: "complete" })));
 });
 
 test("a transaction subscription owns the Issue event before notification routing", async (context) => {

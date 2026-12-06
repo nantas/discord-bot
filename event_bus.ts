@@ -374,9 +374,10 @@ export class EventBus {
 
   private enqueueNotification(intent: RouteIntent, workflow: Workflow): void {
     const summary = notifySummary(intent);
+    if (!summary) return;
     const { pointer, state, event, ref } = intent;
     const { number, kind } = ref.object;
-    const secrets = this.ports.bucketSecrets?.() ?? [];
+    const secrets = this.ports.bucketSecrets ? this.ports.bucketSecrets() : [];
     const pull = kind === "pull_request";
     const base = `https://github.com/${workflow.repository}/${pull ? "pull" : "issues"}/${number}`;
     this.ports.enqueueAnnouncement!(workflow, { id: event.eventKey,
@@ -385,7 +386,7 @@ export class EventBus {
       title: state.title ? sanitizeControlPlaneText(state.title, secrets) : undefined,
       ...(pointer.commentId && { commentTarget: kind }),
       url: pointer.commentId ? `${base}#issuecomment-${pointer.commentId}` : base,
-      changeSummary: summary ? sanitizeControlPlaneText(summary, secrets) : undefined,
+      changeSummary: sanitizeControlPlaneText(summary, secrets),
       merged: state.kind === "pull_request" && event.action === "closed" ? state.merged : undefined });
   }
 

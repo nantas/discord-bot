@@ -686,6 +686,47 @@ test("Relay Release pointers produce a Chinese version range with verified links
   for (const tag of releaseTags) assert.ok(content.includes(`<https://github.com/${repo}/releases/tag/${encodeURIComponent(tag)}>`));
 });
 
+test("a notes-free Release and Push unpack ordinary text on retry and recovery", async () => {
+  const repo = "owner/project";
+  const release = releaseEvent(repo, "release", 2);
+  const push: ProjectEvent = { id: "push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${repo}/commit/${"a".repeat(40)}` };
+  const events = [release, push];
+  const requests: SummarizeRequest[] = [];
+  const publications: string[] = [];
+  const errors: string[] = [];
+  const response = (otherEvents: string): FauxResponseFactory => (context) => {
+    const input = summaryModelInput(context);
+    assert.deepEqual(input.newEvents, [push]);
+    assert.equal(input.releaseGroups, undefined);
+    return fauxAssistantMessage(JSON.stringify({ releaseSummaries: [], otherEvents }));
+  };
+  await withAgent(":memory:", [response("  "), response("已推送")], async (agent) => {
+    const feed = openProjectFeed({ statePath: ":memory:", channelId: "mixed", now: () => Date.parse(fetchedAt), repos: [repo],
+      summarize(request) { requests.push(request); return agent.summarize(request); },
+      inspectGeneration: agent.inspectGeneration, publish: async ({ content }) => publications.push(content),
+      onError: (_repo, reason) => errors.push(reason),
+    });
+    const signal = AbortSignal.timeout(5_000);
+    const inspect = ({ batchId, attempt }: SummarizeRequest) => agent.inspectGeneration({ kind: "announce", batchId, attempt }, signal);
+    try {
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
+      await feed.tick({ fetchedAt, repositories: [{ repo, events }] }, signal);
+      assert.equal(publications.length, 0);
+      assert.deepEqual(errors, ["Error"]);
+      assert.deepEqual(await inspect(requests[0]), { status: "settled", content: null });
+      await feed.tick({ fetchedAt, repositories: [] }, signal);
+      assert.deepEqual(requests.map(({ attempt }) => attempt), [0, 1]);
+      assert.equal(publications.length, 1);
+      assert.match(publications[0], /^## stable\/v1[\s\S]*已推送$/);
+      assert.ok(publications[0].includes(`<${release.url}>`));
+      assert.doesNotMatch(publications[0], /releaseSummaries|otherEvents/);
+      assert.deepEqual(await inspect(requests[1]), { status: "settled", content: publications[0] });
+    } finally {
+      feed.close();
+    }
+  }, { fetcher: async () => new Response(null, { status: 404 }) });
+});
+
 test("release notes ignore empty Markdown templates and changelog footers without discarding descriptions or names", async () => {
   const repo = "owner/project";
   const fullChangelog = "[Full Changelog](https://bad.invalid/history)";

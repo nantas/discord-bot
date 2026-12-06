@@ -644,8 +644,8 @@ async function summaryText(tx: Tx, result: SubmissionRecord, releaseOutput = fal
   const raw = message.content.filter((part) => part.type === "text")
     .map((part) => part.text).join("\n").trim();
   const output = releaseOutput ? readReleaseResponse(raw) : undefined;
-  if (groups) return renderReleaseSummary(groups.data, raw, footer ?? "", output);
-  const content = Array.isArray(output?.releaseSummaries) ? readString(output.otherEvents)?.trim() : raw;
+  const content = Array.isArray(output?.releaseSummaries) ? readString(output.otherEvents)?.trim() ?? "" : raw;
+  if (groups) return renderReleaseSummary(groups.data, content, footer ?? "", output);
   if (!content) return null;
   return footer === undefined ? content : discordText(content, discordMessageLimit - footer.length) + footer;
 }

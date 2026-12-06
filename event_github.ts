@@ -44,9 +44,10 @@ export function createRecentGitHubObjectsReader(fetchRepository: typeof fetch): 
             releaseId: id, releaseTag: tag, publishedAt, actor: githubLogin(jsonObject(item.author)?.login),
             deliveryId: stableKey("object-reconcile", repository.id, "release", id) };
         } else {
-          const { number, updated_at: updatedAt } = item;
+          const { number, created_at: createdAt, updated_at: updatedAt } = item;
           if (!isSequence(number) || !number || item.state !== "open" ||
             typeof updatedAt !== "string" || !(Date.parse(updatedAt) >= since) ||
+            typeof createdAt !== "string" || !(Date.parse(createdAt) >= since) ||
             typeof item.repository_url !== "string" || item.repository_url.toLowerCase() !== base) continue;
           // GitHub's repository issues endpoint includes pull requests.
           const kind = jsonObject(item.pull_request) ? "pull_request" : "issue";
