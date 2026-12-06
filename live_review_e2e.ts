@@ -195,7 +195,7 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
   stop = stopHerdrTerminal, timeoutMs = 12_000,
   inspect: ((address: string, signal: AbortSignal) => Promise<TerminalDetail | undefined>) | undefined =
     stop === stopHerdrTerminal ? inspectHerdrTerminal : undefined) {
-  if (!runner.listInventory) return;
+  if (!runner.listInventory) throw new LiveReviewError("Herdr inventory is unavailable");
   const seen = new Map<string, { createdMs: number; parent?: string }>();
   const inRoot = (cwd: string | undefined) => cwd === root || cwd?.startsWith(`${root}/`) === true;
   const knownTimestamp = (value: number | undefined): value is number => Number.isSafeInteger(value);
@@ -334,7 +334,12 @@ function trace(box: Sandbox, tx: Transaction | undefined, secret: string[]) {
 const toolName = (name: unknown) => typeof name === "string" && /^[a-z_]{1,30}$/.test(name) ? name : "other";
 export class LiveReviewError extends Error {
   readonly diagnostic?: object;
-  constructor(message: string, diagnostic?: object) { super(message); this.diagnostic = diagnostic; }
+  readonly retainedSandbox?: string;
+  constructor(message: string, diagnostic?: object, options?: ErrorOptions & { retainedSandbox?: string }) {
+    super(message, options);
+    this.diagnostic = diagnostic;
+    this.retainedSandbox = options?.retainedSandbox;
+  }
 }
 
 export async function runLiveReview({ workflowPath, timeoutSeconds = 240, signal: interrupted,
@@ -352,6 +357,7 @@ export async function runLiveReview({ workflowPath, timeoutSeconds = 240, signal
     throw new LiveReviewError("live-review requires a non-temporary worktree parent");
   }
   const root = mkdtempSync(join(parent, ".e2e-live-review-"));
+  let sandboxMayHaveTerminals = false;
   try {
     const box = createSandbox(root, source);
     const { workflow, stateDir, pointer } = box;
@@ -382,6 +388,7 @@ export async function runLiveReview({ workflowPath, timeoutSeconds = 240, signal
     });
     const noDiscord = async () => {};
     let callbacks: Awaited<ReturnType<typeof openDurableCallbacks>> | undefined;
+    let failure: unknown;
     try {
       const trust = [root, dirname(workflow.entrySkill)];
       const config: NativeConfig = { global, trustedRoots: trust, workflows: busConfig, instance: { version: 1, stateDir,
@@ -395,7 +402,11 @@ export async function runLiveReview({ workflowPath, timeoutSeconds = 240, signal
         readReview: createGitHubReviewReader(readFakeApi), readPublishedReview: createPublishedReviewReader(readFakeApi, login => login === fixtureAuthor),
         reconcileReviewPublication: createReviewPublicationReconciler(readFakeApi, login => login === fixtureAuthor),
         presentation: { notify: noDiscord, approval: noDiscord, blocker: noDiscord, handoff: noDiscord },
-        runner: { ...runner, start(input, signal) { secrets.push(input.token); return runner.start({ ...input, callbackUrl }, signal); } },
+        runner: { ...runner, start(input, signal) {
+          sandboxMayHaveTerminals = true;
+          secrets.push(input.token);
+          return runner.start({ ...input, callbackUrl }, signal);
+        } },
         // The dedicated clone is the transaction worktree. Its base ref is frozen before dispatch.
         worktrees: { path: () => workflow.repoRoot, ensure: async () => {} }, secrets: () => secrets });
       callbacks = await openDurableCallbacks(runtime, { port: 0 });
@@ -443,16 +454,35 @@ export async function runLiveReview({ workflowPath, timeoutSeconds = 240, signal
       const scrub = (value: unknown) => typeof value === "string" ? redactBucketText(value, secrets).slice(0, 450) : undefined;
       const callbacks = transactionId && bus.store.db.prepare(`SELECT json_extract(receipt, '$.status') AS status
         FROM callback_receipts WHERE transactionId = ? AND json_extract(receipt, '$.ok') IS NULL ORDER BY rowid DESC LIMIT 15`).all(transactionId);
-      throw new LiveReviewError(error instanceof assert.AssertionError ? error.message.split("\n")[0] :
+      failure = new LiveReviewError(error instanceof assert.AssertionError ? error.message.split("\n")[0] :
         ["TimeoutError", "AbortError"].includes((error as Error).name) ? "live-review timed out or was interrupted" : "live-review failed", {
         transaction: tx && { id: tx.transactionId, status: tx.status, phase: scrub(tx.phase), waitingReason: scrub(tx.waitingReason), handoff: scrub(handoff?.summary) },
         gh: records(box.auditPath).slice(-20).map(row => ({ command: auditField(row.command, auditCommand),
           method: auditField(row.method, auditMethod), outcome: auditField(row.outcome, auditOutcome) })),
         callbacks, session: trace(box, tx, secrets),
       });
+      throw failure;
     } finally {
       try { await callbacks?.close(); await runtime!?.sweepOrphanTerminals(); }
-      finally { try { await cleanup(box, runner); } finally { bus.close(); } }
+      catch (error) { failure ??= error; }
+      try {
+        if (sandboxMayHaveTerminals) {
+          await cleanup(box, runner);
+          sandboxMayHaveTerminals = false;
+        }
+      } catch (error) {
+        const primary = failure instanceof LiveReviewError ? failure : undefined;
+        const cleanupError = redactBucketText(error instanceof Error ? error.message : "Unknown cleanup failure", secrets).slice(0, 450);
+        failure = new LiveReviewError(primary?.message ?? "Herdr cleanup could not be verified", {
+          ...primary?.diagnostic, cleanupError,
+        }, { cause: failure ?? error, retainedSandbox: root });
+      } finally {
+        try { bus.close(); }
+        catch (error) { failure ??= error; }
+      }
+      if (failure !== undefined) throw failure;
     }
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally {
+    if (!sandboxMayHaveTerminals) rmSync(root, { recursive: true, force: true });
+  }
 }

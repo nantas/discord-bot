@@ -34,7 +34,12 @@ Lead 核实任务 PR 已合入后，以刚抓取的实际合入目标（如 `ori
 
 | 规则 | 执行检查 |
 | --- | --- |
+| 通过 `herdr_inventory.ts` 读取本机 Herdr 清单。 | `listLocalHerdrInventory` 和 `parseLocalHerdrInventory` 校验清单并排除跨机器地址。`npm run check` 检查其他源码中的直接调用和解析。 |
+| 在 `package.json` 的 `scripts.test` 登记每个 `*.test.ts`。 | `npm run check` 核对 Git 中的测试文件和测试命令。 |
+| 用当前清单判定终端状态。 | 巡检回归测试覆盖 `absent`、`unknown` 及真实终端状态，账本状态标为上次观测。 |
+| 本地和 CI 执行同一套 Node.js 24 检查。 | [Verify 工作流](.github/workflows/verify.yml) 执行 `npm ci`、`npm run typecheck`、`npm run check` 和 `npm test`。 |
 | 已验证合入的任务直接完成本地收尾。 [收尾入口](#合入后本地收尾) | Worktrunk verified-merge 流程及其 `scripts/wt-safe-remove.sh --check` / `--apply` 检查目标、分支 tip、工作树清洁度和证据清单。 |
+| 归属为 `unknown` 时保留资源，待核实后再判断是否回收。 | 工作树占用检查拒绝不完整清单，实机审查验证脚本在终端回收无法确认时保留沙盒。人工核实资源归属。 |
 
 ## 指导思想与实战参考
 

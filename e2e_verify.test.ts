@@ -162,6 +162,15 @@ test("live-review CLI validates arguments and forwards a public workflow", async
     } });
   assert.equal(exit.code, 0, exit.output);
   assert.equal(JSON.parse(exit.output).status, "completed");
+  const retainedSandbox = join(f.root, ".e2e-live-review-fixture");
+  const failed = await main(["live-review", "--workflow", "fixture"], { repoRoot: f.root,
+    runLive: async () => { throw new LiveReviewError("review did not complete", {
+      cleanupError: `Herdr cleanup failed with Bearer ${token}`,
+    }, { retainedSandbox }); },
+  });
+  assert.equal(failed.code, 1);
+  assert.deepEqual(JSON.parse(failed.output), { ok: false, error: "review did not complete",
+    diagnostic: { cleanupError: "Herdr cleanup failed with [REDACTED]" }, retainedSandbox });
   for (const timeout of ["0", "1e3", "3610"]) {
     const invalid = await main(["live-review", "--workflow", "fixture", "--timeout", timeout], { repoRoot: f.root });
     assert.equal(invalid.code, 1);
@@ -366,8 +375,10 @@ test("live-review Seatbelt allows ordinary sandbox data and denies settings and 
   assert.equal(accessible.stdout, "allowed canary");
 });
 
-for (const publication of ["api-fields", "api-input", "blocked"] as const) {
-  test(`live-review isolates the runner and cleans up after ${publication}`, async context => {
+for (const [publication, cleanupFails] of [["api-fields", false], ["api-input", false], ["blocked", false],
+  ["api-fields", true], ["blocked", true]] as const) {
+  const scenario = cleanupFails ? `retains sandbox after unverified terminal cleanup (${publication})` : `isolates the runner and cleans up after ${publication}`;
+  test(`live-review ${scenario}`, async context => {
     const f = onboardingFixture(context);
     writeFileSync(join(f.target, "README.md"), "# Fixture\n\nSee the protocol.\n");
     f.updateBaseline();
@@ -381,7 +392,12 @@ for (const publication of ["api-fields", "api-input", "blocked"] as const) {
     const auditInjection = "unrecognized fixture value that must never appear in diagnostics";
     let callbackToken: string | undefined;
     const run = runLiveReview({ workflowPath: f.workflowPath, sandboxParent: parent, timeoutSeconds: 6,
-      async cleanup(box) { await task; assert.ok(existsSync(box.root)); cleaned = true; },
+      async cleanup(box) {
+        await task;
+        assert.ok(existsSync(box.root));
+        if (cleanupFails) throw new Error("synthetic terminal cleanup failure");
+        cleaned = true;
+      },
       runnerFactory(box, model) {
         root = box.root;
         assert.equal(model, "magpie/group/leader");
@@ -462,7 +478,16 @@ for (const publication of ["api-fields", "api-input", "blocked"] as const) {
         }, inspect: async () => "live", sessionExists: async () => true, find: async () => "absent",
         send: async () => assert.fail("unexpected runner send") };
       } });
-    if (publication === "blocked") {
+    if (cleanupFails) {
+      const [settled] = await Promise.allSettled([run]);
+      assert.ok(root && existsSync(root), "unverified terminal cleanup must retain the sandbox");
+      assert.ok(settled.status === "rejected" && settled.reason instanceof LiveReviewError);
+      const { message, diagnostic, retainedSandbox } = settled.reason;
+      assert.equal(retainedSandbox, root);
+      assert.match(JSON.stringify(diagnostic), /synthetic terminal cleanup failure/);
+      assert.equal(message, publication === "blocked" ? "review did not complete" : "Herdr cleanup could not be verified");
+      if (publication === "blocked") assert.match(JSON.stringify(diagnostic), /waiting-human/);
+    } else if (publication === "blocked") {
       await assert.rejects(run, error => {
         assert.ok(error instanceof LiveReviewError);
         const report = JSON.stringify(error.diagnostic);
@@ -480,8 +505,9 @@ for (const publication of ["api-fields", "api-input", "blocked"] as const) {
       assert.equal(result.reviewId, fixtureReviewId);
       assert.equal(result.sandboxCleaned, true);
     }
-    assert.ok(root && !existsSync(root));
-    assert.ok(cleaned);
+    assert.ok(root);
+    assert.equal(existsSync(root), cleanupFails);
+    assert.equal(cleaned, !cleanupFails);
     assert.equal(git(f.target, "rev-parse", "HEAD"), before);
     assert.equal(git(f.target, "status", "--porcelain"), "");
   });
