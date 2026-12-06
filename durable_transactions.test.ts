@@ -1395,7 +1395,7 @@ test("a waiting-human phase renders its exact handoff on one recover card and ed
   assert.deepEqual(sent[0].allowed_mentions, { parse: [], users: [actor.id] });
   const contents = JSON.stringify(sent[0].components);
   assert.ok(contents.includes(`<@${actor.id}>`));
-  for (const value of ["事务工作树不可用", handoff.headline, handoff.summary, handoff.nextStep, handoff.blockedBy[0],
+  for (const value of ["事务的工作目录无法打开", handoff.headline, handoff.summary, handoff.nextStep, handoff.blockedBy[0],
     handoff.question!, handoff.options![0].label, handoff.evidence![0].label, handoff.evidence![0].url!, handoff.gate!]) {
     assert.ok(contents.includes(value), value);
   }

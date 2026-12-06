@@ -355,9 +355,15 @@ function createProjectFeed(db: DatabaseSync, {
         if (typeof interval !== "number") {
           const content = routedEvents && formatPullRequestAnnouncement(repo, event);
           if (content) {
+            const safe = checkedContent(content, [event], "announce");
+            // Keep the upstream one-event broadcast when an external title or excerpt fails the guard.
+            const basic = safe ? undefined : formatPullRequestAnnouncement(repo, {
+              ...event, actor: undefined, title: undefined, commentBody: undefined, filePath: undefined,
+            });
             const id = announcementId(repo, [event]);
             enqueue.run(id, channelId, repo, JSON.stringify([event]));
-            saveContent.run(content, id);
+            const checked = safe ?? (basic ? checkedContent(basic, [event], "announce") : null);
+            if (checked) saveContent.run(checked, id);
             continue;
           }
           fresh.push(event);

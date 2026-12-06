@@ -1,6 +1,6 @@
 import { addAbortListener } from "node:events";
 
-export type HumanSurface = "handoff-card" | "dialogue" | "announce" | "digest" | "release";
+export type HumanSurface = "handoff-card" | "dialogue" | "announce" | "digest" | "release" | "deployment";
 export type GuardIssue =
   | "empty_text" | "unallowed_url" | "unclosed_code_fence" | "broken_markdown_link" | "unconfirmed_merged_claim"
   | "unexpected_mention" | "unexpected_event_count"
@@ -122,7 +122,7 @@ export function guardHumanText(value: string, options: GuardOptions): GuardResul
     }
   }
   const prose = linked.replace(/https?:\/\/[^\s<>]+/gi, blank);
-  if (/<(?:@!?|@&|#)\d+>|@(?:everyone|here)\b/i.test(outside)) hard.push("unexpected_mention");
+  if (/(?<!\\)<(?:@!?|@&|#)\d+>|(?<!\\)@(?:everyone|here)\b/i.test(outside)) hard.push("unexpected_mention");
   const claimsMerge = (line: string) => /(?:已(?:经)?\s*(?:(?:成功|确认|完成)\s*)?合并|合并\s*(?:完成|成功|[了到入])|完成\s*合并|合入|\bmerged\b(?!\s*[:=]\s*false)|(?:^|\s)合并(?=\s*\[))/i.test(
     line.replace(/(?:尚未|并未|并没有|没有|不会|未曾|未被|未见|从未|未|无|不|没有确认|并非)\s*(?:(?:成功|确认|完成|发生|执行)\s*)?(?:合并|合入)(?:了)?|(?:not|never|no)\s+(?:been\s+)?merged/gi, ""));
   if ((options.forbidMergedClaim || options.confirmedMergeUrls) && outside.split("\n").some(line => {

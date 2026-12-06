@@ -3,6 +3,7 @@ import { linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, 
 import { isAbsolute, join } from "node:path";
 import type { ButtonInteraction, ChatInputCommandInteraction, RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import type { readNativeConfig } from "./native_config.ts";
+import { guardHumanText, truncateStructuredMarkdown } from "./human_text_guard.ts";
 // @ts-expect-error The standalone rollout CLI uses native ESM JavaScript.
 import { command, isLaunchAgentLabel, redact } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 
@@ -230,6 +231,13 @@ type FindReceipt = (channel: string, marker: string, since: number, signal: Abor
 type Redact = (text: string) => string;
 const redactText: Redact = value => redact(value) as string;
 
+function safeDeployDetail(text: string, sanitizeText: Redact, maxLength: number) {
+  const result = guardHumanText(text, {
+    surface: "deployment", allowedUrls: [], sanitizeText: value => redactText(sanitizeText(value)), maxLength,
+  });
+  return result.ok ? result.text : undefined;
+}
+
 export function createSelfDeployMonitor({ state, signal, send, find, now = Date.now, redactSecrets = redactText,
   intervalMs = 3_000, onError = () => {} }: {
   state: DeployState; signal: AbortSignal; send: SendReceipt; find?: FindReceipt; now?: () => number;
@@ -269,7 +277,7 @@ export function createSelfDeployMonitor({ state, signal, send, find, now = Date.
           if (!existing) {
             const outcome = job.status === "succeeded"
               ? `部署成功，提交 ${job.deployedSha}，PID ${job.previousPid} → ${job.newPid}，${job.ranNpmCi ? "已运行" : "跳过"} npm ci。`
-              : `部署失败，${redactSecrets(job.error ?? "请检查 LaunchAgent 与本机日志").toWellFormed().slice(0, 300)}`;
+              : `部署失败，${safeDeployDetail(job.error ?? "", redactSecrets, 300) ?? "请检查 LaunchAgent 与本机日志。"}`;
             await send(job.channelId, { content: `${outcome}\n-# ${marker}`, allowed_mentions: { parse: [] },
               nonce: marker, enforce_nonce: true }, signal);
           }
@@ -364,7 +372,7 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
       if (ahead) { await i.editReply("本地 main 无法快进到 origin/main。"); return; }
       if (!behind) { await i.editReply(`当前已是最新提交 ${currentSha}，无需部署。`); return; }
       const subjects = (await run(["log", "-10", "--format=%h %s", `${currentSha}..${targetSha}`])).split("\n")
-        .slice(0, 10).map(line => escapeMarkdown(redactText(redactSecrets(line))).slice(0, 140).toWellFormed());
+        .slice(0, 10).map(line => truncateStructuredMarkdown(escapeMarkdown(safeDeployDetail(line, redactSecrets, 140) ?? "提交说明已省略。"), 140, "…"));
       signal.throwIfAborted();
       const id = randomId();
       if (!jobIdPattern.test(id) || state.readPending(id) || state.readJob(id)) throw new Error("无法分配部署编号");

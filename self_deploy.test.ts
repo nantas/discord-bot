@@ -487,3 +487,18 @@ test("monitor times out running work once and late helper completion cannot over
   await f.service.monitor.scan();
   assert.equal(f.sent.length, 1);
 });
+
+test("a deployment receipt replaces unverified diagnostic text and keeps its recovery marker", async context => {
+  const f = fixture(context);
+  await preview(f);
+  await click(f);
+  f.shutdown.abort();
+  const job = f.state.readJob(id)!;
+  f.state.writeJob({ ...job, status: "failed", error: `synthetic-private-detail <https://unlisted.example.test/diagnostic>`, finishedAt: f.now() });
+  const monitor = createSelfDeployMonitor({ state: f.state, signal: new AbortController().signal, send: f.options.send,
+    redactSecrets: text => text.replaceAll("synthetic-private-detail", "[REDACTED]") });
+  await monitor.scan();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].body.content, `部署失败，请检查 LaunchAgent 与本机日志。\n-# self-deploy:${id}`);
+  assert.equal(f.state.readJob(id)?.notified, true);
+});
