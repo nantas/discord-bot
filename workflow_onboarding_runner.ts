@@ -148,7 +148,10 @@ export function createControlPlane(f: ReturnType<typeof createOnboardingFixture>
       return id;
     },
     find: async () => assert.fail("unexpected message lookup"),
-    thread: async () => assert.fail("unexpected thread creation in channel mode"),
+    async thread(_channel, anchor) {
+      if (f.config.global.discordPresentation.mode !== "daily") assert.fail("unexpected thread creation in channel mode");
+      return anchor;
+    },
     async edit(_channel, id, message) {
       assert.ok(runner && cards.has(id), "unexpected message edit");
       cards.set(id, renderNoticePayload(message, true));

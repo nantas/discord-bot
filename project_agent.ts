@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import type { Handoff } from "./durable_handoff.ts";
 import type { BotModelRefs } from "./bot_models.ts";
 import { DialogueProjection, dialogueExtension, type DialogueAgent, type ExtendDialogueTools, type createDialogueBuckets } from "./dialogue_bucket.ts";
+import type { GitHubAskOptions } from "./github_ask_tools.ts";
 import { cancelGitHubBody, fetchGitHubResponse, githubHeaders, githubText, readGitHubJson, type GitHubRestOptions } from "./github_rest.ts";
 import { projectInstructions, type ProjectPrompts } from "./project_prompts.ts";
 
@@ -40,7 +41,7 @@ export type ProjectSnapshot = {
 
 type AgentOptions = {
   statePath: string; models: Models; modelRefs: BotModelRefs; prompts: ProjectPrompts;
-  github?: GitHubRestOptions;
+  github?: GitHubAskOptions;
   dialogue?: () => ReturnType<typeof createDialogueBuckets> | undefined;
   extendDialogueTools?: ExtendDialogueTools;
 };

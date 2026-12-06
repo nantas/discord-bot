@@ -153,6 +153,8 @@
 
 矩阵派发冻结 `matchKind: "matrix"`、命中行 `issueType` 和列 `issueStage`。回退行选出 `CONSULT` 或 `EXEC` 时冻结 `matchKind: "fallback"`、`issueType: null`、有效配置列 `issueStage` 和原因 `fallbackReason`，使用动作的默认描述。生成信封时确认配置摘要、动作及描述与实际选中的矩阵或回退单元一致。回退 `EXEC` 同样适用写入门。 [信封约定](control-execution-protocol.md#dispatch-envelope-v1)
 
+GitHub 对话工具复用 `issue.stageSource.field` 作为仓库的组织阶段字段。`get_issue` 和 `list_issues` 在当前回合的授权仓库范围内读取该字段。调用 `list_issues` 时可将 `includeStage` 设为 `false` 跳过。 [对话只读工具](system-architecture.md#只读历史检索与控制面工具)
+
 回源失败进入待重试的收件记录。处理 GitHub 不发独立 webhook 的字段变更时，控制面通过配置指定的 `reconcileSeconds` 周期性回读已知开放 Issue，对已验证的状态变化产生本机事件，复用订阅优先和语义去重。首次建立基线与重启恢复使用持久 Issue 状态快照，重启时不重复派发既有状态。
 
 审批配置引用实例中的 `approverGroup`。Discord 按钮及提及命令使用 `discordUserIds` 并核对服务器 ID。GitHub 正式 PR review 使用 `githubUserIds`，并回读 review 主体、提交 SHA 和生命周期。合并、关闭或 Stage 变化按当前状态收敛原授权依据。两个入口收到答复时均核验实时对象和事务。 [双入口审批](control-execution-protocol.md#discord-与-github-审批)
