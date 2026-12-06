@@ -108,8 +108,9 @@ function hasUnconfirmedMerge(prose: string, options: GuardOptions) {
       if (label !== undefined) {
         const title = options.eventTitlesByUrl?.get(url)?.trim();
         const prefix = /^\s*(?:(?:PR|拉取请求)\s*#?|#)\s*\d+/i.exec(label)?.[0] ?? "";
-        const tail = label.slice(prefix.length).replace(/^[\s:：·\-|]+/, "").trim();
-        reference = `[${title && tail === title ? prefix : label}]`;
+        const rawTail = label.slice(prefix.length).trim();
+        const sepTail = rawTail.replace(/^[:：·\-|]\s*/, "").trim();
+        reference = `[${title && (rawTail === title || sepTail === title) ? prefix : label}]`;
       }
       return text.slice(0, index) + reference + text.slice(end);
     }, line).normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/g, "")

@@ -3652,6 +3652,7 @@ test("mixed PR broadcasts require confirmed and other PRs on separate lines", as
   const allMerged = [events[0]!, { ...events[1]!, id: "second-merged-pr", action: "merged", merged: true }];
   const titled = [events[0]!, { ...events[1]!, title: "Fix merged status" }];
   const shortTitle = [events[0]!, { ...events[1]!, title: "merge" }];
+  const punctuationTitle = [events[0]!, { ...events[1]!, title: "--merged flag handling" }];
   for (const [draft, shouldPublish, batch] of [
     [collective, false, events],
     [`${link(2)}, ${link(1)} 已合并。`, false, events],
@@ -3675,12 +3676,15 @@ test("mixed PR broadcasts require confirmed and other PRs on separate lines", as
     [`[PR #2 Fix merged status 已合并](<${prUrl(2)}>)`, false, titled],
     [`[PR #2 was merged](<${prUrl(2)}>)`, false, shortTitle],
     [`[PR #2 merge](<${prUrl(2)}>)`, true, shortTitle],
+    [`[PR #2 --merged flag handling](<${prUrl(2)}>)`, true, punctuationTitle],
+    [`[PR #2 --merged flag handling 已合并](<${prUrl(2)}>)`, false, punctuationTitle],
     [`🆕 \`merged\` 新建 ${link(2)}，已\`合并\`。`, false, events],
     [`${link(2)} 计划在审查后并入主分支。`, true, events],
     [`🆕 \`merged\` 新建 ${link(2)}`, true, events],
     [`- 🆕 \`merged\` 新建 ${link(2)}`, true, events],
     [`🆕 \`alice\` 新建 [PR #2 修复 \`merged\` 字段解析](<${prUrl(2)}>)`, true, events],
     [`🆕 \`alice\` 新建 [PR #2 Fix merged status](<${prUrl(2)}>)`, true, titled],
+    [`[PR #2: Fix merged status](<${prUrl(2)}>)`, true, titled],
     [`${link(2)} 修复了 \`merged\` 字段解析`, true, events],
     ["两者均已合并。", false, events],
     [subjectless, false, events],

@@ -274,13 +274,16 @@ test("mixed batches require confirmed and other PRs on separate lines", () => {
     `${opened} 并未**并入**主分支。`, `${opened} was not _merged_.`, `${opened} remains unmerged.`,
     `${opened} 计划在审查后并入主分支。`, `🆕 \`merged\` 新建 ${opened}`, `- 🆕 \`merged\` 新建 ${opened}`,
     `🆕 \`alice\` 新建 [PR #2 修复 \`merged\` 字段解析](<${two}>)`, `${opened} 修复了 \`merged\` 字段解析`,
-    `🆕 \`alice\` 新建 [PR #2 Fix merged status](<${two}>)`,
+    `🆕 \`alice\` 新建 [PR #2 Fix merged status](<${two}>)`, `[PR #2: Fix merged status](<${two}>)`,
     "```\n#2 已合并。\n```"]) {
     assert.ok(guardHumanText(text, mixed).ok, text);
   }
   const shortTitle = { ...mixed, eventTitlesByUrl: new Map([[two, "merge"]]) };
   assert.ok(guardHumanText(`[PR #2 merge](<${two}>)`, shortTitle).ok);
   assert.ok(guardHumanText(`[PR #2 was merged](<${two}>)`, shortTitle).issues.includes("unconfirmed_merged_claim"));
+  const punctuationTitle = { ...mixed, eventTitlesByUrl: new Map([[two, "--merged flag handling"]]) };
+  assert.ok(guardHumanText(`[PR #2 --merged flag handling](<${two}>)`, punctuationTitle).ok);
+  assert.ok(guardHumanText(`[PR #2 --merged flag handling 已合并](<${two}>)`, punctuationTitle).issues.includes("unconfirmed_merged_claim"));
   const allMerged = { ...mixed, confirmedMergeUrls: new Set([one, two]), confirmedMergedPrNumbers: new Set([1, 2]), hasUnmergedPrs: false };
   for (const text of [collective, `${merged} 与 ${opened} 均已合并。`, subjectless]) {
     assert.ok(guardHumanText(text, allMerged).ok, text);
