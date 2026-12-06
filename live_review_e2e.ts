@@ -199,6 +199,30 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
   const seen = new Map<string, { createdMs: number; parent?: string }>();
   const inRoot = (cwd: string | undefined) => cwd === root || cwd?.startsWith(`${root}/`) === true;
   const knownTimestamp = (value: number | undefined): value is number => Number.isSafeInteger(value);
+  const resolveOwned = (entries: Entry[]) => {
+    const owned = new Map<string, number>();
+    const relationship = (item: Entry) => {
+      const parentCreatedMs = item.parent === undefined ? undefined : owned.get(item.parent);
+      if (parentCreatedMs === undefined) return "none";
+      if (!knownTimestamp(item.created_ms)) return "uncertain";
+      return item.created_ms >= parentCreatedMs ? "descendant" : "none";
+    };
+    // Establish ownership for this snapshot. CWD may change within the same terminal instance.
+    for (let pass = 0; pass < entries.length; pass++) {
+      const count = owned.size;
+      for (const item of entries) {
+        const prior = seen.get(item.address);
+        if (!knownTimestamp(item.created_ms) || prior && (prior.createdMs !== item.created_ms || prior.parent !== item.parent)) continue;
+        if (inRoot(item.cwd) || relationship(item) === "descendant") owned.set(item.address, item.created_ms);
+      }
+      if (owned.size === count) break;
+    }
+    for (const { address, parent } of entries) {
+      const createdMs = owned.get(address);
+      if (createdMs !== undefined) seen.set(address, { createdMs, parent });
+    }
+    return { owned, relationship };
+  };
   const signal = AbortSignal.timeout(timeoutMs);
   const poll = () => delay(Math.min(200, timeoutMs / 4), undefined, { signal }).catch(() => {});
   let clear = 0;
@@ -228,6 +252,8 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
         if (!candidates.has(item.address) || knownTimestamp(item.created_ms) || !terminalAddress.test(item.address)) continue;
         const detail = await inspect(item.address, signal);
         if (detail?.address !== item.address || detail.cwd !== item.cwd || (detail.parent ?? undefined) !== item.parent) {
+          // Keep identities already verified before the stale snapshot prevented further inspection.
+          resolveOwned(entries);
           clear = 0;
           await poll();
           continue snapshots;
@@ -236,23 +262,7 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
       }
     }
     if (signal.aborted) break;
-    const owned = new Map<string, number>();
-    const relationship = (item: Entry) => {
-      const parentCreatedMs = item.parent === undefined ? undefined : owned.get(item.parent);
-      if (parentCreatedMs === undefined) return "none";
-      if (!knownTimestamp(item.created_ms)) return "uncertain";
-      return item.created_ms >= parentCreatedMs ? "descendant" : "none";
-    };
-    // Establish ownership anew in each complete snapshot. CWD may change within the same terminal instance.
-    for (let pass = 0; pass < entries.length; pass++) {
-      const count = owned.size;
-      for (const item of entries) {
-        const prior = seen.get(item.address);
-        if (!knownTimestamp(item.created_ms) || prior && (prior.createdMs !== item.created_ms || prior.parent !== item.parent)) continue;
-        if (inRoot(item.cwd) || relationship(item) === "descendant") owned.set(item.address, item.created_ms);
-      }
-      if (owned.size === count) break;
-    }
+    const { owned, relationship } = resolveOwned(entries);
     const classify = (item: Entry) => {
       if (owned.has(item.address)) return "owned";
       if (inRoot(item.cwd) || relationship(item) !== "none") return "uncertain";
@@ -263,10 +273,8 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
     const uncertain: Entry[] = [];
     for (const item of entries) {
       const disposition = classify(item);
-      if (disposition === "owned") {
-        leftovers.push(item);
-        seen.set(item.address, { createdMs: owned.get(item.address)!, parent: item.parent });
-      } else if (disposition === "uncertain") uncertain.push(item);
+      if (disposition === "owned") leftovers.push(item);
+      else if (disposition === "uncertain") uncertain.push(item);
     }
     if (!leftovers.length && !uncertain.length) {
       if (++clear === 2) return;

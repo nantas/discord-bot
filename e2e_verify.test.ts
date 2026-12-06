@@ -263,6 +263,32 @@ for (const change of ["cwd", "parent", "disappeared"] as const) {
   });
 }
 
+for (const nextCreatedMs of [20, 30]) {
+  test(`live-review cleanup remembers a confirmed terminal across a stale multi-terminal snapshot (${nextCreatedMs})`, async () => {
+    const root = "/fixtures/live-review";
+    const parent = { address: "t9", cwd: root, state: "live" as const };
+    const child = { address: "t8", parent: "t9", cwd: root, state: "finished" as const };
+    const nextParent = { ...parent, cwd: nextCreatedMs === 20 ? "/fixture/elsewhere" : "/fixture/unrelated" };
+    const calls: string[] = [];
+    const inspections: string[] = [];
+    let childDisappeared = false;
+    const cleanup = cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({
+      terminals: childDisappeared ? [nextParent] : [parent, child], complete: true,
+    }) }, async (op, address) => { calls.push(`${op} ${address}`); }, 600, async address => {
+      inspections.push(address);
+      if (address === child.address) {
+        childDisappeared = true;
+        return undefined;
+      }
+      return { ...(childDisappeared ? nextParent : parent), parent: null, created_ms: childDisappeared ? nextCreatedMs : 20 };
+    });
+    if (nextCreatedMs === 20) await assert.rejects(cleanup, /Herdr cleanup could not be verified/);
+    else await cleanup;
+    assert.deepEqual(calls, []);
+    assert.deepEqual(inspections.slice(0, 3), ["t9", "t8", "t9"]);
+  });
+}
+
 test("live-review cleanup retries a live terminal after it changes directories within the sandbox", async () => {
   const root = "/fixtures/live-review";
   const terminal = { address: "t9", created_ms: 10, cwd: `${root}/base`, state: "live" as "live" | "finished" };
