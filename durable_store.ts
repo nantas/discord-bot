@@ -300,7 +300,7 @@ export class DurableStore {
       for (const [name, type] of Object.entries({ last_progress_at: "INTEGER", stalled_since: "INTEGER", stall_reason: "TEXT",
         ready_at: "INTEGER", resuming: "INTEGER NOT NULL DEFAULT 0", queue_block_reason: "TEXT", queue_position: "INTEGER",
         hc_state: "TEXT", hc_status: "TEXT", hc_turn: "TEXT", hc_active_children: "INTEGER",
-        hc_finished_children: "TEXT", hc_observed_at: "INTEGER" })) {
+        hc_finished_children: "TEXT", hc_seen_active_children: "TEXT", hc_observed_at: "INTEGER" })) {
         if (!transactionColumns.has(name)) events.db.exec(`ALTER TABLE transactions ADD COLUMN ${name} ${type}`);
       }
       if (!transactionColumns.has("last_progress_at")) {
@@ -810,12 +810,15 @@ export class DurableStore {
         state, now, ...binding, state);
       return this.transaction(tx.transactionId)!;
     }
-    const { hcStatus, activeChildren, recentFinishedChildren } = obs;
+    const { hcStatus, activeChildren, activeChildIds, recentFinishedChildren } = obs;
     const observedTurn = obs.turn === undefined ? null : String(obs.turn);
     const numericTurn = (turn: unknown) => typeof turn === "string" && /^\d+$/.test(turn) ? BigInt(turn) : null;
     const observedNumber = numericTurn(observedTurn);
     return this.events.atomic(() => {
-      const prior = this.get(`SELECT hc_turn, hc_active_children,
+      const prior = this.get(`SELECT hc_turn, hc_active_children, hc_seen_active_children,
+        CASE WHEN json_valid(hc_seen_active_children) THEN
+          CASE WHEN json_type(hc_seen_active_children) = 'array' THEN hc_seen_active_children END
+        END AS active,
         CASE WHEN json_valid(hc_finished_children) THEN
           CASE WHEN json_type(hc_finished_children) = 'array' THEN hc_finished_children END
         END AS finished FROM transactions WHERE ${running}`, ...binding);
@@ -823,19 +826,32 @@ export class DurableStore {
       const priorNumber = numericTurn(priorTurn);
       const turn = priorNumber !== null && (observedNumber === null || observedNumber < priorNumber) ? priorTurn : observedTurn;
       const turnAdvanced = priorNumber !== null && observedNumber !== null && observedNumber > priorNumber;
-      const effectiveActiveChildren = obs.inventoryComplete === false ? Math.max(Number(prior?.hc_active_children ?? 0), activeChildren) : activeChildren;
-      const previousFinished = new Set(prior?.finished == null ? [] : decode<unknown[]>(prior.finished).filter(id => typeof id === "string"));
+      const priorActive = Number(prior?.hc_active_children ?? 0);
+      let effectiveActive = activeChildren;
+      let childSpawned: boolean;
+      let seenActive = prior?.hc_seen_active_children ?? null;
+      const childSet = (stored: unknown) => new Set(stored == null ? [] : decode<unknown[]>(stored).filter(id => typeof id === "string"));
+      if (activeChildIds === undefined) {
+        if (obs.inventoryComplete === false) effectiveActive = Math.max(priorActive, activeChildren);
+        childSpawned = effectiveActive > priorActive;
+      } else {
+        const previousSeenActive = childSet(prior?.active);
+        childSpawned = activeChildIds.some(id => !previousSeenActive.has(id));
+        seenActive = JSON.stringify([...new Set([...previousSeenActive, ...activeChildIds])].sort());
+      }
+      const previousFinished = childSet(prior?.finished);
       const childFinished = recentFinishedChildren.some(id => !previousFinished.has(id));
       const finished = JSON.stringify([...new Set([...previousFinished, ...recentFinishedChildren])].sort());
       this.run(`UPDATE transactions SET hc_state = 'live', hc_status = ?, hc_turn = ?, hc_active_children = ?, hc_finished_children = ?,
-        hc_observed_at = ?, last_progress_at = CASE WHEN
+        hc_seen_active_children = ?, hc_observed_at = ?, last_progress_at = CASE WHEN
           (hc_status IS NOT NULL AND hc_status <> 'working' AND ? = 'working') OR
-          (? > coalesce(hc_active_children, 0)) OR ? OR ?
+          ? OR ? OR ?
           THEN ? ELSE last_progress_at END
         WHERE ${running} AND
-          (hc_state IS NOT 'live' OR hc_status IS NOT ? OR hc_turn IS NOT ? OR hc_active_children IS NOT ? OR hc_finished_children IS NOT ?)`,
-      hcStatus, turn, effectiveActiveChildren, finished, now, hcStatus, effectiveActiveChildren, Number(turnAdvanced), Number(childFinished), now,
-      ...binding, hcStatus, turn, effectiveActiveChildren, finished);
+          (hc_state IS NOT 'live' OR hc_status IS NOT ? OR hc_turn IS NOT ? OR hc_active_children IS NOT ? OR
+            hc_finished_children IS NOT ? OR hc_seen_active_children IS NOT ?)`,
+      hcStatus, turn, effectiveActive, finished, seenActive, now, hcStatus, Number(childSpawned), Number(turnAdvanced), Number(childFinished), now,
+      ...binding, hcStatus, turn, effectiveActive, finished, seenActive);
       return this.transaction(tx.transactionId)!;
     });
   }
@@ -1282,7 +1298,8 @@ export class DurableStore {
         effect.receipt !== null || tx.status === "waiting-human") throw new DurableError(409, "transaction_changed");
       this.run(`UPDATE transactions SET terminal = ?, terminalName = ?, terminalCreatedMs = ?,
         status = 'running', version = version + 1, updated_at = ?, last_progress_at = ?, stalled_since = NULL, stall_reason = NULL,
-        hc_state = NULL, hc_status = NULL, hc_turn = NULL, hc_active_children = NULL, hc_finished_children = NULL, hc_observed_at = NULL
+        hc_state = NULL, hc_status = NULL, hc_turn = NULL, hc_active_children = NULL, hc_finished_children = NULL,
+        hc_seen_active_children = NULL, hc_observed_at = NULL
         WHERE transactionId = ?`, terminal, name, createdMs ?? null, now, now, tx.transactionId);
       this.run(`INSERT INTO transaction_sessions (launch_key, transactionId, generation, role, sessionId, piSession, terminal, terminalName, started_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, key, tx.transactionId, tx.generation, tx.role, tx.sessionId, tx.piSession, terminal, name, now);

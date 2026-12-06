@@ -480,7 +480,7 @@ test("incomplete Herdr frames cannot replay known child and turn progress at the
     await f.runtime.processOnce();
     assert.equal(f.store.transaction(id)?.status, "running");
     assert.equal(f.store.transaction(id)?.lastProgressAt, progressAt);
-    assert.deepEqual(baseline(), expected);
+    assert.deepEqual(baseline(), { ...expected, hc_active_children: signal === "active child" ? 1 : 2 });
     complete = true;
     f.advance(1);
     await f.runtime.processOnce();
@@ -489,6 +489,55 @@ test("incomplete Herdr frames cannot replay known child and turn progress at the
     assert.equal(tx.waitingReason, "runner_progress_timeout");
     assert.equal(counted(f), 0);
     assert.deepEqual(baseline(), expected);
+  });
+});
+
+test("live child identities detect new workers without replaying known children after incomplete inventory", async context => {
+  for (const scenario of ["new after gap", "same after gap", "direct replacement"] as const) await context.test(scenario, async child => {
+    let complete = true;
+    let active = ["child-a"];
+    let parent: { address: string; name: string | undefined; cwd: string };
+    const f = fixture(child, false, (folder, runner) => ({ ...runner,
+      inspectFromInventory: openHcRunner(folder, 5_000, "/fixture/no-hc").inspectFromInventory,
+      async listInventory() {
+        return { complete, terminals: [{ ...parent, state: "live", status: "working", turn: 1 },
+          ...active.map(address => ({ address, parent: parent.address, state: "live" as const }))] };
+      },
+    }));
+    const { id } = await f.launch();
+    const binding = f.store.transaction(id)!;
+    parent = { address: binding.terminal!, name: binding.terminalName ?? undefined, cwd: binding.workspace };
+    const telemetry = () => select(f, "SELECT hc_active_children, hc_seen_active_children FROM transactions WHERE transactionId = ?", id)[0];
+    f.advance(1_000);
+    await f.runtime.processOnce();
+    const progressAt = f.now;
+    assert.equal(f.store.transaction(id)?.lastProgressAt, progressAt);
+    assert.deepEqual(telemetry(), { hc_active_children: 1, hc_seen_active_children: '["child-a"]' });
+    if (scenario !== "direct replacement") {
+      complete = false;
+      active = [];
+      f.advance(3_599_999);
+      await f.runtime.processOnce();
+      assert.equal(f.store.transaction(id)?.lastProgressAt, progressAt);
+      assert.deepEqual(telemetry(), { hc_active_children: 0, hc_seen_active_children: '["child-a"]' });
+      f.advance(1);
+    } else {
+      f.advance(3_600_000);
+    }
+    active = [scenario === "same after gap" ? "child-a" : "child-b"];
+    await f.runtime.processOnce();
+    const current = f.store.transaction(id)!;
+    if (scenario === "same after gap") {
+      assert.equal(current.status, "waiting-human");
+      assert.equal(current.waitingReason, "runner_progress_timeout");
+      assert.equal(counted(f), 0);
+      assert.deepEqual(telemetry(), { hc_active_children: 1, hc_seen_active_children: '["child-a"]' });
+    } else {
+      assert.equal(current.status, "running");
+      assert.equal(current.lastProgressAt, f.now);
+      assert.equal(counted(f), 1);
+      assert.deepEqual(telemetry(), { hc_active_children: 1, hc_seen_active_children: '["child-a","child-b"]' });
+    }
   });
 });
 
@@ -777,7 +826,7 @@ test("pre-lifecycle SQLite upgrade preserves bindings and unleases existing park
   const db = f.bus.store.db;
   db.exec(`DELETE FROM runner_cleanup_queue; UPDATE transaction_leases SET counts_slot = 1; DROP TABLE transaction_sessions;`);
   for (const name of ["last_progress_at", "stalled_since", "stall_reason", "ready_at", "resuming", "queue_block_reason", "queue_position",
-    "hc_state", "hc_status", "hc_turn", "hc_active_children", "hc_finished_children", "hc_observed_at"]) db.exec(`ALTER TABLE transactions DROP COLUMN ${name}`);
+    "hc_state", "hc_status", "hc_turn", "hc_active_children", "hc_seen_active_children", "hc_finished_children", "hc_observed_at"]) db.exec(`ALTER TABLE transactions DROP COLUMN ${name}`);
   let history;
   for (let pass = 0; pass < 2; pass++) {
     f.reopen();
@@ -786,6 +835,9 @@ test("pre-lifecycle SQLite upgrade preserves bindings and unleases existing park
       [legacy.version, legacy.status, legacy.piSession, legacy.summary, legacy.checkpoint, legacy.workspace, legacy.terminal]);
     assert.equal(f.store.lease(row)?.counts_slot, 0);
     assert.equal(row.lastProgressAt, f.now);
+    assert.equal(select(f, "SELECT hc_seen_active_children FROM transactions WHERE transactionId = ?", id)[0].hc_seen_active_children,
+      pass === 0 ? null : '["legacy-child"]');
+    f.bus.store.db.prepare("UPDATE transactions SET hc_seen_active_children = '[\"legacy-child\"]' WHERE transactionId = ?").run(id);
     assert.equal(f.store.sessions(id).length, 1);
     assert.equal(f.store.sessions(id)[0].sessionId, tx.sessionId);
     assert.equal(f.store.sessions(id)[0].close_reason, "legacy_reason");
