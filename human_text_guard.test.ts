@@ -259,12 +259,17 @@ test("mixed batches require confirmed and other PRs on separate lines", () => {
     `${merged} 已合并（${opened} 已合并）。`, `${merged} 已合并（${opened} 未合并）。`,
     `${merged} 已合并 (${opened} 未合并)。`, `${merged} 已合并，${opened} 已打开。`,
     `${opened} 未合并，${merged} 已合并。`, `${opened} 已打开，${merged} 的改动都已合并。`,
-    `${merged} 已合并，${opened} 同样还在等待审查。`]) {
+    `${merged} 已合并，${opened} 同样还在等待审查。`,
+    `${merged} 与 ＃2 均已合并。`, `${merged} 与 #２ 均已合并。`, `${merged} 与 ＰＲ ＃２ 均已合并。`,
+    `${opened} 已并入主分支。`, `${opened} 已**合并**。`, `${opened} 已__合并__。`, `${opened} 已\u200B合并。`,
+    `${opened} 已\`合并\`。`, `${opened} was **merged**.`]) {
     assert.ok(guardHumanText(text, mixed).issues.includes("unconfirmed_merged_claim"), text);
   }
   for (const text of [`- ✅ ${merged} 已合并。\n- 🆕 ${opened} 已打开。`,
     `${merged} 已合并。\n${opened} 未合并。`, `- ❌ ${opened} 已关闭，未确认合并。`,
-    `${opened} 正在排合并队列，仍有合并冲突。`, "```\n#2 已合并。\n```"]) {
+    `${opened} 正在排合并队列，仍有合并冲突。`, `${opened} 正在讨论合并策略与合并请求。`,
+    `${opened} 并未**并入**主分支。`, `${opened} was not _merged_.`, `${opened} remains unmerged.`,
+    "```\n#2 已合并。\n```"]) {
     assert.ok(guardHumanText(text, mixed).ok, text);
   }
   const allMerged = { ...mixed, confirmedMergeUrls: new Set([one, two]), confirmedMergedPrNumbers: new Set([1, 2]), hasUnmergedPrs: false };

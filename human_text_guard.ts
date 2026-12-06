@@ -70,14 +70,18 @@ function scanFences(value: string, inside?: (start: number, end: number) => void
   return fence;
 }
 
-function outsideCode(value: string) {
+function outsideFences(value: string) {
   let start = 0;
   const parts: string[] = [];
   scanFences(value, (from, to) => {
     parts.push(value.slice(start, from), blank(value.slice(from, to)));
     start = to;
   });
-  return (parts.join("") + value.slice(start)).replace(inlineCodePattern(), blank);
+  return parts.join("") + value.slice(start);
+}
+
+function outsideCode(value: string) {
+  return outsideFences(value).replace(inlineCodePattern(), blank);
 }
 
 export function cleanEmptySlotArtifacts(value: string) {
@@ -93,23 +97,23 @@ export function shortenHexHashesForProse(value: string) {
   return value;
 }
 
-function hasUnconfirmedMerge(outside: string, original: string, options: GuardOptions) {
+function hasUnconfirmedMerge(prose: string, options: GuardOptions) {
   const confirmedUrls = options.confirmedMergeUrls;
   const confirmed = options.confirmedMergedPrNumbers ?? new Set([...confirmedUrls ?? []]
     .flatMap(url => /\/pull\/(\d+)/.exec(url)?.[1] ?? []).map(Number));
-  const originalLines = original.split("\n");
-  return outside.split("\n").some((line, index) => {
+  return prose.split("\n").some(line => {
     const visible = urlSpans(line).reduceRight((text, { index, end, label }) =>
-      text.slice(0, index) + (label === undefined ? " " : "[" + label + "]") + text.slice(end), line);
-    const affirmative = visible.replace(/(?:尚未|仍未|暂未|并未|并没有|没有|不会|未曾|未被|未见|从未|未|无|不再|不|并非)\s*(?:(?:成功|确认|完成|发生|执行)\s*)?(?:合并|合入)(?:了)?|(?:not|never|no)\s+(?:been\s+)?merged/gi, "");
-    if (!/(?:已(?:经)?\s*(?:(?:成功|确认|完成)\s*)?合并|合并\s*(?:完成|成功|[了到入])|完成\s*合并|合入|\bmerged\b(?!\s*[:=]\s*false)|(?:^|\s)合并(?=\s*\[))/i.test(affirmative)) return false;
+      text.slice(0, index) + (label === undefined ? " " : "[" + label + "]") + text.slice(end), line)
+      .normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/g, "").replace(/[*_~`]/g, "");
+    const affirmative = visible.replace(/(?:尚未|仍未|暂未|并未|并没有|没有|不会|未曾|未被|未见|从未|未|无|不再|不|并非)\s*(?:(?:成功|确认|完成|发生|执行)\s*)?(?:合并|合入|并入)(?:了)?|(?:not|never|no)\s+(?:been\s+)?merged/gi, "");
+    if (!/(?:已(?:经)?\s*(?:(?:成功|确认|完成)\s*)?合并|合并\s*(?:完成|成功|[了到入])|完成\s*合并|合入|并入|\bmerged\b(?!\s*[:=]\s*false)|(?:^|\s)合并(?=\s*\[))/i.test(affirmative)) return false;
     if (options.forbidMergedClaim) return true;
-    const originalLine = originalLines[index]!;
-    const numbers = [...originalLine.matchAll(/\/pull\/(\d+)|(?:\bPR|拉取请求)\s*#?\s*(\d+)|#(\d+)/gi)]
-      .map(match => Number(match[1] ?? match[2] ?? match[3]));
+    const urls = extractUrls(line);
+    const numbers = urls.flatMap(url => /\/pull\/(\d+)/.exec(url)?.[1] ?? []).map(Number);
+    numbers.push(...[...visible.matchAll(/(?:\bPR|拉取请求)\s*#?\s*(\d+)|#(\d+)/gi)].map(match => Number(match[1] ?? match[2])));
     if (!numbers.length) return Boolean(options.hasUnmergedPrs || !confirmed.size);
     return numbers.some(number => !confirmed.has(number)) || Boolean(confirmedUrls &&
-      extractUrls(originalLine).some(url => /\/pull\/\d+(?:$|[#?])/.test(url) && !confirmedUrls.has(url)));
+      urls.some(url => /\/pull\/\d+(?:$|[#?])/.test(url) && !confirmedUrls.has(url)));
   });
 }
 
@@ -125,7 +129,8 @@ export function guardHumanText(value: string, options: GuardOptions): GuardResul
   let text: string;
   try { text = cleanEmptySlotArtifacts((options.sanitizeText ?? (input => input))(value).trim().toWellFormed()); }
   catch { return { ok: false, needsRewrite: false, text: "", issues: ["empty_text"] }; }
-  const outside = outsideCode(text);
+  const withoutFences = outsideFences(text);
+  const outside = withoutFences.replace(inlineCodePattern(), blank);
   const links = linkPattern();
   const linked = outside.replace(links, blank).replace(/<https?:\/\/[^<>\s]+>/gi, blank);
   const allowed = options.allowedUrls && new Set(options.allowedUrls);
@@ -146,7 +151,7 @@ export function guardHumanText(value: string, options: GuardOptions): GuardResul
   const prose = linked.replace(/https?:\/\/[^\s<>]+/gi, blank);
   if (/(?<!\\)<(?:@!?|@&|#)\d+>|(?<!\\)@(?:everyone|here)\b/i.test(outside)) hard.push("unexpected_mention");
   if ((options.forbidMergedClaim || options.confirmedMergeUrls || options.confirmedMergedPrNumbers || options.hasUnmergedPrs) &&
-    hasUnconfirmedMerge(outside, text, options)) hard.push("unconfirmed_merged_claim");
+    hasUnconfirmedMerge(withoutFences, options)) hard.push("unconfirmed_merged_claim");
   if (options.expectedEventCount !== undefined && [...prose.matchAll(/(?:本批(?:次)?\s*(?:(?:总|共)计|共有|共|有)|事件(?:总数|合计)\s*[为：:]?)\s*([0-9０-９]+)\s*(?:条|项|个|件)/g)]
     .some(([, count]) => Number(count!.normalize("NFKC")) !== options.expectedEventCount)) hard.push("unexpected_event_count");
   if (prose.split(/\n+/).some(line => !/^\s*(?:[-*+•]|\d+[.)])\s/.test(line) && line.trim().length > 260 && (line.match(/[。！？.!?](?=\s|$|[^\d\s])/g)?.length ?? 0) >= 4)) soft.push("wall_of_text");
