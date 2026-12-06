@@ -11,7 +11,26 @@ export type EventPointer = {
   updatedAt?: string;
   closed_at?: string;
   merged?: boolean;
+  actor?: string;
+  releaseId?: number;
+  releaseTag?: string;
+  publishedAt?: string;
+  pushRef?: string;
 };
+
+export function validReleaseTag(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 255 &&
+    value.isWellFormed() && !/[\s\p{Cc}]|^\.{1,2}$/u.test(value);
+}
+
+export function githubLogin(value: unknown): string | undefined {
+  return typeof value === "string" && /^[a-z\d-]{1,39}(?:\[bot\])?$/i.test(value) ? value : undefined;
+}
+
+export function validPushRef(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 255 &&
+    value.isWellFormed() && /^refs\/heads\/[^\s\p{Cc}]+$/u.test(value);
+}
 
 export function jsonObject(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) {
@@ -71,6 +90,17 @@ export function normalizePointer(
 
   const pointer: EventPointer = { deliveryId, receivedAt, repository: { id: repositoryId, fullName }, event, object };
   if (action !== undefined) pointer.action = action;
+  const actor = githubLogin(jsonObject(payload.sender)?.login);
+  if (actor) pointer.actor = actor;
+  if (event === "release") {
+    const release = jsonObject(payload.release);
+    const id = positiveId(release?.id);
+    if (id !== undefined) pointer.releaseId = id;
+    if (validReleaseTag(release?.tag_name)) pointer.releaseTag = release.tag_name;
+    const publishedAt = timestamp(release?.published_at);
+    if (publishedAt) pointer.publishedAt = publishedAt;
+  }
+  if (event === "push" && validPushRef(payload.ref)) pointer.pushRef = payload.ref;
   const headSha = jsonObject(pullRequest?.head)?.sha ?? (event === "push" ? payload.after : undefined);
   if (typeof headSha === "string" && /^[0-9a-f]{40}$/.test(headSha)) pointer.headSha = headSha;
   const commentId = positiveId(comment?.id);

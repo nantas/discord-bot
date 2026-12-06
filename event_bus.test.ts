@@ -6,11 +6,12 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { EventBus, openNativeEventBus, type EventBusPorts, type ReviewPort } from "./event_bus.ts";
-import { createGitHubObjectReader } from "./event_github.ts";
+import { createGitHubObjectReader, createRecentGitHubObjectsReader } from "./event_github.ts";
 import { createRelayTransport, type SequencedEvent } from "./event_relay.ts";
 import { routeIssue, stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
 import type { Delivery, DeliveryAck, RouteIntent, Subscribe } from "./event_store.ts";
 import { openNativeState, type NativeConfig } from "./native_config.ts";
+import type { ProjectEvent } from "./project_agent.ts";
 import { normalizePointer } from "./relay/pointer.ts";
 import { createRelay } from "./relay/server.ts";
 
@@ -49,6 +50,7 @@ function fixture(context: TestContext, ports: Partial<EventBusPorts> = {}, workf
   let now = Date.parse(time);
   let fault: "pull" | "ack" | "expired" | "ahead" | undefined;
   let beforeAck: (() => void) | undefined;
+  let remoteAcknowledged = 0;
   let bus: EventBus;
   const transport = createRelayTransport("https://relay.example.test/", "test-consumer", "fake-token", async (input, options) => {
     const url = new URL(String(input));
@@ -62,7 +64,7 @@ function fixture(context: TestContext, ports: Partial<EventBusPorts> = {}, workf
       acks.push(sequence);
       beforeAck?.();
       if (fault === "ack") throw new Error("lost ack");
-      return Response.json({ acknowledged: sequence });
+      return Response.json({ acknowledged: Math.max(sequence, remoteAcknowledged) });
     }
     assert.equal(url.pathname, "/v1/events");
     assert.equal(url.searchParams.get("limit"), "100");
@@ -88,6 +90,7 @@ function fixture(context: TestContext, ports: Partial<EventBusPorts> = {}, workf
   context.after(() => { bus.close(); rmSync(directory, { recursive: true, force: true }); });
   return { get bus() { return bus; }, database, directory, events, acks, pulls, routes, deliveries, pending, workflows, reopen,
     set fault(value: typeof fault) { fault = value; }, set beforeAck(value: typeof beforeAck) { beforeAck = value; },
+    set remoteAcknowledged(value: number) { remoteAcknowledged = value; },
     set state(value: IssueState | PullRequestState) { if (value.kind === "issue") state.issue = value; else state.pull_request = value; },
     advance() { now += 300_000; },
     async consume() { await bus.pullOnce(0); await bus.processOnce(); },
@@ -103,6 +106,95 @@ function readRows(database: string, sql: string) {
   const reader = new DatabaseSync(database);
   try { return reader.prepare(sql).all().map((row) => ({ ...row })); } finally { reader.close(); }
 }
+
+test("object discovery restores new Release, Issue and PR after restart and ignores subsequent real openings", async (context) => {
+  const base = `https://api.github.com/repos/${repo.fullName}`;
+  const announcements: ProjectEvent[] = [];
+  const requests: URL[] = [];
+  const release = { id: 50, tag_name: "release/v2", published_at: time, draft: false, prerelease: false,
+    url: `${base}/releases/50`, author: { login: "release-author" } };
+  const issueEntry = { number: issue.object.number, updated_at: time, state: "open", repository_url: base, user: { login: "issue-author" } };
+  const f = fixture(context, {
+    readRecentObjects: createRecentGitHubObjectsReader(async (input) => {
+      const url = new URL(String(input));
+      requests.push(url);
+      if (url.href === base) return Response.json({ id: repo.id, full_name: repo.fullName.toUpperCase() });
+      if (url.pathname.endsWith("/releases")) {
+        assert.equal(url.search, "?per_page=10");
+        return Response.json([release, { ...release, id: 51, url: `${base}/releases/51`, draft: true },
+          { ...release, id: 52, url: `${base}/releases/52`, published_at: "2025-11-01T00:00:00Z" }]);
+      }
+      assert.equal(url.pathname, `/repos/${repo.fullName}/issues`);
+      assert.equal(url.searchParams.get("state"), "open");
+      assert.equal(url.searchParams.get("sort"), "updated");
+      if (url.searchParams.get("page") === "2") return Response.json([{ ...issueEntry, number: pr.object.number, pull_request: {} }]);
+      return Response.json([issueEntry], { headers: { Link: `<${url}&page=2>; rel="next"` } });
+    }),
+    enqueueAnnouncement: (_workflow, item) => announcements.push(item),
+  });
+  await Promise.all([f.bus.reconcileObjectsOnce(), f.bus.reconcileObjectsOnce()]);
+  assert.equal(requests.length, 5);
+  f.reopen();
+  await f.bus.processOnce();
+  assert.deepEqual(announcements.map(({ type, actor, url }) => ({ type, actor, url })), [
+    { type: "ReleaseEvent", actor: "release-author", url: `https://github.com/${repo.fullName}/releases/tag/release%2Fv2` },
+    { type: "IssuesEvent", actor: "issue-author", url: `https://github.com/${repo.fullName}/issues/12` },
+  ]);
+  assert.deepEqual(f.routes.map(({ decision }) => decision.action), ["REVIEW"]);
+  assert.deepEqual({ ...f.bus.store.cursor() }, { consumerId: "test-consumer", persisted: 0, acknowledged: 0 });
+
+  const published = normalizePointer(Buffer.from(JSON.stringify({ repository: { id: repo.id, full_name: repo.fullName },
+    action: "released", release, sender: { login: "release-author" } })), "real-release", "release", time)!;
+  assert.equal(published.releaseId, 50);
+  assert.equal(published.releaseTag, "release/v2");
+  assert.equal(published.publishedAt, time);
+  f.state = { ...issueState, stage: "acceptance", updatedAt: later };
+  f.events.push({ ...published, sequence: 1 }, event(2, issue), event(3, pr));
+  await f.consume();
+  await f.bus.reconcileObjectsOnce();
+  await f.bus.processOnce();
+  assert.equal(announcements.length, 2);
+  assert.equal(f.routes.length, 1);
+  assert.deepEqual(readRows(f.database, "SELECT status, count(*) AS count FROM event_inbox GROUP BY status ORDER BY status"),
+    [{ status: "duplicate", count: 3 }, { status: "processed", count: 3 }]);
+});
+
+test("an expired relay cursor resumes at the retained boundary and forwards eligible push pointers", async (context) => {
+  const controller = new AbortController();
+  const received: ProjectEvent[] = [];
+  const push = normalizePointer(Buffer.from(JSON.stringify({ repository: { id: repo.id, full_name: repo.fullName },
+    ref: "refs/heads/main", after: head, sender: { login: "contributor" } })), "push-delivery", "push", time)!;
+  const f = fixture(context, {
+    enqueueAnnouncement(_workflow, item) {
+      received.push(item);
+      controller.abort();
+    },
+    onPending(operation, reason) {
+      assert.equal(operation, "relay");
+      assert.equal(reason, "cursor_expired (10)");
+      f.fault = undefined;
+    },
+  });
+  f.fault = "expired";
+  f.remoteAcknowledged = 20;
+  f.events.push({ ...push, sequence: 11 });
+  await f.bus.run(AbortSignal.any([controller.signal, AbortSignal.timeout(4_000)]));
+  assert.deepEqual(f.pulls.slice(0, 2), [0, 10]);
+  assert.deepEqual(f.acks, [11]);
+  assert.deepEqual({ ...f.bus.store.cursor() }, { consumerId: "test-consumer", persisted: 11, acknowledged: 11 });
+  assert.deepEqual(received.map(({ type, ref, url }) => ({ type, ref, url })),
+    [{ type: "PushEvent", ref: "main", url: `https://github.com/${repo.fullName}/commit/${head}` }]);
+});
+
+test("a transaction subscription owns the Issue event before notification routing", async (context) => {
+  const f = fixture(context, { enqueueAnnouncement: () => assert.fail("a subscribed event must not reach the feed") });
+  f.bus.subscribe(sub(issue, { eventActions: [{ event: "issues", actions: ["opened"] }] }));
+  f.events.push(event(1, issue));
+  await f.consume();
+  assert.equal(f.deliveries.length, 1);
+  assert.equal(f.deliveries[0].action, "opened");
+  assert.deepEqual(f.routes, []);
+});
 
 test("native event bus uses the registered relay credential without re-resolving it", async (context) => {
   const directory = mkdtempSync(join(tmpdir(), "native-event-bus-relay-"));

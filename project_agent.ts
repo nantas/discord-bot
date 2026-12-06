@@ -1,5 +1,5 @@
 import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
-import { AssistantEntry, configure, createRegistry, defineDocFamily, Harness, type ConversationId, type SubmissionDraft, type SubmissionId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
+import { AssistantEntry, configure, createRegistry, defineDocFamily, defineEntry, Harness, type ConversationId, type SubmissionDraft, type SubmissionId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Models } from "@earendil-works/pi-ai/models";
 import { readFileSync } from "node:fs";
@@ -27,6 +27,7 @@ export type ProjectEvent = {
   releaseBody?: string;
   releaseId?: number;
   releasePrerelease?: boolean;
+  changeSummary?: string;
   commentBody?: string;
   commentTarget?: "issue" | "pull_request" | "commit";
   filePath?: string;
@@ -99,7 +100,13 @@ const digestFooterLimit = 1000;
 type PullRequestLookup = Pick<ProjectEvent, "title" | "pullRequestBody"> & {
   kind: "pull"; repository: string; number: number; relatedIssues: Set<number>;
 };
-type ReleaseLookup = { kind: "release"; repository: string; id: number; targets: { event: ProjectEvent; prerelease?: boolean }[] };
+type ReleaseLookup = { kind: "release"; repository: string; id?: number; targets: { event: ProjectEvent; prerelease?: boolean }[] };
+
+type ReleaseBlock = { label: string; url: string; attribution: string; notes: string };
+type GroupedRelease = ReleaseBlock & { tag?: string; at?: string };
+type ReleaseGroup = { repo: string; releases: GroupedRelease[] };
+const ReleaseGroupsEntry = defineEntry<{ groups: ReleaseGroup[]; hasOtherEvents: boolean }>("discord.release-groups");
+const releaseSections = [["features", "新功能"], ["changes", "改动"], ["fixes", "Bug 修复"]] as const;
 
 function detailPrefix(value: string, limit: number) {
   const input = value.slice(0, limit);
@@ -283,15 +290,20 @@ export function isReleaseAnnouncement(action?: string) {
   return action === "published" || action === "released" || action === "prereleased";
 }
 
-function matchesPublishedRelease(item: Record<string, unknown>, { id, repository }: ReleaseLookup) {
+function validReleaseTag(tag?: string): tag is string {
+  return !!tag && tag.isWellFormed() && !/[\s\p{Cc}]|^\.{1,2}$/u.test(tag);
+}
+
+function matchesPublishedRelease(item: Record<string, unknown>, lookup: ReleaseLookup) {
+  const id = positiveNumber(item.id);
   const prefix = "https://api.github.com/repos/";
   const suffix = `/releases/${id}`;
   const url = readString(item.url);
   const publishedAt = readString(item.published_at);
-  return item.id === id && item.draft === false && typeof item.prerelease === "boolean"
+  return id !== undefined && (lookup.id === undefined || id === lookup.id) && item.draft === false && typeof item.prerelease === "boolean"
     && publishedAt && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(publishedAt)
     && Number.isFinite(Date.parse(publishedAt)) && new Date(publishedAt).toISOString().slice(0, 19) === publishedAt.slice(0, 19)
-    && url?.startsWith(prefix) && url.endsWith(suffix) && githubRepository(url.slice(prefix.length, -suffix.length)) === repository;
+    && url?.startsWith(prefix) && url.endsWith(suffix) && githubRepository(url.slice(prefix.length, -suffix.length)) === lookup.repository;
 }
 
 async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal, lookup: boolean, groupIssues: boolean,
@@ -316,12 +328,12 @@ async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal,
     if (event.type === "ReleaseEvent") {
       const { releaseId, releasePrerelease, releaseBody, ...original } = event;
       if (!isReleaseAnnouncement(event.action)) return { repo, event: original };
-      const release = { ...original, title: releaseText(original.title, "title", token), releaseBody: releaseText(releaseBody, "body", token) };
+      const release = { ...original, releasePrerelease, title: releaseText(original.title, "title", token), releaseBody: releaseText(releaseBody, "body", token) };
       const repository = githubRepository(repo);
       const id = positiveNumber(releaseId);
       const tag = readString(event.tag);
-      if (lookup && !release.releaseBody && repository && id !== undefined && tag && tag === tag.trim()) {
-        const path = `${repository}/releases/${id}`;
+      if (lookup && !release.releaseBody && repository && validReleaseTag(tag) && (id !== undefined || releaseId === undefined)) {
+        const path = `${repository}/releases/${id ?? `tags/${encodeURIComponent(tag)}`}`;
         let details = lookups.get(path);
         if (details?.kind !== "release") {
           details = { kind: "release", repository, id, targets: [] };
@@ -386,7 +398,10 @@ async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal,
             for (const { event, prerelease } of details.targets) {
               if (event.tag !== item.tag_name || (prerelease !== undefined && prerelease !== item.prerelease)
                 || (event.action === "released" && item.prerelease) || (event.action === "prereleased" && !item.prerelease)) continue;
+              event.title ??= releaseText(item.name, "title", token);
               event.releaseBody = body;
+              event.at = readString(item.published_at);
+              event.releasePrerelease = item.prerelease === true;
             }
           } else {
             const baseRepo = record(record(item.base)?.repo);
@@ -436,8 +451,8 @@ function digestInput(eventType: ProjectEvent["type"], events: DigestEvent[]): Di
   return { eventType, newEvents, omitted: { total: events.length - newEvents.length, byRepository: [...counts.values()] } };
 }
 
-function digestMessage(content: string, omitted: DigestInput["omitted"]) {
-  if (!omitted) return discordText(content);
+function digestFooter(omitted: DigestInput["omitted"]) {
+  if (!omitted) return "";
 
   let footer = `\n\n另有 ${omitted.total} 条事件未逐条列出。`;
   const additionalRepos = (count: number) => count ? `\n及另外 ${count} 个仓库。` : "";
@@ -451,16 +466,186 @@ function digestMessage(content: string, omitted: DigestInput["omitted"]) {
     listed++;
   }
   footer += additionalRepos(omitted.byRepository.length - listed);
-  return discordText(content, discordMessageLimit - footer.length) + footer;
+  return footer;
 }
 
-async function summaryText(tx: Tx, result: SubmissionRecord) {
-  if (result.status !== "done" || result.type !== "input") return null;
+function escapeReleaseMarkdown(text: string) {
+  return text.replace(/[\\`*_~|[\]<>#]/g, "\\$&");
+}
+
+function releaseBlock(repo: string, event: ProjectEvent): ReleaseBlock {
+  const { tag, actor, title, url, releaseBody } = event;
+  const version = escapeReleaseMarkdown(`${repo}${tag ? ` ${tag}` : ""}`);
+  const verb = event.action === "prereleased" || event.releasePrerelease ? "预发布" : "发布";
+  const name = title && title !== tag ? `「${escapeReleaseMarkdown(title.replace(/\s+/g, " "))}」` : "";
+  const source = actor && /^[a-z\d-]+(?:\[bot\])?$/i.test(actor) ? `（${escapeReleaseMarkdown(actor)}）` : "";
+  return { label: `${version} ${verb}`, url, attribution: name + source, notes: releaseBody ?? "" };
+}
+
+function summaryDraft(requestId: string, input: AnnouncementInput | DigestInput): { draft: SubmissionDraft; withReleaseNotes: boolean } {
+  const events = "repository" in input ? input.newEvents.map((event) => ({ repo: input.repository, event })) : input.newEvents;
+  const byRepository = new Map<string, ReleaseGroup>();
+  const others = events.filter(({ repo, event }) => {
+    const tag = event.tag;
+    if (event.type !== "ReleaseEvent" || !isReleaseAnnouncement(event.action) || !githubRepository(repo) || (tag && !validReleaseTag(tag))) return true;
+    const url = `https://github.com/${repo}${tag ? `/releases/tag/${encodeURIComponent(tag)}` : ""}`;
+    if (event.url !== url) return true;
+    const key = repo.toLowerCase();
+    let group = byRepository.get(key);
+    if (!group) {
+      group = { repo, releases: [] };
+      byRepository.set(key, group);
+    }
+    group.releases.push({ ...releaseBlock(repo, event), tag, at: event.at });
+    return false;
+  });
+  const groups = [...byRepository.values()];
+  for (const { releases } of groups) {
+    const timestamp = ({ at }: GroupedRelease) => Date.parse(at ?? "") || 0;
+    releases.sort((a, b) => (timestamp(a) - timestamp(b)) ||
+      (a.tag ?? "").localeCompare(b.tag ?? "", "en", { numeric: true }));
+  }
+  const releaseGroups = groups.flatMap(({ repo, releases }, index) => {
+    const notes = releases.flatMap((release) => release.notes ? [{ tag: release.tag, notes: release.notes }] : []);
+    return notes.length ? [{ index, repo, notes }] : [];
+  });
+  const releaseInput = releaseGroups.length ? { releaseGroups } : undefined;
+  const entry = groups.length ? { kind: ReleaseGroupsEntry.kind, data: { groups, hasOtherEvents: others.length > 0 } } : undefined;
+  // Keep the prepared releases with the submission so both recovery paths use the same notes.
+  if (entry && !releaseInput && !others.length) return { draft: { type: "write", requestId, entry }, withReleaseNotes: false };
+  const modelEvents = others.map(({ repo, event }) => {
+    const { releasePrerelease: _internal, ...projected } = event;
+    return { repo, event: projected };
+  });
+  const modelInput = "repository" in input
+    ? { ...input, newEvents: modelEvents.map(({ event }) => event), ...releaseInput }
+    : { ...input, newEvents: modelEvents, ...releaseInput };
+  return {
+    draft: { type: "input", requestId, whenBusy: "reject", content: JSON.stringify(modelInput), entry },
+    withReleaseNotes: Boolean(releaseInput),
+  };
+}
+
+function releaseSummaryLine(value: unknown, limit: number) {
+  const text = releaseText(value, "body")?.replace(/\bwww\.[^\s<>]+/gi, "").replace(/\s+/g, " ").trim();
+  if (text && /\p{Script=Han}/u.test(text.replace(/\[(?:链接已省略|已隐藏)\]/g, ""))) {
+    return discordText(escapeReleaseMarkdown(text), limit);
+  }
+}
+
+function releaseGroupDetails(summary?: Record<string, unknown>) {
+  const details: string[] = [];
+  const overview = releaseSummaryLine(summary?.overview, 170);
+  if (!overview) return summary?.noChanges === true ? [] : undefined;
+  details.push(overview);
+  for (const [key, title] of releaseSections) {
+    const category = record(summary?.[key]);
+    const items = Array.isArray(category?.items) ? category.items.flatMap((item) => releaseSummaryLine(item, 72) ?? []) : [];
+    const top = [...new Set(items)].slice(0, 3);
+    const other = releaseSummaryLine(category?.other, 100);
+    if (other && !top.includes(other)) top.push(`其他：${other}`);
+    if (top.length) details.push(`## ${title}\n${top.map((line) => `- ${line}`).join("\n")}`);
+  }
+  return details;
+}
+
+function readReleaseResponse(content: string) {
+  if (!content.startsWith("{") && !content.startsWith("```")) return undefined;
+  try {
+    return record(JSON.parse(content.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1")));
+  } catch {
+    return undefined;
+  }
+}
+
+function renderReleaseSummary({ groups, hasOtherEvents }: { groups: ReleaseGroup[]; hasOtherEvents: boolean },
+  content: string, footer: string, output?: Record<string, unknown>) {
+  const hasReleaseNotes = groups.some(({ releases }) => releases.some(({ notes }) => notes));
+  const otherEvents = hasReleaseNotes ? readString(output?.otherEvents)?.trim() ?? "" : content;
+  if (hasOtherEvents && !otherEvents) return null;
+
+  const summaries = new Map<number, string[]>();
+  if (Array.isArray(output?.releaseSummaries)) {
+    for (const item of output.releaseSummaries) {
+      const summary = record(item);
+      const index = readNumber(summary?.index);
+      if (summary && index !== undefined && groups[index]?.releases.some(({ notes }) => notes) && !summaries.has(index)) {
+        const details = releaseGroupDetails(summary);
+        if (details) summaries.set(index, details);
+      }
+    }
+  }
+
+  if (groups.some(({ releases }, index) => releases.some(({ notes }) => notes) && !summaries.has(index))) return null;
+
+  const otherReserve = hasOtherEvents ? Math.min(otherEvents.length, 400) + 2 : 0;
+  const limit = discordMessageLimit - footer.length - otherReserve;
+  const blocks = groups.map(({ repo, releases }, index) => {
+    const tags = [...new Set(releases.flatMap(({ tag }) => tag ? [escapeReleaseMarkdown(tag)] : []))];
+    const range = tags.length > 1 ? `${tags[0]} ~ ${tags.at(-1)}` : tags[0] ?? `${repo} 发布`;
+    const header = `## ${range}`;
+    const sources = releases.map(({ label, attribution, url }) => `- ${label}${attribution} <${url}>`);
+    return { header, sources, details: summaries.get(index) ?? [] };
+  });
+  const omitted = (count: number) => `另有 ${count} 个仓库的发布未列出。`;
+  const sourceNotice = (count: number) => `另有 ${count} 次发布未逐条列出。`;
+  const noticeLength = (count: number) => count > 0 ? sourceNotice(count).length + 1 : 0;
+  const minimum = ({ header, sources }: (typeof blocks)[number]) => header.length + sources[0].length + 4 + noticeLength(sources.length - 1);
+  let remaining = limit + 2;
+  if (blocks.reduce((total, block) => total + minimum(block), 0) > remaining) remaining -= omitted(blocks.length).length + 2;
+  const selected = blocks.filter((block) => {
+    const length = minimum(block);
+    if (length > remaining) return false;
+    remaining -= length;
+    return true;
+  });
+  const sections = selected.map(({ header, sources, details }, index) => {
+    const reservedNotice = noticeLength(sources.length - 1);
+    const budget = Math.floor(remaining / (selected.length - index));
+    let used = 0;
+    function fits(text: string, separator: number) {
+      const length = text.length + separator;
+      if (used + length > budget) return false;
+      used += length;
+      return true;
+    }
+    const body = details.filter((detail) => fits(detail, 2));
+    const [first, ...rest] = sources;
+    const allSourcesFit = rest.reduce((total, source) => total + source.length + 1, used) <= budget + reservedNotice;
+    if (allSourcesFit) used -= reservedNotice;
+    const last = rest.pop();
+    const lastFits = last && fits(last, 1);
+    const links = [first, ...rest.filter((source) => fits(source, 1))];
+    if (lastFits) links.push(last);
+    const missing = sources.length - links.length;
+    if (missing) {
+      links.push(sourceNotice(missing));
+      used += noticeLength(missing) - reservedNotice;
+    }
+    remaining -= used;
+    return [header, ...body, links.join("\n")].join("\n\n");
+  });
+  if (selected.length < blocks.length) sections.push(omitted(blocks.length - selected.length));
+  const body = sections.join("\n\n");
+  const other = hasOtherEvents ? discordText(otherEvents, discordMessageLimit - footer.length - body.length - 2) : "";
+  return [body, other].filter(Boolean).join("\n\n") + footer;
+}
+
+
+async function summaryText(tx: Tx, result: SubmissionRecord, releaseOutput = false, footer?: string) {
+  if (result.status !== "done" || result.type === "continue") return null;
+  const groups = releaseOutput && await tx.entry(ReleaseGroupsEntry, result.entry);
+  if (result.type === "write") return groups ? renderReleaseSummary(groups.data, "", footer ?? "") : null;
   const entry = await tx.entry(AssistantEntry, result.answer);
   const message = entry?.model?.[0];
   if (message?.role !== "assistant") return null;
-  return message.content.filter((part) => part.type === "text")
-    .map((part) => part.text).join("\n").trim() || null;
+  const raw = message.content.filter((part) => part.type === "text")
+    .map((part) => part.text).join("\n").trim();
+  const output = releaseOutput ? readReleaseResponse(raw) : undefined;
+  if (groups) return renderReleaseSummary(groups.data, raw, footer ?? "", output);
+  const content = Array.isArray(output?.releaseSummaries) ? readString(output.otherEvents)?.trim() : raw;
+  if (!content) return null;
+  return footer === undefined ? content : discordText(content, discordMessageLimit - footer.length) + footer;
 }
 
 const SessionConversation = defineDocFamily<{ id: ConversationId | null }, null>({
@@ -511,18 +696,20 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
     return conversation;
   }
 
-  async function run({ sessionKey, requestId, input, signal, purpose }: AgentRequest & {
+  async function run({ sessionKey, requestId, input, signal, purpose, footer }: AgentRequest & {
     sessionKey: string;
     input: Handoff | (() => Promise<AnnouncementInput | DigestInput>);
     purpose: "announce" | "digest" | "handoff";
+    footer?: string;
   }) {
     const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
-    const conversation = await openConversation(sessionKey, {
+    const configuration = (withReleaseNotes = false) => ({
       model: modelRefs[purpose === "handoff" ? "ask" : purpose],
       instructions: purpose === "handoff" ? readFileSync(new URL("./prompts/durable-handoff.md", import.meta.url), "utf8").trim() :
-        projectInstructions(prompts, purpose),
+        projectInstructions(prompts, purpose, withReleaseNotes),
       extensions: [], tools: [],
-    }, context);
+    });
+    const conversation = await openConversation(sessionKey, configuration(), context);
     const id = conversation.id;
     const draft = (value: Handoff | AnnouncementInput | DigestInput): SubmissionDraft => ({
       type: "input", requestId, whenBusy: "reject", content: JSON.stringify(value),
@@ -538,9 +725,16 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
       const admission = Promise.resolve().then(async () => {
         const existingId = await conversation.commit(async (tx) => (await tx.submissionByRequest(id, requestId))?.id, context);
         if (existingId !== undefined) return existingId;
-        const value = typeof input === "function" ? await input() : input;
+        if (typeof input !== "function") return (await conversation.submit(draft(input), context)).id;
+        const { draft: summary, withReleaseNotes } = summaryDraft(requestId, await input());
         signal.throwIfAborted();
-        return (await conversation.submit(draft(value), context)).id;
+        return conversation.commit(async (tx) => {
+          const existing = await tx.submissionByRequest(id, requestId);
+          if (existing) return existing.id;
+          const submissionId = await conversation.admit(tx, summary);
+          await configure(tx, id, configuration(withReleaseNotes));
+          return submissionId;
+        }, context);
       });
       summaryAdmissions.set(key, admission);
       try {
@@ -553,7 +747,7 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
     if (!submission) throw new Error("找不到对应的 Pi Durable 提交");
     const result = await submission.wait(context);
     signal.throwIfAborted();
-    return await conversation.commit((tx) => summaryText(tx, result), context);
+    return await conversation.commit((tx) => summaryText(tx, result, purpose !== "handoff", footer), context);
   }
 
   async function findGeneration(generation: SummaryGeneration, context: Context) {
@@ -609,8 +803,9 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
     }),
     summarizeDigest: async ({ channelId, batchId, attempt, eventType, events, lookupDetails = false, ...request }: SummarizeDigestRequest) => {
       const input = digestInput(eventType, events);
-      const content = await run({
+      return run({
         ...request,
+        footer: digestFooter(input.omitted),
         sessionKey: generationSessionKey({ kind: "digest", channelId, batchId, attempt }),
         input: async () => {
           const signal = AbortSignal.any([request.signal, host.signal]);
@@ -618,21 +813,18 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
         },
         purpose: "digest",
       });
-      return content ? digestMessage(content, input.omitted) : null;
     },
     async inspectGeneration(generation: SummaryInput, signal: AbortSignal): Promise<SummaryInspection> {
       const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
       const conversation = await findGeneration(generation, context);
       if (!conversation) return { status: "missing" };
-      const result = await conversation.commit<SummaryInspection>(async (tx) => {
+      const footer = generation.kind === "digest" ? digestFooter(digestInput(generation.eventType, generation.events).omitted) : undefined;
+      return conversation.commit<SummaryInspection>(async (tx) => {
         const submission = await tx.submissionByRequest(conversation.id, summaryRequestId(generation.batchId, generation.attempt));
         if (!submission) return { status: "missing" };
         if (submission.status === "queued" || submission.status === "placed") return { status: "running" };
-        return { status: "settled", content: await summaryText(tx, submission) };
+        return { status: "settled", content: await summaryText(tx, submission, true, footer) };
       }, context);
-      if (result.status !== "settled" || !result.content || generation.kind !== "digest") return result;
-      const { omitted } = digestInput(generation.eventType, generation.events);
-      return { status: "settled", content: digestMessage(result.content, omitted) };
     },
     async abortGeneration(generation: SummaryGeneration, signal: AbortSignal) {
       const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
@@ -741,10 +933,12 @@ function summarizeEvent(repo: string, value: unknown, includeAnnouncementDetails
       const release = record(data.release);
       const tag = readString(release?.tag_name);
       const includeDetails = includeAnnouncementDetails && isReleaseAnnouncement(info.action);
+      const publishedAt = readString(release?.published_at);
       return {
         ...info, type, tag, title: includeDetails ? releaseText(release?.name, "title", token) : readString(release?.name),
         url: tag ? `${base}/releases/tag/${encodeURIComponent(tag)}` : base,
         ...(includeDetails && {
+          ...(publishedAt && Number.isFinite(Date.parse(publishedAt)) && { at: publishedAt }),
           releaseBody: releaseText(release?.body, "body", token), releaseId: positiveNumber(release?.id),
           releasePrerelease: typeof release?.prerelease === "boolean" ? release.prerelease : undefined,
         }),

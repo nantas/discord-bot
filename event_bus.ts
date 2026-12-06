@@ -2,7 +2,9 @@ import { join } from "node:path";
 import type { BucketSecrets } from "./bucket_entries.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveSecret, type NativeConfig, type openNativeState } from "./native_config.ts";
-import { GitHubObjectUnavailable } from "./event_github.ts";
+import { isReleaseAnnouncement, type ProjectEvent } from "./project_agent.ts";
+import { notifySummary, sanitizeControlPlaneText } from "./durable_notice.ts";
+import { GitHubObjectUnavailable, type ReadRecentGitHubObjects } from "./event_github.ts";
 import { createRelayTransport, RelayCursorError, type RelayTransport } from "./event_relay.ts";
 import { eventIdentity, freezeEnvelope, isIssueTransition, isStale, issueFingerprint, routeIssue, stableKey,
   type Decision, type EventIdentity, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
@@ -12,6 +14,8 @@ import { isSequence, type EventPointer } from "./relay/pointer.ts";
 
 export type EventBusPorts = {
   readObject: ReadObject;
+  readRecentObjects?: ReadRecentGitHubObjects;
+  enqueueAnnouncement?: (workflow: Workflow, event: ProjectEvent) => void;
   bucketSecrets?: BucketSecrets;
   ledgerChannel?: (repository: string) => string | undefined;
   // Synchronous durable observers commit with routing and can reconcile independently.
@@ -21,7 +25,7 @@ export type EventBusPorts = {
   // Destinations persist this request ID before starting work and return the same result on retry.
   dispatch?: (intent: RouteIntent, workflow: Workflow, signal?: AbortSignal) => Promise<void>;
   dispatchActions?: readonly Decision["action"][];
-  onPending?: (operation: "relay" | "event" | "replay" | "delivery" | "dispatch" | "snapshot", id: string) => void;
+  onPending?: (operation: "relay" | "event" | "replay" | "delivery" | "dispatch" | "snapshot" | "discovery", id: string) => void;
 };
 
 export type ReviewPort = {
@@ -40,16 +44,19 @@ export class EventBus {
   private readonly workflows: ReadonlyMap<string, Workflow>;
   private readonly ports: EventBusPorts;
   private readonly now: () => number;
+  private readonly objectReconcileSeconds: number;
   private readonly activeReviews = new Map<string, Promise<ReviewResult>>();
   private pulling?: Promise<number>;
   private processing?: Promise<void>;
+  private discovering?: Promise<void>;
 
-  constructor(path: string, relay: RelayTransport, workflows: ReadonlyMap<string, Workflow>, ports: EventBusPorts, now = Date.now) {
+  constructor(path: string, relay: RelayTransport, workflows: ReadonlyMap<string, Workflow>, ports: EventBusPorts, now = Date.now, objectReconcileSeconds = 900) {
     this.store = new EventStore(path, relay.consumerId, now, ports.bucketSecrets, ports.ledgerChannel);
     this.relay = relay;
     this.workflows = workflows;
     this.ports = ports;
     this.now = now;
+    this.objectReconcileSeconds = objectReconcileSeconds;
   }
 
   close(): void { this.store.close(); }
@@ -123,6 +130,7 @@ export class EventBus {
     const lifetime = new AbortController();
     const stopping = AbortSignal.any([signal, lifetime.signal]);
     const lanes = [this.runRelay(stopping), this.runProcessing(stopping)];
+    if (this.ports.readRecentObjects) lanes.push(this.runDiscovery(stopping));
     try {
       await Promise.all(lanes);
     } finally {
@@ -139,7 +147,41 @@ export class EventBus {
         if (signal.aborted) break;
         const reason = error instanceof RelayCursorError ? `${error.code}${error.boundary === undefined ? "" : ` (${error.boundary})`}` : "transport";
         this.ports.onPending?.("relay", reason);
+        if (error instanceof RelayCursorError && error.code === "cursor_expired" && error.boundary !== undefined) {
+          this.store.resumeRelayAt(error.boundary);
+        }
         await delay(1_000, undefined, { signal }).catch(() => {});
+      }
+    }
+  }
+
+  private async runDiscovery(signal: AbortSignal): Promise<void> {
+    while (!signal.aborted) {
+      await this.reconcileObjectsOnce(signal);
+      await delay(this.objectReconcileSeconds * 1000, undefined, { signal }).catch(() => {});
+    }
+  }
+
+  reconcileObjectsOnce(signal?: AbortSignal): Promise<void> {
+    this.discovering ??= this.discoverObjects(signal).finally(() => { this.discovering = undefined; });
+    return this.discovering;
+  }
+
+  private async discoverObjects(signal?: AbortSignal): Promise<void> {
+    const read = this.ports.readRecentObjects;
+    if (!read) return;
+    const now = this.now();
+    for (const workflow of this.workflows.values()) {
+      for (const source of ["releases", "issues"] as const) {
+        if (signal?.aborted) return;
+        try {
+          for await (const pointer of read(workflow, source, now, signal)) {
+            if (signal?.aborted) return;
+            this.store.queueDiscovery(pointer);
+          }
+        } catch {
+          if (!signal?.aborted) this.ports.onPending?.("discovery", `${workflow.repository}/${source}`);
+        }
       }
     }
   }
@@ -184,8 +226,14 @@ export class EventBus {
         if (signal?.aborted) return;
         const pointer = JSON.parse(row.pointer) as EventPointer;
         if (pointer.object.kind === "repository") {
-          const trusted = this.workflows.has(pointer.repository.fullName.toLowerCase());
-          this.store.finish(row, "ignored", trusted ? null : "untrusted");
+          const key = `${pointer.repository.id}/${pointer.event}`;
+          if (blocked.has(key)) continue;
+          try {
+            this.processRepositoryEvent(row, pointer);
+          } catch {
+            blocked.add(key);
+            this.ports.onPending?.("event", String(row.position));
+          }
           continue;
         }
         const ref: ObjectRef = { repository: pointer.repository, object: pointer.object };
@@ -260,7 +308,9 @@ export class EventBus {
         else this.ports.onPending?.("delivery", delivery.deliveryRequestId);
       }
     }
-    for (const intent of this.ports.dispatch ? this.store.pendingRoutes(this.ports.dispatchActions ?? dispatchActions) : []) {
+    const actions = this.ports.dispatchActions ?? dispatchActions;
+    const pendingActions = this.ports.dispatch ? actions : this.ports.enqueueAnnouncement && actions.includes("NOTIFY") ? ["NOTIFY"] as const : [];
+    for (const intent of this.store.pendingRoutes(pendingActions)) {
       if (signal?.aborted) return;
       try {
         const workflow = this.workflow(intent.ref);
@@ -291,7 +341,8 @@ export class EventBus {
             continue;
           }
         }
-        await this.ports.dispatch!(intent, workflow, signal);
+        if (intent.decision.action === "NOTIFY" && this.ports.enqueueAnnouncement) this.enqueueNotification(intent, workflow);
+        else await this.ports.dispatch!(intent, workflow, signal);
         this.store.finishRoute(intent.requestId, "complete");
       } catch (error) {
         if (error instanceof GitHubObjectUnavailable) this.store.finishRoute(intent.requestId, "stale");
@@ -299,6 +350,43 @@ export class EventBus {
       }
     }
     await this.reconcileIssues(signal);
+  }
+
+  private processRepositoryEvent(row: InboxRow, pointer: EventPointer): void {
+    const workflow = this.workflows.get(pointer.repository.fullName.toLowerCase());
+    if (!workflow) return this.store.finish(row, "untrusted", "untrusted");
+    const enqueue = this.ports.enqueueAnnouncement;
+    if (!enqueue) return this.store.finish(row, "ignored", null);
+    const base = `https://github.com/${workflow.repository}`;
+    const { releaseTag, releaseId, publishedAt, pushRef, headSha, action, actor } = pointer;
+    const common = { actor, at: pointer.receivedAt, action };
+    if (pointer.event === "release" && releaseTag && isReleaseAnnouncement(action)) {
+      if (this.store.releaseSeen(pointer, row.position)) return this.store.finish(row, "duplicate", "duplicate");
+      enqueue(workflow, { ...common, id: stableKey("release-feed", pointer.repository.id, releaseId ?? releaseTag),
+        type: "ReleaseEvent", url: `${base}/releases/tag/${encodeURIComponent(releaseTag)}`, tag: releaseTag,
+        releaseId, at: publishedAt ?? pointer.receivedAt });
+    } else if (pointer.event === "push" && pushRef && headSha && !/^0+$/.test(headSha)) {
+      enqueue(workflow, { ...common, id: stableKey("push-feed", pointer.deliveryId), type: "PushEvent",
+        ref: pushRef.slice("refs/heads/".length), url: `${base}/commit/${headSha}` });
+    } else return this.store.finish(row, "ignored", null);
+    this.store.finish(row, "processed", "unsubscribed");
+  }
+
+  private enqueueNotification(intent: RouteIntent, workflow: Workflow): void {
+    const summary = notifySummary(intent);
+    const { pointer, state, event, ref } = intent;
+    const { number, kind } = ref.object;
+    const secrets = this.ports.bucketSecrets?.() ?? [];
+    const pull = kind === "pull_request";
+    const base = `https://github.com/${workflow.repository}/${pull ? "pull" : "issues"}/${number}`;
+    this.ports.enqueueAnnouncement!(workflow, { id: event.eventKey,
+      type: pointer.commentId ? "IssueCommentEvent" : pull ? "PullRequestEvent" : "IssuesEvent",
+      at: pointer.receivedAt, action: event.action, actor: pointer.actor, number,
+      title: state.title ? sanitizeControlPlaneText(state.title, secrets) : undefined,
+      ...(pointer.commentId && { commentTarget: kind }),
+      url: pointer.commentId ? `${base}#issuecomment-${pointer.commentId}` : base,
+      changeSummary: summary ? sanitizeControlPlaneText(summary, secrets) : undefined,
+      merged: state.kind === "pull_request" && event.action === "closed" ? state.merged : undefined });
   }
 
   private replayPointer(ref: ObjectRef, state: ObjectState, subscriptionId: string): EventPointer {
@@ -310,15 +398,17 @@ export class EventBus {
   private async processEvent(row: InboxRow, pointer: EventPointer, ref: ObjectRef, signal?: AbortSignal): Promise<void> {
     const workflow = this.workflow(ref);
     if (!workflow) return this.store.finish(row, "untrusted", "untrusted");
+    if (pointer.action === "opened" && this.store.discoveredOpening(row, ref)) return this.store.finish(row, "duplicate", "duplicate");
     if (ref.object.kind === "issue") this.watchIssue(ref);
     const state = await this.current(ref, workflow, signal);
-    if (isStale(pointer, state)) return this.store.finish(row, "stale", "stale");
+    const closedAfterDiscovery = row.sequence === null && pointer.action === "opened" && state.state !== "open";
+    if (closedAfterDiscovery || isStale(pointer, state)) return this.store.finish(row, "stale", "stale");
     this.store.atomic(() => {
       let revision = 0;
       let snapshotEvent: EventIdentity | undefined;
       let snapshotPointer: EventPointer | undefined;
       if (state.kind === "issue") {
-        if (row.sequence === null) {
+        if (pointer.event === "issue_snapshot" && row.sequence === null) {
           const observed = JSON.parse(row.state!) as typeof state;
           if (issueFingerprint(observed) !== issueFingerprint(state)) return this.store.finish(row, "stale", "stale");
           revision = Number(row.event);
@@ -435,5 +525,5 @@ export function openNativeEventBus(config: NativeConfig, state: ReturnType<typeo
   relaySecret = resolveSecret(config.instance.relay.secretRef)): EventBus {
   const { baseUrl, consumerId } = config.instance.relay;
   return new EventBus(join(state.directory, "events.sqlite3"), createRelayTransport(baseUrl, consumerId, relaySecret),
-    config.workflows, ports);
+    config.workflows, ports, Date.now, config.global?.objectReconcileSeconds);
 }

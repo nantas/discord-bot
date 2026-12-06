@@ -88,6 +88,17 @@ test("runtime schemas are the documented Draft 2020-12 schemas", () => {
   }
 });
 
+test("object reconciliation defaults to 900 seconds and validates an explicit interval", (context) => {
+  const f = fixture(context);
+  assert.equal(readNativeConfig(f.path).global.objectReconcileSeconds, 900);
+  writeFileSync(f.globalPath, JSON.stringify({ ...f.global, objectReconcileSeconds: 600 }));
+  assert.equal(readNativeConfig(f.path).global.objectReconcileSeconds, 600);
+  for (const objectReconcileSeconds of [59, 2_147_484, "600", 600.5]) {
+    writeFileSync(f.globalPath, JSON.stringify({ ...f.global, objectReconcileSeconds }));
+    assert.throws(() => readNativeConfig(f.path), /objectReconcileSeconds/);
+  }
+});
+
 test("directChat accepts only a boolean for a configured Discord alias and defaults off", (context) => {
   const f = fixture(context);
   assert.equal(readNativeConfig(f.path).global.channels, undefined);
@@ -377,7 +388,7 @@ else if (args[0] === 'step') {
   writeFileSync(preload, `
     import assert from 'node:assert/strict';
     import { verify } from 'node:crypto';
-    import { Client, Events } from ${JSON.stringify(import.meta.resolve("discord.js"))};
+    import { Client, Events, MessageFlags } from ${JSON.stringify(import.meta.resolve("discord.js"))};
     const mode = process.env.C1_MODE;
     const installationToken = ${JSON.stringify(installationToken)};
     const discordToken = ${JSON.stringify(discordToken)};
@@ -390,6 +401,22 @@ else if (args[0] === 'step') {
     globalThis.fetch = async (input, options) => {
       const url = new URL(input);
       const auth = new Headers(options.headers).get('authorization');
+      if (url.pathname === '/v1/chat/completions' && url.origin === 'http://127.0.0.1:3425') {
+        assert.equal(mode, 'notify');
+        assert.equal(auth, 'Bearer ' + magpieKey);
+        const messages = JSON.parse(options.body).messages;
+        const raw = messages.find(message => message.role === 'user').content;
+        const input = JSON.parse(typeof raw === 'string' ? raw : raw.map(block => block.text).join(""));
+        assert.equal(input.newEvents[0].url, 'https://github.com/owner/project/issues/1');
+        assert.equal(input.newEvents[0].changeSummary, '议题已创建');
+        assert.doesNotMatch(JSON.stringify(messages.filter(message => ['system', 'developer'].includes(message.role))), /releaseSummaries|otherEvents/);
+        const separator = String.fromCharCode(10, 10);
+        const chunk = (delta, finish_reason) => 'data: ' + JSON.stringify({ id: 'fake', object: 'chat.completion.chunk',
+          created: 1, model: 'group/fake', choices: [{ index: 0, delta, finish_reason }] }) + separator;
+        const content = '## owner/project' + separator + '🆕 新建 [Issue #1](https://github.com/owner/project/issues/1)';
+        return new Response(chunk({ role: 'assistant', content }, null) + chunk({}, 'stop') + 'data: [DONE]' + separator,
+          { headers: { 'Content-Type': 'text/event-stream' } });
+      }
       assert.equal(options.redirect, 'error');
       if (url.origin === 'http://127.0.0.1:3425') {
         assert.equal(url.pathname, '/v1/models');
@@ -408,7 +435,7 @@ else if (args[0] === 'step') {
         assert.equal(url.pathname, '/v1/events');
         const after = Number(url.searchParams.get('after'));
         if ((mode === 'relay' || mode === 'notify') && after === 0) return Response.json({ nextAfter: 1, events: [{
-          sequence: 1, deliveryId: 'fake-opened', receivedAt: '2026-01-01T00:00:00Z',
+          sequence: 1, deliveryId: 'fake-opened', receivedAt: new Date().toISOString(),
           repository: { id: 55, fullName: 'owner/project' }, object: { kind: mode === 'notify' ? 'issue' : 'pull_request', number: 1 },
           event: mode === 'notify' ? 'issues' : 'pull_request', action: 'opened',
         }] });
@@ -418,7 +445,7 @@ else if (args[0] === 'step') {
       if (mode === 'notify' && ['/repos/owner/project', '/repos/owner/project/issues/1',
         '/repos/owner/project/issues/1/issue-field-values'].includes(url.pathname)) {
         assert.equal(auth, 'Bearer ' + installationToken);
-        if (url.pathname === '/repos/owner/project') return Response.json({ id: 55 });
+        if (url.pathname === '/repos/owner/project') return Response.json({ id: 55, full_name: 'owner/project' });
         if (url.pathname === '/repos/owner/project/issues/1') {
           return Response.json({ number: 1, state: 'open', labels: [], updated_at: '2026-01-01T00:00:00Z' });
         }
@@ -432,10 +459,15 @@ else if (args[0] === 'step') {
         return Response.json({ number: 1, head: { sha: 'a'.repeat(40) }, base: { repo: { id: 55 } },
           state: 'open', draft: true, closed_at: null, merged: false, updated_at: '2026-01-01T00:00:00Z' });
       }
-      if (url.pathname === '/repos/owner/project/events') {
+      if (url.pathname === '/repos/owner/project') return Response.json({ id: 55, full_name: 'Owner/Project' });
+      if (url.pathname === '/repos/owner/project/releases' || url.pathname === '/repos/owner/project/issues') {
         assert.equal(auth, 'Bearer ' + installationToken);
-        setTimeout(() => console.log('fake poll complete'), 50);
+        if (url.pathname.endsWith('/issues')) setTimeout(() => console.log('fake discovery complete'), 50);
         return Response.json([]);
+      }
+      if (url.pathname === '/repos/owner/project/events') {
+        console.log('unexpected Events API polling');
+        throw new Error('native Events API polling');
       }
       const [head, claims, signature] = auth.slice(7).split('.');
       const { iss } = JSON.parse(Buffer.from(claims, 'base64url'));
@@ -474,26 +506,13 @@ else if (args[0] === 'step') {
       };
       this.rest.post = async (route, { body }) => {
         if (mode === 'notify') {
-          if (route === '/channels/' + channel + '/messages/fake-day-anchor/threads') {
-            assert.match(body.name, /^\\d{4}-\\d{2}-\\d{2}$/);
-            return { id: 'fake-day-anchor' };
-          }
+          assert.equal(route, '/channels/' + channel + '/messages');
           assert.equal(body.enforce_nonce, true);
           assert.match(body.nonce, /^[a-f0-9]{24}$/);
-          const marker = 'm:' + body.nonce.slice(0, 12);
-          if (route === '/channels/' + channel + '/messages') {
-            assert.match(body.content, /^📅 \\d{4}-\\d{2}-\\d{2} · project/);
-            assert.ok(body.content.endsWith('-# anchor · ' + marker));
-            return { id: 'fake-day-anchor' };
-          }
-          assert.equal(route, '/channels/fake-day-anchor/messages');
-          assert.equal(body.content, undefined);
-          assert.equal(body.flags, 32768 | 4096);
+          assert.equal(body.flags, MessageFlags.SuppressEmbeds);
           assert.deepEqual(body.allowed_mentions, {parse:[]});
-          const components = body.components[0].components;
-          assert.equal(components[0].accessory.url, 'https://github.com/owner/project/issues/1');
-          assert.ok(components[2].content.includes('议题已创建'));
-          assert.ok(components.at(-1).content.endsWith(marker));
+          assert.ok(body.content.includes('[Issue #1](https://github.com/owner/project/issues/1)'));
+          assert.equal(body.components, undefined);
           setTimeout(() => console.log('fake event notification complete'), 100);
           return { id: 'fake-event-notification' };
         }
@@ -600,13 +619,13 @@ test("native process recovers the same legacy announcement after process death, 
     assert.equal(db.prepare("SELECT COUNT(*) AS count FROM pending_announcements").get()?.count, 0);
     assert.equal(db.prepare("SELECT COUNT(*) AS count FROM seen WHERE id = 'old'").get()?.count, 1);
   }
-  const third = await runUntil(args, options("steady"), "fake poll complete", "SIGINT");
+  const third = await runUntil(args, options("steady"), "fake discovery complete", "SIGINT");
   assert.equal(third.code, 0, third.stderr);
   assert.match(third.stdout, /fake Discord disconnected/);
-  assert.doesNotMatch(third.stdout, /fake send/);
+  assert.doesNotMatch(third.stdout, /fake send|unexpected Events API polling/);
   const requests = third.stdout.split("\n").filter((line) => line === "fake GitHub token request");
   assert.equal(requests.length, 1);
-  assert.match(third.stdout, /fake GitHub token request[\s\S]*discord-project-bot ready[\s\S]*fake poll complete/);
+  assert.match(third.stdout, /fake GitHub token request[\s\S]*discord-project-bot ready[\s\S]*fake discovery complete/);
 });
 
 test("native process ACKs the relay page and hands a frozen REVIEW intent to the durable transaction store", async (context) => {
@@ -635,7 +654,8 @@ test("native process routes a verified unmatched issue to Discord with a stable 
   assert.equal(result.code, 0, result.stderr);
   using db = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
   assert.deepEqual({ ...db.prepare("SELECT action, status FROM event_routes").get() }, { action: "NOTIFY", status: "complete" });
-  assert.equal(db.prepare("SELECT channel_id FROM discord_message_mappings WHERE message_id = 'fake-event-notification'").get()?.channel_id, "fake-day-anchor");
+  assert.equal(db.prepare("SELECT count(*) AS count FROM transactions").get()?.count, 0);
+  assert.doesNotMatch(result.stdout, /unexpected Events API polling/);
 });
 
 test("native startup rejects an uncovered review installation and suppresses credential-bearing adapter failures", async (context) => {

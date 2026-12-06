@@ -45,6 +45,7 @@
         "approvalTimeoutSeconds": {"$ref": "#/$defs/seconds", "deprecated": true}
       }
     },
+    "objectReconcileSeconds": {"type": "integer", "minimum": 60, "maximum": 2147483, "default": 900},
     "relayTransport": {"enum": ["sse", "long-poll"]}
   }
 }
