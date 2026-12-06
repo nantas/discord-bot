@@ -10,14 +10,16 @@ import type { DurableRuntime } from "./durable_runtime.ts";
 import { isRepositoryName } from "./native_config.ts";
 import { callbackScopes, DurableError, type IssueDraftBinding, type Scope, type Transaction } from "./durable_store.ts";
 
-function bad(): never { throw new DurableError(400, "invalid_callback"); }
-function text(value: unknown, limit = 256) {
-  if (typeof value !== "string" || !value.trim() || value.length > limit || value.includes("\0")) return bad();
+function bad(detail?: string): never { throw new DurableError(400, "invalid_callback", detail); }
+function text(value: unknown, field: string, limit = 256) {
+  if (typeof value !== "string" || !value.trim() || value.length > limit || value.includes("\0")) {
+    return bad(`${field} must be a non-empty string of at most ${limit} characters without NUL`);
+  }
   return value;
 }
 function optionalHandoff(value: unknown) {
   if (value === undefined) return null;
-  return parseHandoff(value) ?? bad();
+  return parseHandoff(value) ?? bad("handoff must satisfy the Handoff schema and include summary");
 }
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -26,13 +28,15 @@ function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 function eventFilters(value: unknown) {
-  if (!Array.isArray(value) || !value.length || value.length > 30) return bad();
+  if (!Array.isArray(value) || !value.length || value.length > 30) return bad("eventActions must contain 1 to 30 filters");
   return value.map((entry) => {
     const filter = jsonObject(entry);
-    if (!filter || !Array.isArray(filter.actions) || !filter.actions.length || filter.actions.length > 30) return bad();
-    const event = text(filter.event, 64);
-    const actions = filter.actions.map((action) => text(action, 64));
-    if (![event, ...actions].every((part) => /^[a-z0-9_]+$/.test(part))) return bad();
+    if (!filter || !Array.isArray(filter.actions) || !filter.actions.length || filter.actions.length > 30) {
+      return bad("each eventActions filter must have 1 to 30 actions");
+    }
+    const event = text(filter.event, "eventActions.event", 64);
+    const actions = filter.actions.map((action) => text(action, "eventActions.actions entry", 64));
+    if (![event, ...actions].every((part) => /^[a-z0-9_]+$/.test(part))) return bad("event filter names and actions must use lowercase letters, digits or underscores");
     return { event, actions };
   });
 }
@@ -42,17 +46,18 @@ type CallbackEvidence = { ref?: ObjectRef; live?: Transaction["observed"]; versi
 
 function issueDraft(data: Record<string, unknown>): IssueDraftBinding {
   const value = jsonObject(data.draft);
-  const targetRepository = text(data.targetRepository).toLowerCase();
-  if (!isRepositoryName(targetRepository) || !value || Object.keys(value).some(key => !["title", "body", "labels", "initialStage"].includes(key))) return bad();
-  const title = text(value.title, 256).normalize("NFC").trim();
-  const body = text(value.body, 48 * 1024).normalize("NFC").replace(/\r\n?/g, "\n").trim();
-  if (/[\r\n\p{Cc}]/u.test(title)) return bad();
+  const targetRepository = text(data.targetRepository, "targetRepository").toLowerCase();
+  if (!isRepositoryName(targetRepository)) return bad("targetRepository must be an owner/repo name");
+  if (!value || Object.keys(value).some(key => !["title", "body", "labels", "initialStage"].includes(key))) return bad("draft must be an object with title, body and optional labels and initialStage");
+  const title = text(value.title, "draft.title").normalize("NFC").trim();
+  const body = text(value.body, "draft.body", 48 * 1024).normalize("NFC").replace(/\r\n?/g, "\n").trim();
+  if (/[\r\n\p{Cc}]/u.test(title)) return bad("draft.title must be a single line without control characters");
   const inputLabels = value.labels;
-  if (inputLabels !== undefined && (!Array.isArray(inputLabels) || inputLabels.length > 50)) return bad();
-  const labels = [...new Set((inputLabels ?? []).map(label => text(label, 50).normalize("NFC").trim()))].sort();
-  if (labels.some(label => /\p{Cc}/u.test(label))) return bad();
-  const initialStage = value.initialStage === undefined ? undefined : text(value.initialStage, 64);
-  if (initialStage !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(initialStage)) return bad();
+  if (inputLabels !== undefined && (!Array.isArray(inputLabels) || inputLabels.length > 50)) return bad("draft.labels must be an array of at most 50 labels");
+  const labels = [...new Set((inputLabels ?? []).map(label => text(label, "draft.labels entry", 50).normalize("NFC").trim()))].sort();
+  if (labels.some(label => /\p{Cc}/u.test(label))) return bad("draft.labels must not contain control characters");
+  const initialStage = value.initialStage === undefined ? undefined : text(value.initialStage, "draft.initialStage", 64);
+  if (initialStage !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(initialStage)) return bad("draft.initialStage must start with an alphanumeric character and contain only letters, digits, underscores or hyphens");
   const draft = { title, body, ...(labels.length ? { labels } : {}), ...(initialStage !== undefined && { initialStage }) };
   return { targetRepository, draft, draftHash: createHash("sha256").update(canonical(draft)).digest("hex") };
 }
@@ -60,11 +65,11 @@ function issueDraft(data: Record<string, unknown>): IssueDraftBinding {
 function approvalScope(data: Record<string, unknown>, tx: Transaction) {
   const { scope } = data;
   if (scope === "work" || scope === "pr-review" && tx.ref.object.kind === "pull_request") {
-    if (data.draft !== undefined || data.targetRepository !== undefined) return bad();
+    if (data.draft !== undefined || data.targetRepository !== undefined) return bad("draft and targetRepository are only allowed for issue-create");
     return scope;
   }
   if (scope === "issue-create" && tx.role === tx.envelope.role && (tx.role === "execution" || tx.role === "review")) return scope;
-  return bad();
+  return bad("scope must be work, pr-review for a pull request, or issue-create for the primary session");
 }
 
 async function verify(runtime: DurableRuntime, scope: Scope, tx: Transaction, data: Record<string, unknown>): Promise<CallbackEvidence> {
@@ -83,22 +88,30 @@ async function verify(runtime: DurableRuntime, scope: Scope, tx: Transaction, da
     }
   }
   if (scope === "phase" && data.review !== undefined) {
-    if (data.handoff !== undefined) return bad();
+    if (data.handoff !== undefined) return bad("handoff must be omitted for review operations");
     const review = jsonObject(data.review);
-    if (!review || review.operation !== "claim" && review.operation !== "begin" && review.operation !== "receipt" ||
-      !isSequence(review.number) || !review.number || typeof review.headSha !== "string" || !/^[a-f0-9]{40}$/.test(review.headSha)) return bad();
-    const reviewId = review.operation === "receipt" ? review.reviewId : undefined;
-    if (review.operation === "receipt" && (!isSequence(reviewId) || !reviewId)) return bad();
-    const ref = await runtime.reviewCallbackState(tx, review.number, review.headSha, reviewId as number | undefined, signal);
-    return { review: { operation: review.operation, ref, reviewId: reviewId as number | undefined }, version: tx.version };
+    if (!review) return bad("review must be an object");
+    const { operation, number, headSha } = review;
+    if (operation !== "claim" && operation !== "begin" && operation !== "receipt") return bad("review.operation must be claim, begin or receipt");
+    if (!isSequence(number) || !number) return bad("review.number must be a positive integer");
+    if (typeof headSha !== "string" || headSha.length !== 40 || !/^[a-f0-9]+$/.test(headSha)) {
+      return bad("review.headSha must be 40 lowercase hexadecimal characters");
+    }
+    let reviewId: number | undefined;
+    if (operation === "receipt") {
+      if (!isSequence(review.reviewId) || !review.reviewId) return bad("review.reviewId must be a positive integer for receipt");
+      reviewId = review.reviewId;
+    }
+    const ref = await runtime.reviewCallbackState(tx, number, headSha, reviewId, signal);
+    return { review: { operation, ref, reviewId }, version: tx.version };
   }
   if (scope === "approvals") {
     const approval = approvalScope(data, tx);
     const handoff = optionalHandoff(data.handoff);
-    const question = data.question === undefined && handoff ? undefined : text(data.question, 1_500);
+    const question = data.question === undefined && handoff ? undefined : text(data.question, "question", 1_500);
     let issue: IssueDraftBinding | undefined;
     if (approval === "issue-create") {
-      if (!handoff) return bad();
+      if (!handoff) return bad("issue-create requires handoff");
       issue = issueDraft(data);
       runtime.assertIssueTarget(tx, issue.targetRepository);
     }
@@ -136,23 +149,24 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
       }
       if (tx.role !== tx.envelope.role) throw new DurableError(403, "primary_session_required");
       if (data.status !== "running" && data.status !== "completed" && data.status !== "waiting-external" &&
-        data.status !== "waiting-human" || !isSequence(data.version)) return bad();
+        data.status !== "waiting-human") return bad("status must be running, completed, waiting-external or waiting-human");
+      if (!isSequence(data.version)) return bad("version must be a non-negative integer");
       if (data.version !== tx.version) throw new DurableError(409, "transaction_changed");
       if (tx.status === "waiting-approval" || store.readyApprovals(tx.transactionId).length) throw new DurableError(409, "approval_pending");
-      const phase = text(data.phase);
-      const summary = text(data.summary, 8_000);
+      const phase = text(data.phase, "phase");
+      const summary = text(data.summary, "summary", 8_000);
       const handoff = optionalHandoff(data.handoff);
-      const reason = data.waitingReason === undefined ? null : text(data.waitingReason, 1500);
-      if (data.status === "waiting-human" && (!reason || !handoff)) return bad();
-      const checkpoint = data.checkpoint === undefined ? tx.checkpoint : text(data.checkpoint, 16_000);
-      if (data.approvalRequestId !== undefined) runtime.ackDecision(binding, text(data.approvalRequestId));
+      const reason = data.waitingReason === undefined ? null : text(data.waitingReason, "waitingReason", 1500);
+      if (data.status === "waiting-human" && (!reason || !handoff)) return bad("waiting-human requires waitingReason and handoff");
+      const checkpoint = data.checkpoint === undefined ? tx.checkpoint : text(data.checkpoint, "checkpoint", 16_000);
+      if (data.approvalRequestId !== undefined) runtime.ackDecision(binding, text(data.approvalRequestId, "approvalRequestId"));
       if (data.effect !== undefined) {
         const effect = jsonObject(data.effect);
-        if (!effect) return bad();
-        const key = text(effect.key);
+        if (!effect) return bad("effect must be an object");
+        const key = text(effect.key, "effect.key");
         const expected = `work:${tx.transactionId}:`;
-        if (!key.startsWith(expected)) return bad();
-        const target = text(effect.target, 1000);
+        if (!key.startsWith(expected)) return bad("effect.key must start with work:<transactionId>:");
+        const target = text(effect.target, "effect.target", 1000);
         const existing = store.effect(key);
         if (existing && (existing.transactionId !== tx.transactionId || existing.target !== target || existing.kind !== "work")) {
           throw new DurableError(409, "effect_conflict");
@@ -162,7 +176,7 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
           if (exited) throw new DurableError(409, "lease_unavailable");
           store.beginEffect(key, tx.transactionId, "work", target);
         } else if (effect.receipt !== undefined) {
-          const receipt = text(effect.receipt, 8000);
+          const receipt = text(effect.receipt, "effect.receipt", 8000);
           if (existing.receipt && existing.receipt !== receipt) throw new DurableError(409, "effect_conflict");
           store.finishEffect(key, receipt);
         }
@@ -176,24 +190,24 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
     }
     case "subscriptions": {
       if (data.operation === "unregister") return bus.unsubscribe({ ...binding, requestId,
-        subscriptionId: text(data.subscriptionId), reason: text(data.reason), evidenceRef: text(data.evidenceRef, 1000) });
-      if (data.operation !== "register") return bad();
+        subscriptionId: text(data.subscriptionId, "subscriptionId"), reason: text(data.reason, "reason"), evidenceRef: text(data.evidenceRef, "evidenceRef", 1000) });
+      if (data.operation !== "register") return bad("operation must be register or unregister");
       const ref = evidence.ref ?? tx.ref;
       if (!isGitHubRef(ref)) throw new DurableError(403, "subscription_object_out_of_scope");
       return bus.subscribe({ ...binding, ...ref, requestId, replayAfter: tx.replayAfter, eventActions: eventFilters(data.eventActions) });
     }
     case "deliveries/ack": {
       if (data.approvalRequestId !== undefined) {
-        if (data.deliveryRequestId !== undefined || data.deliveryId !== undefined || data.eventKey !== undefined) return bad();
-        const approvalRequestId = text(data.approvalRequestId);
+        if (data.deliveryRequestId !== undefined || data.deliveryId !== undefined || data.eventKey !== undefined) return bad("approvalRequestId must be sent without deliveryRequestId, deliveryId or eventKey");
+        const approvalRequestId = text(data.approvalRequestId, "approvalRequestId");
         runtime.ackDecision(binding, approvalRequestId);
         return { approvalRequestId };
       }
-      const deliveryRequestId = text(data.deliveryRequestId);
+      const deliveryRequestId = text(data.deliveryRequestId, "deliveryRequestId");
       if (store.events.db.prepare("SELECT stale FROM event_deliveries WHERE deliveryRequestId = ?").get(deliveryRequestId)?.stale === 1) {
         throw new DurableError(409, "delivery_receipt_mismatch");
       }
-      return bus.ackDelivery({ ...binding, deliveryRequestId, deliveryId: text(data.deliveryId), eventKey: text(data.eventKey) });
+      return bus.ackDelivery({ ...binding, deliveryRequestId, deliveryId: text(data.deliveryId, "deliveryId"), eventKey: text(data.eventKey, "eventKey") });
     }
     case "approvals": {
       const approval = approvalScope(data, tx);
@@ -242,32 +256,34 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
     }
     let data: Record<string, unknown> | undefined;
     try { data = jsonObject(JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(Buffer.concat(chunks)))); }
-    catch { return bad(); }
-    if (!data || !isSequence(data.generation) || !data.generation) return bad();
+    catch { return bad("body must be valid UTF-8 JSON"); }
+    if (!data) return bad("body must be a JSON object");
+    if (!isSequence(data.generation) || !data.generation) return bad("generation must be a positive integer");
     shutdown.throwIfAborted();
     if (operator && cancel) {
       if (!isSequence(data.version) || !data.version || Object.keys(data).some(key =>
-        !["transactionId", "generation", "version", "reason"].includes(key))) return bad();
-      const result = runtime.cancelTransaction(text(data.transactionId), { generation: data.generation, version: data.version },
-        text(data.reason, 8000), "loopback-operator");
+        !["transactionId", "generation", "version", "reason"].includes(key))) return bad("cancel requires a positive version and only transactionId, generation, version and reason");
+      const result = runtime.cancelTransaction(text(data.transactionId, "transactionId"), { generation: data.generation, version: data.version },
+        text(data.reason, "reason", 8000), "loopback-operator");
       return reply(200, { transactionId: result.transactionId, generation: result.generation, version: result.version, status: result.status });
     }
     if (operator) {
       if (!isSequence(data.version) || !data.version || Object.keys(data).some((key) =>
-        !["transactionId", "generation", "version", "evidence", "reconciled"].includes(key))) return bad();
+        !["transactionId", "generation", "version", "evidence", "reconciled"].includes(key))) return bad("retry requires a positive version and only transactionId, generation, version, evidence and optional reconciled");
       const reconciled = new Map<string, string>();
       if (data.reconciled !== undefined) {
         const receipts = jsonObject(data.reconciled);
-        if (!receipts) return bad();
-        for (const [key, receipt] of Object.entries(receipts)) reconciled.set(text(key), text(receipt, 8000));
+        if (!receipts) return bad("reconciled must be an object of effect keys and receipts");
+        for (const [key, receipt] of Object.entries(receipts)) reconciled.set(text(key, "reconciled key"), text(receipt, "reconciled receipt", 8000));
       }
-      const result = await runtime.retryBlocked(text(data.transactionId), { generation: data.generation, version: data.version },
-        text(data.evidence, 8000), { reconciled, actor: "loopback-operator", signal: AbortSignal.any([shutdown, AbortSignal.timeout(30_000)]) });
+      const result = await runtime.retryBlocked(text(data.transactionId, "transactionId"), { generation: data.generation, version: data.version },
+        text(data.evidence, "evidence", 8000), { reconciled, actor: "loopback-operator", signal: AbortSignal.any([shutdown, AbortSignal.timeout(30_000)]) });
       return reply(200, { transactionId: result.transactionId, generation: result.generation, version: result.version, status: result.status });
     }
-    if (!scope || data.role !== "execution" && data.role !== "review") return bad();
-    const binding: Target = { transactionId: text(data.transactionId), role: data.role, sessionId: text(data.sessionId), generation: data.generation };
-    const requestId = text(data.requestId);
+    if (!scope || data.role !== "execution" && data.role !== "review") return bad("role must be execution or review");
+    const binding: Target = { transactionId: text(data.transactionId, "transactionId"), role: data.role,
+      sessionId: text(data.sessionId, "sessionId"), generation: data.generation };
+    const requestId = text(data.requestId, "requestId");
     const tx = runtime.store.authenticate(binding, token, scope);
     const evidence = tx.status !== "running" || runtime.store.hasCallback(tx.transactionId, requestId)
       ? {} : await verify(runtime, scope, tx, data);
@@ -277,7 +293,7 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
     reply(200, receipt);
     if (scope === "approvals" || scope === "phase" && data.status !== undefined && data.status !== "running") runtime.scheduleSoon();
   } catch (error) {
-    if (error instanceof DurableError) return reply(error.status, { error: error.message });
+    if (error instanceof DurableError) return reply(error.status, { error: error.message, ...(error.detail && { detail: error.detail }) });
     if (error instanceof GitHubObjectUnavailable) return reply(409, { error: "github_object_changed" });
     const code = error instanceof Error ? error.message : "";
     if (["delivery_receipt_mismatch", "callback_request_conflict", "subscription_binding_mismatch", "subscription_replay_cursor_ahead"].includes(code)) {

@@ -313,6 +313,8 @@ test("checks listener bounds, IANA time zone, heartbeat and positive timeout bou
     [{ transaction: { ...f.global.transaction, leaseSeconds: 10 } }, /心跳间隔必须小于租期/],
     [{ transaction: { ...f.global.transaction, heartbeatSeconds: 0 } }, /heartbeatSeconds/],
     [{ transaction: { ...f.global.transaction, dispatchTimeoutSeconds: 1.5 } }, /dispatchTimeoutSeconds/],
+    ...["", "magpie /group/leader", "magpie/group/leader\n", "magpie/group/\u0081leader"].map(runnerModel =>
+      [{ transaction: { ...f.global.transaction, runnerModel } }, /runnerModel/] as const),
     [{ transaction: { ...f.global.transaction, approvalTimeoutSeconds: 0 } }, /approvalTimeoutSeconds/],
   ] as const) {
     writeFileSync(f.globalPath, JSON.stringify({ ...f.global, ...overrides }));

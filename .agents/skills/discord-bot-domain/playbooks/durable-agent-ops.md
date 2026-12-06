@@ -48,6 +48,73 @@
 4. 从原库用只读查询取得 `event_cursor.consumerId`。使用该 ID 打开 `EventStore`，经 `DurableStore.transaction()` 重读并核对已授权的代际与版本，逐项调用 `DurableStore.cancelTransaction(tx, reason, actor)`。版本变化或调用失败时停止该组并报告已提交的项。禁止直接使用 SQL 更新或删除账本行。 [EventStore](../../../../event_store.ts) · [DurableStore](../../../../durable_store.ts)
 5. 用 `launchctl bootstrap "gui/$(id -u)" "$plist"` 加载原实例。复跑 `health` 和 `audit --markdown`，核对新 PID、已取消事务、其余事务和槽位。仅在私下向操作者交付备份完整路径。对外证据只写脱敏路径和核验结果。
 
+## 审查运行器会话排障
+
+用已确认的 `state_dir` 和事务 ID 查询会话代际。下面只读脚本通过 `transaction_sessions.piSession` 在 `worker-sessions/` 下匹配会话文件。只投影模型标识、工具名、回调路径和工具错误标记，不打印命令、请求头、结果正文或其他 transcript 内容。保留脱敏结果，原文件留在本机。
+
+```bash
+python3 - "$state_dir" "$transaction_id" <<'PY'
+import json, re, sqlite3, sys
+from pathlib import Path
+
+state = Path(sys.argv[1]).resolve()
+with sqlite3.connect((state / "events.sqlite3").as_uri() + "?mode=ro", uri=True) as db:
+    sessions = db.execute(
+        "SELECT generation, piSession FROM transaction_sessions "
+        "WHERE transactionId = ? AND piSession IS NOT NULL ORDER BY generation, started_at",
+        (sys.argv[2],),
+    ).fetchall()
+
+header = re.compile(r"(?i)\bBearer\s+[^\s\"']+")
+token = re.compile(r"(?i)\b(?:gh[pousr]_[a-z0-9_]+|github_pat_[a-z0-9_]+|dcb_cap_[a-z0-9_-]+)")
+callback = re.compile(r"/v1/callbacks/(phase|heartbeat|subscriptions|approvals|deliveries/ack)\b")
+
+def emit(*parts):
+    line = " ".join(map(str, parts))
+    print(token.sub("[REDACTED]", header.sub("Bearer [REDACTED]", line)))
+
+for generation, session in sessions:
+    if not re.fullmatch(r"[a-f0-9-]{36}", session):
+        continue
+    for file in (state / "worker-sessions").glob("*/*.jsonl"):
+        if file.is_symlink() or not file.is_file() or not (file.name == session + ".jsonl" or file.name.endswith("_" + session + ".jsonl")):
+            continue
+        with file.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if record.get("type") == "model_change":
+                    model = f'{record.get("provider")}/{record.get("modelId")}'
+                    if re.fullmatch(r"[\w./-]{1,120}", model):
+                        emit(generation, "model", model)
+                if record.get("type") != "message":
+                    continue
+                message = record.get("message", {})
+                if message.get("role") == "toolResult":
+                    emit(generation, "tool error" if message.get("isError") else "tool result")
+                if message.get("role") == "assistant" and isinstance(message.get("content"), list):
+                    for item in message["content"]:
+                        name = item.get("name", "")
+                        if item.get("type") == "toolCall" and re.fullmatch(r"[a-z_]{1,30}", name):
+                            match = callback.search(str(item.get("arguments", {}).get("command", "")))
+                            emit(generation, name, match[0] if match else "")
+PY
+```
+
+用同一代际的终端和控制面回执区分模型选择、审查发布、回调校验与最终交接问题。Git、Issue、PR 和日志只能记录脱敏证据。
+
+## REVIEW 实机隔离验收
+
+在 bot 工作树运行下列命令。需要 macOS 本机 Pi、Herdr、Magpie、Git 和 jq。目标仓须有本机 `origin/<baseBranch>` 基线及带一级标题的 `README.md`。仓内有 `uv.lock` 时，先在目标仓准备匹配的 `.venv`。验收复制该环境到沙箱，再用冻结锁定文件离线核验。缺少依赖时返回离线准备失败。
+
+```bash
+node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs live-review --workflow dwbonk-design --timeout 240
+```
+
+该命令为 PR #999001 生成仅修改 README 注释的小改动，运行真实 Lead、回调和审查结算。Pi 使用独立配置和沙箱，只能连接本机 Magpie 与本次回调端口。GitHub 查询及 review 由本地 `gh` 模拟器处理，Discord 和生产账本不接入。成功时检查模型、冻结提交、已发布收据和交接，失败时返回脱敏轨迹。退出前回收本次终端和临时目录。
+
 ## 本机环境与代码修复
 
 - 隔离工作树位于 `~/projects/worktrees/<repo>/<branch-sanitized>`。Pi 提示未受信时，请操作者检查 `~/.pi/agent/trust.json` 中覆盖该工作树的父目录信任。 [仓库治理规则](../../../../AGENTS.md#治理规则)

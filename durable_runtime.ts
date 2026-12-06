@@ -815,7 +815,7 @@ export class DurableRuntime {
         ? parentHandoffContext(this.store, tx.envelope.object.parentTransactionId, this.secrets) : undefined;
       result = await this.runner.start({ tx, workflow, resume, token, name, callbackUrl: this.callbackUrl,
         ghProfile: githubApps[workflow.identityProfiles[tx.role]].ghProfile, secretNames, parentHandoff,
-        heartbeatSeconds: this.config.global.transaction.heartbeatSeconds }, signal);
+        heartbeatSeconds: this.config.global.transaction.heartbeatSeconds, model: this.config.global.transaction.runnerModel }, signal);
     } catch (error) {
       if (signal?.aborted || tx.envelope.action !== "CONSULT") throw error;
       result = "unknown" as const;

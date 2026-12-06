@@ -14,7 +14,7 @@ export type RunnerProbe = "live" | "offline" | "exited" | "session-unrecoverable
 export type RunnerStart = { terminal: string; createdMs?: number } | "unavailable" | "unknown";
 export type RunnerLaunch = {
   tx: Transaction; workflow: Workflow; name: string; resume: boolean; token: string; callbackUrl: string; heartbeatSeconds: number;
-  ghProfile: string; secretNames: readonly string[];
+  ghProfile: string; secretNames: readonly string[]; model?: string;
   parentHandoff?: ReturnType<typeof parentHandoffContext>;
 };
 
@@ -72,9 +72,10 @@ export function isTrustedPathDirectory(stat: Pick<Stats, "isDirectory" | "uid" |
   return stat.gid === 0 || (platform === "darwin" && stat.gid === 80);
 }
 
-function runnerPath() {
+function runnerPath(launchPath?: readonly string[]) {
   const uid = process.getuid?.();
-  return [...new Set([dirname(process.execPath), ...(process.env.PATH ?? "").split(delimiter),
+  const entries = launchPath ?? [dirname(process.execPath), ...(process.env.PATH ?? "").split(delimiter)];
+  return [...new Set([...entries,
     join(homedir(), ".pi", "agent", "bin"), join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin",
     "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].filter((entry) => {
     if (!isAbsolute(entry) || /\p{Cc}/u.test(entry)) return false;
@@ -129,7 +130,7 @@ function containsTerminalPath(workspace: string, cwd: string) {
   return child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
 }
 
-export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin = "hc"): DurableRunner &
+export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin = "hc", launchPath?: readonly string[]): DurableRunner &
   Required<Pick<DurableRunner, "cleanup" | "hasTerminalAtWorkspace" | "listInventory" | "inspectFromInventory" | "findFromInventory" | "readTail">> {
   const root = join(stateDir, "worker-sessions");
   mkdirSync(root, { mode: 0o700, recursive: true });
@@ -346,7 +347,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       unlinkReceipt(receiptPath(name));
     },
     async start(input, signal) {
-      const { tx, name, resume, workflow, token, callbackUrl, heartbeatSeconds, ghProfile, secretNames, parentHandoff } = input;
+      const { tx, name, resume, workflow, token, callbackUrl, heartbeatSeconds, ghProfile, secretNames, parentHandoff, model } = input;
       const before = await inventory(signal);
       if (typeof before === "string") return before === "unavailable" ? before : "unknown";
       const terminalKey = (candidate: Terminal) => `${candidate.address}:${candidate.created_ms ?? ""}`;
@@ -356,14 +357,14 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       const file = join(root, `${name}.launch.json`);
       const objectUrl = tx.ref.object.kind === "discord_request" ? tx.ref.object.sourceMessageUrl
         : `https://github.com/${tx.envelope.repository}/${tx.ref.object.kind === "issue" ? "issues" : "pull"}/${tx.ref.object.number}`;
-      const paths = runnerPath();
+      const paths = runnerPath(launchPath);
       const trustProjectResources = workflow.trustProjectResources === true && tx.role === "execution" &&
         basename(dirname(tx.workspace)) !== ".durable-worktrees";
       // Pass the full frozen envelope on both initial launch and recovery, including optional Issue contract evidence.
       writeFileSync(file, JSON.stringify({ token, callbackUrl, heartbeatSeconds, sessionId: tx.sessionId, generation: tx.generation,
         role: tx.role, transactionId: tx.transactionId, directory, piSession: tx.piSession, workspace: tx.workspace,
         resume, skill: workflow.entrySkill, repoRoot: workflow.repoRoot, baseBranch: workflow.baseBranch, trustProjectResources,
-        ghProfile, secretNames, piBin: piExecutable(paths), path: paths.join(delimiter),
+        ghProfile, secretNames, model, piBin: piExecutable(paths), path: paths.join(delimiter),
         input: { envelope: tx.envelope, objectUrl, checkpoint: tx.checkpoint, parentHandoff } }), { mode: 0o600, flag: "wx" });
       try {
         const output = await hc(["run", "--json", "--bg", "--name", name, "--cwd", tx.workspace, "--no-parent", "--no-notify", "--",

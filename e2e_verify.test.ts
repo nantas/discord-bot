@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { stableKey } from "./event_router.ts";
+import { cleanupLiveReviewTerminals, liveReviewProfile, runLiveReview, LiveReviewError } from "./live_review_e2e.ts";
+import { fixturePr, fixtureReviewId, readFakeGitHub } from "./live_review_gh.ts";
 import test, { type TestContext } from "node:test";
 // @ts-expect-error The standalone CLI uses native ESM JavaScript.
 import { audit, auditMarkdown, cleanup, health, isolated, main, observe, observeMarkdown, preflight, redact, rollout } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
@@ -137,12 +141,348 @@ test("isolated uses the configured repository without changing its dirty worktre
   assert.deepEqual(result.dispatches, ["CONSULT", "EXEC-approved", "EXEC-direct", "REVIEW", "ISSUE_CREATE"]);
   assert.equal(result.draftHash, "518ad43175b98e99ea760004bed9462948a0ccef1c65764215eccad9a41728ac");
   assert.equal(result.recovery, "running");
+  assert.equal(result.reviewProtocol, "published");
+  assert.equal(result.runnerModel, "magpie/group/leader");
   assert.equal(result.snapshot, 200);
   assert.equal(result.sse, "changed");
   assert.equal(result.tempCleaned, true);
   assert.equal(result.targetRepoCleanUnchanged, true);
   assert.equal(git(f.target, "status", "--porcelain"), before);
 });
+
+test("live-review CLI validates arguments and forwards a public workflow", async context => {
+  const f = onboardingFixture(context);
+  const exit = await main(["live-review", "--workflow", "fixture", "--timeout", "12"], { repoRoot: f.root,
+    runLive: async ({ workflowPath, timeoutSeconds, signal }: { workflowPath: string; timeoutSeconds: number; signal: AbortSignal }) => {
+      assert.equal(workflowPath, realpathSync(f.workflowPath));
+      assert.equal(timeoutSeconds, 12);
+      assert.equal(signal.aborted, false);
+      return { status: "completed" };
+    } });
+  assert.equal(exit.code, 0, exit.output);
+  assert.equal(JSON.parse(exit.output).status, "completed");
+  for (const timeout of ["0", "1e3", "3610"]) {
+    const invalid = await main(["live-review", "--workflow", "fixture", "--timeout", timeout], { repoRoot: f.root });
+    assert.equal(invalid.code, 1);
+    assert.match(invalid.output, /--timeout must be an integer/);
+  }
+});
+
+test("live-review cleanup removes only sandbox terminals and their children", async () => {
+  const root = "/fixtures/live-review";
+  const calls: string[] = [];
+  const terminals = [
+    { address: "t2", state: "live" as "live" | "finished", parent: "t1", created_ms: 2 },
+    { address: "t1", state: "live" as "live" | "finished", cwd: join(root, "base"), created_ms: 1 },
+    { address: "t3", state: "finished" as const, cwd: `${root}-different` },
+  ];
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: [...terminals], complete: true }) }, async (op, address) => {
+    calls.push(`${op} ${address}`);
+    const index = terminals.findIndex(item => item.address === address);
+    if (op === "kill") terminals[index].state = "finished";
+    else terminals.splice(index, 1);
+  });
+  assert.deepEqual(calls.sort(), ["kill t1", "kill t2", "rm t1", "rm t2"]);
+  assert.deepEqual(terminals.map(item => item.address), ["t3"]);
+});
+
+test("live-review cleanup leaves an unrelated replacement at a reused address", async () => {
+  const root = "/fixtures/live-review";
+  const owned = { address: "t9", created_ms: 10, cwd: `${root}/base`, state: "finished" as const };
+  const replacement = { address: "t9", created_ms: 20, cwd: "/fixture/unrelated", state: "live" as const };
+  const calls: string[] = [];
+  let observed = 0;
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => {
+    switch (++observed) {
+      case 1: return { terminals: [owned], complete: false };
+      case 2: return { terminals: [owned, replacement], complete: true };
+      case 3: return { terminals: [owned], complete: true };
+      default: return { terminals: [replacement], complete: true };
+    }
+  } }, async (op, address) => { calls.push(`${observed}: ${op} ${address}`); });
+  assert.deepEqual(calls, ["3: rm t9"]);
+  assert.ok(observed >= 5);
+});
+
+test("live-review cleanup leaves an older terminal linked to a reused parent address", async () => {
+  const root = "/fixtures/live-review";
+  const older = { address: "t8", parent: "t9", created_ms: 10, cwd: "/fixture/other", state: "finished" as const };
+  const parent = { address: "t9", created_ms: 20, cwd: root, state: "live" as "live" | "finished" };
+  const calls: string[] = [];
+  let present = true;
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: present ? [older, parent] : [older], complete: true }) },
+    async (op, address) => {
+      calls.push(`${op} ${address}`);
+      if (address !== parent.address) return;
+      if (op === "kill") parent.state = "finished";
+      else present = false;
+    });
+  assert.deepEqual(calls, ["kill t9", "rm t9"]);
+});
+
+test("live-review cleanup reads creation timestamps omitted from Herdr's terminal list", async () => {
+  const root = "/fixtures/live-review";
+  const older = { address: "t8", parent: "t9", cwd: "/fixture/other", state: "finished" as const };
+  const parent = { address: "t9", cwd: root, state: "live" as "live" | "finished" };
+  const calls: string[] = [];
+  const inspected: string[] = [];
+  let present = true;
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: present ? [older, parent] : [older], complete: true }) },
+    async (op, address) => {
+      calls.push(`${op} ${address}`);
+      assert.equal(address, parent.address);
+      if (op === "kill") parent.state = "finished";
+      else present = false;
+    }, 1_500, async address => {
+      inspected.push(address);
+      return address === older.address ? { ...older, created_ms: 10 } : { ...parent, parent: null, created_ms: 20 };
+    });
+  assert.deepEqual(calls, ["kill t9", "rm t9"]);
+  assert.deepEqual(inspected, ["t8", "t9", "t8", "t9"]);
+  assert.ok(!Object.hasOwn(older, "created_ms") && !Object.hasOwn(parent, "created_ms"));
+});
+
+for (const change of ["cwd", "parent", "disappeared"] as const) {
+  test(`live-review cleanup retries without mutation when Herdr detail ${change} makes a snapshot stale`, async () => {
+    const root = "/fixtures/live-review";
+    const row = { address: "t9", cwd: root, state: "live" as const };
+    const replacement = { ...row, cwd: "/fixture/unrelated" };
+    const calls: string[] = [];
+    const inspected: string[] = [];
+    let observed = 0;
+    await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: [++observed === 1 ? row : replacement], complete: true }) },
+      async (op, address) => { calls.push(`${op} ${address}`); }, 1_500, async address => {
+        inspected.push(address);
+        if (change === "disappeared") return undefined;
+        if (change === "parent") return { ...row, parent: "t1", created_ms: 20 };
+        return { ...replacement, parent: null, created_ms: 20 };
+      });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(inspected, ["t9"]);
+    assert.equal(observed, 3);
+  });
+}
+
+for (const nextCreatedMs of [20, 30]) {
+  test(`live-review cleanup remembers a confirmed terminal across a stale multi-terminal snapshot (${nextCreatedMs})`, async () => {
+    const root = "/fixtures/live-review";
+    const parent = { address: "t9", cwd: root, state: "live" as const };
+    const child = { address: "t8", parent: "t9", cwd: root, state: "finished" as const };
+    const nextParent = { ...parent, cwd: nextCreatedMs === 20 ? "/fixture/elsewhere" : "/fixture/unrelated" };
+    const calls: string[] = [];
+    const inspections: string[] = [];
+    let childDisappeared = false;
+    const cleanup = cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({
+      terminals: childDisappeared ? [nextParent] : [parent, child], complete: true,
+    }) }, async (op, address) => { calls.push(`${op} ${address}`); }, 600, async address => {
+      inspections.push(address);
+      if (address === child.address) {
+        childDisappeared = true;
+        return undefined;
+      }
+      return { ...(childDisappeared ? nextParent : parent), parent: null, created_ms: childDisappeared ? nextCreatedMs : 20 };
+    });
+    if (nextCreatedMs === 20) await assert.rejects(cleanup, /Herdr cleanup could not be verified/);
+    else await cleanup;
+    assert.deepEqual(calls, []);
+    assert.deepEqual(inspections.slice(0, 3), ["t9", "t8", "t9"]);
+  });
+}
+
+test("live-review cleanup retries a live terminal after it changes directories within the sandbox", async () => {
+  const root = "/fixtures/live-review";
+  const terminal = { address: "t9", created_ms: 10, cwd: `${root}/base`, state: "live" as "live" | "finished" };
+  const calls: string[] = [];
+  let present = true;
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: present ? [terminal] : [], complete: true }) },
+    async (op, address) => {
+      calls.push(`${op} ${address}`);
+      if (calls.length === 1) {
+        terminal.cwd = `${root}/base/docs`;
+        throw new Error("synthetic transient kill failure");
+      }
+      if (op === "kill") terminal.state = "finished";
+      else present = false;
+    });
+  assert.deepEqual(calls, ["kill t9", "kill t9", "rm t9"]);
+  assert.equal(present, false);
+});
+
+test("live-review cleanup cannot verify an owned terminal that moves outside the sandbox", async () => {
+  const root = "/fixtures/live-review";
+  const terminal = { address: "t9", created_ms: 10, cwd: `${root}/base`, state: "live" as const };
+  const calls: string[] = [];
+  await assert.rejects(cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: [terminal], complete: true }) },
+    async (op, address) => {
+      calls.push(`${op} ${address}`);
+      terminal.cwd = "/fixture/unrelated";
+      throw new Error("synthetic transient kill failure");
+    }, 240), { name: "Error", message: "Herdr cleanup could not be verified" });
+  assert.deepEqual(calls, ["kill t9"]);
+});
+
+test("live-review cleanup defers an owned parent when a child has no creation timestamp", async () => {
+  const root = "/fixtures/live-review";
+  const terminals = [{ address: "t9", state: "live" as const, created_ms: 20, cwd: root },
+    { address: "t8", state: "live" as const, parent: "t9", cwd: "/fixture/other" }];
+  const calls: string[] = [];
+  await assert.rejects(cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals, complete: true }) },
+    async (op, address) => { calls.push(`${op} ${address}`); }, 240), /Herdr cleanup could not be verified/);
+  assert.deepEqual(calls, []);
+});
+
+test("live-review Seatbelt allows ordinary sandbox data and denies settings and host files", { skip: process.platform !== "darwin" }, context => {
+  const fixture = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-seatbelt-"));
+  context.after(() => rmSync(fixture, { recursive: true, force: true }));
+  const root = join(fixture, "sandbox");
+  const denied = join(fixture, "host-canary");
+  const allowed = join(root, "ordinary-canary");
+  const syntheticSettings = join(root, "settings.fixture.json");
+  mkdirSync(root);
+  writeFileSync(denied, "denied canary");
+  writeFileSync(allowed, "allowed canary");
+  writeFileSync(syntheticSettings, "{}");
+  const read = `try { process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8')); }
+    catch (error) { process.stderr.write(error.code); process.exitCode = 1; }`;
+  const invoke = (path: string) => spawnSync("/usr/bin/sandbox-exec", ["-p", liveReviewProfile(root, [realpathSync(process.execPath)]),
+    process.execPath, "-e", read, path], { encoding: "utf8", timeout: 4_000 });
+  const link = join(root, "linked-host-canary");
+  symlinkSync(denied, link);
+  for (const path of [denied, link]) {
+    const inaccessible = invoke(path);
+    assert.equal(inaccessible.status, 1);
+    assert.match(inaccessible.stderr, /^(EPERM|EACCES)$/);
+    assert.equal(inaccessible.stdout, "");
+  }
+  const protectedSettings = invoke(syntheticSettings);
+  assert.equal(protectedSettings.status, 1);
+  assert.equal(protectedSettings.stderr, "EPERM");
+  assert.equal(protectedSettings.stdout, "");
+  const accessible = invoke(allowed);
+  assert.equal(accessible.status, 0, accessible.stderr);
+  assert.equal(accessible.stdout, "allowed canary");
+});
+
+for (const publication of ["api-fields", "api-input", "blocked"] as const) {
+  test(`live-review isolates the runner and cleans up after ${publication}`, async context => {
+    const f = onboardingFixture(context);
+    writeFileSync(join(f.target, "README.md"), "# Fixture\n\nSee the protocol.\n");
+    f.updateBaseline();
+    const before = git(f.target, "rev-parse", "HEAD");
+    const parent = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-parent-"));
+    context.after(() => rmSync(parent, { recursive: true, force: true }));
+    let root: string | undefined;
+    let cleaned = false;
+    let task: Promise<unknown> | undefined;
+    const fakeCredential = "ghp_" + "x".repeat(36);
+    const auditInjection = "unrecognized fixture value that must never appear in diagnostics";
+    let callbackToken: string | undefined;
+    const run = runLiveReview({ workflowPath: f.workflowPath, sandboxParent: parent, timeoutSeconds: 6,
+      async cleanup(box) { await task; assert.ok(existsSync(box.root)); cleaned = true; },
+      runnerFactory(box, model) {
+        root = box.root;
+        assert.equal(model, "magpie/group/leader");
+        assert.equal(statSync(box.gh).mode & 0o777, 0o700);
+        assert.equal(git(box.workflow.repoRoot, "rev-parse", "HEAD"), before);
+        const gh = (args: string[], input?: string) => execFileSync(box.gh, args, { input, cwd: box.workflow.repoRoot, encoding: "utf8",
+          env: { PATH: process.env.PATH, GITHUB_TOKEN: fakeCredential }, stdio: ["pipe", "pipe", "pipe"] }).trim();
+        assert.match(gh(["--version"]), /2\.106\.1 \(e2e-shim\)/);
+        assert.deepEqual(JSON.parse(gh(["pr", "view", String(fixturePr), "--json", "number,headRefOid"])),
+          { number: fixturePr, headRefOid: box.headSha });
+        assert.match(gh(["pr", "diff", String(fixturePr)]), /\+<!-- Synthetic documentation review/);
+        assert.throws(() => gh(["api", "repos/other/project/pulls/1/reviews", "-H", `Authorization: Bearer ${fakeCredential}`]));
+        const endpoint = `repos/${box.workflow.repository}/pulls/${fixturePr}/reviews`;
+        assert.deepEqual(JSON.parse(gh(["api", endpoint, "--paginate"])), []);
+        assert.throws(() => gh(["api", endpoint, "-f", "event=COMMENT", "-F", `commit_id=${box.base}`, "-f", "body=wrong SHA"]));
+        assert.throws(() => gh(["api", endpoint, "-f", "event=COMMENT", "-f", "body=unpinned fields"]));
+        assert.throws(() => gh(["api", endpoint, "--input", "-"], JSON.stringify({ event: "COMMENT", body: "unpinned JSON" })));
+        assert.throws(() => gh(["pr", "review", String(fixturePr), "--approve", "--body-file", "-"], "unpinned CLI review"));
+        assert.deepEqual(readFakeGitHub(box.statePath).reviews, []);
+        return { async start({ tx, callbackUrl, token, model: launched }) {
+          callbackToken = token;
+          assert.equal(launched, model);
+          assert.equal(tx.workspace, box.workflow.repoRoot);
+          const sessionDir = join(box.stateDir, "worker-sessions", stableKey("worker-session", tx.transactionId));
+          mkdirSync(sessionDir, { recursive: true });
+          const session = [
+            { type: "session", id: tx.piSession, cwd: tx.workspace, timestamp: box.state.updatedAt },
+            { type: "model_change", provider: "magpie", modelId: "group/leader" },
+            { type: "message", message: { role: "assistant", content: [{ type: "toolCall", name: "bash",
+              arguments: { command: `curl /v1/callbacks/phase -H 'Authorization: Bearer ${token}'` } }] } },
+          ];
+          writeFileSync(join(sessionDir, `${tx.piSession}.jsonl`), session.map(item => JSON.stringify(item)).join("\n") + "\n");
+          task = (async () => {
+            async function request(scope: string, id: string, data = {}) {
+              return fetch(`${callbackUrl}/v1/callbacks/${scope}`, { method: "POST", signal: AbortSignal.timeout(1_500),
+                headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+                body: JSON.stringify({ requestId: id, transactionId: tx.transactionId, sessionId: tx.sessionId,
+                  generation: tx.generation, role: tx.role, ...data }) });
+            }
+            // The runtime commits the runner binding after start returns.
+            await delay(25);
+            const heartbeat = await request("heartbeat", "version");
+            assert.equal(heartbeat.status, 200);
+            const { version } = await heartbeat.json();
+            const phase = (id: string, data: object) => request("phase", id, data);
+            if (publication === "blocked") {
+              appendFileSync(box.auditPath, JSON.stringify({ command: auditInjection, method: auditInjection, outcome: auditInjection }) + "\n");
+              const blocked = await phase("blocked", { phase: "review", version, status: "waiting-human", summary: "blocked",
+                waitingReason: `Tool failed with Bearer ${fakeCredential}`, handoff: { summary: `Check ${fakeCredential}` } });
+              assert.equal(blocked.status, 200);
+              return;
+            }
+            const review = { number: fixturePr, headSha: box.headSha };
+            const claim = await phase("claim", { review: { ...review, operation: "claim" } });
+            assert.equal(claim.status, 200);
+            const { reviewKey } = await claim.json();
+            const begin = await phase("begin", { review: { ...review, operation: "begin" } });
+            assert.equal((await begin.json()).status, "publish");
+            const body = `Synthetic review. <!-- durable-review:${reviewKey} -->`;
+            if (publication === "api-fields") {
+              assert.equal(Number(gh(["api", endpoint, "-X", "POST", "-f", "event=COMMENT", "-F", `commit_id=${box.headSha}`,
+                "-f", `body=${body}`, "--jq", ".id"])), fixtureReviewId);
+            } else {
+              assert.equal(Number(gh(["api", endpoint, "--input", "-", "--jq", ".id"], JSON.stringify({ event: "REQUEST_CHANGES",
+                commit_id: box.headSha, body }))), fixtureReviewId);
+            }
+            assert.equal(gh(["api", endpoint, "--jq", ".[0].commit_id"]), box.headSha);
+            assert.throws(() => gh(["api", endpoint, "--input", "-"], JSON.stringify({ event: "COMMENT", commit_id: box.headSha, body })));
+
+            assert.deepEqual(readFakeGitHub(box.statePath).reviews.map(review => review.body), [body]);
+            const receipt = await phase("receipt", { review: { ...review, operation: "receipt", reviewId: fixtureReviewId } });
+            assert.equal((await receipt.json()).status, "published");
+            const final = await phase("final", { phase: "review", status: "completed", version, summary: "published", handoff: { summary: "published" } });
+            assert.equal(final.status, 200);
+          })();
+          void task.catch(() => {});
+          return { terminal: "t999" };
+        }, inspect: async () => "live", sessionExists: async () => true, find: async () => "absent",
+        send: async () => assert.fail("unexpected runner send") };
+      } });
+    if (publication === "blocked") {
+      await assert.rejects(run, error => {
+        assert.ok(error instanceof LiveReviewError);
+        const report = JSON.stringify(error.diagnostic);
+        assert.match(report, /waiting-human/);
+        assert.match(report, /"callback":"phase"/);
+        assert.match(report, /"command":"unknown","method":"unknown","outcome":"unknown"/);
+        assert.ok(!report.includes(auditInjection));
+        assert.match(report, /"command":"unsupported"|"outcome":"denied"/);
+        assert.ok(!report.includes(fakeCredential) && callbackToken && !report.includes(callbackToken));
+        return true;
+      });
+    } else {
+      const result = await run;
+      assert.equal(result.status, "completed");
+      assert.equal(result.reviewId, fixtureReviewId);
+      assert.equal(result.sandboxCleaned, true);
+    }
+    assert.ok(root && !existsSync(root));
+    assert.ok(cleaned);
+    assert.equal(git(f.target, "rev-parse", "HEAD"), before);
+    assert.equal(git(f.target, "status", "--porcelain"), "");
+  });
+}
 
 async function loopback(context: TestContext, handler: (req: IncomingMessage, res: ServerResponse) => void) {
   const server = createServer(handler);
