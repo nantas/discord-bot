@@ -461,8 +461,8 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       const preview = issue ? [
         `目标仓库 ${issue.targetRepository}`,
         `标题 ${issue.draft.title}`,
-        ...(issue.draft.labels?.length ? [`标签 ${issue.draft.labels.join("、")}`] : []),
         ...(issue.draft.initialStage ? [`初始阶段 ${issue.draft.initialStage}`] : []),
+        ...(issue.draft.labels?.length ? [`标签 ${issue.draft.labels.join("、")}`] : []),
         "", issue.draft.body,
       ].join("\n") : undefined;
       // Approval versions share one send receipt even when the first version changes destination.

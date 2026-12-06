@@ -165,7 +165,7 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 
 `execution` 和 `review` 主会话均可在 `EXEC`、`CONSULT` 或 `REVIEW` 主交付完成后提交反馈草案。反馈审批绑定当前事务、配置、目标仓和草案，源 Issue 或 PR 的生命周期变化不改变该草案的授权范围。批准、拒绝或修改意见都投递给原会话。批准后由该会话用原角色的 GitHub App 身份建单。拒绝后原会话跳过建单，照常提交 `completed` 和主交付。收到修改意见时先确认接收，再用新请求 ID 提交修改后的草案，直到收到决议。
 
-完成回调提交同一批准目标仓的 Issue URL（`https://github.com/owner/repo/issues/123`）时，控制面把该事务、Issue 编号、批准 ID 和时间写入 `issue_origin_links`，可按事务或 Issue 反查。每个仓使用当前已批准、已消费且有效的草案收据。证据应只包含一个可归属的目标 Issue URL，原事务的 GitHub Issue 不计入候选。该索引记录 Agent 回报的证据，无需 GitHub 对象订阅。
+完成回调提交同一批准目标仓的 Issue URL（`https://github.com/owner/repo/issues/123`）时，控制面把该事务、Issue 编号、批准 ID 和时间写入 `issue_origin_links`，可按事务或 Issue 反查。每个仓使用最近一份匹配且已消费的有效批准收据。仅因 runner 换代而失效的旧批准，在原会话已确认收到决议时仍可用于来源关联。证据应只包含一个可归属的目标 Issue URL，原事务的 GitHub Issue 不计入候选。该索引记录 Agent 回报的证据，无需 GitHub 对象订阅。
 
 ### Discord 工单查询
 

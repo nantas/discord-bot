@@ -3283,6 +3283,81 @@ test("issue-create callback delivers approval only for the current normalized dr
   assert.equal(f.reads, 0, "Discord approvals never query a synthetic GitHub object number");
 });
 
+for (const scenario of ["runner generation change", "later rejection of the same draft"] as const) {
+  test(`issue origin retains the acknowledged approval after ${scenario}`, async context => {
+    const f = fixture(context);
+    const { id, token } = await f.launch();
+    const post = await http(context, f);
+    const input = { scope: "issue-create", targetRepository: repository.fullName,
+      draft: { title: "Report a workflow issue", body: "Details of the workflow issue" }, handoff: { summary: "Review the feedback draft" } };
+    const first = await post("approvals", id, token, { ...input, requestId: "first-draft" });
+    assert.equal(first.status, 200);
+    await f.runtime.discordReply(first.body.approvalId, first.body.version, actor, { decision: "approve", evidence: "first-approved" });
+    await f.runtime.processOnce();
+    const delivery = f.messages.at(-1)!.message;
+    assert.equal(delivery.approvalId, first.body.approvalId);
+    assert.equal(delivery.generation, 1);
+    const checkpoint = await post("phase", id, token, { requestId: "checkpoint", approvalRequestId: delivery.requestId,
+      version: f.store.transaction(id)!.version, status: "running", phase: "Issue created", summary: "Issue created", checkpoint: "created-issue-73" });
+    assert.equal(checkpoint.status, 200);
+
+    if (scenario === "runner generation change") {
+      f.probe = "exited";
+      f.session = false;
+      await f.runtime.processOnce();
+      assert.equal(f.store.transaction(id)?.generation, 2);
+      assert.equal(f.store.transaction(id)?.checkpoint, "created-issue-73");
+      assert.equal(f.store.approval(first.body.approvalId)?.invalidated, "transaction_generation_changed");
+      assert.equal(f.launches.length, 2);
+    } else {
+      const later = await post("approvals", id, token, { ...input, requestId: "repeated-draft" });
+      assert.equal(later.status, 200);
+      assert.notEqual(later.body.approvalId, first.body.approvalId);
+      assert.equal(later.body.draftHash, first.body.draftHash);
+      await f.runtime.discordReply(later.body.approvalId, later.body.version, actor, { decision: "reject", evidence: "later-declined" });
+      await f.runtime.processOnce();
+      const rejection = f.messages.at(-1)!.message;
+      assert.equal(rejection.approvalId, later.body.approvalId);
+      const ack = await post("deliveries/ack", id, token, { requestId: "ack-rejection", approvalRequestId: rejection.requestId });
+      assert.equal(ack.status, 200);
+      assert.equal(f.store.approval(first.body.approvalId)?.invalidated, null);
+    }
+
+    const finished = await post("phase", id, f.launches.at(-1)!.token, { requestId: "completed", version: f.store.transaction(id)!.version,
+      status: "completed", phase: "Delivery complete", summary: "Completed delivery", handoff: { summary: "Feedback Issue created",
+        evidence: [{ label: "Created Issue", url: `https://github.com/${repository.fullName}/issues/73` }] } });
+    assert.equal(finished.status, 200, JSON.stringify(finished.body));
+    assert.deepEqual(f.store.issueOrigins({ targetRepository: repository.fullName, issueNumber: 73 }), [
+      { originTxId: id, targetRepository: repository.fullName, issueNumber: 73, approvalId: first.body.approvalId, createdAt: f.now },
+    ]);
+  });
+}
+
+test("issue-create approval card shows the initial stage with fifty maximum-length labels", async context => {
+  const discord = fakeDiscord();
+  const cards: ReturnType<typeof renderNoticePayload>[] = [];
+  const f = fixture(context, false, undefined, (store, config) => createDurablePresentation(store, config, {
+    ...discord.port,
+    async send(channel, message, nonce, signal) {
+      if (message.card?.notice.kind === "approval") cards.push(renderNoticePayload(message));
+      return discord.port.send(channel, message, nonce, signal);
+    },
+  }));
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  const labels = Array.from({ length: 50 }, (_, index) => `label-${String(index).padStart(2, "0")}`.padEnd(50, "x"));
+  const approval = await post("approvals", id, token, { requestId: "approval", scope: "issue-create", targetRepository: repository.fullName,
+    draft: { title: "Feedback with many labels", body: "Details of the workflow issue", labels, initialStage: "draft" },
+    handoff: { summary: "Review the feedback draft" } });
+  assert.equal(approval.status, 200);
+  await f.runtime.processOnce();
+  assert.equal(cards.length, 1);
+  const card = JSON.stringify(cards[0]);
+  assert.match(card, /"accent_color":16096779/);
+  assert.match(card, /标题 Feedback with many labels\\n初始阶段 draft\\n标签 label-00/);
+  assert.doesNotMatch(card, /label-49/);
+});
+
 test("delivery feedback approval wakes the same execution or review session and permits normal completion", async context => {
   for (const action of ["CONSULT", "EXEC", "REVIEW"] as const) {
     for (const decision of ["approve", "reject"] as const) await context.test(`${action} ${decision}`, async child => {

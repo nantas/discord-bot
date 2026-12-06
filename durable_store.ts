@@ -502,20 +502,28 @@ export class DurableStore {
       candidates.set(repository, numbers);
     }
     if (!candidates.size) return;
-    const approvals = this.events.db.prepare(`SELECT * FROM approvals WHERE transactionId = ? AND generation = ?
-      AND scope = 'issue-create' ORDER BY rowid DESC`).all(tx.transactionId, tx.generation);
+    const approvals = this.events.db.prepare(`SELECT * FROM approvals WHERE transactionId = ?
+      AND scope = 'issue-create' AND consumed_at IS NOT NULL ORDER BY rowid DESC`).all(tx.transactionId);
     for (const row of approvals) {
       const approval = this.readApproval(row)!;
-      const issue = approval.binding?.issue;
-      if (!issue) continue;
+      const binding = approval.binding;
+      if (!binding?.issue) continue;
+      const { issue, transactionVersion } = binding;
       const numbers = candidates.get(issue.targetRepository);
-      // Use the current draft for the target. Multiple Issue links leave the new Issue ambiguous.
-      candidates.delete(issue.targetRepository);
       const receipt = approval.receipt?.issueCreate;
-      if (numbers?.size !== 1 || approval.invalidated || row.consumed_at === null || approval.receipt?.decision !== "approve" ||
-        receipt?.approvalId !== approval.approvalId || receipt.targetRepository !== issue.targetRepository || receipt.draftHash !== issue.draftHash) continue;
+      if (numbers?.size !== 1 || approval.receipt?.decision !== "approve" || receipt?.approvalId !== approval.approvalId ||
+        receipt.transactionId !== tx.transactionId || receipt.generation !== approval.generation || receipt.version !== transactionVersion ||
+        receipt.targetRepository !== issue.targetRepository || receipt.draftHash !== issue.draftHash || receipt.initialStage !== issue.draft.initialStage) continue;
+      if (approval.invalidated) {
+        // Runner handoff revokes the old authorization. A worker ACK still establishes provenance for work done in that generation.
+        if (approval.invalidated !== "transaction_generation_changed" || approval.generation >= tx.generation || !this.get(
+          `SELECT 1 FROM transaction_effects WHERE key = ? AND CASE WHEN json_valid(receipt) THEN
+            json_extract(receipt, '$.transactionId') = ? AND json_extract(receipt, '$.generation') = ? AND json_extract(receipt, '$.role') = ? END`,
+          stableKey("approval-delivery", approval.approvalId), tx.transactionId, approval.generation, tx.role)) continue;
+      }
       this.run(`INSERT INTO issue_origin_links (approval_id, origin_tx_id, target_repository, issue_number, created_at)
         VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, approval.approvalId, tx.transactionId, issue.targetRepository, [...numbers][0], this.now());
+      candidates.delete(issue.targetRepository);
     }
   }
 
