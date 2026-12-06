@@ -375,6 +375,73 @@ test("Herdr semantic progress requires an advancing turn, more children, a new f
   }
 });
 
+test("finished child cleanup does not postpone the global progress deadline", async context => {
+  let children = ["child-a", "child-b"];
+  const f = fixture(context, false, (_, runner) => ({ ...runner,
+    async listInventory() { return { complete: true, terminals: [] }; },
+    inspectFromInventory() { return { state: "live", hcStatus: "working", turn: 1, activeChildren: 0, recentFinishedChildren: children }; },
+  }));
+  const { id } = await f.launch();
+  f.advance(1_000);
+  await f.runtime.processOnce();
+  const progressAt = f.now;
+  assert.equal(f.store.transaction(id)?.lastProgressAt, progressAt, "children already finished by the first poll count as progress");
+  f.advance(3_599_999);
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(id)?.status, "running");
+  children = ["child-b"];
+  f.advance(1);
+  await f.runtime.processOnce();
+  const tx = f.store.transaction(id)!;
+  assert.equal(tx.status, "waiting-human");
+  assert.equal(tx.waitingReason, "runner_progress_timeout");
+  assert.equal(counted(f), 0);
+  assert.equal(cleanupQueue(f).find(row => row.transactionId === id)?.mode, "close");
+});
+
+test("live Herdr baselines survive an outage and distinguish turn progress from the same turn and fewer finished children", async context => {
+  for (const scenario of ["advanced", "same", "shrunk"] as const) await context.test(scenario, async child => {
+    let available = true;
+    let turn = 9;
+    let children = ["child-a", "child-b"];
+    const f = fixture(child, false, (_, runner) => ({ ...runner,
+      async listInventory() { return available ? { complete: true, terminals: [] } : "unavailable"; },
+      inspectFromInventory() { return { state: "live", hcStatus: "working", turn, activeChildren: 1, recentFinishedChildren: children }; },
+    }));
+    const { id } = await f.launch();
+    f.advance(1_000);
+    await f.runtime.processOnce();
+    const progressAt = f.now;
+    const fields = () => select(f, `SELECT hc_state, hc_status, hc_turn, hc_active_children, hc_finished_children, hc_observed_at
+      FROM transactions WHERE transactionId = ?`, id)[0];
+    assert.equal(f.store.transaction(id)?.lastProgressAt, progressAt);
+    f.advance(3_599_999);
+    available = false;
+    await f.runtime.processOnce();
+    assert.equal(f.store.transaction(id)?.status, "running");
+    assert.equal(f.store.transaction(id)?.lastProgressAt, progressAt);
+    assert.deepEqual(fields(), { hc_state: "unavailable", hc_status: "working", hc_turn: "9", hc_active_children: 1,
+      hc_finished_children: '["child-a","child-b"]', hc_observed_at: f.now });
+    available = true;
+    if (scenario === "advanced") turn = 10;
+    if (scenario === "shrunk") children = ["child-b"];
+    f.advance(1);
+    await f.runtime.processOnce();
+    const tx = f.store.transaction(id)!;
+    assert.equal(fields().hc_state, "live");
+    assert.equal(fields().hc_turn, String(turn));
+    if (scenario === "advanced") {
+      assert.equal(tx.status, "running");
+      assert.equal(tx.lastProgressAt, f.now);
+      assert.equal(counted(f), 1);
+    } else {
+      assert.equal(tx.status, "waiting-human");
+      assert.equal(tx.waitingReason, "runner_progress_timeout");
+      assert.equal(counted(f), 0);
+    }
+  });
+});
+
 test("bound runners halt at the global progress deadline during persistent Herdr inventory loss", async context => {
   for (const failure of ["unavailable", "incomplete"] as const) await context.test(failure, async child => {
     const f = fixture(child, false, (_, runner) => ({ ...runner,

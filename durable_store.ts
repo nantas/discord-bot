@@ -800,26 +800,36 @@ export class DurableStore {
   }
 
   recordRunnerObservation(tx: Transaction, obs: RunnerObservation) {
-    const live = obs.state === "live" ? obs : undefined;
     const state = obs.state === "missing" && !obs.inventoryComplete ? "missing-incomplete" : obs.state;
-    const status = live?.hcStatus ?? null;
-    const turn = live?.turn === undefined ? null : String(live.turn);
-    const numberedTurn = turn !== null && /^\d+$/.test(turn) && Number.isSafeInteger(Number(turn)) ? Number(turn) : null;
-    const children = live?.activeChildren ?? null;
-    const finished = live ? JSON.stringify(live.recentFinishedChildren) : null;
+    const binding = [tx.transactionId, tx.generation, tx.version] as const;
+    const running = "transactionId = ? AND generation = ? AND version = ? AND status = 'running'";
     const now = this.now();
-    this.run(`UPDATE transactions SET hc_state = ?, hc_status = ?, hc_turn = ?, hc_active_children = ?, hc_finished_children = ?,
-      hc_observed_at = ?, last_progress_at = CASE WHEN ? = 'live' AND
-        ((hc_status IS NOT NULL AND hc_status <> 'working' AND ? = 'working') OR
-         (hc_turn <> '' AND hc_turn NOT GLOB '*[^0-9]*' AND ? > CAST(hc_turn AS INTEGER)) OR
-         (? > coalesce(hc_active_children, 0)) OR
-         (? <> '[]' AND coalesce(hc_finished_children, '[]') IS NOT ?))
-        THEN ? ELSE last_progress_at END
-      WHERE transactionId = ? AND generation = ? AND version = ? AND status = 'running' AND
-        (hc_state IS NOT ? OR hc_status IS NOT ? OR hc_turn IS NOT ? OR hc_active_children IS NOT ? OR hc_finished_children IS NOT ?)`,
-    state, status, turn, children, finished, now, state, status, numberedTurn, children, finished, finished, now,
-    tx.transactionId, tx.generation, tx.version, state, status, turn, children, finished);
-    return this.transaction(tx.transactionId)!;
+    if (obs.state !== "live") {
+      // Keep the binding's last live baseline across unavailable or incomplete observations.
+      this.run(`UPDATE transactions SET hc_state = ?, hc_observed_at = ? WHERE ${running} AND hc_state IS NOT ?`,
+        state, now, ...binding, state);
+      return this.transaction(tx.transactionId)!;
+    }
+    const { hcStatus, activeChildren, recentFinishedChildren } = obs;
+    const turn = obs.turn === undefined ? null : String(obs.turn);
+    const numberedTurn = turn !== null && /^\d+$/.test(turn) && Number.isSafeInteger(Number(turn)) ? Number(turn) : null;
+    const finished = JSON.stringify(recentFinishedChildren);
+    return this.events.atomic(() => {
+      const previous = this.get(`SELECT hc_finished_children FROM transactions WHERE ${running}`, ...binding)?.hc_finished_children;
+      const previousFinished = new Set<string>(previous == null ? [] : decode<string[]>(previous));
+      const childFinished = recentFinishedChildren.some(id => !previousFinished.has(id));
+      this.run(`UPDATE transactions SET hc_state = 'live', hc_status = ?, hc_turn = ?, hc_active_children = ?, hc_finished_children = ?,
+        hc_observed_at = ?, last_progress_at = CASE WHEN
+          (hc_status IS NOT NULL AND hc_status <> 'working' AND ? = 'working') OR
+          (hc_turn <> '' AND hc_turn NOT GLOB '*[^0-9]*' AND ? > CAST(hc_turn AS INTEGER)) OR
+          (? > coalesce(hc_active_children, 0)) OR ?
+          THEN ? ELSE last_progress_at END
+        WHERE ${running} AND
+          (hc_state IS NOT 'live' OR hc_status IS NOT ? OR hc_turn IS NOT ? OR hc_active_children IS NOT ? OR hc_finished_children IS NOT ?)`,
+      hcStatus, turn, activeChildren, finished, now, hcStatus, numberedTurn, activeChildren, Number(childFinished), now,
+      ...binding, hcStatus, turn, activeChildren, finished);
+      return this.transaction(tx.transactionId)!;
+    });
   }
 
   recordStall(tx: Transaction, reason: LifecycleState["stallReason"], since: number | null) {

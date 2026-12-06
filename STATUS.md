@@ -2,6 +2,8 @@
 
 ## 当前状态
 
+[#64](https://github.com/nantas/discord-bot/issues/64) 的修复分支将持久事务与 Herdr 终端生命周期解耦，仅运行事务占用执行槽位。控制台显示槽位与停滞明细，`e2e-verify.mjs health` 在全部执行槽位被停滞事务占满时返回不健康。上线后核对槽位占用和停滞持有者，检查未结算启动回执能否恢复绑定，再复核 `t25y`、`t2c4` 等上线前遗留终端的归属与状态，按回收流程清理仍滞留的终端。 [Herdr 终端回收](docs/architecture/control-execution-protocol.md#herdr-终端回收)
+
 [#42](https://github.com/nantas/discord-bot/issues/42) 的修复分支已支持 Discord 对话派单卡片返回原主频道或可用的原线程，首次发送可引用原消息，标题显示动作和短句。来源失效时按工作流播报配置投递，GitHub Webhook 通知继续使用该配置。 [通知投影协议](docs/architecture/control-execution-protocol.md#discord-通知投影与交互)
 
 [#45](https://github.com/nantas/discord-bot/issues/45) 已随 PR #47 合入 `main`（`73ec5b2`）。Durable Agent 创建和校验工作树、启动 Pi Lead 时统一剥离继承的 Git 路由环境变量，避免操作误指向其他工作区。 [PR #47](https://github.com/nantas/discord-bot/pull/47)
