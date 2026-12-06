@@ -262,6 +262,59 @@ test("authorized GitHub calls fail before fetching when redaction configuration 
   assert.deepEqual(f.requests, []);
 });
 
+test("list_issues redacts credentials rotated during both the issue list and Stage requests", async () => {
+  const listCredential = "synthetic-list-credential";
+  const stageCredential = "synthetic-stage-credential";
+  const titlePadding = "x".repeat(218);
+  let currentSecrets = [secret];
+  const f = fixture(async input => {
+    if (new URL(String(input)).pathname.endsWith("/issue-field-values")) {
+      currentSecrets = [stageCredential];
+      return Response.json([field(`${secret} ${stageCredential}`)]);
+    }
+    currentSecrets = [listCredential];
+    return Response.json([{ ...issue(1), title: `${secret} ${titlePadding} ${listCredential}`, user: { login: stageCredential } }]);
+  }, { issueStageField: () => "Workflow Stage" }, () => currentSecrets);
+
+  const { data, raw } = read(await f.call("list_issues", { repo }));
+  assert.equal(f.requests.length, 2);
+  assert.equal(data.items[0].title, `[REDACTED] ${titlePadding} [REDACTED]`);
+  assert.equal(data.items[0].author, "[REDACTED]");
+  assert.equal(data.items[0].stage, "[REDACTED] [REDACTED]");
+  for (const credential of [secret, listCredential, stageCredential]) assert.ok(!raw.includes(credential));
+});
+
+for (const outage of ["issue list fetch", "Stage fetch", "Stage fetch with recovery"]) {
+  test(`list_issues fails closed when redaction configuration goes offline during ${outage}`, async () => {
+    let currentSecrets: ReturnType<BucketSecrets> = [secret];
+    let sawUnavailable = false;
+    const f = fixture(async input => {
+      if (new URL(String(input)).pathname.endsWith("/issue-field-values")) {
+        currentSecrets = undefined;
+        return Response.json([field("private Stage value")]);
+      }
+      if (outage === "issue list fetch") currentSecrets = undefined;
+      return Response.json([issue(1)]);
+    }, { issueStageField: () => outage === "issue list fetch" ? undefined : "Workflow Stage" }, () => {
+      const configured = currentSecrets;
+      if (!configured && outage === "Stage fetch with recovery") {
+        sawUnavailable = true;
+        currentSecrets = [secret];
+      }
+      return configured;
+    });
+
+    const result = await f.call("list_issues", { repo });
+    assert.equal(f.requests.length, outage === "issue list fetch" ? 1 : 2);
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.output, [{ type: "text", text: "脱敏配置不可用，已拒绝输出 GitHub 数据。" }]);
+    if (outage === "Stage fetch with recovery") {
+      assert.ok(sawUnavailable);
+      assert.deepEqual(currentSecrets, [secret]);
+    }
+  });
+}
+
 test("list_issues and get_issue preserve all valid labels, including the 31st label", async () => {
   const expected = [...Array.from({ length: 30 }, (_, index) => `label-${index + 1}`), "type:requirement"];
   const item = { ...issue(1), labels: expected.map((name, index) => index % 2 === 0 ? { name: ` ${name} ` } : ` ${name} `) };

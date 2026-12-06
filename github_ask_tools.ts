@@ -298,11 +298,19 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
           const signal = requestContext.abortSignal!;
           if (!await authorize(api, requestContext, name, repository)) return inactive();
           signal.throwIfAborted();
-          const knownSecrets = secrets();
-          if (!knownSecrets) return toolResult("脱敏配置不可用，已拒绝输出 GitHub 数据。", true);
-          const activeSecrets = token ? [...knownSecrets, token] : knownSecrets;
+          const initialSecrets = secrets();
+          if (!initialSecrets) return toolResult("脱敏配置不可用，已拒绝输出 GitHub 数据。", true);
+          let secretsUnavailable = false;
+          const resolveSecrets = () => {
+            const current = secrets();
+            if (!current) {
+              secretsUnavailable = true;
+              return;
+            }
+            return token ? [...initialSecrets, ...current, token] : [...initialSecrets, ...current];
+          };
           const text: ProjectText = (value, limit) => typeof value === "string"
-            ? githubText(redactBucketText(value, activeSecrets), limit, token) : undefined;
+            ? githubText(redactBucketText(value, resolveSecrets()), limit, token) : undefined;
           const object = "number" in toolArgs ? toolArgs : undefined;
           const base = `https://github.com/${repository}`;
           const collection = isIssue ? "issues" : "pulls";
@@ -323,16 +331,16 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
           }
           const payload = await readGitHubJson(response.body, requestContext);
           signal.throwIfAborted();
-          let output: string | undefined;
-          if (list) {
-            const result = await projectList(payload, list, isIssue, response, url, base, stageField, requestContext, text);
-            if (result) output = encodeList(result, activeSecrets);
-          } else if (object) {
-            const result = files ? projectFiles(payload, `${base}/pull/${object.number}/files`, response, text)
+          const listResult = list ? await projectList(payload, list, isIssue, response, url, base, stageField, requestContext, text) : undefined;
+          let objectResult;
+          if (object) {
+            objectResult = files ? projectFiles(payload, `${base}/pull/${object.number}/files`, response, text)
               : await projectObject(payload, name, object.number, url, base, stageField, requestContext, text);
-            if (result) output = encode(result, activeSecrets);
           }
           turnContext.abortSignal?.throwIfAborted();
+          const finalSecrets = resolveSecrets();
+          if (secretsUnavailable || !finalSecrets) return toolResult("脱敏配置不可用，已拒绝输出 GitHub 数据。", true);
+          const output = listResult ? encodeList(listResult, finalSecrets) : objectResult && encode(objectResult, finalSecrets);
           if (!output || Buffer.byteLength(output) > outputByteLimit) return toolResult("GitHub 返回的数据无法核实或超过大小上限。", true);
           return toolResult(output);
         } catch {
