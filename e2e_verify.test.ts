@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 // @ts-expect-error The standalone CLI uses native ESM JavaScript.
-import { cleanup, health, isolated, main, observe, observeMarkdown, preflight, redact, rollout } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
+import { audit, auditMarkdown, cleanup, health, isolated, main, observe, observeMarkdown, preflight, redact, rollout } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 
 const cli = new URL("./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs", import.meta.url);
 const protocolPath = ".agents/skills/fixture-domain/bot-protocol.md";
@@ -24,6 +24,21 @@ function temporary(context: TestContext) {
 function git(cwd: string, ...args: string[]) {
   return execFileSync("git", ["-c", "user.name=Verification Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", ...args],
     { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trimEnd();
+}
+
+function worktreeRemovalFixture(directory: string) {
+  const path = join(directory, "wt-safe-remove.sh");
+  writeFileSync(path, `#!/bin/sh
+set -eu
+branch="$2"
+test "$3" = --target
+git merge-base --is-ancestor "refs/heads/$branch" "$4"
+if test "$1" = --apply; then
+  git worktree remove -- "../\${branch#*/}"
+  git branch -d -- "$branch"
+fi
+`, { mode: 0o700 });
+  return path;
 }
 
 function onboardingFixture(context: TestContext) {
@@ -337,6 +352,172 @@ test("health probes snapshot and promptly disconnects SSE, emitting only safe st
   assert.equal((await health(options)).healthy, true);
 });
 
+test("audit reconciles terminals and unfinished transactions using only the Herdr list and snapshot", async () => {
+  const runningId = "111111111111" + "a".repeat(52);
+  const parkedId = "222222222222" + "b".repeat(52);
+  const transactions = [
+    { transactionId: runningId, status: "running", repository: "example/repo", objectKind: "pull_request", objectNumber: 4,
+      phase: "review", hcState: "live", hcStatus: "done", stalledSince: 1200, stallReason: `secret=${credential}` },
+    { transactionId: parkedId, status: "waiting-human", phase: "handoff", waitingReason: `Worktree ${localPath}`,
+      summary: privateText, checkpoint: privateText },
+    { shortId: "approval", status: "waiting-approval", waitingReason: `Bearer ${token}` },
+    { shortId: "external", status: "waiting-external", waitingReason: "Waiting on upstream" },
+    { shortId: "queued", status: "queued", queuePosition: 2, queueBlockReason: "global_limit", terminal: "queued-terminal" },
+    { shortId: "closed", status: "completed", terminalName: "durable-completed" },
+    { shortId: "cancelled", status: "cancelled", terminalName: "durable-cancelled" },
+  ];
+  const terminals = [
+    { address: "live", name: "durable-working", state: "live", status: "working" },
+    { address: "parent", name: "durable-parent", state: "live", status: "done" },
+    { address: "child", parent: "parent", name: "helper", state: "live" },
+    { address: "stalled", name: "durable-effect-key", state: "live", status: "done" },
+    { address: "old-child", parent: "stalled", name: "helper", state: "finished" },
+    { address: "parked", cwd: `/Users/fake/projects/durable-${parkedId.slice(0, 12)}/subdir`, state: "live", status: "done" },
+    { address: "absent", name: "durable-unmatched", state: "live", status: "idle" },
+    { address: "completed", name: "durable-completed", state: "live", status: "done" },
+    { address: "cancelled", name: "durable-cancelled", state: "live", status: "done" },
+    { address: "finished", name: `durable-${credential}`, state: "finished" },
+    { address: "queued-terminal", name: "durable-queued", state: "live", status: "done" },
+    { address: "unexpected", name: "durable-unexpected", state: "unrecognized" },
+  ];
+  const calls: string[] = [];
+  const dependencies = {
+    exec: async (file: string, args: string[]) => {
+      assert.deepEqual([file, ...args], ["hc", "ls", "--all", "--json"]);
+      calls.push("hc");
+      return { code: 0, stdout: JSON.stringify({ terminals }) };
+    },
+    fetcher: async (url: URL, options: RequestInit) => {
+      assert.equal(url.href, "http://127.0.0.1:7444/v1/view/snapshot");
+      assert.equal(options.method ?? "GET", "GET");
+      assert.equal(options.body, undefined);
+      calls.push("snapshot");
+      return Response.json({ transactions, slots: { used: 1, limit: 1, consultUsed: 0, consultLimit: 1, stalledCount: 1,
+        holders: [{ transactionId: runningId, terminal: "stalled", stalledSince: 1200, stallReason: `Bearer ${slack}` }] },
+      privateTranscript: privateText });
+    },
+  };
+  const result = await audit({ baseUrl: "http://127.0.0.1:7444", ...dependencies });
+  assert.deepEqual(calls.sort(), ["hc", "snapshot"]);
+  assert.equal(result.hcAvailable, true);
+  assert.equal(result.slots.allSlotsStalled, true);
+  assert.deepEqual(result.warnings.map((warning: { type: string }) => warning.type), ["stalledSlotHolder", "allSlotsStalled"]);
+  assert.deepEqual(Object.fromEntries(result.durableTerminals.map((row: { address: string; classification: string }) => [row.address, row.classification])), {
+    live: "active", parent: "active", stalled: "stalled_running", parked: "reclaimable_parked", absent: "reclaimable_parked",
+    completed: "reclaimable_parked", cancelled: "reclaimable_parked", finished: "reclaimable_finished", "queued-terminal": "unknown", unexpected: "unknown",
+  });
+  const parent = result.durableTerminals.find((row: { address: string }) => row.address === "parent");
+  assert.equal(parent.status, "done");
+  assert.equal(parent.activeChildrenCount, 1);
+  assert.equal(result.durableTerminals.find((row: { address: string }) => row.address === "stalled").activeChildrenCount, 0);
+  const unfinished = result.unfinishedTransactions;
+  assert.deepEqual(Object.fromEntries(Object.entries(unfinished).map(([group, rows]) => [group, (rows as { shortId: string }[]).map(row => row.shortId)])), {
+    waitingHuman: ["222222222222"], waitingApproval: ["approval"], waitingExternal: ["external"], running: ["111111111111"], queued: ["queued"],
+  });
+  assert.deepEqual(unfinished.running[0], { shortId: "111111111111", repository: "example/repo", objectKind: "pull_request", objectNumber: 4,
+    status: "running", phase: "review", waitingReason: null, queuePosition: null, queueBlockReason: null, hcState: "live", hcStatus: "done",
+    stalledSince: 1200, stallReason: "[REDACTED]", terminal: "stalled" });
+  assert.equal(unfinished.waitingHuman[0].terminal, "parked");
+  assert.equal(unfinished.waitingHuman[0].waitingReason, "Worktree [LOCAL PATH]");
+  assert.equal(unfinished.queued[0].queuePosition, 2);
+  assert.equal(unfinished.queued[0].queueBlockReason, "global_limit");
+  const markdown = auditMarkdown(result);
+  assert.match(markdown, /执行槽 1\/1.*停滞 1/);
+  assert.match(markdown, /\| parent \| durable-parent \| live \| done \| 1 \| active \|/);
+  assert.match(markdown, /#### waiting-human \(1\)/);
+  assert.match(markdown, /2 · global\\_limit/);
+  for (const value of [JSON.stringify(result), markdown]) {
+    for (const secret of [credential, token, slack, localPath, privateText, "/Users/fake", "cwd", "checkpoint"]) {
+      assert.ok(!value.includes(secret), `an unapproved audit field or value was present: ${secret}`);
+    }
+    assert.match(value, /REDACTED/);
+    assert.match(value, /LOCAL PATH/);
+  }
+  const cliResult = await main(["audit", "--base-url", "http://127.0.0.1:7444", "--markdown"], dependencies);
+  assert.deepEqual(cliResult, { code: 0, output: markdown });
+  assert.equal((await main(["audit", "--apply"], dependencies)).code, 1);
+});
+
+test("audit retains a running slot holder outside the snapshot transaction window", async () => {
+  const transactionId = "123456789abc" + "d".repeat(52);
+  const result = await audit({
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [{ address: "holder", name: "durable-effect", state: "live", status: "done" }] }) }),
+    fetcher: async () => Response.json({
+      transactions: Array.from({ length: 100 }, (_, i) => ({ shortId: `queued-${i}`, status: "queued" })),
+      slots: { used: 1, limit: 2, holders: [{ transactionId, terminal: "holder", phase: "review", hcStatus: "done" }] },
+    }),
+  });
+  assert.deepEqual(result.durableTerminals.map(({ classification, shortId }: { classification: string; shortId: string }) => ({ classification, shortId })),
+    [{ classification: "stalled_running", shortId: "123456789abc" }]);
+  const [holder] = result.unfinishedTransactions.running;
+  assert.deepEqual([holder.shortId, holder.status, holder.phase, holder.terminal], ["123456789abc", "running", "review", "holder"]);
+  assert.equal(result.unfinishedTransactions.queued.length, 100);
+});
+
+test("audit denies reclaimable classifications to finished and live terminals with conflicting bindings", async () => {
+  const terminals = [
+    { address: "finished", name: "durable-222222222222", state: "finished" },
+    { address: "live", name: "durable-444444444444", state: "live", status: "working" },
+  ];
+  const result = await audit({
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals }) }),
+    fetcher: async () => Response.json({ transactions: [
+      { shortId: "111111111111", terminal: "finished", status: "completed" },
+      { shortId: "222222222222", status: "waiting-human" },
+      { shortId: "333333333333", terminal: "live", status: "running" },
+      { shortId: "444444444444", status: "cancelled" },
+    ] }),
+  });
+  assert.deepEqual(result.durableTerminals.map(({ classification, shortId }: { classification: string; shortId: string | null }) => [classification, shortId]),
+    [["unknown", null], ["unknown", null]]);
+  assert.deepEqual(result.warnings.map((warning: { type: string }) => warning.type), ["terminalBindingConflict", "terminalBindingConflict"]);
+  assert.match(auditMarkdown(result), /终端 finished 的事务归属存在冲突/);
+});
+
+test("audit redacts paths with parentheses and pipes without changing the Markdown columns", async () => {
+  for (const path of ["/Users/example/Work (archive)/private-note.md", "/Users/example/Work|archive/private-note.md",
+    "/tmp/Work|archive/private-note.md"]) {
+    const dependencies = {
+      exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [
+        { address: "named", name: `durable-example ${path}`, cwd: path, state: "live", status: "idle" },
+        { address: "workspace", cwd: `${path}/durable-222222222222`, state: "finished" },
+      ] }) }),
+      fetcher: async () => Response.json({ transactions: [
+        { shortId: "222222222222", status: "waiting-human", repository: "fixture|repo", phase: `Phase ${path}`, waitingReason: `Review ${path}` },
+      ] }),
+    };
+    const result = await audit(dependencies);
+    assert.equal(result.durableTerminals[0].name, "durable-example [LOCAL PATH]");
+    assert.equal(result.durableTerminals[1].shortId, "222222222222");
+    assert.equal(result.unfinishedTransactions.waitingHuman[0].phase, "Phase [LOCAL PATH]");
+    assert.equal(result.unfinishedTransactions.waitingHuman[0].waitingReason, "Review [LOCAL PATH]");
+    const markdown = auditMarkdown(result);
+    const cliJson = await main(["audit"], dependencies);
+    assert.equal(cliJson.code, 0);
+    for (const output of [JSON.stringify(result), cliJson.output, markdown]) {
+      assert.doesNotMatch(output, /private-note\.md|\/Users\/example|\/tmp\/Work|archive/);
+      assert.match(output, /LOCAL PATH/);
+    }
+    const tableRows = markdown.split("\n").filter((line: string) => line.startsWith("|"));
+    assert.deepEqual(tableRows.map((line: string) => (line.match(/(?<!\\)\|/g) ?? []).length), [9, 9, 9, 9, 8, 8, 8]);
+    assert.match(tableRows[6], /fixture\\\|repo \| Phase .* \| Review .* \|/);
+  }
+});
+
+test("audit keeps the ledger visible when the Herdr command fails or its JSON is invalid", async () => {
+  const fetcher = async () => Response.json({ transactions: [{ status: "queued", shortId: "still-visible" }] });
+  for (const exec of [async () => ({ code: 1, stdout: credential }), async () => ({ code: 0, stdout: `invalid ${credential}` }),
+    async () => ({ code: 0, stdout: JSON.stringify({ terminals: [null] }) }), async () => { throw new Error(credential); }]) {
+    const result = await audit({ exec, fetcher });
+    assert.equal(result.hcAvailable, false);
+    assert.deepEqual(result.durableTerminals, []);
+    assert.deepEqual(result.warnings.map((warning: { type: string }) => warning.type), ["hcUnavailable"]);
+    assert.equal(result.unfinishedTransactions.queued[0].shortId, "still-visible");
+    assert.match(auditMarkdown(result), /Herdr 清单不可用/);
+    assert.ok(!JSON.stringify(result).includes(credential));
+  }
+});
+
 test("rollout retries failed dependency installation before touching the LaunchAgent", { timeout: 15_000 }, async context => {
   const repoRoot = realpathSync(temporary(context));
   const stampFile = join(repoRoot, ".git/e2e-verify-npm-ci.sha256");
@@ -440,16 +621,21 @@ test("cleanup check delegates merged worktrees without extra files, reports bloc
   git(root, "branch", "release", "feat/unmerged");
   git(root, "branch", "dev");
   const maintenance = add("long-lived");
-  await assert.rejects(cleanup({ repoRoot: root, target: "release" }), /cleanup target must be refs\/heads\/main/);
+  await assert.rejects(cleanup({ repoRoot: root, target: "release" }), /cleanup target must be origin\/main or main/);
+  await assert.rejects(cleanup({ repoRoot: root, target: "refs/heads/main" }), /cleanup target must be origin\/main or main/);
+  await assert.rejects(cleanup({ repoRoot: root }), /could not resolve origin\/main/);
   const delegates: string[][] = [];
   const removalScript = "/fixture/wt-safe-remove.sh";
-  const result = await cleanup({ repoRoot: root, removalScript, exec: async (file: string, args: string[], options: { cwd: string }) => {
+  const checked = await main(["cleanup", "--check", "--target", "main", "--repo-root", root], { removalScript, exec: async (file: string, args: string[], options: { cwd: string }) => {
     if (file === removalScript) { delegates.push(args); return { code: 0, stdout: "STATUS=READY\n" }; }
     assert.equal(file, "git");
     try { return { code: 0, stdout: git(options.cwd, ...args) }; }
     catch (error) { return { code: (error as { status: number }).status, stdout: "" }; }
   } });
+  assert.equal(checked.code, 0);
+  const result = JSON.parse(checked.output);
   assert.equal(result.applied, false);
+  assert.equal(result.target, "refs/heads/main");
   assert.deepEqual(delegates, [["--check", "feat/merged", "--target", "refs/heads/main"]]);
   assert.deepEqual(Object.fromEntries(result.worktrees.map(({ branch, status }: { branch: string; status: string }) => [branch, status])),
     { "feat/merged": "ready", "feat/extra": "blocked", "fix/untracked": "blocked", "feat/unmerged": "unmerged" });
@@ -458,6 +644,281 @@ test("cleanup check delegates merged worktrees without extra files, reports bloc
   assert.equal(git(root, "rev-parse", "fix/unattached"), git(root, "rev-parse", "main"));
   assert.equal(git(root, "rev-parse", "dev"), git(root, "rev-parse", "main"));
 });
+
+test("cleanup uses origin/main when local main is behind and deletes only proven unattached branches", async context => {
+  const tmp = temporary(context);
+  const root = join(tmp, "primary");
+  mkdirSync(root);
+  git(root, "init", "-qb", "main");
+  git(root, "commit", "--allow-empty", "-qm", "Initial fixture");
+  const initial = git(root, "rev-parse", "main");
+  const merged = join(tmp, "merged");
+  git(root, "worktree", "add", "-qb", "feat/merged", merged);
+  git(merged, "commit", "--allow-empty", "-qm", "Merged remotely");
+  git(root, "update-ref", "refs/remotes/origin/main", "feat/merged");
+  git(root, "branch", "fix/remote-only", "feat/merged");
+  git(root, "branch", "fix/local-only-check", "main");
+  const unmerged = join(tmp, "unmerged");
+  git(root, "worktree", "add", "-qb", "fix/unmerged", unmerged);
+  git(unmerged, "commit", "--allow-empty", "-qm", "Unmerged fixture");
+  git(root, "branch", "feat/unmerged-detached", "fix/unmerged");
+  const dirty = join(tmp, "dirty");
+  git(root, "worktree", "add", "-qb", "feat/dirty", dirty, "origin/main");
+  writeFileSync(join(dirty, "keep"), "operator data");
+  const removalScript = "/fixture/wt-safe-remove.sh";
+  const calls: string[][] = [];
+  const exec = async (file: string, args: string[], options: { cwd: string }) => {
+    assert.equal(options.cwd, realpathSync(root));
+    calls.push([file, ...args]);
+    if (file === removalScript) return { code: 0, stdout: "STATUS=READY\n" };
+    assert.equal(file, "git");
+    try { return { code: 0, stdout: git(options.cwd, ...args) }; }
+    catch (error) { return { code: (error as { status: number }).status, stdout: "" }; }
+  };
+  const check = await cleanup({ repoRoot: realpathSync(root), removalScript, exec });
+  assert.equal(check.target, "refs/remotes/origin/main");
+  assert.deepEqual(calls.filter(([file]) => file === removalScript), [[removalScript, "--check", "feat/merged", "--target", "refs/remotes/origin/main"]]);
+  assert.ok(!calls.some(call => call.slice(-4).join(" ").startsWith("branch -d -- ")));
+  assert.deepEqual(check.branches, [{ branch: "fix/local-only-check", status: "ready" }, { branch: "fix/remote-only", status: "ready" }]);
+  assert.equal(check.worktrees.find((row: { branch: string }) => row.branch === "fix/unmerged").status, "unmerged");
+  const local = await cleanup({ apply: true, target: "main", repoRoot: realpathSync(root), removalScript, exec });
+  assert.deepEqual(local.branches, [{ branch: "fix/local-only-check", status: "removed" }]);
+  assert.ok(calls.some(call => call.includes("remote.__e2e_verify_cleanup_target__.fetch=+refs/heads/main:refs/heads/main") &&
+    call.slice(-4).join(" ") === "branch -d -- fix/local-only-check"));
+  calls.length = 0;
+  const applied = await cleanup({ apply: true, repoRoot: realpathSync(root), removalScript, exec });
+  assert.deepEqual(applied.branches, [{ branch: "fix/remote-only", status: "removed" }]);
+  assert.deepEqual(calls.filter(([file]) => file === removalScript), [[removalScript, "--apply", "feat/merged", "--target", "refs/remotes/origin/main"]]);
+  const remoteTip = git(root, "rev-parse", "origin/main");
+  const proof = calls.findIndex(call => call.slice(-4).join(" ") === `merge-base --is-ancestor ${remoteTip} refs/remotes/origin/main`);
+  const deletion = calls.findIndex(call => call.slice(-4).join(" ") === "branch -d -- fix/remote-only");
+  assert.ok(proof >= 0 && deletion > proof);
+  assert.equal(applied.worktrees.find((row: { branch: string }) => row.branch === "feat/dirty").status, "blocked");
+  assert.equal(git(root, "rev-parse", "main"), initial);
+  assert.equal(git(root, "branch", "--list", "fix/remote-only"), "");
+  assert.equal(git(root, "rev-parse", "feat/unmerged-detached"), git(root, "rev-parse", "fix/unmerged"));
+  assert.equal(readFileSync(join(dirty, "keep"), "utf8"), "operator data");
+  await assert.rejects(cleanup({ apply: true, repoRoot: merged, removalScript }), /repo-root must be the primary checkout/);
+  writeFileSync(join(root, "operator-file"), "operator data");
+  await assert.rejects(cleanup({ apply: true, repoRoot: root, removalScript }), /cleanup requires a clean primary main checkout/);
+});
+
+test("cleanup preserves an unattached branch advanced after its tip passes the ancestry check", async context => {
+  const root = realpathSync(temporary(context));
+  git(root, "init", "-qb", "main");
+  git(root, "commit", "--allow-empty", "-qm", "Initial fixture");
+  const ref = "refs/heads/feat/advancing";
+  const originalTip = git(root, "rev-parse", "HEAD");
+  git(root, "update-ref", "refs/remotes/origin/main", originalTip);
+  git(root, "update-ref", ref, originalTip);
+  git(root, "commit", "--allow-empty", "-qm", "Commit on local main only");
+  const newTip = git(root, "rev-parse", "HEAD");
+  let advanced = false;
+  const result = await cleanup({ apply: true, repoRoot: root, exec: async (file: string, args: string[], options: { cwd: string }) => {
+    assert.equal(file, "git");
+    if (args.slice(-4).join(" ") === "branch -d -- feat/advancing") {
+      git(root, "update-ref", ref, newTip, originalTip);
+      advanced = true;
+    }
+    try { return { code: 0, stdout: git(options.cwd, ...args) }; }
+    catch (error) { return { code: (error as { status: number }).status, stdout: "" }; }
+  } });
+  assert.equal(advanced, true);
+  assert.deepEqual(result.branches, [{ branch: "feat/advancing", status: "blocked", reason: "git refused branch deletion against the verified target" }]);
+  assert.equal(git(root, "rev-parse", ref), newTip);
+});
+
+test("cleanup preserves a branch checked out in another worktree just before Git deletion", async context => {
+  const tmp = realpathSync(temporary(context));
+  const root = join(tmp, "primary");
+  const concurrent = join(tmp, "concurrent");
+  mkdirSync(root);
+  git(root, "init", "-qb", "main");
+  git(root, "commit", "--allow-empty", "-qm", "Initial fixture");
+  const tip = git(root, "rev-parse", "HEAD");
+  git(root, "update-ref", "refs/remotes/origin/main", tip);
+  git(root, "branch", "feat/checkout-race");
+  git(root, "worktree", "add", "--detach", concurrent, tip);
+  let checkedOut = false;
+  const result = await cleanup({ apply: true, repoRoot: root, exec: async (file: string, args: string[], options: { cwd: string }) => {
+    assert.equal(file, "git");
+    const deleting = args.slice(-4).join(" ") === "branch -d -- feat/checkout-race";
+    if (deleting) {
+      git(concurrent, "switch", "feat/checkout-race");
+      checkedOut = true;
+    }
+    try { return { code: 0, stdout: git(options.cwd, ...args) }; }
+    catch (error) {
+      if (deleting) assert.match((error as { stderr: string }).stderr, /used by worktree/);
+      return { code: (error as { status: number }).status, stdout: "" };
+    }
+  } });
+  assert.equal(checkedOut, true);
+  assert.deepEqual(result.branches, [{ branch: "feat/checkout-race", status: "blocked", reason: "git refused branch deletion against the verified target" }]);
+  assert.equal(git(concurrent, "symbolic-ref", "HEAD"), "refs/heads/feat/checkout-race");
+  assert.equal(git(concurrent, "rev-parse", "HEAD"), tip);
+});
+
+test("cleanup blocks branch names with equals signs", async context => {
+  const root = realpathSync(temporary(context));
+  git(root, "init", "-qb", "main");
+  git(root, "commit", "--allow-empty", "-qm", "Initial fixture");
+  const tip = git(root, "rev-parse", "HEAD");
+  git(root, "update-ref", "refs/remotes/origin/main", tip);
+  git(root, "branch", "feat/equals=sign");
+  const result = await cleanup({ apply: true, repoRoot: root });
+  assert.deepEqual(result.branches, [{ branch: "feat/equals=sign", status: "blocked", reason: "branch name contains an equals sign" }]);
+  assert.equal(git(root, "rev-parse", "refs/heads/feat/equals=sign"), tip);
+});
+
+test("cleanup removes pushed PR branches with a custom origin fetch mapping and local main behind", async context => {
+  const tmp = realpathSync(temporary(context));
+  const root = join(tmp, "primary");
+  const worktree = join(tmp, "linked");
+  mkdirSync(root);
+  git(root, "init", "-qb", "main");
+  git(root, "commit", "--allow-empty", "-qm", "Initial fixture");
+  const mainTip = git(root, "rev-parse", "main");
+  git(root, "worktree", "add", "-qb", "feat/linked", worktree);
+  git(worktree, "commit", "--allow-empty", "-qm", "Merged remotely");
+  const tip = git(worktree, "rev-parse", "HEAD");
+  git(root, "update-ref", "refs/remotes/origin/main", tip);
+  git(root, "update-ref", "refs/remotes/origin/other", mainTip);
+  git(root, "branch", "feat/unattached", tip);
+  git(root, "config", "remote.origin.url", "https://example.test/fixture.git");
+  const fetch = "+refs/heads/main:refs/remotes/origin/other";
+  git(root, "config", "remote.origin.fetch", fetch);
+  for (const branch of ["feat/linked", "feat/unattached"]) {
+    git(root, "update-ref", `refs/remotes/origin/${branch}`, tip);
+    git(root, "config", `branch.${branch}.remote`, "origin");
+    git(root, "config", `branch.${branch}.merge`, `refs/heads/${branch}`);
+  }
+  const options = { repoRoot: root, removalScript: worktreeRemovalFixture(tmp) };
+  const preview = await cleanup(options);
+  assert.deepEqual(preview.worktrees, [{ branch: "feat/linked", status: "ready" }]);
+  assert.deepEqual(preview.branches, [{ branch: "feat/unattached", status: "ready" }]);
+  assert.equal(git(root, "config", "branch.feat/unattached.merge"), "refs/heads/feat/unattached");
+  const applied = await cleanup({ ...options, apply: true });
+  assert.deepEqual(applied.worktrees, [{ branch: "feat/linked", status: "removed" }]);
+  assert.deepEqual(applied.branches, [{ branch: "feat/unattached", status: "removed" }]);
+  assert.equal(git(root, "branch", "--list", "feat/*"), "");
+  assert.equal(existsSync(worktree), false);
+  assert.ok(!git(root, "worktree", "list", "--porcelain").includes(worktree));
+  assert.equal(git(root, "rev-parse", "main"), mainTip);
+  assert.equal(git(root, "config", "remote.origin.fetch"), fetch);
+  assert.throws(() => git(root, "config", "--get", "remote.__e2e_verify_cleanup_target__.fetch"));
+});
+
+for (const kind of ["merge", "fetch"]) {
+  test(`cleanup preview and apply preserve branches and worktrees with unresolvable ${kind} configuration`, async context => {
+    const tmp = realpathSync(temporary(context));
+    const root = join(tmp, "primary");
+    const worktree = join(tmp, "linked");
+    mkdirSync(root);
+    git(root, "init", "-qb", "main");
+    git(root, "commit", "--allow-empty", "-qm", "Initial fixture");
+    const mainTip = git(root, "rev-parse", "main");
+    git(root, "worktree", "add", "-qb", "feat/linked", worktree);
+    git(worktree, "commit", "--allow-empty", "-qm", "Merged remotely");
+    const tip = git(worktree, "rev-parse", "HEAD");
+    git(root, "update-ref", "refs/remotes/origin/main", tip);
+    git(root, "branch", "feat/unattached", tip);
+    if (kind === "merge") {
+      for (const branch of ["feat/linked", "feat/unattached"]) {
+        git(root, "config", `branch.${branch}.remote`, "origin");
+        git(root, "config", `branch.${branch}.merge`, "other");
+      }
+    } else {
+      git(root, "config", "remote.__e2e_verify_cleanup_target__.fetch", "+refs/heads/main:refs/remotes/origin/other");
+      git(root, "update-ref", "refs/remotes/origin/other", tip);
+    }
+    const reason = "existing branch or fetch configuration conflicts with cleanup target";
+    const exec = async (file: string, args: string[], options: { cwd: string }) => {
+      assert.equal(file, "git", "the safe removal helper must not be invoked");
+      assert.notEqual(args.slice(-4, -1).join(" "), "branch -d --", "the branch deletion must not be invoked");
+      try { return { code: 0, stdout: git(options.cwd, ...args) }; }
+      catch (error) { return { code: (error as { status: number }).status, stdout: "" }; }
+    };
+    const assertBlocked = async (target: string, expectedMain: string) => {
+      const registration = git(root, "worktree", "list", "--porcelain");
+      for (const apply of [false, true]) {
+        const result = await cleanup({ apply, target, repoRoot: root, removalScript: "/fixture/wt-safe-remove.sh", exec });
+        assert.deepEqual(result.worktrees, [{ branch: "feat/linked", status: "blocked", reason }]);
+        assert.deepEqual(result.branches, [{ branch: "feat/unattached", status: "blocked", reason }]);
+        assert.equal(existsSync(worktree), true);
+        assert.equal(git(root, "worktree", "list", "--porcelain"), registration);
+        assert.equal(git(worktree, "symbolic-ref", "HEAD"), "refs/heads/feat/linked");
+        assert.equal(git(worktree, "rev-parse", "HEAD"), tip);
+        assert.equal(git(root, "rev-parse", "refs/heads/feat/unattached"), tip);
+        assert.equal(git(root, "rev-parse", "main"), expectedMain);
+      }
+    };
+    await assertBlocked("origin/main", mainTip);
+    git(root, "merge", "--ff-only", "origin/main");
+    await assertBlocked("origin/main", tip);
+    await assertBlocked("main", tip);
+  });
+}
+
+for (const target of ["origin/main", "main"]) {
+  test(`cleanup finishes a partial worktree removal against ${target} only at the original branch tip`, async context => {
+    const tmp = realpathSync(temporary(context));
+    const root = join(tmp, "primary");
+    mkdirSync(root);
+    git(root, "init", "-qb", "main");
+    git(root, "commit", "--allow-empty", "-qm", "Initial fixture");
+    const mainTip = git(root, "rev-parse", "main");
+    const stable = join(tmp, "stable");
+    const moved = join(tmp, "moved");
+    git(root, "worktree", "add", "-qb", "feat/stable", stable);
+    git(stable, "commit", "--allow-empty", "-qm", "Merged remotely");
+    const mergedTip = git(stable, "rev-parse", "HEAD");
+    const newTip = git(root, "commit-tree", `${mergedTip}^{tree}`, "-p", mergedTip, "-m", "Concurrent commit");
+    git(root, "update-ref", "refs/remotes/origin/main", mergedTip);
+    git(root, "worktree", "add", "-qb", "feat/moved", moved, mergedTip);
+    if (target === "main") {
+      git(root, "merge", "--ff-only", "origin/main");
+      git(root, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+      git(root, "update-ref", "refs/remotes/origin/old-base", mainTip);
+      for (const branch of ["feat/stable", "feat/moved"]) {
+        git(root, "config", `branch.${branch}.remote`, "origin");
+        git(root, "config", `branch.${branch}.merge`, "refs/heads/old-base");
+      }
+    }
+    const removalScript = worktreeRemovalFixture(tmp);
+    const helperFailures: string[] = [];
+    const exec = async (file: string, args: string[], options: { cwd: string }) => {
+      if (file === "git" && args.slice(-4).join(" ") === "branch -d -- feat/moved") {
+        git(root, "update-ref", "refs/heads/feat/moved", newTip, mergedTip);
+      }
+      try {
+        const stdout = file === "git" ? git(options.cwd, ...args) : execFileSync(file, args, { cwd: options.cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+        return { code: 0, stdout };
+      } catch (error) {
+        if (file === removalScript) {
+          assert.match((error as { stderr: string }).stderr, /not fully merged/);
+          helperFailures.push(args[1]);
+        }
+        return { code: (error as { status: number }).status, stdout: "" };
+      }
+    };
+    const options = { target, repoRoot: root, removalScript, exec };
+    const preview = await cleanup(options);
+    assert.deepEqual(preview.worktrees, [{ branch: "feat/moved", status: "ready" }, { branch: "feat/stable", status: "ready" }]);
+    const applied = await cleanup({ ...options, apply: true });
+    assert.deepEqual(helperFailures, ["feat/moved", "feat/stable"]);
+    assert.deepEqual(applied.worktrees, [
+      { branch: "feat/moved", status: "blocked", worktreeRemoved: true, branchRemaining: true, reason: "git refused branch deletion after worktree removal" },
+      { branch: "feat/stable", status: "removed" },
+    ]);
+    assert.deepEqual(applied.branches, []);
+    assert.equal(existsSync(stable), false);
+    assert.equal(existsSync(moved), false);
+    assert.equal(git(root, "branch", "--list", "feat/stable"), "");
+    assert.equal(git(root, "rev-parse", "refs/heads/feat/moved"), newTip);
+    assert.equal(git(root, "rev-parse", "main"), target === "main" ? mergedTip : mainTip);
+  });
+}
 
 test("a fresh rollout CLI boot needs no npm package resolution", { timeout: 15_000 }, () => {
   const blockPackages = `import { registerHooks } from 'node:module';

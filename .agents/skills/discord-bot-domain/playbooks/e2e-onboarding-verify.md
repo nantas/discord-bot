@@ -1,44 +1,40 @@
 # 工作仓接入与发版验收
 
-## 触发条件与输入
+适用于新增工作仓、更新受信 Bot 协议，以及发版后复验 Discord 对话和派发。记录关联 Issue、工作流别名、目标仓及远端基线、待上线 PR、目标实例和授权人。 [#43](https://github.com/nantas/discord-bot/issues/43) · [领域门禁](../SKILL.md#domain-gates)
 
-新增或更新工作仓配置、受信 Bot 协议，或发版后需要回归 Discord 对话与派发闭环时使用。记录关联 Issue、工作流别名、目标仓和远端基线、待上线 PR、LaunchAgent 标签及授权人。日常巡检和故障恢复沿用本机运维剧本。 [本机 Durable Agent 运维](durable-agent-ops.md) · [#43](https://github.com/nantas/discord-bot/issues/43)
+## 合并前验收与上线
 
-## 业务步骤
-
-1. **合并前执行本地门禁。** 在隔离工作树中，使用 Node.js 24 检查类型、测试、工作流配置、远端协议和隔离对话链路。将 `workflow` 设为 `config/workflows/` 下的工作流文件名，省略 `.json`。记录退出码、协议 SHA、临时目录清理和目标仓状态核对结果。涉及 `web/` 时同时执行真实浏览器验证。 [控制台浏览器验证](../../verify-web-console/SKILL.md)
+1. 按领域验证矩阵完成本地检查。在隔离工作树根目录设置 `workflow` 为 `config/workflows/` 下省略 `.json` 的文件名。依次执行以下命令，记录退出码、远端协议 SHA、隔离链路结果、临时目录清理和目标仓状态。 [领域验证矩阵](../SKILL.md#verification)
 
    ```bash
-   workflow=dwbonk-design
-   npm run typecheck && npm test &&
-     node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs preflight --workflow "$workflow" &&
-     node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs isolated --workflow "$workflow"
+   node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs preflight --workflow "$workflow"
+   node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs isolated --workflow "$workflow"
    ```
 
-2. **通过 D 类合并门禁。** 本地门禁和独立复审通过后，将 PR、待合入 SHA 和脱敏证据交给有权人审阅。获得明确授权后合并，或由有权人亲自合并。记录实际合入 SHA，按仓库收尾入口检查并处理本次任务的本地工作树和分支。正式上线另需 E 类授权。 [合入后本地收尾](../../../../AGENTS.md#合入后本地收尾) · [领域门禁](../SKILL.md#domain-gates)
+2. 通过 D 类合并门禁。独立复审通过后，将 PR、待合入 SHA 和脱敏证据交有权人审阅。核实实际合入 SHA 并记录。
+3. 取得 E 类上线授权后，按本机运维剧本执行 `rollout` 并完成上线后核验。 [受控上线](durable-agent-ops.md#受控上线与服务重启)
 
-3. **通过 E 类门禁并受控上线。** 在主 checkout 核对目标实例、合入 SHA、授权范围及预计重启影响。`rollout` 默认显示计划。获得针对该 LaunchAgent 的上线授权后，再运行 `rollout --apply`，核对主仓 SHA、重启后的新 PID、`readySeen`、错误数及 snapshot/SSE 健康结果。巡检使用 `launchctl list` 的 PID、退出码和标签列，日志默认读取 `~/.config/discord-bot/logs/stdout.log` 和 `~/.config/discord-bot/logs/stderr.log`，可通过 `--stdout-log` 和 `--stderr-log` 指定实例日志。日志不可读时对应指标为 `null`。上线验收使用重启后的日志窗口。 [临时交接入口](../../../../AGENTS.md#新会话阅读顺序)
+## 真人 Discord 验收
 
-   ```bash
-   node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs rollout
-   node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs rollout --apply
-   ```
+触发事件前确认 E 类授权、测试频道与起始 UTC 时间。真人查看卡片、按钮、回复归属和可读性，并亲自审批。每步记录消息或事务 ID。
 
-4. **由真人完成四步 Discord 验收。** 触发真实测试事件前确认 E 类授权及测试频道。记录起始 UTC 时间以及各步骤的消息或事务 ID。由真人确认 Discord 客户端的卡片、按钮、回复归属及可读性，并亲自做审批决定。
+1. 在目标频道 `@bot` 发起对话。核对首次创建频道 Bucket，Bot 能识别目标仓协议，并能查到授权仓中的已知总账记录。 [#30](https://github.com/nantas/discord-bot/issues/30)
+2. 用 Discord Reply 续聊。对 Components V2 审批卡发普通 Reply，核对回复归属和卡片语境，确认审批仍为 `pending`。
+3. 发起 `CONSULT`，核对只读任务启动、完成、原频道结果回复和控制台事务。
+4. 发起 `ISSUE_CREATE`，核对橙色草案卡及标题、正文、标签。验证修订、批准、拒绝路径，确认批准前和拒绝后均无实单。获准创建测试工单后，由真人批准当前版本，核对只建一单并记录 Issue URL。
 
-   1. 在目标频道 `@bot` 发起对话，核对首次对话创建频道 Bucket，Bot 能识别目标仓协议，并用 #30 总账检索返回授权仓中的已知记录。 [#30](https://github.com/nantas/discord-bot/issues/30)
-   2. 用 Discord Reply 续聊，省去 `@bot`。对 Components V2 审批卡发普通 Reply，核对回复归属与卡片语境，并确认审批仍为 `pending`。
-   3. 发起 `CONSULT`，核对动作、只读任务的启动和完成、原频道的结果回复以及控制台里的事务记录。
-   4. 发起 `ISSUE_CREATE`，核对橙色草案卡及标题、正文、标签。验证修订、批准、拒绝路径，核对批准前无实单且拒绝后无实单。获准创建测试工单后，由真人批准当前版本，核对只建一单并记录 Issue URL。
+## 验收证据与合入后收尾
 
-5. **观测并回写验收结果。** 用 `observe --since "$verification_started_at" --markdown` 生成脱敏 Issue 草稿，其中 `verification_started_at` 为真人验收起始时间。核对 Bucket、各事务及 `protocolRevision`、审批跃迁、已确认的建单 URL 和消息频道。CLI 用 `/v1/view/transactions/<ref>/evidence` 读取事务证据。旧服务返回 404 时，草稿标记 `unavailable_pre_rollout` 并保留快照字段。各子命令支持 `--markdown`。遇到 `channelDrift` 或其他异常，由代理结合源码归因并准备修复或拆票材料。获得 D 类授权后，将确认过的脱敏证据回写关联 Issue，并按授权关单。 [验收 CLI](../scripts/e2e-verify.mjs) · [#42](https://github.com/nantas/discord-bot/issues/42)
+1. 将 `verification_started_at` 设为真人验收的起始 UTC 时间，再运行 `observe` 生成脱敏 Issue 草稿。核对 Bucket、事务、`protocolRevision`、审批跃迁、已确认的建单 URL 和消息频道。旧服务的 evidence 端点返回 `404` 时，草稿以 `unavailable_pre_rollout` 标记并保留快照字段。出现 `channelDrift` 或其他异常时，先与原消息及收据对账。获 D 类授权后回写证据并按范围关单。 [验收 CLI](../scripts/e2e-verify.mjs) · [#42](https://github.com/nantas/discord-bot/issues/42)
 
    ```bash
    node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs observe --since "$verification_started_at" --markdown
    ```
 
-## 领域红线
+2. 核实合入后，以刚抓取的 `origin/main` 为基准，从其他 checkout 预览候选。对照本次任务的范围和证据清单后，按仓库入口执行获准回收。`cleanup` 可用远端跟踪引用验证已合入的分支，本地 `main` 可以继续落后。 [合入后本地收尾](../../../../AGENTS.md#合入后本地收尾)
 
-- 禁止读取或输出 `settings*.json`、私有实例配置、LaunchAgent 环境值、凭据、会话 Cookie 和私有 transcript。对外证据只使用脱敏摘要。
-- 诊断只读本机控制台 `/v1/view/snapshot`、`/v1/view/events` 和 `/v1/view/transactions/<ref>/evidence`。禁止调用生产 relay 的 `GET /v1/events` 或 `POST /v1/ack`。
-- 合并和 Issue 回写须有 D 类授权。重启、触发真实测试事件及正式配置操作须有 E 类授权。交付记录应包含授权、命令、退出码和脱敏证据，并由真人确认 Discord 体验和审批决定。
+   清理助手移除目录后若未能删除分支，`cleanup` 复查分支是否仍指向已验证的提交，并核对 upstream 配置是否与清理目标一致。检查通过后，使用 Git 原生的 `branch -d` 对照已验证的目标引用删除分支。Git 会拒绝删除含未合入提交或被其他 worktree 检出的分支。若复查时分支已推进、upstream 冲突或 Git 拒绝删除，`cleanup` 保留分支并报告 `worktreeRemoved`、`branchRemaining` 和 `reason`。
+
+   ```bash
+   node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs cleanup --target origin/main
+   ```

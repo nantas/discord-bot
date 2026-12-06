@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants, open, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { constants, lstat, open, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, posix, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -43,7 +43,8 @@ const sensitiveHeader = /\b(?:(?:set-)?cookie|authorization)\s*["'`\\]*\s*[:=]/i
 function redactText(value) {
   value = value.split(/\r?\n/).map(line => sensitiveHeader.test(line) ? '[REDACTED]' : line).join('\n');
   for (const pattern of credentialPatterns) value = value.replace(pattern, '[REDACTED]');
-  return value.replace(/(?:file:\/\/)?(?:\/|%2f)(?:Users|Volumes)(?:\/|%2f)[^\r\n"'`<>\]),;]*/gi, '[LOCAL PATH]');
+  return value.replace(/(?:file:\/\/)?(?:\/|%2f)(?:Users|Volumes)(?:\/|%2f)[^\r\n"'`<>]*/gi, '[LOCAL PATH]')
+    .replace(/(?:file:\/\/\/|(?<![\w./%-])(?:~\/|(?:\/|%2f)(?:private|tmp|var|opt|home|etc|Library|Applications|System|dev|usr)(?:\/|%2f)))[^\r\n"'`<>]*/gi, '[LOCAL PATH]');
 }
 
 export function redact(value) {
@@ -240,7 +241,7 @@ function numericCounts(value) {
   return Object.fromEntries(Object.entries(object(value)).filter(([, count]) => Number.isSafeInteger(count) && count >= 0));
 }
 
-function slotHealth(value) {
+function slotsSummary(value) {
   const { used, limit, consultUsed, consultLimit, stalledCount: reported, holders: records } = object(value);
   if (![used, limit].every(n => Number.isSafeInteger(n) && n >= 0)) return { slots: null, slotWarnings: [] };
   const holders = list(records).map(row => fields(row, [
@@ -272,7 +273,7 @@ export async function health({ baseUrl, label = 'com.nantas.discord-bot', repoRo
   const snapshotOk = Number.isSafeInteger(persisted) && Number.isSafeInteger(acknowledged) &&
     Array.isArray(snapshot.dialogueBuckets) && Number.isSafeInteger(snapshot.transactionCounts?.total) &&
     Number.isSafeInteger(snapshot.inboxCounts?.total) && Number.isSafeInteger(snapshot.streamCursor);
-  const { slots, slotWarnings } = slotHealth(snapshot.slots);
+  const { slots, slotWarnings } = slotsSummary(snapshot.slots);
   const healthy = !slots?.allSlotsStalled && shaPattern.test(repo.sha) && repo.branch === 'main' && repo.clean && state === 'running' && pid > 0 &&
     lastExitCode === 0 && logs.readySeen === true && logs.logReadable.stderr && snapshotOk && sse.ok;
   return { healthy, ...redact({ slots, slotWarnings }), repo, launchAgent: { state, pid, lastExitCode }, logs, snapshot: { status: 200, ok: snapshotOk,
@@ -475,7 +476,7 @@ export async function observe({ since, baseUrl, fetcher = fetch } = {}) {
     ...fields(bucket, ['hour', 'parentChannelId', 'createdAt', 'updatedAt']), allowedRepos: list(bucket.allowedRepos).map(scalar),
   }));
   const discordRequests = [];
-  const { slots, slotWarnings } = slotHealth(snapshot.slots);
+  const { slots, slotWarnings } = slotsSummary(snapshot.slots);
   const warnings = [...slotWarnings];
   for (const row of snapshot.transactions) {
     if (row.objectKind !== 'discord_request' || !after(row.updatedAt)) continue;
@@ -537,61 +538,247 @@ export function observeMarkdown(observation) {
   return draft;
 }
 
-export async function cleanup({ apply = false, target = 'main', repoRoot, exec = command, removalScript = safeRemove } = {}) {
-  const mainRef = 'refs/heads/main';
-  requireThat(target === 'main' || target === mainRef, 'cleanup target must be refs/heads/main');
+const unfinishedStatuses = {
+  waitingHuman: 'waiting-human', waitingApproval: 'waiting-approval', waitingExternal: 'waiting-external', running: 'running', queued: 'queued',
+};
+const auditTransactionFields = ['shortId', 'repository', 'objectKind', 'objectNumber', 'status', 'phase', 'waitingReason',
+  'queuePosition', 'queueBlockReason', 'hcState', 'hcStatus', 'stalledSince', 'stallReason', 'terminal'];
+
+async function herdrInventory(exec) {
+  try {
+    const result = await exec('hc', ['ls', '--all', '--json']);
+    if (result.code === 0) {
+      const { terminals } = object(JSON.parse(result.stdout));
+      if (Array.isArray(terminals) && terminals.every(row => typeof row?.address === 'string' && row.address)) {
+        return { hcAvailable: true, terminals };
+      }
+    }
+  } catch {
+    // Do not expose command failures or inventory data through errors.
+  }
+  return { hcAvailable: false, terminals: [] };
+}
+
+function terminalClassification({ state, status }, activeChildrenCount, transaction, ambiguous) {
+  if (ambiguous) return 'unknown';
+  if (state === 'finished') return 'reclaimable_finished';
+  if (state !== 'live') return 'unknown';
+  if (status === 'working' || activeChildrenCount > 0) return 'active';
+  if (transaction?.status === 'running') return 'stalled_running';
+  if (!transaction || String(transaction.status).startsWith('waiting-') ||
+    ['completed', 'cancelled'].includes(transaction.status)) return 'reclaimable_parked';
+  return 'unknown';
+}
+
+export async function audit({ baseUrl, fetcher = fetch, exec = command } = {}) {
+  const get = consoleClient(baseUrl, fetcher);
+  const [snapshot, { hcAvailable, terminals }] = await Promise.all([
+    get(snapshotPath).then(response => responseJson(response, 'snapshot')), herdrInventory(exec),
+  ]);
+  requireThat(Array.isArray(snapshot.transactions), 'unexpected snapshot shape');
+  const { slots, slotWarnings } = slotsSummary(snapshot.slots);
+  const warnings = [...slotWarnings];
+  if (!hcAvailable) warnings.push({ type: 'hcUnavailable', note: '无法读取 Herdr 终端清单。' });
+  const holders = list(slots?.holders);
+  const slotById = new Map(holders.filter(row => row.transactionId != null).map(row => [row.transactionId, row]));
+  const snapshotIds = new Set(snapshot.transactions.map(row => row?.transactionId).filter(id => id != null));
+  const rows = [...snapshot.transactions, ...holders.filter(row => !snapshotIds.has(row.transactionId))
+    .map(row => ({ ...row, status: row.status ?? 'running' }))];
+  const transactions = rows.map(row => {
+    const prefix = typeof row?.transactionId === 'string' ? row.transactionId.match(/^[0-9a-f]{12}/)?.[0] : null;
+    const evidence = fields(row, auditTransactionFields);
+    const slotTerminal = slotById.get(row?.transactionId)?.terminal;
+    evidence.terminal ??= slotTerminal ?? null;
+    evidence.shortId ??= prefix ?? null;
+    return { prefix, slotTerminal, terminalName: row?.terminalName, evidence, terminals: [] };
+  });
+  const activeChildCounts = new Map();
+  for (const { parent, state } of terminals) {
+    if (state === 'live') activeChildCounts.set(parent, (activeChildCounts.get(parent) ?? 0) + 1);
+  }
+  const durableTerminals = [];
+  for (const terminal of terminals) {
+    const { address, name, cwd, state, status } = terminal;
+    const durableName = typeof name === 'string' && name.startsWith('durable-');
+    const workspaceId = typeof cwd === 'string' ? cwd.match(/\/durable-([0-9a-f]{12})/)?.[1] : null;
+    if (!durableName && !workspaceId) continue;
+    const nameId = durableName ? name.match(/^durable-([0-9a-f]{12})(?![0-9a-f])/)?.[1] : null;
+    const prefixes = [nameId, workspaceId].filter(Boolean);
+    const matches = transactions.filter(tx => tx.evidence.terminal === address || tx.slotTerminal === address ||
+      (durableName && (tx.evidence.terminal === name || tx.terminalName === name)) ||
+      prefixes.some(prefix => prefix === tx.evidence.shortId || prefix === tx.prefix));
+    const ambiguous = matches.length > 1 || Boolean(nameId && workspaceId && nameId !== workspaceId);
+    const match = matches.length === 1 && !ambiguous ? matches[0] : null;
+    const tx = match?.evidence;
+    const activeChildrenCount = activeChildCounts.get(address) ?? 0;
+    if (ambiguous) warnings.push({ type: 'terminalBindingConflict', note: `终端 ${address} 的事务归属存在冲突。` });
+    match?.terminals.push(terminal);
+    durableTerminals.push({ ...fields(terminal, ['address', 'name', 'state', 'status']), activeChildrenCount,
+      classification: terminalClassification({ state, status }, activeChildrenCount, tx, ambiguous),
+      shortId: tx?.shortId ?? null, transactionStatus: tx?.status ?? null });
+  }
+  for (const { evidence, terminals: matched } of transactions) {
+    const live = matched.filter(terminal => terminal.state === 'live');
+    if (live.length === 1) evidence.terminal ??= live[0].address;
+    else if (matched.length === 1) evidence.terminal ??= matched[0].address;
+  }
+  const unfinished = transactions.map(tx => tx.evidence);
+  const unfinishedTransactions = Object.fromEntries(Object.entries(unfinishedStatuses).map(([group, status]) =>
+    [group, unfinished.filter(row => row.status === status)]));
+  return redact({ hcAvailable, slots, durableTerminals, unfinishedTransactions, warnings });
+}
+
+export function auditMarkdown(result) {
+  const { hcAvailable, slots, durableTerminals, unfinishedTransactions, warnings } = redact(result);
+  const sections = ['## Durable Agent 巡检', '', `Herdr 清单${hcAvailable ? '可用' : '不可用'}。`];
+  sections.push(slots ? `执行槽 ${slots.used}/${slots.limit} · 咨询槽 ${markdownCell(slots.consultUsed)}/${markdownCell(slots.consultLimit)} · 停滞 ${slots.stalledCount}` : '执行槽数据不可用。');
+  if (warnings.length) {
+    sections.push('');
+    for (const { type, note } of warnings) sections.push(`- ${markdownCell(type)} · ${markdownCell(note)}`);
+  }
+  const row = values => `| ${values.map(markdownCell).join(' | ')} |`;
+  sections.push('', '### Herdr 终端', '');
+  if (!hcAvailable) sections.push('终端分类待核实。');
+  else if (!durableTerminals.length) sections.push('当前清单无 Durable Agent 终端。');
+  else {
+    sections.push('| 地址 | 名称 | 进程状态 | 回合状态 | 活跃子终端 | 分类 | 事务 | 账本状态 |', '| --- | --- | --- | --- | --- | --- | --- | --- |');
+    for (const t of durableTerminals) sections.push(row([t.address, t.name, t.state, t.status, t.activeChildrenCount, t.classification, t.shortId, t.transactionStatus]));
+  }
+  sections.push('', '### 未完事务');
+  for (const [group, status] of Object.entries(unfinishedStatuses)) {
+    const transactions = unfinishedTransactions[group];
+    sections.push('', `#### ${status} (${transactions.length})`);
+    if (!transactions.length) continue;
+    sections.push('', '| 事务 | 仓库与对象 | Phase | 等待原因 | 排队位置与原因 | Herdr | 停滞时间与原因 |', '| --- | --- | --- | --- | --- | --- | --- |');
+    const join = (...values) => values.filter(value => value != null).join(' · ') || null;
+    for (const tx of transactions) sections.push(row([tx.shortId, join(tx.repository, tx.objectKind, tx.objectNumber), tx.phase,
+      tx.waitingReason, join(tx.queuePosition, tx.queueBlockReason), join(tx.terminal, tx.hcState, tx.hcStatus), join(tx.stalledSince, tx.stallReason)]));
+  }
+  return sections.join('\n');
+}
+
+export async function cleanup({ apply = false, target = 'origin/main', repoRoot, exec = command, removalScript = safeRemove } = {}) {
+  requireThat(target === 'origin/main' || target === 'main', 'cleanup target must be origin/main or main');
+  const targetRef = target === 'origin/main' ? 'refs/remotes/origin/main' : 'refs/heads/main';
+  const cleanupRemote = '__e2e_verify_cleanup_target__';
   const root = apply ? await primaryCheckout(exec, repoRoot) : repoRoot ?? checkout;
   const git = gitAt(exec, root);
   const gitOptions = { cwd: root };
-  await git(['rev-parse', '--verify', mainRef], 'could not resolve local main');
+  await git(['rev-parse', '--verify', targetRef], `could not resolve ${target}`);
+  if (apply) {
+    const repo = await repoHealth(exec, root);
+    requireThat(repo.branch === 'main' && repo.clean, 'cleanup requires a clean primary main checkout');
+  }
   const temporaryBranch = branch => /^(?:feat|fix)\//.test(branch);
   const readTrees = async () => worktrees(await git(['worktree', 'list', '--porcelain', '-z'], 'could not list worktrees'));
-  const merged = async ref => {
-    const { code } = await exec('git', ['--no-optional-locks', '--no-replace-objects', 'merge-base', '--is-ancestor', ref, mainRef], gitOptions);
+  const readTip = async ref => {
+    const { code, stdout } = await exec('git', ['rev-parse', '--verify', '--quiet', ref], gitOptions);
+    if (code === 1) return null;
+    const tip = stdout.trim();
+    requireThat(code === 0 && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(tip), 'could not resolve cleanup branch tip');
+    return tip;
+  };
+  const mergedIntoTarget = async tip => {
+    const { code } = await exec('git', ['--no-optional-locks', '--no-replace-objects', 'merge-base', '--is-ancestor', tip, targetRef], gitOptions);
     requireThat(code === 0 || code === 1, 'could not prove cleanup ancestry');
     return code === 0;
   };
+  const upstreamConfig = async branch => {
+    const { code, stdout } = await exec('git', ['config', '--get-all', '--', `branch.${branch}.merge`], gitOptions);
+    if (code !== 0 && code !== 1) return null;
+    const [firstMerge] = code === 0 ? stdout.split(/\r?\n/).filter(Boolean) : [];
+    const mergeRef = firstMerge ?? 'refs/heads/main';
+    if (!mergeRef.startsWith('refs/')) return null;
+    // Git uses the first merge entry. Map it directly to the selected target without using origin's fetch rules.
+    const config = ['-c', `remote.${cleanupRemote}.fetch=+${mergeRef}:${targetRef}`,
+      '-c', `branch.${branch}.remote=${cleanupRemote}`];
+    if (!firstMerge) config.push('-c', `branch.${branch}.merge=${mergeRef}`);
+    return config;
+  };
+  const upstreamMatchesTarget = async (branch, config) => {
+    config ??= await upstreamConfig(branch);
+    if (!config) return false;
+    const upstream = await exec('git', [...config, 'rev-parse', '--symbolic-full-name', `${branch}@{upstream}`], gitOptions);
+    return upstream.code === 0 && upstream.stdout.trim() === targetRef;
+  };
+  const deleteMergedBranch = async branch => {
+    const config = await upstreamConfig(branch);
+    if (!config || !await upstreamMatchesTarget(branch, config)) return false;
+    return (await exec('git', [...config, 'branch', '-d', '--', branch], gitOptions)).code === 0;
+  };
+  const unsupportedBranchName = 'branch name contains an equals sign';
+  const conflictingUpstream = 'existing branch or fetch configuration conflicts with cleanup target';
   const trees = await readTrees();
   const worktreeResults = [];
   for (const tree of trees.slice(1)) {
     if (!temporaryBranch(tree.branch)) continue;
     const branch = tree.branch;
-    if (!await merged(`refs/heads/${branch}`)) { worktreeResults.push({ branch, status: 'unmerged' }); continue; }
+    if (branch.includes('=')) { worktreeResults.push({ branch, status: 'blocked', reason: unsupportedBranchName }); continue; }
+    const ref = `refs/heads/${branch}`;
+    const tip = await readTip(ref);
+    if (tip !== tree.head) { worktreeResults.push({ branch, status: 'blocked', reason: 'worktree branch tip changed' }); continue; }
+    if (!await mergedIntoTarget(tip)) { worktreeResults.push({ branch, status: 'unmerged' }); continue; }
     if (tree.unavailable) { worktreeResults.push({ branch, status: 'blocked', reason: 'locked or prunable' }); continue; }
     const inventory = await git(['-C', tree.path, 'status', '--porcelain', '-z', '--ignored', '--untracked-files=all',
       '--ignore-submodules=none', '--no-renames'], 'could not inventory worktree');
     const blockedEntries = inventory.split('\0').filter(entry => entry && !/^(?:!!|\?\?) node_modules\//.test(entry)).length;
     if (blockedEntries) { worktreeResults.push({ branch, status: 'blocked', reason: 'files outside node_modules or tracked changes', blockedEntries }); continue; }
-    const result = await exec(removalScript, [apply ? '--apply' : '--check', branch, '--target', mainRef], gitOptions);
-    const status = apply ? 'removed' : 'ready';
-    worktreeResults.push(result.code === 0 ? { branch, status } : { branch, status: 'blocked', reason: 'safe removal rejected worktree' });
+    if (!await upstreamMatchesTarget(branch)) {
+      worktreeResults.push({ branch, status: 'blocked', reason: conflictingUpstream });
+      continue;
+    }
+    const result = await exec(removalScript, [apply ? '--apply' : '--check', branch, '--target', targetRef], gitOptions);
+    if (result.code === 0) { worktreeResults.push({ branch, status: apply ? 'removed' : 'ready' }); continue; }
+    if (!apply) { worktreeResults.push({ branch, status: 'blocked', reason: 'safe removal rejected worktree' }); continue; }
+
+    const remainingTrees = await readTrees();
+    const worktreeRemoved = !remainingTrees.some(entry => entry.path === tree.path) &&
+      await lstat(tree.path).then(() => false, error => error.code === 'ENOENT');
+    const remainingTip = await readTip(ref);
+    let reason = 'safe removal rejected worktree';
+    if (worktreeRemoved && remainingTip) {
+      if (remainingTrees.some(entry => entry.branch === branch)) reason = 'branch is checked out in another worktree';
+      else if (remainingTip !== tip) reason = 'branch tip changed after worktree removal';
+      else if (await deleteMergedBranch(branch)) { worktreeResults.push({ branch, status: 'removed' }); continue; }
+      else reason = 'git refused branch deletion after worktree removal';
+    }
+    worktreeResults.push({ branch, status: 'blocked', worktreeRemoved, branchRemaining: Boolean(await readTip(ref)), reason });
   }
-  // A partially failed worktree removal must not be retried as branch-only cleanup.
+  // Branch-only cleanup must not retry a failed worktree operation.
   const attached = new Set([...(apply ? await readTrees() : []), ...trees].map(tree => tree.branch));
   const branches = (await git(['for-each-ref', '--format=%(refname)', 'refs/heads'], 'could not list local branches')).trim().split('\n').filter(Boolean);
   const branchResults = [];
   for (const ref of branches) {
     const branch = ref.slice('refs/heads/'.length);
-    if (!temporaryBranch(branch) || attached.has(branch) || !await merged(ref)) continue;
+    if (!temporaryBranch(branch) || attached.has(branch)) continue;
+    if (branch.includes('=')) { branchResults.push({ branch, status: 'blocked', reason: unsupportedBranchName }); continue; }
+    const tip = await readTip(ref);
+    if (!tip || !await mergedIntoTarget(tip)) continue;
+    if (!await upstreamMatchesTarget(branch)) { branchResults.push({ branch, status: 'blocked', reason: conflictingUpstream }); continue; }
     if (!apply) { branchResults.push({ branch, status: 'ready' }); continue; }
-    const result = await exec('git', ['branch', '-d', '--', branch], gitOptions);
-    branchResults.push(result.code === 0 ? { branch, status: 'removed' } : { branch, status: 'blocked', reason: 'git rejected branch deletion' });
+    if ((await readTrees()).some(entry => entry.branch === branch)) {
+      branchResults.push({ branch, status: 'blocked', reason: 'branch became attached to a worktree' });
+      continue;
+    }
+    const removed = await deleteMergedBranch(branch);
+    branchResults.push(removed ? { branch, status: 'removed' } :
+      { branch, status: 'blocked', reason: 'git refused branch deletion against the verified target' });
   }
-  return { applied: apply, target: mainRef, worktrees: worktreeResults, branches: branchResults };
+  return { applied: apply, target: targetRef, worktrees: worktreeResults, branches: branchResults };
 }
 
-const commands = { preflight, isolated, health, rollout, observe, cleanup };
+const commands = { preflight, isolated, health, audit, rollout, observe, cleanup };
 const healthFlags = { 'base-url': 'value', label: 'value', 'repo-root': 'value', 'stdout-log': 'value', 'stderr-log': 'value' };
 const flags = {
   preflight: { workflow: 'value', offline: true }, isolated: { workflow: 'value' },
-  health: healthFlags, rollout: { ...healthFlags, apply: true },
+  health: healthFlags, audit: { 'base-url': 'value', markdown: true }, rollout: { ...healthFlags, apply: true },
   observe: { since: 'value', 'base-url': 'value' }, cleanup: { apply: true, check: true, target: 'value', 'repo-root': 'value' },
 };
 
 export async function main(argv = process.argv.slice(2), dependencies = {}) {
   const [name, ...args] = argv;
   try {
-    requireThat(Object.hasOwn(commands, name), 'usage: e2e-verify.mjs <preflight|isolated|health|rollout|observe|cleanup> [options]');
+    requireThat(Object.hasOwn(commands, name), 'usage: e2e-verify.mjs <preflight|isolated|health|audit|rollout|observe|cleanup> [options]');
     const opts = {};
     for (let i = 0; i < args.length; i++) {
       const flag = args[i];
@@ -610,7 +797,7 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
     const failed = name === 'health' && !result.healthy || name === 'cleanup' && opts.apply &&
       [...result.worktrees, ...result.branches].some(item => item.status === 'blocked');
     const json = JSON.stringify(redact({ ok: !failed, command: name, ...result }), null, 2);
-    const output = !opts.markdown ? json : name === 'observe' ? observeMarkdown(result) :
+    const output = !opts.markdown ? json : name === 'observe' ? observeMarkdown(result) : name === 'audit' ? auditMarkdown(result) :
       `## E2E ${name}\n\n${json.split('\n').map(line => `    ${line}`).join('\n')}`;
     return { output, code: failed ? 1 : 0 };
   } catch (error) {
