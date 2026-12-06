@@ -28,7 +28,9 @@ export function evaluateRunnerLifecycle(tx: LifecycleState, obs: RunnerObservati
   const rules = { ...lifecycleDefaults, ...policy };
   if (obs.state === "finished") return { action: "recover-exit", exitCode: obs.exitCode, closeTerminal: false };
   if (obs.state === "missing" && obs.inventoryComplete) return { action: "recover-exit", closeTerminal: false };
-  if (obs.state !== "live") return { action: "defer" };
+  const timedOut = nowMs - tx.lastProgressAt >= rules.progressTimeoutSeconds * 1000;
+  const timeout = { action: "halt", reason: "runner_progress_timeout", closeTerminal: true } as const;
+  if (obs.state !== "live") return timedOut && obs.state !== "mismatch" ? timeout : { action: "defer" };
 
   const { hcStatus, activeChildren } = obs;
   const unclosed = (hcStatus === "done" || hcStatus === "idle") && activeChildren === 0;
@@ -40,13 +42,11 @@ export function evaluateRunnerLifecycle(tx: LifecycleState, obs: RunnerObservati
       if (reason === "runner_error") return { action: "recover-exit", closeTerminal: true };
       return { action: "halt", reason, closeTerminal: true, ...(unclosed && { captureTail: true }) };
     }
-    if (nowMs - tx.lastProgressAt < rules.progressTimeoutSeconds * 1000) {
+    if (!timedOut) {
       return { action: "stall", reason, since: tx.stallReason === reason ? tx.stalledSince ?? nowMs : nowMs };
     }
   }
-  if (nowMs - tx.lastProgressAt >= rules.progressTimeoutSeconds * 1000) {
-    return { action: "halt", reason: "runner_progress_timeout", closeTerminal: true };
-  }
+  if (timedOut) return timeout;
   return { action: hcStatus === "unknown" ? "defer" : "healthy" };
 }
 

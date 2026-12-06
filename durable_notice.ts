@@ -173,7 +173,7 @@ export function createBucketRollover({ store, schedule, channels, sweep, port, s
         row.stallReason, row.queueBlockReason, row.status.startsWith("waiting-") ? [row.status, row.waitingReason] : null])));
       const prior = db.prepare(`SELECT fingerprint FROM bucket_channel_reminders WHERE channel_id = ? AND window_start < ?
         AND message_id IS NOT NULL ORDER BY window_start DESC LIMIT 1`).get(channel, window);
-      const shouldSend = rows.some(needsHuman) || (prior ? prior.fingerprint !== fingerprint : rows.length > 0);
+      const shouldSend = rows.length > 0 && (rows.some(needsHuman) || !prior || prior.fingerprint !== fingerprint);
       const body = shouldSend ? redactBucketText(rolloverMessage(label, rows, credentials), credentials) : null;
       db.prepare("INSERT INTO bucket_channel_reminders (channel_id, window_start, scope, fingerprint, body) VALUES (?, ?, ?, ?, ?)")
         .run(channel, window, scope, fingerprint, body);

@@ -549,6 +549,10 @@ test("rollover sweeps before reminders, reconciles lost receipts across restarts
   tick = start();
   await tick(signal);
   assert.equal(sent.length, 4);
+  f.db.exec("UPDATE transactions SET status = 'completed' WHERE repository = 'owner/visible'");
+  f.setTime("2026-02-02T00:00:00Z");
+  await tick(signal);
+  assert.equal(sent.length, 4, "a channel with no unfinished transactions stays silent");
   assert.equal(f.db.prepare("SELECT count(*) AS count FROM dialogue_buckets").get()?.count, 0);
 });
 

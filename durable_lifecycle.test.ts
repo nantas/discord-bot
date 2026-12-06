@@ -32,8 +32,14 @@ test("working and pending children are healthy until the global progress deadlin
     assert.deepEqual(evaluateRunnerLifecycle(start, observation, 3_600_000),
       { action: "halt", reason: "runner_progress_timeout", closeTerminal: true });
   }
-  for (const observation of [{ state: "mismatch" }, { state: "unavailable" }, { state: "missing", inventoryComplete: false }] as const) {
-    assert.deepEqual(evaluateRunnerLifecycle(start, observation, 3_600_000), { action: "defer" });
+  assert.deepEqual(evaluateRunnerLifecycle(start, { state: "mismatch" }, 3_600_000), { action: "defer" });
+});
+
+test("unavailable and incomplete inventories defer until the global progress deadline", () => {
+  for (const observation of [{ state: "unavailable" }, { state: "missing", inventoryComplete: false }] as const) {
+    assert.deepEqual(evaluateRunnerLifecycle(start, observation, 3_599_999), { action: "defer" });
+    assert.deepEqual(evaluateRunnerLifecycle(start, observation, 3_600_000),
+      { action: "halt", reason: "runner_progress_timeout", closeTerminal: true });
   }
 });
 

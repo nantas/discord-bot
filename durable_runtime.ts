@@ -55,6 +55,7 @@ export class DurableRuntime {
   private readonly terminatingTerminals = new Set<string>();
   private readonly pendingReviewAdmissions = new Map<string, Set<{ invalidated: boolean }>>();
   private readonly retryAfter = new Map<string, number>();
+  private readonly launchAbsence = new Map<string, { key: string; since: number }>();
   private readonly approvalReconcileAfter = new Map<string, number>();
   private readonly sending = new Set<string>();
   private readonly stepping = new Set<string>();
@@ -481,6 +482,8 @@ export class DurableRuntime {
     }
     this.store.expireExecutionSlots();
     const active = this.store.active();
+    const activeIds = new Set(active.map(tx => tx.transactionId));
+    for (const id of this.launchAbsence.keys()) if (!activeIds.has(id)) this.launchAbsence.delete(id);
     const inventory = active.some(tx => tx.status === "running") && this.runner.listInventory
       ? await this.runner.listInventory(signal).catch(() => "offline" as const) : undefined;
     for (const tx of active) {
@@ -640,43 +643,60 @@ export class DurableRuntime {
       this.store.events.atomic(() => this.store.markQueued(id));
       return;
     }
-    if (tx.status === "queued" && tx.envelope.action === "CONSULT") {
-      const workflow = this.workflow(tx);
-      if (!workflow || workflow.configRevision !== tx.envelope.route.configRevision) return this.halt(tx, "workflow_binding_changed");
-    }
-    if (tx.status !== "running") return;
+    if (tx.status !== "running" && tx.status !== "queued") return;
     const now = this.store.now();
     const lease = this.store.lease(tx);
     if (tx.nextProbe > now || lease && lease.lease_until > now && lease.owner !== this.owner) return;
-    if (this.store.recordedRunnerExit(tx)) {
-      this.store.events.atomic(() => this.store.markQueued(id, tx.nextProbe));
-      return;
-    }
     const pendingLaunch = this.store.unresolvedEffects(id).find(({ kind }) => kind === "runner-launch");
     if (pendingLaunch) {
       const found = inventory !== undefined && this.runner.findFromInventory
         ? this.runner.findFromInventory(pendingLaunch.target, inventory, tx.workspace)
-        : await this.runner.find(pendingLaunch.target, signal).catch(() => "unavailable" as const);
+        : await this.runner.find(pendingLaunch.target, signal, tx.workspace).catch(() => "unavailable" as const);
       signal?.throwIfAborted();
-      if (typeof found === "object") {
-        if (this.terminatingTerminals.has(found.terminal) || !this.store.claim(tx, this.owner)) return;
-        return this.store.recordLaunch(tx, this.owner, pendingLaunch.key, pendingLaunch.target, found.terminal,
-          { reconciling: true, createdMs: found.createdMs });
+      if (found !== "absent") {
+        this.launchAbsence.delete(id);
+        if (typeof found !== "object" || this.terminatingTerminals.has(found.terminal)) return;
+        return this.store.events.atomic(() => {
+          if (!this.store.claim(tx, this.owner)) return;
+          this.store.recordLaunch(tx, this.owner, pendingLaunch.key, pendingLaunch.target, found.terminal,
+            { reconciling: true, createdMs: found.createdMs });
+        });
       }
-      this.halt(tx, found === "unavailable" ? "hc_unavailable" : `runner_launch_unknown:${pendingLaunch.key}`);
+      // Start the absence grace period only after Herdr returns a complete inventory.
+      const previous = this.launchAbsence.get(id);
+      if (previous?.key !== pendingLaunch.key) {
+        this.launchAbsence.set(id, { key: pendingLaunch.key, since: this.store.now() });
+        return;
+      }
+      if (this.store.now() - previous.since < this.cleanupDelay(0)) return;
+      this.launchAbsence.delete(id);
+      this.halt(tx, `runner_launch_unknown:${pendingLaunch.key}`);
       if (tx.envelope.action !== "CONSULT") return this.presentation.blocker(this.store.transaction(id)!, signal);
       return;
     }
+    this.launchAbsence.delete(id);
+    if (tx.status === "queued") {
+      if (tx.envelope.action === "CONSULT") {
+        const workflow = this.workflow(tx);
+        if (!workflow || workflow.configRevision !== tx.envelope.route.configRevision) return this.halt(tx, "workflow_binding_changed");
+      }
+      return;
+    }
+    if (this.store.recordedRunnerExit(tx)) {
+      this.store.events.atomic(() => this.store.markQueued(id, tx.nextProbe));
+      return;
+    }
     if (!tx.terminal) return;
-    const obs = inventory !== undefined && this.runner.inspectFromInventory
-      ? this.runner.inspectFromInventory(tx, inventory) : await this.observeLegacyRunner(tx, signal);
+    const obs = inventory === "unavailable" ? { state: "unavailable" } as const :
+      inventory !== undefined && this.runner.inspectFromInventory
+        ? this.runner.inspectFromInventory(tx, inventory) : await this.observeLegacyRunner(tx, signal);
     signal?.throwIfAborted();
     const current = this.store.recordRunnerObservation(tx, obs);
     if (current.version !== tx.version || current.generation !== tx.generation || current.status !== "running") return;
     tx = current;
     // A complete inventory can temporarily omit a newly bound terminal.
     if (obs.state === "missing" && obs.inventoryComplete && now - (tx.hcObservedAt ?? now) < this.cleanupDelay(0)) return;
-    if (obs.state === "mismatch" || obs.state === "unavailable" && (inventory === "unavailable" || inventory === undefined)) {
+    if (obs.state === "mismatch" || obs.state === "unavailable" && inventory === undefined) {
       this.halt(tx, obs.state === "unavailable" ? "hc_unavailable" : `runner_status_unknown:${tx.terminal}`);
       if (tx.envelope.action !== "CONSULT") return this.presentation.blocker(this.store.transaction(id)!, signal);
       return;

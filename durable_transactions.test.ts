@@ -314,6 +314,197 @@ test("reconciliation samples Herdr once per tick and closes stalled runners with
   }
 });
 
+test("a delayed first Herdr observation does not reset consecutive runner crashes", async context => {
+  for (const initial of ["error", "working"] as const) await context.test(initial, async child => {
+    let finished = false;
+    const f = fixture(child, false, (_, runner) => ({ ...runner,
+      async listInventory() { return { complete: true, terminals: [] }; },
+      inspectFromInventory() {
+        return finished ? { state: "finished", exitCode: 1 } :
+          { state: "live", hcStatus: initial, turn: 1, activeChildren: 0, recentFinishedChildren: [] };
+      },
+    }));
+    const { id } = await f.launch();
+    for (let crash = 1; crash <= 3; crash++) {
+      const launchedAt = f.now;
+      assert.equal(f.store.transaction(id)?.terminal, `terminal-${crash}`);
+      f.advance(1_000);
+      await f.runtime.processOnce();
+      assert.equal(f.store.transaction(id)?.lastProgressAt, launchedAt);
+      if (initial === "error") {
+        f.advance(14_999);
+        await f.runtime.processOnce();
+        assert.equal(f.store.transaction(id)?.status, "running");
+        f.advance(1);
+      } else {
+        finished = true;
+        f.advance(1_000);
+      }
+      await f.runtime.processOnce();
+      const tx = f.store.transaction(id)!;
+      assert.equal(f.store.recordedRunnerExit(tx)?.consecutiveCrashes, crash);
+      assert.equal(counted(f), 0);
+      if (crash === 3) {
+        assert.equal(tx.status, "waiting-human");
+        assert.match(tx.waitingReason!, /^runner_circuit_open: 3 consecutive exits/);
+      } else {
+        assert.equal(tx.status, "queued");
+        assert.equal(tx.nextProbe, f.now + crash * 5_000);
+        finished = false;
+        f.advance(crash * 5_000);
+        await f.runtime.processOnce();
+      }
+    }
+  });
+});
+
+test("Herdr semantic progress requires an advancing turn, more children, a new finish or resumed work", async context => {
+  const f = fixture(context);
+  const { id } = await f.launch();
+  let tx = f.store.transaction(id)!;
+  const observations = [
+    ["working", 9, 0, [], false], ["working", 10, 0, [], true], ["done", 9, 0, [], false],
+    ["working", 9, 0, [], true], ["done", 9, 1, [], true], ["done", 9, 0, [], false],
+    ["done", 9, 0, ["child"], true], ["done", 9, 0, ["child"], false], ["done", 9, 0, [], false],
+  ] as const;
+  for (const [hcStatus, turn, activeChildren, recentFinishedChildren, progress] of observations) {
+    const previous = tx.lastProgressAt;
+    f.advance(1_000);
+    tx = f.store.recordRunnerObservation(tx, { state: "live", hcStatus, turn, activeChildren, recentFinishedChildren });
+    assert.equal(tx.lastProgressAt, progress ? f.now : previous, JSON.stringify([hcStatus, turn, activeChildren, recentFinishedChildren]));
+  }
+});
+
+test("bound runners halt at the global progress deadline during persistent Herdr inventory loss", async context => {
+  for (const failure of ["unavailable", "incomplete"] as const) await context.test(failure, async child => {
+    const f = fixture(child, false, (_, runner) => ({ ...runner,
+      async listInventory() { return failure === "unavailable" ? "unavailable" : { complete: false, terminals: [] }; },
+      inspectFromInventory(_tx, inventory) {
+        assert.deepEqual(inventory, { complete: false, terminals: [] });
+        return { state: "missing", inventoryComplete: false };
+      },
+    }));
+    f.lease = 3_700_000;
+    f.reopen();
+    const { id, token } = await f.launch();
+    const post = await http(child, f);
+    await f.runtime.processOnce();
+    assert.equal(f.store.transaction(id)?.status, "running");
+    f.advance(3_599_999);
+    await f.runtime.processOnce();
+    const running = f.store.transaction(id)!;
+    assert.equal(running.status, "running");
+    assert.equal(running.lastProgressAt, f.now - 3_599_999);
+    // A launcher's heartbeat can keep the slot occupied while Herdr is down.
+    assert.equal((await post("heartbeat", id, token, { requestId: "outage-heartbeat" })).body.directive, "continue");
+    assert.equal(counted(f), 1);
+    f.advance(1);
+    await f.runtime.processOnce();
+    assert.equal(f.store.transaction(id)?.status, "waiting-human");
+    assert.equal(f.store.transaction(id)?.waitingReason, "runner_progress_timeout");
+    assert.equal(counted(f), 0);
+    assert.equal(cleanupQueue(f).find(row => row.transactionId === id)?.mode, "close");
+  });
+});
+
+test("a lost replacement launch acknowledgement is reconciled before the old crash receipt", async context => {
+  let replacementName: string | undefined;
+  const finds: string[] = [];
+  const f = fixture(context, false, (_, runner) => ({ ...runner,
+    async start(input) {
+      const result = await runner.start(input);
+      if (!input.resume) return result;
+      replacementName = input.name;
+      throw new Error("lost launch acknowledgement");
+    },
+    async find(name, _signal, workspace) {
+      assert.equal(workspace, f.folder);
+      finds.push(name);
+      return name === replacementName ? { terminal: "terminal-2", createdMs: 222 } : "absent";
+    },
+  }));
+  const { id } = await f.launch();
+  f.probe = "exited";
+  await f.runtime.processOnce();
+  f.advance(5_000);
+  await f.runtime.processOnce();
+  const old = f.store.transaction(id)!;
+  assert.equal(old.terminal, "terminal-1");
+  assert.ok(f.store.recordedRunnerExit(old));
+  const pending = f.store.unresolvedEffects(id).find(({ kind }) => kind === "runner-launch")!;
+  assert.equal(pending.target, replacementName);
+  const leaseUntil = f.store.lease(old)!.lease_until;
+  f.reopen();
+  f.probe = "live";
+  await f.runtime.processOnce();
+  assert.deepEqual(finds, [], "a restart cannot take another owner's active lease");
+  f.advance(leaseUntil - f.now);
+  await f.runtime.processOnce();
+  const recovered = f.store.transaction(id)!;
+  assert.deepEqual(finds, [replacementName]);
+  assert.equal(recovered.terminal, "terminal-2");
+  assert.equal(recovered.terminalCreatedMs, 222);
+  assert.equal(recovered.status, "running");
+  assert.equal(recovered.piSession, old.piSession);
+  assert.equal(f.store.recordedRunnerExit(recovered), undefined);
+  assert.deepEqual(JSON.parse(f.store.effect(pending.key)!.receipt!), { terminal: "terminal-2", boundVersion: recovered.version });
+  assert.equal(f.launches.length, 2);
+});
+
+test("a pre-lifecycle queued launch survives a Herdr outage and reconciles only confirmed observations", async context => {
+  for (const terminalAppears of [true, false]) await context.test(terminalAppears ? "found" : "absent", async child => {
+    const pendingName = "durable-legacy-worker";
+    let result: RunnerStart | "absent" = "unavailable";
+    let finds = 0;
+    const f = fixture(child, false, (_, runner) => ({ ...runner,
+      async find(name, _signal, workspace) {
+        finds++;
+        assert.equal(name, pendingName);
+        assert.equal(workspace, f.folder);
+        return result;
+      },
+    }));
+    const dispatch = f.intent();
+    const { transactionId: id } = dispatch.envelope!;
+    await f.runtime.dispatch(dispatch, f.workflow);
+    const key = stableKey("legacy-pending-launch", id);
+    assert.ok(f.store.beginEffect(key, id, "runner-launch", pendingName));
+    const db = f.bus.store.db;
+    db.exec("DROP TABLE transaction_sessions; ALTER TABLE transactions DROP COLUMN last_progress_at");
+    f.reopen();
+    await f.runtime.processOnce();
+    f.advance(25 * 60 * 60_000);
+    await f.runtime.processOnce();
+    assert.equal(finds, 2);
+    assert.equal(f.store.transaction(id)?.status, "queued");
+    assert.equal(f.store.effect(key)?.receipt, null);
+    const current = f.store.transaction(id)!;
+    assert.equal(counted(f), 0);
+    assert.equal(current.terminal, null);
+    result = "absent";
+    await f.runtime.processOnce();
+    assert.equal(f.store.transaction(id)?.status, "queued", "first complete absence is provisional");
+    f.advance(1_999);
+    await f.runtime.processOnce();
+    assert.equal(f.store.transaction(id)?.status, "queued");
+    f.advance(1);
+    if (terminalAppears) result = { terminal: "terminal-legacy", createdMs: 111 };
+    await f.runtime.processOnce();
+    const reconciled = f.store.transaction(id)!;
+    if (terminalAppears) {
+      assert.equal(reconciled.terminal, "terminal-legacy");
+      assert.equal(reconciled.status, "running");
+      assert.equal(counted(f), 1);
+      assert.deepEqual(JSON.parse(f.store.effect(key)!.receipt!), { terminal: "terminal-legacy", boundVersion: reconciled.version });
+    } else {
+      assert.equal(reconciled.status, "waiting-human");
+      assert.equal(reconciled.waitingReason, `runner_launch_unknown:${key}`);
+      assert.equal(counted(f), 0);
+    }
+    assert.equal(f.launches.length, 0);
+  });
+});
+
 test("uncoded Herdr errors, finished entries and confirmed missing terminals converge on crash backoff", async context => {
   let observation: "error" | "finished" | "missing" = "error";
   const f = fixture(context, false, (_, runner) => ({ ...runner,
@@ -686,6 +877,7 @@ test("five real loopback callbacks enforce binding, scope, strict delivery ACKs 
 
 test("late callbacks use original commit time and completed transactions retain receipts", async (context) => {
   const f = fixture(context);
+  f.config.global.transaction.progressTimeoutSeconds = 10_800;
   const { id, token } = await f.launch();
   f.advance(7200_000);
   f.reopen();
