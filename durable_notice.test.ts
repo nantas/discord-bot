@@ -176,13 +176,13 @@ test("completed CONSULT renders a multiline answer and redacted evidence in one 
     return JSON.parse(JSON.stringify(payload)).components[0].components[2].content as string;
   };
   const rendered = render(notice);
-  assert.equal(rendered, ["**Decision confirmed**", "Release is ready.", "", "- Read `src/release.ts`", "```sh", "git status", "```",
-    "- Proof: [REDACTED]", "", "**关键证据**", "- CI <https://example.test/run/42> · Passed for [REDACTED]",
-    String.raw`- \[CI\]\(http\://example.test/run\) <https://example.test/safe-run>`, "- HTTP", "- Malformed", "- Credentials", "- Sensitive URL"].join("\n"));
+  assert.equal(rendered, ["**Decision confirmed**", "", "Release is ready.", "", "- Read `src/release.ts`", "```sh", "git status", "```",
+    "- Proof: [REDACTED]", "", "**关键证据**", "- [CI](<https://example.test/run/42>) · Passed for [REDACTED]",
+    String.raw`- [\[CI\](http://example.test/run)](<https://example.test/safe-run>)`, "- HTTP", "- Malformed", "- Credentials", "- Sensitive URL"].join("\n"));
   assert.doesNotMatch(rendered, /\[CI\]\(http:\/\//);
   assert.match(render({ ...notice, handoff: { ...handoff, headline: "Release is ready." } }), /^Release is ready\.\n/);
   const longUrl = `https://example.test/${"x".repeat(1300)}`;
-  assert.ok(render({ ...notice, handoff: { summary, evidence: [{ label: "Full URL", url: longUrl }] } }).endsWith(`- Full URL <${longUrl}>`));
+  assert.ok(render({ ...notice, handoff: { summary, evidence: [{ label: "Full URL", url: longUrl }] } }).endsWith(`- [Full URL](<${longUrl}>)`));
   assert.match(noticeSummary(notice), /Decision confirmed$/);
 
   const long = `First finding\n${"😀".repeat(1320)}\nLast finding`;

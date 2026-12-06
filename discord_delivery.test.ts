@@ -101,14 +101,15 @@ test("merged pull requests are announced while other pull request actions stay q
   const sent: string[] = [];
   const feed = openProjectFeed({
     statePath: join(directory, "feed.sqlite3"), channelId, repos: [repo],
-    summarize: async ({ events }: { events: ProjectEvent[] }) => events.map(({ id }) => id).join(","),
+    summarize: async ({ events }: { events: ProjectEvent[] }) =>
+      events.map(({ id, url }) => `${id} [PR #1](<${url}>)`).join(","),
     publish: async ({ content }: { content: string }) => { sent.push(content); },
     onError: (_repo: string, reason: string) => assert.fail(reason),
   });
   try {
     await feed.tick(snapshot([]), signal);
     await feed.tick(snapshot([pull("merged", "merged"), pull("labeled", "labeled")]), signal);
-    assert.deepEqual(sent, ["merged"]);
+    assert.deepEqual(sent, [`merged [PR #1](<https://github.com/${repo}/pull/1>)`]);
   } finally {
     feed.close();
     await rm(directory, { recursive: true, force: true });

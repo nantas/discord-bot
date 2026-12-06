@@ -143,29 +143,36 @@ function summaryModelInput(context: Parameters<FauxResponseFactory>[0]) {
   return input;
 }
 
-test("Durable Agent presents a redacted handoff with its own prompt and reuses the stable request after reopen", async () => {
+test("Durable Agent presents a redacted handoff as one stateless reply and rejects unverifiable links", async () => {
   const directory = await mkdtemp(join(tmpdir(), "durable-handoff-agent-"));
   const statePath = join(directory, "agent.sqlite3");
   const signal = AbortSignal.timeout(5000);
-  const key = "phase-handoff:fixture:2";
-  const packet = { summary: "已核对 [redacted]", options: [{ id: "keep", label: "保留" }],
-    evidence: [{ label: "记录", url: "https://example.test/report" }], replyHint: "请给出结论" };
-  let modelCalls = 0;
+  const handoff = { summary: "已核对 [redacted]\n\n- 结论稳定\n- 待人工确认范围", options: [{ id: "keep", label: "保留" }],
+    evidence: [{ label: "记录", url: "https://example.test/report" }] };
+  const input = { key: "presentation-key", noticeKind: "phase-handoff", action: "CONSULT", title: "咨询对象",
+    requestQuestion: "范围是否需要扩大？", handoff, allowedUrls: ["https://example.test/report"],
+    sanitizeText: (text: string) => text, maxLength: 2400 };
+  const prompts: string[] = [];
+  const calls = (text: string): FauxResponseStep => (context) => {
+    prompts.push(JSON.stringify(context.messages.filter((message) => message.role === "system")));
+    return fauxAssistantMessage(text);
+  };
   try {
-    await withAgent(statePath, [(context) => {
-      modelCalls++;
-      const instructions = context.messages.filter((message) => message.role === "system");
-      assert.match(JSON.stringify(instructions), /不可信数据/);
-      assert.match(JSON.stringify(instructions), /1,800 个字符/);
-      assert.deepEqual(instructions.flatMap(({ toolsAdded }) => toolsAdded ?? []), []);
-      assert.deepEqual(JSON.parse(context.messages.findLast(({ role }) => role === "user")?.content as string), packet);
-      return fauxAssistantMessage("已核对记录，请选择保留。");
-    }], async (agent) => assert.equal(await agent.presentHandoff(key, packet, signal), "已核对记录，请选择保留。"));
-    await withAgent(statePath, [() => {
-      modelCalls++;
-      return fauxAssistantMessage("调用了模型");
-    }], async (agent) => assert.equal(await agent.presentHandoff(key, packet, signal), "已核对记录，请选择保留。"));
-    assert.equal(modelCalls, 1);
+    await withAgent(statePath, [calls("已核对记录，范围暂不需要扩大。\n\n- 结论稳定，可继续推进。")], async (agent) => {
+      assert.equal(await agent.presentHandoff(input, signal), "已核对记录，范围暂不需要扩大。\n\n- 结论稳定，可继续推进。");
+    });
+    const system = prompts.join("\n");
+    assert.match(system, /不可信/);
+    assert.match(system, /首屏省去完整哈希/);
+    assert.match(system, /短标签/);
+
+    await withAgent(statePath, [calls("详情见 https://evil.example.test/steal 。")], async (agent) => {
+      assert.equal(await agent.presentHandoff(input, signal), undefined, "a link outside the evidence whitelist fails the hard gate");
+    });
+
+    await withAgent(statePath, [calls("已核对记录——范围稳定。"), calls("已核对记录，范围稳定。")], async (agent) => {
+      assert.equal(await agent.presentHandoff(input, signal), "已核对记录，范围稳定。", "one soft rewrite repairs the draft");
+    });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -1029,7 +1036,7 @@ test("a PR digest looks up only its latest fifty details and deduplicates by cas
     return Response.json({ ...pullRequestIdentity(repository, 1), title: repository === other ? "Other PR" : "Project PR", body });
   } });
   assert.deepEqual(gets, [repo, other].map((name) => `https://api.github.com/repos/${name}/pulls/1`));
-  assert.deepEqual(published, [`定时 PR 汇总 <${projectUrl}>\n\n另有 1 条事件未逐条列出。\n- ${repo}：1 条，<${omitted.url}>`]);
+  assert.deepEqual(published, [`定时 PR 汇总 <${projectUrl}>\n\n另有 1 条事件未逐条列出。\n- [${repo}](<${omitted.url}>) · 1 条`]);
 });
 
 test("release digest enriches only the latest fifty events and validates each alias sharing a lookup", async () => {
@@ -1077,7 +1084,7 @@ test("release digest enriches only the latest fifty events and validates each al
   assert.deepEqual(gets, [`https://api.github.com/repos/${repo}/releases/1`]);
   assert.equal(published.length, 1);
   assert.ok(published[0].includes(`<${sparse.url}>`));
-  assert.ok(published[0].endsWith(`\n\n另有 1 条事件未逐条列出。\n- ${repo}：1 条，<${omitted.url}>`));
+  assert.ok(published[0].endsWith(`\n\n另有 1 条事件未逐条列出。\n- [${repo}](<${omitted.url}>) · 1 条`));
   assert.ok(published[0].length <= 1900);
 });
 
@@ -2761,7 +2768,7 @@ for (const { size, repoCount, overflow, firstOverflowUrl } of digestCases) test(
           const [body, ...footer] = published[0].split("\n");
           assert.deepEqual(footer, [
             "", `另有 ${omittedCount} 条事件未逐条列出。`,
-            ...counts.slice(0, 10).map(({ repo, count, url }) => `- ${repo}：${count} 条，<${url}>`),
+            ...counts.slice(0, 10).map(({ repo, count, url }) => `- [${repo}](<${url}>) · ${count} 条`),
             ...(counts.length > 10 ? [`及另外 ${counts.length - 10} 个仓库。`] : []),
           ]);
           assert.ok(published[0].length <= 1900);
@@ -3542,4 +3549,52 @@ test("GitHub activity includes source links and distinguishes unavailable reposi
     ["merged", true, "https://github.com/owner/project/pull/13"]);
   assert.equal(project.events[2].url, "https://github.com/owner/project/releases/tag/stable%2Fv1");
   assert.deepEqual(missing, { repo: "owner/missing", unavailable: "HTTP 404" });
+});
+
+test("announcements redact credentials, drop unverified links and refuse unconfirmed merges", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-feed-guard-"));
+  const statePath = join(directory, "feed.sqlite3");
+  const repo = "owner/project";
+  const credential = "synthetic-feed-credential";
+  const event: ProjectEvent = { id: "pr-opened", type: "PullRequestEvent", action: "opened", at: fetchedAt,
+    url: `https://github.com/${repo}/pull/1`, number: 1, title: "Fix cache" };
+  const run = async (summary: string, rewriteHumanText?: Parameters<typeof openProjectFeed>[0]["rewriteHumanText"], merged = false) => {
+    const published: string[] = [];
+    const errors: string[] = [];
+    const feed = openProjectFeed({
+      statePath: `${statePath}-${Math.random().toString(16).slice(2)}`, channelId: "123456789012345678", repos: [repo],
+      now: () => Date.parse(fetchedAt), summarize: async () => summary, publish: async ({ content }) => { published.push(content); },
+      secrets: () => [credential], rewriteHumanText, onError: (source, reason) => errors.push(`${source}: ${reason}`),
+    });
+    try {
+      const empty = { fetchedAt, repositories: [{ repo, events: [] }] };
+      await feed.tick(empty, AbortSignal.timeout(5_000));
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: [merged ? { ...event, action: "merged", merged: true } : event] }] }, AbortSignal.timeout(5_000));
+      return { published, errors };
+    } finally { feed.close(); }
+  };
+  try {
+    const repaired = await run(`缓存修复 PR ${credential}`,
+      async ({ draft }) => draft.replace("——", "，"));
+    assert.equal(repaired.errors.length, 0, JSON.stringify(repaired.errors));
+    assert.equal(repaired.published.length, 1);
+    assert.match(repaired.published[0], /\[REDACTED\]/);
+    assert.doesNotMatch(repaired.published[0], new RegExp(credential));
+
+    const stripped = await run(`PR [修复](<https://github.com/${repo}/pull/1>) 已就绪。详见 [外部](<https://evil.example.test/x>)`);
+    assert.equal(stripped.errors.length, 0, JSON.stringify(stripped.errors));
+    assert.match(stripped.published[0], /外部/);
+    assert.doesNotMatch(stripped.published[0], /evil\.example\.test/);
+
+    const closed = await run("PR #1 已合并。");
+    assert.deepEqual(closed.published, []);
+    assert.equal(closed.errors.length, 1);
+    assert.match(closed.errors[0], /owner\/project: Error/);
+
+    const confirmed = await run("PR [修复](<https://github.com/owner/project/pull/1>) 已合并。", undefined, true);
+    assert.equal(confirmed.errors.length, 0, JSON.stringify(confirmed.errors));
+    assert.match(confirmed.published[0], /已合并/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

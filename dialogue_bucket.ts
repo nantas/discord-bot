@@ -9,8 +9,9 @@ import { splitDiscordReply } from "./discord_reply.ts";
 import { resolveReplyTargetContext } from "./durable_discord.ts";
 import type { DurableStore } from "./durable_store.ts";
 import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
-import { searchLedgerHistory, type LedgerSearchQuery } from "./ledger_search.ts";
 import { redact } from "./web/redact.ts";
+import { searchLedgerHistory, type LedgerSearchQuery } from "./ledger_search.ts";
+import { extractUrls, guardHumanText, guardWithHumanRewrite, stripUnallowedUrls, type RewriteHumanText } from "./human_text_guard.ts";
 
 export type DialogueInput = {
   guildId: string; parentChannelId: string; actualChannelId: string; messageId: string;
@@ -42,6 +43,7 @@ export type DialogueAgent = {
   openDialogue(key: string, signal: AbortSignal): Promise<ConversationId>;
   runDialogue(id: ConversationId, requestId: string, text: string, project: () => Promise<Projection>,
     onAdmitted: (id: SubmissionId) => void, signal: AbortSignal): Promise<string | null>;
+  rewriteHumanText?: RewriteHumanText;
 };
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -52,6 +54,7 @@ const inProgress = "status IN ('queued','outbox')";
 const tailTurns = 6;
 const tailBytes = 8 * 1024;
 const resultBytes = 18 * 1024;
+const unresolvedReply = "这条回复未通过内容校验，暂不发送。请换个说法再问一次，或直接查看卡片的技术详情。";
 
 function data(source: string, value: unknown) {
   // JSON escaping keeps markup in external values from imitating prompt section boundaries.
@@ -127,6 +130,20 @@ export function createDialogueBuckets({ store, eventsPath, agent, port, secrets,
     const credentials = secrets();
     return data(source, credentials ? redact(value, credentials) : "[REDACTED]");
   };
+  // A dialogue reply may cite links the turn observed, plus anything inside its own repositories.
+  // Links to other hosts are not verifiable from this turn and are removed before sending.
+  async function guardedReply(text: string, turn: Turn, projection: Projection | undefined, repos: readonly string[]) {
+    const sanitizeText = clean;
+    const options = { surface: "dialogue" as const, sanitizeText, maxLength: 12_000 };
+    const observed = new Set([turn.inbound_text, projection ? JSON.stringify(projection) : ""].flatMap(extractUrls));
+    const prefixes = repos.map(repo => `https://github.com/${repo.toLowerCase()}/`);
+    const guardOptions = { ...options, allowedUrls: [...observed], allowedUrlPrefixes: prefixes };
+    const guarded = await guardWithHumanRewrite(text, guardOptions, { requestId: turn.request_id }, agent.rewriteHumanText,
+      AbortSignal.any([shutdown, AbortSignal.timeout(20_000)]));
+    if (guarded) return guarded;
+    const stripped = guardHumanText(stripUnallowedUrls(sanitizeText(text), observed, prefixes), guardOptions);
+    return stripped.ok ? stripped.text : unresolvedReply;
+  }
   const findTurn = (id: string) => db.prepare("SELECT * FROM dialogue_turns WHERE discord_message_id = ?").get(id) as Turn | undefined;
   const findBucket = (turn: Turn) => db.prepare(`SELECT * FROM dialogue_buckets WHERE ${bucketWhere}`).get(...coordinates(turn)) as Bucket;
   const reposFor = (bucket: Bucket) => JSON.parse(bucket.allowed_repos_json) as string[];
@@ -213,12 +230,14 @@ export function createDialogueBuckets({ store, eventsPath, agent, port, secrets,
         db.prepare(`UPDATE dialogue_buckets SET conversation_id = ?, updated_at = ? WHERE ${bucketWhere}`).run(id, store.now(), ...coordinates(bucket));
         db.prepare("UPDATE dialogue_turns SET conversation_id = ?, updated_at = ? WHERE discord_message_id = ?").run(id, store.now(), turn.discord_message_id);
       });
-      const answer = await agent.runDialogue(id, turn.request_id, clean(turn.inbound_text), () => project(turn, reposFor(bucket)), submission => {
+      const projection = { current: undefined as Projection | undefined };
+      const answer = await agent.runDialogue(id, turn.request_id, clean(turn.inbound_text), async () =>
+        (projection.current = await project(turn, reposFor(bucket))), submission => {
         db.prepare("UPDATE dialogue_turns SET submission_id = ?, updated_at = ? WHERE discord_message_id = ?")
           .run(submission, store.now(), turn.discord_message_id);
       }, shutdown);
       shutdown.throwIfAborted();
-      const segments = splitDiscordReply(clean(answer || "暂时无法生成回答，请稍后再试。")).map((text, index) => ({
+      const segments = splitDiscordReply(await guardedReply(clean(answer || unresolvedReply), turn, projection.current, reposFor(bucket))).map((text, index) => ({
         key: hash(`${turn.request_id}:${index}`).slice(0, 24), text,
       }));
       store.events.atomic(() => {

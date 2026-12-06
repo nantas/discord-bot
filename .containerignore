@@ -13,6 +13,7 @@
 !discord_reply.ts
 !github_ask_tools.ts
 !github_rest.ts
+!human_text_guard.ts
 !migrate_feed.ts
 !project_agent.ts
 !project_channels.ts
@@ -24,6 +25,8 @@ prompts/*
 !prompts/ask.md
 !prompts/ask-general.md
 !prompts/dialogue.md
+!prompts/durable-handoff.md
+!prompts/human-style.md
 !prompts/announce.md
 !prompts/digest.md
 !prompts/release-summary.md

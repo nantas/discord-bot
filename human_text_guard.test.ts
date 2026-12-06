@@ -1,0 +1,177 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { chunkStructuredMarkdown, cleanEmptySlotArtifacts, extractUrls, formatRewriteFeedback, guardHumanText,
+  guardWithHumanRewrite, shortenHexHashesForProse, stripUnallowedUrls, truncateStructuredMarkdown, withinHumanTextDeadline,
+  type GuardOptions, type RewriteHumanText } from "./human_text_guard.ts";
+
+const report = "https://github.com/owner/project/issues/75";
+const evidence = { label: "记录", url: report };
+const options: GuardOptions = { surface: "handoff-card", allowedUrls: [report] };
+const issues = (text: string, extra: Partial<GuardOptions> = {}) => guardHumanText(text, { ...options, ...extra }).issues;
+const linear = AbortSignal.timeout(5_000);
+
+test("hard gates stop output that cannot be trusted", () => {
+  assert.deepEqual(issues(""), ["empty_text"]);
+  assert.deepEqual(issues("   \n\n "), ["empty_text"]);
+  assert.ok(issues("结论见 https://evil.example.test/steal").includes("unallowed_url"));
+  assert.ok(issues("结论见 [记录](<https://evil.example.test/steal>)").includes("unallowed_url"));
+  assert.ok(issues("[记录](javascript:alert(1))").includes("unallowed_url"));
+  assert.ok(issues("<https://user:password@example.test/x>").includes("unallowed_url"));
+  assert.ok(issues("```sh\ngit status\n").includes("unclosed_code_fence"));
+  assert.ok(issues("结论 [记录](https://github.com/owner/project/issues/75").includes("broken_markdown_link"));
+  assert.ok(issues("结论 [记录]: https://github.com/owner/project/issues/75").includes("broken_markdown_link"));
+  assert.ok(issues("结论 <@123456789012345678>").includes("unexpected_mention"));
+  assert.ok(issues("结论 @everyone").includes("unexpected_mention"));
+  const guarded = guardHumanText(`结论 [记录](<${report}>)`, options);
+  assert.deepEqual({ ok: guarded.ok, text: guarded.text }, { ok: true, text: `结论 [记录](<${report}>)` });
+});
+
+test("merge claims need a confirmed PR link on the same line", () => {
+  const pr = "https://github.com/owner/project/pull/12";
+  const merged = guardHumanText("已合并 [PR #12](<" + pr + ">)", { surface: "announce", allowedUrls: [pr], confirmedMergeUrls: new Set([pr]) });
+  assert.equal(merged.ok, true);
+  assert.equal(merged.issues.includes("unconfirmed_merged_claim"), false);
+  const closed = guardHumanText("PR #12 已合并", { surface: "announce", allowedUrls: [pr], confirmedMergeUrls: new Set() });
+  assert.equal(closed.ok, false);
+  assert.ok(closed.issues.includes("unconfirmed_merged_claim"));
+  const narrowed = guardHumanText("关闭但未合并 [PR #12](<" + pr + ">)", { surface: "announce", allowedUrls: [pr], confirmedMergeUrls: new Set() });
+  assert.equal(narrowed.ok, true);
+  assert.equal(guardHumanText("已合并", { surface: "handoff-card", forbidMergedClaim: true }).ok, false);
+});
+
+test("soft checks describe readability and style problems", () => {
+  const wall = `${"这是一句说明。".repeat(40)}`;
+  assert.ok(issues(wall).includes("wall_of_text"));
+  assert.equal(issues("- 一句。\n- 另一句。").includes("wall_of_text"), false);
+  const sha = "b989db49".padEnd(40, "0");
+  assert.ok(issues(`${sha} 已完成核对。`).includes("leading_hash_or_raw_url"));
+  assert.ok(issues(`${report} 已完成核对。`).includes("leading_hash_or_raw_url"));
+  assert.equal(issues(`结论先行。\n\n${sha} 已完成核对。`).includes("leading_hash_or_raw_url"), false);
+  assert.ok(issues("范围已确认——可以继续。").includes("em_dash"));
+  assert.ok(issues("这份“结论”可信。引用 \"quoted\" 时不规范。").includes("ascii_quote_in_cn"));
+  assert.equal(issues("English \"quoted\" text only.").includes("ascii_quote_in_cn"), false);
+  assert.ok(issues("本质是范围问题。").includes("ai_slop_phrase"));
+  assert.ok(issues("形成闭环。").includes("ai_slop_phrase"));
+  assert.ok(issues("结论稳定 🎉").includes("decorative_emoji"));
+  assert.equal(issues("🟣 PR 已确认合并").includes("decorative_emoji"), false);
+  assert.equal(issues("🆕 新建").includes("decorative_emoji"), false);
+  assert.ok(issues("批号 \\#218 已处理。").includes("redundant_escape"));
+  assert.ok(issues("**结论** 结论已确认。").includes("restated_bold_label"));
+  assert.ok(issues(`见 https://github.com/owner/project/pull/12/files/${"a".repeat(60)}`).includes("raw_long_url"));
+  assert.equal(issues(`[PR #12](<${"https://github.com/owner/project/pull/12"}>)`).includes("raw_long_url"), false);
+  assert.ok(issues("结论：可以直接推进。").includes("prose_colon"));
+  const clean = guardHumanText("结论已确认，可以推进。\n\n- 依据一\n- 依据二", options);
+  assert.deepEqual({ ok: clean.ok, needsRewrite: clean.needsRewrite, issues: clean.issues }, { ok: true, needsRewrite: false, issues: [] });
+});
+
+test("code fences and inline code may contain otherwise rejected characters", () => {
+  const guarded = guardHumanText("结论。\n\n```sh\ngh pr view 12 --json merged -- \"quoted\" — ok\n```\n\n`——` 保留", options);
+  assert.deepEqual(guarded.issues, []);
+});
+
+test("empty slots and long hashes are cleaned for prose", () => {
+  assert.equal(cleanEmptySlotArtifacts("当前基线 。"), "当前基线。");
+  assert.equal(cleanEmptySlotArtifacts("基线 。下一句。"), "基线。下一句。");
+  assert.equal(cleanEmptySlotArtifacts("交付 · 。后续。"), "交付。后续。");
+  assert.equal(cleanEmptySlotArtifacts("基线 · 0084 已确认。"), "基线 · 0084 已确认。");
+  const sha = "b989db49fedcba9876543210fedcba9876543210";
+  assert.equal(shortenHexHashesForProse(`提交 ${sha} 已完成`), "提交 `b989db4` 已完成");
+  assert.equal(shortenHexHashesForProse(`详见 ${report}`), `详见 ${report}`);
+  assert.equal(shortenHexHashesForProse(`\`${sha}\``), `\`${sha}\``);
+  assert.equal(shortenHexHashesForProse("deadbeefcafe1 已合并"), "deadbeefcafe1 已合并");
+});
+
+test("URLs are extracted from prose, links and angle destinations", () => {
+  assert.deepEqual(extractUrls(`见 [记录](<${report}>) 与 ${report}。`), [report, report]);
+  assert.deepEqual(extractUrls("见 <https://example.test/a_(b)> 与 https://example.test/c."), ["https://example.test/a_(b)", "https://example.test/c"]);
+  assert.deepEqual(extractUrls("没有链接"), []);
+});
+
+test("truncation prefers structure, keeps links and URLs whole, and closes fences", () => {
+  const sentence = "第一句结论。".repeat(30);
+  const cut = truncateStructuredMarkdown(sentence, 100, "…");
+  assert.ok(cut.length <= 100);
+  assert.match(cut, /…$/);
+  assert.ok(sentence.startsWith(cut.slice(0, -1)));
+  const paragraphs = `${"甲".repeat(200)}\n\n${"乙".repeat(200)}`;
+  assert.equal(truncateStructuredMarkdown(paragraphs, 260, "…"), `${"甲".repeat(200)}…`);
+  const link = `[记录](<${report}>)`;
+  const linked = truncateStructuredMarkdown(`说明${"文".repeat(40)}${link}`, 60, "…");
+  assert.ok(linked.endsWith("…"));
+  assert.ok(!linked.includes("[记录"));
+  const fenced = `说明\n\n\`\`\`sh\n${"命令\n".repeat(50)}\`\`\``;
+  const closed = truncateStructuredMarkdown(fenced, 80, "…");
+  assert.match(closed, /```\n?…$/);
+  assert.equal((closed.match(/```/g) ?? []).length, 2);
+  const emoji = "😀".repeat(40);
+  const kept = truncateStructuredMarkdown(emoji, 21, "…");
+  assert.equal(kept.length, 21);
+  assert.equal(/[\uD800-\uDBFF]$/u.test(kept), false);
+  assert.equal(truncateStructuredMarkdown("短", 0, "…"), "");
+  assert.equal(truncateStructuredMarkdown("短", 10, "…"), "短");
+  assert.equal(truncateStructuredMarkdown(emoji, 1, "…"), "…");
+});
+
+test("chunking keeps every part inside the limit and never breaks a fence or link", () => {
+  const body = [(`段落一。${"字".repeat(120)}\n\n`), `[记录](<${report}>)\n\n`, "```sh\n" + "echo 1\n".repeat(40) + "```\n\n", `末尾${"字".repeat(40)}`].join("");
+  const chunks = chunkStructuredMarkdown(body, 200);
+  assert.ok(chunks.length > 1);
+  for (const chunk of chunks) assert.ok(chunk.length <= 200, String(chunk.length));
+  for (const chunk of chunks) assert.equal((chunk.match(/```/g) ?? []).length % 2, 0);
+  assert.ok(chunks.join("").includes(report));
+  assert.deepEqual(chunkStructuredMarkdown("短", 10), ["短"]);
+  assert.deepEqual(chunkStructuredMarkdown("短", 0), []);
+  const unbreakable = `https://example.test/${"x".repeat(400)}`;
+  const pieces = chunkStructuredMarkdown(unbreakable, 100);
+  for (const piece of pieces) assert.ok(piece.length <= 100);
+});
+
+test("unverifiable links are stripped without dropping the surrounding facts", () => {
+  const kept = stripUnallowedUrls(`结论 [记录](<${report}>) 与 [外部](<https://evil.example.test/x>)。`, [report]);
+  assert.equal(kept, "结论 [记录](<https://github.com/owner/project/issues/75>) 与 外部。");
+  assert.equal(stripUnallowedUrls(`见 https://evil.example.test/x`, [report]), "见 （链接已省略）");
+  assert.equal(stripUnallowedUrls(`见 https://github.com/other/repo/pull/1`, [report], ["https://github.com/other/repo/"]),
+    "见 https://github.com/other/repo/pull/1");
+});
+
+test("one conditional rewrite repairs soft issues and a failing gate stays closed", async () => {
+  const draft = "范围已确认——可以继续。";
+  const rewrites: string[] = [];
+  const rewrite: RewriteHumanText = async ({ draft: input, issues: found }) => {
+    rewrites.push(formatRewriteFeedback(found));
+    return input.replace("——", "，");
+  };
+  assert.equal(await guardWithHumanRewrite(draft, options, { key: "grounded" }, rewrite, linear), "范围已确认，可以继续。");
+  assert.equal(rewrites.length, 1);
+  assert.match(rewrites[0], /删掉长破折号/);
+  const rejected: RewriteHumanText = async () => `结论见 https://evil.example.test/steal`;
+  assert.equal(await guardWithHumanRewrite("范围已确认——", options, {}, rejected, linear), undefined);
+  const slow: RewriteHumanText = async () => {
+    await sleep(500, undefined, { signal: AbortSignal.timeout(400) });
+    return "不应采纳。";
+  };
+  const abort = AbortSignal.timeout(20);
+  assert.equal(await guardWithHumanRewrite("范围已确认——", options, {}, slow, abort), undefined);
+  assert.equal(await guardWithHumanRewrite("范围已确认——", options, {}, undefined, linear), "范围已确认——");
+  assert.equal(await guardWithHumanRewrite("结论见 https://evil.example.test/x", options, {}, undefined, linear), undefined);
+  await assert.rejects(withinHumanTextDeadline(async () => "x", AbortSignal.abort(new Error("stopped"))));
+  assert.equal(await withinHumanTextDeadline(async () => "ok", linear), "ok");
+});
+
+test("a handoff card keeps numbers readable and hides raw hashes below the lead line", () => {
+  const sha = "b989db49fedcba9876543210fedcba9876543210";
+  const card = [`只读咨询已完成，范围没有扩大。`, `- 已核对 ${sha}`, `- 待你确认是否合并`, "", `[记录](<${report}>)`].join("\n");
+  const guarded = guardHumanText(shortenHexHashesForProse(card), { ...options, forbidMergedClaim: false });
+  assert.equal(guarded.ok, true);
+  assert.deepEqual(guarded.issues, []);
+  assert.equal(guarded.text.includes(sha), false);
+  assert.equal(guarded.text, [`只读咨询已完成，范围没有扩大。`, "- 已核对 `b989db4`", "- 待你确认是否合并", "", `[记录](<${report}>)`].join("\n"));
+});
+
+test("guard output honors the surface length budget", () => {
+  const guarded = guardHumanText("结论。" + "说明。".repeat(200), { surface: "announce", maxLength: 120 });
+  assert.ok(guarded.text.length <= 120);
+  assert.match(guarded.text, /（其余内容已省略）$/);
+  assert.equal(guarded.ok, true);
+});

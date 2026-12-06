@@ -4,6 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import { formatPullRequestAnnouncement, isReleaseAnnouncement, summaryRequestId, type DigestEvent, type ProjectEvent, type ProjectSnapshot, type SummarizeDigestRequest, type SummarizeRequest,
   type SummaryGeneration, type SummaryInput, type SummaryInspection } from "./project_agent.ts";
 import { defaultAnnouncementTypes } from "./project_channels.ts";
+import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
+import { guardHumanText, guardWithHumanRewrite, stripUnallowedUrls, truncateStructuredMarkdown, type RewriteHumanText } from "./human_text_guard.ts";
 
 type PendingSummary = { content: string | null; attempt: number; nonce: string | null; generation_started_at: number | null };
 type PendingAnnouncement = PendingSummary & { id: string; repo: string; events: string };
@@ -37,6 +39,8 @@ type FeedOptions = {
   abortGeneration?: (generation: SummaryGeneration, signal: AbortSignal) => Promise<void>;
   publish: (message: { content: string; nonce: string }, signal: AbortSignal) => Promise<unknown>;
   publishTimeoutMs?: number;
+  secrets?: BucketSecrets;
+  rewriteHumanText?: RewriteHumanText;
   onError: (source: string, reason: string) => void;
 };
 
@@ -159,8 +163,25 @@ export function openProjectFeed(options: FeedOptions) {
 
 function createProjectFeed(db: DatabaseSync, {
   channelId, repos, announcementTypes, announcementIntervals, routedEvents = false, maxEventAgeMinutes = 60, now = Date.now,
-  monotonicNow = () => performance.now(), summarize, summarizeDigest, inspectGeneration, abortGeneration, publish, publishTimeoutMs = 30_000, onError,
+  monotonicNow = () => performance.now(), summarize, summarizeDigest, inspectGeneration, abortGeneration, publish, publishTimeoutMs = 30_000,
+  secrets, rewriteHumanText, onError,
 }: FeedOptions) {
+  const sanitizeText = secrets ? (text: string) => redactBucketText(text, secrets()) : (text: string) => text;
+  /** Rejects unverifiable links and merge claims before a broadcast is stored or sent. */
+  async function guardedContent(draft: string, events: readonly ProjectEvent[], surface: "announce" | "digest", signal: AbortSignal) {
+    const allowedUrls = [...new Set(events.flatMap(({ url }) => url ? [url] : []))];
+    // The code-appended digest footer and related-object references stay inside subscribed repositories.
+    const allowedUrlPrefixes = [...subscribedRepos].map(repo => `https://github.com/${repo.toLowerCase()}/`);
+    const confirmedMergeUrls = new Set(events.filter(({ merged, action }) => merged === true || action === "merged").map(({ url }) => url));
+    const guardOptions = { surface, allowedUrls, allowedUrlPrefixes, confirmedMergeUrls, sanitizeText, maxLength: 1900 };
+    const grounded = { surface, events: events.map(({ id, url, merged, action, actor, number, type }) => ({ id, url, merged, action, actor, number, type })) };
+    const rewriteSignal = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+    const guarded = await guardWithHumanRewrite(draft, guardOptions, grounded, rewriteHumanText, rewriteSignal);
+    if (guarded) return guarded;
+    // Keep the verified facts and drop only the links the guard could not confirm.
+    const stripped = guardHumanText(stripUnallowedUrls(sanitizeText(draft), allowedUrls, allowedUrlPrefixes), guardOptions);
+    return stripped.ok ? stripped.text : null;
+  }
   const subscribedRepos = new Set(repos);
   const includedTypes = new Set(announcementIntervals?.keys() ?? announcementTypes ?? defaultAnnouncementTypes);
   const knownRepo = db.prepare("SELECT 1 FROM repositories WHERE name = ?");
@@ -375,7 +396,8 @@ function createProjectFeed(db: DatabaseSync, {
       if (pendingSettlements.has(key) || !delivery.markAttempt()) return;
       latestSends.set(key, attempt);
       try {
-        await publish({ content, nonce }, sendSignal);
+        // Redaction happens once, at the single outbound choke point for announcements and digests.
+      await publish({ content: truncateStructuredMarkdown(sanitizeText(content), 1900, "\n……（其余内容已省略）"), nonce }, sendSignal);
       } catch (error) {
         if (!closed && !previouslyUnconfirmed && !pendingSettlements.has(key)
           && error instanceof AnnouncementRejected && latestSends.get(key) === attempt) {
@@ -525,10 +547,11 @@ function createProjectFeed(db: DatabaseSync, {
 
   async function generateAnnouncement(id: string, repo: string, events: ProjectEvent[], attempt: number, signal: AbortSignal) {
     startPendingGeneration.run(now(), id);
-    const content = await summarizeBatch(repo, events, id, attempt, signal, true);
+    const draft = await summarizeBatch(repo, events, id, attempt, signal, true);
+    const content = draft && await guardedContent(draft, events, "announce", signal);
     if (!content) {
       incrementAttempt.run(id);
-      throw new Error("Agent 未返回摘要");
+      throw new Error("Agent 未返回可用摘要");
     }
     saveContent.run(content, id);
     return content;
@@ -537,10 +560,11 @@ function createProjectFeed(db: DatabaseSync, {
   async function generateDigest(window: number, eventType: ProjectEvent["type"], events: DigestEvent[], batchId: string, attempt: number, signal: AbortSignal) {
     if (!summarizeDigest) throw new Error("缺少定时汇总摘要处理器");
     startDigestGeneration.run(now(), window);
-    const content = await summarizeWindow(eventType, events, batchId, attempt, signal, true);
+    const draft = await summarizeWindow(eventType, events, batchId, attempt, signal, true);
+    const content = draft && await guardedContent(draft, events.map(({ event }) => event), "digest", signal);
     if (!content) {
       retryDigest.run(window);
-      throw new Error("Agent 未返回摘要");
+      throw new Error("Agent 未返回可用摘要");
     }
     saveDigest.run(content, window);
     return content;

@@ -608,3 +608,19 @@ test("loopback console lists dialogue buckets and pages isolated, redacted Pi tr
     assert.equal((await fetch(`${base}/dialogue-buckets/${ref}/transcript`, { method: "POST" })).status, 405);
   } finally { await web.close(); }
 });
+
+test("dialogue replies pass the human guard, repair one style issue and drop links the turn never observed", async t => {
+  const f = fixture(t);
+  const service = await f.start([
+    () => fauxAssistantMessage("范围已确认——可以继续。"),
+    () => fauxAssistantMessage("范围已确认，可以继续。"),
+    () => fauxAssistantMessage("详见 [外部记录](<https://evil.example.test/steal>)。"),
+  ]);
+  try {
+    await service.accept("guarded", "确认范围了吗");
+    await service.accept("unverifiable", "还有别的记录吗");
+    assert.deepEqual(f.sent.map(({ text }) => text), ["范围已确认，可以继续。", "详见 外部记录。"]);
+    assert.doesNotMatch(JSON.stringify(f.sent), /evil\.example\.test/);
+    assert.equal(f.errors.length, 0);
+  } finally { await service.close(); }
+});

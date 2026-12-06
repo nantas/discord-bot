@@ -4,6 +4,7 @@ import { stableKey, type TransactionRef } from "./event_router.ts";
 import type { DurableStore } from "./durable_store.ts";
 import type { Handoff } from "./durable_handoff.ts";
 import type { RouteIntent } from "./event_store.ts";
+import { cleanEmptySlotArtifacts, shortenHexHashesForProse, truncateStructuredMarkdown } from "./human_text_guard.ts";
 
 export type ObjectMeta = { repository: string; kind: TransactionRef["object"]["kind"]; number: number; title: string | null; url: string };
 export type NoticeDisposition = "decide" | "recover" | "action" | "fyi";
@@ -11,7 +12,8 @@ export type NoticeLifecycle = "open" | "resolved" | "invalidated" | "superseded"
 export type HumanNotice = {
   kind: "approval" | "blocker" | "phase-handoff" | "notify"; object: ObjectMeta;
   disposition: NoticeDisposition; lifecycle: NoticeLifecycle; badge: string; summary: string; handoff?: Handoff;
-  transactionId?: string; approvalId?: string; handoffKey?: string; phase?: string; waitingReason?: string; approvalPreview?: string; requestSummary?: string; richConsult?: boolean;
+  transactionId?: string; approvalId?: string; handoffKey?: string; phase?: string; waitingReason?: string; approvalPreview?: string; requestSummary?: string;
+  richConsult?: boolean; presentedBody?: string; synthetic?: boolean;
 };
 export type PresentationSlot = {
   pending_sync?: number;
@@ -63,41 +65,55 @@ const reasons: Record<string, string> = {
   hc_unavailable: "无法连接 Herdr。请确认本机 Herdr 服务和登录会话可用，再恢复事务。",
   runner_launch_unknown: "运行器启动结果待核实。请核对原终端与启动收据，再决定是否重试。",
   runner_status_unknown: "运行器状态待核实。请检查原终端是否仍在执行，再恢复事务。",
-  side_effect_unknown: "外部操作结果待核实。请查验目标和操作收据后再恢复，避免重复执行。",
+  side_effect_unknown: "操作结果未知。外部写入可能已经生效，先核对目标和操作收据，再决定是否重试。",
+  runner_crash_limit: "运行器连续异常退出，已停止自动重试。查看运行日志处理退出原因，再手动恢复。",
+  runner_unclosed_turn: "运行器回合已结束，但事务没有提交结果或等待状态。核对最后一次操作，再提交结果或恢复。",
+  runner_blocked: "运行器持续阻塞，事务已暂停。查看技术详情确认卡住的位置，再恢复。",
+  runner_progress_timeout: "运行器长时间没有新进展，事务已暂停。确认它是否仍在工作，再恢复或取消。",
+  operator_cancelled: "操作员已取消本次事务。",
   missing_checkpoint: "缺少恢复检查点。请核实已完成的操作并补齐恢复依据。",
   dispatch_object_changed: "派发依据已变化。请在 GitHub 核对当前对象与原事务范围。",
   dispatch_object_unavailable: "无法读取派发对象。请检查对象是否可访问及仓库权限。",
-  dispatch_failed: "任务派发失败。请核对运行器状态和派发收据，再恢复事务。",
+  dispatch_failed: "任务派发失败，尚未确认运行器是否启动。先核对运行器状态和派发收据，再恢复事务。",
 };
 export function waitingReasonText(reason: string | null) {
   const code = reason?.split(":",1)[0] ?? "";
-  return Object.hasOwn(reasons, code) ? reasons[code] : "事务需要人工恢复。请查看技术详情，核实最后一次操作的收据后重试。";
+  return Object.hasOwn(reasons, code) ? reasons[code] : `事务因 ${plainText(code || reason || "未知原因", 60)} 暂停。查看技术详情的收据后再恢复。`;
+}
+
+/** Known English codes get a Chinese label. Other reasons are already written for humans. */
+export function waitingReasonLabel(reason: string | null) {
+  const code = reason?.split(":", 1)[0] ?? "";
+  return Object.hasOwn(reasons, code) ? reasons[code] : undefined;
 }
 
 export const consultFailurePhase = "咨询失败";
 
 export function consultFailureSummary(reason: string) {
   const code = reason.split(":", 1)[0];
-  const failure: Record<string, string> = {
-    worktree_unavailable: "事务工作树不可用。请检查受信路径、远端分支和访问权限。",
-    runner_crash_limit: "运行器连续退出。请检查运行日志。",
-  runner_circuit_open: "运行器连续退出，已停止自动重试。请检查运行日志。",
-  runner_unclosed_turn: "运行器回合已结束，事务仍未提交完成或等待状态。",
-  runner_blocked: "运行器持续阻塞，已暂停事务。",
-  runner_progress_timeout: "运行器长时间没有提交进展，已暂停事务。",
-  operator_cancelled: "操作员已取消事务。",
-  "waiting-external": "等待外部事件",
-  cancelled: "已取消",
-    runner_exited: "运行器在提交结果前退出。请检查运行日志。",
-    hc_unavailable: "无法连接 Herdr。请检查本机服务和登录会话。",
-    runner_launch_unknown: "运行器启动结果未确认。请检查运行日志。",
-    runner_status_unknown: "无法确认运行器状态。请检查运行日志。",
-    dispatch_failed: "运行器启动失败。请检查运行日志。",
-    workflow_binding_changed: "工作流绑定已变更。请检查仓库和工作流配置。",
-    dispatch_object_changed: "GitHub 对象已变更。请核对最新状态。",
-    dispatch_object_unavailable: "无法读取 GitHub 对象。请检查对象及仓库权限。",
+  // Confirmed failures are safe to retry. Unknown outcomes require receipts first.
+  const confirmed: Record<string, string> = {
+    worktree_unavailable: "事务工作树不可用。检查受信路径、远端分支和访问权限后可以重试。",
+    runner_crash_limit: "运行器连续退出。检查运行日志处理退出原因后可以重试。",
+    runner_circuit_open: "运行器连续退出，已停止自动重试。检查运行日志后可以重试。",
+    runner_exited: "运行器在提交结果前退出。检查运行日志后可以重试。",
+    hc_unavailable: "无法连接 Herdr。确认本机服务和登录会话可用后可以重试。",
+    dispatch_failed: "运行器启动失败，尚未确认是否执行过任何写入。可以先重试。",
+    workflow_binding_changed: "工作流绑定已变更。核对仓库和工作流配置后可以重试。",
+    dispatch_object_changed: "GitHub 对象已变更。核对最新状态后可以重试。",
+    dispatch_object_unavailable: "无法读取 GitHub 对象。确认对象和仓库权限后可以重试。",
+    runner_blocked: "运行器持续阻塞，已暂停事务。处理阻塞后可以重试。",
+    runner_progress_timeout: "运行器长时间没有提交进展，已暂停事务。确认它是否仍在工作，再决定重试或取消。",
+    runner_unclosed_turn: "运行器回合已结束，但事务没有提交结果或等待状态。核对最后一次操作后可以重试。",
   };
-  return `只读咨询已结束。${Object.hasOwn(failure, code) ? failure[code] : "请检查事务详情及运行日志。"}处理后可在频道发起新的咨询。`;
+  const unknown: Record<string, string> = {
+    runner_launch_unknown: "运行器启动结果未知。先核对原终端和启动收据，确认没有执行过写入再重试。",
+    runner_status_unknown: "无法确认运行器状态。先查看原终端是否仍在执行，再决定是否重试。",
+    side_effect_unknown: "外部操作结果未知。先核对目标和操作收据，避免重复执行。",
+  };
+  const text = Object.hasOwn(confirmed, code) ? confirmed[code]
+    : Object.hasOwn(unknown, code) ? unknown[code] : "请查看技术详情，核对最后一次操作的收据后再决定是否重试。";
+  return `只读咨询已结束。${text}处理好后可在频道发起新的咨询。`;
 }
 
 export function plainText(value: string, max: number) {
@@ -105,9 +121,10 @@ export function plainText(value: string, max: number) {
 }
 
 export function conciseText(value: string, max = 340) {
-  const withoutHashes = value.replace(/\b[a-f\d]{40,64}\b/gi, "");
-  const prose = withoutHashes.split(/\r?\n/).filter(line => !/^\s*(?:```|\$ |(?:git|gh|npm|node|uv|python3?|curl|hc)\s)/.test(line)).join(" ");
-  return plainText(prose, max) || plainText(withoutHashes, max) || plainText(value, max);
+  const withoutHashes = shortenHexHashesForProse(value);
+  const prose = cleanEmptySlotArtifacts(withoutHashes.split(/\r?\n/)
+    .filter(line => line.trim() && !/^\s*(?:```|\$ |(?:git|gh|npm|node|uv|python3?|curl|hc)\s)/.test(line)).join(" "));
+  return truncateStructuredMarkdown(prose, max, "…") || plainText(withoutHashes, max) || plainText(value, max);
 }
 export function sanitizeControlPlaneText(value: string, secrets: ReturnType<BucketSecrets>) {
   return redactBucketText(value, secrets);
@@ -138,15 +155,16 @@ const needsHuman = ({ status }: UnfinishedTransaction) => status === "waiting-hu
 function rolloverMessage(label: string, rows: UnfinishedTransaction[], credentials: readonly string[]) {
   const display = (value: string, length: number) => plainText(redactBucketText(value, credentials), length);
   const human = rows.filter(needsHuman).sort((left, right) => left.status === right.status ? 0 : left.status === "waiting-human" ? -1 : 1);
-  const line = (row: UnfinishedTransaction) => `${display(row.repository, 65)} · ${display(row.transactionId, 12)} · ${display(row.phase, 36)}`;
-  const lines = human.slice(0, 6).map(row => `• ${row.status === "waiting-human" ? "等待人工" : "等待审批"} · ${line(row)}${row.waitingReason ? ` · ${display(row.waitingReason, 70)}` : ""}`);
+  const line = (row: UnfinishedTransaction) => `${display(row.repository, 65)} · ${display(row.phase, 36)} · ${display(row.transactionId, 12)}`;
+  const shortReason = (value: string | null) => value ? plainText(waitingReasonLabel(value) ?? value, 90) : "";
+  const lines = human.slice(0, 6).map(row => `- ${row.status === "waiting-human" ? "等待人工" : "等待审批"} · ${line(row)}${row.waitingReason ? ` · ${shortReason(row.waitingReason)}` : ""}`);
   if (human.length > 6) lines.push(`另有 ${human.length - 6} 项等待人工或审批`);
   for (const [status, title] of [["running", "运行中"], ["queued", "排队中"], ["waiting-external", "等待外部事件"]]) {
     const group = rows.filter(row => row.status === status);
     const example = group.find(row => row.stalledSince !== null || row.queueBlockReason) ?? group[0];
     lines.push(`${title} ${group.length}${example ? ` · ${line(example)}${example.stalledSince !== null ? "（停滞）" : ""}` : ""}`);
   }
-  return [`${label} · 未完成事务 ${rows.length}`, ...lines].join("\n");
+  return [`${label} · 未完成事务 ${rows.length}`, ...lines, "用 `/inbox` 查看待你处理的事项。"].join("\n");
 }
 
 type RolloverPort = {
@@ -190,7 +208,7 @@ export function createBucketRollover({ store, schedule, channels, sweep, port, s
     if (!found) db.prepare("UPDATE bucket_channel_reminders SET attempted_at = coalesce(attempted_at, ?) WHERE channel_id = ? AND window_start = ?")
       .run(store.now(), channel, window);
     const body = redactBucketText(receipt.body, credentials);
-    const messageId = found ?? await port.send(channel, `${body.slice(0, 1900).toWellFormed()}\n-# ${marker}`, nonce, signal);
+    const messageId = found ?? await port.send(channel, `${truncateStructuredMarkdown(body, 1900, "\n……（其余事务已省略，用 `/inbox` 查看全部）")}\n-# ${marker}`, nonce, signal);
     db.prepare("UPDATE bucket_channel_reminders SET message_id = ?, body = NULL WHERE channel_id = ? AND window_start = ?")
       .run(messageId, channel, window);
   }

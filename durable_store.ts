@@ -211,6 +211,9 @@ export class DurableStore {
         handoff TEXT NOT NULL, created_at INTEGER NOT NULL, presented_at INTEGER
       ) STRICT;
       CREATE INDEX IF NOT EXISTS phase_handoffs_pending ON phase_handoffs(created_at) WHERE presented_at IS NULL;
+      CREATE TABLE IF NOT EXISTS handoff_presentations (
+        cache_key TEXT PRIMARY KEY, body TEXT NOT NULL, created_at INTEGER NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS approval_audit (
         approvalId TEXT NOT NULL REFERENCES approvals(approvalId), evidence TEXT NOT NULL,
         reply TEXT NOT NULL, outcome TEXT NOT NULL, created_at INTEGER NOT NULL, transactionId TEXT, PRIMARY KEY(approvalId, evidence)
@@ -703,6 +706,15 @@ export class DurableStore {
       const { repository, issueNumber } = matches[0];
       return { repository, issueNumber };
     }
+  }
+
+  getPresentedHandoff(key: string): string | undefined {
+    return this.events.db.prepare("SELECT body FROM handoff_presentations WHERE cache_key = ?").get(key)?.body as string | undefined;
+  }
+
+  savePresentedHandoff(key: string, body: string) {
+    this.events.db.prepare(`INSERT INTO handoff_presentations VALUES (?, ?, ?)
+      ON CONFLICT(cache_key) DO UPDATE SET body = excluded.body, created_at = excluded.created_at`).run(key, body, this.now());
   }
 
   markPhaseHandoffPresented(handoffKey: string) {

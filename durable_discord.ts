@@ -9,6 +9,8 @@ import type { NativeConfig } from "./native_config.ts";
 import type { DurablePresentation, DurableRuntime } from "./durable_runtime.ts";
 import { DurableError, terminalStatus, type Approval, type ApprovalDecision, type CreatedIssue, type DiscordMapping, type DurableStore } from "./durable_store.ts";
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
+import { chunkStructuredMarkdown, truncateStructuredMarkdown } from "./human_text_guard.ts";
+import type { PresentHandoff } from "./project_agent.ts";
 
 export function approvalButtons(approval: Pick<Approval, "approvalId" | "version" | "receipt" | "invalidated" | "handoff">,
   safeLabel = (label: string) => label) {
@@ -192,7 +194,7 @@ function isChannelUnavailableError(error: unknown) {
 class PresentationChannelUnavailable extends Error {}
 
 export function createDurablePresentation(store: DurableStore, config: NativeConfig, port: DiscordPresentationPort,
-  knownSecrets: BucketSecrets = () => []): DurablePresentation {
+  knownSecrets: BucketSecrets = () => [], presentHandoff?: PresentHandoff): DurablePresentation {
   const inFlight = new Map<string, Promise<DiscordMapping>>();
   const channelId = (workflow: Workflow) => config.instance.discord.channelIds[workflow.discordChannel];
   const configuredWorkflowChannels = workflowChannels(config);
@@ -258,7 +260,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
         throw new PresentationChannelUnavailable("discord_source_thread_unavailable");
       }
       const id = existing ?? await request(() => port.send(target, { ...message, ...(replyTo && { replyTo }),
-        content: message.content.slice(0, 1900) + "\n-# " + marker }, nonce, signal), isChannelUnavailableError);
+        content: truncateStructuredMarkdown(message.content, 1900, "\n……（其余内容已省略）") + "\n-# " + marker }, nonce, signal), isChannelUnavailableError);
       const mapping: DiscordMapping = { format_version: message.card && !legacy ? "v2" : "legacy", channel_id: target, message_id: id, thread_id: threadId(target) };
       store.recordDiscordEffect(key, id, mapping, transactionId,
         existing ? undefined : summary);
@@ -298,6 +300,32 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     });
   }
 
+  // The model writes only the narrative. Titles, links, drafts, options and buttons stay code-owned.
+  async function presentedBodyFor(notice: HumanNotice, approval: Approval | undefined, signal?: AbortSignal) {
+    if (!presentHandoff || notice.synthetic || !notice.handoff) return;
+    const secrets = knownSecrets();
+    const sanitizeText = (value: string) => sanitizeControlPlaneText(value, secrets);
+    const handoff = notice.handoff;
+    const evidence = [...(handoff.evidence ?? []), ...(approval?.handoff?.evidence ?? [])];
+    const allowedUrls = [...new Set(evidence.flatMap(({ url }) => url ? [safeHandoffEvidenceUrl(url, sanitizeText)] : [])
+      .filter((url): url is string => !!url))];
+    const cacheKey = stableKey("handoff-presentation", notice.kind, notice.object.repository, String(notice.object.number),
+      stableKey(JSON.stringify(handoff)), approval?.question ?? "");
+    const saved = store.getPresentedHandoff(cacheKey);
+    if (saved) return saved;
+    try {
+      const body = await presentHandoff({ key: cacheKey, noticeKind: notice.kind,
+        action: notice.transactionId ? store.transaction(notice.transactionId)?.envelope.action : undefined,
+        title: notice.object.title ?? undefined, requestQuestion: handoff.question ?? approval?.question,
+        handoff, allowedUrls, sanitizeText, maxLength: 2400 }, signal ?? new AbortController().signal);
+      if (!body) return;
+      store.savePresentedHandoff(cacheKey, body);
+      return body;
+    } catch {
+      // Any presenter failure falls back to the deterministic template.
+    }
+  }
+
   async function present(key: string, parent: string, raw: HumanNotice, approval?: Approval, signal?: AbortSignal, createdIssue?: CreatedIssue) {
     if (store.effect(key)?.receipt && !store.pendingPresentation(key)) return;
     const secrets = knownSecrets();
@@ -335,6 +363,9 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     const destinationId = store.pendingPresentation(key)?.destination ?? original?.channel_id ?? store.effect(messageKey)?.target
       ?? (await canReturnToSource() ? sourceChannel : parent);
     if (store.effect(key)?.receipt && !store.pendingPresentation(key)) return;
+    const staged = store.pendingPresentation(key);
+    const presentedBody = staged ? (JSON.parse(staged.notice_json) as HumanNotice).presentedBody : await presentedBodyFor(notice, approval, signal);
+    if (presentedBody) notice.presentedBody = presentedBody;
     const plan = store.stagePresentation(key, destinationId, JSON.stringify(notice));
     notice = JSON.parse(plan.notice_json) as HumanNotice;
     const githubConsult = notice.object.kind === "issue" && notice.transactionId &&
@@ -450,7 +481,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       // Approval versions share one send receipt even when the first version changes destination.
       await withSlot(`approval-message:${approval.approvalId}`, () => present(`approval-view:${approval.approvalId}:${approval.version}`, channelId(workflow), {
         kind: "approval", object: objectMeta(tx.ref, tx.objectTitle, tx.envelope.action), ...noticeDisposition("approval"),
-        lifecycle: approval.invalidated ? "invalidated" : approval.receipt ? "resolved" : "open", badge: approval.invalidated ? "已失效" : approval.receipt ? approvalReceipt(approval.receipt.decision).slice(0, -1) : "需你拍板",
+        lifecycle: approval.invalidated ? "invalidated" : approval.receipt ? "resolved" : "open", badge: approval.invalidated ? "已失效" : approval.receipt ? approvalBadge(approval.receipt.decision) : "需你拍板",
         summary: approval.handoff?.summary ?? approval.question, handoff: { ...approval.handoff, summary: approval.handoff?.summary ?? approval.question, question: approval.question },
         approvalPreview: preview ?? (recovery ? approval.question : undefined), transactionId: tx.transactionId, approvalId: approval.approvalId,
         requestSummary: tx.envelope.object.kind === "discord_request" ? tx.envelope.object.summary : undefined,
@@ -514,28 +545,36 @@ function handoffGuidance(handoff: Handoff, hideQuestion = false) {
 }
 
 function escapeEvidenceLabel(label: string) {
-  return label.replace(/[\\\[\]()<>*_~`#|]/g, "\\$&").replace(/\b(https?):(?=\/\/)/gi, "$1\\:");
+  return label.replace(/[\\\[\]<>*_~`|]/g, "\\$&");
+}
+
+const footerLabels: Record<string, string> = { approval: "审批请求", blocker: "阻塞待恢复", notify: "动态通知" };
+function footerLabel(notice: HumanNotice) {
+  if (notice.handoff?.gate) return plainText(notice.handoff.gate, 60);
+  if (notice.kind === "phase-handoff") return notice.richConsult ? "咨询结论" : "阶段交接";
+  return footerLabels[notice.kind] ?? plainText(notice.kind, 60);
 }
 
 function renderFullHandoffBody(handoff: Handoff, sanitizeText: (value: string) => string, limit: number, hideQuestion: boolean) {
   const summary = sanitizeText(handoff.summary).replace(/\r\n/g, "\n").replace(/\n(?:[ \t]*\n){2,}/g, "\n\n");
   const headline = handoff.headline && plainText(sanitizeText(handoff.headline), 140);
-  const answer = headline && !plainText(summary, 140).startsWith(headline) ? `**${headline}**\n${summary}` : summary;
+  const answer = headline && !plainText(summary, 140).startsWith(headline) ? `**${headline}**\n\n${summary}` : summary;
   const guidance = handoffGuidance(handoff, hideQuestion);
   const answerWithGuidance = sanitizeText(answer + (guidance.length ? `\n\n${guidance.join("\n")}` : ""));
   const evidence = (handoff.evidence ?? []).map(({ label, url, detail }) => {
     const link = safeHandoffEvidenceUrl(url, sanitizeText);
     const safeLabel = escapeEvidenceLabel(plainText(sanitizeText(label), 120));
-    return `- ${safeLabel}${link ? ` <${link}>` : ""}${detail ? ` · ${sanitizeText(detail)}` : ""}`;
+    const note = detail ? ` · ${plainText(sanitizeText(detail), 160)}` : "";
+    return link ? `- [${safeLabel}](<${link}>)${note}` : `- ${safeLabel}${note}`;
   });
   const evidenceSection = "\n\n**关键证据**\n";
   const full = sanitizeText(answerWithGuidance + (evidence.length ? evidenceSection + evidence.join("\n") : ""));
   if (full.length <= limit) return full;
 
   const hint = "\n……（完整内容与更多证据请点「技术详情」）";
-  if (limit < hint.length) return truncateHandoffText(hint.trimStart(), limit);
+  if (limit < hint.length) return truncateStructuredMarkdown(hint.trimStart(), limit);
   const budget = limit - hint.length;
-  if (answerWithGuidance.length > budget) return truncateHandoffText(answerWithGuidance, limit, hint);
+  if (answerWithGuidance.length > budget) return truncateStructuredMarkdown(answerWithGuidance, limit, hint);
   let body = answerWithGuidance;
   let separator = evidenceSection;
   for (const item of evidence) {
@@ -559,7 +598,7 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   const objectTitle = object.kind === "discord_request" ? discordRequestTitle(object.title) : plainText(object.title ?? "", 140);
   const header = text(`### ${{ recover: "🔴", decide: "🟠", action: "🔵", fyi: "⚪" }[tone]} ${badge} · ${objectLabel(object)} ${objectTitle}`.trim());
   const short = (notice.approvalId ?? notice.transactionId)?.slice(0, 8) ?? `#${object.number}`;
-  const footer = text(`-# ${plainText(handoff?.gate ?? notice.kind, 60)} · ${short} · ${count > 1 ? `已合并 ${count} 次更新` : "首次发布"}`);
+  const footer = text(`-# ${footerLabel(notice)} · ${short} · ${count > 1 ? `已合并 ${count} 次更新` : "首次发布"}`);
   footer.content += ` · ${marker}`;
   const textLimit = 4000;
   header.content = truncateHandoffText(header.content, textLimit - footer.content.length, "…");
@@ -569,7 +608,15 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   const bodyLimit = Math.max(0, Math.min(3000, textLimit - header.content.length - footer.content.length));
   const speakers = users?.filter(id => /^[1-9]\d{0,19}$/.test(id)).slice(0, 20);
   let body = "";
-  if (notice.kind === "blocker" && handoff && notice.handoffKey) {
+  if (notice.presentedBody) {
+    const parts = [sanitizeText(notice.presentedBody)];
+    if (speakers?.length) parts.push(speakers.map(id => `<@${id}>`).join(" "));
+    body = truncateStructuredMarkdown(parts.join("\n\n"), bodyLimit, "\n……（其余内容请点「技术详情」）");
+    if (notice.approvalPreview && bodyLimit > body.length + 120) {
+      const preview = truncateStructuredMarkdown(sanitizeText(notice.approvalPreview), bodyLimit - body.length - 40, "…");
+      body = `${body}\n\n**草案预览**\n${preview}`;
+    }
+  } else if (notice.kind === "blocker" && handoff && notice.handoffKey) {
     const reason = sanitizeText(conciseText(notice.summary));
     const context = notice.requestSummary?.trim();
     const prefix = [reason, context && `**任务说明** ${sanitizeText(truncateHandoffText(context, 1000, "…"))}`,
@@ -579,10 +626,11 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   } else if (notice.richConsult && handoff) {
     body = renderFullHandoffBody(handoff, sanitizeText, bodyLimit, !!notice.approvalPreview);
   } else {
-    const lines = [conciseText(handoff?.headline ?? notice.summary) || "查看技术详情了解进展。"];
+    const lead = notice.kind === "blocker" ? conciseText(notice.summary) : conciseText(handoff?.headline ?? notice.summary);
+    const lines = [lead || "查看技术详情了解进展。"];
     const requestSummary = notice.requestSummary?.trim();
     if (requestSummary && requestSummary !== lines[0]) {
-      lines.push(`**任务说明** ${truncateHandoffText(requestSummary, 1000, "…")}`);
+      lines.push(`**任务说明** ${truncateStructuredMarkdown(requestSummary, 1000, "…")}`);
     }
     if (speakers?.length) lines.push(speakers.map(id => `<@${id}>`).join(" "));
     const next = conciseText(handoff?.nextStep ?? "");
@@ -594,10 +642,18 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
     const options = (handoff?.options ?? []).map(option => `- ${plainText(option.label, 34)}${option.description ? ` · ${plainText(option.description, 56)}` : ""}`);
     if (notice.approvalPreview) {
       const previewBudget = Math.min(2200, bodyLimit - [...lines, ...options].join("\n").length - 1);
-      if (previewBudget > 0) lines.push(truncateHandoffText(notice.approvalPreview, previewBudget, "…"));
+      if (previewBudget > 0) lines.push(truncateStructuredMarkdown(notice.approvalPreview, previewBudget, "…"));
     }
     lines.push(...options);
-    if (bodyLimit) body = truncateHandoffText(sanitizeText(lines.join("\n")), bodyLimit, "…");
+    // Evidence links stay folded so a fallback card never shows a bare long URL.
+    const evidence = (handoff?.evidence ?? []).flatMap(({ label, url, detail }) => {
+      const link = safeHandoffEvidenceUrl(url, sanitizeText);
+      if (!link) return [];
+      const safeLabel = escapeEvidenceLabel(plainText(sanitizeText(label), 80));
+      return [`- [${safeLabel}](<${link}>)${detail ? ` · ${plainText(sanitizeText(detail), 120)}` : ""}`];
+    });
+    if (evidence.length) lines.push("", "**关键证据**", ...evidence);
+    if (bodyLimit) body = truncateStructuredMarkdown(sanitizeText(lines.join("\n")), bodyLimit, "…");
   }
   const buttons = message.components?.flatMap(row => row.components) ?? [];
   const add = (label: string, custom_id: string, disabled = false) => buttons.push({ type: ComponentType.Button, style: ButtonStyle.Secondary, label, custom_id, disabled });
@@ -745,17 +801,14 @@ export async function handleNoticeDetailInteraction(store: DurableStore, config:
     handoff && handoffGuidance(handoff).join("\n"), request && request !== summary && `原始请求\n${request}`, draft,
     ...(handoff?.evidence ?? []).map(e => [escapeEvidenceLabel(sanitizeDetail(e.label)), e.detail, safeHandoffEvidenceUrl(e.url, sanitizeDetail)].filter(Boolean).join("\n")),
     `事务 ID ${tx.transactionId}`, approval && `审批 ID ${approval.approvalId}`, tx.waitingReason && `恢复原因 ${tx.waitingReason}`, `本机控制台 ${consoleUrl}`].filter(Boolean).join("\n\n"));
-  let remaining = detail;
   let first = true;
-  while (remaining) {
-    const content = truncateHandoffText(remaining, 3800);
+  for (const content of chunkStructuredMarkdown(detail, 3800)) {
     const payload = {
       flags: (MessageFlags.Ephemeral | MessageFlags.IsComponentsV2) as MessageFlags.IsComponentsV2,
       allowedMentions: { parse: [] }, components: [{ type: ComponentType.Container as const, components: [{ type: ComponentType.TextDisplay as const, content }] }]
     };
     if (first) await interaction.reply(payload); else await interaction.followUp(payload);
     first = false;
-    remaining = remaining.slice(content.length);
   }
 }
 
@@ -810,14 +863,19 @@ export async function handleInboxCommandInteraction(store: DurableStore, config:
     }
   }
   if (!total) content += "\n当前没有待你处理的事项。";
-  if (count < total) content += `\n另有 ${total - count} 项，请打开控制台查看。`;
+  if (count < total) content += `\n……另有 ${total - count} 项未显示，请打开控制台查看。`;
   content += `\n-# ${footer}`;
   await interaction.reply({ flags: MessageFlags.Ephemeral | MessageFlags.IsComponentsV2, allowedMentions: {parse:[]},
     components: [{type: ComponentType.Container, components: [{type: ComponentType.TextDisplay, content}]}] });
 }
 
 export function approvalReceipt(decision: ApprovalDecision) {
-  return { approve: "已批准。", reject: "已拒绝。", choice: "已提交选择。", reply: "已提交回复。" }[decision];
+  return { approve: "已登记批准，事务将继续推进。", reject: "已登记拒绝。",
+    choice: "已提交选择，事务将继续推进。", reply: "已提交回复，事务将继续推进。" }[decision];
+}
+
+export function approvalBadge(decision: ApprovalDecision) {
+  return { approve: "已批准", reject: "已拒绝", choice: "已选择", reply: "已回复" }[decision];
 }
 
 export function approvalFailure(error: unknown) {
