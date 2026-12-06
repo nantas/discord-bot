@@ -43,8 +43,8 @@ const sensitiveHeader = /\b(?:(?:set-)?cookie|authorization)\s*["'`\\]*\s*[:=]/i
 function redactText(value) {
   value = value.split(/\r?\n/).map(line => sensitiveHeader.test(line) ? '[REDACTED]' : line).join('\n');
   for (const pattern of credentialPatterns) value = value.replace(pattern, '[REDACTED]');
-  return value.replace(/(?:file:\/\/)?(?:\/|%2f)(?:Users|Volumes)(?:\/|%2f)[^\r\n"'`<>|]*/gi, '[LOCAL PATH]')
-    .replace(/(?:file:\/\/\/|(?<![\w./%-])(?:~\/|(?:\/|%2f)(?:private|tmp|var|opt|home|etc|Library|Applications|System|dev|usr)(?:\/|%2f)))[^\r\n"'`<>|]*/gi, '[LOCAL PATH]');
+  return value.replace(/(?:file:\/\/)?(?:\/|%2f)(?:Users|Volumes)(?:\/|%2f)[^\r\n"'`<>]*/gi, '[LOCAL PATH]')
+    .replace(/(?:file:\/\/\/|(?<![\w./%-])(?:~\/|(?:\/|%2f)(?:private|tmp|var|opt|home|etc|Library|Applications|System|dev|usr)(?:\/|%2f)))[^\r\n"'`<>]*/gi, '[LOCAL PATH]');
 }
 
 export function redact(value) {
@@ -654,7 +654,7 @@ export function auditMarkdown(result) {
     for (const tx of transactions) sections.push(row([tx.shortId, join(tx.repository, tx.objectKind, tx.objectNumber), tx.phase,
       tx.waitingReason, join(tx.queuePosition, tx.queueBlockReason), join(tx.terminal, tx.hcState, tx.hcStatus), join(tx.stalledSince, tx.stallReason)]));
   }
-  return redactText(sections.join('\n'));
+  return sections.join('\n');
 }
 
 export async function cleanup({ apply = false, target = 'origin/main', repoRoot, exec = command, removalScript = safeRemove } = {}) {
@@ -682,12 +682,22 @@ export async function cleanup({ apply = false, target = 'origin/main', repoRoot,
     requireThat(code === 0 || code === 1, 'could not prove cleanup ancestry');
     return code === 0;
   };
-  const deleteTip = async (ref, tip) => (await exec('git', ['update-ref', '--no-deref', '-d', ref, tip], gitOptions)).code === 0;
+  const deleteMergedBranch = async branch => {
+    const tracking = target === 'origin/main' ? ['-c', 'remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*'] : [];
+    const config = [...tracking, '-c', `branch.${branch}.remote=${target === 'origin/main' ? 'origin' : '.'}`,
+      '-c', `branch.${branch}.merge=refs/heads/main`];
+    // Git uses the first matching fetch refspec and first merge entry, including existing configuration.
+    const upstream = await exec('git', [...config, 'rev-parse', '--symbolic-full-name', `${branch}@{upstream}`], gitOptions);
+    if (upstream.code !== 0 || upstream.stdout.trim() !== targetRef) return false;
+    return (await exec('git', [...config, 'branch', '-d', '--', branch], gitOptions)).code === 0;
+  };
+  const unsupportedBranchName = 'branch name contains an equals sign';
   const trees = await readTrees();
   const worktreeResults = [];
   for (const tree of trees.slice(1)) {
     if (!temporaryBranch(tree.branch)) continue;
     const branch = tree.branch;
+    if (branch.includes('=')) { worktreeResults.push({ branch, status: 'blocked', reason: unsupportedBranchName }); continue; }
     const ref = `refs/heads/${branch}`;
     const tip = await readTip(ref);
     if (tip !== tree.head) { worktreeResults.push({ branch, status: 'blocked', reason: 'worktree branch tip changed' }); continue; }
@@ -709,8 +719,8 @@ export async function cleanup({ apply = false, target = 'origin/main', repoRoot,
     if (worktreeRemoved && remainingTip && target === 'origin/main') {
       if (remainingTrees.some(entry => entry.branch === branch)) reason = 'branch is checked out in another worktree';
       else if (remainingTip !== tip) reason = 'branch tip changed after worktree removal';
-      else if (await deleteTip(ref, tip)) { worktreeResults.push({ branch, status: 'removed' }); continue; }
-      else reason = 'could not delete the verified branch tip after worktree removal';
+      else if (await deleteMergedBranch(branch)) { worktreeResults.push({ branch, status: 'removed' }); continue; }
+      else reason = 'git refused branch deletion after worktree removal';
     }
     worktreeResults.push({ branch, status: 'blocked', worktreeRemoved, branchRemaining: Boolean(await readTip(ref)), reason });
   }
@@ -721,6 +731,7 @@ export async function cleanup({ apply = false, target = 'origin/main', repoRoot,
   for (const ref of branches) {
     const branch = ref.slice('refs/heads/'.length);
     if (!temporaryBranch(branch) || attached.has(branch)) continue;
+    if (branch.includes('=')) { branchResults.push({ branch, status: 'blocked', reason: unsupportedBranchName }); continue; }
     const tip = await readTip(ref);
     if (!tip || !await merged(tip)) continue;
     if (!apply) { branchResults.push({ branch, status: 'ready' }); continue; }
@@ -728,9 +739,9 @@ export async function cleanup({ apply = false, target = 'origin/main', repoRoot,
       branchResults.push({ branch, status: 'blocked', reason: 'branch became attached to a worktree' });
       continue;
     }
-    const removed = await deleteTip(ref, tip);
+    const removed = await deleteMergedBranch(branch);
     branchResults.push(removed ? { branch, status: 'removed' } :
-      { branch, status: 'blocked', reason: 'could not delete the verified branch tip' });
+      { branch, status: 'blocked', reason: 'git refused branch deletion against the verified target' });
   }
   return { applied: apply, target: targetRef, worktrees: worktreeResults, branches: branchResults };
 }

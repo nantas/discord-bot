@@ -459,27 +459,33 @@ test("audit denies reclaimable classifications to finished and live terminals wi
   assert.match(auditMarkdown(result), /终端 finished 的事务归属存在冲突/);
 });
 
-test("audit redacts paths with parentheses including filenames in JSON and Markdown", async () => {
-  const path = "/Users/example/Work (archive)/private-note.md";
-  const dependencies = {
-    exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [
-      { address: "named", name: `durable-example ${path}`, cwd: path, state: "live", status: "idle" },
-      { address: "workspace", cwd: `${path}/durable-222222222222`, state: "finished" },
-    ] }) }),
-    fetcher: async () => Response.json({ transactions: [
-      { shortId: "222222222222", status: "waiting-human", phase: `Phase ${path}`, waitingReason: `Review ${path}` },
-    ] }),
-  };
-  const result = await audit(dependencies);
-  assert.equal(result.durableTerminals[0].name, "durable-example [LOCAL PATH]");
-  assert.equal(result.durableTerminals[1].shortId, "222222222222");
-  assert.equal(result.unfinishedTransactions.waitingHuman[0].phase, "Phase [LOCAL PATH]");
-  assert.equal(result.unfinishedTransactions.waitingHuman[0].waitingReason, "Review [LOCAL PATH]");
-  const cliJson = await main(["audit"], dependencies);
-  assert.equal(cliJson.code, 0);
-  for (const output of [cliJson.output, auditMarkdown(result)]) {
-    assert.doesNotMatch(output, /private-note\.md|\/Users\/example|archive/);
-    assert.match(output, /LOCAL PATH/);
+test("audit redacts paths with parentheses and pipes without changing the Markdown columns", async () => {
+  for (const path of ["/Users/example/Work (archive)/private-note.md", "/Users/example/Work|archive/private-note.md",
+    "/tmp/Work|archive/private-note.md"]) {
+    const dependencies = {
+      exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [
+        { address: "named", name: `durable-example ${path}`, cwd: path, state: "live", status: "idle" },
+        { address: "workspace", cwd: `${path}/durable-222222222222`, state: "finished" },
+      ] }) }),
+      fetcher: async () => Response.json({ transactions: [
+        { shortId: "222222222222", status: "waiting-human", repository: "fixture|repo", phase: `Phase ${path}`, waitingReason: `Review ${path}` },
+      ] }),
+    };
+    const result = await audit(dependencies);
+    assert.equal(result.durableTerminals[0].name, "durable-example [LOCAL PATH]");
+    assert.equal(result.durableTerminals[1].shortId, "222222222222");
+    assert.equal(result.unfinishedTransactions.waitingHuman[0].phase, "Phase [LOCAL PATH]");
+    assert.equal(result.unfinishedTransactions.waitingHuman[0].waitingReason, "Review [LOCAL PATH]");
+    const markdown = auditMarkdown(result);
+    const cliJson = await main(["audit"], dependencies);
+    assert.equal(cliJson.code, 0);
+    for (const output of [JSON.stringify(result), cliJson.output, markdown]) {
+      assert.doesNotMatch(output, /private-note\.md|\/Users\/example|\/tmp\/Work|archive/);
+      assert.match(output, /LOCAL PATH/);
+    }
+    const tableRows = markdown.split("\n").filter((line: string) => line.startsWith("|"));
+    assert.deepEqual(tableRows.map((line: string) => (line.match(/(?<!\\)\|/g) ?? []).length), [9, 9, 9, 9, 8, 8, 8]);
+    assert.match(tableRows[6], /fixture\\\|repo \| Phase .* \| Review .* \|/);
   }
 });
 
@@ -657,19 +663,19 @@ test("cleanup uses origin/main when local main is behind and deletes only proven
   const check = await cleanup({ repoRoot: realpathSync(root), removalScript, exec });
   assert.equal(check.target, "refs/remotes/origin/main");
   assert.deepEqual(calls.filter(([file]) => file === removalScript), [[removalScript, "--check", "feat/merged", "--target", "refs/remotes/origin/main"]]);
-  assert.ok(!calls.some(([file, action]) => file === "git" && action === "update-ref"));
+  assert.ok(!calls.some(call => call.slice(-4).join(" ").startsWith("branch -d -- ")));
   assert.deepEqual(check.branches, [{ branch: "fix/local-only-check", status: "ready" }, { branch: "fix/remote-only", status: "ready" }]);
   assert.equal(check.worktrees.find((row: { branch: string }) => row.branch === "fix/unmerged").status, "unmerged");
   const local = await cleanup({ apply: true, target: "main", repoRoot: realpathSync(root), removalScript, exec });
   assert.deepEqual(local.branches, [{ branch: "fix/local-only-check", status: "removed" }]);
-  assert.ok(calls.some(call => call.join(" ") === `git update-ref --no-deref -d refs/heads/fix/local-only-check ${initial}`));
+  assert.ok(calls.some(call => call.join(" ") === "git -c branch.fix/local-only-check.remote=. -c branch.fix/local-only-check.merge=refs/heads/main branch -d -- fix/local-only-check"));
   calls.length = 0;
   const applied = await cleanup({ apply: true, repoRoot: realpathSync(root), removalScript, exec });
   assert.deepEqual(applied.branches, [{ branch: "fix/remote-only", status: "removed" }]);
   assert.deepEqual(calls.filter(([file]) => file === removalScript), [[removalScript, "--apply", "feat/merged", "--target", "refs/remotes/origin/main"]]);
   const remoteTip = git(root, "rev-parse", "origin/main");
   const proof = calls.findIndex(call => call.slice(-4).join(" ") === `merge-base --is-ancestor ${remoteTip} refs/remotes/origin/main`);
-  const deletion = calls.findIndex(call => call.join(" ") === `git update-ref --no-deref -d refs/heads/fix/remote-only ${remoteTip}`);
+  const deletion = calls.findIndex(call => call.slice(-4).join(" ") === "branch -d -- fix/remote-only");
   assert.ok(proof >= 0 && deletion > proof);
   assert.equal(applied.worktrees.find((row: { branch: string }) => row.branch === "feat/dirty").status, "blocked");
   assert.equal(git(root, "rev-parse", "main"), initial);
@@ -689,12 +695,12 @@ test("cleanup preserves an unattached branch advanced after its tip passes the a
   const originalTip = git(root, "rev-parse", "HEAD");
   git(root, "update-ref", "refs/remotes/origin/main", originalTip);
   git(root, "update-ref", ref, originalTip);
-  const newTip = git(root, "commit-tree", "HEAD^{tree}", "-p", originalTip, "-m", "Concurrent commit");
+  git(root, "commit", "--allow-empty", "-qm", "Commit on local main only");
+  const newTip = git(root, "rev-parse", "HEAD");
   let advanced = false;
   const result = await cleanup({ apply: true, repoRoot: root, exec: async (file: string, args: string[], options: { cwd: string }) => {
     assert.equal(file, "git");
-    if (args[0] === "update-ref") {
-      assert.deepEqual(args, ["update-ref", "--no-deref", "-d", ref, originalTip]);
+    if (args.slice(-4).join(" ") === "branch -d -- feat/advancing") {
       git(root, "update-ref", ref, newTip, originalTip);
       advanced = true;
     }
@@ -702,8 +708,59 @@ test("cleanup preserves an unattached branch advanced after its tip passes the a
     catch (error) { return { code: (error as { status: number }).status, stdout: "" }; }
   } });
   assert.equal(advanced, true);
-  assert.deepEqual(result.branches, [{ branch: "feat/advancing", status: "blocked", reason: "could not delete the verified branch tip" }]);
+  assert.deepEqual(result.branches, [{ branch: "feat/advancing", status: "blocked", reason: "git refused branch deletion against the verified target" }]);
   assert.equal(git(root, "rev-parse", ref), newTip);
+});
+
+test("cleanup preserves a branch checked out in another worktree just before Git deletion", async context => {
+  const tmp = realpathSync(temporary(context));
+  const root = join(tmp, "primary");
+  const concurrent = join(tmp, "concurrent");
+  mkdirSync(root);
+  git(root, "init", "-qb", "main");
+  git(root, "commit", "--allow-empty", "-qm", "Initial fixture");
+  const tip = git(root, "rev-parse", "HEAD");
+  git(root, "update-ref", "refs/remotes/origin/main", tip);
+  git(root, "branch", "feat/checkout-race");
+  git(root, "worktree", "add", "--detach", concurrent, tip);
+  let checkedOut = false;
+  const result = await cleanup({ apply: true, repoRoot: root, exec: async (file: string, args: string[], options: { cwd: string }) => {
+    assert.equal(file, "git");
+    const deleting = args.slice(-4).join(" ") === "branch -d -- feat/checkout-race";
+    if (deleting) {
+      git(concurrent, "switch", "feat/checkout-race");
+      checkedOut = true;
+    }
+    try { return { code: 0, stdout: git(options.cwd, ...args) }; }
+    catch (error) {
+      if (deleting) assert.match((error as { stderr: string }).stderr, /used by worktree/);
+      return { code: (error as { status: number }).status, stdout: "" };
+    }
+  } });
+  assert.equal(checkedOut, true);
+  assert.deepEqual(result.branches, [{ branch: "feat/checkout-race", status: "blocked", reason: "git refused branch deletion against the verified target" }]);
+  assert.equal(git(concurrent, "symbolic-ref", "HEAD"), "refs/heads/feat/checkout-race");
+  assert.equal(git(concurrent, "rev-parse", "HEAD"), tip);
+});
+
+test("cleanup blocks branch names with equals signs and refuses an existing conflicting upstream", async context => {
+  const root = realpathSync(temporary(context));
+  git(root, "init", "-qb", "main");
+  git(root, "commit", "--allow-empty", "-qm", "Initial fixture");
+  const tip = git(root, "rev-parse", "HEAD");
+  git(root, "update-ref", "refs/remotes/origin/main", tip);
+  git(root, "update-ref", "refs/remotes/origin/other", tip);
+  git(root, "branch", "feat/equals=sign");
+  git(root, "branch", "feat/other-upstream");
+  git(root, "config", "branch.feat/other-upstream.remote", "origin");
+  git(root, "config", "branch.feat/other-upstream.merge", "refs/heads/other");
+  const result = await cleanup({ apply: true, repoRoot: root });
+  assert.deepEqual(result.branches, [
+    { branch: "feat/equals=sign", status: "blocked", reason: "branch name contains an equals sign" },
+    { branch: "feat/other-upstream", status: "blocked", reason: "git refused branch deletion against the verified target" },
+  ]);
+  assert.equal(git(root, "rev-parse", "refs/heads/feat/equals=sign"), tip);
+  assert.equal(git(root, "rev-parse", "refs/heads/feat/other-upstream"), tip);
 });
 
 test("cleanup finishes a partial remote worktree removal only at the original branch tip", async context => {
@@ -734,9 +791,8 @@ fi
 `, { mode: 0o700 });
   const helperFailures: string[] = [];
   const exec = async (file: string, args: string[], options: { cwd: string }) => {
-    if (file === "git" && args[0] === "update-ref" && args[3] === "refs/heads/feat/moved") {
-      assert.equal(args[4], mergedTip);
-      git(root, "update-ref", args[3], newTip, mergedTip);
+    if (file === "git" && args.slice(-4).join(" ") === "branch -d -- feat/moved") {
+      git(root, "update-ref", "refs/heads/feat/moved", newTip, mergedTip);
     }
     try {
       const stdout = file === "git" ? git(options.cwd, ...args) : execFileSync(file, args, { cwd: options.cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -755,7 +811,7 @@ fi
   const applied = await cleanup({ ...options, apply: true });
   assert.deepEqual(helperFailures, ["feat/moved", "feat/stable"]);
   assert.deepEqual(applied.worktrees, [
-    { branch: "feat/moved", status: "blocked", worktreeRemoved: true, branchRemaining: true, reason: "could not delete the verified branch tip after worktree removal" },
+    { branch: "feat/moved", status: "blocked", worktreeRemoved: true, branchRemaining: true, reason: "git refused branch deletion after worktree removal" },
     { branch: "feat/stable", status: "removed" },
   ]);
   assert.deepEqual(applied.branches, []);
