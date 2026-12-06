@@ -2666,33 +2666,46 @@ test("polling discards review detail when the pending snapshot changes or the ti
   }
 });
 
-test("an issue status webhook invalidates a pending approval only when its live fingerprint changes", async (context) => {
-  const f = fixture(context);
-  const { id } = await parkedApproval(f, context);
-  const pending = f.store.pendingApproval(id);
-  assert.ok(pending);
-  assert.equal(pending.invalidated, null);
-  assert.equal(pending.receipt, null);
+test("issue status and field webhooks invalidate pending approvals only when the live fingerprint changes", async (context) => {
+  const changes = [
+    { action: "status_changed", before: "ready", after: "in-progress" },
+    { action: "field_added", before: null, after: "ready" },
+    { action: "field_updated", before: "ready", after: "in-progress" },
+    { action: "field_removed", before: "ready", after: null },
+  ];
+  for (const { action, before, after } of changes) {
+    await context.test(action, async (child) => {
+      const f = fixture(child);
+      // Permit a work approval before the Issue has a Stage in this fixture.
+      if (before === null) f.workflow.issue.matrix["type:tooling"][f.workflow.issue.emptyStageKey] = "EXEC";
+      f.issue = { ...issueState, stage: before };
+      const { id } = await parkedApproval(f, child);
+      const pending = f.store.pendingApproval(id);
+      assert.ok(pending);
+      assert.equal(pending.invalidated, null);
+      assert.equal(pending.receipt, null);
 
-  f.advance(1_000);
-  const updatedAt = new Date(f.now).toISOString();
-  f.issue = { ...issueState, updatedAt };
-  routeEvent(f, issue, "issues", "status_changed", { updatedAt });
-  await consume(f);
-  await f.runtime.processOnce();
-  assert.deepEqual(f.store.pendingApproval(id), pending);
+      f.advance(1_000);
+      const updatedAt = new Date(f.now).toISOString();
+      f.issue = { ...issueState, stage: before, updatedAt };
+      routeEvent(f, issue, "issues", action, { updatedAt });
+      await consume(f);
+      await f.runtime.processOnce();
+      assert.deepEqual(f.store.pendingApproval(id), pending);
 
-  f.advance(1_000);
-  const changedAt = new Date(f.now).toISOString();
-  f.issue = { ...issueState, stage: "in-progress", updatedAt: changedAt };
-  routeEvent(f, issue, "issues", "status_changed", { updatedAt: changedAt });
-  assert.ok(f.now < pending.requestedAt + f.workflow.issue.stageSource.reconcileSeconds * 1_000);
-  await consume(f);
-  await f.runtime.processOnce();
-  const invalidated = f.store.approval(pending.approvalId);
-  assert.equal(invalidated?.invalidated, "github_object_changed");
-  assert.equal(invalidated?.receipt, null);
-  assert.equal(f.store.pendingApproval(id), undefined);
+      f.advance(1_000);
+      const changedAt = new Date(f.now).toISOString();
+      f.issue = { ...issueState, stage: after, updatedAt: changedAt };
+      routeEvent(f, issue, "issues", action, { updatedAt: changedAt });
+      assert.ok(f.now < pending.requestedAt + f.workflow.issue.stageSource.reconcileSeconds * 1_000);
+      await consume(f);
+      await f.runtime.processOnce();
+      const invalidated = f.store.approval(pending.approvalId);
+      assert.equal(invalidated?.invalidated, "github_object_changed");
+      assert.equal(invalidated?.receipt, null);
+      assert.equal(f.store.pendingApproval(id), undefined);
+    });
+  }
 });
 
 test("a lifecycle merge after an open PR read records pr_merged in the tick and Discord paths", async (context) => {
