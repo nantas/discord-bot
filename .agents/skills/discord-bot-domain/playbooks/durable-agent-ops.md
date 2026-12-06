@@ -1,49 +1,55 @@
 # 本机 Durable Agent 运维
 
-## 触发条件与输入
+## 适用范围与授权边界
 
-在 macOS Aqua 登录会话中启动、巡检、恢复或验证 `discord_bot.ts --instance` 时使用。验收时确认实例就绪，并用同一条 Delivery 或事务 ID 串起 relay、本地收件、路由与预期结果。 [临时交接入口](../../../../AGENTS.md#新会话阅读顺序) · [原生运行说明](../../../../docs/native-runtime.md)
+适用于 macOS Aqua 登录会话中的原生 Bot、用户 LaunchAgent、Herdr 和事件账本。记录实例、LaunchAgent 标签、症状和预期结果。A 类只读检查可直接执行。启停、回收活终端、账本变更和发版属于 E 类，按批准范围执行。 [领域门禁](../SKILL.md#domain-gates) · [密钥与证据红线](../SKILL.md#redlines)
 
-## 业务步骤
+## 日常只读巡检
 
-1. **确认目标和授权。** 记录目标实例、症状、预期结果和相关 Issue。只读巡检可直接进行。真实实例启动、停止、重启、迁移、正式配置或凭据变更，以及触发真实测试事件，须取得明确授权。使用自造配置进行本地复现。 [运维验收 #11](https://github.com/nantas/discord-bot/issues/11)
-
-2. **执行启动前检查。** 在仓库根目录、以 Aqua 登录用户检查 `node --version` 和 `command -v node hc gh`。确认 Node.js 为 24，用户 LaunchAgent 注入运行所需环境，并能访问登录 Keychain、Magpie、`hc`、`gh` 和受信 worktree。将操作者提供的实例文件和状态目录绝对路径分别设为 `instance_config` 和 `state_dir`，只检查文件元数据，例如 `stat -f '%Su %Lp %HT' "$instance_config" "$(dirname "$instance_config")" "$state_dir"`。实例文件须为当前用户拥有的 `0600` 普通文件，父目录须为该用户的私有目录。`stateDir` 须为当前用户拥有的绝对私有目录。用 `df -h "$state_dir"` 检查已存在的状态目录所在磁盘。密钥以 `env:<NAME>` 或 `keychain:<SERVICE>` 引用。禁止读取或输出任何 `settings*.json`、真实私有实例配置、环境变量中的秘密和私有 transcript。启动时由 `readNativeConfig` 校验原生配置。`check_settings.ts` 仅用于旧容器的 `/state/` 配置。
-
-3. **检查 LaunchAgent 或按授权启动。** 从 Aqua 登录会话执行以下检查。按目标实例替换示例标签。仅查看状态、PID 和退出码，避免输出 LaunchAgent 环境。
+1. 在 Aqua 登录用户的仓库根目录运行 `node --version` 和 `command -v node hc gh`。确认 Node.js 24。请操作者核对 LaunchAgent 的 Node 路径、PATH、登录 Keychain、Magpie 回环服务和工作区信任。用 `stat` 只查文件元数据，确认操作者提供的实例文件为当前用户拥有的 `0600` 普通文件，父目录与绝对 `stateDir` 均为私有目录。用 `df -h "$state_dir"` 查可用空间。
+2. 运行下列两条命令。实例监听端口偏离默认值时为两条命令传入 `--base-url http://127.0.0.1:<端口>`。用 `health` 核对 PID、退出码、ready、日志可读性、快照和 SSE。用 `audit` 核对槽位、Herdr 终端和未完事务。生产验收以实际日志窗口和控制台数据为准。
 
    ```bash
-   agent="gui/$(id -u)/com.nantas.discord-bot"
-   (set -o pipefail
-    launchctl print "$agent" | awk '/^\t(state|pid|last exit code) = /')
+   node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs health
+   node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs audit --markdown
    ```
 
-   在该服务的日志中核对 `discord-project-bot ready`、近期退出原因和错误时间。只记录脱敏摘要。启动已加载但停止的受管实例时使用 `launchctl kickstart "$agent"`。重启前以 `launchctl kill SIGTERM "$agent"` 请求干净退出，确认原 PID 已结束，再检查 LaunchAgent 是否已拉起实例。如果实例仍停止，再执行 `kickstart`。首次安装使用原生运行说明中的用户 LaunchAgent 模板。
+3. 对照全局及咨询槽位用量、槽位持有者、`stalledSince` 和 `stallReason`。全部槽位被停滞事务占满时，`health` 判为不健康。排队时看 `queuePosition` 与 `queueBlockReason`。运行时对无活跃子终端的空闲或已结束回合给 60 秒宽限，`blocked` 为 30 秒，`error` 为 15 秒。确认退出另走退避和连续崩溃熔断。60 分钟无语义进展也会停滞并释槽。`audit` 的 `stalled_running` 是即时对账结果，结合运行时判据判断是否需要恢复。 [#69](https://github.com/nantas/discord-bot/pull/69) · [故障恢复协议](../../../../docs/architecture/control-execution-protocol.md#单事务串行与故障恢复)
 
-   手动验证时，确认无其他实例占用目标目录，再执行 `npm start -- --instance "$instance_config"` 或 `node discord_bot.ts --instance "$instance_config"`。前台用 `SIGINT` 或 `SIGTERM` 干净停止。`runtime.lock` 保证同一 `stateDir` 只有一个进程写入，锁文件存在本身不能证明进程仍持锁。重启复用原目录，独立测试实例使用自己的 `stateDir` 和 Discord 配置。状态库包括 `events.sqlite3`、`discord-ask.messages.sqlite3` 和 `github-discord.<channelId>.sqlite3`。
+## 受控上线与服务重启
 
-4. **定位事件、事务或游标故障。** 检查 relay HTTPS 和 Magpie `127.0.0.1` HTTP 的可达性。生产 relay 用 `GET /healthz` 检查可达性。在隔离本地测试实例中，将 `relay_events_url` 设为该实例的 `/v1/events` 地址，运行 `curl -sS --max-time 5 -o /dev/null -w '%{http_code}\n' "$relay_events_url"` 检查无凭据请求。返回 `401` 表示端点可达并要求认证。对已知的 Magpie 回环地址同样检查 HTTP 响应，只验证连通性。遇到运行器无法启动时，核对 LaunchAgent 的 Node 路径和 `PATH` 是否覆盖 `hc`、`gh` 及其子进程依赖。
+- 在 LaunchAgent 实际使用的主 checkout 运行 `node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs rollout` 查看计划。获准上线后加 `--apply`。使用实例的真实 `--label`，并在需要时用 `--stdout-log`、`--stderr-log` 指定日志。核对合入 SHA、新 PID、重启后 `readySeen`、完整日志窗口内的错误数和快照及 SSE 健康结果。
+- 只重启已加载服务时，用 `launchctl kill SIGTERM "$agent"` 请求退出，其中 `agent` 为 `gui/$(id -u)/<标签>`。确认原 PID 退出。仅当 launchd 未自动拉起时，执行 `launchctl kickstart "$agent"`。用 `health` 核对新 PID 和就绪。服务尚未加载时，按原生运行手册安装。离线维护走下方账本流程。 [用户 LaunchAgent 模板](../../../../docs/native-runtime.md#用户-launchagent-模板)
+- 确认新 PID 就绪后观察 60 秒，再运行 `health` 和 `audit --markdown`。复核执行槽正常分配或释放。用账本只读检查对照待确认的 `runner-launch` 是否已结算、进入有理由的恢复状态或仍在协议宽限内。记录未收敛的事务 ID 和原因，先对账原启动意图。
 
-   按 Delivery 查 relay 接收、本地 `event_inbox`、落盘后 ACK 和路由收据。命中订阅时追踪原 `deliveryRequestId` 及接收确认。涉及事务时核对当前会话与 `generation`、Active Ledger 中的 Phase、checkpoint 和待确认投递或审批。外部动作结果未知时先核对实际收据，再决定能否沿用原请求继续。 [控制与执行协议](../../../../docs/architecture/control-execution-protocol.md)
+## Herdr 终端对账与安全回收
 
-   对 `cursor_expired` 或 `cursor_ahead`，先只读检查本地游标，并与 relay 上同一消费者的 ACK、已发范围和保留范围对账。对账后从本地最后已提交的游标续拉。若范围无法对齐，保留状态并升级处理。 [Relay HTTP 协议](../../../../relay/README.md)
+| `audit` 分类 | 处置 |
+| --- | --- |
+| `active` | 保留。工作中的终端或有子终端的活终端需要保护 |
+| `stalled_running` | 保留。按宽限、槽位和启动意图核对调度结果，再走在线恢复 |
+| `reclaimable_parked` | 确认事务处于等待或已终结，并对账未确认启动和子终端。核实后执行获授权的回收 |
+| `reclaimable_finished` | 核实终端已退出且归属匹配后，执行获授权的 `hc rm <地址>` |
+| `unknown` 或清单不可用 | 保留并补证据 |
 
-   ```bash
-   sqlite3 -readonly "$state_dir/events.sqlite3" 'SELECT persisted, acknowledged FROM event_cursor;'
-   ```
+快照有行数上限。事务缺席时先从账本确认归属和状态。优先让控制面完成已登记的回收。需人工回收时，先核对地址、名称、工作目录和实例创建时间，再立即复读清单确认没有新的工作或子终端。对获准回收的活终端执行 `hc kill <地址> && hc rm <地址>`。复跑 `audit` 确认终端已移除。保留磁盘上的 Pi session 与 worktree，恢复时优先用 `--session` 续接。 [Herdr 回收协议](../../../../docs/architecture/control-execution-protocol.md#herdr-终端回收)
 
-   迁移旧 SQLite 时先获授权并停止旧进程。仍有 WAL 的库使用 SQLite `.backup` 取得一致副本，再按问答库和频道对应关系迁入。
+## SQLite 账本巡检、在线恢复与授权离线清理
 
-5. **验证结果。** 在仓库根目录用 Node.js 24 运行定向回归。获准进行真机验收时，确认服务就绪，沿测试仓事件核对落盘、ACK、路由及预期的 Discord 通知或事务结果。验证恢复时确认已提交事件未重复推进，未完事务沿原绑定或持久 checkpoint 继续。记录命令、退出码和已脱敏的结果证据。
+**只读。** 用 `lsof -p <pid>` 定位该进程打开的 `events.sqlite3`，只查看匹配项。通过 `sqlite3 -readonly` 检查。游标对账读取 `event_cursor` 的 `persisted` 和 `acknowledged`。事件沿同一 Delivery 核对 `event_inbox` 落盘、ACK 和路由收据。事务沿同一 ID 核对 Phase、代际、checkpoint 和待确认副作用。检查未结算启动时，筛选 `transaction_effects.kind = 'runner-launch' AND receipt IS NULL`，只取事务 ID 与创建时间。 [Relay 对账](relay-ops-and-verify.md#消费与游标对账)
 
-   ```bash
-   node --test --test-timeout=10000 native_runtime.test.ts event_bus.test.ts durable_transactions.test.ts
-   ```
+**在线恢复或取消。** 由获授权的操作者自持操作员口令，在回调监听端口调用 `POST /v1/operator/transactions/retry` 或 `POST /v1/operator/cancel`。按协议提交当前事务 ID、`generation` 和 `version`，重试另带恢复证据，取消另带原因。副作用结果未知时先核对原收据，协议要求人工决定时先取得对应审批。事后核对原绑定或 checkpoint 是否继续推进，或取消收据和槽位释放是否落盘。 [操作员协议](../../../../docs/architecture/control-execution-protocol.md#单事务串行与故障恢复)
 
-6. **将代码缺陷交给隔离工作树流程。** 先在本地整理失败环节、脱敏证据和可复现条件。已获对应 GitHub Issue 的写入授权时，将证据发布到该 Issue。未获授权时在本地交付证据，待批准后再写入 Issue。在 `~/worktrees/discord/<名称>` 下的隔离工作树使用 `fix/<名称>` 或 `feat/<名称>` 分支实施。用自造配置复跑定向用例，并运行 `npm run typecheck` 与 `npm test`。真实部署、PR 创建与合并按仓库授权规则执行。 [仓库协作约定](../../../../AGENTS.md) · [领域包](../SKILL.md)
+**授权离线清理。** 仅在在线接口无法处理时使用。
 
-## 交付条件
+1. 列出每组的事务 ID、代际、版本、取消原因及预计影响，逐组取得授权。
+2. 用 `launchctl bootout "$agent"` 卸载实例并等待原 PID 退出，确认账本无写入进程。记录同一 LaunchAgent 的 plist 路径供恢复。
+3. 设 `umask 077`，在操作者控制的私有目录使用 SQLite `.backup` 取得一致副本，确认副本可读且完整，再开始写入。
+4. 从原库用只读查询取得 `event_cursor.consumerId`。使用该 ID 打开 `EventStore`，经 `DurableStore.transaction()` 重读并核对已授权的代际与版本，逐项调用 `DurableStore.cancelTransaction(tx, reason, actor)`。版本变化或调用失败时停止该组并报告已提交的项。禁止直接使用 SQL 更新或删除账本行。 [EventStore](../../../../event_store.ts) · [DurableStore](../../../../durable_store.ts)
+5. 用 `launchctl bootstrap "gui/$(id -u)" "$plist"` 加载原实例。复跑 `health` 和 `audit --markdown`，核对新 PID、已取消事务、其余事务和槽位。仅在私下向操作者交付备份完整路径。对外证据只写脱敏路径和核验结果。
 
-- 记录目标实例、授权范围、实际命令、退出码和脱敏证据。定向回归通过。
-- 实机验收时提供服务就绪证据，并用同一 Delivery 或事务 ID 关联落盘、ACK、路由和预期结果。涉及恢复时补充游标对账或 checkpoint 证据。
-- 需要代码修复时，移交脱敏复现条件、预期结果与本地检查结果。
+## 本机环境与代码修复
+
+- 隔离工作树位于 `~/projects/worktrees/<repo>/<branch-sanitized>`。Pi 提示未受信时，请操作者检查 `~/.pi/agent/trust.json` 中覆盖该工作树的父目录信任。 [仓库治理规则](../../../../AGENTS.md#治理规则)
+- Homebrew 升级 `gh` 后，从新 Pi 会话检查 `command -v gh` 与 `gh --version`，使 `pi-gh-identity` 重新安装会话 shim。
+- 转代码修复时记录失败环节、脱敏复现、预期结果和已确认的副作用。用自造配置复跑受影响的验收。 [领域验证矩阵](../SKILL.md#verification)

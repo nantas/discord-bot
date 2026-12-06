@@ -43,7 +43,8 @@ const sensitiveHeader = /\b(?:(?:set-)?cookie|authorization)\s*["'`\\]*\s*[:=]/i
 function redactText(value) {
   value = value.split(/\r?\n/).map(line => sensitiveHeader.test(line) ? '[REDACTED]' : line).join('\n');
   for (const pattern of credentialPatterns) value = value.replace(pattern, '[REDACTED]');
-  return value.replace(/(?:file:\/\/)?(?:\/|%2f)(?:Users|Volumes)(?:\/|%2f)[^\r\n"'`<>\]),;]*/gi, '[LOCAL PATH]');
+  return value.replace(/(?:file:\/\/)?(?:\/|%2f)(?:Users|Volumes)(?:\/|%2f)[^\r\n"'`<>\]),;]*/gi, '[LOCAL PATH]')
+    .replace(/(?:file:\/\/\/|(?<![\w./%-])(?:~\/|(?:\/|%2f)(?:private|tmp|var|opt|home|etc|Library|Applications|System|dev|usr)(?:\/|%2f)))[^\r\n"'`<>\]),;|]*/gi, '[LOCAL PATH]');
 }
 
 export function redact(value) {
@@ -240,7 +241,7 @@ function numericCounts(value) {
   return Object.fromEntries(Object.entries(object(value)).filter(([, count]) => Number.isSafeInteger(count) && count >= 0));
 }
 
-function slotHealth(value) {
+function slotsSummary(value) {
   const { used, limit, consultUsed, consultLimit, stalledCount: reported, holders: records } = object(value);
   if (![used, limit].every(n => Number.isSafeInteger(n) && n >= 0)) return { slots: null, slotWarnings: [] };
   const holders = list(records).map(row => fields(row, [
@@ -272,7 +273,7 @@ export async function health({ baseUrl, label = 'com.nantas.discord-bot', repoRo
   const snapshotOk = Number.isSafeInteger(persisted) && Number.isSafeInteger(acknowledged) &&
     Array.isArray(snapshot.dialogueBuckets) && Number.isSafeInteger(snapshot.transactionCounts?.total) &&
     Number.isSafeInteger(snapshot.inboxCounts?.total) && Number.isSafeInteger(snapshot.streamCursor);
-  const { slots, slotWarnings } = slotHealth(snapshot.slots);
+  const { slots, slotWarnings } = slotsSummary(snapshot.slots);
   const healthy = !slots?.allSlotsStalled && shaPattern.test(repo.sha) && repo.branch === 'main' && repo.clean && state === 'running' && pid > 0 &&
     lastExitCode === 0 && logs.readySeen === true && logs.logReadable.stderr && snapshotOk && sse.ok;
   return { healthy, ...redact({ slots, slotWarnings }), repo, launchAgent: { state, pid, lastExitCode }, logs, snapshot: { status: 200, ok: snapshotOk,
@@ -475,7 +476,7 @@ export async function observe({ since, baseUrl, fetcher = fetch } = {}) {
     ...fields(bucket, ['hour', 'parentChannelId', 'createdAt', 'updatedAt']), allowedRepos: list(bucket.allowedRepos).map(scalar),
   }));
   const discordRequests = [];
-  const { slots, slotWarnings } = slotHealth(snapshot.slots);
+  const { slots, slotWarnings } = slotsSummary(snapshot.slots);
   const warnings = [...slotWarnings];
   for (const row of snapshot.transactions) {
     if (row.objectKind !== 'discord_request' || !after(row.updatedAt)) continue;
@@ -537,17 +538,130 @@ export function observeMarkdown(observation) {
   return draft;
 }
 
-export async function cleanup({ apply = false, target = 'main', repoRoot, exec = command, removalScript = safeRemove } = {}) {
-  const mainRef = 'refs/heads/main';
-  requireThat(target === 'main' || target === mainRef, 'cleanup target must be refs/heads/main');
+const unfinishedStatuses = {
+  waitingHuman: 'waiting-human', waitingApproval: 'waiting-approval', waitingExternal: 'waiting-external', running: 'running', queued: 'queued',
+};
+const auditTransactionFields = ['shortId', 'repository', 'objectKind', 'objectNumber', 'status', 'phase', 'waitingReason',
+  'queuePosition', 'queueBlockReason', 'hcState', 'hcStatus', 'stalledSince', 'stallReason', 'terminal'];
+
+async function herdrInventory(exec) {
+  try {
+    const result = await exec('hc', ['ls', '--all', '--json']);
+    if (result.code === 0) {
+      const { terminals } = object(JSON.parse(result.stdout));
+      if (Array.isArray(terminals) && terminals.every(row => typeof row?.address === 'string' && row.address)) {
+        return { hcAvailable: true, terminals };
+      }
+    }
+  } catch {
+    // Do not expose command failures or inventory data through errors.
+  }
+  return { hcAvailable: false, terminals: [] };
+}
+
+function terminalClassification({ state, status }, childrenCount, transaction, ambiguous) {
+  if (state === 'finished') return 'reclaimable_finished';
+  if (state !== 'live') return 'unknown';
+  if (status === 'working' || childrenCount > 0) return 'active';
+  if (ambiguous) return 'unknown';
+  if (transaction?.status === 'running') return 'stalled_running';
+  if (!transaction || String(transaction.status).startsWith('waiting-') ||
+    ['completed', 'cancelled'].includes(transaction.status)) return 'reclaimable_parked';
+  return 'unknown';
+}
+
+export async function audit({ baseUrl, fetcher = fetch, exec = command } = {}) {
+  const get = consoleClient(baseUrl, fetcher);
+  const [snapshot, { hcAvailable, terminals }] = await Promise.all([
+    get(snapshotPath).then(response => responseJson(response, 'snapshot')), herdrInventory(exec),
+  ]);
+  requireThat(Array.isArray(snapshot.transactions), 'unexpected snapshot shape');
+  const { slots, slotWarnings } = slotsSummary(snapshot.slots);
+  const warnings = [...slotWarnings];
+  if (!hcAvailable) warnings.push({ type: 'hcUnavailable', note: '无法读取 Herdr 终端清单。' });
+  const slotTerminals = new Map(list(slots?.holders).map(row => [row.transactionId, row.terminal]));
+  const transactions = snapshot.transactions.map(row => {
+    const prefix = typeof row?.transactionId === 'string' ? row.transactionId.match(/^[0-9a-f]{12}/)?.[0] : null;
+    const evidence = fields(row, auditTransactionFields);
+    evidence.terminal ??= slotTerminals.get(row?.transactionId) ?? null;
+    evidence.shortId ??= prefix ?? null;
+    return { prefix, terminalName: row?.terminalName, evidence, terminals: [] };
+  });
+  const childCounts = new Map();
+  for (const { parent } of terminals) childCounts.set(parent, (childCounts.get(parent) ?? 0) + 1);
+  const durableTerminals = [];
+  for (const terminal of terminals) {
+    const { address, name, cwd, state, status } = terminal;
+    const durableName = typeof name === 'string' && name.startsWith('durable-');
+    const workspaceId = typeof cwd === 'string' ? cwd.match(/\/durable-([0-9a-f]{12})/)?.[1] : null;
+    if (!durableName && !workspaceId) continue;
+    const prefix = (durableName ? name.match(/^durable-([0-9a-f]{12})(?![0-9a-f])/)?.[1] : null) ?? workspaceId;
+    const matches = transactions.filter(tx => tx.evidence.terminal === address ||
+      (durableName && (tx.evidence.terminal === name || tx.terminalName === name)) ||
+      (prefix && (prefix === tx.evidence.shortId || prefix === tx.prefix)));
+    const match = matches.length === 1 ? matches[0] : null;
+    const tx = match?.evidence;
+    const childrenCount = childCounts.get(address) ?? 0;
+    match?.terminals.push(terminal);
+    durableTerminals.push({ ...fields(terminal, ['address', 'name', 'state', 'status']), childrenCount,
+      classification: terminalClassification({ state, status }, childrenCount, tx, matches.length > 1),
+      shortId: tx?.shortId ?? null, transactionStatus: tx?.status ?? null });
+  }
+  for (const { evidence, terminals: matched } of transactions) {
+    const live = matched.filter(terminal => terminal.state === 'live');
+    if (live.length === 1) evidence.terminal ??= live[0].address;
+    else if (matched.length === 1) evidence.terminal ??= matched[0].address;
+  }
+  const unfinished = transactions.map(tx => tx.evidence);
+  const unfinishedTransactions = Object.fromEntries(Object.entries(unfinishedStatuses).map(([group, status]) =>
+    [group, unfinished.filter(row => row.status === status)]));
+  return redact({ hcAvailable, slots, durableTerminals, unfinishedTransactions, warnings });
+}
+
+export function auditMarkdown(result) {
+  const { hcAvailable, slots, durableTerminals, unfinishedTransactions, warnings } = redact(result);
+  const sections = ['## Durable Agent 巡检', '', `Herdr 清单${hcAvailable ? '可用' : '不可用'}。`];
+  sections.push(slots ? `执行槽 ${slots.used}/${slots.limit} · 咨询槽 ${markdownCell(slots.consultUsed)}/${markdownCell(slots.consultLimit)} · 停滞 ${slots.stalledCount}` : '执行槽数据不可用。');
+  if (warnings.length) {
+    sections.push('');
+    for (const { type, note } of warnings) sections.push(`- ${markdownCell(type)} · ${markdownCell(note)}`);
+  }
+  const row = values => `| ${values.map(markdownCell).join(' | ')} |`;
+  sections.push('', '### Herdr 终端', '');
+  if (!hcAvailable) sections.push('终端分类待核实。');
+  else if (!durableTerminals.length) sections.push('当前清单无 Durable Agent 终端。');
+  else {
+    sections.push('| 地址 | 名称 | 进程状态 | 回合状态 | 子终端 | 分类 | 事务 | 账本状态 |', '| --- | --- | --- | --- | --- | --- | --- | --- |');
+    for (const t of durableTerminals) sections.push(row([t.address, t.name, t.state, t.status, t.childrenCount, t.classification, t.shortId, t.transactionStatus]));
+  }
+  sections.push('', '### 未完事务');
+  for (const [group, status] of Object.entries(unfinishedStatuses)) {
+    const transactions = unfinishedTransactions[group];
+    sections.push('', `#### ${status} (${transactions.length})`);
+    if (!transactions.length) continue;
+    sections.push('', '| 事务 | 仓库与对象 | Phase | 等待原因 | 排队位置与原因 | Herdr | 停滞时间与原因 |', '| --- | --- | --- | --- | --- | --- | --- |');
+    const join = (...values) => values.filter(value => value != null).join(' · ') || null;
+    for (const tx of transactions) sections.push(row([tx.shortId, join(tx.repository, tx.objectKind, tx.objectNumber), tx.phase,
+      tx.waitingReason, join(tx.queuePosition, tx.queueBlockReason), join(tx.terminal, tx.hcState, tx.hcStatus), join(tx.stalledSince, tx.stallReason)]));
+  }
+  return redactText(sections.join('\n'));
+}
+
+export async function cleanup({ apply = false, target = 'origin/main', repoRoot, exec = command, removalScript = safeRemove } = {}) {
+  requireThat(target === 'origin/main' || target === 'main', 'cleanup target must be origin/main or main');
+  const targetRef = target === 'origin/main' ? 'refs/remotes/origin/main' : 'refs/heads/main';
   const root = apply ? await primaryCheckout(exec, repoRoot) : repoRoot ?? checkout;
   const git = gitAt(exec, root);
   const gitOptions = { cwd: root };
-  await git(['rev-parse', '--verify', mainRef], 'could not resolve local main');
+  await git(['rev-parse', '--verify', targetRef], `could not resolve ${target}`);
+  if (apply) {
+    const repo = await repoHealth(exec, root);
+    requireThat(repo.branch === 'main' && repo.clean, 'cleanup requires a clean primary main checkout');
+  }
   const temporaryBranch = branch => /^(?:feat|fix)\//.test(branch);
   const readTrees = async () => worktrees(await git(['worktree', 'list', '--porcelain', '-z'], 'could not list worktrees'));
   const merged = async ref => {
-    const { code } = await exec('git', ['--no-optional-locks', '--no-replace-objects', 'merge-base', '--is-ancestor', ref, mainRef], gitOptions);
+    const { code } = await exec('git', ['--no-optional-locks', '--no-replace-objects', 'merge-base', '--is-ancestor', ref, targetRef], gitOptions);
     requireThat(code === 0 || code === 1, 'could not prove cleanup ancestry');
     return code === 0;
   };
@@ -562,7 +676,7 @@ export async function cleanup({ apply = false, target = 'main', repoRoot, exec =
       '--ignore-submodules=none', '--no-renames'], 'could not inventory worktree');
     const blockedEntries = inventory.split('\0').filter(entry => entry && !/^(?:!!|\?\?) node_modules\//.test(entry)).length;
     if (blockedEntries) { worktreeResults.push({ branch, status: 'blocked', reason: 'files outside node_modules or tracked changes', blockedEntries }); continue; }
-    const result = await exec(removalScript, [apply ? '--apply' : '--check', branch, '--target', mainRef], gitOptions);
+    const result = await exec(removalScript, [apply ? '--apply' : '--check', branch, '--target', targetRef], gitOptions);
     const status = apply ? 'removed' : 'ready';
     worktreeResults.push(result.code === 0 ? { branch, status } : { branch, status: 'blocked', reason: 'safe removal rejected worktree' });
   }
@@ -574,24 +688,25 @@ export async function cleanup({ apply = false, target = 'main', repoRoot, exec =
     const branch = ref.slice('refs/heads/'.length);
     if (!temporaryBranch(branch) || attached.has(branch) || !await merged(ref)) continue;
     if (!apply) { branchResults.push({ branch, status: 'ready' }); continue; }
-    const result = await exec('git', ['branch', '-d', '--', branch], gitOptions);
+    const deleteFlag = target === 'origin/main' ? '-D' : '-d';
+    const result = await exec('git', ['branch', deleteFlag, '--', branch], gitOptions);
     branchResults.push(result.code === 0 ? { branch, status: 'removed' } : { branch, status: 'blocked', reason: 'git rejected branch deletion' });
   }
-  return { applied: apply, target: mainRef, worktrees: worktreeResults, branches: branchResults };
+  return { applied: apply, target: targetRef, worktrees: worktreeResults, branches: branchResults };
 }
 
-const commands = { preflight, isolated, health, rollout, observe, cleanup };
+const commands = { preflight, isolated, health, audit, rollout, observe, cleanup };
 const healthFlags = { 'base-url': 'value', label: 'value', 'repo-root': 'value', 'stdout-log': 'value', 'stderr-log': 'value' };
 const flags = {
   preflight: { workflow: 'value', offline: true }, isolated: { workflow: 'value' },
-  health: healthFlags, rollout: { ...healthFlags, apply: true },
+  health: healthFlags, audit: { 'base-url': 'value', markdown: true }, rollout: { ...healthFlags, apply: true },
   observe: { since: 'value', 'base-url': 'value' }, cleanup: { apply: true, check: true, target: 'value', 'repo-root': 'value' },
 };
 
 export async function main(argv = process.argv.slice(2), dependencies = {}) {
   const [name, ...args] = argv;
   try {
-    requireThat(Object.hasOwn(commands, name), 'usage: e2e-verify.mjs <preflight|isolated|health|rollout|observe|cleanup> [options]');
+    requireThat(Object.hasOwn(commands, name), 'usage: e2e-verify.mjs <preflight|isolated|health|audit|rollout|observe|cleanup> [options]');
     const opts = {};
     for (let i = 0; i < args.length; i++) {
       const flag = args[i];
@@ -610,7 +725,7 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
     const failed = name === 'health' && !result.healthy || name === 'cleanup' && opts.apply &&
       [...result.worktrees, ...result.branches].some(item => item.status === 'blocked');
     const json = JSON.stringify(redact({ ok: !failed, command: name, ...result }), null, 2);
-    const output = !opts.markdown ? json : name === 'observe' ? observeMarkdown(result) :
+    const output = !opts.markdown ? json : name === 'observe' ? observeMarkdown(result) : name === 'audit' ? auditMarkdown(result) :
       `## E2E ${name}\n\n${json.split('\n').map(line => `    ${line}`).join('\n')}`;
     return { output, code: failed ? 1 : 0 };
   } catch (error) {
