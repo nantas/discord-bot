@@ -3638,7 +3638,7 @@ test("a timed-out broadcast recovery and previously queued body pass the same ou
   } finally { db.close(); feed.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-test("mixed PR broadcasts bind each merge claim to the PR in the same clause", async () => {
+test("mixed PR broadcasts require confirmed and other PRs on separate lines", async () => {
   const repo = "owner/project";
   const prUrl = (number: number) => `https://github.com/${repo}/pull/${number}`;
   const link = (number: number) => `[PR #${number}](<${prUrl(number)}>)`;
@@ -3653,19 +3653,25 @@ test("mixed PR broadcasts bind each merge claim to the PR in the same clause", a
     [collective, false, events],
     [`${link(2)}, ${link(1)} 已合并。`, false, events],
     [`${link(1)} 更新了说明，#2 已合并。`, false, events],
-    [`${link(1)} 更新了说明，已合并。`, false, events],
+    [`${link(1)} 更新了说明。\n已合并。`, false, events],
     [`${link(1)} 和 #2 已合并。`, false, events],
     [`${link(2)} 和 ${link(1)} 已合并。`, false, events],
     [`${link(2)}、${link(1)} 都已合并。`, false, events],
+    [`${link(1)}（包括 ${link(2)}）已合并。`, false, events],
     [`${link(1)}（以及 ${link(2)}）已合并。`, false, events],
+    [`${link(2)} 已完成审查，与 ${link(1)} 一起合并了。`, false, events],
     ["两者均已合并。", false, events],
     [subjectless, false, events],
-    [`${link(1)} 已合并（${link(2)} 未合并）。`, true, events],
-    [`${link(2)} 已打开，${link(1)} 的改动都已合并。`, true, events],
-    [`${link(1)} 已合并，${link(2)} 同样还在等待审查。`, true, events],
-    [`${link(1)} 已合并，${link(2)} 已打开。`, true, events],
-    [`${link(2)} 未合并，${link(1)} 已合并。`, true, events],
+    [`${link(1)} 已合并（${link(2)} 未合并）。`, false, events],
+    [`${link(2)} 已打开，${link(1)} 的改动都已合并。`, false, events],
+    [`${link(1)} 已合并，${link(2)} 同样还在等待审查。`, false, events],
+    [`${link(1)} 已合并，${link(2)} 已打开。`, false, events],
+    [`${link(2)} 未合并，${link(1)} 已合并。`, false, events],
+    [`- ✅ ${link(1)} 已合并。\n- 🆕 ${link(2)} 已打开。`, true, events],
+    [`${link(1)} 已合并。\n${link(2)} 未合并。`, true, events],
+    [`- ❌ ${link(2)} 已关闭，未确认合并。`, true, events],
     [collective, true, allMerged],
+    [`${link(1)} 与 ${link(2)} 均已合并。`, true, allMerged],
     [subjectless, true, allMerged],
   ] as const) {
     const output: string[] = [];

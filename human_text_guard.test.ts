@@ -231,17 +231,19 @@ test("stripping unverified links cleans the Markdown left around removed pointer
   }
 });
 
-test("merge clauses ignore punctuation inside links and check every mentioned PR number", () => {
+test("merge attribution checks every PR number on the original line", () => {
   const one = "https://github.com/owner/project/pull/1?source=log!";
   const two = "https://github.com/owner/project/pull/2";
   const opts: GuardOptions = { surface: "digest", allowedUrls: [one, two], confirmedMergeUrls: new Set([one]),
     confirmedMergedPrNumbers: new Set([1]), hasUnmergedPrs: true };
-  assert.ok(guardHumanText(`[PR #1，缓存修复](<${one}>) 已合并；[PR #2](<${two}>) 尚未合并。`, opts).ok);
-  for (const text of ["PR 2 已确认合并。", "#1 和 #2 均已合并。", "已合并。", "拉取请求 2 合入主分支。"])
+  assert.ok(guardHumanText(`[PR #1，缓存修复](<${one}>) 已合并。\n[PR #2](<${two}>) 尚未合并。`, opts).ok);
+  for (const text of ["PR 2 已确认合并。", "#1 和 #2 均已合并。", "已合并。", "拉取请求 2 合入主分支。",
+    `[修复](<${two}>) 已合并。`, "#1（以及 `#2`）已合并。",
+    `[PR #1，缓存修复](<${one}>) 已合并；[PR #2](<${two}>) 尚未合并。`])
     assert.ok(guardHumanText(text, opts).issues.includes("unconfirmed_merged_claim"), text);
 });
 
-test("mixed batches isolate parentheticals and carry comma-separated subjects into their predicate", () => {
+test("mixed batches require confirmed and other PRs on separate lines", () => {
   const one = "https://github.com/owner/project/pull/1";
   const two = "https://github.com/owner/project/pull/2";
   const merged = `[PR #1](<${one}>)`;
@@ -250,17 +252,23 @@ test("mixed batches isolate parentheticals and carry comma-separated subjects in
   const subjectless = "已合并。";
   const mixed: GuardOptions = { surface: "announce", allowedUrls: [one, two], confirmedMergeUrls: new Set([one]),
     confirmedMergedPrNumbers: new Set([1]), hasUnmergedPrs: true };
-  for (const text of [collective, opened + ", " + merged + " 已合并。", merged + " 更新了说明，#2 已合并。", subjectless,
-    merged + " 已合并（" + opened + " 已合并）。", opened + "、" + merged + " 都已合并。",
-    opened + " 和 " + merged + " 已合并。", merged + "（以及 " + opened + "）已合并。",
-    merged + "（含 #2）已合并。", merged + " (#2) 已合并。", "两者均已合并。"]) {
+  for (const text of [collective, `${opened}, ${merged} 已合并。`, `${merged} 更新了说明，#2 已合并。`, subjectless,
+    `${merged}（包括 ${opened}）已合并。`, `${merged}（以及 ${opened}）已合并。`,
+    `${opened} 已完成审查，与 ${merged} 一起合并了。`, `${opened}、${merged} 都已合并。`,
+    `${opened} 和 ${merged} 已合并。`, `${merged}（含 #2）已合并。`, `${merged} (#2) 已合并。`, "两者均已合并。",
+    `${merged} 已合并（${opened} 已合并）。`, `${merged} 已合并（${opened} 未合并）。`,
+    `${merged} 已合并 (${opened} 未合并)。`, `${merged} 已合并，${opened} 已打开。`,
+    `${opened} 未合并，${merged} 已合并。`, `${opened} 已打开，${merged} 的改动都已合并。`,
+    `${merged} 已合并，${opened} 同样还在等待审查。`]) {
     assert.ok(guardHumanText(text, mixed).issues.includes("unconfirmed_merged_claim"), text);
   }
-  for (const text of [merged + " 已合并（" + opened + " 未合并）。", merged + " 已合并 (" + opened + " 未合并)。",
-    merged + " 已合并，" + opened + " 已打开。", opened + " 未合并，" + merged + " 已合并。",
-    opened + " 已打开，" + merged + " 的改动都已合并。", merged + " 已合并，" + opened + " 同样还在等待审查。"]) {
+  for (const text of [`- ✅ ${merged} 已合并。\n- 🆕 ${opened} 已打开。`,
+    `${merged} 已合并。\n${opened} 未合并。`, `- ❌ ${opened} 已关闭，未确认合并。`,
+    `${opened} 正在排合并队列，仍有合并冲突。`, "```\n#2 已合并。\n```"]) {
     assert.ok(guardHumanText(text, mixed).ok, text);
   }
   const allMerged = { ...mixed, confirmedMergeUrls: new Set([one, two]), confirmedMergedPrNumbers: new Set([1, 2]), hasUnmergedPrs: false };
-  for (const text of [collective, subjectless]) assert.ok(guardHumanText(text, allMerged).ok, text);
+  for (const text of [collective, `${merged} 与 ${opened} 均已合并。`, subjectless]) {
+    assert.ok(guardHumanText(text, allMerged).ok, text);
+  }
 });
