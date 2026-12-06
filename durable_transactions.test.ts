@@ -3283,6 +3283,87 @@ test("issue-create callback delivers approval only for the current normalized dr
   assert.equal(f.reads, 0, "Discord approvals never query a synthetic GitHub object number");
 });
 
+test("delivery feedback approval wakes the same execution or review session and permits normal completion", async context => {
+  for (const action of ["CONSULT", "EXEC", "REVIEW"] as const) {
+    for (const decision of ["approve", "reject"] as const) await context.test(`${action} ${decision}`, async child => {
+      const f = fixture(child);
+      const reviewing = action === "REVIEW";
+      const role = reviewing ? "review" : "execution";
+      const ref = reviewing ? pr : issue;
+      if (action === "EXEC") f.issue = { ...issueState, stage: "ready", labels: ["type:tooling"] };
+      const { id, token } = await f.launch(ref);
+      const initial = f.store.transaction(id)!;
+      assert.equal(initial.envelope.action, action);
+      assert.equal(initial.role, role);
+      assert.equal(f.launches[0].ghProfile, reviewing ? "grok-bot" : "local-agent");
+      const post = await http(child, f);
+      const delivered = await post("phase", id, token, { requestId: "delivered", version: initial.version,
+        status: "running", phase: "Main task delivered", summary: "Main result is ready", checkpoint: "main-result" });
+      assert.equal(delivered.status, 200);
+      // A PR can merge between delivery and opening the feedback approval.
+      if (reviewing) f.pr = { ...prState, state: "closed", merged: true, closedAt: time };
+      const input = { scope: "issue-create", targetRepository: repository.fullName,
+        draft: { title: "Workflow feedback", body: "A workflow issue found during delivery", labels: ["type:tooling"], initialStage: "draft" },
+        handoff: { summary: "The main result is ready. This feedback needs its own issue." } };
+      const denied = await post("approvals", id, token, { ...input, requestId: "wrong-target", targetRepository: "sandbox/denied" });
+      assert.deepEqual(denied, { status: 403, body: { error: "issue_target_not_allowed" } });
+      let opened = await post("approvals", id, token, { ...input, requestId: "initial-feedback" });
+      assert.equal(opened.status, 200, JSON.stringify(opened.body));
+      assert.equal(f.store.transaction(id)?.status, "waiting-approval");
+      const reads = f.reads;
+      f.runtime.queueGitHubEvent({ ...ref, event: reviewing ? "pull_request" : "issues", action: "closed", deliveryId: "source-closed",
+        receivedAt: time, updatedAt: time }, ref);
+      await f.runtime.processOnce();
+      assert.equal(f.store.transaction(id)?.status, "waiting-approval");
+      assert.equal(f.store.approval(opened.body.approvalId)?.invalidated, null);
+      assert.equal(f.reads, reads);
+      if (reviewing && decision === "approve") {
+        await f.runtime.discordReply(opened.body.approvalId, opened.body.version, actor,
+          { decision: "reply", evidence: "revise-feedback", reason: "Clarify the feedback" });
+        await f.runtime.processOnce();
+        const revision = f.messages.at(-1)!;
+        assert.equal(revision.terminal, initial.terminalName);
+        assert.equal(revision.message.sessionId, initial.sessionId);
+        assert.equal((revision.message.receipt as { decision: string }).decision, "reply");
+        assert.equal((await post("deliveries/ack", id, token, { requestId: "ack-revision", approvalRequestId: revision.message.requestId })).status, 200);
+        const revised = await post("approvals", id, token, { ...input, requestId: "revised-feedback",
+          draft: { ...input.draft, body: "Updated feedback with more context" } });
+        assert.equal(revised.status, 200);
+        assert.notEqual(revised.body.draftHash, opened.body.draftHash);
+        opened = revised;
+      }
+      const reply = await f.runtime.discordReply(opened.body.approvalId, opened.body.version, actor, { decision, evidence: `feedback-${decision}` });
+      assert.equal(reply.decision, decision);
+      if (decision === "approve") {
+        assert.equal(reply.issueCreate?.targetRepository, repository.fullName);
+        assert.equal(reply.issueCreate?.draftHash, opened.body.draftHash);
+        assert.equal(reply.issueCreate?.initialStage, "draft");
+      } else assert.equal(reply.issueCreate, undefined);
+      await f.runtime.processOnce();
+      const wake = f.messages.at(-1)!;
+      assert.equal(wake.terminal, initial.terminalName);
+      assert.equal(wake.message.type, "approval-decision");
+      assert.equal(wake.message.scope, "issue-create");
+      assert.equal(wake.message.role, role);
+      assert.equal(wake.message.sessionId, initial.sessionId);
+      assert.equal(wake.message.generation, initial.generation);
+      assert.deepEqual(wake.message.receipt, reply);
+      assert.equal(f.launches.length, 1);
+      const current = f.store.transaction(id)!;
+      assert.equal(current.status, "running");
+      assert.equal(current.checkpoint, "main-result");
+      const issueUrl = `https://github.com/${repository.fullName}/issues/70`;
+      const handoff = { summary: "Main result delivered", evidence: [{ label: decision === "approve" ? "Created Issue" : "Related Issue", url: issueUrl }] };
+      const complete = await post("phase", id, token, { requestId: "complete", version: current.version,
+        status: "completed", phase: "Delivery complete", summary: handoff.summary, handoff, approvalRequestId: wake.message.requestId });
+      assert.equal(complete.status, 200, JSON.stringify(complete.body));
+      assert.deepEqual(f.store.phaseHandoff(id)?.handoff, handoff);
+      assert.equal(f.store.transaction(id)?.status, "completed");
+      assert.deepEqual(f.store.issueOrigins({ originTxId: id }).map(link => link.approvalId), decision === "approve" ? [opened.body.approvalId] : []);
+    });
+  }
+});
+
 test("Discord decision redelivery after Phase progress preserves worker approval receipts", async (context) => {
   for (const scope of ["issue-create", "work", "pr-review"]) await context.test(scope, async (child) => {
     const f = fixture(child);

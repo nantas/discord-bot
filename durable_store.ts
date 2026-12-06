@@ -1318,7 +1318,7 @@ export class DurableStore {
   objectApprovals(ref: ObjectRef): Approval[] {
     return this.events.db.prepare(`SELECT approvals.* FROM approvals JOIN transactions USING(transactionId)
       WHERE repository_id = ? AND repository = ? AND object_kind = ? AND object_number = ? AND invalidated IS NULL
-      AND transactions.status <> 'completed' ORDER BY approvals.rowid`).all(ref.repository.id, ref.repository.fullName.toLowerCase(),
+      AND scope <> 'issue-create' AND transactions.status <> 'completed' ORDER BY approvals.rowid`).all(ref.repository.id, ref.repository.fullName.toLowerCase(),
     ref.object.kind, ref.object.number).map((row) => this.readApproval(row)!);
   }
 

@@ -697,11 +697,14 @@ export class DurableRuntime {
     const workflow = this.workflow(tx)!;
     if (approval.binding && (approval.generation !== tx.generation || (tx.version !== approval.binding.transactionVersion &&
       !(approval.receipt && tx.status === "running" && tx.version === approval.binding.transactionVersion + 1)))) return { reason: "approval_changed" };
-    if (approval.binding?.issue) {
-      try { this.assertIssueTarget(tx, approval.binding.issue.targetRepository); }
+    const issue = approval.binding?.issue;
+    if (issue) {
+      try { this.assertIssueTarget(tx, issue.targetRepository); }
       catch { return { reason: "issue_target_not_allowed" }; }
     }
-    if (!isGitHubRef(tx.ref)) return approval.fingerprint === approvalFingerprint(tx.observed) ? { live: tx.observed } : { reason: "approval_changed" };
+    if (issue || !isGitHubRef(tx.ref)) {
+      return approval.fingerprint === approvalFingerprint(tx.observed) ? { live: tx.observed } : { reason: "approval_changed" };
+    }
     const first = await this.readApprovalObject(tx, approval, workflow, signal);
     if (!first.live) return first;
     const sameRound = await this.readLifecycle(tx.ref, workflow, approval.requestedAt, signal);

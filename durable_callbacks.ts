@@ -63,7 +63,7 @@ function approvalScope(data: Record<string, unknown>, tx: Transaction) {
     if (data.draft !== undefined || data.targetRepository !== undefined) return bad();
     return scope;
   }
-  if (scope === "issue-create" && tx.role === "execution") return scope;
+  if (scope === "issue-create" && tx.role === tx.envelope.role && (tx.role === "execution" || tx.role === "review")) return scope;
   return bad();
 }
 
@@ -89,7 +89,8 @@ async function verify(runtime: DurableRuntime, scope: Scope, tx: Transaction, da
       issue = issueDraft(data);
       runtime.assertIssueTarget(tx, issue.targetRepository);
     }
-    return { live: await runtime.approvalState(tx, signal), version: tx.version, handoff, question, issue };
+    // The feedback draft authorizes creating a separate Issue, independently of the source object lifecycle.
+    return { live: issue ? tx.observed : await runtime.approvalState(tx, signal), version: tx.version, handoff, question, issue };
   }
   if (scope !== "subscriptions" || data.operation !== "register") return {};
   if (!isGitHubRef(tx.ref)) throw new DurableError(403, "subscription_object_out_of_scope");

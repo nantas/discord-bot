@@ -148,7 +148,7 @@
 
 首次派发固化 `route.configRevision`（单仓配置内容摘要）与 `description`。Issue 的 `route.issueStage` 记录实际选用的配置列。`matchKind: "matrix"` 记录命中行的非空 `issueType`，省略 `fallbackReason`。`matchKind: "fallback"` 则写 `issueType: null`，并用 `fallbackReason` 固化缺失主标签、冲突主标签、未知主标签或未知阶段。动作须与冻结配置的所选单元一致。PR 路由和 Discord 对话请求的 `route` 只记录配置摘要。重试复用同一信封。实时标签、状态及冻结范围变化用于复核资格。原依据失效时暂停并升级，新工作须重新授权和派发，已选剧本保持绑定。
 
-`repository-policy` 的证据指向配置版本和已核验事实。它覆盖既定范围内的只读核查、独立审查，以及经目标仓审批组验证的 Discord `EXEC` 请求。经审批门放行的信封使用 `approval`，证据指向控制面持久化的批准收据。GitHub webhook 自动路由的 Issue `EXEC` 只选定写路径。实际写入前执行端独立回源核验 Issue 仍为 `open`、执行阶段合法、冻结范围完整，以及存在有权人对该 Issue 与范围的 Discord 或 GitHub 批准收据。首次领工还须核对 `ready` 和审批绑定的冻结范围版本。证据缺失、失效、关单或开闭与字段冲突均阻断写入并等待或升级。需要补批时使用 `escalate`，持久记录 `approval` 证据后从原事务继续。`CONSULT` 只读，不修改工作树、Issue 或 PR，由控制面呈现分析结果。`REVIEW` 可用审查身份发布绑定审查 SHA 的原生 review。对话的 `REVIEW` 如需发布原生 review，同样须先核验目标 PR 和当前 head 并取得既有发布登记。
+`repository-policy` 的证据指向配置版本和已核验事实。它覆盖既定范围内的只读核查、独立审查，以及经目标仓审批组验证的 Discord `EXEC` 请求。经审批门放行的信封使用 `approval`，证据指向控制面持久化的批准收据。GitHub webhook 自动路由的 Issue `EXEC` 只选定写路径。实际写入前执行端独立回源核验 Issue 仍为 `open`、执行阶段合法、冻结范围完整，以及存在有权人对该 Issue 与范围的 Discord 或 GitHub 批准收据。首次领工还须核对 `ready` 和审批绑定的冻结范围版本。证据缺失、失效、关单或开闭与字段冲突均阻断写入并等待或升级。需要补批时使用 `escalate`，持久记录 `approval` 证据后从原事务继续。`CONSULT` 的主任务是只读分析，由控制面呈现结果。交付后如需新建工作流反馈 Issue，须单独获得草案批准。`REVIEW` 可用审查身份发布绑定审查 SHA 的原生 review。对话的 `REVIEW` 如需发布原生 review，同样须先核验目标 PR 和当前 head 并取得既有发布登记。
 
 ## 对话派发与审批门禁
 
@@ -162,6 +162,8 @@
 | 阻塞事务 `reconciled` 恢复 | `propose_tx_recovery` 生成绑定阻塞事务版本、代际和待对账副作用的提案。橙色卡前置审批必需，由控制面核验有权人的决定后签发人工对账收据，再按事务恢复协议推进。模型和工作仓不能签发该收据。 |
 
 Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-create"`）提交，携带 `targetRepository`、完整草案和卡片预览所需的 `Handoff`。控制面用提出建单请求的工作流 `allowedIssueTargetRepos` 校验目标仓。转派时保留该请求来源和目标授权，禁止借转派扩大范围。控制面规范化草案并固化哈希、目标、版本及当前事务绑定，生成带预览的橙色卡。人类可以批准、拒绝或从显式审批入口回复修改意见。修改后重新提交草案和哈希，旧批准不能授权新内容。只有显式批准后控制面才把绑定目标及草案哈希的收据交回 repo Agent。Agent 校验收据并对账外部写入，创建获批的 Issue，再通过 `Handoff.evidence` 返回真实 URL。草案可携带 `initialStage`，允许 1–64 个 ASCII 字母、数字、下划线或连字符，且首字符须为字母或数字。该字段进入草案哈希、审批卡及批准收据。省略该字段的草案沿用原哈希格式。 [#34 决策](https://github.com/nantas/discord-bot/issues/34#issuecomment-7434108496)
+
+`execution` 和 `review` 主会话均可在 `EXEC`、`CONSULT` 或 `REVIEW` 主交付完成后提交反馈草案。反馈审批绑定当前事务、配置、目标仓和草案，源 Issue 或 PR 的生命周期变化不改变该草案的授权范围。批准、拒绝或修改意见都投递给原会话。批准后由该会话用原角色的 GitHub App 身份建单。拒绝后原会话跳过建单，照常提交 `completed` 和主交付。收到修改意见时先确认接收，再用新请求 ID 提交修改后的草案，直到收到决议。
 
 完成回调提交同一批准目标仓的 Issue URL（`https://github.com/owner/repo/issues/123`）时，控制面把该事务、Issue 编号、批准 ID 和时间写入 `issue_origin_links`，可按事务或 Issue 反查。每个仓使用当前已批准、已消费且有效的草案收据。证据应只包含一个可归属的目标 Issue URL，原事务的 GitHub Issue 不计入候选。该索引记录 Agent 回报的证据，无需 GitHub 对象订阅。
 
@@ -267,7 +269,7 @@ contract_hash: <64-hex>
 | `/v1/callbacks/subscriptions` | `operation=register` 提供 `eventActions`，可明确指定由事务覆盖的 `object`。执行会话可登记 GitHub 时间线证实与其 Issue 关联的同仓 PR。`operation=unregister` 提供自己的 `subscriptionId`、`reason` 与 `evidenceRef`。 | 登记订阅及激活序号，或冻结匹配窗口并返回撤销收据。 |
 | `/v1/callbacks/phase` | `version`、`phase`、`status`、`summary`，可带 `checkpoint`、`heartbeat`、`effect`、已持久接收的 `approvalRequestId` 和可选 `handoff`。审查会话可单独提交 `review`，含 `operation`（`claim`、`begin` 或 `receipt`）、PR `number`、`headSha`，确认时带 `reviewId`。 | 比较当前版本后更新事务与台账，或访问按仓 ID、PR 与 SHA 共享的审查登记。若携带 `handoff`，在同一 SQLite 原子事务中登记待呈现记录（幂等键 `phase-handoff:<tx>:<version>`）并由控制面送达 Discord。终结前须处理待确认的副作用及审批。 |
 | `/v1/callbacks/deliveries/ack` | `deliveryId`、`eventKey` 及原投递 `deliveryRequestId` 均须匹配发往该角色、会话与代际的投递。主会话可单独提供 `approvalRequestId` 确认审批决定或撤销通知，包括等待另一项审批期间。 | 仅确认指定投递并返回接收收据。 |
-| `/v1/callbacks/approvals` | `scope`（`work`、`pr-review` 或 `issue-create`），以及 `question` 或 `handoff`（至少提供其一；同时提供时 `question` 保留，`handoff` 完整落库；仅提供 `handoff` 时 `question` 取 `handoff.question ?? handoff.summary`，上限 1,500 字符）。`pr-review` 允许正式 GitHub review 参与当前 PR 决定。`issue-create` 另须提供目标仓及完整草案，并绑定规范化草案哈希。 | 原子持久化 `approvalId`、版本及可选 `handoff`，进入 `waiting-approval` 并向 Discord 呈现交互控件。 |
+| `/v1/callbacks/approvals` | `scope`（`work`、`pr-review` 或 `issue-create`），以及 `question` 或 `handoff`（至少提供其一；同时提供时 `question` 保留，`handoff` 完整落库；仅提供 `handoff` 时 `question` 取 `handoff.question ?? handoff.summary`，上限 1,500 字符）。`pr-review` 允许正式 GitHub review 参与当前 PR 决定。`issue-create` 限 `execution` 或 `review` 主会话，须提供 `handoff`、目标仓及完整草案（可含 `initialStage`），并绑定规范化草案哈希。 | 原子持久化 `approvalId`、版本及可选 `handoff`，进入 `waiting-approval` 并向 Discord 呈现交互控件。 |
 | `/v1/callbacks/heartbeat` | 当前事务、角色、会话与代际。 | 运行中的事务续租并返回 `200`，响应为 `{ leaseUntil, version, phase, status }`。 |
 
 事务进入 `completed` 后，鉴权通过且 `requestId` 没有历史收据的心跳返回 `200`，响应为 `{ leaseUntil: null, version, phase, status: "completed" }`。该请求不续租、不写入 `callback_receipts`，也不追加连续总账条目。已有收据的 `requestId` 仍按原规则重放，载荷冲突返回 `409 callback_request_conflict`。`waiting-human` 的新心跳返回 `409 transaction_not_running`，但已有退出收据的主 runner 仍适用原宽限规则。`handoff` 撤销的旧代能力返回 `401 invalid_capability`。在 `completed` 或 `waiting-human` 状态，鉴权通过的新写入回调返回 `409 transaction_not_running`。
