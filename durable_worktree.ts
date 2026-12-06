@@ -23,9 +23,25 @@ interface WorktreeOptions {
 const exec = promisify(execFile);
 const temporaryRoots = ["/tmp", "/private/tmp", "/var/folders"];
 
+export const GIT_ROUTING_ENV_VARS = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_COMMON_DIR",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_PREFIX",
+  "GIT_NAMESPACE",
+  "GIT_SUPER_PREFIX",
+] as const;
+
+export function stripGitRoutingEnv(env: NodeJS.ProcessEnv): void {
+  for (const key of GIT_ROUTING_ENV_VARS) delete env[key];
+}
+
 function gitEnv() {
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
-  for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]) delete env[key];
+  stripGitRoutingEnv(env);
   return env;
 }
 
