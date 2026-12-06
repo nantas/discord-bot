@@ -7,7 +7,7 @@ import type { Workflow } from "./event_router.ts";
 import { stableKey } from "./event_router.ts";
 import type { NativeConfig } from "./native_config.ts";
 import type { DurablePresentation, DurableRuntime } from "./durable_runtime.ts";
-import { DurableError, type Approval, type ApprovalDecision, type DiscordMapping, type DurableStore } from "./durable_store.ts";
+import { DurableError, type Approval, type ApprovalDecision, type CreatedIssue, type DiscordMapping, type DurableStore } from "./durable_store.ts";
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 
 export function approvalButtons(approval: Pick<Approval, "approvalId" | "version" | "receipt" | "invalidated" | "handoff">,
@@ -91,7 +91,11 @@ export async function handleApprovalModalButton(store: DurableStore, config: Nat
     await interaction.reply({ flags: MessageFlags.Ephemeral, content: "你没有该审批的权限。" });
     return;
   }
-  if (approval.receipt || approval.invalidated || !tx || tx.generation !== approval.generation || tx.status !== (approval.scope === "tx-recovery" ? "waiting-human" : "waiting-approval") || tx.envelope.route.configRevision !== workflow.configRevision) {
+  const status = tx?.status;
+  const canOpen = approval.scope === "discord-supplement" ? status !== "completed"
+    : status === (approval.scope === "tx-recovery" ? "waiting-human" : "waiting-approval");
+  if (!tx || !canOpen || approval.receipt || approval.invalidated || tx.generation !== approval.generation ||
+    tx.envelope.route.configRevision !== workflow.configRevision) {
     await interaction.reply({ flags: MessageFlags.Ephemeral, content: "该审批已结案或依据已变更。" });
     return;
   }
@@ -324,11 +328,12 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     });
   }
 
-  async function present(key: string, parent: string, raw: HumanNotice, approval?: Approval, signal?: AbortSignal) {
+  async function present(key: string, parent: string, raw: HumanNotice, approval?: Approval, signal?: AbortSignal, createdIssue?: CreatedIssue) {
     if (store.effect(key)?.receipt && !store.pendingPresentation(key)) return;
     const secrets = knownSecrets();
     let notice: HumanNotice = JSON.parse(JSON.stringify(raw), (_key, value) => typeof value === "string" ? sanitizeControlPlaneText(value, secrets) : value);
-    Object.assign(notice, { kind: raw.kind, lifecycle: raw.lifecycle, disposition: raw.disposition, transactionId: raw.transactionId, approvalId: raw.approvalId });
+    Object.assign(notice, { kind: raw.kind, lifecycle: raw.lifecycle, disposition: raw.disposition,
+      transactionId: raw.transactionId, approvalId: raw.approvalId, handoffKey: raw.handoffKey });
     notice.object.kind = raw.object.kind;
     const original = approval && store.mapping(`approval-message:${approval.approvalId}`);
     const messageKey = approval ? `approval-message:${approval.approvalId}` : key;
@@ -360,7 +365,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     if (store.effect(key)?.receipt && !store.pendingPresentation(key)) return;
     const plan = store.stagePresentation(key, destinationId, JSON.stringify(notice));
     notice = JSON.parse(plan.notice_json) as HumanNotice;
-    const slotKind = notice.kind === "phase-handoff" ? `progress:${notice.handoff?.gate ?? ""}` : notice.kind;
+    const slotKind = createdIssue ? "issue-created" : notice.kind === "phase-handoff" ? `progress:${notice.handoff?.gate ?? ""}` : notice.kind;
     let retired: PresentationSlot[] = [];
     async function deliver(target: string) {
       const slotKey = stableKey(target, notice.object.repository, notice.object.kind,
@@ -427,6 +432,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
           });
           if (editId) store.recordDiscordEffect(key, "presented", { channel_id: target, message_id: messageId, thread_id: threadId(target), format_version: format }, txId, summarize(content));
           else if (key !== messageKey) { store.beginEffect(key, txId, "discord-approval-view", messageKey); store.finishEffect(key, "presented"); }
+          if (createdIssue) store.bindCompletedIssue(key, target, messageId, createdIssue);
         });
       });
     }
@@ -447,7 +453,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
         object: objectMeta(tx.ref, tx.objectTitle, tx.envelope.action), summary: item.handoff.summary, handoff: item.handoff,
         requestSummary: tx.envelope.object.kind === "discord_request" ? tx.envelope.object.summary : undefined,
         transactionId: tx.transactionId, phase: item.phase, handoffKey: item.handoffKey,
-      }, undefined, signal);
+      }, undefined, signal, store.completedIssue(tx, item));
     },
     async notify(intent, workflow, signal) {
       const summary = notifySummary(intent);
@@ -636,9 +642,22 @@ export function resolveReplyTargetContext(store: DurableStore, channel: string, 
   const notice = JSON.parse(String(slots[0].last_notice_json)) as HumanNotice;
   const tx = notice.transactionId ? store.transaction(notice.transactionId) : undefined;
   const repository = notice.object.repository.toLowerCase();
-  if (!allowedRepos.includes(repository) || (notice.transactionId && (!tx ||
-    tx.ref.repository.fullName.toLowerCase() !== repository || tx.ref.object.kind !== notice.object.kind ||
-    tx.ref.object.number !== notice.object.number))) return;
+  if (notice.transactionId && (!tx || tx.ref.repository.fullName.toLowerCase() !== repository ||
+    tx.ref.object.kind !== notice.object.kind || tx.ref.object.number !== notice.object.number)) return;
+  if (notice.kind === "phase-handoff" && tx?.envelope.action === "ISSUE_CREATE" && tx.status === "completed" && notice.handoffKey) {
+    const createdIssue = store.mappedIssue(notice.handoffKey, channel, message);
+    if (createdIssue) {
+      if (!allowedRepos.includes(createdIssue.repository)) return;
+      return {
+        cardKind: notice.kind, lifecycle: notice.lifecycle, repository: createdIssue.repository,
+        object: { kind: "issue" as const, number: createdIssue.issueNumber, title: null },
+        createdIssue,
+        transaction: allowedRepos.includes(repository) ? { id: tx.transactionId, status: tx.status, phase: tx.phase } : undefined,
+        approval: undefined, handoff: undefined,
+      };
+    }
+  }
+  if (!allowedRepos.includes(repository)) return;
   const approval = notice.approvalId ? store.approval(notice.approvalId) : undefined;
   if (notice.kind === "approval" && (!approval || !tx || approval.transactionId !== tx.transactionId)) return;
   // For older slots, the exact presentation receipt identifies the handoff row.

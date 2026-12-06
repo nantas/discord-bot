@@ -66,7 +66,8 @@
               }
             },
             "sourceMessageUrl": {"type": "string", "pattern": "^https://discord[.]com/channels/[1-9][0-9]*/[1-9][0-9]*/[1-9][0-9]*$"},
-            "protocolRevision": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+            "protocolRevision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "issueNumber": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
           }
         }
       ]
@@ -118,6 +119,10 @@
       "then": {"properties": {"object": {"properties": {"kind": {"const": "discord_request"}}}}}
     },
     {
+      "if": {"properties": {"action": {"not": {"const": "EXEC"}}}},
+      "then": {"properties": {"object": {"not": {"required": ["issueNumber"]}}}}
+    },
+    {
       "if": {"properties": {"object": {"properties": {"kind": {"const": "issue"}}}}},
       "then": {
         "properties": {
@@ -157,11 +162,17 @@
 | 动作 | 门禁与交付 |
 | --- | --- |
 | `CONSULT` / `REVIEW` | 直接派发目标仓 runner，无须前置审批。通过 `Handoff` 返回结论及可追溯引用。 |
-| `EXEC` | 目标工作流 `approverGroup` 中的请求者可直接派发，并携带控制面签发的明确授权收据。其他请求者须先经橙色审批卡批准其冻结范围。runner 在隔离 worktree 完成任务，通过目标仓检查并开 PR 交人审。GitHub webhook 自动路由的 Issue 保留 `stage=ready` 和既有写入门禁。 |
+| `EXEC` | 可传入正整数 `issueNumber`，并随目标仓、补充摘要和授权冻结到 `discord_request` 信封。目标工作流 `approverGroup` 中的请求者可直接派发，并携带控制面签发的明确授权收据。其他请求者须先经橙色审批卡批准其冻结范围。runner 在隔离 worktree 按目标仓剧本工作并回报结果，涉及代码改动时通过目标仓检查并开 PR 交人审。GitHub webhook 自动路由的 Issue 保留 `stage=ready` 和既有写入门禁。 |
 | `ISSUE_CREATE` | 无论由对话发起还是执行途中提出，同仓和跨仓都必须审核具体草案。跨仓优先派给已配置的目标兄弟仓工作流。目标仓 Agent 按其规范起草完整 Issue，写操作等待橙色审批卡的批准。 |
 | 阻塞事务 `reconciled` 恢复 | `propose_tx_recovery` 生成绑定阻塞事务版本、代际和待对账副作用的提案。橙色卡前置审批必需，由控制面核验有权人的决定后签发人工对账收据，再按事务恢复协议推进。模型和工作仓不能签发该收据。 |
 
 Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-create"`）提交，携带 `targetRepository`、完整草案和卡片预览所需的 `Handoff`。控制面用提出建单请求的工作流 `allowedIssueTargetRepos` 校验目标仓。转派时保留该请求来源和目标授权，禁止借转派扩大范围。控制面规范化草案并固化哈希、目标、版本及当前事务绑定，生成带预览的橙色卡。人类可以批准、拒绝或从显式审批入口回复修改意见。修改后重新提交草案和哈希，旧批准不能授权新内容。只有显式批准后控制面才把绑定目标及草案哈希的收据交回 repo Agent。Agent 校验收据并对账外部写入，创建获批的 Issue，再通过 `Handoff.evidence` 返回真实 URL。 [#34 决策](https://github.com/nantas/discord-bot/issues/34#issuecomment-7434108496)
+
+`ISSUE_CREATE` 的完成交接须携带与同一事务及代际的有效草案批准收据一致的唯一 `https://github.com/<owner>/<repo>/issues/<number>`。收到 Discord 呈现回执且持久化卡片时，控制面为该消息登记规范仓名和 Issue 编号。Reply 根据实际频道和消息 ID 读取映射，校验新建 Issue 所属仓仍在当前频道 `allowedRepos` 内。对话在处理明确的补充或修订请求时使用该仓和编号，工具层复核 Reply 目标与派发参数。 [#53](https://github.com/nantas/discord-bot/issues/53)
+
+带 Issue 编号的 `EXEC` 在一次 SQLite 提交中检查同仓、同编号的未完成事务并登记结果。命中时返回目标事务 ID 和 `EXEC` 动作，优先汇入已有 `EXEC`，由目标事务的主会话接收。审批组成员的补充直接入持久投递队列。其他成员收到绑定该目标事务、代际及补充范围的橙卡，仅显式批准才入队。单条补充审批独立于原事务当前阶段的审批。原事务完成或换代会使尚待批准的提案失效。如果目标事务还在等待首次派发审批，控制面返回可重试错误 `issue_dispatch_pending_approval`，补充请求可在原审批处理后重新提交。未命中时沿表中的 `EXEC` 门禁派发目标仓 Lead。随后到达的同 Issue GitHub `EXEC` 路由保留待处理状态，在 Discord 事务结束后按实时对象重新校验。
+
+已放行的补充复用 `event-delivery` 消息，`supplement` 字段携带冻结的 Discord `EXEC` 信封。工作仓按 `deliveryRequestId` 去重，并在持久接收后用 `/v1/callbacks/deliveries/ack` 确认。控制面在投递前复核当前授权、目标仓和会话绑定。原事务须确认待投递的补充后才能提交完成。补充给工作仓提供新的请求范围，既有事务的动作、写入门禁和人工权限仍由原信封和目标仓剧本约束。
 
 ## 通用人机交接数据结构（`Handoff` v1.1）
 

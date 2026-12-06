@@ -148,7 +148,10 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
           store.finishEffect(key, receipt);
         }
       }
-      if (data.status === "completed" && store.unresolvedEffects(tx.transactionId).length) throw new DurableError(409, "effect_pending");
+      if (data.status === "completed") {
+        if (store.unresolvedEffects(tx.transactionId).length) throw new DurableError(409, "effect_pending");
+        if (store.hasPendingSupplement(tx.transactionId)) throw new DurableError(409, "discord_supplement_pending");
+      }
       if (data.heartbeat === true && data.status === "running" && !exited) store.renew(tx);
       return store.phase(tx, phase, data.status, summary, checkpoint, null, handoff);
     }

@@ -6,7 +6,7 @@ import { GitHubObjectUnavailable } from "./event_github.ts";
 import { createRelayTransport, RelayCursorError, type RelayTransport } from "./event_relay.ts";
 import { eventIdentity, freezeEnvelope, isIssueTransition, isStale, issueFingerprint, routeIssue, stableKey,
   type Decision, type EventIdentity, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
-import { accepts, EventStore, type Delivery, type DeliveryAck, type InboxRow, type MatchOutcome, type ReviewClaim, type ReviewReceipt,
+import { accepts, EventStore, type Delivery, type DeliveryAck, type GitHubDelivery, type InboxRow, type MatchOutcome, type ReviewClaim, type ReviewReceipt,
   type RouteIntent, type Subscribe, type Unsubscribe } from "./event_store.ts";
 import { isSequence, type EventPointer } from "./relay/pointer.ts";
 
@@ -156,7 +156,7 @@ export class EventBus {
     return this.processing;
   }
 
-  private async validDelivery(work: Delivery, workflow: Workflow, signal?: AbortSignal) {
+  private async validDelivery(work: GitHubDelivery, workflow: Workflow, signal?: AbortSignal) {
     const prLifecycle = work.name === "pull_request" && ["opened", "closed", "reopened", "synchronize"].includes(work.action);
     const issueLifecycle = work.name === "issues" && ["opened", "closed", "reopened"].includes(work.action);
     const snapshot = work.name === "object_snapshot" || work.name === "issue_snapshot";
@@ -251,10 +251,14 @@ export class EventBus {
     for (const delivery of this.ports.sendDelivery ? this.store.pendingDeliveries() : []) {
       if (signal?.aborted) return;
       try {
-        const workflow = this.workflow(delivery.ref);
-        if (!workflow) continue;
-        if (await this.validDelivery(delivery, workflow, signal)) await this.ports.sendDelivery!(delivery, signal);
-        else this.store.staleDelivery(delivery.deliveryRequestId);
+        if ("supplement" in delivery) {
+          await this.ports.sendDelivery!(delivery, signal);
+        } else {
+          const workflow = this.workflow(delivery.ref);
+          if (!workflow) continue;
+          if (await this.validDelivery(delivery, workflow, signal)) await this.ports.sendDelivery!(delivery, signal);
+          else this.store.staleDelivery(delivery.deliveryRequestId);
+        }
       } catch (error) {
         if (error instanceof GitHubObjectUnavailable) this.store.staleDelivery(delivery.deliveryRequestId);
         else this.ports.onPending?.("delivery", delivery.deliveryRequestId);
