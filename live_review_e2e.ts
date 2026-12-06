@@ -176,19 +176,33 @@ child.on("exit", code => { process.exitCode = code ?? 1; });
   return openHcRunner(box.stateDir, dispatchTimeoutMs, "hc", [box.bin, dirname(process.execPath), ...cleanPath()]);
 }
 
+type Entry = Exclude<RunnerInventory, string>["terminals"][number];
+type TerminalDetail = Partial<Omit<Entry, "parent">> & { parent?: string | null };
+const terminalAddress = /^t[0-9a-z]+$/;
+
+async function stopHerdrTerminal(operation: "kill" | "rm", address: string, signal: AbortSignal) {
+  await exec("hc", [operation, address], { signal });
+}
+
+async function inspectHerdrTerminal(address: string, signal: AbortSignal): Promise<TerminalDetail | undefined> {
+  try {
+    const { stdout } = await exec("hc", ["get", "--json", address], { signal });
+    return JSON.parse(stdout);
+  } catch { return undefined; }
+}
+
 export async function cleanupLiveReviewTerminals({ root }: { root: string }, runner: Pick<DurableRunner, "listInventory">,
-  stop = async (operation: "kill" | "rm", address: string, signal: AbortSignal) => {
-    await exec("hc", [operation, address], { signal });
-  }, timeoutMs = 12_000) {
+  stop = stopHerdrTerminal, timeoutMs = 12_000,
+  inspect: ((address: string, signal: AbortSignal) => Promise<TerminalDetail | undefined>) | undefined =
+    stop === stopHerdrTerminal ? inspectHerdrTerminal : undefined) {
   if (!runner.listInventory) return;
-  type Entry = Exclude<RunnerInventory, string>["terminals"][number];
   const seen = new Map<string, { createdMs: number; parent?: string }>();
   const inRoot = (cwd: string | undefined) => cwd === root || cwd?.startsWith(`${root}/`) === true;
   const knownTimestamp = (value: number | undefined): value is number => Number.isSafeInteger(value);
   const signal = AbortSignal.timeout(timeoutMs);
   const poll = () => delay(Math.min(200, timeoutMs / 4), undefined, { signal }).catch(() => {});
   let clear = 0;
-  while (!signal.aborted) {
+  snapshots: while (!signal.aborted) {
     const inventory: RunnerInventory = await runner.listInventory(signal).catch(error => {
       if (!signal.aborted) throw error;
       return "unknown" as const;
@@ -200,7 +214,28 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
       await poll();
       continue;
     }
-    const entries = inventory.terminals;
+    const entries = inventory.terminals.map(item => ({ ...item, parent: item.parent ?? undefined }));
+    if (inspect) {
+      // Herdr list output may omit creation timestamps. Only inspect terminals relevant to this sandbox.
+      const candidates = new Set(entries.filter(item => inRoot(item.cwd) || seen.has(item.address)).map(item => item.address));
+      for (let previous = -1; previous !== candidates.size;) {
+        previous = candidates.size;
+        for (const item of entries) {
+          if (item.parent && candidates.has(item.parent)) candidates.add(item.address);
+        }
+      }
+      for (const item of entries) {
+        if (!candidates.has(item.address) || knownTimestamp(item.created_ms) || !terminalAddress.test(item.address)) continue;
+        const detail = await inspect(item.address, signal);
+        if (detail?.address !== item.address || detail.cwd !== item.cwd || (detail.parent ?? undefined) !== item.parent) {
+          clear = 0;
+          await poll();
+          continue snapshots;
+        }
+        if (knownTimestamp(detail.created_ms)) item.created_ms = detail.created_ms;
+      }
+    }
+    if (signal.aborted) break;
     const owned = new Map<string, number>();
     const relationship = (item: Entry) => {
       const parentCreatedMs = item.parent === undefined ? undefined : owned.get(item.parent);
@@ -240,7 +275,7 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
       // Preserve parent evidence for uncertain children and recheck the snapshot after each mutation.
       const parents = new Set([...leftovers, ...uncertain].map(item => item.parent));
       const entry = leftovers.find(item => !parents.has(item.address));
-      if (entry && /^t[0-9a-z]+$/.test(entry.address)) {
+      if (entry && terminalAddress.test(entry.address)) {
         await stop(entry.state === "live" ? "kill" : "rm", entry.address, signal).catch(() => {});
       }
     }

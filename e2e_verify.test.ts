@@ -220,6 +220,49 @@ test("live-review cleanup leaves an older terminal linked to a reused parent add
   assert.deepEqual(calls, ["kill t9", "rm t9"]);
 });
 
+test("live-review cleanup reads creation timestamps omitted from Herdr's terminal list", async () => {
+  const root = "/fixtures/live-review";
+  const older = { address: "t8", parent: "t9", cwd: "/fixture/other", state: "finished" as const };
+  const parent = { address: "t9", cwd: root, state: "live" as "live" | "finished" };
+  const calls: string[] = [];
+  const inspected: string[] = [];
+  let present = true;
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: present ? [older, parent] : [older], complete: true }) },
+    async (op, address) => {
+      calls.push(`${op} ${address}`);
+      assert.equal(address, parent.address);
+      if (op === "kill") parent.state = "finished";
+      else present = false;
+    }, 1_500, async address => {
+      inspected.push(address);
+      return address === older.address ? { ...older, created_ms: 10 } : { ...parent, parent: null, created_ms: 20 };
+    });
+  assert.deepEqual(calls, ["kill t9", "rm t9"]);
+  assert.deepEqual(inspected, ["t8", "t9", "t8", "t9"]);
+  assert.ok(!Object.hasOwn(older, "created_ms") && !Object.hasOwn(parent, "created_ms"));
+});
+
+for (const change of ["cwd", "parent", "disappeared"] as const) {
+  test(`live-review cleanup retries without mutation when Herdr detail ${change} makes a snapshot stale`, async () => {
+    const root = "/fixtures/live-review";
+    const row = { address: "t9", cwd: root, state: "live" as const };
+    const replacement = { ...row, cwd: "/fixture/unrelated" };
+    const calls: string[] = [];
+    const inspected: string[] = [];
+    let observed = 0;
+    await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: [++observed === 1 ? row : replacement], complete: true }) },
+      async (op, address) => { calls.push(`${op} ${address}`); }, 1_500, async address => {
+        inspected.push(address);
+        if (change === "disappeared") return undefined;
+        if (change === "parent") return { ...row, parent: "t1", created_ms: 20 };
+        return { ...replacement, parent: null, created_ms: 20 };
+      });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(inspected, ["t9"]);
+    assert.equal(observed, 3);
+  });
+}
+
 test("live-review cleanup retries a live terminal after it changes directories within the sandbox", async () => {
   const root = "/fixtures/live-review";
   const terminal = { address: "t9", created_ms: 10, cwd: `${root}/base`, state: "live" as "live" | "finished" };
