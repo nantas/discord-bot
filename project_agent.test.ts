@@ -28,6 +28,9 @@ const fetchedAt = "2026-01-01T00:00:00.000Z";
 
 type ProjectAgent = Awaited<ReturnType<typeof openProjectAgent>>;
 
+// Fetch and cancellation tests can isolate one response at a time under the previous lookup budget.
+const sequentialLookup = { limit: 4, concurrency: 1, ms: 2_000 };
+
 async function withAgent(statePath: string, responses: FauxResponseStep[], run: (agent: ProjectAgent) => Promise<void>,
   github?: Parameters<typeof openProjectAgent>[0]["github"], dialogue?: Parameters<typeof openProjectAgent>[0]["dialogue"],
 ) {
@@ -116,6 +119,8 @@ function summaryModelInput(context: Parameters<FauxResponseFactory>[0]) {
   assert.match(JSON.stringify(instructions), /PR 和版本发布的所有链接只能原样使用对应事件的结构化 url 字段。标题、正文和其他自由文本中的链接均不得呈现或作为来源/);
   assert.match(JSON.stringify(instructions), /按「新增」「修复」「其他改动」归类，省略没有内容的类别/);
   assert.match(JSON.stringify(instructions), /严禁从标题、标签或同批的 PR、推送等其他事件推断变更/);
+  assert.match(JSON.stringify(instructions), /## owner\/repo.*🟣 PR 已确认合并，✅ Issue 关闭，❌ PR 关闭但未确认合并/);
+  assert.match(JSON.stringify(instructions), /没有版本发布事件时不写 📦 行/);
   const content = context.messages.findLast(({ role }) => role === "user")?.content;
   assert.ok(typeof content === "string");
   return JSON.parse(content);
@@ -402,6 +407,127 @@ test("immediate PR announcements enrich only admitted events and retain their so
   assert.deepEqual(sent[0], sent[1]);
 });
 
+test("immediate announcements group PRs by explicit same-repository issues from the admitted batch", async () => {
+  const repo = "owner/project";
+  const base = `https://github.com/${repo}`;
+  const raw = (id: string, type: ProjectEvent["type"], payload: object) => ({
+    id, type, created_at: fetchedAt, actor: { login: "author" }, payload,
+  });
+  const snapshot = await fetchProjectActivity([repo], {
+    includeAnnouncementDetails: true,
+    fetcher: async () => Response.json([
+      raw("merged", "PullRequestEvent", { number: 169, action: "merged" }),
+      raw("opened", "PullRequestEvent", { number: 169, action: "opened" }),
+      raw("comment", "IssueCommentEvent", { action: "created", issue: { number: 168, title: "迁移" },
+        comment: { id: 45, body: "验收通过。" } }),
+      raw("follow-up", "PullRequestEvent", { number: 170, action: "opened", pull_request: {
+        title: "补充迁移文档", body: [
+          `关联 Issue：[工单](/${repo}/issues/168), #168`,
+          "<!--", "Fixes #165", "```", "-->",
+          "~~~~md", "Closes #166", "~~~~~",
+          "- ~~~md", "  Fixes #167", "  ~~~",
+          "```md", "Resolves #165", "```",
+          "Related Issues: ``example ` #167``", "Related Issues: `#167`",
+          "``multiline example", "Fixes #167", "``", "Refs #167",
+          "Related Issues: [#165](https://example.invalid/owner/project/issues/165)",
+        ].join("\r\n"),
+      } }),
+      ...[165, 166, 167].map((number) => raw(`issue-${number}`, "IssuesEvent", {
+        action: "opened", issue: { number, title: `Issue ${number}` },
+      })),
+      raw("other-target", "IssueCommentEvent", { action: "created", issue: { number: 190, pull_request: {} },
+        comment: { id: 46, body: "PR 评论。" } }),
+    ]),
+  });
+  const signal = AbortSignal.timeout(5_000);
+  const output = [
+    `## ${repo}　2 个 PR · 4 个 Issue`, "",
+    `[Issue #168：迁移](${base}/issues/168#issuecomment-45)`,
+    `- 🟣 \`author\` 合并 [PR #169 清理迁移说明](${base}/pull/169)`,
+    "  　同时关联 Issue #166。",
+    `- 🆕 \`author\` 新建 [PR #170 补充迁移文档](${base}/pull/170)`,
+    `- 💬 \`author\` 评论 [Issue #168](${base}/issues/168#issuecomment-45)：验收通过。`,
+    ...[165, 166, 167].flatMap((number) => ["", `🆕 \`author\` 新建 [Issue #${number} Issue ${number}](${base}/issues/${number})`]),
+    "", `💬 \`author\` 评论 [PR #190](${base}/pull/190#issuecomment-46)：PR 评论。`,
+  ].join("\n");
+  const sent: string[] = [];
+  const requests: string[] = [];
+  await withAgent(":memory:", [(context) => {
+    const { newEvents }: { newEvents: ProjectEvent[] } = summaryModelInput(context);
+    assert.match(JSON.stringify(context.messages.filter(({ role }) => role === "system")), /relatedIssueNumbers/);
+    assert.deepEqual(newEvents.find(({ id }) => id === "merged")?.relatedIssueNumbers, [168, 166]);
+    assert.deepEqual(newEvents.find(({ id }) => id === "opened")?.relatedIssueNumbers, [168, 166]);
+    assert.deepEqual(newEvents.find(({ id }) => id === "follow-up")?.relatedIssueNumbers, [168]);
+    assert.equal(newEvents.find(({ id }) => id === "merged")?.merged, true);
+    assert.equal(newEvents.find(({ id }) => id === "comment")?.url, `${base}/issues/168#issuecomment-45`);
+    assert.equal(newEvents.find(({ id }) => id === "other-target")?.commentTarget, "pull_request");
+    return fauxAssistantMessage(output);
+  }], async (agent) => {
+    const feed = openProjectFeed({
+      statePath: ":memory:", channelId: "channel", repos: [repo], summarize: agent.summarize,
+      announcementTypes: ["PullRequestEvent", "IssuesEvent", "IssueCommentEvent"],
+      publish: async ({ content }) => { sent.push(content); },
+      onError: (_source, reason) => assert.fail(reason),
+    });
+    try {
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
+      await feed.tick({ ...snapshot, fetchedAt }, signal);
+    } finally {
+      feed.close();
+    }
+  }, { fetcher: async (url) => {
+    requests.push(String(url));
+    return Response.json({ ...pullRequestIdentity("Owner/Project", 169), title: "清理迁移说明", body: [
+      `Related Issues: [#168](${base}/issues/168)`, "Fixes owner/project#166", "Resolves OWNER/PROJECT#168",
+      "Closes other/project#167", "关联：[#165](https://github.com/other/project/issues/165)",
+      `关联：[#167](${base}/pull/167)`, "Closes #190", "Fixes #191",
+    ].join("\n") });
+  } });
+  assert.deepEqual(requests, [`https://api.github.com/repos/${repo}/pulls/169`]);
+  assert.deepEqual(sent, [output]);
+});
+
+test("announcements take Markdown Issue references from link destinations only", async () => {
+  const repo = "owner/project";
+  const base = `https://github.com/${repo}`;
+  const bodies = [
+    "Related Issues: [section](#168)",
+    "Related Issues: [see [discussion] of #168 here](https://github.com/other/project/issues/99)",
+    "Related Issues: [note] [section](#168)",
+    "Related Issues: [note][section](#168)",
+    'Related Issues: [ticket] (https://github.com/other/project/issues/99 "See #168 for context")',
+    "Related Issues: [invalid [label] with #168](/owner/project/issues/168",
+    "Related Issues: [invalid [label] with #168](wrong #168)",
+    "[Link across lines\nFixes #168\n](https://github.com/other/project/issues/99)",
+    "Related Issues: " + "[".repeat(60_000) + " #168",
+    "Fixes #168",
+    `Related Issues: [see [ticket]](<${base}/issues/168> "Track progress")`,
+    "Related Issues: [another page](#168), owner/project#169",
+  ];
+  const snapshot = await fetchProjectActivity([repo], {
+    includeAnnouncementDetails: true,
+    fetcher: async () => Response.json([
+      ...bodies.map((body, i) => ({ id: `pr-${i}`, type: "PullRequestEvent", payload: {
+        action: "opened", number: i + 1, pull_request: { body },
+      } })),
+      ...[168, 169].map((number) => ({ id: `issue-${number}`, type: "IssuesEvent", payload: {
+        action: "opened", issue: { number },
+      } })),
+    ]),
+  });
+  const activity = snapshot.repositories[0];
+  assert.ok("events" in activity);
+  await withAgent(":memory:", [(context) => {
+    const { newEvents }: { newEvents: ProjectEvent[] } = summaryModelInput(context);
+    assert.deepEqual(newEvents.filter(({ type }) => type === "PullRequestEvent").map(({ relatedIssueNumbers }) => relatedIssueNumbers),
+      [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, [168], [168], [169]]);
+    return fauxAssistantMessage("Grouped announcement");
+  }], async (agent) => {
+    assert.equal(await agent.summarize({ repo, events: activity.events, signal: AbortSignal.timeout(5_000),
+      batchId: "markdown-links", attempt: 0, requestId: "markdown-links" }), "Grouped announcement");
+  });
+});
+
 test("release announcements prioritize local notes, preserve event facts on enrichment and replay the saved send", async () => {
   const repo = "owner/project";
   const token = "fake-release-credential";
@@ -544,7 +670,7 @@ test("release lookup rejects unrelated, unpublished or redirected notes and stop
       assert.equal(await agent.summarize(request), "basic release facts");
       assert.equal(await agent.summarize(request), "basic release facts");
     }
-  }, { fetcher: async (url, options) => {
+  }, { detailLookup: { concurrency: 1 }, fetcher: async (url, options) => {
     const id = Number(String(url).split("/").at(-1));
     gets.push(id);
     assert.equal(String(url), `https://api.github.com/repos/${repo}/releases/${id}`);
@@ -578,7 +704,7 @@ test("PR enrichment falls back on restricted, redirected and unverifiable respon
       requestId: "fallback", batchId: "fallback", attempt: 0 };
     assert.equal(await agent.summarize(request), "fallback announcement");
     assert.equal(await agent.summarize(request), "fallback announcement");
-  }, { fetcher: async (url, options) => {
+  }, { detailLookup: sequentialLookup, fetcher: async (url, options) => {
     gets.push(String(url));
     assert.equal(new Headers(options?.headers).has("authorization"), false);
     switch (gets.length) {
@@ -631,7 +757,7 @@ test("PR lookup ignores HTTP and transport failures and stops its batch at rate 
         requestId: id, batchId: id, attempt: 0 }), "basic PR facts");
     }
     await oversizeCanceled.promise;
-  }, { fetcher: async (url) => {
+  }, { detailLookup: { concurrency: 1 }, fetcher: async (url) => {
     gets.push(String(url));
     switch (gets.length) {
       case 1: return new Response("unauthorized", { status: 401 });
@@ -646,6 +772,55 @@ test("PR lookup ignores HTTP and transport failures and stops its batch at rate 
     }
   } });
   assert.deepEqual(gets, [1, 2, 3, 4, 5, 6].map((number) => `https://api.github.com/repos/${repo}/pulls/${number}`));
+});
+
+test("default PR lookup runs four GETs at a time and fills titles for up to twenty PRs", async () => {
+  const repo = "owner/project";
+  const events = Array.from({ length: 22 }, (_, index) => pullRequestEvent(repo, `pr-${index + 1}`, index + 1));
+  const gets: number[] = [];
+  let active = 0;
+  let peak = 0;
+  await withAgent(":memory:", [(context) => {
+    const titles = summaryModelInput(context).newEvents.map(({ title }: ProjectEvent) => title);
+    assert.deepEqual(titles, Array.from({ length: 22 }, (_, i) => i < 20 ? `PR ${i + 1}` : undefined));
+    return fauxAssistantMessage("titled PRs");
+  }], async (agent) => {
+    assert.equal(await agent.summarize({ repo, events, signal: AbortSignal.timeout(6_000), lookupDetails: true,
+      requestId: "pool", batchId: "pool", attempt: 0 }), "titled PRs");
+  }, { fetcher: async (url) => {
+    const number = Number(String(url).split("/").at(-1));
+    gets.push(number);
+    peak = Math.max(peak, ++active);
+    await nextTurn();
+    active--;
+    return Response.json({ ...pullRequestIdentity(repo, number), title: `PR ${number}`, body: "Details." });
+  } });
+  assert.equal(peak, 4);
+  assert.deepEqual(gets, Array.from({ length: 20 }, (_, i) => i + 1));
+});
+
+test("a rate-limited worker stops queued PR lookups while in-flight lookups can finish", async () => {
+  const repo = "owner/project";
+  const events = Array.from({ length: 8 }, (_, i) => pullRequestEvent(repo, `pr-${i + 1}`, i + 1));
+  const release = Promise.withResolvers<void>();
+  const gets: number[] = [];
+  await withAgent(":memory:", [(context) => {
+    assert.deepEqual(summaryModelInput(context).newEvents.map(({ title }: ProjectEvent) => title),
+      [undefined, "PR 2", "PR 3", "PR 4", undefined, undefined, undefined, undefined]);
+    return fauxAssistantMessage("partially enriched PRs");
+  }], async (agent) => {
+    assert.equal(await agent.summarize({ repo, events, signal: AbortSignal.timeout(6_000), lookupDetails: true,
+      requestId: "pool-rate-limit", batchId: "pool-rate-limit", attempt: 0 }), "partially enriched PRs");
+  }, { fetcher: async (url) => {
+    const number = Number(String(url).split("/").at(-1));
+    gets.push(number);
+    if (number === 1) {
+      return new Response(new ReadableStream({ cancel: () => release.resolve() }), { status: 429 });
+    }
+    await release.promise;
+    return Response.json({ ...pullRequestIdentity(repo, number), title: `PR ${number}`, body: "Details." });
+  } });
+  assert.deepEqual(gets, [1, 2, 3, 4]);
 });
 
 test("a PR digest looks up only its latest fifty details and deduplicates by case-insensitive repository and number", async () => {
@@ -780,7 +955,7 @@ test("mixed PR and release lookup shares four attempts, including failures, outs
         resume.resolve();
         assert.deepEqual(await Promise.all([original, duplicate]), ["mixed summary", "mixed summary"]);
       }
-    }, { fetcher: async (url) => {
+    }, { detailLookup: { limit: 4 }, fetcher: async (url) => {
       const target = String(url);
       gets.push(target);
       if (gets.length === 1) {
@@ -810,7 +985,7 @@ for (const failure of ["timeout", "request cancellation", "host shutdown"] as co
     const canceled = Promise.withResolvers<void>();
     const lateResponse = Promise.withResolvers<Response>();
     const nativeTimeout = AbortSignal.timeout;
-    if (failure === "timeout") mock.method(AbortSignal, "timeout", (ms: number) => ms === 2_000 ? budget.signal : nativeTimeout(ms));
+    if (failure === "timeout") mock.method(AbortSignal, "timeout", (ms: number) => ms === sequentialLookup.ms ? budget.signal : nativeTimeout(ms));
     const { releaseId, ...release } = releaseEvent(repo, "second", 2, { title: "Existing title" });
     const first = pullRequestEvent(repo, "first", 1);
     const last = pullRequestEvent(repo, "last", 3);
@@ -840,7 +1015,7 @@ for (const failure of ["timeout", "request cancellation", "host shutdown"] as co
         caller.abort();
         await Promise.allSettled([result]);
       }
-    }, { fetcher: async (url) => {
+    }, { detailLookup: sequentialLookup, fetcher: async (url) => {
       gets.push(String(url));
       if (gets.length === 1) return Response.json({ ...pullRequestIdentity(repo, 1), title: "PR title", body: "PR body." });
       if (failure === "timeout") {
@@ -933,7 +1108,7 @@ test("PR GETs use the same elapsed-time budget and preserve the details received
   }], async (agent) => {
     assert.equal(await agent.summarize({ repo, events, signal: AbortSignal.timeout(5_000), lookupDetails: true,
       requestId: "shared-deadline", batchId: "shared-deadline", attempt: 0 }), "partially enriched PR summary");
-  }, { fetcher: async (url) => {
+  }, { detailLookup: sequentialLookup, fetcher: async (url) => {
     const number = Number(String(url).split("/").at(-1));
     gets.push(number);
     now += 750;
@@ -978,7 +1153,7 @@ test("concurrent callers share PR lookup and admission while one waiter can canc
       release.resolve();
       await Promise.allSettled(callers);
     }
-  }, { fetcher: async (url, options) => {
+  }, { detailLookup: sequentialLookup, fetcher: async (url, options) => {
     const number = Number(String(url).split("/").at(-1));
     gets.push(number);
     if (number === 1) {
@@ -3191,6 +3366,7 @@ test("GitHub activity includes source links and distinguishes unavailable reposi
     assert.equal(url, "https://api.github.com/repos/owner/project/events?per_page=30");
     return Response.json([
       { id: "1", type: "PullRequestEvent", payload: { action: "closed", number: 12, pull_request: { merged: true } } },
+      { id: "merged", type: "PullRequestEvent", payload: { action: "merged", number: 13 } },
       { id: "2", type: "ReleaseEvent", payload: { release: { tag_name: "stable/v1" } } },
       { id: "3", type: "WatchEvent", payload: {} },
       { type: "PushEvent", payload: {} },
@@ -3200,9 +3376,11 @@ test("GitHub activity includes source links and distinguishes unavailable reposi
   const { repositories } = await fetchProjectActivity(["owner/project", "owner/missing"], { fetcher: fakeFetch });
   const [project, missing] = repositories;
   assert.ok("events" in project);
-  assert.equal(project.events.length, 2);
+  assert.equal(project.events.length, 3);
   assert.equal(project.events[0].merged, true);
   assert.equal(project.events[0].url, "https://github.com/owner/project/pull/12");
-  assert.equal(project.events[1].url, "https://github.com/owner/project/releases/tag/stable%2Fv1");
+  assert.deepEqual([project.events[1].action, project.events[1].merged, project.events[1].url],
+    ["merged", true, "https://github.com/owner/project/pull/13"]);
+  assert.equal(project.events[2].url, "https://github.com/owner/project/releases/tag/stable%2Fv1");
   assert.deepEqual(missing, { repo: "owner/missing", unavailable: "HTTP 404" });
 });

@@ -22,6 +22,7 @@ export type ProjectEvent = {
   number?: number;
   title?: string;
   pullRequestBody?: string;
+  relatedIssueNumbers?: number[];
   merged?: boolean;
   tag?: string;
   releaseBody?: string;
@@ -41,7 +42,7 @@ export type ProjectSnapshot = {
 
 type AgentOptions = {
   statePath: string; models: Models; modelRefs: BotModelRefs; prompts: ProjectPrompts;
-  github?: GitHubAskOptions;
+  github?: GitHubAskOptions & SummaryGitHubOptions;
   dialogue?: () => ReturnType<typeof createDialogueBuckets> | undefined;
   extendDialogueTools?: ExtendDialogueTools;
 };
@@ -89,15 +90,16 @@ type FetchOptions = {
   fetcher?: typeof fetch;
 };
 
-const detailLookupLimit = 4;
-const detailLookupMs = 2_000;
+const defaultDetailLookup = { limit: 20, concurrency: 4, ms: 5_000 };
+type SummaryGitHubOptions = GitHubRestOptions & { detailLookup?: Partial<typeof defaultDetailLookup> };
 const discordMessageLimit = 1900;
 const digestDetailLimit = 50;
 const digestFooterRepoLimit = 10;
 const digestFooterLimit = 1000;
 
-type PullRequestDetails = Pick<ProjectEvent, "title" | "pullRequestBody">;
-type PullRequestLookup = PullRequestDetails & { kind: "pull"; repository: string; number: number };
+type PullRequestLookup = Pick<ProjectEvent, "title" | "pullRequestBody"> & {
+  kind: "pull"; repository: string; number: number; relatedIssues: Set<number>;
+};
 type ReleaseLookup = { kind: "release"; repository: string; id: number; targets: { event: ProjectEvent; prerelease?: boolean }[] };
 
 function detailPrefix(value: string, limit: number) {
@@ -115,6 +117,109 @@ function pullRequestText(value: unknown, field: "title" | "body", token?: string
   if (field === "body") input = input.replace(/<!--[\s\S]*?(?:-->|$)/g, "");
   const text = githubText(input.trim(), limit, token);
   if (text?.replace(/\[(?:链接已省略|已隐藏)\]/g, "").trim()) return text;
+}
+
+function maskIssueReferenceExamples(body: string) {
+  // Find the next Markdown region in source order so code delimiters in comments (and vice versa) are ignored.
+  const opening = /^ {0,3}(?:[-*+][ \t]+|\d{1,9}[.)][ \t]+)?(`{3,}|~{3,})[^\n]*|<!--|`+/gm;
+  const parts: string[] = [];
+  let cursor = 0;
+  for (let match = opening.exec(body); match; match = opening.exec(body)) {
+    const [marker, fence] = match;
+    const closing = fence ? new RegExp(`^ {0,3}${fence}${fence[0]}*[ \\t]*$`, "gm")
+      : marker === "<!--" ? /-->/g : new RegExp(`(?<!\x60)${marker}(?!\x60)`, "g");
+    closing.lastIndex = opening.lastIndex;
+    const end = closing.exec(body);
+    const next = end ? closing.lastIndex : body.length;
+    parts.push(body.slice(cursor, match.index), body.slice(match.index, next).replace(/[^\n]+/g, "\uFFFD"));
+    cursor = next;
+    opening.lastIndex = next;
+  }
+  return parts.join("") + body.slice(cursor);
+}
+
+function balancedMarkdownEnd(body: string, start: number, open: "[" | "(") {
+  const close = open === "[" ? "]" : ")";
+  let depth = 1;
+  let quote: string | undefined;
+  for (let cursor = start + 1; cursor < body.length; cursor++) {
+    const char = body[cursor];
+    if (char === "\\") {
+      cursor++;
+    } else if (quote) {
+      if (char === quote) quote = undefined;
+    } else if (open === "(" && depth === 1 && (char === '"' || char === "'") && /[ \t]/.test(body[cursor - 1])) {
+      quote = char;
+    } else if (char === open) {
+      depth++;
+    } else if (char === close && --depth === 0) {
+      return cursor + 1;
+    }
+  }
+}
+
+function relatedIssueNumbers(repo: string, value: unknown): number[] {
+  const repository = githubRepository(repo);
+  if (!repository || typeof value !== "string" || value.length > 65_536) return [];
+  try {
+    const body = maskIssueReferenceExamples(value.replace(/\r\n?/g, "\n"));
+    const numbers = new Set<number>();
+    const prefix = /^ {0,3}(?:[-*+][ \t]+)?\**(?:(关联(?:[ \t]*(?:Issues?|工单))?|Related[ \t]+Issues?)\**[ \t]*[:：][ \t]*\**[ \t]*|(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[ \t]+)/imy;
+    const plainToken = /[^\s[\]<>,;，；、：]+/y;
+    const issuePath = /^(?:(?:https:\/\/github\.com\/|\/)?([\w.-]+\/[\w.-]+)\/|\/)?issues\/(\d+)(?:\/?|#issuecomment-\d+)$/i;
+    const bareIssue = /^(?:([\w.-]+\/[\w.-]+))?#(\d+)$/i;
+    const add = (target: string, fromLink: boolean) => {
+      const issue = issuePath.exec(target) ?? (fromLink ? null : bareIssue.exec(target));
+      if (!issue || (issue[1] ?? repository).toLowerCase() !== repository) return;
+      const number = positiveNumber(Number(issue[2]));
+      if (number !== undefined) numbers.add(number);
+    };
+    let related = false;
+    let firstTarget = -1;
+    // Consume each token or balanced Markdown item once, including on lines without a reference prefix.
+    for (let cursor = 0; cursor < body.length;) {
+      if (cursor === 0 || body[cursor - 1] === "\n") {
+        prefix.lastIndex = cursor;
+        const match = prefix.exec(body);
+        related = Boolean(match?.[1]);
+        firstTarget = match ? prefix.lastIndex : -1;
+        if (match) cursor = firstTarget;
+      }
+      const start = cursor;
+      const eligible = related || start === firstTarget;
+      if (body[cursor] === "[") {
+        const labelEnd = balancedMarkdownEnd(body, cursor, "[");
+        if (labelEnd === undefined) break;
+        cursor = labelEnd;
+        // Leave subsequent labels for the next iteration, and consume malformed spaced destinations whole.
+        let destinationStart = labelEnd;
+        while (body[destinationStart] === " " || body[destinationStart] === "\t") destinationStart++;
+        if (body[destinationStart] === "(") {
+          const end = balancedMarkdownEnd(body, destinationStart, "(");
+          if (end === undefined) break;
+          cursor = end;
+          if (eligible && destinationStart === labelEnd) {
+            const destination = body.slice(destinationStart + 1, end - 1)
+              .match(/^[ \t]*(?:<([^<>\s]+)>|([^<>\s]+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?[ \t]*$/);
+            if (destination) add(destination[1] ?? destination[2], true);
+          }
+        }
+        if (body.slice(start, cursor).includes("\n")) related = false;
+      } else {
+        plainToken.lastIndex = cursor;
+        const token = plainToken.exec(body);
+        cursor = token ? plainToken.lastIndex : cursor + 1;
+        // Keep each bare token intact so an invalid URL cannot expose an embedded #number.
+        if (eligible && token) {
+          const target = token[0].replace(/^\(+/, "").replace(/(?<![).。!！?？])[).。!！?？]+$/, "");
+          add(target, false);
+        }
+      }
+    }
+    return [...numbers];
+  } catch {
+    return [];
+  }
 }
 
 const releasePlaceholder = /^(?:tbd|todo|n\/?a|none|no changes|no release notes(?: provided)?|无(?:说明|更新|变更)?|暂无(?:发布说明|说明|更新|变更)?|待(?:补充|填写))$/i;
@@ -190,10 +295,24 @@ function matchesPublishedRelease(item: Record<string, unknown>, { id, repository
     && url?.startsWith(prefix) && url.endsWith(suffix) && githubRepository(url.slice(prefix.length, -suffix.length)) === repository;
 }
 
-async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal, lookup: boolean,
-  { token, fetcher = fetch }: GitHubRestOptions = {}) {
+async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal, lookup: boolean, groupIssues: boolean,
+  { token, fetcher = fetch, detailLookup }: SummaryGitHubOptions = {}) {
   signal.throwIfAborted();
+  const { limit, concurrency, ms } = { ...defaultDetailLookup, ...detailLookup };
   const lookups = new Map<string, PullRequestLookup | ReleaseLookup>();
+  // Association hints are limited to actual issues visible in this announcement.
+  const issuesByRepository = new Map<string, Set<number>>();
+  if (groupIssues) {
+    for (const { repo, event } of events) {
+      if (event.type !== "IssuesEvent" && event.commentTarget !== "issue") continue;
+      const repository = githubRepository(repo);
+      const number = positiveNumber(event.number);
+      if (!repository || number === undefined) continue;
+      const issues = issuesByRepository.get(repository) ?? new Set<number>();
+      issues.add(number);
+      issuesByRepository.set(repository, issues);
+    }
+  }
   const projected = events.map(({ repo, event }) => {
     if (event.type === "ReleaseEvent") {
       const { releaseId, releasePrerelease, releaseBody, ...original } = event;
@@ -223,62 +342,81 @@ async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal,
       const path = `${repository}/pulls/${number}`;
       let pull = lookups.get(path);
       if (pull?.kind !== "pull") {
-        pull = { kind: "pull", repository, number };
+        pull = { kind: "pull", repository, number, relatedIssues: new Set() };
         lookups.set(path, pull);
       }
       pull.title ??= title;
       pull.pullRequestBody ??= body;
+      if (issuesByRepository.has(repository) && Array.isArray(event.relatedIssueNumbers)) {
+        for (const number of event.relatedIssueNumbers) pull.relatedIssues.add(number);
+      }
       details = pull;
     }
-    return { repo, event: { ...event, title, pullRequestBody: body }, details };
+    const { relatedIssueNumbers: _, ...original } = event;
+    return { repo, event: { ...original, title, pullRequestBody: body }, details };
   });
 
   const missing = lookup ? [...lookups].filter(([, details]) =>
     details.kind === "release" || !details.title || !details.pullRequestBody) : [];
   if (missing.length) {
-    const deadline = performance.now() + detailLookupMs;
-    const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(detailLookupMs)]);
+    const deadline = performance.now() + ms;
+    const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(ms)]);
     const context = withAbortSignal(lookupSignal, BACKGROUND_CONTEXT);
     const headers = githubHeaders(token);
-    for (const [path, details] of missing.slice(0, detailLookupLimit)) {
-      if (lookupSignal.aborted || performance.now() >= deadline) break;
-      try {
-        const response = await fetchGitHubResponse(fetcher, `https://api.github.com/repos/${path}`, headers, context);
-        if (!response.ok || response.redirected || !response.body || lookupSignal.aborted) {
-          cancelGitHubBody(response);
-          if (response.status === 429 || (response.status === 403
-            && (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")))) break;
-          continue;
-        }
-        const item = record(await readGitHubJson(response.body, context, deadline));
-        if (!item || lookupSignal.aborted || performance.now() >= deadline) continue;
-        if (details.kind === "release") {
-          if (!matchesPublishedRelease(item, details)) continue;
-          const body = releaseText(item.body, "body", token);
-          if (lookupSignal.aborted || performance.now() >= deadline) break;
-          for (const { event, prerelease } of details.targets) {
-            if (event.tag !== item.tag_name || (prerelease !== undefined && prerelease !== item.prerelease)
-              || (event.action === "released" && item.prerelease) || (event.action === "prereleased" && !item.prerelease)) continue;
-            event.releaseBody = body;
+    const queue = missing.slice(0, limit);
+    let next = 0;
+    let rateLimited = false;
+    const outOfTime = () => lookupSignal.aborted || performance.now() >= deadline;
+    const worker = async () => {
+      while (!rateLimited && !outOfTime() && next < queue.length) {
+        const [path, details] = queue[next++];
+        try {
+          const response = await fetchGitHubResponse(fetcher, `https://api.github.com/repos/${path}`, headers, context);
+          if (!response.ok || response.redirected || !response.body || outOfTime()) {
+            if (response.status === 429 || (response.status === 403
+              && (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")))) rateLimited = true;
+            cancelGitHubBody(response);
+            continue;
           }
-        } else {
-          const baseRepo = record(record(item.base)?.repo);
-          if (item.number !== details.number || githubRepository(baseRepo?.full_name) !== details.repository) continue;
-          const title = details.title ?? pullRequestText(item.title, "title", token);
-          const body = details.pullRequestBody ?? pullRequestText(item.body, "body", token);
-          if (lookupSignal.aborted || performance.now() >= deadline) break;
-          details.title = title;
-          details.pullRequestBody = body;
+          const item = record(await readGitHubJson(response.body, context, deadline));
+          if (!item || outOfTime()) continue;
+          if (details.kind === "release") {
+            if (!matchesPublishedRelease(item, details)) continue;
+            const body = releaseText(item.body, "body", token);
+            if (outOfTime()) continue;
+            for (const { event, prerelease } of details.targets) {
+              if (event.tag !== item.tag_name || (prerelease !== undefined && prerelease !== item.prerelease)
+                || (event.action === "released" && item.prerelease) || (event.action === "prereleased" && !item.prerelease)) continue;
+              event.releaseBody = body;
+            }
+          } else {
+            const baseRepo = record(record(item.base)?.repo);
+            if (item.number !== details.number || githubRepository(baseRepo?.full_name) !== details.repository) continue;
+            const title = details.title ?? pullRequestText(item.title, "title", token);
+            const body = details.pullRequestBody ?? pullRequestText(item.body, "body", token);
+            const related = issuesByRepository.has(details.repository) ? relatedIssueNumbers(details.repository, item.body) : [];
+            if (outOfTime()) continue;
+            details.title = title;
+            details.pullRequestBody = body;
+            for (const number of related) details.relatedIssues.add(number);
+          }
+        } catch {
+          // Unavailable details leave the event usable as-is.
         }
-      } catch {
-        // Unavailable details leave the event usable as-is.
       }
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker));
   }
   signal.throwIfAborted();
-  return projected.map(({ repo, event, details }) => details ? {
-    repo, event: { ...event, title: event.title ?? details.title, pullRequestBody: event.pullRequestBody ?? details.pullRequestBody },
-  } : { repo, event });
+  return projected.map(({ repo, event, details }) => {
+    if (!details) return { repo, event };
+    const issues = issuesByRepository.get(details.repository);
+    const related = issues ? [...details.relatedIssues].filter((number) => issues.has(number)) : [];
+    return { repo, event: {
+      ...event, title: event.title ?? details.title, pullRequestBody: event.pullRequestBody ?? details.pullRequestBody,
+      ...(related.length && { relatedIssueNumbers: related }),
+    } };
+  });
 }
 
 export function discordText(content: string, limit = discordMessageLimit) {
@@ -465,7 +603,7 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
       sessionKey: generationSessionKey({ kind: "announce", batchId, attempt }),
       input: async () => {
         const signal = AbortSignal.any([request.signal, host.signal]);
-        const entries = await prepareSummaryDetails(events.map((event) => ({ repo, event })), signal, lookupDetails, github);
+        const entries = await prepareSummaryDetails(events.map((event) => ({ repo, event })), signal, lookupDetails, true, github);
         return { repository: repo, newEvents: entries.map(({ event }) => event) };
       },
       purpose: "announce",
@@ -477,7 +615,7 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
         sessionKey: generationSessionKey({ kind: "digest", channelId, batchId, attempt }),
         input: async () => {
           const signal = AbortSignal.any([request.signal, host.signal]);
-          return { ...input, newEvents: await prepareSummaryDetails(input.newEvents, signal, lookupDetails, github) };
+          return { ...input, newEvents: await prepareSummaryDetails(input.newEvents, signal, lookupDetails, false, github) };
         },
         purpose: "digest",
       });
@@ -563,8 +701,11 @@ function summarizeEvent(repo: string, value: unknown, includeAnnouncementDetails
         type,
         number,
         title: includeAnnouncementDetails ? pullRequestText(pr?.title, "title", token) : readString(pr?.title),
-        ...(includeAnnouncementDetails && { pullRequestBody: pullRequestText(pr?.body, "body", token) }),
-        merged: typeof pr?.merged === "boolean" ? pr.merged : undefined,
+        ...(includeAnnouncementDetails && {
+          pullRequestBody: pullRequestText(pr?.body, "body", token),
+          relatedIssueNumbers: relatedIssueNumbers(repo, pr?.body),
+        }),
+        merged: info.action === "merged" ? true : typeof pr?.merged === "boolean" ? pr.merged : undefined,
         url: number === undefined ? base : `${base}/pull/${number}`,
       };
     }
