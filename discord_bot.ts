@@ -1,11 +1,12 @@
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Client, Events, GatewayIntentBits, PermissionFlagsBits, Routes, type APIMessage, type SendableChannels } from "discord.js";
+import { ApplicationCommandType, Client, Events, GatewayIntentBits, MessageFlags, PermissionFlagsBits, Routes, type APIMessage, type SendableChannels } from "discord.js";
 import { createDialogueBuckets } from "./dialogue_bucket.ts";
 import { createBucketRollover } from "./durable_notice.ts";
 import { createBotProtocolLoader } from "./bot_protocol.ts";
 import { dialogueDispatch, dialogueDispatchTools } from "./dialogue_dispatch.ts";
-import type { BucketSecrets } from "./bucket_entries.ts";
+import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
+import { createSelfDeploy } from "./self_deploy.ts";
 import { EventStore } from "./event_store.ts";
 import { configureBotModels } from "./bot_models.ts";
 import { logReady } from "./bot_ready.ts";
@@ -158,6 +159,7 @@ async function main() {
   const publishAnnouncement = createAnnouncementPublisher(discord.rest);
   const nativeFeeds = new Map<string, ReturnType<typeof openProjectFeed>>();
   let durable: DurableRuntime | undefined;
+  let selfDeploy: ReturnType<typeof createSelfDeploy>;
   let dialogueStore: DurableStore | undefined;
   let dialogueEventsPath = statePath.replace(/\.messages\.sqlite3$/, ".dialogue.sqlite3");
   let dialogueSecrets: BucketSecrets = () => [token, env.MAGPIE_API_KEY?.trim(), githubToken].filter((value): value is string => !!value);
@@ -243,6 +245,15 @@ async function main() {
       stateDir: state.directory, statePath, discordGuildId: guildId, maxConcurrentTransactions, renderPage: renderWebConsolePage });
     shutdown.signal.throwIfAborted();
     const consoleUrl = `http://${config.global.webListener.host}:${config.global.webListener.port}/`;
+    selfDeploy = createSelfDeploy({ instance: config.instance, stateDir: state.directory, baseUrl: consoleUrl,
+      signal: shutdown.signal, find: findBotMessage,
+      redactSecrets: text => redactBucketText(text, controlPlaneSecrets()),
+      async send(channel, body, signal) {
+        const message = await discord.rest.post(Routes.channelMessages(channel), { body, signal }) as APIMessage;
+        if (typeof message.id !== "string") throw new Error("discord_message_unknown");
+      },
+      onError: () => console.error("Discord 部署回执发送失败"),
+    });
     discord.on(Events.InteractionCreate, (interaction) => {
       if (shutdown.signal.aborted) return;
       const options = {signal: shutdown.signal};
@@ -252,12 +263,23 @@ async function main() {
       } else if (interaction.isChatInputCommand() && interaction.commandName === "inbox") {
         void handleInboxCommandInteraction(store, config, interaction, controlPlaneSecrets, consoleUrl).catch(failed);
       } else if (interaction.isButton()) {
+        if (interaction.customId.startsWith("self-deploy:")) return;
         if (interaction.customId.startsWith("detail:")) void handleNoticeDetailInteraction(store, config, interaction, controlPlaneSecrets, consoleUrl).catch(failed);
         else if (interaction.customId.startsWith("approval-modal:")) void handleApprovalModalButton(store, config, interaction).catch(failed);
         else void handleApprovalButtonInteraction(runtime, interaction, options)?.catch(failed);
       }
     });
   }
+  discord.on(Events.InteractionCreate, (interaction) => {
+    if (shutdown.signal.aborted) return;
+    const disabled = { content: "此实例未启用部署命令。", flags: MessageFlags.Ephemeral } as const;
+    const failed = () => console.error("Discord 部署交互回复失败");
+    if (interaction.isChatInputCommand() && interaction.commandName === "deploy") {
+      void (selfDeploy ? selfDeploy.slash(interaction) : interaction.reply(disabled)).catch(failed);
+    } else if (interaction.isButton() && interaction.customId.startsWith("self-deploy:")) {
+      void (selfDeploy ? selfDeploy.button(interaction) : interaction.reply(disabled)).catch(failed);
+    }
+  });
   function fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number, includeAnnouncementDetails = false) {
     return fetchProjectActivity(repos, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
@@ -323,6 +345,16 @@ async function main() {
 
   discord.once(Events.ClientReady, async (ready) => {
     if (shutdown.signal.aborted) return;
+    if (selfDeploy) void selfDeploy.monitor.scan();
+    void ready.guilds.fetch(guildId).then(async ({ commands }) => {
+      if (selfDeploy) {
+        await commands.create({ name: "deploy", description: "预检并受控更新本机 discord-bot 服务" });
+      } else {
+        for (const command of (await commands.fetch()).values()) {
+          if (command.name === "deploy" && command.type === ApplicationCommandType.ChatInput) await command.delete();
+        }
+      }
+    }).catch(() => console.error("更新 Discord /deploy 命令失败"));
     dialogueTask = (async () => {
       while (!shutdown.signal.aborted) {
         await service.recover();

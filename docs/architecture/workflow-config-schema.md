@@ -51,6 +51,21 @@
         }
       }
     },
+    "selfDeploy": {
+      "type": "object", "additionalProperties": false,
+      "required": ["operatorGroup", "repoPath", "launchAgentLabel", "helperLabel"],
+      "properties": {
+        "operatorGroup": {"$ref": "#/$defs/text"},
+        "repoPath": {"$ref": "#/$defs/path"},
+        "launchAgentLabel": {"type": "string", "pattern": "^[A-Za-z0-9._-]+$(?![\\s\\S])"},
+        "helperLabel": {"type": "string", "pattern": "^[A-Za-z0-9._-]+$(?![\\s\\S])"},
+        "allowedChannelAliases": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/text"}},
+        "stdoutLog": {"$ref": "#/$defs/path"},
+        "stderrLog": {"$ref": "#/$defs/path"},
+        "preRestartTypecheck": {"type": "boolean", "default": true},
+        "timeoutSec": {"type": "integer", "minimum": 30, "maximum": 1800, "default": 300}
+      }
+    },
     "relay": {
       "type": "object", "additionalProperties": false, "required": ["baseUrl", "consumerId", "secretRef"],
       "properties": {
@@ -82,6 +97,30 @@
         "operatorSecretRef": {"$ref": "#/$defs/secretRef", "description": "Optional operator retry credential. Its reference and resolved value must differ from the viewer credential."}
       }
     }
+  }
+}
+```
+
+### Discord 自部署配置
+
+可选的 `selfDeploy` 在指定 Guild 启用 `/deploy`。`operatorGroup` 引用现有 `approverGroups` 的组名，其 `discordUserIds` 是部署操作员白名单。`allowedChannelAliases` 省略时允许配置 Guild 中的频道，填写时须为非空、去重且都能在 `discord.channelIds` 中解析的别名。命令和确认按钮使用同一权限校验。
+
+`repoPath` 是现有仓库主 checkout 的绝对路径，解析符号链接后须处于 `trustedRoots` 内。`launchAgentLabel` 指定服务，`helperLabel` 指定独立的按需辅助进程。两者必须不同，且只允许英文字母、数字、点、下划线和连字符。`stdoutLog` 与 `stderrLog` 是可选的绝对日志路径。`preRestartTypecheck` 默认为 `true`。`timeoutSec` 默认为 300，取值为 30 至 1800 秒，回执监控另加 60 秒宽限。
+
+以下是私有实例配置片段。组名、频道别名与路径均为占位符。 [安装与启用](../native-runtime.md#启用-discord-自部署)
+
+```json
+{
+  "selfDeploy": {
+    "operatorGroup": "maintainers",
+    "repoPath": "/Users/operator/projects/discord-bot",
+    "launchAgentLabel": "com.example.discord-bot",
+    "helperLabel": "com.example.discord-bot-deployer",
+    "allowedChannelAliases": ["project"],
+    "stdoutLog": "/Users/operator/Library/Logs/Discord Bot/stdout.log",
+    "stderrLog": "/Users/operator/Library/Logs/Discord Bot/stderr.log",
+    "preRestartTypecheck": true,
+    "timeoutSec": 300
   }
 }
 ```

@@ -81,11 +81,46 @@ function fixture(context: TestContext) {
   return { directory, worktreeScratch, path, stateDir, root, repoRoot, skillPath, instance, global, workflow, workflowPath, globalPath, save };
 }
 
+test("native self-deploy config validates trusted paths, references, labels and defaults", context => {
+  const f = fixture(context);
+  const base = { operatorGroup: "maintainers", repoPath: f.repoRoot,
+    launchAgentLabel: "com.example.bot", helperLabel: "com.example.bot-deployer", allowedChannelAliases: ["project"] };
+  const read = (selfDeploy: unknown) => {
+    writeFileSync(f.path, JSON.stringify({ ...f.instance, selfDeploy }));
+    return readNativeConfig(f.path).instance.selfDeploy;
+  };
+  assert.equal(read(undefined), undefined);
+  assert.deepEqual(read(base), { ...base, repoPath: realpathSync(f.repoRoot), preRestartTypecheck: true, timeoutSec: 300 });
+  assert.equal(read({ ...base, preRestartTypecheck: false, timeoutSec: 30 })?.preRestartTypecheck, false);
+  const escape = join(f.root, "escape");
+  symlinkSync(f.directory, escape);
+  for (const [overrides, error] of [
+    [{ unexpected: true }, /selfDeploy.*未知的配置字段/],
+    [{ operatorGroup: "toString" }, /operatorGroup/],
+    [{ launchAgentLabel: "gui/1/bot" }, /launchAgentLabel/],
+    [{ launchAgentLabel: "com.example.bot\n" }, /launchAgentLabel/],
+    [{ helperLabel: base.launchAgentLabel }, /helperLabel/],
+    [{ allowedChannelAliases: ["toString"] }, /allowedChannelAliases/],
+    [{ allowedChannelAliases: [] }, /allowedChannelAliases/],
+    [{ allowedChannelAliases: ["project", "project"] }, /allowedChannelAliases/],
+    [{ repoPath: escape }, /repoPath.*受信/],
+    [{ repoPath: join(f.repoRoot, "missing") }, /repoPath.*目录/],
+    [{ repoPath: f.skillPath }, /repoPath.*目录/],
+    [{ stdoutLog: "relative" }, /stdoutLog/],
+    [{ stderrLog: "/tmp/../escape.log" }, /stderrLog/],
+    [{ timeoutSec: 29 }, /timeoutSec/],
+    [{ timeoutSec: 1801 }, /timeoutSec/],
+    [{ preRestartTypecheck: "true" }, /preRestartTypecheck/],
+  ] as const) assert.throws(() => read({ ...base, ...overrides }), error);
+});
+
 test("runtime schemas are the documented Draft 2020-12 schemas", () => {
-  const blocks = [...readFileSync(workflowSchema, "utf8").matchAll(/```json\n([\s\S]+?)\n```/g)];
+  const blocks = [...readFileSync(workflowSchema, "utf8").matchAll(/```json\n([\s\S]+?)\n```/g)]
+    .map(([, body]) => JSON.parse(body)).filter(block => Object.hasOwn(block, "$schema"));
+  assert.equal(blocks.length, 3);
   for (const [index, layer] of ["instance", "control-plane", "workflow"].entries()) {
     const url = new URL(`./config/schema/${layer}.schema.json`, import.meta.url);
-    assert.deepEqual(JSON.parse(readFileSync(url, "utf8")), JSON.parse(blocks[index][1]));
+    assert.deepEqual(JSON.parse(readFileSync(url, "utf8")), blocks[index]);
   }
 });
 

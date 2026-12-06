@@ -2,6 +2,8 @@
 
 ## 当前状态
 
+[#79](https://github.com/nantas/discord-bot/issues/79) 的功能分支提供 Discord `/deploy`，包含白名单预检、五分钟一次性确认、独立按需 LaunchAgent 和重启后回执。上线前由操作员按模板加载辅助 LaunchAgent，在私有实例配置中添加 `selfDeploy` 并重启实例。实机验收时核对确认的 SHA、服务新 PID 和原频道回执。 [自部署运行手册](docs/native-runtime.md#启用-discord-自部署)
+
 [#64](https://github.com/nantas/discord-bot/issues/64) 的修复分支将持久事务与 Herdr 终端生命周期解耦，仅运行事务占用执行槽位。控制台显示槽位与停滞明细，`e2e-verify.mjs health` 在全部执行槽位被停滞事务占满时返回不健康。上线后核对槽位占用和停滞持有者，检查未结算启动回执能否恢复绑定，再复核上线前遗留终端（如 #64 记录的 `t25y` 等）的归属与状态，按回收流程清理仍滞留的终端。 [Herdr 终端回收](docs/architecture/control-execution-protocol.md#herdr-终端回收)
 
 [#42](https://github.com/nantas/discord-bot/issues/42) 的修复分支已支持 Discord 对话派单卡片返回原主频道或可用的原线程，首次发送可引用原消息，标题显示动作和短句。来源失效时按工作流播报配置投递，GitHub Webhook 通知继续使用该配置。 [通知投影协议](docs/architecture/control-execution-protocol.md#discord-通知投影与交互)
