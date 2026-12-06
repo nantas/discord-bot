@@ -263,6 +263,10 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 
 ### Discord 通知投影与交互
 
+原生主频道播报非本机作者的 PR 动态。PR 的 `opened`、`ready_for_review`、`reopened` 须处于打开且非草稿状态。`closed` 只播报已合并的 PR，作者以合并者为准，缺失时使用 PR 作者。Review 只播报 `submitted` 且权威状态为 `APPROVED`、`CHANGES_REQUESTED` 或 `COMMENTED` 的事件。PR 对话评论及行内评论只播报 `created`。作者须经回源验证。暂时读取失败会重试，404 或 410 作为对象缺失处理。
+
+创建行内评论时回源检查父 Review。已提交的外部 Review 与所属外部评论共享仓 ID、PR 编号及 Review ID 派生的持久公告键。父 Review 缺失时，使用评论 ID 派生公告键及独立评论链接。`PENDING` 状态跳过播报。触发 `REVIEW` 派发的事件由事务卡呈现。打开类生命周期事件也由覆盖同一 head 的既有 `REVIEW` 路由、事务或已发布审查去重。订阅投递仍由事件总线处理。 [#74](https://github.com/nantas/discord-bot/issues/74)
+
 控制面将事务、审批、交接和有变更摘要的通知确定性投影为脱敏的 `HumanNotice`。GitHub 卡片标题使用仓库简称、对象编号及最近回源的标题。`discord_request` 卡片用冻结的动作标签及首个非空行的首句作为对象标题，短句最多 48 个 Unicode 码点。工具的可选 `title` 最多 120 字符，用一句话概括用户请求，`summary` 保留给 Lead 的完整执行指令。历史请求或省略 `title` 的请求从 `summary` 生成短标题。正文的「任务说明」保留最多 1000 字符的完整请求，审批预览使用正文的剩余预算。请求与正文首段相同时合并显示。冻结信封保留完整请求，技术详情可查看原始说明。空字段回声和评论编辑仅保留收件记录。
 
 `discord_request` 的交接、审批和阻塞卡使用冻结的 `sourceMessageUrl` 确定目的地。链接须指向配置服务器，频道须为已配置的工作流主频道，或为其可用且未归档、未锁定的线程。若存在持久化来源范围，服务器、频道、消息及父频道须与其一致。校验失败或源线程不可访问时，投递到目标工作流主频道。发送明确因线程不可用而被拒绝时，原子更新待投递目的地并清除未确认的发送记录。若发送返回 5xx 或网络错误，保留原目标，在重试时优先查询原线程历史以核对回执。历史查询返回 404 或 Discord 错误 10003 时可回退。历史查询返回 403、50001、50013 或遇到临时错误时，保留未确认的发送记录及原目标，避免已投递的卡片被重复发送。历史可读且找不到原卡时，重发前重新校验线程，线程失效则改投主频道。GitHub Issue 和 PR 的新通知、交接、审批和阻塞卡一律直发工作流主频道。`discordPresentation.mode` 默认 `channel`，旧值 `daily` 作为弃用别名兼容。已有投递意图和消息映射继续绑定原位置，历史每日线程的审批卡可就地结案或失效。
@@ -296,7 +300,7 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 | `/v1/callbacks/approvals` | `scope`（`work`、`pr-review` 或 `issue-create`），以及 `question` 或 `handoff`（至少提供其一；同时提供时 `question` 保留，`handoff` 完整落库；仅提供 `handoff` 时 `question` 取 `handoff.question ?? handoff.summary`，上限 1,500 字符）。`pr-review` 允许正式 GitHub review 参与当前 PR 决定。`issue-create` 限 `execution` 或 `review` 主会话，须提供 `handoff`、目标仓及完整草案（可含 `initialStage`），并绑定规范化草案哈希。 | 原子持久化 `approvalId`、版本及可选 `handoff`，进入 `waiting-approval` 并向 Discord 呈现交互控件。 |
 | `/v1/callbacks/heartbeat` | 当前事务、角色、会话与代际。 | 有效运行绑定续租并返回 `directive: "continue"`。停靠或终结返回 `leaseUntil: null`、`directive: "shutdown"`。 |
 
-`phase` 可以显式提交 `waiting-external` 或 `waiting-human`。前者等待已订阅事件，后者必须提交 `waitingReason` 与 `handoff`。已撤销绑定返回 `401 invalid_capability`。会话包装器收到 `shutdown`、`409` 或已撤销能力时终止子 Pi。
+`phase` 可以显式提交 `waiting-external` 或 `waiting-human`。前者等待已订阅事件，后者必须提交 `waitingReason` 与 `handoff`。控制面持久保存交接，并在主频道的红色 `recover` 卡合并阻塞原因和该事务版本的交接。运行时生成的阻塞无当次交接时可沿用最近交接的 gate。SQLite 保留完整交接，Web 控制台继续显示事务、回报记录和通知摘要。阻塞解除后原卡更新为灰色。`CONSULT` 的失败回报仍由完成交接呈现。已撤销绑定返回 `401 invalid_capability`。会话包装器收到 `shutdown`、`409` 或已撤销能力时终止子 Pi。
 
 命名 Phase 以可恢复边界为准，例如「回源」「实施」「独立审查」「等待审批」「返工」「收尾」。状态与 Phase 和证据同时提交。Web 与 Discord 在提交后读取。网络故障时，工作仓保留未确认回调的请求 ID 并重送原载荷。
 

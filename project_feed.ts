@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { DatabaseSync } from "node:sqlite";
-import { isReleaseAnnouncement, summaryRequestId, type DigestEvent, type ProjectEvent, type ProjectSnapshot, type SummarizeDigestRequest, type SummarizeRequest,
+import { formatPullRequestAnnouncement, isReleaseAnnouncement, summaryRequestId, type DigestEvent, type ProjectEvent, type ProjectSnapshot, type SummarizeDigestRequest, type SummarizeRequest,
   type SummaryGeneration, type SummaryInput, type SummaryInspection } from "./project_agent.ts";
 import { defaultAnnouncementTypes } from "./project_channels.ts";
 
@@ -319,6 +319,13 @@ function createProjectFeed(db: DatabaseSync, {
         if ((!initialized && !routedEvents) || !changes || !acceptsEvent(event, oldestEventAt)) continue;
         const interval = announcementIntervals?.get(event.type);
         if (typeof interval !== "number") {
+          const content = routedEvents && formatPullRequestAnnouncement(repo, event);
+          if (content) {
+            const id = announcementId(repo, [event]);
+            enqueue.run(id, channelId, repo, JSON.stringify([event]));
+            saveContent.run(content, id);
+            continue;
+          }
           fresh.push(event);
           continue;
         }

@@ -1338,6 +1338,64 @@ test("phase handoffs persist atomically and recover a lost Discord receipt after
   assert.equal(select(f, "SELECT count(*) AS n FROM phase_handoffs WHERE presented_at IS NOT NULL")[0].n, 2);
 });
 
+test("a waiting-human phase renders its exact handoff on one recover card and edits that card on recovery", async context => {
+  const discord = fakeDiscord();
+  const sent: ReturnType<typeof renderNoticePayload>[] = [];
+  const resolved: ReturnType<typeof renderNoticePayload>[] = [];
+  const f = fixture(context, false, undefined, (store, config) => createDurablePresentation(store, config, {
+    ...discord.port,
+    async send(channel, message, nonce, signal) {
+      sent.push(renderNoticePayload(message));
+      return discord.port.send(channel, message, nonce, signal);
+    },
+    async edit(channel, id, message, signal) {
+      if (message.card?.notice.lifecycle === "resolved") resolved.push(renderNoticePayload(message, true));
+      await discord.port.edit(channel, id, message, signal);
+    },
+  }));
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  f.config.global.discordPresentation.mentionApprovers = true;
+  const handoff = { ...handoffFixture, headline: "目标尚未确定", nextStep: "确认受影响的仓库", blockedBy: ["需要工作仓信息"] };
+  const waiting = { requestId: "merged-blocker", version: f.store.transaction(id)!.version, status: "waiting-human",
+    phase: "确认范围", summary: "Need scope", waitingReason: "worktree_unavailable", handoff };
+  assert.equal((await post("phase", id, token, waiting)).status, 200);
+  const blocked = f.store.transaction(id)!;
+  const row = f.store.phaseHandoff(id)!;
+  assert.equal(row.version, blocked.version);
+  assert.equal(row.status, "waiting-human");
+  assert.deepEqual(row.handoff, handoff);
+  assert.ok(select(f, "SELECT payload FROM bucket_entry_outbox WHERE key = ?", stableKey("bucket-entry", row.handoffKey)).length);
+  assert.deepEqual(f.store.pendingPhaseHandoffs(), []);
+
+  f.reopen();
+  await f.runtime.processOnce();
+  await f.runtime.processOnce();
+  assert.equal(sent.length, 1);
+  assert.equal(discord.sends[0].channel, "parent-channel");
+  assert.equal(JSON.parse(JSON.stringify(sent[0])).components[0].accent_color, 0xEF4444);
+  assert.deepEqual(sent[0].allowed_mentions, { parse: [], users: [actor.id] });
+  const contents = JSON.stringify(sent[0].components);
+  assert.ok(contents.includes(`<@${actor.id}>`));
+  for (const value of ["事务工作树不可用", handoff.headline, handoff.summary, handoff.nextStep, handoff.blockedBy[0],
+    handoff.question!, handoff.options![0].label, handoff.evidence![0].label, handoff.evidence![0].url!, handoff.gate!]) {
+    assert.ok(contents.includes(value), value);
+  }
+  const slot = f.store.listOpenPresentationSlots("parent-channel")[0];
+  const notice = JSON.parse(slot.last_notice_json);
+  assert.equal(notice.kind, "blocker");
+  assert.deepEqual(notice.handoff, handoff);
+  assert.equal(discord.sends.length, 1);
+  f.advance(60_000);
+  await f.runtime.retryBlocked(id, f.store.transaction(id)!, "已核实");
+  await f.runtime.processOnce();
+  assert.equal(resolved.length, 1);
+  assert.equal(JSON.parse(JSON.stringify(resolved[0])).components[0].accent_color, 0x6B7280);
+  assert.equal(discord.edits.at(-1)?.id, slot.message_id);
+  assert.equal(discord.sends.length, 1);
+  assert.deepEqual(f.store.phaseHandoff(id)?.handoff, handoff);
+});
+
 test("deterministic phase rendering redacts secrets and silently deduplicates equivalent notices", async (context) => {
   const discord = fakeDiscord();
   const f = fixture(context);

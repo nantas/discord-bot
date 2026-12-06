@@ -9,6 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createPreviewSecretCache, openNativeState, readNativeConfig, resolveSecret, trustedPath } from "./native_config.ts";
+import { createSelfAuthorMatcher } from "./native_github.ts";
 
 const guild = "123456789012345678";
 const channel = "123456789012345679";
@@ -86,6 +87,34 @@ test("runtime schemas are the documented Draft 2020-12 schemas", () => {
     const url = new URL(`./config/schema/${layer}.schema.json`, import.meta.url);
     assert.deepEqual(JSON.parse(readFileSync(url, "utf8")), JSON.parse(blocks[index][1]));
   }
+});
+
+test("native broadcast exclusions default to empty and validate logins and positive user IDs", context => {
+  const f = fixture(context);
+  assert.deepEqual(readNativeConfig(f.path).global.discordPresentation.excludeGithubAuthors, []);
+  for (const [excludeGithubAuthors, valid] of [[['Ext-Bot[bot]', '123456'], true], [[], true],
+    [[''], false], [['a', 'a'], false], [['0'], false], [['01'], false], [[42], false], [['Display Name'], false], [['foo--bar'], false]] as const) {
+    writeFileSync(f.globalPath, JSON.stringify({ ...f.global, discordPresentation: { ...f.global.discordPresentation, excludeGithubAuthors } }));
+    if (valid) assert.deepEqual(readNativeConfig(f.path).global.discordPresentation.excludeGithubAuthors, excludeGithubAuthors);
+    else assert.throws(() => readNativeConfig(f.path), /excludeGithubAuthors/);
+  }
+});
+
+test("self authors match only verified App and human identities plus explicit exclusions", () => {
+  const isSelfAuthor = createSelfAuthorMatcher({
+    "local-agent": { botUserId: 41, authorName: "Exec-Login" },
+    "grok-bot": { botUserId: 42, authorName: "Reviewer Display Name" },
+    unverified: { botUserId: 43, authorName: "omitted-actor" },
+    human: { login: "Human-Login", authorName: "Human-Alias", githubUserId: 44, userId: 45 },
+  }, new Map([["local-agent", { slug: "Local-App" }], ["grok-bot", { slug: "Review-App" }]]), ["Extra-Login", "46"]);
+  for (const login of ["local-app[BOT]", "review-app[bot]", "EXEC-LOGIN", "Human-Login", "human-alias", "extra-login"]) {
+    assert.equal(isSelfAuthor({ login }), true, login);
+  }
+  for (const id of [41, "42", 44, "45", 46, "46"]) assert.equal(isSelfAuthor({ login: "renamed", id }), true, String(id));
+  for (const author of [undefined, {}, { login: "Reviewer Display Name" }, { login: "omitted-actor", id: 43 },
+    { login: "46", id: "046" }, { login: "review-app" }]) assert.equal(isSelfAuthor(author), false, JSON.stringify(author));
+  const humanDisplayName = createSelfAuthorMatcher({ human: { authorName: "A Human", userId: Number.MAX_SAFE_INTEGER + 1 } }, new Map());
+  assert.equal(humanDisplayName({ login: "A Human", id: Number.MAX_SAFE_INTEGER + 1 }), false);
 });
 
 test("object reconciliation defaults to 900 seconds and validates an explicit interval", (context) => {
@@ -451,11 +480,23 @@ else if (args[0] === 'step') {
         assert.equal(options.headers['X-Relay-Consumer'], 'unit');
         if (url.pathname === '/v1/ack') {
           const { sequence } = JSON.parse(options.body);
-          assert.equal(sequence, 1);
+          assert.equal(sequence, mode === 'pr-feed' ? 5 : 1);
           return Response.json({ acknowledged: sequence });
         }
         assert.equal(url.pathname, '/v1/events');
         const after = Number(url.searchParams.get('after'));
+        if (mode === 'pr-feed' && after === 0) {
+          const pointer = (sequence, event, action, extra = {}) => ({ sequence, event, action, deliveryId: 'feed-' + sequence,
+            receivedAt: new Date().toISOString(), repository: { id: 55, fullName: 'owner/project' },
+            object: { kind: 'pull_request', number: 1 }, ...extra });
+          return Response.json({ nextAfter: 5, events: [
+            pointer(1, 'push', undefined, { object: { kind: 'repository' }, pushRef: 'refs/heads/main', headSha: 'a'.repeat(40) }),
+            pointer(2, 'pull_request', 'opened'),
+            pointer(3, 'pull_request_review_comment', 'created', { commentId: 8 }),
+            pointer(4, 'pull_request_review', 'submitted', { reviewId: 9 }),
+            pointer(5, 'pull_request_review', 'submitted', { reviewId: 10 }),
+          ] });
+        }
         if ((mode === 'relay' || mode === 'notify') && after === 0) return Response.json({ nextAfter: 1, events: [{
           sequence: 1, deliveryId: 'fake-opened', receivedAt: new Date().toISOString(),
           repository: { id: 55, fullName: 'owner/project' }, object: { kind: mode === 'notify' ? 'issue' : 'pull_request', number: 1 },
@@ -482,9 +523,17 @@ else if (args[0] === 'step') {
       }
       if (url.pathname === '/repos/owner/project/pulls/1') {
         assert.equal(auth, 'Bearer ' + installationToken);
-        setTimeout(() => console.log('fake PR read complete'), 100);
+        if (mode !== 'pr-feed') setTimeout(() => console.log('fake PR read complete'), 100);
         return Response.json({ number: 1, head: { sha: 'a'.repeat(40) }, base: { repo: { id: 55 } },
-          state: 'open', draft: true, closed_at: null, merged: false, updated_at: '2026-01-01T00:00:00Z' });
+          state: 'open', draft: mode !== 'pr-feed', closed_at: null, merged: false, updated_at: '2026-01-01T00:00:00Z',
+          user: { id: 51, login: 'external-contributor' }, title: 'External PR' });
+      }
+      if (mode === 'pr-feed' && ['/repos/owner/project/pulls/comments/8', '/repos/owner/project/pulls/1/reviews/9', '/repos/owner/project/pulls/1/reviews/10'].includes(url.pathname)) {
+        assert.equal(auth, 'Bearer ' + installationToken);
+        const id = Number(url.pathname.split('/').at(-1));
+        return Response.json({ id, pull_request_url: 'https://api.github.com/repos/owner/project/pulls/1',
+          user: { id: id === 10 ? 52 : 51, login: id === 10 ? 'synthetic-grok-bot[bot]' : 'external-contributor' },
+          ...(id === 8 ? { pull_request_review_id: 9 } : { state: 'APPROVED', body: 'Looks good @everyone' }) });
       }
       if (url.pathname === '/repos/owner/project') return Response.json({ id: 55, full_name: 'Owner/Project' });
       if (url.pathname === '/repos/owner/project/releases' || url.pathname === '/repos/owner/project/issues') {
@@ -533,6 +582,17 @@ else if (args[0] === 'step') {
         throw Object.assign(new Error('thread absent'), { status: 404 });
       };
       this.rest.post = async (route, { body }) => {
+        if (mode === 'pr-feed') {
+          if (body.components) return { id: 'fake-transaction-card' };
+          assert.equal(route, '/channels/' + channel + '/messages');
+          assert.equal(body.enforce_nonce, true);
+          assert.equal(body.flags, MessageFlags.SuppressEmbeds);
+          assert.deepEqual(body.allowed_mentions, {parse:[]});
+          assert.ok(body.content.includes('https://github.com/owner/project/pull/1#pullrequestreview-9'));
+          assert.ok(body.content.includes('external-contributor'));
+          setTimeout(() => console.log('fake external PR activity sent'), 100);
+          return { id: 'fake-external-review' };
+        }
         if (mode === 'notify') {
           assert.equal(route, '/channels/' + channel + '/messages');
           assert.equal(body.enforce_nonce, true);
@@ -698,6 +758,19 @@ test("native process ACKs the relay page and hands a frozen REVIEW intent to the
   assert.deepEqual(envelope.object, { kind: "pull_request", number: 1, headSha: "a".repeat(40) });
   assert.equal(envelope.action, "REVIEW");
   assert.equal(envelope.role, "review");
+});
+
+test("native process broadcasts one external review, ignores push, and routes PR opening to REVIEW", async context => {
+  const f = fixture(context);
+  const { args, options } = await childFixture(f);
+  const result = await runUntil(args, options("pr-feed"), "fake external PR activity sent", "SIGTERM");
+  assert.equal(result.code, 0, result.stderr);
+  using events = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
+  assert.equal(events.prepare("SELECT status FROM event_inbox WHERE sequence = 1").get()?.status, "ignored");
+  assert.equal(events.prepare("SELECT count(*) AS count FROM transactions WHERE json_extract(envelope, '$.action') = 'REVIEW'").get()?.count, 1);
+  using feed = new DatabaseSync(join(f.stateDir, `github-discord.${channel}.sqlite3`), { readOnly: true });
+  assert.equal(feed.prepare("SELECT count(*) AS count FROM seen").get()?.count, 1);
+  assert.equal(feed.prepare("SELECT count(*) AS count FROM pending_announcements").get()?.count, 0);
 });
 
 test("native process routes a verified unmatched issue to Discord with a stable nonce", async (context) => {

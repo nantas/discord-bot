@@ -4,6 +4,7 @@
   "discordPresentation": {
     "mode": "channel",
     "timezone": "Asia/Shanghai",
+    "excludeGithubAuthors": [],
     "hourlyThreads": { "enabled": false }
   },
   "webListener": { "host": "127.0.0.1", "port": 5432 },

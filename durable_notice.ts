@@ -116,7 +116,10 @@ export function noticeSummary(notice: HumanNotice) {
   const { repository, kind, number } = notice.object;
   const label = kind === "discord_request" ? `${repository} · Discord` : `${repository}#${number}`;
   const title = [label, kind === "discord_request" ? discordRequestTitle(notice.object.title) : plainText(notice.object.title ?? "", 140)].filter(Boolean).join(" ");
-  return `${notice.badge} · ${title}\n${conciseText(notice.handoff?.headline ?? notice.summary)}`;
+  const body = notice.kind === "blocker" && notice.handoffKey
+    ? [...new Set([notice.summary, notice.handoff?.headline, notice.handoff?.summary])].filter((line): line is string => !!line).map(line => conciseText(line)).join("\n")
+    : conciseText(notice.handoff?.headline ?? notice.summary);
+  return `${notice.badge} · ${title}\n${body}`;
 }
 type UnfinishedTransaction = {
   transactionId: string; repository: string; phase: string; status: string; summary: string; waitingReason: string | null;

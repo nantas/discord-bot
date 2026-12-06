@@ -525,6 +525,21 @@ export class EventStore {
       .map((row) => JSON.parse(row.payload as string) as RouteIntent);
   }
 
+  hasReviewRoute(eventKey: string, dispatchesReview: boolean, openHead?: ReviewRef): boolean {
+    const pending = Number(dispatchesReview);
+    if (this.db.prepare(`SELECT 1 FROM event_routes WHERE eventKey = ? AND action = 'REVIEW'
+      AND (status = 'complete' OR (? AND status = 'pending'))`).get(eventKey, pending)) return true;
+    if (!openHead) return false;
+    const { repositoryId, prNumber, headSha } = openHead;
+    // Reopens have their own route key and can also establish coverage of the head.
+    return !!this.db.prepare(`SELECT 1 FROM event_routes WHERE action = 'REVIEW'
+      AND (status = 'complete' OR (? AND status = 'pending')) AND (routeKey = ? OR (routeKey = eventKey AND
+        json_extract(payload, '$.event.name') = 'pull_request' AND json_extract(payload, '$.event.action') = 'reopened' AND
+        json_extract(payload, '$.ref.repository.id') = ? AND json_extract(payload, '$.ref.object.number') = ? AND
+        json_extract(payload, '$.state.headSha') = ?
+      )) LIMIT 1`).get(pending, stableKey("review-route", repositoryId, prNumber, headSha), repositoryId, prNumber, headSha);
+  }
+
   finishRoute(requestId: string, status: "complete" | "stale"): void {
     this.db.prepare("UPDATE event_routes SET status = ?, updated_at = ? WHERE requestId = ? AND status = 'pending'")
       .run(status, this.timestamp(), requestId);

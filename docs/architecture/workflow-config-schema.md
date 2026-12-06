@@ -88,7 +88,7 @@
 
 ## 全局控制面 Schema
 
-频道对话 Bucket 使用自然窗口的 UTC 起点作为键。SQLite 连续总账跨窗口保留。新工作流播报直发已配置的主频道。`discordPresentation.mode` 默认 `channel`，`daily` 为弃用别名，具有相同的投递行为。历史每日线程已有的卡片保留原消息映射及就地编辑。`discordPresentation.timezone` 为兼容旧配置保留，仍须是有效的 IANA 时区。`hourlyThreads.enabled` 为预留配置，默认为 `false`。回调默认监听 `127.0.0.1:5433`。两个本机端口须不同，心跳间隔须小于租期。`maxConcurrentTransactions` 在默认配置中为 2，限制不同事务同时推进的数量，单事务始终串行。`dispatchTimeoutSeconds` 限制运行器调用等待。审批无固定到期时间，也无定时催办。旧配置可保留 `approvalTimeoutSeconds`，运行时忽略该字段。
+频道对话 Bucket 使用自然窗口的 UTC 起点作为键。SQLite 连续总账跨窗口保留。新工作流播报直发已配置的主频道。`discordPresentation.mode` 默认 `channel`，`daily` 为弃用别名，具有相同的投递行为。历史每日线程已有的卡片保留原消息映射及就地编辑。`discordPresentation.timezone` 为兼容旧配置保留，仍须是有效的 IANA 时区。`hourlyThreads.enabled` 为预留配置，默认为 `false`。`discordPresentation.excludeGithubAuthors` 默认 `[]`，可追加不重复的 GitHub 登录名或正整数用户 ID 字符串。登录名按大小写不敏感比较，用户 ID 精确匹配。原生模式合并已验证的执行和审查 App 以及本机 `human` profile 的身份，只用于筛选主频道 PR 动态。回调默认监听 `127.0.0.1:5433`。两个本机端口须不同，心跳间隔须小于租期。`maxConcurrentTransactions` 在默认配置中为 2，限制不同事务同时推进的数量，单事务始终串行。`dispatchTimeoutSeconds` 限制运行器调用等待。审批无固定到期时间，也无定时催办。旧配置可保留 `approvalTimeoutSeconds`，运行时忽略该字段。
 
 `objectReconcileSeconds` 控制原生模式扫描未知 Release 和开放 Issue/PR 的周期，省略时为 900 秒，范围为 60 至 2147483 秒。扫描使用工作流仓已配置的 GitHub App 只读权限。工作流的 `issue.stageSource.reconcileSeconds` 继续独立控制已知 Issue 的字段对账。 [对象对账](system-architecture.md#github-动态与对象对账)
 
@@ -131,6 +131,11 @@
         "mode": {"enum": ["daily", "channel"], "default": "channel", "description": "Workflow broadcasts go to the main channel. daily is a deprecated alias for channel."},
         "timezone": {"type": "string", "minLength": 1},
         "mentionApprovers": {"type": "boolean", "default": false},
+        "excludeGithubAuthors": {
+          "type": "array", "uniqueItems": true, "default": [],
+          "items": {"type": "string", "minLength": 1, "pattern": "^(?:[1-9][0-9]*|(?![0-9]+$)[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}(?:\\[bot\\])?)(?![\\s\\S])"},
+          "description": "Additional GitHub logins or positive integer user IDs excluded from PR activity broadcasts."
+        },
         "hourlyThreads": {
           "type": "object", "additionalProperties": false, "required": ["enabled"],
           "properties": {"enabled": {"type": "boolean", "default": false}}

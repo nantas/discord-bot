@@ -13,7 +13,7 @@ import { projectInstructions, type ProjectPrompts } from "./project_prompts.ts";
 export type ProjectEvent = {
   id: string;
   type: "PushEvent" | "PullRequestEvent" | "IssuesEvent" | "ReleaseEvent"
-    | "IssueCommentEvent" | "PullRequestReviewCommentEvent" | "CommitCommentEvent";
+    | "IssueCommentEvent" | "PullRequestReviewEvent" | "PullRequestReviewCommentEvent" | "CommitCommentEvent";
   url: string;
   at?: string;
   actor?: string;
@@ -30,6 +30,7 @@ export type ProjectEvent = {
   releasePrerelease?: boolean;
   changeSummary?: string;
   commentBody?: string;
+  reviewState?: string;
   commentTarget?: "issue" | "pull_request" | "commit";
   filePath?: string;
 };
@@ -438,6 +439,44 @@ async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal,
 
 export function discordText(content: string, limit = discordMessageLimit) {
   return content.length > limit ? `${content.slice(0, limit - 1).toWellFormed()}…` : content;
+}
+
+export function formatPullRequestAnnouncement(repo: string, event: ProjectEvent): string | undefined {
+  let activity: string | undefined;
+  let anchor: RegExp | undefined;
+  switch (event.type) {
+    case "PullRequestEvent":
+      activity = event.merged ? "合并了 PR" : event.action === "ready_for_review" ? "将 PR 标为可审查" :
+        event.action === "reopened" ? "重新打开了 PR" : "打开了 PR";
+      break;
+    case "PullRequestReviewEvent":
+      activity = event.reviewState === "APPROVED" ? "批准了 PR" : event.reviewState === "CHANGES_REQUESTED" ? "请求修改 PR" : "审查了 PR";
+      anchor = /^#pullrequestreview-[1-9][0-9]*$/;
+      break;
+    case "PullRequestReviewCommentEvent":
+      activity = "在 PR 中发表了行内评论";
+      anchor = /^#discussion_r[1-9][0-9]*$/;
+      break;
+    case "IssueCommentEvent":
+      if (event.commentTarget !== "pull_request") return;
+      activity = "在 PR 中发表了评论";
+      anchor = /^#issuecomment-[1-9][0-9]*$/;
+      break;
+    default:
+      return;
+  }
+  const base = `https://github.com/${repo}/pull/${event.number}`;
+  const fragment = event.url.startsWith(base) ? event.url.slice(base.length) : "";
+  const url = anchor?.test(fragment) ? base + fragment : base;
+  const display = (value: string | undefined, limit: number) => discordText((value ?? "")
+    .replace(/(?:[a-z][a-z\d+.-]*:\/\/|(?:www|discord)\.)\S+/gi, "[链接]")
+    .replace(/\s+/g, " ").trim().replace(/[\\`*_~|<>\[\]@]/g, "\\$&"), limit);
+  const title = display(event.title, 160);
+  const path = display(event.filePath, 120);
+  const excerpt = display(event.commentBody, 350);
+  const actor = display(event.actor, 60);
+  const heading = `${actor} ${activity} [${repo}#${event.number}](<${url}>)${title ? ` · ${title}` : ""}`;
+  return [heading, path, excerpt].filter(Boolean).join("\n");
 }
 
 function digestInput(eventType: ProjectEvent["type"], events: DigestEvent[]): DigestInput {
