@@ -1,4 +1,4 @@
-import { isSequence, jsonObject, type EventPointer } from "./relay/pointer.ts";
+import { isSequence, jsonObject, validPushRef, validReleaseTag, type EventPointer } from "./relay/pointer.ts";
 
 export type SequencedEvent = EventPointer & { sequence: number };
 
@@ -46,6 +46,9 @@ function parseEvent(value: unknown): SequencedEvent {
     repository: { id: repository.id, fullName: repository.fullName.toLowerCase() }, event: row.event, action: row.action,
     object: object.kind === "repository" ? { kind: "repository" } : { kind: object.kind, number: object.number as number },
     headSha: row.headSha, commentId: row.commentId, reviewId: row.reviewId, updatedAt: row.updatedAt,
+    ...(row.event === "release" && { releaseId: positive(row.releaseId) ? row.releaseId : undefined,
+      releaseTag: validReleaseTag(row.releaseTag) ? row.releaseTag : undefined, publishedAt: time(row.publishedAt) ? row.publishedAt : undefined }),
+    ...(row.event === "push" && { pushRef: validPushRef(row.pushRef) ? row.pushRef : undefined }),
     closed_at: time(row.closed_at) ? row.closed_at : undefined, merged: typeof row.merged === "boolean" ? row.merged : undefined,
   };
 }
@@ -89,12 +92,9 @@ export function createRelayTransport(baseUrl: string, consumerId: string, token:
     },
     async ack(sequence: number, signal?: AbortSignal) {
       const receipt = await request("/v1/ack", signal, sequence);
-      if (receipt?.acknowledged !== sequence) {
-        if (isSequence(receipt?.acknowledged) && receipt.acknowledged > sequence) {
-          throw new RelayCursorError("cursor_ahead", receipt.acknowledged);
-        }
-        throw new Error("invalid_relay_ack");
-      }
+      // An older ACK can return the relay's newer acknowledged position. The EventBus
+      // records only the position it just persisted, then pulls the retained suffix.
+      if (!isSequence(receipt?.acknowledged) || receipt.acknowledged < sequence) throw new Error("invalid_relay_ack");
     },
   };
 }

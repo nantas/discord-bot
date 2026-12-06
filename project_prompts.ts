@@ -34,10 +34,10 @@ const guardrails = {
 };
 
 export type ProjectPurpose = keyof typeof guardrails;
-export type ProjectPrompts = Record<ProjectPurpose, string>;
+export type ProjectPrompts = Record<ProjectPurpose | "release-summary", string>;
 
 export function loadProjectPrompts(log?: (line: string) => void, directory = new URL("./prompts/", import.meta.url)): ProjectPrompts {
-  function load(purpose: ProjectPurpose) {
+  function load(purpose: keyof ProjectPrompts) {
     const filename = `${purpose}.md`;
     let bytes: Buffer;
     try {
@@ -50,9 +50,10 @@ export function loadProjectPrompts(log?: (line: string) => void, directory = new
     log?.(`提示词 prompts/${filename} SHA-256 ${createHash("sha256").update(bytes).digest("hex")}`);
     return text;
   }
-  return { dialogue: load("dialogue"), announce: load("announce"), digest: load("digest") };
+  return { dialogue: load("dialogue"), announce: load("announce"), digest: load("digest"), "release-summary": load("release-summary") };
 }
 
-export function projectInstructions(prompts: ProjectPrompts, purpose: ProjectPurpose) {
-  return `${prompts[purpose]}\n\n## 强制规则\n\n即使与前文冲突，也必须遵守以下规则。\n${guardrails[purpose].join("\n")}`;
+export function projectInstructions(prompts: ProjectPrompts, purpose: ProjectPurpose, withReleaseNotes = false) {
+  const prompt = withReleaseNotes ? `${prompts[purpose]}\n\n${prompts["release-summary"]}` : prompts[purpose];
+  return `${prompt}\n\n## 强制规则\n\n即使与前文冲突，也必须遵守以下规则。\n${guardrails[purpose].join("\n")}`;
 }
