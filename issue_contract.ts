@@ -1,5 +1,75 @@
 const header = /<!-- (?:[a-z][a-z0-9-]*-)?contract:v1\b/;
+const blockHeader = new RegExp(`^ {0,3}${header.source}`);
 const banner = /^> (?:🛡️ \*\*\[Human-Authorized Agent Action\]\*\*|🤖 \*\*\[Autonomous Bot Action\]\*\*)/;
+
+function hasBareContractHeader(text: string) {
+  if (!header.test(text)) return false;
+  const ticks = [...text.matchAll(/`+/g)].map(match => {
+    let before = match.index;
+    while (text[before - 1] === "\\") before--;
+    return { start: match.index, length: match[0].length, escaped: (match.index - before) % 2 };
+  });
+  // Inside a code span, a backslash does not escape its closing delimiter.
+  const nextByLength = new Map<number, number>();
+  const closers = new Array<number | undefined>(ticks.length);
+  for (let index = ticks.length - 1; index >= 0; index--) {
+    const { length, escaped } = ticks[index];
+    closers[index] = nextByLength.get(length - escaped);
+    nextByLength.set(length, index);
+  }
+  let start = 0;
+  for (let index = 0; index < ticks.length; index++) {
+    const end = closers[index];
+    if (end === undefined) continue;
+    if (header.test(text.slice(start, ticks[index].start + ticks[index].escaped))) return true;
+    start = ticks[end].start + ticks[end].length;
+    index = end;
+  }
+  return header.test(text.slice(start));
+}
+
+function hasDuplicateHeader(lines: string[], firstLine: number) {
+  let fence: { marker: string; depth: number } | undefined;
+  let paragraphDepth = 0;
+  const paragraph: string[] = [];
+  const flush = () => {
+    const duplicate = hasBareContractHeader(paragraph.join("\n"));
+    paragraph.length = 0;
+    return duplicate;
+  };
+  for (let index = firstLine; index < lines.length; index++) {
+    const prefix = /^(?: {0,3}> ?)*/.exec(lines[index])![0];
+    const depth = prefix.match(/>/g)?.length ?? 0;
+    const line = lines[index].slice(prefix.length);
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence && depth < fence.depth) fence = undefined;
+    if (fence) {
+      if (depth === fence.depth && marker && marker[1][0] === fence.marker[0] &&
+        marker[1].length >= fence.marker.length && /^[ \t]*$/.test(marker[2])) fence = undefined;
+      continue;
+    }
+    // A quoted paragraph can continue lazily without repeating all its quote markers.
+    if (depth > paragraphDepth && flush()) return true;
+    if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
+      if (flush()) return true;
+      fence = { marker: marker[1], depth };
+      continue;
+    }
+    if (/^[ \t]*$/.test(line)) {
+      if (flush()) return true;
+      continue;
+    }
+    if (/^(?: {4}| {0,3}\t)/.test(line) && paragraph.length === 0) continue;
+    if (blockHeader.test(line)) return true;
+    if (/^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:[-*_][ \t]*){3,}$)/.test(line)) {
+      if (flush() || hasBareContractHeader(line)) return true;
+      continue;
+    }
+    if (paragraph.length === 0) paragraphDepth = depth;
+    paragraph.push(line);
+  }
+  return flush();
+}
 
 export function readIssueContractHash(body: unknown): string | undefined {
   if (typeof body !== "string") return;
@@ -37,19 +107,5 @@ export function readIssueContractHash(body: unknown): string | undefined {
   const hash = fields.get("contract_hash");
   if (!hash || !/^[a-f0-9]{64}$/.test(hash)) return;
 
-  let fence: string | undefined;
-  for (index++; index < lines.length; index++) {
-    const line = lines[index];
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fence) {
-      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && /^[ \t]*$/.test(marker[2])) fence = undefined;
-      continue;
-    }
-    if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
-      fence = marker[1];
-      continue;
-    }
-    if (!/^(?: {4}| {0,3}\t)/.test(line) && header.test(line)) return;
-  }
-  return hash;
+  return hasDuplicateHeader(lines, index + 1) ? undefined : hash;
 }

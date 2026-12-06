@@ -1250,24 +1250,29 @@ test("an issue comment cannot consume a non-webhook change before its snapshot s
   assert.equal(f.routes.length, 0);
 });
 
-test("Issue EXEC freezes the live contract hash and omits it for Issues without a header", async context => {
+test("Issue EXEC freezes the live contract hash when Markdown contains examples and omits invalid or absent headers", async context => {
   const hash = "ab".repeat(32);
   const header = `<!-- contract:v1\nkind: tooling\nbase_sha: ${head}\ncontract_hash: ${hash}\n-->`;
-  const legacyIssue: ObjectRef = { ...issue, object: { kind: "issue", number: issue.object.number + 1 } };
+  const cases = [
+    { body: header, contractHash: hash },
+    { body: header + "\n\nUse `<!-- contract:v1` as the opening line.", contractHash: hash },
+    { body: header + "\n\n> ```markdown\n> <!-- dwbonk-contract:v1\n> ```", contractHash: hash },
+    { body: header + "\n\nA second header follows.\n\n<!-- contract:v1" },
+    { body: header + "\n\n> <!-- contract:v1" },
+    { body: "Legacy Issue without a contract" },
+  ].map((candidate, index) => ({ ...candidate, ref: { ...issue, object: { kind: "issue" as const, number: issue.object.number + index } } }));
   const readObject = createGitHubObjectReader(async input => {
     const { pathname } = new URL(String(input));
     if (pathname === `/repos/${repo.fullName}`) return Response.json({ id: repo.id });
     const number = Number(pathname.split("/").at(-1));
     return Response.json({ number, state: "open", labels: [{ name: "type:tooling" }], updated_at: time,
-      body: number === issue.object.number ? header : "Legacy Issue without a contract" });
+      body: cases.find(({ ref }) => ref.object.number === number)?.body });
   }, async () => ({ stage: "ready" }));
   const f = fixture(context, { readObject });
-  f.events.push(event(1, issue), event(2, legacyIssue));
+  f.events.push(...cases.map(({ ref }, index) => event(index + 1, ref)));
   await f.consume();
-  assert.deepEqual(f.routes.map(({ envelope }) => [envelope?.action, envelope?.object]), [
-    ["EXEC", { ...issue.object, contractHash: hash }],
-    ["EXEC", legacyIssue.object],
-  ]);
+  assert.deepEqual(f.routes.map(({ envelope }) => [envelope?.action, envelope?.object]),
+    cases.map(({ ref, contractHash }) => ["EXEC", { ...ref.object, ...(contractHash && { contractHash }) }]));
 });
 
 test("GitHub reader binds numeric repository identity and handles organization field values and failed reads", async () => {

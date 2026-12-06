@@ -563,28 +563,34 @@ export class DurableStore {
   }
 
   private approvedIssueEvidence(tx: Transaction, evidence: NonNullable<Handoff["evidence"]>) {
+    const parseIssue = (url: string | null | undefined): CreatedIssue | undefined => {
+      const match = url && /^https:\/\/github\.com\/([A-Za-z\d_.-]+\/[A-Za-z\d_.-]+)\/issues\/([1-9]\d*)(?![\s\S])/.exec(url);
+      if (!match) return;
+      const issueNumber = Number(match[2]);
+      if (Number.isSafeInteger(issueNumber)) return { repository: match[1].toLowerCase(), issueNumber };
+    };
     const matches: (CreatedIssue & { approvalId: string })[] = [];
     const candidates = new Map<string, Set<number>>();
     for (const { url } of evidence) {
-      const match = url && /^https:\/\/github\.com\/([A-Za-z\d_.-]+\/[A-Za-z\d_.-]+)\/issues\/([1-9]\d*)(?![\s\S])/.exec(url);
-      if (!match) continue;
-      const repository = match[1].toLowerCase();
-      const number = Number(match[2]);
-      if (!Number.isSafeInteger(number) || (tx.ref.object.kind === "issue" &&
-        tx.ref.repository.fullName.toLowerCase() === repository && tx.ref.object.number === number)) continue;
+      const candidate = parseIssue(url);
+      if (!candidate) continue;
+      const { repository, issueNumber } = candidate;
+      if (tx.ref.object.kind === "issue" && tx.ref.repository.fullName.toLowerCase() === repository &&
+        tx.ref.object.number === issueNumber) continue;
       const numbers = candidates.get(repository) ?? new Set<number>();
-      numbers.add(number);
+      numbers.add(issueNumber);
       candidates.set(repository, numbers);
     }
     if (!candidates.size) return matches;
     const approvals = this.events.db.prepare(`SELECT * FROM approvals WHERE transactionId = ?
       AND scope = 'issue-create' AND consumed_at IS NOT NULL ORDER BY rowid DESC`).all(tx.transactionId);
+    const withoutReceipt: { repository: string; approvalId: string }[] = [];
     for (const row of approvals) {
       const approval = this.readApproval(row)!;
       const issue = this.approvedIssueDraft(approval);
       if (!issue) continue;
       const numbers = candidates.get(issue.targetRepository);
-      if (numbers?.size !== 1) continue;
+      if (!numbers?.size) continue;
       if (approval.invalidated || approval.generation !== tx.generation) {
         // Revocation closes the write grant. An earlier worker ACK can still establish provenance.
         const historical = approval.invalidated === "issue_draft_superseded" && approval.generation <= tx.generation ||
@@ -594,8 +600,19 @@ export class DurableStore {
             json_extract(receipt, '$.transactionId') = ? AND json_extract(receipt, '$.generation') = ? AND json_extract(receipt, '$.role') = ? END`,
           stableKey("approval-delivery", approval.approvalId), tx.transactionId, approval.generation, tx.role)) continue;
       }
-      matches.push({ repository: issue.targetRepository, issueNumber: [...numbers][0], approvalId: approval.approvalId });
-      candidates.delete(issue.targetRepository);
+      const effect = this.effect(`work:${tx.transactionId}:issue-create:${approval.approvalId}`);
+      const created = effect?.transactionId === tx.transactionId && effect.kind === "work" ? parseIssue(effect.receipt) : undefined;
+      if (created?.repository === issue.targetRepository) {
+        if (numbers.delete(created.issueNumber)) matches.push({ ...created, approvalId: approval.approvalId });
+      } else {
+        withoutReceipt.push({ repository: issue.targetRepository, approvalId: approval.approvalId });
+      }
+    }
+    for (const { repository, approvalId } of withoutReceipt) {
+      const numbers = candidates.get(repository);
+      if (numbers?.size !== 1) continue;
+      matches.push({ repository, issueNumber: [...numbers][0], approvalId });
+      candidates.delete(repository);
     }
     return matches;
   }

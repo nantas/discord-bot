@@ -4,6 +4,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { BucketSecrets } from "./bucket_entries.ts";
 import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
+import { readIssueContractHash } from "./issue_contract.ts";
 
 const repo = "owner/project";
 const web = `https://github.com/${repo}`;
@@ -150,6 +151,17 @@ base_sha: ${"cd".repeat(20)}
   ["omitted with an empty source_ref", contractHeader.replace("-->", "source_ref: \n-->"), undefined],
   ["with fenced examples after the valid header", `${contractHeader}\n\n~~~html\n${contractHeader}\n~~~\n\n${"```"}html\n${contractHeader}\n${"```"}`, hash],
   ["with an indented example after the valid header", `${contractHeader}\n\n${contractHeader.replace(/^/gm, "    ")}`, hash],
+  ["with a single-backtick inline example", contractHeader + "\n\nUse `<!-- contract:v1` as the opening line.", hash],
+  ["with a multiline code span delimited by matching runs", contractHeader + "\n\nUse ``the opening\nline <!-- contract:v1 containing ``` inside`` here.", hash],
+  ["with a quoted code span whose second line omits its quote marker", contractHeader + "\n\n> Use `the example\nwith <!-- contract:v1 inside` here.", hash],
+  ["with a quoted fenced example", contractHeader + "\n\n> ```markdown\n> <!-- dwbonk-contract:v1\n> ```", hash],
+  ["with nested quoted fences and indented examples", contractHeader + "\n\n> > ~~~~\n> > ~~~\n> > <!-- contract:v1\n> > ~~~~\n> \n>     <!-- contract:v1", hash],
+  ["omitted with a regular quoted second header", contractHeader + "\n\n> <!-- contract:v1", undefined],
+  ["omitted when a quoted fence ends with its container", contractHeader + "\n\n> > ~~~\n> > <!-- contract:v1\n> <!-- contract:v1", undefined],
+  ["omitted with an unmatched code delimiter", contractHeader + "\n\nUse ``<!-- contract:v1` as the opening line.", undefined],
+  ["omitted when a bare header follows a code span", contractHeader + "\n\nUse `<!-- contract:v1` here. <!-- contract:v1", undefined],
+  ["omitted when a standalone HTML comment interrupts a paragraph", contractHeader + "\n\nUse `an example\n<!-- contract:v1\n-->\nend`.", undefined],
+  ["omitted when code delimiters are separated by a paragraph", contractHeader + "\n\nUse `an example\n\n<!-- contract:v1`", undefined],
   ["omitted with a second header after ordinary content", `${contractHeader}\n\n## Summary\n\n${contractHeader.replace("dwbonk-contract", "sibling-contract")}`, undefined],
   ["omitted with an uppercase contract hash", contractHeader.replace(hash, hash.toUpperCase()), undefined],
   ["omitted with an uppercase base SHA", contractHeader.replace("cd".repeat(20), "CD".repeat(20)), undefined],
@@ -166,6 +178,7 @@ base_sha: ${"cd".repeat(20)}
   ["omitted with content after provenance closes", `${provenance} extra\n${contractHeader}`, undefined],
 ] as const) {
   test(`issue contractHash ${description}`, async () => {
+    assert.equal(readIssueContractHash(body), expected);
     const item = { ...issue(1), body };
     const f = fixture(async input => Response.json(new URL(String(input)).pathname.endsWith("/issues") ? [item] : item));
     const { data: list } = read(await f.call("list_issues", { repo }));

@@ -185,7 +185,7 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 
 `execution` 和 `review` 主会话均可在 `EXEC`、`CONSULT` 或 `REVIEW` 主交付完成后提交反馈草案。反馈审批绑定当前事务、配置、目标仓和草案，源 Issue 或 PR 的生命周期变化不改变该草案的授权范围。批准、拒绝或修改意见都投递给原会话。批准后由该会话用原角色的 GitHub App 身份建单。拒绝后原会话跳过建单，照常提交 `completed` 和主交付。`CONSULT` 主会话只能就反馈草案申请 `issue-create` 审批。该会话登记建单副作用时须使用 `work:<transactionId>:issue-create`，也可加 `:<approvalId>` 绑定具体批准。登记新副作用须有当前代际已消费且仍有效的批准收据。收到修改意见时先确认接收，再用新请求 ID 提交修改后的草案，直到收到决议。
 
-完成回调提交同一批准目标仓的 Issue URL（`https://github.com/owner/repo/issues/123`）时，控制面把该事务、Issue 编号、批准 ID 和时间写入 `issue_origin_links`，可按事务或 Issue 反查。每个仓使用最近一份匹配且已消费的有效批准收据。旧草案被新草案替换或 runner 换代时，原写入授权失效。原会话已经持久确认收到批准决定时，该收据仍可用于来源关联。证据应只包含一个可归属的目标 Issue URL，原事务的 GitHub Issue 不计入候选。该索引记录 Agent 回报的证据，无需 GitHub 对象订阅。
+完成回调提交同一批准目标仓的 Issue URL（`https://github.com/owner/repo/issues/123`）时，控制面把该事务、Issue 编号、批准 ID 和时间写入 `issue_origin_links`，可按事务或 Issue 反查。控制面优先按 `work:<transactionId>:issue-create:<approvalId>` 已结算副作用收据精确绑定批准与 Issue。收据的规范 URL 须属于批准的目标仓，且出现在完成交接证据中。同仓仍有且仅有一个未匹配的候选编号时，对没有对应建单收据的有效批准按最新到最旧回退匹配。旧草案被新草案替换或 runner 换代时，原写入授权失效。原会话已经持久确认收到批准决定时，该收据仍可用于来源关联。证据应只包含一个可归属的目标 Issue URL，原事务的 GitHub Issue 不计入候选。该索引记录 Agent 回报的证据，无需 GitHub 对象订阅。
 
 `ISSUE_CREATE` 的完成交接须携带按来源索引的同一规则匹配已消费批准收据的唯一 `https://github.com/<owner>/<repo>/issues/<number>`。收到 Discord 呈现回执且持久化卡片时，控制面为该消息登记规范仓名和 Issue 编号。Reply 根据实际频道和消息 ID 读取映射，校验新建 Issue 所属仓仍在当前频道 `allowedRepos` 内。对话在处理明确的补充或修订请求时使用该仓和编号，工具层复核 Reply 目标与派发参数。 [#53](https://github.com/nantas/discord-bot/issues/53)
 
@@ -197,7 +197,7 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 
 `get_issue` 查询实时标签、可用的原生 `issueType` 和组织 `stage`。`list_issues` 支持 `state`（默认 `open`）、单个 `label` 或已有的 `labels` 列表，以及页码和每页条数。配置了组织阶段字段的仓库可以用 `stage` 精确筛选当前页。查询复用频道仓库白名单和回合配额。人类可打开返回的 GitHub Issue 链接修改阶段。
 
-派发和查询共用同一契约头读取规则。唯一的 v1 契约头须在正文顶部，前面可有空行、成对的 `pi-agent-turn` 与 `pi-provenance` 来源标记，以及紧随来源标记的授权引用横幅。来源注释内可有普通尖括号，闭合符须位于行尾且内容中不得有注释界符。扫描整篇正文时跳过围栏和缩进代码块，发现第二个契约头即省略 `contractHash`。
+派发和查询共用同一契约头读取规则。唯一的 v1 契约头须在正文顶部，前面可有空行、成对的 `pi-agent-turn` 与 `pi-provenance` 来源标记，以及紧随来源标记的授权引用横幅。来源注释内可有普通尖括号，闭合符须位于行尾且内容中不得有注释界符。扫描整篇正文时跳过行内代码、围栏及缩进代码块，包括引用块内的代码。正文或引用中出现第二个契约头时省略 `contractHash`。
 
 契约头可用 `<!-- contract:v1`，也可在 `contract` 前加小写短横线标识作为前缀。开头、字段和闭合行均从行首开始，每个字段用冒号加一个空格分隔。`kind` 是小写标识，须以字母开头，其余字符可用小写字母、数字或短横线。`base_sha` 与 `contract_hash` 分别为 40 位和 64 位小写十六进制。可选 `source_ref` 非空且独占一行，允许普通尖括号，禁止 `<!--` 和 `-->`。字段顺序不限，重复或未知字段会使契约头无效。控制面读取声明的哈希，执行端按目标仓协议回源重算。
 

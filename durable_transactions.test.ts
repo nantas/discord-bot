@@ -3764,7 +3764,8 @@ test("issue-create callback delivers approval only for the current normalized dr
   assert.equal(f.reads, 0, "Discord approvals never query a synthetic GitHub object number");
 });
 
-for (const scenario of ["runner generation change", "later rejection of the same draft", "later rejection of a superseding draft"] as const) {
+for (const scenario of ["runner generation change", "later rejection of the same draft", "later rejection of a superseding draft",
+  "later approval of an unused superseding draft"] as const) {
   test(`issue origin retains the acknowledged approval after ${scenario}`, async context => {
     const f = fixture(context);
     const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
@@ -3782,8 +3783,17 @@ for (const scenario of ["runner generation change", "later rejection of the same
     const delivery = f.messages.at(-1)!.message;
     assert.equal(delivery.approvalId, first.body.approvalId);
     assert.equal(delivery.generation, 1);
+    const secondApproved = scenario === "later approval of an unused superseding draft";
+    const issueUrl = `https://github.com/${repository.fullName}/issues/73`;
+    const effect = { key: `work:${id}:issue-create:${first.body.approvalId}`, target: repository.fullName };
+    if (secondApproved) {
+      const intent = await post("phase", id, token, { requestId: "first-intent", approvalRequestId: delivery.requestId,
+        version: f.store.transaction(id)!.version, status: "running", phase: "Creating Issue", summary: "Creating the first draft", effect });
+      assert.equal(intent.status, 200, JSON.stringify(intent.body));
+    }
     const checkpoint = await post("phase", id, token, { requestId: "checkpoint", approvalRequestId: delivery.requestId,
-      version: f.store.transaction(id)!.version, status: "running", phase: "Issue created", summary: "Issue created", checkpoint: "created-issue-73" });
+      version: f.store.transaction(id)!.version, status: "running", phase: "Issue created", summary: "Issue created", checkpoint: "created-issue-73",
+      ...(secondApproved && { effect: { ...effect, receipt: issueUrl } }) });
     assert.equal(checkpoint.status, 200);
 
     if (scenario === "runner generation change") {
@@ -3795,7 +3805,7 @@ for (const scenario of ["runner generation change", "later rejection of the same
       assert.equal(f.store.approval(first.body.approvalId)?.invalidated, "transaction_generation_changed");
       assert.equal(f.launches.length, 2);
     } else {
-      const superseded = scenario === "later rejection of a superseding draft";
+      const superseded = secondApproved || scenario === "later rejection of a superseding draft";
       const draft = superseded ? { ...input.draft, title: "Report a different workflow issue" } : input.draft;
       const later = await post("approvals", id, token, { ...input, draft, requestId: "later-draft" });
       assert.equal(later.status, 200);
@@ -3811,18 +3821,20 @@ for (const scenario of ["runner generation change", "later rejection of the same
       } else {
         assert.equal(later.body.draftHash, first.body.draftHash);
       }
-      await f.runtime.discordReply(later.body.approvalId, later.body.version, actor, { decision: "reject", evidence: "later-declined" });
+      const decision = secondApproved ? "approve" : "reject";
+      await f.runtime.discordReply(later.body.approvalId, later.body.version, actor, { decision, evidence: `later-${decision}` });
       await f.runtime.processOnce();
-      const rejection = f.messages.at(-1)!.message;
-      assert.equal(rejection.approvalId, later.body.approvalId);
-      const ack = await post("deliveries/ack", id, token, { requestId: "ack-rejection", approvalRequestId: rejection.requestId });
+      const laterDelivery = f.messages.at(-1)!.message;
+      assert.equal(laterDelivery.approvalId, later.body.approvalId);
+      assert.equal((laterDelivery.receipt as { decision: string }).decision, decision);
+      const ack = await post("deliveries/ack", id, token, { requestId: "ack-later-decision", approvalRequestId: laterDelivery.requestId });
       assert.equal(ack.status, 200);
       assert.equal(f.store.approval(first.body.approvalId)?.invalidated, superseded ? "issue_draft_superseded" : null);
     }
 
     const finished = await post("phase", id, f.launches.at(-1)!.token, { requestId: "completed", version: f.store.transaction(id)!.version,
       status: "completed", phase: "Delivery complete", summary: "Completed delivery", handoff: { summary: "Feedback Issue created",
-        evidence: [{ label: "Created Issue", url: `https://github.com/${repository.fullName}/issues/73` }] } });
+        evidence: [{ label: "Created Issue", url: issueUrl }] } });
     assert.equal(finished.status, 200, JSON.stringify(finished.body));
     assert.deepEqual(f.store.completedIssue(f.store.transaction(id)!, f.store.phaseHandoff(id)!),
       { repository: repository.fullName, issueNumber: 73 });
