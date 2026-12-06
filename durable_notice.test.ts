@@ -140,6 +140,27 @@ test("Discord request cards shorten legacy titles and reference the source only 
   ]);
 });
 
+test("Discord approval preview uses the body space left after the full request and options", () => {
+  const requestSummary = `${"a".repeat(600)} Include rollback plan`;
+  assert.equal(requestSummary.length, 622);
+  const notice: HumanNotice = { kind: "approval", disposition: "decide", lifecycle: "open", badge: "需你拍板",
+    object: { ...object, kind: "discord_request", url: "https://discord.com/channels/42/81/803" }, summary: "Approve?",
+    requestSummary, approvalPreview: "Draft" };
+  const body = (notice: HumanNotice): string => {
+    const payload = renderNoticePayload({ content: "", card: { notice, marker, count: 1 } });
+    return JSON.parse(JSON.stringify(payload)).components[0].components[2].content;
+  };
+  assert.equal(body(notice), `Approve?\n**任务说明** ${requestSummary}\nDraft`);
+
+  const fullRequest = `${"界".repeat(978)} Include rollback plan`;
+  assert.equal(fullRequest.length, 1000);
+  const longDraft = body({ ...notice, requestSummary: fullRequest, approvalPreview: "Draft ".repeat(500),
+    handoff: { summary: "Approve?", options: [{ id: "yes", label: "Approve" }] } });
+  assert.ok(longDraft.startsWith(`Approve?\n**任务说明** ${fullRequest}\nDraft `));
+  assert.ok(longDraft.endsWith("…\n- Approve"));
+  assert.equal(longDraft.length, 3000);
+});
+
 test("Discord channel lookup distinguishes unavailable threads from transient errors", async () => {
   const signal = new AbortController().signal;
   const thread = { id: "82", guild_id: "42", parent_id: "81", type: 11 };

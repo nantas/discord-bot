@@ -175,10 +175,15 @@ function workflowChannels(config: NativeConfig) {
   return new Set([...config.workflows.values()].map(w => config.instance.discord.channelIds[w.discordChannel]).filter(Boolean));
 }
 
-function isChannelUnavailableError(error: unknown, includeArchived = true) {
+function isChannelDeletedError(error: unknown) {
   const discord = error as { status?: number; code?: number } | null;
-  return discord?.status === 403 || discord?.status === 404 || discord?.code === 10003 ||
-    discord?.code === 50001 || discord?.code === 50013 || (includeArchived && discord?.code === 50083);
+  return discord?.status === 404 || discord?.code === 10003;
+}
+
+function isChannelUnavailableError(error: unknown) {
+  const discord = error as { status?: number; code?: number } | null;
+  return isChannelDeletedError(error) || discord?.status === 403 ||
+    discord?.code === 50001 || discord?.code === 50013 || discord?.code === 50083;
 }
 
 class PresentationChannelUnavailable extends Error {}
@@ -239,24 +244,28 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       const effect = store.effect(key)!;
       // The original intent fixes the destination even if the retry happens the next day.
       const target = effect.target;
-      async function request<T>(call: () => Promise<T>, includeArchived: boolean) {
+      async function request<T>(call: () => Promise<T>, unavailable: (error: unknown) => boolean) {
         try {
           return await call();
         } catch (error) {
-          if (source?.isThread && target === channel && isChannelUnavailableError(error, includeArchived)) {
+          if (source?.isThread && target === channel && unavailable(error)) {
             throw new PresentationChannelUnavailable("discord_source_thread_unavailable", { cause: error });
           }
           throw error;
         }
       }
-      const find = (value: string) => request(() => port.find(target, value, effect.created_at, signal), false);
+      // Only deletion makes it safe to abandon a channel whose send receipt is still unknown.
+      const find = (value: string) => request(() => port.find(target, value, effect.created_at, signal), isChannelDeletedError);
       const current = first ? undefined : await find(marker);
       const legacy = !first && !current ? await find(`\n\n-# ${nonce}`) : undefined;
       const existing = current ?? legacy;
       if (!existing && !first && store.now() - effect.created_at < 30_000) throw new Error("discord_send_pending");
       const replyTo = !existing && target === channel ? await source?.replyTo() : undefined;
+      if (!existing && target === channel && source?.isThread && !replyTo) {
+        throw new PresentationChannelUnavailable("discord_source_thread_unavailable");
+      }
       const id = existing ?? await request(() => port.send(target, { ...message, ...(replyTo && { replyTo }),
-        content: message.content.slice(0, 1900) + (message.card ? "\n-# " : "\n-# anchor · ") + marker }, nonce, signal), true);
+        content: message.content.slice(0, 1900) + (message.card ? "\n-# " : "\n-# anchor · ") + marker }, nonce, signal), isChannelUnavailableError);
       const mapping: DiscordMapping = { format_version: message.card && !legacy ? "v2" : "legacy", channel_id: target, message_id: id, thread_id: threadId(target) };
       store.recordDiscordEffect(key, id, mapping, key.startsWith("daily-anchor:") ? null : transactionId,
         existing ? undefined : summary);
@@ -402,7 +411,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
             const fallback = await broadcastDestination(target);
             // Change the pending intent under the old slot lock so another attempt cannot send to the old target.
             if (store.retargetUnconfirmedPresentation(key, messageKey, target, fallback)) return fallback;
-            throw error.cause;
+            throw error.cause ?? error;
           }
         }
         if (escalate) {
@@ -515,10 +524,11 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   const url = URL.canParse(object.url) && new URL(object.url);
   const title = url && url.protocol === "https:" ? { type: ComponentType.Section, components: [header], accessory: { type: ComponentType.Button, style: ButtonStyle.Link, url: object.url, label: object.kind === "discord_request" ? "打开 Discord 消息" : object.kind === "issue" ? "打开 Issue" : "打开 PR" } } : header;
   const users = !editing && (tone === "recover" || tone === "decide") ? mentionUsers?.slice(0, 100) : undefined;
+  const bodyLimit = 3000;
   const lines = [conciseText(handoff?.headline ?? notice.summary) || "查看技术详情了解进展。"];
   const requestSummary = notice.requestSummary?.trim();
   if (requestSummary && requestSummary !== lines[0]) {
-    lines.push(`**任务说明** ${truncateHandoffText(requestSummary, notice.approvalPreview ? 600 : 1000, "…")}`);
+    lines.push(`**任务说明** ${truncateHandoffText(requestSummary, 1000, "…")}`);
   }
   const speakers = users?.filter(id => /^[1-9]\d{0,19}$/.test(id)).slice(0, 20);
   if (speakers?.length) lines.push(speakers.map(id => `<@${id}>`).join(" "));
@@ -528,8 +538,12 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   if (next) lines.push(`**下一步** ${next}`);
   if (blocked) lines.push(`**前置阻塞** ${blocked}`);
   if (question && !notice.approvalPreview) lines.push(`**问题** ${question}`);
-  if (notice.approvalPreview) lines.push(truncateHandoffText(notice.approvalPreview, 2200, "…"));
-  for (const option of handoff?.options ?? []) lines.push(`- ${plainText(option.label, 34)}${option.description ? ` · ${plainText(option.description, 56)}` : ""}`);
+  const options = (handoff?.options ?? []).map(option => `- ${plainText(option.label, 34)}${option.description ? ` · ${plainText(option.description, 56)}` : ""}`);
+  if (notice.approvalPreview) {
+    const previewBudget = Math.min(2200, bodyLimit - [...lines, ...options].join("\n").length - 1);
+    if (previewBudget > 0) lines.push(truncateHandoffText(notice.approvalPreview, previewBudget, "…"));
+  }
+  lines.push(...options);
   const buttons = message.components?.flatMap(row => row.components) ?? [];
   const add = (label: string, custom_id: string, disabled = false) => buttons.push({ type: ComponentType.Button, style: ButtonStyle.Secondary, label, custom_id, disabled });
   if (notice.approvalId) { add("附意见回复…", `approval-modal:${notice.approvalId}`, notice.lifecycle !== "open"); add("技术详情", `detail:approval:${notice.approvalId}`); }
@@ -544,7 +558,7 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   footer.content += ` · ${marker}`;
   return {
     flags: MessageFlags.IsComponentsV2 | (!editing && (tone === "action" || tone === "fyi") ? MessageFlags.SuppressNotifications : 0), allowed_mentions: speakers?.length ? { parse: [], users: speakers } : allowed_mentions,
-    components: [{ type: ComponentType.Container, accent_color: colors[tone], components: [title, { type: ComponentType.Separator, spacing: SeparatorSpacingSize.Small }, text(truncateHandoffText(lines.join("\n"), 3000, "…")), ...rows, footer] }]
+    components: [{ type: ComponentType.Container, accent_color: colors[tone], components: [title, { type: ComponentType.Separator, spacing: SeparatorSpacingSize.Small }, text(truncateHandoffText(lines.join("\n"), bodyLimit, "…")), ...rows, footer] }]
   };
 }
 

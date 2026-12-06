@@ -2999,30 +2999,42 @@ test("a source thread that disappears after validation falls back immediately on
     assert.equal(f.store.getPresentationSlot(stableKey("82", repository.fullName, "discord_request", transactionId, approvalId ?? "blocker")), undefined);
   });
 });
-
-test("an ambiguous source send retains its target until history reconciles it or Discord reports the thread gone", async context => {
-  for (const gone of [false, true]) await context.test(gone ? "history reports missing access" : "history recovers the lost ACK", async child => {
+test("an ambiguous source send reconciles history before changing destinations", async context => {
+  const deleted = { status: 404, code: 10003 };
+  const accessLost = { status: 403, code: 50001 };
+  for (const { name, mode, accepted, historyError, archived, target } of [
+    { name: "history recovers the lost ACK", mode: "daily", accepted: true, target: "82" },
+    { name: "history reports a deleted thread", mode: "daily", accepted: false, historyError: deleted, target: "thread-message-1" },
+    { name: "history access is lost after Discord accepted the card", mode: "channel", accepted: true, historyError: accessLost },
+    { name: "thread is archived after empty history in channel mode", mode: "channel", accepted: false, archived: true, target: "81" },
+    { name: "thread is archived after empty history in daily mode", mode: "daily", accepted: false, archived: true, target: "thread-message-1" },
+  ] as const) await context.test(name, async child => {
     const f = fixture(child);
-    f.config.global.discordPresentation.mode = "daily";
+    f.config.global.discordPresentation.mode = mode;
     f.config.instance.discord.channelIds[f.workflow.discordChannel] = "81";
     const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
     const { transactionId } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Check release" });
     const tx = { ...f.store.transaction(transactionId)!, waitingReason: "worktree_unavailable" };
     const key = `blocker:${transactionId}:${tx.version}`;
-    const failure = Object.assign(new Error("Discord HTTP 500 after send"), { status: 500 });
+    const failure = Object.assign(new Error("Discord HTTP 503 after send"), { status: 503 });
     const discord = fakeDiscord();
     const attempts: string[] = [];
     let lookups = 0;
     let finds = 0;
     const view = createDurablePresentation(f.store, f.config, { ...discord.port,
       async channel(id) {
-        assert.equal(++lookups, 1, "a pending send must reconcile history before checking thread availability again");
-        return { id, parentId: "81", isThread: true, available: true, guildId: guild };
+        assert.equal(id, "82");
+        if (++lookups > 1) {
+          assert.equal(archived, true, "only empty history requires checking thread availability again");
+          assert.equal(finds, 2, "check history for both current and legacy markers before retrying the send");
+        }
+        return { id, parentId: "81", isThread: true, available: lookups === 1, guildId: guild };
       },
       async send(channel, input, nonce, signal) {
         attempts.push(channel);
         if (channel === "82") {
-          if (!gone) await discord.port.send(channel, input, nonce, signal);
+          assert.deepEqual(attempts, ["82"], "do not re-send to the original thread in these cases");
+          if (accepted) await discord.port.send(channel, input, nonce, signal);
           throw failure;
         }
         assert.ok(!("message_reference" in renderNoticePayload(input)));
@@ -3031,23 +3043,36 @@ test("an ambiguous source send retains its target until history reconciles it or
       async find(channel, marker, since, signal) {
         finds++;
         assert.equal(channel, "82");
-        if (gone) throw { status: 403, code: 50001 };
+        if (historyError) throw historyError;
         return discord.port.find(channel, marker, since, signal);
       },
     });
     await assert.rejects(view.blocker(tx), error => error === failure);
     assert.deepEqual(attempts, ["82"]);
-    assert.equal(f.store.pendingPresentation(key)?.destination, "82");
-    assert.equal(f.store.effect(key)?.target, "82");
-    assert.equal(f.store.effect(key)?.receipt, null);
+    const pending = f.store.pendingPresentation(key)!;
+    const effect = f.store.effect(key)!;
+    assert.equal(pending.destination, "82");
+    assert.equal(effect.target, "82");
+    assert.equal(effect.receipt, null);
     assert.equal(f.store.mapping(key), undefined);
-    await view.blocker(tx);
-    assert.equal(finds, 1);
-    const target = gone ? "thread-message-1" : "82";
-    assert.deepEqual(attempts, gone ? ["82", "81", target] : ["82"]);
-    assert.equal(f.store.pendingPresentation(key), undefined);
-    assert.equal(f.store.mapping(key)?.channel_id, target);
-    assert.equal(f.store.effect(key)?.target, target);
+    f.advance(3_600_000);
+    if (historyError === accessLost) {
+      await assert.rejects(view.blocker(tx), error => error === accessLost);
+      assert.deepEqual(attempts, ["82"]);
+      assert.deepEqual(discord.sends.map(send => send.channel), ["82"]);
+      assert.deepEqual(f.store.pendingPresentation(key), pending);
+      assert.deepEqual(f.store.effect(key), effect);
+      assert.equal(f.store.mapping(key), undefined);
+    } else {
+      await view.blocker(tx);
+      const fallbackAttempts = mode === "daily" ? ["81", target] : [target];
+      assert.deepEqual(attempts, target === "82" ? ["82"] : ["82", ...fallbackAttempts]);
+      assert.equal(f.store.pendingPresentation(key), undefined);
+      assert.equal(f.store.mapping(key)?.channel_id, target);
+      assert.equal(f.store.effect(key)?.target, target);
+    }
+    assert.equal(finds, archived ? 2 : 1);
+    assert.equal(lookups, archived ? 2 : 1);
   });
 });
 
