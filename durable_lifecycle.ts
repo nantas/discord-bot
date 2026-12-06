@@ -10,7 +10,7 @@ export type LifecyclePolicy = Partial<typeof lifecycleDefaults>;
 export type HcTurnStatus = "working" | "done" | "idle" | "blocked" | "error" | "unknown";
 export type RunnerObservation =
   | { state: "live"; hcStatus: HcTurnStatus; turn?: string | number; activeChildren: number;
-      recentFinishedChildren: readonly string[]; name?: string; createdMs?: number }
+      recentFinishedChildren: readonly string[]; inventoryComplete?: boolean; name?: string; createdMs?: number }
   | { state: "finished"; exitCode?: number; reason?: string }
   | { state: "missing"; inventoryComplete: boolean }
   | { state: "mismatch" | "unavailable" };

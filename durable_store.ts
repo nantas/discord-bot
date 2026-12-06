@@ -811,23 +811,31 @@ export class DurableStore {
       return this.transaction(tx.transactionId)!;
     }
     const { hcStatus, activeChildren, recentFinishedChildren } = obs;
-    const turn = obs.turn === undefined ? null : String(obs.turn);
-    const numberedTurn = turn !== null && /^\d+$/.test(turn) && Number.isSafeInteger(Number(turn)) ? Number(turn) : null;
-    const finished = JSON.stringify(recentFinishedChildren);
+    const observedTurn = obs.turn === undefined ? null : String(obs.turn);
+    const numericTurn = (turn: unknown) => typeof turn === "string" && /^\d+$/.test(turn) ? BigInt(turn) : null;
+    const observedNumber = numericTurn(observedTurn);
     return this.events.atomic(() => {
-      const previous = this.get(`SELECT hc_finished_children FROM transactions WHERE ${running}`, ...binding)?.hc_finished_children;
-      const previousFinished = new Set<string>(previous == null ? [] : decode<string[]>(previous));
+      const prior = this.get(`SELECT hc_turn, hc_active_children,
+        CASE WHEN json_valid(hc_finished_children) THEN
+          CASE WHEN json_type(hc_finished_children) = 'array' THEN hc_finished_children END
+        END AS finished FROM transactions WHERE ${running}`, ...binding);
+      const priorTurn = typeof prior?.hc_turn === "string" ? prior.hc_turn : null;
+      const priorNumber = numericTurn(priorTurn);
+      const turn = priorNumber !== null && (observedNumber === null || observedNumber < priorNumber) ? priorTurn : observedTurn;
+      const turnAdvanced = priorNumber !== null && observedNumber !== null && observedNumber > priorNumber;
+      const effectiveActiveChildren = obs.inventoryComplete === false ? Math.max(Number(prior?.hc_active_children ?? 0), activeChildren) : activeChildren;
+      const previousFinished = new Set(prior?.finished == null ? [] : decode<unknown[]>(prior.finished).filter(id => typeof id === "string"));
       const childFinished = recentFinishedChildren.some(id => !previousFinished.has(id));
+      const finished = JSON.stringify([...new Set([...previousFinished, ...recentFinishedChildren])].sort());
       this.run(`UPDATE transactions SET hc_state = 'live', hc_status = ?, hc_turn = ?, hc_active_children = ?, hc_finished_children = ?,
         hc_observed_at = ?, last_progress_at = CASE WHEN
           (hc_status IS NOT NULL AND hc_status <> 'working' AND ? = 'working') OR
-          (hc_turn <> '' AND hc_turn NOT GLOB '*[^0-9]*' AND ? > CAST(hc_turn AS INTEGER)) OR
-          (? > coalesce(hc_active_children, 0)) OR ?
+          (? > coalesce(hc_active_children, 0)) OR ? OR ?
           THEN ? ELSE last_progress_at END
         WHERE ${running} AND
           (hc_state IS NOT 'live' OR hc_status IS NOT ? OR hc_turn IS NOT ? OR hc_active_children IS NOT ? OR hc_finished_children IS NOT ?)`,
-      hcStatus, turn, activeChildren, finished, now, hcStatus, numberedTurn, activeChildren, Number(childFinished), now,
-      ...binding, hcStatus, turn, activeChildren, finished);
+      hcStatus, turn, effectiveActiveChildren, finished, now, hcStatus, effectiveActiveChildren, Number(turnAdvanced), Number(childFinished), now,
+      ...binding, hcStatus, turn, effectiveActiveChildren, finished);
       return this.transaction(tx.transactionId)!;
     });
   }

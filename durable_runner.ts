@@ -206,7 +206,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
     const children = list.filter(({ parent }) => parent === entry.address);
     const turn = typeof entry.turn === "number" || typeof entry.turn === "string" ? entry.turn : undefined;
     const status = entry.status as HcTurnStatus;
-    return { state: "live", hcStatus: turnStatuses.has(status) ? status : "unknown", turn,
+    return { state: "live", hcStatus: turnStatuses.has(status) ? status : "unknown", turn, inventoryComplete: complete,
       activeChildren: children.filter(({ state }) => state === "live").length,
       recentFinishedChildren: children.filter(({ state }) => state === "finished").map(({ address }) => address).sort(),
       name: entry.name, createdMs };

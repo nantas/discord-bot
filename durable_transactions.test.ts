@@ -317,8 +317,9 @@ test("reconciliation samples Herdr once per tick and closes stalled runners with
 test("a delayed first Herdr observation does not reset consecutive runner crashes", async context => {
   for (const initial of ["error", "working"] as const) await context.test(initial, async child => {
     let finished = false;
+    let available = true;
     const f = fixture(child, false, (_, runner) => ({ ...runner,
-      async listInventory() { return { complete: true, terminals: [] }; },
+      async listInventory() { return available ? { complete: true, terminals: [] } : "unavailable"; },
       inspectFromInventory() {
         return finished ? { state: "finished", exitCode: 1 } :
           { state: "live", hcStatus: initial, turn: 1, activeChildren: 0, recentFinishedChildren: [] };
@@ -337,6 +338,13 @@ test("a delayed first Herdr observation does not reset consecutive runner crashe
         assert.equal(f.store.transaction(id)?.status, "running");
         f.advance(1);
       } else {
+        available = false;
+        f.advance(1_000);
+        await f.runtime.processOnce();
+        available = true;
+        f.advance(1_000);
+        await f.runtime.processOnce();
+        assert.equal(f.store.transaction(id)?.lastProgressAt, launchedAt);
         finished = true;
         f.advance(1_000);
       }
@@ -440,6 +448,63 @@ test("live Herdr baselines survive an outage and distinguish turn progress from 
       assert.equal(counted(f), 0);
     }
   });
+});
+
+test("incomplete Herdr frames cannot replay known child and turn progress at the global deadline", async context => {
+  for (const signal of ["finished child", "active child", "lower turn", "missing turn"] as const) await context.test(signal, async child => {
+    let complete = true;
+    let bound: { address: string; name: string | undefined; cwd: string };
+    const f = fixture(child, false, (folder, runner) => ({ ...runner,
+      inspectFromInventory: openHcRunner(folder, 5_000, "/fixture/no-hc").inspectFromInventory,
+      async listInventory() {
+        const turn = complete ? 10 : signal === "missing turn" ? undefined : signal === "lower turn" ? 9 : 10;
+        const live = ["live-a", "live-b"].slice(complete || signal !== "active child" ? 0 : 1);
+        const finished = ["finished-a", "finished-b"].slice(complete || signal !== "finished child" ? 0 : 1);
+        const children = [...live.map(address => ({ address, state: "live" as const, parent: bound.address })),
+          ...finished.map(address => ({ address, state: "finished" as const, parent: bound.address }))];
+        return { complete, terminals: [{ ...bound, state: "live", status: "working", turn }, ...children] };
+      },
+    }));
+    const { id } = await f.launch();
+    const binding = f.store.transaction(id)!;
+    bound = { address: binding.terminal!, name: binding.terminalName ?? undefined, cwd: binding.workspace };
+    f.advance(1_000);
+    await f.runtime.processOnce();
+    const progressAt = f.now;
+    const baseline = () => select(f, "SELECT hc_turn, hc_active_children, hc_finished_children FROM transactions WHERE transactionId = ?", id)[0];
+    const expected = { hc_turn: "10", hc_active_children: 2, hc_finished_children: '["finished-a","finished-b"]' };
+    assert.equal(f.store.transaction(id)?.lastProgressAt, progressAt);
+    assert.deepEqual(baseline(), expected);
+    complete = false;
+    f.advance(3_599_999);
+    await f.runtime.processOnce();
+    assert.equal(f.store.transaction(id)?.status, "running");
+    assert.equal(f.store.transaction(id)?.lastProgressAt, progressAt);
+    assert.deepEqual(baseline(), expected);
+    complete = true;
+    f.advance(1);
+    await f.runtime.processOnce();
+    const tx = f.store.transaction(id)!;
+    assert.equal(tx.status, "waiting-human");
+    assert.equal(tx.waitingReason, "runner_progress_timeout");
+    assert.equal(counted(f), 0);
+    assert.deepEqual(baseline(), expected);
+  });
+});
+
+test("finished child baselines recover from malformed and non-array legacy data", async context => {
+  const f = fixture(context);
+  const { id } = await f.launch();
+  const tx = f.store.transaction(id)!;
+  const write = f.bus.store.db.prepare("UPDATE transactions SET hc_finished_children = ? WHERE transactionId = ?");
+  for (const prior of [null, '{broken', '{"unexpected":true}', '[3,"child-b"]']) {
+    write.run(prior, id);
+    f.advance(1_000);
+    const observed = f.store.recordRunnerObservation(tx, { state: "live", hcStatus: "working", activeChildren: 0,
+      recentFinishedChildren: ["child-b", "child-a", "child-a"] });
+    assert.equal(observed.lastProgressAt, f.now);
+    assert.equal(select(f, "SELECT hc_finished_children FROM transactions WHERE transactionId = ?", id)[0].hc_finished_children, '["child-a","child-b"]');
+  }
 });
 
 test("bound runners halt at the global progress deadline during persistent Herdr inventory loss", async context => {
