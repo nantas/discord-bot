@@ -1,6 +1,6 @@
 import { notifySummary, type PresentationSlot } from "./durable_notice.ts";
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import type { BucketSecrets } from "./bucket_entries.ts";
 import type { EventBus } from "./event_bus.ts";
@@ -262,7 +262,6 @@ export class DurableRuntime {
       if (notifySummary(intent)) await this.presentation.notify(intent, workflow, signal);
       return;
     }
-    const workspace = this.dispatchWorkspace(intent.envelope!, workflow);
     let admitted = intent;
     if (!intent.state.scopeFingerprint) {
       // A route already frozen by #3 has the original object coordinates but no scope digest.
@@ -273,12 +272,24 @@ export class DurableRuntime {
       admitted = { ...intent, state: { ...intent.state, scopeFingerprint: live.scopeFingerprint } };
     }
     this.store.events.atomic(() => {
-      const object = admitted.envelope?.object;
-      if (admitted.envelope?.action === "EXEC" && object?.kind === "issue" &&
+      const envelope = admitted.envelope!;
+      const { action, object, event, transactionId } = envelope;
+      if (action === "CONSULT" && object.kind !== "discord_request") {
+        if (this.store.transaction(transactionId) || this.store.reusedConsult(event.eventKey)) {
+          return this.bus.store.finishRoute(intent.requestId, "complete");
+        }
+        const active = this.store.activeObject(workflow.repository, object.kind, object.number, true);
+        if (active) {
+          this.store.recordConsultReuse(event.eventKey, active.transactionId);
+          return this.bus.store.finishRoute(intent.requestId, "complete");
+        }
+      }
+      if (action === "EXEC" && object.kind === "issue" &&
         this.store.activeIssue(workflow.repository, object.number)?.envelope.object.kind === "discord_request") {
         // Keep the GitHub route pending for live-object revalidation after Discord EXEC releases the Issue.
         throw new DurableError(409, "issue_exec_active");
       }
+      const workspace = this.dispatchWorkspace(envelope, workflow);
       const tx = this.store.admit(admitted, workspace);
       if (!workspace && tx.status === "queued") this.halt(tx, "worktree_unavailable");
       this.bus.store.finishRoute(intent.requestId, "complete");
@@ -340,6 +351,17 @@ export class DurableRuntime {
     for (const queued of this.store.dueRunnerCleanups(16)) {
       if (signal?.aborted) return;
       let entry = queued;
+      if (entry.terminal === entry.terminalName) {
+        const found = await this.runner.find(entry.terminalName, signal, entry.workspace).catch(() => "unavailable" as const);
+        if (signal?.aborted) return;
+        const bound = typeof found === "object" && this.store.bindRunnerCleanup(entry, found.terminal, found.createdMs);
+        if (!bound) {
+          // A timed-out launch may become visible after the first successful inventory read.
+          this.store.finishRunnerCleanup(entry, found === "absent" && entry.attempts > 0 ? undefined : this.cleanupDelay(entry.attempts));
+          continue;
+        }
+        entry = bound;
+      }
       const { terminal, terminalName, terminalCreatedMs, workspace, mode, attempts } = entry;
       let result;
       try {
@@ -361,11 +383,15 @@ export class DurableRuntime {
       if (result.status === "removed" || result.status === "skipped") this.store.finishRunnerCleanup(entry);
       else if (result.status === "killed") this.store.finishRunnerCleanup(entry, 2_000);
       else {
-        const delayMs = Math.min(300_000, 2_000 * 2 ** Math.min(attempts, 8));
+        const delayMs = this.cleanupDelay(attempts);
         this.store.finishRunnerCleanup(entry, delayMs);
         console.warn("durable_runner_cleanup_unavailable", { mode, attempt: attempts + 1, delayMs });
       }
     }
+  }
+
+  private cleanupDelay(attempts: number) {
+    return Math.min(300_000, 2_000 * 2 ** Math.min(attempts, 8));
   }
 
   private async drainWorktreeCleanup(signal?: AbortSignal) {
@@ -392,7 +418,7 @@ export class DurableRuntime {
       } catch { /* Retry without forwarding command or provider errors to the log. */ }
       if (signal?.aborted && result.status === "unavailable") return;
       if (result.status === "unavailable") {
-        const delayMs = Math.min(300_000, 2_000 * 2 ** Math.min(attempts, 8));
+        const delayMs = this.cleanupDelay(attempts);
         this.store.finishWorktreeCleanup(entry, { status: "retry", delayMs });
         console.warn("durable_worktree_cleanup_unavailable", { reason: unavailableReason, attempt: attempts + 1, delayMs });
       } else {
@@ -526,16 +552,29 @@ export class DurableRuntime {
   }
 
   private async step(tx: Transaction, signal?: AbortSignal) {
-    if (tx.status === "waiting-human") return this.presentation.blocker(tx, signal);
+    if (tx.status === "waiting-human") {
+      if (tx.envelope.action === "CONSULT") return this.store.completeParkedConsult(tx);
+      return this.presentation.blocker(tx, signal);
+    }
     if (tx.status === "waiting-approval" && !tx.terminal && tx.envelope.object.kind === "discord_request" &&
       tx.envelope.action === "EXEC" && tx.envelope.authorization.source === "approval" && tx.generation === 1) return;
     const now = this.store.now();
     const lease = this.store.lease(tx);
     if (tx.nextProbe > now || lease && lease.lease_until > now && lease.owner !== this.owner) return;
-    const workflow = this.workflow(tx);
-    if (!workflow || workflow.configRevision !== tx.envelope.route.configRevision || realpathSync(workflow.entrySkill) !== workflow.entrySkill) {
-      return this.halt(tx, "workflow_binding_changed");
+    let workflow: Workflow | undefined;
+    let validBinding = false;
+    try {
+      workflow = this.workflow(tx);
+      if (workflow && workflow.configRevision === tx.envelope.route.configRevision && realpathSync(workflow.entrySkill) === workflow.entrySkill) {
+        if (tx.envelope.action === "CONSULT") {
+          accessSync(workflow.entrySkill, constants.R_OK);
+          validBinding = statSync(workflow.entrySkill).isFile();
+        } else validBinding = true;
+      }
+    } catch (error) {
+      if (tx.envelope.action !== "CONSULT") throw error;
     }
+    if (!workflow || !validBinding) return this.halt(tx, "workflow_binding_changed");
     if (!tx.terminal && tx.envelope.object.kind === "discord_request" && tx.envelope.action === "EXEC") {
       const group = this.config.instance.approverGroups[workflow.approval.approverGroup];
       const approval = tx.envelope.authorization.source === "approval" ? this.store.approval(tx.envelope.authorization.evidenceRef) : undefined;
@@ -547,7 +586,11 @@ export class DurableRuntime {
     }
     const pendingLaunch = this.store.unresolvedEffects(tx.transactionId).find(({ kind }) => kind === "runner-launch");
     if (pendingLaunch) {
-      const found = await this.runner.find(pendingLaunch.target, signal);
+      const found = await this.runner.find(pendingLaunch.target, signal).catch(error => {
+        if (signal?.aborted || tx.envelope.action !== "CONSULT") throw error;
+        return "unavailable" as const;
+      });
+      signal?.throwIfAborted();
       if (typeof found === "object") {
         if (this.terminatingTerminals.has(found.terminal)) return;
         return this.store.recordLaunch(tx, this.owner, pendingLaunch.key, pendingLaunch.target, found.terminal,
@@ -627,21 +670,24 @@ export class DurableRuntime {
     const { discord, magpie, relay, web, githubApps } = this.config.instance;
     const secretNames = [discord.secretRef, magpie.secretRef, relay.secretRef, web.secretRef, web.operatorSecretRef]
       .flatMap((ref) => ref?.startsWith("env:") ? [ref.slice(4)] : []);
-    const parentHandoff = tx.envelope.object.kind === "discord_request"
-      ? parentHandoffContext(this.store, tx.envelope.object.parentTransactionId, this.secrets) : undefined;
-    const result = await this.runner.start({ tx, workflow, resume, token, name, callbackUrl: this.callbackUrl,
-      ghProfile: githubApps[workflow.identityProfiles[tx.role]].ghProfile, secretNames, parentHandoff,
-      heartbeatSeconds: this.config.global.transaction.heartbeatSeconds }, signal).catch(error => {
+    let result;
+    try {
+      const parentHandoff = tx.envelope.object.kind === "discord_request"
+        ? parentHandoffContext(this.store, tx.envelope.object.parentTransactionId, this.secrets) : undefined;
+      result = await this.runner.start({ tx, workflow, resume, token, name, callbackUrl: this.callbackUrl,
+        ghProfile: githubApps[workflow.identityProfiles[tx.role]].ghProfile, secretNames, parentHandoff,
+        heartbeatSeconds: this.config.global.transaction.heartbeatSeconds }, signal);
+    } catch (error) {
       if (signal?.aborted || tx.envelope.action !== "CONSULT") throw error;
-      return "unknown" as const;
-    });
+      result = "unknown" as const;
+    }
     if (typeof result === "object") {
       if (this.terminatingTerminals.has(result.terminal)) return;
       return this.store.recordLaunch(tx, this.owner, key, name, result.terminal, { createdMs: result.createdMs });
     }
     this.store.events.atomic(() => {
-      this.halt(tx, result === "unavailable" ? "hc_unavailable" : `runner_launch_unknown:${key}`);
       if (result === "unavailable") this.store.finishEffect(key, JSON.stringify({ started: false, reason: "hc_unavailable" }));
+      this.halt(tx, result === "unavailable" ? "hc_unavailable" : `runner_launch_unknown:${key}`);
     });
     if (tx.envelope.action !== "CONSULT") await this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
   }

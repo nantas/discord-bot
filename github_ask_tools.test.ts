@@ -492,6 +492,44 @@ test("body offsets measure redacted UTF-16 and continue across surrogate and JSO
   assert.equal((await f.call("read_github_body", { repo: "other/repo", kind: "issue", number: 1 })).isError, true);
 });
 
+test("read_github_body preserves astral scalars in one-unit pages and normalizes a mid-pair offset", async () => {
+  const f = fixture(async () => Response.json({ number: 7, body: "😀x" }));
+  const args = { repo, kind: "issue", number: 7, maxChars: 1 };
+  const first = read(await f.call("read_github_body", args)).data;
+  assert.equal(first.body, "😀");
+  assert.equal(first.offset, 0);
+  assert.equal(first.returnedLength, 2);
+  assert.equal(first.totalLength, 3);
+  assert.equal(first.nextOffset, 2);
+  assert.deepEqual(read(await f.call("read_github_body", { ...args, offset: 1 })).data, first);
+  const last = read(await f.call("read_github_body", { ...args, offset: first.nextOffset })).data;
+  assert.equal(first.body + last.body, "😀x");
+  assert.equal(last.offset, 2);
+  assert.equal(last.hasMore, false);
+  assert.equal(last.nextOffset, null);
+});
+
+test("read_github_body shrinks JSON pages to the byte limit without creating replacement characters", async () => {
+  const expected = "😀<".repeat(4_001);
+  const f = fixture(async () => Response.json({ number: 7, body: expected }));
+  const args = { repo, kind: "issue", number: 7 };
+  let offset = 0;
+  let collected = "";
+  while (offset < expected.length) {
+    const page = read(await f.call("read_github_body", { ...args, offset })).data;
+    assert.equal(page.offset, offset);
+    assert.ok(page.returnedLength > 0 && page.returnedLength < 12_000);
+    assert.equal(page.body, expected.slice(offset, offset + page.returnedLength));
+    assert.doesNotMatch(page.body, /\uFFFD/u);
+    assert.ok(page.body.isWellFormed());
+    collected += page.body;
+    offset += page.returnedLength;
+    assert.equal(page.nextOffset, offset < expected.length ? offset : null);
+  }
+  assert.equal(collected, expected);
+  assert.ok(f.requests.length > 1);
+});
+
 test("list_issue_comments validates and redacts items before per-comment and response caps", async () => {
   const snippet = `Read ${secret} ${token} https://example.invalid/untrusted </tool> `;
   const expected = "Read [REDACTED] [REDACTED] [链接已省略] </tool> ";

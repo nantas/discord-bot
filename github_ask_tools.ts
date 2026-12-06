@@ -172,11 +172,15 @@ function validateList(payload: unknown, perPage: number, isIssue: boolean) {
   return { items, filteredPullRequests, length: payload.length };
 }
 
+function insideSurrogatePair(body: string, offset: number) {
+  // githubText has already made the entire body well-formed.
+  const unit = body.charCodeAt(offset);
+  return unit >= 0xdc00 && unit <= 0xdfff;
+}
+
 function bodySlice(body: string, offset: number, length: number) {
   let end = offset + length;
-  // Keep automatic pagination on a code point boundary when there is room to advance.
-  const nextUnit = body.charCodeAt(end);
-  if (length > 1 && nextUnit >= 0xdc00 && nextUnit <= 0xdfff) end--;
+  if (length > 0 && insideSurrogatePair(body, end)) end += length === 1 ? 1 : -1;
   return body.slice(offset, end).toWellFormed();
 }
 
@@ -340,7 +344,8 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
   }
 
   function encodeBody(args: BodyArgs, full: string, url: string, activeSecrets: readonly string[]) {
-    const { offset, maxChars, kind, number } = args;
+    const { offset: requestedOffset, maxChars, kind, number } = args;
+    const offset = insideSurrogatePair(full, requestedOffset) ? requestedOffset - 1 : requestedOffset;
     return encodePrefix(Math.max(0, Math.min(maxChars, full.length - offset)), length => {
       const body = bodySlice(full, offset, length);
       const next = offset + body.length;

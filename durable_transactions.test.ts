@@ -3138,6 +3138,57 @@ test("object CONSULT reuses GitHub and Discord consultations and coexists with w
   await assert.rejects(service.dispatch(nextTurn("908"), { ...args, action: "REVIEW" }), /invalid_exec_target/);
 });
 
+test("a GitHub CONSULT route reuses an earlier Discord CONSULT before allocating a workspace", async t => {
+  const planned: string[] = [];
+  const f = fixture(t, false, undefined, undefined, {
+    path: (_, id) => { planned.push(id); return `/fixture/${id}`; }, ensure: async () => {},
+  });
+  f.issue = consultIssueState;
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const consult = await service.dispatch(dialogueTurn(), { repository: repository.fullName, issueNumber: 12, action: "CONSULT", summary: "Inspect" });
+  f.events.push({ sequence: 1, receivedAt: time, deliveryId: "consult-webhook", event: "issues", action: "opened", ...issue });
+  await f.bus.pullOnce();
+  await f.bus.processOnce();
+  const [route] = select(f, "SELECT status, payload FROM event_routes WHERE action = 'CONSULT'");
+  assert.equal(route.status, "complete");
+  const intent = JSON.parse(String(route.payload)) as RouteIntent;
+  assert.equal(f.store.reusedConsult(intent.event.eventKey)?.transactionId, consult.transactionId);
+  assert.deepEqual(f.store.active().map(({ transactionId }) => transactionId), [consult.transactionId]);
+  assert.deepEqual(planned, [consult.transactionId]);
+  f.store.phase(f.store.transaction(consult.transactionId)!, "Done", "completed", "Findings", null, null);
+  await f.runtime.dispatch(intent, f.workflow);
+  assert.deepEqual(f.store.active(), []);
+  assert.deepEqual(planned, [consult.transactionId]);
+});
+
+test("an upgraded parked CONSULT releases resources and does not absorb a fresh request", async t => {
+  const discord = fakeDiscord();
+  const f = fixture(t, false, undefined, (store, config) => createDurablePresentation(store, config, discord.port));
+  f.issue = consultIssueState;
+  const { id } = await f.launch();
+  const legacy = f.store.transaction(id)!;
+  f.store.phase(legacy, "等待恢复", "waiting-human", "Legacy consultation", null, "runner_crash_limit: pre-upgrade");
+  await createDurablePresentation(f.store, f.config, discord.port).blocker(f.store.transaction(id)!);
+  f.reopen();
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const fresh = await service.dispatch(dialogueTurn(), { repository: repository.fullName, issueNumber: 12, action: "CONSULT", summary: "Try again" });
+  assert.equal(fresh.reused, false);
+  assert.notEqual(fresh.transactionId, id);
+  await f.runtime.processOnce();
+  await f.runtime.processOnce();
+  const completed = f.store.transaction(id)!;
+  assert.equal(completed.status, "completed");
+  assert.equal(f.store.lease(completed), undefined);
+  assert.equal(f.store.transaction(fresh.transactionId)?.status, "running");
+  assert.equal(f.store.dueRunnerCleanups(16).some(job => job.transactionId === id && job.terminal === legacy.terminal), true);
+  assert.equal(select(f, "SELECT 1 FROM worktree_cleanup_queue WHERE transactionId = ?", id).length, 1);
+  assert.match(f.store.phaseHandoff(id)!.handoff.summary, /运行器连续退出.*发起新的咨询/);
+  const slots = select(f, `SELECT disposition, last_notice_json FROM presentation_slots WHERE json_extract(last_notice_json,'$.transactionId') = ?`, id);
+  assert.ok(slots.some(slot => slot.disposition === "fyi" && JSON.parse(String(slot.last_notice_json)).kind === "phase-handoff"));
+  assert.ok(slots.some(slot => slot.disposition === "fyi" && JSON.parse(String(slot.last_notice_json)).badge === "咨询已结束"));
+  assert.ok(slots.every(slot => slot.disposition === "fyi"));
+});
+
 test("a GitHub EXEC route proceeds while the same object's Discord CONSULT is active", async t => {
   const f = fixture(t);
   const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
@@ -3210,7 +3261,10 @@ test("consultation follow-ups load the latest authorized handoff without bypassi
   await assert.rejects(service.dispatch(dialogueTurn(), { ...args, parentTransactionId: "not-a-valid-id" }), /invalid_parent_transaction/);
   const followUp = await service.dispatch(dialogueTurn(), { ...args, parentTransactionId });
   assert.notEqual(followUp.transactionId, parentTransactionId, "parent ID changes the event identity");
-  const create = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "ISSUE_CREATE", summary: "Draft next steps", parentTransactionId });
+  const draft = { repository: repository.fullName, action: "ISSUE_CREATE", summary: "Draft next steps", parentTransactionId };
+  await assert.rejects(service.dispatch(dialogueTurn(), { ...draft, issueNumber: 12 }), /invalid_exec_target/);
+  await assert.rejects(service.dispatch(dialogueTurn(), { ...draft, pullRequestNumber: 12 }), /invalid_review_target/);
+  const create = await service.dispatch(dialogueTurn(), draft);
   const exec = await service.dispatch(dialogueTurn([repository.fullName], "63"), { ...args, action: "EXEC", summary: "Implement option one", parentTransactionId });
   assert.ok(exec.approvalId);
   assert.equal(f.store.transaction(exec.transactionId)?.status, "waiting-approval");
@@ -3240,7 +3294,7 @@ test("consultation follow-ups load the latest authorized handoff without bypassi
 });
 
 test("CONSULT failures complete with durable FYI handoffs and release runner resources", async t => {
-  for (const mode of ["planning", "worktree", "launch", "circuit"] as const) await t.test(mode, async child => {
+  for (const mode of ["planning", "worktree", "missing-entry-skill", "launch", "first-exit"] as const) await t.test(mode, async child => {
     const handoffs: PhaseHandoffRecord[] = [];
     const f = fixture(child, false, undefined, () => ({
       notify: async () => assert.fail("unexpected announcement"), approval: async () => assert.fail("unexpected approval"),
@@ -3250,19 +3304,20 @@ test("CONSULT failures complete with durable FYI handoffs and release runner res
       async ensure() { if (mode === "worktree") throw new Error("fixture_worktree_failed"); },
     });
     if (mode === "launch") f.startResult = "unavailable";
+    if (mode === "missing-entry-skill") f.workflow.entrySkill = join(f.folder, "missing", "SKILL.md");
     const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
     const result = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Inspect" });
     await f.runtime.processOnce();
-    if (mode === "circuit") {
+    if (mode === "first-exit") {
       f.probe = { exitCode: 1 };
       await f.runtime.processOnce();
-      f.advance(5_000);
-      await f.runtime.processOnce();
-      await f.runtime.processOnce();
+      const failed = f.store.transaction(result.transactionId)!;
+      assert.equal(failed.status, "completed", "first confirmed exit completes without a retry delay");
+      assert.equal(f.store.recordedRunnerExit(failed)?.exitCode, 1);
+      assert.equal(f.store.dueRunnerCleanups(16).some(job => job.transactionId === failed.transactionId), true);
       f.advance(10_000);
-      await f.runtime.processOnce();
-      await f.runtime.processOnce();
     }
+    assert.equal(f.launches.length, mode === "launch" || mode === "first-exit" ? 1 : 0);
     await f.runtime.processOnce();
     const tx = f.store.transaction(result.transactionId)!;
     assert.equal(tx.status, "completed");
@@ -3273,11 +3328,73 @@ test("CONSULT failures complete with durable FYI handoffs and release runner res
     assert.equal(handoffs.length, 1);
     assert.equal(handoffs[0].status, "completed");
     assert.equal(handoffs[0].handoff.intent, "info");
-    const reason = mode === "planning" || mode === "worktree" ? "工作树不可用" : mode === "launch" ? "无法连接 Herdr" : "运行器连续退出";
+    const reasons = { planning: "工作树不可用", worktree: "工作树不可用", "missing-entry-skill": "工作流绑定已变更",
+      launch: "无法连接 Herdr", "first-exit": "运行器在提交结果前退出" };
+    const reason = reasons[mode];
     assert.ok(handoffs[0].handoff.summary.includes(reason));
     assert.match(handoffs[0].handoff.summary, /发起新的咨询/);
     assert.equal(select(f, "SELECT 1 FROM worktree_cleanup_queue WHERE transactionId = ?", tx.transactionId).length, mode === "planning" ? 0 : 1);
   });
+});
+
+test("ambiguous CONSULT launch persists named cleanup and closes the orphan after restart", async t => {
+  const workspace = "/fixture/unknown-consult-launch";
+  const terminal = "t42";
+  let live = false;
+  let removal = false;
+  let cleanedWorktree = false;
+  let launchName = "";
+  const lookups: string[] = [];
+  const cleanups: string[] = [];
+  const f = fixture(t, false, (_, fallback) => ({
+    ...fallback,
+    async start(input) { launchName = input.name; live = true; return "unknown"; },
+    async find(name, _signal, cleanupWorkspace) {
+      assert.equal(name, launchName);
+      assert.equal(cleanupWorkspace, workspace);
+      lookups.push(name);
+      return lookups.length === 1 ? "absent" : { terminal, createdMs: 42 };
+    },
+    async cleanup(target, mode, options) {
+      assert.deepEqual(target, { terminal, terminalName: launchName, terminalCreatedMs: 42, workspace });
+      assert.equal(mode, "close");
+      assert.equal(options?.authorize?.({ state: live ? "live" : "finished", name: live ? launchName : undefined, createdMs: 42 }), true);
+      cleanups.push(target.terminal);
+      if (live) { live = false; return { status: "killed", observedName: launchName }; }
+      removal = true;
+      return { status: "removed" };
+    },
+    async hasTerminalAtWorkspace(cwd) { assert.equal(cwd, workspace); return removal ? "clear" : "occupied"; },
+  }), undefined, {
+    path: () => workspace, ensure: async () => {},
+    async cleanup(_workflow, _id, cwd) { assert.equal(cwd, workspace); assert.equal(live, false); cleanedWorktree = true; return { status: "removed" }; },
+  });
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const { transactionId } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Inspect" });
+  await f.runtime.processOnce();
+  const done = f.store.transaction(transactionId)!;
+  assert.equal(done.status, "completed");
+  assert.equal(f.store.lease(done), undefined);
+  assert.match(f.store.phaseHandoff(transactionId)!.handoff.summary, /运行器启动结果未确认.*发起新的咨询/);
+  assert.deepEqual(f.store.unresolvedEffects(transactionId), []);
+  assert.deepEqual(select(f, "SELECT receipt FROM transaction_effects WHERE transactionId = ? AND kind = 'runner-launch'", transactionId),
+    [{ receipt: JSON.stringify({ status: "cleanup_queued" }) }]);
+  await eventually(() => select(f, "SELECT attempts FROM runner_cleanup_queue WHERE terminal = ?", launchName)[0]?.attempts === 1,
+    "the reconciler kept the name during delayed Herdr visibility");
+  assert.equal(live, true);
+  await delay(0); // Let the asynchronous cleanup tick finish before reopening its store.
+  f.reopen();
+  f.advance(2_000);
+  await f.runtime.processOnce();
+  await eventually(() => select(f, "SELECT attempts FROM runner_cleanup_queue WHERE terminal = ?", terminal)[0]?.attempts === 2,
+    "cleaned up the identified living runner and retained its address across inventory changes");
+  assert.equal(live, false);
+  await delay(0);
+  f.advance(2_000);
+  await f.runtime.processOnce();
+  await eventually(() => cleanedWorktree && worktreeQueue(f).length === 0, "worktree cleanup proceeds after runner removal");
+  assert.deepEqual(lookups, [launchName, launchName]);
+  assert.deepEqual(cleanups, [terminal, terminal]);
 });
 
 test("dialogue dispatch freezes trusted context for all four gate levels", async (context) => {
@@ -5018,6 +5135,10 @@ test("hc cleanup verifies live and finished terminals before touching them", { t
   hc.set([live]);
   assert.deepEqual(await find(target.terminalName), { terminal: target.terminal, createdMs: 123 });
   assert.deepEqual(await cleanup(target, "remove-finished"), { status: "skipped" });
+  hc.set([{ ...live, state: "finished" }]);
+  assert.equal(await find(target.terminalName), "absent");
+  assert.equal(await find(target.terminalName, undefined, "/another/repo"), "absent");
+  assert.deepEqual(await find(target.terminalName, undefined, workspace), { terminal: target.terminal, createdMs: 123 });
   for (const entry of [
     { ...live, name: "durable-mismatch" }, { ...live, cwd: "/another/repo" }, { ...live, name: "external" },
     { ...live, cwd: undefined }, { ...live, cwd: "" }, { ...live, created_ms: 124 },

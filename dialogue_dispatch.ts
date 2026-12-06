@@ -117,12 +117,12 @@ export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: Proto
 export function dialogueDispatchTools(service: () => ReturnType<typeof dialogueDispatch> | undefined): ExtendDialogueTools {
   return resolveScope => [
     defineTool({
-      name: "dispatch_repo_task", description: "在频道授权范围内派发仓库任务。用只读 CONSULT 委托目标仓专家查阅代码、设计或决策记录，核实冲突并给出推进建议。用 parentTransactionId 承接已授权事务的交接。建单可指定发起工作流白名单中的目标仓。每个人类回合最多派发两次。返回事务与可能的前置审批 ID。",
+      name: "dispatch_repo_task", description: "在频道授权范围内派发仓库任务。用只读 CONSULT 委托目标仓专家查阅代码、设计或决策记录，核实冲突并给出推进建议。续派 CONSULT、EXEC 或 ISSUE_CREATE 时用 parentTransactionId 继承已授权交接。ISSUE_CREATE 起草新 Issue，可传 targetRepository，省略已有 Issue 和 PR 编号。每个人类回合最多派发两次。返回事务与可能的前置审批 ID。",
       parameters: { type: "object", additionalProperties: false, required: ["repository", "action", "summary"], properties: {
         repository: { type: "string" }, action: { enum: actions }, summary: { type: "string", maxLength: 1000 }, targetRepository: { type: "string" },
-        pullRequestNumber: { type: "integer", minimum: 1, description: "REVIEW 或 CONSULT 的 PR 编号。" },
-        issueNumber: { type: "integer", minimum: 1, description: "EXEC 或 CONSULT 的 Issue 编号。回复建单完成卡时使用该卡 Issue。" },
-        parentTransactionId: { type: "string", pattern: "^[a-f0-9]{64}$", description: "已授权且有上下文可继承的前序事务 ID。" },
+        pullRequestNumber: { type: "integer", minimum: 1, description: "仅在 REVIEW 或 CONSULT 针对已有 PR 时使用。" },
+        issueNumber: { type: "integer", minimum: 1, description: "仅在 EXEC 或 CONSULT 针对已有 Issue 时使用。回复建单完成卡时使用该卡 Issue。" },
+        parentTransactionId: { type: "string", pattern: "^[a-f0-9]{64}$", description: "续派 CONSULT、EXEC 或 ISSUE_CREATE 时传入可继承交接的已授权前序事务 ID。" },
       } }, replay: "safe", callers: ["model"],
       async execute(args, api, context) {
         try {

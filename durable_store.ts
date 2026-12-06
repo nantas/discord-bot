@@ -425,10 +425,11 @@ export class DurableStore {
     const discordNumber = kind === "issue" ? "json_extract(envelope, '$.object.issueNumber')"
       : "coalesce(json_extract(envelope, '$.object.pullRequestNumber'), json_extract(discord_scope, '$.pullRequestNumber'))";
     const row = this.get(`SELECT transactionId FROM transactions
-      WHERE repository = ? AND status <> 'completed' AND (json_extract(envelope, '$.action') = 'CONSULT') = ? AND
-        ((object_kind = ? AND object_number = ?) OR (object_kind = 'discord_request' AND ${discordNumber} = ?))
+      WHERE repository = ? AND status <> 'completed' AND (json_extract(envelope, '$.action') = 'CONSULT') = ?
+        AND (? = 0 OR status <> 'waiting-human')
+        AND ((object_kind = ? AND object_number = ?) OR (object_kind = 'discord_request' AND ${discordNumber} = ?))
       ORDER BY (json_extract(envelope, '$.action') = 'EXEC') DESC, rowid LIMIT 1`,
-    repository, Number(consult), kind, number, number);
+    repository, Number(consult), Number(consult), kind, number, number);
     return row ? this.transaction(String(row.transactionId)) : undefined;
   }
 
@@ -615,6 +616,15 @@ export class DurableStore {
     return this.events.db.prepare(`SELECT id, terminal, terminalName, terminalCreatedMs, workspace, transactionId, generation, role, mode, attempts
       FROM runner_cleanup_queue WHERE next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT ?`)
       .all(this.now(), limit) as RunnerCleanupEntry[];
+  }
+
+  bindRunnerCleanup(entry: RunnerCleanupEntry, terminal: string, createdMs: number | undefined): RunnerCleanupEntry | undefined {
+    const terminalCreatedMs = createdMs ?? null;
+    if (this.run(`UPDATE OR IGNORE runner_cleanup_queue SET terminal = ?, terminalCreatedMs = ?
+      WHERE id = ? AND terminal = ? AND terminalName IS ? AND terminalCreatedMs IS ? AND mode = ? AND attempts = ?`,
+    terminal, terminalCreatedMs, entry.id, entry.terminal, entry.terminalName, entry.terminalCreatedMs, entry.mode, entry.attempts)) {
+      return { ...entry, terminal, terminalCreatedMs };
+    }
   }
 
   runnerCleanupConflicts(entry: RunnerCleanupEntry, observed: RunnerCleanupObservation): boolean {
@@ -807,6 +817,7 @@ export class DurableStore {
       const recorded = this.recordedRunnerExit(tx);
       if (recorded) {
         if (blocker) return this.blockRunnerExit(tx, owner, now, blocker);
+        if (tx.envelope.action === "CONSULT") return this.completeConsultFailure(tx, "runner_exited");
         return { exitCode: recorded.exitCode };
       }
       if (this.effect(key)) throw new DurableError(409, "transaction_changed");
@@ -831,6 +842,7 @@ export class DurableStore {
       const consecutiveCrashes = typeof boundVersion !== "number" || version === boundVersion ? priorStreak + 1 : 0;
       this.finishEffect(key, JSON.stringify({ exitCode, generation, version, terminal, consecutiveCrashes } satisfies RunnerCrashReceipt));
       this.queueRunnerCleanup(tx, { terminal, terminalName, terminalCreatedMs: tx.terminalCreatedMs }, "primary", "remove-finished", "runner-exit");
+      if (tx.envelope.action === "CONSULT") return this.completeConsultFailure(tx, blocker ?? "runner_exited");
       if (blocker || consecutiveCrashes >= 3) {
         return this.blockRunnerExit(tx, owner, now, blocker ??
           `runner_crash_limit: ${consecutiveCrashes} consecutive exits without progress (exit_code: ${exitCode}, terminal: ${terminal})`);
@@ -842,10 +854,26 @@ export class DurableStore {
     });
   }
 
+  completeParkedConsult(tx: Transaction) {
+    if (tx.status === "waiting-human" && tx.envelope.action === "CONSULT") {
+      // A parked worker cannot publish progress. The phase version protects against concurrent recovery.
+      this.completeConsultFailure(tx, tx.waitingReason ?? "dispatch_failed");
+    }
+  }
+
   private completeConsultFailure(tx: Transaction, reason: string) {
-    const summary = consultFailureSummary(reason);
-    this.phase(tx, consultFailurePhase, "completed", summary, tx.checkpoint, null, { intent: "info", summary });
-    return "completed" as const;
+    return this.events.atomic(() => {
+      for (const effect of this.unresolvedEffects(tx.transactionId)) {
+        if (effect.kind !== "runner-launch") continue;
+        // Use the stable launch name until Herdr resolves it to an address.
+        this.queueRunnerCleanup(tx, { terminal: effect.target, terminalName: effect.target, terminalCreatedMs: null },
+          "primary", "close", "consult-launch-unknown");
+        this.finishEffect(effect.key, JSON.stringify({ status: "cleanup_queued" }));
+      }
+      const summary = consultFailureSummary(reason);
+      this.phase(tx, consultFailurePhase, "completed", summary, tx.checkpoint, null, { intent: "info", summary });
+      return "completed" as const;
+    });
   }
 
   private blockRunnerExit(tx: Transaction, owner: string, now: number, reason: string) {
@@ -1153,9 +1181,10 @@ export class DurableStore {
     return this.events.db.prepare(`SELECT s.* FROM presentation_slots s JOIN transactions owner
       ON owner.transactionId = json_extract(s.last_notice_json,'$.transactionId')
       WHERE s.disposition = 'recover' AND json_extract(s.last_notice_json,'$.lifecycle') = 'open'
-      AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.repository_id = owner.repository_id AND t.object_kind = owner.object_kind
-        AND t.object_number = owner.object_number AND t.status = 'waiting-human'
-        AND (owner.object_kind <> 'discord_request' OR t.transactionId = owner.transactionId))`).all() as PresentationSlot[];
+      AND ((owner.status = 'completed' AND json_extract(owner.envelope, '$.action') = 'CONSULT') OR
+        NOT EXISTS (SELECT 1 FROM transactions t WHERE t.repository_id = owner.repository_id AND t.object_kind = owner.object_kind
+          AND t.object_number = owner.object_number AND t.status = 'waiting-human'
+          AND (owner.object_kind <> 'discord_request' OR t.transactionId = owner.transactionId)))`).all() as PresentationSlot[];
   }
 
   observePresentationObject(ref: ObjectRef, state: ObjectState['state']) {

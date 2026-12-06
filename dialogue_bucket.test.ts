@@ -419,7 +419,13 @@ test("dialogue dispatch limits a parallel tool batch per human turn", async t =>
     assert.equal(JSON.parse(error.content[0].text).error, "dispatch_turn_limit");
     return fauxAssistantMessage("Two consultations");
   };
-  const service = await f.start([fauxAssistantMessage(batch("first"), { stopReason: "toolUse" }), checkBatch,
+  const service = await f.start([context => {
+    const tools = context.messages.flatMap(message => message.role === "system" ? message.toolsAdded ?? [] : []);
+    const dispatch = tools.find(tool => tool.name === "dispatch_repo_task");
+    assert.match(dispatch?.description ?? "", /续派 CONSULT、EXEC 或 ISSUE_CREATE.*parentTransactionId/);
+    assert.match(dispatch?.description ?? "", /ISSUE_CREATE 起草新 Issue.*省略已有 Issue 和 PR 编号/);
+    return fauxAssistantMessage(batch("first"), { stopReason: "toolUse" });
+  }, checkBatch,
     fauxAssistantMessage(batch("next"), { stopReason: "toolUse" }), checkBatch], undefined, undefined, undefined, tools);
   try {
     for (const id of ["first-turn", "next-turn"]) {

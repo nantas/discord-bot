@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { ButtonStyle, ComponentType, MessageFlags, SeparatorSpacingSize, TextInputStyle, Routes, type ModalSubmitInteraction, type ChatInputCommandInteraction, type APIActionRowComponent, type APIButtonComponentWithCustomId,
   type APIMessage, type ButtonInteraction, type Client, type InteractionDeferReplyOptions, type REST } from "discord.js";
-import { conciseText, discordRequestTitle, plainText, noticeDisposition, noticeSummary, notifySummary, objectLabel, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
+import { conciseText, consultFailurePhase, discordRequestTitle, plainText, noticeDisposition, noticeSummary, notifySummary, objectLabel, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
 import { projectHandoffContext, truncateHandoffText, type Handoff } from "./durable_handoff.ts";
 import type { Workflow } from "./event_router.ts";
 import { stableKey } from "./event_router.ts";
@@ -479,8 +479,10 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     },
     async resolveBlocker(slot, signal) {
       const previous = JSON.parse(slot.last_notice_json) as HumanNotice;
-      const notice: HumanNotice = {...previous, disposition: "fyi", lifecycle: "resolved", badge: "阻塞已恢复",
-        summary: "该对象的事务已解除阻塞。", handoff: undefined, waitingReason: undefined};
+      const tx = previous.transactionId ? store.transaction(previous.transactionId) : undefined;
+      const consultFailed = tx?.envelope.action === "CONSULT" && tx.status === "completed" && tx.phase === consultFailurePhase;
+      const notice: HumanNotice = {...previous, disposition: "fyi", lifecycle: "resolved", badge: consultFailed ? "咨询已结束" : "阻塞已恢复",
+        summary: consultFailed ? tx.summary : "该对象的事务已解除阻塞。", handoff: undefined, waitingReason: undefined};
       const key = `blocker-resolved:${slot.slot_key}:${slot.message_id}:${slot.digest}`;
       const sanitizeText = (value: string) => sanitizeControlPlaneText(value, knownSecrets());
       const content = sanitizeText(noticeSummary(notice));

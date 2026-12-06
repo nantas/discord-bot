@@ -38,7 +38,7 @@ export interface DurableRunner {
   identify?(terminal: string, workspace: string, signal?: AbortSignal): Promise<{ terminalName: string; createdMs?: number } | null>;
   inspect(tx: Transaction, signal?: AbortSignal): Promise<RunnerProbe>;
   sessionExists(tx: Transaction): Promise<boolean>;
-  find(name: string, signal?: AbortSignal): Promise<RunnerStart | "absent">;
+  find(name: string, signal?: AbortSignal, cleanupWorkspace?: string): Promise<RunnerStart | "absent">;
   start(input: RunnerLaunch, signal?: AbortSignal): Promise<RunnerStart>;
   send(terminal: string, message: string, signal?: AbortSignal): Promise<void>;
 }
@@ -243,9 +243,15 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
     async sessionExists(tx) {
       return piSessionFile(sessionDir(tx), tx.piSession, tx.workspace) !== undefined;
     },
-    async find(name, signal) {
+    async find(name, signal, cleanupWorkspace) {
       const list = await terminals(signal);
       if (!Array.isArray(list)) return list === "unavailable" ? list : "unknown";
+      if (cleanupWorkspace !== undefined) {
+        const matches = list.filter(candidate => candidate.name === name && candidate.cwd === cleanupWorkspace);
+        if (matches.length > 1) return "unknown";
+        const [terminal] = matches;
+        return terminal ? { terminal: terminal.address, createdMs: terminalCreatedMs(terminal.created_ms) } : "absent";
+      }
       const terminal = list.find((candidate) => (candidate.name === name || candidate.address === name) && candidate.state === "live");
       return terminal ? { terminal: terminal.address, createdMs: terminalCreatedMs(terminal.created_ms) } : "absent";
     },

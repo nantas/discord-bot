@@ -209,7 +209,10 @@ test("Dialogue GitHub tools expose only projected Issue, PR and first-page file 
     assert.match(dialogue, /bodyTruncated.*read_github_body.*list_issue_comments/);
     assert.match(dialogue, /本回合直接调用 `dispatch_repo_task`/);
     assert.match(dialogue, /只按字面或现有信息讨论/);
-    assert.match(dialogue, /ReplyTargetContext\.transaction\.id.*parentTransactionId/);
+    assert.match(dialogue, /续派 `CONSULT`、`EXEC` 或 `ISSUE_CREATE`.*ReplyTargetContext\.transaction\.id.*parentTransactionId/);
+    assert.match(dialogue, /只有 `CONSULT` 或 `EXEC` 针对已有 Issue 时才传 `issueNumber`/);
+    assert.match(dialogue, /`ISSUE_CREATE` 用 `parentTransactionId` 继承交接来起草新 Issue，可选 `targetRepository`/);
+    assert.match(dialogue, /`pullRequestNumber` 只用于针对 PR 的 `CONSULT` 和 `REVIEW`/);
     const tools = context.messages.flatMap((message) => message.role === "system" ? message.toolsAdded ?? [] : []);
     assert.deepEqual(tools.map(({ name }) => name).sort(),
       ["get_issue", "get_pull_request", "list_issue_comments", "list_issues", "list_pull_request_files", "list_pull_requests",

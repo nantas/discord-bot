@@ -99,7 +99,7 @@ Discord 对话派单（`discord_request`）的交接、审批和阻塞卡发回�
 
 GitHub 只读工具提供 `get_issue`、`get_pull_request`、`read_github_body`、`list_issue_comments`、`list_pull_request_files`、`list_issues` 和 `list_pull_requests`。Issue 和 PR 摘要包含标签与最近更新时间，PR 摘要同时提供可用的草稿状态。`list_issues` 支持按标签筛选，并过滤 GitHub Issues API 混入的 PR，同时报告过滤数量。`get_issue` 与 `list_issues` 默认读取工作流 `issue.stageSource.field` 指定的组织字段。调用 `list_issues` 时可将 `includeStage` 设为 `false` 跳过补充查询。字段成功回源但未设置时返回 `null`。字段回源失败时省略该值，单条查询标记 `stageStatus` 为 `unavailable`，列表报告失败数量。 [工作流配置](workflow-config-schema.md#单仓工作流-schema)
 
-`get_issue` 和 `get_pull_request` 返回最多 4,000 个 UTF-16 代码单元的正文，报告 `bodyLength`、`bodyTruncated` 及截断时的 `nextBodyOffset`。正文在分页前统一做凭据脱敏和链接移除。`read_github_body` 按偏移读取最多 12,000 个代码单元，并返回实际长度、总长度和下一偏移。`list_issue_comments` 分页读取 Issue 或 PR 的会话评论，默认每页 10 条，上限 20 条。每条评论投影作者、时间、正文、长度和截断标记，正文上限为 2,000 个代码单元。这两个工具均跳过组织 Stage 查询。
+`get_issue` 和 `get_pull_request` 返回最多 4,000 个 UTF-16 代码单元的正文，报告 `bodyLength`、`bodyTruncated` 及截断时的 `nextBodyOffset`。正文在分页前统一做凭据脱敏和链接移除。`read_github_body` 按偏移读取正文，`maxChars` 上限为 12,000 个代码单元，并返回实际偏移、实际长度、总长度和下一偏移。偏移落在代理对中间时退回该字符的起点。单代码单元的窗口可以返回一个完整的补充平面字符。`list_issue_comments` 分页读取 Issue 或 PR 的会话评论，默认每页 10 条，上限 20 条。每条评论投影作者、时间、正文、长度和截断标记，正文上限为 2,000 个代码单元。这两个工具均跳过组织 Stage 查询。
 
 Issue 和 PR 列表支持按 `open`、`closed` 或 `all` 查询，默认 `open`，页码范围 1–100，每页 1–30 条，默认 20 条。分页状态依据 GitHub 的下一页链接和过滤前的条数判断。变更文件清单读取首屏 10 条。每回合最多 6 次 GitHub 工具调用。Stage 列表查询只补充前 20 条 Issue，每次最多发出 20 个 Stage 子请求、并发 5 个、单条最多读取 5 页。含 Stage 查询的工具调用时限为 15 秒，其余为 8 秒。超过可补充条数时报告 `stagesTruncated`。工具输出限制为 24 KiB。列表超限时保留能容纳的前缀，标记 `truncated` 并将 `pagination` 设为 `more`。外部内容作为经过凭据脱敏并转义 `<` 的不可信 JSON 交给模型。
 

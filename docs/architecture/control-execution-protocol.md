@@ -176,9 +176,9 @@
 
 每个人类回合最多调用 `dispatch_repo_task` 两次。回合恢复沿用已登记的调用身份及额度，超限返回 `dispatch_turn_limit`。盘点、状态、流程及可核实事实由控制面直答。控制面可用 `read_github_body` 和 `list_issue_comments` 补读正文及讨论。GitHub 查询、总账和已投影交接是控制面回答事实的依据，依赖仓内代码、设计或决策记录的结论交给 `CONSULT`。 [只读工具与路由边界](system-architecture.md#只读历史检索与控制面工具)
 
-同仓、同类型和编号的活跃 `CONSULT` 可跨 GitHub Webhook 和 Discord 来源复用。控制面返回已有事务 ID、状态和 `reused: true`。同对象有活跃非咨询事务时仍可创建独立的 `CONSULT`，派发结果携带 `activeExecution` 的事务 ID、动作、状态及 Phase。咨询在独立的受信工作树检视配置的基线，配置远端分支时使用远端基线。
+同仓、同类型和编号的活跃 `CONSULT` 可跨 GitHub Webhook 和 Discord 来源复用。后到的 Webhook 路由关联已有咨询后结算。后到的 Discord 派发返回已有事务 ID、状态和 `reused: true`。同对象有活跃非咨询事务时仍可创建独立的 `CONSULT`，派发结果携带 `activeExecution` 的事务 ID、动作、状态及 Phase。咨询在独立的受信工作树检视配置的基线，配置远端分支时使用远端基线。
 
-回复咨询卡追问时，`resolveReplyTargetContext` 投影带字节上限的脱敏交接，包括标题、摘要、下一步、选项及可引用的证据链接。续派 `CONSULT` 或转 `EXEC`、`ISSUE_CREATE` 时可传 `parentTransactionId`。控制面核对该 ID 指向频道授权仓内有可继承上下文的事务。对象编号和前序事务 ID 参与派发去重。启动 runner 时读取前序事务按版本确定的最新 `phase_handoffs`，缺少交接时使用事务摘要。脱敏结果以 `parentHandoff` 注入派发数据或现有 `EXEC` 的补充投递，沿用新动作本身的审批门禁。
+回复咨询卡追问时，`resolveReplyTargetContext` 投影带字节上限的脱敏交接，包括标题、摘要、下一步、选项及可引用的证据链接。续派 `CONSULT` 或转 `EXEC`、`ISSUE_CREATE` 时可传 `parentTransactionId`。已有 Issue 的 `issueNumber` 只用于 `CONSULT` 和 `EXEC`。`ISSUE_CREATE` 通过 `parentTransactionId` 继承交接，可指定 `targetRepository` 起草新 Issue。工具的 `pullRequestNumber` 只用于 `CONSULT` 和 `REVIEW`。控制面核对该 ID 指向频道授权仓内有可继承上下文的事务。对象编号和前序事务 ID 参与派发去重。启动 runner 时读取前序事务按版本确定的最新 `phase_handoffs`，缺少交接时使用事务摘要。脱敏结果以 `parentHandoff` 注入派发数据或现有 `EXEC` 的补充投递，沿用新动作本身的审批门禁。
 
 Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-create"`）提交，携带 `targetRepository`、完整草案和卡片预览所需的 `Handoff`。控制面用提出建单请求的工作流 `allowedIssueTargetRepos` 校验目标仓。转派时保留该请求来源和目标授权，禁止借转派扩大范围。控制面规范化草案并固化哈希、目标、版本及当前事务绑定，生成带预览的橙色卡。人类可以批准、拒绝或从显式审批入口回复修改意见。修改后重新提交草案和哈希，旧批准不能授权新内容。只有显式批准后控制面才把绑定目标及草案哈希的收据交回 repo Agent。Agent 校验收据并对账外部写入，创建获批的 Issue，再通过 `Handoff.evidence` 返回真实 URL。 [#34 决策](https://github.com/nantas/discord-bot/issues/34#issuecomment-7434108496)
 
@@ -307,7 +307,7 @@ GitHub 原生动作经 Webhook、`relay/` 和 EventBus 进入本机。正式 PR 
 ## 单事务串行与故障恢复
 
 - 每个事务有持久队列和一个带租约、心跳、`generation` 的锁。持锁应用回调时，再核验排队记录的来源角色、已认证的会话代际、当前绑定和操作权限。旧代待应用记录隔离留审计，由受信恢复方逐项显式对账后才可继承。未经对账的旧进度不能覆盖当前 Phase，接收确认不能跨角色。外部写入前核对代际、身份和对象状态。不同事务使用独立受信 worktree。
-- `CONSULT` 和其他事务共用全局执行槽位，咨询同时最多占 `Math.max(1, maxConcurrentTransactions - 1)` 个槽位。只读咨询遇到工作树不可用、启动失败或 runner 熔断时，控制面完成事务并释放租约。已分配资源进入原回收流程。持久 `Handoff` 以灰色知会卡报告失败原因和重新咨询指引，无需发起恢复审批。
+- `CONSULT` 和其他事务共用全局执行槽位，咨询同时最多占 `Math.max(1, maxConcurrentTransactions - 1)` 个槽位。只读咨询遇到工作树或入口 Skill 不可用、启动失败，或 runner 在提交完成前退出时，控制面完成事务并释放租约。升级前停在 `waiting-human` 的咨询也会走此终结流程，新咨询可立即派发。已分配资源进入回收流程。启动结果未知时，同一提交结算启动意图，并按冻结终端名与工作区登记回收任务。确认终端身份后沿用 Herdr 回收校验和工作树占用检查。持久 `Handoff` 以灰色知会卡报告失败原因和重新咨询指引。
 - 订阅命中后按本机运行记录、会话探测和 checkpoint 判定去向。临时离线保留绑定并退避。确认原终端退出时，新建 `hc` 终端，优先以 `pi --session <id>` 续接原 Pi session，保留事务、代际和请求 ID。原 session 丢失时，以冻结信封、Issue 或 PR 链接和已提交 checkpoint 启动新 Pi session，在同一 SQLite 事务内递增 `generation`、撤销旧能力并更新会话、订阅和未确认投递绑定。`hc` 连接不可用时立即停止恢复。只读咨询按失败终结协议呈现，写事务向 Discord 报告阻塞。
 - 对需恢复的执行或审查事务，缺少可用 checkpoint、旧 runner 状态不明或无法安全接管时，保留事件与原匹配，显示「等待恢复」。本机操作者通过回调监听端口的 `POST /v1/operator/transactions/retry` 提交 `transactionId`、当前 `generation`、`version` 和 `evidence`。配置 `web.operatorSecretRef` 后，该端点接受其对应的 Bearer 凭据。操作员凭据必须与 `web.secretRef` 对应的只读 viewer 凭据不同。带 `reconciled` 的恢复须先通过橙色卡审批并关联控制面签发的人工收据。操作员 Bearer 凭据仅验证调用身份。`reconciled` 是 JSON 对象，键为当前事务未结算的副作用 `key`，值为控制面签发的核实收据字符串。键和值均须包含非空白字符且不得含 NUL，长度上限分别为 256 和 8,000 个 UTF-16 代码单元，不符合时返回 `400 invalid_callback`。此映射只接受 `work` 和 `runner-launch` 类型的副作用。任何一项校验失败时整批回滚。审计记录保留操作身份、原阻塞状态及已对账收据。审查发布结果未知时，先按配置 App、仓、PR、SHA 和标识查询 GitHub。已发布则落盘实际 review ID，确认未发布且旧发布会话已停止才释放认领。等待审批的会话保留租约和投递绑定，审批决议在重新取得执行并发名额后推进。
 - 调用 `hc`、GitHub 或 Discord 前持久化副作用意图、稳定请求 ID 和对账线索。超时先查原会话、对象、head、review 记录或发送回执，再从已提交 checkpoint 继续。新 owner 接手前确认旧 runner 已失效，防止并发重复写入。已证明安全或有幂等保证的动作才重放。无法判明结果时保留原事务并 `escalate`，禁止盲重发。
