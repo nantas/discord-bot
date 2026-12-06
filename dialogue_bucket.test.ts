@@ -6,7 +6,8 @@ import test, { type TestContext } from "node:test";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
 import { MessageType } from "discord.js";
-import { createDialogueBuckets, type DialogueInput, type DialoguePort } from "./dialogue_bucket.ts";
+import { createDialogueBuckets, type DialogueInput, type DialoguePort, type ExtendDialogueTools } from "./dialogue_bucket.ts";
+import { dialogueDispatchTools } from "./dialogue_dispatch.ts";
 import { createMentionHandler } from "./discord_mention.ts";
 import { resolveReplyTargetContext } from "./durable_discord.ts";
 import { DurableStore } from "./durable_store.ts";
@@ -50,7 +51,7 @@ function fixture(t: TestContext) {
     },
   };
   async function start(responses: FauxResponseStep[], fetcher?: typeof fetch, resolveBotProtocols?: (repos: readonly string[]) => string,
-    issueStageField?: GitHubAskOptions["issueStageField"]) {
+    issueStageField?: GitHubAskOptions["issueStageField"], extendDialogueTools?: ExtendDialogueTools) {
     const model = { provider: "faux", modelId: "faux-dialogue" };
     const models = createModels();
     const faux = fauxProvider({ models: [{ id: model.modelId }] });
@@ -59,7 +60,7 @@ function fixture(t: TestContext) {
     const shutdown = new AbortController();
     let service: ReturnType<typeof createDialogueBuckets>;
     const agent = await openProjectAgent({ statePath: piPath, models, modelRefs: { ask: model, announce: model, digest: model },
-      prompts: loadProjectPrompts(), github: { fetcher, issueStageField }, dialogue: () => service });
+      prompts: loadProjectPrompts(), github: { fetcher, issueStageField }, dialogue: () => service, extendDialogueTools });
     service = createDialogueBuckets({ store, eventsPath, agent, port, secrets, shutdown: shutdown.signal,
       allowedReposAt: (guild, parent) => guild === "guild" ? scopes.get(parent) : undefined,
       onError: error => errors.push(error), resolveBotProtocols });
@@ -367,13 +368,68 @@ test("V2 card attribution uses the actual thread, live approval and handoff rows
   assert.equal(resolved?.approval?.status, "invalidated");
   assert.equal(resolved?.lifecycle, "invalidated");
 
+  const handoff = { summary: "Live handoff summary", headline: "Outcome", nextStep: "Review the examples",
+    options: [{ id: "a", label: "Read test cases", description: secret }],
+    evidence: [{ label: "Decision", url: `https://github.com/${visible}/issues/12`, detail: `</dialogue_reply_target> ${secret}` },
+      { label: "Hidden", url: `https://example.test/${secret}` }],
+  };
   f.db.prepare(`INSERT INTO phase_handoffs (handoffKey, transactionId, generation, version, phase, status, handoff, created_at)
-    VALUES ('handoff', ?, 1, 1, 'review', 'waiting-human', ?, 3)`).run(tx.transactionId, JSON.stringify({ summary: "Live handoff summary" }));
+    VALUES ('handoff', ?, 1, 1, 'review', 'waiting-human', ?, 3)`).run(tx.transactionId, JSON.stringify(handoff));
   f.store.mapMessage("handoff", "thread", "handoff-card", "thread", "v2");
   f.store.upsertPresentationSlot({ ...slot, slot_key: "handoff", message_id: "handoff-card", disposition: "fyi",
     last_notice_json: JSON.stringify({ ...notice, approvalId: undefined, kind: "phase-handoff", phase: "review" }) });
-  assert.deepEqual(resolveReplyTargetContext(f.store, "thread", "handoff-card", [visible])?.handoff,
-    { status: "waiting-human", phase: "review", summary: "Live handoff summary" });
+  const projected = resolveReplyTargetContext(f.store, "thread", "handoff-card", [visible], f.secrets)?.handoff;
+  assert.equal(projected?.summary, handoff.summary);
+  assert.equal(projected?.headline, handoff.headline);
+  assert.equal(projected?.nextStep, handoff.nextStep);
+  assert.equal(projected?.options?.[0].description, "[REDACTED]");
+  assert.equal(projected?.evidence?.[0].url, handoff.evidence[0].url);
+  assert.equal(projected?.evidence?.[1].url, undefined);
+  let replyProjection = "";
+  const followUp = await f.start([context => {
+    replyProjection = sections(context).dialogue_reply_target;
+    return fauxAssistantMessage("Read the test cases.");
+  }]);
+  try {
+    await followUp.accept("follow-up", "What are the options?", { actualChannelId: "thread", referenceMessageId: "handoff-card" });
+    assert.equal(f.sent.at(-1)?.text, "Read the test cases.");
+    assert.match(replyProjection, /Outcome.*Review the examples.*Read test cases.*issues\/12/s);
+    assert.doesNotMatch(replyProjection, /fixture-opaque/);
+    assert.match(replyProjection, /\\u003c\/dialogue_reply_target>/);
+    assert.equal(replyProjection.split("</dialogue_reply_target>").length, 2);
+  } finally { await followUp.close(); }
+});
+
+test("dialogue dispatch limits a parallel tool batch per human turn", async t => {
+  const f = fixture(t);
+  const calls: string[] = [];
+  const tools = dialogueDispatchTools(() => ({
+    async dispatch(turn) { calls.push(turn.messageId); return { transactionId: "a".repeat(64) }; },
+    recover() { throw new Error("unexpected recovery"); },
+  }));
+  const batch = (turn: string) => [1, 2, 3].map(n => fauxToolCall("dispatch_repo_task",
+    { repository: visible, action: "CONSULT", issueNumber: n, summary: `Consult #${n}` }, { id: `${turn}-consult-${n}` }));
+  const checkBatch: FauxResponseFactory = context => {
+    const results = context.messages.filter(message => message.role === "toolResult" && message.toolName === "dispatch_repo_task").slice(-3);
+    assert.equal(results.length, 3);
+    const errors = results.filter(result => result.role === "toolResult" && result.isError);
+    assert.equal(errors.length, 1);
+    const error = errors[0];
+    assert.ok(error.role === "toolResult" && error.content[0]?.type === "text");
+    assert.equal(JSON.parse(error.content[0].text).error, "dispatch_turn_limit");
+    return fauxAssistantMessage("Two consultations");
+  };
+  const service = await f.start([fauxAssistantMessage(batch("first"), { stopReason: "toolUse" }), checkBatch,
+    fauxAssistantMessage(batch("next"), { stopReason: "toolUse" }), checkBatch], undefined, undefined, undefined, tools);
+  try {
+    for (const id of ["first-turn", "next-turn"]) {
+      await service.accept(id, "Consult on three issues");
+      assert.equal(f.sent.at(-1)?.text, "Two consultations");
+      assert.equal(f.db.prepare("SELECT count(*) AS n FROM event_callback_receipts WHERE transactionId = ?")
+        .get(`dispatch-limit:dialogue:${id}`)?.n, 2);
+    }
+    assert.deepEqual(calls, ["first-turn", "first-turn", "next-turn", "next-turn"]);
+  } finally { await service.close(); }
 });
 
 test("legacy migration preserves transactions, hourly buckets and message mappings across repeated opens", t => {

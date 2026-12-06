@@ -55,7 +55,7 @@ function readSkillName() {
 }
 const skillName = resume ? undefined : readSkillName();
 const dispatch = { ...input.input, entrySkill: skill, repoRoot: input.repoRoot, baseBranch: input.baseBranch, resumed: resume };
-args.push("--", `${skillName ? `/skill:${skillName} ` : ""}${prompt}\n\n${JSON.stringify(dispatch, null, 2)}`);
+args.push("--", `${skillName ? `/skill:${skillName} ` : ""}${prompt}\n\n${JSON.stringify(dispatch, null, 2).replaceAll("<", "\\u003c")}`);
 const worker = spawn(input.piBin ?? "pi", args, { stdio: "inherit", env });
 const stop = new AbortController();
 const configuredGrace = Number(process.env.DURABLE_EXIT_GRACE_MS);

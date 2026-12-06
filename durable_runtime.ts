@@ -2,6 +2,7 @@ import { notifySummary, type PresentationSlot } from "./durable_notice.ts";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import type { BucketSecrets } from "./bucket_entries.ts";
 import type { EventBus } from "./event_bus.ts";
 import { GitHubObjectUnavailable, type ReadApprovalLifecycle, type ReadApprovalReviews, type ReadGitHubReview, type ReadPublishedReview, type ReadRelatedPullRequest, type ReconcileReviewPublication } from "./event_github.ts";
 import { isGitHubRef, isStale, stableKey, validDiscordDispatch, type DiscordDispatchEnvelope, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
@@ -9,7 +10,7 @@ import type { Delivery, RouteIntent, Target } from "./event_store.ts";
 import { type NativeConfig } from "./native_config.ts";
 import { gitWorktrees, worktreeCleanupBlockReasons, type WorktreeCleanupResult, type WorktreeProvider } from "./durable_worktree.ts";
 import type { EventPointer } from "./relay/pointer.ts";
-import { piSessionUnrecoverableExit, runnerName, type DurableRunner } from "./durable_runner.ts";
+import { parentHandoffContext, piSessionUnrecoverableExit, runnerName, type DurableRunner } from "./durable_runner.ts";
 import { approvalFingerprint, DurableError, DurableStore, type Approval, type ApprovalReply, type DiscordDispatchScope, type Effect, type PhaseHandoffRecord, type ReviewReconciliation, type Transaction } from "./durable_store.ts";
 
 export type DurablePresentation = {
@@ -19,6 +20,13 @@ export type DurablePresentation = {
   syncRetiredSlot?(slot: PresentationSlot, signal?: AbortSignal): Promise<void>;
   resolveBlocker?(slot: PresentationSlot, signal?: AbortSignal): Promise<void>;
   handoff?(tx: Transaction, item: PhaseHandoffRecord, signal?: AbortSignal): Promise<void>;
+};
+
+type DiscordDispatchResult = {
+  transactionId: string; action?: "CONSULT" | "EXEC"; approvalId?: string;
+  disposition?: "merged" | "invalidated" | "rejected" | "pending-approval" | "dispatched";
+  reused?: boolean; status?: Transaction["status"];
+  activeExecution?: { transactionId: string; action: Transaction["envelope"]["action"]; status: Transaction["status"]; phase: string };
 };
 
 export class DurableRuntime {
@@ -38,6 +46,7 @@ export class DurableRuntime {
   private readonly readRelated: ReadRelatedPullRequest;
   private readonly presentation: DurablePresentation;
   private readonly callbackUrl: string;
+  private readonly secrets: BucketSecrets;
   private tick?: Promise<void>;
   private cleanupTick?: Promise<void>;
   private readonly terminatingTerminals = new Set<string>();
@@ -47,14 +56,14 @@ export class DurableRuntime {
   private readonly sending = new Set<string>();
   private readonly stepping = new Set<string>();
 
-  constructor({ bus, config, runner, readObject, readRepositoryId, readReview, readApprovalReviews, readPublishedReview, reconcileReviewPublication, readLifecycle, readRelated, presentation, callbackUrl, store, owner, worktrees }: {
+  constructor({ bus, config, runner, readObject, readRepositoryId, readReview, readApprovalReviews, readPublishedReview, reconcileReviewPublication, readLifecycle, readRelated, presentation, callbackUrl, store, owner, worktrees, secrets = () => undefined }: {
     bus: EventBus; config: NativeConfig; runner: DurableRunner; readObject: ReadObject; readReview: ReadGitHubReview;
     readApprovalReviews?: ReadApprovalReviews;
     readRepositoryId?: DurableRuntime["readRepositoryId"];
     readLifecycle: ReadApprovalLifecycle; readRelated: ReadRelatedPullRequest; readPublishedReview: ReadPublishedReview;
     reconcileReviewPublication: ReconcileReviewPublication;
     presentation: DurablePresentation;
-    callbackUrl?: string; store?: DurableStore; owner?: string; worktrees?: WorktreeProvider;
+    callbackUrl?: string; store?: DurableStore; owner?: string; worktrees?: WorktreeProvider; secrets?: BucketSecrets;
   }) {
     this.owner = owner ?? randomUUID();
     this.bus = bus;
@@ -70,6 +79,7 @@ export class DurableRuntime {
     this.readLifecycle = readLifecycle;
     this.readRelated = readRelated;
     this.presentation = presentation;
+    this.secrets = secrets;
     this.callbackUrl = callbackUrl ?? `http://127.0.0.1:${config.global.callbackListener.port}`;
     this.store = store ?? new DurableStore(bus.store, { leaseMs: config.global.transaction.leaseSeconds * 1000,
       maxConcurrent: config.global.transaction.maxConcurrentTransactions });
@@ -77,7 +87,7 @@ export class DurableRuntime {
 
   workflow(tx: Transaction) { return this.config.workflows.get(tx.ref.repository.fullName); }
 
-  existingDiscordDispatch(transactionId: string, eventKey?: string) {
+  existingDiscordDispatch(transactionId: string, eventKey?: string): DiscordDispatchResult | undefined {
     const approval = this.store.approval(stableKey("discord-exec", transactionId, 1, 1));
     const merged = eventKey && this.store.supplementTarget(eventKey);
     if (merged) return { transactionId: merged, action: "EXEC" as const, disposition: "merged" as const,
@@ -85,12 +95,37 @@ export class DurableRuntime {
     if (approval?.scope === "discord-supplement") return { transactionId: approval.transactionId, action: "EXEC" as const,
       disposition: approval.invalidated ? "invalidated" : approval.receipt ? "rejected" : "pending-approval", approvalId: approval.approvalId };
     const tx = this.store.transaction(transactionId);
+    const reused = eventKey ? this.store.reusedConsult(eventKey) : undefined;
+    if (reused) return this.consultDispatchResult(reused, true);
     if (tx?.envelope.object.kind !== "discord_request") return;
+    if (tx.envelope.action === "CONSULT") return this.consultDispatchResult(tx, false);
     return { transactionId, ...(tx.envelope.object.issueNumber && { action: "EXEC" as const, disposition: "dispatched" as const }),
       ...(approval && { approvalId: approval.approvalId }) };
   }
 
-  dispatchDiscord(envelope: DiscordDispatchEnvelope, workflow: Workflow, scope: DiscordDispatchScope, needsApproval: boolean) {
+  private consultDispatchResult(tx: Transaction, reused: boolean) {
+    const target = this.consultObject(tx.envelope);
+    const active = target && this.store.activeObject(...target, false);
+    return { transactionId: tx.transactionId, reused, status: tx.status, action: "CONSULT" as const,
+      ...(active && { activeExecution: { transactionId: active.transactionId, action: active.envelope.action, status: active.status, phase: active.phase } }) };
+  }
+
+  private consultObject({ repository, object }: Transaction["envelope"]) {
+    if (object.kind !== "discord_request") return [repository, object.kind, object.number] as const;
+    if (object.issueNumber !== undefined) return [repository, "issue", object.issueNumber] as const;
+    if (object.pullRequestNumber !== undefined) return [repository, "pull_request", object.pullRequestNumber] as const;
+  }
+
+  private dispatchWorkspace(envelope: Transaction["envelope"], workflow: Workflow) {
+    try { return this.worktrees.path(workflow, envelope.transactionId); }
+    catch (error) {
+      if (envelope.action !== "CONSULT") throw error;
+      // A failed plan allocated no workspace. Admission and the terminal failure commit together.
+      return "";
+    }
+  }
+
+  dispatchDiscord(envelope: DiscordDispatchEnvelope, workflow: Workflow, scope: DiscordDispatchScope, needsApproval: boolean): DiscordDispatchResult {
     if (!validDiscordDispatch(envelope)) throw new DurableError(400, "invalid_discord_dispatch");
     if (workflow.repository !== envelope.repository || workflow.configRevision !== envelope.route.configRevision) {
       throw new DurableError(409, "workflow_binding_changed");
@@ -99,8 +134,16 @@ export class DurableRuntime {
       const { transactionId, event } = envelope;
       const previous = this.existingDiscordDispatch(transactionId, event.eventKey);
       if (previous) return previous;
+      if (envelope.action === "CONSULT") {
+        const target = this.consultObject(envelope);
+        const existing = target && this.store.activeObject(...target, true);
+        if (existing) {
+          this.store.recordConsultReuse(event.eventKey, existing.transactionId);
+          return this.consultDispatchResult(existing, true);
+        }
+      }
       const issueNumber = envelope.object.issueNumber;
-      const active = issueNumber === undefined ? undefined : this.store.activeIssue(workflow.repository, issueNumber);
+      const active = envelope.action === "EXEC" && issueNumber !== undefined ? this.store.activeIssue(workflow.repository, issueNumber) : undefined;
       if (active) {
         if (active.envelope.route.configRevision !== workflow.configRevision) throw new DurableError(409, "workflow_binding_changed");
         if (active.status === "waiting-approval" && this.store.pendingApproval(active.transactionId)?.scope === "discord-exec") {
@@ -109,7 +152,9 @@ export class DurableRuntime {
         if (needsApproval) this.store.openSupplementApproval(active, envelope, workflow.approval.approverGroup);
         else this.store.events.deliverDiscordIssue(active, envelope);
       } else {
-        const tx = this.store.admitDiscord(envelope, this.worktrees.path(workflow, transactionId), scope, needsApproval);
+        const workspace = this.dispatchWorkspace(envelope, workflow);
+        const tx = this.store.admitDiscord(envelope, workspace, scope, needsApproval);
+        if (!workspace) this.halt(tx, "worktree_unavailable");
         if (needsApproval) this.store.openControlApproval(tx, "discord-exec", issueNumber === undefined ? envelope.object.summary
           : `Issue #${issueNumber}\n${envelope.object.summary}`, workflow.approval.approverGroup);
       }
@@ -154,7 +199,7 @@ export class DurableRuntime {
 
   async relatedPullRequest(tx: Transaction, number: number, signal?: AbortSignal): Promise<ObjectRef> {
     const workflow = this.workflow(tx);
-    if (tx.role !== "execution" || !isGitHubRef(tx.ref) || tx.ref.object.kind !== "issue" || !workflow || workflow.configRevision !== tx.envelope.route.configRevision ||
+    if (tx.role !== "execution" || tx.envelope.action === "CONSULT" || !isGitHubRef(tx.ref) || tx.ref.object.kind !== "issue" || !workflow || workflow.configRevision !== tx.envelope.route.configRevision ||
       !await this.readRelated(tx.ref, number, workflow, signal)) throw new DurableError(403, "subscription_object_out_of_scope");
     const ref = { repository: tx.ref.repository, object: { kind: "pull_request" as const, number } };
     await this.readObject(ref, workflow, signal); // Confirms the numeric repository identity and target.
@@ -217,7 +262,7 @@ export class DurableRuntime {
       if (notifySummary(intent)) await this.presentation.notify(intent, workflow, signal);
       return;
     }
-    const workspace = this.worktrees.path(workflow, intent.envelope!.transactionId);
+    const workspace = this.dispatchWorkspace(intent.envelope!, workflow);
     let admitted = intent;
     if (!intent.state.scopeFingerprint) {
       // A route already frozen by #3 has the original object coordinates but no scope digest.
@@ -234,7 +279,8 @@ export class DurableRuntime {
         // Keep the GitHub route pending for live-object revalidation after Discord EXEC releases the Issue.
         throw new DurableError(409, "issue_exec_active");
       }
-      this.store.admit(admitted, workspace);
+      const tx = this.store.admit(admitted, workspace);
+      if (!workspace && tx.status === "queued") this.halt(tx, "worktree_unavailable");
       this.bus.store.finishRoute(intent.requestId, "complete");
     });
   }
@@ -253,7 +299,8 @@ export class DurableRuntime {
       return this.bus.store.staleDelivery(delivery.deliveryRequestId);
     }
     // The worker ACKs after durable acceptance and deduplicates by the original deliveryRequestId.
-    await this.sendBound(tx, delivery.deliveryRequestId, { type: "event-delivery", ...delivery }, signal);
+    const parentHandoff = "supplement" in delivery ? parentHandoffContext(this.store, delivery.supplement.object.parentTransactionId, this.secrets) : undefined;
+    await this.sendBound(tx, delivery.deliveryRequestId, { type: "event-delivery", ...delivery, parentHandoff }, signal);
   }
 
   private async sendBound(tx: Transaction, requestId: string, payload: object, signal?: AbortSignal) {
@@ -262,7 +309,7 @@ export class DurableRuntime {
     // A resend carries the same request ID and is safe for the worker's durable receiver.
     this.retryAfter.set(requestId, now + 15_000);
     this.sending.add(tx.transactionId);
-    try { await this.runner.send(tx.terminalName ?? tx.terminal, JSON.stringify(payload), signal); }
+    try { await this.runner.send(tx.terminalName ?? tx.terminal, JSON.stringify(payload).replaceAll("<", "\\u003c"), signal); }
     finally { this.sending.delete(tx.transactionId); }
   }
 
@@ -507,7 +554,8 @@ export class DurableRuntime {
           { reconciling: true, createdMs: found.createdMs });
       }
       this.halt(tx, found === "unavailable" ? "hc_unavailable" : `runner_launch_unknown:${pendingLaunch.key}`);
-      return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
+      if (tx.envelope.action !== "CONSULT") return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
+      return;
     }
     if (!tx.terminal) {
       if (!this.store.claim(tx, this.owner, { execution: true })) return;
@@ -529,7 +577,8 @@ export class DurableRuntime {
     if (probe === "offline") return this.store.deferProbe(tx, this.owner, this.store.now() + 15_000);
     if (probe === "unavailable" || probe === "unknown") {
       this.halt(tx, probe === "unavailable" ? "hc_unavailable" : `runner_status_unknown:${tx.terminal}`);
-      return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
+      if (tx.envelope.action !== "CONSULT") return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
+      return;
     }
     if (probe === "live") {
       if (this.store.recordedRunnerExit(tx)) return;
@@ -550,9 +599,10 @@ export class DurableRuntime {
       this.store.recordedRunnerExit(tx)?.exitCode;
     const unresolved = this.store.unresolvedEffects(tx.transactionId).find(({ kind }) => !["approval-delivery", "approval-revocation"].includes(kind));
     if (unresolved) return this.halt(tx, `side_effect_unknown:${unresolved.key}`, exitCode);
+    if (exitCode === undefined && tx.envelope.action === "CONSULT") return this.halt(tx, "runner_exited");
     const recovery = this.store.recordRunnerExit(tx, this.owner, exitCode);
     if (recovery === "blocked") return this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
-    if (recovery === "deferred" || !this.store.executionSlotAvailable(tx.transactionId)) return;
+    if (recovery === "deferred" || recovery === "completed" || !this.store.executionSlotAvailable(tx.transactionId)) return;
     if (!await this.checkWorktree(tx, workflow, false, signal)) return;
     const resume = recovery?.exitCode !== piSessionUnrecoverableExit && await this.runner.sessionExists(tx);
     // Recovery with no verified previous write boundary is unsafe once work started.
@@ -577,9 +627,14 @@ export class DurableRuntime {
     const { discord, magpie, relay, web, githubApps } = this.config.instance;
     const secretNames = [discord.secretRef, magpie.secretRef, relay.secretRef, web.secretRef, web.operatorSecretRef]
       .flatMap((ref) => ref?.startsWith("env:") ? [ref.slice(4)] : []);
+    const parentHandoff = tx.envelope.object.kind === "discord_request"
+      ? parentHandoffContext(this.store, tx.envelope.object.parentTransactionId, this.secrets) : undefined;
     const result = await this.runner.start({ tx, workflow, resume, token, name, callbackUrl: this.callbackUrl,
-      ghProfile: githubApps[workflow.identityProfiles[tx.role]].ghProfile, secretNames,
-      heartbeatSeconds: this.config.global.transaction.heartbeatSeconds }, signal);
+      ghProfile: githubApps[workflow.identityProfiles[tx.role]].ghProfile, secretNames, parentHandoff,
+      heartbeatSeconds: this.config.global.transaction.heartbeatSeconds }, signal).catch(error => {
+      if (signal?.aborted || tx.envelope.action !== "CONSULT") throw error;
+      return "unknown" as const;
+    });
     if (typeof result === "object") {
       if (this.terminatingTerminals.has(result.terminal)) return;
       return this.store.recordLaunch(tx, this.owner, key, name, result.terminal, { createdMs: result.createdMs });
@@ -588,7 +643,7 @@ export class DurableRuntime {
       this.halt(tx, result === "unavailable" ? "hc_unavailable" : `runner_launch_unknown:${key}`);
       if (result === "unavailable") this.store.finishEffect(key, JSON.stringify({ started: false, reason: "hc_unavailable" }));
     });
-    await this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
+    if (tx.envelope.action !== "CONSULT") await this.presentation.blocker(this.store.transaction(tx.transactionId)!, signal);
   }
 
   private async flushDecisions(tx: Transaction, signal?: AbortSignal) {
@@ -796,7 +851,8 @@ export class DurableRuntime {
     const workflow = this.workflow(tx);
     const number = tx.envelope.object.kind === "discord_request" ? tx.envelope.object.issueNumber
       : tx.envelope.object.kind === "issue" ? tx.envelope.object.number : undefined;
-    if (tx.status !== "completed" && workflow?.repository === request.repository && number !== undefined &&
+    if (tx.status !== "completed" && tx.envelope.action !== "CONSULT" && request.action === "EXEC" &&
+      workflow?.repository === request.repository && number !== undefined &&
       number === request.object.issueNumber && request.route.configRevision === workflow.configRevision &&
       tx.envelope.route.configRevision === workflow.configRevision) return workflow;
   }

@@ -18,8 +18,8 @@ import { approvalButtonDiagnostic, approvalButtons, approvalReceipt, createDurab
 import { formatHandoffFallback, parseHandoff, type Handoff } from "./durable_handoff.ts";
 import { isTrustedPathDirectory, openHcRunner, type DurableRunner, type RunnerLaunch, type RunnerProbe, type RunnerStart } from "./durable_runner.ts";
 import { DurableRuntime, type DurablePresentation } from "./durable_runtime.ts";
-import { DurableError, DurableStore } from "./durable_store.ts";
-import { gitWorktrees } from "./durable_worktree.ts";
+import { DurableError, DurableStore, type PhaseHandoffRecord } from "./durable_store.ts";
+import { gitWorktrees, type WorktreeProvider } from "./durable_worktree.ts";
 import { EventBus } from "./event_bus.ts";
 import { GitHubObjectUnavailable, createGitHubApprovalLifecycleReader, createGitHubApprovalReviewsReader, createGitHubRelatedPullRequestReader, createGitHubReviewReader, createReviewPublicationReconciler, type ReadApprovalReviews, type ReadGitHubReview, type ReconcileReviewPublication } from "./event_github.ts";
 import type { SequencedEvent } from "./event_relay.ts";
@@ -32,7 +32,8 @@ const issue = { repository, object: { kind: "issue", number: 12 } } as const;
 const pr = { repository, object: { kind: "pull_request", number: 29 } } as const;
 const head = "a".repeat(40);
 const time = "2026-01-01T15:59:55Z";
-const issueState: IssueState = { kind: "issue", state: "open", stage: "draft", labels: [], updatedAt: time };
+const issueState: IssueState = { kind: "issue", state: "open", stage: "ready", labels: ["type:tooling"], updatedAt: time };
+const consultIssueState: IssueState = { ...issueState, stage: "draft", labels: [] };
 const prState: PullRequestState = { kind: "pull_request", state: "open", headSha: head, draft: false, updatedAt: time, merged: false, closedAt: null };
 const guild = "42";
 const actor = { guildId: guild, id: "52", bot: false };
@@ -48,7 +49,7 @@ function pauseRead(context: TestContext) {
 }
 
 function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (folder: string, fallback: DurableRunner) => DurableRunner,
-  makePresentation?: (store: DurableStore, config: NativeConfig) => DurablePresentation) {
+  makePresentation?: (store: DurableStore, config: NativeConfig) => DurablePresentation, overrideWorktrees?: WorktreeProvider) {
   const folder = realpathSync(mkdtempSync(join(isolatedGit ? homedir() : tmpdir(), "durable-transactions-")));
   const path = join(folder, "events.sqlite3");
   const repoRoot = isolatedGit ? join(folder, "repo") : folder;
@@ -156,7 +157,8 @@ else if (args[0] === 'step') {
       if (failReview) throw new Error("review rate limit");
       await reviewRead?.(reviewId);
       return reviewById ? reviewById(reviewId) : review;
-    }, presentation: makePresentation?.(store, config) ?? presentation, worktrees: isolatedWorktrees ?? { path: () => folder, ensure: async () => {} } });
+    }, presentation: makePresentation?.(store, config) ?? presentation, secrets: () => ["fake-input-secret"],
+    worktrees: overrideWorktrees ?? isolatedWorktrees ?? { path: () => folder, ensure: async () => {} } });
     return runtime;
   }
   reopen();
@@ -949,6 +951,7 @@ test("retired action cards patch their original Discord message and retry durabl
           if (fail) {fail=false; throw new Error("lost PATCH acknowledgement");}
         },
       }));
+      f.issue = consultIssueState;
       const first = f.store.admit(f.intent(),f.folder);
       const retiredByPhase = scenario === "phase";
       f.store.phase(first,"signoff",retiredByPhase ? "running" : "completed","检查",null,null,{gate:"deploy",intent:"action",summary:"请操作"});
@@ -1020,6 +1023,7 @@ test("action inbox follows phase, daily handoff replacement and GitHub closure, 
   const f = fixture(context);
   const discord = fakeDiscord();
   const view = () => createDurablePresentation(f.store,f.config,discord.port);
+  f.issue = consultIssueState;
   const tx = f.store.admit(f.intent(),f.folder);
   assert.equal(tx.envelope.action,"CONSULT");
   const inbox = async () => {
@@ -2079,7 +2083,7 @@ test("an issue status webhook invalidates a pending approval only when its live 
 
   f.advance(1_000);
   const changedAt = new Date(f.now).toISOString();
-  f.issue = { ...issueState, stage: "ready", updatedAt: changedAt };
+  f.issue = { ...issueState, stage: "in-progress", updatedAt: changedAt };
   routeEvent(f, issue, "issues", "status_changed", { updatedAt: changedAt });
   assert.ok(f.now < pending.requestedAt + f.workflow.issue.stageSource.reconcileSeconds * 1_000);
   await consume(f);
@@ -3097,6 +3101,183 @@ test("daily mode keeps GitHub issue and pull request cards in the broadcast thre
     assert.equal(card.channel, "thread-message-1");
     assert.ok(!("message_reference" in card.payload));
   }
+});
+
+test("object CONSULT reuses GitHub and Discord consultations and coexists with waiting EXEC", async t => {
+  const f = fixture(t);
+  f.issue = consultIssueState;
+  const webhook = f.intent();
+  await f.runtime.dispatch(webhook, f.workflow);
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const nextTurn = (messageId: string, author = actor.id) => ({ ...dialogueTurn([repository.fullName], author), messageId });
+  const args = { repository: repository.fullName, summary: "How should we proceed?", issueNumber: 12 };
+  const existingConsult = { transactionId: webhook.envelope!.transactionId, reused: true, status: "queued", action: "CONSULT" };
+  assert.deepEqual(await service.dispatch(nextTurn("901"), { ...args, action: "CONSULT" }), existingConsult);
+  const exec = await service.dispatch(nextTurn("902", "63"), { ...args, action: "EXEC" });
+  assert.ok(exec.approvalId);
+  assert.notEqual(exec.transactionId, existingConsult.transactionId);
+  assert.equal(f.store.hasPendingSupplement(existingConsult.transactionId), false);
+  const activeExecution = { transactionId: exec.transactionId, action: "EXEC", status: "waiting-approval", phase: "dispatch" };
+  assert.deepEqual(await service.dispatch(nextTurn("903"), { ...args, action: "CONSULT" }), { ...existingConsult, activeExecution });
+  f.store.phase(f.store.transaction(existingConsult.transactionId)!, "Done", "completed", "Complete", null, null);
+  assert.deepEqual(await service.dispatch(nextTurn("901"), { ...args, action: "CONSULT" }),
+    { ...existingConsult, status: "completed", activeExecution }, "retry retains the reused transaction after completion");
+  const fresh = await service.dispatch(nextTurn("904"), { ...args, action: "CONSULT" });
+  assert.notEqual(fresh.transactionId, existingConsult.transactionId);
+  assert.deepEqual(fresh, { transactionId: fresh.transactionId, reused: false, status: "queued", action: "CONSULT", activeExecution });
+  assert.deepEqual(await service.dispatch(nextTurn("905"), { ...args, action: "CONSULT" }), { ...fresh, reused: true });
+  const prReview = f.intent(pr, "review-pr");
+  await f.runtime.dispatch(prReview, f.workflow);
+  const prArgs = { repository: repository.fullName, action: "CONSULT", summary: "Check the proposed architecture", pullRequestNumber: 29 };
+  const prConsult = await service.dispatch(nextTurn("906"), prArgs);
+  assert.deepEqual(prConsult.activeExecution, { transactionId: prReview.envelope!.transactionId, action: "REVIEW", status: "queued", phase: "dispatch" });
+  assert.deepEqual(await service.dispatch(nextTurn("907"), prArgs), { ...prConsult, reused: true });
+  assert.notEqual(prConsult.transactionId, fresh.transactionId);
+  await assert.rejects(service.dispatch(nextTurn("908"), { ...prArgs, issueNumber: 29 }), /ambiguous_consult_target/);
+  await assert.rejects(service.dispatch(nextTurn("908"), { ...prArgs, action: "EXEC" }), /invalid_review_target/);
+  await assert.rejects(service.dispatch(nextTurn("908"), { ...args, action: "REVIEW" }), /invalid_exec_target/);
+});
+
+test("a GitHub EXEC route proceeds while the same object's Discord CONSULT is active", async t => {
+  const f = fixture(t);
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const consult = await service.dispatch(dialogueTurn(), { repository: repository.fullName, issueNumber: 12, action: "CONSULT", summary: "Read the current design" });
+  await f.runtime.processOnce();
+  f.events.push({ sequence: 1, receivedAt: time, deliveryId: "issue-ready", event: "issues", action: "opened", ...issue });
+  await f.bus.pullOnce();
+  await f.bus.processOnce();
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(consult.transactionId)?.status, "running");
+  assert.equal(f.store.hasPendingSupplement(consult.transactionId), false);
+  const exec = f.store.activeIssue(repository.fullName, 12)!;
+  assert.equal(exec.envelope.action, "EXEC");
+  assert.equal(exec.envelope.object.kind, "issue");
+  assert.equal(exec.status, "running");
+});
+
+test("same-Issue GitHub EXEC and CONSULT handoffs keep distinct Discord slots", async t => {
+  const f = fixture(t);
+  const discord = fakeDiscord();
+  const view = createDurablePresentation(f.store, f.config, discord.port);
+  const exec = f.store.admit(f.intent(), f.folder);
+  f.issue = consultIssueState;
+  const consult = f.store.admit(f.intent(issue, "consult"), f.folder);
+  for (const [tx, summary, intent] of [[exec, "Execution in progress", "action"], [consult, "Consultation findings", "info"]] as const) {
+    f.store.phase(tx, "Analysis", "running", summary, null, null, { summary, intent });
+    await view.handoff!(f.store.transaction(tx.transactionId)!, f.store.phaseHandoff(tx.transactionId)!);
+  }
+  const slots = f.store.listOpenPresentationSlots("parent-channel");
+  assert.equal(slots.length, 2);
+  assert.deepEqual(slots.map(slot => JSON.parse(slot.last_notice_json).summary).sort(), ["Consultation findings", "Execution in progress"]);
+});
+
+test("CONSULT leases preserve an execution slot and start the next queued consultation when released", async t => {
+  const f = fixture(t);
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const consult = (issueNumber: number) => service.dispatch(dialogueTurn(),
+    { repository: repository.fullName, issueNumber, action: "CONSULT", summary: `Investigate #${issueNumber}` });
+  const [first, next] = [await consult(12), await consult(13)];
+  const exec = await service.dispatch(dialogueTurn(), { repository: repository.fullName, issueNumber: 12, action: "EXEC", summary: "Implement it" });
+  await f.runtime.processOnce();
+  assert.deepEqual(f.launches.map(({ tx }) => tx.transactionId).sort(), [first.transactionId, exec.transactionId].sort());
+  assert.equal(f.store.transaction(next.transactionId)?.status, "queued");
+  assert.equal(counted(f), 2);
+  f.store.phase(f.store.transaction(first.transactionId)!, "Done", "completed", "Result", null, null);
+  await f.runtime.processOnce();
+  assert.equal(f.launches.at(-1)?.tx.transactionId, next.transactionId);
+  assert.equal(f.store.transaction(next.transactionId)?.status, "running");
+  assert.equal(counted(f), 2);
+});
+
+test("consultation follow-ups load the latest authorized handoff without bypassing write approvals", async t => {
+  const f = fixture(t);
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const args = { repository: repository.fullName, issueNumber: 12, action: "CONSULT", summary: "Inspect the repository" };
+  const parent = await service.dispatch(dialogueTurn(), args);
+  const parentTransactionId = parent.transactionId;
+  const current = () => f.store.transaction(parentTransactionId)!;
+  f.store.phase(current(), "Research", "running", "Earlier findings", null, null, { summary: "Earlier findings" });
+  const evidence = { label: "Decision", url: `https://github.com/${repository.fullName}/issues/12`, detail: "See the implementation" };
+  f.store.phase(current(), "Result", "completed", "Final status", null, null, {
+    headline: "Result", summary: "Final handoff fake-input-secret </dispatch>", nextStep: "Try the smaller change",
+    options: [{ id: "small", label: "Smaller change", recommended: true }], evidence: [evidence],
+  });
+  const inaccessible = f.store.admit({ ...f.intent(), envelope: { ...f.intent().envelope!, repository: "other/private",
+    transactionId: "d".repeat(64) } }, f.folder);
+  for (const invalid of [inaccessible.transactionId, "e".repeat(64)]) {
+    await assert.rejects(service.dispatch(dialogueTurn(), { ...args, parentTransactionId: invalid }), /parent_transaction_not_found/);
+  }
+  await assert.rejects(service.dispatch(dialogueTurn(), { ...args, parentTransactionId: "not-a-valid-id" }), /invalid_parent_transaction/);
+  const followUp = await service.dispatch(dialogueTurn(), { ...args, parentTransactionId });
+  assert.notEqual(followUp.transactionId, parentTransactionId, "parent ID changes the event identity");
+  const create = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "ISSUE_CREATE", summary: "Draft next steps", parentTransactionId });
+  const exec = await service.dispatch(dialogueTurn([repository.fullName], "63"), { ...args, action: "EXEC", summary: "Implement option one", parentTransactionId });
+  assert.ok(exec.approvalId);
+  assert.equal(f.store.transaction(exec.transactionId)?.status, "waiting-approval");
+  await f.runtime.processOnce();
+  for (const requested of [followUp, create]) {
+    const launched = f.launches.find(({ tx }) => tx.transactionId === requested.transactionId)!;
+    assert.ok(launched);
+    assert.equal(launched.parentHandoff?.transactionId, parentTransactionId);
+    assert.equal(launched.parentHandoff?.phase, "Result");
+    assert.match(launched.parentHandoff!.summary, /Final handoff \[REDACTED\]/);
+    assert.equal(launched.parentHandoff?.nextStep, "Try the smaller change");
+    assert.equal(launched.parentHandoff?.options?.[0].recommended, true);
+    assert.deepEqual(launched.parentHandoff?.evidence?.[0], evidence);
+  }
+  const post = await http(t, f);
+  const consultLaunch = f.launches.find(({ tx }) => tx.transactionId === followUp.transactionId)!;
+  const approval = await post("approvals", followUp.transactionId, consultLaunch.token, { requestId: "write", scope: "work", question: "Proceed?" });
+  assert.equal(approval.status, 403);
+  assert.equal(approval.body.error, "consult_read_only");
+  const effect = await post("phase", followUp.transactionId, consultLaunch.token,
+    { requestId: "effect", effect: { key: `work:${followUp.transactionId}:write`, target: "Issue" } });
+  assert.equal(effect.status, 403);
+  await f.runtime.discordReply(exec.approvalId!, 1, actor, { decision: "approve", evidence: "discord:consult-to-exec" });
+  f.store.phase(f.store.transaction(create.transactionId)!, "Done", "completed", "Draft finished", null, null);
+  await f.runtime.processOnce();
+  assert.equal(f.launches.find(({ tx }) => tx.transactionId === exec.transactionId)?.parentHandoff?.transactionId, parentTransactionId);
+});
+
+test("CONSULT failures complete with durable FYI handoffs and release runner resources", async t => {
+  for (const mode of ["planning", "worktree", "launch", "circuit"] as const) await t.test(mode, async child => {
+    const handoffs: PhaseHandoffRecord[] = [];
+    const f = fixture(child, false, undefined, () => ({
+      notify: async () => assert.fail("unexpected announcement"), approval: async () => assert.fail("unexpected approval"),
+      blocker: async () => assert.fail("unexpected recovery blocker"), handoff: async (_, item) => { handoffs.push(item); },
+    }), {
+      path() { if (mode === "planning") throw new Error("fixture_plan_failed"); return "/fixture/worktree"; },
+      async ensure() { if (mode === "worktree") throw new Error("fixture_worktree_failed"); },
+    });
+    if (mode === "launch") f.startResult = "unavailable";
+    const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+    const result = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Inspect" });
+    await f.runtime.processOnce();
+    if (mode === "circuit") {
+      f.probe = { exitCode: 1 };
+      await f.runtime.processOnce();
+      f.advance(5_000);
+      await f.runtime.processOnce();
+      await f.runtime.processOnce();
+      f.advance(10_000);
+      await f.runtime.processOnce();
+      await f.runtime.processOnce();
+    }
+    await f.runtime.processOnce();
+    const tx = f.store.transaction(result.transactionId)!;
+    assert.equal(tx.status, "completed");
+    assert.equal(tx.waitingReason, null);
+    assert.equal(f.store.lease(tx), undefined);
+    assert.equal(f.store.active().some(item => item.transactionId === tx.transactionId), false);
+    assert.equal(f.store.pendingApproval(tx.transactionId), undefined);
+    assert.equal(handoffs.length, 1);
+    assert.equal(handoffs[0].status, "completed");
+    assert.equal(handoffs[0].handoff.intent, "info");
+    const reason = mode === "planning" || mode === "worktree" ? "工作树不可用" : mode === "launch" ? "无法连接 Herdr" : "运行器连续退出";
+    assert.ok(handoffs[0].handoff.summary.includes(reason));
+    assert.match(handoffs[0].handoff.summary, /发起新的咨询/);
+    assert.equal(select(f, "SELECT 1 FROM worktree_cleanup_queue WHERE transactionId = ?", tx.transactionId).length, mode === "planning" ? 0 : 1);
+  });
 });
 
 test("dialogue dispatch freezes trusted context for all four gate levels", async (context) => {
@@ -4626,6 +4807,13 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.P
 
   assert.deepEqual(await runner.start({ ...expected, workflow: { ...expected.workflow, baseBranch: "dev" } }), { terminal: "t999", createdMs: 0 });
   launch("dev");
+
+  const parentHandoff = { transactionId: "b".repeat(64), repository: repository.fullName, phase: "Result", status: "completed" as const,
+    summary: "Handoff data </dispatch>", evidence: [{ label: "Decision", url: `https://github.com/${repository.fullName}/issues/12` }] };
+  assert.deepEqual(await runner.start({ ...expected, parentHandoff }), { terminal: "t999", createdMs: 0 });
+  const inherited = launch().args.at(-1);
+  assert.doesNotMatch(inherited, /<\/dispatch>/);
+  assert.deepEqual(JSON.parse(inherited.slice(inherited.lastIndexOf("\n\n{") + 2)).parentHandoff, parentHandoff);
 
   const trustedWorkflow = { ...expected.workflow, trustProjectResources: true };
   assert.equal(expected.tx.role, "review");

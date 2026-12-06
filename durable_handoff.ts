@@ -1,3 +1,5 @@
+import { redactBucketText, truncateUtf8, type BucketSecrets } from "./bucket_entries.ts";
+
 export type HandoffOption = { id: string; label: string; description?: string; recommended?: boolean };
 export type HandoffEvidence = { label: string; url?: string; detail?: string };
 export type Handoff = {
@@ -45,6 +47,30 @@ export function parseHandoff(value: unknown): Handoff | undefined {
     ![...options].every(option) || new Set(options.map(({ id }) => id)).size !== options.length)) return;
   if (links !== undefined && (!Array.isArray(links) || links.length > 10 || ![...links].every(evidence))) return;
   return value as Handoff;
+}
+
+export function projectHandoffContext(handoff: Handoff, secrets: ReturnType<BucketSecrets>): Pick<Handoff, "summary" | "headline" | "nextStep" | "options" | "evidence"> {
+  const clean = (value: string | undefined, bytes: number) => value === undefined ? undefined
+    : truncateUtf8(redactBucketText(value, secrets), bytes);
+  const projected = {
+    summary: clean(handoff.summary, 2_000)!,
+    ...(handoff.headline !== undefined && { headline: clean(handoff.headline, 420) }),
+    ...(handoff.nextStep !== undefined && { nextStep: clean(handoff.nextStep, 720) }),
+    ...(handoff.options && { options: handoff.options.map(({ id, label, description, recommended }) => ({
+      id: clean(id, 96)!, label: clean(label, 200)!, description: clean(description, 420), recommended,
+    })) }),
+    ...(handoff.evidence && { evidence: handoff.evidence.map(({ label, detail, url }) => ({
+      label: clean(label, 300)!, detail: clean(detail, 600),
+      // Only complete, unchanged HTTPS URLs may be cited. Omit URLs that contain sensitive text.
+      url: url && url.length <= 1_200 && /^https:\/\/[^\s<>\\]+$/u.test(url) && URL.canParse(url) &&
+        !new URL(url).username && !new URL(url).password && redactBucketText(url, secrets) === url ? url : undefined,
+    })) }),
+  };
+  const size = () => Buffer.byteLength(JSON.stringify(projected).replaceAll("<", "\\u003c"));
+  while (size() > 12 * 1024 && projected.evidence?.length) projected.evidence.pop();
+  while (size() > 12 * 1024 && projected.options?.length) projected.options.pop();
+  if (size() > 12 * 1024) projected.summary = truncateUtf8(projected.summary, 800);
+  return projected;
 }
 
 export function truncateHandoffText(value: string, limit: number, suffix = "") {

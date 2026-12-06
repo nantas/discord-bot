@@ -33,22 +33,34 @@ export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: Proto
     }
   }
   return {
-    async dispatch(turn: Turn, { repository: originName, targetRepository, action, summary, pullRequestNumber, issueNumber }: Record<string, unknown>) {
+    async dispatch(turn: Turn, { repository: originName, targetRepository, action, summary, pullRequestNumber, issueNumber,
+      parentTransactionId }: Record<string, unknown>) {
       verifyTurn(turn);
       const origin = config.workflows.get(repository(originName));
       if (!origin || !turn.allowedRepos.includes(origin.repository)) throw new DurableError(403, "repository_out_of_scope");
       if (!actions.includes(action as DiscordDispatchAction)) throw new DurableError(400, "invalid_dispatch_action");
       const selected = action as DiscordDispatchAction;
-      if (pullRequestNumber !== undefined && (selected !== "REVIEW" || typeof pullRequestNumber !== "number" ||
+      if (pullRequestNumber !== undefined && (selected !== "REVIEW" && selected !== "CONSULT" || typeof pullRequestNumber !== "number" ||
         !Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1)) throw new DurableError(400, "invalid_review_target");
-      if (issueNumber !== undefined && (selected !== "EXEC" || typeof issueNumber !== "number" ||
+      if (issueNumber !== undefined && (selected !== "EXEC" && selected !== "CONSULT" || typeof issueNumber !== "number" ||
         !Number.isSafeInteger(issueNumber) || issueNumber < 1)) throw new DurableError(400, "invalid_exec_target");
+      if (issueNumber !== undefined && pullRequestNumber !== undefined) throw new DurableError(400, "ambiguous_consult_target");
+      if (parentTransactionId !== undefined) {
+        if (typeof parentTransactionId !== "string" || !/^[a-f0-9]{64}$/.test(parentTransactionId)) {
+          throw new DurableError(400, "invalid_parent_transaction");
+        }
+        const parent = runtime.store.transaction(parentTransactionId);
+        if (!parent || !turn.allowedRepos.includes(parent.ref.repository.fullName)) throw new DurableError(404, "parent_transaction_not_found");
+        if (!parent.summary.trim() && !runtime.store.phaseHandoff(parentTransactionId)) {
+          throw new DurableError(409, "parent_transaction_has_no_context");
+        }
+      }
       const repliedIssue = selected === "EXEC" && turn.referenceMessageId
         ? resolveReplyTargetContext(runtime.store, turn.channelId, turn.referenceMessageId, turn.allowedRepos)?.createdIssue : undefined;
       if (repliedIssue && (repliedIssue.repository !== origin.repository || issueNumber !== undefined && issueNumber !== repliedIssue.issueNumber)) {
         throw new DurableError(403, "reply_issue_target_mismatch");
       }
-      const execIssue = repliedIssue?.issueNumber ?? issueNumber;
+      const targetIssue = repliedIssue?.issueNumber ?? issueNumber;
       const scopeSummary = requestText(summary);
       let workflow = origin;
       let issueTargetRepository: string | undefined;
@@ -65,7 +77,8 @@ export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: Proto
         originatingConfigRevision: origin.configRevision, issueTargetRepository, pullRequestNumber: pullRequestNumber as number | undefined };
       const eventKey = stableKey("discord-request", guildId, parentChannelId, channelId, messageId, authorId,
         origin.repository, workflow.repository, issueTargetRepository ?? null, scope.pullRequestNumber ?? null, selected, scopeSummary,
-        ...(execIssue === undefined ? [] : [execIssue]));
+        ...(targetIssue === undefined ? [] : [targetIssue]),
+        ...(parentTransactionId === undefined ? [] : [parentTransactionId]));
       const transactionId = stableKey("transaction", eventKey);
       const needsApproval = selected === "EXEC" && !config.instance.approverGroups[workflow.approval.approverGroup]?.discordUserIds.includes(authorId);
       const existing = runtime.existingDiscordDispatch(transactionId, eventKey);
@@ -78,13 +91,15 @@ export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: Proto
         object: { kind: "discord_request" as const, summary: scopeSummary, targetRepository: workflow.repository,
           requester: { discordUserId: authorId, authorizationReceipt: receipt },
           sourceMessageUrl: `https://discord.com/channels/${guildId}/${channelId}/${messageId}`, protocolRevision: protocol.protocolRevision,
-          ...(execIssue !== undefined && { issueNumber: execIssue }) },
+          ...(targetIssue !== undefined && { issueNumber: targetIssue }),
+          ...(selected === "CONSULT" && pullRequestNumber !== undefined && { pullRequestNumber }),
+          ...(parentTransactionId !== undefined && { parentTransactionId }) },
         route: { configRevision: workflow.configRevision },
         event: { deliveryId: messageId, eventKey, name: "discord_request", action: selected },
         authorization: needsApproval ? { source: "approval" as const, evidenceRef: stableKey("discord-exec", transactionId, 1, 1) }
           : { source: "repository-policy" as const, evidenceRef: receipt },
         description: selected === "ISSUE_CREATE" ? `为 ${issueTargetRepository} 起草 Issue 并提交明确的草案审批。\n${scopeSummary}`
-          : `${workflow.actions[selected]}\n${scope.pullRequestNumber ? `PR #${scope.pullRequestNumber}\n` : ""}${execIssue ? `Issue #${execIssue}\n` : ""}${scopeSummary}`,
+          : `${workflow.actions[selected]}\n${scope.pullRequestNumber ? `PR #${scope.pullRequestNumber}\n` : ""}${targetIssue ? `Issue #${targetIssue}\n` : ""}${scopeSummary}`,
       };
       const envelope: DiscordDispatchEnvelope = selected === "REVIEW" ? { ...data, action: selected, role: "review" }
         : { ...data, action: selected, role: "execution" };
@@ -102,17 +117,23 @@ export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: Proto
 export function dialogueDispatchTools(service: () => ReturnType<typeof dialogueDispatch> | undefined): ExtendDialogueTools {
   return resolveScope => [
     defineTool({
-      name: "dispatch_repo_task", description: "在频道授权范围内提交仓库任务。建单可指定发起工作流白名单中的目标仓。返回事务与可能的前置审批 ID。",
+      name: "dispatch_repo_task", description: "在频道授权范围内派发仓库任务。用只读 CONSULT 委托目标仓专家查阅代码、设计或决策记录，核实冲突并给出推进建议。用 parentTransactionId 承接已授权事务的交接。建单可指定发起工作流白名单中的目标仓。每个人类回合最多派发两次。返回事务与可能的前置审批 ID。",
       parameters: { type: "object", additionalProperties: false, required: ["repository", "action", "summary"], properties: {
         repository: { type: "string" }, action: { enum: actions }, summary: { type: "string", maxLength: 1000 }, targetRepository: { type: "string" },
-        pullRequestNumber: { type: "integer", minimum: 1, description: "REVIEW 明确指定的原生审查目标。" },
-        issueNumber: { type: "integer", minimum: 1, description: "EXEC 指定的 Issue 编号。回复建单完成卡时使用该卡 Issue。" },
+        pullRequestNumber: { type: "integer", minimum: 1, description: "REVIEW 或 CONSULT 的 PR 编号。" },
+        issueNumber: { type: "integer", minimum: 1, description: "EXEC 或 CONSULT 的 Issue 编号。回复建单完成卡时使用该卡 Issue。" },
+        parentTransactionId: { type: "string", pattern: "^[a-f0-9]{64}$", description: "已授权且有上下文可继承的前序事务 ID。" },
       } }, replay: "safe", callers: ["model"],
       async execute(args, api, context) {
         try {
           const turn = await resolveScope(api, context, "dispatch_repo_task");
           const dispatcher = service();
-          if (turn && dispatcher) return { output: [{ type: "text", text: JSON.stringify(await dispatcher.dispatch(turn, args as Record<string, unknown>)) }] };
+          if (turn && dispatcher) {
+            if (!turn.reserveDispatch()) return { isError: true, output: [{ type: "text", text: JSON.stringify({
+              error: "dispatch_turn_limit", limit: 2, message: "当前人类回合已达到两次派发上限。请在下一条消息中继续。",
+            }) }] };
+            return { output: [{ type: "text", text: JSON.stringify(await dispatcher.dispatch(turn, args as Record<string, unknown>)) }] };
+          }
         } catch (error) {
           if (error instanceof DurableError) return { isError: true, output: [{ type: "text", text: error.message }] };
         }

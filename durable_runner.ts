@@ -5,14 +5,27 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep 
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { stableKey, type Workflow } from "./event_router.ts";
-import type { Transaction } from "./durable_store.ts";
+import { redactBucketText, truncateUtf8, type BucketSecrets } from "./bucket_entries.ts";
+import { projectHandoffContext } from "./durable_handoff.ts";
+import type { DurableStore, Transaction } from "./durable_store.ts";
 
 export type RunnerProbe = "live" | "offline" | "exited" | "session-unrecoverable" | "unavailable" | "unknown" | { exitCode: number };
 export type RunnerStart = { terminal: string; createdMs?: number } | "unavailable" | "unknown";
 export type RunnerLaunch = {
   tx: Transaction; workflow: Workflow; name: string; resume: boolean; token: string; callbackUrl: string; heartbeatSeconds: number;
   ghProfile: string; secretNames: readonly string[];
+  parentHandoff?: ReturnType<typeof parentHandoffContext>;
 };
+
+export function parentHandoffContext(store: DurableStore, transactionId: string | undefined, secrets: BucketSecrets) {
+  const parent = transactionId && store.transaction(transactionId);
+  if (!parent) return;
+  const item = store.phaseHandoff(parent.transactionId);
+  const credentials = secrets();
+  const handoff = projectHandoffContext(item?.handoff ?? { summary: parent.summary }, credentials);
+  return { transactionId: parent.transactionId, repository: parent.ref.repository.fullName, status: item?.status ?? parent.status,
+    phase: truncateUtf8(redactBucketText(item?.phase ?? parent.phase, credentials), 300), ...handoff };
+}
 export type RunnerCleanupTarget = { terminal: string; terminalName: string | null; terminalCreatedMs: number | null; workspace: string };
 export type RunnerCleanupObservation = { state: "live" | "finished"; name?: string; createdMs?: number };
 type RunnerCleanupOptions = { signal?: AbortSignal; authorize?: (observed: RunnerCleanupObservation) => boolean };
@@ -237,7 +250,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       return terminal ? { terminal: terminal.address, createdMs: terminalCreatedMs(terminal.created_ms) } : "absent";
     },
     async start(input, signal) {
-      const { tx, name, resume, workflow, token, callbackUrl, heartbeatSeconds, ghProfile, secretNames } = input;
+      const { tx, name, resume, workflow, token, callbackUrl, heartbeatSeconds, ghProfile, secretNames, parentHandoff } = input;
       const list = await terminals(signal);
       if (!Array.isArray(list)) return list === "unavailable" ? list : "unknown";
       const directory = sessionDir(tx);
@@ -252,7 +265,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
         role: tx.role, transactionId: tx.transactionId, directory, piSession: tx.piSession, workspace: tx.workspace,
         resume, skill: workflow.entrySkill, repoRoot: workflow.repoRoot, baseBranch: workflow.baseBranch, trustProjectResources,
         ghProfile, secretNames, piBin: piExecutable(paths), path: paths.join(delimiter),
-        input: { envelope: tx.envelope, objectUrl, checkpoint: tx.checkpoint } }), { mode: 0o600, flag: "wx" });
+        input: { envelope: tx.envelope, objectUrl, checkpoint: tx.checkpoint, parentHandoff } }), { mode: 0o600, flag: "wx" });
       try {
         const output = await hc(["run", "--json", "--bg", "--name", name, "--cwd", tx.workspace, "--no-parent", "--no-notify", "--",
           process.execPath, launcher, file], signal);
