@@ -262,26 +262,75 @@ test("authorized GitHub calls fail before fetching when redaction configuration 
   assert.deepEqual(f.requests, []);
 });
 
-test("list_issues redacts credentials rotated during both the issue list and Stage requests", async () => {
-  const listCredential = "synthetic-list-credential";
-  const stageCredential = "synthetic-stage-credential";
-  const titlePadding = "x".repeat(218);
+test("list_issues redacts a credential learned during Stage lookup before truncating the title", async () => {
+  const marker = "synthetic-rotation-marker";
+  const padding = "x".repeat(240 - marker.length);
   let currentSecrets = [secret];
   const f = fixture(async input => {
     if (new URL(String(input)).pathname.endsWith("/issue-field-values")) {
+      currentSecrets = [secret, marker];
+      return Response.json([field(marker)]);
+    }
+    return Response.json([{ ...issue(1), title: `${padding} ${marker}` }]);
+  }, { issueStageField: () => "Workflow Stage" }, () => currentSecrets);
+
+  const { data } = read(await f.call("list_issues", { repo }));
+  assert.equal(f.requests.length, 2);
+  assert.doesNotMatch(data.items[0].title, /synthetic-rotation-mark/);
+  assert.equal(data.items[0].title, `${padding} [REDACTED]`);
+  assert.equal(data.items[0].stage, "[REDACTED]");
+});
+
+test("list_issues retains every credential observed across issue list and Stage requests", async () => {
+  const initialCredential = "initial-secret";
+  const listCredential = "list-secret";
+  const stageCredential = "stage-secret";
+  const titlePadding = "x".repeat(218);
+  let currentSecrets = [initialCredential];
+  const f = fixture(async input => {
+    if (new URL(String(input)).pathname.endsWith("/issue-field-values")) {
       currentSecrets = [stageCredential];
-      return Response.json([field(`${secret} ${stageCredential}`)]);
+      return Response.json([field(`${initialCredential} ${listCredential} ${stageCredential}`)]);
     }
     currentSecrets = [listCredential];
-    return Response.json([{ ...issue(1), title: `${secret} ${titlePadding} ${listCredential}`, user: { login: stageCredential } }]);
+    return Response.json([{ ...issue(1), title: `${initialCredential} ${titlePadding} ${listCredential}`, user: { login: stageCredential } }]);
   }, { issueStageField: () => "Workflow Stage" }, () => currentSecrets);
 
   const { data, raw } = read(await f.call("list_issues", { repo }));
   assert.equal(f.requests.length, 2);
   assert.equal(data.items[0].title, `[REDACTED] ${titlePadding} [REDACTED]`);
   assert.equal(data.items[0].author, "[REDACTED]");
-  assert.equal(data.items[0].stage, "[REDACTED] [REDACTED]");
-  for (const credential of [secret, listCredential, stageCredential]) assert.ok(!raw.includes(credential));
+  assert.equal(data.items[0].stage, "[REDACTED] [REDACTED] [REDACTED]");
+  assert.doesNotMatch(raw, /initial-secret|list-secret|stage-secret/);
+});
+
+test("get_issue retains secrets observed while reading each page of Stage data", async () => {
+  const headerCredential = "stage-header-secret";
+  const bodyCredential = "stage-body-secret";
+  let currentSecrets = [secret];
+  const f = fixture(async input => {
+    const url = new URL(String(input));
+    if (!url.pathname.endsWith("/issue-field-values")) {
+      return Response.json({ ...issue(1), body: `${headerCredential} ${bodyCredential}` });
+    }
+    if (url.searchParams.get("page") === "1") {
+      currentSecrets = [headerCredential];
+      return new Response(new ReadableStream({
+        pull(controller) {
+          currentSecrets = [bodyCredential];
+          controller.enqueue(new TextEncoder().encode("[]"));
+          controller.close();
+        },
+      }, { highWaterMark: 0 }), next);
+    }
+    currentSecrets = [];
+    return Response.json([field(`${headerCredential} ${bodyCredential}`)]);
+  }, { issueStageField: () => "Workflow Stage" }, () => currentSecrets);
+
+  const { data } = read(await f.call("get_issue", { repo, number: 1 }));
+  assert.deepEqual(f.requests.slice(1).map(url => url.searchParams.get("page")), ["1", "2"]);
+  assert.equal(data.body, "[REDACTED] [REDACTED]");
+  assert.equal(data.stage, "[REDACTED] [REDACTED]");
 });
 
 for (const outage of ["issue list fetch", "Stage fetch", "Stage fetch with recovery"]) {
@@ -327,18 +376,19 @@ test("list_issues and get_issue preserve all valid labels, including the 31st la
 
 test("list and detail tools reject malformed labels and omit absent labels", async () => {
   const cases = ["list_issues", "list_pull_requests", "get_issue", "get_pull_request"];
-  const fromPayload = (item: object) => fixture(async input => {
+  const fromPayload = (item: object, checkStage = false) => fixture(async input => {
     const url = new URL(String(input));
-    return Response.json(url.searchParams.has("per_page") ? [item] : item);
-  });
+    return Response.json(url.searchParams.has("per_page") ? (checkStage ? [issue(2), item] : [item]) : item);
+  }, { issueStageField: () => checkStage ? "Workflow Stage" : undefined });
   for (const name of cases) {
     const list = name.startsWith("list_");
     const args = list ? { repo } : { repo, number: 1 };
     for (const labels of ["bad", null, [{ name: "type:task" }, 42], [{ name: 99 }], [{ name: "  " }], [" "]]) {
-      const f = fromPayload({ ...issue(1), merged: false, labels });
+      const f = fromPayload({ ...issue(1), merged: false, labels }, true);
       const result = await f.call(name, args);
       assert.equal(result.isError, true, `${name} accepted ${JSON.stringify(labels)}`);
       assert.deepEqual(result.output, [{ type: "text", text: "GitHub 返回的数据无法核实或超过大小上限。" }]);
+      assert.equal(f.requests.length, 1, `${name} made a Stage request for malformed labels`);
     }
     const item = { ...issue(1), merged: false };
     for (const labels of [undefined, []]) {

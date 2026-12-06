@@ -107,8 +107,39 @@ function pagination(hasNext: boolean, length: number, pageSize: number): Paginat
   return hasNext ? "more" : length === pageSize ? "unknown" : "complete";
 }
 
-const validItem = (item: Record<string, unknown> | undefined) => item && typeof item.title === "string"
-  && (item.state === "open" || item.state === "closed");
+function validateItem(raw: Record<string, unknown> | undefined) {
+  if (!raw || typeof raw.title !== "string" || (raw.state !== "open" && raw.state !== "closed")
+    || !boundedInteger(raw.number, Number.MAX_SAFE_INTEGER)) return;
+  let labels: string[] | undefined;
+  if (raw.labels !== undefined) {
+    if (!Array.isArray(raw.labels)) return;
+    labels = [];
+    for (const label of raw.labels) {
+      const value = typeof label === "string" ? label : record(label)?.name;
+      if (typeof value !== "string" || !value.trim()) return;
+      labels.push(value);
+    }
+  }
+  return { raw, number: raw.number, labels };
+}
+type ValidatedItem = NonNullable<ReturnType<typeof validateItem>>;
+
+function validateList(payload: unknown, perPage: number, isIssue: boolean) {
+  if (!Array.isArray(payload)) return;
+  const items: ValidatedItem[] = [];
+  let filteredPullRequests = 0;
+  for (const value of payload.slice(0, perPage)) {
+    const raw = record(value);
+    if (isIssue && record(raw?.pull_request)) {
+      filteredPullRequests++;
+      continue;
+    }
+    const item = validateItem(raw);
+    if (!item) return;
+    items.push(item);
+  }
+  return { items, filteredPullRequests, length: payload.length };
+}
 
 export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: AbortSignal, secrets: BucketSecrets,
   { token, fetcher = fetch, issueStageField }: GitHubAskOptions = {}) {
@@ -124,38 +155,35 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
     return `Untrusted GitHub data (JSON):\n${serialized.replaceAll("<", "\\u003c")}`;
   };
 
-  function itemSummary(item: Record<string, unknown>, base: string, number: number, isPull: boolean, text: ProjectText) {
-    let labels: string[] | undefined;
-    if (item.labels !== undefined) {
-      if (!Array.isArray(item.labels)) return;
-      labels = [];
-      for (const label of item.labels) {
-        const value = typeof label === "string" ? label : record(label)?.name;
-        if (typeof value !== "string") return;
-        const name = text(value.trim(), 100);
-        if (!name?.trim()) return;
-        labels.push(name);
-      }
-    }
+  function itemSummary({ raw, number, labels }: ValidatedItem, base: string, isPull: boolean, text: ProjectText) {
+    const projectedLabels = labels?.map(label => text(label.trim(), 100));
+    if (projectedLabels?.some(label => !label?.trim())) return;
     return {
-      url: `${base}/${isPull ? "pull" : "issues"}/${number}`, number, title: text(item.title, 240), state: item.state,
-      labels, author: text(record(item.user)?.login, 100), updatedAt: text(item.updated_at, 40),
-      ...(isPull && typeof item.draft === "boolean" && { draft: item.draft }),
+      url: `${base}/${isPull ? "pull" : "issues"}/${number}`, number, title: text(raw.title, 240), state: raw.state,
+      labels: projectedLabels, author: text(record(raw.user)?.login, 100), updatedAt: text(raw.updated_at, 40),
+      ...(isPull && typeof raw.draft === "boolean" && { draft: raw.draft }),
     };
   }
-  type IssueSummary = NonNullable<ReturnType<typeof itemSummary>> & { stage?: string | null };
 
-  async function readStage(url: string, field: string, context: Context, text: ProjectText,
+  async function fetchResponse(url: string, context: Context, captureSecrets: () => boolean) {
+    try {
+      return await fetchGitHubResponse(fetcher, url, headers, context);
+    } finally {
+      captureSecrets();
+    }
+  }
+
+  async function readStage(url: string, field: string, context: Context, captureSecrets: () => boolean,
     allowAnotherPage = () => true): Promise<string | null | undefined> {
     try {
       for (let page = 1; page <= stagePageLimit; page++) {
         if (page > 1 && !allowAnotherPage()) return;
-        const response = await fetchGitHubResponse(fetcher, `${url}/issue-field-values?per_page=100&page=${page}`, headers, context);
+        const response = await fetchResponse(`${url}/issue-field-values?per_page=100&page=${page}`, context, captureSecrets);
         if (!response.ok || !response.body) {
           cancelGitHubBody(response);
           return;
         }
-        const values = await readGitHubJson(response.body, context);
+        const values = await readGitHubJson(response.body, context).finally(captureSecrets);
         context.abortSignal?.throwIfAborted();
         if (!Array.isArray(values)) return;
         for (const value of values) {
@@ -163,7 +191,8 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
           if (typeof entry?.issue_field_name !== "string") return;
           if (entry.issue_field_name !== field) continue;
           if (entry.value === null) return null;
-          return text(entry.data_type === "single_select" ? record(entry.single_select_option)?.name : entry.value, 100);
+          const stage = entry.data_type === "single_select" ? record(entry.single_select_option)?.name : entry.value;
+          return typeof stage === "string" ? stage : undefined;
         }
         if (!hasNextPage(response)) return null;
       }
@@ -172,7 +201,7 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
     }
   }
 
-  async function addStages(items: IssueSummary[], url: string, stageField: string, context: Context, text: ProjectText) {
+  async function readStages(items: ValidatedItem[], url: string, stageField: string, context: Context, captureSecrets: () => boolean) {
     const count = Math.min(items.length, stageBatchLimit);
     // Reserve one request for each selected issue before spending any on later pages.
     let extraRequests = stageBatchLimit - count;
@@ -181,17 +210,18 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
       extraRequests--;
       return true;
     };
+    const values: (string | null | undefined)[] = [];
     let next = 0;
     let stageUnavailableCount = 0;
     await Promise.all(Array.from({ length: Math.min(count, stageConcurrency) }, async () => {
       while (next < count) {
-        const item = items[next++];
-        const stage = await readStage(`${url}/${item.number}`, stageField, context, text, allowAnotherPage);
+        const index = next++;
+        const stage = await readStage(`${url}/${items[index].number}`, stageField, context, captureSecrets, allowAnotherPage);
+        values[index] = stage;
         if (stage === undefined) stageUnavailableCount++;
-        else item.stage = stage;
       }
     }));
-    return { stageField: text(stageField, stageField.length), ...(items.length > count && { stagesTruncated: true }),
+    return { field: stageField, values, ...(items.length > count && { stagesTruncated: true }),
       ...(stageUnavailableCount > 0 && { stageUnavailableCount }) };
   }
 
@@ -211,50 +241,38 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
       pagination: pagination(hasNextPage(response) || payload.length > filePageSize, payload.length, filePageSize) };
   }
 
-  async function projectList(payload: unknown, args: ListArgs, isIssue: boolean, response: Response, url: string,
-    base: string, stageField: string | undefined, context: Context, text: ProjectText) {
-    if (!Array.isArray(payload)) return;
+  function projectList(list: NonNullable<ReturnType<typeof validateList>>, args: ListArgs, isIssue: boolean, response: Response,
+    base: string, stages: Awaited<ReturnType<typeof readStages>> | undefined, text: ProjectText) {
     const { repo, state, page, perPage, labels } = args;
-    const pageEntries = payload.slice(0, perPage);
-    const items: IssueSummary[] = [];
-    let filteredPullRequests = 0;
-    for (const value of pageEntries) {
-      const item = record(value);
-      if (isIssue && Boolean(record(item?.pull_request))) {
-        filteredPullRequests++;
-        continue;
-      }
-      if (!validItem(item) || !boundedInteger(item?.number, Number.MAX_SAFE_INTEGER)) return;
-      const summary = itemSummary(item, base, item.number, !isIssue, text);
+    const { length, filteredPullRequests } = list;
+    const items = [];
+    for (const [index, item] of list.items.entries()) {
+      const summary = itemSummary(item, base, !isIssue, text);
       if (!summary) return;
-      items.push(summary);
+      const stage = stages?.values[index];
+      items.push({ ...summary, stage: stage === null ? null : text(stage, 100) });
     }
-    const stages = stageField === undefined ? undefined : await addStages(items, url, stageField, context, text);
     return {
       repo, url: `${base}/${isIssue ? "issues" : "pulls"}`, state, page, perPage,
-      pagination: pagination(hasNextPage(response) || payload.length > perPage, payload.length, perPage),
+      pagination: pagination(hasNextPage(response) || length > perPage, length, perPage),
       ...(isIssue && { filteredPullRequests }), ...(labels?.length && { labels: labels.map(label => text(label, 100)) }),
-      ...stages, items,
+      ...(stages && { stageField: text(stages.field, stages.field.length), stagesTruncated: stages.stagesTruncated,
+        stageUnavailableCount: stages.stageUnavailableCount }), items,
     };
   }
 
-  async function projectObject(payload: unknown, name: ToolName, number: number, url: string, base: string,
-    stageField: string | undefined, context: Context, text: ProjectText) {
-    const item = record(payload);
-    if (item?.number !== number || !validItem(item)) return;
-    const isPull = name === "get_pull_request" || Boolean(record(item.pull_request));
-    if (name === "get_pull_request" && typeof item.merged !== "boolean") return;
-    const summary = itemSummary(item, base, number, isPull, text);
+  function projectObject(item: ValidatedItem, name: ToolName, base: string, isPull: boolean, hasStage: boolean,
+    stage: string | null | undefined, text: ProjectText) {
+    const summary = itemSummary(item, base, isPull, text);
     if (!summary) return;
-    const stage = !isPull && stageField !== undefined ? await readStage(url, stageField, context, text) : undefined;
     return {
-      kind: isPull ? "pull_request" : "issue", ...summary, body: text(item.body, 1_600),
-      merged: name === "get_pull_request" ? item.merged : undefined,
-      ...(!isPull && stageField !== undefined && (stage === undefined ? { stageStatus: "unavailable" } : { stage })),
+      kind: isPull ? "pull_request" : "issue", ...summary, body: text(item.raw.body, 1_600),
+      merged: name === "get_pull_request" ? item.raw.merged : undefined,
+      ...(hasStage && (stage === undefined ? { stageStatus: "unavailable" } : { stage: stage === null ? null : text(stage, 100) })),
     };
   }
 
-  function encodeList(result: NonNullable<Awaited<ReturnType<typeof projectList>>>, activeSecrets: readonly string[]) {
+  function encodeList(result: NonNullable<ReturnType<typeof projectList>>, activeSecrets: readonly string[]) {
     let output = encode(result, activeSecrets);
     if (Buffer.byteLength(output) <= outputByteLimit) return output;
     const truncated = { ...result, pagination: "more", truncated: true };
@@ -298,19 +316,23 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
           const signal = requestContext.abortSignal!;
           if (!await authorize(api, requestContext, name, repository)) return inactive();
           signal.throwIfAborted();
-          const initialSecrets = secrets();
-          if (!initialSecrets) return toolResult("脱敏配置不可用，已拒绝输出 GitHub 数据。", true);
+          const redactionUnavailable = () => toolResult("脱敏配置不可用，已拒绝输出 GitHub 数据。", true);
+          const observedSecrets = new Set<string>(token ? [token] : []);
           let secretsUnavailable = false;
-          const resolveSecrets = () => {
-            const current = secrets();
-            if (!current) {
-              secretsUnavailable = true;
-              return;
+          const captureSecrets = () => {
+            try {
+              const current = secrets();
+              if (current) {
+                for (const value of current) observedSecrets.add(value);
+                return true;
+              }
+            } catch {
+              // An exception during secret lookup also makes the snapshot unavailable.
             }
-            return token ? [...initialSecrets, ...current, token] : [...initialSecrets, ...current];
+            secretsUnavailable = true;
+            return false;
           };
-          const text: ProjectText = (value, limit) => typeof value === "string"
-            ? githubText(redactBucketText(value, resolveSecrets()), limit, token) : undefined;
+          if (!captureSecrets()) return redactionUnavailable();
           const object = "number" in toolArgs ? toolArgs : undefined;
           const base = `https://github.com/${repository}`;
           const collection = isIssue ? "issues" : "pulls";
@@ -323,23 +345,33 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
             query.set("page", String(list.page));
             if (list.labels?.length) query.set("labels", list.labels.join(","));
           } else if (files) query.set("per_page", String(filePageSize));
-          const response = await fetchGitHubResponse(fetcher, query.size ? `${url}?${query}` : url, headers, requestContext);
+          const response = await fetchResponse(query.size ? `${url}?${query}` : url, requestContext, captureSecrets);
           if (!response.ok || signal.aborted || !response.body) {
             cancelGitHubBody(response);
             signal.throwIfAborted();
             return toolResult(statusError(response.status), true);
           }
-          const payload = await readGitHubJson(response.body, requestContext);
+          const payload = await readGitHubJson(response.body, requestContext).finally(captureSecrets);
           signal.throwIfAborted();
-          const listResult = list ? await projectList(payload, list, isIssue, response, url, base, stageField, requestContext, text) : undefined;
-          let objectResult;
-          if (object) {
-            objectResult = files ? projectFiles(payload, `${base}/pull/${object.number}/files`, response, text)
-              : await projectObject(payload, name, object.number, url, base, stageField, requestContext, text);
-          }
+          const listData = list ? validateList(payload, list.perPage, isIssue) : undefined;
+          const item = object && !files ? validateItem(record(payload)) : undefined;
+          const itemData = item && item.number === object?.number
+            && (name !== "get_pull_request" || typeof item.raw.merged === "boolean") ? item : undefined;
+          const isPull = name === "get_pull_request" || Boolean(record(itemData?.raw.pull_request));
+          const stages = listData && stageField !== undefined
+            ? await readStages(listData.items, url, stageField, requestContext, captureSecrets) : undefined;
+          const itemStageField = itemData && !isPull ? stageField : undefined;
+          const stage = itemStageField !== undefined ? await readStage(url, itemStageField, requestContext, captureSecrets) : undefined;
           turnContext.abortSignal?.throwIfAborted();
-          const finalSecrets = resolveSecrets();
-          if (secretsUnavailable || !finalSecrets) return toolResult("脱敏配置不可用，已拒绝输出 GitHub 数据。", true);
+          // Keep complete field values until every request has contributed its secret snapshots.
+          captureSecrets();
+          if (secretsUnavailable) return redactionUnavailable();
+          const finalSecrets = [...observedSecrets];
+          const text: ProjectText = (value, limit) => typeof value === "string"
+            ? githubText(redactBucketText(value, finalSecrets), limit, token) : undefined;
+          const listResult = list && listData ? projectList(listData, list, isIssue, response, base, stages, text) : undefined;
+          const objectResult = object && files ? projectFiles(payload, `${base}/pull/${object.number}/files`, response, text)
+            : itemData && projectObject(itemData, name, base, isPull, itemStageField !== undefined, stage, text);
           const output = listResult ? encodeList(listResult, finalSecrets) : objectResult && encode(objectResult, finalSecrets);
           if (!output || Buffer.byteLength(output) > outputByteLimit) return toolResult("GitHub 返回的数据无法核实或超过大小上限。", true);
           return toolResult(output);
