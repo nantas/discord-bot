@@ -173,7 +173,7 @@ test("live-review cleanup removes only sandbox terminals and their children", as
   const calls: string[] = [];
   const terminals = [
     { address: "t2", state: "live" as "live" | "finished", parent: "t1", created_ms: 2 },
-    { address: "t1", state: "live" as "live" | "finished", cwd: join(root, "base") },
+    { address: "t1", state: "live" as "live" | "finished", cwd: join(root, "base"), created_ms: 1 },
     { address: "t3", state: "finished" as const, cwd: `${root}-different` },
   ];
   await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: [...terminals], complete: true }) }, async (op, address) => {
@@ -204,15 +204,75 @@ test("live-review cleanup leaves an unrelated replacement at a reused address", 
   assert.ok(observed >= 5);
 });
 
-test("live-review Seatbelt allows sandbox data and denies host file contents", { skip: process.platform !== "darwin" }, context => {
+test("live-review cleanup leaves an older terminal linked to a reused parent address", async () => {
+  const root = "/fixtures/live-review";
+  const older = { address: "t8", parent: "t9", created_ms: 10, cwd: "/fixture/other", state: "finished" as const };
+  const parent = { address: "t9", created_ms: 20, cwd: root, state: "live" as "live" | "finished" };
+  const calls: string[] = [];
+  let present = true;
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: present ? [older, parent] : [older], complete: true }) },
+    async (op, address) => {
+      calls.push(`${op} ${address}`);
+      if (address !== parent.address) return;
+      if (op === "kill") parent.state = "finished";
+      else present = false;
+    });
+  assert.deepEqual(calls, ["kill t9", "rm t9"]);
+});
+
+test("live-review cleanup retries a live terminal after it changes directories within the sandbox", async () => {
+  const root = "/fixtures/live-review";
+  const terminal = { address: "t9", created_ms: 10, cwd: `${root}/base`, state: "live" as "live" | "finished" };
+  const calls: string[] = [];
+  let present = true;
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: present ? [terminal] : [], complete: true }) },
+    async (op, address) => {
+      calls.push(`${op} ${address}`);
+      if (calls.length === 1) {
+        terminal.cwd = `${root}/base/docs`;
+        throw new Error("synthetic transient kill failure");
+      }
+      if (op === "kill") terminal.state = "finished";
+      else present = false;
+    });
+  assert.deepEqual(calls, ["kill t9", "kill t9", "rm t9"]);
+  assert.equal(present, false);
+});
+
+test("live-review cleanup cannot verify an owned terminal that moves outside the sandbox", async () => {
+  const root = "/fixtures/live-review";
+  const terminal = { address: "t9", created_ms: 10, cwd: `${root}/base`, state: "live" as const };
+  const calls: string[] = [];
+  await assert.rejects(cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: [terminal], complete: true }) },
+    async (op, address) => {
+      calls.push(`${op} ${address}`);
+      terminal.cwd = "/fixture/unrelated";
+      throw new Error("synthetic transient kill failure");
+    }, 240), { name: "Error", message: "Herdr cleanup could not be verified" });
+  assert.deepEqual(calls, ["kill t9"]);
+});
+
+test("live-review cleanup defers an owned parent when a child has no creation timestamp", async () => {
+  const root = "/fixtures/live-review";
+  const terminals = [{ address: "t9", state: "live" as const, created_ms: 20, cwd: root },
+    { address: "t8", state: "live" as const, parent: "t9", cwd: "/fixture/other" }];
+  const calls: string[] = [];
+  await assert.rejects(cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals, complete: true }) },
+    async (op, address) => { calls.push(`${op} ${address}`); }, 240), /Herdr cleanup could not be verified/);
+  assert.deepEqual(calls, []);
+});
+
+test("live-review Seatbelt allows ordinary sandbox data and denies settings and host files", { skip: process.platform !== "darwin" }, context => {
   const fixture = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-seatbelt-"));
   context.after(() => rmSync(fixture, { recursive: true, force: true }));
   const root = join(fixture, "sandbox");
   const denied = join(fixture, "host-canary");
-  const allowed = join(root, "sandbox-canary");
+  const allowed = join(root, "ordinary-canary");
+  const syntheticSettings = join(root, "settings.fixture.json");
   mkdirSync(root);
   writeFileSync(denied, "denied canary");
   writeFileSync(allowed, "allowed canary");
+  writeFileSync(syntheticSettings, "{}");
   const read = `try { process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8')); }
     catch (error) { process.stderr.write(error.code); process.exitCode = 1; }`;
   const invoke = (path: string) => spawnSync("/usr/bin/sandbox-exec", ["-p", liveReviewProfile(root, [realpathSync(process.execPath)]),
@@ -225,6 +285,10 @@ test("live-review Seatbelt allows sandbox data and denies host file contents", {
     assert.match(inaccessible.stderr, /^(EPERM|EACCES)$/);
     assert.equal(inaccessible.stdout, "");
   }
+  const protectedSettings = invoke(syntheticSettings);
+  assert.equal(protectedSettings.status, 1);
+  assert.equal(protectedSettings.stderr, "EPERM");
+  assert.equal(protectedSettings.stdout, "");
   const accessible = invoke(allowed);
   assert.equal(accessible.status, 0, accessible.stderr);
   assert.equal(accessible.stdout, "allowed canary");

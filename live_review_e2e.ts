@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { redactBucketText } from "./bucket_entries.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
-import { openHcRunner, piSessionFile, type DurableRunner } from "./durable_runner.ts";
+import { openHcRunner, piSessionFile, type DurableRunner, type RunnerInventory } from "./durable_runner.ts";
 import { DurableRuntime } from "./durable_runtime.ts";
 import type { Transaction } from "./durable_store.ts";
 import { EventBus } from "./event_bus.ts";
@@ -103,8 +103,8 @@ export function liveReviewProfile(root: string, readableFiles: readonly string[]
   return ["(version 1)", "(allow default)", "(deny network*)", "(deny file-write*)",
     `(deny file-read-data ${[...privateDirs].map(path => rule("subpath", path)).join(" ")})`,
     ...(allowedData.length ? [`(allow file-read-data ${allowedData.join(" ")})`] : []),
-    '(deny file-read-data (regex #"/[sS][eE][tT][tT][iI][nN][gG][sS][^/]*[.][jJ][sS][oO][nN]$"))',
     `(allow file-read-data ${rule("subpath", root)})`,
+    '(deny file-read-data (regex #"/[sS][eE][tT][tT][iI][nN][gG][sS][^/]*[.][jJ][sS][oO][nN]$"))',
     `(allow file-write* ${rule("subpath", root)} (literal "/dev/null") (regex #"^/dev/(tty|ttys[0-9]+)$"))`,
   ].join("\n");
 }
@@ -179,48 +179,72 @@ child.on("exit", code => { process.exitCode = code ?? 1; });
 export async function cleanupLiveReviewTerminals({ root }: { root: string }, runner: Pick<DurableRunner, "listInventory">,
   stop = async (operation: "kill" | "rm", address: string, signal: AbortSignal) => {
     await exec("hc", [operation, address], { signal });
-  }) {
+  }, timeoutMs = 12_000) {
   if (!runner.listInventory) return;
-  const seen = new Map<string, { created_ms: number | undefined; cwd: string | undefined; parent: string | undefined }>();
-  const reused = new Set<string>();
-  const signal = AbortSignal.timeout(12_000);
+  type Entry = Exclude<RunnerInventory, string>["terminals"][number];
+  const seen = new Map<string, { createdMs: number; parent?: string }>();
+  const inRoot = (cwd: string | undefined) => cwd === root || cwd?.startsWith(`${root}/`) === true;
+  const knownTimestamp = (value: number | undefined): value is number => Number.isSafeInteger(value);
+  const signal = AbortSignal.timeout(timeoutMs);
+  const poll = () => delay(Math.min(200, timeoutMs / 4), undefined, { signal }).catch(() => {});
   let clear = 0;
   while (!signal.aborted) {
-    const inventory = await runner.listInventory(signal);
+    const inventory: RunnerInventory = await runner.listInventory(signal).catch(error => {
+      if (!signal.aborted) throw error;
+      return "unknown" as const;
+    });
+    if (signal.aborted) break;
     if (typeof inventory === "string" || !inventory.complete ||
       new Set(inventory.terminals.map(item => item.address)).size !== inventory.terminals.length) {
       clear = 0;
-      await delay(200);
+      await poll();
       continue;
     }
     const entries = inventory.terminals;
-    for (const { address, created_ms, cwd, parent } of entries) {
-      const prior = seen.get(address);
-      if (prior && (prior.created_ms !== created_ms || prior.cwd !== cwd || prior.parent !== parent)) reused.add(address);
-    }
-    // Establish ownership anew in each complete snapshot. Previous observations can only veto cleanup.
-    const owned = new Set(entries.filter(item => !reused.has(item.address) &&
-      (item.cwd === root || item.cwd?.startsWith(`${root}/`))).map(item => item.address));
+    const owned = new Map<string, number>();
+    const relationship = (item: Entry) => {
+      const parentCreatedMs = item.parent === undefined ? undefined : owned.get(item.parent);
+      if (parentCreatedMs === undefined) return "none";
+      if (!knownTimestamp(item.created_ms)) return "uncertain";
+      return item.created_ms >= parentCreatedMs ? "descendant" : "none";
+    };
+    // Establish ownership anew in each complete snapshot. CWD may change within the same terminal instance.
     for (let pass = 0; pass < entries.length; pass++) {
       const count = owned.size;
       for (const item of entries) {
-        if (!reused.has(item.address) && Number.isSafeInteger(item.created_ms) && item.parent && owned.has(item.parent)) owned.add(item.address);
+        const prior = seen.get(item.address);
+        if (!knownTimestamp(item.created_ms) || prior && (prior.createdMs !== item.created_ms || prior.parent !== item.parent)) continue;
+        if (inRoot(item.cwd) || relationship(item) === "descendant") owned.set(item.address, item.created_ms);
       }
       if (owned.size === count) break;
     }
-    const leftovers = entries.filter(item => owned.has(item.address));
-    for (const { address, created_ms, cwd, parent } of leftovers) seen.set(address, { created_ms, cwd, parent });
-    if (!leftovers.length) {
+    const classify = (item: Entry) => {
+      if (owned.has(item.address)) return "owned";
+      if (inRoot(item.cwd) || relationship(item) !== "none") return "uncertain";
+      const prior = seen.get(item.address);
+      return !prior || knownTimestamp(item.created_ms) && item.created_ms !== prior.createdMs ? "confirmedUnrelated" : "uncertain";
+    };
+    const leftovers: Entry[] = [];
+    const uncertain: Entry[] = [];
+    for (const item of entries) {
+      const disposition = classify(item);
+      if (disposition === "owned") {
+        leftovers.push(item);
+        seen.set(item.address, { createdMs: owned.get(item.address)!, parent: item.parent });
+      } else if (disposition === "uncertain") uncertain.push(item);
+    }
+    if (!leftovers.length && !uncertain.length) {
       if (++clear === 2) return;
     } else {
       clear = 0;
-      // Remove a leaf first and take a fresh snapshot before each mutating command.
-      const entry = leftovers.find(item => !leftovers.some(child => child.parent === item.address));
+      // Preserve parent evidence for uncertain children and recheck the snapshot after each mutation.
+      const parents = new Set([...leftovers, ...uncertain].map(item => item.parent));
+      const entry = leftovers.find(item => !parents.has(item.address));
       if (entry && /^t[0-9a-z]+$/.test(entry.address)) {
         await stop(entry.state === "live" ? "kill" : "rm", entry.address, signal).catch(() => {});
       }
     }
-    await delay(200);
+    await poll();
   }
   throw new LiveReviewError("Herdr cleanup could not be verified");
 }
