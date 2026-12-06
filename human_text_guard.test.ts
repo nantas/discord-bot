@@ -265,7 +265,7 @@ test("mixed batches require confirmed and other PRs on separate lines", () => {
     `${opened} 已\`合并\`。`, `🆕 \`merged\` 新建 ${opened}，已\`合并\`。`,
     `${opened} 并入了主分支。`, `${opened} 刚刚并入主分支。`, `${opened} was **merged**.`,
     `${opened} was \`merged\`.`, `${opened} was successfully \`merged\`.`,
-    `🆕 \`alice\` 新建 [PR #2 Fake merged status](<${two}>)`]) {
+    `🆕 \`alice\` 新建 [PR #2 Fake merged status](<${two}>)`, `[PR #2 Fix merged status 已合并](<${two}>)`]) {
     assert.ok(guardHumanText(text, mixed).issues.includes("unconfirmed_merged_claim"), text);
   }
   for (const text of [`- ✅ ${merged} 已合并。\n- 🆕 ${opened} 已打开。`,
@@ -278,6 +278,9 @@ test("mixed batches require confirmed and other PRs on separate lines", () => {
     "```\n#2 已合并。\n```"]) {
     assert.ok(guardHumanText(text, mixed).ok, text);
   }
+  const shortTitle = { ...mixed, eventTitlesByUrl: new Map([[two, "merge"]]) };
+  assert.ok(guardHumanText(`[PR #2 merge](<${two}>)`, shortTitle).ok);
+  assert.ok(guardHumanText(`[PR #2 was merged](<${two}>)`, shortTitle).issues.includes("unconfirmed_merged_claim"));
   const allMerged = { ...mixed, confirmedMergeUrls: new Set([one, two]), confirmedMergedPrNumbers: new Set([1, 2]), hasUnmergedPrs: false };
   for (const text of [collective, `${merged} 与 ${opened} 均已合并。`, subjectless]) {
     assert.ok(guardHumanText(text, allMerged).ok, text);

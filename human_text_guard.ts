@@ -106,9 +106,10 @@ function hasUnconfirmedMerge(prose: string, options: GuardOptions) {
     const visible = urlSpans(line).reduceRight((text, { index, end, label, url }) => {
       let reference = " ";
       if (label !== undefined) {
-        const title = options.eventTitlesByUrl?.get(url);
+        const title = options.eventTitlesByUrl?.get(url)?.trim();
         const prefix = /^\s*(?:(?:PR|拉取请求)\s*#?|#)\s*\d+/i.exec(label)?.[0] ?? "";
-        reference = `[${title ? prefix + label.slice(prefix.length).replaceAll(title, " ") : label}]`;
+        const tail = label.slice(prefix.length).replace(/^[\s:：·\-|]+/, "").trim();
+        reference = `[${title && tail === title ? prefix : label}]`;
       }
       return text.slice(0, index) + reference + text.slice(end);
     }, line).normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/g, "")
