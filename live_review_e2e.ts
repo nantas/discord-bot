@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
+  readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -74,10 +75,12 @@ function createSandbox(root: string, source: Workflow) {
   mkdirSync(bin, { mode: 0o700 });
   const gh = join(bin, "gh");
   writeFileSync(statePath, JSON.stringify(state), { mode: 0o600 });
-  writeFileSync(gh, `#!/bin/sh\nexec ${[process.execPath, fromModule("live_review_gh.ts"), statePath, auditPath].map(escaped).join(" ")} "$@"\n`, { mode: 0o700 });
+  const shim = join(bin, "live_review_gh.ts");
+  cpSync(fromModule("live_review_gh.ts"), shim);
+  writeFileSync(gh, `#!/bin/sh\nexec ${[process.execPath, shim, statePath, auditPath].map(escaped).join(" ")} "$@"\n`, { mode: 0o700 });
   const workflow = { ...source, repoRoot, entrySkill: realpathSync(source.entrySkill) };
   const baseLog = git(repoRoot, "reflog", "show", "--format=%H %gs", "HEAD");
-  return { root, workflow, base, baseLog, headSha, statePath, auditPath, bin, gh, state,
+  return { root, workflow, base, baseLog, headSha, statePath, auditPath, bin, gh, state, sourceRoot: source.repoRoot,
     stateDir: join(root, "state"), pointer: openedReview(source.repository, fixturePr, headSha, now) };
 }
 
@@ -92,10 +95,34 @@ function executable(name: string) {
   throw new LiveReviewError(`live-review requires ${name}`);
 }
 
+export function liveReviewProfile(root: string, readableFiles: readonly string[] = [], readableDirs: readonly string[] = []) {
+  const rule = (type: string, path: string) => `(${type} ${JSON.stringify(path)})`;
+  const privateDirs = new Set(["/Users", "/Volumes", "/private/var/root", "/private/var/folders", "/private/tmp", homedir(), realpathSync(homedir())]);
+  const allowedData = [...readableDirs.map(path => rule("subpath", path)), ...readableFiles.map(path => rule("literal", path))];
+  // Allow OS runtime reads and metadata lookup. Host data paths require explicit toolchain or skill entries.
+  return ["(version 1)", "(allow default)", "(deny network*)", "(deny file-write*)",
+    `(deny file-read-data ${[...privateDirs].map(path => rule("subpath", path)).join(" ")})`,
+    ...(allowedData.length ? [`(allow file-read-data ${allowedData.join(" ")})`] : []),
+    '(deny file-read-data (regex #"/[sS][eE][tT][tT][iI][nN][gG][sS][^/]*[.][jJ][sS][oO][nN]$"))',
+    `(allow file-read-data ${rule("subpath", root)})`,
+    `(allow file-write* ${rule("subpath", root)} (literal "/dev/null") (regex #"^/dev/(tty|ttys[0-9]+)$"))`,
+  ].join("\n");
+}
+
 function isolatedRunner(box: Sandbox, model: string, dispatchTimeoutMs: number) {
   assert.match(model, /^magpie\/[^\s]+$/, "live-review requires a model served by the local Magpie gateway");
   accessSync(macSandbox, constants.X_OK);
-  const pi = executable("pi");
+  const pi = realpathSync(executable("pi"));
+  const readableFiles = [pi, realpathSync(process.execPath)];
+  const readableDirs = [dirname(box.workflow.entrySkill)];
+  const install = join(dirname(dirname(pi)), "install");
+  const versionFile = join(install, "current-version");
+  if (existsSync(versionFile)) {
+    const version = readFileSync(versionFile, "utf8").trim();
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/.test(version)) throw new LiveReviewError("invalid managed Pi version");
+    readableFiles.push(versionFile);
+    readableDirs.push(realpathSync(join(install, "releases", version)));
+  }
   const home = join(box.root, "home");
   const agent = join(home, ".pi", "agent");
   const tmp = join(box.root, "tmp");
@@ -110,20 +137,32 @@ function isolatedRunner(box: Sandbox, model: string, dispatchTimeoutMs: number) 
       contextWindow: 128_000, maxTokens: 16_384 }] } } }));
   const env = { HOME: home, TMPDIR: tmp, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", SHELL: "/bin/sh", GH_REPO: box.workflow.repository,
     GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ALLOW_PROTOCOL: "file", GIT_NO_LAZY_FETCH: "1",
-    UV_CACHE_DIR: join(box.root, "uv-cache"), UV_PROJECT_ENVIRONMENT: join(box.root, "venv"), UV_PYTHON_DOWNLOADS: "never" };
+    UV_CACHE_DIR: join(box.root, "uv-cache"), UV_PROJECT_ENVIRONMENT: join(box.root, "venv"), UV_PYTHON_DOWNLOADS: "never", UV_OFFLINE: "1" };
   const wrapper = join(box.bin, "pi");
   const launch = join(box.bin, "launch.mjs");
   if (existsSync(join(box.workflow.repoRoot, "uv.lock"))) {
     try {
-      execFileSync(executable("uv"), ["sync", "--locked", "--no-install-project", "--no-progress"], { cwd: box.workflow.repoRoot,
+      const sourceEnv = join(box.sourceRoot, ".venv");
+      if (lstatSync(sourceEnv, { throwIfNoEntry: false })?.isDirectory()) {
+        const interpreter = realpathSync(join(sourceEnv, "bin", "python"));
+        const managedPython = realpathSync(homedir()) + "/.local/share/uv/python/";
+        if (interpreter.startsWith(managedPython)) readableDirs.push(dirname(dirname(interpreter)));
+        cpSync(sourceEnv, env.UV_PROJECT_ENVIRONMENT, { recursive: true, verbatimSymlinks: true,
+          filter: path => !/^settings.*\.json$/i.test(basename(path)) });
+      }
+      const uv = realpathSync(executable("uv"));
+      readableFiles.push(uv);
+      execFileSync(macSandbox, ["-p", liveReviewProfile(box.root, readableFiles, readableDirs), uv, "sync", "--frozen", "--offline",
+        "--no-install-project", "--no-progress"], { cwd: box.workflow.repoRoot,
         env: { ...env, PATH: cleanPath().join(delimiter) }, stdio: "ignore", timeout: 60_000 });
-    } catch { throw new LiveReviewError("could not prepare the isolated uv environment from the trusted base lockfile"); }
+    } catch { throw new LiveReviewError("offline uv dependencies unavailable for the isolated lockfile; prepare the target repo .venv first"); }
   }
   writeFileSync(wrapper, `#!/bin/sh\nexec ${escaped(process.execPath)} ${escaped(launch)} "$@"\n`, { mode: 0o700 });
   writeFileSync(launch, `import { spawn } from "node:child_process";
 const url = new URL(process.env.DURABLE_CALLBACK_URL);
 if (url.origin !== "http://127.0.0.1:" + url.port || !url.port || url.pathname !== "/") process.exit(1);
-const profile = '(version 1)(allow default)(deny network*)(allow network-outbound (remote ip "localhost:3425") (remote ip "localhost:' + url.port + '"))(deny file-write*)(allow file-write* (subpath ' + ${JSON.stringify(JSON.stringify(box.root))} + ') (literal "/dev/null") (regex #"^/dev/(tty|ttys[0-9]+)$"))';
+const profile = ${JSON.stringify(liveReviewProfile(box.root, readableFiles, readableDirs))} +
+  '\\n(allow network-outbound (remote ip "localhost:3425") (remote ip "localhost:' + url.port + '"))';
 const env = ${JSON.stringify(env)};
 for (const name of ["PATH", "TERM", "LANG", "LC_ALL", "DURABLE_CALLBACK_URL", "DURABLE_CALLBACK_TOKEN", "DURABLE_GENERATION", "DURABLE_ROLE", "DURABLE_SESSION_ID", "DURABLE_TRANSACTION_ID"]) {
   if (process.env[name] !== undefined) env[name] = process.env[name];
@@ -142,27 +181,44 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
     await exec("hc", [operation, address], { signal });
   }) {
   if (!runner.listInventory) return;
-  // Match only the private work directory and descendants linked by Herdr parent IDs.
-  const owned = new Set<string>();
+  const seen = new Map<string, { created_ms: number | undefined; cwd: string | undefined; parent: string | undefined }>();
+  const reused = new Set<string>();
   const signal = AbortSignal.timeout(12_000);
   let clear = 0;
   while (!signal.aborted) {
     const inventory = await runner.listInventory(signal);
-    if (typeof inventory === "string") { await delay(200); continue; }
+    if (typeof inventory === "string" || !inventory.complete ||
+      new Set(inventory.terminals.map(item => item.address)).size !== inventory.terminals.length) {
+      clear = 0;
+      await delay(200);
+      continue;
+    }
     const entries = inventory.terminals;
+    for (const { address, created_ms, cwd, parent } of entries) {
+      const prior = seen.get(address);
+      if (prior && (prior.created_ms !== created_ms || prior.cwd !== cwd || prior.parent !== parent)) reused.add(address);
+    }
+    // Establish ownership anew in each complete snapshot. Previous observations can only veto cleanup.
+    const owned = new Set(entries.filter(item => !reused.has(item.address) &&
+      (item.cwd === root || item.cwd?.startsWith(`${root}/`))).map(item => item.address));
     for (let pass = 0; pass < entries.length; pass++) {
       const count = owned.size;
       for (const item of entries) {
-        if (item.cwd === root || item.cwd?.startsWith(`${root}/`) || item.parent && owned.has(item.parent)) owned.add(item.address);
+        if (!reused.has(item.address) && Number.isSafeInteger(item.created_ms) && item.parent && owned.has(item.parent)) owned.add(item.address);
       }
       if (owned.size === count) break;
     }
     const leftovers = entries.filter(item => owned.has(item.address));
-    if (!leftovers.length && inventory.complete) { if (++clear === 2) return; }
-    else clear = 0;
-    for (const entry of leftovers.reverse()) {
-      if (!/^t[0-9a-z]+$/.test(entry.address)) continue;
-      await stop(entry.state === "live" ? "kill" : "rm", entry.address, signal).catch(() => {});
+    for (const { address, created_ms, cwd, parent } of leftovers) seen.set(address, { created_ms, cwd, parent });
+    if (!leftovers.length) {
+      if (++clear === 2) return;
+    } else {
+      clear = 0;
+      // Remove a leaf first and take a fresh snapshot before each mutating command.
+      const entry = leftovers.find(item => !leftovers.some(child => child.parent === item.address));
+      if (entry && /^t[0-9a-z]+$/.test(entry.address)) {
+        await stop(entry.state === "live" ? "kill" : "rm", entry.address, signal).catch(() => {});
+      }
     }
     await delay(200);
   }
@@ -170,14 +226,25 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
 }
 
 function records(path: string | undefined): Record<string, any>[] {
-  if (!path || !existsSync(path)) return [];
-  const fd = lstatSync(path);
-  if (!fd.isFile() || fd.nlink !== 1 || fd.size > 16 * 1024 * 1024) return [];
-  return readFileSync(path, "utf8").split("\n").flatMap(line => {
-    try { const value = JSON.parse(line); return value && typeof value === "object" ? [value] : []; }
-    catch { return []; }
-  });
+  if (!path) return [];
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 16 * 1024 * 1024) return [];
+    const buffer = Buffer.alloc(stat.size);
+    return buffer.toString("utf8", 0, readSync(fd, buffer)).split("\n").flatMap(line => {
+      try { const value = JSON.parse(line); return value && typeof value === "object" ? [value] : []; }
+      catch { return []; }
+    });
+  } catch { return []; }
+  finally { if (fd !== undefined) closeSync(fd); }
 }
+
+const auditCommand = new Set(["version", "pr view", "pr diff", "pr review", "api", "unsupported"]);
+const auditMethod = new Set(["GET", "POST"]);
+const auditOutcome = new Set(["ok", "denied"]);
+const auditField = (value: unknown, allowed: ReadonlySet<string>) => typeof value === "string" && allowed.has(value) ? value : "unknown";
 
 function trace(box: Sandbox, tx: Transaction | undefined, secret: string[]) {
   const session = tx && piSessionFile(join(box.stateDir, "worker-sessions", stableKey("worker-session", tx.transactionId)), tx.piSession, tx.workspace);
@@ -313,7 +380,8 @@ export async function runLiveReview({ workflowPath, timeoutSeconds = 240, signal
       throw new LiveReviewError(error instanceof assert.AssertionError ? error.message.split("\n")[0] :
         ["TimeoutError", "AbortError"].includes((error as Error).name) ? "live-review timed out or was interrupted" : "live-review failed", {
         transaction: tx && { id: tx.transactionId, status: tx.status, phase: scrub(tx.phase), waitingReason: scrub(tx.waitingReason), handoff: scrub(handoff?.summary) },
-        gh: records(box.auditPath).slice(-20).map(row => ({ command: row.command, method: row.method, outcome: row.outcome })),
+        gh: records(box.auditPath).slice(-20).map(row => ({ command: auditField(row.command, auditCommand),
+          method: auditField(row.method, auditMethod), outcome: auditField(row.outcome, auditOutcome) })),
         callbacks, session: trace(box, tx, secrets),
       });
     } finally {

@@ -11,7 +11,7 @@ import { isRepositoryName } from "./native_config.ts";
 import { callbackScopes, DurableError, type IssueDraftBinding, type Scope, type Transaction } from "./durable_store.ts";
 
 function bad(detail?: string): never { throw new DurableError(400, "invalid_callback", detail); }
-function text(value: unknown, limit = 256, field = "value") {
+function text(value: unknown, field: string, limit = 256) {
   if (typeof value !== "string" || !value.trim() || value.length > limit || value.includes("\0")) {
     return bad(`${field} must be a non-empty string of at most ${limit} characters without NUL`);
   }
@@ -34,8 +34,8 @@ function eventFilters(value: unknown) {
     if (!filter || !Array.isArray(filter.actions) || !filter.actions.length || filter.actions.length > 30) {
       return bad("each eventActions filter must have 1 to 30 actions");
     }
-    const event = text(filter.event, 64, "eventActions.event");
-    const actions = filter.actions.map((action) => text(action, 64, "eventActions.actions entry"));
+    const event = text(filter.event, "eventActions.event", 64);
+    const actions = filter.actions.map((action) => text(action, "eventActions.actions entry", 64));
     if (![event, ...actions].every((part) => /^[a-z0-9_]+$/.test(part))) return bad("event filter names and actions must use lowercase letters, digits or underscores");
     return { event, actions };
   });
@@ -46,17 +46,17 @@ type CallbackEvidence = { ref?: ObjectRef; live?: Transaction["observed"]; versi
 
 function issueDraft(data: Record<string, unknown>): IssueDraftBinding {
   const value = jsonObject(data.draft);
-  const targetRepository = text(data.targetRepository, 256, "targetRepository").toLowerCase();
+  const targetRepository = text(data.targetRepository, "targetRepository").toLowerCase();
   if (!isRepositoryName(targetRepository)) return bad("targetRepository must be an owner/repo name");
   if (!value || Object.keys(value).some(key => !["title", "body", "labels", "initialStage"].includes(key))) return bad("draft must be an object with title, body and optional labels and initialStage");
-  const title = text(value.title, 256, "draft.title").normalize("NFC").trim();
-  const body = text(value.body, 48 * 1024, "draft.body").normalize("NFC").replace(/\r\n?/g, "\n").trim();
+  const title = text(value.title, "draft.title").normalize("NFC").trim();
+  const body = text(value.body, "draft.body", 48 * 1024).normalize("NFC").replace(/\r\n?/g, "\n").trim();
   if (/[\r\n\p{Cc}]/u.test(title)) return bad("draft.title must be a single line without control characters");
   const inputLabels = value.labels;
   if (inputLabels !== undefined && (!Array.isArray(inputLabels) || inputLabels.length > 50)) return bad("draft.labels must be an array of at most 50 labels");
-  const labels = [...new Set((inputLabels ?? []).map(label => text(label, 50, "draft.labels entry").normalize("NFC").trim()))].sort();
+  const labels = [...new Set((inputLabels ?? []).map(label => text(label, "draft.labels entry", 50).normalize("NFC").trim()))].sort();
   if (labels.some(label => /\p{Cc}/u.test(label))) return bad("draft.labels must not contain control characters");
-  const initialStage = value.initialStage === undefined ? undefined : text(value.initialStage, 64, "draft.initialStage");
+  const initialStage = value.initialStage === undefined ? undefined : text(value.initialStage, "draft.initialStage", 64);
   if (initialStage !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(initialStage)) return bad("draft.initialStage must start with an alphanumeric character and contain only letters, digits, underscores or hyphens");
   const draft = { title, body, ...(labels.length ? { labels } : {}), ...(initialStage !== undefined && { initialStage }) };
   return { targetRepository, draft, draftHash: createHash("sha256").update(canonical(draft)).digest("hex") };
@@ -108,7 +108,7 @@ async function verify(runtime: DurableRuntime, scope: Scope, tx: Transaction, da
   if (scope === "approvals") {
     const approval = approvalScope(data, tx);
     const handoff = optionalHandoff(data.handoff);
-    const question = data.question === undefined && handoff ? undefined : text(data.question, 1_500, "question");
+    const question = data.question === undefined && handoff ? undefined : text(data.question, "question", 1_500);
     let issue: IssueDraftBinding | undefined;
     if (approval === "issue-create") {
       if (!handoff) return bad("issue-create requires handoff");
@@ -153,20 +153,20 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
       if (!isSequence(data.version)) return bad("version must be a non-negative integer");
       if (data.version !== tx.version) throw new DurableError(409, "transaction_changed");
       if (tx.status === "waiting-approval" || store.readyApprovals(tx.transactionId).length) throw new DurableError(409, "approval_pending");
-      const phase = text(data.phase, 256, "phase");
-      const summary = text(data.summary, 8_000, "summary");
+      const phase = text(data.phase, "phase");
+      const summary = text(data.summary, "summary", 8_000);
       const handoff = optionalHandoff(data.handoff);
-      const reason = data.waitingReason === undefined ? null : text(data.waitingReason, 1500, "waitingReason");
+      const reason = data.waitingReason === undefined ? null : text(data.waitingReason, "waitingReason", 1500);
       if (data.status === "waiting-human" && (!reason || !handoff)) return bad("waiting-human requires waitingReason and handoff");
-      const checkpoint = data.checkpoint === undefined ? tx.checkpoint : text(data.checkpoint, 16_000, "checkpoint");
-      if (data.approvalRequestId !== undefined) runtime.ackDecision(binding, text(data.approvalRequestId));
+      const checkpoint = data.checkpoint === undefined ? tx.checkpoint : text(data.checkpoint, "checkpoint", 16_000);
+      if (data.approvalRequestId !== undefined) runtime.ackDecision(binding, text(data.approvalRequestId, "approvalRequestId"));
       if (data.effect !== undefined) {
         const effect = jsonObject(data.effect);
         if (!effect) return bad("effect must be an object");
-        const key = text(effect.key, 256, "effect.key");
+        const key = text(effect.key, "effect.key");
         const expected = `work:${tx.transactionId}:`;
         if (!key.startsWith(expected)) return bad("effect.key must start with work:<transactionId>:");
-        const target = text(effect.target, 1000, "effect.target");
+        const target = text(effect.target, "effect.target", 1000);
         const existing = store.effect(key);
         if (existing && (existing.transactionId !== tx.transactionId || existing.target !== target || existing.kind !== "work")) {
           throw new DurableError(409, "effect_conflict");
@@ -176,7 +176,7 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
           if (exited) throw new DurableError(409, "lease_unavailable");
           store.beginEffect(key, tx.transactionId, "work", target);
         } else if (effect.receipt !== undefined) {
-          const receipt = text(effect.receipt, 8000, "effect.receipt");
+          const receipt = text(effect.receipt, "effect.receipt", 8000);
           if (existing.receipt && existing.receipt !== receipt) throw new DurableError(409, "effect_conflict");
           store.finishEffect(key, receipt);
         }
@@ -190,7 +190,7 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
     }
     case "subscriptions": {
       if (data.operation === "unregister") return bus.unsubscribe({ ...binding, requestId,
-        subscriptionId: text(data.subscriptionId, 256, "subscriptionId"), reason: text(data.reason), evidenceRef: text(data.evidenceRef, 1000, "evidenceRef") });
+        subscriptionId: text(data.subscriptionId, "subscriptionId"), reason: text(data.reason, "reason"), evidenceRef: text(data.evidenceRef, "evidenceRef", 1000) });
       if (data.operation !== "register") return bad("operation must be register or unregister");
       const ref = evidence.ref ?? tx.ref;
       if (!isGitHubRef(ref)) throw new DurableError(403, "subscription_object_out_of_scope");
@@ -199,15 +199,15 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
     case "deliveries/ack": {
       if (data.approvalRequestId !== undefined) {
         if (data.deliveryRequestId !== undefined || data.deliveryId !== undefined || data.eventKey !== undefined) return bad("approvalRequestId must be sent without deliveryRequestId, deliveryId or eventKey");
-        const approvalRequestId = text(data.approvalRequestId);
+        const approvalRequestId = text(data.approvalRequestId, "approvalRequestId");
         runtime.ackDecision(binding, approvalRequestId);
         return { approvalRequestId };
       }
-      const deliveryRequestId = text(data.deliveryRequestId, 256, "deliveryRequestId");
+      const deliveryRequestId = text(data.deliveryRequestId, "deliveryRequestId");
       if (store.events.db.prepare("SELECT stale FROM event_deliveries WHERE deliveryRequestId = ?").get(deliveryRequestId)?.stale === 1) {
         throw new DurableError(409, "delivery_receipt_mismatch");
       }
-      return bus.ackDelivery({ ...binding, deliveryRequestId, deliveryId: text(data.deliveryId, 256, "deliveryId"), eventKey: text(data.eventKey, 256, "eventKey") });
+      return bus.ackDelivery({ ...binding, deliveryRequestId, deliveryId: text(data.deliveryId, "deliveryId"), eventKey: text(data.eventKey, "eventKey") });
     }
     case "approvals": {
       const approval = approvalScope(data, tx);
@@ -263,8 +263,8 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
     if (operator && cancel) {
       if (!isSequence(data.version) || !data.version || Object.keys(data).some(key =>
         !["transactionId", "generation", "version", "reason"].includes(key))) return bad("cancel requires a positive version and only transactionId, generation, version and reason");
-      const result = runtime.cancelTransaction(text(data.transactionId), { generation: data.generation, version: data.version },
-        text(data.reason, 8000), "loopback-operator");
+      const result = runtime.cancelTransaction(text(data.transactionId, "transactionId"), { generation: data.generation, version: data.version },
+        text(data.reason, "reason", 8000), "loopback-operator");
       return reply(200, { transactionId: result.transactionId, generation: result.generation, version: result.version, status: result.status });
     }
     if (operator) {
@@ -274,16 +274,16 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
       if (data.reconciled !== undefined) {
         const receipts = jsonObject(data.reconciled);
         if (!receipts) return bad("reconciled must be an object of effect keys and receipts");
-        for (const [key, receipt] of Object.entries(receipts)) reconciled.set(text(key), text(receipt, 8000));
+        for (const [key, receipt] of Object.entries(receipts)) reconciled.set(text(key, "reconciled key"), text(receipt, "reconciled receipt", 8000));
       }
-      const result = await runtime.retryBlocked(text(data.transactionId), { generation: data.generation, version: data.version },
-        text(data.evidence, 8000, "evidence"), { reconciled, actor: "loopback-operator", signal: AbortSignal.any([shutdown, AbortSignal.timeout(30_000)]) });
+      const result = await runtime.retryBlocked(text(data.transactionId, "transactionId"), { generation: data.generation, version: data.version },
+        text(data.evidence, "evidence", 8000), { reconciled, actor: "loopback-operator", signal: AbortSignal.any([shutdown, AbortSignal.timeout(30_000)]) });
       return reply(200, { transactionId: result.transactionId, generation: result.generation, version: result.version, status: result.status });
     }
     if (!scope || data.role !== "execution" && data.role !== "review") return bad("role must be execution or review");
-    const binding: Target = { transactionId: text(data.transactionId, 256, "transactionId"), role: data.role,
-      sessionId: text(data.sessionId, 256, "sessionId"), generation: data.generation };
-    const requestId = text(data.requestId, 256, "requestId");
+    const binding: Target = { transactionId: text(data.transactionId, "transactionId"), role: data.role,
+      sessionId: text(data.sessionId, "sessionId"), generation: data.generation };
+    const requestId = text(data.requestId, "requestId");
     const tx = runtime.store.authenticate(binding, token, scope);
     const evidence = tx.status !== "running" || runtime.store.hasCallback(tx.transactionId, requestId)
       ? {} : await verify(runtime, scope, tx, data);

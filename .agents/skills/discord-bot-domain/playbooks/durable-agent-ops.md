@@ -107,7 +107,7 @@ PY
 
 ## REVIEW 实机隔离验收
 
-在 bot 工作树运行下列命令。需要 macOS 本机 Pi、Herdr、Magpie、Git 和 jq。目标仓须有本机 `origin/<baseBranch>` 基线及带一级标题的 `README.md`。仓内有 `uv.lock` 时，用独立缓存准备验证环境。
+在 bot 工作树运行下列命令。需要 macOS 本机 Pi、Herdr、Magpie、Git 和 jq。目标仓须有本机 `origin/<baseBranch>` 基线及带一级标题的 `README.md`。仓内有 `uv.lock` 时，先在目标仓准备匹配的 `.venv`。验收复制该环境到沙箱，再用冻结锁定文件离线核验。缺少依赖时返回离线准备失败。
 
 ```bash
 node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs live-review --workflow dwbonk-design --timeout 240

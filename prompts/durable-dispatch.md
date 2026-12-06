@@ -58,7 +58,7 @@ Discord 不转发 Lead 的终端输出或 stdout。完成 `CONSULT` 时，在 `h
 | `{"review":{"operation":"begin","number":123,"headSha":"0123456789abcdef0123456789abcdef01234567"}}` | `{ status, reviewKey, publicationId? }`，仅 `status: "publish"` 允许本会话发布。已有发布时返回 `published` 及 `receipt`。 |
 | `{"review":{"operation":"receipt","number":123,"headSha":"0123456789abcdef0123456789abcdef01234567","reviewId":456}}` | 发布结算返回 `{ status: "published", reviewKey, receipt: { reviewId } }`。 |
 
-取得 `publish` 后再次核对实时 head，使用 GitHub 原生 PR review 接口并显式设置 `commit_id` 为冻结 `headSha`（例如 `gh api --method POST repos/<owner>/<repo>/pulls/<number>/reviews`）。正文加入 `<!-- durable-review:<reviewKey> -->`，从返回值取得正整数 review ID。超时或重试先按该标识、审查身份及冻结 SHA 回读并结算已有 review。遇到 `pending` 不重复发布，遇到 `published` 复用已有收据。收到 HTTP 400 `invalid_callback` 时按 `detail` 修正请求。禁止合并 PR、推送受保护分支，以及创建或移动标签。
+取得 `publish` 后再次核对实时 head，用 `gh api --method POST "repos/$repository/pulls/$number/reviews" -f "commit_id=$headSha" -f "event=$event" -f "body=$body" --jq '.id'` 发布原生 review。`headSha` 取冻结 SHA，`event` 取 `COMMENT`、`APPROVE` 或 `REQUEST_CHANGES`，`body` 包含 `<!-- durable-review:<reviewKey> -->`。使用返回的正整数 review ID 提交 `receipt`。超时或重试先按该标识、审查身份及冻结 SHA 回读并结算已有 review。遇到 `pending` 不重复发布，遇到 `published` 复用已有收据。收到 HTTP 400 `invalid_callback` 时按 `detail` 修正请求。禁止合并 PR、推送受保护分支，以及创建或移动标签。
 
 结算后，从 heartbeat 读取当前 `version`，再单独向 `/v1/callbacks/phase` 提交最终交接（带通用绑定和新的 `requestId`）。
 

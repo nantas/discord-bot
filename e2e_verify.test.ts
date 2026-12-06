@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { stableKey } from "./event_router.ts";
-import { cleanupLiveReviewTerminals, runLiveReview, LiveReviewError } from "./live_review_e2e.ts";
+import { cleanupLiveReviewTerminals, liveReviewProfile, runLiveReview, LiveReviewError } from "./live_review_e2e.ts";
 import { fixturePr, fixtureReviewId, readFakeGitHub } from "./live_review_gh.ts";
 import test, { type TestContext } from "node:test";
 // @ts-expect-error The standalone CLI uses native ESM JavaScript.
@@ -172,7 +172,7 @@ test("live-review cleanup removes only sandbox terminals and their children", as
   const root = "/fixtures/live-review";
   const calls: string[] = [];
   const terminals = [
-    { address: "t2", state: "live" as "live" | "finished", parent: "t1" },
+    { address: "t2", state: "live" as "live" | "finished", parent: "t1", created_ms: 2 },
     { address: "t1", state: "live" as "live" | "finished", cwd: join(root, "base") },
     { address: "t3", state: "finished" as const, cwd: `${root}-different` },
   ];
@@ -186,7 +186,51 @@ test("live-review cleanup removes only sandbox terminals and their children", as
   assert.deepEqual(terminals.map(item => item.address), ["t3"]);
 });
 
-for (const publication of ["api-fields", "api-input", "pr-review", "blocked"] as const) {
+test("live-review cleanup leaves an unrelated replacement at a reused address", async () => {
+  const root = "/fixtures/live-review";
+  const owned = { address: "t9", created_ms: 10, cwd: `${root}/base`, state: "finished" as const };
+  const replacement = { address: "t9", created_ms: 20, cwd: "/fixture/unrelated", state: "live" as const };
+  const calls: string[] = [];
+  let observed = 0;
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => {
+    switch (++observed) {
+      case 1: return { terminals: [owned], complete: false };
+      case 2: return { terminals: [owned, replacement], complete: true };
+      case 3: return { terminals: [owned], complete: true };
+      default: return { terminals: [replacement], complete: true };
+    }
+  } }, async (op, address) => { calls.push(`${observed}: ${op} ${address}`); });
+  assert.deepEqual(calls, ["3: rm t9"]);
+  assert.ok(observed >= 5);
+});
+
+test("live-review Seatbelt allows sandbox data and denies host file contents", { skip: process.platform !== "darwin" }, context => {
+  const fixture = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-seatbelt-"));
+  context.after(() => rmSync(fixture, { recursive: true, force: true }));
+  const root = join(fixture, "sandbox");
+  const denied = join(fixture, "host-canary");
+  const allowed = join(root, "sandbox-canary");
+  mkdirSync(root);
+  writeFileSync(denied, "denied canary");
+  writeFileSync(allowed, "allowed canary");
+  const read = `try { process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8')); }
+    catch (error) { process.stderr.write(error.code); process.exitCode = 1; }`;
+  const invoke = (path: string) => spawnSync("/usr/bin/sandbox-exec", ["-p", liveReviewProfile(root, [realpathSync(process.execPath)]),
+    process.execPath, "-e", read, path], { encoding: "utf8", timeout: 4_000 });
+  const link = join(root, "linked-host-canary");
+  symlinkSync(denied, link);
+  for (const path of [denied, link]) {
+    const inaccessible = invoke(path);
+    assert.equal(inaccessible.status, 1);
+    assert.match(inaccessible.stderr, /^(EPERM|EACCES)$/);
+    assert.equal(inaccessible.stdout, "");
+  }
+  const accessible = invoke(allowed);
+  assert.equal(accessible.status, 0, accessible.stderr);
+  assert.equal(accessible.stdout, "allowed canary");
+});
+
+for (const publication of ["api-fields", "api-input", "blocked"] as const) {
   test(`live-review isolates the runner and cleans up after ${publication}`, async context => {
     const f = onboardingFixture(context);
     writeFileSync(join(f.target, "README.md"), "# Fixture\n\nSee the protocol.\n");
@@ -198,6 +242,7 @@ for (const publication of ["api-fields", "api-input", "pr-review", "blocked"] as
     let cleaned = false;
     let task: Promise<unknown> | undefined;
     const fakeCredential = "ghp_" + "x".repeat(36);
+    const auditInjection = "unrecognized fixture value that must never appear in diagnostics";
     let callbackToken: string | undefined;
     const run = runLiveReview({ workflowPath: f.workflowPath, sandboxParent: parent, timeoutSeconds: 6,
       async cleanup(box) { await task; assert.ok(existsSync(box.root)); cleaned = true; },
@@ -215,7 +260,11 @@ for (const publication of ["api-fields", "api-input", "pr-review", "blocked"] as
         assert.throws(() => gh(["api", "repos/other/project/pulls/1/reviews", "-H", `Authorization: Bearer ${fakeCredential}`]));
         const endpoint = `repos/${box.workflow.repository}/pulls/${fixturePr}/reviews`;
         assert.deepEqual(JSON.parse(gh(["api", endpoint, "--paginate"])), []);
-        assert.throws(() => gh(["api", endpoint, "-f", "event=COMMENT", "-F", `commit_id=${box.base}`]));
+        assert.throws(() => gh(["api", endpoint, "-f", "event=COMMENT", "-F", `commit_id=${box.base}`, "-f", "body=wrong SHA"]));
+        assert.throws(() => gh(["api", endpoint, "-f", "event=COMMENT", "-f", "body=unpinned fields"]));
+        assert.throws(() => gh(["api", endpoint, "--input", "-"], JSON.stringify({ event: "COMMENT", body: "unpinned JSON" })));
+        assert.throws(() => gh(["pr", "review", String(fixturePr), "--approve", "--body-file", "-"], "unpinned CLI review"));
+        assert.deepEqual(readFakeGitHub(box.statePath).reviews, []);
         return { async start({ tx, callbackUrl, token, model: launched }) {
           callbackToken = token;
           assert.equal(launched, model);
@@ -243,6 +292,7 @@ for (const publication of ["api-fields", "api-input", "pr-review", "blocked"] as
             const { version } = await heartbeat.json();
             const phase = (id: string, data: object) => request("phase", id, data);
             if (publication === "blocked") {
+              appendFileSync(box.auditPath, JSON.stringify({ command: auditInjection, method: auditInjection, outcome: auditInjection }) + "\n");
               const blocked = await phase("blocked", { phase: "review", version, status: "waiting-human", summary: "blocked",
                 waitingReason: `Tool failed with Bearer ${fakeCredential}`, handoff: { summary: `Check ${fakeCredential}` } });
               assert.equal(blocked.status, 200);
@@ -258,14 +308,13 @@ for (const publication of ["api-fields", "api-input", "pr-review", "blocked"] as
             if (publication === "api-fields") {
               assert.equal(Number(gh(["api", endpoint, "-X", "POST", "-f", "event=COMMENT", "-F", `commit_id=${box.headSha}`,
                 "-f", `body=${body}`, "--jq", ".id"])), fixtureReviewId);
-            } else if (publication === "api-input") {
+            } else {
               assert.equal(Number(gh(["api", endpoint, "--input", "-", "--jq", ".id"], JSON.stringify({ event: "REQUEST_CHANGES",
                 commit_id: box.headSha, body }))), fixtureReviewId);
-            } else {
-              assert.match(gh(["pr", "review", String(fixturePr), "--approve", "--body-file", "-"], body), /Submitted synthetic review/);
             }
             assert.equal(gh(["api", endpoint, "--jq", ".[0].commit_id"]), box.headSha);
-            assert.throws(() => gh(["pr", "review", String(fixturePr), "--comment", "--body", "Duplicate review"]));
+            assert.throws(() => gh(["api", endpoint, "--input", "-"], JSON.stringify({ event: "COMMENT", commit_id: box.headSha, body })));
+
             assert.deepEqual(readFakeGitHub(box.statePath).reviews.map(review => review.body), [body]);
             const receipt = await phase("receipt", { review: { ...review, operation: "receipt", reviewId: fixtureReviewId } });
             assert.equal((await receipt.json()).status, "published");
@@ -283,6 +332,8 @@ for (const publication of ["api-fields", "api-input", "pr-review", "blocked"] as
         const report = JSON.stringify(error.diagnostic);
         assert.match(report, /waiting-human/);
         assert.match(report, /"callback":"phase"/);
+        assert.match(report, /"command":"unknown","method":"unknown","outcome":"unknown"/);
+        assert.ok(!report.includes(auditInjection));
         assert.match(report, /"command":"unsupported"|"outcome":"denied"/);
         assert.ok(!report.includes(fakeCredential) && callbackToken && !report.includes(callbackToken));
         return true;

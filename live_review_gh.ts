@@ -89,15 +89,9 @@ function run(statePath: string, auditPath: string, args: string[]) {
           ...(opts.has("--name-only") ? ["--name-only"] : []), `${fixture.base}..${pr.headRefOid}`, "--"],
         { env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_ALLOW_PROTOCOL: "file" } }));
         break;
-      case "pr review": {
-        const action = [["--comment", "COMMENT"], ["--approve", "APPROVE"], ["--request-changes", "REQUEST_CHANGES"]]
-          .filter(([option]) => opts.has(option));
-        const file = get("--body-file");
-        if (action.length !== 1 || file !== undefined && opts.has("--body")) fail();
-        const review = saveReview(action[0][1], file === undefined ? get("--body") ?? "" : readFileSync(file === "-" ? 0 : file, "utf8"), pr.headRefOid);
-        console.log(`Submitted synthetic review ${review.id}`);
-        break;
-      }
+      case "pr review":
+        // This command cannot specify a commit_id. Only the pinned API path can publish.
+        fail();
       case "api": {
         const target = positional[0]?.split("?")[0].replace(/^\//, "");
         const endpoint = `repos/${fixture.repository}/pulls/${pr.number}/reviews`;
@@ -121,7 +115,7 @@ function run(statePath: string, auditPath: string, args: string[]) {
           if (index < 1 || !["event", "body", "commit_id"].includes(key)) fail();
           data[key] = field.slice(index + 1);
         }
-        output(saveReview(data.event ?? "COMMENT", data.body ?? "", data.commit_id ?? pr.headRefOid));
+        output(saveReview(data.event, data.body, data.commit_id));
         break;
       }
       default: fail();

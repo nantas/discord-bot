@@ -770,6 +770,15 @@ test("human parking requires a reason and handoff and operator cancel retires th
   const post = await http(context, f);
   const tx = f.store.transaction(id)!;
   const park = { requestId: "human-park", version: tx.version, phase: "waiting", status: "waiting-human", summary: "Need scope" };
+  const invalid = "private fixture value\0";
+  for (const [scope, payload, field] of [
+    ["phase", { ...park, requestId: "bad-phase-approval", handoff: { summary: "scope" }, waitingReason: "scope", approvalRequestId: invalid }, "approvalRequestId"],
+    ["deliveries/ack", { requestId: "bad-approval-ack", approvalRequestId: invalid }, "approvalRequestId"],
+    ["subscriptions", { requestId: "bad-unsubscribe-reason", operation: "unregister", subscriptionId: "subscription", reason: invalid }, "reason"],
+  ] as const) {
+    assert.deepEqual(await post(scope, id, token, payload), { status: 400, body: { error: "invalid_callback",
+      detail: `${field} must be a non-empty string of at most 256 characters without NUL` } });
+  }
   assert.equal((await post("phase", id, token, { ...park, waitingReason: "scope_missing" })).status, 400);
   assert.equal((await post("phase", id, token, { ...park, handoff: { summary: "Please identify the target" } })).status, 400);
   assert.equal((await post("phase", id, token, { ...park, waitingReason: "scope_missing",
@@ -783,10 +792,16 @@ test("human parking requires a reason and handoff and operator cancel retires th
   const credential = "fake-local-operator";
   const server = await openDurableCallbacks(f.runtime, { port: 0, operatorSecret: () => credential });
   context.after(server.close);
-  const cancel = (version: number, bearer = credential) => fetch(`${server.url}/v1/operator/cancel`, {
+  const cancel = (version: number, bearer = credential, overrides: object = {}) => fetch(`${server.url}/v1/operator/cancel`, {
     method: "POST", headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
-    body: JSON.stringify({ transactionId: id, generation: blocked.generation, version, reason: "Obsolete request" }),
+    body: JSON.stringify({ transactionId: id, generation: blocked.generation, version, reason: "Obsolete request", ...overrides }),
   });
+  for (const [field, limit] of [["transactionId", 256], ["reason", 8000]] as const) {
+    const bad = await cancel(blocked.version, credential, { [field]: invalid });
+    assert.equal(bad.status, 400);
+    assert.deepEqual(await bad.json(), { error: "invalid_callback",
+      detail: `${field} must be a non-empty string of at most ${limit} characters without NUL` });
+  }
   assert.equal((await cancel(blocked.version, token)).status, 401);
   assert.equal((await cancel(blocked.version - 1)).status, 409);
   const response = await cancel(blocked.version);
@@ -3413,9 +3428,16 @@ test("loopback operator retry authenticates separately from worker callbacks and
   assert.equal((await retry(secret, {}, { origin: "https://another-origin.example" })).status, 403);
   assert.equal((await retry(secret, { actor: "forged" })).status, 400);
   assert.equal((await retry(secret, { version: waiting.version - 1 })).status, 409);
-  for (const reconciled of [null, [], "receipt", { [workKey]: 4 }, { [workKey]: " " }, { [workKey]: "x".repeat(8001) },
-    { "bad\0key": "receipt" }, { [workKey]: "bad\0receipt" }]) {
+  for (const reconciled of [null, [], "receipt", { [workKey]: 4 }, { [workKey]: " " }, { [workKey]: "x".repeat(8001) }]) {
     assert.equal((await retry(secret, { reconciled })).status, 400);
+  }
+  for (const [overrides, field, limit] of [[{ transactionId: "bad\0id" }, "transactionId", 256],
+    [{ reconciled: { "bad\0key": "receipt" } }, "reconciled key", 256],
+    [{ reconciled: { [workKey]: "bad\0receipt" } }, "reconciled receipt", 8000]] as const) {
+    const bad = await retry(secret, overrides);
+    assert.equal(bad.status, 400);
+    assert.deepEqual(await bad.json(), { error: "invalid_callback",
+      detail: `${field} must be a non-empty string of at most ${limit} characters without NUL` });
   }
   const receipt = "verified work result";
   f.store.beginEffect(reviewKey, id, "review-publication", "review");
