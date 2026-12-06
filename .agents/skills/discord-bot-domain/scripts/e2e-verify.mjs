@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, join, posix, resolve } from 'node:path';
+import { basename, dirname, join, posix, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -376,11 +376,19 @@ async function independentDeploymentRoot(exec, deployRoot, repoRoot, rollback) {
       const tree = await probe(repoRoot, '--show-toplevel');
       if (tree.code === 0) verify(canonicalDeploymentPath(tree.stdout.trim()));
       else requireThat(rollback, 'could not resolve the source worktree root');
-    } else requireThat(rollback, 'could not resolve the source Git directory');
+    } else {
+      requireThat(rollback, 'could not resolve the source Git directory');
+      requireThat(common.code === 128, 'could not verify whether the source path is a Git repository');
+    }
   }
   if (rollback && (await pathType(root))?.isDirectory()) {
+    for (let directory = root; ; directory = dirname(directory)) {
+      requireThat(!await pathType(join(directory, '.git')), 'deploy-root must be disjoint from the source repository');
+      if (dirname(directory) === directory) break;
+    }
     const existing = await probe(root, '--git-dir');
     requireThat(existing.code !== 0, 'deploy-root must be disjoint from the source repository');
+    requireThat(existing.code === 128, 'could not verify whether deploy-root is inside a Git repository');
   }
   return root;
 }

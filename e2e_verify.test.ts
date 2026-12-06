@@ -1012,6 +1012,48 @@ test("archived CLI previews and applies standalone rollback outside Git and reje
   }
 });
 
+test("rollback rejects Git roots and fails closed when a Git probe cannot execute", async context => {
+  const f = rolloutFixture(context);
+  const base = dirname(f.repoRoot);
+  const separate = join(base, "separate-worktree");
+  const nested = join(separate, "nested");
+  mkdirSync(nested, { recursive: true });
+  git(separate, "init", "--separate-git-dir", join(base, "git-metadata"));
+  assert.ok(statSync(join(separate, ".git")).isFile());
+
+  const probes: string[] = [];
+  const unavailable = { ...f.options, repoRoot: undefined, exec: async (file: string, args: string[]) => {
+    assert.equal(file, "git");
+    probes.push(args.at(-1)!);
+    return { code: -1, stdout: "" };
+  } };
+  for (const deployRoot of [f.repoRoot, join(f.repoRoot, "web"), nested]) {
+    const result = await main(["rollout", "--rollback", "--apply", "--deploy-root", deployRoot], unavailable);
+    assert.equal(result.code, 1);
+    assert.match(result.output, /deploy-root must be disjoint from the source repository/);
+    assert.equal(existsSync(join(deployRoot, ".rollout.lock")), false);
+  }
+  assert.equal(probes.length, 0);
+
+  const result = await main(["rollout", "--rollback", "--apply"], unavailable);
+  assert.equal(result.code, 1);
+  assert.match(result.output, /could not verify whether deploy-root is inside a Git repository/);
+  const outside = join(base, "outside-git");
+  mkdirSync(outside);
+  const explicit = await main(["rollout", "--rollback", "--repo-root", outside], unavailable);
+  assert.equal(explicit.code, 1);
+  assert.match(explicit.output, /could not verify whether the source path is a Git repository/);
+  assert.deepEqual(probes, ["--git-dir", "--git-common-dir"]);
+  assert.equal(f.current().releaseId, f.previous.releaseId);
+  assert.equal(existsSync(join(f.deployRoot, ".rollout.lock")), false);
+
+  const normal = await main(["rollout", "--rollback"], { ...f.options, repoRoot: undefined });
+  assert.equal(normal.code, 0, normal.output);
+  assert.equal(JSON.parse(normal.output).target.releaseId, f.newest.releaseId);
+  const verifiedSource = await main(["rollout", "--rollback", "--repo-root", outside], f.options);
+  assert.equal(verifiedSource.code, 0, verifiedSource.output);
+});
+
 const lockOwnerScript = `
   import { command, rollout } from ${JSON.stringify(cli.href)};
   const [deployRoot, repoRoot, mode, label] = process.argv.slice(1);
