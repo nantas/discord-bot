@@ -39,13 +39,15 @@ test("consultation failure renders a gray notice with retry guidance and no reco
   const summary = consultFailureSummary("runner_status_unknown:private-terminal-reference");
   const handoff = { intent: "info" as const, summary };
   const notice: HumanNotice = { kind: "phase-handoff", object, lifecycle: "open", ...noticeDisposition("phase-handoff", handoff),
-    summary, handoff, transactionId: id };
+    summary, handoff, transactionId: id, phase: consultFailurePhase };
   const payload = renderNoticePayload({ content: summary, card: { notice, marker, count: 1 } });
   const container = payload.components?.[0];
   assert.ok(container?.type === ComponentType.Container);
   assert.equal(container.accent_color, 0x6B7280);
   assert.match(JSON.stringify(container), /无法确认后台处理进程状态.*发起新的咨询/);
-  assert.doesNotMatch(JSON.stringify(container), /private-terminal-reference|恢复|批准/);
+  const footer = container.components.at(-1);
+  assert.equal(footer && "content" in footer && footer.content, `-# 咨询未完成 · \`${id.slice(0, 8)}\` · 首次发布 · ${marker}`);
+  assert.doesNotMatch(JSON.stringify(container), /private-terminal-reference|恢复|批准|阶段交接/);
 });
 
 test("V2 payloads respect Discord field, button, color and notification constraints", () => {

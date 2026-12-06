@@ -444,13 +444,13 @@ test("Beijing bucket starts and previous starts follow all eight local boundarie
   const clock = createBucketClock();
   const starts = ["2026-01-31T14:00:00Z", "2026-01-31T16:00:00Z", "2026-02-01T00:00:00Z", "2026-02-01T04:00:00Z",
     "2026-02-01T06:00:00Z", "2026-02-01T08:00:00Z", "2026-02-01T10:00:00Z", "2026-02-01T12:00:00Z", "2026-02-01T14:00:00Z"];
-  const labels = ["00:00–08:00", "08:00–12:00", "12:00–14:00", "14:00–16:00", "16:00–18:00", "18:00–20:00", "20:00–22:00", "22:00–24:00"];
+  const labels = ["00:00 至 08:00", "08:00 至 12:00", "12:00 至 14:00", "14:00 至 16:00", "16:00 至 18:00", "18:00 至 20:00", "20:00 至 22:00", "22:00 至 24:00"];
   for (let i = 1; i < starts.length; i++) {
     const at = Date.parse(starts[i]);
     assert.equal(clock.bucketWindowStart(at - 1), starts[i - 1]);
     assert.equal(clock.bucketWindowStart(at), starts[i]);
     assert.equal(clock.previousBucketWindowStart(at), starts[i - 1]);
-    assert.equal(clock.label(at), `${labels[i - 1]} CST`);
+    assert.equal(clock.label(at), `${labels[i - 1]}（UTC+8）`);
   }
   const fractional = createBucketClock({ timezone: "Asia/Kolkata", boundaries: [0, 12] });
   assert.equal(fractional.bucketWindowStart(Date.parse("2026-02-01T07:00:00Z")), "2026-02-01T06:30:00Z");
@@ -533,7 +533,7 @@ test("rollover sweeps before reminders, reconciles lost receipts across restarts
   f.db.exec("UPDATE transactions SET queue_block_reason = 'slots_full' WHERE transactionId = 'visible-tx'");
   f.setTime("2026-02-01T08:00:00Z");
   await tick(signal);
-  assert.match(sent[1].content, /16:00–18:00 CST.*排队中 1/s);
+  assert.match(sent[1].content, /16:00 至 18:00（UTC\+8）.*排队中 1/s);
   f.db.prepare("UPDATE transactions SET status = 'waiting-human', waitingReason = ? WHERE transactionId = 'human-tx'")
     .run(`确认范围 ${"字".repeat(48)} ${secret}`);
   f.db.exec("UPDATE transactions SET status = 'waiting-approval', waitingReason = '批准范围' WHERE transactionId = 'approval-tx'");
@@ -542,7 +542,7 @@ test("rollover sweeps before reminders, reconciles lost receipts across restarts
   f.setTime("2026-02-01T16:00:00Z");
   await tick(signal);
   assert.equal(sent.length, 4);
-  assert.match(sent[3].content, /^2 项事务需要人工处理。.*00:00–08:00 CST.*等待人工.*确认范围.*等待审批.*批准范围.*`\/inbox`.*运行概况.*排队中 1 项/s);
+  assert.match(sent[3].content, /^2 项事务需要人工处理。.*00:00 至 08:00（UTC\+8）.*等待人工.*确认范围.*等待审批.*批准范围.*`\/inbox`.*运行概况.*排队中 1 项/s);
   assert.match(sent[3].content, /\[REDACTED\]/);
   assert.doesNotMatch(JSON.stringify(sent), /other-repo|owner\/private|fixture-opaque/);
   f.reopen();
@@ -619,7 +619,7 @@ test("dialogue replies pass the human guard, repair one style issue and drop lin
   try {
     await service.accept("guarded", "确认范围了吗");
     await service.accept("unverifiable", "还有别的记录吗");
-    assert.deepEqual(f.sent.map(({ text }) => text), ["范围已确认，可以继续。", "详见 外部记录。"]);
+    assert.deepEqual(f.sent.map(({ text }) => text), ["范围已确认，可以继续。", "（已移除 1 条未核验链接）"]);
     assert.doesNotMatch(JSON.stringify(f.sent), /evil\.example\.test/);
     assert.equal(f.errors.length, 0);
   } finally { await service.close(); }

@@ -129,8 +129,8 @@ test("chunking keeps every part inside the limit and never breaks a fence or lin
 
 test("unverifiable links are stripped without dropping the surrounding facts", () => {
   const kept = stripUnallowedUrls(`结论 [记录](<${report}>) 与 [外部](<https://evil.example.test/x>)。`, [report]);
-  assert.equal(kept, "结论 [记录](<https://github.com/owner/project/issues/75>) 与 外部。");
-  assert.equal(stripUnallowedUrls(`见 https://evil.example.test/x`, [report]), "见 （链接已省略）");
+  assert.equal(kept, "结论 [记录](<https://github.com/owner/project/issues/75>) 与 外部。\n\n（已移除 1 条未核验链接）");
+  assert.equal(stripUnallowedUrls(`见 https://evil.example.test/x`, [report]), "（已移除 1 条未核验链接）");
   assert.equal(stripUnallowedUrls(`见 https://github.com/other/repo/pull/1`, [report], ["https://github.com/other/repo/"]),
     "见 https://github.com/other/repo/pull/1");
 });
@@ -182,7 +182,7 @@ test("literal empty-slot cleanup and canonical URL spans preserve valid evidence
   assert.equal(cleanEmptySlotArtifacts(`发布基线 ${folded}。`), `发布基线 ${folded}。`);
   assert.equal(cleanEmptySlotArtifacts("当前基线 `abcdef0`。提交 。版本 ？"), "当前基线 `abcdef0`。提交。版本？");
   assert.deepEqual(extractUrls(`${folded} 与 <${url}>、[普通链接](${url})`), [url, url, url]);
-  assert.equal(stripUnallowedUrls(`${folded} 与 <https://unlisted.test/n>`, [url]), `${folded} 与 （链接已省略）`);
+  assert.equal(stripUnallowedUrls(`${folded}\n\n参考链接 <https://unlisted.test/n>`, [url]), `${folded}\n\n（已移除 1 条未核验链接）`);
 });
 
 test("a clipped fence stays closed and a hard failure never invokes the rewrite", async () => {
@@ -205,4 +205,21 @@ test("batch totals and affirmative merge variants require structured evidence", 
     assert.ok(guardHumanText(text, opts).ok, text);
   assert.ok(guardHumanText("本批共有 99 条 PR。", opts).issues.includes("unexpected_event_count"));
   assert.ok(guardHumanText("本批共有 1 条 PR。", opts).ok);
+});
+
+
+test("stripping unverified links removes empty pointer labels and reports the exact count", () => {
+  const allowed = "https://example.test/source?a=1!";
+  const text = `当前结论。 [记录](<${allowed}>)\n\n参考链接 ： <https://unlisted.test/a>\n原文链接: [来源](https://unlisted.test/b) `;
+  assert.equal(stripUnallowedUrls(text, [allowed]), `当前结论。 [记录](<${allowed}>)\n\n（已移除 2 条未核验链接）`);
+});
+
+test("merge clauses ignore punctuation inside links and check every mentioned PR number", () => {
+  const one = "https://github.com/owner/project/pull/1?source=log!";
+  const two = "https://github.com/owner/project/pull/2";
+  const opts: GuardOptions = { surface: "digest", allowedUrls: [one, two], confirmedMergeUrls: new Set([one]),
+    confirmedMergedPrNumbers: new Set([1]), hasUnmergedPrs: true };
+  assert.ok(guardHumanText(`[PR #1，缓存修复](<${one}>) 已合并；[PR #2](<${two}>) 尚未合并。`, opts).ok);
+  for (const text of ["PR 2 已确认合并。", "#1 和 #2 均已合并。", "已合并。", "拉取请求 2 合入主分支。"])
+    assert.ok(guardHumanText(text, opts).issues.includes("unconfirmed_merged_claim"), text);
 });

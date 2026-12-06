@@ -28,6 +28,8 @@
 
 ### 通道 B · D1–D6 评分
 
+Discord 文案以 `prompts/human-style.md` 为准。它在中文正文中优先于 `unslop` 第 19 条。中文使用全角引号“这样”，英文使用直引号。`unslop` 的其他规则照常适用。
+
 按 `prompts/human-style.md` 的六个维度各给 1–7 整数分：
 
 | 维度 | 关注点 |

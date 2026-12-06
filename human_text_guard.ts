@@ -13,6 +13,8 @@ export type GuardOptions = {
   allowedUrlPrefixes?: Iterable<string>;
   forbidMergedClaim?: boolean;
   confirmedMergeUrls?: ReadonlySet<string>;
+  confirmedMergedPrNumbers?: ReadonlySet<number>;
+  hasUnmergedPrs?: boolean;
   expectedEventCount?: number;
   maxLength?: number;
   sanitizeText?: (value: string) => string;
@@ -125,17 +127,32 @@ export function guardHumanText(value: string, options: GuardOptions): GuardResul
   if (/(?<!\\)<(?:@!?|@&|#)\d+>|(?<!\\)@(?:everyone|here)\b/i.test(outside)) hard.push("unexpected_mention");
   const claimsMerge = (line: string) => /(?:已(?:经)?\s*(?:(?:成功|确认|完成)\s*)?合并|合并\s*(?:完成|成功|[了到入])|完成\s*合并|合入|\bmerged\b(?!\s*[:=]\s*false)|(?:^|\s)合并(?=\s*\[))/i.test(
     line.replace(/(?:尚未|并未|并没有|没有|不会|未曾|未被|未见|从未|未|无|不|没有确认|并非)\s*(?:(?:成功|确认|完成|发生|执行)\s*)?(?:合并|合入)(?:了)?|(?:not|never|no)\s+(?:been\s+)?merged/gi, ""));
-  if ((options.forbidMergedClaim || options.confirmedMergeUrls) && outside.split("\n").some(line => {
-    const spans = urlSpans(line);
-    const visible = spans.reduceRight((text, { index, end, label }) =>
-      text.slice(0, index) + (label ?? blank(text.slice(index, end))) + text.slice(end), line);
-    if (!claimsMerge(visible) && !claimsMerge(line.replace(/<[^>]+>/g, ""))) return false;
-    const prUrls = extractUrls(line).filter(url => /\/pull\/\d+(?:$|[#?])/.test(url));
-    const numbers = [...visible.matchAll(/(?:\bPR|拉取请求)\s*#\s*(\d+)/gi)].map(match => match[1]);
-    const linkedNumbers = new Set(prUrls.map(url => /\/pull\/(\d+)/.exec(url)?.[1]));
-    return options.forbidMergedClaim || !prUrls.length || prUrls.some(url => !options.confirmedMergeUrls?.has(url)) ||
-      numbers.some(number => !linkedNumbers.has(number));
-  })) hard.push("unconfirmed_merged_claim");
+  if (options.forbidMergedClaim || options.confirmedMergeUrls || options.confirmedMergedPrNumbers || options.hasUnmergedPrs) {
+    const confirmed = options.confirmedMergedPrNumbers ?? new Set([...options.confirmedMergeUrls ?? []]
+      .flatMap(url => /\/pull\/(\d+)/.exec(url)?.[1] ?? []).map(Number));
+    const hasUnconfirmedClaim = (clause: string) => {
+      const spans = urlSpans(clause);
+      const visible = spans.reduceRight((text, { index, end, label }) =>
+        text.slice(0, index) + (label ?? blank(text.slice(index, end))) + text.slice(end), clause);
+      if (!claimsMerge(visible) && !claimsMerge(clause.replace(/<[^>]+>/g, ""))) return false;
+      if (options.forbidMergedClaim) return true;
+      const links = extractUrls(clause).filter(url => /\/pull\/\d+(?:$|[#?])/.test(url));
+      const numbers = [...visible.matchAll(/(?:\bPR|拉取请求)\s*#?\s*(\d+)|#(\d+)/gi)].map(match => Number(match[1] ?? match[2]));
+      numbers.push(...links.map(url => Number(/\/pull\/(\d+)/.exec(url)?.[1])));
+      if (!numbers.length) return Boolean(options.hasUnmergedPrs || !confirmed.size);
+      return numbers.some(number => !confirmed.has(number)) ||
+        (options.confirmedMergeUrls !== undefined && links.some(url => !options.confirmedMergeUrls!.has(url)));
+    };
+    if (outside.split("\n").some(line => {
+      const masked = urlSpans(line).reduceRight((text, { index, end }) => text.slice(0, index) + blank(text.slice(index, end)) + text.slice(end), line);
+      let start = 0;
+      for (const boundary of masked.matchAll(/[，,；;。！？!?]+/g)) {
+        if (hasUnconfirmedClaim(line.slice(start, boundary.index))) return true;
+        start = boundary.index + boundary[0].length;
+      }
+      return hasUnconfirmedClaim(line.slice(start));
+    })) hard.push("unconfirmed_merged_claim");
+  }
   if (options.expectedEventCount !== undefined && [...prose.matchAll(/(?:本批(?:次)?\s*(?:(?:总|共)计|共有|共|有)|事件(?:总数|合计)\s*[为：:]?)\s*([0-9０-９]+)\s*(?:条|项|个|件)/g)]
     .some(([, count]) => Number(count!.normalize("NFKC")) !== options.expectedEventCount)) hard.push("unexpected_event_count");
   if (prose.split(/\n+/).some(line => !/^\s*(?:[-*+•]|\d+[.)])\s/.test(line) && line.trim().length > 260 && (line.match(/[。！？.!?](?=\s|$|[^\d\s])/g)?.length ?? 0) >= 4)) soft.push("wall_of_text");
@@ -176,12 +193,20 @@ export function stripUnallowedUrls(value: string, allowedUrls: Iterable<string> 
   const prefixes = [...(allowedUrlPrefixes ?? [])].map(prefix => prefix.toLowerCase());
   const permitted = (url: string) => allowed.has(url) || prefixes.some(prefix => url.toLowerCase().startsWith(prefix));
   let text = value;
+  let omitted = 0;
   for (const { url, label, index, end } of urlSpans(value).reverse()) {
-    if (safeUrl(url) && permitted(url)) continue;
-    const replacement = label === undefined ? "（链接已省略）" : stripUnallowedUrls(label, allowed, prefixes);
-    text = text.slice(0, index) + replacement + text.slice(end);
+    const labelUrls = extractUrls(label ?? "");
+    const omittedHere = Number(!safeUrl(url) || !permitted(url)) + labelUrls.filter(link => !safeUrl(link) || !permitted(link)).length;
+    if (!omittedHere) continue;
+    const before = text.slice(0, index);
+    const pointer = /(?:参考链接|详见链接|原文链接|相关链接|链接|详见|参见|另见|(?<![\p{L}\p{N}])见)[ \t]*[：:]?[ \t]*$/u.exec(before);
+    const replacement = label !== undefined && !pointer && !labelUrls.length ? label : "";
+    const rest = text.slice(end);
+    const after = pointer ? rest.replace(/^[ \t]*[。！!?？]?(?=\s|$)/, "") : rest;
+    text = before.slice(0, pointer?.index ?? before.length) + replacement + after;
+    omitted += omittedHere;
   }
-  return text;
+  return omitted ? [text.trim(), `（已移除 ${omitted} 条未核验链接）`].filter(Boolean).join("\n\n") : value;
 }
 
 export type RewriteHumanText = (input: { draft: string; issues: readonly GuardIssue[]; grounded: unknown }, signal: AbortSignal) => Promise<string | undefined>;

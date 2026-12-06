@@ -3637,3 +3637,28 @@ test("a timed-out broadcast recovery and previously queued body pass the same ou
     assert.deepEqual(sent, ["[REDACTED] PR #1 已打开。"]);
   } finally { db.close(); feed.close(); await rm(directory, { recursive: true, force: true }); }
 });
+
+test("mixed PR broadcasts bind each merge claim to the PR in the same clause", async () => {
+  const repo = "owner/project";
+  const prUrl = (number: number) => `https://github.com/${repo}/pull/${number}`;
+  const link = (number: number) => `[PR #${number}](<${prUrl(number)}>)`;
+  const events: ProjectEvent[] = [
+    { id: "merged-pr", number: 1, type: "PullRequestEvent", action: "merged", merged: true, at: fetchedAt, url: prUrl(1) },
+    { id: "opened-pr", number: 2, type: "PullRequestEvent", action: "opened", merged: false, at: fetchedAt, url: prUrl(2) },
+  ];
+  const accurate = `${link(1)} 已合并，${link(2)} 已打开。`;
+  for (const [draft, expected] of [[accurate, [accurate]], [`${link(1)} 更新了说明，#2 已合并。`, []],
+    [`${link(1)} 更新了说明，已合并。`, []], [`${link(1)} 和 #2 已合并。`, []]] as const) {
+    const output: string[] = [];
+    const errors: string[] = [];
+    const feed = openProjectFeed({ statePath: ":memory:", repos: [repo], channelId: "c", summarize: async () => draft,
+      publish: async ({ content }) => { output.push(content); }, onError: (_, error) => errors.push(error) });
+    const signal = AbortSignal.timeout(5_000);
+    try {
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
+      await feed.tick({ fetchedAt, repositories: [{ repo, events }] }, signal);
+      assert.deepEqual(output, expected, draft);
+      assert.deepEqual(errors, expected.length ? [] : ["Error"], draft);
+    } finally { feed.close(); }
+  }
+});

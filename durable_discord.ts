@@ -313,7 +313,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     };
     const cacheKey = stableKey("handoff-presentation", JSON.stringify({ ...presentation,
       repository: notice.object.repository, objectKind: notice.object.kind, number: notice.object.number,
-      approvalPreview: Boolean(notice.approvalPreview), status: notice.waitingReason,
+      approvalPreview: notice.approvalPreview ?? "", status: notice.waitingReason,
     }));
     const check = (body: string) => guardHumanText(body, { surface: "handoff-card", allowedUrls, sanitizeText, maxLength: 2400, forbidMergedClaim: true });
     return withSlot(`handoff-copy:${cacheKey}`, async () => {
@@ -561,6 +561,7 @@ function escapeEvidenceLabel(label: string) {
 
 const footerLabels: Record<string, string> = { approval: "审批请求", blocker: "阻塞待恢复", notify: "动态通知" };
 function footerLabel(notice: HumanNotice) {
+  if (notice.phase === consultFailurePhase) return "咨询未完成";
   if (notice.handoff?.gate) return plainText(notice.handoff.gate, 60);
   if (notice.kind === "phase-handoff") return notice.richConsult ? "咨询结论" : "阶段交接";
   return footerLabels[notice.kind] ?? plainText(notice.kind, 60);
@@ -614,7 +615,8 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   const text = (content: string) => ({ type: ComponentType.TextDisplay, content: sanitizeText(content) });
   const objectTitle = object.kind === "discord_request" ? discordRequestTitle(object.title) : plainText(object.title ?? "", 140);
   const header = text(`### ${{ recover: "🔴", decide: "🟠", action: "🔵", fyi: "⚪" }[tone]} ${badge} · ${objectLabel(object)} ${objectTitle}`.trim());
-  const short = (notice.approvalId ?? notice.transactionId)?.slice(0, 8) ?? `#${object.number}`;
+  const id = notice.approvalId ?? notice.transactionId;
+  const short = id ? `\`${id.slice(0, 8)}\`` : `#${object.number}`;
   const footer = text(`-# ${footerLabel(notice)} · ${short} · ${count > 1 ? `已合并 ${count} 次更新` : "首次发布"}`);
   footer.content += ` · ${marker}`;
   const textLimit = 4000;
@@ -853,8 +855,8 @@ export async function handleInboxCommandInteraction(store: DurableStore, config:
     const url = channel && message ? `https://discord.com/channels/${interaction.guildId}/${channel}/${message}` : object.url;
     const title = object.kind === "discord_request" ? discordRequestTitle(object.title) : plainText(object.title ?? "", 95);
     const name = `${objectLabel(object)} ${title}`.trim();
-    const label = issueDraft ? (channel && message ? "查看建单审批" : "查看原对象") : "查看";
-    const lead = issueDraft ? "新 Issue 草案待审批" : conciseText(summary, 120);
+    const label = issueDraft ? (channel && message ? "查看建单审批卡" : object.kind === "issue" ? `查看来源 Issue #${object.number}` : "查看来源对象") : "查看";
+    const lead = issueDraft ? "新 Issue 草案待审批，新 Issue 尚未创建。" : conciseText(summary, 120);
     groups[group].push(clean(`${name} · ${lead} [${label}](<${url}>)`));
   }
   const channels = new Set([...workflows.values()].map(w => config.instance.discord.channelIds[w.discordChannel]));

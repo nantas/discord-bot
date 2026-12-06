@@ -7311,3 +7311,45 @@ test("presentation follows changed titles and actions, skips failed consultation
   assert.doesNotMatch(JSON.stringify(edits.at(-1)), /等待人工恢复/);
   assert.equal(JSON.parse(f.store.getPresentationSlot(slot.slot_key)!.last_notice_json).presentedBody, undefined);
 });
+
+test("editing the same approval draft invalidates its cached narrative", async t => {
+  const f = fixture(t);
+  const discord = fakeDiscord();
+  const tx = f.store.admit(f.intent(), f.folder);
+  const initial = f.store.openApproval(tx, "draft-cache", "issue-create", "创建新 Issue 吗？", f.workflow.approval.approverGroup,
+    issueState, { summary: "请核对草案。" }, { targetRepository: repository.fullName, draftHash: "b".repeat(64), draft: { title: "草案", body: "甲" } });
+  const approval = f.store.approval(initial.approvalId)!;
+  const calls: string[] = [];
+  const view = createDurablePresentation(f.store, f.config, discord.port, () => [], async ({ key }) => {
+    calls.push(key);
+    return `审批说明 ${calls.length}。`;
+  });
+  let inbox = "";
+  await handleInboxCommandInteraction(f.store, f.config, { commandName: "inbox", guildId: guild, user: actor,
+    reply: async (payload: unknown) => { inbox = JSON.stringify(payload); },
+  } as unknown as Parameters<typeof handleInboxCommandInteraction>[2], () => [], "http://localhost/");
+  assert.match(inbox, /新 Issue 草案待审批，新 Issue 尚未创建。.*查看来源 Issue #12/);
+
+  await view.approval(tx, approval);
+  const binding = approval.binding!;
+  const draft = binding.issue!;
+  await view.approval(tx, { ...approval, version: approval.version + 1, binding: { ...binding, issue: { ...draft, draft: { ...draft.draft, body: "乙" } } } });
+  assert.equal(calls.length, 2);
+  assert.notEqual(calls[0], calls[1]);
+  assert.equal(f.store.getPresentedHandoff(calls[1]), "审批说明 2。");
+});
+
+test("an already closed object settles late card receipts without retaining the narrative", t => {
+  const f = fixture(t);
+  f.store.observePresentationObject(issue, "closed");
+  const notice = { kind: "phase-handoff", lifecycle: "open", disposition: "action", badge: "待你实操", summary: "待处理。",
+    presentedBody: "仍在等待。", object: objectMeta(issue) };
+  f.store.upsertPresentationSlot({ slot_key: "late", thread_id: "parent-channel", channel_id: "parent-channel", message_id: "message-1",
+    disposition: "action", digest: "late", update_count: 1, format_version: "v2", last_notice_json: JSON.stringify(notice),
+    created_at: 1, updated_at: 1 });
+  const slot = f.store.getPresentationSlot("late")!;
+  assert.equal(slot.pending_sync, 1);
+  const saved = JSON.parse(slot.last_notice_json);
+  assert.equal(saved.lifecycle, "resolved");
+  assert.equal(saved.presentedBody, undefined);
+});

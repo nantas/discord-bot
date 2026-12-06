@@ -168,11 +168,17 @@ function createProjectFeed(db: DatabaseSync, {
 }: FeedOptions) {
   const sanitizeText = secrets ? (text: string) => redactBucketText(text, secrets()) : (text: string) => text;
   function guardOptions(events: readonly ProjectEvent[], surface: "announce" | "digest") {
+    const prs = events.filter(({ type }) => type === "PullRequestEvent");
+    const merged = prs.filter(event => event.merged === true || (event.merged === undefined && event.action === "merged"));
+    const confirmedMergedPrNumbers = new Set(merged.flatMap(({ number, url }) => {
+      const confirmed = number ?? Number(/\/pull\/(\d+)/.exec(url)?.[1]);
+      return Number.isSafeInteger(confirmed) && confirmed > 0 ? [confirmed] : [];
+    }));
     return {
       surface, sanitizeText, maxLength: 1900, expectedEventCount: events.length,
-      allowedUrls: events.map(({ url }) => url),
-      confirmedMergeUrls: new Set(events.filter(({ type, merged, action }) =>
-        type === "PullRequestEvent" && (merged === true || (merged === undefined && action === "merged"))).map(({ url }) => url)),
+      allowedUrls: events.map(({ url }) => url), confirmedMergedPrNumbers,
+      confirmedMergeUrls: new Set(merged.map(({ url }) => url)),
+      forbidMergedClaim: merged.length === 0, hasUnmergedPrs: prs.length !== merged.length,
     };
   }
 

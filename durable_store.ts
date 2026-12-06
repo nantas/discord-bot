@@ -1558,6 +1558,7 @@ export class DurableStore {
         if ((closed || moved) && notice.lifecycle === 'open') {
           notice.lifecycle = 'resolved';
           notice.badge = '已结束';
+          notice.presentedBody = undefined;
           pending = 1;
         }
       }
