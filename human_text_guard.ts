@@ -122,29 +122,32 @@ function hasUnconfirmedMerge(outside: string, options: GuardOptions) {
       const { index, end, label } = links[Number(position)]!;
       return labelsOnly ? (label === undefined ? " " : "[" + label + "]") : line.slice(index, end);
     });
+    const isBareSubjectSegment = (segment: string, merged: boolean) => {
+      const predicate = segment.replace(token, "").replace(prReference(), "").replace(/以及|还有|和|与|及|跟/g, "");
+      return !merged && (predicate.match(/[\p{Script=Han}a-z]/giu)?.length ?? 0) < 2;
+    };
     const spans: string[] = [];
     let prose = masked;
     const parenthetical = /（([^（）()]+)）|\(([^（）()]+)\)/g;
     while (parenthetical.test(prose)) {
       prose = prose.replace(parenthetical, (_, fullwidth, ascii) => {
-        spans.push(fullwidth ?? ascii);
+        const inner = fullwidth ?? ascii;
+        if (isBareSubjectSegment(inner, claimsMerge(restore(inner, true)))) return ` ${inner} `;
+        spans.push(inner);
         return " ";
       });
     }
     spans.push(prose);
     return spans.some(span => span.split(/[\n。！？!?；;]+/).some(sentence => {
-      const visible = restore(sentence, true);
-      if (!claimsMerge(visible)) return false;
-      if (/(?:均|都|全部|全员|一并|一起|同样|皆)/.test(visible)) return unconfirmed(subjects(visible, restore(sentence)));
+      if (!claimsMerge(restore(sentence, true))) return false;
       const pending: ReturnType<typeof subjects> = { numbers: [], urls: [] };
       for (const segment of sentence.split(/[，,、]+/)) {
         const visible = restore(segment, true);
         const { numbers, urls } = subjects(visible, restore(segment));
         pending.numbers.push(...numbers);
         pending.urls.push(...urls);
-        const predicate = segment.replace(token, "").replace(prReference(), "").replace(/以及|还有|和|与|及|跟/g, "");
         const merged = claimsMerge(visible);
-        if (!merged && (predicate.match(/[\p{Script=Han}a-z]/giu)?.length ?? 0) < 2) continue;
+        if (isBareSubjectSegment(segment, merged)) continue;
         if (merged && unconfirmed(pending)) return true;
         pending.numbers.length = 0;
         pending.urls.length = 0;

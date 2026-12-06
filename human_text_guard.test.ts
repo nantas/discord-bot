@@ -251,11 +251,14 @@ test("mixed batches isolate parentheticals and carry comma-separated subjects in
   const mixed: GuardOptions = { surface: "announce", allowedUrls: [one, two], confirmedMergeUrls: new Set([one]),
     confirmedMergedPrNumbers: new Set([1]), hasUnmergedPrs: true };
   for (const text of [collective, opened + ", " + merged + " 已合并。", merged + " 更新了说明，#2 已合并。", subjectless,
-    merged + " 已合并（" + opened + " 已合并）。", opened + "、" + merged + " 已合并。"]) {
+    merged + " 已合并（" + opened + " 已合并）。", opened + "、" + merged + " 都已合并。",
+    opened + " 和 " + merged + " 已合并。", merged + "（以及 " + opened + "）已合并。",
+    merged + "（含 #2）已合并。", merged + " (#2) 已合并。", "两者均已合并。"]) {
     assert.ok(guardHumanText(text, mixed).issues.includes("unconfirmed_merged_claim"), text);
   }
   for (const text of [merged + " 已合并（" + opened + " 未合并）。", merged + " 已合并 (" + opened + " 未合并)。",
-    merged + " 已合并，" + opened + " 已打开。", opened + " 未合并，" + merged + " 已合并。"]) {
+    merged + " 已合并，" + opened + " 已打开。", opened + " 未合并，" + merged + " 已合并。",
+    opened + " 已打开，" + merged + " 的改动都已合并。", merged + " 已合并，" + opened + " 同样还在等待审查。"]) {
     assert.ok(guardHumanText(text, mixed).ok, text);
   }
   const allMerged = { ...mixed, confirmedMergeUrls: new Set([one, two]), confirmedMergedPrNumbers: new Set([1, 2]), hasUnmergedPrs: false };

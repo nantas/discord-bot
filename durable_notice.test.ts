@@ -293,16 +293,19 @@ test("history reconciles markers in owned nested TextDisplays and legacy plain t
 });
 
 test("a 2400-character narrative preserves the full approval draft and mentions within Discord's budget", () => {
-  const preview = `目标仓库 fixture/repo\n标题 审查草案\n${"文".repeat(2150)}\n需要核实付款条件。`;
+  const prefix = "目标仓库 fixture/repo\n标题 审查草案\n";
+  const preview = `${prefix}${"文".repeat(2200 - prefix.length - "\n终。".length)}\n终。`;
+  assert.equal(preview.length, 2200);
+  const mentionUsers = Array.from({ length: 20 }, (_, index) => (1_000_000_000_000_000_000n + BigInt(index)).toString());
   const notice: HumanNotice = { kind: "approval", ...noticeDisposition("approval"), lifecycle: "open", object,
     approvalId: id, summary: "请核对草案。", approvalPreview: preview, presentedBody: "字".repeat(2400) };
   for (const approvalPreview of [preview, `**草案预览**\n${preview}`]) {
-    const payload = renderNoticePayload({ content: "", card: { notice: { ...notice, approvalPreview }, marker, count: 1, mentionUsers: ["52"] } });
+    const payload = renderNoticePayload({ content: "", card: { notice: { ...notice, approvalPreview }, marker, count: 1, mentionUsers } });
     const rows = JSON.parse(JSON.stringify(payload)).components[0].components as { content?: string; components?: { content?: string }[] }[];
     const text = rows.flatMap(row => [row.content ?? "", ...(row.components ?? []).map(child => child.content ?? "")]).join("");
     assert.ok(text.includes(`**草案预览**\n${preview}`));
     assert.equal(text.match(/\*\*草案预览\*\*/g)?.length, 1);
-    assert.ok(text.includes("<@52>"));
+    assert.deepEqual([...text.matchAll(/<@(\d+)>/g)].map(match => match[1]), mentionUsers);
     assert.ok(text.length <= 4000);
   }
 });

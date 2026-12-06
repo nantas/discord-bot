@@ -630,10 +630,11 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   const mentions = speakers?.length ? speakers.map(id => `<@${id}>`).join(" ") : "";
   const previewHeading = "**草案预览**";
   const draft = notice.approvalPreview ? sanitizeText(notice.approvalPreview).trimStart() : "";
-  const preview = draft && !draft.startsWith(previewHeading) ? `${previewHeading}\n${draft}` : draft;
+  const preview = draft.startsWith(previewHeading) ? draft.slice(previewHeading.length).replace(/^\r?\n/, "") : draft;
   if (notice.presentedBody && notice.lifecycle === "open" && !notice.synthetic && notice.phase !== consultFailurePhase) {
     const reason = notice.kind === "blocker" ? sanitizeText(conciseText(notice.summary)) : "";
-    const locked = [mentions, truncateStructuredMarkdown(preview, 2200, "\n……（完整草案请点「技术详情」）")].filter(Boolean).join("\n\n");
+    const locked = [mentions, draft && `${previewHeading}\n${truncateStructuredMarkdown(preview, 2200,
+      "\n……（完整草案请点「技术详情」）")}`].filter(Boolean).join("\n\n");
     const reserved = [reason, locked].filter(Boolean).reduce((total, part) => total + part.length + 2, 0);
     const narrative = truncateStructuredMarkdown(sanitizeText(notice.presentedBody), bodyLimit - reserved,
       "\n……（其余内容请点「技术详情」）");
@@ -649,7 +650,7 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
     body = renderFullHandoffBody(handoff, sanitizeText, bodyLimit, !!notice.approvalPreview);
   } else {
     const leadSource = notice.kind === "blocker" ? notice.summary : handoff?.headline ?? notice.summary;
-    const lead = preview && notice.kind === "approval" ?
+    const lead = draft && notice.kind === "approval" ?
       truncateStructuredMarkdown(leadSource.split(/\r?\n/).map(line => conciseText(line)).join("\n").trim(), 340, "…") : conciseText(leadSource);
     const lines = [lead || "查看技术详情了解进展。"];
     const requestSummary = notice.requestSummary?.trim();
@@ -666,9 +667,10 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
     const hasOptionButtons = notice.approvalId && message.components?.some(row => row.components.some(button => /^approval:(?:choice|c):/.test(button.custom_id)));
     const options = (handoff?.options ?? []).filter(option => !hasOptionButtons || option.description?.trim()).map(option =>
       `- ${plainText(option.label, 34)}${option.description ? ` · ${plainText(option.description, 56)}` : ""}`);
-    if (preview) {
-      const budget = Math.min(2200, bodyLimit - sanitizeText([...lines, ...options].join("\n")).length - 2);
-      if (budget > previewHeading.length + 1) lines.push("", truncateStructuredMarkdown(preview, budget, "…"));
+    if (draft) {
+      const reserved = sanitizeText([...lines, ...options].join("\n")).length + previewHeading.length + 3;
+      const budget = Math.min(2200, bodyLimit - reserved);
+      if (budget > 0) lines.push("", previewHeading, truncateStructuredMarkdown(preview, budget, "…"));
     }
     lines.push(...options);
     // Evidence links stay folded so a fallback card never shows a bare long URL.
@@ -680,7 +682,7 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
     });
     if (evidence.length) {
       const label = "**关键证据**";
-      if (preview) {
+      if (draft) {
         const fitting: string[] = [];
         for (const line of evidence) {
           if (sanitizeText([...lines, "", label, ...fitting, line].join("\n")).length <= bodyLimit) fitting.push(line);
