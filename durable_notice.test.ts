@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ComponentType, MessageFlags, type Client } from "discord.js";
+import { ComponentType, MessageFlags, Routes, type Client } from "discord.js";
 import { approvalButtons, discordPresentationPort, renderNoticePayload } from "./durable_discord.ts";
 import { parseHandoff } from "./durable_handoff.ts";
-import { noticeDisposition, notifySummary, objectMeta, waitingReasonText, type HumanNotice } from "./durable_notice.ts";
+import { discordRequestTitle, noticeDisposition, noticeSummary, notifySummary, objectMeta, waitingReasonText, type HumanNotice } from "./durable_notice.ts";
 import type { RouteIntent } from "./event_store.ts";
 
 const object = objectMeta({ repository: { id: 12, fullName: "fixture/repo" }, object: { kind: "issue", number: 42 } }, "检查标题");
@@ -73,6 +73,89 @@ test("tool-prefixed titles, options and actionable instructions remain readable"
   assert.doesNotMatch(json,/\*\*前置阻塞\*\*|\*\*问题\*\*/);
   notice.handoff!.nextStep = "  ";
   assert.doesNotMatch(JSON.stringify(renderNoticePayload({content:"",card:{notice,marker,count:1}})),/\*\*下一步\*\*/);
+});
+
+test("Discord request titles keep the first sentence and at most 48 Unicode code points", () => {
+  assert.equal(discordRequestTitle(" \r\n  查看  结果。然后调整\n补充说明", "CONSULT"), "[CONSULT] 查看 结果");
+  for (const boundary of ["。", "！", "？", "!", "?", "."]) {
+    assert.equal(discordRequestTitle(`First sentence${boundary} Second sentence`), "First sentence");
+  }
+  assert.equal(discordRequestTitle("Read durable_discord.ts and v1.1 first. Then reply", "REVIEW"),
+    "[REVIEW] Read durable_discord.ts and v1.1 first");
+  assert.equal(discordRequestTitle("Read v1.1. This continues"), "Read v1.1. This continues");
+  for (const action of ["CONSULT", "REVIEW", "EXEC", "ISSUE_CREATE"]) {
+    const short = discordRequestTitle("😀".repeat(49), action);
+    assert.equal(short, `[${action}] ${"😀".repeat(47)}…`);
+    assert.equal(discordRequestTitle(short, "CONSULT"), short);
+  }
+  assert.equal(discordRequestTitle("😀".repeat(48)), "😀".repeat(48));
+  assert.equal(discordRequestTitle("  \n  ", "EXEC"), "[EXEC]");
+  assert.equal(discordRequestTitle(null, "NOTIFY"), "");
+  assert.equal(discordRequestTitle(undefined), "");
+});
+
+test("Discord request cards shorten legacy titles and reference the source only on sends", async () => {
+  const ref = { repository: { id: 0, fullName: "fixture/repo" },
+    object: { kind: "discord_request", number: 0, sourceMessageUrl: "https://discord.com/channels/42/81/803" } } as const;
+  const title = "检查发版。剩余任务说明\n下一行";
+  const object = objectMeta(ref, title, "CONSULT");
+  assert.equal(object.title, "[CONSULT] 检查发版");
+  assert.equal(objectMeta(ref).title, null);
+  const notice: HumanNotice = { kind: "phase-handoff", disposition: "fyi", lifecycle: "open", badge: "仅知会",
+    object: { ...object, title }, summary: title };
+  assert.equal(noticeSummary(notice).split("\n")[0], "仅知会 · fixture/repo · Discord 检查发版");
+  const input = { content: "", card: { notice, marker, count: 1 }, replyTo: { messageId: "803" } };
+  const payload = renderNoticePayload(input);
+  assert.deepEqual(payload.message_reference, { message_id: "803", fail_if_not_exists: false });
+  const [, header, body] = JSON.stringify(payload).match(/(###[^"]+)[\s\S]*?(剩余任务说明 下一行)/) ?? [];
+  assert.equal(header, "### ⚪ 仅知会 · repo · Discord 检查发版");
+  assert.equal(body, "剩余任务说明 下一行");
+  assert.ok(!("message_reference" in renderNoticePayload(input, true)));
+
+  const calls: unknown[] = [];
+  const signal = new AbortController().signal;
+  const rest = {
+    post: async (route: string, options: unknown) => { calls.push([route, options]); return { id: "804" }; },
+    patch: async (route: string, options: unknown) => { calls.push([route, options]); },
+  };
+  const port = discordPresentationPort({ rest } as unknown as Client);
+  assert.equal(await port.send("81", input, "nonce", signal), "804");
+  await port.edit("81", "804", input, signal);
+  assert.deepEqual(calls, [
+    [Routes.channelMessages("81"), { body: { ...payload, nonce: "nonce", enforce_nonce: true }, signal }],
+    [Routes.channelMessage("81", "804"), { body: renderNoticePayload(input, true), signal }],
+  ]);
+});
+
+test("Discord channel lookup distinguishes unavailable threads from transient errors", async () => {
+  const signal = new AbortController().signal;
+  const thread = { id: "82", guild_id: "42", parent_id: "81", type: 11 };
+  let result: unknown;
+  let error: unknown;
+  const rest = { get: async (route: string, options: unknown) => {
+    assert.equal(route, Routes.channel("82"));
+    assert.deepEqual(options, { signal });
+    if (error) throw error;
+    return result;
+  } };
+  const port = discordPresentationPort({ rest } as unknown as Client);
+  for (const type of [10, 11, 12]) {
+    for (const thread_metadata of [{}, { archived: true }, { locked: true }]) {
+      result = { ...thread, type, thread_metadata };
+      assert.deepEqual(await port.channel!("82", signal), { id: "82", guildId: "42", parentId: "81", isThread: true,
+        available: !thread_metadata.archived && !thread_metadata.locked });
+    }
+  }
+  result = { id: "82", type: 0 };
+  assert.deepEqual(await port.channel!("82", signal), { id: "82", guildId: undefined, parentId: undefined, isThread: false, available: true });
+  for (const failure of [{ status: 404 }, { status: 403 }, { code: 10003 }, { code: 50001 }, { code: 50013 }]) {
+    error = failure;
+    assert.equal(await port.channel!("82", signal), undefined);
+  }
+  for (const failure of [{ status: 500 }, new Error("disconnected"), new DOMException("Aborted", "AbortError")]) {
+    error = failure;
+    await assert.rejects(port.channel!("82", signal), received => received === failure);
+  }
 });
 
 test("history reconciles markers in owned nested TextDisplays and legacy plain text", async () => {

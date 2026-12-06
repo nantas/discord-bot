@@ -77,6 +77,8 @@ SQLite `dialogue_turns` 以入站 `discordMessageId` 去重。控制面先持久
 
 线程采用父频道的授权范围。Discord Thread 的呈现周期与 UTC 对话 Bucket 各自独立。`hourlyThreads.enabled` 为预留配置，默认关闭。 [频道配置](workflow-config-schema.md#全局控制面-schema)
 
+Discord 对话派单（`discord_request`）的交接、审批和阻塞卡发回原主频道或仍可用的原线程。控制面校验冻结消息链接、配置服务器、工作流父频道及已记录的来源范围。校验失败或线程不可用时，按目标工作流的播报配置投递。首次在原频道或原线程发卡时，使用 `message_reference` 引用原消息，并设 `fail_if_not_exists: false`，原消息删除后仍可投递。同一张卡后续就地编辑，无需附带引用。卡片以动作标签和首句短标题标识请求，完整说明可在技术详情查看。GitHub Issue 和 PR 继续按播报配置投递。 [Discord 通知投影与交互](control-execution-protocol.md#discord-通知投影与交互)
+
 对直接回复，按实际 Discord 目标的 `(channel_id, message_id)` 索引查 `discord_message_mappings`，从对应 `presentation_slots` 和 `approvals` 或 `phase_handoffs` 等权威行构造 `ReplyTargetContext`，包含当前 `allowedRepos` 范围内的仓库、对象、事务、卡片类型和最新适用状态。目标归属无法确定或超出范围时省略这些详情。Living Card 多次编辑时使用该消息对应的最新有效投影和当前审批记录。Components V2 卡片的 `content` 可为空，归属及审批状态全部取自持久记录。`transactions.object_title` 保存对象标题，`presentation_pending` 保留待对账投影。对 `pending` 审批卡的普通文本 Reply 仅供讨论和草拟意见，禁止直接改变审批状态，正式决定须通过确定性审批入口。
 
 ### 只读历史检索与控制面工具

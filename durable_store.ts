@@ -1,4 +1,4 @@
-import type { HumanNotice, PresentationSlot } from "./durable_notice.ts";
+import { discordRequestTitle, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { rebuildBucketLedgerIndex, type BucketCategory } from "./bucket_entries.ts";
@@ -353,7 +353,7 @@ export class DurableStore {
 
   admitDiscord(envelope: DiscordDispatchEnvelope, workspace: string, scope: DiscordDispatchScope, hold = false) {
     if (!validDiscordDispatch(envelope)) throw new DurableError(400, "invalid_discord_dispatch");
-    return this.insertDispatch(envelope, 0, { kind: "discord_request", title: envelope.object.summary,
+    return this.insertDispatch(envelope, 0, { kind: "discord_request", title: discordRequestTitle(envelope.object.summary, envelope.action),
       scopeFingerprint: stableKey("discord-request", envelope.requestId, envelope.object.requester.authorizationReceipt) }, workspace, scope, hold);
   }
 
@@ -1145,12 +1145,20 @@ export class DurableStore {
       ON CONFLICT(thread_id) DO NOTHING`, thread, guild, parent, this.now());
   }
 
+  dialogueThreadParent(thread: string, guild: string): string | undefined {
+    return this.get("SELECT parent_channel_id FROM dialogue_threads WHERE thread_id = ? AND guild_id = ?", thread, guild)?.parent_channel_id as string | undefined;
+  }
+
   isDedicatedDialogueThread(thread: string, guild: string, parent: string) {
-    return !!this.get("SELECT 1 FROM dialogue_threads WHERE thread_id = ? AND guild_id = ? AND parent_channel_id = ?", thread, guild, parent);
+    return this.dialogueThreadParent(thread, guild) === parent;
+  }
+
+  dailyThreadParent(thread: string): string | undefined {
+    return this.get(`SELECT channel_id FROM discord_message_mappings WHERE thread_id = ? AND key LIKE 'daily-thread:%'`, thread)?.channel_id as string | undefined;
   }
 
   isDiscordThread(id: string) {
-    return !!this.get(`SELECT 1 FROM discord_message_mappings WHERE thread_id = ? AND key LIKE 'daily-thread:%'`, id);
+    return this.dailyThreadParent(id) !== undefined;
   }
 
   mapMessage(key: string, channel: string, message: string, thread: string | null = null, format: "legacy" | "v2" = "legacy") {
