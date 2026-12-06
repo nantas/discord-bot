@@ -426,6 +426,11 @@ else if (args[0] === 'step') {
           return Response.json([{ issue_field_name: 'stage', data_type: 'single_select', value: 1, single_select_option: { name: 'ready' } }]);
         }
       }
+      if (mode === 'mixed-case' && ['/repos/owner/project/issues', '/repos/owner/project/pulls'].includes(url.pathname.toLowerCase())) {
+        assert.equal(auth, 'Bearer ' + installationToken);
+        assert.equal(options.method, 'GET');
+        return Response.json({ path: url.pathname });
+      }
       if (url.pathname === '/repos/owner/project/pulls/1') {
         assert.equal(auth, 'Bearer ' + installationToken);
         setTimeout(() => console.log('fake PR read complete'), 100);
@@ -454,14 +459,15 @@ else if (args[0] === 'step') {
         }
         return Response.json({ id: mode === 'wrong-app' ? 99 : Number(iss), slug: iss === '11' ? 'synthetic-local-agent' : 'synthetic-grok-bot' });
       }
-      if (url.pathname === '/repos/owner/project/installation') {
+      if (url.pathname === (mode === 'mixed-case' ? '/repos/Owner/Project/installation' : '/repos/owner/project/installation')) {
         return mode === 'denied' && iss === '12' ? new Response(installationToken, { status: 404 })
           : Response.json({ app_id: Number(iss), id: Number(iss) + 100, suspended_at: null });
       }
       assert.equal(url.pathname, '/app/installations/111/access_tokens');
       assert.equal(iss, '11');
       assert.equal(options.method, 'POST');
-      assert.deepEqual(JSON.parse(options.body), { repositories: ['project'], permissions: { contents: 'read', issues: 'read', pull_requests: 'read' } });
+      assert.deepEqual(JSON.parse(options.body), { repositories: [mode === 'mixed-case' ? 'Project' : 'project'],
+        permissions: { contents: 'read', issues: 'read', pull_requests: 'read' } });
       console.log('fake GitHub token request');
       if (mode === 'mint-denied') return new Response(installationToken, { status: 422 });
       return Response.json({ token: installationToken, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
@@ -607,6 +613,31 @@ test("native process recovers the same legacy announcement after process death, 
   const requests = third.stdout.split("\n").filter((line) => line === "fake GitHub token request");
   assert.equal(requests.length, 1);
   assert.match(third.stdout, /fake GitHub token request[\s\S]*discord-project-bot ready[\s\S]*fake poll complete/);
+});
+
+test("native GitHub shares the scoped token across repository casing and mints with the original repository name", async context => {
+  const f = fixture(context);
+  const { args, options } = await childFixture(f);
+  const source = `
+    import assert from 'node:assert/strict';
+    import { readNativeConfig } from ${JSON.stringify(import.meta.resolve("./native_config.ts"))};
+    import { openNativeGitHub } from ${JSON.stringify(import.meta.resolve("./native_github.ts"))};
+    const config = readNativeConfig(${JSON.stringify(f.path)});
+    const workflow = config.workflows.get('owner/project');
+    config.workflows.delete('owner/project');
+    config.workflows.set('Owner/Project', { ...workflow, repository: 'Owner/Project' });
+    const read = await openNativeGitHub(config, new AbortController().signal);
+    for (const path of ['/repos/owner/project/issues', '/repos/oWnEr/pRoJeCt/pulls']) {
+      const response = await read('https://api.github.com' + path);
+      assert.deepEqual(await response.json(), { path });
+    }
+    await assert.rejects(read('https://api.github.com/repos/Owner/Private/issues'), /超出已验证的只读仓库范围/);
+  `;
+  const result = spawnSync(process.execPath, [...args.slice(0, 2), "--input-type=module", "-e", source],
+    { ...options("mixed-case"), encoding: "utf8", timeout: 5_000 });
+  assertNoCredentials(result.stdout, result.stderr);
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+  assert.equal(result.stdout.trim(), "fake GitHub token request");
 });
 
 test("native process ACKs the relay page and hands a frozen REVIEW intent to the durable transaction store", async (context) => {
