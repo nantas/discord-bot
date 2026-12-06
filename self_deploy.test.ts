@@ -302,7 +302,7 @@ test("a success record missing its deployed SHA is isolated and blocks another d
   assert.equal(f.state.readJob(queuedId)?.status, "queued");
 });
 
-async function defaultHelperFixture(context: TestContext, exhaustForwardBudget: boolean) {
+async function defaultHelperFixture(context: TestContext, outcome: "success" | "forward-timeout" | "recovery-timeout") {
   const f = fixture(context);
   await preview(f);
   await click(f);
@@ -383,30 +383,40 @@ async function defaultHelperFixture(context: TestContext, exhaustForwardBudget: 
       assert.equal(url.pathname, "/v1/view/snapshot");
       const release = JSON.parse(readFileSync(join(deployRoot, "current", "release.json"), "utf8"));
       snapshots.push([pid, release.sha]);
-      const fail = exhaustForwardBudget && pid === newPid;
-      if (fail) {
+      const forwardTimeout = outcome !== "success" && pid === newPid;
+      const recoveryTimeout = outcome === "recovery-timeout" && pid === restoredPid;
+      if (forwardTimeout) {
         f.advance(90_001);
         await monitor.scan();
         assert.equal(f.state.readJob(id)?.status, "running");
         assert.equal(f.sent.length, 0);
       }
-      return Response.json({ runtime: { mode: "dist", ...release, pid: fail ? previousPid : pid }, cursor: { persisted: 0, acknowledged: 0 }, dialogueBuckets: [],
+      if (recoveryTimeout) {
+        f.advance(45_000);
+        await monitor.scan();
+        assert.equal(f.state.readJob(id)?.status, "failed");
+        assert.equal(f.sent.length, 1);
+      }
+      return Response.json({ runtime: { mode: "dist", ...release, pid: forwardTimeout || recoveryTimeout ? previousPid : pid }, cursor: { persisted: 0, acknowledged: 0 }, dialogueBuckets: [],
         transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 0 });
     },
   });
   assert.equal(git(repoPath, "rev-parse", "HEAD"), currentSha);
   assert.equal(git(repoPath, "branch", "--show-current"), "feature");
   assert.equal(git(repoPath, "status", "--porcelain"), "M discord_bot.ts");
-  if (exhaustForwardBudget) {
+  if (outcome !== "success") {
+    const healthy = outcome === "forward-timeout";
+    const summary = healthy ? `已自动回切至 ${oldId} 并通过健康核验` : `已自动回切至 ${oldId}（恢复健康尚未确认）`;
     assert.equal(result.status, "failed");
-    assert.match(result.error, /deployment deadline exceeded/);
-    assert.ok(result.error.includes(`autoRolledBack=true restoredRelease=${oldId} rollbackHealthy=true`));
+    assert.deepEqual(result.recovery, { autoRolledBack: true, restoredRelease: oldId, rollbackHealthy: healthy });
+    assert.match(result.error, healthy ? /deployment deadline exceeded/ : /部署等待超时/);
+    assert.ok(result.error.includes(summary));
     assert.equal(readlinkSync(join(deployRoot, "current")), "releases/" + oldId);
     assert.equal(pid, restoredPid);
     assert.deepEqual(snapshots, [[newPid, targetSha], [restoredPid, currentSha]]);
     await monitor.scan();
     assert.equal(f.sent.length, 1);
-    assert.ok(f.sent[0].body.content?.includes("rollbackHealthy=true"));
+    assert.ok(f.sent[0].body.content?.includes(summary));
   } else {
     assert.equal(result.status, "succeeded", result.error);
     assert.equal(result.previousPid, previousPid);
@@ -418,9 +428,34 @@ async function defaultHelperFixture(context: TestContext, exhaustForwardBudget: 
   }
 }
 
-test("default helper stages the confirmed dist update without changing a dirty feature checkout", context => defaultHelperFixture(context, false));
+test("default helper stages the confirmed dist update without changing a dirty feature checkout", context => defaultHelperFixture(context, "success"));
 
-test("default helper restores and verifies the previous PID and SHA when forward health exhausts the deadline", context => defaultHelperFixture(context, true));
+test("default helper restores and verifies the previous PID and SHA when forward health exhausts the deadline", context => defaultHelperFixture(context, "forward-timeout"));
+
+test("recovery timeout receipt identifies the restored release with health still unconfirmed", context => defaultHelperFixture(context, "recovery-timeout"));
+
+test("timeout receipt preserves verified recovery when the monitor finishes before the helper", async context => {
+  const f = fixture(context);
+  await preview(f);
+  await click(f);
+  const release = "aaaaaaaaaaaa-fixture";
+  const result = await runSelfDeployHelper({ stateDir: f.stateDir, now: f.now, async runRollout({ onRecoveryUpdate }: {
+    onRecoveryUpdate: (update: { autoRolledBack: true; restoredRelease: string; rollbackHealthy: boolean }) => Promise<void>;
+  }) {
+    await onRecoveryUpdate({ autoRolledBack: true, restoredRelease: release, rollbackHealthy: false });
+    assert.equal(f.state.readJob(id)?.recovery?.rollbackHealthy, false);
+    await onRecoveryUpdate({ autoRolledBack: true, restoredRelease: release, rollbackHealthy: true });
+    f.advance(135_001);
+    await f.service.monitor.scan();
+    await onRecoveryUpdate({ autoRolledBack: true, restoredRelease: release, rollbackHealthy: false });
+    throw new VerificationError("late result");
+  } });
+  assert.equal(result.status, "failed");
+  assert.equal(result.error, `部署等待超时，已自动回切至 ${release} 并通过健康核验`);
+  assert.deepEqual(result.recovery, { autoRolledBack: true, restoredRelease: release, rollbackHealthy: true });
+  assert.equal(f.sent.length, 1);
+  assert.ok(f.sent[0].body.content?.includes(result.error));
+});
 
 test("helper reaps a stale PID, runs the queued job once, and leaves a receipt for the next process", async context => {
   const f = fixture(context);
@@ -434,8 +469,9 @@ test("helper reaps a stale PID, runs the queued job once, and leaves a receipt f
   writeFileSync(lock, "2147483647\n", { mode: 0o600 });
   const gate = Promise.withResolvers<void>();
   let count = 0;
-  const options = { stateDir: f.stateDir, now: f.now, async runRollout(args: unknown) {
+  const options = { stateDir: f.stateDir, now: f.now, async runRollout({ onRecoveryUpdate, ...args }: Record<string, unknown>) {
     count++;
+    assert.equal(typeof onRecoveryUpdate, "function");
     assert.deepEqual(args, { apply: true, baseUrl: f.options.baseUrl, label: "com.example.bot", repoRoot: "/example/checkout", deployRoot: "/example/dist",
       stdoutLog: "/example/output.log", stderrLog: "/example/error.log", verifyTypecheck: true, expectedTargetSha: target, expectedCurrentSha: current });
     assert.equal(f.state.readJob(id)?.status, "running");

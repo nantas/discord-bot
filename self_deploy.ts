@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, un
 import { isAbsolute, join } from "node:path";
 import type { ButtonInteraction, ChatInputCommandInteraction, RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import type { readNativeConfig } from "./native_config.ts";
-import { readRuntimeRelease } from "./runtime_release.ts";
+import { readRuntimeRelease, releaseIdPattern } from "./runtime_release.ts";
 import { acquirePidLock, isPidLockHeld } from "./pid_lock.ts";
 // @ts-expect-error The standalone rollout CLI uses native ESM JavaScript.
 import { command, isLaunchAgentLabel, redact } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
@@ -15,6 +15,19 @@ const confirmationMs = 5 * 60 * 1000;
 const timeoutMessage = "部署等待超时，请人工核对 LaunchAgent 状态与日志";
 const corruptJobMessage = "部署任务文件损坏或无法读取，请人工核对状态目录。";
 type DeployDiagnostic = (message: string) => void;
+
+type DeployRecovery = { autoRolledBack: true; restoredRelease: string; rollbackHealthy: boolean };
+
+export function validDeployRecovery(value: unknown): value is DeployRecovery {
+  if (!value || typeof value !== "object") return false;
+  const { autoRolledBack, restoredRelease, rollbackHealthy } = value as Partial<DeployRecovery>;
+  return autoRolledBack === true && typeof rollbackHealthy === "boolean" && typeof restoredRelease === "string" &&
+    restoredRelease.length <= 255 && releaseIdPattern.exec(restoredRelease)?.[0] === restoredRelease;
+}
+
+export function describeDeployRecovery(recovery: DeployRecovery) {
+  return `已自动回切至 ${recovery.restoredRelease}${recovery.rollbackHealthy ? " 并通过健康核验" : "（恢复健康尚未确认）"}`;
+}
 
 export type DeployJob = {
   id: string;
@@ -41,6 +54,7 @@ export type DeployJob = {
   previousPid?: number;
   newPid?: number;
   ranNpmCi?: boolean;
+  recovery?: DeployRecovery;
   error?: string;
   notificationAttempted?: boolean;
 };
@@ -72,6 +86,7 @@ function validJob(job: DeployJob, id: string) {
     (job.notificationAttempted !== undefined && typeof job.notificationAttempted !== "boolean") ||
     (job.error !== undefined && typeof job.error !== "string") || !validTimestamp(job.createdAt) ||
     (job.deployRoot !== undefined && !validPath(job.deployRoot)) ||
+    (job.recovery !== undefined && !validDeployRecovery(job.recovery)) ||
     !Number.isSafeInteger(job.timeoutSec) || job.timeoutSec < 30 || job.timeoutSec > 1800) return false;
 
   switch (job.status) {
@@ -188,7 +203,8 @@ export function deployJobTimedOut(job: DeployJob, now: number) {
 }
 
 export function timeoutDeployJob(job: DeployJob, now: number): DeployJob {
-  return { ...job, status: "failed", finishedAt: now, error: timeoutMessage, notified: false };
+  const error = job.recovery ? `部署等待超时，${describeDeployRecovery(job.recovery)}` : timeoutMessage;
+  return { ...job, status: "failed", finishedAt: now, error, notified: false };
 }
 
 type DeployState = ReturnType<typeof openSelfDeployState>;

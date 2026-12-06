@@ -27,7 +27,7 @@
   ```
 
 - 使用实际的 `--label`，必要时加 `--deploy-root`、`--stdout-log`、`--stderr-log` 和 `--base-url`。默认保留最新 5 个版本及当前、切换前版本，可用 `--retain` 调整至至少 2 个。核对新 PID、`deploy` 和 `runtime` 的 SHA 与发布 ID、`readySeen`、完整日志窗口内的零错误及快照、SSE。失败时检查 `autoRolledBack`、`restoredRelease` 和 `rollbackHealthy`。
-- 用 `node "$verify" rollout --rollback` 查看回滚计划。默认选择当前版本以外最新的有效发布，可用 `--release <id>` 精确选择，或用 `--sha <40-hex>` 选择该 SHA 下最新的可用版本。获准后使用相同参数加 `--apply`，并核对恢复后的 PID、SHA 和健康。标签仍已加载但进程已停止时，回滚会切换版本并启动服务。
+- 用 `node "$verify" rollout --rollback` 查看回滚计划。默认选择当前版本以外最新的有效发布，可用 `--release <id>` 精确选择，或用 `--sha <40-hex>` 选择该 SHA 下最新的可用版本。获准后使用相同参数加 `--apply`，并核对恢复后的 PID、SHA 和健康。也可直接运行 `<deploy-root>/current/.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs` 中的 `rollout --rollback`，省略 `--repo-root`。标签仍已加载但进程已停止时，回滚会切换版本并启动服务。
   [独立发布目录](../../../../docs/native-runtime.md#独立发布目录) · [首次迁移](../../../../docs/native-runtime.md#从开发-checkout-迁移)
 - 只重启已加载服务时，用 `launchctl kill SIGTERM "$agent"` 请求退出，其中 `agent` 为 `gui/$(id -u)/<标签>`。确认原 PID 退出。仅当 launchd 未自动拉起时，执行 `launchctl kickstart "$agent"`。用 `health` 核对新 PID 和就绪。服务尚未加载时，按原生运行手册安装。离线维护走下方账本流程。 [用户 LaunchAgent 模板](../../../../docs/native-runtime.md#用户-launchagent-模板)
 - 确认新 PID 就绪后观察 60 秒，再运行 `health` 和 `audit --markdown`。复核执行槽正常分配或释放。用账本只读检查对照待确认的 `runner-launch` 是否已结算、进入有理由的恢复状态或仍在协议宽限内。记录未收敛的事务 ID 和原因，先对账原启动意图。

@@ -367,15 +367,21 @@ async function localReleases(root) {
 async function independentDeploymentRoot(exec, deployRoot, repoRoot, rollback) {
   const root = canonicalDeploymentPath(deployRoot);
   const verify = path => requireThat(!deploymentPathsOverlap(root, path), 'deploy-root must be disjoint from the source repository');
-  verify(repoRoot);
-  const probe = args => exec('git', ['--no-optional-locks', '--no-replace-objects', 'rev-parse', '--path-format=absolute', ...args], { cwd: repoRoot });
-  const common = await probe(['--git-common-dir']);
-  if (common.code === 0) {
-    verify(canonicalDeploymentPath(common.stdout.trim()));
-    const tree = await probe(['--show-toplevel']);
-    if (tree.code === 0) verify(canonicalDeploymentPath(tree.stdout.trim()));
-    else requireThat(rollback, 'could not resolve the source worktree root');
-  } else requireThat(rollback, 'could not resolve the source Git directory');
+  const probe = (cwd, flag) => exec('git', ['--no-optional-locks', '--no-replace-objects', 'rev-parse', '--path-format=absolute', flag], { cwd });
+  if (repoRoot !== undefined) {
+    verify(repoRoot);
+    const common = await probe(repoRoot, '--git-common-dir');
+    if (common.code === 0) {
+      verify(canonicalDeploymentPath(common.stdout.trim()));
+      const tree = await probe(repoRoot, '--show-toplevel');
+      if (tree.code === 0) verify(canonicalDeploymentPath(tree.stdout.trim()));
+      else requireThat(rollback, 'could not resolve the source worktree root');
+    } else requireThat(rollback, 'could not resolve the source Git directory');
+  }
+  if (rollback && (await pathType(root))?.isDirectory()) {
+    const existing = await probe(root, '--git-dir');
+    requireThat(existing.code !== 0, 'deploy-root must be disjoint from the source repository');
+  }
   return root;
 }
 
@@ -503,9 +509,9 @@ async function logMarkers(readLog, stdoutLog, stderrLog) {
 
 export async function rollout({ apply = false, rollback = false, sha, expectedSha, expectedTargetSha, expectedCurrentSha,
   verifyTypecheck = false, release: requestedId, retain = defaultRetain,
-  baseUrl, label = 'com.nantas.discord-bot', repoRoot = checkout, deployRoot = defaultDeployRoot,
+  baseUrl, label = 'com.nantas.discord-bot', repoRoot, deployRoot = defaultDeployRoot,
   stdoutLog = defaultStdoutLog, stderrLog = defaultStderrLog, exec = command, fetcher = fetch, readLog = logTail,
-  alive = processAlive, wait = delay, now = Date.now } = {}) {
+  alive = processAlive, wait = delay, now = Date.now, onRecoveryUpdate } = {}) {
   const service = launchTarget(label);
   consoleOrigin(baseUrl);
   requireThat(/^\d+$/.test(String(retain)) && Number.isSafeInteger(Number(retain)) && Number(retain) >= 2, '--retain must be an integer of at least 2');
@@ -521,7 +527,8 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
   requireThat(!rollback || !(requestedId && sha), 'use either --release or --sha to select a rollback');
   requireThat(!rollback || sha === undefined || shaPattern.test(sha), 'rollback --sha must be a 40-hex commit');
   const action = rollback ? 'rollback' : 'deploy';
-  repoRoot = canonicalDeploymentPath(repoRoot);
+  if (!rollback) repoRoot ??= checkout;
+  if (repoRoot !== undefined) repoRoot = canonicalDeploymentPath(repoRoot);
   const root = await independentDeploymentRoot(exec, deployRoot, repoRoot, rollback);
   const targetCommit = rollback ? null : await resolveTarget(exec, repoRoot, sha ?? 'origin/main', expectedSha, apply);
   const buildPlan = verifyTypecheck ? ['export target commit into staging', 'install dependencies, typecheck, and prune dev dependencies',
@@ -570,10 +577,15 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
       const failure = new VerificationError(error instanceof VerificationError ? error.message : 'replacement verification failed', { cause: error });
       failure.diagnostic = { autoRolledBack: false, restoredRelease: null, rollbackHealthy: false };
       if (previous.valid) {
+        const publishRecovery = async () => {
+          try { await onRecoveryUpdate?.({ ...failure.diagnostic }); }
+          catch { /* receipt storage must not interrupt service recovery */ }
+        };
         try {
           await switchCurrent(root, previous.releaseId);
           failure.diagnostic.autoRolledBack = true;
           failure.diagnostic.restoredRelease = previous.releaseId;
+          await publishRecovery();
           const recoveryExec = (file, args, opts) => exec(file, args, { ...opts, recovery: true });
           const recoveryWait = ms => wait(ms, { recovery: true });
           const replacement = await launchInfo(recoveryExec, label);
@@ -584,6 +596,7 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
           const restored = await waitForRelease({ ...options, exec: recoveryExec, logSince: rollbackSince }, previous, replacement.pid, recoveryWait);
           failure.diagnostic.rollbackHealthy = Boolean(rollbackSince && restored.healthy);
         } catch { /* keep the original rollout failure and recovery status */ }
+        finally { if (failure.diagnostic.autoRolledBack) await publishRecovery(); }
       }
       throw failure;
     }

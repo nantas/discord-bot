@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -945,6 +945,71 @@ test("explicit rollback kickstarts a stopped LaunchAgent and verifies the restor
   assert.deepEqual(f.started, [f.newest.releaseId]);
   const mutations = f.calls.filter(call => call.file === "/bin/launchctl" && call.args[0] !== "list");
   assert.deepEqual(mutations.map(call => call.args[0]), ["kickstart"]);
+});
+
+test("archived CLI previews and applies standalone rollback outside Git and rejects Git deploy roots", context => {
+  const f = rolloutFixture(context);
+  const entry = ".agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
+  const files = [entry, "runtime_release.ts", "deployment_paths.ts", "path_redaction.ts", "pid_lock.ts"];
+  for (const file of files) {
+    const destination = join(f.repoRoot, file);
+    mkdirSync(dirname(destination), { recursive: true });
+    copyFileSync(new URL(file, import.meta.url), destination);
+  }
+  git(f.repoRoot, "add", "--", ...files);
+  git(f.repoRoot, "commit", "-qm", "archived rollback tooling");
+  const archive = join(dirname(f.repoRoot), "rollback-cli.tar");
+  git(f.repoRoot, "archive", "--output=" + archive, "HEAD", "--", ...files);
+  for (const release of [f.previous, f.newest]) {
+    execFileSync("tar", ["-xf", archive, "-C", join(f.deployRoot, "releases", release.releaseId)]);
+  }
+  const stdout = join(f.deployRoot, "stdout.log");
+  const stderr = join(f.deployRoot, "stderr.log");
+  writeFileSync(stdout, "");
+  writeFileSync(stderr, "");
+  const hook = `
+    import cp from 'node:child_process';
+    import { appendFileSync, readFileSync } from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { join } from 'node:path';
+    import { promisify } from 'node:util';
+    const run = promisify(cp.execFile);
+    let pid = null;
+    const stub = () => { throw new Error('unexpected callback invocation'); };
+    stub[promisify.custom] = async (file, args, opts) => {
+      if (file === 'git') return run(file, args, opts);
+      if (file !== '/bin/launchctl') throw new Error('unexpected command');
+      if (args[0] === 'list') return { stdout: (pid ?? '-') + '\\t' + (pid ? '0' : '1') + '\\t' + ${JSON.stringify(serviceLabel)} + '\\n' };
+      if (args[0] !== 'kickstart' || pid) throw new Error('unexpected launchctl mutation');
+      pid = 2147483647;
+      appendFileSync(${JSON.stringify(stdout)}, 'discord-project-bot ready\\n');
+      return { stdout: '' };
+    };
+    cp.execFile = stub;
+    syncBuiltinESMExports();
+    globalThis.fetch = async url => url.pathname.endsWith('/events') ?
+      new Response(null, { headers: { 'content-type': 'text/event-stream' } }) :
+      Response.json({ runtime: { ...JSON.parse(readFileSync(join(${JSON.stringify(f.deployRoot)}, 'current', 'release.json'), 'utf8')), mode: 'dist', pid },
+        cursor: { persisted: 0, acknowledged: 0 }, dialogueBuckets: [], transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 0 });
+  `;
+  const installed = join(f.deployRoot, "current", entry);
+  const invoke = (root: string, ...args: string[]) => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(hook)}`,
+    installed, "rollout", "--rollback", "--deploy-root", root, "--label", serviceLabel, "--stdout-log", stdout, "--stderr-log", stderr, ...args],
+    { cwd: dirname(f.deployRoot), encoding: "utf8", timeout: 5000 });
+  const preview = invoke(f.deployRoot);
+  assert.equal(preview.status, 0, preview.stdout + preview.stderr);
+  assert.equal(JSON.parse(preview.stdout).target.releaseId, f.newest.releaseId);
+  assert.equal(f.current().releaseId, f.previous.releaseId);
+  const applied = invoke(f.deployRoot, "--apply");
+  assert.equal(applied.status, 0, applied.stdout + applied.stderr);
+  assert.equal(f.current().releaseId, f.newest.releaseId);
+  assert.equal(JSON.parse(applied.stdout).health.runtime.pid, 2147483647);
+  for (const root of [f.repoRoot, join(f.repoRoot, "web")]) {
+    const unsafe = invoke(root, "--apply");
+    assert.equal(unsafe.status, 1);
+    assert.match(unsafe.stdout, /must be disjoint from the source repository/);
+    assert.equal(existsSync(join(root, ".rollout.lock")), false);
+  }
 });
 
 const lockOwnerScript = `

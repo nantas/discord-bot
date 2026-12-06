@@ -4,7 +4,8 @@ import { isAbsolute } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { command, redact, rollout, VerificationError } from "../.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
-import { deployJobDeadline, deployJobTimedOut, deployRecoveryDeadline, deploySha, openSelfDeployState, timeoutDeployJob } from "../self_deploy.ts";
+import { deployJobDeadline, deployJobTimedOut, deployRecoveryDeadline, deploySha, describeDeployRecovery, openSelfDeployState,
+  timeoutDeployJob, validDeployRecovery } from "../self_deploy.ts";
 
 async function withJobsLock(state, fn) {
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -66,7 +67,16 @@ export async function runSelfDeployHelper({ stateDir, runRollout, now = Date.now
       });
       const result = await run({ apply: true, baseUrl: job.baseUrl, label: job.launchAgentLabel,
         repoRoot: job.repoPath, deployRoot: job.deployRoot, stdoutLog: job.stdoutLog, stderrLog: job.stderrLog,
-        verifyTypecheck: job.preRestartTypecheck, expectedTargetSha: job.targetSha, expectedCurrentSha: job.currentSha });
+        verifyTypecheck: job.preRestartTypecheck, expectedTargetSha: job.targetSha, expectedCurrentSha: job.currentSha,
+        async onRecoveryUpdate(update) {
+          if (!validDeployRecovery(update)) return;
+          await withJobsLock(state, () => {
+            const current = state.readJob(job.id);
+            if (current?.status !== "running" || current.helperPid !== pid) return;
+            const recovery = { autoRolledBack: true, restoredRelease: update.restoredRelease, rollbackHealthy: update.rollbackHealthy };
+            state.writeJob({ ...current, recovery });
+          });
+        } });
       const deployedSha = result.health?.deploy?.sha;
       const runtime = result.health?.runtime;
       if (result.applied !== true || result.health?.healthy !== true || deployedSha !== job.targetSha ||
@@ -77,8 +87,8 @@ export async function runSelfDeployHelper({ stateDir, runRollout, now = Date.now
         newPid: result.health.launchAgent.pid, ranNpmCi: result.ranNpmCi };
     } catch (error) {
       const diagnostic = error instanceof VerificationError ? error.diagnostic : undefined;
-      recovered = diagnostic?.autoRolledBack === true;
-      const recovery = recovered ? `autoRolledBack=true restoredRelease=${diagnostic.restoredRelease} rollbackHealthy=${diagnostic.rollbackHealthy === true}. ` : "";
+      recovered = validDeployRecovery(diagnostic);
+      const recovery = recovered ? `${describeDeployRecovery(diagnostic)}。` : "";
       outcome = { status: "failed", error: error instanceof VerificationError
         ? redact(recovery + error.message).replace(/\s+/g, " ").slice(0, 300)
         : "部署执行失败，请人工核对 LaunchAgent 状态与日志" };
