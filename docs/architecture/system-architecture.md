@@ -29,7 +29,7 @@ flowchart TD
 | `web/` | 目标新增目录。只读 UI、HTTP 读模型及 SSE 展示。 |
 | `discord_bot.ts`、`bot_settings.ts` | `discord_bot.ts` 为进程入口，无直接导出。沿用进程生命周期接入收件、定时器及控制面，按配置 Schema 演进 `readBotSettings`。 |
 | `project_agent.ts` | 管理 Pi Durable 频道对话 Bucket 和稳定的回合身份。Discord 控制面卡片由 `durable_discord.ts` 确定性生成。 |
-| `project_channels.ts`、`project_poll.ts`、`project_feed.ts` | 沿用 `projectChannels` 的频道解析、`planProjectPoll`、`runProjectPoll` 与 `openProjectFeed` 的周期性播报和状态恢复接口。既有 GitHub Events 轮询继续服务兼容播报，控制面派发只使用已收件的规范化事件。 |
+| `project_channels.ts`、`project_poll.ts`、`project_feed.ts` | 原生入口复用 `projectChannels` 和 `openProjectFeed` 的持久播报队列。`planProjectPoll` 和 `runProjectPoll` 服务于兼容入口。 |
 | `discord_mention.ts`、`discord_reply.ts`、`discord_publish.ts` | 复用 `listenForQuestions`、`discordReplyParts`、`sendDiscordReply`、`createAnnouncementPublisher` 对应的 Discord 事件接入、消息格式和发送经验。审批使用 Discord 按钮、提及命令及持久审批记录。GitHub 走原生动作，经收件箱进入同一审批状态机。 |
 | `config/`、`settings.local.json` | 目标全局和单仓配置及本机私有实例输入，启动时统一校验。 |
 | `prompts/`、`deploy/` | 前者保留上游问答、播报提示词，以及通用 Lead 派发协议（`durable-dispatch.md`）与 Durable Agent 人机呈现提示词（`durable-handoff.md`）。后者及镜像文件作为上游历史参考。 |
@@ -41,9 +41,17 @@ flowchart TD
 1. GitHub 对用户域名的 HTTPS `POST /v1/github/webhook` 发起投递。服务校验体积上限、事件字段以及原始字节串的 `X-Hub-Signature-256`，使用 HMAC-SHA256 并以恒定时间比较摘要，验证先于解析与入队。HTTPS 证书与 HMAC 密钥在 ECS 私有配置管理。
 2. 成功验签后分配单调 `sequence`，按 `X-GitHub-Delivery` 去重并事务写入。轻量指针保留 Delivery、时间、仓 ID 与 `owner/repo`、事件及 action、对象类型与编号、观察到的 head SHA、评论或 review ID、变更版本或必要的最小事件标记。对 `pull_request.closed`，签名载荷原有的 `closed_at` 与 `merged` 是必存字段，用于绑定关闭轮次，本机再与实时状态对账。原文和凭据不落队列。审批正文、actor 权限、当前标签、Project 字段及 PR 状态由本机通过 GitHub 回源。仅在持久提交后返回 2xx，失败返回非 2xx，运维按 GitHub 交付记录补投失败请求。
 3. Mac 主动发起鉴权 TLS 请求。`GET /v1/events?after=<sequence>` 支持长轮询或 `Accept: text/event-stream` 的 SSE，事件 ID 为 `sequence`。本机先把每条指针纳入持久本地收件箱，再以 `POST /v1/ack` 提交已连续落盘的最高 `sequence`。ACK 按同一消费者单调推进，重复 ACK 返回同一状态。断开后以最后持久化位置重拉，重复入站由本机 Delivery 唯一键吸收。
-4. 每个实例使用独立消费者凭据，拉取及 ACK 核对消费者身份与已发范围。服务保留未 ACK 的队列，按容量告警和背压，已 ACK 指针按保留窗口回收并保留去重收据覆盖重投窗口。游标落在已回收范围时返回明确错误，由操作者对账，避免静默跳过。公共入口做请求速率控制，日志排除密钥、签名、正文及仓库私有上下文。
+4. 每个实例使用独立消费者凭据，拉取及 ACK 核对消费者身份与已发范围。服务保留未 ACK 的队列，按容量告警和背压，已 ACK 指针按保留窗口回收并保留去重收据覆盖重投窗口。游标落在已回收范围时返回 `410 cursor_expired` 及 `minAfter`。本机记录缺口并从该保留下界续拉，由对象对账补收范围内的缺失事件。公共入口做请求速率控制，日志排除密钥、签名、正文及仓库私有上下文。
 
 ECS 的业务边界止于验签、持久排队和交付确认。Mac 本地先匹配活跃订阅，命中则确定性直投并禁止唤醒外环模型。未命中的新事件交由配置路由，需代理的路由再生成已校验的信封。 [订阅与投递](control-execution-protocol.md#订阅与投递)
+
+## GitHub 动态与对象对账
+
+原生模式通过 Relay 和 EventBus 接收 GitHub 动态。命中事务订阅的 Issue/PR 事件投递给原事务，路由为 `EXEC`、`CONSULT`、`REVIEW` 的事件创建持久事务，由事务卡片呈现。仓级 Release、带有效提交 SHA 的分支推送和 `NOTIFY` 路由进入同一只读播报队列，在对应主频道以 `SuppressEmbeds` 发送。
+
+Relay 的 Release 指针保留 ID、tag 和发布时间。控制面使用仓级只读凭据回查已发布且非草稿的 Release，以 ID 或编码后的 tag 查找，并核对返回的仓和 tag。版本发布按仓名忽略大小写归组，按发布时间及数字感知 tag 排序，原生模式将同一频道 60 秒内收到的 Release 合并汇总。只有存在可用 Release 说明的批次才要求模型返回中文结构化摘要。版本范围、分类标题和规范发布链接由程序生成。
+
+对象对账在启动及此后每 `objectReconcileSeconds` 秒执行。每个工作流仓读取最新一页 Release（最多 10 条）及最近 24 小时创建且仍开放的 Issue/PR。Issue/PR 列表按更新时间筛查，再按创建时间确定补收范围。24 小时内发布的 Release 也按稳定身份去重。首次发现的对象写入原收件箱，经过相同的回源与路由，且不推进 Relay 序号，迟到 Webhook 和重复扫描沿用已有记录。窗口内已关闭的 Issue/PR、较旧的 Release 及中间状态变化仍需各自的 Webhook 或现有已知 Issue 字段对账。事件收件箱和播报队列沿用既有 SQLite schema。 [#54](https://github.com/nantas/discord-bot/issues/54)
 
 ## Bucket conversation 与 Active Ledger
 

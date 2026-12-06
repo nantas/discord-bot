@@ -62,6 +62,11 @@ flowchart TD
 - 涉及本地收件处理、事件与订阅 SQLite、`project_channels.ts` 及单仓工作流配置。 [控制与执行协议](architecture/control-execution-protocol.md) · [配置约定](architecture/workflow-config-schema.md)
 - 验收覆盖 48 个 Issue 矩阵单元、异常行、未订阅新 PR 与已订阅 PR、重复和乱序事件，以及两个仓仅靠配置区别路由。无主标签且该仓配置 `fallback.draft=CONSULT` 时，生成合法的冻结回退信封。命中订阅时用模型调用计数验证零唤醒，目标暂不可达或接收回执丢失时按原请求 ID 恢复。首次收到旧关闭 Delivery 时若 PR 已重开再关，核验原元组并跳过旧轮次。PR 新建触发未订阅审查与执行会话补订阅竞争时，同仓、同 PR、同 SHA 的独立审查跨事务只发布一次。
 
+### GitHub 动态与 Release 播报 ([#54](https://github.com/nantas/discord-bot/issues/54))
+
+- 依赖 Relay、EventBus 与上游播报能力移植 [#52](https://github.com/nantas/discord-bot/issues/52)。原生模式由 EventBus 分流事务卡片与只读公告。
+- 验收覆盖 Issue/PR 无双路径播报、发布公告采用中文版本范围摘要及 `SuppressEmbeds`，以及首包丢失后对账补收新 Release、Issue 和 PR。重复扫描及迟到的相同 Webhook 复用本地收据。 [系统架构](architecture/system-architecture.md#github-动态与对象对账)
+
 ### 持久事务与双入口审批 ([#4](https://github.com/nantas/discord-bot/issues/4))
 
 - 目标是实现信封、工作仓回调、每小时 Bucket、Active Ledger、Discord 呈现和审批收敛。依赖事件总线。

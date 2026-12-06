@@ -90,6 +90,8 @@
 
 频道对话 Bucket 使用 UTC 小时键，SQLite 连续总账跨小时保留。`timezone` 只决定 Discord `daily` 的自然日边界，须由运行时校验为 IANA 时区。`hourlyThreads.enabled` 为预留配置，默认为 `false`。回调默认监听 `127.0.0.1:5433`。两个本机端口须不同，心跳间隔须小于租期。`maxConcurrentTransactions` 在默认配置中为 2，限制不同事务同时推进的数量，单事务始终串行。`dispatchTimeoutSeconds` 限制运行器调用等待。审批无固定到期时间，也无定时催办。旧配置可保留 `approvalTimeoutSeconds`，运行时忽略该字段。
 
+`objectReconcileSeconds` 控制原生模式扫描未知 Release 和开放 Issue/PR 的周期，省略时为 900 秒，范围为 60 至 2147483 秒。扫描使用工作流仓已配置的 GitHub App 只读权限。工作流的 `issue.stageSource.reconcileSeconds` 继续独立控制已知 Issue 的字段对账。 [对象对账](system-architecture.md#github-动态与对象对账)
+
 `config/control-plane.json` 可通过 `channels` 按频道别名设置对话选项。别名须对应实例的 `discord.channelIds`，单仓工作流通过 `discordChannel` 引用该别名。映射中的 `directChat` 是可选布尔值，省略 `channels`、该频道条目或字段时均为 `false`。设为 `true` 后，该父频道允许免 `@bot` 发起对话，跳过显式 `@其他人类` 和 `//` 旁白。线程仍按各自的对话触发规则处理。`directChat` 仅影响对话触发，仓库范围始终由父频道关联的工作流决定。 [Discord 入口](system-architecture.md#discord-消息状态与入口)
 
 ```json
@@ -140,6 +142,7 @@
         "approvalTimeoutSeconds": {"$ref": "#/$defs/seconds", "deprecated": true}
       }
     },
+    "objectReconcileSeconds": {"type": "integer", "minimum": 60, "maximum": 2147483, "default": 900},
     "relayTransport": {"enum": ["sse", "long-poll"]}
   }
 }

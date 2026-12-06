@@ -26,6 +26,7 @@ prompts/*
 !prompts/dialogue.md
 !prompts/announce.md
 !prompts/digest.md
+!prompts/release-summary.md
 !deploy/
 deploy/*
 !deploy/container-entrypoint.sh

@@ -233,6 +233,42 @@ export class EventStore {
     });
   }
 
+  resumeRelayAt(boundary: number): void {
+    this.db.prepare("UPDATE event_cursor SET persisted = ?, acknowledged = ? WHERE persisted = acknowledged AND persisted < ?")
+      .run(boundary, boundary, boundary);
+  }
+
+  releaseSeen(pointer: EventPointer, before?: number): boolean {
+    const status = before === undefined ? "('pending', 'processed')" : "('processed')";
+    return !!this.db.prepare(`SELECT 1 FROM event_inbox WHERE repositoryId = ? AND objectKind = 'repository'
+      AND objectNumber IS NULL AND status IN ${status} AND position < ?
+      AND json_extract(pointer, '$.event') = 'release'
+      AND json_extract(pointer, '$.action') IN ('published', 'released', 'prereleased')
+      AND (json_extract(pointer, '$.releaseId') = ? OR
+        ((? IS NULL OR json_extract(pointer, '$.releaseId') IS NULL) AND json_extract(pointer, '$.releaseTag') = ?)) LIMIT 1`)
+      .get(pointer.repository.id, before ?? Number.MAX_SAFE_INTEGER, pointer.releaseId ?? null,
+        pointer.releaseId ?? null, pointer.releaseTag ?? null);
+  }
+
+  queueDiscovery(pointer: EventPointer): void {
+    this.atomic(() => {
+      const { repository, object } = pointer;
+      const known = object.kind === "repository" ? this.releaseSeen(pointer) :
+        this.db.prepare("SELECT 1 FROM event_inbox WHERE repositoryId = ? AND objectKind = ? AND objectNumber = ? LIMIT 1")
+          .get(repository.id, object.kind, object.number) ||
+        this.db.prepare("SELECT 1 FROM event_subscriptions WHERE repositoryId = ? AND objectKind = ? AND objectNumber = ? LIMIT 1")
+          .get(repository.id, object.kind, object.number) ||
+        (object.kind === "issue" && this.db.prepare("SELECT 1 FROM event_issue_snapshots WHERE repositoryId = ? AND number = ?")
+          .get(repository.id, object.number));
+      if (!known) this.insertEvent(pointer, null, this.timestamp());
+    });
+  }
+
+  discoveredOpening(row: InboxRow, ref: ObjectRef): boolean {
+    return !!this.db.prepare("SELECT 1 FROM event_inbox WHERE deliveryId = ? AND status = 'processed' AND position < ?")
+      .get(stableKey("object-reconcile", ref.repository.id, ref.object.kind, ref.object.number), row.position);
+  }
+
   acknowledge(sequence: number): void {
     const result = this.db.prepare("UPDATE event_cursor SET acknowledged = max(acknowledged, ?) WHERE persisted >= ?").run(sequence, sequence);
     if (!result.changes) throw new Error("event_ack_not_persisted");
