@@ -41,8 +41,14 @@ test("the inventory guard resolves local argv arrays at their Herdr call sites",
   assert.equal(checkHerdrInventorySource("runtime.ts", direct).length, 1);
   assert.equal(checkHerdrInventorySource("runtime.ts", `${declaration}\nexecFileSync('hc', args);`).length, 1);
   assert.deepEqual(checkHerdrInventorySource("runtime.ts", `${declaration}\nexecFileSync('npm', args);`), []);
-  assert.equal(checkHerdrInventorySource("runtime.ts", `let args = ['ls', '--all', '--json'];\nhc(args);`).length, 1);
   assert.deepEqual(checkHerdrInventorySource("runtime.ts", `${declaration}\nfunction invoke(args) { hc(args); }`), []);
+});
+
+test("the inventory guard does not treat a reassigned let initializer as current argv", () => {
+  const literal = `['ls', '--all', '--json']`;
+  const invoke = `execFileSync('hc', args);`;
+  assert.equal(checkHerdrInventorySource("runtime.ts", `const args = ${literal}; ${invoke}`).length, 1);
+  assert.deepEqual(checkHerdrInventorySource("runtime.ts", `let args = ${literal}; args = ['get', '--json', 't1']; ${invoke}`), []);
 });
 
 test("the inventory guard resolves local string variables used as Herdr argv elements", () => {

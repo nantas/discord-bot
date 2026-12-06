@@ -58,7 +58,7 @@ export function checkHerdrInventorySource(path: string, source: string, today = 
     checker ??= sourceTypeChecker(file);
     const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
     if (declaration && ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent) &&
-      (declaration.parent.flags & ts.NodeFlags.BlockScoped) && declaration.initializer) {
+      (declaration.parent.flags & ts.NodeFlags.Const) && declaration.initializer) {
       return unwrapExpression(declaration.initializer);
     }
     return node;
