@@ -15,7 +15,7 @@
 | 现象 | 对账方法 |
 | --- | --- |
 | 任一容量达到 80% 或投递返回 `503 queue_full` | 观察现有消费者的拉取和 ACK，从 Recent Deliveries 列出失败投递。容量恢复后由获授权的操作者按对账结果补投，并核对入队及本地落盘 |
-| `410 cursor_expired` | 以记录的 `minAfter` 为回收边界，与本机持久收件和 Recent Deliveries 对账。操作者确认缺口后决定是否修复游标或补投 |
-| `409 cursor_not_delivered`、`409 ack_not_delivered` 或 `cursor_ahead` | 将日志中的 `maxAfter` 或 `maxSequence` 与本机持久游标对账，核对消费者、目标实例和已发范围。对账后从本机最后已提交游标续拉。范围无法对齐时保留状态并升级处理 |
+| Relay 返回 `410 cursor_expired` | HTTP 响应的 `minAfter` 为保留边界。本机记录 `cursor_expired (<序号>)` 后自动调用 `resumeRelayAt(boundary)` 并重试。只有本机 `persisted` 与 `acknowledged` 相同且落后于边界时才更新两者。续拉后用边界、本机持久收件和 Recent Deliveries 核对遗漏，经授权按缺口补投 |
+| Relay 返回 `409 cursor_not_delivered` 或 `409 ack_not_delivered` | HTTP 响应分别用 `maxAfter`、`maxSequence` 报告边界，本机将其记录为 `cursor_ahead (<序号>)`。消费循环重试并保留原游标。用记录的序号核对本机游标、消费者身份、目标实例和已发范围，确认差异后再由获授权的操作者处理 |
 
 本地游标查询走本机账本流程。记录已确认的入队、落盘和 ACK，列出剩余缺口。需要代码修复时从仓库治理规则进入隔离工作树，运行 relay 定向验收。 [本机账本](durable-agent-ops.md#sqlite-账本巡检在线恢复与授权离线清理) · [本机工作树路径](durable-agent-ops.md#本机环境与代码修复) · [领域验证矩阵](../SKILL.md#verification)

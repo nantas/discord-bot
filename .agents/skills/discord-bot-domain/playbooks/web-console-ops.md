@@ -11,7 +11,7 @@
 ## 快照与事务详情
 
 - 用 `GET /v1/view/snapshot` 核对 Bucket、Active Ledger、活跃订阅及 Phase。检查 `slots` 的全局和咨询用量、持有者与停滞数，再核对排队事务的 `queuePosition` 和 `queueBlockReason`，以及事务的 Herdr 状态、活跃子终端、观测时间和停滞原因。按本机运维剧本解释这些字段。 [槽位与停滞巡检](durable-agent-ops.md#日常只读巡检)
-- 在事务详情检查 Overview 返回按 `generation` 保留的 `sessions`。从页面选择旧代会话，核对 transcript 归属与分页。用隔离测试数据验证 worktree 回收后仍能读回留存的 Pi session，并核对旧代和现任会话互不混入。 [控制台读取实现](../../../../web/reader.ts)
+- 在真实实例上，代理只核对获准查看的脱敏 `sessions` 元数据，包括 `generation`、`terminal`、时间戳与计数。禁止读取私有 transcript。 [领域红线](../SKILL.md#redlines)
 - 用本地测试确认 `/v1/view/*` 对非 `GET` 请求返回 `405`。核对外部内容以纯文本渲染，Raw JSON 和详情经过脱敏。操作员恢复入口位于回调监听端口，在控制台端口应返回 `404`。 [操作员恢复](durable-agent-ops.md#sqlite-账本巡检在线恢复与授权离线清理)
 
 ## SSE 与重新连接
@@ -22,4 +22,4 @@
 
 ## 验收证据
 
-按领域验证矩阵运行 HTTP 和 UI 测试。真实 Chrome 验收用 `verify-web-console` 核对分视口页面、SSE、Timeline 心跳折叠和代表收据的 Raw JSON。逐条收据及从事务上下文打开早期收据由 Node 测试验证。记录目标实例、回环监听和 PID、鉴权及只读结果、SSE 重连结果。Chrome 验收另附功能、视口和 `report.json` 路径。 [领域验证矩阵](../SKILL.md#verification) · [verify-web-console](../../verify-web-console/SKILL.md)
+用 `verify-web-console` 启动合成数据的隔离控制台，在 Chrome 核对分视口页面、SSE、Timeline 心跳折叠和代表收据的 Raw JSON。只在隔离实例选择旧代会话、查看 transcript 并核对分页。用合成数据的 HTTP 测试覆盖浏览器夹具缺少的代际与清理后场景，核对 worktree 回收后留存的 Pi session 仍可读，旧代和现任会话的内容各归其代。逐条收据及从事务上下文打开早期收据也由 Node 测试验证。记录实例、监听地址和 PID、鉴权及只读结果、SSE 重连结果。Chrome 验收另附功能、视口和 `report.json` 路径。 [领域验证矩阵](../SKILL.md#verification) · [verify-web-console](../../verify-web-console/SKILL.md)

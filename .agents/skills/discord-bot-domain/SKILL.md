@@ -30,7 +30,7 @@ description: Discord Bot 仓库的任务绑定、权限门禁和验收入口。�
 | Durable Agent、Discord Bot、事件总线、事务与 SQLite | `node --test --test-timeout=10000 native_runtime.test.ts event_bus.test.ts durable_transactions.test.ts`。按变更核对路由、去重、恢复、审批或旧库升级 |
 | Relay 入队与消费 | `node --test --test-timeout=10000 relay/relay.test.ts`。按变更核对验签、持久入队、去重、拉取或 ACK |
 | Web 控制台 HTTP 与 UI | `node --test --test-timeout=10000 web/web_console.test.ts web/web_ui.test.ts`。按变更核对鉴权、只读边界、投影、SSE 与断线恢复。真实 Chrome 证据走下表对应入口 |
-| 接入与运维 CLI | `node --test --test-timeout=10000 e2e_verify.test.ts`。只读实机检查用 `node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs audit --markdown`，核对槽位、终端和未完事务 |
+| 接入与运维 CLI | `node --test --test-timeout=10000 e2e_verify.test.ts`。实机只读操作见[日常巡检](playbooks/durable-agent-ops.md#日常只读巡检) |
 | `prompts/*.md` | 用自造输入运行受影响的提示词，核对任务、风格和输出格式 |
 | 文档与技能 | 核对 frontmatter、相对链接、标题锚点和任务路由 |
 

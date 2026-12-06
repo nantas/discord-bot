@@ -26,11 +26,11 @@
 
 | `audit` 分类 | 处置 |
 | --- | --- |
-| `active` | 保留。工作中的终端或有子终端的活终端需要保护 |
+| `active` | 保留。工作中的终端或有活跃子终端的活终端需要保护 |
 | `stalled_running` | 保留。按宽限、槽位和启动意图核对调度结果，再走在线恢复 |
 | `reclaimable_parked` | 确认事务处于等待或已终结，并对账未确认启动和子终端。核实后执行获授权的回收 |
 | `reclaimable_finished` | 核实终端已退出且归属匹配后，执行获授权的 `hc rm <地址>` |
-| `unknown` 或清单不可用 | 保留并补证据 |
+| `unknown` 或清单不可用 | 保留并补证据。看到 `terminalBindingConflict` 时先对账相互冲突的归属 |
 
 快照有行数上限。事务缺席时先从账本确认归属和状态。优先让控制面完成已登记的回收。需人工回收时，先核对地址、名称、工作目录和实例创建时间，再立即复读清单确认没有新的工作或子终端。对获准回收的活终端执行 `hc kill <地址> && hc rm <地址>`。复跑 `audit` 确认终端已移除。保留磁盘上的 Pi session 与 worktree，恢复时优先用 `--session` 续接。 [Herdr 回收协议](../../../../docs/architecture/control-execution-protocol.md#herdr-终端回收)
 

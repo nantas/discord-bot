@@ -31,7 +31,7 @@
    node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs observe --since "$verification_started_at" --markdown
    ```
 
-2. 一旦核实合入，按仓库规则及时完成本地收尾。以刚抓取的 `origin/main` 为基准，从其他 checkout 核对本次任务候选。下列命令只预览。对照任务范围和证据清单后，通过仓库入口执行核准的回收。 [合入后本地收尾](../../../../AGENTS.md#合入后本地收尾)
+2. 核实合入后，以刚抓取的 `origin/main` 为基准，从其他 checkout 预览候选。对照本次任务的范围和证据清单后，按仓库入口执行获准回收。`cleanup` 可用远端跟踪引用验证已合入的分支，本地 `main` 可以继续落后。对获准回收且发生部分失败的项，核对 `worktreeRemoved`、`branchRemaining` 和 `reason`。清理助手已经移除目录时，`cleanup` 仅在分支仍指向已验证提交且未被其他工作树检出的情况下补删引用。若分支已推进，保留新提交并重新核对归属和合入证据。 [合入后本地收尾](../../../../AGENTS.md#合入后本地收尾)
 
    ```bash
    node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs cleanup --target origin/main

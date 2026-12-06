@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants, open, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { constants, lstat, open, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, posix, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -43,8 +43,8 @@ const sensitiveHeader = /\b(?:(?:set-)?cookie|authorization)\s*["'`\\]*\s*[:=]/i
 function redactText(value) {
   value = value.split(/\r?\n/).map(line => sensitiveHeader.test(line) ? '[REDACTED]' : line).join('\n');
   for (const pattern of credentialPatterns) value = value.replace(pattern, '[REDACTED]');
-  return value.replace(/(?:file:\/\/)?(?:\/|%2f)(?:Users|Volumes)(?:\/|%2f)[^\r\n"'`<>\]),;]*/gi, '[LOCAL PATH]')
-    .replace(/(?:file:\/\/\/|(?<![\w./%-])(?:~\/|(?:\/|%2f)(?:private|tmp|var|opt|home|etc|Library|Applications|System|dev|usr)(?:\/|%2f)))[^\r\n"'`<>\]),;|]*/gi, '[LOCAL PATH]');
+  return value.replace(/(?:file:\/\/)?(?:\/|%2f)(?:Users|Volumes)(?:\/|%2f)[^\r\n"'`<>|]*/gi, '[LOCAL PATH]')
+    .replace(/(?:file:\/\/\/|(?<![\w./%-])(?:~\/|(?:\/|%2f)(?:private|tmp|var|opt|home|etc|Library|Applications|System|dev|usr)(?:\/|%2f)))[^\r\n"'`<>|]*/gi, '[LOCAL PATH]');
 }
 
 export function redact(value) {
@@ -559,11 +559,11 @@ async function herdrInventory(exec) {
   return { hcAvailable: false, terminals: [] };
 }
 
-function terminalClassification({ state, status }, childrenCount, transaction, ambiguous) {
+function terminalClassification({ state, status }, activeChildrenCount, transaction, ambiguous) {
+  if (ambiguous) return 'unknown';
   if (state === 'finished') return 'reclaimable_finished';
   if (state !== 'live') return 'unknown';
-  if (status === 'working' || childrenCount > 0) return 'active';
-  if (ambiguous) return 'unknown';
+  if (status === 'working' || activeChildrenCount > 0) return 'active';
   if (transaction?.status === 'running') return 'stalled_running';
   if (!transaction || String(transaction.status).startsWith('waiting-') ||
     ['completed', 'cancelled'].includes(transaction.status)) return 'reclaimable_parked';
@@ -579,32 +579,42 @@ export async function audit({ baseUrl, fetcher = fetch, exec = command } = {}) {
   const { slots, slotWarnings } = slotsSummary(snapshot.slots);
   const warnings = [...slotWarnings];
   if (!hcAvailable) warnings.push({ type: 'hcUnavailable', note: '无法读取 Herdr 终端清单。' });
-  const slotTerminals = new Map(list(slots?.holders).map(row => [row.transactionId, row.terminal]));
-  const transactions = snapshot.transactions.map(row => {
+  const holders = list(slots?.holders);
+  const slotById = new Map(holders.filter(row => row.transactionId != null).map(row => [row.transactionId, row]));
+  const snapshotIds = new Set(snapshot.transactions.map(row => row?.transactionId).filter(id => id != null));
+  const rows = [...snapshot.transactions, ...holders.filter(row => !snapshotIds.has(row.transactionId))
+    .map(row => ({ ...row, status: row.status ?? 'running' }))];
+  const transactions = rows.map(row => {
     const prefix = typeof row?.transactionId === 'string' ? row.transactionId.match(/^[0-9a-f]{12}/)?.[0] : null;
     const evidence = fields(row, auditTransactionFields);
-    evidence.terminal ??= slotTerminals.get(row?.transactionId) ?? null;
+    const slotTerminal = slotById.get(row?.transactionId)?.terminal;
+    evidence.terminal ??= slotTerminal ?? null;
     evidence.shortId ??= prefix ?? null;
-    return { prefix, terminalName: row?.terminalName, evidence, terminals: [] };
+    return { prefix, slotTerminal, terminalName: row?.terminalName, evidence, terminals: [] };
   });
-  const childCounts = new Map();
-  for (const { parent } of terminals) childCounts.set(parent, (childCounts.get(parent) ?? 0) + 1);
+  const activeChildCounts = new Map();
+  for (const { parent, state } of terminals) {
+    if (state === 'live') activeChildCounts.set(parent, (activeChildCounts.get(parent) ?? 0) + 1);
+  }
   const durableTerminals = [];
   for (const terminal of terminals) {
     const { address, name, cwd, state, status } = terminal;
     const durableName = typeof name === 'string' && name.startsWith('durable-');
     const workspaceId = typeof cwd === 'string' ? cwd.match(/\/durable-([0-9a-f]{12})/)?.[1] : null;
     if (!durableName && !workspaceId) continue;
-    const prefix = (durableName ? name.match(/^durable-([0-9a-f]{12})(?![0-9a-f])/)?.[1] : null) ?? workspaceId;
-    const matches = transactions.filter(tx => tx.evidence.terminal === address ||
+    const nameId = durableName ? name.match(/^durable-([0-9a-f]{12})(?![0-9a-f])/)?.[1] : null;
+    const prefixes = [nameId, workspaceId].filter(Boolean);
+    const matches = transactions.filter(tx => tx.evidence.terminal === address || tx.slotTerminal === address ||
       (durableName && (tx.evidence.terminal === name || tx.terminalName === name)) ||
-      (prefix && (prefix === tx.evidence.shortId || prefix === tx.prefix)));
-    const match = matches.length === 1 ? matches[0] : null;
+      prefixes.some(prefix => prefix === tx.evidence.shortId || prefix === tx.prefix));
+    const ambiguous = matches.length > 1 || Boolean(nameId && workspaceId && nameId !== workspaceId);
+    const match = matches.length === 1 && !ambiguous ? matches[0] : null;
     const tx = match?.evidence;
-    const childrenCount = childCounts.get(address) ?? 0;
+    const activeChildrenCount = activeChildCounts.get(address) ?? 0;
+    if (ambiguous) warnings.push({ type: 'terminalBindingConflict', note: `终端 ${address} 的事务归属存在冲突。` });
     match?.terminals.push(terminal);
-    durableTerminals.push({ ...fields(terminal, ['address', 'name', 'state', 'status']), childrenCount,
-      classification: terminalClassification({ state, status }, childrenCount, tx, matches.length > 1),
+    durableTerminals.push({ ...fields(terminal, ['address', 'name', 'state', 'status']), activeChildrenCount,
+      classification: terminalClassification({ state, status }, activeChildrenCount, tx, ambiguous),
       shortId: tx?.shortId ?? null, transactionStatus: tx?.status ?? null });
   }
   for (const { evidence, terminals: matched } of transactions) {
@@ -631,8 +641,8 @@ export function auditMarkdown(result) {
   if (!hcAvailable) sections.push('终端分类待核实。');
   else if (!durableTerminals.length) sections.push('当前清单无 Durable Agent 终端。');
   else {
-    sections.push('| 地址 | 名称 | 进程状态 | 回合状态 | 子终端 | 分类 | 事务 | 账本状态 |', '| --- | --- | --- | --- | --- | --- | --- | --- |');
-    for (const t of durableTerminals) sections.push(row([t.address, t.name, t.state, t.status, t.childrenCount, t.classification, t.shortId, t.transactionStatus]));
+    sections.push('| 地址 | 名称 | 进程状态 | 回合状态 | 活跃子终端 | 分类 | 事务 | 账本状态 |', '| --- | --- | --- | --- | --- | --- | --- | --- |');
+    for (const t of durableTerminals) sections.push(row([t.address, t.name, t.state, t.status, t.activeChildrenCount, t.classification, t.shortId, t.transactionStatus]));
   }
   sections.push('', '### 未完事务');
   for (const [group, status] of Object.entries(unfinishedStatuses)) {
@@ -660,37 +670,67 @@ export async function cleanup({ apply = false, target = 'origin/main', repoRoot,
   }
   const temporaryBranch = branch => /^(?:feat|fix)\//.test(branch);
   const readTrees = async () => worktrees(await git(['worktree', 'list', '--porcelain', '-z'], 'could not list worktrees'));
-  const merged = async ref => {
-    const { code } = await exec('git', ['--no-optional-locks', '--no-replace-objects', 'merge-base', '--is-ancestor', ref, targetRef], gitOptions);
+  const readTip = async ref => {
+    const { code, stdout } = await exec('git', ['rev-parse', '--verify', '--quiet', ref], gitOptions);
+    if (code === 1) return null;
+    const tip = stdout.trim();
+    requireThat(code === 0 && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(tip), 'could not resolve cleanup branch tip');
+    return tip;
+  };
+  const merged = async tip => {
+    const { code } = await exec('git', ['--no-optional-locks', '--no-replace-objects', 'merge-base', '--is-ancestor', tip, targetRef], gitOptions);
     requireThat(code === 0 || code === 1, 'could not prove cleanup ancestry');
     return code === 0;
   };
+  const deleteTip = async (ref, tip) => (await exec('git', ['update-ref', '--no-deref', '-d', ref, tip], gitOptions)).code === 0;
   const trees = await readTrees();
   const worktreeResults = [];
   for (const tree of trees.slice(1)) {
     if (!temporaryBranch(tree.branch)) continue;
     const branch = tree.branch;
-    if (!await merged(`refs/heads/${branch}`)) { worktreeResults.push({ branch, status: 'unmerged' }); continue; }
+    const ref = `refs/heads/${branch}`;
+    const tip = await readTip(ref);
+    if (tip !== tree.head) { worktreeResults.push({ branch, status: 'blocked', reason: 'worktree branch tip changed' }); continue; }
+    if (!await merged(tip)) { worktreeResults.push({ branch, status: 'unmerged' }); continue; }
     if (tree.unavailable) { worktreeResults.push({ branch, status: 'blocked', reason: 'locked or prunable' }); continue; }
     const inventory = await git(['-C', tree.path, 'status', '--porcelain', '-z', '--ignored', '--untracked-files=all',
       '--ignore-submodules=none', '--no-renames'], 'could not inventory worktree');
     const blockedEntries = inventory.split('\0').filter(entry => entry && !/^(?:!!|\?\?) node_modules\//.test(entry)).length;
     if (blockedEntries) { worktreeResults.push({ branch, status: 'blocked', reason: 'files outside node_modules or tracked changes', blockedEntries }); continue; }
     const result = await exec(removalScript, [apply ? '--apply' : '--check', branch, '--target', targetRef], gitOptions);
-    const status = apply ? 'removed' : 'ready';
-    worktreeResults.push(result.code === 0 ? { branch, status } : { branch, status: 'blocked', reason: 'safe removal rejected worktree' });
+    if (result.code === 0) { worktreeResults.push({ branch, status: apply ? 'removed' : 'ready' }); continue; }
+    if (!apply) { worktreeResults.push({ branch, status: 'blocked', reason: 'safe removal rejected worktree' }); continue; }
+
+    const remainingTrees = await readTrees();
+    const worktreeRemoved = !remainingTrees.some(entry => entry.path === tree.path) &&
+      await lstat(tree.path).then(() => false, error => error.code === 'ENOENT');
+    const remainingTip = await readTip(ref);
+    let reason = 'safe removal rejected worktree';
+    if (worktreeRemoved && remainingTip && target === 'origin/main') {
+      if (remainingTrees.some(entry => entry.branch === branch)) reason = 'branch is checked out in another worktree';
+      else if (remainingTip !== tip) reason = 'branch tip changed after worktree removal';
+      else if (await deleteTip(ref, tip)) { worktreeResults.push({ branch, status: 'removed' }); continue; }
+      else reason = 'could not delete the verified branch tip after worktree removal';
+    }
+    worktreeResults.push({ branch, status: 'blocked', worktreeRemoved, branchRemaining: Boolean(await readTip(ref)), reason });
   }
-  // A partially failed worktree removal must not be retried as branch-only cleanup.
+  // Branch-only cleanup must not retry a failed worktree operation.
   const attached = new Set([...(apply ? await readTrees() : []), ...trees].map(tree => tree.branch));
   const branches = (await git(['for-each-ref', '--format=%(refname)', 'refs/heads'], 'could not list local branches')).trim().split('\n').filter(Boolean);
   const branchResults = [];
   for (const ref of branches) {
     const branch = ref.slice('refs/heads/'.length);
-    if (!temporaryBranch(branch) || attached.has(branch) || !await merged(ref)) continue;
+    if (!temporaryBranch(branch) || attached.has(branch)) continue;
+    const tip = await readTip(ref);
+    if (!tip || !await merged(tip)) continue;
     if (!apply) { branchResults.push({ branch, status: 'ready' }); continue; }
-    const deleteFlag = target === 'origin/main' ? '-D' : '-d';
-    const result = await exec('git', ['branch', deleteFlag, '--', branch], gitOptions);
-    branchResults.push(result.code === 0 ? { branch, status: 'removed' } : { branch, status: 'blocked', reason: 'git rejected branch deletion' });
+    if ((await readTrees()).some(entry => entry.branch === branch)) {
+      branchResults.push({ branch, status: 'blocked', reason: 'branch became attached to a worktree' });
+      continue;
+    }
+    const removed = await deleteTip(ref, tip);
+    branchResults.push(removed ? { branch, status: 'removed' } :
+      { branch, status: 'blocked', reason: 'could not delete the verified branch tip' });
   }
   return { applied: apply, target: targetRef, worktrees: worktreeResults, branches: branchResults };
 }
