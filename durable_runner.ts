@@ -129,11 +129,10 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
   if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) throw new Error("unsafe_worker_session_directory");
   // A just-admitted child may still be opening its private handoff after a bot restart.
   for (const name of readdirSync(root)) {
-    if (!/^[a-z\d-]+\.launch\.json(?:\.receipt)?$/i.test(name)) continue;
+    if (!/^[a-z\d-]+\.launch\.json$/i.test(name)) continue;
     const file = join(root, name);
-    const entry = lstatSync(file, { throwIfNoEntry: false });
-    const maxAgeMs = name.endsWith(".receipt") ? 24 * 60 * 60_000 : dispatchTimeoutMs + 60_000;
-    if (entry && Date.now() - entry.mtimeMs > maxAgeMs) unlinkSync(file);
+    const handoff = lstatSync(file, { throwIfNoEntry: false });
+    if (handoff && Date.now() - handoff.mtimeMs > dispatchTimeoutMs + 60_000) unlinkSync(file);
   }
   const sessionDir = (tx: Transaction) => join(root, stableKey("worker-session", tx.transactionId));
   async function hc(args: string[], signal?: AbortSignal) {

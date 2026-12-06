@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { dialogueDispatch } from "./dialogue_dispatch.ts";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
@@ -3504,45 +3504,56 @@ test("an unidentified nameless finished terminal keeps CONSULT cleanup pending u
 });
 
 test("a child receipt survives provisional absence until Herdr publishes the fast-exiting runner", async t => {
-  const workspace = "/fixture/delayed-consult-exit";
-  const finished = { address: "t42", cwd: workspace, state: "finished" as const, created_ms: 42, exit_code: 1 };
-  let hc!: ReturnType<typeof fakeCleanupHc>;
-  let launchName = "";
-  let removed = 0;
-  const f = fixture(t, false, folder => {
-    hc = fakeCleanupHc(folder);
-    hc.loseLaunchAcknowledgement(finished, true, true);
-    const runner = openHcRunner(folder, 5_000, hc.bin);
-    return { ...runner, async start(input, signal) { launchName = input.name; return runner.start(input, signal); } };
-  }, undefined, {
-    path: () => workspace, ensure: async () => {},
-    async cleanup() { assert.deepEqual(hc.read(), []); removed++; return { status: "removed" }; },
+  for (const reopen of [false, true]) await t.test(reopen ? "reopen with a 25-hour-old receipt" : "retry without reopening", async child => {
+    const workspace = "/fixture/delayed-consult-exit";
+    const finished = { address: "t42", cwd: workspace, state: "finished" as const, created_ms: 42, exit_code: 1 };
+    let hc!: ReturnType<typeof fakeCleanupHc>;
+    let launchName = "";
+    let removed = 0;
+    const f = fixture(child, false, folder => {
+      if (!hc) {
+        hc = fakeCleanupHc(folder);
+        hc.loseLaunchAcknowledgement(finished, true, true);
+      }
+      const runner = openHcRunner(folder, 5_000, hc.bin);
+      return { ...runner, async start(input, signal) { launchName = input.name; return runner.start(input, signal); } };
+    }, undefined, {
+      path: () => workspace, ensure: async () => {},
+      async cleanup() { assert.deepEqual(hc.read(), []); removed++; return { status: "removed" }; },
+    });
+    writeFileSync(join(f.folder, "pi"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    const path = process.env.PATH;
+    process.env.PATH = `${f.folder}${delimiter}${path ?? ""}`;
+    child.after(() => { process.env.PATH = path; });
+
+    const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+    const { transactionId } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Inspect" });
+    await f.runtime.processOnce();
+    assert.equal(f.store.transaction(transactionId)?.status, "completed");
+    const receipt = join(f.folder, "worker-sessions", `${launchName}.launch.json.receipt`);
+    assert.equal(statSync(receipt).mode & 0o777, 0o600);
+    await eventually(() => cleanupQueue(f)[0]?.attempts === 1, "scheduled a retry after the first empty cleanup inventory");
+    assert.equal(existsSync(receipt), true);
+    assert.deepEqual(hc.read(), []);
+    assert.equal(removed, 0);
+
+    hc.set([finished]);
+    await delay(0);
+    if (reopen) {
+      const older = new Date(Date.now() - 25 * 60 * 60_000);
+      utimesSync(receipt, older, older);
+      f.reopen();
+      assert.equal(cleanupQueue(f)[0]?.terminalName, launchName);
+      assert.equal(existsSync(receipt), true);
+    }
+    f.advance(reopen ? 25 * 60 * 60_000 : 2_000);
+    await f.runtime.processOnce();
+    await eventually(() => removed === 1 && worktreeQueue(f).length === 0, "removed the now-visible runner and its worktree");
+    assert.deepEqual(hc.commands().filter(([command]) => command === "rm"), [["rm", finished.address]]);
+    assert.deepEqual(hc.read(), []);
+    assert.equal(cleanupQueue(f).length, 0);
+    assert.equal(existsSync(receipt), false);
   });
-  writeFileSync(join(f.folder, "pi"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-  const path = process.env.PATH;
-  process.env.PATH = `${f.folder}${delimiter}${path ?? ""}`;
-  t.after(() => { process.env.PATH = path; });
-
-  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
-  const { transactionId } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Inspect" });
-  await f.runtime.processOnce();
-  assert.equal(f.store.transaction(transactionId)?.status, "completed");
-  const receipt = join(f.folder, "worker-sessions", `${launchName}.launch.json.receipt`);
-  assert.equal(statSync(receipt).mode & 0o777, 0o600);
-  await eventually(() => cleanupQueue(f)[0]?.attempts === 1, "scheduled a retry after the first empty cleanup inventory");
-  assert.equal(existsSync(receipt), true);
-  assert.deepEqual(hc.read(), []);
-  assert.equal(removed, 0);
-
-  hc.set([finished]);
-  await delay(0);
-  f.advance(2_000);
-  await f.runtime.processOnce();
-  await eventually(() => removed === 1 && worktreeQueue(f).length === 0, "removed the now-visible runner and its worktree");
-  assert.deepEqual(hc.commands().filter(([command]) => command === "rm"), [["rm", finished.address]]);
-  assert.deepEqual(hc.read(), []);
-  assert.equal(cleanupQueue(f).length, 0);
-  assert.equal(existsSync(receipt), false);
 });
 
 test("an incomplete pre-launch inventory cannot identify a pre-existing nameless runner", async t => {
