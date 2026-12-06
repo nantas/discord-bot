@@ -23,6 +23,18 @@
 - 提示词只在 `prompts/*.md` 更新任务、风格和格式。固定护栏变更须通过代码审查。真实环境部署、迁移及正式凭据或配置变更须经明确授权。
 - 用户目标涉及将来可能重复执行的工作流时，完成任务后向用户确认是否添加 playbook，例如放在 `.agents/skills/discord-bot-domain/playbooks/`。
 
+## 合入后本地收尾
+
+Lead 核实任务 PR 已合入后，以刚抓取的实际合入目标（如 `origin/main`）为基准，直接按 Worktrunk `worktrunk-isolation` 的「合入后目录与分支回收」处理本次任务所属的干净本地工作树和已验证合入分支。按流程检查保留要求、关闭关联 worker、盘点并保全证据，从其他 checkout 运行 `wt-safe-remove.sh --check`，通过后用同一参数运行 `--apply`。合入授权或操作者已完成且经核实的合入即覆盖这些收尾动作。
+
+使用抓取后的远端引用即可收尾。需要同步且已确认是干净的普通开发 checkout 时，可快进到已核实的远端目标。LaunchAgent 使用的源码 checkout 只在另行授权的上线流程中更新。checkout 用途不明时，用远端引用直接完成收尾。真实合并、部署、强制移除脏目录和删除未验证合入的分支各自沿用其明确授权门禁。
+
+## 规则与执行检查
+
+| 规则 | 执行检查 |
+| --- | --- |
+| 已验证合入的任务直接完成本地收尾。 [收尾入口](#合入后本地收尾) | Worktrunk verified-merge 流程及其 `scripts/wt-safe-remove.sh --check` / `--apply` 检查目标、分支 tip、工作树清洁度和证据清单。 |
+
 ## 指导思想与实战参考
 
 - 持久身份、checkpoint、单写入者和副作用恢复。 [Durable Agent 运行时模型](repo://my-wiki/20-synthesis/design-docs/durable-agents/architecture/runtime-model.md)
