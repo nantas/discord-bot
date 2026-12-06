@@ -39,6 +39,7 @@ export interface DurableRunner {
   inspect(tx: Transaction, signal?: AbortSignal): Promise<RunnerProbe>;
   sessionExists(tx: Transaction): Promise<boolean>;
   find(name: string, signal?: AbortSignal, cleanupWorkspace?: string): Promise<RunnerStart | "absent">;
+  retireLaunchReceipt?(name: string | null): void;
   start(input: RunnerLaunch, signal?: AbortSignal): Promise<RunnerStart>;
   send(terminal: string, message: string, signal?: AbortSignal): Promise<void>;
 }
@@ -128,17 +129,18 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
   if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) throw new Error("unsafe_worker_session_directory");
   // A just-admitted child may still be opening its private handoff after a bot restart.
   for (const name of readdirSync(root)) {
-    if (!/^[a-z\d-]+\.launch\.json$/i.test(name)) continue;
+    if (!/^[a-z\d-]+\.launch\.json(?:\.receipt)?$/i.test(name)) continue;
     const file = join(root, name);
-    const handoff = lstatSync(file, { throwIfNoEntry: false });
-    if (handoff && Date.now() - handoff.mtimeMs > dispatchTimeoutMs + 60_000) unlinkSync(file);
+    const entry = lstatSync(file, { throwIfNoEntry: false });
+    const maxAgeMs = name.endsWith(".receipt") ? 24 * 60 * 60_000 : dispatchTimeoutMs + 60_000;
+    if (entry && Date.now() - entry.mtimeMs > maxAgeMs) unlinkSync(file);
   }
   const sessionDir = (tx: Transaction) => join(root, stableKey("worker-session", tx.transactionId));
   async function hc(args: string[], signal?: AbortSignal) {
     return (await exec(hcBin, args, { timeout: dispatchTimeoutMs, signal, maxBuffer: 2 * 1024 * 1024,
       env: { ...process.env, PATH: runnerPath().join(delimiter) } })).stdout;
   }
-  async function terminals(signal?: AbortSignal, requireComplete = false): Promise<Terminal[] | "unavailable" | "offline" | "unknown"> {
+  async function inventory(signal?: AbortSignal): Promise<{ terminals: Terminal[]; complete: boolean } | "unavailable" | "offline" | "unknown"> {
     let output: string;
     try { output = await hc(["ls", "--all", "--json"], signal); }
     catch (error) {
@@ -148,11 +150,15 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
     }
     try {
       const response = JSON.parse(output) as { terminals?: Terminal[]; hidden_finished?: number };
-      if (requireComplete && response.hidden_finished !== undefined && response.hidden_finished !== 0) return "unknown";
       if (!Array.isArray(response.terminals) || response.terminals.some((t) => typeof t.address !== "string" ||
         (t.state !== "live" && t.state !== "finished"))) return "unknown";
-      return response.terminals;
+      return { terminals: response.terminals, complete: response.hidden_finished === undefined || response.hidden_finished === 0 };
     } catch { return "unknown"; }
+  }
+  async function terminals(signal?: AbortSignal, requireComplete = false) {
+    const result = await inventory(signal);
+    if (typeof result === "string") return result;
+    return requireComplete && !result.complete ? "unknown" : result.terminals;
   }
   const receiptPath = (name: string | null) => durableName(name) && /^[a-z\d-]+$/i.test(name)
     ? join(root, `${name}.launch.json.receipt`) : undefined;
@@ -277,8 +283,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
         if (matches.length > 1) return "unknown";
         if (matches.length === 1) return { terminal: matches[0].address, createdMs: terminalCreatedMs(matches[0].created_ms) };
 
-        const path = receiptPath(name);
-        const address = readReceipt(path, cleanupWorkspace);
+        const address = readReceipt(receiptPath(name), cleanupWorkspace);
         if (address) {
           const terminal = inWorkspace.find(candidate => candidate.address === address && candidate.name === undefined);
           if (terminal) {
@@ -286,22 +291,23 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
             if (terminal.state === "live" || createdMs !== undefined) return { terminal: terminal.address, createdMs };
             return "unknown";
           }
-          unlinkReceipt(path);
         }
         // Herdr 0.1.22 omits finished names. Occupancy alone cannot authorize cleanup.
         if (inWorkspace.some(candidate => candidate.state === "finished" && candidate.name === undefined)) return "unknown";
-        unlinkReceipt(path);
         return "absent";
       }
       const terminal = list.find((candidate) => (candidate.name === name || candidate.address === name) && candidate.state === "live");
       return terminal ? { terminal: terminal.address, createdMs: terminalCreatedMs(terminal.created_ms) } : "absent";
     },
+    retireLaunchReceipt(name) {
+      unlinkReceipt(receiptPath(name));
+    },
     async start(input, signal) {
       const { tx, name, resume, workflow, token, callbackUrl, heartbeatSeconds, ghProfile, secretNames, parentHandoff } = input;
-      const list = await terminals(signal);
-      if (!Array.isArray(list)) return list === "unavailable" ? list : "unknown";
+      const before = await inventory(signal);
+      if (typeof before === "string") return before === "unavailable" ? before : "unknown";
       const terminalKey = (candidate: Terminal) => `${candidate.address}:${candidate.created_ms ?? ""}`;
-      const beforeKeys = new Set(list.filter(candidate => candidate.cwd === tx.workspace).map(terminalKey));
+      const beforeKeys = before.complete ? new Set(before.terminals.filter(candidate => candidate.cwd === tx.workspace).map(terminalKey)) : undefined;
       const directory = sessionDir(tx);
       mkdirSync(directory, { mode: 0o700, recursive: true });
       const file = join(root, `${name}.launch.json`);
@@ -327,12 +333,14 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       const found = await this.find(name, signal, tx.workspace);
       if (typeof found === "object") return found;
 
-      const current = await terminals(signal, true);
-      if (Array.isArray(current)) {
-        const matches = current.filter(candidate => candidate.cwd === tx.workspace && terminalAddress.test(candidate.address) &&
-          !beforeKeys.has(terminalKey(candidate)) && (candidate.name === name ||
-            (candidate.state === "finished" && candidate.name === undefined && terminalCreatedMs(candidate.created_ms) !== undefined)));
-        if (matches.length === 1) return { terminal: matches[0].address, createdMs: terminalCreatedMs(matches[0].created_ms) };
+      if (beforeKeys !== undefined) {
+        const current = await terminals(signal, true);
+        if (Array.isArray(current)) {
+          const matches = current.filter(candidate => candidate.cwd === tx.workspace && terminalAddress.test(candidate.address) &&
+            !beforeKeys.has(terminalKey(candidate)) && (candidate.name === name ||
+              (candidate.state === "finished" && candidate.name === undefined && terminalCreatedMs(candidate.created_ms) !== undefined)));
+          if (matches.length === 1) return { terminal: matches[0].address, createdMs: terminalCreatedMs(matches[0].created_ms) };
+        }
       }
       // Once the launch command was attempted, losing the connection cannot prove it never started.
       return "unknown";

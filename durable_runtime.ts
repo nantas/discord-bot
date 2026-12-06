@@ -357,7 +357,9 @@ export class DurableRuntime {
         const bound = typeof found === "object" && this.store.bindRunnerCleanup(entry, found.terminal, found.createdMs);
         if (!bound) {
           // A timed-out launch may become visible after the first successful inventory read.
-          this.store.finishRunnerCleanup(entry, found === "absent" && entry.attempts > 0 ? undefined : this.cleanupDelay(entry.attempts));
+          const delayMs = found === "absent" && entry.attempts > 0 ? undefined : this.cleanupDelay(entry.attempts);
+          this.store.finishRunnerCleanup(entry, delayMs);
+          if (delayMs === undefined) this.runner.retireLaunchReceipt?.(entry.terminalName);
           continue;
         }
         entry = bound;
