@@ -1,4 +1,4 @@
-import { githubLogin, isSequence, jsonObject, validPushRef, validReleaseTag, type EventPointer } from "./relay/pointer.ts";
+import { isSequence, jsonObject, validPushRef, validReleaseTag, type EventPointer } from "./relay/pointer.ts";
 
 export type SequencedEvent = EventPointer & { sequence: number };
 
@@ -46,7 +46,6 @@ function parseEvent(value: unknown): SequencedEvent {
     repository: { id: repository.id, fullName: repository.fullName.toLowerCase() }, event: row.event, action: row.action,
     object: object.kind === "repository" ? { kind: "repository" } : { kind: object.kind, number: object.number as number },
     headSha: row.headSha, commentId: row.commentId, reviewId: row.reviewId, updatedAt: row.updatedAt,
-    actor: githubLogin(row.actor),
     ...(row.event === "release" && { releaseId: positive(row.releaseId) ? row.releaseId : undefined,
       releaseTag: validReleaseTag(row.releaseTag) ? row.releaseTag : undefined, publishedAt: time(row.publishedAt) ? row.publishedAt : undefined }),
     ...(row.event === "push" && { pushRef: validPushRef(row.pushRef) ? row.pushRef : undefined }),

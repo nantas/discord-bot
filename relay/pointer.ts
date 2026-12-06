@@ -90,8 +90,6 @@ export function normalizePointer(
 
   const pointer: EventPointer = { deliveryId, receivedAt, repository: { id: repositoryId, fullName }, event, object };
   if (action !== undefined) pointer.action = action;
-  const actor = githubLogin(jsonObject(payload.sender)?.login);
-  if (actor) pointer.actor = actor;
   if (event === "release") {
     const release = jsonObject(payload.release);
     const id = positiveId(release?.id);

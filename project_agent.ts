@@ -399,6 +399,8 @@ async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal,
               if (event.tag !== item.tag_name || (prerelease !== undefined && prerelease !== item.prerelease)
                 || (event.action === "released" && item.prerelease) || (event.action === "prereleased" && !item.prerelease)) continue;
               event.title ??= releaseText(item.name, "title", token);
+              const author = readString(record(item.author)?.login);
+              if (!event.actor && author && /^[a-z\d-]{1,39}(?:\[bot\])?$/i.test(author)) event.actor = author;
               event.releaseBody = body;
               event.at = readString(item.published_at);
               event.releasePrerelease = item.prerelease === true;
