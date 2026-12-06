@@ -500,23 +500,41 @@ export function renderNoticePayload(message: MessageInput, editing = false) {
   return { ...renderNoticeBody(message, editing), ...reference };
 }
 
-function renderConsultBody(handoff: Handoff, sanitizeText: (value: string) => string, limit: number) {
+function handoffGuidance(handoff: Handoff, hideQuestion = false) {
+  const { nextStep, blockedBy, question, options } = handoff;
+  return [
+    ...(nextStep ? [`**下一步** ${nextStep}`] : []),
+    ...(blockedBy?.length ? [`**前置阻塞** ${blockedBy.join("，")}`] : []),
+    ...(question && !hideQuestion ? [`**问题** ${question}`] : []),
+    ...(options?.length ? ["**选项**", ...options.map(({ label, description, recommended }) =>
+      `- ${label}${recommended ? "（推荐）" : ""}${description ? ` · ${description}` : ""}`)] : []),
+  ];
+}
+
+function escapeEvidenceLabel(label: string) {
+  return label.replace(/[\\\[\]()<>*_~`#|]/g, "\\$&").replace(/\b(https?):(?=\/\/)/gi, "$1\\:");
+}
+
+function renderConsultBody(handoff: Handoff, sanitizeText: (value: string) => string, limit: number, hideQuestion: boolean) {
   const summary = sanitizeText(handoff.summary).replace(/\r\n/g, "\n").replace(/\n(?:[ \t]*\n){2,}/g, "\n\n");
   const headline = handoff.headline && plainText(sanitizeText(handoff.headline), 140);
   const answer = headline && !plainText(summary, 140).startsWith(headline) ? `**${headline}**\n${summary}` : summary;
+  const guidance = handoffGuidance(handoff, hideQuestion);
+  const answerWithGuidance = sanitizeText(answer + (guidance.length ? `\n\n${guidance.join("\n")}` : ""));
   const evidence = (handoff.evidence ?? []).map(({ label, url, detail }) => {
     const link = safeHandoffEvidenceUrl(url, sanitizeText);
-    return `- ${plainText(sanitizeText(label), 120)}${link ? ` <${link}>` : ""}${detail ? ` · ${sanitizeText(detail)}` : ""}`;
+    const safeLabel = escapeEvidenceLabel(plainText(sanitizeText(label), 120));
+    return `- ${safeLabel}${link ? ` <${link}>` : ""}${detail ? ` · ${sanitizeText(detail)}` : ""}`;
   });
   const evidenceSection = "\n\n**关键证据**\n";
-  const full = sanitizeText(answer + (evidence.length ? evidenceSection + evidence.join("\n") : ""));
+  const full = sanitizeText(answerWithGuidance + (evidence.length ? evidenceSection + evidence.join("\n") : ""));
   if (full.length <= limit) return full;
 
   const hint = "\n……（完整内容与更多证据请点「技术详情」）";
+  if (limit < hint.length) return truncateHandoffText(hint.trimStart(), limit);
   const budget = limit - hint.length;
-  const safeAnswer = sanitizeText(answer);
-  if (safeAnswer.length > budget) return truncateHandoffText(safeAnswer, limit, hint);
-  let body = safeAnswer;
+  if (answerWithGuidance.length > budget) return truncateHandoffText(answerWithGuidance, limit, hint);
+  let body = answerWithGuidance;
   let separator = evidenceSection;
   for (const item of evidence) {
     const candidate = sanitizeText(body + separator + item);
@@ -538,14 +556,19 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   const text = (content: string) => ({ type: ComponentType.TextDisplay, content: sanitizeText(content) });
   const objectTitle = object.kind === "discord_request" ? discordRequestTitle(object.title) : plainText(object.title ?? "", 140);
   const header = text(`### ${{ recover: "🔴", decide: "🟠", action: "🔵", fyi: "⚪" }[tone]} ${badge} · ${objectLabel(object)} ${objectTitle}`.trim());
+  const short = (notice.approvalId ?? notice.transactionId)?.slice(0, 8) ?? `#${object.number}`;
+  const footer = text(`-# ${plainText(handoff?.gate ?? notice.kind, 60)} · ${short} · ${count > 1 ? `已合并 ${count} 次更新` : "首次发布"}`);
+  footer.content += ` · ${marker}`;
+  const textLimit = 4000;
+  header.content = truncateHandoffText(header.content, textLimit - footer.content.length, "…");
   const url = URL.canParse(object.url) && new URL(object.url);
   const title = url && url.protocol === "https:" ? { type: ComponentType.Section, components: [header], accessory: { type: ComponentType.Button, style: ButtonStyle.Link, url: object.url, label: object.kind === "discord_request" ? "打开 Discord 消息" : object.kind === "issue" ? "打开 Issue" : "打开 PR" } } : header;
   const users = !editing && (tone === "recover" || tone === "decide") ? mentionUsers?.slice(0, 100) : undefined;
-  const bodyLimit = 3000;
+  const bodyLimit = Math.max(0, Math.min(3000, textLimit - header.content.length - footer.content.length));
   const speakers = users?.filter(id => /^[1-9]\d{0,19}$/.test(id)).slice(0, 20);
-  let body;
+  let body = "";
   if (notice.richConsult && handoff) {
-    body = { type: ComponentType.TextDisplay, content: renderConsultBody(handoff, sanitizeText, bodyLimit) };
+    body = renderConsultBody(handoff, sanitizeText, bodyLimit, !!notice.approvalPreview);
   } else {
     const lines = [conciseText(handoff?.headline ?? notice.summary) || "查看技术详情了解进展。"];
     const requestSummary = notice.requestSummary?.trim();
@@ -565,7 +588,7 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
       if (previewBudget > 0) lines.push(truncateHandoffText(notice.approvalPreview, previewBudget, "…"));
     }
     lines.push(...options);
-    body = text(truncateHandoffText(lines.join("\n"), bodyLimit, "…"));
+    if (bodyLimit) body = truncateHandoffText(sanitizeText(lines.join("\n")), bodyLimit, "…");
   }
   const buttons = message.components?.flatMap(row => row.components) ?? [];
   const add = (label: string, custom_id: string, disabled = false) => buttons.push({ type: ComponentType.Button, style: ButtonStyle.Secondary, label, custom_id, disabled });
@@ -576,12 +599,10 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   }
   const rows = [];
   for (let i = 0;i < buttons.length;i += 5) rows.push({ type: ComponentType.ActionRow, components: buttons.slice(i, i + 5) });
-  const short = (notice.approvalId ?? notice.transactionId)?.slice(0, 8) ?? `#${object.number}`;
-  const footer = text(`-# ${plainText(handoff?.gate ?? notice.kind, 60)} · ${short} · ${count > 1 ? `已合并 ${count} 次更新` : "首次发布"}`);
-  footer.content += ` · ${marker}`;
+  const bodyComponents = body ? [{ type: ComponentType.Separator, spacing: SeparatorSpacingSize.Small }, { type: ComponentType.TextDisplay, content: body }] : [];
   return {
     flags: MessageFlags.IsComponentsV2 | (!editing && (tone === "action" || tone === "fyi") ? MessageFlags.SuppressNotifications : 0), allowed_mentions: speakers?.length ? { parse: [], users: speakers } : allowed_mentions,
-    components: [{ type: ComponentType.Container, accent_color: colors[tone], components: [title, { type: ComponentType.Separator, spacing: SeparatorSpacingSize.Small }, body, ...rows, footer] }]
+    components: [{ type: ComponentType.Container, accent_color: colors[tone], components: [title, ...bodyComponents, ...rows, footer] }]
   };
 }
 
@@ -709,9 +730,12 @@ export async function handleNoticeDetailInteraction(store: DurableStore, config:
     issue.draft.labels?.length && `标签 ${issue.draft.labels.join("、")}`, issue.draft.body].filter(Boolean).join("\n");
   const summary = handoff?.summary ?? approval?.question ?? tx.summary;
   const request = tx.envelope.object.kind === "discord_request" ? tx.envelope.description : undefined;
-  const detail = sanitizeControlPlaneText([`### 技术详情`, summary, request && request !== summary && `原始请求\n${request}`, draft,
-    ...(handoff?.evidence ?? []).map(e => [e.label, e.detail, e.url].filter(Boolean).join("\n")),
-    `事务 ID ${tx.transactionId}`, approval && `审批 ID ${approval.approvalId}`, tx.waitingReason && `恢复原因 ${tx.waitingReason}`, `本机控制台 ${consoleUrl}`].filter(Boolean).join("\n\n"), secrets());
+  const credentials = secrets();
+  const sanitizeDetail = (text: string) => sanitizeControlPlaneText(text, credentials);
+  const detail = sanitizeDetail([`### 技术详情`, handoff?.headline && `**结论** ${handoff.headline}`, summary,
+    handoff && handoffGuidance(handoff).join("\n"), request && request !== summary && `原始请求\n${request}`, draft,
+    ...(handoff?.evidence ?? []).map(e => [escapeEvidenceLabel(sanitizeDetail(e.label)), e.detail, safeHandoffEvidenceUrl(e.url, sanitizeDetail)].filter(Boolean).join("\n")),
+    `事务 ID ${tx.transactionId}`, approval && `审批 ID ${approval.approvalId}`, tx.waitingReason && `恢复原因 ${tx.waitingReason}`, `本机控制台 ${consoleUrl}`].filter(Boolean).join("\n\n"));
   let remaining = detail;
   let first = true;
   while (remaining) {

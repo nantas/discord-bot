@@ -21,7 +21,7 @@ export type PresentationSlot = {
 
 export function discordRequestTitle(title: string | null | undefined, action?: string): string {
   const firstLine = title?.split(/\r\n|[\n\r\u2028\u2029]/).map(line => line.trim()).find(Boolean) ?? "";
-  const prefix = /^\[(CONSULT|REVIEW|EXEC|ISSUE_CREATE)\](?:\s+|$)/.exec(firstLine);
+  const prefix = /^\[(CONSULT|REVIEW|EXEC|ISSUE_CREATE)\]\s*/.exec(firstLine);
   const knownAction = action && /^(?:CONSULT|REVIEW|EXEC|ISSUE_CREATE)$/.test(action) ? action : undefined;
   const label = knownAction ?? prefix?.[1];
   const start = prefix?.[1] === label ? prefix?.[0].length ?? 0 : 0;

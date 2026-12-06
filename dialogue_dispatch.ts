@@ -22,7 +22,7 @@ export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: Proto
   function requestText(value: unknown, field: "summary" | "title" = "summary") {
     const credentials = secrets();
     if (!credentials || typeof value !== "string" || (!value.trim() && field === "summary") ||
-        value.length > (field === "title" ? 120 : 1000) || value.includes("\0")) {
+        (field === "title" ? Array.from(value).length > 120 : value.length > 1000) || value.includes("\0")) {
       throw new DurableError(400, `invalid_request_${field}`);
     }
     return redactBucketText(value.trim(), credentials);

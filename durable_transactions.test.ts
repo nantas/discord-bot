@@ -3936,13 +3936,15 @@ test("Discord dispatch tool separates CONSULT title and frozen instructions, wit
   const fallback = await service.dispatch({ ...turn, messageId: "804" }, { ...request, title: "   " });
   assert.equal(f.store.transaction(fallback.transactionId)?.objectTitle, "[CONSULT] Audit dependencies and risks");
   assert.ok(!("title" in f.store.transaction(fallback.transactionId)!.envelope.object));
-  for (const title of ["x".repeat(121), "invalid\0title", 42]) {
+  for (const title of ["x".repeat(121), "😀".repeat(121), "invalid\0title", 42]) {
     await assert.rejects(service.dispatch(turn, { ...request, title }), /invalid_request_title/);
   }
 
   await f.runtime.processOnce();
   const post = await http(context, f);
-  const handoff = { headline: "Release decision", summary: "Ready to ship.\r\n\r\n- Tests passed\r\n- Rollback documented",
+  const handoff = { intent: "action", headline: "Release decision", summary: "Ready to ship.\r\n\r\n- Tests passed\r\n- Rollback documented",
+    nextStep: "Check the rollout", question: "Roll forward?",
+    options: [{ id: "roll-back", label: "Roll back", description: "Restore the previous version", recommended: true }],
     evidence: [{ label: "Checks", detail: `Exit 0; ${secret}`, url: "https://example.test/checks" },
       { label: "Sensitive URL", url: `https://example.test/${secret}` }] };
   const completed = await post("phase", transactionId, f.launches[0].token, { requestId: "consult-complete", phase: "Consultation complete",
@@ -3952,8 +3954,9 @@ test("Discord dispatch tool separates CONSULT title and frozen instructions, wit
   assert.equal(cards.length, 1);
   assert.doesNotMatch(stageNotices[0], /fake-input-secret|example\.test\/\[REDACTED\]/);
   const [header, , body, row] = JSON.parse(JSON.stringify(cards[0])).components[0].components;
-  assert.match(header.components[0].content, /Is the \[REDACTED\] release ready/);
-  assert.match(body.content, /\*\*Release decision\*\*\nReady to ship\.\n\n- Tests passed\n- Rollback documented\n\n\*\*关键证据\*\*/);
+  assert.match(header.components[0].content, /待你实操.*Is the \[REDACTED\] release ready/);
+  assert.match(body.content, /\*\*Release decision\*\*\nReady to ship\.\n\n- Tests passed\n- Rollback documented/);
+  assert.match(body.content, /\*\*下一步\*\* Check the rollout\n\*\*问题\*\* Roll forward\?\n\*\*选项\*\*\n- Roll back（推荐） · Restore the previous version\n\n\*\*关键证据\*\*/);
   assert.match(body.content, /Checks <https:\/\/example\.test\/checks> · Exit 0; \[REDACTED\]/);
   assert.doesNotMatch(body.content, /任务说明|Audit dependencies|fake-input-secret|example\.test\/\[REDACTED\]/);
   assert.deepEqual(cards[0].message_reference, { message_id: "803", fail_if_not_exists: false });
@@ -3968,8 +3971,15 @@ test("Discord dispatch tool separates CONSULT title and frozen instructions, wit
     user: actor, reply: async (payload: unknown) => { details.push(payload); } } as unknown as Parameters<typeof handleNoticeDetailInteraction>[2],
   () => [secret], "http://localhost/");
   const privateDetails = JSON.stringify(details);
-  for (const text of [instructions, "Ready to ship.", "Exit 0; [REDACTED]"]) assert.ok(privateDetails.includes(text), text);
+  for (const text of [instructions, "**结论** Release decision", "Ready to ship.", "**下一步** Check the rollout", "**问题** Roll forward?",
+    "Roll back（推荐） · Restore the previous version", "Exit 0; [REDACTED]"]) assert.ok(privateDetails.includes(text), text);
   assert.doesNotMatch(privateDetails, /fake-input-secret/);
+
+  const title = "😀".repeat(120);
+  const emojiRequest = await service.dispatch({ ...turn, messageId: "805" }, { ...request, title });
+  const emojiTx = f.store.transaction(emojiRequest.transactionId)!;
+  assert.equal(emojiTx.envelope.object.kind, "discord_request");
+  assert.equal(emojiTx.envelope.object.title, title);
 });
 
 test("GitHub field-triggered CONSULT publishes a multiline main-channel answer without a duplicate snapshot transaction", async context => {

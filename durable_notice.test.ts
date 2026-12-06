@@ -100,7 +100,10 @@ test("Discord request titles keep the first sentence and at most 48 Unicode code
   assert.equal(spoofed, "[CONSULT] [EXEC] Check the release");
   assert.equal(discordRequestTitle(spoofed), spoofed);
   assert.equal(discordRequestTitle(spoofed, "CONSULT"), spoofed);
-  assert.equal(discordRequestTitle("[CONSULT]word", "CONSULT"), "[CONSULT] [CONSULT]word");
+  assert.equal(discordRequestTitle("[CONSULT]word", "CONSULT"), "[CONSULT] word");
+  for (const title of ["[CONSULT] 发布评估", "[CONSULT]发布评估"]) {
+    assert.equal(discordRequestTitle(title, "CONSULT"), "[CONSULT] 发布评估");
+  }
   assert.equal(discordRequestTitle("Review PR #42. Then deploy.", "CONSULT"), "[CONSULT] Review PR #42");
   assert.equal(discordRequestTitle("1. First item. Second item.", "CONSULT"), "[CONSULT] 1. First item");
   for (const action of ["CONSULT", "REVIEW", "EXEC", "ISSUE_CREATE"]) {
@@ -158,6 +161,7 @@ test("completed CONSULT renders a multiline answer and redacted evidence in one 
   const summary = `Release is ready.\r\n\r\n\r\n- Read \`src/release.ts\`\r\n\`\`\`sh\r\ngit status\r\n\`\`\`\r\n- Proof: ${secret}`;
   const handoff = { headline: "Decision confirmed", summary, evidence: [
     { label: "CI", url: "https://example.test/run/42", detail: `Passed for ${secret}` },
+    { label: "[CI](http://example.test/run)", url: "https://example.test/safe-run" },
     { label: "HTTP", url: "http://example.test/run" },
     { label: "Malformed", url: "https://" },
     { label: "Credentials", url: "https://user:password@example.test/" },
@@ -171,19 +175,22 @@ test("completed CONSULT renders a multiline answer and redacted evidence in one 
     assert.equal(payload.components?.length, 1);
     return JSON.parse(JSON.stringify(payload)).components[0].components[2].content as string;
   };
-  assert.equal(render(notice), ["**Decision confirmed**", "Release is ready.", "", "- Read `src/release.ts`", "```sh", "git status", "```",
-    "- Proof: [REDACTED]", "", "**关键证据**", "- CI <https://example.test/run/42> · Passed for [REDACTED]", "- HTTP", "- Malformed",
-    "- Credentials", "- Sensitive URL"].join("\n"));
+  const rendered = render(notice);
+  assert.equal(rendered, ["**Decision confirmed**", "Release is ready.", "", "- Read `src/release.ts`", "```sh", "git status", "```",
+    "- Proof: [REDACTED]", "", "**关键证据**", "- CI <https://example.test/run/42> · Passed for [REDACTED]",
+    String.raw`- \[CI\]\(http\://example.test/run\) <https://example.test/safe-run>`, "- HTTP", "- Malformed", "- Credentials", "- Sensitive URL"].join("\n"));
+  assert.doesNotMatch(rendered, /\[CI\]\(http:\/\//);
   assert.match(render({ ...notice, handoff: { ...handoff, headline: "Release is ready." } }), /^Release is ready\.\n/);
   const longUrl = `https://example.test/${"x".repeat(1300)}`;
   assert.ok(render({ ...notice, handoff: { summary, evidence: [{ label: "Full URL", url: longUrl }] } }).endsWith(`- Full URL <${longUrl}>`));
   assert.match(noticeSummary(notice), /Decision confirmed$/);
 
   const long = `First finding\n${"😀".repeat(1320)}\nLast finding`;
-  const overflow = render({ ...notice, handoff: { summary: long, evidence: [
-    { label: "Keep", detail: "This still fits" }, { label: "Overflow", detail: "界".repeat(400) }, { label: "Also fits" },
-  ] } });
-  assert.ok(overflow.startsWith(`${long}\n\n**关键证据**\n- Keep · This still fits\n- Also fits`));
+  const action = { summary: long, intent: "action" as const, nextStep: "Check rollout", blockedBy: ["Stage validation"],
+    question: "Roll forward?", options: [{ id: "roll-back", label: "Roll back", description: "Restore the previous version", recommended: true }],
+    evidence: [{ label: "Keep", detail: "This still fits" }, { label: "Overflow", detail: "界".repeat(400) }, { label: "Also fits" }] };
+  const overflow = render({ ...notice, ...noticeDisposition("phase-handoff", action), handoff: action });
+  assert.ok(overflow.startsWith(`${long}\n\n**下一步** Check rollout\n**前置阻塞** Stage validation\n**问题** Roll forward?\n**选项**\n- Roll back（推荐） · Restore the previous version\n\n**关键证据**\n- Keep · This still fits\n- Also fits`));
   assert.ok(overflow.endsWith("\n……（完整内容与更多证据请点「技术详情」）"));
   assert.doesNotMatch(overflow, /Overflow|任务说明/);
   assert.ok(overflow.length <= 3000);
@@ -191,6 +198,22 @@ test("completed CONSULT renders a multiline answer and redacted evidence in one 
   assert.ok(clipped.length <= 3000 && clipped.isWellFormed());
   assert.ok(clipped.endsWith("\n……（完整内容与更多证据请点「技术详情」）"));
   assert.doesNotMatch(clipped, /关键证据|Overflow/);
+});
+
+test("Discord notice counts sanitized header, body and footer against the shared V2 text limit", () => {
+  const summary = "😀".repeat(2000);
+  const notice: HumanNotice = { kind: "phase-handoff", disposition: "fyi", lifecycle: "open", badge: "仅知会",
+    object: { ...object, repository: `fixture/${"r".repeat(1200)}` }, summary, handoff: { gate: "secret", summary }, richConsult: true };
+  const payload = renderNoticePayload({ content: "", card: { notice, marker, count: 1 },
+    sanitizeText: text => sanitizeControlPlaneText(text, ["secret"]) });
+  const [title, , body, footer] = JSON.parse(JSON.stringify(payload)).components[0].components;
+  const header = title.components[0].content;
+  assert.ok(header.includes("r".repeat(1200)));
+  assert.match(footer.content, /\[REDACTED\]/);
+  assert.ok(footer.content.endsWith(marker));
+  assert.ok(header.length + body.content.length + footer.content.length <= 4000);
+  assert.ok(body.content.length < 3000 && body.content.isWellFormed());
+  assert.match(body.content, /请点「技术详情」）$/);
 });
 
 test("failed CONSULT, approvals, blockers and EXEC preserve the concise Discord layout", () => {
