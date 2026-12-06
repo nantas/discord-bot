@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { ButtonStyle, DiscordAPIError, MessageFlags, MessageType, type InteractionDeferReplyOptions } from "discord.js";
 import { createMentionHandler, parseApprovalMention } from "./discord_mention.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
-import { approvalButtonDiagnostic, approvalButtons, approvalReceipt, createDurablePresentation, handleApprovalButtonInteraction, handleNoticeDetailInteraction, handleApprovalModalButton, handleApprovalModalSubmit, handleInboxCommandInteraction, approvalFailure, renderNoticePayload, parseApprovalButton, type DiscordPresentationPort } from "./durable_discord.ts";
+import { approvalButtonDiagnostic, approvalButtons, approvalReceipt, createDurablePresentation, resolveReplyTargetContext, handleApprovalButtonInteraction, handleNoticeDetailInteraction, handleApprovalModalButton, handleApprovalModalSubmit, handleInboxCommandInteraction, approvalFailure, renderNoticePayload, parseApprovalButton, type DiscordPresentationPort } from "./durable_discord.ts";
 import { formatHandoffFallback, parseHandoff, type Handoff } from "./durable_handoff.ts";
 import { isTrustedPathDirectory, openHcRunner, type DurableRunner, type RunnerLaunch, type RunnerProbe, type RunnerStart } from "./durable_runner.ts";
 import { DurableRuntime, type DurablePresentation } from "./durable_runtime.ts";
@@ -2741,6 +2741,364 @@ const dialogueTurn = (allowedRepos = [repository.fullName], authorId = actor.id)
   guildId: guild, parentChannelId: "81", channelId: "82", messageId: "803", authorId, allowedRepos,
 });
 
+function dailyDiscord(f: Fixture, channel?: DiscordPresentationPort["channel"]) {
+  const discord = fakeDiscord();
+  const cards: { channel: string; id: string; payload: ReturnType<typeof renderNoticePayload> }[] = [];
+  f.config.global.discordPresentation.mode = "daily";
+  return { ...discord, cards, view: createDurablePresentation(f.store, f.config, { ...discord.port, channel,
+    async send(target, message, nonce, signal) {
+      const payload = renderNoticePayload(message);
+      // The fake Discord server has no source message 803.
+      if (payload.message_reference?.message_id === "803") assert.equal(payload.message_reference.fail_if_not_exists, false);
+      const id = await discord.port.send(target, message, nonce, signal);
+      if (message.card) cards.push({ channel: target, id, payload });
+      return id;
+    },
+    async edit(target, id, message, signal) {
+      assert.equal(message.replyTo, undefined);
+      await discord.port.edit(target, id, message, signal);
+    },
+  }) };
+}
+
+test("daily mode sends Discord request handoffs, approvals and blockers back to their source", async context => {
+  for (const target of ["81", "82"]) await context.test(target === "81" ? "main channel" : "dedicated thread", async child => {
+    const f = fixture(child);
+    f.config.instance.discord.channelIds[f.workflow.discordChannel] = "81";
+    f.store.registerDialogueThread("82", guild, "81");
+    const { view, cards, edits, threads } = dailyDiscord(f, async id => {
+      assert.equal(id, "82");
+      return { id, parentId: "81", guildId: guild, isThread: true, available: true };
+    });
+    const source = { ...dialogueTurn(), channelId: target };
+    const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+    const summary = "Check release readiness. The full request includes rollback details.";
+    const request = { repository: repository.fullName, summary };
+    const consultId = (await service.dispatch(source, { ...request, action: "CONSULT" })).transactionId;
+    const consult = () => f.store.transaction(consultId)!;
+    assert.equal(consult().objectTitle, "[CONSULT] Check release readiness");
+    const sourceObject = consult().envelope.object;
+    assert.equal(sourceObject.kind, "discord_request");
+    assert.equal(sourceObject.summary, summary);
+    assert.ok(consult().envelope.description.endsWith(summary));
+    const handoff = { intent: "action" as const, gate: "Release", summary: "The full handoff contains rollback details." };
+    f.store.phase(consult(), "Review", "running", handoff.summary, null, null, handoff);
+    const firstHandoff = f.store.phaseHandoff(consultId)!;
+    await view.handoff!(consult(), firstHandoff);
+    const progressSlot = stableKey(target, repository.fullName, "discord_request", consultId, "progress:Release");
+    assert.match(JSON.stringify(cards[0].payload), /The full handoff contains rollback details/);
+    f.store.phase(consult(), "Review", "running", "Updated summary", null, null, { ...handoff, summary: "Updated summary" });
+    const lastHandoff = f.store.phaseHandoff(consultId)!;
+    await view.handoff!(consult(), lastHandoff);
+    assert.deepEqual(edits, [{ channel: target, id: cards[0].id, disabled: false }]);
+    assert.equal(f.store.getPresentationSlot(progressSlot)?.update_count, 2);
+    assert.equal(resolveReplyTargetContext(f.store, target, cards[0].id, [repository.fullName])?.handoff?.summary, "Updated summary");
+
+    const draftId = (await service.dispatch(source, { ...request, action: "ISSUE_CREATE" })).transactionId;
+    const draftTx = f.store.transaction(draftId)!;
+    const draft = { title: "Proposed Issue", body: "Full text of Issue draft" };
+    const { approvalId } = f.store.openApproval(draftTx, "draft", "issue-create", "Approve draft?", f.workflow.approval.approverGroup,
+      draftTx.observed, null, { targetRepository: repository.fullName, draftHash: head, draft });
+    await view.approval(f.store.transaction(draftId)!, f.store.approval(approvalId)!);
+    assert.match(JSON.stringify(cards[1].payload), /Full text of Issue draft/);
+    f.store.phase(consult(), "Review", "waiting-human", "Needs recovery", null, "worktree_unavailable");
+    await view.blocker(consult());
+
+    assert.equal(cards.length, 3);
+    assert.deepEqual(threads, []);
+    const expected = [
+      { id: consultId, kind: "phase-handoff", key: firstHandoff.handoffKey, slot: progressSlot },
+      { id: draftId, kind: "approval", key: `approval-message:${approvalId}`,
+        slot: stableKey(target, repository.fullName, "discord_request", draftId, approvalId) },
+      { id: consultId, kind: "blocker", key: `blocker:${consultId}:${consult().version}`,
+        slot: stableKey(target, repository.fullName, "discord_request", consultId, "blocker") },
+    ];
+    for (const [index, { id, kind, key, slot }] of expected.entries()) {
+      const card = cards[index];
+      assert.deepEqual(card.payload.message_reference, { message_id: "803", fail_if_not_exists: false });
+      assert.equal(card.channel, target);
+      const [header, , body] = JSON.parse(JSON.stringify(card.payload)).components[0].components;
+      const action = kind === "approval" ? "ISSUE_CREATE" : "CONSULT";
+      assert.ok(header.components[0].content.endsWith(`[${action}] Check release readiness`));
+      assert.doesNotMatch(header.components[0].content, /The full request includes rollback details/);
+      assert.ok(body.content.split("\n").includes(`**任务说明** ${summary}`));
+      const mapping = f.store.mapping(key)!;
+      assert.deepEqual([mapping.channel_id, mapping.thread_id, mapping.message_id], [target, target === "82" ? target : null, card.id]);
+      const stored = f.store.getPresentationSlot(slot)!;
+      assert.deepEqual([stored.channel_id, stored.thread_id, stored.message_id], ["81", target, card.id]);
+      assert.equal(resolveReplyTargetContext(f.store, target, card.id, [repository.fullName])?.cardKind, kind);
+      assert.equal(resolveReplyTargetContext(f.store, target, card.id, [repository.fullName])?.transaction?.id, id);
+    }
+    assert.equal(f.store.mapping(lastHandoff.handoffKey)?.thread_id, target === "82" ? target : null);
+    const inbox: unknown[] = [];
+    await handleInboxCommandInteraction(f.store, f.config, { commandName: "inbox", guildId: guild, user: actor,
+      reply: async (result: unknown) => { inbox.push(result); } } as unknown as Parameters<typeof handleInboxCommandInteraction>[2], () => [], "http://localhost/");
+    for (const { id } of cards) assert.ok(JSON.stringify(inbox).includes(`https://discord.com/channels/${guild}/${target}/${id}`));
+    assert.match(JSON.stringify(inbox), /\[CONSULT\] Check release readiness/);
+
+    const blocker = f.store.getPresentationSlot(expected[2].slot)!;
+    await view.resolveBlocker!(blocker);
+    assert.equal(f.store.mapping(`blocker-resolved:${blocker.slot_key}:${blocker.message_id}:${blocker.digest}`)?.thread_id, target === "82" ? target : null);
+    f.store.phase(consult(), "Next", "running", "Continuing", null, null);
+    const [retired] = f.store.pendingPresentationSlotSyncs();
+    assert.equal(retired.slot_key, progressSlot);
+    await view.syncRetiredSlot!(retired);
+    const [sync] = select(f, "SELECT channel_id, thread_id FROM discord_message_mappings WHERE key LIKE 'slot-sync:%'");
+    assert.deepEqual(sync, { channel_id: target, thread_id: target === "82" ? target : null });
+  });
+});
+
+test("daily mode fails closed on invalid, unconfigured or unavailable Discord request sources", async context => {
+  const activeThread = { id: "82", parentId: "81", isThread: true, available: true, guildId: guild };
+  for (const { name, source, lookup, url } of [
+    { name: "wrong guild", url: "https://discord.com/channels/99/82/803" },
+    { name: "unconfigured source parent", source: { parentChannelId: "91" } },
+    { name: "unconfigured channel", lookup: { ...activeThread, parentId: "91", isThread: false } },
+    { name: "scope mismatch", url: `https://discord.com/channels/${guild}/82/804` },
+    { name: "invalid source URL", url: `https://example.test/channels/${guild}/82/803` },
+    { name: "archived or locked thread", lookup: { ...activeThread, available: false } },
+    { name: "missing thread", lookup: undefined },
+    { name: "wrong thread guild", lookup: { ...activeThread, guildId: "99" } },
+  ]) await context.test(name, async child => {
+    const f = fixture(child);
+    f.config.instance.discord.channelIds[f.workflow.discordChannel] = "81";
+    const { view, cards, threads } = dailyDiscord(f, async id => {
+      assert.equal(id, "82");
+      return lookup;
+    });
+    const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+    const { transactionId: id } = await service.dispatch({ ...dialogueTurn(), ...source },
+      { repository: repository.fullName, action: "CONSULT", summary: "Check release" });
+    const tx = f.store.transaction(id)!;
+    const ref = url ? { repository: { id: 0, fullName: tx.ref.repository.fullName },
+      object: { kind: "discord_request", number: 0, sourceMessageUrl: url } } as const : tx.ref;
+    await view.blocker({ ...tx, ref, waitingReason: "worktree_unavailable" });
+    assert.equal(threads.length, 1);
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0].channel, "thread-message-1");
+    assert.ok(!("message_reference" in cards[0].payload));
+  });
+});
+
+test("daily mode validates thread origins with local records when the Discord port has no lookup", async context => {
+  const f = fixture(context);
+  f.config.instance.discord.channelIds[f.workflow.discordChannel] = "81";
+  const { view, cards, sends } = dailyDiscord(f);
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  f.store.registerDialogueThread("82", guild, "81");
+  f.store.mapMessage("daily-thread:81:2026-01-01", "81", "83", "83");
+  for (const [channelId, hasScope, target] of [["82", false, "82"], ["83", false, "83"], ["84", true, "84"], ["85", false, "83"]] as const) {
+    const { transactionId } = await service.dispatch({ ...dialogueTurn(), channelId },
+      { repository: repository.fullName, action: "CONSULT", summary: "Check release" });
+    if (!hasScope) f.store.events.db.prepare("UPDATE transactions SET discord_scope = NULL WHERE transactionId = ?").run(transactionId);
+    await view.blocker({ ...f.store.transaction(transactionId)!, waitingReason: "worktree_unavailable" });
+    const card = cards.at(-1)!;
+    assert.equal(card.channel, target);
+    assert.deepEqual(card.payload.message_reference, target === channelId ? { message_id: "803", fail_if_not_exists: false } : undefined);
+  }
+  assert.equal(sends.length, 4, "local proof and fallback reuse the recorded daily thread without creating an anchor");
+});
+
+test("daily mode retries transient lookup failures before staging a Discord request card", async context => {
+  const f = fixture(context);
+  f.config.instance.discord.channelIds[f.workflow.discordChannel] = "81";
+  const unavailable = new Error("Discord HTTP 500");
+  let healthy = false;
+  const { view, sends, cards } = dailyDiscord(f, async id => {
+    if (!healthy) throw unavailable;
+    return { id, parentId: "81", isThread: true, available: true };
+  });
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const { transactionId } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Check release" });
+  const tx = { ...f.store.transaction(transactionId)!, waitingReason: "worktree_unavailable" };
+  await assert.rejects(view.blocker(tx), error => error === unavailable);
+  assert.deepEqual(sends, []);
+  assert.equal(f.store.pendingPresentation(`blocker:${transactionId}:${tx.version}`), undefined);
+  healthy = true;
+  await view.blocker(tx);
+  assert.equal(cards[0].channel, "82");
+  assert.deepEqual(cards[0].payload.message_reference, { message_id: "803", fail_if_not_exists: false });
+  // A retry reuses the staged destination even though the source lookup is no longer consulted.
+  healthy = false;
+  await view.blocker(tx);
+  assert.equal(sends.length, 1);
+  assert.equal(f.store.pendingPresentationSlotSyncs().length, 0);
+});
+
+test("a source thread that disappears after validation falls back immediately on first send", async context => {
+  for (const [mode, failure, action, sourceIsBroadcast] of [
+    ["channel", { status: 404, code: 10003 }, "CONSULT", false],
+    ["daily", { status: 404, code: 10003 }, "CONSULT", false],
+    ["daily", { code: 50083 }, "ISSUE_CREATE", false],
+    ["daily", { status: 404, code: 10003 }, "CONSULT", true],
+  ] as const) await context.test(`${mode} mode, Discord ${failure.code}${sourceIsBroadcast ? ", source is the broadcast thread" : ""}`, async child => {
+    const f = fixture(child);
+    f.config.global.discordPresentation.mode = mode;
+    f.config.instance.discord.channelIds[f.workflow.discordChannel] = "81";
+    const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+    const { transactionId } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action, summary: "Check release" });
+    const tx = f.store.transaction(transactionId)!;
+    const approvalId = action === "ISSUE_CREATE"
+      ? f.store.openApproval(tx, "draft", "issue-create", "Approve draft?", f.workflow.approval.approverGroup, tx.observed,
+        null, { targetRepository: repository.fullName, draftHash: head, draft: { title: "Issue", body: "Draft" } }).approvalId
+      : undefined;
+    const key = approvalId ? `approval-view:${approvalId}:1` : `blocker:${transactionId}:${tx.version}`;
+    const messageKey = approvalId ? `approval-message:${approvalId}` : key;
+    const discord = fakeDiscord();
+    const attempts: string[] = [];
+    let available = true;
+    if (sourceIsBroadcast) f.store.mapMessage("daily-thread:81:2026-01-01", "81", "82", "82");
+    const canUseBroadcastThread = mode === "daily" && !sourceIsBroadcast;
+    const target = canUseBroadcastThread ? "thread-message-1" : "81";
+    const view = createDurablePresentation(f.store, f.config, { ...discord.port,
+      async channel(id) {
+        assert.equal(id, "82");
+        assert.equal(available, true);
+        return { id, parentId: "81", isThread: true, available, guildId: guild };
+      },
+      async send(channel, input, nonce, signal) {
+        attempts.push(channel);
+        const payload = renderNoticePayload(input);
+        if (channel === "82") {
+          available = false;
+          assert.deepEqual(payload.message_reference, { message_id: "803", fail_if_not_exists: false });
+          assert.equal(f.store.pendingPresentation(key)?.destination, "82");
+          assert.equal(f.store.effect(messageKey)?.target, "82");
+          throw failure;
+        }
+        assert.ok(!("message_reference" in payload));
+        if (input.card) {
+          assert.equal(channel, target);
+          assert.equal(f.store.pendingPresentation(key)?.destination, target);
+          assert.equal(f.store.effect(messageKey)?.target, target);
+        }
+        return discord.port.send(channel, input, nonce, signal);
+      },
+      async find() { assert.fail("a definitive failure should fall back as a first send"); },
+      async edit(channel, id, input, signal) {
+        assert.equal(channel, target);
+        assert.equal(input.replyTo, undefined);
+        await discord.port.edit(channel, id, input, signal);
+      },
+    });
+    if (approvalId) {
+      const approval = f.store.approval(approvalId)!;
+      const current = f.store.transaction(transactionId)!;
+      await Promise.all([view.approval(current, approval), view.approval(current, { ...approval, version: 2, invalidated: "test" })]);
+      assert.equal(discord.edits.length, 1);
+      assert.equal(f.store.mapping(`approval-view:${approvalId}:2`)?.channel_id, target);
+    } else await view.blocker({ ...tx, waitingReason: "worktree_unavailable" });
+    assert.deepEqual(attempts, canUseBroadcastThread ? ["82", "81", target] : ["82", target]);
+    assert.equal(f.store.pendingPresentation(key), undefined);
+    const mapping = f.store.mapping(messageKey)!;
+    assert.equal(f.store.effect(messageKey)?.receipt, mapping.message_id);
+    assert.deepEqual([mapping.channel_id, mapping.thread_id], [target, canUseBroadcastThread ? target : null]);
+    const slot = stableKey(target, repository.fullName, "discord_request", transactionId, approvalId ?? "blocker");
+    const placed = f.store.getPresentationSlot(slot)!;
+    assert.deepEqual([placed.channel_id, placed.thread_id, placed.message_id], ["81", target, mapping.message_id]);
+    assert.equal(f.store.getPresentationSlot(stableKey("82", repository.fullName, "discord_request", transactionId, approvalId ?? "blocker")), undefined);
+  });
+});
+test("an ambiguous source send reconciles history before changing destinations", async context => {
+  const deleted = { status: 404, code: 10003 };
+  const accessLost = { status: 403, code: 50001 };
+  for (const { name, mode, accepted, historyError, archived, target } of [
+    { name: "history recovers the lost ACK", mode: "daily", accepted: true, target: "82" },
+    { name: "history reports a deleted thread", mode: "daily", accepted: false, historyError: deleted, target: "thread-message-1" },
+    { name: "history access is lost after Discord accepted the card", mode: "channel", accepted: true, historyError: accessLost },
+    { name: "thread is archived after empty history in channel mode", mode: "channel", accepted: false, archived: true, target: "81" },
+    { name: "thread is archived after empty history in daily mode", mode: "daily", accepted: false, archived: true, target: "thread-message-1" },
+  ] as const) await context.test(name, async child => {
+    const f = fixture(child);
+    f.config.global.discordPresentation.mode = mode;
+    f.config.instance.discord.channelIds[f.workflow.discordChannel] = "81";
+    const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+    const { transactionId } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Check release" });
+    const tx = { ...f.store.transaction(transactionId)!, waitingReason: "worktree_unavailable" };
+    const key = `blocker:${transactionId}:${tx.version}`;
+    const failure = Object.assign(new Error("Discord HTTP 503 after send"), { status: 503 });
+    const discord = fakeDiscord();
+    const attempts: string[] = [];
+    let lookups = 0;
+    let finds = 0;
+    const view = createDurablePresentation(f.store, f.config, { ...discord.port,
+      async channel(id) {
+        assert.equal(id, "82");
+        if (++lookups > 1) {
+          assert.equal(archived, true, "only empty history requires checking thread availability again");
+          assert.equal(finds, 2, "check history for both current and legacy markers before retrying the send");
+        }
+        return { id, parentId: "81", isThread: true, available: lookups === 1, guildId: guild };
+      },
+      async send(channel, input, nonce, signal) {
+        attempts.push(channel);
+        if (channel === "82") {
+          assert.deepEqual(attempts, ["82"], "do not re-send to the original thread in these cases");
+          if (accepted) await discord.port.send(channel, input, nonce, signal);
+          throw failure;
+        }
+        assert.ok(!("message_reference" in renderNoticePayload(input)));
+        return discord.port.send(channel, input, nonce, signal);
+      },
+      async find(channel, marker, since, signal) {
+        finds++;
+        assert.equal(channel, "82");
+        if (historyError) throw historyError;
+        return discord.port.find(channel, marker, since, signal);
+      },
+    });
+    await assert.rejects(view.blocker(tx), error => error === failure);
+    assert.deepEqual(attempts, ["82"]);
+    const pending = f.store.pendingPresentation(key)!;
+    const effect = f.store.effect(key)!;
+    assert.equal(pending.destination, "82");
+    assert.equal(effect.target, "82");
+    assert.equal(effect.receipt, null);
+    assert.equal(f.store.mapping(key), undefined);
+    f.advance(3_600_000);
+    if (historyError === accessLost) {
+      await assert.rejects(view.blocker(tx), error => error === accessLost);
+      assert.deepEqual(attempts, ["82"]);
+      assert.deepEqual(discord.sends.map(send => send.channel), ["82"]);
+      assert.deepEqual(f.store.pendingPresentation(key), pending);
+      assert.deepEqual(f.store.effect(key), effect);
+      assert.equal(f.store.mapping(key), undefined);
+    } else {
+      await view.blocker(tx);
+      const fallbackAttempts = mode === "daily" ? ["81", target] : [target];
+      assert.deepEqual(attempts, target === "82" ? ["82"] : ["82", ...fallbackAttempts]);
+      assert.equal(f.store.pendingPresentation(key), undefined);
+      assert.equal(f.store.mapping(key)?.channel_id, target);
+      assert.equal(f.store.effect(key)?.target, target);
+    }
+    assert.equal(finds, archived ? 2 : 1);
+    assert.equal(lookups, archived ? 2 : 1);
+  });
+});
+
+test("daily mode keeps GitHub issue and pull request cards in the broadcast thread", async context => {
+  const f = fixture(context);
+  const { view, cards, threads } = dailyDiscord(f, async () => assert.fail("GitHub object has no Discord source"));
+  for (const ref of [issue, pr]) {
+    const intent = f.intent(ref, ref.object.kind);
+    const tx = f.store.admit(intent, f.folder);
+    await view.notify(intent, f.workflow);
+    const handoff = { summary: "GitHub handoff" };
+    f.store.phase(tx, "Review", "running", handoff.summary, null, null, handoff);
+    await view.handoff!(f.store.transaction(tx.transactionId)!, f.store.phaseHandoff(tx.transactionId)!);
+    const current = f.store.transaction(tx.transactionId)!;
+    const { approvalId } = f.store.openApproval(current, "approval", "work", "Proceed?", f.workflow.approval.approverGroup, current.observed);
+    await view.approval(f.store.transaction(tx.transactionId)!, f.store.approval(approvalId)!);
+    await view.blocker({ ...current, waitingReason: "worktree_unavailable" });
+  }
+  assert.equal(threads.length, 1);
+  assert.equal(cards.length, 8);
+  for (const card of cards) {
+    assert.equal(card.channel, "thread-message-1");
+    assert.ok(!("message_reference" in card.payload));
+  }
+});
+
 test("dialogue dispatch freezes trusted context for all four gate levels", async (context) => {
   const f = fixture(context);
   const sibling = "sandbox/sibling";
@@ -2806,20 +3164,27 @@ test("dialogue dispatch freezes trusted context for all four gate levels", async
 test("issue-create callback delivers approval only for the current normalized draft and target", async (context) => {
   const discord = fakeDiscord();
   const cards: ReturnType<typeof renderNoticePayload>[] = [];
+  const sibling = "sandbox/sibling";
+  const extra = "sandbox/sibling-only";
   const f = fixture(context, false, undefined, (store, config) => {
-    config.global.discordPresentation.mode = "channel";
+    config.global.discordPresentation.mode = "daily";
+    const origin = config.workflows.get(repository.fullName)!;
+    origin.allowedIssueTargetRepos = [sibling];
+    config.instance.discord.channelIds[origin.discordChannel] = "81";
+    config.instance.discord.channelIds.sibling = "91";
+    config.workflows.set(sibling, { ...origin, repository: sibling, discordChannel: "sibling", configRevision: "sibling-revision", allowedIssueTargetRepos: [extra] });
     return createDurablePresentation(store, config, { ...discord.port, async send(channel, message, nonce, signal) {
       cards.push(renderNoticePayload(message));
       return discord.port.send(channel, message, nonce, signal);
+    }, async edit(channel, id, message, signal) {
+      assert.equal(message.replyTo, undefined);
+      assert.ok(!("message_reference" in renderNoticePayload(message, true)));
+      return discord.port.edit(channel, id, message, signal);
     } });
   });
-  const sibling = "sandbox/sibling";
-  const extra = "sandbox/sibling-only";
-  f.workflow.allowedIssueTargetRepos = [sibling];
-  f.config.workflows.set(sibling, { ...f.workflow, repository: sibling, configRevision: "sibling-revision", allowedIssueTargetRepos: [extra] });
   const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: "c".repeat(40) }), () => []);
-  const { transactionId: id } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, targetRepository: sibling,
-    action: "ISSUE_CREATE", summary: "Draft an issue" });
+  const { transactionId: id } = await service.dispatch({ ...dialogueTurn(), channelId: "81" }, { repository: repository.fullName, targetRepository: sibling,
+    action: "ISSUE_CREATE", summary: "Draft an issue. Include all the original context." });
   await f.runtime.processOnce();
   const token = f.launches.at(-1)!.token;
   const post = await http(context, f);
@@ -2840,8 +3205,24 @@ test("issue-create callback delivers approval only for the current normalized dr
   assert.match(card, /sandbox\/sibling/);
   assert.match(card, /First title/);
   assert.match(card, /First line\\nSecond line/);
+  assert.equal(discord.sends[0].channel, "81");
+  assert.deepEqual(cards[0].message_reference, { message_id: "803", fail_if_not_exists: false });
+  assert.deepEqual(discord.threads, []);
+  const approvalMapping = f.store.mapping(`approval-message:${first.body.approvalId}`)!;
+  assert.deepEqual([approvalMapping.channel_id, approvalMapping.thread_id], ["81", null]);
+  const routedSlot = f.store.getPresentationSlot(stableKey("81", sibling, "discord_request", id, first.body.approvalId))!;
+  assert.deepEqual([routedSlot.channel_id, routedSlot.thread_id], ["91", "81"]);
+  assert.equal(resolveReplyTargetContext(f.store, "81", approvalMapping.message_id, [sibling])?.repository, sibling);
+  const details: unknown[] = [];
+  await handleNoticeDetailInteraction(f.store, f.config, { customId: `detail:approval:${first.body.approvalId}`, guildId: guild,
+    channelId: "81", user: actor, reply: async (payload: unknown) => { details.push(payload); } } as unknown as Parameters<typeof handleNoticeDetailInteraction>[2],
+    () => [], "http://localhost/");
+  assert.match(JSON.stringify(details), /技术详情.*Include all the original context.*First title/);
   await f.runtime.discordReply(first.body.approvalId, 1, actor, { decision: "reply", reason: "Please revise the title", evidence: "reply-1" });
   await f.runtime.processOnce();
+  assert.equal(discord.edits[0].channel, "81");
+  const editMapping = f.store.mapping(`approval-view:${first.body.approvalId}:2`)!;
+  assert.deepEqual([editMapping.channel_id, editMapping.thread_id], ["81", null]);
   assert.equal((f.messages.at(-1)?.message.receipt as { issueCreate?: unknown }).issueCreate, undefined);
   await assert.rejects(f.runtime.discordReply(first.body.approvalId, 1, actor, { decision: "approve", evidence: "old-click" }), /approval_decision_conflict/);
   const revised = await post("approvals", id, token, { ...input, requestId: "draft-2", draft: { ...draft, title: "Revised title" } });
