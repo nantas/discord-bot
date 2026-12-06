@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { ButtonInteraction, ChatInputCommandInteraction, RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import type { readNativeConfig } from "./native_config.ts";
 // @ts-expect-error The standalone rollout CLI uses native ESM JavaScript.
@@ -12,7 +12,6 @@ const buttonPattern = /^self-deploy:(confirm|cancel):([a-f0-9]{12})$/;
 const confirmationMs = 5 * 60 * 1000;
 const timeoutMessage = "部署等待超时，请人工核对 LaunchAgent 状态与日志";
 const corruptJobMessage = "部署任务文件损坏或无法读取，请人工核对状态目录。";
-const jobStatuses = new Set(["queued", "running", "succeeded", "failed"]);
 type DeployDiagnostic = (message: string) => void;
 
 export type DeployJob = {
@@ -44,6 +43,54 @@ export type DeployJob = {
 };
 
 type Pending = Pick<DeployJob, "id" | "currentSha" | "targetSha" | "requestedBy" | "channelId" | "createdAt"> & { scope: string };
+
+function validTimestamp(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function validPid(value: unknown): value is number {
+  return validTimestamp(value) && value > 0;
+}
+
+function validSha(value: unknown): value is string {
+  return typeof value === "string" && deploySha.test(value);
+}
+
+function validDiscordId(value: unknown): value is string {
+  return typeof value === "string" && /^[1-9][0-9]*$/.test(value);
+}
+
+function validPath(value: unknown): value is string {
+  return typeof value === "string" && isAbsolute(value) && !value.includes("\0");
+}
+
+function validJob(job: DeployJob, id: string) {
+  if (job?.id !== id || !validDiscordId(job.channelId) || typeof job.notified !== "boolean" ||
+    (job.notificationAttempted !== undefined && typeof job.notificationAttempted !== "boolean") ||
+    (job.error !== undefined && typeof job.error !== "string") || !validTimestamp(job.createdAt) ||
+    !Number.isSafeInteger(job.timeoutSec) || job.timeoutSec < 30 || job.timeoutSec > 1800) return false;
+
+  switch (job.status) {
+    case "succeeded":
+      return validTimestamp(job.finishedAt) && validSha(job.deployedSha) && job.deployedSha === job.targetSha &&
+        validPid(job.previousPid) && validPid(job.newPid) && typeof job.ranNpmCi === "boolean";
+    case "failed":
+      return validTimestamp(job.finishedAt);
+    case "running":
+      if (!validTimestamp(job.startedAt) || !validPid(job.helperPid)) return false;
+      // Running jobs still require the same rollout inputs as queued jobs.
+    case "queued": {
+      const url = typeof job.baseUrl === "string" ? URL.parse(job.baseUrl) : null;
+      return url?.protocol === "http:" && url.hostname === "127.0.0.1" && !url.username && !url.password &&
+        url.pathname === "/" && !url.search && !url.hash && validPath(job.repoPath) && isLaunchAgentLabel(job.launchAgentLabel) &&
+        (job.stdoutLog === undefined || validPath(job.stdoutLog)) && (job.stderrLog === undefined || validPath(job.stderrLog)) &&
+        typeof job.preRestartTypecheck === "boolean" && validSha(job.currentSha) && validSha(job.targetSha) &&
+        validDiscordId(job.requestedBy) && validDiscordId(job.confirmedBy);
+    }
+    default:
+      return false;
+  }
+}
 
 function isMissing(error: unknown) {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -122,9 +169,7 @@ export function openSelfDeployState(stateDir: string) {
       if (lstatSync(path).isFile()) {
         const job = readRecord<DeployJob>(path);
         if (job === undefined) return;
-        if (job?.id === id && jobStatuses.has(job.status) && typeof job.channelId === "string" && /^\d+$/.test(job.channelId) &&
-          typeof job.notified === "boolean" && (job.error === undefined || typeof job.error === "string") &&
-          Number.isSafeInteger(job.createdAt) && Number.isSafeInteger(job.timeoutSec) && job.timeoutSec >= 30 && job.timeoutSec <= 1800) return job;
+        if (validJob(job, id)) return job;
       }
     } catch (error) {
       if (isMissing(error)) return;

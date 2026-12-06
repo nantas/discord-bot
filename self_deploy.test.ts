@@ -222,7 +222,7 @@ test("corrupt task files do not block finished receipts and prevent new rollouts
   f.shutdown.abort();
   const job = f.state.readJob(id)!;
   const queuedId = "000000000002";
-  f.state.writeJob({ ...job, status: "failed", error: "synthetic rollout failure" });
+  f.state.writeJob({ ...job, status: "failed", error: "synthetic rollout failure", finishedAt: f.now() });
   f.state.writeJob({ ...job, id: queuedId });
   const jobs = join(f.stateDir, "self-deploy", "jobs");
   writeFileSync(join(jobs, "000000000003.json"), "");
@@ -244,6 +244,45 @@ test("corrupt task files do not block finished receipts and prevent new rollouts
   assert.ok(diagnostics.some(message => message.includes("000000000003")));
   assert.ok(diagnostics.some(message => message.includes("000000000004")));
   assert.ok(!diagnostics.join("\n").includes(token));
+});
+
+test("a success record missing its deployed SHA is isolated and blocks another deployment", async context => {
+  const f = fixture(context);
+  await preview(f);
+  await click(f);
+  f.shutdown.abort();
+  const queued = f.state.readJob(id)!;
+  const success = await runSelfDeployHelper({ stateDir: f.stateDir, now: f.now, async runRollout() {
+    return { applied: true, previousPid: 11, ranNpmCi: false,
+      health: { healthy: true, repo: { sha: target }, launchAgent: { pid: 12 } } };
+  } });
+  assert.equal(success.status, "succeeded");
+  const jobs = join(f.stateDir, "self-deploy", "jobs");
+  writeFileSync(join(jobs, `${id}.json`), JSON.stringify({ ...success, deployedSha: undefined }));
+  const goodId = "000000000002";
+  const queuedId = "000000000003";
+  f.state.writeJob({ ...success, id: goodId });
+  f.state.writeJob({ ...queued, id: queuedId });
+
+  const diagnostics: string[] = [];
+  const onError = (message: string) => diagnostics.push(message);
+  const restart = new AbortController();
+  context.after(() => restart.abort());
+  const restarted = createSelfDeploy({ ...f.options, signal: restart.signal, onError })!;
+  await restarted.monitor.scan();
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].body.content!, new RegExp(`部署成功，提交 ${target}.*PID 11 → 12`));
+  assert.ok(f.sent[0].body.content!.endsWith(`self-deploy:${goodId}`));
+  assert.equal(f.state.readJob(goodId)?.notified, true);
+  assert.equal(diagnostics.length, 1);
+  assert.match(diagnostics[0], new RegExp(`任务 ${id}$`));
+
+  const slash = interaction();
+  await restarted.slash(slash.slash);
+  assert.match(slash.response(), /任务文件损坏/);
+  assert.equal(await runSelfDeployHelper({ stateDir: f.stateDir, now: f.now, onError,
+    runRollout: () => assert.fail("must not deploy with a damaged success record") }), undefined);
+  assert.equal(f.state.readJob(queuedId)?.status, "queued");
 });
 
 test("default helper rollout queries LaunchAgent and completes the confirmed update", async context => {
@@ -370,11 +409,13 @@ test("helper processes the fresh queue entry when an older entry has expired", a
   f.state.writeJob({ ...f.state.readJob(id)!, id: freshId, createdAt: f.now() });
   const result = await runSelfDeployHelper({ stateDir: f.stateDir, now: f.now, async runRollout() {
     assert.equal(f.state.readJob(freshId)?.status, "running");
-    return { applied: true, previousPid: 1, health: { healthy: true, repo: { sha: target }, launchAgent: { pid: 2 } } };
+    return { applied: true, previousPid: 1, ranNpmCi: false,
+      health: { healthy: true, repo: { sha: target }, launchAgent: { pid: 2 } } };
   } });
   assert.equal(f.state.readJob(id)?.status, "failed");
   assert.equal(result.id, freshId);
   assert.equal(result.status, "succeeded");
+  assert.deepEqual(f.state.readJob(freshId), result);
 });
 
 test("the original monitor reports helper errors safely and reconciles a lost send response", async context => {
