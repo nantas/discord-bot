@@ -122,7 +122,10 @@ export function openSelfDeployState(stateDir: string) {
     readJob: (id: string) => readRecord<DeployJob>(jobPath(id)),
     writeJob: (job: DeployJob) => writeRecord(jobPath(job.id), job),
     readPending: (id: string) => readRecord<Pending>(pendingPath(id)),
-    removePending: (id: string) => unlinkSync(pendingPath(id)),
+    removePending(id: string) {
+      try { unlinkSync(pendingPath(id)); }
+      catch (error) { if (!isMissing(error)) throw error; }
+    },
     writePending: (entry: Pending) => writeRecord(pendingPath(entry.id), entry),
     acquireHelper: (pid: number) => acquireLock(helperLock, pid),
     helperLive() {
