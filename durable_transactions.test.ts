@@ -2880,7 +2880,7 @@ test("daily mode fails closed on invalid, unconfigured or unavailable Discord re
 test("daily mode validates thread origins with local records when the Discord port has no lookup", async context => {
   const f = fixture(context);
   f.config.instance.discord.channelIds[f.workflow.discordChannel] = "81";
-  const { view, cards } = dailyDiscord(f);
+  const { view, cards, sends } = dailyDiscord(f);
   const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
   f.store.registerDialogueThread("82", guild, "81");
   f.store.mapMessage("daily-thread:81:2026-01-01", "81", "83", "83");
@@ -2893,6 +2893,7 @@ test("daily mode validates thread origins with local records when the Discord po
     assert.equal(card.channel, target);
     assert.deepEqual(card.payload.message_reference, target === channelId ? { message_id: "803", fail_if_not_exists: false } : undefined);
   }
+  assert.equal(sends.length, 4, "local proof alone must not route without a recorded source scope");
 });
 
 test("daily mode retries transient lookup failures before staging a Discord request card", async context => {
@@ -2914,6 +2915,11 @@ test("daily mode retries transient lookup failures before staging a Discord requ
   await view.blocker(tx);
   assert.equal(cards[0].channel, "82");
   assert.deepEqual(cards[0].payload.message_reference, { message_id: "803", fail_if_not_exists: false });
+  // A retry reuses the staged destination even though the source lookup is no longer consulted.
+  healthy = false;
+  await view.blocker(tx);
+  assert.equal(sends.length, 1);
+  assert.equal(f.store.pendingPresentationSlotSyncs().length, 0);
 });
 
 test("daily mode keeps GitHub issue and pull request cards in the broadcast thread", async context => {
