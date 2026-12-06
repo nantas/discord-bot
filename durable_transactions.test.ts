@@ -3062,6 +3062,62 @@ test("EXEC with an explicit Issue dispatches once with a frozen Issue target and
   assert.equal(f.reads, 0);
 });
 
+test("EXEC issue supplements retry after an initial dispatch is rejected, including across restart", async context => {
+  const f = fixture(context);
+  const dispatcher = () => dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const args = { repository: repository.fullName, action: "EXEC", issueNumber: 703, summary: "Initial proposal" };
+  const held = await dispatcher().dispatch(dialogueTurn([repository.fullName], "63"), args);
+  assert.ok(held.approvalId);
+  assert.equal(f.store.transaction(held.transactionId)?.status, "waiting-approval");
+  const turn = { ...dialogueTurn(), messageId: "804" };
+  const supplement = { ...args, summary: "Independently authorized supplement" };
+  await assert.rejects(dispatcher().dispatch(turn, supplement), { status: 409, message: "issue_dispatch_pending_approval" });
+  assert.deepEqual(select(f, "SELECT transactionId FROM transactions"), [{ transactionId: held.transactionId }]);
+  assert.deepEqual(select(f, "SELECT stale, receipt FROM event_deliveries"), []);
+  await f.runtime.discordReply(held.approvalId, 1, actor, { decision: "reject", evidence: "reject-initial-dispatch" });
+  assert.equal(f.store.transaction(held.transactionId)?.status, "completed");
+  await f.runtime.processOnce();
+  assert.equal(f.launches.length, 0);
+
+  const reopened = await dispatcher().dispatch(turn, supplement);
+  assert.equal(reopened.disposition, "dispatched");
+  assert.notEqual(reopened.transactionId, held.transactionId);
+  assert.equal(f.store.transaction(reopened.transactionId)?.status, "queued");
+  f.reopen();
+  assert.deepEqual(await dispatcher().dispatch(turn, supplement), reopened);
+  await f.runtime.processOnce();
+  assert.deepEqual(await dispatcher().dispatch(turn, supplement), reopened);
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.launches[0].tx.transactionId, reopened.transactionId);
+  assert.equal(f.launches[0].tx.envelope.object.kind, "discord_request");
+  if (f.launches[0].tx.envelope.object.kind === "discord_request") {
+    assert.equal(f.launches[0].tx.envelope.object.issueNumber, 703);
+    assert.equal(f.launches[0].tx.envelope.object.summary, supplement.summary);
+  }
+  assert.deepEqual(select(f, "SELECT stale, receipt FROM event_deliveries"), []);
+});
+
+test("the supplement approval modal opens while the target transaction runs", async context => {
+  const f = fixture(context);
+  const dispatcher = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const args = { repository: repository.fullName, action: "EXEC", issueNumber: 703, summary: "Initial task" };
+  const initial = await dispatcher.dispatch(dialogueTurn(), args);
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(initial.transactionId)?.status, "running");
+  const held = await dispatcher.dispatch({ ...dialogueTurn([repository.fullName], "63"), messageId: "804" },
+    { ...args, summary: "Proposed supplement" });
+  assert.equal(held.transactionId, initial.transactionId);
+  assert.ok(held.approvalId);
+  const opened: string[] = [];
+  await handleApprovalModalButton(f.store, f.config, {
+    customId: `approval-modal:${held.approvalId}`, guildId: guild, user: actor,
+    reply: async ({ content }: { content: string }) => assert.fail(content),
+    showModal: async ({ custom_id }: { custom_id: string }) => { opened.push(custom_id); },
+  } as unknown as Parameters<typeof handleApprovalModalButton>[2]);
+  assert.deepEqual(opened, [`approval-modal-submit:${held.approvalId}:1`]);
+  assert.equal(f.store.approval(held.approvalId)?.receipt, null);
+});
+
 test("Discord decision redelivery after Phase progress preserves worker approval receipts", async (context) => {
   for (const scope of ["issue-create", "work", "pr-review"]) await context.test(scope, async (child) => {
     const f = fixture(child);

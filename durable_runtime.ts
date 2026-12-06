@@ -103,6 +103,9 @@ export class DurableRuntime {
       const active = issueNumber === undefined ? undefined : this.store.activeIssue(workflow.repository, issueNumber);
       if (active) {
         if (active.envelope.route.configRevision !== workflow.configRevision) throw new DurableError(409, "workflow_binding_changed");
+        if (active.status === "waiting-approval" && this.store.pendingApproval(active.transactionId)?.scope === "discord-exec") {
+          throw new DurableError(409, "issue_dispatch_pending_approval");
+        }
         if (needsApproval) this.store.openSupplementApproval(active, envelope, workflow.approval.approverGroup);
         else this.store.events.deliverDiscordIssue(active, envelope);
       } else {

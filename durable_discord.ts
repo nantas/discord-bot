@@ -91,7 +91,11 @@ export async function handleApprovalModalButton(store: DurableStore, config: Nat
     await interaction.reply({ flags: MessageFlags.Ephemeral, content: "你没有该审批的权限。" });
     return;
   }
-  if (approval.receipt || approval.invalidated || !tx || tx.generation !== approval.generation || tx.status !== (approval.scope === "tx-recovery" ? "waiting-human" : "waiting-approval") || tx.envelope.route.configRevision !== workflow.configRevision) {
+  const status = tx?.status;
+  const canOpen = approval.scope === "discord-supplement" ? status !== "completed"
+    : status === (approval.scope === "tx-recovery" ? "waiting-human" : "waiting-approval");
+  if (!tx || !canOpen || approval.receipt || approval.invalidated || tx.generation !== approval.generation ||
+    tx.envelope.route.configRevision !== workflow.configRevision) {
     await interaction.reply({ flags: MessageFlags.Ephemeral, content: "该审批已结案或依据已变更。" });
     return;
   }
