@@ -18,8 +18,16 @@ export type IssueState = {
   scopeFingerprint?: string;
   updatedAt: string;
 };
+export function isGitHubAuthorLogin(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}(?:\[bot\])?(?![\s\S])/i.test(value);
+}
+
+export type GitHubAuthor = { id: number; login: string };
 export type PullRequestState = {
   title?: string | null;
+  author?: GitHubAuthor;
+  // Undefined means GitHub omitted the merge actor; null means it supplied an unverifiable one.
+  mergedBy?: GitHubAuthor | null;
   kind: "pull_request";
   state: "open" | "closed";
   headSha: string;

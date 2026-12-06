@@ -49,7 +49,7 @@ type ControlPlane = {
   bucketSeconds?: 3600;
   bucketSchedule?: BucketSchedule;
   channels?: Record<string, { directChat?: boolean }>;
-  discordPresentation: { mode: "daily" | "channel"; timezone: string; mentionApprovers?: boolean; hourlyThreads: { enabled: boolean } };
+  discordPresentation: { mode: "daily" | "channel"; timezone: string; mentionApprovers?: boolean; excludeGithubAuthors?: string[]; hourlyThreads: { enabled: boolean } };
   webListener: Listener;
   callbackListener: Listener;
   transaction: LifecyclePolicy & {
@@ -356,6 +356,7 @@ export function readNativeConfig(path: string) {
   if (new Set(trustedRoots).size !== trustedRoots.length) invalid("实例 trustedRoots", "包含重复的真实路径");
   const globalFile = readLayerFile(instance.globalConfig, "全局配置");
   const global = parseLayer<ControlPlane>(globalFile.text, "control-plane", "全局配置");
+  global.discordPresentation.excludeGithubAuthors ??= [];
   global.objectReconcileSeconds ??= 900;
   global.transaction = { ...lifecycleDefaults, ...global.transaction };
   global.bucketSchedule ??= global.bucketSeconds === undefined ? beijingBucketSchedule : hourlyBucketSchedule;

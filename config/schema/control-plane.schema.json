@@ -34,6 +34,11 @@
         "mode": {"enum": ["daily", "channel"], "default": "channel", "description": "Workflow broadcasts go to the main channel. daily is a deprecated alias for channel."},
         "timezone": {"type": "string", "minLength": 1},
         "mentionApprovers": {"type": "boolean", "default": false},
+        "excludeGithubAuthors": {
+          "type": "array", "uniqueItems": true, "default": [],
+          "items": {"type": "string", "minLength": 1, "pattern": "^(?:[1-9][0-9]*|(?![0-9]+$)[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}(?:\\[bot\\])?)(?![\\s\\S])"},
+          "description": "Additional GitHub logins or positive integer user IDs excluded from PR activity broadcasts."
+        },
         "hourlyThreads": {
           "type": "object", "additionalProperties": false, "required": ["enabled"],
           "properties": {"enabled": {"type": "boolean", "default": false}}

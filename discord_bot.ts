@@ -22,7 +22,7 @@ import { DurableRuntime } from "./durable_runtime.ts";
 import { DurableStore } from "./durable_store.ts";
 import type { openNativeState } from "./native_config.ts";
 import { discordText, fetchProjectActivity, openProjectAgent, type ProjectEvent } from "./project_agent.ts";
-import { defaultAnnouncementTypes, projectChannels, type ProjectChannel } from "./project_channels.ts";
+import { projectChannels, type ProjectChannel } from "./project_channels.ts";
 import { openProjectFeed } from "./project_feed.ts";
 import { runProjectPoll } from "./project_poll.ts";
 import { loadProjectPrompts } from "./project_prompts.ts";
@@ -172,12 +172,13 @@ async function main() {
       const secrets = presentationSecrets();
       return secrets && [...secrets, ...observedRelaySecrets, ...githubReadCredentials];
     };
-    const [{ openNativeEventBus }, { createGitHubObjectReader, createRecentGitHubObjectsReader, createGitHubReviewReader, createGitHubApprovalReviewsReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createPublishedReviewReader, createReviewPublicationReconciler }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
+    const [{ openNativeEventBus }, { createGitHubObjectReader, createRecentGitHubObjectsReader, createGitHubPullRequestActivityReaders, createGitHubReviewReader, createGitHubApprovalReviewsReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createPublishedReviewReader, createReviewPublicationReconciler }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
     const readObject = createGitHubObjectReader(githubFetcher, undefined, true);
     const reported = new Map<string, string>();
     eventBus = openNativeEventBus(config, state, {
       readObject,
       readRecentObjects: createRecentGitHubObjectsReader(githubFetcher),
+      pullRequestActivity: { ...createGitHubPullRequestActivityReaders(githubFetcher), isSelfAuthor: githubFetcher.isSelfAuthor },
       enqueueAnnouncement(workflow, event) {
         const channelId = config.instance.discord.channelIds[workflow.discordChannel];
         const feed = nativeFeeds.get(channelId);
@@ -400,10 +401,10 @@ async function main() {
 
   type FeedChannel = { channel: SendableChannels; subscription: ProjectChannel };
   function openFeed({ channel, subscription }: FeedChannel, routedEvents = false) {
-    const routedIntervals = new Map<ProjectEvent["type"], number | null>();
-    for (const type of [...defaultAnnouncementTypes, "IssueCommentEvent"] as const) {
-      routedIntervals.set(type, type === "ReleaseEvent" ? 60 : null);
-    }
+    const routedIntervals = new Map<ProjectEvent["type"], number | null>([
+      ["ReleaseEvent", 60], ["IssuesEvent", null], ["IssueCommentEvent", null], ["PullRequestEvent", null],
+      ["PullRequestReviewEvent", null], ["PullRequestReviewCommentEvent", null],
+    ]);
     return openProjectFeed({
       statePath: subscription.feedStatePath,
       routedEvents,

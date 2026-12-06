@@ -47,7 +47,9 @@ ECS 的业务边界止于验签、持久排队和交付确认。Mac 本地先匹
 
 ## GitHub 动态与对象对账
 
-原生模式通过 Relay 和 EventBus 接收 GitHub 动态。命中事务订阅的 Issue/PR 事件投递给原事务，路由为 `EXEC`、`CONSULT`、`REVIEW` 的事件创建持久事务，由事务卡片呈现。仓级 Release、带有效提交 SHA 的分支推送和 `NOTIFY` 路由进入同一只读播报队列，在对应主频道以 `SuppressEmbeds` 发送。
+原生模式通过 Relay 和 EventBus 接收 GitHub 动态。命中事务订阅的 Issue/PR 事件投递给原事务，路由为 `EXEC`、`CONSULT`、`REVIEW` 的事件创建持久事务，由事务卡片呈现。仓级 Release（60 秒窗口聚合）、Issue 与 Issue 评论的 `NOTIFY` 路由和符合条件的外部 PR 动态进入持久播报队列。主频道同时接收事务卡与定时时窗提醒。原生 EventBus 将 `push` 记为 `ignored`。
+
+控制面使用配置仓的只读 App installation token 回源核验 PR、Review 和评论。PR 动态按已验证的本机身份及全局附加排除清单过滤。Review 与所属行内评论按同一 Review 标识合并。`REVIEW` 事务覆盖时，主频道收到对应事务提示。剩余符合条件的外部动态由固定格式发布，链接指向配置仓，禁用嵌入预览和提及。 [事件与通知协议](control-execution-protocol.md#discord-通知投影与交互)
 
 Relay 的 Release 指针保留 ID、tag 和发布时间。控制面使用仓级只读凭据回查已发布且非草稿的 Release，以 ID 或编码后的 tag 查找，并核对返回的仓和 tag。版本发布按仓名忽略大小写归组，按发布时间及数字感知 tag 排序，原生模式将同一频道 60 秒内收到的 Release 合并汇总。只有存在可用 Release 说明的批次才要求模型返回中文结构化摘要。版本范围、分类标题和规范发布链接由程序生成。
 

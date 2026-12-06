@@ -1,6 +1,6 @@
 import type { ReviewReceipt } from "./event_store.ts";
 import { githubLogin, isSequence, jsonObject, validReleaseTag, type EventPointer } from "./relay/pointer.ts";
-import { stableKey, type ObjectRef, type ReadObject, type Workflow } from "./event_router.ts";
+import { isGitHubAuthorLogin, stableKey, type GitHubAuthor, type ObjectRef, type ReadObject, type Workflow } from "./event_router.ts";
 import { readIssueContractHash } from "./issue_contract.ts";
 
 export type ReadRecentGitHubObjects = (workflow: Workflow, source: "releases" | "issues", now: number,
@@ -61,6 +61,78 @@ export function createRecentGitHubObjectsReader(fetchRepository: typeof fetch): 
     }
   };
 }
+
+function readAuthor(value: unknown): GitHubAuthor | undefined {
+  const user = jsonObject(value);
+  if (isGitHubAuthorLogin(user?.login) && isSequence(user.id) && user.id > 0) return { id: user.id, login: user.login };
+}
+
+type PullRequestReview = { reviewId: number; state: string; author: GitHubAuthor; body?: string; url: string; submittedAt?: string };
+type PullRequestComment = { commentId: number; author: GitHubAuthor; body?: string; url: string };
+type PullRequestReviewComment = PullRequestComment & { pullRequestReviewId?: number; path?: string };
+
+export class InvalidGitHubActivity extends Error {
+  constructor() { super("invalid_github_pr_activity"); }
+}
+
+export function createGitHubPullRequestActivityReaders(fetchRepository: typeof fetch) {
+  async function readActivity(ref: ObjectRef, workflow: Workflow, id: number, kind: "review" | "inline" | "conversation", signal?: AbortSignal) {
+    const { number } = ref.object;
+    const repo = workflow.repository;
+    if (ref.object.kind !== "pull_request" || repo.toLowerCase() !== ref.repository.fullName.toLowerCase() ||
+      !isSequence(ref.repository.id) || !ref.repository.id || !isSequence(number) || !number || !isSequence(id) || !id) {
+      throw new InvalidGitHubActivity();
+    }
+    const base = `https://api.github.com/repos/${repo}`;
+    const path = kind === "review" ? `/pulls/${number}/reviews/${id}` :
+      kind === "inline" ? `/pulls/comments/${id}` : `/issues/comments/${id}`;
+    const response = await fetchRepository(base + path, {
+      headers: { Accept: "application/vnd.github+json" },
+      signal: AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (response.status === 404 || response.status === 410) return;
+      throw new Error(`github_pr_activity_read_${response.status}`);
+    }
+    const item = jsonObject(await response.json());
+    const author = readAuthor(item?.user);
+    const parentUrl = kind === "conversation" ? item?.issue_url : item?.pull_request_url;
+    const expectedParent = kind === "conversation" ? `${base}/issues/${number}` : `${base}/pulls/${number}`;
+    if (item?.id !== id || !author || typeof parentUrl !== "string" || parentUrl.toLowerCase() !== expectedParent.toLowerCase()) {
+      throw new InvalidGitHubActivity();
+    }
+    return { item, author, body: typeof item.body === "string" ? item.body : undefined, url: `https://github.com/${repo}/pull/${number}` };
+  }
+
+  return {
+    async readPullRequestReview(ref: ObjectRef, workflow: Workflow, reviewId: number, signal?: AbortSignal): Promise<PullRequestReview | undefined> {
+      const activity = await readActivity(ref, workflow, reviewId, "review", signal);
+      if (!activity) return;
+      const { item, author, body, url } = activity;
+      if (typeof item.state !== "string") throw new InvalidGitHubActivity();
+      return { reviewId, state: item.state, author, body, url: `${url}#pullrequestreview-${reviewId}`,
+        submittedAt: typeof item.submitted_at === "string" ? item.submitted_at : undefined };
+    },
+    async readPullRequestReviewComment(ref: ObjectRef, workflow: Workflow, commentId: number, signal?: AbortSignal): Promise<PullRequestReviewComment | undefined> {
+      const activity = await readActivity(ref, workflow, commentId, "inline", signal);
+      if (!activity) return;
+      const { item, author, body, url } = activity;
+      const reviewId = item.pull_request_review_id;
+      if (reviewId != null && (!isSequence(reviewId) || !reviewId)) throw new InvalidGitHubActivity();
+      return { commentId, author, body, url: `${url}#discussion_r${commentId}`, pullRequestReviewId: reviewId ?? undefined,
+        path: typeof item.path === "string" ? item.path : undefined };
+    },
+    async readIssueComment(ref: ObjectRef, workflow: Workflow, commentId: number, signal?: AbortSignal): Promise<PullRequestComment | undefined> {
+      const activity = await readActivity(ref, workflow, commentId, "conversation", signal);
+      if (!activity) return;
+      const { author, body, url } = activity;
+      return { commentId, author, body, url: `${url}#issuecomment-${commentId}` };
+    },
+  };
+}
+
+export type PullRequestActivityReaders = ReturnType<typeof createGitHubPullRequestActivityReaders>;
 
 type HumanApprovalReview = { actor: string; headSha: string; submittedAt: number; decision: "approve" | "reject" };
 type ListedApprovalReview = HumanApprovalReview & { reviewId: number };
@@ -320,8 +392,10 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
       }
       const baseRef = jsonObject(pr.base)?.ref;
       const scopeFingerprint = stableKey(textOrNull(pr.title), textOrNull(pr.body), textOrNull(baseRef));
+      const author = readAuthor(pr.user);
+      const mergedBy = pr.merged_by == null ? undefined : readAuthor(pr.merged_by) ?? null;
       return { kind, title: textOrNull(pr.title), state: pr.state, headSha, draft: pr.draft, merged: pr.merged, closedAt: pr.closed_at, updatedAt: pr.updated_at,
-        ...(includeApprovalScope && { scopeFingerprint }) };
+        ...(author && { author }), ...(mergedBy !== undefined && { mergedBy }), ...(includeApprovalScope && { scopeFingerprint }) };
     }
     const issuePath = `${repository}/issues/${number}`;
     const [issue] = await Promise.all([get(issuePath, signal, verifyRepository), verifyRepository()]);

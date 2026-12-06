@@ -306,7 +306,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       transactionId: raw.transactionId, approvalId: raw.approvalId, handoffKey: raw.handoffKey });
     notice.object.kind = raw.object.kind;
     // An evidence URL must survive staging unchanged to be safe to render as a link.
-    if (notice.richConsult && raw.handoff?.evidence) {
+    if ((notice.richConsult || notice.kind === "blocker") && raw.handoff?.evidence) {
       notice.handoff!.evidence?.forEach((item, index) => {
         item.url = safeHandoffEvidenceUrl(raw.handoff?.evidence?.[index].url, value => sanitizeControlPlaneText(value, secrets));
       });
@@ -484,10 +484,12 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       const workflow = config.workflows.get(tx.ref.repository.fullName);
       if (!workflow) return;
       const summary = waitingReasonText(tx.waitingReason);
-      const gate = store.phaseHandoff(tx.transactionId)?.handoff.gate;
+      const item = store.blockerHandoff(tx);
+      const gate = item ? undefined : store.phaseHandoff(tx.transactionId)?.handoff.gate;
       await present(`blocker:${tx.transactionId}:${tx.version}`, channelId(workflow), {
         kind: "blocker", ...noticeDisposition("blocker"), lifecycle: "open", object: objectMeta(tx.ref, tx.objectTitle, tx.envelope.action),
-        summary, ...(gate && { handoff: { gate, summary } }), transactionId: tx.transactionId, waitingReason: tx.waitingReason ?? undefined,
+        summary, ...(item ?? (gate ? { handoff: { gate, summary } } : {})),
+        transactionId: tx.transactionId, waitingReason: tx.waitingReason ?? undefined,
         requestSummary: tx.envelope.object.kind === "discord_request" ? tx.envelope.object.summary : undefined,
       }, undefined, signal);
     },
@@ -515,7 +517,7 @@ function escapeEvidenceLabel(label: string) {
   return label.replace(/[\\\[\]()<>*_~`#|]/g, "\\$&").replace(/\b(https?):(?=\/\/)/gi, "$1\\:");
 }
 
-function renderConsultBody(handoff: Handoff, sanitizeText: (value: string) => string, limit: number, hideQuestion: boolean) {
+function renderFullHandoffBody(handoff: Handoff, sanitizeText: (value: string) => string, limit: number, hideQuestion: boolean) {
   const summary = sanitizeText(handoff.summary).replace(/\r\n/g, "\n").replace(/\n(?:[ \t]*\n){2,}/g, "\n\n");
   const headline = handoff.headline && plainText(sanitizeText(handoff.headline), 140);
   const answer = headline && !plainText(summary, 140).startsWith(headline) ? `**${headline}**\n${summary}` : summary;
@@ -567,8 +569,15 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   const bodyLimit = Math.max(0, Math.min(3000, textLimit - header.content.length - footer.content.length));
   const speakers = users?.filter(id => /^[1-9]\d{0,19}$/.test(id)).slice(0, 20);
   let body = "";
-  if (notice.richConsult && handoff) {
-    body = renderConsultBody(handoff, sanitizeText, bodyLimit, !!notice.approvalPreview);
+  if (notice.kind === "blocker" && handoff && notice.handoffKey) {
+    const reason = sanitizeText(conciseText(notice.summary));
+    const context = notice.requestSummary?.trim();
+    const prefix = [reason, context && `**任务说明** ${sanitizeText(truncateHandoffText(context, 1000, "…"))}`,
+      speakers?.map(id => `<@${id}>`).join(" ")].filter(Boolean).join("\n");
+    const detail = renderFullHandoffBody(handoff, sanitizeText, Math.max(0, bodyLimit - prefix.length - 2), false);
+    body = truncateHandoffText([prefix, detail].filter(Boolean).join("\n\n"), bodyLimit, "…");
+  } else if (notice.richConsult && handoff) {
+    body = renderFullHandoffBody(handoff, sanitizeText, bodyLimit, !!notice.approvalPreview);
   } else {
     const lines = [conciseText(handoff?.headline ?? notice.summary) || "查看技术详情了解进展。"];
     const requestSummary = notice.requestSummary?.trim();

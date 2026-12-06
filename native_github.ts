@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import type { NativeConfig } from "./native_config.ts";
+import { isGitHubAuthorLogin } from "./event_router.ts";
 
 const api = "https://api.github.com";
 
@@ -16,6 +17,35 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 function isId(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+const userIdPattern = /^[1-9][0-9]*(?![\s\S])/;
+
+export function createSelfAuthorMatcher(profiles: unknown, verifiedApps: ReadonlyMap<string, { slug: string }>, exclusions: readonly string[] = []) {
+  const logins = new Set<string>();
+  const ids = new Set<string>();
+  const entries = record(profiles);
+  const addLogin = (value: unknown) => {
+    if (isGitHubAuthorLogin(value)) logins.add(value.toLowerCase());
+  };
+  const addId = (value: unknown) => { if (isId(value)) ids.add(String(value)); };
+  for (const [profile, app] of verifiedApps) {
+    logins.add(`${app.slug.toLowerCase()}[bot]`);
+    const entry = record(entries?.[profile]);
+    addId(entry?.botUserId);
+  }
+  const human = record(entries?.human);
+  if (typeof human?.login === "string") logins.add(human.login.toLowerCase());
+  addLogin(human?.authorName);
+  addId(human?.githubUserId);
+  addId(human?.userId);
+  for (const exclusion of exclusions) {
+    if (userIdPattern.test(exclusion)) ids.add(exclusion);
+    else addLogin(exclusion);
+  }
+  return (author: { login?: string; id?: number | string } | undefined): boolean =>
+    !!author && ((typeof author.login === "string" && logins.has(author.login.toLowerCase())) ||
+      (author.id !== undefined && ids.has(String(author.id))));
 }
 
 function readRegisteredApp(profiles: Record<string, unknown> | undefined, profile: string): App {
@@ -156,5 +186,8 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     if (response.status === 401 && tokens.get(repo) === pending) tokens.delete(repo);
     return response;
   };
-  return Object.assign(fetchRepository, { isReviewAuthor: (login: string) => login.toLowerCase() === `${review.slug.toLowerCase()}[bot]` });
+  return Object.assign(fetchRepository, {
+    isReviewAuthor: (login: string) => login.toLowerCase() === `${review.slug.toLowerCase()}[bot]`,
+    isSelfAuthor: createSelfAuthorMatcher(profiles, apps, config.global.discordPresentation.excludeGithubAuthors),
+  });
 }

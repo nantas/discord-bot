@@ -296,7 +296,7 @@ export class DurableRuntime {
       const workspace = this.dispatchWorkspace(envelope, workflow);
       const tx = this.store.admit(admitted, workspace);
       if (!workspace && tx.status === "queued") this.halt(tx, "worktree_unavailable");
-      this.bus.store.finishRoute(intent.requestId, "complete");
+      this.bus.store.finishRoute(intent.requestId, "complete", action === "REVIEW");
     });
   }
 
@@ -470,7 +470,7 @@ export class DurableRuntime {
       await this.presentation.approval(tx, approval, signal).catch(() => {});
     }
     if (this.presentation.handoff) {
-      // Phase messages remain pending independently of the transaction lifecycle.
+      // The phase outbox handles standalone cards. Reconcile renders waiting-human handoffs on the blocker.
       for (const item of this.store.pendingPhaseHandoffs()) {
         if (signal?.aborted) return;
         const tx = this.store.transaction(item.transactionId)!;

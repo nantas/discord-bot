@@ -682,8 +682,15 @@ export class DurableStore {
     return row && ({ ...row, handoff: decode<Handoff>(row.handoff) } as PhaseHandoffRecord);
   }
 
+  blockerHandoff(tx: Transaction): Pick<PhaseHandoffRecord, "handoffKey" | "handoff"> | undefined {
+    const row = this.get(`SELECT handoffKey, handoff FROM phase_handoffs
+      WHERE transactionId = ? AND generation = ? AND version = ? AND status = 'waiting-human'`,
+      tx.transactionId, tx.generation, tx.version);
+    return row && { handoffKey: String(row.handoffKey), handoff: decode<Handoff>(row.handoff) };
+  }
+
   pendingPhaseHandoffs(): PhaseHandoffRecord[] {
-    const rows = this.events.db.prepare(`SELECT * FROM phase_handoffs WHERE presented_at IS NULL ORDER BY created_at, rowid`).all();
+    const rows = this.events.db.prepare(`SELECT * FROM phase_handoffs WHERE presented_at IS NULL AND status <> 'waiting-human' ORDER BY created_at, rowid`).all();
     return rows.map((row) => ({ ...row, handoff: decode<Handoff>(row.handoff) }) as PhaseHandoffRecord);
   }
 

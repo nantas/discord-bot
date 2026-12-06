@@ -4,10 +4,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { resolveSecret, type NativeConfig, type openNativeState } from "./native_config.ts";
 import { isReleaseAnnouncement, type ProjectEvent } from "./project_agent.ts";
 import { notifySummary, sanitizeControlPlaneText } from "./durable_notice.ts";
-import { GitHubObjectUnavailable, type ReadRecentGitHubObjects } from "./event_github.ts";
+import { GitHubObjectUnavailable, InvalidGitHubActivity, type PullRequestActivityReaders, type ReadRecentGitHubObjects } from "./event_github.ts";
 import { createRelayTransport, RelayCursorError, type RelayTransport } from "./event_relay.ts";
 import { eventIdentity, freezeEnvelope, isIssueTransition, isStale, issueFingerprint, routeIssue, stableKey,
-  type Decision, type EventIdentity, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
+  type Decision, type EventIdentity, type GitHubAuthor, type ObjectRef, type ObjectState, type PullRequestState, type ReadObject, type Workflow } from "./event_router.ts";
 import { accepts, EventStore, type Delivery, type DeliveryAck, type GitHubDelivery, type InboxRow, type MatchOutcome, type ReviewClaim, type ReviewReceipt,
   type RouteIntent, type StoredInboxEvent, type Subscribe, type Unsubscribe } from "./event_store.ts";
 import { isSequence, type EventPointer } from "./relay/pointer.ts";
@@ -15,6 +15,7 @@ import { isSequence, type EventPointer } from "./relay/pointer.ts";
 export type EventBusPorts = {
   readObject: ReadObject;
   readRecentObjects?: ReadRecentGitHubObjects;
+  pullRequestActivity?: PullRequestActivityReaders & { isSelfAuthor: (author: GitHubAuthor) => boolean };
   enqueueAnnouncement?: (workflow: Workflow, event: ProjectEvent) => void;
   bucketSecrets?: BucketSecrets;
   ledgerChannel?: (repository: string) => string | undefined;
@@ -25,7 +26,7 @@ export type EventBusPorts = {
   // Destinations persist this request ID before starting work and return the same result on retry.
   dispatch?: (intent: RouteIntent, workflow: Workflow, signal?: AbortSignal) => Promise<void>;
   dispatchActions?: readonly Decision["action"][];
-  onPending?: (operation: "relay" | "event" | "replay" | "delivery" | "dispatch" | "snapshot" | "discovery", id: string) => void;
+  onPending?: (operation: "relay" | "event" | "replay" | "delivery" | "dispatch" | "snapshot" | "discovery" | "pr_broadcast", id: string) => void;
 };
 
 export type ReviewPort = {
@@ -36,6 +37,22 @@ export type ReviewPort = {
 
 type ReviewResult = { status: "published"; receipt: ReviewReceipt } | { status: "pending" | "stale" };
 const dispatchActions = ["EXEC", "CONSULT", "REVIEW", "NOTIFY"] as const;
+const prOpeningActions = ["opened", "ready_for_review", "reopened"];
+const broadcastReviewStates = ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"];
+
+function isPullRequestBroadcast({ event, action, reviewId, commentId }: EventPointer, state: PullRequestState) {
+  switch (event) {
+    case "pull_request":
+      return action === "closed" ? state.merged : state.state === "open" && state.draft === false && prOpeningActions.includes(action ?? "");
+    case "pull_request_review":
+      return action === "submitted" && !!reviewId;
+    case "pull_request_review_comment":
+    case "issue_comment":
+      return action === "created" && !!commentId;
+    default:
+      return false;
+  }
+}
 
 export class EventBus {
   readonly store: EventStore;
@@ -47,6 +64,7 @@ export class EventBus {
   private readonly activeReviews = new Map<string, Promise<ReviewResult>>();
   private pulling?: Promise<number>;
   private processing?: Promise<void>;
+  private broadcasting?: Promise<void>;
   private discovering?: Promise<void>;
 
   constructor(path: string, relay: RelayTransport, workflows: ReadonlyMap<string, Workflow>, ports: EventBusPorts, now = Date.now, objectReconcileSeconds = 900) {
@@ -135,6 +153,7 @@ export class EventBus {
     } finally {
       lifetime.abort();
       await Promise.allSettled(lanes);
+      await this.broadcasting;
     }
   }
 
@@ -187,12 +206,17 @@ export class EventBus {
 
   private async runProcessing(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
-      await this.processOnce(signal);
+      await this.processRoutingOnce(signal);
       await delay(1_000, undefined, { signal }).catch(() => {});
     }
   }
 
-  processOnce(signal?: AbortSignal): Promise<void> {
+  async processOnce(signal?: AbortSignal): Promise<void> {
+    await this.processRoutingOnce(signal);
+    await this.broadcasting;
+  }
+
+  private processRoutingOnce(signal?: AbortSignal): Promise<void> {
     this.processing ??= this.process(signal).finally(() => { this.processing = undefined; });
     return this.processing;
   }
@@ -349,13 +373,51 @@ export class EventBus {
         }
         if (intent.decision.action === "NOTIFY" && this.ports.enqueueAnnouncement) this.enqueueNotification(intent, workflow);
         else await this.ports.dispatch!(intent, workflow, signal);
-        this.store.finishRoute(intent.requestId, "complete");
+        this.store.finishRoute(intent.requestId, "complete", intent.decision.action === "REVIEW");
       } catch (error) {
         if (error instanceof GitHubObjectUnavailable) this.store.finishRoute(intent.requestId, "stale");
         else this.ports.onPending?.("dispatch", intent.requestId);
       }
     }
     await this.reconcileIssues(signal);
+    if (signal?.aborted || !this.ports.enqueueAnnouncement || !this.ports.pullRequestActivity) return;
+    // Start after routing settles, then let later routing ticks run even during a slow GitHub detail read.
+    this.broadcasting ??= this.processPullRequestBroadcasts(pendingActions.includes("REVIEW"), signal)
+      .catch(() => this.ports.onPending?.("pr_broadcast", "queue"))
+      .finally(() => { this.broadcasting = undefined; });
+  }
+
+  private async processPullRequestBroadcasts(dispatchesReview: boolean, signal?: AbortSignal) {
+    const enqueue = this.ports.enqueueAnnouncement;
+    if (!enqueue || !this.ports.pullRequestActivity) return;
+    for (const { position, reviewRequestId, pointer, event, state } of this.store.pendingPullRequestBroadcasts()) {
+      if (signal?.aborted) return;
+      if (pointer.object.kind !== "pull_request") throw new Error("invalid_pr_broadcast_candidate");
+      const ref: ObjectRef = { repository: pointer.repository, object: pointer.object };
+      const workflow = this.workflow(ref);
+      const opening = event.name === "pull_request" && prOpeningActions.includes(event.action);
+      const openHead = opening ? { repositoryId: ref.repository.id, prNumber: ref.object.number, headSha: state.headSha } : undefined;
+      const route = this.store.reviewRouteCoverage(event.eventKey, reviewRequestId, openHead);
+      const eligible = (coverage: typeof route) => {
+        if (coverage === "pending" && dispatchesReview) return false;
+        if (workflow && coverage !== "dispatched" && !(openHead && this.store.hasPublishedReview(openHead))) return true;
+        this.store.finishPullRequestBroadcast(position, "skipped");
+        return false;
+      };
+      if (!eligible(route) || !workflow) continue;
+      try {
+        const announcement = await this.pullRequestAnnouncement(pointer, ref, workflow, state, signal);
+        if (signal?.aborted) return;
+        // An overlapping routing tick may have accepted a REVIEW while the detail request was in flight.
+        if (!eligible(this.store.reviewRouteCoverage(event.eventKey, reviewRequestId, openHead))) continue;
+        if (announcement) enqueue(workflow, announcement);
+        this.store.finishPullRequestBroadcast(position, announcement ? "sent" : "skipped");
+      } catch (error) {
+        if (signal?.aborted) return;
+        if (error instanceof InvalidGitHubActivity) this.store.finishPullRequestBroadcast(position, "skipped");
+        else this.ports.onPending?.("pr_broadcast", String(position));
+      }
+    }
   }
 
   private processRepositoryEvent(row: InboxRow, pointer: EventPointer): void {
@@ -364,16 +426,13 @@ export class EventBus {
     const enqueue = this.ports.enqueueAnnouncement;
     if (!enqueue) return this.store.finish(row, "ignored", null);
     const base = `https://github.com/${workflow.repository}`;
-    const { releaseTag, releaseId, publishedAt, pushRef, headSha, action, actor } = pointer;
+    const { releaseTag, releaseId, publishedAt, action, actor } = pointer;
     const common = { actor, at: pointer.receivedAt, action };
     if (pointer.event === "release" && releaseTag && isReleaseAnnouncement(action)) {
       if (this.store.releaseSeen(pointer, row.position)) return this.store.finish(row, "duplicate", "duplicate");
       enqueue(workflow, { ...common, id: stableKey("release-feed", pointer.repository.id, releaseId ?? releaseTag),
         type: "ReleaseEvent", url: `${base}/releases/tag/${encodeURIComponent(releaseTag)}`, tag: releaseTag,
         releaseId, at: publishedAt ?? pointer.receivedAt });
-    } else if (pointer.event === "push" && pushRef && headSha && !/^0+$/.test(headSha)) {
-      enqueue(workflow, { ...common, id: stableKey("push-feed", pointer.deliveryId), type: "PushEvent",
-        ref: pushRef.slice("refs/heads/".length), url: `${base}/commit/${headSha}` });
     } else return this.store.finish(row, "ignored", null);
     this.store.finish(row, "processed", "unsubscribed");
   }
@@ -394,6 +453,51 @@ export class EventBus {
       url: pointer.commentId ? `${base}#issuecomment-${pointer.commentId}` : base,
       changeSummary: sanitizeControlPlaneText(summary, secrets),
       merged: state.kind === "pull_request" && event.action === "closed" ? state.merged : undefined });
+  }
+
+  private async pullRequestAnnouncement(pointer: EventPointer, ref: ObjectRef, workflow: Workflow, state: PullRequestState,
+    signal?: AbortSignal): Promise<ProjectEvent | undefined> {
+    const readers = this.ports.pullRequestActivity;
+    if (!readers || !this.ports.enqueueAnnouncement) return;
+    const { event, action, reviewId, commentId } = pointer;
+    const { number } = ref.object;
+    const base = `https://github.com/${workflow.repository}/pull/${number}`;
+    const secrets = this.ports.bucketSecrets ? this.ports.bucketSecrets() : [];
+    const text = (value?: string | null) => value ? sanitizeControlPlaneText(value, secrets) : undefined;
+    const common = { at: pointer.receivedAt, number, title: text(state.title) };
+    const external = (author?: GitHubAuthor) => author && !readers.isSelfAuthor(author);
+    const key = (kind: string, id: number) => stableKey(kind, ref.repository.id, number, id);
+    const reviewAnnouncement = (review: NonNullable<Awaited<ReturnType<typeof readers.readPullRequestReview>>>): ProjectEvent | undefined => {
+      if (broadcastReviewStates.includes(review.state) && external(review.author)) {
+        return { ...common, id: key("pr-review-feed", review.reviewId), type: "PullRequestReviewEvent", action: "submitted",
+          actor: review.author.login, reviewState: review.state, commentBody: text(review.body), url: review.url };
+      }
+    };
+    if (event === "pull_request") {
+      const merged = action === "closed" && state.merged;
+      const actor = merged && state.mergedBy !== undefined ? state.mergedBy : state.author;
+      if (actor && external(actor)) {
+        return { ...common, id: stableKey("pr-feed", eventIdentity(pointer, state, 0).eventKey), type: "PullRequestEvent", action,
+          actor: actor.login, merged, url: base };
+      }
+    } else if (event === "pull_request_review" && action === "submitted" && reviewId) {
+      const review = await readers.readPullRequestReview(ref, workflow, reviewId, signal);
+      if (review) return reviewAnnouncement(review);
+    } else if (event === "pull_request_review_comment" && action === "created" && commentId) {
+      const comment = await readers.readPullRequestReviewComment(ref, workflow, commentId, signal);
+      if (!comment || !external(comment.author)) return;
+      if (comment.pullRequestReviewId !== undefined) {
+        const review = await readers.readPullRequestReview(ref, workflow, comment.pullRequestReviewId, signal);
+        if (review) return reviewAnnouncement(review);
+      }
+      return { ...common, id: key("pr-review-comment-feed", commentId), type: "PullRequestReviewCommentEvent", action,
+        actor: comment.author.login, filePath: text(comment.path), commentBody: text(comment.body), url: comment.url };
+    } else if (event === "issue_comment" && action === "created" && commentId) {
+      const comment = await readers.readIssueComment(ref, workflow, commentId, signal);
+      if (!comment || !external(comment.author)) return;
+      return { ...common, id: key("pr-issue-comment-feed", commentId), type: "IssueCommentEvent", action, commentTarget: "pull_request",
+        actor: comment.author.login, commentBody: text(comment.body), url: comment.url };
+    }
   }
 
   private replayPointer(ref: ObjectRef, state: ObjectState, subscriptionId: string): EventPointer {
@@ -454,26 +558,29 @@ export class EventBus {
       const routeWebhook = !webhookSubs.length && (snapshotIndependent || !snapshotSubs.length);
       const delivered = (!queued || routeWebhook) && (this.store.wasDelivered(event.eventKey) ||
         (counterpartKey !== undefined && this.store.wasDelivered(counterpartKey)));
-      if (routeWebhook && !delivered) this.routeEvent(workflow, ref, state, event, pointer, row.position);
+      const requestId = routeWebhook && !delivered ? this.routeEvent(workflow, ref, state, event, pointer, row.position) : undefined;
       if (snapshotIndependent && snapshotEvent && snapshotPointer && !snapshotSubs.length && !this.store.wasDelivered(snapshotEvent.eventKey)) {
         this.routeEvent(workflow, ref, state, snapshotEvent, snapshotPointer, row.position);
       }
       const outcome: MatchOutcome = queued ? "subscribed" : delivered ? "already_delivered"
         : webhookSubs.length || snapshotSubs.length ? "subscribed" : "unsubscribed";
+      if (state.kind === "pull_request" && this.ports.pullRequestActivity && this.ports.enqueueAnnouncement && isPullRequestBroadcast(pointer, state)) {
+        this.store.queuePullRequestBroadcast(row.position, requestId);
+      }
       this.ports.onObjectEvent?.(pointer, ref, state.title, state.state);
       const storedEvent: StoredInboxEvent = { ...event, ...(snapshotEvent && { snapshotEvent }), ...(snapshotIndependent && { snapshotIndependent }) };
       this.store.finish(row, "processed", outcome, storedEvent, state);
     });
   }
 
-  private routeEvent(workflow: Workflow, ref: ObjectRef, state: ObjectState, event: EventIdentity, pointer: EventPointer, position: number): void {
+  private routeEvent(workflow: Workflow, ref: ObjectRef, state: ObjectState, event: EventIdentity, pointer: EventPointer, position: number) {
     const decision: Decision = state.kind === "issue" ? routeIssue(workflow, state) : {
       action: workflow.pullRequest.unsubscribed, description: workflow.actions.REVIEW, route: { configRevision: workflow.configRevision },
     };
     const envelope = freezeEnvelope(workflow, ref, state, event, decision);
     const changeSummary = decision.action === "NOTIFY" && pointer.event === "issues" && ["edited", "field_added", "field_removed", "field_updated"].includes(pointer.action ?? "")
       ? this.store.issueChangeSummary(ref, state, position) : undefined;
-    this.store.route({ ...(changeSummary && {changeSummary}), requestId: envelope?.requestId ?? stableKey("dispatch", event.eventKey), ref, state, event, decision, pointer, envelope });
+    return this.store.route({ ...(changeSummary && {changeSummary}), requestId: envelope?.requestId ?? stableKey("dispatch", event.eventKey), ref, state, event, decision, pointer, envelope });
   }
 
   private async reconcileIssues(signal?: AbortSignal): Promise<void> {
