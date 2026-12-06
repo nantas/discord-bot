@@ -105,7 +105,7 @@ function hasUnconfirmedMerge(prose: string, options: GuardOptions) {
     const visible = urlSpans(line).reduceRight((text, { index, end, label }) =>
       text.slice(0, index) + (label === undefined ? " " : "[" + label + "]") + text.slice(end), line)
       .normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/g, "")
-      .replace(/^(\s*(?:[-*+]\s*)?[🆕🔄🟣✅❌💬⬆📦]\uFE0F?\s+)`[^`\n]+`(?=\s)/u, "$1").replace(/[*_~`]/g, "");
+      .replace(/(?<!\b(?:was|been|is|were|got|has|have|had)\s+)`[A-Za-z0-9._/-]+`/gi, " ").replace(/[*_~`]/g, "");
     const affirmative = visible.replace(/(?:尚未|仍未|暂未|并未|并没有|没有|不会|未曾|未被|未见|从未|未|无|不再|不|并非)\s*(?:(?:成功|确认|完成|发生|执行)\s*)?(?:合并|合入|并入)(?:了)?|(?:not|never|no)\s+(?:been\s+)?merged/gi, "");
     if (!/(?:(?:已(?:经)?|刚刚|确认)\s*(?:(?:成功|确认|完成)\s*)?(?:合并|合入|并入)|(?:合并|合入|并入)\s*了|合并\s*(?:完成|成功|[到入])|完成\s*(?:合并|合入|并入)|合入|\bmerged\b(?!\s*[:=]\s*false)|(?:^|\s)合并(?=\s*\[))/i.test(affirmative)) return false;
     if (options.forbidMergedClaim) return true;

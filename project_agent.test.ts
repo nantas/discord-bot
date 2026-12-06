@@ -3644,7 +3644,8 @@ test("mixed PR broadcasts require confirmed and other PRs on separate lines", as
   const link = (number: number) => `[PR #${number}](<${prUrl(number)}>)`;
   const events: ProjectEvent[] = [
     { id: "merged-pr", number: 1, type: "PullRequestEvent", action: "merged", merged: true, at: fetchedAt, url: prUrl(1) },
-    { id: "opened-pr", number: 2, type: "PullRequestEvent", action: "opened", merged: false, at: fetchedAt, url: prUrl(2) },
+    { id: "opened-pr", number: 2, type: "PullRequestEvent", action: "opened", merged: false, at: fetchedAt, url: prUrl(2),
+      title: "修复 `merged` 字段解析" },
   ];
   const collective = `${link(2)}, ${link(1)} 均已合并。`;
   const subjectless = "已合并。";
@@ -3666,10 +3667,13 @@ test("mixed PR broadcasts require confirmed and other PRs on separate lines", as
     [`${link(2)} 并入了主分支。`, false, events],
     [`${link(2)} 已**合并**。`, false, events],
     [`${link(2)} 已\`合并\`。`, false, events],
+    [`${link(2)} was \`merged\`.`, false, events],
     [`🆕 \`merged\` 新建 ${link(2)}，已\`合并\`。`, false, events],
     [`${link(2)} 计划在审查后并入主分支。`, true, events],
     [`🆕 \`merged\` 新建 ${link(2)}`, true, events],
     [`- 🆕 \`merged\` 新建 ${link(2)}`, true, events],
+    [`🆕 \`alice\` 新建 [PR #2 修复 \`merged\` 字段解析](<${prUrl(2)}>)`, true, events],
+    [`${link(2)} 修复了 \`merged\` 字段解析`, true, events],
     ["两者均已合并。", false, events],
     [subjectless, false, events],
     [`${link(1)} 已合并（${link(2)} 未合并）。`, false, events],
