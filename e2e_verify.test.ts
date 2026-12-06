@@ -743,25 +743,62 @@ test("cleanup preserves a branch checked out in another worktree just before Git
   assert.equal(git(concurrent, "rev-parse", "HEAD"), tip);
 });
 
-test("cleanup blocks branch names with equals signs and refuses an existing conflicting upstream", async context => {
+test("cleanup blocks branch names with equals signs", async context => {
   const root = realpathSync(temporary(context));
   git(root, "init", "-qb", "main");
   git(root, "commit", "--allow-empty", "-qm", "Initial fixture");
   const tip = git(root, "rev-parse", "HEAD");
   git(root, "update-ref", "refs/remotes/origin/main", tip);
-  git(root, "update-ref", "refs/remotes/origin/other", tip);
   git(root, "branch", "feat/equals=sign");
-  git(root, "branch", "feat/other-upstream");
-  git(root, "config", "branch.feat/other-upstream.remote", "origin");
-  git(root, "config", "branch.feat/other-upstream.merge", "refs/heads/other");
   const result = await cleanup({ apply: true, repoRoot: root });
-  assert.deepEqual(result.branches, [
-    { branch: "feat/equals=sign", status: "blocked", reason: "branch name contains an equals sign" },
-    { branch: "feat/other-upstream", status: "blocked", reason: "git refused branch deletion against the verified target" },
-  ]);
+  assert.deepEqual(result.branches, [{ branch: "feat/equals=sign", status: "blocked", reason: "branch name contains an equals sign" }]);
   assert.equal(git(root, "rev-parse", "refs/heads/feat/equals=sign"), tip);
-  assert.equal(git(root, "rev-parse", "refs/heads/feat/other-upstream"), tip);
 });
+
+for (const kind of ["merge", "fetch"]) {
+  test(`cleanup preview and apply preserve branches and worktrees with conflicting ${kind} configuration`, async context => {
+    const tmp = realpathSync(temporary(context));
+    const root = join(tmp, "primary");
+    const worktree = join(tmp, "linked");
+    mkdirSync(root);
+    git(root, "init", "-qb", "main");
+    git(root, "commit", "--allow-empty", "-qm", "Initial fixture");
+    const mainTip = git(root, "rev-parse", "main");
+    git(root, "worktree", "add", "-qb", "feat/linked", worktree);
+    git(worktree, "commit", "--allow-empty", "-qm", "Merged remotely");
+    const tip = git(worktree, "rev-parse", "HEAD");
+    git(root, "update-ref", "refs/remotes/origin/main", tip);
+    git(root, "branch", "feat/unattached", tip);
+    if (kind === "merge") {
+      git(root, "update-ref", "refs/remotes/origin/other", tip);
+      for (const branch of ["feat/linked", "feat/unattached"]) {
+        git(root, "config", `branch.${branch}.remote`, "origin");
+        git(root, "config", `branch.${branch}.merge`, "refs/heads/other");
+      }
+    } else {
+      git(root, "config", "remote.origin.url", "https://example.test/fixture.git");
+      git(root, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/alternate/*");
+      git(root, "update-ref", "refs/remotes/alternate/main", tip);
+    }
+    const reason = "existing branch or fetch configuration conflicts with cleanup target";
+    for (const apply of [false, true]) {
+      const result = await cleanup({ apply, repoRoot: root, removalScript: "/fixture/wt-safe-remove.sh",
+        exec: async (file: string, args: string[], options: { cwd: string }) => {
+          assert.equal(file, "git", "the safe removal helper must not be invoked");
+          assert.notEqual(args.slice(-4, -1).join(" "), "branch -d --", "the branch deletion must not be invoked");
+          try { return { code: 0, stdout: git(options.cwd, ...args) }; }
+          catch (error) { return { code: (error as { status: number }).status, stdout: "" }; }
+        },
+      });
+      assert.deepEqual(result.worktrees, [{ branch: "feat/linked", status: "blocked", reason }]);
+      assert.deepEqual(result.branches, [{ branch: "feat/unattached", status: "blocked", reason }]);
+      assert.equal(git(worktree, "symbolic-ref", "HEAD"), "refs/heads/feat/linked");
+      assert.equal(git(worktree, "rev-parse", "HEAD"), tip);
+      assert.equal(git(root, "rev-parse", "refs/heads/feat/unattached"), tip);
+      assert.equal(git(root, "rev-parse", "main"), mainTip);
+    }
+  });
+}
 
 test("cleanup finishes a partial remote worktree removal only at the original branch tip", async context => {
   const tmp = realpathSync(temporary(context));
