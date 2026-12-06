@@ -190,13 +190,15 @@ function relatedIssueNumbers(repo: string, value: unknown): number[] {
         const labelEnd = balancedMarkdownEnd(body, cursor, "[");
         if (labelEnd === undefined) break;
         cursor = labelEnd;
-        // Adjacent bracketed labels are separate items. Only an immediate '(' opens a destination.
-        if (body[labelEnd] === "(") {
-          const end = balancedMarkdownEnd(body, labelEnd, "(");
+        // Leave subsequent labels for the next iteration, and consume malformed spaced destinations whole.
+        let destinationStart = labelEnd;
+        while (body[destinationStart] === " " || body[destinationStart] === "\t") destinationStart++;
+        if (body[destinationStart] === "(") {
+          const end = balancedMarkdownEnd(body, destinationStart, "(");
           if (end === undefined) break;
           cursor = end;
-          if (eligible) {
-            const destination = body.slice(labelEnd + 1, end - 1)
+          if (eligible && destinationStart === labelEnd) {
+            const destination = body.slice(destinationStart + 1, end - 1)
               .match(/^[ \t]*(?:<([^<>\s]+)>|([^<>\s]+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?[ \t]*$/);
             if (destination) add(destination[1] ?? destination[2], true);
           }
