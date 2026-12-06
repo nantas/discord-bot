@@ -134,12 +134,12 @@ test("all 48 documented issue cells and the requirement acceptance description",
   const w = workflow();
   const stages = [null, "draft", "ready", "in-progress", "in-review", "acceptance", "done", "dropped"];
   const expected = [
-    ["design-feedback", "CONSULT CONSULT EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
-    ["design-proposal", "CONSULT CONSULT EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
+    ["design-feedback", "CONSULT NOTIFY EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
+    ["design-proposal", "CONSULT NOTIFY EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
     ["requirement", "NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY CONSULT NOTIFY NOTIFY"],
-    ["tooling", "CONSULT CONSULT EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
+    ["tooling", "CONSULT NOTIFY EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
     ["test", "NOTIFY NOTIFY EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
-    ["work-package", "SILENT SILENT SILENT SILENT SILENT SILENT NOTIFY NOTIFY"],
+    ["work-package", "CONSULT NOTIFY EXEC SILENT SILENT SILENT NOTIFY NOTIFY"],
   ];
   for (const [name, actions] of expected) {
     for (const [index, stage] of stages.entries()) {
@@ -716,7 +716,8 @@ test("issue status webhooks share the creation revision and route only when the 
       const expectedRoutes = [{ eventKey: creationKey }, { eventKey: stageKey }];
       assert.deepEqual(readRevision(), [{ revision: 2 }]);
       assert.deepEqual(readRoutes(), expectedRoutes);
-      assert.deepEqual(f.routes.map(({ event, envelope }) => [event.action, envelope?.action]), [[first, "CONSULT"], ["status_changed", "EXEC"]]);
+      assert.deepEqual(f.routes.map(({ event, decision, envelope }) => [event.action, decision.action, envelope?.action]),
+        [[first, "NOTIFY", undefined], ["status_changed", "EXEC", "EXEC"]]);
 
       const repeatedAt = "2026-01-03T00:00:00Z";
       f.state = { ...issueState, labels: ["type:tooling"], stage: "ready", updatedAt: repeatedAt };

@@ -117,6 +117,48 @@ test("list_issues projects configured Stage values across pages and distinguishe
   assert.equal(f.requests.length, 11);
 });
 
+const hash = "ab".repeat(32);
+const contractHeader = `<!-- dwbonk-contract:v1
+kind: work-package
+base_sha: ${"cd".repeat(20)}
+contract_hash: ${hash}
+-->`;
+
+test("list_issues filters the current page by label and live Stage and reports incomplete Stage reads", async () => {
+  const fetcher: typeof fetch = async input => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/issues")) {
+      return Response.json([{ ...issue(1), body: contractHeader }, issue(2), issue(3), issue(4),
+        { ...issue(5), pull_request: {} }], next);
+    }
+    const number = Number(url.pathname.split("/").at(-2));
+    if (number === 4) return new Response("unavailable", { status: 403 });
+    return Response.json([field(["draft", "ready", null][number - 1])]);
+  };
+  const options = { repo, label: " type:work-package ", stage: " draft ", page: 2 };
+  const f = fixture(fetcher, { issueStageField: () => "Workflow Stage" });
+  const { data } = read(await f.call("list_issues", options));
+  assert.deepEqual(Object.fromEntries(f.requests[0].searchParams), { state: "open", per_page: "20", page: "2", labels: "type:work-package" });
+  assert.equal(data.stageFilter, "draft");
+  assert.equal(data.pagination, "more");
+  assert.equal(data.filteredPullRequests, 1);
+  assert.equal(data.stageUnavailableCount, 1);
+  assert.deepEqual(data.items, [{ number: 1, url: `${web}/issues/1`, title: "Issue 1", state: "open", labels: ["type:task"],
+    author: "author", updatedAt, stage: "draft", contractHash: hash }]);
+  assert.equal(f.authorizations.length, 1);
+
+  const unconfigured = fixture(fetcher);
+  const { data: degraded } = read(await unconfigured.call("list_issues", options));
+  assert.equal(degraded.stageStatus, "unconfigured");
+  assert.deepEqual(degraded.items, []);
+  assert.equal(unconfigured.requests.length, 1);
+  for (const invalid of [{ stage: "draft\n" }, { stage: " ", label: "bug" }, { stage: "draft", includeStage: false },
+    { label: 123 }, { label: "bug", labels: ["bug"] }]) {
+    await assert.rejects(f.call("list_issues", { repo, ...invalid }));
+  }
+  assert.equal(f.authorizations.length, 1);
+});
+
 test("list_issues limits Stage concurrency, total requests and pagination per issue", async () => {
   const waveStarted = Promise.withResolvers<void>();
   const releaseWave = Promise.withResolvers<void>();
@@ -433,7 +475,9 @@ test("get_issue and get_pull_request enrich single objects and skip Stage for PR
     }
     const number = Number(path.split("/").at(-1));
     if (path.includes("/pulls/")) return Response.json({ ...issue(number), draft: false, merged: false });
-    return Response.json({ ...issue(number), ...(number === 4 && { pull_request: {} }) });
+    return Response.json({ ...issue(number), type: { name: "Task" },
+      body: number === 2 ? contractHeader.replace(hash, "0".repeat(63)) : contractHeader.replaceAll("\n", "\r\n"),
+      ...(number === 4 && { pull_request: {} }) });
   }, { issueStageField: () => "Workflow Stage" });
   for (const [number, stage] of [[1, "ready"], [2, null], [3, undefined], [4, undefined]] as const) {
     const { data } = read(await f.call("get_issue", { repo, number }));
@@ -441,6 +485,8 @@ test("get_issue and get_pull_request enrich single objects and skip Stage for PR
     assert.equal(data.updatedAt, updatedAt);
     assert.equal(data.stage, stage);
     assert.equal(data.stageStatus, number === 3 ? "unavailable" : undefined);
+    assert.equal(data.issueType, number === 4 ? undefined : "Task");
+    assert.equal(data.contractHash, number === 2 || number === 4 ? undefined : hash);
     if (number === 4) assert.equal(data.url, `${web}/pull/4`);
   }
   const { data: pr } = read(await f.call("get_pull_request", { repo, number: 4 }));

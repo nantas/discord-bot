@@ -3185,6 +3185,11 @@ test("issue-create callback delivers approval only for the current normalized dr
   const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: "c".repeat(40) }), () => []);
   const { transactionId: id } = await service.dispatch({ ...dialogueTurn(), channelId: "81" }, { repository: repository.fullName, targetRepository: sibling,
     action: "ISSUE_CREATE", summary: "Draft an issue. Include all the original context." });
+  // Simulate reopening an events database that predates the additive origin index.
+  f.bus.store.db.exec("DROP TABLE issue_origin_links");
+  f.reopen();
+  assert.equal(f.store.transaction(id)?.status, "queued");
+  assert.deepEqual(f.store.issueOrigins({ originTxId: id }), []);
   await f.runtime.processOnce();
   const token = f.launches.at(-1)!.token;
   const post = await http(context, f);
@@ -3225,19 +3230,56 @@ test("issue-create callback delivers approval only for the current normalized dr
   assert.deepEqual([editMapping.channel_id, editMapping.thread_id], ["81", null]);
   assert.equal((f.messages.at(-1)?.message.receipt as { issueCreate?: unknown }).issueCreate, undefined);
   await assert.rejects(f.runtime.discordReply(first.body.approvalId, 1, actor, { decision: "approve", evidence: "old-click" }), /approval_decision_conflict/);
-  const revised = await post("approvals", id, token, { ...input, requestId: "draft-2", draft: { ...draft, title: "Revised title" } });
+  const unchanged = await post("approvals", id, token, { ...input, requestId: "draft-unchanged" });
+  assert.deepEqual(unchanged, { status: 409, body: { error: "issue_draft_unchanged" } });
+  const unsafe = await post("approvals", id, token, { ...input, requestId: "draft-invalid", draft: { ...draft, initialStage: "draft\nready" } });
+  assert.equal(unsafe.status, 400);
+  const revised = await post("approvals", id, token, { ...input, requestId: "draft-2", draft: { ...draft, initialStage: "draft" } });
   assert.equal(revised.status, 200);
-  assert.notEqual(revised.body.draftHash, hash);
+  const revisedHash = createHash("sha256").update('{"body":"First line\\nSecond line","initialStage":"draft","labels":["bug","feature"],"title":"First title"}').digest("hex");
+  assert.equal(revised.body.draftHash, revisedHash);
+  await f.runtime.processOnce();
+  assert.match(JSON.stringify(cards.at(-1)), /初始阶段 draft/);
   const approval = f.store.approval(revised.body.approvalId)!;
   await f.runtime.discordReply(approval.approvalId, approval.version, actor, { decision: "approve", evidence: "approved-revision" });
   await f.runtime.processOnce();
   const last = f.messages.at(-1)?.message;
   assert.equal(last?.scope, "issue-create");
   assert.deepEqual((last?.receipt as { issueCreate?: unknown }).issueCreate, { approvalId: approval.approvalId, transactionId: id,
-    generation: approval.generation, version: approval.binding!.transactionVersion, targetRepository: sibling, draftHash: revised.body.draftHash });
+    generation: approval.generation, version: approval.binding!.transactionVersion, targetRepository: sibling,
+    draftHash: revised.body.draftHash, initialStage: "draft" });
   const newer = await post("approvals", id, token, { ...input, requestId: "draft-3", draft: { ...draft, title: "New direction" } });
   assert.equal(newer.status, 200);
   assert.equal(f.store.approval(approval.approvalId)?.invalidated, "issue_draft_superseded");
+  const subscribed = await post("subscriptions", id, token, { requestId: "subscribe-created", operation: "register",
+    object: { kind: "issue", number: 211 }, eventActions: [{ event: "issues", actions: ["closed"] }] });
+  assert.deepEqual(subscribed, { status: 403, body: { error: "subscription_object_out_of_scope" } });
+  await f.runtime.discordReply(newer.body.approvalId, 1, actor, { decision: "approve", evidence: "approved-newer" });
+  await f.runtime.processOnce();
+  for (const [index, { message }] of f.messages.entries()) {
+    if (message.type !== "approval-decision" && message.type !== "approval-invalidation") continue;
+    const ack = await post("deliveries/ack", id, token, { requestId: `ack-issue-approval-${index}`, approvalRequestId: message.requestId });
+    assert.equal(ack.status, 200, JSON.stringify(ack.body));
+  }
+  const issueUrl = `https://github.com/${sibling}/issues/211`;
+  const completion = { requestId: "complete-issue-create", status: "completed", phase: "Issue created", summary: "Approved draft created",
+    version: f.store.transaction(id)!.version,
+    handoff: { summary: "Created the issue", evidence: [
+      { label: "Created Issue", url: issueUrl }, { label: "Duplicate evidence", url: issueUrl },
+      { label: "Foreign Issue", url: `https://github.com/${extra}/issues/8` },
+      { label: "PR", url: `https://github.com/${sibling}/pull/9` },
+      { label: "External host", url: `https://github.com.example/${sibling}/issues/10` },
+      { label: "Issue comment", url: `https://github.com/${sibling}/issues/11#issuecomment-8` },
+    ] } };
+  const completed = await post("phase", id, token, completion);
+  assert.equal(completed.status, 200, JSON.stringify(completed.body));
+  assert.deepEqual(await post("phase", id, token, completion), completed);
+  const link = { originTxId: id, targetRepository: sibling, issueNumber: 211, approvalId: newer.body.approvalId, createdAt: f.now };
+  assert.deepEqual(f.store.issueOrigins({ originTxId: id }), [link]);
+  f.reopen();
+  assert.equal(f.store.transaction(id)?.status, "completed");
+  assert.deepEqual(f.store.issueOrigins({ targetRepository: sibling.toUpperCase(), issueNumber: 211 }), [link]);
+  assert.deepEqual(f.store.issueOrigins({ targetRepository: extra, issueNumber: 8 }), []);
   assert.equal(f.reads, 0, "Discord approvals never query a synthetic GitHub object number");
 });
 

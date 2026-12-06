@@ -754,7 +754,8 @@ export class DurableRuntime {
       const issue = approval.binding?.issue;
       if (issue && reply.decision === "approve") {
         reply = { ...reply, issueCreate: { approvalId: approval.approvalId, transactionId: tx.transactionId, generation: tx.generation,
-          version: approval.binding!.transactionVersion, targetRepository: issue.targetRepository, draftHash: issue.draftHash } };
+          version: approval.binding!.transactionVersion, targetRepository: issue.targetRepository, draftHash: issue.draftHash,
+          ...(issue.draft.initialStage !== undefined && { initialStage: issue.draft.initialStage }) } };
       }
       return this.store.recordDecision(approval, reply, eventTime);
     });

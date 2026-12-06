@@ -43,7 +43,7 @@ type CallbackEvidence = { ref?: ObjectRef; live?: Transaction["observed"]; versi
 function issueDraft(data: Record<string, unknown>): IssueDraftBinding {
   const value = jsonObject(data.draft);
   const targetRepository = text(data.targetRepository).toLowerCase();
-  if (!isRepositoryName(targetRepository) || !value || Object.keys(value).some(key => !["title", "body", "labels"].includes(key))) return bad();
+  if (!isRepositoryName(targetRepository) || !value || Object.keys(value).some(key => !["title", "body", "labels", "initialStage"].includes(key))) return bad();
   const title = text(value.title, 256).normalize("NFC").trim();
   const body = text(value.body, 48 * 1024).normalize("NFC").replace(/\r\n?/g, "\n").trim();
   if (/[\r\n\p{Cc}]/u.test(title)) return bad();
@@ -51,7 +51,9 @@ function issueDraft(data: Record<string, unknown>): IssueDraftBinding {
   if (inputLabels !== undefined && (!Array.isArray(inputLabels) || inputLabels.length > 50)) return bad();
   const labels = [...new Set((inputLabels ?? []).map(label => text(label, 50).normalize("NFC").trim()))].sort();
   if (labels.some(label => /\p{Cc}/u.test(label))) return bad();
-  const draft = { title, body, ...(labels.length ? { labels } : {}) };
+  const initialStage = value.initialStage === undefined ? undefined : text(value.initialStage, 64);
+  if (initialStage !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(initialStage)) return bad();
+  const draft = { title, body, ...(labels.length ? { labels } : {}), ...(initialStage !== undefined && { initialStage }) };
   return { targetRepository, draft, draftHash: createHash("sha256").update(canonical(draft)).digest("hex") };
 }
 

@@ -32,7 +32,9 @@ const issueListParameters = {
   ...listParameters,
   properties: {
     ...listProperties,
+    label: { type: "string", minLength: 1, maxLength: 100 },
     labels: { type: "array", maxItems: 10, items: { type: "string", minLength: 1, maxLength: 100 } },
+    stage: { type: "string", minLength: 1, maxLength: 100, description: "筛选当前页中组织 Stage 字段精确匹配的 Issue。" },
     includeStage: { type: "boolean", description: "默认读取工作流配置的组织 Stage 字段，可设为 false 跳过。" },
   },
 };
@@ -41,15 +43,21 @@ const descriptions = {
   get_issue: "读取指定 GitHub Issue 的状态、简介、标签和已配置的组织 Stage 字段。如果编号实际指向 PR，请用 get_pull_request 核实合并状态。",
   get_pull_request: "读取指定 GitHub Pull Request 的状态、是否为草稿、是否合并、标签和简介。",
   list_pull_request_files: `读取指定 GitHub Pull Request 的变更文件清单和统计，限首屏 ${filePageSize} 个文件，省略补丁和完整 diff。`,
-  list_issues: "分页查询 GitHub Issue，支持按状态和标签筛选，返回已配置的组织 Stage 字段。",
+  list_issues: "分页查询 GitHub Issue，支持按状态、标签和已配置的组织 Stage 筛选，返回可用的工作流契约哈希。",
   list_pull_requests: "分页查询 GitHub Pull Request，支持按状态筛选，返回草稿状态和标签。",
 };
 type ToolName = keyof typeof descriptions;
-type ListArgs = { repo: string; state: "open" | "closed" | "all"; page: number; perPage: number; labels?: string[]; includeStage?: boolean };
+type ListArgs = { repo: string; state: "open" | "closed" | "all"; page: number; perPage: number; labels?: string[]; includeStage?: boolean; stage?: string };
 type ObjectArgs = { repo: string; number: number };
 
 function record(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+}
+
+function contractHash(body: unknown) {
+  if (typeof body !== "string") return;
+  const header = /^\s*<!-- dwbonk-contract:v1\r?\nkind:[ \t]+[^\s<>][^\r\n<>]*\r?\nbase_sha:[ \t]+[a-fA-F0-9]{40}[ \t]*\r?\ncontract_hash:[ \t]+([a-fA-F0-9]{64})[ \t]*\r?\n[ \t]*-->/.exec(body);
+  return header?.[1];
 }
 
 function boundedInteger(value: unknown, maximum: number): value is number {
@@ -67,10 +75,11 @@ function parseArguments(args: unknown, parameters: typeof objectParameters | typ
     if (!boundedInteger(arg.number, Number.MAX_SAFE_INTEGER)) throw new Error("请提供正整数编号。");
     return { repo: repo.toLowerCase(), number: arg.number };
   }
-  const { state = "open", page = 1, perPage = 20, labels, includeStage } = arg;
+  const { state = "open", page = 1, perPage = 20, label, labels = label === undefined ? undefined : [label], includeStage, stage } = arg;
   if ((state !== "open" && state !== "closed" && state !== "all") || !boundedInteger(page, 100) || !boundedInteger(perPage, 30)
-    || (includeStage !== undefined && typeof includeStage !== "boolean")) {
-    throw new Error("请提供有效的状态、分页参数或 Stage 查询选项。");
+    || (includeStage !== undefined && typeof includeStage !== "boolean") || (label !== undefined && arg.labels !== undefined)
+    || (stage !== undefined && (typeof stage !== "string" || !stage.trim() || stage.length > 100 || /\p{Cc}/u.test(stage) || includeStage === false))) {
+    throw new Error("请提供有效的状态、标签、分页参数或 Stage 查询选项。");
   }
   let parsedLabels: string[] | undefined;
   if (labels !== undefined) {
@@ -84,7 +93,8 @@ function parseArguments(args: unknown, parameters: typeof objectParameters | typ
     }
   }
   return { repo: repo.toLowerCase(), state, page, perPage,
-    ...(parsedLabels !== undefined && { labels: parsedLabels }), ...(includeStage !== undefined && { includeStage }) };
+    ...(parsedLabels !== undefined && { labels: parsedLabels }), ...(includeStage !== undefined && { includeStage }),
+    ...(stage !== undefined && { stage: stage.trim() }) };
 }
 
 function toolResult(text: string, isError = false) {
@@ -243,19 +253,22 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
 
   function projectList(list: NonNullable<ReturnType<typeof validateList>>, args: ListArgs, isIssue: boolean, response: Response,
     base: string, stages: Awaited<ReturnType<typeof readStages>> | undefined, text: ProjectText) {
-    const { repo, state, page, perPage, labels } = args;
+    const { repo, state, page, perPage, labels, stage: stageFilter } = args;
     const { length, filteredPullRequests } = list;
     const items = [];
     for (const [index, item] of list.items.entries()) {
+      const stage = stages?.values[index];
+      if (stageFilter !== undefined && stage !== stageFilter) continue;
       const summary = itemSummary(item, base, !isIssue, text);
       if (!summary) return;
-      const stage = stages?.values[index];
-      items.push({ ...summary, stage: stage === null ? null : text(stage, 100) });
+      items.push({ ...summary, stage: stage === null ? null : text(stage, 100),
+        ...(isIssue && { contractHash: text(contractHash(item.raw.body), 64) }) });
     }
     return {
       repo, url: `${base}/${isIssue ? "issues" : "pulls"}`, state, page, perPage,
       pagination: pagination(hasNextPage(response) || length > perPage, length, perPage),
       ...(isIssue && { filteredPullRequests }), ...(labels?.length && { labels: labels.map(label => text(label, 100)) }),
+      ...(stageFilter !== undefined && { stageFilter: text(stageFilter, 100), ...(!stages && { stageStatus: "unconfigured" }) }),
       ...(stages && { stageField: text(stages.field, stages.field.length), stagesTruncated: stages.stagesTruncated,
         stageUnavailableCount: stages.stageUnavailableCount }), items,
     };
@@ -268,6 +281,7 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
     return {
       kind: isPull ? "pull_request" : "issue", ...summary, body: text(item.raw.body, 1_600),
       merged: name === "get_pull_request" ? item.raw.merged : undefined,
+      ...(!isPull && { issueType: text(record(item.raw.type)?.name, 100), contractHash: text(contractHash(item.raw.body), 64) }),
       ...(hasStage && (stage === undefined ? { stageStatus: "unavailable" } : { stage: stage === null ? null : text(stage, 100) })),
     };
   }
