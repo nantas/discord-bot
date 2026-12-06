@@ -29,6 +29,7 @@ export type ReviewClaim = ReviewRef & { reviewKey: string; transactionId: string
 
 type Cursor = { consumerId: string; persisted: number; acknowledged: number };
 export type MatchOutcome = "subscribed" | "unsubscribed" | "already_delivered" | "untrusted" | "stale" | "duplicate";
+export type StoredInboxEvent = EventIdentity & { snapshotEvent?: EventIdentity; snapshotIndependent?: boolean };
 export type InboxRow = {
   position: number; sequence: number | null; pointer: string; status: string; event: string | null; state: string | null;
   created_at: string | null; updated_at: string | null; match_outcome: MatchOutcome | null;
@@ -44,7 +45,7 @@ export type Subscription = Target & SubscriptionReceipt & {
 };
 export type IssueSnapshot = {
   repositoryId: number; repository: string; number: number; revision: number; fingerprint: string;
-  value: string | null; dueAt: number | null;
+  value: string | null; dueAt: number | null; close_revision: number | null;
 };
 
 type ReviewRow = { transactionId: string; reviewKey: string; status: "claimed" | "publishing" | "published"; receipt: string | null };
@@ -115,7 +116,7 @@ export class EventStore {
         ) STRICT;
         CREATE TABLE IF NOT EXISTS event_issue_snapshots (
           repositoryId INTEGER NOT NULL, repository TEXT NOT NULL, number INTEGER NOT NULL,
-          revision INTEGER NOT NULL DEFAULT 0, fingerprint TEXT NOT NULL DEFAULT '', value TEXT, dueAt INTEGER,
+          revision INTEGER NOT NULL DEFAULT 0, fingerprint TEXT NOT NULL DEFAULT '', value TEXT, dueAt INTEGER, close_revision INTEGER,
           PRIMARY KEY(repositoryId, number)
         ) STRICT;
       `);
@@ -133,6 +134,11 @@ export class EventStore {
                 WHERE status IN ('stale', 'duplicate', 'untrusted', 'object_gone', 'object_not_found')`);
             }
           }
+        }
+        if (!this.db.prepare("PRAGMA table_info(event_issue_snapshots)").all().some(({ name }) => name === "close_revision")) {
+          this.db.exec(`ALTER TABLE event_issue_snapshots ADD COLUMN close_revision INTEGER;
+            UPDATE event_issue_snapshots SET close_revision = revision
+            WHERE close_revision IS NULL AND value IS NOT NULL AND json_extract(value, '$.state') = 'closed';`);
         }
         const upgraded = !this.db.prepare("PRAGMA table_info(bucket_entry_outbox)").all().some(({ name }) => name === "repository");
         migrateBucketLedger(this.db);
@@ -279,7 +285,7 @@ export class EventStore {
       ORDER BY position LIMIT 100`).all(afterPosition, throughPosition) as InboxRow[];
   }
 
-  finish(row: InboxRow, status: string, outcome: MatchOutcome | null, event?: EventIdentity, state?: ObjectState): void {
+  finish(row: InboxRow, status: string, outcome: MatchOutcome | null, event?: StoredInboxEvent, state?: ObjectState): void {
     this.db.prepare(`UPDATE event_inbox SET status = ?, event = ?, state = ?, match_outcome = ?, updated_at = ?
       WHERE position = ? AND status = 'pending'`)
       .run(status, event ? JSON.stringify(event) : null, state ? JSON.stringify(state) : null, outcome, this.timestamp(), row.position);
@@ -399,6 +405,7 @@ export class EventStore {
       SELECT CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.eventKey') END AS webhookKey,
         CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.snapshotEvent.eventKey') END AS snapshotKey
       FROM event_inbox AS inbox WHERE inbox.status = 'processed' AND inbox.event IS NOT NULL
+        AND CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.snapshotIndependent') END IS NOT 1
     )
     SELECT 1 FROM inbox_keys AS inbox JOIN event_deliveries AS delivery
       ON (inbox.webhookKey = :eventKey AND delivery.eventKey = inbox.snapshotKey)
@@ -414,6 +421,7 @@ export class EventStore {
       JOIN event_deliveries AS delivery
         ON delivery.eventKey = CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.snapshotEvent.eventKey') END
       WHERE inbox.status = 'processed' AND inbox.event IS NOT NULL
+        AND CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.snapshotIndependent') END IS NOT 1
         AND CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.eventKey') END = ?
       LIMIT 1`).get(eventKey, eventKey);
   }
@@ -536,7 +544,13 @@ export class EventStore {
     return this.db.prepare("SELECT * FROM event_issue_snapshots WHERE dueAt <= ? ORDER BY dueAt").all(now) as IssueSnapshot[];
   }
 
-  snapshot(ref: ObjectRef, state: IssueState, dueAt: number): { revision: number; changed: boolean; baseline: boolean } {
+  issueCloseRevision(ref: ObjectRef): number | null {
+    const row = this.db.prepare("SELECT close_revision FROM event_issue_snapshots WHERE repositoryId = ? AND number = ?")
+      .get(ref.repository.id, ref.object.number) as Pick<IssueSnapshot, "close_revision"> | undefined;
+    return row?.close_revision ?? null;
+  }
+
+  snapshot(ref: ObjectRef, state: IssueState, dueAt: number) {
     const fingerprint = issueFingerprint(state);
     const row = this.db.prepare("SELECT * FROM event_issue_snapshots WHERE repositoryId = ? AND number = ?")
       .get(ref.repository.id, ref.object.number) as IssueSnapshot;
@@ -545,11 +559,15 @@ export class EventStore {
     if (previous && Date.parse(previous.updatedAt) > Date.parse(state.updatedAt)) throw new Error("stale_github_issue_snapshot");
     const changed = row.fingerprint !== fingerprint;
     const revision = row.revision + Number(changed);
-    this.db.prepare(`UPDATE event_issue_snapshots SET repository = ?, revision = ?, fingerprint = ?, value = ?, dueAt = ?
+    let closeRevision: number | null = null;
+    if (state.state === "closed") {
+      const sameClose = previous?.state === "closed" && previous.closedAt === state.closedAt;
+      closeRevision = sameClose ? row.close_revision ?? row.revision : revision;
+    }
+    this.db.prepare(`UPDATE event_issue_snapshots SET repository = ?, revision = ?, fingerprint = ?, value = ?, dueAt = ?, close_revision = ?
       WHERE repositoryId = ? AND number = ?`).run(ref.repository.fullName, revision, fingerprint, JSON.stringify(state),
-        state.state === "open" ? dueAt : null,
-        ref.repository.id, ref.object.number);
-    return { revision, changed, baseline };
+        state.state === "open" ? dueAt : null, closeRevision, ref.repository.id, ref.object.number);
+    return { revision, changed, baseline, isCloseRevision: closeRevision === revision };
   }
 
   queueSnapshot(ref: ObjectRef, state: IssueState, revision: number, now: number): void {

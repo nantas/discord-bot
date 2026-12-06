@@ -123,10 +123,11 @@ export function issueFingerprint(state: IssueState): string {
 
 export function isIssueTransition(pointer: EventPointer): boolean {
   return pointer.event === "issue_snapshot" || (pointer.event === "issues" &&
-    ["opened", "closed", "reopened", "labeled", "unlabeled", "typed", "untyped", "status_changed"].includes(pointer.action ?? ""));
+    ["opened", "closed", "reopened", "labeled", "unlabeled", "typed", "untyped", "status_changed",
+      "field_added", "field_updated", "field_removed"].includes(pointer.action ?? ""));
 }
 
-export function eventIdentity(pointer: EventPointer, state: ObjectState, issueRevision: number): EventIdentity {
+export function eventIdentity(pointer: EventPointer, state: ObjectState, issueRevision: number, isCloseRevision = true): EventIdentity {
   const { repository, object, event, action = "received", deliveryId } = pointer;
   let identity: (string | number | boolean | null)[];
   if (pointer.commentId) {
@@ -139,12 +140,11 @@ export function eventIdentity(pointer: EventPointer, state: ObjectState, issueRe
     else identity = [event, action, state.headSha, pointer.updatedAt ?? state.updatedAt];
   } else if (state.kind === "issue" && action === "closed" && event === "issues") {
     identity = ["issue-close", state.closedAt ?? pointer.updatedAt ?? deliveryId];
-  } else if (state.kind === "issue" && event === "issue_snapshot" && state.state === "closed" && state.closedAt) {
-    identity = ["issue-close", state.closedAt];
   } else if (state.kind === "issue" && event === "issues" && action === "reopened") {
     identity = ["issue-reopen", pointer.updatedAt ?? state.updatedAt];
   } else if (isIssueTransition(pointer)) {
-    identity = ["issue-state", issueRevision];
+    identity = state.kind === "issue" && state.state === "closed" && state.closedAt && isCloseRevision
+      ? ["issue-close", state.closedAt] : ["issue-state", issueRevision];
   } else {
     identity = [event, action, pointer.updatedAt ?? deliveryId];
   }

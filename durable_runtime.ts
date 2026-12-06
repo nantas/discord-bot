@@ -1237,7 +1237,9 @@ export class DurableRuntime {
 
   private isLifecycleEvent(pointer: EventPointer) {
     return (pointer.event === "pull_request" && ["closed", "synchronize", "reopened", "converted_to_draft"].includes(pointer.action ?? "")) ||
-      pointer.event === "issue_snapshot" || (pointer.event === "issues" && ["closed", "reopened", "edited", "labeled", "unlabeled", "typed", "untyped", "status_changed"].includes(pointer.action ?? ""));
+      pointer.event === "issue_snapshot" || (pointer.event === "issues" &&
+        ["closed", "reopened", "edited", "labeled", "unlabeled", "typed", "untyped", "status_changed",
+          "field_added", "field_updated", "field_removed"].includes(pointer.action ?? ""));
   }
 
   private async githubEvent(pointer: EventPointer, ref: ObjectRef, state: ObjectState, workflow: Workflow, signal?: AbortSignal) {

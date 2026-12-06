@@ -304,6 +304,8 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 4. 首次分派后，工作仓在执行外部副作用之前订阅已有对象。受信控制面可用 `DurableRuntime.bindReviewSession` 在 Issue 事务旁绑定已验证归属的 PR 审查会话，向该会话单独交付能力。审查会话先 `claim`，取得 `begin` 的 `publish` 许可后按当前 SHA 发布，正文带 `<!-- durable-review:<reviewKey> -->`。重试先查该标识和审查身份。提交 `receipt` 时控制面回读审查 ID、身份、SHA 和标识。新建 PR 一经获得编号立即订阅，随后按激活序号对账本地收件与 GitHub 当前状态，补齐创建和注册之间的空窗。补齐仅向已显式注册者投递，复用同一去重键。已订阅 PR 的工作仓对首个 head 自主发起独立审查，按仓、PR 与 SHA 同可能已开始的审查对账。执行角色与审查角色可以同时存在于同一事务，回调关联各自会话。规则明确事件所有者，每次变更只由持有事务锁的角色推进。
 5. 使用 GitHub 评论和 review 的不变 ID，PR head 与状态或关闭轮次，Issue 的已回源变更或有效路由状态转换构成语义键。晚到旧状态不覆盖更新事实。`pull_request.closed` 指针必须持久保留签名载荷原有的 `closed_at` 与 `merged`，连同 PR 身份绑定原关闭轮次。派发或收尾时回源比较当前状态与元组，只有当前关闭态与原轮次一致才可推进。PR 已重开或后来再次关闭时，旧轮次只记过期收据，即使这是其 Delivery 首次到达。晚到重投以已决记录吸收。新重开与历史订阅有明确代际，退订和完结后的合法新事件按配置重新路由。
 
+Issue 的 `status_changed` 和组织级原生 Issue Field 事件 `field_added`、`field_updated`、`field_removed` 按回源状态刷新快照。这些 Webhook 与轮询观察到同一状态修订时共用语义键。每轮关单的首次关闭态修订与 `issues.closed` 共用 `["issue-close", closedAt]`，同一轮关单后的字段变更使用各自的 `["issue-state", issueRevision]`。回源确认既有快照发生变化时，Webhook 同时匹配原始 action 和 `issue_snapshot/changed`。同一事务对同一变更同时命中两种订阅时，优先投递原始 Webhook。迟到的关单 Webhook 若同时观察到关单后的新修订，关单事件和新快照各自匹配订阅、回放与路由。
+
 ## Discord 与 GitHub 审批
 
 审批绑定事务、请求范围、对象或 head、审批组、版本及可选 `handoff`。人类决定支持四种兼容形态：`approve`、`reject`、`choice`（点击自定义 `HandoffOption` 按钮，附带命中的 `choice` 键）和 `reply`（开放式文本裁决，附带 `reason`）。
@@ -311,7 +313,7 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 - **Discord 按钮**：当 `handoff.options` 未提供时，消息附带原生 `Approve` / `Reject` 按钮（`custom_id: approval:<approve|reject>:<approvalId>:<version>`）；当 `handoff.options` 提供 1–4 项时，确定性代码按选项顺序生成对应按钮（长度不超过 100 字符时使用 `approval:choice:<approvalId>:<version>:<optionId>`，超出 Discord 100 字符 `custom_id` 上限时自动改用可逆压缩编码 `approval:c:<43位base64url>:<version>:<optionId>`，解析端严格校验 32 字节还原），决定生效或依据失效后禁用全部按钮。
 - **Discord 提及命令**：支持 `@bot approve <approvalId> [note]`、`@bot reject <approvalId> [reason]` 以及 `@bot reply <approvalId> <text>`。所有 Discord 入口均核对配置服务器和 `approverGroup.discordUserIds`，`choice` 同时核对选项存在于该审批冻结的 `handoff.options`。
 
-GitHub 原生动作经 Webhook、`relay/` 和 EventBus 进入本机。正式 PR review 对 `pr-review` 范围表达批准或拒绝，控制面回读 review ID、当前 SHA、提交时间、`githubUserIds` 和人类身份。PR 合并、关闭以及 Issue Stage 或生命周期变化用于收敛已失效的审批依据。GitHub 评论继续按订阅规则投递，正文没有审批指令语义。审批回读与订阅直投独立推进。
+GitHub 原生动作经 Webhook、`relay/` 和 EventBus 进入本机。正式 PR review 对 `pr-review` 范围表达批准或拒绝，控制面回读 review ID、当前 SHA、提交时间、`githubUserIds` 和人类身份。PR 合并、关闭及 Issue 生命周期事件均触发待决审批复核。Issue 的 `status_changed`、`field_added`、`field_updated`、`field_removed` 到达时立即回源复核，审批依据变化时记录失效。GitHub 评论继续按订阅规则投递，正文没有审批指令语义。审批回读与订阅直投独立推进。
 
 为兜底 Webhook 偶发超时丢投递，控制面对待决审批按所属仓库的 `reconcileSeconds` 周期回读实时对象与生命周期。绑定源对象生命周期的审批在对象消失、关闭、合并或冻结依据变化时原子记录失效，已合并 PR 记为 `pr_merged`。反馈草案审批核对事务版本、目标仓授权与冻结草案，独立于源 Issue 或 PR 的生命周期。`pr-review` 范围在对象仍开放且非 draft 时分页回读当前 `headSha` 的有权人类正式 review，按 `(submittedAt, reviewId)` 升序逐条复核，使用与 Webhook 相同的证据。轮询仅在事务仍为 `waiting-approval`、审批无收据且未失效、审批版本及审批和事务代际均与本轮快照一致时原子写入。任一条件失效后，本轮在远端读取返回时立即停止，不再读取后续候选，也不追加 `duplicate` 或 `conflict` 审计。实际迟到的 GitHub Webhook 仍按下述实时答复规则处理和审计。
 
