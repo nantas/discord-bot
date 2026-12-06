@@ -42,10 +42,11 @@
           "properties": {
             "kind": {"enum": ["issue", "pull_request"]},
             "number": {"type": "integer", "minimum": 1},
-            "headSha": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+            "headSha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "contractHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
           },
           "if": {"properties": {"kind": {"const": "pull_request"}}},
-          "then": {"required": ["headSha"]},
+          "then": {"required": ["headSha"], "not": {"required": ["contractHash"]}},
           "else": {"not": {"required": ["headSha"]}}
         },
         {
@@ -66,7 +67,10 @@
               }
             },
             "sourceMessageUrl": {"type": "string", "pattern": "^https://discord[.]com/channels/[1-9][0-9]*/[1-9][0-9]*/[1-9][0-9]*$"},
-            "protocolRevision": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+            "protocolRevision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "issueNumber": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+            "pullRequestNumber": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+            "parentTransactionId": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
           }
         }
       ]
@@ -118,6 +122,15 @@
       "then": {"properties": {"object": {"properties": {"kind": {"const": "discord_request"}}}}}
     },
     {
+      "if": {"properties": {"action": {"not": {"enum": ["EXEC", "CONSULT"]}}}},
+      "then": {"properties": {"object": {"not": {"required": ["issueNumber"]}}}}
+    },
+    {
+      "if": {"properties": {"action": {"const": "CONSULT"}}},
+      "then": {"properties": {"object": {"not": {"required": ["issueNumber", "pullRequestNumber"]}}}},
+      "else": {"properties": {"object": {"not": {"required": ["pullRequestNumber"]}}}}
+    },
+    {
       "if": {"properties": {"object": {"properties": {"kind": {"const": "issue"}}}}},
       "then": {
         "properties": {
@@ -146,9 +159,9 @@
 }
 ```
 
-首次派发固化 `route.configRevision`（单仓配置内容摘要）与 `description`。Issue 的 `route.issueStage` 记录实际选用的配置列。`matchKind: "matrix"` 记录命中行的非空 `issueType`，省略 `fallbackReason`。`matchKind: "fallback"` 则写 `issueType: null`，并用 `fallbackReason` 固化缺失主标签、冲突主标签、未知主标签或未知阶段。动作须与冻结配置的所选单元一致。PR 路由和 Discord 对话请求的 `route` 只记录配置摘要。重试复用同一信封。实时标签、状态及冻结范围变化用于复核资格。原依据失效时暂停并升级，新工作须重新授权和派发，已选剧本保持绑定。
+首次派发固化 `route.configRevision`（单仓配置内容摘要）与 `description`。Issue 的 `route.issueStage` 记录实际选用的配置列。读取到有效契约头时，`object.contractHash` 固化当时声明的 64 位小写摘要。没有有效契约头时省略该字段。`matchKind: "matrix"` 记录命中行的非空 `issueType`，省略 `fallbackReason`。`matchKind: "fallback"` 则写 `issueType: null`，并用 `fallbackReason` 固化缺失主标签、冲突主标签、未知主标签或未知阶段。动作须与冻结配置的所选单元一致。PR 路由和 Discord 对话请求的 `route` 只记录配置摘要。重试复用同一信封。实时标签、状态及冻结范围变化用于复核资格。原依据失效时暂停并升级，新工作须重新授权和派发，已选剧本保持绑定。
 
-`repository-policy` 的证据指向配置版本和已核验事实。它覆盖既定范围内的只读核查、独立审查，以及经目标仓审批组验证的 Discord `EXEC` 请求。经审批门放行的信封使用 `approval`，证据指向控制面持久化的批准收据。GitHub webhook 自动路由的 Issue `EXEC` 只选定写路径。实际写入前执行端独立回源核验 Issue 仍为 `open`、执行阶段合法、冻结范围完整，以及存在有权人对该 Issue 与范围的 Discord 或 GitHub 批准收据。首次领工还须核对 `ready` 和审批绑定的冻结范围版本。证据缺失、失效、关单或开闭与字段冲突均阻断写入并等待或升级。需要补批时使用 `escalate`，持久记录 `approval` 证据后从原事务继续。`CONSULT` 的主任务是只读分析，由控制面呈现结果。交付后如需新建工作流反馈 Issue，须单独获得草案批准。`REVIEW` 可用审查身份发布绑定审查 SHA 的原生 review。对话的 `REVIEW` 如需发布原生 review，同样须先核验目标 PR 和当前 head 并取得既有发布登记。
+`repository-policy` 的证据指向配置版本和已核验事实。它覆盖既定范围内的只读核查、独立审查，以及经目标仓审批组验证的 Discord `EXEC` 请求。经审批门放行的信封使用 `approval`，证据指向控制面持久化的批准收据。GitHub webhook 自动路由的 Issue `EXEC` 只选定写路径。实际写入前，执行端独立回源核验 Issue 仍为 `open`、执行阶段合法、冻结范围完整，且满足目标仓的写入授权。目标仓领域协议可将有权人在 GitHub 设置 `stage=ready` 作为对可校验冻结契约的开工授权。按该规则首次领工时，执行端核对冻结的 `route.issueStage` 与实时阶段均为 `ready`、派发的 `object.contractHash` 与线上 `contract_hash` 声明一致，并用目标仓工具重新校验冻结契约，无需重复发开工审批卡。沿用显式审批的工作流仍须核验有权人的 Discord 或 GitHub 批准收据及其绑定范围。证据缺失、失效、关单或开闭与字段冲突均阻断写入并等待或升级。需要补批时使用 `escalate`，持久记录 `approval` 证据后从原事务继续。`CONSULT` 的主任务是只读分析，由控制面呈现结果。交付后如需新建工作流反馈 Issue，须单独获得草案批准。`REVIEW` 可用审查身份发布绑定审查 SHA 的原生 review。对话的 `REVIEW` 如需发布原生 review，同样须先核验目标 PR 和当前 head 并取得既有发布登记。
 
 ## 对话派发与审批门禁
 
@@ -156,30 +169,37 @@
 
 | 动作 | 门禁与交付 |
 | --- | --- |
-| `CONSULT` / `REVIEW` | 直接派发目标仓 runner，无须前置审批。通过 `Handoff` 返回结论及可追溯引用。 |
-| `EXEC` | 目标工作流 `approverGroup` 中的请求者可直接派发，并携带控制面签发的明确授权收据。其他请求者须先经橙色审批卡批准其冻结范围。runner 在隔离 worktree 完成任务，通过目标仓检查并开 PR 交人审。GitHub webhook 自动路由的 Issue 保留 `stage=ready` 和既有写入门禁。 |
+| `CONSULT` | 明确仓与对象的仓内核查及推进建议自动委托给目标仓专家。可指定 `issueNumber` 或 `pullRequestNumber`，二者互斥。只读派发无需前置审批，通过 `Handoff` 返回结论及可追溯引用。 |
+| `REVIEW` | 直接派发目标仓 runner，无需前置审批。沿用原生审查目标和发布协议。 |
+| `EXEC` | 可传入正整数 `issueNumber`，并随目标仓、补充摘要和授权冻结到 `discord_request` 信封。目标工作流 `approverGroup` 中的请求者可直接派发，并携带控制面签发的明确授权收据。其他请求者须先经橙色审批卡批准其冻结范围。runner 在隔离 worktree 按目标仓剧本工作并回报结果，涉及代码改动时通过目标仓检查并开 PR 交人审。GitHub webhook 自动路由的 Issue 保留 `stage=ready` 和既有写入门禁。 |
 | `ISSUE_CREATE` | 无论由对话发起还是执行途中提出，同仓和跨仓都必须审核具体草案。跨仓优先派给已配置的目标兄弟仓工作流。目标仓 Agent 按其规范起草完整 Issue，写操作等待橙色审批卡的批准。 |
 | 阻塞事务 `reconciled` 恢复 | `propose_tx_recovery` 生成绑定阻塞事务版本、代际和待对账副作用的提案。橙色卡前置审批必需，由控制面核验有权人的决定后签发人工对账收据，再按事务恢复协议推进。模型和工作仓不能签发该收据。 |
 
+每个人类回合最多调用 `dispatch_repo_task` 两次。回合恢复沿用已登记的调用身份及额度，超限返回 `dispatch_turn_limit`。盘点、状态、流程及可核实事实由控制面直答。控制面可用 `read_github_body` 和 `list_issue_comments` 补读正文及讨论。GitHub 查询、总账和已投影交接是控制面回答事实的依据，依赖仓内代码、设计或决策记录的结论交给 `CONSULT`。 [只读工具与路由边界](system-architecture.md#只读历史检索与控制面工具)
+
+同仓、同类型和编号的活跃 `CONSULT` 可跨 GitHub Webhook 和 Discord 来源复用。后到的 Webhook 路由关联已有咨询后结算。后到的 Discord 派发返回已有事务 ID、状态和 `reused: true`。同对象有活跃非咨询事务时仍可创建独立的 `CONSULT`，派发结果携带 `activeExecution` 的事务 ID、动作、状态及 Phase。咨询在独立的受信工作树检视配置的基线，配置远端分支时使用远端基线。
+
+回复咨询卡追问时，`resolveReplyTargetContext` 投影带字节上限的脱敏交接，包括标题、摘要、下一步、选项及可引用的证据链接。续派 `CONSULT` 或转 `EXEC`、`ISSUE_CREATE` 时可传 `parentTransactionId`。已有 Issue 的 `issueNumber` 只用于 `CONSULT` 和 `EXEC`。`ISSUE_CREATE` 通过 `parentTransactionId` 继承交接，可指定 `targetRepository` 起草新 Issue。工具的 `pullRequestNumber` 只用于 `CONSULT` 和 `REVIEW`。控制面核对该 ID 指向频道授权仓内有可继承上下文的事务。对象编号和前序事务 ID 参与派发去重。启动 runner 时读取前序事务按版本确定的最新 `phase_handoffs`，缺少交接时使用事务摘要。脱敏结果以 `parentHandoff` 注入派发数据或现有 `EXEC` 的补充投递，沿用新动作本身的审批门禁。
+
 Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-create"`）提交，携带 `targetRepository`、完整草案和卡片预览所需的 `Handoff`。控制面用提出建单请求的工作流 `allowedIssueTargetRepos` 校验目标仓。转派时保留该请求来源和目标授权，禁止借转派扩大范围。控制面规范化草案并固化哈希、目标、版本及当前事务绑定，生成带预览的橙色卡。人类可以批准、拒绝或从显式审批入口回复修改意见。修改后重新提交草案和哈希，旧批准不能授权新内容。只有显式批准后控制面才把绑定目标及草案哈希的收据交回 repo Agent。Agent 校验收据并对账外部写入，创建获批的 Issue，再通过 `Handoff.evidence` 返回真实 URL。草案可携带 `initialStage`，允许 1–64 个 ASCII 字母、数字、下划线或连字符，且首字符须为字母或数字。该字段进入草案哈希、审批卡及批准收据。省略该字段的草案沿用原哈希格式。 [#34 决策](https://github.com/nantas/discord-bot/issues/34#issuecomment-7434108496)
 
-`execution` 和 `review` 主会话均可在 `EXEC`、`CONSULT` 或 `REVIEW` 主交付完成后提交反馈草案。反馈审批绑定当前事务、配置、目标仓和草案，源 Issue 或 PR 的生命周期变化不改变该草案的授权范围。批准、拒绝或修改意见都投递给原会话。批准后由该会话用原角色的 GitHub App 身份建单。拒绝后原会话跳过建单，照常提交 `completed` 和主交付。收到修改意见时先确认接收，再用新请求 ID 提交修改后的草案，直到收到决议。
+`execution` 和 `review` 主会话均可在 `EXEC`、`CONSULT` 或 `REVIEW` 主交付完成后提交反馈草案。反馈审批绑定当前事务、配置、目标仓和草案，源 Issue 或 PR 的生命周期变化不改变该草案的授权范围。批准、拒绝或修改意见都投递给原会话。批准后由该会话用原角色的 GitHub App 身份建单。拒绝后原会话跳过建单，照常提交 `completed` 和主交付。`CONSULT` 主会话只能就反馈草案申请 `issue-create` 审批。该会话登记建单副作用时须使用 `work:<transactionId>:issue-create`，也可加 `:<approvalId>` 绑定具体批准。登记新副作用须有当前代际已消费且仍有效的批准收据。收到修改意见时先确认接收，再用新请求 ID 提交修改后的草案，直到收到决议。
 
-完成回调提交同一批准目标仓的 Issue URL（`https://github.com/owner/repo/issues/123`）时，控制面把该事务、Issue 编号、批准 ID 和时间写入 `issue_origin_links`，可按事务或 Issue 反查。每个仓使用最近一份匹配且已消费的有效批准收据。仅因 runner 换代而失效的旧批准，在原会话已确认收到决议时仍可用于来源关联。证据应只包含一个可归属的目标 Issue URL，原事务的 GitHub Issue 不计入候选。该索引记录 Agent 回报的证据，无需 GitHub 对象订阅。
+完成回调提交同一批准目标仓的 Issue URL（`https://github.com/owner/repo/issues/123`）时，控制面把该事务、Issue 编号、批准 ID 和时间写入 `issue_origin_links`，可按事务或 Issue 反查。每个仓使用最近一份匹配且已消费的有效批准收据。旧草案被新草案替换或 runner 换代时，原写入授权失效。原会话已经持久确认收到批准决定时，该收据仍可用于来源关联。证据应只包含一个可归属的目标 Issue URL，原事务的 GitHub Issue 不计入候选。该索引记录 Agent 回报的证据，无需 GitHub 对象订阅。
+
+`ISSUE_CREATE` 的完成交接须携带按来源索引的同一规则匹配已消费批准收据的唯一 `https://github.com/<owner>/<repo>/issues/<number>`。收到 Discord 呈现回执且持久化卡片时，控制面为该消息登记规范仓名和 Issue 编号。Reply 根据实际频道和消息 ID 读取映射，校验新建 Issue 所属仓仍在当前频道 `allowedRepos` 内。对话在处理明确的补充或修订请求时使用该仓和编号，工具层复核 Reply 目标与派发参数。 [#53](https://github.com/nantas/discord-bot/issues/53)
+
+带 Issue 编号的 `EXEC` 在一次 SQLite 提交中检查同仓、同编号的未完成非 `CONSULT` 事务并登记结果。命中时返回目标事务 ID 和 `EXEC` 动作，优先汇入已有 `EXEC`，由目标事务的主会话接收。审批组成员的补充直接入持久投递队列。其他成员收到绑定该目标事务、代际及补充范围的橙卡，仅显式批准才入队。单条补充审批独立于原事务当前阶段的审批。原事务完成或换代会使尚待批准的提案失效。如果目标事务还在等待首次派发审批，控制面返回可重试错误 `issue_dispatch_pending_approval`，补充请求可在原审批处理后重新提交。未命中时沿表中的 `EXEC` 门禁派发目标仓 Lead。随后到达的同 Issue GitHub `EXEC` 路由保留待处理状态，在 Discord 事务结束后按实时对象重新校验。
+
+已放行的补充复用 `event-delivery` 消息，`supplement` 字段携带冻结的 Discord `EXEC` 信封。工作仓按 `deliveryRequestId` 去重，并在持久接收后用 `/v1/callbacks/deliveries/ack` 确认。控制面在投递前复核当前授权、目标仓和会话绑定。原事务须确认待投递的补充后才能提交完成。补充给工作仓提供新的请求范围，既有事务的动作、写入门禁和人工权限仍由原信封和目标仓剧本约束。
 
 ### Discord 工单查询
 
 `get_issue` 查询实时标签、可用的原生 `issueType` 和组织 `stage`。`list_issues` 支持 `state`（默认 `open`）、单个 `label` 或已有的 `labels` 列表，以及页码和每页条数。配置了组织阶段字段的仓库可以用 `stage` 精确筛选当前页。查询复用频道仓库白名单和回合配额。人类可打开返回的 GitHub Issue 链接修改阶段。
 
-两个工具仅从正文顶部前导区内唯一的 v1 契约头读取 `contractHash`，并将 64 位十六进制哈希统一为小写。前导区允许空白、Agent 来源标记 `pi-agent-turn` 和 `pi-provenance`，以及紧随来源标记的引用横幅。普通正文、标题或代码块开始时结束解析。契约头要求 `kind`、`base_sha`、`contract_hash` 三项，可附加单行非空且不含尖括号的 `source_ref`。字段顺序任意，出现重复字段或未知字段时省略 `contractHash`。
+派发和查询共用同一契约头读取规则。唯一的 v1 契约头须在正文顶部，前面可有空行、成对的 `pi-agent-turn` 与 `pi-provenance` 来源标记，以及紧随来源标记的授权引用横幅。来源注释内可有普通尖括号，闭合符须位于行尾且内容中不得有注释界符。扫描整篇正文时跳过围栏和缩进代码块，发现第二个契约头即省略 `contractHash`。
 
-```html
-<!-- dwbonk-contract:v1
-kind: work-package
-base_sha: <40-hex>
-contract_hash: <64-hex>
--->
-```
+契约头可用 `<!-- contract:v1`，也可在 `contract` 前加小写短横线标识作为前缀。开头、字段和闭合行均从行首开始，每个字段用冒号加一个空格分隔。`kind` 是小写标识，须以字母开头，其余字符可用小写字母、数字或短横线。`base_sha` 与 `contract_hash` 分别为 40 位和 64 位小写十六进制。可选 `source_ref` 非空且独占一行，允许普通尖括号，禁止 `<!--` 和 `-->`。字段顺序不限，重复或未知字段会使契约头无效。控制面读取声明的哈希，执行端按目标仓协议回源重算。
 
 ## 通用人机交接数据结构（`Handoff` v1.1）
 
@@ -300,8 +320,9 @@ GitHub 原生动作经 Webhook、`relay/` 和 EventBus 进入本机。正式 PR 
 ## 单事务串行与故障恢复
 
 - 每个事务有持久队列和一个带租约、心跳、`generation` 的锁。持锁应用回调时，再核验排队记录的来源角色、已认证的会话代际、当前绑定和操作权限。旧代待应用记录隔离留审计，由受信恢复方逐项显式对账后才可继承。未经对账的旧进度不能覆盖当前 Phase，接收确认不能跨角色。外部写入前核对代际、身份和对象状态。不同事务使用独立受信 worktree。
-- 订阅命中后按本机运行记录、会话探测和 checkpoint 判定去向。临时离线保留绑定并退避。确认原终端退出时，新建 `hc` 终端，优先以 `pi --session <id>` 续接原 Pi session，保留事务、代际和请求 ID。原 session 丢失时，以冻结信封、Issue 或 PR 链接和已提交 checkpoint 启动新 Pi session，在同一 SQLite 事务内递增 `generation`、撤销旧能力并更新会话、订阅和未确认投递绑定。`hc` 连接不可用时立即停止恢复并向 Discord 报告阻塞。
-- 缺少可用 checkpoint、旧 runner 状态不明或无法安全接管时，保留事件与原匹配，显示「等待恢复」。本机操作者通过回调监听端口的 `POST /v1/operator/transactions/retry` 提交 `transactionId`、当前 `generation`、`version` 和 `evidence`。配置 `web.operatorSecretRef` 后，该端点接受其对应的 Bearer 凭据。操作员凭据必须与 `web.secretRef` 对应的只读 viewer 凭据不同。带 `reconciled` 的恢复须先通过橙色卡审批并关联控制面签发的人工收据。操作员 Bearer 凭据仅验证调用身份。`reconciled` 是 JSON 对象，键为当前事务未结算的副作用 `key`，值为控制面签发的核实收据字符串。键和值均须包含非空白字符且不得含 NUL，长度上限分别为 256 和 8,000 个 UTF-16 代码单元，不符合时返回 `400 invalid_callback`。此映射只接受 `work` 和 `runner-launch` 类型的副作用。任何一项校验失败时整批回滚。审计记录保留操作身份、原阻塞状态及已对账收据。审查发布结果未知时，先按配置 App、仓、PR、SHA 和标识查询 GitHub。已发布则落盘实际 review ID，确认未发布且旧发布会话已停止才释放认领。等待审批的会话保留租约和投递绑定，审批决议在重新取得执行并发名额后推进。
+- `CONSULT` 和其他事务共用全局执行槽位，咨询同时最多占 `Math.max(1, maxConcurrentTransactions - 1)` 个槽位。只读咨询遇到工作树或入口 Skill 不可用、启动失败，或 runner 在提交完成前退出时，控制面完成事务并释放租约。升级前停在 `waiting-human` 的咨询也会走此终结流程，新咨询可立即派发。已分配资源进入回收流程。启动结果未知时，同一提交结算启动意图，并按冻结终端名与工作区登记回收任务。确认终端身份后沿用 Herdr 回收校验和工作树占用检查。持久 `Handoff` 以灰色知会卡报告失败原因和重新咨询指引。
+- 订阅命中后按本机运行记录、会话探测和 checkpoint 判定去向。临时离线保留绑定并退避。确认原终端退出时，新建 `hc` 终端，优先以 `pi --session <id>` 续接原 Pi session，保留事务、代际和请求 ID。原 session 丢失时，以冻结信封、Issue 或 PR 链接和已提交 checkpoint 启动新 Pi session，在同一 SQLite 事务内递增 `generation`、撤销旧能力并更新会话、订阅和未确认投递绑定。`hc` 连接不可用时立即停止恢复。只读咨询按失败终结协议呈现，写事务向 Discord 报告阻塞。
+- 对需恢复的执行或审查事务，缺少可用 checkpoint、旧 runner 状态不明或无法安全接管时，保留事件与原匹配，显示「等待恢复」。本机操作者通过回调监听端口的 `POST /v1/operator/transactions/retry` 提交 `transactionId`、当前 `generation`、`version` 和 `evidence`。配置 `web.operatorSecretRef` 后，该端点接受其对应的 Bearer 凭据。操作员凭据必须与 `web.secretRef` 对应的只读 viewer 凭据不同。带 `reconciled` 的恢复须先通过橙色卡审批并关联控制面签发的人工收据。操作员 Bearer 凭据仅验证调用身份。`reconciled` 是 JSON 对象，键为当前事务未结算的副作用 `key`，值为控制面签发的核实收据字符串。键和值均须包含非空白字符且不得含 NUL，长度上限分别为 256 和 8,000 个 UTF-16 代码单元，不符合时返回 `400 invalid_callback`。此映射只接受 `work` 和 `runner-launch` 类型的副作用。任何一项校验失败时整批回滚。审计记录保留操作身份、原阻塞状态及已对账收据。审查发布结果未知时，先按配置 App、仓、PR、SHA 和标识查询 GitHub。已发布则落盘实际 review ID，确认未发布且旧发布会话已停止才释放认领。等待审批的会话保留租约和投递绑定，审批决议在重新取得执行并发名额后推进。
 - 调用 `hc`、GitHub 或 Discord 前持久化副作用意图、稳定请求 ID 和对账线索。超时先查原会话、对象、head、review 记录或发送回执，再从已提交 checkpoint 继续。新 owner 接手前确认旧 runner 已失效，防止并发重复写入。已证明安全或有幂等保证的动作才重放。无法判明结果时保留原事务并 `escalate`，禁止盲重发。
 - 重启恢复本地收件、未确认投递、待决审批和未完事务。已接收事件即使 ACK 丢失也由 Delivery 吸收。已结束事务移出 Active Ledger，历史收据仍服务去重。Pi Durable 会话恢复和外部执行工具恢复各自通过持久证据关联。 [运行时与恢复边界](repo://my-wiki/20-synthesis/design-docs/durable-agents/architecture/runtime-model.md)
 

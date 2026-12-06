@@ -103,7 +103,7 @@ async function fixture(t: TestContext, ask = false) {
   function pointer(deliveryId: string, object: ObjectRef = ref) {
     return { ...object, event: "issues", action: "opened", receivedAt: eventTime, deliveryId };
   }
-  function intent(action: "CONSULT" | "NOTIFY", deliveryId = `delivery-${action}`) {
+  function intent(action: "CONSULT" | "EXEC" | "NOTIFY", deliveryId = `delivery-${action}`) {
     const input = pointer(deliveryId);
     const event = { ...eventIdentity(input, issue, 1), eventKey: deliveryId };
     const decision = { ...routeIssue(workflow, issue), action, description: "Review the fixture" };
@@ -184,7 +184,7 @@ test("all route actions write one summary per committed delivery", async (t) => 
 
 test("real lifecycle commits write scoped entries and leave heartbeats and standalone ask outside Buckets", async (t) => {
   const f = await fixture(t, true);
-  const route = f.intent("CONSULT");
+  const route = f.intent("EXEC");
   f.bus.store.route(route);
   await f.bus.processOnce();
   await f.runtime.processOnce();

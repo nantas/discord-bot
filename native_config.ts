@@ -58,6 +58,7 @@ type ControlPlane = {
     approvalTimeoutSeconds?: number;
   };
   relayTransport: "sse" | "long-poll";
+  objectReconcileSeconds?: number;
 };
 
 type IssueAction = "CONSULT" | "EXEC" | "NOTIFY" | "SILENT";
@@ -340,6 +341,7 @@ export function readNativeConfig(path: string) {
   if (new Set(trustedRoots).size !== trustedRoots.length) invalid("实例 trustedRoots", "包含重复的真实路径");
   const globalFile = readLayerFile(instance.globalConfig, "全局配置");
   const global = parseLayer<ControlPlane>(globalFile.text, "control-plane", "全局配置");
+  global.objectReconcileSeconds ??= 900;
   validateControlPlane(global);
   for (const alias of Object.keys(global.channels ?? {})) {
     if (!Object.hasOwn(instance.discord.channelIds, alias)) throw new Error(`全局配置引用未知 Discord 频道别名：${alias}`);

@@ -72,6 +72,25 @@ export function waitingReasonText(reason: string | null) {
   return Object.hasOwn(reasons, code) ? reasons[code] : "事务需要人工恢复。请查看技术详情，核实最后一次操作的收据后重试。";
 }
 
+export const consultFailurePhase = "咨询失败";
+
+export function consultFailureSummary(reason: string) {
+  const code = reason.split(":", 1)[0];
+  const failure: Record<string, string> = {
+    worktree_unavailable: "事务工作树不可用。请检查受信路径、远端分支和访问权限。",
+    runner_crash_limit: "运行器连续退出。请检查运行日志。",
+    runner_exited: "运行器在提交结果前退出。请检查运行日志。",
+    hc_unavailable: "无法连接 Herdr。请检查本机服务和登录会话。",
+    runner_launch_unknown: "运行器启动结果未确认。请检查运行日志。",
+    runner_status_unknown: "无法确认运行器状态。请检查运行日志。",
+    dispatch_failed: "运行器启动失败。请检查运行日志。",
+    workflow_binding_changed: "工作流绑定已变更。请检查仓库和工作流配置。",
+    dispatch_object_changed: "GitHub 对象已变更。请核对最新状态。",
+    dispatch_object_unavailable: "无法读取 GitHub 对象。请检查对象及仓库权限。",
+  };
+  return `只读咨询已结束。${Object.hasOwn(failure, code) ? failure[code] : "请检查事务详情及运行日志。"}处理后可在频道发起新的咨询。`;
+}
+
 export function plainText(value: string, max: number) {
   return Array.from(value.replace(/\s+/g, " ").trim()).slice(0, max).join("");
 }

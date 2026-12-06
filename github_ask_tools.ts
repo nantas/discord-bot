@@ -2,6 +2,7 @@ import { withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 import { cancelGitHubBody, fetchGitHubResponse, githubHeaders, githubText, readGitHubJson, type GitHubRestOptions } from "./github_rest.ts";
+import { readIssueContractHash } from "./issue_contract.ts";
 
 const outputByteLimit = 24 * 1024;
 const filePageSize = 10;
@@ -20,6 +21,20 @@ const repoParameter = { type: "string", description: "当前频道订阅的 owne
 const objectParameters = {
   type: "object", additionalProperties: false, required: ["repo", "number"],
   properties: { repo: repoParameter, number: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER } },
+};
+const bodyParameters = {
+  ...objectParameters, required: ["repo", "kind", "number"], properties: {
+    ...objectParameters.properties, kind: { enum: ["issue", "pull_request"] },
+    offset: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, default: 0 },
+    maxChars: { type: "integer", minimum: 1, maximum: 12_000, default: 12_000 },
+  },
+};
+const commentParameters = {
+  ...objectParameters, properties: {
+    ...objectParameters.properties,
+    page: { type: "integer", minimum: 1, maximum: 100, default: 1 },
+    perPage: { type: "integer", minimum: 1, maximum: 20, default: 10 },
+  },
 };
 const listProperties = {
   repo: repoParameter,
@@ -42,6 +57,8 @@ const issueListParameters = {
 const descriptions = {
   get_issue: "读取指定 GitHub Issue 的状态、简介、标签和已配置的组织 Stage 字段。如果编号实际指向 PR，请用 get_pull_request 核实合并状态。",
   get_pull_request: "读取指定 GitHub Pull Request 的状态、是否为草稿、是否合并、标签和简介。",
+  read_github_body: "分段读取 Issue 或 PR 脱敏后的正文，不查询 Stage。使用返回的 nextOffset 继续读取。",
+  list_issue_comments: "分页读取 Issue 或 PR 的讨论评论（不含行内审查评论）。如有输出裁剪，可减小 perPage 重新分页。",
   list_pull_request_files: `读取指定 GitHub Pull Request 的变更文件清单和统计，限首屏 ${filePageSize} 个文件，省略补丁和完整 diff。`,
   list_issues: "分页查询 GitHub Issue，支持按状态、标签和已配置的组织 Stage 筛选，返回可用的工作流契约哈希。",
   list_pull_requests: "分页查询 GitHub Pull Request，支持按状态筛选，返回草稿状态和标签。",
@@ -54,52 +71,35 @@ function record(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
 }
 
-function contractHash(body: unknown) {
-  if (typeof body !== "string") return;
-  const lines = body.split(/\r\n?|\n/);
-  let hash: string | undefined;
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index];
-    if (!line.trim() || /^ {0,3}<!-- pi-agent-turn -->[ \t]*$/.test(line)) continue;
-    if (/^ {0,3}<!-- pi-provenance: [^<>]+ -->[ \t]*$/.test(line)) {
-      // The identity formatter separates the metadata and optional quote banner with a blank line.
-      while (lines[index + 1]?.trim() === "") index++;
-      while (/^ {0,3}> /.test(lines[index + 1] ?? "")) index++;
-      continue;
-    }
-    if (!/^ {0,3}<!-- dwbonk-contract:v1[ \t]*$/.test(line)) break;
-    if (hash !== undefined) return;
-    const fields = new Map<string, string>();
-    for (index++; index < lines.length && !/^[ \t]*-->[ \t]*$/.test(lines[index]); index++) {
-      const field = /^(kind|base_sha|contract_hash|source_ref):[ \t]+([^\s<>][^<>\u2028\u2029]*)$/.exec(lines[index]);
-      if (!field || fields.has(field[1])) return;
-      const name = field[1];
-      const value = field[2].trimEnd();
-      if ((name === "base_sha" && !/^[a-f\d]{40}$/i.test(value))
-        || (name === "contract_hash" && !/^[a-f\d]{64}$/i.test(value))) return;
-      fields.set(name, value);
-    }
-    if (index === lines.length || !fields.has("kind") || !fields.has("base_sha")) return;
-    hash = fields.get("contract_hash")?.toLowerCase();
-    if (!hash) return;
-  }
-  return hash;
-}
-
 function boundedInteger(value: unknown, maximum: number): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= maximum;
 }
 
-function parseArguments(args: unknown, parameters: typeof objectParameters | typeof listParameters, isList: boolean): ObjectArgs | ListArgs {
+type BodyArgs = ObjectArgs & { kind: "issue" | "pull_request"; offset: number; maxChars: number };
+type CommentArgs = ObjectArgs & { page: number; perPage: number };
+
+function parseArguments(args: unknown, parameters: typeof objectParameters | typeof listParameters, name: ToolName): ObjectArgs | ListArgs | BodyArgs | CommentArgs {
   const arg = record(args);
   const repo = arg?.repo;
   if (!arg || typeof repo !== "string" || repo.length > repoLengthLimit || !repoPattern.test(repo) || /\/\.{1,2}$/.test(repo)
     || repo.trim() !== repo || Object.keys(arg).some(key => !Object.hasOwn(parameters.properties, key))) {
     throw new Error("请提供 owner/repo 格式的订阅仓库和有效查询参数。");
   }
-  if (!isList) {
+  if (name !== "list_issues" && name !== "list_pull_requests") {
     if (!boundedInteger(arg.number, Number.MAX_SAFE_INTEGER)) throw new Error("请提供正整数编号。");
-    return { repo: repo.toLowerCase(), number: arg.number };
+    const object = { repo: repo.toLowerCase(), number: arg.number };
+    if (name === "read_github_body") {
+      const { kind, offset = 0, maxChars = 12_000 } = arg;
+      if ((kind !== "issue" && kind !== "pull_request") || (offset !== 0 && !boundedInteger(offset, Number.MAX_SAFE_INTEGER)) ||
+        !boundedInteger(maxChars, 12_000)) throw new Error("请提供有效的对象类型、正文偏移量和长度。");
+      return { ...object, kind, offset, maxChars };
+    }
+    if (name === "list_issue_comments") {
+      const { page = 1, perPage = 10 } = arg;
+      if (!boundedInteger(page, 100) || !boundedInteger(perPage, 20)) throw new Error("请提供有效的评论分页参数。");
+      return { ...object, page, perPage };
+    }
+    return object;
   }
   const { state = "open", page = 1, perPage = 20, label, labels = label === undefined ? undefined : [label], includeStage, stage } = arg;
   if ((state !== "open" && state !== "closed" && state !== "all") || !boundedInteger(page, 100) || !boundedInteger(perPage, 30)
@@ -177,14 +177,32 @@ function validateList(payload: unknown, perPage: number, isIssue: boolean) {
   return { items, filteredPullRequests, length: payload.length };
 }
 
+function insideSurrogatePair(body: string, offset: number) {
+  // githubText has already made the entire body well-formed.
+  const unit = body.charCodeAt(offset);
+  return unit >= 0xdc00 && unit <= 0xdfff;
+}
+
+function bodySlice(body: string, offset: number, length: number) {
+  let end = offset + length;
+  if (length > 0 && insideSurrogatePair(body, end)) end += length === 1 ? 1 : -1;
+  return body.slice(offset, end).toWellFormed();
+}
+
+function projectBody(fullBody: string, limit: number) {
+  const body = bodySlice(fullBody, 0, limit);
+  return { body, bodyLength: fullBody.length, bodyTruncated: body.length < fullBody.length };
+}
+
 export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: AbortSignal, secrets: BucketSecrets,
   { token, fetcher = fetch, issueStageField }: GitHubAskOptions = {}) {
   const headers = githubHeaders(token);
   type ProjectText = (value: unknown, limit: number) => string | undefined;
   const encode = (value: object, activeSecrets: readonly string[]) => {
     // Redact individual values before JSON escaping so redaction cannot change the JSON structure.
-    const serialized = JSON.stringify(value, (_key, entry: unknown) => {
-      if (typeof entry !== "string") return entry;
+    const serialized = JSON.stringify(value, (key, entry: unknown) => {
+      // Body slices are already redacted in full. Keep the emitted lengths and offsets stable.
+      if (key === "body" || typeof entry !== "string") return entry;
       const redacted = redactBucketText(entry, activeSecrets);
       return token ? redacted.replaceAll(token, "[已隐藏]") : redacted;
     });
@@ -288,7 +306,7 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
       const summary = itemSummary(item, base, !isIssue, text);
       if (!summary) return;
       items.push({ ...summary, stage: stage === null ? null : text(stage, 100),
-        ...(isIssue && { contractHash: text(contractHash(item.raw.body), 64) }) });
+        ...(isIssue && { contractHash: text(readIssueContractHash(item.raw.body), 64) }) });
     }
     return {
       repo, url: `${base}/${isIssue ? "issues" : "pulls"}`, state, page, perPage,
@@ -300,38 +318,72 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
     };
   }
 
-  function projectObject(item: ValidatedItem, name: ToolName, base: string, isPull: boolean, hasStage: boolean,
-    stage: string | null | undefined, text: ProjectText) {
+  function encodeObject(item: ValidatedItem, name: ToolName, base: string, isPull: boolean, hasStage: boolean,
+    stage: string | null | undefined, text: ProjectText, activeSecrets: readonly string[]) {
     const summary = itemSummary(item, base, isPull, text);
     if (!summary) return;
-    return {
-      kind: isPull ? "pull_request" : "issue", ...summary, body: text(item.raw.body, 1_600),
-      merged: name === "get_pull_request" ? item.raw.merged : undefined,
-      ...(!isPull && { issueType: text(record(item.raw.type)?.name, 100), contractHash: text(contractHash(item.raw.body), 64) }),
-      ...(hasStage && (stage === undefined ? { stageStatus: "unavailable" } : { stage: stage === null ? null : text(stage, 100) })),
-    };
+    const full = text(item.raw.body, Infinity) ?? "";
+    return encodePrefix(Math.min(full.length, 4_000), length => {
+      const body = projectBody(full, length);
+      return { kind: isPull ? "pull_request" : "issue", ...summary, ...body,
+        ...(body.bodyTruncated && { nextBodyOffset: body.body.length }),
+        merged: name === "get_pull_request" ? item.raw.merged : undefined,
+        ...(!isPull && { issueType: text(record(item.raw.type)?.name, 100), contractHash: text(readIssueContractHash(item.raw.body), 64) }),
+        ...(hasStage && (stage === undefined ? { stageStatus: "unavailable" } : { stage: stage === null ? null : text(stage, 100) })),
+      };
+    }, activeSecrets);
   }
 
-  function encodeList(result: NonNullable<ReturnType<typeof projectList>>, activeSecrets: readonly string[]) {
-    let output = encode(result, activeSecrets);
-    if (Buffer.byteLength(output) <= outputByteLimit) return output;
-    const truncated = { ...result, pagination: "more", truncated: true };
-    // Find the longest fitting prefix without repeatedly serializing a large response.
+  function encodePrefix(total: number, project: (length: number) => object, activeSecrets: readonly string[]) {
+    const full = encode(project(total), activeSecrets);
+    if (Buffer.byteLength(full) <= outputByteLimit) return full;
     let low = 0;
-    let high = result.items.length;
+    let high = total - 1;
     while (low < high) {
       const length = Math.ceil((low + high) / 2);
-      output = encode({ ...truncated, items: result.items.slice(0, length) }, activeSecrets);
-      if (Buffer.byteLength(output) <= outputByteLimit) low = length;
+      if (Buffer.byteLength(encode(project(length), activeSecrets)) <= outputByteLimit) low = length;
       else high = length - 1;
     }
-    if (result.items.length > 0 && low === 0) return;
-    return encode({ ...truncated, items: result.items.slice(0, low) }, activeSecrets);
+    if (low > 0) return encode(project(low), activeSecrets);
+  }
+
+  function encodeList<T>(result: { items: T[]; pagination: Pagination }, activeSecrets: readonly string[]) {
+    return encodePrefix(result.items.length, length => length === result.items.length ? result :
+      { ...result, pagination: "more", truncated: true, items: result.items.slice(0, length) }, activeSecrets);
+  }
+
+  function encodeBody(args: BodyArgs, full: string, url: string, activeSecrets: readonly string[]) {
+    const { offset: requestedOffset, maxChars, kind, number } = args;
+    const offset = insideSurrogatePair(full, requestedOffset) ? requestedOffset - 1 : requestedOffset;
+    return encodePrefix(Math.max(0, Math.min(maxChars, full.length - offset)), length => {
+      const body = bodySlice(full, offset, length);
+      const next = offset + body.length;
+      const hasMore = next < full.length;
+      return { url, kind, number, offset, returnedLength: body.length, totalLength: full.length,
+        hasMore, nextOffset: hasMore ? next : null, body };
+    }, activeSecrets);
+  }
+
+  function projectComments(payload: unknown, { number, page, perPage }: CommentArgs, response: Response, base: string, text: ProjectText) {
+    if (!Array.isArray(payload)) return;
+    const items = [];
+    for (const raw of payload.slice(0, perPage)) {
+      const item = record(raw);
+      const user = record(item?.user);
+      if (!item || !boundedInteger(item.id, Number.MAX_SAFE_INTEGER) || typeof item.body !== "string" ||
+        typeof item.created_at !== "string" || typeof item.updated_at !== "string" ||
+        (item.user !== null && typeof user?.login !== "string")) return;
+      items.push({ id: item.id, author: text(user?.login, 100) ?? null, createdAt: text(item.created_at, 40),
+        updatedAt: text(item.updated_at, 40), ...projectBody(text(item.body, Infinity)!, 2_000) });
+    }
+    return { url: `${base}/issues/${number}`, number, page, perPage, items,
+      pagination: pagination(hasNextPage(response) || payload.length > perPage, payload.length, perPage) };
   }
 
   return (Object.keys(descriptions) as ToolName[]).map((name) => {
     const isList = name === "list_issues" || name === "list_pull_requests";
-    const parameters = name === "list_issues" ? issueListParameters : isList ? listParameters : objectParameters;
+    const parameters = name === "list_issues" ? issueListParameters : isList ? listParameters : name === "read_github_body" ? bodyParameters
+      : name === "list_issue_comments" ? commentParameters : objectParameters;
     return defineTool({
       name,
       description: descriptions[name],
@@ -339,10 +391,10 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
       replay: "unsafe",
       callers: ["model"],
       outputLimits: { maxBytes: outputByteLimit },
-      prepareArguments: args => parseArguments(args, parameters, isList),
+      prepareArguments: args => parseArguments(args, parameters, name),
       async execute(args, api, context) {
         const inactive = () => toolResult("当前回合没有该仓库的查询授权，或已达到查询次数上限。", true);
-        const toolArgs = args as ListArgs | ObjectArgs;
+        const toolArgs = args as ListArgs | ObjectArgs | BodyArgs | CommentArgs;
         const { repo: repository } = toolArgs;
         let timeout: AbortSignal | undefined;
         try {
@@ -374,16 +426,20 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
           };
           if (!captureSecrets()) return redactionUnavailable();
           const object = "number" in toolArgs ? toolArgs : undefined;
+          const body = "kind" in toolArgs ? toolArgs : undefined;
+          const comments = name === "list_issue_comments" ? toolArgs as CommentArgs : undefined;
           const base = `https://github.com/${repository}`;
-          const collection = isIssue ? "issues" : "pulls";
+          const collection = isIssue || comments || body?.kind === "issue" ? "issues" : "pulls";
           const files = name === "list_pull_request_files";
-          const url = `https://api.github.com/repos/${repository}/${collection}${object ? `/${object.number}${files ? "/files" : ""}` : ""}`;
+          const suffix = files ? "/files" : comments ? "/comments" : "";
+          const url = `https://api.github.com/repos/${repository}/${collection}${object ? `/${object.number}${suffix}` : ""}`;
           const query = new URLSearchParams();
-          if (list) {
-            query.set("state", list.state);
-            query.set("per_page", String(list.perPage));
-            query.set("page", String(list.page));
-            if (list.labels?.length) query.set("labels", list.labels.join(","));
+          const page = list ?? comments;
+          if (list) query.set("state", list.state);
+          if (page) {
+            query.set("per_page", String(page.perPage));
+            query.set("page", String(page.page));
+            if (list?.labels?.length) query.set("labels", list.labels.join(","));
           } else if (files) query.set("per_page", String(filePageSize));
           const response = await fetchResponse(query.size ? `${url}?${query}` : url, requestContext, captureSecrets);
           if (!response.ok || signal.aborted || !response.body) {
@@ -409,10 +465,26 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
           const finalSecrets = [...observedSecrets];
           const text: ProjectText = (value, limit) => typeof value === "string"
             ? githubText(redactBucketText(value, finalSecrets), limit, token) : undefined;
-          const listResult = list && listData ? projectList(listData, list, isIssue, response, base, stages, text) : undefined;
-          const objectResult = object && files ? projectFiles(payload, `${base}/pull/${object.number}/files`, response, text)
-            : itemData && projectObject(itemData, name, base, isPull, itemStageField !== undefined, stage, text);
-          const output = listResult ? encodeList(listResult, finalSecrets) : objectResult && encode(objectResult, finalSecrets);
+          let output;
+          if (body) {
+            const raw = record(payload);
+            const isPullBody = body.kind === "pull_request";
+            if (raw?.number === body.number && (isPullBody || !record(raw.pull_request)) &&
+              (raw.body === null || typeof raw.body === "string")) {
+              output = encodeBody(body, text(raw.body, Infinity) ?? "", `${base}/${isPullBody ? "pull" : "issues"}/${body.number}`, finalSecrets);
+            }
+          } else if (comments) {
+            const result = projectComments(payload, comments, response, base, text);
+            if (result) output = encodeList(result, finalSecrets);
+          } else if (list && listData) {
+            const result = projectList(listData, list, isIssue, response, base, stages, text);
+            if (result) output = encodeList(result, finalSecrets);
+          } else if (object && files) {
+            const result = projectFiles(payload, `${base}/pull/${object.number}/files`, response, text);
+            if (result) output = encode(result, finalSecrets);
+          } else if (itemData) {
+            output = encodeObject(itemData, name, base, isPull, itemStageField !== undefined, stage, text, finalSecrets);
+          }
           if (!output || Buffer.byteLength(output) > outputByteLimit) return toolResult("GitHub 返回的数据无法核实或超过大小上限。", true);
           return toolResult(output);
         } catch {

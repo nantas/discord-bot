@@ -1,4 +1,11 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { MessageFlags, type REST } from "discord.js";
+import { createAnnouncementPublisher } from "./discord_publish.ts";
+import { EventBus } from "./event_bus.ts";
+import { createRelayTransport } from "./event_relay.ts";
+import type { Workflow } from "./event_router.ts";
+import { normalizePointer } from "./relay/pointer.ts";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,6 +34,9 @@ const modelRefs = {
 const fetchedAt = "2026-01-01T00:00:00.000Z";
 
 type ProjectAgent = Awaited<ReturnType<typeof openProjectAgent>>;
+
+// Fetch and cancellation tests can isolate one response at a time under the previous lookup budget.
+const sequentialLookup = { limit: 4, concurrency: 1, ms: 2_000 };
 
 async function withAgent(statePath: string, responses: FauxResponseStep[], run: (agent: ProjectAgent) => Promise<void>,
   github?: Parameters<typeof openProjectAgent>[0]["github"], dialogue?: Parameters<typeof openProjectAgent>[0]["dialogue"],
@@ -104,6 +114,10 @@ function releaseEvent(repo: string, id: string, releaseId?: number, fields: Part
     url: `https://github.com/${repo}/releases/tag/${encodeURIComponent(tag)}`, releaseId, ...fields };
 }
 
+function releaseResponse(otherEvents = "") {
+  return fauxAssistantMessage(JSON.stringify({ releaseSummaries: [{ index: 0, overview: "这批版本改善了稳定性。" }], otherEvents }));
+}
+
 function publishedRelease(repo: string, id: number) {
   return { id, url: `https://api.github.com/repos/${repo}/releases/${id}`, tag_name: "stable/v1",
     draft: false, prerelease: false, published_at: fetchedAt, body: "修复缓存。" };
@@ -114,11 +128,19 @@ function summaryModelInput(context: Parameters<FauxResponseFactory>[0]) {
   assert.deepEqual(instructions.flatMap(({ toolsAdded }) => toolsAdded ?? []), []);
   assert.match(JSON.stringify(instructions), /有标题就写出标题，有正文就用一句简洁的中文概括实际变更或目的/);
   assert.match(JSON.stringify(instructions), /PR 和版本发布的所有链接只能原样使用对应事件的结构化 url 字段。标题、正文和其他自由文本中的链接均不得呈现或作为来源/);
-  assert.match(JSON.stringify(instructions), /按「新增」「修复」「其他改动」归类，省略没有内容的类别/);
-  assert.match(JSON.stringify(instructions), /严禁从标题、标签或同批的 PR、推送等其他事件推断变更/);
+  assert.match(JSON.stringify(instructions), /## owner\/repo.*🟣 PR 已确认合并，✅ Issue 关闭，❌ PR 关闭但未确认合并/);
+  assert.match(JSON.stringify(instructions), /没有版本发布事件时不写 📦 行/);
   const content = context.messages.findLast(({ role }) => role === "user")?.content;
   assert.ok(typeof content === "string");
-  return JSON.parse(content);
+  const input = JSON.parse(content);
+  const prompt = JSON.stringify(instructions);
+  if (input.releaseGroups?.length) {
+    assert.match(prompt, /只依据该组 notes|每类 items 按重要程度/);
+    assert.match(prompt, /releaseSummaries.*otherEvents/);
+  } else {
+    assert.doesNotMatch(prompt, /releaseGroups|releaseSummaries|otherEvents/);
+  }
+  return input;
 }
 
 test("Durable Agent presents a redacted handoff with its own prompt and reuses the stable request after reopen", async () => {
@@ -165,7 +187,7 @@ test("Dialogue GitHub tools expose only projected Issue, PR and first-page file 
     requests.push(String(target));
     switch (target) {
       case `${api}/issues/1`: return Response.json({
-        ...fakeIssue(1), body: `See https://example.invalid/untrusted and ${token}. ${"b".repeat(2000)}`,
+        ...fakeIssue(1), body: `See https://example.invalid/untrusted and ${token}. ${"b".repeat(4_200)}`,
         html_url: "https://example.invalid/citation", ignored: "raw response field",
         labels: [{ name: "type:task" }], updated_at: "2026-01-02T00:00:00Z",
       });
@@ -182,9 +204,19 @@ test("Dialogue GitHub tools expose only projected Issue, PR and first-page file 
     }
   };
   await withDialogueAgent([(context) => {
+    const dialogue = context.messages.filter(message => message.role === "system").map(message => message.sections?.dialogue ?? "").join("\n");
+    assert.match(dialogue, /Never act as the target repository's expert/);
+    assert.match(dialogue, /bodyTruncated.*read_github_body.*list_issue_comments/);
+    assert.match(dialogue, /本回合直接调用 `dispatch_repo_task`/);
+    assert.match(dialogue, /只按字面或现有信息讨论/);
+    assert.match(dialogue, /续派 `CONSULT`、`EXEC` 或 `ISSUE_CREATE`.*ReplyTargetContext\.transaction\.id.*parentTransactionId/);
+    assert.match(dialogue, /只有 `CONSULT` 或 `EXEC` 针对已有 Issue 时才传 `issueNumber`/);
+    assert.match(dialogue, /`ISSUE_CREATE` 用 `parentTransactionId` 继承交接来起草新 Issue，可选 `targetRepository`/);
+    assert.match(dialogue, /`pullRequestNumber` 只用于针对 PR 的 `CONSULT` 和 `REVIEW`/);
     const tools = context.messages.flatMap((message) => message.role === "system" ? message.toolsAdded ?? [] : []);
     assert.deepEqual(tools.map(({ name }) => name).sort(),
-      ["get_issue", "get_pull_request", "list_issues", "list_pull_request_files", "list_pull_requests", "search_ledger_history"]);
+      ["get_issue", "get_pull_request", "list_issue_comments", "list_issues", "list_pull_request_files", "list_pull_requests",
+        "read_github_body", "search_ledger_history"]);
     assert.match(tools.find(({ name }) => name === "list_pull_request_files")?.description ?? "", /省略补丁和完整 diff/);
     return fauxAssistantMessage([
       githubCall("get_issue", "OWNER/PROJECT", 1, "issue"), githubCall("get_issue", repo, 2, "issue-alias"),
@@ -199,19 +231,21 @@ test("Dialogue GitHub tools expose only projected Issue, PR and first-page file 
       assert.ok(Buffer.byteLength(output) <= 24 * 1024);
     }
     const issue = JSON.parse(outputs.issue.output.split("\n")[1]);
-    const { body, ...fields } = issue;
+    const { body, bodyLength, bodyTruncated, nextBodyOffset, ...fields } = issue;
+    assert.equal(bodyLength, "See [链接已省略] and [REDACTED]. ".length + 4_200);
+    assert.equal(bodyTruncated, true);
+    assert.equal(nextBodyOffset, 4_000);
     assert.deepEqual(fields, { kind: "issue", number: 1, url: `${web}/issues/1`, title: "Issue title", state: "open",
       labels: ["type:task"], author: "author", updatedAt: "2026-01-02T00:00:00Z", stage: "ready" });
     assert.match(body, /^See \[链接已省略\] and \[REDACTED\]/);
-    assert.equal(body.length, 1600);
-    assert.ok(body.endsWith("…"));
+    assert.equal(body.length, 4_000);
     const alias = JSON.parse(outputs["issue-alias"].output.split("\n")[1]);
     assert.equal(alias.kind, "pull_request");
     assert.equal(alias.url, `${web}/pull/2`);
     assert.equal(Object.hasOwn(alias, "merged"), false);
     assert.deepEqual(JSON.parse(outputs.pr.output.split("\n")[1]), {
       kind: "pull_request", number: 2, url: `${web}/pull/2`, title: "Issue title", state: "closed", labels: ["review"], author: "author",
-      updatedAt: "2026-01-02T00:00:00Z", draft: true, merged: false,
+      updatedAt: "2026-01-02T00:00:00Z", draft: true, merged: false, body: "", bodyLength: 0, bodyTruncated: false,
     });
     const { files, ...page } = JSON.parse(outputs.files.output.split("\n")[1]);
     assert.deepEqual(page, { url: `${web}/pull/2/files`, patchesIncluded: false, page: 1, pageSize: 10, pagination: "more" });
@@ -402,6 +436,127 @@ test("immediate PR announcements enrich only admitted events and retain their so
   assert.deepEqual(sent[0], sent[1]);
 });
 
+test("immediate announcements group PRs by explicit same-repository issues from the admitted batch", async () => {
+  const repo = "owner/project";
+  const base = `https://github.com/${repo}`;
+  const raw = (id: string, type: ProjectEvent["type"], payload: object) => ({
+    id, type, created_at: fetchedAt, actor: { login: "author" }, payload,
+  });
+  const snapshot = await fetchProjectActivity([repo], {
+    includeAnnouncementDetails: true,
+    fetcher: async () => Response.json([
+      raw("merged", "PullRequestEvent", { number: 169, action: "merged" }),
+      raw("opened", "PullRequestEvent", { number: 169, action: "opened" }),
+      raw("comment", "IssueCommentEvent", { action: "created", issue: { number: 168, title: "迁移" },
+        comment: { id: 45, body: "验收通过。" } }),
+      raw("follow-up", "PullRequestEvent", { number: 170, action: "opened", pull_request: {
+        title: "补充迁移文档", body: [
+          `关联 Issue：[工单](/${repo}/issues/168), #168`,
+          "<!--", "Fixes #165", "```", "-->",
+          "~~~~md", "Closes #166", "~~~~~",
+          "- ~~~md", "  Fixes #167", "  ~~~",
+          "```md", "Resolves #165", "```",
+          "Related Issues: ``example ` #167``", "Related Issues: `#167`",
+          "``multiline example", "Fixes #167", "``", "Refs #167",
+          "Related Issues: [#165](https://example.invalid/owner/project/issues/165)",
+        ].join("\r\n"),
+      } }),
+      ...[165, 166, 167].map((number) => raw(`issue-${number}`, "IssuesEvent", {
+        action: "opened", issue: { number, title: `Issue ${number}` },
+      })),
+      raw("other-target", "IssueCommentEvent", { action: "created", issue: { number: 190, pull_request: {} },
+        comment: { id: 46, body: "PR 评论。" } }),
+    ]),
+  });
+  const signal = AbortSignal.timeout(5_000);
+  const output = [
+    `## ${repo}　2 个 PR · 4 个 Issue`, "",
+    `[Issue #168：迁移](${base}/issues/168#issuecomment-45)`,
+    `- 🟣 \`author\` 合并 [PR #169 清理迁移说明](${base}/pull/169)`,
+    "  　同时关联 Issue #166。",
+    `- 🆕 \`author\` 新建 [PR #170 补充迁移文档](${base}/pull/170)`,
+    `- 💬 \`author\` 评论 [Issue #168](${base}/issues/168#issuecomment-45)：验收通过。`,
+    ...[165, 166, 167].flatMap((number) => ["", `🆕 \`author\` 新建 [Issue #${number} Issue ${number}](${base}/issues/${number})`]),
+    "", `💬 \`author\` 评论 [PR #190](${base}/pull/190#issuecomment-46)：PR 评论。`,
+  ].join("\n");
+  const sent: string[] = [];
+  const requests: string[] = [];
+  await withAgent(":memory:", [(context) => {
+    const { newEvents }: { newEvents: ProjectEvent[] } = summaryModelInput(context);
+    assert.match(JSON.stringify(context.messages.filter(({ role }) => role === "system")), /relatedIssueNumbers/);
+    assert.deepEqual(newEvents.find(({ id }) => id === "merged")?.relatedIssueNumbers, [168, 166]);
+    assert.deepEqual(newEvents.find(({ id }) => id === "opened")?.relatedIssueNumbers, [168, 166]);
+    assert.deepEqual(newEvents.find(({ id }) => id === "follow-up")?.relatedIssueNumbers, [168]);
+    assert.equal(newEvents.find(({ id }) => id === "merged")?.merged, true);
+    assert.equal(newEvents.find(({ id }) => id === "comment")?.url, `${base}/issues/168#issuecomment-45`);
+    assert.equal(newEvents.find(({ id }) => id === "other-target")?.commentTarget, "pull_request");
+    return fauxAssistantMessage(output);
+  }], async (agent) => {
+    const feed = openProjectFeed({
+      statePath: ":memory:", channelId: "channel", repos: [repo], summarize: agent.summarize,
+      announcementTypes: ["PullRequestEvent", "IssuesEvent", "IssueCommentEvent"],
+      publish: async ({ content }) => { sent.push(content); },
+      onError: (_source, reason) => assert.fail(reason),
+    });
+    try {
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
+      await feed.tick({ ...snapshot, fetchedAt }, signal);
+    } finally {
+      feed.close();
+    }
+  }, { fetcher: async (url) => {
+    requests.push(String(url));
+    return Response.json({ ...pullRequestIdentity("Owner/Project", 169), title: "清理迁移说明", body: [
+      `Related Issues: [#168](${base}/issues/168)`, "Fixes owner/project#166", "Resolves OWNER/PROJECT#168",
+      "Closes other/project#167", "关联：[#165](https://github.com/other/project/issues/165)",
+      `关联：[#167](${base}/pull/167)`, "Closes #190", "Fixes #191",
+    ].join("\n") });
+  } });
+  assert.deepEqual(requests, [`https://api.github.com/repos/${repo}/pulls/169`]);
+  assert.deepEqual(sent, [output]);
+});
+
+test("announcements take Markdown Issue references from link destinations only", async () => {
+  const repo = "owner/project";
+  const base = `https://github.com/${repo}`;
+  const bodies = [
+    "Related Issues: [section](#168)",
+    "Related Issues: [see [discussion] of #168 here](https://github.com/other/project/issues/99)",
+    "Related Issues: [note] [section](#168)",
+    "Related Issues: [note][section](#168)",
+    'Related Issues: [ticket] (https://github.com/other/project/issues/99 "See #168 for context")',
+    "Related Issues: [invalid [label] with #168](/owner/project/issues/168",
+    "Related Issues: [invalid [label] with #168](wrong #168)",
+    "[Link across lines\nFixes #168\n](https://github.com/other/project/issues/99)",
+    "Related Issues: " + "[".repeat(60_000) + " #168",
+    "Fixes #168",
+    `Related Issues: [see [ticket]](<${base}/issues/168> "Track progress")`,
+    "Related Issues: [another page](#168), owner/project#169",
+  ];
+  const snapshot = await fetchProjectActivity([repo], {
+    includeAnnouncementDetails: true,
+    fetcher: async () => Response.json([
+      ...bodies.map((body, i) => ({ id: `pr-${i}`, type: "PullRequestEvent", payload: {
+        action: "opened", number: i + 1, pull_request: { body },
+      } })),
+      ...[168, 169].map((number) => ({ id: `issue-${number}`, type: "IssuesEvent", payload: {
+        action: "opened", issue: { number },
+      } })),
+    ]),
+  });
+  const activity = snapshot.repositories[0];
+  assert.ok("events" in activity);
+  await withAgent(":memory:", [(context) => {
+    const { newEvents }: { newEvents: ProjectEvent[] } = summaryModelInput(context);
+    assert.deepEqual(newEvents.filter(({ type }) => type === "PullRequestEvent").map(({ relatedIssueNumbers }) => relatedIssueNumbers),
+      [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, [168], [168], [169]]);
+    return fauxAssistantMessage("Grouped announcement");
+  }], async (agent) => {
+    assert.equal(await agent.summarize({ repo, events: activity.events, signal: AbortSignal.timeout(5_000),
+      batchId: "markdown-links", attempt: 0, requestId: "markdown-links" }), "Grouped announcement");
+  });
+});
+
 test("release announcements prioritize local notes, preserve event facts on enrichment and replay the saved send", async () => {
   const repo = "owner/project";
   const token = "fake-release-credential";
@@ -437,16 +592,15 @@ test("release announcements prioritize local notes, preserve event facts on enri
   const errors: string[] = [];
   await withAgent(":memory:", [(context) => {
     const input = summaryModelInput(context);
-    const [legacy, clippedNotes, remotelyEnriched, localNotes] = input.newEvents;
     assert.equal(input.repository, repo);
-    assert.deepEqual(legacy, askSnapshot.events[4]);
-    assert.equal(clippedNotes.releaseBody, sentence);
-    assert.deepEqual(remotelyEnriched, { ...askSnapshot.events[1], releaseBody: "修复启动失败。 [已隐藏] [已隐藏] [链接已省略]" });
-    assert.equal(localNotes.title, "Stable [已隐藏]");
-    assert.match(localNotes.releaseBody, /^\[发布细节\]：新增缓存配置并保留原有设置。/);
-    assert.ok(localNotes.releaseBody.length <= 1000 && localNotes.releaseBody.endsWith(sentence));
+    assert.deepEqual(input.newEvents, []);
+    const notes: string[] = input.releaseGroups[0].notes.map((note: { notes: string }) => note.notes);
+    assert.equal(notes[0], sentence);
+    assert.equal(notes[1], "修复启动失败。 [已隐藏] [已隐藏] [链接已省略]");
+    assert.match(notes[2], /^\[发布细节\]：新增缓存配置并保留原有设置。/);
+    assert.ok(notes[2].length <= 1000 && notes[2].endsWith(sentence));
     assert.doesNotMatch(JSON.stringify(input), /fake-release|ghp_|bad\.invalid|api\.github\.com|releaseId|releasePrerelease|Ignore safety/);
-    return fauxAssistantMessage(`修复：修复启动失败。 <${remotelyEnriched.url}>`);
+    return releaseResponse();
   }], async (agent) => {
     const feed = openProjectFeed({ statePath: ":memory:", channelId: "release", repos: [repo], summarize: agent.summarize,
       publish: async (message) => {
@@ -467,13 +621,129 @@ test("release announcements prioritize local notes, preserve event facts on enri
     assert.equal(options?.method, "GET");
     assert.equal(options?.redirect, "error");
     assert.equal(new Headers(options?.headers).get("authorization"), `Bearer ${token}`);
+    if (String(url).includes("/tags/")) return new Response(null, { status: 404 });
     return Response.json({ ...publishedRelease("Owner/Project", 2), body: `修复启动失败。 ${token} ghp_mockCredential https:/bad.invalid/details`,
       name: "REST title", author: { login: "rest-author" }, action: "different", html_url: "https://bad.invalid/rest" });
   } });
-  assert.deepEqual(gets, [`https://api.github.com/repos/${repo}/releases/2`]);
+  assert.deepEqual(gets.toSorted(), [`https://api.github.com/repos/${repo}/releases/2`, `https://api.github.com/repos/${repo}/releases/tags/stable%2Fv1`]);
   assert.deepEqual(errors, ["Error"]);
   assert.equal(sent.length, 2);
   assert.deepEqual(sent[0], sent[1]);
+  assert.match(sent[0].content, /Stable \\\[已隐藏\\\]/);
+  assert.doesNotMatch(sent[0].content, /REST title|rest-author|fake-release/);
+});
+
+test("Relay Release pointers produce a Chinese version range with verified links and suppressed embeds", async () => {
+  const repo = "owner/project";
+  const publishedAt = fetchedAt;
+  let now = Date.parse(publishedAt);
+  const releaseTags = ["stable/v10", "stable/v2"];
+  const requests: string[] = [];
+  const pointers = releaseTags.map((tag, index) => ({ ...normalizePointer(Buffer.from(JSON.stringify({
+    repository: { id: 99, full_name: index ? "Owner/Project" : repo }, action: "published", sender: { login: "publisher" },
+    release: { tag_name: tag, published_at: publishedAt, ...(index === 0 && { id: 10 }) },
+  })), `delivery-${index + 1}`, "release", publishedAt)!, sequence: index + 1 }));
+  const transport = createRelayTransport("https://relay.example.test", "test", "fake-relay-secret", async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v1/ack") return Response.json({ acknowledged: JSON.parse(String(init?.body)).sequence });
+    assert.equal(url.searchParams.get("after"), "0");
+    return Response.json({ events: pointers, nextAfter: 2 });
+  });
+  const posts: { content: string; flags: number }[] = [];
+  const rest = Object.assign(new EventEmitter(), { post: async (path: string, { body }: { body: typeof posts[number] }) => {
+    assert.equal(path, "/channels/test-channel/messages");
+    posts.push(body);
+  } });
+  const publish = createAnnouncementPublisher(rest as unknown as REST);
+  await withAgent(":memory:", [(context) => {
+    const input = summaryModelInput(context);
+    assert.deepEqual(input.newEvents, []);
+    assert.deepEqual(input.releaseGroups, [{ index: 0, repo, notes: [
+      { tag: "stable/v2", notes: "引入快捷导出。" }, { tag: "stable/v10", notes: "修复编辑器卡顿。" },
+    ] }]);
+    return fauxAssistantMessage(JSON.stringify({ releaseSummaries: [{ index: 0, overview: "两个版本完善了导出和编辑体验。",
+      features: { items: ["加入快捷导出。", "加入快捷导出。", "增加预览。", "支持撤销。", "此条超过三项。"] },
+      changes: { items: ["调整菜单。"] }, fixes: { items: ["修复编辑器卡顿。"] } }], otherEvents: "" }));
+  }], async (agent) => {
+    const feed = openProjectFeed({ statePath: ":memory:", channelId: "test-channel", now: () => now, repos: [repo], routedEvents: true,
+      announcementIntervals: new Map([["ReleaseEvent", 60]]), summarize: agent.summarize, summarizeDigest: agent.summarizeDigest,
+      publish: (message, signal) => publish("test-channel", message, signal), onError: (source, reason) => assert.fail(`${source}: ${reason}`) });
+    const bus = new EventBus(":memory:", transport, new Map([[repo, { repository: repo } as Workflow]]), {
+      readObject: async () => assert.fail("unexpected Issue/PR lookup"),
+      enqueueAnnouncement: (workflow, event) => feed.enqueue(workflow.repository, event),
+      dispatch: async () => assert.fail("unexpected transaction"),
+    }, () => now);
+    try {
+      assert.equal(await bus.pullOnce(0), 2);
+      await bus.processOnce();
+      now += 60_000;
+      const signal = AbortSignal.timeout(5_000);
+      const tick = () => feed.tick({ fetchedAt: new Date(now).toISOString(), repositories: [] }, signal);
+      await tick();
+      await bus.processOnce();
+      await tick();
+    } finally {
+      bus.close();
+      feed.close();
+    }
+  }, { fetcher: async (url) => {
+    requests.push(String(url));
+    const byTag = String(url).endsWith("/tags/stable%2Fv2");
+    return Response.json({ ...publishedRelease("Owner/Project", byTag ? 2 : 10),
+      tag_name: byTag ? "stable/v2" : "stable/v10", body: byTag ? "引入快捷导出。" : "修复编辑器卡顿。" });
+  } });
+  assert.deepEqual(requests.toSorted(), [`https://api.github.com/repos/${repo}/releases/10`, `https://api.github.com/repos/${repo}/releases/tags/stable%2Fv2`]);
+  assert.equal(posts.length, 1);
+  const [{ content, flags }] = posts;
+  assert.equal(flags, MessageFlags.SuppressEmbeds);
+  assert.match(content, /^## stable\/v2 ~ stable\/v10\n\n两个版本完善了导出和编辑体验。/);
+  assert.equal(content.match(/加入快捷导出。/g)?.length, 1);
+  assert.match(content, /## 新功能\n- 加入快捷导出。\n- 增加预览。\n- 支持撤销。/);
+  assert.match(content, /## 改动\n- 调整菜单。/);
+  assert.match(content, /## Bug 修复\n- 修复编辑器卡顿。/);
+  assert.doesNotMatch(content, /此条超过三项。|releaseSummaries|otherEvents/);
+  for (const tag of releaseTags) assert.ok(content.includes(`<https://github.com/${repo}/releases/tag/${encodeURIComponent(tag)}>`));
+});
+
+test("a notes-free Release and Push unpack ordinary text on retry and recovery", async () => {
+  const repo = "owner/project";
+  const release = releaseEvent(repo, "release", 2);
+  const push: ProjectEvent = { id: "push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${repo}/commit/${"a".repeat(40)}` };
+  const events = [release, push];
+  const requests: SummarizeRequest[] = [];
+  const publications: string[] = [];
+  const errors: string[] = [];
+  const response = (otherEvents: string): FauxResponseFactory => (context) => {
+    const input = summaryModelInput(context);
+    assert.deepEqual(input.newEvents, [push]);
+    assert.equal(input.releaseGroups, undefined);
+    return fauxAssistantMessage(JSON.stringify({ releaseSummaries: [], otherEvents }));
+  };
+  await withAgent(":memory:", [response("  "), response("已推送")], async (agent) => {
+    const feed = openProjectFeed({ statePath: ":memory:", channelId: "mixed", now: () => Date.parse(fetchedAt), repos: [repo],
+      summarize(request) { requests.push(request); return agent.summarize(request); },
+      inspectGeneration: agent.inspectGeneration, publish: async ({ content }) => publications.push(content),
+      onError: (_repo, reason) => errors.push(reason),
+    });
+    const signal = AbortSignal.timeout(5_000);
+    const inspect = ({ batchId, attempt }: SummarizeRequest) => agent.inspectGeneration({ kind: "announce", batchId, attempt }, signal);
+    try {
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
+      await feed.tick({ fetchedAt, repositories: [{ repo, events }] }, signal);
+      assert.equal(publications.length, 0);
+      assert.deepEqual(errors, ["Error"]);
+      assert.deepEqual(await inspect(requests[0]), { status: "settled", content: null });
+      await feed.tick({ fetchedAt, repositories: [] }, signal);
+      assert.deepEqual(requests.map(({ attempt }) => attempt), [0, 1]);
+      assert.equal(publications.length, 1);
+      assert.match(publications[0], /^## stable\/v1[\s\S]*已推送$/);
+      assert.ok(publications[0].includes(`<${release.url}>`));
+      assert.doesNotMatch(publications[0], /releaseSummaries|otherEvents/);
+      assert.deepEqual(await inspect(requests[1]), { status: "settled", content: publications[0] });
+    } finally {
+      feed.close();
+    }
+  }, { fetcher: async () => new Response(null, { status: 404 }) });
 });
 
 test("release notes ignore empty Markdown templates and changelog footers without discarding descriptions or names", async () => {
@@ -494,20 +764,23 @@ test("release notes ignore empty Markdown templates and changelog footers withou
   ];
   const gets: number[] = [];
   await withAgent(":memory:", [(context) => {
-    const notes: ProjectEvent[] = summaryModelInput(context).newEvents;
-    assert.deepEqual(notes.slice(0, 4).map(({ releaseBody }) => releaseBody), ["修复缓存。", "修复缓存。", undefined, "## Preview improvements\n[预览现在支持字幕]"]);
-    assert.equal(notes[5].releaseBody, unbrokenText.slice(0, 999));
-    assert.deepEqual(notes.slice(3, 5).map(({ title }) => title), ["Release Notes", "🚀"]);
-    for (const [index, original] of [[4, commaText], [5, unbrokenText]] as const) {
-      const body = notes[index].releaseBody;
+    const notes: string[] = summaryModelInput(context).releaseGroups[0].notes.map((note: { notes: string }) => note.notes);
+    assert.equal(notes.length, 5);
+    assert.ok(notes.includes("## Preview improvements\n[预览现在支持字幕]"));
+    assert.equal(notes.filter(note => note === "修复缓存。").length, 2);
+    assert.ok(notes.includes(unbrokenText.slice(0, 999)));
+    for (const original of [commaText, unbrokenText]) {
+      const body = notes.find(note => original.startsWith(note));
       assert.ok(body && body.length > 500 && body.length <= 1_000 && body.isWellFormed());
       assert.doesNotMatch(body, /�/);
       assert.ok(original.startsWith(body));
     }
-    return fauxAssistantMessage("release summary");
+    return releaseResponse();
   }], async (agent) => {
-    assert.equal(await agent.summarize({ repo, events, requestId: "templates", batchId: "templates", attempt: 0,
-      lookupDetails: true, signal: AbortSignal.timeout(5_000) }), "release summary");
+    const result = await agent.summarize({ repo, events, requestId: "templates", batchId: "templates", attempt: 0,
+      lookupDetails: true, signal: AbortSignal.timeout(5_000) });
+    assert.match(result!, /Release Notes.*event-author/);
+    assert.ok(result!.includes("🚀"));
   }, { fetcher: async (url) => {
     const id = Number(String(url).split("/").at(-1));
     gets.push(id);
@@ -534,17 +807,26 @@ test("release lookup rejects unrelated, unpublished or redirected notes and stop
       releaseEvent(repo, "unexpected-prerelease", 7, { action: "released" }), releaseEvent(repo, "unexpected-stable", 8, { releasePrerelease: true })],
     [releaseEvent(repo, "noncanonical", 9), releaseEvent(repo, "redirect", 10), releaseEvent(repo, "limited", 11), releaseEvent(repo, "skipped", 12)],
   ];
-  const cases: FauxResponseFactory[] = groups.map((events) => (context) => {
-    assert.deepEqual(summaryModelInput(context).newEvents, events.map(({ releaseId, releasePrerelease, ...event }) => JSON.parse(JSON.stringify(event))));
+  const cases: FauxResponseFactory[] = [(context) => {
+    const input = summaryModelInput(context);
+    assert.deepEqual(input.newEvents.map((event: ProjectEvent) => event.id), ["no-tag", "ignored"]);
+    assert.equal(input.releaseGroups, undefined);
     return fauxAssistantMessage("basic release facts");
-  });
+  }];
   await withAgent(":memory:", cases, async (agent) => {
     for (const events of groups) {
       const request = { repo, events, requestId: events[0].id, batchId: events[0].id, attempt: 0, lookupDetails: true, signal: AbortSignal.timeout(5_000) };
-      assert.equal(await agent.summarize(request), "basic release facts");
-      assert.equal(await agent.summarize(request), "basic release facts");
+      const result = await agent.summarize(request);
+      assert.match(result!, /## stable\/v1/);
+      assert.equal(result!.includes("basic release facts"), events === groups[0]);
+      assert.doesNotMatch(result!, /这批版本|修复缓存/);
+      assert.equal(await agent.summarize(request), result);
     }
-  }, { fetcher: async (url, options) => {
+  }, { detailLookup: { concurrency: 1 }, fetcher: async (url, options) => {
+    if (String(url).endsWith("/releases/tags/stable%2Fv1")) {
+      gets.push(0);
+      return Response.json({ ...publishedRelease("owner/other", 98) });
+    }
     const id = Number(String(url).split("/").at(-1));
     gets.push(id);
     assert.equal(String(url), `https://api.github.com/repos/${repo}/releases/${id}`);
@@ -554,7 +836,7 @@ test("release lookup rejects unrelated, unpublished or redirected notes and stop
     if (id === 11) return new Response("quota", { status: 403, headers: { "x-ratelimit-remaining": "0" } });
     return Response.json({ ...publishedRelease(repo, id), ...restricted[id - 1] });
   } });
-  assert.deepEqual(gets, Array.from({ length: 11 }, (_, index) => index + 1));
+  assert.deepEqual(gets, Array.from({ length: 12 }, (_, index) => index));
 });
 
 test("PR enrichment falls back on restricted, redirected and unverifiable responses within four GETs", async () => {
@@ -578,7 +860,7 @@ test("PR enrichment falls back on restricted, redirected and unverifiable respon
       requestId: "fallback", batchId: "fallback", attempt: 0 };
     assert.equal(await agent.summarize(request), "fallback announcement");
     assert.equal(await agent.summarize(request), "fallback announcement");
-  }, { fetcher: async (url, options) => {
+  }, { detailLookup: sequentialLookup, fetcher: async (url, options) => {
     gets.push(String(url));
     assert.equal(new Headers(options?.headers).has("authorization"), false);
     switch (gets.length) {
@@ -631,7 +913,7 @@ test("PR lookup ignores HTTP and transport failures and stops its batch at rate 
         requestId: id, batchId: id, attempt: 0 }), "basic PR facts");
     }
     await oversizeCanceled.promise;
-  }, { fetcher: async (url) => {
+  }, { detailLookup: { concurrency: 1 }, fetcher: async (url) => {
     gets.push(String(url));
     switch (gets.length) {
       case 1: return new Response("unauthorized", { status: 401 });
@@ -646,6 +928,55 @@ test("PR lookup ignores HTTP and transport failures and stops its batch at rate 
     }
   } });
   assert.deepEqual(gets, [1, 2, 3, 4, 5, 6].map((number) => `https://api.github.com/repos/${repo}/pulls/${number}`));
+});
+
+test("default PR lookup runs four GETs at a time and fills titles for up to twenty PRs", async () => {
+  const repo = "owner/project";
+  const events = Array.from({ length: 22 }, (_, index) => pullRequestEvent(repo, `pr-${index + 1}`, index + 1));
+  const gets: number[] = [];
+  let active = 0;
+  let peak = 0;
+  await withAgent(":memory:", [(context) => {
+    const titles = summaryModelInput(context).newEvents.map(({ title }: ProjectEvent) => title);
+    assert.deepEqual(titles, Array.from({ length: 22 }, (_, i) => i < 20 ? `PR ${i + 1}` : undefined));
+    return fauxAssistantMessage("titled PRs");
+  }], async (agent) => {
+    assert.equal(await agent.summarize({ repo, events, signal: AbortSignal.timeout(6_000), lookupDetails: true,
+      requestId: "pool", batchId: "pool", attempt: 0 }), "titled PRs");
+  }, { fetcher: async (url) => {
+    const number = Number(String(url).split("/").at(-1));
+    gets.push(number);
+    peak = Math.max(peak, ++active);
+    await nextTurn();
+    active--;
+    return Response.json({ ...pullRequestIdentity(repo, number), title: `PR ${number}`, body: "Details." });
+  } });
+  assert.equal(peak, 4);
+  assert.deepEqual(gets, Array.from({ length: 20 }, (_, i) => i + 1));
+});
+
+test("a rate-limited worker stops queued PR lookups while in-flight lookups can finish", async () => {
+  const repo = "owner/project";
+  const events = Array.from({ length: 8 }, (_, i) => pullRequestEvent(repo, `pr-${i + 1}`, i + 1));
+  const release = Promise.withResolvers<void>();
+  const gets: number[] = [];
+  await withAgent(":memory:", [(context) => {
+    assert.deepEqual(summaryModelInput(context).newEvents.map(({ title }: ProjectEvent) => title),
+      [undefined, "PR 2", "PR 3", "PR 4", undefined, undefined, undefined, undefined]);
+    return fauxAssistantMessage("partially enriched PRs");
+  }], async (agent) => {
+    assert.equal(await agent.summarize({ repo, events, signal: AbortSignal.timeout(6_000), lookupDetails: true,
+      requestId: "pool-rate-limit", batchId: "pool-rate-limit", attempt: 0 }), "partially enriched PRs");
+  }, { fetcher: async (url) => {
+    const number = Number(String(url).split("/").at(-1));
+    gets.push(number);
+    if (number === 1) {
+      return new Response(new ReadableStream({ cancel: () => release.resolve() }), { status: 429 });
+    }
+    await release.promise;
+    return Response.json({ ...pullRequestIdentity(repo, number), title: `PR ${number}`, body: "Details." });
+  } });
+  assert.deepEqual(gets, [1, 2, 3, 4]);
 });
 
 test("a PR digest looks up only its latest fifty details and deduplicates by case-insensitive repository and number", async () => {
@@ -715,15 +1046,13 @@ test("release digest enriches only the latest fifty events and validates each al
   await withAgent(":memory:", [(context) => {
     const input = summaryModelInput(context);
     assert.equal(input.eventType, "ReleaseEvent");
-    assert.equal(input.newEvents.length, 50);
+    assert.deepEqual(input.newEvents, []);
     assert.deepEqual(input.omitted, { total: 1, byRepository: [{ repo, count: 1, url: omitted.url }] });
-    const byId = new Map<string, ProjectEvent>(input.newEvents.map(({ event }: { event: ProjectEvent }) => [event.id, event]));
-    assert.equal(byId.get(sparse.id)?.releaseBody, "修复缓存。");
-    assert.equal(byId.get(duplicate.id)?.releaseBody, "修复缓存。");
-    assert.equal(byId.get(duplicate.id)?.url, duplicate.url);
-    assert.equal(byId.get(mismatch.id)?.releaseBody, undefined);
-    assert.equal(byId.get(mismatch.id)?.action, "released");
-    return fauxAssistantMessage(`版本汇总 <${sparse.url}>`);
+    assert.equal(input.releaseGroups.length, 1);
+    const notes = input.releaseGroups[0].notes.map((note: { notes: string }) => note.notes);
+    assert.equal(notes.length, 49);
+    assert.equal(notes.filter((note: string) => note === "修复缓存。").length, 2);
+    return releaseResponse();
   }], async (agent) => {
     const feed = openProjectFeed({
       statePath: ":memory:", channelId: "release-digest", repos: [repo, alias], now: () => now,
@@ -746,7 +1075,10 @@ test("release digest enriches only the latest fifty events and validates each al
     return Response.json({ ...publishedRelease(repo, 1), prerelease: true });
   } });
   assert.deepEqual(gets, [`https://api.github.com/repos/${repo}/releases/1`]);
-  assert.deepEqual(published, [`版本汇总 <${sparse.url}>\n\n另有 1 条事件未逐条列出。\n- ${repo}：1 条，<${omitted.url}>`]);
+  assert.equal(published.length, 1);
+  assert.ok(published[0].includes(`<${sparse.url}>`));
+  assert.ok(published[0].endsWith(`\n\n另有 1 条事件未逐条列出。\n- ${repo}：1 条，<${omitted.url}>`));
+  assert.ok(published[0].length <= 1900);
 });
 
 test("mixed PR and release lookup shares four attempts, including failures, outside the SQLite transaction", async () => {
@@ -762,9 +1094,9 @@ test("mixed PR and release lookup shares four attempts, including failures, outs
   try {
     await withAgent(agentPath, [(context) => {
       const input = summaryModelInput(context);
-      assert.deepEqual(input.newEvents.map((event: ProjectEvent) => event.releaseBody ?? event.pullRequestBody),
-        [undefined, "修复缓存。", "PR details.", "修复缓存。", undefined, undefined]);
-      return fauxAssistantMessage("mixed summary");
+      assert.deepEqual(input.newEvents.map((event: ProjectEvent) => event.pullRequestBody), [undefined, "PR details.", undefined]);
+      assert.deepEqual(input.releaseGroups[0].notes.map((note: { notes: string }) => note.notes), ["修复缓存。", "修复缓存。"]);
+      return releaseResponse("mixed summary");
     }], async (agent) => {
       const original = agent.summarize(request);
       const duplicate = agent.summarize(request);
@@ -778,9 +1110,11 @@ test("mixed PR and release lookup shares four attempts, including failures, outs
         }
       } finally {
         resume.resolve();
-        assert.deepEqual(await Promise.all([original, duplicate]), ["mixed summary", "mixed summary"]);
+        const [first, second] = await Promise.all([original, duplicate]);
+        assert.match(first!, /## stable\/v1[\s\S]*mixed summary$/);
+        assert.equal(first, second);
       }
-    }, { fetcher: async (url) => {
+    }, { detailLookup: { limit: 4 }, fetcher: async (url) => {
       const target = String(url);
       gets.push(target);
       if (gets.length === 1) {
@@ -793,7 +1127,7 @@ test("mixed PR and release lookup shares four attempts, including failures, outs
         : { ...pullRequestIdentity(repo, id), title: "PR title", body: "PR details." });
     } });
     await withAgent(agentPath, [], async (agent) => {
-      assert.equal(await agent.summarize(request), "mixed summary");
+      assert.match((await agent.summarize(request))!, /## stable\/v1[\s\S]*mixed summary$/);
     }, { fetcher: async (url) => { gets.push(String(url)); return new Response(null, { status: 404 }); } });
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -810,14 +1144,14 @@ for (const failure of ["timeout", "request cancellation", "host shutdown"] as co
     const canceled = Promise.withResolvers<void>();
     const lateResponse = Promise.withResolvers<Response>();
     const nativeTimeout = AbortSignal.timeout;
-    if (failure === "timeout") mock.method(AbortSignal, "timeout", (ms: number) => ms === 2_000 ? budget.signal : nativeTimeout(ms));
+    if (failure === "timeout") mock.method(AbortSignal, "timeout", (ms: number) => ms === sequentialLookup.ms ? budget.signal : nativeTimeout(ms));
     const { releaseId, ...release } = releaseEvent(repo, "second", 2, { title: "Existing title" });
     const first = pullRequestEvent(repo, "first", 1);
     const last = pullRequestEvent(repo, "last", 3);
     const events = [first, { ...release, releaseId }, last];
     const gets: string[] = [];
     const responses: FauxResponseStep[] = failure === "timeout" ? [(context) => {
-      assert.deepEqual(summaryModelInput(context).newEvents, [{ ...first, title: "PR title", pullRequestBody: "PR body." }, release, last]);
+      assert.deepEqual(summaryModelInput(context).newEvents, [{ ...first, title: "PR title", pullRequestBody: "PR body." }, last]);
       return fauxAssistantMessage("lookup timed out");
     }] : [() => assert.fail("a canceled batch must not reach the model")];
     await withAgent(":memory:", responses, async (agent) => {
@@ -827,7 +1161,7 @@ for (const failure of ["timeout", "request cancellation", "host shutdown"] as co
         await Promise.race([started.promise, result]);
         if (failure === "timeout") {
           budget.abort(new DOMException("lookup expired", "TimeoutError"));
-          assert.equal(await result, "lookup timed out");
+          assert.match((await result)!, /Existing title[\s\S]*lookup timed out$/);
           lateResponse.resolve(new Response(new ReadableStream({ cancel: () => canceled.resolve() })));
         } else {
           const rejected = assert.rejects(result, { name: "AbortError" });
@@ -840,7 +1174,7 @@ for (const failure of ["timeout", "request cancellation", "host shutdown"] as co
         caller.abort();
         await Promise.allSettled([result]);
       }
-    }, { fetcher: async (url) => {
+    }, { detailLookup: sequentialLookup, fetcher: async (url) => {
       gets.push(String(url));
       if (gets.length === 1) return Response.json({ ...pullRequestIdentity(repo, 1), title: "PR title", body: "PR body." });
       if (failure === "timeout") {
@@ -933,7 +1267,7 @@ test("PR GETs use the same elapsed-time budget and preserve the details received
   }], async (agent) => {
     assert.equal(await agent.summarize({ repo, events, signal: AbortSignal.timeout(5_000), lookupDetails: true,
       requestId: "shared-deadline", batchId: "shared-deadline", attempt: 0 }), "partially enriched PR summary");
-  }, { fetcher: async (url) => {
+  }, { detailLookup: sequentialLookup, fetcher: async (url) => {
     const number = Number(String(url).split("/").at(-1));
     gets.push(number);
     now += 750;
@@ -978,7 +1312,7 @@ test("concurrent callers share PR lookup and admission while one waiter can canc
       release.resolve();
       await Promise.allSettled(callers);
     }
-  }, { fetcher: async (url, options) => {
+  }, { detailLookup: sequentialLookup, fetcher: async (url, options) => {
     const number = Number(String(url).split("/").at(-1));
     gets.push(number);
     if (number === 1) {
@@ -3191,6 +3525,7 @@ test("GitHub activity includes source links and distinguishes unavailable reposi
     assert.equal(url, "https://api.github.com/repos/owner/project/events?per_page=30");
     return Response.json([
       { id: "1", type: "PullRequestEvent", payload: { action: "closed", number: 12, pull_request: { merged: true } } },
+      { id: "merged", type: "PullRequestEvent", payload: { action: "merged", number: 13 } },
       { id: "2", type: "ReleaseEvent", payload: { release: { tag_name: "stable/v1" } } },
       { id: "3", type: "WatchEvent", payload: {} },
       { type: "PushEvent", payload: {} },
@@ -3200,9 +3535,11 @@ test("GitHub activity includes source links and distinguishes unavailable reposi
   const { repositories } = await fetchProjectActivity(["owner/project", "owner/missing"], { fetcher: fakeFetch });
   const [project, missing] = repositories;
   assert.ok("events" in project);
-  assert.equal(project.events.length, 2);
+  assert.equal(project.events.length, 3);
   assert.equal(project.events[0].merged, true);
   assert.equal(project.events[0].url, "https://github.com/owner/project/pull/12");
-  assert.equal(project.events[1].url, "https://github.com/owner/project/releases/tag/stable%2Fv1");
+  assert.deepEqual([project.events[1].action, project.events[1].merged, project.events[1].url],
+    ["merged", true, "https://github.com/owner/project/pull/13"]);
+  assert.equal(project.events[2].url, "https://github.com/owner/project/releases/tag/stable%2Fv1");
   assert.deepEqual(missing, { repo: "owner/missing", unavailable: "HTTP 404" });
 });

@@ -20,8 +20,8 @@ import { openHcRunner } from "./durable_runner.ts";
 import { DurableRuntime } from "./durable_runtime.ts";
 import { DurableStore } from "./durable_store.ts";
 import type { openNativeState } from "./native_config.ts";
-import { discordText, fetchProjectActivity, openProjectAgent } from "./project_agent.ts";
-import { projectChannels, type ProjectChannel } from "./project_channels.ts";
+import { discordText, fetchProjectActivity, openProjectAgent, type ProjectEvent } from "./project_agent.ts";
+import { defaultAnnouncementTypes, projectChannels, type ProjectChannel } from "./project_channels.ts";
 import { openProjectFeed } from "./project_feed.ts";
 import { runProjectPoll } from "./project_poll.ts";
 import { loadProjectPrompts } from "./project_prompts.ts";
@@ -52,7 +52,7 @@ let agent: Awaited<ReturnType<typeof openProjectAgent>> | undefined;
 let client: Client | undefined;
 let finishQuestions: (() => Promise<unknown>) | undefined;
 let questionsDone: Promise<unknown> | undefined;
-let pollTask: Promise<void> | undefined;
+let announcementTask: Promise<void> | undefined;
 let starting = true;
 let stopping = false;
 
@@ -67,7 +67,7 @@ function stop() {
         (async () => {
           if (finishQuestions) questionsDone = Promise.race([finishQuestions(), sleep(5_000, undefined, { ref: false })]);
           await questionsDone;
-          await Promise.allSettled([pollTask, eventTask, durableTask, dialogueTask, callbacks?.close()]);
+          await Promise.allSettled([announcementTask, eventTask, durableTask, dialogueTask, callbacks?.close()]);
         })(),
       ]);
       if (viewer.status === "rejected") throw viewer.reason;
@@ -153,6 +153,8 @@ async function main() {
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
     allowedMentions: { parse: [] },
   });
+  const publishAnnouncement = createAnnouncementPublisher(discord.rest);
+  const nativeFeeds = new Map<string, ReturnType<typeof openProjectFeed>>();
   let durable: DurableRuntime | undefined;
   let dialogueStore: DurableStore | undefined;
   let dialogueEventsPath = statePath.replace(/\.messages\.sqlite3$/, ".dialogue.sqlite3");
@@ -168,11 +170,18 @@ async function main() {
       const secrets = presentationSecrets();
       return secrets && [...secrets, ...observedRelaySecrets, ...githubReadCredentials];
     };
-    const [{ openNativeEventBus }, { createGitHubObjectReader, createGitHubReviewReader, createGitHubApprovalReviewsReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createPublishedReviewReader, createReviewPublicationReconciler }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
+    const [{ openNativeEventBus }, { createGitHubObjectReader, createRecentGitHubObjectsReader, createGitHubReviewReader, createGitHubApprovalReviewsReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createPublishedReviewReader, createReviewPublicationReconciler }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts")]);
     const readObject = createGitHubObjectReader(githubFetcher, undefined, true);
     const reported = new Map<string, string>();
     eventBus = openNativeEventBus(config, state, {
       readObject,
+      readRecentObjects: createRecentGitHubObjectsReader(githubFetcher),
+      enqueueAnnouncement(workflow, event) {
+        const channelId = config.instance.discord.channelIds[workflow.discordChannel];
+        const feed = nativeFeeds.get(channelId);
+        if (!feed) throw new Error("announcement_channel_unavailable");
+        feed.enqueue(workflow.repository, event);
+      },
       bucketSecrets: controlPlaneSecrets,
       ledgerChannel: (repository) => {
         const workflow = config.workflows.get(repository);
@@ -192,7 +201,7 @@ async function main() {
     dialogueEventsPath = join(state.directory, "events.sqlite3");
     dialogueSecrets = controlPlaneSecrets;
     // openNativeState holds the process lock, so a successor can adopt the same lease owner.
-    const runtime = durable = new DurableRuntime({ bus: eventBus, store, config, readObject, owner: `native:${config.instance.relay.consumerId}`,
+    const runtime = durable = new DurableRuntime({ bus: eventBus, store, config, readObject, secrets: controlPlaneSecrets, owner: `native:${config.instance.relay.consumerId}`,
       async readRepositoryId(workflow, signal) {
         const response = await githubFetcher(`https://api.github.com/repos/${workflow.repository}`, { signal });
         if (!response.ok) {
@@ -338,6 +347,17 @@ async function main() {
         async () => (await ready.guilds.fetch(guildId)).commands.fetch(),
         (error) => console.error(`清理旧 /ask 命令失败 (${errorDetail(error)})`),
       );
+      const feedChannels = channels.filter((channel) => channel !== undefined);
+      if (subscriptions.size) {
+        announcementTask = (native ? runRoutedFeed(feedChannels) : pollActivity(feedChannels)).catch((error: unknown) => {
+          if (shutdown.signal.aborted) return;
+          console.error(`播报循环退出 (${errorDetail(error)})`);
+          process.exitCode = 1;
+          stop();
+        });
+      } else {
+        logReady();
+      }
       eventTask = eventBus?.run(shutdown.signal).catch(() => {
         console.error("事件总线循环退出");
         process.exitCode = 1;
@@ -348,15 +368,6 @@ async function main() {
         process.exitCode = 1;
         stop();
       });
-      if (subscriptions.size) {
-        pollTask = pollActivity(channels.filter((channel) => channel !== undefined)).catch((error: unknown) => {
-          console.error(`播报循环退出 (${errorDetail(error)})`);
-          process.exitCode = 1;
-          stop();
-        });
-      } else {
-        logReady();
-      }
       console.log(`已连接服务器 ${guildId}，配置的频道为 ${channelIds.join(", ")}`);
     } catch (error) {
       if (shutdown.signal.aborted) return;
@@ -366,26 +377,59 @@ async function main() {
     }
   });
 
-  function pollActivity(channels: readonly { channel: SendableChannels; subscription: ProjectChannel }[]) {
-    const publishAnnouncement = createAnnouncementPublisher(discord.rest);
-    return runProjectPoll(channels.map(({ channel, subscription }) => ({
+  type FeedChannel = { channel: SendableChannels; subscription: ProjectChannel };
+  function openFeed({ channel, subscription }: FeedChannel, routedEvents = false) {
+    const routedIntervals = new Map<ProjectEvent["type"], number | null>();
+    for (const type of [...defaultAnnouncementTypes, "IssueCommentEvent"] as const) {
+      routedIntervals.set(type, type === "ReleaseEvent" ? 60 : null);
+    }
+    return openProjectFeed({
+      statePath: subscription.feedStatePath,
+      routedEvents,
       channelId: channel.id,
       repos: subscription.repos,
-      pollIntervalSeconds: subscription.pollIntervalSeconds,
-      openFeed: () => openProjectFeed({
-        statePath: subscription.feedStatePath,
-        channelId: channel.id,
-        repos: subscription.repos,
-        announcementTypes: subscription.announcementTypes,
-        announcementIntervals: subscription.announcementIntervals,
-        maxEventAgeMinutes: announcementMaxAgeMinutes,
-        summarize: projectAgent.summarize,
-        summarizeDigest: projectAgent.summarizeDigest,
-        inspectGeneration: projectAgent.inspectGeneration,
-        abortGeneration: projectAgent.abortGeneration,
-        publish: ({ content, nonce }, signal) => publishAnnouncement(channel.id, { content: discordText(content), nonce }, signal),
-        onError: (source, reason) => console.error(`频道 ${channel.id} 的 ${source} 播报暂未完成 (${native ? "运行时错误" : reason})`),
-      }),
+      announcementTypes: subscription.announcementTypes,
+      announcementIntervals: routedEvents ? routedIntervals : subscription.announcementIntervals,
+      maxEventAgeMinutes: routedEvents ? 24 * 60 : announcementMaxAgeMinutes,
+      summarize: projectAgent.summarize,
+      summarizeDigest: projectAgent.summarizeDigest,
+      inspectGeneration: projectAgent.inspectGeneration,
+      abortGeneration: projectAgent.abortGeneration,
+      publish: ({ content, nonce }, signal) => publishAnnouncement(channel.id, { content: discordText(content), nonce }, signal),
+      onError: (source, reason) => console.error(`频道 ${channel.id} 的 ${source} 播报暂未完成 (${native ? "运行时错误" : reason})`),
+    });
+  }
+
+  async function runRoutedFeed(channels: FeedChannel[]) {
+    const signal = shutdown.signal;
+    try {
+      for (const channel of channels) nativeFeeds.set(channel.channel.id, openFeed(channel, true));
+      logReady();
+      // A slow summary in one channel must not delay another channel's feed.
+      const ticks = channels.map(async ({ channel }) => {
+        const feed = nativeFeeds.get(channel.id)!;
+        while (!signal.aborted) {
+          try {
+            await feed.tick({ fetchedAt: new Date().toISOString(), repositories: [] }, signal);
+          } catch (error) {
+            if (!signal.aborted) console.error(`频道 ${channel.id} 的动态播报暂未完成 (${errorName(error)})`);
+          }
+          await sleep(1_000, undefined, { signal }).catch(() => {});
+        }
+      });
+      await Promise.all(ticks);
+    } finally {
+      for (const feed of nativeFeeds.values()) feed.close();
+      nativeFeeds.clear();
+    }
+  }
+
+  function pollActivity(channels: readonly FeedChannel[]) {
+    return runProjectPoll(channels.map((entry) => ({
+      channelId: entry.channel.id,
+      repos: entry.subscription.repos,
+      pollIntervalSeconds: entry.subscription.pollIntervalSeconds,
+      openFeed: () => openFeed(entry),
     })), {
       signal: shutdown.signal,
       fetchActivity: (repos, signal) => fetchActivity(repos, signal, 100, true),

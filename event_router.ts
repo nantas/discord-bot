@@ -14,6 +14,7 @@ export type IssueState = {
   closedAt?: string | null;
   issueType?: string | null;
   stage: string | null;
+  contractHash?: string;
   scopeFingerprint?: string;
   updatedAt: string;
 };
@@ -50,6 +51,9 @@ export type DiscordRequest = {
   requester: { discordUserId: string; authorizationReceipt: string };
   sourceMessageUrl: string;
   protocolRevision: string;
+  issueNumber?: number;
+  pullRequestNumber?: number;
+  parentTransactionId?: string;
 };
 export type DiscordRequestRef = { repository: { id: 0; fullName: string }; object: { kind: "discord_request"; number: 0; sourceMessageUrl: string } };
 export type TransactionRef = ObjectRef | DiscordRequestRef;
@@ -66,7 +70,7 @@ type EnvelopeBase = Omit<Decision, "action" | "route"> & {
 };
 export type GitHubDispatchEnvelope = EnvelopeBase & (
   | { action: "REVIEW"; role: "review"; object: { kind: "pull_request"; number: number; headSha: string }; route: { configRevision: string } }
-  | { action: "EXEC" | "CONSULT"; role: "execution"; object: { kind: "issue"; number: number }; route: IssueRoute }
+  | { action: "EXEC" | "CONSULT"; role: "execution"; object: { kind: "issue"; number: number; contractHash?: string }; route: IssueRoute }
 );
 
 export type DiscordDispatchEnvelope = EnvelopeBase & { object: DiscordRequest; route: { configRevision: string } } & (
@@ -79,6 +83,10 @@ export function validDiscordDispatch(envelope: DiscordDispatchEnvelope) {
   const { action, role, object, route } = envelope;
   return ["CONSULT", "REVIEW", "EXEC", "ISSUE_CREATE"].includes(action) && role === (action === "REVIEW" ? "review" : "execution") &&
     object.targetRepository === envelope.repository && object.summary.trim() && object.requester.authorizationReceipt.trim() &&
+    (object.issueNumber === undefined || (action === "EXEC" || action === "CONSULT") &&
+      Number.isSafeInteger(object.issueNumber) && object.issueNumber > 0 && object.pullRequestNumber === undefined) &&
+    (object.pullRequestNumber === undefined || action === "CONSULT" && Number.isSafeInteger(object.pullRequestNumber) && object.pullRequestNumber > 0) &&
+    (object.parentTransactionId === undefined || /^[a-f0-9]{64}$/.test(object.parentTransactionId)) &&
     /^[1-9][0-9]*$/.test(object.requester.discordUserId) && /^https:\/\/discord\.com\/channels\/[1-9][0-9]*\/[1-9][0-9]*\/[1-9][0-9]*$/.test(object.sourceMessageUrl) &&
     /^[a-f0-9]{40}$/.test(object.protocolRevision) && Object.keys(route).length === 1 && route.configRevision.trim();
 }
@@ -179,6 +187,6 @@ export function freezeEnvelope(workflow: Workflow, ref: ObjectRef, state: Object
   }
   if ((decision.action === "EXEC" || decision.action === "CONSULT") && state.kind === "issue" && "matchKind" in decision.route) {
     return { ...common, action: decision.action, role: "execution", route: decision.route,
-      object: { kind: "issue", number: ref.object.number } };
+      object: { kind: "issue", number: ref.object.number, ...(state.contractHash !== undefined && { contractHash: state.contractHash }) } };
   }
 }

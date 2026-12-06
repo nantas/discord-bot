@@ -65,7 +65,8 @@ const filters = {
 
 type ResolveToolScope = (api: ToolExecutionApi, context: Context, tool: string) => Promise<{
   requestId: string; submissionId: SubmissionId; allowedRepos: readonly string[];
-  guildId: string; parentChannelId: string; channelId: string; messageId: string; authorId: string;
+  guildId: string; parentChannelId: string; channelId: string; messageId: string; authorId: string; referenceMessageId?: string;
+  reserveDispatch(): boolean;
 } | undefined>;
 export type ExtendDialogueTools = (resolveScope: ResolveToolScope) => readonly ToolRegistration[];
 
@@ -104,8 +105,10 @@ export function dialogueExtension(prompt: string, service: () => ReturnType<type
   if (extendTools) tools.push(...extendTools(async (api, context, tool) => {
     const request = await currentRequest(api, context, tool);
     if (!request?.submissionId) return;
-    const scope = service()?.toolTurn(api.conversationId, request);
-    if (scope) return { requestId: request.requestId, submissionId: request.submissionId, ...scope };
+    const buckets = service();
+    const scope = buckets?.toolTurn(api.conversationId, request);
+    if (buckets && scope) return { requestId: request.requestId, submissionId: request.submissionId, ...scope,
+      reserveDispatch: () => buckets.reserveDispatch(api.conversationId, request, JSON.stringify(api.taskId)) };
   }));
   return defineExtension({ name: "discord-dialogue", sections, tools });
 }
@@ -163,12 +166,11 @@ export function createDialogueBuckets({ store, eventsPath, agent, port, secrets,
       }
     } catch (error) { onError(error); }
     if (turn.reference_message_id) try {
-      const target = resolveReplyTargetContext(store, turn.actual_channel_id, turn.reference_message_id, repos);
+      const target = resolveReplyTargetContext(store, turn.actual_channel_id, turn.reference_message_id, repos, secrets);
       if (target) {
         // Preserve the authoritative state fields when an object title or card body is long.
         if (target.object.title) target.object.title = truncateUtf8(clean(target.object.title), 600);
         if (target.approval) target.approval.question = truncateUtf8(clean(target.approval.question), 2000);
-        if (target.handoff) target.handoff.summary = truncateUtf8(clean(target.handoff.summary), 2000);
         projected.replyTarget = cleanData("ReplyTargetContext", target);
       }
     } catch (error) { onError(error); }
@@ -267,7 +269,20 @@ export function createDialogueBuckets({ store, eventsPath, agent, port, secrets,
       if (!scope) return;
       const { turn, repos } = scope;
       return { allowedRepos: repos, guildId: turn.guild_id, parentChannelId: turn.parent_channel_id,
-        channelId: turn.actual_channel_id, messageId: turn.discord_message_id, authorId: turn.author_id };
+        channelId: turn.actual_channel_id, messageId: turn.discord_message_id, authorId: turn.author_id,
+        referenceMessageId: turn.reference_message_id ?? undefined };
+    },
+    reserveDispatch(conversation: ConversationId, request: Projection, taskId: string) {
+      // Namespace tool receipts away from the 64-hex transaction IDs used by worker callbacks.
+      return store.events.atomic(() => {
+        if (!lookupRequest(conversation, request)) return false;
+        const owner = `dispatch-limit:${request.requestId}`;
+        const receipts = db.prepare("SELECT requestId FROM event_callback_receipts WHERE transactionId = ?").all(owner);
+        if (receipts.some(row => row.requestId === taskId)) return true;
+        if (receipts.length >= 2) return false;
+        db.prepare("INSERT INTO event_callback_receipts VALUES (?, ?, '{}', 'true')").run(owner, taskId);
+        return true;
+      });
     },
     authorize(conversation: ConversationId, request: Projection, repo: string) {
       const match = lookupRequest(conversation, request);

@@ -1,6 +1,66 @@
 import type { ReviewReceipt } from "./event_store.ts";
-import { jsonObject } from "./relay/pointer.ts";
+import { githubLogin, isSequence, jsonObject, validReleaseTag, type EventPointer } from "./relay/pointer.ts";
 import { stableKey, type ObjectRef, type ReadObject, type Workflow } from "./event_router.ts";
+import { readIssueContractHash } from "./issue_contract.ts";
+
+export type ReadRecentGitHubObjects = (workflow: Workflow, source: "releases" | "issues", now: number,
+  signal?: AbortSignal) => AsyncIterable<EventPointer>;
+
+const recentObjectWindowMs = 24 * 60 * 60 * 1_000;
+
+export function createRecentGitHubObjectsReader(fetchRepository: typeof fetch): ReadRecentGitHubObjects {
+  return async function* (workflow, source, now, signal) {
+    const repo = workflow.repository;
+    const base = `https://api.github.com/repos/${repo}`;
+    const since = now - recentObjectWindowMs;
+    const receivedAt = new Date(now).toISOString();
+    const request = async (url: string) => {
+      const response = await fetchRepository(url, { headers: { Accept: "application/vnd.github+json" },
+        signal: AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]) });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`github_object_list_${response.status}`);
+      }
+      return response;
+    };
+    const identity = jsonObject(await (await request(base)).json());
+    if (!isSequence(identity?.id) || !identity.id || typeof identity.full_name !== "string" ||
+      identity.full_name.toLowerCase() !== repo) throw new Error("invalid_github_repository_identity");
+    const repository = { id: identity.id, fullName: repo };
+    const path = source === "releases" ? `${base}/releases?per_page=10` :
+      `${base}/issues?state=open&sort=updated&direction=desc&since=${encodeURIComponent(new Date(since).toISOString())}&per_page=100`;
+    for (let page = 1; ; page++) {
+      const response = await request(page === 1 ? path : `${path}&page=${page}`);
+      const entries: unknown = await response.json();
+      if (!Array.isArray(entries)) throw new Error("invalid_github_object_list");
+      for (const value of entries) {
+        const item = jsonObject(value);
+        if (!item) continue;
+        if (source === "releases") {
+          const { id, tag_name: tag, published_at: publishedAt } = item;
+          if (!isSequence(id) || !id || !validReleaseTag(tag) || typeof publishedAt !== "string" ||
+            !(Date.parse(publishedAt) >= since) || item.draft !== false || typeof item.prerelease !== "boolean" ||
+            typeof item.url !== "string" || item.url.toLowerCase() !== `${base}/releases/${id}`) continue;
+          yield { repository, receivedAt, object: { kind: "repository" }, event: "release", action: "published",
+            releaseId: id, releaseTag: tag, publishedAt, actor: githubLogin(jsonObject(item.author)?.login),
+            deliveryId: stableKey("object-reconcile", repository.id, "release", id) };
+        } else {
+          const { number, created_at: createdAt, updated_at: updatedAt } = item;
+          if (!isSequence(number) || !number || item.state !== "open" ||
+            typeof updatedAt !== "string" || !(Date.parse(updatedAt) >= since) ||
+            typeof createdAt !== "string" || !(Date.parse(createdAt) >= since) ||
+            typeof item.repository_url !== "string" || item.repository_url.toLowerCase() !== base) continue;
+          // GitHub's repository issues endpoint includes pull requests.
+          const kind = jsonObject(item.pull_request) ? "pull_request" : "issue";
+          yield { repository, receivedAt, object: { kind, number }, event: kind === "issue" ? "issues" : "pull_request",
+            action: "opened", updatedAt, actor: githubLogin(jsonObject(item.user)?.login),
+            deliveryId: stableKey("object-reconcile", repository.id, kind, number) };
+        }
+      }
+      if (source === "releases" || !/;\s*rel="next"/.test(response.headers.get("link") ?? "")) return;
+    }
+  };
+}
 
 type HumanApprovalReview = { actor: string; headSha: string; submittedAt: number; decision: "approve" | "reject" };
 type ListedApprovalReview = HumanApprovalReview & { reviewId: number };
@@ -277,8 +337,10 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
     if (issue.type != null && typeof type !== "string") throw new Error("invalid_github_issue_type");
     const fields = readIssueFields ? await readIssueFields(ref, workflow.issue.stageSource, signal) :
       { stage: await readStage(issuePath, workflow.issue.stageSource.field, signal) };
+    const contractHash = readIssueContractHash(issue.body);
     return { kind, title: textOrNull(issue.title), state: issue.state, labels, closedAt: typeof issue.closed_at === "string" ? issue.closed_at : null,
       issueType: typeof type === "string" ? type : null, ...fields, updatedAt: issue.updated_at,
+      ...(contractHash !== undefined && { contractHash }),
       ...(includeApprovalScope && { scopeFingerprint: stableKey(textOrNull(issue.title), textOrNull(issue.body)) }) };
   };
 }

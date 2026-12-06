@@ -29,7 +29,7 @@ flowchart TD
 | `web/` | 目标新增目录。只读 UI、HTTP 读模型及 SSE 展示。 |
 | `discord_bot.ts`、`bot_settings.ts` | `discord_bot.ts` 为进程入口，无直接导出。沿用进程生命周期接入收件、定时器及控制面，按配置 Schema 演进 `readBotSettings`。 |
 | `project_agent.ts` | 管理 Pi Durable 频道对话 Bucket 和稳定的回合身份。Discord 控制面卡片由 `durable_discord.ts` 确定性生成。 |
-| `project_channels.ts`、`project_poll.ts`、`project_feed.ts` | 沿用 `projectChannels` 的频道解析、`planProjectPoll`、`runProjectPoll` 与 `openProjectFeed` 的周期性播报和状态恢复接口。既有 GitHub Events 轮询继续服务兼容播报，控制面派发只使用已收件的规范化事件。 |
+| `project_channels.ts`、`project_poll.ts`、`project_feed.ts` | 原生入口复用 `projectChannels` 和 `openProjectFeed` 的持久播报队列。`planProjectPoll` 和 `runProjectPoll` 服务于兼容入口。 |
 | `discord_mention.ts`、`discord_reply.ts`、`discord_publish.ts` | 复用 `listenForQuestions`、`discordReplyParts`、`sendDiscordReply`、`createAnnouncementPublisher` 对应的 Discord 事件接入、消息格式和发送经验。审批使用 Discord 按钮、提及命令及持久审批记录。GitHub 走原生动作，经收件箱进入同一审批状态机。 |
 | `config/`、`settings.local.json` | 目标全局和单仓配置及本机私有实例输入，启动时统一校验。 |
 | `prompts/`、`deploy/` | 前者保留上游问答、播报提示词，以及通用 Lead 派发协议（`durable-dispatch.md`）与 Durable Agent 人机呈现提示词（`durable-handoff.md`）。后者及镜像文件作为上游历史参考。 |
@@ -41,9 +41,17 @@ flowchart TD
 1. GitHub 对用户域名的 HTTPS `POST /v1/github/webhook` 发起投递。服务校验体积上限、事件字段以及原始字节串的 `X-Hub-Signature-256`，使用 HMAC-SHA256 并以恒定时间比较摘要，验证先于解析与入队。HTTPS 证书与 HMAC 密钥在 ECS 私有配置管理。
 2. 成功验签后分配单调 `sequence`，按 `X-GitHub-Delivery` 去重并事务写入。轻量指针保留 Delivery、时间、仓 ID 与 `owner/repo`、事件及 action、对象类型与编号、观察到的 head SHA、评论或 review ID、变更版本或必要的最小事件标记。对 `pull_request.closed`，签名载荷原有的 `closed_at` 与 `merged` 是必存字段，用于绑定关闭轮次，本机再与实时状态对账。原文和凭据不落队列。审批正文、actor 权限、当前标签、Project 字段及 PR 状态由本机通过 GitHub 回源。仅在持久提交后返回 2xx，失败返回非 2xx，运维按 GitHub 交付记录补投失败请求。
 3. Mac 主动发起鉴权 TLS 请求。`GET /v1/events?after=<sequence>` 支持长轮询或 `Accept: text/event-stream` 的 SSE，事件 ID 为 `sequence`。本机先把每条指针纳入持久本地收件箱，再以 `POST /v1/ack` 提交已连续落盘的最高 `sequence`。ACK 按同一消费者单调推进，重复 ACK 返回同一状态。断开后以最后持久化位置重拉，重复入站由本机 Delivery 唯一键吸收。
-4. 每个实例使用独立消费者凭据，拉取及 ACK 核对消费者身份与已发范围。服务保留未 ACK 的队列，按容量告警和背压，已 ACK 指针按保留窗口回收并保留去重收据覆盖重投窗口。游标落在已回收范围时返回明确错误，由操作者对账，避免静默跳过。公共入口做请求速率控制，日志排除密钥、签名、正文及仓库私有上下文。
+4. 每个实例使用独立消费者凭据，拉取及 ACK 核对消费者身份与已发范围。服务保留未 ACK 的队列，按容量告警和背压，已 ACK 指针按保留窗口回收并保留去重收据覆盖重投窗口。游标落在已回收范围时返回 `410 cursor_expired` 及 `minAfter`。本机记录缺口并从该保留下界续拉，由对象对账补收范围内的缺失事件。公共入口做请求速率控制，日志排除密钥、签名、正文及仓库私有上下文。
 
 ECS 的业务边界止于验签、持久排队和交付确认。Mac 本地先匹配活跃订阅，命中则确定性直投并禁止唤醒外环模型。未命中的新事件交由配置路由，需代理的路由再生成已校验的信封。 [订阅与投递](control-execution-protocol.md#订阅与投递)
+
+## GitHub 动态与对象对账
+
+原生模式通过 Relay 和 EventBus 接收 GitHub 动态。命中事务订阅的 Issue/PR 事件投递给原事务，路由为 `EXEC`、`CONSULT`、`REVIEW` 的事件创建持久事务，由事务卡片呈现。仓级 Release、带有效提交 SHA 的分支推送和 `NOTIFY` 路由进入同一只读播报队列，在对应主频道以 `SuppressEmbeds` 发送。
+
+Relay 的 Release 指针保留 ID、tag 和发布时间。控制面使用仓级只读凭据回查已发布且非草稿的 Release，以 ID 或编码后的 tag 查找，并核对返回的仓和 tag。版本发布按仓名忽略大小写归组，按发布时间及数字感知 tag 排序，原生模式将同一频道 60 秒内收到的 Release 合并汇总。只有存在可用 Release 说明的批次才要求模型返回中文结构化摘要。版本范围、分类标题和规范发布链接由程序生成。
+
+对象对账在启动及此后每 `objectReconcileSeconds` 秒执行。每个工作流仓读取最新一页 Release（最多 10 条）及最近 24 小时创建且仍开放的 Issue/PR。Issue/PR 列表按更新时间筛查，再按创建时间确定补收范围。24 小时内发布的 Release 也按稳定身份去重。首次发现的对象写入原收件箱，经过相同的回源与路由，且不推进 Relay 序号，迟到 Webhook 和重复扫描沿用已有记录。窗口内已关闭的 Issue/PR、较旧的 Release 及中间状态变化仍需各自的 Webhook 或现有已知 Issue 字段对账。事件收件箱和播报队列沿用既有 SQLite schema。 [#54](https://github.com/nantas/discord-bot/issues/54)
 
 ## Bucket conversation 与 Active Ledger
 
@@ -79,7 +87,9 @@ SQLite `dialogue_turns` 以入站 `discordMessageId` 去重。控制面先持久
 
 Discord 对话派单（`discord_request`）的交接、审批和阻塞卡发回原主频道或仍可用的原线程。控制面校验冻结消息链接、配置服务器、工作流父频道及已记录的来源范围。校验失败或线程不可用时，按目标工作流的播报配置投递。若播报所用的每日线程正是不可用的源线程，则发到目标工作流的主频道。首次在原频道或原线程发卡时，使用 `message_reference` 引用原消息，并设 `fail_if_not_exists: false`，原消息删除后仍可投递。同一张卡后续就地编辑，无需附带引用。卡片以冻结的动作标签和首句短标题标识请求，正文的「任务说明」展示原请求并按卡片长度截断，技术详情可查看完整原始说明。GitHub Issue 和 PR 继续按播报配置投递。 [Discord 通知投影与交互](control-execution-protocol.md#discord-通知投影与交互)
 
-对直接回复，按实际 Discord 目标的 `(channel_id, message_id)` 索引查 `discord_message_mappings`，从对应 `presentation_slots` 和 `approvals` 或 `phase_handoffs` 等权威行构造 `ReplyTargetContext`，包含当前 `allowedRepos` 范围内的仓库、对象、事务、卡片类型和最新适用状态。目标归属无法确定或超出范围时省略这些详情。Living Card 多次编辑时使用该消息对应的最新有效投影和当前审批记录。Components V2 卡片的 `content` 可为空，归属及审批状态全部取自持久记录。`transactions.object_title` 保存对象标题，`presentation_pending` 保留待对账投影。对 `pending` 审批卡的普通文本 Reply 仅供讨论和草拟意见，禁止直接改变审批状态，正式决定须通过确定性审批入口。
+对直接回复，按实际 Discord 目标的 `(channel_id, message_id)` 索引查 `discord_message_mappings`，从对应 `presentation_slots` 和 `approvals` 或 `phase_handoffs` 等权威行构造 `ReplyTargetContext`，包含当前 `allowedRepos` 范围内的仓库、对象、事务、卡片类型和最新适用状态。目标归属无法确定或超出范围时省略这些详情。`ISSUE_CREATE` 完成卡在 Discord 呈现回执后持久关联新建 Issue。回复该卡时按新建 Issue 的目标仓校验频道范围，补充通过现有事务或带 Issue 编号的 `EXEC` 交由工作仓。Living Card 多次编辑时使用该消息对应的最新有效投影和当前审批记录。Components V2 卡片的 `content` 可为空，归属及审批状态全部取自持久记录。`transactions.object_title` 保存对象标题，`presentation_pending` 保留待对账投影。对 `pending` 审批卡的普通文本 Reply 仅供讨论和草拟意见，禁止直接改变审批状态，正式决定须通过确定性审批入口。
+
+`resolveReplyTargetContext` 为卡片交接投影 `headline`、`summary`、`nextStep`、`options` 和 `evidence`。字段先脱敏再按字节裁剪，证据保留可用的完整 HTTPS URL。回复 `CONSULT` 卡片的细节问题优先使用该投影。范围扩展或获准推进时，后续派发可通过 `parentTransactionId` 继承授权范围内的前序交接。 [交接继承与派发门禁](control-execution-protocol.md#对话派发与审批门禁)
 
 ### 只读历史检索与控制面工具
 
@@ -87,9 +97,13 @@ Discord 对话派单（`discord_request`）的交接、审批和阻塞卡发回�
 
 控制面对话只挂载两类工具。只读观测包括 `search_ledger_history` 和无状态、请求级 GitHub 读取，每次调用校验当前提交及 `allowedRepos`，限制时间、次数和结果体积。执行面派发仅通过 `dispatch_repo_task` 或 `propose_tx_recovery` 提交结构化提案，按事务和审批规则推进。控制面不向模型开放本地仓库文件读取、shell、裸 `hc`、GitHub 写入或运营回调能力。读代码和业务执行交给目标仓 runner。 [派发门禁](control-execution-protocol.md#对话派发与审批门禁)
 
-GitHub 只读工具提供 `get_issue`、`get_pull_request`、`list_pull_request_files`、`list_issues` 和 `list_pull_requests`。Issue 和 PR 摘要包含标签与最近更新时间，PR 摘要同时提供可用的草稿状态。`get_issue` 返回可用的原生 `issueType`。`get_issue` 和 `list_issues` 返回有效正文契约头中的 `contractHash`。`list_issues` 支持用 `label` 或 `labels` 筛选标签，并过滤 GitHub Issues API 混入的 PR，同时报告过滤数量。`get_issue` 与 `list_issues` 默认读取工作流 `issue.stageSource.field` 指定的组织字段。调用 `list_issues` 时可将 `includeStage` 设为 `false` 跳过补充查询。字段成功回源但未设置时返回 `null`。字段回源失败时省略该值，单条查询标记 `stageStatus` 为 `unavailable`，列表报告失败数量。指定 `stage` 时只返回当前页中实时字段值精确匹配的 Issue。字段未配置时返回空页并标记 `stageStatus: "unconfigured"`。 [工作流配置](workflow-config-schema.md#单仓工作流-schema)
+GitHub 只读工具提供 `get_issue`、`get_pull_request`、`read_github_body`、`list_issue_comments`、`list_pull_request_files`、`list_issues` 和 `list_pull_requests`。Issue 和 PR 摘要包含标签与最近更新时间，PR 摘要同时提供可用的草稿状态。`get_issue` 返回可用的原生 `issueType`。`get_issue` 和 `list_issues` 返回有效正文契约头中的 `contractHash`。`list_issues` 支持用 `label` 或 `labels` 筛选标签，并过滤 GitHub Issues API 混入的 PR，同时报告过滤数量。`get_issue` 与 `list_issues` 默认读取工作流 `issue.stageSource.field` 指定的组织字段。调用 `list_issues` 时可将 `includeStage` 设为 `false` 跳过补充查询。字段成功回源但未设置时返回 `null`。字段回源失败时省略该值，单条查询标记 `stageStatus` 为 `unavailable`，列表报告失败数量。指定 `stage` 时只返回当前页中实时字段值精确匹配的 Issue。字段未配置时返回空页并标记 `stageStatus: "unconfigured"`。 [工作流配置](workflow-config-schema.md#单仓工作流-schema)
 
-两个列表支持按 `open`、`closed` 或 `all` 查询，默认 `open`，页码范围 1–100，每页 1–30 条，默认 20 条。分页状态依据 GitHub 的下一页链接和过滤前的条数判断。变更文件清单读取首屏 10 条。每回合最多 6 次 GitHub 工具调用。Stage 列表查询只补充前 20 条 Issue，每次最多发出 20 个 Stage 子请求、并发 5 个、单条最多读取 5 页。含 Stage 查询的工具调用时限为 15 秒，其余为 8 秒。超过可补充条数时报告 `stagesTruncated`。工具输出限制为 24 KiB。列表超限时保留能容纳的前缀，标记 `truncated` 并将 `pagination` 设为 `more`。外部内容作为经过凭据脱敏并转义 `<` 的不可信 JSON 交给模型。
+`get_issue` 和 `get_pull_request` 返回最多 4,000 个 UTF-16 代码单元的正文，报告 `bodyLength`、`bodyTruncated` 及截断时的 `nextBodyOffset`。正文在分页前统一做凭据脱敏和链接移除。`read_github_body` 按偏移读取正文，`maxChars` 上限为 12,000 个代码单元，并返回实际偏移、实际长度、总长度和下一偏移。偏移落在代理对中间时退回该字符的起点。单代码单元的窗口可以返回一个完整的补充平面字符。`list_issue_comments` 分页读取 Issue 或 PR 的会话评论，默认每页 10 条，上限 20 条。每条评论投影作者、时间、正文、长度和截断标记，正文上限为 2,000 个代码单元。这两个工具均跳过组织 Stage 查询。
+
+Issue 和 PR 列表支持按 `open`、`closed` 或 `all` 查询，默认 `open`，页码范围 1–100，每页 1–30 条，默认 20 条。分页状态依据 GitHub 的下一页链接和过滤前的条数判断。变更文件清单读取首屏 10 条。每回合最多 6 次 GitHub 工具调用。Stage 列表查询只补充前 20 条 Issue，每次最多发出 20 个 Stage 子请求、并发 5 个、单条最多读取 5 页。含 Stage 查询的工具调用时限为 15 秒，其余为 8 秒。超过可补充条数时报告 `stagesTruncated`。工具输出限制为 24 KiB。列表超限时保留能容纳的前缀，标记 `truncated` 并将 `pagination` 设为 `more`。外部内容作为经过凭据脱敏并转义 `<` 的不可信 JSON 交给模型。
+
+控制面从 GitHub、总账与已投影交接直接回答盘点、状态、流程和事实问题。遇到正文截断或需要讨论记录时主动补读。明确仓与对象的设计、实现、冲突或推进问题自动派发只读 `CONSULT`，控制面先提供已核实事实，再通过目标仓交接报告仓内分析。目标有歧义或属于泛聊时先澄清。人类要求只谈现有材料时按该边界回答。同对象的活跃咨询可复用，独立的执行事务可以同时推进。默认总并发为 2 时，咨询最多占 1 个执行槽位。咨询运行失败后的终态灰卡提供原因和重新发起指引。 [Issue #61 设计](https://github.com/nantas/discord-bot/issues/61#issuecomment-7451955192)
 
 凭据脱敏覆盖四处边界。
 

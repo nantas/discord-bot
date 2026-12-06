@@ -125,13 +125,19 @@ contract_hash: ${hash}
 -->`;
 
 const provenance = `<!-- pi-agent-turn -->
-<!-- pi-provenance: {"actor":"local-agent","mode":"human-authorized","trigger":"synthetic test","auth_evidence":"test grant","tx":"test-session"} -->`;
-const banner = "> 🛡️ **[Human-Authorized Agent Action]** `local-agent` · Trigger `synthetic test` · Session `test-session` · Authorization `test grant`";
+<!-- pi-provenance: {"actor":"local-agent","mode":"human-authorized","trigger":"draft -> ready","auth_evidence":"test grant","tx":"test-session"} -->`;
+const banner = "> 🛡️ **[Human-Authorized Agent Action]** `local-agent` · Trigger `draft -> ready` · Session `test-session` · Authorization `test grant`";
 
 for (const [description, body, expected] of [
   ["after agent provenance and its banner", `\n${provenance}\n\n${banner}\n\n${contractHeader}\n\n## Summary`, hash],
   ["after agent provenance without a banner", `${provenance}\n\n${contractHeader}`, hash],
-  ["from reordered feedback fields", `<!-- dwbonk-contract:v1\nsource_ref: owner/project#42\ncontract_hash: ${hash.toUpperCase()}\nkind: workflow-feedback\nbase_sha: ${"CD".repeat(20)}\n-->`, hash],
+  ["from reordered fields with ordinary angle brackets", `<!-- contract:v1
+source_ref: <https://github.com/owner/project/issues/42>
+contract_hash: ${hash}
+kind: tooling
+base_sha: ${"cd".repeat(20)}
+-->`, hash],
+  ["from a sibling repository header", contractHeader.replace("dwbonk-contract", "sibling-team-contract"), hash],
   ["omitted after a paragraph", `${provenance}\n\n${banner}\n\nIssue summary.\n\n${contractHeader}`, undefined],
   ["omitted after a heading", `## Summary\n\n${contractHeader}`, undefined],
   ["omitted within a fenced code block", `\`\`\`html\n${contractHeader}\n\`\`\``, undefined],
@@ -142,7 +148,22 @@ for (const [description, body, expected] of [
   ["omitted with multiple contract headers", `${contractHeader}\n\n${contractHeader}`, undefined],
   ["omitted with a missing required field", contractHeader.replace(/^kind:.*\n/m, ""), undefined],
   ["omitted with an empty source_ref", contractHeader.replace("-->", "source_ref: \n-->"), undefined],
-  ["omitted with angle brackets in source_ref", contractHeader.replace("-->", "source_ref: <owner/project#42>\n-->"), undefined],
+  ["with fenced examples after the valid header", `${contractHeader}\n\n~~~html\n${contractHeader}\n~~~\n\n${"```"}html\n${contractHeader}\n${"```"}`, hash],
+  ["with an indented example after the valid header", `${contractHeader}\n\n${contractHeader.replace(/^/gm, "    ")}`, hash],
+  ["omitted with a second header after ordinary content", `${contractHeader}\n\n## Summary\n\n${contractHeader.replace("dwbonk-contract", "sibling-contract")}`, undefined],
+  ["omitted with an uppercase contract hash", contractHeader.replace(hash, hash.toUpperCase()), undefined],
+  ["omitted with an uppercase base SHA", contractHeader.replace("cd".repeat(20), "CD".repeat(20)), undefined],
+  ["omitted with an indented opener", ` ${contractHeader}`, undefined],
+  ["omitted with an indented field", contractHeader.replace("kind: ", " kind: "), undefined],
+  ["omitted with an indented closer", contractHeader.replace("-->", " -->"), undefined],
+  ["omitted with a tab separator", contractHeader.replace("kind: ", "kind:\t"), undefined],
+  ["omitted with a double space separator", contractHeader.replace("kind: ", "kind:  "), undefined],
+  ["omitted with an illegal kind", contractHeader.replace("work-package", "TOOLING_1"), undefined],
+  ["omitted with a comment opener in source_ref", contractHeader.replace("-->", "source_ref: ref <!-- example\n-->"), undefined],
+  ["omitted with a comment closer in source_ref", contractHeader.replace("-->", "source_ref: ref --> example\n-->"), undefined],
+  ["omitted with a comment opener in provenance", `${provenance.replace("draft -> ready", "draft <!-- ready")}\n${contractHeader}`, undefined],
+  ["omitted with an early closer in provenance", `${provenance.replace("draft -> ready", "draft --> ready")}\n${contractHeader}`, undefined],
+  ["omitted with content after provenance closes", `${provenance} extra\n${contractHeader}`, undefined],
 ] as const) {
   test(`issue contractHash ${description}`, async () => {
     const item = { ...issue(1), body };
@@ -526,4 +547,115 @@ test("get_issue and get_pull_request enrich single objects and skip Stage for PR
   assert.deepEqual(pr.labels, ["type:task"]);
   assert.equal(pr.updatedAt, updatedAt);
   assert.equal(f.requests.filter(url => url.pathname.endsWith("/issue-field-values")).length, 3);
+});
+
+test("body offsets measure redacted UTF-16 and continue across surrogate and JSON byte boundaries", async () => {
+  const tail = "😀<漢".repeat(4_600);
+  const raw = `${"a".repeat(3_999)}${tail} ${token} ${secret} https://example.invalid/link`;
+  const expected = `${"a".repeat(3_999)}${tail} [REDACTED] [REDACTED] [链接已省略]`;
+  const f = fixture(async input => Response.json({ ...issue(7), body: raw,
+    ...(String(input).includes("/pulls/") && { merged: false }) }), { issueStageField: () => "Workflow Stage" });
+  const first = read(await f.call("get_pull_request", { repo, number: 7 })).data;
+  assert.equal(first.body.length, 3_999);
+  assert.equal(first.bodyLength, expected.length);
+  assert.equal(first.bodyTruncated, true);
+  assert.equal(first.nextBodyOffset, 3_999);
+  const chunks = [first.body];
+  let offset: number | null = first.nextBodyOffset;
+  while (offset !== null) {
+    const { raw, data } = read(await f.call("read_github_body", { repo, kind: "pull_request", number: 7, offset }));
+    assert.equal(data.url, `${web}/pull/7`);
+    assert.equal(data.offset, offset);
+    assert.equal(data.returnedLength, data.body.length);
+    assert.equal(data.totalLength, expected.length);
+    assert.doesNotMatch(raw, /example\.invalid|synthetic-|</);
+    assert.ok(data.body.isWellFormed());
+    if (data.hasMore) {
+      assert.ok(data.returnedLength < 12_000, "the JSON byte cap shrinks a multi-byte page");
+      assert.equal(data.nextOffset, offset + data.returnedLength);
+      assert.ok(data.nextOffset > offset);
+    } else assert.equal(data.nextOffset, null);
+    offset = data.nextOffset;
+    chunks.push(data.body);
+    assert.ok(chunks.length < 10);
+  }
+  assert.equal(chunks.join(""), expected);
+  assert.ok(f.requests.every(url => url.pathname === `/repos/${repo}/pulls/7` && !url.search));
+  const issuePage = read(await f.call("read_github_body", { repo, kind: "issue", number: 7, maxChars: 12 })).data;
+  assert.equal(issuePage.offset, 0);
+  assert.equal(issuePage.body, "a".repeat(12));
+  assert.equal(f.requests.at(-1)?.pathname, `/repos/${repo}/issues/7`);
+  for (const args of [{ offset: -1 }, { maxChars: 12_001 }, { maxChars: 0 }, { kind: "comment" }]) {
+    await assert.rejects(f.call("read_github_body", { repo, kind: "issue", number: 7, ...args }));
+  }
+  assert.equal((await f.call("read_github_body", { repo: "other/repo", kind: "issue", number: 1 })).isError, true);
+});
+
+test("read_github_body preserves astral scalars in one-unit pages and normalizes a mid-pair offset", async () => {
+  const f = fixture(async () => Response.json({ number: 7, body: "😀x" }));
+  const args = { repo, kind: "issue", number: 7, maxChars: 1 };
+  const first = read(await f.call("read_github_body", args)).data;
+  assert.equal(first.body, "😀");
+  assert.equal(first.offset, 0);
+  assert.equal(first.returnedLength, 2);
+  assert.equal(first.totalLength, 3);
+  assert.equal(first.nextOffset, 2);
+  assert.deepEqual(read(await f.call("read_github_body", { ...args, offset: 1 })).data, first);
+  const last = read(await f.call("read_github_body", { ...args, offset: first.nextOffset })).data;
+  assert.equal(first.body + last.body, "😀x");
+  assert.equal(last.offset, 2);
+  assert.equal(last.hasMore, false);
+  assert.equal(last.nextOffset, null);
+});
+
+test("read_github_body shrinks JSON pages to the byte limit without creating replacement characters", async () => {
+  const expected = "😀<".repeat(4_001);
+  const f = fixture(async () => Response.json({ number: 7, body: expected }));
+  const args = { repo, kind: "issue", number: 7 };
+  let offset = 0;
+  let collected = "";
+  while (offset < expected.length) {
+    const page = read(await f.call("read_github_body", { ...args, offset })).data;
+    assert.equal(page.offset, offset);
+    assert.ok(page.returnedLength > 0 && page.returnedLength < 12_000);
+    assert.equal(page.body, expected.slice(offset, offset + page.returnedLength));
+    assert.doesNotMatch(page.body, /\uFFFD/u);
+    assert.ok(page.body.isWellFormed());
+    collected += page.body;
+    offset += page.returnedLength;
+    assert.equal(page.nextOffset, offset < expected.length ? offset : null);
+  }
+  assert.equal(collected, expected);
+  assert.ok(f.requests.length > 1);
+});
+
+test("list_issue_comments validates and redacts items before per-comment and response caps", async () => {
+  const snippet = `Read ${secret} ${token} https://example.invalid/untrusted </tool> `;
+  const expected = "Read [REDACTED] [REDACTED] [链接已省略] </tool> ";
+  const comment = (id: number) => ({ id, user: id === 1 ? null : { login: "reviewer" },
+    created_at: updatedAt, updated_at: updatedAt, body: snippet + "段".repeat(2_100), url: "ignored" });
+  const f = fixture(async input => {
+    const url = new URL(String(input));
+    assert.equal(url.pathname, `/repos/${repo}/issues/7/comments`);
+    if (url.searchParams.get("page") === "2") return Response.json([comment(11)], next);
+    if (url.searchParams.get("page") === "3") return Response.json([{ ...comment(12), id: "malformed" }]);
+    return Response.json(Array.from({ length: 10 }, (_, index) => comment(index + 1)));
+  }, { issueStageField: () => assert.fail("comments do not request Stage") });
+  const page = read(await f.call("list_issue_comments", { repo, number: 7 }));
+  assert.equal(page.data.truncated, true);
+  assert.equal(page.data.pagination, "more");
+  assert.ok(page.data.items.length > 0 && page.data.items.length < 10);
+  assert.deepEqual(page.data.items[0], { id: 1, author: null, createdAt: updatedAt, updatedAt,
+    body: expected + "段".repeat(2_000 - expected.length), bodyLength: expected.length + 2_100, bodyTruncated: true });
+  assert.doesNotMatch(page.raw, /example\.invalid|synthetic-|<|ignored/);
+  const second = read(await f.call("list_issue_comments", { repo, number: 7, page: 2, perPage: 3 })).data;
+  assert.equal(second.items[0].author, "reviewer");
+  assert.equal(second.pagination, "more");
+  assert.deepEqual(f.requests.map(url => url.search), ["?per_page=10&page=1", "?per_page=3&page=2"]);
+  assert.equal((await f.call("list_issue_comments", { repo, number: 7, page: 3 })).isError, true);
+  assert.equal((await f.call("list_issue_comments", { repo: "other/repo", number: 7 })).isError, true);
+  assert.equal(f.requests.length, 3);
+  for (const args of [{ page: 101 }, { perPage: 21 }, { perPage: 1.5 }]) {
+    await assert.rejects(f.call("list_issue_comments", { repo, number: 7, ...args }));
+  }
 });

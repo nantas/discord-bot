@@ -28,6 +28,7 @@ type FeedOptions = {
   announcementTypes?: readonly ProjectEvent["type"][];
   announcementIntervals?: ReadonlyMap<ProjectEvent["type"], number | null>;
   maxEventAgeMinutes?: number;
+  routedEvents?: boolean;
   now?: () => number;
   monotonicNow?: () => number;
   summarize: (request: SummarizeRequest) => Promise<string | null>;
@@ -59,6 +60,8 @@ function shouldAnnounce(event: ProjectEvent) {
     case "PushEvent":
       return true;
     case "PullRequestEvent":
+      // GitHub's slimmed event payloads report merges as a distinct "merged" action.
+      return event.action !== undefined && ["opened", "reopened", "closed", "merged"].includes(event.action);
     case "IssuesEvent":
       return event.action !== undefined && ["opened", "reopened", "closed"].includes(event.action);
     case "ReleaseEvent":
@@ -155,7 +158,7 @@ export function openProjectFeed(options: FeedOptions) {
 }
 
 function createProjectFeed(db: DatabaseSync, {
-  channelId, repos, announcementTypes, announcementIntervals, maxEventAgeMinutes = 60, now = Date.now,
+  channelId, repos, announcementTypes, announcementIntervals, routedEvents = false, maxEventAgeMinutes = 60, now = Date.now,
   monotonicNow = () => performance.now(), summarize, summarizeDigest, inspectGeneration, abortGeneration, publish, publishTimeoutMs = 30_000, onError,
 }: FeedOptions) {
   const subscribedRepos = new Set(repos);
@@ -227,7 +230,7 @@ function createProjectFeed(db: DatabaseSync, {
   function acceptsEvent(event: ProjectEvent, oldestEventAt: number) {
     return Date.parse(event.at ?? "") >= oldestEventAt
       && includedTypes.has(event.type)
-      && shouldAnnounce(event);
+      && (routedEvents || shouldAnnounce(event));
   }
 
   function announcementId(repo: string, events: ProjectEvent[]) {
@@ -313,7 +316,7 @@ function createProjectFeed(db: DatabaseSync, {
       const windows = new Map<ProjectEvent["type"], number>();
       for (const event of [...events].reverse()) {
         const { changes } = recordEvent.run(event.id);
-        if (!initialized || !changes || !acceptsEvent(event, oldestEventAt)) continue;
+        if ((!initialized && !routedEvents) || !changes || !acceptsEvent(event, oldestEventAt)) continue;
         const interval = announcementIntervals?.get(event.type);
         if (typeof interval !== "number") {
           fresh.push(event);
@@ -629,6 +632,11 @@ function createProjectFeed(db: DatabaseSync, {
   }
 
   return {
+    enqueue(repo: string, event: ProjectEvent) {
+      if (!routedEvents || !subscribedRepos.has(repo)) throw new Error("invalid_announcement_repository");
+      if (dueWindow.get(channelId, now())) sealWindows.run(channelId, now());
+      ingest(repo, [event], now() - maxEventAgeMinutes * 60_000);
+    },
     async tick(snapshot: ProjectSnapshot, signal: AbortSignal) {
       signal.throwIfAborted();
       for (const settlement of pendingSettlements.values()) persistSettlement(settlement);

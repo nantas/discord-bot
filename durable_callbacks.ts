@@ -69,6 +69,19 @@ function approvalScope(data: Record<string, unknown>, tx: Transaction) {
 
 async function verify(runtime: DurableRuntime, scope: Scope, tx: Transaction, data: Record<string, unknown>): Promise<CallbackEvidence> {
   const signal = AbortSignal.timeout(8_000);
+  if (tx.envelope.action === "CONSULT") {
+    if (scope === "approvals" && data.scope !== "issue-create") throw new DurableError(403, "consult_read_only");
+    if (scope === "phase" && data.effect !== undefined) {
+      const effect = jsonObject(data.effect);
+      const prefix = `work:${tx.transactionId}:`;
+      if (typeof effect?.key !== "string" || !effect.key.startsWith(prefix)) throw new DurableError(403, "consult_read_only");
+      const issueCreation = /^issue-create(?::([a-f0-9]{64}))?$/.exec(effect.key.slice(prefix.length));
+      const settling = effect.receipt !== undefined && runtime.store.effect(effect.key)?.transactionId === tx.transactionId;
+      if (!issueCreation || !settling && !runtime.store.canRegisterIssueCreation(tx, issueCreation[1])) {
+        throw new DurableError(403, "consult_read_only");
+      }
+    }
+  }
   if (scope === "phase" && data.review !== undefined) {
     if (data.handoff !== undefined) return bad();
     const review = jsonObject(data.review);
@@ -151,7 +164,10 @@ function apply(runtime: DurableRuntime, scope: Scope, tx: Transaction, requestId
           store.finishEffect(key, receipt);
         }
       }
-      if (data.status === "completed" && store.unresolvedEffects(tx.transactionId).length) throw new DurableError(409, "effect_pending");
+      if (data.status === "completed") {
+        if (store.unresolvedEffects(tx.transactionId).length) throw new DurableError(409, "effect_pending");
+        if (store.hasPendingSupplement(tx.transactionId)) throw new DurableError(409, "discord_supplement_pending");
+      }
       if (data.heartbeat === true && data.status === "running" && !exited) store.renew(tx);
       return store.phase(tx, phase, data.status, summary, checkpoint, null, handoff);
     }

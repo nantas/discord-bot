@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { ledgerField, migrateBucketLedger, sanitizeBucketEntry, type BucketEntryDraft, type BucketSecrets } from "./bucket_entries.ts";
 import type { EventPointer } from "./relay/pointer.ts";
 import { RelayCursorError, type SequencedEvent } from "./event_relay.ts";
-import { issueFingerprint, stableKey, type Decision, type DispatchEnvelope, type EventIdentity, type IssueState,
+import { issueFingerprint, stableKey, type Decision, type DiscordDispatchEnvelope, type DispatchEnvelope, type EventIdentity, type IssueState,
   type ObjectRef, type ObjectState, type Role } from "./event_router.ts";
 
 export type Target = { transactionId: string; role: Role; sessionId: string; generation: number };
@@ -13,9 +13,10 @@ export type Subscribe = Target & ObjectRef & { requestId: string; eventActions: 
 export type Unsubscribe = Target & { requestId: string; subscriptionId: string; reason: string; evidenceRef: string };
 export type SubscriptionReceipt = { subscriptionId: string; activationSequence: number };
 export type UnsubscriptionReceipt = { subscriptionId: string; deactivationSequence: number };
-export type Delivery = Target & EventIdentity & {
-  deliveryRequestId: string; subscriptionId: string; ref: ObjectRef; state: ObjectState; pointer: EventPointer;
-};
+type BoundDelivery = Target & EventIdentity & { deliveryRequestId: string };
+export type GitHubDelivery = BoundDelivery & { subscriptionId: string; ref: ObjectRef; state: ObjectState; pointer: EventPointer };
+type DiscordIssueDelivery = BoundDelivery & { supplement: DiscordDispatchEnvelope };
+export type Delivery = GitHubDelivery | DiscordIssueDelivery;
 export type DeliveryAck = Target & Pick<Delivery, "deliveryRequestId" | "deliveryId" | "eventKey">;
 export type RouteIntent = {
   changeSummary?: string;
@@ -232,6 +233,42 @@ export class EventStore {
     });
   }
 
+  resumeRelayAt(boundary: number): void {
+    this.db.prepare("UPDATE event_cursor SET persisted = ?, acknowledged = ? WHERE persisted = acknowledged AND persisted < ?")
+      .run(boundary, boundary, boundary);
+  }
+
+  releaseSeen(pointer: EventPointer, before?: number): boolean {
+    const status = before === undefined ? "('pending', 'processed')" : "('processed')";
+    return !!this.db.prepare(`SELECT 1 FROM event_inbox WHERE repositoryId = ? AND objectKind = 'repository'
+      AND objectNumber IS NULL AND status IN ${status} AND position < ?
+      AND json_extract(pointer, '$.event') = 'release'
+      AND json_extract(pointer, '$.action') IN ('published', 'released', 'prereleased')
+      AND (json_extract(pointer, '$.releaseId') = ? OR
+        ((? IS NULL OR json_extract(pointer, '$.releaseId') IS NULL) AND json_extract(pointer, '$.releaseTag') = ?)) LIMIT 1`)
+      .get(pointer.repository.id, before ?? Number.MAX_SAFE_INTEGER, pointer.releaseId ?? null,
+        pointer.releaseId ?? null, pointer.releaseTag ?? null);
+  }
+
+  queueDiscovery(pointer: EventPointer): void {
+    this.atomic(() => {
+      const { repository, object } = pointer;
+      const known = object.kind === "repository" ? this.releaseSeen(pointer) :
+        this.db.prepare("SELECT 1 FROM event_inbox WHERE repositoryId = ? AND objectKind = ? AND objectNumber = ? LIMIT 1")
+          .get(repository.id, object.kind, object.number) ||
+        this.db.prepare("SELECT 1 FROM event_subscriptions WHERE repositoryId = ? AND objectKind = ? AND objectNumber = ? LIMIT 1")
+          .get(repository.id, object.kind, object.number) ||
+        (object.kind === "issue" && this.db.prepare("SELECT 1 FROM event_issue_snapshots WHERE repositoryId = ? AND number = ?")
+          .get(repository.id, object.number));
+      if (!known) this.insertEvent(pointer, null, this.timestamp());
+    });
+  }
+
+  discoveredOpening(row: InboxRow, ref: ObjectRef): boolean {
+    return !!this.db.prepare("SELECT 1 FROM event_inbox WHERE deliveryId = ? AND status = 'processed' AND position < ?")
+      .get(stableKey("object-reconcile", ref.repository.id, ref.object.kind, ref.object.number), row.position);
+  }
+
   acknowledge(sequence: number): void {
     const result = this.db.prepare("UPDATE event_cursor SET acknowledged = max(acknowledged, ?) WHERE persisted >= ?").run(sequence, sequence);
     if (!result.changes) throw new Error("event_ack_not_persisted");
@@ -344,7 +381,7 @@ export class EventStore {
     if (this.isRouteTrigger(transactionId, event.eventKey) ||
       this.hasCounterpartDelivery(transactionId, event.eventKey, counterpartKey)) return false;
     const deliveryRequestId = stableKey("delivery", transactionId, event.eventKey);
-    const delivery: Delivery = { ...event, subscriptionId, transactionId, role, sessionId, generation, deliveryRequestId, ref, state, pointer };
+    const delivery: GitHubDelivery = { ...event, subscriptionId, transactionId, role, sessionId, generation, deliveryRequestId, ref, state, pointer };
     const timestamp = this.timestamp();
     return !!this.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(transactionId, eventKey) DO UPDATE
@@ -379,6 +416,17 @@ export class EventStore {
       WHERE inbox.status = 'processed' AND inbox.event IS NOT NULL
         AND CASE WHEN json_valid(inbox.event) THEN json_extract(inbox.event, '$.eventKey') END = ?
       LIMIT 1`).get(eventKey, eventKey);
+  }
+
+  deliverDiscordIssue(target: Target, supplement: DiscordDispatchEnvelope) {
+    const { eventKey } = supplement.event;
+    const deliveryRequestId = stableKey("delivery", target.transactionId, eventKey);
+    const { transactionId, role, sessionId, generation } = target;
+    const delivery: DiscordIssueDelivery = { transactionId, role, sessionId, generation, ...supplement.event, deliveryRequestId, supplement };
+    const now = this.timestamp();
+    this.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(transactionId, eventKey) DO NOTHING`)
+      .run(deliveryRequestId, transactionId, eventKey, JSON.stringify(delivery), this.inboxPosition(), now, now);
   }
 
   pendingDeliveries(): Delivery[] {
