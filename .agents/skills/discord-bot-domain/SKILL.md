@@ -7,23 +7,25 @@ description: 为宿主（如 $nantas-mode）提供 Discord Bot 仓库的领域�
 
 `nantas/discord-bot` 在 macOS Aqua 登录会话中运行原生 Durable Agent 与 Discord Bot，接收事件、调度并跟踪工作仓事务。`relay/` 是阿里云 ECS 上的薄收件箱，`web/` 是本机只读控制台。`deploy/`、容器文件和容器运行说明供查阅上游历史。
 
-按顺序读取仓库约定、状态、路线图、三份架构文档，再到 GitHub 核对工作票、负责人、依赖和验收证据。 [AGENTS.md](../../../AGENTS.md) · [STATUS.md](../../../STATUS.md) · [路线图](../../../docs/ROADMAP.md) · [系统架构](../../../docs/architecture/system-architecture.md) · [控制与执行协议](../../../docs/architecture/control-execution-protocol.md) · [配置约定](../../../docs/architecture/workflow-config-schema.md) · [GitHub Issues](https://github.com/nantas/discord-bot/issues)
+按仓库约定的阅读顺序准备任务，再到 GitHub 核对工作票、负责人、依赖和验收证据。 [新会话阅读顺序](../../../AGENTS.md#新会话阅读顺序) · [GitHub Issues](https://github.com/nantas/discord-bot/issues)
 
 ## Task Binding
 
 - GitHub Issues 是工作票、分工、讨论和验收证据的唯一任务系统。功能开发、缺陷修复、运维验收和协议、权限或架构变更须绑定相关 Issue。复用已有 Issue，缺少时获准后建单，并在路线图对应工作项链接真实 Issue。只读调查、独立审查和无需单独跟踪的仓内文档整理可标为 `未建单`。仓内禁止维护本地 Issue 文件。
 - Lead 用 `gh issue list --repo nantas/discord-bot --state open --limit 20` 查看开放工单，用 `gh issue list --repo nantas/discord-bot --state open --search "<关键词>"` 搜索可复用工单，再用 `gh issue view <N> --repo nantas/discord-bot --comments` 核对范围、负责人、依赖及验收判据。缺少可复用工单时，获明确授权后运行 `gh issue create --repo nantas/discord-bot --title "<标题>" --body-file "<脱敏草稿路径>"`。就绪时记录 Issue 编号与核对结果，或记录免绑定理由。
 - Lead 在目标仓用 `git status -sb` 和 `git worktree list` 确认分支、工作树归属和工作区状态。写入在通过 Worktrunk（`wt`）创建的 `~/projects/worktrees/<repo>/<branch-sanitized>` 隔离工作树中进行，使用 `feat/<名称>` 或 `fix/<名称>` 分支。
-- 写入任务的 D7 `Scope` 带 `Task Anchor`，记录 Issue 编号或 `未建单`、分支与工作树路径、基线 SHA、权威文档路径和就绪证据。基线、运行状态、阻塞或接手入口变化时，在同一分支同步 `STATUS.md`，有关联 Issue 则附链接。创建 PR 时，状态更新纳入同一 PR，描述中写明状态更新和验证证据。目标或依赖变化时同步路线图。
+- 写入任务的 D7 `Scope` 带 `Task Anchor`，记录 Issue 编号或 `未建单`、分支与工作树路径、基线 SHA、权威文档路径和就绪证据。Lead 派发时按仓库约定纳入适用的交接更新。 [治理规则](../../../AGENTS.md#治理规则)
 
 ## Domain Gates
 
 | 触发 | 裁定或审批人 | 证据与动作 |
 | --- | --- | --- |
-| 合并 PR 到 `main` 或合入后清理 | 有权人审阅 PR 后明确授权，记入 `D-Gate Queue` | 完成本地验证与独立复审后，可推送个人 `feat/` 或 `fix/` 分支并创建 PR 供人工审阅（遵循宿主 C 类许可）；门禁设在 PR 创建之后。PR 描述附目标分支、提交 SHA、验证与审查记录。未经明确授权，禁止合并到 `main` 或直接向 `main` 推送。 |
+| 合并 PR 到 `main` | 有权人审阅 PR 后明确授权，记入 `D-Gate Queue` | 完成本地验证与独立复审后，可推送个人 `feat/` 或 `fix/` 分支并创建 PR 供人工审阅（遵循宿主 C 类许可）；门禁设在 PR 创建之后。PR 描述附目标分支、提交 SHA、验证与审查记录。未经明确授权，禁止合并到 `main` 或直接向 `main` 推送。 |
 | 真实环境部署、启动、停止、重启、迁移、正式凭据或配置变更、触发真实测试事件 | 有权人逐项明确授权，E 类 | 记录授权依据、目标实例、操作范围、预期结果与脱敏验证证据。授权后执行批准范围内的操作。 |
 | 跨仓写入、创建 GitHub Issue，或将证据与决策写入 GitHub Issues | 有权人明确授权，记入 `D-Gate Queue` | 记录授权依据、目标仓或 Issue、拟写内容和脱敏证据。未获授权时在本地交付脱敏草稿。 |
 | 协议、权限、架构或固定护栏变更，或缺少权威验收判据 | 有权人裁定，记入 `F-Arbitration` | 提交待裁定项及现有证据。先在相关 Issue 记录协议、权限或架构决定，再同步架构文档和受影响的验收判据。Issue 写入仍须授权。固定护栏变更须有代码审查证据。 |
+
+核实任务 PR 已合入后，按仓库收尾入口处理本地资源。 [合入后本地收尾](../../../AGENTS.md#合入后本地收尾)
 
 ## Verification
 
@@ -58,7 +60,6 @@ description: 为宿主（如 $nantas-mode）提供 Discord Bot 仓库的领域�
 3. 真实环境部署、启停、重启、迁移、正式凭据或配置变更及触发真实测试事件须经有权人明确授权。
 4. 只在 `feat/` 或 `fix/` 分支的隔离工作树写入。禁止改动主工作区中他人的未提交文件。
 5. 诊断客户端禁止对生产 relay 发出 `GET /v1/events` 或 `POST /v1/ack`。两条接口可能推进持久游标，导致 Bot 遇到 `410 cursor_expired` 并漏收事件。
-6. 基线、运行状态、阻塞或接手入口变化时，在同一分支同步 `STATUS.md`。禁止维护本地 Issue 文件。
-7. 使用 Node.js 24、TypeScript 与 ESM。新增测试文件注册到 `package.json` 的 `test` 脚本。禁止放宽检查来通过验收。
-8. SQLite 迁移须向后兼容、幂等，并补旧库升级测试。获准迁移真实旧库后，先停旧进程，再用 SQLite `.backup` 取得一致副本。
-9. 任务、风格和格式的提示词只在 `prompts/*.md` 修改。固定护栏变更须通过代码审查。
+6. 使用 Node.js 24、TypeScript 与 ESM。新增测试文件注册到 `package.json` 的 `test` 脚本。禁止放宽检查来通过验收。
+7. SQLite 迁移须向后兼容、幂等，并补旧库升级测试。获准迁移真实旧库后，先停旧进程，再用 SQLite `.backup` 取得一致副本。
+8. 任务、风格和格式的提示词只在 `prompts/*.md` 修改。固定护栏变更须通过代码审查。

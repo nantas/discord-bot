@@ -2,6 +2,10 @@
 
 ## 当前状态
 
+[#45](https://github.com/nantas/discord-bot/issues/45) 已随 PR #47 合入 `main`（`73ec5b2`）。Durable Agent 创建和校验工作树、启动 Pi Lead 时统一剥离继承的 Git 路由环境变量，避免操作误指向其他工作区。 [PR #47](https://github.com/nantas/discord-bot/pull/47)
+
+[#46](https://github.com/nantas/discord-bot/issues/46) 已随 PR #48 合入 `main`（`3ac76b6`）。`completed` 事务持久排队回收 Git 工作树和对应本地分支。回收在关联终端退出且工作树通过占用、清洁度及提交可达性检查后执行。升级前已完成的事务不会自动补入队列。 [PR #48](https://github.com/nantas/discord-bot/pull/48) · [事务工作树回收](docs/architecture/control-execution-protocol.md#事务工作树回收)
+
 PR #38 与 PR #39 已合入 `main`（`a6ea651`）。PR #38 交付 Discord Components V2 动态卡片、交接分级、原生审批 Modal、审批短 ID 和个人 `/inbox`。PR #39 交付连续总账全文检索、按频道划分的对话 Bucket、受信 Bot 协议加载、四级对话派发与 `issue-create` 草案审批。 [#37](https://github.com/nantas/discord-bot/issues/37) · [PR #38](https://github.com/nantas/discord-bot/pull/38) · [#30](https://github.com/nantas/discord-bot/issues/30) · [#34](https://github.com/nantas/discord-bot/issues/34) · [PR #39](https://github.com/nantas/discord-bot/pull/39)
 
 `hardpixel-games/dwbonk-design` 的 `dev` 已合入 Bot 协议与配套派发剧本（`41070db`）。本次配置变更将协议接入 `dwbonk-design` 工作流。配置合入后，本机 LaunchAgent 等待操作员重启生效。 [接入工单 #6](https://github.com/nantas/discord-bot/issues/6) · [伴随工单 #205](https://github.com/hardpixel-games/dwbonk-design/issues/205) · [PR #206](https://github.com/hardpixel-games/dwbonk-design/pull/206)
@@ -37,9 +41,9 @@ PR #36 修复新建 Issue 连续收到 `issues/status_changed`、`opened` 和 `l
 | 项目 | 结果 |
 | --- | --- |
 | 仓库 | `nantas/discord-bot` |
-| `main` HEAD | `83ef8a2`（[#43](https://github.com/nantas/discord-bot/issues/43) 本机只读巡检）。 |
+| `main` 源码基线 | `3ac76b6`（[PR #48](https://github.com/nantas/discord-bot/pull/48) 合入后，包含 [PR #47](https://github.com/nantas/discord-bot/pull/47)）。 |
 | `dwbonk-design` `origin/dev` | `41070db`（[PR #206](https://github.com/hardpixel-games/dwbonk-design/pull/206) 合入后）。 |
-| 本机 LaunchAgent | [#43](https://github.com/nantas/discord-bot/issues/43) 只读巡检确认服务就绪、快照和 SSE 正常、持久游标与 ACK 一致。历史部署 `3fbc642` 已验证远端基线自动同步，并完成 `approvals.handoff` 列与 `phase_handoffs` 表的幂等迁移。 |
+| 本机 LaunchAgent（最近巡检） | [#43](https://github.com/nantas/discord-bot/issues/43) 只读巡检时源码 `main` 基线为 `83ef8a2`，服务就绪、快照和 SSE 正常、持久游标与 ACK 一致。最近记录的已验证部署 SHA 为 `3fbc642`，已验证远端基线自动同步，并完成 `approvals.handoff` 列与 `phase_handoffs` 表的幂等迁移。PR #47 和 #48 的上线状态尚待实机核对。 |
 | Node.js / npm | `v24.22.1` / `11.19.1` |
 | Herdr / Pi | `hc 0.1.23` / `pi 1.8.0` |
 | 核心依赖 | `@earendil-works/pi-durable` 1.6.1、`discord.js` 14.28.1 |

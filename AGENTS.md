@@ -6,22 +6,35 @@
 
 规划前读取[本仓领域包](.agents/skills/discord-bot-domain/SKILL.md)。
 
-## 新会话必读顺序
+## 新会话阅读顺序
 
-1. 先读 [STATUS.md](STATUS.md)，确认当前基线、阻塞和接手入口。
-2. 再读 [路线图](docs/ROADMAP.md)，确认目标、工作项依赖与验收判据。
+1. [STATUS.md](STATUS.md) 是临时交接记录。在用期间按需查阅基线、阻塞和接手步骤。停用后跳过，从相关 Issue、PR 和路线图接手。
+2. 读 [路线图](docs/ROADMAP.md)，确认目标、工作项依赖与验收判据。
 3. 通读 `docs/architecture/` 的 [系统架构](docs/architecture/system-architecture.md)、[控制与执行协议](docs/architecture/control-execution-protocol.md) 和 [配置约定](docs/architecture/workflow-config-schema.md)。
 4. 最后查阅 [GitHub Issues](https://github.com/nantas/discord-bot/issues)，确认工作票、负责人、依赖及最新验收证据，再开始实现。
 
 ## 治理规则
 
 - 具体工作票、拆分、分派、讨论和验收证据统一记录于 GitHub Issues。路线图记录目标与依赖，建票后在相应工作项处链接真实 Issue，仓内禁止维护本地 Issue 文件。
-- 基线、运行状态、当前阻塞或接手步骤变化时更新 `STATUS.md`，链接关联 Issue。目标或依赖变化时同步更新路线图。协议、权限或架构变化先在相关 Issue 记录决策，再同步更新架构文档和受影响的验收判据。
+- `STATUS.md` 在用期间，Lead 在定范围和派发时判断任务是否会改变接手所需的基线、阻塞或接手步骤。适用的更新纳入同一个功能或修复 PR，附关联 Issue 链接。审查者在创建 PR 前按实际交付核对适用的更新。并行 PR 冲突时保留双方相关条目。交接更新随相关工作交付，无需单开状态 PR。
+- 目标或依赖变化时同步更新路线图。协议、权限或架构变化先在相关 Issue 记录决策，再同步更新架构文档和受影响的验收判据。
 - 通过 Worktrunk（`wt`）创建 `~/projects/worktrees/<repo>/<branch-sanitized>` 下的工作树，使用 `feat/<名称>` 或 `fix/<名称>` 分支。禁止改动主工作区中他人的未提交文件。按实现、独立审查、修复、复审顺序协作。完成本地验证与独立复审后，可推送工作分支并创建 PR 供人工审阅；门禁设在 PR 创建之后，未经明确授权禁止合并到 `main` 或向 `main` 直接推送。
 - 任何 `settings*.json` 都可能含密钥，禁止代理读取或输出其内容。测试、示例和联调记录使用自造假配置。凭据、个人访问令牌、认证文件及私有 transcript 均不得写入 Git、Issue 或日志。
 - 使用 Node.js 24、TypeScript 与 ESM。运行 `npm run typecheck` 和 `npm test`。新增测试文件须加入 `package.json` 的 `test` 脚本。SQLite schema 变更须向后兼容、迁移幂等，并补旧库升级测试。
 - 提示词只在 `prompts/*.md` 更新任务、风格和格式。固定护栏变更须通过代码审查。真实环境部署、迁移及正式凭据或配置变更须经明确授权。
 - 用户目标涉及将来可能重复执行的工作流时，完成任务后向用户确认是否添加 playbook，例如放在 `.agents/skills/discord-bot-domain/playbooks/`。
+
+## 合入后本地收尾
+
+Lead 核实任务 PR 已合入后，以刚抓取的实际合入目标（如 `origin/main`）为基准，直接按 Worktrunk `worktrunk-isolation` 的「合入后目录与分支回收」处理本次任务所属的干净本地工作树和已验证合入分支。按流程检查保留要求、关闭关联 worker、盘点并保全证据，从其他 checkout 运行 `wt-safe-remove.sh --check`，通过后用同一参数运行 `--apply`。合入授权或操作者已完成且经核实的合入即覆盖这些收尾动作。
+
+使用抓取后的远端引用即可收尾。需要同步且已确认是干净的普通开发 checkout 时，可快进到已核实的远端目标。LaunchAgent 使用的源码 checkout 只在另行授权的上线流程中更新。checkout 用途不明时，用远端引用直接完成收尾。真实合并、部署、强制移除脏目录和删除未验证合入的分支各自沿用其明确授权门禁。
+
+## 规则与执行检查
+
+| 规则 | 执行检查 |
+| --- | --- |
+| 已验证合入的任务直接完成本地收尾。 [收尾入口](#合入后本地收尾) | Worktrunk verified-merge 流程及其 `scripts/wt-safe-remove.sh --check` / `--apply` 检查目标、分支 tip、工作树清洁度和证据清单。 |
 
 ## 指导思想与实战参考
 
