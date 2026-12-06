@@ -3646,9 +3646,22 @@ test("mixed PR broadcasts bind each merge claim to the PR in the same clause", a
     { id: "merged-pr", number: 1, type: "PullRequestEvent", action: "merged", merged: true, at: fetchedAt, url: prUrl(1) },
     { id: "opened-pr", number: 2, type: "PullRequestEvent", action: "opened", merged: false, at: fetchedAt, url: prUrl(2) },
   ];
-  const accurate = `${link(1)} 已合并，${link(2)} 已打开。`;
-  for (const [draft, expected] of [[accurate, [accurate]], [`${link(1)} 更新了说明，#2 已合并。`, []],
-    [`${link(1)} 更新了说明，已合并。`, []], [`${link(1)} 和 #2 已合并。`, []]] as const) {
+  const collective = `${link(2)}, ${link(1)} 均已合并。`;
+  const subjectless = "已合并。";
+  const allMerged = [events[0]!, { ...events[1]!, id: "second-merged-pr", action: "merged", merged: true }];
+  for (const [draft, shouldPublish, batch] of [
+    [collective, false, events],
+    [`${link(2)}, ${link(1)} 已合并。`, false, events],
+    [`${link(1)} 更新了说明，#2 已合并。`, false, events],
+    [`${link(1)} 更新了说明，已合并。`, false, events],
+    [`${link(1)} 和 #2 已合并。`, false, events],
+    [subjectless, false, events],
+    [`${link(1)} 已合并（${link(2)} 未合并）。`, true, events],
+    [`${link(1)} 已合并，${link(2)} 已打开。`, true, events],
+    [`${link(2)} 未合并，${link(1)} 已合并。`, true, events],
+    [collective, true, allMerged],
+    [subjectless, true, allMerged],
+  ] as const) {
     const output: string[] = [];
     const errors: string[] = [];
     const feed = openProjectFeed({ statePath: ":memory:", repos: [repo], channelId: "c", summarize: async () => draft,
@@ -3656,9 +3669,9 @@ test("mixed PR broadcasts bind each merge claim to the PR in the same clause", a
     const signal = AbortSignal.timeout(5_000);
     try {
       await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
-      await feed.tick({ fetchedAt, repositories: [{ repo, events }] }, signal);
-      assert.deepEqual(output, expected, draft);
-      assert.deepEqual(errors, expected.length ? [] : ["Error"], draft);
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: batch }] }, signal);
+      assert.deepEqual(output, shouldPublish ? [draft] : [], draft);
+      assert.deepEqual(errors, shouldPublish ? [] : ["Error"], draft);
     } finally { feed.close(); }
   }
 });

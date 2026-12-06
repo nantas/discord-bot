@@ -38,13 +38,14 @@ test("notice disposition, waiting guidance and filtering", () => {
 test("consultation failure renders a gray notice with retry guidance and no recovery controls", () => {
   const summary = consultFailureSummary("runner_status_unknown:private-terminal-reference");
   const handoff = { intent: "info" as const, summary };
-  const notice: HumanNotice = { kind: "phase-handoff", object, lifecycle: "open", ...noticeDisposition("phase-handoff", handoff),
+  const notice: HumanNotice = { kind: "phase-handoff", object, lifecycle: "open", ...noticeDisposition("phase-handoff", handoff, consultFailurePhase),
     summary, handoff, transactionId: id, phase: consultFailurePhase };
   const payload = renderNoticePayload({ content: summary, card: { notice, marker, count: 1 } });
   const container = payload.components?.[0];
   assert.ok(container?.type === ComponentType.Container);
   assert.equal(container.accent_color, 0x6B7280);
-  assert.match(JSON.stringify(container), /无法确认后台处理进程状态.*发起新的咨询/);
+  assert.match(JSON.stringify(container), /⚪ 咨询未完成/);
+  assert.match(JSON.stringify(container), /只读咨询没有返回结果。无法确认后台处理进程状态.*发起新的咨询/);
   const footer = container.components.at(-1);
   assert.equal(footer && "content" in footer && footer.content, `-# 咨询未完成 · \`${id.slice(0, 8)}\` · 首次发布 · ${marker}`);
   assert.doesNotMatch(JSON.stringify(container), /private-terminal-reference|恢复|批准|阶段交接/);
@@ -238,13 +239,16 @@ test("Discord approval preview uses the body space left after the full request a
     const payload = renderNoticePayload({ content: "", card: { notice, marker, count: 1 } });
     return JSON.parse(JSON.stringify(payload)).components[0].components[2].content;
   };
-  assert.equal(body(notice), `Approve?\n**任务说明** ${requestSummary}\nDraft`);
+  assert.equal(body(notice), `Approve?\n**任务说明** ${requestSummary}\n\n**草案预览**\nDraft`);
+  assert.equal(body({ ...notice, approvalPreview: "**草案预览**\nDraft" }), body(notice));
+  const choices = "创建这个 Issue 吗？\n\n- 批准后创建工单。\n- 拒绝会结束请求。\n- 附意见回复后暂不建单。";
+  assert.ok(body({ ...notice, summary: choices }).startsWith(choices));
 
   const fullRequest = `${"界".repeat(978)} Include rollback plan`;
   assert.equal(fullRequest.length, 1000);
   const longDraft = body({ ...notice, requestSummary: fullRequest, approvalPreview: "Draft ".repeat(500),
     handoff: { summary: "Approve?", options: [{ id: "yes", label: "Approve" }] } });
-  assert.ok(longDraft.startsWith(`Approve?\n**任务说明** ${fullRequest}\nDraft `));
+  assert.ok(longDraft.startsWith(`Approve?\n**任务说明** ${fullRequest}\n\n**草案预览**\nDraft `));
   assert.ok(longDraft.endsWith("…\n- Approve"));
   assert.equal(longDraft.length, 3000);
 });
@@ -289,13 +293,16 @@ test("history reconciles markers in owned nested TextDisplays and legacy plain t
 });
 
 test("a 2400-character narrative preserves the full approval draft and mentions within Discord's budget", () => {
-  const preview = `目标仓库 fixture/repo\n标题 审查草案\n${"文".repeat(900)}\n需要核实付款条件。`;
+  const preview = `目标仓库 fixture/repo\n标题 审查草案\n${"文".repeat(2150)}\n需要核实付款条件。`;
   const notice: HumanNotice = { kind: "approval", ...noticeDisposition("approval"), lifecycle: "open", object,
     approvalId: id, summary: "请核对草案。", approvalPreview: preview, presentedBody: "字".repeat(2400) };
-  const payload = renderNoticePayload({ content: "", card: { notice, marker, count: 1, mentionUsers: ["52"] } });
-  const rows = JSON.parse(JSON.stringify(payload)).components[0].components as { content?: string; components?: { content?: string }[] }[];
-  const text = rows.flatMap(row => [row.content ?? "", ...(row.components ?? []).map(child => child.content ?? "")]).join("");
-  assert.ok(text.includes(preview));
-  assert.ok(text.includes("<@52>"));
-  assert.ok(text.length <= 4000);
+  for (const approvalPreview of [preview, `**草案预览**\n${preview}`]) {
+    const payload = renderNoticePayload({ content: "", card: { notice: { ...notice, approvalPreview }, marker, count: 1, mentionUsers: ["52"] } });
+    const rows = JSON.parse(JSON.stringify(payload)).components[0].components as { content?: string; components?: { content?: string }[] }[];
+    const text = rows.flatMap(row => [row.content ?? "", ...(row.components ?? []).map(child => child.content ?? "")]).join("");
+    assert.ok(text.includes(`**草案预览**\n${preview}`));
+    assert.equal(text.match(/\*\*草案预览\*\*/g)?.length, 1);
+    assert.ok(text.includes("<@52>"));
+    assert.ok(text.length <= 4000);
+  }
 });

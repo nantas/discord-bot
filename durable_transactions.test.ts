@@ -4192,7 +4192,12 @@ test("an upgraded parked CONSULT releases resources and does not absorb a fresh 
   assert.match(f.store.phaseHandoff(id)!.handoff.summary, /后台处理进程连续退出.*发起新的咨询/);
   const slots = select(f, `SELECT disposition, last_notice_json FROM presentation_slots WHERE json_extract(last_notice_json,'$.transactionId') = ?`, id);
   assert.ok(slots.some(slot => slot.disposition === "fyi" && JSON.parse(String(slot.last_notice_json)).kind === "phase-handoff"));
-  assert.ok(slots.some(slot => slot.disposition === "fyi" && JSON.parse(String(slot.last_notice_json)).badge === "咨询已结束"));
+  for (const kind of ["blocker", "phase-handoff"]) {
+    assert.ok(slots.some(slot => {
+      const notice = JSON.parse(String(slot.last_notice_json));
+      return slot.disposition === "fyi" && notice.kind === kind && notice.badge === "咨询未完成";
+    }), kind);
+  }
   assert.ok(slots.every(slot => slot.disposition === "fyi"));
 });
 
@@ -7241,7 +7246,7 @@ test("approval cards keep their draft, buttons and links immutable when a narrat
   assert.match(body(presented), /\*\*草案预览\*\*[\s\S]*正文第一行[\s\S]*正文第二行/);
   assert.match(body(plain), /草案已就绪[\s\S]*正文第一行[\s\S]*正文第二行/);
   assert.doesNotMatch(body(plain), /草案已就绪，请你确认后创建。/);
-  assert.doesNotMatch(body(plain), /\*\*草案预览\*\*/);
+  assert.match(body(plain), /\*\*草案预览\*\*\n目标仓库[\s\S]*正文第一行[\s\S]*正文第二行/);
 });
 
 test("handoff presentations persist idempotently and upgrade an older database", async (context) => {

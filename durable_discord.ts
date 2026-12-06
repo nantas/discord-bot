@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { ButtonStyle, ComponentType, MessageFlags, SeparatorSpacingSize, TextInputStyle, Routes, type ModalSubmitInteraction, type ChatInputCommandInteraction, type APIActionRowComponent, type APIButtonComponentWithCustomId,
   type APIMessage, type ButtonInteraction, type Client, type InteractionDeferReplyOptions, type REST } from "discord.js";
-import { conciseText, consultFailurePhase, discordRequestTitle, plainText, noticeDisposition, noticeSummary, notifySummary, objectLabel, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
+import { conciseText, consultFailureBadge, consultFailurePhase, discordRequestTitle, plainText, noticeDisposition, noticeSummary, notifySummary, objectLabel, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
 import { projectHandoffContext, safeHandoffEvidenceUrl, truncateHandoffText, type Handoff } from "./durable_handoff.ts";
 import type { Workflow } from "./event_router.ts";
 import { stableKey } from "./event_router.ts";
@@ -464,7 +464,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       const workflow = config.workflows.get(tx.ref.repository.fullName);
       if (!workflow) throw new Error("handoff_workflow_unavailable");
       await present(item.handoffKey, channelId(workflow), {
-        kind: "phase-handoff", ...noticeDisposition("phase-handoff", item.handoff), lifecycle: "open",
+        kind: "phase-handoff", ...noticeDisposition("phase-handoff", item.handoff, item.phase), lifecycle: "open",
         ...(item.status === "waiting-external" ? { badge: "等待外部事件" } : item.status === "cancelled" ? { badge: "已取消" } : {}),
         object: objectMeta(tx.ref, tx.objectTitle, tx.envelope.action), summary: item.handoff.summary, handoff: item.handoff,
         requestSummary: tx.envelope.object.kind === "discord_request" ? tx.envelope.object.summary : undefined,
@@ -502,8 +502,8 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       const previous = JSON.parse(slot.last_notice_json) as HumanNotice;
       const tx = previous.transactionId ? store.transaction(previous.transactionId) : undefined;
       const consultFailed = tx?.envelope.action === "CONSULT" && tx.status === "completed" && tx.phase === consultFailurePhase;
-      const notice: HumanNotice = {...previous, disposition: "fyi", lifecycle: "resolved", badge: consultFailed ? "咨询已结束" : "阻塞已恢复",
-        summary: consultFailed ? tx.summary : "该对象的事务已解除阻塞。", handoff: undefined, waitingReason: undefined, presentedBody: undefined};
+      const notice: HumanNotice = {...previous, disposition: "fyi", lifecycle: "resolved", badge: consultFailed ? consultFailureBadge : "阻塞已恢复",
+        ...(consultFailed && { phase: consultFailurePhase }), summary: consultFailed ? tx.summary : "该对象的事务已解除阻塞。", handoff: undefined, waitingReason: undefined, presentedBody: undefined};
       const key = `blocker-resolved:${slot.slot_key}:${slot.message_id}:${slot.digest}`;
       const sanitizeText = (value: string) => sanitizeControlPlaneText(value, knownSecrets());
       const content = sanitizeText(noticeSummary(notice));
@@ -561,7 +561,7 @@ function escapeEvidenceLabel(label: string) {
 
 const footerLabels: Record<string, string> = { approval: "审批请求", blocker: "阻塞待恢复", notify: "动态通知" };
 function footerLabel(notice: HumanNotice) {
-  if (notice.phase === consultFailurePhase) return "咨询未完成";
+  if (notice.phase === consultFailurePhase) return consultFailureBadge;
   if (notice.handoff?.gate) return plainText(notice.handoff.gate, 60);
   if (notice.kind === "phase-handoff") return notice.richConsult ? "咨询结论" : "阶段交接";
   return footerLabels[notice.kind] ?? plainText(notice.kind, 60);
@@ -628,11 +628,12 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   const speakers = users?.filter(id => /^[1-9]\d{0,19}$/.test(id)).slice(0, 20);
   let body = "";
   const mentions = speakers?.length ? speakers.map(id => `<@${id}>`).join(" ") : "";
-  const preview = notice.approvalPreview ? truncateStructuredMarkdown(sanitizeText(notice.approvalPreview), 2200,
-    "\n……（完整草案请点「技术详情」）") : "";
+  const previewHeading = "**草案预览**";
+  const draft = notice.approvalPreview ? sanitizeText(notice.approvalPreview).trimStart() : "";
+  const preview = draft && !draft.startsWith(previewHeading) ? `${previewHeading}\n${draft}` : draft;
   if (notice.presentedBody && notice.lifecycle === "open" && !notice.synthetic && notice.phase !== consultFailurePhase) {
     const reason = notice.kind === "blocker" ? sanitizeText(conciseText(notice.summary)) : "";
-    const locked = [mentions, preview && `**草案预览**\n${preview}`].filter(Boolean).join("\n\n");
+    const locked = [mentions, truncateStructuredMarkdown(preview, 2200, "\n……（完整草案请点「技术详情」）")].filter(Boolean).join("\n\n");
     const reserved = [reason, locked].filter(Boolean).reduce((total, part) => total + part.length + 2, 0);
     const narrative = truncateStructuredMarkdown(sanitizeText(notice.presentedBody), bodyLimit - reserved,
       "\n……（其余内容请点「技术详情」）");
@@ -647,7 +648,9 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   } else if (notice.richConsult && handoff) {
     body = renderFullHandoffBody(handoff, sanitizeText, bodyLimit, !!notice.approvalPreview);
   } else {
-    const lead = notice.kind === "blocker" ? conciseText(notice.summary) : conciseText(handoff?.headline ?? notice.summary);
+    const leadSource = notice.kind === "blocker" ? notice.summary : handoff?.headline ?? notice.summary;
+    const lead = preview && notice.kind === "approval" ?
+      truncateStructuredMarkdown(leadSource.split(/\r?\n/).map(line => conciseText(line)).join("\n").trim(), 340, "…") : conciseText(leadSource);
     const lines = [lead || "查看技术详情了解进展。"];
     const requestSummary = notice.requestSummary?.trim();
     if (requestSummary && requestSummary !== lines[0]) {
@@ -664,8 +667,8 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
     const options = (handoff?.options ?? []).filter(option => !hasOptionButtons || option.description?.trim()).map(option =>
       `- ${plainText(option.label, 34)}${option.description ? ` · ${plainText(option.description, 56)}` : ""}`);
     if (preview) {
-      const budget = Math.min(2200, bodyLimit - [...lines, ...options].join("\n").length - 1);
-      if (budget > 0) lines.push(truncateStructuredMarkdown(sanitizeText(notice.approvalPreview!), budget, "…"));
+      const budget = Math.min(2200, bodyLimit - sanitizeText([...lines, ...options].join("\n")).length - 2);
+      if (budget > previewHeading.length + 1) lines.push("", truncateStructuredMarkdown(preview, budget, "…"));
     }
     lines.push(...options);
     // Evidence links stay folded so a fallback card never shows a bare long URL.
@@ -675,7 +678,16 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
       const safeLabel = escapeEvidenceLabel(plainText(sanitizeText(label), 80));
       return [`- [${safeLabel}](<${link}>)${detail ? ` · ${plainText(sanitizeText(detail), 120)}` : ""}`];
     });
-    if (evidence.length) lines.push("", "**关键证据**", ...evidence);
+    if (evidence.length) {
+      const label = "**关键证据**";
+      if (preview) {
+        const fitting: string[] = [];
+        for (const line of evidence) {
+          if (sanitizeText([...lines, "", label, ...fitting, line].join("\n")).length <= bodyLimit) fitting.push(line);
+        }
+        if (fitting.length) lines.push("", label, ...fitting);
+      } else lines.push("", label, ...evidence);
+    }
     if (bodyLimit) body = truncateStructuredMarkdown(sanitizeText(lines.join("\n")), bodyLimit, "…");
   }
   const buttons = message.components?.flatMap(row => row.components) ?? [];

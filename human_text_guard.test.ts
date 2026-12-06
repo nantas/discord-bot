@@ -214,6 +214,23 @@ test("stripping unverified links removes empty pointer labels and reports the ex
   assert.equal(stripUnallowedUrls(text, [allowed]), `当前结论。 [记录](<${allowed}>)\n\n（已移除 2 条未核验链接）`);
 });
 
+test("stripping unverified links cleans the Markdown left around removed pointers", () => {
+  const allowed = "https://ok.test/a";
+  const record = `[记录](<${allowed}>)`;
+  const pointer = "参考链接：[来源](<https://omitted.test/b>)";
+  const omitted = "（已移除 1 条未核验链接）";
+  for (const [text, expected] of [
+    ...["**", "__", "~~", "*"].map(marker => [marker + pointer + marker + " " + record, record]),
+    ["- " + pointer + "\n- " + record, "- " + record],
+    ["- " + record + "\n* " + pointer + "\n+ 保留", "- " + record + "\n+ 保留"],
+    [pointer + ", " + record, record],
+    [record + ", " + pointer, record],
+    ["结论，" + pointer + "，" + record, "结论，" + record],
+  ] as const) {
+    assert.equal(stripUnallowedUrls(text!, [allowed]), expected + "\n\n" + omitted, text);
+  }
+});
+
 test("merge clauses ignore punctuation inside links and check every mentioned PR number", () => {
   const one = "https://github.com/owner/project/pull/1?source=log!";
   const two = "https://github.com/owner/project/pull/2";
@@ -222,4 +239,25 @@ test("merge clauses ignore punctuation inside links and check every mentioned PR
   assert.ok(guardHumanText(`[PR #1，缓存修复](<${one}>) 已合并；[PR #2](<${two}>) 尚未合并。`, opts).ok);
   for (const text of ["PR 2 已确认合并。", "#1 和 #2 均已合并。", "已合并。", "拉取请求 2 合入主分支。"])
     assert.ok(guardHumanText(text, opts).issues.includes("unconfirmed_merged_claim"), text);
+});
+
+test("mixed batches isolate parentheticals and carry comma-separated subjects into their predicate", () => {
+  const one = "https://github.com/owner/project/pull/1";
+  const two = "https://github.com/owner/project/pull/2";
+  const merged = `[PR #1](<${one}>)`;
+  const opened = `[PR #2](${two})`;
+  const collective = opened + ", " + merged + " 均已合并。";
+  const subjectless = "已合并。";
+  const mixed: GuardOptions = { surface: "announce", allowedUrls: [one, two], confirmedMergeUrls: new Set([one]),
+    confirmedMergedPrNumbers: new Set([1]), hasUnmergedPrs: true };
+  for (const text of [collective, opened + ", " + merged + " 已合并。", merged + " 更新了说明，#2 已合并。", subjectless,
+    merged + " 已合并（" + opened + " 已合并）。", opened + "、" + merged + " 已合并。"]) {
+    assert.ok(guardHumanText(text, mixed).issues.includes("unconfirmed_merged_claim"), text);
+  }
+  for (const text of [merged + " 已合并（" + opened + " 未合并）。", merged + " 已合并 (" + opened + " 未合并)。",
+    merged + " 已合并，" + opened + " 已打开。", opened + " 未合并，" + merged + " 已合并。"]) {
+    assert.ok(guardHumanText(text, mixed).ok, text);
+  }
+  const allMerged = { ...mixed, confirmedMergeUrls: new Set([one, two]), confirmedMergedPrNumbers: new Set([1, 2]), hasUnmergedPrs: false };
+  for (const text of [collective, subjectless]) assert.ok(guardHumanText(text, allMerged).ok, text);
 });

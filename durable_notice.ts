@@ -47,7 +47,8 @@ export function objectLabel(object: ObjectMeta) {
   return object.kind === "discord_request" ? `${repo} · Discord` : `${repo}#${object.number}`;
 }
 
-export function noticeDisposition(kind: HumanNotice["kind"], handoff?: Handoff): Pick<HumanNotice, "badge" | "disposition"> {
+export function noticeDisposition(kind: HumanNotice["kind"], handoff?: Handoff, phase?: string): Pick<HumanNotice, "badge" | "disposition"> {
+  if (phase === consultFailurePhase) return { disposition: "fyi", badge: consultFailureBadge };
   if (kind === "approval") return { disposition: "decide", badge: "需你拍板" };
   if (kind === "blocker") return { disposition: "recover", badge: "阻塞待恢复" };
   if (kind === "phase-handoff") {
@@ -88,6 +89,7 @@ export function waitingReasonLabel(reason: string | null) {
 }
 
 export const consultFailurePhase = "咨询失败";
+export const consultFailureBadge = "咨询未完成";
 
 export function consultFailureSummary(reason: string) {
   const code = reason.split(":", 1)[0];
