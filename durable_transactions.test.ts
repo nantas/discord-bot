@@ -1,3 +1,4 @@
+import { parseLocalHerdrInventory } from "./herdr_inventory.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -269,7 +270,7 @@ test("reconciliation samples Herdr once per tick and closes stalled runners with
       let tails = 0;
       let activeChildren = status === "done" ? 1 : 0;
       const f = fixture(child, false, (_, runner) => ({ ...runner,
-        async listInventory() { lists++; return { complete: true, terminals: [] }; },
+        async listInventory() { lists++; return { complete: true, terminals: [], remoteCount: 0 }; },
         inspectFromInventory() { return { state: "live", hcStatus: status, activeChildren, recentFinishedChildren: [] }; },
         async readTail() { tails++; return "Last sanitized runner output"; },
       }));
@@ -320,7 +321,7 @@ test("a delayed first Herdr observation does not reset consecutive runner crashe
     let finished = false;
     let available = true;
     const f = fixture(child, false, (_, runner) => ({ ...runner,
-      async listInventory() { return available ? { complete: true, terminals: [] } : "unavailable"; },
+      async listInventory() { return available ? { complete: true, terminals: [], remoteCount: 0 } : "unavailable"; },
       inspectFromInventory() {
         return finished ? { state: "finished", exitCode: 1 } :
           { state: "live", hcStatus: initial, turn: 1, activeChildren: 0, recentFinishedChildren: [] };
@@ -387,7 +388,7 @@ test("Herdr semantic progress requires an advancing turn, more children, a new f
 test("finished child cleanup does not postpone the global progress deadline", async context => {
   let children = ["child-a", "child-b"];
   const f = fixture(context, false, (_, runner) => ({ ...runner,
-    async listInventory() { return { complete: true, terminals: [] }; },
+    async listInventory() { return { complete: true, terminals: [], remoteCount: 0 }; },
     inspectFromInventory() { return { state: "live", hcStatus: "working", turn: 1, activeChildren: 0, recentFinishedChildren: children }; },
   }));
   const { id } = await f.launch();
@@ -414,7 +415,7 @@ test("live Herdr baselines survive an outage and distinguish turn progress from 
     let turn = 9;
     let children = ["child-a", "child-b"];
     const f = fixture(child, false, (_, runner) => ({ ...runner,
-      async listInventory() { return available ? { complete: true, terminals: [] } : "unavailable"; },
+      async listInventory() { return available ? { complete: true, terminals: [], remoteCount: 0 } : "unavailable"; },
       inspectFromInventory() { return { state: "live", hcStatus: "working", turn, activeChildren: 1, recentFinishedChildren: children }; },
     }));
     const { id } = await f.launch();
@@ -459,13 +460,15 @@ test("incomplete Herdr frames cannot replay known child and turn progress at the
       inspectFromInventory: openHcRunner(folder, 5_000, "/fixture/no-hc").inspectFromInventory,
       async listInventory() {
         const turn = complete ? 10 : signal === "missing turn" ? undefined : signal === "lower turn" ? 9 : 10;
-        const live = ["live-a", "live-b"].slice(complete || signal !== "active child" ? 0 : 1);
-        const finished = ["finished-a", "finished-b"].slice(complete || signal !== "finished child" ? 0 : 1);
+        const live = ["tla", "tlb"].slice(complete || signal !== "active child" ? 0 : 1);
+        const finished = ["tfa", "tfb"].slice(complete || signal !== "finished child" ? 0 : 1);
         const children = [...live.map(address => ({ address, state: "live" as const, parent: bound.address })),
           ...finished.map(address => ({ address, state: "finished" as const, parent: bound.address }))];
-        return { complete, terminals: [{ ...bound, state: "live", status: "working", turn }, ...children] };
+        return parseLocalHerdrInventory(JSON.stringify({ hidden_finished: complete ? 0 : 1,
+          terminals: [{ ...bound, state: "live", status: "working", turn }, ...children] }));
       },
     }));
+    f.startResult = { terminal: "t1" };
     const { id } = await f.launch();
     const binding = f.store.transaction(id)!;
     bound = { address: binding.terminal!, name: binding.terminalName ?? undefined, cwd: binding.workspace };
@@ -473,7 +476,7 @@ test("incomplete Herdr frames cannot replay known child and turn progress at the
     await f.runtime.processOnce();
     const progressAt = f.now;
     const baseline = () => select(f, "SELECT hc_turn, hc_active_children, hc_finished_children FROM transactions WHERE transactionId = ?", id)[0];
-    const expected = { hc_turn: "10", hc_active_children: 2, hc_finished_children: '["finished-a","finished-b"]' };
+    const expected = { hc_turn: "10", hc_active_children: 2, hc_finished_children: '["tfa","tfb"]' };
     assert.equal(f.store.transaction(id)?.lastProgressAt, progressAt);
     assert.deepEqual(baseline(), expected);
     complete = false;
@@ -496,15 +499,17 @@ test("incomplete Herdr frames cannot replay known child and turn progress at the
 test("live child identities detect new workers without replaying known children after incomplete inventory", async context => {
   for (const scenario of ["new after gap", "same after gap", "direct replacement"] as const) await context.test(scenario, async child => {
     let complete = true;
-    let active = ["child-a"];
+    let active = ["tca"];
     let parent: { address: string; name: string | undefined; cwd: string };
     const f = fixture(child, false, (folder, runner) => ({ ...runner,
       inspectFromInventory: openHcRunner(folder, 5_000, "/fixture/no-hc").inspectFromInventory,
       async listInventory() {
-        return { complete, terminals: [{ ...parent, state: "live", status: "working", turn: 1 },
-          ...active.map(address => ({ address, parent: parent.address, state: "live" as const }))] };
+        return parseLocalHerdrInventory(JSON.stringify({ hidden_finished: complete ? 0 : 1,
+          terminals: [{ ...parent, state: "live", status: "working", turn: 1 },
+            ...active.map(address => ({ address, parent: parent.address, state: "live" }))] }));
       },
     }));
+    f.startResult = { terminal: "t1" };
     const { id } = await f.launch();
     const binding = f.store.transaction(id)!;
     parent = { address: binding.terminal!, name: binding.terminalName ?? undefined, cwd: binding.workspace };
@@ -513,31 +518,31 @@ test("live child identities detect new workers without replaying known children 
     await f.runtime.processOnce();
     const progressAt = f.now;
     assert.equal(f.store.transaction(id)?.lastProgressAt, progressAt);
-    assert.deepEqual(telemetry(), { hc_active_children: 1, hc_seen_active_children: '["child-a"]' });
+    assert.deepEqual(telemetry(), { hc_active_children: 1, hc_seen_active_children: '["tca"]' });
     if (scenario !== "direct replacement") {
       complete = false;
       active = [];
       f.advance(3_599_999);
       await f.runtime.processOnce();
       assert.equal(f.store.transaction(id)?.lastProgressAt, progressAt);
-      assert.deepEqual(telemetry(), { hc_active_children: 0, hc_seen_active_children: '["child-a"]' });
+      assert.deepEqual(telemetry(), { hc_active_children: 0, hc_seen_active_children: '["tca"]' });
       f.advance(1);
     } else {
       f.advance(3_600_000);
     }
-    active = [scenario === "same after gap" ? "child-a" : "child-b"];
+    active = [scenario === "same after gap" ? "tca" : "tcb"];
     await f.runtime.processOnce();
     const current = f.store.transaction(id)!;
     if (scenario === "same after gap") {
       assert.equal(current.status, "waiting-human");
       assert.equal(current.waitingReason, "runner_progress_timeout");
       assert.equal(counted(f), 0);
-      assert.deepEqual(telemetry(), { hc_active_children: 1, hc_seen_active_children: '["child-a"]' });
+      assert.deepEqual(telemetry(), { hc_active_children: 1, hc_seen_active_children: '["tca"]' });
     } else {
       assert.equal(current.status, "running");
       assert.equal(current.lastProgressAt, f.now);
       assert.equal(counted(f), 1);
-      assert.deepEqual(telemetry(), { hc_active_children: 1, hc_seen_active_children: '["child-a","child-b"]' });
+      assert.deepEqual(telemetry(), { hc_active_children: 1, hc_seen_active_children: '["tca","tcb"]' });
     }
   });
 });
@@ -560,9 +565,9 @@ test("finished child baselines recover from malformed and non-array legacy data"
 test("bound runners halt at the global progress deadline during persistent Herdr inventory loss", async context => {
   for (const failure of ["unavailable", "incomplete"] as const) await context.test(failure, async child => {
     const f = fixture(child, false, (_, runner) => ({ ...runner,
-      async listInventory() { return failure === "unavailable" ? "unavailable" : { complete: false, terminals: [] }; },
+      async listInventory() { return failure === "unavailable" ? "unavailable" : { complete: false, terminals: [], remoteCount: 0 }; },
       inspectFromInventory(_tx, inventory) {
-        assert.deepEqual(inventory, { complete: false, terminals: [] });
+        assert.deepEqual(inventory, { complete: false, terminals: [], remoteCount: 0 });
         return { state: "missing", inventoryComplete: false };
       },
     }));
@@ -690,7 +695,7 @@ test("a pre-lifecycle queued launch survives a Herdr outage and reconciles only 
 test("uncoded Herdr errors, finished entries and confirmed missing terminals converge on crash backoff", async context => {
   let observation: "error" | "finished" | "missing" = "error";
   const f = fixture(context, false, (_, runner) => ({ ...runner,
-    async listInventory() { return { complete: true, terminals: [] }; },
+    async listInventory() { return { complete: true, terminals: [], remoteCount: 0 }; },
     inspectFromInventory() {
       if (observation === "finished") return { state: "finished" };
       if (observation === "missing") return { state: "missing", inventoryComplete: true };
@@ -5471,6 +5476,7 @@ test("hc finished exits use the same persistent backoff and circuit breaker acro
     setTerminals([]);
     f.lease = 2_000;
     f.reopen();
+    f.startResult = { terminal: "t1" };
     const { id, token } = await f.launch();
     const initial = f.store.transaction(id)!;
     const directory = join(f.folder, "worker-sessions", stableKey("worker-session", id));
@@ -5487,7 +5493,7 @@ test("hc finished exits use the same persistent backoff and circuit breaker acro
         setTerminals([{ ...finished, ...mismatch }]);
         assert.equal(await hc!.inspect(initial), "unknown", description);
       }
-      setTerminals([{ ...finished, address: "reused-address", name: initial.terminalName, state: "live" }, finished]);
+      setTerminals([{ ...finished, address: "tother", name: initial.terminalName, state: "live" }, finished]);
       assert.equal(await hc!.inspect(initial), "unknown", "runner name also identifies a live terminal at a different address");
     }
 
@@ -5514,6 +5520,7 @@ test("hc finished exits use the same persistent backoff and circuit breaker acro
       f.advance(backoff - 1);
       await f.runtime.processOnce();
       assert.equal(f.launches.length, index + 1);
+      f.startResult = { terminal: `t${index + 2}` };
       f.advance(1);
       await f.runtime.processOnce();
       assert.equal(f.launches.length, index + 2);
@@ -5533,7 +5540,7 @@ test("hc finished exits use the same persistent backoff and circuit breaker acro
     }
     const blocked = f.store.transaction(id)!;
     assert.equal(blocked.status, "waiting-human");
-    assert.match(blocked.waitingReason!, new RegExp(`runner_circuit_open: 3 consecutive exits without progress \\(exit_code: ${exitCode}, terminal: terminal-3\\)`));
+    assert.match(blocked.waitingReason!, new RegExp(`runner_circuit_open: 3 consecutive exits without progress \\(exit_code: ${exitCode}, terminal: t3\\)`));
     assert.deepEqual(f.blockers, [blocked.waitingReason]);
     assert.deepEqual(select(f, "SELECT receipt FROM transaction_effects WHERE kind = 'runner-crash' ORDER BY rowid")
       .map(({ receipt }) => JSON.parse(String(receipt))).map((row) => [row.exitCode, row.consecutiveCrashes]), [[exitCode, 1], [exitCode, 2], [exitCode, 3]]);
@@ -5898,10 +5905,11 @@ test("startup exit 127 backs off across restarts and blocks after three consecut
   f.lease = 2_000;
   f.session = false;
   f.reopen();
+  f.startResult = { terminal: "t1" };
   const { id } = await f.launch();
   // The deployed launch receipt held only the hc address.
   f.bus.store.db.prepare("UPDATE transaction_effects SET receipt = ? WHERE transactionId = ? AND kind = 'runner-launch'")
-    .run("terminal-1", id);
+    .run("t1", id);
   const setCrash = () => {
     const { terminal, workspace } = f.store.transaction(id)!;
     const terminals = [{ address: terminal, cwd: workspace, state: "finished", exit_code: 127 }];
@@ -5917,6 +5925,7 @@ test("startup exit 127 backs off across restarts and blocks after three consecut
     await f.runtime.processOnce();
     assert.equal(f.launches.length, generation);
     assert.equal(f.store.transaction(id)?.generation, generation);
+    f.startResult = { terminal: `t${generation + 1}` };
     f.advance(1);
     await f.runtime.processOnce();
     assert.equal(f.launches.length, generation + 1);
@@ -5926,19 +5935,20 @@ test("startup exit 127 backs off across restarts and blocks after three consecut
   await f.runtime.processOnce();
   const blocked = f.store.transaction(id)!;
   assert.equal(blocked.status, "waiting-human");
-  assert.match(blocked.waitingReason!, /runner_circuit_open: 3 consecutive exits without progress \(exit_code: 127, terminal: terminal-3\)/);
+  assert.match(blocked.waitingReason!, /runner_circuit_open: 3 consecutive exits without progress \(exit_code: 127, terminal: t3\)/);
   assert.deepEqual(f.blockers, [blocked.waitingReason]);
   assert.equal(f.store.ledger().entries[0].waiting_reason, blocked.waitingReason);
   const crashReceipts = () => select(f, "SELECT receipt FROM transaction_effects WHERE kind = 'runner-crash' ORDER BY rowid")
     .map(({ receipt }) => JSON.parse(String(receipt)));
   assert.deepEqual(crashReceipts().map(({ exitCode, generation, consecutiveCrashes, terminal }) =>
     ({ exitCode, generation, consecutiveCrashes, terminal })), [1, 2, 3].map((generation) =>
-    ({ exitCode: 127, generation, consecutiveCrashes: generation, terminal: `terminal-${generation}` })));
+    ({ exitCode: 127, generation, consecutiveCrashes: generation, terminal: `t${generation}` })));
   f.advance(60_000);
   await f.runtime.processOnce();
   assert.equal(f.launches.length, 3);
   assert.equal(f.store.transaction(id)?.generation, 3);
 
+  f.startResult = { terminal: "t4" };
   await f.runtime.retryBlocked(id, blocked, "operator fixed the runner executable");
   await f.runtime.processOnce();
   assert.equal(f.launches.length, 4);
@@ -6513,6 +6523,27 @@ test("Herdr workspace occupancy covers child directories and fails closed for an
   assert.equal(await hasTerminalAtWorkspace(workspace), "clear");
   hc.set([{ address: "t1", state: "live", cwd: join(workspace, "removed-child") }]);
   assert.equal(await hasTerminalAtWorkspace(workspace), "occupied");
+});
+
+test("worktree cleanup ignores live remote Herdr terminals", async context => {
+  const { f, hc } = cleanupFixture(context, false, undefined, true);
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  const tx = f.store.transaction(id)!;
+  const remote = { address: "linux-work/t17", state: "live", cwd: "/home/nantas" } as const;
+  hc.set([...hc.read(), remote]);
+  assert.equal((await post("phase", id, token, { requestId: "complete", version: tx.version,
+    phase: "done", status: "completed", summary: "Complete" })).status, 200);
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f)[0]?.attempts === 1, "bound terminal was stopped");
+  f.advance(2_000);
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f).length === 0, "bound terminal was removed");
+  assert.deepEqual(hc.read(), [remote]);
+  const { hasTerminalAtWorkspace } = openHcRunner(f.folder, 5_000, hc.bin);
+  assert.equal(await hasTerminalAtWorkspace(tx.workspace), "clear");
+  await eventually(() => worktreeQueue(f).length === 0, "worktree was reclaimed with only a remote terminal visible");
+  assert.equal(existsSync(tx.workspace), false);
 });
 
 test("worktree cleanup survives restart and waits for both bound and unrelated Herdr terminals", async (context) => {

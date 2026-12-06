@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { redactBucketText } from "./bucket_entries.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
+import type { LocalTerminal } from "./herdr_inventory.ts";
 import { openHcRunner, piSessionFile, type DurableRunner, type RunnerInventory } from "./durable_runner.ts";
 import { DurableRuntime } from "./durable_runtime.ts";
 import type { Transaction } from "./durable_store.ts";
@@ -176,9 +177,8 @@ child.on("exit", code => { process.exitCode = code ?? 1; });
   return openHcRunner(box.stateDir, dispatchTimeoutMs, "hc", [box.bin, dirname(process.execPath), ...cleanPath()]);
 }
 
-type Entry = Exclude<RunnerInventory, string>["terminals"][number];
-type TerminalDetail = Partial<Omit<Entry, "parent">> & { parent?: string | null };
-const terminalAddress = /^t[0-9a-z]+$/;
+type Entry = LocalTerminal;
+type TerminalDetail = Partial<Omit<Entry, "address" | "parent">> & { address?: string; parent?: string | null };
 
 async function stopHerdrTerminal(operation: "kill" | "rm", address: string, signal: AbortSignal) {
   await exec("hc", [operation, address], { signal });
@@ -232,16 +232,15 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
       return "unknown" as const;
     });
     if (signal.aborted) break;
-    if (typeof inventory === "string" || !inventory.complete ||
-      new Set(inventory.terminals.map(item => item.address)).size !== inventory.terminals.length) {
+    if (typeof inventory === "string" || !inventory.complete) {
       clear = 0;
       await poll();
       continue;
     }
-    const entries = inventory.terminals.map(item => ({ ...item, parent: item.parent ?? undefined }));
+    const entries = inventory.terminals.map(item => ({ ...item }));
     if (inspect) {
       // Herdr list output may omit creation timestamps. Only inspect terminals relevant to this sandbox.
-      const candidates = new Set(entries.filter(item => inRoot(item.cwd) || seen.has(item.address)).map(item => item.address));
+      const candidates = new Set<string>(entries.filter(item => inRoot(item.cwd) || seen.has(item.address)).map(item => item.address));
       for (let previous = -1; previous !== candidates.size;) {
         previous = candidates.size;
         for (const item of entries) {
@@ -249,7 +248,7 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
         }
       }
       for (const item of entries) {
-        if (!candidates.has(item.address) || knownTimestamp(item.created_ms) || !terminalAddress.test(item.address)) continue;
+        if (!candidates.has(item.address) || knownTimestamp(item.created_ms)) continue;
         const detail = await inspect(item.address, signal);
         if (detail?.address !== item.address || detail.cwd !== item.cwd || (detail.parent ?? undefined) !== item.parent) {
           // Keep identities already verified before the stale snapshot prevented further inspection.
@@ -283,7 +282,7 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
       // Preserve parent evidence for uncertain children and recheck the snapshot after each mutation.
       const parents = new Set([...leftovers, ...uncertain].map(item => item.parent));
       const entry = leftovers.find(item => !parents.has(item.address));
-      if (entry && terminalAddress.test(entry.address)) {
+      if (entry) {
         await stop(entry.state === "live" ? "kill" : "rm", entry.address, signal).catch(() => {});
       }
     }

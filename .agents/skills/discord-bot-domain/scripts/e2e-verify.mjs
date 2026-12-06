@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { listLocalHerdrInventory } from "../../../../herdr_inventory.ts";
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, lstat, open, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
@@ -593,17 +594,15 @@ const auditTransactionFields = ['shortId', 'repository', 'objectKind', 'objectNu
 
 async function herdrInventory(exec) {
   try {
-    const result = await exec('hc', ['ls', '--all', '--json']);
-    if (result.code === 0) {
-      const { terminals } = object(JSON.parse(result.stdout));
-      if (Array.isArray(terminals) && terminals.every(row => typeof row?.address === 'string' && row.address)) {
-        return { hcAvailable: true, terminals };
-      }
-    }
+    return await listLocalHerdrInventory(async args => {
+      const { code, stdout } = await exec('hc', args);
+      if (code !== 0) throw new Error('Herdr list failed');
+      return stdout;
+    });
   } catch {
     // Do not expose command failures or inventory data through errors.
+    return 'unknown';
   }
-  return { hcAvailable: false, terminals: [] };
 }
 
 function terminalClassification({ state, status }, activeChildrenCount, transaction, ambiguous) {
@@ -619,9 +618,11 @@ function terminalClassification({ state, status }, activeChildrenCount, transact
 
 export async function audit({ baseUrl, fetcher = fetch, exec = command } = {}) {
   const get = consoleClient(baseUrl, fetcher);
-  const [snapshot, { hcAvailable, terminals }] = await Promise.all([
+  const [snapshot, inventory] = await Promise.all([
     get(snapshotPath).then(response => responseJson(response, 'snapshot')), herdrInventory(exec),
   ]);
+  const hcAvailable = inventory !== 'unknown';
+  const terminals = hcAvailable ? inventory.terminals : [];
   requireThat(Array.isArray(snapshot.transactions), 'unexpected snapshot shape');
   const { slots, slotWarnings } = slotsSummary(snapshot.slots);
   const warnings = [...slotWarnings];
