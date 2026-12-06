@@ -660,6 +660,7 @@ export function auditMarkdown(result) {
 export async function cleanup({ apply = false, target = 'origin/main', repoRoot, exec = command, removalScript = safeRemove } = {}) {
   requireThat(target === 'origin/main' || target === 'main', 'cleanup target must be origin/main or main');
   const targetRef = target === 'origin/main' ? 'refs/remotes/origin/main' : 'refs/heads/main';
+  const cleanupRemote = '__e2e_verify_cleanup_target__';
   const root = apply ? await primaryCheckout(exec, repoRoot) : repoRoot ?? checkout;
   const git = gitAt(exec, root);
   const gitOptions = { cwd: root };
@@ -677,24 +678,33 @@ export async function cleanup({ apply = false, target = 'origin/main', repoRoot,
     requireThat(code === 0 && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(tip), 'could not resolve cleanup branch tip');
     return tip;
   };
-  const mergedInto = async (tip, ref = targetRef) => {
-    const { code } = await exec('git', ['--no-optional-locks', '--no-replace-objects', 'merge-base', '--is-ancestor', tip, ref], gitOptions);
-    if (ref === targetRef) requireThat(code === 0 || code === 1, 'could not prove cleanup ancestry');
+  const mergedIntoTarget = async tip => {
+    const { code } = await exec('git', ['--no-optional-locks', '--no-replace-objects', 'merge-base', '--is-ancestor', tip, targetRef], gitOptions);
+    requireThat(code === 0 || code === 1, 'could not prove cleanup ancestry');
     return code === 0;
   };
-  const upstreamConfig = branch => {
-    const tracking = target === 'origin/main' ? ['-c', 'remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*'] : [];
-    return [...tracking, '-c', `branch.${branch}.remote=${target === 'origin/main' ? 'origin' : '.'}`,
-      '-c', `branch.${branch}.merge=refs/heads/main`];
+  const upstreamConfig = async branch => {
+    const { code, stdout } = await exec('git', ['config', '--get-all', '--', `branch.${branch}.merge`], gitOptions);
+    if (code !== 0 && code !== 1) return null;
+    const [firstMerge] = code === 0 ? stdout.split(/\r?\n/).filter(Boolean) : [];
+    const mergeRef = firstMerge ?? 'refs/heads/main';
+    if (!mergeRef.startsWith('refs/')) return null;
+    // Git uses the first merge entry. Map it directly to the selected target without using origin's fetch rules.
+    const config = ['-c', `remote.${cleanupRemote}.fetch=+${mergeRef}:${targetRef}`,
+      '-c', `branch.${branch}.remote=${cleanupRemote}`];
+    if (!firstMerge) config.push('-c', `branch.${branch}.merge=${mergeRef}`);
+    return config;
   };
-  const upstreamMatchesTarget = async branch => {
-    // Git uses the first matching fetch refspec and first merge entry, including existing configuration.
-    const upstream = await exec('git', [...upstreamConfig(branch), 'rev-parse', '--symbolic-full-name', `${branch}@{upstream}`], gitOptions);
+  const upstreamMatchesTarget = async (branch, config) => {
+    config ??= await upstreamConfig(branch);
+    if (!config) return false;
+    const upstream = await exec('git', [...config, 'rev-parse', '--symbolic-full-name', `${branch}@{upstream}`], gitOptions);
     return upstream.code === 0 && upstream.stdout.trim() === targetRef;
   };
   const deleteMergedBranch = async branch => {
-    if (!await upstreamMatchesTarget(branch)) return false;
-    return (await exec('git', [...upstreamConfig(branch), 'branch', '-d', '--', branch], gitOptions)).code === 0;
+    const config = await upstreamConfig(branch);
+    if (!config || !await upstreamMatchesTarget(branch, config)) return false;
+    return (await exec('git', [...config, 'branch', '-d', '--', branch], gitOptions)).code === 0;
   };
   const unsupportedBranchName = 'branch name contains an equals sign';
   const conflictingUpstream = 'existing branch or fetch configuration conflicts with cleanup target';
@@ -707,13 +717,13 @@ export async function cleanup({ apply = false, target = 'origin/main', repoRoot,
     const ref = `refs/heads/${branch}`;
     const tip = await readTip(ref);
     if (tip !== tree.head) { worktreeResults.push({ branch, status: 'blocked', reason: 'worktree branch tip changed' }); continue; }
-    if (!await mergedInto(tip)) { worktreeResults.push({ branch, status: 'unmerged' }); continue; }
+    if (!await mergedIntoTarget(tip)) { worktreeResults.push({ branch, status: 'unmerged' }); continue; }
     if (tree.unavailable) { worktreeResults.push({ branch, status: 'blocked', reason: 'locked or prunable' }); continue; }
     const inventory = await git(['-C', tree.path, 'status', '--porcelain', '-z', '--ignored', '--untracked-files=all',
       '--ignore-submodules=none', '--no-renames'], 'could not inventory worktree');
     const blockedEntries = inventory.split('\0').filter(entry => entry && !/^(?:!!|\?\?) node_modules\//.test(entry)).length;
     if (blockedEntries) { worktreeResults.push({ branch, status: 'blocked', reason: 'files outside node_modules or tracked changes', blockedEntries }); continue; }
-    if (target === 'origin/main' && !await mergedInto(tip, 'refs/heads/main') && !await upstreamMatchesTarget(branch)) {
+    if (!await upstreamMatchesTarget(branch)) {
       worktreeResults.push({ branch, status: 'blocked', reason: conflictingUpstream });
       continue;
     }
@@ -726,7 +736,7 @@ export async function cleanup({ apply = false, target = 'origin/main', repoRoot,
       await lstat(tree.path).then(() => false, error => error.code === 'ENOENT');
     const remainingTip = await readTip(ref);
     let reason = 'safe removal rejected worktree';
-    if (worktreeRemoved && remainingTip && target === 'origin/main') {
+    if (worktreeRemoved && remainingTip) {
       if (remainingTrees.some(entry => entry.branch === branch)) reason = 'branch is checked out in another worktree';
       else if (remainingTip !== tip) reason = 'branch tip changed after worktree removal';
       else if (await deleteMergedBranch(branch)) { worktreeResults.push({ branch, status: 'removed' }); continue; }
@@ -743,7 +753,7 @@ export async function cleanup({ apply = false, target = 'origin/main', repoRoot,
     if (!temporaryBranch(branch) || attached.has(branch)) continue;
     if (branch.includes('=')) { branchResults.push({ branch, status: 'blocked', reason: unsupportedBranchName }); continue; }
     const tip = await readTip(ref);
-    if (!tip || !await mergedInto(tip)) continue;
+    if (!tip || !await mergedIntoTarget(tip)) continue;
     if (!await upstreamMatchesTarget(branch)) { branchResults.push({ branch, status: 'blocked', reason: conflictingUpstream }); continue; }
     if (!apply) { branchResults.push({ branch, status: 'ready' }); continue; }
     if ((await readTrees()).some(entry => entry.branch === branch)) {

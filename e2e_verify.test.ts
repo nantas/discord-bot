@@ -26,6 +26,21 @@ function git(cwd: string, ...args: string[]) {
     { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trimEnd();
 }
 
+function worktreeRemovalFixture(directory: string) {
+  const path = join(directory, "wt-safe-remove.sh");
+  writeFileSync(path, `#!/bin/sh
+set -eu
+branch="$2"
+test "$3" = --target
+git merge-base --is-ancestor "refs/heads/$branch" "$4"
+if test "$1" = --apply; then
+  git worktree remove -- "../\${branch#*/}"
+  git branch -d -- "$branch"
+fi
+`, { mode: 0o700 });
+  return path;
+}
+
 function onboardingFixture(context: TestContext) {
   const root = temporary(context);
   const target = join(root, "target");
@@ -668,7 +683,8 @@ test("cleanup uses origin/main when local main is behind and deletes only proven
   assert.equal(check.worktrees.find((row: { branch: string }) => row.branch === "fix/unmerged").status, "unmerged");
   const local = await cleanup({ apply: true, target: "main", repoRoot: realpathSync(root), removalScript, exec });
   assert.deepEqual(local.branches, [{ branch: "fix/local-only-check", status: "removed" }]);
-  assert.ok(calls.some(call => call.join(" ") === "git -c branch.fix/local-only-check.remote=. -c branch.fix/local-only-check.merge=refs/heads/main branch -d -- fix/local-only-check"));
+  assert.ok(calls.some(call => call.includes("remote.__e2e_verify_cleanup_target__.fetch=+refs/heads/main:refs/heads/main") &&
+    call.slice(-4).join(" ") === "branch -d -- fix/local-only-check"));
   calls.length = 0;
   const applied = await cleanup({ apply: true, repoRoot: realpathSync(root), removalScript, exec });
   assert.deepEqual(applied.branches, [{ branch: "fix/remote-only", status: "removed" }]);
@@ -755,8 +771,46 @@ test("cleanup blocks branch names with equals signs", async context => {
   assert.equal(git(root, "rev-parse", "refs/heads/feat/equals=sign"), tip);
 });
 
+test("cleanup removes pushed PR branches with a custom origin fetch mapping and local main behind", async context => {
+  const tmp = realpathSync(temporary(context));
+  const root = join(tmp, "primary");
+  const worktree = join(tmp, "linked");
+  mkdirSync(root);
+  git(root, "init", "-qb", "main");
+  git(root, "commit", "--allow-empty", "-qm", "Initial fixture");
+  const mainTip = git(root, "rev-parse", "main");
+  git(root, "worktree", "add", "-qb", "feat/linked", worktree);
+  git(worktree, "commit", "--allow-empty", "-qm", "Merged remotely");
+  const tip = git(worktree, "rev-parse", "HEAD");
+  git(root, "update-ref", "refs/remotes/origin/main", tip);
+  git(root, "update-ref", "refs/remotes/origin/other", mainTip);
+  git(root, "branch", "feat/unattached", tip);
+  git(root, "config", "remote.origin.url", "https://example.test/fixture.git");
+  const fetch = "+refs/heads/main:refs/remotes/origin/other";
+  git(root, "config", "remote.origin.fetch", fetch);
+  for (const branch of ["feat/linked", "feat/unattached"]) {
+    git(root, "update-ref", `refs/remotes/origin/${branch}`, tip);
+    git(root, "config", `branch.${branch}.remote`, "origin");
+    git(root, "config", `branch.${branch}.merge`, `refs/heads/${branch}`);
+  }
+  const options = { repoRoot: root, removalScript: worktreeRemovalFixture(tmp) };
+  const preview = await cleanup(options);
+  assert.deepEqual(preview.worktrees, [{ branch: "feat/linked", status: "ready" }]);
+  assert.deepEqual(preview.branches, [{ branch: "feat/unattached", status: "ready" }]);
+  assert.equal(git(root, "config", "branch.feat/unattached.merge"), "refs/heads/feat/unattached");
+  const applied = await cleanup({ ...options, apply: true });
+  assert.deepEqual(applied.worktrees, [{ branch: "feat/linked", status: "removed" }]);
+  assert.deepEqual(applied.branches, [{ branch: "feat/unattached", status: "removed" }]);
+  assert.equal(git(root, "branch", "--list", "feat/*"), "");
+  assert.equal(existsSync(worktree), false);
+  assert.ok(!git(root, "worktree", "list", "--porcelain").includes(worktree));
+  assert.equal(git(root, "rev-parse", "main"), mainTip);
+  assert.equal(git(root, "config", "remote.origin.fetch"), fetch);
+  assert.throws(() => git(root, "config", "--get", "remote.__e2e_verify_cleanup_target__.fetch"));
+});
+
 for (const kind of ["merge", "fetch"]) {
-  test(`cleanup preview and apply preserve branches and worktrees with conflicting ${kind} configuration`, async context => {
+  test(`cleanup preview and apply preserve branches and worktrees with unresolvable ${kind} configuration`, async context => {
     const tmp = realpathSync(temporary(context));
     const root = join(tmp, "primary");
     const worktree = join(tmp, "linked");
@@ -770,94 +824,101 @@ for (const kind of ["merge", "fetch"]) {
     git(root, "update-ref", "refs/remotes/origin/main", tip);
     git(root, "branch", "feat/unattached", tip);
     if (kind === "merge") {
-      git(root, "update-ref", "refs/remotes/origin/other", tip);
       for (const branch of ["feat/linked", "feat/unattached"]) {
         git(root, "config", `branch.${branch}.remote`, "origin");
-        git(root, "config", `branch.${branch}.merge`, "refs/heads/other");
+        git(root, "config", `branch.${branch}.merge`, "other");
       }
     } else {
-      git(root, "config", "remote.origin.url", "https://example.test/fixture.git");
-      git(root, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/alternate/*");
-      git(root, "update-ref", "refs/remotes/alternate/main", tip);
+      git(root, "config", "remote.__e2e_verify_cleanup_target__.fetch", "+refs/heads/main:refs/remotes/origin/other");
+      git(root, "update-ref", "refs/remotes/origin/other", tip);
     }
     const reason = "existing branch or fetch configuration conflicts with cleanup target";
-    for (const apply of [false, true]) {
-      const result = await cleanup({ apply, repoRoot: root, removalScript: "/fixture/wt-safe-remove.sh",
-        exec: async (file: string, args: string[], options: { cwd: string }) => {
-          assert.equal(file, "git", "the safe removal helper must not be invoked");
-          assert.notEqual(args.slice(-4, -1).join(" "), "branch -d --", "the branch deletion must not be invoked");
-          try { return { code: 0, stdout: git(options.cwd, ...args) }; }
-          catch (error) { return { code: (error as { status: number }).status, stdout: "" }; }
-        },
-      });
-      assert.deepEqual(result.worktrees, [{ branch: "feat/linked", status: "blocked", reason }]);
-      assert.deepEqual(result.branches, [{ branch: "feat/unattached", status: "blocked", reason }]);
-      assert.equal(git(worktree, "symbolic-ref", "HEAD"), "refs/heads/feat/linked");
-      assert.equal(git(worktree, "rev-parse", "HEAD"), tip);
-      assert.equal(git(root, "rev-parse", "refs/heads/feat/unattached"), tip);
-      assert.equal(git(root, "rev-parse", "main"), mainTip);
-    }
+    const exec = async (file: string, args: string[], options: { cwd: string }) => {
+      assert.equal(file, "git", "the safe removal helper must not be invoked");
+      assert.notEqual(args.slice(-4, -1).join(" "), "branch -d --", "the branch deletion must not be invoked");
+      try { return { code: 0, stdout: git(options.cwd, ...args) }; }
+      catch (error) { return { code: (error as { status: number }).status, stdout: "" }; }
+    };
+    const assertBlocked = async (target: string, expectedMain: string) => {
+      const registration = git(root, "worktree", "list", "--porcelain");
+      for (const apply of [false, true]) {
+        const result = await cleanup({ apply, target, repoRoot: root, removalScript: "/fixture/wt-safe-remove.sh", exec });
+        assert.deepEqual(result.worktrees, [{ branch: "feat/linked", status: "blocked", reason }]);
+        assert.deepEqual(result.branches, [{ branch: "feat/unattached", status: "blocked", reason }]);
+        assert.equal(existsSync(worktree), true);
+        assert.equal(git(root, "worktree", "list", "--porcelain"), registration);
+        assert.equal(git(worktree, "symbolic-ref", "HEAD"), "refs/heads/feat/linked");
+        assert.equal(git(worktree, "rev-parse", "HEAD"), tip);
+        assert.equal(git(root, "rev-parse", "refs/heads/feat/unattached"), tip);
+        assert.equal(git(root, "rev-parse", "main"), expectedMain);
+      }
+    };
+    await assertBlocked("origin/main", mainTip);
+    git(root, "merge", "--ff-only", "origin/main");
+    await assertBlocked("origin/main", tip);
+    await assertBlocked("main", tip);
   });
 }
 
-test("cleanup finishes a partial remote worktree removal only at the original branch tip", async context => {
-  const tmp = realpathSync(temporary(context));
-  const root = join(tmp, "primary");
-  mkdirSync(root);
-  git(root, "init", "-qb", "main");
-  git(root, "commit", "--allow-empty", "-qm", "Initial fixture");
-  const mainTip = git(root, "rev-parse", "main");
-  const stable = join(tmp, "stable");
-  const moved = join(tmp, "moved");
-  git(root, "worktree", "add", "-qb", "feat/stable", stable);
-  git(stable, "commit", "--allow-empty", "-qm", "Merged remotely");
-  const mergedTip = git(stable, "rev-parse", "HEAD");
-  const newTip = git(root, "commit-tree", `${mergedTip}^{tree}`, "-p", mergedTip, "-m", "Concurrent commit");
-  git(root, "update-ref", "refs/remotes/origin/main", mergedTip);
-  git(root, "worktree", "add", "-qb", "feat/moved", moved, mergedTip);
-  const removalScript = join(tmp, "wt-safe-remove.sh");
-  writeFileSync(removalScript, `#!/bin/sh
-set -eu
-branch="$2"
-test "$3" = --target
-git merge-base --is-ancestor "refs/heads/$branch" "$4"
-if test "$1" = --apply; then
-  git worktree remove -- "../\${branch#*/}"
-  git branch -d -- "$branch"
-fi
-`, { mode: 0o700 });
-  const helperFailures: string[] = [];
-  const exec = async (file: string, args: string[], options: { cwd: string }) => {
-    if (file === "git" && args.slice(-4).join(" ") === "branch -d -- feat/moved") {
-      git(root, "update-ref", "refs/heads/feat/moved", newTip, mergedTip);
-    }
-    try {
-      const stdout = file === "git" ? git(options.cwd, ...args) : execFileSync(file, args, { cwd: options.cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-      return { code: 0, stdout };
-    } catch (error) {
-      if (file === removalScript) {
-        assert.match((error as { stderr: string }).stderr, /not fully merged/);
-        helperFailures.push(args[1]);
+for (const target of ["origin/main", "main"]) {
+  test(`cleanup finishes a partial worktree removal against ${target} only at the original branch tip`, async context => {
+    const tmp = realpathSync(temporary(context));
+    const root = join(tmp, "primary");
+    mkdirSync(root);
+    git(root, "init", "-qb", "main");
+    git(root, "commit", "--allow-empty", "-qm", "Initial fixture");
+    const mainTip = git(root, "rev-parse", "main");
+    const stable = join(tmp, "stable");
+    const moved = join(tmp, "moved");
+    git(root, "worktree", "add", "-qb", "feat/stable", stable);
+    git(stable, "commit", "--allow-empty", "-qm", "Merged remotely");
+    const mergedTip = git(stable, "rev-parse", "HEAD");
+    const newTip = git(root, "commit-tree", `${mergedTip}^{tree}`, "-p", mergedTip, "-m", "Concurrent commit");
+    git(root, "update-ref", "refs/remotes/origin/main", mergedTip);
+    git(root, "worktree", "add", "-qb", "feat/moved", moved, mergedTip);
+    if (target === "main") {
+      git(root, "merge", "--ff-only", "origin/main");
+      git(root, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+      git(root, "update-ref", "refs/remotes/origin/old-base", mainTip);
+      for (const branch of ["feat/stable", "feat/moved"]) {
+        git(root, "config", `branch.${branch}.remote`, "origin");
+        git(root, "config", `branch.${branch}.merge`, "refs/heads/old-base");
       }
-      return { code: (error as { status: number }).status, stdout: "" };
     }
-  };
-  const options = { repoRoot: root, removalScript, exec };
-  const preview = await cleanup(options);
-  assert.deepEqual(preview.worktrees, [{ branch: "feat/moved", status: "ready" }, { branch: "feat/stable", status: "ready" }]);
-  const applied = await cleanup({ ...options, apply: true });
-  assert.deepEqual(helperFailures, ["feat/moved", "feat/stable"]);
-  assert.deepEqual(applied.worktrees, [
-    { branch: "feat/moved", status: "blocked", worktreeRemoved: true, branchRemaining: true, reason: "git refused branch deletion after worktree removal" },
-    { branch: "feat/stable", status: "removed" },
-  ]);
-  assert.deepEqual(applied.branches, []);
-  assert.equal(existsSync(stable), false);
-  assert.equal(existsSync(moved), false);
-  assert.equal(git(root, "branch", "--list", "feat/stable"), "");
-  assert.equal(git(root, "rev-parse", "refs/heads/feat/moved"), newTip);
-  assert.equal(git(root, "rev-parse", "main"), mainTip);
-});
+    const removalScript = worktreeRemovalFixture(tmp);
+    const helperFailures: string[] = [];
+    const exec = async (file: string, args: string[], options: { cwd: string }) => {
+      if (file === "git" && args.slice(-4).join(" ") === "branch -d -- feat/moved") {
+        git(root, "update-ref", "refs/heads/feat/moved", newTip, mergedTip);
+      }
+      try {
+        const stdout = file === "git" ? git(options.cwd, ...args) : execFileSync(file, args, { cwd: options.cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+        return { code: 0, stdout };
+      } catch (error) {
+        if (file === removalScript) {
+          assert.match((error as { stderr: string }).stderr, /not fully merged/);
+          helperFailures.push(args[1]);
+        }
+        return { code: (error as { status: number }).status, stdout: "" };
+      }
+    };
+    const options = { target, repoRoot: root, removalScript, exec };
+    const preview = await cleanup(options);
+    assert.deepEqual(preview.worktrees, [{ branch: "feat/moved", status: "ready" }, { branch: "feat/stable", status: "ready" }]);
+    const applied = await cleanup({ ...options, apply: true });
+    assert.deepEqual(helperFailures, ["feat/moved", "feat/stable"]);
+    assert.deepEqual(applied.worktrees, [
+      { branch: "feat/moved", status: "blocked", worktreeRemoved: true, branchRemaining: true, reason: "git refused branch deletion after worktree removal" },
+      { branch: "feat/stable", status: "removed" },
+    ]);
+    assert.deepEqual(applied.branches, []);
+    assert.equal(existsSync(stable), false);
+    assert.equal(existsSync(moved), false);
+    assert.equal(git(root, "branch", "--list", "feat/stable"), "");
+    assert.equal(git(root, "rev-parse", "refs/heads/feat/moved"), newTip);
+    assert.equal(git(root, "rev-parse", "main"), target === "main" ? mergedTip : mainTip);
+  });
+}
 
 test("a fresh rollout CLI boot needs no npm package resolution", { timeout: 15_000 }, () => {
   const blockPackages = `import { registerHooks } from 'node:module';
