@@ -7,7 +7,7 @@
 ## 日常只读巡检
 
 1. 在 Aqua 登录用户的仓库根目录运行 `node --version` 和 `command -v node hc gh`。确认 Node.js 24。请操作者核对 LaunchAgent 的 Node 路径、PATH、登录 Keychain、Magpie 回环服务和工作区信任。用 `stat` 只查文件元数据，确认操作者提供的实例文件为当前用户拥有的 `0600` 普通文件，父目录与绝对 `stateDir` 均为私有目录。用 `df -h "$state_dir"` 查可用空间。
-2. 运行下列两条命令。实例监听端口偏离默认值时为两条命令传入 `--base-url http://127.0.0.1:<端口>`。用 `health` 核对 PID、退出码、ready、日志可读性、快照、SSE，以及 `deploy` 和 `runtime` 的发布 ID 与 SHA 是否一致。默认部署根可由 `--deploy-root` 或 `DISCORD_BOT_DEPLOY_ROOT` 覆盖。旧服务没有 `runtime` 时显示 `unavailable_pre_rollout`，迁入 dist 后重新核对。用 `audit` 核对槽位、Herdr 终端和未完事务。生产验收以实际日志窗口和控制台数据为准。
+2. 运行下列两条命令。实例监听端口偏离默认值时为两条命令传入 `--base-url http://127.0.0.1:<端口>`。用 `health` 核对退出码、ready、日志可读性、快照和 SSE。核对 `deploy` 和 `runtime` 的发布 ID 与 SHA 是否一致，以及 `runtime.pid` 是否与 LaunchAgent 的 PID 一致。默认部署根可由 `--deploy-root` 或 `DISCORD_BOT_DEPLOY_ROOT` 覆盖。旧服务没有 `runtime` 时显示 `unavailable_pre_rollout`，迁入 dist 后重新核对。用 `audit` 核对槽位、Herdr 终端和未完事务。生产验收以实际日志窗口和控制台数据为准。
 
    ```bash
    node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs health
@@ -27,7 +27,7 @@
   ```
 
 - 使用实际的 `--label`，必要时加 `--deploy-root`、`--stdout-log`、`--stderr-log` 和 `--base-url`。默认保留最新 5 个版本及当前、切换前版本，可用 `--retain` 调整至至少 2 个。核对新 PID、`deploy` 和 `runtime` 的 SHA 与发布 ID、`readySeen`、完整日志窗口内的零错误及快照、SSE。失败时检查 `autoRolledBack`、`restoredRelease` 和 `rollbackHealthy`。
-- 用 `node "$verify" rollout --rollback` 查看回滚计划。默认选择当前版本以外最新的有效发布，可用 `--release <id>` 精确选择，或用 `--sha <40-hex>` 选择该 SHA 下最新的可用版本。获准后使用相同参数加 `--apply`，并核对恢复后的 PID、SHA 和健康。
+- 用 `node "$verify" rollout --rollback` 查看回滚计划。默认选择当前版本以外最新的有效发布，可用 `--release <id>` 精确选择，或用 `--sha <40-hex>` 选择该 SHA 下最新的可用版本。获准后使用相同参数加 `--apply`，并核对恢复后的 PID、SHA 和健康。标签仍已加载但进程已停止时，回滚会切换版本并启动服务。
   [独立发布目录](../../../../docs/native-runtime.md#独立发布目录) · [首次迁移](../../../../docs/native-runtime.md#从开发-checkout-迁移)
 - 只重启已加载服务时，用 `launchctl kill SIGTERM "$agent"` 请求退出，其中 `agent` 为 `gui/$(id -u)/<标签>`。确认原 PID 退出。仅当 launchd 未自动拉起时，执行 `launchctl kickstart "$agent"`。用 `health` 核对新 PID 和就绪。服务尚未加载时，按原生运行手册安装。离线维护走下方账本流程。 [用户 LaunchAgent 模板](../../../../docs/native-runtime.md#用户-launchagent-模板)
 - 确认新 PID 就绪后观察 60 秒，再运行 `health` 和 `audit --markdown`。复核执行槽正常分配或释放。用账本只读检查对照待确认的 `runner-launch` 是否已结算、进入有理由的恢复状态或仍在协议宽限内。记录未收敛的事务 ID 和原因，先对账原启动意图。

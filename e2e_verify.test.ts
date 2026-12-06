@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
@@ -654,7 +655,7 @@ test("health probes snapshot and promptly disconnects SSE, emitting only safe st
   git(repoRoot, "init", "-b", "feature");
   git(repoRoot, "commit", "--allow-empty", "-m", "fixture");
   writeFileSync(join(repoRoot, "dirty"), "uncommitted");
-  let runtime: object | undefined = { mode: "dist", ...published };
+  let runtime: object | undefined = { mode: "dist", ...published, pid: 345 };
   let sseClosed: () => void;
   let slots: object | undefined;
   const aborted = new Promise<void>(resolve => { sseClosed = resolve; });
@@ -686,16 +687,16 @@ test("health probes snapshot and promptly disconnects SSE, emitting only safe st
   assert.equal(git(repoRoot, "branch", "--show-current"), "feature");
   assert.equal(git(repoRoot, "status", "--porcelain"), "?? dirty");
   for (const drift of [{ sha: "1".repeat(40) }, { releaseId: "888888888888-other" }]) {
-    runtime = { mode: "dist", ...published, ...drift };
+    runtime = { mode: "dist", ...published, pid: 345, ...drift };
     const result = await health(options);
     assert.equal(result.healthy, false);
     assert.equal(result.runtimeMatchesDeploy, false);
   }
   runtime = undefined;
   const legacy = await health(options);
-  assert.deepEqual(legacy.runtime, { mode: "unavailable_pre_rollout", releaseId: null, sha: null });
+  assert.deepEqual(legacy.runtime, { mode: "unavailable_pre_rollout", releaseId: null, sha: null, pid: null });
   assert.equal(legacy.healthy, false);
-  runtime = { mode: "dist", ...published };
+  runtime = { mode: "dist", ...published, pid: 345 };
   const markdown = await main(["health", "--markdown", "--stdout-log", "/tmp/stdout.log", "--stderr-log", "/tmp/stderr.log"], options);
   assert.equal(markdown.code, 0);
   assert.match(markdown.output, /^## E2E health/);
@@ -730,8 +731,8 @@ test("health probes snapshot and promptly disconnects SSE, emitting only safe st
 
 const buildTime = "2026-12-09T10:20:30.000Z";
 
-function rolloutFixture(context: TestContext, { npmFailure = false, invalidScript = false, badReplacement = false } = {}) {
-  const root = temporary(context);
+function rolloutFixture(context: TestContext, { npmFailure = false, invalidScript = false, badReplacement = false, stopped = false, runtimePid = 0 } = {}) {
+  const root = realpathSync(temporary(context));
   const deployRoot = join(root, "dist");
   const repoRoot = join(root, "source");
   mkdirSync(repoRoot);
@@ -770,13 +771,13 @@ function rolloutFixture(context: TestContext, { npmFailure = false, invalidScrip
   const calls: { file: string; args: string[]; cwd?: string; timeout?: number }[] = [];
   const started: string[] = [];
   const current = () => JSON.parse(readFileSync(join(deployRoot, "current", "release.json"), "utf8"));
-  let pid = 1001;
+  let pid = stopped ? 0 : 1001;
   let failInstall = npmFailure;
   let observedRuntime = { mode: "dist", ...previous };
   const exec = async (file: string, args: string[], opts: { cwd?: string; timeout?: number } = {}) => {
     calls.push({ file, args, ...opts });
     if (file === "/bin/launchctl") {
-      if (args[0] === "list") return { code: 0, stdout: `${pid || "-"}\t0\t${serviceLabel}\n` };
+      if (args[0] === "list") return { code: 0, stdout: `${pid || "-"}\t${pid ? 0 : 1}\t${serviceLabel}\n` };
       if (args[0] === "kill") {
         assert.deepEqual(args, ["kill", "SIGTERM", `gui/${process.getuid!()}/${serviceLabel}`]);
         assert.ok(pid);
@@ -801,7 +802,7 @@ function rolloutFixture(context: TestContext, { npmFailure = false, invalidScrip
   };
   const fetcher = async (url: URL) => url.pathname.endsWith("/events") ? new Response(null, {
     headers: { "content-type": "text/event-stream" },
-  }) : Response.json({ runtime: observedRuntime, cursor: { persisted: 2, acknowledged: 1 }, dialogueBuckets: [],
+  }) : Response.json({ runtime: { ...observedRuntime, pid: runtimePid || pid }, cursor: { persisted: 2, acknowledged: 1 }, dialogueBuckets: [],
     transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 3 });
   const readLog = async (file: string, since?: { size: number; dev: number; ino: number }) => {
     if (since) assert.ok(since.size < pid, "log window must start before the replacement PID writes");
@@ -833,7 +834,7 @@ test("rollout dry-runs resolve deploy and rollback targets without updating refs
   }
   assert.equal((await main(["rollout", "--rollback", "--release", f.previous.releaseId], f.options)).code, 1);
   assert.equal((await main(["rollout", "--sha", f.sha, "--retain", "1"], f.options)).code, 1);
-  assert.ok(f.calls.every(call => call.file === "git" && call.args.includes("ls-remote")));
+  assert.ok(f.calls.every(call => call.file === "git" && ["ls-remote", "rev-parse"].includes(call.args[2])));
   assert.equal(f.current().releaseId, f.previous.releaseId);
 });
 
@@ -853,7 +854,7 @@ test("rollout builds the resolved commit, verifies the new process and retains a
   assert.deepEqual(f.started, [expectedId]);
   assert.equal(status.healthy, true);
   assert.equal(status.launchAgent.pid, 1002);
-  assert.deepEqual(status.runtime, { mode: "dist", ...release });
+  assert.deepEqual(status.runtime, { mode: "dist", ...release, pid: 1002 });
   assert.equal(status.logs.measurementWindow.complete, true);
   assert.equal(status.logs.stderrErrorCount, 0);
   const current = join(f.deployRoot, "current");
@@ -891,7 +892,7 @@ for (const [reason, expected] of [["expected SHA", /does not match --expected-sh
       assert.equal(existsSync(staging), false);
       assert.ok(f.calls.every(call => call.file === "git"));
     } else assert.deepEqual(readdirSync(staging), []);
-    assert.equal(existsSync(join(f.deployRoot, ".rollout-lock")), false);
+    assert.equal(existsSync(join(f.deployRoot, ".rollout.lock")), false);
   });
 }
 
@@ -917,7 +918,108 @@ test("rollback applies the newest prior release or a specific release ID or SHA"
     assert.equal(readlinkSync(join(f.deployRoot, "current")), "releases/" + expected.releaseId);
   }
   assert.deepEqual(f.started, [f.newest.releaseId, f.oldest.releaseId, f.previous.releaseId]);
-  assert.ok(f.calls.every(call => call.file === "/bin/launchctl"));
+  assert.ok(f.calls.every(call => call.file === "/bin/launchctl" || (call.file === "git" && call.args.includes("rev-parse"))));
+});
+
+test("health rejects the same release when the snapshot belongs to a different PID", async context => {
+  const f = rolloutFixture(context, { runtimePid: 9876 });
+  const result = await health(f.options);
+  assert.equal(result.deploy.sha, f.previous.sha);
+  assert.equal(result.runtime.sha, f.previous.sha);
+  assert.equal(result.runtime.releaseId, result.deploy.releaseId);
+  assert.equal(result.runtime.pid, 9876);
+  assert.equal(result.launchAgent.pid, 1001);
+  assert.equal(result.runtimeMatchesDeploy, false);
+  assert.equal(result.healthy, false);
+});
+
+test("explicit rollback kickstarts a stopped LaunchAgent and verifies the restored PID and SHA", async context => {
+  const f = rolloutFixture(context, { stopped: true });
+  const result = await main(["rollout", "--rollback", "--apply"], f.options);
+  assert.equal(result.code, 0, result.output);
+  const payload = JSON.parse(result.output);
+  assert.equal(payload.previousPid, null);
+  assert.equal(payload.health.healthy, true);
+  assert.equal(payload.health.runtime.pid, 1002);
+  assert.equal(payload.health.runtime.sha, f.newest.sha);
+  assert.deepEqual(f.started, [f.newest.releaseId]);
+  const mutations = f.calls.filter(call => call.file === "/bin/launchctl" && call.args[0] !== "list");
+  assert.deepEqual(mutations.map(call => call.args[0]), ["kickstart"]);
+});
+
+const lockOwnerScript = `
+  import { command, rollout } from ${JSON.stringify(cli.href)};
+  const [deployRoot, repoRoot, mode, label] = process.argv.slice(1);
+  let lists = 0;
+  await rollout({ apply: true, rollback: true, deployRoot, repoRoot, label,
+    exec: async (file, args, opts) => {
+      if (file === 'git') return command(file, args, opts);
+      if (args[0] !== 'list') throw new Error('unexpected launchctl mutation');
+      if (++lists === 2) {
+        if (mode === 'crash') process.exit(73);
+        process.stdout.write('locked\\n');
+        process.stdin.resume();
+        await new Promise(resolve => process.stdin.once('end', resolve));
+      }
+      return { code: 0, stdout: '31\\t0\\t' + label + '\\n' };
+    },
+    readLog: async () => ({ text: '', marker: {} }),
+  });
+`;
+
+test("rollout reclaims a lock after its real owner exits abruptly", async context => {
+  const f = rolloutFixture(context);
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", lockOwnerScript, f.deployRoot, f.repoRoot, "crash", serviceLabel],
+    { encoding: "utf8", timeout: 5000 });
+  assert.equal(child.status, 73, child.stderr);
+  const lock = join(f.deployRoot, ".rollout.lock");
+  assert.equal(Number(readFileSync(lock, "utf8")), child.pid);
+  const result = await main(["rollout", "--rollback", "--apply"], f.options);
+  assert.equal(result.code, 0, result.output);
+  assert.deepEqual(f.started, [f.newest.releaseId]);
+  assert.equal(existsSync(lock), false);
+});
+
+test("rollout cannot take a live process's lock or mutate current while blocked", async context => {
+  const f = rolloutFixture(context);
+  const owner = spawn(process.execPath, ["--input-type=module", "-e", lockOwnerScript, f.deployRoot, f.repoRoot, "hold", serviceLabel]);
+  const closed = once(owner, "close");
+  try {
+    const ready = await Promise.race([once(owner.stdout, "data"), closed]);
+    assert.equal(String(ready[0]), "locked\n");
+    const result = await main(["rollout", "--rollback", "--apply"], f.options);
+    assert.equal(result.code, 1);
+    assert.match(result.output, /another rollout holds/);
+    assert.equal(f.current().releaseId, f.previous.releaseId);
+    assert.equal(Number(readFileSync(join(f.deployRoot, ".rollout.lock"), "utf8")), owner.pid);
+    assert.deepEqual(f.started, []);
+  } finally {
+    owner.kill();
+    await closed;
+  }
+});
+
+test("deploy and rollback reject roots overlapping the source, worktree root, or Git common dir", async context => {
+  const f = rolloutFixture(context);
+  const alias = join(dirname(f.repoRoot), "source-alias");
+  symlinkSync(f.repoRoot, alias);
+  const boundary = join(dirname(f.repoRoot), "external-git");
+  const separate = join(dirname(f.repoRoot), "separate-source");
+  mkdirSync(separate);
+  git(separate, "init", "--separate-git-dir", boundary);
+  for (const [repoRoot, deployRoot] of [[f.repoRoot, f.repoRoot], [f.repoRoot, dirname(f.repoRoot)],
+    [f.repoRoot, join(f.repoRoot, "new-dist")], [f.repoRoot, join(alias, "new-dist")],
+    [join(f.repoRoot, "web"), join(f.repoRoot, "new-dist")], [separate, join(boundary, "new-dist")]]) {
+    for (const flags of [[], ["--apply"], ["--rollback", "--apply"]]) {
+      const result = await main(["rollout", "--repo-root", repoRoot, "--deploy-root", deployRoot, ...flags], f.options);
+      assert.equal(result.code, 1);
+      assert.match(result.output, /must be disjoint from the source repository/);
+    }
+  }
+  assert.equal(git(f.repoRoot, "status", "--porcelain"), " M discord_bot.ts");
+  assert.equal(git(separate, "status", "--porcelain"), "");
+  assert.equal(existsSync(join(boundary, "new-dist")), false);
+  assert.ok(f.calls.every(call => call.file === "git" && call.args.includes("rev-parse")));
 });
 
 test("audit reconciles terminals and unfinished transactions using only the Herdr list and snapshot", async () => {

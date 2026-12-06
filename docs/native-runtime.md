@@ -44,7 +44,7 @@
 
 ## 独立发布目录
 
-默认部署根是 `/Volumes/Shuttle/projects/durable/discord-bot-dist`。使用其他目录时，在验收 CLI 中设置 `--deploy-root` 或 `DISCORD_BOT_DEPLOY_ROOT`，并同步启动脚本和私有配置中的路径。
+默认部署根是 `/Volumes/Shuttle/projects/durable/discord-bot-dist`。使用其他目录时，在验收 CLI 中设置 `--deploy-root` 或 `DISCORD_BOT_DEPLOY_ROOT`，并同步启动脚本和私有配置中的路径。发布目录与 Git 源仓库、工作树和 Git 公共目录须互相独立。
 
 ```text
 <deploy-root>/
@@ -140,7 +140,7 @@ exec /absolute/path/to/node ./discord_bot.ts \
 3. 用 `plutil -lint` 校验 plist 后，执行 `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.example.discord-bot-deployer.plist"`。配置私有实例中的 `selfDeploy`，填入源仓库 `repoPath`、两个不同的 LaunchAgent 标签，以及与服务一致的 `deployRoot`（使用默认值时可省略）。确认日志路径可读，并给 Bot 授予原频道的发送消息和读取消息历史权限。按正常流程重启 Bot 使配置生效。 [配置字段与示例](architecture/workflow-config-schema.md#discord-自部署配置)
 4. 操作员在获准频道调用 `/deploy`，核对私密卡片内的目标 SHA、提交摘要与重启前检查，再在五分钟内点击确认。辅助进程复核 `origin/main` 的目标 SHA 与当前发布的来源 SHA，归档目标提交并构建发布，随后切换 `current`、重启和验证版本。启用 `preRestartTypecheck` 时，先安装完整依赖并检查类型，再移除开发依赖。部署结果会发送到原频道，即使 Bot 在执行期间重启。
 
-如果安装依赖或 `typecheck` 失败，现有版本继续运行。发布切换后未通过健康检查时，辅助进程回切到上一个有效发布并重新验证。排查后用获准的本机上线流程处理。收到超时回执后核对两个 LaunchAgent 与日志，辅助进程退出前，新请求仍会受到互斥保护。任务文件损坏或不可读取时，Bot 继续发送其他任务的回执，并暂停新部署，直到操作员核对状态目录和辅助进程并处理该文件。 [受控上线与服务重启](../.agents/skills/discord-bot-domain/playbooks/durable-agent-ops.md#受控上线与服务重启)
+如果安装依赖或 `typecheck` 失败，现有版本继续运行。发布切换后未通过健康检查时，辅助进程回切到上一个有效发布并重新验证。部署超时后，回切验证有额外 45 秒，回执包含回切状态。排查后用获准的本机上线流程处理。收到超时回执后核对两个 LaunchAgent 与日志，辅助进程退出前，新请求仍会受到互斥保护。任务文件损坏或不可读取时，Bot 继续发送其他任务的回执，并暂停新部署，直到操作员核对状态目录和辅助进程并处理该文件。 [受控上线与服务重启](../.agents/skills/discord-bot-domain/playbooks/durable-agent-ops.md#受控上线与服务重启)
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>

@@ -302,7 +302,7 @@ test("a success record missing its deployed SHA is isolated and blocks another d
   assert.equal(f.state.readJob(queuedId)?.status, "queued");
 });
 
-test("default helper stages the confirmed dist update without changing a dirty feature checkout", async context => {
+async function defaultHelperFixture(context: TestContext, exhaustForwardBudget: boolean) {
   const f = fixture(context);
   await preview(f);
   await click(f);
@@ -342,19 +342,31 @@ test("default helper stages the confirmed dist update without changing a dirty f
   const job = f.state.readJob(id)!;
   f.state.writeJob({ ...job, repoPath, deployRoot, currentSha, targetSha, stdoutLog, stderrLog });
   const previousPid = 2147483647;
-  const newPid = 322;
+  const newPid = 2147483646;
+  const restoredPid = 2147483645;
   let pid = previousPid;
   const calls: string[] = [];
+  const snapshots: [number, string][] = [];
+  const monitorAbort = new AbortController();
+  context.after(() => monitorAbort.abort());
+  const monitor = createSelfDeployMonitor({ state: f.state, signal: monitorAbort.signal, now: f.now, send: f.options.send });
   const result = await runSelfDeployHelper({ stateDir: f.stateDir, now: f.now,
-    async exec(file: string, args: string[], opts: { cwd?: string; timeout: number; env: NodeJS.ProcessEnv }) {
+    async exec(file: string, args: string[], opts: { cwd?: string; timeout: number; env: NodeJS.ProcessEnv; recovery?: boolean }) {
       if (file === "git" || file === "tar" || file === process.execPath) return command(file, args, opts);
       calls.push(`${file} ${args.join(" ")}`);
       if (file === "/bin/launchctl") {
         assert.equal(opts.timeout, 10_000);
         if (args[0] === "list") return { code: 0, stdout: `${pid}\t0\t${job.launchAgentLabel}\n` };
         assert.deepEqual(args, ["kill", "SIGTERM", `gui/${process.getuid!()}/${job.launchAgentLabel}`]);
-        assert.notEqual(readlinkSync(join(deployRoot, "current")), "releases/" + oldId);
-        pid = newPid;
+        if (opts.recovery) {
+          assert.equal(pid, newPid);
+          assert.equal(readlinkSync(join(deployRoot, "current")), "releases/" + oldId);
+          pid = restoredPid;
+        } else {
+          assert.equal(pid, previousPid);
+          assert.notEqual(readlinkSync(join(deployRoot, "current")), "releases/" + oldId);
+          pid = newPid;
+        }
         appendFileSync(stdoutLog, "discord-project-bot ready\n");
       } else {
         assert.equal(file, "npm");
@@ -370,21 +382,45 @@ test("default helper stages the confirmed dist update without changing a dirty f
       if (url.pathname === "/v1/view/events") return new Response(null, { headers: { "content-type": "text/event-stream" } });
       assert.equal(url.pathname, "/v1/view/snapshot");
       const release = JSON.parse(readFileSync(join(deployRoot, "current", "release.json"), "utf8"));
-      return Response.json({ runtime: { mode: "dist", ...release }, cursor: { persisted: 0, acknowledged: 0 }, dialogueBuckets: [],
+      snapshots.push([pid, release.sha]);
+      const fail = exhaustForwardBudget && pid === newPid;
+      if (fail) {
+        f.advance(90_001);
+        await monitor.scan();
+        assert.equal(f.state.readJob(id)?.status, "running");
+        assert.equal(f.sent.length, 0);
+      }
+      return Response.json({ runtime: { mode: "dist", ...release, pid: fail ? previousPid : pid }, cursor: { persisted: 0, acknowledged: 0 }, dialogueBuckets: [],
         transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 0 });
     },
   });
-  assert.equal(result.status, "succeeded", result.error);
-  assert.equal(result.previousPid, previousPid);
-  assert.equal(result.newPid, newPid);
-  assert.equal(result.deployedSha, targetSha);
-  assert.equal(result.ranNpmCi, true);
   assert.equal(git(repoPath, "rev-parse", "HEAD"), currentSha);
   assert.equal(git(repoPath, "branch", "--show-current"), "feature");
   assert.equal(git(repoPath, "status", "--porcelain"), "M discord_bot.ts");
-  assert.deepEqual(calls, ["/bin/launchctl list", "npm ci", "npm run typecheck", "npm prune --omit=dev", "/bin/launchctl list",
-    `/bin/launchctl kill SIGTERM gui/${process.getuid!()}/${job.launchAgentLabel}`, "/bin/launchctl list", "/bin/launchctl list"]);
-});
+  if (exhaustForwardBudget) {
+    assert.equal(result.status, "failed");
+    assert.match(result.error, /deployment deadline exceeded/);
+    assert.ok(result.error.includes(`autoRolledBack=true restoredRelease=${oldId} rollbackHealthy=true`));
+    assert.equal(readlinkSync(join(deployRoot, "current")), "releases/" + oldId);
+    assert.equal(pid, restoredPid);
+    assert.deepEqual(snapshots, [[newPid, targetSha], [restoredPid, currentSha]]);
+    await monitor.scan();
+    assert.equal(f.sent.length, 1);
+    assert.ok(f.sent[0].body.content?.includes("rollbackHealthy=true"));
+  } else {
+    assert.equal(result.status, "succeeded", result.error);
+    assert.equal(result.previousPid, previousPid);
+    assert.equal(result.newPid, newPid);
+    assert.equal(result.deployedSha, targetSha);
+    assert.equal(result.ranNpmCi, true);
+    assert.deepEqual(calls, ["/bin/launchctl list", "npm ci", "npm run typecheck", "npm prune --omit=dev", "/bin/launchctl list",
+      `/bin/launchctl kill SIGTERM gui/${process.getuid!()}/${job.launchAgentLabel}`, "/bin/launchctl list", "/bin/launchctl list"]);
+  }
+}
+
+test("default helper stages the confirmed dist update without changing a dirty feature checkout", context => defaultHelperFixture(context, false));
+
+test("default helper restores and verifies the previous PID and SHA when forward health exhausts the deadline", context => defaultHelperFixture(context, true));
 
 test("helper reaps a stale PID, runs the queued job once, and leaves a receipt for the next process", async context => {
   const f = fixture(context);
@@ -527,7 +563,7 @@ test("monitor times out running work once and late helper completion cannot over
     return { applied: true, previousPid: 321, ranNpmCi: true, health: { healthy: true, deploy: { sha: target },
       runtime: { mode: "dist", sha: target }, launchAgent: { pid: 322 } } };
   } });
-  f.advance(89_999);
+  f.advance(134_999);
   await f.service.monitor.scan();
   assert.equal(f.state.readJob(id)?.status, "running");
   f.advance(1);

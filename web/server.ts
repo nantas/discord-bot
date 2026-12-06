@@ -2,6 +2,8 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { readRuntimeRelease, type RuntimeReleaseInfo } from "../runtime_release.ts";
+import { redactLocalPaths } from "../path_redaction.ts";
+import { redact } from "./redact.ts";
 import { inboxFilters, InvalidPageCursor, maxPageSize, openWebReader, rawKinds, timelineTypes, transactionFilters, validBucketHour } from "./reader.ts";
 import type { ReaderOptions } from "./reader.ts";
 import { createWebStream } from "./stream.ts";
@@ -23,7 +25,7 @@ type Secret = string | (() => string | undefined | Promise<string | undefined>);
 export type WebConsoleOptions = Omit<ReaderOptions, "viewerSecret" | "redactionSecrets"> & StreamOptions & {
   host: string;
   port: number;
-  runtime?: RuntimeReleaseInfo;
+  runtime?: RuntimeReleaseInfo & { pid?: number };
   viewerSecret?: Secret;
   requireViewerAuth?: boolean;
   operatorSecret?: Secret;
@@ -108,6 +110,7 @@ export async function startWebConsole(options: WebConsoleOptions) {
     throw new Error("invalid_web_console_options");
   }
   const runtime = options.runtime ?? readRuntimeRelease(new URL("../release.json", import.meta.url));
+  const runtimePid = options.runtime?.pid ?? process.pid;
   const sources = [options.operatorSecret, options.relayRedaction?.startupSecret, options.relayRedaction?.refresh,
     ...(options.redactionSecrets ?? [])];
   const resolvedSecrets = new Set<string>();
@@ -324,7 +327,10 @@ export async function startWebConsole(options: WebConsoleOptions) {
           if (!session || sessions.get(token) !== session || session.expires <= Date.now()) return error(response, 401, "unauthorized");
         }
       }
-      if (path === "/v1/view/snapshot") return json(response, 200, { ...stream.snapshot(), runtime });
+      if (path === "/v1/view/snapshot") {
+        const sourceRef = runtime.sourceRef === null ? null : redact(redactLocalPaths(runtime.sourceRef, true), [...resolvedSecrets]);
+        return json(response, 200, { ...stream.snapshot(), runtime: { ...runtime, sourceRef, pid: runtimePid } });
+      }
       if (path === "/v1/view/events") {
         const ids = request.headersDistinct["last-event-id"];
         return events(response, session, token, ids ? (ids.length === 1 ? ids[0] : "invalid") : url.searchParams.get("cursor"));

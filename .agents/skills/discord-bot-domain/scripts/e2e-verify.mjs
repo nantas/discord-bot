@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
+import { constants, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, posix, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { defaultDeployRoot, parseReleaseMetadata, readRuntimeRelease, releaseIdPattern, sourceRefPattern } from '../../../../runtime_release.ts';
+import { canonicalDeploymentPath, deploymentPathsOverlap } from '../../../../deployment_paths.ts';
+import { redactLocalPaths } from '../../../../path_redaction.ts';
+import { acquirePidLock } from '../../../../pid_lock.ts';
 
 export { defaultDeployRoot };
 
@@ -47,8 +50,7 @@ const sensitiveHeader = /\b(?:(?:set-)?cookie|authorization)\s*["'`\\]*\s*[:=]/i
 function redactText(value) {
   value = value.split(/\r?\n/).map(line => sensitiveHeader.test(line) ? '[REDACTED]' : line).join('\n');
   for (const pattern of credentialPatterns) value = value.replace(pattern, '[REDACTED]');
-  return value.replace(/(?:file:\/\/)?(?:\/|%2f)(?:Users|Volumes)(?:\/|%2f)[^\r\n"'`<>]*/gi, '[LOCAL PATH]')
-    .replace(/(?:file:\/\/\/|(?<![\w./%-])(?:~\/|(?:\/|%2f)(?:private|tmp|var|opt|home|etc|Library|Applications|System|dev|usr)(?:\/|%2f)))[^\r\n"'`<>]*/gi, '[LOCAL PATH]');
+  return redactLocalPaths(value);
 }
 
 export function redact(value) {
@@ -330,9 +332,11 @@ export async function health({ baseUrl, label = 'com.nantas.discord-bot', deploy
     Array.isArray(snapshot.dialogueBuckets) && Number.isSafeInteger(snapshot.transactionCounts?.total) &&
     Number.isSafeInteger(snapshot.inboxCounts?.total) && Number.isSafeInteger(snapshot.streamCursor);
   const { slots, slotWarnings } = slotsSummary(snapshot.slots);
-  const runtime = Object.hasOwn(snapshot, 'runtime') ? fields(snapshot.runtime, ['mode', 'releaseId', 'sha', 'shortSha', 'builtAt', 'sourceRef', 'lockfileSha256']) :
-    { mode: 'unavailable_pre_rollout', releaseId: null, sha: null };
-  const runtimeMatchesDeploy = deploy.valid && runtime.mode === 'dist' && runtime.sha === deploy.sha && runtime.releaseId === deploy.releaseId;
+  const runtime = Object.hasOwn(snapshot, 'runtime') ? fields(snapshot.runtime,
+    ['mode', 'releaseId', 'sha', 'shortSha', 'builtAt', 'sourceRef', 'lockfileSha256', 'pid']) :
+    { mode: 'unavailable_pre_rollout', releaseId: null, sha: null, pid: null };
+  const runtimeMatchesDeploy = deploy.valid && runtime.mode === 'dist' && runtime.sha === deploy.sha &&
+    runtime.releaseId === deploy.releaseId && pid > 0 && runtime.pid === pid;
   const healthy = !slots?.allSlotsStalled && deploy.valid && runtimeMatchesDeploy && state === 'running' && pid > 0 &&
     lastExitCode === 0 && logs.readySeen === true && logs.logReadable.stderr && snapshotOk && sse.ok;
   return redact({ healthy, deploy, runtime, runtimeMatchesDeploy, slots, slotWarnings, launchAgent: { state, pid, lastExitCode }, logs,
@@ -358,6 +362,21 @@ async function localReleases(root) {
     const { mode, ...release } = readRuntimeRelease(pathToFileURL(join(directory, entry.name, 'release.json')));
     return mode === 'dist' ? [release] : [];
   }).sort((a, b) => Date.parse(b.builtAt) - Date.parse(a.builtAt) || b.releaseId.localeCompare(a.releaseId));
+}
+
+async function independentDeploymentRoot(exec, deployRoot, repoRoot, rollback) {
+  const root = canonicalDeploymentPath(deployRoot);
+  const verify = path => requireThat(!deploymentPathsOverlap(root, path), 'deploy-root must be disjoint from the source repository');
+  verify(repoRoot);
+  const probe = args => exec('git', ['--no-optional-locks', '--no-replace-objects', 'rev-parse', '--path-format=absolute', ...args], { cwd: repoRoot });
+  const common = await probe(['--git-common-dir']);
+  if (common.code === 0) {
+    verify(canonicalDeploymentPath(common.stdout.trim()));
+    const tree = await probe(['--show-toplevel']);
+    if (tree.code === 0) verify(canonicalDeploymentPath(tree.stdout.trim()));
+    else requireThat(rollback, 'could not resolve the source worktree root');
+  } else requireThat(rollback, 'could not resolve the source Git directory');
+  return root;
 }
 
 async function resolveTarget(exec, repoRoot, sourceRef, expectedSha, apply) {
@@ -445,11 +464,13 @@ async function switchCurrent(root, releaseId) {
 }
 
 async function restartLaunchAgent({ exec, label, service, pid, alive, wait }) {
-  if (pid) {
-    await checked(exec, '/bin/launchctl', ['kill', 'SIGTERM', service], {}, 'could not request LaunchAgent shutdown');
-    for (let attempt = 0; attempt < 30 && alive(pid); attempt++) await wait(1000);
-    requireThat(!alive(pid), 'old LaunchAgent PID did not exit');
+  if (!pid) {
+    await checked(exec, '/bin/launchctl', ['kickstart', service], {}, 'could not kickstart LaunchAgent');
+    return;
   }
+  await checked(exec, '/bin/launchctl', ['kill', 'SIGTERM', service], {}, 'could not request LaunchAgent shutdown');
+  for (let attempt = 0; attempt < 30 && alive(pid); attempt++) await wait(1000);
+  requireThat(!alive(pid), 'old LaunchAgent PID did not exit');
   let replacement = await launchInfo(exec, label);
   for (let attempt = 0; attempt < 3 && !replacement.pid; attempt++) {
     await wait(1000);
@@ -500,7 +521,8 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
   requireThat(!rollback || !(requestedId && sha), 'use either --release or --sha to select a rollback');
   requireThat(!rollback || sha === undefined || shaPattern.test(sha), 'rollback --sha must be a 40-hex commit');
   const action = rollback ? 'rollback' : 'deploy';
-  const root = resolve(deployRoot);
+  repoRoot = canonicalDeploymentPath(repoRoot);
+  const root = await independentDeploymentRoot(exec, deployRoot, repoRoot, rollback);
   const targetCommit = rollback ? null : await resolveTarget(exec, repoRoot, sha ?? 'origin/main', expectedSha, apply);
   const buildPlan = verifyTypecheck ? ['export target commit into staging', 'install dependencies, typecheck, and prune dev dependencies',
     'validate and publish release'] : ['export target commit into staging and install production dependencies', 'validate and publish release'];
@@ -513,18 +535,15 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
   if (!apply) return redact({ applied: false, action, current, target, plan, ...(rollback ? {} : { retain, availableRollback }) });
 
   const before = await launchInfo(exec, label);
-  requireThat(before.state === 'running' && before.pid > 0, 'rollout requires a running LaunchAgent');
+  requireThat(rollback ? before.state !== null : before.state === 'running' && before.pid > 0,
+    rollback ? 'rollback requires a loaded LaunchAgent' : 'rollout requires a running LaunchAgent');
   let logSince = await logMarkers(readLog, stdoutLog, stderrLog);
   const currentEntry = await pathType(join(root, 'current'));
   requireThat(!currentEntry || (currentEntry.isSymbolicLink() && (current.valid || rollback)),
     'current exists but is not a valid release');
   await mkdir(root, { recursive: true, mode: 0o700 });
-  const lock = join(root, '.rollout-lock');
-  try { await mkdir(lock); }
-  catch (error) {
-    if (error.code === 'EEXIST') throw new VerificationError('another rollout holds the deployment lock');
-    throw error;
-  }
+  const unlock = acquirePidLock(join(root, '.rollout.lock'));
+  requireThat(unlock, 'another rollout holds the deployment lock');
   try {
     const previous = await currentDeployment(root);
     requireThat(previous.releaseId === current.releaseId && previous.sha === current.sha, 'current changed during rollout preparation');
@@ -538,7 +557,7 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
       await prepareRelease({ root, repoRoot, exec, target, now, verifyTypecheck });
     requireThat(release, 'selected rollback release changed during preparation');
     const unchanged = await launchInfo(exec, label);
-    requireThat(unchanged.pid === before.pid && unchanged.state === 'running', 'LaunchAgent changed during rollout preparation');
+    requireThat(unchanged.pid === before.pid && unchanged.state === before.state, 'LaunchAgent changed during rollout preparation');
     logSince = await logMarkers(readLog, stdoutLog, stderrLog);
     const options = { baseUrl, label, deployRoot: root, exec, fetcher, stdoutLog, stderrLog, readLog, logSince };
     const restart = pid => restartLaunchAgent({ exec, label, service, pid, alive, wait });
@@ -555,12 +574,14 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
           await switchCurrent(root, previous.releaseId);
           failure.diagnostic.autoRolledBack = true;
           failure.diagnostic.restoredRelease = previous.releaseId;
-          const replacement = await launchInfo(exec, label);
+          const recoveryExec = (file, args, opts) => exec(file, args, { ...opts, recovery: true });
+          const recoveryWait = ms => wait(ms, { recovery: true });
+          const replacement = await launchInfo(recoveryExec, label);
           // Restore service even if capturing a clean recovery log window fails.
           let rollbackSince;
           try { rollbackSince = await logMarkers(readLog, stdoutLog, stderrLog); } catch { /* recovery still needs a restart */ }
-          await restart(replacement.pid);
-          const restored = await waitForRelease({ ...options, logSince: rollbackSince }, previous, replacement.pid, wait);
+          await restartLaunchAgent({ exec: recoveryExec, label, service, pid: replacement.pid, alive, wait: recoveryWait });
+          const restored = await waitForRelease({ ...options, exec: recoveryExec, logSince: rollbackSince }, previous, replacement.pid, recoveryWait);
           failure.diagnostic.rollbackHealthy = Boolean(rollbackSince && restored.healthy);
         } catch { /* keep the original rollout failure and recovery status */ }
       }
@@ -576,7 +597,7 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
     }
     return redact({ applied: true, action, release, previousRelease: previous.releaseId, prunedReleases, previousPid: before.pid,
       ranNpmCi: !rollback, health: status });
-  } finally { await rmdir(lock); }
+  } finally { unlock(); }
 }
 
 const discordUrl = value => typeof value === 'string' && discordUrlPattern.test(value) ? value : null;

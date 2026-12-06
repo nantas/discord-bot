@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
-import { linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { ButtonInteraction, ChatInputCommandInteraction, RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import type { readNativeConfig } from "./native_config.ts";
 import { readRuntimeRelease } from "./runtime_release.ts";
+import { acquirePidLock, isPidLockHeld } from "./pid_lock.ts";
 // @ts-expect-error The standalone rollout CLI uses native ESM JavaScript.
 import { command, isLaunchAgentLabel, redact } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 
@@ -121,44 +122,6 @@ function writeRecord(path: string, value: unknown) {
   finally { rmSync(temp, { force: true }); }
 }
 
-function lockOwner(path: string): number | undefined {
-  try {
-    const pid = Number(readFileSync(path, "utf8"));
-    // An empty lock may belong to a process still completing its exclusive write.
-    return Number.isSafeInteger(pid) && pid > 0 ? pid : 0;
-  } catch (error) { if (!isMissing(error)) throw error; }
-}
-
-function pidLive(pid: number) {
-  if (pid === 0) return true;
-  try { process.kill(pid, 0); return true; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
-}
-
-function acquireLock(path: string, pid: number): (() => void) | undefined {
-  // Publish a complete PID record atomically so an interrupted write cannot leave an empty lock.
-  const attempt = `${path}.${randomBytes(8).toString("hex")}.tmp`;
-  writeFileSync(attempt, `${pid}\n`, { flag: "wx", mode: 0o600 });
-  try {
-    for (;;) {
-      try {
-        linkSync(attempt, path);
-        return () => unlinkSync(path);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      }
-      const owner = lockOwner(path);
-      if (owner === undefined) continue;
-      if (pidLive(owner)) return;
-      // Serialize reaping of this stale PID. A contender rechecks the installed lock.
-      const releaseRecovery = acquireLock(`${path}.stale-${owner}`, pid);
-      if (!releaseRecovery) return;
-      try { if (lockOwner(path) === owner) unlinkSync(path); }
-      finally { releaseRecovery(); }
-    }
-  } finally { unlinkSync(attempt); }
-}
-
 export function openSelfDeployState(stateDir: string) {
   const root = privateDirectory(join(stateDir, "self-deploy"));
   const jobs = privateDirectory(join(root, "jobs"));
@@ -202,12 +165,9 @@ export function openSelfDeployState(stateDir: string) {
       catch (error) { if (!isMissing(error)) throw error; }
     },
     writePending: (entry: Pending) => writeRecord(pendingPath(entry.id), entry),
-    acquireHelper: (pid: number) => acquireLock(helperLock, pid),
-    helperLive() {
-      const owner = lockOwner(helperLock);
-      return owner !== undefined && pidLive(owner);
-    },
-    lockJobs: () => acquireLock(join(root, "jobs.lock"), process.pid),
+    acquireHelper: (pid: number) => acquirePidLock(helperLock, pid),
+    helperLive: () => isPidLockHeld(helperLock),
+    lockJobs: () => acquirePidLock(join(root, "jobs.lock")),
   };
 }
 
@@ -217,6 +177,10 @@ export function deployJobActive(job: DeployJob) {
 
 export function deployJobDeadline(job: DeployJob) {
   return job.createdAt + (job.timeoutSec + 60) * 1000;
+}
+
+export function deployRecoveryDeadline(job: DeployJob) {
+  return deployJobDeadline(job) + 45_000;
 }
 
 export function deployJobTimedOut(job: DeployJob, now: number) {
@@ -243,6 +207,8 @@ export function createSelfDeployMonitor({ state, signal, send, find, now = Date.
   let rerun = false;
   const clear = () => { clearTimeout(timer); timer = undefined; };
   signal.addEventListener("abort", clear, { once: true });
+  const awaitingResult = (job: DeployJob, time: number) => deployJobActive(job) && (!deployJobTimedOut(job, time) ||
+    (job.status === "running" && time < deployRecoveryDeadline(job) && state.helperLive()));
 
   const scan = async () => {
     clear();
@@ -253,7 +219,7 @@ export function createSelfDeployMonitor({ state, signal, send, find, now = Date.
     try {
       for (let job of state.jobs(onError)) {
         if (signal.aborted) break;
-        if (deployJobActive(job) && !deployJobTimedOut(job, now())) { retry = true; continue; }
+        if (awaitingResult(job, now())) { retry = true; continue; }
         if (job.notified) continue;
         const unlock = state.lockJobs();
         if (!unlock) { retry = true; continue; }
@@ -261,6 +227,7 @@ export function createSelfDeployMonitor({ state, signal, send, find, now = Date.
         try {
           const current = state.readJob(job.id, onError);
           if (!current || current.notified) continue;
+          if (awaitingResult(current, now())) { retry = true; continue; }
           job = current;
           if (deployJobActive(job)) job = timeoutDeployJob(job, now());
           attempted = job.notificationAttempted === true;

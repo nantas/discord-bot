@@ -346,7 +346,7 @@ test("snapshot reports checkout or the release pinned at Web console startup", a
   const checkout = await consoleFixture(t, stateDir, { requireViewerAuth: false });
   const checkoutSnapshot = await readJson<{ runtime: unknown }>(checkout, snapshotPath, {});
   assert.deepEqual(checkoutSnapshot.runtime, { mode: "checkout", releaseId: null, sha: null, shortSha: null,
-    builtAt: null, sourceRef: null, lockfileSha256: null });
+    builtAt: null, sourceRef: null, lockfileSha256: null, pid: process.pid });
 
   const dist = temporaryDirectory(t);
   const releases = ["a", "b"].map(character => {
@@ -357,7 +357,7 @@ test("snapshot reports checkout or the release pinned at Web console startup", a
       builtAt: "2026-12-09T10:20:30.000Z", sourceRef: "origin/main", lockfileSha256: "f".repeat(64) };
     writeFileSync(join(root, "release.json"), JSON.stringify({ version: 1, ...metadata, nodeVersion: "v24.0.0" }));
     copyFileSync(new URL("./server.ts", import.meta.url), join(root, "web", "server.ts"));
-    for (const name of ["web/reader.ts", "web/stream.ts", "runtime_release.ts"]) {
+    for (const name of ["web/reader.ts", "web/stream.ts", "web/redact.ts", "runtime_release.ts", "path_redaction.ts"]) {
       symlinkSync(fileURLToPath(new URL(`../${name}`, import.meta.url)), join(root, name));
     }
     return { root, metadata };
@@ -368,14 +368,25 @@ test("snapshot reports checkout or the release pinned at Web console startup", a
   const imported: typeof import("./server.ts") = await import(pathToFileURL(join(current, "web", "server.ts")).href);
   const web = await consoleFixture(t, stateDir, { requireViewerAuth: false }, imported.startWebConsole);
   const snapshot = () => readJson<{ runtime: unknown }>(web, snapshotPath, {});
-  assert.deepEqual((await snapshot()).runtime, { mode: "dist", ...first.metadata });
+  assert.deepEqual((await snapshot()).runtime, { mode: "dist", ...first.metadata, pid: process.pid });
   const next = join(dist, "next");
   symlinkSync(`releases/${second.metadata.releaseId}`, next);
   renameSync(next, current);
-  assert.deepEqual((await snapshot()).runtime, { mode: "dist", ...first.metadata });
+  assert.deepEqual((await snapshot()).runtime, { mode: "dist", ...first.metadata, pid: process.pid });
   const restarted: typeof import("./server.ts") = await import(pathToFileURL(join(second.root, "web", "server.ts")).href);
   const replacement = await consoleFixture(t, stateDir, { requireViewerAuth: false }, restarted.startWebConsole);
-  assert.deepEqual((await readJson<{ runtime: unknown }>(replacement, snapshotPath, {})).runtime, { mode: "dist", ...second.metadata });
+  assert.deepEqual((await readJson<{ runtime: unknown }>(replacement, snapshotPath, {})).runtime, { mode: "dist", ...second.metadata, pid: process.pid });
+});
+
+test("snapshot scrubs path segments and credentials from a release ref while keeping its identity", async t => {
+  const stateDir = temporaryDirectory(t);
+  const sha = "a".repeat(40);
+  const release = { mode: "dist" as const, sha, shortSha: sha.slice(0, 12), releaseId: "aaaaaaaaaaaa-fixture",
+    builtAt: "2026-12-09T10:20:30.000Z", sourceRef: "feature/ghp_fakeCredential/Users/fixture/private-project", lockfileSha256: "c".repeat(64) };
+  const web = await consoleFixture(t, stateDir, { requireViewerAuth: false, runtime: release });
+  const { runtime } = await readJson<{ runtime: unknown }>(web, snapshotPath, {});
+  assert.deepEqual(runtime, { ...release, sourceRef: "feature/[REDACTED][LOCAL PATH]", pid: process.pid });
+  assert.equal(release.sourceRef, "feature/ghp_fakeCredential/Users/fixture/private-project");
 });
 
 test("snapshot and paginated views expose committed SQLite and worker records with credentials redacted", async (t) => {

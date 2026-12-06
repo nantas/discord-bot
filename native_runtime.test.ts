@@ -92,7 +92,7 @@ test("native self-deploy config validates trusted paths, references, labels and 
   };
   assert.equal(read(undefined), undefined);
   assert.deepEqual(read(base), { ...base, repoPath: realpathSync(f.repoRoot), deployRoot: defaultDeployRoot, preRestartTypecheck: true, timeoutSec: 300 });
-  assert.equal(read({ ...base, deployRoot: join(f.directory, "dist") })?.deployRoot, join(f.directory, "dist"));
+  assert.equal(read({ ...base, deployRoot: join(f.directory, "dist") })?.deployRoot, join(realpathSync(f.directory), "dist"));
   assert.equal(read({ ...base, preRestartTypecheck: false, timeoutSec: 30 })?.preRestartTypecheck, false);
   const escape = join(f.root, "escape");
   symlinkSync(f.directory, escape);
@@ -120,6 +120,17 @@ test("native self-deploy config validates trusted paths, references, labels and 
     [{ timeoutSec: 1801 }, /timeoutSec/],
     [{ preRestartTypecheck: "true" }, /preRestartTypecheck/],
   ] as const) assert.throws(() => read({ ...base, ...overrides }), error);
+});
+
+test("native self-deploy rejects release roots overlapping the canonical Git source", context => {
+  const f = fixture(context);
+  const alias = join(f.directory, "source-alias");
+  symlinkSync(f.repoRoot, alias);
+  for (const deployRoot of [f.repoRoot, f.root, join(f.repoRoot, "not-yet", "dist"), join(alias, "dist")]) {
+    writeFileSync(f.path, JSON.stringify({ ...f.instance, selfDeploy: { operatorGroup: "maintainers", repoPath: f.repoRoot,
+      launchAgentLabel: "com.example.bot", helperLabel: "com.example.deployer", deployRoot } }));
+    assert.throws(() => readNativeConfig(f.path), /selfDeploy.deployRoot.*相互独立/);
+  }
 });
 
 test("native configuration pins dist layers when current is repointed", context => {

@@ -4,7 +4,7 @@ import { isAbsolute } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { command, redact, rollout, VerificationError } from "../.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
-import { deployJobDeadline, deployJobTimedOut, deploySha, openSelfDeployState, timeoutDeployJob } from "../self_deploy.ts";
+import { deployJobDeadline, deployJobTimedOut, deployRecoveryDeadline, deploySha, openSelfDeployState, timeoutDeployJob } from "../self_deploy.ts";
 
 async function withJobsLock(state, fn) {
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -46,20 +46,22 @@ export async function runSelfDeployHelper({ stateDir, runRollout, now = Date.now
     if (!job) return;
 
     let outcome;
+    let recovered = false;
     try {
       if (!deploySha.test(job.targetSha)) throw new VerificationError("invalid confirmed target SHA");
       const run = runRollout ?? (options => {
         if (realpathSync(options.repoRoot) !== options.repoRoot) throw new VerificationError("deployment checkout path changed");
         const keys = ["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR"];
         const runtimeEnv = Object.fromEntries(keys.filter(key => env[key] !== undefined).map(key => [key, env[key]]));
-        const remaining = () => {
-          const ms = deployJobDeadline(job) - now();
-          if (ms <= 0) throw new VerificationError("deployment deadline exceeded");
+        const remaining = recovery => {
+          const ms = (recovery ? deployRecoveryDeadline(job) : deployJobDeadline(job)) - now();
+          if (ms <= 0) throw new VerificationError(recovery ? "deployment recovery deadline exceeded" : "deployment deadline exceeded");
           return ms;
         };
         return rollout({ ...options, fetcher,
-          exec: (file, args, opts = {}) => exec(file, args, { ...opts, env: runtimeEnv, timeout: Math.min(opts.timeout ?? 10_000, remaining()) }),
-          wait: ms => sleep(Math.min(ms, remaining())),
+          exec: (file, args, opts = {}) => exec(file, args, { ...opts, env: runtimeEnv,
+            timeout: Math.min(opts.timeout ?? 10_000, remaining(opts.recovery === true)) }),
+          wait: (ms, opts) => sleep(Math.min(ms, remaining(opts?.recovery === true))),
         });
       });
       const result = await run({ apply: true, baseUrl: job.baseUrl, label: job.launchAgentLabel,
@@ -74,15 +76,18 @@ export async function runSelfDeployHelper({ stateDir, runRollout, now = Date.now
       outcome = { status: "succeeded", deployedSha, previousPid: result.previousPid,
         newPid: result.health.launchAgent.pid, ranNpmCi: result.ranNpmCi };
     } catch (error) {
+      const diagnostic = error instanceof VerificationError ? error.diagnostic : undefined;
+      recovered = diagnostic?.autoRolledBack === true;
+      const recovery = recovered ? `autoRolledBack=true restoredRelease=${diagnostic.restoredRelease} rollbackHealthy=${diagnostic.rollbackHealthy === true}. ` : "";
       outcome = { status: "failed", error: error instanceof VerificationError
-        ? redact(error.message).replace(/\s+/g, " ").slice(0, 300)
+        ? redact(recovery + error.message).replace(/\s+/g, " ").slice(0, 300)
         : "部署执行失败，请人工核对 LaunchAgent 状态与日志" };
     }
     return await withJobsLock(state, () => {
       const current = state.readJob(job.id);
       if (current?.status !== "running" || current.helperPid !== pid) return current;
       const finishedAt = now();
-      const result = deployJobTimedOut(current, finishedAt) ? timeoutDeployJob(current, finishedAt)
+      const result = !recovered && deployJobTimedOut(current, finishedAt) ? timeoutDeployJob(current, finishedAt)
         : { ...current, ...outcome, finishedAt, notified: false };
       state.writeJob(result);
       return result;
