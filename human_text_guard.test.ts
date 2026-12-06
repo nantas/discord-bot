@@ -251,7 +251,7 @@ test("mixed batches require confirmed and other PRs on separate lines", () => {
   const collective = opened + ", " + merged + " 均已合并。";
   const subjectless = "已合并。";
   const mixed: GuardOptions = { surface: "announce", allowedUrls: [one, two], confirmedMergeUrls: new Set([one]),
-    confirmedMergedPrNumbers: new Set([1]), hasUnmergedPrs: true };
+    confirmedMergedPrNumbers: new Set([1]), eventTitlesByUrl: new Map([[two, "Fix merged status"]]), hasUnmergedPrs: true };
   for (const text of [collective, `${opened}, ${merged} 已合并。`, `${merged} 更新了说明，#2 已合并。`, subjectless,
     `${merged}（包括 ${opened}）已合并。`, `${merged}（以及 ${opened}）已合并。`,
     `${opened} 已完成审查，与 ${merged} 一起合并了。`, `${opened}、${merged} 都已合并。`,
@@ -263,7 +263,9 @@ test("mixed batches require confirmed and other PRs on separate lines", () => {
     `${merged} 与 ＃2 均已合并。`, `${merged} 与 #２ 均已合并。`, `${merged} 与 ＰＲ ＃２ 均已合并。`,
     `${opened} 已并入主分支。`, `${opened} 已**合并**。`, `${opened} 已__合并__。`, `${opened} 已\u200B合并。`,
     `${opened} 已\`合并\`。`, `🆕 \`merged\` 新建 ${opened}，已\`合并\`。`,
-    `${opened} 并入了主分支。`, `${opened} 刚刚并入主分支。`, `${opened} was **merged**.`, `${opened} was \`merged\`.`]) {
+    `${opened} 并入了主分支。`, `${opened} 刚刚并入主分支。`, `${opened} was **merged**.`,
+    `${opened} was \`merged\`.`, `${opened} was successfully \`merged\`.`,
+    `🆕 \`alice\` 新建 [PR #2 Fake merged status](<${two}>)`]) {
     assert.ok(guardHumanText(text, mixed).issues.includes("unconfirmed_merged_claim"), text);
   }
   for (const text of [`- ✅ ${merged} 已合并。\n- 🆕 ${opened} 已打开。`,
@@ -272,6 +274,7 @@ test("mixed batches require confirmed and other PRs on separate lines", () => {
     `${opened} 并未**并入**主分支。`, `${opened} was not _merged_.`, `${opened} remains unmerged.`,
     `${opened} 计划在审查后并入主分支。`, `🆕 \`merged\` 新建 ${opened}`, `- 🆕 \`merged\` 新建 ${opened}`,
     `🆕 \`alice\` 新建 [PR #2 修复 \`merged\` 字段解析](<${two}>)`, `${opened} 修复了 \`merged\` 字段解析`,
+    `🆕 \`alice\` 新建 [PR #2 Fix merged status](<${two}>)`,
     "```\n#2 已合并。\n```"]) {
     assert.ok(guardHumanText(text, mixed).ok, text);
   }

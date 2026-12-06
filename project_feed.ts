@@ -177,6 +177,7 @@ function createProjectFeed(db: DatabaseSync, {
     return {
       surface, sanitizeText, maxLength: 1900, expectedEventCount: events.length,
       allowedUrls: events.map(({ url }) => url), confirmedMergedPrNumbers,
+      eventTitlesByUrl: new Map(events.flatMap(({ url, title }) => url && title ? [[url, title] as const] : [])),
       confirmedMergeUrls: new Set(merged.map(({ url }) => url)),
       forbidMergedClaim: merged.length === 0, hasUnmergedPrs: prs.length !== merged.length,
     };

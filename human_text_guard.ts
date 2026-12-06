@@ -14,6 +14,7 @@ export type GuardOptions = {
   forbidMergedClaim?: boolean;
   confirmedMergeUrls?: ReadonlySet<string>;
   confirmedMergedPrNumbers?: ReadonlySet<number>;
+  eventTitlesByUrl?: ReadonlyMap<string, string>;
   hasUnmergedPrs?: boolean;
   expectedEventCount?: number;
   maxLength?: number;
@@ -102,10 +103,18 @@ function hasUnconfirmedMerge(prose: string, options: GuardOptions) {
   const confirmed = options.confirmedMergedPrNumbers ?? new Set([...confirmedUrls ?? []]
     .flatMap(url => /\/pull\/(\d+)/.exec(url)?.[1] ?? []).map(Number));
   return prose.split("\n").some(line => {
-    const visible = urlSpans(line).reduceRight((text, { index, end, label }) =>
-      text.slice(0, index) + (label === undefined ? " " : "[" + label + "]") + text.slice(end), line)
-      .normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/g, "")
-      .replace(/(?<!\b(?:was|been|is|were|got|has|have|had)\s+)`[A-Za-z0-9._/-]+`/gi, " ").replace(/[*_~`]/g, "");
+    const visible = urlSpans(line).reduceRight((text, { index, end, label, url }) => {
+      let reference = " ";
+      if (label !== undefined) {
+        const title = options.eventTitlesByUrl?.get(url);
+        const prefix = /^\s*(?:(?:PR|拉取请求)\s*#?|#)\s*\d+/i.exec(label)?.[0] ?? "";
+        reference = `[${title ? prefix + label.slice(prefix.length).replaceAll(title, " ") : label}]`;
+      }
+      return text.slice(0, index) + reference + text.slice(end);
+    }, line).normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/g, "")
+      .replace(/^(\s*(?:[-*+]\s*)?[🆕🔄🟣✅❌💬⬆📦]\uFE0F?\s+)`[^`\n]+`(?=\s)/u, "$1")
+      .replace(/`[A-Za-z0-9._/-]+`(?=\s*(?:字段|属性|参数|配置|变量|列|键|标志|标记|状态值|(?:field|column|key|flag|prop|param)\b))/gi, " ")
+      .replace(/[*_~`]/g, "");
     const affirmative = visible.replace(/(?:尚未|仍未|暂未|并未|并没有|没有|不会|未曾|未被|未见|从未|未|无|不再|不|并非)\s*(?:(?:成功|确认|完成|发生|执行)\s*)?(?:合并|合入|并入)(?:了)?|(?:not|never|no)\s+(?:been\s+)?merged/gi, "");
     if (!/(?:(?:已(?:经)?|刚刚|确认)\s*(?:(?:成功|确认|完成)\s*)?(?:合并|合入|并入)|(?:合并|合入|并入)\s*了|合并\s*(?:完成|成功|[到入])|完成\s*(?:合并|合入|并入)|合入|\bmerged\b(?!\s*[:=]\s*false)|(?:^|\s)合并(?=\s*\[))/i.test(affirmative)) return false;
     if (options.forbidMergedClaim) return true;
