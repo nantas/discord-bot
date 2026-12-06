@@ -3,7 +3,7 @@ import test from "node:test";
 import { ComponentType, MessageFlags, Routes, type Client } from "discord.js";
 import { approvalButtons, discordPresentationPort, renderNoticePayload } from "./durable_discord.ts";
 import { parseHandoff } from "./durable_handoff.ts";
-import { consultFailureSummary, discordRequestTitle, noticeDisposition, noticeSummary, notifySummary, objectMeta, waitingReasonText, type HumanNotice } from "./durable_notice.ts";
+import { consultFailureSummary, discordRequestTitle, noticeDisposition, noticeSummary, notifySummary, objectMeta, sanitizeControlPlaneText, waitingReasonText, consultFailurePhase, type HumanNotice } from "./durable_notice.ts";
 import type { RouteIntent } from "./event_store.ts";
 
 const object = objectMeta({ repository: { id: 12, fullName: "fixture/repo" }, object: { kind: "issue", number: 42 } }, "检查标题");
@@ -151,6 +151,56 @@ test("Discord request cards shorten legacy titles and reference the source only 
     [Routes.channelMessages("81"), { body: { ...payload, nonce: "nonce", enforce_nonce: true }, signal }],
     [Routes.channelMessage("81", "804"), { body: renderNoticePayload(input, true), signal }],
   ]);
+});
+
+test("completed CONSULT renders a multiline answer and redacted evidence in one Discord card", () => {
+  const secret = "fake-consult-credential";
+  const summary = `Release is ready.\r\n\r\n\r\n- Read \`src/release.ts\`\r\n\`\`\`sh\r\ngit status\r\n\`\`\`\r\n- Proof: ${secret}`;
+  const handoff = { headline: "Decision confirmed", summary, evidence: [
+    { label: "CI", url: "https://example.test/run/42", detail: `Passed for ${secret}` },
+    { label: "HTTP", url: "http://example.test/run" },
+    { label: "Malformed", url: "https://" },
+    { label: "Credentials", url: "https://user:password@example.test/" },
+    { label: "Sensitive URL", url: `https://example.test/${secret}` },
+  ] };
+  const notice: HumanNotice = { kind: "phase-handoff", disposition: "fyi", lifecycle: "open", badge: "仅知会", object,
+    transactionId: id, summary, handoff, richConsult: true, requestSummary: "Frozen instruction for the Lead" };
+  const render = (notice: HumanNotice) => {
+    const payload = renderNoticePayload({ content: "", card: { notice, marker, count: 1 },
+      sanitizeText: text => sanitizeControlPlaneText(text, [secret]) });
+    assert.equal(payload.components?.length, 1);
+    return JSON.parse(JSON.stringify(payload)).components[0].components[2].content as string;
+  };
+  assert.equal(render(notice), ["**Decision confirmed**", "Release is ready.", "", "- Read `src/release.ts`", "```sh", "git status", "```",
+    "- Proof: [REDACTED]", "", "**关键证据**", "- CI <https://example.test/run/42> · Passed for [REDACTED]", "- HTTP", "- Malformed",
+    "- Credentials", "- Sensitive URL"].join("\n"));
+  assert.match(render({ ...notice, handoff: { ...handoff, headline: "Release is ready." } }), /^Release is ready\.\n/);
+  const longUrl = `https://example.test/${"x".repeat(1300)}`;
+  assert.ok(render({ ...notice, handoff: { summary, evidence: [{ label: "Full URL", url: longUrl }] } }).endsWith(`- Full URL <${longUrl}>`));
+  assert.match(noticeSummary(notice), /Decision confirmed$/);
+
+  const long = `First finding\n${"😀".repeat(1320)}\nLast finding`;
+  const overflow = render({ ...notice, handoff: { summary: long, evidence: [
+    { label: "Keep", detail: "This still fits" }, { label: "Overflow", detail: "界".repeat(400) }, { label: "Also fits" },
+  ] } });
+  assert.ok(overflow.startsWith(`${long}\n\n**关键证据**\n- Keep · This still fits\n- Also fits`));
+  assert.ok(overflow.endsWith("\n……（完整内容与更多证据请点「技术详情」）"));
+  assert.doesNotMatch(overflow, /Overflow|任务说明/);
+  assert.ok(overflow.length <= 3000);
+  const clipped = render({ ...notice, handoff: { summary: "😀".repeat(2000), evidence: [{ label: "Overflow" }] } });
+  assert.ok(clipped.length <= 3000 && clipped.isWellFormed());
+  assert.ok(clipped.endsWith("\n……（完整内容与更多证据请点「技术详情」）"));
+  assert.doesNotMatch(clipped, /关键证据|Overflow/);
+});
+
+test("failed CONSULT, approvals, blockers and EXEC preserve the concise Discord layout", () => {
+  const summary = "Results\ngit status\n- verified";
+  for (const [kind, phase] of [["phase-handoff", consultFailurePhase], ["approval", "Approve"], ["blocker", "Blocked"], ["phase-handoff", "EXEC done"]] as const) {
+    const notice: HumanNotice = { kind, ...noticeDisposition(kind), lifecycle: "open", object, phase, summary,
+      handoff: { summary, evidence: [{ label: "CI", detail: "Passed" }] }, requestSummary: "Original instruction" };
+    const payload = renderNoticePayload({ content: "", card: { notice, marker, count: 1 } });
+    assert.equal(JSON.parse(JSON.stringify(payload)).components[0].components[2].content, "Results - verified\n**任务说明** Original instruction");
+  }
 });
 
 test("Discord approval preview uses the body space left after the full request and options", () => {

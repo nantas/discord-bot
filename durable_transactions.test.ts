@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { dialogueDispatch } from "./dialogue_dispatch.ts";
+import { dialogueDispatch, dialogueDispatchTools } from "./dialogue_dispatch.ts";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -16,6 +16,7 @@ import { createMentionHandler, parseApprovalMention } from "./discord_mention.ts
 import { openDurableCallbacks } from "./durable_callbacks.ts";
 import { approvalButtonDiagnostic, approvalButtons, approvalReceipt, createDurablePresentation, handleApprovalButtonInteraction, handleNoticeDetailInteraction, handleApprovalModalButton, handleApprovalModalSubmit, handleInboxCommandInteraction, approvalFailure, renderNoticePayload, parseApprovalButton, resolveReplyTargetContext, type DiscordPresentationPort } from "./durable_discord.ts";
 import { formatHandoffFallback, parseHandoff, type Handoff } from "./durable_handoff.ts";
+import { noticeDisposition, objectMeta } from "./durable_notice.ts";
 import { isTrustedPathDirectory, openHcRunner, type DurableRunner, type RunnerLaunch, type RunnerProbe, type RunnerStart } from "./durable_runner.ts";
 import { DurableRuntime, type DurablePresentation } from "./durable_runtime.ts";
 import { DurableError, DurableStore, type PhaseHandoffRecord } from "./durable_store.ts";
@@ -1214,7 +1215,7 @@ function fakeDiscord() {
   const threads: string[] = [];
   const edits: { channel: string; id: string; disabled: boolean }[] = [];
   let lose = false;
-  const port: DiscordPresentationPort = {
+  const port: DiscordPresentationPort & { thread(channel: string, anchor: string, day: string): Promise<string> } = {
     async send(channel, message, nonce) {
       const id = `message-${sends.length + 1}`;
       sends.push({ channel, content: message.content, id, nonce, components: message.components });
@@ -1533,8 +1534,17 @@ test("legacy blocker resolution patches the original plain message without V2 fl
   assert.equal(edits,1); assert.equal(f.store.recoveredBlockerSlots().length,0);
 });
 
+function stageHistoricalHandoff(f: Fixture, item: PhaseHandoffRecord, thread: string) {
+  const tx = f.store.transaction(item.transactionId)!;
+  f.store.mapMessage("daily-thread:parent-channel:2026-01-01", "parent-channel", thread, thread);
+  f.store.stagePresentation(item.handoffKey, thread, JSON.stringify({ kind: "phase-handoff",
+    ...noticeDisposition("phase-handoff", item.handoff), lifecycle: "open", object: objectMeta(tx.ref, tx.objectTitle),
+    summary: item.handoff.summary, handoff: item.handoff, transactionId: tx.transactionId, phase: item.phase, handoffKey: item.handoffKey,
+  }));
+}
+
 test("retired action cards patch their original Discord message and retry durable edits after restart", async context => {
-  for (const scenario of ["cross-day", "phase", "closed", "closed-legacy"]) {
+  for (const scenario of ["historical-thread", "phase", "closed", "closed-legacy"]) {
     for (const loseAck of [false,true]) await context.test(`${scenario}, lost acknowledgement=${loseAck}`, async t => {
       const discord = fakeDiscord();
       const patches: {channel:string; id:string; payload:ReturnType<typeof renderNoticePayload>}[] = [];
@@ -1549,13 +1559,14 @@ test("retired action cards patch their original Discord message and retry durabl
       const first = f.store.admit(f.intent(),f.folder);
       const retiredByPhase = scenario === "phase";
       f.store.phase(first,"signoff",retiredByPhase ? "running" : "completed","检查",null,null,{gate:"deploy",intent:"action",summary:"请操作"});
+      if (scenario === "historical-thread") stageHistoricalHandoff(f, f.store.phaseHandoff(first.transactionId)!, "historical-thread");
       await f.runtime.processOnce();
       const original = f.store.listOpenPresentationSlots("parent-channel").find(slot => slot.disposition === "action")!;
       assert.ok(original);
       const marker= f.store.presentationMarker(original);
       assert.equal(patches.length,0,"terminal CONSULT handoffs remain actionable");
       if (scenario === "closed-legacy") f.store.events.db.prepare("UPDATE presentation_slots SET format_version='legacy' WHERE slot_key=?").run(original.slot_key);
-      if (scenario === "cross-day") {
+      if (scenario === "historical-thread") {
         f.advance(86_400_000);
         const next = f.store.admit(f.intent(issue,"day2"),f.folder);
         const handoff: Handoff = {gate:"deploy",intent:"info",summary:"已完成"};
@@ -1583,7 +1594,7 @@ test("retired action cards patch their original Discord message and retry durabl
       for (const {channel,id,payload} of patches) {
         assert.equal(channel,original.thread_id); assert.equal(id,original.message_id);
         assert.deepEqual(payload.allowed_mentions,{parse:[]});
-        assert.match(JSON.stringify(payload),scenario === "cross-day" ? /已更新 · 见最新消息/ : /已结束/);
+        assert.match(JSON.stringify(payload),scenario === "historical-thread" ? /已更新 · 见最新消息/ : /已结束/);
         if (scenario === "closed-legacy") {assert.equal(payload.flags,undefined); assert.ok(payload.content);}
         else {
           const container=JSON.parse(JSON.stringify(payload)).components[0];
@@ -1613,7 +1624,7 @@ test("pending slot migration queues previously retired cards exactly once and ig
   f.reopen(); assert.deepEqual(f.store.pendingPresentationSlotSyncs(),[]);
 });
 
-test("action inbox follows phase, daily handoff replacement and GitHub closure, preserving terminal CONSULT work", async context => {
+test("action inbox follows phase, historical thread replacement and GitHub closure, preserving terminal CONSULT work", async context => {
   const f = fixture(context);
   const discord = fakeDiscord();
   const view = () => createDurablePresentation(f.store,f.config,discord.port);
@@ -1626,11 +1637,13 @@ test("action inbox follows phase, daily handoff replacement and GitHub closure, 
     await handleInboxCommandInteraction(f.store,f.config,interaction as unknown as Parameters<typeof handleInboxCommandInteraction>[2],()=>[],"http://127.0.0.1:5432/");
     return content;
   };
-  const present = async (transactionId:string, phase:string, status:"running"|"completed", intent:"action"|"info", key:string) => {
+  const present = async (transactionId:string, phase:string, status:"running"|"completed", intent:"action"|"info", key:string, historicalThread?: string) => {
     const handoff: Handoff = {intent, gate:"deploy",summary:key};
     f.store.phase(f.store.transaction(transactionId)!,phase,status,key,null,null,handoff);
     const item = f.store.pendingPhaseHandoffs().find(item=>item.handoff.summary===key)!;
-    await view().handoff!(f.store.transaction(transactionId)!,item);
+    const current = f.store.transaction(transactionId)!;
+    if (historicalThread) stageHistoricalHandoff(f, item, historicalThread);
+    await view().handoff!(current,item);
     f.store.markPhaseHandoffPresented(item.handoffKey);
   };
   await present(tx.transactionId,"deploy","running","action","中间待办");
@@ -1638,7 +1651,7 @@ test("action inbox follows phase, daily handoff replacement and GitHub closure, 
   f.store.phase(f.store.transaction(tx.transactionId)!,"done","completed","结束",null,null);
   assert.doesNotMatch(await inbox(),/中间待办/);
   const terminal = f.store.admit(f.intent(issue,"terminal"),f.folder);
-  await present(terminal.transactionId,"signoff","completed","action","终态待办");
+  await present(terminal.transactionId,"signoff","completed","action","终态待办", "historical-thread");
   assert.match(await inbox(),/终态待办/);
   const day1 = f.store.listOpenPresentationSlots("parent-channel").find(s=>s.disposition==="action")!;
   f.advance(86_400_000);
@@ -1692,22 +1705,21 @@ test("personal inbox orders authorized open items, redacts text, and bounds over
   const many=await request(); assert.ok(many.length<4000); assert.match(many,/另有 \d+ 项.*控制台/s);
 });
 
-test("Discord uses configured local days and channel mode, reconciling sends across restart", async (context) => {
+test("Discord sends across local day boundaries to the main channel and reconciles sends across restart", async (context) => {
   const f = fixture(context);
   const d = fakeDiscord();
+  f.config.global.discordPresentation.mode = "daily";
   let view = createDurablePresentation(f.store, f.config, d.port);
   await view.notify(f.intent(), f.workflow);
-  assert.equal(d.sends[1].channel, "thread-message-1");
   f.advance(500);
-  await view.notify(f.intent(issue, "second"), f.workflow);
-  assert.deepEqual(d.threads, ["2026-01-01"]);
+  await view.notify(f.intent({ ...issue, object: { kind: "issue", number: 13 } }, "second"), f.workflow);
   f.advance(10_000);
-  await view.notify(f.intent(issue, "third"), f.workflow);
-  assert.deepEqual(d.threads, ["2026-01-01", "2026-01-02"]);
+  await view.notify(f.intent({ ...issue, object: { kind: "issue", number: 14 } }, "third"), f.workflow);
+  assert.deepEqual(d.sends.map(send => send.channel), Array(3).fill("parent-channel"));
   f.config.global.discordPresentation.mode = "channel";
   view = createDurablePresentation(f.store, f.config, d.port);
   d.loseNext();
-  const fourth = f.intent(issue, "fourth");
+  const fourth = f.intent({ ...issue, object: { kind: "issue", number: 15 } }, "fourth");
   await assert.rejects(view.notify(fourth, f.workflow), /lost send ACK/);
   const count = d.sends.length;
   f.reopen();
@@ -1715,7 +1727,7 @@ test("Discord uses configured local days and channel mode, reconciling sends acr
   await view.notify(fourth, f.workflow);
   assert.equal(d.sends.length, count);
   assert.equal(d.sends.at(-1)!.channel, "parent-channel");
-  assert.equal(d.threads.length, 2);
+  assert.deepEqual(d.threads, []);
 });
 
 test("Discord approval command and buttons enforce guild, version, actor, and disabled presentation", async (context) => {
@@ -1747,16 +1759,14 @@ test("Discord approval command and buttons enforce guild, version, actor, and di
   assert.deepEqual(await f.runtime.discordReply(approvalId, undefined, actor, { ...action, evidence: "discord-repeat" }), receipt);
   await view.approval(f.store.transaction(id)!, f.store.approval(approvalId)!);
   assert.equal(d.edits[0].disabled, true);
-  assert.equal(d.edits[0].id, d.sends[1].id);
+  assert.equal(d.edits[0].id, d.sends[0].id);
   await view.approval(f.store.transaction(id)!, f.store.approval(approvalId)!);
   assert.equal(d.edits.length, 1);
   assert.deepEqual(select(f, `SELECT kind, channel_id, message_id, thread_id, message_summary
     FROM transaction_effects JOIN discord_message_mappings USING(key) WHERE transactionId = ? ORDER BY transaction_effects.rowid`, id), [
-    { kind: "discord-send", channel_id: "parent-channel", message_id: "message-1", thread_id: null, message_summary: "📅 2026-01-01 · project" },
-    { kind: "discord-thread", channel_id: "parent-channel", message_id: "message-1", thread_id: "thread-message-1", message_summary: "2026-01-01" },
-    { kind: "discord-send", channel_id: "thread-message-1", message_id: "message-2", thread_id: "thread-message-1",
+    { kind: "discord-send", channel_id: "parent-channel", message_id: "message-1", thread_id: null,
       message_summary: "需你拍板 · sandbox/project#12 Proceed?" },
-    { kind: "discord-edit", channel_id: "thread-message-1", message_id: "message-2", thread_id: "thread-message-1",
+    { kind: "discord-edit", channel_id: "parent-channel", message_id: "message-1", thread_id: null,
       message_summary: "已拒绝 · sandbox/project#12 Proceed?" },
   ]);
 });
@@ -2709,6 +2719,81 @@ test("issue status and field webhooks invalidate pending approvals only when the
   }
 });
 
+test("a GitHub field-added transaction has one main-channel approval and field changes invalidate that same card", async context => {
+  for (const [action, stage] of [["field_updated", "in-progress"], ["field_removed", null]] as const) {
+    await context.test(action, async child => {
+      const discord = fakeDiscord();
+      const edits: ReturnType<typeof renderNoticePayload>[] = [];
+      const f = fixture(child, false, undefined, (store, config) => {
+        config.global.discordPresentation.mode = "daily";
+        return createDurablePresentation(store, config, { ...discord.port, async edit(channel, id, input, signal) {
+          edits.push(renderNoticePayload(input, true));
+          await discord.port.edit(channel, id, input, signal);
+        } });
+      });
+      const channel = "parent-channel";
+      f.workflow.issue.matrix["type:tooling"][f.workflow.issue.emptyStageKey] = "SILENT";
+      f.workflow.issue.matrix["type:tooling"]["in-progress"] = "SILENT";
+      f.issue = { ...issueState, stage: null };
+      f.bus.watchIssue(issue);
+      await f.bus.processOnce();
+      assert.deepEqual(select(f, "SELECT revision FROM event_issue_snapshots"), [{ revision: 1 }]);
+      f.advance(1_000);
+      const addedAt = new Date(f.now).toISOString();
+      f.issue = { ...issueState, updatedAt: addedAt };
+      routeEvent(f, issue, "issues", "field_added", { updatedAt: addedAt });
+      await consume(f);
+      const transactions = select(f, "SELECT transactionId FROM transactions");
+      assert.equal(transactions.length, 1);
+      const id = transactions[0].transactionId as string;
+      assert.equal(f.store.transaction(id)?.envelope.event.action, "field_added");
+      assert.equal(f.store.transaction(id)?.envelope.action, "EXEC");
+      assert.deepEqual(select(f, "SELECT revision FROM event_issue_snapshots"), [{ revision: 2 }]);
+      f.advance(f.workflow.issue.stageSource.reconcileSeconds * 1_000);
+      const reads = f.reads;
+      await f.bus.processOnce();
+      await f.bus.processOnce();
+      assert.ok(f.reads > reads, "the scheduled Issue snapshot actually polled GitHub");
+      assert.deepEqual(select(f, "SELECT revision FROM event_issue_snapshots"), [{ revision: 2 }]);
+      assert.deepEqual(select(f, "SELECT transactionId FROM transactions"), transactions);
+
+      await f.runtime.processOnce();
+      const post = await http(child, f);
+      const result = await post("approvals", id, f.launches[0].token, { requestId: "work-approval", scope: "work", question: "Proceed?" });
+      assert.equal(result.status, 200, JSON.stringify(result.body));
+      const { approvalId } = result.body;
+      await f.runtime.processOnce();
+      assert.equal(discord.sends.length, 1);
+      const [sent] = discord.sends;
+      assert.equal(sent.channel, channel);
+      assert.ok(sent.components?.[0].components.every(button => !button.disabled));
+      assert.equal(resolveReplyTargetContext(f.store, channel, sent.id, [repository.fullName])?.transaction?.id, id);
+
+      f.advance(1_000);
+      const changedAt = new Date(f.now).toISOString();
+      f.issue = { ...issueState, stage, updatedAt: changedAt };
+      routeEvent(f, issue, "issues", action, { updatedAt: changedAt });
+      await consume(f);
+      assert.deepEqual(f.store.nativeActions<{ action: string }>().map(pointer => pointer.action), [action]);
+      await f.runtime.processOnce();
+      const approval = f.store.approval(approvalId)!;
+      assert.equal(approval.invalidated, "github_object_changed");
+      assert.equal(approval.scope, "work");
+      assert.equal(approval.receipt, null);
+      assert.deepEqual(discord.edits, [{ channel, id: sent.id, disabled: true }]);
+      assert.match(JSON.stringify(edits[0]), /已失效/);
+      const decisions = JSON.parse(JSON.stringify(edits[0])).components[0].components.flatMap((component: { components?: { custom_id?: string; disabled?: boolean }[] }) =>
+        (component.components ?? []).filter(button => button.custom_id?.startsWith("approval")));
+      assert.equal(decisions.length, 3);
+      assert.ok(decisions.every((button: { disabled: boolean }) => button.disabled));
+      assert.equal(f.store.mapping(`approval-view:${approvalId}:${approval.version}`)?.message_id, sent.id);
+      assert.equal(discord.sends.length, 1);
+      assert.deepEqual(discord.threads, []);
+      assert.deepEqual(select(f, "SELECT transactionId FROM transactions"), transactions);
+    });
+  }
+});
+
 test("a lifecycle merge after an open PR read records pr_merged in the tick and Discord paths", async (context) => {
   for (const source of ["polling", "Discord"]) await context.test(source, async (child) => {
     const f = fixture(child);
@@ -3498,9 +3583,9 @@ test("daily mode fails closed on invalid, unconfigured or unavailable Discord re
     const ref = url ? { repository: { id: 0, fullName: tx.ref.repository.fullName },
       object: { kind: "discord_request", number: 0, sourceMessageUrl: url } } as const : tx.ref;
     await view.blocker({ ...tx, ref, waitingReason: "worktree_unavailable" });
-    assert.equal(threads.length, 1);
+    assert.deepEqual(threads, []);
     assert.equal(cards.length, 1);
-    assert.equal(cards[0].channel, "thread-message-1");
+    assert.equal(cards[0].channel, "81");
     assert.ok(!("message_reference" in cards[0].payload));
   });
 });
@@ -3512,7 +3597,7 @@ test("daily mode validates thread origins with local records when the Discord po
   const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
   f.store.registerDialogueThread("82", guild, "81");
   f.store.mapMessage("daily-thread:81:2026-01-01", "81", "83", "83");
-  for (const [channelId, hasScope, target] of [["82", false, "82"], ["83", false, "83"], ["84", true, "84"], ["85", false, "83"]] as const) {
+  for (const [channelId, hasScope, target] of [["82", false, "82"], ["83", false, "83"], ["84", true, "84"], ["85", false, "81"]] as const) {
     const { transactionId } = await service.dispatch({ ...dialogueTurn(), channelId },
       { repository: repository.fullName, action: "CONSULT", summary: "Check release" });
     if (!hasScope) f.store.events.db.prepare("UPDATE transactions SET discord_scope = NULL WHERE transactionId = ?").run(transactionId);
@@ -3521,7 +3606,7 @@ test("daily mode validates thread origins with local records when the Discord po
     assert.equal(card.channel, target);
     assert.deepEqual(card.payload.message_reference, target === channelId ? { message_id: "803", fail_if_not_exists: false } : undefined);
   }
-  assert.equal(sends.length, 4, "local proof and fallback reuse the recorded daily thread without creating an anchor");
+  assert.equal(sends.length, 4, "local proof still recognizes the historical thread and fallback sends directly to the main channel");
 });
 
 test("daily mode retries transient lookup failures before staging a Discord request card", async context => {
@@ -3573,8 +3658,7 @@ test("a source thread that disappears after validation falls back immediately on
     const attempts: string[] = [];
     let available = true;
     if (sourceIsBroadcast) f.store.mapMessage("daily-thread:81:2026-01-01", "81", "82", "82");
-    const canUseBroadcastThread = mode === "daily" && !sourceIsBroadcast;
-    const target = canUseBroadcastThread ? "thread-message-1" : "81";
+    const target = "81";
     const view = createDurablePresentation(f.store, f.config, { ...discord.port,
       async channel(id) {
         assert.equal(id, "82");
@@ -3613,11 +3697,12 @@ test("a source thread that disappears after validation falls back immediately on
       assert.equal(discord.edits.length, 1);
       assert.equal(f.store.mapping(`approval-view:${approvalId}:2`)?.channel_id, target);
     } else await view.blocker({ ...tx, waitingReason: "worktree_unavailable" });
-    assert.deepEqual(attempts, canUseBroadcastThread ? ["82", "81", target] : ["82", target]);
+    assert.deepEqual(attempts, ["82", target]);
+    assert.deepEqual(discord.threads, []);
     assert.equal(f.store.pendingPresentation(key), undefined);
     const mapping = f.store.mapping(messageKey)!;
     assert.equal(f.store.effect(messageKey)?.receipt, mapping.message_id);
-    assert.deepEqual([mapping.channel_id, mapping.thread_id], [target, canUseBroadcastThread ? target : null]);
+    assert.deepEqual([mapping.channel_id, mapping.thread_id], [target, null]);
     const slot = stableKey(target, repository.fullName, "discord_request", transactionId, approvalId ?? "blocker");
     const placed = f.store.getPresentationSlot(slot)!;
     assert.deepEqual([placed.channel_id, placed.thread_id, placed.message_id], ["81", target, mapping.message_id]);
@@ -3629,10 +3714,10 @@ test("an ambiguous source send reconciles history before changing destinations",
   const accessLost = { status: 403, code: 50001 };
   for (const { name, mode, accepted, historyError, archived, target } of [
     { name: "history recovers the lost ACK", mode: "daily", accepted: true, target: "82" },
-    { name: "history reports a deleted thread", mode: "daily", accepted: false, historyError: deleted, target: "thread-message-1" },
+    { name: "history reports a deleted thread", mode: "daily", accepted: false, historyError: deleted, target: "81" },
     { name: "history access is lost after Discord accepted the card", mode: "channel", accepted: true, historyError: accessLost },
     { name: "thread is archived after empty history in channel mode", mode: "channel", accepted: false, archived: true, target: "81" },
-    { name: "thread is archived after empty history in daily mode", mode: "daily", accepted: false, archived: true, target: "thread-message-1" },
+    { name: "thread is archived after empty history in daily mode", mode: "daily", accepted: false, archived: true, target: "81" },
   ] as const) await context.test(name, async child => {
     const f = fixture(child);
     f.config.global.discordPresentation.mode = mode;
@@ -3690,8 +3775,8 @@ test("an ambiguous source send reconciles history before changing destinations",
       assert.equal(f.store.mapping(key), undefined);
     } else {
       await view.blocker(tx);
-      const fallbackAttempts = mode === "daily" ? ["81", target] : [target];
-      assert.deepEqual(attempts, target === "82" ? ["82"] : ["82", ...fallbackAttempts]);
+      assert.deepEqual(attempts, target === "82" ? ["82"] : ["82", target]);
+      assert.deepEqual(discord.threads, []);
       assert.equal(f.store.pendingPresentation(key), undefined);
       assert.equal(f.store.mapping(key)?.channel_id, target);
       assert.equal(f.store.effect(key)?.target, target);
@@ -3701,27 +3786,235 @@ test("an ambiguous source send reconciles history before changing destinations",
   });
 });
 
-test("daily mode keeps GitHub issue and pull request cards in the broadcast thread", async context => {
+test("legacy daily mode sends every GitHub card disposition directly to the main channel", async context => {
   const f = fixture(context);
-  const { view, cards, threads } = dailyDiscord(f, async () => assert.fail("GitHub object has no Discord source"));
+  const { view, cards, sends, threads } = dailyDiscord(f, async () => assert.fail("GitHub object has no Discord source"));
   for (const ref of [issue, pr]) {
     const intent = f.intent(ref, ref.object.kind);
     const tx = f.store.admit(intent, f.folder);
     await view.notify(intent, f.workflow);
-    const handoff = { summary: "GitHub handoff" };
-    f.store.phase(tx, "Review", "running", handoff.summary, null, null, handoff);
-    await view.handoff!(f.store.transaction(tx.transactionId)!, f.store.phaseHandoff(tx.transactionId)!);
+    for (const handoff of [{ gate: "Update", summary: "GitHub handoff" },
+      { gate: "Follow-up", summary: "Run the acceptance check", intent: "action" as const }]) {
+      f.store.phase(f.store.transaction(tx.transactionId)!, "Review", "running", handoff.summary, null, null, handoff);
+      await view.handoff!(f.store.transaction(tx.transactionId)!, f.store.phaseHandoff(tx.transactionId)!);
+    }
     const current = f.store.transaction(tx.transactionId)!;
     const { approvalId } = f.store.openApproval(current, "approval", "work", "Proceed?", f.workflow.approval.approverGroup, current.observed);
     await view.approval(f.store.transaction(tx.transactionId)!, f.store.approval(approvalId)!);
     await view.blocker({ ...current, waitingReason: "worktree_unavailable" });
   }
-  assert.equal(threads.length, 1);
-  assert.equal(cards.length, 8);
+  assert.deepEqual(threads, []);
+  assert.equal(sends.length, 10);
+  assert.equal(cards.length, 10);
   for (const card of cards) {
-    assert.equal(card.channel, "thread-message-1");
+    assert.equal(card.channel, "parent-channel");
     assert.ok(!("message_reference" in card.payload));
   }
+  for (const [index, badge] of ["仅知会", "仅知会", "待你实操", "需你拍板", "阻塞待恢复"].entries()) {
+    assert.match(sends[index].content, new RegExp(badge));
+    assert.match(sends[index + 5].content, new RegExp(badge));
+  }
+  assert.deepEqual(select(f, "SELECT key FROM discord_message_mappings WHERE key LIKE 'daily-%'"), []);
+});
+
+test("main-channel GitHub approvals resume the original transaction by button, Modal and explicit command", async context => {
+  for (const method of ["button", "Modal", "command"] as const) await context.test(method, async child => {
+    const discord = fakeDiscord();
+    const cards: ReturnType<typeof renderNoticePayload>[] = [];
+    const channel = "81";
+    const f = fixture(child, false, undefined, (store, config) => {
+      config.global.discordPresentation.mode = "daily";
+      config.instance.discord.channelIds[config.workflows.get(repository.fullName)!.discordChannel] = channel;
+      return createDurablePresentation(store, config, { ...discord.port, async send(target, input, nonce, signal) {
+        cards.push(renderNoticePayload(input));
+        return discord.port.send(target, input, nonce, signal);
+      } });
+    });
+    const { id, tx } = await parkedApproval(f, child);
+    const pending = f.store.pendingApproval(id)!;
+    await f.runtime.processOnce();
+    assert.equal(discord.sends.length, 1);
+    assert.equal(discord.sends[0].channel, channel);
+    const buttons = JSON.parse(JSON.stringify(cards[0])).components[0].components[3].components as { label: string; custom_id: string }[];
+    const responses: string[] = [];
+    const interaction = { id: "702", guildId: guild, channelId: channel, user: actor, deferReply: async () => {},
+      editReply: async (reply: string) => { responses.push(reply); } };
+    if (method === "button") {
+      await handleApprovalButtonInteraction(f.runtime, { ...interaction, customId: buttons.find(button => button.label === "Approve")!.custom_id });
+    } else if (method === "Modal") {
+      let modalId = "";
+      await handleApprovalModalButton(f.store, f.config, { ...interaction,
+        customId: buttons.find(button => button.label === "附意见回复…")!.custom_id,
+        showModal: async ({ custom_id }: { custom_id: string }) => { modalId = custom_id; },
+        reply: async () => assert.fail("expected the approval Modal to open"),
+      } as unknown as Parameters<typeof handleApprovalModalButton>[2]);
+      assert.equal(modalId, `approval-modal-submit:${pending.approvalId}:${pending.version}`);
+      await handleApprovalModalSubmit(f.runtime, { ...interaction, customId: modalId,
+        fields: { getTextInputValue: (key: string) => key === "reply_text" ? "Proceed with the checks" : "approve" },
+      } as unknown as Parameters<typeof handleApprovalModalSubmit>[1]);
+    } else {
+      const mention = createMentionHandler({ guildId: guild, allowedReposAt: () => [repository.fullName], directChat: new Set(),
+        isDedicatedThread: () => false, shutdown: new AbortController().signal,
+        fetchMessage: async () => assert.fail("expected an explicit command"), accept: async () => assert.fail("unexpected dialogue"),
+        onError: assert.fail, onApproval: async (command, message) => {
+          assert.equal(message.channelId, channel);
+          const receipt = await f.runtime.discordReply(command.approvalId, undefined, actor,
+            { decision: command.decision, reason: command.reason, evidence: `discord-message:${message.id}` });
+          return approvalReceipt(receipt.decision);
+        },
+      });
+      await mention({ id: "702", guildId: guild, channelId: channel, author: actor,
+        content: `<@99> approve ${pending.approvalId.slice(0, 8)} Proceed`, webhookId: null, system: false, type: MessageType.Default, reference: null }, "99", {
+        sendPart: async ({ content }) => { responses.push(content!); return { id: "receipt" }; },
+      });
+    }
+    assert.deepEqual(responses, ["已批准。"]);
+    await f.runtime.processOnce();
+    assert.equal(f.store.approval(pending.approvalId)?.receipt?.decision, "approve");
+    const resumed = f.launches.at(-1)!;
+    assert.equal(resumed.tx.transactionId, id);
+    assert.equal(resumed.tx.sessionId, tx.sessionId);
+    assert.equal(resumed.resume, true);
+    assert.equal(f.messages.find(({ message }) => message.type === "approval-decision")?.message.transactionId, id);
+    assert.deepEqual(discord.edits, [{ channel, id: discord.sends[0].id, disabled: true }]);
+    assert.deepEqual(discord.threads, []);
+  });
+});
+
+test("a historical daily-thread approval is invalidated in place after the broadcast change", async context => {
+  const f = fixture(context);
+  const { view, sends, edits, threads } = dailyDiscord(f);
+  const tx = f.store.admit(f.intent(), f.folder);
+  const { approvalId } = f.store.openApproval(tx, "historical", "work", "Proceed?", f.workflow.approval.approverGroup, tx.observed);
+  f.store.mapMessage("daily-thread:parent-channel:2026-01-01", "parent-channel", "historical-thread", "historical-thread");
+  f.store.mapMessage(`approval-message:${approvalId}`, "historical-thread", "historical-card", "historical-thread", "v2");
+  f.store.invalidate(f.store.approval(approvalId)!, "github_object_changed");
+  const approval = f.store.approval(approvalId)!;
+  await view.approval(f.store.transaction(tx.transactionId)!, approval);
+  assert.deepEqual(edits, [{ channel: "historical-thread", id: "historical-card", disabled: true }]);
+  assert.deepEqual(sends, []);
+  assert.deepEqual(threads, []);
+  assert.equal(f.store.dailyThreadParent("historical-thread"), "parent-channel");
+  assert.equal(f.store.mapping(`approval-view:${approvalId}:${approval.version}`)?.message_id, "historical-card");
+});
+
+test("Discord dispatch tool separates CONSULT title and frozen instructions, with details and Reply on the completion card", async context => {
+  const discord = fakeDiscord();
+  const cards: ReturnType<typeof renderNoticePayload>[] = [];
+  const stageNotices: string[] = [];
+  const secret = "fake-input-secret";
+  const f = fixture(context, false, undefined, (store, config) => {
+    config.instance.discord.channelIds[config.workflows.get(repository.fullName)!.discordChannel] = "81";
+    return createDurablePresentation(store, config, { ...discord.port, async send(channel, message, nonce, signal) {
+      stageNotices.push(JSON.stringify(message.card?.notice));
+      cards.push(renderNoticePayload(message));
+      return discord.port.send(channel, message, nonce, signal);
+    } }, () => [secret]);
+  });
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => [secret]);
+  const turn = { ...dialogueTurn(), channelId: "81" };
+  const extendTools = dialogueDispatchTools(() => service);
+  type ToolScope = NonNullable<Awaited<ReturnType<Parameters<typeof extendTools>[0]>>>;
+  const [tool] = extendTools(async () => ({ ...turn, requestId: "dialogue-turn", submissionId: 1 as ToolScope["submissionId"],
+    reserveDispatch: () => true }));
+  assert.equal(tool.name, "dispatch_repo_task");
+  const instructions = `Audit dependencies and risks. ${"Compare independent sources and preserve the review context. ".repeat(12)}Include the rollback checklist.`;
+  const request = { repository: repository.fullName, action: "CONSULT", summary: instructions };
+  const result = await tool.execute({ ...request, title: `  Is the ${secret} release ready?  ` },
+    {} as Parameters<typeof tool.execute>[1], {} as Parameters<typeof tool.execute>[2]);
+  assert.equal(result.isError, undefined);
+  const output = result.output?.[0];
+  assert.ok(output?.type === "text");
+  const { transactionId } = JSON.parse(output.text) as { transactionId: string };
+  const tx = f.store.transaction(transactionId)!;
+  assert.equal(tx.objectTitle, "[CONSULT] Is the [REDACTED] release ready");
+  assert.equal(tx.observed.title, tx.objectTitle);
+  assert.equal(tx.envelope.object.kind, "discord_request");
+  assert.equal(tx.envelope.object.title, "Is the [REDACTED] release ready?");
+  assert.equal(tx.envelope.object.summary, instructions);
+  assert.equal((await service.dispatch(turn, request)).transactionId, transactionId, "adding a title does not change event identity");
+  const fallback = await service.dispatch({ ...turn, messageId: "804" }, { ...request, title: "   " });
+  assert.equal(f.store.transaction(fallback.transactionId)?.objectTitle, "[CONSULT] Audit dependencies and risks");
+  assert.ok(!("title" in f.store.transaction(fallback.transactionId)!.envelope.object));
+  for (const title of ["x".repeat(121), "invalid\0title", 42]) {
+    await assert.rejects(service.dispatch(turn, { ...request, title }), /invalid_request_title/);
+  }
+
+  await f.runtime.processOnce();
+  const post = await http(context, f);
+  const handoff = { headline: "Release decision", summary: "Ready to ship.\r\n\r\n- Tests passed\r\n- Rollback documented",
+    evidence: [{ label: "Checks", detail: `Exit 0; ${secret}`, url: "https://example.test/checks" },
+      { label: "Sensitive URL", url: `https://example.test/${secret}` }] };
+  const completed = await post("phase", transactionId, f.launches[0].token, { requestId: "consult-complete", phase: "Consultation complete",
+    version: f.store.transaction(transactionId)!.version, status: "completed", summary: "Completed consultation", handoff });
+  assert.equal(completed.status, 200, JSON.stringify(completed.body));
+  await f.runtime.processOnce();
+  assert.equal(cards.length, 1);
+  assert.doesNotMatch(stageNotices[0], /fake-input-secret|example\.test\/\[REDACTED\]/);
+  const [header, , body, row] = JSON.parse(JSON.stringify(cards[0])).components[0].components;
+  assert.match(header.components[0].content, /Is the \[REDACTED\] release ready/);
+  assert.match(body.content, /\*\*Release decision\*\*\nReady to ship\.\n\n- Tests passed\n- Rollback documented\n\n\*\*关键证据\*\*/);
+  assert.match(body.content, /Checks <https:\/\/example\.test\/checks> · Exit 0; \[REDACTED\]/);
+  assert.doesNotMatch(body.content, /任务说明|Audit dependencies|fake-input-secret|example\.test\/\[REDACTED\]/);
+  assert.deepEqual(cards[0].message_reference, { message_id: "803", fail_if_not_exists: false });
+  assert.equal(discord.sends[0].channel, "81");
+  const reply = resolveReplyTargetContext(f.store, "81", discord.sends[0].id, [repository.fullName], () => [secret]);
+  assert.equal(reply?.transaction?.id, transactionId);
+  assert.equal(reply?.handoff?.summary, handoff.summary);
+  assert.deepEqual(reply?.handoff?.evidence?.[0], { label: "Checks", detail: "Exit 0; [REDACTED]", url: "https://example.test/checks" });
+  assert.equal(reply?.handoff?.evidence?.[1].url, undefined);
+  const details: unknown[] = [];
+  await handleNoticeDetailInteraction(f.store, f.config, { customId: row.components[0].custom_id, guildId: guild, channelId: "81",
+    user: actor, reply: async (payload: unknown) => { details.push(payload); } } as unknown as Parameters<typeof handleNoticeDetailInteraction>[2],
+  () => [secret], "http://localhost/");
+  const privateDetails = JSON.stringify(details);
+  for (const text of [instructions, "Ready to ship.", "Exit 0; [REDACTED]"]) assert.ok(privateDetails.includes(text), text);
+  assert.doesNotMatch(privateDetails, /fake-input-secret/);
+});
+
+test("GitHub field-triggered CONSULT publishes a multiline main-channel answer without a duplicate snapshot transaction", async context => {
+  const discord = fakeDiscord();
+  const cards: ReturnType<typeof renderNoticePayload>[] = [];
+  const f = fixture(context, false, undefined, (store, config) => {
+    config.global.discordPresentation.mode = "daily";
+    return createDurablePresentation(store, config, { ...discord.port, async send(channel, message, nonce, signal) {
+      cards.push(renderNoticePayload(message));
+      return discord.port.send(channel, message, nonce, signal);
+    } });
+  });
+  f.issue = { ...consultIssueState, stage: null };
+  f.bus.watchIssue(issue);
+  await f.bus.processOnce();
+  f.advance(1_000);
+  const updatedAt = new Date(f.now).toISOString();
+  f.issue = { ...consultIssueState, updatedAt };
+  routeEvent(f, issue, "issues", "field_added", { updatedAt });
+  await consume(f);
+  await f.runtime.processOnce();
+  const [launch] = f.launches;
+  const tx = f.store.transaction(launch.tx.transactionId)!;
+  assert.equal(tx.envelope.event.action, "field_added");
+  assert.equal(tx.envelope.action, "CONSULT");
+  const handoff = { summary: "Keep the current design.\n- Tests cover the migration.\n- Read `src/model.ts`.",
+    evidence: [{ label: "Design record", url: "https://example.test/design", detail: "Supports the current contract" }] };
+  const post = await http(context, f);
+  const response = await post("phase", tx.transactionId, launch.token, { requestId: "github-consult-complete", phase: "Consultation complete",
+    version: tx.version, status: "completed", summary: "Consulted", handoff });
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  await f.runtime.processOnce();
+  assert.equal(cards.length, 1);
+  const body = JSON.parse(JSON.stringify(cards[0])).components[0].components[2].content;
+  assert.equal(body, `${handoff.summary}\n\n**关键证据**\n- Design record <https://example.test/design> · Supports the current contract`);
+  assert.equal(cards[0].message_reference, undefined);
+  assert.deepEqual(discord.threads, []);
+  assert.equal(discord.sends[0].channel, "parent-channel");
+  assert.equal(resolveReplyTargetContext(f.store, "parent-channel", discord.sends[0].id, [repository.fullName])?.handoff?.summary, handoff.summary);
+  f.advance(f.workflow.issue.stageSource.reconcileSeconds * 1_000);
+  await f.bus.processOnce();
+  await f.bus.processOnce();
+  await f.runtime.processOnce();
+  assert.deepEqual(select(f, "SELECT transactionId, status FROM transactions"), [{ transactionId: tx.transactionId, status: "completed" }]);
+  assert.equal(cards.length, 1);
 });
 
 test("object CONSULT reuses GitHub and Discord consultations and coexists with waiting EXEC", async t => {

@@ -82,12 +82,12 @@ SQLite `dialogue_turns` 以入站 `discordMessageId` 去重。控制面先持久
 | 消息位置 | 对话触发 |
 | --- | --- |
 | 已配置的主频道 | 默认用 `@bot` 开场，Discord 原生 Reply 直接回复 Bot 消息即可续聊。专用频道设置 `directChat: true` 后，免提及的普通发言也可触发，忽略显式 `@其他人类` 与 `//` 旁白。 |
-| 每日播报 Thread | 仅 `@bot` 或直接 Reply 给 Bot 触发。每日播报按配置时区复用当天线程，`channel` 模式的播报直发主频道。 |
+| 历史每日播报 Thread | 仅 `@bot` 或直接 Reply 给 Bot 触发。已有卡片在原线程继续支持交互和就地更新。 |
 | 专属对话 Thread | 普通发言可免提及续聊，忽略显式 `@其他人类`。 |
 
-线程采用父频道的授权范围。Discord Thread 的呈现周期和对话 Bucket 窗口分别配置。`hourlyThreads.enabled` 为预留配置，默认关闭。 [频道配置](workflow-config-schema.md#全局控制面-schema)
+线程采用父频道的授权范围。新工作流播报直发主频道，`channel` 为默认模式，`daily` 作为弃用别名兼容。`hourlyThreads.enabled` 为预留配置，默认关闭。 [频道配置](workflow-config-schema.md#全局控制面-schema)
 
-Discord 对话派单（`discord_request`）的交接、审批和阻塞卡发回原主频道或仍可用的原线程。控制面校验冻结消息链接、配置服务器、工作流父频道及已记录的来源范围。校验失败或线程不可用时，按目标工作流的播报配置投递。若播报所用的每日线程正是不可用的源线程，则发到目标工作流的主频道。首次在原频道或原线程发卡时，使用 `message_reference` 引用原消息，并设 `fail_if_not_exists: false`，原消息删除后仍可投递。同一张卡后续就地编辑，无需附带引用。卡片以冻结的动作标签和首句短标题标识请求，正文的「任务说明」展示原请求并按卡片长度截断，技术详情可查看完整原始说明。GitHub Issue 和 PR 继续按播报配置投递。 [Discord 通知投影与交互](control-execution-protocol.md#discord-通知投影与交互)
+Discord 对话派单（`discord_request`）的交接、审批和阻塞卡发回原主频道或仍可用的原线程。控制面校验冻结消息链接、配置服务器、工作流父频道及已记录的来源范围。校验失败或线程不可用时，发到目标工作流的主频道。首次在原频道或原线程发卡时，使用 `message_reference` 引用原消息，并设 `fail_if_not_exists: false`，原消息删除后仍可投递。同一张卡后续就地编辑，无需附带引用。卡片以冻结的动作标签和面向用户的短 `title` 标识请求。旧请求沿用执行指令 `summary` 的首句生成标题。成功完成的 `CONSULT`（含 GitHub 来源）在单张卡中展示多行答案及主要证据，超长内容提示查看「技术详情」。冻结的执行指令和完整交接可在技术详情和 Web 控制台查看。 [Discord 通知投影与交互](control-execution-protocol.md#discord-通知投影与交互)
 
 对直接回复，按实际 Discord 目标的 `(channel_id, message_id)` 索引查 `discord_message_mappings`，从对应 `presentation_slots` 和 `approvals` 或 `phase_handoffs` 等权威行构造 `ReplyTargetContext`，包含当前 `allowedRepos` 范围内的仓库、对象、事务、卡片类型和最新适用状态。目标归属无法确定或超出范围时省略这些详情。`ISSUE_CREATE` 完成卡在 Discord 呈现回执后持久关联新建 Issue。回复该卡时按新建 Issue 的目标仓校验频道范围，补充通过现有事务或带 Issue 编号的 `EXEC` 交由工作仓。Living Card 多次编辑时使用该消息对应的最新有效投影和当前审批记录。Components V2 卡片的 `content` 可为空，归属及审批状态全部取自持久记录。`transactions.object_title` 保存对象标题，`presentation_pending` 保留待对账投影。对 `pending` 审批卡的普通文本 Reply 仅供讨论和草拟意见，禁止直接改变审批状态，正式决定须通过确定性审批入口。
 

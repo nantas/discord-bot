@@ -49,6 +49,12 @@ export function parseHandoff(value: unknown): Handoff | undefined {
   return value as Handoff;
 }
 
+export function safeHandoffEvidenceUrl(url: string | undefined, sanitizeText: (value: string) => string) {
+  if (!url || !/^https:\/\/(?!\/)[^\s<>\\\x00-\x1f\x7f]+$/u.test(url) || !URL.canParse(url)) return;
+  const parsed = new URL(url);
+  if (!parsed.username && !parsed.password && sanitizeText(url) === url) return url;
+}
+
 export function projectHandoffContext(handoff: Handoff, secrets: ReturnType<BucketSecrets>): Pick<Handoff, "summary" | "headline" | "nextStep" | "options" | "evidence"> {
   const clean = (value: string | undefined, bytes: number) => value === undefined ? undefined
     : truncateUtf8(redactBucketText(value, secrets), bytes);
@@ -62,8 +68,7 @@ export function projectHandoffContext(handoff: Handoff, secrets: ReturnType<Buck
     ...(handoff.evidence && { evidence: handoff.evidence.map(({ label, detail, url }) => ({
       label: clean(label, 300)!, detail: clean(detail, 600),
       // Only complete, unchanged HTTPS URLs may be cited. Omit URLs that contain sensitive text.
-      url: url && url.length <= 1_200 && /^https:\/\/[^\s<>\\]+$/u.test(url) && URL.canParse(url) &&
-        !new URL(url).username && !new URL(url).password && redactBucketText(url, secrets) === url ? url : undefined,
+      url: url && url.length <= 1_200 ? safeHandoffEvidenceUrl(url, value => redactBucketText(value, secrets)) : undefined,
     })) }),
   };
   const size = () => Buffer.byteLength(JSON.stringify(projected).replaceAll("<", "\\u003c"));

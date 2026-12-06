@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ButtonStyle, ComponentType, MessageFlags, SeparatorSpacingSize, TextInputStyle, Routes, type ModalSubmitInteraction, type ChatInputCommandInteraction, type APIActionRowComponent, type APIButtonComponentWithCustomId,
   type APIMessage, type ButtonInteraction, type Client, type InteractionDeferReplyOptions, type REST } from "discord.js";
 import { conciseText, consultFailurePhase, discordRequestTitle, plainText, noticeDisposition, noticeSummary, notifySummary, objectLabel, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
-import { projectHandoffContext, truncateHandoffText, type Handoff } from "./durable_handoff.ts";
+import { projectHandoffContext, safeHandoffEvidenceUrl, truncateHandoffText, type Handoff } from "./durable_handoff.ts";
 import type { Workflow } from "./event_router.ts";
 import { stableKey } from "./event_router.ts";
 import type { NativeConfig } from "./native_config.ts";
@@ -170,7 +170,6 @@ type PresentationChannel = { id: string; guildId?: string; parentId?: string; is
 export type DiscordPresentationPort = {
   send(channel: string, message: MessageInput, nonce: string, signal?: AbortSignal): Promise<string>;
   find(channel: string, marker: string, since: number, signal?: AbortSignal): Promise<string | undefined>;
-  thread(channel: string, anchor: string, day: string, signal?: AbortSignal): Promise<string>;
   edit(channel: string, id: string, message: MessageInput, signal?: AbortSignal): Promise<void>;
   channel?(id: string, signal?: AbortSignal): Promise<PresentationChannel | undefined>;
 };
@@ -192,17 +191,9 @@ function isChannelUnavailableError(error: unknown) {
 
 class PresentationChannelUnavailable extends Error {}
 
-function dayKey(format: Intl.DateTimeFormat, now: number) {
-  const parts = format.formatToParts(now);
-  return ["year", "month", "day"].map((type) => parts.find((part) => part.type === type)!.value).join("-");
-}
-
 export function createDurablePresentation(store: DurableStore, config: NativeConfig, port: DiscordPresentationPort,
   knownSecrets: BucketSecrets = () => []): DurablePresentation {
-  const { mode, timezone } = config.global.discordPresentation;
-  const date = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" });
   const inFlight = new Map<string, Promise<DiscordMapping>>();
-  const creatingThreads = new Map<string, Promise<string>>();
   const channelId = (workflow: Workflow) => config.instance.discord.channelIds[workflow.discordChannel];
   const configuredWorkflowChannels = workflowChannels(config);
   const threadId = (target: string) => configuredWorkflowChannels.has(target) ? null : target;
@@ -220,16 +211,14 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     target: string, content: string, summary: string | null, object?: HumanNotice["object"]) {
     return store.events.atomic(() => {
       const first = store.beginEffect(key, transactionId, kind, target, summary);
-      if (!key.startsWith("daily-anchor:")) {
-        const effect = store.effect(key)!;
-        // An existing staged entry keeps the original send text when the effect is recovered.
-        const text = first || kind === "discord-edit" ? content : effect.message_summary ?? "Discord 通知";
-        const ref = transactionId ? store.transaction(transactionId)?.ref : undefined;
-        store.events.queueBucketEntry({ key: `discord:${key}`, category: "discord", transactionId,
-          repository: ref?.repository.fullName ?? object?.repository, objectKind: ref?.object.kind ?? object?.kind,
-          objectNumber: ref?.object.number ?? object?.number,
-          eventTime: new Date(effect.created_at).toISOString(), text: redactBucketText(text, knownSecrets()) }, false);
-      }
+      const effect = store.effect(key)!;
+      // An existing staged entry keeps the original send text when the effect is recovered.
+      const text = first || kind === "discord-edit" ? content : effect.message_summary ?? "Discord 通知";
+      const ref = transactionId ? store.transaction(transactionId)?.ref : undefined;
+      store.events.queueBucketEntry({ key: `discord:${key}`, category: "discord", transactionId,
+        repository: ref?.repository.fullName ?? object?.repository, objectKind: ref?.object.kind ?? object?.kind,
+        objectNumber: ref?.object.number ?? object?.number,
+        eventTime: new Date(effect.created_at).toISOString(), text: redactBucketText(text, knownSecrets()) }, false);
       return first;
     });
   }
@@ -269,33 +258,14 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
         throw new PresentationChannelUnavailable("discord_source_thread_unavailable");
       }
       const id = existing ?? await request(() => port.send(target, { ...message, ...(replyTo && { replyTo }),
-        content: message.content.slice(0, 1900) + (message.card ? "\n-# " : "\n-# anchor · ") + marker }, nonce, signal), isChannelUnavailableError);
+        content: message.content.slice(0, 1900) + "\n-# " + marker }, nonce, signal), isChannelUnavailableError);
       const mapping: DiscordMapping = { format_version: message.card && !legacy ? "v2" : "legacy", channel_id: target, message_id: id, thread_id: threadId(target) };
-      store.recordDiscordEffect(key, id, mapping, key.startsWith("daily-anchor:") ? null : transactionId,
+      store.recordDiscordEffect(key, id, mapping, transactionId,
         existing ? undefined : summary);
       return store.mapping(key)!;
     })().finally(() => inFlight.delete(key));
     inFlight.set(key, task);
     return task;
-  }
-
-  async function destination(channel: string, transactionId: string | null, signal?: AbortSignal, repository = "") {
-    if (mode === "channel") return channel;
-    const day = dayKey(date, store.now());
-    const key = `daily-thread:${channel}:${day}`;
-    const mapped = store.mapping(key);
-    if (mapped?.thread_id) return mapped.thread_id;
-    const current = creatingThreads.get(key);
-    if (current) return current;
-    const create = (async () => {
-      const anchor = await send(`daily-anchor:${channel}:${day}`, channel, { content: `📅 ${day} · ${repository.split("/").at(-1)}` }, transactionId, signal);
-      store.beginEffect(key, transactionId, "discord-thread", anchor.message_id, day);
-      const thread = await port.thread(channel, anchor.message_id, day, signal);
-      store.recordDiscordEffect(key, thread, { channel_id: channel, message_id: anchor.message_id, thread_id: thread }, null);
-      return thread;
-    })().finally(() => creatingThreads.delete(key));
-    creatingThreads.set(key, create);
-    return create;
   }
 
   const slotWork = new Map<string, Promise<unknown>>();
@@ -335,6 +305,12 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     Object.assign(notice, { kind: raw.kind, lifecycle: raw.lifecycle, disposition: raw.disposition,
       transactionId: raw.transactionId, approvalId: raw.approvalId, handoffKey: raw.handoffKey });
     notice.object.kind = raw.object.kind;
+    // An evidence URL must survive staging unchanged to be safe to render as a link.
+    if (notice.richConsult && raw.handoff?.evidence) {
+      notice.handoff!.evidence?.forEach((item, index) => {
+        item.url = safeHandoffEvidenceUrl(raw.handoff?.evidence?.[index].url, value => sanitizeControlPlaneText(value, secrets));
+      });
+    }
     const original = approval && store.mapping(`approval-message:${approval.approvalId}`);
     const messageKey = approval ? `approval-message:${approval.approvalId}` : key;
     const source = raw.object.kind === "discord_request"
@@ -356,12 +332,8 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       return !!info?.isThread && info.available && (!info.guildId || info.guildId === sourceGuild) &&
         !!info.parentId && configuredWorkflowChannels.has(info.parentId) && (!scope || scope.parentChannelId === info.parentId);
     })();
-    const broadcastDestination = async (unavailable: string | undefined) => {
-      const broadcast = await destination(parent, notice.transactionId ?? null, signal, notice.object.repository);
-      return broadcast === unavailable ? parent : broadcast;
-    };
     const destinationId = store.pendingPresentation(key)?.destination ?? original?.channel_id ?? store.effect(messageKey)?.target
-      ?? (await canReturnToSource() ? sourceChannel : await broadcastDestination(sourceChannel));
+      ?? (await canReturnToSource() ? sourceChannel : parent);
     if (store.effect(key)?.receipt && !store.pendingPresentation(key)) return;
     const plan = store.stagePresentation(key, destinationId, JSON.stringify(notice));
     notice = JSON.parse(plan.notice_json) as HumanNotice;
@@ -416,9 +388,8 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
             messageId = (await send(messageKey, target, message, txId, signal, raw.object, source)).message_id;
           } catch (error) {
             if (!(error instanceof PresentationChannelUnavailable)) throw error;
-            const fallback = await broadcastDestination(target);
             // Change the pending intent under the old slot lock so another attempt cannot send to the old target.
-            if (store.retargetUnconfirmedPresentation(key, messageKey, target, fallback)) return fallback;
+            if (store.retargetUnconfirmedPresentation(key, messageKey, target, parent)) return parent;
             throw error.cause ?? error;
           }
         }
@@ -457,6 +428,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
         object: objectMeta(tx.ref, tx.objectTitle, tx.envelope.action), summary: item.handoff.summary, handoff: item.handoff,
         requestSummary: tx.envelope.object.kind === "discord_request" ? tx.envelope.object.summary : undefined,
         transactionId: tx.transactionId, phase: item.phase, handoffKey: item.handoffKey,
+        ...(tx.envelope.action === "CONSULT" && item.status === "completed" && item.phase !== consultFailurePhase && { richConsult: true }),
       }, undefined, signal, store.completedIssue(tx, item));
     },
     async notify(intent, workflow, signal) {
@@ -528,6 +500,33 @@ export function renderNoticePayload(message: MessageInput, editing = false) {
   return { ...renderNoticeBody(message, editing), ...reference };
 }
 
+function renderConsultBody(handoff: Handoff, sanitizeText: (value: string) => string, limit: number) {
+  const summary = sanitizeText(handoff.summary).replace(/\r\n/g, "\n").replace(/\n(?:[ \t]*\n){2,}/g, "\n\n");
+  const headline = handoff.headline && plainText(sanitizeText(handoff.headline), 140);
+  const answer = headline && !plainText(summary, 140).startsWith(headline) ? `**${headline}**\n${summary}` : summary;
+  const evidence = (handoff.evidence ?? []).map(({ label, url, detail }) => {
+    const link = safeHandoffEvidenceUrl(url, sanitizeText);
+    return `- ${plainText(sanitizeText(label), 120)}${link ? ` <${link}>` : ""}${detail ? ` · ${sanitizeText(detail)}` : ""}`;
+  });
+  const evidenceSection = "\n\n**关键证据**\n";
+  const full = sanitizeText(answer + (evidence.length ? evidenceSection + evidence.join("\n") : ""));
+  if (full.length <= limit) return full;
+
+  const hint = "\n……（完整内容与更多证据请点「技术详情」）";
+  const budget = limit - hint.length;
+  const safeAnswer = sanitizeText(answer);
+  if (safeAnswer.length > budget) return truncateHandoffText(safeAnswer, limit, hint);
+  let body = safeAnswer;
+  let separator = evidenceSection;
+  for (const item of evidence) {
+    const candidate = sanitizeText(body + separator + item);
+    if (candidate.length > budget) continue;
+    body = candidate;
+    separator = "\n";
+  }
+  return body + hint;
+}
+
 function renderNoticeBody(message: MessageInput, editing: boolean) {
   const allowed_mentions = { parse: [] };
   if (!message.card) return { content: message.content, components: message.components, allowed_mentions };
@@ -543,25 +542,31 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   const title = url && url.protocol === "https:" ? { type: ComponentType.Section, components: [header], accessory: { type: ComponentType.Button, style: ButtonStyle.Link, url: object.url, label: object.kind === "discord_request" ? "打开 Discord 消息" : object.kind === "issue" ? "打开 Issue" : "打开 PR" } } : header;
   const users = !editing && (tone === "recover" || tone === "decide") ? mentionUsers?.slice(0, 100) : undefined;
   const bodyLimit = 3000;
-  const lines = [conciseText(handoff?.headline ?? notice.summary) || "查看技术详情了解进展。"];
-  const requestSummary = notice.requestSummary?.trim();
-  if (requestSummary && requestSummary !== lines[0]) {
-    lines.push(`**任务说明** ${truncateHandoffText(requestSummary, 1000, "…")}`);
-  }
   const speakers = users?.filter(id => /^[1-9]\d{0,19}$/.test(id)).slice(0, 20);
-  if (speakers?.length) lines.push(speakers.map(id => `<@${id}>`).join(" "));
-  const next = conciseText(handoff?.nextStep ?? "");
-  const blocked = handoff?.blockedBy?.map(s => conciseText(s, 100)).filter(Boolean).join("，");
-  const question = conciseText(handoff?.question ?? "");
-  if (next) lines.push(`**下一步** ${next}`);
-  if (blocked) lines.push(`**前置阻塞** ${blocked}`);
-  if (question && !notice.approvalPreview) lines.push(`**问题** ${question}`);
-  const options = (handoff?.options ?? []).map(option => `- ${plainText(option.label, 34)}${option.description ? ` · ${plainText(option.description, 56)}` : ""}`);
-  if (notice.approvalPreview) {
-    const previewBudget = Math.min(2200, bodyLimit - [...lines, ...options].join("\n").length - 1);
-    if (previewBudget > 0) lines.push(truncateHandoffText(notice.approvalPreview, previewBudget, "…"));
+  let body;
+  if (notice.richConsult && handoff) {
+    body = { type: ComponentType.TextDisplay, content: renderConsultBody(handoff, sanitizeText, bodyLimit) };
+  } else {
+    const lines = [conciseText(handoff?.headline ?? notice.summary) || "查看技术详情了解进展。"];
+    const requestSummary = notice.requestSummary?.trim();
+    if (requestSummary && requestSummary !== lines[0]) {
+      lines.push(`**任务说明** ${truncateHandoffText(requestSummary, 1000, "…")}`);
+    }
+    if (speakers?.length) lines.push(speakers.map(id => `<@${id}>`).join(" "));
+    const next = conciseText(handoff?.nextStep ?? "");
+    const blocked = handoff?.blockedBy?.map(s => conciseText(s, 100)).filter(Boolean).join("，");
+    const question = conciseText(handoff?.question ?? "");
+    if (next) lines.push(`**下一步** ${next}`);
+    if (blocked) lines.push(`**前置阻塞** ${blocked}`);
+    if (question && !notice.approvalPreview) lines.push(`**问题** ${question}`);
+    const options = (handoff?.options ?? []).map(option => `- ${plainText(option.label, 34)}${option.description ? ` · ${plainText(option.description, 56)}` : ""}`);
+    if (notice.approvalPreview) {
+      const previewBudget = Math.min(2200, bodyLimit - [...lines, ...options].join("\n").length - 1);
+      if (previewBudget > 0) lines.push(truncateHandoffText(notice.approvalPreview, previewBudget, "…"));
+    }
+    lines.push(...options);
+    body = text(truncateHandoffText(lines.join("\n"), bodyLimit, "…"));
   }
-  lines.push(...options);
   const buttons = message.components?.flatMap(row => row.components) ?? [];
   const add = (label: string, custom_id: string, disabled = false) => buttons.push({ type: ComponentType.Button, style: ButtonStyle.Secondary, label, custom_id, disabled });
   if (notice.approvalId) { add("附意见回复…", `approval-modal:${notice.approvalId}`, notice.lifecycle !== "open"); add("技术详情", `detail:approval:${notice.approvalId}`); }
@@ -576,7 +581,7 @@ function renderNoticeBody(message: MessageInput, editing: boolean) {
   footer.content += ` · ${marker}`;
   return {
     flags: MessageFlags.IsComponentsV2 | (!editing && (tone === "action" || tone === "fyi") ? MessageFlags.SuppressNotifications : 0), allowed_mentions: speakers?.length ? { parse: [], users: speakers } : allowed_mentions,
-    components: [{ type: ComponentType.Container, accent_color: colors[tone], components: [title, { type: ComponentType.Separator, spacing: SeparatorSpacingSize.Small }, text(truncateHandoffText(lines.join("\n"), bodyLimit, "…")), ...rows, footer] }]
+    components: [{ type: ComponentType.Container, accent_color: colors[tone], components: [title, { type: ComponentType.Separator, spacing: SeparatorSpacingSize.Small }, body, ...rows, footer] }]
   };
 }
 
@@ -589,15 +594,6 @@ function hasMarker(value: unknown, marker: string): boolean {
 export function discordPresentationPort(client: Pick<Client, "rest" | "user">): DiscordPresentationPort {
   const rest: REST = client.rest;
   const body = renderNoticePayload;
-  async function findThread(id: string, signal?: AbortSignal) {
-    try {
-      const channel = await rest.get(Routes.channel(id), { signal }) as { id?: string; parent_id?: string; type?: number };
-      return channel.id && channel.parent_id && (channel.type === 10 || channel.type === 11) ? channel : undefined;
-    } catch (error) {
-      if ((error as { status?: number }).status === 404) return;
-      throw error;
-    }
-  }
   return {
     async channel(id, signal) {
       try {
@@ -629,14 +625,6 @@ export function discordPresentationPort(client: Pick<Client, "rest" | "user">): 
         if (!oldest || messages.length < 100 || Date.parse(oldest.timestamp) < since - 300_000) return;
         before = oldest.id;
       }
-    },
-    async thread(channel, anchor, day, signal) {
-      // A message thread's ID is its source message ID. Reconcile by ID before any retry.
-      const prior = await findThread(anchor, signal);
-      if (prior?.id && prior.parent_id === channel) return prior.id;
-      const result = await rest.post(Routes.threads(channel, anchor), { body: { name: day, auto_archive_duration: 1440 }, signal }) as { id?: string };
-      if (result.id !== anchor) throw new Error("discord_thread_unknown");
-      return result.id;
     },
     async edit(channel, id, message, signal) {
       await rest.patch(Routes.channelMessage(channel, id), { body: body(message, true), signal });

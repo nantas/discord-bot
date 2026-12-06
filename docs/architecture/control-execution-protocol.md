@@ -55,6 +55,7 @@
           "required": ["kind", "summary", "targetRepository", "requester", "sourceMessageUrl", "protocolRevision"],
           "properties": {
             "kind": {"const": "discord_request"},
+            "title": {"type": "string", "minLength": 1},
             "summary": {"type": "string", "minLength": 1},
             "targetRepository": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
             "requester": {
@@ -165,7 +166,7 @@
 
 ## 对话派发与审批门禁
 
-`dispatch_repo_task` 从已校验的 Discord 回合生成持久派发意图。控制面按频道 `allowedRepos` 和目标工作流校验目标及动作，构造 `object.kind: "discord_request"` 信封，固化脱敏的请求摘要、目标仓、请求者 Discord 用户 ID、授权收据引用、来源消息链接及受信协议的 `protocolRevision`（远端基线提交 SHA）。`targetRepository` 必须与信封的 `repository` 一致。来源链接、身份及收据来自真实 Discord 入站和控制面持久记录。收据绑定服务器、频道、消息、主体、动作、请求范围及配置版本。`event` 记录稳定的 Discord 来源标识与语义去重键。获准的写请求携带请求者授权或显式审批证据。没有可解析的受信协议版本时不能冻结对话派单。待放行时持久化提案，放行后只入队一次。对话派单复用 `durable_runner`、远端基线同步、受信 worktree、事务并发槽位和 `Handoff` 回调。
+`dispatch_repo_task` 从已校验的 Discord 回合生成持久派发意图。控制面按频道 `allowedRepos` 和目标工作流校验目标及动作，构造 `object.kind: "discord_request"` 信封，固化脱敏的 `summary` 和可选 `title`、目标仓、请求者 Discord 用户 ID、授权收据引用、来源消息链接及受信协议的 `protocolRevision`（远端基线提交 SHA）。`targetRepository` 必须与信封的 `repository` 一致。来源链接、身份及收据来自真实 Discord 入站和控制面持久记录。收据绑定服务器、频道、消息、主体、动作、请求范围及配置版本。`event` 记录稳定的 Discord 来源标识与语义去重键。获准的写请求携带请求者授权或显式审批证据。没有可解析的受信协议版本时不能冻结对话派单。待放行时持久化提案，放行后只入队一次。对话派单复用 `durable_runner`、远端基线同步、受信 worktree、事务并发槽位和 `Handoff` 回调。
 
 | 动作 | 门禁与交付 |
 | --- | --- |
@@ -257,13 +258,16 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 - `options` 中的 `id` 在同一 `Handoff` 内须唯一；`gate` 与 `replyHint` 为业务仓自由文本，控制面不做枚举限制。
 - 需要人类通过本机接口回流决议以唤醒当前事务继续时，随 `POST /v1/callbacks/approvals` 提交 `handoff`（事务进入 `waiting-approval`）。
 - 不阻塞等待本机接口回流时（事务保持 `running` 订阅外部事件，或提交 `completed` 结束释放终端），随 `POST /v1/callbacks/phase` 提交 `handoff`；未携带 `handoff` 的中间进度不向 Discord 发消息。
+- Discord 不转发 Lead 终端输出或 stdout。`CONSULT` 完成时，`handoff.summary` 写直接答案和分项发现，`handoff.evidence[].detail` 写支持结论的关键证据。交接内容须自包含，避免「见最终回复」或「见终端输出」等空引用。
 - 旧工作仓继续提交 v1 数据。采用 v1.1 的工作仓可用 `headline` 写一句结论，用 `nextStep` 说明接手人要做什么，将前置条件放入 `blockedBy`。需要实际操作时给出 `intent: "action"`，工作暂缓时给出 `"deferred"`，纯告知可用 `"info"`。证据与命令保留在 `summary` 或 `evidence`。
 
 ### Discord 通知投影与交互
 
-控制面将事务、审批、交接和有变更摘要的通知确定性投影为脱敏的 `HumanNotice`。GitHub 卡片标题使用仓库简称、对象编号及最近回源的标题。`discord_request` 卡片用冻结的动作标签及首个非空行的首句作为对象标题，短句最多 48 个 Unicode 码点。正文的「任务说明」保留最多 1000 字符的完整请求，审批预览使用正文的剩余预算。请求与正文首段相同时合并显示。冻结信封保留完整请求，技术详情可查看原始说明。空字段回声和评论编辑仅保留收件记录。
+控制面将事务、审批、交接和有变更摘要的通知确定性投影为脱敏的 `HumanNotice`。GitHub 卡片标题使用仓库简称、对象编号及最近回源的标题。`discord_request` 卡片用冻结的动作标签及首个非空行的首句作为对象标题，短句最多 48 个 Unicode 码点。工具的可选 `title` 最多 120 字符，用一句话概括用户请求，`summary` 保留给 Lead 的完整执行指令。历史请求或省略 `title` 的请求从 `summary` 生成短标题。正文的「任务说明」保留最多 1000 字符的完整请求，审批预览使用正文的剩余预算。请求与正文首段相同时合并显示。冻结信封保留完整请求，技术详情可查看原始说明。空字段回声和评论编辑仅保留收件记录。
 
-`discord_request` 的交接、审批和阻塞卡使用冻结的 `sourceMessageUrl` 确定目的地。链接须指向配置服务器，频道须为已配置的工作流主频道，或为其可用且未归档、未锁定的线程。若存在持久化来源范围，服务器、频道、消息及父频道须与其一致。校验失败或源线程不可访问时，按目标工作流的播报配置投递。若播报目标就是不可用的源线程，则改投目标工作流主频道。发送明确因线程不可用而被拒绝时，原子更新待投递目的地并清除未确认的发送记录。若发送返回 5xx 或网络错误，保留原目标，在重试时优先查询原线程历史以核对回执。历史查询返回 404 或 Discord 错误 10003 时可回退。历史查询返回 403、50001、50013 或遇到临时错误时，保留未确认的发送记录及原目标，避免已投递的卡片被重复发送。历史可读且找不到原卡时，重发前重新校验线程，线程失效则改投播报目的地。GitHub Issue 和 PR 通知、交接、审批和阻塞卡继续使用 `discordPresentation.mode` 指定的播报路径，`daily` 模式归入每日播报线程。
+`discord_request` 的交接、审批和阻塞卡使用冻结的 `sourceMessageUrl` 确定目的地。链接须指向配置服务器，频道须为已配置的工作流主频道，或为其可用且未归档、未锁定的线程。若存在持久化来源范围，服务器、频道、消息及父频道须与其一致。校验失败或源线程不可访问时，投递到目标工作流主频道。发送明确因线程不可用而被拒绝时，原子更新待投递目的地并清除未确认的发送记录。若发送返回 5xx 或网络错误，保留原目标，在重试时优先查询原线程历史以核对回执。历史查询返回 404 或 Discord 错误 10003 时可回退。历史查询返回 403、50001、50013 或遇到临时错误时，保留未确认的发送记录及原目标，避免已投递的卡片被重复发送。历史可读且找不到原卡时，重发前重新校验线程，线程失效则改投主频道。GitHub Issue 和 PR 的新通知、交接、审批和阻塞卡一律直发工作流主频道。`discordPresentation.mode` 默认 `channel`，旧值 `daily` 作为弃用别名兼容。已有投递意图和消息映射继续绑定原位置，历史每日线程的审批卡可就地结案或失效。
+
+成功完成的 `CONSULT` 用一张 Components V2 卡显示多行答案及关键证据。与答案开头不同的 `headline` 显示在答案上方。正文上限为 3000 个 UTF-16 单元，优先保留答案，剩余空间展示带标签、细节和有效 HTTPS 链接的证据，溢出时提示打开「技术详情」。完整冻结请求、交接和证据可在技术详情及 Web 控制台查看。
 
 首次发到已校验的源频道或线程时，`message_reference` 包含 `message_id` 和 `fail_if_not_exists: false`，允许原消息已删除时继续投递。播报回退和消息编辑均省略引用。Living Card 的目的地、消息映射、回复查找与 `/inbox` 链接使用实际投递位置。
 

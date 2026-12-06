@@ -46,6 +46,7 @@ export type EventIdentity = { deliveryId: string; eventKey: string; name: string
 export type DiscordDispatchAction = "CONSULT" | "REVIEW" | "EXEC" | "ISSUE_CREATE";
 export type DiscordRequest = {
   kind: "discord_request";
+  title?: string;
   summary: string;
   targetRepository: string;
   requester: { discordUserId: string; authorizationReceipt: string };

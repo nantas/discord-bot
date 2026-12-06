@@ -230,7 +230,7 @@ test("two independent workflows share one control plane with distinct routing, D
   }
 });
 
-test("daily onboarding routes Discord request handoffs to their source and GitHub NOTIFY to the broadcast thread", async context => {
+test("legacy daily onboarding routes Discord replies to their source and GitHub NOTIFY to the main channel", async context => {
   const f = fixture(context);
   f.config.global.discordPresentation.mode = "daily";
   const plane = controlPlane(f, { now: () => Date.parse(updatedAt) });
@@ -245,11 +245,11 @@ test("daily onboarding routes Discord request handoffs to their source and GitHu
     object: { kind: "issue", number: 12 }, event: "issues", action: "opened" }, { ...issueState, stage: "draft" });
   await plane.consume();
   assert.equal(plane.routes[0].decision.action, "NOTIFY");
-  assert.deepEqual(plane.sends.map(send => send.channel), [primaryChannel, primaryChannel, "message-2"]);
+  assert.deepEqual(plane.sends.map(send => send.channel), [primaryChannel, primaryChannel]);
   assert.deepEqual(plane.cards.get("message-1")?.message_reference, { message_id: "803", fail_if_not_exists: false });
   assert.match(JSON.stringify(plane.cards.get("message-1")), /\[CONSULT\] Review readiness/);
-  assert.match(plane.sends[2].content, /仅知会.*#12/);
-  assert.ok(!("message_reference" in plane.cards.get("message-3")!));
+  assert.match(plane.sends[1].content, /仅知会.*#12/);
+  assert.ok(!("message_reference" in plane.cards.get("message-2")!));
 });
 
 test("an independent instance accepts custom identity aliases and rejects invalid role mappings", (context) => {

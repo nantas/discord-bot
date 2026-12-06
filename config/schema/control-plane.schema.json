@@ -31,7 +31,7 @@
     "discordPresentation": {
       "type": "object", "additionalProperties": false, "required": ["mode", "timezone", "hourlyThreads"],
       "properties": {
-        "mode": {"enum": ["daily", "channel"], "default": "daily"},
+        "mode": {"enum": ["daily", "channel"], "default": "channel", "description": "Workflow broadcasts go to the main channel. daily is a deprecated alias for channel."},
         "timezone": {"type": "string", "minLength": 1},
         "mentionApprovers": {"type": "boolean", "default": false},
         "hourlyThreads": {
