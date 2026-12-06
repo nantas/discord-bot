@@ -67,6 +67,9 @@ function approvalScope(data: Record<string, unknown>, tx: Transaction) {
 
 async function verify(runtime: DurableRuntime, scope: Scope, tx: Transaction, data: Record<string, unknown>): Promise<CallbackEvidence> {
   const signal = AbortSignal.timeout(8_000);
+  if (tx.envelope.action === "CONSULT" && (scope === "approvals" || scope === "phase" && data.effect !== undefined)) {
+    throw new DurableError(403, "consult_read_only");
+  }
   if (scope === "phase" && data.review !== undefined) {
     if (data.handoff !== undefined) return bad();
     const review = jsonObject(data.review);

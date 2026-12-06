@@ -187,7 +187,7 @@ test("Dialogue GitHub tools expose only projected Issue, PR and first-page file 
     requests.push(String(target));
     switch (target) {
       case `${api}/issues/1`: return Response.json({
-        ...fakeIssue(1), body: `See https://example.invalid/untrusted and ${token}. ${"b".repeat(2000)}`,
+        ...fakeIssue(1), body: `See https://example.invalid/untrusted and ${token}. ${"b".repeat(4_200)}`,
         html_url: "https://example.invalid/citation", ignored: "raw response field",
         labels: [{ name: "type:task" }], updated_at: "2026-01-02T00:00:00Z",
       });
@@ -204,9 +204,19 @@ test("Dialogue GitHub tools expose only projected Issue, PR and first-page file 
     }
   };
   await withDialogueAgent([(context) => {
+    const dialogue = context.messages.filter(message => message.role === "system").map(message => message.sections?.dialogue ?? "").join("\n");
+    assert.match(dialogue, /Never act as the target repository's expert/);
+    assert.match(dialogue, /bodyTruncated.*read_github_body.*list_issue_comments/);
+    assert.match(dialogue, /本回合直接调用 `dispatch_repo_task`/);
+    assert.match(dialogue, /只按字面或现有信息讨论/);
+    assert.match(dialogue, /续派 `CONSULT`、`EXEC` 或 `ISSUE_CREATE`.*ReplyTargetContext\.transaction\.id.*parentTransactionId/);
+    assert.match(dialogue, /只有 `CONSULT` 或 `EXEC` 针对已有 Issue 时才传 `issueNumber`/);
+    assert.match(dialogue, /`ISSUE_CREATE` 用 `parentTransactionId` 继承交接来起草新 Issue，可选 `targetRepository`/);
+    assert.match(dialogue, /`pullRequestNumber` 只用于针对 PR 的 `CONSULT` 和 `REVIEW`/);
     const tools = context.messages.flatMap((message) => message.role === "system" ? message.toolsAdded ?? [] : []);
     assert.deepEqual(tools.map(({ name }) => name).sort(),
-      ["get_issue", "get_pull_request", "list_issues", "list_pull_request_files", "list_pull_requests", "search_ledger_history"]);
+      ["get_issue", "get_pull_request", "list_issue_comments", "list_issues", "list_pull_request_files", "list_pull_requests",
+        "read_github_body", "search_ledger_history"]);
     assert.match(tools.find(({ name }) => name === "list_pull_request_files")?.description ?? "", /省略补丁和完整 diff/);
     return fauxAssistantMessage([
       githubCall("get_issue", "OWNER/PROJECT", 1, "issue"), githubCall("get_issue", repo, 2, "issue-alias"),
@@ -221,19 +231,21 @@ test("Dialogue GitHub tools expose only projected Issue, PR and first-page file 
       assert.ok(Buffer.byteLength(output) <= 24 * 1024);
     }
     const issue = JSON.parse(outputs.issue.output.split("\n")[1]);
-    const { body, ...fields } = issue;
+    const { body, bodyLength, bodyTruncated, nextBodyOffset, ...fields } = issue;
+    assert.equal(bodyLength, "See [链接已省略] and [REDACTED]. ".length + 4_200);
+    assert.equal(bodyTruncated, true);
+    assert.equal(nextBodyOffset, 4_000);
     assert.deepEqual(fields, { kind: "issue", number: 1, url: `${web}/issues/1`, title: "Issue title", state: "open",
       labels: ["type:task"], author: "author", updatedAt: "2026-01-02T00:00:00Z", stage: "ready" });
     assert.match(body, /^See \[链接已省略\] and \[REDACTED\]/);
-    assert.equal(body.length, 1600);
-    assert.ok(body.endsWith("…"));
+    assert.equal(body.length, 4_000);
     const alias = JSON.parse(outputs["issue-alias"].output.split("\n")[1]);
     assert.equal(alias.kind, "pull_request");
     assert.equal(alias.url, `${web}/pull/2`);
     assert.equal(Object.hasOwn(alias, "merged"), false);
     assert.deepEqual(JSON.parse(outputs.pr.output.split("\n")[1]), {
       kind: "pull_request", number: 2, url: `${web}/pull/2`, title: "Issue title", state: "closed", labels: ["review"], author: "author",
-      updatedAt: "2026-01-02T00:00:00Z", draft: true, merged: false,
+      updatedAt: "2026-01-02T00:00:00Z", draft: true, merged: false, body: "", bodyLength: 0, bodyTruncated: false,
     });
     const { files, ...page } = JSON.parse(outputs.files.output.split("\n")[1]);
     assert.deepEqual(page, { url: `${web}/pull/2/files`, patchesIncluded: false, page: 1, pageSize: 10, pagination: "more" });

@@ -3,7 +3,7 @@ import test from "node:test";
 import { ComponentType, MessageFlags, Routes, type Client } from "discord.js";
 import { approvalButtons, discordPresentationPort, renderNoticePayload } from "./durable_discord.ts";
 import { parseHandoff } from "./durable_handoff.ts";
-import { discordRequestTitle, noticeDisposition, noticeSummary, notifySummary, objectMeta, waitingReasonText, type HumanNotice } from "./durable_notice.ts";
+import { consultFailureSummary, discordRequestTitle, noticeDisposition, noticeSummary, notifySummary, objectMeta, waitingReasonText, type HumanNotice } from "./durable_notice.ts";
 import type { RouteIntent } from "./event_store.ts";
 
 const object = objectMeta({ repository: { id: 12, fullName: "fixture/repo" }, object: { kind: "issue", number: 42 } }, "检查标题");
@@ -33,6 +33,19 @@ test("notice disposition, waiting guidance and filtering", () => {
     assert.equal(summary("issues", action, "阶段变更"), "阶段变更");
   }
   assert.equal(summary("issues", "opened"), "议题已创建");
+});
+
+test("consultation failure renders a gray notice with retry guidance and no recovery controls", () => {
+  const summary = consultFailureSummary("runner_status_unknown:private-terminal-reference");
+  const handoff = { intent: "info" as const, summary };
+  const notice: HumanNotice = { kind: "phase-handoff", object, lifecycle: "open", ...noticeDisposition("phase-handoff", handoff),
+    summary, handoff, transactionId: id };
+  const payload = renderNoticePayload({ content: summary, card: { notice, marker, count: 1 } });
+  const container = payload.components?.[0];
+  assert.ok(container?.type === ComponentType.Container);
+  assert.equal(container.accent_color, 0x6B7280);
+  assert.match(JSON.stringify(container), /无法确认运行器状态.*发起新的咨询/);
+  assert.doesNotMatch(JSON.stringify(container), /private-terminal-reference|恢复|批准/);
 });
 
 test("V2 payloads respect Discord field, button, color and notification constraints", () => {

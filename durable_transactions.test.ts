@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { dialogueDispatch } from "./dialogue_dispatch.ts";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
@@ -18,8 +18,8 @@ import { approvalButtonDiagnostic, approvalButtons, approvalReceipt, createDurab
 import { formatHandoffFallback, parseHandoff, type Handoff } from "./durable_handoff.ts";
 import { isTrustedPathDirectory, openHcRunner, type DurableRunner, type RunnerLaunch, type RunnerProbe, type RunnerStart } from "./durable_runner.ts";
 import { DurableRuntime, type DurablePresentation } from "./durable_runtime.ts";
-import { DurableError, DurableStore } from "./durable_store.ts";
-import { gitWorktrees } from "./durable_worktree.ts";
+import { DurableError, DurableStore, type PhaseHandoffRecord } from "./durable_store.ts";
+import { gitWorktrees, type WorktreeProvider } from "./durable_worktree.ts";
 import { EventBus } from "./event_bus.ts";
 import { GitHubObjectUnavailable, createGitHubApprovalLifecycleReader, createGitHubApprovalReviewsReader, createGitHubRelatedPullRequestReader, createGitHubReviewReader, createReviewPublicationReconciler, type ReadApprovalReviews, type ReadGitHubReview, type ReconcileReviewPublication } from "./event_github.ts";
 import type { SequencedEvent } from "./event_relay.ts";
@@ -32,7 +32,8 @@ const issue = { repository, object: { kind: "issue", number: 12 } } as const;
 const pr = { repository, object: { kind: "pull_request", number: 29 } } as const;
 const head = "a".repeat(40);
 const time = "2026-01-01T15:59:55Z";
-const issueState: IssueState = { kind: "issue", state: "open", stage: "draft", labels: [], updatedAt: time };
+const issueState: IssueState = { kind: "issue", state: "open", stage: "ready", labels: ["type:tooling"], updatedAt: time };
+const consultIssueState: IssueState = { ...issueState, stage: "draft", labels: [] };
 const prState: PullRequestState = { kind: "pull_request", state: "open", headSha: head, draft: false, updatedAt: time, merged: false, closedAt: null };
 const guild = "42";
 const actor = { guildId: guild, id: "52", bot: false };
@@ -48,7 +49,7 @@ function pauseRead(context: TestContext) {
 }
 
 function fixture(context: TestContext, isolatedGit = false, runnerAdapter?: (folder: string, fallback: DurableRunner) => DurableRunner,
-  makePresentation?: (store: DurableStore, config: NativeConfig) => DurablePresentation) {
+  makePresentation?: (store: DurableStore, config: NativeConfig) => DurablePresentation, overrideWorktrees?: WorktreeProvider) {
   const folder = realpathSync(mkdtempSync(join(isolatedGit ? homedir() : tmpdir(), "durable-transactions-")));
   const path = join(folder, "events.sqlite3");
   const repoRoot = isolatedGit ? join(folder, "repo") : folder;
@@ -156,7 +157,8 @@ else if (args[0] === 'step') {
       if (failReview) throw new Error("review rate limit");
       await reviewRead?.(reviewId);
       return reviewById ? reviewById(reviewId) : review;
-    }, presentation: makePresentation?.(store, config) ?? presentation, worktrees: isolatedWorktrees ?? { path: () => folder, ensure: async () => {} } });
+    }, presentation: makePresentation?.(store, config) ?? presentation, secrets: () => ["fake-input-secret"],
+    worktrees: overrideWorktrees ?? isolatedWorktrees ?? { path: () => folder, ensure: async () => {} } });
     return runtime;
   }
   reopen();
@@ -949,6 +951,7 @@ test("retired action cards patch their original Discord message and retry durabl
           if (fail) {fail=false; throw new Error("lost PATCH acknowledgement");}
         },
       }));
+      f.issue = consultIssueState;
       const first = f.store.admit(f.intent(),f.folder);
       const retiredByPhase = scenario === "phase";
       f.store.phase(first,"signoff",retiredByPhase ? "running" : "completed","检查",null,null,{gate:"deploy",intent:"action",summary:"请操作"});
@@ -1020,6 +1023,7 @@ test("action inbox follows phase, daily handoff replacement and GitHub closure, 
   const f = fixture(context);
   const discord = fakeDiscord();
   const view = () => createDurablePresentation(f.store,f.config,discord.port);
+  f.issue = consultIssueState;
   const tx = f.store.admit(f.intent(),f.folder);
   assert.equal(tx.envelope.action,"CONSULT");
   const inbox = async () => {
@@ -2079,7 +2083,7 @@ test("an issue status webhook invalidates a pending approval only when its live 
 
   f.advance(1_000);
   const changedAt = new Date(f.now).toISOString();
-  f.issue = { ...issueState, stage: "ready", updatedAt: changedAt };
+  f.issue = { ...issueState, stage: "in-progress", updatedAt: changedAt };
   routeEvent(f, issue, "issues", "status_changed", { updatedAt: changedAt });
   assert.ok(f.now < pending.requestedAt + f.workflow.issue.stageSource.reconcileSeconds * 1_000);
   await consume(f);
@@ -3097,6 +3101,483 @@ test("daily mode keeps GitHub issue and pull request cards in the broadcast thre
     assert.equal(card.channel, "thread-message-1");
     assert.ok(!("message_reference" in card.payload));
   }
+});
+
+test("object CONSULT reuses GitHub and Discord consultations and coexists with waiting EXEC", async t => {
+  const f = fixture(t);
+  f.issue = consultIssueState;
+  const webhook = f.intent();
+  await f.runtime.dispatch(webhook, f.workflow);
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const nextTurn = (messageId: string, author = actor.id) => ({ ...dialogueTurn([repository.fullName], author), messageId });
+  const args = { repository: repository.fullName, summary: "How should we proceed?", issueNumber: 12 };
+  const existingConsult = { transactionId: webhook.envelope!.transactionId, reused: true, status: "queued", action: "CONSULT" };
+  assert.deepEqual(await service.dispatch(nextTurn("901"), { ...args, action: "CONSULT" }), existingConsult);
+  const exec = await service.dispatch(nextTurn("902", "63"), { ...args, action: "EXEC" });
+  assert.ok(exec.approvalId);
+  assert.notEqual(exec.transactionId, existingConsult.transactionId);
+  assert.equal(f.store.hasPendingSupplement(existingConsult.transactionId), false);
+  const activeExecution = { transactionId: exec.transactionId, action: "EXEC", status: "waiting-approval", phase: "dispatch" };
+  assert.deepEqual(await service.dispatch(nextTurn("903"), { ...args, action: "CONSULT" }), { ...existingConsult, activeExecution });
+  f.store.phase(f.store.transaction(existingConsult.transactionId)!, "Done", "completed", "Complete", null, null);
+  assert.deepEqual(await service.dispatch(nextTurn("901"), { ...args, action: "CONSULT" }),
+    { ...existingConsult, status: "completed", activeExecution }, "retry retains the reused transaction after completion");
+  const fresh = await service.dispatch(nextTurn("904"), { ...args, action: "CONSULT" });
+  assert.notEqual(fresh.transactionId, existingConsult.transactionId);
+  assert.deepEqual(fresh, { transactionId: fresh.transactionId, reused: false, status: "queued", action: "CONSULT", activeExecution });
+  assert.deepEqual(await service.dispatch(nextTurn("905"), { ...args, action: "CONSULT" }), { ...fresh, reused: true });
+  const prReview = f.intent(pr, "review-pr");
+  await f.runtime.dispatch(prReview, f.workflow);
+  const prArgs = { repository: repository.fullName, action: "CONSULT", summary: "Check the proposed architecture", pullRequestNumber: 29 };
+  const prConsult = await service.dispatch(nextTurn("906"), prArgs);
+  assert.deepEqual(prConsult.activeExecution, { transactionId: prReview.envelope!.transactionId, action: "REVIEW", status: "queued", phase: "dispatch" });
+  assert.deepEqual(await service.dispatch(nextTurn("907"), prArgs), { ...prConsult, reused: true });
+  assert.notEqual(prConsult.transactionId, fresh.transactionId);
+  await assert.rejects(service.dispatch(nextTurn("908"), { ...prArgs, issueNumber: 29 }), /ambiguous_consult_target/);
+  await assert.rejects(service.dispatch(nextTurn("908"), { ...prArgs, action: "EXEC" }), /invalid_review_target/);
+  await assert.rejects(service.dispatch(nextTurn("908"), { ...args, action: "REVIEW" }), /invalid_exec_target/);
+});
+
+test("a GitHub CONSULT route reuses an earlier Discord CONSULT before allocating a workspace", async t => {
+  const planned: string[] = [];
+  const f = fixture(t, false, undefined, undefined, {
+    path: (_, id) => { planned.push(id); return `/fixture/${id}`; }, ensure: async () => {},
+  });
+  f.issue = consultIssueState;
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const consult = await service.dispatch(dialogueTurn(), { repository: repository.fullName, issueNumber: 12, action: "CONSULT", summary: "Inspect" });
+  f.events.push({ sequence: 1, receivedAt: time, deliveryId: "consult-webhook", event: "issues", action: "opened", ...issue });
+  await f.bus.pullOnce();
+  await f.bus.processOnce();
+  const [route] = select(f, "SELECT status, payload FROM event_routes WHERE action = 'CONSULT'");
+  assert.equal(route.status, "complete");
+  const intent = JSON.parse(String(route.payload)) as RouteIntent;
+  assert.equal(f.store.reusedConsult(intent.event.eventKey)?.transactionId, consult.transactionId);
+  assert.deepEqual(f.store.active().map(({ transactionId }) => transactionId), [consult.transactionId]);
+  assert.deepEqual(planned, [consult.transactionId]);
+  f.store.phase(f.store.transaction(consult.transactionId)!, "Done", "completed", "Findings", null, null);
+  await f.runtime.dispatch(intent, f.workflow);
+  assert.deepEqual(f.store.active(), []);
+  assert.deepEqual(planned, [consult.transactionId]);
+});
+
+test("an upgraded parked CONSULT releases resources and does not absorb a fresh request", async t => {
+  const discord = fakeDiscord();
+  const f = fixture(t, false, undefined, (store, config) => createDurablePresentation(store, config, discord.port));
+  f.issue = consultIssueState;
+  const { id } = await f.launch();
+  const legacy = f.store.transaction(id)!;
+  f.store.phase(legacy, "等待恢复", "waiting-human", "Legacy consultation", null, "runner_crash_limit: pre-upgrade");
+  await createDurablePresentation(f.store, f.config, discord.port).blocker(f.store.transaction(id)!);
+  f.reopen();
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const fresh = await service.dispatch(dialogueTurn(), { repository: repository.fullName, issueNumber: 12, action: "CONSULT", summary: "Try again" });
+  assert.equal(fresh.reused, false);
+  assert.notEqual(fresh.transactionId, id);
+  await f.runtime.processOnce();
+  await f.runtime.processOnce();
+  const completed = f.store.transaction(id)!;
+  assert.equal(completed.status, "completed");
+  assert.equal(f.store.lease(completed), undefined);
+  assert.equal(f.store.transaction(fresh.transactionId)?.status, "running");
+  assert.equal(f.store.dueRunnerCleanups(16).some(job => job.transactionId === id && job.terminal === legacy.terminal), true);
+  assert.equal(select(f, "SELECT 1 FROM worktree_cleanup_queue WHERE transactionId = ?", id).length, 1);
+  assert.match(f.store.phaseHandoff(id)!.handoff.summary, /运行器连续退出.*发起新的咨询/);
+  const slots = select(f, `SELECT disposition, last_notice_json FROM presentation_slots WHERE json_extract(last_notice_json,'$.transactionId') = ?`, id);
+  assert.ok(slots.some(slot => slot.disposition === "fyi" && JSON.parse(String(slot.last_notice_json)).kind === "phase-handoff"));
+  assert.ok(slots.some(slot => slot.disposition === "fyi" && JSON.parse(String(slot.last_notice_json)).badge === "咨询已结束"));
+  assert.ok(slots.every(slot => slot.disposition === "fyi"));
+});
+
+test("a GitHub EXEC route proceeds while the same object's Discord CONSULT is active", async t => {
+  const f = fixture(t);
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const consult = await service.dispatch(dialogueTurn(), { repository: repository.fullName, issueNumber: 12, action: "CONSULT", summary: "Read the current design" });
+  await f.runtime.processOnce();
+  f.events.push({ sequence: 1, receivedAt: time, deliveryId: "issue-ready", event: "issues", action: "opened", ...issue });
+  await f.bus.pullOnce();
+  await f.bus.processOnce();
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(consult.transactionId)?.status, "running");
+  assert.equal(f.store.hasPendingSupplement(consult.transactionId), false);
+  const exec = f.store.activeIssue(repository.fullName, 12)!;
+  assert.equal(exec.envelope.action, "EXEC");
+  assert.equal(exec.envelope.object.kind, "issue");
+  assert.equal(exec.status, "running");
+});
+
+test("same-Issue GitHub EXEC and CONSULT handoffs keep distinct Discord slots", async t => {
+  const f = fixture(t);
+  const discord = fakeDiscord();
+  const view = createDurablePresentation(f.store, f.config, discord.port);
+  const exec = f.store.admit(f.intent(), f.folder);
+  f.issue = consultIssueState;
+  const consult = f.store.admit(f.intent(issue, "consult"), f.folder);
+  for (const [tx, summary, intent] of [[exec, "Execution in progress", "action"], [consult, "Consultation findings", "info"]] as const) {
+    f.store.phase(tx, "Analysis", "running", summary, null, null, { summary, intent });
+    await view.handoff!(f.store.transaction(tx.transactionId)!, f.store.phaseHandoff(tx.transactionId)!);
+  }
+  const slots = f.store.listOpenPresentationSlots("parent-channel");
+  assert.equal(slots.length, 2);
+  assert.deepEqual(slots.map(slot => JSON.parse(slot.last_notice_json).summary).sort(), ["Consultation findings", "Execution in progress"]);
+});
+
+test("CONSULT leases preserve an execution slot and start the next queued consultation when released", async t => {
+  const f = fixture(t);
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const consult = (issueNumber: number) => service.dispatch(dialogueTurn(),
+    { repository: repository.fullName, issueNumber, action: "CONSULT", summary: `Investigate #${issueNumber}` });
+  const [first, next] = [await consult(12), await consult(13)];
+  const exec = await service.dispatch(dialogueTurn(), { repository: repository.fullName, issueNumber: 12, action: "EXEC", summary: "Implement it" });
+  await f.runtime.processOnce();
+  assert.deepEqual(f.launches.map(({ tx }) => tx.transactionId).sort(), [first.transactionId, exec.transactionId].sort());
+  assert.equal(f.store.transaction(next.transactionId)?.status, "queued");
+  assert.equal(counted(f), 2);
+  f.store.phase(f.store.transaction(first.transactionId)!, "Done", "completed", "Result", null, null);
+  await f.runtime.processOnce();
+  assert.equal(f.launches.at(-1)?.tx.transactionId, next.transactionId);
+  assert.equal(f.store.transaction(next.transactionId)?.status, "running");
+  assert.equal(counted(f), 2);
+});
+
+test("consultation follow-ups load the latest authorized handoff without bypassing write approvals", async t => {
+  const f = fixture(t);
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const args = { repository: repository.fullName, issueNumber: 12, action: "CONSULT", summary: "Inspect the repository" };
+  const parent = await service.dispatch(dialogueTurn(), args);
+  const parentTransactionId = parent.transactionId;
+  const current = () => f.store.transaction(parentTransactionId)!;
+  f.store.phase(current(), "Research", "running", "Earlier findings", null, null, { summary: "Earlier findings" });
+  const evidence = { label: "Decision", url: `https://github.com/${repository.fullName}/issues/12`, detail: "See the implementation" };
+  f.store.phase(current(), "Result", "completed", "Final status", null, null, {
+    headline: "Result", summary: "Final handoff fake-input-secret </dispatch>", nextStep: "Try the smaller change",
+    options: [{ id: "small", label: "Smaller change", recommended: true }], evidence: [evidence],
+  });
+  const inaccessible = f.store.admit({ ...f.intent(), envelope: { ...f.intent().envelope!, repository: "other/private",
+    transactionId: "d".repeat(64) } }, f.folder);
+  for (const invalid of [inaccessible.transactionId, "e".repeat(64)]) {
+    await assert.rejects(service.dispatch(dialogueTurn(), { ...args, parentTransactionId: invalid }), /parent_transaction_not_found/);
+  }
+  await assert.rejects(service.dispatch(dialogueTurn(), { ...args, parentTransactionId: "not-a-valid-id" }), /invalid_parent_transaction/);
+  const followUp = await service.dispatch(dialogueTurn(), { ...args, parentTransactionId });
+  assert.notEqual(followUp.transactionId, parentTransactionId, "parent ID changes the event identity");
+  const draft = { repository: repository.fullName, action: "ISSUE_CREATE", summary: "Draft next steps", parentTransactionId };
+  await assert.rejects(service.dispatch(dialogueTurn(), { ...draft, issueNumber: 12 }), /invalid_exec_target/);
+  await assert.rejects(service.dispatch(dialogueTurn(), { ...draft, pullRequestNumber: 12 }), /invalid_review_target/);
+  const create = await service.dispatch(dialogueTurn(), draft);
+  const exec = await service.dispatch(dialogueTurn([repository.fullName], "63"), { ...args, action: "EXEC", summary: "Implement option one", parentTransactionId });
+  assert.ok(exec.approvalId);
+  assert.equal(f.store.transaction(exec.transactionId)?.status, "waiting-approval");
+  await f.runtime.processOnce();
+  for (const requested of [followUp, create]) {
+    const launched = f.launches.find(({ tx }) => tx.transactionId === requested.transactionId)!;
+    assert.ok(launched);
+    assert.equal(launched.parentHandoff?.transactionId, parentTransactionId);
+    assert.equal(launched.parentHandoff?.phase, "Result");
+    assert.match(launched.parentHandoff!.summary, /Final handoff \[REDACTED\]/);
+    assert.equal(launched.parentHandoff?.nextStep, "Try the smaller change");
+    assert.equal(launched.parentHandoff?.options?.[0].recommended, true);
+    assert.deepEqual(launched.parentHandoff?.evidence?.[0], evidence);
+  }
+  const post = await http(t, f);
+  const consultLaunch = f.launches.find(({ tx }) => tx.transactionId === followUp.transactionId)!;
+  const approval = await post("approvals", followUp.transactionId, consultLaunch.token, { requestId: "write", scope: "work", question: "Proceed?" });
+  assert.equal(approval.status, 403);
+  assert.equal(approval.body.error, "consult_read_only");
+  const effect = await post("phase", followUp.transactionId, consultLaunch.token,
+    { requestId: "effect", effect: { key: `work:${followUp.transactionId}:write`, target: "Issue" } });
+  assert.equal(effect.status, 403);
+  await f.runtime.discordReply(exec.approvalId!, 1, actor, { decision: "approve", evidence: "discord:consult-to-exec" });
+  f.store.phase(f.store.transaction(create.transactionId)!, "Done", "completed", "Draft finished", null, null);
+  await f.runtime.processOnce();
+  assert.equal(f.launches.find(({ tx }) => tx.transactionId === exec.transactionId)?.parentHandoff?.transactionId, parentTransactionId);
+});
+
+test("CONSULT failures complete with durable FYI handoffs and release runner resources", async t => {
+  for (const mode of ["planning", "worktree", "missing-entry-skill", "launch", "first-exit"] as const) await t.test(mode, async child => {
+    const handoffs: PhaseHandoffRecord[] = [];
+    const f = fixture(child, false, undefined, () => ({
+      notify: async () => assert.fail("unexpected announcement"), approval: async () => assert.fail("unexpected approval"),
+      blocker: async () => assert.fail("unexpected recovery blocker"), handoff: async (_, item) => { handoffs.push(item); },
+    }), {
+      path() { if (mode === "planning") throw new Error("fixture_plan_failed"); return "/fixture/worktree"; },
+      async ensure() { if (mode === "worktree") throw new Error("fixture_worktree_failed"); },
+    });
+    if (mode === "launch") f.startResult = "unavailable";
+    if (mode === "missing-entry-skill") f.workflow.entrySkill = join(f.folder, "missing", "SKILL.md");
+    const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+    const result = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Inspect" });
+    await f.runtime.processOnce();
+    if (mode === "first-exit") {
+      f.probe = { exitCode: 1 };
+      await f.runtime.processOnce();
+      const failed = f.store.transaction(result.transactionId)!;
+      assert.equal(failed.status, "completed", "first confirmed exit completes without a retry delay");
+      assert.equal(f.store.recordedRunnerExit(failed)?.exitCode, 1);
+      assert.equal(f.store.dueRunnerCleanups(16).some(job => job.transactionId === failed.transactionId), true);
+      f.advance(10_000);
+    }
+    assert.equal(f.launches.length, mode === "launch" || mode === "first-exit" ? 1 : 0);
+    await f.runtime.processOnce();
+    const tx = f.store.transaction(result.transactionId)!;
+    assert.equal(tx.status, "completed");
+    assert.equal(tx.waitingReason, null);
+    assert.equal(f.store.lease(tx), undefined);
+    assert.equal(f.store.active().some(item => item.transactionId === tx.transactionId), false);
+    assert.equal(f.store.pendingApproval(tx.transactionId), undefined);
+    assert.equal(handoffs.length, 1);
+    assert.equal(handoffs[0].status, "completed");
+    assert.equal(handoffs[0].handoff.intent, "info");
+    const reasons = { planning: "工作树不可用", worktree: "工作树不可用", "missing-entry-skill": "工作流绑定已变更",
+      launch: "无法连接 Herdr", "first-exit": "运行器在提交结果前退出" };
+    const reason = reasons[mode];
+    assert.ok(handoffs[0].handoff.summary.includes(reason));
+    assert.match(handoffs[0].handoff.summary, /发起新的咨询/);
+    assert.equal(select(f, "SELECT 1 FROM worktree_cleanup_queue WHERE transactionId = ?", tx.transactionId).length, mode === "planning" ? 0 : 1);
+  });
+});
+
+test("ambiguous CONSULT launch persists named cleanup and closes the orphan after restart", async t => {
+  const workspace = "/fixture/unknown-consult-launch";
+  const terminal = "t42";
+  let live = false;
+  let removal = false;
+  let cleanedWorktree = false;
+  let launchName = "";
+  const lookups: string[] = [];
+  const cleanups: string[] = [];
+  const f = fixture(t, false, (_, fallback) => ({
+    ...fallback,
+    async start(input) { launchName = input.name; live = true; return "unknown"; },
+    async find(name, _signal, cleanupWorkspace) {
+      assert.equal(name, launchName);
+      assert.equal(cleanupWorkspace, workspace);
+      lookups.push(name);
+      return lookups.length === 1 ? "absent" : { terminal, createdMs: 42 };
+    },
+    async cleanup(target, mode, options) {
+      assert.deepEqual(target, { terminal, terminalName: launchName, terminalCreatedMs: 42, workspace });
+      assert.equal(mode, "close");
+      assert.equal(options?.authorize?.({ state: live ? "live" : "finished", name: live ? launchName : undefined, createdMs: 42 }), true);
+      cleanups.push(target.terminal);
+      if (live) { live = false; return { status: "killed", observedName: launchName }; }
+      removal = true;
+      return { status: "removed" };
+    },
+    async hasTerminalAtWorkspace(cwd) { assert.equal(cwd, workspace); return removal ? "clear" : "occupied"; },
+  }), undefined, {
+    path: () => workspace, ensure: async () => {},
+    async cleanup(_workflow, _id, cwd) { assert.equal(cwd, workspace); assert.equal(live, false); cleanedWorktree = true; return { status: "removed" }; },
+  });
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const { transactionId } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Inspect" });
+  await f.runtime.processOnce();
+  const done = f.store.transaction(transactionId)!;
+  assert.equal(done.status, "completed");
+  assert.equal(f.store.lease(done), undefined);
+  assert.match(f.store.phaseHandoff(transactionId)!.handoff.summary, /运行器启动结果未确认.*发起新的咨询/);
+  assert.deepEqual(f.store.unresolvedEffects(transactionId), []);
+  assert.deepEqual(select(f, "SELECT receipt FROM transaction_effects WHERE transactionId = ? AND kind = 'runner-launch'", transactionId),
+    [{ receipt: JSON.stringify({ status: "cleanup_queued" }) }]);
+  await eventually(() => select(f, "SELECT attempts FROM runner_cleanup_queue WHERE terminal = ?", launchName)[0]?.attempts === 1,
+    "the reconciler kept the name during delayed Herdr visibility");
+  assert.equal(live, true);
+  await delay(0); // Let the asynchronous cleanup tick finish before reopening its store.
+  f.reopen();
+  f.advance(2_000);
+  await f.runtime.processOnce();
+  await eventually(() => select(f, "SELECT attempts FROM runner_cleanup_queue WHERE terminal = ?", terminal)[0]?.attempts === 2,
+    "cleaned up the identified living runner and retained its address across inventory changes");
+  assert.equal(live, false);
+  await delay(0);
+  f.advance(2_000);
+  await f.runtime.processOnce();
+  await eventually(() => cleanedWorktree && worktreeQueue(f).length === 0, "worktree cleanup proceeds after runner removal");
+  assert.deepEqual(lookups, [launchName, launchName]);
+  assert.deepEqual(cleanups, [terminal, terminal]);
+});
+
+test("a lost hc launch acknowledgement recovers a nameless runner that exited immediately", async t => {
+  for (const withReceipt of [true, false]) await t.test(withReceipt ? "child receipt" : "pre-launch inventory", async child => {
+    const workspace = "/fixture/fast-consult-exit";
+    const previous = { address: "t41", cwd: workspace, state: "finished" as const, created_ms: 41 };
+    const finished = { address: "t42", cwd: workspace, state: "finished" as const, created_ms: 42, exit_code: 1 };
+    let hc!: ReturnType<typeof fakeCleanupHc>;
+    let removed = 0;
+    const f = fixture(child, false, folder => {
+      hc = fakeCleanupHc(folder);
+      hc.set([previous]);
+      hc.loseLaunchAcknowledgement(finished, withReceipt);
+      return openHcRunner(folder, 5_000, hc.bin);
+    }, undefined, {
+      path: () => workspace, ensure: async () => {},
+      async cleanup(_workflow, _id, cwd) {
+        assert.equal(cwd, workspace);
+        assert.deepEqual(hc.read(), []);
+        removed++;
+        return { status: "removed" };
+      },
+    });
+    writeFileSync(join(f.folder, "pi"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    const path = process.env.PATH;
+    process.env.PATH = `${f.folder}${delimiter}${path ?? ""}`;
+    child.after(() => { process.env.PATH = path; });
+
+    const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+    const { transactionId } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Inspect" });
+    await f.runtime.processOnce();
+    const tx = f.store.transaction(transactionId)!;
+    assert.equal(tx.status, "running");
+    assert.equal(tx.terminal, finished.address);
+    assert.equal(tx.terminalCreatedMs, finished.created_ms);
+    assert.deepEqual(hc.read(), [previous, finished]);
+    assert.deepEqual(hc.commands().map(([command]) => command), withReceipt ? ["ls", "run", "ls"] : ["ls", "run", "ls", "ls"]);
+    const root = join(f.folder, "worker-sessions");
+    const receipt = join(root, `${tx.terminalName}.launch.json.receipt`);
+    if (withReceipt) {
+      assert.equal(statSync(receipt).mode & 0o777, 0o600);
+      assert.deepEqual(JSON.parse(readFileSync(receipt, "utf8")), { terminal: finished.address, workspace, transactionId, generation: tx.generation });
+    } else assert.equal(existsSync(receipt), false);
+    await delay(0);
+    await f.runtime.processOnce();
+    await eventually(() => hc.read().length === 1 && cleanupQueue(f).length === 0 && worktreeQueue(f)[0]?.attempts === 1,
+      "removed the bound terminal and waited for the older terminal to clear");
+    assert.deepEqual(hc.read(), [previous]);
+    assert.deepEqual(hc.commands().filter(([command]) => command === "rm"), [["rm", finished.address]]);
+    assert.equal(removed, 0);
+    assert.deepEqual(readdirSync(root).filter(name => name.includes(".launch.json")), []);
+
+    hc.set([]);
+    await delay(0);
+    f.advance(2_000);
+    await f.runtime.processOnce();
+    await eventually(() => removed === 1 && worktreeQueue(f).length === 0, "removed the worktree after the workspace cleared");
+    assert.equal(cleanupQueue(f).length, 0);
+    assert.deepEqual(hc.read(), []);
+  });
+});
+
+test("an unidentified nameless finished terminal keeps CONSULT cleanup pending until it clears", async t => {
+  const workspace = "/fixture/unidentified-consult-exit";
+  const unknown = { address: "t42", cwd: workspace, state: "finished" as const, created_ms: 42, exit_code: 1 };
+  let runner!: ReturnType<typeof openHcRunner>;
+  let hc!: ReturnType<typeof fakeCleanupHc>;
+  let removed = 0;
+  const f = fixture(t, false, folder => {
+    hc = fakeCleanupHc(folder);
+    hc.set([unknown]);
+    hc.direct("run", { fail: true });
+    runner = openHcRunner(folder, 5_000, hc.bin);
+    return runner;
+  }, undefined, {
+    path: () => workspace, ensure: async () => {},
+    async cleanup() { removed++; return { status: "removed" }; },
+  });
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const { transactionId } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Inspect" });
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(transactionId)?.status, "completed");
+  await eventually(() => cleanupQueue(f)[0]?.attempts === 1, "queued reconciliation for the ambiguous launch");
+  const [{ terminal: name }] = cleanupQueue(f);
+  assert.ok(typeof name === "string");
+  const receipt = join(f.folder, "worker-sessions", `${name}.launch.json.receipt`);
+  assert.equal(existsSync(receipt), false);
+  assert.equal(await runner.find(name, undefined, workspace), "unknown");
+  writeFileSync(receipt, JSON.stringify({ terminal: unknown.address, workspace, transactionId, generation: 1 }));
+  chmodSync(receipt, 0o644);
+  f.advance(2_000);
+  await f.runtime.processOnce();
+  await eventually(() => cleanupQueue(f)[0]?.attempts === 2, "retained runner cleanup after the second lookup");
+  assert.equal(cleanupQueue(f).length, 1);
+  assert.deepEqual(hc.read(), [unknown]);
+  assert.equal(hc.commands().some(([command]) => command === "rm"), false);
+  assert.equal(removed, 0);
+
+  hc.set([]);
+  await delay(0);
+  f.advance(4_000);
+  await f.runtime.processOnce();
+  await eventually(() => removed === 1 && worktreeQueue(f).length === 0, "released cleanup once Herdr confirmed the workspace was clear");
+  assert.equal(cleanupQueue(f).length, 0);
+  assert.equal(hc.commands().some(([command]) => command === "rm"), false);
+  assert.equal(existsSync(receipt), false);
+});
+
+test("a child receipt survives provisional absence until Herdr publishes the fast-exiting runner", async t => {
+  for (const reopen of [false, true]) await t.test(reopen ? "reopen with a 25-hour-old receipt" : "retry without reopening", async child => {
+    const workspace = "/fixture/delayed-consult-exit";
+    const finished = { address: "t42", cwd: workspace, state: "finished" as const, created_ms: 42, exit_code: 1 };
+    let hc!: ReturnType<typeof fakeCleanupHc>;
+    let launchName = "";
+    let removed = 0;
+    const f = fixture(child, false, folder => {
+      if (!hc) {
+        hc = fakeCleanupHc(folder);
+        hc.loseLaunchAcknowledgement(finished, true, true);
+      }
+      const runner = openHcRunner(folder, 5_000, hc.bin);
+      return { ...runner, async start(input, signal) { launchName = input.name; return runner.start(input, signal); } };
+    }, undefined, {
+      path: () => workspace, ensure: async () => {},
+      async cleanup() { assert.deepEqual(hc.read(), []); removed++; return { status: "removed" }; },
+    });
+    writeFileSync(join(f.folder, "pi"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    const path = process.env.PATH;
+    process.env.PATH = `${f.folder}${delimiter}${path ?? ""}`;
+    child.after(() => { process.env.PATH = path; });
+
+    const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+    const { transactionId } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Inspect" });
+    await f.runtime.processOnce();
+    assert.equal(f.store.transaction(transactionId)?.status, "completed");
+    const receipt = join(f.folder, "worker-sessions", `${launchName}.launch.json.receipt`);
+    assert.equal(statSync(receipt).mode & 0o777, 0o600);
+    await eventually(() => cleanupQueue(f)[0]?.attempts === 1, "scheduled a retry after the first empty cleanup inventory");
+    assert.equal(existsSync(receipt), true);
+    assert.deepEqual(hc.read(), []);
+    assert.equal(removed, 0);
+
+    hc.set([finished]);
+    await delay(0);
+    if (reopen) {
+      const older = new Date(Date.now() - 25 * 60 * 60_000);
+      utimesSync(receipt, older, older);
+      f.reopen();
+      assert.equal(cleanupQueue(f)[0]?.terminalName, launchName);
+      assert.equal(existsSync(receipt), true);
+    }
+    f.advance(reopen ? 25 * 60 * 60_000 : 2_000);
+    await f.runtime.processOnce();
+    await eventually(() => removed === 1 && worktreeQueue(f).length === 0, "removed the now-visible runner and its worktree");
+    assert.deepEqual(hc.commands().filter(([command]) => command === "rm"), [["rm", finished.address]]);
+    assert.deepEqual(hc.read(), []);
+    assert.equal(cleanupQueue(f).length, 0);
+    assert.equal(existsSync(receipt), false);
+  });
+});
+
+test("an incomplete pre-launch inventory cannot identify a pre-existing nameless runner", async t => {
+  const workspace = "/fixture/incomplete-consult-inventory";
+  const older = { address: "t41", cwd: workspace, state: "finished" as const, created_ms: 41, exit_code: 1 };
+  let hc!: ReturnType<typeof fakeCleanupHc>;
+  let startResult: RunnerStart | undefined;
+  const f = fixture(t, false, folder => {
+    hc = fakeCleanupHc(folder);
+    hc.set([older]);
+    hc.direct("ls", { hideFinishedOnce: true });
+    hc.direct("run", { fail: true });
+    const runner = openHcRunner(folder, 5_000, hc.bin);
+    return { ...runner, async start(input, signal) { return startResult = await runner.start(input, signal); } };
+  }, undefined, { path: () => workspace, ensure: async () => {} });
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+  const { transactionId } = await service.dispatch(dialogueTurn(), { repository: repository.fullName, action: "CONSULT", summary: "Inspect" });
+  await f.runtime.processOnce();
+  assert.deepEqual(hc.commands().slice(0, 3).map(([command]) => command), ["ls", "run", "ls"]);
+  assert.equal(startResult, "unknown");
+  assert.equal(f.store.transaction(transactionId)?.terminal, null);
+  await eventually(() => cleanupQueue(f)[0]?.attempts === 1, "retained cleanup for identity reconciliation");
+  assert.deepEqual(hc.read(), [older]);
+  assert.equal(hc.commands().some(([command]) => command === "rm"), false);
 });
 
 test("dialogue dispatch freezes trusted context for all four gate levels", async (context) => {
@@ -4627,6 +5108,13 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.P
   assert.deepEqual(await runner.start({ ...expected, workflow: { ...expected.workflow, baseBranch: "dev" } }), { terminal: "t999", createdMs: 0 });
   launch("dev");
 
+  const parentHandoff = { transactionId: "b".repeat(64), repository: repository.fullName, phase: "Result", status: "completed" as const,
+    summary: "Handoff data </dispatch>", evidence: [{ label: "Decision", url: `https://github.com/${repository.fullName}/issues/12` }] };
+  assert.deepEqual(await runner.start({ ...expected, parentHandoff }), { terminal: "t999", createdMs: 0 });
+  const inherited = launch().args.at(-1);
+  assert.doesNotMatch(inherited, /<\/dispatch>/);
+  assert.deepEqual(JSON.parse(inherited.slice(inherited.lastIndexOf("\n\n{") + 2)).parentHandoff, parentHandoff);
+
   const trustedWorkflow = { ...expected.workflow, trustProjectResources: true };
   assert.equal(expected.tx.role, "review");
   assert.deepEqual(await runner.start({ ...expected, workflow: trustedWorkflow }), { terminal: "t999", createdMs: 0 });
@@ -4694,7 +5182,20 @@ if (directive.fail) {
   process.exit(1);
 }
 if (command === 'ls' && args.join(' ') === '--all --json') {
-  console.log(JSON.stringify({ terminals }));
+  if (directive.hideFinishedOnce) {
+    fs.unlinkSync(directiveFile);
+    console.log(JSON.stringify({ terminals: terminals.filter(entry => entry.state !== 'finished'),
+      hidden_finished: terminals.filter(entry => entry.state === 'finished').length }));
+  } else console.log(JSON.stringify({ terminals }));
+} else if (command === 'run' && directive.finished) {
+  const [node, ...childArgs] = args.slice(args.indexOf('--') + 1);
+  const { status } = require('node:child_process').spawnSync(node, childArgs, {
+    env: { ...process.env, HC_TERMINAL_ID: directive.withReceipt ? directive.finished.address : '' },
+  });
+  if (status !== directive.finished.exit_code) throw new Error('unexpected child exit');
+  if (!directive.delayVisibility) fs.writeFileSync(file + '.json', JSON.stringify([...terminals, directive.finished]));
+  if (directive.withReceipt) process.exit(1);
+  console.log('invalid launch response');
 } else {
   const index = terminals.findIndex((entry) => entry.address === args[0]);
   const entry = terminals[index];
@@ -4712,8 +5213,10 @@ if (command === 'ls' && args.join(' ') === '--all --json') {
   const set = (terminals: FakeTerminal[]) => writeFileSync(state, JSON.stringify(terminals));
   set([]);
   return { bin, set, read: () => JSON.parse(readFileSync(state, "utf8")) as FakeTerminal[],
-    direct: (command: string, directive: { fail?: boolean; vanish?: boolean; gated?: boolean }) =>
+    direct: (command: string, directive: { fail?: boolean; vanish?: boolean; gated?: boolean; hideFinishedOnce?: boolean }) =>
       writeFileSync(`${bin}.${command}.json`, JSON.stringify(directive)),
+    loseLaunchAcknowledgement: (finished: FakeTerminal, withReceipt: boolean, delayVisibility = false) =>
+      writeFileSync(`${bin}.run.json`, JSON.stringify({ finished, withReceipt, delayVisibility })),
     release: (command: string) => writeFileSync(`${bin}.${command}.release`, ""),
     commands: (): string[][] => readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
 }
@@ -4830,6 +5333,10 @@ test("hc cleanup verifies live and finished terminals before touching them", { t
   hc.set([live]);
   assert.deepEqual(await find(target.terminalName), { terminal: target.terminal, createdMs: 123 });
   assert.deepEqual(await cleanup(target, "remove-finished"), { status: "skipped" });
+  hc.set([{ ...live, state: "finished" }]);
+  assert.equal(await find(target.terminalName), "absent");
+  assert.equal(await find(target.terminalName, undefined, "/another/repo"), "absent");
+  assert.deepEqual(await find(target.terminalName, undefined, workspace), { terminal: target.terminal, createdMs: 123 });
   for (const entry of [
     { ...live, name: "durable-mismatch" }, { ...live, cwd: "/another/repo" }, { ...live, name: "external" },
     { ...live, cwd: undefined }, { ...live, cwd: "" }, { ...live, created_ms: 124 },

@@ -1,4 +1,4 @@
-import { discordRequestTitle, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
+import { consultFailurePhase, consultFailureSummary, discordRequestTitle, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { rebuildBucketLedgerIndex, type BucketCategory } from "./bucket_entries.ts";
@@ -8,9 +8,12 @@ import { truncateHandoffText, type Handoff } from "./durable_handoff.ts";
 import type { RunnerCleanupMode, RunnerCleanupObservation, RunnerCleanupTarget } from "./durable_runner.ts";
 
 // SQLite uses this identity for phase cards across daily threads. Other notice kinds keep their own slots.
+const githubConsultSlot = `json_extract(last_notice_json,'$.object.kind') = 'issue' AND EXISTS (
+  SELECT 1 FROM transactions t WHERE t.transactionId = json_extract(last_notice_json,'$.transactionId')
+  AND json_extract(t.envelope,'$.action') = 'CONSULT')`;
 const phaseSlotGroup = `json_array(json_extract(last_notice_json,'$.object.repository'), json_extract(last_notice_json,'$.object.kind'),
   CASE WHEN json_extract(last_notice_json,'$.object.kind') = 'discord_request' THEN json_extract(last_notice_json,'$.transactionId')
-    ELSE json_extract(last_notice_json,'$.object.number') END, coalesce(json_extract(last_notice_json,'$.handoff.gate'), ''))`;
+    ELSE json_extract(last_notice_json,'$.object.number') END, coalesce(json_extract(last_notice_json,'$.handoff.gate'), ''), ${githubConsultSlot})`;
 const resolveActionSlot = `UPDATE presentation_slots SET pending_sync = 1,
   last_notice_json = json_set(last_notice_json,'$.lifecycle','resolved','$.badge','已结束')`;
 const openAction = `disposition = 'action' AND json_extract(last_notice_json,'$.lifecycle') = 'open'`;
@@ -415,13 +418,28 @@ export class DurableStore {
   }
 
   activeIssue(repository: string, issueNumber: number) {
+    return this.activeObject(repository, "issue", issueNumber, false);
+  }
+
+  activeObject(repository: string, kind: "issue" | "pull_request", number: number, consult: boolean) {
+    const discordNumber = kind === "issue" ? "json_extract(envelope, '$.object.issueNumber')"
+      : "coalesce(json_extract(envelope, '$.object.pullRequestNumber'), json_extract(discord_scope, '$.pullRequestNumber'))";
     const row = this.get(`SELECT transactionId FROM transactions
-      WHERE repository = ? AND status <> 'completed' AND
-        ((object_kind = 'issue' AND object_number = ?) OR
-         (object_kind = 'discord_request' AND json_extract(envelope, '$.object.issueNumber') = ?))
+      WHERE repository = ? AND status <> 'completed' AND (json_extract(envelope, '$.action') = 'CONSULT') = ?
+        AND (? = 0 OR status <> 'waiting-human')
+        AND ((object_kind = ? AND object_number = ?) OR (object_kind = 'discord_request' AND ${discordNumber} = ?))
       ORDER BY (json_extract(envelope, '$.action') = 'EXEC') DESC, rowid LIMIT 1`,
-    repository, issueNumber, issueNumber);
+    repository, Number(consult), Number(consult), kind, number, number);
     return row ? this.transaction(String(row.transactionId)) : undefined;
+  }
+
+  reusedConsult(eventKey: string) {
+    const row = this.get("SELECT receipt FROM event_callback_receipts WHERE transactionId = 'discord-consult-reuse' AND requestId = ?", eventKey);
+    return row ? this.transaction(decode<string>(row.receipt)) : undefined;
+  }
+
+  recordConsultReuse(eventKey: string, transactionId: string) {
+    this.run("INSERT INTO event_callback_receipts VALUES ('discord-consult-reuse', ?, '{}', ?)", eventKey, JSON.stringify(transactionId));
   }
 
   supplementTarget(eventKey: string) {
@@ -488,7 +506,7 @@ export class DurableStore {
         this.queueClosedRunners(tx, "completed");
         const now = this.now();
         this.run(`INSERT INTO worktree_cleanup_queue (transactionId, workspace, reason, next_attempt_at, created_at, updated_at)
-          SELECT transactionId, workspace, 'completed', ?, ?, ? FROM transactions WHERE transactionId = ?`, now, now, now, tx.transactionId);
+          SELECT transactionId, workspace, 'completed', ?, ?, ? FROM transactions WHERE transactionId = ? AND workspace <> ''`, now, now, now, tx.transactionId);
         const invalidated = this.events.db.prepare(`UPDATE approvals SET invalidated = 'transaction_completed', version = version + 1
           WHERE transactionId = ? AND receipt IS NULL AND invalidated IS NULL RETURNING approvalId, version`).all(tx.transactionId);
         for (const { approvalId, version } of invalidated) {
@@ -600,6 +618,15 @@ export class DurableStore {
       .all(this.now(), limit) as RunnerCleanupEntry[];
   }
 
+  bindRunnerCleanup(entry: RunnerCleanupEntry, terminal: string, createdMs: number | undefined): RunnerCleanupEntry | undefined {
+    const terminalCreatedMs = createdMs ?? null;
+    if (this.run(`UPDATE OR IGNORE runner_cleanup_queue SET terminal = ?, terminalCreatedMs = ?
+      WHERE id = ? AND terminal = ? AND terminalName IS ? AND terminalCreatedMs IS ? AND mode = ? AND attempts = ?`,
+    terminal, terminalCreatedMs, entry.id, entry.terminal, entry.terminalName, entry.terminalCreatedMs, entry.mode, entry.attempts)) {
+      return { ...entry, terminal, terminalCreatedMs };
+    }
+  }
+
   runnerCleanupConflicts(entry: RunnerCleanupEntry, observed: RunnerCleanupObservation): boolean {
     const createdMs = observed.createdMs ?? null;
     const sameInstance = "terminal = ? AND (? IS NULL OR terminalCreatedMs IS NULL OR terminalCreatedMs = ?)";
@@ -667,9 +694,12 @@ export class DurableStore {
   }
 
   executionSlotAvailable(id: string, now = this.now()) {
-    const row = this.get(`SELECT count(*) AS n FROM transaction_leases
-      WHERE lease_until > ? AND counts_slot = 1 AND transactionId <> ?`, now, id)!;
-    return Number(row.n) < this.maxConcurrent;
+    const row = this.get(`SELECT count(*) AS n, count(*) FILTER (WHERE json_extract(t.envelope, '$.action') = 'CONSULT') AS consults,
+      (SELECT json_extract(envelope, '$.action') FROM transactions WHERE transactionId = ?) AS action
+      FROM transaction_leases l JOIN transactions t ON t.transactionId = l.transactionId
+      WHERE l.lease_until > ? AND l.counts_slot = 1 AND l.transactionId <> ?`, id, now, id)!;
+    return Number(row.n) < this.maxConcurrent &&
+      (row.action !== "CONSULT" || Number(row.consults) < Math.max(1, this.maxConcurrent - 1));
   }
 
   lease(tx: Target) {
@@ -770,11 +800,12 @@ export class DurableStore {
         this.blockRunnerExit(current, owner, now, reason);
         return;
       }
-      this.phase(current, "等待恢复", "waiting-human", current.summary, current.checkpoint, reason);
+      if (current.envelope.action === "CONSULT") this.completeConsultFailure(current, reason);
+      else this.phase(current, "等待恢复", "waiting-human", current.summary, current.checkpoint, reason);
     });
   }
 
-  recordRunnerExit(tx: Transaction, owner: string, exitCode?: number, blocker?: string): "deferred" | "blocked" | { exitCode: number } | undefined {
+  recordRunnerExit(tx: Transaction, owner: string, exitCode?: number, blocker?: string): "deferred" | "blocked" | "completed" | { exitCode: number } | undefined {
     return this.events.atomic(() => {
       const { transactionId: id, terminal, terminalName, generation, version } = tx;
       const now = this.now();
@@ -786,9 +817,11 @@ export class DurableStore {
       const recorded = this.recordedRunnerExit(tx);
       if (recorded) {
         if (blocker) return this.blockRunnerExit(tx, owner, now, blocker);
+        if (tx.envelope.action === "CONSULT") return this.completeConsultFailure(tx, "runner_exited");
         return { exitCode: recorded.exitCode };
       }
       if (this.effect(key)) throw new DurableError(409, "transaction_changed");
+      if (exitCode === undefined && blocker && tx.envelope.action === "CONSULT") return this.blockRunnerExit(tx, owner, now, blocker);
       if (exitCode === undefined) return;
       this.beginEffect(key, id, "runner-crash", terminalName);
 
@@ -809,6 +842,7 @@ export class DurableStore {
       const consecutiveCrashes = typeof boundVersion !== "number" || version === boundVersion ? priorStreak + 1 : 0;
       this.finishEffect(key, JSON.stringify({ exitCode, generation, version, terminal, consecutiveCrashes } satisfies RunnerCrashReceipt));
       this.queueRunnerCleanup(tx, { terminal, terminalName, terminalCreatedMs: tx.terminalCreatedMs }, "primary", "remove-finished", "runner-exit");
+      if (tx.envelope.action === "CONSULT") return this.completeConsultFailure(tx, blocker ?? "runner_exited");
       if (blocker || consecutiveCrashes >= 3) {
         return this.blockRunnerExit(tx, owner, now, blocker ??
           `runner_crash_limit: ${consecutiveCrashes} consecutive exits without progress (exit_code: ${exitCode}, terminal: ${terminal})`);
@@ -820,7 +854,30 @@ export class DurableStore {
     });
   }
 
+  completeParkedConsult(tx: Transaction) {
+    if (tx.status === "waiting-human" && tx.envelope.action === "CONSULT") {
+      // A parked worker cannot publish progress. The phase version protects against concurrent recovery.
+      this.completeConsultFailure(tx, tx.waitingReason ?? "dispatch_failed");
+    }
+  }
+
+  private completeConsultFailure(tx: Transaction, reason: string) {
+    return this.events.atomic(() => {
+      for (const effect of this.unresolvedEffects(tx.transactionId)) {
+        if (effect.kind !== "runner-launch") continue;
+        // Use the stable launch name until Herdr resolves it to an address.
+        this.queueRunnerCleanup(tx, { terminal: effect.target, terminalName: effect.target, terminalCreatedMs: null },
+          "primary", "close", "consult-launch-unknown");
+        this.finishEffect(effect.key, JSON.stringify({ status: "cleanup_queued" }));
+      }
+      const summary = consultFailureSummary(reason);
+      this.phase(tx, consultFailurePhase, "completed", summary, tx.checkpoint, null, { intent: "info", summary });
+      return "completed" as const;
+    });
+  }
+
   private blockRunnerExit(tx: Transaction, owner: string, now: number, reason: string) {
+    if (tx.envelope.action === "CONSULT") return this.completeConsultFailure(tx, reason);
     const reviewMayBeLive = !!this.get(`SELECT 1 FROM transaction_review_sessions WHERE transactionId = ? AND generation = ?
       AND sessionId <> ?`, tx.transactionId, tx.generation, tx.sessionId);
     this.settleExitLease(tx, owner, now, reviewMayBeLive);
@@ -1124,9 +1181,10 @@ export class DurableStore {
     return this.events.db.prepare(`SELECT s.* FROM presentation_slots s JOIN transactions owner
       ON owner.transactionId = json_extract(s.last_notice_json,'$.transactionId')
       WHERE s.disposition = 'recover' AND json_extract(s.last_notice_json,'$.lifecycle') = 'open'
-      AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.repository_id = owner.repository_id AND t.object_kind = owner.object_kind
-        AND t.object_number = owner.object_number AND t.status = 'waiting-human'
-        AND (owner.object_kind <> 'discord_request' OR t.transactionId = owner.transactionId))`).all() as PresentationSlot[];
+      AND ((owner.status = 'completed' AND json_extract(owner.envelope, '$.action') = 'CONSULT') OR
+        NOT EXISTS (SELECT 1 FROM transactions t WHERE t.repository_id = owner.repository_id AND t.object_kind = owner.object_kind
+          AND t.object_number = owner.object_number AND t.status = 'waiting-human'
+          AND (owner.object_kind <> 'discord_request' OR t.transactionId = owner.transactionId)))`).all() as PresentationSlot[];
   }
 
   observePresentationObject(ref: ObjectRef, state: ObjectState['state']) {
@@ -1171,11 +1229,12 @@ export class DurableStore {
     if (notice.kind === 'phase-handoff') {
       const {repository, kind, number} = notice.object;
       const gate = notice.handoff?.gate ?? '';
+      const githubConsult = kind === "issue" && !!notice.transactionId && this.transaction(notice.transactionId)?.envelope.action === "CONSULT";
       retired = this.events.db.prepare(`UPDATE presentation_slots SET pending_sync = (disposition = 'action'),
         last_notice_json = json_set(last_notice_json,'$.lifecycle','superseded','$.badge','已更新 · 见最新消息')
         WHERE channel_id = ? AND slot_key <> ? AND json_extract(last_notice_json,'$.kind') = 'phase-handoff'
-        AND ${phaseSlotGroup} = json_array(?, ?, CAST(? AS INTEGER), ?) AND json_extract(last_notice_json,'$.lifecycle') = 'open' RETURNING *`)
-        .all(slot.channel_id, slot.slot_key, repository, kind, number, gate).filter(row => row.pending_sync === 1) as PresentationSlot[];
+        AND ${phaseSlotGroup} = json_array(?, ?, CAST(? AS INTEGER), ?, CAST(? AS INTEGER)) AND json_extract(last_notice_json,'$.lifecycle') = 'open' RETURNING *`)
+        .all(slot.channel_id, slot.slot_key, repository, kind, number, gate, Number(githubConsult)).filter(row => row.pending_sync === 1) as PresentationSlot[];
       // A delayed Discord receipt can arrive after its phase changed or after GitHub reported closure.
       if (notice.disposition === 'action') {
         const closed = this.get('SELECT 1 FROM presentation_closed_objects WHERE repository = ? AND object_kind = ? AND object_number = ?', repository.toLowerCase(), kind, number);

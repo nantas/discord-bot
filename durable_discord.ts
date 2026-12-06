@@ -1,8 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { ButtonStyle, ComponentType, MessageFlags, SeparatorSpacingSize, TextInputStyle, Routes, type ModalSubmitInteraction, type ChatInputCommandInteraction, type APIActionRowComponent, type APIButtonComponentWithCustomId,
   type APIMessage, type ButtonInteraction, type Client, type InteractionDeferReplyOptions, type REST } from "discord.js";
-import { conciseText, discordRequestTitle, plainText, noticeDisposition, noticeSummary, notifySummary, objectLabel, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
-import { truncateHandoffText } from "./durable_handoff.ts";
+import { conciseText, consultFailurePhase, discordRequestTitle, plainText, noticeDisposition, noticeSummary, notifySummary, objectLabel, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
+import { projectHandoffContext, truncateHandoffText, type Handoff } from "./durable_handoff.ts";
 import type { Workflow } from "./event_router.ts";
 import { stableKey } from "./event_router.ts";
 import type { NativeConfig } from "./native_config.ts";
@@ -365,7 +365,10 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     if (store.effect(key)?.receipt && !store.pendingPresentation(key)) return;
     const plan = store.stagePresentation(key, destinationId, JSON.stringify(notice));
     notice = JSON.parse(plan.notice_json) as HumanNotice;
-    const slotKind = createdIssue ? "issue-created" : notice.kind === "phase-handoff" ? `progress:${notice.handoff?.gate ?? ""}` : notice.kind;
+    const githubConsult = notice.object.kind === "issue" && notice.transactionId &&
+      store.transaction(notice.transactionId)?.envelope.action === "CONSULT";
+    const progress = githubConsult ? "consult-progress" : "progress";
+    const slotKind = createdIssue ? "issue-created" : notice.kind === "phase-handoff" ? `${progress}:${notice.handoff?.gate ?? ""}` : notice.kind;
     let retired: PresentationSlot[] = [];
     async function deliver(target: string) {
       const slotKey = stableKey(target, notice.object.repository, notice.object.kind,
@@ -476,8 +479,10 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     },
     async resolveBlocker(slot, signal) {
       const previous = JSON.parse(slot.last_notice_json) as HumanNotice;
-      const notice: HumanNotice = {...previous, disposition: "fyi", lifecycle: "resolved", badge: "阻塞已恢复",
-        summary: "该对象的事务已解除阻塞。", handoff: undefined, waitingReason: undefined};
+      const tx = previous.transactionId ? store.transaction(previous.transactionId) : undefined;
+      const consultFailed = tx?.envelope.action === "CONSULT" && tx.status === "completed" && tx.phase === consultFailurePhase;
+      const notice: HumanNotice = {...previous, disposition: "fyi", lifecycle: "resolved", badge: consultFailed ? "咨询已结束" : "阻塞已恢复",
+        summary: consultFailed ? tx.summary : "该对象的事务已解除阻塞。", handoff: undefined, waitingReason: undefined};
       const key = `blocker-resolved:${slot.slot_key}:${slot.message_id}:${slot.digest}`;
       const sanitizeText = (value: string) => sanitizeControlPlaneText(value, knownSecrets());
       const content = sanitizeText(noticeSummary(notice));
@@ -632,7 +637,8 @@ export function discordPresentationPort(client: Pick<Client, "rest" | "user">): 
   };
 }
 
-export function resolveReplyTargetContext(store: DurableStore, channel: string, message: string, allowedRepos: readonly string[]) {
+export function resolveReplyTargetContext(store: DurableStore, channel: string, message: string, allowedRepos: readonly string[],
+  secrets: BucketSecrets = () => []) {
   const db = store.events.db;
   const slots = db.prepare(`SELECT last_notice_json FROM presentation_slots s
     WHERE s.thread_id = ? AND s.message_id = ? AND EXISTS (
@@ -667,14 +673,19 @@ export function resolveReplyTargetContext(store: DurableStore, channel: string, 
     ))) ORDER BY h.created_at DESC, h.rowid DESC LIMIT 2`).all(tx.transactionId, notice.phase ?? null,
       notice.handoffKey ?? null, notice.handoffKey ?? null, channel, message) : [];
   const handoff = handoffs.length === 1 ? handoffs[0] : undefined;
+  const target = tx?.envelope.object;
   return {
     cardKind: notice.kind, lifecycle: notice.lifecycle, repository,
     object: { kind: notice.object.kind, number: notice.object.number, title: tx ? tx.objectTitle ?? null : notice.object.title },
-    transaction: tx && { id: tx.transactionId, status: tx.status, phase: tx.phase },
+    transaction: tx && { id: tx.transactionId, status: tx.status, phase: tx.phase, action: tx.envelope.action,
+      ...(target?.kind === "discord_request" && {
+        ...(target.issueNumber !== undefined && { issueNumber: target.issueNumber }),
+        ...(target.pullRequestNumber !== undefined && { pullRequestNumber: target.pullRequestNumber }),
+      }) },
     approval: approval && { status: approval.invalidated ? "invalidated" : approval.receipt ? "resolved" : "pending",
       decision: approval.receipt?.decision, question: approval.question },
     handoff: handoff && { status: handoff.status, phase: handoff.phase,
-      summary: (JSON.parse(String(handoff.handoff)) as { summary: string }).summary },
+      ...projectHandoffContext(JSON.parse(String(handoff.handoff)) as Handoff, secrets()) },
   };
 }
 

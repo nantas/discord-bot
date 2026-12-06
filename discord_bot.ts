@@ -201,7 +201,7 @@ async function main() {
     dialogueEventsPath = join(state.directory, "events.sqlite3");
     dialogueSecrets = controlPlaneSecrets;
     // openNativeState holds the process lock, so a successor can adopt the same lease owner.
-    const runtime = durable = new DurableRuntime({ bus: eventBus, store, config, readObject, owner: `native:${config.instance.relay.consumerId}`,
+    const runtime = durable = new DurableRuntime({ bus: eventBus, store, config, readObject, secrets: controlPlaneSecrets, owner: `native:${config.instance.relay.consumerId}`,
       async readRepositoryId(workflow, signal) {
         const response = await githubFetcher(`https://api.github.com/repos/${workflow.repository}`, { signal });
         if (!response.ok) {
