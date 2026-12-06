@@ -2,6 +2,7 @@ import { withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 import { cancelGitHubBody, fetchGitHubResponse, githubHeaders, githubText, readGitHubJson, type GitHubRestOptions } from "./github_rest.ts";
+import { readIssueContractHash } from "./issue_contract.ts";
 
 const outputByteLimit = 24 * 1024;
 const filePageSize = 10;
@@ -46,7 +47,9 @@ const issueListParameters = {
   ...listParameters,
   properties: {
     ...listProperties,
+    label: { type: "string", minLength: 1, maxLength: 100 },
     labels: { type: "array", maxItems: 10, items: { type: "string", minLength: 1, maxLength: 100 } },
+    stage: { type: "string", minLength: 1, maxLength: 100, description: "筛选当前页中组织 Stage 字段精确匹配的 Issue。" },
     includeStage: { type: "boolean", description: "默认读取工作流配置的组织 Stage 字段，可设为 false 跳过。" },
   },
 };
@@ -57,11 +60,11 @@ const descriptions = {
   read_github_body: "分段读取 Issue 或 PR 脱敏后的正文，不查询 Stage。使用返回的 nextOffset 继续读取。",
   list_issue_comments: "分页读取 Issue 或 PR 的讨论评论（不含行内审查评论）。如有输出裁剪，可减小 perPage 重新分页。",
   list_pull_request_files: `读取指定 GitHub Pull Request 的变更文件清单和统计，限首屏 ${filePageSize} 个文件，省略补丁和完整 diff。`,
-  list_issues: "分页查询 GitHub Issue，支持按状态和标签筛选，返回已配置的组织 Stage 字段。",
+  list_issues: "分页查询 GitHub Issue，支持按状态、标签和已配置的组织 Stage 筛选，返回可用的工作流契约哈希。",
   list_pull_requests: "分页查询 GitHub Pull Request，支持按状态筛选，返回草稿状态和标签。",
 };
 type ToolName = keyof typeof descriptions;
-type ListArgs = { repo: string; state: "open" | "closed" | "all"; page: number; perPage: number; labels?: string[]; includeStage?: boolean };
+type ListArgs = { repo: string; state: "open" | "closed" | "all"; page: number; perPage: number; labels?: string[]; includeStage?: boolean; stage?: string };
 type ObjectArgs = { repo: string; number: number };
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -98,10 +101,11 @@ function parseArguments(args: unknown, parameters: typeof objectParameters | typ
     }
     return object;
   }
-  const { state = "open", page = 1, perPage = 20, labels, includeStage } = arg;
+  const { state = "open", page = 1, perPage = 20, label, labels = label === undefined ? undefined : [label], includeStage, stage } = arg;
   if ((state !== "open" && state !== "closed" && state !== "all") || !boundedInteger(page, 100) || !boundedInteger(perPage, 30)
-    || (includeStage !== undefined && typeof includeStage !== "boolean")) {
-    throw new Error("请提供有效的状态、分页参数或 Stage 查询选项。");
+    || (includeStage !== undefined && typeof includeStage !== "boolean") || (label !== undefined && arg.labels !== undefined)
+    || (stage !== undefined && (typeof stage !== "string" || !stage.trim() || stage.length > 100 || /\p{Cc}/u.test(stage) || includeStage === false))) {
+    throw new Error("请提供有效的状态、标签、分页参数或 Stage 查询选项。");
   }
   let parsedLabels: string[] | undefined;
   if (labels !== undefined) {
@@ -115,7 +119,8 @@ function parseArguments(args: unknown, parameters: typeof objectParameters | typ
     }
   }
   return { repo: repo.toLowerCase(), state, page, perPage,
-    ...(parsedLabels !== undefined && { labels: parsedLabels }), ...(includeStage !== undefined && { includeStage }) };
+    ...(parsedLabels !== undefined && { labels: parsedLabels }), ...(includeStage !== undefined && { includeStage }),
+    ...(stage !== undefined && { stage: stage.trim() }) };
 }
 
 function toolResult(text: string, isError = false) {
@@ -292,19 +297,22 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
 
   function projectList(list: NonNullable<ReturnType<typeof validateList>>, args: ListArgs, isIssue: boolean, response: Response,
     base: string, stages: Awaited<ReturnType<typeof readStages>> | undefined, text: ProjectText) {
-    const { repo, state, page, perPage, labels } = args;
+    const { repo, state, page, perPage, labels, stage: stageFilter } = args;
     const { length, filteredPullRequests } = list;
     const items = [];
     for (const [index, item] of list.items.entries()) {
+      const stage = stages?.values[index];
+      if (stageFilter !== undefined && stage !== stageFilter) continue;
       const summary = itemSummary(item, base, !isIssue, text);
       if (!summary) return;
-      const stage = stages?.values[index];
-      items.push({ ...summary, stage: stage === null ? null : text(stage, 100) });
+      items.push({ ...summary, stage: stage === null ? null : text(stage, 100),
+        ...(isIssue && { contractHash: text(readIssueContractHash(item.raw.body), 64) }) });
     }
     return {
       repo, url: `${base}/${isIssue ? "issues" : "pulls"}`, state, page, perPage,
       pagination: pagination(hasNextPage(response) || length > perPage, length, perPage),
       ...(isIssue && { filteredPullRequests }), ...(labels?.length && { labels: labels.map(label => text(label, 100)) }),
+      ...(stageFilter !== undefined && { stageFilter: text(stageFilter, 100), ...(!stages && { stageStatus: "unconfigured" }) }),
       ...(stages && { stageField: text(stages.field, stages.field.length), stagesTruncated: stages.stagesTruncated,
         stageUnavailableCount: stages.stageUnavailableCount }), items,
     };
@@ -320,6 +328,7 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
       return { kind: isPull ? "pull_request" : "issue", ...summary, ...body,
         ...(body.bodyTruncated && { nextBodyOffset: body.body.length }),
         merged: name === "get_pull_request" ? item.raw.merged : undefined,
+        ...(!isPull && { issueType: text(record(item.raw.type)?.name, 100), contractHash: text(readIssueContractHash(item.raw.body), 64) }),
         ...(hasStage && (stage === undefined ? { stageStatus: "unavailable" } : { stage: stage === null ? null : text(stage, 100) })),
       };
     }, activeSecrets);

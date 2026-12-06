@@ -43,7 +43,7 @@ type CallbackEvidence = { ref?: ObjectRef; live?: Transaction["observed"]; versi
 function issueDraft(data: Record<string, unknown>): IssueDraftBinding {
   const value = jsonObject(data.draft);
   const targetRepository = text(data.targetRepository).toLowerCase();
-  if (!isRepositoryName(targetRepository) || !value || Object.keys(value).some(key => !["title", "body", "labels"].includes(key))) return bad();
+  if (!isRepositoryName(targetRepository) || !value || Object.keys(value).some(key => !["title", "body", "labels", "initialStage"].includes(key))) return bad();
   const title = text(value.title, 256).normalize("NFC").trim();
   const body = text(value.body, 48 * 1024).normalize("NFC").replace(/\r\n?/g, "\n").trim();
   if (/[\r\n\p{Cc}]/u.test(title)) return bad();
@@ -51,7 +51,9 @@ function issueDraft(data: Record<string, unknown>): IssueDraftBinding {
   if (inputLabels !== undefined && (!Array.isArray(inputLabels) || inputLabels.length > 50)) return bad();
   const labels = [...new Set((inputLabels ?? []).map(label => text(label, 50).normalize("NFC").trim()))].sort();
   if (labels.some(label => /\p{Cc}/u.test(label))) return bad();
-  const draft = { title, body, ...(labels.length ? { labels } : {}) };
+  const initialStage = value.initialStage === undefined ? undefined : text(value.initialStage, 64);
+  if (initialStage !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(initialStage)) return bad();
+  const draft = { title, body, ...(labels.length ? { labels } : {}), ...(initialStage !== undefined && { initialStage }) };
   return { targetRepository, draft, draftHash: createHash("sha256").update(canonical(draft)).digest("hex") };
 }
 
@@ -61,14 +63,24 @@ function approvalScope(data: Record<string, unknown>, tx: Transaction) {
     if (data.draft !== undefined || data.targetRepository !== undefined) return bad();
     return scope;
   }
-  if (scope === "issue-create" && tx.role === "execution") return scope;
+  if (scope === "issue-create" && tx.role === tx.envelope.role && (tx.role === "execution" || tx.role === "review")) return scope;
   return bad();
 }
 
 async function verify(runtime: DurableRuntime, scope: Scope, tx: Transaction, data: Record<string, unknown>): Promise<CallbackEvidence> {
   const signal = AbortSignal.timeout(8_000);
-  if (tx.envelope.action === "CONSULT" && (scope === "approvals" || scope === "phase" && data.effect !== undefined)) {
-    throw new DurableError(403, "consult_read_only");
+  if (tx.envelope.action === "CONSULT") {
+    if (scope === "approvals" && data.scope !== "issue-create") throw new DurableError(403, "consult_read_only");
+    if (scope === "phase" && data.effect !== undefined) {
+      const effect = jsonObject(data.effect);
+      const prefix = `work:${tx.transactionId}:`;
+      if (typeof effect?.key !== "string" || !effect.key.startsWith(prefix)) throw new DurableError(403, "consult_read_only");
+      const issueCreation = /^issue-create(?::([a-f0-9]{64}))?$/.exec(effect.key.slice(prefix.length));
+      const settling = effect.receipt !== undefined && runtime.store.effect(effect.key)?.transactionId === tx.transactionId;
+      if (!issueCreation || !settling && !runtime.store.canRegisterIssueCreation(tx, issueCreation[1])) {
+        throw new DurableError(403, "consult_read_only");
+      }
+    }
   }
   if (scope === "phase" && data.review !== undefined) {
     if (data.handoff !== undefined) return bad();
@@ -90,7 +102,8 @@ async function verify(runtime: DurableRuntime, scope: Scope, tx: Transaction, da
       issue = issueDraft(data);
       runtime.assertIssueTarget(tx, issue.targetRepository);
     }
-    return { live: await runtime.approvalState(tx, signal), version: tx.version, handoff, question, issue };
+    // The feedback draft authorizes creating a separate Issue, independently of the source object lifecycle.
+    return { live: issue ? tx.observed : await runtime.approvalState(tx, signal), version: tx.version, handoff, question, issue };
   }
   if (scope !== "subscriptions" || data.operation !== "register") return {};
   if (!isGitHubRef(tx.ref)) throw new DurableError(403, "subscription_object_out_of_scope");

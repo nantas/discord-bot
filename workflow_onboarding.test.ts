@@ -64,12 +64,12 @@ test("all 48 checked-in Issue matrix cells return the documented action, route c
   const { primaryWorkflow, primaryRevision } = fixture(context);
   const stages = [null, "draft", "ready", "in-progress", "in-review", "acceptance", "done", "dropped"];
   const expected = [
-    ["type:design-feedback", "CONSULT CONSULT EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
-    ["type:design-proposal", "CONSULT CONSULT EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
+    ["type:design-feedback", "CONSULT NOTIFY EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
+    ["type:design-proposal", "CONSULT NOTIFY EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
     ["type:requirement", "NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY CONSULT NOTIFY NOTIFY"],
-    ["type:tooling", "CONSULT CONSULT EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
+    ["type:tooling", "CONSULT NOTIFY EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
     ["type:test", "NOTIFY NOTIFY EXEC NOTIFY NOTIFY NOTIFY NOTIFY NOTIFY"],
-    ["type:work-package", "SILENT SILENT SILENT SILENT SILENT SILENT NOTIFY NOTIFY"],
+    ["type:work-package", "CONSULT NOTIFY EXEC SILENT SILENT SILENT NOTIFY NOTIFY"],
   ] as const;
   type IssueAction = Exclude<keyof Workflow["actions"], "REVIEW">;
   assert.deepEqual(primaryWorkflow.issue.stageKeys, stages.map((stage) => stage ?? "(空)"));
@@ -151,7 +151,6 @@ test("two independent workflows share one control plane with distinct routing, D
   assert.notEqual(f.primaryRevision, f.sandboxRevision);
   assert.deepEqual(f.sandboxWorkflow, { ...f.sandbox, allowedIssueTargetRepos: [sandboxRepo.fullName], configRevision: f.sandboxRevision });
   const plane = controlPlane(f);
-  // The exact same labels and stage select different matrix actions in the two repositories.
   const labeled = { ...issueState, labels: ["type:tooling", "lab/experiment"], stage: "draft" };
   const unlabeled = { ...issueState, stage: "draft" };
   const verified = { ...labeled, stage: "verified" };
@@ -161,6 +160,7 @@ test("two independent workflows share one control plane with distinct routing, D
     { repository: primaryRepo, number: 2, state: unlabeled },
     { repository: sandboxRepo, number: 2, state: unlabeled },
     { repository: sandboxRepo, number: 3, state: verified },
+    { repository: primaryRepo, number: 3, state: { ...labeled, stage: null } },
   ];
   for (const [index, { repository, number, state }] of cases.entries()) {
     plane.add({ sequence: index + 1, deliveryId: `issue-${index + 1}`, receivedAt: updatedAt, repository,
@@ -168,24 +168,28 @@ test("two independent workflows share one control plane with distinct routing, D
   }
   await plane.consume();
   assert.deepEqual(plane.routes.map(({ ref, decision }) => [ref.repository.fullName, ref.object.number, decision.action]), [
-    [primaryRepo.fullName, 1, "CONSULT"], [sandboxRepo.fullName, 1, "EXEC"], [primaryRepo.fullName, 2, "NOTIFY"],
-    [sandboxRepo.fullName, 2, "CONSULT"], [sandboxRepo.fullName, 3, "NOTIFY"],
+    [primaryRepo.fullName, 1, "NOTIFY"], [sandboxRepo.fullName, 1, "EXEC"], [primaryRepo.fullName, 2, "NOTIFY"],
+    [sandboxRepo.fullName, 2, "CONSULT"], [sandboxRepo.fullName, 3, "NOTIFY"], [primaryRepo.fullName, 3, "CONSULT"],
   ]);
   assert.deepEqual(routeIssue(f.sandboxWorkflow, { ...labeled, stage: null }), {
     action: "SILENT", description: f.sandbox.actions.SILENT,
     route: { configRevision: f.sandboxRevision, matchKind: "matrix", issueType: "lab/experiment", issueStage: "untriaged" },
   });
   assert.deepEqual(plane.sends.map(({ channel, content }) => [channel, content.split("\n")[0].trim()]), [
+    [primaryChannel, `仅知会 · ${primaryRepo.fullName}#1`],
     [primaryChannel, `仅知会 · ${primaryRepo.fullName}#2`],
     [sandboxChannel, `仅知会 · ${sandboxRepo.fullName}#3`],
   ]);
 
-  const [primary, sandbox, primaryFallback, sandboxFallback, sandboxNotify] = plane.routes;
+  const [primaryNotify, sandbox, primaryFallback, sandboxFallback, sandboxNotify, primary] = plane.routes;
+  assert.deepEqual(primaryNotify.decision.route, { configRevision: f.primaryRevision, matchKind: "matrix",
+    issueType: "type:tooling", issueStage: "draft" });
+  assert.equal(primaryNotify.envelope, undefined);
   assert.equal(primaryFallback.envelope, undefined);
   assert.equal(sandboxNotify.envelope, undefined);
   for (const [intent, action, description, route] of [
     [primary, "CONSULT", f.primaryWorkflow.actions.CONSULT,
-      { configRevision: f.primaryRevision, matchKind: "matrix", issueType: "type:tooling", issueStage: "draft" }],
+      { configRevision: f.primaryRevision, matchKind: "matrix", issueType: "type:tooling", issueStage: "(空)" }],
     [sandbox, "EXEC", "Reproduce the lab result.",
       { configRevision: f.sandboxRevision, matchKind: "matrix", issueType: "lab/experiment", issueStage: "draft" }],
     [sandboxFallback, "CONSULT", "Inspect the field report.",
@@ -278,6 +282,7 @@ test("control-plane production TypeScript contains no dwbonk or hardpixel reposi
     "durable_store.ts", "durable_discord.ts", "discord_bot.ts"]) assert.ok(files.includes(entry), `missing static scan target ${entry}`);
   for (const file of files) {
     const path = join(root, file);
-    assert.doesNotMatch(readFileSync(path, "utf8"), /dwbonk|hardpixel/i, `${relative(root, path)} contains a repository-specific literal`);
+    const source = readFileSync(path, "utf8");
+    assert.doesNotMatch(source, /dwbonk|hardpixel/i, `${relative(root, path)} contains a repository-specific literal`);
   }
 });

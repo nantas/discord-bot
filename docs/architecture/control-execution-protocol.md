@@ -42,10 +42,11 @@
           "properties": {
             "kind": {"enum": ["issue", "pull_request"]},
             "number": {"type": "integer", "minimum": 1},
-            "headSha": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+            "headSha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "contractHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
           },
           "if": {"properties": {"kind": {"const": "pull_request"}}},
-          "then": {"required": ["headSha"]},
+          "then": {"required": ["headSha"], "not": {"required": ["contractHash"]}},
           "else": {"not": {"required": ["headSha"]}}
         },
         {
@@ -158,9 +159,9 @@
 }
 ```
 
-首次派发固化 `route.configRevision`（单仓配置内容摘要）与 `description`。Issue 的 `route.issueStage` 记录实际选用的配置列。`matchKind: "matrix"` 记录命中行的非空 `issueType`，省略 `fallbackReason`。`matchKind: "fallback"` 则写 `issueType: null`，并用 `fallbackReason` 固化缺失主标签、冲突主标签、未知主标签或未知阶段。动作须与冻结配置的所选单元一致。PR 路由和 Discord 对话请求的 `route` 只记录配置摘要。重试复用同一信封。实时标签、状态及冻结范围变化用于复核资格。原依据失效时暂停并升级，新工作须重新授权和派发，已选剧本保持绑定。
+首次派发固化 `route.configRevision`（单仓配置内容摘要）与 `description`。Issue 的 `route.issueStage` 记录实际选用的配置列。读取到有效契约头时，`object.contractHash` 固化当时声明的 64 位小写摘要。没有有效契约头时省略该字段。`matchKind: "matrix"` 记录命中行的非空 `issueType`，省略 `fallbackReason`。`matchKind: "fallback"` 则写 `issueType: null`，并用 `fallbackReason` 固化缺失主标签、冲突主标签、未知主标签或未知阶段。动作须与冻结配置的所选单元一致。PR 路由和 Discord 对话请求的 `route` 只记录配置摘要。重试复用同一信封。实时标签、状态及冻结范围变化用于复核资格。原依据失效时暂停并升级，新工作须重新授权和派发，已选剧本保持绑定。
 
-`repository-policy` 的证据指向配置版本和已核验事实。它覆盖既定范围内的只读核查、独立审查，以及经目标仓审批组验证的 Discord `EXEC` 请求。经审批门放行的信封使用 `approval`，证据指向控制面持久化的批准收据。GitHub webhook 自动路由的 Issue `EXEC` 只选定写路径。实际写入前执行端独立回源核验 Issue 仍为 `open`、执行阶段合法、冻结范围完整，以及存在有权人对该 Issue 与范围的 Discord 或 GitHub 批准收据。首次领工还须核对 `ready` 和审批绑定的冻结范围版本。证据缺失、失效、关单或开闭与字段冲突均阻断写入并等待或升级。需要补批时使用 `escalate`，持久记录 `approval` 证据后从原事务继续。`CONSULT` 只读，不修改工作树、Issue 或 PR，由控制面呈现分析结果。`REVIEW` 可用审查身份发布绑定审查 SHA 的原生 review。对话的 `REVIEW` 如需发布原生 review，同样须先核验目标 PR 和当前 head 并取得既有发布登记。
+`repository-policy` 的证据指向配置版本和已核验事实。它覆盖既定范围内的只读核查、独立审查，以及经目标仓审批组验证的 Discord `EXEC` 请求。经审批门放行的信封使用 `approval`，证据指向控制面持久化的批准收据。GitHub webhook 自动路由的 Issue `EXEC` 只选定写路径。实际写入前，执行端独立回源核验 Issue 仍为 `open`、执行阶段合法、冻结范围完整，且满足目标仓的写入授权。目标仓领域协议可将有权人在 GitHub 设置 `stage=ready` 作为对可校验冻结契约的开工授权。按该规则首次领工时，执行端核对冻结的 `route.issueStage` 与实时阶段均为 `ready`、派发的 `object.contractHash` 与线上 `contract_hash` 声明一致，并用目标仓工具重新校验冻结契约，无需重复发开工审批卡。沿用显式审批的工作流仍须核验有权人的 Discord 或 GitHub 批准收据及其绑定范围。证据缺失、失效、关单或开闭与字段冲突均阻断写入并等待或升级。需要补批时使用 `escalate`，持久记录 `approval` 证据后从原事务继续。`CONSULT` 的主任务是只读分析，由控制面呈现结果。交付后如需新建工作流反馈 Issue，须单独获得草案批准。`REVIEW` 可用审查身份发布绑定审查 SHA 的原生 review。对话的 `REVIEW` 如需发布原生 review，同样须先核验目标 PR 和当前 head 并取得既有发布登记。
 
 ## 对话派发与审批门禁
 
@@ -180,13 +181,25 @@
 
 回复咨询卡追问时，`resolveReplyTargetContext` 投影带字节上限的脱敏交接，包括标题、摘要、下一步、选项及可引用的证据链接。续派 `CONSULT` 或转 `EXEC`、`ISSUE_CREATE` 时可传 `parentTransactionId`。已有 Issue 的 `issueNumber` 只用于 `CONSULT` 和 `EXEC`。`ISSUE_CREATE` 通过 `parentTransactionId` 继承交接，可指定 `targetRepository` 起草新 Issue。工具的 `pullRequestNumber` 只用于 `CONSULT` 和 `REVIEW`。控制面核对该 ID 指向频道授权仓内有可继承上下文的事务。对象编号和前序事务 ID 参与派发去重。启动 runner 时读取前序事务按版本确定的最新 `phase_handoffs`，缺少交接时使用事务摘要。脱敏结果以 `parentHandoff` 注入派发数据或现有 `EXEC` 的补充投递，沿用新动作本身的审批门禁。
 
-Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-create"`）提交，携带 `targetRepository`、完整草案和卡片预览所需的 `Handoff`。控制面用提出建单请求的工作流 `allowedIssueTargetRepos` 校验目标仓。转派时保留该请求来源和目标授权，禁止借转派扩大范围。控制面规范化草案并固化哈希、目标、版本及当前事务绑定，生成带预览的橙色卡。人类可以批准、拒绝或从显式审批入口回复修改意见。修改后重新提交草案和哈希，旧批准不能授权新内容。只有显式批准后控制面才把绑定目标及草案哈希的收据交回 repo Agent。Agent 校验收据并对账外部写入，创建获批的 Issue，再通过 `Handoff.evidence` 返回真实 URL。 [#34 决策](https://github.com/nantas/discord-bot/issues/34#issuecomment-7434108496)
+Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-create"`）提交，携带 `targetRepository`、完整草案和卡片预览所需的 `Handoff`。控制面用提出建单请求的工作流 `allowedIssueTargetRepos` 校验目标仓。转派时保留该请求来源和目标授权，禁止借转派扩大范围。控制面规范化草案并固化哈希、目标、版本及当前事务绑定，生成带预览的橙色卡。人类可以批准、拒绝或从显式审批入口回复修改意见。修改后重新提交草案和哈希，旧批准不能授权新内容。只有显式批准后控制面才把绑定目标及草案哈希的收据交回 repo Agent。Agent 校验收据并对账外部写入，创建获批的 Issue，再通过 `Handoff.evidence` 返回真实 URL。草案可携带 `initialStage`，允许 1–64 个 ASCII 字母、数字、下划线或连字符，且首字符须为字母或数字。该字段进入草案哈希、审批卡及批准收据。省略该字段的草案沿用原哈希格式。 [#34 决策](https://github.com/nantas/discord-bot/issues/34#issuecomment-7434108496)
 
-`ISSUE_CREATE` 的完成交接须携带与同一事务及代际的有效草案批准收据一致的唯一 `https://github.com/<owner>/<repo>/issues/<number>`。收到 Discord 呈现回执且持久化卡片时，控制面为该消息登记规范仓名和 Issue 编号。Reply 根据实际频道和消息 ID 读取映射，校验新建 Issue 所属仓仍在当前频道 `allowedRepos` 内。对话在处理明确的补充或修订请求时使用该仓和编号，工具层复核 Reply 目标与派发参数。 [#53](https://github.com/nantas/discord-bot/issues/53)
+`execution` 和 `review` 主会话均可在 `EXEC`、`CONSULT` 或 `REVIEW` 主交付完成后提交反馈草案。反馈审批绑定当前事务、配置、目标仓和草案，源 Issue 或 PR 的生命周期变化不改变该草案的授权范围。批准、拒绝或修改意见都投递给原会话。批准后由该会话用原角色的 GitHub App 身份建单。拒绝后原会话跳过建单，照常提交 `completed` 和主交付。`CONSULT` 主会话只能就反馈草案申请 `issue-create` 审批。该会话登记建单副作用时须使用 `work:<transactionId>:issue-create`，也可加 `:<approvalId>` 绑定具体批准。登记新副作用须有当前代际已消费且仍有效的批准收据。收到修改意见时先确认接收，再用新请求 ID 提交修改后的草案，直到收到决议。
+
+完成回调提交同一批准目标仓的 Issue URL（`https://github.com/owner/repo/issues/123`）时，控制面把该事务、Issue 编号、批准 ID 和时间写入 `issue_origin_links`，可按事务或 Issue 反查。控制面优先按 `work:<transactionId>:issue-create:<approvalId>` 已结算副作用收据精确绑定批准与 Issue。收据的规范 URL 须属于批准的目标仓，且出现在完成交接证据中。同仓仍有且仅有一个未匹配的候选编号时，对没有对应建单收据的有效批准按最新到最旧回退匹配。旧草案被新草案替换或 runner 换代时，原写入授权失效。原会话已经持久确认收到批准决定时，该收据仍可用于来源关联。证据应只包含一个可归属的目标 Issue URL，原事务的 GitHub Issue 不计入候选。该索引记录 Agent 回报的证据，无需 GitHub 对象订阅。
+
+`ISSUE_CREATE` 的完成交接须携带按来源索引的同一规则匹配已消费批准收据的唯一 `https://github.com/<owner>/<repo>/issues/<number>`。收到 Discord 呈现回执且持久化卡片时，控制面为该消息登记规范仓名和 Issue 编号。Reply 根据实际频道和消息 ID 读取映射，校验新建 Issue 所属仓仍在当前频道 `allowedRepos` 内。对话在处理明确的补充或修订请求时使用该仓和编号，工具层复核 Reply 目标与派发参数。 [#53](https://github.com/nantas/discord-bot/issues/53)
 
 带 Issue 编号的 `EXEC` 在一次 SQLite 提交中检查同仓、同编号的未完成非 `CONSULT` 事务并登记结果。命中时返回目标事务 ID 和 `EXEC` 动作，优先汇入已有 `EXEC`，由目标事务的主会话接收。审批组成员的补充直接入持久投递队列。其他成员收到绑定该目标事务、代际及补充范围的橙卡，仅显式批准才入队。单条补充审批独立于原事务当前阶段的审批。原事务完成或换代会使尚待批准的提案失效。如果目标事务还在等待首次派发审批，控制面返回可重试错误 `issue_dispatch_pending_approval`，补充请求可在原审批处理后重新提交。未命中时沿表中的 `EXEC` 门禁派发目标仓 Lead。随后到达的同 Issue GitHub `EXEC` 路由保留待处理状态，在 Discord 事务结束后按实时对象重新校验。
 
 已放行的补充复用 `event-delivery` 消息，`supplement` 字段携带冻结的 Discord `EXEC` 信封。工作仓按 `deliveryRequestId` 去重，并在持久接收后用 `/v1/callbacks/deliveries/ack` 确认。控制面在投递前复核当前授权、目标仓和会话绑定。原事务须确认待投递的补充后才能提交完成。补充给工作仓提供新的请求范围，既有事务的动作、写入门禁和人工权限仍由原信封和目标仓剧本约束。
+
+### Discord 工单查询
+
+`get_issue` 查询实时标签、可用的原生 `issueType` 和组织 `stage`。`list_issues` 支持 `state`（默认 `open`）、单个 `label` 或已有的 `labels` 列表，以及页码和每页条数。配置了组织阶段字段的仓库可以用 `stage` 精确筛选当前页。查询复用频道仓库白名单和回合配额。人类可打开返回的 GitHub Issue 链接修改阶段。
+
+派发和查询共用同一契约头读取规则。唯一的 v1 契约头须在正文顶部，前面可有空行、成对的 `pi-agent-turn` 与 `pi-provenance` 来源标记，以及紧随来源标记的授权引用横幅。来源注释内可有普通尖括号，闭合符须位于行尾且内容中不得有注释界符。扫描整篇正文时跳过行内代码、围栏及缩进代码块，包括引用块内的代码。正文或引用中出现第二个契约头时省略 `contractHash`。
+
+契约头可用 `<!-- contract:v1`，也可在 `contract` 前加小写短横线标识作为前缀。开头、字段和闭合行均从行首开始，每个字段用冒号加一个空格分隔。`kind` 是小写标识，须以字母开头，其余字符可用小写字母、数字或短横线。`base_sha` 与 `contract_hash` 分别为 40 位和 64 位小写十六进制。可选 `source_ref` 非空且独占一行，允许普通尖括号，禁止 `<!--` 和 `-->`。字段顺序不限，重复或未知字段会使契约头无效。控制面读取声明的哈希，执行端按目标仓协议回源重算。
 
 ## 通用人机交接数据结构（`Handoff` v1.1）
 
@@ -276,7 +289,7 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 | `/v1/callbacks/subscriptions` | `operation=register` 提供 `eventActions`，可明确指定由事务覆盖的 `object`。执行会话可登记 GitHub 时间线证实与其 Issue 关联的同仓 PR。`operation=unregister` 提供自己的 `subscriptionId`、`reason` 与 `evidenceRef`。 | 登记订阅及激活序号，或冻结匹配窗口并返回撤销收据。 |
 | `/v1/callbacks/phase` | `version`、`phase`、`status`、`summary`，可带 `checkpoint`、`heartbeat`、`effect`、已持久接收的 `approvalRequestId` 和可选 `handoff`。审查会话可单独提交 `review`，含 `operation`（`claim`、`begin` 或 `receipt`）、PR `number`、`headSha`，确认时带 `reviewId`。 | 比较当前版本后更新事务与台账，或访问按仓 ID、PR 与 SHA 共享的审查登记。若携带 `handoff`，在同一 SQLite 原子事务中登记待呈现记录（幂等键 `phase-handoff:<tx>:<version>`）并由控制面送达 Discord。终结前须处理待确认的副作用及审批。 |
 | `/v1/callbacks/deliveries/ack` | `deliveryId`、`eventKey` 及原投递 `deliveryRequestId` 均须匹配发往该角色、会话与代际的投递。主会话可单独提供 `approvalRequestId` 确认审批决定或撤销通知，包括等待另一项审批期间。 | 仅确认指定投递并返回接收收据。 |
-| `/v1/callbacks/approvals` | `scope`（`work`、`pr-review` 或 `issue-create`），以及 `question` 或 `handoff`（至少提供其一；同时提供时 `question` 保留，`handoff` 完整落库；仅提供 `handoff` 时 `question` 取 `handoff.question ?? handoff.summary`，上限 1,500 字符）。`pr-review` 允许正式 GitHub review 参与当前 PR 决定。`issue-create` 另须提供目标仓及完整草案，并绑定规范化草案哈希。 | 原子持久化 `approvalId`、版本及可选 `handoff`，进入 `waiting-approval` 并向 Discord 呈现交互控件。 |
+| `/v1/callbacks/approvals` | `scope`（`work`、`pr-review` 或 `issue-create`），以及 `question` 或 `handoff`（至少提供其一；同时提供时 `question` 保留，`handoff` 完整落库；仅提供 `handoff` 时 `question` 取 `handoff.question ?? handoff.summary`，上限 1,500 字符）。`pr-review` 允许正式 GitHub review 参与当前 PR 决定。`issue-create` 限 `execution` 或 `review` 主会话，须提供 `handoff`、目标仓及完整草案（可含 `initialStage`），并绑定规范化草案哈希。 | 原子持久化 `approvalId`、版本及可选 `handoff`，进入 `waiting-approval` 并向 Discord 呈现交互控件。 |
 | `/v1/callbacks/heartbeat` | 当前事务、角色、会话与代际。 | 有效运行绑定续租并返回 `directive: "continue"`。停靠或终结返回 `leaseUntil: null`、`directive: "shutdown"`。 |
 
 `phase` 可以显式提交 `waiting-external` 或 `waiting-human`。前者等待已订阅事件，后者必须提交 `waitingReason` 与 `handoff`。已撤销绑定返回 `401 invalid_capability`。会话包装器收到 `shutdown`、`409` 或已撤销能力时终止子 Pi。
@@ -300,9 +313,9 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 
 GitHub 原生动作经 Webhook、`relay/` 和 EventBus 进入本机。正式 PR review 对 `pr-review` 范围表达批准或拒绝，控制面回读 review ID、当前 SHA、提交时间、`githubUserIds` 和人类身份。PR 合并、关闭以及 Issue Stage 或生命周期变化用于收敛已失效的审批依据。GitHub 评论继续按订阅规则投递，正文没有审批指令语义。审批回读与订阅直投独立推进。
 
-为兜底 Webhook 偶发超时丢投递，控制面对待决审批按所属仓库的 `reconcileSeconds` 周期回读实时对象与生命周期。对象消失、关闭、合并或冻结依据变化时原子记录失效，已合并 PR 记为 `pr_merged`。`pr-review` 范围在对象仍开放且非 draft 时分页回读当前 `headSha` 的有权人类正式 review，按 `(submittedAt, reviewId)` 升序逐条复核，使用与 Webhook 相同的证据。轮询仅在事务仍为 `waiting-approval`、审批无收据且未失效、审批版本及审批和事务代际均与本轮快照一致时原子写入。任一条件失效后，本轮在远端读取返回时立即停止，不再读取后续候选，也不追加 `duplicate` 或 `conflict` 审计。实际迟到的 GitHub Webhook 仍按下述实时答复规则处理和审计。
+为兜底 Webhook 偶发超时丢投递，控制面对待决审批按所属仓库的 `reconcileSeconds` 周期回读实时对象与生命周期。绑定源对象生命周期的审批在对象消失、关闭、合并或冻结依据变化时原子记录失效，已合并 PR 记为 `pr_merged`。反馈草案审批核对事务版本、目标仓授权与冻结草案，独立于源 Issue 或 PR 的生命周期。`pr-review` 范围在对象仍开放且非 draft 时分页回读当前 `headSha` 的有权人类正式 review，按 `(submittedAt, reviewId)` 升序逐条复核，使用与 Webhook 相同的证据。轮询仅在事务仍为 `waiting-approval`、审批无收据且未失效、审批版本及审批和事务代际均与本轮快照一致时原子写入。任一条件失效后，本轮在远端读取返回时立即停止，不再读取后续候选，也不追加 `duplicate` 或 `conflict` 审计。实际迟到的 GitHub Webhook 仍按下述实时答复规则处理和审计。
 
-两个入口在同一事务中对同一 `approvalId` 比较待决状态及版本后写入批准或拒绝，保存渠道、原始证据和已校验主体。第一个有效决定生效，重复同结论返回原收据，冲突返回已生效结果并留审计记录。审批没有固定到期时间或定时催办。收到授权答复时回读活跃事务与冻结范围。已有 GitHub 对象时回读当前对象，核验适用的 SHA、生命周期轮次和 Stage。对话派发与 Issue 草案审批核验对应的冻结请求、配置和版本。绑定依据变化后须取得新审批。审批消费收据、业务状态推进和后续投递意图一次持久提交。若决定已提交而推进前崩溃，重启重读未消费决定并推进原事务一次。每次发送未确认的审批决定前，控制面复核当前代际、授权主体和冻结依据，有 GitHub 对象或 review 时同时核验其当前状态。GitHub 撤销 review 或对象变化时保留原决定收据，以另一稳定请求 ID 发送 `approval-invalidation`，由 `supersedesRequestId` 指向原投递。工作仓持久接收后使用 Phase 回调确认。审批不授予工作仓执行合并、直推 `main`/`dev` 或打 tag 的能力。
+两个入口在同一事务中对同一 `approvalId` 比较待决状态及版本后写入批准或拒绝，保存渠道、原始证据和已校验主体。第一个有效决定生效，重复同结论返回原收据，冲突返回已生效结果并留审计记录。审批没有固定到期时间或定时催办。收到授权答复时回读活跃事务与冻结范围。审批绑定 GitHub 对象时回读当前对象，核验适用的 SHA、生命周期轮次和 Stage。对话派发与 Issue 草案审批核验对应的冻结请求、配置和版本。绑定依据变化后须取得新审批。审批消费收据、业务状态推进和后续投递意图一次持久提交。若决定已提交而推进前崩溃，重启重读未消费决定并推进原事务一次。每次发送未确认的审批决定前，控制面复核当前代际、授权主体和冻结依据，绑定 GitHub 对象或 review 时同时核验其当前状态。GitHub 撤销 review 或对象变化时保留原决定收据，以另一稳定请求 ID 发送 `approval-invalidation`，由 `supersedesRequestId` 指向原投递。工作仓持久接收后使用 Phase 回调确认。审批不授予工作仓执行合并、直推 `main`/`dev` 或打 tag 的能力。
 
 ## 单事务串行与故障恢复
 

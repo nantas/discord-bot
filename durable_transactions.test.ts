@@ -4273,6 +4273,11 @@ test("issue-create callback delivers approval only for the current normalized dr
   const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: "c".repeat(40) }), () => []);
   const { transactionId: id } = await service.dispatch({ ...dialogueTurn(), channelId: "81" }, { repository: repository.fullName, targetRepository: sibling,
     action: "ISSUE_CREATE", summary: "Draft an issue. Include all the original context." });
+  // Simulate reopening an events database that predates the additive origin index.
+  f.bus.store.db.exec("DROP TABLE issue_origin_links");
+  f.reopen();
+  assert.equal(f.store.transaction(id)?.status, "queued");
+  assert.deepEqual(f.store.issueOrigins({ originTxId: id }), []);
   await f.runtime.processOnce();
   const token = f.launches.at(-1)!.token;
   const post = await http(context, f);
@@ -4313,20 +4318,273 @@ test("issue-create callback delivers approval only for the current normalized dr
   assert.deepEqual([editMapping.channel_id, editMapping.thread_id], ["81", null]);
   assert.equal((f.messages.at(-1)?.message.receipt as { issueCreate?: unknown }).issueCreate, undefined);
   await assert.rejects(f.runtime.discordReply(first.body.approvalId, 1, actor, { decision: "approve", evidence: "old-click" }), /approval_decision_conflict/);
-  const revised = await post("approvals", id, f.launches.at(-1)!.token, { ...input, requestId: "draft-2", draft: { ...draft, title: "Revised title" } });
+  const revisedToken = f.launches.at(-1)!.token;
+  const unchanged = await post("approvals", id, revisedToken, { ...input, requestId: "draft-unchanged" });
+  assert.deepEqual(unchanged, { status: 409, body: { error: "issue_draft_unchanged" } });
+  const unsafe = await post("approvals", id, revisedToken, { ...input, requestId: "draft-invalid", draft: { ...draft, initialStage: "draft\nready" } });
+  assert.equal(unsafe.status, 400);
+  const revised = await post("approvals", id, revisedToken, { ...input, requestId: "draft-2", draft: { ...draft, initialStage: "draft" } });
   assert.equal(revised.status, 200);
-  assert.notEqual(revised.body.draftHash, hash);
+  const revisedHash = createHash("sha256").update('{"body":"First line\\nSecond line","initialStage":"draft","labels":["bug","feature"],"title":"First title"}').digest("hex");
+  assert.equal(revised.body.draftHash, revisedHash);
+  await f.runtime.processOnce();
+  assert.match(JSON.stringify(cards.at(-1)), /初始阶段 draft/);
   const approval = f.store.approval(revised.body.approvalId)!;
   await f.runtime.discordReply(approval.approvalId, approval.version, actor, { decision: "approve", evidence: "approved-revision" });
   await f.runtime.processOnce();
   const last = f.messages.at(-1)?.message;
   assert.equal(last?.scope, "issue-create");
   assert.deepEqual((last?.receipt as { issueCreate?: unknown }).issueCreate, { approvalId: approval.approvalId, transactionId: id,
-    generation: approval.generation, version: approval.binding!.transactionVersion, targetRepository: sibling, draftHash: revised.body.draftHash });
+    generation: approval.generation, version: approval.binding!.transactionVersion, targetRepository: sibling,
+    draftHash: revised.body.draftHash, initialStage: "draft" });
   const newer = await post("approvals", id, f.launches.at(-1)!.token, { ...input, requestId: "draft-3", draft: { ...draft, title: "New direction" } });
   assert.equal(newer.status, 200);
   assert.equal(f.store.approval(approval.approvalId)?.invalidated, "issue_draft_superseded");
+  await f.runtime.discordReply(newer.body.approvalId, 1, actor, { decision: "approve", evidence: "approved-newer" });
+  await f.runtime.processOnce();
+  const completionToken = f.launches.at(-1)!.token;
+  const subscribed = await post("subscriptions", id, completionToken, { requestId: "subscribe-created", operation: "register",
+    object: { kind: "issue", number: 211 }, eventActions: [{ event: "issues", actions: ["closed"] }] });
+  assert.deepEqual(subscribed, { status: 403, body: { error: "subscription_object_out_of_scope" } });
+  for (const [index, { message }] of f.messages.entries()) {
+    if (message.type !== "approval-decision" && message.type !== "approval-invalidation") continue;
+    const ack = await post("deliveries/ack", id, completionToken, { requestId: `ack-issue-approval-${index}`, approvalRequestId: message.requestId });
+    assert.equal(ack.status, 200, JSON.stringify(ack.body));
+  }
+  const issueUrl = `https://github.com/${sibling}/issues/211`;
+  const completion = { requestId: "complete-issue-create", status: "completed", phase: "Issue created", summary: "Approved draft created",
+    version: f.store.transaction(id)!.version,
+    handoff: { summary: "Created the issue", evidence: [
+      { label: "Created Issue", url: issueUrl }, { label: "Duplicate evidence", url: issueUrl },
+      { label: "Foreign Issue", url: `https://github.com/${extra}/issues/8` },
+      { label: "PR", url: `https://github.com/${sibling}/pull/9` },
+      { label: "External host", url: `https://github.com.example/${sibling}/issues/10` },
+      { label: "Issue comment", url: `https://github.com/${sibling}/issues/11#issuecomment-8` },
+    ] } };
+  const completed = await post("phase", id, completionToken, completion);
+  assert.equal(completed.status, 200, JSON.stringify(completed.body));
+  assert.deepEqual(await post("phase", id, completionToken, completion), completed);
+  const link = { originTxId: id, targetRepository: sibling, issueNumber: 211, approvalId: newer.body.approvalId, createdAt: f.now };
+  assert.deepEqual(f.store.issueOrigins({ originTxId: id }), [link]);
+  f.reopen();
+  assert.equal(f.store.transaction(id)?.status, "completed");
+  assert.deepEqual(f.store.issueOrigins({ targetRepository: sibling.toUpperCase(), issueNumber: 211 }), [link]);
+  assert.deepEqual(f.store.issueOrigins({ targetRepository: extra, issueNumber: 8 }), []);
   assert.equal(f.reads, 0, "Discord approvals never query a synthetic GitHub object number");
+});
+
+for (const scenario of ["runner generation change", "later rejection of the same draft", "later rejection of a superseding draft",
+  "later approval of an unused superseding draft"] as const) {
+  test(`issue origin retains the acknowledged approval after ${scenario}`, async context => {
+    const f = fixture(context);
+    const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);
+    const { transactionId: id } = await service.dispatch(dialogueTurn(), { repository: repository.fullName,
+      action: "ISSUE_CREATE", summary: "Prepare an Issue" });
+    await f.runtime.processOnce();
+    const token = f.launches.at(-1)!.token;
+    const post = await http(context, f);
+    const input = { scope: "issue-create", targetRepository: repository.fullName,
+      draft: { title: "Report a workflow issue", body: "Details of the workflow issue", initialStage: "draft" }, handoff: { summary: "Review the feedback draft" } };
+    const first = await post("approvals", id, token, { ...input, requestId: "first-draft" });
+    assert.equal(first.status, 200);
+    await f.runtime.discordReply(first.body.approvalId, first.body.version, actor, { decision: "approve", evidence: "first-approved" });
+    await f.runtime.processOnce();
+    const resumedToken = f.launches.at(-1)!.token;
+    const delivery = f.messages.at(-1)!.message;
+    assert.equal(delivery.approvalId, first.body.approvalId);
+    assert.equal(delivery.generation, 1);
+    const secondApproved = scenario === "later approval of an unused superseding draft";
+    const issueUrl = `https://github.com/${repository.fullName}/issues/73`;
+    const effect = { key: `work:${id}:issue-create:${first.body.approvalId}`, target: repository.fullName };
+    if (secondApproved) {
+      const intent = await post("phase", id, resumedToken, { requestId: "first-intent", approvalRequestId: delivery.requestId,
+        version: f.store.transaction(id)!.version, status: "running", phase: "Creating Issue", summary: "Creating the first draft", effect });
+      assert.equal(intent.status, 200, JSON.stringify(intent.body));
+    }
+    const checkpoint = await post("phase", id, resumedToken, { requestId: "checkpoint", approvalRequestId: delivery.requestId,
+      version: f.store.transaction(id)!.version, status: "running", phase: "Issue created", summary: "Issue created", checkpoint: "created-issue-73",
+      ...(secondApproved && { effect: { ...effect, receipt: issueUrl } }) });
+    assert.equal(checkpoint.status, 200);
+
+    if (scenario === "runner generation change") {
+      f.probe = "exited";
+      f.session = false;
+      await f.runtime.processOnce();
+      assert.equal(f.store.transaction(id)?.status, "queued");
+      f.advance(5_000);
+      await f.runtime.processOnce();
+      assert.equal(f.store.transaction(id)?.generation, 2);
+      assert.equal(f.store.transaction(id)?.checkpoint, "created-issue-73");
+      assert.equal(f.store.approval(first.body.approvalId)?.invalidated, "transaction_generation_changed");
+      assert.equal(f.launches.length, 3);
+    } else {
+      const superseded = secondApproved || scenario === "later rejection of a superseding draft";
+      const draft = superseded ? { ...input.draft, title: "Report a different workflow issue" } : input.draft;
+      const later = await post("approvals", id, resumedToken, { ...input, draft, requestId: "later-draft" });
+      assert.equal(later.status, 200);
+      assert.notEqual(later.body.approvalId, first.body.approvalId);
+      if (superseded) {
+        assert.notEqual(later.body.draftHash, first.body.draftHash);
+      } else {
+        assert.equal(later.body.draftHash, first.body.draftHash);
+      }
+      const decision = secondApproved ? "approve" : "reject";
+      await f.runtime.discordReply(later.body.approvalId, later.body.version, actor, { decision, evidence: `later-${decision}` });
+      await f.runtime.processOnce();
+      const laterToken = f.launches.at(-1)!.token;
+      if (superseded) {
+        const revoked = f.messages.find(({ message }) => message.type === "approval-invalidation" &&
+          message.approvalId === first.body.approvalId)?.message;
+        assert.ok(revoked);
+        const ack = await post("deliveries/ack", id, laterToken, { requestId: "ack-invalidation", approvalRequestId: revoked.requestId });
+        assert.equal(ack.status, 200);
+      }
+      const laterDelivery = f.messages.findLast(({ message }) => message.type === "approval-decision")!.message;
+      assert.equal(laterDelivery.approvalId, later.body.approvalId);
+      assert.equal((laterDelivery.receipt as { decision: string }).decision, decision);
+      const ack = await post("deliveries/ack", id, laterToken, { requestId: "ack-later-decision", approvalRequestId: laterDelivery.requestId });
+      assert.equal(ack.status, 200);
+      assert.equal(f.store.approval(first.body.approvalId)?.invalidated, superseded ? "issue_draft_superseded" : null);
+    }
+
+    const finished = await post("phase", id, f.launches.at(-1)!.token, { requestId: "completed", version: f.store.transaction(id)!.version,
+      status: "completed", phase: "Delivery complete", summary: "Completed delivery", handoff: { summary: "Feedback Issue created",
+        evidence: [{ label: "Created Issue", url: issueUrl }] } });
+    assert.equal(finished.status, 200, JSON.stringify(finished.body));
+    assert.deepEqual(f.store.completedIssue(f.store.transaction(id)!, f.store.phaseHandoff(id)!),
+      { repository: repository.fullName, issueNumber: 73 });
+    assert.deepEqual(f.store.issueOrigins({ targetRepository: repository.fullName, issueNumber: 73 }), [
+      { originTxId: id, targetRepository: repository.fullName, issueNumber: 73, approvalId: first.body.approvalId, createdAt: f.now },
+    ]);
+  });
+}
+
+test("issue-create approval card shows the initial stage with fifty maximum-length labels", async context => {
+  const discord = fakeDiscord();
+  const cards: ReturnType<typeof renderNoticePayload>[] = [];
+  const f = fixture(context, false, undefined, (store, config) => createDurablePresentation(store, config, {
+    ...discord.port,
+    async send(channel, message, nonce, signal) {
+      if (message.card?.notice.kind === "approval") cards.push(renderNoticePayload(message));
+      return discord.port.send(channel, message, nonce, signal);
+    },
+  }));
+  const { id, token } = await f.launch();
+  const post = await http(context, f);
+  const labels = Array.from({ length: 50 }, (_, index) => `label-${String(index).padStart(2, "0")}`.padEnd(50, "x"));
+  const approval = await post("approvals", id, token, { requestId: "approval", scope: "issue-create", targetRepository: repository.fullName,
+    draft: { title: "Feedback with many labels", body: "Details of the workflow issue", labels, initialStage: "draft" },
+    handoff: { summary: "Review the feedback draft" } });
+  assert.equal(approval.status, 200);
+  await f.runtime.processOnce();
+  assert.equal(cards.length, 1);
+  const card = JSON.stringify(cards[0]);
+  assert.match(card, /"accent_color":16096779/);
+  assert.match(card, /标题 Feedback with many labels\\n初始阶段 draft\\n标签 label-00/);
+  assert.doesNotMatch(card, /label-49/);
+});
+
+test("delivery feedback approval wakes the same execution or review session and permits normal completion", async context => {
+  for (const action of ["CONSULT", "EXEC", "REVIEW"] as const) {
+    for (const decision of ["approve", "reject"] as const) await context.test(`${action} ${decision}`, async child => {
+      const f = fixture(child);
+      const reviewing = action === "REVIEW";
+      const role = reviewing ? "review" : "execution";
+      const ref = reviewing ? pr : issue;
+      if (action === "CONSULT") f.issue = consultIssueState;
+      const { id, token } = await f.launch(ref);
+      const initial = f.store.transaction(id)!;
+      assert.equal(initial.envelope.action, action);
+      assert.equal(initial.role, role);
+      assert.equal(f.launches[0].ghProfile, reviewing ? "grok-bot" : "local-agent");
+      const post = await http(child, f);
+      const delivered = await post("phase", id, token, { requestId: "delivered", version: initial.version,
+        status: "running", phase: "Main task delivered", summary: "Main result is ready", checkpoint: "main-result" });
+      assert.equal(delivered.status, 200);
+      // A PR can merge between delivery and opening the feedback approval.
+      if (reviewing) f.pr = { ...prState, state: "closed", merged: true, closedAt: time };
+      const input = { scope: "issue-create", targetRepository: repository.fullName,
+        draft: { title: "Workflow feedback", body: "A workflow issue found during delivery", labels: ["type:tooling"], initialStage: "draft" },
+        handoff: { summary: "The main result is ready. This feedback needs its own issue." } };
+      const denied = await post("approvals", id, token, { ...input, requestId: "wrong-target", targetRepository: "sandbox/denied" });
+      assert.deepEqual(denied, { status: 403, body: { error: "issue_target_not_allowed" } });
+      let opened = await post("approvals", id, token, { ...input, requestId: "initial-feedback" });
+      assert.equal(opened.status, 200, JSON.stringify(opened.body));
+      assert.equal(f.store.transaction(id)?.status, "waiting-approval");
+      assert.equal(counted(f), 0);
+      assert.ok(cleanupQueue(f).some(entry => entry.terminal === initial.terminal && entry.mode === "close"));
+      const reads = f.reads;
+      f.runtime.queueGitHubEvent({ ...ref, event: reviewing ? "pull_request" : "issues", action: "closed", deliveryId: "source-closed",
+        receivedAt: time, updatedAt: time }, ref);
+      await f.runtime.processOnce();
+      assert.equal(f.store.transaction(id)?.status, "waiting-approval");
+      assert.equal(f.store.approval(opened.body.approvalId)?.invalidated, null);
+      assert.equal(f.reads, reads);
+      if (reviewing && decision === "approve") {
+        await f.runtime.discordReply(opened.body.approvalId, opened.body.version, actor,
+          { decision: "reply", evidence: "revise-feedback", reason: "Clarify the feedback" });
+        await f.runtime.processOnce();
+        const revision = f.messages.at(-1)!;
+        const revisionLaunch = f.launches.at(-1)!;
+        assert.equal(revision.terminal, revisionLaunch.name);
+        assert.equal(revisionLaunch.resume, true);
+        assert.equal(revisionLaunch.tx.piSession, initial.piSession);
+        assert.equal(revision.message.sessionId, initial.sessionId);
+        assert.equal((revision.message.receipt as { decision: string }).decision, "reply");
+        assert.equal((await post("deliveries/ack", id, revisionLaunch.token, { requestId: "ack-revision", approvalRequestId: revision.message.requestId })).status, 200);
+        const revised = await post("approvals", id, revisionLaunch.token, { ...input, requestId: "revised-feedback",
+          draft: { ...input.draft, body: "Updated feedback with more context" } });
+        assert.equal(revised.status, 200);
+        assert.notEqual(revised.body.draftHash, opened.body.draftHash);
+        opened = revised;
+      }
+      const reply = await f.runtime.discordReply(opened.body.approvalId, opened.body.version, actor, { decision, evidence: `feedback-${decision}` });
+      assert.equal(reply.decision, decision);
+      if (decision === "approve") {
+        assert.equal(reply.issueCreate?.targetRepository, repository.fullName);
+        assert.equal(reply.issueCreate?.draftHash, opened.body.draftHash);
+        assert.equal(reply.issueCreate?.initialStage, "draft");
+      } else assert.equal(reply.issueCreate, undefined);
+      await f.runtime.processOnce();
+      const wake = f.messages.at(-1)!;
+      const resumed = f.launches.at(-1)!;
+      assert.notEqual(wake.terminal, initial.terminalName);
+      assert.equal(wake.terminal, resumed.name);
+      assert.equal(resumed.resume, true);
+      assert.equal(resumed.tx.piSession, initial.piSession);
+      assert.equal(resumed.ghProfile, f.launches[0].ghProfile);
+      assert.equal(wake.message.type, "approval-decision");
+      assert.equal(wake.message.scope, "issue-create");
+      assert.equal(wake.message.role, role);
+      assert.equal(wake.message.sessionId, initial.sessionId);
+      assert.equal(wake.message.generation, initial.generation);
+      assert.deepEqual(wake.message.receipt, reply);
+      assert.equal(f.launches.length, reviewing && decision === "approve" ? 3 : 2);
+      const current = f.store.transaction(id)!;
+      assert.equal(current.status, "running");
+      assert.equal(current.checkpoint, "main-result");
+      const issueUrl = `https://github.com/${repository.fullName}/issues/70`;
+      const effect = { key: `work:${id}:issue-create:${opened.body.approvalId}`, target: repository.fullName };
+      if (action === "CONSULT") {
+        const progress = { version: current.version, status: "running", phase: "Issue creation", summary: "Recording write intent",
+          approvalRequestId: wake.message.requestId };
+        const wrongEffect = await post("phase", id, resumed.token, { ...progress, requestId: "wrong-effect",
+          effect: { ...effect, key: `work:${id}:edit-source` } });
+        assert.deepEqual(wrongEffect, { status: 403, body: { error: "consult_read_only" } });
+        const createEffect = await post("phase", id, resumed.token, { ...progress, requestId: "create-effect", effect });
+        if (decision === "approve") assert.equal(createEffect.status, 200, JSON.stringify(createEffect.body));
+        else assert.deepEqual(createEffect, { status: 403, body: { error: "consult_read_only" } });
+      }
+      const handoff = { summary: "Main result delivered", evidence: [{ label: decision === "approve" ? "Created Issue" : "Related Issue", url: issueUrl }] };
+      const complete = await post("phase", id, resumed.token, { requestId: "complete", version: f.store.transaction(id)!.version,
+        status: "completed", phase: "Delivery complete", summary: handoff.summary, handoff, approvalRequestId: wake.message.requestId,
+        ...(action === "CONSULT" && decision === "approve" && { effect: { ...effect, receipt: issueUrl } }) });
+      assert.equal(complete.status, 200, JSON.stringify(complete.body));
+      assert.deepEqual(f.store.phaseHandoff(id)?.handoff, handoff);
+      assert.equal(f.store.transaction(id)?.status, "completed");
+      assert.deepEqual(f.store.issueOrigins({ originTxId: id }).map(link => link.approvalId), decision === "approve" ? [opened.body.approvalId] : []);
+    });
+  }
 });
 
 test("legacy Discord mappings and pending worker approvals survive repeat migrations", context => {
@@ -5486,19 +5744,27 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.P
   assert.deepEqual(await runner.start({ ...expected, workflow: trustedWorkflow }), { terminal: "t999", createdMs: 0 });
   launch();
 
+  const contractHash = "ab".repeat(32);
+  f.issue = { ...issueState, stage: "ready", labels: ["type:tooling"], contractHash };
   await f.launch(issue, "dispatch-execution");
+  assert.equal(f.launches.at(-1)!.tx.envelope.action, "EXEC");
   const execution = f.launches.at(-1)!;
   assert.equal(execution.tx.role, "execution");
   for (const trustProjectResources of [undefined, false, true]) {
     const workflow = { ...execution.workflow, trustProjectResources };
     assert.deepEqual(await runner.start({ ...execution, workflow }), { terminal: "t999", createdMs: 0 });
     const result = launch(undefined, execution.name, trustProjectResources === true);
+    const prompt = result.args.at(-1);
+    const dispatch = JSON.parse(prompt.slice(prompt.lastIndexOf("\n\n{") + 2));
+    assert.deepEqual(dispatch.envelope.object, { ...issue.object, contractHash });
     if (trustProjectResources === true) {
       const transcript = join(result.args[1], `trusted_${execution.tx.piSession}.jsonl`);
       writeFileSync(transcript, JSON.stringify({ type: "session", version: 3, id: execution.tx.piSession,
         cwd: execution.tx.workspace, timestamp: time }) + "\n");
       assert.deepEqual(await runner.start({ ...execution, workflow, resume: true }), { terminal: "t999", createdMs: 0 });
-      assert.equal(launch(undefined, execution.name, true).args[2], "--session");
+      const resumedExecution = launch(undefined, execution.name, true);
+      assert.equal(resumedExecution.args[2], "--session");
+      assert.match(resumedExecution.args.at(-1), new RegExp(`"contractHash": "${contractHash}"`));
     }
   }
   const legacy = { ...execution.tx, workspace: join(f.folder, ".durable-worktrees", execution.tx.transactionId) };
