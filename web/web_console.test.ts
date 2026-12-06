@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createContext, Script } from "node:vm";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -84,8 +85,8 @@ function temporaryDirectory(t: TestContext) {
   return directory;
 }
 
-async function consoleFixture(t: TestContext, stateDir: string, options: Partial<WebConsoleOptions> = {}) {
-  const server = await startWebConsole({ stateDir, statePath: join(stateDir, "discord-ask.sqlite3"),
+async function consoleFixture(t: TestContext, stateDir: string, options: Partial<WebConsoleOptions> = {}, start = startWebConsole) {
+  const server = await start({ stateDir, statePath: join(stateDir, "discord-ask.sqlite3"),
     requireViewerAuth: true, viewerSecret: viewer, operatorSecret: operator, now: () => time, pollIntervalMs: 60_000,
     renderPage: renderWebConsolePage, ...options, host: "127.0.0.1", port: 0 });
   t.after(server.close);
@@ -339,6 +340,43 @@ async function collectPages<Item>(web: ConsoleFixture, path: string, headers: He
   } while (cursor !== null);
   return { pages, items: pages.flatMap((page) => page.items) };
 }
+
+test("snapshot reports checkout or the release pinned at Web console startup", async t => {
+  const stateDir = temporaryDirectory(t);
+  const checkout = await consoleFixture(t, stateDir, { requireViewerAuth: false });
+  const checkoutSnapshot = await readJson<{ runtime: unknown }>(checkout, snapshotPath, {});
+  assert.deepEqual(checkoutSnapshot.runtime, { mode: "checkout", releaseId: null, sha: null, shortSha: null,
+    builtAt: null, sourceRef: null, lockfileSha256: null });
+
+  const dist = temporaryDirectory(t);
+  const releases = ["a", "b"].map(character => {
+    const releaseId = `${character.repeat(12)}-20261209T102030000Z`;
+    const root = join(dist, "releases", releaseId);
+    mkdirSync(join(root, "web"), { recursive: true });
+    const metadata = { releaseId, sha: character.repeat(40), shortSha: character.repeat(12),
+      builtAt: "2026-12-09T10:20:30.000Z", sourceRef: "origin/main", lockfileSha256: "f".repeat(64) };
+    writeFileSync(join(root, "release.json"), JSON.stringify({ version: 1, ...metadata, nodeVersion: "v24.0.0" }));
+    copyFileSync(new URL("./server.ts", import.meta.url), join(root, "web", "server.ts"));
+    for (const name of ["web/reader.ts", "web/stream.ts", "runtime_release.ts"]) {
+      symlinkSync(fileURLToPath(new URL(`../${name}`, import.meta.url)), join(root, name));
+    }
+    return { root, metadata };
+  });
+  const [first, second] = releases;
+  const current = join(dist, "current");
+  symlinkSync(`releases/${first.metadata.releaseId}`, current);
+  const imported: typeof import("./server.ts") = await import(pathToFileURL(join(current, "web", "server.ts")).href);
+  const web = await consoleFixture(t, stateDir, { requireViewerAuth: false }, imported.startWebConsole);
+  const snapshot = () => readJson<{ runtime: unknown }>(web, snapshotPath, {});
+  assert.deepEqual((await snapshot()).runtime, { mode: "dist", ...first.metadata });
+  const next = join(dist, "next");
+  symlinkSync(`releases/${second.metadata.releaseId}`, next);
+  renameSync(next, current);
+  assert.deepEqual((await snapshot()).runtime, { mode: "dist", ...first.metadata });
+  const restarted: typeof import("./server.ts") = await import(pathToFileURL(join(second.root, "web", "server.ts")).href);
+  const replacement = await consoleFixture(t, stateDir, { requireViewerAuth: false }, restarted.startWebConsole);
+  assert.deepEqual((await readJson<{ runtime: unknown }>(replacement, snapshotPath, {})).runtime, { mode: "dist", ...second.metadata });
+});
 
 test("snapshot and paginated views expose committed SQLite and worker records with credentials redacted", async (t) => {
   const f = storeFixture(t);

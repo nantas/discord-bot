@@ -2,7 +2,9 @@
 
 ## 当前状态
 
-[#79](https://github.com/nantas/discord-bot/issues/79) 的功能分支提供 Discord `/deploy`，包含白名单预检、五分钟一次性确认、独立按需 LaunchAgent 和重启后回执。上线前由操作员按模板加载辅助 LaunchAgent，在私有实例配置中添加 `selfDeploy` 并重启实例。实机验收时核对确认的 SHA、服务新 PID 和原频道回执。 [自部署运行手册](docs/native-runtime.md#启用-discord-自部署)
+[#81](https://github.com/nantas/discord-bot/issues/81) 的实现分支已提供 dist 发布、自检和回滚 CLI，控制台快照可核对运行进程的发布版本。等待获准将本机 LaunchAgent 迁移至 `/Volumes/Shuttle/projects/durable/discord-bot-dist`，并核对新 PID、发布 SHA、日志、快照和 SSE。 [迁移步骤](docs/native-runtime.md#从开发-checkout-迁移)
+
+[#79](https://github.com/nantas/discord-bot/issues/79) 的 Discord `/deploy` 已随 PR #82 合入，#81 分支将其接入 dist 发布。经过白名单预检和五分钟一次性确认后，独立按需 LaunchAgent 构建并验证目标发布，再由 Bot 向原频道回执。迁入 dist 后，由操作员按模板加载辅助 LaunchAgent、配置 `selfDeploy` 并重启实例。实机验收核对确认 SHA、发布 SHA、服务新 PID 和原频道回执。 [自部署运行手册](docs/native-runtime.md#启用-discord-自部署)
 
 [#64](https://github.com/nantas/discord-bot/issues/64) 的修复分支将持久事务与 Herdr 终端生命周期解耦，仅运行事务占用执行槽位。控制台显示槽位与停滞明细，`e2e-verify.mjs health` 在全部执行槽位被停滞事务占满时返回不健康。上线后核对槽位占用和停滞持有者，检查未结算启动回执能否恢复绑定，再复核上线前遗留终端（如 #64 记录的 `t25y` 等）的归属与状态，按回收流程清理仍滞留的终端。 [Herdr 终端回收](docs/architecture/control-execution-protocol.md#herdr-终端回收)
 

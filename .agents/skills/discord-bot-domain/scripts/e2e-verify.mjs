@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { constants, lstat, open, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, posix, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { defaultDeployRoot, parseReleaseMetadata, readRuntimeRelease, releaseIdPattern, sourceRefPattern } from '../../../../runtime_release.ts';
+
+export { defaultDeployRoot };
 
 const checkout = fileURLToPath(new URL('../../../../', import.meta.url));
 const safeRemove = join(homedir(), '.pi/agent/skills/worktrunk-isolation/scripts/wt-safe-remove.sh');
@@ -14,6 +17,7 @@ const execute = promisify(execFile);
 const shaPattern = /^[0-9a-f]{40}$/;
 const snapshotPath = '/v1/view/snapshot';
 const eventsPath = '/v1/view/events';
+export const defaultRetain = 5;
 const defaultStdoutLog = join(homedir(), '.config/discord-bot/logs/stdout.log');
 const defaultStderrLog = join(homedir(), '.config/discord-bot/logs/stderr.log');
 const logLimit = 256 * 1024;
@@ -165,9 +169,10 @@ function consoleOrigin(baseUrl) {
   return origin;
 }
 
-function consoleClient(baseUrl, fetcher) {
+function consoleClient(baseUrl, fetcher, deadline) {
   const origin = consoleOrigin(baseUrl);
-  return async (path, signal = AbortSignal.timeout(5000)) => fetcher(new URL(path, origin), { redirect: 'error', signal });
+  return async (path, signal = AbortSignal.timeout(5000)) => fetcher(new URL(path, origin),
+    { redirect: 'error', signal: deadline ? AbortSignal.any([signal, deadline]) : signal });
 }
 
 async function responseJson(response, name) {
@@ -285,28 +290,56 @@ function slotsSummary(value) {
   return { slots: { used, limit, consultUsed: scalar(consultUsed), consultLimit: scalar(consultLimit), stalledCount, allSlotsStalled, holders }, slotWarnings };
 }
 
-export async function health({ baseUrl, label = 'com.nantas.discord-bot', repoRoot, exec = command, fetcher = fetch,
-  stdoutLog = defaultStdoutLog, stderrLog = defaultStderrLog, readLog = logTail, logSince } = {}) {
-  const get = consoleClient(baseUrl, fetcher);
+async function pathType(path) {
+  try { return await lstat(path); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
+async function currentDeployment(root) {
+  const current = join(root, 'current');
+  const invalid = error => ({ valid: false, releaseId: null, sha: null, shortSha: null, builtAt: null,
+    sourceRef: null, lockfileSha256: null, error });
+  try {
+    const link = await pathType(current);
+    if (!link) return invalid('current is missing');
+    if (!link.isSymbolicLink()) return invalid('current is not a symlink');
+    const directory = await realpath(current);
+    const rootPath = await realpath(root);
+    const id = basename(directory);
+    if (!releaseIdPattern.test(id) || directory !== join(rootPath, 'releases', id)) {
+      return invalid('current does not point to a managed release');
+    }
+    const { mode, ...release } = readRuntimeRelease(pathToFileURL(join(directory, 'release.json')));
+    return mode === 'dist' ? { valid: true, ...release } : invalid('current release metadata is missing or invalid');
+  } catch {
+    return invalid('current could not be resolved');
+  }
+}
+
+export async function health({ baseUrl, label = 'com.nantas.discord-bot', deployRoot = defaultDeployRoot, exec = command, fetcher = fetch,
+  stdoutLog = defaultStdoutLog, stderrLog = defaultStderrLog, readLog = logTail, logSince, signal } = {}) {
+  const get = consoleClient(baseUrl, fetcher, signal);
   launchTarget(label);
-  const root = await primaryCheckout(exec, repoRoot);
-  const [repo, info, snapshot, sse] = await Promise.all([
-    repoHealth(exec, root), launchInfo(exec, label), get(snapshotPath).then(response => responseJson(response, 'snapshot')), sseProbe(get),
+  const [deploy, info, snapshot, sse, logs] = await Promise.all([
+    currentDeployment(deployRoot), launchInfo(exec, label), get(snapshotPath).then(response => responseJson(response, 'snapshot')), sseProbe(get),
+    logSummary(stdoutLog, stderrLog, readLog, logSince),
   ]);
   const { state, pid, lastExitCode } = info;
-  const logs = await logSummary(stdoutLog, stderrLog, readLog, logSince);
   const { persisted, acknowledged } = object(snapshot.cursor);
   const snapshotOk = Number.isSafeInteger(persisted) && Number.isSafeInteger(acknowledged) &&
     Array.isArray(snapshot.dialogueBuckets) && Number.isSafeInteger(snapshot.transactionCounts?.total) &&
     Number.isSafeInteger(snapshot.inboxCounts?.total) && Number.isSafeInteger(snapshot.streamCursor);
   const { slots, slotWarnings } = slotsSummary(snapshot.slots);
-  const healthy = !slots?.allSlotsStalled && shaPattern.test(repo.sha) && repo.branch === 'main' && repo.clean && state === 'running' && pid > 0 &&
+  const runtime = Object.hasOwn(snapshot, 'runtime') ? fields(snapshot.runtime, ['mode', 'releaseId', 'sha', 'shortSha', 'builtAt', 'sourceRef', 'lockfileSha256']) :
+    { mode: 'unavailable_pre_rollout', releaseId: null, sha: null };
+  const runtimeMatchesDeploy = deploy.valid && runtime.mode === 'dist' && runtime.sha === deploy.sha && runtime.releaseId === deploy.releaseId;
+  const healthy = !slots?.allSlotsStalled && deploy.valid && runtimeMatchesDeploy && state === 'running' && pid > 0 &&
     lastExitCode === 0 && logs.readySeen === true && logs.logReadable.stderr && snapshotOk && sse.ok;
-  return { healthy, ...redact({ slots, slotWarnings }), repo, launchAgent: { state, pid, lastExitCode }, logs, snapshot: { status: 200, ok: snapshotOk,
-    transactionCounts: numericCounts(snapshot.transactionCounts), inboxCounts: numericCounts(snapshot.inboxCounts),
-    dialogueBucketsCount: list(snapshot.dialogueBuckets).length, cursor: { persisted: scalar(persisted), acknowledged: scalar(acknowledged),
-      lag: Number.isSafeInteger(persisted) && Number.isSafeInteger(acknowledged) ? persisted - acknowledged : null },
-    streamCursor: scalar(snapshot.streamCursor) }, sse };
+  return redact({ healthy, deploy, runtime, runtimeMatchesDeploy, slots, slotWarnings, launchAgent: { state, pid, lastExitCode }, logs,
+    snapshot: { status: 200, ok: snapshotOk, transactionCounts: numericCounts(snapshot.transactionCounts), inboxCounts: numericCounts(snapshot.inboxCounts),
+      dialogueBucketsCount: list(snapshot.dialogueBuckets).length, cursor: { persisted: scalar(persisted), acknowledged: scalar(acknowledged),
+        lag: Number.isSafeInteger(persisted) && Number.isSafeInteger(acknowledged) ? persisted - acknowledged : null },
+      streamCursor: scalar(snapshot.streamCursor) }, sse });
 }
 
 function processAlive(pid) {
@@ -314,98 +347,236 @@ function processAlive(pid) {
   catch (error) { if (error.code === 'ESRCH') return false; throw error; }
 }
 
-async function readInstallStamp(path) {
-  try { return (await readFile(path, 'utf8')).trim(); }
-  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+async function localReleases(root) {
+  const directory = join(root, 'releases');
+  const entry = await pathType(directory);
+  if (!entry) return [];
+  requireThat(entry.isDirectory(), 'releases must be a directory inside the deployment root');
+  const entries = await readdir(directory, { withFileTypes: true });
+  return entries.flatMap(entry => {
+    if (!entry.isDirectory() || !releaseIdPattern.test(entry.name)) return [];
+    const { mode, ...release } = readRuntimeRelease(pathToFileURL(join(directory, entry.name, 'release.json')));
+    return mode === 'dist' ? [release] : [];
+  }).sort((a, b) => Date.parse(b.builtAt) - Date.parse(a.builtAt) || b.releaseId.localeCompare(a.releaseId));
 }
 
-async function installedLockfileExists(path) {
-  try { return (await stat(path)).isFile(); }
-  catch (error) { if (['ENOENT', 'ENOTDIR'].includes(error.code)) return false; throw error; }
-}
-
-export async function rollout({ apply = false, baseUrl, label = 'com.nantas.discord-bot', repoRoot,
-  verifyTypecheck = false, expectedTargetSha,
-  stdoutLog = defaultStdoutLog, stderrLog = defaultStderrLog, exec = command, fetcher = fetch, readLog = logTail,
-  read = readFile, readStamp = readInstallStamp, hasInstalledLockfile = installedLockfileExists,
-  removeStamp = rm, writeStamp = writeFile, alive = processAlive, wait = delay } = {}) {
-  const target = launchTarget(label);
-  consoleOrigin(baseUrl);
-  const update = expectedTargetSha === undefined ? 'git pull --ff-only origin main' : 'fetch and fast-forward to confirmed origin/main SHA';
-  const plan = ['verify clean primary main', update, 'validate installed dependencies or run npm ci',
-    ...(verifyTypecheck ? ['npm run typecheck'] : []),
-    'request SIGTERM and wait for old PID to exit', 'kickstart if stopped', 'verify new PID and health'];
-  if (!apply) return { applied: false, label, plan };
-  const cwd = await primaryCheckout(exec, repoRoot);
-  const repo = await repoHealth(exec, cwd);
-  requireThat(repo.branch === 'main' && repo.clean, 'rollout requires a clean primary main checkout');
-  const before = await launchInfo(exec, label);
-  requireThat(before.state === 'running' && before.pid > 0, 'rollout requires a running LaunchAgent');
-  const git = gitAt(exec, cwd);
-  const lockHash = async () => createHash('sha256').update(await read(join(cwd, 'package-lock.json'))).digest('hex');
-  const beforeHash = await lockHash();
-  if (expectedTargetSha === undefined) {
-    await git(['pull', '--ff-only', 'origin', 'main'], 'fast-forward pull failed', 120_000);
+async function resolveTarget(exec, repoRoot, sourceRef, expectedSha, apply) {
+  requireThat(sourceRefPattern.test(sourceRef) && !sourceRef.includes('..') && !sourceRef.includes('//'), 'invalid source ref');
+  requireThat(expectedSha === undefined || shaPattern.test(expectedSha), '--expected-sha must be a 40-hex commit');
+  const git = gitAt(exec, repoRoot);
+  const remoteBranch = sourceRef.match(/^(?:refs\/remotes\/)?origin\/([^~^]+)$/)?.[1];
+  let sha;
+  if (remoteBranch && !apply) {
+    // Look up the branch without updating local refs during a dry run.
+    const ref = 'refs/heads/' + remoteBranch;
+    const advertised = (await git(['ls-remote', '--exit-code', '--heads', 'origin', ref], 'could not look up origin branch', 120_000)).trim();
+    const [oid, advertisedRef] = advertised.split('\t');
+    requireThat(advertisedRef === ref, 'origin did not return the requested branch');
+    sha = oid;
   } else {
-    requireThat(typeof expectedTargetSha === 'string' && shaPattern.test(expectedTargetSha), 'invalid confirmed target SHA');
-    await git(['fetch', 'origin', 'main'], 'could not fetch origin/main', 120_000);
+    const ref = remoteBranch ? 'refs/remotes/origin/' + remoteBranch : sourceRef;
+    if (remoteBranch) await git(['fetch', '--no-auto-maintenance', '--no-write-fetch-head', 'origin',
+      '+refs/heads/' + remoteBranch + ':' + ref], 'could not fetch origin branch', 120_000);
+    sha = (await git(['rev-parse', '--verify', '--end-of-options', ref + '^{commit}'], 'could not resolve target commit')).trim();
   }
-  const fetched = (await git(['rev-parse', '--verify', 'FETCH_HEAD'], 'could not inspect fetched main')).trim();
-  if (expectedTargetSha !== undefined) {
-    requireThat(fetched === expectedTargetSha, 'origin/main changed since confirmation');
-    const fresh = await repoHealth(exec, cwd);
-    requireThat(fresh.branch === 'main' && fresh.clean && fresh.sha === repo.sha, 'checkout changed during fetch');
-    await git(['merge-base', '--is-ancestor', fresh.sha, expectedTargetSha], 'confirmed target is not a fast-forward');
-    // A second network pull could select a different commit than the one just verified.
-    await git(['merge', '--ff-only', '--no-autostash', expectedTargetSha], 'fast-forward merge failed', 120_000);
+  requireThat(shaPattern.test(sha), 'target must be a 40-hex commit');
+  requireThat(expectedSha === undefined || sha === expectedSha, 'target commit does not match --expected-sha');
+  return { sha, shortSha: sha.slice(0, 12), sourceRef, expectedSha: expectedSha ?? null };
+}
+
+async function prepareRelease({ root, repoRoot, exec, target, now, verifyTypecheck }) {
+  const directories = [join(root, 'releases'), join(root, '.staging')];
+  for (const directory of directories) {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    requireThat((await lstat(directory)).isDirectory(), 'deployment storage must use real directories');
   }
-  const currentHash = await lockHash();
-  const lockfileChanged = beforeHash !== currentHash;
-  const stamp = (await git(['rev-parse', '--path-format=absolute', '--git-path', 'e2e-verify-npm-ci.sha256'],
-    'could not locate dependency installation stamp')).trim();
-  const installedLockfile = join(cwd, 'node_modules', '.package-lock.json');
-  const dependenciesInstalled = await readStamp(stamp) === currentHash && await hasInstalledLockfile(installedLockfile);
-  if (!dependenciesInstalled) {
-    await removeStamp(stamp, { force: true });
-    await checked(exec, 'npm', ['ci'], { cwd, timeout: 180_000 }, 'npm ci failed');
-    requireThat(await hasInstalledLockfile(installedLockfile), 'npm ci did not produce the installed package lockfile');
-    await writeStamp(stamp, currentHash + '\n', { flag: 'wx', mode: 0o600 });
+  const builtAt = new Date(now()).toISOString();
+  const id = target.shortSha + '-' + builtAt.replace(/[-:.]/g, '');
+  const [releases, stagingRoot] = directories;
+  let releaseId = id;
+  while (await pathType(join(releases, releaseId))) releaseId = id + '-' + randomUUID().slice(0, 8);
+  const staging = await mkdtemp(join(stagingRoot, releaseId + '-'));
+  const archive = staging + '.tar';
+  try {
+    await gitAt(exec, repoRoot)(['archive', '--format=tar', '--output=' + archive, target.sha], 'could not export target commit', 120_000);
+    await checked(exec, 'tar', ['-xf', archive, '-C', staging], {}, 'could not extract target commit');
+    const lockfile = join(staging, 'package-lock.json');
+    requireThat((await pathType(lockfile))?.isFile(), 'release is missing package-lock.json');
+    const lockfileSha256 = createHash('sha256').update(await readFile(lockfile)).digest('hex');
+    if (verifyTypecheck) {
+      await checked(exec, 'npm', ['ci'], { cwd: staging, timeout: 180_000 }, 'npm ci failed');
+      await checked(exec, 'npm', ['run', 'typecheck'], { cwd: staging, timeout: 120_000 }, 'npm run typecheck failed');
+      await checked(exec, 'npm', ['prune', '--omit=dev'], { cwd: staging, timeout: 180_000 }, 'npm prune --omit=dev failed');
+    } else {
+      await checked(exec, 'npm', ['ci', '--omit=dev'], { cwd: staging, timeout: 180_000 }, 'npm ci --omit=dev failed');
+    }
+    requireThat((await pathType(join(staging, 'node_modules', '.package-lock.json')))?.isFile(),
+      'npm ci did not produce the installed package lockfile');
+    const scripts = ['discord_bot.ts', 'durable_runner_child.ts'];
+    for (const file of [...scripts, 'config/control-plane.json', 'config/schema/instance.schema.json']) {
+      requireThat((await pathType(join(staging, file)))?.isFile(), 'release is missing required runtime file: ' + file);
+    }
+    for (const directory of ['prompts', 'web']) {
+      requireThat((await pathType(join(staging, directory)))?.isDirectory(), 'release is missing runtime directory: ' + directory);
+    }
+    for (const script of scripts) {
+      await checked(exec, process.execPath, ['--check', script], { cwd: staging }, 'release script failed syntax check: ' + script);
+    }
+    const manifest = join(staging, 'release.json');
+    await writeFile(manifest, JSON.stringify({ version: 1, releaseId, sha: target.sha, shortSha: target.shortSha, builtAt,
+      sourceRef: target.sourceRef, lockfileSha256, nodeVersion: process.version }, null, 2) + '\n', { flag: 'wx', mode: 0o444 });
+    const release = parseReleaseMetadata(JSON.parse(await readFile(manifest, 'utf8')), releaseId);
+    requireThat(release, 'release metadata failed validation');
+    await rename(staging, join(releases, releaseId));
+    return release;
+  } finally {
+    await Promise.all([rm(staging, { recursive: true, force: true }), rm(archive, { force: true })]);
   }
-  const prepared = await repoHealth(exec, cwd);
-  requireThat(prepared.branch === 'main' && prepared.clean && prepared.sha === fetched, 'primary checkout does not match fetched main');
-  if (verifyTypecheck) {
-    await checked(exec, 'npm', ['run', 'typecheck'], { cwd, timeout: 120_000 }, 'npm run typecheck failed');
-    const checkedRepo = await repoHealth(exec, cwd);
-    requireThat(checkedRepo.branch === 'main' && checkedRepo.clean && checkedRepo.sha === fetched, 'checkout changed during typecheck');
+}
+
+async function switchCurrent(root, releaseId) {
+  const current = join(root, 'current');
+  const entry = await pathType(current);
+  requireThat(!entry || entry.isSymbolicLink(), 'refusing to replace current because it is not a symlink');
+  const temporary = join(root, '.current-' + randomUUID());
+  await symlink('releases/' + releaseId, temporary);
+  try { await rename(temporary, current); }
+  finally { await rm(temporary, { force: true }); }
+}
+
+async function restartLaunchAgent({ exec, label, service, pid, alive, wait }) {
+  if (pid) {
+    await checked(exec, '/bin/launchctl', ['kill', 'SIGTERM', service], {}, 'could not request LaunchAgent shutdown');
+    for (let attempt = 0; attempt < 30 && alive(pid); attempt++) await wait(1000);
+    requireThat(!alive(pid), 'old LaunchAgent PID did not exit');
   }
-  const current = await launchInfo(exec, label);
-  requireThat(current.pid === before.pid && current.state === 'running', 'LaunchAgent changed during rollout preparation');
-  const [stdout, stderr] = await Promise.all([readLog(stdoutLog), readLog(stderrLog)]);
-  requireThat(stdout.marker && stderr.marker && typeof stdout.text === 'string' && typeof stderr.text === 'string',
-    'LaunchAgent logs must be readable before restart');
-  const logSince = { stdout: stdout.marker, stderr: stderr.marker };
-  await checked(exec, '/bin/launchctl', ['kill', 'SIGTERM', target], {}, 'could not request LaunchAgent shutdown');
-  for (let attempt = 0; attempt < 30 && alive(before.pid); attempt++) await wait(1000);
-  requireThat(!alive(before.pid), 'old LaunchAgent PID did not exit');
   let replacement = await launchInfo(exec, label);
   for (let attempt = 0; attempt < 3 && !replacement.pid; attempt++) {
     await wait(1000);
     replacement = await launchInfo(exec, label);
   }
-  if (!replacement.pid) await checked(exec, '/bin/launchctl', ['kickstart', target], {}, 'could not kickstart LaunchAgent');
-  for (let attempt = 0; attempt < 30; attempt++) {
-    let status;
-    try { status = await health({ baseUrl, label, repoRoot: cwd, exec, fetcher, stdoutLog, stderrLog, readLog, logSince }); }
-    catch (error) {
-      if (!(error instanceof VerificationError || error instanceof TypeError || error.name === 'TimeoutError')) throw error;
+  if (!replacement.pid) await checked(exec, '/bin/launchctl', ['kickstart', service], {}, 'could not kickstart LaunchAgent');
+}
+
+async function waitForRelease(options, release, previousPid, wait) {
+  const deadline = AbortSignal.timeout(30_000);
+  for (let attempt = 0; attempt < 30 && !deadline.aborted; attempt++) {
+    try {
+      const status = await health({ ...options, signal: deadline });
+      if (status.healthy && status.deploy.releaseId === release.releaseId && status.deploy.sha === release.sha &&
+        status.launchAgent.pid !== previousPid && status.logs.measurementWindow.complete && status.logs.stderrErrorCount === 0) return status;
+    } catch (error) {
+      if (!(error instanceof VerificationError || error instanceof TypeError || ['TimeoutError', 'AbortError'].includes(error.name))) throw error;
     }
-    if (status?.healthy && status.repo.sha === fetched && status.launchAgent.pid !== before.pid &&
-      status.logs.measurementWindow.complete && status.logs.stderrErrorCount === 0) {
-      return { applied: true, lockfileChanged, ranNpmCi: !dependenciesInstalled, previousPid: before.pid, health: status };
-    }
-    await wait(1000);
+    if (attempt < 29 && !deadline.aborted) await wait(1000);
   }
   throw new VerificationError('replacement LaunchAgent did not become healthy');
+}
+
+async function logMarkers(readLog, stdoutLog, stderrLog) {
+  const [stdout, stderr] = await Promise.all([readLog(stdoutLog), readLog(stderrLog)]);
+  requireThat(stdout.marker && stderr.marker && typeof stdout.text === 'string' && typeof stderr.text === 'string',
+    'LaunchAgent logs must be readable before restart');
+  return { stdout: stdout.marker, stderr: stderr.marker };
+}
+
+export async function rollout({ apply = false, rollback = false, sha, expectedSha, expectedTargetSha, expectedCurrentSha,
+  verifyTypecheck = false, release: requestedId, retain = defaultRetain,
+  baseUrl, label = 'com.nantas.discord-bot', repoRoot = checkout, deployRoot = defaultDeployRoot,
+  stdoutLog = defaultStdoutLog, stderrLog = defaultStderrLog, exec = command, fetcher = fetch, readLog = logTail,
+  alive = processAlive, wait = delay, now = Date.now } = {}) {
+  const service = launchTarget(label);
+  consoleOrigin(baseUrl);
+  requireThat(/^\d+$/.test(String(retain)) && Number.isSafeInteger(Number(retain)) && Number(retain) >= 2, '--retain must be an integer of at least 2');
+  retain = Number(retain);
+  requireThat(!requestedId || rollback, '--release requires --rollback');
+  requireThat(expectedSha === undefined || expectedTargetSha === undefined || expectedSha === expectedTargetSha,
+    'conflicting expected target SHAs');
+  expectedSha ??= expectedTargetSha;
+  requireThat(typeof verifyTypecheck === 'boolean', 'verifyTypecheck must be a boolean');
+  requireThat(!rollback || (expectedSha === undefined && expectedCurrentSha === undefined && !verifyTypecheck),
+    'expected SHA and typecheck options are for deploy');
+  requireThat(expectedCurrentSha === undefined || shaPattern.test(expectedCurrentSha), 'invalid confirmed current SHA');
+  requireThat(!rollback || !(requestedId && sha), 'use either --release or --sha to select a rollback');
+  requireThat(!rollback || sha === undefined || shaPattern.test(sha), 'rollback --sha must be a 40-hex commit');
+  const action = rollback ? 'rollback' : 'deploy';
+  const root = resolve(deployRoot);
+  const targetCommit = rollback ? null : await resolveTarget(exec, repoRoot, sha ?? 'origin/main', expectedSha, apply);
+  const buildPlan = verifyTypecheck ? ['export target commit into staging', 'install dependencies, typecheck, and prune dev dependencies',
+    'validate and publish release'] : ['export target commit into staging and install production dependencies', 'validate and publish release'];
+  const plan = [...(rollback ? [] : buildPlan),
+    'atomically switch current', 'request SIGTERM and wait for old PID to exit', 'kickstart if stopped', 'verify new PID, release, and health'];
+  const current = await currentDeployment(root);
+  const availableRollback = (await localReleases(root)).filter(release => release.releaseId !== current.releaseId);
+  const target = rollback ? availableRollback.find(release => requestedId ? release.releaseId === requestedId : !sha || release.sha === sha) : targetCommit;
+  requireThat(target, 'no matching rollback release other than current');
+  if (!apply) return redact({ applied: false, action, current, target, plan, ...(rollback ? {} : { retain, availableRollback }) });
+
+  const before = await launchInfo(exec, label);
+  requireThat(before.state === 'running' && before.pid > 0, 'rollout requires a running LaunchAgent');
+  let logSince = await logMarkers(readLog, stdoutLog, stderrLog);
+  const currentEntry = await pathType(join(root, 'current'));
+  requireThat(!currentEntry || (currentEntry.isSymbolicLink() && (current.valid || rollback)),
+    'current exists but is not a valid release');
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const lock = join(root, '.rollout-lock');
+  try { await mkdir(lock); }
+  catch (error) {
+    if (error.code === 'EEXIST') throw new VerificationError('another rollout holds the deployment lock');
+    throw error;
+  }
+  try {
+    const previous = await currentDeployment(root);
+    requireThat(previous.releaseId === current.releaseId && previous.sha === current.sha, 'current changed during rollout preparation');
+    if (expectedCurrentSha !== undefined) {
+      const git = gitAt(exec, repoRoot);
+      const currentSha = previous.valid ? previous.sha : (await git(['rev-parse', '--verify', 'HEAD'], 'could not resolve checkout HEAD')).trim();
+      requireThat(currentSha === expectedCurrentSha, 'current commit changed since confirmation');
+      await git(['merge-base', '--is-ancestor', currentSha, target.sha], 'confirmed target is not a fast-forward from the current commit');
+    }
+    const release = rollback ? (await localReleases(root)).find(release => release.releaseId === target.releaseId && release.sha === target.sha) :
+      await prepareRelease({ root, repoRoot, exec, target, now, verifyTypecheck });
+    requireThat(release, 'selected rollback release changed during preparation');
+    const unchanged = await launchInfo(exec, label);
+    requireThat(unchanged.pid === before.pid && unchanged.state === 'running', 'LaunchAgent changed during rollout preparation');
+    logSince = await logMarkers(readLog, stdoutLog, stderrLog);
+    const options = { baseUrl, label, deployRoot: root, exec, fetcher, stdoutLog, stderrLog, readLog, logSince };
+    const restart = pid => restartLaunchAgent({ exec, label, service, pid, alive, wait });
+    await switchCurrent(root, release.releaseId);
+    let status;
+    try {
+      await restart(before.pid);
+      status = await waitForRelease(options, release, before.pid, wait);
+    } catch (error) {
+      const failure = new VerificationError(error instanceof VerificationError ? error.message : 'replacement verification failed', { cause: error });
+      failure.diagnostic = { autoRolledBack: false, restoredRelease: null, rollbackHealthy: false };
+      if (previous.valid) {
+        try {
+          await switchCurrent(root, previous.releaseId);
+          failure.diagnostic.autoRolledBack = true;
+          failure.diagnostic.restoredRelease = previous.releaseId;
+          const replacement = await launchInfo(exec, label);
+          // Restore service even if capturing a clean recovery log window fails.
+          let rollbackSince;
+          try { rollbackSince = await logMarkers(readLog, stdoutLog, stderrLog); } catch { /* recovery still needs a restart */ }
+          await restart(replacement.pid);
+          const restored = await waitForRelease({ ...options, logSince: rollbackSince }, previous, replacement.pid, wait);
+          failure.diagnostic.rollbackHealthy = Boolean(rollbackSince && restored.healthy);
+        } catch { /* keep the original rollout failure and recovery status */ }
+      }
+      throw failure;
+    }
+    const prunedReleases = [];
+    if (!rollback) {
+      for (const candidate of (await localReleases(root)).slice(retain)) {
+        if ([release.releaseId, previous.releaseId].includes(candidate.releaseId)) continue;
+        await rm(join(root, 'releases', candidate.releaseId), { recursive: true });
+        prunedReleases.push(candidate.releaseId);
+      }
+    }
+    return redact({ applied: true, action, release, previousRelease: previous.releaseId, prunedReleases, previousPid: before.pid,
+      ranNpmCi: !rollback, health: status });
+  } finally { await rmdir(lock); }
 }
 
 const discordUrl = value => typeof value === 'string' && discordUrlPattern.test(value) ? value : null;
@@ -815,10 +986,10 @@ export async function cleanup({ apply = false, target = 'origin/main', repoRoot,
 }
 
 const commands = { preflight, isolated, "live-review": liveReview, health, audit, rollout, observe, cleanup };
-const healthFlags = { 'base-url': 'value', label: 'value', 'repo-root': 'value', 'stdout-log': 'value', 'stderr-log': 'value' };
+const healthFlags = { 'base-url': 'value', label: 'value', 'repo-root': 'value', 'deploy-root': 'value', 'stdout-log': 'value', 'stderr-log': 'value' };
 const flags = {
   preflight: { workflow: 'value', offline: true }, isolated: { workflow: 'value' }, 'live-review': { workflow: 'value', timeout: 'value' },
-  health: healthFlags, audit: { 'base-url': 'value', markdown: true }, rollout: { ...healthFlags, apply: true },
+  health: healthFlags, audit: { 'base-url': 'value', markdown: true }, rollout: { ...healthFlags, apply: true, rollback: true, sha: 'value', 'expected-sha': 'value', 'verify-typecheck': true, release: 'value', retain: 'value' },
   observe: { since: 'value', 'base-url': 'value' }, cleanup: { apply: true, check: true, target: 'value', 'repo-root': 'value' },
 };
 

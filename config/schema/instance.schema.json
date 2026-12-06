@@ -40,6 +40,7 @@
       "properties": {
         "operatorGroup": {"$ref": "#/$defs/text"},
         "repoPath": {"$ref": "#/$defs/path"},
+        "deployRoot": {"$ref": "#/$defs/path"},
         "launchAgentLabel": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$(?![\\s\\S])"},
         "helperLabel": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$(?![\\s\\S])"},
         "allowedChannelAliases": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/text"}},

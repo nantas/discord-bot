@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { MessageFlags, type ButtonInteraction, type ChatInputCommandInteraction, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import { createSelfDeploy, createSelfDeployMonitor, openSelfDeployState } from "./self_deploy.ts";
+import type { RuntimeReleaseInfo } from "./runtime_release.ts";
 // @ts-expect-error The standalone helper uses native ESM JavaScript.
 import { runSelfDeployHelper } from "./scripts/self_deploy_helper.mjs";
 // @ts-expect-error The standalone rollout CLI uses native ESM JavaScript.
@@ -21,11 +22,12 @@ const id = "000000000001";
 const helperLabel = "com.example.deployer";
 const token = "ghp_syntheticNeverDisclose";
 
-function fixture(context: TestContext) {
+function fixture(context: TestContext, runtime?: RuntimeReleaseInfo) {
   const stateDir = mkdtempSync(join(tmpdir(), "discord-deploy-test-"));
   const shutdown = new AbortController();
   context.after(() => { shutdown.abort(); rmSync(stateDir, { recursive: true, force: true }); });
-  const selfDeploy = { operatorGroup: "ops", repoPath: "/example/checkout", launchAgentLabel: "com.example.bot", helperLabel,
+  const selfDeploy = { operatorGroup: "ops", repoPath: "/example/checkout", deployRoot: "/example/dist",
+    launchAgentLabel: "com.example.bot", helperLabel,
     allowedChannelAliases: ["ops"], stdoutLog: "/example/output.log", stderrLog: "/example/error.log", timeoutSec: 30 };
   const instance: Parameters<typeof createSelfDeploy>[0]["instance"] = {
     version: 1, stateDir, selfDeploy, globalConfig: "/example/global", workflowConfigs: [], trustedRoots: ["/example"],
@@ -34,7 +36,7 @@ function fixture(context: TestContext) {
     relay: { baseUrl: "https://relay.example.test/", secretRef: "env:FAKE_RELAY", consumerId: "fake" },
     magpie: { baseUrl: "http://127.0.0.1:1200/", model: "fake", secretRef: "env:FAKE_MAGPIE" }, web: {},
   };
-  const modes = { branch: "main", dirty: "", counts: "0\t12", target, kickError: false };
+  const modes = { counts: "0\t12", target, repoRoot: selfDeploy.repoPath, kickError: false };
   const gitCalls: string[][] = [];
   const sent: { channel: string; body: RESTPostAPIChannelMessageJSONBody }[] = [];
   const kicked: string[] = [];
@@ -46,16 +48,22 @@ function fixture(context: TestContext) {
   const options: Parameters<typeof createSelfDeploy>[0] = {
     instance, stateDir, baseUrl: "http://127.0.0.1:4011/", signal: shutdown.signal,
     now, randomId: () => (++next).toString(16).padStart(12, "0"),
+    readRelease: () => runtime ?? { mode: "checkout", releaseId: null, sha: null, shortSha: null, builtAt: null, sourceRef: null, lockfileSha256: null },
     async send(channel, body) { sent.push({ channel, body }); },
     async gitRun(cwd, args) {
       assert.equal(cwd, selfDeploy.repoPath);
       gitCalls.push(args);
       const [name, flag, ref] = args;
-      if (name === "rev-parse" && flag === "--show-toplevel") return cwd;
-      if (name === "rev-parse" && flag === "--abbrev-ref") return modes.branch;
-      if (name === "rev-parse") return ref === "HEAD" ? current : modes.target;
-      if (name === "status") return modes.dirty;
-      if (name === "fetch") { assert.deepEqual(args, ["fetch", "origin", "main"]); return ""; }
+      if (name === "rev-parse" && flag === "--show-toplevel") return modes.repoRoot;
+      if (name === "rev-parse" && flag === "--verify") {
+        if (ref === "HEAD") { assert.notEqual(runtime?.mode, "dist"); return current; }
+        assert.equal(ref, "refs/remotes/origin/main^{commit}");
+        return modes.target;
+      }
+      if (name === "fetch") {
+        assert.deepEqual(args, ["fetch", "--no-auto-maintenance", "--no-write-fetch-head", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
+        return "";
+      }
       if (name === "rev-list") { assert.equal(args.at(-1), `${current}...${modes.target}`); return modes.counts; }
       assert.deepEqual(args, ["log", "-10", "--format=%h %s", `${current}..${modes.target}`]);
       return [`aaa Publish ${token}`, ...Array.from({ length: 9 }, (_, index) => `abc Change ${index}`)].join("\n");
@@ -117,15 +125,12 @@ test("Guild, bot, identity and configured channel checks reject both deployment 
   assert.equal(createSelfDeploy({ ...f.options, instance: { ...f.options.instance, selfDeploy: undefined } }), undefined);
 });
 
-test("preflight rejects dirty and non-main checkouts, branches with local commits, and reports current main", async context => {
+test("preflight verifies the canonical checkout and reports divergence or no change from the running commit", async context => {
   const f = fixture(context);
-  f.modes.branch = "feature";
-  assert.match((await preview(f)).response(), /必须在 main/);
-  f.modes.branch = "main";
-  f.modes.dirty = "?? fixture";
-  assert.match((await preview(f)).response(), /未提交变更/);
+  f.modes.repoRoot = "/example/elsewhere";
+  assert.match((await preview(f)).response(), /必须是仓库根目录/);
   assert.equal(f.gitCalls.some(([name]) => name === "fetch"), false);
-  f.modes.dirty = "";
+  f.modes.repoRoot = f.options.instance.selfDeploy!.repoPath;
   f.modes.counts = "1\t2";
   assert.match((await preview(f)).response(), /无法快进/);
   f.modes.counts = "2\t0";
@@ -134,6 +139,18 @@ test("preflight rejects dirty and non-main checkouts, branches with local commit
   f.modes.target = current;
   assert.match((await preview(f)).response(), /最新提交.*无需部署/);
   assert.ok(!f.state.readPending(id));
+});
+
+test("preflight uses the running dist manifest and rejects an invalid release", async context => {
+  const dist = fixture(context, { mode: "dist", releaseId: "aaaaaaaaaaaa-fixture", sha: current, shortSha: current.slice(0, 12),
+    builtAt: "2026-12-01T00:00:00.000Z", sourceRef: "origin/main", lockfileSha256: "c".repeat(64) });
+  const card = await preview(dist);
+  assert.match(card.response(), new RegExp(`当前提交 ${current}`));
+  assert.equal(dist.state.readPending(id)?.currentSha, current);
+  assert.ok(!dist.gitCalls.some(args => args.includes("HEAD") || args[0] === "status"));
+  const invalid = fixture(context, { mode: "invalid", releaseId: null, sha: null, shortSha: null, builtAt: null, sourceRef: null, lockfileSha256: null });
+  assert.match((await preview(invalid)).response(), /发布清单无效/);
+  assert.equal(invalid.gitCalls.some(([name]) => name === "fetch"), false);
 });
 
 test("preview is ephemeral and redacted, and confirmation validates its format, owner, age, and one-time use", async context => {
@@ -254,7 +271,7 @@ test("a success record missing its deployed SHA is isolated and blocks another d
   const queued = f.state.readJob(id)!;
   const success = await runSelfDeployHelper({ stateDir: f.stateDir, now: f.now, async runRollout() {
     return { applied: true, previousPid: 11, ranNpmCi: false,
-      health: { healthy: true, repo: { sha: target }, launchAgent: { pid: 12 } } };
+      health: { healthy: true, deploy: { sha: target }, runtime: { mode: "dist", sha: target }, launchAgent: { pid: 12 } } };
   } });
   assert.equal(success.status, "succeeded");
   const jobs = join(f.stateDir, "self-deploy", "jobs");
@@ -285,59 +302,75 @@ test("a success record missing its deployed SHA is isolated and blocks another d
   assert.equal(f.state.readJob(queuedId)?.status, "queued");
 });
 
-test("default helper rollout queries LaunchAgent and completes the confirmed update", async context => {
+test("default helper stages the confirmed dist update without changing a dirty feature checkout", async context => {
   const f = fixture(context);
   await preview(f);
   await click(f);
   f.shutdown.abort();
-  const origin = join(realpathSync(f.stateDir), "origin");
-  const repoPath = join(realpathSync(f.stateDir), "checkout");
+  const root = realpathSync(f.stateDir);
+  const origin = join(root, "origin");
+  const repoPath = join(root, "checkout");
+  const deployRoot = join(root, "dist");
   mkdirSync(origin);
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
     "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" }).trim();
   git(origin, "init", "-qb", "main");
-  writeFileSync(join(origin, "package-lock.json"), "{}\n");
-  writeFileSync(join(origin, ".gitignore"), "node_modules/\n");
+  for (const file of ["package-lock.json", "discord_bot.ts", "durable_runner_child.ts", "config/control-plane.json",
+    "config/schema/instance.schema.json", "prompts/fixture.md", "web/fixture.ts"]) {
+    const path = join(origin, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, file.endsWith(".ts") ? "export {};\n" : "{}\n");
+  }
   git(origin, "add", ".");
   git(origin, "commit", "-qm", "initial");
   const currentSha = git(origin, "rev-parse", "HEAD");
   git(origin, "clone", "-q", origin, repoPath);
+  git(repoPath, "switch", "-qc", "feature");
+  writeFileSync(join(repoPath, "discord_bot.ts"), "invalid dirty source");
   git(origin, "commit", "--allow-empty", "-qm", "confirmed");
   const targetSha = git(origin, "rev-parse", "HEAD");
+  const oldId = currentSha.slice(0, 12) + "-initial";
+  const oldRelease = join(deployRoot, "releases", oldId);
+  mkdirSync(oldRelease, { recursive: true });
+  writeFileSync(join(oldRelease, "release.json"), JSON.stringify({ version: 1, releaseId: oldId, sha: currentSha,
+    shortSha: currentSha.slice(0, 12), builtAt: "2026-12-01T00:00:00.000Z", sourceRef: "origin/main", lockfileSha256: "d".repeat(64) }));
+  symlinkSync("releases/" + oldId, join(deployRoot, "current"));
   const stdoutLog = join(f.stateDir, "stdout.log");
   const stderrLog = join(f.stateDir, "stderr.log");
   writeFileSync(stdoutLog, "old service\n");
   writeFileSync(stderrLog, "");
   const job = f.state.readJob(id)!;
-  f.state.writeJob({ ...job, repoPath, currentSha, targetSha, stdoutLog, stderrLog });
+  f.state.writeJob({ ...job, repoPath, deployRoot, currentSha, targetSha, stdoutLog, stderrLog });
   const previousPid = 2147483647;
   const newPid = 322;
   let pid = previousPid;
   const calls: string[] = [];
   const result = await runSelfDeployHelper({ stateDir: f.stateDir, now: f.now,
     async exec(file: string, args: string[], opts: { cwd?: string; timeout: number; env: NodeJS.ProcessEnv }) {
-      if (file === "git") return command(file, args, opts);
+      if (file === "git" || file === "tar" || file === process.execPath) return command(file, args, opts);
       calls.push(`${file} ${args.join(" ")}`);
       if (file === "/bin/launchctl") {
         assert.equal(opts.timeout, 10_000);
         if (args[0] === "list") return { code: 0, stdout: `${pid}\t0\t${job.launchAgentLabel}\n` };
         assert.deepEqual(args, ["kill", "SIGTERM", `gui/${process.getuid!()}/${job.launchAgentLabel}`]);
+        assert.notEqual(readlinkSync(join(deployRoot, "current")), "releases/" + oldId);
         pid = newPid;
         appendFileSync(stdoutLog, "discord-project-bot ready\n");
       } else {
         assert.equal(file, "npm");
-        assert.equal(opts.cwd, repoPath);
+        assert.equal(dirname(opts.cwd!), join(deployRoot, ".staging"));
         if (args[0] === "ci") {
-          mkdirSync(join(repoPath, "node_modules"));
-          writeFileSync(join(repoPath, "node_modules", ".package-lock.json"), "{}\n");
-        } else assert.deepEqual(args, ["run", "typecheck"]);
+          mkdirSync(join(opts.cwd!, "node_modules"));
+          writeFileSync(join(opts.cwd!, "node_modules", ".package-lock.json"), "{}\n");
+        }
       }
       return { code: 0, stdout: "" };
     },
     async fetcher(url: URL) {
       if (url.pathname === "/v1/view/events") return new Response(null, { headers: { "content-type": "text/event-stream" } });
       assert.equal(url.pathname, "/v1/view/snapshot");
-      return Response.json({ cursor: { persisted: 0, acknowledged: 0 }, dialogueBuckets: [],
+      const release = JSON.parse(readFileSync(join(deployRoot, "current", "release.json"), "utf8"));
+      return Response.json({ runtime: { mode: "dist", ...release }, cursor: { persisted: 0, acknowledged: 0 }, dialogueBuckets: [],
         transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 0 });
     },
   });
@@ -345,8 +378,11 @@ test("default helper rollout queries LaunchAgent and completes the confirmed upd
   assert.equal(result.previousPid, previousPid);
   assert.equal(result.newPid, newPid);
   assert.equal(result.deployedSha, targetSha);
-  assert.equal(git(repoPath, "rev-parse", "HEAD"), targetSha);
-  assert.deepEqual(calls, ["/bin/launchctl list", "npm ci", "npm run typecheck", "/bin/launchctl list",
+  assert.equal(result.ranNpmCi, true);
+  assert.equal(git(repoPath, "rev-parse", "HEAD"), currentSha);
+  assert.equal(git(repoPath, "branch", "--show-current"), "feature");
+  assert.equal(git(repoPath, "status", "--porcelain"), "M discord_bot.ts");
+  assert.deepEqual(calls, ["/bin/launchctl list", "npm ci", "npm run typecheck", "npm prune --omit=dev", "/bin/launchctl list",
     `/bin/launchctl kill SIGTERM gui/${process.getuid!()}/${job.launchAgentLabel}`, "/bin/launchctl list", "/bin/launchctl list"]);
 });
 
@@ -364,12 +400,12 @@ test("helper reaps a stale PID, runs the queued job once, and leaves a receipt f
   let count = 0;
   const options = { stateDir: f.stateDir, now: f.now, async runRollout(args: unknown) {
     count++;
-    assert.deepEqual(args, { apply: true, baseUrl: f.options.baseUrl, label: "com.example.bot", repoRoot: "/example/checkout",
-      stdoutLog: "/example/output.log", stderrLog: "/example/error.log", verifyTypecheck: true, expectedTargetSha: target });
+    assert.deepEqual(args, { apply: true, baseUrl: f.options.baseUrl, label: "com.example.bot", repoRoot: "/example/checkout", deployRoot: "/example/dist",
+      stdoutLog: "/example/output.log", stderrLog: "/example/error.log", verifyTypecheck: true, expectedTargetSha: target, expectedCurrentSha: current });
     assert.equal(f.state.readJob(id)?.status, "running");
     await gate.promise;
     return { applied: true, previousPid: 321, ranNpmCi: true,
-      health: { healthy: true, repo: { sha: target }, launchAgent: { pid: 322 } } };
+      health: { healthy: true, deploy: { sha: target }, runtime: { mode: "dist", sha: target }, launchAgent: { pid: 322 } } };
   } };
   const active = runSelfDeployHelper(options);
   await runSelfDeployHelper(options);
@@ -410,7 +446,7 @@ test("helper processes the fresh queue entry when an older entry has expired", a
   const result = await runSelfDeployHelper({ stateDir: f.stateDir, now: f.now, async runRollout() {
     assert.equal(f.state.readJob(freshId)?.status, "running");
     return { applied: true, previousPid: 1, ranNpmCi: false,
-      health: { healthy: true, repo: { sha: target }, launchAgent: { pid: 2 } } };
+      health: { healthy: true, deploy: { sha: target }, runtime: { mode: "dist", sha: target }, launchAgent: { pid: 2 } } };
   } });
   assert.equal(f.state.readJob(id)?.status, "failed");
   assert.equal(result.id, freshId);
@@ -448,6 +484,22 @@ test("the original monitor reports helper errors safely and reconciles a lost se
   assert.ok(!f.sent[0].body.content!.includes(token));
 });
 
+test("helper rejects a healthy response when deploy or dist runtime SHA differs from confirmation", async context => {
+  for (const [deploySha, runtimeSha] of [[current, target], [target, current]]) {
+    const f = fixture(context);
+    await preview(f);
+    await click(f);
+    f.shutdown.abort();
+    const result = await runSelfDeployHelper({ stateDir: f.stateDir, now: f.now, async runRollout() {
+      return { applied: true, previousPid: 321, ranNpmCi: true, health: { healthy: true, deploy: { sha: deploySha },
+        runtime: { mode: "dist", sha: runtimeSha }, launchAgent: { pid: 322 } } };
+    } });
+    assert.equal(result.status, "failed");
+    assert.match(result.error, /did not verify the confirmed commit/);
+    assert.equal(result.deployedSha, undefined);
+  }
+});
+
 test("helper records timeout when rollout finishes after the deadline before the monitor scans", async context => {
   const f = fixture(context);
   await preview(f);
@@ -455,7 +507,8 @@ test("helper records timeout when rollout finishes after the deadline before the
   f.shutdown.abort();
   const result = await runSelfDeployHelper({ stateDir: f.stateDir, now: f.now, async runRollout() {
     f.advance(90_001);
-    return { applied: true, health: { healthy: true, repo: { sha: target }, launchAgent: { pid: 322 } } };
+    return { applied: true, previousPid: 321, ranNpmCi: true, health: { healthy: true, deploy: { sha: target },
+      runtime: { mode: "dist", sha: target }, launchAgent: { pid: 322 } } };
   } });
   assert.equal(result.finishedAt, 590_001);
   assert.equal(result.status, "failed");
@@ -471,7 +524,8 @@ test("monitor times out running work once and late helper completion cannot over
   const gate = Promise.withResolvers<void>();
   const active = runSelfDeployHelper({ stateDir: f.stateDir, now: f.now, async runRollout() {
     await gate.promise;
-    return { applied: true, health: { healthy: true, repo: { sha: target }, launchAgent: { pid: 322 } } };
+    return { applied: true, previousPid: 321, ranNpmCi: true, health: { healthy: true, deploy: { sha: target },
+      runtime: { mode: "dist", sha: target }, launchAgent: { pid: 322 } } };
   } });
   f.advance(89_999);
   await f.service.monitor.scan();

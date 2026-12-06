@@ -63,12 +63,15 @@ export async function runSelfDeployHelper({ stateDir, runRollout, now = Date.now
         });
       });
       const result = await run({ apply: true, baseUrl: job.baseUrl, label: job.launchAgentLabel,
-        repoRoot: job.repoPath, stdoutLog: job.stdoutLog, stderrLog: job.stderrLog,
-        verifyTypecheck: job.preRestartTypecheck, expectedTargetSha: job.targetSha });
-      if (result.applied !== true || result.health?.repo?.sha !== job.targetSha || result.health?.healthy !== true) {
+        repoRoot: job.repoPath, deployRoot: job.deployRoot, stdoutLog: job.stdoutLog, stderrLog: job.stderrLog,
+        verifyTypecheck: job.preRestartTypecheck, expectedTargetSha: job.targetSha, expectedCurrentSha: job.currentSha });
+      const deployedSha = result.health?.deploy?.sha;
+      const runtime = result.health?.runtime;
+      if (result.applied !== true || result.health?.healthy !== true || deployedSha !== job.targetSha ||
+        (runtime?.mode === "dist" && runtime.sha !== job.targetSha)) {
         throw new VerificationError("rollout did not verify the confirmed commit and service health");
       }
-      outcome = { status: "succeeded", deployedSha: result.health.repo.sha, previousPid: result.previousPid,
+      outcome = { status: "succeeded", deployedSha, previousPid: result.previousPid,
         newPid: result.health.launchAgent.pid, ranNpmCi: result.ranNpmCi };
     } catch (error) {
       outcome = { status: "failed", error: error instanceof VerificationError

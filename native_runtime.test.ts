@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createPublicKey, generateKeyPairSync } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createPreviewSecretCache, openNativeState, readNativeConfig, resolveSecret, trustedPath } from "./native_config.ts";
 import { createSelfAuthorMatcher } from "./native_github.ts";
+import { defaultDeployRoot } from "./runtime_release.ts";
 
 const guild = "123456789012345678";
 const channel = "123456789012345679";
@@ -90,7 +91,8 @@ test("native self-deploy config validates trusted paths, references, labels and 
     return readNativeConfig(f.path).instance.selfDeploy;
   };
   assert.equal(read(undefined), undefined);
-  assert.deepEqual(read(base), { ...base, repoPath: realpathSync(f.repoRoot), preRestartTypecheck: true, timeoutSec: 300 });
+  assert.deepEqual(read(base), { ...base, repoPath: realpathSync(f.repoRoot), deployRoot: defaultDeployRoot, preRestartTypecheck: true, timeoutSec: 300 });
+  assert.equal(read({ ...base, deployRoot: join(f.directory, "dist") })?.deployRoot, join(f.directory, "dist"));
   assert.equal(read({ ...base, preRestartTypecheck: false, timeoutSec: 30 })?.preRestartTypecheck, false);
   const escape = join(f.root, "escape");
   symlinkSync(f.directory, escape);
@@ -109,12 +111,45 @@ test("native self-deploy config validates trusted paths, references, labels and 
     [{ repoPath: escape }, /repoPath.*受信/],
     [{ repoPath: join(f.repoRoot, "missing") }, /repoPath.*目录/],
     [{ repoPath: f.skillPath }, /repoPath.*目录/],
+    [{ deployRoot: "relative" }, /deployRoot/],
+    [{ deployRoot: "/tmp/../elsewhere" }, /deployRoot/],
+    [{ deployRoot: "/tmp/invalid\0root" }, /deployRoot/],
     [{ stdoutLog: "relative" }, /stdoutLog/],
     [{ stderrLog: "/tmp/../escape.log" }, /stderrLog/],
     [{ timeoutSec: 29 }, /timeoutSec/],
     [{ timeoutSec: 1801 }, /timeoutSec/],
     [{ preRestartTypecheck: "true" }, /preRestartTypecheck/],
   ] as const) assert.throws(() => read({ ...base, ...overrides }), error);
+});
+
+test("native configuration pins dist layers when current is repointed", context => {
+  const f = fixture(context);
+  const dist = join(f.directory, "dist");
+  const current = join(dist, "current");
+  f.instance.globalConfig = join(current, "config", "control-plane.json");
+  f.instance.workflowConfigs = [join(current, "config", "workflow.json")];
+  f.save();
+  const releases = ["aaaaaaa-first", "bbbbbbb-second"].map((id, index) => {
+    const config = join(dist, "releases", id, "config");
+    mkdirSync(config, { recursive: true });
+    writeFileSync(join(config, "control-plane.json"), JSON.stringify({ ...f.global, objectReconcileSeconds: (index + 1) * 120 }));
+    writeFileSync(join(config, "workflow.json"), JSON.stringify({ ...f.workflow, repository: `owner/release-${index}` }));
+    return realpathSync(config);
+  });
+  symlinkSync("releases/aaaaaaa-first", current);
+  const first = readNativeConfig(f.path);
+  const next = join(dist, "next");
+  symlinkSync("releases/bbbbbbb-second", next);
+  renameSync(next, current);
+  writeFileSync(f.globalPath, "invalid dev config");
+  writeFileSync(f.workflowPath, "invalid dev config");
+  const second = readNativeConfig(f.path);
+  for (const [index, loaded] of [first, second].entries()) {
+    assert.equal(loaded.instance.globalConfig, join(releases[index], "control-plane.json"));
+    assert.deepEqual(loaded.instance.workflowConfigs, [join(releases[index], "workflow.json")]);
+    assert.equal(loaded.global.objectReconcileSeconds, (index + 1) * 120);
+    assert.deepEqual([...loaded.workflows.keys()], [`owner/release-${index}`]);
+  }
 });
 
 test("runtime schemas are the documented Draft 2020-12 schemas", () => {

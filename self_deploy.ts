@@ -3,6 +3,7 @@ import { linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, 
 import { isAbsolute, join } from "node:path";
 import type { ButtonInteraction, ChatInputCommandInteraction, RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import type { readNativeConfig } from "./native_config.ts";
+import { readRuntimeRelease } from "./runtime_release.ts";
 // @ts-expect-error The standalone rollout CLI uses native ESM JavaScript.
 import { command, isLaunchAgentLabel, redact } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 
@@ -20,6 +21,7 @@ export type DeployJob = {
   notified: boolean;
   baseUrl: string;
   repoPath: string;
+  deployRoot?: string;
   launchAgentLabel: string;
   stdoutLog?: string;
   stderrLog?: string;
@@ -61,13 +63,14 @@ function validDiscordId(value: unknown): value is string {
 }
 
 function validPath(value: unknown): value is string {
-  return typeof value === "string" && isAbsolute(value) && !value.includes("\0");
+  return typeof value === "string" && isAbsolute(value) && !value.includes("\0") && !value.split("/").includes("..");
 }
 
 function validJob(job: DeployJob, id: string) {
   if (job?.id !== id || !validDiscordId(job.channelId) || typeof job.notified !== "boolean" ||
     (job.notificationAttempted !== undefined && typeof job.notificationAttempted !== "boolean") ||
     (job.error !== undefined && typeof job.error !== "string") || !validTimestamp(job.createdAt) ||
+    (job.deployRoot !== undefined && !validPath(job.deployRoot)) ||
     !Number.isSafeInteger(job.timeoutSec) || job.timeoutSec < 30 || job.timeoutSec > 1800) return false;
 
   switch (job.status) {
@@ -308,14 +311,16 @@ async function kickstart(label: string) {
 }
 
 export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, find, now = Date.now,
-  gitRun = git, startHelper = kickstart, randomId = () => randomBytes(6).toString("hex"),
+  gitRun = git, readRelease = readRuntimeRelease, startHelper = kickstart, randomId = () => randomBytes(6).toString("hex"),
   redactSecrets = redactText, onError }: {
   instance: Instance; stateDir: string; baseUrl: string; signal: AbortSignal;
   send: SendReceipt; find?: FindReceipt; now?: () => number; gitRun?: Git;
-  startHelper?: (label: string) => Promise<void>; randomId?: () => string; redactSecrets?: Redact; onError?: DeployDiagnostic;
+  readRelease?: typeof readRuntimeRelease; startHelper?: (label: string) => Promise<void>;
+  randomId?: () => string; redactSecrets?: Redact; onError?: DeployDiagnostic;
 }) {
   const config = instance.selfDeploy;
   if (!config) return;
+  const runtime = readRelease();
   if (!isLaunchAgentLabel(config.launchAgentLabel) || !isLaunchAgentLabel(config.helperLabel)) {
     throw new Error("部署 LaunchAgent 标签无效");
   }
@@ -346,22 +351,20 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
       if (await run(["rev-parse", "--show-toplevel"]) !== config.repoPath) {
         await i.editReply("部署路径必须是仓库根目录。"); return;
       }
-      if (await run(["rev-parse", "--abbrev-ref", "HEAD"]) !== "main") {
-        await i.editReply("部署仓库必须在 main 分支。"); return;
+      if (runtime.mode === "invalid") {
+        await i.editReply("运行中的发布清单无效，请人工核对服务版本。"); return;
       }
-      if (await run(["status", "--porcelain", "--untracked-files=all"])) {
-        await i.editReply("部署仓库存在未提交变更。"); return;
-      }
-      await run(["fetch", "origin", "main"], 120_000);
-      const currentSha = await run(["rev-parse", "--verify", "HEAD"]);
-      const targetSha = await run(["rev-parse", "--verify", "FETCH_HEAD"]);
+      const remoteMain = "refs/remotes/origin/main";
+      await run(["fetch", "--no-auto-maintenance", "--no-write-fetch-head", "origin", `+refs/heads/main:${remoteMain}`], 120_000);
+      const currentSha = runtime.mode === "dist" ? runtime.sha : await run(["rev-parse", "--verify", "HEAD"]);
+      const targetSha = await run(["rev-parse", "--verify", `${remoteMain}^{commit}`]);
       if (!deploySha.test(currentSha) || !deploySha.test(targetSha)) throw new Error("无法解析部署提交");
       const range = `${currentSha}...${targetSha}`;
       const counts = /^(\d+)\s+(\d+)$/.exec(await run(["rev-list", "--left-right", "--count", range]));
       if (!counts) throw new Error("无法解析提交数量");
       const ahead = Number(counts[1]);
       const behind = Number(counts[2]);
-      if (ahead) { await i.editReply("本地 main 无法快进到 origin/main。"); return; }
+      if (ahead) { await i.editReply("运行中的提交无法快进到 origin/main。"); return; }
       if (!behind) { await i.editReply(`当前已是最新提交 ${currentSha}，无需部署。`); return; }
       const subjects = (await run(["log", "-10", "--format=%h %s", `${currentSha}..${targetSha}`])).split("\n")
         .slice(0, 10).map(line => escapeMarkdown(redactText(redactSecrets(line))).slice(0, 140).toWellFormed());
@@ -405,7 +408,7 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
     try {
       existing = busy();
       if (!existing) {
-        job = { ...pending, status: "queued", notified: false, baseUrl, repoPath: config.repoPath,
+        job = { ...pending, status: "queued", notified: false, baseUrl, repoPath: config.repoPath, deployRoot: config.deployRoot,
           launchAgentLabel: config.launchAgentLabel, stdoutLog: config.stdoutLog, stderrLog: config.stderrLog,
           preRestartTypecheck: config.preRestartTypecheck ?? true, confirmedBy: i.user.id, createdAt: now(),
           timeoutSec: config.timeoutSec ?? 300 };
