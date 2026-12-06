@@ -24,7 +24,7 @@ test("notice disposition, waiting guidance and filtering", () => {
   assert.deepEqual(noticeDisposition("phase-handoff", { summary: "x", intent: "action", blockedBy: ["依赖"] }), { disposition: "fyi", badge: "已暂缓 · 前置未结案" });
   assert.equal(noticeDisposition("phase-handoff", { summary: "x", intent: "action" }).disposition, "action");
   assert.equal(noticeDisposition("phase-handoff", { summary: "x" }).disposition, "fyi");
-  assert.match(waitingReasonText("worktree_unavailable"), /工作树.*重试/);
+  assert.match(waitingReasonText("worktree_unavailable"), /工作目录无法打开.*允许的位置.*重试/);
   assert.match(waitingReasonText("workflow_binding_changed"), /工作流/);
   const summary = (name: string, action: string, changeSummary?: string) => notifySummary({ event: { name, action }, state: { kind: "issue" }, changeSummary } as RouteIntent);
   assert.equal(summary("issue_comment", "edited"), null);
@@ -44,7 +44,7 @@ test("consultation failure renders a gray notice with retry guidance and no reco
   const container = payload.components?.[0];
   assert.ok(container?.type === ComponentType.Container);
   assert.equal(container.accent_color, 0x6B7280);
-  assert.match(JSON.stringify(container), /无法确认运行器状态.*发起新的咨询/);
+  assert.match(JSON.stringify(container), /无法确认后台处理进程状态.*发起新的咨询/);
   assert.doesNotMatch(JSON.stringify(container), /private-terminal-reference|恢复|批准/);
 });
 
@@ -284,4 +284,16 @@ test("history reconciles markers in owned nested TextDisplays and legacy plain t
   const port = discordPresentationPort({ user: { id: "bot" }, rest } as unknown as Client);
   assert.equal(await port.find("channel", marker, 0), "card");
   assert.equal(await port.find("channel", old, 0), "old");
+});
+
+test("a 2400-character narrative preserves the full approval draft and mentions within Discord's budget", () => {
+  const preview = `目标仓库 fixture/repo\n标题 审查草案\n${"文".repeat(900)}\n需要核实付款条件。`;
+  const notice: HumanNotice = { kind: "approval", ...noticeDisposition("approval"), lifecycle: "open", object,
+    approvalId: id, summary: "请核对草案。", approvalPreview: preview, presentedBody: "字".repeat(2400) };
+  const payload = renderNoticePayload({ content: "", card: { notice, marker, count: 1, mentionUsers: ["52"] } });
+  const rows = JSON.parse(JSON.stringify(payload)).components[0].components as { content?: string; components?: { content?: string }[] }[];
+  const text = rows.flatMap(row => [row.content ?? "", ...(row.components ?? []).map(child => child.content ?? "")]).join("");
+  assert.ok(text.includes(preview));
+  assert.ok(text.includes("<@52>"));
+  assert.ok(text.length <= 4000);
 });

@@ -703,7 +703,7 @@ test("Relay Release pointers produce a Chinese version range with verified links
   assert.equal(posts.length, 1);
   const [{ content, flags }] = posts;
   assert.equal(flags, MessageFlags.SuppressEmbeds);
-  assert.match(content, /^## stable\/v2 ~ stable\/v10\n\n两个版本完善了导出和编辑体验。/);
+  assert.match(content, /^## stable\/v2 至 stable\/v10\n\n两个版本完善了导出和编辑体验。/);
   assert.equal(content.match(/加入快捷导出。/g)?.length, 1);
   assert.match(content, /## 新功能\n- 加入快捷导出。\n- 增加预览。\n- 支持撤销。/);
   assert.match(content, /## 改动\n- 调整菜单。/);
@@ -1036,7 +1036,7 @@ test("a PR digest looks up only its latest fifty details and deduplicates by cas
     return Response.json({ ...pullRequestIdentity(repository, 1), title: repository === other ? "Other PR" : "Project PR", body });
   } });
   assert.deepEqual(gets, [repo, other].map((name) => `https://api.github.com/repos/${name}/pulls/1`));
-  assert.deepEqual(published, [`定时 PR 汇总 <${projectUrl}>\n\n另有 1 条事件未逐条列出。\n- [${repo}](<${omitted.url}>) · 1 条`]);
+  assert.deepEqual(published, [`定时 PR 汇总 <${projectUrl}>\n\n另有 1 条事件未逐条列出。 按仓库查看省略的事件。\n- [${repo}](<${omitted.url}>) · 1 条`]);
 });
 
 test("release digest enriches only the latest fifty events and validates each alias sharing a lookup", async () => {
@@ -1084,7 +1084,7 @@ test("release digest enriches only the latest fifty events and validates each al
   assert.deepEqual(gets, [`https://api.github.com/repos/${repo}/releases/1`]);
   assert.equal(published.length, 1);
   assert.ok(published[0].includes(`<${sparse.url}>`));
-  assert.ok(published[0].endsWith(`\n\n另有 1 条事件未逐条列出。\n- [${repo}](<${omitted.url}>) · 1 条`));
+  assert.ok(published[0].endsWith(`\n\n另有 1 条事件未逐条列出。 按仓库查看省略的事件。\n- [${repo}](<${omitted.url}>) · 1 条`));
   assert.ok(published[0].length <= 1900);
 });
 
@@ -2762,14 +2762,14 @@ for (const { size, repoCount, overflow, firstOverflowUrl } of digestCases) test(
           assert.match(published[0], /owner\/repo-0/);
           assert.match(published[0], /owner\/repo-1/);
           assert.doesNotMatch(published[0], /long-repo/);
-          assert.match(published[0], /及另外 1 个仓库/);
+          assert.match(published[0], /另有 1 个仓库的入口未显示/);
           assert.ok(published[0].length <= 1900);
         } else {
           const [body, ...footer] = published[0].split("\n");
           assert.deepEqual(footer, [
-            "", `另有 ${omittedCount} 条事件未逐条列出。`,
+            "", `另有 ${omittedCount} 条事件未逐条列出。 按仓库查看省略的事件。`,
             ...counts.slice(0, 10).map(({ repo, count, url }) => `- [${repo}](<${url}>) · ${count} 条`),
-            ...(counts.length > 10 ? [`及另外 ${counts.length - 10} 个仓库。`] : []),
+            ...(counts.length > 10 ? [`另有 ${counts.length - 10} 个仓库的入口未显示。`] : []),
           ]);
           assert.ok(published[0].length <= 1900);
           if (modelText.length > 1900) {
@@ -3551,7 +3551,7 @@ test("GitHub activity includes source links and distinguishes unavailable reposi
   assert.deepEqual(missing, { repo: "owner/missing", unavailable: "HTTP 404" });
 });
 
-test("announcements redact credentials, drop unverified links and refuse unconfirmed merges", async () => {
+test("announcements redact credentials and refuse unverified links, totals and merge claims", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-feed-guard-"));
   const statePath = join(directory, "feed.sqlite3");
   const repo = "owner/project";
@@ -3581,15 +3581,15 @@ test("announcements redact credentials, drop unverified links and refuse unconfi
     assert.match(repaired.published[0], /\[REDACTED\]/);
     assert.doesNotMatch(repaired.published[0], new RegExp(credential));
 
-    const stripped = await run(`PR [修复](<https://github.com/${repo}/pull/1>) 已就绪。详见 [外部](<https://evil.example.test/x>)`);
-    assert.equal(stripped.errors.length, 0, JSON.stringify(stripped.errors));
-    assert.match(stripped.published[0], /外部/);
-    assert.doesNotMatch(stripped.published[0], /evil\.example\.test/);
-
-    const closed = await run("PR #1 已合并。");
-    assert.deepEqual(closed.published, []);
-    assert.equal(closed.errors.length, 1);
-    assert.match(closed.errors[0], /owner\/project: Error/);
+    for (const draft of [
+      `PR [修复](<https://github.com/${repo}/pull/1>) 已就绪。详见 [外部](<https://evil.example.test/x>)`,
+      `详见 [PR #99](<https://github.com/${repo}/pull/99>)。`,
+      "本批共有 99 条 PR。", "PR #1 已合并。", "已确认合并。",
+    ]) {
+      const rejected = await run(draft);
+      assert.deepEqual(rejected.published, [], draft);
+      assert.deepEqual(rejected.errors, ["owner/project: Error"], draft);
+    }
 
     const confirmed = await run("PR [修复](<https://github.com/owner/project/pull/1>) 已合并。", undefined, true);
     assert.equal(confirmed.errors.length, 0, JSON.stringify(confirmed.errors));
@@ -3597,4 +3597,43 @@ test("announcements redact credentials, drop unverified links and refuse unconfi
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("a timed-out broadcast recovery and previously queued body pass the same outbound checks", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-feed-guard-recovery-"));
+  const path = join(directory, "feed.sqlite3");
+  const repo = "owner/project", secret = "synthetic-recovery-private-marker";
+  const event: ProjectEvent = { id: "opened-pr", type: "PullRequestEvent", action: "opened", merged: false, at: fetchedAt,
+    url: `https://github.com/${repo}/pull/1`, number: 1 };
+  const signal = AbortSignal.timeout(5_000);
+  const snapshot = (events: ProjectEvent[]) => ({ fetchedAt, repositories: [{ repo, events }] });
+  const sent: string[] = [];
+  const errors: string[] = [];
+  let attempts = 0;
+  const feed = openProjectFeed({ statePath: path, channelId: "guard-recovery", repos: [repo], secrets: () => [secret],
+    now: () => Date.parse(fetchedAt),
+    async summarize() {
+      if (++attempts === 1) throw new DOMException("fixture timeout", "TimeoutError");
+      return `${secret} PR #1 已确认合并。`;
+    },
+    async publish({ content }) { sent.push(content); }, onError: (_source, reason) => errors.push(reason),
+  });
+  const db = new DatabaseSync(path);
+  try {
+    await feed.tick(snapshot([]), signal);
+    await feed.tick(snapshot([event]), signal);
+    assert.equal(attempts, 1);
+    assert.deepEqual(errors, ["TimeoutError"]);
+    await feed.tick(snapshot([]), signal);
+    assert.equal(attempts, 2);
+    assert.deepEqual(sent, []);
+    assert.deepEqual({ ...db.prepare("SELECT content FROM pending_announcements").get() }, { content: null });
+    db.prepare("UPDATE pending_announcements SET content = ?").run(`${secret} PR #1 已确认合并。`);
+    await feed.tick(snapshot([]), signal);
+    assert.deepEqual(sent, []);
+    assert.equal(db.prepare("SELECT content FROM pending_announcements").get()?.content, null);
+    db.prepare("UPDATE pending_announcements SET content = ?").run(`${secret} PR #1 已打开。`);
+    await feed.tick(snapshot([]), signal);
+    assert.deepEqual(sent, ["[REDACTED] PR #1 已打开。"]);
+  } finally { db.close(); feed.close(); await rm(directory, { recursive: true, force: true }); }
 });

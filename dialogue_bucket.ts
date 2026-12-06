@@ -54,7 +54,7 @@ const inProgress = "status IN ('queued','outbox')";
 const tailTurns = 6;
 const tailBytes = 8 * 1024;
 const resultBytes = 18 * 1024;
-const unresolvedReply = "这条回复未通过内容校验，暂不发送。请换个说法再问一次，或直接查看卡片的技术详情。";
+const unresolvedReply = "暂时无法给出可靠的回答。你可以换个说法再问一次。";
 
 function data(source: string, value: unknown) {
   // JSON escaping keeps markup in external values from imitating prompt section boundaries.
@@ -142,7 +142,7 @@ export function createDialogueBuckets({ store, eventsPath, agent, port, secrets,
       AbortSignal.any([shutdown, AbortSignal.timeout(20_000)]));
     if (guarded) return guarded;
     const stripped = guardHumanText(stripUnallowedUrls(sanitizeText(text), observed, prefixes), guardOptions);
-    return stripped.ok ? stripped.text : unresolvedReply;
+    return stripped.ok && !stripped.needsRewrite ? stripped.text : unresolvedReply;
   }
   const findTurn = (id: string) => db.prepare("SELECT * FROM dialogue_turns WHERE discord_message_id = ?").get(id) as Turn | undefined;
   const findBucket = (turn: Turn) => db.prepare(`SELECT * FROM dialogue_buckets WHERE ${bucketWhere}`).get(...coordinates(turn)) as Bucket;

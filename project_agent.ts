@@ -502,8 +502,9 @@ function digestInput(eventType: ProjectEvent["type"], events: DigestEvent[]): Di
 function digestFooter(omitted: DigestInput["omitted"]) {
   if (!omitted) return "";
 
-  let footer = `\n\n另有 ${omitted.total} 条事件未逐条列出。`;
-  const additionalRepos = (count: number) => count ? `\n及另外 ${count} 个仓库。` : "";
+  const total = `\n\n另有 ${omitted.total} 条事件未逐条列出。`;
+  let footer = `${total} 按仓库查看省略的事件。`;
+  const additionalRepos = (count: number) => count ? `\n另有 ${count} 个仓库的入口未显示。` : "";
   let listed = 0;
   for (const { repo, count, url } of omitted.byRepository) {
     if (listed === digestFooterRepoLimit) break;
@@ -513,6 +514,7 @@ function digestFooter(omitted: DigestInput["omitted"]) {
     footer += line;
     listed++;
   }
+  if (!listed) footer = total;
   footer += additionalRepos(omitted.byRepository.length - listed);
   return footer;
 }
@@ -630,7 +632,7 @@ function renderReleaseSummary({ groups, hasOtherEvents }: { groups: ReleaseGroup
   const limit = discordMessageLimit - footer.length - otherReserve;
   const blocks = groups.map(({ repo, releases }, index) => {
     const tags = [...new Set(releases.flatMap(({ tag }) => tag ? [escapeReleaseMarkdown(tag)] : []))];
-    const range = tags.length > 1 ? `${tags[0]} ~ ${tags.at(-1)}` : tags[0] ?? `${repo} 发布`;
+    const range = tags.length > 1 ? `${tags[0]} 至 ${tags.at(-1)}` : tags[0] ?? `${repo} 发布`;
     const header = `## ${range}`;
     const sources = releases.map(({ label, attribution, url }) => `- [${label}](<${url}>)${attribution}`);
     return { header, sources, details: summaries.get(index) ?? [] };

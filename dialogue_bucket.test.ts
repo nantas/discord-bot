@@ -542,7 +542,7 @@ test("rollover sweeps before reminders, reconciles lost receipts across restarts
   f.setTime("2026-02-01T16:00:00Z");
   await tick(signal);
   assert.equal(sent.length, 4);
-  assert.match(sent[3].content, /00:00–08:00 CST.*等待人工.*human-tx.*确认范围.*等待审批.*approval-tx.*批准范围.*运行中 0.*排队中 1.*等待外部事件 0/s);
+  assert.match(sent[3].content, /^2 项事务需要人工处理。.*00:00–08:00 CST.*等待人工.*确认范围.*等待审批.*批准范围.*`\/inbox`.*运行概况.*排队中 1 项/s);
   assert.match(sent[3].content, /\[REDACTED\]/);
   assert.doesNotMatch(JSON.stringify(sent), /other-repo|owner\/private|fixture-opaque/);
   f.reopen();

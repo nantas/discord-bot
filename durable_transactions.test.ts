@@ -4189,7 +4189,7 @@ test("an upgraded parked CONSULT releases resources and does not absorb a fresh 
   assert.equal(f.store.transaction(fresh.transactionId)?.status, "running");
   assert.equal(f.store.dueRunnerCleanups(16).some(job => job.transactionId === id && job.terminal === legacy.terminal), true);
   assert.equal(select(f, "SELECT 1 FROM worktree_cleanup_queue WHERE transactionId = ?", id).length, 1);
-  assert.match(f.store.phaseHandoff(id)!.handoff.summary, /运行器连续退出.*发起新的咨询/);
+  assert.match(f.store.phaseHandoff(id)!.handoff.summary, /后台处理进程连续退出.*发起新的咨询/);
   const slots = select(f, `SELECT disposition, last_notice_json FROM presentation_slots WHERE json_extract(last_notice_json,'$.transactionId') = ?`, id);
   assert.ok(slots.some(slot => slot.disposition === "fyi" && JSON.parse(String(slot.last_notice_json)).kind === "phase-handoff"));
   assert.ok(slots.some(slot => slot.disposition === "fyi" && JSON.parse(String(slot.last_notice_json)).badge === "咨询已结束"));
@@ -4336,7 +4336,7 @@ test("CONSULT failures complete with durable FYI handoffs and release runner res
     assert.equal(handoffs[0].status, "completed");
     assert.equal(handoffs[0].handoff.intent, "info");
     const reasons = { planning: "工作树不可用", worktree: "工作树不可用", "missing-entry-skill": "工作流绑定已变更",
-      launch: "无法连接 Herdr", "first-exit": "运行器在提交结果前退出" };
+      launch: "无法连接 Herdr", "first-exit": "咨询进程在提交结果前退出" };
     const reason = reasons[mode];
     assert.ok(handoffs[0].handoff.summary.includes(reason));
     assert.match(handoffs[0].handoff.summary, /发起新的咨询/);
@@ -4382,7 +4382,7 @@ test("ambiguous CONSULT launch persists named cleanup and closes the orphan afte
   const done = f.store.transaction(transactionId)!;
   assert.equal(done.status, "completed");
   assert.equal(f.store.lease(done), undefined);
-  assert.match(f.store.phaseHandoff(transactionId)!.handoff.summary, /运行器启动结果未知.*发起新的咨询/);
+  assert.match(f.store.phaseHandoff(transactionId)!.handoff.summary, /后台处理进程启动结果未知.*发起新的咨询/);
   assert.deepEqual(f.store.unresolvedEffects(transactionId), []);
   assert.deepEqual(select(f, "SELECT receipt FROM transaction_effects WHERE transactionId = ? AND kind = 'runner-launch'", transactionId),
     [{ receipt: JSON.stringify({ status: "cleanup_queued" }) }]);
@@ -7277,4 +7277,37 @@ test("follow-up projection keeps two thousand Chinese characters of Lead context
     label: `记录 ${index}`, url: `https://example.test/${index}`, detail: "细".repeat(400) })) }, []);
   assert.ok(Buffer.byteLength(JSON.stringify(bounded).replaceAll("<", "\\u003c")) <= 16 * 1024);
   assert.ok((bounded.evidence?.length ?? 0) > 0);
+});
+
+test("presentation follows changed titles and actions, skips failed consultations, and clears resolved blocker copy", async t => {
+  const f = fixture(t);
+  const { id } = await f.launch();
+  const tx = f.store.transaction(id)!;
+  const handoff = { summary: "原始交接说明。" };
+  const calls: [string | undefined, string | undefined][] = [];
+  const discord = fakeDiscord();
+  const edits: ReturnType<typeof renderNoticePayload>[] = [];
+  const view = createDurablePresentation(f.store, f.config, { ...discord.port, async edit(_channel, _id, message) {
+    edits.push(renderNoticePayload(message, true));
+  } }, () => [], async ({ title, action }) => { calls.push([title, action]); return "等待人工恢复。"; });
+  f.issue = consultIssueState;
+  const consult = f.intent().envelope;
+  const review = f.intent(pr).envelope;
+  assert.ok(consult && review);
+  const run = (key: string, title: string, envelope: typeof tx.envelope, phase = "完成") => view.handoff!({ ...tx, objectTitle: title, envelope }, { handoffKey: key, transactionId: id, phase, status: "completed", version: tx.version,
+    generation: tx.generation, handoff, created_at: f.now, presented_at: null });
+  await run("title-a", "原始标题", consult);
+  await run("title-b", "更新标题", consult);
+  await run("action-c", "更新标题", review);
+  await run("failed-consult", "更新标题", consult, "咨询失败");
+  assert.deepEqual(calls, [["原始标题", "CONSULT"], ["更新标题", "CONSULT"], ["更新标题", "REVIEW"]]);
+
+  f.store.phase(tx, "需要确认", "waiting-human", handoff.summary, tx.checkpoint, "side_effect_unknown", handoff);
+  await view.blocker(f.store.transaction(id)!);
+  const slot = f.store.listOpenPresentationSlots("parent-channel").find(row => JSON.parse(row.last_notice_json).kind === "blocker")!;
+  assert.equal(JSON.parse(slot.last_notice_json).presentedBody, "等待人工恢复。");
+  await view.resolveBlocker!(slot);
+  assert.match(JSON.stringify(edits.at(-1)), /阻塞已恢复/);
+  assert.doesNotMatch(JSON.stringify(edits.at(-1)), /等待人工恢复/);
+  assert.equal(JSON.parse(f.store.getPresentationSlot(slot.slot_key)!.last_notice_json).presentedBody, undefined);
 });

@@ -5,7 +5,7 @@ import { formatPullRequestAnnouncement, isReleaseAnnouncement, summaryRequestId,
   type SummaryGeneration, type SummaryInput, type SummaryInspection } from "./project_agent.ts";
 import { defaultAnnouncementTypes } from "./project_channels.ts";
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
-import { guardHumanText, guardWithHumanRewrite, stripUnallowedUrls, truncateStructuredMarkdown, type RewriteHumanText } from "./human_text_guard.ts";
+import { guardHumanText, guardWithHumanRewrite, type RewriteHumanText } from "./human_text_guard.ts";
 
 type PendingSummary = { content: string | null; attempt: number; nonce: string | null; generation_started_at: number | null };
 type PendingAnnouncement = PendingSummary & { id: string; repo: string; events: string };
@@ -167,21 +167,34 @@ function createProjectFeed(db: DatabaseSync, {
   secrets, rewriteHumanText, onError,
 }: FeedOptions) {
   const sanitizeText = secrets ? (text: string) => redactBucketText(text, secrets()) : (text: string) => text;
-  /** Rejects unverifiable links and merge claims before a broadcast is stored or sent. */
-  async function guardedContent(draft: string, events: readonly ProjectEvent[], surface: "announce" | "digest", signal: AbortSignal) {
-    const allowedUrls = [...new Set(events.flatMap(({ url }) => url ? [url] : []))];
-    // The code-appended digest footer and related-object references stay inside subscribed repositories.
-    const allowedUrlPrefixes = [...subscribedRepos].map(repo => `https://github.com/${repo.toLowerCase()}/`);
-    const confirmedMergeUrls = new Set(events.filter(({ merged, action }) => merged === true || action === "merged").map(({ url }) => url));
-    const guardOptions = { surface, allowedUrls, allowedUrlPrefixes, confirmedMergeUrls, sanitizeText, maxLength: 1900 };
-    const grounded = { surface, events: events.map(({ id, url, merged, action, actor, number, type }) => ({ id, url, merged, action, actor, number, type })) };
-    const rewriteSignal = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
-    const guarded = await guardWithHumanRewrite(draft, guardOptions, grounded, rewriteHumanText, rewriteSignal);
-    if (guarded) return guarded;
-    // Keep the verified facts and drop only the links the guard could not confirm.
-    const stripped = guardHumanText(stripUnallowedUrls(sanitizeText(draft), allowedUrls, allowedUrlPrefixes), guardOptions);
-    return stripped.ok ? stripped.text : null;
+  function guardOptions(events: readonly ProjectEvent[], surface: "announce" | "digest") {
+    return {
+      surface, sanitizeText, maxLength: 1900, expectedEventCount: events.length,
+      allowedUrls: events.map(({ url }) => url),
+      confirmedMergeUrls: new Set(events.filter(({ type, merged, action }) =>
+        type === "PullRequestEvent" && (merged === true || (merged === undefined && action === "merged"))).map(({ url }) => url)),
+    };
   }
+
+  async function guardedContent(draft: string, events: readonly ProjectEvent[], surface: "announce" | "digest", signal: AbortSignal) {
+    const checks = guardOptions(events, surface);
+    const grounded = { surface, events: events.map(({ url, merged, action, number, type }) => ({ url, merged, action, number, type })) };
+    const guarded = await guardWithHumanRewrite(draft, checks, grounded, rewriteHumanText, signal);
+    return guarded ?? checkedContent(draft, events, surface);
+  }
+
+  function checkedContent(draft: string, events: readonly ProjectEvent[], surface: "announce" | "digest") {
+    const result = guardHumanText(draft, guardOptions(events, surface));
+    return result.ok ? result.text : null;
+  }
+
+  function queuedContent(draft: string | null, events: readonly ProjectEvent[], surface: "announce" | "digest", attempted: boolean) {
+    const checked = draft ? checkedContent(draft, events, surface) : null;
+    // An uncertain send keeps its nonce. A safe placeholder lets Discord reconcile
+    // the original receipt without replaying an unsafe body from a legacy queue.
+    return checked ?? (attempted ? checkedContent("这批 GitHub 动态暂时无法显示。请在 GitHub 查看原始记录。", events, surface) : null);
+  }
+
   const subscribedRepos = new Set(repos);
   const includedTypes = new Set(announcementIntervals?.keys() ?? announcementTypes ?? defaultAnnouncementTypes);
   const knownRepo = db.prepare("SELECT 1 FROM repositories WHERE name = ?");
@@ -396,8 +409,7 @@ function createProjectFeed(db: DatabaseSync, {
       if (pendingSettlements.has(key) || !delivery.markAttempt()) return;
       latestSends.set(key, attempt);
       try {
-        // Redaction happens once, at the single outbound choke point for announcements and digests.
-      await publish({ content: truncateStructuredMarkdown(sanitizeText(content), 1900, "\n……（其余内容已省略）"), nonce }, sendSignal);
+        await publish({ content, nonce }, sendSignal);
       } catch (error) {
         if (!closed && !previouslyUnconfirmed && !pendingSettlements.has(key)
           && error instanceof AnnouncementRejected && latestSends.get(key) === attempt) {
@@ -470,11 +482,14 @@ function createProjectFeed(db: DatabaseSync, {
           if (!events.length) delivered.run(id);
           else if (events.length !== queued.length) {
             deferredGenerations.add(narrowAnnouncement(row, events));
-          } else if (result.content) saveContent.run(result.content, id);
-          else {
-            incrementAttempt.run(id);
-            if (result.retryNow) deferredGenerations.add(id);
-            else recordFailure(id, repo, new Error("Agent 未返回摘要"), false);
+          } else {
+            const safe = result.content && await guardedContent(result.content, events, "announce", waitSignal);
+            if (safe) saveContent.run(safe, id);
+            else {
+              incrementAttempt.run(id);
+              if (result.retryNow) deferredGenerations.add(id);
+              else recordFailure(id, repo, new Error("Agent 未返回可用摘要"), false);
+            }
           }
         } catch (error) {
           recordFailure(id, repo, error, deadline !== undefined);
@@ -496,11 +511,14 @@ function createProjectFeed(db: DatabaseSync, {
         const filtered = transaction(() => filterDigest(row));
         if (filtered === "removed") return;
         if (filtered === "narrowed") deferredGenerations.add(window);
-        else if (result.content) saveDigest.run(result.content, window);
         else {
-          retryDigest.run(window);
-          if (result.retryNow) deferredGenerations.add(window);
-          else recordFailure(window, eventType, new Error("Agent 未返回摘要"), false);
+          const safe = result.content && await guardedContent(result.content, events.map(({ event }) => event), "digest", waitSignal);
+          if (safe) saveDigest.run(safe, window);
+          else {
+            retryDigest.run(window);
+            if (result.retryNow) deferredGenerations.add(window);
+            else recordFailure(window, eventType, new Error("Agent 未返回可用摘要"), false);
+          }
         }
       } catch (error) {
         recordFailure(window, eventType, error, deadline !== undefined);
@@ -631,8 +649,8 @@ function createProjectFeed(db: DatabaseSync, {
       }
       try {
         let { content, nonce } = row;
+        const events = readDigestEvents(window);
         if (!nonce) {
-          const events = readDigestEvents(window);
           const id = digestId(channelId, eventType, events.map(({ event }) => event.id));
           if (!content) {
             const waitSignal = generationSignal();
@@ -645,9 +663,15 @@ function createProjectFeed(db: DatabaseSync, {
           }
           nonce = id.slice(0, 24);
         }
-        if (!content) throw new Error("缺少已冻结的汇总正文");
+        const currentEvents = events.map(({ event }) => event);
+        const safe = queuedContent(content, currentEvents, "digest", Boolean(row.nonce));
+        if (safe !== content) saveDigest.run(safe, window);
+        if (!safe) {
+          retryDigest.run(window);
+          throw new Error("汇总正文未通过校验");
+        }
         const deliveryNonce = nonce;
-        await sendAnnouncement(content, deliveryNonce, Boolean(row.nonce), signal, {
+        await sendAnnouncement(safe, deliveryNonce, Boolean(row.nonce), signal, {
           key: deliveryKeyPrefix + deliveryNonce,
           source: eventType,
           markAttempt: () => markDigestSending.run(deliveryNonce, window, row.nonce).changes > 0,
@@ -720,8 +744,14 @@ function createProjectFeed(db: DatabaseSync, {
             }
             content = await generateAnnouncement(id, row.repo, events, attempt, waitSignal);
           }
+          const safe = queuedContent(content, events, "announce", Boolean(row.nonce));
+          if (safe !== content) saveContent.run(safe, id);
+          if (!safe) {
+            incrementAttempt.run(id);
+            throw new Error("播报正文未通过校验");
+          }
           const nonce = row.nonce ?? id.slice(0, 24);
-          await sendAnnouncement(content, nonce, Boolean(row.nonce), signal, {
+          await sendAnnouncement(safe, nonce, Boolean(row.nonce), signal, {
             key: id,
             source: row.repo,
             markAttempt: () => markPendingSending.run(nonce, id, row.nonce).changes > 0,

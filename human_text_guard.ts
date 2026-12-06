@@ -3,7 +3,7 @@ import { addAbortListener } from "node:events";
 export type HumanSurface = "handoff-card" | "dialogue" | "announce" | "digest" | "release";
 export type GuardIssue =
   | "empty_text" | "unallowed_url" | "unclosed_code_fence" | "broken_markdown_link" | "unconfirmed_merged_claim"
-  | "unexpected_mention"
+  | "unexpected_mention" | "unexpected_event_count"
   | "wall_of_text" | "leading_hash_or_raw_url" | "em_dash" | "ascii_quote_in_cn" | "ai_slop_phrase"
   | "decorative_emoji" | "redundant_escape" | "restated_bold_label" | "raw_long_url" | "prose_colon";
 export type GuardOptions = {
@@ -13,6 +13,7 @@ export type GuardOptions = {
   allowedUrlPrefixes?: Iterable<string>;
   forbidMergedClaim?: boolean;
   confirmedMergeUrls?: ReadonlySet<string>;
+  expectedEventCount?: number;
   maxLength?: number;
   sanitizeText?: (value: string) => string;
 };
@@ -24,21 +25,32 @@ const inlineCodePattern = () => /(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)/g;
 const blank = (value: string) => value.replace(/[^\n]/g, " ");
 const hashPattern = () => /(?<![a-z0-9_])[a-f0-9]{40,64}(?![a-z0-9_])/gi;
 
-function urls(value: string) {
-  return Array.from(value.matchAll(/https?:\/\/[^\s<>"“”`\[\]\\，。！？；：、（）]+/gi), match => {
-    let url = match[0];
+const anglePattern = /<(https?:\/\/[^<>\s]+)>/i;
+const barePattern = /https?:\/\/[^\s<>"“”`\[\]\\，。！？；：、（）]+/i;
+
+function urlSpans(value: string) {
+  const pattern = new RegExp(`(${linkPattern().source})|${anglePattern.source}|(${barePattern.source})`, "gi");
+  return Array.from(value.matchAll(pattern), match => {
+    const [raw, link, angle, bare] = match;
+    const index = match.index;
+    if (link) {
+      const separator = link.lastIndexOf("](");
+      const label = link.slice(link.indexOf("[") + 1, separator);
+      const url = link.slice(separator + 2, -1).trim().replace(/^<|>$/g, "");
+      return { url, label, index, end: index + raw.length, bare: false };
+    }
+    if (angle) return { url: angle, index, end: index + raw.length, bare: false };
+    let url = bare!;
     while (url.endsWith(")") && url.split(")").length > url.split("(").length) url = url.slice(0, -1);
-    // Sentence punctuation after a bare URL is not part of the destination.
-    while (/[.,;:!?]$/.test(url)) url = url.slice(0, -1);
-    return { url, index: match.index };
+    url = url.replace(/[.,;:!?]+$/, "");
+    return { url, index, end: index + url.length, bare: true };
   });
 }
 
-export function extractUrls(value: string) {
-  // Angle-delimited destinations preserve punctuation exactly, including URL path parentheses.
-  const angle = /<(https?:\/\/[^<>\s]+)>/gi;
-  const delimited = Array.from(value.matchAll(angle), match => ({ url: match[1]!, index: match.index + 1 }));
-  return [...delimited, ...urls(value.replace(angle, blank))].sort((a, b) => a.index - b.index).map(({ url }) => url);
+export function extractUrls(value: string): string[] {
+  return urlSpans(value).flatMap(({ url, label }) => [
+    ...(/^https?:\/\//i.test(url) ? [url] : []), ...(label ? extractUrls(label) : []),
+  ]);
 }
 
 type Fence = { open: string; close: string; start: number };
@@ -67,13 +79,8 @@ function outsideCode(value: string) {
 }
 
 export function cleanEmptySlotArtifacts(value: string) {
-  const prose = outsideCode(value).replace(linkPattern(), blank);
-  const matches = [...prose.matchAll(/(?:基线[ \t]+(?=[。！？]|$))|(?:[ \t]*·[ \t]*(?=[。！？]|$))/gm)];
-  for (const match of matches.reverse()) {
-    const replacement = match[0].startsWith("基线") ? "基线" : "";
-    value = value.slice(0, match.index) + replacement + value.slice(match.index + match[0].length);
-  }
-  return value;
+  return value.replace(/(基线|提交|哈希|版本)[ \t]+([。！？!?.,;；，])/g, "$1$2")
+    .replace(/[ \t]*·[ \t]*(?=[。！？!?.,;；，]|$)/gm, "");
 }
 
 export function shortenHexHashesForProse(value: string) {
@@ -95,7 +102,7 @@ export function guardHumanText(value: string, options: GuardOptions): GuardResul
   const soft: GuardIssue[] = [];
   let text: string;
   try { text = cleanEmptySlotArtifacts((options.sanitizeText ?? (input => input))(value).trim().toWellFormed()); }
-  catch { return { ok: false, needsRewrite: true, text: "", issues: ["empty_text"] }; }
+  catch { return { ok: false, needsRewrite: false, text: "", issues: ["empty_text"] }; }
   const outside = outsideCode(text);
   const links = linkPattern();
   const linked = outside.replace(links, blank).replace(/<https?:\/\/[^<>\s]+>/gi, blank);
@@ -116,24 +123,32 @@ export function guardHumanText(value: string, options: GuardOptions): GuardResul
   }
   const prose = linked.replace(/https?:\/\/[^\s<>]+/gi, blank);
   if (/<(?:@!?|@&|#)\d+>|@(?:everyone|here)\b/i.test(outside)) hard.push("unexpected_mention");
-  const claimsMerge = (line: string) => /(?:已(?:经)?\s*(?:成功\s*)?合并|合并\s*(?:完成|成功|[了到入])|完成\s*合并|\bmerged\b(?!\s*[:=]\s*false)|(?:^|\s)合并(?=\s*\[))/i.test(
-    line.replace(/(?:尚未|并未|并没有|没有|不会|未曾|未被|未见|从未|未|无|不|没有确认)(?:成功|确认|完成|发生|执行)?合并|(?:not|never|no)\s+(?:been\s+)?merged/gi, ""));
+  const claimsMerge = (line: string) => /(?:已(?:经)?\s*(?:(?:成功|确认|完成)\s*)?合并|合并\s*(?:完成|成功|[了到入])|完成\s*合并|合入|\bmerged\b(?!\s*[:=]\s*false)|(?:^|\s)合并(?=\s*\[))/i.test(
+    line.replace(/(?:尚未|并未|并没有|没有|不会|未曾|未被|未见|从未|未|无|不|没有确认|并非)\s*(?:(?:成功|确认|完成|发生|执行)\s*)?(?:合并|合入)(?:了)?|(?:not|never|no)\s+(?:been\s+)?merged/gi, ""));
   if ((options.forbidMergedClaim || options.confirmedMergeUrls) && outside.split("\n").some(line => {
-    if (!claimsMerge(line.replace(linkPattern(), match => /^!?\[([^\]]*)\]/.exec(match)?.[1] ?? "").replace(/https?:\/\/[^\s<>]+/gi, blank))) return false;
+    const spans = urlSpans(line);
+    const visible = spans.reduceRight((text, { index, end, label }) =>
+      text.slice(0, index) + (label ?? blank(text.slice(index, end))) + text.slice(end), line);
+    if (!claimsMerge(visible) && !claimsMerge(line.replace(/<[^>]+>/g, ""))) return false;
     const prUrls = extractUrls(line).filter(url => /\/pull\/\d+(?:$|[#?])/.test(url));
-    return options.forbidMergedClaim || !prUrls.length || prUrls.some(url => !options.confirmedMergeUrls?.has(url));
+    const numbers = [...visible.matchAll(/(?:\bPR|拉取请求)\s*#\s*(\d+)/gi)].map(match => match[1]);
+    const linkedNumbers = new Set(prUrls.map(url => /\/pull\/(\d+)/.exec(url)?.[1]));
+    return options.forbidMergedClaim || !prUrls.length || prUrls.some(url => !options.confirmedMergeUrls?.has(url)) ||
+      numbers.some(number => !linkedNumbers.has(number));
   })) hard.push("unconfirmed_merged_claim");
+  if (options.expectedEventCount !== undefined && [...prose.matchAll(/(?:本批(?:次)?\s*(?:(?:总|共)计|共有|共|有)|事件(?:总数|合计)\s*[为：:]?)\s*([0-9０-９]+)\s*(?:条|项|个|件)/g)]
+    .some(([, count]) => Number(count!.normalize("NFKC")) !== options.expectedEventCount)) hard.push("unexpected_event_count");
   if (prose.split(/\n+/).some(line => !/^\s*(?:[-*+•]|\d+[.)])\s/.test(line) && line.trim().length > 260 && (line.match(/[。！？.!?](?=\s|$|[^\d\s])/g)?.length ?? 0) >= 4)) soft.push("wall_of_text");
   const lead = outside.split("\n").find(line => line.trim())?.slice(0, 50) ?? "";
-  if (options.surface === "handoff-card" && ([...lead.matchAll(hashPattern())].length > 0 || urls(lead).length > 0)) soft.push("leading_hash_or_raw_url");
+  if (options.surface === "handoff-card" && ([...lead.matchAll(hashPattern())].length > 0 || urlSpans(lead).some(span => span.bare))) soft.push("leading_hash_or_raw_url");
   if (/—/.test(prose)) soft.push("em_dash");
   if (prose.split("\n").some(line => /\p{Script=Han}/u.test(line) && /"[^"\n]+"/.test(line))) soft.push("ascii_quote_in_cn");
   if (/本质是|不是[^。！？\n]{1,100}而是|值得注意的是|赋能|抓手|闭环/.test(prose)) soft.push("ai_slop_phrase");
   // Protocol status badges carry state. Anything else is decoration.
-  if (/[\p{Extended_Pictographic}\p{Regional_Indicator}]|[0-9#*]\uFE0F?\u20E3/u.test(prose.replace(/[\u{1F534}\u{1F7E0}\u{1F535}\u26AA}\u26A0\u{1F195}\u{1F504}\u{1F7E3}\u2705\u274C\u{1F4AC}\u2B06\u{1F4E6}]\uFE0F?/gu, ""))) soft.push("decorative_emoji");
+  if (/[\p{Extended_Pictographic}\p{Regional_Indicator}]|[0-9#*]\uFE0F?\u20E3/u.test(prose.replace(/[\u{1F534}\u{1F7E0}\u{1F535}\u26AA\u26A0\u{1F195}\u{1F504}\u{1F7E3}\u2705\u274C\u{1F4AC}\u2B06\u{1F4E6}]\uFE0F?/gu, ""))) soft.push("decorative_emoji");
   if (/\\#/.test(prose)) soft.push("redundant_escape");
   if (/\*\*([^*\n：:]{1,20})[：:]?\*\*[：:]?\s*\1/.test(prose)) soft.push("restated_bold_label");
-  if (urls(linked).some(({ url }) => url.length > 60)) soft.push("raw_long_url");
+  if (urlSpans(linked).some(({ url, bare }) => bare && url.length > 60)) soft.push("raw_long_url");
   if (/\p{Script=Han}[：:]\s*\S/u.test(prose)) soft.push("prose_colon");
   if (!hard.length && options.maxLength !== undefined) text = truncateStructuredMarkdown(text, options.maxLength, omission).trim();
   if (!text.trim() && !hard.includes("empty_text")) hard.push("empty_text");
@@ -144,6 +159,7 @@ const feedback: Record<GuardIssue, string> = {
   empty_text: "给出有事实依据的短消息", unallowed_url: "删除白名单之外的链接，原样复制可用链接", unexpected_mention: "删除 Discord 提及、频道引用和群体提及",
   unclosed_code_fence: "闭合代码围栏", broken_markdown_link: "修复链接或去掉链接语法",
   unconfirmed_merged_claim: "只陈述已核实的状态，不把关闭写成合并",
+  unexpected_event_count: "只使用已确认的批次事件总数",
   wall_of_text: "结论先行，其余内容分成短段或分点", leading_hash_or_raw_url: "把长哈希和原始 URL 移到后面",
   em_dash: "删掉长破折号，改成短句", ascii_quote_in_cn: "中文正文使用全角引号",
   ai_slop_phrase: "删去套话和宽泛术语", decorative_emoji: "删去装饰性表情",
@@ -159,12 +175,11 @@ export function stripUnallowedUrls(value: string, allowedUrls: Iterable<string> 
   const allowed = new Set(allowedUrls ?? []);
   const prefixes = [...(allowedUrlPrefixes ?? [])].map(prefix => prefix.toLowerCase());
   const permitted = (url: string) => allowed.has(url) || prefixes.some(prefix => url.toLowerCase().startsWith(prefix));
-  let text = value.replace(linkPattern(), match => {
-    const destination = match.slice(match.lastIndexOf("](") + 2, -1).trim().replace(/^<|>$/g, "");
-    return permitted(destination) ? match : match.slice(match.indexOf("[") + 1, match.lastIndexOf("]("));
-  });
-  for (const { url, index } of [...urls(text)].reverse()) {
-    if (!permitted(url)) text = text.slice(0, index) + "（链接已省略）" + text.slice(index + url.length);
+  let text = value;
+  for (const { url, label, index, end } of urlSpans(value).reverse()) {
+    if (safeUrl(url) && permitted(url)) continue;
+    const replacement = label === undefined ? "（链接已省略）" : stripUnallowedUrls(label, allowed, prefixes);
+    text = text.slice(0, index) + replacement + text.slice(end);
   }
   return text;
 }
@@ -181,8 +196,8 @@ export async function withinHumanTextDeadline<T>(work: () => Promise<T>, signal:
 export async function guardWithHumanRewrite(draft: string, options: GuardOptions, grounded: unknown,
   rewrite: RewriteHumanText | undefined, signal: AbortSignal) {
   const result = guardHumanText(draft, options);
-  if (!rewrite || (result.ok && !result.needsRewrite)) return result.ok ? result.text : undefined;
-  if (!result.text) return;
+  if (!result.ok) return;
+  if (!rewrite || !result.needsRewrite) return result.text;
   const bounded = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
   try {
     const replacement = await withinHumanTextDeadline(() => rewrite({ draft: result.text, issues: result.issues, grounded }, bounded), bounded);
@@ -242,7 +257,9 @@ export function truncateStructuredMarkdown(value: string, limit: number, suffix 
     const end = cutAt(value, max);
     const part = value.slice(0, end).trimEnd();
     const fence = closingFence(part);
-    if (part.length + fence.length <= limit - ending.length) return part + fence + ending;
+    const endsAtFence = fence || /(?:^|\n) {0,3}(?:`{3,}|~{3,})$/.test(part);
+    const separator = endsAtFence && ending && !ending.startsWith("\n") ? "\n" : "";
+    if (part.length + fence.length + separator.length + ending.length <= limit) return part + fence + separator + ending;
     max = end - 1;
   }
   return ending.trimStart();

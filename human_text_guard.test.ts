@@ -175,3 +175,34 @@ test("guard output honors the surface length budget", () => {
   assert.match(guarded.text, /（其余内容已省略）$/);
   assert.equal(guarded.ok, true);
 });
+
+test("literal empty-slot cleanup and canonical URL spans preserve valid evidence", () => {
+  const url = "https://example.test/a!";
+  const folded = `[基线记录](<${url}>)`;
+  assert.equal(cleanEmptySlotArtifacts(`发布基线 ${folded}。`), `发布基线 ${folded}。`);
+  assert.equal(cleanEmptySlotArtifacts("当前基线 `abcdef0`。提交 。版本 ？"), "当前基线 `abcdef0`。提交。版本？");
+  assert.deepEqual(extractUrls(`${folded} 与 <${url}>、[普通链接](${url})`), [url, url, url]);
+  assert.equal(stripUnallowedUrls(`${folded} 与 <https://unlisted.test/n>`, [url]), `${folded} 与 （链接已省略）`);
+});
+
+test("a clipped fence stays closed and a hard failure never invokes the rewrite", async () => {
+  const input = "```ts\n" + "a".repeat(200) + "\n```";
+  const cut = truncateStructuredMarkdown(input, 60, "…");
+  assert.ok(cut.length <= 60);
+  assert.match(cut, /\n```\n…$/);
+  assert.deepEqual(guardHumanText(cut, { surface: "dialogue" }).issues, []);
+  let calls = 0;
+  const result = await guardWithHumanRewrite("正文\n```ts", options, {}, async () => { calls++; return "改写。"; }, linear);
+  assert.equal(result, undefined);
+  assert.equal(calls, 0);
+});
+
+test("batch totals and affirmative merge variants require structured evidence", () => {
+  const opts: GuardOptions = { surface: "announce", confirmedMergeUrls: new Set(), expectedEventCount: 1 };
+  for (const text of ["已确认合并。", "已合并。", "合并了。", "合入主分支。"])
+    assert.ok(guardHumanText(text, opts).issues.includes("unconfirmed_merged_claim"), text);
+  for (const text of ["未合并。", "尚未合并。", "没有合并。", "并非合并。", "未合入。"])
+    assert.ok(guardHumanText(text, opts).ok, text);
+  assert.ok(guardHumanText("本批共有 99 条 PR。", opts).issues.includes("unexpected_event_count"));
+  assert.ok(guardHumanText("本批共有 1 条 PR。", opts).ok);
+});
