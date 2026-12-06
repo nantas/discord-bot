@@ -872,6 +872,7 @@ test("upgrades the exact deployed EventStore schema, preserving all eight tables
       ["event_inbox", ["created_at", "updated_at", "match_outcome"]],
       ["event_deliveries", ["created_at", "updated_at", "acked_at"]],
       ["event_routes", ["created_at", "updated_at"]],
+      ["event_issue_snapshots", ["close_revision"]],
     ]);
     for (let open = 0; open < 2; open++) {
       const store = new EventStore(path, "fixture");
@@ -883,7 +884,7 @@ test("upgrades the exact deployed EventStore schema, preserving all eight tables
           const migrated = store.db.prepare(`PRAGMA table_info(${table})`).all();
           assert.deepEqual(migrated.slice(0, columns.length), columns);
           assert.deepEqual(migrated.slice(columns.length).map(({ name, type }) => [name, type]),
-            (additions.get(table) ?? []).map((name) => [name, "TEXT"]));
+            (additions.get(table) ?? []).map((name) => [name, name === "close_revision" ? "INTEGER" : "TEXT"]));
           const projection = columns.map(({ name }) => name).join(", ");
           assert.deepEqual(store.db.prepare(`SELECT ${projection} FROM ${table}`).all(), db.prepare(`SELECT * FROM ${table}`).all());
         }

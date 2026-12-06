@@ -967,6 +967,118 @@ test("issue field webhooks and polling share one stage revision", async (context
   }
 });
 
+test("a field webhook and a close observation share one dispatch for the close revision", async (context) => {
+  const orders = [
+    ["poll", "field_removed", "closed"],
+    ["field_removed", "closed", "poll"],
+    ["closed", "field_removed", "poll"],
+  ];
+  for (const order of orders) {
+    await context.test(order.join(" then "), async (child) => {
+      const f = fixture(child);
+      const open: IssueState = { ...issueState, stage: "ready", labels: ["type:tooling"] };
+      f.state = open;
+      f.bus.watchIssue(issue);
+      await f.bus.processOnce();
+      const closedAt = later;
+      const closeKey = stableKey(repo.id, "issue", issue.object.number, "issue-close", closedAt);
+      f.state = { ...open, state: "closed", closedAt, stage: null, updatedAt: closedAt };
+      for (const action of order) {
+        if (action === "poll") {
+          f.advance();
+          await f.bus.processOnce();
+          f.reopen();
+          await f.bus.processOnce();
+        } else {
+          f.events.push(event(f.events.length + 1, issue, { action, updatedAt: closedAt }));
+          await f.consume();
+        }
+        assert.deepEqual(f.routes.map(({ envelope, event }) => [envelope?.action, event.eventKey]), [["CONSULT", closeKey]]);
+        assert.deepEqual(readRows(f.database, "SELECT revision, close_revision FROM event_issue_snapshots"),
+          [{ revision: 2, close_revision: 2 }]);
+      }
+      assert.deepEqual(readRows(f.database, "SELECT eventKey, status FROM event_routes"), [{ eventKey: closeKey, status: "complete" }]);
+      const inbox = readRows(f.database, "SELECT json_extract(event, '$.eventKey') AS eventKey FROM event_inbox");
+      assert.deepEqual(inbox, Array.from({ length: order[0] === "poll" ? 3 : 2 }, () => ({ eventKey: closeKey })));
+    });
+  }
+});
+
+test("snapshot subscribers receive post-close field revisions and the next close cycle", async (context) => {
+  const f = fixture(context);
+  const open: IssueState = { ...issueState, stage: "ready", labels: ["type:tooling"] };
+  f.state = open;
+  f.bus.watchIssue(issue);
+  await f.bus.processOnce();
+  f.bus.subscribe(sub(issue, { eventActions: [{ event: "issue_snapshot", actions: ["changed"] }] }));
+  const closedAt = later;
+  const reopenedAt = "2026-01-04T00:00:00Z";
+  const closedAgainAt = "2026-01-05T00:00:00Z";
+  const issueKey = (kind: string, value: string | number) => stableKey(repo.id, "issue", issue.object.number, kind, value);
+  const transitions = [
+    { action: "closed", state: { ...open, state: "closed", closedAt, updatedAt: closedAt },
+      closeRevision: 2, key: issueKey("issue-close", closedAt) },
+    { action: "field_removed", state: { ...open, state: "closed", closedAt, stage: null, updatedAt: "2026-01-03T00:00:00Z" },
+      closeRevision: 2, key: issueKey("issue-state", 3) },
+    { action: "reopened", state: { ...open, closedAt: null, updatedAt: reopenedAt },
+      closeRevision: null, key: issueKey("issue-state", 4) },
+    { action: "closed", state: { ...open, state: "closed", closedAt: closedAgainAt, updatedAt: closedAgainAt },
+      closeRevision: 5, key: issueKey("issue-close", closedAgainAt) },
+  ] as const;
+  for (const [index, { action, state, closeRevision, key }] of transitions.entries()) {
+    f.state = state;
+    f.events.push(event(index + 1, issue, { action, updatedAt: state.updatedAt }));
+    await f.consume();
+    assert.equal(f.deliveries.length, index + 1);
+    const delivery = f.deliveries[index];
+    assert.deepEqual([delivery.name, delivery.action, delivery.eventKey, delivery.state], ["issue_snapshot", "changed", key, state]);
+    assert.deepEqual(readRows(f.database, "SELECT revision, close_revision FROM event_issue_snapshots"),
+      [{ revision: index + 2, close_revision: closeRevision }]);
+    f.bus.ackDelivery(delivery);
+    if (action === "closed") f.reopen();
+  }
+  assert.deepEqual(f.routes, []);
+  assert.deepEqual(readRows(f.database, "SELECT eventKey FROM event_deliveries ORDER BY ordering"),
+    transitions.map(({ key }) => ({ eventKey: key })));
+});
+
+test("legacy issue snapshots backfill close revisions and preserve them across later field updates", async (context) => {
+  const f = fixture(context);
+  const otherIssue = { ...issue, object: { kind: "issue", number: 13 } } as const;
+  const open: IssueState = { ...issueState, stage: "ready", labels: ["type:tooling"] };
+  f.state = open;
+  f.bus.watchIssue(otherIssue);
+  await f.bus.processOnce();
+  const closed: IssueState = { ...open, state: "closed", closedAt: time };
+  f.state = closed;
+  f.bus.watchIssue(issue);
+  await f.bus.processOnce();
+  f.bus.store.db.exec("ALTER TABLE event_issue_snapshots DROP COLUMN close_revision");
+  const readSnapshots = () => readRows(f.database, "SELECT * FROM event_issue_snapshots ORDER BY number");
+  const [legacyClosed, legacyOpen] = readSnapshots();
+  assert.equal(Object.hasOwn(legacyClosed, "close_revision"), false);
+
+  const migrated = [{ ...legacyClosed, close_revision: 1 }, { ...legacyOpen, close_revision: null }];
+  f.reopen();
+  assert.deepEqual(readSnapshots(), migrated);
+  f.reopen();
+  assert.deepEqual(readSnapshots(), migrated);
+
+  f.bus.subscribe(sub(issue, { eventActions: [{ event: "issue_snapshot", actions: ["changed"] }] }));
+  f.state = { ...closed, stage: null, updatedAt: later };
+  f.events.push(event(1, issue, { action: "field_removed", updatedAt: later }));
+  await f.consume();
+  const key = stableKey(repo.id, "issue", issue.object.number, "issue-state", 2);
+  assert.deepEqual(f.deliveries.map(({ name, eventKey, state }) => [name, eventKey, state]),
+    [["issue_snapshot", key, { ...closed, stage: null, updatedAt: later }]]);
+  f.bus.ackDelivery(f.deliveries[0]);
+  const changed = readSnapshots();
+  assert.deepEqual(changed.map(({ revision, close_revision }) => [revision, close_revision]), [[2, 1], [1, null]]);
+  f.reopen();
+  assert.deepEqual(readSnapshots(), changed);
+  assert.deepEqual(f.routes, []);
+});
+
 test("a reopen reaches snapshot-only subscribers and keeps the webhook identity for a dual subscriber", async (context) => {
   const f = fixture(context);
   f.state = { ...issueState, state: "closed", closedAt: time, stage: "ready", labels: ["type:tooling"] };

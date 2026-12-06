@@ -44,7 +44,7 @@ export type Subscription = Target & SubscriptionReceipt & {
 };
 export type IssueSnapshot = {
   repositoryId: number; repository: string; number: number; revision: number; fingerprint: string;
-  value: string | null; dueAt: number | null;
+  value: string | null; dueAt: number | null; close_revision: number | null;
 };
 
 type ReviewRow = { transactionId: string; reviewKey: string; status: "claimed" | "publishing" | "published"; receipt: string | null };
@@ -115,7 +115,7 @@ export class EventStore {
         ) STRICT;
         CREATE TABLE IF NOT EXISTS event_issue_snapshots (
           repositoryId INTEGER NOT NULL, repository TEXT NOT NULL, number INTEGER NOT NULL,
-          revision INTEGER NOT NULL DEFAULT 0, fingerprint TEXT NOT NULL DEFAULT '', value TEXT, dueAt INTEGER,
+          revision INTEGER NOT NULL DEFAULT 0, fingerprint TEXT NOT NULL DEFAULT '', value TEXT, dueAt INTEGER, close_revision INTEGER,
           PRIMARY KEY(repositoryId, number)
         ) STRICT;
       `);
@@ -133,6 +133,11 @@ export class EventStore {
                 WHERE status IN ('stale', 'duplicate', 'untrusted', 'object_gone', 'object_not_found')`);
             }
           }
+        }
+        if (!this.db.prepare("PRAGMA table_info(event_issue_snapshots)").all().some(({ name }) => name === "close_revision")) {
+          this.db.exec(`ALTER TABLE event_issue_snapshots ADD COLUMN close_revision INTEGER;
+            UPDATE event_issue_snapshots SET close_revision = revision
+            WHERE close_revision IS NULL AND value IS NOT NULL AND json_extract(value, '$.state') = 'closed';`);
         }
         const upgraded = !this.db.prepare("PRAGMA table_info(bucket_entry_outbox)").all().some(({ name }) => name === "repository");
         migrateBucketLedger(this.db);
@@ -536,7 +541,13 @@ export class EventStore {
     return this.db.prepare("SELECT * FROM event_issue_snapshots WHERE dueAt <= ? ORDER BY dueAt").all(now) as IssueSnapshot[];
   }
 
-  snapshot(ref: ObjectRef, state: IssueState, dueAt: number): { revision: number; changed: boolean; baseline: boolean } {
+  issueCloseRevision(ref: ObjectRef): number | null {
+    const row = this.db.prepare("SELECT close_revision FROM event_issue_snapshots WHERE repositoryId = ? AND number = ?")
+      .get(ref.repository.id, ref.object.number) as Pick<IssueSnapshot, "close_revision"> | undefined;
+    return row?.close_revision ?? null;
+  }
+
+  snapshot(ref: ObjectRef, state: IssueState, dueAt: number) {
     const fingerprint = issueFingerprint(state);
     const row = this.db.prepare("SELECT * FROM event_issue_snapshots WHERE repositoryId = ? AND number = ?")
       .get(ref.repository.id, ref.object.number) as IssueSnapshot;
@@ -545,11 +556,15 @@ export class EventStore {
     if (previous && Date.parse(previous.updatedAt) > Date.parse(state.updatedAt)) throw new Error("stale_github_issue_snapshot");
     const changed = row.fingerprint !== fingerprint;
     const revision = row.revision + Number(changed);
-    this.db.prepare(`UPDATE event_issue_snapshots SET repository = ?, revision = ?, fingerprint = ?, value = ?, dueAt = ?
+    let closeRevision: number | null = null;
+    if (state.state === "closed") {
+      const sameClose = previous?.state === "closed" && previous.closedAt === state.closedAt;
+      closeRevision = sameClose ? row.close_revision ?? row.revision : revision;
+    }
+    this.db.prepare(`UPDATE event_issue_snapshots SET repository = ?, revision = ?, fingerprint = ?, value = ?, dueAt = ?, close_revision = ?
       WHERE repositoryId = ? AND number = ?`).run(ref.repository.fullName, revision, fingerprint, JSON.stringify(state),
-        state.state === "open" ? dueAt : null,
-        ref.repository.id, ref.object.number);
-    return { revision, changed, baseline };
+        state.state === "open" ? dueAt : null, closeRevision, ref.repository.id, ref.object.number);
+    return { revision, changed, baseline, isCloseRevision: closeRevision === revision };
   }
 
   queueSnapshot(ref: ObjectRef, state: IssueState, revision: number, now: number): void {

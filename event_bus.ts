@@ -410,6 +410,7 @@ export class EventBus {
     if (closedAfterDiscovery || isStale(pointer, state)) return this.store.finish(row, "stale", "stale");
     this.store.atomic(() => {
       let revision = 0;
+      let isCloseRevision = false;
       let snapshotEvent: EventIdentity | undefined;
       let snapshotPointer: EventPointer | undefined;
       if (state.kind === "issue") {
@@ -417,16 +418,18 @@ export class EventBus {
           const observed = JSON.parse(row.state!) as typeof state;
           if (issueFingerprint(observed) !== issueFingerprint(state)) return this.store.finish(row, "stale", "stale");
           revision = Number(row.event);
+          isCloseRevision = state.state === "closed" && revision === this.store.issueCloseRevision(ref);
         } else if (isIssueTransition(pointer)) {
           const snapshot = this.store.snapshot(ref, state, this.now() + workflow.issue.stageSource.reconcileSeconds * 1_000);
           revision = snapshot.revision;
+          isCloseRevision = snapshot.isCloseRevision;
           if (!snapshot.baseline && snapshot.changed) {
             snapshotPointer = { ...pointer, event: "issue_snapshot", action: "changed" };
-            snapshotEvent = eventIdentity(snapshotPointer, state, revision);
+            snapshotEvent = eventIdentity(snapshotPointer, state, revision, isCloseRevision);
           }
         }
       }
-      const event = eventIdentity(pointer, state, revision);
+      const event = eventIdentity(pointer, state, revision, isCloseRevision);
       const webhookSubs = this.store.matching(row, ref, event);
       const snapshotSubs = snapshotEvent ? this.store.matching(row, ref, snapshotEvent) : [];
       const counterpartKey = snapshotEvent?.eventKey !== event.eventKey ? snapshotEvent?.eventKey : undefined;
