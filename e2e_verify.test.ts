@@ -817,6 +817,25 @@ test("audit detects reused addresses with conflicting Herdr terminal identity", 
   assert.deepEqual(present.unfinishedTransactions.waitingHuman[0].currentTerminal, current);
 });
 
+test("audit keeps a verified parent current when its child shares the worktree", async () => {
+  const shortId = "aaaaaaaaaaaa";
+  const name = `durable-${"a".repeat(24)}`;
+  const cwd = `/projects/durable-${shortId}`;
+  const parent = { address: "t1", name, cwd, state: "live", status: "working" };
+  const child = { address: "t2", parent: parent.address, name: "reviewer", cwd, state: "live", status: "working" };
+  for (const terminals of [[parent], [child, parent]]) {
+    const result = await audit({
+      fetcher: async () => Response.json({ transactions: [{ shortId, status: "running", terminal: parent.address, terminalName: name }] }),
+      exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals }) }),
+    });
+    assert.deepEqual(result.unfinishedTransactions.running[0].currentTerminal, { address: "t1", state: "live", status: "working" });
+    assert.ok(!result.warnings.some((warning: { type: string }) => warning.type === "terminalBindingConflict"));
+    assert.match(auditMarkdown(result), /t1 · live · working/);
+    assert.deepEqual(result.durableTerminals.map(({ address, activeChildrenCount }: { address: string; activeChildrenCount: number }) =>
+      [address, activeChildrenCount]), [["t1", terminals.length - 1]]);
+  }
+});
+
 test("audit classifies every terminal as unknown for an incomplete Herdr inventory", async () => {
   const result = await audit({
     fetcher: async () => Response.json({ transactions: [{ shortId: "parked", status: "waiting-human", terminal: "t1" }] }),

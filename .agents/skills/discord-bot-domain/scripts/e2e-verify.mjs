@@ -650,15 +650,16 @@ export async function audit({ baseUrl, fetcher = fetch, exec = command } = {}) {
   }
   const durableTerminals = [];
   for (const terminal of terminals) {
-    const { address, name, cwd, state, status } = terminal;
+    const { address, name, cwd, parent, state, status } = terminal;
     const durableName = typeof name === 'string' && name.startsWith('durable-');
     const workspaceId = typeof cwd === 'string' ? cwd.match(/\/durable-([0-9a-f]{12})/)?.[1] : null;
     const nameId = durableName ? name.match(/^durable-([0-9a-f]{12})(?![0-9a-f])/)?.[1] : null;
     const prefixes = [nameId, workspaceId].filter(Boolean);
     const matches = transactions.filter(tx => tx.evidence.terminal === address || tx.slotTerminal === address ||
       (durableName && (tx.evidence.terminal === name || tx.terminalName === name)) ||
-      prefixes.some(prefix => prefix === tx.evidence.shortId || prefix === tx.prefix));
-    if (!durableName && !workspaceId && !matches.length) continue;
+      (!parent && prefixes.some(prefix => prefix === tx.evidence.shortId || prefix === tx.prefix)));
+    // A child shares its parent's workspace without binding it to a transaction.
+    if (!matches.length && (parent || !durableName && !workspaceId)) continue;
     const identityConflict = matches.some(tx => {
       const transactionId = tx.prefix ?? (/^[0-9a-f]{12}$/.test(tx.evidence.shortId) ? tx.evidence.shortId : null);
       return (name != null && tx.terminalName != null && name !== tx.terminalName) ||

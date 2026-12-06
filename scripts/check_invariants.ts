@@ -29,16 +29,21 @@ function isHerdrCommand(node: ts.Expression | undefined): boolean {
   return /^(?:hc(?:_?bin|exec)?|herdr(?:_?bin|-?core)?)(?:\.exe)?$/i.test(command ?? "");
 }
 
-function isHerdrInventoryArgv(node: ts.ArrayLiteralExpression): boolean {
-  let argument: ts.Expression = node;
-  while (ts.isParenthesizedExpression(argument.parent) || ts.isAsExpression(argument.parent) ||
-    ts.isSatisfiesExpression(argument.parent)) argument = argument.parent;
-  const call = argument.parent;
-  if (!ts.isCallExpression(call)) return false;
-  if (!(call.arguments[0] === argument && isHerdrCommand(call.expression)) &&
-    !(call.arguments[1] === argument && isHerdrCommand(call.arguments[0]))) return false;
-  const args = new Set(node.elements.filter(ts.isStringLiteralLike).map(element => element.text));
-  return args.has("ls") && args.has("--all") && args.has("--json");
+function unwrapExpression(node: ts.Expression): ts.Expression {
+  while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression;
+  return node;
+}
+
+function herdrArgument(call: ts.CallExpression): ts.Expression | undefined {
+  if (isHerdrCommand(call.expression)) return call.arguments[0];
+  if (isHerdrCommand(call.arguments[0])) return call.arguments[1];
+}
+
+function sourceTypeChecker(file: ts.SourceFile): ts.TypeChecker {
+  const options = { allowJs: true, noLib: true, noResolve: true, types: [] };
+  const host = ts.createCompilerHost(options, true);
+  host.getSourceFile = name => name === file.fileName ? file : undefined;
+  return ts.createProgram([file.fileName], options, host).getTypeChecker();
 }
 
 export function checkHerdrInventorySource(path: string, source: string, today = new Date().toISOString().slice(0, 10)): string[] {
@@ -46,16 +51,36 @@ export function checkHerdrInventorySource(path: string, source: string, today = 
   const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
   const lines = source.split(/\r?\n/);
   const offendingLines = new Set<number>();
+  let checker: ts.TypeChecker | undefined;
+  function localValue(expression: ts.Expression): ts.Expression {
+    const node = unwrapExpression(expression);
+    if (!ts.isIdentifier(node)) return node;
+    checker ??= sourceTypeChecker(file);
+    const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (declaration && ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent) &&
+      (declaration.parent.flags & ts.NodeFlags.BlockScoped) && declaration.initializer) {
+      return unwrapExpression(declaration.initializer);
+    }
+    return node;
+  }
+  function report(node: ts.Node) {
+    const { line } = file.getLineAndCharacterOfPosition(node.getStart(file));
+    if (!hasApprovedException(lines[line], today)) offendingLines.add(line + 1);
+  }
   function visit(node: ts.Node) {
+    if (ts.isCallExpression(node)) {
+      const argument = herdrArgument(node);
+      const value = argument && localValue(argument);
+      if (value && ts.isArrayLiteralExpression(value)) {
+        const args = new Set(value.elements.map(localValue).filter(ts.isStringLiteralLike).map(element => element.text));
+        if (args.has("ls") && args.has("--all") && args.has("--json")) report(unwrapExpression(argument));
+      }
+    }
     // This wire field is interpreted only by the inventory decoder.
     const rawInventoryField = ts.isIdentifier(node) && node.text === "hidden_finished" ||
       ts.isStringLiteralLike(node) && node.text === "hidden_finished" &&
         (ts.isElementAccessExpression(node.parent) || ts.isPropertyAssignment(node.parent) || ts.isBindingElement(node.parent));
-    if (ts.isArrayLiteralExpression(node) && isHerdrInventoryArgv(node) ||
-        ts.isStringLiteralLike(node) && inventoryCommand.test(node.text) || rawInventoryField) {
-      const { line } = file.getLineAndCharacterOfPosition(node.getStart(file));
-      if (!hasApprovedException(lines[line], today)) offendingLines.add(line + 1);
-    }
+    if ((ts.isStringLiteralLike(node) && inventoryCommand.test(node.text)) || rawInventoryField) report(node);
     ts.forEachChild(node, visit);
   }
   visit(file);
@@ -64,9 +89,15 @@ export function checkHerdrInventorySource(path: string, source: string, today = 
 
 export function checkTestRegistration(paths: readonly string[], packageJson: string): string[] {
   const script: unknown = JSON.parse(packageJson).scripts?.test;
-  const testCommand = typeof script === "string" && /^\s*node\s+--test(?:\s+([^;&|]*))?$/.exec(script);
-  const args = testCommand && testCommand[1]?.match(/"[^"]*"|'[^']*'|\S+/g);
-  const registered = new Set((args || []).map(arg => arg.replace(/^(['"])(.*)\1$/, "$2").replace(/^\.\//, "")));
+  const testCommand = typeof script === "string" && /^[ \t]*node[ \t]+--test(?:[ \t]+([^;&|\r\n]*))?$/.exec(script);
+  let args = (testCommand && testCommand[1]) || "";
+  const registered = new Set<string>();
+  while ((args = args.trimStart()) && !args.startsWith("#")) {
+    const word = /^(?:"([^"$`\\]*)"|'([^']*)'|([^ \t'"`$\\]+))(?=[ \t]|$)/.exec(args);
+    if (!word) { registered.clear(); break; }
+    registered.add((word[1] ?? word[2] ?? word[3]).replace(/^\.\//, ""));
+    args = args.slice(word[0].length);
+  }
   return paths.filter(path => testExtension.test(path) && !registered.has(path))
     .map(path => `${path}: Register this file in package.json scripts.test.`);
 }
