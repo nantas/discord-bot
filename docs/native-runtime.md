@@ -86,3 +86,41 @@ node discord_bot.ts --instance "$HOME/Library/Application Support/Discord Bot/se
 </dict>
 </plist>
 ```
+
+## 启用 Discord 自部署
+
+1. 先在服务实际使用的主 checkout 安装包含部署入口的版本。保持该 checkout 位于干净的 `main`，并让 `origin/main` 指向受信的发布源。
+2. 在同一 Aqua 登录用户下，将下方模板保存为 `~/Library/LaunchAgents/com.example.discord-bot-deployer.plist`。替换 Node、仓库、状态目录以及 `PATH`。辅助进程和 Bot 使用同一个私有 `stateDir`。`PATH` 须能找到 Git 和 npm，Git 访问 `origin` 须能在 LaunchAgent 中非交互完成。
+3. 用 `plutil -lint` 校验 plist 后，执行 `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.example.discord-bot-deployer.plist"`。配置私有实例中的 `selfDeploy`，使命令指向服务使用的 checkout 与两个不同的 LaunchAgent 标签。确认日志路径可读，并给 Bot 授予原频道的发送消息和读取消息历史权限。按正常流程重启 Bot 使配置生效。 [配置字段与示例](architecture/workflow-config-schema.md#discord-自部署配置)
+4. 操作员在获准频道调用 `/deploy`，核对私密卡片内的目标 SHA、提交摘要与重启前检查，再在五分钟内点击确认。辅助进程验证 `origin/main` 仍是确认的提交，快进仓库并按需安装依赖。部署结果会发送到原频道，即使 Bot 在执行期间重启。
+
+如果安装依赖或 `typecheck` 失败，现有服务继续运行，checkout 可能已快进。排查后用获准的本机上线流程完成检查和重启。收到超时回执后核对两个 LaunchAgent 与日志，辅助进程退出前，新请求仍会受到互斥保护。任务文件损坏或不可读取时，Bot 继续发送其他任务的回执，并暂停新部署，直到操作员核对状态目录和辅助进程并处理该文件。 [受控上线与服务重启](../.agents/skills/discord-bot-domain/playbooks/durable-agent-ops.md#受控上线与服务重启)
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.discord-bot-deployer</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/absolute/path/to/node</string>
+    <string>/Users/operator/projects/discord-bot/scripts/self_deploy_helper.mjs</string>
+    <string>--state-dir</string>
+    <string>/Users/operator/Library/Application Support/Discord Bot/state</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/absolute/path/to/node-bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key>
+  <false/>
+</dict>
+</plist>
+```

@@ -29,7 +29,20 @@ type Schema = {
   maximum?: number;
 };
 
+type SelfDeployConfig = {
+  operatorGroup: string;
+  repoPath: string;
+  launchAgentLabel: string;
+  helperLabel: string;
+  allowedChannelAliases?: string[];
+  stdoutLog?: string;
+  stderrLog?: string;
+  preRestartTypecheck?: boolean;
+  timeoutSec?: number;
+};
+
 type PrivateInstance = {
+  selfDeploy?: SelfDeployConfig;
   version: 1;
   stateDir: string;
   globalConfig: string;
@@ -190,7 +203,7 @@ function realPath(path: string, location: string, directory: boolean) {
   return invalid(location, directory ? "必须指向可用目录" : "必须指向可用文件");
 }
 
-export function trustedPath(path: string, roots: readonly string[], kind: "repoRoot" | "entrySkill" | "worktree") {
+export function trustedPath(path: string, roots: readonly string[], kind: "repoRoot" | "entrySkill" | "worktree" | "selfDeploy.repoPath") {
   const canonical = realPath(path, kind, kind !== "entrySkill");
   if (roots.some((root) => {
     const child = relative(root, canonical);
@@ -355,6 +368,19 @@ export function readNativeConfig(path: string) {
   validateInstance(instance);
   const trustedRoots = instance.trustedRoots.map((root) => realPath(root, "实例 trustedRoots", true));
   if (new Set(trustedRoots).size !== trustedRoots.length) invalid("实例 trustedRoots", "包含重复的真实路径");
+  const deploy = instance.selfDeploy;
+  if (deploy) {
+    if (!Object.hasOwn(instance.approverGroups, deploy.operatorGroup)) invalid("selfDeploy.operatorGroup", "引用了未登记的审批组");
+    if (deploy.helperLabel === deploy.launchAgentLabel) invalid("selfDeploy.helperLabel", "必须和服务标签不同");
+    if (deploy.allowedChannelAliases?.some(alias => !Object.hasOwn(instance.discord.channelIds, alias))) {
+      invalid("selfDeploy.allowedChannelAliases", "引用了未登记的 Discord 频道");
+    }
+    deploy.repoPath = trustedPath(deploy.repoPath, trustedRoots, "selfDeploy.repoPath");
+    if (deploy.stdoutLog !== undefined) absolutePath(deploy.stdoutLog, "selfDeploy.stdoutLog");
+    if (deploy.stderrLog !== undefined) absolutePath(deploy.stderrLog, "selfDeploy.stderrLog");
+    deploy.preRestartTypecheck ??= true;
+    deploy.timeoutSec ??= 300;
+  }
   const globalFile = readLayerFile(instance.globalConfig, "全局配置");
   const global = parseLayer<ControlPlane>(globalFile.text, "control-plane", "全局配置");
   global.discordPresentation.excludeGithubAuthors ??= [];

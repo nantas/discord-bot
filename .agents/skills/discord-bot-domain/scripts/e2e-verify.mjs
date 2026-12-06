@@ -24,7 +24,7 @@ const list = value => Array.isArray(value) ? value : [];
 const scalar = value => ['string', 'number', 'boolean'].includes(typeof value) ? value : null;
 const fields = (value, names) => Object.fromEntries(names.map(name => [name, scalar(value?.[name])]));
 
-class VerificationError extends Error {}
+export class VerificationError extends Error {}
 function requireThat(condition, message) {
   if (!condition) throw new VerificationError(message);
 }
@@ -57,11 +57,12 @@ export function redact(value) {
   return value;
 }
 
-async function command(file, args, { cwd, timeout = 10_000 } = {}) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+export async function command(file, args, { cwd, timeout = 10_000, env: inherited = process.env } = {}) {
+  const env = Object.fromEntries(Object.entries(inherited).filter(([name]) => !name.startsWith('GIT_')));
+  if (file === 'git') Object.assign(env, { GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0' });
   try {
     const { stdout } = await execute(file, args, { cwd, timeout, maxBuffer: 8 * 1024 * 1024,
-      env: { ...env, GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0' } });
+      env });
     return { stdout, code: 0 };
   } catch (error) {
     // Child stderr can contain remote URLs, environment values, or paths.
@@ -207,12 +208,16 @@ async function repoHealth(exec, root) {
   const git = gitAt(exec, root);
   const sha = (await git(['rev-parse', '--verify', 'HEAD'], 'could not inspect primary checkout HEAD')).trim();
   const branch = (await git(['rev-parse', '--abbrev-ref', 'HEAD'], 'could not inspect primary checkout branch')).trim();
-  const clean = !(await git(['status', '--porcelain', '-z'], 'could not inspect primary checkout status'));
+  const clean = !(await git(['status', '--porcelain', '--untracked-files=all', '-z'], 'could not inspect primary checkout status'));
   return { sha, branch, clean };
 }
 
+export function isLaunchAgentLabel(label) {
+  return typeof label === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]*$(?![\s\S])/.test(label);
+}
+
 function launchTarget(label) {
-  requireThat(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(label), 'invalid LaunchAgent label');
+  requireThat(isLaunchAgentLabel(label), 'invalid LaunchAgent label');
   return `gui/${process.getuid()}/${label}`;
 }
 
@@ -320,12 +325,15 @@ async function installedLockfileExists(path) {
 }
 
 export async function rollout({ apply = false, baseUrl, label = 'com.nantas.discord-bot', repoRoot,
+  verifyTypecheck = false, expectedTargetSha,
   stdoutLog = defaultStdoutLog, stderrLog = defaultStderrLog, exec = command, fetcher = fetch, readLog = logTail,
   read = readFile, readStamp = readInstallStamp, hasInstalledLockfile = installedLockfileExists,
   removeStamp = rm, writeStamp = writeFile, alive = processAlive, wait = delay } = {}) {
   const target = launchTarget(label);
   consoleOrigin(baseUrl);
-  const plan = ['verify clean primary main', 'git pull --ff-only origin main', 'validate installed dependencies or run npm ci',
+  const update = expectedTargetSha === undefined ? 'git pull --ff-only origin main' : 'fetch and fast-forward to confirmed origin/main SHA';
+  const plan = ['verify clean primary main', update, 'validate installed dependencies or run npm ci',
+    ...(verifyTypecheck ? ['npm run typecheck'] : []),
     'request SIGTERM and wait for old PID to exit', 'kickstart if stopped', 'verify new PID and health'];
   if (!apply) return { applied: false, label, plan };
   const cwd = await primaryCheckout(exec, repoRoot);
@@ -336,8 +344,21 @@ export async function rollout({ apply = false, baseUrl, label = 'com.nantas.disc
   const git = gitAt(exec, cwd);
   const lockHash = async () => createHash('sha256').update(await read(join(cwd, 'package-lock.json'))).digest('hex');
   const beforeHash = await lockHash();
-  await git(['pull', '--ff-only', 'origin', 'main'], 'fast-forward pull failed', 120_000);
+  if (expectedTargetSha === undefined) {
+    await git(['pull', '--ff-only', 'origin', 'main'], 'fast-forward pull failed', 120_000);
+  } else {
+    requireThat(typeof expectedTargetSha === 'string' && shaPattern.test(expectedTargetSha), 'invalid confirmed target SHA');
+    await git(['fetch', 'origin', 'main'], 'could not fetch origin/main', 120_000);
+  }
   const fetched = (await git(['rev-parse', '--verify', 'FETCH_HEAD'], 'could not inspect fetched main')).trim();
+  if (expectedTargetSha !== undefined) {
+    requireThat(fetched === expectedTargetSha, 'origin/main changed since confirmation');
+    const fresh = await repoHealth(exec, cwd);
+    requireThat(fresh.branch === 'main' && fresh.clean && fresh.sha === repo.sha, 'checkout changed during fetch');
+    await git(['merge-base', '--is-ancestor', fresh.sha, expectedTargetSha], 'confirmed target is not a fast-forward');
+    // A second network pull could select a different commit than the one just verified.
+    await git(['merge', '--ff-only', '--no-autostash', expectedTargetSha], 'fast-forward merge failed', 120_000);
+  }
   const currentHash = await lockHash();
   const lockfileChanged = beforeHash !== currentHash;
   const stamp = (await git(['rev-parse', '--path-format=absolute', '--git-path', 'e2e-verify-npm-ci.sha256'],
@@ -352,6 +373,11 @@ export async function rollout({ apply = false, baseUrl, label = 'com.nantas.disc
   }
   const prepared = await repoHealth(exec, cwd);
   requireThat(prepared.branch === 'main' && prepared.clean && prepared.sha === fetched, 'primary checkout does not match fetched main');
+  if (verifyTypecheck) {
+    await checked(exec, 'npm', ['run', 'typecheck'], { cwd, timeout: 120_000 }, 'npm run typecheck failed');
+    const checkedRepo = await repoHealth(exec, cwd);
+    requireThat(checkedRepo.branch === 'main' && checkedRepo.clean && checkedRepo.sha === fetched, 'checkout changed during typecheck');
+  }
   const current = await launchInfo(exec, label);
   requireThat(current.pid === before.pid && current.state === 'running', 'LaunchAgent changed during rollout preparation');
   const [stdout, stderr] = await Promise.all([readLog(stdoutLog), readLog(stderrLog)]);

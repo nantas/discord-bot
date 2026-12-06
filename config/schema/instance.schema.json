@@ -34,6 +34,21 @@
         }
       }
     },
+    "selfDeploy": {
+      "type": "object", "additionalProperties": false,
+      "required": ["operatorGroup", "repoPath", "launchAgentLabel", "helperLabel"],
+      "properties": {
+        "operatorGroup": {"$ref": "#/$defs/text"},
+        "repoPath": {"$ref": "#/$defs/path"},
+        "launchAgentLabel": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$(?![\\s\\S])"},
+        "helperLabel": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$(?![\\s\\S])"},
+        "allowedChannelAliases": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/text"}},
+        "stdoutLog": {"$ref": "#/$defs/path"},
+        "stderrLog": {"$ref": "#/$defs/path"},
+        "preRestartTypecheck": {"type": "boolean", "default": true},
+        "timeoutSec": {"type": "integer", "minimum": 30, "maximum": 1800, "default": 300}
+      }
+    },
     "relay": {
       "type": "object", "additionalProperties": false, "required": ["baseUrl", "consumerId", "secretRef"],
       "properties": {

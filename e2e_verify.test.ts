@@ -9,7 +9,7 @@ import { cleanupLiveReviewTerminals, liveReviewProfile, runLiveReview, LiveRevie
 import { fixturePr, fixtureReviewId, readFakeGitHub } from "./live_review_gh.ts";
 import test, { type TestContext } from "node:test";
 // @ts-expect-error The standalone CLI uses native ESM JavaScript.
-import { audit, auditMarkdown, cleanup, health, isolated, main, observe, observeMarkdown, preflight, redact, rollout } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
+import { audit, auditMarkdown, cleanup, command, health, isolated, main, observe, observeMarkdown, preflight, redact, rollout } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 
 const cli = new URL("./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs", import.meta.url);
 const protocolPath = ".agents/skills/fixture-domain/bot-protocol.md";
@@ -934,6 +934,54 @@ test("rollout retries failed dependency installation before touching the LaunchA
   assert.deepEqual(changes.slice(7), ["pull"], "matching successful stamp and installed lockfile allow skipping npm ci, but unreadable logs prevent restart");
 });
 
+test("rollout pins the confirmed fetch and keeps the old process if typecheck fails", async context => {
+  const remote = join(temporary(context), "origin");
+  mkdirSync(remote);
+  git(remote, "init", "-qb", "main");
+  writeFileSync(join(remote, "package-lock.json"), "{}\n");
+  git(remote, "add", "package-lock.json");
+  git(remote, "commit", "-qm", "initial fixture");
+  const initial = git(remote, "rev-parse", "HEAD");
+  const repoRoot = join(realpathSync(temporary(context)), "checkout");
+  git(remote, "clone", "-q", remote, repoRoot);
+  writeFileSync(join(remote, "revision.txt"), "confirmed source\n");
+  git(remote, "add", "revision.txt");
+  git(remote, "commit", "-qm", "confirmed fixture");
+  const target = git(remote, "rev-parse", "HEAD");
+  const effects: string[] = [];
+  const gitCalls: string[][] = [];
+  let installed = false;
+  const hostileInheritedEnv = { ...process.env, GIT_DIR: "/invalid/misdirected.git", GIT_WORK_TREE: "/invalid/misdirected" };
+  const exec = async (file: string, args: string[], options: { cwd?: string; timeout?: number }) => {
+    if (file === "git") {
+      gitCalls.push(args.slice(2));
+      return command(file, args, { ...options, env: hostileInheritedEnv });
+    }
+    if (file === "/bin/launchctl" && args[0] === "list") return { code: 0, stdout: `345\t0\t${serviceLabel}\n` };
+    effects.push(`${file} ${args.join(" ")}`);
+    assert.equal(file, "npm");
+    assert.equal(options.cwd, repoRoot);
+    if (args[0] === "ci") { installed = true; return { code: 0, stdout: "" }; }
+    assert.deepEqual(args, ["run", "typecheck"]);
+    assert.equal(options.timeout, 120_000);
+    return { code: 1, stdout: "fake compiler diagnostics" };
+  };
+  const options = { apply: true, repoRoot, label: serviceLabel, exec, verifyTypecheck: true,
+    hasInstalledLockfile: async () => installed };
+  await assert.rejects(rollout({ ...options, expectedTargetSha: initial }), /origin\/main changed since confirmation/);
+  assert.equal(git(repoRoot, "rev-parse", "HEAD"), initial);
+  assert.equal(existsSync(join(repoRoot, "revision.txt")), false);
+  assert.deepEqual(effects, []);
+
+  await assert.rejects(rollout({ ...options, expectedTargetSha: target }), /npm run typecheck failed/);
+  assert.deepEqual(effects, ["npm ci", "npm run typecheck"]);
+  assert.deepEqual(gitCalls.filter(([subcommand]) => ["pull", "merge", "reset", "checkout", "clean"].includes(subcommand)),
+    [["merge", "--ff-only", "--no-autostash", target]]);
+  assert.equal(git(repoRoot, "rev-parse", "HEAD"), target);
+  assert.equal(git(repoRoot, "status", "--porcelain"), "");
+  assert.equal(readFileSync(join(repoRoot, "revision.txt"), "utf8"), "confirmed source\n");
+});
+
 test("cleanup check delegates merged worktrees without extra files, reports blocks, and leaves refs and trees intact", { timeout: 15_000 }, async context => {
   const tmp = temporary(context);
   const root = join(tmp, "primary");
@@ -1274,6 +1322,18 @@ test("a fresh rollout CLI boot needs no npm package resolution", { timeout: 15_0
   assert.equal(result.ok, true);
   assert.equal(result.applied, false);
   assert.doesNotMatch(output, /ERR_MODULE_NOT_FOUND/);
+});
+
+test("rollout CLI rejects labels with leading punctuation or a trailing newline", () => {
+  for (const label of [".", "-deployer", "com.example.bot\n"]) {
+    assert.throws(() => execFileSync(process.execPath, [cli.pathname, "rollout", "--label", label],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }), error => {
+      const result = error as { status: number; stdout: string };
+      assert.equal(result.status, 1);
+      assert.deepEqual(JSON.parse(result.stdout), { ok: false, error: "invalid LaunchAgent label" });
+      return true;
+    });
+  }
 });
 
 test("CLI rejects unknown flags with JSON, and rollout defaults to a dry run", { timeout: 15_000 }, async () => {
