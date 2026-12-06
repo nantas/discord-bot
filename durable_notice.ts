@@ -9,7 +9,7 @@ export type NoticeLifecycle = "open" | "resolved" | "invalidated" | "superseded"
 export type HumanNotice = {
   kind: "approval" | "blocker" | "phase-handoff" | "notify"; object: ObjectMeta;
   disposition: NoticeDisposition; lifecycle: NoticeLifecycle; badge: string; summary: string; handoff?: Handoff;
-  transactionId?: string; approvalId?: string; handoffKey?: string; phase?: string; waitingReason?: string; approvalPreview?: string
+  transactionId?: string; approvalId?: string; handoffKey?: string; phase?: string; waitingReason?: string; approvalPreview?: string; requestSummary?: string
 };
 export type PresentationSlot = {
   pending_sync?: number;
@@ -17,12 +17,25 @@ export type PresentationSlot = {
   digest: string; update_count: number; format_version: "legacy" | "v2"; last_notice_json: string; created_at: number; updated_at: number
 };
 
-export function objectMeta(ref: TransactionRef, title?: string | null): ObjectMeta {
+export function discordRequestTitle(title: string | null | undefined, action?: string): string {
+  const firstLine = title?.split(/\r\n|[\n\r\u2028\u2029]/).map(line => line.trim()).find(Boolean) ?? "";
+  const prefix = /^\[(CONSULT|REVIEW|EXEC|ISSUE_CREATE)\](?:\s+|$)/.exec(firstLine);
+  const knownAction = action && /^(?:CONSULT|REVIEW|EXEC|ISSUE_CREATE)$/.test(action) ? action : undefined;
+  const label = knownAction ?? prefix?.[1];
+  const start = prefix?.[1] === label ? prefix?.[0].length ?? 0 : 0;
+  const normalized = firstLine.slice(start).replace(/\s+/g, " ").trim();
+  const sentence = /^(?:\d+\.\s+)?[^\r\n]*?(?=[。！？!?]|\.(?=\s|$)|$)/u.exec(normalized)?.[0].trimEnd() ?? "";
+  const points = Array.from(sentence);
+  const short = points.length > 48 ? `${points.slice(0, 47).join("")}…` : points.join("");
+  return [label && `[${label}]`, short].filter(Boolean).join(" ");
+}
+
+export function objectMeta(ref: TransactionRef, title?: string | null, action?: string): ObjectMeta {
   const { kind, number } = ref.object;
   const repository = ref.repository.fullName;
   const url = ref.object.kind === "discord_request" ? ref.object.sourceMessageUrl
     : `https://github.com/${repository}/${kind === "issue" ? "issues" : "pull"}/${number}`;
-  return { repository, kind, number, title: title ?? null, url };
+  return { repository, kind, number, title: kind === "discord_request" ? discordRequestTitle(title, action) || null : title ?? null, url };
 }
 
 export function objectLabel(object: ObjectMeta) {
@@ -74,7 +87,7 @@ export function sanitizeControlPlaneText(value: string, secrets: ReturnType<Buck
 export function noticeSummary(notice: HumanNotice) {
   const { repository, kind, number } = notice.object;
   const label = kind === "discord_request" ? `${repository} · Discord` : `${repository}#${number}`;
-  const title = [label, plainText(notice.object.title ?? "", 140)].filter(Boolean).join(" ");
+  const title = [label, kind === "discord_request" ? discordRequestTitle(notice.object.title) : plainText(notice.object.title ?? "", 140)].filter(Boolean).join(" ");
   return `${notice.badge} · ${title}\n${conciseText(notice.handoff?.headline ?? notice.summary)}`;
 }
 export function notifySummary(intent: RouteIntent): string | null {

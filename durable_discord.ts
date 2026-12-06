@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { ButtonStyle, ComponentType, MessageFlags, SeparatorSpacingSize, TextInputStyle, Routes, type ModalSubmitInteraction, type ChatInputCommandInteraction, type APIActionRowComponent, type APIButtonComponentWithCustomId,
   type APIMessage, type ButtonInteraction, type Client, type InteractionDeferReplyOptions, type REST } from "discord.js";
-import { conciseText, plainText, noticeDisposition, noticeSummary, notifySummary, objectLabel, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
+import { conciseText, discordRequestTitle, plainText, noticeDisposition, noticeSummary, notifySummary, objectLabel, objectMeta, sanitizeControlPlaneText, waitingReasonText, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
 import { truncateHandoffText } from "./durable_handoff.ts";
 import type { Workflow } from "./event_router.ts";
 import { stableKey } from "./event_router.ts";
@@ -161,13 +161,32 @@ async function respondToApproval(interaction: ApprovalButtonInteraction, decide:
 }
 
 type Components = ReturnType<typeof approvalButtons>;
-type MessageInput = { content: string; sanitizeText?: (text: string) => string; card?: { notice: HumanNotice; marker: string; count: number; mentionUsers?: string[] }; components?: Components };
+type MessageInput = { content: string; sanitizeText?: (text: string) => string; card?: { notice: HumanNotice; marker: string; count: number; mentionUsers?: string[] }; components?: Components; replyTo?: { messageId: string } };
+type PresentationChannel = { id: string; guildId?: string; parentId?: string; isThread: boolean; available: boolean };
 export type DiscordPresentationPort = {
   send(channel: string, message: MessageInput, nonce: string, signal?: AbortSignal): Promise<string>;
   find(channel: string, marker: string, since: number, signal?: AbortSignal): Promise<string | undefined>;
   thread(channel: string, anchor: string, day: string, signal?: AbortSignal): Promise<string>;
   edit(channel: string, id: string, message: MessageInput, signal?: AbortSignal): Promise<void>;
+  channel?(id: string, signal?: AbortSignal): Promise<PresentationChannel | undefined>;
 };
+
+function workflowChannels(config: NativeConfig) {
+  return new Set([...config.workflows.values()].map(w => config.instance.discord.channelIds[w.discordChannel]).filter(Boolean));
+}
+
+function isChannelDeletedError(error: unknown) {
+  const discord = error as { status?: number; code?: number } | null;
+  return discord?.status === 404 || discord?.code === 10003;
+}
+
+function isChannelUnavailableError(error: unknown) {
+  const discord = error as { status?: number; code?: number } | null;
+  return isChannelDeletedError(error) || discord?.status === 403 ||
+    discord?.code === 50001 || discord?.code === 50013 || discord?.code === 50083;
+}
+
+class PresentationChannelUnavailable extends Error {}
 
 function dayKey(format: Intl.DateTimeFormat, now: number) {
   const parts = format.formatToParts(now);
@@ -181,6 +200,8 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
   const inFlight = new Map<string, Promise<DiscordMapping>>();
   const creatingThreads = new Map<string, Promise<string>>();
   const channelId = (workflow: Workflow) => config.instance.discord.channelIds[workflow.discordChannel];
+  const configuredWorkflowChannels = workflowChannels(config);
+  const threadId = (target: string) => configuredWorkflowChannels.has(target) ? null : target;
 
   function summarize(content: string) {
     const secrets = knownSecrets();
@@ -210,7 +231,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
   }
 
   async function send(key: string, channel: string, message: MessageInput, transactionId: string | null, signal?: AbortSignal,
-    object?: HumanNotice["object"]) {
+    object?: HumanNotice["object"], source?: { isThread: boolean; replyTo: () => Promise<MessageInput["replyTo"]> }) {
     const saved = store.mapping(key);
     if (saved) return saved;
     let task = inFlight.get(key);
@@ -222,13 +243,30 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       const first = beginPresentation(key, transactionId, "discord-send", channel, message.content, summary, object);
       const effect = store.effect(key)!;
       // The original intent fixes the destination even if the retry happens the next day.
-      channel = effect.target;
-      const current = first ? undefined : await port.find(channel, marker, effect.created_at, signal);
-      const legacy = !first && !current ? await port.find(channel, `\n\n-# ${nonce}`, effect.created_at, signal) : undefined;
+      const target = effect.target;
+      async function request<T>(call: () => Promise<T>, unavailable: (error: unknown) => boolean) {
+        try {
+          return await call();
+        } catch (error) {
+          if (source?.isThread && target === channel && unavailable(error)) {
+            throw new PresentationChannelUnavailable("discord_source_thread_unavailable", { cause: error });
+          }
+          throw error;
+        }
+      }
+      // Only deletion makes it safe to abandon a channel whose send receipt is still unknown.
+      const find = (value: string) => request(() => port.find(target, value, effect.created_at, signal), isChannelDeletedError);
+      const current = first ? undefined : await find(marker);
+      const legacy = !first && !current ? await find(`\n\n-# ${nonce}`) : undefined;
       const existing = current ?? legacy;
       if (!existing && !first && store.now() - effect.created_at < 30_000) throw new Error("discord_send_pending");
-      const id = existing ?? await port.send(channel, { ...message, content: message.content.slice(0, 1900) + (message.card ? "\n-# " : "\n-# anchor · ") + marker }, nonce, signal);
-      const mapping: DiscordMapping = { format_version: message.card && !legacy ? "v2" : "legacy", channel_id: channel, message_id: id, thread_id: store.isDiscordThread(channel) ? channel : null };
+      const replyTo = !existing && target === channel ? await source?.replyTo() : undefined;
+      if (!existing && target === channel && source?.isThread && !replyTo) {
+        throw new PresentationChannelUnavailable("discord_source_thread_unavailable");
+      }
+      const id = existing ?? await request(() => port.send(target, { ...message, ...(replyTo && { replyTo }),
+        content: message.content.slice(0, 1900) + (message.card ? "\n-# " : "\n-# anchor · ") + marker }, nonce, signal), isChannelUnavailableError);
+      const mapping: DiscordMapping = { format_version: message.card && !legacy ? "v2" : "legacy", channel_id: target, message_id: id, thread_id: threadId(target) };
       store.recordDiscordEffect(key, id, mapping, key.startsWith("daily-anchor:") ? null : transactionId,
         existing ? undefined : summary);
       return store.mapping(key)!;
@@ -256,12 +294,12 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     return create;
   }
 
-  const slotWork = new Map<string, Promise<void>>();
-  async function withSlot(key: string, work: () => Promise<void>) {
+  const slotWork = new Map<string, Promise<unknown>>();
+  async function withSlot<T>(key: string, work: () => Promise<T>) {
     const previous = slotWork.get(key);
-    const task = (async () => { await previous?.catch(() => {}); await work(); })();
+    const task = (async () => { await previous?.catch(() => {}); return work(); })();
     slotWork.set(key, task);
-    try { await task; } finally { if (slotWork.get(key) === task) slotWork.delete(key); }
+    try { return await task; } finally { if (slotWork.get(key) === task) slotWork.delete(key); }
   }
 
   async function syncRetiredSlot(slot: PresentationSlot, signal?: AbortSignal) {
@@ -280,7 +318,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       await port.edit(slot.thread_id, slot.message_id, {content, sanitizeText, ...(slot.format_version === "v2" && {card})}, signal);
       store.events.atomic(() => {
         store.acknowledgeSlotSync(slot);
-        store.recordDiscordEffect(key, "presented", {channel_id: slot.thread_id, thread_id: slot.thread_id === slot.channel_id ? null : slot.thread_id,
+        store.recordDiscordEffect(key, "presented", {channel_id: slot.thread_id, thread_id: threadId(slot.thread_id),
           message_id: slot.message_id, format_version: slot.format_version}, txId, summary);
       });
     });
@@ -294,67 +332,106 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
     notice.object.kind = raw.object.kind;
     const original = approval && store.mapping(`approval-message:${approval.approvalId}`);
     const messageKey = approval ? `approval-message:${approval.approvalId}` : key;
+    const source = raw.object.kind === "discord_request"
+      ? /^https:\/\/discord\.com\/channels\/([1-9][0-9]*)\/([1-9][0-9]*)\/([1-9][0-9]*)$/.exec(raw.object.url)
+      : null;
+    const [, sourceGuild, sourceChannel, sourceMessage] = source ?? [];
+    let sourceCheck: Promise<boolean> | undefined;
+    const canReturnToSource = () => sourceCheck ??= (async () => {
+      if (!source || sourceGuild !== config.instance.discord.guildId) return false;
+      const scope = raw.transactionId ? store.transaction(raw.transactionId)?.discordScope : undefined;
+      if (scope && (scope.guildId !== sourceGuild || scope.channelId !== sourceChannel || scope.messageId !== sourceMessage ||
+        !configuredWorkflowChannels.has(scope.parentChannelId))) return false;
+      if (configuredWorkflowChannels.has(sourceChannel)) return !scope || scope.parentChannelId === sourceChannel;
+      if (!port.channel) {
+        return [scope?.parentChannelId, store.dialogueThreadParent(sourceChannel, sourceGuild), store.dailyThreadParent(sourceChannel)]
+          .some(id => id !== undefined && configuredWorkflowChannels.has(id));
+      }
+      const info = await port.channel(sourceChannel, signal);
+      return !!info?.isThread && info.available && (!info.guildId || info.guildId === sourceGuild) &&
+        !!info.parentId && configuredWorkflowChannels.has(info.parentId) && (!scope || scope.parentChannelId === info.parentId);
+    })();
+    const broadcastDestination = async (unavailable: string | undefined) => {
+      const broadcast = await destination(parent, notice.transactionId ?? null, signal, notice.object.repository);
+      return broadcast === unavailable ? parent : broadcast;
+    };
     const destinationId = store.pendingPresentation(key)?.destination ?? original?.channel_id ?? store.effect(messageKey)?.target
-      ?? await destination(parent, notice.transactionId ?? null, signal, notice.object.repository);
+      ?? (await canReturnToSource() ? sourceChannel : await broadcastDestination(sourceChannel));
     if (store.effect(key)?.receipt && !store.pendingPresentation(key)) return;
     const plan = store.stagePresentation(key, destinationId, JSON.stringify(notice));
-    const target = plan.destination;
     notice = JSON.parse(plan.notice_json) as HumanNotice;
     const slotKind = notice.kind === "phase-handoff" ? `progress:${notice.handoff?.gate ?? ""}` : notice.kind;
-    const slotKey = stableKey(target, notice.object.repository, notice.object.kind,
-      notice.object.kind === "discord_request" ? notice.transactionId ?? notice.object.url : notice.object.number, notice.approvalId ?? slotKind);
     let retired: PresentationSlot[] = [];
-    await withSlot(slotKey, async () => {
-      if (store.effect(key)?.receipt && !store.pendingPresentation(key)) return;
-      const prior = store.getPresentationSlot(slotKey);
-      const digest = stableKey(JSON.stringify({ ...notice, transactionId: undefined, handoffKey: undefined }));
-      const txId = notice.transactionId ?? null;
-      if (prior?.digest === digest && JSON.parse(prior.last_notice_json).lifecycle === notice.lifecycle) {
-        store.events.atomic(() => {
-          store.beginEffect(key, txId, "discord-edit", target);
-          if (notice.kind === "phase-handoff" && prior.last_notice_json !== JSON.stringify(notice)) {
-            retired = store.upsertPresentationSlot({ ...prior, last_notice_json: JSON.stringify(notice), updated_at: store.now() });
+    async function deliver(target: string) {
+      const slotKey = stableKey(target, notice.object.repository, notice.object.kind,
+        notice.object.kind === "discord_request" ? notice.transactionId ?? notice.object.url : notice.object.number, notice.approvalId ?? slotKind);
+      return withSlot(slotKey, async () => {
+        const pending = store.pendingPresentation(key);
+        if (!pending || (original?.channel_id ?? pending.destination) !== target) return;
+        const prior = store.getPresentationSlot(slotKey);
+        const digest = stableKey(JSON.stringify({ ...notice, transactionId: undefined, handoffKey: undefined }));
+        const txId = notice.transactionId ?? null;
+        if (prior?.digest === digest && JSON.parse(prior.last_notice_json).lifecycle === notice.lifecycle) {
+          store.events.atomic(() => {
+            store.beginEffect(key, txId, "discord-edit", target);
+            if (notice.kind === "phase-handoff" && prior.last_notice_json !== JSON.stringify(notice)) {
+              retired = store.upsertPresentationSlot({ ...prior, last_notice_json: JSON.stringify(notice), updated_at: store.now() });
+            }
+            store.finishEffect(key, "unchanged");
+            store.completePresentation(key);
+          });
+          return;
+        }
+        const rank = { fyi: 0, action: 1, decide: 2, recover: 3 };
+        const escalate = prior && rank[notice.disposition] > rank[prior.disposition];
+        const count = prior && !escalate ? prior.update_count + 1 : 1;
+        const slotMarker = (seed: string) => `m:${stableKey("discord-message", seed).slice(0, 12)}`;
+        const marker = slotMarker(messageKey);
+        const sanitizeText = (text: string) => sanitizeControlPlaneText(text, knownSecrets());
+        const content = sanitizeText(noticeSummary(notice));
+        const group = config.workflows.get(raw.object.repository)?.approval.approverGroup;
+        const mentionUsers = group && config.global.discordPresentation.mentionApprovers ? config.instance.approverGroups[group]?.discordUserIds : undefined;
+        const message = { content, sanitizeText, card: { notice, marker, count, mentionUsers }, components: approval && approvalButtons(approval, label => sanitizeControlPlaneText(label, secrets)) };
+        const editId = original?.message_id ?? (!escalate && prior?.message_id);
+        const format = original?.format_version ?? prior?.format_version ?? "v2";
+        let messageId: string;
+        if (editId) {
+          messageId = editId;
+          beginPresentation(key, txId, "discord-edit", editId, content, summarize(content), raw.object);
+          await port.edit(target, editId, format === "legacy" ? { content, components: message.components } : message, signal);
+        } else {
+          const source = target === sourceChannel ? {
+            isThread: !configuredWorkflowChannels.has(target),
+            replyTo: async () => await canReturnToSource() ? { messageId: sourceMessage } : undefined,
+          } : undefined;
+          try {
+            messageId = (await send(messageKey, target, message, txId, signal, raw.object, source)).message_id;
+          } catch (error) {
+            if (!(error instanceof PresentationChannelUnavailable)) throw error;
+            const fallback = await broadcastDestination(target);
+            // Change the pending intent under the old slot lock so another attempt cannot send to the old target.
+            if (store.retargetUnconfirmedPresentation(key, messageKey, target, fallback)) return fallback;
+            throw error.cause ?? error;
           }
-          store.finishEffect(key, "unchanged");
+        }
+        if (escalate) {
+          const old = JSON.parse(prior.last_notice_json) as HumanNotice;
+          old.lifecycle = "superseded"; old.badge = "已更新 · 见最新消息";
+          await port.edit(target, prior.message_id, { content: sanitizeText(noticeSummary(old)), sanitizeText, ...(prior.format_version === "v2" && { card: { notice: old, marker: slotMarker(prior.message_id), count: prior.update_count } }) }, signal);
+        }
+        store.events.atomic(() => {
           store.completePresentation(key);
+          retired = store.upsertPresentationSlot({
+            slot_key: slotKey, channel_id: parent, thread_id: target, message_id: messageId, disposition: notice.disposition,
+            digest, update_count: count, format_version: editId ? format : store.mapping(messageKey)?.format_version ?? "v2", last_notice_json: JSON.stringify(notice), created_at: prior?.created_at ?? store.now(), updated_at: store.now()
+          });
+          if (editId) store.recordDiscordEffect(key, "presented", { channel_id: target, message_id: messageId, thread_id: threadId(target), format_version: format }, txId, summarize(content));
+          else if (key !== messageKey) { store.beginEffect(key, txId, "discord-approval-view", messageKey); store.finishEffect(key, "presented"); }
         });
-        return;
-      }
-      const rank = { fyi: 0, action: 1, decide: 2, recover: 3 };
-      const escalate = prior && rank[notice.disposition] > rank[prior.disposition];
-      const count = prior && !escalate ? prior.update_count + 1 : 1;
-      const slotMarker = (seed: string) => `m:${stableKey("discord-message", seed).slice(0, 12)}`;
-      const marker = slotMarker(messageKey);
-      const sanitizeText = (text: string) => sanitizeControlPlaneText(text, knownSecrets());
-      const content = sanitizeText(noticeSummary(notice));
-      const group = config.workflows.get(raw.object.repository)?.approval.approverGroup;
-      const mentionUsers = group && config.global.discordPresentation.mentionApprovers ? config.instance.approverGroups[group]?.discordUserIds : undefined;
-      const message = { content, sanitizeText, card: { notice, marker, count, mentionUsers }, components: approval && approvalButtons(approval, label => sanitizeControlPlaneText(label, secrets)) };
-      const editId = original?.message_id ?? (!escalate && prior?.message_id);
-      const format = original?.format_version ?? prior?.format_version ?? "v2";
-      let messageId: string;
-      if (editId) {
-        messageId = editId;
-        beginPresentation(key, txId, "discord-edit", editId, content, summarize(content), raw.object);
-        await port.edit(target, editId, format === "legacy" ? { content, components: message.components } : message, signal);
-      } else {
-        messageId = (await send(messageKey, target, message, txId, signal, raw.object)).message_id;
-      }
-      if (escalate) {
-        const old = JSON.parse(prior.last_notice_json) as HumanNotice;
-        old.lifecycle = "superseded"; old.badge = "已更新 · 见最新消息";
-        await port.edit(target, prior.message_id, { content: sanitizeText(noticeSummary(old)), sanitizeText, ...(prior.format_version === "v2" && { card: { notice: old, marker: slotMarker(prior.message_id), count: prior.update_count } }) }, signal);
-      }
-      store.events.atomic(() => {
-        store.completePresentation(key);
-        retired = store.upsertPresentationSlot({
-          slot_key: slotKey, channel_id: parent, thread_id: target, message_id: messageId, disposition: notice.disposition,
-          digest, update_count: count, format_version: editId ? format : store.mapping(messageKey)?.format_version ?? "v2", last_notice_json: JSON.stringify(notice), created_at: prior?.created_at ?? store.now(), updated_at: store.now()
-        });
-        if (editId) store.recordDiscordEffect(key, "presented", { channel_id: target, message_id: messageId, thread_id: target === parent ? null : target, format_version: format }, txId, summarize(content));
-        else if (key !== messageKey) { store.beginEffect(key, txId, "discord-approval-view", messageKey); store.finishEffect(key, "presented"); }
       });
-    });
+    }
+    const fallback = await deliver(original?.channel_id ?? plan.destination);
+    if (fallback) await deliver(fallback);
     for (const slot of retired) {
       if (signal?.aborted) return;
       await syncRetiredSlot(slot, signal).catch(() => {}); // processOnce retries the durable pending row.
@@ -367,7 +444,8 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       if (!workflow) throw new Error("handoff_workflow_unavailable");
       await present(item.handoffKey, channelId(workflow), {
         kind: "phase-handoff", ...noticeDisposition("phase-handoff", item.handoff), lifecycle: "open",
-        object: objectMeta(tx.ref, tx.objectTitle), summary: item.handoff.summary, handoff: item.handoff,
+        object: objectMeta(tx.ref, tx.objectTitle, tx.envelope.action), summary: item.handoff.summary, handoff: item.handoff,
+        requestSummary: tx.envelope.object.kind === "discord_request" ? tx.envelope.object.summary : undefined,
         transactionId: tx.transactionId, phase: item.phase, handoffKey: item.handoffKey,
       }, undefined, signal);
     },
@@ -381,12 +459,14 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       const issue = approval.binding?.issue;
       const recovery = approval.binding?.recovery;
       const preview = issue ? `目标仓库 ${issue.targetRepository}\n标题 ${issue.draft.title}\n${issue.draft.labels?.length ? `标签 ${issue.draft.labels.join("、")}\n` : ""}\n${issue.draft.body}` : undefined;
-      await present(`approval-view:${approval.approvalId}:${approval.version}`, channelId(workflow), {
-        kind: "approval", object: objectMeta(tx.ref, tx.objectTitle), ...noticeDisposition("approval"),
+      // Approval versions share one send receipt even when the first version changes destination.
+      await withSlot(`approval-message:${approval.approvalId}`, () => present(`approval-view:${approval.approvalId}:${approval.version}`, channelId(workflow), {
+        kind: "approval", object: objectMeta(tx.ref, tx.objectTitle, tx.envelope.action), ...noticeDisposition("approval"),
         lifecycle: approval.invalidated ? "invalidated" : approval.receipt ? "resolved" : "open", badge: approval.invalidated ? "已失效" : approval.receipt ? approvalReceipt(approval.receipt.decision).slice(0, -1) : "需你拍板",
         summary: approval.handoff?.summary ?? approval.question, handoff: { ...approval.handoff, summary: approval.handoff?.summary ?? approval.question, question: approval.question },
-        approvalPreview: preview ?? (recovery ? approval.question : undefined), transactionId: tx.transactionId, approvalId: approval.approvalId
-      }, approval, signal);
+        approvalPreview: preview ?? (recovery ? approval.question : undefined), transactionId: tx.transactionId, approvalId: approval.approvalId,
+        requestSummary: tx.envelope.object.kind === "discord_request" ? tx.envelope.object.summary : undefined,
+      }, approval, signal));
     },
     async resolveBlocker(slot, signal) {
       const previous = JSON.parse(slot.last_notice_json) as HumanNotice;
@@ -406,7 +486,7 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
         if (current?.message_id === slot.message_id && current.digest === slot.digest) {
           store.upsertPresentationSlot({...slot, disposition: "fyi", digest: stableKey(key), last_notice_json: JSON.stringify(notice), updated_at: store.now()});
         }
-        store.recordDiscordEffect(key, "resolved", {channel_id: slot.thread_id, thread_id: slot.thread_id === slot.channel_id ? null : slot.thread_id,
+        store.recordDiscordEffect(key, "resolved", {channel_id: slot.thread_id, thread_id: threadId(slot.thread_id),
           message_id: slot.message_id, format_version: slot.format_version}, txId, summary);
       });
     },
@@ -416,14 +496,21 @@ export function createDurablePresentation(store: DurableStore, config: NativeCon
       const summary = waitingReasonText(tx.waitingReason);
       const gate = store.phaseHandoff(tx.transactionId)?.handoff.gate;
       await present(`blocker:${tx.transactionId}:${tx.version}`, channelId(workflow), {
-        kind: "blocker", ...noticeDisposition("blocker"), lifecycle: "open", object: objectMeta(tx.ref, tx.objectTitle),
+        kind: "blocker", ...noticeDisposition("blocker"), lifecycle: "open", object: objectMeta(tx.ref, tx.objectTitle, tx.envelope.action),
         summary, ...(gate && { handoff: { gate, summary } }), transactionId: tx.transactionId, waitingReason: tx.waitingReason ?? undefined,
+        requestSummary: tx.envelope.object.kind === "discord_request" ? tx.envelope.object.summary : undefined,
       }, undefined, signal);
     },
   };
 }
 
 export function renderNoticePayload(message: MessageInput, editing = false) {
+  const reference: { message_reference?: { message_id: string; fail_if_not_exists: false } } = !editing && message.replyTo
+    ? { message_reference: { message_id: message.replyTo.messageId, fail_if_not_exists: false } } : {};
+  return { ...renderNoticeBody(message, editing), ...reference };
+}
+
+function renderNoticeBody(message: MessageInput, editing: boolean) {
   const allowed_mentions = { parse: [] };
   if (!message.card) return { content: message.content, components: message.components, allowed_mentions };
   const { notice, marker, count, mentionUsers } = message.card;
@@ -432,11 +519,17 @@ export function renderNoticePayload(message: MessageInput, editing = false) {
   const tone = notice.lifecycle === "open" ? disposition : "fyi";
   const sanitizeText = message.sanitizeText ?? ((value: string) => value);
   const text = (content: string) => ({ type: ComponentType.TextDisplay, content: sanitizeText(content) });
-  const header = text(`### ${{ recover: "🔴", decide: "🟠", action: "🔵", fyi: "⚪" }[tone]} ${badge} · ${objectLabel(object)} ${plainText(object.title ?? "", 140)}`.trim());
+  const objectTitle = object.kind === "discord_request" ? discordRequestTitle(object.title) : plainText(object.title ?? "", 140);
+  const header = text(`### ${{ recover: "🔴", decide: "🟠", action: "🔵", fyi: "⚪" }[tone]} ${badge} · ${objectLabel(object)} ${objectTitle}`.trim());
   const url = URL.canParse(object.url) && new URL(object.url);
   const title = url && url.protocol === "https:" ? { type: ComponentType.Section, components: [header], accessory: { type: ComponentType.Button, style: ButtonStyle.Link, url: object.url, label: object.kind === "discord_request" ? "打开 Discord 消息" : object.kind === "issue" ? "打开 Issue" : "打开 PR" } } : header;
   const users = !editing && (tone === "recover" || tone === "decide") ? mentionUsers?.slice(0, 100) : undefined;
+  const bodyLimit = 3000;
   const lines = [conciseText(handoff?.headline ?? notice.summary) || "查看技术详情了解进展。"];
+  const requestSummary = notice.requestSummary?.trim();
+  if (requestSummary && requestSummary !== lines[0]) {
+    lines.push(`**任务说明** ${truncateHandoffText(requestSummary, 1000, "…")}`);
+  }
   const speakers = users?.filter(id => /^[1-9]\d{0,19}$/.test(id)).slice(0, 20);
   if (speakers?.length) lines.push(speakers.map(id => `<@${id}>`).join(" "));
   const next = conciseText(handoff?.nextStep ?? "");
@@ -445,8 +538,12 @@ export function renderNoticePayload(message: MessageInput, editing = false) {
   if (next) lines.push(`**下一步** ${next}`);
   if (blocked) lines.push(`**前置阻塞** ${blocked}`);
   if (question && !notice.approvalPreview) lines.push(`**问题** ${question}`);
-  if (notice.approvalPreview) lines.push(truncateHandoffText(notice.approvalPreview, 2200, "…"));
-  for (const option of handoff?.options ?? []) lines.push(`- ${plainText(option.label, 34)}${option.description ? ` · ${plainText(option.description, 56)}` : ""}`);
+  const options = (handoff?.options ?? []).map(option => `- ${plainText(option.label, 34)}${option.description ? ` · ${plainText(option.description, 56)}` : ""}`);
+  if (notice.approvalPreview) {
+    const previewBudget = Math.min(2200, bodyLimit - [...lines, ...options].join("\n").length - 1);
+    if (previewBudget > 0) lines.push(truncateHandoffText(notice.approvalPreview, previewBudget, "…"));
+  }
+  lines.push(...options);
   const buttons = message.components?.flatMap(row => row.components) ?? [];
   const add = (label: string, custom_id: string, disabled = false) => buttons.push({ type: ComponentType.Button, style: ButtonStyle.Secondary, label, custom_id, disabled });
   if (notice.approvalId) { add("附意见回复…", `approval-modal:${notice.approvalId}`, notice.lifecycle !== "open"); add("技术详情", `detail:approval:${notice.approvalId}`); }
@@ -461,7 +558,7 @@ export function renderNoticePayload(message: MessageInput, editing = false) {
   footer.content += ` · ${marker}`;
   return {
     flags: MessageFlags.IsComponentsV2 | (!editing && (tone === "action" || tone === "fyi") ? MessageFlags.SuppressNotifications : 0), allowed_mentions: speakers?.length ? { parse: [], users: speakers } : allowed_mentions,
-    components: [{ type: ComponentType.Container, accent_color: colors[tone], components: [title, { type: ComponentType.Separator, spacing: SeparatorSpacingSize.Small }, text(truncateHandoffText(lines.join("\n"), 3000, "…")), ...rows, footer] }]
+    components: [{ type: ComponentType.Container, accent_color: colors[tone], components: [title, { type: ComponentType.Separator, spacing: SeparatorSpacingSize.Small }, text(truncateHandoffText(lines.join("\n"), bodyLimit, "…")), ...rows, footer] }]
   };
 }
 
@@ -484,6 +581,18 @@ export function discordPresentationPort(client: Pick<Client, "rest" | "user">): 
     }
   }
   return {
+    async channel(id, signal) {
+      try {
+        const channel = await rest.get(Routes.channel(id), { signal }) as { id: string; guild_id?: string; parent_id?: string | null;
+          type: number; thread_metadata?: { locked?: boolean; archived?: boolean } };
+        const isThread = [10, 11, 12].includes(channel.type);
+        return { id: channel.id, guildId: channel.guild_id, parentId: channel.parent_id ?? undefined, isThread,
+          available: !isThread || (!channel.thread_metadata?.locked && !channel.thread_metadata?.archived) };
+      } catch (error) {
+        if (isChannelUnavailableError(error)) return;
+        throw error;
+      }
+    },
     async send(channel, message, nonce, signal) {
       const result = await rest.post(Routes.channelMessages(channel), { body: { ...body(message), nonce, enforce_nonce: true }, signal }) as APIMessage;
       if (typeof result.id !== "string") throw new Error("discord_message_unknown");
@@ -560,8 +669,12 @@ export async function handleNoticeDetailInteraction(store: DurableStore, config:
   const tx = match[1] === "approval" && !approval ? undefined : store.transaction(approval?.transactionId ?? match[2]);
   const workflow = tx && config.workflows.get(tx.ref.repository.fullName);
   const channel = workflow && config.instance.discord.channelIds[workflow.discordChannel];
+  const scope = tx?.discordScope;
+  const interactionParent = interaction.channel?.isThread() ? interaction.channel.parentId : interaction.channelId;
+  const fromOrigin = scope && scope.guildId === interaction.guildId && interactionParent === scope.parentChannelId &&
+    workflowChannels(config).has(scope.parentChannelId);
   if (!tx || !channel || interaction.user.bot || interaction.guildId !== config.instance.discord.guildId ||
-    !(interaction.channelId === channel || interaction.channel?.isThread() && interaction.channel.parentId === channel)) {
+    !(interactionParent === channel || fromOrigin)) {
     await interaction.reply({ flags: MessageFlags.Ephemeral, content: "当前频道无法查看此详情。" });
     return;
   }
@@ -569,7 +682,9 @@ export async function handleNoticeDetailInteraction(store: DurableStore, config:
   const issue = approval?.binding?.issue;
   const draft = issue && [`目标仓库 ${issue.targetRepository}`, `草案哈希 ${issue.draftHash}`, `标题 ${issue.draft.title}`,
     issue.draft.labels?.length && `标签 ${issue.draft.labels.join("、")}`, issue.draft.body].filter(Boolean).join("\n");
-  const detail = sanitizeControlPlaneText([`### 技术详情`, handoff?.summary ?? approval?.question ?? tx.summary, draft,
+  const summary = handoff?.summary ?? approval?.question ?? tx.summary;
+  const request = tx.envelope.object.kind === "discord_request" ? tx.envelope.description : undefined;
+  const detail = sanitizeControlPlaneText([`### 技术详情`, summary, request && request !== summary && `原始请求\n${request}`, draft,
     ...(handoff?.evidence ?? []).map(e => [e.label, e.detail, e.url].filter(Boolean).join("\n")),
     `事务 ID ${tx.transactionId}`, approval && `审批 ID ${approval.approvalId}`, tx.waitingReason && `恢复原因 ${tx.waitingReason}`, `本机控制台 ${consoleUrl}`].filter(Boolean).join("\n\n"), secrets());
   let remaining = detail;
@@ -600,7 +715,8 @@ export async function handleInboxCommandInteraction(store: DurableStore, config:
   const groups: string[][] = [[], [], []];
   function add(group: number, object: HumanNotice["object"], summary: string, channel?: string, message?: string) {
     const url = channel && message ? `https://discord.com/channels/${interaction.guildId}/${channel}/${message}` : object.url;
-    const name = `${objectLabel(object)} ${plainText(object.title ?? "", 95)}`.trim();
+    const title = object.kind === "discord_request" ? discordRequestTitle(object.title) : plainText(object.title ?? "", 95);
+    const name = `${objectLabel(object)} ${title}`.trim();
     groups[group].push(clean(`${name} · ${conciseText(summary, 120)} [查看](<${url}>)`));
   }
   const channels = new Set([...workflows.values()].map(w => config.instance.discord.channelIds[w.discordChannel]));
@@ -610,13 +726,13 @@ export async function handleInboxCommandInteraction(store: DurableStore, config:
     if (tx.status !== "waiting-human" || !workflows.has(tx.ref.repository.fullName)) continue;
     const mapping = store.mapping(`blocker:${tx.transactionId}:${tx.version}`);
     const prior = mapping ?? slots.find(({notice}) => notice.kind === "blocker" && notice.transactionId === tx.transactionId)?.slot;
-    add(0, objectMeta(tx.ref, tx.objectTitle), waitingReasonText(tx.waitingReason), prior?.thread_id ?? prior?.channel_id, prior?.message_id);
+    add(0, objectMeta(tx.ref, tx.objectTitle, tx.envelope.action), waitingReasonText(tx.waitingReason), prior?.thread_id ?? prior?.channel_id, prior?.message_id);
   }
   for (const approval of store.openApprovals()) {
     const tx = store.transaction(approval.transactionId);
     if (!tx || workflows.get(tx.ref.repository.fullName)?.approval.approverGroup !== approval.approverGroup) continue;
     const mapping = store.mapping(`approval-message:${approval.approvalId}`);
-    add(1, objectMeta(tx.ref, tx.objectTitle), approval.handoff?.headline ?? approval.question, mapping?.thread_id ?? mapping?.channel_id, mapping?.message_id);
+    add(1, objectMeta(tx.ref, tx.objectTitle, tx.envelope.action), approval.handoff?.headline ?? approval.question, mapping?.thread_id ?? mapping?.channel_id, mapping?.message_id);
   }
   for (const {slot,notice} of slots) {
     if (slot.disposition !== "action") continue;

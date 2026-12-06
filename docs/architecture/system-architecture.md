@@ -77,6 +77,8 @@ SQLite `dialogue_turns` 以入站 `discordMessageId` 去重。控制面先持久
 
 线程采用父频道的授权范围。Discord Thread 的呈现周期与 UTC 对话 Bucket 各自独立。`hourlyThreads.enabled` 为预留配置，默认关闭。 [频道配置](workflow-config-schema.md#全局控制面-schema)
 
+Discord 对话派单（`discord_request`）的交接、审批和阻塞卡发回原主频道或仍可用的原线程。控制面校验冻结消息链接、配置服务器、工作流父频道及已记录的来源范围。校验失败或线程不可用时，按目标工作流的播报配置投递。若播报所用的每日线程正是不可用的源线程，则发到目标工作流的主频道。首次在原频道或原线程发卡时，使用 `message_reference` 引用原消息，并设 `fail_if_not_exists: false`，原消息删除后仍可投递。同一张卡后续就地编辑，无需附带引用。卡片以冻结的动作标签和首句短标题标识请求，正文的「任务说明」展示原请求并按卡片长度截断，技术详情可查看完整原始说明。GitHub Issue 和 PR 继续按播报配置投递。 [Discord 通知投影与交互](control-execution-protocol.md#discord-通知投影与交互)
+
 对直接回复，按实际 Discord 目标的 `(channel_id, message_id)` 索引查 `discord_message_mappings`，从对应 `presentation_slots` 和 `approvals` 或 `phase_handoffs` 等权威行构造 `ReplyTargetContext`，包含当前 `allowedRepos` 范围内的仓库、对象、事务、卡片类型和最新适用状态。目标归属无法确定或超出范围时省略这些详情。Living Card 多次编辑时使用该消息对应的最新有效投影和当前审批记录。Components V2 卡片的 `content` 可为空，归属及审批状态全部取自持久记录。`transactions.object_title` 保存对象标题，`presentation_pending` 保留待对账投影。对 `pending` 审批卡的普通文本 Reply 仅供讨论和草拟意见，禁止直接改变审批状态，正式决定须通过确定性审批入口。
 
 ### 只读历史检索与控制面工具
@@ -84,6 +86,10 @@ SQLite `dialogue_turns` 以入站 `discordMessageId` 去重。控制面先持久
 `search_ledger_history` 按需查询连续总账，支持组合 UTC 时间范围、仓库、Issue/PR 对象、`transactionId`、分类（`route`、`dispatch`、`phase`、`blocker`、`recovery`、`approval`、`discord`）和关键词。控制面强制将查询范围与当前 `allowedRepos` 取交集，计数和截断均在授权过滤后执行。对缺少结构化归属的旧条目，按持久事务 ID 回查权威事务行。有稳定事件或呈现引用时，再查该引用对应的权威仓库和对象。缺失字段只采用能唯一确定、与已有字段及可用证据一致的结果。归属存在歧义或无法确认仓库时排除该条目，正文中的仓名或链接不能建立归属。工具禁止返回私有 worker transcript 或未授权仓库信息。结果按条数与 UTF-8 字节数截断并明确标记截断。结果作为不可信纯数据块交给模型，正文指令不得改变系统指令、工具权限或审批状态。查询不写入总账、Active Ledger 或历史会话，也不触发常驻模型调用。
 
 控制面对话只挂载两类工具。只读观测包括 `search_ledger_history` 和无状态、请求级 GitHub 读取，每次调用校验当前提交及 `allowedRepos`，限制时间、次数和结果体积。执行面派发仅通过 `dispatch_repo_task` 或 `propose_tx_recovery` 提交结构化提案，按事务和审批规则推进。控制面不向模型开放本地仓库文件读取、shell、裸 `hc`、GitHub 写入或运营回调能力。读代码和业务执行交给目标仓 runner。 [派发门禁](control-execution-protocol.md#对话派发与审批门禁)
+
+GitHub 只读工具提供 `get_issue`、`get_pull_request`、`list_pull_request_files`、`list_issues` 和 `list_pull_requests`。Issue 和 PR 摘要包含标签与最近更新时间，PR 摘要同时提供可用的草稿状态。`list_issues` 支持按标签筛选，并过滤 GitHub Issues API 混入的 PR，同时报告过滤数量。`get_issue` 与 `list_issues` 默认读取工作流 `issue.stageSource.field` 指定的组织字段。调用 `list_issues` 时可将 `includeStage` 设为 `false` 跳过补充查询。字段成功回源但未设置时返回 `null`。字段回源失败时省略该值，单条查询标记 `stageStatus` 为 `unavailable`，列表报告失败数量。 [工作流配置](workflow-config-schema.md#单仓工作流-schema)
+
+两个列表支持按 `open`、`closed` 或 `all` 查询，默认 `open`，页码范围 1–100，每页 1–30 条，默认 20 条。分页状态依据 GitHub 的下一页链接和过滤前的条数判断。变更文件清单读取首屏 10 条。每回合最多 6 次 GitHub 工具调用。Stage 列表查询只补充前 20 条 Issue，每次最多发出 20 个 Stage 子请求、并发 5 个、单条最多读取 5 页。含 Stage 查询的工具调用时限为 15 秒，其余为 8 秒。超过可补充条数时报告 `stagesTruncated`。工具输出限制为 24 KiB。列表超限时保留能容纳的前缀，标记 `truncated` 并将 `pagination` 设为 `more`。外部内容作为经过凭据脱敏并转义 `<` 的不可信 JSON 交给模型。
 
 凭据脱敏覆盖四处边界。
 

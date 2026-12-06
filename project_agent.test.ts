@@ -172,9 +172,12 @@ test("Dialogue GitHub tools expose only projected Issue, PR and first-page file 
       case `${api}/issues/1`: return Response.json({
         ...fakeIssue(1), body: `See https://example.invalid/untrusted and ${token}. ${"b".repeat(2000)}`,
         html_url: "https://example.invalid/citation", ignored: "raw response field",
+        labels: [{ name: "type:task" }], updated_at: "2026-01-02T00:00:00Z",
       });
+      case `${api}/issues/1/issue-field-values?per_page=100&page=1`: return Response.json([{ issue_field_name: "stage", value: "ready" }]);
       case `${api}/issues/2`: return Response.json({ ...fakeIssue(2), state: "closed", pull_request: { merged_at: "2026-01-01" } });
-      case `${api}/pulls/2`: return Response.json({ ...fakeIssue(2), state: "closed", merged: false, merged_at: "2026-01-01" });
+      case `${api}/pulls/2`: return Response.json({ ...fakeIssue(2), state: "closed", merged: false, merged_at: "2026-01-01",
+        draft: true, labels: [{ name: "review" }], updated_at: "2026-01-02T00:00:00Z" });
       case `${api}/pulls/2/files?per_page=10`: return Response.json(Array.from({ length: 10 }, (_, index) => ({
         filename: index === 9 ? "長".repeat(350) : `src/${index}.ts`, status: "renamed",
         previous_filename: "old.ts", additions: 2, deletions: 4, changes: 6,
@@ -185,7 +188,8 @@ test("Dialogue GitHub tools expose only projected Issue, PR and first-page file 
   };
   await withDialogueAgent([(context) => {
     const tools = context.messages.flatMap((message) => message.role === "system" ? message.toolsAdded ?? [] : []);
-    assert.deepEqual(tools.map(({ name }) => name).sort(), ["get_issue", "get_pull_request", "list_pull_request_files", "search_ledger_history"]);
+    assert.deepEqual(tools.map(({ name }) => name).sort(),
+      ["get_issue", "get_pull_request", "list_issues", "list_pull_request_files", "list_pull_requests", "search_ledger_history"]);
     assert.match(tools.find(({ name }) => name === "list_pull_request_files")?.description ?? "", /省略补丁和完整 diff/);
     return fauxAssistantMessage([
       githubCall("get_issue", "OWNER/PROJECT", 1, "issue"), githubCall("get_issue", repo, 2, "issue-alias"),
@@ -201,7 +205,8 @@ test("Dialogue GitHub tools expose only projected Issue, PR and first-page file 
     }
     const issue = JSON.parse(outputs.issue.output.split("\n")[1]);
     const { body, ...fields } = issue;
-    assert.deepEqual(fields, { kind: "issue", number: 1, url: `${web}/issues/1`, title: "Issue title", state: "open", author: "author" });
+    assert.deepEqual(fields, { kind: "issue", number: 1, url: `${web}/issues/1`, title: "Issue title", state: "open",
+      labels: ["type:task"], author: "author", updatedAt: "2026-01-02T00:00:00Z", stage: "ready" });
     assert.match(body, /^See \[链接已省略\] and \[REDACTED\]/);
     assert.equal(body.length, 1600);
     assert.ok(body.endsWith("…"));
@@ -210,7 +215,8 @@ test("Dialogue GitHub tools expose only projected Issue, PR and first-page file 
     assert.equal(alias.url, `${web}/pull/2`);
     assert.equal(Object.hasOwn(alias, "merged"), false);
     assert.deepEqual(JSON.parse(outputs.pr.output.split("\n")[1]), {
-      kind: "pull_request", number: 2, url: `${web}/pull/2`, title: "Issue title", state: "closed", author: "author", merged: false,
+      kind: "pull_request", number: 2, url: `${web}/pull/2`, title: "Issue title", state: "closed", labels: ["review"], author: "author",
+      updatedAt: "2026-01-02T00:00:00Z", draft: true, merged: false,
     });
     const { files, ...page } = JSON.parse(outputs.files.output.split("\n")[1]);
     assert.deepEqual(page, { url: `${web}/pull/2/files`, patchesIncluded: false, page: 1, pageSize: 10, pagination: "more" });
@@ -221,8 +227,9 @@ test("Dialogue GitHub tools expose only projected Issue, PR and first-page file 
     return fauxAssistantMessage("verified");
   }], async (question) => {
     assert.equal(await question("projection", repo), "verified");
-  }, { token, fetcher });
-  assert.deepEqual(requests.sort(), ["issues/1", "issues/2", "pulls/2", "pulls/2/files?per_page=10"].map((path) => `${api}/${path}`));
+  }, { token, fetcher, issueStageField: repository => repository === repo ? "stage" : undefined });
+  assert.deepEqual(requests.sort(), ["issues/1", "issues/1/issue-field-values?per_page=100&page=1", "issues/2", "pulls/2",
+    "pulls/2/files?per_page=10"].map(path => `${api}/${path}`));
 });
 
 test("Dialogue GitHub tools refuse unsubscribed repositories and malformed parameters without any GET", async () => {

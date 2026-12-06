@@ -7,7 +7,7 @@ import type { NativeConfig } from "./native_config.ts";
 const api = "https://api.github.com";
 
 type App = { id: number; key: KeyObject; slug: string };
-type Installation = { id: number; app: App };
+type Installation = { id: number; app: App; repository: string };
 type Token = { value: string; expiresAt: number };
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -94,7 +94,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
       try {
         const installation = await appRequest(fetcher, app, `/repos/${repo}/installation`, signal);
         if (installation?.app_id === app.id && isId(installation.id) && installation.suspended_at === null) {
-          return { id: installation.id, app };
+          return { id: installation.id, app, repository: repo };
         }
       } catch {
         // The failed response can contain credentials or API request details.
@@ -102,15 +102,15 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
       throw new Error("GitHub App 未在配置仓库中有效安装");
     }));
     if (executionInstallation.id === reviewInstallation.id) throw new Error("执行与审查的 GitHub App 安装必须相互独立");
-    installations.set(repo, executionInstallation);
+    installations.set(repo.toLowerCase(), executionInstallation);
   }
 
   // Dialogue and polling use short-lived repository-scoped read credentials. The review
   // identity is validated independently and has no access to these compatibility requests.
   const tokens = new Map<string, Promise<Token>>();
-  async function mint(repo: string, installation: Installation): Promise<Token> {
+  async function mint(installation: Installation): Promise<Token> {
     const token = await appRequest(fetcher, installation.app, `/app/installations/${installation.id}/access_tokens`, signal, {
-      repositories: [repo.split("/")[1]],
+      repositories: [installation.repository.split("/")[1]],
       permissions: { contents: "read", issues: "read", pull_requests: "read" },
     });
     const expiresAt = typeof token?.expires_at === "string" ? Date.parse(token.expires_at) : NaN;
@@ -120,7 +120,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
   }
 
   function mintAndCache(repo: string, installation: Installation) {
-    const pending = mint(repo, installation).catch(() => {
+    const pending = mint(installation).catch(() => {
       tokens.delete(repo);
       throw new Error("无法取得 GitHub App 只读凭据");
     });
@@ -136,7 +136,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
   const fetchRepository: typeof fetch = async (input, options) => {
     const request = input instanceof Request ? input : undefined;
     const url = new URL(input instanceof Request ? input.url : input);
-    const repo = /^\/repos\/([a-z\d-]+\/[a-z\d_.-]+)(?:\/|$)/.exec(url.pathname)?.[1];
+    const repo = /^\/repos\/([a-z\d-]+\/[a-z\d_.-]+)(?:\/|$)/i.exec(url.pathname)?.[1].toLowerCase();
     const installation = repo && installations.get(repo);
     if (url.origin !== api || url.username || url.password || !repo || !installation || (options?.method ?? request?.method ?? "GET") !== "GET") {
       throw new Error("GitHub 请求超出已验证的只读仓库范围");

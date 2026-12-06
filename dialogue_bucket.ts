@@ -6,8 +6,7 @@ import { redactBucketText, truncateUtf8, utcHour, type BucketSecrets } from "./b
 import { splitDiscordReply } from "./discord_reply.ts";
 import { resolveReplyTargetContext } from "./durable_discord.ts";
 import type { DurableStore } from "./durable_store.ts";
-import { githubAskTools } from "./github_ask_tools.ts";
-import type { GitHubRestOptions } from "./github_rest.ts";
+import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
 import { searchLedgerHistory, type LedgerSearchQuery } from "./ledger_search.ts";
 import { redact } from "./web/redact.ts";
 
@@ -71,7 +70,7 @@ type ResolveToolScope = (api: ToolExecutionApi, context: Context, tool: string) 
 export type ExtendDialogueTools = (resolveScope: ResolveToolScope) => readonly ToolRegistration[];
 
 export function dialogueExtension(prompt: string, service: () => ReturnType<typeof createDialogueBuckets> | undefined,
-  hostSignal: AbortSignal, github?: GitHubRestOptions, extendTools?: ExtendDialogueTools) {
+  hostSignal: AbortSignal, github?: GitHubAskOptions, extendTools?: ExtendDialogueTools) {
   const sections = [section("dialogue", () => prompt, { tag: false }),
     ...(["scope", "protocols", "ledger", "rollover", "replyTarget"] as const).map(key => section(`dialogue_${key === "replyTarget" ? "reply_target" : key}`, async ({ read, conversationId }, context) => {
       try { return (await read.snapshot(DialogueProjection, conversationId, context))?.[key] || undefined; }

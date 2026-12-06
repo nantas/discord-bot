@@ -2,6 +2,8 @@
 
 ## 当前状态
 
+[#42](https://github.com/nantas/discord-bot/issues/42) 的修复分支已支持 Discord 对话派单卡片返回原主频道或可用的原线程，首次发送可引用原消息，标题显示动作和短句。来源失效时按工作流播报配置投递，GitHub Webhook 通知继续使用该配置。 [通知投影协议](docs/architecture/control-execution-protocol.md#discord-通知投影与交互)
+
 [#45](https://github.com/nantas/discord-bot/issues/45) 已随 PR #47 合入 `main`（`73ec5b2`）。Durable Agent 创建和校验工作树、启动 Pi Lead 时统一剥离继承的 Git 路由环境变量，避免操作误指向其他工作区。 [PR #47](https://github.com/nantas/discord-bot/pull/47)
 
 [#46](https://github.com/nantas/discord-bot/issues/46) 已随 PR #48 合入 `main`（`3ac76b6`）。`completed` 事务持久排队回收 Git 工作树和对应本地分支。回收在关联终端退出且工作树通过占用、清洁度及提交可达性检查后执行。升级前已完成的事务不会自动补入队列。 [PR #48](https://github.com/nantas/discord-bot/pull/48) · [事务工作树回收](docs/architecture/control-execution-protocol.md#事务工作树回收)
@@ -55,6 +57,6 @@ PR #36 修复新建 Issue 连续收到 `issues/status_changed`、`opened` 和 `l
 3. #15 已由 PR #20 关闭。后续控制台变更合入前，使用 `verify-web-console` 在真实 Chrome 中验证桌面和移动端流程并保留证据。 [#15](https://github.com/nantas/discord-bot/issues/15) · [浏览器验证入口](.agents/skills/verify-web-console/SKILL.md)
 4. [#26](https://github.com/nantas/discord-bot/issues/26) 已随 PR #29 合入 `main`；连续总账只读检索和频道对话已随 PR #39 合入 `main`。 [#30](https://github.com/nantas/discord-bot/issues/30) · [#34](https://github.com/nantas/discord-bot/issues/34) · [PR #39](https://github.com/nantas/discord-bot/pull/39) · [Bucket 入账契约](docs/architecture/system-architecture.md#bucket-conversation-与-active-ledger)
 
-5. 发版或接入新仓时使用端到端验收剧本。合并前核对受信远端基线并执行隔离验证，实机验收后用 `observe --markdown` 生成脱敏草稿。旧服务返回 `unavailable_pre_rollout` 时，草稿只包含快照字段。正式上线后再采集事务证据。`dwbonk-design` 的频道漂移跟踪见 #42。 [验收剧本](.agents/skills/discord-bot-domain/playbooks/e2e-onboarding-verify.md) · [#43](https://github.com/nantas/discord-bot/issues/43) · [#42](https://github.com/nantas/discord-bot/issues/42)
+5. 发版或接入新仓时使用端到端验收剧本。合并前核对受信远端基线并执行隔离验证，实机验收后用 `observe --markdown` 生成脱敏草稿。旧服务返回 `unavailable_pre_rollout` 时，草稿只包含快照字段。正式上线后再采集事务证据。#42 修复分支覆盖从主频道与专属线程发起的回执、审批及阻塞卡，以及 GitHub 每日播报回归。合入后随发版核对 Discord 投递。 [验收剧本](.agents/skills/discord-bot-domain/playbooks/e2e-onboarding-verify.md) · [#43](https://github.com/nantas/discord-bot/issues/43) · [#42](https://github.com/nantas/discord-bot/issues/42)
 
 具体工作、讨论和验收证据记录在 GitHub Issues。真实环境操作须经明确授权。 [协作约定](AGENTS.md) · [GitHub Issues](https://github.com/nantas/discord-bot/issues)

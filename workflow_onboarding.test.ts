@@ -3,6 +3,7 @@ import { globSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { dialogueDispatch } from "./dialogue_dispatch.ts";
 import { routeIssue, type IssueState, type PullRequestState, type Workflow } from "./event_router.ts";
 import { readNativeConfig } from "./native_config.ts";
 import { normalizePointer } from "./relay/pointer.ts";
@@ -223,6 +224,28 @@ test("two independent workflows share one control plane with distinct routing, D
     assert.equal(receipt.decision, "approve");
     assert.equal(receipt.channel, "discord");
   }
+});
+
+test("daily onboarding routes Discord request handoffs to their source and GitHub NOTIFY to the broadcast thread", async context => {
+  const f = fixture(context);
+  f.config.global.discordPresentation.mode = "daily";
+  const plane = controlPlane(f, { now: () => Date.parse(updatedAt) });
+  const service = dialogueDispatch(plane.runtime, async () => ({ protocolRevision: "c".repeat(40) }), () => []);
+  const { transactionId } = await service.dispatch({ guildId, parentChannelId: primaryChannel, channelId: primaryChannel,
+    messageId: "803", authorId: primaryApprover, allowedRepos: [primaryRepo.fullName] },
+    { action: "CONSULT", repository: primaryRepo.fullName, summary: "Review readiness. With follow-up context." });
+  const handoff = { summary: "Reviewed and ready" };
+  plane.store.phase(plane.store.transaction(transactionId)!, "Consult", "running", handoff.summary, null, null, handoff);
+  await plane.presentation.handoff!(plane.store.transaction(transactionId)!, plane.store.phaseHandoff(transactionId)!);
+  plane.add({ sequence: 1, deliveryId: "issue-notify", receivedAt: updatedAt, repository: primaryRepo,
+    object: { kind: "issue", number: 12 }, event: "issues", action: "opened" }, { ...issueState, stage: "draft" });
+  await plane.consume();
+  assert.equal(plane.routes[0].decision.action, "NOTIFY");
+  assert.deepEqual(plane.sends.map(send => send.channel), [primaryChannel, primaryChannel, "message-2"]);
+  assert.deepEqual(plane.cards.get("message-1")?.message_reference, { message_id: "803", fail_if_not_exists: false });
+  assert.match(JSON.stringify(plane.cards.get("message-1")), /\[CONSULT\] Review readiness/);
+  assert.match(plane.sends[2].content, /仅知会.*#12/);
+  assert.ok(!("message_reference" in plane.cards.get("message-3")!));
 });
 
 test("an independent instance accepts custom identity aliases and rejects invalid role mappings", (context) => {
