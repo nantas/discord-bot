@@ -19,10 +19,11 @@ export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: Proto
     if (typeof value !== "string" || !isRepositoryName(value)) throw new DurableError(400, "invalid_repository");
     return value.toLowerCase();
   }
-  function requestText(value: unknown) {
+  function requestText(value: unknown, field: "summary" | "title" = "summary") {
     const credentials = secrets();
-    if (!credentials || typeof value !== "string" || !value.trim() || value.length > 1000 || value.includes("\0")) {
-      throw new DurableError(400, "invalid_request_summary");
+    if (!credentials || typeof value !== "string" || (!value.trim() && field === "summary") ||
+        (field === "title" ? Array.from(value).length > 120 : value.length > 1000) || value.includes("\0")) {
+      throw new DurableError(400, `invalid_request_${field}`);
     }
     return redactBucketText(value.trim(), credentials);
   }
@@ -33,7 +34,7 @@ export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: Proto
     }
   }
   return {
-    async dispatch(turn: Turn, { repository: originName, targetRepository, action, summary, pullRequestNumber, issueNumber,
+    async dispatch(turn: Turn, { repository: originName, targetRepository, action, title, summary, pullRequestNumber, issueNumber,
       parentTransactionId }: Record<string, unknown>) {
       verifyTurn(turn);
       const origin = config.workflows.get(repository(originName));
@@ -62,6 +63,7 @@ export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: Proto
       }
       const targetIssue = repliedIssue?.issueNumber ?? issueNumber;
       const scopeSummary = requestText(summary);
+      const requestTitle = title === undefined ? undefined : requestText(title, "title");
       let workflow = origin;
       let issueTargetRepository: string | undefined;
       if (selected === "ISSUE_CREATE") {
@@ -89,6 +91,7 @@ export function dialogueDispatch(runtime: DurableRuntime, resolveProtocol: Proto
       const data = {
         version: 1 as const, repository: workflow.repository, transactionId, requestId: stableKey("dispatch", transactionId),
         object: { kind: "discord_request" as const, summary: scopeSummary, targetRepository: workflow.repository,
+          ...(requestTitle && { title: requestTitle }),
           requester: { discordUserId: authorId, authorizationReceipt: receipt },
           sourceMessageUrl: `https://discord.com/channels/${guildId}/${channelId}/${messageId}`, protocolRevision: protocol.protocolRevision,
           ...(targetIssue !== undefined && { issueNumber: targetIssue }),
@@ -120,6 +123,7 @@ export function dialogueDispatchTools(service: () => ReturnType<typeof dialogueD
       name: "dispatch_repo_task", description: "在频道授权范围内派发仓库任务。用只读 CONSULT 委托目标仓专家查阅代码、设计或决策记录，核实冲突并给出推进建议。续派 CONSULT、EXEC 或 ISSUE_CREATE 时用 parentTransactionId 继承已授权交接。ISSUE_CREATE 起草新 Issue，可传 targetRepository，省略已有 Issue 和 PR 编号。每个人类回合最多派发两次。返回事务与可能的前置审批 ID。",
       parameters: { type: "object", additionalProperties: false, required: ["repository", "action", "summary"], properties: {
         repository: { type: "string" }, action: { enum: actions }, summary: { type: "string", maxLength: 1000 }, targetRepository: { type: "string" },
+        title: { type: "string", maxLength: 120, description: "面向人类的一句话任务标题。完整执行指令写入 summary。" },
         pullRequestNumber: { type: "integer", minimum: 1, description: "仅在 REVIEW 或 CONSULT 针对已有 PR 时使用。" },
         issueNumber: { type: "integer", minimum: 1, description: "仅在 EXEC 或 CONSULT 针对已有 Issue 时使用。回复建单完成卡时使用该卡 Issue。" },
         parentTransactionId: { type: "string", pattern: "^[a-f0-9]{64}$", description: "续派 CONSULT、EXEC 或 ISSUE_CREATE 时传入可继承交接的已授权前序事务 ID。" },

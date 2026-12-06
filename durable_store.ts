@@ -413,7 +413,7 @@ export class DurableStore {
 
   admitDiscord(envelope: DiscordDispatchEnvelope, workspace: string, scope: DiscordDispatchScope, hold = false) {
     if (!validDiscordDispatch(envelope)) throw new DurableError(400, "invalid_discord_dispatch");
-    return this.insertDispatch(envelope, 0, { kind: "discord_request", title: discordRequestTitle(envelope.object.summary, envelope.action),
+    return this.insertDispatch(envelope, 0, { kind: "discord_request", title: discordRequestTitle(envelope.object.title ?? envelope.object.summary, envelope.action),
       scopeFingerprint: stableKey("discord-request", envelope.requestId, envelope.object.requester.authorizationReceipt) }, workspace, scope, hold);
   }
 

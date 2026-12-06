@@ -11,7 +11,7 @@ export type NoticeLifecycle = "open" | "resolved" | "invalidated" | "superseded"
 export type HumanNotice = {
   kind: "approval" | "blocker" | "phase-handoff" | "notify"; object: ObjectMeta;
   disposition: NoticeDisposition; lifecycle: NoticeLifecycle; badge: string; summary: string; handoff?: Handoff;
-  transactionId?: string; approvalId?: string; handoffKey?: string; phase?: string; waitingReason?: string; approvalPreview?: string; requestSummary?: string
+  transactionId?: string; approvalId?: string; handoffKey?: string; phase?: string; waitingReason?: string; approvalPreview?: string; requestSummary?: string; richConsult?: boolean;
 };
 export type PresentationSlot = {
   pending_sync?: number;
@@ -21,7 +21,7 @@ export type PresentationSlot = {
 
 export function discordRequestTitle(title: string | null | undefined, action?: string): string {
   const firstLine = title?.split(/\r\n|[\n\r\u2028\u2029]/).map(line => line.trim()).find(Boolean) ?? "";
-  const prefix = /^\[(CONSULT|REVIEW|EXEC|ISSUE_CREATE)\](?:\s+|$)/.exec(firstLine);
+  const prefix = /^\[(CONSULT|REVIEW|EXEC|ISSUE_CREATE)\]\s*/.exec(firstLine);
   const knownAction = action && /^(?:CONSULT|REVIEW|EXEC|ISSUE_CREATE)$/.test(action) ? action : undefined;
   const label = knownAction ?? prefix?.[1];
   const start = prefix?.[1] === label ? prefix?.[0].length ?? 0 : 0;

@@ -2,7 +2,7 @@
   "version": 1,
   "bucketSchedule": { "timezone": "Asia/Shanghai", "boundaries": [0, 8, 12, 14, 16, 18, 20, 22] },
   "discordPresentation": {
-    "mode": "daily",
+    "mode": "channel",
     "timezone": "Asia/Shanghai",
     "hourlyThreads": { "enabled": false }
   },

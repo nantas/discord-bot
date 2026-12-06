@@ -20,6 +20,8 @@
 - 因阻塞或缺少上下文需要人工介入时，提交 `status: "waiting-human"`，带上 `waitingReason` 和 `handoff`。
 - 结束事务时提交 `status: "completed"` 和 `handoff`。完成前确认待投递的补充，结清副作用与待确认审批，按领域流程撤销已结束的订阅。
 
+Discord 不转发 Lead 的终端输出或 stdout。完成 `CONSULT` 时，在 `handoff.summary` 中直接回答用户的问题，分项写明发现，并在 `handoff.evidence[].detail` 中写出支持结论的关键证据。交接必须自包含，禁止用「见本事务最终回复」「见终端输出」等空指针代替结论或证据。
+
 停靠或完成提交成功后，控制面释放执行槽并关闭终端。仍为 `running` 且没有活跃子终端时结束回合，宽限过后会自动转为 `waiting-human`，原因是 `runner_unclosed_turn`。
 
 ## 本机回调与写入护栏

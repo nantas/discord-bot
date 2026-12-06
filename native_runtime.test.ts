@@ -142,6 +142,7 @@ test("loads the strict layers, canonical paths, normalized repositories and the 
   assert.equal(config.workflows.get(repo)?.entrySkill, realpathSync.native(f.skillPath));
   assert.match(config.workflows.get(repo)!.configRevision, /^[a-f0-9]{64}$/);
   assert.equal(trustedPath(f.repoRoot, config.trustedRoots, "worktree"), realpathSync.native(f.repoRoot));
+  assert.equal(config.global.discordPresentation.mode, "daily", "legacy broadcast configuration remains valid");
   assert.equal(config.global.discordPresentation.timezone, "Asia/Shanghai");
   assert.equal(config.global.transaction.approvalTimeoutSeconds, 3600);
   const { approvalTimeoutSeconds: _legacy, ...transaction } = f.global.transaction;

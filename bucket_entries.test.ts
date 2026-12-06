@@ -68,7 +68,6 @@ async function fixture(t: TestContext, ask = false) {
     },
     async find(_channel, marker) { return [...sent].find(([, content]) => content.endsWith(marker))?.[0]; },
     async edit(_channel, id, message) { assert.ok(sent.has(id)); sent.set(id, message.content); },
-    async thread() { assert.fail("channel mode does not open threads"); },
   };
   const model = { provider: "faux", modelId: "fixture" };
   const models = createModels();
