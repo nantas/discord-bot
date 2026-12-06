@@ -480,6 +480,44 @@ test("immediate announcements group PRs by explicit same-repository issues from 
   assert.deepEqual(sent, [output]);
 });
 
+test("announcements take Markdown Issue references from link destinations only", async () => {
+  const repo = "owner/project";
+  const base = `https://github.com/${repo}`;
+  const bodies = [
+    "Related Issues: [section](#168)",
+    "Related Issues: [see [discussion] of #168 here](https://github.com/other/project/issues/99)",
+    "Related Issues: [invalid [label] with #168](/owner/project/issues/168",
+    "Related Issues: [invalid [label] with #168](wrong #168)",
+    "[Link across lines\nFixes #168\n](https://github.com/other/project/issues/99)",
+    "Related Issues: " + "[".repeat(60_000) + " #168",
+    "Fixes #168",
+    `Related Issues: [see [ticket]](<${base}/issues/168> "Track progress")`,
+    "Related Issues: [another page](#168), owner/project#169",
+  ];
+  const snapshot = await fetchProjectActivity([repo], {
+    includeAnnouncementDetails: true,
+    fetcher: async () => Response.json([
+      ...bodies.map((body, i) => ({ id: `pr-${i}`, type: "PullRequestEvent", payload: {
+        action: "opened", number: i + 1, pull_request: { body },
+      } })),
+      ...[168, 169].map((number) => ({ id: `issue-${number}`, type: "IssuesEvent", payload: {
+        action: "opened", issue: { number },
+      } })),
+    ]),
+  });
+  const activity = snapshot.repositories[0];
+  assert.ok("events" in activity);
+  await withAgent(":memory:", [(context) => {
+    const { newEvents }: { newEvents: ProjectEvent[] } = summaryModelInput(context);
+    assert.deepEqual(newEvents.filter(({ type }) => type === "PullRequestEvent").map(({ relatedIssueNumbers }) => relatedIssueNumbers),
+      [undefined, undefined, undefined, undefined, undefined, undefined, [168], [168], [169]]);
+    return fauxAssistantMessage("Grouped announcement");
+  }], async (agent) => {
+    assert.equal(await agent.summarize({ repo, events: activity.events, signal: AbortSignal.timeout(5_000),
+      batchId: "markdown-links", attempt: 0, requestId: "markdown-links" }), "Grouped announcement");
+  });
+});
+
 test("release announcements prioritize local notes, preserve event facts on enrichment and replay the saved send", async () => {
   const repo = "owner/project";
   const token = "fake-release-credential";

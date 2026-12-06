@@ -137,25 +137,84 @@ function maskIssueReferenceExamples(body: string) {
   return parts.join("") + body.slice(cursor);
 }
 
+function balancedMarkdownEnd(body: string, start: number, open: "[" | "(") {
+  const close = open === "[" ? "]" : ")";
+  let depth = 1;
+  let quote: string | undefined;
+  for (let cursor = start + 1; cursor < body.length; cursor++) {
+    const char = body[cursor];
+    if (char === "\\") {
+      cursor++;
+    } else if (quote) {
+      if (char === quote) quote = undefined;
+    } else if (open === "(" && depth === 1 && (char === '"' || char === "'") && /[ \t]/.test(body[cursor - 1])) {
+      quote = char;
+    } else if (char === open) {
+      depth++;
+    } else if (char === close && --depth === 0) {
+      return cursor + 1;
+    }
+  }
+}
+
 function relatedIssueNumbers(repo: string, value: unknown): number[] {
   const repository = githubRepository(repo);
   if (!repository || typeof value !== "string" || value.length > 65_536) return [];
   try {
     const body = maskIssueReferenceExamples(value.replace(/\r\n?/g, "\n"));
     const numbers = new Set<number>();
-    for (const line of body.split("\n")) {
-      const related = line.match(/^ {0,3}(?:[-*+]\s+)?\**(?:关联(?:\s*(?:Issues?|工单))?|Related\s+Issues?)\**\s*[:：]\s*\**(.*)/i)?.[1];
-      const closing = line.match(/^ {0,3}(?:[-*+]\s+)?\**(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(.*)/i)?.[1];
-      // Recognize a Markdown link by its destination. Its label never contributes references.
-      const text = (related ?? closing ?? "").replace(/\[[^\]\n]*\](?:\(<?([^)>\s]+)>?(?:[ \t]+"[^"\n]*")?\)|\[[^\]\n]*\])?/g,
-        (_label, target?: string) => target ?? "\uFFFD");
-      const reference = /(?<![\w/#.\\-])(?:[a-z][\w+.-]*:\/\/|\/\/)[^\s<>,;，；]+|(?<![\w/#.\\-])(?:\/?[\w.-]+\/[\w.-]+\/|\/)?issues\/\d+(?:#issuecomment-\d+)?(?=$|[\s,;，；).。!！?？])|(?<![\w/#.\\-])(?:[\w.-]+\/[\w.-]+)?#\d+(?=$|[\s,;，；).。!！?？])/gi;
-      for (const { 0: target, index } of text.matchAll(reference)) {
-        if (related === undefined && index !== 0) break;
-        const issue = target.match(/^(?:(?:(?:https:\/\/github\.com\/|\/)?([\w.-]+\/[\w.-]+)\/|\/)?issues\/|(?:([\w.-]+\/[\w.-]+))?#)(\d+)(?:\/?[).。!！?？]*|#issuecomment-\d+)$/i);
-        if (!issue || (issue[1] ?? issue[2] ?? repository).toLowerCase() !== repository) continue;
-        const number = positiveNumber(Number(issue[3]));
-        if (number !== undefined) numbers.add(number);
+    const prefix = /^ {0,3}(?:[-*+][ \t]+)?\**(?:(关联(?:[ \t]*(?:Issues?|工单))?|Related[ \t]+Issues?)\**[ \t]*[:：][ \t]*\**[ \t]*|(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[ \t]+)/imy;
+    const plainToken = /[^\s[\]<>,;，；、：]+/y;
+    const linkGap = /[ \t]*/y;
+    const issuePath = /^(?:(?:https:\/\/github\.com\/|\/)?([\w.-]+\/[\w.-]+)\/|\/)?issues\/(\d+)(?:\/?|#issuecomment-\d+)$/i;
+    const bareIssue = /^(?:([\w.-]+\/[\w.-]+))?#(\d+)$/i;
+    const add = (target: string, fromLink: boolean) => {
+      const issue = issuePath.exec(target) ?? (fromLink ? null : bareIssue.exec(target));
+      if (!issue || (issue[1] ?? repository).toLowerCase() !== repository) return;
+      const number = positiveNumber(Number(issue[2]));
+      if (number !== undefined) numbers.add(number);
+    };
+    let related = false;
+    let firstTarget = -1;
+    // Consume each token or balanced Markdown item once, including on lines without a reference prefix.
+    for (let cursor = 0; cursor < body.length;) {
+      if (cursor === 0 || body[cursor - 1] === "\n") {
+        prefix.lastIndex = cursor;
+        const match = prefix.exec(body);
+        related = Boolean(match?.[1]);
+        firstTarget = match ? prefix.lastIndex : -1;
+        if (match) cursor = firstTarget;
+      }
+      const start = cursor;
+      const eligible = related || start === firstTarget;
+      if (body[cursor] === "[") {
+        const labelEnd = balancedMarkdownEnd(body, cursor, "[");
+        if (labelEnd === undefined) break;
+        cursor = labelEnd;
+        linkGap.lastIndex = labelEnd;
+        linkGap.exec(body);
+        const open = body[linkGap.lastIndex];
+        if (open === "[" || open === "(") {
+          const end = balancedMarkdownEnd(body, linkGap.lastIndex, open);
+          if (end === undefined) break;
+          cursor = end;
+          // Inspect only adjacent inline link destinations. Labels and reference links are opaque.
+          if (eligible && open === "(" && linkGap.lastIndex === labelEnd) {
+            const destination = body.slice(labelEnd + 1, end - 1)
+              .match(/^[ \t]*(?:<([^<>\s]+)>|([^<>\s]+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?[ \t]*$/);
+            if (destination) add(destination[1] ?? destination[2], true);
+          }
+        }
+        if (body.slice(start, cursor).includes("\n")) related = false;
+      } else {
+        plainToken.lastIndex = cursor;
+        const token = plainToken.exec(body);
+        cursor = token ? plainToken.lastIndex : cursor + 1;
+        // Keep each bare token intact so an invalid URL cannot expose an embedded #number.
+        if (eligible && token) {
+          const target = token[0].replace(/^\(+/, "").replace(/(?<![).。!！?？])[).。!！?？]+$/, "");
+          add(target, false);
+        }
       }
     }
     return [...numbers];
