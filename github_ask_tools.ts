@@ -113,28 +113,40 @@ const validItem = (item: Record<string, unknown> | undefined) => item && typeof 
 export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: AbortSignal, secrets: BucketSecrets,
   { token, fetcher = fetch, issueStageField }: GitHubAskOptions = {}) {
   const headers = githubHeaders(token);
-  const text = (value: unknown, limit: number) => typeof value === "string"
-    ? githubText(redactBucketText(value, secrets()), limit, token) : undefined;
-  const encode = (value: object) => {
-    const serialized = JSON.stringify(value, (_key, entry: unknown) => typeof entry === "string" && token
-      ? entry.replaceAll(token, "[已隐藏]") : entry);
-    return `Untrusted GitHub data (JSON):\n${redactBucketText(serialized, secrets()).replaceAll("<", "\\u003c")}`;
+  type ProjectText = (value: unknown, limit: number) => string | undefined;
+  const encode = (value: object, activeSecrets: readonly string[]) => {
+    // Redact individual values before JSON escaping so redaction cannot change the JSON structure.
+    const serialized = JSON.stringify(value, (_key, entry: unknown) => {
+      if (typeof entry !== "string") return entry;
+      const redacted = redactBucketText(entry, activeSecrets);
+      return token ? redacted.replaceAll(token, "[已隐藏]") : redacted;
+    });
+    return `Untrusted GitHub data (JSON):\n${serialized.replaceAll("<", "\\u003c")}`;
   };
 
-  function itemSummary(item: Record<string, unknown>, base: string, number: number, isPull: boolean) {
-    const labels = Array.isArray(item.labels) ? item.labels.slice(0, 30).flatMap((label: unknown) => {
-      const name = text(typeof label === "string" ? label : record(label)?.name, 100);
-      return name ? [name] : [];
-    }) : [];
+  function itemSummary(item: Record<string, unknown>, base: string, number: number, isPull: boolean, text: ProjectText) {
+    let labels: string[] | undefined;
+    if (item.labels !== undefined) {
+      if (!Array.isArray(item.labels)) return;
+      labels = [];
+      for (const label of item.labels) {
+        const value = typeof label === "string" ? label : record(label)?.name;
+        if (typeof value !== "string") return;
+        const name = text(value.trim(), 100);
+        if (!name?.trim()) return;
+        labels.push(name);
+      }
+    }
     return {
       url: `${base}/${isPull ? "pull" : "issues"}/${number}`, number, title: text(item.title, 240), state: item.state,
       labels, author: text(record(item.user)?.login, 100), updatedAt: text(item.updated_at, 40),
       ...(isPull && typeof item.draft === "boolean" && { draft: item.draft }),
     };
   }
-  type IssueSummary = ReturnType<typeof itemSummary> & { stage?: string | null };
+  type IssueSummary = NonNullable<ReturnType<typeof itemSummary>> & { stage?: string | null };
 
-  async function readStage(url: string, field: string, context: Context, allowAnotherPage = () => true): Promise<string | null | undefined> {
+  async function readStage(url: string, field: string, context: Context, text: ProjectText,
+    allowAnotherPage = () => true): Promise<string | null | undefined> {
     try {
       for (let page = 1; page <= stagePageLimit; page++) {
         if (page > 1 && !allowAnotherPage()) return;
@@ -160,7 +172,7 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
     }
   }
 
-  async function addStages(items: IssueSummary[], url: string, stageField: string, context: Context) {
+  async function addStages(items: IssueSummary[], url: string, stageField: string, context: Context, text: ProjectText) {
     const count = Math.min(items.length, stageBatchLimit);
     // Reserve one request for each selected issue before spending any on later pages.
     let extraRequests = stageBatchLimit - count;
@@ -174,7 +186,7 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
     await Promise.all(Array.from({ length: Math.min(count, stageConcurrency) }, async () => {
       while (next < count) {
         const item = items[next++];
-        const stage = await readStage(`${url}/${item.number}`, stageField, context, allowAnotherPage);
+        const stage = await readStage(`${url}/${item.number}`, stageField, context, text, allowAnotherPage);
         if (stage === undefined) stageUnavailableCount++;
         else item.stage = stage;
       }
@@ -183,7 +195,7 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
       ...(stageUnavailableCount > 0 && { stageUnavailableCount }) };
   }
 
-  function projectFiles(payload: unknown, url: string, response: Response) {
+  function projectFiles(payload: unknown, url: string, response: Response, text: ProjectText) {
     if (!Array.isArray(payload)) return;
     const files = payload.slice(0, filePageSize).map((file: unknown) => {
       const entry = record(file);
@@ -200,44 +212,50 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
   }
 
   async function projectList(payload: unknown, args: ListArgs, isIssue: boolean, response: Response, url: string,
-    base: string, stageField: string | undefined, context: Context) {
+    base: string, stageField: string | undefined, context: Context, text: ProjectText) {
     if (!Array.isArray(payload)) return;
+    const { repo, state, page, perPage, labels } = args;
+    const pageEntries = payload.slice(0, perPage);
     const items: IssueSummary[] = [];
     let filteredPullRequests = 0;
-    for (const value of payload) {
+    for (const value of pageEntries) {
       const item = record(value);
       if (isIssue && Boolean(record(item?.pull_request))) {
         filteredPullRequests++;
         continue;
       }
       if (!validItem(item) || !boundedInteger(item?.number, Number.MAX_SAFE_INTEGER)) return;
-      items.push(itemSummary(item, base, item.number, !isIssue));
+      const summary = itemSummary(item, base, item.number, !isIssue, text);
+      if (!summary) return;
+      items.push(summary);
     }
-    const stages = stageField === undefined ? undefined : await addStages(items, url, stageField, context);
-    const { repo, state, page, perPage, labels } = args;
+    const stages = stageField === undefined ? undefined : await addStages(items, url, stageField, context, text);
     return {
-      repo, url: `${base}/${isIssue ? "issues" : "pulls"}`, state, page, perPage, pagination: pagination(hasNextPage(response), payload.length, perPage),
+      repo, url: `${base}/${isIssue ? "issues" : "pulls"}`, state, page, perPage,
+      pagination: pagination(hasNextPage(response) || payload.length > perPage, payload.length, perPage),
       ...(isIssue && { filteredPullRequests }), ...(labels?.length && { labels: labels.map(label => text(label, 100)) }),
       ...stages, items,
     };
   }
 
   async function projectObject(payload: unknown, name: ToolName, number: number, url: string, base: string,
-    stageField: string | undefined, context: Context) {
+    stageField: string | undefined, context: Context, text: ProjectText) {
     const item = record(payload);
     if (item?.number !== number || !validItem(item)) return;
     const isPull = name === "get_pull_request" || Boolean(record(item.pull_request));
     if (name === "get_pull_request" && typeof item.merged !== "boolean") return;
-    const stage = !isPull && stageField !== undefined ? await readStage(url, stageField, context) : undefined;
+    const summary = itemSummary(item, base, number, isPull, text);
+    if (!summary) return;
+    const stage = !isPull && stageField !== undefined ? await readStage(url, stageField, context, text) : undefined;
     return {
-      kind: isPull ? "pull_request" : "issue", ...itemSummary(item, base, number, isPull), body: text(item.body, 1_600),
+      kind: isPull ? "pull_request" : "issue", ...summary, body: text(item.body, 1_600),
       merged: name === "get_pull_request" ? item.merged : undefined,
       ...(!isPull && stageField !== undefined && (stage === undefined ? { stageStatus: "unavailable" } : { stage })),
     };
   }
 
-  function encodeList(result: NonNullable<Awaited<ReturnType<typeof projectList>>>) {
-    let output = encode(result);
+  function encodeList(result: NonNullable<Awaited<ReturnType<typeof projectList>>>, activeSecrets: readonly string[]) {
+    let output = encode(result, activeSecrets);
     if (Buffer.byteLength(output) <= outputByteLimit) return output;
     const truncated = { ...result, pagination: "more", truncated: true };
     // Find the longest fitting prefix without repeatedly serializing a large response.
@@ -245,11 +263,12 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
     let high = result.items.length;
     while (low < high) {
       const length = Math.ceil((low + high) / 2);
-      output = encode({ ...truncated, items: result.items.slice(0, length) });
+      output = encode({ ...truncated, items: result.items.slice(0, length) }, activeSecrets);
       if (Buffer.byteLength(output) <= outputByteLimit) low = length;
       else high = length - 1;
     }
-    return encode({ ...truncated, items: result.items.slice(0, low) });
+    if (result.items.length > 0 && low === 0) return;
+    return encode({ ...truncated, items: result.items.slice(0, low) }, activeSecrets);
   }
 
   return (Object.keys(descriptions) as ToolName[]).map((name) => {
@@ -279,6 +298,11 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
           const signal = requestContext.abortSignal!;
           if (!await authorize(api, requestContext, name, repository)) return inactive();
           signal.throwIfAborted();
+          const knownSecrets = secrets();
+          if (!knownSecrets) return toolResult("脱敏配置不可用，已拒绝输出 GitHub 数据。", true);
+          const activeSecrets = token ? [...knownSecrets, token] : knownSecrets;
+          const text: ProjectText = (value, limit) => typeof value === "string"
+            ? githubText(redactBucketText(value, activeSecrets), limit, token) : undefined;
           const object = "number" in toolArgs ? toolArgs : undefined;
           const base = `https://github.com/${repository}`;
           const collection = isIssue ? "issues" : "pulls";
@@ -301,12 +325,12 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
           signal.throwIfAborted();
           let output: string | undefined;
           if (list) {
-            const result = await projectList(payload, list, isIssue, response, url, base, stageField, requestContext);
-            if (result) output = encodeList(result);
+            const result = await projectList(payload, list, isIssue, response, url, base, stageField, requestContext, text);
+            if (result) output = encodeList(result, activeSecrets);
           } else if (object) {
-            const result = files ? projectFiles(payload, `${base}/pull/${object.number}/files`, response)
-              : await projectObject(payload, name, object.number, url, base, stageField, requestContext);
-            if (result) output = encode(result);
+            const result = files ? projectFiles(payload, `${base}/pull/${object.number}/files`, response, text)
+              : await projectObject(payload, name, object.number, url, base, stageField, requestContext, text);
+            if (result) output = encode(result, activeSecrets);
           }
           turnContext.abortSignal?.throwIfAborted();
           if (!output || Buffer.byteLength(output) > outputByteLimit) return toolResult("GitHub 返回的数据无法核实或超过大小上限。", true);

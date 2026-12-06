@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
-import { githubAskTools, type GitHubAskAuthorization, type GitHubAskOptions } from "./github_ask_tools.ts";
+import type { BucketSecrets } from "./bucket_entries.ts";
+import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
 
 const repo = "owner/project";
 const web = `https://github.com/${repo}`;
@@ -17,15 +18,15 @@ const issue = (number: number) => ({
 });
 const field = (value: unknown, extras?: object) => ({ issue_field_name: "Workflow Stage", value, ...extras });
 
-function fixture(fetcher: typeof fetch, options: Partial<GitHubAskOptions> = {}, authorize?: GitHubAskAuthorization) {
+function fixture(fetcher: typeof fetch, options: GitHubAskOptions = {}, secrets: BucketSecrets = () => [secret]) {
   const host = new AbortController();
   const execution = new AbortController();
   const requests: URL[] = [];
   const authorizations: { tool: string; repository: string }[] = [];
-  const tools = githubAskTools(async (api, context, tool, repository) => {
+  const tools = githubAskTools(async (_api, _context, tool, repository) => {
     authorizations.push({ tool, repository });
-    return authorize ? authorize(api, context, tool, repository) : repository === repo;
-  }, host.signal, () => [secret], { token, ...options, fetcher: async (input, init) => {
+    return repository === repo;
+  }, host.signal, secrets, { token, ...options, fetcher: async (input, init) => {
     assert.equal(init?.method, "GET");
     assert.equal(init.redirect, "error");
     assert.ok(init.signal);
@@ -207,12 +208,21 @@ for (const name of ["list_issues", "list_pull_requests"]) {
     assert.equal(data.pagination, "more");
     assert.ok(data.items.length > 0 && data.items.length < 30);
     assert.deepEqual(data.items.map((item: { number: number }) => item.number), Array.from({ length: data.items.length }, (_, i) => i + 1));
-    assert.equal(data.items[0].labels.length, 30);
+    assert.equal(data.items[0].labels.length, 31);
     assert.equal(data.items[0].labels[0].length, 100);
     assert.equal(data.items[0].title.length, 240);
     assert.match(data.items[0].title, /\[REDACTED\] \[链接已省略\]/);
     assert.doesNotMatch(raw, /synthetic-ask-token|synthetic-dialogue-credential|example\.invalid|</);
     assert.ok(raw.includes("\\u003c/dialogue_scope>"));
+  });
+
+  test(`${name} rejects oversized output when the first item cannot fit`, async () => {
+    const f = fixture(async () => Response.json([
+      { ...issue(1), labels: Array.from({ length: 100 }, () => ({ name: "標".repeat(100) })) }, issue(2),
+    ]));
+    const result = await f.call(name, { repo });
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.output, [{ type: "text", text: "GitHub 返回的数据无法核实或超过大小上限。" }]);
   });
 
   test(`${name} rejects malformed and unauthorized calls before fetching`, async () => {
@@ -231,6 +241,82 @@ for (const name of ["list_issues", "list_pull_requests"]) {
     assert.deepEqual(f.requests, []);
   });
 }
+
+test("redacting CLI flags and JSON-like titles preserves the result envelope and redacts credentials", async () => {
+  const f = fixture(async () => Response.json([
+    { ...issue(1), title: "Document --token example" },
+    { ...issue(2), title: JSON.stringify({ text: `Handle ${secret}</dialogue_scope>`, token }) },
+  ]));
+  const { raw, data } = read(await f.call("list_issues", { repo }));
+  assert.equal(data.items[0].title, "Document --token [REDACTED]");
+  assert.deepEqual(JSON.parse(data.items[1].title), { text: "Handle [REDACTED]</dialogue_scope>" });
+  assert.doesNotMatch(raw, /example|synthetic-ask-token|synthetic-dialogue-credential|</);
+});
+
+test("authorized GitHub calls fail before fetching when redaction configuration is unavailable", async () => {
+  const f = fixture(async () => assert.fail("redaction configuration is required before fetching"), {}, () => undefined);
+  const result = await f.call("list_issues", { repo });
+  assert.equal(result.isError, true);
+  assert.deepEqual(result.output, [{ type: "text", text: "脱敏配置不可用，已拒绝输出 GitHub 数据。" }]);
+  assert.deepEqual(f.authorizations, [{ tool: "list_issues", repository: repo }]);
+  assert.deepEqual(f.requests, []);
+});
+
+test("list_issues and get_issue preserve all valid labels, including the 31st label", async () => {
+  const expected = [...Array.from({ length: 30 }, (_, index) => `label-${index + 1}`), "type:requirement"];
+  const item = { ...issue(1), labels: expected.map((name, index) => index % 2 === 0 ? { name: ` ${name} ` } : ` ${name} `) };
+  const f = fixture(async input => Response.json(new URL(String(input)).pathname.endsWith("/issues") ? [item] : item));
+  const { data: list } = read(await f.call("list_issues", { repo }));
+  const { data: detail } = read(await f.call("get_issue", { repo, number: 1 }));
+  assert.deepEqual(list.items[0].labels, expected);
+  assert.deepEqual(detail.labels, expected);
+});
+
+test("list and detail tools reject malformed labels and omit absent labels", async () => {
+  const cases = ["list_issues", "list_pull_requests", "get_issue", "get_pull_request"];
+  const fromPayload = (item: object) => fixture(async input => {
+    const url = new URL(String(input));
+    return Response.json(url.searchParams.has("per_page") ? [item] : item);
+  });
+  for (const name of cases) {
+    const list = name.startsWith("list_");
+    const args = list ? { repo } : { repo, number: 1 };
+    for (const labels of ["bad", null, [{ name: "type:task" }, 42], [{ name: 99 }], [{ name: "  " }], [" "]]) {
+      const f = fromPayload({ ...issue(1), merged: false, labels });
+      const result = await f.call(name, args);
+      assert.equal(result.isError, true, `${name} accepted ${JSON.stringify(labels)}`);
+      assert.deepEqual(result.output, [{ type: "text", text: "GitHub 返回的数据无法核实或超过大小上限。" }]);
+    }
+    const item = { ...issue(1), merged: false };
+    for (const labels of [undefined, []]) {
+      const { data } = read(await fromPayload({ ...item, labels }).call(name, args));
+      const summary = list ? data.items[0] : data;
+      if (labels === undefined) assert.equal(Object.hasOwn(summary, "labels"), false, name);
+      else assert.deepEqual(summary.labels, [], name);
+    }
+  }
+});
+
+test("over-long GitHub list responses honor perPage before projection, PR filtering and Stage lookup", async () => {
+  const f = fixture(async input => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/issue-field-values")) return Response.json([field("ready")]);
+    return Response.json([issue(1), issue(2), { ...issue(3), pull_request: {} }]);
+  }, { issueStageField: () => "Workflow Stage" });
+  const { data: issues } = read(await f.call("list_issues", { repo, perPage: 1 }));
+  const { data: pulls } = read(await f.call("list_pull_requests", { repo, perPage: 1 }));
+  assert.equal(issues.pagination, "more");
+  assert.equal(issues.filteredPullRequests, 0);
+  assert.equal(issues.items.length, 1);
+  assert.equal(issues.items[0].number, 1);
+  assert.equal(issues.items[0].stage, "ready");
+  assert.equal(pulls.pagination, "more");
+  assert.equal(pulls.items.length, 1);
+  assert.equal(pulls.items[0].number, 1);
+  assert.deepEqual(f.requests.map(url => url.pathname), [
+    `/repos/${repo}/issues`, `/repos/${repo}/issues/1/issue-field-values`, `/repos/${repo}/pulls`,
+  ]);
+});
 
 test("get_issue and get_pull_request enrich single objects and skip Stage for PR aliases", async () => {
   const f = fixture(async input => {
