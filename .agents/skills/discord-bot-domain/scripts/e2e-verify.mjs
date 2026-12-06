@@ -606,8 +606,8 @@ async function herdrInventory(exec) {
   }
 }
 
-function terminalClassification({ state, status }, activeChildrenCount, transaction, ambiguous) {
-  if (ambiguous) return 'unknown';
+function terminalClassification({ state, status }, activeChildrenCount, transaction, hcComplete, ambiguous) {
+  if (!hcComplete || ambiguous) return 'unknown';
   if (state === 'finished') return 'reclaimable_finished';
   if (state !== 'live') return 'unknown';
   if (status === 'working' || activeChildrenCount > 0) return 'active';
@@ -659,7 +659,12 @@ export async function audit({ baseUrl, fetcher = fetch, exec = command } = {}) {
       (durableName && (tx.evidence.terminal === name || tx.terminalName === name)) ||
       prefixes.some(prefix => prefix === tx.evidence.shortId || prefix === tx.prefix));
     if (!durableName && !workspaceId && !matches.length) continue;
-    const ambiguous = matches.length > 1 || Boolean(nameId && workspaceId && nameId !== workspaceId);
+    const identityConflict = matches.some(tx => {
+      const transactionId = tx.prefix ?? (/^[0-9a-f]{12}$/.test(tx.evidence.shortId) ? tx.evidence.shortId : null);
+      return (name != null && tx.terminalName != null && name !== tx.terminalName) ||
+        (workspaceId != null && transactionId != null && workspaceId !== transactionId);
+    });
+    const ambiguous = identityConflict || matches.length > 1 || Boolean(nameId && workspaceId && nameId !== workspaceId);
     const match = matches.length === 1 && !ambiguous ? matches[0] : null;
     const tx = match?.evidence;
     const activeChildrenCount = activeChildCounts.get(address) ?? 0;
@@ -669,7 +674,7 @@ export async function audit({ baseUrl, fetcher = fetch, exec = command } = {}) {
     }
     match?.terminals.push(terminal);
     durableTerminals.push({ ...fields(terminal, ['address', 'name', 'state', 'status']), activeChildrenCount,
-      classification: terminalClassification({ state, status }, activeChildrenCount, tx, ambiguous),
+      classification: terminalClassification({ state, status }, activeChildrenCount, tx, hcComplete, ambiguous),
       shortId: tx?.shortId ?? null, transactionStatus: tx?.status ?? null });
   }
   for (const { evidence, terminals: matched, conflicted } of transactions) {

@@ -22,19 +22,36 @@ function hasApprovedException(line: string, today: string) {
   return false;
 }
 
+function isHerdrCommand(node: ts.Expression | undefined): boolean {
+  if (node && ts.isPropertyAccessExpression(node)) node = node.name;
+  if (!node || !(ts.isIdentifier(node) || ts.isStringLiteralLike(node))) return false;
+  const command = node.text.split(/[\\/]/).at(-1);
+  return /^(?:hc(?:_?bin|exec)?|herdr(?:_?bin|-?core)?)(?:\.exe)?$/i.test(command ?? "");
+}
+
+function isHerdrInventoryArgv(node: ts.ArrayLiteralExpression): boolean {
+  let argument: ts.Expression = node;
+  while (ts.isParenthesizedExpression(argument.parent) || ts.isAsExpression(argument.parent) ||
+    ts.isSatisfiesExpression(argument.parent)) argument = argument.parent;
+  const call = argument.parent;
+  if (!ts.isCallExpression(call)) return false;
+  if (!(call.arguments[0] === argument && isHerdrCommand(call.expression)) &&
+    !(call.arguments[1] === argument && isHerdrCommand(call.arguments[0]))) return false;
+  const args = new Set(node.elements.filter(ts.isStringLiteralLike).map(element => element.text));
+  return args.has("ls") && args.has("--all") && args.has("--json");
+}
+
 export function checkHerdrInventorySource(path: string, source: string, today = new Date().toISOString().slice(0, 10)): string[] {
   if (path === inventoryModule || testExtension.test(path) || !/\.(?:ts|mjs)$/.test(path)) return [];
   const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
   const lines = source.split(/\r?\n/);
   const offendingLines = new Set<number>();
-  const stringValue = (node: ts.Node) => ts.isStringLiteralLike(node) ? node.text : undefined;
   function visit(node: ts.Node) {
-    const args = ts.isArrayLiteralExpression(node) && new Set(node.elements.map(stringValue));
     // This wire field is interpreted only by the inventory decoder.
     const rawInventoryField = ts.isIdentifier(node) && node.text === "hidden_finished" ||
       ts.isStringLiteralLike(node) && node.text === "hidden_finished" &&
         (ts.isElementAccessExpression(node.parent) || ts.isPropertyAssignment(node.parent) || ts.isBindingElement(node.parent));
-    if (args && args.has("ls") && args.has("--all") && args.has("--json") ||
+    if (ts.isArrayLiteralExpression(node) && isHerdrInventoryArgv(node) ||
         ts.isStringLiteralLike(node) && inventoryCommand.test(node.text) || rawInventoryField) {
       const { line } = file.getLineAndCharacterOfPosition(node.getStart(file));
       if (!hasApprovedException(lines[line], today)) offendingLines.add(line + 1);

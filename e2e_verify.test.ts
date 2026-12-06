@@ -200,10 +200,39 @@ test("live-review cleanup removes only sandbox terminals and their children", as
   assert.deepEqual(terminals.map(item => item.address), ["t3"]);
 });
 
+test("live-review cleanup verifies sandbox occupancy through a directory alias", async context => {
+  const fixture = temporary(context);
+  const root = join(realpathSync(fixture), "sandbox");
+  const alias = join(fixture, "alias");
+  mkdirSync(join(root, "child"), { recursive: true });
+  symlinkSync(root, alias);
+  const terminal = { address: "t9", cwd: join(alias, "child"), created_ms: 20, state: "live" as "live" | "finished" };
+  const calls: string[] = [];
+  let present = true;
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => inventoryFixture(present ? [terminal] : []) },
+    async (op, address) => {
+      calls.push(`${op} ${address}`);
+      if (op === "kill") terminal.state = "finished";
+      else present = false;
+    });
+  assert.deepEqual(calls, ["kill t9", "rm t9"]);
+});
+
+test("live-review cleanup refuses to verify occupancy with an unresolved local live CWD", async context => {
+  const fixture = realpathSync(temporary(context));
+  const root = join(fixture, "sandbox");
+  mkdirSync(root);
+  for (const cwd of [undefined, join(fixture, "missing", "child")]) {
+    const terminal = { address: "t9", cwd, state: "live" };
+    await assert.rejects(cleanupLiveReviewTerminals({ root }, { listInventory: async () => inventoryFixture([terminal]) },
+      async () => assert.fail("unidentified terminal must not be stopped"), 240), /Herdr cleanup could not be verified/);
+  }
+});
+
 test("live-review cleanup leaves an unrelated replacement at a reused address", async () => {
   const root = "/fixtures/live-review";
   const owned = { address: "t9", created_ms: 10, cwd: `${root}/base`, state: "finished" as const };
-  const replacement = { address: "t9", created_ms: 20, cwd: "/fixture/unrelated", state: "live" as const };
+  const replacement = { address: "t9", created_ms: 20, cwd: realpathSync(process.cwd()), state: "live" as const };
   const calls: string[] = [];
   let observed = 0;
   await cleanupLiveReviewTerminals({ root }, { listInventory: async () => {
@@ -260,7 +289,7 @@ for (const change of ["cwd", "parent", "disappeared"] as const) {
   test(`live-review cleanup retries without mutation when Herdr detail ${change} makes a snapshot stale`, async () => {
     const root = "/fixtures/live-review";
     const row = { address: "t9", cwd: root, state: "live" as const };
-    const replacement = { ...row, cwd: "/fixture/unrelated" };
+    const replacement = { ...row, cwd: realpathSync(process.cwd()) };
     const calls: string[] = [];
     const inspected: string[] = [];
     let observed = 0;
@@ -282,7 +311,7 @@ for (const nextCreatedMs of [20, 30]) {
     const root = "/fixtures/live-review";
     const parent = { address: "t9", cwd: root, state: "live" as const };
     const child = { address: "t8", parent: "t9", cwd: root, state: "finished" as const };
-    const nextParent = { ...parent, cwd: nextCreatedMs === 20 ? "/fixture/elsewhere" : "/fixture/unrelated" };
+    const nextParent = { ...parent, cwd: realpathSync(process.cwd()) };
     const calls: string[] = [];
     const inspections: string[] = [];
     let childDisappeared = false;
@@ -762,6 +791,45 @@ test("audit reports current Herdr presence separately from last runner observati
       [{ state: "unknown" }, { state: "unknown" }, { state: "unknown" }]);
     assert.doesNotMatch(auditMarkdown(unknown), /\| live · working \|/);
   }
+});
+
+test("audit detects reused addresses with conflicting Herdr terminal identity", async () => {
+  const transaction = { shortId: "aaaaaaaaaaaa", terminal: "t1", terminalName: `durable-${"a".repeat(24)}`,
+    status: "waiting-human", hcState: "live", hcStatus: "working" };
+  const current = { address: "t1", state: "live", status: "working" };
+  const run = (terminal: object) => audit({ fetcher: async () => Response.json({ transactions: [transaction] }),
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [terminal] }) }),
+  });
+  for (const terminal of [
+    { ...current, name: `durable-${"b".repeat(24)}`, cwd: "/repos/durable-bbbbbbbbbbbb" },
+    { ...current, name: transaction.terminalName, cwd: "/repos/durable-bbbbbbbbbbbb" },
+    { ...current, name: "interactive-shell", cwd: "/repos/standalone" },
+  ]) {
+    const result = await run(terminal);
+    const [parked] = result.unfinishedTransactions.waitingHuman;
+    assert.deepEqual(parked.currentTerminal, { state: "unknown" });
+    assert.deepEqual(parked.lastRunnerObservation, { state: "live", status: "working" });
+    assert.equal(result.durableTerminals[0].classification, "unknown");
+    assert.equal(result.durableTerminals[0].shortId, null);
+    assert.doesNotMatch(auditMarkdown(result), /t1 · live · working/);
+  }
+  const present = await run({ ...current, name: transaction.terminalName, cwd: "/repos/durable-aaaaaaaaaaaa" });
+  assert.deepEqual(present.unfinishedTransactions.waitingHuman[0].currentTerminal, current);
+});
+
+test("audit classifies every terminal as unknown for an incomplete Herdr inventory", async () => {
+  const result = await audit({
+    fetcher: async () => Response.json({ transactions: [{ shortId: "parked", status: "waiting-human", terminal: "t1" }] }),
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ hidden_finished: 1, terminals: [
+      { address: "t1", state: "live", status: "idle", name: "durable-parked" },
+      { address: "t2", state: "finished", name: "durable-completed" },
+      { address: "t3", state: "live", status: "working", name: "durable-active" },
+    ] }) }),
+  });
+  assert.equal(result.hcComplete, false);
+  assert.deepEqual(result.unfinishedTransactions.waitingHuman[0].currentTerminal, { state: "unknown" });
+  assert.deepEqual(result.durableTerminals.map((terminal: { classification: string }) => terminal.classification),
+    ["unknown", "unknown", "unknown"]);
 });
 
 test("audit reconciles terminals and unfinished transactions using only the Herdr list and snapshot", async () => {

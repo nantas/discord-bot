@@ -20,6 +20,21 @@ console.log(response.hidden_finished);`;
   assert.deepEqual(checkHerdrInventorySource("production.ts", `// hc ls --all --json\nawait hc(['get', '--json', 't7']);`), []);
 });
 
+test("the inventory guard distinguishes Herdr argv from package-manager argv", () => {
+  for (const source of [
+    `execFileSync('npm', ['ls', '--all', '--json'])`,
+    `execFile('pnpm', (['ls', '--all', '--json'] as const))`,
+    `npm(['ls', '--all', '--json'])`,
+  ]) assert.deepEqual(checkHerdrInventorySource("dependencies.ts", source), []);
+  for (const source of [
+    `execFileSync('/opt/homebrew/bin/hc', ['ls', '--all', '--json'])`,
+    `execFile(hcBin, (['ls', '--all', '--json'] as const))`,
+    `hc(['ls', '--all', '--json'])`,
+    `herdr(['ls', '--all', '--json'])`,
+    `shell('hc ls --all --json')`,
+  ]) assert.equal(checkHerdrInventorySource("production.ts", source).length, 1, source);
+});
+
 test("the inventory exception requires a same-line reason, valid expiry and approver", () => {
   const check = (tail: string) => checkHerdrInventorySource("production.ts", `${command}${tail}`, "2026-06-01");
   assert.deepEqual(check(" // correct-exception: transitional fixture shim | expires: 2026-06-02 | approved: Fixture Reviewer"), []);

@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { redactBucketText } from "./bucket_entries.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
-import type { LocalTerminal } from "./herdr_inventory.ts";
+import { localTerminalOccupiesWorkspace, workspaceTerminalOccupancy, type LocalTerminal } from "./herdr_inventory.ts";
 import { openHcRunner, piSessionFile, type DurableRunner, type RunnerInventory } from "./durable_runner.ts";
 import { DurableRuntime } from "./durable_runtime.ts";
 import type { Transaction } from "./durable_store.ts";
@@ -197,9 +197,8 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
     stop === stopHerdrTerminal ? inspectHerdrTerminal : undefined) {
   if (!runner.listInventory) throw new LiveReviewError("Herdr inventory is unavailable");
   const seen = new Map<string, { createdMs: number; parent?: string }>();
-  const inRoot = (cwd: string | undefined) => cwd === root || cwd?.startsWith(`${root}/`) === true;
   const knownTimestamp = (value: number | undefined): value is number => Number.isSafeInteger(value);
-  const resolveOwned = (entries: Entry[]) => {
+  const resolveOwned = (entries: Entry[], inRoot: ReadonlySet<string>) => {
     const owned = new Map<string, number>();
     const relationship = (item: Entry) => {
       const parentCreatedMs = item.parent === undefined ? undefined : owned.get(item.parent);
@@ -213,7 +212,7 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
       for (const item of entries) {
         const prior = seen.get(item.address);
         if (!knownTimestamp(item.created_ms) || prior && (prior.createdMs !== item.created_ms || prior.parent !== item.parent)) continue;
-        if (inRoot(item.cwd) || relationship(item) === "descendant") owned.set(item.address, item.created_ms);
+        if (inRoot.has(item.address) || relationship(item) === "descendant") owned.set(item.address, item.created_ms);
       }
       if (owned.size === count) break;
     }
@@ -238,9 +237,11 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
       continue;
     }
     const entries = inventory.terminals.map(item => ({ ...item }));
+    const occupancy = workspaceTerminalOccupancy(root);
+    const inRoot = new Set(entries.filter(item => occupancy(item) === "occupied").map(item => item.address));
     if (inspect) {
       // Herdr list output may omit creation timestamps. Only inspect terminals relevant to this sandbox.
-      const candidates = new Set<string>(entries.filter(item => inRoot(item.cwd) || seen.has(item.address)).map(item => item.address));
+      const candidates = new Set<string>(entries.filter(item => inRoot.has(item.address) || seen.has(item.address)).map(item => item.address));
       for (let previous = -1; previous !== candidates.size;) {
         previous = candidates.size;
         for (const item of entries) {
@@ -252,7 +253,7 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
         const detail = await inspect(item.address, signal);
         if (detail?.address !== item.address || detail.cwd !== item.cwd || (detail.parent ?? undefined) !== item.parent) {
           // Keep identities already verified before the stale snapshot prevented further inspection.
-          resolveOwned(entries);
+          resolveOwned(entries, inRoot);
           clear = 0;
           await poll();
           continue snapshots;
@@ -261,10 +262,10 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
       }
     }
     if (signal.aborted) break;
-    const { owned, relationship } = resolveOwned(entries);
+    const { owned, relationship } = resolveOwned(entries, inRoot);
     const classify = (item: Entry) => {
       if (owned.has(item.address)) return "owned";
-      if (inRoot(item.cwd) || relationship(item) !== "none") return "uncertain";
+      if (inRoot.has(item.address) || relationship(item) !== "none") return "uncertain";
       const prior = seen.get(item.address);
       return !prior || knownTimestamp(item.created_ms) && item.created_ms !== prior.createdMs ? "confirmedUnrelated" : "uncertain";
     };
@@ -275,7 +276,7 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
       if (disposition === "owned") leftovers.push(item);
       else if (disposition === "uncertain") uncertain.push(item);
     }
-    if (!leftovers.length && !uncertain.length) {
+    if (!leftovers.length && !uncertain.length && localTerminalOccupiesWorkspace(root, inventory) === "clear") {
       if (++clear === 2) return;
     } else {
       clear = 0;

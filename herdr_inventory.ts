@@ -50,19 +50,32 @@ function containsTerminalPath(workspace: string, cwd: string) {
   return child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
 }
 
-export function localTerminalOccupiesWorkspace(workspace: string, snapshot: LocalInventorySnapshot,
-  resolveRealPath: (path: string) => string | undefined = realTerminalPath): "occupied" | "clear" | "unavailable" {
-  if (!isAbsolute(workspace) || !snapshot.complete) return "unavailable";
+type WorkspaceOccupancy = "occupied" | "clear" | "unavailable";
+
+export function workspaceTerminalOccupancy(workspace: string, resolveRealPath = realTerminalPath):
+  (terminal: Pick<LocalTerminal, "cwd" | "state">) => WorkspaceOccupancy {
+  if (!isAbsolute(workspace)) return () => "unavailable";
   const normalized = resolve(workspace);
   const canonical = resolveRealPath(workspace) ?? normalized;
-  let unknownCwd = false;
-  for (const { cwd, state } of snapshot.terminals) {
-    if (cwd === undefined || !isAbsolute(cwd)) { unknownCwd = true; continue; }
-    const normalizedCwd = resolve(cwd);
-    if (containsTerminalPath(normalized, normalizedCwd) || containsTerminalPath(canonical, normalizedCwd)) return "occupied";
+  const inWorkspace = (cwd: string) => containsTerminalPath(normalized, cwd) || containsTerminalPath(canonical, cwd);
+  return ({ cwd, state }) => {
+    if (cwd === undefined || !isAbsolute(cwd)) return "unavailable";
+    if (inWorkspace(resolve(cwd))) return "occupied";
     const canonicalCwd = resolveRealPath(cwd);
-    if (canonicalCwd && (containsTerminalPath(canonical, canonicalCwd) || containsTerminalPath(normalized, canonicalCwd))) return "occupied";
-    if (!canonicalCwd && state === "live") unknownCwd = true;
+    if (canonicalCwd && inWorkspace(canonicalCwd)) return "occupied";
+    return !canonicalCwd && state === "live" ? "unavailable" : "clear";
+  };
+}
+
+export function localTerminalOccupiesWorkspace(workspace: string, snapshot: LocalInventorySnapshot,
+  resolveRealPath = realTerminalPath): WorkspaceOccupancy {
+  if (!isAbsolute(workspace) || !snapshot.complete) return "unavailable";
+  const occupancy = workspaceTerminalOccupancy(workspace, resolveRealPath);
+  let result: WorkspaceOccupancy = "clear";
+  for (const terminal of snapshot.terminals) {
+    const current = occupancy(terminal);
+    if (current === "occupied") return current;
+    if (current === "unavailable") result = current;
   }
-  return unknownCwd ? "unavailable" : "clear";
+  return result;
 }
