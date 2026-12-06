@@ -17,7 +17,7 @@
 
 2. **通过 D 类合并门禁。** 本地门禁和独立复审通过后，将 PR、待合入 SHA 和脱敏证据交给有权人审阅。获得明确授权后合并，或由有权人亲自合并。记录实际合入 SHA，按仓库收尾入口检查并处理本次任务的本地工作树和分支。正式上线另需 E 类授权。 [合入后本地收尾](../../../../AGENTS.md#合入后本地收尾) · [领域门禁](../SKILL.md#domain-gates)
 
-3. **通过 E 类门禁并受控上线。** 在主 checkout 核对目标实例、合入 SHA、授权范围及预计重启影响。`rollout` 默认显示计划。获得针对该 LaunchAgent 的上线授权后，再运行 `rollout --apply`，核对主仓 SHA、重启后的新 PID、`readySeen`、错误数及 snapshot/SSE 健康结果。巡检使用 `launchctl list` 的 PID、退出码和标签列，日志默认读取 `~/.config/discord-bot/logs/stdout.log` 和 `~/.config/discord-bot/logs/stderr.log`，可通过 `--stdout-log` 和 `--stderr-log` 指定实例日志。日志不可读时对应指标为 `null`。上线验收使用重启后的日志窗口。 [本机运行状态](../../../../STATUS.md)
+3. **通过 E 类门禁并受控上线。** 在主 checkout 核对目标实例、合入 SHA、授权范围及预计重启影响。`rollout` 默认显示计划。获得针对该 LaunchAgent 的上线授权后，再运行 `rollout --apply`，核对主仓 SHA、重启后的新 PID、`readySeen`、错误数及 snapshot/SSE 健康结果。巡检使用 `launchctl list` 的 PID、退出码和标签列，日志默认读取 `~/.config/discord-bot/logs/stdout.log` 和 `~/.config/discord-bot/logs/stderr.log`，可通过 `--stdout-log` 和 `--stderr-log` 指定实例日志。日志不可读时对应指标为 `null`。上线验收使用重启后的日志窗口。 [临时交接入口](../../../../AGENTS.md#新会话阅读顺序)
 
    ```bash
    node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs rollout
@@ -31,7 +31,7 @@
    3. 发起 `CONSULT`，核对动作、只读任务的启动和完成、原频道的结果回复以及控制台里的事务记录。
    4. 发起 `ISSUE_CREATE`，核对橙色草案卡及标题、正文、标签。验证修订、批准、拒绝路径，核对批准前无实单且拒绝后无实单。获准创建测试工单后，由真人批准当前版本，核对只建一单并记录 Issue URL。
 
-5. **观测并回写验收结果。** 用 `observe --since "$verification_started_at" --markdown` 生成脱敏 Issue 草稿，其中 `verification_started_at` 为真人验收起始时间。核对 Bucket、各事务及 `protocolRevision`、审批跃迁、已确认的建单 URL 和消息频道。CLI 用 `/v1/view/transactions/<ref>/evidence` 读取事务证据。旧服务返回 404 时，草稿标记 `unavailable_pre_rollout` 并保留快照字段。各子命令支持 `--markdown`。遇到 `channelDrift` 或其他异常，由代理结合源码归因并准备修复或拆票材料。获得 D 类授权后，将确认过的脱敏证据回写关联 Issue，并按授权关单。运行基线变动时同步 `STATUS.md`。 [验收 CLI](../scripts/e2e-verify.mjs) · [#42](https://github.com/nantas/discord-bot/issues/42)
+5. **观测并回写验收结果。** 用 `observe --since "$verification_started_at" --markdown` 生成脱敏 Issue 草稿，其中 `verification_started_at` 为真人验收起始时间。核对 Bucket、各事务及 `protocolRevision`、审批跃迁、已确认的建单 URL 和消息频道。CLI 用 `/v1/view/transactions/<ref>/evidence` 读取事务证据。旧服务返回 404 时，草稿标记 `unavailable_pre_rollout` 并保留快照字段。各子命令支持 `--markdown`。遇到 `channelDrift` 或其他异常，由代理结合源码归因并准备修复或拆票材料。获得 D 类授权后，将确认过的脱敏证据回写关联 Issue，并按授权关单。 [验收 CLI](../scripts/e2e-verify.mjs) · [#42](https://github.com/nantas/discord-bot/issues/42)
 
    ```bash
    node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs observe --since "$verification_started_at" --markdown

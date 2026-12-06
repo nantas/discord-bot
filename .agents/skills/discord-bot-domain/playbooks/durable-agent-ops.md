@@ -2,7 +2,7 @@
 
 ## 触发条件与输入
 
-在 macOS Aqua 登录会话中启动、巡检、恢复或验证 `discord_bot.ts --instance` 时使用。验收时确认实例就绪，并用同一条 Delivery 或事务 ID 串起 relay、本地收件、路由与预期结果。 [当前状态](../../../../STATUS.md) · [原生运行说明](../../../../docs/native-runtime.md)
+在 macOS Aqua 登录会话中启动、巡检、恢复或验证 `discord_bot.ts --instance` 时使用。验收时确认实例就绪，并用同一条 Delivery 或事务 ID 串起 relay、本地收件、路由与预期结果。 [临时交接入口](../../../../AGENTS.md#新会话阅读顺序) · [原生运行说明](../../../../docs/native-runtime.md)
 
 ## 业务步骤
 
