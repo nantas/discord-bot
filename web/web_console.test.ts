@@ -627,7 +627,8 @@ test("timeline and list pages clamp limits, keep tied timestamps stable, and rej
     assert.deepEqual(transactions.items.map(({ transactionId }) => transactionId), ids, status);
   }
   const snapshot = await readJson<Snapshot & { transactionCounts: unknown }>(web, snapshotPath, headers);
-  assert.deepEqual(snapshot.transactionCounts, { total: 5, running: 1, queued: 1, waitingApproval: 1, waitingHuman: 1, completed: 1 });
+  assert.deepEqual(snapshot.transactionCounts, { total: 5, running: 1, queued: 1, waitingApproval: 1, waitingHuman: 1,
+    waitingExternal: 0, completed: 1, cancelled: 0 });
 });
 
 test("timeline folds heartbeat runs before pagination while transaction audit retains every receipt", async (t) => {
@@ -1259,6 +1260,75 @@ test("bucket overview counts persisted ledger entries, startup documents, and ow
   assert.equal((await web.request("/v1/view/buckets/2026-02-28T02:00:00Z/overview", { headers })).status, 404);
 });
 
+test("snapshot, list and detail expose lifecycle state and stream queue, session and lease-expiry changes", async t => {
+  let now = time;
+  const f = storeFixture(t, () => now);
+  const { tx } = f.admit("active");
+  f.admit("queued");
+  f.admit("external");
+  f.admit("cancelled");
+  f.events.db.exec(`UPDATE transactions SET status = 'running', terminal = 't1' WHERE transactionId = 'active';
+    UPDATE transactions SET status = 'waiting-external' WHERE transactionId = 'external';
+    UPDATE transactions SET status = 'cancelled' WHERE transactionId = 'cancelled'`);
+  const web = await consoleFixture(t, f.stateDir, { now: () => now, maxConcurrentTransactions: 3 });
+  const headers = await web.signIn();
+  type Row = { transactionId: string; ref: string; countsSlot: boolean; queuePosition: number; readyAt: number; queueBlockReason: string;
+    hcState: string; hcStatus: string; hcTurn: string; hcActiveChildren: number; hcFinishedChildren: string[]; hcObservedAt: number;
+    stalledSince: number; stallReason: string; lastProgressAt: number };
+  type Slots = { used: number; limit: number; consultUsed: number; consultLimit: number; stalledCount: number; holders: { ref: string }[] };
+  type Readout = { streamCursor: number; transactions: Row[]; slots: Slots };
+  const before = await readJson<Readout>(web, snapshotPath, headers);
+  const stream = await openEvents(t, web, headers, before.streamCursor);
+  assert.equal(await stream.next(), "comment");
+  const db = f.events.db;
+  const lease = db.prepare("INSERT INTO transaction_leases (transactionId, owner, generation, lease_until, heartbeat_at, counts_slot) VALUES (?, ?, 1, ?, ?, ?)");
+  lease.run("active", "owner", time + 10_000, time, 1);
+  lease.run("queued", "owner", time, time - 1000, 1);
+  lease.run("external", "owner", time + 20_000, time, 0);
+  web.notify();
+  assert.deepEqual(await stream.next(), { event: "changed", id: before.streamCursor + 1, data: { sources: ["events", "slots"] } });
+  db.exec(`UPDATE transactions SET queue_position = 2, queue_block_reason = 'consult_slot_cap' WHERE transactionId = 'queued';
+    UPDATE transactions SET hc_state = 'live', hc_status = 'done', hc_turn = '12', hc_active_children = 0, hc_finished_children = '["child-1"]',
+      hc_observed_at = ${time}, stalled_since = ${time - 1000}, stall_reason = 'runner_unclosed_turn' WHERE transactionId = 'active'`);
+  web.notify();
+  assert.deepEqual(await stream.next(), { event: "changed", id: before.streamCursor + 2, data: { sources: ["events"] } });
+  const session = db.prepare(`INSERT INTO transaction_sessions (launch_key, transactionId, generation, role, sessionId, piSession, terminal,
+    terminalName, started_at, closed_at, close_reason) VALUES (?, 'active', ?, 'execution', ?, ?, ?, ?, ?, ?, ?)`);
+  session.run("first-launch", 1, "session-old", "pi-old", "t0", "durable-old", time - 20_000, time - 15_000, "runner_exited");
+  session.run("second-launch", 2, tx.sessionId, tx.piSession, "t1", "durable-current", time - 10_000, null, null);
+  web.notify();
+  assert.deepEqual(await stream.next(), { event: "changed", id: before.streamCursor + 3, data: { sources: ["events"] } });
+
+  const snapshot = await readJson<Readout>(web, snapshotPath, headers);
+  const current = snapshot.transactions.find(row => row.transactionId === "active")!;
+  const queued = snapshot.transactions.find(row => row.transactionId === "queued")!;
+  assert.deepEqual(snapshot.slots, { used: 1, limit: 3, consultUsed: 1, consultLimit: 2, stalledCount: 1,
+    holders: [{ transactionId: "active", ref: current.ref, objectKind: "issue", status: "running", phase: "dispatch", terminal: "t1",
+      hcState: "live", hcStatus: "done", stalledSince: time - 1000, stallReason: "runner_unclosed_turn", leaseUntil: time + 10_000 }] });
+  assert.deepEqual([queued.countsSlot, queued.queuePosition, queued.queueBlockReason, queued.readyAt], [false, 2, "consult_slot_cap", time]);
+  for (const status of ["queued", "cancelled", "waiting-external"]) {
+    const list = await readJson<Page<Row>>(web, `/v1/view/transactions?status=${status}`, headers);
+    assert.equal(list.items.length, 1);
+    if (status === "queued") assert.equal(list.items[0].queuePosition, 2);
+  }
+  for (const view of ["overview", "context", "evidence"]) {
+    const { transaction, sessions } = await readJson<{ transaction: Row; sessions: unknown[] }>(web, `/v1/view/transactions/${current.ref}/${view}`, headers);
+    assert.deepEqual([transaction.countsSlot, transaction.hcState, transaction.hcStatus, transaction.hcTurn, transaction.hcActiveChildren,
+      transaction.hcFinishedChildren, transaction.hcObservedAt, transaction.lastProgressAt], [true, "live", "done", "12", 0, ["child-1"], time, time]);
+    assert.deepEqual(sessions, [
+      { generation: 1, role: "execution", sessionId: "session-old", piSession: "pi-old", terminal: "t0", terminalName: "durable-old",
+        startedAt: time - 20_000, closedAt: time - 15_000, closeReason: "runner_exited" },
+      { generation: 2, role: "execution", sessionId: tx.sessionId, piSession: tx.piSession, terminal: "t1", terminalName: "durable-current",
+        startedAt: time - 10_000, closedAt: null, closeReason: null },
+    ]);
+  }
+  now += 10_000;
+  web.notify();
+  assert.deepEqual(await stream.next(), { event: "changed", id: before.streamCursor + 4, data: { sources: ["slots"] } });
+  assert.equal((await readJson<Readout>(web, snapshotPath, headers)).slots.used, 0);
+  await stream.disconnect();
+});
+
 test("continuous ledger drives timeline, UTC hours, redacted raw details and SSE without Pi storage", async (t) => {
   const f = storeFixture(t);
   const earlier = "2026-01-01T02:59:59.987Z";
@@ -1625,6 +1695,51 @@ test("worker transcripts require private directories and a matching workspace", 
   const mismatched = await readJson<WorkerPage>(web, transcriptPath, headers);
   assert.deepEqual(mismatched.items, []);
   assert.deepEqual(mismatched.sessions, []);
+});
+
+test("closed worker transcripts survive cleaned worktrees and still validate paths, session IDs and files", async t => {
+  const f = storeFixture(t);
+  const { tx } = f.admit("active");
+  const { path, directory, header } = f.worker(tx.transactionId, tx.piSession);
+  const workspace = join(f.stateDir, "worktree");
+  mkdirSync(workspace);
+  const record = { type: "message", message: { role: "assistant", content: "Preserved worker result" } };
+  const write = (overrides: Partial<typeof header> = {}) => writeFileSync(path,
+    [JSON.stringify({ ...header, cwd: workspace, ...overrides }), JSON.stringify(record), ""].join("\n"));
+  const update = f.events.db.prepare("UPDATE transactions SET workspace = ?, status = ? WHERE transactionId = 'active'");
+  update.run(workspace, "running");
+  write();
+  const web = await consoleFixture(t, f.stateDir);
+  const headers = await web.signIn();
+  const transcript = () => readJson<Page<{ rawUrl: string }> & { sessions: unknown[] }>(web, transcriptPath, headers);
+  assert.equal((await transcript()).items.length, 2);
+  rmSync(workspace, { recursive: true });
+  for (const status of ["completed", "cancelled"]) {
+    update.run(workspace, status);
+    const result = await transcript();
+    assert.equal(result.items.length, 2);
+    assert.equal(result.sessions.length, 1);
+    assert.deepEqual((await readJson<{ record: unknown }>(web, result.items[1].rawUrl, headers)).record, record);
+    assert.equal((await readJson<{ latestWorkerSummary: string }>(web, "/v1/view/transactions/active/overview", headers)).latestWorkerSummary,
+      "Preserved worker result");
+  }
+  for (const forged of [{ cwd: join(f.stateDir, "other-missing-tree") }, { cwd: "worktree" }, { id: "wrong-session" }, { type: "toolResult" }]) {
+    write(forged);
+    assert.deepEqual((await transcript()).items, []);
+  }
+  write();
+  update.run("worktree", "cancelled");
+  assert.deepEqual((await transcript()).items, []);
+  update.run(workspace, "cancelled");
+  const outside = join(f.stateDir, "outside.jsonl");
+  renameSync(path, outside);
+  symlinkSync(outside, path);
+  assert.deepEqual((await transcript()).items, []);
+  const alternate = join(f.stateDir, "linked-directory");
+  renameSync(directory, alternate);
+  renameSync(outside, join(alternate, "fixture_" + tx.piSession + ".jsonl"));
+  symlinkSync(alternate, directory);
+  assert.deepEqual((await transcript()).items, []);
 });
 
 test("worker transcript rejects an alternate directory restored during the read", async (t) => {

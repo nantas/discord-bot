@@ -4,6 +4,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFi
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
+import { beijingBucketSchedule, hourlyBucketSchedule, type BucketSchedule } from "./bucket_schedule.ts";
 import { lifecycleDefaults, type LifecyclePolicy } from "./durable_lifecycle.ts";
 
 const draft = "https://json-schema.org/draft/2020-12/schema";
@@ -45,8 +46,8 @@ type PrivateInstance = {
 type Listener = { host: "127.0.0.1"; port: number };
 type ControlPlane = {
   version: 1;
-  bucketSeconds: 3600;
-  bucketSchedule?: { timezone: string; boundaries: number[] };
+  bucketSeconds?: 3600;
+  bucketSchedule?: BucketSchedule;
   channels?: Record<string, { directChat?: boolean }>;
   discordPresentation: { mode: "daily" | "channel"; timezone: string; mentionApprovers?: boolean; hourlyThreads: { enabled: boolean } };
   webListener: Listener;
@@ -357,7 +358,7 @@ export function readNativeConfig(path: string) {
   const global = parseLayer<ControlPlane>(globalFile.text, "control-plane", "全局配置");
   global.objectReconcileSeconds ??= 900;
   global.transaction = { ...lifecycleDefaults, ...global.transaction };
-  global.bucketSchedule ??= { timezone: "Asia/Shanghai", boundaries: [0, 8, 12, 14, 16, 18, 20, 22] };
+  global.bucketSchedule ??= global.bucketSeconds === undefined ? beijingBucketSchedule : hourlyBucketSchedule;
   validateControlPlane(global);
   for (const alias of Object.keys(global.channels ?? {})) {
     if (!Object.hasOwn(instance.discord.channelIds, alias)) throw new Error(`全局配置引用未知 Discord 频道别名：${alias}`);

@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDoc, defineExtension, defineTool, LiveDoc, section, type ConversationId, type SubmissionId,
   type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
-import { redactBucketText, truncateUtf8, utcHour, type BucketSecrets } from "./bucket_entries.ts";
+import { redactBucketText, truncateUtf8, type BucketSecrets } from "./bucket_entries.ts";
+import { createBucketClock, type BucketSchedule } from "./bucket_schedule.ts";
+import { unfinishedTransactions } from "./durable_notice.ts";
 import { splitDiscordReply } from "./discord_reply.ts";
 import { resolveReplyTargetContext } from "./durable_discord.ts";
 import type { DurableStore } from "./durable_store.ts";
@@ -29,8 +31,8 @@ export type DialoguePort = {
 };
 
 type Projection = { requestId: string; submissionId: SubmissionId | null; scope: string; protocols: string;
-  ledger: string; rollover: string; replyTarget: string };
-const emptyProjection = { requestId: "", submissionId: null, scope: "", protocols: "", ledger: "", rollover: "", replyTarget: "" };
+  ledger: string; rollover: string; unfinished?: string; replyTarget: string };
+const emptyProjection = { requestId: "", submissionId: null, scope: "", protocols: "", ledger: "", rollover: "", unfinished: "", replyTarget: "" };
 export const DialogueProjection = defineDoc<Projection>({
   kind: "discord.dialogue-projection", version: 1, scope: "conversation", history: "latest", fork: "initial",
   initial: () => ({ ...emptyProjection }), checkpointWhen: () => true,
@@ -73,7 +75,7 @@ export type ExtendDialogueTools = (resolveScope: ResolveToolScope) => readonly T
 export function dialogueExtension(prompt: string, service: () => ReturnType<typeof createDialogueBuckets> | undefined,
   hostSignal: AbortSignal, github?: GitHubAskOptions, extendTools?: ExtendDialogueTools) {
   const sections = [section("dialogue", () => prompt, { tag: false }),
-    ...(["scope", "protocols", "ledger", "rollover", "replyTarget"] as const).map(key => section(`dialogue_${key === "replyTarget" ? "reply_target" : key}`, async ({ read, conversationId }, context) => {
+    ...(["scope", "protocols", "ledger", "rollover", "unfinished", "replyTarget"] as const).map(key => section(`dialogue_${key === "replyTarget" ? "reply_target" : key}`, async ({ read, conversationId }, context) => {
       try { return (await read.snapshot(DialogueProjection, conversationId, context))?.[key] || undefined; }
       catch { return undefined; }
     }))];
@@ -113,11 +115,12 @@ export function dialogueExtension(prompt: string, service: () => ReturnType<type
   return defineExtension({ name: "discord-dialogue", sections, tools });
 }
 
-export function createDialogueBuckets({ store, eventsPath, agent, port, secrets, allowedReposAt, shutdown, onError, resolveBotProtocols }:
+export function createDialogueBuckets({ store, eventsPath, agent, port, secrets, allowedReposAt, shutdown, onError, resolveBotProtocols, bucketSchedule }:
   { store: DurableStore; eventsPath: string; agent: DialogueAgent; port: DialoguePort; secrets: BucketSecrets;
     allowedReposAt: (guildId: string, parentChannelId: string) => readonly string[] | undefined; shutdown: AbortSignal;
-    onError(error: unknown): void; resolveBotProtocols?: (repos: readonly string[]) => Promise<string> | string }) {
+    onError(error: unknown): void; bucketSchedule?: BucketSchedule; resolveBotProtocols?: (repos: readonly string[]) => Promise<string> | string }) {
   const db = store.events.db;
+  const clock = createBucketClock(bucketSchedule);
   const queues = new Map<string, Promise<void>>();
   const clean = (text: string) => redactBucketText(text, secrets());
   const cleanData = (source: string, value: unknown) => {
@@ -176,7 +179,10 @@ export function createDialogueBuckets({ store, eventsPath, agent, port, secrets,
     } catch (error) { onError(error); }
     const first = !db.prepare(`SELECT 1 FROM dialogue_turns WHERE ${bucketWhere} AND submission_id IS NOT NULL LIMIT 1`).get(...coordinates(turn));
     if (first) {
-      const previous = { ...turn, utc_hour: utcHour(Date.parse(turn.utc_hour) - 3_600_000) };
+      projected.unfinished = cleanData("unfinished transactions", unfinishedTransactions(store, repos).map(row => ({ ...row,
+        summary: truncateUtf8(clean(row.summary), 600), waitingReason: row.waitingReason && truncateUtf8(clean(row.waitingReason), 300),
+      })));
+      const previous = { ...turn, utc_hour: clock.previousBucketWindowStart(Date.parse(turn.utc_hour)) };
       const rows = db.prepare(`SELECT inbound_text, reply_segments_json FROM dialogue_turns WHERE ${bucketWhere}
         AND status IN ('outbox','done') ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(...coordinates(previous), tailTurns);
       const tail: { user: string; assistant: string }[] = [];
@@ -185,7 +191,7 @@ export function createDialogueBuckets({ store, eventsPath, agent, port, secrets,
         const entry = { user: truncateUtf8(clean(String(row.inbound_text)), 1200),
           assistant: truncateUtf8(clean(segments.map(segment => segment.text).join("\n")), 2400) };
         const candidate = [entry, ...tail];
-        const projection = cleanData("previous UTC hour dialogue", candidate);
+        const projection = cleanData("previous bucket dialogue", candidate);
         if (Buffer.byteLength(projection) > tailBytes) break;
         tail.unshift(entry);
         projected.rollover = projection;
@@ -247,7 +253,7 @@ export function createDialogueBuckets({ store, eventsPath, agent, port, secrets,
     const key = JSON.stringify(coordinates(turn));
     const existing = queues.get(key);
     if (existing) return existing;
-    const previous = queues.get(JSON.stringify(coordinates({ ...turn, utc_hour: utcHour(Date.parse(turn.utc_hour) - 3_600_000) })));
+    const previous = queues.get(JSON.stringify(coordinates({ ...turn, utc_hour: clock.previousBucketWindowStart(Date.parse(turn.utc_hour)) })));
     const processing = Promise.resolve(previous).then(async () => {
       // Fresh turns and recoveries share the same queue, including turns added during an await.
       const next = db.prepare(`SELECT * FROM dialogue_turns WHERE ${bucketWhere} AND ${inProgress} ORDER BY created_at, rowid LIMIT 1`);
@@ -312,7 +318,7 @@ export function createDialogueBuckets({ store, eventsPath, agent, port, secrets,
         if (existing) return existing;
         const now = store.now();
         const allowed = JSON.stringify(normalizeDialogueRepos(input.allowedRepos));
-        const hour = utcHour(now);
+        const hour = clock.bucketWindowStart(now);
         const scope = hash(allowed);
         db.prepare(`INSERT INTO dialogue_buckets (guild_id, parent_channel_id, scope_hash, utc_hour, allowed_repos_json, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(input.guildId, input.parentChannelId, scope, hour, allowed, now, now);

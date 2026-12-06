@@ -1,6 +1,8 @@
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
+import { createBucketClock, type BucketSchedule } from "./bucket_schedule.ts";
+import { stableKey, type TransactionRef } from "./event_router.ts";
+import type { DurableStore } from "./durable_store.ts";
 import type { Handoff } from "./durable_handoff.ts";
-import type { TransactionRef } from "./event_router.ts";
 import type { RouteIntent } from "./event_store.ts";
 
 export type ObjectMeta = { repository: string; kind: TransactionRef["object"]["kind"]; number: number; title: string | null; url: string };
@@ -116,6 +118,100 @@ export function noticeSummary(notice: HumanNotice) {
   const title = [label, kind === "discord_request" ? discordRequestTitle(notice.object.title) : plainText(notice.object.title ?? "", 140)].filter(Boolean).join(" ");
   return `${notice.badge} · ${title}\n${conciseText(notice.handoff?.headline ?? notice.summary)}`;
 }
+type UnfinishedTransaction = {
+  transactionId: string; repository: string; phase: string; status: string; summary: string; waitingReason: string | null;
+  queueBlockReason: string | null; stalledSince: number | null; stallReason: string | null;
+};
+
+export function unfinishedTransactions(store: DurableStore, repos: readonly string[]) {
+  return store.events.db.prepare(`SELECT transactionId, repository, phase, status, summary, waitingReason,
+    queue_block_reason AS queueBlockReason, stalled_since AS stalledSince, stall_reason AS stallReason FROM transactions
+    WHERE status NOT IN ('completed', 'cancelled') AND lower(repository) IN (SELECT value FROM json_each(?))
+    ORDER BY transactionId`).all(JSON.stringify(repos)) as UnfinishedTransaction[];
+}
+
+const needsHuman = ({ status }: UnfinishedTransaction) => status === "waiting-human" || status === "waiting-approval";
+
+function rolloverMessage(label: string, rows: UnfinishedTransaction[], credentials: readonly string[]) {
+  const display = (value: string, length: number) => plainText(redactBucketText(value, credentials), length);
+  const human = rows.filter(needsHuman).sort((left, right) => left.status === right.status ? 0 : left.status === "waiting-human" ? -1 : 1);
+  const line = (row: UnfinishedTransaction) => `${display(row.repository, 65)} · ${display(row.transactionId, 12)} · ${display(row.phase, 36)}`;
+  const lines = human.slice(0, 6).map(row => `• ${row.status === "waiting-human" ? "等待人工" : "等待审批"} · ${line(row)}${row.waitingReason ? ` · ${display(row.waitingReason, 70)}` : ""}`);
+  if (human.length > 6) lines.push(`另有 ${human.length - 6} 项等待人工或审批`);
+  for (const [status, title] of [["running", "运行中"], ["queued", "排队中"], ["waiting-external", "等待外部事件"]]) {
+    const group = rows.filter(row => row.status === status);
+    const example = group.find(row => row.stalledSince !== null || row.queueBlockReason) ?? group[0];
+    lines.push(`${title} ${group.length}${example ? ` · ${line(example)}${example.stalledSince !== null ? "（停滞）" : ""}` : ""}`);
+  }
+  return [`${label} · 未完成事务 ${rows.length}`, ...lines].join("\n");
+}
+
+type RolloverPort = {
+  find(channel: string, marker: string, since: number, signal: AbortSignal): Promise<string | undefined>;
+  send(channel: string, content: string, nonce: string, signal: AbortSignal): Promise<string>;
+};
+
+export function createBucketRollover({ store, schedule, channels, sweep, port, secrets, onError }: {
+  store: DurableStore; schedule?: BucketSchedule; channels: ReadonlyMap<string, { repos: readonly string[] }>;
+  sweep(signal: AbortSignal): Promise<void>; port: RolloverPort; secrets: BucketSecrets; onError(error: unknown): void;
+}) {
+  const clock = createBucketClock(schedule);
+  const db = store.events.db;
+  let sweptWindow: string | undefined;
+  let inFlight: Promise<void> | undefined;
+
+  async function remind(channel: string, repos: readonly string[], window: string, label: string, signal: AbortSignal) {
+    const credentials = secrets();
+    if (!credentials) return;
+    const scope = stableKey("bucket-reminder-scope", JSON.stringify([...repos].sort()));
+    const receipt = store.events.atomic(() => {
+      const read = db.prepare("SELECT scope, body, attempted_at, message_id FROM bucket_channel_reminders WHERE channel_id = ? AND window_start = ?");
+      const existing = read.get(channel, window);
+      if (existing) return existing;
+      const rows = unfinishedTransactions(store, repos);
+      const fingerprint = stableKey("unfinished-transactions", JSON.stringify(rows.map(row => [row.transactionId, row.stalledSince,
+        row.stallReason, row.queueBlockReason, row.status.startsWith("waiting-") ? [row.status, row.waitingReason] : null])));
+      const prior = db.prepare(`SELECT fingerprint FROM bucket_channel_reminders WHERE channel_id = ? AND window_start < ?
+        AND message_id IS NOT NULL ORDER BY window_start DESC LIMIT 1`).get(channel, window);
+      const shouldSend = rows.some(needsHuman) || (prior ? prior.fingerprint !== fingerprint : rows.length > 0);
+      const body = shouldSend ? redactBucketText(rolloverMessage(label, rows, credentials), credentials) : null;
+      db.prepare("INSERT INTO bucket_channel_reminders (channel_id, window_start, scope, fingerprint, body) VALUES (?, ?, ?, ?, ?)")
+        .run(channel, window, scope, fingerprint, body);
+      return read.get(channel, window)!;
+    });
+    if (receipt.scope !== scope || typeof receipt.body !== "string" || receipt.message_id !== null) return;
+    const nonce = stableKey("bucket-channel-reminder", channel, window).slice(0, 24);
+    const marker = `b:${nonce}`;
+    const found = typeof receipt.attempted_at === "number" ? await port.find(channel, marker, receipt.attempted_at, signal) : undefined;
+    signal.throwIfAborted();
+    if (!found) db.prepare("UPDATE bucket_channel_reminders SET attempted_at = coalesce(attempted_at, ?) WHERE channel_id = ? AND window_start = ?")
+      .run(store.now(), channel, window);
+    const body = redactBucketText(receipt.body, credentials);
+    const messageId = found ?? await port.send(channel, `${body.slice(0, 1900).toWellFormed()}\n-# ${marker}`, nonce, signal);
+    db.prepare("UPDATE bucket_channel_reminders SET message_id = ?, body = NULL WHERE channel_id = ? AND window_start = ?")
+      .run(messageId, channel, window);
+  }
+
+  async function run(signal: AbortSignal) {
+    if (signal.aborted) return;
+    const now = store.now();
+    const window = clock.bucketWindowStart(now);
+    if (sweptWindow !== window) {
+      await sweep(signal);
+      if (signal.aborted) return;
+      sweptWindow = window;
+    }
+    const label = clock.label(now);
+    for (const [channel, { repos }] of channels) {
+      if (signal.aborted) return;
+      try { await remind(channel, repos, window, label, AbortSignal.any([signal, AbortSignal.timeout(30_000)])); }
+      catch (error) { if (!signal.aborted) onError(error); }
+    }
+  }
+
+  return (signal: AbortSignal) => inFlight ??= run(signal).finally(() => { inFlight = undefined; });
+}
+
 export function notifySummary(intent: RouteIntent): string | null {
   const { name, action } = intent.event;
   if (name === "issue_comment" && action === "edited") return null;

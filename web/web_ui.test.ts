@@ -620,6 +620,39 @@ test("the Overview displays and updates the live Active Ledger and opens detail 
   assert.match(outlet.textContent, /org\/repo · PR #12.*等待人工/s);
 });
 
+test("slots, queue reasons and generation history are visible and keep telemetry as text", async () => {
+  const f = uiFixture(false);
+  const queued = { ...tx, status: "queued", queuePosition: 2, queueBlockReason: "slots_full" };
+  const live = { ...snapshot, slots: { used: 2, limit: 2, stalledCount: 1, holders: [
+    { transactionId: "some-worker-id", ref: tx.ref, phase: "review", status: "running", terminal: hostile, hcStatus: "done", stalledSince: hour },
+  ] } };
+  f.take("snapshot").resolve(live);
+  await f.paint();
+  f.take("timeline?limit=30").resolve(page());
+  assert.match(f.get("stat-slots").textContent, /2 \/ 2.*停滞 1/s);
+  const outlet = f.get("active-view");
+  assert.match(outlet.textContent, /槽位占用.*some-worker-.*运行中.*done.*停滞/s);
+  f.click("some-worker-", outlet);
+  f.take("transactions/tx1/overview").resolve({ ...transactionDetails,
+    transaction: { ...queued, hcState: "live", hcStatus: "done", hcTurn: 3, hcActiveChildren: 0, stalledSince: hour,
+      stallReason: "runner_unclosed_turn", lastProgressAt: hour }, sessions: [{ generation: 2, role: "execution", piSession: "pi-session",
+      sessionId: "lease-session", terminal: "old-terminal", startedAt: hour, closedAt: hour, closeReason: hostile }] });
+  await f.paint();
+  f.take("transactions?status=all&limit=30").resolve(page([queued]));
+  await f.paint();
+  assert.match(outlet.textContent, /排队第 2 位.*槽位已满/s);
+  assert.match(outlet.textContent, /Herdr 状态.*live.*done.*回合3.*运行子终端0.*最近进展.*停滞起点.*回合结束后未提交状态/s);
+  assert.match(outlet.textContent, /会话历史.*pi-session.*lease-session.*old-terminal/s);
+  assert.ok(outlet.textContent.includes(hostile));
+  assert.equal(outlet.all(node => ["img", "script"].includes(node.tag)).length, 0);
+  for (const [label, status] of [["等待人工", "waiting-human"], ["等待外部事件", "waiting-external"], ["等待审批", "waiting-approval"], ["已取消", "cancelled"]]) {
+    f.click(label, outlet);
+    await f.paint();
+    f.take(`transactions?status=${status}&limit=30`).resolve(page());
+    await f.paint();
+  }
+});
+
 test("transaction sub-lists pause offscreen and SSE preserves the sent-message anchor with duplicate display IDs", async () => {
   const f = uiFixture(false);
   const context = "Phase 与回执时间线";

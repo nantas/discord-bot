@@ -240,6 +240,24 @@ function numericCounts(value) {
   return Object.fromEntries(Object.entries(object(value)).filter(([, count]) => Number.isSafeInteger(count) && count >= 0));
 }
 
+function slotHealth(value) {
+  const { used, limit, consultUsed, consultLimit, stalledCount: reported, holders: records } = object(value);
+  if (![used, limit].every(n => Number.isSafeInteger(n) && n >= 0)) return { slots: null, slotWarnings: [] };
+  const holders = list(records).map(row => fields(row, [
+    'transactionId', 'ref', 'objectKind', 'status', 'phase', 'terminal', 'hcState', 'hcStatus', 'stalledSince', 'stallReason', 'leaseUntil',
+  ]));
+  const stalled = holders.filter(holder => holder.stalledSince != null);
+  const stalledCount = Math.max(Number.isSafeInteger(reported) ? reported : 0, stalled.length);
+  const saturated = limit > 0 && used >= limit;
+  const allSlotsStalled = saturated && stalledCount >= limit;
+  const slotWarnings = stalled.map(holder => ({ type: 'stalledSlotHolder', transactionId: holder.transactionId,
+    note: holder.stallReason ?? 'Execution slot holder is stalled.' }));
+  if (stalledCount > stalled.length) slotWarnings.push({ type: 'stalledSlots', note: `${stalledCount} execution slot holders are stalled.` });
+  if (saturated) slotWarnings.push({ type: allSlotsStalled ? 'allSlotsStalled' : 'slotsSaturated',
+    note: allSlotsStalled ? 'Execution slots are saturated by stalled holders.' : 'All execution slots are in use.' });
+  return { slots: { used, limit, consultUsed: scalar(consultUsed), consultLimit: scalar(consultLimit), stalledCount, allSlotsStalled, holders }, slotWarnings };
+}
+
 export async function health({ baseUrl, label = 'com.nantas.discord-bot', repoRoot, exec = command, fetcher = fetch,
   stdoutLog = defaultStdoutLog, stderrLog = defaultStderrLog, readLog = logTail, logSince } = {}) {
   const get = consoleClient(baseUrl, fetcher);
@@ -254,9 +272,10 @@ export async function health({ baseUrl, label = 'com.nantas.discord-bot', repoRo
   const snapshotOk = Number.isSafeInteger(persisted) && Number.isSafeInteger(acknowledged) &&
     Array.isArray(snapshot.dialogueBuckets) && Number.isSafeInteger(snapshot.transactionCounts?.total) &&
     Number.isSafeInteger(snapshot.inboxCounts?.total) && Number.isSafeInteger(snapshot.streamCursor);
-  const healthy = shaPattern.test(repo.sha) && repo.branch === 'main' && repo.clean && state === 'running' && pid > 0 &&
+  const { slots, slotWarnings } = slotHealth(snapshot.slots);
+  const healthy = !slots?.allSlotsStalled && shaPattern.test(repo.sha) && repo.branch === 'main' && repo.clean && state === 'running' && pid > 0 &&
     lastExitCode === 0 && logs.readySeen === true && logs.logReadable.stderr && snapshotOk && sse.ok;
-  return { healthy, repo, launchAgent: { state, pid, lastExitCode }, logs, snapshot: { status: 200, ok: snapshotOk,
+  return { healthy, ...redact({ slots, slotWarnings }), repo, launchAgent: { state, pid, lastExitCode }, logs, snapshot: { status: 200, ok: snapshotOk,
     transactionCounts: numericCounts(snapshot.transactionCounts), inboxCounts: numericCounts(snapshot.inboxCounts),
     dialogueBucketsCount: list(snapshot.dialogueBuckets).length, cursor: { persisted: scalar(persisted), acknowledged: scalar(acknowledged),
       lag: Number.isSafeInteger(persisted) && Number.isSafeInteger(acknowledged) ? persisted - acknowledged : null },
@@ -456,7 +475,8 @@ export async function observe({ since, baseUrl, fetcher = fetch } = {}) {
     ...fields(bucket, ['hour', 'parentChannelId', 'createdAt', 'updatedAt']), allowedRepos: list(bucket.allowedRepos).map(scalar),
   }));
   const discordRequests = [];
-  const warnings = [];
+  const { slots, slotWarnings } = slotHealth(snapshot.slots);
+  const warnings = [...slotWarnings];
   for (const row of snapshot.transactions) {
     if (row.objectKind !== 'discord_request' || !after(row.updatedAt)) continue;
     const detail = await transactionEvidence(get, row.ref);
@@ -471,28 +491,29 @@ export async function observe({ since, baseUrl, fetcher = fetch } = {}) {
   }
   const evidenceEndpointStatus = warnings.some(warning => warning.type === 'unavailable_pre_rollout') ? 'unavailable_pre_rollout' :
     discordRequests.length ? 'available' : 'not_requested';
-  return redact({ since: since ?? null, dialogueBuckets, discordRequests, evidenceEndpointStatus,
+  return redact({ since: since ?? null, dialogueBuckets, discordRequests, evidenceEndpointStatus, slots,
     channelDriftCount: discordRequests.filter(tx => tx.channelDrift).length, warnings });
 }
 
 const markdownCell = value => String(value ?? '—')
   .replace(/[\r\n\u0000-\u001f]/g, ' ').replace(/[\\`*_{}\[\]<>|@]/g, '\\$&');
 export function observeMarkdown(observation) {
-  const { since, dialogueBuckets, discordRequests, evidenceEndpointStatus, channelDriftCount, warnings } = redact(observation);
+  const { since, dialogueBuckets, discordRequests, evidenceEndpointStatus, channelDriftCount, warnings, slots } = redact(observation);
   const sections = ['## Discord Bot onboarding evidence', '', `Since: ${markdownCell(since ?? 'current snapshot')}`,
     `Dialogue buckets: ${dialogueBuckets.length} · Discord requests: ${discordRequests.length} · Channel drift: ${channelDriftCount}`,
     `Evidence endpoint: ${evidenceEndpointStatus}`];
+  if (slots) sections.push(`Execution slots: ${slots.used}/${slots.limit} · Stalled: ${slots.stalledCount}`);
   if (warnings.length) {
     sections.push('', '### Warnings', '');
     for (const warning of warnings) {
       const id = markdownCell(warning.transactionId);
       sections.push(warning.type === 'channelDrift' ?
         `- **channelDrift** for ${id}. Source channel ${warning.sourceChannelId}, latest channel ${warning.latestChannelId ?? 'unavailable'}, drifted channels ${warning.driftedChannels.join(', ')}.` :
-        `- ${markdownCell(warning.type)} for ${id}. ${markdownCell(warning.note)}`);
+        `- ${markdownCell(warning.type)}${warning.transactionId == null ? '' : ` for ${id}`}. ${markdownCell(warning.note)}`);
     }
   }
   if (dialogueBuckets.length) {
-    sections.push('', '### Dialogue buckets', '', '| UTC hour | Parent channel | Allowed repos | Created | Updated |', '| --- | --- | --- | --- | --- |');
+    sections.push('', '### Dialogue buckets', '', '| Window start (UTC) | Parent channel | Allowed repos | Created | Updated |', '| --- | --- | --- | --- | --- |');
     for (const bucket of dialogueBuckets) sections.push(`| ${[bucket.hour, bucket.parentChannelId, bucket.allowedRepos.join(', '),
       bucket.createdAt, bucket.updatedAt].map(markdownCell).join(' | ')} |`);
   }

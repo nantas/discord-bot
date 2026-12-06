@@ -216,6 +216,10 @@ export class DurableStore {
       CREATE TABLE IF NOT EXISTS hourly_buckets (
         hour TEXT PRIMARY KEY, conversation_id INTEGER, ledger_version INTEGER NOT NULL, created_at INTEGER NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS bucket_channel_reminders (
+        channel_id TEXT NOT NULL, window_start TEXT NOT NULL, scope TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT,
+        attempted_at INTEGER, message_id TEXT, PRIMARY KEY (channel_id, window_start)
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS dialogue_buckets (
         guild_id TEXT NOT NULL, parent_channel_id TEXT NOT NULL, scope_hash TEXT NOT NULL, utc_hour TEXT NOT NULL,
         conversation_id INTEGER, allowed_repos_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
