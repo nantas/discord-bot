@@ -141,8 +141,10 @@ async function main() {
   let dialogue: ReturnType<typeof createDialogueBuckets> | undefined;
   let dispatcher: ReturnType<typeof dialogueDispatch> | undefined;
   let protocols: ReturnType<typeof createBotProtocolLoader> | undefined;
+  const stageFields = nativeSettings && new Map([...nativeSettings.config.workflows.values()].map(workflow =>
+    [workflow.repository.toLowerCase(), workflow.issue.stageSource.field]));
   const projectAgent = agent = await openProjectAgent({ models, modelRefs, prompts, statePath,
-    github: { token: githubToken, fetcher: githubFetcher }, dialogue: () => dialogue,
+    github: { token: githubToken, fetcher: githubFetcher, issueStageField: repo => stageFields?.get(repo.toLowerCase()) }, dialogue: () => dialogue,
     extendDialogueTools: nativeSettings ? dialogueDispatchTools(() => dispatcher) : undefined })
     .catch((error: unknown) => { throw native ? new Error("无法打开 Pi Durable SQLite 状态") : error; });
   shutdown.signal.throwIfAborted();
