@@ -94,7 +94,7 @@ node discord_bot.ts --instance "$HOME/Library/Application Support/Discord Bot/se
 3. 用 `plutil -lint` 校验 plist 后，执行 `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.example.discord-bot-deployer.plist"`。配置私有实例中的 `selfDeploy`，使命令指向服务使用的 checkout 与两个不同的 LaunchAgent 标签。确认日志路径可读，并给 Bot 授予原频道的发送消息和读取消息历史权限。按正常流程重启 Bot 使配置生效。 [配置字段与示例](architecture/workflow-config-schema.md#discord-自部署配置)
 4. 操作员在获准频道调用 `/deploy`，核对私密卡片内的目标 SHA、提交摘要与重启前检查，再在五分钟内点击确认。辅助进程验证 `origin/main` 仍是确认的提交，快进仓库并按需安装依赖。部署结果会发送到原频道，即使 Bot 在执行期间重启。
 
-如果安装依赖或 `typecheck` 失败，现有服务继续运行，checkout 可能已快进。排查后用获准的本机上线流程完成检查和重启。收到超时回执后核对两个 LaunchAgent 与日志，辅助进程退出前，新请求仍会受到互斥保护。 [受控上线与服务重启](../.agents/skills/discord-bot-domain/playbooks/durable-agent-ops.md#受控上线与服务重启)
+如果安装依赖或 `typecheck` 失败，现有服务继续运行，checkout 可能已快进。排查后用获准的本机上线流程完成检查和重启。收到超时回执后核对两个 LaunchAgent 与日志，辅助进程退出前，新请求仍会受到互斥保护。任务文件损坏或不可读取时，Bot 继续发送其他任务的回执，并暂停新部署，直到操作员核对状态目录和辅助进程并处理该文件。 [受控上线与服务重启](../.agents/skills/discord-bot-domain/playbooks/durable-agent-ops.md#受控上线与服务重启)
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>

@@ -1324,6 +1324,18 @@ test("a fresh rollout CLI boot needs no npm package resolution", { timeout: 15_0
   assert.doesNotMatch(output, /ERR_MODULE_NOT_FOUND/);
 });
 
+test("rollout CLI rejects labels with leading punctuation or a trailing newline", () => {
+  for (const label of [".", "-deployer", "com.example.bot\n"]) {
+    assert.throws(() => execFileSync(process.execPath, [cli.pathname, "rollout", "--label", label],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }), error => {
+      const result = error as { status: number; stdout: string };
+      assert.equal(result.status, 1);
+      assert.deepEqual(JSON.parse(result.stdout), { ok: false, error: "invalid LaunchAgent label" });
+      return true;
+    });
+  }
+});
+
 test("CLI rejects unknown flags with JSON, and rollout defaults to a dry run", { timeout: 15_000 }, async () => {
   const exec = () => assert.fail("dry run must not invoke a command");
   assert.equal((await rollout({ exec })).applied, false);

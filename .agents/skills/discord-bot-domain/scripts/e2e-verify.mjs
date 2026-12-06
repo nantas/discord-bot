@@ -212,8 +212,12 @@ async function repoHealth(exec, root) {
   return { sha, branch, clean };
 }
 
+export function isLaunchAgentLabel(label) {
+  return typeof label === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]*$(?![\s\S])/.test(label);
+}
+
 function launchTarget(label) {
-  requireThat(/^[A-Za-z0-9._-]+$(?![\s\S])/.test(label), 'invalid LaunchAgent label');
+  requireThat(isLaunchAgentLabel(label), 'invalid LaunchAgent label');
   return `gui/${process.getuid()}/${label}`;
 }
 

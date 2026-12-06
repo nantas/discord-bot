@@ -4,13 +4,16 @@ import { join } from "node:path";
 import type { ButtonInteraction, ChatInputCommandInteraction, RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import type { readNativeConfig } from "./native_config.ts";
 // @ts-expect-error The standalone rollout CLI uses native ESM JavaScript.
-import { command, redact } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
+import { command, isLaunchAgentLabel, redact } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 
 const jobIdPattern = /^[a-f0-9]{12}$/;
 export const deploySha = /^[a-f0-9]{40}$/;
 const buttonPattern = /^self-deploy:(confirm|cancel):([a-f0-9]{12})$/;
 const confirmationMs = 5 * 60 * 1000;
 const timeoutMessage = "部署等待超时，请人工核对 LaunchAgent 状态与日志";
+const corruptJobMessage = "部署任务文件损坏或无法读取，请人工核对状态目录。";
+const jobStatuses = new Set(["queued", "running", "succeeded", "failed"]);
+type DeployDiagnostic = (message: string) => void;
 
 export type DeployJob = {
   id: string;
@@ -113,13 +116,37 @@ export function openSelfDeployState(stateDir: string) {
   const helperLock = join(root, "helper.lock");
   const jobPath = (id: string) => join(jobs, `${id}.json`);
   const pendingPath = (id: string) => join(pending, `${id}.json`);
+  function readJob(id: string, onInvalid?: DeployDiagnostic): DeployJob | undefined {
+    try {
+      const path = jobPath(id);
+      if (lstatSync(path).isFile()) {
+        const job = readRecord<DeployJob>(path);
+        if (job === undefined) return;
+        if (job?.id === id && jobStatuses.has(job.status) && typeof job.channelId === "string" && /^\d+$/.test(job.channelId) &&
+          typeof job.notified === "boolean" && (job.error === undefined || typeof job.error === "string") &&
+          Number.isSafeInteger(job.createdAt) && Number.isSafeInteger(job.timeoutSec) && job.timeoutSec >= 30 && job.timeoutSec <= 1800) return job;
+      }
+    } catch (error) {
+      if (isMissing(error)) return;
+      // Never include file contents, local paths or system error messages in diagnostics.
+    }
+    const diagnostic = `${corruptJobMessage} 任务 ${id}`;
+    if (!onInvalid) throw new Error(diagnostic);
+    onInvalid(diagnostic);
+  }
   return {
-    jobs() {
-      return readdirSync(jobs).filter(name => name.endsWith(".json") && jobIdPattern.test(name.slice(0, -5)))
-        .map(name => readRecord<DeployJob>(join(jobs, name))).filter(record => record !== undefined)
-        .sort((a, b) => a.createdAt - b.createdAt);
+    jobs(onInvalid: DeployDiagnostic = () => {}) {
+      const records: DeployJob[] = [];
+      for (const name of readdirSync(jobs)) {
+        if (!name.endsWith(".json")) continue;
+        const id = name.slice(0, -5);
+        if (!jobIdPattern.test(id)) { onInvalid(corruptJobMessage); continue; }
+        const job = readJob(id, onInvalid);
+        if (job) records.push(job);
+      }
+      return records.sort((a, b) => a.createdAt - b.createdAt);
     },
-    readJob: (id: string) => readRecord<DeployJob>(jobPath(id)),
+    readJob,
     writeJob: (job: DeployJob) => writeRecord(jobPath(job.id), job),
     readPending: (id: string) => readRecord<Pending>(pendingPath(id)),
     removePending(id: string) {
@@ -144,7 +171,7 @@ export function deployJobDeadline(job: DeployJob) {
   return job.createdAt + (job.timeoutSec + 60) * 1000;
 }
 
-function deployJobTimedOut(job: DeployJob, now: number) {
+export function deployJobTimedOut(job: DeployJob, now: number) {
   return now >= deployJobDeadline(job);
 }
 
@@ -161,7 +188,7 @@ const redactText: Redact = value => redact(value) as string;
 export function createSelfDeployMonitor({ state, signal, send, find, now = Date.now, redactSecrets = redactText,
   intervalMs = 3_000, onError = () => {} }: {
   state: DeployState; signal: AbortSignal; send: SendReceipt; find?: FindReceipt; now?: () => number;
-  redactSecrets?: Redact; intervalMs?: number; onError?: () => void;
+  redactSecrets?: Redact; intervalMs?: number; onError?: DeployDiagnostic;
 }) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running = false;
@@ -176,7 +203,7 @@ export function createSelfDeployMonitor({ state, signal, send, find, now = Date.
     running = true;
     let retry = false;
     try {
-      for (let job of state.jobs()) {
+      for (let job of state.jobs(onError)) {
         if (signal.aborted) break;
         if (deployJobActive(job) && !deployJobTimedOut(job, now())) { retry = true; continue; }
         if (job.notified) continue;
@@ -184,7 +211,7 @@ export function createSelfDeployMonitor({ state, signal, send, find, now = Date.
         if (!unlock) { retry = true; continue; }
         let attempted: boolean;
         try {
-          const current = state.readJob(job.id);
+          const current = state.readJob(job.id, onError);
           if (!current || current.notified) continue;
           job = current;
           if (deployJobActive(job)) job = timeoutDeployJob(job, now());
@@ -204,12 +231,12 @@ export function createSelfDeployMonitor({ state, signal, send, find, now = Date.
           state.writeJob({ ...job, notificationAttempted: true, notified: true });
         } catch {
           retry = true;
-          if (!signal.aborted) onError();
+          if (!signal.aborted) onError("Discord 部署回执发送失败");
         }
       }
     } catch {
       retry = true;
-      if (!signal.aborted) onError();
+      if (!signal.aborted) onError("部署回执状态扫描失败");
     } finally {
       running = false;
       if (!signal.aborted && (retry || rerun)) {
@@ -240,10 +267,13 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
   redactSecrets = redactText, onError }: {
   instance: Instance; stateDir: string; baseUrl: string; signal: AbortSignal;
   send: SendReceipt; find?: FindReceipt; now?: () => number; gitRun?: Git;
-  startHelper?: (label: string) => Promise<void>; randomId?: () => string; redactSecrets?: Redact; onError?: () => void;
+  startHelper?: (label: string) => Promise<void>; randomId?: () => string; redactSecrets?: Redact; onError?: DeployDiagnostic;
 }) {
   const config = instance.selfDeploy;
   if (!config) return;
+  if (!isLaunchAgentLabel(config.launchAgentLabel) || !isLaunchAgentLabel(config.helperLabel)) {
+    throw new Error("部署 LaunchAgent 标签无效");
+  }
   const operators = new Set(instance.approverGroups[config.operatorGroup]?.discordUserIds);
   const channels = config.allowedChannelAliases?.map(alias => instance.discord.channelIds[alias]);
   const scope = createHash("sha256").update(JSON.stringify([instance.discord.guildId, baseUrl, config])).digest("hex");
@@ -252,7 +282,9 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
   const allowed = (i: ChatInputCommandInteraction | ButtonInteraction) => i.guildId === instance.discord.guildId
     && !i.user.bot && operators.has(i.user.id) && (!channels || channels.includes(i.channelId));
   const busy = () => {
-    const jobs = state.jobs();
+    let corrupt = false;
+    const jobs = state.jobs(message => { corrupt = true; onError?.(message); });
+    if (corrupt) return corruptJobMessage;
     const job = jobs.find(entry => deployJobActive(entry) && !deployJobTimedOut(entry, now()));
     if (job) return `部署正在进行（${job.id}）。`;
     if (state.helperLive()) return `部署辅助进程仍在运行${jobs.length ? `（${jobs.at(-1)!.id}）` : ""}。`;
@@ -346,7 +378,7 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
       if (release) {
         try {
           if (state.readJob(id)?.status === "queued") {
-            state.writeJob({ ...job, status: "failed", error, finishedAt: now(), notified: true });
+            state.writeJob({ ...job, status: "failed", error, finishedAt: now(), notified: false });
             content = error;
           }
         } finally { release(); }

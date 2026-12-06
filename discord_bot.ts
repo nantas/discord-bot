@@ -252,7 +252,7 @@ async function main() {
         const message = await discord.rest.post(Routes.channelMessages(channel), { body, signal }) as APIMessage;
         if (typeof message.id !== "string") throw new Error("discord_message_unknown");
       },
-      onError: () => console.error("Discord 部署回执发送失败"),
+      onError: message => console.error(message),
     });
     discord.on(Events.InteractionCreate, (interaction) => {
       if (shutdown.signal.aborted) return;

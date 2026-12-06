@@ -4,7 +4,7 @@ import { isAbsolute } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { command, redact, rollout, VerificationError } from "../.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
-import { deployJobDeadline, deploySha, openSelfDeployState, timeoutDeployJob } from "../self_deploy.ts";
+import { deployJobDeadline, deployJobTimedOut, deploySha, openSelfDeployState, timeoutDeployJob } from "../self_deploy.ts";
 
 async function withJobsLock(state, fn) {
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -18,7 +18,8 @@ async function withJobsLock(state, fn) {
   throw new Error("could not acquire deployment jobs lock");
 }
 
-export async function runSelfDeployHelper({ stateDir, runRollout, now = Date.now, pid = process.pid, env = process.env } = {}) {
+export async function runSelfDeployHelper({ stateDir, runRollout, now = Date.now, pid = process.pid,
+  env = process.env, exec = command, fetcher = fetch, onError = message => console.error(message) } = {}) {
   stateDir ??= env.DISCORD_BOT_STATE_DIR;
   if (typeof stateDir !== "string" || !isAbsolute(stateDir)) throw new Error("an absolute deployment state directory is required");
   const state = openSelfDeployState(stateDir);
@@ -26,13 +27,18 @@ export async function runSelfDeployHelper({ stateDir, runRollout, now = Date.now
   if (!release) return;
   try {
     const job = await withJobsLock(state, () => {
-      for (const queued of state.jobs()) {
+      let corrupt = false;
+      const jobs = state.jobs(message => { corrupt = true; onError(message); });
+      // A damaged record could represent an active deployment. Preserve it for operator review.
+      if (corrupt) return;
+      for (const queued of jobs) {
         if (queued.status !== "queued") continue;
-        if (now() >= deployJobDeadline(queued)) {
-          state.writeJob(timeoutDeployJob(queued, now()));
+        const startedAt = now();
+        if (deployJobTimedOut(queued, startedAt)) {
+          state.writeJob(timeoutDeployJob(queued, startedAt));
           continue;
         }
-        const running = { ...queued, status: "running", startedAt: now(), helperPid: pid };
+        const running = { ...queued, status: "running", startedAt, helperPid: pid };
         state.writeJob(running);
         return running;
       }
@@ -51,8 +57,8 @@ export async function runSelfDeployHelper({ stateDir, runRollout, now = Date.now
           if (ms <= 0) throw new VerificationError("deployment deadline exceeded");
           return ms;
         };
-        return rollout({ ...options,
-          exec: (file, args, opts) => command(file, args, { ...opts, env: runtimeEnv, timeout: Math.min(opts.timeout ?? 10_000, remaining()) }),
+        return rollout({ ...options, fetcher,
+          exec: (file, args, opts = {}) => exec(file, args, { ...opts, env: runtimeEnv, timeout: Math.min(opts.timeout ?? 10_000, remaining()) }),
           wait: ms => sleep(Math.min(ms, remaining())),
         });
       });
@@ -72,7 +78,9 @@ export async function runSelfDeployHelper({ stateDir, runRollout, now = Date.now
     return await withJobsLock(state, () => {
       const current = state.readJob(job.id);
       if (current?.status !== "running" || current.helperPid !== pid) return current;
-      const result = { ...current, ...outcome, finishedAt: now(), notified: false };
+      const finishedAt = now();
+      const result = deployJobTimedOut(current, finishedAt) ? timeoutDeployJob(current, finishedAt)
+        : { ...current, ...outcome, finishedAt, notified: false };
       state.writeJob(result);
       return result;
     });
