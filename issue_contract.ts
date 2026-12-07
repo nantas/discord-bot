@@ -84,9 +84,36 @@ function hasDuplicateHeader(lines: string[], firstLine: number, header: RegExp) 
 // blocks are not comments there.
 const commentPrefix = /^<!--\s*[\w-]*/;
 
+class NestingLimitError extends Error {}
+
 function createCommentParser() {
   const md = new MarkdownIt("commonmark", { html: true, maxNesting: 100 });
   md.validateLink = () => true;
+  const blockTokenize = md.block.tokenize.bind(md.block);
+  md.block.tokenize = (state, startLine, endLine) => {
+    const limit = state.md.options.maxNesting;
+    if (state.level >= limit) {
+      const line = startLine < endLine ? state.skipEmptyLines(startLine) : endLine;
+      if (line < endLine && state.sCount[line] >= state.blkIndent) {
+        throw new NestingLimitError();
+      }
+    }
+    blockTokenize(state, startLine, endLine);
+  };
+  const inlineTokenize = md.inline.tokenize.bind(md.inline);
+  md.inline.tokenize = (state) => {
+    if (state.pos < state.posMax && state.level >= state.md.options.maxNesting) {
+      throw new NestingLimitError();
+    }
+    inlineTokenize(state);
+  };
+  const inlineSkipToken = md.inline.skipToken.bind(md.inline);
+  md.inline.skipToken = (state) => {
+    if (state.level >= state.md.options.maxNesting && state.cache[state.pos] === undefined) {
+      throw new NestingLimitError();
+    }
+    inlineSkipToken(state);
+  };
   md.inline.ruler.after("html_inline", "unclosed_comment_open", (state, silent) => {
     if (silent || !state.src.startsWith("<!--", state.pos)) return false;
     const prefix = commentPrefix.exec(state.src.slice(state.pos, state.posMax));
@@ -127,36 +154,55 @@ function htmlTailHasComment(tail: string, marker: string) {
     }
     if (next === "!" || next === "?" || next === "/") {
       const end = tail.indexOf(">", opener + 2);
-      if (end === -1) {
-        index = opener + 1;
-        continue;
-      }
+      if (end === -1) break;
       index = end + 1;
       continue;
     }
-    const rawText = /^<(script|style)(?=[\s/>]|$)/i.exec(tail.slice(opener, opener + 16));
-    let cursor = opener + 2;
+    let cursor = opener + 1;
+    while (cursor < tail.length && !/[\t\n\r\f />]/.test(tail[cursor])) cursor++;
+    const tagName = tail.slice(opener + 1, cursor).toLowerCase();
+    let selfClosing = false;
     let found = -1;
     while (cursor < tail.length) {
       const ch = tail[cursor];
-      if (ch === "\"" || ch === "'") {
-        const closingQuote = tail.indexOf(ch, cursor + 1);
-        if (closingQuote === -1) break;
-        cursor = closingQuote + 1;
+      if (/[\t\n\r\f ]/.test(ch)) {
+        selfClosing = false;
+        cursor++;
+        continue;
+      }
+      if (ch === "/") {
+        if (tail[cursor + 1] === ">") {
+          selfClosing = true;
+          found = cursor + 1;
+          break;
+        }
+        selfClosing = false;
+        cursor++;
         continue;
       }
       if (ch === ">") {
         found = cursor;
         break;
       }
-      cursor++;
+      while (cursor < tail.length && !/[\t\n\r\f />=]/.test(tail[cursor])) cursor++;
+      while (cursor < tail.length && /[\t\n\r\f ]/.test(tail[cursor])) cursor++;
+      if (tail[cursor] === "=") {
+        cursor++;
+        while (cursor < tail.length && /[\t\n\r\f ]/.test(tail[cursor])) cursor++;
+        const quote = tail[cursor];
+        if (quote === "\"" || quote === "'") {
+          const closingQuote = tail.indexOf(quote, cursor + 1);
+          if (closingQuote === -1) { cursor = tail.length; break; }
+          cursor = closingQuote + 1;
+        } else {
+          while (cursor < tail.length && !/[\t\n\r\f >]/.test(tail[cursor])) cursor++;
+        }
+      }
+      selfClosing = false;
     }
-    if (found === -1) {
-      index = opener + 1;
-      continue;
-    }
-    if (rawText && tail[found - 1] !== "/") {
-      const endTag = new RegExp(`</${rawText[1]}\\s*>`, "i").exec(tail.slice(found + 1));
+    if (found === -1) break;
+    if ((tagName === "script" || tagName === "style") && !selfClosing) {
+      const endTag = new RegExp(`</${tagName}\\s*>`, "i").exec(tail.slice(found + 1));
       if (!endTag) break;
       index = found + 1 + endTag.index + endTag[0].length;
       continue;
@@ -242,7 +288,13 @@ export function readIssueContractHash(body: unknown, { namespace, kinds }: Issue
   const hash = fields.get("contract_hash");
   if (!hash || !/^[a-f0-9]{64}$/.test(hash)) return;
 
-  return marker === undefined
-    ? hasDuplicateHeader(lines, index + 1, genericHeader) ? undefined : hash
-    : hasNamespacedComment(lines.slice(index + 1).join("\n"), marker) ? undefined : hash;
+  if (marker === undefined) {
+    return hasDuplicateHeader(lines, index + 1, genericHeader) ? undefined : hash;
+  }
+  try {
+    return hasNamespacedComment(lines.slice(index + 1).join("\n"), marker) ? undefined : hash;
+  } catch (error) {
+    if (error instanceof NestingLimitError) return undefined;
+    throw error;
+  }
 }

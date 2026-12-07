@@ -89,6 +89,10 @@ const vectors: Vector[] = [
   { name: "a marker inside a nested image within a link", body: `${header()}\n\n[![alt ${second}]()](/url)`, dwbonk: hash, generic: hash },
   { name: "a marker inside an unclosed comment opener in text", body: `${header()}\n\nSee <!-- dwbonk-contract:v2`, dwbonk: hash, generic: hash },
   { name: "a marker inside a script element in the raw tail of a comment block", body: `${header()}\n\n<!-- ok --> <script>${second}</script>`, dwbonk: hash, generic: hash },
+  { name: "a marker after a script tag with an unquoted slash attribute in the raw tail", body: `${header()}\n\n<!-- ok --> <script src=x/>${second}`, dwbonk: hash, generic: hash },
+  { name: "a marker after a self-closing script tag with a quoted attribute in the raw tail", body: `${header()}\n\n<!-- ok --> <script src="x"/>${second}`, dwbonk: undefined, generic: hash },
+  { name: "a marker inside an unfinished start tag in the raw tail of a comment block", body: `${header()}\n\n<!-- ok --> <span title="unfinished ${second}`, dwbonk: hash, generic: hash },
+  { name: "a marker inside a 99-level nested blockquote", body: `${header()}\n\n${"> ".repeat(99)}${second}`, dwbonk: undefined, generic: hash },
 ];
 
 for (const { name, body, dwbonk, generic } of vectors) {
@@ -161,6 +165,37 @@ print(json.dumps(results))
     assert.equal(header ? expected : undefined, dwbonk, name);
     context.diagnostic(`${name}: ticket.py=${header ? expected : "none"}${error ? ` (${error})` : ""} readIssueContractHash=${actual ?? "none"}`);
   }
+});
+
+test("nesting overflow at 100 levels fails closed and matches md_ast.MarkdownNestingError", (context) => {
+  const overflowBodies = [
+    `${header()}\n\n${"> ".repeat(100)}${second}`,
+    `${header()}\n\n${"> ".repeat(100)}text`,
+  ];
+  for (const body of overflowBodies) {
+    assert.equal(readIssueContractHash(body, { namespace: "dwbonk", kinds }), undefined);
+  }
+  if (oracleUnavailable) return;
+  const directory = mkdtempSync(join(tmpdir(), "issue-contract-nesting-"));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const harness = join(directory, "check_nesting_oracle.py");
+  writeFileSync(harness, `import json, sys
+sys.path.insert(0, sys.argv[1])
+import md_ast
+results = []
+for body in json.load(open(sys.argv[2], encoding="utf-8")):
+    try:
+        md_ast.parse(body)
+        results.append("ok")
+    except md_ast.MarkdownNestingError:
+        results.append("nesting_error")
+print(json.dumps(results))
+`);
+  const bodiesFile = join(directory, "bodies.json");
+  writeFileSync(bodiesFile, JSON.stringify(overflowBodies));
+  const run = oracle(directory)([harness, join(siblingRepo, "tools"), bodiesFile]);
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), ["nesting_error", "nesting_error"]);
 });
 
 const draft = `## 问题与调研依据
