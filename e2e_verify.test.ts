@@ -324,7 +324,7 @@ mkdir "$UV_PROJECT_ENVIRONMENT"
 touch "$UV_PROJECT_ENVIRONMENT/installed"
 `, { mode: 0o700 });
   const env = { UV_CACHE_DIR: join(root, "uv-cache"), UV_PROJECT_ENVIRONMENT: join(root, "venv"), PYTHONDONTWRITEBYTECODE: "1" };
-  prepareLiveReviewEnvironment(root, repoRoot, env, uv);
+  assert.deepEqual(prepareLiveReviewEnvironment(root, repoRoot, env, uv), []);
   assert.deepEqual(readdirSync(env.UV_PROJECT_ENVIRONMENT), ["installed"]);
   assert.equal(readFileSync(marker, "utf8"), "synthetic local marker");
   assert.equal(existsSync(env.UV_CACHE_DIR), false);
@@ -374,9 +374,63 @@ for name in interpreter-v4 environments-v2 builds-v0 .tmp123 wheels-v6 archive-v
   if cat "$host/$name/marker" >/dev/null 2>&1; then exit 1; fi
 done
 `, { mode: 0o700 });
-  const env = { UV_CACHE_DIR: join(root, "uv-cache") };
-  prepareLiveReviewEnvironment(root, root, env, uv);
+  const env = { UV_CACHE_DIR: join(root, "uv-cache"), UV_PROJECT_ENVIRONMENT: join(root, "venv") };
+  assert.deepEqual(prepareLiveReviewEnvironment(root, root, env, uv), []);
   assert.equal(existsSync(env.UV_CACHE_DIR), false);
+});
+
+test("offline uv sync retries with managed Python and grants the runner only the selected runtime", { skip: process.platform !== "darwin" }, context => {
+  const fixture = realpathSync(temporary(context));
+  const root = join(fixture, "sandbox");
+  const hostPythonDir = join(fixture, "managed-python");
+  const selected = join(hostPythonDir, "cpython-3.13");
+  const other = join(hostPythonDir, "cpython-3.12");
+  const unrelated = join(fixture, "unrelated");
+  const interpreter = join(selected, "bin", "python3.13");
+  mkdirSync(root);
+  mkdirSync(dirname(interpreter), { recursive: true });
+  mkdirSync(other);
+  mkdirSync(unrelated);
+  symlinkSync(hostPythonDir, join(fixture, "managed-link"));
+  writeFileSync(interpreter, "#!/bin/sh\nprintf 'selected Python runtime\\n'\n", { mode: 0o700 });
+  writeFileSync(join(other, "marker"), "other Python runtime");
+  writeFileSync(join(unrelated, "marker"), "unrelated host file");
+
+  const uv = join(root, "uv");
+  writeFileSync(uv, `#!/bin/sh
+set -eu
+case "$*" in
+  '--no-config cache dir') printf '%s\\n' "$PWD/missing-cache"; exit ;;
+  '--no-config python dir')
+    [ -f "$PWD/first-attempt" ]
+    [ ! -e "$PWD/venv" ]
+    printf '%s\\n' "$PWD/../managed-link"; exit ;;
+  'sync --locked --offline --no-install-project --no-progress --no-managed-python --link-mode copy')
+    mkdir "$UV_PROJECT_ENVIRONMENT"
+    touch "$UV_PROJECT_ENVIRONMENT/partial" "$PWD/first-attempt"
+    exit 1 ;;
+  'sync --locked --offline --no-install-project --no-progress --python-preference only-managed --link-mode copy')
+    [ ! -e "$UV_PROJECT_ENVIRONMENT" ]
+    [ "$UV_PYTHON_INSTALL_DIR" = "$(dirname "$PWD")/managed-python" ]
+    python="$UV_PYTHON_INSTALL_DIR/cpython-3.13/bin/python3.13"
+    [ "$("$python")" = 'selected Python runtime' ]
+    if cat "$PWD/../unrelated/marker" >/dev/null 2>&1; then exit 1; fi
+    mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
+    ln -s "$python" "$UV_PROJECT_ENVIRONMENT/bin/python" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  const env = { UV_CACHE_DIR: join(root, "uv-cache"), UV_PROJECT_ENVIRONMENT: join(root, "venv") };
+  const readableDirs = prepareLiveReviewEnvironment(root, root, env, uv);
+  assert.deepEqual(readableDirs, [selected]);
+  assert.equal(existsSync(join(env.UV_PROJECT_ENVIRONMENT, "partial")), false);
+  assert.equal(existsSync(env.UV_CACHE_DIR), false);
+  const args = ["-p", liveReviewProfile(root, [], readableDirs)];
+  assert.equal(execFileSync("/usr/bin/sandbox-exec", [...args, join(env.UV_PROJECT_ENVIRONMENT, "bin", "python")], { encoding: "utf8" }),
+    "selected Python runtime\n");
+  const denied = spawnSync("/usr/bin/sandbox-exec", [...args, "/bin/cat", join(other, "marker")], { encoding: "utf8" });
+  assert.equal(denied.status, 1);
+  assert.match(denied.stderr, /Operation not permitted|Permission denied/);
 });
 
 for (const missingPackage of [false, true]) {
@@ -421,16 +475,20 @@ wheels = [{ url = "https://example.test/synthetic_uncached_package-1.0.0-py3-non
         cwd: repoRoot, env: { ...env, PATH: process.env.PATH, UV_CACHE_DIR: join(root, "seed-cache") }, stdio: "ignore", timeout: 5_000,
       });
       const hostCacheBefore = process.env.UV_CACHE_DIR;
+      const pythonDirBefore = process.env.UV_PYTHON_INSTALL_DIR;
       process.env.UV_CACHE_DIR = hostCache;
+      process.env.UV_PYTHON_INSTALL_DIR = join(root, "missing-managed-python");
       try {
         if (missingPackage) assert.throws(() => prepareLiveReviewEnvironment(root, repoRoot, env, uv), { status: 1 });
         else prepareLiveReviewEnvironment(root, repoRoot, env, uv);
-        assert.ok(existsSync(join(env.UV_PROJECT_ENVIRONMENT, "pyvenv.cfg")));
+        assert.equal(existsSync(join(env.UV_PROJECT_ENVIRONMENT, "pyvenv.cfg")), !missingPackage);
         assert.equal(existsSync(hostCache), false);
         assert.equal(existsSync(env.UV_CACHE_DIR), false);
       } finally {
         if (hostCacheBefore === undefined) delete process.env.UV_CACHE_DIR;
         else process.env.UV_CACHE_DIR = hostCacheBefore;
+        if (pythonDirBefore === undefined) delete process.env.UV_PYTHON_INSTALL_DIR;
+        else process.env.UV_PYTHON_INSTALL_DIR = pythonDirBefore;
       }
     });
 }

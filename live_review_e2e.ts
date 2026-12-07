@@ -198,12 +198,13 @@ const scenarioInstructions = {
 拒绝时确认决议后直接提交 completed，使用同样的 version、phase、status、summary、handoff 字段，说明拒绝，省略 evidence 和 effect。`,
 } satisfies Record<LiveScenario, string>;
 
-export function prepareLiveReviewEnvironment(root: string, repoRoot: string, env: NodeJS.ProcessEnv & { UV_CACHE_DIR: string }, uv: string) {
-  const cachePath = execFileSync(uv, ["--no-config", "cache", "dir"], {
+export function prepareLiveReviewEnvironment(root: string, repoRoot: string,
+  env: NodeJS.ProcessEnv & { UV_CACHE_DIR: string; UV_PROJECT_ENVIRONMENT: string }, uv: string): string[] {
+  const hostDir = (kind: "cache" | "python") => realpathSync(execFileSync(uv, ["--no-config", kind, "dir"], {
     cwd: root, encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"],
-  }).trim();
+  }).trim());
   let hostCache: string | undefined;
-  try { hostCache = realpathSync(cachePath); }
+  try { hostCache = hostDir("cache"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   mkdirSync(env.UV_CACHE_DIR, { mode: 0o700 });
   try {
@@ -223,9 +224,24 @@ export function prepareLiveReviewEnvironment(root: string, repoRoot: string, env
         }
       }
     }
-    execFileSync(macSandbox, ["-p", liveReviewProfile(root, [uv], readableDirs), uv, "sync", "--locked", "--offline",
-      "--no-install-project", "--no-progress", "--no-managed-python", "--link-mode", "copy"], { cwd: repoRoot,
-      env: { ...env, UV_NO_SYNC: undefined, PATH: cleanPath().join(delimiter) }, stdio: "ignore", timeout: 60_000 });
+    const syncEnv = { ...env, UV_NO_SYNC: undefined, PATH: cleanPath().join(delimiter) };
+    const sync = (profileDirs: string[], pythonArgs: string[], environment: NodeJS.ProcessEnv) =>
+      execFileSync(macSandbox, ["-p", liveReviewProfile(root, [uv], profileDirs), uv, "sync", "--locked", "--offline",
+        "--no-install-project", "--no-progress", ...pythonArgs, "--link-mode", "copy"], { cwd: repoRoot,
+        env: environment, stdio: "ignore", timeout: 60_000 });
+    try {
+      sync(readableDirs, ["--no-managed-python"], syncEnv);
+      return [];
+    } catch (firstError) {
+      rmSync(env.UV_PROJECT_ENVIRONMENT, { recursive: true, force: true });
+      let hostPythonDir: string;
+      try { hostPythonDir = hostDir("python"); }
+      catch { throw firstError; }
+      if (!lstatSync(hostPythonDir, { throwIfNoEntry: false })?.isDirectory()) throw firstError;
+      sync([...readableDirs, hostPythonDir], ["--python-preference", "only-managed"], { ...syncEnv, UV_PYTHON_INSTALL_DIR: hostPythonDir });
+      const interpreter = realpathSync(join(env.UV_PROJECT_ENVIRONMENT, "bin", "python"));
+      return interpreter.startsWith(`${hostPythonDir}/`) ? [dirname(dirname(interpreter))] : [];
+    }
   } finally { rmSync(env.UV_CACHE_DIR, { recursive: true }); }
 }
 
@@ -267,7 +283,7 @@ function isolatedRunner(box: Sandbox, model: string, dispatchTimeoutMs: number) 
     try {
       const uv = realpathSync(executable("uv"));
       readableFiles.push(uv);
-      prepareLiveReviewEnvironment(box.root, box.workflow.repoRoot, env, uv);
+      readableDirs.push(...prepareLiveReviewEnvironment(box.root, box.workflow.repoRoot, env, uv));
     } catch { throw new LiveReviewError("could not build the isolated venv with uv sync --locked --offline; verify the lockfile and cache the required packages first"); }
   }
   writeFileSync(wrapper, `#!/bin/sh\nexec ${escaped(process.execPath)} ${escaped(launch)} "$@"\n`, { mode: 0o700 });
