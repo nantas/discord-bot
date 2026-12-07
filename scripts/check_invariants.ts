@@ -122,6 +122,7 @@ const markdown = new MarkdownIt();
 // Parse the Python driver without importing it or its browser dependencies.
 const inspectWebDriver = String.raw`
 import ast
+from itertools import zip_longest
 import json
 import sys
 
@@ -132,6 +133,42 @@ def function(name):
     if len(matches) != 1:
         sys.exit(f'expected exactly one {name} function')
     return matches[0]
+
+def named(node, name):
+    return isinstance(node, ast.Name) and node.id == name
+
+def assignment(body, name):
+    matches = [node.value for node in body if isinstance(node, ast.Assign)
+               and any(named(target, name) for target in node.targets)]
+    if len(matches) != 1:
+        sys.exit(f'expected exactly one assignment to {name}')
+    return matches[0]
+
+def literal_strings(node, name):
+    if not isinstance(node, (ast.Tuple, ast.List)) or not all(
+            isinstance(item, ast.Constant) and isinstance(item.value, str) for item in node.elts):
+        sys.exit(f'expected a literal {name} list or tuple')
+    return [item.value for item in node.elts]
+
+def drive_handlers(feature_ids):
+    selected = assignment(function('drive').body, 'selected')
+    if isinstance(selected, ast.Dict):
+        keys = literal_strings(ast.List(elts=selected.keys), 'drive feature IDs')
+        handlers = selected.values
+    else:
+        if not (isinstance(selected, ast.Call) and named(selected.func, 'dict')
+                and len(selected.args) == 1 and not selected.keywords):
+            sys.exit('expected a drive handler mapping or dict(zip(FEATURES, (...)))')
+        pairs = selected.args[0]
+        if not (isinstance(pairs, ast.Call) and named(pairs.func, 'zip')
+                and len(pairs.args) == 2 and not pairs.keywords and named(pairs.args[0], 'FEATURES')
+                and isinstance(pairs.args[1], (ast.Tuple, ast.List))):
+            sys.exit('expected drive to zip FEATURES to a literal handler list or tuple')
+        keys, handlers = feature_ids, pairs.args[1].elts
+    if not all(isinstance(handler, ast.Name) for handler in handlers):
+        sys.exit('drive handler registration must use named handlers')
+    # Unlike zip(), keep unmatched entries so the parity check can report a dropped or extra handler.
+    return list(zip_longest(keys, (handler.id for handler in handlers)))
 
 def checkpoints(name):
     calls = sorted((node for node in ast.walk(function(name)) if isinstance(node, ast.Call)
@@ -155,14 +192,11 @@ return sorted(paths)
 ''')
 if ast.dump(ast.Module(body=function('fingerprint_paths').body, type_ignores=[])) != ast.dump(expected):
     sys.exit('fingerprint_paths has an unsupported shape; update the static Doctor parity check')
-assignments = [node.value for node in source.body if isinstance(node, ast.Assign)
-               and any(isinstance(target, ast.Name) and target.id == 'FINGERPRINT_SOURCES'
-                       for target in node.targets)]
-if len(assignments) != 1 or not isinstance(assignments[0], (ast.Tuple, ast.List)) or not all(
-        isinstance(node, ast.Constant) and isinstance(node.value, str) for node in assignments[0].elts):
-    sys.exit('expected one literal FINGERPRINT_SOURCES list or tuple')
-fingerprint = [node.value for node in assignments[0].elts] + ['scripts/serve-fixture.mjs', 'web/*.ts']
-print(json.dumps(dict(features={name: checkpoints(name) for name in sys.argv[1:]}, fingerprint=fingerprint)))
+fingerprint = literal_strings(assignment(source.body, 'FINGERPRINT_SOURCES'), 'FINGERPRINT_SOURCES')
+fingerprint += ['scripts/serve-fixture.mjs', 'web/*.ts']
+feature_ids = literal_strings(assignment(source.body, 'FEATURES'), 'FEATURES')
+print(json.dumps(dict(features={name: checkpoints(name) for name in sys.argv[1:]}, fingerprint=fingerprint,
+                      featureIds=feature_ids, registration=drive_handlers(feature_ids))))
 `;
 
 function readInvariantFile(repoRoot: string, path: string, errors: string[]): string | undefined {
@@ -193,12 +227,23 @@ export function checkVerifyWebConsoleParity(repoRoot: string): string[] {
     input: source, encoding: "utf8", timeout: 5000,
   });
   if (result.status !== 0) {
-    return [`${driverPath}: Cannot parse checkpoint and fingerprint invariants: ${result.error?.message ?? result.stderr.trim()}.`];
+    return [`${driverPath}: Cannot parse checkpoint, feature registration, and fingerprint invariants: ${result.error?.message ?? result.stderr.trim()}.`];
   }
-  const { features, fingerprint } = JSON.parse(result.stdout) as {
+  const { features, fingerprint, featureIds, registration } = JSON.parse(result.stdout) as {
     features: Record<string, string[]>;
     fingerprint: string[];
+    featureIds: string[];
+    registration: [string | null, string | null][];
   };
+  const expectedIds = Object.values(featureDocs);
+  if (JSON.stringify(featureIds) !== JSON.stringify(expectedIds)) {
+    errors.push(`${driverPath}: FEATURES must register ${JSON.stringify(expectedIds)} in order. Found ${JSON.stringify(featureIds)}.`);
+  }
+  const expectedRegistration = Object.entries(featureDocs).map(([handler, id]) => [id, handler]);
+  if (JSON.stringify(registration) !== JSON.stringify(expectedRegistration)) {
+    errors.push(`${driverPath}: drive handler registration must match ${JSON.stringify(expectedRegistration)} in order. ` +
+      `Found ${JSON.stringify(registration)}.`);
+  }
   for (const [feature, doc] of Object.entries(featureDocs)) {
     const path = `${webSkill}/features/${doc}.md`;
     const content = readInvariantFile(repoRoot, path, errors);
@@ -279,20 +324,87 @@ function objectProperties(expression: ts.Expression | undefined, bindings: Map<s
   return properties;
 }
 
-function functionBody(file: ts.SourceFile, name: string): readonly ts.Statement[] {
-  return file.statements.filter(ts.isFunctionDeclaration).find(node => node.name?.text === name && node.body)?.body?.statements ?? [];
+function findFunction(file: ts.SourceFile, name: string): ts.FunctionDeclaration | undefined {
+  return file.statements.filter(ts.isFunctionDeclaration).find(node => node.name?.text === name && node.body);
+}
+
+function isNamed(expression: ts.Expression, name: string): boolean {
+  const node = unwrapExpression(expression);
+  return ts.isIdentifier(node) && node.text === name;
+}
+
+function binary(expression: ts.Expression, operator: ts.SyntaxKind): ts.BinaryExpression | undefined {
+  const node = unwrapExpression(expression);
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === operator) return node;
 }
 
 function hasRequiredRolloutGuard(statements: readonly ts.Statement[]): boolean {
   const target = statements.findIndex(statement => variables([statement]).some(node => node.name.getText() === "targetCommit"));
   if (target === -1) return false;
   return statements.slice(0, target).some(statement => {
-    if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return false;
-    const { expression, arguments: [condition] } = statement.expression;
-    return expression.getText() === "requireThat" &&
-      condition?.getText().replace(/\s/g, "").replaceAll('"', "'") ===
-        "rollback||typeofexpectedSha==='string'&&shaPattern.test(expectedSha)";
+    if (!ts.isExpressionStatement(statement)) return false;
+    const call = unwrapExpression(statement.expression);
+    if (!ts.isCallExpression(call) || call.questionDotToken || !isNamed(call.expression, "requireThat") || !call.arguments[0]) return false;
+    const guard = binary(call.arguments[0], ts.SyntaxKind.BarBarToken);
+    if (!guard || !isNamed(guard.left, "rollback")) return false;
+    const checks = binary(guard.right, ts.SyntaxKind.AmpersandAmpersandToken);
+    if (!checks) return false;
+    const typeCheck = binary(checks.left, ts.SyntaxKind.EqualsEqualsEqualsToken);
+    if (!typeCheck) return false;
+    const testedType = unwrapExpression(typeCheck.left);
+    const stringType = unwrapExpression(typeCheck.right);
+    const testSha = unwrapExpression(checks.right);
+    if (!ts.isTypeOfExpression(testedType) || !isNamed(testedType.expression, "expectedSha") ||
+      !ts.isStringLiteral(stringType) || stringType.text !== "string" || !ts.isCallExpression(testSha)) return false;
+    const method = unwrapExpression(testSha.expression);
+    return ts.isPropertyAccessExpression(method) && !testSha.questionDotToken && !method.questionDotToken &&
+      isNamed(method.expression, "shaPattern") && method.name.text === "test" &&
+      testSha.arguments.length === 1 && isNamed(testSha.arguments[0], "expectedSha");
   });
+}
+
+function hasUnexpectedShaWrite(rollout: ts.FunctionDeclaration): boolean {
+  function containsInput(node: ts.Node): boolean {
+    return ts.isIdentifier(node) && (node.text === "expectedSha" || node.text === "expectedTargetSha") ||
+      ts.forEachChild(node, containsInput) === true;
+  }
+  function writesInput(expression: ts.Expression): boolean {
+    const node = unwrapExpression(expression);
+    return (ts.isIdentifier(node) || ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node)) && containsInput(node);
+  }
+  const directExpressions = rollout.body?.statements.filter(ts.isExpressionStatement)
+    .map(statement => unwrapExpression(statement.expression));
+  function visit(node: ts.Node): boolean {
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment && writesInput(node.left)) {
+      if (!isNamed(node.left, "expectedSha") || !directExpressions?.includes(node)) return true;
+      if (node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken) return !isNamed(node.right, "expectedTargetSha");
+      const fallback = binary(node.right, ts.SyntaxKind.QuestionQuestionToken);
+      return node.operatorToken.kind !== ts.SyntaxKind.EqualsToken || !fallback ||
+        !isNamed(fallback.left, "expectedSha") || !isNamed(fallback.right, "expectedTargetSha");
+    }
+    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+      (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) && writesInput(node.operand)) return true;
+    if ((ts.isForInStatement(node) || ts.isForOfStatement(node)) &&
+      !ts.isVariableDeclarationList(node.initializer) && writesInput(node.initializer)) return true;
+    if (ts.isVariableDeclaration(node) && containsInput(node.name)) return true;
+    return ts.forEachChild(node, visit) === true;
+  }
+  const options = rollout.parameters[0]?.name;
+  // These values must come from their named options before the documented alias fallback runs.
+  if (!options || !ts.isObjectBindingPattern(options) || ["expectedSha", "expectedTargetSha"].some(name =>
+    !options.elements.some(element => !element.initializer && ts.isIdentifier(element.name) && element.name.text === name &&
+      (!element.propertyName || element.propertyName.getText() === name)))) return true;
+  return ts.forEachChild(rollout, visit) === true;
+}
+
+function abortsWhenLockHeld(statement: ts.Statement | undefined): boolean {
+  if (!statement || !ts.isIfStatement(statement)) return false;
+  const condition = unwrapExpression(statement.expression);
+  const branch = statement.thenStatement;
+  return ts.isPrefixUnaryExpression(condition) && condition.operator === ts.SyntaxKind.ExclamationToken &&
+    isNamed(condition.operand, "unlock") && (ts.isThrowStatement(branch) ||
+      ts.isBlock(branch) && branch.statements.length === 1 && ts.isThrowStatement(branch.statements[0]));
 }
 
 export function checkE2eVerifyGates(repoRoot: string): string[] {
@@ -318,10 +430,14 @@ export function checkE2eVerifyGates(repoRoot: string): string[] {
     }
     const expectedSha = objectProperties(flags?.get("rollout"), bindings)?.get("expected-sha");
     const shaPattern = bindings.get("shaPattern");
+    const rollout = findFunction(cli, "rollout");
     if (commands?.get("rollout")?.getText() !== "rollout" || !expectedSha || !ts.isStringLiteral(expectedSha) ||
       expectedSha.text !== "value" || shaPattern?.getText() !== "/^[0-9a-f]{40}$/" ||
-      !hasRequiredRolloutGuard(functionBody(cli, "rollout"))) {
+      !hasRequiredRolloutGuard(rollout?.body?.statements ?? [])) {
       errors.push(`${e2eCli}: rollout must require a 40-hex --expected-sha before resolving any non-rollback target.`);
+    }
+    if (rollout && hasUnexpectedShaWrite(rollout)) {
+      errors.push(`${e2eCli}: rollout may only fill an absent expectedSha from the expectedTargetSha option.`);
     }
   }
 
@@ -333,16 +449,14 @@ export function checkE2eVerifyGates(repoRoot: string): string[] {
         clause && !clause.isTypeOnly && clause.namedBindings && ts.isNamedImports(clause.namedBindings) &&
         clause.namedBindings.elements.some(element => !element.isTypeOnly && !element.propertyName && element.name.text === "acquirePidLock");
     });
-    const body = functionBody(runner, "runLiveScenario");
+    const body = findFunction(runner, "runLiveScenario")?.body?.statements ?? [];
     const acquire = body.findIndex(statement => variables([statement]).some(node => {
       if (node.name.getText() !== "unlock" || !node.initializer || !ts.isCallExpression(node.initializer)) return false;
       const { expression, arguments: [path, pid] } = node.initializer;
       return expression.getText() === "acquirePidLock" && pid?.getText() === "process.pid" &&
         path?.getText().replace(/\s/g, "").replaceAll('"', "'") === "lockPath??join(parent,'.e2e-live.lock')";
     }));
-    const held = body[acquire + 1];
-    if (!imported || acquire === -1 || !held || !ts.isIfStatement(held) || held.expression.getText() !== "!unlock" ||
-      !ts.isThrowStatement(held.thenStatement)) {
+    if (!imported || acquire === -1 || !abortsWhenLockHeld(body[acquire + 1])) {
       errors.push(`${liveRunner}: runLiveScenario must import and call acquirePidLock from ./pid_lock.ts on the shared .e2e-live.lock and abort when the lock is held.`);
     }
   }

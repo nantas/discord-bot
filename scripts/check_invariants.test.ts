@@ -110,7 +110,10 @@ const doctorPath = `${webSkill}/SKILL.md`;
 const doctor = "## Doctor\n\nFingerprint covers `discord_bot.ts`, `native_config.ts`, `event_store.ts`, " +
   "`durable_store.ts`, `event_router.ts`, `scripts/serve-fixture.mjs`, and `web/*.ts`.\n";
 const overview = "## Sub-features\n\n- `first` — Open the overview.\n- `second` — Follow the link.\n";
-const driver = `FINGERPRINT_SOURCES = ('discord_bot.ts', 'native_config.ts', 'event_store.ts', 'durable_store.ts', 'event_router.ts')
+const registeredFeatures = "('overview-timeline', 'inbox-deliveries', 'transactions-scene', 'hourly-buckets', 'raw-json-and-layout')";
+const registeredHandlers = "dict(zip(FEATURES, (overview, inbox, transactions, buckets, raw_json)))";
+const driver = `FEATURES = ${registeredFeatures}
+FINGERPRINT_SOURCES = ('discord_bot.ts', 'native_config.ts', 'event_store.ts', 'durable_store.ts', 'event_router.ts')
 
 def fingerprint_paths():
     paths = [REPO / name for name in FINGERPRINT_SOURCES]
@@ -133,6 +136,11 @@ def buckets(journey):
 
 def raw_json(journey):
     journey.capture('raw-json')
+
+def drive(state, doctor_report, feature, artifacts):
+    selected = ${registeredHandlers}
+    for name in FEATURES if feature == 'all' else (feature,):
+        selected[name](journey)
 `;
 
 function webFixture(t: TestContext) {
@@ -152,6 +160,30 @@ function webFixture(t: TestContext) {
 test("the Web Console guard accepts ordered checkpoints and exact Doctor entries", t => {
   const { root } = webFixture(t);
   assert.deepEqual(checkVerifyWebConsoleParity(root), []);
+});
+
+test("the Web Console guard accepts an explicit ordered drive mapping", t => {
+  const { root, write } = webFixture(t);
+  write(driverPath, driver.replace(registeredHandlers, `{
+        'overview-timeline': overview, 'inbox-deliveries': inbox, 'transactions-scene': transactions,
+        'hourly-buckets': buckets, 'raw-json-and-layout': raw_json,
+    }`));
+  assert.deepEqual(checkVerifyWebConsoleParity(root), []);
+});
+
+test("the Web Console guard rejects unregistered and misrouted journeys", async t => {
+  for (const [name, source, diagnostic] of [
+    ["feature dropped from FEATURES", driver.replace(", 'raw-json-and-layout')", ")"), /FEATURES must register.*raw-json-and-layout/],
+    ["handler dropped from drive", driver.replace(", raw_json)))", ")))"), /drive handler registration.*raw-json-and-layout/],
+    ["handlers swapped in drive", driver.replace("overview, inbox, transactions", "inbox, overview, transactions"), /drive handler registration/],
+    ["handler appended to drive", driver.replace("buckets, raw_json)))", "buckets, raw_json, overview)))"), /drive handler registration/],
+  ] as const) {
+    await t.test(name, subtest => {
+      const { root, write } = webFixture(subtest);
+      write(driverPath, source);
+      assert.match(checkVerifyWebConsoleParity(root).join("\n"), diagnostic);
+    });
+  }
 });
 
 test("the Web Console guard rejects renamed, missing, extra, reordered and duplicate checkpoints", async t => {
@@ -178,7 +210,7 @@ test("the Web Console guard checks Doctor scope and fails closed on source or fi
     ["extra driver fingerprint", driverPath, driver.replace("'event_router.ts')", "'event_router.ts', 'new.ts')"), /Doctor is missing fingerprint entry new\.ts/],
     ["driver drops a required fingerprint", driverPath, driver.replace(", 'event_router.ts'", ""), /fingerprint_paths is missing event_router\.ts/],
     ["fingerprint glob drift", driverPath, driver.replace("glob('*.ts')", "glob('*.mjs')"), /fingerprint_paths has an unsupported shape/],
-    ["invalid Python", driverPath, `${driver}\ndef broken(`, /Cannot parse checkpoint and fingerprint invariants/],
+    ["invalid Python", driverPath, `${driver}\ndef broken(`, /Cannot parse checkpoint, feature registration, and fingerprint invariants/],
     ["missing feature file", overviewPath, undefined, /overview-timeline\.md: Cannot read invariant input/],
   ] as const) {
     await t.test(name, subtest => {
@@ -192,6 +224,8 @@ test("the Web Console guard checks Doctor scope and fails closed on source or fi
 
 const e2eCli = ".agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 const liveRunner = "live_review_e2e.ts";
+const shaAlias = "expectedSha ??= expectedTargetSha";
+const rolloutGuard = "rollback || typeof expectedSha === 'string' && shaPattern.test(expectedSha)";
 const cli = `const shaPattern = /^[0-9a-f]{40}$/;
 const commands = { 'live-review': liveReview, 'live-consult': liveConsult,
   'live-exec': liveExec, 'live-issue-create': liveIssueCreate, rollout };
@@ -199,8 +233,9 @@ const targetFlags = { 'target-repo': 'value', 'target-ref': 'value' };
 const liveFlags = { model: 'value', ...targetFlags };
 const flags = { 'live-review': liveFlags, 'live-consult': liveFlags, 'live-exec': liveFlags,
   'live-issue-create': { ...liveFlags, decision: 'value' }, rollout: { 'expected-sha': 'value' } };
-async function rollout({ rollback = false, expectedSha } = {}) {
-  requireThat(rollback || typeof expectedSha === 'string' && shaPattern.test(expectedSha), 'missing --expected-sha');
+async function rollout({ rollback = false, sha, expectedSha, expectedTargetSha } = {}) {
+  ${shaAlias};
+  requireThat(${rolloutGuard}, 'missing --expected-sha');
   const targetCommit = rollback ? null : await resolveTarget(expectedSha);
 }
 `;
@@ -223,6 +258,14 @@ test("the E2E gate guard accepts command flags, a rollout guard and the shared P
   assert.deepEqual(checkE2eVerifyGates(root), []);
 });
 
+test("the E2E gate guard accepts parenthesized checks, an equivalent alias fallback and a braced lock throw", t => {
+  const { root, write } = e2eFixture(t);
+  write(e2eCli, cli.replace(shaAlias, "expectedSha = (expectedSha ?? (expectedTargetSha))").replace(rolloutGuard,
+    "((rollback) || ((typeof (expectedSha) === ('string')) && (shaPattern.test((expectedSha)))))"));
+  write(liveRunner, runner.replace("if (!unlock) throw new Error('lock is held');", "if ((!(unlock))) { throw new Error('lock is held'); }"));
+  assert.deepEqual(checkE2eVerifyGates(root), []);
+});
+
 test("the E2E gate guard rejects registration, flags, rollout and PID lock drift", async t => {
   for (const [name, path, content, expected] of [
     ["unregistered live command", e2eCli, cli.replace("'live-consult': liveConsult,", "/* 'live-consult': liveConsult, */"), /Missing live-consult registration/],
@@ -234,6 +277,13 @@ test("the E2E gate guard rejects registration, flags, rollout and PID lock drift
     ["rollout guard weakened", e2eCli, cli.replace("rollback || typeof expectedSha", "rollback || !expectedSha || typeof expectedSha"), /rollout must require a 40-hex --expected-sha/],
     ["rollout guard skips previews", e2eCli, cli.replace("  requireThat(", "  if (apply) requireThat("), /rollout must require a 40-hex --expected-sha/],
     ["rollout SHA pattern weakened", e2eCli, cli.replace("[0-9a-f]{40}", ".+"), /rollout must require a 40-hex --expected-sha/],
+    ["rollout checks the target SHA instead of the expected SHA", e2eCli, cli.replace("shaPattern.test(expectedSha)", "shaPattern.test(sha)"), /rollout must require a 40-hex --expected-sha/],
+    ["rollout fills approval from --sha", e2eCli, cli.replace(shaAlias, `${shaAlias} ?? sha`), /may only fill an absent expectedSha/],
+    ["rollout overwrites approval with sourceRef", e2eCli, cli.replace("  const targetCommit", "  (expectedSha = (sourceRef));\n  const targetCommit"), /may only fill an absent expectedSha/],
+    ["rollout mutates the alias before fallback", e2eCli, cli.replace(shaAlias, `expectedTargetSha ??= sha;\n  ${shaAlias}`), /may only fill an absent expectedSha/],
+    ["rollout fills approval from a shadowed alias", e2eCli, cli.replace(shaAlias, `((expectedTargetSha) => { ${shaAlias}; })(sha)`), /may only fill an absent expectedSha/],
+    ["rollout defaults the expected SHA to --sha", e2eCli, cli.replace("sha, expectedSha,", "sha, expectedSha = sha,"), /may only fill an absent expectedSha/],
+    ["rollout destructures an unapproved SHA after the guard", e2eCli, cli.replace("  const targetCommit", "  ([expectedSha] = [sha]);\n  const targetCommit"), /may only fill an absent expectedSha/],
     ["PID lock imported but not called", liveRunner, runner.replace("acquirePidLock(lockPath ?? join(parent, '.e2e-live.lock'), process.pid)", "() => {}"), /must import and call acquirePidLock/],
     ["PID lock no longer shared across scenarios", liveRunner, runner.replace("'.e2e-live.lock'", "scenario + '.lock'"), /shared \.e2e-live\.lock/],
     ["PID lock called without the import", liveRunner, runner.replace("import { acquirePidLock } from './pid_lock.ts';", ""), /must import and call acquirePidLock/],
