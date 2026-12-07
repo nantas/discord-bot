@@ -28,7 +28,7 @@
 
 Lead 核实任务 PR 已合入后，以刚抓取的实际合入目标（如 `origin/main`）为基准，直接按 Worktrunk `worktrunk-isolation` 的「合入后目录与分支回收」处理本次任务所属的干净本地工作树和已验证合入分支。按流程检查保留要求、关闭关联 worker、盘点并保全证据，从其他 checkout 运行 `wt-safe-remove.sh --check`，通过后用同一参数运行 `--apply`。合入授权或操作者已完成且经核实的合入即覆盖这些收尾动作。
 
-使用抓取后的远端引用即可收尾。需要同步且已确认是干净的普通开发 checkout 时，可快进到已核实的远端目标。LaunchAgent 使用的源码 checkout 只在另行授权的上线流程中更新。checkout 用途不明时，用远端引用直接完成收尾。真实合并、部署、强制移除脏目录和删除未验证合入的分支各自沿用其明确授权门禁。
+确认 LaunchAgent 已从独立 dist 发布目录运行后，可在每次核实 PR 合入后将干净的主开发 checkout 快进到 `origin/main`。同步前先核实运行中的 LaunchAgent 已解除对该 checkout 的依赖。尚未迁移或 checkout 用途不明时，直接用抓取后的远端引用完成收尾。生产服务仅通过明确授权的 dist 发布流程更新。真实合并、部署、强制移除脏目录和删除未验证合入的分支各自沿用其明确授权门禁。 [本机发布与迁移](docs/native-runtime.md#从开发-checkout-迁移)
 
 ## 规则与执行检查
 

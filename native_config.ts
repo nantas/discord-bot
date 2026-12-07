@@ -6,6 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { beijingBucketSchedule, hourlyBucketSchedule, type BucketSchedule } from "./bucket_schedule.ts";
 import { lifecycleDefaults, type LifecyclePolicy } from "./durable_lifecycle.ts";
+import { defaultDeployRoot } from "./runtime_release.ts";
+import { canonicalDeploymentPath, deploymentPathsOverlap } from "./deployment_paths.ts";
 
 const draft = "https://json-schema.org/draft/2020-12/schema";
 
@@ -32,6 +34,7 @@ type Schema = {
 type SelfDeployConfig = {
   operatorGroup: string;
   repoPath: string;
+  deployRoot?: string;
   launchAgentLabel: string;
   helperLabel: string;
   allowedChannelAliases?: string[];
@@ -376,12 +379,18 @@ export function readNativeConfig(path: string) {
       invalid("selfDeploy.allowedChannelAliases", "引用了未登记的 Discord 频道");
     }
     deploy.repoPath = trustedPath(deploy.repoPath, trustedRoots, "selfDeploy.repoPath");
+    deploy.deployRoot ??= defaultDeployRoot;
+    absolutePath(deploy.deployRoot, "selfDeploy.deployRoot");
+    try { deploy.deployRoot = canonicalDeploymentPath(deploy.deployRoot); }
+    catch { invalid("selfDeploy.deployRoot", "无法解析部署路径"); }
+    if (deploymentPathsOverlap(deploy.deployRoot, deploy.repoPath)) invalid("selfDeploy.deployRoot", "部署目录必须与源仓库相互独立");
     if (deploy.stdoutLog !== undefined) absolutePath(deploy.stdoutLog, "selfDeploy.stdoutLog");
     if (deploy.stderrLog !== undefined) absolutePath(deploy.stderrLog, "selfDeploy.stderrLog");
     deploy.preRestartTypecheck ??= true;
     deploy.timeoutSec ??= 300;
   }
   const globalFile = readLayerFile(instance.globalConfig, "全局配置");
+  instance.globalConfig = globalFile.canonical;
   const global = parseLayer<ControlPlane>(globalFile.text, "control-plane", "全局配置");
   global.discordPresentation.excludeGithubAuthors ??= [];
   global.objectReconcileSeconds ??= 900;
@@ -399,6 +408,7 @@ export function readNativeConfig(path: string) {
     const { canonical, text } = readLayerFile(file, location);
     if (files.has(canonical)) invalid(location, "重复载入配置文件");
     files.add(canonical);
+    instance.workflowConfigs[index] = canonical;
     const workflow = parseWorkflowConfig(text, location);
     const { repository, identityProfiles: { execution, review } } = workflow;
     if (workflows.has(repository)) invalid(location, "重复配置仓库");

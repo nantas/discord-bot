@@ -1,9 +1,11 @@
 import { parseLocalHerdrInventory } from "./herdr_inventory.ts";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { stableKey } from "./event_router.ts";
 import { cleanupLiveReviewTerminals, liveReviewProfile, runLiveReview, LiveReviewError } from "./live_review_e2e.ts";
@@ -684,40 +686,75 @@ test("observe removes entire header-bearing fields, including double-encoded JSO
   assert.equal(requests[0].phase, "[REDACTED]");
 });
 
+function writeRelease(root: string, digit: string, builtAt: string) {
+  const sha = digit.repeat(40);
+  const shortSha = sha.slice(0, 12);
+  const releaseId = shortSha + "-" + builtAt.replace(/[-:.]/g, "");
+  const directory = join(root, "releases", releaseId);
+  mkdirSync(directory, { recursive: true });
+  const metadata = { releaseId, sha, shortSha, builtAt, sourceRef: "origin/main", lockfileSha256: "c".repeat(64) };
+  writeFileSync(join(directory, "release.json"), JSON.stringify({ version: 1, ...metadata }));
+  return metadata;
+}
+
+function activateRelease(root: string, releaseId: string) {
+  const link = join(root, "next");
+  symlinkSync("releases/" + releaseId, link);
+  renameSync(link, join(root, "current"));
+}
+
 test("health probes snapshot and promptly disconnects SSE, emitting only safe status and log metrics", { timeout: 15_000 }, async context => {
   const root = temporary(context);
+  const deployRoot = join(root, "dist");
+  const published = writeRelease(deployRoot, "8", "2026-11-01T00:00:00.000Z");
+  activateRelease(deployRoot, published.releaseId);
+  const repoRoot = join(root, "repo");
+  mkdirSync(repoRoot);
+  git(repoRoot, "init", "-b", "feature");
+  git(repoRoot, "commit", "--allow-empty", "-m", "fixture");
+  writeFileSync(join(repoRoot, "dirty"), "uncommitted");
+  let runtime: object | undefined = { mode: "dist", ...published, pid: 345 };
   let sseClosed: () => void;
   let slots: object | undefined;
   const aborted = new Promise<void>(resolve => { sseClosed = resolve; });
   const baseUrl = await loopback(context, (req, res) => {
     if (req.url === "/v1/view/snapshot") return json(res, { cursor: { persisted: 15, acknowledged: 12 }, dialogueBuckets: [{}],
-      transactionCounts: { total: 4, running: 2, secret: credential }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], slots });
+      transactionCounts: { total: 4, running: 2, secret: credential }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], slots, runtime });
     assert.equal(req.url, "/v1/view/events");
     res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
     res.write("event: hello\ndata: {}\n\n");
     res.once("close", sseClosed);
   });
   const exec = async (file: string, args: string[]) => {
-    if (file === "/bin/launchctl") {
-      assert.deepEqual(args, ["list"]);
-      return { code: 0, stdout: 'PID\tStatus\tLabel\n987\t0\tcom.example.other\n345\t0\t' + serviceLabel + '\n' };
-    }
-    assert.equal(file, "git");
-    if (args.includes("worktree")) return { code: 0, stdout: 'worktree ' + realpathSync(root) + '\0HEAD ' + rev + '\0branch refs/heads/main\0\0' };
-    return { code: 0, stdout: args.includes("status") ? "" : args.includes("--abbrev-ref") ? "main\n" : rev };
+    assert.equal(file, "/bin/launchctl");
+    assert.deepEqual(args, ["list"]);
+    return { code: 0, stdout: 'PID\tStatus\tLabel\n987\t0\tcom.example.other\n345\t0\t' + serviceLabel + '\n' };
   };
   const readLog = async (path: string) => {
     assert.ok(["/tmp/stdout.log", "/tmp/stderr.log"].includes(path));
     return { complete: true, text: path.endsWith("stdout.log") ? 'discord-project-bot ready ' + credential : 'Error: ' + localPath + '\nWARNING\nFATAL: ' + token };
   };
-  const options = { baseUrl, label: serviceLabel, repoRoot: root, exec, readLog, stdoutLog: "/tmp/stdout.log", stderrLog: "/tmp/stderr.log" };
+  const options = { baseUrl, label: serviceLabel, repoRoot, deployRoot, exec, readLog, stdoutLog: "/tmp/stdout.log", stderrLog: "/tmp/stderr.log" };
   const result = await health(options);
   await aborted;
-  assert.deepEqual(result, { healthy: true, slots: null, slotWarnings: [], repo: { sha: rev, branch: "main", clean: true }, launchAgent: { state: "running", pid: 345, lastExitCode: 0 },
+  assert.deepEqual(result, { healthy: true, slots: null, slotWarnings: [], deploy: { valid: true, ...published }, runtime, runtimeMatchesDeploy: true, launchAgent: { state: "running", pid: 345, lastExitCode: 0 },
     logs: { logReadable: { stdout: true, stderr: true }, measurementWindow: { mode: "retained_tail", maxBytesPerLog: 262144, complete: true },
       readySeen: true, stderrErrorCount: 2 }, snapshot: { status: 200, ok: true, transactionCounts: { total: 4, running: 2 }, inboxCounts: { total: 8 },
       dialogueBucketsCount: 1, cursor: { persisted: 15, acknowledged: 12, lag: 3 }, streamCursor: 987 },
     sse: { status: 200, contentType: "text/event-stream", ok: true } });
+  assert.equal(git(repoRoot, "branch", "--show-current"), "feature");
+  assert.equal(git(repoRoot, "status", "--porcelain"), "?? dirty");
+  for (const drift of [{ sha: "1".repeat(40) }, { releaseId: "888888888888-other" }]) {
+    runtime = { mode: "dist", ...published, pid: 345, ...drift };
+    const result = await health(options);
+    assert.equal(result.healthy, false);
+    assert.equal(result.runtimeMatchesDeploy, false);
+  }
+  runtime = undefined;
+  const legacy = await health(options);
+  assert.deepEqual(legacy.runtime, { mode: "unavailable_pre_rollout", releaseId: null, sha: null, pid: null });
+  assert.equal(legacy.healthy, false);
+  runtime = { mode: "dist", ...published, pid: 345 };
   const markdown = await main(["health", "--markdown", "--stdout-log", "/tmp/stdout.log", "--stderr-log", "/tmp/stderr.log"], options);
   assert.equal(markdown.code, 0);
   assert.match(markdown.output, /^## E2E health/);
@@ -849,6 +886,406 @@ test("audit classifies every terminal as unknown for an incomplete Herdr invento
   assert.deepEqual(result.unfinishedTransactions.waitingHuman[0].currentTerminal, { state: "unknown" });
   assert.deepEqual(result.durableTerminals.map((terminal: { classification: string }) => terminal.classification),
     ["unknown", "unknown", "unknown"]);
+});
+
+const buildTime = "2026-12-09T10:20:30.000Z";
+
+function rolloutFixture(context: TestContext, { npmFailure = false, invalidScript = false, badReplacement = false, stopped = false, runtimePid = 0 } = {}) {
+  const root = realpathSync(temporary(context));
+  const deployRoot = join(root, "dist");
+  const repoRoot = join(root, "source");
+  mkdirSync(repoRoot);
+  git(repoRoot, "init", "-b", "main");
+  const files = {
+    "package.json": JSON.stringify({ name: "dist-fixture", version: "1.0.0", type: "module",
+      scripts: { typecheck: `node -e "require.resolve('dist-dev/package.json')"` },
+      dependencies: { "dist-dep": "file:./fixture-dep" }, devDependencies: { "dist-dev": "file:./fixture-dev" } }),
+    "fixture-dep/package.json": JSON.stringify({ name: "dist-dep", version: "1.0.0" }),
+    "fixture-dev/package.json": JSON.stringify({ name: "dist-dev", version: "1.0.0" }),
+    "discord_bot.ts": invalidScript ? "const broken = ;\n" : "export const version: number = 1;\n",
+    "durable_runner_child.ts": "export {};\n",
+    "config/control-plane.json": "{}",
+    "config/schema/instance.schema.json": "{}",
+    "prompts/example.md": "Fixture prompt.",
+    "web/index.ts": "export {};\n",
+  };
+  for (const [name, content] of Object.entries(files)) {
+    const file = join(repoRoot, name);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, content);
+  }
+  execFileSync("npm", ["install", "--package-lock-only", "--offline", "--ignore-scripts"], { cwd: repoRoot, stdio: "pipe" });
+  git(repoRoot, "add", ".");
+  git(repoRoot, "commit", "-m", "dist release fixture");
+  git(repoRoot, "tag", "fixture-release");
+  git(repoRoot, "remote", "add", "origin", repoRoot);
+  const sha = git(repoRoot, "rev-parse", "HEAD");
+  const lockfileSha256 = createHash("sha256").update(readFileSync(join(repoRoot, "package-lock.json"))).digest("hex");
+  git(repoRoot, "switch", "-c", "feature");
+  writeFileSync(join(repoRoot, "discord_bot.ts"), "dirty, invalid dev copy");
+  const previous = writeRelease(deployRoot, "a", "2026-10-01T00:00:00.000Z");
+  const newest = writeRelease(deployRoot, "b", "2026-11-01T00:00:00.000Z");
+  const oldest = writeRelease(deployRoot, "c", "2026-09-01T00:00:00.000Z");
+  activateRelease(deployRoot, previous.releaseId);
+  const calls: { file: string; args: string[]; cwd?: string; timeout?: number }[] = [];
+  const started: string[] = [];
+  const current = () => JSON.parse(readFileSync(join(deployRoot, "current", "release.json"), "utf8"));
+  let pid = stopped ? 0 : 1001;
+  let failInstall = npmFailure;
+  let observedRuntime = { mode: "dist", ...previous };
+  const exec = async (file: string, args: string[], opts: { cwd?: string; timeout?: number } = {}) => {
+    calls.push({ file, args, ...opts });
+    if (file === "/bin/launchctl") {
+      if (args[0] === "list") return { code: 0, stdout: `${pid || "-"}\t${pid ? 0 : 1}\t${serviceLabel}\n` };
+      if (args[0] === "kill") {
+        assert.deepEqual(args, ["kill", "SIGTERM", `gui/${process.getuid!()}/${serviceLabel}`]);
+        assert.ok(pid);
+        pid = 0;
+      } else {
+        assert.deepEqual(args, ["kickstart", `gui/${process.getuid!()}/${serviceLabel}`]);
+        assert.equal(pid, 0);
+        const release = current();
+        started.push(release.releaseId);
+        pid = 1001 + started.length;
+        observedRuntime = badReplacement && started.length === 1 ? { mode: "dist", ...previous } : { mode: "dist", ...release };
+      }
+      return { code: 0, stdout: "" };
+    }
+    assert.ok(["git", "tar", "npm", process.execPath].includes(file));
+    if (file === "npm" && failInstall) {
+      failInstall = false;
+      return { code: 2, stdout: "" };
+    }
+    const result = spawnSync(file, args, { ...opts, encoding: "utf8", env: { ...process.env, npm_config_offline: "true" } });
+    return { code: result.status ?? -1, stdout: result.stdout };
+  };
+  const fetcher = async (url: URL) => url.pathname.endsWith("/events") ? new Response(null, {
+    headers: { "content-type": "text/event-stream" },
+  }) : Response.json({ runtime: { ...observedRuntime, pid: runtimePid || pid }, cursor: { persisted: 2, acknowledged: 1 }, dialogueBuckets: [],
+    transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 3 });
+  const readLog = async (file: string, since?: { size: number; dev: number; ino: number }) => {
+    if (since) assert.ok(since.size < pid, "log window must start before the replacement PID writes");
+    return { complete: true, marker: { size: pid, dev: 1, ino: 2 }, text: file.endsWith("stdout.log") ? "discord-project-bot ready" : "" };
+  };
+  return { calls, started, sha, lockfileSha256, current, deployRoot, repoRoot, previous, newest, oldest,
+    options: { deployRoot, repoRoot, exec, label: serviceLabel, fetcher, readLog, alive: (value: number) => value === pid,
+      wait: async () => {}, now: () => Date.parse(buildTime) } };
+}
+
+test("rollout dry-runs resolve deploy and rollback targets without updating refs or calling LaunchAgent", async context => {
+  const f = rolloutFixture(context);
+  const result = await main(["rollout", "--deploy-root", f.deployRoot, "--retain", "2", "--expected-sha", f.sha], f.options);
+  assert.equal(result.code, 0);
+  const { applied, action, current, target, retain, availableRollback } = JSON.parse(result.output);
+  assert.deepEqual({ applied, action, current, target, retain, availableRollback }, { applied: false, action: "deploy",
+    current: { valid: true, ...f.previous }, target: { sha: f.sha, shortSha: f.sha.slice(0, 12), sourceRef: "origin/main", expectedSha: f.sha },
+    retain: 2, availableRollback: [f.newest, f.oldest] });
+  assert.throws(() => git(f.repoRoot, "rev-parse", "--verify", "FETCH_HEAD"));
+  assert.equal(existsSync(join(f.deployRoot, ".staging")), false);
+  for (const [flags, expected] of [[[], f.newest], [["--release", f.oldest.releaseId], f.oldest], [["--sha", f.oldest.sha], f.oldest]] as const) {
+    const rollback = await main(["rollout", "--rollback", ...flags], f.options);
+    assert.equal(rollback.code, 0);
+    const payload = JSON.parse(rollback.output);
+    assert.equal(payload.action, "rollback");
+    assert.equal(payload.applied, false);
+    assert.deepEqual(payload.target, expected);
+    assert.deepEqual(payload.current, { valid: true, ...f.previous });
+  }
+  assert.equal((await main(["rollout", "--rollback", "--release", f.previous.releaseId], f.options)).code, 1);
+  assert.equal((await main(["rollout", "--sha", f.sha, "--retain", "1"], f.options)).code, 1);
+  assert.ok(f.calls.every(call => call.file === "git" && ["ls-remote", "rev-parse"].includes(call.args[2])));
+  assert.equal(f.current().releaseId, f.previous.releaseId);
+});
+
+test("rollout builds the resolved commit, verifies the new process and retains active and previous releases", async context => {
+  const f = rolloutFixture(context);
+  const result = await main(["rollout", "--apply", "--expected-sha", f.sha, "--retain", "2"], f.options);
+  assert.equal(result.code, 0, result.output);
+  const payload = JSON.parse(result.output);
+  const expectedId = f.sha.slice(0, 12) + "-20261209T102030000Z";
+  const { release, previousRelease, previousPid, prunedReleases, health: status } = payload;
+  assert.deepEqual(release, { releaseId: expectedId, sha: f.sha, shortSha: f.sha.slice(0, 12),
+    sourceRef: "origin/main", builtAt: buildTime, lockfileSha256: f.lockfileSha256 });
+  assert.equal(previousRelease, f.previous.releaseId);
+  assert.equal(previousPid, 1001);
+  assert.equal(payload.ranNpmCi, true);
+  assert.deepEqual(prunedReleases, [f.oldest.releaseId]);
+  assert.deepEqual(f.started, [expectedId]);
+  assert.equal(status.healthy, true);
+  assert.equal(status.launchAgent.pid, 1002);
+  assert.deepEqual(status.runtime, { mode: "dist", ...release, pid: 1002 });
+  assert.equal(status.logs.measurementWindow.complete, true);
+  assert.equal(status.logs.stderrErrorCount, 0);
+  const current = join(f.deployRoot, "current");
+  assert.equal(readlinkSync(current), "releases/" + expectedId);
+  assert.deepEqual(f.current(), { version: 1, ...release, nodeVersion: process.version });
+  assert.equal(readFileSync(join(current, "discord_bot.ts"), "utf8"), "export const version: number = 1;\n");
+  assert.ok(existsSync(join(current, "node_modules", ".package-lock.json")));
+  assert.deepEqual(readdirSync(join(f.deployRoot, "releases")).sort(), [expectedId, f.previous.releaseId, f.newest.releaseId].sort());
+  assert.deepEqual(readdirSync(join(f.deployRoot, ".staging")), []);
+  assert.equal(git(f.repoRoot, "branch", "--show-current"), "feature");
+  assert.equal(git(f.repoRoot, "status", "--porcelain"), " M discord_bot.ts");
+  assert.ok(f.calls.some(call => call.file === "git" && call.args.includes("fetch")));
+  assert.ok(f.calls.some(call => call.file === "git" && call.args.includes("archive") && call.args.at(-1) === f.sha));
+  assert.deepEqual(f.calls.filter(call => call.file === process.execPath).map(call => call.args),
+    [["--check", "discord_bot.ts"], ["--check", "durable_runner_child.ts"]]);
+  const install = f.calls.find(call => call.file === "npm");
+  assert.deepEqual(install?.args, ["ci", "--omit=dev"]);
+  assert.equal(install?.timeout, 180_000);
+  assert.equal(dirname(install!.cwd!), join(f.deployRoot, ".staging"));
+});
+
+for (const [reason, expected] of [["expected SHA", /does not match --expected-sha/], ["npm failure", /npm ci --omit=dev failed/],
+  ["invalid script", /failed syntax check: discord_bot.ts/]] as const) {
+  test(`rollout preserves current and cleans staging after ${reason}`, async context => {
+    const f = rolloutFixture(context, { npmFailure: reason === "npm failure", invalidScript: reason === "invalid script" });
+    const result = await main(["rollout", "--apply", "--sha", "fixture-release", "--expected-sha", reason === "expected SHA" ? "f".repeat(40) : f.sha], f.options);
+    assert.equal(result.code, 1);
+    assert.match(JSON.parse(result.output).error, expected);
+    assert.equal(f.current().releaseId, f.previous.releaseId);
+    assert.ok(f.calls.filter(call => call.file === "/bin/launchctl").every(call => call.args[0] === "list"));
+    assert.deepEqual(f.started, []);
+    assert.equal(readdirSync(join(f.deployRoot, "releases")).length, 3);
+    const staging = join(f.deployRoot, ".staging");
+    if (reason === "expected SHA") {
+      assert.equal(existsSync(staging), false);
+      assert.ok(f.calls.every(call => call.file === "git"));
+    } else assert.deepEqual(readdirSync(staging), []);
+    assert.equal(existsSync(join(f.deployRoot, ".rollout.lock")), false);
+  });
+}
+
+test("rollout restores the prior release after replacement health verification fails", async context => {
+  const f = rolloutFixture(context, { badReplacement: true });
+  const result = await main(["rollout", "--apply", "--sha", f.sha], f.options);
+  assert.equal(result.code, 1);
+  assert.deepEqual(JSON.parse(result.output).diagnostic, { autoRolledBack: true, restoredRelease: f.previous.releaseId, rollbackHealthy: true });
+  assert.deepEqual(f.started, [f.sha.slice(0, 12) + "-20261209T102030000Z", f.previous.releaseId]);
+  assert.equal(f.current().releaseId, f.previous.releaseId);
+  assert.equal(f.calls.filter(call => call.file === "/bin/launchctl" && call.args[0] === "kill").length, 2);
+});
+
+test("rollback applies the newest prior release or a specific release ID or SHA", async context => {
+  const f = rolloutFixture(context);
+  for (const [opts, expected] of [[{}, f.newest], [{ release: f.oldest.releaseId }, f.oldest], [{ sha: f.previous.sha }, f.previous]] as const) {
+    const result = await rollout({ ...f.options, rollback: true, apply: true, ...opts });
+    assert.equal(result.action, "rollback");
+    assert.equal(result.ranNpmCi, false);
+    assert.deepEqual(result.release, expected);
+    assert.equal(result.health.runtime.releaseId, expected.releaseId);
+    assert.equal(result.health.healthy, true);
+    assert.equal(readlinkSync(join(f.deployRoot, "current")), "releases/" + expected.releaseId);
+  }
+  assert.deepEqual(f.started, [f.newest.releaseId, f.oldest.releaseId, f.previous.releaseId]);
+  assert.ok(f.calls.every(call => call.file === "/bin/launchctl" || (call.file === "git" && call.args.includes("rev-parse"))));
+});
+
+test("health rejects the same release when the snapshot belongs to a different PID", async context => {
+  const f = rolloutFixture(context, { runtimePid: 9876 });
+  const result = await health(f.options);
+  assert.equal(result.deploy.sha, f.previous.sha);
+  assert.equal(result.runtime.sha, f.previous.sha);
+  assert.equal(result.runtime.releaseId, result.deploy.releaseId);
+  assert.equal(result.runtime.pid, 9876);
+  assert.equal(result.launchAgent.pid, 1001);
+  assert.equal(result.runtimeMatchesDeploy, false);
+  assert.equal(result.healthy, false);
+});
+
+test("explicit rollback kickstarts a stopped LaunchAgent and verifies the restored PID and SHA", async context => {
+  const f = rolloutFixture(context, { stopped: true });
+  const result = await main(["rollout", "--rollback", "--apply"], f.options);
+  assert.equal(result.code, 0, result.output);
+  const payload = JSON.parse(result.output);
+  assert.equal(payload.previousPid, null);
+  assert.equal(payload.health.healthy, true);
+  assert.equal(payload.health.runtime.pid, 1002);
+  assert.equal(payload.health.runtime.sha, f.newest.sha);
+  assert.deepEqual(f.started, [f.newest.releaseId]);
+  const mutations = f.calls.filter(call => call.file === "/bin/launchctl" && call.args[0] !== "list");
+  assert.deepEqual(mutations.map(call => call.args[0]), ["kickstart"]);
+});
+
+test("archived CLI previews and applies standalone rollback outside Git and rejects Git deploy roots", context => {
+  const f = rolloutFixture(context);
+  const entry = ".agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
+  const files = [entry, "runtime_release.ts", "deployment_paths.ts", "path_redaction.ts", "pid_lock.ts", "herdr_inventory.ts"];
+  for (const file of files) {
+    const destination = join(f.repoRoot, file);
+    mkdirSync(dirname(destination), { recursive: true });
+    copyFileSync(new URL(file, import.meta.url), destination);
+  }
+  git(f.repoRoot, "add", "--", ...files);
+  git(f.repoRoot, "commit", "-qm", "archived rollback tooling");
+  const archive = join(dirname(f.repoRoot), "rollback-cli.tar");
+  git(f.repoRoot, "archive", "--output=" + archive, "HEAD", "--", ...files);
+  for (const release of [f.previous, f.newest]) {
+    execFileSync("tar", ["-xf", archive, "-C", join(f.deployRoot, "releases", release.releaseId)]);
+  }
+  const stdout = join(f.deployRoot, "stdout.log");
+  const stderr = join(f.deployRoot, "stderr.log");
+  writeFileSync(stdout, "");
+  writeFileSync(stderr, "");
+  const hook = `
+    import cp from 'node:child_process';
+    import { appendFileSync, readFileSync } from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { join } from 'node:path';
+    import { promisify } from 'node:util';
+    const run = promisify(cp.execFile);
+    let pid = null;
+    const stub = () => { throw new Error('unexpected callback invocation'); };
+    stub[promisify.custom] = async (file, args, opts) => {
+      if (file === 'git') return run(file, args, opts);
+      if (file !== '/bin/launchctl') throw new Error('unexpected command');
+      if (args[0] === 'list') return { stdout: (pid ?? '-') + '\\t' + (pid ? '0' : '1') + '\\t' + ${JSON.stringify(serviceLabel)} + '\\n' };
+      if (args[0] !== 'kickstart' || pid) throw new Error('unexpected launchctl mutation');
+      pid = 2147483647;
+      appendFileSync(${JSON.stringify(stdout)}, 'discord-project-bot ready\\n');
+      return { stdout: '' };
+    };
+    cp.execFile = stub;
+    syncBuiltinESMExports();
+    globalThis.fetch = async url => url.pathname.endsWith('/events') ?
+      new Response(null, { headers: { 'content-type': 'text/event-stream' } }) :
+      Response.json({ runtime: { ...JSON.parse(readFileSync(join(${JSON.stringify(f.deployRoot)}, 'current', 'release.json'), 'utf8')), mode: 'dist', pid },
+        cursor: { persisted: 0, acknowledged: 0 }, dialogueBuckets: [], transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 0 });
+  `;
+  const installed = join(f.deployRoot, "current", entry);
+  const invoke = (root: string, ...args: string[]) => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(hook)}`,
+    installed, "rollout", "--rollback", "--deploy-root", root, "--label", serviceLabel, "--stdout-log", stdout, "--stderr-log", stderr, ...args],
+    { cwd: dirname(f.deployRoot), encoding: "utf8", timeout: 5000 });
+  const preview = invoke(f.deployRoot);
+  assert.equal(preview.status, 0, preview.stdout + preview.stderr);
+  assert.equal(JSON.parse(preview.stdout).target.releaseId, f.newest.releaseId);
+  assert.equal(f.current().releaseId, f.previous.releaseId);
+  const applied = invoke(f.deployRoot, "--apply");
+  assert.equal(applied.status, 0, applied.stdout + applied.stderr);
+  assert.equal(f.current().releaseId, f.newest.releaseId);
+  assert.equal(JSON.parse(applied.stdout).health.runtime.pid, 2147483647);
+  for (const root of [f.repoRoot, join(f.repoRoot, "web")]) {
+    const unsafe = invoke(root, "--apply");
+    assert.equal(unsafe.status, 1);
+    assert.match(unsafe.stdout, /must be disjoint from the source repository/);
+    assert.equal(existsSync(join(root, ".rollout.lock")), false);
+  }
+});
+
+test("rollback rejects Git roots and fails closed when a Git probe cannot execute", async context => {
+  const f = rolloutFixture(context);
+  const base = dirname(f.repoRoot);
+  const separate = join(base, "separate-worktree");
+  const nested = join(separate, "nested");
+  mkdirSync(nested, { recursive: true });
+  git(separate, "init", "--separate-git-dir", join(base, "git-metadata"));
+  assert.ok(statSync(join(separate, ".git")).isFile());
+
+  const probes: string[] = [];
+  const unavailable = { ...f.options, repoRoot: undefined, exec: async (file: string, args: string[]) => {
+    assert.equal(file, "git");
+    probes.push(args.at(-1)!);
+    return { code: -1, stdout: "" };
+  } };
+  for (const deployRoot of [f.repoRoot, join(f.repoRoot, "web"), nested]) {
+    const result = await main(["rollout", "--rollback", "--apply", "--deploy-root", deployRoot], unavailable);
+    assert.equal(result.code, 1);
+    assert.match(result.output, /deploy-root must be disjoint from the source repository/);
+    assert.equal(existsSync(join(deployRoot, ".rollout.lock")), false);
+  }
+  assert.equal(probes.length, 0);
+
+  const result = await main(["rollout", "--rollback", "--apply"], unavailable);
+  assert.equal(result.code, 1);
+  assert.match(result.output, /could not verify whether deploy-root is inside a Git repository/);
+  const outside = join(base, "outside-git");
+  mkdirSync(outside);
+  const explicit = await main(["rollout", "--rollback", "--repo-root", outside], unavailable);
+  assert.equal(explicit.code, 1);
+  assert.match(explicit.output, /could not verify whether the source path is a Git repository/);
+  assert.deepEqual(probes, ["--git-dir", "--git-common-dir"]);
+  assert.equal(f.current().releaseId, f.previous.releaseId);
+  assert.equal(existsSync(join(f.deployRoot, ".rollout.lock")), false);
+
+  const normal = await main(["rollout", "--rollback"], { ...f.options, repoRoot: undefined });
+  assert.equal(normal.code, 0, normal.output);
+  assert.equal(JSON.parse(normal.output).target.releaseId, f.newest.releaseId);
+  const verifiedSource = await main(["rollout", "--rollback", "--repo-root", outside], f.options);
+  assert.equal(verifiedSource.code, 0, verifiedSource.output);
+});
+
+const lockOwnerScript = `
+  import { command, rollout } from ${JSON.stringify(cli.href)};
+  const [deployRoot, repoRoot, mode, label] = process.argv.slice(1);
+  let lists = 0;
+  await rollout({ apply: true, rollback: true, deployRoot, repoRoot, label,
+    exec: async (file, args, opts) => {
+      if (file === 'git') return command(file, args, opts);
+      if (args[0] !== 'list') throw new Error('unexpected launchctl mutation');
+      if (++lists === 2) {
+        if (mode === 'crash') process.exit(73);
+        process.stdout.write('locked\\n');
+        process.stdin.resume();
+        await new Promise(resolve => process.stdin.once('end', resolve));
+      }
+      return { code: 0, stdout: '31\\t0\\t' + label + '\\n' };
+    },
+    readLog: async () => ({ text: '', marker: {} }),
+  });
+`;
+
+test("rollout reclaims a lock after its real owner exits abruptly", async context => {
+  const f = rolloutFixture(context);
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", lockOwnerScript, f.deployRoot, f.repoRoot, "crash", serviceLabel],
+    { encoding: "utf8", timeout: 5000 });
+  assert.equal(child.status, 73, child.stderr);
+  const lock = join(f.deployRoot, ".rollout.lock");
+  assert.equal(Number(readFileSync(lock, "utf8")), child.pid);
+  const result = await main(["rollout", "--rollback", "--apply"], f.options);
+  assert.equal(result.code, 0, result.output);
+  assert.deepEqual(f.started, [f.newest.releaseId]);
+  assert.equal(existsSync(lock), false);
+});
+
+test("rollout cannot take a live process's lock or mutate current while blocked", async context => {
+  const f = rolloutFixture(context);
+  const owner = spawn(process.execPath, ["--input-type=module", "-e", lockOwnerScript, f.deployRoot, f.repoRoot, "hold", serviceLabel]);
+  const closed = once(owner, "close");
+  try {
+    const ready = await Promise.race([once(owner.stdout, "data"), closed]);
+    assert.equal(String(ready[0]), "locked\n");
+    const result = await main(["rollout", "--rollback", "--apply"], f.options);
+    assert.equal(result.code, 1);
+    assert.match(result.output, /another rollout holds/);
+    assert.equal(f.current().releaseId, f.previous.releaseId);
+    assert.equal(Number(readFileSync(join(f.deployRoot, ".rollout.lock"), "utf8")), owner.pid);
+    assert.deepEqual(f.started, []);
+  } finally {
+    owner.kill();
+    await closed;
+  }
+});
+
+test("deploy and rollback reject roots overlapping the source, worktree root, or Git common dir", async context => {
+  const f = rolloutFixture(context);
+  const alias = join(dirname(f.repoRoot), "source-alias");
+  symlinkSync(f.repoRoot, alias);
+  const boundary = join(dirname(f.repoRoot), "external-git");
+  const separate = join(dirname(f.repoRoot), "separate-source");
+  mkdirSync(separate);
+  git(separate, "init", "--separate-git-dir", boundary);
+  for (const [repoRoot, deployRoot] of [[f.repoRoot, f.repoRoot], [f.repoRoot, dirname(f.repoRoot)],
+    [f.repoRoot, join(f.repoRoot, "new-dist")], [f.repoRoot, join(alias, "new-dist")],
+    [join(f.repoRoot, "web"), join(f.repoRoot, "new-dist")], [separate, join(boundary, "new-dist")]]) {
+    for (const flags of [[], ["--apply"], ["--rollback", "--apply"]]) {
+      const result = await main(["rollout", "--repo-root", repoRoot, "--deploy-root", deployRoot, ...flags], f.options);
+      assert.equal(result.code, 1);
+      assert.match(result.output, /must be disjoint from the source repository/);
+    }
+  }
+  assert.equal(git(f.repoRoot, "status", "--porcelain"), " M discord_bot.ts");
+  assert.equal(git(separate, "status", "--porcelain"), "");
+  assert.equal(existsSync(join(boundary, "new-dist")), false);
+  assert.ok(f.calls.every(call => call.file === "git" && call.args.includes("rev-parse")));
 });
 
 test("audit reconciles terminals and unfinished transactions using only the Herdr list and snapshot", async () => {
@@ -1017,128 +1454,69 @@ test("audit keeps the ledger visible when the Herdr command fails or its JSON is
   }
 });
 
-test("rollout retries failed dependency installation before touching the LaunchAgent", { timeout: 15_000 }, async context => {
-  const repoRoot = realpathSync(temporary(context));
-  const stampFile = join(repoRoot, ".git/e2e-verify-npm-ci.sha256");
-  const lockFile = join(repoRoot, "node_modules/.package-lock.json");
-  const changes: string[] = [];
-  let head = rev;
-  let pid = 345;
-  let oldAlive = true;
-  let installedLockfile = false;
-  let npmRuns = 0;
-  let stamp: string | null = null;
-  const update = "9".repeat(40);
-  const baseUrl = await loopback(context, (req, res) => {
-    if (req.url === "/v1/view/snapshot") return json(res, { cursor: { persisted: 12, acknowledged: 12 }, dialogueBuckets: [],
-      transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 9 });
-    assert.equal(req.url, "/v1/view/events");
-    res.writeHead(200, { "content-type": "text/event-stream" }).flushHeaders();
-  });
-  const exec = async (file: string, args: string[]) => {
-    let stdout = "";
-    if (file === "/bin/launchctl") {
-      if (args[0] === "list") stdout = (pid || '-') + '\t0\t' + serviceLabel + '\n';
-      else {
-        changes.push(args[0]);
-        if (args[0] === "kill") { assert.equal(args[1], "SIGTERM"); pid = 0; }
-        else { assert.equal(args[0], "kickstart"); assert.equal(oldAlive, false); pid = 346; }
-      }
-    } else if (file === "npm") {
-      assert.deepEqual(args, ["ci"]);
-      changes.push("npm ci");
-      // Even if npm leaves a lockfile behind, the absent stamp must require a retry.
-      installedLockfile = true;
-      if (++npmRuns === 1) return { code: 1, stdout: "" };
-    } else {
-      assert.equal(file, "git");
-      const [subcommand, ...rest] = args.slice(2);
-      if (subcommand === "worktree") stdout = 'worktree ' + repoRoot + '\0HEAD ' + head + '\0branch refs/heads/main\0\0';
-      if (subcommand === "rev-parse") stdout = rest.includes("--git-path") ? stampFile : rest.includes("--abbrev-ref") ? "main" : head;
-      if (subcommand === "pull") {
-        assert.deepEqual(rest, ["--ff-only", "origin", "main"]);
-        changes.push("pull");
-        head = update;
-      }
-    }
-    return { code: 0, stdout };
-  };
-  const containsLog = (path: string) => path.endsWith("stdout.log") || path.endsWith("stderr.log");
-  const options = { apply: true, repoRoot, baseUrl, label: serviceLabel, exec, read: async () => head,
-    readStamp: async (path: string) => { assert.equal(path, stampFile); return stamp; },
-    writeStamp: async (path: string, value: string) => { assert.equal(path, stampFile); stamp = value.trim(); changes.push("stamp"); },
-    removeStamp: async (path: string) => { assert.equal(path, stampFile); stamp = null; },
-    hasInstalledLockfile: async (path: string) => { assert.equal(path, lockFile); return installedLockfile; },
-    readLog: async (path: string, since?: object) => {
-      assert.ok(containsLog(path));
-      return { text: path.endsWith("stdout.log") && since ? "discord-project-bot ready" : "", marker: {}, complete: true };
-    },
-    alive: (value: number) => { assert.equal(value, 345); return oldAlive; }, wait: async () => { oldAlive = false; } };
-  await assert.rejects(rollout(options), /npm ci failed/);
-  assert.equal(stamp, null);
-  assert.equal(pid, 345);
-  assert.deepEqual(changes, ["pull", "npm ci"]);
-  const result = await rollout(options);
-  assert.deepEqual(changes, ["pull", "npm ci", "pull", "npm ci", "stamp", "kill", "kickstart"]);
-  assert.equal(result.applied, true);
-  assert.equal(result.lockfileChanged, false);
-  assert.equal(result.ranNpmCi, true);
-  assert.match(stamp!, /^[0-9a-f]{64}$/);
-  assert.equal(result.health.launchAgent.pid, 346);
-  assert.equal(result.health.repo.sha, update);
-  assert.equal(result.health.logs.measurementWindow.mode, "since_restart");
-
-  pid = 345;
+test("rollout requires readable logs before building and retries an unsuccessful install from fresh staging", async context => {
+  const f = rolloutFixture(context, { npmFailure: true });
+  const options = { ...f.options, apply: true, sha: f.sha };
   await assert.rejects(rollout({ ...options, readLog: async () => ({ text: null, marker: null, complete: false }) }), /logs must be readable/);
-  assert.deepEqual(changes.slice(7), ["pull"], "matching successful stamp and installed lockfile allow skipping npm ci, but unreadable logs prevent restart");
+  assert.equal(existsSync(join(f.deployRoot, ".staging")), false);
+  await assert.rejects(rollout(options), /npm ci --omit=dev failed/);
+  assert.deepEqual(f.started, []);
+  assert.deepEqual(readdirSync(join(f.deployRoot, ".staging")), []);
+  const result = await rollout(options);
+  const installs = f.calls.filter(call => call.file === "npm");
+  assert.equal(installs.length, 2);
+  assert.notEqual(installs[0].cwd, installs[1].cwd);
+  assert.equal(result.health.logs.measurementWindow.mode, "since_restart");
+  assert.deepEqual(f.started, [result.release.releaseId]);
 });
 
-test("rollout pins the confirmed fetch and keeps the old process if typecheck fails", async context => {
-  const remote = join(temporary(context), "origin");
-  mkdirSync(remote);
-  git(remote, "init", "-qb", "main");
-  writeFileSync(join(remote, "package-lock.json"), "{}\n");
-  git(remote, "add", "package-lock.json");
-  git(remote, "commit", "-qm", "initial fixture");
-  const initial = git(remote, "rev-parse", "HEAD");
-  const repoRoot = join(realpathSync(temporary(context)), "checkout");
-  git(remote, "clone", "-q", remote, repoRoot);
-  writeFileSync(join(remote, "revision.txt"), "confirmed source\n");
-  git(remote, "add", "revision.txt");
-  git(remote, "commit", "-qm", "confirmed fixture");
-  const target = git(remote, "rev-parse", "HEAD");
-  const effects: string[] = [];
+test("rollout pins the confirmed fetch and keeps current if staging typecheck fails", async context => {
+  const f = rolloutFixture(context);
   const gitCalls: string[][] = [];
-  let installed = false;
+  const effects: string[][] = [];
   const hostileInheritedEnv = { ...process.env, GIT_DIR: "/invalid/misdirected.git", GIT_WORK_TREE: "/invalid/misdirected" };
-  const exec = async (file: string, args: string[], options: { cwd?: string; timeout?: number }) => {
+  const exec = async (file: string, args: string[], opts: { cwd?: string; timeout?: number }) => {
     if (file === "git") {
       gitCalls.push(args.slice(2));
-      return command(file, args, { ...options, env: hostileInheritedEnv });
+      return command(file, args, { ...opts, env: hostileInheritedEnv });
     }
-    if (file === "/bin/launchctl" && args[0] === "list") return { code: 0, stdout: `345\t0\t${serviceLabel}\n` };
-    effects.push(`${file} ${args.join(" ")}`);
-    assert.equal(file, "npm");
-    assert.equal(options.cwd, repoRoot);
-    if (args[0] === "ci") { installed = true; return { code: 0, stdout: "" }; }
-    assert.deepEqual(args, ["run", "typecheck"]);
-    assert.equal(options.timeout, 120_000);
-    return { code: 1, stdout: "fake compiler diagnostics" };
+    if (file === "npm") {
+      effects.push(args);
+      assert.equal(dirname(opts.cwd!), join(f.deployRoot, ".staging"));
+      if (args[0] === "run") {
+        assert.equal(opts.timeout, 120_000);
+        return { code: 1, stdout: "fake compiler diagnostics" };
+      }
+    }
+    return f.options.exec(file, args, opts);
   };
-  const options = { apply: true, repoRoot, label: serviceLabel, exec, verifyTypecheck: true,
-    hasInstalledLockfile: async () => installed };
-  await assert.rejects(rollout({ ...options, expectedTargetSha: initial }), /origin\/main changed since confirmation/);
-  assert.equal(git(repoRoot, "rev-parse", "HEAD"), initial);
-  assert.equal(existsSync(join(repoRoot, "revision.txt")), false);
-  assert.deepEqual(effects, []);
+  const options = { ...f.options, apply: true, exec, verifyTypecheck: true };
+  await assert.rejects(rollout({ ...options, expectedSha: f.sha, expectedTargetSha: f.previous.sha }), /conflicting expected target SHAs/);
+  assert.equal(gitCalls.length, 0);
+  await assert.rejects(rollout({ ...options, expectedTargetSha: f.previous.sha }), /does not match --expected-sha/);
+  assert.deepEqual(f.calls, []);
+  await assert.rejects(rollout({ ...options, expectedTargetSha: f.sha, expectedCurrentSha: f.oldest.sha }), /current commit changed since confirmation/);
+  await assert.rejects(rollout({ ...options, expectedTargetSha: f.sha, expectedCurrentSha: f.previous.sha }), /not a fast-forward/);
+  assert.equal(effects.length, 0);
+  await assert.rejects(rollout({ ...options, expectedTargetSha: f.sha }), /npm run typecheck failed/);
+  assert.deepEqual(effects, [["ci"], ["run", "typecheck"]]);
+  assert.ok(!gitCalls.some(([name]) => ["pull", "merge", "reset", "checkout", "clean"].includes(name)));
+  assert.equal(git(f.repoRoot, "rev-parse", "HEAD"), f.sha);
+  assert.equal(git(f.repoRoot, "status", "--porcelain"), " M discord_bot.ts");
+  assert.deepEqual(f.started, []);
+  assert.equal(f.current().releaseId, f.previous.releaseId);
+  assert.deepEqual(readdirSync(join(f.deployRoot, ".staging")), []);
+});
 
-  await assert.rejects(rollout({ ...options, expectedTargetSha: target }), /npm run typecheck failed/);
-  assert.deepEqual(effects, ["npm ci", "npm run typecheck"]);
-  assert.deepEqual(gitCalls.filter(([subcommand]) => ["pull", "merge", "reset", "checkout", "clean"].includes(subcommand)),
-    [["merge", "--ff-only", "--no-autostash", target]]);
-  assert.equal(git(repoRoot, "rev-parse", "HEAD"), target);
-  assert.equal(git(repoRoot, "status", "--porcelain"), "");
-  assert.equal(readFileSync(join(repoRoot, "revision.txt"), "utf8"), "confirmed source\n");
+test("rollout typechecks with dev dependencies and publishes only production dependencies", async context => {
+  const f = rolloutFixture(context);
+  const result = await main(["rollout", "--apply", "--sha", f.sha, "--expected-sha", f.sha, "--verify-typecheck"], f.options);
+  assert.equal(result.code, 0, result.output);
+  assert.equal(JSON.parse(result.output).ranNpmCi, true);
+  assert.deepEqual(f.calls.filter(call => call.file === "npm").map(call => call.args),
+    [["ci"], ["run", "typecheck"], ["prune", "--omit=dev"]]);
+  assert.equal(existsSync(join(f.deployRoot, "current", "node_modules", "dist-dev")), false);
+  assert.ok(existsSync(join(f.deployRoot, "current", "node_modules", "dist-dep")));
 });
 
 test("cleanup check delegates merged worktrees without extra files, reports blocks, and leaves refs and trees intact", { timeout: 15_000 }, async context => {
@@ -1467,7 +1845,8 @@ for (const target of ["origin/main", "main"]) {
   });
 }
 
-test("a fresh rollout CLI boot needs no npm package resolution", { timeout: 15_000 }, () => {
+test("a fresh rollout CLI boot needs no npm package resolution", { timeout: 15_000 }, context => {
+  const f = rolloutFixture(context);
   const blockPackages = `import { registerHooks } from 'node:module';
     registerHooks({ resolve(specifier, context, next) {
       if (!/^(?:node:|file:|\\.{1,2}\\/|\\/)/.test(specifier) || specifier.includes('/node_modules/')) {
@@ -1476,7 +1855,8 @@ test("a fresh rollout CLI boot needs no npm package resolution", { timeout: 15_0
       return next(specifier, context);
     } });`;
   const hook = `data:text/javascript,${encodeURIComponent(blockPackages)}`;
-  const output = execFileSync(process.execPath, ["--import", hook, cli.pathname, "rollout"], { encoding: "utf8" });
+  const output = execFileSync(process.execPath, ["--import", hook, cli.pathname, "rollout", "--repo-root", f.repoRoot,
+    "--deploy-root", f.deployRoot, "--sha", f.sha], { encoding: "utf8" });
   const result = JSON.parse(output);
   assert.equal(result.ok, true);
   assert.equal(result.applied, false);
@@ -1495,15 +1875,10 @@ test("rollout CLI rejects labels with leading punctuation or a trailing newline"
   }
 });
 
-test("CLI rejects unknown flags with JSON, and rollout defaults to a dry run", { timeout: 15_000 }, async () => {
-  const exec = () => assert.fail("dry run must not invoke a command");
-  assert.equal((await rollout({ exec })).applied, false);
+test("CLI rejects unknown flags with JSON and redacts command output", { timeout: 15_000 }, async () => {
   const result = await main(["observe", "--apply"]);
   assert.equal(result.code, 1);
   assert.deepEqual(JSON.parse(result.output), { ok: false, error: "unknown or duplicate option" });
-  const direct = JSON.parse(execFileSync(process.execPath, [cli.pathname, "rollout"], { encoding: "utf8" }));
-  assert.equal(direct.ok, true);
-  assert.equal(direct.applied, false);
   assert.deepEqual(redact({ [`Bearer ${token}`]: [otherPath, `github_pat_faketoken`, `Set-Cookie: sid=FAKE1; csrf=FAKE2`],
     authorization: "Bearer fake",
     harmless: "Discord Bot onboarding evidence" }), { "[REDACTED]": ["[LOCAL PATH]", "[REDACTED]", "[REDACTED]"], authorization: "[REDACTED]", harmless: "Discord Bot onboarding evidence" });
