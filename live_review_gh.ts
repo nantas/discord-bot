@@ -1,13 +1,22 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 
 export const fixturePr = 999001;
+export const fixtureIssue = 999002;
+export const createdIssue = 999;
+export const issueTitle = "Synthetic E2E documentation follow-up";
+export const issueCanary = "Verify the synthetic documentation checklist.";
+export const issueContentHash = (title: string, body: string, labels: string[] = []) => createHash("sha256").update(JSON.stringify([
+  title.normalize("NFC").trim(), body.normalize("NFC").replace(/\r\n?/g, "\n").trim(),
+  [...new Set(labels.map(label => label.normalize("NFC").trim()))].sort(),
+])).digest("hex");
 export const fixtureReviewId = 990001;
 export const fixtureAuthor = "grok-bot[bot]";
 export type FakeReview = { id: number; user: { login: string; type: "Bot" }; commit_id: string; body: string;
   state: string; submitted_at: string; html_url: string };
 export type FakeGitHub = { origin: string; repository: string; base: string; updatedAt: string; reviews: FakeReview[];
+  scenario?: "review" | "consult" | "exec" | "issue-create";
   pr: { number: number; title: string; body: string; state: "OPEN"; headRefOid: string; baseRefName: string; headRefName: string;
     url: string; author: { login: string; is_bot: boolean }; files: { path: string; additions: number; deletions: number }[];
     statusCheckRollup: []; mergeCommit: null; isDraft: boolean; labels: [] } };
@@ -29,7 +38,7 @@ function parse(args: string[]) {
     const flag = split === -1 ? value : value.slice(0, split);
     const key = values.get(flag) ?? flag;
     if (booleans.has(key)) { opts.set(key, []); continue; }
-    if (!["--repo", "--jq", "--method", "--field", "--header", "--hostname", "--json", "--input", "--body", "--body-file"].includes(key)) fail();
+    if (!["--repo", "--jq", "--method", "--field", "--header", "--hostname", "--json", "--input", "--body", "--body-file", "--title", "--label", "--base", "--head"].includes(key)) fail();
     const arg = split === -1 ? args[++i] : value.slice(split + 1);
     if (arg === undefined) fail();
     opts.set(key, [...(opts.get(key) ?? []), arg]);
@@ -41,8 +50,13 @@ function run(statePath: string, auditPath: string, args: string[]) {
   const fixture = readFakeGitHub(statePath);
   // Classify commands without recording any arguments, headers, bodies, or stdin.
   const command = args[0] === "--version" ? "version" : args[0] === "api" ? "api" :
-    args[0] === "pr" && ["view", "diff", "review"].includes(args[1]) ? `pr ${args[1]}` : "unsupported";
-  const audit: { command: string; outcome: string; method?: string } = { command, outcome: "denied" };
+    args[0] === "pr" && ["view", "diff", "review", "create", "comment"].includes(args[1]) ? `pr ${args[1]}` :
+    args[0] === "issue" && ["view", "create", "comment", "list"].includes(args[1]) ? `issue ${args[1]}` : "unsupported";
+  const mutation = command === "api" ? args.slice(1).some((arg, i) =>
+    /^(?:-f|-F|--(?:raw-)?field|--input)(?:=|$)/.test(arg) ||
+    /^(?:-X|--method)$/.test(arg) && args[i + 2]?.toUpperCase() !== "GET" ||
+    /^(?:-X|--method)=(?!GET$)/i.test(arg)) : !["version", "pr view", "pr diff", "issue view", "issue list"].includes(command);
+  const audit: { command: string; outcome: string; method?: string; mutation: boolean; contentHash?: string } = { command, outcome: "denied", mutation };
   try {
     if (command === "version") { console.log("gh version 2.106.1 (e2e-shim)"); audit.outcome = "ok"; return; }
     const { positional, opts, get } = parse(args.slice(command === "api" ? 1 : 2));
@@ -74,8 +88,48 @@ function run(statePath: string, auditPath: string, args: string[]) {
         return review;
       } finally { rmdirSync(lock); }
     };
-    if (command.startsWith("pr ") && (positional.length !== 1 || ![String(pr.number), pr.url].includes(positional[0]))) fail();
+    const issueUrl = `https://github.com/${fixture.repository}/issues/${fixtureIssue}`;
+    const syntheticIssue = { number: fixtureIssue, title: "Synthetic documentation checklist", body: issueCanary, url: issueUrl,
+      state: "OPEN", labels: [{ name: "type:test" }], updatedAt: fixture.updatedAt, author: { login: "e2e-fixture" }, comments: [] };
+    const createdIssueUrl = `https://github.com/${fixture.repository}/issues/${createdIssue}`;
+    const created = fixture.scenario === "issue-create" && existsSync(`${statePath}.created`) ?
+      { ...syntheticIssue, ...JSON.parse(readFileSync(`${statePath}.created`, "utf8")), number: createdIssue, url: createdIssueUrl } as typeof syntheticIssue : undefined;
+    const issue = created && [String(createdIssue), createdIssueUrl].includes(positional[0]) ? created : syntheticIssue;
+    const issueCreate = command === "issue create" && fixture.scenario === "issue-create";
+    const execWrite = fixture.scenario === "exec" && ["issue comment", "pr comment", "pr create"].includes(command);
+    if (fixture.scenario !== undefined && fixture.scenario !== "review" && mutation && !issueCreate && !execWrite) fail();
+    if (command.startsWith("pr ") && command !== "pr create" && (positional.length !== 1 || ![String(pr.number), pr.url].includes(positional[0]))) fail();
+    if ((command === "issue view" || command === "issue comment") &&
+        (positional.length !== 1 || ![String(issue.number), issue.url].includes(positional[0]))) fail();
+    if (issueCreate) {
+      const title = get("--title");
+      const body = get("--body") ?? (get("--body-file") === "-" ? readFileSync(0, "utf8") : undefined);
+      if (positional.length || title !== issueTitle || !body?.includes(issueCanary)) fail();
+      const labels = opts.get("--label")?.flatMap(value => value.split(",")) ?? [];
+      audit.contentHash = issueContentHash(title, body, labels);
+      // The controller installs the hash only after the approval has been persisted.
+      if (readFileSync(`${statePath}.approved`, "utf8") !== audit.contentHash) fail();
+      writeFileSync(`${statePath}.created`, JSON.stringify({ title, body, labels: labels.map(name => ({ name })) }), { mode: 0o600, flag: "wx" });
+      console.log(createdIssueUrl);
+      audit.outcome = "ok";
+      return;
+    }
+    if (execWrite) {
+      const target = command === "pr create" ? `${pr.url}\n` : `${command === "issue comment" ? issueUrl : pr.url}#issuecomment-999\n`;
+      process.stdout.write(target);
+      audit.outcome = "ok";
+      return;
+    }
     switch (command) {
+      case "issue view": {
+        const fields = get("--json")?.split(",") ?? Object.keys(issue);
+        if (fields.some(field => !Object.hasOwn(issue, field))) fail();
+        output(Object.fromEntries(fields.map(field => [field, issue[field as keyof typeof issue]])));
+        break;
+      }
+      case "issue list":
+        output(created ? [created] : []);
+        break;
       case "pr view": {
         const view = { ...pr, reviews: reviews.map(review => ({ id: String(review.id), databaseId: review.id, author: review.user,
           body: review.body, state: review.state, submittedAt: review.submitted_at, commit: { oid: review.commit_id } })) };
@@ -95,6 +149,12 @@ function run(statePath: string, auditPath: string, args: string[]) {
       case "api": {
         const target = positional[0]?.split("?")[0].replace(/^\//, "");
         const endpoint = `repos/${fixture.repository}/pulls/${pr.number}/reviews`;
+        const issueEndpoint = `repos/${fixture.repository}/issues/${fixtureIssue}`;
+        if (positional.length === 1 && target === issueEndpoint && !mutation) {
+          audit.method = "GET";
+          output({ ...syntheticIssue, state: "open", html_url: issueUrl });
+          break;
+        }
         if (positional.length !== 1 || target !== endpoint && target !== `${endpoint}/${fixtureReviewId}`) fail();
         const input = get("--input");
         const fields = opts.get("--field") ?? [];
