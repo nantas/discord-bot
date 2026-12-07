@@ -4,10 +4,10 @@ The Raw JSON drawer displays a redacted committed record and clears the rendered
 
 ## Sub-features
 
-- `raw-open` (`raw-drawer-open`) renders valid redacted JSON with a long unbroken value.
-- `raw-close` (`raw-drawer-closed`) restores focus, closes the drawer, and clears the body.
-- `raw-escape` (`raw-drawer-escape`) closes the drawer with the keyboard, clears the body, and returns focus to the opener.
-- `responsive-layout` (`callback-before-open`, `raw-drawer-open`) checks horizontal overflow and extra scrollbars in result cards.
+- `callback-before-open` — the Worker callback card is fully laid out at each viewport before the drawer opens; page width equals the viewport width and mounted result cards have no nested vertical scrolling.
+- `raw-drawer-open` — valid redacted JSON with a long unbroken value and no horizontal overflow in the panel or the JSON body.
+- `raw-drawer-closed` — `Close details` closes the drawer, clears the body, and returns focus to the opener.
+- `raw-drawer-escape` — Escape closes the drawer, clears the body, and returns focus to the opener as well.
 
 ## How to get to it (user POV)
 
@@ -24,7 +24,7 @@ Preconditions:
 - **Read the record.** Run `.agents/skills/verify-web-console/scripts/verify-web-console drive --feature raw-json-and-layout`. The open drawer renders valid JSON with the redacted summary `Worker callback [REDACTED]`, the redacted long value, no synthetic secret, and no digest. Its panel and JSON body have no horizontal overflow.
 - **Dismiss with the button.** `Close details` closes the drawer, clears the payload, and returns focus to the opener.
 - **Dismiss with the keyboard.** Reopening and pressing Escape closes the drawer, clears the payload, and returns focus to the opener as well.
-- **Compare widths.** Inspect the PNGs and `report.json` for 1440×900, 1024×768, and 390×844. Page width equals the viewport width and mounted result cards have no nested vertical scrolling.
+- **Compare widths.** Inspect the PNGs and `report.json` for 1440×900, 1024×768, and 390×844. Page width equals the viewport width and mounted result cards have no nested vertical scrolling at every checkpoint.
 
 ## Gotchas
 

@@ -5,17 +5,22 @@ description: "Drive the nantas/discord-bot local read-only Web Console over IPv4
 
 # Verify the Web Console
 
-Run the commands below from the `nantas/discord-bot` checkout root. Use Node.js 24 with the repository's dependencies installed (`npm ci` on a fresh checkout), an installed Google Chrome, and `lsof` on `PATH`. The driver needs Python 3.9 or newer with Playwright 1.49 or newer. `launch`, `doctor`, and `cleanup` do not import Playwright; `drive` does.
+Run the commands below from the `nantas/discord-bot` checkout root. Use Node.js 24 with the repository's dependencies installed (`npm ci` on a fresh checkout), an installed Google Chrome, and `lsof` on `PATH`. The driver needs Python 3.9 or newer whose `playwright.sync_api` imports and whose final `playwright` release is 1.49 or newer. `launch`, `doctor`, and `cleanup` do not import Playwright; `drive` does.
 
 ## Python and Playwright resolution
 
 `drive` resolves Playwright itself, so a system `python3` without the package still works out of the box:
 
-- When the active Python already imports `playwright>=1.49`, `drive` uses it directly.
-- Otherwise, when `uv` is on `PATH`, the script re-executes itself as `uv run --with 'playwright>=1.49' python3 <script> drive …`. The downloaded environment is cached and needs no browser install because the driver launches the installed Google Chrome through the `chrome` channel.
-- With neither local Playwright nor `uv`, `drive` and `doctor` print the failing resolution and exit nonzero. Install one of them: `python3 -m pip install 'playwright>=1.49'`, or install `uv` from <https://docs.astral.sh/uv/>.
+- The gate imports `from playwright.sync_api import sync_playwright` and reads the installed distribution version. Only a final release `>=1.49` passes; a pre-release such as `1.49.0rc1` or a partial installation whose sync API fails to import does not.
+- When the active Python passes, `drive` uses it directly.
+- Otherwise, when `uv` is on `PATH`, the script re-executes itself as `uv run --with 'playwright>=1.49' python3 <script> drive …`. The downloaded environment is cached and needs no browser install because the driver launches the installed Google Chrome.
+- With neither a usable local Playwright nor `uv`, `drive` and `doctor` print the failing resolution and exit nonzero. Install one of them: `python3 -m pip install 'playwright>=1.49'`, or install `uv` from <https://docs.astral.sh/uv/>.
 
 `doctor` prints which one applies, for example `playwright 1.65.3 via uv python …` or `playwright missing in system python …; drive re-runs with …`.
+
+## Google Chrome
+
+Doctor and Drive resolve one executable: the first existing and executable path among `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`, `/usr/bin/google-chrome`, `/usr/bin/google-chrome-stable`, and `google-chrome`, `google-chrome-stable`, `chrome` on `PATH`. Doctor requires it and prints it; Drive passes that exact path as `executable_path` with the `chrome` channel, so Doctor cannot pass on an executable that Drive would not launch.
 
 ## Launch
 
@@ -23,7 +28,7 @@ Run the commands below from the `nantas/discord-bot` checkout root. Use Node.js 
 .agents/skills/verify-web-console/scripts/verify-web-console launch
 ```
 
-`ready` prints the loopback URL, PID, git HEAD, and `state.json` path after `GET /` and the seeded snapshot succeed. The helper initializes fresh control-plane and Pi Durable SQLite databases, writes synthetic worker JSONL, and calls the checkout's `startWebConsole` and `renderWebConsolePage` with `requireViewerAuth: false` on `127.0.0.1` and port `0`. The native bot normally uses port 5432. This skill covers its default loopback mode. Optional `requireViewerAuth: true` remains covered by the HTTP suite in `web/web_console.test.ts`.
+`ready` prints the loopback URL, PID, git HEAD, and `state.json` path after `GET /` and the seeded snapshot succeed. The helper initializes fresh control-plane and Pi Durable SQLite databases, writes synthetic worker JSONL, and calls the checkout's `startWebConsole` and `renderWebConsolePage` with `requireViewerAuth: false` on `127.0.0.1` and port `0`. The fixture also writes `fixture.json`, the manifest of values the store derives (hashed approval IDs, Herdr fields, persisted and live ledger versions); Launch copies it into the receipt after checking the live snapshot against it. The native bot normally uses port 5432. This skill covers its default loopback mode. Optional `requireViewerAuth: true` remains covered by the HTTP suite in `web/web_console.test.ts`.
 
 The default private directory is unique to the current user and checkout. Set `VERIFY_DIR=/tmp/verify-web-console-review` in the environment of all four commands to select a separate instance when running concurrently from the same checkout. Launch requires an absent path. The resolved `VERIFY_DIR` must be disjoint from `/tmp/verify-web-console-artifacts` and its real path. Equality and ancestor or descendant relationships are rejected. All data, identities, and redaction inputs are synthetic. No bot, relay, or authenticated external session is needed.
 
@@ -37,12 +42,12 @@ Require `healthy`. Doctor matches the process identity and sole IPv4 loopback li
 
 After the `healthy` line, Doctor reports the runtime it resolved:
 
-- `python <version> <executable> …`: the interpreter and whether Playwright comes from it, from `uv`, or is still missing.
-- `chrome <path>`: the Google Chrome executable used for the browser journeys.
+- `python <version> <executable> …`: the interpreter and whether its `playwright.sync_api` imports at a final release `>=1.49`, or whether `drive` will re-run through `uv`, or that Playwright is missing.
+- `chrome <path>`: the executable Google Chrome that Doctor verified and Drive launches.
 - `lsof <path>`: the listener-ownership check used by Launch, Doctor, and Cleanup.
 - `fingerprint <count> files: …`: every source file in the launch fingerprint.
 
-Doctor exits nonzero when `lsof`, Google Chrome, or an available Playwright (local or through `uv`) is missing.
+Doctor exits nonzero when `lsof`, an executable Google Chrome, or a usable Playwright (local or through `uv`) is missing.
 
 ## Drive
 
@@ -51,7 +56,7 @@ Doctor exits nonzero when `lsof`, Google Chrome, or an available Playwright (loc
 .agents/skills/verify-web-console/scripts/verify-web-console drive --feature transactions-scene --artifacts /tmp/verify-web-console-proof-scene
 ```
 
-Read the [feature map](features/README.md) for exact feature IDs, user paths, checkpoint names, and assertions. Each journey starts with a fresh headless Chrome context at 1440×900, 1024×768, and 390×844. The helper runs Doctor before opening the recorded URL. It clicks named controls, follows in-console jumps and disclosures, and records local GETs from the real browser. GitHub and Discord links are checked in the DOM against their exact HTTPS targets and relationship attributes.
+Read the [feature map](features/README.md) for exact feature IDs, user paths, checkpoint names, and assertions. Each journey starts with a fresh headless Chrome context at 1440×900, 1024×768, and 390×844, launched from the executable Doctor reported. The helper runs Doctor before opening the recorded URL. It clicks named controls, follows in-console jumps and disclosures, and records local GETs from the real browser. GitHub and Discord links are checked in the DOM against their exact HTTPS targets and relationship attributes. Field-level assertions pair each label with the value from the launch receipt's fixture manifest.
 
 ## Evidence
 
@@ -72,6 +77,6 @@ Use the same `VERIFY_DIR` as Launch. Cleanup checks the PID and listener against
 ## Helpers
 
 - `scripts/verify-web-console` dispatches the four commands above. Run `.agents/skills/verify-web-console/scripts/verify-web-console --help` for the command list.
-- `scripts/serve-fixture.mjs` is the executable child invoked by Launch. Its invocation is `.agents/skills/verify-web-console/scripts/serve-fixture.mjs "$VERIFY_DIR"` with the private directory and lifecycle already managed by Launch. It seeds four transactions, delivery ACKs, leases, approvals, runner generations, three UTC hours, and one Beijing-window dialogue bucket from `bucket_schedule.ts`. Use Launch as the operator entry point.
+- `scripts/serve-fixture.mjs` is the executable child invoked by Launch. Its invocation is `.agents/skills/verify-web-console/scripts/serve-fixture.mjs "$VERIFY_DIR"` with the private directory and lifecycle already managed by Launch. It seeds four transactions, delivery ACKs, leases, approvals, runner generations, three UTC hours, one Beijing-window dialogue bucket from `bucket_schedule.ts`, and the `fixture.json` manifest. Use Launch as the operator entry point.
 
 Use `/maintain-verification-skill` to update the map and journeys as the console changes.

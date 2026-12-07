@@ -72,6 +72,21 @@ function seedEvents(stateDir) {
     }
     events.acknowledge(3);
 
+    // A replied approval followed by a pending one gives the Phase timeline approval and audit context.
+    now = time + 3000;
+    let comment = store.transaction(tx.transactionId);
+    const replied = store.openApproval(comment, "approval-comment-1", "pr-review", "Confirm the review scope", "maintainers",
+      comment.observed);
+    store.recordDecision(store.approval(replied.approvalId), { decision: "reply", actor: "fixture-approver", channel: "discord",
+      evidence: "fixture-evidence", reason: "Scope confirmed for the review." }, iso(time + 3000));
+    comment = store.transaction(tx.transactionId);
+    store.consume(comment, store.approval(replied.approvalId));
+    comment = store.transaction(tx.transactionId);
+    const pending = store.openApproval(comment, "approval-comment-2", "work", "Confirm comment scope", "maintainers", comment.observed);
+
+    // The hour's persisted ledger checkpoint is taken before the queued admission: two entries on the first screen.
+    const persistedLedger = store.ledger();
+
     // A fourth transaction waits for a slot so the queue filter and queue metadata render.
     const queueRef = { repository: { id: 43, fullName: "fixture/queue" },
       object: { kind: "pull_request", number: 7, headSha: "b".repeat(40) } };
@@ -86,31 +101,23 @@ function seedEvents(stateDir) {
         repository: queueRef.repository.fullName, object: queueRef.object,
         event: { deliveryId: "delivery-queue4", eventKey: "event-queue4", name: "pull_request", action: "synchronize" },
         role: "review", authorization: { source: "repository-policy", evidenceRef: "fixture-policy" } } };
-    now = time + 4000;
+    now = time + 5000;
     store.admit(queueIntent, join(stateDir, "worktree-queue"));
     events.db.prepare("UPDATE transactions SET queue_position = 2, queue_block_reason = 'slots_full' WHERE transactionId = ?")
       .run("queue4-fixture");
-
-    // A replied approval followed by a pending one gives the Phase timeline approval and audit context.
-    now = time + 5000;
-    let comment = store.transaction(tx.transactionId);
-    const replied = store.openApproval(comment, "approval-comment-1", "pr-review", "Confirm the review scope", "maintainers",
-      comment.observed);
-    store.recordDecision(store.approval(replied.approvalId), { decision: "reply", actor: "fixture-approver", channel: "discord",
-      evidence: "fixture-evidence", reason: "Scope confirmed for the review." }, iso(time + 5000));
-    comment = store.transaction(tx.transactionId);
-    store.consume(comment, store.approval(replied.approvalId));
-    comment = store.transaction(tx.transactionId);
-    store.openApproval(comment, "approval-comment-2", "work", "Confirm comment scope", "maintainers", comment.observed);
+    const liveLedger = store.ledger();
 
     // Live leases drive the execution slot stat, the stalled badge and the slot holder table.
     const lease = events.db.prepare(`INSERT INTO transaction_leases (transactionId, owner, generation, lease_until, heartbeat_at, counts_slot)
       VALUES (?, 'fixture-runner', ?, ?, ?, 1)`);
     lease.run(tx.transactionId, 2, time + 300_000, time);
     lease.run(initial.transactionId, 1, time + 300_000, time);
-    events.db.exec(`UPDATE transactions SET hc_state = 'live', hc_status = 'done', hc_turn = '3', hc_active_children = 0,
-      hc_finished_children = '["fixture-child"]', hc_observed_at = ${time}, last_progress_at = ${time - 60_000},
-      stalled_since = ${time - 120_000}, stall_reason = 'runner_unclosed_turn' WHERE transactionId = 'comment2-fixture'`);
+    const herdr = { hcState: "live", hcStatus: "done", hcTurn: "3", hcActiveChildren: 0, hcFinishedChildren: ["fixture-child"],
+      hcObservedAt: time, lastProgressAt: time - 60_000, stalledSince: time - 120_000, stallReason: "runner_unclosed_turn" };
+    events.db.prepare(`UPDATE transactions SET hc_state = ?, hc_status = ?, hc_turn = ?, hc_active_children = ?,
+      hc_finished_children = ?, hc_observed_at = ?, last_progress_at = ?, stalled_since = ?, stall_reason = ? WHERE transactionId = ?`)
+      .run(herdr.hcState, herdr.hcStatus, herdr.hcTurn, herdr.hcActiveChildren, JSON.stringify(herdr.hcFinishedChildren),
+        herdr.hcObservedAt, herdr.lastProgressAt, herdr.stalledSince, herdr.stallReason, tx.transactionId);
 
     // Two runner generations for one transaction so the session history table renders.
     const session = events.db.prepare(`INSERT INTO transaction_sessions (launch_key, transactionId, generation, role, sessionId, piSession,
@@ -140,17 +147,17 @@ function seedEvents(stateDir) {
     ];
     writeFileSync(join(sessionDir, `${tx.piSession}.jsonl`), transcript.map((record) => JSON.stringify(record) + "\n").join(""));
     events.db.prepare(`INSERT INTO transaction_effects (key, transactionId, kind, target, receipt, created_at, message_summary)
-      VALUES ('verify-discord', ?, 'discord-send', ?, ?, ?, 'Discord review update')`).run(tx.transactionId, channel, message, now + 1);
+      VALUES ('verify-discord', ?, 'discord-send', ?, ?, ?, 'Discord review update')`).run(tx.transactionId, channel, message, time + 6000);
     events.db.prepare("INSERT INTO discord_message_mappings (key, channel_id, message_id) VALUES ('verify-discord', ?, ?)").run(channel, message);
     events.db.prepare(`INSERT INTO callback_receipts VALUES (?, 'verify-callback', 'fixture-digest', 'review', ?, 2, ?, ?)`)
       .run(tx.transactionId, tx.sessionId, JSON.stringify({ phase: "等待确认", status: "waiting-human",
-        summary: `Worker callback ${fakeSecret}`, output: "spreadsheet-column-".repeat(75) }), now + 2);
+        summary: `Worker callback ${fakeSecret}`, output: "spreadsheet-column-".repeat(75) }), time + 6001);
     const heartbeat = events.db.prepare("INSERT INTO callback_receipts VALUES (?, ?, 'fixture-digest', 'review', ?, 1, ?, ?)");
     for (let index = 1; index <= 40; index++) {
       heartbeat.run(initial.transactionId, `verify-heartbeat-${index}`, initial.sessionId,
         JSON.stringify({ leaseUntil: time + index + 60_000, version: 1, phase: "独立审查", status: "running" }), time + index);
     }
-    events.db.prepare("INSERT INTO hourly_buckets VALUES (?, ?, ?, ?)").run(hour, 2, store.ledger().version, time);
+    events.db.prepare("INSERT INTO hourly_buckets VALUES (?, ?, ?, ?)").run(hour, 2, persistedLedger.version, time);
     events.db.prepare("INSERT INTO hourly_buckets VALUES (?, 3, 0, ?)").run("2026-01-01T02:00:00Z", time - 3600_000);
     events.db.prepare(`INSERT INTO dialogue_buckets (guild_id, parent_channel_id, scope_hash, utc_hour, conversation_id,
       allowed_repos_json, created_at, updated_at) VALUES (?, ?, ?, ?, 4, ?, ?, ?)`)
@@ -158,13 +165,25 @@ function seedEvents(stateDir) {
     events.queueBucketEntry({ key: "verify-ledger-only", category: "route", transactionId: null,
       eventTime: "2026-01-01T01:40:00Z", text: "Ledger-only routing decision.", repository: ref.repository.fullName,
       objectKind: ref.object.kind, objectNumber: ref.object.number });
-    return store.ledger();
+    // The manifest is the oracle for values the product derives, such as hashed approval IDs and ledger versions.
+    return { persistedLedger, manifest: {
+      approvals: {
+        replied: { approvalId: replied.approvalId, scope: "pr-review", approverGroup: "maintainers" },
+        pending: { approvalId: pending.approvalId, scope: "work", approverGroup: "maintainers", question: "Confirm comment scope" },
+        audit: { approvalId: replied.approvalId, outcome: "accepted", decision: "reply", evidence: "fixture-evidence" },
+      },
+      herdr,
+      ledger: {
+        persisted: { version: persistedLedger.version, transactions: persistedLedger.entries.map((entry) => entry.transactionId) },
+        live: { version: liveLedger.version, transactions: liveLedger.entries.map((entry) => entry.transactionId) },
+      },
+    } };
   } finally {
     events.close();
   }
 }
 
-async function seedConversations(statePath, ledger) {
+async function seedConversations(statePath, persistedLedger) {
   const storage = await openNodeSqliteStorage(statePath);
   await storage.close(BACKGROUND_CONTEXT);
   const db = new DatabaseSync(statePath);
@@ -181,7 +200,7 @@ async function seedConversations(statePath, ledger) {
     for (const [id, kind, key, scope, owner, body] of [
       [20, "fixture.startup", "startup-key", "conversation", 2, { mode: "observe", guide: "Inspect the persisted review." }],
       [21, "discord.session-conversation", `utc-hour:${hour}`, "session", 1, { id: 2 }],
-      [22, "discord.bucket-ledger", `utc-hour:${hour}`, "session", 1, ledger],
+      [22, "discord.bucket-ledger", `utc-hour:${hour}`, "session", 1, persistedLedger],
       [23, "discord.session-conversation", `utc-hour:${dialogueHour}`, "session", 1, { id: 4 }],
     ]) {
       document.run(id, JSON.stringify(kind), JSON.stringify(key), scope, owner);
@@ -195,10 +214,15 @@ async function seedConversations(statePath, ledger) {
 const [stateDir] = process.argv.slice(2);
 if (!stateDir || process.argv.length !== 3) throw new Error("serve-fixture requires the managed state directory");
 const statePath = join(stateDir, "discord-ask.sqlite3");
-await seedConversations(statePath, seedEvents(stateDir));
+const seeded = seedEvents(stateDir);
+await seedConversations(statePath, seeded.persistedLedger);
 const server = await startWebConsole({ host: "127.0.0.1", port: 0, stateDir, statePath, now: () => time,
   requireViewerAuth: false, viewerSecret: fakeSecret, discordGuildId: guild, renderPage: renderWebConsolePage });
 process.once("SIGTERM", () => { void server.close().then(() => process.exit(0)); });
-const pendingReady = join(stateDir, "ready.json.tmp");
-writeFileSync(pendingReady, JSON.stringify({ port: server.port }), { flag: "wx" });
-renameSync(pendingReady, join(stateDir, "ready.json"));
+function publish(name, value) {
+  const pending = join(stateDir, `${name}.tmp`);
+  writeFileSync(pending, JSON.stringify(value), { flag: "wx" });
+  renameSync(pending, join(stateDir, name));
+}
+publish("fixture.json", seeded.manifest);
+publish("ready.json", { port: server.port });
