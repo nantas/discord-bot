@@ -83,6 +83,12 @@ const vectors: Vector[] = [
   { name: "a marker in a resolved link text after an earlier comment", body: `${header()}\n\nBefore <!-- ok --> [b ${second}](/url)`, dwbonk: undefined, generic: hash },
   { name: "a backticked marker in the raw tail of a comment block", body: `${header()}\n\n<!-- ok --> \`${second}\``, dwbonk: undefined, generic: hash },
   { name: "a marker after short comments in the raw tail of a comment block", body: `${header()}\n\n<!-- ok --> <!----> <!---> ${second}`, dwbonk: undefined, generic: hash },
+  { name: "a marker in an empty-destination image description", body: `${header()}\n\n![alt ${second}]()`, dwbonk: hash, generic: hash },
+  { name: "a marker after a plain-text less-than in the raw tail of a comment block", body: `${header()}\n\n<!-- ok --> if 1 < 2 ${second}`, dwbonk: undefined, generic: hash },
+  { name: "a marker inside an HTML tag attribute in the raw tail of a comment block", body: `${header()}\n\n<!-- ok --> <span title="${second}">`, dwbonk: hash, generic: hash },
+  { name: "a marker inside a nested image within a link", body: `${header()}\n\n[![alt ${second}]()](/url)`, dwbonk: hash, generic: hash },
+  { name: "a marker inside an unclosed comment opener in text", body: `${header()}\n\nSee <!-- dwbonk-contract:v2`, dwbonk: hash, generic: hash },
+  { name: "a marker inside a script element in the raw tail of a comment block", body: `${header()}\n\n<!-- ok --> <script>${second}</script>`, dwbonk: hash, generic: hash },
 ];
 
 for (const { name, body, dwbonk, generic } of vectors) {
