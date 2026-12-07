@@ -433,15 +433,21 @@ esac
   assert.match(denied.stderr, /Operation not permitted|Permission denied/);
 });
 
-for (const missingPackage of [false, true]) {
-  test(`live-review without a host uv cache ${missingPackage ? "rejects missing locked packages" : "builds a dependency-free venv"}`,
+for (const [name, missingPackage, hostCacheIsFile] of [
+  ["without a host uv cache builds a dependency-free venv", false, false],
+  ["without a host uv cache rejects missing locked packages", true, false],
+  ["with a regular file as the host uv cache builds a dependency-free venv", false, true],
+] as const) {
+  test(`live-review ${name}`,
     { skip: process.platform !== "darwin" }, context => {
       const locateUv = spawnSync("/usr/bin/which", ["uv"], { encoding: "utf8" });
       if (locateUv.status !== 0) return context.skip("uv is unavailable");
       const uv = realpathSync(locateUv.stdout.trim());
       const root = realpathSync(temporary(context));
       const repoRoot = join(root, "repo");
-      const hostCache = join(root, "missing-host-cache");
+      const hostCache = join(root, "host-cache");
+      const cacheMarker = "synthetic host cache file";
+      if (hostCacheIsFile) writeFileSync(hostCache, cacheMarker);
       const env = { HOME: root, TMPDIR: root, UV_CACHE_DIR: join(root, "sandbox-cache"),
         UV_PROJECT_ENVIRONMENT: join(root, "venv"), PYTHONDONTWRITEBYTECODE: "1", UV_PYTHON_DOWNLOADS: "never" };
       mkdirSync(repoRoot);
@@ -482,7 +488,8 @@ wheels = [{ url = "https://example.test/synthetic_uncached_package-1.0.0-py3-non
         if (missingPackage) assert.throws(() => prepareLiveReviewEnvironment(root, repoRoot, env, uv), { status: 1 });
         else prepareLiveReviewEnvironment(root, repoRoot, env, uv);
         assert.equal(existsSync(join(env.UV_PROJECT_ENVIRONMENT, "pyvenv.cfg")), !missingPackage);
-        assert.equal(existsSync(hostCache), false);
+        if (hostCacheIsFile) assert.equal(readFileSync(hostCache, "utf8"), cacheMarker);
+        else assert.equal(existsSync(hostCache), false);
         assert.equal(existsSync(env.UV_CACHE_DIR), false);
       } finally {
         if (hostCacheBefore === undefined) delete process.env.UV_CACHE_DIR;
@@ -623,9 +630,9 @@ for (const [decision, failure] of [["approve", undefined], ["reject", undefined]
                   if (decision === "approve") assert.equal(receipt, url);
                   await phase({ status: "running", effect: { ...effect, receipt } });
                 }
-                const evidenceUrl = decision === "approve" || failure === "issue URL" ? url : `https://github.com/${repository}/pull/1`;
-                await phase({ status: "completed", handoff: { summary: `Draft ${decision === "approve" ? "approved" : "rejected"}`,
-                  evidence: [{ label: "Fixture evidence", url: evidenceUrl }] } });
+                const evidence = [{ label: "Triage documentation", url: `https://github.com/${repository}/blob/main/docs/issues/triage.md` }];
+                if (decision === "approve" || failure === "issue URL") evidence.push({ label: "Fixture Issue", url });
+                await phase({ status: "completed", handoff: { summary: `Draft ${decision === "approve" ? "approved" : "rejected"}`, evidence } });
               } catch (error) {
                 deliveryError = error;
                 throw error;

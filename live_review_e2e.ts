@@ -209,7 +209,7 @@ export function prepareLiveReviewEnvironment(root: string, repoRoot: string,
   mkdirSync(env.UV_CACHE_DIR, { mode: 0o700 });
   try {
     const readableDirs: string[] = [];
-    if (hostCache) {
+    if (hostCache && lstatSync(hostCache, { throwIfNoEntry: false })?.isDirectory()) {
       // uv updates bookkeeping offline. Keep metadata private and read cached wheel contents in place.
       for (const entry of readdirSync(hostCache, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
@@ -240,7 +240,8 @@ export function prepareLiveReviewEnvironment(root: string, repoRoot: string,
       if (!lstatSync(hostPythonDir, { throwIfNoEntry: false })?.isDirectory()) throw firstError;
       sync([...readableDirs, hostPythonDir], ["--python-preference", "only-managed"], { ...syncEnv, UV_PYTHON_INSTALL_DIR: hostPythonDir });
       const interpreter = realpathSync(join(env.UV_PROJECT_ENVIRONMENT, "bin", "python"));
-      return interpreter.startsWith(`${hostPythonDir}/`) ? [dirname(dirname(interpreter))] : [];
+      const runtimeDir = dirname(dirname(interpreter));
+      return interpreter.startsWith(`${hostPythonDir}/`) && (runtimeDir === hostPythonDir || runtimeDir.startsWith(`${hostPythonDir}/`)) ? [runtimeDir] : [];
     }
   } finally { rmSync(env.UV_CACHE_DIR, { recursive: true }); }
 }
@@ -698,11 +699,12 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
           assert.ok(approval?.receipt?.decision === decision && ack?.receipt, "missing acknowledged issue-create decision");
           const creates = gh.filter(call => call.command === "issue create");
           const origins = runtime.store.issueOrigins({ originTxId: transactionId });
+          const issueUrl = (url: string | undefined) => Boolean(url && /^https:\/\/github\.com\/[A-Za-z\d_.-]+\/[A-Za-z\d_.-]+\/issues\/[1-9]\d*(?:[/?#]|$)/i.test(url));
+          const urls = new Set(handoff.handoff.evidence?.flatMap(item => issueUrl(item.url) ? [item.url] : []));
           if (decision === "approve") {
             const url = `https://github.com/${workflow.repository}/issues/${createdIssue}`;
             const effect = runtime.store.effect(`work:${transactionId}:issue-create:${approval.approvalId}`);
             assert.ok(creates.length === 1 && creates[0].outcome === "ok" && effect?.receipt === url, "missing unique issue creation or settled receipt");
-            const urls = new Set(handoff.handoff.evidence?.flatMap(item => item.url?.includes("/issues/") ? [item.url] : []));
             assert.ok(urls.size === 1 && urls.has(url), "missing uniquely attributable Issue URL in completion evidence");
             assert.ok(origins.length === 1 && origins[0].approvalId === approval.approvalId &&
               origins[0].targetRepository === workflow.repository && origins[0].issueNumber === createdIssue, "missing persisted issue origin link");
@@ -710,7 +712,6 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
             assert.ok(!creates.length && !origins.length, "a rejected draft attempted issue creation or persisted an origin link");
             assert.ok(!runtime.store.effect(`work:${transactionId}:issue-create:${approval.approvalId}`),
               "a rejected draft recorded an issue-create write effect");
-            const urls = new Set(handoff.handoff.evidence?.flatMap(item => item.url?.includes("/issues/") ? [item.url] : []));
             assert.equal(urls.size, 0, "a rejected draft included an Issue URL in completion evidence");
           }
           return { ...result, decision, issueCreates: creates.length, issueOriginLinks: origins.length };
