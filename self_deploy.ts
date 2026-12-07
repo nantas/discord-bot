@@ -1,9 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
-import { linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { ButtonInteraction, ChatInputCommandInteraction, RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import type { readNativeConfig } from "./native_config.ts";
 import { guardHumanText, truncateStructuredMarkdown } from "./human_text_guard.ts";
+import { readRuntimeRelease, releaseIdPattern } from "./runtime_release.ts";
+import { acquirePidLock, isPidLockHeld } from "./pid_lock.ts";
 // @ts-expect-error The standalone rollout CLI uses native ESM JavaScript.
 import { command, isLaunchAgentLabel, redact } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 
@@ -15,12 +17,26 @@ const timeoutMessage = "部署等待超时，请人工核对 LaunchAgent 状态�
 const corruptJobMessage = "部署任务文件损坏或无法读取，请人工核对状态目录。";
 type DeployDiagnostic = (message: string) => void;
 
+type DeployRecovery = { autoRolledBack: true; restoredRelease: string; rollbackHealthy: boolean };
+
+export function validDeployRecovery(value: unknown): value is DeployRecovery {
+  if (!value || typeof value !== "object") return false;
+  const { autoRolledBack, restoredRelease, rollbackHealthy } = value as Partial<DeployRecovery>;
+  return autoRolledBack === true && typeof rollbackHealthy === "boolean" && typeof restoredRelease === "string" &&
+    restoredRelease.length <= 255 && releaseIdPattern.exec(restoredRelease)?.[0] === restoredRelease;
+}
+
+export function describeDeployRecovery(recovery: DeployRecovery) {
+  return `已自动回切至 ${recovery.restoredRelease}${recovery.rollbackHealthy ? " 并通过健康核验" : "（恢复健康尚未确认）"}`;
+}
+
 export type DeployJob = {
   id: string;
   status: "queued" | "running" | "succeeded" | "failed";
   notified: boolean;
   baseUrl: string;
   repoPath: string;
+  deployRoot?: string;
   launchAgentLabel: string;
   stdoutLog?: string;
   stderrLog?: string;
@@ -39,6 +55,7 @@ export type DeployJob = {
   previousPid?: number;
   newPid?: number;
   ranNpmCi?: boolean;
+  recovery?: DeployRecovery;
   error?: string;
   notificationAttempted?: boolean;
 };
@@ -62,13 +79,15 @@ function validDiscordId(value: unknown): value is string {
 }
 
 function validPath(value: unknown): value is string {
-  return typeof value === "string" && isAbsolute(value) && !value.includes("\0");
+  return typeof value === "string" && isAbsolute(value) && !value.includes("\0") && !value.split("/").includes("..");
 }
 
 function validJob(job: DeployJob, id: string) {
   if (job?.id !== id || !validDiscordId(job.channelId) || typeof job.notified !== "boolean" ||
     (job.notificationAttempted !== undefined && typeof job.notificationAttempted !== "boolean") ||
     (job.error !== undefined && typeof job.error !== "string") || !validTimestamp(job.createdAt) ||
+    (job.deployRoot !== undefined && !validPath(job.deployRoot)) ||
+    (job.recovery !== undefined && !validDeployRecovery(job.recovery)) ||
     !Number.isSafeInteger(job.timeoutSec) || job.timeoutSec < 30 || job.timeoutSec > 1800) return false;
 
   switch (job.status) {
@@ -119,44 +138,6 @@ function writeRecord(path: string, value: unknown) {
   finally { rmSync(temp, { force: true }); }
 }
 
-function lockOwner(path: string): number | undefined {
-  try {
-    const pid = Number(readFileSync(path, "utf8"));
-    // An empty lock may belong to a process still completing its exclusive write.
-    return Number.isSafeInteger(pid) && pid > 0 ? pid : 0;
-  } catch (error) { if (!isMissing(error)) throw error; }
-}
-
-function pidLive(pid: number) {
-  if (pid === 0) return true;
-  try { process.kill(pid, 0); return true; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
-}
-
-function acquireLock(path: string, pid: number): (() => void) | undefined {
-  // Publish a complete PID record atomically so an interrupted write cannot leave an empty lock.
-  const attempt = `${path}.${randomBytes(8).toString("hex")}.tmp`;
-  writeFileSync(attempt, `${pid}\n`, { flag: "wx", mode: 0o600 });
-  try {
-    for (;;) {
-      try {
-        linkSync(attempt, path);
-        return () => unlinkSync(path);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      }
-      const owner = lockOwner(path);
-      if (owner === undefined) continue;
-      if (pidLive(owner)) return;
-      // Serialize reaping of this stale PID. A contender rechecks the installed lock.
-      const releaseRecovery = acquireLock(`${path}.stale-${owner}`, pid);
-      if (!releaseRecovery) return;
-      try { if (lockOwner(path) === owner) unlinkSync(path); }
-      finally { releaseRecovery(); }
-    }
-  } finally { unlinkSync(attempt); }
-}
-
 export function openSelfDeployState(stateDir: string) {
   const root = privateDirectory(join(stateDir, "self-deploy"));
   const jobs = privateDirectory(join(root, "jobs"));
@@ -200,12 +181,9 @@ export function openSelfDeployState(stateDir: string) {
       catch (error) { if (!isMissing(error)) throw error; }
     },
     writePending: (entry: Pending) => writeRecord(pendingPath(entry.id), entry),
-    acquireHelper: (pid: number) => acquireLock(helperLock, pid),
-    helperLive() {
-      const owner = lockOwner(helperLock);
-      return owner !== undefined && pidLive(owner);
-    },
-    lockJobs: () => acquireLock(join(root, "jobs.lock"), process.pid),
+    acquireHelper: (pid: number) => acquirePidLock(helperLock, pid),
+    helperLive: () => isPidLockHeld(helperLock),
+    lockJobs: () => acquirePidLock(join(root, "jobs.lock")),
   };
 }
 
@@ -217,12 +195,17 @@ export function deployJobDeadline(job: DeployJob) {
   return job.createdAt + (job.timeoutSec + 60) * 1000;
 }
 
+export function deployRecoveryDeadline(job: DeployJob) {
+  return deployJobDeadline(job) + 45_000;
+}
+
 export function deployJobTimedOut(job: DeployJob, now: number) {
   return now >= deployJobDeadline(job);
 }
 
 export function timeoutDeployJob(job: DeployJob, now: number): DeployJob {
-  return { ...job, status: "failed", finishedAt: now, error: timeoutMessage, notified: false };
+  const error = job.recovery ? `部署等待超时，${describeDeployRecovery(job.recovery)}` : timeoutMessage;
+  return { ...job, status: "failed", finishedAt: now, error, notified: false };
 }
 
 type DeployState = ReturnType<typeof openSelfDeployState>;
@@ -248,6 +231,8 @@ export function createSelfDeployMonitor({ state, signal, send, find, now = Date.
   let rerun = false;
   const clear = () => { clearTimeout(timer); timer = undefined; };
   signal.addEventListener("abort", clear, { once: true });
+  const awaitingResult = (job: DeployJob, time: number) => deployJobActive(job) && (!deployJobTimedOut(job, time) ||
+    (job.status === "running" && time < deployRecoveryDeadline(job) && state.helperLive()));
 
   const scan = async () => {
     clear();
@@ -258,7 +243,7 @@ export function createSelfDeployMonitor({ state, signal, send, find, now = Date.
     try {
       for (let job of state.jobs(onError)) {
         if (signal.aborted) break;
-        if (deployJobActive(job) && !deployJobTimedOut(job, now())) { retry = true; continue; }
+        if (awaitingResult(job, now())) { retry = true; continue; }
         if (job.notified) continue;
         const unlock = state.lockJobs();
         if (!unlock) { retry = true; continue; }
@@ -266,6 +251,7 @@ export function createSelfDeployMonitor({ state, signal, send, find, now = Date.
         try {
           const current = state.readJob(job.id, onError);
           if (!current || current.notified) continue;
+          if (awaitingResult(current, now())) { retry = true; continue; }
           job = current;
           if (deployJobActive(job)) job = timeoutDeployJob(job, now());
           attempted = job.notificationAttempted === true;
@@ -277,7 +263,9 @@ export function createSelfDeployMonitor({ state, signal, send, find, now = Date.
           if (!existing) {
             const outcome = job.status === "succeeded"
               ? `部署成功，提交 ${job.deployedSha}，PID ${job.previousPid} → ${job.newPid}，${job.ranNpmCi ? "已运行" : "跳过"} npm ci。`
-              : `部署失败，${safeDeployDetail(job.error ?? "", redactSecrets, 300) ?? "请检查 LaunchAgent 与本机日志。"}`;
+              : `部署失败，${safeDeployDetail(job.error ?? "", redactSecrets, 300) ??
+                (job.recovery && safeDeployDetail(`${describeDeployRecovery(job.recovery)}。`, redactSecrets, 300)) ??
+                "请检查 LaunchAgent 与本机日志。"}`;
             await send(job.channelId, { content: `${outcome}\n-# ${marker}`, allowed_mentions: { parse: [] },
               nonce: marker, enforce_nonce: true }, signal);
           }
@@ -316,14 +304,16 @@ async function kickstart(label: string) {
 }
 
 export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, find, now = Date.now,
-  gitRun = git, startHelper = kickstart, randomId = () => randomBytes(6).toString("hex"),
+  gitRun = git, readRelease = readRuntimeRelease, startHelper = kickstart, randomId = () => randomBytes(6).toString("hex"),
   redactSecrets = redactText, onError }: {
   instance: Instance; stateDir: string; baseUrl: string; signal: AbortSignal;
   send: SendReceipt; find?: FindReceipt; now?: () => number; gitRun?: Git;
-  startHelper?: (label: string) => Promise<void>; randomId?: () => string; redactSecrets?: Redact; onError?: DeployDiagnostic;
+  readRelease?: typeof readRuntimeRelease; startHelper?: (label: string) => Promise<void>;
+  randomId?: () => string; redactSecrets?: Redact; onError?: DeployDiagnostic;
 }) {
   const config = instance.selfDeploy;
   if (!config) return;
+  const runtime = readRelease();
   if (!isLaunchAgentLabel(config.launchAgentLabel) || !isLaunchAgentLabel(config.helperLabel)) {
     throw new Error("部署 LaunchAgent 标签无效");
   }
@@ -354,22 +344,20 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
       if (await run(["rev-parse", "--show-toplevel"]) !== config.repoPath) {
         await i.editReply("部署路径必须是仓库根目录。"); return;
       }
-      if (await run(["rev-parse", "--abbrev-ref", "HEAD"]) !== "main") {
-        await i.editReply("部署仓库必须在 main 分支。"); return;
+      if (runtime.mode === "invalid") {
+        await i.editReply("运行中的发布清单无效，请人工核对服务版本。"); return;
       }
-      if (await run(["status", "--porcelain", "--untracked-files=all"])) {
-        await i.editReply("部署仓库存在未提交变更。"); return;
-      }
-      await run(["fetch", "origin", "main"], 120_000);
-      const currentSha = await run(["rev-parse", "--verify", "HEAD"]);
-      const targetSha = await run(["rev-parse", "--verify", "FETCH_HEAD"]);
+      const remoteMain = "refs/remotes/origin/main";
+      await run(["fetch", "--no-auto-maintenance", "--no-write-fetch-head", "origin", `+refs/heads/main:${remoteMain}`], 120_000);
+      const currentSha = runtime.mode === "dist" ? runtime.sha : await run(["rev-parse", "--verify", "HEAD"]);
+      const targetSha = await run(["rev-parse", "--verify", `${remoteMain}^{commit}`]);
       if (!deploySha.test(currentSha) || !deploySha.test(targetSha)) throw new Error("无法解析部署提交");
       const range = `${currentSha}...${targetSha}`;
       const counts = /^(\d+)\s+(\d+)$/.exec(await run(["rev-list", "--left-right", "--count", range]));
       if (!counts) throw new Error("无法解析提交数量");
       const ahead = Number(counts[1]);
       const behind = Number(counts[2]);
-      if (ahead) { await i.editReply("本地 main 无法快进到 origin/main。"); return; }
+      if (ahead) { await i.editReply("运行中的提交无法快进到 origin/main。"); return; }
       if (!behind) { await i.editReply(`当前已是最新提交 ${currentSha}，无需部署。`); return; }
       const subjects = (await run(["log", "-10", "--format=%h %s", `${currentSha}..${targetSha}`])).split("\n")
         .slice(0, 10).map(line => truncateStructuredMarkdown(escapeMarkdown(safeDeployDetail(line, redactSecrets, 140) ?? "提交说明已省略。"), 140, "…"));
@@ -413,7 +401,7 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
     try {
       existing = busy();
       if (!existing) {
-        job = { ...pending, status: "queued", notified: false, baseUrl, repoPath: config.repoPath,
+        job = { ...pending, status: "queued", notified: false, baseUrl, repoPath: config.repoPath, deployRoot: config.deployRoot,
           launchAgentLabel: config.launchAgentLabel, stdoutLog: config.stdoutLog, stderrLog: config.stderrLog,
           preRestartTypecheck: config.preRestartTypecheck ?? true, confirmedBy: i.user.id, createdAt: now(),
           timeoutSec: config.timeoutSec ?? 300 };
