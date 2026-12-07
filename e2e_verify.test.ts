@@ -10,7 +10,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { stableKey } from "./event_router.ts";
 import { cleanupLiveReviewTerminals, fakeIssueApproval, liveReviewProfile, prepareLiveReviewEnvironment, runLiveReview, runLiveScenario,
   LiveReviewError, trackLiveCallbackStatuses, verifyLiveIssueInspection } from "./live_review_e2e.ts";
-import { fixtureIssue, fixturePr, fixtureReviewId, issueCanary, issueContentHash, issueTitle, readFakeGitHub } from "./live_review_gh.ts";
+import { createdIssue, fixtureIssue, fixturePr, fixtureReviewId, issueCanary, issueContentHash, issueTitle, readFakeGitHub } from "./live_review_gh.ts";
+import type { DurableRunner } from "./durable_runner.ts";
 import type { Approval } from "./durable_store.ts";
 import test, { type TestContext } from "node:test";
 // @ts-expect-error The standalone CLI uses native ESM JavaScript.
@@ -323,21 +324,130 @@ mkdir "$UV_PROJECT_ENVIRONMENT"
 touch "$UV_PROJECT_ENVIRONMENT/installed"
 `, { mode: 0o700 });
   const env = { UV_CACHE_DIR: join(root, "uv-cache"), UV_PROJECT_ENVIRONMENT: join(root, "venv"), PYTHONDONTWRITEBYTECODE: "1" };
-  prepareLiveReviewEnvironment(root, repoRoot, env, uv);
+  assert.deepEqual(prepareLiveReviewEnvironment(root, repoRoot, env, uv), []);
   assert.deepEqual(readdirSync(env.UV_PROJECT_ENVIRONMENT), ["installed"]);
   assert.equal(readFileSync(marker, "utf8"), "synthetic local marker");
   assert.equal(existsSync(env.UV_CACHE_DIR), false);
 });
 
-for (const missingPackage of [false, true]) {
-  test(`live-review without a host uv cache ${missingPackage ? "rejects missing locked packages" : "builds a dependency-free venv"}`,
+test("offline uv sync copies versioned metadata and can only read selected host cache directories", { skip: process.platform !== "darwin" }, context => {
+  const fixture = realpathSync(temporary(context));
+  const root = join(fixture, "sandbox");
+  const hostCache = join(fixture, "host-cache");
+  mkdirSync(root);
+  const versions = ["archive-v0", "archive-v1", "wheels-v6", "simple-v20", "sdists-v9", "wheels-v5", "simple-v19"];
+  const ignored = ["interpreter-v4", "environments-v2", "builds-v0", ".tmp123", "archive-v1-extra", "wheels-vx"];
+  for (const name of [...versions, ...ignored]) {
+    const directory = join(hostCache, name);
+    mkdirSync(join(directory, "nested"), { recursive: true });
+    writeFileSync(join(directory, "marker"), name);
+    writeFileSync(join(directory, "nested", "Settings.Private.JSON"), "synthetic excluded settings");
+  }
+  writeFileSync(join(hostCache, ".lock"), "synthetic lock");
+  writeFileSync(join(hostCache, "simple-v42"), "synthetic unexpected file");
+  symlinkSync("interpreter-v4", join(hostCache, "archive-v42"));
+  symlinkSync("wheels-v6", join(hostCache, "wheels-v42"));
+  symlinkSync("../marker", join(hostCache, "wheels-v6", "nested", "link"));
+
+  const uv = join(root, "uv");
+  writeFileSync(uv, `#!/bin/sh
+set -eu
+if [ "$1 $2 $3" = '--no-config cache dir' ]; then printf '%s\\n' "$PWD/../host-cache"; exit; fi
+[ "$1 $2 $3" = 'sync --locked --offline' ]
+host="$(dirname "$PWD")/host-cache"
+cache="$UV_CACHE_DIR"
+for name in archive-v0 archive-v1; do
+  [ "$(readlink "$cache/$name")" = "$host/$name" ]
+  [ "$(cat "$cache/$name/marker")" = "$name" ]
+  [ "$(cat "$host/$name/marker")" = "$name" ]
+done
+for name in wheels-v6 simple-v20 sdists-v9 wheels-v5 simple-v19; do
+  [ -d "$cache/$name" ] && [ ! -L "$cache/$name" ] || exit 1
+  [ "$(cat "$cache/$name/marker")" = "$name" ]
+  [ ! -e "$cache/$name/nested/Settings.Private.JSON" ]
+done
+[ "$(readlink "$cache/wheels-v6/nested/link")" = '../marker' ]
+for name in interpreter-v4 environments-v2 builds-v0 .tmp123 archive-v1-extra wheels-vx archive-v42 wheels-v42 .lock simple-v42; do
+  [ ! -e "$cache/$name" ] && [ ! -L "$cache/$name" ] || exit 1
+done
+for name in interpreter-v4 environments-v2 builds-v0 .tmp123 wheels-v6 archive-v42 archive-v1-extra; do
+  if cat "$host/$name/marker" >/dev/null 2>&1; then exit 1; fi
+done
+`, { mode: 0o700 });
+  const env = { UV_CACHE_DIR: join(root, "uv-cache"), UV_PROJECT_ENVIRONMENT: join(root, "venv") };
+  assert.deepEqual(prepareLiveReviewEnvironment(root, root, env, uv), []);
+  assert.equal(existsSync(env.UV_CACHE_DIR), false);
+});
+
+test("offline uv sync retries with managed Python and grants the runner only the selected runtime", { skip: process.platform !== "darwin" }, context => {
+  const fixture = realpathSync(temporary(context));
+  const root = join(fixture, "sandbox");
+  const hostPythonDir = join(fixture, "managed-python");
+  const selected = join(hostPythonDir, "cpython-3.13");
+  const other = join(hostPythonDir, "cpython-3.12");
+  const unrelated = join(fixture, "unrelated");
+  const interpreter = join(selected, "bin", "python3.13");
+  mkdirSync(root);
+  mkdirSync(dirname(interpreter), { recursive: true });
+  mkdirSync(other);
+  mkdirSync(unrelated);
+  symlinkSync(hostPythonDir, join(fixture, "managed-link"));
+  writeFileSync(interpreter, "#!/bin/sh\nprintf 'selected Python runtime\\n'\n", { mode: 0o700 });
+  writeFileSync(join(other, "marker"), "other Python runtime");
+  writeFileSync(join(unrelated, "marker"), "unrelated host file");
+
+  const uv = join(root, "uv");
+  writeFileSync(uv, `#!/bin/sh
+set -eu
+case "$*" in
+  '--no-config cache dir') printf '%s\\n' "$PWD/missing-cache"; exit ;;
+  '--no-config python dir')
+    [ -f "$PWD/first-attempt" ]
+    [ ! -e "$PWD/venv" ]
+    printf '%s\\n' "$PWD/../managed-link"; exit ;;
+  'sync --locked --offline --no-install-project --no-progress --no-managed-python --link-mode copy')
+    mkdir "$UV_PROJECT_ENVIRONMENT"
+    touch "$UV_PROJECT_ENVIRONMENT/partial" "$PWD/first-attempt"
+    exit 1 ;;
+  'sync --locked --offline --no-install-project --no-progress --python-preference only-managed --link-mode copy')
+    [ ! -e "$UV_PROJECT_ENVIRONMENT" ]
+    [ "$UV_PYTHON_INSTALL_DIR" = "$(dirname "$PWD")/managed-python" ]
+    python="$UV_PYTHON_INSTALL_DIR/cpython-3.13/bin/python3.13"
+    [ "$("$python")" = 'selected Python runtime' ]
+    if cat "$PWD/../unrelated/marker" >/dev/null 2>&1; then exit 1; fi
+    mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
+    ln -s "$python" "$UV_PROJECT_ENVIRONMENT/bin/python" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  const env = { UV_CACHE_DIR: join(root, "uv-cache"), UV_PROJECT_ENVIRONMENT: join(root, "venv") };
+  const readableDirs = prepareLiveReviewEnvironment(root, root, env, uv);
+  assert.deepEqual(readableDirs, [selected]);
+  assert.equal(existsSync(join(env.UV_PROJECT_ENVIRONMENT, "partial")), false);
+  assert.equal(existsSync(env.UV_CACHE_DIR), false);
+  const args = ["-p", liveReviewProfile(root, [], readableDirs)];
+  assert.equal(execFileSync("/usr/bin/sandbox-exec", [...args, join(env.UV_PROJECT_ENVIRONMENT, "bin", "python")], { encoding: "utf8" }),
+    "selected Python runtime\n");
+  const denied = spawnSync("/usr/bin/sandbox-exec", [...args, "/bin/cat", join(other, "marker")], { encoding: "utf8" });
+  assert.equal(denied.status, 1);
+  assert.match(denied.stderr, /Operation not permitted|Permission denied/);
+});
+
+for (const [name, missingPackage, hostCacheIsFile] of [
+  ["without a host uv cache builds a dependency-free venv", false, false],
+  ["without a host uv cache rejects missing locked packages", true, false],
+  ["with a regular file as the host uv cache builds a dependency-free venv", false, true],
+] as const) {
+  test(`live-review ${name}`,
     { skip: process.platform !== "darwin" }, context => {
       const locateUv = spawnSync("/usr/bin/which", ["uv"], { encoding: "utf8" });
       if (locateUv.status !== 0) return context.skip("uv is unavailable");
       const uv = realpathSync(locateUv.stdout.trim());
       const root = realpathSync(temporary(context));
       const repoRoot = join(root, "repo");
-      const hostCache = join(root, "missing-host-cache");
+      const hostCache = join(root, "host-cache");
+      const cacheMarker = "synthetic host cache file";
+      if (hostCacheIsFile) writeFileSync(hostCache, cacheMarker);
       const env = { HOME: root, TMPDIR: root, UV_CACHE_DIR: join(root, "sandbox-cache"),
         UV_PROJECT_ENVIRONMENT: join(root, "venv"), PYTHONDONTWRITEBYTECODE: "1", UV_PYTHON_DOWNLOADS: "never" };
       mkdirSync(repoRoot);
@@ -371,16 +481,21 @@ wheels = [{ url = "https://example.test/synthetic_uncached_package-1.0.0-py3-non
         cwd: repoRoot, env: { ...env, PATH: process.env.PATH, UV_CACHE_DIR: join(root, "seed-cache") }, stdio: "ignore", timeout: 5_000,
       });
       const hostCacheBefore = process.env.UV_CACHE_DIR;
+      const pythonDirBefore = process.env.UV_PYTHON_INSTALL_DIR;
       process.env.UV_CACHE_DIR = hostCache;
+      process.env.UV_PYTHON_INSTALL_DIR = join(root, "missing-managed-python");
       try {
         if (missingPackage) assert.throws(() => prepareLiveReviewEnvironment(root, repoRoot, env, uv), { status: 1 });
         else prepareLiveReviewEnvironment(root, repoRoot, env, uv);
-        assert.ok(existsSync(join(env.UV_PROJECT_ENVIRONMENT, "pyvenv.cfg")));
-        assert.equal(existsSync(hostCache), false);
+        assert.equal(existsSync(join(env.UV_PROJECT_ENVIRONMENT, "pyvenv.cfg")), !missingPackage);
+        if (hostCacheIsFile) assert.equal(readFileSync(hostCache, "utf8"), cacheMarker);
+        else assert.equal(existsSync(hostCache), false);
         assert.equal(existsSync(env.UV_CACHE_DIR), false);
       } finally {
         if (hostCacheBefore === undefined) delete process.env.UV_CACHE_DIR;
         else process.env.UV_CACHE_DIR = hostCacheBefore;
+        if (pythonDirBefore === undefined) delete process.env.UV_PYTHON_INSTALL_DIR;
+        else process.env.UV_PYTHON_INSTALL_DIR = pythonDirBefore;
       }
     });
 }
@@ -446,6 +561,99 @@ test("fake issue approval verifies the draft hash and records one configured dec
     assert.equal(controller.decided, undefined);
   }
 });
+
+for (const [decision, failure] of [["approve", undefined], ["reject", undefined], ["reject", "issue URL"], ["reject", "write effect"]] as const) {
+  test(`live-issue-create ${decision} ${failure ? `fails with a recorded ${failure}` : "completes with the expected evidence"}`,
+    { skip: process.platform !== "darwin" }, async context => {
+      const f = onboardingFixture(context);
+      const parent = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-issue-create-test-"));
+      context.after(() => rmSync(parent, { recursive: true, force: true }));
+      const repository = f.config.repository;
+      const draft = { title: issueTitle, body: issueCanary };
+      const url = `https://github.com/${repository}/issues/${createdIssue}`;
+      let launch: Parameters<DurableRunner["start"]>[0];
+      let propose: Promise<void> | undefined;
+      let deliveryError: unknown;
+      let requestNumber = 0;
+      const run = runLiveScenario("issue-create", {
+        workflowPath: f.workflowPath, sandboxParent: parent, decision, model: "magpie/group/workhorse", timeoutSeconds: 4,
+        async cleanup() {
+          await propose;
+          if (deliveryError) throw deliveryError;
+        },
+        runnerFactory(box, model) {
+          async function request(scope: string, data = {}) {
+            const { tx, callbackUrl, token } = launch;
+            const response = await fetch(`${callbackUrl}/v1/callbacks/${scope}`, { method: "POST", signal: AbortSignal.timeout(1_500),
+              headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+              body: JSON.stringify({ requestId: `issue-test-${++requestNumber}`, transactionId: tx.transactionId, sessionId: tx.sessionId,
+                generation: tx.generation, role: tx.role, ...data }) });
+            const result = await response.json();
+            assert.equal(response.status, 200, JSON.stringify(result));
+            return result;
+          }
+          async function phase(fields: object) {
+            const { version } = await request("heartbeat");
+            await request("phase", { version, phase: "issue-publication", summary: "Synthetic issue publication", ...fields });
+          }
+          return {
+            async start(input) {
+              launch = input;
+              if (!propose) {
+                const { tx } = input;
+                const sessionDir = join(box.stateDir, "worker-sessions", stableKey("worker-session", tx.transactionId));
+                mkdirSync(sessionDir, { recursive: true });
+                const session = [{ type: "session", id: tx.piSession, cwd: tx.workspace, timestamp: box.state.updatedAt },
+                  { type: "model_change", provider: "magpie", modelId: model.slice("magpie/".length) }];
+                writeFileSync(join(sessionDir, `${tx.piSession}.jsonl`), session.map(item => JSON.stringify(item)).join("\n") + "\n");
+                // Let the runtime commit the runner binding before making a callback.
+                propose = delay(25).then(async () => {
+                  await request("approvals", { scope: "issue-create", targetRepository: repository, draft, handoff: { summary: "Proposed fixture" } });
+                });
+                void propose.catch(() => {});
+              }
+              return { terminal: "t999" };
+            },
+            inspect: async () => "live", sessionExists: async () => true, find: async () => "absent",
+            async send(_terminal, message) {
+              try {
+                const approval = JSON.parse(message);
+                assert.equal(approval.type, "approval-decision");
+                assert.equal(approval.receipt.decision, decision);
+                await request("deliveries/ack", { approvalRequestId: approval.requestId });
+                if (decision === "approve" || failure === "write effect") {
+                  const effect = { key: `work:${launch.tx.transactionId}:issue-create:${approval.approvalId}`, target: repository };
+                  await phase({ status: "running", effect });
+                  const receipt = decision === "approve" ? execFileSync(box.gh, ["issue", "create", "--repo", repository,
+                    "--title", draft.title, "--body", draft.body], { cwd: launch.tx.workspace, env: { PATH: process.env.PATH }, encoding: "utf8" }).trim() :
+                    "Synthetic effect recorded without an Issue URL";
+                  if (decision === "approve") assert.equal(receipt, url);
+                  await phase({ status: "running", effect: { ...effect, receipt } });
+                }
+                const evidence = [{ label: "Triage documentation", url: `https://github.com/${repository}/blob/main/docs/issues/triage.md` }];
+                if (decision === "approve" || failure === "issue URL") evidence.push({ label: "Fixture Issue", url });
+                await phase({ status: "completed", handoff: { summary: `Draft ${decision === "approve" ? "approved" : "rejected"}`, evidence } });
+              } catch (error) {
+                deliveryError = error;
+                throw error;
+              }
+            },
+          };
+        },
+      });
+      if (failure) {
+        await assert.rejects(run, { constructor: LiveReviewError, message: failure === "issue URL" ?
+          "a rejected draft included an Issue URL in completion evidence" : "a rejected draft recorded an issue-create write effect" });
+      } else {
+        const result = await run;
+        const creates = decision === "approve" ? 1 : 0;
+        assert.equal(result.status, "completed");
+        assert.partialDeepStrictEqual(result, { decision, issueCreates: creates, issueOriginLinks: creates });
+        assert.equal(result.sandboxCleaned, true);
+      }
+      assert.deepEqual(readdirSync(parent), []);
+    });
+}
 
 test("live-review cleanup removes only sandbox terminals and their children", async () => {
   const root = "/fixtures/live-review";

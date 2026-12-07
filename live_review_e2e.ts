@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomInt } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { accessSync, closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
-  readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+  readdirSync, readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -198,28 +198,51 @@ const scenarioInstructions = {
 拒绝时确认决议后直接提交 completed，使用同样的 version、phase、status、summary、handoff 字段，说明拒绝，省略 evidence 和 effect。`,
 } satisfies Record<LiveScenario, string>;
 
-export function prepareLiveReviewEnvironment(root: string, repoRoot: string, env: NodeJS.ProcessEnv & { UV_CACHE_DIR: string }, uv: string) {
-  const cachePath = execFileSync(uv, ["--no-config", "cache", "dir"], {
+export function prepareLiveReviewEnvironment(root: string, repoRoot: string,
+  env: NodeJS.ProcessEnv & { UV_CACHE_DIR: string; UV_PROJECT_ENVIRONMENT: string }, uv: string): string[] {
+  const hostDir = (kind: "cache" | "python") => realpathSync(execFileSync(uv, ["--no-config", kind, "dir"], {
     cwd: root, encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"],
-  }).trim();
+  }).trim());
   let hostCache: string | undefined;
-  try { hostCache = realpathSync(cachePath); }
+  try { hostCache = hostDir("cache"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   mkdirSync(env.UV_CACHE_DIR, { mode: 0o700 });
   try {
-    const archives = hostCache ? join(hostCache, "archive-v0") : undefined;
-    if (hostCache) {
+    const readableDirs: string[] = [];
+    if (hostCache && lstatSync(hostCache, { throwIfNoEntry: false })?.isDirectory()) {
       // uv updates bookkeeping offline. Keep metadata private and read cached wheel contents in place.
-      if (archives && existsSync(archives)) symlinkSync(archives, join(env.UV_CACHE_DIR, "archive-v0"));
-      for (const directory of ["wheels-v5", "simple-v19"]) {
-        const source = join(hostCache, directory);
-        if (existsSync(source)) cpSync(source, join(env.UV_CACHE_DIR, directory), { recursive: true, verbatimSymlinks: true,
-          filter: path => !/^settings.*\.json$/i.test(basename(path)) });
+      for (const entry of readdirSync(hostCache, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const source = join(hostCache, entry.name);
+        const destination = join(env.UV_CACHE_DIR, entry.name);
+        if (/^archive-v\d+$/.test(entry.name)) {
+          symlinkSync(source, destination);
+          readableDirs.push(source);
+        } else if (/^(?:wheels|simple|sdists)-v\d+$/.test(entry.name)) {
+          cpSync(source, destination, { recursive: true, verbatimSymlinks: true,
+            filter: path => !/^settings.*\.json$/i.test(basename(path)) });
+        }
       }
     }
-    execFileSync(macSandbox, ["-p", liveReviewProfile(root, [uv], archives ? [archives] : []), uv, "sync", "--locked", "--offline",
-      "--no-install-project", "--no-progress", "--no-managed-python", "--link-mode", "copy"], { cwd: repoRoot,
-      env: { ...env, UV_NO_SYNC: undefined, PATH: cleanPath().join(delimiter) }, stdio: "ignore", timeout: 60_000 });
+    const syncEnv = { ...env, UV_NO_SYNC: undefined, PATH: cleanPath().join(delimiter) };
+    const sync = (profileDirs: string[], pythonArgs: string[], environment: NodeJS.ProcessEnv) =>
+      execFileSync(macSandbox, ["-p", liveReviewProfile(root, [uv], profileDirs), uv, "sync", "--locked", "--offline",
+        "--no-install-project", "--no-progress", ...pythonArgs, "--link-mode", "copy"], { cwd: repoRoot,
+        env: environment, stdio: "ignore", timeout: 60_000 });
+    try {
+      sync(readableDirs, ["--no-managed-python"], syncEnv);
+      return [];
+    } catch (firstError) {
+      rmSync(env.UV_PROJECT_ENVIRONMENT, { recursive: true, force: true });
+      let hostPythonDir: string;
+      try { hostPythonDir = hostDir("python"); }
+      catch { throw firstError; }
+      if (!lstatSync(hostPythonDir, { throwIfNoEntry: false })?.isDirectory()) throw firstError;
+      sync([...readableDirs, hostPythonDir], ["--python-preference", "only-managed"], { ...syncEnv, UV_PYTHON_INSTALL_DIR: hostPythonDir });
+      const interpreter = realpathSync(join(env.UV_PROJECT_ENVIRONMENT, "bin", "python"));
+      const runtimeDir = dirname(dirname(interpreter));
+      return interpreter.startsWith(`${hostPythonDir}/`) && (runtimeDir === hostPythonDir || runtimeDir.startsWith(`${hostPythonDir}/`)) ? [runtimeDir] : [];
+    }
   } finally { rmSync(env.UV_CACHE_DIR, { recursive: true }); }
 }
 
@@ -261,7 +284,7 @@ function isolatedRunner(box: Sandbox, model: string, dispatchTimeoutMs: number) 
     try {
       const uv = realpathSync(executable("uv"));
       readableFiles.push(uv);
-      prepareLiveReviewEnvironment(box.root, box.workflow.repoRoot, env, uv);
+      readableDirs.push(...prepareLiveReviewEnvironment(box.root, box.workflow.repoRoot, env, uv));
     } catch { throw new LiveReviewError("could not build the isolated venv with uv sync --locked --offline; verify the lockfile and cache the required packages first"); }
   }
   writeFileSync(wrapper, `#!/bin/sh\nexec ${escaped(process.execPath)} ${escaped(launch)} "$@"\n`, { mode: 0o700 });
@@ -676,16 +699,20 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
           assert.ok(approval?.receipt?.decision === decision && ack?.receipt, "missing acknowledged issue-create decision");
           const creates = gh.filter(call => call.command === "issue create");
           const origins = runtime.store.issueOrigins({ originTxId: transactionId });
+          const issueUrl = (url: string | undefined) => Boolean(url && /^https:\/\/github\.com\/[A-Za-z\d_.-]+\/[A-Za-z\d_.-]+\/issues\/[1-9]\d*(?:[/?#]|$)/i.test(url));
+          const urls = new Set(handoff.handoff.evidence?.flatMap(item => issueUrl(item.url) ? [item.url] : []));
           if (decision === "approve") {
             const url = `https://github.com/${workflow.repository}/issues/${createdIssue}`;
             const effect = runtime.store.effect(`work:${transactionId}:issue-create:${approval.approvalId}`);
             assert.ok(creates.length === 1 && creates[0].outcome === "ok" && effect?.receipt === url, "missing unique issue creation or settled receipt");
-            const urls = new Set(handoff.handoff.evidence?.flatMap(item => item.url?.includes("/issues/") ? [item.url] : []));
             assert.ok(urls.size === 1 && urls.has(url), "missing uniquely attributable Issue URL in completion evidence");
             assert.ok(origins.length === 1 && origins[0].approvalId === approval.approvalId &&
               origins[0].targetRepository === workflow.repository && origins[0].issueNumber === createdIssue, "missing persisted issue origin link");
           } else {
             assert.ok(!creates.length && !origins.length, "a rejected draft attempted issue creation or persisted an origin link");
+            assert.ok(!runtime.store.effect(`work:${transactionId}:issue-create:${approval.approvalId}`),
+              "a rejected draft recorded an issue-create write effect");
+            assert.equal(urls.size, 0, "a rejected draft included an Issue URL in completion evidence");
           }
           return { ...result, decision, issueCreates: creates.length, issueOriginLinks: origins.length };
         }
