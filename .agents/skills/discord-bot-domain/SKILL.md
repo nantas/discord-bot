@@ -34,6 +34,8 @@ description: Discord Bot 仓库的任务绑定、权限门禁和验收入口。�
 | `prompts/*.md` | 用自造输入运行受影响的提示词，核对任务、风格和输出格式 |
 | 文档与技能 | 核对 frontmatter、相对链接、标题锚点和任务路由 |
 
+本机 dist 发布前用 `rollout --expected-sha <sha>` 核对计划，获得 E 类授权后用 `rollout --apply --expected-sha <sha>` 发布。用 `--rollback` 预览或执行回滚，用 `--deploy-root` 和 `--retain` 指定部署根和保留数。`health` 核对运行 PID 的 `runtime` 和 `deploy` 的发布 ID、SHA 及健康状态。 [发布与回滚](playbooks/durable-agent-ops.md#受控上线与服务重启)
+
 全量检查按仓库约定执行。 [Node.js 与测试要求](../../../AGENTS.md#治理规则)
 
 ## Playbook routing
