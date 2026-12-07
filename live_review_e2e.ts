@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { redactBucketText } from "./bucket_entries.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
+import { localTerminalOccupiesWorkspace, workspaceTerminalOccupancy, type LocalTerminal } from "./herdr_inventory.ts";
 import { openHcRunner, piSessionFile, type DurableRunner, type RunnerInventory } from "./durable_runner.ts";
 import { DurableRuntime } from "./durable_runtime.ts";
 import type { Transaction } from "./durable_store.ts";
@@ -176,9 +177,8 @@ child.on("exit", code => { process.exitCode = code ?? 1; });
   return openHcRunner(box.stateDir, dispatchTimeoutMs, "hc", [box.bin, dirname(process.execPath), ...cleanPath()]);
 }
 
-type Entry = Exclude<RunnerInventory, string>["terminals"][number];
-type TerminalDetail = Partial<Omit<Entry, "parent">> & { parent?: string | null };
-const terminalAddress = /^t[0-9a-z]+$/;
+type Entry = LocalTerminal;
+type TerminalDetail = Partial<Omit<Entry, "address" | "parent">> & { address?: string; parent?: string | null };
 
 async function stopHerdrTerminal(operation: "kill" | "rm", address: string, signal: AbortSignal) {
   await exec("hc", [operation, address], { signal });
@@ -195,11 +195,10 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
   stop = stopHerdrTerminal, timeoutMs = 12_000,
   inspect: ((address: string, signal: AbortSignal) => Promise<TerminalDetail | undefined>) | undefined =
     stop === stopHerdrTerminal ? inspectHerdrTerminal : undefined) {
-  if (!runner.listInventory) return;
+  if (!runner.listInventory) throw new LiveReviewError("Herdr inventory is unavailable");
   const seen = new Map<string, { createdMs: number; parent?: string }>();
-  const inRoot = (cwd: string | undefined) => cwd === root || cwd?.startsWith(`${root}/`) === true;
   const knownTimestamp = (value: number | undefined): value is number => Number.isSafeInteger(value);
-  const resolveOwned = (entries: Entry[]) => {
+  const resolveOwned = (entries: Entry[], inRoot: ReadonlySet<string>) => {
     const owned = new Map<string, number>();
     const relationship = (item: Entry) => {
       const parentCreatedMs = item.parent === undefined ? undefined : owned.get(item.parent);
@@ -213,7 +212,7 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
       for (const item of entries) {
         const prior = seen.get(item.address);
         if (!knownTimestamp(item.created_ms) || prior && (prior.createdMs !== item.created_ms || prior.parent !== item.parent)) continue;
-        if (inRoot(item.cwd) || relationship(item) === "descendant") owned.set(item.address, item.created_ms);
+        if (inRoot.has(item.address) || relationship(item) === "descendant") owned.set(item.address, item.created_ms);
       }
       if (owned.size === count) break;
     }
@@ -232,16 +231,17 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
       return "unknown" as const;
     });
     if (signal.aborted) break;
-    if (typeof inventory === "string" || !inventory.complete ||
-      new Set(inventory.terminals.map(item => item.address)).size !== inventory.terminals.length) {
+    if (typeof inventory === "string" || !inventory.complete) {
       clear = 0;
       await poll();
       continue;
     }
-    const entries = inventory.terminals.map(item => ({ ...item, parent: item.parent ?? undefined }));
+    const entries = inventory.terminals.map(item => ({ ...item }));
+    const occupancy = workspaceTerminalOccupancy(root);
+    const inRoot = new Set(entries.filter(item => occupancy(item) === "occupied").map(item => item.address));
     if (inspect) {
       // Herdr list output may omit creation timestamps. Only inspect terminals relevant to this sandbox.
-      const candidates = new Set(entries.filter(item => inRoot(item.cwd) || seen.has(item.address)).map(item => item.address));
+      const candidates = new Set<string>(entries.filter(item => inRoot.has(item.address) || seen.has(item.address)).map(item => item.address));
       for (let previous = -1; previous !== candidates.size;) {
         previous = candidates.size;
         for (const item of entries) {
@@ -249,11 +249,11 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
         }
       }
       for (const item of entries) {
-        if (!candidates.has(item.address) || knownTimestamp(item.created_ms) || !terminalAddress.test(item.address)) continue;
+        if (!candidates.has(item.address) || knownTimestamp(item.created_ms)) continue;
         const detail = await inspect(item.address, signal);
         if (detail?.address !== item.address || detail.cwd !== item.cwd || (detail.parent ?? undefined) !== item.parent) {
           // Keep identities already verified before the stale snapshot prevented further inspection.
-          resolveOwned(entries);
+          resolveOwned(entries, inRoot);
           clear = 0;
           await poll();
           continue snapshots;
@@ -262,10 +262,10 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
       }
     }
     if (signal.aborted) break;
-    const { owned, relationship } = resolveOwned(entries);
+    const { owned, relationship } = resolveOwned(entries, inRoot);
     const classify = (item: Entry) => {
       if (owned.has(item.address)) return "owned";
-      if (inRoot(item.cwd) || relationship(item) !== "none") return "uncertain";
+      if (inRoot.has(item.address) || relationship(item) !== "none") return "uncertain";
       const prior = seen.get(item.address);
       return !prior || knownTimestamp(item.created_ms) && item.created_ms !== prior.createdMs ? "confirmedUnrelated" : "uncertain";
     };
@@ -276,14 +276,14 @@ export async function cleanupLiveReviewTerminals({ root }: { root: string }, run
       if (disposition === "owned") leftovers.push(item);
       else if (disposition === "uncertain") uncertain.push(item);
     }
-    if (!leftovers.length && !uncertain.length) {
+    if (!leftovers.length && !uncertain.length && localTerminalOccupiesWorkspace(root, inventory) === "clear") {
       if (++clear === 2) return;
     } else {
       clear = 0;
       // Preserve parent evidence for uncertain children and recheck the snapshot after each mutation.
       const parents = new Set([...leftovers, ...uncertain].map(item => item.parent));
       const entry = leftovers.find(item => !parents.has(item.address));
-      if (entry && terminalAddress.test(entry.address)) {
+      if (entry) {
         await stop(entry.state === "live" ? "kill" : "rm", entry.address, signal).catch(() => {});
       }
     }
@@ -335,7 +335,12 @@ function trace(box: Sandbox, tx: Transaction | undefined, secret: string[]) {
 const toolName = (name: unknown) => typeof name === "string" && /^[a-z_]{1,30}$/.test(name) ? name : "other";
 export class LiveReviewError extends Error {
   readonly diagnostic?: object;
-  constructor(message: string, diagnostic?: object) { super(message); this.diagnostic = diagnostic; }
+  readonly retainedSandbox?: string;
+  constructor(message: string, diagnostic?: object, options?: ErrorOptions & { retainedSandbox?: string }) {
+    super(message, options);
+    this.diagnostic = diagnostic;
+    this.retainedSandbox = options?.retainedSandbox;
+  }
 }
 
 export async function runLiveReview({ workflowPath, timeoutSeconds = 240, signal: interrupted,
@@ -353,6 +358,7 @@ export async function runLiveReview({ workflowPath, timeoutSeconds = 240, signal
     throw new LiveReviewError("live-review requires a non-temporary worktree parent");
   }
   const root = mkdtempSync(join(parent, ".e2e-live-review-"));
+  let sandboxMayHaveTerminals = false;
   try {
     const box = createSandbox(root, source);
     const { workflow, stateDir, pointer } = box;
@@ -383,6 +389,7 @@ export async function runLiveReview({ workflowPath, timeoutSeconds = 240, signal
     });
     const noDiscord = async () => {};
     let callbacks: Awaited<ReturnType<typeof openDurableCallbacks>> | undefined;
+    let failure: unknown;
     try {
       const trust = [root, dirname(workflow.entrySkill)];
       const config: NativeConfig = { global, trustedRoots: trust, workflows: busConfig, instance: { version: 1, stateDir,
@@ -396,7 +403,11 @@ export async function runLiveReview({ workflowPath, timeoutSeconds = 240, signal
         readReview: createGitHubReviewReader(readFakeApi), readPublishedReview: createPublishedReviewReader(readFakeApi, login => login === fixtureAuthor),
         reconcileReviewPublication: createReviewPublicationReconciler(readFakeApi, login => login === fixtureAuthor),
         presentation: { notify: noDiscord, approval: noDiscord, blocker: noDiscord, handoff: noDiscord },
-        runner: { ...runner, start(input, signal) { secrets.push(input.token); return runner.start({ ...input, callbackUrl }, signal); } },
+        runner: { ...runner, start(input, signal) {
+          sandboxMayHaveTerminals = true;
+          secrets.push(input.token);
+          return runner.start({ ...input, callbackUrl }, signal);
+        } },
         // The dedicated clone is the transaction worktree. Its base ref is frozen before dispatch.
         worktrees: { path: () => workflow.repoRoot, ensure: async () => {} }, secrets: () => secrets });
       callbacks = await openDurableCallbacks(runtime, { port: 0 });
@@ -444,16 +455,35 @@ export async function runLiveReview({ workflowPath, timeoutSeconds = 240, signal
       const scrub = (value: unknown) => typeof value === "string" ? redactBucketText(value, secrets).slice(0, 450) : undefined;
       const callbacks = transactionId && bus.store.db.prepare(`SELECT json_extract(receipt, '$.status') AS status
         FROM callback_receipts WHERE transactionId = ? AND json_extract(receipt, '$.ok') IS NULL ORDER BY rowid DESC LIMIT 15`).all(transactionId);
-      throw new LiveReviewError(error instanceof assert.AssertionError ? error.message.split("\n")[0] :
+      failure = new LiveReviewError(error instanceof assert.AssertionError ? error.message.split("\n")[0] :
         ["TimeoutError", "AbortError"].includes((error as Error).name) ? "live-review timed out or was interrupted" : "live-review failed", {
         transaction: tx && { id: tx.transactionId, status: tx.status, phase: scrub(tx.phase), waitingReason: scrub(tx.waitingReason), handoff: scrub(handoff?.summary) },
         gh: records(box.auditPath).slice(-20).map(row => ({ command: auditField(row.command, auditCommand),
           method: auditField(row.method, auditMethod), outcome: auditField(row.outcome, auditOutcome) })),
         callbacks, session: trace(box, tx, secrets),
       });
+      throw failure;
     } finally {
       try { await callbacks?.close(); await runtime!?.sweepOrphanTerminals(); }
-      finally { try { await cleanup(box, runner); } finally { bus.close(); } }
+      catch (error) { failure ??= error; }
+      try {
+        if (sandboxMayHaveTerminals) {
+          await cleanup(box, runner);
+          sandboxMayHaveTerminals = false;
+        }
+      } catch (error) {
+        const primary = failure instanceof LiveReviewError ? failure : undefined;
+        const cleanupError = redactBucketText(error instanceof Error ? error.message : "Unknown cleanup failure", secrets).slice(0, 450);
+        failure = new LiveReviewError(primary?.message ?? "Herdr cleanup could not be verified", {
+          ...primary?.diagnostic, cleanupError,
+        }, { cause: failure ?? error, retainedSandbox: root });
+      } finally {
+        try { bus.close(); }
+        catch (error) { failure ??= error; }
+      }
+      if (failure !== undefined) throw failure;
     }
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally {
+    if (!sandboxMayHaveTerminals) rmSync(root, { recursive: true, force: true });
+  }
 }

@@ -1,3 +1,4 @@
+import { parseLocalHerdrInventory } from "./herdr_inventory.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -29,13 +30,14 @@ function temporary(context: TestContext) {
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync("git", ["-c", "user.name=Verification Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", ...args],
-    { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trimEnd();
+    { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, LC_ALL: "C", LANG: "C" } }).trimEnd();
 }
 
 function worktreeRemovalFixture(directory: string) {
   const path = join(directory, "wt-safe-remove.sh");
   writeFileSync(path, `#!/bin/sh
 set -eu
+export LC_ALL=C LANG=C
 branch="$2"
 test "$3" = --target
 git merge-base --is-ancestor "refs/heads/$branch" "$4"
@@ -163,12 +165,25 @@ test("live-review CLI validates arguments and forwards a public workflow", async
     } });
   assert.equal(exit.code, 0, exit.output);
   assert.equal(JSON.parse(exit.output).status, "completed");
+  const retainedSandbox = join(f.root, ".e2e-live-review-fixture");
+  const failed = await main(["live-review", "--workflow", "fixture"], { repoRoot: f.root,
+    runLive: async () => { throw new LiveReviewError("review did not complete", {
+      cleanupError: `Herdr cleanup failed with Bearer ${token}`,
+    }, { retainedSandbox }); },
+  });
+  assert.equal(failed.code, 1);
+  assert.deepEqual(JSON.parse(failed.output), { ok: false, error: "review did not complete",
+    diagnostic: { cleanupError: "Herdr cleanup failed with [REDACTED]" }, retainedSandbox });
   for (const timeout of ["0", "1e3", "3610"]) {
     const invalid = await main(["live-review", "--workflow", "fixture", "--timeout", timeout], { repoRoot: f.root });
     assert.equal(invalid.code, 1);
     assert.match(invalid.output, /--timeout must be an integer/);
   }
 });
+
+function inventoryFixture(terminals: readonly unknown[], hidden_finished = 0) {
+  return parseLocalHerdrInventory(JSON.stringify({ terminals, hidden_finished }));
+}
 
 test("live-review cleanup removes only sandbox terminals and their children", async () => {
   const root = "/fixtures/live-review";
@@ -178,7 +193,7 @@ test("live-review cleanup removes only sandbox terminals and their children", as
     { address: "t1", state: "live" as "live" | "finished", cwd: join(root, "base"), created_ms: 1 },
     { address: "t3", state: "finished" as const, cwd: `${root}-different` },
   ];
-  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: [...terminals], complete: true }) }, async (op, address) => {
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => inventoryFixture([...terminals]) }, async (op, address) => {
     calls.push(`${op} ${address}`);
     const index = terminals.findIndex(item => item.address === address);
     if (op === "kill") terminals[index].state = "finished";
@@ -188,18 +203,47 @@ test("live-review cleanup removes only sandbox terminals and their children", as
   assert.deepEqual(terminals.map(item => item.address), ["t3"]);
 });
 
+test("live-review cleanup verifies sandbox occupancy through a directory alias", async context => {
+  const fixture = temporary(context);
+  const root = join(realpathSync(fixture), "sandbox");
+  const alias = join(fixture, "alias");
+  mkdirSync(join(root, "child"), { recursive: true });
+  symlinkSync(root, alias);
+  const terminal = { address: "t9", cwd: join(alias, "child"), created_ms: 20, state: "live" as "live" | "finished" };
+  const calls: string[] = [];
+  let present = true;
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => inventoryFixture(present ? [terminal] : []) },
+    async (op, address) => {
+      calls.push(`${op} ${address}`);
+      if (op === "kill") terminal.state = "finished";
+      else present = false;
+    });
+  assert.deepEqual(calls, ["kill t9", "rm t9"]);
+});
+
+test("live-review cleanup refuses to verify occupancy with an unresolved local live CWD", async context => {
+  const fixture = realpathSync(temporary(context));
+  const root = join(fixture, "sandbox");
+  mkdirSync(root);
+  for (const cwd of [undefined, join(fixture, "missing", "child")]) {
+    const terminal = { address: "t9", cwd, state: "live" };
+    await assert.rejects(cleanupLiveReviewTerminals({ root }, { listInventory: async () => inventoryFixture([terminal]) },
+      async () => assert.fail("unidentified terminal must not be stopped"), 240), /Herdr cleanup could not be verified/);
+  }
+});
+
 test("live-review cleanup leaves an unrelated replacement at a reused address", async () => {
   const root = "/fixtures/live-review";
   const owned = { address: "t9", created_ms: 10, cwd: `${root}/base`, state: "finished" as const };
-  const replacement = { address: "t9", created_ms: 20, cwd: "/fixture/unrelated", state: "live" as const };
+  const replacement = { address: "t9", created_ms: 20, cwd: realpathSync(process.cwd()), state: "live" as const };
   const calls: string[] = [];
   let observed = 0;
   await cleanupLiveReviewTerminals({ root }, { listInventory: async () => {
     switch (++observed) {
-      case 1: return { terminals: [owned], complete: false };
-      case 2: return { terminals: [owned, replacement], complete: true };
-      case 3: return { terminals: [owned], complete: true };
-      default: return { terminals: [replacement], complete: true };
+      case 1: return inventoryFixture([owned], 1);
+      case 2: return inventoryFixture([owned, replacement]);
+      case 3: return inventoryFixture([owned]);
+      default: return inventoryFixture([replacement]);
     }
   } }, async (op, address) => { calls.push(`${observed}: ${op} ${address}`); });
   assert.deepEqual(calls, ["3: rm t9"]);
@@ -212,7 +256,7 @@ test("live-review cleanup leaves an older terminal linked to a reused parent add
   const parent = { address: "t9", created_ms: 20, cwd: root, state: "live" as "live" | "finished" };
   const calls: string[] = [];
   let present = true;
-  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: present ? [older, parent] : [older], complete: true }) },
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => inventoryFixture(present ? [older, parent] : [older]) },
     async (op, address) => {
       calls.push(`${op} ${address}`);
       if (address !== parent.address) return;
@@ -229,7 +273,7 @@ test("live-review cleanup reads creation timestamps omitted from Herdr's termina
   const calls: string[] = [];
   const inspected: string[] = [];
   let present = true;
-  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: present ? [older, parent] : [older], complete: true }) },
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => inventoryFixture(present ? [older, parent] : [older]) },
     async (op, address) => {
       calls.push(`${op} ${address}`);
       assert.equal(address, parent.address);
@@ -248,11 +292,11 @@ for (const change of ["cwd", "parent", "disappeared"] as const) {
   test(`live-review cleanup retries without mutation when Herdr detail ${change} makes a snapshot stale`, async () => {
     const root = "/fixtures/live-review";
     const row = { address: "t9", cwd: root, state: "live" as const };
-    const replacement = { ...row, cwd: "/fixture/unrelated" };
+    const replacement = { ...row, cwd: realpathSync(process.cwd()) };
     const calls: string[] = [];
     const inspected: string[] = [];
     let observed = 0;
-    await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: [++observed === 1 ? row : replacement], complete: true }) },
+    await cleanupLiveReviewTerminals({ root }, { listInventory: async () => inventoryFixture([++observed === 1 ? row : replacement]) },
       async (op, address) => { calls.push(`${op} ${address}`); }, 1_500, async address => {
         inspected.push(address);
         if (change === "disappeared") return undefined;
@@ -270,13 +314,11 @@ for (const nextCreatedMs of [20, 30]) {
     const root = "/fixtures/live-review";
     const parent = { address: "t9", cwd: root, state: "live" as const };
     const child = { address: "t8", parent: "t9", cwd: root, state: "finished" as const };
-    const nextParent = { ...parent, cwd: nextCreatedMs === 20 ? "/fixture/elsewhere" : "/fixture/unrelated" };
+    const nextParent = { ...parent, cwd: realpathSync(process.cwd()) };
     const calls: string[] = [];
     const inspections: string[] = [];
     let childDisappeared = false;
-    const cleanup = cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({
-      terminals: childDisappeared ? [nextParent] : [parent, child], complete: true,
-    }) }, async (op, address) => { calls.push(`${op} ${address}`); }, 600, async address => {
+    const cleanup = cleanupLiveReviewTerminals({ root }, { listInventory: async () => inventoryFixture(childDisappeared ? [nextParent] : [parent, child]) }, async (op, address) => { calls.push(`${op} ${address}`); }, 600, async address => {
       inspections.push(address);
       if (address === child.address) {
         childDisappeared = true;
@@ -296,7 +338,7 @@ test("live-review cleanup retries a live terminal after it changes directories w
   const terminal = { address: "t9", created_ms: 10, cwd: `${root}/base`, state: "live" as "live" | "finished" };
   const calls: string[] = [];
   let present = true;
-  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: present ? [terminal] : [], complete: true }) },
+  await cleanupLiveReviewTerminals({ root }, { listInventory: async () => inventoryFixture(present ? [terminal] : []) },
     async (op, address) => {
       calls.push(`${op} ${address}`);
       if (calls.length === 1) {
@@ -314,7 +356,7 @@ test("live-review cleanup cannot verify an owned terminal that moves outside the
   const root = "/fixtures/live-review";
   const terminal = { address: "t9", created_ms: 10, cwd: `${root}/base`, state: "live" as const };
   const calls: string[] = [];
-  await assert.rejects(cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals: [terminal], complete: true }) },
+  await assert.rejects(cleanupLiveReviewTerminals({ root }, { listInventory: async () => inventoryFixture([terminal]) },
     async (op, address) => {
       calls.push(`${op} ${address}`);
       terminal.cwd = "/fixture/unrelated";
@@ -328,7 +370,7 @@ test("live-review cleanup defers an owned parent when a child has no creation ti
   const terminals = [{ address: "t9", state: "live" as const, created_ms: 20, cwd: root },
     { address: "t8", state: "live" as const, parent: "t9", cwd: "/fixture/other" }];
   const calls: string[] = [];
-  await assert.rejects(cleanupLiveReviewTerminals({ root }, { listInventory: async () => ({ terminals, complete: true }) },
+  await assert.rejects(cleanupLiveReviewTerminals({ root }, { listInventory: async () => inventoryFixture(terminals) },
     async (op, address) => { calls.push(`${op} ${address}`); }, 240), /Herdr cleanup could not be verified/);
   assert.deepEqual(calls, []);
 });
@@ -365,8 +407,10 @@ test("live-review Seatbelt allows ordinary sandbox data and denies settings and 
   assert.equal(accessible.stdout, "allowed canary");
 });
 
-for (const publication of ["api-fields", "api-input", "blocked"] as const) {
-  test(`live-review isolates the runner and cleans up after ${publication}`, async context => {
+for (const [publication, cleanupFails] of [["api-fields", false], ["api-input", false], ["blocked", false],
+  ["api-fields", true], ["blocked", true]] as const) {
+  const scenario = cleanupFails ? `retains sandbox after unverified terminal cleanup (${publication})` : `isolates the runner and cleans up after ${publication}`;
+  test(`live-review ${scenario}`, async context => {
     const f = onboardingFixture(context);
     writeFileSync(join(f.target, "README.md"), "# Fixture\n\nSee the protocol.\n");
     f.updateBaseline();
@@ -380,7 +424,12 @@ for (const publication of ["api-fields", "api-input", "blocked"] as const) {
     const auditInjection = "unrecognized fixture value that must never appear in diagnostics";
     let callbackToken: string | undefined;
     const run = runLiveReview({ workflowPath: f.workflowPath, sandboxParent: parent, timeoutSeconds: 6,
-      async cleanup(box) { await task; assert.ok(existsSync(box.root)); cleaned = true; },
+      async cleanup(box) {
+        await task;
+        assert.ok(existsSync(box.root));
+        if (cleanupFails) throw new Error("synthetic terminal cleanup failure");
+        cleaned = true;
+      },
       runnerFactory(box, model) {
         root = box.root;
         assert.equal(model, "magpie/group/leader");
@@ -461,7 +510,16 @@ for (const publication of ["api-fields", "api-input", "blocked"] as const) {
         }, inspect: async () => "live", sessionExists: async () => true, find: async () => "absent",
         send: async () => assert.fail("unexpected runner send") };
       } });
-    if (publication === "blocked") {
+    if (cleanupFails) {
+      const [settled] = await Promise.allSettled([run]);
+      assert.ok(root && existsSync(root), "unverified terminal cleanup must retain the sandbox");
+      assert.ok(settled.status === "rejected" && settled.reason instanceof LiveReviewError);
+      const { message, diagnostic, retainedSandbox } = settled.reason;
+      assert.equal(retainedSandbox, root);
+      assert.match(JSON.stringify(diagnostic), /synthetic terminal cleanup failure/);
+      assert.equal(message, publication === "blocked" ? "review did not complete" : "Herdr cleanup could not be verified");
+      if (publication === "blocked") assert.match(JSON.stringify(diagnostic), /waiting-human/);
+    } else if (publication === "blocked") {
       await assert.rejects(run, error => {
         assert.ok(error instanceof LiveReviewError);
         const report = JSON.stringify(error.diagnostic);
@@ -479,8 +537,9 @@ for (const publication of ["api-fields", "api-input", "blocked"] as const) {
       assert.equal(result.reviewId, fixtureReviewId);
       assert.equal(result.sandboxCleaned, true);
     }
-    assert.ok(root && !existsSync(root));
-    assert.ok(cleaned);
+    assert.ok(root);
+    assert.equal(existsSync(root), cleanupFails);
+    assert.equal(cleaned, !cleanupFails);
     assert.equal(git(f.target, "rev-parse", "HEAD"), before);
     assert.equal(git(f.target, "status", "--porcelain"), "");
   });
@@ -729,6 +788,107 @@ test("health probes snapshot and promptly disconnects SSE, emitting only safe st
   assert.equal((await health(options)).healthy, true);
 });
 
+test("audit excludes remote Durable Agent terminals from local reclamation candidates", async () => {
+  const result = await audit({
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [
+      { address: "linux-work/t17", state: "live", cwd: "/home/nantas", name: "durable-remote", status: "idle" },
+    ] }) }),
+    fetcher: async () => Response.json({ transactions: [] }),
+  });
+  assert.equal(result.hcAvailable, true);
+  assert.deepEqual(result.durableTerminals, []);
+});
+
+test("audit reports current Herdr presence separately from last runner observation", async () => {
+  const waitingHuman = ["t2g9", "t2ft", "t2fc"].map((terminal, i) => ({
+    terminal, status: "waiting-human", shortId: `parked-${i}`, hcState: "live", hcStatus: "working",
+  }));
+  const fetcher = async () => Response.json({ transactions: waitingHuman });
+  const run = (inventory: unknown) => audit({ fetcher,
+    exec: async () => ({ code: 0, stdout: JSON.stringify(inventory) }),
+  });
+  const empty = await run({ terminals: [] });
+  assert.equal(auditMarkdown(empty).match(/absent（上次观测: live · working）/g)?.length, 3, auditMarkdown(empty));
+  for (const [i, row] of empty.unfinishedTransactions.waitingHuman.entries()) {
+    assert.equal(row.terminal, waitingHuman[i].terminal);
+    assert.deepEqual(row.currentTerminal, { state: "absent" });
+    assert.deepEqual(row.lastRunnerObservation, { state: "live", status: "working" });
+  }
+
+  const terminal = { address: "t2g9", state: "live", status: "idle" };
+  const present = await run({ terminals: [terminal] });
+  assert.deepEqual(present.unfinishedTransactions.waitingHuman[0].currentTerminal, terminal);
+  assert.deepEqual(present.unfinishedTransactions.waitingHuman[0].lastRunnerObservation, { state: "live", status: "working" });
+  assert.match(auditMarkdown(present), /t2g9 · live · idle/);
+  const finished = await run({ terminals: [{ ...terminal, state: "finished", status: "done" }] });
+  assert.deepEqual(finished.unfinishedTransactions.waitingHuman[0].currentTerminal, { ...terminal, state: "finished", status: "done" });
+
+  for (const inventory of [{ terminals: [terminal], hidden_finished: 1 }, { terminals: null }]) {
+    const unknown = await run(inventory);
+    assert.deepEqual(unknown.unfinishedTransactions.waitingHuman.map((row: { currentTerminal: unknown }) => row.currentTerminal),
+      [{ state: "unknown" }, { state: "unknown" }, { state: "unknown" }]);
+    assert.doesNotMatch(auditMarkdown(unknown), /\| live · working \|/);
+  }
+});
+
+test("audit detects reused addresses with conflicting Herdr terminal identity", async () => {
+  const transaction = { shortId: "aaaaaaaaaaaa", terminal: "t1", terminalName: `durable-${"a".repeat(24)}`,
+    status: "waiting-human", hcState: "live", hcStatus: "working" };
+  const current = { address: "t1", state: "live", status: "working" };
+  const run = (terminal: object) => audit({ fetcher: async () => Response.json({ transactions: [transaction] }),
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [terminal] }) }),
+  });
+  for (const terminal of [
+    { ...current, name: `durable-${"b".repeat(24)}`, cwd: "/repos/durable-bbbbbbbbbbbb" },
+    { ...current, name: transaction.terminalName, cwd: "/repos/durable-bbbbbbbbbbbb" },
+    { ...current, name: "interactive-shell", cwd: "/repos/standalone" },
+  ]) {
+    const result = await run(terminal);
+    const [parked] = result.unfinishedTransactions.waitingHuman;
+    assert.deepEqual(parked.currentTerminal, { state: "unknown" });
+    assert.deepEqual(parked.lastRunnerObservation, { state: "live", status: "working" });
+    assert.equal(result.durableTerminals[0].classification, "unknown");
+    assert.equal(result.durableTerminals[0].shortId, null);
+    assert.doesNotMatch(auditMarkdown(result), /t1 · live · working/);
+  }
+  const present = await run({ ...current, name: transaction.terminalName, cwd: "/repos/durable-aaaaaaaaaaaa" });
+  assert.deepEqual(present.unfinishedTransactions.waitingHuman[0].currentTerminal, current);
+});
+
+test("audit keeps a verified parent current when its child shares the worktree", async () => {
+  const shortId = "aaaaaaaaaaaa";
+  const name = `durable-${"a".repeat(24)}`;
+  const cwd = `/projects/durable-${shortId}`;
+  const parent = { address: "t1", name, cwd, state: "live", status: "working" };
+  const child = { address: "t2", parent: parent.address, name: "reviewer", cwd, state: "live", status: "working" };
+  for (const terminals of [[parent], [child, parent]]) {
+    const result = await audit({
+      fetcher: async () => Response.json({ transactions: [{ shortId, status: "running", terminal: parent.address, terminalName: name }] }),
+      exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals }) }),
+    });
+    assert.deepEqual(result.unfinishedTransactions.running[0].currentTerminal, { address: "t1", state: "live", status: "working" });
+    assert.ok(!result.warnings.some((warning: { type: string }) => warning.type === "terminalBindingConflict"));
+    assert.match(auditMarkdown(result), /t1 · live · working/);
+    assert.deepEqual(result.durableTerminals.map(({ address, activeChildrenCount }: { address: string; activeChildrenCount: number }) =>
+      [address, activeChildrenCount]), [["t1", terminals.length - 1]]);
+  }
+});
+
+test("audit classifies every terminal as unknown for an incomplete Herdr inventory", async () => {
+  const result = await audit({
+    fetcher: async () => Response.json({ transactions: [{ shortId: "parked", status: "waiting-human", terminal: "t1" }] }),
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ hidden_finished: 1, terminals: [
+      { address: "t1", state: "live", status: "idle", name: "durable-parked" },
+      { address: "t2", state: "finished", name: "durable-completed" },
+      { address: "t3", state: "live", status: "working", name: "durable-active" },
+    ] }) }),
+  });
+  assert.equal(result.hcComplete, false);
+  assert.deepEqual(result.unfinishedTransactions.waitingHuman[0].currentTerminal, { state: "unknown" });
+  assert.deepEqual(result.durableTerminals.map((terminal: { classification: string }) => terminal.classification),
+    ["unknown", "unknown", "unknown"]);
+});
+
 const buildTime = "2026-12-09T10:20:30.000Z";
 
 function rolloutFixture(context: TestContext, { npmFailure = false, invalidScript = false, badReplacement = false, stopped = false, runtimePid = 0 } = {}) {
@@ -950,7 +1110,7 @@ test("explicit rollback kickstarts a stopped LaunchAgent and verifies the restor
 test("archived CLI previews and applies standalone rollback outside Git and rejects Git deploy roots", context => {
   const f = rolloutFixture(context);
   const entry = ".agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
-  const files = [entry, "runtime_release.ts", "deployment_paths.ts", "path_redaction.ts", "pid_lock.ts"];
+  const files = [entry, "runtime_release.ts", "deployment_paths.ts", "path_redaction.ts", "pid_lock.ts", "herdr_inventory.ts"];
   for (const file of files) {
     const destination = join(f.repoRoot, file);
     mkdirSync(dirname(destination), { recursive: true });
@@ -1139,23 +1299,22 @@ test("audit reconciles terminals and unfinished transactions using only the Herd
       summary: privateText, checkpoint: privateText },
     { shortId: "approval", status: "waiting-approval", waitingReason: `Bearer ${token}` },
     { shortId: "external", status: "waiting-external", waitingReason: "Waiting on upstream" },
-    { shortId: "queued", status: "queued", queuePosition: 2, queueBlockReason: "global_limit", terminal: "queued-terminal" },
+    { shortId: "queued", status: "queued", queuePosition: 2, queueBlockReason: "global_limit", terminal: "tb" },
     { shortId: "closed", status: "completed", terminalName: "durable-completed" },
     { shortId: "cancelled", status: "cancelled", terminalName: "durable-cancelled" },
   ];
   const terminals = [
-    { address: "live", name: "durable-working", state: "live", status: "working" },
-    { address: "parent", name: "durable-parent", state: "live", status: "done" },
-    { address: "child", parent: "parent", name: "helper", state: "live" },
-    { address: "stalled", name: "durable-effect-key", state: "live", status: "done" },
-    { address: "old-child", parent: "stalled", name: "helper", state: "finished" },
-    { address: "parked", cwd: `/Users/fake/projects/durable-${parkedId.slice(0, 12)}/subdir`, state: "live", status: "done" },
-    { address: "absent", name: "durable-unmatched", state: "live", status: "idle" },
-    { address: "completed", name: "durable-completed", state: "live", status: "done" },
-    { address: "cancelled", name: "durable-cancelled", state: "live", status: "done" },
-    { address: "finished", name: `durable-${credential}`, state: "finished" },
-    { address: "queued-terminal", name: "durable-queued", state: "live", status: "done" },
-    { address: "unexpected", name: "durable-unexpected", state: "unrecognized" },
+    { address: "t1", name: "durable-working", state: "live", status: "working" },
+    { address: "t2", name: "durable-parent", state: "live", status: "done" },
+    { address: "t3", parent: "t2", name: "helper", state: "live" },
+    { address: "t4", name: "durable-effect-key", state: "live", status: "done" },
+    { address: "t5", parent: "t4", name: "helper", state: "finished" },
+    { address: "t6", cwd: `/Users/fake/projects/durable-${parkedId.slice(0, 12)}/subdir`, state: "live", status: "done" },
+    { address: "t7", name: "durable-unmatched", state: "live", status: "idle" },
+    { address: "t8", name: "durable-completed", state: "live", status: "done" },
+    { address: "t9", name: "durable-cancelled", state: "live", status: "done" },
+    { address: "ta", name: `durable-${credential}`, state: "finished" },
+    { address: "tb", name: "durable-queued", state: "live", status: "done" },
   ];
   const calls: string[] = [];
   const dependencies = {
@@ -1170,7 +1329,7 @@ test("audit reconciles terminals and unfinished transactions using only the Herd
       assert.equal(options.body, undefined);
       calls.push("snapshot");
       return Response.json({ transactions, slots: { used: 1, limit: 1, consultUsed: 0, consultLimit: 1, stalledCount: 1,
-        holders: [{ transactionId: runningId, terminal: "stalled", stalledSince: 1200, stallReason: `Bearer ${slack}` }] },
+        holders: [{ transactionId: runningId, terminal: "t4", stalledSince: 1200, stallReason: `Bearer ${slack}` }] },
       privateTranscript: privateText });
     },
   };
@@ -1180,27 +1339,28 @@ test("audit reconciles terminals and unfinished transactions using only the Herd
   assert.equal(result.slots.allSlotsStalled, true);
   assert.deepEqual(result.warnings.map((warning: { type: string }) => warning.type), ["stalledSlotHolder", "allSlotsStalled"]);
   assert.deepEqual(Object.fromEntries(result.durableTerminals.map((row: { address: string; classification: string }) => [row.address, row.classification])), {
-    live: "active", parent: "active", stalled: "stalled_running", parked: "reclaimable_parked", absent: "reclaimable_parked",
-    completed: "reclaimable_parked", cancelled: "reclaimable_parked", finished: "reclaimable_finished", "queued-terminal": "unknown", unexpected: "unknown",
+    t1: "active", t2: "active", t4: "stalled_running", t6: "reclaimable_parked", t7: "reclaimable_parked",
+    t8: "reclaimable_parked", t9: "reclaimable_parked", ta: "reclaimable_finished", tb: "unknown",
   });
-  const parent = result.durableTerminals.find((row: { address: string }) => row.address === "parent");
+  const parent = result.durableTerminals.find((row: { address: string }) => row.address === "t2");
   assert.equal(parent.status, "done");
   assert.equal(parent.activeChildrenCount, 1);
-  assert.equal(result.durableTerminals.find((row: { address: string }) => row.address === "stalled").activeChildrenCount, 0);
+  assert.equal(result.durableTerminals.find((row: { address: string }) => row.address === "t4").activeChildrenCount, 0);
   const unfinished = result.unfinishedTransactions;
   assert.deepEqual(Object.fromEntries(Object.entries(unfinished).map(([group, rows]) => [group, (rows as { shortId: string }[]).map(row => row.shortId)])), {
     waitingHuman: ["222222222222"], waitingApproval: ["approval"], waitingExternal: ["external"], running: ["111111111111"], queued: ["queued"],
   });
   assert.deepEqual(unfinished.running[0], { shortId: "111111111111", repository: "example/repo", objectKind: "pull_request", objectNumber: 4,
-    status: "running", phase: "review", waitingReason: null, queuePosition: null, queueBlockReason: null, hcState: "live", hcStatus: "done",
-    stalledSince: 1200, stallReason: "[REDACTED]", terminal: "stalled" });
-  assert.equal(unfinished.waitingHuman[0].terminal, "parked");
+    status: "running", phase: "review", waitingReason: null, queuePosition: null, queueBlockReason: null,
+    lastRunnerObservation: { state: "live", status: "done" }, currentTerminal: { address: "t4", state: "live", status: "done" },
+    stalledSince: 1200, stallReason: "[REDACTED]", terminal: "t4" });
+  assert.equal(unfinished.waitingHuman[0].terminal, "t6");
   assert.equal(unfinished.waitingHuman[0].waitingReason, "Worktree [LOCAL PATH]");
   assert.equal(unfinished.queued[0].queuePosition, 2);
   assert.equal(unfinished.queued[0].queueBlockReason, "global_limit");
   const markdown = auditMarkdown(result);
   assert.match(markdown, /执行槽 1\/1.*停滞 1/);
-  assert.match(markdown, /\| parent \| durable-parent \| live \| done \| 1 \| active \|/);
+  assert.match(markdown, /\| t2 \| durable-parent \| live \| done \| 1 \| active \|/);
   assert.match(markdown, /#### waiting-human \(1\)/);
   assert.match(markdown, /2 · global\\_limit/);
   for (const value of [JSON.stringify(result), markdown]) {
@@ -1218,37 +1378,37 @@ test("audit reconciles terminals and unfinished transactions using only the Herd
 test("audit retains a running slot holder outside the snapshot transaction window", async () => {
   const transactionId = "123456789abc" + "d".repeat(52);
   const result = await audit({
-    exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [{ address: "holder", name: "durable-effect", state: "live", status: "done" }] }) }),
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [{ address: "tc", name: "durable-effect", state: "live", status: "done" }] }) }),
     fetcher: async () => Response.json({
       transactions: Array.from({ length: 100 }, (_, i) => ({ shortId: `queued-${i}`, status: "queued" })),
-      slots: { used: 1, limit: 2, holders: [{ transactionId, terminal: "holder", phase: "review", hcStatus: "done" }] },
+      slots: { used: 1, limit: 2, holders: [{ transactionId, terminal: "tc", phase: "review", hcStatus: "done" }] },
     }),
   });
   assert.deepEqual(result.durableTerminals.map(({ classification, shortId }: { classification: string; shortId: string }) => ({ classification, shortId })),
     [{ classification: "stalled_running", shortId: "123456789abc" }]);
   const [holder] = result.unfinishedTransactions.running;
-  assert.deepEqual([holder.shortId, holder.status, holder.phase, holder.terminal], ["123456789abc", "running", "review", "holder"]);
+  assert.deepEqual([holder.shortId, holder.status, holder.phase, holder.terminal], ["123456789abc", "running", "review", "tc"]);
   assert.equal(result.unfinishedTransactions.queued.length, 100);
 });
 
 test("audit denies reclaimable classifications to finished and live terminals with conflicting bindings", async () => {
   const terminals = [
-    { address: "finished", name: "durable-222222222222", state: "finished" },
-    { address: "live", name: "durable-444444444444", state: "live", status: "working" },
+    { address: "ta", name: "durable-222222222222", state: "finished" },
+    { address: "t1", name: "durable-444444444444", state: "live", status: "working" },
   ];
   const result = await audit({
     exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals }) }),
     fetcher: async () => Response.json({ transactions: [
-      { shortId: "111111111111", terminal: "finished", status: "completed" },
+      { shortId: "111111111111", terminal: "ta", status: "completed" },
       { shortId: "222222222222", status: "waiting-human" },
-      { shortId: "333333333333", terminal: "live", status: "running" },
+      { shortId: "333333333333", terminal: "t1", status: "running" },
       { shortId: "444444444444", status: "cancelled" },
     ] }),
   });
   assert.deepEqual(result.durableTerminals.map(({ classification, shortId }: { classification: string; shortId: string | null }) => [classification, shortId]),
     [["unknown", null], ["unknown", null]]);
   assert.deepEqual(result.warnings.map((warning: { type: string }) => warning.type), ["terminalBindingConflict", "terminalBindingConflict"]);
-  assert.match(auditMarkdown(result), /终端 finished 的事务归属存在冲突/);
+  assert.match(auditMarkdown(result), /终端 ta 的事务归属存在冲突/);
 });
 
 test("audit redacts paths with parentheses and pipes without changing the Markdown columns", async () => {
@@ -1256,8 +1416,8 @@ test("audit redacts paths with parentheses and pipes without changing the Markdo
     "/tmp/Work|archive/private-note.md"]) {
     const dependencies = {
       exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [
-        { address: "named", name: `durable-example ${path}`, cwd: path, state: "live", status: "idle" },
-        { address: "workspace", cwd: `${path}/durable-222222222222`, state: "finished" },
+        { address: "td", name: `durable-example ${path}`, cwd: path, state: "live", status: "idle" },
+        { address: "te", cwd: `${path}/durable-222222222222`, state: "finished" },
       ] }) }),
       fetcher: async () => Response.json({ transactions: [
         { shortId: "222222222222", status: "waiting-human", repository: "fixture|repo", phase: `Phase ${path}`, waitingReason: `Review ${path}` },

@@ -1,13 +1,15 @@
 import { execFile } from "node:child_process";
 import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { stableKey, type Workflow } from "./event_router.ts";
 import { redactBucketText, truncateUtf8, type BucketSecrets } from "./bucket_entries.ts";
 import { projectHandoffContext } from "./durable_handoff.ts";
 import type { HcTurnStatus, RunnerObservation } from "./durable_lifecycle.ts";
+import { isLocalTerminalAddress, listLocalHerdrInventory, localTerminalOccupiesWorkspace,
+  type LocalInventoryResult, type LocalTerminal } from "./herdr_inventory.ts";
 import type { DurableStore, Transaction } from "./durable_store.ts";
 
 export type RunnerProbe = "live" | "offline" | "exited" | "session-unrecoverable" | "unavailable" | "unknown" | { exitCode: number };
@@ -51,11 +53,8 @@ export interface DurableRunner {
 
 const exec = promisify(execFile);
 const launcher = fileURLToPath(new URL("./durable_runner_child.ts", import.meta.url));
-type Terminal = { address: string; name?: string; state: "live" | "finished"; cwd?: string; status?: string;
-  exit_code?: number; created_ms?: number; turn?: unknown; parent?: string };
-export type RunnerInventory = { terminals: Terminal[]; complete: boolean } | "unavailable" | "offline" | "unknown";
+export type RunnerInventory = LocalInventoryResult | "unavailable" | "offline";
 const turnStatuses = new Set<HcTurnStatus>(["working", "done", "idle", "blocked", "error"]);
-const terminalAddress = /^t[0-9a-z]+$/;
 const durableName = (name: unknown): name is string => typeof name === "string" && /^durable-/.test(name);
 const terminalCreatedMs = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 export const piSessionUnrecoverableExit = 66;
@@ -120,16 +119,6 @@ export function piSessionFile(directory: string, sessionId: string, workspace: s
   }
 }
 
-function realTerminalPath(path: string) {
-  try { return realpathSync.native(path); }
-  catch { return undefined; }
-}
-
-function containsTerminalPath(workspace: string, cwd: string) {
-  const child = relative(workspace, cwd);
-  return child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
-}
-
 export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin = "hc", launchPath?: readonly string[]): DurableRunner &
   Required<Pick<DurableRunner, "cleanup" | "hasTerminalAtWorkspace" | "listInventory" | "inspectFromInventory" | "findFromInventory" | "readTail">> {
   const root = join(stateDir, "worker-sessions");
@@ -149,19 +138,12 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       env: { ...process.env, PATH: runnerPath().join(delimiter) } })).stdout;
   }
   async function inventory(signal?: AbortSignal): Promise<RunnerInventory> {
-    let output: string;
-    try { output = await hc(["ls", "--all", "--json"], signal); }
+    try { return await listLocalHerdrInventory(args => hc(args, signal)); }
     catch (error) {
       signal?.throwIfAborted();
       const failure = error as NodeJS.ErrnoException & { killed?: boolean };
       return failure.killed ? "offline" : "unavailable";
     }
-    try {
-      const response = JSON.parse(output) as { terminals?: Terminal[]; hidden_finished?: number };
-      if (!Array.isArray(response.terminals) || response.terminals.some((t) => typeof t.address !== "string" ||
-        (t.state !== "live" && t.state !== "finished"))) return "unknown";
-      return { terminals: response.terminals, complete: response.hidden_finished === undefined || response.hidden_finished === 0 };
-    } catch { return "unknown"; }
   }
   async function terminals(signal?: AbortSignal, requireComplete = false) {
     const result = await inventory(signal);
@@ -183,7 +165,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       if (!stat.isFile() || (stat.mode & 0o7777) !== 0o600 || stat.nlink !== 1 ||
         stat.uid !== process.getuid?.() || stat.size > 16_384) return;
       const receipt = JSON.parse(readFileSync(fd, "utf8"));
-      if (receipt?.workspace === workspace && typeof receipt.terminal === "string" && terminalAddress.test(receipt.terminal)) {
+      if (receipt?.workspace === workspace && isLocalTerminalAddress(receipt.terminal)) {
         return receipt.terminal;
       }
     } catch { /* Reconcile from inventory when the receipt cannot be verified. */ }
@@ -216,7 +198,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
 
   function findFromInventory(name: string, snapshot: RunnerInventory, cleanupWorkspace?: string): RunnerStart | "absent" {
     const list = typeof snapshot === "string" ? snapshot : cleanupWorkspace && !snapshot.complete ? "unknown" : snapshot.terminals;
-    if (!Array.isArray(list)) return list === "unavailable" ? list : "unknown";
+    if (typeof list === "string") return list === "unavailable" ? list : "unknown";
     if (cleanupWorkspace !== undefined) {
       const inWorkspace = list.filter(candidate => candidate.cwd === cleanupWorkspace);
       const matches = inWorkspace.filter(candidate => candidate.name === name);
@@ -244,7 +226,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
     inspectFromInventory,
     findFromInventory,
     async readTail(terminal, signal, secrets) {
-      if (!/^durable-[a-f0-9]{24}$/.test(terminal) && !terminalAddress.test(terminal)) return;
+      if (!/^durable-[a-f0-9]{24}$/.test(terminal) && !isLocalTerminalAddress(terminal)) return;
       try {
         const { stdout } = await exec(hcBin, ["read", terminal], {
           timeout: Math.min(dispatchTimeoutMs, 2_000), signal, maxBuffer: 128 * 1024,
@@ -257,28 +239,13 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
     },
     async hasTerminalAtWorkspace(workspace, signal) {
       if (!isAbsolute(workspace)) return "unavailable";
-      const list = await terminals(signal, true);
-      if (!Array.isArray(list)) return "unavailable";
-      const normalized = resolve(workspace);
-      const canonical = realTerminalPath(workspace) ?? normalized;
-      let unknownCwd = false;
-      for (const { cwd, state } of list) {
-        if (typeof cwd !== "string" || !isAbsolute(cwd)) {
-          unknownCwd = true;
-          continue;
-        }
-        const normalizedCwd = resolve(cwd);
-        if (cwd === workspace || containsTerminalPath(normalized, normalizedCwd) || containsTerminalPath(canonical, normalizedCwd)) return "occupied";
-        const canonicalCwd = realTerminalPath(cwd);
-        if (canonicalCwd && (containsTerminalPath(canonical, canonicalCwd) || containsTerminalPath(normalized, canonicalCwd))) return "occupied";
-        if (!canonicalCwd && state === "live") unknownCwd = true;
-      }
-      return unknownCwd ? "unavailable" : "clear";
+      const snapshot = await inventory(signal);
+      return typeof snapshot === "string" ? "unavailable" : localTerminalOccupiesWorkspace(workspace, snapshot);
     },
     async identify(terminal, workspace, signal) {
-      if (!terminalAddress.test(terminal) || !workspace) return null;
+      if (!isLocalTerminalAddress(terminal) || !workspace) return null;
       const list = await terminals(signal);
-      const entry = Array.isArray(list) && list.find(({ address }) => address === terminal);
+      const entry = typeof list !== "string" && list.find(({ address }) => address === terminal);
       if (!entry || entry.state !== "live" || entry.cwd !== workspace || !durableName(entry.name)) return null;
       return { terminalName: entry.name, createdMs: terminalCreatedMs(entry.created_ms) };
     },
@@ -287,13 +254,13 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
         unlinkReceipt(receiptPath(terminalName));
         return { status };
       }
-      if (!terminalAddress.test(terminal) || !workspace || terminalName !== null && !durableName(terminalName)) {
+      if (!isLocalTerminalAddress(terminal) || !workspace || terminalName !== null && !durableName(terminalName)) {
         return finish("skipped");
       }
-      const list = await terminals(signal);
-      if (!Array.isArray(list)) return { status: "unavailable" };
-      const entry = list.find(({ address }) => address === terminal);
-      if (!entry) return finish("removed");
+      const snapshot = await inventory(signal);
+      if (typeof snapshot === "string") return { status: "unavailable" };
+      const entry = snapshot.terminals.find(({ address }) => address === terminal);
+      if (!entry) return snapshot.complete ? finish("removed") : { status: "unavailable" };
       const createdMs = terminalCreatedMs(entry.created_ms);
       if (entry.cwd !== workspace || expectedCreation !== null && createdMs !== expectedCreation ||
         entry.state === "live" && mode === "remove-finished") return finish("skipped");
@@ -312,11 +279,11 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
         return finish("removed");
       } catch {
         // The wrapper or another cleanup may have won the race after the listing.
-        const current = await terminals(signal);
-        if (Array.isArray(current)) {
-          const remaining = current.find(({ address }) => address === terminal);
-          if (!remaining) return finish("removed");
-          if (entry.state === "live" && remaining.state === "finished" && remaining.cwd === workspace &&
+        const current = await inventory(signal);
+        if (typeof current !== "string") {
+          const remaining = current.terminals.find(({ address }) => address === terminal);
+          if (!remaining && current.complete) return finish("removed");
+          if (remaining && entry.state === "live" && remaining.state === "finished" && remaining.cwd === workspace &&
             (createdMs === undefined || remaining.created_ms === createdMs) &&
             (remaining.name === undefined || remaining.name === entry.name)) return { status: "killed", observedName: entry.name };
         }
@@ -350,7 +317,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       const { tx, name, resume, workflow, token, callbackUrl, heartbeatSeconds, ghProfile, secretNames, parentHandoff, model } = input;
       const before = await inventory(signal);
       if (typeof before === "string") return before === "unavailable" ? before : "unknown";
-      const terminalKey = (candidate: Terminal) => `${candidate.address}:${candidate.created_ms ?? ""}`;
+      const terminalKey = (candidate: LocalTerminal) => `${candidate.address}:${candidate.created_ms ?? ""}`;
       const beforeKeys = before.complete ? new Set(before.terminals.filter(candidate => candidate.cwd === tx.workspace).map(terminalKey)) : undefined;
       const directory = sessionDir(tx);
       mkdirSync(directory, { mode: 0o700, recursive: true });
@@ -371,7 +338,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
           process.execPath, launcher, file], signal);
         const result = JSON.parse(output) as { address?: unknown; created_ms?: unknown };
         const createdMs = terminalCreatedMs(result.created_ms);
-        if (typeof result.address === "string" && terminalAddress.test(result.address) && createdMs !== undefined) {
+        if (isLocalTerminalAddress(result.address) && createdMs !== undefined) {
           return { terminal: result.address, createdMs };
         }
       } catch { signal?.throwIfAborted(); }
@@ -380,8 +347,8 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
 
       if (beforeKeys !== undefined) {
         const current = await terminals(signal, true);
-        if (Array.isArray(current)) {
-          const matches = current.filter(candidate => candidate.cwd === tx.workspace && terminalAddress.test(candidate.address) &&
+        if (typeof current !== "string") {
+          const matches = current.filter(candidate => candidate.cwd === tx.workspace &&
             !beforeKeys.has(terminalKey(candidate)) && (candidate.name === name ||
               (candidate.state === "finished" && candidate.name === undefined && terminalCreatedMs(candidate.created_ms) !== undefined)));
           if (matches.length === 1) return { terminal: matches[0].address, createdMs: terminalCreatedMs(matches[0].created_ms) };

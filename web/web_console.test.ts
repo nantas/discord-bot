@@ -1317,13 +1317,13 @@ test("snapshot, list and detail expose lifecycle state and stream queue, session
   f.admit("external");
   f.admit("cancelled");
   f.events.db.exec(`UPDATE transactions SET status = 'running', terminal = 't1' WHERE transactionId = 'active';
-    UPDATE transactions SET status = 'waiting-external' WHERE transactionId = 'external';
+    UPDATE transactions SET status = 'waiting-external', terminal = 't2g9', terminalName = 'durable-parked' WHERE transactionId = 'external';
     UPDATE transactions SET status = 'cancelled' WHERE transactionId = 'cancelled'`);
   const web = await consoleFixture(t, f.stateDir, { now: () => now, maxConcurrentTransactions: 3 });
   const headers = await web.signIn();
   type Row = { transactionId: string; ref: string; countsSlot: boolean; queuePosition: number; readyAt: number; queueBlockReason: string;
     hcState: string; hcStatus: string; hcTurn: string; hcActiveChildren: number; hcFinishedChildren: string[]; hcObservedAt: number;
-    stalledSince: number; stallReason: string; lastProgressAt: number };
+    stalledSince: number; stallReason: string; lastProgressAt: number; terminal: string | null; terminalName: string | null };
   type Slots = { used: number; limit: number; consultUsed: number; consultLimit: number; stalledCount: number; holders: { ref: string }[] };
   type Readout = { streamCursor: number; transactions: Row[]; slots: Slots };
   const before = await readJson<Readout>(web, snapshotPath, headers);
@@ -1351,6 +1351,8 @@ test("snapshot, list and detail expose lifecycle state and stream queue, session
   const snapshot = await readJson<Readout>(web, snapshotPath, headers);
   const current = snapshot.transactions.find(row => row.transactionId === "active")!;
   const queued = snapshot.transactions.find(row => row.transactionId === "queued")!;
+  const parked = snapshot.transactions.find(row => row.transactionId === "external")!;
+  assert.deepEqual([parked.countsSlot, parked.terminal, parked.terminalName], [false, "t2g9", "durable-parked"]);
   assert.deepEqual(snapshot.slots, { used: 1, limit: 3, consultUsed: 1, consultLimit: 2, stalledCount: 1,
     holders: [{ transactionId: "active", ref: current.ref, objectKind: "issue", status: "running", phase: "dispatch", terminal: "t1",
       hcState: "live", hcStatus: "done", stalledSince: time - 1000, stallReason: "runner_unclosed_turn", leaseUntil: time + 10_000 }] });

@@ -9,7 +9,8 @@
     "start": "node discord_bot.ts",
     "ask": "npm start",
     "typecheck": "tsc --noEmit",
-    "test": "node --test human_text_guard.test.ts github_ask_tools.test.ts bot_configuration.test.ts native_runtime.test.ts workflow_onboarding.test.ts e2e_verify.test.ts self_deploy.test.ts project_agent.test.ts project_digest.test.ts discord_delivery.test.ts discord_mention.test.ts discord_reply.test.ts deploy/deploy.test.ts relay/relay.test.ts event_bus.test.ts durable_lifecycle.test.ts durable_notice.test.ts durable_transactions.test.ts durable_worktree.test.ts bucket_entries.test.ts ledger_search.test.ts dialogue_bucket.test.ts bot_protocol.test.ts web/web_console.test.ts web/web_ui.test.ts",
+    "check": "node scripts/check_invariants.ts",
+    "test": "node --test scripts/check_invariants.test.ts human_text_guard.test.ts github_ask_tools.test.ts bot_configuration.test.ts native_runtime.test.ts workflow_onboarding.test.ts e2e_verify.test.ts self_deploy.test.ts project_agent.test.ts project_digest.test.ts discord_delivery.test.ts discord_mention.test.ts discord_reply.test.ts deploy/deploy.test.ts relay/relay.test.ts event_bus.test.ts durable_lifecycle.test.ts durable_notice.test.ts durable_transactions.test.ts herdr_inventory.test.ts durable_worktree.test.ts bucket_entries.test.ts ledger_search.test.ts dialogue_bucket.test.ts bot_protocol.test.ts web/web_console.test.ts web/web_ui.test.ts",
     "deploy": "node deploy/deploy.ts"
   },
   "dependencies": {

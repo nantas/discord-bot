@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { listLocalHerdrInventory } from "../../../../herdr_inventory.ts";
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
@@ -157,6 +158,7 @@ export async function liveReview({ workflow, timeout = '240', repoRoot = checkou
     if (!(error instanceof LiveReviewError)) throw new VerificationError('live-review sandbox setup or cleanup failed');
     const failure = new VerificationError(error.message);
     failure.diagnostic = error.diagnostic;
+    failure.retainedSandbox = error.retainedSandbox;
     throw failure;
   } finally {
     process.off('SIGINT', interrupt);
@@ -802,25 +804,23 @@ const unfinishedStatuses = {
   waitingHuman: 'waiting-human', waitingApproval: 'waiting-approval', waitingExternal: 'waiting-external', running: 'running', queued: 'queued',
 };
 const auditTransactionFields = ['shortId', 'repository', 'objectKind', 'objectNumber', 'status', 'phase', 'waitingReason',
-  'queuePosition', 'queueBlockReason', 'hcState', 'hcStatus', 'stalledSince', 'stallReason', 'terminal'];
+  'queuePosition', 'queueBlockReason', 'stalledSince', 'stallReason', 'terminal'];
 
 async function herdrInventory(exec) {
   try {
-    const result = await exec('hc', ['ls', '--all', '--json']);
-    if (result.code === 0) {
-      const { terminals } = object(JSON.parse(result.stdout));
-      if (Array.isArray(terminals) && terminals.every(row => typeof row?.address === 'string' && row.address)) {
-        return { hcAvailable: true, terminals };
-      }
-    }
+    return await listLocalHerdrInventory(async args => {
+      const { code, stdout } = await exec('hc', args);
+      if (code !== 0) throw new Error('Herdr list failed');
+      return stdout;
+    });
   } catch {
     // Do not expose command failures or inventory data through errors.
+    return 'unknown';
   }
-  return { hcAvailable: false, terminals: [] };
 }
 
-function terminalClassification({ state, status }, activeChildrenCount, transaction, ambiguous) {
-  if (ambiguous) return 'unknown';
+function terminalClassification({ state, status }, activeChildrenCount, transaction, hcComplete, ambiguous) {
+  if (!hcComplete || ambiguous) return 'unknown';
   if (state === 'finished') return 'reclaimable_finished';
   if (state !== 'live') return 'unknown';
   if (status === 'working' || activeChildrenCount > 0) return 'active';
@@ -832,13 +832,17 @@ function terminalClassification({ state, status }, activeChildrenCount, transact
 
 export async function audit({ baseUrl, fetcher = fetch, exec = command } = {}) {
   const get = consoleClient(baseUrl, fetcher);
-  const [snapshot, { hcAvailable, terminals }] = await Promise.all([
+  const [snapshot, inventory] = await Promise.all([
     get(snapshotPath).then(response => responseJson(response, 'snapshot')), herdrInventory(exec),
   ]);
+  const hcAvailable = inventory !== 'unknown';
+  const hcComplete = hcAvailable && inventory.complete;
+  const terminals = hcAvailable ? inventory.terminals : [];
   requireThat(Array.isArray(snapshot.transactions), 'unexpected snapshot shape');
   const { slots, slotWarnings } = slotsSummary(snapshot.slots);
   const warnings = [...slotWarnings];
   if (!hcAvailable) warnings.push({ type: 'hcUnavailable', note: '无法读取 Herdr 终端清单。' });
+  else if (!hcComplete) warnings.push({ type: 'hcIncomplete', note: 'Herdr 终端清单不完整。' });
   const holders = list(slots?.holders);
   const slotById = new Map(holders.filter(row => row.transactionId != null).map(row => [row.transactionId, row]));
   const snapshotIds = new Set(snapshot.transactions.map(row => row?.transactionId).filter(id => id != null));
@@ -850,7 +854,8 @@ export async function audit({ baseUrl, fetcher = fetch, exec = command } = {}) {
     const slotTerminal = slotById.get(row?.transactionId)?.terminal;
     evidence.terminal ??= slotTerminal ?? null;
     evidence.shortId ??= prefix ?? null;
-    return { prefix, slotTerminal, terminalName: row?.terminalName, evidence, terminals: [] };
+    evidence.lastRunnerObservation = { state: row?.hcState ?? null, status: row?.hcStatus ?? null };
+    return { prefix, slotTerminal, terminalName: row?.terminalName, evidence, terminals: [], conflicted: false };
   });
   const activeChildCounts = new Map();
   for (const { parent, state } of terminals) {
@@ -858,39 +863,52 @@ export async function audit({ baseUrl, fetcher = fetch, exec = command } = {}) {
   }
   const durableTerminals = [];
   for (const terminal of terminals) {
-    const { address, name, cwd, state, status } = terminal;
+    const { address, name, cwd, parent, state, status } = terminal;
     const durableName = typeof name === 'string' && name.startsWith('durable-');
     const workspaceId = typeof cwd === 'string' ? cwd.match(/\/durable-([0-9a-f]{12})/)?.[1] : null;
-    if (!durableName && !workspaceId) continue;
     const nameId = durableName ? name.match(/^durable-([0-9a-f]{12})(?![0-9a-f])/)?.[1] : null;
     const prefixes = [nameId, workspaceId].filter(Boolean);
     const matches = transactions.filter(tx => tx.evidence.terminal === address || tx.slotTerminal === address ||
       (durableName && (tx.evidence.terminal === name || tx.terminalName === name)) ||
-      prefixes.some(prefix => prefix === tx.evidence.shortId || prefix === tx.prefix));
-    const ambiguous = matches.length > 1 || Boolean(nameId && workspaceId && nameId !== workspaceId);
+      (!parent && prefixes.some(prefix => prefix === tx.evidence.shortId || prefix === tx.prefix)));
+    // A child shares its parent's workspace without binding it to a transaction.
+    if (!matches.length && (parent || !durableName && !workspaceId)) continue;
+    const identityConflict = matches.some(tx => {
+      const transactionId = tx.prefix ?? (/^[0-9a-f]{12}$/.test(tx.evidence.shortId) ? tx.evidence.shortId : null);
+      return (name != null && tx.terminalName != null && name !== tx.terminalName) ||
+        (workspaceId != null && transactionId != null && workspaceId !== transactionId);
+    });
+    const ambiguous = identityConflict || matches.length > 1 || Boolean(nameId && workspaceId && nameId !== workspaceId);
     const match = matches.length === 1 && !ambiguous ? matches[0] : null;
     const tx = match?.evidence;
     const activeChildrenCount = activeChildCounts.get(address) ?? 0;
-    if (ambiguous) warnings.push({ type: 'terminalBindingConflict', note: `终端 ${address} 的事务归属存在冲突。` });
+    if (ambiguous) {
+      warnings.push({ type: 'terminalBindingConflict', note: `终端 ${address} 的事务归属存在冲突。` });
+      for (const candidate of matches) candidate.conflicted = true;
+    }
     match?.terminals.push(terminal);
     durableTerminals.push({ ...fields(terminal, ['address', 'name', 'state', 'status']), activeChildrenCount,
-      classification: terminalClassification({ state, status }, activeChildrenCount, tx, ambiguous),
+      classification: terminalClassification({ state, status }, activeChildrenCount, tx, hcComplete, ambiguous),
       shortId: tx?.shortId ?? null, transactionStatus: tx?.status ?? null });
   }
-  for (const { evidence, terminals: matched } of transactions) {
+  for (const { evidence, terminals: matched, conflicted } of transactions) {
     const live = matched.filter(terminal => terminal.state === 'live');
-    if (live.length === 1) evidence.terminal ??= live[0].address;
-    else if (matched.length === 1) evidence.terminal ??= matched[0].address;
+    const bound = matched.find(terminal => terminal.address === evidence.terminal);
+    const current = bound ?? (live.length === 1 ? live[0] : matched.length === 1 ? matched[0] : undefined);
+    evidence.terminal ??= current?.address ?? null;
+    if (!hcComplete || conflicted) evidence.currentTerminal = { state: 'unknown' };
+    else if (current) evidence.currentTerminal = fields(current, ['address', 'state', 'status']);
+    else evidence.currentTerminal = { state: matched.length ? 'unknown' : 'absent' };
   }
   const unfinished = transactions.map(tx => tx.evidence);
   const unfinishedTransactions = Object.fromEntries(Object.entries(unfinishedStatuses).map(([group, status]) =>
     [group, unfinished.filter(row => row.status === status)]));
-  return redact({ hcAvailable, slots, durableTerminals, unfinishedTransactions, warnings });
+  return redact({ hcAvailable, hcComplete, slots, durableTerminals, unfinishedTransactions, warnings });
 }
 
 export function auditMarkdown(result) {
-  const { hcAvailable, slots, durableTerminals, unfinishedTransactions, warnings } = redact(result);
-  const sections = ['## Durable Agent 巡检', '', `Herdr 清单${hcAvailable ? '可用' : '不可用'}。`];
+  const { hcAvailable, hcComplete, slots, durableTerminals, unfinishedTransactions, warnings } = redact(result);
+  const sections = ['## Durable Agent 巡检', '', `Herdr 清单${hcAvailable ? (hcComplete ? '可用' : '不完整') : '不可用'}。`];
   sections.push(slots ? `执行槽 ${slots.used}/${slots.limit} · 咨询槽 ${markdownCell(slots.consultUsed)}/${markdownCell(slots.consultLimit)} · 停滞 ${slots.stalledCount}` : '执行槽数据不可用。');
   if (warnings.length) {
     sections.push('');
@@ -911,8 +929,14 @@ export function auditMarkdown(result) {
     if (!transactions.length) continue;
     sections.push('', '| 事务 | 仓库与对象 | Phase | 等待原因 | 排队位置与原因 | Herdr | 停滞时间与原因 |', '| --- | --- | --- | --- | --- | --- | --- |');
     const join = (...values) => values.filter(value => value != null).join(' · ') || null;
-    for (const tx of transactions) sections.push(row([tx.shortId, join(tx.repository, tx.objectKind, tx.objectNumber), tx.phase,
-      tx.waitingReason, join(tx.queuePosition, tx.queueBlockReason), join(tx.terminal, tx.hcState, tx.hcStatus), join(tx.stalledSince, tx.stallReason)]));
+    for (const tx of transactions) {
+      const current = tx.currentTerminal;
+      const observed = join(tx.lastRunnerObservation.state, tx.lastRunnerObservation.status);
+      const herdr = current.address ? join(current.address, current.state, current.status)
+        : `${current.state}${observed ? `（上次观测: ${observed}）` : ''}`;
+      sections.push(row([tx.shortId, join(tx.repository, tx.objectKind, tx.objectNumber), tx.phase,
+        tx.waitingReason, join(tx.queuePosition, tx.queueBlockReason), herdr, join(tx.stalledSince, tx.stallReason)]));
+    }
   }
   return sections.join('\n');
 }
@@ -1063,7 +1087,10 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
   } catch (error) {
     const message = error instanceof VerificationError || name === 'preflight' && error.constructor === Error ? error.message :
       error.name === 'TimeoutError' ? 'local verification timed out' : 'verification failed';
-    return { output: JSON.stringify(redact({ ok: false, error: message, diagnostic: error instanceof VerificationError ? error.diagnostic : undefined }), null, 2), code: 1 };
+    const report = redact({ ok: false, error: message, diagnostic: error instanceof VerificationError ? error.diagnostic : undefined });
+    // The sandbox path is generated by live-review and is required for local reconciliation.
+    if (name === 'live-review' && error instanceof VerificationError && error.retainedSandbox) report.retainedSandbox = error.retainedSandbox;
+    return { output: JSON.stringify(report, null, 2), code: 1 };
   }
 }
 
