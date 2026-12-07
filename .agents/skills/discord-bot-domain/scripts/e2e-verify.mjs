@@ -533,6 +533,9 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
   requireThat(typeof verifyTypecheck === 'boolean', 'verifyTypecheck must be a boolean');
   requireThat(!rollback || (expectedSha === undefined && expectedCurrentSha === undefined && !verifyTypecheck),
     'expected SHA and typecheck options are for deploy');
+  // A deploy must name the reviewed commit so a moved origin cannot silently ship something else.
+  requireThat(rollback || typeof expectedSha === 'string' && shaPattern.test(expectedSha),
+    '--expected-sha is required for deploy rollout and must be a 40-hex commit');
   requireThat(expectedCurrentSha === undefined || shaPattern.test(expectedCurrentSha), 'invalid confirmed current SHA');
   requireThat(!rollback || !(requestedId && sha), 'use either --release or --sha to select a rollback');
   requireThat(!rollback || sha === undefined || shaPattern.test(sha), 'rollback --sha must be a 40-hex commit');
@@ -710,6 +713,12 @@ function summarizeRequest(row, detail) {
   const links = object(detail.links);
   const sourceMessageUrl = discordUrl(envelope.object?.sourceMessageUrl ?? tx.sourceMessageUrl ?? detail.sourceMessageUrl);
   const latestDiscordUrl = discordUrl(detail.latestDiscordUrl ?? detail.agentStatus?.latestDiscordUrl ?? tx.latestDiscordUrl ?? links.discordUrl);
+  // A missing projection means the console served no crash evidence; it must not look like "no crashes".
+  const runnerExits = Array.isArray(detail.runnerExits)
+    ? detail.runnerExits.map(exit => fields(exit, ['exitCode', 'generation', 'version', 'consecutiveCrashes', 'recordedAt'])) : null;
+  const runnerAbnormalExitCount = Number.isSafeInteger(detail.runnerAbnormalExitCount) ? detail.runnerAbnormalExitCount : null;
+  const presentationReceiptCount = Number.isSafeInteger(detail.presentationReceiptCount) ? detail.presentationReceiptCount : null;
+  const latestPresentationStatus = ['completed', 'pending'].includes(detail.latestPresentationStatus) ? detail.latestPresentationStatus : null;
   const sourceChannelId = channel(sourceMessageUrl);
   const latestChannelId = channel(latestDiscordUrl);
   const channelDrift = Boolean(sourceChannelId && latestChannelId && sourceChannelId !== latestChannelId);
@@ -722,14 +731,166 @@ function summarizeRequest(row, detail) {
     approvalCount: Number.isSafeInteger(row.approvalCount) ? row.approvalCount : approvals.length, approvals,
     approvalAudits: list(detail.items).filter(item => item.kind === 'approvalAudit').map(auditEvidence),
     ...summarizeIssues(list(detail.items), envelope.action, links, tx.summary), sourceMessageUrl, latestDiscordUrl,
+    presentationReceiptCount, latestPresentationStatus, runnerExits, runnerAbnormalExitCount,
     evidenceEndpointStatus: detail.evidenceEndpointStatus, channelDrift, sourceChannelId, latestChannelId,
     driftedChannels: channelDrift ? [latestChannelId] : [], historicalDriftedChannels };
 }
 
-export async function observe({ since, baseUrl, fetcher = fetch } = {}) {
+// Approval receipts record the business decision; approval audits only record whether a reply was accepted.
+const decisionTokens = {
+  approved: ['approved', 'approve', 'accepted', 'accept', 'allowed', 'allow'],
+  rejected: ['rejected', 'reject', 'denied', 'deny'],
+};
+const strictWarningTypes = ['unavailable_pre_rollout', 'stalledSlotHolder', 'stalledSlots', 'slotsSaturated', 'allSlotsStalled'];
+
+function canonicalDecision(value) {
+  const token = String(value).trim().toLowerCase();
+  for (const [decision, aliases] of Object.entries(decisionTokens)) if (aliases.includes(token)) return decision;
+  return token;
+}
+
+function normalizedList(value, flag) {
+  if (value === undefined || value === null) return [];
+  const values = Array.isArray(value) ? value : [value];
+  const tokens = values.flatMap(entry => String(entry).split(',')).map(entry => entry.trim());
+  requireThat(tokens.length > 0 && tokens.every(Boolean), `${flag} requires a non-empty value`);
+  return tokens;
+}
+
+function decisionStates(record) {
+  const decision = typeof record.decision === 'string' && record.decision ? canonicalDecision(record.decision) : null;
+  const choice = typeof record.choice === 'string' && record.choice ? canonicalDecision(record.choice) : null;
+  // A multiple-choice reply records the decision "choice" plus the selected choice ID; both are valid outcomes.
+  if (decision) return decision === 'choice' && choice ? [decision, choice] : [decision];
+  return choice ? [choice] : [];
+}
+
+function approvalMatches(tx, { scope, outcome }) {
+  const approvals = tx.approvals.filter(approval => approval.scope === scope);
+  if (!outcome) return approvals.length > 0;
+  const expected = canonicalDecision(outcome);
+  // The audit disposition (accepted/denied) never substitutes for the recorded business decision.
+  const auditStates = tx.approvalAudits.reduce((states, audit) => {
+    const recorded = decisionStates(object(audit.reply));
+    if (recorded.length) {
+      const key = String(audit.approvalId ?? '');
+      states.set(key, [...(states.get(key) ?? []), ...recorded]);
+    }
+    return states;
+  }, new Map());
+  return approvals.some(approval => approvalStates(approval, auditStates).includes(expected));
+}
+
+function approvalStates(approval, auditStates) {
+  if (approval.invalidated) return ['invalidated'];
+  const receipt = approval.receipt;
+  if (typeof receipt === 'string') return [canonicalDecision(receipt)];
+  const recorded = decisionStates(object(receipt));
+  if (recorded.length) return recorded;
+  const audited = auditStates.get(String(approval.approvalId ?? ''));
+  if (audited?.length) return audited;
+  return receipt == null && !approval.invalidated && approval.consumedAt == null ? ['pending'] : [];
+}
+
+function reconcileObserved(observation, expectations) {
+  const { actions = [], minTx, sourceMessage, approvals = [], createdIssue = false, presentation = false,
+    noDrift = false, noRunnerCrash = false, strict = false } = expectations;
+  const requests = observation.discordRequests;
+  // A supplied source binds every transaction-level expectation to that source's chain.
+  const scoped = sourceMessage === undefined ? requests : requests.filter(tx => tx.sourceMessageUrl === sourceMessage);
+  const scopedIds = new Set(scoped.map(tx => tx.transactionId).filter(id => typeof id === 'string'));
+  const failures = [];
+  let checked = 0;
+  const expect = (condition, check, note) => {
+    checked++;
+    if (!condition) failures.push({ check, note });
+  };
+  const label = tx => String(tx.shortId ?? tx.transactionId ?? 'unknown');
+  for (const action of actions) {
+    expect(scoped.some(tx => String(tx.action ?? '').toUpperCase() === action), 'expectAction',
+      `no matched transaction ran ${action} in the window.`);
+  }
+  if (minTx !== undefined) {
+    expect(scoped.length >= minTx, 'expectMinTx', sourceMessage === undefined ?
+      `matched ${scoped.length} transaction(s) but expected at least ${minTx}.` :
+      `matched ${scoped.length} transaction(s) for the expected source message but expected at least ${minTx}.`);
+  }
+  if (sourceMessage !== undefined) {
+    expect(scoped.length > 0, 'expectSourceMessage', 'no matched transaction used the expected source message.');
+  }
+  for (const approval of approvals) {
+    expect(scoped.some(tx => approvalMatches(tx, approval)), 'expectApproval',
+      `no matched transaction recorded approval ${approval.outcome ? `${approval.scope}:${approval.outcome}` : approval.scope}.`);
+  }
+  if (createdIssue) {
+    expect(scoped.some(tx => tx.createdIssueUrls.length > 0), 'expectCreatedIssue',
+      'no matched transaction has a confirmed created Issue URL.');
+  }
+  if (presentation) {
+    const missing = scoped.filter(tx => !tx.latestDiscordUrl && tx.latestPresentationStatus !== 'completed');
+    expect(scoped.length > 0 && !missing.length, 'expectPresentation', scoped.length ?
+      `no Discord presentation receipt for ${missing.map(label).join(', ')}.` : 'no matched transaction carries a Discord presentation receipt.');
+  }
+  if (noDrift) {
+    const drifted = scoped.filter(tx => tx.channelDrift).length;
+    expect(drifted === 0, 'expectNoDrift', `${drifted} matched transaction(s) posted outside their source channel.`);
+  }
+  if (noRunnerCrash) {
+    // This gate checks recorded process exits (durable runner-crash receipts); stalled or unclosed turns
+    // stay separate slot warnings and are covered by --strict. A capped display window proves absence only
+    // together with the authoritative aggregate; missing evidence never passes the gate.
+    const unavailable = scoped.filter(tx => tx.runnerExits === null);
+    const uncounted = scoped.filter(tx => tx.runnerExits !== null && typeof tx.runnerAbnormalExitCount !== 'number');
+    const abnormal = [];
+    for (const tx of scoped) {
+      if (tx.runnerExits === null || typeof tx.runnerAbnormalExitCount !== 'number') continue;
+      const codes = tx.runnerExits.filter(exit => exit.exitCode !== 0).map(exit => `exit ${exit.exitCode ?? 'unknown'}`);
+      if (codes.length || tx.runnerAbnormalExitCount > 0) {
+        const total = Math.max(tx.runnerAbnormalExitCount, codes.length);
+        abnormal.push(`${label(tx)} (${total} abnormal exit(s)${codes.length ? `, latest ${codes.join(', ')}` : ', beyond the latest receipts'})`);
+      }
+    }
+    const notes = [];
+    if (unavailable.length) notes.push(`crash evidence is unavailable for ${unavailable.map(label).join(', ')}`);
+    if (uncounted.length) notes.push(`authoritative crash count is unavailable for ${uncounted.map(label).join(', ')}`);
+    if (abnormal.length) notes.push(`abnormal runner exits were recorded for ${abnormal.join(', ')}`);
+    expect(!notes.length, 'expectNoRunnerCrash', `${notes.join('; ')}.`);
+  }
+  if (strict) {
+    // Source scoping only narrows warnings when the caller names a source chain.
+    const inScope = sourceMessage === undefined ? () => true
+      : warning => warning.transactionId == null || scopedIds.has(warning.transactionId);
+    const flagged = strictWarningTypes.filter(type => observation.warnings.some(warning => warning.type === type && inScope(warning)));
+    expect(!flagged.length, 'strict', `strict mode rejected ${flagged.join(', ')} warnings.`);
+  }
+  return { checked, passed: !failures.length, failures };
+}
+
+export async function observe({ since, baseUrl, fetcher = fetch, expectAction, expectMinTx, expectSourceMessage, expectApproval,
+  expectCreatedIssue = false, expectPresentation = false, expectNoDrift = false, expectNoRunnerCrash = false, strict = false } = {}) {
   const timestamp = since === undefined ? -Infinity : Date.parse(since);
   requireThat(since === undefined || /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.test(since) &&
     Number.isFinite(timestamp), 'since must be an ISO timestamp with timezone');
+  const actions = normalizedList(expectAction, '--expect-action').map(action => action.toUpperCase());
+  requireThat(actions.every(action => /^[A-Z][A-Z0-9_]*$/.test(action)), 'expected actions must be protocol action names');
+  requireThat(expectMinTx === undefined || /^\d+$/.test(String(expectMinTx)) && Number.isSafeInteger(Number(expectMinTx)),
+    'expected transaction count must be a non-negative integer');
+  requireThat(expectSourceMessage === undefined || discordUrl(expectSourceMessage) !== null,
+    'expected source message must be a Discord message URL');
+  const approvals = normalizedList(expectApproval, '--expect-approval').map(spec => {
+    const separator = spec.indexOf(':');
+    const scope = separator < 0 ? spec : spec.slice(0, separator);
+    const outcome = separator < 0 ? undefined : spec.slice(separator + 1).toLowerCase();
+    requireThat(/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(scope) && (outcome === undefined || /^[a-z][a-z_-]*$/.test(outcome)),
+      'expected approval must be SCOPE or SCOPE:OUTCOME');
+    return { scope, outcome };
+  });
+  requireThat([expectCreatedIssue, expectPresentation, expectNoDrift, expectNoRunnerCrash, strict]
+    .every(value => typeof value === 'boolean'), 'observe expectation flags must be booleans');
+  if (strict) {
+    expectNoDrift = true;
+    expectNoRunnerCrash = true;
+  }
   const get = consoleClient(baseUrl, fetcher);
   const snapshot = await responseJson(await get(snapshotPath), 'snapshot');
   requireThat(Array.isArray(snapshot.transactions) && Array.isArray(snapshot.dialogueBuckets), 'unexpected snapshot shape');
@@ -754,18 +915,29 @@ export async function observe({ since, baseUrl, fetcher = fetch } = {}) {
   }
   const evidenceEndpointStatus = warnings.some(warning => warning.type === 'unavailable_pre_rollout') ? 'unavailable_pre_rollout' :
     discordRequests.length ? 'available' : 'not_requested';
-  return redact({ since: since ?? null, dialogueBuckets, discordRequests, evidenceEndpointStatus, slots,
-    channelDriftCount: discordRequests.filter(tx => tx.channelDrift).length, warnings });
+  const channelDriftCount = discordRequests.filter(tx => tx.channelDrift).length;
+  const reconciled = reconcileObserved({ discordRequests, warnings, channelDriftCount },
+    { actions, minTx: expectMinTx === undefined ? undefined : Number(expectMinTx), sourceMessage: expectSourceMessage, approvals,
+      createdIssue: expectCreatedIssue, presentation: expectPresentation, noDrift: expectNoDrift, noRunnerCrash: expectNoRunnerCrash, strict });
+  return redact({ since: since ?? null, dialogueBuckets, discordRequests, evidenceEndpointStatus, slots, channelDriftCount, warnings,
+    reconciliation: reconciled });
 }
 
 const markdownCell = value => String(value ?? '—')
   .replace(/[\r\n\u0000-\u001f]/g, ' ').replace(/[\\`*_{}\[\]<>|@]/g, '\\$&');
 export function observeMarkdown(observation) {
-  const { since, dialogueBuckets, discordRequests, evidenceEndpointStatus, channelDriftCount, warnings, slots } = redact(observation);
+  const { since, dialogueBuckets, discordRequests, evidenceEndpointStatus, channelDriftCount, warnings, slots, reconciliation } = redact(observation);
   const sections = ['## Discord Bot onboarding evidence', '', `Since: ${markdownCell(since ?? 'current snapshot')}`,
     `Dialogue buckets: ${dialogueBuckets.length} · Discord requests: ${discordRequests.length} · Channel drift: ${channelDriftCount}`,
     `Evidence endpoint: ${evidenceEndpointStatus}`];
   if (slots) sections.push(`Execution slots: ${slots.used}/${slots.limit} · Stalled: ${slots.stalledCount}`);
+  if (reconciliation?.checked) {
+    sections.push(`Reconciliation: ${reconciliation.passed ? 'passed' : 'failed'} (${reconciliation.checked} checks)`);
+    if (reconciliation.failures.length) {
+      sections.push('', '### Reconciliation failures', '');
+      for (const failure of reconciliation.failures) sections.push(`- ${markdownCell(failure.check)} · ${markdownCell(failure.note)}`);
+    }
+  }
   if (warnings.length) {
     sections.push('', '### Warnings', '');
     for (const warning of warnings) {
@@ -789,6 +961,9 @@ export function observeMarkdown(observation) {
       approval.status ?? approval.receipt?.decision ?? approval.receipt?.choice ?? (approval.invalidated ? 'invalidated' : approval.consumedAt ? 'consumed' : approval.receipt ? 'recorded' : 'pending')].map(markdownCell).join(' · ')}`);
     for (const audit of tx.approvalAudits) sections.push(`  - Audit ${[audit.approvalId, audit.outcome, audit.createdAt].map(markdownCell).join(' · ')}`);
     if (tx.summary) sections.push(`- Summary ${markdownCell(tx.summary)}.`);
+    if (tx.presentationReceiptCount != null) sections.push(`- Presentation receipts ${markdownCell(tx.presentationReceiptCount)} · latest ${markdownCell(tx.latestPresentationStatus ?? 'unavailable')}.`);
+    for (const exit of list(tx.runnerExits)) sections.push(`- Runner exit ${markdownCell(exit.exitCode ?? 'unknown')} at version ${markdownCell(exit.version)} (generation ${markdownCell(exit.generation)}).`);
+    if (tx.runnerAbnormalExitCount > 0) sections.push(`- Abnormal runner exits ${markdownCell(tx.runnerAbnormalExitCount)} (all recorded exits, beyond the latest receipts too).`);
     if (tx.historicalDriftedChannels.length) sections.push(`- Historical Discord channels ${tx.historicalDriftedChannels.join(', ')}.`);
     if (tx.sourceMessageUrl) sections.push(`- Source message <${tx.sourceMessageUrl}>`);
     if (tx.latestDiscordUrl) sections.push(`- Latest Discord message <${tx.latestDiscordUrl}>`);
@@ -1053,10 +1228,14 @@ export async function cleanup({ apply = false, target = 'origin/main', repoRoot,
 
 const commands = { preflight, isolated, "live-review": liveReview, health, audit, rollout, observe, cleanup };
 const healthFlags = { 'base-url': 'value', label: 'value', 'repo-root': 'value', 'deploy-root': 'value', 'stdout-log': 'value', 'stderr-log': 'value' };
+const repeatableFlags = new Set(['expect-action', 'expect-approval']);
 const flags = {
   preflight: { workflow: 'value', offline: true }, isolated: { workflow: 'value' }, 'live-review': { workflow: 'value', timeout: 'value' },
   health: healthFlags, audit: { 'base-url': 'value', markdown: true }, rollout: { ...healthFlags, apply: true, rollback: true, sha: 'value', 'expected-sha': 'value', 'verify-typecheck': true, release: 'value', retain: 'value' },
-  observe: { since: 'value', 'base-url': 'value' }, cleanup: { apply: true, check: true, target: 'value', 'repo-root': 'value' },
+  observe: { since: 'value', 'base-url': 'value', 'expect-action': 'value', 'expect-min-tx': 'value', 'expect-source-message': 'value',
+    'expect-approval': 'value', 'expect-created-issue': true, 'expect-presentation': true, 'expect-no-drift': true,
+    'expect-no-runner-crash': true, strict: true },
+  cleanup: { apply: true, check: true, target: 'value', 'repo-root': 'value' },
 };
 
 export async function main(argv = process.argv.slice(2), dependencies = {}) {
@@ -1068,18 +1247,22 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
       const flag = args[i];
       const key = flag.slice(2);
       const option = key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-      requireThat(flag.startsWith('--') && (key === 'markdown' || Object.hasOwn(flags[name], key)) && !Object.hasOwn(opts, option), 'unknown or duplicate option');
+      const repeatable = repeatableFlags.has(key);
+      requireThat(flag.startsWith('--') && (key === 'markdown' || Object.hasOwn(flags[name], key)) &&
+        (repeatable || !Object.hasOwn(opts, option)), 'unknown or duplicate option');
       if (key === 'markdown' || flags[name][key] === true) opts[option] = true;
       else {
         const value = args[++i];
         requireThat(value && !value.startsWith('--'), `missing value for --${key}`);
-        opts[option] = value;
+        if (repeatable) opts[option] = [...(opts[option] ?? []), value];
+        else opts[option] = value;
       }
     }
     requireThat(!(opts.apply && opts.check), '--apply and --check are mutually exclusive');
     const result = await commands[name]({ ...dependencies, ...opts });
     const failed = name === 'health' && !result.healthy || name === 'cleanup' && opts.apply &&
-      [...result.worktrees, ...result.branches].some(item => item.status === 'blocked');
+      [...result.worktrees, ...result.branches].some(item => item.status === 'blocked') ||
+      name === 'observe' && result.reconciliation?.passed === false;
     const json = JSON.stringify(redact({ ok: !failed, command: name, ...result }), null, 2);
     const output = !opts.markdown ? json : name === 'observe' ? observeMarkdown(result) : name === 'audit' ? auditMarkdown(result) :
       `## E2E ${name}\n\n${json.split('\n').map(line => `    ${line}`).join('\n')}`;
