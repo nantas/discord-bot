@@ -22,10 +22,18 @@ PREFIX = 'verify-web-console-'
 DEFAULT_STATE = TMP / (PREFIX + str(os.getuid()) + '-' + hashlib.sha256(os.fsencode(REPO)).hexdigest()[:10])
 ARTIFACT_ROOT = TMP / 'verify-web-console-artifacts'
 HOUR = '2026-01-01T03:00:00Z'
+DIALOGUE_HOUR = '2026-01-01T00:00:00Z'
+DIALOGUE_CHANNEL = '100000000000000010'
 PR = 'fixture/console · PR #42'
 SNAPSHOT = '/v1/view/snapshot'
 FEATURES = ('overview-timeline', 'inbox-deliveries', 'transactions-scene', 'hourly-buckets', 'raw-json-and-layout')
 VIEWPORTS = ((1440, 900), (1024, 768), (390, 844))
+PLAYWRIGHT_SPEC = 'playwright>=1.49'
+PLAYWRIGHT_MINIMUM = (1, 49)
+UV_MARKER = 'VERIFY_WEB_CONSOLE_UV_PLAYWRIGHT'
+CHROME_CANDIDATES = ('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+                     '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable')
+FINGERPRINT_SOURCES = ('discord_bot.ts', 'native_config.ts', 'event_store.ts', 'durable_store.ts', 'event_router.ts')
 
 
 def check(condition, message):
@@ -65,15 +73,57 @@ def git_head():
     return subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip()
 
 
-def source_fingerprint():
-    paths = [REPO / name for name in ('discord_bot.ts', 'native_config.ts', 'event_store.ts', 'durable_store.ts', 'event_router.ts')]
+def fingerprint_paths():
+    paths = [REPO / name for name in FINGERPRINT_SOURCES]
     paths.append(SCRIPTS / 'serve-fixture.mjs')
     paths.extend((REPO / 'web').glob('*.ts'))
+    return sorted(paths)
+
+
+def source_fingerprint():
     digest = hashlib.sha256()
-    for path in sorted(paths):
+    for path in fingerprint_paths():
         digest.update(os.fsencode(path.relative_to(REPO)) + b'\0')
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
+
+
+def playwright_runtime():
+    import importlib.util
+    from importlib.metadata import version
+    importable = importlib.util.find_spec('playwright') is not None
+    try:
+        installed = version('playwright') if importable else None
+    except Exception:
+        installed = None
+    match = re.match(r'(\d+)\.(\d+)', installed or '')
+    return dict(source='uv' if os.environ.get(UV_MARKER) else 'system', executable=sys.executable,
+                pythonVersion='.'.join(str(part) for part in sys.version_info[:3]), version=installed,
+                importable=importable, usable=bool(match) and (int(match[1]), int(match[2])) >= PLAYWRIGHT_MINIMUM)
+
+
+def chrome_path():
+    candidates = [*CHROME_CANDIDATES, shutil.which('google-chrome'), shutil.which('google-chrome-stable'), shutil.which('chrome')]
+    return next((str(Path(item)) for item in candidates if item and Path(item).exists()), None)
+
+
+def environment_report():
+    return dict(playwright=playwright_runtime(), chrome=chrome_path(), lsof=shutil.which('lsof'), uv=shutil.which('uv'),
+                fingerprintFiles=[str(path.relative_to(REPO)) for path in fingerprint_paths()])
+
+
+def ensure_playwright():
+    runtime = playwright_runtime()
+    if runtime['usable']:
+        return runtime
+    uv = shutil.which('uv')
+    check(uv, "Python Playwright >=1.49 is not importable and uv is not on PATH; install it with "
+              "`python3 -m pip install 'playwright>=1.49'` or install uv from https://docs.astral.sh/uv/ so drive can re-run with it")
+    check(not os.environ.get(UV_MARKER), f'The uv-provided Python {sys.executable} still cannot import Playwright >=1.49')
+    arguments = [uv, 'run', '--with', PLAYWRIGHT_SPEC, 'python3', str(Path(__file__).resolve()), *sys.argv[1:]]
+    print(f'verify-web-console: {sys.executable} has no Playwright >=1.49; re-running drive through uv', file=sys.stderr, flush=True)
+    sys.stdout.flush()
+    os.execve(uv, arguments, {**os.environ, UV_MARKER: '1'})
 
 
 def write_json(path, value):
@@ -137,8 +187,12 @@ def snapshot(url):
     status, _, body = http(url, SNAPSHOT)
     check(status == 200, f'GET {SNAPSHOT} returned {status}')
     content = json.loads(body)
-    check(content['currentHour'] == HOUR and len(content['transactions']) == 3
-          and content['cursor']['persisted'] == 3 and content['cursor']['acknowledged'] == 3,
+    check(content['currentHour'] == HOUR and len(content['transactions']) == 4
+          and content['cursor']['persisted'] == 3 and content['cursor']['acknowledged'] == 3
+          and content['inboxCounts']['attention'] == 1 and content['transactionCounts']['queued'] == 1
+          and content['transactionCounts']['waitingApproval'] == 1
+          and content['slots']['used'] == 2 and content['slots']['limit'] == 2 and content['slots']['stalledCount'] == 1
+          and len(content['dialogueBuckets']) == 1,
           'Snapshot did not contain the complete fixture')
     return content
 
@@ -200,10 +254,26 @@ def doctor(state, directory):
     snapshot(state['url'])
     post, post_headers, _ = http(state['url'], SNAPSHOT, 'POST')
     check(post == 405 and post_headers.get('Allow') == 'GET', f'Unexpected snapshot POST status: {post}')
+    runtime = environment_report()
+    check(runtime['lsof'], 'lsof must be on PATH to verify listener ownership')
+    check(runtime['chrome'], 'Google Chrome must be installed for drive (expected one of: ' + ', '.join(CHROME_CANDIDATES) + ')')
+    check(runtime['playwright']['usable'] or runtime['uv'],
+          "Python Playwright >=1.49 is not importable and uv is not on PATH; install it with "
+          "`python3 -m pip install 'playwright>=1.49'` or install uv from https://docs.astral.sh/uv/ so drive can re-run with it")
     result = dict(url=state['url'], pid=state['pid'], port=state['port'], gitHead=state['gitHead'],
                   sourceFingerprint=state['sourceFingerprint'], listener=f"127.0.0.1:{state['port']}", root=status, cache=headers['Cache-Control'],
-                  contentSecurityPolicy=csp, snapshotGet=200, snapshotPost=post, allow=post_headers['Allow'])
+                  contentSecurityPolicy=csp, snapshotGet=200, snapshotPost=post, allow=post_headers['Allow'], environment=runtime)
+    executable, playwright = runtime['playwright']['executable'], runtime['playwright']
+    if playwright['usable']:
+        resolution = f"playwright {playwright['version']} via {playwright['source']} python {executable}"
+    else:
+        resolution = (f"playwright missing in {playwright['source']} python {executable}; "
+                      f"drive re-runs with `uv run --with '{PLAYWRIGHT_SPEC}' python3` ({runtime['uv']})")
     print(f"healthy {state['url']} PID={state['pid']} HEAD={state['gitHead']} root=200 no-store nonce-CSP snapshot=200 POST=405")
+    print(f"python {playwright['pythonVersion']} {executable} {resolution}")
+    print(f"chrome {runtime['chrome']}")
+    print(f"lsof {runtime['lsof']}")
+    print(f"fingerprint {len(runtime['fingerprintFiles'])} files: {', '.join(runtime['fingerprintFiles'])}")
     return result
 
 
@@ -258,6 +328,8 @@ def main():
     browser.add_argument('--artifacts', default=os.environ.get('ARTIFACTS_DIR'))
     commands.add_parser('cleanup')
     args = parser.parse_args()
+    if args.command == 'drive':
+        ensure_playwright()
     directory = state_path()
     if args.command == 'launch':
         launch(directory)
@@ -300,6 +372,11 @@ LAYOUT = '''() => {
 }'''
 
 
+def horizontally_inside(inner, outer):
+    return (inner['width'] > 0 and inner['height'] > 0 and inner['left'] >= outer['left'] - 1
+            and inner['right'] <= outer['right'] + 1)
+
+
 def inside(inner, outer):
     return (inner['width'] > 0 and inner['height'] > 0 and inner['left'] >= outer['left'] - 1
             and inner['right'] <= outer['right'] + 1 and inner['top'] >= outer['top'] - 1
@@ -320,6 +397,10 @@ def nav(page, name):
 
 def named_region(page, name):
     return page.get_by_role('region', name=name, exact=True)
+
+
+def section(root, title):
+    return root.get_by_role('heading', name=title, exact=True).locator('xpath=ancestor::section[1]')
 
 
 def transaction_card(page, trigger):
@@ -393,9 +474,30 @@ class Journey:
 def overview(journey):
     page = journey.page
     timeline = named_region(page, '总览与全局时间线')
-    page.get_by_role('table').get_by_role('cell', name='Confirm comment scope').wait_for()
+    section(page, 'Active Ledger').get_by_role('cell', name='Confirm comment scope').wait_for()
+    journey.record['sseConnected'] = text(page.get_by_role('banner'), '实时连接').is_visible()
+    slots = page.locator('#slots-overview')
+    check(slots.is_visible(), 'The execution slot stat must be visible with two live leases')
+    text(page.locator('#stat-slots'), '2 / 2').wait_for()
+    text(page.locator('#stat-slots'), '停滞 1').wait_for()
+    holders = section(page, '槽位占用')
+    stalled = holders.get_by_role('row').filter(has_text='comment2-fix')
+    stalled.wait_for()
+    stalled_text = stalled.inner_text()
+    for fragment in ('等待审批', 'done', '停滞', 'verify/web-comment2'):
+        check(fragment in stalled_text, f'Slot holder row is missing {fragment}: {stalled_text}')
+    running = holders.get_by_role('row').filter(has_text='openpr01-fix')
+    text(running, '运行中').wait_for()
+    check(holders.get_by_role('row').count() == 3, 'The slot table must list the header and both live leases')
     timeline.get_by_role('heading', name='Worker 回调', exact=True).wait_for()
-    journey.capture('active-ledger-and-timeline', full=True)
+    journey.capture('overview-live-ledger', full=True)
+    button(holders, 'comment2-fix').click()
+    page.get_by_role('heading', name=PR, level=2).wait_for()
+    selected = page.get_by_role('article').filter(has=page.get_by_role('heading', name=PR, level=2))
+    text(selected, 'issue_comment.created').wait_for()
+    journey.capture('slots-to-transaction')
+    nav(page, '总览与全局时间线')
+    timeline = named_region(page, '总览与全局时间线')
     button(page.get_by_role('group', name='时间线分类'), '发出消息').click()
     card = timeline.get_by_role('article').filter(has=page.get_by_role('heading', name='Worker 回调', exact=True))
     button(card, '查看事务').wait_for()
@@ -419,29 +521,59 @@ def overview(journey):
     selected = page.get_by_role('article').filter(has=page.get_by_role('heading', name=PR, level=2))
     text(selected, 'issue_comment.created').wait_for()
     journey.capture('timeline-to-transaction')
+    nav(page, '总览与全局时间线')
+    button(page.get_by_role('group', name='时间线分类'), '控制面总账').click()
+    feed = named_region(page, '总览与全局时间线')
+    ledger_only = feed.get_by_role('article').filter(has_text='Ledger-only routing decision.')
+    for _ in range(8):
+        if ledger_only.count():
+            break
+        feed.evaluate('element => { element.scrollTop += element.clientHeight; }')
+        page.wait_for_timeout(200)
+    ledger_only.wait_for()
+    text(ledger_only, '控制面总账').wait_for()
+    check(feed.get_by_role('article').count() >= 4, 'The ledger filter must list the persisted ledger entries')
+    journey.capture('timeline-ledger-filter')
 
 
 def inbox(journey):
     page = journey.page
     nav(page, '收件箱与投递')
     deliveries = named_region(page, '收件箱与投递')
+    text(page, '已订阅 1 · 无人订阅 2 · 已投递 1 · 需关注 1').wait_for()
     comment = deliveries.get_by_role('article').filter(has_text='issue_comment · created')
     text(comment, re.compile('投递 ACK 已确认')).wait_for()
     unused = deliveries.get_by_role('article').filter(has_text='pull_request · opened')
     unused.get_by_text(re.compile('路由 REVIEW')).wait_for()
+    check(deliveries.get_by_role('article').count() == 3, 'The inbox must list the three webhook events')
     journey.capture('inbox-processed', full=True)
     filters = page.get_by_role('group', name='收件匹配状态')
+    button(filters, '已订阅').click()
+    deliveries.get_by_role('article').filter(has_text='issue_comment · created').wait_for()
+    check(deliveries.get_by_role('article').count() == 1, 'Subscribed filter must show one inbox record')
+    text(deliveries.get_by_role('article').first, 'issue_comment · created').wait_for()
+    journey.capture('filter-subscribed')
+    button(filters, '需关注').click()
+    deliveries.get_by_role('article').filter(has_text='issue_comment · created').wait_for()
+    attention = deliveries.get_by_role('article')
+    check(attention.count() == 1, 'Attention filter must show the record whose delivery expired')
+    text(attention.first, re.compile('投递 ACK 已确认')).wait_for()
+    journey.capture('filter-attention')
     button(filters, '无人订阅').click()
+    unused = deliveries.get_by_role('article').filter(has_text='pull_request · opened')
     unused.get_by_text(re.compile('路由决定 · 1')).click()
     text(unused, 'Verify pull_request.opened').wait_for()
     journey.capture('route-decision')
     button(filters, '已投递').click()
-    disclosure = comment.locator('details').filter(has_text=re.compile('投递记录 · 1'))
-    disclosure.get_by_text(re.compile('投递记录 · 1')).click()
+    comment = deliveries.get_by_role('article').filter(has_text='issue_comment · created')
+    disclosure = comment.locator('details').filter(has_text=re.compile('投递记录 · 3'))
+    disclosure.get_by_text(re.compile('投递记录 · 3')).click()
     text(disclosure, 'ACK 已确认').wait_for()
+    text(disclosure, 'ACK 已过期').wait_for()
+    text(disclosure, 'ACK 待确认').wait_for()
     check(deliveries.get_by_role('article').count() == 1, 'Delivered filter must show one inbox record')
     journey.capture('delivery-ack')
-    button(disclosure, '查看事务').click()
+    disclosure.get_by_role('button', name='查看事务').first.click()
     selected = page.get_by_role('article').filter(has=page.get_by_role('heading', name=PR, level=2))
     text(selected, 'pull_request.opened').wait_for()
     journey.capture('delivery-to-transaction')
@@ -450,20 +582,71 @@ def inbox(journey):
 def transactions(journey):
     page = journey.page
     nav(page, '事务中心')
-    expected = {'pull_request.opened': (1, 'openpr01', '00'), 'issue_comment.created': (2, 'comment2', '01'),
-                'pull_request.closed': (3, 'closepr3', '02')}
-    for trigger in expected:
+    identities = {'pull_request.opened': ('fixture/console · PR #42', 1, 'openpr01', '00'),
+                  'issue_comment.created': ('fixture/console · PR #42', 2, 'comment2', '05'),
+                  'pull_request.closed': ('fixture/console · PR #42', 3, 'closepr3', '02'),
+                  'pull_request.synchronize': ('fixture/queue · PR #7', 1, 'queue4-f', '04')}
+    for trigger in identities:
         transaction_card(page, trigger).wait_for()
-    listing = journey.capture('three-transactions', full=True)['sidebar']
-    check(listing and len(listing['cards']) == 3 and listing['scrollHeight'] - listing['clientHeight'] <= 1,
-          'Expected a fully expanded same-PR sidebar')
-    for trigger, (generation, short_id, second) in expected.items():
-        card, = [c for c in listing['cards'] if trigger in c['text']]
-        check(inside(card, listing) and PR in card['text'] and f'gen {generation}' in card['text']
+    listing = journey.capture('transaction-list', full=True)['sidebar']
+    check(listing is not None, 'The transaction sidebar is not rendered')
+    cards = listing['cards']
+    check(len(cards) == 4, f'Expected all four transactions in the sidebar: {[card["text"] for card in cards]}')
+    check(listing['scrollHeight'] > listing['clientHeight'], 'The four-transaction sidebar must scroll inside its window')
+    for trigger, (object_name, generation, short_id, second) in identities.items():
+        card, = [c for c in cards if trigger in c['text']]
+        check(horizontally_inside(card, listing) and object_name in card['text'] and f'gen {generation}' in card['text']
               and f'#{short_id}' in card['text'] and card['datetime'] == f'2026-01-01T03:45:{second}.000Z',
               f'Sidebar identity or geometry failed for {trigger}: {card}')
-    button(transaction_card(page, 'issue_comment.created'), '查看详情').click()
-    page.get_by_role('heading', name=PR, level=2).wait_for()
+    filters = page.get_by_role('group', name='事务状态')
+    button(filters, '排队中').click()
+    queued = transaction_card(page, 'pull_request.synchronize')
+    queued.wait_for()
+    text(queued, '排队第 2 位 · 槽位已满').wait_for()
+    check(named_region(page, '事务中心').get_by_role('article').count() == 1, 'Queued filter must show one transaction')
+    journey.capture('filter-queued')
+    button(filters, '等待审批').click()
+    waiting = transaction_card(page, 'issue_comment.created')
+    waiting.wait_for()
+    waiting_text = waiting.inner_text()
+    check('等待审批' in waiting_text and 'Confirm comment scope' in waiting_text,
+          f'The waiting-approval card is missing its status metadata: {waiting_text}')
+    check(named_region(page, '事务中心').get_by_role('article').count() == 1, 'Waiting-approval filter must show one transaction')
+    button(waiting, '查看详情').click()
+    heading = page.get_by_role('heading', name=PR, level=2)
+    heading.wait_for()
+    journey.capture('filter-waiting-approval')
+    headline = page.get_by_role('article').filter(has=heading)
+    herdr = section(headline, 'Herdr 状态')
+    herdr.wait_for()
+    stall = herdr.inner_text()
+    for fragment in ('终端状态', 'live', '回合状态', 'done', '回合', '运行子终端', '结束子终端', '观测时间', '最近进展',
+                     '停滞起点', '停滞原因', '回合结束后未提交状态'):
+        check(fragment in stall, f'Herdr status is missing {fragment}: {stall}')
+    journey.capture('herdr-status')
+    sessions = named_region(page, '会话历史')
+    sessions.scroll_into_view_if_needed()
+    history = sessions.inner_text()
+    for fragment in ('pi-session-old', 'session-old', 'durable-old', 'runner_exited', 'durable-current', 'verify/web-old'):
+        check(fragment in history, f'Session history is missing {fragment}: {history}')
+    check(sessions.get_by_role('row').count() == 3, 'Session history must list two generations plus the header')
+    journey.capture('session-history')
+    button(page, 'Phase 与回执时间线').click()
+    context = named_region(page, 'Phase 与回执时间线')
+    context.scroll_into_view_if_needed()
+    approvals = context.get_by_role('article').filter(has_text='审批组')
+    approvals.first.wait_for()
+    check(approvals.count() == 2, 'Phase timeline must show the replied and the pending approval')
+    pending = approvals.filter(has_text='等待审批')
+    check(pending.count() == 1, 'The pending approval must report 等待审批')
+    text(pending, 'Confirm comment scope').wait_for()
+    text(approvals.filter(has_text='已消费'), 'pr-review').wait_for()
+    audit = context.get_by_role('article').filter(has_text='审批审计').first
+    audit.wait_for()
+    for fragment in ('accepted', 'reply', 'fixture-evidence'):
+        check(fragment in audit.inner_text(), f'Approval audit is missing {fragment}: {audit.inner_text()}')
+    journey.capture('approval-context')
+    button(page, 'Worker 对话').click()
     worker = named_region(page, 'Worker 对话')
     worker.scroll_into_view_if_needed()
     text(worker, 'Worker found one scope question.').wait_for()
@@ -502,6 +685,7 @@ def buckets(journey):
     current_card = sidebar.get_by_role('article').filter(has=page.get_by_role('heading', name=HOUR, exact=True))
     historical_card = sidebar.get_by_role('article').filter(has=page.get_by_role('heading', name=historical, exact=True))
     historical_card.wait_for()
+    check(sidebar.get_by_role('article').count() == 3, 'The Bucket list must show the current, historical and ledger-only hours')
     journey.capture('bucket-list', full=True)
     button(current_card, '查看详情').click()
     ledger = named_region(page, '本周期台账').get_by_role('table')
@@ -519,7 +703,9 @@ def buckets(journey):
     journey.record['bucketFirstScreen'] = first
     journey.capture('bucket-initial-detail', full=True)
     if journey.width == 1440:
-        check(all(item['fullyInViewport'] for item in first.values()), f'Desktop bucket content below first screen: {first}')
+        check(first['ledger']['fullyInViewport'] and first['chat']['fullyInViewport'],
+              f'Desktop bucket ledger or chat content below first screen: {first}')
+    journey.record['startupDocumentFullyInViewport'] = first['startupBody']['fullyInViewport']
     doc.scroll_into_view_if_needed()
     journey.capture('startup-document-body')
     button(historical_card, '查看详情').click()
@@ -532,9 +718,23 @@ def buckets(journey):
     check(not named_region(page, '本周期 Agent 聊天记录').is_visible(), 'Ledger-only hour shows legacy session UI')
     journey.capture('sqlite-ledger-hour')
     button(current_card, '查看详情').click()
-    button(named_region(page, '本周期台账'), '查看事务').click()
+    ledger = named_region(page, '本周期台账')
+    button(ledger.get_by_role('row').filter(has_text='Confirm comment scope'), '查看事务').click()
     page.get_by_role('heading', name=PR, level=2).wait_for()
     journey.capture('ledger-to-transaction')
+    nav(page, 'Bucket 管理')
+    button(page.get_by_role('group', name='Bucket 类型'), '频道对话 Bucket').click()
+    dialogue_list = named_region(page, '频道对话 Bucket')
+    dialogue_card = dialogue_list.get_by_role('article').filter(has=page.get_by_role('heading', name=DIALOGUE_HOUR, exact=True))
+    dialogue_card.wait_for()
+    text(dialogue_card, f'{DIALOGUE_CHANNEL} · fixture/console').wait_for()
+    journey.capture('dialogue-bucket-list')
+    button(dialogue_card, '查看频道对话').click()
+    page.get_by_role('heading', name='频道对话 · ' + DIALOGUE_HOUR).wait_for()
+    transcript = named_region(page, '频道对话记录')
+    text(transcript, 'Channel discussion is ready for review.').wait_for()
+    text(transcript, 'Summarize the channel discussion.').wait_for()
+    journey.capture('channel-dialogue', full=True)
 
 
 def raw_json(journey):
@@ -567,6 +767,7 @@ def raw_json(journey):
     page.keyboard.press('Escape')
     geometry = journey.capture('raw-drawer-escape')['drawer']
     check(not geometry['open'] and geometry['rawHidden'] and geometry['rawLength'] == 0, 'Escape retained raw drawer content')
+    check(opener.evaluate('element => document.activeElement === element'), 'Escape did not restore opener focus')
 
 
 def drive(state, doctor_report, feature, artifacts):

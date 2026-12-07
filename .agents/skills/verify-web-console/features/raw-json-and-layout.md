@@ -4,10 +4,10 @@ The Raw JSON drawer displays a redacted committed record and clears the rendered
 
 ## Sub-features
 
-- `raw-open` renders valid redacted JSON with a long unbroken value.
-- `raw-close` restores focus, closes the drawer, and clears the body.
-- `raw-escape` closes the drawer with the keyboard and clears the body again.
-- `responsive-layout` checks horizontal overflow and extra scrollbars in result cards.
+- `raw-open` (`raw-drawer-open`) renders valid redacted JSON with a long unbroken value.
+- `raw-close` (`raw-drawer-closed`) restores focus, closes the drawer, and clears the body.
+- `raw-escape` (`raw-drawer-escape`) closes the drawer with the keyboard, clears the body, and returns focus to the opener.
+- `responsive-layout` (`callback-before-open`, `raw-drawer-open`) checks horizontal overflow and extra scrollbars in result cards.
 
 ## How to get to it (user POV)
 
@@ -21,11 +21,13 @@ Preconditions:
 
 - Doctor reports `healthy`. The worker callback fixture contains a synthetic redaction marker and a long unbroken value.
 
-- **Read the record.** Run `.agents/skills/verify-web-console/scripts/verify-web-console drive --feature raw-json-and-layout`. The open drawer renders valid JSON with a redacted summary. Its panel and JSON body have no horizontal overflow.
-- **Dismiss and repeat.** The same command captures close and Escape separately. The drawer has no retained payload and the close button returns focus to its opener.
+- **Read the record.** Run `.agents/skills/verify-web-console/scripts/verify-web-console drive --feature raw-json-and-layout`. The open drawer renders valid JSON with the redacted summary `Worker callback [REDACTED]`, the redacted long value, no synthetic secret, and no digest. Its panel and JSON body have no horizontal overflow.
+- **Dismiss with the button.** `Close details` closes the drawer, clears the payload, and returns focus to the opener.
+- **Dismiss with the keyboard.** Reopening and pressing Escape closes the drawer, clears the payload, and returns focus to the opener as well.
 - **Compare widths.** Inspect the PNGs and `report.json` for 1440×900, 1024×768, and 390×844. Page width equals the viewport width and mounted result cards have no nested vertical scrolling.
 
 ## Gotchas
 
 - Many views expose `Raw JSON`. Use the callback card to exercise the fixture's redaction and long value.
 - The dialog may scroll vertically when the value wraps. The recorded checks require zero horizontal overflow.
+- Focus return is asserted for both dismissal paths. A close button that restores focus but an Escape handler that does not is a regression, not a documentation gap.
