@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, posix, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -95,42 +95,21 @@ async function publicWorkflowPath(alias, repoRoot) {
   return join(directory, `${alias}.json`);
 }
 
-export async function preflight({ workflow: alias, offline = false, repoRoot = checkout, exec = command } = {}) {
+export async function preflight({ workflow: alias, offline = false, targetRepo, targetRef, repoRoot = checkout, exec = command } = {}) {
   const workflowPath = await publicWorkflowPath(alias, repoRoot);
-  const [{ parseWorkflowConfig }, { readOnboardingWorkflow, resolveOnboardingProtocol }] = await Promise.all([
-    import('../../../../native_config.ts'), import('../../../../workflow_onboarding_runner.ts'),
+  const [{ parseWorkflowConfig }, { readOnboardingWorkflow }, { inspectLiveCandidate, LiveReviewError }] = await Promise.all([
+    import('../../../../native_config.ts'), import('../../../../workflow_onboarding_runner.ts'), import('../../../../live_review_e2e.ts'),
   ]);
   const workflow = parseWorkflowConfig(readOnboardingWorkflow(workflowPath));
-  requireThat(workflow.baseBranch && workflow.botProtocolPath, 'workflow requires baseBranch and botProtocolPath');
-  const git = gitAt(exec, workflow.repoRoot);
-  const ref = `refs/remotes/origin/${workflow.baseBranch}`;
-  const remoteRef = `refs/heads/${workflow.baseBranch}`;
-  const revision = (await git(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], 'missing local origin baseline')).trim();
-  requireThat(shaPattern.test(revision), 'local origin baseline must be a 40-hex commit');
-  if (!offline) {
-    const remote = (await git(['ls-remote', '--heads', 'origin', remoteRef], 'could not query origin baseline', 25_000)).trim();
-    requireThat(remote === `${revision}\t${remoteRef}`, 'local origin baseline differs from origin');
+  try {
+    const { repo, ...candidate } = await inspectLiveCandidate(workflow, { targetRepo, targetRef }, {
+      verifyRemote: !offline, execute: (cwd, args) => gitAt(exec, cwd)(args, 'could not inspect candidate revision', 25_000),
+    });
+    return { workflow: alias, repository: workflow.repository, ...candidate };
+  } catch (error) {
+    if (error instanceof LiveReviewError) throw new VerificationError(error.message);
+    throw error;
   }
-  const protocol = await resolveOnboardingProtocol(workflow);
-  requireThat(protocol.protocolRevision === revision, 'local origin baseline changed during preflight');
-  async function blob(path) {
-    const entry = await git(['--literal-pathspecs', 'ls-tree', '-z', revision, '--', path], 'could not inspect baseline tree');
-    const match = /^(?:100644|100755) blob ([0-9a-f]{40})\t/.exec(entry);
-    requireThat(match && entry.slice(match[0].length) === `${path}\0`, `expected a regular baseline blob at ${path}`);
-    return match[1];
-  }
-  const protocolBlob = await blob(workflow.botProtocolPath);
-  const bytes = Number((await git(['cat-file', '-s', protocolBlob], 'could not read protocol blob size')).trim());
-  requireThat(Number.isInteger(bytes) && bytes > 0 && bytes <= 6144, 'protocol blob exceeds the 6144-byte limit or is empty');
-  const directory = posix.dirname(workflow.botProtocolPath);
-  const assignment = posix.join(directory, 'playbooks', 'discord-bot-assignment.md');
-  const skill = posix.join(directory, 'SKILL.md');
-  await blob(assignment);
-  await blob(skill);
-  const index = await git(['show', '--no-ext-diff', '--no-textconv', `${revision}:${skill}`], 'could not read baseline SKILL index');
-  requireThat(/\]\((?:\.\/)?playbooks\/discord-bot-assignment\.md(?:[)#\s])/.test(index), 'baseline SKILL.md must link the Discord Bot assignment playbook');
-  return { workflow: alias, repository: workflow.repository, baseBranch: workflow.baseBranch, remoteSynced: offline ? null : true,
-    protocolPath: workflow.botProtocolPath, protocolRevision: revision, protocolBytes: bytes, assignment, skill };
 }
 
 export async function isolated({ workflow, repoRoot = checkout, run } = {}) {
@@ -144,18 +123,28 @@ export async function isolated({ workflow, repoRoot = checkout, run } = {}) {
   }
 }
 
-export async function liveReview({ workflow, timeout = '240', repoRoot = checkout, runLive } = {}) {
+export const liveReview = options => live('review', options);
+export const liveConsult = options => live('consult', options);
+export const liveExec = options => live('exec', options);
+export const liveIssueCreate = options => live('issue-create', options);
+
+async function live(scenario, { workflow, timeout = '240', targetRepo, targetRef, decision, model, repoRoot = checkout, runLive } = {}) {
   requireThat(/^[1-9]\d*$/.test(timeout) && Number(timeout) <= 3600, '--timeout must be an integer between 1 and 3600 seconds');
+  requireThat(decision === undefined || scenario === 'issue-create' && ['approve', 'reject'].includes(decision), '--decision must be approve or reject');
+  requireThat(model === undefined || /^magpie\/[^\s\u0000-\u001f\u007f-\u009f]+$/.test(model), '--model must be a magpie/<model> identifier');
   const workflowPath = await publicWorkflowPath(workflow, repoRoot);
-  const { runLiveReview, LiveReviewError } = await import('../../../../live_review_e2e.ts');
+  const { runLiveScenario, LiveReviewError } = await import('../../../../live_review_e2e.ts');
   const signals = new AbortController();
   const interrupt = () => signals.abort();
   process.once('SIGINT', interrupt);
   process.once('SIGTERM', interrupt);
   try {
-    return { workflow, ...await (runLive ?? runLiveReview)({ workflowPath, timeoutSeconds: Number(timeout), signal: signals.signal }) };
+    const options = { workflowPath, timeoutSeconds: Number(timeout), signal: signals.signal, targetRepo, targetRef, scenario,
+      ...(model !== undefined && { model }),
+      ...(scenario === 'issue-create' && { decision: decision ?? 'approve' }) };
+    return { workflow, ...await (runLive ? runLive(options) : runLiveScenario(scenario, options)) };
   } catch (error) {
-    if (!(error instanceof LiveReviewError)) throw new VerificationError('live-review sandbox setup or cleanup failed');
+    if (!(error instanceof LiveReviewError)) throw new VerificationError(`live-${scenario} sandbox setup or cleanup failed`);
     const failure = new VerificationError(error.message);
     failure.diagnostic = error.diagnostic;
     failure.retainedSandbox = error.retainedSandbox;
@@ -1226,11 +1215,15 @@ export async function cleanup({ apply = false, target = 'origin/main', repoRoot,
   return { applied: apply, target: targetRef, worktrees: worktreeResults, branches: branchResults };
 }
 
-const commands = { preflight, isolated, "live-review": liveReview, health, audit, rollout, observe, cleanup };
+const commands = { preflight, isolated, 'live-review': liveReview, 'live-consult': liveConsult,
+  'live-exec': liveExec, 'live-issue-create': liveIssueCreate, health, audit, rollout, observe, cleanup };
+const targetFlags = { 'target-repo': 'value', 'target-ref': 'value' };
+const liveFlags = { workflow: 'value', timeout: 'value', model: 'value', ...targetFlags };
 const healthFlags = { 'base-url': 'value', label: 'value', 'repo-root': 'value', 'deploy-root': 'value', 'stdout-log': 'value', 'stderr-log': 'value' };
 const repeatableFlags = new Set(['expect-action', 'expect-approval']);
 const flags = {
-  preflight: { workflow: 'value', offline: true }, isolated: { workflow: 'value' }, 'live-review': { workflow: 'value', timeout: 'value' },
+  preflight: { workflow: 'value', offline: true, ...targetFlags }, isolated: { workflow: 'value' },
+  'live-review': liveFlags, 'live-consult': liveFlags, 'live-exec': liveFlags, 'live-issue-create': { ...liveFlags, decision: 'value' },
   health: healthFlags, audit: { 'base-url': 'value', markdown: true }, rollout: { ...healthFlags, apply: true, rollback: true, sha: 'value', 'expected-sha': 'value', 'verify-typecheck': true, release: 'value', retain: 'value' },
   observe: { since: 'value', 'base-url': 'value', 'expect-action': 'value', 'expect-min-tx': 'value', 'expect-source-message': 'value',
     'expect-approval': 'value', 'expect-created-issue': true, 'expect-presentation': true, 'expect-no-drift': true,
@@ -1241,7 +1234,7 @@ const flags = {
 export async function main(argv = process.argv.slice(2), dependencies = {}) {
   const [name, ...args] = argv;
   try {
-    requireThat(Object.hasOwn(commands, name), 'usage: e2e-verify.mjs <preflight|isolated|live-review|health|audit|rollout|observe|cleanup> [options]');
+    requireThat(Object.hasOwn(commands, name), `usage: e2e-verify.mjs <${Object.keys(commands).join('|')}> [options]`);
     const opts = {};
     for (let i = 0; i < args.length; i++) {
       const flag = args[i];
@@ -1271,8 +1264,8 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
     const message = error instanceof VerificationError || name === 'preflight' && error.constructor === Error ? error.message :
       error.name === 'TimeoutError' ? 'local verification timed out' : 'verification failed';
     const report = redact({ ok: false, error: message, diagnostic: error instanceof VerificationError ? error.diagnostic : undefined });
-    // The sandbox path is generated by live-review and is required for local reconciliation.
-    if (name === 'live-review' && error instanceof VerificationError && error.retainedSandbox) report.retainedSandbox = error.retainedSandbox;
+    // The sandbox path is required for local reconciliation.
+    if (name?.startsWith('live-') && error instanceof VerificationError && error.retainedSandbox) report.retainedSandbox = error.retainedSandbox;
     return { output: JSON.stringify(report, null, 2), code: 1 };
   }
 }

@@ -8,11 +8,13 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { stableKey } from "./event_router.ts";
-import { cleanupLiveReviewTerminals, liveReviewProfile, runLiveReview, LiveReviewError } from "./live_review_e2e.ts";
-import { fixturePr, fixtureReviewId, readFakeGitHub } from "./live_review_gh.ts";
+import { cleanupLiveReviewTerminals, fakeIssueApproval, liveReviewProfile, prepareLiveReviewEnvironment, runLiveReview, runLiveScenario,
+  LiveReviewError, trackLiveCallbackStatuses, verifyLiveIssueInspection } from "./live_review_e2e.ts";
+import { fixtureIssue, fixturePr, fixtureReviewId, issueCanary, issueContentHash, issueTitle, readFakeGitHub } from "./live_review_gh.ts";
+import type { Approval } from "./durable_store.ts";
 import test, { type TestContext } from "node:test";
 // @ts-expect-error The standalone CLI uses native ESM JavaScript.
-import { audit, auditMarkdown, cleanup, command, health, isolated, main, observe, observeMarkdown, preflight, redact, rollout } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
+import { audit, auditMarkdown, cleanup, command, health, isolated, liveConsult, liveExec, liveIssueCreate, liveReview, main, observe, observeMarkdown, preflight, redact, rollout } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 
 const cli = new URL("./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs", import.meta.url);
 const protocolPath = ".agents/skills/fixture-domain/bot-protocol.md";
@@ -93,6 +95,42 @@ test("preflight checks the real Git baseline and reports the immutable protocol 
     remoteSynced: true, protocolPath, protocolRevision: f.revision, protocolBytes: Buffer.byteLength(protocolText), assignment: assignmentPath, skill: skillPath });
   assert.equal((await preflight({ ...opts, offline: true })).remoteSynced, null);
   assert.equal(git(f.target, "status", "--porcelain"), ` M ${protocolPath}`.trimEnd());
+});
+
+test("preflight resolves a local unpushed candidate from the overridden Git repository", async context => {
+  const f = onboardingFixture(context);
+  const alternate = join(f.root, "alternate");
+  git(f.root, "clone", "-q", "-b", "dev", f.target, alternate);
+  git(alternate, "switch", "-qc", "candidate");
+  const candidateProtocol = "# Candidate protocol\n\nUnpushed revision.\n";
+  writeFileSync(join(alternate, protocolPath), candidateProtocol);
+  git(alternate, "commit", "-qam", "Exercise unpushed candidate");
+  const revision = git(alternate, "rev-parse", "HEAD");
+  git(alternate, "tag", "-am", "Candidate tag", "candidate-tag");
+  git(alternate, "update-ref", "refs/remotes/origin/candidate", revision);
+  writeFileSync(join(alternate, skillPath), "Dirty skill must be ignored\n");
+  const state = git(alternate, "status", "--porcelain");
+  const options = { repoRoot: f.root, exec: (file: string, args: string[], invocation: object) => {
+    assert.ok(!args.includes("ls-remote"), "preflight contacted origin for a candidate");
+    return command(file, args, invocation);
+  } };
+  const flags = ["preflight", "--workflow", "fixture", "--target-repo", alternate];
+  for (const ref of ["candidate", "origin/candidate", "candidate-tag", revision]) {
+    const result = await main([...flags, "--target-ref", ref], options);
+    assert.equal(result.code, 0, result.output);
+    const report = JSON.parse(result.output);
+    assert.equal(report.protocolRevision, revision);
+    assert.equal(report.protocolBytes, Buffer.byteLength(candidateProtocol));
+    assert.equal(report.remoteSynced, null);
+  }
+  for (const [repo, ref, error] of [[f.root, "candidate", /existing Git repository/], [alternate, "missing", /does not resolve/],
+    [alternate, "-q", /does not resolve/]] as const) {
+    const result = await main(["preflight", "--workflow", "fixture", "--target-repo", repo, "--target-ref", ref], options);
+    assert.equal(result.code, 1);
+    assert.match(JSON.parse(result.output).error, error);
+  }
+  assert.equal(git(alternate, "status", "--porcelain"), state);
+  assert.equal(git(f.target, "rev-parse", "HEAD"), f.revision);
 });
 
 test("preflight rejects unsafe aliases, workflow files, invalid schema and semantic rules", { timeout: 15_000 }, async context => {
@@ -184,6 +222,230 @@ test("live-review CLI validates arguments and forwards a public workflow", async
 function inventoryFixture(terminals: readonly unknown[], hidden_finished = 0) {
   return parseLocalHerdrInventory(JSON.stringify({ terminals, hidden_finished }));
 }
+
+for (const [scenario, fn] of [
+  ["review", liveReview],
+  ["consult", liveConsult],
+  ["exec", liveExec],
+  ["issue-create", liveIssueCreate],
+] as const) {
+  test(`live-${scenario} forwards candidate flags, model overrides, and preserves retained sandboxes`, async context => {
+    const f = onboardingFixture(context);
+    const issue = scenario === "issue-create";
+    const command = [`live-${scenario}`, "--workflow", "fixture", "--target-ref", "candidate", "--target-repo", f.target,
+      "--model", "magpie/group/workhorse"];
+    for (const decision of issue ? [undefined, "reject"] : [undefined]) {
+      const result = await main(decision ? [...command, "--decision", decision] : command, { repoRoot: f.root,
+        runLive: async (options: Record<string, unknown>) => {
+          assert.equal(options.scenario, scenario);
+          assert.equal(options.targetRef, "candidate");
+          assert.equal(options.targetRepo, f.target);
+          assert.equal(options.model, "magpie/group/workhorse");
+          assert.equal(options.decision, issue ? decision ?? "approve" : undefined);
+          return { status: "completed" };
+        } });
+      assert.equal(result.code, 0, result.output);
+    }
+    const direct = await fn({ workflow: "fixture", repoRoot: f.root, model: "magpie/group/workhorse",
+      runLive: async (options: Record<string, unknown>) => {
+        assert.equal(options.scenario, scenario);
+        assert.equal(options.model, "magpie/group/workhorse");
+        return { status: "completed" };
+      } });
+    assert.equal(direct.status, "completed");
+    const omitted = await main([`live-${scenario}`, "--workflow", "fixture"], { repoRoot: f.root,
+      runLive: async (options: Record<string, unknown>) => {
+        assert.equal("model" in options, false);
+        return { status: "completed" };
+      } });
+    assert.equal(omitted.code, 0, omitted.output);
+    const retainedSandbox = join(f.root, "preserve-this-sandbox");
+    const retained = await main(command, { repoRoot: f.root, runLive: async () => {
+      throw new LiveReviewError("unverified cleanup", {}, { retainedSandbox });
+    } });
+    assert.equal(retained.code, 1);
+    assert.equal(JSON.parse(retained.output).retainedSandbox, retainedSandbox);
+    for (const invalid of [["--decision", issue ? "unknown" : "approve"], ["--target-repo"], ["--target-ref"],
+      ["--timeout", "3601"], ["--model"], ["--model", "openai/gpt-4o"], ["--model", "magpie/"],
+      ["--model", "magpie/group workhorse"], ["--model", "magpie/group/\u0001workhorse"]]) {
+      const result = await main([`live-${scenario}`, "--workflow", "fixture", ...invalid], { repoRoot: f.root });
+      assert.equal(result.code, 1);
+    }
+  });
+}
+
+test("live scenarios share a PID lock and reclaim a dead owner's record before setup", async context => {
+  const f = onboardingFixture(context);
+  const parent = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-lock-test-"));
+  context.after(() => rmSync(parent, { recursive: true, force: true }));
+  const lockPath = join(parent, "custom.lock");
+  const state = { pid: process.pid, scenario: "exec", startedAt: "2026-06-01T00:00:00Z" };
+  writeFileSync(lockPath, JSON.stringify(state));
+  const opts = { workflowPath: f.workflowPath, sandboxParent: parent, lockPath };
+  await assert.rejects(runLiveScenario("consult", opts), { message: `another live E2E scenario is already running (pid ${process.pid})` });
+  assert.deepEqual(readdirSync(parent), ["custom.lock"]);
+  assert.deepEqual(JSON.parse(readFileSync(lockPath, "utf8")), state);
+  const child = spawn(process.execPath, ["-e", ""]);
+  await once(child, "exit");
+  assert.ok(child.pid);
+  assert.throws(() => process.kill(child.pid!, 0), { code: "ESRCH" });
+  writeFileSync(lockPath, JSON.stringify({ ...state, pid: child.pid }));
+  // REVIEW has no README in this fixture. Reaching setup proves the stale lock was reclaimed.
+  await assert.rejects(runLiveReview(opts), { code: "ENOENT" });
+  assert.deepEqual(readdirSync(parent), []);
+});
+
+test("live-review offline dependency preparation excludes the candidate's untracked venv", { skip: process.platform !== "darwin" }, context => {
+  const f = onboardingFixture(context);
+  const candidateVenv = join(f.target, ".venv");
+  mkdirSync(candidateVenv);
+  const marker = join(candidateVenv, "local-only.txt");
+  writeFileSync(marker, "synthetic local marker");
+  writeFileSync(join(f.target, "pyproject.toml"), '[project]\nname="fixture"\nversion="0.0.0"\nrequires-python=">=3.9"\n');
+  writeFileSync(join(f.target, "uv.lock"), "version = 1\n");
+  git(f.target, "add", "pyproject.toml", "uv.lock");
+  git(f.target, "commit", "-qm", "Add locked project");
+  const root = realpathSync(mkdtempSync(join(realpathSync(process.cwd()), ".e2e-uv-test-")));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const repoRoot = join(root, "trusted-base");
+  git(root, "clone", "-q", "--no-local", f.target, repoRoot);
+  const hostCache = join(root, "fixture-cache");
+  mkdirSync(hostCache);
+  const uv = join(root, "uv");
+  writeFileSync(uv, `#!/bin/sh
+if [ "$1 $2 $3" = '--no-config cache dir' ]; then printf '%s\\n' "$PWD/fixture-cache"; exit; fi
+set -eu
+[ "$1 $2 $3" = 'sync --locked --offline' ]
+[ "$PYTHONDONTWRITEBYTECODE" = 1 ]
+[ -f pyproject.toml ] && [ -f uv.lock ]
+[ ! -e "$UV_PROJECT_ENVIRONMENT" ]
+mkdir "$UV_PROJECT_ENVIRONMENT"
+touch "$UV_PROJECT_ENVIRONMENT/installed"
+`, { mode: 0o700 });
+  const env = { UV_CACHE_DIR: join(root, "uv-cache"), UV_PROJECT_ENVIRONMENT: join(root, "venv"), PYTHONDONTWRITEBYTECODE: "1" };
+  prepareLiveReviewEnvironment(root, repoRoot, env, uv);
+  assert.deepEqual(readdirSync(env.UV_PROJECT_ENVIRONMENT), ["installed"]);
+  assert.equal(readFileSync(marker, "utf8"), "synthetic local marker");
+  assert.equal(existsSync(env.UV_CACHE_DIR), false);
+});
+
+for (const missingPackage of [false, true]) {
+  test(`live-review without a host uv cache ${missingPackage ? "rejects missing locked packages" : "builds a dependency-free venv"}`,
+    { skip: process.platform !== "darwin" }, context => {
+      const locateUv = spawnSync("/usr/bin/which", ["uv"], { encoding: "utf8" });
+      if (locateUv.status !== 0) return context.skip("uv is unavailable");
+      const uv = realpathSync(locateUv.stdout.trim());
+      const root = realpathSync(temporary(context));
+      const repoRoot = join(root, "repo");
+      const hostCache = join(root, "missing-host-cache");
+      const env = { HOME: root, TMPDIR: root, UV_CACHE_DIR: join(root, "sandbox-cache"),
+        UV_PROJECT_ENVIRONMENT: join(root, "venv"), PYTHONDONTWRITEBYTECODE: "1", UV_PYTHON_DOWNLOADS: "never" };
+      mkdirSync(repoRoot);
+      const dependency = "synthetic-uncached-package";
+      writeFileSync(join(repoRoot, "pyproject.toml"), `[project]
+name = "fixture"
+version = "0.0.0"
+requires-python = ">=3.9"
+dependencies = ${JSON.stringify(missingPackage ? [`${dependency}==1.0.0`] : [])}
+`);
+      if (missingPackage) writeFileSync(join(repoRoot, "uv.lock"), `version = 1
+revision = 3
+requires-python = ">=3.9"
+
+[[package]]
+name = "fixture"
+version = "0.0.0"
+source = { virtual = "." }
+dependencies = [{ name = "${dependency}" }]
+
+[package.metadata]
+requires-dist = [{ name = "${dependency}", specifier = "==1.0.0" }]
+
+[[package]]
+name = "${dependency}"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://example.test/synthetic_uncached_package-1.0.0-py3-none-any.whl", hash = "sha256:${"0".repeat(64)}" }]
+`);
+      execFileSync(uv, ["--no-config", "lock", "--offline", "--no-managed-python", ...(missingPackage ? ["--check"] : [])], {
+        cwd: repoRoot, env: { ...env, PATH: process.env.PATH, UV_CACHE_DIR: join(root, "seed-cache") }, stdio: "ignore", timeout: 5_000,
+      });
+      const hostCacheBefore = process.env.UV_CACHE_DIR;
+      process.env.UV_CACHE_DIR = hostCache;
+      try {
+        if (missingPackage) assert.throws(() => prepareLiveReviewEnvironment(root, repoRoot, env, uv), { status: 1 });
+        else prepareLiveReviewEnvironment(root, repoRoot, env, uv);
+        assert.ok(existsSync(join(env.UV_PROJECT_ENVIRONMENT, "pyvenv.cfg")));
+        assert.equal(existsSync(hostCache), false);
+        assert.equal(existsSync(env.UV_CACHE_DIR), false);
+      } finally {
+        if (hostCacheBefore === undefined) delete process.env.UV_CACHE_DIR;
+        else process.env.UV_CACHE_DIR = hostCacheBefore;
+      }
+    });
+}
+
+for (const scenario of ["consult", "exec"]) {
+  test(`live-${scenario} requires the frozen Issue read and rejects non-read-only calls`, context => {
+    const root = temporary(context);
+    const state = join(root, "github.json");
+    const audit = join(root, "audit.jsonl");
+    const repository = "sandbox/fixture";
+    writeFileSync(state, JSON.stringify({ repository, scenario, reviews: [], pr: { number: fixturePr } }));
+    const gh = (...args: string[]) => spawnSync(process.execPath, [new URL("./live_review_gh.ts", import.meta.url).pathname, state, audit, ...args]);
+    const calls = () => readFileSync(audit, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(gh("api", `repos/${repository}/pulls/${fixturePr}/reviews`).status, 0);
+    assert.deepEqual(calls()[0], { command: "api", outcome: "ok", readOnly: true, mutation: false, resource: "review", number: fixturePr, method: "GET" });
+    assert.throws(() => verifyLiveIssueInspection(calls(), fixtureIssue), /frozen synthetic Issue was not inspected/);
+    assert.equal(gh("issue", "view", String(fixtureIssue), "--json", "number").status, 0);
+    assert.equal(verifyLiveIssueInspection(calls(), fixtureIssue), 0);
+    const denied = scenario === "exec" ? ["issue", "comment", String(fixtureIssue), "--body", "synthetic"] :
+      ["api", "-XPOST", `repos/${repository}/issues/${fixtureIssue}/comments`];
+    assert.equal(gh(...denied).status, 1);
+    assert.equal(calls().at(-1).readOnly, false);
+    assert.equal(calls().at(-1).outcome, "denied");
+    if (scenario === "exec") assert.equal(calls().at(-1).mutation, true);
+    assert.throws(() => verifyLiveIssueInspection(calls(), fixtureIssue), /denied or non-read-only gh call/);
+  });
+}
+
+test("live callback tracking fails on the first client or server error", () => {
+  for (const status of [400, 409, 500]) {
+    const trace = trackLiveCallbackStatuses();
+    trace.record(200);
+    assert.equal(trace.signal.aborted, false);
+    trace.record(status);
+    trace.record(503);
+    assert.deepEqual(trace.statuses, [200, status, 503]);
+    assert.match(trace.signal.reason.message, new RegExp(`HTTP ${status}$`));
+  }
+});
+
+test("fake issue approval verifies the draft hash and records one configured decision", async () => {
+  const repository = "sandbox/fixture";
+  const draft = { body: issueCanary, initialStage: "draft", labels: ["type:test"], title: issueTitle };
+  const binding = { targetRepository: repository, draft, draftHash: createHash("sha256").update(JSON.stringify(draft)).digest("hex") };
+  const approval: Approval = { scope: "issue-create", approvalId: "a", transactionId: "t", version: 1, generation: 1,
+    approverGroup: "fixture", requestedAt: 0, question: "Review fixture", fingerprint: "fixture", receipt: null, invalidated: null,
+    handoff: { summary: "Proposed fixture" }, binding: { issue: binding, transactionVersion: 2 } };
+  for (const decision of ["approve", "reject"] as const) {
+    const calls: string[] = [];
+    const controller = fakeIssueApproval(repository, decision, async item => { calls.push(item.approvalId); }, hash => { calls.push(hash); });
+    await controller.approve(approval);
+    await controller.approve(approval);
+    assert.equal(controller.failure, undefined);
+    assert.equal(controller.decided, approval);
+    assert.deepEqual(calls, decision === "approve" ? ["a", issueContentHash(issueTitle, issueCanary, draft.labels)] : ["a"]);
+  }
+  for (const issue of [{ ...binding, draftHash: "0".repeat(64) }, { ...binding, targetRepository: "another/fixture" },
+    { ...binding, draft: { ...draft, title: "Different issue" } }]) {
+    const controller = fakeIssueApproval(repository, "approve", async () => assert.fail("invalid draft was recorded"),
+      () => assert.fail("invalid draft unlocked issue creation"));
+    await controller.approve({ ...approval, binding: { issue, transactionVersion: 2 } });
+    assert.ok(controller.failure instanceof assert.AssertionError);
+    assert.equal(controller.decided, undefined);
+  }
+});
 
 test("live-review cleanup removes only sandbox terminals and their children", async () => {
   const root = "/fixtures/live-review";
@@ -408,7 +670,7 @@ test("live-review Seatbelt allows ordinary sandbox data and denies settings and 
 });
 
 for (const [publication, cleanupFails] of [["api-fields", false], ["api-input", false], ["blocked", false],
-  ["api-fields", true], ["blocked", true]] as const) {
+  ["api-fields", true], ["blocked", true], ["http-error", false], ["wrong-model", false], ["override-model", false]] as const) {
   const scenario = cleanupFails ? `retains sandbox after unverified terminal cleanup (${publication})` : `isolates the runner and cleans up after ${publication}`;
   test(`live-review ${scenario}`, async context => {
     const f = onboardingFixture(context);
@@ -423,7 +685,9 @@ for (const [publication, cleanupFails] of [["api-fields", false], ["api-input", 
     const fakeCredential = "ghp_" + "x".repeat(36);
     const auditInjection = "unrecognized fixture value that must never appear in diagnostics";
     let callbackToken: string | undefined;
+    const expectedModel = publication === "override-model" ? "magpie/group/workhorse:v2" : "magpie/group/leader";
     const run = runLiveReview({ workflowPath: f.workflowPath, sandboxParent: parent, timeoutSeconds: 6,
+      ...(publication === "override-model" && { model: expectedModel }),
       async cleanup(box) {
         await task;
         assert.ok(existsSync(box.root));
@@ -432,7 +696,7 @@ for (const [publication, cleanupFails] of [["api-fields", false], ["api-input", 
       },
       runnerFactory(box, model) {
         root = box.root;
-        assert.equal(model, "magpie/group/leader");
+        assert.equal(model, expectedModel);
         assert.equal(statSync(box.gh).mode & 0o777, 0o700);
         assert.equal(git(box.workflow.repoRoot, "rev-parse", "HEAD"), before);
         const gh = (args: string[], input?: string) => execFileSync(box.gh, args, { input, cwd: box.workflow.repoRoot, encoding: "utf8",
@@ -457,12 +721,14 @@ for (const [publication, cleanupFails] of [["api-fields", false], ["api-input", 
           mkdirSync(sessionDir, { recursive: true });
           const session = [
             { type: "session", id: tx.piSession, cwd: tx.workspace, timestamp: box.state.updatedAt },
-            { type: "model_change", provider: "magpie", modelId: "group/leader" },
+            { type: "model_change", provider: "magpie", modelId: publication === "wrong-model" ? "group/other" :
+              publication === "override-model" ? "group/workhorse:v2" : "group/leader" },
             { type: "message", message: { role: "assistant", content: [{ type: "toolCall", name: "bash",
               arguments: { command: `curl /v1/callbacks/phase -H 'Authorization: Bearer ${token}'` } }] } },
           ];
           writeFileSync(join(sessionDir, `${tx.piSession}.jsonl`), session.map(item => JSON.stringify(item)).join("\n") + "\n");
           task = (async () => {
+            if (publication === "wrong-model") return;
             async function request(scope: string, id: string, data = {}) {
               return fetch(`${callbackUrl}/v1/callbacks/${scope}`, { method: "POST", signal: AbortSignal.timeout(1_500),
                 headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
@@ -475,6 +741,11 @@ for (const [publication, cleanupFails] of [["api-fields", false], ["api-input", 
             assert.equal(heartbeat.status, 200);
             const { version } = await heartbeat.json();
             const phase = (id: string, data: object) => request("phase", id, data);
+            if (publication === "http-error") {
+              const invalid = await phase("invalid", { status: "unknown" });
+              assert.equal(invalid.status, 400);
+              return;
+            }
             if (publication === "blocked") {
               appendFileSync(box.auditPath, JSON.stringify({ command: auditInjection, method: auditInjection, outcome: auditInjection }) + "\n");
               const blocked = await phase("blocked", { phase: "review", version, status: "waiting-human", summary: "blocked",
@@ -519,6 +790,15 @@ for (const [publication, cleanupFails] of [["api-fields", false], ["api-input", 
       assert.match(JSON.stringify(diagnostic), /synthetic terminal cleanup failure/);
       assert.equal(message, publication === "blocked" ? "review did not complete" : "Herdr cleanup could not be verified");
       if (publication === "blocked") assert.match(JSON.stringify(diagnostic), /waiting-human/);
+    } else if (publication === "http-error" || publication === "wrong-model") {
+      await assert.rejects(run, error => {
+        assert.ok(error instanceof LiveReviewError);
+        if (publication === "http-error") {
+          assert.equal(error.message, "callback returned HTTP 400");
+          assert.deepEqual((error.diagnostic as { callbackStatuses: number[] }).callbackStatuses, [200, 400]);
+        } else assert.equal(error.message, "Pi session recorded a different runner model");
+        return true;
+      });
     } else if (publication === "blocked") {
       await assert.rejects(run, error => {
         assert.ok(error instanceof LiveReviewError);
@@ -534,12 +814,14 @@ for (const [publication, cleanupFails] of [["api-fields", false], ["api-input", 
     } else {
       const result = await run;
       assert.equal(result.status, "completed");
+      assert.equal(result.model, expectedModel);
       assert.equal(result.reviewId, fixtureReviewId);
       assert.equal(result.sandboxCleaned, true);
     }
     assert.ok(root);
     assert.equal(existsSync(root), cleanupFails);
     assert.equal(cleaned, !cleanupFails);
+    assert.equal(existsSync(join(parent, ".e2e-live.lock")), false);
     assert.equal(git(f.target, "rev-parse", "HEAD"), before);
     assert.equal(git(f.target, "status", "--porcelain"), "");
   });

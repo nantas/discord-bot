@@ -6,9 +6,13 @@ function owner(path: string) {
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const { dev, ino, size, mode } = fstatSync(fd);
-    const text = (mode & constants.S_IFMT) === constants.S_IFREG && size <= 32 ? readFileSync(fd, "utf8") : "";
-    const pid = Number(text.trim());
-    return { dev, ino, pid: /^[1-9]\d*\s*$/.test(text) && Number.isSafeInteger(pid) && pid <= 0x7fffffff ? pid : 0 };
+    const text = (mode & constants.S_IFMT) === constants.S_IFREG && size <= 1024 ? readFileSync(fd, "utf8") : "";
+    let pid = 0;
+    if (/^[1-9]\d*\s*$/.test(text)) pid = Number(text.trim());
+    else if (text.startsWith("{")) {
+      try { pid = JSON.parse(text).pid; } catch { /* Fail closed on incomplete records. */ }
+    }
+    return { dev, ino, pid: Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff ? pid : 0 };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   } finally { if (fd !== undefined) closeSync(fd); }
@@ -30,9 +34,10 @@ export function isPidLockHeld(path: string) {
   return current !== undefined && live(current.pid);
 }
 
-export function acquirePidLock(path: string, pid = process.pid): (() => void) | undefined {
+export function acquirePidLock(path: string, pid = process.pid, options?: { metadata: object; onHeld: (pid: number) => void }): (() => void) | undefined {
   const attempt = `${path}.${randomBytes(8).toString("hex")}.tmp`;
-  writeFileSync(attempt, `${pid}\n`, { flag: "wx", mode: 0o600 });
+  const record = options ? JSON.stringify({ ...options.metadata, pid }) : `${pid}\n`;
+  writeFileSync(attempt, record, { flag: "wx", mode: 0o600 });
   try {
     const ours = owner(attempt)!;
     for (;;) {
@@ -45,7 +50,10 @@ export function acquirePidLock(path: string, pid = process.pid): (() => void) | 
       }
       const stale = owner(path);
       if (!stale) continue;
-      if (live(stale.pid)) return;
+      if (live(stale.pid)) {
+        options?.onHeld(stale.pid);
+        return;
+      }
       // Serialize reaping for the stale owner and recheck the inode under that lock.
       const releaseRecovery = acquirePidLock(`${path}.stale-${stale.pid}`, pid);
       if (!releaseRecovery) return;

@@ -224,11 +224,21 @@ const operatorPath = "/v1/operator/transactions/retry";
 const cancelPath = "/v1/operator/cancel";
 const digest = (value: string) => createHash("sha256").update(value).digest();
 
+type ResponseObserver = (status: number, error?: { code: string; detail?: string }) => void;
+
 async function handle(request: IncomingMessage, response: ServerResponse, runtime: DurableRuntime,
-  operatorSecret: (() => string | undefined) | undefined, shutdown: AbortSignal) {
+  operatorSecret: (() => string | undefined) | undefined, shutdown: AbortSignal, onResponseStatus?: ResponseObserver) {
   response.setHeader("content-type", "application/json");
   response.setHeader("cache-control", "no-store");
-  const reply = (status: number, body: unknown) => { response.writeHead(status); response.end(JSON.stringify(body)); };
+  let callbackError: { code: string; detail?: string } | undefined;
+  if (onResponseStatus) response.once("finish", () => onResponseStatus(response.statusCode, callbackError));
+  const reply = (status: number, body: unknown) => {
+    if (status >= 400 && body && typeof body === "object" && "error" in body && typeof body.error === "string") {
+      callbackError = { code: body.error, ...("detail" in body && typeof body.detail === "string" && { detail: body.detail }) };
+    }
+    response.writeHead(status);
+    response.end(JSON.stringify(body));
+  };
   try {
     const port = request.socket.localPort;
     if (request.headers.host !== `127.0.0.1:${port}` || request.headers.origin) throw new DurableError(403, "invalid_origin");
@@ -304,13 +314,14 @@ async function handle(request: IncomingMessage, response: ServerResponse, runtim
 }
 
 export async function openDurableCallbacks(runtime: DurableRuntime,
-  options: { host?: string; port?: number; operatorSecret?: () => string | undefined } = {}) {
-  const { host = "127.0.0.1", port = 5433, operatorSecret } = options;
+  options: { host?: string; port?: number; operatorSecret?: () => string | undefined;
+    onResponseStatus?: ResponseObserver } = {}) {
+  const { host = "127.0.0.1", port = 5433, operatorSecret, onResponseStatus } = options;
   if (host !== "127.0.0.1") throw new Error("callback_listener_requires_loopback");
   const shutdown = new AbortController();
   const pending = new Set<Promise<void>>();
   const server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (request, response) => {
-    const task = handle(request, response, runtime, operatorSecret, shutdown.signal);
+    const task = handle(request, response, runtime, operatorSecret, shutdown.signal, onResponseStatus);
     pending.add(task);
     void task.then(() => pending.delete(task), () => pending.delete(task));
   });
