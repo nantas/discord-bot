@@ -7160,7 +7160,16 @@ setInterval(() => {}, 1000);
         const finishBody = await bodyPending.promise;
         const pid = Number(/^ready (\d+)\n/.exec(stdout)?.[1]);
         process.kill(pid, "SIGUSR1");
-        await eventually(() => stdout.includes("natural exit\n"), "fake Pi exited with its own exit code");
+        await eventually(() => {
+          if (!stdout.includes("natural exit\n")) return false;
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+            return true;
+          }
+        }, "fake Pi exited and was reaped");
         finishBody();
         assert.deepEqual(await closed, [23, null], stderr);
         assert.match(stdout, /^ready \d+\nnatural exit\n$/);

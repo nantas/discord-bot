@@ -30,13 +30,14 @@ function temporary(context: TestContext) {
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync("git", ["-c", "user.name=Verification Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", ...args],
-    { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trimEnd();
+    { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, LC_ALL: "C", LANG: "C" } }).trimEnd();
 }
 
 function worktreeRemovalFixture(directory: string) {
   const path = join(directory, "wt-safe-remove.sh");
   writeFileSync(path, `#!/bin/sh
 set -eu
+export LC_ALL=C LANG=C
 branch="$2"
 test "$3" = --target
 git merge-base --is-ancestor "refs/heads/$branch" "$4"
