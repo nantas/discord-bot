@@ -28,7 +28,7 @@ test("notice disposition, waiting guidance and filtering", () => {
   assert.match(waitingReasonText("workflow_binding_changed"), /工作流/);
   assert.match(waitingReasonText("protocol_revision_drifted"), /受信协议.*远端基线变化.*重新授权/);
   assert.equal(waitingReasonLabel("protocol_revision_drifted"), waitingReasonText("protocol_revision_drifted"));
-  assert.match(consultFailureSummary("protocol_revision_drifted"), /受信协议.*重新授权/);
+  assert.match(consultFailureSummary("protocol_revision_drifted"), /^只读咨询没有返回结果。受信协议.*原事务不能恢复.*重新发起.*发起新的咨询/);
   const summary = (name: string, action: string, changeSummary?: string) => notifySummary({ event: { name, action }, state: { kind: "issue" }, changeSummary } as RouteIntent);
   assert.equal(summary("issue_comment", "edited"), null);
   for (const action of ["field_added", "field_removed", "field_updated", "edited"]) {

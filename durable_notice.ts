@@ -97,7 +97,7 @@ export function consultFailureSummary(reason: string) {
   // Confirmed failures are safe to retry. Unknown outcomes require receipts first.
   const confirmed: Record<string, string> = {
     worktree_unavailable: "事务工作树不可用。检查允许的工作目录、远端分支和访问权限后可以重试。",
-    protocol_revision_drifted: "受信协议已随远端基线变化。核对目标仓协议并重新授权后可以重试。",
+    protocol_revision_drifted: "受信协议已随远端基线变化，本次咨询未执行，原事务不能恢复。核对目标仓协议变更后可以重新发起。",
     runner_crash_limit: "后台处理进程连续退出。检查日志处理退出原因后可以重试。",
     runner_circuit_open: "后台处理进程连续退出，已停止自动重试。检查日志后可以重试。",
     runner_exited: "咨询进程在提交结果前退出。请检查日志。",

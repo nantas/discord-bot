@@ -98,6 +98,7 @@ type Workflow = {
   issue: {
     primaryLabelPattern: string;
     contractNamespace?: string;
+    contractKinds?: string[];
     stageSource: { kind: "github-organization-issue-field"; field: string; reconcileSeconds: number };
     stageKeys: string[];
     emptyStageKey: string;
@@ -350,6 +351,10 @@ function validateWorkflow(workflow: Workflow, location: string) {
   const { issue } = workflow;
   if (issue.contractNamespace !== undefined && !isContractNamespace(issue.contractNamespace)) {
     invalid(`${location}.issue.contractNamespace`, "必须是以小写字母开头的命名空间标识");
+  }
+  // Schema validation guarantees the element pattern; the runtime check keeps standalone parsers honest.
+  if (issue.contractKinds !== undefined && (!issue.contractKinds.length || !issue.contractKinds.every(isContractNamespace))) {
+    invalid(`${location}.issue.contractKinds`, "必须是非空的命名空间标识列表");
   }
   const stages = new Set(issue.stageKeys);
   if (!stages.has(issue.emptyStageKey)) invalid(location, "emptyStageKey 必须存在于 stageKeys");

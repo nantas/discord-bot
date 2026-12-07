@@ -8,7 +8,7 @@
 
 控制面只对配置中的 `botProtocolPath` 执行受限的 `git show origin/<baseBranch>:<botProtocolPath>`，按已解析的远端基线提交缓存协议正文及 `protocolRevision`。受信远端分支同步后，刷新缓存供新回合使用。协议路径和基线来自已校验的仓配置。仅将当前频道 `allowedRepos` 的受信协议用于回合投影，禁止从本地工作区、外部 PR 或用户提供的引用加载。固定加载器不向模型提供通用 Git 或文件读取能力。 [配置约定](workflow-config-schema.md#单仓工作流-schema)
 
-创建或恢复事务工作树前，控制面核对 `discord_request` 信封冻结的 `protocolRevision`。仅当信封带 40 位 `protocolRevision` 且工作流同时配置 `baseBranch` 与 `botProtocolPath` 时启用该核查，GitHub 事件与未配置协议的对话派发不受影响。`refs/remotes/origin/<baseBranch>` 已解析为同一提交时直接推进。远端基线已前进时，比较 `<protocolRevision>:<botProtocolPath>` 与 `<origin/<baseBranch>>:<botProtocolPath>` 的 Git blob OID：协议正文未变化则继续，已变化或无法核实（`protocolRevision` 不是仓内可解析的提交，或路径取不到 blob）时一律 fail closed，事务停靠为 `waiting-human`，原因 `protocol_revision_drifted`。停靠不带当次交接，卡片只显示该原因并要求重新授权；重新推进仍会按冻结的 `protocolRevision` 重跑本核查。 [#77](https://github.com/nantas/discord-bot/issues/77)
+创建或恢复事务工作树时，控制面在取得执行基线的同一边界核对 `discord_request` 信封冻结的 `protocolRevision`。仅当信封带 40 位 `protocolRevision` 且工作流同时配置 `baseBranch` 与 `botProtocolPath` 时启用该核查，GitHub 事件与未配置协议的对话派发不受影响。新建工作树时先完成 `git fetch` 并解析出精确的基线提交，再以该不可变提交核验协议，核验通过后把同一个提交传给 Worktrunk，核验与创建之间不再重新抓取或解析；复用现有工作树时不抓取，核对其 `HEAD` 实际检出的协议。核验规则：目标提交等于 `protocolRevision` 时直接推进，否则比较 `<protocolRevision>:<botProtocolPath>` 与 `<目标提交>:<botProtocolPath>` 的 Git blob OID，协议正文未变化则继续；已变化或无法核实（`protocolRevision` 不是仓内可解析的提交，任一侧取不到 blob，或工作流缺少 `botProtocolPath`）时一律 fail closed，抛出 `protocol_revision_drifted`，不创建、不启动任何工作树。`EXEC`、`ISSUE_CREATE` 与 `REVIEW` 事务停靠为 `waiting-human`，原因 `protocol_revision_drifted`，停靠不带当次交接，卡片只显示该原因并要求重新授权，操作员重试与恢复会按冻结的 `protocolRevision` 重跑本核查。`CONSULT` 事务沿只读咨询失败协议直接以 `completed` 结束，交接说明受信协议已变化、原事务不能恢复，并提示在来源频道重新发起咨询。 [#77](https://github.com/nantas/discord-bot/issues/77)
 
 ## Dispatch Envelope v1
 
@@ -204,7 +204,7 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 
 契约头可用 `<!-- contract:v1`，也可在 `contract` 前加小写短横线标识作为前缀。开头、字段和闭合行均从行首开始，每个字段用冒号加一个空格分隔。`kind` 是小写标识，须以字母开头，其余字符可用小写字母、数字或短横线。`base_sha` 与 `contract_hash` 分别为 40 位和 64 位小写十六进制。可选 `source_ref` 非空且独占一行，允许普通尖括号，禁止 `<!--` 和 `-->`。字段顺序不限，重复或未知字段会使契约头无效。控制面读取声明的哈希，执行端按目标仓协议回源重算。
 
-单仓工作流配置 `issue.contractNamespace` 后按该命名空间收紧规则：只接受 `<!-- <namespace>-contract:v1` 作为契约头，且只统计 `<!-- <namespace>-contract:` 注释判断重复头。其他命名空间的注释既不作为契约头，也不参与重复检测，因此正文里另有一条 `<!-- another-contract:v1 … -->` 注释不会让有效的 `<namespace>-contract:v1` 失效。错误命名空间、同一命名空间的第二个契约头（含 `v2` 等变体）、字段格式错误或缺少必填字段时一律视为无有效契约头，不冻结 `contractHash`。省略 `contractNamespace` 时沿用上述通用规则。该规则与目标仓 `tools/ticket.py` 的 `read_header` 保持一致。 [#77](https://github.com/nantas/discord-bot/issues/77)
+单仓工作流配置 `issue.contractNamespace` 后按该命名空间收紧规则：只接受 `<!-- <namespace>-contract:v1` 作为契约头，且只统计 `<!-- <namespace>-contract:` 注释判断重复头。其他命名空间的注释既不作为契约头，也不参与重复检测，因此正文里另有一条 `<!-- another-contract:v1 … -->` 注释不会让有效的 `<namespace>-contract:v1` 失效。重复检测按 CommonMark 结构识别真实的 HTML 注释：行内代码、围栏与缩进代码、反斜线转义（如 `\<!-- … -->`）、链接引用定义的目标与标题、行内链接的目标与标题、图片描述、自动链接、HTML 标签属性以及非注释 HTML 块内的文字都不是注释；而段落、标题、引用或列表项内闭合的注释，以及行首起始（无论是否闭合）的注释块，都计为第二个契约头。`issue.contractKinds` 列出目标仓契约接受的 `kind`，声明列表外的 `kind`（含大小写不符）同样视为无有效契约头。错误命名空间、同一命名空间的第二个契约头、字段格式错误、缺少必填字段或不受支持的 `kind` 时一律不冻结 `contractHash`。省略 `contractNamespace` 时沿用上述通用规则，不做 CommonMark 识别也不限制 `kind`。该规则与目标仓 `tools/ticket.py` 的 `read_header` 保持一致，由 `issue_contract_diff.test.ts` 的共享向量对照验证。 [#77](https://github.com/nantas/discord-bot/issues/77)
 
 ## 通用人机交接数据结构（`Handoff` v1.1）
 
