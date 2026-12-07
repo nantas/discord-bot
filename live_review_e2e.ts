@@ -199,20 +199,25 @@ const scenarioInstructions = {
 } satisfies Record<LiveScenario, string>;
 
 export function prepareLiveReviewEnvironment(root: string, repoRoot: string, env: NodeJS.ProcessEnv & { UV_CACHE_DIR: string }, uv: string) {
-  const hostCache = realpathSync(execFileSync(uv, ["--no-config", "cache", "dir"], {
+  const cachePath = execFileSync(uv, ["--no-config", "cache", "dir"], {
     cwd: root, encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"],
-  }).trim());
+  }).trim();
+  let hostCache: string | undefined;
+  try { hostCache = realpathSync(cachePath); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   mkdirSync(env.UV_CACHE_DIR, { mode: 0o700 });
   try {
-    // uv updates bookkeeping offline. Keep metadata private and read cached wheel contents in place.
-    const archives = join(hostCache, "archive-v0");
-    if (existsSync(archives)) symlinkSync(archives, join(env.UV_CACHE_DIR, "archive-v0"));
-    for (const directory of ["wheels-v5", "simple-v19"]) {
-      const source = join(hostCache, directory);
-      if (existsSync(source)) cpSync(source, join(env.UV_CACHE_DIR, directory), { recursive: true, verbatimSymlinks: true,
-        filter: path => !/^settings.*\.json$/i.test(basename(path)) });
+    const archives = hostCache ? join(hostCache, "archive-v0") : undefined;
+    if (hostCache) {
+      // uv updates bookkeeping offline. Keep metadata private and read cached wheel contents in place.
+      if (archives && existsSync(archives)) symlinkSync(archives, join(env.UV_CACHE_DIR, "archive-v0"));
+      for (const directory of ["wheels-v5", "simple-v19"]) {
+        const source = join(hostCache, directory);
+        if (existsSync(source)) cpSync(source, join(env.UV_CACHE_DIR, directory), { recursive: true, verbatimSymlinks: true,
+          filter: path => !/^settings.*\.json$/i.test(basename(path)) });
+      }
     }
-    execFileSync(macSandbox, ["-p", liveReviewProfile(root, [uv], [archives]), uv, "sync", "--locked", "--offline",
+    execFileSync(macSandbox, ["-p", liveReviewProfile(root, [uv], archives ? [archives] : []), uv, "sync", "--locked", "--offline",
       "--no-install-project", "--no-progress", "--no-managed-python", "--link-mode", "copy"], { cwd: repoRoot,
       env: { ...env, UV_NO_SYNC: undefined, PATH: cleanPath().join(delimiter) }, stdio: "ignore", timeout: 60_000 });
   } finally { rmSync(env.UV_CACHE_DIR, { recursive: true }); }

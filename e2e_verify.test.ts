@@ -329,6 +329,62 @@ touch "$UV_PROJECT_ENVIRONMENT/installed"
   assert.equal(existsSync(env.UV_CACHE_DIR), false);
 });
 
+for (const missingPackage of [false, true]) {
+  test(`live-review without a host uv cache ${missingPackage ? "rejects missing locked packages" : "builds a dependency-free venv"}`,
+    { skip: process.platform !== "darwin" }, context => {
+      const locateUv = spawnSync("/usr/bin/which", ["uv"], { encoding: "utf8" });
+      if (locateUv.status !== 0) return context.skip("uv is unavailable");
+      const uv = realpathSync(locateUv.stdout.trim());
+      const root = realpathSync(temporary(context));
+      const repoRoot = join(root, "repo");
+      const hostCache = join(root, "missing-host-cache");
+      const env = { HOME: root, TMPDIR: root, UV_CACHE_DIR: join(root, "sandbox-cache"),
+        UV_PROJECT_ENVIRONMENT: join(root, "venv"), PYTHONDONTWRITEBYTECODE: "1", UV_PYTHON_DOWNLOADS: "never" };
+      mkdirSync(repoRoot);
+      const dependency = "synthetic-uncached-package";
+      writeFileSync(join(repoRoot, "pyproject.toml"), `[project]
+name = "fixture"
+version = "0.0.0"
+requires-python = ">=3.9"
+dependencies = ${JSON.stringify(missingPackage ? [`${dependency}==1.0.0`] : [])}
+`);
+      if (missingPackage) writeFileSync(join(repoRoot, "uv.lock"), `version = 1
+revision = 3
+requires-python = ">=3.9"
+
+[[package]]
+name = "fixture"
+version = "0.0.0"
+source = { virtual = "." }
+dependencies = [{ name = "${dependency}" }]
+
+[package.metadata]
+requires-dist = [{ name = "${dependency}", specifier = "==1.0.0" }]
+
+[[package]]
+name = "${dependency}"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://example.test/synthetic_uncached_package-1.0.0-py3-none-any.whl", hash = "sha256:${"0".repeat(64)}" }]
+`);
+      execFileSync(uv, ["--no-config", "lock", "--offline", "--no-managed-python", ...(missingPackage ? ["--check"] : [])], {
+        cwd: repoRoot, env: { ...env, PATH: process.env.PATH, UV_CACHE_DIR: join(root, "seed-cache") }, stdio: "ignore", timeout: 5_000,
+      });
+      const hostCacheBefore = process.env.UV_CACHE_DIR;
+      process.env.UV_CACHE_DIR = hostCache;
+      try {
+        if (missingPackage) assert.throws(() => prepareLiveReviewEnvironment(root, repoRoot, env, uv), { status: 1 });
+        else prepareLiveReviewEnvironment(root, repoRoot, env, uv);
+        assert.ok(existsSync(join(env.UV_PROJECT_ENVIRONMENT, "pyvenv.cfg")));
+        assert.equal(existsSync(hostCache), false);
+        assert.equal(existsSync(env.UV_CACHE_DIR), false);
+      } finally {
+        if (hostCacheBefore === undefined) delete process.env.UV_CACHE_DIR;
+        else process.env.UV_CACHE_DIR = hostCacheBefore;
+      }
+    });
+}
+
 for (const scenario of ["consult", "exec"]) {
   test(`live-${scenario} requires the frozen Issue read and rejects non-read-only calls`, context => {
     const root = temporary(context);
