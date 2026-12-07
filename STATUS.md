@@ -2,6 +2,8 @@
 
 ## 当前状态
 
+[#77](https://github.com/nantas/discord-bot/issues/77) 的本仓验证改动由五个 PR 组成。PR #86 对齐 `verify-web-console` 的真实 Chrome 驱动、夹具与特征地图。PR #87 为发布锁定批准 SHA，并为 `observe` 增加强对账。PR #88 使用 `markdown-it` 收口工单契约并加入双仓差分测试。PR #89 提供真实 `pi` 隔离 E2E。本 PR 增加 L1–L4 按改动路由的门禁、`npm run check` 的结构检查及串行实跑剧本。`dwbonk-design` 的配套文档同步（U6）等待明确的 D 类跨仓写入授权。 [PR #86](https://github.com/nantas/discord-bot/pull/86) · [PR #87](https://github.com/nantas/discord-bot/pull/87) · [PR #88](https://github.com/nantas/discord-bot/pull/88) · [PR #89](https://github.com/nantas/discord-bot/pull/89) · [验证矩阵](.agents/skills/discord-bot-domain/SKILL.md#按改动路由的验证矩阵)
+
 [#81](https://github.com/nantas/discord-bot/issues/81) 的实现分支已提供 dist 发布、自检和回滚 CLI，控制台快照可核对运行进程的发布版本。等待获准将本机 LaunchAgent 迁移至 `/Volumes/Shuttle/projects/durable/discord-bot-dist`，并核对新 PID、发布 SHA、日志、快照和 SSE。 [迁移步骤](docs/native-runtime.md#从开发-checkout-迁移)
 
 [#79](https://github.com/nantas/discord-bot/issues/79) 的 Discord `/deploy` 已随 PR #82 合入，#81 分支将其接入 dist 发布。经过白名单预检和五分钟一次性确认后，独立按需 LaunchAgent 构建并验证目标发布，再由 Bot 向原频道回执。迁入 dist 后，由操作员按模板加载辅助 LaunchAgent、配置 `selfDeploy` 并重启实例。实机验收核对确认 SHA、发布 SHA、服务新 PID 和原频道回执。 [自部署运行手册](docs/native-runtime.md#启用-discord-自部署)
@@ -65,6 +67,6 @@ PR #36 修复新建 Issue 连续收到 `issues/status_changed`、`opened` 和 `l
 3. #15 已由 PR #20 关闭。后续控制台变更合入前，使用 `verify-web-console` 在真实 Chrome 中验证桌面和移动端流程并保留证据。 [#15](https://github.com/nantas/discord-bot/issues/15) · [浏览器验证入口](.agents/skills/verify-web-console/SKILL.md)
 4. [#26](https://github.com/nantas/discord-bot/issues/26) 已随 PR #29 合入 `main`；连续总账只读检索和频道对话已随 PR #39 合入 `main`。 [#30](https://github.com/nantas/discord-bot/issues/30) · [#34](https://github.com/nantas/discord-bot/issues/34) · [PR #39](https://github.com/nantas/discord-bot/pull/39) · [Bucket 入账契约](docs/architecture/system-architecture.md#bucket-conversation-与-active-ledger)
 
-5. 发版或接入新仓时使用端到端验收剧本。合并前核对受信远端基线并执行隔离验证，实机验收后用 `observe --markdown` 生成脱敏草稿。旧服务返回 `unavailable_pre_rollout` 时，草稿只包含快照字段。正式上线后再采集事务证据。#42 修复分支覆盖从主频道与专属线程发起的回执、审批及阻塞卡，以及 GitHub 每日播报回归。合入后随发版核对 Discord 投递。 [验收剧本](.agents/skills/discord-bot-domain/playbooks/e2e-onboarding-verify.md) · [#43](https://github.com/nantas/discord-bot/issues/43) · [#42](https://github.com/nantas/discord-bot/issues/42)
+5. 发版或接入新仓时使用端到端验收剧本。合并前核对受信目标仓基线，完成隔离验证和对应的真实 `pi` 场景。上线后用带 `--expect-*` 和 `--strict` 的 `observe --markdown` 生成按源消息对账的脱敏证据。旧服务标记 `unavailable_pre_rollout` 时，待上线后重新采集。#42 修复分支覆盖从主频道与专属线程发起的回执、审批及阻塞卡，以及 GitHub 每日播报回归。合入后随发版核对 Discord 投递。 [验收剧本](.agents/skills/discord-bot-domain/playbooks/e2e-onboarding-verify.md) · [#43](https://github.com/nantas/discord-bot/issues/43) · [#42](https://github.com/nantas/discord-bot/issues/42)
 
 具体工作、讨论和验收证据记录在 GitHub Issues。真实环境操作须经明确授权。 [协作约定](AGENTS.md) · [GitHub Issues](https://github.com/nantas/discord-bot/issues)

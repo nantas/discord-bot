@@ -18,7 +18,7 @@
 
 ## 受控上线与服务重启
 
-- 从开发仓查看目标 SHA、当前发布和可回滚版本。默认分支是 `origin/main`，查看计划只查询远端，实际发布会抓取对应分支。可通过 `--sha <ref>` 指定本地提交、标签或远端跟踪分支，通过 `--repo-root` 选开发仓。获得授权后用同一个完整 SHA 执行下列第二条命令。
+- 从开发仓查看目标 SHA、当前发布和可回滚版本。默认分支是 `origin/main`，查看计划只查询远端，实际发布会抓取对应分支。可通过 `--sha <ref>` 指定本地提交、标签或远端跟踪分支，通过 `--repo-root` 选开发仓。CLI 对非回滚发布的计划预览和 `--apply` 都强制要求 `--expected-sha <40-hex>`，省略、格式错误或与解析结果不符均以非零退出。获得授权后用同一个完整 SHA 执行下列第二条命令。
 
   ```bash
   verify=.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs
@@ -27,7 +27,7 @@
   ```
 
 - 使用实际的 `--label`，必要时加 `--deploy-root`、`--stdout-log`、`--stderr-log` 和 `--base-url`。默认保留最新 5 个版本及当前、切换前版本，可用 `--retain` 调整至至少 2 个。核对新 PID、`deploy` 和 `runtime` 的 SHA 与发布 ID、`readySeen`、完整日志窗口内的零错误及快照、SSE。失败时检查 `autoRolledBack`、`restoredRelease` 和 `rollbackHealthy`。
-- 用 `node "$verify" rollout --rollback` 查看回滚计划。默认选择当前版本以外最新的有效发布，可用 `--release <id>` 精确选择，或用 `--sha <40-hex>` 选择该 SHA 下最新的可用版本。获准后使用相同参数加 `--apply`，并核对恢复后的 PID、SHA 和健康。也可直接运行 `<deploy-root>/current/.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs` 中的 `rollout --rollback`，省略 `--repo-root`。标签仍已加载但进程已停止时，回滚会切换版本并启动服务。
+- 用 `node "$verify" rollout --rollback` 查看回滚计划。`--rollback` 免除部署 SHA 要求，并拒绝 `--expected-sha`。默认选择当前版本以外最新的有效发布，可用 `--release <id>` 精确选择，或用 `--sha <40-hex>` 选择该 SHA 下最新的可用版本。获准后使用相同参数加 `--apply`，并核对恢复后的 PID、SHA 和健康。也可直接运行 `<deploy-root>/current/.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs` 中的 `rollout --rollback`，省略 `--repo-root`。标签仍已加载但进程已停止时，回滚会切换版本并启动服务。
   [独立发布目录](../../../../docs/native-runtime.md#独立发布目录) · [首次迁移](../../../../docs/native-runtime.md#从开发-checkout-迁移)
 - 只重启已加载服务时，用 `launchctl kill SIGTERM "$agent"` 请求退出，其中 `agent` 为 `gui/$(id -u)/<标签>`。确认原 PID 退出。仅当 launchd 未自动拉起时，执行 `launchctl kickstart "$agent"`。用 `health` 核对新 PID 和就绪。服务尚未加载时，按原生运行手册安装。离线维护走下方账本流程。 [用户 LaunchAgent 模板](../../../../docs/native-runtime.md#用户-launchagent-模板)
 - 确认新 PID 就绪后观察 60 秒，再运行 `health` 和 `audit --markdown`。复核执行槽正常分配或释放。用账本只读检查对照待确认的 `runner-launch` 是否已结算、进入有理由的恢复状态或仍在协议宽限内。记录未收敛的事务 ID 和原因，先对账原启动意图。
@@ -120,8 +120,10 @@ PY
 在 bot 工作树运行下列命令。需要 macOS 本机 Pi、Herdr、Magpie、Git 和 jq。目标仓须有本机 `origin/<baseBranch>` 基线及带一级标题的 `README.md`。仓内有 `uv.lock` 时，先在目标仓准备匹配的 `.venv`。验收复制该环境到沙箱，再用冻结锁定文件离线核验。缺少依赖时返回离线准备失败。
 
 ```bash
-node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs live-review --workflow dwbonk-design --timeout 240
+node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs live-review --workflow dwbonk-design --timeout 240 --model magpie/group/workhorse
 ```
+
+若还需运行其他 `live-*` 场景，等本条前台命令退出后再启动下一条。`--model` 覆盖本次测试的模型选择。
 
 该命令为 PR #999001 生成仅修改 README 注释的小改动，运行真实 Lead、回调和审查结算。Pi 使用独立配置和沙箱，只能连接本机 Magpie 与本次回调端口。GitHub 查询及 review 由本地 `gh` 模拟器处理，Discord 和生产账本不接入。成功时检查模型、冻结提交、已发布收据和交接，失败时返回脱敏轨迹。退出前回收本次终端和临时目录。
 
