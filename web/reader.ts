@@ -1149,15 +1149,19 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
       latestPresentationStatus: typeof latest?.status === "string" ? latest.status : null };
   }
 
-  // Runner exits are durable receipts. Expose only the crash accounting, never the terminal or diagnostics.
-  function runnerExits(db: DatabaseSync, transactionId: string) {
+  // Runner exits are durable receipts. Expose the crash accounting and the newest receipts, never the
+  // terminal address or diagnostics. runnerAbnormalExitCount covers every recorded exit, before the display cap.
+  function runnerEvidence(db: DatabaseSync, transactionId: string) {
     const integer = (value: SQLOutputValue | undefined) => Number.isSafeInteger(value) ? Number(value) : null;
-    return db.prepare(`SELECT ${jsonPath("receipt", "$.exitCode")} AS exitCode, ${jsonPath("receipt", "$.generation")} AS generation,
+    const abnormal = db.prepare(`SELECT count(*) AS abnormal FROM transaction_effects
+      WHERE transactionId = ? AND kind = 'runner-crash' AND (${jsonPath("receipt", "$.exitCode")} IS NOT 0)`).get(transactionId);
+    const exits = db.prepare(`SELECT ${jsonPath("receipt", "$.exitCode")} AS exitCode, ${jsonPath("receipt", "$.generation")} AS generation,
       ${jsonPath("receipt", "$.version")} AS version, ${jsonPath("receipt", "$.consecutiveCrashes")} AS consecutiveCrashes,
       created_at AS recordedAt FROM transaction_effects WHERE transactionId = ? AND kind = 'runner-crash'
       ORDER BY created_at DESC, rowid DESC LIMIT 20`).all(transactionId).map((row) => ({ exitCode: integer(row.exitCode),
       generation: integer(row.generation), version: integer(row.version), consecutiveCrashes: integer(row.consecutiveCrashes),
       recordedAt: integer(row.recordedAt) }));
+    return { runnerExits: exits, runnerAbnormalExitCount: integer(abnormal?.abnormal) ?? 0 };
   }
 
   function transactionRow(db: DatabaseSync, id: string) {
@@ -1211,7 +1215,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     return { transaction: withRef({ ...unpack(row, "envelope", "observed", "hcFinishedChildren"), countsSlot: !!row.countsSlot, githubUrl: url, shortId: shortTransactionId(id) }, "transactions", id),
       sessions: sessions.map(cleanFields),
       agentStatus: { ...cleanFields(status), latestDiscordUrl }, links, latestWorkerSummary: summary,
-      ...presentation, runnerExits: runnerExits(db, id), ...messages, rawUrl: rawLink("transaction", id) };
+      ...presentation, ...runnerEvidence(db, id), ...messages, rawUrl: rawLink("transaction", id) };
   }
 
   function transactionOverview(id: string) {
@@ -1234,6 +1238,12 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
         ({ kind, table, content, stamp, filter, key, join, rawId });
       const eventStamp = (table: string, path: string) => eventTimelineTime(telemetry(db, table, "created_at", "s"), "s.payload", path, missingContextTime);
       const discord = discordEffects("s");
+      // Evidence pages must not carry terminal addresses or runner diagnostics. The context view keeps the full receipt.
+      const crashReceipt = evidenceOnly ? `CASE WHEN s.kind = 'runner-crash' THEN json_object(
+        'exitCode', ${jsonPath("s.receipt", "$.exitCode")}, 'generation', ${jsonPath("s.receipt", "$.generation")},
+        'version', ${jsonPath("s.receipt", "$.version")}, 'consecutiveCrashes', ${jsonPath("s.receipt", "$.consecutiveCrashes")})
+        ELSE s.receipt END` : "s.receipt";
+      const effectTarget = evidenceOnly ? `CASE WHEN s.kind = 'runner-crash' THEN NULL ELSE s.target END` : "s.target";
       const sources = [
         source("approval", "approvals", `json_object('approvalId', approvalId, 'generation', generation, 'version', version,
           'scope', scope, 'question', question, 'approverGroup', approverGroup, 'fingerprint', fingerprint, 'requestedAt', requestedAt,
@@ -1244,7 +1254,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
           'generation', generation, 'receipt', ${jsonOrText("receipt")}, 'createdAt', created_at)`, { stamp: "s.created_at", rawId: "s.rowid" }),
         source("delivery", "event_deliveries", `json_object('payload', ${jsonOrText("payload")}, 'receipt', ${jsonOrText("receipt")}, 'stale', stale)`,
           { stamp: eventStamp("event_deliveries", "$.pointer.receivedAt"), rawId: "s.deliveryRequestId" }),
-        source("effect", "transaction_effects", `json_object('key', s.key, 'kind', s.kind, 'target', s.target, 'receipt', s.receipt,
+        source("effect", "transaction_effects", `json_object('key', s.key, 'kind', s.kind, 'target', ${effectTarget}, 'receipt', ${crashReceipt},
           'createdAt', s.created_at, 'channelId', ${discord.channel}, 'messageId', ${discord.message}, 'threadId', ${discord.thread},
           'messageSummary', ${telemetry(db, "transaction_effects", "message_summary", "s")})`,
         { stamp: "s.created_at", join: discord.join, rawId: "s.key" }),

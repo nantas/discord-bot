@@ -713,7 +713,10 @@ function summarizeRequest(row, detail) {
   const links = object(detail.links);
   const sourceMessageUrl = discordUrl(envelope.object?.sourceMessageUrl ?? tx.sourceMessageUrl ?? detail.sourceMessageUrl);
   const latestDiscordUrl = discordUrl(detail.latestDiscordUrl ?? detail.agentStatus?.latestDiscordUrl ?? tx.latestDiscordUrl ?? links.discordUrl);
-  const runnerExits = list(detail.runnerExits).map(exit => fields(exit, ['exitCode', 'generation', 'version', 'consecutiveCrashes', 'recordedAt']));
+  // A missing projection means the console served no crash evidence; it must not look like "no crashes".
+  const runnerExits = Array.isArray(detail.runnerExits)
+    ? detail.runnerExits.map(exit => fields(exit, ['exitCode', 'generation', 'version', 'consecutiveCrashes', 'recordedAt'])) : null;
+  const runnerAbnormalExitCount = Number.isSafeInteger(detail.runnerAbnormalExitCount) ? detail.runnerAbnormalExitCount : null;
   const presentationReceiptCount = Number.isSafeInteger(detail.presentationReceiptCount) ? detail.presentationReceiptCount : null;
   const latestPresentationStatus = ['completed', 'pending'].includes(detail.latestPresentationStatus) ? detail.latestPresentationStatus : null;
   const sourceChannelId = channel(sourceMessageUrl);
@@ -728,54 +731,66 @@ function summarizeRequest(row, detail) {
     approvalCount: Number.isSafeInteger(row.approvalCount) ? row.approvalCount : approvals.length, approvals,
     approvalAudits: list(detail.items).filter(item => item.kind === 'approvalAudit').map(auditEvidence),
     ...summarizeIssues(list(detail.items), envelope.action, links, tx.summary), sourceMessageUrl, latestDiscordUrl,
-    presentationReceiptCount, latestPresentationStatus, runnerExits,
+    presentationReceiptCount, latestPresentationStatus, runnerExits, runnerAbnormalExitCount,
     evidenceEndpointStatus: detail.evidenceEndpointStatus, channelDrift, sourceChannelId, latestChannelId,
     driftedChannels: channelDrift ? [latestChannelId] : [], historicalDriftedChannels };
 }
 
-// Approval receipts record decisions as verbs (approve) and audits as outcomes (accepted).
-const approvalOutcomeAliases = {
+// Approval receipts record the business decision; approval audits only record whether a reply was accepted.
+const decisionTokens = {
   approved: ['approved', 'approve', 'accepted', 'accept', 'allowed', 'allow'],
   rejected: ['rejected', 'reject', 'denied', 'deny'],
-  pending: ['pending'],
-  invalidated: ['invalidated'],
 };
 const strictWarningTypes = ['unavailable_pre_rollout', 'stalledSlotHolder', 'stalledSlots', 'slotsSaturated', 'allSlotsStalled'];
 
-function normalizedList(value) {
-  const values = value === undefined || value === null ? [] : Array.isArray(value) ? value : [value];
-  return values.flatMap(entry => String(entry).split(',')).map(entry => entry.trim()).filter(Boolean);
+function canonicalDecision(value) {
+  const token = String(value).trim().toLowerCase();
+  for (const [decision, aliases] of Object.entries(decisionTokens)) if (aliases.includes(token)) return decision;
+  return token;
 }
 
-function approvalTokens(tx) {
-  const tokens = new Map();
-  const add = (approvalId, value) => {
-    if (typeof value !== 'string' || !value) return;
-    const key = String(approvalId ?? '');
-    tokens.set(key, [...(tokens.get(key) ?? []), value.toLowerCase()]);
-  };
-  for (const approval of tx.approvals) {
-    add(approval.approvalId, approval.status);
-    if (approval.invalidated) add(approval.approvalId, 'invalidated');
-    if (typeof approval.receipt === 'string') add(approval.approvalId, approval.receipt);
-    else for (const value of [approval.receipt?.status, approval.receipt?.decision, approval.receipt?.choice]) add(approval.approvalId, value);
-  }
-  for (const audit of tx.approvalAudits) add(audit.approvalId, audit.outcome);
+function normalizedList(value, flag) {
+  if (value === undefined || value === null) return [];
+  const values = Array.isArray(value) ? value : [value];
+  const tokens = values.flatMap(entry => String(entry).split(',')).map(entry => entry.trim());
+  requireThat(tokens.length > 0 && tokens.every(Boolean), `${flag} requires a non-empty value`);
   return tokens;
 }
 
 function approvalMatches(tx, { scope, outcome }) {
-  if (!outcome) return tx.approvals.some(approval => approval.scope === scope);
-  const tokens = approvalTokens(tx);
-  const expected = approvalOutcomeAliases[outcome] ?? [outcome];
-  return tx.approvals.some(approval => approval.scope === scope &&
-    (tokens.get(String(approval.approvalId ?? '')) ?? []).some(value => expected.includes(value)));
+  const approvals = tx.approvals.filter(approval => approval.scope === scope);
+  if (!outcome) return approvals.length > 0;
+  const expected = canonicalDecision(outcome);
+  // The audit disposition (accepted/denied) never substitutes for the recorded business decision.
+  const auditDecisions = tx.approvalAudits.reduce((decisions, audit) => {
+    const decision = object(audit.reply).decision;
+    if (typeof decision === 'string' && decision) {
+      const key = String(audit.approvalId ?? '');
+      decisions.set(key, [...(decisions.get(key) ?? []), canonicalDecision(decision)]);
+    }
+    return decisions;
+  }, new Map());
+  return approvals.some(approval => approvalState(approval, auditDecisions) === expected);
+}
+
+function approvalState(approval, auditDecisions) {
+  if (approval.invalidated) return 'invalidated';
+  const receipt = approval.receipt;
+  if (typeof receipt === 'string') return canonicalDecision(receipt);
+  const decision = object(receipt).decision ?? object(receipt).choice;
+  if (typeof decision === 'string' && decision) return canonicalDecision(decision);
+  const recorded = auditDecisions.get(String(approval.approvalId ?? ''))?.[0];
+  if (recorded) return recorded;
+  return receipt == null && !approval.invalidated && approval.consumedAt == null ? 'pending' : null;
 }
 
 function reconcileObserved(observation, expectations) {
   const { actions = [], minTx, sourceMessage, approvals = [], createdIssue = false, presentation = false,
     noDrift = false, noRunnerCrash = false, strict = false } = expectations;
   const requests = observation.discordRequests;
+  // A supplied source binds every transaction-level expectation to that source's chain.
+  const scoped = sourceMessage === undefined ? requests : requests.filter(tx => tx.sourceMessageUrl === sourceMessage);
+  const scopedIds = new Set(scoped.map(tx => tx.transactionId).filter(id => typeof id === 'string'));
   const failures = [];
   let checked = 0;
   const expect = (condition, check, note) => {
@@ -784,41 +799,57 @@ function reconcileObserved(observation, expectations) {
   };
   const label = tx => String(tx.shortId ?? tx.transactionId ?? 'unknown');
   for (const action of actions) {
-    expect(requests.some(tx => String(tx.action ?? '').toUpperCase() === action), 'expectAction',
+    expect(scoped.some(tx => String(tx.action ?? '').toUpperCase() === action), 'expectAction',
       `no matched transaction ran ${action} in the window.`);
   }
   if (minTx !== undefined) {
-    expect(requests.length >= minTx, 'expectMinTx', `matched ${requests.length} transaction(s) but expected at least ${minTx}.`);
+    expect(scoped.length >= minTx, 'expectMinTx', sourceMessage === undefined ?
+      `matched ${scoped.length} transaction(s) but expected at least ${minTx}.` :
+      `matched ${scoped.length} transaction(s) for the expected source message but expected at least ${minTx}.`);
   }
   if (sourceMessage !== undefined) {
-    expect(requests.some(tx => tx.sourceMessageUrl === sourceMessage), 'expectSourceMessage',
-      'no matched transaction used the expected source message.');
+    expect(scoped.length > 0, 'expectSourceMessage', 'no matched transaction used the expected source message.');
   }
   for (const approval of approvals) {
-    expect(requests.some(tx => approvalMatches(tx, approval)), 'expectApproval',
+    expect(scoped.some(tx => approvalMatches(tx, approval)), 'expectApproval',
       `no matched transaction recorded approval ${approval.outcome ? `${approval.scope}:${approval.outcome}` : approval.scope}.`);
   }
   if (createdIssue) {
-    expect(requests.some(tx => tx.createdIssueUrls.length > 0), 'expectCreatedIssue',
+    expect(scoped.some(tx => tx.createdIssueUrls.length > 0), 'expectCreatedIssue',
       'no matched transaction has a confirmed created Issue URL.');
   }
   if (presentation) {
-    const missing = requests.filter(tx => !tx.latestDiscordUrl && tx.latestPresentationStatus !== 'completed');
-    expect(requests.length > 0 && !missing.length, 'expectPresentation', requests.length ?
+    const missing = scoped.filter(tx => !tx.latestDiscordUrl && tx.latestPresentationStatus !== 'completed');
+    expect(scoped.length > 0 && !missing.length, 'expectPresentation', scoped.length ?
       `no Discord presentation receipt for ${missing.map(label).join(', ')}.` : 'no matched transaction carries a Discord presentation receipt.');
   }
   if (noDrift) {
-    expect(observation.channelDriftCount === 0, 'expectNoDrift',
-      `${observation.channelDriftCount} matched transaction(s) posted outside their source channel.`);
+    const drifted = scoped.filter(tx => tx.channelDrift).length;
+    expect(drifted === 0, 'expectNoDrift', `${drifted} matched transaction(s) posted outside their source channel.`);
   }
   if (noRunnerCrash) {
-    const exits = requests.flatMap(tx => tx.runnerExits.filter(exit => exit.exitCode !== 0)
-      .map(exit => `${label(tx)} (exit ${exit.exitCode ?? 'unknown'})`));
-    expect(!exits.length, 'expectNoRunnerCrash',
-      `abnormal runner exits were recorded for ${exits.join(', ')}.`);
+    // This gate checks recorded process exits (durable runner-crash receipts); stalled or unclosed turns
+    // stay separate slot warnings and are covered by --strict. Missing evidence cannot prove the absence
+    // of crashes; only a served projection can.
+    const unavailable = scoped.filter(tx => tx.runnerExits === null);
+    const abnormal = [];
+    for (const tx of scoped) {
+      if (tx.runnerExits === null) continue;
+      const codes = tx.runnerExits.filter(exit => exit.exitCode !== 0).map(exit => `exit ${exit.exitCode ?? 'unknown'}`);
+      const counted = tx.runnerAbnormalExitCount;
+      if (codes.length || counted != null && counted > 0) {
+        const total = counted == null ? codes.length : Math.max(counted, codes.length);
+        abnormal.push(`${label(tx)} (${total} abnormal exit(s)${codes.length ? `, latest ${codes.join(', ')}` : ', beyond the latest receipts'})`);
+      }
+    }
+    const notes = [];
+    if (unavailable.length) notes.push(`crash evidence is unavailable for ${unavailable.map(label).join(', ')}`);
+    if (abnormal.length) notes.push(`abnormal runner exits were recorded for ${abnormal.join(', ')}`);
+    expect(!notes.length, 'expectNoRunnerCrash', `${notes.join('; ')}.`);
   }
   if (strict) {
-    const flagged = strictWarningTypes.filter(type => observation.warnings.some(warning => warning.type === type));
+    const inScope = warning => warning.transactionId == null || scopedIds.has(warning.transactionId);
+    const flagged = strictWarningTypes.filter(type => observation.warnings.some(warning => warning.type === type && inScope(warning)));
     expect(!flagged.length, 'strict', `strict mode rejected ${flagged.join(', ')} warnings.`);
   }
   return { checked, passed: !failures.length, failures };
@@ -829,13 +860,13 @@ export async function observe({ since, baseUrl, fetcher = fetch, expectAction, e
   const timestamp = since === undefined ? -Infinity : Date.parse(since);
   requireThat(since === undefined || /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.test(since) &&
     Number.isFinite(timestamp), 'since must be an ISO timestamp with timezone');
-  const actions = normalizedList(expectAction).map(action => action.toUpperCase());
+  const actions = normalizedList(expectAction, '--expect-action').map(action => action.toUpperCase());
   requireThat(actions.every(action => /^[A-Z][A-Z0-9_]*$/.test(action)), 'expected actions must be protocol action names');
   requireThat(expectMinTx === undefined || /^\d+$/.test(String(expectMinTx)) && Number.isSafeInteger(Number(expectMinTx)),
     'expected transaction count must be a non-negative integer');
   requireThat(expectSourceMessage === undefined || discordUrl(expectSourceMessage) !== null,
     'expected source message must be a Discord message URL');
-  const approvals = normalizedList(expectApproval).map(spec => {
+  const approvals = normalizedList(expectApproval, '--expect-approval').map(spec => {
     const separator = spec.indexOf(':');
     const scope = separator < 0 ? spec : spec.slice(0, separator);
     const outcome = separator < 0 ? undefined : spec.slice(separator + 1).toLowerCase();
@@ -921,6 +952,7 @@ export function observeMarkdown(observation) {
     if (tx.summary) sections.push(`- Summary ${markdownCell(tx.summary)}.`);
     if (tx.presentationReceiptCount != null) sections.push(`- Presentation receipts ${markdownCell(tx.presentationReceiptCount)} · latest ${markdownCell(tx.latestPresentationStatus ?? 'unavailable')}.`);
     for (const exit of list(tx.runnerExits)) sections.push(`- Runner exit ${markdownCell(exit.exitCode ?? 'unknown')} at version ${markdownCell(exit.version)} (generation ${markdownCell(exit.generation)}).`);
+    if (tx.runnerAbnormalExitCount > 0) sections.push(`- Abnormal runner exits ${markdownCell(tx.runnerAbnormalExitCount)} (all recorded exits, beyond the latest receipts too).`);
     if (tx.historicalDriftedChannels.length) sections.push(`- Historical Discord channels ${tx.historicalDriftedChannels.join(', ')}.`);
     if (tx.sourceMessageUrl) sections.push(`- Source message <${tx.sourceMessageUrl}>`);
     if (tx.latestDiscordUrl) sections.push(`- Latest Discord message <${tx.latestDiscordUrl}>`);

@@ -693,10 +693,11 @@ test("observe reconciles the expected event chain and fails closed on every unme
     repository: "fixture/repo", approvalCount: 1, status: "completed", phase: "completed", version: 5 };
   const evidence = () => ({ transaction: { ...row, shortId: "chain", envelope: { action: "ISSUE_CREATE", object: source } },
     latestWorkerSummary: null, latestDiscordUrl: discord(11), presentationReceiptCount: 1, latestPresentationStatus: "completed",
-    runnerExits: [], nextCursor: null, items: [
-      { kind: "approval", content: { approvalId: "approval-1", scope: "issue-create", status: "approved",
-        receipt: { status: "approved", decision: "approve" } } },
-      { kind: "approvalAudit", content: { approvalId: "approval-1", outcome: "accepted", createdAt: recent } },
+    runnerExits: [], runnerAbnormalExitCount: 0, nextCursor: null, items: [
+      { kind: "approval", content: { approvalId: "approval-1", scope: "issue-create", receipt: { decision: "approve" },
+        invalidated: null, consumedAt: null } },
+      { kind: "approvalAudit", content: { approvalId: "approval-1", outcome: "accepted", reply: { decision: "approve" },
+        createdAt: recent } },
       { kind: "callback", content: { receipt: { status: "completed", summary: "Created the GitHub issue: " + issueUrl } } },
     ] });
   let detail: object = evidence();
@@ -732,7 +733,7 @@ test("observe reconciles the expected event chain and fails closed on every unme
   assert.deepEqual(missing.reconciliation.failures.map((failure: { check: string; note: string }) => [failure.check, failure.note]), [
     ["expectAction", "no matched transaction ran CONSULT in the window."],
     ["expectAction", "no matched transaction ran EXEC in the window."],
-    ["expectMinTx", "matched 1 transaction(s) but expected at least 3."],
+    ["expectMinTx", "matched 0 transaction(s) for the expected source message but expected at least 3."],
     ["expectSourceMessage", "no matched transaction used the expected source message."],
     ["expectApproval", "no matched transaction recorded approval work:approved."],
   ]);
@@ -744,7 +745,8 @@ test("observe reconciles the expected event chain and fails closed on every unme
   assert.deepEqual(missingPayload.reconciliation.failures.map((failure: { check: string }) => failure.check), ["expectMinTx"]);
 
   detail = { ...evidence(), latestDiscordUrl: null, presentationReceiptCount: 0, latestPresentationStatus: null,
-    items: [{ kind: "approval", content: { approvalId: "approval-1", scope: "issue-create", status: "approved" } }] };
+    items: [{ kind: "approval", content: { approvalId: "approval-1", scope: "issue-create", receipt: { decision: "approve" },
+      invalidated: null, consumedAt: null } }] };
   const bare = await main(["observe", "--base-url", baseUrl, "--expect-created-issue", "--expect-presentation"]);
   assert.equal(bare.code, 1);
   assert.deepEqual(JSON.parse(bare.output).reconciliation.failures.map((failure: { check: string }) => failure.check),
@@ -767,22 +769,119 @@ test("observe reconciles the expected event chain and fails closed on every unme
   assert.deepEqual(crashed.discordRequests[0].runnerExits,
     [{ exitCode: 66, generation: 1, version: 3, consecutiveCrashes: 2, recordedAt: Date.parse(recent) }]);
   assert.deepEqual(crashed.reconciliation, { checked: 1, passed: false,
-    failures: [{ check: "expectNoRunnerCrash", note: "abnormal runner exits were recorded for chain (exit 66)." }] });
+    failures: [{ check: "expectNoRunnerCrash", note: "abnormal runner exits were recorded for chain (1 abnormal exit(s), latest exit 66)." }] });
   const crashedCli = await main(["observe", "--base-url", baseUrl, "--expect-no-runner-crash"]);
   assert.equal(crashedCli.code, 1);
   assert.deepEqual(JSON.parse(crashedCli.output).reconciliation.failures.map((failure: { check: string }) => failure.check),
     ["expectNoRunnerCrash"]);
 
+  // An older console that serves evidence without the crash projection cannot prove the absence of crashes.
+  detail = { ...evidence(), runnerExits: undefined };
+  const oldPayloadCli = await main(["observe", "--base-url", baseUrl, "--strict"]);
+  assert.equal(oldPayloadCli.code, 1);
+  const oldPayload = JSON.parse(oldPayloadCli.output);
+  assert.deepEqual(oldPayload.reconciliation.failures.map((failure: { check: string }) => failure.check), ["expectNoRunnerCrash"]);
+  assert.match(oldPayload.reconciliation.failures[0].note, /crash evidence is unavailable for chain\./);
+  assert.equal(oldPayload.discordRequests[0].runnerExits, null);
+  assert.equal((await main(["observe", "--base-url", baseUrl, "--expect-no-runner-crash"])).code, 1);
+
   available = false;
+  const unavailableGate = await main(["observe", "--base-url", baseUrl, "--expect-no-runner-crash"]);
+  assert.equal(unavailableGate.code, 1);
+  assert.match(JSON.parse(unavailableGate.output).reconciliation.failures[0].note, /crash evidence is unavailable for tx-chain\./);
   const strictCli = await main(["observe", "--base-url", baseUrl, "--strict"]);
   assert.equal(strictCli.code, 1);
   const strictPayload = JSON.parse(strictCli.output);
-  assert.deepEqual(strictPayload.reconciliation.failures.map((failure: { check: string }) => failure.check), ["strict"]);
-  assert.match(strictPayload.reconciliation.failures[0].note, /unavailable_pre_rollout/);
+  assert.deepEqual(strictPayload.reconciliation.failures.map((failure: { check: string }) => failure.check),
+    ["expectNoRunnerCrash", "strict"]);
+  assert.match(strictPayload.reconciliation.failures[1].note, /unavailable_pre_rollout/);
   assert.equal((await observe({ baseUrl })).evidenceEndpointStatus, "unavailable_pre_rollout");
+  for (const args of [["--expect-action", ","], ["--expect-approval", " "], ["--expect-action", " , "]]) {
+    const result = await main(["observe", "--base-url", baseUrl, ...args]);
+    assert.equal(result.code, 1, result.output);
+    assert.match(JSON.parse(result.output).error, /requires a non-empty value/);
+  }
+  await assert.rejects(observe({ baseUrl, expectAction: [] }), /--expect-action requires a non-empty value/);
+  await assert.rejects(observe({ baseUrl, expectApproval: ["work,"] }), /--expect-approval requires a non-empty value/);
   await assert.rejects(observe({ baseUrl, expectMinTx: "many" }), /non-negative integer/);
   await assert.rejects(observe({ baseUrl, expectSourceMessage: "https://example.test/message" }), /Discord message URL/);
   await assert.rejects(observe({ baseUrl, expectApproval: ["issue create"] }), /SCOPE/);
+});
+
+test("observe derives approval state from the approval record rather than the audit disposition", { timeout: 15_000 }, async context => {
+  const row = { transactionId: "tx-approval", objectKind: "discord_request", ref: "approval", updatedAt: recent,
+    shortId: "approval", status: "completed" };
+  const approval = (approvalId: string, content: object) => ({ kind: "approval",
+    content: { approvalId, scope: "work", invalidated: null, consumedAt: null, ...content } });
+  const audit = (approvalId: string, outcome: string, reply?: object) => ({ kind: "approvalAudit",
+    content: { approvalId, outcome, ...(reply ? { reply } : {}), createdAt: recent } });
+  let items: object[] = [];
+  const baseUrl = await loopback(context, (req, res) => {
+    if (req.url === "/v1/view/snapshot") return json(res, { dialogueBuckets: [], transactions: [row] });
+    if (req.url === "/v1/view/transactions/approval/evidence") return json(res, { transaction: { ...row,
+      envelope: { action: "EXEC", object: source } }, latestWorkerSummary: null, runnerExits: [], runnerAbnormalExitCount: 0,
+      nextCursor: null, items });
+    res.writeHead(404).end();
+  });
+  const failures = async (expectApproval: string[]) =>
+    (await observe({ since: recent, baseUrl, expectApproval })).reconciliation.failures.map((failure: { check: string }) => failure.check);
+
+  // durable_store records audit outcome "accepted" for the first valid reply, including a reject decision.
+  items = [approval("a1", { receipt: { decision: "reject" } }), audit("a1", "accepted", { decision: "reject" })];
+  assert.deepEqual(await failures(["work:rejected"]), []);
+  assert.deepEqual(await failures(["work:approved"]), ["expectApproval"]);
+  assert.deepEqual(await failures(["work:pending"]), ["expectApproval"]);
+
+  // A pending approval carries no receipt, no status, and no consumed timestamp.
+  items = [approval("a2", { receipt: null }), audit("a2", "accepted")];
+  assert.deepEqual(await failures(["work:pending"]), []);
+  assert.deepEqual(await failures(["work:approved"]), ["expectApproval"]);
+  assert.deepEqual(await failures(["work:rejected"]), ["expectApproval"]);
+
+  items = [approval("a3", { receipt: null, invalidated: "transaction_changed" })];
+  assert.deepEqual(await failures(["work:invalidated"]), []);
+  assert.deepEqual(await failures(["work:pending"]), ["expectApproval"]);
+
+  // A receipt without a decision falls back to the audited reply decision, never to the audit outcome.
+  items = [approval("a4", { receipt: { status: "recorded" } }), audit("a4", "accepted", { decision: "approve" })];
+  assert.deepEqual(await failures(["work:approved"]), []);
+  const cli = await main(["observe", "--base-url", baseUrl, "--since", recent, "--expect-approval", "work:rejected"]);
+  assert.equal(cli.code, 1);
+  assert.deepEqual(JSON.parse(cli.output).reconciliation.failures.map((failure: { check: string }) => failure.check),
+    ["expectApproval"]);
+});
+
+test("observe binds transaction expectations to the matched source message", { timeout: 15_000 }, async context => {
+  const sourceA = discord(21);
+  const sourceB = discord(22);
+  const createdIssue = "https://github.com/fixture/repo/issues/9";
+  const rows = [
+    { transactionId: "tx-a", objectKind: "discord_request", ref: "a", updatedAt: recent, shortId: "a" },
+    { transactionId: "tx-b", objectKind: "discord_request", ref: "b", updatedAt: recent, shortId: "b" },
+  ];
+  const detail = (action: string, url: string, items: object[]) => ({ transaction: { envelope: { action, object: { sourceMessageUrl: url } } },
+    latestWorkerSummary: null, runnerExits: [], runnerAbnormalExitCount: 0, nextCursor: null, items });
+  const baseUrl = await loopback(context, (req, res) => {
+    if (req.url === "/v1/view/snapshot") return json(res, { dialogueBuckets: [], transactions: rows });
+    if (req.url === "/v1/view/transactions/a/evidence") return json(res, detail("CONSULT", sourceA, []));
+    if (req.url === "/v1/view/transactions/b/evidence") return json(res, detail("EXEC", sourceB, [{ kind: "effect",
+      content: { kind: "work", key: "work:42:issue-create", receipt: createdIssue } }]));
+    res.writeHead(404).end();
+  });
+  const cli = (...args: string[]) => main(["observe", "--base-url", baseUrl, "--since", recent, ...args]);
+
+  // Source A belongs to CONSULT; an unrelated EXEC transaction must not satisfy the pair.
+  const mismatched = await cli("--expect-source-message", sourceA, "--expect-action", "EXEC");
+  assert.equal(mismatched.code, 1);
+  assert.deepEqual(JSON.parse(mismatched.output).reconciliation.failures.map((failure: { check: string }) => failure.check),
+    ["expectAction"]);
+  assert.equal((await cli("--expect-source-message", sourceA, "--expect-action", "CONSULT")).code, 0);
+  // The same binding applies to counts, created Issues and presentations.
+  assert.equal((await cli("--expect-source-message", sourceA, "--expect-min-tx", "2")).code, 1);
+  assert.equal((await cli("--expect-min-tx", "2")).code, 0);
+  assert.equal((await cli("--expect-source-message", sourceA, "--expect-created-issue")).code, 1);
+  assert.equal((await cli("--expect-source-message", sourceB, "--expect-created-issue")).code, 0);
+  assert.equal((await cli("--expect-source-message", sourceA, "--expect-presentation")).code, 1);
 });
 
 function writeRelease(root: string, digit: string, builtAt: string) {

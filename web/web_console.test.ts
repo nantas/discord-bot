@@ -1035,14 +1035,17 @@ test("transaction evidence projects runner exits and presentation receipts witho
   type RunnerExit = { exitCode: number | null; generation: number | null; version: number | null;
     consecutiveCrashes: number | null; recordedAt: number | null };
   type Evidence = Page<{ kind: string }> & { latestWorkerSummary: string | null; presentationReceiptCount: number;
-    latestPresentationStatus: string | null; runnerExits: RunnerExit[] };
+    latestPresentationStatus: string | null; runnerExits: RunnerExit[]; runnerAbnormalExitCount: number };
   const evidence = await readJson<Evidence>(web, `${detail}/evidence`, {});
   assert.equal(evidence.latestWorkerSummary, null);
   assert.deepEqual(evidence.runnerExits,
     [{ exitCode: 66, generation: 1, version: 3, consecutiveCrashes: 2, recordedAt: time + 10 }]);
   assert.deepEqual(Object.keys(evidence.runnerExits[0]), ["exitCode", "generation", "version", "consecutiveCrashes", "recordedAt"]);
-  assert.ok(!JSON.stringify(evidence.runnerExits).includes(privateDiagnostic));
-  assert.ok(!JSON.stringify(evidence.runnerExits).includes("terminal-fixture"));
+  assert.equal(evidence.runnerAbnormalExitCount, 1);
+  // The whole evidence payload must stay free of terminal addresses and diagnostics, including effect items.
+  for (const output of [JSON.stringify(evidence), JSON.stringify(evidence.items)]) {
+    for (const marker of ["terminal-fixture", privateDiagnostic, "diagnostic"]) assert.ok(!output.includes(marker));
+  }
   assert.equal(evidence.presentationReceiptCount, 1);
   assert.equal(evidence.latestPresentationStatus, "pending");
   const overview = await readJson<{ latestWorkerSummary: string | null; runnerExits: RunnerExit[]; presentationReceiptCount: number;
@@ -1054,9 +1057,49 @@ test("transaction evidence projects runner exits and presentation receipts witho
   const quietRef = (await readJson<Snapshot>(web, snapshotPath, {})).transactions
     .find((row) => row.transactionId === quiet.tx.transactionId)!.ref;
   const quietEvidence = await readJson<Evidence>(web, `/v1/view/transactions/${quietRef}/evidence`, {});
-  assert.deepEqual([quietEvidence.runnerExits, quietEvidence.presentationReceiptCount, quietEvidence.latestPresentationStatus],
-    [[], 0, null]);
+  assert.deepEqual([quietEvidence.runnerExits, quietEvidence.runnerAbnormalExitCount, quietEvidence.presentationReceiptCount,
+    quietEvidence.latestPresentationStatus], [[], 0, 0, null]);
   assert.equal(quietEvidence.latestWorkerSummary, null);
+});
+
+test("transaction evidence counts abnormal runner exits beyond the display window and observe fails the no-crash gate", async (t) => {
+  const f = storeFixture(t);
+  const { tx } = f.admit("evidence-many-crashes");
+  const terminal = "latest-20-terminal-marker";
+  const diagnostic = "latest-20-diagnostic-marker";
+  const { db } = f.events;
+  db.prepare(`UPDATE transactions SET object_kind = 'discord_request',
+    envelope = json_set(envelope, '$.object.kind', 'discord_request') WHERE transactionId = ?`).run(tx.transactionId);
+  const effect = db.prepare(`INSERT INTO transaction_effects (key, transactionId, kind, target, receipt, created_at)
+    VALUES (?, ?, 'runner-crash', ?, ?, ?)`);
+  for (let index = 0; index < 21; index++) {
+    effect.run(`runner-crash:${tx.transactionId}:${index}`, tx.transactionId, terminal,
+      JSON.stringify({ exitCode: index === 0 ? 66 : 0, generation: 1, version: index, consecutiveCrashes: 1,
+        terminal, diagnostic }), time + index);
+  }
+  const web = await consoleFixture(t, f.stateDir, { requireViewerAuth: false });
+  const { openWebReader } = await import("./reader.ts");
+  const reader = openWebReader({ stateDir: f.stateDir, statePath: join(f.stateDir, "discord-ask.sqlite3") });
+  try {
+    const evidence = reader.transactionEvidence(tx.transactionId, { limit: 100 })!;
+    assert.equal(evidence.runnerExits.length, 20);
+    assert.ok(evidence.runnerExits.every((exit) => exit.exitCode === 0));
+    assert.equal(evidence.runnerAbnormalExitCount, 1);
+    assert.ok(!JSON.stringify(evidence).includes(terminal));
+    assert.ok(!JSON.stringify(evidence).includes(diagnostic));
+    const context = reader.transactionContext(tx.transactionId, { limit: 100 })!;
+    assert.ok(JSON.stringify(context).includes(diagnostic), "the authorized context view keeps the full receipt");
+  } finally { reader.close(); }
+  // @ts-expect-error The standalone CLI uses native ESM JavaScript.
+  const { main } = await import("../.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs");
+  const gate = await main(["observe", "--base-url", web.origin, "--expect-no-runner-crash"]);
+  assert.equal(gate.code, 1, gate.output);
+  const failures = JSON.parse(gate.output).reconciliation.failures;
+  assert.deepEqual(failures.map((failure: { check: string }) => failure.check), ["expectNoRunnerCrash"]);
+  assert.match(failures[0].note, /1 abnormal exit\(s\), beyond the latest receipts/);
+  const staleWindow = JSON.parse(gate.output).discordRequests[0];
+  assert.equal(staleWindow.runnerAbnormalExitCount, 1);
+  assert.ok(staleWindow.runnerExits.every((exit: { exitCode: number }) => exit.exitCode === 0));
 });
 
 test("worker summaries find late directory entries and skip scans on direct and cached reads", async (t) => {
