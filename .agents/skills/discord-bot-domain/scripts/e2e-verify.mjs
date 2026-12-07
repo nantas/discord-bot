@@ -757,31 +757,39 @@ function normalizedList(value, flag) {
   return tokens;
 }
 
+function decisionStates(record) {
+  const decision = typeof record.decision === 'string' && record.decision ? canonicalDecision(record.decision) : null;
+  const choice = typeof record.choice === 'string' && record.choice ? canonicalDecision(record.choice) : null;
+  // A multiple-choice reply records the decision "choice" plus the selected choice ID; both are valid outcomes.
+  if (decision) return decision === 'choice' && choice ? [decision, choice] : [decision];
+  return choice ? [choice] : [];
+}
+
 function approvalMatches(tx, { scope, outcome }) {
   const approvals = tx.approvals.filter(approval => approval.scope === scope);
   if (!outcome) return approvals.length > 0;
   const expected = canonicalDecision(outcome);
   // The audit disposition (accepted/denied) never substitutes for the recorded business decision.
-  const auditDecisions = tx.approvalAudits.reduce((decisions, audit) => {
-    const decision = object(audit.reply).decision;
-    if (typeof decision === 'string' && decision) {
+  const auditStates = tx.approvalAudits.reduce((states, audit) => {
+    const recorded = decisionStates(object(audit.reply));
+    if (recorded.length) {
       const key = String(audit.approvalId ?? '');
-      decisions.set(key, [...(decisions.get(key) ?? []), canonicalDecision(decision)]);
+      states.set(key, [...(states.get(key) ?? []), ...recorded]);
     }
-    return decisions;
+    return states;
   }, new Map());
-  return approvals.some(approval => approvalState(approval, auditDecisions) === expected);
+  return approvals.some(approval => approvalStates(approval, auditStates).includes(expected));
 }
 
-function approvalState(approval, auditDecisions) {
-  if (approval.invalidated) return 'invalidated';
+function approvalStates(approval, auditStates) {
+  if (approval.invalidated) return ['invalidated'];
   const receipt = approval.receipt;
-  if (typeof receipt === 'string') return canonicalDecision(receipt);
-  const decision = object(receipt).decision ?? object(receipt).choice;
-  if (typeof decision === 'string' && decision) return canonicalDecision(decision);
-  const recorded = auditDecisions.get(String(approval.approvalId ?? ''))?.[0];
-  if (recorded) return recorded;
-  return receipt == null && !approval.invalidated && approval.consumedAt == null ? 'pending' : null;
+  if (typeof receipt === 'string') return [canonicalDecision(receipt)];
+  const recorded = decisionStates(object(receipt));
+  if (recorded.length) return recorded;
+  const audited = auditStates.get(String(approval.approvalId ?? ''));
+  if (audited?.length) return audited;
+  return receipt == null && !approval.invalidated && approval.consumedAt == null ? ['pending'] : [];
 }
 
 function reconcileObserved(observation, expectations) {
@@ -829,26 +837,29 @@ function reconcileObserved(observation, expectations) {
   }
   if (noRunnerCrash) {
     // This gate checks recorded process exits (durable runner-crash receipts); stalled or unclosed turns
-    // stay separate slot warnings and are covered by --strict. Missing evidence cannot prove the absence
-    // of crashes; only a served projection can.
+    // stay separate slot warnings and are covered by --strict. A capped display window proves absence only
+    // together with the authoritative aggregate; missing evidence never passes the gate.
     const unavailable = scoped.filter(tx => tx.runnerExits === null);
+    const uncounted = scoped.filter(tx => tx.runnerExits !== null && typeof tx.runnerAbnormalExitCount !== 'number');
     const abnormal = [];
     for (const tx of scoped) {
-      if (tx.runnerExits === null) continue;
+      if (tx.runnerExits === null || typeof tx.runnerAbnormalExitCount !== 'number') continue;
       const codes = tx.runnerExits.filter(exit => exit.exitCode !== 0).map(exit => `exit ${exit.exitCode ?? 'unknown'}`);
-      const counted = tx.runnerAbnormalExitCount;
-      if (codes.length || counted != null && counted > 0) {
-        const total = counted == null ? codes.length : Math.max(counted, codes.length);
+      if (codes.length || tx.runnerAbnormalExitCount > 0) {
+        const total = Math.max(tx.runnerAbnormalExitCount, codes.length);
         abnormal.push(`${label(tx)} (${total} abnormal exit(s)${codes.length ? `, latest ${codes.join(', ')}` : ', beyond the latest receipts'})`);
       }
     }
     const notes = [];
     if (unavailable.length) notes.push(`crash evidence is unavailable for ${unavailable.map(label).join(', ')}`);
+    if (uncounted.length) notes.push(`authoritative crash count is unavailable for ${uncounted.map(label).join(', ')}`);
     if (abnormal.length) notes.push(`abnormal runner exits were recorded for ${abnormal.join(', ')}`);
     expect(!notes.length, 'expectNoRunnerCrash', `${notes.join('; ')}.`);
   }
   if (strict) {
-    const inScope = warning => warning.transactionId == null || scopedIds.has(warning.transactionId);
+    // Source scoping only narrows warnings when the caller names a source chain.
+    const inScope = sourceMessage === undefined ? () => true
+      : warning => warning.transactionId == null || scopedIds.has(warning.transactionId);
     const flagged = strictWarningTypes.filter(type => observation.warnings.some(warning => warning.type === type && inScope(warning)));
     expect(!flagged.length, 'strict', `strict mode rejected ${flagged.join(', ')} warnings.`);
   }
@@ -1243,7 +1254,7 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
       else {
         const value = args[++i];
         requireThat(value && !value.startsWith('--'), `missing value for --${key}`);
-        if (repeatable) opts[option] = [...(opts[option] ?? []), ...value.split(',').map(entry => entry.trim()).filter(Boolean)];
+        if (repeatable) opts[option] = [...(opts[option] ?? []), value];
         else opts[option] = value;
       }
     }

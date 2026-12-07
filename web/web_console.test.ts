@@ -1100,6 +1100,20 @@ test("transaction evidence counts abnormal runner exits beyond the display windo
   const staleWindow = JSON.parse(gate.output).discordRequests[0];
   assert.equal(staleWindow.runnerAbnormalExitCount, 1);
   assert.ok(staleWindow.runnerExits.every((exit: { exitCode: number }) => exit.exitCode === 0));
+  // Version skew: the same capped window without the aggregate (the previous reader shape) must fail closed.
+  const legacyFetcher = async (url: URL, init: RequestInit) => {
+    const response = await fetch(url, init);
+    if (!url.pathname.endsWith("/evidence")) return response;
+    const page = await response.json() as Record<string, unknown>;
+    delete page.runnerAbnormalExitCount;
+    return Response.json(page);
+  };
+  const legacyGate = await main(["observe", "--base-url", web.origin, "--expect-no-runner-crash"], { fetcher: legacyFetcher });
+  assert.equal(legacyGate.code, 1, legacyGate.output);
+  const legacyFailures = JSON.parse(legacyGate.output).reconciliation.failures;
+  assert.deepEqual(legacyFailures.map((failure: { check: string }) => failure.check), ["expectNoRunnerCrash"]);
+  assert.match(legacyFailures[0].note, /authoritative crash count is unavailable/);
+  assert.equal(JSON.parse(legacyGate.output).discordRequests[0].runnerExits.length, 20);
 });
 
 test("worker summaries find late directory entries and skip scans on direct and cached reads", async (t) => {

@@ -785,6 +785,15 @@ test("observe reconciles the expected event chain and fails closed on every unme
   assert.equal(oldPayload.discordRequests[0].runnerExits, null);
   assert.equal((await main(["observe", "--base-url", baseUrl, "--expect-no-runner-crash"])).code, 1);
 
+  // A capped display window without the authoritative aggregate cannot prove the absence of crashes.
+  detail = { ...evidence(), runnerExits: Array.from({ length: 20 }, (_, index) => ({ exitCode: 0, generation: 1,
+    version: index, consecutiveCrashes: 1, recordedAt: Date.parse(recent) + index })), runnerAbnormalExitCount: undefined };
+  const uncounted = await main(["observe", "--base-url", baseUrl, "--expect-no-runner-crash"]);
+  assert.equal(uncounted.code, 1, uncounted.output);
+  assert.match(JSON.parse(uncounted.output).reconciliation.failures[0].note,
+    /authoritative crash count is unavailable for chain/);
+  assert.equal((await main(["observe", "--base-url", baseUrl, "--strict"])).code, 1);
+
   available = false;
   const unavailableGate = await main(["observe", "--base-url", baseUrl, "--expect-no-runner-crash"]);
   assert.equal(unavailableGate.code, 1);
@@ -796,7 +805,8 @@ test("observe reconciles the expected event chain and fails closed on every unme
     ["expectNoRunnerCrash", "strict"]);
   assert.match(strictPayload.reconciliation.failures[1].note, /unavailable_pre_rollout/);
   assert.equal((await observe({ baseUrl })).evidenceEndpointStatus, "unavailable_pre_rollout");
-  for (const args of [["--expect-action", ","], ["--expect-approval", " "], ["--expect-action", " , "]]) {
+  for (const args of [["--expect-action", ","], ["--expect-approval", " "], ["--expect-action", " , "],
+    ["--expect-action", "CONSULT", "--expect-action", ","], ["--expect-approval", "work", "--expect-approval", " "]]) {
     const result = await main(["observe", "--base-url", baseUrl, ...args]);
     assert.equal(result.code, 1, result.output);
     assert.match(JSON.parse(result.output).error, /requires a non-empty value/);
@@ -845,10 +855,44 @@ test("observe derives approval state from the approval record rather than the au
   // A receipt without a decision falls back to the audited reply decision, never to the audit outcome.
   items = [approval("a4", { receipt: { status: "recorded" } }), audit("a4", "accepted", { decision: "approve" })];
   assert.deepEqual(await failures(["work:approved"]), []);
+
+  // A multiple-choice reply matches both the decision token and the selected choice ID.
+  items = [approval("a5", { receipt: { decision: "choice", choice: "use-a" } }),
+    audit("a5", "accepted", { decision: "choice", choice: "use-a" })];
+  assert.deepEqual(await failures(["work:use-a"]), []);
+  assert.deepEqual(await failures(["work:choice"]), []);
+  assert.deepEqual(await failures(["work:approved"]), ["expectApproval"]);
+  items = [approval("a6", { receipt: { status: "recorded" } }),
+    audit("a6", "accepted", { decision: "choice", choice: "use-b" })];
+  assert.deepEqual(await failures(["work:use-b"]), []);
   const cli = await main(["observe", "--base-url", baseUrl, "--since", recent, "--expect-approval", "work:rejected"]);
   assert.equal(cli.code, 1);
   assert.deepEqual(JSON.parse(cli.output).reconciliation.failures.map((failure: { check: string }) => failure.check),
     ["expectApproval"]);
+});
+
+test("global strict keeps stalled slot holders outside the Discord request window", { timeout: 15_000 }, async context => {
+  const row = { transactionId: "tx-live", objectKind: "discord_request", ref: "live", updatedAt: recent, shortId: "live" };
+  const evidence = { transaction: { ...row, envelope: { action: "EXEC", object: source } }, latestWorkerSummary: null,
+    runnerExits: [], runnerAbnormalExitCount: 0, latestDiscordUrl: discord(11), presentationReceiptCount: 1,
+    latestPresentationStatus: "completed", nextCursor: null, items: [] };
+  const slots = { used: 1, limit: 4, holders: [{ transactionId: "issue-slot-holder", objectKind: "issue",
+    stalledSince: 1, stallReason: "runner_unclosed_turn" }] };
+  const baseUrl = await loopback(context, (req, res) => {
+    if (req.url === "/v1/view/snapshot") return json(res, { dialogueBuckets: [], transactions: [row], slots });
+    if (req.url === "/v1/view/transactions/live/evidence") return json(res, evidence);
+    res.writeHead(404).end();
+  });
+  const strict = await main(["observe", "--base-url", baseUrl, "--since", recent, "--strict"]);
+  assert.equal(strict.code, 1, strict.output);
+  const payload = JSON.parse(strict.output);
+  assert.deepEqual(payload.reconciliation.failures.map((failure: { check: string }) => failure.check), ["strict"]);
+  assert.match(payload.reconciliation.failures[0].note, /stalledSlotHolder/);
+  assert.deepEqual([payload.slots.used, payload.slots.limit, payload.slots.allSlotsStalled], [1, 4, false]);
+  // Scoping the warning filter still applies when a source chain is requested.
+  const scoped = await main(["observe", "--base-url", baseUrl, "--since", recent, "--expect-source-message",
+    source.sourceMessageUrl, "--strict"]);
+  assert.equal(scoped.code, 0, scoped.output);
 });
 
 test("observe binds transaction expectations to the matched source message", { timeout: 15_000 }, async context => {
