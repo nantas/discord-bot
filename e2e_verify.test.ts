@@ -8,8 +8,9 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { stableKey } from "./event_router.ts";
-import { cleanupLiveReviewTerminals, fakeIssueApproval, liveReviewProfile, runLiveReview, LiveReviewError, trackLiveCallbackStatuses } from "./live_review_e2e.ts";
-import { fixturePr, fixtureReviewId, issueCanary, issueContentHash, issueTitle, readFakeGitHub } from "./live_review_gh.ts";
+import { cleanupLiveReviewTerminals, fakeIssueApproval, liveReviewProfile, prepareLiveReviewEnvironment, runLiveReview, runLiveScenario,
+  LiveReviewError, trackLiveCallbackStatuses, verifyLiveIssueInspection } from "./live_review_e2e.ts";
+import { fixtureIssue, fixturePr, fixtureReviewId, issueCanary, issueContentHash, issueTitle, readFakeGitHub } from "./live_review_gh.ts";
 import type { Approval } from "./durable_store.ts";
 import test, { type TestContext } from "node:test";
 // @ts-expect-error The standalone CLI uses native ESM JavaScript.
@@ -270,6 +271,85 @@ for (const [scenario, fn] of [
       const result = await main([`live-${scenario}`, "--workflow", "fixture", ...invalid], { repoRoot: f.root });
       assert.equal(result.code, 1);
     }
+  });
+}
+
+test("live scenarios share a PID lock and reclaim a dead owner's record before setup", async context => {
+  const f = onboardingFixture(context);
+  const parent = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-lock-test-"));
+  context.after(() => rmSync(parent, { recursive: true, force: true }));
+  const lockPath = join(parent, "custom.lock");
+  const state = { pid: process.pid, scenario: "exec", startedAt: "2026-06-01T00:00:00Z" };
+  writeFileSync(lockPath, JSON.stringify(state));
+  const opts = { workflowPath: f.workflowPath, sandboxParent: parent, lockPath };
+  await assert.rejects(runLiveScenario("consult", opts), { message: `another live E2E scenario is already running (pid ${process.pid})` });
+  assert.deepEqual(readdirSync(parent), ["custom.lock"]);
+  assert.deepEqual(JSON.parse(readFileSync(lockPath, "utf8")), state);
+  const child = spawn(process.execPath, ["-e", ""]);
+  await once(child, "exit");
+  assert.ok(child.pid);
+  assert.throws(() => process.kill(child.pid!, 0), { code: "ESRCH" });
+  writeFileSync(lockPath, JSON.stringify({ ...state, pid: child.pid }));
+  // REVIEW has no README in this fixture. Reaching setup proves the stale lock was reclaimed.
+  await assert.rejects(runLiveReview(opts), { code: "ENOENT" });
+  assert.deepEqual(readdirSync(parent), []);
+});
+
+test("live-review offline dependency preparation excludes the candidate's untracked venv", { skip: process.platform !== "darwin" }, context => {
+  const f = onboardingFixture(context);
+  const candidateVenv = join(f.target, ".venv");
+  mkdirSync(candidateVenv);
+  const marker = join(candidateVenv, "local-only.txt");
+  writeFileSync(marker, "synthetic local marker");
+  writeFileSync(join(f.target, "pyproject.toml"), '[project]\nname="fixture"\nversion="0.0.0"\nrequires-python=">=3.9"\n');
+  writeFileSync(join(f.target, "uv.lock"), "version = 1\n");
+  git(f.target, "add", "pyproject.toml", "uv.lock");
+  git(f.target, "commit", "-qm", "Add locked project");
+  const root = realpathSync(mkdtempSync(join(realpathSync(process.cwd()), ".e2e-uv-test-")));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const repoRoot = join(root, "trusted-base");
+  git(root, "clone", "-q", "--no-local", f.target, repoRoot);
+  const hostCache = join(root, "fixture-cache");
+  mkdirSync(hostCache);
+  const uv = join(root, "uv");
+  writeFileSync(uv, `#!/bin/sh
+if [ "$1 $2 $3" = '--no-config cache dir' ]; then printf '%s\\n' "$PWD/fixture-cache"; exit; fi
+set -eu
+[ "$1 $2 $3" = 'sync --locked --offline' ]
+[ "$PYTHONDONTWRITEBYTECODE" = 1 ]
+[ -f pyproject.toml ] && [ -f uv.lock ]
+[ ! -e "$UV_PROJECT_ENVIRONMENT" ]
+mkdir "$UV_PROJECT_ENVIRONMENT"
+touch "$UV_PROJECT_ENVIRONMENT/installed"
+`, { mode: 0o700 });
+  const env = { UV_CACHE_DIR: join(root, "uv-cache"), UV_PROJECT_ENVIRONMENT: join(root, "venv"), PYTHONDONTWRITEBYTECODE: "1" };
+  prepareLiveReviewEnvironment(root, repoRoot, env, uv);
+  assert.deepEqual(readdirSync(env.UV_PROJECT_ENVIRONMENT), ["installed"]);
+  assert.equal(readFileSync(marker, "utf8"), "synthetic local marker");
+  assert.equal(existsSync(env.UV_CACHE_DIR), false);
+});
+
+for (const scenario of ["consult", "exec"]) {
+  test(`live-${scenario} requires the frozen Issue read and rejects non-read-only calls`, context => {
+    const root = temporary(context);
+    const state = join(root, "github.json");
+    const audit = join(root, "audit.jsonl");
+    const repository = "sandbox/fixture";
+    writeFileSync(state, JSON.stringify({ repository, scenario, reviews: [], pr: { number: fixturePr } }));
+    const gh = (...args: string[]) => spawnSync(process.execPath, [new URL("./live_review_gh.ts", import.meta.url).pathname, state, audit, ...args]);
+    const calls = () => readFileSync(audit, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(gh("api", `repos/${repository}/pulls/${fixturePr}/reviews`).status, 0);
+    assert.deepEqual(calls()[0], { command: "api", outcome: "ok", readOnly: true, mutation: false, resource: "review", number: fixturePr, method: "GET" });
+    assert.throws(() => verifyLiveIssueInspection(calls(), fixtureIssue), /frozen synthetic Issue was not inspected/);
+    assert.equal(gh("issue", "view", String(fixtureIssue), "--json", "number").status, 0);
+    assert.equal(verifyLiveIssueInspection(calls(), fixtureIssue), 0);
+    const denied = scenario === "exec" ? ["issue", "comment", String(fixtureIssue), "--body", "synthetic"] :
+      ["api", "-XPOST", `repos/${repository}/issues/${fixtureIssue}/comments`];
+    assert.equal(gh(...denied).status, 1);
+    assert.equal(calls().at(-1).readOnly, false);
+    assert.equal(calls().at(-1).outcome, "denied");
+    if (scenario === "exec") assert.equal(calls().at(-1).mutation, true);
+    assert.throws(() => verifyLiveIssueInspection(calls(), fixtureIssue), /denied or non-read-only gh call/);
   });
 }
 
@@ -549,7 +629,7 @@ for (const [publication, cleanupFails] of [["api-fields", false], ["api-input", 
     const fakeCredential = "ghp_" + "x".repeat(36);
     const auditInjection = "unrecognized fixture value that must never appear in diagnostics";
     let callbackToken: string | undefined;
-    const expectedModel = publication === "override-model" ? "magpie/group/workhorse" : "magpie/group/leader";
+    const expectedModel = publication === "override-model" ? "magpie/group/workhorse:v2" : "magpie/group/leader";
     const run = runLiveReview({ workflowPath: f.workflowPath, sandboxParent: parent, timeoutSeconds: 6,
       ...(publication === "override-model" && { model: expectedModel }),
       async cleanup(box) {
@@ -586,7 +666,7 @@ for (const [publication, cleanupFails] of [["api-fields", false], ["api-input", 
           const session = [
             { type: "session", id: tx.piSession, cwd: tx.workspace, timestamp: box.state.updatedAt },
             { type: "model_change", provider: "magpie", modelId: publication === "wrong-model" ? "group/other" :
-              publication === "override-model" ? "group/workhorse" : "group/leader" },
+              publication === "override-model" ? "group/workhorse:v2" : "group/leader" },
             { type: "message", message: { role: "assistant", content: [{ type: "toolCall", name: "bash",
               arguments: { command: `curl /v1/callbacks/phase -H 'Authorization: Bearer ${token}'` } }] } },
           ];
@@ -685,6 +765,7 @@ for (const [publication, cleanupFails] of [["api-fields", false], ["api-input", 
     assert.ok(root);
     assert.equal(existsSync(root), cleanupFails);
     assert.equal(cleaned, !cleanupFails);
+    assert.equal(existsSync(join(parent, ".e2e-live.lock")), false);
     assert.equal(git(f.target, "rev-parse", "HEAD"), before);
     assert.equal(git(f.target, "status", "--porcelain"), "");
   });

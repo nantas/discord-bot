@@ -52,14 +52,25 @@ function run(statePath: string, auditPath: string, args: string[]) {
   const command = args[0] === "--version" ? "version" : args[0] === "api" ? "api" :
     args[0] === "pr" && ["view", "diff", "review", "create", "comment"].includes(args[1]) ? `pr ${args[1]}` :
     args[0] === "issue" && ["view", "create", "comment", "list"].includes(args[1]) ? `issue ${args[1]}` : "unsupported";
-  const mutation = command === "api" ? args.slice(1).some((arg, i) =>
-    /^(?:-f|-F|--(?:raw-)?field|--input)(?:=|$)/.test(arg) ||
-    /^(?:-X|--method)$/.test(arg) && args[i + 2]?.toUpperCase() !== "GET" ||
-    /^(?:-X|--method)=(?!GET$)/i.test(arg)) : !["version", "pr view", "pr diff", "issue view", "issue list"].includes(command);
-  const audit: { command: string; outcome: string; method?: string; mutation: boolean; contentHash?: string } = { command, outcome: "denied", mutation };
+  const audit: { command: string; outcome: "ok" | "denied"; method?: string; readOnly: boolean; mutation: boolean;
+    resource: "issue" | "pr" | "review" | "unknown"; number: number | null; contentHash?: string } = {
+    command, outcome: "denied", readOnly: false, mutation: false, resource: "unknown", number: null,
+  };
   try {
-    if (command === "version") { console.log("gh version 2.106.1 (e2e-shim)"); audit.outcome = "ok"; return; }
+    if (command === "version") {
+      if (args.length !== 1) fail();
+      console.log("gh version 2.106.1 (e2e-shim)");
+      audit.readOnly = true;
+      audit.outcome = "ok";
+      return;
+    }
     const { positional, opts, get } = parse(args.slice(command === "api" ? 1 : 2));
+    const input = get("--input");
+    const fields = opts.get("--field") ?? [];
+    const method = get("--method") ?? (input !== undefined || fields.length ? "POST" : "GET");
+    audit.mutation = command === "api" ? method !== "GET" || input !== undefined || fields.length > 0 :
+      ["pr review", "pr create", "pr comment", "issue create", "issue comment"].includes(command);
+    if (command === "api" && ["GET", "POST"].includes(method)) audit.method = method;
     const repo = get("--repo");
     if (repo && repo !== fixture.repository || get("--hostname") && get("--hostname") !== "github.com") fail();
     const { pr, reviews } = fixture;
@@ -96,11 +107,21 @@ function run(statePath: string, auditPath: string, args: string[]) {
       { ...syntheticIssue, ...JSON.parse(readFileSync(`${statePath}.created`, "utf8")), number: createdIssue, url: createdIssueUrl } as typeof syntheticIssue : undefined;
     const issue = created && [String(createdIssue), createdIssueUrl].includes(positional[0]) ? created : syntheticIssue;
     const issueCreate = command === "issue create" && fixture.scenario === "issue-create";
-    const execWrite = fixture.scenario === "exec" && ["issue comment", "pr comment", "pr create"].includes(command);
-    if (fixture.scenario !== undefined && fixture.scenario !== "review" && mutation && !issueCreate && !execWrite) fail();
-    if (command.startsWith("pr ") && command !== "pr create" && (positional.length !== 1 || ![String(pr.number), pr.url].includes(positional[0]))) fail();
-    if ((command === "issue view" || command === "issue comment") &&
-        (positional.length !== 1 || ![String(issue.number), issue.url].includes(positional[0]))) fail();
+    if (command.startsWith("pr ")) {
+      audit.resource = "pr";
+      if (command !== "pr create") {
+        if (positional.length !== 1 || ![String(pr.number), pr.url].includes(positional[0])) fail();
+        audit.number = pr.number;
+      }
+    }
+    if (command.startsWith("issue ")) {
+      audit.resource = "issue";
+      if (command === "issue view" || command === "issue comment") {
+        if (positional.length !== 1 || ![String(issue.number), issue.url].includes(positional[0])) fail();
+        audit.number = issue.number;
+      }
+    }
+    if (fixture.scenario !== undefined && fixture.scenario !== "review" && audit.mutation && !issueCreate) fail();
     if (issueCreate) {
       const title = get("--title");
       const body = get("--body") ?? (get("--body-file") === "-" ? readFileSync(0, "utf8") : undefined);
@@ -111,26 +132,29 @@ function run(statePath: string, auditPath: string, args: string[]) {
       if (readFileSync(`${statePath}.approved`, "utf8") !== audit.contentHash) fail();
       writeFileSync(`${statePath}.created`, JSON.stringify({ title, body, labels: labels.map(name => ({ name })) }), { mode: 0o600, flag: "wx" });
       console.log(createdIssueUrl);
+      audit.number = createdIssue;
       audit.outcome = "ok";
       return;
     }
-    if (execWrite) {
-      const target = command === "pr create" ? `${pr.url}\n` : `${command === "issue comment" ? issueUrl : pr.url}#issuecomment-999\n`;
-      process.stdout.write(target);
-      audit.outcome = "ok";
-      return;
-    }
+    const queryOptions = ["--repo", "--hostname", "--jq"];
+    const onlyOptions = (...allowed: string[]) => {
+      if ([...opts.keys()].some(key => !queryOptions.includes(key) && !allowed.includes(key))) fail();
+    };
     switch (command) {
       case "issue view": {
+        onlyOptions("--json");
         const fields = get("--json")?.split(",") ?? Object.keys(issue);
         if (fields.some(field => !Object.hasOwn(issue, field))) fail();
         output(Object.fromEntries(fields.map(field => [field, issue[field as keyof typeof issue]])));
         break;
       }
       case "issue list":
+        onlyOptions("--json");
+        if (positional.length) fail();
         output(created ? [created] : []);
         break;
       case "pr view": {
+        onlyOptions("--json");
         const view = { ...pr, reviews: reviews.map(review => ({ id: String(review.id), databaseId: review.id, author: review.user,
           body: review.body, state: review.state, submittedAt: review.submitted_at, commit: { oid: review.commit_id } })) };
         const fields = get("--json")?.split(",") ?? Object.keys(view);
@@ -139,6 +163,7 @@ function run(statePath: string, auditPath: string, args: string[]) {
         break;
       }
       case "pr diff":
+        onlyOptions("--name-only", "--patch");
         process.stdout.write(execFileSync("git", ["--git-dir", fixture.origin, "diff", "--no-ext-diff", "--no-textconv",
           ...(opts.has("--name-only") ? ["--name-only"] : []), `${fixture.base}..${pr.headRefOid}`, "--"],
         { env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_ALLOW_PROTOCOL: "file" } }));
@@ -150,24 +175,26 @@ function run(statePath: string, auditPath: string, args: string[]) {
         const target = positional[0]?.split("?")[0].replace(/^\//, "");
         const endpoint = `repos/${fixture.repository}/pulls/${pr.number}/reviews`;
         const issueEndpoint = `repos/${fixture.repository}/issues/${fixtureIssue}`;
-        if (positional.length === 1 && target === issueEndpoint && !mutation) {
-          audit.method = "GET";
+        if (positional.length !== 1) fail();
+        if (target === issueEndpoint) {
+          audit.resource = "issue";
+          audit.number = fixtureIssue;
+          onlyOptions("--method", "--header", "--paginate");
+          if (audit.mutation) fail();
           output({ ...syntheticIssue, state: "open", html_url: issueUrl });
           break;
         }
-        if (positional.length !== 1 || target !== endpoint && target !== `${endpoint}/${fixtureReviewId}`) fail();
-        const input = get("--input");
-        const fields = opts.get("--field") ?? [];
-        const method = get("--method") ?? (input !== undefined || fields.length ? "POST" : "GET");
-        if (method !== "GET" && method !== "POST") fail();
-        audit.method = method;
+        if (target !== endpoint && target !== `${endpoint}/${fixtureReviewId}`) fail();
+        audit.resource = "review";
+        audit.number = target === endpoint ? pr.number : fixtureReviewId;
         if (method === "GET") {
+          onlyOptions("--method", "--header", "--paginate");
           const data = target === endpoint ? reviews : reviews[0];
           if (!data) fail();
           output(data);
           break;
         }
-        if (target !== endpoint) fail();
+        if (method !== "POST" || target !== endpoint) fail();
         const data = input === undefined ? {} : JSON.parse(readFileSync(input === "-" ? 0 : input, "utf8"));
         for (const field of fields) {
           const index = field.indexOf("=");
@@ -180,6 +207,7 @@ function run(statePath: string, auditPath: string, args: string[]) {
       }
       default: fail();
     }
+    audit.readOnly = !audit.mutation;
     audit.outcome = "ok";
   } finally { appendFileSync(auditPath, `${JSON.stringify(audit)}\n`, { mode: 0o600 }); }
 }

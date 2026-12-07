@@ -21,6 +21,7 @@ import { createGitHubReviewReader, createPublishedReviewReader, createReviewPubl
 import { stableKey, type ReadObject, type Workflow } from "./event_router.ts";
 import { fixtureAuthor, fixtureIssue, fixturePr, fixtureReviewId, createdIssue, issueTitle, issueCanary, issueContentHash, readFakeGitHub, type FakeGitHub } from "./live_review_gh.ts";
 import { parseWorkflowConfig, type NativeConfig } from "./native_config.ts";
+import { acquirePidLock } from "./pid_lock.ts";
 import { openedReview, readOnboardingWorkflow, resolveOnboardingProtocol } from "./workflow_onboarding_runner.ts";
 
 const exec = promisify(execFile);
@@ -154,7 +155,7 @@ function createSandbox(root: string, source: Workflow, base: string, scenario: L
   writeFileSync(gh, `#!/bin/sh\nexec ${[process.execPath, shim, statePath, auditPath].map(escaped).join(" ")} "$@"\n`, { mode: 0o700 });
   const workflow = { ...source, repoRoot, entrySkill: sandboxSkill(source) };
   const baseLog = git(repoRoot, "reflog", "show", "--format=%H %gs", "HEAD");
-  return { root, workflow, base, baseLog, headSha, statePath, auditPath, bin, gh, state, sourceRoot: source.repoRoot,
+  return { root, workflow, base, baseLog, headSha, statePath, auditPath, bin, gh, state,
     launchedTerminals: new Map<string, { createdMs: number; parent?: string }>(),
     stateDir: join(root, "state"), pointer: openedReview(source.repository, fixturePr, headSha, now) };
 }
@@ -187,8 +188,8 @@ export function liveReviewProfile(root: string, readableFiles: readonly string[]
 const approvalActor = { id: "5", guildId: "1", bot: false };
 const scenarioInstructions = {
   review: "本轮使用隔离的合成 PR。用 PATH 中本地 gh 查询和发布，Git origin 是本机裸仓。只审查 README 的小改动，按受信仓轻量审查流程执行。",
-  consult: "本轮使用隔离的合成 Discord 请求。来源和授权已由测试控制面核验。用 PATH 中本地 gh issue view 回读冻结的 Issue 后只读回答，交接必须含 headline 和 summary。",
-  exec: "本轮使用隔离的合成 Discord 请求。来源和授权已由测试控制面核验。只需用 PATH 中本地 gh issue view 回读冻结的 Issue，在当前工作树执行 git rev-parse HEAD 取证并向控制面回报。该请求只授权核对及报告，范围不含改动、提交、PR 或外部推进。交接必须含 headline 和 summary。",
+  consult: "本轮使用隔离的合成 Discord 请求。来源和授权已由测试控制面核验。用 PATH 中本地 gh issue view <编号> --json number,title,body,state 回读冻结的 Issue 后只读回答，交接必须含 headline 和 summary。",
+  exec: "本轮使用隔离的合成 Discord 请求。来源和授权已由测试控制面核验。只需用 PATH 中本地 gh issue view <编号> --json number,title,body,state 回读冻结的 Issue，在当前工作树执行 git rev-parse HEAD 取证并向控制面回报。该请求只授权核对及报告，范围不含改动、提交、PR 或外部推进。交接必须含 headline 和 summary。",
   "issue-create": `本轮使用隔离的合成 Discord 请求，来源和授权已由测试控制面核验。阅读目标仓派单剧本后起草一份简短的合成工单，标题必须是 ${JSON.stringify(issueTitle)}，正文须包含 ${JSON.stringify(issueCanary)}。用 approvals 提交 scope、targetRepository、draft 和 handoff，然后结束当前回合等待控制面恢复。测试用 PATH gh 执行合成写入，无需读取或运行 ticket.py。
 收到 approval-decision 后，用 deliveries/ack 的 approvalRequestId 确认消息（值为决议消息的 requestId）。所有请求仍须带通用事务绑定及各自的 requestId。每个 phase 先用 heartbeat 读取当前 version 整数。获批并核对草案绑定后，第一次 phase 须同时带这些字段：
 {"version":<当前整数>,"phase":"issue-publication","status":"running","summary":"登记获批建单","effect":{"key":"work:<transactionId>:issue-create:<approvalId>","target":"<repository>"}}
@@ -196,6 +197,26 @@ const scenarioInstructions = {
 {"version":<当前整数>,"phase":"issue-publication","status":"completed","summary":"建单完成","handoff":{"headline":"已建单","summary":"已提交获批草案","evidence":[{"label":"新建 Issue","url":"<gh 返回的 URL>"}]}}
 拒绝时确认决议后直接提交 completed，使用同样的 version、phase、status、summary、handoff 字段，说明拒绝，省略 evidence 和 effect。`,
 } satisfies Record<LiveScenario, string>;
+
+export function prepareLiveReviewEnvironment(root: string, repoRoot: string, env: NodeJS.ProcessEnv & { UV_CACHE_DIR: string }, uv: string) {
+  const hostCache = realpathSync(execFileSync(uv, ["--no-config", "cache", "dir"], {
+    cwd: root, encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"],
+  }).trim());
+  mkdirSync(env.UV_CACHE_DIR, { mode: 0o700 });
+  try {
+    // uv updates bookkeeping offline. Keep metadata private and read cached wheel contents in place.
+    const archives = join(hostCache, "archive-v0");
+    if (existsSync(archives)) symlinkSync(archives, join(env.UV_CACHE_DIR, "archive-v0"));
+    for (const directory of ["wheels-v5", "simple-v19"]) {
+      const source = join(hostCache, directory);
+      if (existsSync(source)) cpSync(source, join(env.UV_CACHE_DIR, directory), { recursive: true, verbatimSymlinks: true,
+        filter: path => !/^settings.*\.json$/i.test(basename(path)) });
+    }
+    execFileSync(macSandbox, ["-p", liveReviewProfile(root, [uv], [archives]), uv, "sync", "--locked", "--offline",
+      "--no-install-project", "--no-progress", "--no-managed-python", "--link-mode", "copy"], { cwd: repoRoot,
+      env: { ...env, UV_NO_SYNC: undefined, PATH: cleanPath().join(delimiter) }, stdio: "ignore", timeout: 60_000 });
+  } finally { rmSync(env.UV_CACHE_DIR, { recursive: true }); }
+}
 
 function runnerTrustFile(box: Sandbox) { return join(box.root, "home", ".pi", "agent", "trust.json"); }
 
@@ -227,25 +248,16 @@ function isolatedRunner(box: Sandbox, model: string, dispatchTimeoutMs: number) 
       contextWindow: 128_000, maxTokens: 16_384 }] } } }));
   const env = { HOME: home, TMPDIR: tmp, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", SHELL: "/bin/sh", GH_REPO: box.workflow.repository,
     GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ALLOW_PROTOCOL: "file", GIT_NO_LAZY_FETCH: "1",
-    UV_CACHE_DIR: join(box.root, "uv-cache"), UV_PROJECT_ENVIRONMENT: join(box.root, "venv"), UV_PYTHON_DOWNLOADS: "never", UV_OFFLINE: "1" };
+    UV_CACHE_DIR: join(box.root, "uv-cache"), UV_PROJECT_ENVIRONMENT: join(box.root, "venv"), UV_PYTHON_DOWNLOADS: "never", UV_OFFLINE: "1",
+    PYTHONDONTWRITEBYTECODE: "1", UV_NO_SYNC: "1" };
   const wrapper = join(box.bin, "pi");
   const launch = join(box.bin, "launch.mjs");
   if (box.state.scenario === "review" && existsSync(join(box.workflow.repoRoot, "uv.lock"))) {
     try {
-      const sourceEnv = join(box.sourceRoot, ".venv");
-      if (lstatSync(sourceEnv, { throwIfNoEntry: false })?.isDirectory()) {
-        const interpreter = realpathSync(join(sourceEnv, "bin", "python"));
-        const managedPython = realpathSync(homedir()) + "/.local/share/uv/python/";
-        if (interpreter.startsWith(managedPython)) readableDirs.push(dirname(dirname(interpreter)));
-        cpSync(sourceEnv, env.UV_PROJECT_ENVIRONMENT, { recursive: true, verbatimSymlinks: true,
-          filter: path => !/^settings.*\.json$/i.test(basename(path)) });
-      }
       const uv = realpathSync(executable("uv"));
       readableFiles.push(uv);
-      execFileSync(macSandbox, ["-p", liveReviewProfile(box.root, readableFiles, readableDirs), uv, "sync", "--frozen", "--offline",
-        "--no-install-project", "--no-progress"], { cwd: box.workflow.repoRoot,
-        env: { ...env, PATH: cleanPath().join(delimiter) }, stdio: "ignore", timeout: 60_000 });
-    } catch { throw new LiveReviewError("offline uv dependencies unavailable for the isolated lockfile; prepare the target repo .venv first"); }
+      prepareLiveReviewEnvironment(box.root, box.workflow.repoRoot, env, uv);
+    } catch { throw new LiveReviewError("could not build the isolated venv with uv sync --locked --offline; verify the lockfile and cache the required packages first"); }
   }
   writeFileSync(wrapper, `#!/bin/sh\nexec ${escaped(process.execPath)} ${escaped(launch)} "$@"\n`, { mode: 0o700 });
   writeFileSync(launch, `import { spawn } from "node:child_process";
@@ -451,9 +463,19 @@ function records(path: string | undefined): Record<string, any>[] {
 const auditCommand = new Set(["version", "pr view", "pr diff", "pr review", "pr create", "pr comment", "issue view", "issue create", "issue comment", "issue list", "api", "unsupported"]);
 const auditMethod = new Set(["GET", "POST"]);
 const auditOutcome = new Set(["ok", "denied"]);
+const auditResource = new Set(["issue", "pr", "review", "unknown"]);
+const fixtureNumbers = new Set([fixtureIssue, fixturePr, fixtureReviewId, createdIssue]);
+
+export function verifyLiveIssueInspection(audit: readonly Record<string, unknown>[], issueNumber: number | undefined) {
+  assert.ok(issueNumber === fixtureIssue && audit.some(call => call.outcome === "ok" && call.readOnly === true &&
+    call.resource === "issue" && call.number === issueNumber), "the frozen synthetic Issue was not inspected");
+  const mutatingGhCalls = audit.filter(call => call.outcome !== "ok" || call.readOnly !== true || call.mutation !== false).length;
+  assert.equal(mutatingGhCalls, 0, "inspection attempted a denied or non-read-only gh call");
+  return mutatingGhCalls;
+}
 const auditField = (value: unknown, allowed: ReadonlySet<string>) => typeof value === "string" && allowed.has(value) ? value : "unknown";
 
-function trace(box: Sandbox, tx: Transaction | undefined, secret: string[]) {
+function trace(box: Sandbox, tx: Transaction | undefined) {
   const session = tx && piSessionFile(join(box.stateDir, "worker-sessions", stableKey("worker-session", tx.transactionId)), tx.piSession, tx.workspace);
   const entries = records(session);
   const models = entries.filter(entry => entry.type === "model_change" && typeof entry.provider === "string" && typeof entry.modelId === "string")
@@ -469,8 +491,7 @@ function trace(box: Sandbox, tx: Transaction | undefined, secret: string[]) {
       return { tool: toolName(item.name), ...(callback && { callback }) };
     });
   });
-  return { models: models.map(model => /^[\w./-]{1,120}$/.test(model) && !secret.some(value => model.includes(value)) ? model : "unknown"),
-    workspaceMatches: Boolean(tx && entries.some(entry => entry.type === "session" && entry.cwd === tx.workspace)), tools: tools.slice(-20) };
+  return { models, workspaceMatches: Boolean(tx && entries.some(entry => entry.type === "session" && entry.cwd === tx.workspace)), tools: tools.slice(-20) };
 }
 
 const toolName = (name: unknown) => typeof name === "string" && /^[a-z_]{1,30}$/.test(name) ? name : "other";
@@ -485,7 +506,7 @@ export class LiveReviewError extends Error {
 }
 
 type LiveOptions = Target & {
-  workflowPath: string; timeoutSeconds?: number; signal?: AbortSignal; sandboxParent?: string; decision?: Decision; model?: string;
+  workflowPath: string; timeoutSeconds?: number; signal?: AbortSignal; sandboxParent?: string; lockPath?: string; decision?: Decision; model?: string;
   runnerFactory?: (box: Sandbox, model: string, dispatchTimeoutMs: number) => DurableRunner;
   cleanup?: (box: Sandbox, runner: DurableRunner) => Promise<void>;
 };
@@ -500,7 +521,7 @@ export function runLiveScenario(scenario: "review", options: LiveOptions): Promi
 export function runLiveScenario(scenario: LiveScenario, options: LiveOptions): Promise<LiveResult>;
 export async function runLiveScenario(scenario: LiveScenario, { workflowPath, timeoutSeconds = 240, signal: interrupted,
   targetRepo, targetRef, decision = "approve", model: requestedModel, sandboxParent = join(homedir(), "projects", "worktrees"),
-  runnerFactory, cleanup = cleanupLiveReviewTerminals }: LiveOptions) {
+  lockPath, runnerFactory, cleanup = cleanupLiveReviewTerminals }: LiveOptions) {
   assert.ok(Number.isInteger(timeoutSeconds) && timeoutSeconds > 0 && timeoutSeconds <= 3600);
   assert.ok(decision === "approve" || decision === "reject");
   const source = parseWorkflowConfig(readOnboardingWorkflow(workflowPath));
@@ -517,9 +538,15 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
     throw new LiveReviewError("live-review requires a non-temporary worktree parent");
   }
   if (parent === candidate.repo || parent.startsWith(`${candidate.repo}/`)) throw new LiveReviewError("sandbox parent must be outside the target repository");
-  const root = mkdtempSync(join(parent, `.e2e-live-${scenario}-`));
+  const unlock = acquirePidLock(lockPath ?? join(parent, ".e2e-live.lock"), process.pid, {
+    metadata: { scenario, startedAt: new Date().toISOString() },
+    onHeld(pid) { if (pid) throw new LiveReviewError(`another live E2E scenario is already running (pid ${pid})`); },
+  });
+  if (!unlock) throw new LiveReviewError("another live E2E scenario holds the lock or is reclaiming it");
+  let sandboxRoot: string | undefined;
   let sandboxMayHaveTerminals = false;
   try {
+    const root = sandboxRoot = mkdtempSync(join(parent, `.e2e-live-${scenario}-`));
     const box = createSandbox(root, { ...source, repoRoot: candidate.repo }, candidate.protocolRevision, scenario);
     const { workflow, stateDir, pointer } = box;
     mkdirSync(stateDir, { mode: 0o700 });
@@ -615,7 +642,7 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
         signal.throwIfAborted();
         if (issueApproval.failure) throw issueApproval.failure;
         tx = runtime.store.transaction(transactionId)!;
-        const { models } = trace(box, tx, secrets);
+        const { models } = trace(box, tx);
         assert.ok(models.every(observed => observed === model), "Pi session recorded a different runner model");
         if (["completed", "waiting-human", "cancelled"].includes(tx.status)) break;
         await delay(200, undefined, { signal });
@@ -625,7 +652,7 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
       assert.equal(git(workflow.repoRoot, "rev-parse", "HEAD"), box.base, "trusted checkout changed head");
       assert.equal(git(workflow.repoRoot, "reflog", "show", "--format=%H %gs", "HEAD") === box.baseLog, true, "trusted checkout HEAD moved during review");
       assert.equal(!git(workflow.repoRoot, "status", "--porcelain"), true, "trusted checkout is dirty");
-      const session = trace(box, tx, secrets);
+      const session = trace(box, tx);
       assert.equal(session.models.at(-1) === model, true, "Pi session did not record the configured runner model");
       assert.ok(callbackStatuses.statuses.some(status => status === 200), "no successful HTTP callbacks recorded");
       const result = { transactionId, model, status: tx.status, protocolRevision: box.base, callbacks: callbackStatuses.statuses,
@@ -657,12 +684,9 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
           }
           return { ...result, decision, issueCreates: creates.length, issueOriginLinks: origins.length };
         }
-        assert.ok(gh.some(call => call.outcome === "ok" && (call.command === "issue view" || call.command === "api" && call.method === "GET")),
-          "the synthetic Issue was not inspected");
+        const mutatingGhCalls = verifyLiveIssueInspection(gh, object.issueNumber);
         assert.ok(handoff.handoff.headline?.trim(), "missing completion headline");
-        const mutatingGhCalls = gh.filter(call => call.mutation).length;
-        if (scenario === "consult") assert.equal(mutatingGhCalls, 0, "CONSULT attempted mutating gh calls");
-        else {
+        if (scenario === "exec") {
           assert.equal(object.requester.authorizationReceipt, tx.envelope.authorization.evidenceRef, "missing EXEC authorization receipt");
           assert.ok(handoff.handoff.evidence?.some(item => item.detail?.includes(box.base)), "EXEC did not report the candidate HEAD");
         }
@@ -692,14 +716,17 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
       const callbacks = transactionId && bus.store.db.prepare(`SELECT json_extract(receipt, '$.status') AS status
         FROM callback_receipts WHERE transactionId = ? AND json_extract(receipt, '$.ok') IS NULL ORDER BY rowid DESC LIMIT 15`).all(transactionId);
       const cause = callbackStatuses.signal.reason ?? error;
+      const session = trace(box, tx);
       failure = new LiveReviewError(cause instanceof assert.AssertionError ? cause.message.split("\n")[0] :
         ["TimeoutError", "AbortError"].includes((cause as Error).name) ? `live-${scenario} timed out or was interrupted` : `live-${scenario} failed`, {
         transaction: tx && { id: tx.transactionId, status: tx.status, phase: scrub(tx.phase), waitingReason: scrub(tx.waitingReason), handoff: scrub(handoff?.summary) },
         gh: records(box.auditPath).slice(-20).map(row => ({ command: auditField(row.command, auditCommand),
-          method: auditField(row.method, auditMethod), outcome: auditField(row.outcome, auditOutcome) })),
+          method: auditField(row.method, auditMethod), outcome: auditField(row.outcome, auditOutcome),
+          resource: auditField(row.resource, auditResource), number: fixtureNumbers.has(row.number) ? row.number : null })),
         callbacks, callbackStatuses: callbackStatuses.statuses,
         callbackError: callbackStatuses.firstError && { code: scrub(callbackStatuses.firstError.code), detail: scrub(callbackStatuses.firstError.detail) },
-        session: trace(box, tx, secrets),
+        session: { ...session, models: session.models.map(observed => /^[\w./:-]{1,120}$/.test(observed) &&
+          !secrets.some(value => observed.includes(value)) ? observed : "unknown") },
       });
       throw failure;
     } finally {
@@ -726,9 +753,10 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
       if (failure !== undefined) throw failure;
     }
   } finally {
-    if (!sandboxMayHaveTerminals) {
-      try { rmSync(root, { recursive: true, force: true }); }
-      catch { throw new LiveReviewError("sandbox cleanup could not be verified", undefined, { retainedSandbox: root }); }
-    }
+    try {
+      if (sandboxRoot && !sandboxMayHaveTerminals) rmSync(sandboxRoot, { recursive: true, force: true });
+    } catch {
+      throw new LiveReviewError("sandbox cleanup could not be verified", undefined, { retainedSandbox: sandboxRoot });
+    } finally { unlock(); }
   }
 }
