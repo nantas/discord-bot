@@ -189,10 +189,60 @@ function inlineDestinationEnd(source: string, open: number) {
   return source[index] === ")" ? index + 1 : -1;
 }
 
+// The text after a type 2 block's closer is raw HTML, parsed by Python's `html.parser` in the target
+// tool: backslashes, backticks and link syntax mean nothing there, only comments and tags do.
+function htmlTailCommentCount(tail: string, marker: string) {
+  let count = 0;
+  for (let index = 0; index < tail.length;) {
+    const opener = tail.indexOf("<", index);
+    if (opener === -1) break;
+    if (tail.startsWith("<!--", opener)) {
+      // html.parser closes at the first `-->` anywhere from the opener (so `<!-->` is a comment);
+      // an unclosed comment runs to the end of the input and still counts.
+      const close = tail.indexOf("-->", opener);
+      const end = close === -1 ? tail.length : close + 3;
+      if (tail.startsWith(marker, opener)) count++;
+      index = end;
+      continue;
+    }
+    const rawText = /^<(script|style)\b/i.exec(tail.slice(opener, opener + 16));
+    let cursor = tail.indexOf(">", opener);
+    // Attribute values may contain `>`; the tag ends at the first `>` outside quotes.
+    for (let scan = opener; cursor !== -1 && scan < cursor; scan++) {
+      const quote = tail[scan];
+      if (quote !== "\"" && quote !== "'") continue;
+      const closingQuote = tail.indexOf(quote, scan + 1);
+      if (closingQuote === -1) { cursor = -1; break; }
+      const after = tail.indexOf(">", closingQuote + 1);
+      cursor = after === -1 ? -1 : after;
+      break;
+    }
+    if (cursor === -1) break;
+    // Script and style start tags switch the parser to raw text until the matching end tag.
+    if (rawText && !tail.startsWith("</", opener)) {
+      const endTag = new RegExp(`</${rawText[1]}`, "i").exec(tail.slice(cursor + 1));
+      if (!endTag) break;
+      const end = tail.indexOf(">", cursor + 1 + endTag.index);
+      if (end === -1) break;
+      index = end + 1;
+      continue;
+    }
+    index = cursor + 1;
+  }
+  return count;
+}
+
+// Link labels match case-insensitively after unescaping, trimming and collapsing whitespace.
+function normalizeLabel(label: string) {
+  return label.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~])/g, "$1").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
 // Counts closed HTML comments whose content starts with `marker` (e.g. `<!-- ns-contract:`) where
 // their opener is literal text. Non-text inline syntax is skipped the way a CommonMark tokenizer
-// consumes it before the HTML rule: escapes, code spans, autolinks, tags and link metadata.
-function inlineCommentCount(source: string, marker: string) {
+// consumes it before the HTML rule: escapes, code spans, autolinks, tags, and the destination,
+// title or reference of a resolved link. Only a resolved image hides its description; the text of
+// links and of unresolved images is ordinary inline content.
+function inlineCommentCount(source: string, marker: string, labels: ReadonlySet<string>) {
   const skips: [number, number][] = [];
   // Every `-->` position, so a run of unterminated openers stays linear (markdown-it does the same).
   const closers = [...source.matchAll(/-->/g)].map(({ index }) => index);
@@ -226,7 +276,12 @@ function inlineCommentCount(source: string, marker: string) {
       // Like markdown-it, only `!`, `?`, `/` or a letter can start inline HTML or an autolink.
       const next = source[index + 1];
       if (next !== "!" && next !== "?" && next !== "/" && !/[A-Za-z]/.test(next ?? "")) { index++; continue; }
-      if (source.startsWith("<!--", index)) { index += commentEnd(index) ?? 4; continue; }
+      if (source.startsWith("<!--", index)) {
+        // `commentEnd` returns an absolute end index; an opener that is not a comment is four literal characters.
+        const end = commentEnd(index);
+        index = end ?? index + 4;
+        continue;
+      }
       const rest = source.slice(index, index + 4096);
       const tag = autolink.exec(rest) ?? emailAutolink.exec(rest) ?? openTag.exec(rest) ?? closingTag.exec(rest)
         ?? htmlProcessing.exec(rest) ?? htmlDeclaration.exec(rest) ?? htmlCdata.exec(rest);
@@ -238,18 +293,24 @@ function inlineCommentCount(source: string, marker: string) {
       const image = character === "!";
       const start = index + (image ? 2 : 1);
       const close = labelEnd(source, start);
-      if (close === -1 || close === start) { index += image ? 2 : 1; continue; }
-      // Image descriptions are not parsed as inline content; link labels are.
-      if (image) skips.push([index, close + 1]);
+      if (close === -1) { index += image ? 2 : 1; continue; }
+      // Link and image syntax resolves to an inline destination or to a defined reference; otherwise
+      // the brackets are text and everything inside them is scanned as inline content.
       let after = close + 1;
+      let resolved = false;
       if (source[after] === "(") {
         const end = inlineDestinationEnd(source, after);
-        if (end !== -1) { skips.push([close, end]); after = end; }
+        if (end !== -1) { skips.push([close, end]); after = end; resolved = true; }
       } else if (source[after] === "[") {
         const reference = labelEnd(source, after + 1);
-        if (reference !== -1) { skips.push([close, reference + 1]); after = reference + 1; }
-      }
-      index = image ? after : start;
+        if (reference !== -1) {
+          const name = reference === after + 1 ? source.slice(start, close) : source.slice(after + 1, reference);
+          if (labels.has(normalizeLabel(name))) { skips.push([close, reference + 1]); after = reference + 1; resolved = true; }
+        }
+      } else resolved = close > start && labels.has(normalizeLabel(source.slice(start, close)));
+      // Only a resolved image keeps its description out of the inline content.
+      if (image && resolved) skips.push([index, close + 1]);
+      index = image && resolved ? after : start;
       continue;
     }
     index++;
@@ -283,6 +344,7 @@ function linkReferenceDefinition(lines: string[], index: number) {
   };
   const label = /^ {0,3}\[((?:\\.|[^\]\\[\n])+)\]:/.exec(source);
   if (!label || [...label[1]].length > 999) return;
+  const name = normalizeLabel(label[1]);
   let position = spaces(label[0].length);
   if (source[position] === "\n") position = spaces(position + 1);
   const start = position;
@@ -305,7 +367,7 @@ function linkReferenceDefinition(lines: string[], index: number) {
   if (source[position] === "\n") {
     const next = spaces(position + 1);
     // A title may start the next line; otherwise the definition ends with the destination line.
-    if (!"\"'(".includes(source[next])) return { lines: lineOf(position) + 1 };
+    if (!"\"'(".includes(source[next])) return { lines: lineOf(position) + 1, name };
     position = next;
   } else if (source[position] !== undefined && !"\"'(".includes(source[position])) return;
   if (source[position] !== undefined) {
@@ -318,17 +380,22 @@ function linkReferenceDefinition(lines: string[], index: number) {
     position = cursor + 1;
   }
   if (source.slice(position).split("\n", 1)[0].trim()) return;
-  return { lines: lineOf(position) + 1 };
+  return { lines: lineOf(position) + 1, name };
 }
 
+// Block-level pass: comment blocks and their tails count here; paragraphs and headings are scanned
+// after the whole body, because an image description is hidden only when its reference resolves and
+// definitions may appear anywhere in the document.
 function namespacedCommentCount(lines: string[], firstLine: number, marker: string) {
   let count = 0;
+  const inline: string[] = [];
+  const labels = new Set<string>();
   let fence: { marker: string; depth: number } | undefined;
   let html: { end: RegExp; comment: boolean; depth: number } | undefined;
   let paragraphDepth = 0;
   const paragraph: string[] = [];
   const flush = () => {
-    if (paragraph.length) count += inlineCommentCount(paragraph.join("\n"), marker);
+    if (paragraph.length) inline.push(paragraph.join("\n"));
     paragraph.length = 0;
   };
   for (let index = firstLine; index < lines.length; index++) {
@@ -347,7 +414,7 @@ function namespacedCommentCount(lines: string[], firstLine: number, marker: stri
       else {
         if (!html.end.test(line)) continue;
         // The closing line belongs to the block; only a comment block exposes the text after its closer.
-        if (html.comment) count += inlineCommentCount(line.slice(line.indexOf("-->") + 3), marker);
+        if (html.comment) count += htmlTailCommentCount(line.slice(line.indexOf("-->") + 3), marker);
         html = undefined;
         continue;
       }
@@ -374,7 +441,7 @@ function namespacedCommentCount(lines: string[], firstLine: number, marker: stri
         // The opener itself is the first comment of the block, closed or not.
         if (content.replace(/^ {1,3}/, "").startsWith(marker)) count++;
         const close = content.indexOf("-->");
-        if (close !== -1) count += inlineCommentCount(content.slice(close + 3), marker);
+        if (close !== -1) count += htmlTailCommentCount(content.slice(close + 3), marker);
         else html = { end: block.end, comment: true, depth };
       } else {
         // A non-comment block whose first line already satisfies its end condition is a single line.
@@ -384,18 +451,18 @@ function namespacedCommentCount(lines: string[], firstLine: number, marker: stri
     }
     if (/^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:[-*_][ \t]*){3,}$)/.test(line)) {
       flush();
-      count += inlineCommentCount(line.replace(/^ {0,3}#{1,6}(?:[ \t]+|$)/, ""), marker);
+      inline.push(line.replace(/^ {0,3}#{1,6}(?:[ \t]+|$)/, ""));
       continue;
     }
     if (paragraph.length === 0) {
       paragraphDepth = depth;
       const definition = linkReferenceDefinition(lines, index);
-      if (definition) { index += definition.lines - 1; continue; }
+      if (definition) { labels.add(definition.name); index += definition.lines - 1; continue; }
     }
     paragraph.push(line);
   }
   flush();
-  return count;
+  return count + inline.reduce((total, text) => total + inlineCommentCount(text, marker, labels), 0);
 }
 
 const namespacePattern = /^[a-z][a-z0-9-]*$/;

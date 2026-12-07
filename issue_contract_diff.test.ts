@@ -71,6 +71,18 @@ const vectors: Vector[] = [
   { name: "a closed marker in a list item", body: `${header()}\n\n- ${second}`, dwbonk: undefined, generic: hash },
   { name: "a closed marker in a heading", body: `${header()}\n\n## ${second}`, dwbonk: undefined, generic: hash },
   { name: "a marker that is not an autolink", body: `${header()}\n\n<https://example.test/a ${second}`, dwbonk: undefined, generic: hash },
+  { name: "a marker in code after an earlier comment", body: `${header()}\n\nBefore <!-- ok --> then \`${second}\``, dwbonk: hash, generic: hash },
+  { name: "an escaped marker after an earlier comment", body: `${header()}\n\nBefore <!-- ok --> \\${second}`, dwbonk: hash, generic: hash },
+  { name: "a marker in an unresolved image description", body: `${header()}\n\n![alt ${second}]`, dwbonk: undefined, generic: hash },
+  { name: "a marker in a resolved image description", body: `${header()}\n\n![alt ${second}](/url)`, dwbonk: hash, generic: hash },
+  { name: "a marker in resolved link text", body: `${header()}\n\n[text ${second}](/url)`, dwbonk: undefined, generic: hash },
+  { name: "a marker in an image with an invalid destination", body: `${header()}\n\n![alt ${second}](/url "title" extra)`, dwbonk: undefined, generic: hash },
+  { name: "a marker in an image whose reference is defined", body: `${header()}\n\n[ref]: /url\n\n![alt ${second}][ref]`, dwbonk: hash, generic: hash },
+  { name: "a marker in an image whose reference is undefined", body: `${header()}\n\n[ref]: /url\n\n![alt ${second}][nope]`, dwbonk: undefined, generic: hash },
+  { name: "a marker inside a resolved link title after an earlier comment", body: `${header()}\n\nBefore <!-- ok --> [b](/url "${second}")`, dwbonk: hash, generic: hash },
+  { name: "a marker in a resolved link text after an earlier comment", body: `${header()}\n\nBefore <!-- ok --> [b ${second}](/url)`, dwbonk: undefined, generic: hash },
+  { name: "a backticked marker in the raw tail of a comment block", body: `${header()}\n\n<!-- ok --> \`${second}\``, dwbonk: undefined, generic: hash },
+  { name: "a marker after short comments in the raw tail of a comment block", body: `${header()}\n\n<!-- ok --> <!----> <!---> ${second}`, dwbonk: undefined, generic: hash },
 ];
 
 for (const { name, body, dwbonk, generic } of vectors) {
