@@ -1906,7 +1906,36 @@ test("Issue EXEC freezes the live contract hash when Markdown contains examples 
     return Response.json({ number, state: "open", labels: [{ name: "type:tooling" }], updated_at: time,
       body: cases.find(({ ref }) => ref.object.number === number)?.body });
   }, async () => ({ stage: "ready" }));
-  const f = fixture(context, { readObject });
+  // A workflow without a contract namespace keeps the historical generic header rules.
+  const namespaceFree = { ...workflow(), issue: { ...workflow().issue, contractNamespace: undefined } };
+  const f = fixture(context, { readObject }, new Map([[repo.fullName, namespaceFree]]));
+  f.events.push(...cases.map(({ ref }, index) => event(index + 1, ref)));
+  await f.consume();
+  assert.deepEqual(f.routes.map(({ envelope }) => [envelope?.action, envelope?.object]),
+    cases.map(({ ref, contractHash }) => ["EXEC", { ...ref.object, ...(contractHash && { contractHash }) }]));
+});
+
+test("a configured contract namespace freezes only its own contract header", async context => {
+  const hash = "ab".repeat(32);
+  const dwbonk = `<!-- dwbonk-contract:v1\nkind: work-package\nbase_sha: ${head}\ncontract_hash: ${hash}\n-->`;
+  const foreign = `<!-- another-contract:v1\nkind: tooling\nbase_sha: ${head}\ncontract_hash: ${hash}\n-->`;
+  const cases = [
+    { body: dwbonk, contractHash: hash },
+    { body: `${dwbonk}\n\n## 关联\n\n- 引用兄弟仓的契约头。\n\n${foreign}`, contractHash: hash },
+    { body: foreign },
+    { body: `${dwbonk}\n\n${dwbonk}` },
+    { body: `${dwbonk}\n\n${dwbonk.replace("dwbonk-contract:v1", "dwbonk-contract:v2")}` },
+    { body: `<!-- contract:v1\nkind: tooling\nbase_sha: ${head}\ncontract_hash: ${hash}\n-->` },
+  ].map((candidate, index) => ({ ...candidate, ref: { ...issue, object: { kind: "issue" as const, number: issue.object.number + index } } }));
+  const readObject = createGitHubObjectReader(async input => {
+    const { pathname } = new URL(String(input));
+    if (pathname === `/repos/${repo.fullName}`) return Response.json({ id: repo.id });
+    const number = Number(pathname.split("/").at(-1));
+    return Response.json({ number, state: "open", labels: [{ name: "type:tooling" }], updated_at: time,
+      body: cases.find(({ ref }) => ref.object.number === number)?.body });
+  }, async () => ({ stage: "ready" }));
+  const namespaced = { ...workflow(), issue: { ...workflow().issue, contractNamespace: "dwbonk" } };
+  const f = fixture(context, { readObject }, new Map([[repo.fullName, namespaced]]));
   f.events.push(...cases.map(({ ref }, index) => event(index + 1, ref)));
   await f.consume();
   assert.deepEqual(f.routes.map(({ envelope }) => [envelope?.action, envelope?.object]),

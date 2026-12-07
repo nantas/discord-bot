@@ -4,13 +4,19 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { Workflow } from "./event_router.ts";
-import { isGitBranchName, trustedPath } from "./native_config.ts";
+import { isBotProtocolPath, isGitBranchName, trustedPath } from "./native_config.ts";
 
 export type WorktreeCleanupResult = { status: "removed" } | { status: "blocked"; reason: string } | { status: "unavailable"; reason?: string };
 
 export interface WorktreeProvider {
   path(workflow: Workflow, transactionId: string): string;
-  ensure(workflow: Workflow, transactionId: string, workspace: string, allowCreate: boolean, signal?: AbortSignal): Promise<void>;
+  /**
+   * `protocolRevision` is the protocol commit a `discord_request` froze. When the workflow has a
+   * remote baseline and a protocol path, the worktree may only be created from, or resumed on, a
+   * commit that either is that revision or left the protocol blob unchanged.
+   */
+  ensure(workflow: Workflow, transactionId: string, workspace: string, allowCreate: boolean, signal?: AbortSignal,
+    protocolRevision?: string): Promise<void>;
   cleanup?(workflow: Workflow, transactionId: string, workspace: string, signal?: AbortSignal): Promise<WorktreeCleanupResult>;
 }
 
@@ -119,6 +125,15 @@ const blockedReasons = ["invalid_base_branch", "main_worktree", "unmanaged_workt
   "locked_worktree", "branch_in_use", "unpushed_commits", "worktree_submodules", "workflow_missing"] as const;
 export const worktreeCleanupBlockReasons: ReadonlySet<string> = new Set(blockedReasons);
 
+// A drifted protocol revision is a wait-for-human blocker, not a worktree cleanup reason.
+export const protocolRevisionDriftReason = "protocol_revision_drifted";
+
+/** The execution baseline does not carry the protocol a conversation transaction froze. */
+export class ProtocolRevisionDrift extends Error {
+  readonly code = protocolRevisionDriftReason;
+  constructor() { super(protocolRevisionDriftReason); }
+}
+
 class CleanupBlocked extends Error {
   readonly reason: (typeof blockedReasons)[number];
   constructor(reason: (typeof blockedReasons)[number]) {
@@ -130,6 +145,8 @@ class WorktrunkUnavailable extends Error {}
 
 const gitHooksDisabled = ["-c", "core.hooksPath=/dev/null"];
 const cleanupGitSettings = ["--no-replace-objects", "-c", "core.fsmonitor=false"];
+const blobId = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+const commitId = /^[a-f0-9]{40}$/;
 
 function scanGit(cwd: string, args: string[], inspect: (chunk: string) => boolean, signal?: AbortSignal): Promise<boolean> {
   return new Promise((resolve, reject) => {
@@ -228,6 +245,24 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
       command.child.stdin!.end(input);
     }
     return (await command).stdout;
+  }
+
+  // Throws ProtocolRevisionDrift unless `target` is the frozen revision itself or kept its protocol
+  // blob. An unresolvable revision, commit or blob is drift: nothing unverified may execute.
+  async function verifyProtocol(repo: string, { path, revision }: { path: string; revision: string }, target: string, signal?: AbortSignal) {
+    if (!commitId.test(revision) || !commitId.test(target)) throw new ProtocolRevisionDrift();
+    if (revision === target) return;
+    const blob = async (commit: string) => {
+      try {
+        const oid = (await git(repo, [...cleanupGitSettings, "rev-parse", "--verify", "--end-of-options", `${commit}:${path}`], signal)).trimEnd();
+        return blobId.test(oid) ? oid : undefined;
+      } catch {
+        signal?.throwIfAborted();
+        return undefined;
+      }
+    };
+    const frozen = await blob(revision);
+    if (frozen === undefined || frozen !== await blob(target)) throw new ProtocolRevisionDrift();
   }
 
   async function clean(workflow: Workflow, id: string, workspace: string, signal?: AbortSignal): Promise<WorktreeCleanupResult> {
@@ -436,10 +471,14 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
     path(workflow, id) {
       return plan(trustedPath(workflow.repoRoot, roots, "repoRoot"), transactionBranch(id));
     },
-    async ensure(workflow, id, workspace, allowCreate, signal) {
+    async ensure(workflow, id, workspace, allowCreate, signal, protocolRevision) {
       signal?.throwIfAborted();
-      const { baseBranch } = workflow;
+      const { baseBranch, botProtocolPath } = workflow;
       if (baseBranch !== undefined && !isGitBranchName(baseBranch)) throw new Error("invalid_worktree_base_branch");
+      if (protocolRevision !== undefined && (baseBranch === undefined || botProtocolPath === undefined || !isBotProtocolPath(botProtocolPath))) {
+        throw new ProtocolRevisionDrift();
+      }
+      const protocol = protocolRevision === undefined ? undefined : { revision: protocolRevision, path: botProtocolPath! };
       const branch = transactionBranch(id);
       const repo = trustedPath(workflow.repoRoot, roots, "repoRoot");
       const parent = dirname(workspace);
@@ -454,6 +493,7 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
       const registration = async () => (await git(repo, ["worktree", "list", "--porcelain", "-z"], signal))
         .split("\0\0").slice(1).map((record) => record.split("\0"))
         .find(([entry]) => entry === `worktree ${workspace}`);
+      let created = false;
       if (!lstatSync(workspace, { throwIfNoEntry: false })) {
         if (!allowCreate || await registration()) throw new Error("worktree_missing");
         // Pin Worktrunk to the checked path even if local configuration changes during creation.
@@ -487,6 +527,8 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
           }
           if (!/^[a-f0-9]{40}$/.test(base)) throw new Error("worktree_base_commit_unavailable");
         }
+        // Verify the exact commit the worktree will be created from, after the fetch resolved it.
+        if (protocol) await verifyProtocol(repo, protocol, base, signal);
         mkdirSync(parent, { mode: 0o700, recursive: true });
         if (trustedPath(parent, roots, "worktree") !== parent) throw new Error("worktree_binding_changed");
         const { stdout } = await exec(wt, ["switch", "--create", branch, "--base", base, "--no-cd", "--format", "json",
@@ -494,6 +536,7 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
         const result = JSON.parse(stdout);
         if (typeof result.path !== "string" || !isAbsolute(result.path) || checkedPath(result.path, roots) !== workspace ||
           checkedPath(dirname(result.path), roots) !== parent || result.branch !== branch) throw new Error("worktree_binding_changed");
+        created = true;
       }
       const registered = await registration();
       if (!registered || allowCreate && !registered.includes(`branch refs/heads/${branch}`)) throw new Error("worktree_binding_changed");
@@ -505,6 +548,11 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
       if (!legacy) {
         checkPiTrust(parent, trustFile);
         checkPiTrust(workspace, trustFile);
+      }
+      if (protocol && !created) {
+        // An existing worktree is verified against the protocol it actually has checked out.
+        const head = (await git(workspace, [...cleanupGitSettings, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], signal)).trimEnd();
+        await verifyProtocol(repo, protocol, head, signal);
       }
     },
   };

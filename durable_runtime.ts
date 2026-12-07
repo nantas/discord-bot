@@ -8,7 +8,7 @@ import { GitHubObjectUnavailable, type ReadApprovalLifecycle, type ReadApprovalR
 import { isGitHubRef, isStale, stableKey, validDiscordDispatch, type DiscordDispatchEnvelope, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
 import type { Delivery, RouteIntent, Target } from "./event_store.ts";
 import { type NativeConfig } from "./native_config.ts";
-import { gitWorktrees, worktreeCleanupBlockReasons, type WorktreeCleanupResult, type WorktreeProvider } from "./durable_worktree.ts";
+import { gitWorktrees, protocolRevisionDriftReason, worktreeCleanupBlockReasons, type WorktreeCleanupResult, type WorktreeProvider } from "./durable_worktree.ts";
 import type { EventPointer } from "./relay/pointer.ts";
 import { parentHandoffContext, piSessionUnrecoverableExit, runnerName, type DurableRunner, type RunnerInventory } from "./durable_runner.ts";
 import { evaluateRunnerLifecycle, planAdmitQueue, type QueueCandidate, type RunnerObservation } from "./durable_lifecycle.ts";
@@ -593,13 +593,18 @@ export class DurableRuntime {
     this.scheduleSoon();
   }
 
+  // The provider verifies a conversation transaction's frozen protocol revision against the exact
+  // commit it creates the worktree from (after fetching) or against the HEAD of an existing worktree,
+  // and reports drift through `ProtocolRevisionDrift` before anything executes.
   private async checkWorktree(tx: Transaction, workflow: Workflow, create: boolean, signal?: AbortSignal) {
+    const { object } = tx.envelope;
     try {
-      await this.worktrees.ensure(workflow, tx.transactionId, tx.workspace, create, signal);
+      await this.worktrees.ensure(workflow, tx.transactionId, tx.workspace, create, signal,
+        object.kind === "discord_request" ? object.protocolRevision : undefined);
       return true;
     } catch (error) {
       if (signal?.aborted) throw error;
-      this.halt(tx, "worktree_unavailable");
+      this.halt(tx, (error as { code?: unknown }).code === protocolRevisionDriftReason ? protocolRevisionDriftReason : "worktree_unavailable");
       return false;
     }
   }

@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { gitWorktrees } from "./durable_worktree.ts";
+import { gitWorktrees, ProtocolRevisionDrift, protocolRevisionDriftReason } from "./durable_worktree.ts";
 import type { Workflow } from "./event_router.ts";
 
 const id = "0123456789abcdef".repeat(4);
@@ -662,4 +662,86 @@ test("runner activates a safe frontmatter skill name only on fresh start and pre
     "---\nname: nantas-mode /injected\n---\n", "---\nname: nantas-mode", "---\nname: Nantas-mode\n---\n"]) {
     assert.doesNotMatch(launch(markdown, false), /^\/skill:/);
   }
+});
+
+function protocolRepository(t: TestContext) {
+  const f = remoteRepository(t);
+  const protocol = "bot-protocol.md";
+  const writer = join(f.root, "writer");
+  const commit = (cwd: string, message: string) => {
+    git(cwd, "add", ".");
+    git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgSign=false",
+      "-c", "core.hooksPath=/dev/null", "commit", "-qm", message);
+    return git(cwd, "rev-parse", "HEAD");
+  };
+  const push = () => { git(f.origin, "fetch", "-q", writer, "refs/heads/dev:refs/heads/dev"); return git(f.origin, "rev-parse", "refs/heads/dev"); };
+  writeFileSync(join(writer, protocol), "protocol v1\n");
+  const frozen = commit(writer, "protocol v1");
+  push();
+  const drift = (error: unknown) => error instanceof ProtocolRevisionDrift && error.code === protocolRevisionDriftReason && error.message === protocolRevisionDriftReason;
+  return { ...f, protocol, writer, commit, push, frozen, drift, workflow: { ...f.workflow, botProtocolPath: protocol } };
+}
+
+test("the protocol revision guard verifies the fetched creation commit before creating a worktree", async t => {
+  const f = protocolRepository(t);
+  const ids = ["0123456789abcdef".repeat(4), "fedcba9876543210".repeat(4), "aaaaaaaaaaaaaaaa".repeat(4), "bbbbbbbbbbbbbbbb".repeat(4)];
+  const places = ids.map((candidate) => f.provider.path(f.workflow, candidate));
+
+  // The remote baseline still is the frozen revision.
+  await f.provider.ensure(f.workflow, ids[0], places[0], true, undefined, f.frozen);
+  assert.equal(git(places[0], "rev-parse", "HEAD"), f.frozen);
+
+  // The local tracking ref is stale; the fetch resolves a newer baseline with an unchanged protocol blob.
+  writeFileSync(join(f.writer, "notes.md"), "unrelated\n");
+  const advanced = f.commit(f.writer, "unrelated change");
+  f.push();
+  assert.equal(git(f.repo, "rev-parse", f.targetRef), f.frozen);
+  await f.provider.ensure(f.workflow, ids[1], places[1], true, undefined, f.frozen);
+  assert.equal(git(f.repo, "rev-parse", f.targetRef), advanced);
+  assert.equal(git(places[1], "rev-parse", "HEAD"), advanced);
+  assert.equal(f.commands().filter(({ args }) => args[0] === "switch").at(-1)?.args[4], advanced, "the verified commit is the creation base");
+
+  // A protocol change pushed after the freeze is rejected after the fetch and before any worktree exists.
+  writeFileSync(join(f.writer, f.protocol), "protocol v2\n");
+  const drifted = f.commit(f.writer, "protocol change");
+  f.push();
+  await assert.rejects(f.provider.ensure(f.workflow, ids[2], places[2], true, undefined, f.frozen), f.drift);
+  assert.equal(existsSync(places[2]), false);
+  assert.equal(git(f.repo, "rev-parse", f.targetRef), drifted, "verification ran against the fetched baseline");
+  assert.equal(git(f.repo, "branch", "--list", "durable/aaaaaaaaaaaa"), "");
+  assert.equal(f.commands().filter(({ args }) => args[0] === "switch").length, 2);
+  // A frozen revision that is the fetched baseline itself passes after the fetch.
+  await f.provider.ensure(f.workflow, ids[2], places[2], true, undefined, drifted);
+  assert.equal(git(places[2], "rev-parse", "HEAD"), drifted);
+
+  // Anything that cannot be verified fails closed.
+  await assert.rejects(f.provider.ensure(f.workflow, ids[3], places[3], true, undefined, "e".repeat(40)), f.drift);
+  await assert.rejects(f.provider.ensure(f.workflow, ids[3], places[3], true, undefined, "E".repeat(40)), f.drift);
+  await assert.rejects(f.provider.ensure({ ...f.workflow, botProtocolPath: "missing.md" }, ids[3], places[3], true, undefined, f.frozen), f.drift);
+  await assert.rejects(f.provider.ensure({ ...f.workflow, botProtocolPath: undefined }, ids[3], places[3], true, undefined, f.frozen), f.drift);
+  assert.equal(existsSync(places[3]), false);
+  assert.equal(f.commands().filter(({ args }) => args[0] === "switch").length, 3);
+});
+
+test("the protocol revision guard verifies the HEAD an existing worktree actually has checked out", async t => {
+  const f = protocolRepository(t);
+  const id = "0123456789abcdef".repeat(4);
+  const workspace = f.provider.path(f.workflow, id);
+  await f.provider.ensure(f.workflow, id, workspace, true, undefined, f.frozen);
+  // The remote baseline moves on; an existing worktree is not re-fetched, only re-verified.
+  writeFileSync(join(f.writer, "notes.md"), "unrelated\n");
+  f.commit(f.writer, "unrelated change");
+  f.push();
+  await f.provider.ensure(f.workflow, id, workspace, false, undefined, f.frozen);
+  assert.equal(git(workspace, "rev-parse", "HEAD"), f.frozen);
+
+  // Unrelated local work on the transaction branch keeps resuming; a changed protocol blob does not.
+  writeFileSync(join(workspace, "local.txt"), "unrelated local work\n");
+  f.commit(workspace, "local work");
+  await f.provider.ensure(f.workflow, id, workspace, false, undefined, f.frozen);
+  writeFileSync(join(workspace, f.protocol), "protocol v3\n");
+  f.commit(workspace, "local protocol change");
+  await assert.rejects(f.provider.ensure(f.workflow, id, workspace, false, undefined, f.frozen), f.drift);
+  assert.equal(readFileSync(join(workspace, f.protocol), "utf8"), "protocol v3\n", "the existing worktree is left untouched");
+  assert.equal(f.commands().filter(({ args }) => args[0] === "switch").length, 1, "an existing worktree is never recreated");
 });
