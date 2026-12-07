@@ -269,7 +269,8 @@ test("published REVIEW coverage suppresses open lifecycle text but permits exter
 
 test("native feed merges external inline comments and submitted reviews in either order across restart", async context => {
   for (const inlineFirst of [false, true]) {
-    const review = { id: 66, user: outside, state: "CHANGES_REQUESTED", pull_request_url: apiPR, body: "Check @everyone https://untrusted.test" };
+    const credential = "synthetic-queued-review-credential";
+    const review = { id: 66, user: outside, state: "CHANGES_REQUESTED", pull_request_url: apiPR, body: `Check ${credential} @everyone https://untrusted.test` };
     const f = fixture(context, { dispatchActions: [], pullRequestActivity: activityReaders(async input => {
       const url = String(input);
       if (url === `${apiPR}/reviews/66`) return Response.json(review);
@@ -279,8 +280,9 @@ test("native feed merges external inline comments and submitted reviews in eithe
     }), enqueueAnnouncement: (workflow, item) => feed.enqueue(workflow.repository, item) });
     f.state = { ...prState, author: outside, title: "PR [title](https://example.test)" };
     const published: string[] = [];
-    const open = () => openProjectFeed({ statePath: join(f.directory, "feed.sqlite3"), channelId: "main", repos: [repo.fullName],
-      routedEvents: true, now: () => Date.parse(time), announcementTypes: ["PullRequestReviewEvent"],
+    const feedPath = join(f.directory, "feed.sqlite3");
+    const open = () => openProjectFeed({ statePath: feedPath, channelId: "main", repos: [repo.fullName],
+      routedEvents: true, now: () => Date.parse(time), announcementTypes: ["PullRequestReviewEvent"], secrets: () => [credential],
       async summarize() { assert.fail("native PR activity should be rendered directly"); },
       async publish({ content }) { published.push(content); }, onError: (_source, reason) => assert.fail(reason) });
     let feed = open();
@@ -289,6 +291,13 @@ test("native feed merges external inline comments and submitted reviews in eithe
     const inlineEvent = { event: "pull_request_review_comment", action: "created", commentId: 67 };
     f.events.push(event(1, pr, inlineFirst ? inlineEvent : reviewEvent));
     await f.consume();
+    const db = new DatabaseSync(feedPath, { readOnly: true });
+    try {
+      const staged = db.prepare("SELECT content FROM pending_announcements").get()?.content;
+      assert.equal(typeof staged, "string");
+      assert.match(String(staged), /\[REDACTED\]/);
+      assert.ok(!String(staged).includes(credential));
+    } finally { db.close(); }
     await tick();
     feed.close();
     f.reopen();

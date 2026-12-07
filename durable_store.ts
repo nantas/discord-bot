@@ -16,7 +16,7 @@ const phaseSlotGroup = `json_array(json_extract(last_notice_json,'$.object.repos
   CASE WHEN json_extract(last_notice_json,'$.object.kind') = 'discord_request' THEN json_extract(last_notice_json,'$.transactionId')
     ELSE json_extract(last_notice_json,'$.object.number') END, coalesce(json_extract(last_notice_json,'$.handoff.gate'), ''), ${githubConsultSlot})`;
 const resolveActionSlot = `UPDATE presentation_slots SET pending_sync = 1,
-  last_notice_json = json_set(last_notice_json,'$.lifecycle','resolved','$.badge','已结束')`;
+  last_notice_json = json_set(json_remove(last_notice_json,'$.presentedBody'),'$.lifecycle','resolved','$.badge','已结束')`;
 const openAction = `disposition = 'action' AND json_extract(last_notice_json,'$.lifecycle') = 'open'`;
 
 export const callbackScopes = ["phase", "subscriptions", "deliveries/ack", "approvals", "heartbeat"] as const;
@@ -211,6 +211,9 @@ export class DurableStore {
         handoff TEXT NOT NULL, created_at INTEGER NOT NULL, presented_at INTEGER
       ) STRICT;
       CREATE INDEX IF NOT EXISTS phase_handoffs_pending ON phase_handoffs(created_at) WHERE presented_at IS NULL;
+      CREATE TABLE IF NOT EXISTS handoff_presentations (
+        cache_key TEXT PRIMARY KEY, body TEXT NOT NULL, created_at INTEGER NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS approval_audit (
         approvalId TEXT NOT NULL REFERENCES approvals(approvalId), evidence TEXT NOT NULL,
         reply TEXT NOT NULL, outcome TEXT NOT NULL, created_at INTEGER NOT NULL, transactionId TEXT, PRIMARY KEY(approvalId, evidence)
@@ -703,6 +706,15 @@ export class DurableStore {
       const { repository, issueNumber } = matches[0];
       return { repository, issueNumber };
     }
+  }
+
+  getPresentedHandoff(key: string): string | undefined {
+    return this.events.db.prepare("SELECT body FROM handoff_presentations WHERE cache_key = ?").get(key)?.body as string | undefined;
+  }
+
+  savePresentedHandoff(key: string, body: string) {
+    this.events.db.prepare(`INSERT INTO handoff_presentations VALUES (?, ?, ?)
+      ON CONFLICT(cache_key) DO UPDATE SET body = excluded.body, created_at = excluded.created_at`).run(key, body, this.now());
   }
 
   markPhaseHandoffPresented(handoffKey: string) {
@@ -1533,7 +1545,7 @@ export class DurableStore {
       const gate = notice.handoff?.gate ?? '';
       const githubConsult = kind === "issue" && !!notice.transactionId && this.transaction(notice.transactionId)?.envelope.action === "CONSULT";
       retired = this.events.db.prepare(`UPDATE presentation_slots SET pending_sync = (disposition = 'action'),
-        last_notice_json = json_set(last_notice_json,'$.lifecycle','superseded','$.badge','已更新 · 见最新消息')
+        last_notice_json = json_set(json_remove(last_notice_json,'$.presentedBody'),'$.lifecycle','superseded','$.badge','已更新 · 见最新消息')
         WHERE channel_id = ? AND slot_key <> ? AND json_extract(last_notice_json,'$.kind') = 'phase-handoff'
         AND ${phaseSlotGroup} = json_array(?, ?, CAST(? AS INTEGER), ?, CAST(? AS INTEGER)) AND json_extract(last_notice_json,'$.lifecycle') = 'open' RETURNING *`)
         .all(slot.channel_id, slot.slot_key, repository, kind, number, gate, Number(githubConsult)).filter(row => row.pending_sync === 1) as PresentationSlot[];
@@ -1546,6 +1558,7 @@ export class DurableStore {
         if ((closed || moved) && notice.lifecycle === 'open') {
           notice.lifecycle = 'resolved';
           notice.badge = '已结束';
+          notice.presentedBody = undefined;
           pending = 1;
         }
       }

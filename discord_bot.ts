@@ -222,7 +222,8 @@ async function main() {
       readRelated: createGitHubRelatedPullRequestReader(githubFetcher),
       readPublishedReview: createPublishedReviewReader(githubFetcher, githubFetcher.isReviewAuthor),
       reconcileReviewPublication: createReviewPublicationReconciler(githubFetcher, githubFetcher.isReviewAuthor),
-      presentation: createDurablePresentation(store, config, discordPresentationPort(discord), controlPlaneSecrets),
+      presentation: createDurablePresentation(store, config, discordPresentationPort(discord), controlPlaneSecrets,
+        (input, signal) => projectAgent.presentHandoff(input, signal)),
       runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000) });
     protocols = createBotProtocolLoader(config.workflows, controlPlaneSecrets);
     dispatcher = dialogueDispatch(runtime, protocols.resolve, controlPlaneSecrets);
@@ -450,6 +451,8 @@ async function main() {
       inspectGeneration: projectAgent.inspectGeneration,
       abortGeneration: projectAgent.abortGeneration,
       publish: ({ content, nonce }, signal) => publishAnnouncement(channel.id, { content: discordText(content), nonce }, signal),
+      secrets: dialogueSecrets,
+      rewriteHumanText: projectAgent.rewriteHumanText,
       onError: (source, reason) => console.error(`频道 ${channel.id} 的 ${source} 播报暂未完成 (${native ? "运行时错误" : reason})`),
     });
   }

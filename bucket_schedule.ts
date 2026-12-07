@@ -42,13 +42,20 @@ export function createBucketClock(schedule: BucketSchedule = beijingBucketSchedu
     return { start: starts[next - 1], previous: starts[next - 2], end: starts[next] };
   }
   const timeLabel = new Intl.DateTimeFormat("en-GB", { timeZone: schedule.timezone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const zoneLabel = new Intl.DateTimeFormat("en", { timeZone: schedule.timezone, timeZoneName: "shortOffset" });
+  const offset = (time: number) => zoneLabel.formatToParts(time).find(part => part.type === "timeZoneName")!.value.replace(/^GMT/, "UTC");
   return {
     bucketWindowStart: (now: number) => isoStart(around(now).start),
     previousBucketWindowStart: (now: number) => isoStart(around(now).previous),
     label(now: number) {
       const { start, end } = around(now);
+      const startOffset = offset(start);
+      const endOffset = offset(end);
+      const startLabel = timeLabel.format(start);
       const endLabel = timeLabel.format(end);
-      return `${timeLabel.format(start)}–${endLabel === "00:00" ? "24:00" : endLabel} ${schedule.timezone === "Asia/Shanghai" ? "CST" : schedule.timezone}`;
+      const shownEnd = endLabel === "00:00" ? "24:00" : endLabel;
+      return startOffset === endOffset ? `${startLabel} 至 ${shownEnd}（${startOffset}）`
+        : `${startLabel}（${startOffset}）至 ${shownEnd}（${endOffset}）`;
     },
   };
 }

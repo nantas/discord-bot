@@ -17,9 +17,9 @@ flowchart TD
 | 层 | 位置与职责 | 持久化边界 |
 | --- | --- | --- |
 | 事件接入 | 阿里云域名及 ECS 上的 `relay/`，验签、入队、供本地主动拉取并 ACK | 轻量事件指针及收据 |
-| 本机控制面 | Node 24 与 Pi Durable，接收全部事件，确定性订阅匹配、配置路由、审批与通用 `Handoff` 状态机、确定性 `HumanNotice` 投影、定时推进、跟踪事务 | `events.sqlite3` 中的连续总账和事务状态，以及 Pi Durable 对话 transcript，各自单一逻辑写入者 |
+| 本机控制面 | Node 24 与 Pi Durable，接收全部事件，确定性订阅匹配、配置路由、审批与通用 `Handoff` 状态机、确定性 `HumanNotice` 投影与受控人类叙述（`human_text_guard.ts` 门控）、定时推进、跟踪事务 | `events.sqlite3` 中的连续总账、事务状态与 `handoff_presentations` 叙述缓存，以及 Pi Durable 对话 transcript，各自单一逻辑写入者 |
 | 工作仓执行 | 通过 `hc` 在 `$worktrunk-isolation` 创建的事务专用受信 Git worktree 以 Lead 身份调起全局宿主 Skill（如 `nantas-mode`），从受信 `repoRoot` 挂载工作仓领域包并沿专属剧本执行、审查与收尾 | 工作仓会话、worktree 和 GitHub 上的证据 |
-| 人机界面 | Discord Components V2 呈现（`HumanNotice` 确定性投影、持久槽位更新及按钮鉴权）、按钮/提及多选项及自由文本回应、GitHub 原生审批来源、本机 `web/` 展示过程 | 审批、交接与可观察状态由控制面持久化，界面可随时断开 |
+| 人机界面 | Discord Components V2 呈现（`HumanNotice` 确定性投影、代码锁定的标题/草案/按钮/页脚、可选的受控叙述段、持久槽位更新及按钮鉴权）、按钮/提及多选项及自由文本回应、GitHub 原生审批来源、本机 `web/` 展示过程 | 审批、交接与可观察状态由控制面持久化，界面可随时断开 |
 
 ## 目标目录与基线接口
 
@@ -32,7 +32,7 @@ flowchart TD
 | `project_channels.ts`、`project_poll.ts`、`project_feed.ts` | 原生入口复用 `projectChannels` 和 `openProjectFeed` 的持久播报队列。`planProjectPoll` 和 `runProjectPoll` 服务于兼容入口。 |
 | `discord_mention.ts`、`discord_reply.ts`、`discord_publish.ts` | 复用 `listenForQuestions`、`discordReplyParts`、`sendDiscordReply`、`createAnnouncementPublisher` 对应的 Discord 事件接入、消息格式和发送经验。审批使用 Discord 按钮、提及命令及持久审批记录。GitHub 走原生动作，经收件箱进入同一审批状态机。 |
 | `config/`、`settings.local.json` | 目标全局和单仓配置及本机私有实例输入，启动时统一校验。 |
-| `prompts/`、`deploy/` | 前者保留上游问答、播报提示词，以及通用 Lead 派发协议（`durable-dispatch.md`）与 Durable Agent 人机呈现提示词（`durable-handoff.md`）。后者及镜像文件作为上游历史参考。 |
+| `prompts/`、`deploy/` | 前者保留共享短消息规范（`human-style.md`）、上游问答与播报提示词，以及通用 Lead 派发协议（`durable-dispatch.md`）与人机呈现提示词（`durable-handoff.md`）。`project_prompts.ts` 把 `human-style.md` 组合进对话、播报、汇总和交接提示，固定安全护栏保持不变。后者及镜像文件作为上游历史参考。 |
 
 路由和工作面回调由稳定协议连接。新仓仅声明仓名、入口 Skill、受信工作区、角色、路由和审批配置。 [控制与执行协议](control-execution-protocol.md) · [配置约定](workflow-config-schema.md)
 

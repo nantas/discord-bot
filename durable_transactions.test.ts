@@ -16,7 +16,7 @@ import { ButtonStyle, DiscordAPIError, MessageFlags, MessageType, type Interacti
 import { createMentionHandler, parseApprovalMention } from "./discord_mention.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
 import { approvalButtonDiagnostic, approvalButtons, approvalReceipt, createDurablePresentation, handleApprovalButtonInteraction, handleNoticeDetailInteraction, handleApprovalModalButton, handleApprovalModalSubmit, handleInboxCommandInteraction, approvalFailure, renderNoticePayload, parseApprovalButton, resolveReplyTargetContext, type DiscordPresentationPort } from "./durable_discord.ts";
-import { formatHandoffFallback, parseHandoff, type Handoff } from "./durable_handoff.ts";
+import { formatHandoffFallback, parseHandoff, projectHandoffContext, type Handoff } from "./durable_handoff.ts";
 import { noticeDisposition, objectMeta } from "./durable_notice.ts";
 import { isTrustedPathDirectory, openHcRunner, type DurableRunner, type RunnerLaunch, type RunnerProbe, type RunnerStart } from "./durable_runner.ts";
 import { DurableRuntime, type DurablePresentation } from "./durable_runtime.ts";
@@ -1400,7 +1400,7 @@ test("a waiting-human phase renders its exact handoff on one recover card and ed
   assert.deepEqual(sent[0].allowed_mentions, { parse: [], users: [actor.id] });
   const contents = JSON.stringify(sent[0].components);
   assert.ok(contents.includes(`<@${actor.id}>`));
-  for (const value of ["事务工作树不可用", handoff.headline, handoff.summary, handoff.nextStep, handoff.blockedBy[0],
+  for (const value of ["事务的工作目录无法打开", handoff.headline, handoff.summary, handoff.nextStep, handoff.blockedBy[0],
     handoff.question!, handoff.options![0].label, handoff.evidence![0].label, handoff.evidence![0].url!, handoff.gate!]) {
     assert.ok(contents.includes(value), value);
   }
@@ -1526,7 +1526,7 @@ test("approval modal opens immediately for the assigned group and submit uses th
   assert.match(await submit("approve","note","bad"),/权限/);
   assert.match(await submit("reject","note",actor.id,version+1),/变更/);
   const note = "字".repeat(1500);
-  assert.equal(await submit("",note),"已提交回复。");
+  assert.equal(await submit("",note),"已提交回复，事务将继续推进。");
   assert.equal(f.store.approval(approvalId)?.receipt?.reason,note);
   assert.equal(f.store.approval(approvalId)?.receipt?.evidence,"discord-modal:cmd");
   await show(button);
@@ -1897,7 +1897,7 @@ test("Handoff approvals render bound choice buttons and deliver the exact choice
   const responses: string[] = [];
   await handleApprovalButtonInteraction(f.runtime, { id: "option-click", customId: buttons[1].custom_id, guildId: guild,
     user: { id: actor.id, bot: false }, deferReply: async () => {}, editReply: async (reply) => { responses.push(reply); } });
-  assert.deepEqual(responses, ["已提交选择。"]);
+  assert.deepEqual(responses, ["已提交选择，事务将继续推进。"]);
   await assert.rejects(f.runtime.discordReply(approval.approvalId, 1, actor, { decision: "choice", choice: "use-a", evidence: "conflict" }),
     /approval_decision_conflict/);
   await f.runtime.processOnce();
@@ -1908,8 +1908,8 @@ test("Handoff approvals render bound choice buttons and deliver the exact choice
 });
 
 test("Discord approval mentions carry notes, reasons and free replies through to Lead", async (context) => {
-  for (const [decision, reason, response] of [["approve", "keep the tests", "已批准。"], ["reject", "needs proof", "已拒绝。"],
-    ["reply", "Use the alternative plan.\nPlease include the evidence.", "已提交回复。"]] as const) {
+  for (const [decision, reason, response] of [["approve", "keep the tests", "已登记批准，事务将继续推进。"], ["reject", "needs proof", "已登记拒绝。"],
+    ["reply", "Use the alternative plan.\nPlease include the evidence.", "已提交回复，事务将继续推进。"]] as const) {
     await context.test(decision, async (child) => {
       const f = fixture(child);
       const { id, token } = await f.launch();
@@ -1971,7 +1971,7 @@ test("Discord approval buttons acknowledge ephemerally before committing and map
     await handleApprovalButtonInteraction(runtime, interaction, options);
     assert.deepEqual(calls, [["defer", { flags: MessageFlags.Ephemeral }],
       ["decision", approvalId, 1, actor, { decision, evidence: "discord-interaction:click" }, undefined],
-      ["edit", decision === "approve" ? "已批准。" : "已拒绝。"]]);
+      ["edit", decision === "approve" ? "已登记批准，事务将继续推进。" : "已登记拒绝。"]]);
     assert.deepEqual(diagnostics, []);
   }
   const { runtime, interaction, options, calls, diagnostics } = approvalClick();
@@ -2027,7 +2027,7 @@ test("Discord approval receipt retries one transient failure and reports termina
     await handleApprovalButtonInteraction(runtime, interaction, options);
     assert.equal(attempts, expectedAttempts);
     assert.equal(calls.filter(([operation]) => operation === "decision").length, 1);
-    assert.deepEqual(calls.filter(([operation]) => operation === "edit"), Array.from({ length: expectedAttempts }, () => ["edit", "已批准。"]));
+    assert.deepEqual(calls.filter(([operation]) => operation === "edit"), Array.from({ length: expectedAttempts }, () => ["edit", "已登记批准，事务将继续推进。"]));
     const failure = expectedAttempts === 1 ? first : second;
     assert.deepEqual(diagnostics, failure ? [{ stage: "reply", name: "Error", ...failure }] : []);
     assert.equal(JSON.stringify(diagnostics).includes(secret), false);
@@ -3956,7 +3956,7 @@ test("main-channel GitHub approvals resume the original transaction by button, M
         sendPart: async ({ content }) => { responses.push(content!); return { id: "receipt" }; },
       });
     }
-    assert.deepEqual(responses, ["已批准。"]);
+    assert.deepEqual(responses, ["已登记批准，事务将继续推进。"]);
     await f.runtime.processOnce();
     assert.equal(f.store.approval(pending.approvalId)?.receipt?.decision, "approve");
     const resumed = f.launches.at(-1)!;
@@ -4043,9 +4043,9 @@ test("Discord dispatch tool separates CONSULT title and frozen instructions, wit
   assert.doesNotMatch(stageNotices[0], /fake-input-secret|example\.test\/\[REDACTED\]/);
   const [header, , body, row] = JSON.parse(JSON.stringify(cards[0])).components[0].components;
   assert.match(header.components[0].content, /待你实操.*Is the \[REDACTED\] release ready/);
-  assert.match(body.content, /\*\*Release decision\*\*\nReady to ship\.\n\n- Tests passed\n- Rollback documented/);
+  assert.match(body.content, /\*\*Release decision\*\*\n\nReady to ship\.\n\n- Tests passed\n- Rollback documented/);
   assert.match(body.content, /\*\*下一步\*\* Check the rollout\n\*\*问题\*\* Roll forward\?\n\*\*选项\*\*\n- Roll back（推荐） · Restore the previous version\n\n\*\*关键证据\*\*/);
-  assert.match(body.content, /Checks <https:\/\/example\.test\/checks> · Exit 0; \[REDACTED\]/);
+  assert.match(body.content, /\[Checks\]\(<https:\/\/example\.test\/checks>\) · Exit 0; \[REDACTED\]/);
   assert.doesNotMatch(body.content, /任务说明|Audit dependencies|fake-input-secret|example\.test\/\[REDACTED\]/);
   assert.deepEqual(cards[0].message_reference, { message_id: "803", fail_if_not_exists: false });
   assert.equal(discord.sends[0].channel, "81");
@@ -4102,7 +4102,7 @@ test("GitHub field-triggered CONSULT publishes a multiline main-channel answer w
   await f.runtime.processOnce();
   assert.equal(cards.length, 1);
   const body = JSON.parse(JSON.stringify(cards[0])).components[0].components[2].content;
-  assert.equal(body, `${handoff.summary}\n\n**关键证据**\n- Design record <https://example.test/design> · Supports the current contract`);
+  assert.equal(body, `${handoff.summary}\n\n**关键证据**\n- [Design record](<https://example.test/design>) · Supports the current contract`);
   assert.equal(cards[0].message_reference, undefined);
   assert.deepEqual(discord.threads, []);
   assert.equal(discord.sends[0].channel, "parent-channel");
@@ -4194,10 +4194,15 @@ test("an upgraded parked CONSULT releases resources and does not absorb a fresh 
   assert.equal(f.store.transaction(fresh.transactionId)?.status, "running");
   assert.equal(f.store.dueRunnerCleanups(16).some(job => job.transactionId === id && job.terminal === legacy.terminal), true);
   assert.equal(select(f, "SELECT 1 FROM worktree_cleanup_queue WHERE transactionId = ?", id).length, 1);
-  assert.match(f.store.phaseHandoff(id)!.handoff.summary, /运行器连续退出.*发起新的咨询/);
+  assert.match(f.store.phaseHandoff(id)!.handoff.summary, /后台处理进程连续退出.*发起新的咨询/);
   const slots = select(f, `SELECT disposition, last_notice_json FROM presentation_slots WHERE json_extract(last_notice_json,'$.transactionId') = ?`, id);
   assert.ok(slots.some(slot => slot.disposition === "fyi" && JSON.parse(String(slot.last_notice_json)).kind === "phase-handoff"));
-  assert.ok(slots.some(slot => slot.disposition === "fyi" && JSON.parse(String(slot.last_notice_json)).badge === "咨询已结束"));
+  for (const kind of ["blocker", "phase-handoff"]) {
+    assert.ok(slots.some(slot => {
+      const notice = JSON.parse(String(slot.last_notice_json));
+      return slot.disposition === "fyi" && notice.kind === kind && notice.badge === "咨询未完成";
+    }), kind);
+  }
   assert.ok(slots.every(slot => slot.disposition === "fyi"));
 });
 
@@ -4341,7 +4346,7 @@ test("CONSULT failures complete with durable FYI handoffs and release runner res
     assert.equal(handoffs[0].status, "completed");
     assert.equal(handoffs[0].handoff.intent, "info");
     const reasons = { planning: "工作树不可用", worktree: "工作树不可用", "missing-entry-skill": "工作流绑定已变更",
-      launch: "无法连接 Herdr", "first-exit": "运行器在提交结果前退出" };
+      launch: "无法连接 Herdr", "first-exit": "咨询进程在提交结果前退出" };
     const reason = reasons[mode];
     assert.ok(handoffs[0].handoff.summary.includes(reason));
     assert.match(handoffs[0].handoff.summary, /发起新的咨询/);
@@ -4387,7 +4392,7 @@ test("ambiguous CONSULT launch persists named cleanup and closes the orphan afte
   const done = f.store.transaction(transactionId)!;
   assert.equal(done.status, "completed");
   assert.equal(f.store.lease(done), undefined);
-  assert.match(f.store.phaseHandoff(transactionId)!.handoff.summary, /运行器启动结果未确认.*发起新的咨询/);
+  assert.match(f.store.phaseHandoff(transactionId)!.handoff.summary, /后台处理进程启动结果未知.*发起新的咨询/);
   assert.deepEqual(f.store.unresolvedEffects(transactionId), []);
   assert.deepEqual(select(f, "SELECT receipt FROM transaction_effects WHERE transactionId = ? AND kind = 'runner-launch'", transactionId),
     [{ receipt: JSON.stringify({ status: "cleanup_queued" }) }]);
@@ -7181,4 +7186,206 @@ setInterval(() => {}, 1000);
       }
     });
   }
+});
+
+test("Lead handoffs present once, reuse the stored body across restart, and always keep code-owned controls", async (context) => {
+  const discord = fakeDiscord();
+  const f = fixture(context);
+  const { id } = await f.launch();
+  f.config.global.discordPresentation.mode = "channel";
+  const tx = f.store.transaction(id)!;
+  const rendered: { notice: Record<string, unknown>; payload: string; content: string }[] = [];
+  const capture = (message: Parameters<DiscordPresentationPort["send"]>[1]) => rendered.push({
+    notice: message.card!.notice as unknown as Record<string, unknown>,
+    payload: JSON.stringify(renderNoticePayload(message)), content: message.content });
+  const port: DiscordPresentationPort = {
+    ...discord.port,
+    async send(channel, message, nonce, signal) { capture(message); return discord.port.send(channel, message, nonce, signal); },
+    async edit(channel, id, message, signal) { capture(message); return discord.port.edit(channel, id, message, signal); },
+  };
+  const item = (key: string, handoff: Handoff = handoffFixture) => ({ handoffKey: key, transactionId: id, phase: tx.phase,
+    status: tx.status, version: tx.version, generation: tx.generation, handoff, created_at: f.now, presented_at: null });
+  const narrative = "范围没有扩大，可以按原方案推进。\n\n- 已核对在线对象\n- 待你确认是否合并";
+  const asked: string[] = [];
+  const presenter = (answer: () => Promise<string | undefined>) => async (input: { key: string }) => {
+    asked.push(input.key);
+    return answer();
+  };
+
+  await createDurablePresentation(f.store, f.config, port, () => [], presenter(async () => narrative)).handoff!(tx, item("first"));
+  assert.equal(rendered.length, 1);
+  assert.equal(rendered[0]!.notice.presentedBody, narrative);
+  const payload = JSON.parse(rendered[0]!.payload) as { components: { components: ({ type?: number; content?: string; components?: { label?: string }[] })[] }[] };
+  assert.match(payload.components[0]!.components.flatMap((part) => part.content ? [part.content] : []).join("\n"), /范围没有扩大/);
+  const buttons = payload.components[0]!.components.filter((part) => part.type === 1).flatMap((part) => part.components ?? []).map(({ label }) => label);
+  assert.deepEqual(buttons, ["技术详情"], "the model cannot add controls");
+  assert.match(rendered[0]!.content, /^仅知会/, "the ledger summary stays deterministic");
+
+  // The same handoff under another key reuses the stored body instead of asking again.
+  f.reopen();
+  await createDurablePresentation(f.store, f.config, port, () => [], presenter(async () => assert.fail("cached body must be reused"))).handoff!(tx, item("second"));
+  assert.equal(asked.length, 1);
+
+  // A failing presenter never blocks the deterministic card.
+  const failing = [
+    async (): Promise<string | undefined> => { throw new DOMException("presenter timeout", "TimeoutError"); },
+    async (): Promise<string | undefined> => undefined,
+  ];
+  for (const [index, answer] of failing.entries()) {
+    await createDurablePresentation(f.store, f.config, port, () => [], presenter(answer))
+      .handoff!(tx, item(`fallback-${index}`, { ...handoffFixture, summary: `回退 ${index}` }));
+  }
+  const fallbackEntry = rendered.find(({ notice }) => notice.handoffKey === "fallback-1")!;
+  const fallback = JSON.parse(fallbackEntry.payload) as { components: { components: { content?: string }[] }[] };
+  const fallbackText = fallback.components[0]!.components.flatMap((part) => part.content ? [part.content] : []).join("\n");
+  assert.match(fallbackText, /回退 1/);
+  assert.match(fallbackText, /\*\*关键证据\*\*\n- \[原始记录\]\(<https:\/\/example\.test\/report>\) · 可复核数据/);
+  assert.equal(fallbackEntry.notice.presentedBody, undefined);
+});
+
+test("approval cards keep their draft, buttons and links immutable when a narrative is presented", async (context) => {
+  const discord = fakeDiscord();
+  const f = fixture(context);
+  f.config.global.discordPresentation.mode = "channel";
+  const tx = f.store.admit(f.intent(), f.folder);
+  const draft = { targetRepository: "sandbox/target", draftHash: "b".repeat(64),
+    draft: { title: "新建工单", body: "正文第一行\n正文第二行", labels: ["type:tooling"] } };
+  const approval = f.store.openApproval(tx, "draft-approval", "issue-create", "创建这个 Issue 吗？", f.workflow.approval.approverGroup,
+    issueState, { summary: "草案已就绪", question: "创建这个 Issue 吗？", evidence: [{ label: "记录", url: "https://example.test/draft" }],
+      options: [{ id: "create", label: "创建", recommended: true }] }, draft);
+  const sent: Parameters<DiscordPresentationPort["send"]>[1][] = [];
+  const port: DiscordPresentationPort = { ...discord.port, async send(channel, message, nonce, signal) {
+    sent.push(message);
+    return discord.port.send(channel, message, nonce, signal);
+  }};
+  await createDurablePresentation(f.store, f.config, port, () => []).approval!(tx, f.store.approval(approval.approvalId)!);
+  const plainMessage = sent[0]!;
+  const presentedMessage = { ...plainMessage, card: { ...plainMessage.card!,
+    notice: { ...plainMessage.card!.notice, presentedBody: "草案已就绪，请你确认后创建。\n\n- 目标仓库与标题已核对" } } };
+  const parse = (message: Parameters<DiscordPresentationPort["send"]>[1]) =>
+    JSON.parse(JSON.stringify(renderNoticePayload(message))) as { components: { components: ({ content?: string; type: number; components?: { label?: string }[] })[] }[] };
+  const controls = (payload: ReturnType<typeof parse>) => payload.components[0]!.components
+    .filter((part) => part.type !== 10)
+    .map((part) => ({ ...part, labels: part.components?.map(({ label }) => label) }));
+  const body = (payload: ReturnType<typeof parse>) => payload.components[0]!.components
+    .flatMap((part) => part.content !== undefined ? [part.content] : []).join("\n");
+  const plain = parse(plainMessage);
+  const presented = parse(presentedMessage);
+  assert.deepEqual(controls(presented), controls(plain), "buttons, draft preview and object link stay code-owned");
+  assert.deepEqual(controls(plain).flatMap((part) => part.labels ?? []).filter(Boolean), ["创建", "附意见回复…", "技术详情"]);
+  assert.match(body(presented), /草案已就绪，请你确认后创建。/);
+  assert.match(body(presented), /\*\*草案预览\*\*[\s\S]*正文第一行[\s\S]*正文第二行/);
+  assert.match(body(plain), /草案已就绪[\s\S]*正文第一行[\s\S]*正文第二行/);
+  assert.doesNotMatch(body(plain), /草案已就绪，请你确认后创建。/);
+  assert.match(body(plain), /\*\*草案预览\*\*\n目标仓库[\s\S]*正文第一行[\s\S]*正文第二行/);
+});
+
+test("handoff presentations persist idempotently and upgrade an older database", async (context) => {
+  const f = fixture(context);
+  await f.launch();
+  const columns = () => select(f, "PRAGMA table_info(handoff_presentations)").map(({ name, type }) => [name, type]);
+  assert.deepEqual(columns(), [["cache_key", "TEXT"], ["body", "TEXT"], ["created_at", "INTEGER"]]);
+  assert.equal(f.store.getPresentedHandoff("missing"), undefined);
+  f.store.savePresentedHandoff("cache-key", "第一版");
+  f.store.savePresentedHandoff("cache-key", "第二版");
+  assert.equal(f.store.getPresentedHandoff("cache-key"), "第二版");
+  f.store.events.db.exec("DROP TABLE handoff_presentations");
+  for (let pass = 0; pass < 2; pass++) {
+    f.reopen();
+    assert.deepEqual(columns(), [["cache_key", "TEXT"], ["body", "TEXT"], ["created_at", "INTEGER"]]);
+    assert.equal(select(f, "SELECT strict FROM pragma_table_list WHERE name = 'handoff_presentations'")[0].strict, 1);
+  }
+  assert.equal(f.store.getPresentedHandoff("cache-key"), undefined);
+});
+
+test("follow-up projection keeps two thousand Chinese characters of Lead context", () => {
+  const summary = ("结论先行，随后是判断依据。\n".repeat(160)).slice(0, 1_999);
+  const handoff: Handoff = { summary, headline: "范围确认", nextStep: "按原方案推进",
+    evidence: [{ label: "记录", url: "https://example.test/report", detail: "界".repeat(400) }] };
+  const projected = projectHandoffContext(handoff, []);
+  assert.equal(projected.summary, handoff.summary);
+  assert.equal([...projected.summary].length, 1_999);
+  assert.equal(projected.headline, "范围确认");
+  assert.equal(projected.nextStep, "按原方案推进");
+  assert.equal(projected.evidence?.[0]?.detail, "界".repeat(400), "1,200 UTF-8 bytes stay whole");
+  assert.equal(projected.evidence?.[0]?.url, "https://example.test/report");
+  const bounded = projectHandoffContext({ summary: "说明。".repeat(2_000), evidence: Array.from({ length: 10 }, (_, index) => ({
+    label: `记录 ${index}`, url: `https://example.test/${index}`, detail: "细".repeat(400) })) }, []);
+  assert.ok(Buffer.byteLength(JSON.stringify(bounded).replaceAll("<", "\\u003c")) <= 16 * 1024);
+  assert.ok((bounded.evidence?.length ?? 0) > 0);
+});
+
+test("presentation follows changed titles and actions, skips failed consultations, and clears resolved blocker copy", async t => {
+  const f = fixture(t);
+  const { id } = await f.launch();
+  const tx = f.store.transaction(id)!;
+  const handoff = { summary: "原始交接说明。" };
+  const calls: [string | undefined, string | undefined][] = [];
+  const discord = fakeDiscord();
+  const edits: ReturnType<typeof renderNoticePayload>[] = [];
+  const view = createDurablePresentation(f.store, f.config, { ...discord.port, async edit(_channel, _id, message) {
+    edits.push(renderNoticePayload(message, true));
+  } }, () => [], async ({ title, action }) => { calls.push([title, action]); return "等待人工恢复。"; });
+  f.issue = consultIssueState;
+  const consult = f.intent().envelope;
+  const review = f.intent(pr).envelope;
+  assert.ok(consult && review);
+  const run = (key: string, title: string, envelope: typeof tx.envelope, phase = "完成") => view.handoff!({ ...tx, objectTitle: title, envelope }, { handoffKey: key, transactionId: id, phase, status: "completed", version: tx.version,
+    generation: tx.generation, handoff, created_at: f.now, presented_at: null });
+  await run("title-a", "原始标题", consult);
+  await run("title-b", "更新标题", consult);
+  await run("action-c", "更新标题", review);
+  await run("failed-consult", "更新标题", consult, "咨询失败");
+  assert.deepEqual(calls, [["原始标题", "CONSULT"], ["更新标题", "CONSULT"], ["更新标题", "REVIEW"]]);
+
+  f.store.phase(tx, "需要确认", "waiting-human", handoff.summary, tx.checkpoint, "side_effect_unknown", handoff);
+  await view.blocker(f.store.transaction(id)!);
+  const slot = f.store.listOpenPresentationSlots("parent-channel").find(row => JSON.parse(row.last_notice_json).kind === "blocker")!;
+  assert.equal(JSON.parse(slot.last_notice_json).presentedBody, "等待人工恢复。");
+  await view.resolveBlocker!(slot);
+  assert.match(JSON.stringify(edits.at(-1)), /阻塞已恢复/);
+  assert.doesNotMatch(JSON.stringify(edits.at(-1)), /等待人工恢复/);
+  assert.equal(JSON.parse(f.store.getPresentationSlot(slot.slot_key)!.last_notice_json).presentedBody, undefined);
+});
+
+test("editing the same approval draft invalidates its cached narrative", async t => {
+  const f = fixture(t);
+  const discord = fakeDiscord();
+  const tx = f.store.admit(f.intent(), f.folder);
+  const initial = f.store.openApproval(tx, "draft-cache", "issue-create", "创建新 Issue 吗？", f.workflow.approval.approverGroup,
+    issueState, { summary: "请核对草案。" }, { targetRepository: repository.fullName, draftHash: "b".repeat(64), draft: { title: "草案", body: "甲" } });
+  const approval = f.store.approval(initial.approvalId)!;
+  const calls: string[] = [];
+  const view = createDurablePresentation(f.store, f.config, discord.port, () => [], async ({ key }) => {
+    calls.push(key);
+    return `审批说明 ${calls.length}。`;
+  });
+  let inbox = "";
+  await handleInboxCommandInteraction(f.store, f.config, { commandName: "inbox", guildId: guild, user: actor,
+    reply: async (payload: unknown) => { inbox = JSON.stringify(payload); },
+  } as unknown as Parameters<typeof handleInboxCommandInteraction>[2], () => [], "http://localhost/");
+  assert.match(inbox, /新 Issue 草案待审批，新 Issue 尚未创建。.*查看来源 Issue #12/);
+
+  await view.approval(tx, approval);
+  const binding = approval.binding!;
+  const draft = binding.issue!;
+  await view.approval(tx, { ...approval, version: approval.version + 1, binding: { ...binding, issue: { ...draft, draft: { ...draft.draft, body: "乙" } } } });
+  assert.equal(calls.length, 2);
+  assert.notEqual(calls[0], calls[1]);
+  assert.equal(f.store.getPresentedHandoff(calls[1]), "审批说明 2。");
+});
+
+test("an already closed object settles late card receipts without retaining the narrative", t => {
+  const f = fixture(t);
+  f.store.observePresentationObject(issue, "closed");
+  const notice = { kind: "phase-handoff", lifecycle: "open", disposition: "action", badge: "待你实操", summary: "待处理。",
+    presentedBody: "仍在等待。", object: objectMeta(issue) };
+  f.store.upsertPresentationSlot({ slot_key: "late", thread_id: "parent-channel", channel_id: "parent-channel", message_id: "message-1",
+    disposition: "action", digest: "late", update_count: 1, format_version: "v2", last_notice_json: JSON.stringify(notice),
+    created_at: 1, updated_at: 1 });
+  const slot = f.store.getPresentationSlot("late")!;
+  assert.equal(slot.pending_sync, 1);
+  const saved = JSON.parse(slot.last_notice_json);
+  assert.equal(saved.lifecycle, "resolved");
+  assert.equal(saved.presentedBody, undefined);
 });
