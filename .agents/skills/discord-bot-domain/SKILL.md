@@ -32,6 +32,7 @@ description: Discord Bot 仓库的任务绑定、权限门禁和验收入口。�
 | Web 控制台 HTTP 与 UI | `node --test --test-timeout=10000 web/web_console.test.ts web/web_ui.test.ts`。按变更核对鉴权、只读边界、投影、SSE 与断线恢复。真实 Chrome 证据走下表对应入口 |
 | 接入与运维 CLI | `node --test --test-timeout=10000 e2e_verify.test.ts`。实机只读操作见[日常巡检](playbooks/durable-agent-ops.md#日常只读巡检) |
 | `prompts/*.md` | 用自造输入运行受影响的提示词，核对任务、风格和输出格式 |
+| Discord 出站文案、`human_text_guard.ts` 或卡片渲染 | `node --test --test-timeout=10000 human_text_guard.test.ts durable_notice.test.ts durable_transactions.test.ts`，并按 [离线双轨评测](playbooks/human-copy-eval.md) 复测合成样本 |
 | 文档与技能 | 核对 frontmatter、相对链接、标题锚点和任务路由 |
 
 本机 dist 发布前用 `rollout --expected-sha <sha>` 核对计划，获得 E 类授权后用 `rollout --apply --expected-sha <sha>` 发布。用 `--rollback` 预览或执行回滚，用 `--deploy-root` 和 `--retain` 指定部署根和保留数。`health` 核对运行 PID 的 `runtime` 和 `deploy` 的发布 ID、SHA 及健康状态。 [发布与回滚](playbooks/durable-agent-ops.md#受控上线与服务重启)
@@ -47,6 +48,7 @@ description: Discord Bot 仓库的任务绑定、权限门禁和验收入口。�
 | ECS relay 部署、Caddy、健康容量或消费游标 | [Relay 运维与验证](playbooks/relay-ops-and-verify.md) |
 | 新工作仓接入、协议更新或发版后的 Discord 派发验收 | [工作仓接入与发版验收](playbooks/e2e-onboarding-verify.md) |
 | 真实 Chrome 的 UI、无障碍、响应式、SSE 或读取 API 证据 | [verify-web-console](../verify-web-console/SKILL.md) |
+| Discord 出站文案的人类可读性验收（零上下文读者测试 + D1–D6 评分） | [面向人类文案的离线双轨评测](playbooks/human-copy-eval.md) |
 
 ## Redlines
 

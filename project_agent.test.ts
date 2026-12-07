@@ -143,29 +143,36 @@ function summaryModelInput(context: Parameters<FauxResponseFactory>[0]) {
   return input;
 }
 
-test("Durable Agent presents a redacted handoff with its own prompt and reuses the stable request after reopen", async () => {
+test("Durable Agent presents a redacted handoff as one stateless reply and rejects unverifiable links", async () => {
   const directory = await mkdtemp(join(tmpdir(), "durable-handoff-agent-"));
   const statePath = join(directory, "agent.sqlite3");
   const signal = AbortSignal.timeout(5000);
-  const key = "phase-handoff:fixture:2";
-  const packet = { summary: "已核对 [redacted]", options: [{ id: "keep", label: "保留" }],
-    evidence: [{ label: "记录", url: "https://example.test/report" }], replyHint: "请给出结论" };
-  let modelCalls = 0;
+  const handoff = { summary: "已核对 [redacted]\n\n- 结论稳定\n- 待人工确认范围", options: [{ id: "keep", label: "保留" }],
+    evidence: [{ label: "记录", url: "https://example.test/report" }] };
+  const input = { key: "presentation-key", noticeKind: "phase-handoff", action: "CONSULT", title: "咨询对象",
+    requestQuestion: "范围是否需要扩大？", handoff, allowedUrls: ["https://example.test/report"],
+    sanitizeText: (text: string) => text, maxLength: 2400 };
+  const prompts: string[] = [];
+  const calls = (text: string): FauxResponseStep => (context) => {
+    prompts.push(JSON.stringify(context.messages.filter((message) => message.role === "system")));
+    return fauxAssistantMessage(text);
+  };
   try {
-    await withAgent(statePath, [(context) => {
-      modelCalls++;
-      const instructions = context.messages.filter((message) => message.role === "system");
-      assert.match(JSON.stringify(instructions), /不可信数据/);
-      assert.match(JSON.stringify(instructions), /1,800 个字符/);
-      assert.deepEqual(instructions.flatMap(({ toolsAdded }) => toolsAdded ?? []), []);
-      assert.deepEqual(JSON.parse(context.messages.findLast(({ role }) => role === "user")?.content as string), packet);
-      return fauxAssistantMessage("已核对记录，请选择保留。");
-    }], async (agent) => assert.equal(await agent.presentHandoff(key, packet, signal), "已核对记录，请选择保留。"));
-    await withAgent(statePath, [() => {
-      modelCalls++;
-      return fauxAssistantMessage("调用了模型");
-    }], async (agent) => assert.equal(await agent.presentHandoff(key, packet, signal), "已核对记录，请选择保留。"));
-    assert.equal(modelCalls, 1);
+    await withAgent(statePath, [calls("已核对记录，范围暂不需要扩大。\n\n- 结论稳定，可继续推进。")], async (agent) => {
+      assert.equal(await agent.presentHandoff(input, signal), "已核对记录，范围暂不需要扩大。\n\n- 结论稳定，可继续推进。");
+    });
+    const system = prompts.join("\n");
+    assert.match(system, /不可信/);
+    assert.match(system, /首屏省去完整哈希/);
+    assert.match(system, /短标签/);
+
+    await withAgent(statePath, [calls("详情见 https://evil.example.test/steal 。")], async (agent) => {
+      assert.equal(await agent.presentHandoff(input, signal), undefined, "a link outside the evidence whitelist fails the hard gate");
+    });
+
+    await withAgent(statePath, [calls("已核对记录——范围稳定。"), calls("已核对记录，范围稳定。")], async (agent) => {
+      assert.equal(await agent.presentHandoff(input, signal), "已核对记录，范围稳定。", "one soft rewrite repairs the draft");
+    });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -696,7 +703,7 @@ test("Relay Release pointers produce a Chinese version range with verified links
   assert.equal(posts.length, 1);
   const [{ content, flags }] = posts;
   assert.equal(flags, MessageFlags.SuppressEmbeds);
-  assert.match(content, /^## stable\/v2 ~ stable\/v10\n\n两个版本完善了导出和编辑体验。/);
+  assert.match(content, /^## stable\/v2 至 stable\/v10\n\n两个版本完善了导出和编辑体验。/);
   assert.equal(content.match(/加入快捷导出。/g)?.length, 1);
   assert.match(content, /## 新功能\n- 加入快捷导出。\n- 增加预览。\n- 支持撤销。/);
   assert.match(content, /## 改动\n- 调整菜单。/);
@@ -1029,7 +1036,7 @@ test("a PR digest looks up only its latest fifty details and deduplicates by cas
     return Response.json({ ...pullRequestIdentity(repository, 1), title: repository === other ? "Other PR" : "Project PR", body });
   } });
   assert.deepEqual(gets, [repo, other].map((name) => `https://api.github.com/repos/${name}/pulls/1`));
-  assert.deepEqual(published, [`定时 PR 汇总 <${projectUrl}>\n\n另有 1 条事件未逐条列出。\n- ${repo}：1 条，<${omitted.url}>`]);
+  assert.deepEqual(published, [`定时 PR 汇总 <${projectUrl}>\n\n另有 1 条事件未逐条列出。 按仓库查看省略的事件。\n- [${repo}](<${omitted.url}>) · 1 条`]);
 });
 
 test("release digest enriches only the latest fifty events and validates each alias sharing a lookup", async () => {
@@ -1077,7 +1084,7 @@ test("release digest enriches only the latest fifty events and validates each al
   assert.deepEqual(gets, [`https://api.github.com/repos/${repo}/releases/1`]);
   assert.equal(published.length, 1);
   assert.ok(published[0].includes(`<${sparse.url}>`));
-  assert.ok(published[0].endsWith(`\n\n另有 1 条事件未逐条列出。\n- ${repo}：1 条，<${omitted.url}>`));
+  assert.ok(published[0].endsWith(`\n\n另有 1 条事件未逐条列出。 按仓库查看省略的事件。\n- [${repo}](<${omitted.url}>) · 1 条`));
   assert.ok(published[0].length <= 1900);
 });
 
@@ -2755,14 +2762,14 @@ for (const { size, repoCount, overflow, firstOverflowUrl } of digestCases) test(
           assert.match(published[0], /owner\/repo-0/);
           assert.match(published[0], /owner\/repo-1/);
           assert.doesNotMatch(published[0], /long-repo/);
-          assert.match(published[0], /及另外 1 个仓库/);
+          assert.match(published[0], /另有 1 个仓库的入口未显示/);
           assert.ok(published[0].length <= 1900);
         } else {
           const [body, ...footer] = published[0].split("\n");
           assert.deepEqual(footer, [
-            "", `另有 ${omittedCount} 条事件未逐条列出。`,
-            ...counts.slice(0, 10).map(({ repo, count, url }) => `- ${repo}：${count} 条，<${url}>`),
-            ...(counts.length > 10 ? [`及另外 ${counts.length - 10} 个仓库。`] : []),
+            "", `另有 ${omittedCount} 条事件未逐条列出。 按仓库查看省略的事件。`,
+            ...counts.slice(0, 10).map(({ repo, count, url }) => `- [${repo}](<${url}>) · ${count} 条`),
+            ...(counts.length > 10 ? [`另有 ${counts.length - 10} 个仓库的入口未显示。`] : []),
           ]);
           assert.ok(published[0].length <= 1900);
           if (modelText.length > 1900) {
@@ -3542,4 +3549,167 @@ test("GitHub activity includes source links and distinguishes unavailable reposi
     ["merged", true, "https://github.com/owner/project/pull/13"]);
   assert.equal(project.events[2].url, "https://github.com/owner/project/releases/tag/stable%2Fv1");
   assert.deepEqual(missing, { repo: "owner/missing", unavailable: "HTTP 404" });
+});
+
+test("announcements redact credentials and refuse unverified links, totals and merge claims", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-feed-guard-"));
+  const statePath = join(directory, "feed.sqlite3");
+  const repo = "owner/project";
+  const credential = "synthetic-feed-credential";
+  const event: ProjectEvent = { id: "pr-opened", type: "PullRequestEvent", action: "opened", at: fetchedAt,
+    url: `https://github.com/${repo}/pull/1`, number: 1, title: "Fix cache" };
+  const run = async (summary: string, rewriteHumanText?: Parameters<typeof openProjectFeed>[0]["rewriteHumanText"], merged = false) => {
+    const published: string[] = [];
+    const errors: string[] = [];
+    const feed = openProjectFeed({
+      statePath: `${statePath}-${Math.random().toString(16).slice(2)}`, channelId: "123456789012345678", repos: [repo],
+      now: () => Date.parse(fetchedAt), summarize: async () => summary, publish: async ({ content }) => { published.push(content); },
+      secrets: () => [credential], rewriteHumanText, onError: (source, reason) => errors.push(`${source}: ${reason}`),
+    });
+    try {
+      const empty = { fetchedAt, repositories: [{ repo, events: [] }] };
+      await feed.tick(empty, AbortSignal.timeout(5_000));
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: [merged ? { ...event, action: "merged", merged: true } : event] }] }, AbortSignal.timeout(5_000));
+      return { published, errors };
+    } finally { feed.close(); }
+  };
+  try {
+    const repaired = await run(`缓存修复 PR ${credential}`,
+      async ({ draft }) => draft.replace("——", "，"));
+    assert.equal(repaired.errors.length, 0, JSON.stringify(repaired.errors));
+    assert.equal(repaired.published.length, 1);
+    assert.match(repaired.published[0], /\[REDACTED\]/);
+    assert.doesNotMatch(repaired.published[0], new RegExp(credential));
+
+    for (const draft of [
+      `PR [修复](<https://github.com/${repo}/pull/1>) 已就绪。详见 [外部](<https://evil.example.test/x>)`,
+      `详见 [PR #99](<https://github.com/${repo}/pull/99>)。`,
+      "本批共有 99 条 PR。", "PR #1 已合并。", "已确认合并。",
+    ]) {
+      const rejected = await run(draft);
+      assert.deepEqual(rejected.published, [], draft);
+      assert.deepEqual(rejected.errors, ["owner/project: Error"], draft);
+    }
+
+    const confirmed = await run("PR [修复](<https://github.com/owner/project/pull/1>) 已合并。", undefined, true);
+    assert.equal(confirmed.errors.length, 0, JSON.stringify(confirmed.errors));
+    assert.match(confirmed.published[0], /已合并/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a timed-out broadcast recovery and previously queued body pass the same outbound checks", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-feed-guard-recovery-"));
+  const path = join(directory, "feed.sqlite3");
+  const repo = "owner/project", secret = "synthetic-recovery-private-marker";
+  const event: ProjectEvent = { id: "opened-pr", type: "PullRequestEvent", action: "opened", merged: false, at: fetchedAt,
+    url: `https://github.com/${repo}/pull/1`, number: 1 };
+  const signal = AbortSignal.timeout(5_000);
+  const snapshot = (events: ProjectEvent[]) => ({ fetchedAt, repositories: [{ repo, events }] });
+  const sent: string[] = [];
+  const errors: string[] = [];
+  let attempts = 0;
+  const feed = openProjectFeed({ statePath: path, channelId: "guard-recovery", repos: [repo], secrets: () => [secret],
+    now: () => Date.parse(fetchedAt),
+    async summarize() {
+      if (++attempts === 1) throw new DOMException("fixture timeout", "TimeoutError");
+      return `${secret} PR #1 已确认合并。`;
+    },
+    async publish({ content }) { sent.push(content); }, onError: (_source, reason) => errors.push(reason),
+  });
+  const db = new DatabaseSync(path);
+  try {
+    await feed.tick(snapshot([]), signal);
+    await feed.tick(snapshot([event]), signal);
+    assert.equal(attempts, 1);
+    assert.deepEqual(errors, ["TimeoutError"]);
+    await feed.tick(snapshot([]), signal);
+    assert.equal(attempts, 2);
+    assert.deepEqual(sent, []);
+    assert.deepEqual({ ...db.prepare("SELECT content FROM pending_announcements").get() }, { content: null });
+    db.prepare("UPDATE pending_announcements SET content = ?").run(`${secret} PR #1 已确认合并。`);
+    await feed.tick(snapshot([]), signal);
+    assert.deepEqual(sent, []);
+    assert.equal(db.prepare("SELECT content FROM pending_announcements").get()?.content, null);
+    db.prepare("UPDATE pending_announcements SET content = ?").run(`${secret} PR #1 已打开。`);
+    await feed.tick(snapshot([]), signal);
+    assert.deepEqual(sent, ["[REDACTED] PR #1 已打开。"]);
+  } finally { db.close(); feed.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("mixed PR broadcasts require confirmed and other PRs on separate lines", async () => {
+  const repo = "owner/project";
+  const prUrl = (number: number) => `https://github.com/${repo}/pull/${number}`;
+  const link = (number: number) => `[PR #${number}](<${prUrl(number)}>)`;
+  const events: ProjectEvent[] = [
+    { id: "merged-pr", number: 1, type: "PullRequestEvent", action: "merged", merged: true, at: fetchedAt, url: prUrl(1) },
+    { id: "opened-pr", number: 2, type: "PullRequestEvent", action: "opened", merged: false, at: fetchedAt, url: prUrl(2),
+      title: "修复 `merged` 字段解析" },
+  ];
+  const collective = `${link(2)}, ${link(1)} 均已合并。`;
+  const subjectless = "已合并。";
+  const allMerged = [events[0]!, { ...events[1]!, id: "second-merged-pr", action: "merged", merged: true }];
+  const titled = [events[0]!, { ...events[1]!, title: "Fix merged status" }];
+  const shortTitle = [events[0]!, { ...events[1]!, title: "merge" }];
+  const punctuationTitle = [events[0]!, { ...events[1]!, title: "--merged flag handling" }];
+  for (const [draft, shouldPublish, batch] of [
+    [collective, false, events],
+    [`${link(2)}, ${link(1)} 已合并。`, false, events],
+    [`${link(1)} 更新了说明，#2 已合并。`, false, events],
+    [`${link(1)} 更新了说明。\n已合并。`, false, events],
+    [`${link(1)} 和 #2 已合并。`, false, events],
+    [`${link(2)} 和 ${link(1)} 已合并。`, false, events],
+    [`${link(2)}、${link(1)} 都已合并。`, false, events],
+    [`${link(1)}（包括 ${link(2)}）已合并。`, false, events],
+    [`${link(1)}（以及 ${link(2)}）已合并。`, false, events],
+    [`${link(2)} 已完成审查，与 ${link(1)} 一起合并了。`, false, events],
+    [`${link(1)} 与 ＃2 均已合并。`, false, events],
+    [`${link(1)} 与 #２ 均已合并。`, false, events],
+    [`${link(2)} 已并入主分支。`, false, events],
+    [`${link(2)} 并入了主分支。`, false, events],
+    [`${link(2)} 已**合并**。`, false, events],
+    [`${link(2)} 已\`合并\`。`, false, events],
+    [`${link(2)} was \`merged\`.`, false, events],
+    [`${link(2)} was successfully \`merged\`.`, false, events],
+    [`🆕 \`alice\` 新建 [PR #2 Fake merged status](<${prUrl(2)}>)`, false, titled],
+    [`[PR #2 Fix merged status 已合并](<${prUrl(2)}>)`, false, titled],
+    [`[PR #2 was merged](<${prUrl(2)}>)`, false, shortTitle],
+    [`[PR #2 merge](<${prUrl(2)}>)`, true, shortTitle],
+    [`[PR #2 --merged flag handling](<${prUrl(2)}>)`, true, punctuationTitle],
+    [`[PR #2 --merged flag handling 已合并](<${prUrl(2)}>)`, false, punctuationTitle],
+    [`🆕 \`merged\` 新建 ${link(2)}，已\`合并\`。`, false, events],
+    [`${link(2)} 计划在审查后并入主分支。`, true, events],
+    [`🆕 \`merged\` 新建 ${link(2)}`, true, events],
+    [`- 🆕 \`merged\` 新建 ${link(2)}`, true, events],
+    [`🆕 \`alice\` 新建 [PR #2 修复 \`merged\` 字段解析](<${prUrl(2)}>)`, true, events],
+    [`🆕 \`alice\` 新建 [PR #2 Fix merged status](<${prUrl(2)}>)`, true, titled],
+    [`[PR #2: Fix merged status](<${prUrl(2)}>)`, true, titled],
+    [`${link(2)} 修复了 \`merged\` 字段解析`, true, events],
+    ["两者均已合并。", false, events],
+    [subjectless, false, events],
+    [`${link(1)} 已合并（${link(2)} 未合并）。`, false, events],
+    [`${link(2)} 已打开，${link(1)} 的改动都已合并。`, false, events],
+    [`${link(1)} 已合并，${link(2)} 同样还在等待审查。`, false, events],
+    [`${link(1)} 已合并，${link(2)} 已打开。`, false, events],
+    [`${link(2)} 未合并，${link(1)} 已合并。`, false, events],
+    [`- ✅ ${link(1)} 已合并。\n- 🆕 ${link(2)} 已打开。`, true, events],
+    [`${link(1)} 已合并。\n${link(2)} 未合并。`, true, events],
+    [`- ❌ ${link(2)} 已关闭，未确认合并。`, true, events],
+    [collective, true, allMerged],
+    [`${link(1)} 与 ${link(2)} 均已合并。`, true, allMerged],
+    [subjectless, true, allMerged],
+  ] as const) {
+    const output: string[] = [];
+    const errors: string[] = [];
+    const feed = openProjectFeed({ statePath: ":memory:", repos: [repo], channelId: "c", summarize: async () => draft,
+      publish: async ({ content }) => { output.push(content); }, onError: (_, error) => errors.push(error) });
+    const signal = AbortSignal.timeout(5_000);
+    try {
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: batch }] }, signal);
+      assert.deepEqual(output, shouldPublish ? [draft] : [], draft);
+      assert.deepEqual(errors, shouldPublish ? [] : ["Error"], draft);
+    } finally { feed.close(); }
+  }
 });

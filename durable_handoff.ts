@@ -1,4 +1,5 @@
 import { redactBucketText, truncateUtf8, type BucketSecrets } from "./bucket_entries.ts";
+import { truncateStructuredMarkdown } from "./human_text_guard.ts";
 
 export type HandoffOption = { id: string; label: string; description?: string; recommended?: boolean };
 export type HandoffEvidence = { label: string; url?: string; detail?: string };
@@ -59,28 +60,27 @@ export function projectHandoffContext(handoff: Handoff, secrets: ReturnType<Buck
   const clean = (value: string | undefined, bytes: number) => value === undefined ? undefined
     : truncateUtf8(redactBucketText(value, secrets), bytes);
   const projected = {
-    summary: clean(handoff.summary, 2_000)!,
+    summary: clean(handoff.summary, 6_000)!,
     ...(handoff.headline !== undefined && { headline: clean(handoff.headline, 420) }),
     ...(handoff.nextStep !== undefined && { nextStep: clean(handoff.nextStep, 720) }),
     ...(handoff.options && { options: handoff.options.map(({ id, label, description, recommended }) => ({
       id: clean(id, 96)!, label: clean(label, 200)!, description: clean(description, 420), recommended,
     })) }),
     ...(handoff.evidence && { evidence: handoff.evidence.map(({ label, detail, url }) => ({
-      label: clean(label, 300)!, detail: clean(detail, 600),
+      label: clean(label, 300)!, detail: clean(detail, 1_200),
       // Only complete, unchanged HTTPS URLs may be cited. Omit URLs that contain sensitive text.
       url: url && url.length <= 1_200 ? safeHandoffEvidenceUrl(url, value => redactBucketText(value, secrets)) : undefined,
     })) }),
   };
   const size = () => Buffer.byteLength(JSON.stringify(projected).replaceAll("<", "\\u003c"));
-  while (size() > 12 * 1024 && projected.evidence?.length) projected.evidence.pop();
-  while (size() > 12 * 1024 && projected.options?.length) projected.options.pop();
-  if (size() > 12 * 1024) projected.summary = truncateUtf8(projected.summary, 800);
+  while (size() > 16 * 1024 && projected.evidence?.length) projected.evidence.pop();
+  while (size() > 16 * 1024 && projected.options?.length) projected.options.pop();
+  if (size() > 16 * 1024) projected.summary = truncateUtf8(projected.summary, 800);
   return projected;
 }
 
 export function truncateHandoffText(value: string, limit: number, suffix = "") {
-  if (value.length <= limit) return value;
-  return value.slice(0, limit - suffix.length).replace(/[\uD800-\uDBFF]$/, "") + suffix;
+  return truncateStructuredMarkdown(value, limit, suffix);
 }
 
 export function formatHandoffFallback(handoff: Handoff, limit = 1800): string {
@@ -97,12 +97,13 @@ export function formatHandoffFallback(handoff: Handoff, limit = 1800): string {
   if (handoff.evidence?.length) {
     let sources = "\n**证据**";
     for (const { label, url, detail } of handoff.evidence) {
-      const title = `\n- ${line(label, 85)}`;
-      const link = url && /^https:\/\/[^\s<>]+$/.test(url) ? ` <${url}>` : "";
+      const safeLabel = line(label, 85).replace(/[\[\]\\<>*_~`|]/g, "\\$&");
+      const link = safeHandoffEvidenceUrl(url, value => value);
+      const title = `\n- ${safeLabel}`;
+      const folded = link ? `\n- [${safeLabel}](<${link}>)` : title;
       const note = detail ? ` · ${line(detail, 85)}` : "";
       if (content.length + sources.length + title.length > limit) break;
-      sources += title;
-      if (content.length + sources.length + link.length <= limit) sources += link;
+      sources += content.length + sources.length + folded.length <= limit ? folded : title;
       if (content.length + sources.length + note.length <= limit) sources += note;
     }
     if (sources.includes("\n- ")) content += sources;
