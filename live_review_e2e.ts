@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomInt } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { accessSync, closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
-  readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+  readdirSync, readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -207,17 +207,23 @@ export function prepareLiveReviewEnvironment(root: string, repoRoot: string, env
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   mkdirSync(env.UV_CACHE_DIR, { mode: 0o700 });
   try {
-    const archives = hostCache ? join(hostCache, "archive-v0") : undefined;
+    const readableDirs: string[] = [];
     if (hostCache) {
       // uv updates bookkeeping offline. Keep metadata private and read cached wheel contents in place.
-      if (archives && existsSync(archives)) symlinkSync(archives, join(env.UV_CACHE_DIR, "archive-v0"));
-      for (const directory of ["wheels-v5", "simple-v19"]) {
-        const source = join(hostCache, directory);
-        if (existsSync(source)) cpSync(source, join(env.UV_CACHE_DIR, directory), { recursive: true, verbatimSymlinks: true,
-          filter: path => !/^settings.*\.json$/i.test(basename(path)) });
+      for (const entry of readdirSync(hostCache, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const source = join(hostCache, entry.name);
+        const destination = join(env.UV_CACHE_DIR, entry.name);
+        if (/^archive-v\d+$/.test(entry.name)) {
+          symlinkSync(source, destination);
+          readableDirs.push(source);
+        } else if (/^(?:wheels|simple|sdists)-v\d+$/.test(entry.name)) {
+          cpSync(source, destination, { recursive: true, verbatimSymlinks: true,
+            filter: path => !/^settings.*\.json$/i.test(basename(path)) });
+        }
       }
     }
-    execFileSync(macSandbox, ["-p", liveReviewProfile(root, [uv], archives ? [archives] : []), uv, "sync", "--locked", "--offline",
+    execFileSync(macSandbox, ["-p", liveReviewProfile(root, [uv], readableDirs), uv, "sync", "--locked", "--offline",
       "--no-install-project", "--no-progress", "--no-managed-python", "--link-mode", "copy"], { cwd: repoRoot,
       env: { ...env, UV_NO_SYNC: undefined, PATH: cleanPath().join(delimiter) }, stdio: "ignore", timeout: 60_000 });
   } finally { rmSync(env.UV_CACHE_DIR, { recursive: true }); }
@@ -686,6 +692,10 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
               origins[0].targetRepository === workflow.repository && origins[0].issueNumber === createdIssue, "missing persisted issue origin link");
           } else {
             assert.ok(!creates.length && !origins.length, "a rejected draft attempted issue creation or persisted an origin link");
+            assert.ok(!runtime.store.effect(`work:${transactionId}:issue-create:${approval.approvalId}`),
+              "a rejected draft recorded an issue-create write effect");
+            const urls = new Set(handoff.handoff.evidence?.flatMap(item => item.url?.includes("/issues/") ? [item.url] : []));
+            assert.equal(urls.size, 0, "a rejected draft included an Issue URL in completion evidence");
           }
           return { ...result, decision, issueCreates: creates.length, issueOriginLinks: origins.length };
         }
