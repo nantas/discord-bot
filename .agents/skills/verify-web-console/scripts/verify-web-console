@@ -30,6 +30,7 @@ FEATURES = ('overview-timeline', 'inbox-deliveries', 'transactions-scene', 'hour
 VIEWPORTS = ((1440, 900), (1024, 768), (390, 844))
 PLAYWRIGHT_SPEC = 'playwright>=1.49'
 PLAYWRIGHT_MINIMUM = (1, 49, 0)
+PEP440_FINAL = re.compile(r'[vV]?(?P<release>\d+(?:\.\d+)*)(?:\.[Pp]ost(?P<post>\d+))?(?:\+(?P<local>[A-Za-z0-9][A-Za-z0-9.!]*))?')
 UV_MARKER = 'VERIFY_WEB_CONSOLE_UV_PLAYWRIGHT'
 CHROME_CANDIDATES = ('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
                      '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable')
@@ -100,9 +101,11 @@ def playwright_runtime():
         installed = version('playwright')
     except Exception:
         installed = None
-    # Only a final release counts: pre-releases such as 1.49.0rc1 carry a suffix and fail the full match.
-    release = re.fullmatch(r'(\d+)\.(\d+)(?:\.(\d+))?', installed or '')
-    usable = importable and release is not None and tuple(int(part) for part in release.groups(default='0')) >= PLAYWRIGHT_MINIMUM
+    # Only a final release counts. PEP 440 post and local suffixes (1.49.0.post1, 1.49.0+local) belong to that
+    # release; pre-releases such as 1.49.0rc1, 1.49.0b1 or 1.49.0.dev1 carry a pre-release segment and fail the match.
+    release = PEP440_FINAL.fullmatch(installed or '')
+    numbers = tuple(int(part) for part in release['release'].split('.')) + (0, 0) if release else ()
+    usable = importable and release is not None and numbers[:3] >= PLAYWRIGHT_MINIMUM
     return dict(source='uv' if os.environ.get(UV_MARKER) else 'system', executable=sys.executable,
                 pythonVersion='.'.join(str(part) for part in sys.version_info[:3]), version=installed,
                 syncApi=importable, usable=usable)
@@ -146,6 +149,12 @@ def load_state(directory):
           and state['url'] == f'http://127.0.0.1:{port}' and state['stateDir'] == str(directory)
           and state['repo'] == str(REPO) and (directory / 'server.pid').read_text().strip() == str(pid),
           f'Invalid instance receipt in {directory}')
+    return state
+
+
+def verification_state(directory):
+    # Only Doctor and Drive consume fixture data. Cleanup keeps working on receipts that predate fixture.json.
+    state = load_state(directory)
     state['fixture'] = load_fixture(directory)
     return state
 
@@ -358,9 +367,9 @@ def main():
     elif args.command == 'cleanup':
         cleanup(directory)
     elif args.command == 'doctor':
-        doctor(load_state(directory), directory)
+        doctor(verification_state(directory), directory)
     else:
-        state = load_state(directory)
+        state = verification_state(directory)
         drive(state, doctor(state, directory), args.feature, artifacts_path(directory, args.artifacts))
 
 

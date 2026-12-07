@@ -5,13 +5,13 @@ description: "Drive the nantas/discord-bot local read-only Web Console over IPv4
 
 # Verify the Web Console
 
-Run the commands below from the `nantas/discord-bot` checkout root. Use Node.js 24 with the repository's dependencies installed (`npm ci` on a fresh checkout), an installed Google Chrome, and `lsof` on `PATH`. The driver needs Python 3.9 or newer whose `playwright.sync_api` imports and whose final `playwright` release is 1.49 or newer. `launch`, `doctor`, and `cleanup` do not import Playwright; `drive` does.
+Run the commands below from the `nantas/discord-bot` checkout root. Use Node.js 24 with the repository's dependencies installed (`npm ci` on a fresh checkout), an installed Google Chrome, and `lsof` on `PATH`. The driver needs Python 3.9 or newer whose `playwright.sync_api` imports and whose final `playwright` release is 1.49 or newer. `launch` and `cleanup` never import Playwright. `doctor` probes whether `playwright.sync_api` imports, keeps running when it does not, and reports the fallback `drive` will take. `drive` requires it and re-runs itself through `uv` when the active interpreter lacks it.
 
 ## Python and Playwright resolution
 
 `drive` resolves Playwright itself, so a system `python3` without the package still works out of the box:
 
-- The gate imports `from playwright.sync_api import sync_playwright` and reads the installed distribution version. Only a final release `>=1.49` passes; a pre-release such as `1.49.0rc1` or a partial installation whose sync API fails to import does not.
+- The gate imports `from playwright.sync_api import sync_playwright` and reads the installed distribution version. Only a final release `>=1.49` passes: PEP 440 post and local builds such as `1.49.0.post1` or `1.49.0+local` count as that release, while a pre-release such as `1.49.0rc1`, `1.49.0b1`, or `1.49.0.dev1`, an older release, or a partial installation whose sync API fails to import does not.
 - When the active Python passes, `drive` uses it directly.
 - Otherwise, when `uv` is on `PATH`, the script re-executes itself as `uv run --with 'playwright>=1.49' python3 <script> drive …`. The downloaded environment is cached and needs no browser install because the driver launches the installed Google Chrome.
 - With neither a usable local Playwright nor `uv`, `drive` and `doctor` print the failing resolution and exit nonzero. Install one of them: `python3 -m pip install 'playwright>=1.49'`, or install `uv` from <https://docs.astral.sh/uv/>.
@@ -72,7 +72,7 @@ A failed checkpoint returns a nonzero exit and records its feature, viewport, an
 .agents/skills/verify-web-console/scripts/verify-web-console cleanup
 ```
 
-Use the same `VERIFY_DIR` as Launch. Cleanup checks the PID and listener against the process receipt, stops that process, and removes the disposable directory including `state.json`. Run Cleanup after every attempt. The proof location printed by Drive survives cleanup. Check the screenshots and `report.json` at that path after teardown. Confirm no fixture server or headless Chrome process is left: `lsof -nP -a -iTCP -sTCP:LISTEN` and `pgrep -fl serve-fixture.mjs`.
+Use the same `VERIFY_DIR` as Launch. Cleanup reads only the process receipt (`state.json` plus `server.pid`), so it also stops and removes fixtures launched by an earlier version of this skill that wrote no `fixture.json`. It checks the PID and listener against the process receipt, stops that process, and removes the disposable directory including `state.json`. Run Cleanup after every attempt. The proof location printed by Drive survives cleanup. Check the screenshots and `report.json` at that path after teardown. Confirm no fixture server or headless Chrome process is left: `lsof -nP -a -iTCP -sTCP:LISTEN` and `pgrep -fl serve-fixture.mjs`.
 
 ## Helpers
 
