@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { gitWorktrees } from "./durable_worktree.ts";
+import { gitWorktrees, verifyProtocolRevision } from "./durable_worktree.ts";
 import type { Workflow } from "./event_router.ts";
 
 const id = "0123456789abcdef".repeat(4);
@@ -662,4 +662,42 @@ test("runner activates a safe frontmatter skill name only on fresh start and pre
     "---\nname: nantas-mode /injected\n---\n", "---\nname: nantas-mode", "---\nname: Nantas-mode\n---\n"]) {
     assert.doesNotMatch(launch(markdown, false), /^\/skill:/);
   }
+});
+
+test("the protocol revision guard only accepts the frozen baseline or an untouched protocol blob", async t => {
+  const root = scratch(t, homedir());
+  const repo = join(root, "repo");
+  mkdirSync(repo);
+  git(repo, "init", "-q");
+  const commit = (message: string) => {
+    git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgSign=false",
+      "-c", "core.hooksPath=/dev/null", "commit", "-qam", message);
+    return git(repo, "rev-parse", "HEAD");
+  };
+  writeFileSync(join(repo, "bot-protocol.md"), "protocol v1\n");
+  git(repo, "add", ".");
+  const reviewed = commit("protocol");
+  writeFileSync(join(repo, "notes.md"), "unrelated\n");
+  git(repo, "add", ".");
+  const advanced = commit("unrelated change");
+  writeFileSync(join(repo, "bot-protocol.md"), "protocol v2\n");
+  const drifted = commit("protocol change");
+  const workflow = { repoRoot: repo, baseBranch: "dev", botProtocolPath: "bot-protocol.md" } as Workflow;
+
+  git(repo, "update-ref", "refs/remotes/origin/dev", reviewed);
+  assert.equal(await verifyProtocolRevision(workflow, reviewed), true, "exact commit match");
+  git(repo, "update-ref", "refs/remotes/origin/dev", advanced);
+  assert.equal(await verifyProtocolRevision(workflow, reviewed), true, "baseline advanced, protocol blob unchanged");
+  git(repo, "update-ref", "refs/remotes/origin/dev", drifted);
+  assert.equal(await verifyProtocolRevision(workflow, reviewed), false, "protocol blob changed");
+  assert.equal(await verifyProtocolRevision(workflow, drifted), true, "a frozen revision equal to the remote baseline still matches");
+  assert.equal(await verifyProtocolRevision(workflow, "e".repeat(40)), false, "unknown commit fails closed");
+  assert.equal(await verifyProtocolRevision(workflow, "E".repeat(40)), false, "malformed revision fails closed");
+  assert.equal(await verifyProtocolRevision({ ...workflow, botProtocolPath: "missing.md" }, reviewed), false, "missing protocol path fails closed");
+  assert.equal(await verifyProtocolRevision({ ...workflow, baseBranch: "main" }, reviewed), false, "missing remote baseline fails closed");
+  assert.equal(await verifyProtocolRevision({ ...workflow, baseBranch: undefined }, reviewed), false, "no baseline fails closed");
+  assert.equal(await verifyProtocolRevision({ ...workflow, botProtocolPath: undefined }, reviewed), false, "no protocol path fails closed");
+  assert.equal(await verifyProtocolRevision({ ...workflow, baseBranch: "dev.lock" }, reviewed), false, "invalid branch fails closed");
+  // A revision that exists in the repository still fails closed when its protocol blob differs.
+  assert.equal(await verifyProtocolRevision(workflow, advanced), false);
 });

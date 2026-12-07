@@ -220,6 +220,8 @@
 
 矩阵派发冻结 `matchKind: "matrix"`、命中行 `issueType` 和列 `issueStage`。回退行选出 `CONSULT` 或 `EXEC` 时冻结 `matchKind: "fallback"`、`issueType: null`、有效配置列 `issueStage` 和原因 `fallbackReason`，使用动作的默认描述。生成信封时确认配置摘要、动作及描述与实际选中的矩阵或回退单元一致。回退 `EXEC` 同样适用写入门。 [信封约定](control-execution-protocol.md#dispatch-envelope-v1)
 
+可选的 `issue.contractNamespace` 是工单契约头的命名空间标识，须匹配 `^[a-z][a-z0-9-]*$`。配置后只接受 `<!-- <namespace>-contract:v1` 作为契约头，且只统计 `<!-- <namespace>-contract:` 注释判断重复头；其他命名空间的注释不参与校验。错误命名空间、同命名空间重复头、字段格式错误或缺少必填字段一律判为无有效契约头，不冻结 `contractHash`，读取规则与目标仓 `tools/ticket.py` 一致。省略时沿用通用契约头，接受任意小写短横线前缀，供既有工作流继续使用。 [契约头读取](control-execution-protocol.md#discord-工单查询)
+
 GitHub 对话工具复用 `issue.stageSource.field` 作为仓库的组织阶段字段。`get_issue` 和 `list_issues` 在当前回合的授权仓库范围内读取该字段。调用 `list_issues` 时可传 `stage` 精确筛选当前页，也可将 `includeStage` 设为 `false` 跳过阶段读取。传入 `stage` 时须保留阶段读取。 [对话只读工具](system-architecture.md#只读历史检索与控制面工具)
 
 回源失败进入待重试的收件记录。处理 GitHub 不发独立 webhook 的字段变更时，控制面通过配置指定的 `reconcileSeconds` 周期性回读已知开放 Issue，对已验证的状态变化产生本机事件，复用订阅优先和语义去重。首次建立基线与重启恢复使用持久 Issue 状态快照，重启时不重复派发既有状态。
@@ -232,7 +234,7 @@ GitHub webhook 的 Issue 矩阵负责选择路由。执行端须独立回源确�
 
 可选的 `baseBranch` 是受信 `repoRoot` 的 `origin` 上的 Git 短分支名，例如 `dev` 或 `release/2026.12`。配置载入与工作树准备时均校验分支名。创建事务工作树前，控制面对该分支执行非交互式 `git fetch --no-tags`，将其同步到对应的 `origin` 跟踪引用并解析为 40 位提交 SHA，再将该 SHA 传给 Worktrunk。同步保全 `repoRoot` 的当前分支、暂存区和工作区。抓取或 SHA 解析失败时，事务停靠于 `worktree_unavailable`。省略 `baseBranch` 时以本地 `HEAD` 创建事务工作树。恢复时继续使用既有工作树。 [工作树隔离](control-execution-protocol.md#lead-启动领域挂载与-worktree-隔离)
 
-`botProtocolPath` 是可选的仓库相对路径，例如 `.agents/skills/example-domain/bot-protocol.md`。配置后须同时指定 `baseBranch`。拒绝绝对路径、空路径段、`.`、`..`、反斜线及控制字符，运行时仅从 `origin/<baseBranch>` 的常规 Git blob 加载。省略时继续支持该仓的既有事件工作流。受信协议是对话派发冻结 `protocolRevision` 的前提。 [仓内 Bot 协议](control-execution-protocol.md#仓内-bot-协议)
+`botProtocolPath` 是可选的仓库相对路径，例如 `.agents/skills/example-domain/bot-protocol.md`。配置后须同时指定 `baseBranch`。拒绝绝对路径、空路径段、`.`、`..`、反斜线及控制字符，运行时仅从 `origin/<baseBranch>` 的常规 Git blob 加载。省略时继续支持该仓的既有事件工作流。受信协议是对话派发冻结 `protocolRevision` 的前提。冻结后创建或恢复事务工作树前，控制面对比 `refs/remotes/origin/<baseBranch>`：同一提交直接推进；基线已前进时比较两边 `<botProtocolPath>` 的 blob OID，协议正文未变则继续，已变或无法核实则以 `waiting-human` 和 `protocol_revision_drifted` 停靠并等待重新授权。 [仓内 Bot 协议](control-execution-protocol.md#仓内-bot-协议)
 
 `allowedIssueTargetRepos` 是可选的 `owner/repo` 字符串数组。省略时运行时使用 `[workflow.repository]`。比较时使用 GitHub 规范仓标识，空数组表示该工作流没有可建单目标。取值用于校验 `scope: "issue-create"` 的目标仓，跨仓转派同样须满足原工作流白名单。 [对话派发与审批门禁](control-execution-protocol.md#对话派发与审批门禁)
 
@@ -281,6 +283,7 @@ GitHub webhook 的 Issue 矩阵负责选择路由。执行端须独立回源确�
       "required": ["primaryLabelPattern", "stageSource", "stageKeys", "emptyStageKey", "matrix", "fallback", "overrides"],
       "properties": {
         "primaryLabelPattern": {"$ref": "#/$defs/text"},
+        "contractNamespace": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"},
         "stageSource": {
           "type": "object", "additionalProperties": false, "required": ["kind", "field", "reconcileSeconds"],
           "properties": {
@@ -337,6 +340,7 @@ GitHub webhook 的 Issue 矩阵负责选择路由。执行端须独立回源确�
   },
   "issue": {
     "primaryLabelPattern": "^type:",
+    "contractNamespace": "dwbonk",
     "stageSource": {"kind": "github-organization-issue-field", "field": "stage", "reconcileSeconds": 300},
     "stageKeys": ["(空)", "draft", "ready", "in-progress", "in-review", "acceptance", "done", "dropped"],
     "emptyStageKey": "(空)",

@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { Workflow } from "./event_router.ts";
-import { isGitBranchName, trustedPath } from "./native_config.ts";
+import { isBotProtocolPath, isGitBranchName, trustedPath } from "./native_config.ts";
 
 export type WorktreeCleanupResult = { status: "removed" } | { status: "blocked"; reason: string } | { status: "unavailable"; reason?: string };
 
@@ -119,6 +119,9 @@ const blockedReasons = ["invalid_base_branch", "main_worktree", "unmanaged_workt
   "locked_worktree", "branch_in_use", "unpushed_commits", "worktree_submodules", "workflow_missing"] as const;
 export const worktreeCleanupBlockReasons: ReadonlySet<string> = new Set(blockedReasons);
 
+// A drifted protocol revision is a wait-for-human blocker, not a worktree cleanup reason.
+export const protocolRevisionDriftReason = "protocol_revision_drifted";
+
 class CleanupBlocked extends Error {
   readonly reason: (typeof blockedReasons)[number];
   constructor(reason: (typeof blockedReasons)[number]) {
@@ -130,6 +133,42 @@ class WorktrunkUnavailable extends Error {}
 
 const gitHooksDisabled = ["-c", "core.hooksPath=/dev/null"];
 const cleanupGitSettings = ["--no-replace-objects", "-c", "core.fsmonitor=false"];
+const blobId = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+
+function resolvedObjectId(output: string) {
+  const oid = output.trimEnd();
+  return /^[a-f0-9]{40}$/.test(oid) ? oid : undefined;
+}
+
+/**
+ * Fail-closed guard for a frozen `discord_request` protocol revision. The transaction may proceed
+ * only when the remote baseline still is that commit, or when a newer baseline left the protocol
+ * blob untouched. Any unreadable ref, missing commit or missing blob is reported as drift.
+ */
+export async function verifyProtocolRevision(workflow: Workflow, protocolRevision: string,
+  signal?: AbortSignal): Promise<boolean> {
+  const { baseBranch, botProtocolPath } = workflow;
+  if (baseBranch === undefined || botProtocolPath === undefined ||
+    !isGitBranchName(baseBranch) || !isBotProtocolPath(botProtocolPath) || !/^[a-f0-9]{40}$/.test(protocolRevision)) return false;
+  const repo = workflow.repoRoot;
+  const read = async (...args: string[]) =>
+    (await exec("git", [...gitHooksDisabled, ...cleanupGitSettings, ...args], { cwd: repo, env: gitEnv(), timeout: 30_000, signal })).stdout;
+  const commit = async (revision: string) => resolvedObjectId(await read("rev-parse", "--verify", "--end-of-options", `${revision}^{commit}`));
+  const blob = async (revision: string) => {
+    const oid = (await read("rev-parse", "--verify", "--end-of-options", `${revision}:${botProtocolPath}`)).trimEnd();
+    return blobId.test(oid) ? oid : undefined;
+  };
+  try {
+    const baseline = await commit(`refs/remotes/origin/${baseBranch}`);
+    if (baseline === undefined || await commit(protocolRevision) === undefined) return false;
+    if (baseline === protocolRevision) return true;
+    const [frozen, current] = await Promise.all([blob(protocolRevision), blob(baseline)]);
+    return frozen !== undefined && frozen === current;
+  } catch {
+    signal?.throwIfAborted();
+    return false;
+  }
+}
 
 function scanGit(cwd: string, args: string[], inspect: (chunk: string) => boolean, signal?: AbortSignal): Promise<boolean> {
   return new Promise((resolve, reject) => {

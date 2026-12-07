@@ -18,6 +18,7 @@
   },
   "issue": {
     "primaryLabelPattern": "^type:",
+    "contractNamespace": "dwbonk",
     "stageSource": {"kind": "github-organization-issue-field", "field": "stage", "reconcileSeconds": 300},
     "stageKeys": ["(空)", "draft", "ready", "in-progress", "in-review", "acceptance", "done", "dropped"],
     "emptyStageKey": "(空)",

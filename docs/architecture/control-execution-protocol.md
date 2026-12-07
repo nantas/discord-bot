@@ -8,6 +8,8 @@
 
 控制面只对配置中的 `botProtocolPath` 执行受限的 `git show origin/<baseBranch>:<botProtocolPath>`，按已解析的远端基线提交缓存协议正文及 `protocolRevision`。受信远端分支同步后，刷新缓存供新回合使用。协议路径和基线来自已校验的仓配置。仅将当前频道 `allowedRepos` 的受信协议用于回合投影，禁止从本地工作区、外部 PR 或用户提供的引用加载。固定加载器不向模型提供通用 Git 或文件读取能力。 [配置约定](workflow-config-schema.md#单仓工作流-schema)
 
+创建或恢复事务工作树前，控制面核对 `discord_request` 信封冻结的 `protocolRevision`。仅当信封带 40 位 `protocolRevision` 且工作流同时配置 `baseBranch` 与 `botProtocolPath` 时启用该核查，GitHub 事件与未配置协议的对话派发不受影响。`refs/remotes/origin/<baseBranch>` 已解析为同一提交时直接推进。远端基线已前进时，比较 `<protocolRevision>:<botProtocolPath>` 与 `<origin/<baseBranch>>:<botProtocolPath>` 的 Git blob OID：协议正文未变化则继续，已变化或无法核实（`protocolRevision` 不是仓内可解析的提交，或路径取不到 blob）时一律 fail closed，事务停靠为 `waiting-human`，原因 `protocol_revision_drifted`。停靠不带当次交接，卡片只显示该原因并要求重新授权；重新推进仍会按冻结的 `protocolRevision` 重跑本核查。 [#77](https://github.com/nantas/discord-bot/issues/77)
+
 ## Dispatch Envelope v1
 
 控制面在派发前保存信封，以短期事务能力凭据启动配置指定的受信入口。事件原文、仓库内容和人类评论均作为数据。工作目录、宿主入口 Skill、受信仓路径 `repoRoot`、可选远端基线 `baseBranch` 和可用角色由校验后的本地配置确定。身份和授权以本机持久记录及 GitHub 回读为准。信封无凭据，回调身份通过受控进程环境交付。
@@ -188,7 +190,7 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 
 完成回调提交同一批准目标仓的 Issue URL（`https://github.com/owner/repo/issues/123`）时，控制面把该事务、Issue 编号、批准 ID 和时间写入 `issue_origin_links`，可按事务或 Issue 反查。控制面优先按 `work:<transactionId>:issue-create:<approvalId>` 已结算副作用收据精确绑定批准与 Issue。收据的规范 URL 须属于批准的目标仓，且出现在完成交接证据中。同仓仍有且仅有一个未匹配的候选编号时，对没有对应建单收据的有效批准按最新到最旧回退匹配。旧草案被新草案替换或 runner 换代时，原写入授权失效。原会话已经持久确认收到批准决定时，该收据仍可用于来源关联。证据应只包含一个可归属的目标 Issue URL，原事务的 GitHub Issue 不计入候选。该索引记录 Agent 回报的证据，无需 GitHub 对象订阅。
 
-`ISSUE_CREATE` 的完成交接须携带按来源索引的同一规则匹配已消费批准收据的唯一 `https://github.com/<owner>/<repo>/issues/<number>`。收到 Discord 呈现回执且持久化卡片时，控制面为该消息登记规范仓名和 Issue 编号。Reply 根据实际频道和消息 ID 读取映射，校验新建 Issue 所属仓仍在当前频道 `allowedRepos` 内。对话在处理明确的补充或修订请求时使用该仓和编号，工具层复核 Reply 目标与派发参数。 [#53](https://github.com/nantas/discord-bot/issues/53)
+`ISSUE_CREATE` 的完成交接须携带按来源索引的同一规则匹配已消费批准收据的唯一 `https://github.com/<owner>/<repo>/issues/<number>`。该唯一归属 URL 只适用于获批并实际建单的终态；人类 `reject` 时原会话跳过建单，以 `completed` 交回已有的主任务结果，完成交接不带新建 Issue URL，控制面也不为此登记 `issue_origin_links`。目标仓 `ticket.py create` 写入 `type:<kind>` 与 `stage=draft`，草案须先对齐目标仓规则，`create --dry-run` 的输出与获批正文一致。收到 Discord 呈现回执且持久化卡片时，控制面为该消息登记规范仓名和 Issue 编号。Reply 根据实际频道和消息 ID 读取映射，校验新建 Issue 所属仓仍在当前频道 `allowedRepos` 内。对话在处理明确的补充或修订请求时使用该仓和编号，工具层复核 Reply 目标与派发参数。 [#53](https://github.com/nantas/discord-bot/issues/53)
 
 带 Issue 编号的 `EXEC` 在一次 SQLite 提交中检查同仓、同编号的未完成非 `CONSULT` 事务并登记结果。命中时返回目标事务 ID 和 `EXEC` 动作，优先汇入已有 `EXEC`，由目标事务的主会话接收。审批组成员的补充直接入持久投递队列。其他成员收到绑定该目标事务、代际及补充范围的橙卡，仅显式批准才入队。单条补充审批独立于原事务当前阶段的审批。原事务完成或换代会使尚待批准的提案失效。如果目标事务还在等待首次派发审批，控制面返回可重试错误 `issue_dispatch_pending_approval`，补充请求可在原审批处理后重新提交。未命中时沿表中的 `EXEC` 门禁派发目标仓 Lead。随后到达的同 Issue GitHub `EXEC` 路由保留待处理状态，在 Discord 事务结束后按实时对象重新校验。
 
@@ -201,6 +203,8 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 派发和查询共用同一契约头读取规则。唯一的 v1 契约头须在正文顶部，前面可有空行、成对的 `pi-agent-turn` 与 `pi-provenance` 来源标记，以及紧随来源标记的授权引用横幅。来源注释内可有普通尖括号，闭合符须位于行尾且内容中不得有注释界符。扫描整篇正文时跳过行内代码、围栏及缩进代码块，包括引用块内的代码。正文或引用中出现第二个契约头时省略 `contractHash`。
 
 契约头可用 `<!-- contract:v1`，也可在 `contract` 前加小写短横线标识作为前缀。开头、字段和闭合行均从行首开始，每个字段用冒号加一个空格分隔。`kind` 是小写标识，须以字母开头，其余字符可用小写字母、数字或短横线。`base_sha` 与 `contract_hash` 分别为 40 位和 64 位小写十六进制。可选 `source_ref` 非空且独占一行，允许普通尖括号，禁止 `<!--` 和 `-->`。字段顺序不限，重复或未知字段会使契约头无效。控制面读取声明的哈希，执行端按目标仓协议回源重算。
+
+单仓工作流配置 `issue.contractNamespace` 后按该命名空间收紧规则：只接受 `<!-- <namespace>-contract:v1` 作为契约头，且只统计 `<!-- <namespace>-contract:` 注释判断重复头。其他命名空间的注释既不作为契约头，也不参与重复检测，因此正文里另有一条 `<!-- another-contract:v1 … -->` 注释不会让有效的 `<namespace>-contract:v1` 失效。错误命名空间、同一命名空间的第二个契约头（含 `v2` 等变体）、字段格式错误或缺少必填字段时一律视为无有效契约头，不冻结 `contractHash`。省略 `contractNamespace` 时沿用上述通用规则。该规则与目标仓 `tools/ticket.py` 的 `read_header` 保持一致。 [#77](https://github.com/nantas/discord-bot/issues/77)
 
 ## 通用人机交接数据结构（`Handoff` v1.1）
 
@@ -257,7 +261,7 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 
 - `options` 中的 `id` 在同一 `Handoff` 内须唯一；`gate` 与 `replyHint` 为业务仓自由文本，控制面不做枚举限制。
 - 需要人类通过本机接口回流决议以唤醒当前事务继续时，随 `POST /v1/callbacks/approvals` 提交 `handoff`（事务进入 `waiting-approval`）。
-- 不阻塞等待本机接口回流时（事务保持 `running` 订阅外部事件，或提交 `completed` 结束释放终端），随 `POST /v1/callbacks/phase` 提交 `handoff`；未携带 `handoff` 的中间进度不向 Discord 发消息。
+- 不阻塞等待本机接口回流时，随 `POST /v1/callbacks/phase` 提交 `handoff`；未携带 `handoff` 的中间进度不向 Discord 发消息。需要等待已订阅的外部事件时，在同一回调显式提交 `status: "waiting-external"`：控制面释放执行槽并停靠 runner（保留 Pi 会话、工作树与订阅），订阅命中后按原事务恢复并继续。提交 `completed` 结束事务并释放终端。
 - Discord 不转发 Lead 终端输出或 stdout。`CONSULT` 完成时，`handoff.summary` 写直接答案和分项发现，`handoff.evidence[].detail` 写支持结论的关键证据。交接内容须自包含，避免「见最终回复」或「见终端输出」等空引用。
 - 旧工作仓继续提交 v1 数据。采用 v1.1 的工作仓可用 `headline` 写一句结论，用 `nextStep` 说明接手人要做什么，将前置条件放入 `blockedBy`。需要实际操作时给出 `intent: "action"`，工作暂缓时给出 `"deferred"`，纯告知可用 `"info"`。证据与命令保留在 `summary` 或 `evidence`。
 

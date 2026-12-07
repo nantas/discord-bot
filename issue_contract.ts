@@ -1,8 +1,23 @@
-const header = /<!-- (?:[a-z][a-z0-9-]*-)?contract:v1\b/;
-const blockHeader = new RegExp(`^ {0,3}${header.source}`);
 const banner = /^> (?:🛡️ \*\*\[Human-Authorized Agent Action\]\*\*|🤖 \*\*\[Autonomous Bot Action\]\*\*)/;
 
-function hasBareContractHeader(text: string) {
+export type IssueContractOptions = { namespace?: string };
+
+// A configured namespace mirrors the target repo tool: only its own markers open a contract and
+// only its own markers count as duplicates. Without a namespace the historical generic header
+// stays accepted so existing workflows keep working.
+type ContractPattern = { header: RegExp; duplicate: RegExp };
+
+function contractPattern(namespace: string | undefined): ContractPattern | undefined {
+  if (namespace === undefined) {
+    const header = /<!-- (?:[a-z][a-z0-9-]*-)?contract:v1\b/;
+    return { header, duplicate: header };
+  }
+  // Reject anything that cannot be written verbatim into a regex or an HTML comment.
+  if (!/^[a-z][a-z0-9-]*$/.test(namespace)) return;
+  return { header: new RegExp(`<!-- ${namespace}-contract:v1\\b`), duplicate: new RegExp(`<!-- ${namespace}-contract:`) };
+}
+
+function hasBareContractHeader(text: string, header: RegExp, blockHeader: RegExp) {
   if (!header.test(text)) return false;
   const ticks = [...text.matchAll(/`+/g)].map(match => {
     let before = match.index;
@@ -28,14 +43,16 @@ function hasBareContractHeader(text: string) {
   return header.test(text.slice(start));
 }
 
-function hasDuplicateHeader(lines: string[], firstLine: number) {
+function hasDuplicateHeader(lines: string[], firstLine: number, { duplicate: header }: ContractPattern) {
+  const blockHeader = new RegExp(`^ {0,3}${header.source}`);
+  const bare = (text: string) => hasBareContractHeader(text, header, blockHeader);
   let fence: { marker: string; depth: number } | undefined;
   let paragraphDepth = 0;
   const paragraph: string[] = [];
   const flush = () => {
-    const duplicate = hasBareContractHeader(paragraph.join("\n"));
+    const found = bare(paragraph.join("\n"));
     paragraph.length = 0;
-    return duplicate;
+    return found;
   };
   for (let index = firstLine; index < lines.length; index++) {
     const prefix = /^(?: {0,3}> ?)*/.exec(lines[index])![0];
@@ -62,7 +79,7 @@ function hasDuplicateHeader(lines: string[], firstLine: number) {
     if (/^(?: {4}| {0,3}\t)/.test(line) && paragraph.length === 0) continue;
     if (blockHeader.test(line)) return true;
     if (/^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:[-*_][ \t]*){3,}$)/.test(line)) {
-      if (flush() || hasBareContractHeader(line)) return true;
+      if (flush() || bare(line)) return true;
       continue;
     }
     if (paragraph.length === 0) paragraphDepth = depth;
@@ -71,8 +88,10 @@ function hasDuplicateHeader(lines: string[], firstLine: number) {
   return flush();
 }
 
-export function readIssueContractHash(body: unknown): string | undefined {
+export function readIssueContractHash(body: unknown, { namespace }: IssueContractOptions = {}): string | undefined {
   if (typeof body !== "string") return;
+  const pattern = contractPattern(namespace);
+  if (!pattern) return;
   const lines = body.split(/\r\n?|\n/);
   let index = 0;
   const skipBlankLines = () => {
@@ -92,7 +111,7 @@ export function readIssueContractHash(body: unknown): string | undefined {
     }
   }
   const opening = lines[index];
-  if (!opening || header.exec(opening)?.[0] !== opening) return;
+  if (!opening || pattern.header.exec(opening)?.[0] !== opening) return;
 
   const fields = new Map<string, string>();
   for (index++; index < lines.length && !/^-->[ \t]*$/.test(lines[index]); index++) {
@@ -107,5 +126,5 @@ export function readIssueContractHash(body: unknown): string | undefined {
   const hash = fields.get("contract_hash");
   if (!hash || !/^[a-f0-9]{64}$/.test(hash)) return;
 
-  return hasDuplicateHeader(lines, index + 1) ? undefined : hash;
+  return hasDuplicateHeader(lines, index + 1, pattern) ? undefined : hash;
 }

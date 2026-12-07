@@ -411,7 +411,7 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
     if (issue.type != null && typeof type !== "string") throw new Error("invalid_github_issue_type");
     const fields = readIssueFields ? await readIssueFields(ref, workflow.issue.stageSource, signal) :
       { stage: await readStage(issuePath, workflow.issue.stageSource.field, signal) };
-    const contractHash = readIssueContractHash(issue.body);
+    const contractHash = readIssueContractHash(issue.body, { namespace: workflow.issue.contractNamespace });
     return { kind, title: textOrNull(issue.title), state: issue.state, labels, closedAt: typeof issue.closed_at === "string" ? issue.closed_at : null,
       issueType: typeof type === "string" ? type : null, ...fields, updatedAt: issue.updated_at,
       ...(contractHash !== undefined && { contractHash }),

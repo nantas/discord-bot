@@ -8,7 +8,7 @@ import { GitHubObjectUnavailable, type ReadApprovalLifecycle, type ReadApprovalR
 import { isGitHubRef, isStale, stableKey, validDiscordDispatch, type DiscordDispatchEnvelope, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
 import type { Delivery, RouteIntent, Target } from "./event_store.ts";
 import { type NativeConfig } from "./native_config.ts";
-import { gitWorktrees, worktreeCleanupBlockReasons, type WorktreeCleanupResult, type WorktreeProvider } from "./durable_worktree.ts";
+import { gitWorktrees, protocolRevisionDriftReason, verifyProtocolRevision, worktreeCleanupBlockReasons, type WorktreeCleanupResult, type WorktreeProvider } from "./durable_worktree.ts";
 import type { EventPointer } from "./relay/pointer.ts";
 import { parentHandoffContext, piSessionUnrecoverableExit, runnerName, type DurableRunner, type RunnerInventory } from "./durable_runner.ts";
 import { evaluateRunnerLifecycle, planAdmitQueue, type QueueCandidate, type RunnerObservation } from "./durable_lifecycle.ts";
@@ -37,6 +37,7 @@ export class DurableRuntime {
   private readonly owner: string;
   private readonly runner: DurableRunner;
   private readonly worktrees: WorktreeProvider;
+  private readonly protocolGuard: (workflow: Workflow, protocolRevision: string, signal?: AbortSignal) => Promise<boolean>;
   private readonly readObject: ReadObject;
   private readonly readRepositoryId?: (workflow: Workflow, signal?: AbortSignal) => Promise<number>;
   private readonly readReview: ReadGitHubReview;
@@ -60,7 +61,7 @@ export class DurableRuntime {
   private readonly sending = new Set<string>();
   private readonly stepping = new Set<string>();
 
-  constructor({ bus, config, runner, readObject, readRepositoryId, readReview, readApprovalReviews, readPublishedReview, reconcileReviewPublication, readLifecycle, readRelated, presentation, callbackUrl, store, owner, worktrees, secrets = () => undefined }: {
+  constructor({ bus, config, runner, readObject, readRepositoryId, readReview, readApprovalReviews, readPublishedReview, reconcileReviewPublication, readLifecycle, readRelated, presentation, callbackUrl, store, owner, worktrees, secrets = () => undefined, protocolGuard = verifyProtocolRevision }: {
     bus: EventBus; config: NativeConfig; runner: DurableRunner; readObject: ReadObject; readReview: ReadGitHubReview;
     readApprovalReviews?: ReadApprovalReviews;
     readRepositoryId?: DurableRuntime["readRepositoryId"];
@@ -68,12 +69,14 @@ export class DurableRuntime {
     reconcileReviewPublication: ReconcileReviewPublication;
     presentation: DurablePresentation;
     callbackUrl?: string; store?: DurableStore; owner?: string; worktrees?: WorktreeProvider; secrets?: BucketSecrets;
+    protocolGuard?: DurableRuntime["protocolGuard"];
   }) {
     this.owner = owner ?? randomUUID();
     this.bus = bus;
     this.config = config;
     this.runner = runner;
     this.worktrees = worktrees ?? gitWorktrees(config.trustedRoots);
+    this.protocolGuard = protocolGuard;
     this.readObject = readObject;
     this.readRepositoryId = readRepositoryId;
     this.readReview = readReview;
@@ -595,12 +598,29 @@ export class DurableRuntime {
 
   private async checkWorktree(tx: Transaction, workflow: Workflow, create: boolean, signal?: AbortSignal) {
     try {
+      if (await this.protocolDrifted(tx, workflow, signal)) {
+        this.halt(tx, protocolRevisionDriftReason);
+        return false;
+      }
       await this.worktrees.ensure(workflow, tx.transactionId, tx.workspace, create, signal);
       return true;
     } catch (error) {
       if (signal?.aborted) throw error;
       this.halt(tx, "worktree_unavailable");
       return false;
+    }
+  }
+
+  // Only conversation dispatch freezes a protocol revision, and only a workflow with a remote
+  // baseline and a protocol path can re-verify it. Every unreadable result keeps the transaction parked.
+  private async protocolDrifted(tx: Transaction, workflow: Workflow, signal?: AbortSignal) {
+    const { object } = tx.envelope;
+    if (object.kind !== "discord_request" || workflow.baseBranch === undefined || workflow.botProtocolPath === undefined) return false;
+    try {
+      return !await this.protocolGuard(workflow, object.protocolRevision, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return true;
     }
   }
 

@@ -58,6 +58,17 @@ test("the checked-in deployment workflow matches the documented example and load
 
   writeFileSync(f.sandboxPath, JSON.stringify({ ...f.sandbox, baseBranch: "release.lock/dev" }));
   assert.throws(() => readNativeConfig(f.path), /仓库配置\[1\]\.baseBranch/);
+
+  writeFileSync(f.sandboxPath, JSON.stringify(f.sandbox));
+  assert.equal(readNativeConfig(f.path).workflows.get(primaryRepo.fullName)?.issue.contractNamespace, "dwbonk");
+  writeFileSync(f.sandboxPath, JSON.stringify({ ...f.sandbox, issue: { ...f.sandbox.issue, contractNamespace: "Sandbox" } }));
+  assert.throws(() => readNativeConfig(f.path), /仓库配置\[1\]\.issue\.contractNamespace/);
+  for (const contractNamespace of ["", "sandbox contract", "sandbox_contract", "-sandbox"]) {
+    writeFileSync(f.sandboxPath, JSON.stringify({ ...f.sandbox, issue: { ...f.sandbox.issue, contractNamespace } }));
+    assert.throws(() => readNativeConfig(f.path), /仓库配置\[1\]\.issue\.contractNamespace/);
+  }
+  writeFileSync(f.sandboxPath, JSON.stringify({ ...f.sandbox, issue: { ...f.sandbox.issue, contractNamespace: "sandbox-team" } }));
+  assert.equal(readNativeConfig(f.path).workflows.get(sandboxRepo.fullName)?.issue.contractNamespace, "sandbox-team");
 });
 
 test("all 48 checked-in Issue matrix cells return the documented action, route coordinates and description", (context) => {

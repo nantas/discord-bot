@@ -62,6 +62,7 @@ export function noticeDisposition(kind: HumanNotice["kind"], handoff?: Handoff, 
 const reasons: Record<string, string> = {
   workflow_binding_changed: "工作流绑定已变更。请核对事务对应的仓库和工作流配置，再重试。",
   worktree_unavailable: "事务的工作目录无法打开。请检查该目录是否在允许的位置，并核对远端分支和访问权限，然后重试。",
+  protocol_revision_drifted: "受信协议在冻结后已随远端基线变化，事务已停。请核对目标仓协议变更，重新授权后再继续。",
   runner_circuit_open: "后台处理进程已连续退出。请检查日志并修复退出原因，再恢复事务。",
   hc_unavailable: "无法连接 Herdr。请确认本机 Herdr 服务和登录会话可用，再恢复事务。",
   runner_launch_unknown: "后台处理进程启动结果待核实。请核对原终端与启动记录，再决定是否重试。",
@@ -96,6 +97,7 @@ export function consultFailureSummary(reason: string) {
   // Confirmed failures are safe to retry. Unknown outcomes require receipts first.
   const confirmed: Record<string, string> = {
     worktree_unavailable: "事务工作树不可用。检查允许的工作目录、远端分支和访问权限后可以重试。",
+    protocol_revision_drifted: "受信协议已随远端基线变化。核对目标仓协议并重新授权后可以重试。",
     runner_crash_limit: "后台处理进程连续退出。检查日志处理退出原因后可以重试。",
     runner_circuit_open: "后台处理进程连续退出，已停止自动重试。检查日志后可以重试。",
     runner_exited: "咨询进程在提交结果前退出。请检查日志。",
