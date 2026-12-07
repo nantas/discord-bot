@@ -687,6 +687,104 @@ test("observe removes entire header-bearing fields, including double-encoded JSO
   assert.equal(requests[0].phase, "[REDACTED]");
 });
 
+test("observe reconciles the expected event chain and fails closed on every unmet expectation", { timeout: 15_000 }, async context => {
+  const issueUrl = "https://github.com/fixture/repo/issues/7";
+  const row = { transactionId: "tx-chain", objectKind: "discord_request", ref: "chain", updatedAt: recent,
+    repository: "fixture/repo", approvalCount: 1, status: "completed", phase: "completed", version: 5 };
+  const evidence = () => ({ transaction: { ...row, shortId: "chain", envelope: { action: "ISSUE_CREATE", object: source } },
+    latestWorkerSummary: null, latestDiscordUrl: discord(11), presentationReceiptCount: 1, latestPresentationStatus: "completed",
+    runnerExits: [], nextCursor: null, items: [
+      { kind: "approval", content: { approvalId: "approval-1", scope: "issue-create", status: "approved",
+        receipt: { status: "approved", decision: "approve" } } },
+      { kind: "approvalAudit", content: { approvalId: "approval-1", outcome: "accepted", createdAt: recent } },
+      { kind: "callback", content: { receipt: { status: "completed", summary: "Created the GitHub issue: " + issueUrl } } },
+    ] });
+  let detail: object = evidence();
+  let available = true;
+  const baseUrl = await loopback(context, (req, res) => {
+    if (req.url === "/v1/view/snapshot") return json(res, { dialogueBuckets: [], transactions: [row] });
+    if (req.url === "/v1/view/transactions/chain/evidence" && available) return json(res, detail);
+    res.writeHead(404).end();
+  });
+  // No expectations keep the previous report shape and exit code.
+  const plainCli = await main(["observe", "--base-url", baseUrl, "--since", recent]);
+  assert.equal(plainCli.code, 0, plainCli.output);
+  assert.deepEqual(JSON.parse(plainCli.output).reconciliation, { checked: 0, passed: true, failures: [] });
+
+  const full = await observe({ since: recent, baseUrl, expectAction: ["ISSUE_CREATE"], expectMinTx: 1,
+    expectSourceMessage: discord(11), expectApproval: ["issue-create:approved", "issue-create"], expectCreatedIssue: true,
+    expectPresentation: true, expectNoDrift: true, expectNoRunnerCrash: true });
+  assert.deepEqual(full.reconciliation, { checked: 9, passed: true, failures: [] });
+  assert.deepEqual(full.discordRequests[0].runnerExits, []);
+  assert.equal(full.discordRequests[0].presentationReceiptCount, 1);
+  assert.equal(full.discordRequests[0].latestPresentationStatus, "completed");
+  const completeCli = await main(["observe", "--base-url", baseUrl, "--since", recent, "--expect-action", "issue_create",
+    "--expect-min-tx", "1", "--expect-source-message", discord(11), "--expect-approval", "issue-create:approved,issue-create",
+    "--expect-created-issue", "--expect-presentation", "--expect-no-drift", "--expect-no-runner-crash"]);
+  assert.equal(completeCli.code, 0, completeCli.output);
+  const completePayload = JSON.parse(completeCli.output);
+  assert.equal(completePayload.ok, true);
+  assert.deepEqual(completePayload.reconciliation, { checked: 9, passed: true, failures: [] });
+  assert.match(observeMarkdown(full), /Reconciliation: passed \(9 checks\)/);
+
+  const missing = await observe({ since: recent, baseUrl, expectAction: ["CONSULT", "EXEC"], expectMinTx: 3,
+    expectSourceMessage: discord(12), expectApproval: ["work:approved"] });
+  assert.deepEqual(missing.reconciliation.failures.map((failure: { check: string; note: string }) => [failure.check, failure.note]), [
+    ["expectAction", "no matched transaction ran CONSULT in the window."],
+    ["expectAction", "no matched transaction ran EXEC in the window."],
+    ["expectMinTx", "matched 1 transaction(s) but expected at least 3."],
+    ["expectSourceMessage", "no matched transaction used the expected source message."],
+    ["expectApproval", "no matched transaction recorded approval work:approved."],
+  ]);
+  assert.equal(missing.reconciliation.checked, 5);
+  const missingCli = await main(["observe", "--base-url", baseUrl, "--since", recent, "--expect-min-tx", "2"]);
+  assert.equal(missingCli.code, 1);
+  const missingPayload = JSON.parse(missingCli.output);
+  assert.equal(missingPayload.ok, false);
+  assert.deepEqual(missingPayload.reconciliation.failures.map((failure: { check: string }) => failure.check), ["expectMinTx"]);
+
+  detail = { ...evidence(), latestDiscordUrl: null, presentationReceiptCount: 0, latestPresentationStatus: null,
+    items: [{ kind: "approval", content: { approvalId: "approval-1", scope: "issue-create", status: "approved" } }] };
+  const bare = await main(["observe", "--base-url", baseUrl, "--expect-created-issue", "--expect-presentation"]);
+  assert.equal(bare.code, 1);
+  assert.deepEqual(JSON.parse(bare.output).reconciliation.failures.map((failure: { check: string }) => failure.check),
+    ["expectCreatedIssue", "expectPresentation"]);
+  assert.match(observeMarkdown(JSON.parse(bare.output)), /### Reconciliation failures/);
+  // A completed presentation receipt satisfies the check even when no message URL is projected.
+  detail = { ...evidence(), latestDiscordUrl: null, latestPresentationStatus: "completed" };
+  assert.equal((await observe({ since: recent, baseUrl, expectPresentation: true })).reconciliation.passed, true);
+
+  detail = { ...evidence(), latestDiscordUrl: discord(12) };
+  const drifted = await main(["observe", "--base-url", baseUrl, "--since", recent, "--strict"]);
+  assert.equal(drifted.code, 1);
+  const driftedPayload = JSON.parse(drifted.output);
+  assert.deepEqual(driftedPayload.reconciliation.failures.map((failure: { check: string }) => failure.check),
+    ["expectNoDrift"]);
+  assert.equal(driftedPayload.reconciliation.checked, 3);
+
+  detail = { ...evidence(), runnerExits: [{ exitCode: 66, generation: 1, version: 3, consecutiveCrashes: 2, recordedAt: Date.parse(recent) }] };
+  const crashed = await observe({ since: recent, baseUrl, expectNoRunnerCrash: true });
+  assert.deepEqual(crashed.discordRequests[0].runnerExits,
+    [{ exitCode: 66, generation: 1, version: 3, consecutiveCrashes: 2, recordedAt: Date.parse(recent) }]);
+  assert.deepEqual(crashed.reconciliation, { checked: 1, passed: false,
+    failures: [{ check: "expectNoRunnerCrash", note: "abnormal runner exits were recorded for chain (exit 66)." }] });
+  const crashedCli = await main(["observe", "--base-url", baseUrl, "--expect-no-runner-crash"]);
+  assert.equal(crashedCli.code, 1);
+  assert.deepEqual(JSON.parse(crashedCli.output).reconciliation.failures.map((failure: { check: string }) => failure.check),
+    ["expectNoRunnerCrash"]);
+
+  available = false;
+  const strictCli = await main(["observe", "--base-url", baseUrl, "--strict"]);
+  assert.equal(strictCli.code, 1);
+  const strictPayload = JSON.parse(strictCli.output);
+  assert.deepEqual(strictPayload.reconciliation.failures.map((failure: { check: string }) => failure.check), ["strict"]);
+  assert.match(strictPayload.reconciliation.failures[0].note, /unavailable_pre_rollout/);
+  assert.equal((await observe({ baseUrl })).evidenceEndpointStatus, "unavailable_pre_rollout");
+  await assert.rejects(observe({ baseUrl, expectMinTx: "many" }), /non-negative integer/);
+  await assert.rejects(observe({ baseUrl, expectSourceMessage: "https://example.test/message" }), /Discord message URL/);
+  await assert.rejects(observe({ baseUrl, expectApproval: ["issue create"] }), /SCOPE/);
+});
+
 function writeRelease(root: string, digit: string, builtAt: string) {
   const sha = digit.repeat(40);
   const shortSha = sha.slice(0, 12);
@@ -993,9 +1091,37 @@ test("rollout dry-runs resolve deploy and rollback targets without updating refs
     assert.deepEqual(payload.current, { valid: true, ...f.previous });
   }
   assert.equal((await main(["rollout", "--rollback", "--release", f.previous.releaseId], f.options)).code, 1);
-  assert.equal((await main(["rollout", "--sha", f.sha, "--retain", "1"], f.options)).code, 1);
+  assert.equal((await main(["rollout", "--sha", f.sha, "--expected-sha", f.sha, "--retain", "1"], f.options)).code, 1);
   assert.ok(f.calls.every(call => call.file === "git" && ["ls-remote", "rev-parse"].includes(call.args[2])));
   assert.equal(f.current().releaseId, f.previous.releaseId);
+});
+
+test("deploy rollout requires a confirmed 40-hex expected SHA while rollback stays exempt", async context => {
+  const f = rolloutFixture(context);
+  for (const args of [["--sha", f.sha], ["--apply", "--sha", f.sha], ["--apply"]]) {
+    const result = await main(["rollout", ...args], f.options);
+    assert.equal(result.code, 1, result.output);
+    assert.deepEqual(JSON.parse(result.output),
+      { ok: false, error: "--expected-sha is required for deploy rollout and must be a 40-hex commit" });
+  }
+  for (const expectedSha of [undefined, "", "main", f.sha.slice(0, 39), f.sha + "0", f.sha.toUpperCase()]) {
+    await assert.rejects(rollout({ ...f.options, apply: true, sha: f.sha, expectedSha }),
+      /--expected-sha is required for deploy rollout and must be a 40-hex commit/);
+    await assert.rejects(rollout({ ...f.options, sha: f.sha, expectedSha }), /--expected-sha is required/);
+  }
+  assert.deepEqual(f.calls, [], "a rejected confirmation must not touch the deployment");
+  assert.deepEqual(f.started, []);
+  assert.equal(f.current().releaseId, f.previous.releaseId);
+  // scripts/self_deploy_helper.mjs names the same confirmation expectedTargetSha.
+  const plan = await rollout({ ...f.options, expectedTargetSha: f.sha });
+  assert.equal(plan.applied, false);
+  assert.deepEqual(plan.target, { sha: f.sha, shortSha: f.sha.slice(0, 12), sourceRef: "origin/main", expectedSha: f.sha });
+  await assert.rejects(rollout({ ...f.options, expectedTargetSha: f.previous.sha }), /does not match --expected-sha/);
+  const rollback = await main(["rollout", "--rollback", "--apply"], f.options);
+  assert.equal(rollback.code, 0, rollback.output);
+  const forbidden = await main(["rollout", "--rollback", "--apply", "--expected-sha", f.sha], f.options);
+  assert.equal(forbidden.code, 1);
+  assert.equal(JSON.parse(forbidden.output).error, "expected SHA and typecheck options are for deploy");
 });
 
 test("rollout builds the resolved commit, verifies the new process and retains active and previous releases", async context => {
@@ -1058,7 +1184,7 @@ for (const [reason, expected] of [["expected SHA", /does not match --expected-sh
 
 test("rollout restores the prior release after replacement health verification fails", async context => {
   const f = rolloutFixture(context, { badReplacement: true });
-  const result = await main(["rollout", "--apply", "--sha", f.sha], f.options);
+  const result = await main(["rollout", "--apply", "--sha", f.sha, "--expected-sha", f.sha], f.options);
   assert.equal(result.code, 1);
   assert.deepEqual(JSON.parse(result.output).diagnostic, { autoRolledBack: true, restoredRelease: f.previous.releaseId, rollbackHealthy: true });
   assert.deepEqual(f.started, [f.sha.slice(0, 12) + "-20261209T102030000Z", f.previous.releaseId]);
@@ -1277,8 +1403,8 @@ test("deploy and rollback reject roots overlapping the source, worktree root, or
   for (const [repoRoot, deployRoot] of [[f.repoRoot, f.repoRoot], [f.repoRoot, dirname(f.repoRoot)],
     [f.repoRoot, join(f.repoRoot, "new-dist")], [f.repoRoot, join(alias, "new-dist")],
     [join(f.repoRoot, "web"), join(f.repoRoot, "new-dist")], [separate, join(boundary, "new-dist")]]) {
-    for (const flags of [[], ["--apply"], ["--rollback", "--apply"]]) {
-      const result = await main(["rollout", "--repo-root", repoRoot, "--deploy-root", deployRoot, ...flags], f.options);
+    for (const [flags, confirmed] of [[[], ["--expected-sha", f.sha]], [["--apply"], ["--expected-sha", f.sha]], [["--rollback", "--apply"], []]] as const) {
+      const result = await main(["rollout", "--repo-root", repoRoot, "--deploy-root", deployRoot, ...flags, ...confirmed], f.options);
       assert.equal(result.code, 1);
       assert.match(result.output, /must be disjoint from the source repository/);
     }
@@ -1457,7 +1583,7 @@ test("audit keeps the ledger visible when the Herdr command fails or its JSON is
 
 test("rollout requires readable logs before building and retries an unsuccessful install from fresh staging", async context => {
   const f = rolloutFixture(context, { npmFailure: true });
-  const options = { ...f.options, apply: true, sha: f.sha };
+  const options = { ...f.options, apply: true, sha: f.sha, expectedSha: f.sha };
   await assert.rejects(rollout({ ...options, readLog: async () => ({ text: null, marker: null, complete: false }) }), /logs must be readable/);
   assert.equal(existsSync(join(f.deployRoot, ".staging")), false);
   await assert.rejects(rollout(options), /npm ci --omit=dev failed/);
@@ -1857,7 +1983,7 @@ test("a fresh rollout CLI boot needs no npm package resolution", { timeout: 15_0
     } });`;
   const hook = `data:text/javascript,${encodeURIComponent(blockPackages)}`;
   const output = execFileSync(process.execPath, ["--import", hook, cli.pathname, "rollout", "--repo-root", f.repoRoot,
-    "--deploy-root", f.deployRoot, "--sha", f.sha], { encoding: "utf8" });
+    "--deploy-root", f.deployRoot, "--sha", f.sha, "--expected-sha", f.sha], { encoding: "utf8" });
   const result = JSON.parse(output);
   assert.equal(result.ok, true);
   assert.equal(result.applied, false);

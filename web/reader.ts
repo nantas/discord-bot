@@ -1136,6 +1136,30 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
       sentMessagesHasMore: rows.length > 100 };
   }
 
+  // presentationReceiptCount counts completed Discord presentations; the latest one may still be pending.
+  function presentationEvidence(db: DatabaseSync, transactionId: string) {
+    const discord = discordEffects("e");
+    const status = `CASE WHEN ${discord.completed} THEN 'completed' ELSE 'pending' END`;
+    const latest = db.prepare(`SELECT ${status} AS status FROM transaction_effects e ${discord.join}
+      WHERE e.transactionId = ? AND ${discord.match} ORDER BY e.created_at DESC, e.rowid DESC LIMIT 1`).get(transactionId);
+    const counts = db.prepare(`SELECT sum(CASE WHEN ${discord.completed} THEN 1 ELSE 0 END) AS completed
+      FROM transaction_effects e ${discord.join} WHERE e.transactionId = ? AND ${discord.match}`).get(transactionId);
+    const completed = counts?.completed;
+    return { presentationReceiptCount: Number.isSafeInteger(completed) ? Number(completed) : 0,
+      latestPresentationStatus: typeof latest?.status === "string" ? latest.status : null };
+  }
+
+  // Runner exits are durable receipts. Expose only the crash accounting, never the terminal or diagnostics.
+  function runnerExits(db: DatabaseSync, transactionId: string) {
+    const integer = (value: SQLOutputValue | undefined) => Number.isSafeInteger(value) ? Number(value) : null;
+    return db.prepare(`SELECT ${jsonPath("receipt", "$.exitCode")} AS exitCode, ${jsonPath("receipt", "$.generation")} AS generation,
+      ${jsonPath("receipt", "$.version")} AS version, ${jsonPath("receipt", "$.consecutiveCrashes")} AS consecutiveCrashes,
+      created_at AS recordedAt FROM transaction_effects WHERE transactionId = ? AND kind = 'runner-crash'
+      ORDER BY created_at DESC, rowid DESC LIMIT 20`).all(transactionId).map((row) => ({ exitCode: integer(row.exitCode),
+      generation: integer(row.generation), version: integer(row.version), consecutiveCrashes: integer(row.consecutiveCrashes),
+      recordedAt: integer(row.recordedAt) }));
+  }
+
   function transactionRow(db: DatabaseSync, id: string) {
     return db.prepare(`SELECT transactionId, requestId, ${boundedText("envelope", maxDetailRecordBytes)} AS envelope,
         repository, repository_id, object_kind, object_number, head_sha, ${boundedText("observed")} AS observed, phase, status,
@@ -1172,6 +1196,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
   function transactionOverviewFields(db: DatabaseSync, id: string, row: Row, { includeTranscriptSummary = true } = {}) {
     const status = agentStatus(db, id, row);
     const { latestDiscordUrl, ...messages } = sentMessages(db, id);
+    const presentation = presentationEvidence(db, id);
     const url = githubUrl(row.repository, row.object_kind, row.object_number);
     const terminal = status.terminal;
     const attachCommand = typeof terminal === "string" && terminal.length <= 128 &&
@@ -1186,7 +1211,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     return { transaction: withRef({ ...unpack(row, "envelope", "observed", "hcFinishedChildren"), countsSlot: !!row.countsSlot, githubUrl: url, shortId: shortTransactionId(id) }, "transactions", id),
       sessions: sessions.map(cleanFields),
       agentStatus: { ...cleanFields(status), latestDiscordUrl }, links, latestWorkerSummary: summary,
-      ...messages, rawUrl: rawLink("transaction", id) };
+      ...presentation, runnerExits: runnerExits(db, id), ...messages, rawUrl: rawLink("transaction", id) };
   }
 
   function transactionOverview(id: string) {

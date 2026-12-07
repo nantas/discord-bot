@@ -302,7 +302,7 @@ test("a success record missing its deployed SHA is isolated and blocks another d
   assert.equal(f.state.readJob(queuedId)?.status, "queued");
 });
 
-async function defaultHelperFixture(context: TestContext, outcome: "success" | "forward-timeout" | "recovery-timeout") {
+async function defaultHelperFixture(context: TestContext, outcome: "success" | "forward-timeout" | "recovery-timeout" | "target-mismatch") {
   const f = fixture(context);
   await preview(f);
   await click(f);
@@ -340,7 +340,9 @@ async function defaultHelperFixture(context: TestContext, outcome: "success" | "
   writeFileSync(stdoutLog, "old service\n");
   writeFileSync(stderrLog, "");
   const job = f.state.readJob(id)!;
-  f.state.writeJob({ ...job, repoPath, deployRoot, currentSha, targetSha, stdoutLog, stderrLog });
+  // A confirmed target that no longer matches origin must fail closed instead of deploying.
+  const confirmedTarget = outcome === "target-mismatch" ? "f".repeat(40) : targetSha;
+  f.state.writeJob({ ...job, repoPath, deployRoot, currentSha, targetSha: confirmedTarget, stdoutLog, stderrLog });
   const previousPid = 2147483647;
   const newPid = 2147483646;
   const restoredPid = 2147483645;
@@ -404,7 +406,17 @@ async function defaultHelperFixture(context: TestContext, outcome: "success" | "
   assert.equal(git(repoPath, "rev-parse", "HEAD"), currentSha);
   assert.equal(git(repoPath, "branch", "--show-current"), "feature");
   assert.equal(git(repoPath, "status", "--porcelain"), "M discord_bot.ts");
-  if (outcome !== "success") {
+  if (outcome === "target-mismatch") {
+    assert.equal(result.status, "failed");
+    assert.match(result.error, /does not match --expected-sha/);
+    assert.equal(readlinkSync(join(deployRoot, "current")), "releases/" + oldId);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(snapshots, []);
+    assert.equal(pid, previousPid);
+    await monitor.scan();
+    assert.equal(f.sent.length, 1);
+    assert.match(f.sent[0].body.content ?? "", /部署失败/);
+  } else if (outcome !== "success") {
     const healthy = outcome === "forward-timeout";
     const summary = healthy ? `已自动回切至 ${oldId} 并通过健康核验` : `已自动回切至 ${oldId}（恢复健康尚未确认）`;
     assert.equal(result.status, "failed");
@@ -429,6 +441,8 @@ async function defaultHelperFixture(context: TestContext, outcome: "success" | "
 }
 
 test("default helper stages the confirmed dist update without changing a dirty feature checkout", context => defaultHelperFixture(context, "success"));
+
+test("default helper fails closed when the confirmed target no longer matches origin", context => defaultHelperFixture(context, "target-mismatch"));
 
 test("default helper restores and verifies the previous PID and SHA when forward health exhausts the deadline", context => defaultHelperFixture(context, "forward-timeout"));
 

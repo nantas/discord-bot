@@ -533,6 +533,9 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
   requireThat(typeof verifyTypecheck === 'boolean', 'verifyTypecheck must be a boolean');
   requireThat(!rollback || (expectedSha === undefined && expectedCurrentSha === undefined && !verifyTypecheck),
     'expected SHA and typecheck options are for deploy');
+  // A deploy must name the reviewed commit so a moved origin cannot silently ship something else.
+  requireThat(rollback || typeof expectedSha === 'string' && shaPattern.test(expectedSha),
+    '--expected-sha is required for deploy rollout and must be a 40-hex commit');
   requireThat(expectedCurrentSha === undefined || shaPattern.test(expectedCurrentSha), 'invalid confirmed current SHA');
   requireThat(!rollback || !(requestedId && sha), 'use either --release or --sha to select a rollback');
   requireThat(!rollback || sha === undefined || shaPattern.test(sha), 'rollback --sha must be a 40-hex commit');
@@ -710,6 +713,9 @@ function summarizeRequest(row, detail) {
   const links = object(detail.links);
   const sourceMessageUrl = discordUrl(envelope.object?.sourceMessageUrl ?? tx.sourceMessageUrl ?? detail.sourceMessageUrl);
   const latestDiscordUrl = discordUrl(detail.latestDiscordUrl ?? detail.agentStatus?.latestDiscordUrl ?? tx.latestDiscordUrl ?? links.discordUrl);
+  const runnerExits = list(detail.runnerExits).map(exit => fields(exit, ['exitCode', 'generation', 'version', 'consecutiveCrashes', 'recordedAt']));
+  const presentationReceiptCount = Number.isSafeInteger(detail.presentationReceiptCount) ? detail.presentationReceiptCount : null;
+  const latestPresentationStatus = ['completed', 'pending'].includes(detail.latestPresentationStatus) ? detail.latestPresentationStatus : null;
   const sourceChannelId = channel(sourceMessageUrl);
   const latestChannelId = channel(latestDiscordUrl);
   const channelDrift = Boolean(sourceChannelId && latestChannelId && sourceChannelId !== latestChannelId);
@@ -722,14 +728,127 @@ function summarizeRequest(row, detail) {
     approvalCount: Number.isSafeInteger(row.approvalCount) ? row.approvalCount : approvals.length, approvals,
     approvalAudits: list(detail.items).filter(item => item.kind === 'approvalAudit').map(auditEvidence),
     ...summarizeIssues(list(detail.items), envelope.action, links, tx.summary), sourceMessageUrl, latestDiscordUrl,
+    presentationReceiptCount, latestPresentationStatus, runnerExits,
     evidenceEndpointStatus: detail.evidenceEndpointStatus, channelDrift, sourceChannelId, latestChannelId,
     driftedChannels: channelDrift ? [latestChannelId] : [], historicalDriftedChannels };
 }
 
-export async function observe({ since, baseUrl, fetcher = fetch } = {}) {
+// Approval receipts record decisions as verbs (approve) and audits as outcomes (accepted).
+const approvalOutcomeAliases = {
+  approved: ['approved', 'approve', 'accepted', 'accept', 'allowed', 'allow'],
+  rejected: ['rejected', 'reject', 'denied', 'deny'],
+  pending: ['pending'],
+  invalidated: ['invalidated'],
+};
+const strictWarningTypes = ['unavailable_pre_rollout', 'stalledSlotHolder', 'stalledSlots', 'slotsSaturated', 'allSlotsStalled'];
+
+function normalizedList(value) {
+  const values = value === undefined || value === null ? [] : Array.isArray(value) ? value : [value];
+  return values.flatMap(entry => String(entry).split(',')).map(entry => entry.trim()).filter(Boolean);
+}
+
+function approvalTokens(tx) {
+  const tokens = new Map();
+  const add = (approvalId, value) => {
+    if (typeof value !== 'string' || !value) return;
+    const key = String(approvalId ?? '');
+    tokens.set(key, [...(tokens.get(key) ?? []), value.toLowerCase()]);
+  };
+  for (const approval of tx.approvals) {
+    add(approval.approvalId, approval.status);
+    if (approval.invalidated) add(approval.approvalId, 'invalidated');
+    if (typeof approval.receipt === 'string') add(approval.approvalId, approval.receipt);
+    else for (const value of [approval.receipt?.status, approval.receipt?.decision, approval.receipt?.choice]) add(approval.approvalId, value);
+  }
+  for (const audit of tx.approvalAudits) add(audit.approvalId, audit.outcome);
+  return tokens;
+}
+
+function approvalMatches(tx, { scope, outcome }) {
+  if (!outcome) return tx.approvals.some(approval => approval.scope === scope);
+  const tokens = approvalTokens(tx);
+  const expected = approvalOutcomeAliases[outcome] ?? [outcome];
+  return tx.approvals.some(approval => approval.scope === scope &&
+    (tokens.get(String(approval.approvalId ?? '')) ?? []).some(value => expected.includes(value)));
+}
+
+function reconcileObserved(observation, expectations) {
+  const { actions = [], minTx, sourceMessage, approvals = [], createdIssue = false, presentation = false,
+    noDrift = false, noRunnerCrash = false, strict = false } = expectations;
+  const requests = observation.discordRequests;
+  const failures = [];
+  let checked = 0;
+  const expect = (condition, check, note) => {
+    checked++;
+    if (!condition) failures.push({ check, note });
+  };
+  const label = tx => String(tx.shortId ?? tx.transactionId ?? 'unknown');
+  for (const action of actions) {
+    expect(requests.some(tx => String(tx.action ?? '').toUpperCase() === action), 'expectAction',
+      `no matched transaction ran ${action} in the window.`);
+  }
+  if (minTx !== undefined) {
+    expect(requests.length >= minTx, 'expectMinTx', `matched ${requests.length} transaction(s) but expected at least ${minTx}.`);
+  }
+  if (sourceMessage !== undefined) {
+    expect(requests.some(tx => tx.sourceMessageUrl === sourceMessage), 'expectSourceMessage',
+      'no matched transaction used the expected source message.');
+  }
+  for (const approval of approvals) {
+    expect(requests.some(tx => approvalMatches(tx, approval)), 'expectApproval',
+      `no matched transaction recorded approval ${approval.outcome ? `${approval.scope}:${approval.outcome}` : approval.scope}.`);
+  }
+  if (createdIssue) {
+    expect(requests.some(tx => tx.createdIssueUrls.length > 0), 'expectCreatedIssue',
+      'no matched transaction has a confirmed created Issue URL.');
+  }
+  if (presentation) {
+    const missing = requests.filter(tx => !tx.latestDiscordUrl && tx.latestPresentationStatus !== 'completed');
+    expect(requests.length > 0 && !missing.length, 'expectPresentation', requests.length ?
+      `no Discord presentation receipt for ${missing.map(label).join(', ')}.` : 'no matched transaction carries a Discord presentation receipt.');
+  }
+  if (noDrift) {
+    expect(observation.channelDriftCount === 0, 'expectNoDrift',
+      `${observation.channelDriftCount} matched transaction(s) posted outside their source channel.`);
+  }
+  if (noRunnerCrash) {
+    const exits = requests.flatMap(tx => tx.runnerExits.filter(exit => exit.exitCode !== 0)
+      .map(exit => `${label(tx)} (exit ${exit.exitCode ?? 'unknown'})`));
+    expect(!exits.length, 'expectNoRunnerCrash',
+      `abnormal runner exits were recorded for ${exits.join(', ')}.`);
+  }
+  if (strict) {
+    const flagged = strictWarningTypes.filter(type => observation.warnings.some(warning => warning.type === type));
+    expect(!flagged.length, 'strict', `strict mode rejected ${flagged.join(', ')} warnings.`);
+  }
+  return { checked, passed: !failures.length, failures };
+}
+
+export async function observe({ since, baseUrl, fetcher = fetch, expectAction, expectMinTx, expectSourceMessage, expectApproval,
+  expectCreatedIssue = false, expectPresentation = false, expectNoDrift = false, expectNoRunnerCrash = false, strict = false } = {}) {
   const timestamp = since === undefined ? -Infinity : Date.parse(since);
   requireThat(since === undefined || /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.test(since) &&
     Number.isFinite(timestamp), 'since must be an ISO timestamp with timezone');
+  const actions = normalizedList(expectAction).map(action => action.toUpperCase());
+  requireThat(actions.every(action => /^[A-Z][A-Z0-9_]*$/.test(action)), 'expected actions must be protocol action names');
+  requireThat(expectMinTx === undefined || /^\d+$/.test(String(expectMinTx)) && Number.isSafeInteger(Number(expectMinTx)),
+    'expected transaction count must be a non-negative integer');
+  requireThat(expectSourceMessage === undefined || discordUrl(expectSourceMessage) !== null,
+    'expected source message must be a Discord message URL');
+  const approvals = normalizedList(expectApproval).map(spec => {
+    const separator = spec.indexOf(':');
+    const scope = separator < 0 ? spec : spec.slice(0, separator);
+    const outcome = separator < 0 ? undefined : spec.slice(separator + 1).toLowerCase();
+    requireThat(/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(scope) && (outcome === undefined || /^[a-z][a-z_-]*$/.test(outcome)),
+      'expected approval must be SCOPE or SCOPE:OUTCOME');
+    return { scope, outcome };
+  });
+  requireThat([expectCreatedIssue, expectPresentation, expectNoDrift, expectNoRunnerCrash, strict]
+    .every(value => typeof value === 'boolean'), 'observe expectation flags must be booleans');
+  if (strict) {
+    expectNoDrift = true;
+    expectNoRunnerCrash = true;
+  }
   const get = consoleClient(baseUrl, fetcher);
   const snapshot = await responseJson(await get(snapshotPath), 'snapshot');
   requireThat(Array.isArray(snapshot.transactions) && Array.isArray(snapshot.dialogueBuckets), 'unexpected snapshot shape');
@@ -754,18 +873,29 @@ export async function observe({ since, baseUrl, fetcher = fetch } = {}) {
   }
   const evidenceEndpointStatus = warnings.some(warning => warning.type === 'unavailable_pre_rollout') ? 'unavailable_pre_rollout' :
     discordRequests.length ? 'available' : 'not_requested';
-  return redact({ since: since ?? null, dialogueBuckets, discordRequests, evidenceEndpointStatus, slots,
-    channelDriftCount: discordRequests.filter(tx => tx.channelDrift).length, warnings });
+  const channelDriftCount = discordRequests.filter(tx => tx.channelDrift).length;
+  const reconciled = reconcileObserved({ discordRequests, warnings, channelDriftCount },
+    { actions, minTx: expectMinTx === undefined ? undefined : Number(expectMinTx), sourceMessage: expectSourceMessage, approvals,
+      createdIssue: expectCreatedIssue, presentation: expectPresentation, noDrift: expectNoDrift, noRunnerCrash: expectNoRunnerCrash, strict });
+  return redact({ since: since ?? null, dialogueBuckets, discordRequests, evidenceEndpointStatus, slots, channelDriftCount, warnings,
+    reconciliation: reconciled });
 }
 
 const markdownCell = value => String(value ?? '—')
   .replace(/[\r\n\u0000-\u001f]/g, ' ').replace(/[\\`*_{}\[\]<>|@]/g, '\\$&');
 export function observeMarkdown(observation) {
-  const { since, dialogueBuckets, discordRequests, evidenceEndpointStatus, channelDriftCount, warnings, slots } = redact(observation);
+  const { since, dialogueBuckets, discordRequests, evidenceEndpointStatus, channelDriftCount, warnings, slots, reconciliation } = redact(observation);
   const sections = ['## Discord Bot onboarding evidence', '', `Since: ${markdownCell(since ?? 'current snapshot')}`,
     `Dialogue buckets: ${dialogueBuckets.length} · Discord requests: ${discordRequests.length} · Channel drift: ${channelDriftCount}`,
     `Evidence endpoint: ${evidenceEndpointStatus}`];
   if (slots) sections.push(`Execution slots: ${slots.used}/${slots.limit} · Stalled: ${slots.stalledCount}`);
+  if (reconciliation?.checked) {
+    sections.push(`Reconciliation: ${reconciliation.passed ? 'passed' : 'failed'} (${reconciliation.checked} checks)`);
+    if (reconciliation.failures.length) {
+      sections.push('', '### Reconciliation failures', '');
+      for (const failure of reconciliation.failures) sections.push(`- ${markdownCell(failure.check)} · ${markdownCell(failure.note)}`);
+    }
+  }
   if (warnings.length) {
     sections.push('', '### Warnings', '');
     for (const warning of warnings) {
@@ -789,6 +919,8 @@ export function observeMarkdown(observation) {
       approval.status ?? approval.receipt?.decision ?? approval.receipt?.choice ?? (approval.invalidated ? 'invalidated' : approval.consumedAt ? 'consumed' : approval.receipt ? 'recorded' : 'pending')].map(markdownCell).join(' · ')}`);
     for (const audit of tx.approvalAudits) sections.push(`  - Audit ${[audit.approvalId, audit.outcome, audit.createdAt].map(markdownCell).join(' · ')}`);
     if (tx.summary) sections.push(`- Summary ${markdownCell(tx.summary)}.`);
+    if (tx.presentationReceiptCount != null) sections.push(`- Presentation receipts ${markdownCell(tx.presentationReceiptCount)} · latest ${markdownCell(tx.latestPresentationStatus ?? 'unavailable')}.`);
+    for (const exit of list(tx.runnerExits)) sections.push(`- Runner exit ${markdownCell(exit.exitCode ?? 'unknown')} at version ${markdownCell(exit.version)} (generation ${markdownCell(exit.generation)}).`);
     if (tx.historicalDriftedChannels.length) sections.push(`- Historical Discord channels ${tx.historicalDriftedChannels.join(', ')}.`);
     if (tx.sourceMessageUrl) sections.push(`- Source message <${tx.sourceMessageUrl}>`);
     if (tx.latestDiscordUrl) sections.push(`- Latest Discord message <${tx.latestDiscordUrl}>`);
@@ -1053,10 +1185,14 @@ export async function cleanup({ apply = false, target = 'origin/main', repoRoot,
 
 const commands = { preflight, isolated, "live-review": liveReview, health, audit, rollout, observe, cleanup };
 const healthFlags = { 'base-url': 'value', label: 'value', 'repo-root': 'value', 'deploy-root': 'value', 'stdout-log': 'value', 'stderr-log': 'value' };
+const repeatableFlags = new Set(['expect-action', 'expect-approval']);
 const flags = {
   preflight: { workflow: 'value', offline: true }, isolated: { workflow: 'value' }, 'live-review': { workflow: 'value', timeout: 'value' },
   health: healthFlags, audit: { 'base-url': 'value', markdown: true }, rollout: { ...healthFlags, apply: true, rollback: true, sha: 'value', 'expected-sha': 'value', 'verify-typecheck': true, release: 'value', retain: 'value' },
-  observe: { since: 'value', 'base-url': 'value' }, cleanup: { apply: true, check: true, target: 'value', 'repo-root': 'value' },
+  observe: { since: 'value', 'base-url': 'value', 'expect-action': 'value', 'expect-min-tx': 'value', 'expect-source-message': 'value',
+    'expect-approval': 'value', 'expect-created-issue': true, 'expect-presentation': true, 'expect-no-drift': true,
+    'expect-no-runner-crash': true, strict: true },
+  cleanup: { apply: true, check: true, target: 'value', 'repo-root': 'value' },
 };
 
 export async function main(argv = process.argv.slice(2), dependencies = {}) {
@@ -1068,18 +1204,22 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
       const flag = args[i];
       const key = flag.slice(2);
       const option = key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-      requireThat(flag.startsWith('--') && (key === 'markdown' || Object.hasOwn(flags[name], key)) && !Object.hasOwn(opts, option), 'unknown or duplicate option');
+      const repeatable = repeatableFlags.has(key);
+      requireThat(flag.startsWith('--') && (key === 'markdown' || Object.hasOwn(flags[name], key)) &&
+        (repeatable || !Object.hasOwn(opts, option)), 'unknown or duplicate option');
       if (key === 'markdown' || flags[name][key] === true) opts[option] = true;
       else {
         const value = args[++i];
         requireThat(value && !value.startsWith('--'), `missing value for --${key}`);
-        opts[option] = value;
+        if (repeatable) opts[option] = [...(opts[option] ?? []), ...value.split(',').map(entry => entry.trim()).filter(Boolean)];
+        else opts[option] = value;
       }
     }
     requireThat(!(opts.apply && opts.check), '--apply and --check are mutually exclusive');
     const result = await commands[name]({ ...dependencies, ...opts });
     const failed = name === 'health' && !result.healthy || name === 'cleanup' && opts.apply &&
-      [...result.worktrees, ...result.branches].some(item => item.status === 'blocked');
+      [...result.worktrees, ...result.branches].some(item => item.status === 'blocked') ||
+      name === 'observe' && result.reconciliation?.passed === false;
     const json = JSON.stringify(redact({ ok: !failed, command: name, ...result }), null, 2);
     const output = !opts.markdown ? json : name === 'observe' ? observeMarkdown(result) : name === 'audit' ? auditMarkdown(result) :
       `## E2E ${name}\n\n${json.split('\n').map(line => `    ${line}`).join('\n')}`;

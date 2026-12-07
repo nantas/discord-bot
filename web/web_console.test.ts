@@ -1012,6 +1012,53 @@ test("transaction evidence and observe detail fetches open zero worker transcrip
   }
 });
 
+test("transaction evidence projects runner exits and presentation receipts without private payloads", async (t) => {
+  const f = storeFixture(t);
+  const { tx } = f.admit("evidence-crash");
+  const guild = "100000000000000001";
+  const channelId = "100000000000000002";
+  const messageId = "100000000000000004";
+  const privateDiagnostic = "runner diagnostic ghp_fixtureOnly012345678901234567890xyz";
+  const { db } = f.events;
+  const effect = db.prepare(`INSERT INTO transaction_effects (key, transactionId, kind, target, receipt, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)`);
+  effect.run(`runner-crash:${tx.transactionId}:t1`, tx.transactionId, "runner-crash", "t1",
+    JSON.stringify({ exitCode: 66, generation: 1, version: 3, terminal: "terminal-fixture", consecutiveCrashes: 2,
+      diagnostic: privateDiagnostic }), time + 10);
+  effect.run("discord-send:evidence-crash:1", tx.transactionId, "discord-send", channelId,
+    JSON.stringify({ channelId, messageId }), time + 20);
+  effect.run("discord-send:evidence-crash:2", tx.transactionId, "discord-send", channelId, null, time + 30);
+  const web = await consoleFixture(t, f.stateDir, { discordGuildId: guild, requireViewerAuth: false });
+  const { transactions } = await readJson<Snapshot>(web, snapshotPath, {});
+  const ref = transactions.find((row) => row.transactionId === tx.transactionId)!.ref;
+  const detail = `/v1/view/transactions/${ref}`;
+  type RunnerExit = { exitCode: number | null; generation: number | null; version: number | null;
+    consecutiveCrashes: number | null; recordedAt: number | null };
+  type Evidence = Page<{ kind: string }> & { latestWorkerSummary: string | null; presentationReceiptCount: number;
+    latestPresentationStatus: string | null; runnerExits: RunnerExit[] };
+  const evidence = await readJson<Evidence>(web, `${detail}/evidence`, {});
+  assert.equal(evidence.latestWorkerSummary, null);
+  assert.deepEqual(evidence.runnerExits,
+    [{ exitCode: 66, generation: 1, version: 3, consecutiveCrashes: 2, recordedAt: time + 10 }]);
+  assert.deepEqual(Object.keys(evidence.runnerExits[0]), ["exitCode", "generation", "version", "consecutiveCrashes", "recordedAt"]);
+  assert.ok(!JSON.stringify(evidence.runnerExits).includes(privateDiagnostic));
+  assert.ok(!JSON.stringify(evidence.runnerExits).includes("terminal-fixture"));
+  assert.equal(evidence.presentationReceiptCount, 1);
+  assert.equal(evidence.latestPresentationStatus, "pending");
+  const overview = await readJson<{ latestWorkerSummary: string | null; runnerExits: RunnerExit[]; presentationReceiptCount: number;
+    latestPresentationStatus: string | null }>(web, `${detail}/overview`, {});
+  assert.equal(overview.latestWorkerSummary, null);
+  assert.deepEqual(overview.runnerExits, evidence.runnerExits);
+  assert.deepEqual([overview.presentationReceiptCount, overview.latestPresentationStatus], [1, "pending"]);
+  const quiet = f.admit("evidence-quiet");
+  const quietRef = (await readJson<Snapshot>(web, snapshotPath, {})).transactions
+    .find((row) => row.transactionId === quiet.tx.transactionId)!.ref;
+  const quietEvidence = await readJson<Evidence>(web, `/v1/view/transactions/${quietRef}/evidence`, {});
+  assert.deepEqual([quietEvidence.runnerExits, quietEvidence.presentationReceiptCount, quietEvidence.latestPresentationStatus],
+    [[], 0, null]);
+  assert.equal(quietEvidence.latestWorkerSummary, null);
+});
+
 test("worker summaries find late directory entries and skip scans on direct and cached reads", async (t) => {
   const f = storeFixture(t);
   const { tx } = f.admit("active");
