@@ -3,7 +3,7 @@ import test from "node:test";
 import { ComponentType, MessageFlags, Routes, type Client } from "discord.js";
 import { approvalButtons, discordPresentationPort, renderNoticePayload } from "./durable_discord.ts";
 import { parseHandoff } from "./durable_handoff.ts";
-import { consultFailureSummary, discordRequestTitle, noticeDisposition, noticeSummary, notifySummary, objectMeta, sanitizeControlPlaneText, waitingReasonText, consultFailurePhase, type HumanNotice } from "./durable_notice.ts";
+import { consultFailureSummary, discordRequestTitle, noticeDisposition, noticeSummary, notifySummary, objectMeta, sanitizeControlPlaneText, waitingReasonLabel, waitingReasonText, consultFailurePhase, type HumanNotice } from "./durable_notice.ts";
 import type { RouteIntent } from "./event_store.ts";
 
 const object = objectMeta({ repository: { id: 12, fullName: "fixture/repo" }, object: { kind: "issue", number: 42 } }, "检查标题");
@@ -26,6 +26,9 @@ test("notice disposition, waiting guidance and filtering", () => {
   assert.equal(noticeDisposition("phase-handoff", { summary: "x" }).disposition, "fyi");
   assert.match(waitingReasonText("worktree_unavailable"), /工作目录无法打开.*允许的位置.*重试/);
   assert.match(waitingReasonText("workflow_binding_changed"), /工作流/);
+  assert.match(waitingReasonText("protocol_revision_drifted"), /受信协议.*远端基线变化.*重新授权/);
+  assert.equal(waitingReasonLabel("protocol_revision_drifted"), waitingReasonText("protocol_revision_drifted"));
+  assert.match(consultFailureSummary("protocol_revision_drifted"), /^只读咨询没有返回结果。受信协议.*原事务不能恢复.*重新发起.*发起新的咨询/);
   const summary = (name: string, action: string, changeSummary?: string) => notifySummary({ event: { name, action }, state: { kind: "issue" }, changeSummary } as RouteIntent);
   assert.equal(summary("issue_comment", "edited"), null);
   for (const action of ["field_added", "field_removed", "field_updated", "edited"]) {

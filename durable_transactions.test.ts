@@ -4257,6 +4257,120 @@ test("CONSULT leases preserve an execution slot and start the next queued consul
   assert.equal(counted(f), 2);
 });
 
+test("protocol revision drift is verified at worktree acquisition and parks Discord work by action", async context => {
+  // Real local origin, real fetch and real worktrees: the guard must see the commit the worktree is
+  // actually created from (after the fetch), and the HEAD an existing worktree actually has checked out.
+  const f = fixture(context, true);
+  const repo = f.workflow.repoRoot;
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+    "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8" }).trimEnd();
+  const origin = join(f.folder, "origin.git");
+  const writer = join(f.folder, "writer");
+  const protocol = "bot-protocol.md";
+  const commit = (cwd: string, message: string) => { git(cwd, "add", "."); git(cwd, "commit", "-qm", message); return git(cwd, "rev-parse", "HEAD"); };
+  const push = () => { git(origin, "fetch", "-q", writer, "refs/heads/dev:refs/heads/dev"); return git(origin, "rev-parse", "refs/heads/dev"); };
+  writeFileSync(join(repo, "seed.txt"), "seed\n");
+  git(repo, "add", ".");
+  git(repo, "commit", "-qm", "seed");
+  git(f.folder, "init", "-q", "--bare", origin);
+  git(f.folder, "clone", "-q", repo, writer);
+  git(writer, "checkout", "-q", "-b", "dev");
+  writeFileSync(join(writer, protocol), "protocol v1\n");
+  const frozen = commit(writer, "protocol v1");
+  push();
+  git(repo, "remote", "add", "origin", origin);
+  git(repo, "fetch", "-q", "origin", "dev");
+  f.workflow.baseBranch = "dev";
+  f.workflow.botProtocolPath = protocol;
+  let revision = frozen;
+  const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: revision }), () => []);
+  let turn = 803;
+  const dispatch = (action: "EXEC" | "ISSUE_CREATE" | "CONSULT") => service.dispatch({ ...dialogueTurn(), messageId: String(++turn) },
+    { repository: repository.fullName, action, summary: "Advance the change" });
+  const parked = (id: string) => {
+    const tx = f.store.transaction(id)!;
+    assert.equal(tx.status, "waiting-human");
+    assert.equal(tx.waitingReason, "protocol_revision_drifted");
+    assert.equal(existsSync(tx.workspace), false, "a drifted transaction must not get a worktree");
+    assert.equal(f.launches.some(({ tx: launched }) => launched.transactionId === id), false, "a drifted transaction must not launch");
+    return tx;
+  };
+
+  // The frozen revision still is the remote baseline: the worktree is created from exactly that commit.
+  const exact = await dispatch("EXEC");
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(exact.transactionId)?.status, "running");
+  const exactTx = f.store.transaction(exact.transactionId)!;
+  assert.equal(git(exactTx.workspace, "rev-parse", "HEAD"), frozen);
+  assert.equal(readFileSync(join(exactTx.workspace, protocol), "utf8"), "protocol v1\n");
+  assert.deepEqual(f.blockers, []);
+
+  // A remote baseline advance that leaves the protocol blob untouched is fetched and accepted.
+  writeFileSync(join(writer, "notes.md"), "unrelated\n");
+  const advanced = commit(writer, "unrelated change");
+  push();
+  const benign = await dispatch("ISSUE_CREATE");
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(benign.transactionId)?.status, "running");
+  assert.equal(git(f.store.transaction(benign.transactionId)!.workspace, "rev-parse", "HEAD"), advanced);
+
+  // A protocol change pushed after the freeze is caught after the fetch, before any worktree exists.
+  writeFileSync(join(writer, protocol), "protocol v2\n");
+  const drifted = commit(writer, "protocol change");
+  push();
+  assert.equal(git(repo, "rev-parse", "refs/remotes/origin/dev"), advanced, "the local tracking ref is stale until the worktree fetch");
+  for (const id of [exact.transactionId, benign.transactionId]) f.store.phase(f.store.transaction(id)!, "Done", "completed", "Result", null, null);
+  await f.runtime.processOnce();
+  for (const action of ["EXEC", "ISSUE_CREATE", "CONSULT"] as const) {
+    const blocked = await dispatch(action);
+    await f.runtime.processOnce();
+    const tx = f.store.transaction(blocked.transactionId)!;
+    if (action === "CONSULT") {
+      // A read-only consultation cannot wait for re-authorization: it completes with guidance to re-initiate.
+      assert.equal(tx.status, "completed");
+      assert.equal(tx.phase, "咨询失败");
+      assert.match(tx.summary, /^只读咨询没有返回结果。受信协议.*原事务不能恢复.*重新发起/);
+      assert.equal(tx.waitingReason, null);
+    } else {
+      parked(blocked.transactionId);
+      await f.runtime.processOnce();
+      assert.equal(f.blockers.at(-1), "protocol_revision_drifted");
+      // Resuming the parked transaction re-verifies the frozen revision and stays parked.
+      await f.runtime.retryBlocked(blocked.transactionId, { generation: tx.generation, version: tx.version }, "operator reviewed drift");
+      await f.runtime.processOnce();
+      parked(blocked.transactionId);
+    }
+  }
+  assert.equal(git(repo, "rev-parse", "refs/remotes/origin/dev"), drifted, "verification ran against the fetched baseline");
+  assert.equal(f.launches.length, 2);
+
+  // Reusing an existing worktree verifies the protocol it actually has checked out.
+  revision = drifted;
+  const resumed = await dispatch("EXEC");
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(resumed.transactionId)?.status, "running");
+  const resumedTx = f.store.transaction(resumed.transactionId)!;
+  assert.equal(git(resumedTx.workspace, "rev-parse", "HEAD"), drifted, "the frozen revision is now the baseline");
+  writeFileSync(join(resumedTx.workspace, "local.txt"), "unrelated local work\n");
+  const local = commit(resumedTx.workspace, "local work");
+  await f.runtime.processOnce();
+  assert.equal(f.store.transaction(resumed.transactionId)?.status, "running", "unrelated local commits still resume");
+  writeFileSync(join(resumedTx.workspace, protocol), "protocol v3\n");
+  commit(resumedTx.workspace, "local protocol change");
+  assert.notEqual(git(resumedTx.workspace, "rev-parse", "HEAD"), local);
+  await f.runtime.processOnce();
+  const halted = f.store.transaction(resumed.transactionId)!;
+  assert.equal(halted.status, "waiting-human");
+  assert.equal(halted.waitingReason, "protocol_revision_drifted");
+  assert.equal(existsSync(resumedTx.workspace), true, "an existing worktree is kept for inspection");
+
+  // An unverifiable frozen revision fails closed as well.
+  revision = "e".repeat(40);
+  const unknown = await dispatch("EXEC");
+  await f.runtime.processOnce();
+  parked(unknown.transactionId);
+});
+
 test("consultation follow-ups load the latest authorized handoff without bypassing write approvals", async t => {
   const f = fixture(t);
   const service = dialogueDispatch(f.runtime, async () => ({ protocolRevision: head }), () => []);

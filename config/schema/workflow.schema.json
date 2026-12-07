@@ -42,6 +42,8 @@
       "required": ["primaryLabelPattern", "stageSource", "stageKeys", "emptyStageKey", "matrix", "fallback", "overrides"],
       "properties": {
         "primaryLabelPattern": {"$ref": "#/$defs/text"},
+        "contractNamespace": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"},
+        "contractKinds": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"}},
         "stageSource": {
           "type": "object", "additionalProperties": false, "required": ["kind", "field", "reconcileSeconds"],
           "properties": {

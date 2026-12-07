@@ -20,11 +20,11 @@
 
 ## 推进与人工交接
 
-持续推进，直到领域流程规定的人审或裁决门禁，或事务完成。交接时提交 `handoff`，必填 `summary`，可带 `gate`、`question`、`options`（1–4 项，`id` 唯一、必填 `label`，可带 `description`、`recommended`）、`evidence`（最多 10 条，必填 `label`，可带 HTTPS `url`、`detail`）及 `replyHint`。
+持续推进，直到领域流程规定的人审或裁决门禁，或事务完成。交接时提交 `handoff`，唯一必填字段为 `summary`。`Handoff` v1.1 支持的字段全部可用：`summary`（回答与分项发现）、`intent`（`action`、`deferred` 或 `info`）、`headline`（一句结论）、`nextStep`（接手人要做什么）、`blockedBy`（前置项，最多 5 条）、`gate`、`question`、`options`（1–4 项，`id` 唯一、必填 `label`，可带 `description`、`recommended`）、`evidence`（最多 10 条，必填 `label`，可带 HTTPS `url`、`detail`）及 `replyHint`。字段超出上限、出现未知字段或 `options` 的 `id` 重复时整个交接被拒绝。
 
 - 当前事务需要人类答复才继续时，向 `/v1/callbacks/approvals` 提交 `scope` 和 `handoff`，等待原事务收到 `approve`、`reject`、`choice` 或 `reply`。决议落盘后确认接收，并回源复核对象和授权再继续。
 - 收到 `event-delivery` 中的 `supplement` 时，按 `deliveryRequestId` 去重，核对目标仓、Issue 与当前事务。持久接收后用 `/v1/callbacks/deliveries/ack` 确认，按当前事务的动作、授权和目标仓剧本处理补充。需要新增业务授权时沿现有门禁升级。
-- 等待已订阅的外部事件时，先登记订阅，再向 `/v1/callbacks/phase` 提交 `status: "waiting-external"`。收到事件后原会话会按需恢复。
+- 等待已订阅的外部事件时，先登记订阅，再向 `/v1/callbacks/phase` 提交 `status: "waiting-external"`。控制面据此释放执行槽并停靠本回合（保留 Pi 会话、工作树和订阅），收到事件后原会话按需恢复并继续。
 - 因阻塞或缺少上下文需要人工介入时，提交 `status: "waiting-human"`，带上 `waitingReason` 和 `handoff`。
 - 结束事务时提交 `status: "completed"` 和 `handoff`。完成前确认待投递的补充，结清副作用与待确认审批，按领域流程撤销已结束的订阅。
 
@@ -46,7 +46,7 @@ Discord 不转发 Lead 的终端输出。用 `handoff.headline` 写一句不超�
 
 恢复时先对账 `checkpoint`、未确认投递和待结算副作用。外部写入前核验租约、代际、角色、授权与实时对象，经 `phase` 持久登记 `effect` 意图。写入后用可核验收据结算，超时先回源查实，禁止盲重发。
 
-`ISSUE_CREATE` 按目标仓规范起草完整 Issue 并提交草案审批。`EXEC`、`CONSULT` 或 `REVIEW` 的主会话也可在主交付完成后提交工作流反馈草案，并在 `handoff` 交代起草背景。收到 `approval-decision` 后确认接收。仅在显式 `approve` 时，以当前角色的 GitHub App 身份创建获批的 Issue。核对 `receipt.issueCreate` 中的事务、代际、审批版本、目标仓与草案哈希，再登记写入意图、对账并提交获批的草案。哈希为规范 JSON 的 SHA-256，标题、正文和标签使用 NFC 并去掉首尾空白，正文换行统一为 LF，标签去重并排序，空标签省略，JSON 对象键排序。存在 `initialStage` 时按原值参与哈希并核对收据。收到 `reply` 修改意见后，用新的 `requestId` 提交修改后的草案。收到 `reject` 后跳过建单，并以 `completed` 提交已有的主任务结果。`CONSULT` 登记建单副作用时使用 `work:<transactionId>:issue-create:<approvalId>`。建单成功后在 `completed` 回调的 `Handoff.evidence` 中填入唯一可归属的新建 Issue URL，格式为 `https://github.com/<owner>/<repo>/issues/<number>`。
+`ISSUE_CREATE` 按目标仓规范起草完整 Issue 并提交草案审批。草案须与目标仓工具一致：`ticket.py create` 会写入 `type:<kind>` 主类标签和 `stage=draft`，因此草案正文需先满足目标仓规则，且 `create --dry-run` 的输出与获批草案一致。`EXEC`、`CONSULT` 或 `REVIEW` 的主会话也可在主交付完成后提交工作流反馈草案，并在 `handoff` 交代起草背景。收到 `approval-decision` 后确认接收。仅在显式 `approve` 时，以当前角色的 GitHub App 身份创建获批的 Issue。核对 `receipt.issueCreate` 中的事务、代际、审批版本、目标仓与草案哈希，再登记写入意图、对账并提交获批的草案。哈希为规范 JSON 的 SHA-256，标题、正文和标签使用 NFC 并去掉首尾空白，正文换行统一为 LF，标签去重并排序，空标签省略，JSON 对象键排序。存在 `initialStage` 时按原值参与哈希并核对收据。收到 `reply` 修改意见后，用新的 `requestId` 提交修改后的草案。收到 `reject` 后跳过建单，并以 `completed` 提交已有的主任务结果；此时完成交接不带新建 Issue URL。`CONSULT` 登记建单副作用时使用 `work:<transactionId>:issue-create:<approvalId>`。建单成功后在 `completed` 回调的 `Handoff.evidence` 中填入唯一可归属的新建 Issue URL，格式为 `https://github.com/<owner>/<repo>/issues/<number>`。
 
 ## REVIEW 发布回调
 
