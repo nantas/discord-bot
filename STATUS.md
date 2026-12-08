@@ -8,7 +8,7 @@
 
 [PR #94](https://github.com/nantas/discord-bot/pull/94) 已合入。`origin/main` 当前为 `ae00674`。
 
-[#93](https://github.com/nantas/discord-bot/issues/93) 的 v2 多会话路线图已写入 [路线图](docs/ROADMAP.md)。支柱 2、支柱 3 与 F1 至 F5 已裁定，记录在 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。W0 在 W1 之前只剩三项临时目录探针，以及把裁决同步进 `docs/architecture/`。创建 Wave 子票仍要明确的 D 类授权，且不是 W1 的前置条件。遗留协议缺陷已正式停修，包括 [#92](https://github.com/nantas/discord-bot/issues/92)。不再新增自定义回调补丁。当前实例仍处试运行，没有必须保留的旧账本数据。v2 切换时直接清理并重置旧账本，不保留只读历史，也不做逐笔迁移。#95 已关闭，没有其他遗留问题阻塞这次重构。
+[#93](https://github.com/nantas/discord-bot/issues/93) 的 v2 多会话路线图已写入 [路线图](docs/ROADMAP.md)。支柱 2、支柱 3 与 F1 至 F5 已裁定，记录在 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。进入 W1 前，三项临时目录探针须全部通过，含失败项复验通过，并在 D 类授权下把证据记入 #93，然后再同步 `docs/architecture/`。创建 Wave 子票仍要明确的 D 类授权，且不是 W1 的前置条件。遗留协议缺陷已正式停修，包括 [#92](https://github.com/nantas/discord-bot/issues/92)。不再新增自定义回调补丁。当前实例仍处试运行，没有必须保留的旧账本数据。v2 切换时直接清理并重置旧账本，不保留只读历史，也不做逐笔迁移。#95 已关闭，没有其他遗留问题阻塞这次重构。
 
 [#77](https://github.com/nantas/discord-bot/issues/77) 的本仓验证改动由五个 PR 组成。PR #86 对齐 `verify-web-console` 的真实 Chrome 驱动、夹具与特征地图。PR #87 为发布锁定批准 SHA，并为 `observe` 增加强对账。PR #88 使用 `markdown-it` 收口工单契约并加入双仓差分测试。PR #89 提供真实 `pi` 隔离 E2E。本 PR 增加 L1–L4 按改动路由的门禁、`npm run check` 的结构检查及串行实跑剧本。`dwbonk-design` 的配套文档同步（U6）等待明确的 D 类跨仓写入授权。 [PR #86](https://github.com/nantas/discord-bot/pull/86) · [PR #87](https://github.com/nantas/discord-bot/pull/87) · [PR #88](https://github.com/nantas/discord-bot/pull/88) · [PR #89](https://github.com/nantas/discord-bot/pull/89) · [验证矩阵](.agents/skills/discord-bot-domain/SKILL.md#按改动路由的验证矩阵)
 
@@ -70,7 +70,7 @@ PR #36 修复新建 Issue 连续收到 `issues/status_changed`、`opened` 和 `l
 
 ## 接手指南
 
-- [#93](https://github.com/nantas/discord-bot/issues/93) 的 v2 多会话路线图已记入 [路线图](docs/ROADMAP.md)。支柱 2、支柱 3 与 F1 至 F5 已裁定，见 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。[PR #94](https://github.com/nantas/discord-bot/pull/94) 已合入。[PR #98](https://github.com/nantas/discord-bot/pull/98) 已关闭 [#95](https://github.com/nantas/discord-bot/issues/95)，`origin/main` `ae00674` 上 CI 为绿。下一会话直接从 W0 的三项临时目录探针和 `docs/architecture/` 同步接手。遗留协议缺陷已停修，包括 [#92](https://github.com/nantas/discord-bot/issues/92)。试运行旧账本在切换时直接清理。Wave 子票要 D 类授权，且不是 W1 前置。
+- [#93](https://github.com/nantas/discord-bot/issues/93) 的 v2 多会话路线图已记入 [路线图](docs/ROADMAP.md)。支柱 2、支柱 3 与 F1 至 F5 已裁定，见 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。[PR #94](https://github.com/nantas/discord-bot/pull/94) 已合入。[PR #98](https://github.com/nantas/discord-bot/pull/98) 已关闭 [#95](https://github.com/nantas/discord-bot/issues/95)，`origin/main` `ae00674` 上 CI 为绿。下一会话直接从 W0 接手。顺序是三项临时目录探针全部通过，含失败项复验，在 D 类授权下把证据记入 #93，然后再同步 `docs/architecture/`。遗留协议缺陷已停修，包括 [#92](https://github.com/nantas/discord-bot/issues/92)。试运行旧账本在切换时直接清理。Wave 子票要 D 类授权，且不是 W1 前置。
 
 1. #6 已验证启动前远端基线自动同步，并通过 `dwbonk-design#202` 真实端到端事务闭环。新建 Issue 重复触发修复的本地回归覆盖两种投递顺序、Stage 迁移和待决审批失效。 [实机工单 #202](https://github.com/hardpixel-games/dwbonk-design/issues/202) · [#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6) · [伴随工单 #198](https://github.com/hardpixel-games/dwbonk-design/issues/198) · [仓内入口](.agents/skills/discord-bot-domain/SKILL.md)
 2. [#11 测试仓验证](https://github.com/nantas/discord-bot/issues/11) 已关闭；实机观察到的两项非阻塞备注——跨海 Webhook 超时兜底，以及 `Discord 审批回复失败` 的处理和无敏诊断——已随 PR #28 合入 `main`。 [实机验收证据](https://github.com/nantas/discord-bot/issues/11#issuecomment-7318507703)

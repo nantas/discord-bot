@@ -49,10 +49,14 @@ Discord Bot 控制面由 Leader 级模型驱动。现有 [控制面配置](../co
 
 | 类别 | 控制面可以做的事 | 例子 |
 | --- | --- | --- |
-| `bot_processable` | 归纳、查询和转述，不改变待决事实 | 背景摘要、推荐意见、进度汇报、跨仓综合、状态查询 |
+| `bot_processable` | Leader 模型只做归纳衔接，不改变待决事实 | 背景摘要、推荐理由 |
 | `verbatim_required` | 原样呈现，并由确定性代码绑定回送 | 标题、提示、结构化选项、精确 diff、草案、PR、SHA、命令、影响面 |
 
-`verbatim_required` 的标题、提示、结构化选项、精确 diff、草案、PR、SHA、命令和影响面进入 `payloadHash`。渲染是确定的。回送时核对哈希、操作者和 SHA。确定性代码负责 Discord 交互卡片、附件和 Web 深链。每个门禁绑定 `gateId`、`payloadHash` 和 `targetRef` 或 SHA。操作者回送的是驻留信号，不是模型自由改写后的文本。未识别的外部门禁 fail-closed，原样透传，不能降级成 `bot_processable`。
+进度汇报、跨仓综合和状态查询不是 `HumanGate` 载荷。它们仍是普通的非门禁对话输出。
+
+`verbatim_required` 的标题、提示、结构化选项、精确 diff、草案、PR、SHA、命令和影响面进入 `payloadHash`。渲染是确定的。回送时核对哈希、操作者和 SHA。短的 `verbatim_required` 载荷在卡片中原样呈现。确定性代码负责 Discord 交互卡片、附件和 Web 深链。每个门禁绑定 `gateId`、`payloadHash` 和 `targetRef` 或 SHA。操作者回送的是驻留信号，不是模型自由改写后的文本。
+
+未识别的外部门禁先脱敏，再整段作为 `verbatim_required` 的卡片或附件交付。不得把未脱敏的密钥或路径原文交给人，也不得降级成 `bot_processable`。
 
 长载荷拆成截断预览、`payloadHash`、脱敏后的完整 `.md` 或 `.diff` 附件，以及本机 Web 深链。门禁渲染不读取 `settings*.json`，日志不记录凭据、令牌或未脱敏正文。
 
@@ -62,7 +66,7 @@ Discord Bot 控制面由 Leader 级模型驱动。现有 [控制面配置](../co
 
 修复委派给隔离 worktree 内的 Leader 级代理。该代理执行改动命中的 L1 至 L3 验证和独立审查，然后开 PR。人工审阅并合入之前，不部署。
 
-F4 已裁定采用选项 A。人工审阅 PR 并合入 `main` 之后，Bot 在原频道自动发出一张预填 `expected-sha` 的部署确认卡。该卡与手动 `/deploy` 严格等价。它使用同一套白名单校验、五分钟过期和互斥锁。确认后仍由独立 Deployer LaunchAgent 执行 `scripts/self_deploy_helper.mjs`，并遵守 `preRestartTypecheck`。流程是归档构建、切换重启、部署后 `health`、`audit` 和 `observe --strict`。失败自动回滚。部署超时后的回切验证有额外 45 秒。回执区分已回切但健康未确认、已回切且通过核验，以及没有回切记录。跨重启后向原频道回执。
+F4 已裁定采用选项 A。人工审阅 PR 并合入 `main` 之后，Bot 在原频道自动发出一张预填目标 `expected-sha` 与部署或变更摘要的确认卡。该卡与手动 `/deploy` 严格等价。它使用同一套白名单校验、五分钟过期和互斥锁。确认后仍由独立 Deployer LaunchAgent 执行 `scripts/self_deploy_helper.mjs`，并遵守 `preRestartTypecheck`。流程是归档构建、切换重启、部署后 `health`、`audit` 和 `observe --strict`。失败自动回滚。部署超时后的回切验证有额外 45 秒。回执区分已回切但健康未确认、已回切且通过核验，以及没有回切记录。跨重启后向原频道回执。
 
 四条红线同时成立。
 
@@ -139,8 +143,8 @@ flowchart TD
 
 | Wave | 目标 | 前置依赖 | 并行策略 | 涉及根目录文件或子目录 | 必跑门禁 | 关联 Issue |
 | --- | --- | --- | --- | --- | --- | --- |
-| W0 | 五项架构裁决已记录。剩余工作是三项临时目录探针，以及把裁决同步进 `docs/architecture/` | 本路线图 PR 已合入 `main`，或经操作者指定为基线分支。#93 保持 OPEN。F1 至 F5 已记入 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925) | 串行。探针和架构文档同步完成前不开始 W1。任一探针失败时，W1 继续阻塞，直到根因消除，或 #93 修订裁决并经探针复验。Wave 子票要 D 类授权，且不是 W1 前置 | 同步 `docs/architecture/`。不改生产状态目录，不改运行时代码 | 文档 PR 跑 L1。探针在临时目录留下退出码、包版本和是否触碰生产库。探针不替代 L1 | [#93](https://github.com/nantas/discord-bot/issues/93)。子票待建票（D类授权后回填），且不是 W1 前置 |
-| W1 | 升级 Pi Durable `1.8.0`，落地 `WorkIndex` 与 `Effects`，并完成物理裁剪和沙箱隔离原语 | W0 三项临时目录探针已完成且失败项已复验，并且 `docs/architecture/` 已与 #93 裁决对齐。Wave 子票不是前置 | 串行。其后的 W2 与 W3 才可并行，且两者文件集不相交 | `package.json`、`package-lock.json`、`durable_store.ts`、`event_store.ts`、`durable_lifecycle.ts`、`durable_runtime.ts`、`durable_worktree.ts`、`pid_lock.ts`、`path_redaction.ts` 及对应测试 | L1。含备份、迁移、原生 SQL 字段预期和回退保护。改 runner 或 runtime 时加对应 L2 | [#93](https://github.com/nantas/discord-bot/issues/93)。子票待建票（D类授权后回填） |
+| W0 | 五项架构裁决已记录。剩余工作是三项临时目录探针、把通过证据记入 #93，以及同步 `docs/architecture/` | 本路线图 PR 已合入 `main`，或经操作者指定为基线分支。#93 保持 OPEN。F1 至 F5 已记入 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925) | 串行。三项探针全部通过、失败项已复验、证据已按 D 类授权记入 #93，并且架构文档已同步之前，不开始 W1。Wave 子票要 D 类授权，且不是 W1 前置 | 同步 `docs/architecture/`。不改生产状态目录，不改运行时代码 | 文档 PR 跑 L1。探针在临时目录留下退出码、包版本和是否触碰生产库。探针不替代 L1 | [#93](https://github.com/nantas/discord-bot/issues/93)。子票待建票（D类授权后回填），且不是 W1 前置 |
+| W1 | 升级 Pi Durable `1.8.0`，落地 `WorkIndex` 与 `Effects`，并完成物理裁剪和沙箱隔离原语 | 三项临时目录探针全部通过且失败项已复验，证据已按 D 类授权记入 #93，并且 `docs/architecture/` 已与该裁决对齐。Wave 子票不是前置 | 串行。其后的 W2 与 W3 才可并行，且两者文件集不相交 | `package.json`、`package-lock.json`、`durable_store.ts`、`event_store.ts`、`durable_lifecycle.ts`、`durable_runtime.ts`、`durable_worktree.ts`、`pid_lock.ts`、`path_redaction.ts` 及对应测试 | L1。含备份、迁移、原生 SQL 字段预期和回退保护。改 runner 或 runtime 时加对应 L2 | [#93](https://github.com/nantas/discord-bot/issues/93)。子票待建票（D类授权后回填） |
 | W2 | 单写者语义工具、事件过滤触发和 `stop_work` 终态 | W1 | 与 W3 并行且文件不重叠。W2 独占 `config/workflows/*.json`。该配置不承载仓库能力字段。不删除后续 Wave 仍可能读取的旧投影文件。不实现只读 CLI attach | `discord_bot.ts`、`project_agent.ts`、`event_router.ts`、`event_bus.ts`、`dialogue_dispatch.ts`、`durable_runner.ts`、`durable_runner_child.ts`、`durable_callbacks.ts`、`durable_handoff.ts`、`prompts/`、`config/workflows/*.json` | L1 加受影响的 L2。L2 覆盖四个崩溃窗口。`live-*` 前台串行 | [#93](https://github.com/nantas/discord-bot/issues/93)、[#92](https://github.com/nantas/discord-bot/issues/92)。子票待建票（D类授权后回填） |
 | W3 | Leader 跨仓唤起、按注册表路径读取仓内指令，以及 `HumanGate` v1 | W1。F1、F2、F3 已记入 #93 | 与 W2 并行且文件不重叠。W3 独占 `durable_discord.ts`。只消费 W0 冻结的类型接口，不改 W2 文件。不改 `config/workflows/*.json` | `discord_mention.ts`、`discord_publish.ts`、`discord_reply.ts`、`durable_discord.ts`、`durable_notice.ts`、`human_text_guard.ts`，以及 W0 命名的新根模块 | L1 加受影响工作流的 L2。卡片与哈希用确定性夹具断言 | [#93](https://github.com/nantas/discord-bot/issues/93)、[#49](https://github.com/nantas/discord-bot/issues/49)、[#76](https://github.com/nantas/discord-bot/issues/76)。子票待建票（D类授权后回填） |
 | W4a | `collaborate_local` 只服务显式的外部本地 Pi 或 Herdr 协作 | W2 与 W3 | 与 W4b、W5 并行。不把该工具当作目标仓 Lead 的标准路径 | `herdr_inventory.ts`、`project_agent.ts`、`durable_runner.ts`，以及 W0 命名的适配模块 | L1 加对应 L2 | [#93](https://github.com/nantas/discord-bot/issues/93)、[#76](https://github.com/nantas/discord-bot/issues/76)。子票待建票（D类授权后回填） |
@@ -154,29 +158,29 @@ flowchart TD
 
 **进入条件。** 本路线图 PR 已合入 `main`，或经操作者指定为基线分支。#93 保持 OPEN。没有未记录的第二套路线图。
 
-**交付边界。** F1 至 F5 已裁定，并记录在 [Issue #93 评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。W0 剩余工作只有三项临时目录探针，以及把这些裁决同步进 `docs/architecture/`。这两项完成前不开始 W1。创建 Wave 子票仍要明确的 D 类授权，且不是 W1 的前置条件。W0 不改运行时代码，不读 `settings*.json`，不触碰生产 `stateDir`。
+**交付边界。** F1 至 F5 已裁定，并记录在 [Issue #93 评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。W0 剩余工作是三项临时目录探针全部通过，含失败探针复验通过，在 D 类授权下把证据记入 #93，然后再把裁决同步进 `docs/architecture/`。这三步完成前不开始 W1。创建 Wave 子票仍要明确的 D 类授权，且不是 W1 的前置条件。W0 不改运行时代码，不读 `settings*.json`，不触碰生产 `stateDir`。
 
 五项裁决如下。
 
 1. **F1 仓库能力元数据真源。已裁定。** 控制面按 `~/.config/orbitos/repo_registry.json` 里的本地路径直接读取目标仓当前的 `AGENTS.md` 和仓内提示词。不建固定基线能力缓存，也不建第二能力真源。注册表不因此新增 capability 字段。`config/workflows/*.json` 不承载能力说明。准入白名单与读写权限仍由 Bot 受信配置控制。实现不得发明 capability 字段并当作已存在事实。
 2. **F2 目标仓 Lead 运行形态。已裁定。** 标准路径是 Pi Durable 原生 `Work Child Conversation`，即形态 A。`collaborate_local` 只用于和外部本地 Pi 或 Herdr 会话的显式协作。#76 的对等联调不是默认运行时形态。`hc_subagent` 不能用来冒充对等 root Lead。另加只读 CLI attach 观察者，订阅同一条 Pi Durable 事件流，在当前终端显示 child 的实时输出、工具调用和 parked 状态，供早期调参和核验。该观察层放在 W4b，与 Web 投影并列，不建第二状态机，不改 W2 文件。
-3. **F3 `HumanGate` v1 透传与分流契约。已裁定。** 宿主入口是 `ask_operator` 的 park，以及 `apply_change` 的 `beforeTool` park。种类只有 `decision`、`approval` 和 `input`。`verbatim_required` 覆盖标题、提示、结构化选项、精确 diff、草案、PR、SHA、命令和影响面。这些字段进入 `payloadHash`，由确定性代码渲染，回送时核对哈希、操作者和 SHA。`bot_processable` 只覆盖背景摘要和推荐意见。长载荷拆成截断预览、`payloadHash`、脱敏后的完整 `.md` 或 `.diff` 附件，以及本机 Web 深链。未识别的外部门禁 fail-closed，原样透传。
-4. **F4 自主运维合入后的部署触发策略。已裁定，选项 A。** 人工审阅并合入 `main` 之后，Bot 在原频道自动发出预填 `expected-sha` 的部署确认卡。该卡与手动 `/deploy` 严格等价，共用白名单校验、五分钟过期、互斥锁，以及独立 Deployer LaunchAgent 的 `scripts/self_deploy_helper.mjs`。仍遵守 `preRestartTypecheck`、失败自动回滚、额外 45 秒回切核验和重启后回执。不得绕过独立审查、人工 PR 合入和进程隔离。
+3. **F3 `HumanGate` v1 透传与分流契约。已裁定。** 宿主入口是 `ask_operator` 的 park，以及 `apply_change` 的 `beforeTool` park。种类只有 `decision`、`approval` 和 `input`。`verbatim_required` 覆盖标题、提示、结构化选项、精确 diff、草案、PR、SHA、命令和影响面。这些字段进入 `payloadHash`，由确定性代码渲染，回送时核对哈希、操作者和 SHA。`bot_processable` 只覆盖背景摘要和推荐理由，允许 Leader 模型做归纳衔接。进度汇报、跨仓综合和状态查询不是门禁载荷。短的 `verbatim_required` 载荷在卡片中原样呈现。长载荷拆成截断预览、`payloadHash`、脱敏后的完整 `.md` 或 `.diff` 附件，以及本机 Web 深链。未识别的外部门禁先脱敏，再整段作为 `verbatim_required` 的卡片或附件交付，不得降级成 `bot_processable`，也不得交出未脱敏的密钥或路径。
+4. **F4 自主运维合入后的部署触发策略。已裁定，选项 A。** 人工审阅并合入 `main` 之后，Bot 在原频道自动发出预填目标 `expected-sha` 与部署或变更摘要的确认卡。该卡与手动 `/deploy` 严格等价，共用白名单校验、五分钟过期、互斥锁，以及独立 Deployer LaunchAgent 的 `scripts/self_deploy_helper.mjs`。仍遵守 `preRestartTypecheck`、失败自动回滚、额外 45 秒回切核验和重启后回执。不得绕过独立审查、人工 PR 合入和进程隔离。
 5. **F5 遗留事务退役与旧问题停修边界。已裁定。** 立即停止修复全部遗留协议问题，包括 #92。不再新增自定义回调补丁。#95 的 CI Verify macOS `wt` 缺陷已由 PR #98 修复并关闭，合入提交为 `ae00674`。没有其他遗留问题阻塞 v2 重构。当前实例仍处试运行，没有必须保留的旧账本数据。v2 切换时直接清理并重置旧账本，不保留只读旧账本历史，也不做逐笔迁移。新旧控制面不得同时接管同一外部工作。Pi Durable 1.8.0 自身的 SQLite schema v3 升级、备份和降级保护仍留在 W1。
 
-三项一次性探针都在临时目录运行。探针不是生产迁移，也不是 `live-*`。任一探针失败时，W1 保持阻塞，直到根因消除，或 #93 上的裁决被修订并由同一探针复验通过。把探针证据写入 #93 仍要 D 类授权。该授权不是 Wave 子票，也不是另设的子票前置。
+三项一次性探针都在临时目录运行。探针不是生产迁移，也不是 `live-*`。任一探针失败时，W1 保持阻塞，直到根因消除，或 #93 上的裁决被修订并由同一探针复验通过。进入 W1 还要求三项探针全部通过，含失败项复验通过，并在 D 类授权下把证据记入 #93，然后再同步 `docs/architecture/`。该授权不是 Wave 子票。Wave 子票仍要单独的 D 类授权，且不是 W1 前置。
 
 1. **SQLite v3 升级回退探针。** 用合成旧库或生产库副本验证 `pi-durable@1.8.0` 能完成 schema v3 升级。回退路径必须拒绝把已迁移库写回旧格式，或拒绝用旧二进制打开已迁移库。失败条件是升级后数据丢失、可静默降级，或探针写到了生产状态目录。
 2. **嵌套 `executeTool` 与 `../` 沙箱探针。** 只读 child 在第一次 submit 前物理移除写工具。嵌套 `executeTool` 不能调用已移除工具。`../` 不能读出隔离根。失败条件是任一路径读到隔离根之外，或调用到已移除工具。提示词禁止不算通过。
 3. **`HumanGate` park 与 `handed_off` 竞态探针。** 构造 parked `ask_operator`，同时提交 `stop_work` 的 `handed_off`。park 不得被当成 `SubmissionSettled`。终态提交后，迟到信号不能复活工作，也不能创建恢复审批。失败条件是账本回到 `waiting-human`，或本地终端被控制面回收。
 
-**验收判据。** F1 至 F5 已可在 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925) 引用。W1 开始前只剩三项探针完成且失败项已复验，以及 `docs/architecture/` 已与该裁决对齐。Wave 子票缺失不阻塞 W1。架构文档与 #93 冲突时，以 #93 的最新裁决为准，并在同一 PR 改正文档。
+**验收判据。** F1 至 F5 已可在 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925) 引用。进入 W1 前，三项临时目录探针须全部通过，含失败项复验通过，证据须已按 D 类授权记入 #93，并且 `docs/architecture/` 已与该裁决对齐。Wave 子票缺失不阻塞 W1。架构文档与 #93 冲突时，以 #93 的最新裁决为准，并在同一 PR 改正文档。
 
 **验证命令。** 文档 PR 在仓库根执行 `npm run typecheck && npm run check && npm test`。探针命令在获得 D 类授权后写入 #93 时必须包含临时目录、包版本、退出码和是否触碰生产库。禁止并发 `live-*`。
 
 ### W1（Pi Durable 1.8.0、持久化底座与隔离原语）
 
-**进入条件。** W0 三项临时目录探针已完成，失败探针已按裁决复验通过，并且 `docs/architecture/` 已与 #93 的 F1 至 F5 对齐。Wave 子票不是前置。Pi Durable schema v3 的升级备份方案已备好。该备份保护的是 Pi Durable 1.8.0 自身，不是试运行旧事务账本。升级 PR 不与 W2 或 W3 的行为改动混在同一分支。
+**进入条件。** 三项临时目录探针全部通过，失败探针已按裁决复验通过，证据已按 D 类授权记入 #93，并且 `docs/architecture/` 已与 #93 的 F1 至 F5 对齐。Wave 子票不是前置。Pi Durable schema v3 的升级备份方案已备好。该备份保护的是 Pi Durable 1.8.0 自身，不是试运行旧事务账本。升级 PR 不与 W2 或 W3 的行为改动混在同一分支。
 
 **交付边界。** 升级三份 `@earendil-works` 依赖到 `1.8.0`。加入 schema v3 单向迁移保护、`WorkIndex` 和 `Effects` 的最小读写。提供 child 工具物理裁剪和超出 cwd 的隔离原语。不在本 Wave 切换 Discord 入口，不删除 Bucket 和回调。
 
@@ -200,7 +204,7 @@ flowchart TD
 
 **进入条件。** F1、F2 和 F3 已写入 #93。W1 已提供可引用的 workId 和 effect 标识。不依赖 W2 的全部工具落地，但不得私自定义第二套工具名。
 
-**交付边界。** Leader 按注册表本地路径读取目标仓当前的 `AGENTS.md` 和仓内提示词来选择仓库，不建能力缓存。标准唤起路径是 Pi Durable `Work Child Conversation`。确定性的 `HumanGate` v1 卡片、附件和回送只写在 `durable_discord.ts` 以及 W0 命名的新根模块。W3 不改 W2 的运行时、工具宿主或 `config/workflows/*.json`。`bot_processable` 只综合背景摘要和推荐意见。`verbatim_required` 必须原样呈现，并把标题、提示、结构化选项、精确 diff、草案、PR、SHA、命令和影响面绑定进 `payloadHash`。回送核对哈希、操作者和 SHA。未识别的外部门禁原样透传。长载荷使用截断预览、脱敏附件和本机 Web 深链。协议不读取目标仓 playbook，也不要求目标仓新增 `bot-protocol.md`。
+**交付边界。** Leader 按注册表本地路径读取目标仓当前的 `AGENTS.md` 和仓内提示词来选择仓库，不建能力缓存。标准唤起路径是 Pi Durable `Work Child Conversation`。确定性的 `HumanGate` v1 卡片、附件和回送只写在 `durable_discord.ts` 以及 W0 命名的新根模块。W3 不改 W2 的运行时、工具宿主或 `config/workflows/*.json`。`bot_processable` 只综合背景摘要和推荐理由。进度汇报、跨仓综合和状态查询留在非门禁对话里。短的 `verbatim_required` 载荷在卡片中原样呈现，并把标题、提示、结构化选项、精确 diff、草案、PR、SHA、命令和影响面绑定进 `payloadHash`。回送核对哈希、操作者和 SHA。未识别的外部门禁先脱敏，再整段作为 `verbatim_required` 的卡片或附件交付，不得降级。长载荷使用截断预览、脱敏附件和本机 Web 深链。协议不读取目标仓 playbook，也不要求目标仓新增 `bot-protocol.md`。
 
 **验收判据。** 固定夹具覆盖待决选项、精确 diff、SHA、风险句和命令载荷。这些字段在渲染前后字节级一致，`payloadHash` 不匹配时拒绝回送。未识别门禁不能被模型改写成进度摘要。第二个仓库的样本只通过配置和该仓已有 `AGENTS.md` 完成一次门禁往返。目标仓内部工作流名称不出现在控制面分支里。
 
@@ -232,7 +236,7 @@ flowchart TD
 
 **进入条件。** F4 已写入 #93。W2 提供本仓工作的停止和效果边界。W3 提供人审门禁，使部署确认不会被模型改写。
 
-**交付边界。** 把本仓登记为可操作仓库。只读诊断覆盖 `health`、`audit`、脱敏日志、task graph、`WorkIndex`、`Effects` 和 relay。修复代理只在隔离 worktree 工作，跑命中的 L1 至 L3 和独立审查并开 PR。人工合入 `main` 后，Bot 在原频道自动发出预填 `expected-sha` 的确认卡。该卡与手动 `/deploy` 严格等价，共用白名单、五分钟过期和互斥锁。确认后的切换仍由独立 deployer LaunchAgent 执行 `scripts/self_deploy_helper.mjs`。发布使用 `rollout --expected-sha`，并遵守 `preRestartTypecheck`。失败回滚包含 45 秒回滚核验和原频道回执。
+**交付边界。** 把本仓登记为可操作仓库。只读诊断覆盖 `health`、`audit`、脱敏日志、task graph、`WorkIndex`、`Effects` 和 relay。修复代理只在隔离 worktree 工作，跑命中的 L1 至 L3 和独立审查并开 PR。人工合入 `main` 后，Bot 在原频道自动发出预填目标 `expected-sha` 与部署或变更摘要的确认卡。该卡与手动 `/deploy` 严格等价，共用白名单、五分钟过期和互斥锁。确认后的切换仍由独立 deployer LaunchAgent 执行 `scripts/self_deploy_helper.mjs`。发布使用 `rollout --expected-sha`，并遵守 `preRestartTypecheck`。失败回滚包含 45 秒回滚核验和原频道回执。
 
 本 Wave 不实现自动合并，不把 Bot 进程变成 deployer，不在日志中打印密钥。
 
@@ -270,7 +274,7 @@ PR 描述写明命中的 L1 至 L4、实际命令、目标仓基线 SHA 和实�
 
 | Issue | 与本路线图的关系 |
 | --- | --- |
-| [#93](https://github.com/nantas/discord-bot/issues/93) | 主追踪票。支柱 2、支柱 3 与 F1 至 F5 已裁定，记录在 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。W1 之前只剩三项临时目录探针和 `docs/architecture/` 同步。Wave 子票待建票（D类授权后回填），且不是 W1 前置。 |
+| [#93](https://github.com/nantas/discord-bot/issues/93) | 主追踪票。支柱 2、支柱 3 与 F1 至 F5 已裁定，记录在 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。进入 W1 前须三项探针全部通过、失败项复验通过、证据按 D 类授权记入本票，并同步 `docs/architecture/`。Wave 子票待建票（D类授权后回填），且不是 W1 前置。 |
 | [#95](https://github.com/nantas/discord-bot/issues/95) | CI Verify 的 macOS `wt` 缺陷已由 [PR #98](https://github.com/nantas/discord-bot/pull/98) 修复并关闭，合入 `origin/main` `ae00674`。它不阻塞 v2。 |
 | [#92](https://github.com/nantas/discord-bot/issues/92) | 遗留协议债务。`generation` HTTP 400 和 `runner_unclosed_turn` 是待删除机制的存量故障。F5 已裁定立即停修。不再新增自定义回调补丁。W2 替换该路径后由 W6 关闭本票。 |
 | [#77](https://github.com/nantas/discord-bot/issues/77) | 验证门禁继续有效。协议核对改为按注册表本地路径读取目标仓当前 `AGENTS.md`，不建固定基线能力缓存。L1 至 L4 路由不因架构替换而取消。 |
