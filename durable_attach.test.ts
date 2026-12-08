@@ -395,7 +395,7 @@ test("the CLI follows committed entries and exits 0 on SIGTERM", async (t) => {
   child.stderr.on("data", (chunk) => { stderr += String(chunk); });
   t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
   await waitForLine(() => stdout, /^work w-active fixture\/console/m);
-  assert.match(stdout, /^entry 1 w-active pi\.user user: 检查评论范围$/m);
+  await waitForLine(() => stdout, /^entry 1 w-active pi\.user user: 检查评论范围$/m);
   const writer = new DatabaseSync(fixture.statePath);
   try {
     writer.prepare("INSERT INTO entries (id, conversation_id, head, commit_seq, record) VALUES (100, 7, NULL, 5, ?)")
