@@ -7517,3 +7517,49 @@ test("an already closed object settles late card receipts without retaining the 
   assert.equal(saved.lifecycle, "resolved");
   assert.equal(saved.presentedBody, undefined);
 });
+
+test("approval reconciliation backoff persists across restarts at the same clock and upgrades legacy approvals idempotently", async (context) => {
+  const f = fixture(context);
+  const { id, token } = await f.launch(pr);
+  const post = await http(context, f);
+  const { body } = await post("approvals", id, token, { requestId: "approval", scope: "pr-review", question: "Accept?" });
+  let calls = 0;
+  f.approvalReviews = async () => { calls++; throw new Error("HTTP 503"); };
+  f.reopen();
+  f.advance(f.workflow.issue.stageSource.reconcileSeconds * 1000);
+  await f.runtime.processOnce();
+  for (let i = 0; i < 3; i++) {
+    f.reopen();
+    f.approvalReviews = async () => { calls++; throw new Error("HTTP 503"); };
+    await f.runtime.processOnce();
+  }
+  assert.equal(calls, 1);
+  assert.equal(f.store.approval(body.approvalId)?.receipt, null);
+
+  // Legacy approvals table without reconcile_next_attempt_at / reconcile_retry_count upgrades idempotently
+  const dir = mkdtempSync(join(tmpdir(), "approval-upgrade-"));
+  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  const legacyPath = join(dir, "events.sqlite3");
+  const es1 = new EventStore(legacyPath, "fixture");
+  es1.close();
+  const raw = new DatabaseSync(legacyPath);
+  raw.exec("DROP TABLE IF EXISTS approvals;");
+  raw.exec(`CREATE TABLE approvals (
+    approvalId TEXT PRIMARY KEY, transactionId TEXT NOT NULL, generation INTEGER NOT NULL,
+    version INTEGER NOT NULL, scope TEXT NOT NULL, question TEXT NOT NULL,
+    approverGroup TEXT NOT NULL, fingerprint TEXT NOT NULL, requestedAt INTEGER NOT NULL,
+    receipt TEXT, invalidated TEXT, consumed_at INTEGER
+  ) STRICT;`);
+  raw.close();
+  for (let open = 0; open < 2; open++) {
+    const es = new EventStore(legacyPath, "fixture");
+    try {
+      new DurableStore(es);
+      const cols = es.db.prepare("PRAGMA table_info(approvals)").all().map(({ name }) => name);
+      assert.ok(cols.includes("reconcile_next_attempt_at"));
+      assert.ok(cols.includes("reconcile_retry_count"));
+    } finally {
+      es.close();
+    }
+  }
+});

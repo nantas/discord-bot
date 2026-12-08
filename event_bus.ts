@@ -244,7 +244,7 @@ export class EventBus {
     let afterPosition = 0;
     while (!signal?.aborted) {
       const now = this.now();
-      const page = this.store.pendingEvents(afterPosition, throughPosition, now);
+      const page = this.store.pendingEvents(afterPosition, throughPosition);
       if (!page.length) return;
       for (const row of page) {
         if (signal?.aborted) return;
@@ -252,13 +252,18 @@ export class EventBus {
         if (pointer.object.kind === "repository") {
           const key = `${pointer.repository.id}/${pointer.event}`;
           if (blocked.has(key)) {
-            this.store.deferEvent(row.position, blocked.get(key)!);
+            if (row.next_attempt_at <= now) this.store.deferEvent(row.position, blocked.get(key)!);
+            continue;
+          }
+          if (row.next_attempt_at > now) {
+            blocked.set(key, row.next_attempt_at);
             continue;
           }
           try {
             this.processRepositoryEvent(row, pointer);
           } catch (error) {
-            const nextAt = this.now() + retryDelayMs(row.retry_count, error);
+            const failedAt = this.now();
+            const nextAt = failedAt + retryDelayMs(row.retry_count, error, failedAt);
             blocked.set(key, nextAt);
             this.store.deferEvent(row.position, nextAt);
             this.ports.onPending?.("event", String(row.position));
@@ -268,7 +273,11 @@ export class EventBus {
         const ref: ObjectRef = { repository: pointer.repository, object: pointer.object };
         const key = `${ref.repository.id}/${ref.object.kind}/${ref.object.number}`;
         if (blocked.has(key)) {
-          this.store.deferEvent(row.position, blocked.get(key)!);
+          if (row.next_attempt_at <= now) this.store.deferEvent(row.position, blocked.get(key)!);
+          continue;
+        }
+        if (row.next_attempt_at > now) {
+          blocked.set(key, row.next_attempt_at);
           continue;
         }
         try {
@@ -281,7 +290,8 @@ export class EventBus {
               this.store.finish(row, error.disposition, "stale");
             });
           } else {
-            const nextAt = this.now() + retryDelayMs(row.retry_count, error);
+            const failedAt = this.now();
+            const nextAt = failedAt + retryDelayMs(row.retry_count, error, failedAt);
             blocked.set(key, nextAt);
             this.store.deferEvent(row.position, nextAt);
             this.ports.onPending?.("event", String(row.position));
@@ -332,7 +342,8 @@ export class EventBus {
         if (signal?.aborted) return;
         if (error instanceof GitHubObjectUnavailable) this.store.finishReplay(sub);
         else {
-          this.store.deferReplay(sub.subscriptionId, this.now() + retryDelayMs(sub.replay_retry_count, error));
+          const failedAt = this.now();
+          this.store.deferReplay(sub.subscriptionId, failedAt + retryDelayMs(sub.replay_retry_count, error, failedAt));
           this.ports.onPending?.("replay", sub.subscriptionId);
         }
       }
@@ -349,7 +360,8 @@ export class EventBus {
           if (signal?.aborted) return;
           if (error instanceof GitHubObjectUnavailable) this.store.staleDelivery(delivery.deliveryRequestId);
           else {
-            this.store.deferDelivery(delivery.deliveryRequestId, this.now() + retryDelayMs(delivery.retryCount ?? 0, error));
+            const failedAt = this.now();
+            this.store.deferDelivery(delivery.deliveryRequestId, failedAt + retryDelayMs(delivery.retryCount ?? 0, error, failedAt));
             this.ports.onPending?.("delivery", delivery.deliveryRequestId);
           }
           continue;
@@ -408,7 +420,10 @@ export class EventBus {
         if (signal?.aborted) return;
         if (error instanceof GitHubObjectUnavailable) this.store.finishRoute(intent.requestId, "stale");
         else {
-          if (readingGitHub) this.store.deferRoute(intent.requestId, this.now() + retryDelayMs(intent.retryCount ?? 0, error));
+          if (readingGitHub) {
+            const failedAt = this.now();
+            this.store.deferRoute(intent.requestId, failedAt + retryDelayMs(intent.retryCount ?? 0, error, failedAt));
+          }
           this.ports.onPending?.("dispatch", intent.requestId);
         }
       }
@@ -450,7 +465,8 @@ export class EventBus {
         if (signal?.aborted) return;
         if (error instanceof InvalidGitHubActivity) this.store.finishPullRequestBroadcast(position, "skipped");
         else {
-          this.store.deferPullRequestBroadcast(position, this.now() + retryDelayMs(retryCount, error));
+          const failedAt = this.now();
+          this.store.deferPullRequestBroadcast(position, failedAt + retryDelayMs(retryCount, error, failedAt));
           this.ports.onPending?.("pr_broadcast", String(position));
         }
       }
@@ -630,15 +646,17 @@ export class EventBus {
       try {
         const current = await this.current(ref, workflow, signal);
         if (current.kind !== "issue") throw new Error("invalid_issue_snapshot");
+        const settledAt = this.now();
         this.store.atomic(() => {
-          const snapshot = this.store.snapshot(ref, current, now + workflow.issue.stageSource.reconcileSeconds * 1_000);
-          if (!snapshot.baseline && snapshot.changed) this.store.queueSnapshot(ref, current, snapshot.revision, now);
+          const snapshot = this.store.snapshot(ref, current, settledAt + workflow.issue.stageSource.reconcileSeconds * 1_000);
+          if (!snapshot.baseline && snapshot.changed) this.store.queueSnapshot(ref, current, snapshot.revision, settledAt);
         });
       } catch (error) {
         if (signal?.aborted) return;
         if (error instanceof GitHubObjectUnavailable) this.store.retireIssue(ref);
         else {
-          this.store.deferIssue(ref, now + retryDelayMs(issue.retry_count, error));
+          const failedAt = this.now();
+          this.store.deferIssue(ref, failedAt + retryDelayMs(issue.retry_count, error, failedAt));
           this.ports.onPending?.("snapshot", `${issue.repositoryId}/${issue.number}`);
         }
       }

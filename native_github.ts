@@ -12,6 +12,7 @@ export type GitHubCooldownStore = {
   get(installationId: number): GitHubCooldownState | undefined;
   set(installationId: number, state: GitHubCooldownState): void;
   clear?(installationId: number): void;
+  active?(now: number): GitHubCooldownState | undefined;
 };
 
 type RateLimitVerdict = { limited: false } | { limited: true; cooldownUntil: number; secondaryStreak: number };
@@ -44,7 +45,8 @@ async function classifyRateLimitResponse(response: Response, now: number, curren
 
   const baseMs = retryAfterMs !== undefined ? Math.max(1_000, retryAfterMs) : 60_000;
   const nextStreak = currentStreak + 1;
-  const backoffMs = Math.min(30 * 60_000, baseMs * 2 ** Math.min(nextStreak - 1, 10));
+  const computedMs = Math.min(30 * 60_000, baseMs * 2 ** Math.min(nextStreak - 1, 10));
+  const backoffMs = retryAfterMs !== undefined ? Math.max(retryAfterMs, computedMs) : computedMs;
   return { limited: true, cooldownUntil: now + backoffMs, secondaryStreak: nextStreak };
 }
 
@@ -138,6 +140,11 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
   const now = options.now ?? Date.now;
   let cooldownStore = options.cooldownStore;
   const cooldowns = new Map<number, GitHubCooldownState>();
+  const cooldownEpochs = new Map<number, number>();
+
+  function bumpEpoch(installationId: number) {
+    cooldownEpochs.set(installationId, (cooldownEpochs.get(installationId) ?? 0) + 1);
+  }
 
   function getCooldown(installationId: number): GitHubCooldownState | undefined {
     const mem = cooldowns.get(installationId);
@@ -154,13 +161,20 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
   }
 
   function setCooldown(installationId: number, state: GitHubCooldownState) {
-    cooldowns.set(installationId, state);
-    cooldownStore?.set(installationId, state);
+    bumpEpoch(installationId);
+    const current = getCooldown(installationId);
+    const merged: GitHubCooldownState = {
+      cooldownUntil: Math.max(current?.cooldownUntil ?? 0, state.cooldownUntil),
+      secondaryStreak: state.secondaryStreak === 0 ? (current?.secondaryStreak ?? 0) : Math.max(current?.secondaryStreak ?? 0, state.secondaryStreak),
+    };
+    cooldowns.set(installationId, merged);
+    cooldownStore?.set(installationId, merged);
   }
 
   function clearCooldown(installationId: number) {
     const existing = getCooldown(installationId);
     if (!existing || (existing.cooldownUntil === 0 && existing.secondaryStreak === 0)) return;
+    bumpEpoch(installationId);
     cooldowns.set(installationId, { cooldownUntil: 0, secondaryStreak: 0 });
     if (cooldownStore?.clear) cooldownStore.clear(installationId);
     else cooldownStore?.set(installationId, { cooldownUntil: 0, secondaryStreak: 0 });
@@ -184,56 +198,34 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
   const execution = apps.get("local-agent");
   const review = apps.get("grok-bot");
   if (!execution || !review) throw new Error("必须登记执行和审查 GitHub App");
+  const executionApp = execution;
+  const reviewApp = review;
   const registered = [...apps.values()];
   if (new Set(registered.map(({ id }) => id)).size !== registered.length
     || new Set(registered.map(({ slug }) => slug.toLowerCase())).size !== registered.length) {
     throw new Error("GitHub App 身份必须相互独立");
   }
-  await Promise.all(registered.map(async (app) => {
-    try {
-      const identity = await appRequest(fetcher, app, "/app", signal);
-      if (identity?.id === app.id && identity.slug === app.slug) return;
-    } catch {
-      // Keep transport and authentication errors out of startup diagnostics.
-    }
-    throw new Error("GitHub App 身份验证失败");
-  }));
 
   const installations = new Map<string, Installation>();
-  for (const repo of config.workflows.keys()) {
-    const [executionInstallation, reviewInstallation] = await Promise.all([execution, review].map(async (app) => {
-      try {
-        const installation = await appRequest(fetcher, app, `/repos/${repo}/installation`, signal);
-        if (installation?.app_id === app.id && isId(installation.id) && installation.suspended_at === null) {
-          return { id: installation.id, app, repository: repo };
-        }
-      } catch {
-        // The failed response can contain credentials or API request details.
-      }
-      throw new Error("GitHub App 未在配置仓库中有效安装");
-    }));
-    if (executionInstallation.id === reviewInstallation.id) throw new Error("执行与审查的 GitHub App 安装必须相互独立");
-    installations.set(repo.toLowerCase(), executionInstallation);
+  const tokens = new Map<string, Promise<Token>>();
+
+  async function recordAppRateLimit(installationId: number, response: Response) {
+    const currentNow = now();
+    const active = getCooldown(installationId);
+    const verdict = await classifyRateLimitResponse(response, currentNow, active?.secondaryStreak ?? 0);
+    if (verdict.limited) {
+      setCooldown(installationId, {
+        cooldownUntil: Math.max(active?.cooldownUntil ?? 0, verdict.cooldownUntil),
+        secondaryStreak: verdict.secondaryStreak,
+      });
+    }
   }
 
-  // Dialogue and polling use short-lived repository-scoped read credentials. The review
-  // identity is validated independently and has no access to these compatibility requests.
-  const tokens = new Map<string, Promise<Token>>();
   async function mint(installation: Installation): Promise<Token> {
     const token = await appRequest(fetcher, installation.app, `/app/installations/${installation.id}/access_tokens`, signal, {
       repositories: [installation.repository.split("/")[1]],
       permissions: { contents: "read", issues: "read", pull_requests: "read" },
-    }, async (response) => {
-      const currentNow = now();
-      const active = getCooldown(installation.id);
-      const verdict = await classifyRateLimitResponse(response, currentNow, active?.secondaryStreak ?? 0);
-      if (verdict.limited) {
-        setCooldown(installation.id, {
-          cooldownUntil: Math.max(active?.cooldownUntil ?? 0, verdict.cooldownUntil),
-          secondaryStreak: verdict.secondaryStreak,
-        });
-      }
-    });
+    }, (response) => recordAppRateLimit(installation.id, response));
     const expiresAt = typeof token?.expires_at === "string" ? Date.parse(token.expires_at) : NaN;
     if (typeof token?.token !== "string" || !token.token || !(expiresAt > now())) throw new Error("GitHub App 凭据无效");
     observeReadCredential?.(token.token);
@@ -249,22 +241,72 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     return pending;
   }
 
-  // Fail startup before Discord can report readiness if the installation lacks read permissions.
-  for (const [repo, installation] of installations) {
-    await mintAndCache(repo, installation);
+  let initialized = false;
+  let initializing: Promise<void> | undefined;
+  async function ensureInitialized() {
+    if (initialized) return;
+    initializing ??= (async () => {
+      await Promise.all(registered.map(async (app) => {
+        try {
+          const identity = await appRequest(fetcher, app, "/app", signal, undefined, (r) => recordAppRateLimit(0, r));
+          if (identity?.id === app.id && identity.slug === app.slug) return;
+        } catch {
+          // Keep transport and authentication errors out of startup diagnostics.
+        }
+        throw new Error("GitHub App 身份验证失败");
+      }));
+
+      for (const repo of config.workflows.keys()) {
+        const [executionInstallation, reviewInstallation] = await Promise.all([executionApp, reviewApp].map(async (app) => {
+          try {
+            const installation = await appRequest(fetcher, app, `/repos/${repo}/installation`, signal, undefined, (r) => recordAppRateLimit(0, r));
+            if (installation?.app_id === app.id && isId(installation.id) && installation.suspended_at === null) {
+              return { id: installation.id, app, repository: repo };
+            }
+          } catch {
+            // The failed response can contain credentials or API request details.
+          }
+          throw new Error("GitHub App 未在配置仓库中有效安装");
+        }));
+        if (executionInstallation.id === reviewInstallation.id) throw new Error("执行与审查的 GitHub App 安装必须相互独立");
+        installations.set(repo.toLowerCase(), executionInstallation);
+      }
+
+      // Fail startup before Discord can report readiness if the installation lacks read permissions.
+      for (const [repo, installation] of installations) {
+        await mintAndCache(repo, installation);
+      }
+      initialized = true;
+    })().finally(() => { initializing = undefined; });
+    return initializing;
   }
+
+  const startupCooldown = cooldownStore?.active?.(now());
+  if (!startupCooldown || now() >= startupCooldown.cooldownUntil) {
+    await ensureInitialized();
+  }
+
+  const configuredRepos = new Set([...config.workflows.keys()].map((repo) => repo.toLowerCase()));
 
   const fetchRepository: typeof fetch = async (input, options) => {
     const request = input instanceof Request ? input : undefined;
     const url = new URL(input instanceof Request ? input.url : input);
     const repo = /^\/repos\/([a-z\d-]+\/[a-z\d_.-]+)(?:\/|$)/i.exec(url.pathname)?.[1].toLowerCase();
-    const installation = repo && installations.get(repo);
-    if (url.origin !== api || url.username || url.password || !repo || !installation || (options?.method ?? request?.method ?? "GET") !== "GET") {
+    if (url.origin !== api || url.username || url.password || !repo || !configuredRepos.has(repo) || (options?.method ?? request?.method ?? "GET") !== "GET") {
       throw new Error("GitHub 请求超出已验证的只读仓库范围");
     }
     const requestSignal = options?.signal ?? request?.signal;
     requestSignal?.throwIfAborted();
     const currentNow = now();
+    if (!initialized) {
+      const deferredCooldown = cooldownStore?.active?.(currentNow);
+      if (deferredCooldown && currentNow < deferredCooldown.cooldownUntil) {
+        return cooldownResponse(deferredCooldown.cooldownUntil, currentNow);
+      }
+      await ensureInitialized();
+    }
+    const installation = installations.get(repo);
+    if (!installation) throw new Error("GitHub 请求超出已验证的只读仓库范围");
     const activeCooldown = getCooldown(installation.id);
     if (activeCooldown && currentNow < activeCooldown.cooldownUntil) {
       return cooldownResponse(activeCooldown.cooldownUntil, currentNow);
@@ -277,21 +319,28 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     pending ??= mintAndCache(repo, installation);
     const { value } = await pending;
     requestSignal?.throwIfAborted();
+    const nowAfterToken = now();
+    const cooldownAfterToken = getCooldown(installation.id);
+    if (cooldownAfterToken && nowAfterToken < cooldownAfterToken.cooldownUntil) {
+      return cooldownResponse(cooldownAfterToken.cooldownUntil, nowAfterToken);
+    }
     const headers = new Headers(options?.headers ?? request?.headers);
     headers.set("Authorization", `Bearer ${value}`);
+    const epochBefore = cooldownEpochs.get(installation.id) ?? 0;
     const response = await fetcher(url, { ...options, headers, method: "GET", redirect: "error", signal: requestSignal });
     if (response.status === 401 && tokens.get(repo) === pending) tokens.delete(repo);
     if (response.status === 403 || response.status === 429) {
-      const verdict = await classifyRateLimitResponse(response, now(), activeCooldown?.secondaryStreak ?? 0);
+      const latestCooldown = getCooldown(installation.id);
+      const verdict = await classifyRateLimitResponse(response, now(), latestCooldown?.secondaryStreak ?? 0);
       if (verdict.limited) {
         setCooldown(installation.id, {
-          cooldownUntil: Math.max(activeCooldown?.cooldownUntil ?? 0, verdict.cooldownUntil),
+          cooldownUntil: Math.max(latestCooldown?.cooldownUntil ?? 0, verdict.cooldownUntil),
           secondaryStreak: verdict.secondaryStreak,
         });
-      } else {
+      } else if ((cooldownEpochs.get(installation.id) ?? 0) === epochBefore) {
         clearCooldown(installation.id);
       }
-    } else {
+    } else if ((cooldownEpochs.get(installation.id) ?? 0) === epochBefore) {
       clearCooldown(installation.id);
     }
     return response;

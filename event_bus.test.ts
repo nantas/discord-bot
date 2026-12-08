@@ -1974,3 +1974,73 @@ test("GitHub reader binds numeric repository identity and handles organization f
   repositoryId = 666;
   await assert.rejects(read(issue, workflow()), /github_object_repository_mismatch/);
 });
+
+test("deferred inbox head blocks newer events for the same object while allowing other objects to proceed", async (context) => {
+  let failPr = true;
+  const f = fixture(context, {
+    readObject: async (ref) => {
+      if (ref.object.kind === "pull_request" && failPr) throw new Error("503");
+      return ref.object.kind === "issue" ? { ...issueState, labels: ["type:tooling"], stage: "ready" } : prState;
+    },
+  });
+  f.bus.subscribe(sub(pr));
+  await f.bus.processOnce();
+
+  const comment = (n: number) => event(n, pr, { event: "issue_comment", action: "created", commentId: n });
+  f.events.push(comment(1));
+  await f.consume();
+
+  // While event 1 (PR) is deferred, event 2 (same PR) must stay pending; event 3 (different issue) still proceeds.
+  failPr = false;
+  f.events.push(comment(2), event(3, issue));
+  await f.consume();
+  assert.deepEqual(readRows(f.database, "SELECT position, status FROM event_inbox ORDER BY position"), [
+    { position: 1, status: "pending" },
+    { position: 2, status: "pending" },
+    { position: 3, status: "processed" },
+  ]);
+  assert.deepEqual(f.deliveries.map((d) => d.deliveryId), []);
+  assert.equal(f.routes.length, 1);
+
+  f.advance();
+  await f.bus.processOnce();
+  assert.deepEqual(readRows(f.database, "SELECT position, status FROM event_inbox ORDER BY position"), [
+    { position: 1, status: "processed" },
+    { position: 2, status: "processed" },
+    { position: 3, status: "processed" },
+  ]);
+  assert.deepEqual(f.deliveries.map((d) => d.deliveryId), ["delivery-1"]);
+  f.bus.ackDelivery(f.deliveries[0]);
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map((d) => d.deliveryId), ["delivery-1", "delivery-2"]);
+});
+
+test("deferred head-of-line delivery blocks later deliveries for the same transaction until ACKed", async (context) => {
+  let failRead = false;
+  const f = fixture(context, {
+    readObject: async () => {
+      if (failRead) throw new Error("503");
+      return prState;
+    },
+  });
+  f.bus.subscribe(sub(pr, {
+    eventActions: [{ event: "pull_request", actions: ["opened"] }, { event: "issue_comment", actions: ["created"] }],
+  }));
+  f.events.push(event(1, pr), event(2, pr, { event: "issue_comment", action: "created", commentId: 2 }));
+  await f.consume();
+  assert.deepEqual(f.deliveries.map((d) => d.deliveryId), ["delivery-1"]);
+
+  // Re-validation fails for delivery-1: delivery-2 must NOT jump ahead before delivery-1 is ACKed.
+  failRead = true;
+  await f.bus.processOnce();
+  failRead = false;
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map((d) => d.deliveryId), ["delivery-1"]);
+
+  f.advance();
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map((d) => d.deliveryId), ["delivery-1", "delivery-1"]);
+  f.bus.ackDelivery(f.deliveries[0]);
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map((d) => d.deliveryId), ["delivery-1", "delivery-1", "delivery-2"]);
+});

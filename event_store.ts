@@ -198,11 +198,16 @@ export class EventStore {
       set: (installationId: number, state: GitHubCooldownState): void => {
         this.db.prepare(`INSERT INTO github_rate_limits (installation_id, cooldown_until, secondary_streak)
           VALUES (?, ?, ?) ON CONFLICT(installation_id) DO UPDATE SET
-          cooldown_until = excluded.cooldown_until, secondary_streak = excluded.secondary_streak`)
+          cooldown_until = MAX(cooldown_until, excluded.cooldown_until), secondary_streak = excluded.secondary_streak`)
           .run(installationId, state.cooldownUntil, state.secondaryStreak);
       },
       clear: (installationId: number): void => {
         this.db.prepare("DELETE FROM github_rate_limits WHERE installation_id = ?").run(installationId);
+      },
+      active: (now: number): GitHubCooldownState | undefined => {
+        const row = this.db.prepare("SELECT cooldown_until, secondary_streak FROM github_rate_limits WHERE cooldown_until > ? ORDER BY cooldown_until DESC LIMIT 1")
+          .get(now) as { cooldown_until: number; secondary_streak: number } | undefined;
+        return row ? { cooldownUntil: row.cooldown_until, secondaryStreak: row.secondary_streak } : undefined;
       },
     };
   }
@@ -352,9 +357,9 @@ export class EventStore {
     if (!result.changes) throw new Error("event_ack_not_persisted");
   }
 
-  pendingEvents(afterPosition: number, throughPosition: number, now = this.now()): InboxRow[] {
+  pendingEvents(afterPosition: number, throughPosition: number): InboxRow[] {
     return this.db.prepare(`SELECT * FROM event_inbox WHERE status = 'pending' AND position > ? AND position <= ?
-      AND next_attempt_at <= ? ORDER BY position LIMIT 100`).all(afterPosition, throughPosition, now) as InboxRow[];
+      ORDER BY position LIMIT 100`).all(afterPosition, throughPosition) as InboxRow[];
   }
 
   deferEvent(position: number, nextAttemptAt: number): void {
@@ -521,10 +526,10 @@ export class EventStore {
 
   pendingDeliveries(now = this.now()): (Delivery & { retryCount?: number })[] {
     return (this.db.prepare(`SELECT payload, retry_count FROM (
-      SELECT payload, retry_count, ordering, row_number() OVER (PARTITION BY transactionId ORDER BY ordering, rowid) AS rank
-      FROM event_deliveries AS delivery WHERE receipt IS NULL AND stale = 0 AND next_attempt_at <= ?
+      SELECT payload, retry_count, next_attempt_at, ordering, row_number() OVER (PARTITION BY transactionId ORDER BY ordering, rowid) AS rank
+      FROM event_deliveries AS delivery WHERE receipt IS NULL AND stale = 0
       AND NOT EXISTS (SELECT 1 FROM event_subscriptions WHERE replayPending = 1 AND transactionId = delivery.transactionId)
-    ) WHERE rank = 1 ORDER BY ordering`).all(now))
+    ) WHERE rank = 1 AND next_attempt_at <= ? ORDER BY ordering`).all(now))
       .map((row) => Object.assign(JSON.parse(row.payload as string) as Delivery, { retryCount: row.retry_count as number }));
   }
 
@@ -760,4 +765,42 @@ export class EventStore {
 
 export function accepts(sub: Subscription, event: EventIdentity): boolean {
   return (JSON.parse(sub.eventActions) as EventFilter[]).some((filter) => filter.event === event.name && filter.actions.includes(event.action));
+}
+
+export function openPersistentCooldownStore(path: string): GitHubCooldownStore & { close(): void } {
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`
+      PRAGMA busy_timeout = 5000;
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS github_rate_limits (
+        installation_id INTEGER PRIMARY KEY, cooldown_until INTEGER NOT NULL, secondary_streak INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
+    `);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  return {
+    get(installationId: number) {
+      const row = db.prepare("SELECT cooldown_until, secondary_streak FROM github_rate_limits WHERE installation_id = ?")
+        .get(installationId) as { cooldown_until: number; secondary_streak: number } | undefined;
+      return row ? { cooldownUntil: row.cooldown_until, secondaryStreak: row.secondary_streak } : undefined;
+    },
+    set(installationId: number, state: GitHubCooldownState) {
+      db.prepare(`INSERT INTO github_rate_limits (installation_id, cooldown_until, secondary_streak)
+        VALUES (?, ?, ?) ON CONFLICT(installation_id) DO UPDATE SET
+        cooldown_until = MAX(cooldown_until, excluded.cooldown_until), secondary_streak = excluded.secondary_streak`)
+        .run(installationId, state.cooldownUntil, state.secondaryStreak);
+    },
+    clear(installationId: number) {
+      db.prepare("DELETE FROM github_rate_limits WHERE installation_id = ?").run(installationId);
+    },
+    active(now: number) {
+      const row = db.prepare("SELECT cooldown_until, secondary_streak FROM github_rate_limits WHERE cooldown_until > ? ORDER BY cooldown_until DESC LIMIT 1")
+        .get(now) as { cooldown_until: number; secondary_streak: number } | undefined;
+      return row ? { cooldownUntil: row.cooldown_until, secondaryStreak: row.secondary_streak } : undefined;
+    },
+    close() { db.close(); },
+  };
 }

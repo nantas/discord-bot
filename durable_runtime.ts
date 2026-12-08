@@ -1137,7 +1137,8 @@ export class DurableRuntime {
       } catch (error) {
         if (signal?.aborted) return;
         if (!(error instanceof GitHubObjectUnavailable)) {
-          this.store.deferNativeAction(deliveryId, this.store.now() + retryDelayMs(retryCount, error));
+          const failedAt = this.store.now();
+          this.store.deferNativeAction(deliveryId, failedAt + retryDelayMs(retryCount, error, failedAt));
           continue;
         }
         this.store.events.atomic(() => {
@@ -1163,14 +1164,22 @@ export class DurableRuntime {
       if (!workflow) continue;
       const interval = workflow.issue.stageSource.reconcileSeconds * 1000;
       const now = this.store.now();
-      const due = this.approvalReconcileAfter.get(approval.approvalId) ?? approval.requestedAt + interval;
+      const persistedDue = approval.reconcile_next_attempt_at ?? 0;
+      const due = Math.max(persistedDue, this.approvalReconcileAfter.get(approval.approvalId) ?? approval.requestedAt + interval);
       if (now < due) continue;
       this.approvalReconcileAfter.set(approval.approvalId, now + interval);
+      this.store.scheduleApprovalReconcile(approval.approvalId, now + interval, "defer");
       try {
         await this.reconcileApproval(tx, approval, workflow, signal);
+        const settledAt = this.store.now();
+        this.approvalReconcileAfter.set(approval.approvalId, settledAt + interval);
+        this.store.scheduleApprovalReconcile(approval.approvalId, settledAt + interval, "reset");
       } catch (error) {
-        const delayMs = retryDelayMs(0, error);
-        if (delayMs > interval) this.approvalReconcileAfter.set(approval.approvalId, now + delayMs);
+        if (signal?.aborted) return;
+        const failedAt = this.store.now();
+        const delayMs = Math.max(interval, retryDelayMs(approval.reconcile_retry_count ?? 0, error, failedAt));
+        this.approvalReconcileAfter.set(approval.approvalId, failedAt + delayMs);
+        this.store.scheduleApprovalReconcile(approval.approvalId, failedAt + delayMs, "fail");
       }
     }
   }

@@ -7,7 +7,7 @@ import { createBotProtocolLoader } from "./bot_protocol.ts";
 import { dialogueDispatch, dialogueDispatchTools } from "./dialogue_dispatch.ts";
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 import { createSelfDeploy } from "./self_deploy.ts";
-import { EventStore } from "./event_store.ts";
+import { EventStore, openPersistentCooldownStore } from "./event_store.ts";
 import { configureBotModels } from "./bot_models.ts";
 import { logReady } from "./bot_ready.ts";
 import { readBotSettings, readNativeBotSettings } from "./bot_settings.ts";
@@ -110,18 +110,20 @@ async function main() {
   const settings = nativeSettings ?? readBotSettings(process.argv[2]);
   const { env } = settings;
   const githubReadCredentials = new Set<string>();
-  const githubFetcher = nativeSettings
-    ? await (await import("./native_github.ts")).openNativeGitHub(nativeSettings.config, shutdown.signal, undefined, value => {
-      githubReadCredentials.add(value);
-      webConsole?.registerRedactionSecret(value);
-    }) : undefined;
-  shutdown.signal.throwIfAborted();
+  let startupCooldownStore: ReturnType<typeof openPersistentCooldownStore> | undefined;
   if (nativeSettings) {
     const nativeState = (await import("./native_config.ts")).openNativeState(nativeSettings.config.instance.stateDir);
     state = nativeState;
     env.STATE_PATH = join(nativeState.directory, "github-discord.sqlite3");
     env.DISCORD_ASK_STATE_PATH = join(nativeState.directory, "discord-ask.sqlite3");
+    startupCooldownStore = openPersistentCooldownStore(join(nativeState.directory, "events.sqlite3"));
   }
+  const githubFetcher = nativeSettings
+    ? await (await import("./native_github.ts")).openNativeGitHub(nativeSettings.config, shutdown.signal, undefined, value => {
+      githubReadCredentials.add(value);
+      webConsole?.registerRedactionSecret(value);
+    }, { cooldownStore: startupCooldownStore }) : undefined;
+  shutdown.signal.throwIfAborted();
   const token = required(env, "DISCORD_BOT_TOKEN");
   const guildId = required(env, "DISCORD_GUILD_ID");
   if (!/^\d{17,20}$/.test(guildId)) throw new Error("DISCORD_GUILD_ID 必须是 Discord ID");
@@ -202,6 +204,8 @@ async function main() {
       },
     }, relaySecret);
     githubFetcher.bindCooldownStore(eventBus.store.cooldownStore());
+    startupCooldownStore?.close();
+    startupCooldownStore = undefined;
     const { leaseSeconds, maxConcurrentTransactions, dispatchTimeoutSeconds } = config.global.transaction;
     const store = dialogueStore = new DurableStore(eventBus.store, { leaseMs: leaseSeconds * 1000, maxConcurrent: maxConcurrentTransactions });
     dialogueEventsPath = join(state.directory, "events.sqlite3");

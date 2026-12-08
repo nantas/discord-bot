@@ -78,10 +78,12 @@ export class InvalidGitHubActivity extends Error {
 export class GitHubHttpError extends Error {
   readonly status: number;
   readonly retryAfterMs?: number;
-  constructor(message: string, status: number, retryAfterMs?: number) {
+  readonly resetAtMs?: number;
+  constructor(message: string, status: number, retryAfterMs?: number, resetAtMs?: number) {
     super(message);
     this.status = status;
     this.retryAfterMs = retryAfterMs;
+    this.resetAtMs = resetAtMs;
   }
 }
 
@@ -101,14 +103,22 @@ export function readGitHubRetryAfterMs(response: Response, now = Date.now()): nu
   return response.status === 429 ? 60_000 : undefined;
 }
 
-export function retryDelayMs(retryCount: number, error?: unknown): number {
+function readGitHubResetAtMs(response: Response): number | undefined {
+  if (response.status !== 403 && response.status !== 429) return undefined;
+  if (response.headers.get("x-ratelimit-remaining")?.trim() !== "0") return undefined;
+  const reset = response.headers.get("x-ratelimit-reset")?.trim();
+  return reset && /^\d+$/.test(reset) ? Number(reset) * 1_000 + 1_000 : undefined;
+}
+
+export function retryDelayMs(retryCount: number, error?: unknown, now = Date.now()): number {
   const exponential = Math.min(300_000, 5_000 * 2 ** Math.min(retryCount, 6));
   const retryAfter = error instanceof GitHubHttpError && error.retryAfterMs !== undefined ? error.retryAfterMs : 0;
-  return Math.max(exponential, retryAfter);
+  const resetWait = error instanceof GitHubHttpError && error.resetAtMs !== undefined ? Math.max(1_000, error.resetAtMs - now) : 0;
+  return Math.max(exponential, retryAfter, resetWait);
 }
 
 function githubHttpError(message: string, response: Response) {
-  return new GitHubHttpError(message, response.status, readGitHubRetryAfterMs(response));
+  return new GitHubHttpError(message, response.status, readGitHubRetryAfterMs(response), readGitHubResetAtMs(response));
 }
 
 export function createGitHubPullRequestActivityReaders(fetchRepository: typeof fetch) {

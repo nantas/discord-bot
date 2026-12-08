@@ -11,7 +11,7 @@ import { EventBus } from "./event_bus.ts";
 import { createGitHubObjectReader, createGitHubReviewReader } from "./event_github.ts";
 import type { SequencedEvent } from "./event_relay.ts";
 import type { Workflow } from "./event_router.ts";
-import { EventStore } from "./event_store.ts";
+import { EventStore, openPersistentCooldownStore } from "./event_store.ts";
 import type { NativeConfig } from "./native_config.ts";
 import { openNativeGitHub } from "./native_github.ts";
 
@@ -30,12 +30,16 @@ function makeWorkflow(repository: string): Workflow {
     allowProjectResourceTrust: false,
     approval: { mode: "discord", approvers: ["1"], githubApprovers: ["61"] },
     issue: {
+      primaryLabelPattern: "^type:",
       stageSource: { kind: "github-issue-field", field: "Stage", reconcileSeconds: 300 },
-      routes: [{ when: { labels: ["type:tooling"], stage: "ready" }, action: "EXEC", description: "run" }],
-      defaultAction: "SILENT",
+      stageKeys: ["untriaged", "ready"],
+      emptyStageKey: "untriaged",
+      matrix: { "type:tooling": { untriaged: "SILENT", ready: "EXEC" } },
+      fallback: { untriaged: "SILENT", ready: "SILENT" },
+      overrides: [],
     },
-    pullRequest: { unsubscribed: "REVIEW" },
-    actions: { EXEC: "exec", CONSULT: "consult", REVIEW: "review", ISSUE_CREATE: "issue-create", NOTIFY: "notify" },
+    pullRequest: { subscriptionFirst: true, unsubscribed: "REVIEW", includeDrafts: true, authors: "all" },
+    actions: { EXEC: "exec", CONSULT: "consult", REVIEW: "review", ISSUE_CREATE: "issue-create", NOTIFY: "notify", SILENT: "silent" },
   } as unknown as Workflow;
 }
 
@@ -271,9 +275,7 @@ test("backlogged issues, inbox events, and native actions do not multiply reques
   };
 
   const openStack = async () => {
-    const storeTemp = new EventStore(dbPath, "test", () => now);
-    const cooldownStore = storeTemp.cooldownStore();
-    storeTemp.close();
+    const cooldownStore = openPersistentCooldownStore(dbPath);
     const ghFetch = await openNativeGitHub(config, new AbortController().signal, fetcher, undefined, {
       now: () => now,
       cooldownStore,
@@ -284,6 +286,7 @@ test("backlogged issues, inbox events, and native actions do not multiply reques
       dispatch: async () => {},
     }, () => now, 900);
     ghFetch.bindCooldownStore(bus.store.cooldownStore());
+    cooldownStore.close();
     const dStore = new DurableStore(bus.store, { now: () => now });
     const runtime = new DurableRuntime({
       bus,
@@ -383,9 +386,19 @@ test("backlogged issues, inbox events, and native actions do not multiply reques
   serverMode = "ok";
   await stack.bus.processOnce();
   await stack.runtime.processOnce();
-  assert.equal(stack.bus.store.pendingEvents(0, 100, now).length, 0);
-  assert.equal(stack.dStore.nativeActions(now).length, 0);
-  assert.equal(stack.bus.store.dueIssues(now).length, 0);
+  assert.equal(
+    stack.bus.store.db.prepare("SELECT count(*) AS count FROM event_inbox WHERE status = 'pending'").get()?.count,
+    0,
+  );
+  assert.equal(
+    stack.bus.store.db.prepare("SELECT count(*) AS count FROM native_action_events").get()?.count,
+    0,
+  );
+  assert.equal(
+    stack.bus.store.db.prepare("SELECT count(*) AS count FROM event_issue_snapshots WHERE dueAt <= ?").get(now)?.count,
+    0,
+  );
+  assert.equal(stack.bus.store.db.prepare("SELECT count(*) AS count FROM event_routes").get()?.count, 3);
 
   // Verify 404/410 retirement semantics remain intact
   now += 300_000;
@@ -418,4 +431,213 @@ test("legacy native_action_events schema upgrades idempotently with existing row
       es.close();
     }
   }
+});
+
+test("in-flight success does not clear newer cooldown, Retry-After >1800s is preserved, and restart during cooldown emits zero wire requests", async (context) => {
+  let now = 1_700_000_000_000;
+  const workflows = new Map([[repo.fullName, makeWorkflow(repo.fullName)]]);
+  const { dir, config } = setupFakeAppEnv(context, workflows);
+  const db = new EventStore(join(dir, "cooldown.sqlite3"), "test");
+  context.after(() => db.close());
+  const store = db.cooldownStore();
+
+  const hold = Promise.withResolvers<Response>();
+  const started = Promise.withResolvers<void>();
+  const fake = createFakeFetcher((url) => {
+    if (url.pathname.endsWith("/1")) {
+      started.resolve();
+      return hold.promise;
+    }
+    if (url.pathname.endsWith("/2")) {
+      return new Response(null, { status: 429, headers: { "retry-after": "3600" } });
+    }
+    return Response.json({ ok: true });
+  }, () => now);
+
+  const wirePaths: string[] = [];
+  const wireFetch: typeof fetch = (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    wirePaths.push(url.pathname);
+    return fake.fetcher(input, init);
+  };
+
+  const open = () => openNativeGitHub(config, new AbortController().signal, wireFetch, undefined, { now: () => now, cooldownStore: store });
+  const gh = await open();
+  const base = `https://api.github.com/repos/${repo.fullName}/issues/`;
+
+  // Start slow request 1 before cooldown, then trigger 3600s Retry-After on request 2
+  const slow = gh(`${base}1`);
+  await started.promise;
+  const r2 = await gh(`${base}2`);
+  assert.equal(r2.status, 429);
+  assert.equal((store.get(9001)!.cooldownUntil - now) / 1000, 3600);
+
+  // Restart while cooldown is active: zero wire requests (no /app, /installation, or /access_tokens)
+  const beforeRestartCount = wirePaths.length;
+  const restartedGh = await open();
+  assert.deepEqual(wirePaths.slice(beforeRestartCount), []);
+
+  // Late success of in-flight request 1 must NOT clear the cooldown established by request 2
+  hold.resolve(Response.json({ ok: true }));
+  await slow;
+  assert.ok(store.get(9001)!.cooldownUntil > now);
+
+  const beforeCooldownCheck = wirePaths.length;
+  const r3 = await gh(`${base}3`);
+  const r3Restarted = await restartedGh(`${base}3`);
+  assert.equal(r3.status, 429);
+  assert.equal(r3Restarted.status, 429);
+  assert.equal(wirePaths.length - beforeCooldownCheck, 0);
+
+  // After 3600s cooldown expires, restarted client lazily initializes and recovers
+  now += 3_600_000;
+  const r4 = await restartedGh(`${base}4`);
+  assert.equal(r4.status, 200);
+  assert.ok(wirePaths.slice(beforeCooldownCheck).includes(`/repos/${repo.fullName}/issues/4`));
+});
+
+test("reconcileIssues computes transient failure backoff from failure-completion time rather than loop start", async (context) => {
+  let now = 1_700_000_000_000;
+  let calls = 0;
+  const workflows = new Map([[repo.fullName, makeWorkflow(repo.fullName)]]);
+  const bus = new EventBus(":memory:", { consumerId: "test", pull: async () => [], ack: async () => {} }, workflows, {
+    async readObject() {
+      calls++;
+      now += 10_000;
+      throw new Error("timeout");
+    },
+  }, () => now);
+  context.after(() => bus.close());
+
+  bus.watchIssue({ repository: repo, object: { kind: "issue", number: 1 } });
+  await bus.processOnce();
+  const row = bus.store.db.prepare("SELECT dueAt FROM event_issue_snapshots WHERE number = 1").get() as { dueAt: number };
+  assert.equal(row.dueAt - now, 5_000);
+
+  now += 1_000;
+  await bus.processOnce();
+  assert.equal(calls, 1);
+});
+
+test("concurrent token-await race, shorter concurrent 429, and startup mint 429 preserve monotonic cooldown", async (context) => {
+  let now = 1_700_000_000_000;
+  const workflows = new Map([
+    [repo.fullName, makeWorkflow(repo.fullName)],
+    [repo2.fullName, makeWorkflow(repo2.fullName)],
+  ]);
+  const { dir, config } = setupFakeAppEnv(context, workflows);
+  const db = new EventStore(join(dir, "race.sqlite3"), "test");
+  context.after(() => db.close());
+  const store = db.cooldownStore();
+
+  // 1) Token-await race: repoB starts minting (held), repoA triggers 120s 429, then repoB token resolves.
+  // repoB must re-check cooldown after await pending and emit 0 GETs.
+  const mintB = Promise.withResolvers<Response>();
+  const mintBStarted = Promise.withResolvers<void>();
+  let firstMintB = true;
+  let repoBGetCalls = 0;
+  const wirePaths: string[] = [];
+
+  const raceFetcher: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    wirePaths.push(url.pathname);
+    if (url.pathname === "/app") {
+      const auth = new Headers(init?.headers).get("Authorization") ?? "";
+      const payload = JSON.parse(Buffer.from(auth.split(".")[1], "base64url").toString("utf8")) as { iss: string };
+      return Response.json(payload.iss === "101" ? { id: 101, slug: "local-agent" } : { id: 102, slug: "grok-bot" });
+    }
+    if (/^\/repos\/[^/]+\/[^/]+\/installation$/.test(url.pathname)) {
+      const auth = new Headers(init?.headers).get("Authorization") ?? "";
+      const payload = JSON.parse(Buffer.from(auth.split(".")[1], "base64url").toString("utf8")) as { iss: string };
+      return Response.json(
+        payload.iss === "101"
+          ? { id: 9001, app_id: 101, suspended_at: null }
+          : { id: 9002, app_id: 102, suspended_at: null },
+      );
+    }
+    if (url.pathname === "/app/installations/9001/access_tokens") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { repositories?: string[] };
+      if (body.repositories?.[0] === "other" && !firstMintB) {
+        mintBStarted.resolve();
+        return mintB.promise;
+      }
+      if (body.repositories?.[0] === "other") firstMintB = false;
+      return Response.json({ token: "ghs_tok", expires_at: new Date(now + 120_000).toISOString() });
+    }
+    if (url.pathname.startsWith(`/repos/${repo.fullName}/`)) {
+      return new Response(null, { status: 429, headers: { "retry-after": "120" } });
+    }
+    if (url.pathname.startsWith(`/repos/${repo2.fullName}/`)) {
+      repoBGetCalls++;
+      return Response.json({ ok: true });
+    }
+    return new Response(null, { status: 404 });
+  };
+
+  const gh = await openNativeGitHub(config, new AbortController().signal, raceFetcher, undefined, { now: () => now, cooldownStore: store });
+  // Advance 70s so repoB token is within 60s expiry window and must re-mint
+  now += 70_000;
+  const reqB = gh(`https://api.github.com/repos/${repo2.fullName}/issues/1`);
+  await mintBStarted.promise;
+
+  // Meanwhile repoA triggers 120s cooldown
+  const reqA = await gh(`https://api.github.com/repos/${repo.fullName}/issues/1`);
+  assert.equal(reqA.status, 429);
+  const expectedUntil = now + 120_000;
+
+  // Release repoB token mint: repoB must return synthetic 429 with 0 wire GETs and preserve cooldown
+  mintB.resolve(Response.json({ token: "ghs_tok_b2", expires_at: new Date(now + 3_600_000).toISOString() }));
+  const resB = await reqB;
+  assert.equal(resB.status, 429);
+  assert.equal(repoBGetCalls, 0);
+  assert.equal(store.get(9001)!.cooldownUntil, expectedUntil);
+
+  // 2) Concurrent 429s: 300s arrives first, 30s arrives second -> cooldownUntil stays >= +300s
+  // (previous secondary 429 had streak=1, so next secondary 429 has streak=2 -> 300s * 2 = 600s)
+  now += 120_000;
+  const holdShort = Promise.withResolvers<Response>();
+  const shortStarted = Promise.withResolvers<void>();
+  const concurrentFetcher: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.pathname === "/app" || url.pathname.endsWith("/installation") || url.pathname.endsWith("/access_tokens")) {
+      return raceFetcher(input, init);
+    }
+    if (url.pathname.endsWith("/short")) {
+      shortStarted.resolve();
+      return holdShort.promise;
+    }
+    return new Response(null, { status: 429, headers: { "retry-after": "300" } });
+  };
+  firstMintB = true;
+  const gh2 = await openNativeGitHub(config, new AbortController().signal, concurrentFetcher, undefined, { now: () => now, cooldownStore: store });
+  const pShort = gh2(`https://api.github.com/repos/${repo.fullName}/issues/short`);
+  await shortStarted.promise;
+  await gh2(`https://api.github.com/repos/${repo.fullName}/issues/long`);
+  const longUntil = store.get(9001)!.cooldownUntil;
+  assert.equal(longUntil, now + 600_000);
+  holdShort.resolve(new Response(null, { status: 429, headers: { "retry-after": "30" } }));
+  await pShort;
+  assert.equal(store.get(9001)!.cooldownUntil, longUntil);
+
+  // 3) Startup mint 429 persists cooldown before throwing; subsequent restart emits 0 wire requests
+  const startupDb = new EventStore(join(dir, "startup429.sqlite3"), "test");
+  context.after(() => startupDb.close());
+  const startupStore = startupDb.cooldownStore();
+  const startupWire: string[] = [];
+  const startupMint429Fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    startupWire.push(url.pathname);
+    if (url.pathname.endsWith("/access_tokens")) {
+      return new Response(null, { status: 429, headers: { "retry-after": "90" } });
+    }
+    return raceFetcher(input, init);
+  };
+  await assert.rejects(
+    openNativeGitHub(config, new AbortController().signal, startupMint429Fetcher, undefined, { now: () => now, cooldownStore: startupStore }),
+    /无法取得 GitHub App 只读凭据/,
+  );
+  assert.equal(startupStore.get(9001)!.cooldownUntil, now + 90_000);
+  const beforeRestart = startupWire.length;
+  await openNativeGitHub(config, new AbortController().signal, startupMint429Fetcher, undefined, { now: () => now, cooldownStore: startupStore });
+  assert.deepEqual(startupWire.slice(beforeRestart), []);
 });
