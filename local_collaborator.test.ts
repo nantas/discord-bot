@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -620,4 +620,120 @@ test("blocker 4 regression: external non-Durable session cannot attach to existi
   if (!res.ok) assert.equal(res.error, "durable_work_boundary_violation");
   assert.equal(spawns, 0);
   assert.equal(store.listWorkEffects("w-existing-durable").length, 0);
+});
+
+test("edge case 1 regression: mixed public+private works on same target cannot implicitly notify/stop private receipt", async (t) => {
+  const { store } = setupTempStore(t);
+  const calls: string[] = [];
+
+  for (const [workId, scope] of [["w-private", "thread:private"], ["w-public", "channel:public"]] as const) {
+    store.registerWorkIndex({
+      workId,
+      repository: "owner/repo",
+      target: "local-dev",
+      anchorTaskId: workId,
+      childConversationId: `local:local-dev:${workId}`,
+      discordScopeId: scope,
+    });
+  }
+  store.beginWorkEffect({
+    effectId: "e-private-start",
+    workId: "w-private",
+    intent: "local_collaborate_start",
+    canonicalPayloadSummary: "private",
+  });
+  store.markWorkEffectUnknown("e-private-start");
+  store.recordWorkEffectReceipt("e-private-start", "tprivate1");
+
+  const collaborator = createLocalCollaborator({
+    store,
+    registeredTargets: [REGISTERED_TARGET],
+    inventory: () => localInventory([
+      { address: "tprivate1", state: "live", cwd: "/tmp/local-dev-repo", name: "local-dev-session" },
+    ]),
+    notifyExternalSession: async ({ address }) => { calls.push(`notify:${address}`); },
+    stopExternalSession: async ({ address }) => { calls.push(`stop:${address}`); },
+  });
+
+  const listed = await collaborator.list({ discordScopeId: "channel:public" });
+  assert.equal(listed.ok, true);
+  if (listed.ok && listed.inventory !== "unknown") {
+    assert.deepEqual(listed.inventory.terminals, []);
+  }
+
+  const notified = await collaborator.notify({
+    discordScopeId: "channel:public",
+    targetId: "local-dev",
+    message: "cross-scope",
+  });
+  assert.equal(notified.ok, false);
+  if (!notified.ok) assert.equal(notified.error, "scope_isolation_violation");
+
+  const stopped = await collaborator.stop({
+    discordScopeId: "channel:public",
+    targetId: "local-dev",
+  });
+  assert.equal(stopped.ok, false);
+  if (!stopped.ok) {
+    assert.equal(stopped.error, "scope_isolation_violation");
+    assert.equal(stopped.localHandlesReaped, false);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("edge case 2 regression: symlink inside registered localPath escaping outside cannot be matched/notified/stopped", async (t) => {
+  const { dir, store } = setupTempStore(t);
+  const targetPath = join(dir, "registered");
+  const outsidePath = join(dir, "outside");
+  const escapePath = join(targetPath, "escape");
+  mkdirSync(targetPath);
+  mkdirSync(outsidePath);
+  symlinkSync(outsidePath, escapePath, "dir");
+
+  const calls: string[] = [];
+  const collaborator = createLocalCollaborator({
+    store,
+    registeredTargets: [{
+      targetId: "registered-symlink",
+      repository: "owner/repo",
+      localPath: targetPath,
+    }],
+    inventory: () => localInventory([
+      { address: "tescape1", state: "live", cwd: escapePath },
+      { address: "ttrav1", state: "live", cwd: `${targetPath}/../outside` },
+    ]),
+    notifyExternalSession: async ({ address }) => { calls.push(`notify:${address}`); },
+    stopExternalSession: async ({ address }) => { calls.push(`stop:${address}`); },
+  });
+
+  const notified = await collaborator.notify({
+    discordScopeId: "channel:100",
+    targetId: "registered-symlink",
+    address: "tescape1",
+    message: "escape",
+  });
+  assert.equal(notified.ok, false);
+  if (!notified.ok) assert.equal(notified.error, "address_target_mismatch");
+
+  const stopped = await collaborator.stop({
+    discordScopeId: "channel:100",
+    targetId: "registered-symlink",
+    address: "tescape1",
+  });
+  assert.equal(stopped.ok, false);
+  if (!stopped.ok) {
+    assert.equal(stopped.error, "address_target_mismatch");
+    assert.equal(stopped.localHandlesReaped, false);
+  }
+
+  const traversalNotify = await collaborator.notify({
+    discordScopeId: "channel:100",
+    targetId: "registered-symlink",
+    address: "ttrav1",
+    message: "traversal",
+  });
+  assert.equal(traversalNotify.ok, false);
+  if (!traversalNotify.ok) assert.equal(traversalNotify.error, "address_target_mismatch");
+
+  assert.deepEqual(calls, []);
 });

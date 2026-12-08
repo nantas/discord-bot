@@ -200,19 +200,18 @@ function tryRealPath(p: string): string | undefined {
 
 function isPathWithinTarget(terminalCwd: string, targetLocalPath: string): boolean {
   if (!isAbsolute(terminalCwd) || !isAbsolute(targetLocalPath)) return false;
-  const pairs: readonly [string, string][] = [
-    [resolve(targetLocalPath), resolve(terminalCwd)],
-    ...(tryRealPath(targetLocalPath) && tryRealPath(terminalCwd)
-      ? [[tryRealPath(targetLocalPath)!, tryRealPath(terminalCwd)!] as [string, string]]
-      : []),
-  ];
-  for (const [base, child] of pairs) {
-    const rel = relative(base, child);
-    if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
-      return true;
-    }
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(terminalCwd) || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(targetLocalPath)) {
+    return false;
   }
-  return false;
+  const realTarget = tryRealPath(targetLocalPath);
+  const realCwd = tryRealPath(terminalCwd);
+  if (realTarget !== undefined || realCwd !== undefined) {
+    if (realTarget === undefined || realCwd === undefined) return false;
+    const rel = relative(realTarget, realCwd);
+    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  }
+  const rel = relative(resolve(targetLocalPath), resolve(terminalCwd));
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
 function terminalMatchesTarget(term: LocalTerminal, target: LocalCollaborationTarget): boolean {
@@ -340,7 +339,12 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
     target: LocalCollaborationTarget;
     explicitAddress?: string;
     workId?: string;
+    discordScopeId?: string;
   }): Promise<{ ok: true; address: LocalTerminalAddress; terminal: LocalTerminal } | { ok: false; error: string }> {
+    const otherScopeAddresses = input.discordScopeId
+      ? listOtherScopeBoundAddresses(deps.store, input.discordScopeId)
+      : new Set<string>();
+
     let boundAddress: LocalTerminalAddress | undefined;
     if (input.workId) {
       const effects = deps.store.listWorkEffects(input.workId);
@@ -370,6 +374,9 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
     }
 
     if (candidateAddress) {
+      if (otherScopeAddresses.has(candidateAddress)) {
+        return { ok: false, error: "scope_isolation_violation" };
+      }
       const terminal = inv.terminals.find((t) => t.address === candidateAddress && t.state === "live");
       if (!terminal) {
         return { ok: false, error: "local_terminal_not_found" };
@@ -381,13 +388,17 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
     }
 
     const matches = findMatchingLocalTerminals(inv.terminals, input.target);
-    if (matches.length === 0) {
+    const eligible = matches.filter((t) => !otherScopeAddresses.has(t.address));
+    if (eligible.length === 0) {
+      if (matches.length > 0) {
+        return { ok: false, error: "scope_isolation_violation" };
+      }
       return { ok: false, error: "local_terminal_not_found" };
     }
-    if (matches.length > 1) {
+    if (eligible.length > 1) {
       return { ok: false, error: "ambiguous_local_terminal" };
     }
-    return { ok: true, address: matches[0].address, terminal: matches[0] };
+    return { ok: true, address: eligible[0].address, terminal: eligible[0] };
   }
 
   return {
@@ -686,6 +697,7 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
           target,
           explicitAddress: input.address,
           workId: work?.workId ?? input.workId,
+          discordScopeId: input.discordScopeId,
         });
         if (!resolved.ok) {
           return { ok: false, action: "notify", error: resolved.error, ...boundary() };
@@ -786,6 +798,7 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
           target,
           explicitAddress: input.address,
           workId: work?.workId ?? input.workId,
+          discordScopeId: input.discordScopeId,
         });
         if (!resolved.ok) {
           return { ok: false, action: "stop", error: resolved.error, localHandlesReaped: false, ...boundary() };
