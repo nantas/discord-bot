@@ -81,6 +81,8 @@ export type MergedPullRequest = {
   repository: string;
   number: number;
   headSha: string;
+  /** GitHub base branch of the merged pull request; only `main` may deploy. */
+  baseBranch?: string | null;
   /** GitHub database id of the merge actor; omitted when GitHub did not supply one. */
   mergedById?: number | string | null;
 };
@@ -371,6 +373,7 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
     && !i.user.bot && operators.has(i.user.id) && (!channels || channels.includes(i.channelId));
   const channelAllowed = (channelId: string) => !channels || channels.includes(channelId);
   const webPort = Number(URL.parse(baseUrl)?.port) || 80;
+  const inFlightMergeKeys = new Set<string>();
   const busy = () => {
     let corrupt = false;
     const jobs = state.jobs(message => { corrupt = true; onError?.(message); });
@@ -460,11 +463,23 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
     }
     // Fail closed: the gate hash must cover every runtime secret before any card leaves.
     if (!knownSecrets?.()) return { offered: false, reason: "secrets_unavailable" };
-    const channelId = selfRepository.channelId;
+    const channelId = selfRepository!.channelId;
     const githubOperators = new Set(instance.approverGroups[config!.operatorGroup]?.githubUserIds);
     if (!channelAllowed(channelId)) return { offered: false, reason: "channel_not_allowed" };
     if (pr.mergedById == null || !githubOperators.has(String(pr.mergedById))) return { offered: false, reason: "merge_actor_not_operator" };
+    if (pr.baseBranch !== "main") return { offered: false, reason: "base_branch_not_main" };
     if (!deploySha.test(pr.headSha)) return { offered: false, reason: "head_sha_invalid" };
+    // Claim synchronously: concurrent deliveries of the same merge must yield one card.
+    const key = `${pr.repository.toLowerCase()}#${pr.number}`;
+    if (inFlightMergeKeys.has(key)) return { offered: false, reason: "already_pending" };
+    inFlightMergeKeys.add(key);
+    try { return await offerMerged(pr); } finally { inFlightMergeKeys.delete(key); }
+  }
+
+  async function offerMerged(pr: MergedPullRequest): Promise<MergeCardResult> {
+    const channelId = selfRepository!.channelId;
+    const githubOperators = new Set(instance.approverGroups[deploy.operatorGroup]?.githubUserIds);
+    if (!channelAllowed(channelId)) return { offered: false, reason: "channel_not_allowed" };
     const existing = busy();
     if (existing) return { offered: false, reason: "busy" };
     // Redelivered webhooks must not produce a second card for the same merged pull request.
@@ -500,24 +515,26 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
   }
 
   const button = async (i: ButtonInteraction): Promise<boolean> => {
-    const { MessageFlags } = await import("discord.js");
+    // Only self-deploy gates are handled here; other HumanGate buttons pass through untouched.
     const merge = mergeButtonPattern.exec(i.customId);
-    if (merge && merge[0] === i.customId) {
-      const found = state.readPendingByGate(merge[1]);
+    if (i.customId.startsWith("hg:")) {
+      const found = merge?.[0] === i.customId ? state.readPendingByGate(merge[1]) : undefined;
       if (!found) return false;
+      const { MessageFlags } = await import("discord.js");
       const respond = (content: string) => i.reply({ content, flags: MessageFlags.Ephemeral });
       if (!allowed(i)) { await respond("此账号或频道无权部署。"); return true; }
       const prepared = mergeGateRequest(found);
       let reply;
       try {
         reply = validateHumanGateReply(prepared.request, { gateId: found.gate!.gateId, payloadHash: found.gate!.payloadHash, actorId: i.user.id,
-          sha: found.targetSha, optionId: merge[2], inputText: null }, [...operators], { bot: i.user.bot });
+          sha: found.targetSha, optionId: merge![2], inputText: null }, [...operators], { bot: i.user.bot });
       } catch { await respond("部署确认无效或已使用。"); return true; }
       if (found.scope !== scope || found.channelId !== i.channelId) { await respond("部署确认无效或已使用。"); return true; }
       state.removePending(found.id);
       await confirm({ ...found, requestedBy: i.user.id }, reply.optionId === "cancel" ? "cancel" : "confirm", i);
       return true;
     }
+    const { MessageFlags } = await import("discord.js");
     const match = buttonPattern.exec(i.customId);
     const respond = (content: string) => i.reply({ content, flags: MessageFlags.Ephemeral });
     if (!allowed(i)) { await respond("此账号或频道无权部署。"); return true; }

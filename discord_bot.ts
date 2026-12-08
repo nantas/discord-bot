@@ -8,6 +8,7 @@ import { dialogueDispatch, dialogueDispatchTools } from "./dialogue_dispatch.ts"
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 import { createSelfDeploy } from "./self_deploy.ts";
 import { readRepoInstructionContext } from "./repo_context.ts";
+import { instructionWorkflows } from "./self_ops.ts";
 import { EventStore, openPersistentCooldownStore } from "./event_store.ts";
 import { configureBotModels } from "./bot_models.ts";
 import { logReady } from "./bot_ready.ts";
@@ -315,7 +316,7 @@ async function main() {
         },
       },
       registryContext: async (repository) =>
-        readRepoInstructionContext({ repository, allowedRepos: admittedRepos, config }).context,
+        readRepoInstructionContext({ repository, allowedRepos: admittedRepos, config: { workflows: instructionWorkflows(config) } }).context,
       presentGate: async (request) => {
         const work = store.getWorkIndex(request.workId);
         const channelAlias = (work && workflowFor(work.repository)?.discordChannel) ?? firstV2Workflow?.discordChannel;
@@ -402,7 +403,7 @@ async function main() {
         const state = target.version === 2 ? await v2ObjectReader.readObjectV2(ref, target) : await readObject(ref, target);
         if (state.kind !== "pull_request" || !state.merged || state.headSha !== headSha) return;
         await selfDeploy?.postMerge({ repository: ref.repository.fullName, number: ref.object.number, headSha: state.headSha,
-          mergedById: state.mergedBy?.id });
+          baseBranch: state.baseRef, mergedById: state.mergedBy?.id });
       };
     }
     discord.on(Events.InteractionCreate, (interaction) => {

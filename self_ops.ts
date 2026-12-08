@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { redactBucketText } from "./bucket_entries.ts";
@@ -15,17 +16,26 @@ const maxString = 400;
 const maxItems = 50;
 const maxDepth = 8;
 
+// Whole-scheme credentials are removed before bucket redaction, which would otherwise strip only `Basic`.
+const schemeCredential = /\b(?:Basic|Bearer)[ \t]+[A-Za-z0-9._~+/=-]+/gi;
+const escapedPath = /\\\/(?:Users|Volumes|private\\\/var|home)\\\/[^\s"']*/gi;
+const plainPath = /(?:file:\/\/)?\/(?:Users|Volumes|private\/var|home)\/[^\s"'`<>]*/g;
+const cliFlag = /^--[a-z0-9_-]*(?:token|secret|key|password|auth|cookie)[a-z0-9_-]*$/i;
+const cliFlagAssignment = /(^|\s)(--[a-z0-9_-]*(?:token|secret|key|password|auth|cookie)[a-z0-9_-]*?(?:\s+|=))(?:"[^"]*"|'[^']*'|[^\s]+)/gi;
+
 /** Redacts known secrets, credential patterns and local paths in free text. */
 export function redactSelfOpsText(value: string, secrets: readonly string[]): string {
-  // Bucket redaction already covers credentials and assignments; narrow home/volume paths first so
-  // only the path token is replaced and neighbouring fields stay readable.
-  const seeded = redactBucketText(value, secrets)
-    .replace(/(?:file:\/\/)?\/(?:Users|Volumes)\/[^\s"'`<>]*/g, "[LOCAL PATH]")
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, hidden)
-    .replace(/(\s--(?:[\w-]*token|[\w-]*secret|password|api-key|cookie)\s+)(?:"[^"]*"|'[^']*'|\S+)/gi, `$1${hidden}`)
+  const seeded = value
+    .replace(schemeCredential, hidden)
+    .replace(escapedPath, "[LOCAL PATH]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, hidden);
+  // Bucket redaction covers credentials and assignments; home/volume paths are narrowed
+  // beforehand so only the path token is replaced and neighbouring fields stay readable.
+  return redactLocalPaths(redactBucketText(seeded, secrets)
+    .replace(plainPath, "[LOCAL PATH]")
+    .replace(cliFlagAssignment, `$1$2${hidden}`)
     // Assignment rules re-match an already redacted value; collapse the doubled marker.
-    .replaceAll(`${hidden}]`, hidden);
-  return redactLocalPaths(seeded);
+    .replaceAll(`${hidden}]`, hidden));
 }
 
 /** Returns a JSON-safe, redacted and size-bounded copy of a diagnostic value. */
@@ -40,7 +50,7 @@ export function redactSelfOpsValue(value: unknown, secrets: readonly string[], d
     let flag = false;
     const items = value.slice(0, maxItems).map(item => {
       const safe = flag && typeof item === "string" ? hidden : redactSelfOpsValue(item, secrets, depth + 1);
-      flag = typeof item === "string" && /^--[\w-]*(?:token|secret|password|api-key|cookie)$/i.test(item.trim());
+      flag = typeof item === "string" && cliFlag.test(item.trim());
       return safe;
     });
     if (value.length > maxItems) items.push(`[+${value.length - maxItems} more]`);
@@ -67,7 +77,9 @@ function truncate(value: string) {
 export function selfOpsLeak(value: unknown, secrets: readonly string[]): string | undefined {
   const text = typeof value === "string" ? value : JSON.stringify(value);
   if (secrets.some(secret => secret && text.includes(secret))) return "known secret";
-  if (/\/(?:Users|Volumes)\//.test(text)) return "local path";
+  if (/(?:^|[^\w\\])\/(?:Users|Volumes|private\/var|home)\//.test(text) || /\\\/(?:Users|Volumes|private\\\/var|home)\\\//i.test(text)) return "local path";
+  if (/\b(?:Basic|Bearer)[ \t]+[A-Za-z0-9._~+/=-]+/i.test(text)) return "scheme credential";
+  if (/(?:^|\s)--[a-z0-9_-]*(?:token|secret|key|password|auth|cookie)[a-z0-9_-]*(?:\s+|=)(?!\[REDACTED\])\S+/i.test(text)) return "cli flag value";
   if (/\b(?:gh[pousr]_|github_pat_|sk-|Bot[ \t]+[A-Za-z0-9._~+/=-]{20,})/.test(text)) return "credential pattern";
   return undefined;
 }
@@ -180,6 +192,20 @@ export function requiredVerificationLevels(changedPaths: readonly string[]): Ver
 
 export const selfOpsDeployer = "self_deploy_helper";
 
+/** Real path of a path or of its deepest existing ancestor, so symlinks cannot hide an overlap. */
+export function canonicalSelfOpsPath(path: string): string {
+  const absolute = isAbsolute(path) ? path : join(homedir(), path);
+  const trailing: string[] = [];
+  let current = absolute;
+  while (!existsSync(current)) {
+    const parent = current.slice(0, current.lastIndexOf(sep));
+    if (!parent || parent === current) return absolute;
+    trailing.unshift(current.slice(parent.length + 1));
+    current = parent;
+  }
+  return join(realpathSync.native(current), ...trailing);
+}
+
 export type RepairEvidence = {
   worktreePath: string;
   mainCheckoutPath: string;
@@ -212,14 +238,18 @@ const defaultWorktreeRoot = join(homedir(), "projects", "worktrees");
  */
 export function evaluateRepairPrGuard(evidence: RepairEvidence, options: { worktreeRoot?: string } = {}): RepairGuardDecision {
   const violations: string[] = [];
-  const root = options.worktreeRoot ?? defaultWorktreeRoot;
-  const inside = (parent: string, child: string) => child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
-  if (!isAbsolute(evidence.worktreePath) || evidence.worktreePath.split(sep).includes("..")) violations.push("worktree_path_invalid");
-  if (!isAbsolute(evidence.mainCheckoutPath)) violations.push("main_checkout_path_invalid");
-  if (evidence.worktreePath === evidence.mainCheckoutPath || deploymentPathsOverlap(evidence.worktreePath, evidence.mainCheckoutPath)) {
-    violations.push("repair_must_use_isolated_worktree");
+  const root = canonicalSelfOpsPath(options.worktreeRoot ?? defaultWorktreeRoot);
+  const worktreeValid = isAbsolute(evidence.worktreePath) && !evidence.worktreePath.split(sep).includes("..");
+  const mainValid = isAbsolute(evidence.mainCheckoutPath) && !evidence.mainCheckoutPath.split(sep).includes("..");
+  if (!worktreeValid) violations.push("worktree_path_invalid");
+  if (!mainValid) violations.push("main_checkout_path_invalid");
+  if (worktreeValid && mainValid) {
+    // Compare real paths: a symlinked worktree pointing at the main checkout is not isolation.
+    const worktree = canonicalSelfOpsPath(evidence.worktreePath);
+    const main = canonicalSelfOpsPath(evidence.mainCheckoutPath);
+    if (worktree === main || deploymentPathsOverlap(worktree, main)) violations.push("repair_must_use_isolated_worktree");
+    if (worktree !== root && !worktree.startsWith(root.endsWith(sep) ? root : root + sep)) violations.push("worktree_outside_trusted_root");
   }
-  if (isAbsolute(evidence.worktreePath) && !inside(root, evidence.worktreePath)) violations.push("worktree_outside_trusted_root");
   if (!evidence.branch || evidence.branch === evidence.baseBranch || evidence.branch === "main" || evidence.branch === "master") {
     violations.push("repair_branch_must_not_be_base");
   }
@@ -258,6 +288,15 @@ export function validateRolloutTarget(input: RolloutTargetCheck): { ok: true; ta
 }
 
 /** Deterministic HumanGate id for a post-merge deployment confirmation. */
+/** Read-only workflow view that admits both v1 and v2 repositories to `readRepoInstructionContext`. */
+export function instructionWorkflows(config: {
+  workflows: ReadonlyMap<string, { repoRoot: string }>;
+  v2Workflows?: ReadonlyMap<string, { repository: string; repoRoot: string }>;
+}): ReadonlyMap<string, { repoRoot: string }> {
+  return new Map([...config.workflows,
+    ...[...(config.v2Workflows?.values() ?? [])].map(workflow => [workflow.repository.toLowerCase(), { repoRoot: workflow.repoRoot }] as const)]);
+}
+
 export function mergeGateId(pendingId: string) {
   return createHash("sha256").update(`self-deploy-merge:${pendingId}`).digest("hex");
 }

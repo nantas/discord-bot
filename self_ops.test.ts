@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { classifyDiscordInteractionFailure, type RepairEvidence, collectSelfOpsDiagnostics, evaluateRepairPrGuard, mergeGateId, redactSelfOpsText,
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { readRepoInstructionContext } from "./repo_context.ts";
+import { canonicalSelfOpsPath, classifyDiscordInteractionFailure, instructionWorkflows, type RepairEvidence, collectSelfOpsDiagnostics, evaluateRepairPrGuard, mergeGateId, redactSelfOpsText,
   redactSelfOpsValue, requiredVerificationLevels, selfOpsLeak, validateRolloutTarget } from "./self_ops.ts";
 
 const token = "ghp_syntheticNeverDisclose";
@@ -43,7 +47,7 @@ test("diagnostic snapshots redact secrets, credentials and local paths while pin
   assert.equal((snapshot.health as { path: string }).path, "[LOCAL PATH]");
   assert.deepEqual(snapshot.audit, { unavailable: true });
   assert.deepEqual((snapshot.durableRuns as { apiKey: string }[])[0], { id: "run-1", status: "running", apiKey: "[REDACTED]", args: ["--token", "[REDACTED]"] });
-  assert.deepEqual(snapshot.effects, [{ effectId: "e1", intent: "discord_send", settlement: "unknown", text: "Bearer [REDACTED]" }]);
+  assert.deepEqual(snapshot.effects, [{ effectId: "e1", intent: "discord_send", settlement: "unknown", text: "[REDACTED]" }]);
   assert.deepEqual(snapshot.relay, { cursor: { persisted: 12, acknowledged: 11 }, baseUrl: "https://[REDACTED]@relay.example.test/" });
   assert.equal(snapshot.generatedAt, "2026-12-08T00:00:00.000Z");
   assert.deepEqual(snapshot.redaction, { applied: true });
@@ -133,3 +137,76 @@ test("rollout targets must be the merged main tip containing the PR head, and me
   assert.notEqual(mergeGateId("000000000001"), mergeGateId("000000000002"));
   assert.equal(mergeGateId("000000000001"), mergeGateId("000000000001"));
 });
+
+test("redaction covers whole Basic/Bearer schemes, escaped paths and underscore CLI flags in text, argv and leak oracle", () => {
+  const escaped = String.raw`\/Users\/w5review\/private\/settings.local.json`;
+  const inputs = ["Authorization: Basic dXNlcjpwYXNz", "Basic dXNlcjpwYXNz", `loaded ${escaped}`, "--api_key underscoreCliSecret",
+    "--auth_token=hyphenValue", "/private/var/folders/x /home/operator/secret.json", "run --api-key keyValue --cookie c=1"];
+  const outputs = inputs.map(input => redactSelfOpsText(input, []));
+  for (const [input, output] of inputs.map((input, index) => [input, outputs[index]!] as const)) {
+    assert.ok(!/dXNlcjpwYXNz|underscoreCliSecret|hyphenValue|keyValue|c=1|Users|Volumes|private|home/.test(output), `${input} → ${output}`);
+    assert.equal(selfOpsLeak(input, []), input.startsWith("run") ? "cli flag value" : selfOpsLeak(input, []));
+    assert.equal(selfOpsLeak(output, []), undefined, output);
+  }
+  assert.deepEqual(outputs.slice(0, 4), ["Authorization: [REDACTED]", "[REDACTED]", "loaded [LOCAL PATH]", "--api_key [REDACTED]"]);
+  const argv = redactSelfOpsValue({ args: ["prog", "--api_key", "argvSecret", "--auth-token", "argvToken", "--ok", "value"] }, []) as { args: string[] };
+  assert.deepEqual(argv.args, ["prog", "--api_key", "[REDACTED]", "--auth-token", "[REDACTED]", "--ok", "value"]);
+  for (const [input, reason] of [["Authorization: Basic dXNlcjpwYXNz", "scheme credential"], [escaped, "local path"], ["/home/x/y", "local path"],
+    ["--api_key v", "cli flag value"], ["--auth_token=v", "cli flag value"]] as const) {
+    assert.equal(selfOpsLeak(input, []), reason, input);
+  }
+  assert.equal(selfOpsLeak("--api_key [REDACTED]", []), undefined);
+});
+
+test("repair isolation compares real paths so a symlinked worktree cannot alias the main checkout", context => {
+  const root = realpathish(mkdtempSync(join(tmpdir(), "w5-guard-")));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "main"));
+  mkdirSync(join(root, "worktrees"));
+  symlinkSync(join(root, "main"), join(root, "worktrees", "repair"), "dir");
+  symlinkSync(join(root, "main"), join(root, "alias"), "dir");
+  const base: RepairEvidence = { ...repair, mainCheckoutPath: join(root, "main"), worktreePath: join(root, "worktrees", "repair") };
+  const decision = evaluateRepairPrGuard(base, { worktreeRoot: join(root, "worktrees") });
+  assert.equal(decision.ok, false);
+  assert.ok(decision.violations.includes("repair_must_use_isolated_worktree"));
+  assert.ok(evaluateRepairPrGuard({ ...base, mainCheckoutPath: join(root, "alias") }, { worktreeRoot: join(root, "worktrees") })
+    .violations.includes("repair_must_use_isolated_worktree"));
+  // A symlinked worktrees root itself is fine when the worktree really lives elsewhere.
+  mkdirSync(join(root, "worktrees", "real"));
+  assert.equal(evaluateRepairPrGuard({ ...base, worktreePath: join(root, "worktrees", "real") }, { worktreeRoot: join(root, "worktrees") }).ok, true);
+  assert.equal(evaluateRepairPrGuard({ ...base, worktreePath: join(root, "worktrees", "real") }, { worktreeRoot: join(root, "worktrees", "real", "missing") }).ok, false);
+  assert.equal(canonicalSelfOpsPath(join(root, "alias", "not-yet", "created")), join(realpathish(root), "main", "not-yet", "created"));
+  assert.equal(evaluateRepairPrGuard({ ...base, worktreePath: join(root, "main", "sub", "wt") }).violations.includes("repair_must_use_isolated_worktree"), true);
+});
+
+test("the registry-context adapter admits v2-only repositories alongside v1 workflows", context => {
+  const root = realpathish(mkdtempSync(join(tmpdir(), "w5-repos-")));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const v1 = join(root, "v1");
+  const v2 = join(root, "v2");
+  for (const [path, name] of [[v1, "fixture/v1"], [v2, "fixture/v2"]] as const) {
+    mkdirSync(join(path, "prompts"), { recursive: true });
+    writeFileSync(join(path, "AGENTS.md"), `# ${name}`);
+    writeFileSync(join(path, "prompts", "a.md"), "prompt");
+  }
+  const registry = join(root, "registry.json");
+  writeFileSync(registry, JSON.stringify({ repos: { v1: { path: v1 }, v2: { path: v2 } } }));
+  const config = { workflows: new Map([["fixture/v1", { repoRoot: v1 }]]),
+    v2Workflows: new Map([["fixture/v2", { repository: "fixture/v2", repoRoot: v2 }]]) };
+  const merged = instructionWorkflows(config);
+  assert.deepEqual([...merged.keys()], ["fixture/v1", "fixture/v2"]);
+  assert.equal((merged.get("fixture/v2") as { repoRoot: string }).repoRoot, v2);
+  for (const repository of ["fixture/v1", "fixture/v2"]) {
+    const read = readRepoInstructionContext({ repository, allowedRepos: [...config.workflows.keys(), ...config.v2Workflows.keys()],
+      config: { workflows: merged }, registryPath: registry });
+    assert.equal(read.context.agentsPath, "AGENTS.md");
+    assert.deepEqual(read.context.promptPaths, ["prompts/a.md"]);
+    assert.equal(read.context.repository, repository);
+  }
+  assert.throws(() => readRepoInstructionContext({ repository: "fixture/v2", allowedRepos: ["fixture/v2"], config, registryPath: registry }), /repository_not_admitted/,
+    "the raw config without the adapter still rejects v2-only repositories");
+});
+
+function realpathish(path: string) {
+  return canonicalSelfOpsPath(path);
+}

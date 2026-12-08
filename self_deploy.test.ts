@@ -649,7 +649,7 @@ test("a deployment receipt replaces unverified diagnostic text and keeps its rec
 });
 
 const selfRepository = { repository: "fixture/discord-bot", channelId };
-const merge = { repository: "fixture/discord-bot", number: 7, headSha: target, mergedById: "45" };
+const merge = { repository: "fixture/discord-bot", number: 7, headSha: target, baseBranch: "main", mergedById: "45" };
 
 function mergeFixture(context: TestContext, overrides: Partial<Parameters<typeof createSelfDeploy>[0]> = {}) {
   const f = fixture(context);
@@ -734,6 +734,9 @@ test("post-merge cards expire after five minutes and are never offered for unmer
   f.modes.counts = "0\t12";
   assert.deepEqual(await f.state.pending(), []);
   assert.deepEqual(f.sent, []);
+  assert.deepEqual(await f.service.postMerge({ ...merge, baseBranch: undefined }), { offered: false, reason: "base_branch_not_main" });
+  assert.deepEqual(await f.service.postMerge({ ...merge, baseBranch: "develop" }), { offered: false, reason: "base_branch_not_main" });
+  assert.deepEqual(await f.state.pending(), []);
   const noSecrets = mergeFixture(context, { knownSecrets: () => undefined });
   assert.deepEqual(await noSecrets.service.postMerge(merge), { offered: false, reason: "secrets_unavailable" });
   const unregistered = mergeFixture(context, { selfRepository: undefined });
@@ -752,4 +755,37 @@ test("post-merge cards expire after five minutes and are never offered for unmer
   await assert.rejects(failing.postMerge(merge), /Discord unavailable/);
   assert.deepEqual(base.state.pending(), []);
   assert.deepEqual(diagnostics, ["合入后部署确认卡发送失败"]);
+});
+
+test("concurrent merge deliveries offer one card and foreign HumanGate buttons pass through untouched", async context => {
+  const f = mergeFixture(context);
+  const gate = Promise.withResolvers<void>();
+  // Hold both calls inside preflight so they race past the synchronous checks together.
+  const gitRun = f.options.gitRun!;
+  const racing = createSelfDeploy({ ...f.options, knownSecrets: () => [token], selfRepository,
+    async gitRun(cwd, args, timeout) { await gate.promise; return gitRun(cwd, args, timeout); } })!;
+  const first = racing.postMerge(merge);
+  const second = racing.postMerge(merge);
+  gate.resolve();
+  const results = await Promise.all([first, second]);
+  assert.deepEqual(results.map(result => result.offered), [true, false]);
+  assert.deepEqual(results[1], { offered: false, reason: "already_pending" });
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.state.pending().length, 1);
+  // A later call for the same PR is still deduplicated by the durable pending record.
+  assert.deepEqual(await racing.postMerge(merge), { offered: false, reason: "already_offered" });
+
+  const foreign = interaction(`hg:${"c".repeat(64)}:approve`);
+  assert.equal(await f.service.button(foreign.button), false);
+  assert.deepEqual(foreign.calls, []);
+  const foreignCancel = interaction(`hg:${mergeGateId("000000000009")}:cancel`);
+  assert.equal(await f.service.button(foreignCancel.button), false);
+  assert.deepEqual(foreignCancel.calls, []);
+  // Only a gate actually issued here receives a reply.
+  const other = createSelfDeploy({ ...f.options, knownSecrets: () => [token], selfRepository, stateDir: f.stateDir })!;
+  const offered = await other.postMerge({ ...merge, number: 9 });
+  assert.equal(offered.offered, true);
+  if (!offered.offered) return;
+  f.advance(300_000);
+  assert.match((await click(f, `hg:${offered.gateId}:confirm`)).response(), /已过期/);
 });
