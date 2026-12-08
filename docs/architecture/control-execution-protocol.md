@@ -42,10 +42,10 @@
 
 | 类别 | 控制面可以做的事 | 进入 `payloadHash` | 例子 |
 | --- | --- | --- | --- |
-| `verbatim_required` | 原样呈现，并由确定性代码绑定回送 | 是 | 标题、提示、结构化选项、精确 diff、草案、PR、SHA、命令、影响面 |
+| `verbatim_required` | 原样呈现，并由确定性代码绑定回送 | 是 | 标题、提示、结构化选项、精确 diff、草案、PR、SHA、命令、影响面，以及未识别外部门禁的原始类型与脱敏全文 |
 | `bot_processable` | Leader 模型只做归纳衔接，不改变待决事实 | 否 | 背景摘要、推荐理由 |
 
-短的 `verbatim_required` 载荷在卡片中原样呈现。长载荷拆成截断预览、`payloadHash`、脱敏后的完整 `.md` 或 `.diff` 附件，以及本机 Web 深链。未识别的外部门禁先脱敏，再整段作为 `verbatim_required` 的卡片或附件交付。不得把未脱敏的密钥或路径原文交给人，也不得降级成 `bot_processable`。门禁渲染不读取 `settings*.json`，日志不记录凭据、令牌或未脱敏正文。
+短的 `verbatim_required` 载荷在卡片中原样呈现。长载荷拆成截断预览、`payloadHash`、脱敏后的完整 `.md` 或 `.diff` 附件，以及本机 Web 深链。未识别的外部门禁先脱敏，再把整段放入 `verbatimRequired.rawRedactedPayload`，作为 `verbatim_required` 的卡片或附件交付。不得把未脱敏的密钥或路径原文交给人，也不得降级成 `bot_processable`。门禁渲染不读取 `settings*.json`，日志不记录凭据、令牌或未脱敏正文。
 
 每个门禁绑定 `gateId`、`payloadHash` 和 `targetRef` 或 SHA。操作者回送的是驻留信号，不是模型自由改写后的文本。回送时核对哈希、操作者和 SHA。操作者必须落在 Bot 受信配置的审批身份内。哈希、操作者或 SHA 任一不匹配则拒绝。
 
@@ -93,6 +93,10 @@ export interface HumanGateVerbatim {
   sha: string | null;
   command: string | null;
   blastRadius: string | null;
+  /** 未识别外部门禁的原始类型。recognized 为 true 时必须是 null。 */
+  rawExternalKind: string | null;
+  /** 未识别外部门禁脱敏后的全文。recognized 为 true 时必须是 null。 */
+  rawRedactedPayload: string | null;
 }
 
 export interface HumanGatePayload {
@@ -146,7 +150,11 @@ export interface SemanticToolHostContract {
 }
 ```
 
-`payloadHash` 只覆盖 `HumanGateVerbatim`。`recognized === false` 时，`human_gate.ts` 仍把脱敏后的整段载荷当作 `verbatim_required`，不得把任何部分放进 `botProcessable`。`repo_context.ts` 只在 Bot 受信白名单内读取 `RepoInstructionContext` 指向的文件。准入与写权限来自 Bot 受信配置，不是这个接口上的 capability 字段。
+`payloadHash` 只覆盖 `HumanGateVerbatim`。`rawExternalKind` 与 `rawRedactedPayload` 在该对象内，因此未识别外部门禁的脱敏全文进入哈希。`recognized === true` 时这两个字段必须为 `null`。`recognized === false` 时，宿主与 `human_gate.ts` 必须先脱敏密钥和敏感本地路径，再把整段未识别外部载荷无损写入 `verbatimRequired.rawRedactedPayload`：结构化对象用规范 UTF-8 JSON（键字典序、数组原序、保留 `null`、不含无关空白，未知字段不得丢弃），不透明文本则写入精确的 UTF-8 原文。原始外部类型写入 `verbatimRequired.rawExternalKind`，没有该类型时为 `null`。同时 `botProcessable` 必须严格为 `{ background: null, rationale: null }`，不得放入任何归纳文本。卡片和超长附件按 `rawRedactedPayload` 原样交付，模型不得改写。
+
+W3 的确定性夹具必须覆盖一条带未知额外字段的未识别外部门禁：渲染与附件相对 `rawRedactedPayload` 字节级一致，`botProcessable` 为空，篡改后 `payloadHash` 不匹配则拒绝回送。
+
+`repo_context.ts` 只在 Bot 受信白名单内读取 `RepoInstructionContext` 指向的文件。准入与写权限来自 Bot 受信配置，不是这个接口上的 capability 字段。
 
 宿主在 `SemanticToolHostContract` 之外自行保存 generation、version、callback token、HTTP URL、ACK 和 requestId。这些值不出现在模型可见的工具参数或系统提示里。
 
