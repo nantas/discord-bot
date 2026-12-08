@@ -1,19 +1,22 @@
 import { join } from "node:path";
 import type { BucketSecrets } from "./bucket_entries.ts";
 import { setTimeout as delay } from "node:timers/promises";
-import { resolveSecret, type NativeConfig, type openNativeState } from "./native_config.ts";
+import { resolveSecret, type NativeConfig, type openNativeState, type WorkflowV2 } from "./native_config.ts";
 import { isReleaseAnnouncement, type ProjectEvent } from "./project_agent.ts";
 import { notifySummary, sanitizeControlPlaneText } from "./durable_notice.ts";
 import { GitHubObjectUnavailable, InvalidGitHubActivity, retryDelayMs, type PullRequestActivityReaders, type ReadRecentGitHubObjects } from "./event_github.ts";
 import { createRelayTransport, RelayCursorError, type RelayTransport } from "./event_relay.ts";
-import { eventIdentity, freezeEnvelope, isIssueTransition, isStale, issueFingerprint, routeIssue, stableKey,
-  type Decision, type EventIdentity, type GitHubAuthor, type ObjectRef, type ObjectState, type PullRequestState, type ReadObject, type Workflow } from "./event_router.ts";
+import { eventIdentity, freezeEnvelope, isIssueTransition, isStale, issueFingerprint, routeEventV2, routeIssue, stableKey,
+  type Decision, type EventIdentity, type GitHubAuthor, type ObjectRef, type ObjectState, type PullRequestState, type ReadObject, type V2RouteDecision, type Workflow } from "./event_router.ts";
 import { accepts, EventStore, type Delivery, type DeliveryAck, type GitHubDelivery, type InboxRow, type MatchOutcome, type ReviewClaim, type ReviewReceipt,
   type RouteIntent, type StoredInboxEvent, type Subscribe, type Unsubscribe } from "./event_store.ts";
 import { isSequence, type EventPointer } from "./relay/pointer.ts";
 
 export type EventBusPorts = {
   readObject: ReadObject;
+  v2Workflows?: ReadonlyMap<string, WorkflowV2 & { configRevision: string }>;
+  readObjectV2?: (ref: ObjectRef, workflow: WorkflowV2, signal?: AbortSignal) => Promise<ObjectState>;
+  routeV2?: (intent: V2RouteDecision & { pointer: EventPointer; workflow: WorkflowV2; state?: ObjectState }, signal?: AbortSignal) => Promise<void>;
   readRecentObjects?: ReadRecentGitHubObjects;
   pullRequestActivity?: PullRequestActivityReaders & { isSelfAuthor: (author: GitHubAuthor) => boolean };
   enqueueAnnouncement?: (workflow: Workflow, event: ProjectEvent) => void;
@@ -102,6 +105,10 @@ export class EventBus {
 
   private workflow(ref: ObjectRef): Workflow | undefined {
     return this.workflows.get(ref.repository.fullName.toLowerCase());
+  }
+
+  private v2Workflow(ref: ObjectRef): (WorkflowV2 & { configRevision: string }) | undefined {
+    return this.ports.v2Workflows?.get(ref.repository.fullName.toLowerCase());
   }
 
   private async current(ref: ObjectRef, workflow: Workflow, signal?: AbortSignal): Promise<ObjectState> {
@@ -561,7 +568,27 @@ export class EventBus {
 
   private async processEvent(row: InboxRow, pointer: EventPointer, ref: ObjectRef, signal?: AbortSignal): Promise<void> {
     const workflow = this.workflow(ref);
-    if (!workflow) return this.store.finish(row, "untrusted", "untrusted");
+    if (!workflow) {
+      const v2Workflow = this.v2Workflow(ref);
+      if (v2Workflow) {
+        const state = this.ports.readObjectV2 ? await this.ports.readObjectV2(ref, v2Workflow, signal) : undefined;
+        if (state && isStale(pointer, state)) return this.store.finish(row, "stale", "stale");
+        const decision = routeEventV2(v2Workflow, pointer, state);
+        await this.ports.routeV2?.({ ...decision, pointer, workflow: v2Workflow, state }, signal);
+        const storedEvent: StoredInboxEvent = {
+          deliveryId: pointer.deliveryId,
+          eventKey: decision.eventKey,
+          name: pointer.event,
+          action: pointer.action ?? "received",
+        };
+        this.store.atomic(() => {
+          this.ports.onObjectEvent?.(pointer, ref, state?.title, state?.state);
+          this.store.finish(row, "processed", "unsubscribed", storedEvent, state);
+        });
+        return;
+      }
+      return this.store.finish(row, "untrusted", "untrusted");
+    }
     if (pointer.action === "opened" && this.store.discoveredOpening(row, ref)) return this.store.finish(row, "duplicate", "duplicate");
     if (ref.object.kind === "issue") this.watchIssue(ref);
     const state = await this.current(ref, workflow, signal);
@@ -708,5 +735,5 @@ export function openNativeEventBus(config: NativeConfig, state: ReturnType<typeo
   relaySecret = resolveSecret(config.instance.relay.secretRef)): EventBus {
   const { baseUrl, consumerId } = config.instance.relay;
   return new EventBus(join(state.directory, "events.sqlite3"), createRelayTransport(baseUrl, consumerId, relaySecret),
-    config.workflows, ports, Date.now, config.global?.objectReconcileSeconds);
+    config.workflows, { ...ports, v2Workflows: ports.v2Workflows ?? config.v2Workflows }, Date.now, config.global?.objectReconcileSeconds);
 }

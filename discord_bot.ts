@@ -191,7 +191,7 @@ async function main() {
       },
       bucketSecrets: controlPlaneSecrets,
       ledgerChannel: (repository) => {
-        const workflow = config.workflows.get(repository);
+        const workflow = config.workflows.get(repository) ?? config.v2Workflows?.get(repository);
         return workflow && config.instance.discord.channelIds[workflow.discordChannel];
       },
       onObjectEvent: (...args) => durable!.queueGitHubEvent(...args),

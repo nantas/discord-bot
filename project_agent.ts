@@ -55,6 +55,7 @@ type AgentOptions = {
   github?: GitHubAskOptions & SummaryGitHubOptions;
   dialogue?: () => ReturnType<typeof createDialogueBuckets> | undefined;
   extendDialogueTools?: ExtendDialogueTools;
+  extraExtensions?: import("@earendil-works/pi-durable").Extension[];
 };
 type AgentRequest = { requestId: string; signal: AbortSignal };
 type BatchAttempt = { batchId: string; attempt: number };
@@ -814,12 +815,13 @@ export async function configureReadOnlyChildTools(
   return allowed.map((tool) => (typeof tool === "string" ? tool : tool.name));
 }
 
-export async function openProjectAgent({ statePath, models, modelRefs, prompts, github, dialogue, extendDialogueTools }: AgentOptions) {
+export async function openProjectAgent({ statePath, models, modelRefs, prompts, github, dialogue, extendDialogueTools, extraExtensions }: AgentOptions) {
   const host = new AbortController();
   const summaryAdmissions = new Map<string, Promise<SubmissionId>>();
   const extension = dialogueExtension(projectInstructions(prompts, "dialogue"), dialogue ?? (() => undefined), host.signal, github, extendDialogueTools);
   const registry = createRegistry();
   registry.install(extension);
+  for (const extra of extraExtensions ?? []) registry.install(extra);
   await prepareDurableSqliteUpgrade(statePath);
   const storage = await openNodeSqliteStorage(statePath);
   let harness: Harness;
@@ -1010,6 +1012,10 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
       await conversation?.abort(context);
       signal.throwIfAborted();
     },
+    harness,
+    root,
+    registry,
+    openConversation,
     close: () => {
       host.abort();
       return harness.close(BACKGROUND_CONTEXT);

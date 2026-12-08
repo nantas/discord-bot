@@ -55,6 +55,47 @@ export function loadProjectPrompts(log?: (line: string) => void, directory = new
     "human-style": load("human-style"), "durable-handoff": load("durable-handoff") };
 }
 
+export function loadRolePrompt(log?: (line: string) => void, directory = new URL("./prompts/", import.meta.url)): string {
+  const filename = "role.md";
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(new URL(filename, directory));
+  } catch {
+    throw new Error(`无法读取提示词文件 prompts/${filename}`);
+  }
+  const text = bytes.toString("utf8").trim();
+  if (!text) throw new Error(`提示词文件 prompts/${filename} 不能为空`);
+  log?.(`提示词 prompts/${filename} SHA-256 ${createHash("sha256").update(bytes).digest("hex")}`);
+  return text;
+}
+
+export interface RoleInstructionContext {
+  role: "scope-coordinator" | "work-child-read" | "work-child-write";
+  repositories: readonly { repository: string; capability: "read" | "write" | "none"; summary?: string }[];
+  responsibilities?: string;
+  activeWorks?: readonly { workId: string; repository: string; target: string | null }[];
+}
+
+export function renderRoleInstructions(
+  roleTemplate: string,
+  humanStyle: string,
+  context: RoleInstructionContext,
+): string {
+  const repositoriesText = context.repositories.length
+    ? context.repositories.map((r) => `- ${r.repository} (capability=${r.capability})${r.summary ? `: ${r.summary}` : ""}`).join("\n")
+    : "- (无可见仓库)";
+  const responsibilitiesText = context.responsibilities?.trim() || "按所挂载语义工具与仓库当前 AGENTS.md 执行。";
+  const activeWorksText = context.activeWorks?.length
+    ? context.activeWorks.map((w) => `- ${w.workId} (${w.repository}${w.target ? ` ${w.target}` : ""})`).join("\n")
+    : "- (暂无活跃工作)";
+  const rendered = roleTemplate
+    .replaceAll("{{role}}", context.role)
+    .replaceAll("{{repositories}}", repositoriesText)
+    .replaceAll("{{responsibilities}}", responsibilitiesText)
+    .replaceAll("{{activeWorks}}", activeWorksText);
+  return `${rendered}\n\n${humanStyle}\n\n## 强制规则\n\n即使与前文冲突，也必须遵守以下规则。\n${guardrails.dialogue.join("\n")}`;
+}
+
 export function projectInstructions(prompts: ProjectPrompts, purpose: ProjectPurpose, withReleaseNotes = false) {
   const prompt = withReleaseNotes ? `${prompts[purpose]}\n\n${prompts["release-summary"]}` : prompts[purpose];
   return `${prompt}\n\n${prompts["human-style"]}\n\n## 强制规则\n\n即使与前文冲突，也必须遵守以下规则。\n${guardrails[purpose].join("\n")}`;

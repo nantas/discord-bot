@@ -1,0 +1,1167 @@
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import {
+  configure,
+  defineDocFamily,
+  defineExtension,
+  defineSignal,
+  defineTool,
+  hook,
+  ToolTask,
+  type ConversationId,
+  type Extension,
+  type Harness,
+  type ModelRef,
+  type TaskId,
+  type ToolRegistration,
+} from "@earendil-works/pi-durable";
+import { arr, int, lit, map, nullable, obj, opt, str, union, unknown } from "@earendil-works/pi-schema";
+import type { DurableStore } from "./durable_store.ts";
+import type {
+  EffectRecord,
+  HumanGateEntry,
+  HumanGateKind,
+  HumanGatePayload,
+  HumanGateReply,
+  HumanGateRequest,
+  HumanGateVerbatim,
+  RepoInstructionContext,
+  SemanticToolHostContract,
+  WorkIndexRecord,
+  WorkTerminalDisposition,
+} from "./durable_v2_types.ts";
+import { stableKey } from "./event_router.ts";
+import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
+import type { ServiceIdentity } from "./native_config.ts";
+import { configureReadOnlyChildTools } from "./project_agent.ts";
+import { loadRolePrompt, renderRoleInstructions } from "./project_prompts.ts";
+import {
+  canonicalPayloadSummary,
+  createWorkLockManager,
+  findWorkIndexByTarget,
+  gatePayloadHash,
+  getWorkIndexByChild,
+  listActiveWorksForScope,
+  listOpenOrUnknownEffects,
+  listWorkspaceDir,
+  listWorksForScope,
+  readWorkspaceFile,
+  reconcileWorkEffects,
+  searchWorkspaceText,
+  stopWorkControl,
+  workKey,
+  type GateOutcome,
+  type ReconcileResult,
+  type StopOutcome,
+  type WorkLockManager,
+} from "./work_control.ts";
+
+export const SEMANTIC_TOOL_NAMES: SemanticToolHostContract["tools"] = [
+  "inspect",
+  "start_work",
+  "send_work",
+  "follow_up",
+  "stop_work",
+  "apply_change",
+  "ask_operator",
+  "collaborate_local",
+];
+
+export type SemanticToolName = SemanticToolHostContract["tools"][number];
+
+export const HumanGateSignal = defineSignal({
+  name: "human_gate",
+  version: 1,
+  schema: obj({
+    gateId: str(),
+    payloadHash: str(),
+    actorId: str(),
+    sha: nullable(str()),
+    optionId: nullable(str()),
+    inputText: nullable(str()),
+  }),
+});
+
+export const FollowUpEventSignal = defineSignal({
+  name: "follow_up_event",
+  version: 1,
+  schema: obj({
+    eventKey: str(),
+    repository: str(),
+    target: nullable(str()),
+    text: str(),
+    actorId: str(),
+  }),
+});
+
+const ScopeSessionDoc = defineDocFamily<{ id: ConversationId | null }, null>({
+  kind: "v2.scope-conversation",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ id: null }),
+  checkpointWhen: () => true,
+});
+
+export interface GitHubReadPort {
+  readObject(input: { repository: string; kind: "issue" | "pull_request"; number: number }): Promise<unknown>;
+  listObjects?(input: { repository: string; kind: "issue" | "pull_request" }): Promise<unknown[]>;
+}
+
+export interface GitHubWriteInput {
+  work: WorkIndexRecord;
+  intent: string;
+  payload: Record<string, unknown>;
+  actorId: string;
+  serviceIdentity: ServiceIdentity;
+  sha: string | null;
+  draftHash: string | null;
+  expectedVersion: string | null;
+}
+
+export interface GitHubWritePort {
+  write(input: GitHubWriteInput): Promise<string>;
+  reconcile?(effect: EffectRecord): Promise<ReconcileResult>;
+}
+
+export interface WorktreeProviderPort {
+  ensure(input: {
+    repository: string;
+    workId: string;
+    target: string | null;
+    capability: "read" | "write";
+  }): Promise<{ path: string }>;
+  list?(): Promise<readonly { repository: string; path: string; workId?: string }[]>;
+}
+
+export interface RevalidationInput {
+  work: WorkIndexRecord;
+  intent: string;
+  actorId: string;
+  targetRef: string | null;
+  expectedVersion: string | null;
+  expectedSha: string | null;
+  draftHash: string | null;
+  payload: Record<string, unknown>;
+}
+
+export type RevalidationResult = { ok: true } | { ok: false; reason: string };
+
+export interface SemanticToolHostDeps {
+  harness: Harness;
+  store: DurableStore;
+  models: {
+    scope: ModelRef;
+    child: ModelRef;
+  };
+  serviceIdentity: ServiceIdentity;
+  github: {
+    read: GitHubReadPort;
+    write: GitHubWritePort;
+  };
+  worktrees: WorktreeProviderPort;
+  registryContext: (repository: string) => Promise<RepoInstructionContext>;
+  presentGate: (request: HumanGateRequest) => Promise<void>;
+  revalidateApplyChange?: (input: RevalidationInput) => Promise<RevalidationResult>;
+  herdrInventory?: () => Promise<LocalInventoryResult> | LocalInventoryResult;
+  healthCheck?: () => Promise<Record<string, unknown>> | Record<string, unknown>;
+  onQueueCleanup?: (work: WorkIndexRecord, reason: string) => void | Promise<void>;
+  onGateCancel?: (gateId: string) => void | Promise<void>;
+  roleTemplate?: string;
+  humanStyle?: string;
+  locks?: WorkLockManager;
+  now?: () => number;
+}
+
+interface PendingGateEntry {
+  gateId: string;
+  workId: string;
+  taskId: TaskId;
+  payloadHash: string;
+  entry: HumanGateEntry;
+}
+
+interface FollowUpWaiter {
+  workId: string;
+  taskId: TaskId;
+  signalKey: string;
+}
+
+export interface SubmitEventInput {
+  eventKey: string;
+  scopeId: string;
+  repository: string;
+  target: string | null;
+  text: string;
+  triggerKind: "automatic" | "operator";
+  actorId?: string;
+  serviceIdentity?: ServiceIdentity;
+  visibleRepositories?: readonly { repository: string; capability: "read" | "write" | "none" }[];
+}
+
+export type SubmitEventOutcome =
+  | "submitted"
+  | "duplicate"
+  | "ignored_terminal"
+  | "routed_to_child"
+  | "rejected_identity";
+
+export interface SemanticToolHost {
+  scopeTools(scopeId?: string): ToolRegistration[];
+  childTools(capability: "read" | "write"): ToolRegistration[];
+  scopeExtension(scopeId?: string): Extension;
+  childExtension(capability: "read" | "write"): Extension;
+  openScopeConversation(
+    scopeId: string,
+    visibleRepositories?: readonly { repository: string; capability: "read" | "write" | "none" }[],
+    ctx?: Context,
+  ): Promise<ConversationId>;
+  submitEvent(input: SubmitEventInput, ctx?: Context): Promise<SubmitEventOutcome>;
+  deliverGateReply(reply: HumanGateReply, actorAuthorised: boolean, ctx?: Context): Promise<GateOutcome>;
+  stopWork(input: { workId: string; disposition: WorkTerminalDisposition; reason: string }, ctx?: Context): Promise<StopOutcome>;
+  listOpenEffects(workId?: string): EffectRecord[];
+  reconcileEffects(workId?: string): Promise<{ checked: number; reconciled: number; stillUnknown: number; open: number }>;
+  getPendingGate(gateId: string): PendingGateEntry | undefined;
+}
+
+function toolJson(value: unknown, isError = false) {
+  return {
+    ...(isError && { isError: true }),
+    output: [{ type: "text" as const, text: JSON.stringify(value) }],
+  };
+}
+
+function buildVerbatim(args: Record<string, unknown>): HumanGateVerbatim {
+  const optionsRaw = Array.isArray(args.options) ? args.options : [];
+  const options = optionsRaw
+    .filter((item): item is { id: string; label: string } =>
+      Boolean(item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string" && typeof (item as { label?: unknown }).label === "string"))
+    .map((item) => ({ id: item.id, label: item.label }));
+  const strOrNull = (val: unknown) => (typeof val === "string" ? val : null);
+  return {
+    title: typeof args.title === "string" ? args.title : "Operator Gate",
+    prompt: typeof args.prompt === "string" ? args.prompt : "",
+    options,
+    diff: strOrNull(args.diff),
+    draft: strOrNull(args.draft),
+    pullRequest: strOrNull(args.pullRequest),
+    sha: strOrNull(args.sha ?? args.expectedSha),
+    command: strOrNull(args.command),
+    blastRadius: strOrNull(args.blastRadius),
+    rawExternalKind: null,
+    rawRedactedPayload: null,
+  };
+}
+
+export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHost {
+  const locks = deps.locks ?? createWorkLockManager();
+  const now = deps.now ?? Date.now;
+  const roleTemplate = deps.roleTemplate ?? loadRolePrompt();
+  const humanStyle = deps.humanStyle ?? "## 共享短消息规范\n用短句，结论先行。";
+  const pendingGates = new Map<string, PendingGateEntry>();
+  const followUpWaiters = new Map<string, FollowUpWaiter>();
+  const scopeByConversation = new Map<ConversationId, string>();
+  const worktreeRootsByChild = new Map<string, string>();
+  const submittedEventKeys = new Set<string>();
+
+  function buildScopeInstructions(
+    scopeId: string,
+    visibleRepositories: readonly { repository: string; capability: "read" | "write" | "none" }[] = [],
+  ): string {
+    const activeWorks = listActiveWorksForScope(deps.store, scopeId).map((w) => ({
+      workId: w.workId,
+      repository: w.repository,
+      target: w.target,
+    }));
+    return renderRoleInstructions(roleTemplate, humanStyle, {
+      role: "scope-coordinator",
+      repositories: visibleRepositories,
+      activeWorks,
+    });
+  }
+
+  function buildChildInstructions(
+    repository: string,
+    capability: "read" | "write",
+    repoCtx: RepoInstructionContext,
+    workId: string,
+    target: string | null,
+  ): string {
+    return renderRoleInstructions(roleTemplate, humanStyle, {
+      role: capability === "read" ? "work-child-read" : "work-child-write",
+      repositories: [{ repository, capability }],
+      responsibilities: `阅读 ${repoCtx.agentsPath} 与仓内提示词（${repoCtx.promptPaths.join(", ") || "无"}）。`,
+      activeWorks: [{ workId, repository, target }],
+    });
+  }
+
+  const workspaceReadTools: ToolRegistration[] = [
+    defineTool({
+      name: "read_file",
+      description: "Read a file inside the assigned worktree using pure in-process Node I/O.",
+      parameters: obj({
+        path: str(),
+        offset: opt(int({ minimum: 1 })),
+        limit: opt(int({ minimum: 1, maximum: 500 })),
+      }),
+      replay: "safe",
+      callers: ["model", "tools"],
+      async execute(args, api) {
+        const root = worktreeRootsByChild.get(String(api.conversationId));
+        if (!root) return toolJson({ error: "worktree_root_not_bound" }, true);
+        try {
+          return toolJson(readWorkspaceFile(root, args.path, { offset: args.offset, limit: args.limit }));
+        } catch (error) {
+          return toolJson({ error: error instanceof Error ? error.message : "read_failed" }, true);
+        }
+      },
+    }),
+    defineTool({
+      name: "list_dir",
+      description: "List directory entries inside the assigned worktree.",
+      parameters: obj({
+        path: opt(str()),
+      }),
+      replay: "safe",
+      callers: ["model", "tools"],
+      async execute(args, api) {
+        const root = worktreeRootsByChild.get(String(api.conversationId));
+        if (!root) return toolJson({ error: "worktree_root_not_bound" }, true);
+        try {
+          return toolJson(listWorkspaceDir(root, args.path ?? "."));
+        } catch (error) {
+          return toolJson({ error: error instanceof Error ? error.message : "list_failed" }, true);
+        }
+      },
+    }),
+    defineTool({
+      name: "search_text",
+      description: "Search UTF-8 text inside the assigned worktree.",
+      parameters: obj({
+        pattern: str(),
+        path: opt(str()),
+        maxMatches: opt(int({ minimum: 1, maximum: 200 })),
+      }),
+      replay: "safe",
+      callers: ["model", "tools"],
+      async execute(args, api) {
+        const root = worktreeRootsByChild.get(String(api.conversationId));
+        if (!root) return toolJson({ error: "worktree_root_not_bound" }, true);
+        try {
+          return toolJson(searchWorkspaceText(root, args.pattern, { path: args.path, maxMatches: args.maxMatches }));
+        } catch (error) {
+          return toolJson({ error: error instanceof Error ? error.message : "search_failed" }, true);
+        }
+      },
+    }),
+  ];
+
+  function makeInspectTool(defaultScopeId?: string): ToolRegistration {
+    return defineTool({
+      name: "inspect",
+      description: "Inspect work history, GitHub objects, local Herdr terminals, worktrees, or service health.",
+      parameters: obj({
+        query: union([
+          lit("work"),
+          lit("terminals"),
+          lit("worktrees"),
+          lit("health"),
+          lit("github"),
+        ]),
+        workId: opt(str()),
+        repository: opt(str()),
+        objectKind: opt(union([lit("issue"), lit("pull_request")])),
+        objectNumber: opt(int({ minimum: 1 })),
+      }),
+      replay: "safe",
+      callers: ["model"],
+      async execute(args, api) {
+        const callerScopeId = scopeByConversation.get(api.conversationId) ?? defaultScopeId;
+        const childWork = getWorkIndexByChild(deps.store, String(api.conversationId));
+        switch (args.query) {
+          case "work": {
+            if (args.workId) {
+              const work = deps.store.getWorkIndex(args.workId);
+              if (!work) return toolJson({ error: "work_not_found" }, true);
+              if (callerScopeId && work.discordScopeId !== callerScopeId) {
+                return toolJson({ error: "scope_isolation_violation" }, true);
+              }
+              if (childWork && work.workId !== childWork.workId) {
+                return toolJson({ error: "scope_isolation_violation" }, true);
+              }
+              return toolJson({
+                work,
+                effects: deps.store.listWorkEffects(work.workId),
+              });
+            }
+            if (childWork) {
+              return toolJson({
+                works: [childWork],
+                effects: deps.store.listWorkEffects(childWork.workId),
+              });
+            }
+            const works = callerScopeId ? listWorksForScope(deps.store, callerScopeId) : [];
+            return toolJson({ works });
+          }
+          case "terminals": {
+            const inventory = deps.herdrInventory
+              ? await deps.herdrInventory()
+              : listLocalHerdrInventory(() => { throw new Error("herdr_runner_unavailable"); });
+            return toolJson(inventory);
+          }
+          case "worktrees": {
+            const list = (await deps.worktrees.list?.()) ?? [];
+            return toolJson({ worktrees: list });
+          }
+          case "health": {
+            const health = (await deps.healthCheck?.()) ?? { status: "ok", timestamp: now() };
+            return toolJson(health);
+          }
+          case "github": {
+            if (!args.repository) return toolJson({ error: "missing_repository" }, true);
+            if (args.objectKind && args.objectNumber) {
+              const objResult = await deps.github.read.readObject({
+                repository: args.repository,
+                kind: args.objectKind,
+                number: args.objectNumber,
+              });
+              return toolJson({ object: objResult });
+            }
+            if (deps.github.read.listObjects && args.objectKind) {
+              const items = await deps.github.read.listObjects({
+                repository: args.repository,
+                kind: args.objectKind,
+              });
+              return toolJson({ objects: items });
+            }
+            return toolJson({ error: "missing_object_selector" }, true);
+          }
+          default:
+            return toolJson({ error: "unsupported_inspect_query" }, true);
+        }
+      },
+    });
+  }
+
+  function makeStartWorkTool(defaultScopeId?: string): ToolRegistration {
+    return defineTool({
+      name: "start_work",
+      description: "Start isolated background work in a Work Child Conversation.",
+      parameters: obj({
+        repository: str(),
+        objective: str(),
+        target: opt(str()),
+        capability: union([lit("read"), lit("write")]),
+      }),
+      replay: "safe",
+      callers: ["model"],
+      async execute(args, api, context) {
+        const repository = args.repository.toLowerCase();
+        const target = args.target ?? null;
+        const wKey = workKey(repository, target, args.objective);
+        const discordScopeId = scopeByConversation.get(api.conversationId) ?? defaultScopeId ?? String(api.conversationId);
+
+        return locks.withWorkLock(wKey, async () => {
+          const existing = deps.store.getWorkIndex(wKey);
+          if (existing) {
+            if (existing.disposition !== null) {
+              return toolJson({ outcome: "ignored_terminal", workId: existing.workId, disposition: existing.disposition });
+            }
+            return toolJson({ workId: existing.workId, repository: existing.repository, target: existing.target, status: "already_active" });
+          }
+
+          const worktree = await deps.worktrees.ensure({
+            repository,
+            workId: wKey,
+            target,
+            capability: args.capability,
+          });
+          const repoCtx = await deps.registryContext(repository);
+          const childInstructions = buildChildInstructions(repository, args.capability, repoCtx, wKey, target);
+          const childExt = childExtension(args.capability);
+          const allChildTools = childTools("write");
+
+          const childId = await api.commit(async (tx) => {
+            const created = await tx.createConversation({
+              ownership: { kind: "task", taskId: api.taskId },
+            });
+            if (args.capability === "read") {
+              await configureReadOnlyChildTools(tx, created.id, {
+                model: deps.models.child,
+                instructions: childInstructions,
+                extensions: [childExt],
+                candidateTools: allChildTools,
+                disallowedTools: ["apply_change", "write_file", "edit_file", "bash"],
+              });
+            } else {
+              await configure(tx, created.id, {
+                model: deps.models.child,
+                instructions: childInstructions,
+                extensions: [childExt],
+                tools: allChildTools,
+              });
+            }
+            return created.id;
+          }, context);
+
+          worktreeRootsByChild.set(String(childId), worktree.path);
+          deps.store.registerWorkIndex({
+            workId: wKey,
+            repository,
+            target,
+            anchorTaskId: String(api.taskId),
+            childConversationId: String(childId),
+            discordScopeId: String(discordScopeId),
+          });
+
+          const childConv = await api.conversation(childId, context);
+          if (childConv) {
+            await childConv.submit({
+              type: "input",
+              requestId: stableKey("start", wKey, args.objective),
+              content: args.objective,
+              whenBusy: "followUp",
+            }, context);
+          }
+
+          return toolJson({
+            workId: wKey,
+            repository,
+            target,
+            capability: args.capability,
+            status: "started",
+          });
+        });
+      },
+    });
+  }
+
+  function makeSendWorkTool(defaultScopeId?: string): ToolRegistration {
+    return defineTool({
+      name: "send_work",
+      description: "Send follow-up instructions or review feedback to an active work child.",
+      parameters: obj({
+        workId: str(),
+        text: str(),
+      }),
+      replay: "safe",
+      callers: ["model"],
+      async execute(args, api, context) {
+        const callerScopeId = scopeByConversation.get(api.conversationId) ?? defaultScopeId;
+        return locks.withWorkLock(args.workId, async () => {
+          const work = deps.store.getWorkIndex(args.workId);
+          if (!work) return toolJson({ error: "work_not_found" }, true);
+          if (callerScopeId && work.discordScopeId !== callerScopeId) {
+            return toolJson({ error: "scope_isolation_violation" }, true);
+          }
+          if (work.disposition !== null) {
+            return toolJson({ outcome: "ignored_terminal", workId: work.workId, disposition: work.disposition });
+          }
+          const conv = await deps.harness.conversation(Number(work.childConversationId) as ConversationId, context);
+          if (!conv) return toolJson({ error: "child_conversation_missing" }, true);
+          await conv.submit({
+            type: "input",
+            requestId: stableKey("send", work.workId, args.text),
+            content: args.text,
+            whenBusy: "followUp",
+          }, context);
+          return toolJson({ outcome: "sent", workId: work.workId });
+        });
+      },
+    });
+  }
+
+  const followUpTool: ToolRegistration = defineTool({
+    name: "follow_up",
+    description: "Wait durably until a deadline or an object event signal.",
+    parameters: obj({
+      until: opt(int({ minimum: 0 })),
+      repository: opt(str()),
+      target: opt(str()),
+    }),
+    replay: "safe",
+    callers: ["model"],
+    async execute(args, api, context) {
+      const work = getWorkIndexByChild(deps.store, String(api.conversationId));
+      const signalKey = args.repository
+        ? stableKey("follow_up", work?.workId ?? String(api.conversationId), args.repository.toLowerCase(), args.target ?? null)
+        : undefined;
+      if (api.wake) {
+        if (signalKey) {
+          followUpWaiters.delete(signalKey);
+          const sig = await api.readSignal(FollowUpEventSignal, signalKey, context);
+          if (sig?.kind === "value") {
+            return toolJson({ outcome: "event_received", event: sig.value });
+          }
+        }
+        return toolJson({ outcome: "woke", reason: api.wake });
+      }
+      if (signalKey) {
+        followUpWaiters.set(signalKey, {
+          workId: work?.workId ?? String(api.conversationId),
+          taskId: api.taskId,
+          signalKey,
+        });
+      }
+      return {
+        kind: "sleep",
+        ...(args.until !== undefined && { until: args.until }),
+        ...(signalKey && { signals: [FollowUpEventSignal.key(signalKey)] }),
+        checkpoint: { phase: "following_up", signalKey: signalKey ?? null },
+      };
+    },
+    async cancel(_args, api) {
+      const work = getWorkIndexByChild(deps.store, String(api.conversationId));
+      for (const [key, waiter] of followUpWaiters) {
+        if (waiter.taskId === api.taskId || (work && waiter.workId === work.workId)) {
+          followUpWaiters.delete(key);
+        }
+      }
+    },
+  });
+
+  function makeStopWorkTool(defaultScopeId?: string): ToolRegistration {
+    return defineTool({
+      name: "stop_work",
+      description: "End Bot ownership of a work item as stopped or handed_off.",
+      parameters: obj({
+        workId: str(),
+        disposition: union([lit("stopped"), lit("handed_off")]),
+        reason: str(),
+      }),
+      replay: "safe",
+      callers: ["model"],
+      async execute(args, api, context) {
+        const callerScopeId = scopeByConversation.get(api.conversationId) ?? defaultScopeId;
+        const work = deps.store.getWorkIndex(args.workId);
+        if (work && callerScopeId && work.discordScopeId !== callerScopeId) {
+          return toolJson({ error: "scope_isolation_violation" }, true);
+        }
+        const outcome = await stopWorkControl({
+          store: deps.store,
+          locks,
+          abortConversation: async (convId, ctx) => {
+            const conv = await deps.harness.conversation(Number(convId) as ConversationId, ctx);
+            await conv?.abort(ctx);
+          },
+          onQueueCleanup: deps.onQueueCleanup,
+        }, {
+          workId: args.workId,
+          disposition: args.disposition,
+          reason: args.reason,
+          ctx: context,
+        });
+        return toolJson(outcome, outcome.outcome === "not_found" || outcome.outcome === "disposition_conflict");
+      },
+    });
+  }
+
+  const collaborateLocalPlaceholder: ToolRegistration = defineTool({
+    name: "collaborate_local",
+    description: "Placeholder for local agent collaboration (deferred to Wave 4a).",
+    parameters: obj({
+      action: opt(str()),
+    }),
+    replay: "safe",
+    callers: ["model"],
+    async execute() {
+      return toolJson({
+        error: "collaborate_local_deferred_to_w4a",
+        message: "collaborate_local is deferred to Wave 4a.",
+      }, true);
+    },
+  });
+
+  const askOperatorTool: ToolRegistration = defineTool({
+    name: "ask_operator",
+    description: "Park on a typed HumanGate signal waiting for an authorized operator reply.",
+    parameters: obj({
+      kind: union([lit("decision"), lit("approval"), lit("input")]),
+      title: str(),
+      prompt: str(),
+      options: opt(arr(obj({ id: str(), label: str() }))),
+      targetRef: opt(str()),
+      background: opt(str()),
+      rationale: opt(str()),
+    }),
+    replay: "safe",
+    callers: ["model"],
+    async execute(args, api, context) {
+      const work = getWorkIndexByChild(deps.store, String(api.conversationId));
+      const workId = work?.workId ?? String(api.conversationId);
+      const gateId = stableKey("ask_operator", workId, api.callId);
+      const verbatim = buildVerbatim(args as unknown as Record<string, unknown>);
+      const payloadHash = gatePayloadHash(verbatim);
+
+      const sig = await api.readSignal(HumanGateSignal, gateId, context);
+      if (sig?.kind === "value") {
+        pendingGates.delete(gateId);
+        if (sig.value.payloadHash !== payloadHash) {
+          return toolJson({ error: "gate_payload_hash_mismatch" }, true);
+        }
+        return toolJson({
+          gateId,
+          actorId: sig.value.actorId,
+          optionId: sig.value.optionId,
+          inputText: sig.value.inputText,
+          sha: sig.value.sha,
+        });
+      }
+      if (sig?.kind === "expired") {
+        pendingGates.delete(gateId);
+        return toolJson({ error: "gate_expired" }, true);
+      }
+
+      const payload: HumanGatePayload = {
+        gateId,
+        kind: args.kind as HumanGateKind,
+        recognized: true,
+        verbatimRequired: verbatim,
+        botProcessable: {
+          background: args.background ?? null,
+          rationale: args.rationale ?? null,
+        },
+        payloadHash,
+        targetRef: args.targetRef ?? work?.target ?? null,
+      };
+      pendingGates.set(gateId, {
+        gateId,
+        workId,
+        taskId: api.taskId,
+        payloadHash,
+        entry: "ask_operator",
+      });
+      await deps.presentGate({
+        gateId,
+        workId,
+        entry: "ask_operator",
+        payload,
+      });
+      return {
+        kind: "sleep",
+        signals: [HumanGateSignal.key(gateId)],
+        checkpoint: { phase: "parked", gateId, payloadHash },
+      };
+    },
+    async cancel(_args, api) {
+      const work = getWorkIndexByChild(deps.store, String(api.conversationId));
+      const workId = work?.workId ?? String(api.conversationId);
+      const gateId = stableKey("ask_operator", workId, api.callId);
+      pendingGates.delete(gateId);
+      // Never reap local terminal/worktree handles and never create recovery approvals.
+      await deps.onGateCancel?.(gateId);
+    },
+  });
+
+  const applyChangeTool: ToolRegistration = defineTool({
+    name: "apply_change",
+    description: "Request an external write (issue, PR, review, or deploy) after HumanGate approval and pre-write revalidation.",
+    parameters: obj({
+      intent: str(),
+      title: str(),
+      prompt: str(),
+      targetRef: opt(str()),
+      expectedVersion: opt(str()),
+      expectedSha: opt(str()),
+      draftHash: opt(str()),
+      diff: opt(str()),
+      draft: opt(str()),
+      pullRequest: opt(str()),
+      command: opt(str()),
+      blastRadius: opt(str()),
+      background: opt(str()),
+      rationale: opt(str()),
+      payload: map(unknown()),
+    }),
+    replay: "safe",
+    callers: ["model"],
+    async execute(args, api, context) {
+      const work = getWorkIndexByChild(deps.store, String(api.conversationId));
+      if (!work) return toolJson({ error: "work_index_not_found" }, true);
+      if (work.disposition !== null) {
+        return toolJson({ outcome: "ignored_terminal", disposition: work.disposition }, true);
+      }
+
+      const gateId = stableKey("apply_change", work.workId, api.callId);
+      const sig = await api.readSignal(HumanGateSignal, gateId, context);
+      const actorId = sig?.kind === "value" ? sig.value.actorId : deps.serviceIdentity.actorId;
+      const targetRef = args.targetRef ?? work.target;
+
+      if (deps.revalidateApplyChange) {
+        const reval = await deps.revalidateApplyChange({
+          work,
+          intent: args.intent,
+          actorId,
+          targetRef,
+          expectedVersion: args.expectedVersion ?? null,
+          expectedSha: args.expectedSha ?? null,
+          draftHash: args.draftHash ?? null,
+          payload: args.payload as Record<string, unknown>,
+        });
+        if (!reval.ok) {
+          return toolJson({ error: "revalidation_failed", reason: reval.reason }, true);
+        }
+      }
+
+      const effectId = stableKey("effect", work.workId, api.callId);
+      deps.store.beginWorkEffect({
+        effectId,
+        workId: work.workId,
+        intent: args.intent,
+        canonicalPayloadSummary: canonicalPayloadSummary(args.intent, args.payload),
+        approvalRef: gateId,
+      });
+
+      const { claimed, effect } = deps.store.markWorkEffectUnknown(effectId);
+      if (effect.settlement === "receipt") {
+        return toolJson({ status: "receipt", effectId, remoteReceipt: effect.remoteReceipt });
+      }
+      if (!claimed && effect.settlement === "unknown") {
+        if (deps.github.write.reconcile) {
+          const reconciled = await deps.github.write.reconcile(effect);
+          if (reconciled.status === "found") {
+            const saved = deps.store.recordWorkEffectReceipt(effectId, reconciled.remoteReceipt);
+            return toolJson({ status: "receipt", effectId, remoteReceipt: saved.remoteReceipt });
+          }
+        }
+        return toolJson({
+          status: "unknown",
+          effectId,
+          message: "External write status is unknown; reconciliation required without resending.",
+        }, true);
+      }
+
+      const remoteReceipt = await deps.github.write.write({
+        work,
+        intent: args.intent,
+        payload: args.payload as Record<string, unknown>,
+        actorId,
+        serviceIdentity: deps.serviceIdentity,
+        sha: args.expectedSha ?? null,
+        draftHash: args.draftHash ?? null,
+        expectedVersion: args.expectedVersion ?? null,
+      });
+      const saved = deps.store.recordWorkEffectReceipt(effectId, remoteReceipt);
+      return toolJson({ status: "receipt", effectId, remoteReceipt: saved.remoteReceipt });
+    },
+    async cancel(_args, api) {
+      const work = getWorkIndexByChild(deps.store, String(api.conversationId));
+      if (!work) return;
+      const gateId = stableKey("apply_change", work.workId, api.callId);
+      pendingGates.delete(gateId);
+      await deps.onGateCancel?.(gateId);
+    },
+  });
+
+  const applyChangeBeforeToolHook = hook(ToolTask, {
+    async beforeTool(call, api, context) {
+      if (call.name !== "apply_change") return {};
+      const work = getWorkIndexByChild(deps.store, String(api.conversationId));
+      if (!work) return { block: "work_index_not_found" };
+      if (work.disposition !== null) return { block: "work_already_terminal" };
+
+      const args = (call.arguments ?? {}) as Record<string, unknown>;
+      const gateId = stableKey("apply_change", work.workId, call.id);
+      const verbatim = buildVerbatim(args);
+      const payloadHash = gatePayloadHash(verbatim);
+
+      const sig = await api.readSignal(HumanGateSignal, gateId, context);
+      if (!sig) {
+        pendingGates.set(gateId, {
+          gateId,
+          workId: work.workId,
+          taskId: api.taskId,
+          payloadHash,
+          entry: "apply_change",
+        });
+        await deps.presentGate({
+          gateId,
+          workId: work.workId,
+          entry: "apply_change",
+          payload: {
+            gateId,
+            kind: "approval",
+            recognized: true,
+            verbatimRequired: verbatim,
+            botProcessable: {
+              background: typeof args.background === "string" ? args.background : null,
+              rationale: typeof args.rationale === "string" ? args.rationale : null,
+            },
+            payloadHash,
+            targetRef: typeof args.targetRef === "string" ? args.targetRef : work.target,
+          },
+        });
+        return { sleep: { signals: [HumanGateSignal.key(gateId)] } };
+      }
+      if (sig.kind === "expired") {
+        pendingGates.delete(gateId);
+        return { block: "gate_expired" };
+      }
+      pendingGates.delete(gateId);
+      if (sig.value.payloadHash !== payloadHash) {
+        return { block: "gate_payload_hash_mismatch" };
+      }
+      if (deps.revalidateApplyChange) {
+        const reval = await deps.revalidateApplyChange({
+          work,
+          intent: typeof args.intent === "string" ? args.intent : "",
+          actorId: sig.value.actorId,
+          targetRef: typeof args.targetRef === "string" ? args.targetRef : work.target,
+          expectedVersion: typeof args.expectedVersion === "string" ? args.expectedVersion : null,
+          expectedSha: typeof args.expectedSha === "string" ? args.expectedSha : null,
+          draftHash: typeof args.draftHash === "string" ? args.draftHash : null,
+          payload: (args.payload && typeof args.payload === "object" ? args.payload : {}) as Record<string, unknown>,
+        });
+        if (!reval.ok) {
+          return { block: `revalidation_failed:${reval.reason}` };
+        }
+      }
+      return {};
+    },
+  });
+
+  function scopeTools(scopeId?: string): ToolRegistration[] {
+    return [
+      makeInspectTool(scopeId),
+      makeStartWorkTool(scopeId),
+      makeSendWorkTool(scopeId),
+      followUpTool,
+      makeStopWorkTool(scopeId),
+      collaborateLocalPlaceholder,
+    ];
+  }
+
+  function childTools(capability: "read" | "write"): ToolRegistration[] {
+    const base: ToolRegistration[] = [
+      makeInspectTool(),
+      followUpTool,
+      askOperatorTool,
+      ...workspaceReadTools,
+    ];
+    if (capability === "write") base.push(applyChangeTool);
+    return base;
+  }
+
+  const cachedScopeExt = new Map<string, Extension>();
+  const defaultScopeExtension = defineExtension({
+    name: "v2.scope",
+    tools: scopeTools(),
+  });
+  const childReadExtension = defineExtension({
+    name: "v2.child.read",
+    tools: childTools("read"),
+    hooks: [],
+  });
+  const childWriteExtension = defineExtension({
+    name: "v2.child.write",
+    tools: childTools("write"),
+    hooks: [applyChangeBeforeToolHook],
+  });
+
+  function scopeExtension(scopeId?: string): Extension {
+    if (!scopeId) return defaultScopeExtension;
+    let ext = cachedScopeExt.get(scopeId);
+    if (!ext) {
+      ext = defineExtension({
+        name: `v2.scope.${scopeId}`,
+        tools: scopeTools(scopeId),
+      });
+      cachedScopeExt.set(scopeId, ext);
+    }
+    return ext;
+  }
+
+  function childExtension(capability: "read" | "write"): Extension {
+    return capability === "read" ? childReadExtension : childWriteExtension;
+  }
+
+  async function openScopeConversation(
+    scopeId: string,
+    visibleRepositories: readonly { repository: string; capability: "read" | "write" | "none" }[] = [],
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<ConversationId> {
+    const root = await deps.harness.root(ctx);
+    const instructions = buildScopeInstructions(scopeId, visibleRepositories);
+    const tools = scopeTools(scopeId);
+    const id = await root.commit(async (tx) => {
+      const doc = await tx.doc(ScopeSessionDoc, `scope:${scopeId}`, null);
+      if (doc.id) {
+        await configure(tx, doc.id, {
+          model: deps.models.scope,
+          instructions,
+          extensions: [scopeExtension(scopeId)],
+          tools,
+        });
+        return doc.id;
+      }
+      const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
+      await configure(tx, created.id, {
+        model: deps.models.scope,
+        instructions,
+        extensions: [scopeExtension(scopeId)],
+        tools,
+      });
+      doc.id = created.id;
+      return created.id;
+    }, ctx);
+    scopeByConversation.set(id, scopeId);
+    return id;
+  }
+
+  return {
+    scopeTools,
+    childTools,
+    scopeExtension,
+    childExtension,
+    openScopeConversation,
+
+    async submitEvent(input: SubmitEventInput, ctx: Context = BACKGROUND_CONTEXT): Promise<SubmitEventOutcome> {
+      const expectedIdentity = input.serviceIdentity ?? deps.serviceIdentity;
+      if (input.triggerKind === "automatic" && input.actorId && input.actorId !== expectedIdentity.actorId) {
+        return "rejected_identity";
+      }
+      const effectiveActorId = input.triggerKind === "automatic"
+        ? expectedIdentity.actorId
+        : (input.actorId ?? expectedIdentity.actorId);
+
+      if (submittedEventKeys.has(input.eventKey)) return "duplicate";
+
+      const repository = input.repository.toLowerCase();
+      const existingWork = input.target
+        ? findWorkIndexByTarget(deps.store, repository, input.target, input.scopeId)
+        : undefined;
+
+      if (existingWork) {
+        return locks.withWorkLock(existingWork.workId, async () => {
+          const fresh = deps.store.getWorkIndex(existingWork.workId);
+          if (fresh && fresh.disposition !== null) {
+            submittedEventKeys.add(input.eventKey);
+            return "ignored_terminal";
+          }
+          const targetWork = fresh ?? existingWork;
+          // Wake any parked follow_up waiter on this work/target.
+          const waiterKey = stableKey("follow_up", targetWork.workId, repository, input.target);
+          const waiter = followUpWaiters.get(waiterKey);
+          if (waiter) {
+            const sigResult = await deps.harness.signal(
+              waiter.taskId,
+              FollowUpEventSignal,
+              waiter.signalKey,
+              {
+                eventKey: input.eventKey,
+                repository,
+                target: input.target,
+                text: input.text,
+                actorId: effectiveActorId,
+              },
+              ctx,
+            );
+            if (sigResult === "delivered") {
+              followUpWaiters.delete(waiterKey);
+              submittedEventKeys.add(input.eventKey);
+              return "routed_to_child";
+            }
+          }
+
+          const childConv = await deps.harness.conversation(Number(targetWork.childConversationId) as ConversationId, ctx);
+          if (!childConv) return "ignored_terminal";
+          const existingSub = await childConv.commit((tx) => tx.submissionByRequest(childConv.id, input.eventKey), ctx);
+          if (existingSub) {
+            submittedEventKeys.add(input.eventKey);
+            return "duplicate";
+          }
+          await childConv.submit({
+            type: "input",
+            requestId: input.eventKey,
+            content: input.text,
+            whenBusy: "followUp",
+          }, ctx);
+          submittedEventKeys.add(input.eventKey);
+          return "routed_to_child";
+        });
+      }
+
+      const scopeConvId = await openScopeConversation(input.scopeId, input.visibleRepositories, ctx);
+      const scopeConv = await deps.harness.conversation(scopeConvId, ctx);
+      if (!scopeConv) throw new Error("scope_conversation_missing");
+      const existingSub = await scopeConv.commit((tx) => tx.submissionByRequest(scopeConvId, input.eventKey), ctx);
+      if (existingSub) {
+        submittedEventKeys.add(input.eventKey);
+        return "duplicate";
+      }
+      await scopeConv.submit({
+        type: "input",
+        requestId: input.eventKey,
+        content: input.text,
+        whenBusy: "followUp",
+      }, ctx);
+      submittedEventKeys.add(input.eventKey);
+      return "submitted";
+    },
+
+    async deliverGateReply(
+      reply: HumanGateReply,
+      actorAuthorised: boolean,
+      ctx: Context = BACKGROUND_CONTEXT,
+    ): Promise<GateOutcome> {
+      if (!actorAuthorised) return "unauthorized";
+      const gate = pendingGates.get(reply.gateId);
+      if (!gate) return "not_found";
+      if (reply.payloadHash !== gate.payloadHash) return "invalid";
+
+      return locks.withWorkLock(gate.workId, async () => {
+        const work = deps.store.getWorkIndex(gate.workId);
+        // P3 invariant: check WorkIndex terminal status BEFORE calling harness.signal().
+        if (work && work.disposition !== null) {
+          return "ignored_terminal";
+        }
+        const result = await deps.harness.signal(
+          gate.taskId,
+          HumanGateSignal,
+          reply.gateId,
+          {
+            gateId: reply.gateId,
+            payloadHash: reply.payloadHash,
+            actorId: reply.actorId,
+            sha: reply.sha,
+            optionId: reply.optionId,
+            inputText: reply.inputText,
+          },
+          ctx,
+        );
+        if (result === "delivered") pendingGates.delete(reply.gateId);
+        return result;
+      });
+    },
+
+    stopWork(input: { workId: string; disposition: WorkTerminalDisposition; reason: string }, ctx: Context = BACKGROUND_CONTEXT) {
+      return stopWorkControl({
+        store: deps.store,
+        locks,
+        abortConversation: async (convId, c) => {
+          const conv = await deps.harness.conversation(Number(convId) as ConversationId, c);
+          await conv?.abort(c);
+        },
+        onQueueCleanup: deps.onQueueCleanup,
+      }, { ...input, ctx });
+    },
+
+    listOpenEffects(workId?: string): EffectRecord[] {
+      return listOpenOrUnknownEffects(deps.store, workId);
+    },
+
+    reconcileEffects(workId?: string) {
+      return reconcileWorkEffects(
+        deps.store,
+        async (effect) => {
+          if (!deps.github.write.reconcile) return { status: "unknown" };
+          return deps.github.write.reconcile(effect);
+        },
+        workId,
+      );
+    },
+
+    getPendingGate(gateId: string): PendingGateEntry | undefined {
+      return pendingGates.get(gateId);
+    },
+  };
+}

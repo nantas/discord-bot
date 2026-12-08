@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { NativeConfig } from "./native_config.ts";
+import type { NativeConfig, ServiceIdentity, WorkflowV2, WorkflowV2Route } from "./native_config.ts";
 import type { EventPointer } from "./relay/pointer.ts";
 
 export type Workflow = NativeConfig["workflows"] extends ReadonlyMap<string, infer W> ? W : never;
@@ -198,4 +198,48 @@ export function freezeEnvelope(workflow: Workflow, ref: ObjectRef, state: Object
     return { ...common, action: decision.action, role: "execution", route: decision.route,
       object: { kind: "issue", number: ref.object.number, ...(state.contractHash !== undefined && { contractHash: state.contractHash }) } };
   }
+}
+
+export type EventRouteV2 = WorkflowV2Route;
+
+export interface V2RouteDecision {
+  route: EventRouteV2;
+  eventKey: string;
+  repository: string;
+  target: string | null;
+  serviceIdentity: ServiceIdentity;
+}
+
+export function routeEventV2(
+  workflow: WorkflowV2,
+  pointer: EventPointer,
+  state?: ObjectState,
+): V2RouteDecision {
+  const repository = workflow.repository.toLowerCase();
+  const action = pointer.action ?? "received";
+  let route: EventRouteV2 = workflow.routing.defaultRoute;
+  let target: string | null = null;
+  if (pointer.object.kind === "issue") {
+    target = `issue#${pointer.object.number}`;
+    const stageKey = state?.kind === "issue" && state.stage ? state.stage : undefined;
+    route = (stageKey ? workflow.routing.issue?.[stageKey] : undefined)
+      ?? workflow.routing.issue?.[action]
+      ?? workflow.routing.issue?.[pointer.event]
+      ?? workflow.routing.defaultRoute;
+  } else if (pointer.object.kind === "pull_request") {
+    target = `pr#${pointer.object.number}`;
+    route = workflow.routing.pullRequest?.[action]
+      ?? workflow.routing.pullRequest?.[pointer.event]
+      ?? workflow.routing.defaultRoute;
+  }
+  const eventKey = state && pointer.object.kind !== "repository"
+    ? eventIdentity(pointer, state, 0).eventKey
+    : stableKey("v2", repository, target, pointer.event, action, pointer.commentId ?? pointer.reviewId ?? pointer.updatedAt ?? pointer.deliveryId);
+  return {
+    route,
+    eventKey,
+    repository,
+    target,
+    serviceIdentity: workflow.serviceIdentity,
+  };
 }
