@@ -1,6 +1,7 @@
-import { isAbsolute, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import type { DurableStore } from "./durable_store.ts";
-import type { WorkTerminalDisposition } from "./durable_v2_types.ts";
+import type { WorkIndexRecord, WorkTerminalDisposition } from "./durable_v2_types.ts";
 import { stableKey } from "./event_router.ts";
 import {
   isLocalTerminalAddress,
@@ -31,6 +32,7 @@ export interface LocalCollaborationTarget {
   targetId: string;
   repository: string;
   localPath: string;
+  discordScopeId?: string;
   sessionKind?: "pi" | "herdr";
   terminalName?: string;
   description?: string;
@@ -188,23 +190,43 @@ function boundary(): LocalCollaborationBoundary {
   return { ...LOCAL_COLLABORATION_BOUNDARY };
 }
 
-function normalizePath(p: string): string {
-  return resolve(p);
+function tryRealPath(p: string): string | undefined {
+  try {
+    return realpathSync.native(p);
+  } catch {
+    return undefined;
+  }
+}
+
+function isPathWithinTarget(terminalCwd: string, targetLocalPath: string): boolean {
+  if (!isAbsolute(terminalCwd) || !isAbsolute(targetLocalPath)) return false;
+  const pairs: readonly [string, string][] = [
+    [resolve(targetLocalPath), resolve(terminalCwd)],
+    ...(tryRealPath(targetLocalPath) && tryRealPath(terminalCwd)
+      ? [[tryRealPath(targetLocalPath)!, tryRealPath(terminalCwd)!] as [string, string]]
+      : []),
+  ];
+  for (const [base, child] of pairs) {
+    const rel = relative(base, child);
+    if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function terminalMatchesTarget(term: LocalTerminal, target: LocalCollaborationTarget): boolean {
+  if (term.state !== "live") return false;
+  if (!term.cwd || !isPathWithinTarget(term.cwd, target.localPath)) return false;
+  if (target.terminalName && term.name !== target.terminalName) return false;
+  return true;
 }
 
 function findMatchingLocalTerminals(
   terminals: readonly LocalTerminal[],
   target: LocalCollaborationTarget,
 ): LocalTerminal[] {
-  const targetPath = normalizePath(target.localPath);
-  return terminals.filter((term) => {
-    if (term.state !== "live") return false;
-    if (target.terminalName && term.name === target.terminalName) return true;
-    if (term.cwd && isAbsolute(term.cwd) && normalizePath(term.cwd) === targetPath) {
-      return !target.terminalName || term.name === target.terminalName;
-    }
-    return false;
-  });
+  return terminals.filter((term) => terminalMatchesTarget(term, target));
 }
 
 function validateAddress(address: string): { ok: true; address: LocalTerminalAddress } | { ok: false; error: string } {
@@ -215,6 +237,59 @@ function validateAddress(address: string): { ok: true; address: LocalTerminalAdd
     return { ok: false, error: "invalid_local_address" };
   }
   return { ok: true, address };
+}
+
+function isLocalCollaborationWork(work: WorkIndexRecord, target: LocalCollaborationTarget): boolean {
+  if (work.repository.toLowerCase() !== target.repository.toLowerCase()) return false;
+  if (work.target !== target.targetId) return false;
+  return work.childConversationId.startsWith("local:") || work.childConversationId.startsWith("local-collab:");
+}
+
+function listWorkIndexByTarget(
+  store: DurableStore,
+  repository: string,
+  targetId: string,
+): WorkIndexRecord[] {
+  const rows = store.events.db.prepare(
+    `SELECT work_id, repository, target, anchor_task_id, child_conversation_id, discord_scope_id, disposition
+     FROM work_index
+     WHERE lower(repository) = ? AND target = ?
+     ORDER BY work_id`,
+  ).all(repository.toLowerCase(), targetId) as Record<string, unknown>[];
+  return rows.map((row) => ({
+    workId: String(row.work_id),
+    repository: String(row.repository),
+    target: row.target === null ? null : String(row.target),
+    anchorTaskId: String(row.anchor_task_id),
+    childConversationId: String(row.child_conversation_id),
+    discordScopeId: String(row.discord_scope_id),
+    disposition: row.disposition === null ? null : (String(row.disposition) as WorkTerminalDisposition),
+  }));
+}
+
+function listOtherScopeBoundAddresses(store: DurableStore, discordScopeId: string): Set<string> {
+  const rows = store.events.db.prepare(
+    `SELECT e.remote_receipt
+     FROM effects e
+     JOIN work_index w ON w.work_id = e.work_id
+     WHERE e.intent = 'local_collaborate_start'
+       AND e.settlement = 'receipt'
+       AND e.remote_receipt IS NOT NULL
+       AND w.discord_scope_id != ?`,
+  ).all(discordScopeId) as { remote_receipt: string }[];
+  return new Set(rows.map((r) => r.remote_receipt));
+}
+
+function isTargetOwnedByOtherScope(
+  store: DurableStore,
+  target: LocalCollaborationTarget,
+  discordScopeId?: string,
+): boolean {
+  if (!discordScopeId) return false;
+  if (target.discordScopeId && target.discordScopeId !== discordScopeId) return true;
+  const works = listWorkIndexByTarget(store, target.repository, target.targetId);
+  return works.some((w) => w.discordScopeId !== discordScopeId)
+    && !works.some((w) => w.discordScopeId === discordScopeId);
 }
 
 export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalCollaboratorPort {
@@ -266,12 +341,8 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
     explicitAddress?: string;
     workId?: string;
   }): Promise<{ ok: true; address: LocalTerminalAddress; terminal: LocalTerminal } | { ok: false; error: string }> {
-    let candidateAddress = input.explicitAddress;
-    if (candidateAddress !== undefined) {
-      const valid = validateAddress(candidateAddress);
-      if (!valid.ok) return valid;
-      candidateAddress = valid.address;
-    } else if (input.workId) {
+    let boundAddress: LocalTerminalAddress | undefined;
+    if (input.workId) {
       const effects = deps.store.listWorkEffects(input.workId);
       const startEffect = effects.find(
         (e) => e.intent === "local_collaborate_start" && e.settlement === "receipt" && e.remoteReceipt,
@@ -279,8 +350,18 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
       if (startEffect?.remoteReceipt) {
         const valid = validateAddress(startEffect.remoteReceipt);
         if (!valid.ok) return valid;
-        candidateAddress = valid.address;
+        boundAddress = valid.address;
       }
+    }
+
+    let candidateAddress: LocalTerminalAddress | undefined = boundAddress;
+    if (input.explicitAddress !== undefined) {
+      const valid = validateAddress(input.explicitAddress);
+      if (!valid.ok) return valid;
+      if (boundAddress && valid.address !== boundAddress) {
+        return { ok: false, error: "address_target_mismatch" };
+      }
+      candidateAddress = valid.address;
     }
 
     const inv = await readInventory();
@@ -292,6 +373,9 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
       const terminal = inv.terminals.find((t) => t.address === candidateAddress && t.state === "live");
       if (!terminal) {
         return { ok: false, error: "local_terminal_not_found" };
+      }
+      if (!terminalMatchesTarget(terminal, input.target)) {
+        return { ok: false, error: "address_target_mismatch" };
       }
       return { ok: true, address: terminal.address, terminal };
     }
@@ -309,17 +393,28 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
   return {
     async list(input) {
       const targets = await loadTargets();
+      const visibleTargets = targets.filter(
+        (t) => !isTargetOwnedByOtherScope(deps.store, t, input.discordScopeId),
+      );
+      const otherScopeAddresses = input.discordScopeId
+        ? listOtherScopeBoundAddresses(deps.store, input.discordScopeId)
+        : new Set<string>();
+
       if (input.targetId) {
         const targetCheck = await validateRegisteredTarget(input.targetId, input.repository);
         if (!targetCheck.ok) {
           return { ok: false, action: "list", error: targetCheck.error, ...boundary() };
+        }
+        if (isTargetOwnedByOtherScope(deps.store, targetCheck.target, input.discordScopeId)) {
+          return { ok: false, action: "list", error: "scope_isolation_violation", ...boundary() };
         }
         const inv = await readInventory();
         const filteredInventory: LocalInventoryResult = inv === "unknown"
           ? "unknown"
           : {
             ...inv,
-            terminals: findMatchingLocalTerminals(inv.terminals, targetCheck.target),
+            terminals: findMatchingLocalTerminals(inv.terminals, targetCheck.target)
+              .filter((t) => !otherScopeAddresses.has(t.address)),
           };
         return {
           ok: true,
@@ -331,14 +426,24 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
       }
 
       const filteredTargets = input.repository
-        ? targets.filter((t) => t.repository.toLowerCase() === input.repository!.toLowerCase())
-        : targets;
+        ? visibleTargets.filter((t) => t.repository.toLowerCase() === input.repository!.toLowerCase())
+        : visibleTargets;
       const inv = await readInventory();
+      const filteredInventory: LocalInventoryResult = inv === "unknown"
+        ? "unknown"
+        : {
+          ...inv,
+          terminals: inv.terminals.filter(
+            (term) =>
+              !otherScopeAddresses.has(term.address)
+              && filteredTargets.some((target) => terminalMatchesTarget(term, target)),
+          ),
+        };
       return {
         ok: true,
         action: "list",
         registeredTargets: filteredTargets,
-        inventory: inv,
+        inventory: filteredInventory,
         ...boundary(),
       };
     },
@@ -349,6 +454,9 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
         return { ok: false, action: "start", error: targetCheck.error, ...boundary() };
       }
       const target = targetCheck.target;
+      if (isTargetOwnedByOtherScope(deps.store, target, input.discordScopeId)) {
+        return { ok: false, action: "start", error: "scope_isolation_violation", ...boundary() };
+      }
       const repository = target.repository.toLowerCase();
       const workId = input.workId ?? stableKey(
         "local_collab",
@@ -363,6 +471,9 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
         if (existingWork) {
           if (existingWork.discordScopeId !== input.discordScopeId) {
             return { ok: false, action: "start", error: "scope_isolation_violation", ...boundary() };
+          }
+          if (!isLocalCollaborationWork(existingWork, target)) {
+            return { ok: false, action: "start", error: "durable_work_boundary_violation", ...boundary() };
           }
           if (existingWork.disposition !== null) {
             return {
@@ -530,6 +641,15 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
           return { ok: false, action: "notify", error: valid.error, ...boundary() };
         }
       }
+      if (isTargetOwnedByOtherScope(deps.store, target, input.discordScopeId)) {
+        return { ok: false, action: "notify", error: "scope_isolation_violation", ...boundary() };
+      }
+      if (input.discordScopeId && input.address !== undefined) {
+        const otherAddresses = listOtherScopeBoundAddresses(deps.store, input.discordScopeId);
+        if (otherAddresses.has(input.address)) {
+          return { ok: false, action: "notify", error: "scope_isolation_violation", ...boundary() };
+        }
+      }
 
       const associatedWork = input.workId
         ? deps.store.getWorkIndex(input.workId)
@@ -544,6 +664,9 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
           if (input.discordScopeId && work.discordScopeId !== input.discordScopeId) {
             return { ok: false, action: "notify", error: "scope_isolation_violation", ...boundary() };
           }
+          if (!isLocalCollaborationWork(work, target)) {
+            return { ok: false, action: "notify", error: "durable_work_boundary_violation", ...boundary() };
+          }
           if (work.disposition !== null) {
             return {
               ok: true,
@@ -555,6 +678,8 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
               ...boundary(),
             };
           }
+        } else if (input.workId) {
+          return { ok: false, action: "notify", error: "work_not_found", ...boundary() };
         }
 
         const resolved = await resolveLiveAddress({
@@ -603,6 +728,15 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
           return { ok: false, action: "stop", error: valid.error, localHandlesReaped: false, ...boundary() };
         }
       }
+      if (isTargetOwnedByOtherScope(deps.store, target, input.discordScopeId)) {
+        return { ok: false, action: "stop", error: "scope_isolation_violation", localHandlesReaped: false, ...boundary() };
+      }
+      if (input.discordScopeId && input.address !== undefined) {
+        const otherAddresses = listOtherScopeBoundAddresses(deps.store, input.discordScopeId);
+        if (otherAddresses.has(input.address)) {
+          return { ok: false, action: "stop", error: "scope_isolation_violation", localHandlesReaped: false, ...boundary() };
+        }
+      }
 
       const associatedWork = input.workId
         ? deps.store.getWorkIndex(input.workId)
@@ -624,6 +758,15 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
               ...boundary(),
             };
           }
+          if (!isLocalCollaborationWork(work, target)) {
+            return {
+              ok: false,
+              action: "stop",
+              error: "durable_work_boundary_violation",
+              localHandlesReaped: false,
+              ...boundary(),
+            };
+          }
           if (work.disposition === "handed_off" || work.disposition === "stopped") {
             return {
               ok: true,
@@ -635,6 +778,8 @@ export function createLocalCollaborator(deps: LocalCollaboratorDeps): LocalColla
               ...boundary(),
             };
           }
+        } else if (input.workId) {
+          return { ok: false, action: "stop", error: "work_not_found", localHandlesReaped: false, ...boundary() };
         }
 
         const resolved = await resolveLiveAddress({

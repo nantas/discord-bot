@@ -421,3 +421,203 @@ test("full start -> notify -> stop lifecycle via hcExec", async (t) => {
     ["stop", "t77"],
   ]);
 });
+
+test("blocker 1 regression: cross-scope list/notify/stop hides and blocks other-scope targets and terminals even without workId", async (t) => {
+  const { store } = setupTempStore(t);
+  let externalCalls = 0;
+
+  store.registerWorkIndex({
+    workId: "w-private-local",
+    repository: "owner/private",
+    target: "private-local",
+    anchorTaskId: "private-task",
+    childConversationId: "local:private-local:w-private-local",
+    discordScopeId: "thread:private",
+  });
+
+  const collaborator = createLocalCollaborator({
+    store,
+    registeredTargets: [
+      {
+        targetId: "private-local",
+        repository: "owner/private",
+        localPath: "/tmp/w4a-private-repo",
+        terminalName: "private-terminal",
+      },
+      REGISTERED_TARGET,
+    ],
+    inventory: () => localInventory([
+      { address: "t1", state: "live", cwd: "/tmp/w4a-private-repo", name: "private-terminal" },
+      { address: "t2", state: "live", cwd: "/tmp/local-dev-repo", name: "local-dev-session" },
+    ]),
+    notifyExternalSession: async () => { externalCalls += 1; },
+    stopExternalSession: async () => { externalCalls += 1; },
+  });
+
+  const listed = await collaborator.list({ discordScopeId: "channel:public" });
+  assert.equal(listed.ok, true);
+  if (listed.ok) {
+    assert.deepEqual(listed.registeredTargets.map((item) => item.targetId), ["local-dev"]);
+    assert.notEqual(listed.inventory, "unknown");
+    if (listed.inventory !== "unknown") {
+      assert.deepEqual(listed.inventory.terminals.map((term) => term.address), ["t2"]);
+    }
+  }
+
+  const notifyRes = await collaborator.notify({
+    discordScopeId: "channel:public",
+    targetId: "private-local",
+    message: "cross-scope",
+  });
+  assert.equal(notifyRes.ok, false);
+  if (!notifyRes.ok) assert.equal(notifyRes.error, "scope_isolation_violation");
+
+  const stopRes = await collaborator.stop({
+    discordScopeId: "channel:public",
+    targetId: "private-local",
+    reason: "cross-scope",
+  });
+  assert.equal(stopRes.ok, false);
+  if (!stopRes.ok) {
+    assert.equal(stopRes.error, "scope_isolation_violation");
+    assert.equal(stopRes.localHandlesReaped, false);
+  }
+  assert.equal(externalCalls, 0);
+});
+
+test("blocker 2 regression: explicit address must match registered target localPath, terminalName, and bound work receipt", async (t) => {
+  const { store } = setupTempStore(t);
+  let externalCalls = 0;
+
+  const collaborator = createLocalCollaborator({
+    store,
+    registeredTargets: [REGISTERED_TARGET],
+    inventory: () => localInventory([
+      { address: "t90", state: "live", cwd: "/tmp/unregistered-victim", name: "local-dev-session" },
+      { address: "t91", state: "live", cwd: "/tmp/local-dev-repo", name: "wrong-name" },
+      { address: "t92", state: "live", cwd: "/tmp/local-dev-repo", name: "local-dev-session" },
+      { address: "t93", state: "live", cwd: "/tmp/local-dev-repo", name: "local-dev-session" },
+    ]),
+    startExternalSession: async () => ({ address: "t92" }),
+    notifyExternalSession: async () => { externalCalls += 1; },
+    stopExternalSession: async () => { externalCalls += 1; },
+  });
+
+  // Wrong cwd
+  const wrongCwdNotify = await collaborator.notify({
+    discordScopeId: "channel:100",
+    targetId: "local-dev",
+    address: "t90",
+    message: "hijack",
+  });
+  assert.equal(wrongCwdNotify.ok, false);
+  if (!wrongCwdNotify.ok) assert.equal(wrongCwdNotify.error, "address_target_mismatch");
+
+  // Wrong terminalName
+  const wrongNameStop = await collaborator.stop({
+    discordScopeId: "channel:100",
+    targetId: "local-dev",
+    address: "t91",
+  });
+  assert.equal(wrongNameStop.ok, false);
+  if (!wrongNameStop.ok) assert.equal(wrongNameStop.error, "address_target_mismatch");
+
+  // Mismatched explicit address vs bound receipt
+  const started = await collaborator.start({
+    discordScopeId: "channel:100",
+    targetId: "local-dev",
+    workId: "w-bound-addr",
+    objective: "bind t92",
+  });
+  assert.equal(started.ok, true);
+
+  const overrideNotify = await collaborator.notify({
+    discordScopeId: "channel:100",
+    targetId: "local-dev",
+    workId: "w-bound-addr",
+    address: "t93",
+    message: "override",
+  });
+  assert.equal(overrideNotify.ok, false);
+  if (!overrideNotify.ok) assert.equal(overrideNotify.error, "address_target_mismatch");
+  assert.equal(externalCalls, 0);
+});
+
+test("blocker 3 regression: crash-replay reconciliation rejects same-name terminal in wrong cwd", async (t) => {
+  const { store } = setupTempStore(t);
+  let spawns = 0;
+  let replay = false;
+
+  const collaborator = createLocalCollaborator({
+    store,
+    registeredTargets: [REGISTERED_TARGET],
+    inventory: () => localInventory(
+      replay
+        ? [{ address: "t81", state: "live", cwd: "/tmp/unrelated-repo", name: "local-dev-session" }]
+        : [],
+    ),
+    startExternalSession: async () => {
+      spawns += 1;
+      throw new Error("crash_before_receipt");
+    },
+  });
+
+  await assert.rejects(
+    () => collaborator.start({
+      discordScopeId: "channel:100",
+      targetId: "local-dev",
+      workId: "w-reconcile-cwd",
+      sessionKey: "s1",
+      objective: "test",
+    }),
+    /crash_before_receipt/,
+  );
+
+  replay = true;
+  const replayed = await collaborator.start({
+    discordScopeId: "channel:100",
+    targetId: "local-dev",
+    workId: "w-reconcile-cwd",
+    sessionKey: "s1",
+    objective: "test",
+  });
+  assert.equal(replayed.ok, false);
+  if (!replayed.ok) assert.equal(replayed.error, "reconcile_pending");
+  assert.equal(spawns, 1);
+  assert.equal(store.listWorkEffects("w-reconcile-cwd")[0]?.settlement, "unknown");
+});
+
+test("blocker 4 regression: external non-Durable session cannot attach to existing Durable work", async (t) => {
+  const { store } = setupTempStore(t);
+  let spawns = 0;
+
+  store.registerWorkIndex({
+    workId: "w-existing-durable",
+    repository: "owner/repo",
+    target: "issue#9",
+    anchorTaskId: "durable-task",
+    childConversationId: "12345",
+    discordScopeId: "channel:100",
+  });
+
+  const collaborator = createLocalCollaborator({
+    store,
+    registeredTargets: [REGISTERED_TARGET],
+    inventory: () => localInventory([]),
+    startExternalSession: async () => {
+      spawns += 1;
+      return { address: "t99" };
+    },
+  });
+
+  const res = await collaborator.start({
+    discordScopeId: "channel:100",
+    targetId: "local-dev",
+    workId: "w-existing-durable",
+    objective: "attach",
+  });
+  assert.equal(res.ok, false);
+  if (!res.ok) assert.equal(res.error, "durable_work_boundary_violation");
+  assert.equal(spawns, 0);
+  assert.equal(store.listWorkEffects("w-existing-durable").length, 0);
+});
