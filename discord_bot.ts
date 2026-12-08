@@ -8,7 +8,7 @@ import { dialogueDispatch, dialogueDispatchTools } from "./dialogue_dispatch.ts"
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 import { createSelfDeploy } from "./self_deploy.ts";
 import { readRepoInstructionContext } from "./repo_context.ts";
-import { dispatchHumanGateButton, instructionWorkflows } from "./self_ops.ts";
+import { dispatchHumanGateButton, instructionWorkflows, isDiscordHumanGateActorAuthorized } from "./self_ops.ts";
 import { EventStore, openPersistentCooldownStore } from "./event_store.ts";
 import { configureBotModels } from "./bot_models.ts";
 import { logReady } from "./bot_ready.ts";
@@ -344,7 +344,7 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
     dispatchGate = interaction => dispatchHumanGateButton(interaction, {
       deployButton: button => selfDeploy ? selfDeploy.button(button as ButtonInteraction) : Promise.resolve(false),
       host: semanticHost,
-      isActorAuthorized: (actorId, pending) => { const work = store.getWorkIndex(pending.workId); return !!work && isWorkflowActorAuthorized(actorId, work); },
+      isActorAuthorized: (actor, pending) => { const work = store.getWorkIndex(pending.workId); return !!work && isDiscordHumanGateActorAuthorized(config, work, actor); },
       reply: content => interaction.reply({ content, flags: MessageFlags.Ephemeral }),
     });
     registerSemanticExtensions(projectAgent.registry, semanticHost);

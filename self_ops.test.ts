@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { readRepoInstructionContext } from "./repo_context.ts";
-import { canonicalSelfOpsPath, classifyDiscordInteractionFailure, dispatchHumanGateButton, instructionWorkflows, type RepairEvidence, collectSelfOpsDiagnostics, evaluateRepairPrGuard, mergeGateId, redactSelfOpsText,
+import { canonicalSelfOpsPath, classifyDiscordInteractionFailure, dispatchHumanGateButton, instructionWorkflows, isDiscordHumanGateActorAuthorized, type RepairEvidence, collectSelfOpsDiagnostics, evaluateRepairPrGuard, mergeGateId, redactSelfOpsText,
   redactSelfOpsValue, requiredVerificationLevels, selfOpsLeak, validateRolloutTarget } from "./self_ops.ts";
 
 const token = "ghp_syntheticNeverDisclose";
@@ -220,7 +220,7 @@ test("hg: buttons go to self-deploy first, then to the semantic host with the pe
     const interaction = { customId: `hg:${gateId}:approve`, user: { id: "92", bot } };
     const handled = await dispatchHumanGateButton(interaction, {
       async deployButton() { calls.deploy.push(interaction.customId); return false; },
-      host, isActorAuthorized: async actorId => { calls.authorized.push(actorId); return authorized; },
+      host, isActorAuthorized: async actor => { calls.authorized.push(actor.user.id); return authorized; },
       reply: async content => { calls.replies.push(content); },
     });
     return { handled, reply: calls.replies.at(-1) };
@@ -234,7 +234,8 @@ test("hg: buttons go to self-deploy first, then to the semantic host with the pe
   assert.equal((await run("unauthorized", pending, { authorized: false })).reply, "你没有该确认卡的权限。");
   assert.equal(calls.delivered.at(-1)!.actorAuthorised, false);
   assert.equal((await run("unauthorized", pending, { bot: true })).reply, "你没有该确认卡的权限。");
-  assert.deepEqual(calls.authorized, ["92", "92"], "a bot never reaches the authorizer");
+  // The authorizer receives the whole interaction (bot flag and guild) and decides; here it is a stub.
+  assert.deepEqual(calls.authorized, ["92", "92", "92"]);
   assert.equal((await run("ignored_terminal", pending)).reply, "该工作已结束，确认不再生效。");
   assert.equal((await run("invalid", { ...pending, expectedSha: null })).reply, "确认与卡片不一致，请核对后重试。");
   assert.equal(calls.delivered.at(-1)!.reply.sha, null);
@@ -250,4 +251,49 @@ test("hg: buttons go to self-deploy first, then to the semantic host with the pe
   assert.equal(deploy, true);
   assert.equal(calls.delivered.length, before);
   assert.equal(calls.replies.length, replies);
+});
+
+test("Discord gate buttons authorize only discordUserIds of the workflow's approver group inside the configured guild", async () => {
+  const gateId = "9".repeat(64);
+  const config = {
+    workflows: new Map([["fixture/v1", { approval: { approverGroup: "maintainers" } }]]),
+    v2Workflows: new Map([["fixture/v2", { approval: { approverGroup: "ops" }, serviceIdentity: { actorId: "service-actor", githubApp: "app" } }]]),
+    instance: { discord: { guildId: "91" }, approverGroups: {
+      maintainers: { discordUserIds: ["92"], githubUserIds: ["45"] }, ops: { discordUserIds: ["93", "99"], githubUserIds: [] } } },
+  };
+  const pending = { workId: "w1", payloadHash: "b".repeat(64), expectedSha: null };
+  const delivered: { reply: unknown; authorized: boolean }[] = [];
+  const replies: string[] = [];
+  const click = (work: { repository: string }, user: { id: string; bot: boolean }, guildId: string | null | undefined) => {
+    const interaction = { customId: `hg:${gateId}:approve`, user, ...(guildId === undefined ? {} : { guildId }) };
+    return dispatchHumanGateButton(interaction, {
+      deployButton: async () => false,
+      host: { getPendingGate: () => pending, async deliverGateReply(reply, authorized) { delivered.push({ reply, authorized }); return authorized ? "delivered" : "unauthorized"; } },
+      isActorAuthorized: actor => isDiscordHumanGateActorAuthorized(config, work, actor), reply: async content => { replies.push(content); },
+    });
+  };
+  assert.equal(await click({ repository: "Fixture/V1" }, { id: "92", bot: false }, "91"), true);
+  assert.deepEqual({ ...delivered.at(-1), reply: (delivered.at(-1)!.reply as { actorId: string }).actorId }, { authorized: true, reply: "92" });
+  assert.equal(replies.at(-1), "已提交，事务将继续推进。");
+  for (const [work, user, guild] of [
+    [{ repository: "fixture/v1" }, { id: "45", bot: false }, "91"],           // githubUserIds never authorize a Discord button
+    [{ repository: "fixture/v2" }, { id: "service-actor", bot: false }, "91"], // v2 service identity never authorizes a Discord button
+    [{ repository: "fixture/v2" }, { id: "93", bot: false }, null],            // missing guild
+    [{ repository: "fixture/v2" }, { id: "93", bot: false }, undefined],
+    [{ repository: "fixture/v2" }, { id: "93", bot: false }, "99"],            // another guild
+    [{ repository: "fixture/v2" }, { id: "99", bot: true }, "91"],             // bot even when listed
+    [{ repository: "fixture/unknown" }, { id: "93", bot: false }, "91"],       // unregistered repository
+  ] as const) {
+    assert.equal(await click(work, user, guild), true);
+    assert.equal(delivered.at(-1)!.authorized, false, `${user.id}@${guild}`);
+    assert.equal(replies.at(-1), "你没有该确认卡的权限。");
+  }
+  // Unknown gates still pass through with zero replies.
+  const before = replies.length;
+  assert.equal(await dispatchHumanGateButton({ customId: `hg:${"0".repeat(64)}:approve`, user: { id: "92", bot: false }, guildId: "91" }, {
+    deployButton: async () => false, isActorAuthorized: () => assert.fail("unused"), reply: async () => assert.fail("unused"),
+    host: { getPendingGate: () => undefined, deliverGateReply: () => assert.fail("unused") },
+  }), false);
+  assert.equal(replies.length, before);
+  assert.equal(isDiscordHumanGateActorAuthorized(config, { repository: "fixture/v2" }, { customId: "x", user: { id: "93", bot: false }, guildId: "91" }), true);
 });

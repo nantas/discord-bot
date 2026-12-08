@@ -302,7 +302,26 @@ export type HumanGateHostPort = {
   deliverGateReply(reply: { gateId: string; payloadHash: string; actorId: string; sha: string | null; optionId: string | null;
     inputText: string | null }, actorAuthorised: boolean): Promise<string>;
 };
-export type HumanGateButton = { customId: string; user: { id: string; bot: boolean } };
+export type HumanGateButton = { customId: string; user: { id: string; bot: boolean }; guildId?: string | null };
+
+export type DiscordGateConfig = {
+  workflows: ReadonlyMap<string, { approval: { approverGroup: string } }>;
+  v2Workflows?: ReadonlyMap<string, { approval: { approverGroup: string } }>;
+  instance: { discord: { guildId: string }; approverGroups: Record<string, { discordUserIds: readonly string[] }> };
+};
+
+/**
+ * Discord buttons and mention commands use `discordUserIds` and check the guild id
+ * (workflow-config-schema.md). GitHub identities and the v2 service identity never apply here.
+ */
+export function isDiscordHumanGateActorAuthorized(config: DiscordGateConfig, work: { repository: string }, interaction: HumanGateButton): boolean {
+  if (interaction.user.bot) return false;
+  if (!interaction.guildId || interaction.guildId !== config.instance.discord.guildId) return false;
+  const workflow = config.v2Workflows?.get(work.repository.toLowerCase()) ?? config.workflows.get(work.repository.toLowerCase());
+  if (!workflow) return false;
+  const group = config.instance.approverGroups[workflow.approval.approverGroup];
+  return group?.discordUserIds.includes(interaction.user.id) ?? false;
+}
 
 const humanGateButtonPattern = /^hg:([^:\s]+):([^\s]+)$/;
 
@@ -323,7 +342,7 @@ export const humanGateOutcomeText: Record<string, string> = {
 export async function dispatchHumanGateButton(interaction: HumanGateButton, deps: {
   deployButton: (interaction: HumanGateButton) => Promise<boolean>;
   host?: HumanGateHostPort;
-  isActorAuthorized: (actorId: string, pending: { workId: string }) => boolean | Promise<boolean>;
+  isActorAuthorized: (interaction: HumanGateButton, pending: { workId: string }) => boolean | Promise<boolean>;
   reply: (content: string) => Promise<unknown>;
 }): Promise<boolean> {
   if (await deps.deployButton(interaction)) return true;
@@ -332,7 +351,7 @@ export async function dispatchHumanGateButton(interaction: HumanGateButton, deps
   const [, gateId, optionId] = match;
   const pending = deps.host.getPendingGate(gateId);
   if (!pending) return false;
-  const authorized = !interaction.user.bot && await deps.isActorAuthorized(interaction.user.id, pending);
+  const authorized = await deps.isActorAuthorized(interaction, pending);
   const outcome = await deps.host.deliverGateReply({ gateId, payloadHash: pending.payloadHash, actorId: interaction.user.id,
     sha: pending.expectedSha, optionId, inputText: null }, authorized);
   await deps.reply(humanGateOutcomeText[outcome] ?? "确认卡暂时无法处理，请稍后重试。");
