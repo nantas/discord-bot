@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-[#95](https://github.com/nantas/discord-bot/issues/95) 的 macOS Verify 修复在分支 `fix/issue-95-ci-verify`：`live-issue-create` 通过沙箱工作树测试替身与宿主 `wt` 解耦。`runLiveScenario` 的 catch 对 AssertionError、LiveReviewError 和普通 Error 保留脱敏后的首行（超时或中断仍用固定文案，空原因回退为通用失败）。历史容器测试 `deploy/deploy.test.ts` 改由 `npm run test:legacy-deploy` 单独运行，不再进入默认 `npm test`。
+[#95](https://github.com/nantas/discord-bot/issues/95) 的 Verify 修复在分支 `fix/issue-95-ci-verify`：`.github/workflows/verify.yml` 跑在 `ubuntu-latest`，避免托管 macOS arm64 runner 长时间抢不到机器而被取消。全部 7 个 `live-issue-create` 合成测试在 Linux CI 与本机 macOS 都跑；真正调用 `/usr/bin/sandbox-exec` 的 macOS Seatbelt 测试仍只在本地 L1 运行。`live-issue-create` 通过沙箱工作树测试替身与宿主 `wt` 解耦。`runLiveScenario` 的 catch 对 AssertionError、LiveReviewError 和普通 Error 保留脱敏后的首行（超时或中断仍用固定文案，空原因回退为通用失败）。历史容器测试 `deploy/deploy.test.ts` 改由 `npm run test:legacy-deploy` 单独运行，不再进入默认 `npm test`。
 
 [#96](https://github.com/nantas/discord-bot/issues/96) 的 GitHub REST 限流与重试风暴修复已实现在分支 `fix/github-rest-cooldown`（代码 SHA `aa448e7`）：按 installation 共享且跨重启持久化 403/429 冷却，并为原生队列与审批对账增加持久有界退避与顺序屏障。冷上下文审查已 PASS；最终完整 L1（`npm run typecheck && npm run check && npm test`）为 1194/1194。两组 L2 目标 SHA 不同，证据不得混为一组：原目标 `dwbonk-design` `origin/dev` `3bb0e7da6fae3b3257715ca922a0bcd4f1dbac97` 下 `isolated`、`preflight`、`live-review`、`live-consult` 通过，`live-exec` 因模型回调缺少正整数 `generation` 返回 HTTP 400 失败；后续目标 `origin/dev` 漂移为 `fb49314f5594a7b3dc922f098bd0514417d479e9` 后，`live-exec` 重跑 4x200 通过且 `sandboxCleaned`，`live-issue-create` 的 approve 在第 4 次模型回调因 generation 400 失败，reject 未运行。L2 未全量通过；操作者已决定收敛范围并交付 PR，修复尚未部署。
 

@@ -564,7 +564,7 @@ test("fake issue approval verifies the draft hash and records one configured dec
 
 for (const [decision, failure] of [["approve", undefined], ["reject", undefined], ["reject", "issue URL"], ["reject", "write effect"]] as const) {
   test(`live-issue-create ${decision} ${failure ? `fails with a recorded ${failure}` : "completes with the expected evidence"}`,
-    { skip: process.platform !== "darwin" }, async context => {
+    async context => {
       const f = onboardingFixture(context);
       const parent = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-issue-create-test-"));
       context.after(() => rmSync(parent, { recursive: true, force: true }));
@@ -666,7 +666,7 @@ for (const [decision, failure] of [["approve", undefined], ["reject", undefined]
     });
 }
 
-test("live-issue-create preserves a missing wt error and cleans the sandbox", { skip: process.platform !== "darwin" }, async context => {
+test("live-issue-create preserves a missing wt error and cleans the sandbox", async context => {
   const f = onboardingFixture(context);
   const parent = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-issue-create-test-"));
   context.after(() => rmSync(parent, { recursive: true, force: true }));
@@ -678,7 +678,7 @@ test("live-issue-create preserves a missing wt error and cleans the sandbox", { 
   assert.deepEqual(readdirSync(parent), []);
 });
 
-test("live-issue-create keeps a scrubbed runtime reason and cleans the sandbox", { skip: process.platform !== "darwin" }, async context => {
+test("live-issue-create keeps a scrubbed runtime reason and cleans the sandbox", async context => {
   const f = onboardingFixture(context);
   const parent = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-issue-create-test-"));
   context.after(() => rmSync(parent, { recursive: true, force: true }));
@@ -696,7 +696,7 @@ test("live-issue-create keeps a scrubbed runtime reason and cleans the sandbox",
   assert.deepEqual(readdirSync(parent), []);
 });
 
-test("live-issue-create redacts a secret inside an assertion and cleans the sandbox", { skip: process.platform !== "darwin" }, async context => {
+test("live-issue-create redacts a secret inside an assertion and cleans the sandbox", async context => {
   const f = onboardingFixture(context);
   const parent = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-issue-create-test-"));
   context.after(() => rmSync(parent, { recursive: true, force: true }));
