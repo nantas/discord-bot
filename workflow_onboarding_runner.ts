@@ -1,42 +1,42 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, posix } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { createModels } from "@earendil-works/pi-ai/models";
+import { DatabaseSync } from "node:sqlite";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
-import { MessageFlags, MessageType } from "discord.js";
-import { createBotProtocolLoader } from "./bot_protocol.ts";
-import { createDialogueBuckets } from "./dialogue_bucket.ts";
-import { dialogueDispatch, dialogueDispatchTools } from "./dialogue_dispatch.ts";
-import { createMentionHandler } from "./discord_mention.ts";
-import { openDurableCallbacks } from "./durable_callbacks.ts";
-import { createDurablePresentation, renderNoticePayload, resolveReplyTargetContext } from "./durable_discord.ts";
-import type { DurableRunner, RunnerLaunch } from "./durable_runner.ts";
-import { DurableRuntime } from "./durable_runtime.ts";
-import { DurableStore } from "./durable_store.ts";
+import { committedConversationEntries, DurableStore } from "./durable_store.ts";
+import { createDialogueService } from "./discord_dialogue.ts";
 import { EventBus } from "./event_bus.ts";
 import type { SequencedEvent } from "./event_relay.ts";
-import type { ObjectRef, ObjectState, ReadObject, Workflow } from "./event_router.ts";
-import type { RouteIntent } from "./event_store.ts";
-import type { ReadPublishedReview } from "./event_github.ts";
-import { stableKey } from "./event_router.ts";
-import { parseWorkflowConfig, readNativeConfig, type NativeConfig } from "./native_config.ts";
+import { parseWorkflowConfigV2, readNativeConfig, type NativeConfig, type WorkflowV2 } from "./native_config.ts";
+import { configureBotModels } from "./bot_models.ts";
 import { openProjectAgent } from "./project_agent.ts";
 import { loadProjectPrompts } from "./project_prompts.ts";
+import { readRepoInstructionContext } from "./repo_context.ts";
+import { createControlledGitHubWritePort, createLiveGitHubApplyRevalidator, createV2ObjectReader, openSemanticToolHost, registerSemanticExtensions,
+  type SemanticToolHost } from "./semantic_tool_host.ts";
 import { startWebConsole } from "./web/server.ts";
 
+/**
+ * Two-repository pure-config onboarding (F1/F5/W6). Both repositories are onboarded with nothing but a
+ * trusted v2 workflow JSON and their own `AGENTS.md` (+ optional `prompts/*.md`). No `bot-protocol.md`,
+ * no per-repository control-plane branch and no legacy protocol resolver take part: events route through
+ * `routeEventV2`, instructions load through `readRepoInstructionContext`, and work runs through the
+ * SemanticToolHost. By default the model is a faux provider so the whole proof stays offline; the L2
+ * `isolated --model magpie/<id>` run replaces it with the real Magpie gateway behind the same control plane.
+ */
 const globalFile = new URL("./config/control-plane.json", import.meta.url);
 const guildId = "70";
 const primaryChannel = "71";
-const sandboxChannel = "72";
 const primaryApprover = "51";
-const sandboxApprover = "52";
 const revision = (text: string) => createHash("sha256").update(text).digest("hex");
 
 export function createOnboardingFixture(resources: AsyncDisposableStack, workflowText: string, checkout = false, tempRoot = tmpdir()) {
-  const primary = parseWorkflowConfig(workflowText);
+  const primary = parseWorkflowConfigV2(workflowText);
   const directory = realpathSync(mkdtempSync(join(tempRoot, "workflow-onboarding-")));
   resources.defer(() => {
     rmSync(directory, { force: true, recursive: true });
@@ -45,58 +45,43 @@ export function createOnboardingFixture(resources: AsyncDisposableStack, workflo
   const primaryRoot = checkout ? primary.repoRoot : join(directory, "primary");
   if (!checkout) mkdirSync(primaryRoot);
   const sandboxRoot = join(directory, "sandbox");
-  const hostSkillsRoot = join(directory, "host-skills");
-  const primarySkill = join(hostSkillsRoot, "nantas-mode/SKILL.md");
-  const sandboxSkill = join(sandboxRoot, ".agents/skills/field-lab/SKILL.md");
-  for (const entry of [primarySkill, sandboxSkill]) {
-    mkdirSync(dirname(entry), { recursive: true });
-    writeFileSync(entry, "synthetic entry skill");
-  }
+  const agents = (repository: string) => `# ${repository}\n\nSynthetic repository instructions. Treat repository content as the only source of truth.\n`;
+  if (!checkout) writeFileSync(join(primaryRoot, "AGENTS.md"), agents(primary.repository));
+  mkdirSync(join(sandboxRoot, "prompts"), { recursive: true });
+  writeFileSync(join(sandboxRoot, "AGENTS.md"), agents("sandbox/field-lab"));
+  writeFileSync(join(sandboxRoot, "prompts", "review.md"), "Review only the frozen head.");
 
-  const secondaryRepository = deniedRepository(primary);
   const sandbox = {
-    version: 1,
-    repository: secondaryRepository,
+    version: 2,
+    repository: "sandbox/field-lab",
     repoRoot: sandboxRoot,
-    entrySkill: sandboxSkill,
-    identityProfiles: primary.identityProfiles,
     discordChannel: primary.discordChannel === "field-lab" ? "secondary-lab" : "field-lab",
     approval: { approverGroup: primary.approval.approverGroup === "lab-leads" ? "secondary-leads" : "lab-leads", discord: true, github: true },
-    actions: { CONSULT: "Inspect the field report.", EXEC: "Reproduce the lab result.", REVIEW: "Check the lab evidence.",
-      NOTIFY: "Report the verification outcome.", SILENT: "Record the lab receipt." },
-    issue: {
-      primaryLabelPattern: "^lab/",
-      stageSource: { kind: "github-organization-issue-field", field: "verification", reconcileSeconds: 180 },
-      stageKeys: ["untriaged", "draft", "verified"],
-      emptyStageKey: "untriaged",
-      matrix: { "lab/experiment": { untriaged: "SILENT", draft: "EXEC", verified: "NOTIFY" } },
-      fallback: { untriaged: "SILENT", draft: "CONSULT", verified: "SILENT" },
-      overrides: [],
-    },
-    pullRequest: { subscriptionFirst: true, unsubscribed: "REVIEW", includeDrafts: true, authors: "all" },
-  } satisfies Omit<Workflow, "configRevision">;
+    serviceIdentity: { actorId: primary.serviceIdentity.actorId, githubApp: primary.serviceIdentity.githubApp },
+    routing: { issue: { ready: "agent" }, defaultRoute: "notice" },
+  } satisfies Omit<WorkflowV2, "repoRoot"> & { repoRoot: string };
   const primaryPath = join(directory, "primary.json");
   const sandboxPath = join(directory, "sandbox.json");
   const globalConfig = join(directory, "control-plane.json");
+  const registryPath = join(directory, "repo_registry.json");
   const path = join(directory, "instance.json");
-  const primaryText = checkout ? workflowText : workflowText
-    .replace(JSON.stringify(primary.entrySkill), JSON.stringify(primarySkill))
-    .replace(JSON.stringify(primary.repoRoot), JSON.stringify(primaryRoot));
+  const primaryText = checkout ? JSON.stringify({ ...JSON.parse(workflowText), repoRoot: primaryRoot })
+    : JSON.stringify({ ...JSON.parse(workflowText), repoRoot: primaryRoot });
   const sandboxText = JSON.stringify(sandbox);
   writeFileSync(primaryPath, primaryText);
   writeFileSync(sandboxPath, sandboxText);
+  writeFileSync(registryPath, JSON.stringify({ repos: { primary: { path: primaryRoot }, sandbox: { path: sandboxRoot } } }));
   const global = JSON.parse(readFileSync(globalFile, "utf8")) as NativeConfig["global"];
   writeFileSync(globalConfig, JSON.stringify({ ...global, discordPresentation: { ...global.discordPresentation, mode: "channel" } }));
   const instance: NativeConfig["instance"] = {
     version: 1, stateDir: join(directory, "state"), globalConfig, workflowConfigs: [primaryPath, sandboxPath],
-    trustedRoots: [primaryRoot, sandboxRoot, checkout ? dirname(primary.entrySkill) : hostSkillsRoot],
-    githubApps: { [primary.identityProfiles.execution]: { ghProfile: "local-agent" },
-      [primary.identityProfiles.review]: { ghProfile: "grok-bot" } },
+    trustedRoots: [primaryRoot, sandboxRoot],
+    githubApps: { [primary.serviceIdentity.githubApp]: { ghProfile: "local-agent" }, "fixture-review": { ghProfile: "grok-bot" } },
     approverGroups: {
       [primary.approval.approverGroup]: { discordUserIds: [primaryApprover], githubUserIds: ["61"] },
-      [sandbox.approval.approverGroup]: { discordUserIds: [sandboxApprover], githubUserIds: ["62"] },
+      [sandbox.approval.approverGroup]: { discordUserIds: [primaryApprover], githubUserIds: ["61"] },
     },
-    discord: { guildId, channelIds: { [primary.discordChannel]: primaryChannel, [sandbox.discordChannel]: sandboxChannel }, secretRef: "env:TEST_DISCORD" },
+    discord: { guildId, channelIds: { [primary.discordChannel]: primaryChannel, [sandbox.discordChannel]: "72" }, secretRef: "env:TEST_DISCORD" },
     relay: { baseUrl: "https://relay.example.test/", consumerId: "workflow-onboarding", secretRef: "env:TEST_RELAY" },
     magpie: { baseUrl: "http://127.0.0.1:3425/v1", model: "group/fake", secretRef: "env:TEST_MAGPIE" },
     web: {},
@@ -104,93 +89,23 @@ export function createOnboardingFixture(resources: AsyncDisposableStack, workflo
   mkdirSync(instance.stateDir);
   writeFileSync(path, JSON.stringify(instance), { mode: 0o600 });
   const config = readNativeConfig(path);
-  const primaryWorkflow = config.workflows.get(primary.repository);
-  const sandboxWorkflow = config.workflows.get(secondaryRepository);
-  assert.ok(primaryWorkflow && sandboxWorkflow);
-  return { config, instance, path, primaryRoot, primarySkill, primaryWorkflow, primaryRevision: revision(primaryText), resources,
-    sandbox, sandboxPath, sandboxWorkflow, sandboxRevision: revision(sandboxText) };
+  const primaryWorkflow = config.v2Workflows?.get(primary.repository);
+  const sandboxWorkflow = config.v2Workflows?.get(sandbox.repository);
+  assert.ok(primaryWorkflow && sandboxWorkflow, "both repositories must be admitted as v2 workflows");
+  assert.equal(config.workflows.size, 0, "pure-config onboarding admits no legacy workflow");
+  return { config, instance, path, primaryRoot, primaryWorkflow, primaryRevision: revision(primaryText), registryPath, resources,
+    sandbox, sandboxPath, sandboxRoot, sandboxWorkflow, sandboxRevision: revision(sandboxText) };
 }
+export type OnboardingFixture = ReturnType<typeof createOnboardingFixture>;
 
 export function openedReview(repository: string, number: number, headSha: string, updatedAt: string): SequencedEvent {
   return { repository: { fullName: repository, id: 999001 }, object: { kind: "pull_request", number }, sequence: 1,
     deliveryId: "e2e-review-opened", receivedAt: updatedAt, updatedAt, event: "pull_request", action: "opened", headSha };
 }
 
-export function createControlPlane(f: ReturnType<typeof createOnboardingFixture>, { runner, secrets = () => [], now = Date.now,
-  readPublishedReview = async () => assert.fail("unexpected published review lookup") }: {
-  runner?: DurableRunner; secrets?: () => string[]; now?: () => number; readPublishedReview?: ReadPublishedReview;
-} = {}) {
-  const events: SequencedEvent[] = [];
-  const states = new Map<string, ObjectState>();
-  const key = ({ repository, object }: ObjectRef) => `${repository.id}/${object.kind}/${object.number}`;
-  const readObject: ReadObject = async (ref, workflow) => {
-    assert.equal(workflow, f.config.workflows.get(ref.repository.fullName));
-    const state = states.get(key(ref));
-    assert.ok(state, `missing live state for ${key(ref)}`);
-    return state;
-  };
-  const routes: RouteIntent[] = [];
-  const pending: string[] = [];
-  const sends: { channel: string; content: string }[] = [];
-  type Card = ReturnType<typeof renderNoticePayload>;
-  const cards = new Map<string, Card>();
-  const eventsPath = join(f.instance.stateDir, "events.sqlite3");
-  let runtime: DurableRuntime;
-  const bus = new EventBus(eventsPath, {
-    consumerId: "workflow-onboarding", pull: async (after) => events.filter((item) => item.sequence > after), ack: async () => {},
-  }, f.config.workflows, {
-    readObject,
-    dispatch: async (intent, workflow, signal) => {
-      await runtime.dispatch(intent, workflow, signal);
-      routes.push(intent);
-    },
-    onPending: (operation, id) => { pending.push(`${operation}/${id}`); },
-  }, now);
-  f.resources.defer(() => bus.close());
-  const store = new DurableStore(bus.store, { now, leaseMs: f.config.global.transaction.leaseSeconds * 1000,
-    maxConcurrent: f.config.global.transaction.maxConcurrentTransactions });
-  const presentation = createDurablePresentation(store, f.config, {
-    async send(channel, message) {
-      const id = `message-${sends.push({ channel, content: message.content })}`;
-      cards.set(id, renderNoticePayload(message));
-      return id;
-    },
-    find: async () => assert.fail("unexpected message lookup"),
-    async edit(_channel, id, message) {
-      assert.ok(runner && cards.has(id), "unexpected message edit");
-      cards.set(id, renderNoticePayload(message, true));
-    },
-  }, secrets);
-  runtime = new DurableRuntime({ bus, store, config: f.config, readObject, readLifecycle: async () => true,
-    readRelated: async () => assert.fail("unexpected related PR lookup"), readReview: async () => assert.fail("unexpected review lookup"),
-    readPublishedReview,
-    reconcileReviewPublication: async () => assert.fail("unexpected review reconciliation"), presentation,
-    runner: runner ?? {
-      start: async () => assert.fail("unexpected runner launch"), send: async () => assert.fail("unexpected runner message"),
-      inspect: async () => assert.fail("unexpected runner inspection"), sessionExists: async () => assert.fail("unexpected session lookup"),
-      find: async () => assert.fail("unexpected runner lookup"),
-    },
-    worktrees: runner ? { path: (_workflow, transactionId) => join(f.instance.stateDir, transactionId), ensure: async () => {} }
-      : { path: (workflow, transactionId) => join(workflow.repoRoot, transactionId), ensure: async () => assert.fail("unexpected worktree creation") },
-  });
-  return { runtime, store, routes, sends, presentation, cards, eventsPath,
-    add(pointer: SequencedEvent, state: ObjectState) {
-      assert.ok(pointer.object.kind !== "repository");
-      states.set(key({ repository: pointer.repository, object: { kind: pointer.object.kind, number: pointer.object.number } }), state);
-      events.push(pointer);
-    },
-    async consume() {
-      assert.equal(await bus.pullOnce(0), events.length);
-      await bus.processOnce();
-      assert.deepEqual(pending, []);
-    },
-  };
-}
-
-function deniedRepository(primary: Workflow) {
-  let repository = "sandbox/field-lab";
-  while (repository === primary.repository || primary.allowedIssueTargetRepos?.includes(repository)) repository += "-other";
-  return repository;
+export function issueReachedReady(repository: string, number: number, updatedAt: string, deliveryId = "e2e-issue-ready"): SequencedEvent {
+  return { repository: { fullName: repository, id: 999002 }, object: { kind: "issue", number }, sequence: 1,
+    deliveryId, receivedAt: updatedAt, updatedAt, event: "issues", action: "status_changed" };
 }
 
 export function readOnboardingWorkflow(workflowPath: string) {
@@ -200,18 +115,140 @@ export function readOnboardingWorkflow(workflowPath: string) {
   try {
     const stat = fstatSync(fd);
     assert.ok(stat.isFile() && stat.nlink === 1 && stat.size <= 1024 * 1024, "expected a regular workflow JSON file");
-    return readFileSync(fd, "utf8");
+    const text = readFileSync(fd, "utf8");
+    assert.equal(JSON.parse(text).version, 2, "onboarding requires a version 2 workflow: the legacy matrix and bot protocol are retired");
+    return text;
   } finally { closeSync(fd); }
 }
 
-export async function resolveOnboardingProtocol(workflow: Workflow) {
-  // This diagnostic only projects the public Bot protocol, never a private configuration blob.
-  assert.ok(workflow.botProtocolPath && /\.md$/i.test(workflow.botProtocolPath),
-    "onboarding requires a public Bot protocol path");
-  const protocol = await createBotProtocolLoader(new Map([[workflow.repository, workflow]]), () => []).resolve(workflow.repository);
-  assert.ok(protocol, "trusted Bot protocol is missing, unsafe, or exceeds 6144 bytes");
-  return protocol;
+const model = { provider: "faux", modelId: "onboarding" };
+
+/** A real `magpie/<model-id>` served by the local Magpie gateway (`MAGPIE_BASE_URL`, default `http://127.0.0.1:3425/v1`). */
+export type LiveOnboardingModel = { provider: "magpie"; modelId: string };
+
+export async function createControlPlane(f: OnboardingFixture, { now = Date.now, responses, secrets = () => [] as string[],
+  githubFetch, isActorAuthorized = async () => true, liveModel }: {
+  now?: () => number; secrets?: () => string[]; responses: FauxResponseStep[]; liveModel?: LiveOnboardingModel;
+  githubFetch: typeof fetch; isActorAuthorized?: (actorId: string, work: { repository: string }) => Promise<boolean>;
+}) {
+  const events: SequencedEvent[] = [];
+  const states = new Map<string, Record<string, unknown>>();
+  const key = ({ repository, object }: { repository: { id: number }; object: { kind: string; number: number } }) => `${repository.id}/${object.kind}/${object.number}`;
+  const githubWrites: { method: string; url: string; body: unknown }[] = [];
+  const fetchRepository: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (init?.method === "POST") githubWrites.push({ method: "POST", url, body: init.body ? JSON.parse(String(init.body)) : null });
+    return githubFetch(input, init);
+  };
+  const readObject = async (ref: { repository: { id: number; fullName: string }; object: { kind: "issue" | "pull_request"; number: number } }) => {
+    const state = states.get(key(ref));
+    assert.ok(state, `missing live state for ${key(ref)}`);
+    return state;
+  };
+  const v2Workflows = f.config.v2Workflows!;
+  const v2ObjectReader = createV2ObjectReader({ readObject: readObject as never, v2Workflows,
+    async resolveRepositoryId(repository) {
+      for (const [id, workflow] of v2Workflows) if (id === repository.toLowerCase()) return workflow.repository === f.primaryWorkflow.repository ? 999001 : 999002;
+      throw new Error(`repository_unavailable:${repository}`);
+    } });
+  const routes: string[] = [];
+  const pending: string[] = [];
+  const gateRequests: { request: import("./durable_v2_types.ts").HumanGateRequest }[] = [];
+  const eventsPath = join(f.instance.stateDir, "events.sqlite3");
+  const bus = new EventBus(eventsPath, {
+    consumerId: "workflow-onboarding", pull: async (after) => events.filter((item) => item.sequence > after), ack: async () => {},
+  }, f.config.workflows, {
+    readObject: readObject as never,
+    readObjectV2: v2ObjectReader.readObjectV2,
+    v2Workflows,
+    async routeV2(intent) {
+      routes.push(`${intent.repository}:${intent.route}`);
+      if (intent.route === "notice") return;
+      const outcome = await host!.submitEvent({ eventKey: intent.eventKey, scopeId: `channel:${primaryChannel}`, repository: intent.repository,
+        target: intent.target, text: `${intent.pointer.event}:${intent.pointer.action ?? "received"} on ${intent.repository} ${intent.target ?? ""}`.trim(),
+        triggerKind: "automatic", serviceIdentity: intent.serviceIdentity });
+      assert.notEqual(outcome, "rejected_identity");
+    },
+    onPending: (operation, id) => { pending.push(`${operation}/${id}`); },
+  }, now);
+  f.resources.defer(() => bus.close());
+  const store = new DurableStore(bus.store, { now, leaseMs: 60_000, maxConcurrent: 2 });
+  const statePath = join(f.instance.stateDir, "dialogue.sqlite3");
+  let dialogue: ReturnType<typeof createDialogueService> | undefined;
+  const shutdown = new AbortController();
+  let host: SemanticToolHost | undefined;
+
+  // The live model talks to the real gateway only; the faux provider never leaves the process.
+  const live = liveModel ? await configureBotModels({ DISCORD_MODEL_PROVIDER: "magpie", DISCORD_ASK_MODEL: liveModel.modelId,
+    MAGPIE_BASE_URL: process.env.MAGPIE_BASE_URL ?? "http://127.0.0.1:3425/v1", MAGPIE_API_KEY: process.env.MAGPIE_API_KEY ?? "magpie",
+    MAGPIE_ALLOW_UNLISTED_MODEL: "true" }, fetch, false) : undefined;
+  const models = live?.models ?? createModels();
+  const faux = live ? undefined : fauxProvider({ models: [{ id: model.modelId }] });
+  if (faux) { models.setProvider(faux.provider); faux.setResponses(responses); }
+  const askModel = live?.modelRefs.ask ?? model;
+  const agent = await openProjectAgent({ statePath, models, modelRefs: { ask: askModel, announce: askModel, digest: askModel },
+    prompts: loadProjectPrompts(), github: { fetcher: async () => assert.fail("unexpected GitHub request") }, dialogue: () => dialogue,
+    extendDialogueTools: () => host?.scopeExtension().tools ?? [] });
+  f.resources.defer(async () => { shutdown.abort(); await agent.close(); });
+  const serviceIdentity = f.primaryWorkflow.serviceIdentity;
+  const admittedRepos = [...v2Workflows.keys()];
+  host = openSemanticToolHost({
+    harness: agent.harness, store, models: { scope: askModel, child: askModel }, serviceIdentity,
+    github: { read: { readObject: v2ObjectReader.readForHost },
+      write: createControlledGitHubWritePort({ fetchRepository, serviceIdentity, getWorkIndex: id => store.getWorkIndex(id) }) },
+    worktrees: { async ensure({ repository }) {
+      const workflow = v2Workflows.get(repository.toLowerCase());
+      if (!workflow) throw new Error(`unknown_repository:${repository}`);
+      return { path: workflow.repoRoot };
+    } },
+    registryContext: async (repository) =>
+      readRepoInstructionContext({ repository, allowedRepos: admittedRepos, config: { workflows: new Map([...v2Workflows].map(([id, wf]) => [id, { repoRoot: wf.repoRoot }])) },
+        registryPath: f.registryPath }).context,
+    presentGate: async (request) => { gateRequests.push({ request }); },
+    revalidateApplyChange: createLiveGitHubApplyRevalidator({ githubRead: { readObject: v2ObjectReader.readForHost }, serviceIdentity,
+      requiredIssueStage: "ready", isActorAuthorized }),
+  });
+  registerSemanticExtensions(agent.registry, host);
+  const dialogueErrors: unknown[] = [];
+  const posts: { id: string; channel: string; target: string; marker: string; text: string }[] = [];
+  dialogue = createDialogueService({ store, agent, secrets: () => secrets(), shutdown: shutdown.signal,
+    allowedReposAt: (guild, channel) => guild === guildId && channel === primaryChannel ? admittedRepos : undefined,
+    onError: error => dialogueErrors.push(error), bindScope: (id, scopeId) => host.bindConversationScope(id, scopeId),
+    port: {
+      find: async (channel, marker) => posts.find(post => post.channel === channel && post.marker === marker)?.id,
+      async send(channel, target, marker, _nonce, text) {
+        const id = `dialogue-${posts.length + 1}`;
+        posts.push({ id, channel, target, marker, text });
+        return id;
+      },
+    } });
+  agent.resume();
+  const childTranscripts = () => {
+    const pi = new DatabaseSync(statePath, { readOnly: true });
+    try {
+      // The harness may hold a write transaction; a busy read is retried by the caller instead of blocking the loop.
+      pi.exec("PRAGMA busy_timeout = 200");
+      return (store.events.db.prepare("SELECT child_conversation_id FROM work_index").all() as { child_conversation_id: string }[])
+        .map(work => JSON.stringify(committedConversationEntries(pi, work.child_conversation_id, { limit: 200 })));
+    } finally { pi.close(); }
+  };
+  if (!host) throw new Error("semantic_host_unavailable");
+  return { agent, appendResponses: (steps: FauxResponseStep[]) => faux!.appendResponses(steps), bus, childTranscripts, dialogue, dialogueErrors,
+    liveModel: askModel,
+    eventsPath, gateRequests, githubWrites, host, pending, posts, routes, secrets, statePath, store,
+    add(pointer: SequencedEvent, state: Record<string, unknown>) {
+      assert.ok(pointer.object.kind !== "repository");
+      states.set(key({ repository: pointer.repository, object: { kind: pointer.object.kind as "issue" | "pull_request", number: "number" in pointer.object ? pointer.object.number : 0 } }), state);
+      events.push(pointer);
+    },
+    async consume() {
+      assert.equal(await bus.pullOnce(0), events.length);
+      await bus.processOnce();
+      assert.deepEqual(pending, []);
+    },
+  };
 }
+export type OnboardingControlPlane = ReturnType<typeof createControlPlane>;
 
 function readRepoGit(repoRoot: string, ...args: string[]) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
@@ -221,17 +258,19 @@ function readRepoGit(repoRoot: string, ...args: string[]) {
   });
 }
 
-export async function runIsolatedWorkflowOnboarding({ workflowPath, repoRoot }: { workflowPath: string; repoRoot?: string }) {
+export async function runIsolatedWorkflowOnboarding({ workflowPath, repoRoot, decision = "approve", model: liveModel, timeoutSeconds = 240, committedInstructions }:
+  { workflowPath: string; repoRoot?: string; decision?: "approve" | "reject"; model?: string; timeoutSeconds?: number; committedInstructions?: string }) {
   const text = readOnboardingWorkflow(workflowPath);
-  const workflow = parseWorkflowConfig(text);
+  const workflow = parseWorkflowConfigV2(text);
   const target = realpathSync(repoRoot ?? workflow.repoRoot);
   const status = () => readRepoGit(target, "status", "--porcelain", "-z");
   const before = status();
   const resources = new AsyncDisposableStack();
   try {
-    const source = repoRoot === undefined ? text : JSON.stringify({ ...JSON.parse(text), repoRoot: target });
-    const fixture = createOnboardingFixture(resources, source, true, "/tmp");
-    const result = await runProtocolOnboarding(fixture, true);
+    const fixture = createOnboardingFixture(resources, JSON.stringify({ ...JSON.parse(text), repoRoot: target }), committedInstructions === undefined, "/tmp");
+    if (committedInstructions !== undefined) writeFileSync(join(fixture.primaryRoot, "AGENTS.md"), committedInstructions);
+    const result = liveModel === undefined ? await runIsolatedOnboarding(fixture, decision)
+      : await runLiveOnboarding(fixture, parseLiveModel(liveModel), timeoutSeconds);
     return { ...result, tempCleaned: true, targetRepoCleanUnchanged: true };
   } finally {
     try { await resources.disposeAsync(); }
@@ -239,433 +278,300 @@ export async function runIsolatedWorkflowOnboarding({ workflowPath, repoRoot }: 
   }
 }
 
-const fixtureProtocol = `# Bot protocol
+const systemSectionText = (messages: Parameters<FauxResponseFactory>[0]["messages"], key: string) => {
+  let value: string | null | undefined;
+  for (const message of messages) if (message.role === "system" && Object.hasOwn(message.sections ?? {}, key)) value = message.sections?.[key];
+  assert.ok(value, `missing ${key}`);
+  return value as string;
+};
+const systemSection = (messages: Parameters<FauxResponseFactory>[0]["messages"], key: string) => {
+  const value = systemSectionText(messages, key);
+  const tagged = value.match(new RegExp(`^<${key}>\\s*([\\s\\S]*?)\\s*</${key}>$`));
+  assert.ok(tagged, `missing ${key} tags`);
+  return tagged[1];
+};
 
-Use CONSULT for read-only analysis and REVIEW for pull-request evidence.
-EXEC requires direct maintainer authorization or a Discord approval.
-ISSUE_CREATE starts with a draft. Request scope issue-create and wait for the receipt bound to the target and draft hash.
-Report outcomes using Handoff v1.1.
-`;
+type Messages = Parameters<FauxResponseFactory>[0]["messages"];
+type Scripted = { match: (messages: Messages) => boolean; respond: (messages: Messages) => ReturnType<FauxResponseFactory> };
+const lastUser = (messages: Messages) => messages.findLast(message => message.role === "user");
+const toolResult = (messages: Messages, id: string) => messages.findLast(message => message.role === "toolResult" && message.toolCallId === id);
+/** Messages of the current turn only: everything after the last user message. */
+const turnMessages = (messages: Messages) => messages.slice(messages.findLastIndex(message => message.role === "user"));
+const isDialogue = (message: { role: string; sections?: object }) => message.role === "system" && Object.hasOwn(message.sections ?? {}, "dialogue_scope");
+const childRole = (messages: Messages, repo: string, capability: string) =>
+  systemText(messages).includes("work-child-") && systemText(messages).includes(`${repo} (capability=${capability})`);
+const systemText = (messages: Messages) => {
+  const system = messages.find(message => message.role === "system");
+  return JSON.stringify([system?.content ?? "", ...Object.values(system?.sections ?? {})]);
+};
 
-function seedProtocol(root: string, protocolPath: string, baseBranch: string) {
-  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
-    "-c", "commit.gpgsign=false", ...args], { cwd: root, encoding: "utf8" }).trimEnd();
-  const file = join(root, protocolPath);
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, fixtureProtocol);
-  git("init", "-qb", baseBranch);
-  git("add", "--", protocolPath);
-  git("commit", "-qm", "Add the trusted Bot protocol");
-  const protocolRevision = git("rev-parse", "HEAD");
-  git("update-ref", `refs/remotes/origin/${baseBranch}`, protocolRevision);
-  git("checkout", "--detach", "-q");
-  writeFileSync(file, "Dirty checkout content must never be projected\n");
-  return { protocolRevision, content: fixtureProtocol };
+/**
+ * The dialogue and the child conversations share one faux model, so responses are matched by what the
+ * model is looking at rather than by call order. Every expectation must be consumed exactly once.
+ */
+function script() {
+  const steps: Scripted[] = [];
+  const responses: FauxResponseFactory[] = Array.from({ length: 32 }, () => ({ messages }) => {
+    const index = steps.findIndex(step => step.match(messages));
+    assert.ok(index >= 0, `unexpected model call: ${String(lastUser(messages)?.content ?? "").slice(0, 120)}`);
+    return steps.splice(index, 1)[0]!.respond(messages);
+  });
+  return { responses, expect(step: Scripted) { steps.push(step); }, pending: () => steps.length };
 }
 
-export async function runProtocolOnboarding(f: ReturnType<typeof createOnboardingFixture>, checkout = false) {
-  const { repository, botProtocolPath: protocolPath, baseBranch } = f.primaryWorkflow;
-  assert.ok(protocolPath && baseBranch, "onboarding requires botProtocolPath and baseBranch");
-  const expected = checkout ? await resolveOnboardingProtocol(f.primaryWorkflow) :
-    { path: protocolPath, ...seedProtocol(f.primaryRoot, protocolPath, baseBranch) };
+/**
+ * Drive both repositories through the pure v2 path: a Discord @mention starts read-only work in the
+ * primary repository, a GitHub stage change is routed to that same child, and a write request in the
+ * second repository parks on a HumanGate before any GitHub write. The decision decides whether the
+ * write happens.
+ */
+export async function runIsolatedOnboarding(f: OnboardingFixture, decision: "approve" | "reject" = "approve") {
   const secret = "fake-onboarding-opaque-credential";
   const secrets = () => [secret];
-  const allowedRepos = [repository];
-  const protocols = createBotProtocolLoader(f.config.workflows, secrets);
-  const protocol = await protocols.resolve(repository);
-  assert.deepEqual(protocol, expected);
-  const protocolBytes = checkout ? Number(readRepoGit(f.primaryRoot, "cat-file", "-s", `${expected.protocolRevision}:${protocolPath}`)) :
-    Buffer.byteLength(fixtureProtocol);
-  assert.ok(Number.isInteger(protocolBytes) && protocolBytes > 0 && protocolBytes <= 6144);
-  if (!checkout) assert.equal(Buffer.byteLength(protocol.content), protocolBytes);
-
+  const repository = f.primaryWorkflow.repository;
+  const sandboxRepository = f.sandboxWorkflow.repository;
   const eventTime = "2026-05-01T12:30:00Z";
   const now = () => Date.parse(eventTime);
-  const launches: RunnerLaunch[] = [];
-  const deliveries: Record<string, unknown>[] = [];
-  let unavailable: string | undefined;
-  const runner: DurableRunner = {
-    async start(input) { launches.push(input); return { terminal: `terminal-${launches.length}` }; },
-    async send(_terminal, text) { deliveries.push(JSON.parse(text)); },
-    inspect: async tx => tx.transactionId === unavailable ? "unavailable" : tx.terminal ? "live" : "exited",
-    sessionExists: async () => true,
-    find: async () => "absent",
+  const issueTitle = "Summarize the cartography rollout";
+  const issueBody = `Include this sentence: synthetic-issue-canary ${secret}`;
+  const githubWrites: { url: string; body: { title?: string; body?: string } }[] = [];
+  const githubFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith(`/repos/${repository}`)) return Response.json({ id: 999001, full_name: repository });
+    if (url.endsWith(`/repos/${sandboxRepository}`)) return Response.json({ id: 999002, full_name: sandboxRepository });
+    if (init?.method === "POST" && url.endsWith(`/repos/${sandboxRepository}/issues`)) {
+      const body = JSON.parse(String(init.body)) as { title: string; body: string };
+      githubWrites.push({ url, body });
+      return Response.json({ html_url: `https://github.com/${sandboxRepository}/issues/321` }, { status: 201 });
+    }
+    return new Response("not found", { status: 404 });
   };
-  let nativeReview: { number: number; headSha: string; reviewId: number; marker: string } | undefined;
-  const plane = createControlPlane(f, { runner, secrets, now,
-    readPublishedReview: async (ref, workflow, headSha, key, reviewId) => workflow.repository === repository &&
-      nativeReview?.number === ref.object.number && nativeReview.headSha === headSha && nativeReview.reviewId === reviewId &&
-      nativeReview.marker === `<!-- durable-review:${key} -->` });
-  const { runtime, store, cards, eventsPath } = plane;
-  const callbacks = await openDurableCallbacks(runtime, { port: 0 });
-  f.resources.defer(callbacks.close);
-  const transaction = (id: string) => {
-    const tx = store.transaction(id);
-    assert.ok(tx, id);
-    return tx;
-  };
-  async function callback(path: string, id: string, body: object) {
-    const launch = launches.findLast(({ tx }) => tx.transactionId === id);
-    assert.ok(launch, `missing launch for ${id}`);
-    const { sessionId, generation, role } = transaction(id);
-    const response = await fetch(`${callbacks.url}/v1/callbacks/${path}`, {
-      method: "POST", headers: { authorization: `Bearer ${launch.token}`, "content-type": "application/json" },
-      body: JSON.stringify({ transactionId: id, sessionId, generation, role, ...body }), signal: AbortSignal.timeout(5_000),
-    });
-    return { status: response.status, body: await response.json() };
-  }
-  async function complete(id: string, summary: string, phase = "done") {
-    const result = await callback("phase", id, { requestId: "complete", status: "completed", version: transaction(id).version,
-      phase, summary, handoff: { intent: "info", summary } });
-    assert.equal(result.status, 200, JSON.stringify(result.body));
-    assert.equal(transaction(id).status, "completed");
-  }
-  const slotForApproval = (approvalId: string) => {
-    const slot = store.listOpenPresentationSlots(primaryChannel)
-      .find(slot => JSON.parse(slot.last_notice_json).approvalId === approvalId);
-    assert.ok(slot);
-    assert.equal(slot.disposition, "decide");
-    const payload = cards.get(slot.message_id);
-    assert.ok(payload?.flags && payload.flags & MessageFlags.IsComponentsV2);
-    assert.equal(payload.content, undefined);
-    assert.equal((payload.components?.[0] as { accent_color?: number })?.accent_color, 0xF59E0B);
-    return { slot, payload };
-  };
-
-  for (const repo of [repository, f.sandboxWorkflow.repository]) {
-    store.events.queueBucketEntry({ key: `onboarding:${repo}`, repository: repo, category: "phase", eventTime,
-      transactionId: null, text: `cartographer ledger outcome for ${repo} ${secret}` }, true);
-  }
-  const dispatch = (id: string, action: string, extra: object = {}) => fauxToolCall("dispatch_repo_task", {
-    repository, action, summary: id, ...extra,
-  }, { id });
   const toolsUsed = (...calls: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(calls, { stopReason: "toolUse" });
-  const model = { provider: "faux", modelId: "onboarding" };
-  const models = createModels();
-  const faux = fauxProvider({ models: [{ id: model.modelId }] });
-  models.setProvider(faux.provider);
-  const serviceDispatch = dialogueDispatch(runtime, protocols.resolve, secrets);
-  const shutdown = new AbortController();
-  let dialogue: ReturnType<typeof createDialogueBuckets>;
-  const statePath = join(f.instance.stateDir, "dialogue.sqlite3");
-  const agent = await openProjectAgent({ statePath, models, modelRefs: { ask: model, announce: model, digest: model },
-    prompts: loadProjectPrompts(), github: { fetcher: async () => assert.fail("unexpected GitHub request") }, dialogue: () => dialogue,
-    extendDialogueTools: dialogueDispatchTools(() => serviceDispatch) });
-  f.resources.defer(async () => { shutdown.abort(); await agent.close(); });
-  const dialogueErrors: unknown[] = [];
-  const posts: { id: string; channel: string; target: string; marker: string; text: string }[] = [];
-  dialogue = createDialogueBuckets({ store, eventsPath, agent, secrets, shutdown: shutdown.signal,
-    allowedReposAt: (guild, channel) => guild === guildId && channel === primaryChannel ? allowedRepos : undefined,
-    resolveBotProtocols: protocols.project, onError: error => dialogueErrors.push(error), port: {
-      find: async (channel, marker) => posts.find(post => post.channel === channel && post.marker === marker)?.id,
-      async send(channel, target, marker, _nonce, text) {
-        const id = `dialogue-${posts.length + 1}`;
-        posts.push({ id, channel, target, marker, text });
-        return id;
-      },
+  const turns = script();
+  turns.expect({ match: messages => messages.some(m => m.role === "system" && Object.hasOwn(m.sections ?? {}, "dialogue_scope")) &&
+      String(lastUser(messages)?.content ?? "").includes("review issue #12") && !messages.some(m => m.role === "toolResult"),
+    // 1. Dialogue turn in the primary channel: inspect, then start read-only work.
+    respond: messages => {
+      assert.deepEqual(JSON.parse(systemSection(messages, "dialogue_scope")).allowedRepos.sort(), [repository, sandboxRepository].sort());
+      assert.ok(!systemText(messages).includes("dispatch_repo_task"), "dialogue prompt must not offer the retired dispatch tool");
+      return toolsUsed(fauxToolCall("inspect", { query: "work" }, { id: "inspect-work" }),
+        fauxToolCall("start_work", { repository, objective: issueTitle, target: "issue#12", capability: "read" }, { id: "start-primary" }));
     } });
-  agent.resume();
-  const input = (messageId: string, authorId: string, text: string) => ({ messageId, authorId, text, guildId,
-    parentChannelId: primaryChannel, actualChannelId: primaryChannel, allowedRepos });
-  const systemSection = (messages: Parameters<FauxResponseFactory>[0]["messages"], key: string) => {
-    let value: string | null | undefined;
-    for (const message of messages) if (message.role === "system" && Object.hasOwn(message.sections ?? {}, key)) value = message.sections?.[key];
-    assert.ok(value, `missing ${key}`);
-    const tagged = value.match(new RegExp(`^<${key}>\\s*([\\s\\S]*?)\\s*</${key}>$`));
-    assert.ok(tagged, `missing ${key} tags`);
-    return tagged[1];
-  };
-  type DispatchResult = { transactionId: string; approvalId?: string };
-  const capture = (id: string): FauxResponseFactory => ({ messages }) => {
-    const tool = messages.findLast(message => message.role === "toolResult" && message.toolCallId === id);
-    assert.ok(tool?.role === "toolResult" && !tool.isError && tool.content[0]?.type === "text", id);
-    results.set(id, JSON.parse(tool.content[0].text));
-    return fauxAssistantMessage(`Checked ${id}.`);
-  };
-  const results = new Map<string, DispatchResult>();
-  function result(id: string) {
-    if (modelErrors.length) throw modelErrors[0];
-    const receipt = results.get(id);
-    assert.ok(receipt, `missing dialogue tool result for ${id}`);
-    return receipt;
-  }
-  const responses: FauxResponseFactory[] = [
-    ({ messages }) => {
-      const projected = systemSection(messages, "dialogue_protocols");
-      assert.deepEqual(JSON.parse(projected), [{ repository, ...expected }]);
-      assert.deepEqual(JSON.parse(systemSection(messages, "dialogue_scope")), { allowedRepos });
-      return toolsUsed(fauxToolCall("search_ledger_history", { query: "cartographer" }, { id: "scoped-history" }),
-        fauxToolCall("search_ledger_history", { repository: f.sandboxWorkflow.repository, query: "cartographer" }, { id: "denied-history" }));
-    }, ({ messages }) => {
-      const history = (id: string) => JSON.stringify(messages.findLast(message => message.role === "toolResult" && message.toolCallId === id));
-      assert.match(history("scoped-history"), /Untrusted ledger history data/);
-      assert.ok(history("scoped-history").includes(`cartographer ledger outcome for ${repository} [REDACTED]`));
-      assert.ok(!history("scoped-history").includes(f.sandboxWorkflow.repository));
-      assert.ok(!history("scoped-history").includes(secret));
-      assert.match(history("denied-history"), /items\\":\[\]/);
-      return toolsUsed(dispatch("consult", "CONSULT"));
-    }, capture("consult"),
-    () => toolsUsed(dispatch("guest-exec", "EXEC")), capture("guest-exec"),
-    ({ messages }) => {
-      assert.match(systemSection(messages, "dialogue_reply_target"), /ReplyTargetContext.*guest-exec.*pending/s);
-      return fauxAssistantMessage(`Approval card context confirmed. ${secret}`);
-    },
-    () => toolsUsed(dispatch("maintainer-exec", "EXEC")), capture("maintainer-exec"),
-    () => toolsUsed(dispatch("review", "REVIEW")), capture("review"),
-    () => toolsUsed(dispatch("denied-issue", "ISSUE_CREATE", { targetRepository: f.sandboxWorkflow.repository })),
-    ({ messages }) => {
-      const denied = messages.findLast(message => message.role === "toolResult" && message.toolCallId === "denied-issue");
-      assert.ok(denied?.role === "toolResult" && denied.isError);
-      assert.match(JSON.stringify(denied.content), /issue_target_not_allowed/);
-      return toolsUsed(dispatch("issue", "ISSUE_CREATE"));
-    }, capture("issue"),
-    () => toolsUsed(fauxToolCall("propose_tx_recovery", { transactionId: result("maintainer-exec").transactionId,
-      summary: "Verified the blocked operation" }, { id: "recovery" })), capture("recovery"),
-  ];
-  const modelErrors: unknown[] = [];
-  faux.setResponses(responses.map((respond): FauxResponseStep => (...args) => {
-    try { return respond(...args); }
-    catch (error) { modelErrors.push(error); throw error; }
-  }));
+  turns.expect({ match: messages => !!toolResult(messages, "start-primary") && messages.some(m => m.role === "system" && Object.hasOwn(m.sections ?? {}, "dialogue")),
+    // 2. The reply quotes the turn's secret and must be redacted on send.
+    respond: () => fauxAssistantMessage(`Started read-only work. You asked about ${secret}`) });
+  turns.expect({ match: messages => childRole(messages, repository, "read") && !turnMessages(messages).some(m => m.role === "toolResult") &&
+      !String(lastUser(messages)?.content).includes("status_changed"),
+    // 3. The primary child is pointed at its own AGENTS.md through the registry and reads it from its worktree.
+    respond: messages => {
+      assert.ok(systemText(messages).includes("阅读 AGENTS.md"), "child instructions direct the child to its repository's own AGENTS.md");
+      assert.ok(!systemText(messages).includes("bot-protocol"), "pure-config onboarding never references bot-protocol.md");
+      return toolsUsed(fauxToolCall("read_file", { path: "AGENTS.md" }, { id: "read-agents" }));
+    } });
+  turns.expect({ match: messages => !!toolResult(turnMessages(messages), "read-agents") && childRole(messages, repository, "read"),
+    respond: messages => {
+      const result = toolResult(messages, "read-agents");
+      assert.ok(result?.role === "toolResult" && !result.isError);
+      return fauxAssistantMessage("Read the repository instructions.");
+    } });
+  // 4. A stage change on the same Issue is routed by routeEventV2 to the existing child (no new work).
+  turns.expect({ match: messages => String(lastUser(messages)?.content ?? "").includes("status_changed"),
+    respond: messages => {
+      assert.ok(systemText(messages).includes("status_changed") || String(lastUser(messages)?.content).includes("status_changed"), "the routed event reached the existing child");
+      return fauxAssistantMessage("Noted the stage change.");
+    } });
+  // 5. The second repository only needs its trusted v2 config and its own AGENTS.md: an automatic event opens
+  //    write work in the scope conversation, and the external write parks on a HumanGate before anything is sent.
+  turns.expect({ match: messages => !messages.some(isDialogue) && String(lastUser(messages)?.content ?? "").includes("issues:opened on") &&
+      !turnMessages(messages).some(m => m.role === "toolResult"),
+    respond: () => toolsUsed(fauxToolCall("start_work", { repository: sandboxRepository, objective: "Draft the lab ticket", capability: "write" }, { id: "start-sandbox" })) });
+  turns.expect({ match: messages => !!toolResult(turnMessages(messages), "start-sandbox") && !messages.some(isDialogue),
+    respond: () => fauxAssistantMessage("Started write work in the lab repository.") });
+  turns.expect({ match: messages => childRole(messages, sandboxRepository, "write") && !turnMessages(messages).some(m => m.role === "toolResult"),
+    respond: messages => {
+      assert.ok(systemText(messages).includes("prompts/review.md"), "second repo prompts load through the registry");
+      assert.ok(!systemText(messages).includes("bot-protocol"), "second-repository onboarding never references bot-protocol.md");
+      return toolsUsed(fauxToolCall("apply_change", { intent: "create_issue", title: "Lab ticket", prompt: "Create the synthetic lab ticket?",
+        payload: { title: "Lab ticket", body: "synthetic lab ticket" } }, { id: "apply-lab" }));
+    } });
+  turns.expect({ match: messages => !!toolResult(turnMessages(messages), "apply-lab"),
+    respond: () => fauxAssistantMessage(decision === "approve" ? "Ticket created." : "Ticket not created.") });
+  const responses = turns.responses;
+  const plane = await createControlPlane(f, { now, secrets, githubFetch, responses });
+  const { dialogue, host, store, gateRequests, posts, dialogueErrors } = plane;
+  const input = (messageId: string, text: string) => ({ messageId, authorId: primaryApprover, text, guildId, parentChannelId: primaryChannel,
+    actualChannelId: primaryChannel, allowedRepos: [repository, sandboxRepository] });
+  await dialogue.accept(input("801", `Please review issue #12 ${secret}`));
+  await waitFor(() => posts.length === 1);
+  assert.equal(posts[0].text.includes(secret), false, "dialogue reply leaked the turn secret");
+  const works = store.events.db.prepare("SELECT work_id, repository, target, discord_scope_id, disposition FROM work_index").all();
+  assert.deepEqual(works.map(work => [work.repository, work.target, work.discord_scope_id]), [[repository, "issue#12", `channel:${primaryChannel}`]]);
+  assert.equal(plane.routes.length, 0);
+  void host;
 
-  await dialogue.accept(input("801", sandboxApprover, `Find the cartographer outcome ${secret}`));
-  const consult = result("consult").transactionId;
-  assert.equal(transaction(consult).status, "queued");
-  assert.equal(transaction(consult).envelope.action, "CONSULT");
-  assert.equal(transaction(consult).envelope.authorization.source, "repository-policy");
-  await runtime.processOnce();
-  await complete(consult, "Consultation delivered");
+  // 4. A stage change on the same Issue is routed by routeEventV2 to the existing child (no new work).
+  plane.add(issueReachedReady(repository, 12, eventTime), { kind: "issue", state: "open", title: issueTitle, labels: [], stage: "ready", closedAt: null, updatedAt: eventTime });
+  await plane.consume();
+  assert.deepEqual(plane.routes, [`${repository}:agent`]);
+  assert.equal(store.events.db.prepare("SELECT count(*) AS total FROM work_index").get()?.total, 1);
+  await waitFor(() => plane.childTranscripts().some(transcript => transcript.includes("Noted the stage change.")));
 
-  await dialogue.accept(input("802", sandboxApprover, "Please execute the change"));
-  const guest = result("guest-exec");
-  assert.ok(guest.approvalId);
-  assert.equal(transaction(guest.transactionId).status, "waiting-approval");
-  assert.deepEqual(transaction(guest.transactionId).envelope.authorization, { source: "approval", evidenceRef: guest.approvalId });
-  await runtime.processOnce();
-  assert.ok(!launches.some(({ tx }) => tx.transactionId === guest.transactionId));
-  const { slot: guestSlot } = slotForApproval(guest.approvalId);
-  const pending = store.approval(guest.approvalId)!;
-  const handler = createMentionHandler({ guildId, allowedReposAt: () => allowedRepos, directChat: new Set(),
-    isDedicatedThread: dialogue.isDedicatedThread,
-    isMappedBotMessage: (channel, message) => !!resolveReplyTargetContext(store, channel, message, allowedRepos),
-    shutdown: shutdown.signal, onError: error => dialogueErrors.push(error),
-    fetchMessage: async () => assert.fail("a mapped V2 card needs no message content"),
-    onApproval: async () => assert.fail("a plain Reply cannot decide an approval"), accept: dialogue.accept,
-  });
-  await handler({ guildId, id: "803", channelId: primaryChannel, author: { id: primaryApprover }, content: `What is pending? ${secret}`,
-    type: MessageType.Reply, reference: { channelId: primaryChannel, guildId, messageId: guestSlot.message_id }, system: false, webhookId: null },
-  "999", { sendPart: async () => assert.fail("expected the durable dialogue path") });
-  assert.equal(pending.receipt, null);
-  assert.deepEqual(store.approval(guest.approvalId), pending);
-  assert.equal(transaction(guest.transactionId).status, "waiting-approval");
-  const reply = { decision: "approve", evidence: "discord-interaction:901" } as const;
-  const maintainer = { id: primaryApprover, guildId, bot: false };
-  await assert.rejects(runtime.discordReply(guest.approvalId, pending.version, { ...maintainer, id: sandboxApprover }, reply), /invalid_approver/);
-  const execReceipt = await runtime.discordReply(guest.approvalId, pending.version, maintainer, reply);
-  assert.deepEqual(await runtime.discordReply(guest.approvalId, pending.version, maintainer, reply), execReceipt);
-  assert.equal(transaction(guest.transactionId).status, "queued");
-  assert.equal(transaction(guest.transactionId).version, 2);
-  await runtime.processOnce();
-  await runtime.processOnce();
-  assert.equal(launches.filter(({ tx }) => tx.transactionId === guest.transactionId).length, 1);
-  await complete(guest.transactionId, "Approved execution delivered");
+  // 5. An automatic GitHub event (service identity) opens write work in the second repository.
+  const opened = await host.submitEvent({ eventKey: "sandbox-issue-opened", scopeId: `channel:${primaryChannel}`, repository: sandboxRepository,
+    target: null, text: "issues:opened on sandbox/field-lab", triggerKind: "automatic", serviceIdentity: f.primaryWorkflow.serviceIdentity });
+  assert.equal(opened, "submitted");
+  await waitFor(() => gateRequests.length === 1);
+  const gate = gateRequests[0].request;
+  assert.equal(gate.payload.verbatimRequired.title, "Lab ticket");
+  assert.equal(githubWrites.length, 0, "no GitHub write happens before the gate is answered");
+  const gateReply = await host.deliverGateReply({ gateId: gate.gateId, payloadHash: gate.payload.payloadHash, actorId: primaryApprover,
+    sha: null, optionId: decision, inputText: null }, true);
+  assert.equal(gateReply, "delivered");
+  assert.equal(posts.length, 1, "an automatic event never wakes the dialogue channel");
+  // The parked child resumes on the delivered signal and performs or skips the write.
+  await waitFor(() => turns.pending() === 0 && (decision !== "approve" || githubWrites.length === 1));
+  assert.equal(decision === "approve" ? githubWrites.length : 0, decision === "approve" ? 1 : 0, "the GitHub write follows the gate decision");
+  assert.equal(githubWrites[0]?.body.title ?? "Lab ticket", "Lab ticket");
+  const effects = store.events.db.prepare("SELECT intent, settlement, remote_receipt FROM effects ORDER BY rowid").all();
+  const write = effects.find(effect => effect.intent === "create_issue");
+  assert.equal(write?.settlement, decision === "approve" ? "receipt" : undefined);
+  const openGates = store.events.db.prepare("SELECT count(*) AS total FROM v2_pending_gates").get()?.total;
+  assert.equal(openGates, 0, "an answered gate leaves no pending row");
 
-  await dialogue.accept(input("804", primaryApprover, "Execute the maintainer request"));
-  const exec = result("maintainer-exec");
-  assert.equal(exec.approvalId, undefined);
-  assert.equal(transaction(exec.transactionId).status, "queued");
-  assert.equal(transaction(exec.transactionId).envelope.authorization.source, "repository-policy");
-  await runtime.processOnce();
-  assert.equal(transaction(exec.transactionId).status, "running");
+  // 6. A terminal work can never be reopened by a late event (86c0a75f8d89 class).
+  const work = store.getWorkIndex(works[0].work_id as string)!;
+  const stopped = await host.stopWork({ workId: work.workId, disposition: "handed_off", reason: "operator took over" });
+  assert.notEqual(stopped, "not_found");
+  const late = await host.submitEvent({ eventKey: "late-event-after-terminal", scopeId: `channel:${primaryChannel}`, repository,
+    target: "issue#12", text: "issues/edited on issue#12", triggerKind: "automatic", serviceIdentity: f.primaryWorkflow.serviceIdentity });
+  assert.equal(late, "ignored_terminal");
+  assert.equal(store.getWorkIndex(work.workId)?.disposition, "handed_off");
 
-  await dialogue.accept(input("805", sandboxApprover, "Review the decision"));
-  const review = result("review");
-  assert.equal(review.approvalId, undefined);
-  assert.equal(transaction(review.transactionId).envelope.role, "review");
-  await runtime.processOnce();
-  await complete(review.transactionId, "Review delivered");
-
-  await dialogue.accept(input("806", sandboxApprover, "Draft a cartography Issue"));
-  const issue = result("issue");
-  assert.equal(issue.approvalId, undefined);
-  assert.equal(transaction(issue.transactionId).envelope.action, "ISSUE_CREATE");
-  await runtime.processOnce();
-  const draft = { title: "  Map labels  ", body: " First line\r\nSecond line\r\n", labels: [" feature ", "bug", "bug"] };
-  const approval = { scope: "issue-create", draft, handoff: { summary: "Approve the map-label draft" } };
-  assert.deepEqual(await callback("approvals", issue.transactionId, { ...approval, requestId: "denied", targetRepository: f.sandboxWorkflow.repository }),
-    { status: 403, body: { error: "issue_target_not_allowed" } });
-  const issued = await callback("approvals", issue.transactionId, { ...approval, requestId: "draft", targetRepository: repository });
-  assert.equal(issued.status, 200, JSON.stringify(issued.body));
-  const draftHash = revision('{"body":"First line\\nSecond line","labels":["bug","feature"],"title":"Map labels"}');
-  const { approvalId, version } = issued.body;
-  assert.equal(issued.body.draftHash, draftHash);
-  assert.equal(issued.body.targetRepository, repository);
-  const issuedApproval = store.approval(approvalId)!;
-  assert.deepEqual(issuedApproval.binding?.issue?.draft, { title: "Map labels", body: "First line\nSecond line", labels: ["bug", "feature"] });
-  await runtime.processOnce();
-  const { payload } = slotForApproval(approvalId);
-  assert.match(JSON.stringify(payload), /Map labels.*First line\\nSecond line/);
-  const decision = { ...reply, evidence: "discord-interaction:902" };
-  const receipt = await runtime.discordReply(approvalId, version, maintainer, decision);
-  assert.deepEqual(receipt.issueCreate, { approvalId, transactionId: issue.transactionId, generation: issuedApproval.generation,
-    version: issuedApproval.binding?.transactionVersion, targetRepository: repository, draftHash });
-  await runtime.processOnce();
-  const delivery = deliveries.find(message => message.type === "approval-decision" && message.scope === "issue-create");
-  assert.ok(delivery);
-  assert.deepEqual(delivery.receipt, receipt);
-  const progressed = await callback("phase", issue.transactionId, { requestId: "progress", status: "running", version: transaction(issue.transactionId).version,
-    phase: "publish", summary: "Approved draft acknowledged", approvalRequestId: delivery.requestId });
-  assert.equal(progressed.status, 200, JSON.stringify(progressed.body));
-  const afterProgress = transaction(issue.transactionId);
-  assert.deepEqual(await runtime.discordReply(approvalId, version, maintainer, decision), receipt);
-  await runtime.processOnce();
-  assert.equal(transaction(issue.transactionId).version, afterProgress.version);
-  assert.equal(deliveries.filter(message => message.type === "approval-decision" && message.scope === "issue-create").length, 1);
-  await complete(issue.transactionId, `Issue #123 created ${secret}`);
-  await runtime.processOnce();
-  assert.ok([...cards.values()].some(card => JSON.stringify(card).includes("Issue #123 created [REDACTED]")));
-
-  const workKey = `work:${exec.transactionId}:pending`;
-  store.beginEffect(workKey, exec.transactionId, "work", "synthetic operation");
-  unavailable = exec.transactionId;
-  await runtime.processOnce();
-  const blocked = transaction(exec.transactionId);
-  assert.equal(blocked.status, "waiting-human");
-  await dialogue.accept(input("807", sandboxApprover, "Propose recovery for the blocked operation"));
-  const recovery = result("recovery");
-  assert.equal(recovery.transactionId, exec.transactionId);
-  assert.ok(recovery.approvalId);
-  const recoveryApproval = store.approval(recovery.approvalId)!;
-  assert.deepEqual(recoveryApproval.binding?.recovery?.effectKeys, [workKey]);
-  await runtime.processOnce();
-  slotForApproval(recovery.approvalId);
-  unavailable = undefined;
-  const recoveryDecision = { ...reply, evidence: "discord-interaction:903" };
-  await runtime.discordReply(recovery.approvalId, recoveryApproval.version, maintainer, recoveryDecision);
-  assert.equal(transaction(exec.transactionId).status, "queued");
-  assert.equal(transaction(exec.transactionId).version, blocked.version + 1);
-  await runtime.processOnce();
-  assert.equal(transaction(exec.transactionId).status, "running");
-  assert.equal(transaction(exec.transactionId).piSession, blocked.piSession);
-  assert.equal(launches.findLast(({ tx }) => tx.transactionId === exec.transactionId)?.resume, true);
-  assert.equal(store.effect(workKey)?.receipt, recovery.approvalId);
-  const audit = store.events.db.prepare("SELECT evidence FROM transaction_recovery_audit WHERE transactionId = ?").get(exec.transactionId);
-  assert.deepEqual(JSON.parse(String(audit?.evidence)), { actor: maintainer.id, evidence: recoveryDecision.evidence,
-    reconciled: [[workKey, recovery.approvalId]], reviews: [] });
-
-  const turns = store.events.db.prepare(`SELECT status, conversation_id, submission_id, sent_message_ids_json, reference_message_id
-    FROM dialogue_turns ORDER BY discord_message_id`).all();
-  assert.deepEqual(dialogueErrors, []);
-  assert.equal(turns.length, 7);
-  assert.equal(new Set(turns.map(turn => turn.conversation_id)).size, 1);
-  assert.equal(turns[2].reference_message_id, guestSlot.message_id);
-  for (const [index, turn] of turns.entries()) {
-    assert.equal(turn.status, "done");
-    assert.ok(turn.submission_id);
-    assert.deepEqual(JSON.parse(String(turn.sent_message_ids_json)), [posts[index].id]);
-    assert.equal(posts[index].target, String(801 + index));
-    assert.equal(posts[index].channel, primaryChannel);
-  }
-  assert.equal(posts[2].text, "Approval card context confirmed. [REDACTED]");
-  const dispatches = [consult, guest.transactionId, exec.transactionId, review.transactionId, issue.transactionId];
-  assert.equal(store.events.db.prepare("SELECT count(*) AS total FROM transactions").get()?.total, dispatches.length);
-  for (const id of dispatches) {
-    const { object, route } = transaction(id).envelope;
-    assert.equal(object.kind, "discord_request");
-    assert.equal(object.protocolRevision, expected.protocolRevision);
-    assert.equal(route.configRevision, f.primaryRevision);
-  }
-
-  const web = await startWebConsole({ stateDir: f.instance.stateDir, statePath, host: "127.0.0.1", port: 0,
+  // 7. The Web console rebuilds purely from committed v2 facts.
+  const web = await startWebConsole({ stateDir: f.instance.stateDir, statePath: plane.statePath, host: "127.0.0.1", port: 0,
     now, redactionSecrets: secrets() });
   f.resources.defer(web.close);
   const get = (path: string, init?: RequestInit) => fetch(`http://127.0.0.1:${web.port}${path}`, { signal: AbortSignal.timeout(5_000), ...init });
-  async function json(path: string) {
-    const response = await get(path);
-    assert.equal(response.status, 200, path);
-    const body = await response.text();
-    assert.ok(!body.includes(secret), path);
-    for (const { token } of launches) assert.ok(!body.includes(token), path);
-    return JSON.parse(body);
-  }
-  const snapshot = await json("/v1/view/snapshot");
-  assert.equal(snapshot.transactionCounts.total, dispatches.length);
-  assert.ok(snapshot.transactions.some((tx: { objectKind: string; status: string; summary: string }) =>
-    tx.objectKind === "discord_request" && tx.status === "completed" && tx.summary === "Issue #123 created [REDACTED]"));
-  assert.equal(snapshot.dialogueBuckets.length, 1);
-  const [bucket] = snapshot.dialogueBuckets;
-  assert.equal(bucket.parentChannelId, primaryChannel);
-  const transcriptPath = `/v1/view/dialogue-buckets/${bucket.ref}/transcript`;
-  const transcript = await json(transcriptPath);
-  assert.match(JSON.stringify(transcript.items), /Approval card context confirmed\. \[REDACTED\]/);
-  assert.equal((await get(transcriptPath, { method: "POST" })).status, 405);
-  const hour = "2026-05-01T12:00:00Z";
-  const ledger = await json(`/v1/view/buckets/${encodeURIComponent(hour)}/ledger?limit=100`);
-  assert.ok(JSON.stringify(ledger.items).includes(`cartographer ledger outcome for ${repository} [REDACTED]`));
-  assert.match(JSON.stringify(ledger.items), /Issue #123 created \[REDACTED\]/);
-
-  store.events.queueBucketEntry({ key: "onboarding:sse", repository, category: "phase", eventTime,
-    transactionId: null, text: "SSE ledger update" }, true);
+  const response = await get("/v1/view/snapshot");
+  assert.equal(response.status, 200);
+  const body = await response.text();
+  assert.ok(!body.includes(secret), "web snapshot leaked a secret");
+  const snapshot = JSON.parse(body);
+  assert.equal(snapshot.v2?.counts?.works, 2, "snapshot lists both committed works");
+  assert.deepEqual([...new Set((snapshot.v2?.works ?? []).map((work: { repository: string }) => work.repository))].sort(),
+    [repository, sandboxRepository].sort(), "the projection rebuilds both repositories from committed v2 facts");
+  assert.equal((snapshot.v2?.effects ?? []).some((effect: { intent: string }) => effect.intent === "create_issue"), decision === "approve",
+    "the projection shows the write effect only when the gate approved it");
   const stream = await get(`/v1/view/events?cursor=${snapshot.streamCursor}`);
-  assert.equal(stream.status, 200);
   assert.match(stream.headers.get("content-type") ?? "", /^text\/event-stream/);
-  assert.ok(stream.body);
-  const reader = stream.body.getReader();
+  await stream.body?.cancel();
+
+  assert.deepEqual(dialogueErrors, []);
+  return { repositories: [repository, sandboxRepository], works: 2, routes: plane.routes, gates: 1, githubWrites: githubWrites.length,
+    decision, dialogueTurns: posts.length, automaticEvents: 1, snapshot: 200, sse: stream.status };
+}
+
+function parseLiveModel(model: string): LiveOnboardingModel {
+  assert.match(model, /^magpie\/[^\s --]+$/, "--model must be a magpie/<model-id> identifier served by the local gateway");
+  return { provider: "magpie", modelId: model.slice("magpie/".length) };
+}
+
+/**
+ * L2 proof with a real model: each repository is driven only through its trusted v2 config and its own
+ * `AGENTS.md`. The model is asked to start read-only work in both repositories through the same Discord
+ * dialogue, scope and SemanticToolHost path as production. Assertions cover what must hold regardless of
+ * the model's wording: a reply per turn, committed work per repository, no secret leak, a terminal work
+ * that ignores a late event, and an unchanged target checkout.
+ */
+export async function runLiveOnboarding(f: OnboardingFixture, liveModel: LiveOnboardingModel, timeoutSeconds = 240) {
+  const secret = "fake-onboarding-live-opaque-credential";
+  const secrets = () => [secret];
+  const repository = f.primaryWorkflow.repository;
+  const sandboxRepository = f.sandboxWorkflow.repository;
+  const eventTime = "2026-05-01T12:30:00Z";
+  const now = () => Date.parse(eventTime);
+  const githubFetch: typeof fetch = async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith(`/repos/${repository}`)) return Response.json({ id: 999001, full_name: repository });
+    if (url.endsWith(`/repos/${sandboxRepository}`)) return Response.json({ id: 999002, full_name: sandboxRepository });
+    return new Response("not found", { status: 404 });
+  };
+  const plane = await createControlPlane(f, { now, secrets, githubFetch, responses: [], liveModel });
+  const { dialogue, host, store, posts, dialogueErrors, gateRequests } = plane;
+  const deadline = Date.now() + timeoutSeconds * 1000;
+  const input = (messageId: string, text: string) => ({ messageId, authorId: primaryApprover, text, guildId, parentChannelId: primaryChannel,
+    actualChannelId: primaryChannel, allowedRepos: [repository, sandboxRepository] });
+  const turn = async (messageId: string, repo: string) => {
+    const prior = posts.length;
+    await dialogue.accept(input(messageId, `Use start_work on ${repo} with capability read and target issue#12. Ask the child to read its AGENTS.md and summarize it in one sentence.`));
+    await waitFor(() => posts.length > prior, Math.max(1_000, deadline - Date.now()));
+    const reply = posts[posts.length - 1]!.text;
+    assert.ok(reply.trim().length > 0, "the live model produced an empty dialogue reply");
+    assert.equal(reply.includes(secret), false, "dialogue reply leaked a configured secret");
+    return reply;
+  };
+  const replies = [await turn("801", repository), await turn("802", sandboxRepository)];
+  await waitFor(() => Number(store.events.db.prepare("SELECT count(*) AS total FROM work_index").get()?.total) >= 2, Math.max(1_000, deadline - Date.now()));
+  const works = store.events.db.prepare("SELECT work_id, repository, disposition FROM work_index").all() as { work_id: string; repository: string; disposition: string | null }[];
+  assert.deepEqual([...new Set(works.map(work => work.repository))].sort(), [repository, sandboxRepository].sort(), "both repositories own committed work");
+  const transcripts = plane.childTranscripts();
+  assert.ok(transcripts.some(transcript => transcript.length > 0), "no committed child conversation entries");
+  for (const transcript of transcripts) assert.equal(transcript.includes(secret), false, "child transcript leaked a configured secret");
+  assert.deepEqual(gateRequests, []);
+  // A terminal work ignores a late event (86c0a75f8d89 class), independent of how the model phrased its work.
+  const first = works[0]!;
+  const stopped = await host.stopWork({ workId: first.work_id, disposition: "handed_off", reason: "operator took over" });
+  assert.notEqual(stopped, "not_found");
+  const late = await host.submitEvent({ eventKey: "late-event-after-terminal", scopeId: `channel:${primaryChannel}`, repository: first.repository,
+    target: "issue#12", text: "issues/edited on issue#12", triggerKind: "automatic", serviceIdentity: f.primaryWorkflow.serviceIdentity });
+  assert.equal(late, "ignored_terminal");
+  assert.deepEqual(dialogueErrors, []);
+  return { repositories: [repository, sandboxRepository], works: works.length, dialogueTurns: replies.length, liveModel: plane.liveModel,
+    transcriptEntries: transcripts.reduce((total, transcript) => total + JSON.parse(transcript).length, 0) };
+}
+
+/**
+ * Preflight for the onboarding target: the checkout exists, the baseline ref resolves to a commit, the
+ * remote still points at it (when verified), and `AGENTS.md` is a regular non-empty blob at that commit.
+ * Nothing else is required from the target repository.
+ */
+export async function inspectOnboardingCandidate(workflow: WorkflowV2, { targetRepo, targetRef }: { targetRepo?: string; targetRef?: string },
+  { verifyRemote = false, execute = async (cwd: string, args: string[]) => readRepoGit(cwd, ...args) } = {}) {
+  const baseBranch = workflow.baseBranch ?? "main";
+  const fail = (message: string): never => { throw new Error(message); };
+  let repo: string;
   try {
-    const decoder = new TextDecoder();
-    let frame = "";
-    while (!frame.includes("\n\n")) {
-      const { value, done } = await reader.read();
-      assert.equal(done, false, "SSE closed before the first frame");
-      frame += decoder.decode(value, { stream: true });
-    }
-    assert.match(frame, /event: changed\ndata: .*"sources"/);
-  } finally { await reader.cancel(); }
-  const snapshotAlias = await get("/api/snapshot");
-  const eventsAlias = await get("/api/events");
-  assert.equal(snapshotAlias.status, 404);
-  assert.equal(eventsAlias.status, 404);
-  const number = 999001;
-  const headSha = "9".repeat(40);
-  const pointer = openedReview(repository, number, headSha, eventTime);
-  plane.add(pointer, { kind: "pull_request", state: "open", headSha, draft: false, closedAt: null, merged: false, updatedAt: eventTime });
-  await plane.consume();
-  const eventReview = plane.routes.find(route => route.pointer.deliveryId === pointer.deliveryId)?.envelope;
-  assert.equal(eventReview?.action, "REVIEW");
-  assert.equal(eventReview?.role, "review");
-  const id = eventReview.transactionId;
-  await runtime.processOnce();
-  assert.equal(transaction(id).status, "running");
-  assert.equal(launches.find(({ tx }) => tx.transactionId === id)?.model, "magpie/group/leader");
-  const valid = { operation: "claim", number, headSha };
-  const malformed = [
-    [{ review: { ...valid, operation: "secret-like-invalid-input" } }, "review.operation must be claim, begin or receipt"],
-    [{ review: { ...valid, number: 0 } }, "review.number must be a positive integer"],
-    [{ review: { ...valid, headSha: "A".repeat(40) } }, "review.headSha must be 40 lowercase hexadecimal characters"],
-    [{ review: { ...valid, operation: "receipt" } }, "review.reviewId must be a positive integer for receipt"],
-    [{ review: valid, handoff: { summary: "unexpected" } }, "handoff must be omitted for review operations"],
-    [{ status: "waiting-human", version: transaction(id).version, phase: "review", summary: "blocked" },
-      "waiting-human requires waitingReason and handoff"],
-  ] as const;
-  for (const [index, [body, detail]] of malformed.entries()) {
-    assert.deepEqual(await callback("phase", id, { requestId: `invalid-review-${index}`, ...body }),
-      { status: 400, body: { error: "invalid_callback", detail } });
+    repo = realpathSync(targetRepo ?? workflow.repoRoot);
+    const bare = (await execute(repo, ["rev-parse", "--is-bare-repository"])).trim() === "true";
+    repo = realpathSync((await execute(repo, ["rev-parse", bare ? "--absolute-git-dir" : "--show-toplevel"])).trimEnd());
+  } catch { return fail("target repo must be an existing Git repository"); }
+  const checked = async (args: string[], message: string) => {
+    try { return await execute(repo, args); }
+    catch { return fail(message); }
+  };
+  const ref = targetRef ?? `refs/remotes/origin/${baseBranch}`;
+  const revision = (await checked(["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`],
+    targetRef === undefined ? "missing local origin baseline" : "target ref does not resolve to a commit")).trim();
+  if (!/^[0-9a-f]{40}$/.test(revision)) fail("target revision must be a 40-hex commit");
+  const remoteSynced = verifyRemote && targetRef === undefined ? true : null;
+  if (remoteSynced) {
+    const remote = (await checked(["ls-remote", "--heads", "origin", `refs/heads/${baseBranch}`], "could not query origin baseline")).trim();
+    if (remote !== `${revision}\trefs/heads/${baseBranch}`) fail("local origin baseline differs from origin");
   }
-  const postReview = (operation: string, reviewId?: number) => callback("phase", id, { requestId: operation,
-    review: { operation, number, headSha, reviewId } });
-  const reviewKey = stableKey("review", pointer.repository.id, number, headSha);
-  assert.deepEqual(await postReview("claim"), { status: 200, body: { status: "claimed", reviewKey } });
-  const begin = await postReview("begin");
-  assert.equal(begin.status, 200);
-  assert.equal(begin.body.status, "publish");
-  assert.equal(begin.body.reviewKey, reviewKey);
-  assert.match(begin.body.publicationId, /^[a-f0-9]{64}$/);
-  nativeReview = { number, headSha, reviewId: 990001, marker: `<!-- durable-review:${reviewKey} -->` };
-  assert.deepEqual(await postReview("receipt", 990001), { status: 200, body: { status: "published", reviewKey, receipt: { reviewId: 990001 } } });
-  await complete(id, "Webhook review published", "review");
-  assert.equal(store.phaseHandoff(id)?.handoff.summary, "Webhook review published");
-  return { protocolRevision: expected.protocolRevision, protocolBytes, turns: turns.length, ledgerScope: allowedRepos,
-    reviewProtocol: "published", runnerModel: "magpie/group/leader",
-    dispatches: ["CONSULT", "EXEC-approved", "EXEC-direct", "REVIEW", "ISSUE_CREATE"], draftHash, recovery: "running",
-    snapshot: 200, ledger: 200, transcript: 200, sse: "changed", apiAliases: [snapshotAlias.status, eventsAlias.status] };
+  const entry = await checked(["--literal-pathspecs", "ls-tree", "-z", revision, "--", "AGENTS.md"], "could not inspect baseline tree");
+  const match = /^(?:100644|100755) blob ([0-9a-f]{40})\t/.exec(entry);
+  if (!match || entry.slice(match[0].length) !== "AGENTS.md\0") return fail("AGENTS.md must be a regular blob at the baseline commit");
+  const agentsBytes = Number(await checked(["cat-file", "-s", match[1]!], "could not read AGENTS.md size"));
+  if (!Number.isInteger(agentsBytes) || agentsBytes <= 0 || agentsBytes > 262_144) fail("AGENTS.md is empty or exceeds 262144 bytes");
+  const instructions = await checked(["show", "--no-ext-diff", "--no-textconv", `${revision}:AGENTS.md`], "could not read AGENTS.md");
+  if (!instructions.trim() || instructions.includes("\0")) fail("AGENTS.md is empty or unsafe");
+  return { repo, baseBranch, remoteSynced, revision, agentsBytes, instructions };
+}
+
+async function waitFor(condition: () => boolean, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("onboarding_wait_timeout");
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
 }

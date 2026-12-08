@@ -59,7 +59,7 @@ export async function readNativeBotSettings(path: string) {
   const config = readNativeConfig(path);
   const { discord, magpie } = config.instance;
   const channels = new Map<string, string[]>();
-  for (const workflow of config.workflows.values()) {
+  for (const workflow of [...config.workflows.values(), ...(config.v2Workflows?.values() ?? [])]) {
     const id = discord.channelIds[workflow.discordChannel];
     const repos = channels.get(id) ?? [];
     repos.push(workflow.repository);

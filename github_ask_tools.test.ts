@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
-import type { BucketSecrets } from "./bucket_entries.ts";
+import type { SecretRedactionConfig } from "./text_redact.ts";
 import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
 import { readIssueContractHash } from "./issue_contract.ts";
 
@@ -19,7 +19,7 @@ const issue = (number: number) => ({
 });
 const field = (value: unknown, extras?: object) => ({ issue_field_name: "Workflow Stage", value, ...extras });
 
-function fixture(fetcher: typeof fetch, options: GitHubAskOptions = {}, secrets: BucketSecrets = () => [secret]) {
+function fixture(fetcher: typeof fetch, options: GitHubAskOptions = {}, secrets: SecretRedactionConfig = () => [secret]) {
   const host = new AbortController();
   const execution = new AbortController();
   const requests: URL[] = [];
@@ -443,7 +443,7 @@ test("get_issue retains secrets observed while reading each page of Stage data",
 
 for (const outage of ["issue list fetch", "Stage fetch", "Stage fetch with recovery"]) {
   test(`list_issues fails closed when redaction configuration goes offline during ${outage}`, async () => {
-    let currentSecrets: ReturnType<BucketSecrets> = [secret];
+    let currentSecrets: ReturnType<SecretRedactionConfig> = [secret];
     let sawUnavailable = false;
     const f = fixture(async input => {
       if (new URL(String(input)).pathname.endsWith("/issue-field-values")) {

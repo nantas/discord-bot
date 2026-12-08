@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { formatPullRequestAnnouncement, isReleaseAnnouncement, summaryRequestId, type DigestEvent, type ProjectEvent, type ProjectSnapshot, type SummarizeDigestRequest, type SummarizeRequest,
   type SummaryGeneration, type SummaryInput, type SummaryInspection } from "./project_agent.ts";
 import { defaultAnnouncementTypes } from "./project_channels.ts";
-import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
+import { redactSecretText, type SecretRedactionConfig } from "./text_redact.ts";
 import { guardHumanText, guardWithHumanRewrite, type RewriteHumanText } from "./human_text_guard.ts";
 
 type PendingSummary = { content: string | null; attempt: number; nonce: string | null; generation_started_at: number | null };
@@ -39,7 +39,7 @@ type FeedOptions = {
   abortGeneration?: (generation: SummaryGeneration, signal: AbortSignal) => Promise<void>;
   publish: (message: { content: string; nonce: string }, signal: AbortSignal) => Promise<unknown>;
   publishTimeoutMs?: number;
-  secrets?: BucketSecrets;
+  secrets?: SecretRedactionConfig;
   rewriteHumanText?: RewriteHumanText;
   onError: (source: string, reason: string) => void;
 };
@@ -166,7 +166,7 @@ function createProjectFeed(db: DatabaseSync, {
   monotonicNow = () => performance.now(), summarize, summarizeDigest, inspectGeneration, abortGeneration, publish, publishTimeoutMs = 30_000,
   secrets, rewriteHumanText, onError,
 }: FeedOptions) {
-  const sanitizeText = secrets ? (text: string) => redactBucketText(text, secrets()) : (text: string) => text;
+  const sanitizeText = secrets ? (text: string) => redactSecretText(text, secrets()) : (text: string) => text;
   function guardOptions(events: readonly ProjectEvent[], surface: "announce" | "digest") {
     const prs = events.filter(({ type }) => type === "PullRequestEvent");
     const merged = prs.filter(event => event.merged === true || (event.merged === undefined && event.action === "merged"));

@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { readRuntimeRelease, type RuntimeReleaseInfo } from "../runtime_release.ts";
 import { redactLocalPaths } from "../path_redaction.ts";
 import { redact } from "./redact.ts";
-import { effectSettlements, inboxFilters, InvalidPageCursor, maxPageSize, openWebReader, rawKinds, timelineTypes, transactionFilters, validBucketHour, workFilters } from "./reader.ts";
+import { effectSettlements, inboxFilters, InvalidPageCursor, maxPageSize, openWebReader, rawKinds, timelineTypes, transactionFilters, workFilters } from "./reader.ts";
 import type { ReaderOptions } from "./reader.ts";
 import { createWebStream } from "./stream.ts";
 import type { StreamOptions } from "./stream.ts";
@@ -353,14 +353,6 @@ export async function startWebConsole(options: WebConsoleOptions) {
         if (!queryAllowed(params, [...pageKeys, "status"]) || !member(transactionFilters, status)) return error(response, 400, "invalid_view_parameters");
         return sendPage(response, params, `transactions:${status}`, 2, (page) => reader.transactions(status, page));
       }
-      if (path === "/v1/view/buckets") {
-        if (!queryAllowed(params, pageKeys)) return error(response, 400, "invalid_view_parameters");
-        return sendPage(response, params, "buckets", 1, reader.buckets);
-      }
-      if (path === "/v1/view/dialogue-buckets") {
-        if (!queryAllowed(params, pageKeys)) return error(response, 400, "invalid_view_parameters");
-        return sendPage(response, params, "dialogue-buckets", 1, reader.dialogueBuckets);
-      }
       if (path === "/v1/view/works") {
         const filter = params.get("filter") ?? "all";
         if (!queryAllowed(params, [...pageKeys, "filter"]) || !member(workFilters, filter)) return error(response, 400, "invalid_view_parameters");
@@ -387,14 +379,6 @@ export async function startWebConsole(options: WebConsoleOptions) {
         }
         return sendPage(response, params, `works:${id}:transcript`, 1, (page) => reader.workTranscript(id, page));
       }
-      const dialogueView = /^\/v1\/view\/dialogue-buckets\/([^/]+)\/transcript$/.exec(path);
-      if (dialogueView) {
-        const ref = decodedId(dialogueView[1]);
-        if (!ref || !queryAllowed(params, pageKeys)) return error(response, 400, "invalid_view_parameters");
-        const id = reader.resolveRef("dialogue-buckets", ref);
-        if (!id || !/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) return error(response, 404, "not_found");
-        return sendPage(response, params, `dialogue-buckets:${id}`, 2, page => reader.dialogueTranscript(Number(id), page));
-      }
       if (path.startsWith("/v1/view/raw/")) {
         const match = /^\/v1\/view\/raw\/([^/]+)\/([^/]+)$/.exec(path);
         const kind = match?.[1] ?? "";
@@ -406,23 +390,19 @@ export async function startWebConsole(options: WebConsoleOptions) {
         if (result?.invalid) return error(response, 400, "invalid_view_parameters");
         return result ? json(response, 200, result.data) : error(response, 404, "not_found");
       }
-      const view = /^\/v1\/view\/(buckets|transactions)\/([^/]+)\/(context|evidence|transcript|overview|ledger)$/.exec(path);
+      const view = /^\/v1\/view\/transactions\/([^/]+)\/(context|evidence|transcript|overview)$/.exec(path);
       if (view) {
-        const [, family, rawId, kind] = view;
-        const bucket = family === "buckets";
+        const [, rawId, kind] = view;
         const contextItems = kind === "context" || kind === "evidence";
-        if (bucket && contextItems || !bucket && kind === "ledger") return error(response, 404, "not_found");
         const lookup = decodedId(rawId);
-        const workerTranscript = !bucket && kind === "transcript";
+        const workerTranscript = kind === "transcript";
         const allowed = kind === "overview" ? [] : workerTranscript ? [...pageKeys, "sessionId"] : pageKeys;
         if (!lookup || !queryAllowed(params, allowed)) return error(response, 400, "invalid_view_parameters");
-        const id = reader.resolveRef(bucket ? "buckets" : "transactions", lookup);
+        const id = reader.resolveRef("transactions", lookup);
         if (id === undefined) return error(response, 404, "not_found");
-        if (bucket ? !validBucketHour(id) : !id || id.length > 256 || /[/\\\u0000-\u001f\u007f]/.test(id)) {
-          return error(response, 400, "invalid_view_parameters");
-        }
+        if (!id || id.length > 256 || /[/\\\u0000-\u001f\u007f]/.test(id)) return error(response, 400, "invalid_view_parameters");
         if (kind === "overview") {
-          const overview = bucket ? reader.bucketOverview(id) : reader.transactionOverview(id);
+          const overview = reader.transactionOverview(id);
           return overview ? json(response, 200, overview) : error(response, 404, "not_found");
         }
         const rawSession = params.get("sessionId");
@@ -431,13 +411,12 @@ export async function startWebConsole(options: WebConsoleOptions) {
         if (sessionId !== undefined && (!sessionId || sessionId.length > 256 || /[/\\\u0000-\u001f\u007f]/.test(sessionId))) {
           return error(response, 400, "invalid_view_parameters");
         }
-        const scope = JSON.stringify([family, id, kind, sessionId]);
+        const scope = JSON.stringify(["transactions", id, kind, sessionId]);
         const cursorSize = workerTranscript ? 4 : contextItems ? 3 : 2;
         return sendPage(response, params, scope, cursorSize, (page) => {
-          if (bucket) return kind === "ledger" ? reader.hourlyLedger(id, page) : reader.bucketTranscript(id, page);
           if (kind === "evidence") return reader.transactionEvidence(id, page);
           return kind === "context" ? reader.transactionContext(id, page) : reader.transactionTranscript(id, page, sessionId);
-        }, contextItems ? 50 : kind === "ledger" ? 20 : 30);
+        }, contextItems ? 50 : 30);
       }
     }
     return error(response, 404, "not_found");

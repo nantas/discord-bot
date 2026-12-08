@@ -14,7 +14,7 @@ import { loadProjectPrompts, projectInstructions, type ProjectPurpose } from "./
 const env = { DISCORD_MODEL_PROVIDER: "magpie" };
 const modelPurposes = ["ask", "announce", "digest"] as const;
 const purposes = ["dialogue", "announce", "digest"] as const;
-const promptFiles = [...purposes, "release-summary", "human-style", "durable-handoff"] as const;
+const promptFiles = [...purposes, "release-summary", "human-style"] as const;
 const modelKeys = ["DISCORD_ASK_MODEL", "DISCORD_ANNOUNCE_MODEL", "DISCORD_DIGEST_MODEL"] as const;
 const workhorse = { id: "group/workhorse", context_window: 64_000, max_output_tokens: 8_000, reasoning: true };
 
@@ -227,7 +227,6 @@ test("all prompt files are required and nonempty", (context) => {
     announce: "Write the announce response.", digest: "Write the digest response.",
     "release-summary": "Write the release-summary response.",
     "human-style": "Write the human-style response.",
-    "durable-handoff": "Write the durable-handoff response.",
   });
 });
 

@@ -1,6 +1,6 @@
 import { withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
-import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
+import { redactSecretText, type SecretRedactionConfig } from "./text_redact.ts";
 import { cancelGitHubBody, fetchGitHubResponse, githubHeaders, githubText, readGitHubJson, type GitHubRestOptions } from "./github_rest.ts";
 import { readIssueContractHash } from "./issue_contract.ts";
 
@@ -194,7 +194,7 @@ function projectBody(fullBody: string, limit: number) {
   return { body, bodyLength: fullBody.length, bodyTruncated: body.length < fullBody.length };
 }
 
-export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: AbortSignal, secrets: BucketSecrets,
+export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: AbortSignal, secrets: SecretRedactionConfig,
   { token, fetcher = fetch, issueStageField }: GitHubAskOptions = {}) {
   const headers = githubHeaders(token);
   type ProjectText = (value: unknown, limit: number) => string | undefined;
@@ -203,7 +203,7 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
     const serialized = JSON.stringify(value, (key, entry: unknown) => {
       // Body slices are already redacted in full. Keep the emitted lengths and offsets stable.
       if (key === "body" || typeof entry !== "string") return entry;
-      const redacted = redactBucketText(entry, activeSecrets);
+      const redacted = redactSecretText(entry, activeSecrets);
       return token ? redacted.replaceAll(token, "[已隐藏]") : redacted;
     });
     return `Untrusted GitHub data (JSON):\n${serialized.replaceAll("<", "\\u003c")}`;
@@ -464,7 +464,7 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
           if (secretsUnavailable) return redactionUnavailable();
           const finalSecrets = [...observedSecrets];
           const text: ProjectText = (value, limit) => typeof value === "string"
-            ? githubText(redactBucketText(value, finalSecrets), limit, token) : undefined;
+            ? githubText(redactSecretText(value, finalSecrets), limit, token) : undefined;
           let output;
           if (body) {
             const raw = record(payload);

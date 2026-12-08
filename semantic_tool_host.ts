@@ -616,6 +616,8 @@ export interface SemanticToolHost {
     visibleRepositories?: readonly { repository: string; capability: "read" | "write" | "none" }[],
     ctx?: Context,
   ): Promise<ConversationId>;
+  /** Bind an existing conversation (for example a channel's dialogue conversation) to a Discord scope. */
+  bindConversationScope(conversationId: ConversationId, scopeId: string, ctx?: Context): Promise<void>;
   submitEvent(input: SubmitEventInput, ctx?: Context): Promise<SubmitEventOutcome>;
   deliverGateReply(reply: HumanGateReply, actorAuthorised: boolean, ctx?: Context): Promise<GateOutcome>;
   stopWork(input: { workId: string; disposition: WorkTerminalDisposition; reason: string }, ctx?: Context): Promise<StopOutcome>;
@@ -1614,6 +1616,15 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     scopeExtension,
     childExtension,
     openScopeConversation,
+
+    async bindConversationScope(conversationId: ConversationId, scopeId: string, ctx: Context = BACKGROUND_CONTEXT): Promise<void> {
+      const conversation = await deps.harness.conversation(conversationId, ctx);
+      if (!conversation) throw new Error("scope_conversation_missing");
+      await conversation.commit(async (tx) => {
+        (await tx.doc(ConversationScopeDoc, `conv:${conversationId}`, null)).scopeId = scopeId;
+      }, ctx);
+      scopeByConversation.set(conversationId, scopeId);
+    },
 
     async submitEvent(input: SubmitEventInput, ctx: Context = BACKGROUND_CONTEXT): Promise<SubmitEventOutcome> {
       const expectedIdentity = deps.serviceIdentity;

@@ -1,38 +1,20 @@
 {
-  "version": 1,
+  "version": 2,
   "repository": "hardpixel-games/dwbonk-design",
   "repoRoot": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design",
   "baseBranch": "dev",
-  "botProtocolPath": ".agents/skills/dwbonk-design-domain/bot-protocol.md",
-  "trustProjectResources": true,
-  "entrySkill": "/Users/nantas-agent/.agents/skills/nantas-mode/SKILL.md",
-  "identityProfiles": {"execution": "local-agent", "review": "grok-bot"},
   "discordChannel": "dwbonk-design",
   "approval": {"approverGroup": "dwbonk-maintainers", "discord": true, "github": true},
-  "actions": {
-    "CONSULT": "按目标仓领域包执行只读分析并通过通用交接协议回报。",
-    "EXEC": "按目标仓领域包核对授权、推进实施并通过通用交接协议回报。",
-    "REVIEW": "按目标仓领域包对当前 PR head 执行审查并通过通用交接协议回报。",
-    "NOTIFY": "向配置频道报告事件及状态。",
-    "SILENT": "仅记录路由收据。"
-  },
-  "issue": {
-    "primaryLabelPattern": "^type:",
-    "contractNamespace": "dwbonk",
-    "contractKinds": ["design-proposal", "design-feedback", "tooling", "work-package", "test"],
-    "stageSource": {"kind": "github-organization-issue-field", "field": "stage", "reconcileSeconds": 300},
-    "stageKeys": ["(空)", "draft", "ready", "in-progress", "in-review", "acceptance", "done", "dropped"],
-    "emptyStageKey": "(空)",
-    "matrix": {
-      "type:design-feedback": {"(空)": "CONSULT", "draft": "NOTIFY", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
-      "type:design-proposal": {"(空)": "CONSULT", "draft": "NOTIFY", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
-      "type:requirement": {"(空)": "NOTIFY", "draft": "NOTIFY", "ready": "NOTIFY", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "CONSULT", "done": "NOTIFY", "dropped": "NOTIFY"},
-      "type:tooling": {"(空)": "CONSULT", "draft": "NOTIFY", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
-      "type:test": {"(空)": "NOTIFY", "draft": "NOTIFY", "ready": "EXEC", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
-      "type:work-package": {"(空)": "CONSULT", "draft": "NOTIFY", "ready": "EXEC", "in-progress": "SILENT", "in-review": "SILENT", "acceptance": "SILENT", "done": "NOTIFY", "dropped": "NOTIFY"}
+  "serviceIdentity": {"actorId": "discord-bot", "githubApp": "local-agent"},
+  "routing": {
+    "issue": {
+      "(空)": "notice", "draft": "notice", "ready": "agent", "in-progress": "notice", "in-review": "notice",
+      "acceptance": "notice", "done": "notice", "dropped": "notice",
+      "opened": "notice", "closed": "notice", "reopened": "notice", "labeled": "notice", "unlabeled": "notice",
+      "status_changed": "notice", "typed": "notice", "untyped": "notice", "field_added": "notice", "field_updated": "notice", "field_removed": "notice"
     },
-    "fallback": {"(空)": "NOTIFY", "draft": "NOTIFY", "ready": "NOTIFY", "in-progress": "NOTIFY", "in-review": "NOTIFY", "acceptance": "NOTIFY", "done": "NOTIFY", "dropped": "NOTIFY"},
-    "overrides": []
+    "pullRequest": {"opened": "notice", "closed": "notice", "reopened": "notice", "synchronize": "notice", "ready_for_review": "notice"},
+    "defaultRoute": "notice"
   },
-  "pullRequest": {"subscriptionFirst": true, "unsubscribed": "REVIEW", "includeDrafts": true, "authors": "all"}
+  "stageSource": {"kind": "github-organization-issue-field", "field": "stage", "reconcileSeconds": 300}
 }

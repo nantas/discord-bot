@@ -4,7 +4,6 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFi
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import { beijingBucketSchedule, hourlyBucketSchedule, type BucketSchedule } from "./bucket_schedule.ts";
 import { lifecycleDefaults, type LifecyclePolicy } from "./durable_lifecycle.ts";
 import { defaultDeployRoot } from "./runtime_release.ts";
 import { canonicalDeploymentPath, deploymentPathsOverlap } from "./deployment_paths.ts";
@@ -62,12 +61,15 @@ type PrivateInstance = {
 type Listener = { host: "127.0.0.1"; port: number };
 type ControlPlane = {
   version: 1;
+  /** @deprecated Retired with the legacy Bucket runtime. Accepted so existing configs keep loading; never read. */
   bucketSeconds?: 3600;
-  bucketSchedule?: BucketSchedule;
+  /** @deprecated Retired with the legacy Bucket runtime. Accepted so existing configs keep loading; never read. */
+  bucketSchedule?: { timezone: string; boundaries: readonly number[] };
   channels?: Record<string, { directChat?: boolean }>;
   discordPresentation: { mode: "daily" | "channel"; timezone: string; mentionApprovers?: boolean; excludeGithubAuthors?: string[]; hourlyThreads: { enabled: boolean } };
   webListener: Listener;
-  callbackListener: Listener;
+  /** @deprecated Retired with the model HTTP callback. Accepted so existing configs keep loading; never read. */
+  callbackListener?: Listener;
   transaction: LifecyclePolicy & {
     maxConcurrentTransactions: number;
     leaseSeconds: number;
@@ -107,7 +109,6 @@ type Workflow = {
   repository: string;
   repoRoot: string;
   baseBranch?: string;
-  botProtocolPath?: string;
   allowedIssueTargetRepos?: string[];
   trustProjectResources?: boolean;
   entrySkill: string;
@@ -122,9 +123,11 @@ type Workflow = {
     stageSource: { kind: "github-organization-issue-field"; field: string; reconcileSeconds: number };
     stageKeys: string[];
     emptyStageKey: string;
-    matrix: Record<string, Record<string, IssueAction>>;
-    fallback: Record<string, IssueAction>;
-    overrides: { label: string; stage: string; description: string }[];
+    /** @deprecated Retired with the legacy issue matrix. Accepted so existing configs keep loading; never read. */
+    matrix?: Record<string, Record<string, IssueAction>>;
+    /** @deprecated Retired with the legacy issue matrix. Accepted so existing configs keep loading; never read. */
+    fallback?: Record<string, IssueAction>;
+    overrides?: { label: string; stage: string; description: string }[];
   };
   pullRequest: { subscriptionFirst: true; unsubscribed: "REVIEW"; includeDrafts: true; authors: "all" };
 };
@@ -312,19 +315,10 @@ function validateControlPlane(global: ControlPlane) {
   } catch {
     invalid("全局 discordPresentation.timezone", "必须是 IANA 时区");
   }
-  if (global.bucketSchedule) {
-    const { timezone, boundaries } = global.bucketSchedule;
-    try {
-      if (/^[+-]/.test(timezone)) throw new RangeError();
-      new Intl.DateTimeFormat("en", { timeZone: timezone });
-    } catch {
-      invalid("全局 bucketSchedule.timezone", "必须是 IANA 时区");
-    }
-    if (boundaries.some((hour, index) => index > 0 && hour <= boundaries[index - 1])) {
-      invalid("全局 bucketSchedule.boundaries", "必须按小时升序排列");
-    }
-  }
-  if (global.webListener.port === global.callbackListener.port) invalid("全局监听端口", "必须不同");
+  // Retired keys stay loadable but inert: no Bucket clock and no callback listener is ever started.
+  delete global.bucketSeconds;
+  delete global.bucketSchedule;
+  delete global.callbackListener;
   if (global.transaction.heartbeatSeconds >= global.transaction.leaseSeconds) invalid("全局 transaction", "心跳间隔必须小于租期");
 }
 
@@ -336,11 +330,6 @@ export function isGitBranchName(value: unknown): value is string {
 
 export function isRepositoryName(value: string) {
   return /^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(value) && !/\/\.{1,2}$/.test(value) && !/\p{Cc}/u.test(value);
-}
-
-export function isBotProtocolPath(value: string) {
-  return !/[\\\p{Cc}]/u.test(value) && !/^[a-z]:/i.test(value) &&
-    value.split("/").every((part) => part && part !== "." && part !== "..");
 }
 
 export function isContractNamespace(value: string) {
@@ -377,18 +366,14 @@ export function parseWorkflowConfigV2(text: string, location = "仓库配置"): 
   return { ...workflow, repository, configRevision: createHash("sha256").update(text).digest("hex") };
 }
 
-export function parseAnyWorkflowConfig(text: string, location = "仓库配置"): (Workflow | WorkflowV2) & { configRevision: string } {
-  const raw = readJson(text, location);
-  if (raw && typeof raw === "object" && !Array.isArray(raw) && (raw as { version?: unknown }).version === 2) {
-    return parseWorkflowConfigV2(text, location);
-  }
-  return parseWorkflowConfig(text, location);
+export function isWorkflowConfigV2(text: string): boolean {
+  try {
+    const raw = JSON.parse(text);
+    return !!raw && typeof raw === "object" && !Array.isArray(raw) && (raw as { version?: unknown }).version === 2;
+  } catch { return false; }
 }
 
 function validateWorkflow(workflow: Workflow, location: string) {
-  if (workflow.botProtocolPath !== undefined && (!workflow.baseBranch || !isBotProtocolPath(workflow.botProtocolPath))) {
-    invalid(`${location}.botProtocolPath`, "必须是安全的仓库相对路径且同时配置 baseBranch");
-  }
   if (workflow.baseBranch !== undefined && !isGitBranchName(workflow.baseBranch)) {
     invalid(`${location}.baseBranch`, "必须是合法的 Git 短分支名");
   }
@@ -411,16 +396,11 @@ function validateWorkflow(workflow: Workflow, location: string) {
   } catch {
     return invalid(location, "主标签正则无效");
   }
-  if (Object.keys(issue.matrix).some((label) => !labelPattern.test(label))) invalid(location, "矩阵行必须匹配主标签正则");
-  for (const row of [...Object.values(issue.matrix), issue.fallback]) {
-    const keys = Object.keys(row);
-    if (keys.length !== stages.size || keys.some((key) => !stages.has(key))) invalid(location, "矩阵与回退行必须覆盖完整 stageKeys");
-  }
   const coordinates = new Set<string>();
-  for (const { label, stage } of issue.overrides) {
+  for (const { label, stage } of issue.overrides ?? []) {
     const coordinate = JSON.stringify([label, stage]);
-    if (!Object.hasOwn(issue.matrix, label) || !stages.has(stage) || coordinates.has(coordinate)) {
-      invalid(location, "动作说明覆盖必须引用唯一的有效矩阵坐标");
+    if (!labelPattern.test(label) || !stages.has(stage) || coordinates.has(coordinate)) {
+      invalid(location, "动作说明覆盖必须引用唯一的有效标签与阶段");
     }
     coordinates.add(coordinate);
   }
@@ -455,7 +435,6 @@ export function readNativeConfig(path: string) {
   global.discordPresentation.excludeGithubAuthors ??= [];
   global.objectReconcileSeconds ??= 900;
   global.transaction = { ...lifecycleDefaults, ...global.transaction };
-  global.bucketSchedule ??= global.bucketSeconds === undefined ? beijingBucketSchedule : hourlyBucketSchedule;
   validateControlPlane(global);
   for (const alias of Object.keys(global.channels ?? {})) {
     if (!Object.hasOwn(instance.discord.channelIds, alias)) throw new Error(`全局配置引用未知 Discord 频道别名：${alias}`);
@@ -470,31 +449,25 @@ export function readNativeConfig(path: string) {
     if (files.has(canonical)) invalid(location, "重复载入配置文件");
     files.add(canonical);
     instance.workflowConfigs[index] = canonical;
-    const workflow = parseAnyWorkflowConfig(text, location);
+    const workflow = isWorkflowConfigV2(text) ? parseWorkflowConfigV2(text, location) : parseWorkflowConfig(text, location);
     const { repository } = workflow;
     if (workflows.has(repository) || v2Workflows.has(repository)) invalid(location, "重复配置仓库");
     if (!Object.hasOwn(instance.discord.channelIds, workflow.discordChannel)) invalid(location, "引用了未登记的 Discord 频道");
     if (!Object.hasOwn(instance.approverGroups, workflow.approval.approverGroup)) invalid(location, "引用了未登记的审批组");
-    if (isWorkflowV2(workflow)) {
+    if (workflow.version === 2) {
       if (!Object.hasOwn(instance.githubApps, workflow.serviceIdentity.githubApp)) {
         invalid(location, "v2 服务身份引用了未登记的 GitHub App");
       }
-      v2Workflows.set(repository, {
-        ...workflow,
-        repoRoot: trustedPath(workflow.repoRoot, trustedRoots, "repoRoot"),
-      });
-      continue;
+      v2Workflows.set(repository, { ...workflow, repoRoot: trustedPath(workflow.repoRoot, trustedRoots, "repoRoot") });
+    } else {
+      // Older files can still supply repository and feed settings. They cannot start legacy work.
+      const { execution, review } = workflow.identityProfiles;
+      if (instance.githubApps[execution]?.ghProfile !== "local-agent" || instance.githubApps[review]?.ghProfile !== "grok-bot") {
+        invalid(location, "执行角色必须引用 local-agent，审查角色必须引用 grok-bot");
+      }
+      workflows.set(repository, { ...workflow, repoRoot: trustedPath(workflow.repoRoot, trustedRoots, "repoRoot"),
+        entrySkill: trustedPath(workflow.entrySkill, trustedRoots, "entrySkill") });
     }
-    const { identityProfiles: { execution, review } } = workflow;
-    if (!Object.hasOwn(instance.githubApps, execution) || !Object.hasOwn(instance.githubApps, review)
-      || instance.githubApps[execution].ghProfile !== "local-agent" || instance.githubApps[review].ghProfile !== "grok-bot") {
-      invalid(location, "执行角色必须引用 local-agent，审查角色必须引用 grok-bot");
-    }
-    workflows.set(repository, {
-      ...workflow,
-      repoRoot: trustedPath(workflow.repoRoot, trustedRoots, "repoRoot"),
-      entrySkill: trustedPath(workflow.entrySkill, trustedRoots, "entrySkill"),
-    });
   }
   return { instance, global, trustedRoots, workflows, v2Workflows };
 }

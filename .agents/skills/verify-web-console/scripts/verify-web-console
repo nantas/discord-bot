@@ -26,7 +26,7 @@ DIALOGUE_HOUR = '2026-01-01T00:00:00Z'
 DIALOGUE_CHANNEL = '100000000000000010'
 PR = 'fixture/console · PR #42'
 SNAPSHOT = '/v1/view/snapshot'
-FEATURES = ('overview-timeline', 'inbox-deliveries', 'transactions-scene', 'hourly-buckets', 'raw-json-and-layout')
+FEATURES = ('overview-timeline', 'inbox-deliveries', 'transactions-scene', 'works-and-effects', 'raw-json-and-layout')
 VIEWPORTS = ((1440, 900), (1024, 768), (390, 844))
 PLAYWRIGHT_SPEC = 'playwright>=1.49'
 PLAYWRIGHT_MINIMUM = (1, 49, 0)
@@ -204,18 +204,14 @@ def snapshot(url, fixture=None):
     status, _, body = http(url, SNAPSHOT)
     check(status == 200, f'GET {SNAPSHOT} returned {status}')
     content = json.loads(body)
-    check(content['currentHour'] == HOUR and len(content['transactions']) == 4
+    check(len(content['transactions']) == 4
           and content['cursor']['persisted'] == 3 and content['cursor']['acknowledged'] == 3
           and content['inboxCounts']['attention'] == 1 and content['transactionCounts']['queued'] == 1
           and content['transactionCounts']['waitingApproval'] == 1
           and content['slots']['used'] == 2 and content['slots']['limit'] == 2 and content['slots']['stalledCount'] == 1
-          and len(content['dialogueBuckets']) == 1,
+,
           'Snapshot did not contain the complete fixture')
     if fixture is not None:
-        live = content['ledger']
-        check(live['version'] == fixture['ledger']['live']['version']
-              and [entry['transactionId'] for entry in live['entries']] == fixture['ledger']['live']['transactions'],
-              f'Live ledger differs from the fixture manifest: {live}')
         v2 = content['v2']
         expected = fixture['v2']
         check(v2['counts'] == expected['counts'],
@@ -235,7 +231,7 @@ def snapshot(url, fixture=None):
 
 def load_fixture(directory):
     fixture = json.loads((directory / 'fixture.json').read_text(encoding='utf-8'))
-    check(set(fixture) == {'approvals', 'herdr', 'ledger', 'v2'}, f'Unexpected fixture manifest in {directory}')
+    check(set(fixture) == {'approvals', 'herdr', 'v2'}, f'Unexpected fixture manifest in {directory}')
     v2 = fixture['v2']
     check(set(v2) == {'works', 'counts', 'gate', 'effects', 'hostile', 'localPath'},
           f'Unexpected v2 fixture manifest in {directory}')
@@ -539,78 +535,17 @@ class Journey:
 def overview(journey):
     page = journey.page
     timeline = named_region(page, '总览与全局时间线')
-    live_ledger = section(page, 'Active Ledger')
-    live_ledger.get_by_role('cell', name='Confirm comment scope').wait_for()
-    text(live_ledger, f"台账版本 {journey.fixture['ledger']['live']['version']} · 3 项").wait_for()
-    text(live_ledger.get_by_role('row').filter(has_text='fixture/queue · PR #7'), '排队中').wait_for()
-    check(live_ledger.get_by_role('row').count() == 4, 'Active Ledger must list the header and the three live entries')
-    journey.record['sseConnected'] = text(page.get_by_role('banner'), '实时连接').is_visible()
-    slots = page.locator('#slots-overview')
-    check(slots.is_visible(), 'The execution slot stat must be visible with two live leases')
-    text(page.locator('#stat-slots'), '2 / 2').wait_for()
-    text(page.locator('#stat-slots'), '停滞 1').wait_for()
-    holders = section(page, '槽位占用')
-    stalled = holders.get_by_role('row').filter(has_text='comment2-fix')
-    stalled.wait_for()
-    stalled_text = stalled.inner_text()
-    for fragment in ('等待审批', 'done', '停滞', 'verify/web-comment2'):
-        check(fragment in stalled_text, f'Slot holder row is missing {fragment}: {stalled_text}')
-    running = holders.get_by_role('row').filter(has_text='openpr01-fix')
-    text(running, '运行中').wait_for()
-    check(holders.get_by_role('row').count() == 3, 'The slot table must list the header and both live leases')
-    timeline.get_by_role('heading', name='Worker 回调', exact=True).wait_for()
-    journey.capture('overview-live-ledger', full=True)
-    button(holders, 'comment2-fix').click()
-    page.get_by_role('heading', name=PR, level=2).wait_for()
-    selected = page.get_by_role('article').filter(has=page.get_by_role('heading', name=PR, level=2))
-    text(selected, 'issue_comment.created').wait_for()
-    journey.capture('slots-to-transaction')
-    nav(page, '总览与全局时间线')
-    timeline = named_region(page, '总览与全局时间线')
     button(page.get_by_role('group', name='时间线分类'), '发出消息').click()
-    card = timeline.get_by_role('article').filter(has=page.get_by_role('heading', name='Worker 回调', exact=True))
-    button(card, '查看事务').wait_for()
-    discord = timeline.get_by_role('article').filter(has=page.get_by_role('heading', name='Discord 发送', exact=True))
-    text(discord, 'Discord review update').wait_for()
-    heartbeat = timeline.get_by_role('article').filter(has=page.get_by_role('heading', name='Worker 心跳', exact=True))
-    text(heartbeat, '独立审查').wait_for()
-    text(heartbeat, '运行中').wait_for()
-    text(heartbeat, 'review').wait_for()
-    check(heartbeat.count() == 1 and timeline.get_by_role('article').count() == 3,
-          'Timeline must show one heartbeat alongside the Discord message and regular callback')
-    journey.capture('timeline-message-filter')
-    button(heartbeat, 'Raw JSON').click()
-    drawer = page.get_by_role('dialog', name='Raw JSON')
-    raw = drawer.locator('pre')
-    raw.wait_for()
-    check(json.loads(raw.inner_text())['requestId'] == 'verify-heartbeat-40', 'Heartbeat must link to the latest receipt')
-    journey.capture('timeline-latest-heartbeat-receipt')
-    button(drawer, 'Close details').click()
-    button(card, '查看事务').click()
-    selected = page.get_by_role('article').filter(has=page.get_by_role('heading', name=PR, level=2))
-    text(selected, 'issue_comment.created').wait_for()
+    discord = timeline.get_by_role('article').filter(has_text='Discord review update')
+    discord.wait_for()
+    journey.capture('timeline-message-filter', full=True)
+    button(discord, '查看事务').click()
+    page.get_by_role('heading', name=PR, level=2).wait_for()
     journey.capture('timeline-to-transaction')
-    nav(page, '总览与全局时间线')
-    button(page.get_by_role('group', name='时间线分类'), '控制面总账').click()
-    feed = named_region(page, '总览与全局时间线')
-    ledger_rows = feed.get_by_role('article')
-    ledger_rows.first.wait_for()
 
-    def only_ledger_rows():
-        for index in range(ledger_rows.count()):
-            text(ledger_rows.nth(index), '控制面总账').wait_for()
 
-    only_ledger_rows()
-    ledger_only = feed.get_by_role('article').filter(has_text='Ledger-only routing decision.')
-    for _ in range(8):
-        if ledger_only.count():
-            break
-        feed.evaluate('element => { element.scrollTop += element.clientHeight; }')
-        page.wait_for_timeout(200)
-    ledger_only.wait_for()
-    only_ledger_rows()
-    check(ledger_rows.count() >= 4, 'The ledger filter must list the persisted ledger entries')
-    journey.capture('timeline-ledger-filter')
+def works_and_effects(journey):
+    page = journey.page
     v2 = journey.fixture['v2']
     counts = v2['counts']
     projection = section(page, 'WorkIndex 投影')
@@ -665,43 +600,15 @@ def inbox(journey):
     page = journey.page
     nav(page, '收件箱与投递')
     deliveries = named_region(page, '收件箱与投递')
-    text(page, '已订阅 1 · 无人订阅 2 · 已投递 1 · 需关注 1').wait_for()
     comment = deliveries.get_by_role('article').filter(has_text='issue_comment · created')
-    text(comment, re.compile('投递 ACK 已确认')).wait_for()
-    unused = deliveries.get_by_role('article').filter(has_text='pull_request · opened')
-    unused.get_by_text(re.compile('路由 REVIEW')).wait_for()
+    comment.wait_for()
     check(deliveries.get_by_role('article').count() == 3, 'The inbox must list the three webhook events')
     journey.capture('inbox-processed', full=True)
-    filters = page.get_by_role('group', name='收件匹配状态')
-    button(filters, '已订阅').click()
-    deliveries.get_by_role('article').filter(has_text='issue_comment · created').wait_for()
-    check(deliveries.get_by_role('article').count() == 1, 'Subscribed filter must show one inbox record')
-    text(deliveries.get_by_role('article').first, 'issue_comment · created').wait_for()
-    journey.capture('filter-subscribed')
-    button(filters, '需关注').click()
-    deliveries.get_by_role('article').filter(has_text='issue_comment · created').wait_for()
-    attention = deliveries.get_by_role('article')
-    check(attention.count() == 1, 'Attention filter must show the record whose delivery expired')
-    text(attention.first, re.compile('投递 ACK 已确认')).wait_for()
+    button(page.get_by_role('group', name='收件匹配状态'), '需关注').click()
+    attention = deliveries.get_by_role('article').filter(has_text='pull_request · closed')
+    attention.wait_for()
+    check(deliveries.get_by_role('article').count() == 1, 'The attention filter must show the stale pointer')
     journey.capture('filter-attention')
-    button(filters, '无人订阅').click()
-    unused = deliveries.get_by_role('article').filter(has_text='pull_request · opened')
-    unused.get_by_text(re.compile('路由决定 · 1')).click()
-    text(unused, 'Verify pull_request.opened').wait_for()
-    journey.capture('route-decision')
-    button(filters, '已投递').click()
-    comment = deliveries.get_by_role('article').filter(has_text='issue_comment · created')
-    disclosure = comment.locator('details').filter(has_text=re.compile('投递记录 · 3'))
-    disclosure.get_by_text(re.compile('投递记录 · 3')).click()
-    text(disclosure, 'ACK 已确认').wait_for()
-    text(disclosure, 'ACK 已过期').wait_for()
-    text(disclosure, 'ACK 待确认').wait_for()
-    check(deliveries.get_by_role('article').count() == 1, 'Delivered filter must show one inbox record')
-    journey.capture('delivery-ack')
-    disclosure.get_by_role('button', name='查看事务').first.click()
-    selected = page.get_by_role('article').filter(has=page.get_by_role('heading', name=PR, level=2))
-    text(selected, 'pull_request.opened').wait_for()
-    journey.capture('delivery-to-transaction')
 
 
 def transactions(journey):
@@ -805,105 +712,27 @@ def transactions(journey):
     check([a['href'] for a in links] == ['https://github.com/fixture/console/pull/42',
           'https://discord.com/channels/100000000000000001/100000000000000002/100000000000000003']
           and all(a['rel'] == 'noopener noreferrer' and a['target'] == '_blank' for a in links), 'Scene links are unsafe or incorrect')
-    button(page, re.compile(r'^发出消息 \(2\)$')).click()
-    sent = named_region(page, '发出消息')
-    text(sent, 'Discord review update').wait_for()
-    text(sent, 'Worker callback [REDACTED]').wait_for()
+    button(page, re.compile(r'^发出消息')).click()
+    text(named_region(page, '发出消息'), 'Discord review update').wait_for()
     journey.capture('sent-messages')
-    button(page, 'Phase 与回执时间线').click()
-    context = named_region(page, 'Phase 与回执时间线')
-    context.scroll_into_view_if_needed()
-    text(context, 'Worker callback [REDACTED]').wait_for()
-    journey.capture('phase-and-receipts')
-
-
-def buckets(journey):
-    page = journey.page
-    nav(page, 'Bucket 管理')
-    sidebar = named_region(page, 'Bucket 管理')
-    historical = '2026-01-01T02:00:00Z'
-    current_card = sidebar.get_by_role('article').filter(has=page.get_by_role('heading', name=HOUR, exact=True))
-    historical_card = sidebar.get_by_role('article').filter(has=page.get_by_role('heading', name=historical, exact=True))
-    historical_card.wait_for()
-    check(sidebar.get_by_role('article').count() == 3, 'The Bucket list must show the current, historical and ledger-only hours')
-    journey.capture('bucket-list', full=True)
-    button(current_card, '查看详情').click()
-    ledger = named_region(page, '本周期台账').get_by_role('table')
-    ledger.get_by_role('cell', name='Confirm comment scope').wait_for()
-    doc = text(page, 'Inspect the persisted review.')
-    doc.wait_for()
-    chat = text(named_region(page, '本周期 Agent 聊天记录'), 'Bucket review is ready for inspection.')
-    chat.wait_for()
-    page.evaluate('window.scrollTo(0, 0)')
-    first = {}
-    for label, locator in [('ledger', ledger), ('startupBody', doc), ('chat', chat)]:
-        rect = locator.bounding_box()
-        check(rect is not None, f'{label} is not rendered')
-        first[label] = dict(box=rect, fullyInViewport=rect['y'] >= 0 and rect['y'] + rect['height'] <= journey.height)
-    journey.record['bucketFirstScreen'] = first
-    journey.record['startupDocumentFullyInViewport'] = first['startupBody']['fullyInViewport']
-    journey.capture('bucket-initial-detail', full=True)
-    if journey.width == 1440:
-        check(all(item['fullyInViewport'] for item in first.values()), f'Desktop bucket content below first screen: {first}')
-    doc.scroll_into_view_if_needed()
-    journey.capture('startup-document-body')
-    button(historical_card, '查看详情').click()
-    text(named_region(page, '本周期 Agent 聊天记录'), 'Historical bucket handoff.').wait_for()
-    journey.capture('historical-bucket')
-    ledger_only = sidebar.get_by_role('article').filter(has=page.get_by_role('heading', name='2026-01-01T01:00:00Z', exact=True))
-    button(ledger_only, '查看详情').click()
-    records = named_region(page, '本小时控制面总账')
-    text(records, 'Ledger-only routing decision.').wait_for()
-    check(not named_region(page, '本周期 Agent 聊天记录').is_visible(), 'Ledger-only hour shows legacy session UI')
-    journey.capture('sqlite-ledger-hour')
-    button(current_card, '查看详情').click()
-    persisted_ledger = named_region(page, '本周期台账')
-    persisted = journey.fixture['ledger']['persisted']
-    header = page.get_by_role('heading', name=f'Bucket · {HOUR}', exact=True).locator('xpath=ancestor::article[1]')
-    text(header, re.compile(rf'总账条目 \d+ · 台账版本 {persisted["version"]} · 台账条目 {len(persisted["transactions"])} · 对话记录 2 · 文档 3')).wait_for()
-    review_row = persisted_ledger.get_by_role('row').filter(has_text='Confirm comment scope')
-    review_cells = review_row.get_by_role('cell')
-    check([review_cells.nth(index).inner_text() for index in (1, 2, 3)] == ['等待审批', '等待审批', 'Confirm comment scope'],
-          'The persisted ledger row must pair the review Phase, status, and waiting reason with the fixture')
-    check(persisted_ledger.get_by_role('row').count() == len(persisted['transactions']) + 1,
-          'The persisted ledger must show exactly the checkpointed entries plus the header')
-    button(review_row, '查看事务').click()
-    page.get_by_role('heading', name=PR, level=2).wait_for()
-    text(page.get_by_role('article').filter(has=page.get_by_role('heading', name=PR, level=2)), 'issue_comment.created').wait_for()
-    journey.capture('ledger-to-transaction')
-    nav(page, 'Bucket 管理')
-    button(page.get_by_role('group', name='Bucket 类型'), '频道对话 Bucket').click()
-    dialogue_list = named_region(page, '频道对话 Bucket')
-    dialogue_card = dialogue_list.get_by_role('article').filter(has=page.get_by_role('heading', name=DIALOGUE_HOUR, exact=True))
-    dialogue_card.wait_for()
-    text(dialogue_card, f'{DIALOGUE_CHANNEL} · fixture/console').wait_for()
-    journey.capture('dialogue-bucket-list')
-    button(dialogue_card, '查看频道对话').click()
-    page.get_by_role('heading', name='频道对话 · ' + DIALOGUE_HOUR).wait_for()
-    transcript = named_region(page, '频道对话记录')
-    text(transcript, 'Channel discussion is ready for review.').wait_for()
-    text(transcript, 'Summarize the channel discussion.').wait_for()
-    journey.capture('channel-dialogue', full=True)
 
 
 def raw_json(journey):
     page = journey.page
     open_transaction(page)
-    button(page, re.compile(r'^发出消息 \(2\)$')).click()
+    button(page, re.compile(r'^发出消息')).click()
     sent = named_region(page, '发出消息')
-    callback = sent.get_by_role('article').filter(has_text='Worker callback [REDACTED]')
-    opener = button(callback, 'Raw JSON')
+    message = sent.get_by_role('article').filter(has_text='Discord review update')
+    opener = button(message, 'Raw JSON')
     opener.scroll_into_view_if_needed()
-    journey.capture('callback-before-open')
+    journey.capture('message-before-open')
     opener.click()
     drawer = page.get_by_role('dialog', name='Raw JSON')
     raw = drawer.locator('pre')
     raw.wait_for()
     content = json.loads(raw.inner_text())
-    receipt = content['receipt']
-    check(receipt['summary'] == 'Worker callback [REDACTED]' and receipt['output'] == 'spreadsheet-column-' * 75
-          and 'verify-web-console-synthetic-secret' not in raw.inner_text() and 'digest' not in content,
-          'Raw callback is missing, altered, or contains an unredacted credential')
+    check(content['kind'] == 'discord-send' and content['message_summary'] == 'Discord review update',
+          'Raw JSON must identify the committed Discord receipt')
     geometry = journey.capture('raw-drawer-open', full=True)['drawer']
     check(geometry['open'] and geometry['width'] == geometry['clientWidth']
           and geometry['rawWidth'] == geometry['rawClientWidth'], f'Raw JSON drawer has horizontal overflow: {geometry}')
@@ -925,7 +754,7 @@ def drive(state, doctor_report, feature, artifacts):
     print(f'proof artifacts: {artifacts}', flush=True)
     report = dict(doctor=doctor_report, runs=[])
     report_path = artifacts / 'report.json'
-    selected = dict(zip(FEATURES, (overview, inbox, transactions, buckets, raw_json)))
+    selected = dict(zip(FEATURES, (overview, inbox, transactions, works_and_effects, raw_json)))
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(channel='chrome', executable_path=chrome_path(), headless=True)

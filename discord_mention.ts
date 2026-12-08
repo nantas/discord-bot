@@ -1,6 +1,6 @@
 import { ApplicationCommandType, Constants, Events, Routes, type Client, type RESTGetAPIChannelMessageResult } from "discord.js";
 import { fetchReply, isBotReplyTarget, replyTargetId, sendDiscordReply, stripBotMention, type FetchMessage, type ReplyMessage, type SendReplyPart } from "./discord_reply.ts";
-import type { DialogueInput } from "./dialogue_bucket.ts";
+import type { DialogueInput } from "./discord_dialogue.ts";
 
 type QuestionMessage = ReplyMessage & { guildId: string | null; mentionedUsers?: readonly { id: string; bot: boolean }[] };
 type QuestionChannel = { threadParentId?: string | null; sendPart: SendReplyPart };
@@ -8,7 +8,6 @@ type MentionOptions = {
   guildId: string;
   allowedReposAt(parentChannelId: string): readonly string[] | undefined;
   directChat: ReadonlySet<string>;
-  isDedicatedThread(thread: string, guild: string, parent: string): boolean;
   isMappedBotMessage?(channel: string, message: string): boolean;
   shutdown: AbortSignal;
   accept(input: DialogueInput): Promise<void> | undefined;
@@ -36,7 +35,7 @@ export function parseApprovalMention(text: string, botId: string) {
   return { decision: match[1] as "approve" | "reject" | "reply", approvalId: match[2], reason: match[3] };
 }
 
-export function createMentionHandler({ guildId, allowedReposAt, directChat, isDedicatedThread, isMappedBotMessage, shutdown,
+export function createMentionHandler({ guildId, allowedReposAt, directChat, isMappedBotMessage, shutdown,
   fetchMessage, accept, onApproval, onHumanGateReply }: MentionOptions & { fetchMessage: FetchMessage }) {
   return async (message: QuestionMessage, botId: string, channel: QuestionChannel) => {
     if (shutdown.aborted || message.guildId !== guildId || message.system || message.webhookId || message.author.bot || message.author.id === botId) return;
@@ -64,7 +63,8 @@ export function createMentionHandler({ guildId, allowedReposAt, directChat, isDe
     const text = withoutBot.trim();
     const anotherHuman = message.mentionedUsers?.some(({ id, bot }) => id !== botId && id !== message.author.id && !bot &&
       (message.content.includes("<@" + id + ">") || message.content.includes("<@!" + id + ">")));
-    const plain = !anotherHuman && (isThread ? isDedicatedThread(message.channelId, guildId, parent) : directChat.has(parent) && !text.startsWith("//"));
+    // Dedicated dialogue threads retired with the legacy Bucket runtime: only configured direct-chat parent channels accept plain text.
+    const plain = !anotherHuman && !isThread && directChat.has(parent) && !text.startsWith("//");
     const reference = replyTargetId(message);
     if (!mentioned && !plain) {
       if (!reference || reference === message.id) return;

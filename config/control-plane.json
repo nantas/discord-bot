@@ -1,6 +1,5 @@
 {
   "version": 1,
-  "bucketSchedule": { "timezone": "Asia/Shanghai", "boundaries": [0, 8, 12, 14, 16, 18, 20, 22] },
   "discordPresentation": {
     "mode": "channel",
     "timezone": "Asia/Shanghai",
@@ -8,7 +7,6 @@
     "hourlyThreads": { "enabled": false }
   },
   "webListener": { "host": "127.0.0.1", "port": 5432 },
-  "callbackListener": { "host": "127.0.0.1", "port": 5433 },
   "transaction": {
     "maxConcurrentTransactions": 2,
     "leaseSeconds": 60,

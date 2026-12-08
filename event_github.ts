@@ -1,9 +1,8 @@
-import type { ReviewReceipt } from "./event_store.ts";
 import { githubLogin, isSequence, jsonObject, validReleaseTag, type EventPointer } from "./relay/pointer.ts";
 import { isGitHubAuthorLogin, stableKey, type GitHubAuthor, type ObjectRef, type ReadObject, type Workflow } from "./event_router.ts";
 import { readIssueContractHash } from "./issue_contract.ts";
 
-export type ReadRecentGitHubObjects = (workflow: Workflow, source: "releases" | "issues", now: number,
+export type ReadRecentGitHubObjects = (workflow: Pick<Workflow, "repository">, source: "releases" | "issues", now: number,
   signal?: AbortSignal) => AsyncIterable<EventPointer>;
 
 const recentObjectWindowMs = 24 * 60 * 60 * 1_000;
@@ -122,7 +121,7 @@ function githubHttpError(message: string, response: Response) {
 }
 
 export function createGitHubPullRequestActivityReaders(fetchRepository: typeof fetch) {
-  async function readActivity(ref: ObjectRef, workflow: Workflow, id: number, kind: "review" | "inline" | "conversation", signal?: AbortSignal) {
+  async function readActivity(ref: ObjectRef, workflow: Pick<Workflow, "repository">, id: number, kind: "review" | "inline" | "conversation", signal?: AbortSignal) {
     const { number } = ref.object;
     const repo = workflow.repository;
     if (ref.object.kind !== "pull_request" || repo.toLowerCase() !== ref.repository.fullName.toLowerCase() ||
@@ -152,7 +151,7 @@ export function createGitHubPullRequestActivityReaders(fetchRepository: typeof f
   }
 
   return {
-    async readPullRequestReview(ref: ObjectRef, workflow: Workflow, reviewId: number, signal?: AbortSignal): Promise<PullRequestReview | undefined> {
+    async readPullRequestReview(ref: ObjectRef, workflow: Pick<Workflow, "repository">, reviewId: number, signal?: AbortSignal): Promise<PullRequestReview | undefined> {
       const activity = await readActivity(ref, workflow, reviewId, "review", signal);
       if (!activity) return;
       const { item, author, body, url } = activity;
@@ -160,7 +159,7 @@ export function createGitHubPullRequestActivityReaders(fetchRepository: typeof f
       return { reviewId, state: item.state, author, body, url: `${url}#pullrequestreview-${reviewId}`,
         submittedAt: typeof item.submitted_at === "string" ? item.submitted_at : undefined };
     },
-    async readPullRequestReviewComment(ref: ObjectRef, workflow: Workflow, commentId: number, signal?: AbortSignal): Promise<PullRequestReviewComment | undefined> {
+    async readPullRequestReviewComment(ref: ObjectRef, workflow: Pick<Workflow, "repository">, commentId: number, signal?: AbortSignal): Promise<PullRequestReviewComment | undefined> {
       const activity = await readActivity(ref, workflow, commentId, "inline", signal);
       if (!activity) return;
       const { item, author, body, url } = activity;
@@ -169,7 +168,7 @@ export function createGitHubPullRequestActivityReaders(fetchRepository: typeof f
       return { commentId, author, body, url: `${url}#discussion_r${commentId}`, pullRequestReviewId: reviewId ?? undefined,
         path: typeof item.path === "string" ? item.path : undefined };
     },
-    async readIssueComment(ref: ObjectRef, workflow: Workflow, commentId: number, signal?: AbortSignal): Promise<PullRequestComment | undefined> {
+    async readIssueComment(ref: ObjectRef, workflow: Pick<Workflow, "repository">, commentId: number, signal?: AbortSignal): Promise<PullRequestComment | undefined> {
       const activity = await readActivity(ref, workflow, commentId, "conversation", signal);
       if (!activity) return;
       const { author, body, url } = activity;
@@ -242,72 +241,6 @@ export function createGitHubApprovalReviewsReader(fetchRepository: typeof fetch)
         if (review) reviews.push(review);
       }
       if (!/;\s*rel="next"/.test(response.headers.get("link") ?? "")) return reviews;
-    }
-  };
-}
-
-export type ReadPublishedReview = (ref: ObjectRef, workflow: Workflow, headSha: string, reviewKey: string,
-  reviewId: number, signal?: AbortSignal) => Promise<boolean>;
-
-function isPublicationAuthor(review: Record<string, unknown>, headSha: string, isReviewAuthor: (login: string) => boolean) {
-  const user = jsonObject(review.user);
-  return review.commit_id === headSha && user?.type === "Bot" && typeof user.login === "string" && isReviewAuthor(user.login);
-}
-
-function hasReviewMarker(review: Record<string, unknown>, key: string) {
-  return typeof review.body === "string" && review.body.includes(`<!-- durable-review:${key} -->`);
-}
-
-export function createPublishedReviewReader(fetchRepository: typeof fetch, isReviewAuthor: (login: string) => boolean): ReadPublishedReview {
-  return async (ref, workflow, headSha, reviewKey, reviewId, signal) => {
-    const response = await fetchRepository(`https://api.github.com/repos/${workflow.repository}/pulls/${ref.object.number}/reviews/${reviewId}`, {
-      headers: { Accept: "application/vnd.github+json" },
-      signal: AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]),
-    });
-    if (!response.ok) {
-      await response.body?.cancel();
-      if (response.status === 404 || response.status === 410) return false;
-      throw githubHttpError(`github_review_read_${response.status}`, response);
-    }
-    const review = jsonObject(await response.json());
-    return review?.id === reviewId && ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"].includes(String(review.state)) &&
-      isPublicationAuthor(review, headSha, isReviewAuthor) && hasReviewMarker(review, reviewKey);
-  };
-}
-
-export type ReconcileReviewPublication = (ref: ObjectRef, workflow: Workflow, headSha: string, reviewKey: string,
-  signal?: AbortSignal) => Promise<ReviewReceipt | "absent" | "unknown">;
-
-export function createReviewPublicationReconciler(fetchRepository: typeof fetch, isReviewAuthor: (login: string) => boolean): ReconcileReviewPublication {
-  return async (ref, workflow, headSha, reviewKey, signal) => {
-    const path = `https://api.github.com/repos/${workflow.repository}/pulls/${ref.object.number}/reviews`;
-    const timeout = AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]);
-    let ambiguous = false;
-    for (let page = 1; ; page++) {
-      const response = await fetchRepository(`${path}?per_page=100&page=${page}`, {
-        headers: { Accept: "application/vnd.github+json" }, signal: timeout,
-      });
-      if (!response.ok) {
-        await response.body?.cancel();
-        return "unknown";
-      }
-      const items: unknown = await response.json();
-      if (!Array.isArray(items)) return "unknown";
-      for (const value of items) {
-        const review = jsonObject(value);
-        if (!review || !jsonObject(review.user) || typeof review.commit_id !== "string") {
-          ambiguous = true;
-          continue;
-        }
-        if (!isPublicationAuthor(review, headSha, isReviewAuthor)) continue;
-        const id = review.id;
-        if (hasReviewMarker(review, reviewKey) && ["APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"].includes(String(review.state)) &&
-          typeof id === "number" && Number.isSafeInteger(id) && id > 0 && typeof review.submitted_at === "string" &&
-          Number.isFinite(Date.parse(review.submitted_at))) return { reviewId: id };
-        ambiguous = true;
-      }
-      const link = response.headers.get("link");
-      if (!link || !/;\s*rel="next"/.test(link)) return ambiguous ? "unknown" : "absent";
     }
   };
 }

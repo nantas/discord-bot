@@ -1,5 +1,10 @@
 # 项目状态
 
+## Wave 6 切换交接
+
+[#106](https://github.com/nantas/discord-bot/issues/106) 将 `dwbonk-design` 的公有配置切到 v2。接入验证以候选提交中的 `AGENTS.md` 为输入。Web 控制台使用 Works 与 Effects 旅程验收。试运行数据库切换时清理退役账本和回调表。Pi Durable schema v3 备份与回退保护仍由 W1 的检查覆盖。部署状态以经批准 SHA 的发布记录为准。
+
+
 ## 当前状态
 
 [#95](https://github.com/nantas/discord-bot/issues/95) 已由 [PR #98](https://github.com/nantas/discord-bot/pull/98) 修复并关闭，合入 `origin/main` `ae00674`，该提交上 CI 为绿。修复内容是 `.github/workflows/verify.yml` 跑在 `ubuntu-latest`，避免托管 macOS arm64 runner 长时间抢不到机器而被取消。全部 7 个 `live-issue-create` 合成测试在 Linux CI 与本机 macOS 都跑。真正调用 `/usr/bin/sandbox-exec` 的 macOS Seatbelt 测试仍只在本地 L1 运行。`live-issue-create` 通过沙箱工作树测试替身与宿主 `wt` 解耦。`runLiveScenario` 的 catch 对 AssertionError、LiveReviewError 和普通 Error 保留脱敏后的首行（超时或中断仍用固定文案，空原因回退为通用失败）。历史容器测试 `deploy/deploy.test.ts` 改由 `npm run test:legacy-deploy` 单独运行，不再进入默认 `npm test`。

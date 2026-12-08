@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ApplicationCommandType, MessageReferenceType, MessageType } from "discord.js";
 import { createMentionHandler, messageStatePath, parseApprovalMention, removeLegacyAskCommand } from "./discord_mention.ts";
-import type { DialogueInput } from "./dialogue_bucket.ts";
+import type { DialogueInput } from "./discord_dialogue.ts";
 
 test("approval mention commands bind the mentioned bot and cap optional or required text", () => {
   const approvalId = "a".repeat(64);
@@ -41,9 +41,9 @@ const routes = [
   { name: "daily plain even with directChat", thread: "daily", direct: true },
   { name: "daily mention", thread: "daily", text: "<@!99> question", accepted: true },
   { name: "daily reply", thread: "daily", target: "bot", accepted: true },
-  { name: "dedicated plain", thread: "dedicated", accepted: true },
+  { name: "dedicated plain", thread: "dedicated" },
   { name: "dedicated plain ignores other human", thread: "dedicated", other: true },
-  { name: "dedicated // is conversation", thread: "dedicated", text: "// note", accepted: true },
+  { name: "dedicated // is conversation", thread: "dedicated", text: "// note" },
   { name: "unconfigured channel", outside: true, text: "<@99> question" },
   { name: "no user text", text: "<@99>" },
 ];
@@ -51,7 +51,7 @@ for (const route of routes) test("dialogue trigger: " + route.name, async () => 
   const actual = route.thread ?? (route.outside ? "outside" : parent);
   const seen: DialogueInput[] = [];
   const handler = createMentionHandler({ guildId, allowedReposAt: id => id === parent ? ["owner/project"] : undefined,
-    directChat: new Set(route.direct ? [parent] : []), isDedicatedThread: id => id === "dedicated",
+    directChat: new Set(route.direct ? [parent] : []),
     isMappedBotMessage: (_channel, id) => id === "card", shutdown: new AbortController().signal, onError: assert.fail,
     async fetchMessage(channelId, id) {
       assert.notEqual(id, "card", "a persisted exact card is authoritative without its Discord content");

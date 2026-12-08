@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
-import { redactBucketText } from "./bucket_entries.ts";
+import { redactSecretText } from "./text_redact.ts";
 import { deploymentPathsOverlap } from "./deployment_paths.ts";
 import { redactLocalPaths } from "./path_redaction.ts";
 
@@ -31,7 +31,7 @@ export function redactSelfOpsText(value: string, secrets: readonly string[]): st
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, hidden);
   // Bucket redaction covers credentials and assignments; home/volume paths are narrowed
   // beforehand so only the path token is replaced and neighbouring fields stay readable.
-  return redactLocalPaths(redactBucketText(seeded, secrets)
+  return redactLocalPaths(redactSecretText(seeded, secrets)
     .replace(plainPath, "[LOCAL PATH]")
     .replace(cliFlagAssignment, `$1$2${hidden}`)
     // Assignment rules re-match an already redacted value; collapse the doubled marker.
@@ -175,8 +175,8 @@ export async function collectSelfOpsDiagnostics(ports: SelfOpsPorts, options: {
 // Isolated worktree repair PR guardrails
 // ---------------------------------------------------------------------------
 
-const l2Sources = /^(prompts\/.*\.md|durable_runner[^/]*\.ts|durable_callbacks\.ts|durable_runtime\.ts|native_config\.ts|issue_contract\.ts|event_router\.ts|dialogue_dispatch\.ts|config\/workflows\/.*\.json)$/;
-const l3Sources = /^(web\/.*|durable_store\.ts|dialogue_bucket\.ts|bucket_schedule\.ts)$/;
+const l2Sources = /^(prompts\/.*\.md|durable_runner[^/]*\.ts|durable_runtime\.ts|native_config\.ts|issue_contract\.ts|event_(?:router|bus)\.ts|discord_dialogue\.ts|project_agent\.ts|semantic_tool_host\.ts|workflow_onboarding_runner\.ts|live_review_e2e\.ts|config\/workflows\/.*\.json)$/;
+const l3Sources = /^(web\/.*|durable_store\.ts|event_store\.ts|discord_dialogue\.ts|\.agents\/skills\/verify-web-console\/.*)$/;
 const l4Sources = /^(scripts\/self_deploy_helper\.mjs|\.agents\/skills\/discord-bot-domain\/scripts\/e2e-verify\.mjs|self_deploy\.ts|runtime_release\.ts|deployment_paths\.ts|self_ops\.ts)$/;
 
 /** Verification levels matched by the changed paths, per the repository routing matrix. */

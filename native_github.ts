@@ -326,6 +326,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     return pending;
   }
 
+  const repositories = new Set([...config.workflows.keys(), ...(config.v2Workflows?.keys() ?? [])]);
   let initialized = false;
   let permanentInitError: Error | undefined;
   let initializing: Promise<void> | undefined;
@@ -351,7 +352,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
           throw new ClassifiedGitHubError("GitHub App 身份验证失败", kind);
         }));
 
-        for (const repo of config.workflows.keys()) {
+        for (const repo of repositories) {
           const [executionInstallation, reviewInstallation] = await Promise.all([executionApp, reviewApp].map(async (app) => {
             let kind: FailureKind = "permanent";
             try {
@@ -402,7 +403,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     await ensureInitialized();
   }
 
-  const configuredRepos = new Set([...config.workflows.keys()].map((repo) => repo.toLowerCase()));
+  const configuredRepos = new Set([...repositories].map((repo) => repo.toLowerCase()));
 
   const fetchRepository: typeof fetch = async (input, options) => {
     const request = input instanceof Request ? input : undefined;

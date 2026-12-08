@@ -284,7 +284,6 @@ test("backlogged issues, inbox events, and native actions do not multiply reques
     const readObject = createGitHubObjectReader(ghFetch, undefined, true);
     const bus = new EventBus(dbPath, relay, workflows, {
       readObject,
-      dispatch: async () => {},
     }, () => now, 900);
     ghFetch.bindCooldownStore(bus.store.cooldownStore());
     cooldownStore.close();
@@ -295,17 +294,12 @@ test("backlogged issues, inbox events, and native actions do not multiply reques
       config,
       runner: { find: async () => "absent" } as never,
       readObject,
-      readRepositoryId: async () => repo.id,
       readReview: createGitHubReviewReader(ghFetch),
-      readPublishedReview: async () => false,
-      reconcileReviewPublication: async () => "absent",
       readLifecycle: async () => true,
-      readRelated: async () => false,
       presentation: {
         create: async () => ({ messageId: "m1" }),
         update: async () => {},
       } as never,
-      callbackUrl: "http://127.0.0.1:0",
       owner: "test",
       worktrees: {} as never,
     });
@@ -399,7 +393,7 @@ test("backlogged issues, inbox events, and native actions do not multiply reques
     stack.bus.store.db.prepare("SELECT count(*) AS count FROM event_issue_snapshots WHERE dueAt <= ?").get(now)?.count,
     0,
   );
-  assert.equal(stack.bus.store.db.prepare("SELECT count(*) AS count FROM event_routes").get()?.count, 3);
+  assert.equal(stack.bus.store.db.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE name = 'event_routes'").get()?.count, 0);
 
   // Verify 404/410 retirement semantics remain intact
   now += 300_000;

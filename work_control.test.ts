@@ -8,7 +8,7 @@ import { DurableStore } from "./durable_store.ts";
 import { EventBus } from "./event_bus.ts";
 import { routeEventV2 } from "./event_router.ts";
 import { EventStore } from "./event_store.ts";
-import { parseAnyWorkflowConfig, parseWorkflowConfigV2 } from "./native_config.ts";
+import { isWorkflowConfigV2, parseWorkflowConfigV2 } from "./native_config.ts";
 import { loadRolePrompt, renderRoleInstructions } from "./project_prompts.ts";
 import type { EventPointer } from "./relay/pointer.ts";
 import {
@@ -258,7 +258,8 @@ test("v2 workflow config, notice/agent routing, and role prompt rendering", asyn
   const wf = parseWorkflowConfigV2(v2Json);
   assert.equal(wf.version, 2);
   assert.equal(wf.repository, "owner/repo");
-  assert.equal(parseAnyWorkflowConfig(v2Json).version, 2);
+  assert.equal(isWorkflowConfigV2(v2Json), true);
+  assert.equal(parseWorkflowConfigV2(v2Json).version, 2);
 
   const issueReadyPointer: EventPointer = {
     deliveryId: "del-1",

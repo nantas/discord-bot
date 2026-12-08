@@ -1,9 +1,6 @@
-import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
-import { createBucketClock, type BucketSchedule } from "./bucket_schedule.ts";
-import { stableKey, type TransactionRef } from "./event_router.ts";
+import { redactSecretText, type SecretRedactionConfig } from "./text_redact.ts";
+import type { TransactionRef } from "./event_router.ts";
 import type { DurableStore } from "./durable_store.ts";
-import type { Handoff } from "./durable_handoff.ts";
-import type { RouteIntent } from "./event_store.ts";
 import { cleanEmptySlotArtifacts, shortenHexHashesForProse, truncateStructuredMarkdown } from "./human_text_guard.ts";
 
 export type ObjectMeta = { repository: string; kind: TransactionRef["object"]["kind"]; number: number; title: string | null; url: string };
@@ -11,7 +8,7 @@ export type NoticeDisposition = "decide" | "recover" | "action" | "fyi";
 export type NoticeLifecycle = "open" | "resolved" | "invalidated" | "superseded";
 export type HumanNotice = {
   kind: "approval" | "blocker" | "phase-handoff" | "notify"; object: ObjectMeta;
-  disposition: NoticeDisposition; lifecycle: NoticeLifecycle; badge: string; summary: string; handoff?: Handoff;
+  disposition: NoticeDisposition; lifecycle: NoticeLifecycle; badge: string; summary: string;
   transactionId?: string; approvalId?: string; handoffKey?: string; phase?: string; waitingReason?: string; approvalPreview?: string; requestSummary?: string;
   richConsult?: boolean; presentedBody?: string; synthetic?: boolean;
 };
@@ -21,41 +18,22 @@ export type PresentationSlot = {
   digest: string; update_count: number; format_version: "legacy" | "v2"; last_notice_json: string; created_at: number; updated_at: number
 };
 
-export function discordRequestTitle(title: string | null | undefined, action?: string): string {
-  const firstLine = title?.split(/\r\n|[\n\r\u2028\u2029]/).map(line => line.trim()).find(Boolean) ?? "";
-  const prefix = /^\[(CONSULT|REVIEW|EXEC|ISSUE_CREATE)\]\s*/.exec(firstLine);
-  const knownAction = action && /^(?:CONSULT|REVIEW|EXEC|ISSUE_CREATE)$/.test(action) ? action : undefined;
-  const label = knownAction ?? prefix?.[1];
-  const start = prefix?.[1] === label ? prefix?.[0].length ?? 0 : 0;
-  const normalized = firstLine.slice(start).replace(/\s+/g, " ").trim();
-  const sentence = /^(?:\d+\.\s+)?[^\r\n]*?(?=[。！？!?]|\.(?=\s|$)|$)/u.exec(normalized)?.[0].trimEnd() ?? "";
-  const points = Array.from(sentence);
-  const short = points.length > 48 ? `${points.slice(0, 47).join("")}…` : points.join("");
-  return [label && `[${label}]`, short].filter(Boolean).join(" ");
-}
-
-export function objectMeta(ref: TransactionRef, title?: string | null, action?: string): ObjectMeta {
+export function objectMeta(ref: TransactionRef, title?: string | null): ObjectMeta {
   const { kind, number } = ref.object;
   const repository = ref.repository.fullName;
-  const url = ref.object.kind === "discord_request" ? ref.object.sourceMessageUrl
-    : `https://github.com/${repository}/${kind === "issue" ? "issues" : "pull"}/${number}`;
-  return { repository, kind, number, title: kind === "discord_request" ? discordRequestTitle(title, action) || null : title ?? null, url };
+  const url = `https://github.com/${repository}/${kind === "issue" ? "issues" : "pull"}/${number}`;
+  return { repository, kind, number, title: title ?? null, url };
 }
 
 export function objectLabel(object: ObjectMeta) {
   const repo = object.repository.split("/").at(-1);
-  return object.kind === "discord_request" ? `${repo} · Discord` : `${repo}#${object.number}`;
+  return `${repo}#${object.number}`;
 }
 
-export function noticeDisposition(kind: HumanNotice["kind"], handoff?: Handoff, phase?: string): Pick<HumanNotice, "badge" | "disposition"> {
+export function noticeDisposition(kind: HumanNotice["kind"], phase?: string): Pick<HumanNotice, "badge" | "disposition"> {
   if (phase === consultFailurePhase) return { disposition: "fyi", badge: consultFailureBadge };
   if (kind === "approval") return { disposition: "decide", badge: "需你拍板" };
   if (kind === "blocker") return { disposition: "recover", badge: "阻塞待恢复" };
-  if (kind === "phase-handoff") {
-    if (handoff?.blockedBy?.length) return { disposition: "fyi", badge: "已暂缓 · 前置未结案" };
-    if (handoff?.intent === "deferred") return { disposition: "fyi", badge: "已暂缓" };
-    if (handoff?.intent === "action") return { disposition: "action", badge: "待你实操" };
-  }
   return { disposition: "fyi", badge: "仅知会" };
 }
 
@@ -73,6 +51,7 @@ const reasons: Record<string, string> = {
   runner_blocked: "后台处理进程持续阻塞，事务已暂停。查看技术详情确认卡住的位置，再恢复。",
   runner_progress_timeout: "后台处理进程长时间没有新进展，事务已暂停。确认它是否仍在工作，再恢复或取消。",
   operator_cancelled: "操作员已取消本次事务。",
+  legacy_runtime_retired: "旧版事务运行态已在 v2 切换时退役，本次事务已结束。需要继续时请在频道重新发起工作。",
   missing_checkpoint: "缺少恢复检查点。请核实已完成的操作并补齐恢复依据。",
   dispatch_object_changed: "派发依据已变化。请在 GitHub 核对当前对象与原事务范围。",
   dispatch_object_unavailable: "无法读取派发对象。请检查对象是否可访问及仓库权限。",
@@ -130,16 +109,14 @@ export function conciseText(value: string, max = 340) {
     .filter(line => line.trim() && !/^\s*(?:```|\$ |(?:git|gh|npm|node|uv|python3?|curl|hc)\s)/.test(line)).join(" "));
   return truncateStructuredMarkdown(prose, max, "…") || plainText(withoutHashes, max) || plainText(value, max);
 }
-export function sanitizeControlPlaneText(value: string, secrets: ReturnType<BucketSecrets>) {
-  return redactBucketText(value, secrets);
+export function sanitizeControlPlaneText(value: string, secrets: ReturnType<SecretRedactionConfig>) {
+  return redactSecretText(value, secrets);
 }
 export function noticeSummary(notice: HumanNotice) {
   const { repository, kind, number } = notice.object;
-  const label = kind === "discord_request" ? `${repository} · Discord` : `${repository}#${number}`;
-  const title = [label, kind === "discord_request" ? discordRequestTitle(notice.object.title) : plainText(notice.object.title ?? "", 140)].filter(Boolean).join(" ");
-  const body = notice.kind === "blocker" && notice.handoffKey
-    ? [...new Set([notice.summary, notice.handoff?.headline, notice.handoff?.summary])].filter((line): line is string => !!line).map(line => conciseText(line)).join("\n")
-    : conciseText(notice.handoff?.headline ?? notice.summary);
+  const label = `${repository}#${number}`;
+  const title = [label, plainText(notice.object.title ?? "", 140)].filter(Boolean).join(" ");
+  const body = conciseText(notice.summary);
   return `${notice.badge} · ${title}\n${body}`;
 }
 type UnfinishedTransaction = {
@@ -157,7 +134,7 @@ export function unfinishedTransactions(store: DurableStore, repos: readonly stri
 const needsHuman = ({ status }: UnfinishedTransaction) => status === "waiting-human" || status === "waiting-approval";
 
 function rolloverMessage(label: string, rows: UnfinishedTransaction[], credentials: readonly string[]) {
-  const display = (value: string, length: number) => plainText(redactBucketText(value, credentials), length);
+  const display = (value: string, length: number) => plainText(redactSecretText(value, credentials), length);
   const human = rows.filter(needsHuman).sort((left, right) => left.status === right.status ? 0 : left.status === "waiting-human" ? -1 : 1);
   const lead = human.length ? `${human.length} 项事务需要人工处理。` : "当前无需人工处理。";
   const lines = [lead, `-# ${label} · 未完成事务 ${rows.length}`];
@@ -166,7 +143,7 @@ function rolloverMessage(label: string, rows: UnfinishedTransaction[], credentia
     if (row.waitingReason) {
       const reason = waitingReasonLabel(row.waitingReason) ?? (/^[a-z_]+(?::|$)/.test(row.waitingReason)
         ? "请在待办中查看原因。" : row.waitingReason);
-      lines.push(`  ${truncateStructuredMarkdown(redactBucketText(reason, credentials), 120, "…")}`);
+      lines.push(`  ${truncateStructuredMarkdown(redactSecretText(reason, credentials), 120, "…")}`);
     }
   }
   if (human.length > 6) lines.push(`另有 ${human.length - 6} 项等待人工或审批。`);
@@ -178,79 +155,4 @@ function rolloverMessage(label: string, rows: UnfinishedTransaction[], credentia
   });
   if (overview.length) lines.push("", "**运行概况**", overview.join(" · "));
   return lines.join("\n");
-}
-
-type RolloverPort = {
-  find(channel: string, marker: string, since: number, signal: AbortSignal): Promise<string | undefined>;
-  send(channel: string, content: string, nonce: string, signal: AbortSignal): Promise<string>;
-};
-
-export function createBucketRollover({ store, schedule, channels, sweep, port, secrets, onError }: {
-  store: DurableStore; schedule?: BucketSchedule; channels: ReadonlyMap<string, { repos: readonly string[] }>;
-  sweep(signal: AbortSignal): Promise<void>; port: RolloverPort; secrets: BucketSecrets; onError(error: unknown): void;
-}) {
-  const clock = createBucketClock(schedule);
-  const db = store.events.db;
-  let sweptWindow: string | undefined;
-  let inFlight: Promise<void> | undefined;
-
-  async function remind(channel: string, repos: readonly string[], window: string, label: string, signal: AbortSignal) {
-    const credentials = secrets();
-    if (!credentials) return;
-    const scope = stableKey("bucket-reminder-scope", JSON.stringify([...repos].sort()));
-    const receipt = store.events.atomic(() => {
-      const read = db.prepare("SELECT scope, body, attempted_at, message_id FROM bucket_channel_reminders WHERE channel_id = ? AND window_start = ?");
-      const existing = read.get(channel, window);
-      if (existing) return existing;
-      const rows = unfinishedTransactions(store, repos);
-      const fingerprint = stableKey("unfinished-transactions", JSON.stringify(rows.map(row => [row.transactionId, row.stalledSince,
-        row.stallReason, row.queueBlockReason, row.status.startsWith("waiting-") ? [row.status, row.waitingReason] : null])));
-      const prior = db.prepare(`SELECT fingerprint FROM bucket_channel_reminders WHERE channel_id = ? AND window_start < ?
-        AND message_id IS NOT NULL ORDER BY window_start DESC LIMIT 1`).get(channel, window);
-      const shouldSend = rows.length > 0 && (rows.some(needsHuman) || !prior || prior.fingerprint !== fingerprint);
-      const body = shouldSend ? redactBucketText(rolloverMessage(label, rows, credentials), credentials) : null;
-      db.prepare("INSERT INTO bucket_channel_reminders (channel_id, window_start, scope, fingerprint, body) VALUES (?, ?, ?, ?, ?)")
-        .run(channel, window, scope, fingerprint, body);
-      return read.get(channel, window)!;
-    });
-    if (receipt.scope !== scope || typeof receipt.body !== "string" || receipt.message_id !== null) return;
-    const nonce = stableKey("bucket-channel-reminder", channel, window).slice(0, 24);
-    const marker = `b:${nonce}`;
-    const found = typeof receipt.attempted_at === "number" ? await port.find(channel, marker, receipt.attempted_at, signal) : undefined;
-    signal.throwIfAborted();
-    if (!found) db.prepare("UPDATE bucket_channel_reminders SET attempted_at = coalesce(attempted_at, ?) WHERE channel_id = ? AND window_start = ?")
-      .run(store.now(), channel, window);
-    const body = redactBucketText(receipt.body, credentials);
-    const messageId = found ?? await port.send(channel, `${truncateStructuredMarkdown(body, 1900, "\n……（其余事务已省略，用 `/inbox` 查看全部）")}\n-# ${marker}`, nonce, signal);
-    db.prepare("UPDATE bucket_channel_reminders SET message_id = ?, body = NULL WHERE channel_id = ? AND window_start = ?")
-      .run(messageId, channel, window);
-  }
-
-  async function run(signal: AbortSignal) {
-    if (signal.aborted) return;
-    const now = store.now();
-    const window = clock.bucketWindowStart(now);
-    if (sweptWindow !== window) {
-      await sweep(signal);
-      if (signal.aborted) return;
-      sweptWindow = window;
-    }
-    const label = clock.label(now);
-    for (const [channel, { repos }] of channels) {
-      if (signal.aborted) return;
-      try { await remind(channel, repos, window, label, AbortSignal.any([signal, AbortSignal.timeout(30_000)])); }
-      catch (error) { if (!signal.aborted) onError(error); }
-    }
-  }
-
-  return (signal: AbortSignal) => inFlight ??= run(signal).finally(() => { inFlight = undefined; });
-}
-
-export function notifySummary(intent: RouteIntent): string | null {
-  const { name, action } = intent.event;
-  if (name === "issue_comment" && action === "edited") return null;
-  if (name === "issues" && ["field_added", "field_removed", "field_updated", "edited"].includes(action)) return intent.changeSummary?.trim() || null;
-  const actions: Record<string, string> = { opened: "已创建", closed: "已关闭", reopened: "已重新打开", labeled: "已添加标签", unlabeled: "已移除标签", synchronize: "已更新提交", changed: "状态已变更", status_changed: "状态已变更", created: "已新增", submitted: "已提交" };
-  const object = name === "issue_comment" ? "评论" : name === "pull_request_review" ? "审查意见" : intent.state.kind === "issue" ? "议题" : "拉取请求";
-  return `${object}${actions[action] ?? `有更新（${action}）`}`;
 }

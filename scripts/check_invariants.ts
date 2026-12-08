@@ -123,7 +123,7 @@ const featureDocs = {
   overview: "overview-timeline",
   inbox: "inbox-deliveries",
   transactions: "transactions-scene",
-  buckets: "hourly-buckets",
+  works_and_effects: "works-and-effects",
   raw_json: "raw-json-and-layout",
 };
 const requiredFingerprint = [

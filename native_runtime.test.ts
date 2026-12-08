@@ -167,7 +167,7 @@ test("runtime schemas are the documented Draft 2020-12 schemas", () => {
   const blocks = [...readFileSync(workflowSchema, "utf8").matchAll(/```json\n([\s\S]+?)\n```/g)]
     .map(([, body]) => JSON.parse(body)).filter(block => Object.hasOwn(block, "$schema"));
   assert.equal(blocks.length, 3);
-  for (const [index, layer] of ["instance", "control-plane", "workflow"].entries()) {
+  for (const [index, layer] of ["instance", "control-plane", "workflow.v2"].entries()) {
     const url = new URL(`./config/schema/${layer}.schema.json`, import.meta.url);
     assert.deepEqual(JSON.parse(readFileSync(url, "utf8")), blocks[index]);
   }
@@ -212,24 +212,18 @@ test("object reconciliation defaults to 900 seconds and validates an explicit in
   }
 });
 
-test("lifecycle settings retain legacy UTC hours and default new configurations to Beijing windows", context => {
+test("retired scheduler settings are inert while lifecycle bounds still apply", context => {
   const f = fixture(context);
   const loaded = readNativeConfig(f.path).global;
-  assert.equal(loaded.bucketSeconds, 3600);
-  assert.deepEqual(loaded.bucketSchedule, { timezone: "UTC", boundaries: [...Array(24).keys()] });
-  const { bucketSeconds: _legacy, ...withoutLegacy } = f.global;
-  writeFileSync(f.globalPath, JSON.stringify(withoutLegacy));
-  assert.deepEqual(readNativeConfig(f.path).global.bucketSchedule, { timezone: "Asia/Shanghai", boundaries: [0, 8, 12, 14, 16, 18, 20, 22] });
+  assert.equal(loaded.bucketSeconds, undefined);
+  assert.equal(loaded.bucketSchedule, undefined);
+  assert.equal(loaded.callbackListener, undefined);
   assert.deepEqual(loaded.transaction, { ...f.global.transaction, unclosedTurnGraceSeconds: 60, blockedGraceSeconds: 30,
     errorGraceSeconds: 15, progressTimeoutSeconds: 3600, queueAgingSeconds: 900 });
-  const write = (transaction: object, bucketSchedule: object) => writeFileSync(f.globalPath, JSON.stringify({ ...f.global, transaction, bucketSchedule }));
-  const schedule = { timezone: "Europe/London", boundaries: [0, 12] };
-  write({ ...f.global.transaction, blockedGraceSeconds: 20 }, schedule);
+  const write = (transaction: object) => writeFileSync(f.globalPath, JSON.stringify({ ...f.global, transaction }));
+  write({ ...f.global.transaction, blockedGraceSeconds: 20 });
   assert.equal(readNativeConfig(f.path).global.transaction.blockedGraceSeconds, 20);
-  assert.deepEqual(readNativeConfig(f.path).global.bucketSchedule, schedule);
-  write(f.global.transaction, { ...schedule, boundaries: [12, 0] });
-  assert.throws(() => readNativeConfig(f.path), /bucketSchedule\.boundaries/);
-  write({ ...f.global.transaction, queueAgingSeconds: 0 }, schedule);
+  write({ ...f.global.transaction, queueAgingSeconds: 0 });
   assert.throws(() => readNativeConfig(f.path), /queueAgingSeconds/);
 });
 
@@ -279,20 +273,16 @@ test("validates optional Git short branch names when loading workflow configurat
   }
 });
 
-test("bot protocol path requires a safe repository-relative path and remote base branch", (context) => {
+test("the retired botProtocolPath key is rejected", (context) => {
   const f = fixture(context);
-  const path = ".agents/skills/repo-domain/bot-protocol.md";
   const read = (values: object) => {
     writeFileSync(f.workflowPath, JSON.stringify({ ...f.workflow, ...values }));
     return readNativeConfig(f.path).workflows.get(repo)!;
   };
-  assert.equal(read({ botProtocolPath: path, baseBranch: "dev" }).botProtocolPath, path);
-  assert.throws(() => read({ botProtocolPath: path }), /baseBranch|botProtocolPath/);
-  for (const botProtocolPath of ["", "/proto", "./proto", "nested/../proto", "nested//proto", "nested/proto/", "nested\\proto", "C:/proto", "proto\u0085", "proto\n"]) {
-    assert.throws(() => read({ botProtocolPath, baseBranch: "dev" }), /botProtocolPath/, JSON.stringify(botProtocolPath));
+  for (const values of [{ botProtocolPath: ".agents/skills/repo-domain/bot-protocol.md", baseBranch: "dev" }, { botProtocolPath: "" }]) {
+    assert.throws(() => read(values), /未知的配置字段/);
   }
 });
-
 test("issue targets default to the canonical workflow repository and preserve an explicit empty allowlist", (context) => {
   const f = fixture(context);
   const read = (allowedIssueTargetRepos?: unknown) => {
@@ -370,10 +360,8 @@ test("rejects dangling or conflicting identities, repositories, channels, approv
   }
   check({ discordChannel: "absent" }, /未登记的 Discord/);
   check({ approval: { ...f.workflow.approval, approverGroup: "absent" } }, /未登记的审批组/);
-  check({ issue: { ...f.workflow.issue, overrides: [...f.workflow.issue.overrides, ...f.workflow.issue.overrides] } }, /唯一的有效矩阵坐标/);
+  check({ issue: { ...f.workflow.issue, overrides: [...f.workflow.issue.overrides, ...f.workflow.issue.overrides] } }, /唯一的有效标签与阶段/);
   check({ issue: { ...f.workflow.issue, primaryLabelPattern: "[" } }, /正则无效/);
-  check({ issue: { ...f.workflow.issue, matrix: { "type:task": { empty: "NOTIFY" } } } }, /覆盖完整 stageKeys/);
-  check({ issue: { ...f.workflow.issue, fallback: { empty: "CONSULT", extra: "NOTIFY" } } }, /覆盖完整 stageKeys/);
   f.save();
   const duplicate = join(f.directory, "duplicate.json");
   writeFileSync(duplicate, JSON.stringify({ ...f.workflow, repository: repo }));
@@ -391,7 +379,6 @@ test("checks listener bounds, IANA time zone, heartbeat and positive timeout bou
     [{ webListener: { host: "127.0.0.1", port: 1023 } }, /webListener.port/],
     [{ webListener: { host: "127.0.0.1", port: 65536 } }, /webListener.port/],
     [{ webListener: { host: "0.0.0.0", port: 5432 } }, /webListener.host/],
-    [{ webListener: f.global.callbackListener }, /端口 必须不同/],
     [{ discordPresentation: { ...f.global.discordPresentation, timezone: "+01:00" } }, /IANA/],
     [{ discordPresentation: { ...f.global.discordPresentation, timezone: "Asia/Nonexistent" } }, /IANA/],
     [{ transaction: { ...f.global.transaction, leaseSeconds: 10 } }, /心跳间隔必须小于租期/],
@@ -674,8 +661,12 @@ else if (args[0] === 'step') {
           assert.equal(body.enforce_nonce, true);
           assert.equal(body.flags, MessageFlags.SuppressEmbeds);
           assert.deepEqual(body.allowed_mentions, {parse:[]});
-          assert.ok(body.content.includes('https://github.com/owner/project/pull/1#pullrequestreview-9'));
           assert.ok(body.content.includes('external-contributor'));
+          if (body.content.includes('打开了 PR')) {
+            assert.ok(body.content.includes('https://github.com/owner/project/pull/1'));
+            return { id: 'fake-pr-open' };
+          }
+          assert.ok(body.content.includes('https://github.com/owner/project/pull/1#pullrequestreview-9'));
           setTimeout(() => console.log('fake external PR activity sent'), 100);
           return { id: 'fake-external-review' };
         }
@@ -827,46 +818,43 @@ test("native GitHub shares the scoped token across repository casing and mints w
   assert.equal(result.stdout.trim(), "fake GitHub token request");
 });
 
-test("native process ACKs the relay page and hands a frozen REVIEW intent to the durable transaction store", async (context) => {
+test("native process ACKs the relay page and stores the verified pointer without a legacy dispatch", async (context) => {
   const f = fixture(context);
   const { args, options } = await childFixture(f);
   const result = await runUntil(args, options("relay"), "fake PR read complete", "SIGTERM");
   assert.equal(result.code, 0, result.stderr);
   using db = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
   assert.deepEqual({ ...db.prepare("SELECT persisted, acknowledged FROM event_cursor").get() }, { persisted: 1, acknowledged: 1 });
-  const route = db.prepare("SELECT status, requestId, payload, review_dispatched FROM event_routes").get()!;
-  assert.equal(route.status, "complete");
-  assert.equal(route.review_dispatched, 1);
-  const tx = db.prepare("SELECT transactionId, requestId, envelope FROM transactions").get()!;
-  assert.equal(tx.requestId, route.requestId);
-  const envelope = JSON.parse(tx.envelope as string);
-  assert.deepEqual(envelope, JSON.parse(route.payload as string).envelope);
-  assert.equal(db.prepare("SELECT transactionId FROM active_ledger").get()!.transactionId, tx.transactionId);
-  assert.deepEqual(envelope.object, { kind: "pull_request", number: 1, headSha: "a".repeat(40) });
-  assert.equal(envelope.action, "REVIEW");
-  assert.equal(envelope.role, "review");
+  const state = JSON.parse(db.prepare("SELECT state FROM event_inbox WHERE sequence = 1").get()!.state as string);
+  assert.equal(state.kind, "pull_request");
+  assert.equal(state.headSha, "a".repeat(40));
+  assert.equal(db.prepare("SELECT count(*) AS count FROM transactions").get()?.count, 0);
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'event_routes'").get(), undefined);
 });
 
-test("native process broadcasts one external review, ignores push, and routes PR opening to REVIEW", async context => {
+test("native process broadcasts one external review, ignores push and keeps PR opening in the feed", async context => {
   const f = fixture(context);
   const { args, options } = await childFixture(f);
   const result = await runUntil(args, options("pr-feed"), "fake external PR activity sent", "SIGTERM");
   assert.equal(result.code, 0, result.stderr);
   using events = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
   assert.equal(events.prepare("SELECT status FROM event_inbox WHERE sequence = 1").get()?.status, "ignored");
-  assert.equal(events.prepare("SELECT count(*) AS count FROM transactions WHERE json_extract(envelope, '$.action') = 'REVIEW'").get()?.count, 1);
+  assert.equal(events.prepare("SELECT count(*) AS count FROM transactions").get()?.count, 0);
   using feed = new DatabaseSync(join(f.stateDir, `github-discord.${channel}.sqlite3`), { readOnly: true });
-  assert.equal(feed.prepare("SELECT count(*) AS count FROM seen").get()?.count, 1);
+  assert.equal(feed.prepare("SELECT count(*) AS count FROM seen").get()?.count, 2);
   assert.equal(feed.prepare("SELECT count(*) AS count FROM pending_announcements").get()?.count, 0);
 });
 
-test("native process routes a verified unmatched issue to Discord with a stable nonce", async (context) => {
+test("native process routes a v2 notice to Discord with a stable nonce", async (context) => {
   const f = fixture(context);
+  writeFileSync(f.workflowPath, JSON.stringify({ version: 2, repository: f.workflow.repository, repoRoot: f.workflow.repoRoot,
+    discordChannel: f.workflow.discordChannel, approval: f.workflow.approval, serviceIdentity: { actorId: "fixture", githubApp: "executor" },
+    routing: { defaultRoute: "notice" }, stageSource: f.workflow.issue.stageSource }));
   const { args, options } = await childFixture(f);
   const result = await runUntil(args, options("notify"), "fake event notification complete", "SIGTERM");
   assert.equal(result.code, 0, result.stderr);
   using db = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
-  assert.deepEqual({ ...db.prepare("SELECT action, status FROM event_routes").get() }, { action: "NOTIFY", status: "complete" });
+  assert.equal(db.prepare("SELECT status FROM event_inbox WHERE sequence = 1").get()?.status, "processed");
   assert.equal(db.prepare("SELECT count(*) AS count FROM transactions").get()?.count, 0);
   assert.doesNotMatch(result.stdout, /unexpected Events API polling/);
 });

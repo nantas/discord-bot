@@ -30,7 +30,7 @@ description: Discord Bot 仓库的任务绑定、权限门禁和验收入口。�
 | 层级 | 必须取得的证据 |
 | --- | --- |
 | L1 确定性本地门禁 | `npm run typecheck && npm run check && npm test`。`issue_contract_diff.test.ts` 将同一组工单与建单草案交给本仓契约实现和目标仓 `ticket.py` 比对。缺少目标仓 oracle 时，涉及双仓契约的门禁证据仍待完成。`npm run check` 通过 `python3` 解析浏览器驱动源码。 |
-| L2 零外部副作用的真实 `pi` E2E | 运行 `e2e-verify.mjs preflight`，再按改动运行 `live-review`、`live-consult`、`live-exec` 或 `live-issue-create`（分别用 `--decision approve` 和 `--decision reject`）。用 `--target-repo <path>` 和 `--target-ref <ref>` 选目标仓与候选提交。记录解析出的目标 SHA、模型、回调及场景收据和沙箱清理结果。 [执行命令](playbooks/e2e-onboarding-verify.md#合并前验收与上线) |
+| L2 真实 `pi` 接入验证 | 运行 `e2e-verify.mjs preflight`，再按改动运行 `live-review`、`live-consult`、`live-exec` 或 `live-issue-create`。用 `--target-repo <path>` 和 `--target-ref <ref>` 选仓与提交。记录目标 SHA、模型、Pi CLI 探针和 Pi Durable 工作证据。审批与写入分支由 `isolated` 的合成门禁测试覆盖。 [执行命令](playbooks/e2e-onboarding-verify.md) |
 | L3 真实 Chrome Web 控制台门禁 | 依次运行 `.agents/skills/verify-web-console/scripts/verify-web-console` 的 `launch`、`doctor`、`drive --feature all`、`cleanup`。驱动自动通过 `uv` 补齐 Playwright 环境。保存全量旅程的浏览器证据，失败后也执行 `cleanup`。 [浏览器验证](../verify-web-console/SKILL.md) |
 | L4 受控上线与强对账 | 非回滚发布必须传 `rollout --expected-sha <sha>`，获 E 类授权后以同一完整 SHA 加 `--apply`。运行 `health` 与 `audit`，核对新 PID 和实际发布 SHA。用 `observe --expect-* --strict` 按源消息对账审批、副作用和呈现，期望链缺失、频道漂移或运行器异常退出均返回非零。 [受控上线](playbooks/durable-agent-ops.md#受控上线与服务重启) · [强对账命令](playbooks/e2e-onboarding-verify.md#验收证据与合入后收尾) |
 
@@ -44,7 +44,7 @@ description: Discord Bot 仓库的任务绑定、权限门禁和验收入口。�
 | --- | --- |
 | `prompts/*.md`、`durable_runner*.ts`、`durable_callbacks.ts`、`durable_runtime.ts`、`native_config.ts` | L1 + 对应的 L2 真实 `pi` 场景。 |
 | `issue_contract.ts`、`event_router.ts`、`dialogue_dispatch.ts`、`config/workflows/*.json` | L1（含 `issue_contract_diff.test.ts`）+ 受影响工作流的 L2 场景。 |
-| `web/` 或 Web 读模型及投影文件 `durable_store.ts`、`dialogue_bucket.ts`、`bucket_schedule.ts` | 同步 `verify-web-console` 夹具、特征图和 Doctor 指纹，完成 L3 真实 Chrome 全量验收。`npm run check` 核对地图与指纹清单。 |
+| `web/` 或 Web 读模型及投影文件 `durable_store.ts`、`event_store.ts`、`discord_dialogue.ts` | 同步 `verify-web-console` 夹具、特征图和 Doctor 指纹，完成 L3 真实 Chrome 全量验收。`npm run check` 核对地图与指纹清单。 |
 | 部署、运维脚本变更或准备交付真人测试 | L4 `rollout --expected-sha <sha>`、`health`、`audit` 和带预期的强对账 `observe`。 |
 
 ### PR 门禁与验证技能维护

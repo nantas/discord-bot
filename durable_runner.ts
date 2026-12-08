@@ -5,8 +5,7 @@ import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { stableKey, type Workflow } from "./event_router.ts";
-import { redactBucketText, truncateUtf8, type BucketSecrets } from "./bucket_entries.ts";
-import { projectHandoffContext } from "./durable_handoff.ts";
+import { redactSecretText, truncateUtf8, type SecretRedactionConfig } from "./text_redact.ts";
 import type { HcTurnStatus, RunnerObservation } from "./durable_lifecycle.ts";
 import { isLocalTerminalAddress, listLocalHerdrInventory, localTerminalOccupiesWorkspace,
   type LocalInventoryResult, type LocalTerminal } from "./herdr_inventory.ts";
@@ -15,20 +14,10 @@ import type { DurableStore, Transaction } from "./durable_store.ts";
 export type RunnerProbe = "live" | "offline" | "exited" | "session-unrecoverable" | "unavailable" | "unknown" | { exitCode: number };
 export type RunnerStart = { terminal: string; createdMs?: number } | "unavailable" | "unknown";
 export type RunnerLaunch = {
-  tx: Transaction; workflow: Workflow; name: string; resume: boolean; token: string; callbackUrl: string; heartbeatSeconds: number;
+  tx: Transaction; workflow: Workflow; name: string; resume: boolean;
   ghProfile: string; secretNames: readonly string[]; model?: string;
-  parentHandoff?: ReturnType<typeof parentHandoffContext>;
 };
 
-export function parentHandoffContext(store: DurableStore, transactionId: string | undefined, secrets: BucketSecrets) {
-  const parent = transactionId && store.transaction(transactionId);
-  if (!parent) return;
-  const item = store.phaseHandoff(parent.transactionId);
-  const credentials = secrets();
-  const handoff = projectHandoffContext(item?.handoff ?? { summary: parent.summary }, credentials);
-  return { transactionId: parent.transactionId, repository: parent.ref.repository.fullName, status: item?.status ?? parent.status,
-    phase: truncateUtf8(redactBucketText(item?.phase ?? parent.phase, credentials), 300), ...handoff };
-}
 export type RunnerCleanupTarget = { terminal: string; terminalName: string | null; terminalCreatedMs: number | null; workspace: string };
 export type RunnerCleanupObservation = { state: "live" | "finished"; name?: string; createdMs?: number };
 type RunnerCleanupOptions = { signal?: AbortSignal; authorize?: (observed: RunnerCleanupObservation) => boolean };
@@ -43,12 +32,11 @@ export interface DurableRunner {
   listInventory?(signal?: AbortSignal): Promise<RunnerInventory>;
   inspectFromInventory?(tx: Transaction, snapshot: RunnerInventory): RunnerObservation;
   findFromInventory?(name: string, snapshot: RunnerInventory, workspace?: string): RunnerStart | "absent";
-  readTail?(terminal: string, signal?: AbortSignal, secrets?: ReturnType<BucketSecrets>): Promise<string | undefined>;
+  readTail?(terminal: string, signal?: AbortSignal, secrets?: ReturnType<SecretRedactionConfig>): Promise<string | undefined>;
   sessionExists(tx: Transaction): Promise<boolean>;
   find(name: string, signal?: AbortSignal, cleanupWorkspace?: string): Promise<RunnerStart | "absent">;
   retireLaunchReceipt?(name: string | null): void;
   start(input: RunnerLaunch, signal?: AbortSignal): Promise<RunnerStart>;
-  send(terminal: string, message: string, signal?: AbortSignal): Promise<void>;
 }
 
 const exec = promisify(execFile);
@@ -233,7 +221,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
           env: { ...process.env, PATH: runnerPath().join(delimiter) },
         });
         const cleaned = stdout.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\p{Cc}\p{Cf}]/gu, c => c === "\n" || c === "\t" ? c : "");
-        const text = redactBucketText(cleaned, secrets).trim().split("\n").slice(-12).join("\n");
+        const text = redactSecretText(cleaned, secrets).trim().split("\n").slice(-12).join("\n");
         return truncateUtf8(text.slice(-2000), 4000) || undefined;
       } catch { return undefined; }
     },
@@ -314,7 +302,7 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       unlinkReceipt(receiptPath(name));
     },
     async start(input, signal) {
-      const { tx, name, resume, workflow, token, callbackUrl, heartbeatSeconds, ghProfile, secretNames, parentHandoff, model } = input;
+      const { tx, name, resume, workflow, ghProfile, secretNames, model } = input;
       const before = await inventory(signal);
       if (typeof before === "string") return before === "unavailable" ? before : "unknown";
       const terminalKey = (candidate: LocalTerminal) => `${candidate.address}:${candidate.created_ms ?? ""}`;
@@ -322,17 +310,17 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       const directory = sessionDir(tx);
       mkdirSync(directory, { mode: 0o700, recursive: true });
       const file = join(root, `${name}.launch.json`);
-      const objectUrl = tx.ref.object.kind === "discord_request" ? tx.ref.object.sourceMessageUrl
+      const objectUrl = tx.envelope.object.kind === "discord_request" ? tx.envelope.object.sourceMessageUrl
         : `https://github.com/${tx.envelope.repository}/${tx.ref.object.kind === "issue" ? "issues" : "pull"}/${tx.ref.object.number}`;
       const paths = runnerPath(launchPath);
       const trustProjectResources = workflow.trustProjectResources === true && tx.role === "execution" &&
         basename(dirname(tx.workspace)) !== ".durable-worktrees";
-      // Pass the full frozen envelope on both initial launch and recovery, including optional Issue contract evidence.
-      writeFileSync(file, JSON.stringify({ token, callbackUrl, heartbeatSeconds, sessionId: tx.sessionId, generation: tx.generation,
+      // Pass the frozen dispatch on both initial launch and recovery.
+      writeFileSync(file, JSON.stringify({ sessionId: tx.sessionId, generation: tx.generation,
         role: tx.role, transactionId: tx.transactionId, directory, piSession: tx.piSession, workspace: tx.workspace,
         resume, skill: workflow.entrySkill, repoRoot: workflow.repoRoot, baseBranch: workflow.baseBranch, trustProjectResources,
         ghProfile, secretNames, model, piBin: piExecutable(paths), path: paths.join(delimiter),
-        input: { envelope: tx.envelope, objectUrl, checkpoint: tx.checkpoint, parentHandoff } }), { mode: 0o600, flag: "wx" });
+        input: { envelope: tx.envelope, objectUrl, checkpoint: tx.checkpoint } }), { mode: 0o600, flag: "wx" });
       try {
         const output = await hc(["run", "--json", "--bg", "--name", name, "--cwd", tx.workspace, "--no-parent", "--no-notify", "--",
           process.execPath, launcher, file], signal);
@@ -356,10 +344,6 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       }
       // Once the launch command was attempted, losing the connection cannot prove it never started.
       return "unknown";
-    },
-    async send(terminal, message, signal) {
-      const output = JSON.parse(await hc(["send", "--json", terminal, message], signal)) as { started?: boolean };
-      if (output.started !== true) throw new Error("hc_send_pending");
     },
   };
 }

@@ -46,8 +46,6 @@ export function renderWebConsolePage(nonce: string, requireViewerAuth = false): 
   .copy-choice input { min-width: 0; max-width: 100%; font: inherit; }
   .waiting-reason { padding: var(--s2); border: 1px solid #634b2a; border-radius: .45rem; white-space: pre-wrap; }
   .reading-text { white-space: pre-wrap; }
-  .bucket-content { display: grid; gap: var(--s3); align-items: start; }
-  .bucket-content > section { min-width: 0; }
   .document-field { align-self: start; }
   .document-field > dl, .document-field > ul { margin: 0; }
   .document-field > ul { padding-inline-start: 1.15rem; }
@@ -100,8 +98,7 @@ export function renderWebConsolePage(nonce: string, requireViewerAuth = false): 
   .select-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); min-width: 0; }
   .select-line select { min-width: 0; max-width: 100%; flex: 1 1 12rem; padding: .3rem; }
   @media (min-width: 75rem) {
-    .bucket-content { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
-  }
+    }
   @media (max-width: 49rem) {
     .split { grid-template-columns: minmax(0, 1fr); }
   }
@@ -119,7 +116,7 @@ export function renderWebConsolePage(nonce: string, requireViewerAuth = false): 
       <section class="stat"><h2>收件箱</h2><p id="stat-inbox">—</p></section>
       <section class="stat"><h2>事务</h2><p id="stat-tx">—</p></section>
       <section class="stat" id="slots-overview" hidden><h2>执行槽位</h2><div id="stat-slots" class="badges"></div></section>
-      <section class="stat"><h2>当前 Bucket（UTC）</h2><p id="stat-hour" class="mono">—</p></section>
+      <section class="stat"><h2>Works</h2><p id="stat-works" class="mono">—</p></section>
     </div>
   </div>
 </header>
@@ -156,10 +153,9 @@ const logout = byId("logout");
 const nav = byId("view-nav");
 const views = {
   timeline: "总览与全局时间线", inbox: "收件箱与投递", transactions: "事务中心", works: "Works 与 Effects",
-  buckets: "Bucket 管理",
 };
 const labels = {
-  inbox: "收件箱", delivery: "轮询投递", transaction: "事务", message: "发出消息", bucket: "Bucket", ledger: "控制面总账",
+  inbox: "收件箱", delivery: "轮询投递", transaction: "事务", message: "发出消息",
   subscribed: "已订阅", unsubscribed: "无人订阅", already_delivered: "已投递过", delivered: "已投递",
   untrusted: "不受信", stale: "已过期", duplicate: "重复", attention: "需关注", ignored: "已忽略",
   pending: "待处理", processed: "已处理", received: "已接收", acknowledged: "已确认",
@@ -170,15 +166,14 @@ const labels = {
   runner_unclosed_turn: "回合结束后未提交状态", runner_blocked: "终端持续阻塞", runner_progress_timeout: "长时间没有进展",
   user: "用户", assistant: "Agent", system: "系统", toolResult: "工具结果", tool: "工具",
   session: "会话", document: "文档", entry: "记录",
-  approval: "审批", approvalAudit: "审批审计", callback: "Worker 回调", effect: "执行记录",
-  missing_type: "缺少主标签", conflicting_type: "主标签冲突", unknown_type: "未知主标签", unknown_stage: "未知阶段",
-  eventCallback: "事件回执", recovery: "恢复记录", route: "路由决策", subscription: "订阅",
-  dispatch: "事务派发", phase: "Phase", blocker: "阻塞", discord: "Discord 通知", "discord.bucket-entry": "控制面记录",
+  approval: "审批", approvalAudit: "审批审计", effect: "执行记录",
+  recovery: "恢复记录", route: "路由决策", subscription: "订阅",
+  dispatch: "事务派发", phase: "Phase", blocker: "阻塞", discord: "Discord 通知", work: "工作索引", gate: "挂起门禁",
   "discord-send": "Discord 发送", "discord-edit": "Discord 编辑", "discord-thread": "Discord 线程",
   "waiting-gate": "等待门禁", "waiting-time": "等待时间", done: "已完成", stopped: "已停止", "handed_off": "已交接",
   sleeping: "驻留等待",
   open: "未收敛", unknown: "结果未知", receipt: "已收回执", ask_operator: "询问操作者", apply_change: "外部写入门禁",
-  recorded: "已记录", "Subscription delivery": "订阅投递", "Worker callback": "Worker 回调", "Worker heartbeat": "Worker 心跳", "Hourly bucket": "小时 Bucket",
+  recorded: "已记录", "Subscription delivery": "订阅投递",
 };
 const statuses = {
   bad: ["stale", "untrusted", "attention", "unknown"],
@@ -606,46 +601,26 @@ async function openRaw(url, opener) {
 
 function jump(view, ref) {
   if (!ref) return;
-  const title = view === "transactions" ? "查看事务" : "查看 Bucket";
+  const title = view === "works" ? "查看工作" : "查看事务";
   return button(title, () => showView(view, ref));
 }
 function timelineRow(item) {
   return box("article", "card",
     box("div", "line", box("div", "badges", pill(item.category), pill(item.status), item.role && pill(item.role)), timestamp(item.timestamp)),
     el("h3", label(item.title)),
-    el("p", objectName(item.repository, item.objectRef) ?? item.bucketHour, "mono muted"), summary(item.summary),
+    el("p", objectName(item.repository, item.objectRef), "mono muted"), summary(item.summary),
     item.truncated && typeof item.originalBytes === "number" ? el("p", "正文已截断到 16 KiB，原文 " + item.originalBytes + " 字节。", "muted") : undefined,
     actions(externalLink(item.githubUrl, "前往 GitHub", "github"), jump("transactions", item.transactionRef ?? item.transactionId),
-      jump("buckets", item.bucketRef ?? item.bucketHour), rawButton(item.rawUrl)));
+      rawButton(item.rawUrl)));
 }
 
 function inboxRow(item) {
-  const deliveries = item.deliveries ?? [];
-  const routes = item.routes ?? [];
-  const ack = (delivery) => delivery.stale ? "已过期" : delivery.ackedAt || delivery.acknowledged ? "已确认" : "待确认";
-  const renderDeliveries = () => deliveries.map((delivery) => box("div", null,
-    box("p", "badges", pill(delivery.stale ? "stale" : delivery.acknowledged || delivery.ackedAt ? "acknowledged" : "pending", "ACK " + ack(delivery)), timestamp(delivery.ackedAt)),
-    actions(jump("transactions", delivery.transactionRef ?? delivery.transactionId), rawButton(delivery.rawUrl))));
-  const renderRoutes = () => routes.map((route) => box("div", null,
-    fields([["动作", route.action], ["状态", label(route.status)], ["决策", routeRationale(route.decision)]]), actions(rawButton(route.rawUrl))));
-  const route = item.route;
   return box("article", "card",
-    box("div", "line", box("div", "badges", pill(item.matchOutcome, label(item.matchOutcome, "待匹配")), pill(item.status)), timestamp(item.timestamp)),
+    box("div", "line", pill(item.status), timestamp(item.timestamp)),
     el("h3", objectName(item.repository, item.objectRef) ?? "Webhook 事件"),
     el("p", [item.event, item.action].filter(Boolean).join(" · "), "mono muted"),
-    el("p", [item.updatedAt ? "处理更新 " + dateText(item.updatedAt) : undefined,
-      deliveries[0] ? "投递 ACK " + ack(deliveries[0]) + (deliveries[0].ackedAt ? " · " + dateText(deliveries[0].ackedAt) : "") : "暂无投递",
-      route ? "路由 " + [route.action, routeRationale(route.decision)].filter(Boolean).join(" · ") : undefined].filter(Boolean).join(" ／ "), "summary"),
-    actions(externalLink(item.githubUrl, "前往 GitHub", "github"), jump("transactions", deliveries[0]?.transactionRef ?? deliveries[0]?.transactionId), rawButton(item.rawUrl)),
-    deliveries.length ? lazyDisclosure("投递记录 · " + deliveries.length + (item.hasMoreDeliveries ? "+" : ""), renderDeliveries) : undefined,
-    routes.length ? lazyDisclosure("路由决定 · " + routes.length + (item.hasMoreRoutes ? "+" : ""), renderRoutes) : undefined);
-}
-
-function routeRationale(decision) {
-  const route = decision?.route ?? decision;
-  const match = route?.matchKind === "matrix" ? "矩阵" : route?.matchKind === "fallback" ? "回退" : route?.matchKind;
-  return [match, route?.issueType, route?.issueStage, label(route?.fallbackReason, ""), decision?.description]
-    .filter(Boolean).join(" · ") || scalarSummary(decision);
+    item.updatedAt ? el("p", "处理更新 " + dateText(item.updatedAt), "summary") : undefined,
+    actions(externalLink(item.githubUrl, "前往 GitHub", "github"), rawButton(item.rawUrl)));
 }
 
 function scalarSummary(value) {
@@ -695,22 +670,11 @@ function transactionRow(item, selected, select) {
   if (selected === (item.ref ?? item.transactionId)) card.setAttribute("aria-current", "true");
   return card;
 }
-function bucketRow(item, selected, select) {
-  const card = box("article", "card",
-    box("div", "badges", pill(item.lifecycleState)),
-    el("h3", item.hour, "mono"),
-    el("p", item.ledgerEntryCount !== undefined ? "总账条目 " + item.ledgerEntryCount :
-      "台账版本 " + (item.ledgerVersion ?? "—") + " · 已持久化事务 " + (item.persistedTransactionCount ?? 0), "muted"),
-    actions(button("查看详情", () => select(item.ref ?? item.hour)), rawButton(item.rawUrl)));
-  if (selected === (item.ref ?? item.hour)) card.setAttribute("aria-current", "true");
-  return card;
-}
-
-function splitView(owner, initial, bucket) {
-  const path = bucket ? "buckets" : "transactions";
+function splitView(owner, initial) {
+  const path = "transactions";
   const name = views[path];
   const listHost = el("div");
-  const detailHost = box("div", "panel stack", feedback(bucket ? "选择一个 Bucket 查看上下文。" : "选择一项事务查看详情。"));
+  const detailHost = box("div", "panel stack", feedback("选择一项事务查看详情。"));
   const listPanel = headingPanel(name);
   let selected;
   let detail;
@@ -718,22 +682,14 @@ function splitView(owner, initial, bucket) {
   let listView;
   let filter;
   let moveFocus = false;
-  function select(ref, dialogue) {
+  function select(ref) {
     if (ref === selected) return;
     closeRaw(false);
     detail?.dispose();
     detail = scope();
     selected = ref;
     listView?.redraw();
-    if (dialogue) {
-      const chat = el("div", null, "compact");
-      detailHost.replaceChildren(el("h2", "频道对话 · " + dialogue.hour),
-        el("p", [dialogue.parentChannelId, ...(dialogue.allowedRepos ?? [])].join(" · "), "mono muted"), chat);
-      remoteList(detail, chat, "dialogue-buckets/" + encodeURIComponent(ref) + "/transcript", {}, {
-        name: "频道对话记录", render: transcriptRow,
-      });
-    } else if (bucket) showBucket(detail, detailHost, ref);
-    else showTransaction(detail, detailHost, ref);
+    showTransaction(detail, detailHost, ref);
     if (moveFocus) {
       detailHost.tabIndex = -1;
       detailHost.focus({ preventScroll: true });
@@ -745,27 +701,12 @@ function splitView(owner, initial, bucket) {
     filter = key;
     list?.dispose();
     list = scope();
-    if (key === "dialogue") {
-      listView = remoteList(list, listHost, "dialogue-buckets", {}, { name: "频道对话 Bucket", size: 24, rowHeight: 126,
-        render: item => {
-          const card = box("article", "card", el("h3", item.hour, "mono"),
-            el("p", [item.parentChannelId, ...(item.allowedRepos ?? [])].join(" · "), "mono muted"),
-            actions(button("查看频道对话", () => select(item.ref, item))));
-          if (selected === item.ref) card.setAttribute("aria-current", "true");
-          return card;
-        },
-      });
-    } else {
-      listView = remoteList(list, listHost, path, bucket ? {} : { status: key }, {
-        size: bucket ? 24 : 30, rowHeight: bucket ? 126 : 172, name, fitShortList: !bucket,
-        render: item => (bucket ? bucketRow : transactionRow)(item, selected, select),
-      });
-    }
+    remoteList(list, listHost, path, { status: key },
+      { size: 30, rowHeight: 172, name, fitShortList: true, render: item => transactionRow(item, selected, select) });
   }
   owner.refreshers.add(() => { list?.refresh(); detail?.refresh(); });
   owner.cleanups.push(() => { list?.dispose(); detail?.dispose(); });
-  if (bucket) listPanel.append(filters([["all", "控制面总账与历史会话"], ["dialogue", "频道对话 Bucket"]], "all", load, "Bucket 类型"));
-  else listPanel.append(filters([["all", "全部"], ...["active", "running", "queued", "waiting", "waiting-approval", "waiting-external", "waiting-human", "completed", "cancelled"].map((key) => [key, label(key)])], "all", load, "事务状态"));
+  listPanel.append(filters([["all", "全部"], ...["active", "running", "queued", "waiting", "waiting-approval", "waiting-external", "waiting-human", "completed", "cancelled"].map((key) => [key, label(key)])], "all", load, "事务状态"));
   listPanel.append(listHost);
   load("all");
   if (initial) select(initial);
@@ -785,31 +726,21 @@ function contextRow(item) {
   const data = item.content ?? {};
   const discord = item.kind === "effect" ? externalLink(item.discordUrl ?? data.discordUrl, "前往 Discord 消息", "discord") : undefined;
   const receipt = data.receipt ?? {};
-  const event = item.kind === "delivery" ? data.payload : item.kind === "route" ? data : undefined;
   const info = {
     approval: [["审批号", data.approvalId], ["范围", data.scope], ["审批组", data.approverGroup],
       ["状态", data.invalidated ? "已失效" : data.consumedAt ? "已消费" : data.receipt ? "已答复" : "等待审批"]],
     approvalAudit: [["审批号", data.approvalId], ["结果", data.outcome],
       ["决定", typeof data.reply === "string" ? data.reply : data.reply?.decision], ["证据", scalarSummary(data.evidence)]],
-    callback: [["角色", data.role], ["阶段", receipt.phase], ["状态", receipt.status && label(receipt.status)]],
-    delivery: [["事件", event?.pointer?.event ?? event?.name], ["动作", event?.pointer?.action ?? event?.action],
-      ["ACK", data.stale ? "已过期" : data.receipt ? "已确认" : "待确认"]],
     effect: [["操作", label(data.kind, "")], ["目标", data.target], ["状态", data.receipt ? "已有回执" : "等待回执"],
       ...(discord ? [] : [["频道", data.channelId], ["消息", data.messageId], ["线程", data.threadId]])],
-    eventCallback: [["请求", data.requestId], ["回执", scalarSummary(data.receipt)]],
     recovery: [["事务版本", data.version], ["工作代次", data.generation], ["证据", scalarSummary(data.evidence)]],
-    route: [["事件", data.pointer?.event], ["动作", data.decision?.action], ["决策", routeRationale(data.decision)]],
-    subscription: [["对象", txObject(data)], ["状态", label(data.state)], ["事件", Array.isArray(data.eventActions) ?
-      data.eventActions.map((filter) => filter?.event).filter(Boolean).join(" · ") : undefined]],
   };
   return box("article", "card", box("div", "line", pill(item.kind), timestamp(item.timestamp)),
-    event ? el("p", objectName(event.ref?.repository?.fullName ?? event.pointer?.repository?.fullName, event.ref?.object ?? event.pointer?.object), "mono muted") : undefined,
     summary(data.question ?? receipt.summary ?? data.messageSummary ?? data.decision?.description ?? scalarSummary(data.history)),
     fields(Object.hasOwn(info, item.kind) ? info[item.kind] : []), actions(discord, rawButton(item.rawUrl)));
 }
 
 function readableEntryText(item) {
-  if (item.entryKind === "discord.bucket-entry" && typeof item.content?.data?.text === "string") return item.content.data.text;
   const record = item.message ?? item.model?.[0] ?? item.content?.message ?? item.content?.model?.[0] ?? item.content ?? item;
   const text = record.text ?? record.stdout ?? record.toolResult ?? record.content;
   if (typeof text === "string") return text.slice(0, 6000);
@@ -826,15 +757,9 @@ function dataTable(headers, rows) {
     box("tbody", null, ...rows.map((cells) => box("tr", null, ...cells.map((value) =>
       box("td", null, value?.nodeType === 1 ? value : el("span", value ?? "—"))))))));
 }
-function bucketDocument(item) {
+function documentDisclosure(item) {
   const content = item.content;
   if (!content || typeof content !== "object" || Array.isArray(content) || content.truncated === true) return;
-  if (Array.isArray(content.entries) && Object.hasOwn(content, "version")) {
-    return lazyDisclosure("展开台账 · " + content.entries.length + " 项", () => [fields([["台账版本", content.version]]),
-      content.entries.length ? dataTable(["对象", "Phase", "状态", "等待原因", "摘要"], content.entries.map((entry) => [
-        txObject(entry ?? {}) ?? entry?.transactionId, entry?.phase, label(entry?.status), entry?.waitingReason ?? entry?.waiting_reason, entry?.summary,
-      ])) : feedback("台账为空。")]);
-  }
   const keys = { id: "会话 ID", mode: "模式" };
   const values = Object.entries(content).filter(([, value]) => value === null || ["string", "number", "boolean"].includes(typeof value));
   if (values.length) return lazyDisclosure("展开文档", () => [fields(values.map(([key, value]) =>
@@ -845,7 +770,7 @@ function transcriptRow(item) {
   const kind = item.entryKind ?? item.kind;
   const recordText = readableEntryText(item);
   const document = item.kind === "document";
-  const structured = document ? bucketDocument(item) : undefined;
+  const structured = document ? documentDisclosure(item) : undefined;
   const tool = names.length > 0 || item.role === "toolResult" || item.role === "tool" || kind === "toolResult";
   const longText = (recordText?.length ?? 0) > 600;
   const title = document ? (item.preview ?? "文档修订") : item.preview ?? (names.length ? names.join(" · ") : label(kind, "对话记录"));
@@ -1028,45 +953,6 @@ function documentBody(content) {
   }
   return el("span", content ?? "—", "reading-text");
 }
-function ledgerTable(entries) {
-  const table = dataTable(["对象", "Phase", "状态", "等待原因", "摘要", "事务详情"], entries.map((entry) => [
-    box("div", "stack", el("span", txObject(entry) ?? "事务"), externalLink(entry?.githubUrl, "前往 GitHub", "github")),
-    entry?.phase, pill(entry?.status), entry?.waitingReason ?? entry?.waiting_reason, entry?.summary,
-    actions(jump("transactions", entry?.ref ?? entry?.transactionId), rawButton(entry?.rawUrl)),
-  ]));
-  table.className += " bucket-ledger";
-  table.tabIndex = 0;
-  table.setAttribute("role", "region");
-  table.setAttribute("aria-label", "本周期台账");
-  return table;
-}
-function docCard(doc) {
-  const content = doc.content;
-  const body = content == null ? undefined : box("div", "document-body",
-    content.truncated === true && typeof content.bytes === "number" ? feedback("文档超过预览大小上限。") : documentBody(content));
-  if (body) body.tabIndex = 0;
-  return box("article", "card stack", el("h4", doc.kind ?? "持久化文档"),
-    summary(doc.summary), body, fields([["作用域", doc.scope], ["键", doc.key], ["修订", doc.revision], ["更新时间", dateText(doc.updatedAt)]]),
-    actions(rawButton(doc.rawUrl)));
-}
-function bucketOverview(page, header, ledger, docs) {
-  const { bucket, persistedLedger, startupDocuments = [], contextStats } = page;
-  const entries = persistedLedger?.entries ?? [];
-  header.replaceChildren(box("article", "card stack", box("div", "line", el("h2", "Bucket · " + bucket?.hour), pill(bucket?.lifecycleState)),
-    box("div", "line", el("p", ["总账条目 " + (bucket?.ledgerEntryCount ?? 0),
-      ...(bucket?.conversationId !== null || persistedLedger ? ["台账版本 " + (persistedLedger?.version ?? bucket?.ledgerVersion ?? "—"),
-        "台账条目 " + (persistedLedger?.entryCount ?? entries.length), "对话记录 " + (contextStats?.entryCount ?? "—"), "文档 " + (contextStats?.documentCount ?? startupDocuments.length)] : [])]
-      .join(" · "), "muted"), actions(rawButton(bucket?.rawUrl)))));
-  const priorTable = ledger.firstElementChild;
-  const table = entries.length ? ledgerTable(entries) : undefined;
-  ledger.replaceChildren(table ?? feedback(persistedLedger ? "台账为空。" : "暂无持久化台账。"),
-    ...[persistedLedger?.hasMore ? feedback("界面显示前 100 项。") : undefined, actions(rawButton(persistedLedger?.rawUrl))].filter(Boolean));
-  if (table && priorTable) {
-    table.scrollTop = priorTable.scrollTop;
-    table.scrollLeft = priorTable.scrollLeft;
-  }
-  docs.replaceChildren(...(startupDocuments.length ? startupDocuments.map(docCard) : [feedback("暂无启动文档。")]));
-}
 function mountOverview(owner, path, status, errorText, render) {
   let loading = false;
   let pendingRefresh = false;
@@ -1093,38 +979,6 @@ function mountOverview(owner, path, status, errorText, render) {
   status.replaceChildren(feedback("正在加载…", true));
   void update();
 }
-function showBucket(owner, host, ref) {
-  const path = "buckets/" + encodeURIComponent(ref);
-  const header = box("div", null, el("h2", "Bucket 详情"));
-  const status = el("div");
-  const ledger = el("div", null, "stack");
-  const entries = el("div", null, "compact");
-  const conversation = el("div", null, "compact");
-  const docs = el("div", null, "stack");
-  const chatName = "本周期 Agent 聊天记录";
-  let batch;
-  const legacy = box("div", "stack", group("本周期台账", ledger),
-    box("div", "bucket-content", group(chatName, conversation), group("启动与持久化文档", docs)));
-  const ledgerName = "本小时控制面总账";
-  const hourly = group(ledgerName, entries);
-  hourly.hidden = true;
-  host.replaceChildren(header, status, legacy, hourly);
-  let ledgerMounted = false;
-  mountOverview(owner, path + "/overview", status, "无法读取 Bucket。", (page) => {
-    const next = JSON.stringify(page);
-    if (batch === next) return;
-    bucketOverview(page, header, ledger, docs);
-    legacy.hidden = page.bucket?.conversationId === null && !page.persistedLedger && !page.startupDocuments?.length;
-    hourly.hidden = !page.bucket?.ledgerEntryCount;
-    if (!hourly.hidden && !ledgerMounted) {
-      ledgerMounted = true;
-      remoteList(owner, entries, path + "/ledger", {}, { name: ledgerName, size: 20, render: timelineRow });
-    }
-    batch = next;
-  });
-  remoteList(owner, conversation, path + "/transcript", {}, { name: chatName, render: transcriptRow });
-}
-
 function workLabel(item) {
   return [item.repository, item.target].filter(Boolean).join(" · ") || "未命名工作";
 }
@@ -1262,25 +1116,23 @@ function showView(key, ref) {
     else node.removeAttribute("aria-current");
   }
   if (key === "timeline") {
-    const ledger = box("div", "stack", activeLedger(latestSnapshot));
     const slots = box("div", null, slotHolders(latestSnapshot));
     owner.refreshers.add(() => {
-      ledger.replaceChildren(activeLedger(latestSnapshot));
       slots.replaceChildren(...[slotHolders(latestSnapshot)].filter(Boolean));
     });
     const worksPanel = box("div", "stack", v2Overview(latestSnapshot));
     owner.refreshers.add(() => worksPanel.replaceChildren(v2Overview(latestSnapshot)));
-    outlet.replaceChildren(box("div", "stack", slots, headingPanel("Active Ledger", ledger),
+    outlet.replaceChildren(box("div", "stack", slots,
       headingPanel("WorkIndex 投影", worksPanel),
       makeFeed(owner, { path: key, parameter: "types", omitAll: true, name: views[key], render: timelineRow,
-        filters: [["all", "全部"], ...["inbox", "delivery", "transaction", "message", "bucket", "ledger"].map((value) => [value, label(value)])], filterName: "时间线分类" })));
+        filters: [["all", "全部"], ...["inbox", "transaction", "message"].map((value) => [value, label(value)])], filterName: "时间线分类" })));
   } else if (key === "works") {
     outlet.replaceChildren(showWorks(owner, ref));
   } else if (key === "inbox") {
     outlet.replaceChildren(makeFeed(owner, { path: key, parameter: "filter", name: views[key], render: inboxRow, rowHeight: 198,
-      filters: [["all", "全部"], ...["subscribed", "unsubscribed", "delivered", "attention"].map((value) => [value, label(value)])], filterName: "收件匹配状态" }));
+      filters: [["all", "全部"], ...["processed", "pending", "attention"].map((value) => [value, label(value)])], filterName: "收件匹配状态" }));
   } else {
-    outlet.replaceChildren(splitView(owner, ref, key === "buckets"));
+    outlet.replaceChildren(splitView(owner, ref));
   }
 }
 
@@ -1295,28 +1147,6 @@ function slotHolders(snapshot) {
   ])));
 }
 
-function activeLedger(snapshot) {
-  const ledger = snapshot?.ledger;
-  if (!ledger) return feedback("正在读取实时台账…", true);
-  const transactions = new Map((snapshot.transactions ?? []).filter((item) => item.ref).map((item) => [item.ref, item]));
-  return box("div", "stack", el("p", "台账版本 " + ledger.version + " · " + ledger.entries.length + " 项", "muted"),
-    ledger.entries.length ? dataTable(["对象", "Phase", "状态", "等待原因", "摘要"], ledger.entries.map((entry) => {
-      const transaction = transactions.get(entry.ref);
-      const name = txObject(entry) ?? txObject(transaction) ?? "事务详情";
-      const object = entry.ref ? el("a", name) : name;
-      if (entry.ref) {
-        object.href = "#active-view";
-        object.addEventListener("click", (event) => {
-          event.preventDefault();
-          showView("transactions", entry.ref);
-        });
-      }
-      const objectCell = box("div", "stack", entry.ref ? object : el("span", object),
-        externalLink(entry.githubUrl ?? transaction?.githubUrl, "前往 GitHub", "github"));
-      return [objectCell, entry.phase, pill(entry.status), entry.waitingReason ?? entry.waiting_reason, entry.summary];
-    })) : feedback("暂无活跃事务。"));
-}
-
 function connection(value, tone = "neutral") {
   connectionBadge.textContent = value;
   connectionBadge.className = "pill " + tone;
@@ -1327,13 +1157,14 @@ function updateCounters(snapshot) {
   const cursor = snapshot.cursor;
   const count = (value) => value ?? "—";
   byId("stat-relay").textContent = "持久化 " + count(cursor.persisted) + " · 已确认 " + count(cursor.acknowledged);
-  byId("stat-inbox").textContent = "已订阅 " + count(inbox.subscribed) + " · 无人订阅 " + count(inbox.unsubscribed) + " · 已投递 " + count(inbox.delivered) + " · 需关注 " + count(inbox.attention);
+  byId("stat-inbox").textContent = "收件 " + count(inbox.total) + " · 待处理 " + count(inbox.pending) + " · 需关注 " + count(inbox.attention);
   byId("stat-tx").textContent = "运行 " + count(tx.running) + " · 排队 " + count(tx.queued) + " · 等待 " + count((tx.waitingApproval ?? 0) + (tx.waitingHuman ?? 0) + (tx.waitingExternal ?? 0)) + " · 完成 " + count(tx.completed) + " · 取消 " + count(tx.cancelled);
   const slots = snapshot.slots;
   byId("slots-overview").hidden = !slots;
   if (slots) byId("stat-slots").replaceChildren(el("span", slots.used + " / " + slots.limit),
     ...[slots.stalledCount > 0 ? pill("attention", "停滞 " + slots.stalledCount) : undefined].filter(Boolean));
-  byId("stat-hour").textContent = snapshot.currentHour;
+  const works = snapshot.v2?.counts;
+  byId("stat-works").textContent = works ? "工作 " + count(works.works) + " · 门禁 " + count(works.waitingGate) + " · 效果回执 " + count(works.effects.receipt) : "—";
 }
 function connect(cursor) {
   const current = new EventSource(api + "events?cursor=" + encodeURIComponent(cursor));

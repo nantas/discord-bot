@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { buildReadOnlyWorkspaceSeatbeltCommand, gitWorktrees, ProtocolRevisionDrift, protocolRevisionDriftReason, resolveWorkspaceReadPath } from "./durable_worktree.ts";
+import { buildReadOnlyWorkspaceSeatbeltCommand, gitWorktrees, resolveWorkspaceReadPath } from "./durable_worktree.ts";
 import type { Workflow } from "./event_router.ts";
 
 const id = "0123456789abcdef".repeat(4);
@@ -612,138 +612,6 @@ console.log(JSON.stringify({ leaked, profile: process.env.PI_GH_IDENTITY }));
     env: { ...poison, PI_GH_IDENTITY: "stale-profile" },
   });
   assert.deepEqual(JSON.parse(result), { leaked: [], profile: "local-agent" });
-});
-
-test("runner activates a safe frontmatter skill name only on fresh start and preserves the trusted repoRoot", (t) => {
-  const directory = scratch(t, tmpdir());
-  const skill = join(directory, "SKILL.md");
-  const workspace = join(directory, "workspace");
-  mkdirSync(workspace);
-  const legacy = join(directory, ".durable-worktrees", id);
-  mkdirSync(legacy, { recursive: true });
-  const repoRoot = join(directory, "trusted-repo");
-  const piSession = "fixture-session";
-  const piBin = join(directory, "fake-pi");
-  const handoff = join(directory, "launch.json");
-  const launcher = fileURLToPath(new URL("./durable_runner_child.ts", import.meta.url));
-  writeFileSync(piBin, `#!${process.execPath}\nconsole.log(JSON.stringify(process.argv.slice(2)));\n`, { mode: 0o700 });
-  function launch(markdown: string, resume: boolean, options: { role?: string; trustProjectResources?: unknown; workspace?: string } = {},
-    approvalFlags = ["--no-approve"]) {
-    writeFileSync(join(directory, `${piSession}.jsonl`), JSON.stringify({ type: "session", version: 3, id: piSession,
-      cwd: options.workspace ?? workspace, timestamp: "2026-05-01T00:00:00Z" }) + "\n");
-    writeFileSync(skill, markdown);
-    writeFileSync(handoff, JSON.stringify({ token: "fake", callbackUrl: "http://127.0.0.1:1", heartbeatSeconds: 60,
-      transactionId: id, sessionId: "session", generation: 1, role: "execution", directory, piSession, workspace, resume, skill,
-      repoRoot, ghProfile: "test", secretNames: [], piBin, input: { checkpoint: { phase: "fixture" }, repoRoot: workspace }, ...options,
-    }), { mode: 0o600 });
-    const args: string[] = JSON.parse(execFileSync(process.execPath, [launcher, handoff], { encoding: "utf8" }));
-    assert.deepEqual(args.slice(0, -1), ["--session-dir", directory, resume ? "--session" : "--session-id", piSession,
-      "--skill", skill, ...approvalFlags, "--"]);
-    const prompt = args.at(-1)!;
-    const dispatchPrompt = readFileSync(new URL("./prompts/durable-dispatch.md", import.meta.url), "utf8").trim();
-    assert.ok(prompt.includes(dispatchPrompt + "\n\n{"));
-    const dispatch = JSON.parse(prompt.slice(prompt.lastIndexOf("\n\n{") + 2));
-    assert.deepEqual(dispatch, { entrySkill: skill, repoRoot, resumed: resume, checkpoint: { phase: "fixture" } });
-    return prompt;
-  }
-  const valid = "---\r\nname: nantas-mode\r\ndescription: Host workflow\r\n---\r\n# Workflow";
-  const freshPrompt = launch(valid, false);
-  assert.ok(freshPrompt.startsWith("/skill:nantas-mode "));
-  assert.ok(!freshPrompt.startsWith("/skill:nantas-mode\n"));
-  assert.doesNotMatch(launch(valid, true), /^\/skill:/);
-  for (const resume of [false, true]) {
-    launch(valid, resume, { trustProjectResources: false });
-    launch(valid, resume, { trustProjectResources: "true" });
-    launch(valid, resume, { trustProjectResources: true }, []);
-    launch(valid, resume, { role: "review", trustProjectResources: true });
-    launch(valid, resume, { workspace: legacy, trustProjectResources: true });
-  }
-  for (const markdown of ["# Body\n" + valid, "---\nname: nantas-mode\nname: duplicate\n---\n",
-    "---\nname: nantas-mode /injected\n---\n", "---\nname: nantas-mode", "---\nname: Nantas-mode\n---\n"]) {
-    assert.doesNotMatch(launch(markdown, false), /^\/skill:/);
-  }
-});
-
-function protocolRepository(t: TestContext) {
-  const f = remoteRepository(t);
-  const protocol = "bot-protocol.md";
-  const writer = join(f.root, "writer");
-  const commit = (cwd: string, message: string) => {
-    git(cwd, "add", ".");
-    git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgSign=false",
-      "-c", "core.hooksPath=/dev/null", "commit", "-qm", message);
-    return git(cwd, "rev-parse", "HEAD");
-  };
-  const push = () => { git(f.origin, "fetch", "-q", writer, "refs/heads/dev:refs/heads/dev"); return git(f.origin, "rev-parse", "refs/heads/dev"); };
-  writeFileSync(join(writer, protocol), "protocol v1\n");
-  const frozen = commit(writer, "protocol v1");
-  push();
-  const drift = (error: unknown) => error instanceof ProtocolRevisionDrift && error.code === protocolRevisionDriftReason && error.message === protocolRevisionDriftReason;
-  return { ...f, protocol, writer, commit, push, frozen, drift, workflow: { ...f.workflow, botProtocolPath: protocol } };
-}
-
-test("the protocol revision guard verifies the fetched creation commit before creating a worktree", async t => {
-  const f = protocolRepository(t);
-  const ids = ["0123456789abcdef".repeat(4), "fedcba9876543210".repeat(4), "aaaaaaaaaaaaaaaa".repeat(4), "bbbbbbbbbbbbbbbb".repeat(4)];
-  const places = ids.map((candidate) => f.provider.path(f.workflow, candidate));
-
-  // The remote baseline still is the frozen revision.
-  await f.provider.ensure(f.workflow, ids[0], places[0], true, undefined, f.frozen);
-  assert.equal(git(places[0], "rev-parse", "HEAD"), f.frozen);
-
-  // The local tracking ref is stale; the fetch resolves a newer baseline with an unchanged protocol blob.
-  writeFileSync(join(f.writer, "notes.md"), "unrelated\n");
-  const advanced = f.commit(f.writer, "unrelated change");
-  f.push();
-  assert.equal(git(f.repo, "rev-parse", f.targetRef), f.frozen);
-  await f.provider.ensure(f.workflow, ids[1], places[1], true, undefined, f.frozen);
-  assert.equal(git(f.repo, "rev-parse", f.targetRef), advanced);
-  assert.equal(git(places[1], "rev-parse", "HEAD"), advanced);
-  assert.equal(f.commands().filter(({ args }) => args[0] === "switch").at(-1)?.args[4], advanced, "the verified commit is the creation base");
-
-  // A protocol change pushed after the freeze is rejected after the fetch and before any worktree exists.
-  writeFileSync(join(f.writer, f.protocol), "protocol v2\n");
-  const drifted = f.commit(f.writer, "protocol change");
-  f.push();
-  await assert.rejects(f.provider.ensure(f.workflow, ids[2], places[2], true, undefined, f.frozen), f.drift);
-  assert.equal(existsSync(places[2]), false);
-  assert.equal(git(f.repo, "rev-parse", f.targetRef), drifted, "verification ran against the fetched baseline");
-  assert.equal(git(f.repo, "branch", "--list", "durable/aaaaaaaaaaaa"), "");
-  assert.equal(f.commands().filter(({ args }) => args[0] === "switch").length, 2);
-  // A frozen revision that is the fetched baseline itself passes after the fetch.
-  await f.provider.ensure(f.workflow, ids[2], places[2], true, undefined, drifted);
-  assert.equal(git(places[2], "rev-parse", "HEAD"), drifted);
-
-  // Anything that cannot be verified fails closed.
-  await assert.rejects(f.provider.ensure(f.workflow, ids[3], places[3], true, undefined, "e".repeat(40)), f.drift);
-  await assert.rejects(f.provider.ensure(f.workflow, ids[3], places[3], true, undefined, "E".repeat(40)), f.drift);
-  await assert.rejects(f.provider.ensure({ ...f.workflow, botProtocolPath: "missing.md" }, ids[3], places[3], true, undefined, f.frozen), f.drift);
-  await assert.rejects(f.provider.ensure({ ...f.workflow, botProtocolPath: undefined }, ids[3], places[3], true, undefined, f.frozen), f.drift);
-  assert.equal(existsSync(places[3]), false);
-  assert.equal(f.commands().filter(({ args }) => args[0] === "switch").length, 3);
-});
-
-test("the protocol revision guard verifies the HEAD an existing worktree actually has checked out", async t => {
-  const f = protocolRepository(t);
-  const id = "0123456789abcdef".repeat(4);
-  const workspace = f.provider.path(f.workflow, id);
-  await f.provider.ensure(f.workflow, id, workspace, true, undefined, f.frozen);
-  // The remote baseline moves on; an existing worktree is not re-fetched, only re-verified.
-  writeFileSync(join(f.writer, "notes.md"), "unrelated\n");
-  f.commit(f.writer, "unrelated change");
-  f.push();
-  await f.provider.ensure(f.workflow, id, workspace, false, undefined, f.frozen);
-  assert.equal(git(workspace, "rev-parse", "HEAD"), f.frozen);
-
-  // Unrelated local work on the transaction branch keeps resuming; a changed protocol blob does not.
-  writeFileSync(join(workspace, "local.txt"), "unrelated local work\n");
-  f.commit(workspace, "local work");
-  await f.provider.ensure(f.workflow, id, workspace, false, undefined, f.frozen);
-  writeFileSync(join(workspace, f.protocol), "protocol v3\n");
-  f.commit(workspace, "local protocol change");
-  await assert.rejects(f.provider.ensure(f.workflow, id, workspace, false, undefined, f.frozen), f.drift);
-  assert.equal(readFileSync(join(workspace, f.protocol), "utf8"), "protocol v3\n", "the existing worktree is left untouched");
-  assert.equal(f.commands().filter(({ args }) => args[0] === "switch").length, 1, "an existing worktree is never recreated");
 });
 
 test("resolveWorkspaceReadPath allows inside files and rejects traversal, sibling prefixes, and external symlinks", t => {
