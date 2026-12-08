@@ -33,6 +33,11 @@ import type {
 } from "./durable_v2_types.ts";
 import { stableKey, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
 import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
+import {
+  createLocalCollaborator,
+  type LocalCollaborationTarget,
+  type LocalCollaboratorPort,
+} from "./local_collaborator.ts";
 import type { ServiceIdentity, WorkflowV2 } from "./native_config.ts";
 import { configureReadOnlyChildTools } from "./project_agent.ts";
 import { loadRolePrompt, renderRoleInstructions } from "./project_prompts.ts";
@@ -178,6 +183,11 @@ export interface SemanticToolHostDeps {
   onSendDiscordMessage?: (input: { work: WorkIndexRecord; effectId: string; channelId: string; text: string }) => Promise<string>;
   reconcileDiscordMessage?: (effect: EffectRecord) => Promise<ReconcileResult>;
   herdrInventory?: () => Promise<LocalInventoryResult> | LocalInventoryResult;
+  hcExec?: (args: string[]) => Promise<string>;
+  localCollaborator?: LocalCollaboratorPort;
+  localCollaborationTargets?:
+    | readonly LocalCollaborationTarget[]
+    | (() => Promise<readonly LocalCollaborationTarget[]> | readonly LocalCollaborationTarget[]);
   healthCheck?: () => Promise<Record<string, unknown>> | Record<string, unknown>;
   onQueueCleanup?: (work: WorkIndexRecord, reason: string) => void | Promise<void>;
   onGateCancel?: (gateId: string) => void | Promise<void>;
@@ -648,6 +658,14 @@ function buildVerbatim(args: Record<string, unknown>): HumanGateVerbatim {
 export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHost {
   const locks = deps.locks ?? createWorkLockManager();
   const now = deps.now ?? Date.now;
+  const localCollaborator = deps.localCollaborator ?? createLocalCollaborator({
+    store: deps.store,
+    locks,
+    registeredTargets: deps.localCollaborationTargets ?? [],
+    inventory: deps.herdrInventory,
+    hcExec: deps.hcExec,
+    now,
+  });
   const roleTemplate = deps.roleTemplate ?? loadRolePrompt();
   const humanStyle = deps.humanStyle ?? "## 共享短消息规范\n用短句，结论先行。";
   const pendingGates = new Map<string, PendingGateEntry>();
@@ -1134,21 +1152,85 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     });
   }
 
-  const collaborateLocalPlaceholder: ToolRegistration = defineTool({
-    name: "collaborate_local",
-    description: "Placeholder for local agent collaboration (deferred to Wave 4a).",
-    parameters: obj({
-      action: opt(str()),
-    }),
-    replay: "safe",
-    callers: ["model"],
-    async execute() {
-      return toolJson({
-        error: "collaborate_local_deferred_to_w4a",
-        message: "collaborate_local is deferred to Wave 4a.",
-      }, true);
-    },
-  });
+  function makeCollaborateLocalTool(defaultScopeId?: string): ToolRegistration {
+    return defineTool({
+      name: "collaborate_local",
+      description: "Explicitly collaborate with registered external local Pi or Herdr sessions (non-Durable local process boundary).",
+      parameters: obj({
+        action: union([lit("list"), lit("start"), lit("notify"), lit("stop")]),
+        targetId: opt(str()),
+        repository: opt(str()),
+        workId: opt(str()),
+        sessionKey: opt(str()),
+        objective: opt(str()),
+        message: opt(str()),
+        address: opt(str()),
+        reason: opt(str()),
+      }),
+      replay: "safe",
+      callers: ["model"],
+      async execute(args, api, context) {
+        const callerScopeId = await resolveCallerScopeId(api, context, defaultScopeId);
+        const effectiveScopeId = callerScopeId ?? String(api.conversationId);
+        switch (args.action) {
+          case "list": {
+            const result = await localCollaborator.list({
+              discordScopeId: effectiveScopeId,
+              targetId: args.targetId,
+              repository: args.repository,
+            });
+            return toolJson(result, !result.ok);
+          }
+          case "start": {
+            if (!args.targetId) {
+              return toolJson({ error: "missing_target_id" }, true);
+            }
+            const result = await localCollaborator.start({
+              discordScopeId: effectiveScopeId,
+              targetId: args.targetId,
+              repository: args.repository,
+              workId: args.workId,
+              sessionKey: args.sessionKey,
+              objective: args.objective,
+              anchorTaskId: String(api.taskId),
+            });
+            return toolJson(result, !result.ok);
+          }
+          case "notify": {
+            if (!args.targetId) {
+              return toolJson({ error: "missing_target_id" }, true);
+            }
+            if (!args.message) {
+              return toolJson({ error: "missing_message" }, true);
+            }
+            const result = await localCollaborator.notify({
+              discordScopeId: effectiveScopeId,
+              targetId: args.targetId,
+              repository: args.repository,
+              workId: args.workId,
+              address: args.address,
+              message: args.message,
+            });
+            return toolJson(result, !result.ok);
+          }
+          case "stop": {
+            if (!args.targetId) {
+              return toolJson({ error: "missing_target_id" }, true);
+            }
+            const result = await localCollaborator.stop({
+              discordScopeId: effectiveScopeId,
+              targetId: args.targetId,
+              repository: args.repository,
+              workId: args.workId,
+              address: args.address,
+              reason: args.reason,
+            });
+            return toolJson(result, !result.ok);
+          }
+        }
+      },
+    });
+  }
 
   const askOperatorTool: ToolRegistration = defineTool({
     name: "ask_operator",
@@ -1451,7 +1533,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       makeSendWorkTool(scopeId),
       followUpTool,
       makeStopWorkTool(scopeId),
-      collaborateLocalPlaceholder,
+      makeCollaborateLocalTool(scopeId),
     ];
   }
 
