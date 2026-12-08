@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "repository", "repoRoot", "discordChannel", "approval", "serviceIdentity", "routing"],
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "routeV2": {"enum": ["notice", "agent"]},
+    "routeMapV2": {"type": "object", "additionalProperties": {"$ref": "#/$defs/routeV2"}}
+  },
+  "properties": {
+    "version": {"const": 2},
+    "repository": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
+    "repoRoot": {"type": "string", "pattern": "^/"},
+    "baseBranch": {"$ref": "#/$defs/text"},
+    "discordChannel": {"$ref": "#/$defs/text"},
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approverGroup", "discord", "github"],
+      "properties": {
+        "approverGroup": {"$ref": "#/$defs/text"},
+        "discord": {"const": true},
+        "github": {"const": true}
+      }
+    },
+    "serviceIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actorId", "githubApp"],
+      "properties": {
+        "actorId": {"$ref": "#/$defs/text"},
+        "githubApp": {"$ref": "#/$defs/text"}
+      }
+    },
+    "routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["defaultRoute"],
+      "properties": {
+        "issue": {"$ref": "#/$defs/routeMapV2"},
+        "pullRequest": {"$ref": "#/$defs/routeMapV2"},
+        "defaultRoute": {"$ref": "#/$defs/routeV2"}
+      }
+    },
+    "stageSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "field", "reconcileSeconds"],
+      "properties": {
+        "kind": {"const": "github-organization-issue-field"},
+        "field": {"$ref": "#/$defs/text"},
+        "reconcileSeconds": {"type": "integer", "minimum": 60}
+      }
+    }
+  }
+}

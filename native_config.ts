@@ -82,6 +82,26 @@ type ControlPlane = {
 };
 
 type IssueAction = "CONSULT" | "EXEC" | "NOTIFY" | "SILENT";
+export type WorkflowV2Route = "notice" | "agent";
+export type ServiceIdentity = {
+  actorId: string;
+  githubApp: string;
+};
+export type WorkflowV2 = {
+  version: 2;
+  repository: string;
+  repoRoot: string;
+  baseBranch?: string;
+  discordChannel: string;
+  approval: { approverGroup: string; discord: true; github: true };
+  serviceIdentity: ServiceIdentity;
+  routing: {
+    issue?: Record<string, WorkflowV2Route>;
+    pullRequest?: Record<string, WorkflowV2Route>;
+    defaultRoute: WorkflowV2Route;
+  };
+  stageSource?: { kind: "github-organization-issue-field"; field: string; reconcileSeconds: number };
+};
 type Workflow = {
   version: 1;
   repository: string;
@@ -108,6 +128,10 @@ type Workflow = {
   };
   pullRequest: { subscriptionFirst: true; unsubscribed: "REVIEW"; includeDrafts: true; authors: "all" };
 };
+export type AnyWorkflow = Workflow | WorkflowV2;
+export function isWorkflowV2(workflow: AnyWorkflow): workflow is WorkflowV2 {
+  return workflow.version === 2;
+}
 
 function invalid(location: string, problem: string): never {
   throw new Error(`${location} ${problem}`);
@@ -338,6 +362,29 @@ export function parseWorkflowConfig(text: string, location = "仓库配置"): Wo
   return { ...workflow, repository, allowedIssueTargetRepos, configRevision: createHash("sha256").update(text).digest("hex") };
 }
 
+export function parseWorkflowConfigV2(text: string, location = "仓库配置"): WorkflowV2 & { configRevision: string } {
+  const schema = JSON.parse(readFileSync(new URL("./config/schema/workflow.v2.schema.json", import.meta.url), "utf8")) as Schema & { $schema: string };
+  if (schema.$schema !== draft) invalid("workflow.v2", "使用了不支持的 Schema 方言");
+  const parsed = readJson(text, location);
+  validate(parsed, schema, schema, location);
+  const workflow = parsed as WorkflowV2;
+  const repository = workflow.repository.toLowerCase();
+  if (!isRepositoryName(repository)) invalid(location, "仓库标识无效");
+  absolutePath(workflow.repoRoot, "repoRoot");
+  if (workflow.baseBranch !== undefined && !isGitBranchName(workflow.baseBranch)) {
+    invalid(`${location}.baseBranch`, "必须是合法的 Git 短分支名");
+  }
+  return { ...workflow, repository, configRevision: createHash("sha256").update(text).digest("hex") };
+}
+
+export function parseAnyWorkflowConfig(text: string, location = "仓库配置"): (Workflow | WorkflowV2) & { configRevision: string } {
+  const raw = readJson(text, location);
+  if (raw && typeof raw === "object" && !Array.isArray(raw) && (raw as { version?: unknown }).version === 2) {
+    return parseWorkflowConfigV2(text, location);
+  }
+  return parseWorkflowConfig(text, location);
+}
+
 function validateWorkflow(workflow: Workflow, location: string) {
   if (workflow.botProtocolPath !== undefined && (!workflow.baseBranch || !isBotProtocolPath(workflow.botProtocolPath))) {
     invalid(`${location}.botProtocolPath`, "必须是安全的仓库相对路径且同时配置 baseBranch");
@@ -415,6 +462,7 @@ export function readNativeConfig(path: string) {
   }
 
   const workflows = new Map<string, Workflow & { configRevision: string }>();
+  const v2Workflows = new Map<string, WorkflowV2 & { configRevision: string }>();
   const files = new Set([globalFile.canonical]);
   for (const [index, file] of instance.workflowConfigs.entries()) {
     const location = `仓库配置[${index}]`;
@@ -422,25 +470,38 @@ export function readNativeConfig(path: string) {
     if (files.has(canonical)) invalid(location, "重复载入配置文件");
     files.add(canonical);
     instance.workflowConfigs[index] = canonical;
-    const workflow = parseWorkflowConfig(text, location);
-    const { repository, identityProfiles: { execution, review } } = workflow;
-    if (workflows.has(repository)) invalid(location, "重复配置仓库");
+    const workflow = parseAnyWorkflowConfig(text, location);
+    const { repository } = workflow;
+    if (workflows.has(repository) || v2Workflows.has(repository)) invalid(location, "重复配置仓库");
+    if (!Object.hasOwn(instance.discord.channelIds, workflow.discordChannel)) invalid(location, "引用了未登记的 Discord 频道");
+    if (!Object.hasOwn(instance.approverGroups, workflow.approval.approverGroup)) invalid(location, "引用了未登记的审批组");
+    if (isWorkflowV2(workflow)) {
+      if (!Object.hasOwn(instance.githubApps, workflow.serviceIdentity.githubApp)) {
+        invalid(location, "v2 服务身份引用了未登记的 GitHub App");
+      }
+      v2Workflows.set(repository, {
+        ...workflow,
+        repoRoot: trustedPath(workflow.repoRoot, trustedRoots, "repoRoot"),
+      });
+      continue;
+    }
+    const { identityProfiles: { execution, review } } = workflow;
     if (!Object.hasOwn(instance.githubApps, execution) || !Object.hasOwn(instance.githubApps, review)
       || instance.githubApps[execution].ghProfile !== "local-agent" || instance.githubApps[review].ghProfile !== "grok-bot") {
       invalid(location, "执行角色必须引用 local-agent，审查角色必须引用 grok-bot");
     }
-    if (!Object.hasOwn(instance.discord.channelIds, workflow.discordChannel)) invalid(location, "引用了未登记的 Discord 频道");
-    if (!Object.hasOwn(instance.approverGroups, workflow.approval.approverGroup)) invalid(location, "引用了未登记的审批组");
     workflows.set(repository, {
       ...workflow,
       repoRoot: trustedPath(workflow.repoRoot, trustedRoots, "repoRoot"),
       entrySkill: trustedPath(workflow.entrySkill, trustedRoots, "entrySkill"),
     });
   }
-  return { instance, global, trustedRoots, workflows };
+  return { instance, global, trustedRoots, workflows, v2Workflows };
 }
 
-export type NativeConfig = ReturnType<typeof readNativeConfig>;
+export type NativeConfig = Omit<ReturnType<typeof readNativeConfig>, "v2Workflows"> & {
+  v2Workflows?: Map<string, WorkflowV2 & { configRevision: string }>;
+};
 
 const execFileAsync = promisify(execFile);
 const keychainCommand = "/usr/bin/security";

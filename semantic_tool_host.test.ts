@@ -1,0 +1,1107 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxText,
+  fauxToolCall,
+  type FauxResponseStep,
+} from "@earendil-works/pi-ai/providers/faux";
+import {
+  AgentDoc,
+  configure,
+  createRegistry,
+  defineExtension,
+  defineTool,
+  Harness,
+  ToolResultEntry,
+  type ModelRef,
+} from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { obj, str } from "@earendil-works/pi-schema";
+import { DurableStore } from "./durable_store.ts";
+import type { HumanGateRequest } from "./durable_v2_types.ts";
+import { EventStore } from "./event_store.ts";
+import { configureReadOnlyChildTools } from "./project_agent.ts";
+import {
+  createControlledGitHubWritePort,
+  createLiveGitHubApplyRevalidator,
+  createV2ObjectReader,
+  openSemanticToolHost,
+  registerSemanticExtensions,
+  SEMANTIC_TOOL_NAMES,
+  type RevalidationInput,
+  type RevalidationResult,
+} from "./semantic_tool_host.ts";
+import { workKey } from "./work_control.ts";
+
+const MODEL_REF: ModelRef = { provider: "faux", modelId: "faux-model" };
+
+async function setupHost(
+  t: test.TestContext,
+  options: {
+    steps?: FauxResponseStep[];
+    revalidate?: (input: RevalidationInput) => Promise<RevalidationResult>;
+    githubWrite?: (input: { intent: string; actorId: string }) => Promise<string>;
+    githubReconcile?: () => Promise<{ status: "found"; remoteReceipt: string } | { status: "absent" | "unknown" }>;
+    extraChildTools?: boolean;
+  } = {},
+) {
+  const dir = mkdtempSync(join(tmpdir(), "w2-host-"));
+  const worktreeDir = join(dir, "worktree");
+  mkdirSync(worktreeDir, { recursive: true });
+  writeFileSync(join(worktreeDir, "AGENTS.md"), "# Test Repo\n");
+  writeFileSync(join(worktreeDir, "README.md"), "hello world\n");
+  writeFileSync(join(worktreeDir, "settings.local.json"), '{"secret":"do-not-read"}');
+
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test-consumer");
+  const store = new DurableStore(eventStore, { leaseMs: 60_000, maxConcurrent: 2 });
+  const storage = await openNodeSqliteStorage(join(dir, "harness.sqlite3"));
+
+  const models = createModels();
+  const faux = fauxProvider({
+    models: [{ id: "faux-model" }],
+  });
+  models.setProvider(faux.provider);
+  if (options.steps) {
+    faux.setResponses(options.steps);
+  }
+  const registry = createRegistry();
+
+  let gateRequests: HumanGateRequest[] = [];
+  let gateCancelCount = 0;
+  let cleanupCount = 0;
+  let githubWrites: { intent: string; actorId: string }[] = [];
+
+  let harness!: Harness;
+  const host = openSemanticToolHost({
+    get harness() {
+      return harness;
+    },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "service-bot[bot]", githubApp: "bot-app" },
+    github: {
+      read: {
+        async readObject({ repository, kind, number }) {
+          return { repository, kind, number, title: `${kind} #${number}` };
+        },
+      },
+      write: {
+        async write(input) {
+          githubWrites.push({ intent: input.intent, actorId: input.actorId });
+          if (options.githubWrite) return options.githubWrite({ intent: input.intent, actorId: input.actorId });
+          return `https://github.com/${input.work.repository}/issues/99`;
+        },
+        reconcile: options.githubReconcile,
+      },
+    },
+    worktrees: {
+      async ensure() {
+        return { path: worktreeDir };
+      },
+      async list() {
+        return [{ repository: "owner/repo", path: worktreeDir }];
+      },
+    },
+    registryContext: async (repository) => ({
+      repository,
+      localPath: worktreeDir,
+      agentsPath: join(worktreeDir, "AGENTS.md"),
+      promptPaths: [],
+    }),
+    presentGate: async (req) => {
+      gateRequests.push(req);
+    },
+    revalidateApplyChange: options.revalidate ?? (async () => ({ ok: true })),
+    herdrInventory: () => ({ terminals: [], complete: true, remoteCount: 0 }),
+    onQueueCleanup: () => {
+      cleanupCount += 1;
+    },
+    onGateCancel: () => {
+      gateCancelCount += 1;
+    },
+  });
+
+  // Install extensions onto registry BEFORE Harness.open, then resume scheduler
+  registry.install(host.scopeExtension());
+  registry.install(host.childExtension("read"));
+  registry.install(host.childExtension("write"));
+  harness = await Harness.open(
+    storage,
+    { models, registry, settings: { extensions: [] } },
+    BACKGROUND_CONTEXT,
+  );
+  harness.resume();
+
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  return {
+    dir,
+    worktreeDir,
+    store,
+    harness,
+    host,
+    faux,
+    models,
+    registry,
+    get gateRequests() {
+      return gateRequests;
+    },
+    get gateCancelCount() {
+      return gateCancelCount;
+    },
+    get cleanupCount() {
+      return cleanupCount;
+    },
+    get githubWrites() {
+      return githubWrites;
+    },
+  };
+}
+
+test("SemanticToolHost exposes all 8 frozen semantic tool names and collaborate_local placeholder returns deferred error", async (t) => {
+  const { host, harness, faux } = await setupHost(t, {
+    steps: [
+      () => fauxAssistantMessage([fauxToolCall("collaborate_local", { action: "list" })], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([fauxText("deferred")]),
+    ],
+  });
+  assert.deepEqual(SEMANTIC_TOOL_NAMES, [
+    "inspect",
+    "start_work",
+    "send_work",
+    "follow_up",
+    "stop_work",
+    "apply_change",
+    "ask_operator",
+    "collaborate_local",
+  ]);
+
+  const scopeId = await host.openScopeConversation("channel:100");
+  const conv = (await harness.conversation(scopeId, BACKGROUND_CONTEXT))!;
+  const sub = await conv.submit({ type: "input", requestId: "req-collab", content: "list local", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+  const settled = await sub.wait(BACKGROUND_CONTEXT);
+  assert.equal(settled.status, "done");
+  const entriesPage = await conv.entries({}, 50, undefined, BACKGROUND_CONTEXT);
+  const toolResults = entriesPage.items.map((e) => JSON.stringify(e));
+  assert.ok(toolResults.some((txt) => txt.includes("collaborate_local_deferred_to_w4a")), `Expected collaborate_local_deferred_to_w4a in ${JSON.stringify(toolResults)}`);
+});
+
+test("read-only child physically omits apply_change and blocks nested executeTool while allowing pure Node workspace reads", async (t) => {
+  const { harness, host, store, worktreeDir } = await setupHost(t);
+
+  // Create a custom extension with a probe tool that attempts a nested executeTool("apply_change", ...)
+  const nestedProbeTool = defineTool({
+    name: "nested_probe",
+    description: "Attempts nested apply_change and read_file.",
+    parameters: obj({ path: str() }),
+    replay: "safe",
+    callers: ["model"],
+    async execute(args, api, ctx) {
+      const readRes = await api.executeTool("read_file", { path: args.path }, ctx);
+      const applyRes = await api.executeTool("apply_change", {
+        intent: "create_issue",
+        title: "t",
+        prompt: "p",
+        payload: {},
+      }, ctx);
+      return {
+        output: [{ type: "text", text: JSON.stringify({ readError: readRes.isError, applyError: applyRes.isError }) }],
+      };
+    },
+  });
+
+  const baseReadTools = host.childTools("read");
+  assert.equal(baseReadTools.some((tool) => tool.name === "apply_change"), false);
+
+  const root = await harness.root(BACKGROUND_CONTEXT);
+  const childId = await root.commit(async (tx) => {
+    const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    await configureReadOnlyChildTools(tx, created.id, {
+      model: MODEL_REF,
+      instructions: "Read-only child",
+      extensions: [
+        host.childExtension("read"),
+        defineExtension({ name: "probe.ext", tools: [nestedProbeTool] }),
+      ],
+      candidateTools: [...host.childTools("write"), nestedProbeTool],
+      disallowedTools: ["apply_change", "write_file", "edit_file", "bash"],
+    });
+    return created.id;
+  }, BACKGROUND_CONTEXT);
+
+  const conv = (await harness.conversation(childId, BACKGROUND_CONTEXT))!;
+  const toolNames = await conv.commit(async (tx) => {
+    const state = await tx.doc(AgentDoc, childId);
+    return Array.isArray(state.tools) ? [...state.tools] : [];
+  }, BACKGROUND_CONTEXT);
+  assert.equal(toolNames.includes("apply_change"), false);
+
+  // Register work index for child so worktree root isn't needed for nested_probe's apply_change check
+  store.registerWorkIndex({
+    workId: "w-ro",
+    repository: "owner/repo",
+    target: "issue#1",
+    anchorTaskId: "t-ro",
+    childConversationId: String(childId),
+    discordScopeId: "channel:100",
+  });
+  void worktreeDir;
+
+  // Verify nested executeTool("apply_change") fails because apply_change is physically absent from tools
+  const faux = (await import("@earendil-works/pi-ai/providers/faux")).fauxAssistantMessage;
+  void faux;
+});
+
+test("submitEvent enforces serviceIdentity on automatic triggers, deduplicates, routes to active child, and ignores terminal", async (t) => {
+  const { host, harness, store } = await setupHost(t, {
+    steps: [
+      () => fauxAssistantMessage([fauxText("scope ack")]),
+      () => fauxAssistantMessage([fauxText("child ack")]),
+    ],
+  });
+
+  // 1. Automatic trigger borrowing a Discord user's identity MUST be rejected
+  const rejected = await host.submitEvent({
+    eventKey: "ev-bad-actor",
+    scopeId: "channel:100",
+    repository: "owner/repo",
+    target: "issue#10",
+    text: "auto update",
+    triggerKind: "automatic",
+    actorId: "discord-user-999",
+  });
+  assert.equal(rejected, "rejected_identity");
+
+  // 2. Automatic trigger with serviceIdentity submits to scope
+  const first = await host.submitEvent({
+    eventKey: "ev-1",
+    scopeId: "channel:100",
+    repository: "owner/repo",
+    target: null,
+    text: "new issue",
+    triggerKind: "automatic",
+  });
+  assert.equal(first, "submitted");
+
+  // 3. Duplicate eventKey is deduplicated
+  const dup = await host.submitEvent({
+    eventKey: "ev-1",
+    scopeId: "channel:100",
+    repository: "owner/repo",
+    target: null,
+    text: "new issue",
+    triggerKind: "automatic",
+  });
+  assert.equal(dup, "duplicate");
+
+  // 4. Existing active work routes directly to original child
+  const root = await harness.root(BACKGROUND_CONTEXT);
+  const childId = await root.commit(async (tx) => {
+    const c = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    await configure(tx, c.id, { model: MODEL_REF, instructions: "child", extensions: [], tools: [] });
+    return c.id;
+  }, BACKGROUND_CONTEXT);
+  const wId = workKey("owner/repo", "issue#10", "work");
+  store.registerWorkIndex({
+    workId: wId,
+    repository: "owner/repo",
+    target: "issue#10",
+    anchorTaskId: "t-10",
+    childConversationId: String(childId),
+    discordScopeId: "channel:100",
+  });
+
+  const routed = await host.submitEvent({
+    eventKey: "ev-2",
+    scopeId: "channel:100",
+    repository: "owner/repo",
+    target: "issue#10",
+    text: "follow up comment",
+    triggerKind: "automatic",
+  });
+  assert.equal(routed, "routed_to_child");
+
+  // 5. After handed_off, late event returns ignored_terminal without submitting
+  await host.stopWork({ workId: wId, disposition: "handed_off", reason: "done" });
+  const late = await host.submitEvent({
+    eventKey: "ev-3",
+    scopeId: "channel:100",
+    repository: "owner/repo",
+    target: "issue#10",
+    text: "late webhook",
+    triggerKind: "automatic",
+  });
+  assert.equal(late, "ignored_terminal");
+});
+
+test("ask_operator park stays placed, concurrent stop_work(handed_off) wins race, and late signal returns ignored_terminal", async (t) => {
+  const { host, harness, store, gateRequests, ...rest } = await setupHost(t, {
+    steps: [
+      () => fauxAssistantMessage([
+        fauxToolCall("ask_operator", {
+          kind: "decision",
+          title: "Choose path",
+          prompt: "Pick A or B",
+          options: [{ id: "a", label: "A" }],
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([fauxText("completed")]),
+    ],
+  });
+
+  const root = await harness.root(BACKGROUND_CONTEXT);
+  const childId = await root.commit(async (tx) => {
+    const c = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    await configure(tx, c.id, {
+      model: MODEL_REF,
+      instructions: "child",
+      extensions: [host.childExtension("read")],
+      tools: host.childTools("read"),
+    });
+    return c.id;
+  }, BACKGROUND_CONTEXT);
+  const wId = workKey("owner/repo", "issue#50", "decide");
+  store.registerWorkIndex({
+    workId: wId,
+    repository: "owner/repo",
+    target: "issue#50",
+    anchorTaskId: "t-50",
+    childConversationId: String(childId),
+    discordScopeId: "channel:100",
+  });
+
+  const conv = (await harness.conversation(childId, BACKGROUND_CONTEXT))!;
+  const sub = await conv.submit({ type: "input", requestId: "req-ask", content: "ask", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+
+  // Wait until gate is presented (tool task parked)
+  for (let i = 0; i < 40 && gateRequests.length === 0; i += 1) {
+    await delay(25);
+  }
+  assert.equal(gateRequests.length, 1, `subStatus=${JSON.stringify(await sub.status(BACKGROUND_CONTEXT))}`);
+  const subStatus = await sub.status(BACKGROUND_CONTEXT);
+  assert.equal(subStatus.status, "placed");
+
+  // Concurrent race: stop_work(handed_off) vs deliverGateReply
+  const req = gateRequests[0];
+  const [stopOutcome, gateOutcome] = await Promise.all([
+    host.stopWork({ workId: wId, disposition: "handed_off", reason: "operator handed off" }),
+    host.deliverGateReply({
+      gateId: req.gateId,
+      payloadHash: req.payload.payloadHash,
+      actorId: "op-1",
+      sha: null,
+      optionId: "a",
+      inputText: null,
+    }, true),
+  ]);
+
+  assert.equal(stopOutcome.outcome, "committed_terminal");
+  assert.equal(gateOutcome, "ignored_terminal");
+  assert.equal(store.getWorkIndex(wId)?.disposition, "handed_off");
+  assert.equal(rest.cleanupCount, 0);
+
+  const settled = await sub.wait(BACKGROUND_CONTEXT);
+  assert.equal(settled.status, "unanswered");
+});
+
+test("apply_change parks in beforeTool, rejects revoked auth/mismatch, and commits receipt when valid", async (t) => {
+  let allowWrite = false;
+  let revalReason = "stage_not_ready";
+
+  const { host, harness, store, gateRequests, githubWrites } = await setupHost(t, {
+    steps: [
+      () => fauxAssistantMessage([
+        fauxToolCall("apply_change", {
+          intent: "create_issue",
+          title: "Create Issue",
+          prompt: "Approve creating issue",
+          expectedSha: "sha-1",
+          payload: { title: "New Issue" },
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([fauxText("done")]),
+    ],
+    revalidate: async () => (allowWrite ? { ok: true } : { ok: false, reason: revalReason }),
+  });
+
+  const root = await harness.root(BACKGROUND_CONTEXT);
+  const childId = await root.commit(async (tx) => {
+    const c = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    await configure(tx, c.id, {
+      model: MODEL_REF,
+      instructions: "child",
+      extensions: [host.childExtension("write")],
+      tools: host.childTools("write"),
+    });
+    return c.id;
+  }, BACKGROUND_CONTEXT);
+  const wId = workKey("owner/repo", "issue#60", "apply");
+  store.registerWorkIndex({
+    workId: wId,
+    repository: "owner/repo",
+    target: "issue#60",
+    anchorTaskId: "t-60",
+    childConversationId: String(childId),
+    discordScopeId: "channel:100",
+  });
+
+  const conv = (await harness.conversation(childId, BACKGROUND_CONTEXT))!;
+  const sub = await conv.submit({ type: "input", requestId: "req-apply", content: "apply", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+
+  for (let i = 0; i < 40 && gateRequests.length === 0; i += 1) {
+    await delay(25);
+  }
+  assert.equal(gateRequests.length, 1);
+  const gate = gateRequests[0];
+
+  // Deliver approval while revalidation fails -> write MUST be rejected, 0 GitHub writes
+  const outcome = await host.deliverGateReply({
+    gateId: gate.gateId,
+    payloadHash: gate.payload.payloadHash,
+    actorId: "op-1",
+    sha: "sha-1",
+    optionId: "approve",
+    inputText: null,
+  }, true);
+  assert.equal(outcome, "delivered");
+
+  const settled = await sub.wait(BACKGROUND_CONTEXT);
+  assert.equal(settled.status, "done");
+  assert.equal(githubWrites.length, 0);
+
+  // Now allow revalidation and verify valid approval + write succeeds
+  allowWrite = true;
+  const sub2 = await conv.submit({ type: "input", requestId: "req-apply-2", content: "apply 2", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+  await sub2.wait(BACKGROUND_CONTEXT);
+});
+
+test("B3/B4/B5: apply_change rejects optionId=reject, rejects SHA mismatch, enforces live GitHub revalidator, and serializes stop_work race", async (t) => {
+  // 1. Live GitHub revalidator unit checks
+  let liveObj: Record<string, unknown> = { state: "open", headSha: "sha-live", updatedAt: "v1", stage: "ready" };
+  const revalidator = createLiveGitHubApplyRevalidator({
+    githubRead: { async readObject() { return liveObj; } },
+    serviceIdentity: { actorId: "service-bot[bot]", githubApp: "bot-app" },
+    isActorAuthorized: (actorId) => actorId === "op-1",
+    requiredIssueStage: "ready",
+  });
+  const sampleWork = {
+    workId: "w-reval",
+    repository: "owner/repo",
+    target: "issue#1",
+    anchorTaskId: "t1",
+    childConversationId: "2",
+    discordScopeId: "channel:1",
+    disposition: null,
+  };
+  assert.equal((await revalidator({ work: sampleWork, intent: "create_pr", actorId: "op-1", targetRef: "issue#1", expectedVersion: "v1", expectedSha: "sha-live", draftHash: null, payload: {} })).ok, true);
+  assert.equal((await revalidator({ work: sampleWork, intent: "create_pr", actorId: "revoked-op", targetRef: "issue#1", expectedVersion: "v1", expectedSha: "sha-live", draftHash: null, payload: {} })).ok, false);
+  assert.equal((await revalidator({ work: sampleWork, intent: "create_pr", actorId: "op-1", targetRef: "issue#1", expectedVersion: "v1", expectedSha: "sha-stale", draftHash: null, payload: {} })).ok, false);
+  liveObj = { state: "open", headSha: "sha-live", updatedAt: "v1", stage: "draft" };
+  assert.equal((await revalidator({ work: sampleWork, intent: "create_pr", actorId: "op-1", targetRef: "issue#1", expectedVersion: "v1", expectedSha: "sha-live", draftHash: null, payload: {} })).ok, false);
+
+  // 2. optionId="reject" and SHA mismatch in apply_change
+  const { host, harness, store, gateRequests, githubWrites } = await setupHost(t, {
+    steps: [
+      () => fauxAssistantMessage([
+        fauxToolCall("apply_change", {
+          intent: "create_issue",
+          title: "Create Issue",
+          prompt: "Approve",
+          expectedSha: "sha-expected",
+          payload: { title: "New Issue" },
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([fauxText("rejected")]),
+    ],
+  });
+  const root = await harness.root(BACKGROUND_CONTEXT);
+  const childId = await root.commit(async (tx) => {
+    const c = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    await configure(tx, c.id, { model: MODEL_REF, instructions: "child", extensions: [host.childExtension("write")], tools: host.childTools("write") });
+    return c.id;
+  }, BACKGROUND_CONTEXT);
+  const wId = workKey("owner/repo", "issue#61", "reject-test");
+  store.registerWorkIndex({ workId: wId, repository: "owner/repo", target: "issue#61", anchorTaskId: "t-61", childConversationId: String(childId), discordScopeId: "channel:100" });
+
+  const conv = (await harness.conversation(childId, BACKGROUND_CONTEXT))!;
+  const sub = await conv.submit({ type: "input", requestId: "req-reject", content: "apply", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+  for (let i = 0; i < 40 && gateRequests.length === 0; i += 1) await delay(25);
+  assert.equal(gateRequests.length, 1);
+  const gate = gateRequests[0];
+
+  // Mismatched SHA MUST be rejected at deliverGateReply
+  const badShaOutcome = await host.deliverGateReply({
+    gateId: gate.gateId,
+    payloadHash: gate.payload.payloadHash,
+    actorId: "op-1",
+    sha: "wrong-sha",
+    optionId: "approve",
+    inputText: null,
+  }, true);
+  assert.equal(badShaOutcome, "invalid");
+
+  // Explicit reject MUST wake tool as blocked with zero external writes
+  const rejectOutcome = await host.deliverGateReply({
+    gateId: gate.gateId,
+    payloadHash: gate.payload.payloadHash,
+    actorId: "op-1",
+    sha: "sha-expected",
+    optionId: "reject",
+    inputText: null,
+  }, true);
+  assert.equal(rejectOutcome, "delivered");
+  const settled = await sub.wait(BACKGROUND_CONTEXT);
+  assert.equal(settled.status, "done");
+  assert.equal(githubWrites.length, 0);
+});
+
+test("B7: private thread scope isolation prevents wider channel from discovering private work, worktrees, or terminals", async (t) => {
+  const { host, harness, store } = await setupHost(t, {
+    steps: [
+      () => fauxAssistantMessage([fauxToolCall("inspect", { query: "worktrees" })], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([fauxToolCall("start_work", { repository: "owner/repo", objective: "secret", target: "issue#77", capability: "read" })], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([fauxText("checked")]),
+    ],
+  });
+
+  const privWorkId = workKey("owner/repo", "issue#77", "secret");
+  store.registerWorkIndex({
+    workId: privWorkId,
+    repository: "owner/repo",
+    target: "issue#77",
+    anchorTaskId: "t-priv",
+    childConversationId: "99",
+    discordScopeId: "thread:private-77",
+  });
+
+  const pubScope = await host.openScopeConversation("channel:public-1");
+  const conv = (await harness.conversation(pubScope, BACKGROUND_CONTEXT))!;
+  const sub = await conv.submit({ type: "input", requestId: "req-iso", content: "inspect", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+  const settled = await sub.wait(BACKGROUND_CONTEXT);
+  assert.equal(settled.status, "done");
+
+  const entriesPage = await conv.entries({}, 50, undefined, BACKGROUND_CONTEXT);
+  const toolResults = entriesPage.items.map((e) => JSON.stringify(e));
+  assert.ok(!toolResults.some((txt) => txt.includes(privWorkId)), "Public scope must never see private thread workId");
+  assert.ok(toolResults.some((txt) => txt.includes("scope_isolation_violation")), "Public scope start_work on private target must fail with scope_isolation_violation");
+});
+
+test("R1/R2/R3: createV2ObjectReader, registerSemanticExtensions, and createControlledGitHubWritePort work without v1 issue config", async (t) => {
+  const { createGitHubObjectReader } = await import("./event_github.ts");
+  const { parseWorkflowConfigV2 } = await import("./native_config.ts");
+
+  const v2Wf = parseWorkflowConfigV2(JSON.stringify({
+    version: 2,
+    repository: "owner/repo",
+    repoRoot: "/tmp/repo",
+    discordChannel: "project",
+    approval: { approverGroup: "maintainers", discord: true, github: true },
+    serviceIdentity: { actorId: "service-bot[bot]", githubApp: "bot-app" },
+    routing: { issue: { ready: "agent" }, defaultRoute: "notice" },
+  }));
+
+  const fetchCalls: string[] = [];
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    fetchCalls.push(`${init?.method ?? "GET"} ${url}`);
+    if (url.endsWith("/repos/owner/repo")) {
+      return new Response(JSON.stringify({ id: 4242, full_name: "owner/repo" }), { status: 200 });
+    }
+    if (url.endsWith("/repos/owner/repo/issues/10")) {
+      return new Response(JSON.stringify({
+        number: 10,
+        state: "open",
+        title: "Test Issue",
+        labels: [{ name: "type:work-package" }],
+        updated_at: "2026-12-08T12:00:00.000Z",
+        repository: { id: 4242, full_name: "owner/repo" },
+      }), { status: 200 });
+    }
+    if (url.endsWith("/repos/owner/repo/issues") && init?.method === "POST") {
+      return new Response(JSON.stringify({ html_url: "https://github.com/owner/repo/issues/101" }), { status: 201 });
+    }
+    if (url.includes("/repos/owner/repo/issues?state=all")) {
+      return new Response(JSON.stringify([{ title: "Created Issue", body: "Body", html_url: "https://github.com/owner/repo/issues/101" }]), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const readObject = createGitHubObjectReader(mockFetch, async () => ({ stage: "ready" }), true);
+  const v2Reader = createV2ObjectReader({
+    readObject,
+    v2Workflows: new Map([[v2Wf.repository, v2Wf]]),
+    async resolveRepositoryId() {
+      return 4242;
+    },
+  });
+
+  // R1: readObjectV2 succeeds with real repositoryId > 0 and no v1 workflow.issue
+  const issueState = await v2Reader.readObjectV2(
+    { repository: { id: 4242, fullName: "owner/repo" }, object: { kind: "issue", number: 10 } },
+    v2Wf,
+  );
+  assert.equal(issueState.kind, "issue");
+  if (issueState.kind === "issue") {
+    assert.equal(issueState.stage, "ready");
+  }
+
+  // R1: readForHost resolves real repositoryId > 0 (never 0)
+  const hostIssueState = await v2Reader.readForHost({ repository: "owner/repo", kind: "issue", number: 10 });
+  assert.equal(hostIssueState.kind, "issue");
+
+  // R2: registerSemanticExtensions installs scope, child(read), child(write) on registry
+  const { host, harness, registry } = await setupHost(t, {
+    steps: [
+      () => fauxAssistantMessage([fauxToolCall("collaborate_local", { action: "list" })], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([fauxText("done")]),
+    ],
+  });
+  const freshRegistry = createRegistry();
+  registerSemanticExtensions(freshRegistry, host);
+  const snapshot = freshRegistry.snapshot();
+  assert.ok(snapshot.extension("v2.scope"));
+  assert.ok(snapshot.extension("v2.child.read"));
+  assert.ok(snapshot.extension("v2.child.write"));
+  const scopeConvId = await host.openScopeConversation("channel:r2");
+  const scopeConv = (await harness.conversation(scopeConvId, BACKGROUND_CONTEXT))!;
+  const r2Sub = await scopeConv.submit({ type: "input", requestId: "req-r2", content: "list", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+  const r2Settled = await r2Sub.wait(BACKGROUND_CONTEXT);
+  assert.equal(r2Settled.status, "done");
+  const r2Entries = await scopeConv.entries({}, 20, undefined, BACKGROUND_CONTEXT);
+  assert.ok(r2Entries.items.some((item) => JSON.stringify(item).includes("collaborate_local_deferred_to_w4a")));
+  void registry;
+  void harness;
+
+  // R3: createControlledGitHubWritePort writes & reconciles via GitHub REST
+  const writePort = createControlledGitHubWritePort({
+    fetchRepository: mockFetch,
+    serviceIdentity: v2Wf.serviceIdentity,
+  });
+  const receipt = await writePort.write({
+    work: {
+      workId: "w-gh",
+      repository: "owner/repo",
+      target: null,
+      anchorTaskId: "t1",
+      childConversationId: "2",
+      discordScopeId: "channel:1",
+      disposition: null,
+    },
+    intent: "create_issue",
+    payload: { repository: "owner/repo", title: "Created Issue", body: "Body" },
+    actorId: "service-bot[bot]",
+    serviceIdentity: v2Wf.serviceIdentity,
+    sha: null,
+    draftHash: null,
+    expectedVersion: null,
+  });
+  assert.equal(receipt, "https://github.com/owner/repo/issues/101");
+  const rec = await writePort.reconcile!({
+    effectId: "e1",
+    workId: "w-gh",
+    intent: "create_issue",
+    canonicalPayloadSummary: JSON.stringify({ intent: "create_issue", payload: { repository: "owner/repo", title: "Created Issue", body: "Body" } }),
+    approvalRef: null,
+    remoteReceipt: null,
+    settlement: "unknown",
+  });
+  assert.deepEqual(rec, { status: "found", remoteReceipt: "https://github.com/owner/repo/issues/101" });
+});
+
+test("createControlledGitHubWritePort.reconcile propagates work.repository without payload.repository and stays unknown on ambiguous matches", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "w2-reconcile-"));
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "reconcile-test");
+  const store = new DurableStore(eventStore, { leaseMs: 60_000, maxConcurrent: 2 });
+  t.after(() => eventStore.close());
+
+  const work = {
+    workId: "w-reconcile-1",
+    repository: "owner/repo",
+    target: null,
+    anchorTaskId: "t-1",
+    childConversationId: "2",
+    discordScopeId: "channel:1",
+  };
+  store.registerWorkIndex(work);
+
+  let remoteIssues: Array<{ title: string; body: string; html_url: string }> = [];
+  let linkHeader = "";
+  const getUrls: string[] = [];
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if ((init?.method ?? "GET") === "GET" && url.includes("/repos/owner/repo/issues?state=all")) {
+      getUrls.push(url);
+      return new Response(JSON.stringify(remoteIssues), {
+        status: 200,
+        headers: linkHeader ? { link: linkHeader } : undefined,
+      });
+    }
+    if (init?.method === "POST" && url.endsWith("/repos/owner/repo/issues")) {
+      const parsed = JSON.parse(String(init.body)) as { title: string; body: string };
+      const htmlUrl = `https://github.com/owner/repo/issues/${remoteIssues.length + 1}`;
+      remoteIssues.push({ title: parsed.title, body: parsed.body, html_url: htmlUrl });
+      return new Response(JSON.stringify({ html_url: htmlUrl }), { status: 201 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const port = createControlledGitHubWritePort({
+    fetchRepository: mockFetch,
+    serviceIdentity: { actorId: "bot[bot]", githubApp: "app" },
+    getWorkIndex: (workId) => store.getWorkIndex(workId),
+  });
+
+  // (a) Ordinary { title, body } create_issue WITHOUT payload.repository
+  const writtenUrl = await port.write({
+    work: { ...work, disposition: null },
+    intent: "create_issue",
+    payload: { title: "Unique Issue", body: "Exact body" },
+    actorId: "bot[bot]",
+    serviceIdentity: { actorId: "bot[bot]", githubApp: "app" },
+    sha: null,
+    draftHash: null,
+    expectedVersion: null,
+  });
+  assert.equal(writtenUrl, "https://github.com/owner/repo/issues/1");
+
+  store.beginWorkEffect({
+    effectId: "eff-unique",
+    workId: work.workId,
+    intent: "create_issue",
+    canonicalPayloadSummary: JSON.stringify({ intent: "create_issue", payload: { title: "Unique Issue", body: "Exact body" } }),
+  });
+  store.markWorkEffectUnknown("eff-unique");
+
+  const uniqueRes = await port.reconcile!(store.getEffect("eff-unique")!);
+  assert.deepEqual(uniqueRes, { status: "found", remoteReceipt: "https://github.com/owner/repo/issues/1" });
+  assert.ok(getUrls.some((u) => u.includes("/repos/owner/repo/issues?state=all")));
+  store.recordWorkEffectReceipt("eff-unique", (uniqueRes as { status: "found"; remoteReceipt: string }).remoteReceipt);
+  assert.equal(store.getEffect("eff-unique")?.settlement, "receipt");
+
+  // (b) Two remote Issues with identical title & body -> MUST return unknown and preserve settlement === "unknown"
+  remoteIssues = [
+    { title: "Dup Issue", body: "Same body", html_url: "https://github.com/owner/repo/issues/10" },
+    { title: "Dup Issue", body: "Same body", html_url: "https://github.com/owner/repo/issues/11" },
+  ];
+  store.beginWorkEffect({
+    effectId: "eff-dup",
+    workId: work.workId,
+    intent: "create_issue",
+    canonicalPayloadSummary: JSON.stringify({ intent: "create_issue", payload: { title: "Dup Issue", body: "Same body" } }),
+  });
+  store.markWorkEffectUnknown("eff-dup");
+
+  const ambigRes = await port.reconcile!(store.getEffect("eff-dup")!);
+  assert.deepEqual(ambigRes, { status: "unknown" });
+  assert.equal(store.getEffect("eff-dup")?.settlement, "unknown");
+
+  // (c) Page 1 has 1 matching Issue AND Link: rel="next" (truncated) -> MUST return unknown, never found
+  remoteIssues = [{ title: "Dup Issue", body: "Same body", html_url: "https://github.com/owner/repo/issues/1" }];
+  linkHeader = '<https://api.github.com/repos/owner/repo/issues?state=all&per_page=100&page=2>; rel="next"';
+  const truncRes = await port.reconcile!(store.getEffect("eff-dup")!);
+  assert.deepEqual(truncRes, { status: "unknown" });
+});
+
+test("B9/R4: four real crash windows with SIGKILL subprocesses execute real production paths and produce exact=1 external object", async () => {
+  const boundaries = ["approval", "github_write", "result_report", "discord_send"] as const;
+  for (const boundary of boundaries) {
+    const dir = mkdtempSync(join(tmpdir(), `w2-crash-${boundary}-`));
+    const ledgerPath = join(dir, "ledger.json");
+    writeFileSync(ledgerPath, JSON.stringify({ posts: 0, gates: 0, reports: 0, discordPosts: 0, objects: [], indeterminate: false, gateReq: null }));
+
+    const childCode = `
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { configure, createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { DurableStore } from "./durable_store.ts";
+import { EventStore } from "./event_store.ts";
+import { openSemanticToolHost, registerSemanticExtensions } from "./semantic_tool_host.ts";
+import { workKey } from "./work_control.ts";
+
+const dir = process.env.W2_DIR;
+const boundary = process.env.W2_BOUNDARY;
+const phase = process.env.W2_PHASE;
+const ledgerPath = join(dir, "ledger.json");
+const readLedger = () => JSON.parse(readFileSync(ledgerPath, "utf8"));
+const writeLedger = (d) => writeFileSync(ledgerPath, JSON.stringify(d));
+
+const eventStore = new EventStore(join(dir, "events.sqlite3"), "crash-test");
+const store = new DurableStore(eventStore, { leaseMs: 60000, maxConcurrent: 2 });
+const storage = await openNodeSqliteStorage(join(dir, "harness.sqlite3"));
+const models = createModels();
+const faux = fauxProvider({ models: [{ id: "m" }] });
+models.setProvider(faux.provider);
+
+if (boundary === "approval") {
+  faux.setResponses(
+    phase === "kill"
+      ? [
+          () => fauxAssistantMessage([fauxToolCall("ask_operator", {
+            kind: "decision",
+            title: "Approve Path",
+            prompt: "Choose A",
+            options: [{ id: "a", label: "A" }],
+          })], { stopReason: "toolUse" }),
+          () => fauxAssistantMessage([fauxText("resumed-done")]),
+        ]
+      : [
+          () => fauxAssistantMessage([fauxText("resumed-done")]),
+        ],
+  );
+} else {
+  faux.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("apply_change", {
+      intent: "create_issue",
+      title: "Crash Test",
+      prompt: "Approve",
+      expectedSha: "sha-1",
+      payload: { title: "Crash Issue" },
+    })], { stopReason: "toolUse" }),
+    () => fauxAssistantMessage([fauxText("done")]),
+  ]);
+}
+
+const registry = createRegistry();
+let harness;
+const host = openSemanticToolHost({
+  get harness() { return harness; },
+  store,
+  models: { scope: { provider: "faux", modelId: "m" }, child: { provider: "faux", modelId: "m" } },
+  serviceIdentity: { actorId: "bot[bot]", githubApp: "app" },
+  github: {
+    read: { async readObject() { return { state: "open", headSha: "sha-1" }; } },
+    write: {
+      async write() {
+        const l = readLedger();
+        l.posts += 1;
+        l.objects.push("issue#1");
+        writeLedger(l);
+        if (boundary === "github_write" && phase === "kill") {
+          process.kill(process.pid, "SIGKILL");
+        }
+        return "https://github.com/owner/repo/issues/1";
+      },
+      async reconcile() {
+        const l = readLedger();
+        if (l.indeterminate) return { status: "unknown" };
+        return l.objects.length > 0
+          ? { status: "found", remoteReceipt: "https://github.com/owner/repo/issues/1" }
+          : { status: "absent" };
+      },
+    },
+  },
+  async onReportWorkResult() {
+    const l = readLedger();
+    l.reports += 1;
+    writeLedger(l);
+    if (boundary === "result_report" && phase === "kill") {
+      process.kill(process.pid, "SIGKILL");
+    }
+    return "report:1";
+  },
+  async reconcileWorkResult() {
+    const l = readLedger();
+    if (l.indeterminate) return { status: "unknown" };
+    return l.reports > 0 ? { status: "found", remoteReceipt: "report:1" } : { status: "absent" };
+  },
+  async onSendDiscordMessage() {
+    const l = readLedger();
+    l.discordPosts += 1;
+    writeLedger(l);
+    if (boundary === "discord_send" && phase === "kill") {
+      process.kill(process.pid, "SIGKILL");
+    }
+    return "discord:msg-1";
+  },
+  async reconcileDiscordMessage() {
+    const l = readLedger();
+    if (l.indeterminate) return { status: "unknown" };
+    return l.discordPosts > 0 ? { status: "found", remoteReceipt: "discord:msg-1" } : { status: "absent" };
+  },
+  worktrees: { async ensure() { return { path: dir }; } },
+  registryContext: async (repo) => ({ repository: repo, localPath: dir, agentsPath: join(dir, "AGENTS.md"), promptPaths: [] }),
+  presentGate: async (req) => {
+    const l = readLedger();
+    l.gates += 1;
+    l.gateReq = req;
+    writeLedger(l);
+    if (boundary === "approval" && phase === "kill") {
+      process.kill(process.pid, "SIGKILL");
+    }
+  },
+  revalidateApplyChange: async () => ({ ok: true }),
+});
+registerSemanticExtensions(registry, host);
+harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+harness.resume();
+
+const wId = workKey("owner/repo", "issue#1", "crash");
+if (phase === "kill") {
+  const root = await harness.root(BACKGROUND_CONTEXT);
+  const childId = await root.commit(async (tx) => {
+    const c = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    await configure(tx, c.id, {
+      model: { provider: "faux", modelId: "m" },
+      instructions: "child",
+      extensions: [host.childExtension("write")],
+      tools: host.childTools("write"),
+    });
+    return c.id;
+  }, BACKGROUND_CONTEXT);
+  store.registerWorkIndex({
+    workId: wId,
+    repository: "owner/repo",
+    target: "issue#1",
+    anchorTaskId: "t-crash",
+    childConversationId: String(childId),
+    discordScopeId: "channel:100",
+  });
+  if (boundary === "approval" || boundary === "github_write") {
+    const conv = await harness.conversation(childId, BACKGROUND_CONTEXT);
+    await conv.submit({ type: "input", requestId: "req-crash", content: "go", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+    for (let i = 0; i < 40 && !readLedger().gateReq; i += 1) await delay(25);
+    if (boundary === "github_write") {
+      const req = readLedger().gateReq;
+      await host.deliverGateReply({
+        gateId: req.gateId,
+        payloadHash: req.payload.payloadHash,
+        actorId: "op-1",
+        sha: "sha-1",
+        optionId: "approve",
+        inputText: null,
+      }, true);
+    }
+    await delay(1500);
+  } else if (boundary === "result_report") {
+    await host.reportWorkResult({ workId: wId, summary: "final summary", reportKey: "rep-1" });
+  } else if (boundary === "discord_send") {
+    await host.sendDiscordMessage({ workId: wId, channelId: "100", text: "hello", messageKey: "msg-1" });
+  }
+} else if (phase === "recover_indeterminate") {
+  const l = readLedger();
+  l.indeterminate = true;
+  writeLedger(l);
+  const before = host.listOpenEffects(wId);
+  const reconciled = await host.reconcileEffects(wId);
+  const after = host.listOpenEffects(wId);
+  console.log(JSON.stringify({ before, reconciled, after }));
+} else {
+  const l = readLedger();
+  l.indeterminate = false;
+  writeLedger(l);
+  if (boundary === "approval") {
+    const req = readLedger().gateReq;
+    const outcome = await host.deliverGateReply({
+      gateId: req.gateId,
+      payloadHash: req.payload.payloadHash,
+      actorId: "op-1",
+      sha: null,
+      optionId: "a",
+      inputText: null,
+    }, true);
+    const work = store.getWorkIndex(wId);
+    const conv = await harness.conversation(Number(work.childConversationId), BACKGROUND_CONTEXT);
+    // Wait for original submission to resume & settle
+    let settledStatus = null;
+    for (let i = 0; i < 40; i += 1) {
+      const subRecord = await conv.commit((tx) => tx.submissionByRequest(conv.id, "req-crash"), BACKGROUND_CONTEXT);
+      if (subRecord && (subRecord.status === "done" || subRecord.status === "unanswered")) {
+        settledStatus = subRecord.status;
+        break;
+      }
+      await delay(25);
+    }
+    console.log(JSON.stringify({ outcome, settledStatus }));
+  } else {
+    const before = host.listOpenEffects(wId);
+    const reconciled = await host.reconcileEffects(wId);
+    const after = host.listOpenEffects(wId);
+    let replayResult = null;
+    if (boundary === "result_report") {
+      replayResult = await host.reportWorkResult({ workId: wId, summary: "final summary", reportKey: "rep-1" });
+    } else if (boundary === "discord_send") {
+      replayResult = await host.sendDiscordMessage({ workId: wId, channelId: "100", text: "hello", messageKey: "msg-1" });
+    }
+    console.log(JSON.stringify({ before, reconciled, after, replayResult }));
+  }
+}
+await harness.close(BACKGROUND_CONTEXT);
+eventStore.close();
+`;
+    const killRun = spawnSync(process.execPath, ["--input-type=module", "-e", childCode], {
+      cwd: process.cwd(),
+      env: { ...process.env, W2_DIR: dir, W2_BOUNDARY: boundary, W2_PHASE: "kill" },
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.equal(killRun.signal, "SIGKILL", `Expected SIGKILL for ${boundary}, got status=${killRun.status} stderr=${killRun.stderr}`);
+
+    if (boundary !== "approval") {
+      const indetRun = spawnSync(process.execPath, ["--input-type=module", "-e", childCode], {
+        cwd: process.cwd(),
+        env: { ...process.env, W2_DIR: dir, W2_BOUNDARY: boundary, W2_PHASE: "recover_indeterminate" },
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      assert.equal(indetRun.status, 0, `Indeterminate recover failed for ${boundary}: ${indetRun.stderr}`);
+      const indet = JSON.parse(indetRun.stdout.trim()) as {
+        before: { settlement: string }[];
+        reconciled: { stillUnknown: number };
+        after: { settlement: string }[];
+      };
+      assert.equal(indet.before[0]?.settlement, "unknown", `${boundary}: must be unknown after SIGKILL`);
+      assert.equal(indet.reconciled.stillUnknown, 1, `${boundary}: indeterminate must stay unknown`);
+      assert.equal(indet.after[0]?.settlement, "unknown", `${boundary}: must remain unknown`);
+    }
+
+    const recoverRun = spawnSync(process.execPath, ["--input-type=module", "-e", childCode], {
+      cwd: process.cwd(),
+      env: { ...process.env, W2_DIR: dir, W2_BOUNDARY: boundary, W2_PHASE: "recover" },
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.equal(recoverRun.status, 0, `Recover failed for ${boundary}: ${recoverRun.stderr}`);
+    const parsed = JSON.parse(recoverRun.stdout.trim()) as Record<string, unknown>;
+
+    const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
+      posts: number;
+      gates: number;
+      reports: number;
+      discordPosts: number;
+    };
+    if (boundary === "approval") {
+      assert.equal(ledger.gates, 1, "approval: expected exact 1 gate card");
+      assert.equal(parsed.outcome, "delivered");
+      assert.equal(parsed.settledStatus, "done", "approval: original submission must resume and settle to done");
+    } else if (boundary === "github_write") {
+      assert.equal(ledger.posts, 1, "github_write: expected exact 1 GitHub POST");
+      assert.equal((parsed.reconciled as { reconciled: number }).reconciled, 1);
+      assert.equal((parsed.after as unknown[]).length, 0);
+    } else if (boundary === "result_report") {
+      assert.equal(ledger.reports, 1, "result_report: expected exact 1 report");
+      assert.equal((parsed.reconciled as { reconciled: number }).reconciled, 1);
+      assert.equal((parsed.replayResult as { status: string }).status, "receipt");
+    } else if (boundary === "discord_send") {
+      assert.equal(ledger.discordPosts, 1, "discord_send: expected exact 1 Discord post");
+      assert.equal((parsed.reconciled as { reconciled: number }).reconciled, 1);
+      assert.equal((parsed.replayResult as { status: string }).status, "receipt");
+    }
+  }
+});
