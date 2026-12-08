@@ -1,6 +1,6 @@
 # Durable Agent 控制面路线图
 
-本文是 [Issue #93](https://github.com/nantas/discord-bot/issues/93) 的多会话实施路线图，基线为 `main` `251d62d`。v2 用一个单写者 Pi Durable 控制面替换自定义多仓事务协议，并加上 Leader 驱动的跨仓人审门禁和本仓自主运维。GitHub Issues 仍是工作票真源。本文只记录目标、依赖、路径和可证伪验收判据。具体分派和证据写入 Issue。子票在 D 类授权后创建，并回填到下方总览表。 [GitHub Issues](https://github.com/nantas/discord-bot/issues) · [当前状态](../STATUS.md)
+本文是 [Issue #93](https://github.com/nantas/discord-bot/issues/93) 的仓内多会话实施路线图，基线为 `main` `251d62d`。v2 用一个单写者 Pi Durable 控制面替换自定义多仓事务协议，并加上 Leader 驱动的跨仓人审门禁和本仓自主运维。GitHub Issues 仍是工作票真源。本文记录目标、依赖、路径和可证伪验收判据。创建、编辑或评论 GitHub Issue，包括更新或评论 #93，以及创建 Wave 子票，都要明确的 D 类授权。未获授权时，不把本文、支柱 2 或支柱 3 写成已经同步进 #93。子票在 D 类授权后创建，并回填到下方总览表。 [GitHub Issues](https://github.com/nantas/discord-bot/issues) · [当前状态](../STATUS.md)
 
 本仓 TypeScript 模块位于仓库根目录。不存在 `src/`。
 
@@ -137,10 +137,10 @@ flowchart TD
 
 | Wave | 目标 | 前置依赖 | 并行策略 | 涉及根目录文件或子目录 | 必跑门禁 | 关联 Issue |
 | --- | --- | --- | --- | --- | --- | --- |
-| W0 | 裁定五项架构缺口，并用三项临时目录探针证伪高风险假设 | 无。以 #93 和本文为准 | 串行门禁。未写入 #93 前，不开始 W1 实现 | 只读现有架构文档。裁定后再改 `docs/architecture/`。不改生产状态目录 | 裁定 PR 跑 L1。探针另附 #93，不替代 L1 | [#93](https://github.com/nantas/discord-bot/issues/93)。子票待建票（D类授权后回填） |
-| W1 | 升级 Pi Durable `1.8.0`，落地 `WorkIndex` 与 `Effects`，并完成物理裁剪和沙箱隔离原语 | W0 五项裁定和三项探针记录 | 串行。其后的 W2 与 W3 才可并行 | `package.json`、`package-lock.json`、`durable_store.ts`、`event_store.ts`、`durable_lifecycle.ts`、`durable_runtime.ts`、`durable_worktree.ts`、`pid_lock.ts`、`path_redaction.ts` 及对应测试 | L1。改 runner 或 runtime 时加对应 L2。旧库升级测试必须在 L1 内 | [#93](https://github.com/nantas/discord-bot/issues/93)。子票待建票（D类授权后回填） |
-| W2 | 单写者语义工具、事件过滤触发和 `stop_work` 终态 | W1 | 与 W3 并行。不删除 W3 仍可能读取的旧投影文件 | `discord_bot.ts`、`project_agent.ts`、`event_router.ts`、`event_bus.ts`、`dialogue_dispatch.ts`、`durable_runner.ts`、`durable_runner_child.ts`、`durable_callbacks.ts`、`durable_handoff.ts`、`durable_discord.ts`、`prompts/`、`config/workflows/*.json` | L1 加受影响的 L2。`live-*` 前台串行 | [#93](https://github.com/nantas/discord-bot/issues/93)、[#92](https://github.com/nantas/discord-bot/issues/92)。子票待建票（D类授权后回填） |
-| W3 | Leader 跨仓唤起、仓库能力发现和 `HumanGate` v1 | W1，且 F1、F2、F3 已写入 #93 | 与 W2 并行。契约以 W0 冻结文本为准，不互相改对方文件 | `discord_mention.ts`、`discord_publish.ts`、`discord_reply.ts`、`durable_discord.ts`、`durable_notice.ts`、`human_text_guard.ts`、`config/workflows/*.json`，以及 W0 命名的新根模块 | L1 加受影响工作流的 L2。卡片与哈希用确定性夹具断言 | [#93](https://github.com/nantas/discord-bot/issues/93)、[#49](https://github.com/nantas/discord-bot/issues/49)、[#76](https://github.com/nantas/discord-bot/issues/76)。子票待建票（D类授权后回填） |
+| W0 | 裁定五项架构缺口，并用三项临时目录探针证伪高风险假设 | 本路线图 PR 已合入 `main`，或经操作者指定为基线分支。#93 保持 OPEN | 串行门禁。支柱 2、支柱 3 和 W0 裁决尚未写入 #93。获得 D 类授权并写入 #93 之前不开始 W1。任一探针失败时，W1 继续阻塞，直到根因消除，或 #93 修订裁决并经探针复验 | 只读现有架构文档。裁定后再改 `docs/architecture/`。不改生产状态目录 | 裁定 PR 跑 L1。探针证据在 D 类授权后写入 #93，不替代 L1 | [#93](https://github.com/nantas/discord-bot/issues/93)。子票待建票（D类授权后回填） |
+| W1 | 升级 Pi Durable `1.8.0`，落地 `WorkIndex` 与 `Effects`，并完成物理裁剪和沙箱隔离原语 | W0 五项裁定和三项探针记录已经 D 类授权写入 #93，且失败探针已复验通过 | 串行。其后的 W2 与 W3 才可并行，且两者文件集不相交 | `package.json`、`package-lock.json`、`durable_store.ts`、`event_store.ts`、`durable_lifecycle.ts`、`durable_runtime.ts`、`durable_worktree.ts`、`pid_lock.ts`、`path_redaction.ts` 及对应测试 | L1。含备份、迁移、原生 SQL 字段预期和回退保护。改 runner 或 runtime 时加对应 L2 | [#93](https://github.com/nantas/discord-bot/issues/93)。子票待建票（D类授权后回填） |
+| W2 | 单写者语义工具、事件过滤触发和 `stop_work` 终态 | W1 | 与 W3 并行且文件不重叠。W2 独占 `config/workflows/*.json`。不删除后续 Wave 仍可能读取的旧投影文件。若 F1 把能力字段放进该配置，该改动排在 W2 合入之后 | `discord_bot.ts`、`project_agent.ts`、`event_router.ts`、`event_bus.ts`、`dialogue_dispatch.ts`、`durable_runner.ts`、`durable_runner_child.ts`、`durable_callbacks.ts`、`durable_handoff.ts`、`prompts/`、`config/workflows/*.json` | L1 加受影响的 L2。L2 覆盖四个崩溃窗口。`live-*` 前台串行 | [#93](https://github.com/nantas/discord-bot/issues/93)、[#92](https://github.com/nantas/discord-bot/issues/92)。子票待建票（D类授权后回填） |
+| W3 | Leader 跨仓唤起、仓库能力发现和 `HumanGate` v1 | W1，且 F1、F2、F3 已经 D 类授权写入 #93 | 与 W2 并行且文件不重叠。W3 独占 `durable_discord.ts`。只消费 W0 冻结的类型接口，不改 W2 文件。不改 `config/workflows/*.json` | `discord_mention.ts`、`discord_publish.ts`、`discord_reply.ts`、`durable_discord.ts`、`durable_notice.ts`、`human_text_guard.ts`，以及 W0 命名的新根模块 | L1 加受影响工作流的 L2。卡片与哈希用确定性夹具断言 | [#93](https://github.com/nantas/discord-bot/issues/93)、[#49](https://github.com/nantas/discord-bot/issues/49)、[#76](https://github.com/nantas/discord-bot/issues/76)。子票待建票（D类授权后回填） |
 | W4a | `collaborate_local` 适配已登记的本地 Agent | W2 与 W3 | 与 W4b、W5 并行 | `herdr_inventory.ts`、`project_agent.ts`、`durable_runner.ts`，以及 W0 命名的适配模块 | L1 加对应 L2 | [#93](https://github.com/nantas/discord-bot/issues/93)、[#76](https://github.com/nantas/discord-bot/issues/76)。子票待建票（D类授权后回填） |
 | W4b | Web 只读控制台改为可重建投影 | W2 与 W3 | 与 W4a、W5 并行。不删除旧 Bucket 文件 | `web/`、`durable_store.ts`，以及仍被控制台读取的投影路径 | L1 加 L3。同步夹具、特征地图和 Doctor 指纹 | [#93](https://github.com/nantas/discord-bot/issues/93)、[#5](https://github.com/nantas/discord-bot/issues/5)。子票待建票（D类授权后回填） |
 | W5 | 本仓自主运维诊断、隔离修复、人审 PR 和自愈发布 | W2 与 W3，且 F4 已写入 #93 | 与 W4a、W4b 并行。无 E 类授权时只做发布计划，不 `--apply` | `self_deploy.ts`、`deployment_paths.ts`、`runtime_release.ts`、`native_config.ts`、`scripts/self_deploy_helper.mjs`、`docs/native-runtime.md`，以及验证脚本中的 rollout 入口 | 代码 PR 跑 L1。部署脚本或真人测试准备跑 L4 计划与强对账。修复委托本身按命中路径跑 L1 至 L3 | [#93](https://github.com/nantas/discord-bot/issues/93)。子票待建票（D类授权后回填） |
@@ -150,55 +150,55 @@ flowchart TD
 
 ### W0（架构裁定与高风险探针）
 
-**进入条件。** #93 保持 OPEN。本文已合入任务分支。没有未记录的第二套路线图。
+**进入条件。** 本路线图 PR 已合入 `main`，或经操作者指定为基线分支。#93 保持 OPEN。没有未记录的第二套路线图。
 
-**交付边界。** 只裁定下列五项，并完成三项临时目录探针。先用 `/arena` 和 `/architect` 收敛。裁决写入 #93 之后，才更新 `docs/architecture/`。W0 不改运行时代码，不读 `settings*.json`，不触碰生产 `stateDir`。
+**交付边界。** 只裁定下列五项，并完成三项临时目录探针。先用 `/arena` 和 `/architect` 收敛。把裁决写入 #93 本身就是编辑或评论 Issue，必须先有明确的 D 类授权。授权下的裁决写入 #93 之后，才更新 `docs/architecture/`。当前 #93 正文只有支柱 1，评论数为 0。支柱 2、支柱 3 和本路线图尚未同步进该 Issue。W0 不改运行时代码，不读 `settings*.json`，不触碰生产 `stateDir`。
 
 五项 `F-Arbitration` 如下。
 
-1. **F1 仓库能力元数据真源。** 裁定能力说明放在 `repo_registry.json`、`config/workflows/*.json`，还是单独的只读目录。当前注册表只有 `path`。未裁定前，实现不得发明 capability 字段并当作已存在事实。
+1. **F1 仓库能力元数据真源。** 裁定能力说明放在 `repo_registry.json`、`config/workflows/*.json`，还是单独的只读目录。当前注册表只有 `path`。未裁定前，实现不得发明 capability 字段并当作已存在事实。若裁定把字段放进 `config/workflows/*.json`，该文件仍只由 W2 写入。能力字段的配置改动排在 W2 合入之后，不进入与 W2 并行的 W3。
 2. **F2 目标仓 Lead Agent 运行形态。** 裁定目标仓执行体是 Pi Durable child、已登记的对等 root Lead，还是二者分工。#76 的对等联调不是默认运行时形态。`hc_subagent` 不能用来冒充对等 root Lead。
 3. **F3 `HumanGate` v1 透传与长载荷分流契约。** 裁定 `gateId`、`payloadHash`、`targetRef` 或 SHA 的规范字段，卡片、附件和 Web 深链的分流阈值，以及未识别门禁的 fail-closed 原文格式。
 4. **F4 自主运维合入后的部署触发策略。** 裁定人工合入后由原频道显式确认、沿用五分钟 `/deploy` 确认，还是由合入事件进入现有 deployer。三种选择都不得绕过独立审查、人工 PR 合入和进程隔离。
-5. **F5 遗留事务退役与 #92 停修边界。** 裁定旧账本逐笔对账的负责人、新旧控制面互斥接管规则，以及 #92 在替换完成前只做只读观察。停修边界内不再合并自定义回调补丁。
+5. **F5 遗留事务退役与 #92 停修边界。** 裁定旧账本逐笔对账的负责人和新旧控制面互斥接管规则。#92 是遗留协议债务，正式冻结挂在本项裁决下。裁决写入 #93 之前，不新增自定义回调协议功能，只做只读观察或经明确授权的紧急热修复。裁决写入 #93 之后，自定义回调补丁正式冻结，直到 W2 替换该路径并由 W6 关闭 #92。
 
-三项一次性探针都在临时目录运行。通过或失败都记入 #93。探针不是生产迁移，也不是 `live-*`。
+三项一次性探针都在临时目录运行。通过或失败都要在获得 D 类授权后记入 #93。探针不是生产迁移，也不是 `live-*`。任一探针失败时，W1 保持阻塞，直到根因消除，或 #93 上的裁决被修订并由同一探针复验通过。
 
 1. **SQLite v3 升级回退探针。** 用合成旧库或生产库副本验证 `pi-durable@1.8.0` 能完成 schema v3 升级。回退路径必须拒绝把已迁移库写回旧格式，或拒绝用旧二进制打开已迁移库。失败条件是升级后数据丢失、可静默降级，或探针写到了生产状态目录。
 2. **嵌套 `executeTool` 与 `../` 沙箱探针。** 只读 child 在第一次 submit 前物理移除写工具。嵌套 `executeTool` 不能调用已移除工具。`../` 不能读出隔离根。失败条件是任一路径读到隔离根之外，或调用到已移除工具。提示词禁止不算通过。
 3. **`HumanGate` park 与 `handed_off` 竞态探针。** 构造 parked `ask_operator`，同时提交 `stop_work` 的 `handed_off`。park 不得被当成 `SubmissionSettled`。终态提交后，迟到信号不能复活工作，也不能创建恢复审批。失败条件是账本回到 `waiting-human`，或本地终端被控制面回收。
 
-**验收判据。** #93 有五条可引用的裁决和三条探针证据。任一裁决缺失时，W1 不得开始。架构文档与 #93 冲突时，以 #93 的最新裁决为准，并在同一 PR 改正文档。
+**验收判据。** 获得 D 类授权后，#93 有五条可引用的裁决和三条探针证据。这些记录现在还不在 #93 上。任一裁决缺失，或任一探针仍失败且未按上文复验时，W1 不得开始。架构文档与 #93 冲突时，以 #93 的最新裁决为准，并在同一 PR 改正文档。
 
-**验证命令。** 文档 PR 在仓库根执行 `npm run typecheck && npm run check && npm test`。探针命令写入 #93 时必须包含临时目录、包版本、退出码和是否触碰生产库。禁止并发 `live-*`。
+**验证命令。** 文档 PR 在仓库根执行 `npm run typecheck && npm run check && npm test`。探针命令在获得 D 类授权后写入 #93 时必须包含临时目录、包版本、退出码和是否触碰生产库。禁止并发 `live-*`。
 
 ### W1（Pi Durable 1.8.0、持久化底座与隔离原语）
 
-**进入条件。** W0 五项裁决和三项探针已记入 #93。生产库已有备份方案。升级 PR 不与 W2 或 W3 的行为改动混在同一分支。
+**进入条件。** W0 五项裁决和三项探针已经 D 类授权记入 #93，且失败探针已按裁决复验通过。生产库已有备份方案。升级 PR 不与 W2 或 W3 的行为改动混在同一分支。
 
 **交付边界。** 升级三份 `@earendil-works` 依赖到 `1.8.0`。加入 schema v3 单向迁移保护、`WorkIndex` 和 `Effects` 的最小读写。提供 child 工具物理裁剪和超出 cwd 的隔离原语。不在本 Wave 切换 Discord 入口，不删除 Bucket 和回调。
 
-**验收判据。** 旧库升级测试从升级前备份出发，迁移后可读，再次启动不重复迁移。已迁移库被旧格式写入时失败关闭。只读 child 的嵌套工具调用和 `../` 探针在仓库测试中复现 W0 的失败条件并转为断言。崩溃窗口测试覆盖外部调用已发出但收据未提交的情况，结果保持 `unknown` 而不是第二条外部对象。
+**验收判据。** 旧库升级测试从升级前备份出发，迁移后可读，再次启动不重复迁移。同一套测试核对原生 SQL 字段预期，包括迁移后的表、列和索引与 `1.8.0` schema v3 一致，且回退保护仍拒绝旧格式写回。已迁移库被旧格式写入时失败关闭。只读 child 的嵌套工具调用和 `../` 探针在仓库测试中复现 W0 的失败条件并转为断言。持久化崩溃窗口测试覆盖外部调用已发出但收据未提交的情况，结果保持 `unknown` 而不是第二条外部对象。
 
 **验证命令。** `npm run typecheck && npm run check && npm test`。若改动命中 `durable_runtime.ts` 或 runner，再按领域包前台串行运行对应 `live-*`。记录目标仓 SHA、模型和沙箱清理结果。
 
 ### W2（单写者控制面、语义工具与事件触发）
 
-**进入条件。** W1 的 `WorkIndex`、`Effects` 和隔离原语已合入。F5 已禁止继续为 #92 加回调补丁。
+**进入条件。** W1 的 `WorkIndex`、`Effects` 和隔离原语已合入。F5 已经 D 类授权写入 #93，自定义回调补丁已正式冻结。
 
-**交付边界。** 实现 8 个语义工具里除 `collaborate_local` 以外的宿主路径。`collaborate_local` 的工具名可以占位，但行为留到 W4a。事件配置只表达 `notice` 或 `agent`，不再表达 EXEC、CONSULT 或 REVIEW 矩阵。`notice` 进入 outbox 且不唤醒模型。`agent` 以稳定事件键提交给 scope。已有工作的更新直达原 child。
+**交付边界。** 实现 8 个语义工具里除 `collaborate_local` 以外的宿主路径，并向外暴露 W0 冻结的类型接口。W3 只消费该接口，不改本 Wave 的文件。`collaborate_local` 的工具名可以占位，但行为留到 W4a。事件配置只由本 Wave 改 `config/workflows/*.json`，只表达 `notice` 或 `agent`，不再表达 EXEC、CONSULT 或 REVIEW 矩阵。`notice` 进入 outbox 且不唤醒模型。`agent` 以稳定事件键提交给 scope。已有工作的更新直达原 child。自动触发使用配置里的服务身份，不借用最近一位 Discord 用户的权限。
 
-`stop_work` 实现 `stopped` 与 `handed_off`。回执只引用已提交事实。标准路径上模型不可见 generation、version、callback token 和 ACK。
+`apply_change` 和 `beforeTool` 在实际外部写入前复核操作者、目标、对象版本、草案或 SHA，以及目标仓当前授权，例如 `stage=ready`。授权已撤销时拒绝写入。`stop_work` 实现 `stopped` 与 `handed_off`。同一工作键上，`stop_work` 与出站发送串行裁决。已经越过发送边界的操作只回查，不得声称已经取消。回执只引用已提交事实。标准路径上模型不可见 generation、version、callback token 和 ACK。本 Wave 不改 `durable_discord.ts`。
 
-**验收判据。** 同一 scope 可以查询、委托、追问和停止。重复、乱序和迟到事件不重复派工，也不复活已关闭工作。复测 `86c0a75f8d89` 的语义时只有一次 `handed_off`，没有恢复审批，本地终端和 worktree 仍归操作者。内部 child 不再产生 `runner_unclosed_turn` 或 `generation must be a positive integer`。parked child 不被记成已结算。
+**验收判据。** 同一 scope 可以查询、委托、追问和停止。重复、乱序和迟到事件不重复派工，也不复活已关闭工作。自动事件的外部写入使用服务身份。用上一位 Discord 用户权限发出的写入算失败。撤销授权、错误的对象版本、草案或 SHA 后，`apply_change` 被拒绝。复测 `86c0a75f8d89` 的语义时只有一次 `handed_off`，没有恢复审批，本地终端和 worktree 仍归操作者。内部 child 不再产生 `runner_unclosed_turn` 或 `generation must be a positive integer`。parked child 不被记成已结算。私有线程按实际可见范围隔离。私有线程历史不进入更宽可见范围的频道上下文。在审批、GitHub 写入、结果回报和 Discord 发送这四个边界的前后分别终止进程后，恢复结果没有重复的外部对象，无法判断的结果保持为明确的 `unknown`。同一工作键上并发的停止和发送只产生一次裁决。已越过发送边界时，回执是对账结果，不是已取消。
 
-**验证命令。** L1 全量命令。L2 前台串行覆盖查询、咨询、实施、审查、建单批准与拒绝、自动跟进、停止和本地接管。每条 `live-*` 退出后才能启动下一条。排他 PID 锁阻断并发。
+**验证命令。** L1 全量命令。L2 前台串行覆盖查询、咨询、实施、审查、建单批准与拒绝、自动跟进、停止和本地接管。L2 还要在审批、GitHub 写入、结果回报和 Discord 发送每个边界的前后终止进程，并核对零重复外部对象和明确保留的 `unknown`。每条 `live-*` 退出后才能启动下一条。排他 PID 锁阻断并发。
 
 ### W3（Leader 跨仓编排、仓库能力发现与 HumanGate v1）
 
 **进入条件。** F1、F2 和 F3 已写入 #93。W1 已提供可引用的 workId 和 effect 标识。不依赖 W2 的全部工具落地，但不得私自定义第二套工具名。
 
-**交付边界。** Leader 按裁定后的能力真源选择仓库，并按 F2 唤起目标仓 Lead。新增 `HumanGate` v1 渲染和回送。`bot_processable` 可以综合。`verbatim_required` 必须原样呈现并绑定 `gateId`、`payloadHash` 和目标 ref 或 SHA。未识别类型原样透传。协议不读取目标仓 playbook，也不要求目标仓新增 `bot-protocol.md`。
+**交付边界。** Leader 按裁定后的能力真源选择仓库，并按 F2 唤起目标仓 Lead。确定性的 `HumanGate` v1 卡片、附件和回送只写在 `durable_discord.ts` 以及 W0 命名的新根模块。W3 不改 W2 的运行时、工具宿主或 `config/workflows/*.json`。`bot_processable` 可以综合。`verbatim_required` 必须原样呈现并绑定 `gateId`、`payloadHash` 和目标 ref 或 SHA。未识别类型原样透传。协议不读取目标仓 playbook，也不要求目标仓新增 `bot-protocol.md`。
 
 **验收判据。** 固定夹具覆盖待决选项、精确 diff、SHA、风险句和命令载荷。这些字段在渲染前后字节级一致，`payloadHash` 不匹配时拒绝回送。未识别门禁不能被模型改写成进度摘要。第二个仓库的样本只通过配置和该仓已有 `AGENTS.md` 完成一次门禁往返。目标仓内部工作流名称不出现在控制面分支里。
 
@@ -250,15 +250,15 @@ flowchart TD
 
 ## 多 Session 协作与交接规范
 
-新会话按这个顺序接手。先读 [STATUS.md](../STATUS.md)，再读本文，然后打开该 Wave 关联的 GitHub Issue。不要从记忆或旧评论恢复范围。
+新会话按这个顺序接手。先读 [AGENTS.md](../AGENTS.md) 和 [领域包](../.agents/skills/discord-bot-domain/SKILL.md)，再读 [STATUS.md](../STATUS.md)、本文、`docs/architecture/` 和该 Wave 关联的 GitHub Issue。不要从记忆或旧评论恢复范围。
 
 每个实现使用 Worktrunk 隔离。在目标分支上执行 `wt switch --create`，工作树位于 `~/projects/worktrees/<repo>/<branch-sanitized>`。分支使用 `feat/<名称>` 或 `fix/<名称>`。禁止在主工作区改他人未提交文件。禁止并行会话用 `git worktree add` 或 `git worktree remove` 代替上述入口。
 
-写边界按 Wave 切分。W2 不删除 W4b 仍可能引用的旧投影文件。W3 不改 W2 的工具宿主实现，只消费 W0 冻结的工具名和门禁字段。W5 不改 W4b 的页面结构。同一文件若必须交叉修改，后进入的会话先重组基线，不在对方未合入的工作树上覆盖。
+并行 Wave 的写入路径互不相交。W2 独占 Pi Durable 运行时、工具宿主和 `config/workflows/*.json`，并暴露 W0 冻结的类型接口。W3 独占 `durable_discord.ts` 的确定性 `HumanGate` v1 渲染，只消费该接口，不编辑 W2 文件。F1 若要求把仓库能力字段写进 `config/workflows/*.json`，这次配置编辑排在 W2 合入之后，不与 W2 并行。W2 不删除 W4b 仍可能引用的旧投影文件。W5 不改 W4b 的页面结构。后续 Wave 只在前置 Wave 合入后再改同一文件。
 
 `live-review`、`live-consult`、`live-exec` 和 `live-issue-create` 禁止并发。每条命令前台运行并退出后，才启动下一条。共享运行器的排他 PID 锁会阻断并发。测试模型可以用 `magpie/group/workhorse`。生产 `runnerModel` 仍由控制面配置决定。
 
-仓内禁止创建本地 Issue 文件。工作票、讨论和验收证据只写 GitHub Issues。路线图只在目标或依赖变化时更新，并在对应工作项旁链接真实 Issue。子票未创建时保持「待建票（D类授权后回填）」，不发明编号。
+仓内禁止创建本地 Issue 文件。创建、编辑或评论 GitHub Issue，包括更新或评论 #93 和创建 Wave 子票，都要明确的 D 类授权。未获授权时，裁决、探针证据和子票只能留在本文的待办里，不能写成已经进入 #93。路线图只在目标或依赖变化时更新，并在对应工作项旁链接真实 Issue。子票未创建时保持「待建票（D类授权后回填）」，不发明编号。
 
 PR 描述写明命中的 L1 至 L4、实际命令、目标仓基线 SHA 和实测结果。交付真人测试前必须已有命中层级的真实端到端证据。`isolated` 只算 mock 链路。凭据、令牌和私有 transcript 不得进入 Git、Issue 或日志。未经明确授权，不合并到 `main`，也不对 `main` 直接推送。
 
@@ -266,8 +266,8 @@ PR 描述写明命中的 L1 至 L4、实际命令、目标仓基线 SHA 和实�
 
 | Issue | 与本路线图的关系 |
 | --- | --- |
-| [#93](https://github.com/nantas/discord-bot/issues/93) | 主追踪票。v2 目标架构、三大支柱和本文的验收总集都记在这里。Wave 子票待建票（D类授权后回填）。 |
-| [#92](https://github.com/nantas/discord-bot/issues/92) | 遗留协议债务。`generation` HTTP 400 和 `runner_unclosed_turn` 是待删除机制的存量故障。由 W2 替换路径消化，由 W6 关闭。F5 生效后停止修补自定义回调。 |
+| [#93](https://github.com/nantas/discord-bot/issues/93) | 主追踪票。当前正文只有支柱 1，评论数为 0。支柱 2、支柱 3 和 W0 裁决尚未写入该 Issue。这些内容要等明确的 D 类授权后才能记入 #93，然后 W1 才能开始。Wave 子票待建票（D类授权后回填）。 |
+| [#92](https://github.com/nantas/discord-bot/issues/92) | 遗留协议债务。`generation` HTTP 400 和 `runner_unclosed_turn` 是待删除机制的存量故障。正式冻结由 W0 的 F5 裁定。写入 #93 前，不新增自定义回调协议功能，只做只读观察或经明确授权的紧急热修复。写入 #93 后，自定义回调补丁正式冻结，直到 W2 替换该路径并由 W6 关闭本票。 |
 | [#77](https://github.com/nantas/discord-bot/issues/77) | 验证门禁继续有效。协议核对对象从 `bot-protocol.md` 改为固定基线 `AGENTS.md`。L1 至 L4 路由不因架构替换而取消。 |
 | [#6](https://github.com/nantas/discord-bot/issues/6) | 首个真实仓和第二个测试仓的纯配置接入目标保留。现行矩阵和 Dispatch Envelope 不是目标架构。端到端验收改到 W6，不把旧接入清单原样当作完成标准。 |
 | [#49](https://github.com/nantas/discord-bot/issues/49) | 跨仓人工双往返的研究样本。Leader 人审门禁是产品化候选，不是 #49 的已验收范围。W3 不把该研究样本写成回归神谕。 |
