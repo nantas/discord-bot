@@ -557,3 +557,77 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
     },
   };
 }
+
+export function resolveWorkspaceReadPath(workspaceRoot: string, inputPath: string): string {
+  if (/[\x00-\x1f]/.test(inputPath)) throw new Error("workspace_escape");
+  const canonicalRoot = realpathSync.native(workspaceRoot);
+  const candidate = isAbsolute(inputPath) ? resolve(inputPath) : resolve(canonicalRoot, inputPath);
+  if (!contains(canonicalRoot, candidate)) throw new Error("workspace_escape");
+  const canonicalTarget = realpathSync.native(candidate);
+  if (!contains(canonicalRoot, canonicalTarget)) throw new Error("workspace_escape");
+  return canonicalTarget;
+}
+
+export interface ReadOnlyWorkspaceSeatbeltOptions {
+  workspaceRoot: string;
+  executable: string;
+  args?: readonly string[];
+  readableFiles?: readonly string[];
+  readableDirs?: readonly string[];
+  platform?: NodeJS.Platform;
+}
+
+export interface ReadOnlyWorkspaceSeatbeltCommand {
+  command: "/usr/bin/sandbox-exec";
+  args: string[];
+  profile: string;
+  canonicalRoot: string;
+}
+
+function canonicalExistingPath(path: string): string {
+  return lstatSync(path, { throwIfNoEntry: false }) ? realpathSync.native(path) : resolve(path);
+}
+
+export function buildReadOnlyWorkspaceSeatbeltCommand(
+  options: ReadOnlyWorkspaceSeatbeltOptions,
+): ReadOnlyWorkspaceSeatbeltCommand {
+  if ((options.platform ?? process.platform) !== "darwin") {
+    throw new Error("seatbelt_unsupported_platform");
+  }
+  const canonicalRoot = realpathSync.native(options.workspaceRoot);
+  const rule = (type: string, path: string) => `(${type} ${JSON.stringify(path)})`;
+  const privateDirs = new Set([
+    "/Users",
+    "/Volumes",
+    "/private/var/root",
+    "/private/var/folders",
+    "/private/tmp",
+    homedir(),
+    realpathSync.native(homedir()),
+  ]);
+  const readableFiles = new Set<string>((options.readableFiles ?? []).map(canonicalExistingPath));
+  if (isAbsolute(options.executable) && lstatSync(options.executable, { throwIfNoEntry: false })) {
+    readableFiles.add(realpathSync.native(options.executable));
+  }
+  const readableDirs = (options.readableDirs ?? []).map(canonicalExistingPath);
+  const allowedData = [
+    ...readableDirs.map((path) => rule("subpath", path)),
+    ...[...readableFiles].map((path) => rule("literal", path)),
+  ];
+  const profile = [
+    "(version 1)",
+    "(allow default)",
+    "(deny network*)",
+    "(deny file-write*)",
+    `(deny file-read-data ${[...privateDirs].map((path) => rule("subpath", path)).join(" ")})`,
+    ...(allowedData.length ? [`(allow file-read-data ${allowedData.join(" ")})`] : []),
+    `(allow file-read-data ${rule("subpath", canonicalRoot)})`,
+    '(deny file-read-data (regex #"/[sS][eE][tT][tT][iI][nN][gG][sS][^/]*[.][jJ][sS][oO][nN]$"))',
+  ].join("\n");
+  return {
+    command: "/usr/bin/sandbox-exec",
+    args: ["-p", profile, "--", options.executable, ...(options.args ?? [])],
+    profile,
+    canonicalRoot,
+  };
+}

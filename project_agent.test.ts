@@ -1,26 +1,32 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
 import { MessageFlags, type REST } from "discord.js";
 import { createAnnouncementPublisher } from "./discord_publish.ts";
 import { EventBus } from "./event_bus.ts";
 import { createRelayTransport } from "./event_relay.ts";
 import type { Workflow } from "./event_router.ts";
 import { normalizePointer } from "./relay/pointer.ts";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
-import { SQLITE_MIGRATIONS } from "@earendil-works/pi-durable/storage/sqlite";
+import { configure, createRegistry, defineExtension, defineTool, Harness, MemoryStorage } from "@earendil-works/pi-durable";
+import { applySqliteMigrations, SQLITE_MIGRATIONS } from "@earendil-works/pi-durable/storage/sqlite";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createDialogueBuckets } from "./dialogue_bucket.ts";
 import { DurableStore } from "./durable_store.ts";
 import { EventStore } from "./event_store.ts";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
-import { fetchProjectActivity, openProjectAgent, type ProjectEvent, type ProjectSnapshot, type SummarizeRequest } from "./project_agent.ts";
+import { configureReadOnlyChildTools, fetchProjectActivity, filterReadOnlyChildTools, openProjectAgent, prepareDurableSqliteUpgrade, type ProjectEvent, type ProjectSnapshot, type SummarizeRequest } from "./project_agent.ts";
 import { projectChannels } from "./project_channels.ts";
 import { AnnouncementRejected, openProjectFeed } from "./project_feed.ts";
 import { nextProjectPollAt, planProjectPoll, pollProjectChannels, runProjectPoll } from "./project_poll.ts";
@@ -353,13 +359,21 @@ test("upgrades a v1 Durable SQLite layout once and replays settled Q&A and annou
     assert.equal(await agent.summarize(summary), "saved summary");
   });
 
-  // Reconstruct the real v1 task table with its original DDL and existing durable rows.
+  // Reconstruct the real v1 task table with its original DDL and authentic v1/v2 JSON-quoted indexed strings.
   using legacy = new DatabaseSync(path);
   const taskDdl = SQLITE_MIGRATIONS[0].statements.filter((sql) => /^(?:CREATE TABLE tasks\b|CREATE INDEX .*\bON tasks\b)/.test(sql));
   assert.equal(taskDdl.length, 6);
   legacy.exec("BEGIN; CREATE TEMP TABLE saved_tasks AS SELECT * FROM tasks; DROP TABLE tasks;");
   for (const statement of taskDdl) legacy.exec(statement);
-  legacy.exec("INSERT INTO tasks SELECT * FROM saved_tasks; DROP TABLE saved_tasks; UPDATE durable_schema SET version = 1; COMMIT;");
+  legacy.exec(`
+    INSERT INTO tasks SELECT * FROM saved_tasks;
+    DROP TABLE saved_tasks;
+    UPDATE tasks SET kind = json_quote(kind);
+    UPDATE submissions SET request_id = json_quote(request_id) WHERE request_id IS NOT NULL;
+    UPDATE documents SET kind = json_quote(kind), key_value = json_quote(key_value);
+    UPDATE durable_schema SET version = 1;
+    COMMIT;
+  `);
   assert.doesNotMatch(String(legacy.prepare("SELECT sql FROM sqlite_schema WHERE name = 'tasks'").get()?.sql), /sleeping/);
   assert.ok(Number(legacy.prepare("SELECT count(*) AS count FROM tasks").get()?.count) > 0);
 
@@ -369,8 +383,12 @@ test("upgrades a v1 Durable SQLite layout once and replays settled Q&A and annou
       assert.deepEqual(await agent.inspectGeneration(batch, signal), { status: "settled", content: "saved summary" });
       assert.equal(await agent.summarize(summary), "saved summary");
     });
-    assert.equal(legacy.prepare("SELECT version FROM durable_schema").get()?.version, 2);
+    assert.equal(legacy.prepare("SELECT version FROM durable_schema").get()?.version, 3);
     assert.match(String(legacy.prepare("SELECT sql FROM sqlite_schema WHERE name = 'tasks'").get()?.sql), /sleeping/);
+    const taskKinds = legacy.prepare("SELECT DISTINCT kind FROM tasks").all().map((row) => String(row.kind));
+    assert.ok(taskKinds.length > 0 && taskKinds.every((kind) => !kind.startsWith("\"")));
+    const docKinds = legacy.prepare("SELECT DISTINCT kind FROM documents").all().map((row) => String(row.kind));
+    assert.ok(docKinds.length > 0 && docKinds.every((kind) => !kind.startsWith("\"")));
     assert.equal(legacy.prepare("PRAGMA quick_check").get()?.quick_check, "ok");
   }
 });
@@ -3713,3 +3731,235 @@ test("mixed PR broadcasts require confirmed and other PRs on separate lines", as
     } finally { feed.close(); }
   }
 });
+
+async function sha256File(path: string): Promise<string> {
+  return createHash("sha256").update(await readFile(path)).digest("hex");
+}
+
+test("v2 to v3 pre-upgrade backup, migration, failure safety, and idempotent reopen", async (context) => {
+  const dir = await mkdtemp(join(tmpdir(), "discord-durable-v2-backup-"));
+  context.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "agent.sqlite3");
+  const backupPath = `${dbPath}.pre-v3.bak`;
+  const signal = AbortSignal.timeout(10_000);
+
+  await withAgent(dbPath, [fauxAssistantMessage("v2 answer")], async (agent) => {
+    assert.equal(await dialogueAnswer(agent, "v2-dialogue", "v2 question", signal), "v2 answer");
+  });
+
+  // Roll back the fresh v3 DB to an authentic v2 layout with JSON-quoted indexed strings.
+  using db = new DatabaseSync(dbPath);
+  const preMigrationSchema = db.prepare(
+    "SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+  ).all().map((row) => ({ type: row.type, name: row.name, sql: row.sql }));
+  db.exec(`
+    BEGIN;
+    UPDATE tasks SET kind = json_quote(kind);
+    UPDATE submissions SET request_id = json_quote(request_id) WHERE request_id IS NOT NULL;
+    UPDATE documents SET kind = json_quote(kind), key_value = json_quote(key_value);
+    UPDATE durable_schema SET version = 2;
+    COMMIT;
+  `);
+  assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 0);
+  assert.equal(db.prepare("SELECT version FROM durable_schema").get()?.version, 2);
+
+  // 1. Backup failure must abort upgrade BEFORE opening/migrating DB and clean up staging.
+  const preFailHash = await sha256File(dbPath);
+  await assert.rejects(
+    () => prepareDurableSqliteUpgrade(dbPath, {
+      backupPath,
+      backupFn: async () => { throw new Error("simulated_backup_failure"); },
+    }),
+    /simulated_backup_failure/,
+  );
+  assert.equal(await sha256File(dbPath), preFailHash);
+  assert.equal(existsSync(backupPath), false);
+  assert.equal(db.prepare("SELECT version FROM durable_schema").get()?.version, 2);
+
+  // 2. Existing backup must NOT be overwritten.
+  const sentinelBackup = join(dir, "existing.pre-v3.bak");
+  await writeFile(sentinelBackup, "sentinel-backup-bytes", "utf8");
+  const sentinelRes = await prepareDurableSqliteUpgrade(dbPath, { backupPath: sentinelBackup });
+  assert.equal(sentinelRes.backedUp, false);
+  assert.equal(await readFile(sentinelBackup, "utf8"), "sentinel-backup-bytes");
+
+  // 3. Normal v2 -> v3 upgrade via openProjectAgent creates verified 0600 backup and migrates to v3.
+  await withAgent(dbPath, [() => assert.fail("settled v2 answer should replay")], async (agent) => {
+    assert.equal(await dialogueAnswer(agent, "v2-dialogue", "v2 question", signal), "v2 answer");
+  });
+  assert.equal(existsSync(backupPath), true);
+  assert.equal((await stat(backupPath)).mode & 0o777, 0o600);
+  using backupDb = new DatabaseSync(backupPath, { readOnly: true });
+  assert.equal(backupDb.prepare("SELECT version FROM durable_schema").get()?.version, 2);
+  assert.equal(backupDb.prepare("PRAGMA quick_check").get()?.quick_check, "ok");
+
+  assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 0);
+  assert.equal(db.prepare("SELECT version FROM durable_schema").get()?.version, 3);
+  const postMigrationSchema = db.prepare(
+    "SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+  ).all().map((row) => ({ type: row.type, name: row.name, sql: row.sql }));
+  assert.deepEqual(postMigrationSchema, preMigrationSchema);
+
+  // 4. Reopening v3 DB skips backup (even if backupPath is removed, no new backup is created).
+  await rm(backupPath);
+  const v3Skip = await prepareDurableSqliteUpgrade(dbPath);
+  assert.equal(v3Skip.backedUp, false);
+  assert.equal(v3Skip.existingVersion, 3);
+  assert.equal(existsSync(backupPath), false);
+});
+
+test("fail-closed downgrade and future schema version protection", async (context) => {
+  const dir = await mkdtemp(join(tmpdir(), "discord-durable-downgrade-"));
+  context.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "v3.sqlite3");
+
+  await withAgent(dbPath, [], async () => {});
+  const hashAfterV3 = await sha256File(dbPath);
+
+  // Simulate older v1.6.1 binary (migrations 1..2 only) opening a v3-migrated DB.
+  const chordDb = await openNodeSqliteDatabase(dbPath);
+  try {
+    await assert.rejects(
+      () => applySqliteMigrations(chordDb, SQLITE_MIGRATIONS.slice(0, 2)),
+      /SQLite schema version 3 is newer than supported version 2/,
+    );
+  } finally {
+    await chordDb.close();
+  }
+  assert.equal(await sha256File(dbPath), hashAfterV3);
+
+  // Simulate synthetic future version = 4 DB opened by v1.8.0 openNodeSqliteStorage.
+  const futurePath = join(dir, "v4.sqlite3");
+  await writeFile(futurePath, await readFile(dbPath));
+  {
+    using futureDb = new DatabaseSync(futurePath);
+    futureDb.exec("UPDATE durable_schema SET version = 4;");
+  }
+  const hashFuture = await sha256File(futurePath);
+  await assert.rejects(
+    () => openNodeSqliteStorage(futurePath),
+    /SQLite schema version 4 is newer than supported version 3/,
+  );
+  assert.equal(await sha256File(futurePath), hashFuture);
+});
+
+test("physical write-tool removal blocks both direct and nested executeTool while modelTools-only leaks", async () => {
+  assert.deepEqual(
+    filterReadOnlyChildTools(["allowed_read", "write_file", "allowed_read", "bash"], ["write_file", "bash"]),
+    ["allowed_read"],
+  );
+
+  let writeCount = 0;
+  let nestedIsError: boolean | undefined;
+  const writeTool = defineTool({
+    name: "write_file",
+    description: "Write a file",
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    replay: "safe",
+    callers: ["model", "tools"],
+    execute: async () => {
+      writeCount += 1;
+      return { output: [{ type: "text", text: "wrote" }] };
+    },
+  });
+  const readTool = defineTool({
+    name: "allowed_read",
+    description: "Read a file (and optionally attempt nested write_file)",
+    parameters: { type: "object", properties: { tryNestedWrite: { type: "boolean" } } },
+    replay: "safe",
+    callers: ["model", "tools"],
+    execute: async (args, api, context) => {
+      if ((args as { tryNestedWrite?: boolean })?.tryNestedWrite) {
+        const res = await api.executeTool("write_file", { path: "escape.txt" }, context);
+        nestedIsError = Boolean(res.isError);
+      }
+      return { output: [{ type: "text", text: "inside-content" }] };
+    },
+  });
+  const ext = defineExtension({ name: "p2-test-ext", tools: [writeTool, readTool] });
+
+  // Case 1 (Control): modelTools-only hiding leaves write_file callable via api.executeTool
+  {
+    const models = createModels();
+    const faux = fauxProvider({ models: [{ id: "faux-p2" }] });
+    models.setProvider(faux.provider);
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("allowed_read", { tryNestedWrite: true }, { id: "c1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("done-control")),
+    ]);
+    const registry = createRegistry();
+    registry.install(ext);
+    const harness = await Harness.open(new MemoryStorage(), { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+    try {
+      const root = await harness.root(BACKGROUND_CONTEXT);
+      harness.resume();
+      const childId = await root.commit(async (tx) => {
+        const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
+        await configure(tx, id, {
+          model: { provider: "faux", modelId: "faux-p2" },
+          instructions: "control",
+          extensions: [ext],
+          tools: [readTool, writeTool],
+          modelTools: [readTool],
+        });
+        return id;
+      }, BACKGROUND_CONTEXT);
+      const conv = await harness.conversation(childId, BACKGROUND_CONTEXT);
+      assert.ok(conv);
+      const sub = await conv.submit({ type: "input", content: [{ type: "text", text: "go" }], requestId: "p2-control" }, BACKGROUND_CONTEXT);
+      await sub.wait(BACKGROUND_CONTEXT);
+      assert.equal(nestedIsError, false);
+      assert.equal(writeCount, 1);
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT);
+    }
+  }
+
+  // Case 2: Physical removal via configureReadOnlyChildTools blocks direct and nested write_file
+  writeCount = 0;
+  nestedIsError = undefined;
+  {
+    const models = createModels();
+    const faux = fauxProvider({ models: [{ id: "faux-p2" }] });
+    models.setProvider(faux.provider);
+    let directError = false;
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write_file", { path: "direct.txt" }, { id: "d1" }), { stopReason: "toolUse" }),
+      (ctx) => {
+        const msg = ctx.messages.at(-1);
+        if (msg?.role === "toolResult") directError = Boolean(msg.isError);
+        return fauxAssistantMessage(fauxToolCall("allowed_read", { tryNestedWrite: true }, { id: "r1" }), { stopReason: "toolUse" });
+      },
+      fauxAssistantMessage(fauxText("done-enforced")),
+    ]);
+    const registry = createRegistry();
+    registry.install(ext);
+    const harness = await Harness.open(new MemoryStorage(), { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+    try {
+      const root = await harness.root(BACKGROUND_CONTEXT);
+      harness.resume();
+      const childId = await root.commit(async (tx) => {
+        const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
+        const configured = await configureReadOnlyChildTools(tx, id, {
+          model: { provider: "faux", modelId: "faux-p2" },
+          instructions: "readonly",
+          extensions: [ext],
+          candidateTools: [readTool, writeTool],
+          disallowedTools: ["write_file"],
+        });
+        assert.deepEqual(configured, ["allowed_read"]);
+        return id;
+      }, BACKGROUND_CONTEXT);
+      const conv = await harness.conversation(childId, BACKGROUND_CONTEXT);
+      assert.ok(conv);
+      const sub = await conv.submit({ type: "input", content: [{ type: "text", text: "go" }], requestId: "p2-enforced" }, BACKGROUND_CONTEXT);
+      await sub.wait(BACKGROUND_CONTEXT);
+      assert.equal(directError, true);
+      assert.equal(nestedIsError, true);
+      assert.equal(writeCount, 0);
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT);
+    }
+  }
+});
+

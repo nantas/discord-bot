@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { gitWorktrees, ProtocolRevisionDrift, protocolRevisionDriftReason } from "./durable_worktree.ts";
+import { buildReadOnlyWorkspaceSeatbeltCommand, gitWorktrees, ProtocolRevisionDrift, protocolRevisionDriftReason, resolveWorkspaceReadPath } from "./durable_worktree.ts";
 import type { Workflow } from "./event_router.ts";
 
 const id = "0123456789abcdef".repeat(4);
@@ -744,4 +744,77 @@ test("the protocol revision guard verifies the HEAD an existing worktree actuall
   await assert.rejects(f.provider.ensure(f.workflow, id, workspace, false, undefined, f.frozen), f.drift);
   assert.equal(readFileSync(join(workspace, f.protocol), "utf8"), "protocol v3\n", "the existing worktree is left untouched");
   assert.equal(f.commands().filter(({ args }) => args[0] === "switch").length, 1, "an existing worktree is never recreated");
+});
+
+test("resolveWorkspaceReadPath allows inside files and rejects traversal, sibling prefixes, and external symlinks", t => {
+  const root = scratch(t, tmpdir());
+  const workspace = join(root, "ws");
+  const sibling = join(root, "ws-sibling");
+  mkdirSync(join(workspace, "sub"), { recursive: true });
+  mkdirSync(sibling, { recursive: true });
+  writeFileSync(join(workspace, "inside.txt"), "inside\n");
+  writeFileSync(join(workspace, "sub", "nested.txt"), "nested\n");
+  writeFileSync(join(root, "outside-marker.txt"), "outside-secret\n");
+  writeFileSync(join(sibling, "secret.txt"), "sibling-secret\n");
+  symlinkSync(join(root, "outside-marker.txt"), join(workspace, "outside-link.txt"));
+
+  assert.equal(resolveWorkspaceReadPath(workspace, "inside.txt"), realpathSync.native(join(workspace, "inside.txt")));
+  assert.equal(resolveWorkspaceReadPath(workspace, "sub/nested.txt"), realpathSync.native(join(workspace, "sub", "nested.txt")));
+
+  assert.throws(() => resolveWorkspaceReadPath(workspace, "../outside-marker.txt"), /workspace_escape/);
+  assert.throws(() => resolveWorkspaceReadPath(workspace, "../ws-sibling/secret.txt"), /workspace_escape/);
+  assert.throws(() => resolveWorkspaceReadPath(workspace, "outside-link.txt"), /workspace_escape/);
+  assert.throws(() => resolveWorkspaceReadPath(workspace, "missing-inside.txt"), (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+  assert.throws(
+    () => buildReadOnlyWorkspaceSeatbeltCommand({ workspaceRoot: workspace, executable: "/bin/cat", platform: "linux" }),
+    /seatbelt_unsupported_platform/,
+  );
+});
+
+test("macOS Seatbelt read-only workspace command confines reads to workspace and denies writes", { skip: process.platform !== "darwin" }, t => {
+  const root = scratch(t, tmpdir());
+  const workspace = join(root, "ws");
+  const secondMarkerDir = scratch(t, tmpdir());
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(workspace, "inside.txt"), "inside-fixture");
+  writeFileSync(join(root, "outside-marker.txt"), "outside-secret");
+  writeFileSync(join(secondMarkerDir, "host-marker.txt"), "second-outside-secret");
+  symlinkSync(join(root, "outside-marker.txt"), join(workspace, "outside-link.txt"));
+
+  const runSandboxed = (executable: string, args: string[]) => {
+    const cmd = buildReadOnlyWorkspaceSeatbeltCommand({
+      workspaceRoot: workspace,
+      executable,
+      args,
+    });
+    return execFileSync(cmd.command, cmd.args, { cwd: workspace, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  };
+
+  // Inside workspace read succeeds
+  assert.equal(runSandboxed("/bin/cat", ["inside.txt"]), "inside-fixture");
+
+  // Traversal outside workspace fails with permission denied
+  assert.throws(
+    () => runSandboxed("/bin/cat", ["../outside-marker.txt"]),
+    (error: { status?: number; stderr?: string }) => error.status !== 0 && /Operation not permitted|Permission denied/i.test(error.stderr ?? ""),
+  );
+
+  // Internal symlink to outside file fails with permission denied
+  assert.throws(
+    () => runSandboxed("/bin/cat", ["outside-link.txt"]),
+    (error: { status?: number; stderr?: string }) => error.status !== 0 && /Operation not permitted|Permission denied/i.test(error.stderr ?? ""),
+  );
+
+  // Second external host marker dir fails with permission denied
+  assert.throws(
+    () => runSandboxed("/bin/cat", [join(secondMarkerDir, "host-marker.txt")]),
+    (error: { status?: number; stderr?: string }) => error.status !== 0 && /Operation not permitted|Permission denied/i.test(error.stderr ?? ""),
+  );
+
+  // File write inside workspace fails with permission denied
+  assert.throws(
+    () => runSandboxed("/bin/sh", ["-c", "echo nope > write-attempt.txt"]),
+    (error: { status?: number; stderr?: string }) => error.status !== 0 && /Operation not permitted|Permission denied/i.test(error.stderr ?? ""),
+  );
+  assert.equal(existsSync(join(workspace, "write-attempt.txt")), false);
 });
