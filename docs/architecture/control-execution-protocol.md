@@ -1,8 +1,186 @@
-# 控制面与执行面通信协议 v1
+# 控制面与执行面通信协议
+
+本文前半是 [Issue #93](https://github.com/nantas/discord-bot/issues/93) 的 v2 目标协议。F1 至 F5 已裁定，见 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。后半从 [v1 遗留协议](#v1-遗留协议) 起描述当前代码。F5 已冻结这些遗留协议，Wave 6 才退役。模块尚未删除。Wave 子票尚未创建，本文不编号。P1、P2、P3 的临时目录验证已通过，记入 #93 仍待 D 类授权。 [系统架构](system-architecture.md) · [配置约定](workflow-config-schema.md) · [路线图](../ROADMAP.md)
+
+## 八个固定语义工具
+
+提示只有一套角色渲染模板。模型看见的语义工具固定为 8 个。宿主从真实 task 和提交上下文维护 generation、version、callback token、HTTP URL、ACK 和 requestId，模型看不见这些值。Scope 不开放裸 shell 或裸 `hc`。`collaborate_local` 的工具名在 W2 可以占位，行为留到 W4a 的 `local_collaborator.ts`。
+
+| 工具 | 用途 |
+| --- | --- |
+| `inspect` | 查询 GitHub、工作历史、本机终端、worktree 和服务健康 |
+| `start_work` | 用 repo、objective、可选 target 与 capability 创建后台工作 |
+| `send_work` | 把补充、纠偏和审查反馈送入原 child |
+| `follow_up` | 用持久 task 等待时间或对象事件 |
+| `stop_work` | 以 `stopped` 或 `handed_off` 结束 Bot 所有权 |
+| `apply_change` | 由 child 请求建 Issue、建 PR、发审查或部署等外部写入 |
+| `ask_operator` | child 驻留在有类型的 signal 上，等待有权人回答 |
+| `collaborate_local` | 列举、启动、通知或停止已登记的本地 Agent |
+
+`stop_work` 把 `stopped` 和 `handed_off` 分成两种处置。`handed_off` 只产生一次终态，不创建恢复审批，不回收本地终端和 worktree。迟到审批和后续 GitHub 事件只能返回原终态。`stopped` 才进入 Bot 自有资源的异步清理。停止、中止、外部效果对账和 worktree 回收是不同提交。同一 `work_key` 上，`stop_work` 与出站发送串行裁决。
+
+`apply_change` 在实际外部写入前复核操作者、目标、对象版本、草案或 SHA，以及目标仓当前授权。授权已撤销时拒绝写入。自动触发使用配置里的服务身份，不借用最近一位 Discord 用户的权限。
+
+## 单一角色渲染模板
+
+全库只有一套按角色渲染的提示模板。模板按固定护栏、可见仓库与能力、仓内职责、活跃工作引用和回答风格渲染。Discord 操作者、消息 ID、回复目标和权限证据放在入站记录，不写入会击穿缓存的系统提示。目标仓不再维护 `bot-protocol.md`。基线 SHA 即仓内指令版本，不再做 `protocolRevision` 握手。仓内指令的读取方式见 [仓库能力真源 F1](workflow-config-schema.md#v2-仓库能力真源-f1)。
+
+## HumanGate v1 F3
+
+`HumanGate` v1 是控制面与目标仓之间的透传协议。它不调用、不镜像、也不依赖目标仓内部工作流、矩阵或 playbook。进度汇报、跨仓综合和状态查询不是门禁载荷，它们仍是普通的非门禁对话输出。
+
+宿主入口只有两个。
+
+| 入口 | 驻留点 |
+| --- | --- |
+| `ask_operator` | park。工具返回 sleep，等待有类型的 signal |
+| `apply_change` | `beforeTool` park。外部写入发生之前驻留 |
+
+门禁种类与工作流无关，只有 `decision`、`approval` 和 `input`。
+
+信息分两类，由 `human_gate.ts` 强制执行，不由模型临时分类。
+
+| 类别 | 控制面可以做的事 | 进入 `payloadHash` | 例子 |
+| --- | --- | --- | --- |
+| `verbatim_required` | 原样呈现，并由确定性代码绑定回送 | 是 | 标题、提示、结构化选项、精确 diff、草案、PR、SHA、命令、影响面 |
+| `bot_processable` | Leader 模型只做归纳衔接，不改变待决事实 | 否 | 背景摘要、推荐理由 |
+
+短的 `verbatim_required` 载荷在卡片中原样呈现。长载荷拆成截断预览、`payloadHash`、脱敏后的完整 `.md` 或 `.diff` 附件，以及本机 Web 深链。未识别的外部门禁先脱敏，再整段作为 `verbatim_required` 的卡片或附件交付。不得把未脱敏的密钥或路径原文交给人，也不得降级成 `bot_processable`。门禁渲染不读取 `settings*.json`，日志不记录凭据、令牌或未脱敏正文。
+
+每个门禁绑定 `gateId`、`payloadHash` 和 `targetRef` 或 SHA。操作者回送的是驻留信号，不是模型自由改写后的文本。回送时核对哈希、操作者和 SHA。操作者必须落在 Bot 受信配置的审批身份内。哈希、操作者或 SHA 任一不匹配则拒绝。
+
+`payloadHash` 的算法在此冻结，供 W2 生产、W3 消费。取 `verbatimRequired` 的规范 JSON：UTF-8、对象键按字典序、数组保持原序、保留 `null`、不含无关空白。对该字节串做 SHA-256，输出小写十六进制。`botProcessable` 不进入哈希。渲染前后，进入哈希的字段字节级一致。
+
+## W2 与 W3 的冻结接口
+
+共享契约模块是仓库根目录的 `durable_v2_types.ts`。它在 W1 落地。W2 生产这些值，W3 只消费，双方不改对方的文件。W4a 的适配器是 `local_collaborator.ts`。W4b 的只读观察者是 `durable_attach.ts`。W3 另增 `human_gate.ts` 与 `repo_context.ts`。这些文件名不再另造。
+
+```ts
+export type WorkTerminalDisposition = "handed_off" | "stopped";
+
+/** 只保存身份与终态处置。不保存 running、parked 或 waiting-human。 */
+export interface WorkIndexRecord {
+  workId: string;
+  repository: string;
+  target: string | null;
+  anchorTaskId: string;
+  childConversationId: string;
+  discordScopeId: string;
+  disposition: WorkTerminalDisposition | null;
+}
+
+export interface EffectRecord {
+  effectId: string;
+  workId: string;
+  intent: string;
+  canonicalPayloadSummary: string;
+  approvalRef: string | null;
+  remoteReceipt: string | null;
+  /** 无法判断时保持 unknown，禁止写成第二条外部对象。 */
+  settlement: "open" | "receipt" | "unknown";
+}
+
+export type HumanGateKind = "decision" | "approval" | "input";
+export type HumanGateEntry = "ask_operator" | "apply_change";
+
+export interface HumanGateVerbatim {
+  title: string;
+  prompt: string;
+  options: readonly { id: string; label: string }[];
+  diff: string | null;
+  draft: string | null;
+  pullRequest: string | null;
+  sha: string | null;
+  command: string | null;
+  blastRadius: string | null;
+}
+
+export interface HumanGatePayload {
+  gateId: string;
+  kind: HumanGateKind;
+  /** false 时先脱敏，再整段作为 verbatim_required 交付，禁止降级。 */
+  recognized: boolean;
+  verbatimRequired: HumanGateVerbatim;
+  /** 只允许背景摘要和推荐理由，不进入 payloadHash。 */
+  botProcessable: { background: string | null; rationale: string | null };
+  payloadHash: string;
+  targetRef: string | null;
+}
+
+export interface HumanGateRequest {
+  gateId: string;
+  workId: string;
+  entry: HumanGateEntry;
+  payload: HumanGatePayload;
+}
+
+/** 回送是驻留信号。不是模型改写后的自由文本。 */
+export interface HumanGateReply {
+  gateId: string;
+  payloadHash: string;
+  actorId: string;
+  sha: string | null;
+  optionId: string | null;
+  inputText: string | null;
+}
+
+/** 本地路径来自注册表。能力正文来自目标仓文件，不写回注册表。 */
+export interface RepoInstructionContext {
+  repository: string;
+  localPath: string;
+  agentsPath: string;
+  promptPaths: readonly string[];
+}
+
+export interface SemanticToolHostContract {
+  readonly tools: readonly [
+    "inspect",
+    "start_work",
+    "send_work",
+    "follow_up",
+    "stop_work",
+    "apply_change",
+    "ask_operator",
+    "collaborate_local",
+  ];
+}
+```
+
+`payloadHash` 只覆盖 `HumanGateVerbatim`。`recognized === false` 时，`human_gate.ts` 仍把脱敏后的整段载荷当作 `verbatim_required`，不得把任何部分放进 `botProcessable`。`repo_context.ts` 只在 Bot 受信白名单内读取 `RepoInstructionContext` 指向的文件。准入与写权限来自 Bot 受信配置，不是这个接口上的 capability 字段。
+
+宿主在 `SemanticToolHostContract` 之外自行保存 generation、version、callback token、HTTP URL、ACK 和 requestId。这些值不出现在模型可见的工具参数或系统提示里。
+
+## P3 park 与 handed_off
+
+P3 在隔离临时目录对 `pi-durable@1.8.0` 验证通过，未触碰生产状态。记入 #93 仍待 D 类授权。W2 按下述语义实现，不把 parked 提交记成已结算。
+
+`ask_operator` 的工具执行返回 `{ kind: "sleep", signals: [HumanGateSignal.key(gateKey)], checkpoint }`。驻留期间 `submission.status` 为 `"placed"`。`isSettled`（`status === "done"` 或 `status === "unanswered"`）为 false，不发出 `SubmissionSettled`。工具 task 处于 `sleeping`，checkpoint 阶段为 parked。父 generation task 处于 `waiting`。
+
+`conv.abort(ctx)` 之后，原始 `harness.signal()` 在运行时返回 `"closed"`。`handed_off` 不创建恢复审批，也不回收本地终端或 worktree。`cancel` 只做外部门禁清理。
+
+W2 对每个 `work_key` 用单写者锁串行化 `stop_work`、HumanGate 信号和入站 follow-up。顺序是冻结的。
+
+1. 取得该 `work_key` 的排他锁。
+2. 读取 `WorkIndex`。若处置已是 `handed_off` 或 `stopped`，拒绝或忽略迟到信号和后续提交，不调用 `harness.signal()` 或 `conv.submit()`。
+3. `stop_work` 先把终态 `handed_off` 或 `stopped` 提交进 `WorkIndex`，然后再调用 `conv.abort(ctx)`。
+
+## F4 选项 A 自主运维
+
+F4 已裁定选项 A。人工审阅 PR 并合入 `main` 之后，Bot 在原频道自动发出一张预填目标 `expected-sha` 与部署或变更摘要的确认卡。该卡与手动 `/deploy` 严格等价：同一套白名单校验、五分钟过期和互斥锁。确认后仍由独立 Deployer LaunchAgent 执行 `scripts/self_deploy_helper.mjs`。
+
+发布使用 `rollout --expected-sha`，并遵守 `preRestartTypecheck`。流程是归档构建、切换重启、部署后 `health`、`audit` 和 `observe --strict`。失败自动回滚。部署超时后的回切验证有额外 45 秒。回执区分已回切但健康未确认、已回切且通过核验，以及没有回切记录。跨重启后向原频道回执。
+
+修复路径是：隔离 worktree 内修复，命中 L1 至 L3 与独立审查，人工把 PR 合入 `main`，然后才出现上述确认卡。不得绕过独立审查、人工合入和进程隔离。配置字段与 `/deploy` 的对应关系见 [部署确认卡](workflow-config-schema.md#v2-部署确认卡与-deploy-等价)。
+
+## v1 遗留协议
+
+以下各节是 v1 现行协议。F5 已冻结，不再新增自定义回调补丁。Dispatch Envelope v1、仓内 `bot-protocol.md`、`Handoff` v1.1 和 loopback 回调都在 Wave 6 退役。在此之前对应根模块仍在仓库里。
 
 控制面负责收件、路由、授权记录、事务跟踪、人机呈现与恢复。`EXEC`、`CONSULT`、`REVIEW`、`ISSUE_CREATE` 统一通过配置指定的受信宿主入口 Skill（例如全局 `nantas-mode`）启动，以 Lead 身份运行，并从受信基线的 `AGENTS.md` 挂载工作仓领域包及专属剧本（如 `discord-bot-assignment`）。控制面不维护工作仓内部工作流真源或门禁枚举，只传递冻结事件指针、通用 `Handoff` 数据结构与人类回流决议。`NOTIFY` 由控制面发送状态消息，`SILENT` 仅记内部路由收据。旧 CI-1 至 CI-6、外环 Stage A/B 和 Lead-Outbox 文本信箱退出目标流程。 [配置约定](workflow-config-schema.md) · [控制面与执行面协作](repo://my-wiki/20-synthesis/design-docs/durable-agents/architecture/collaboration-model.md) · [委托编排与跨业务验证设计原则](repo://my-wiki/10-wiki/工程/委托编排与跨业务验证设计原则.md)
 
 ## 仓内 Bot 协议
+
+**v1 遗留，F5 已冻结，Wave 6 退役。** `bot-protocol.md` 与 `botProtocolPath` 仍被当前代码加载，模块尚未删除。v2 不再做 `protocolRevision` 握手，见 [单一角色渲染模板](#单一角色渲染模板)。
 
 各工作仓独立维护简短的 `bot-protocol.md`，例如 `.agents/skills/<repo>-domain/bot-protocol.md`，目标体积不超过 6 KB。它向频道对话说明仓库职责、可派发任务及请求所需信息。执行面 `discord-bot-assignment.md` 由目标仓 Lead 加载，负责完整业务剧本、验证命令和仓内门禁。
 
@@ -11,6 +189,8 @@
 创建或恢复事务工作树时，控制面在取得执行基线的同一边界核对 `discord_request` 信封冻结的 `protocolRevision`。仅当信封带 40 位 `protocolRevision` 且工作流同时配置 `baseBranch` 与 `botProtocolPath` 时启用该核查，GitHub 事件与未配置协议的对话派发不受影响。新建工作树时先完成 `git fetch` 并解析出精确的基线提交，再以该不可变提交核验协议，核验通过后把同一个提交传给 Worktrunk，核验与创建之间不再重新抓取或解析；复用现有工作树时不抓取，核对其 `HEAD` 实际检出的协议。核验规则：目标提交等于 `protocolRevision` 时直接推进，否则比较 `<protocolRevision>:<botProtocolPath>` 与 `<目标提交>:<botProtocolPath>` 的 Git blob OID，协议正文未变化则继续；已变化或无法核实（`protocolRevision` 不是仓内可解析的提交，任一侧取不到 blob，或工作流缺少 `botProtocolPath`）时一律 fail closed，抛出 `protocol_revision_drifted`，不创建、不启动任何工作树。`EXEC`、`ISSUE_CREATE` 与 `REVIEW` 事务停靠为 `waiting-human`，原因 `protocol_revision_drifted`，停靠不带当次交接，卡片只显示该原因并要求重新授权，操作员重试与恢复会按冻结的 `protocolRevision` 重跑本核查。`CONSULT` 事务沿只读咨询失败协议直接以 `completed` 结束，交接说明受信协议已变化、原事务不能恢复，并提示在来源频道重新发起咨询。 [#77](https://github.com/nantas/discord-bot/issues/77)
 
 ## Dispatch Envelope v1
+
+**v1 遗留，F5 已冻结，Wave 6 退役。** 信封仍在当前代码中，模块尚未删除。v2 模型只看见 [八个固定语义工具](#八个固定语义工具)。
 
 控制面在派发前保存信封，以短期事务能力凭据启动配置指定的受信入口。事件原文、仓库内容和人类评论均作为数据。工作目录、宿主入口 Skill、受信仓路径 `repoRoot`、可选远端基线 `baseBranch` 和可用角色由校验后的本地配置确定。身份和授权以本机持久记录及 GitHub 回读为准。信封无凭据，回调身份通过受控进程环境交付。
 
@@ -208,6 +388,8 @@ Issue 草案由工作仓通过 `POST /v1/callbacks/approvals`（`scope: "issue-c
 
 ## 通用人机交接数据结构（`Handoff` v1.1）
 
+**v1 遗留，F5 已冻结，Wave 6 退役。** 强制 Handoff 仍在当前代码中，模块尚未删除。v2 人审门禁是 [HumanGate v1 F3](#humangate-v1-f3)。
+
 控制面不枚举业务仓的门禁类型或停靠场景，只将事务生命周期（`running`、`waiting-approval`、`completed`）与业务仓自定义的人机交接内容解耦。工作仓在任意需要向人类汇报、请示裁决或提交审核的边界，均可携带同一通用 `Handoff` 结构：
 
 ```json
@@ -318,6 +500,8 @@ Discord 上的人类可读文案由两层组成：代码锁定的卡片骨架，
 追问投影为 `handoff.summary` 保留 6,000 个 UTF-8 字节、`evidence[].detail` 保留 1,200 个字节，整体上限 16 KiB，使 2,000 字的中文交接在后续追问中不被截断。离线双轨评测按 [面向人类文案的离线双轨评测](../../.agents/skills/discord-bot-domain/playbooks/human-copy-eval.md) 执行。
 
 ## 本机回调
+
+**v1 遗留，F5 已冻结，Wave 6 退役。** loopback 回调仍在当前代码中，模块尚未删除。标准路径上模型不再看见 callback token、HTTP URL 或 ACK。
 
 本机回调 HTTP 独立监听 `127.0.0.1`，默认端口 `5433`。JSON 请求携带 `transactionId`、稳定 `requestId`、`role`、`sessionId` 与 `generation`，并使用 `Authorization: Bearer …`。控制面核对当前绑定和端点权限，能力令牌只以摘要保存。经授权重送同一请求和载荷时返回原持久收据，载荷冲突返回 409。回调来源须是原会话，或持有显式对账接管授权的恢复会话。工作进程通过 `DURABLE_CALLBACK_URL`、`DURABLE_CALLBACK_TOKEN`、`DURABLE_TRANSACTION_ID`、`DURABLE_ROLE`、`DURABLE_SESSION_ID` 和 `DURABLE_GENERATION` 取得回调地址和绑定。凭据不进入命令参数、信封或日志。
 
