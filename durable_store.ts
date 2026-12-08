@@ -254,7 +254,8 @@ export class DurableStore {
         thread_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, parent_channel_id TEXT NOT NULL, created_at INTEGER NOT NULL
       ) STRICT;
       CREATE TABLE IF NOT EXISTS native_action_events (
-        delivery_id TEXT PRIMARY KEY, pointer TEXT NOT NULL
+        delivery_id TEXT PRIMARY KEY, pointer TEXT NOT NULL,
+        next_attempt_at INTEGER NOT NULL DEFAULT 0, retry_count INTEGER NOT NULL DEFAULT 0
       ) STRICT;
       CREATE TABLE IF NOT EXISTS presentation_closed_objects (
         repository TEXT NOT NULL, object_kind TEXT NOT NULL, object_number INTEGER NOT NULL,
@@ -275,6 +276,13 @@ export class DurableStore {
       `);
       if (!events.db.prepare("PRAGMA table_info(transactions)").all().some(({ name }) => name === "terminalCreatedMs")) {
         events.db.exec("ALTER TABLE transactions ADD COLUMN terminalCreatedMs INTEGER");
+      }
+      const nativeActionColumns = events.db.prepare("PRAGMA table_info(native_action_events)").all();
+      if (!nativeActionColumns.some(({ name }) => name === "next_attempt_at")) {
+        events.db.exec("ALTER TABLE native_action_events ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!nativeActionColumns.some(({ name }) => name === "retry_count")) {
+        events.db.exec("ALTER TABLE native_action_events ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0");
       }
       if (!events.db.prepare("PRAGMA table_info(transactions)").all().some(({ name }) => name === "object_title")) {
         events.db.exec("ALTER TABLE transactions ADD COLUMN object_title TEXT");
@@ -396,11 +404,26 @@ export class DurableStore {
   }
 
   queueNativeAction(deliveryId: string, pointer: object) {
-    this.run("INSERT INTO native_action_events VALUES (?, ?) ON CONFLICT DO NOTHING", deliveryId, JSON.stringify(pointer));
+    this.run("INSERT INTO native_action_events (delivery_id, pointer) VALUES (?, ?) ON CONFLICT DO NOTHING", deliveryId, JSON.stringify(pointer));
   }
 
-  nativeActions<T>(): T[] {
-    return this.events.db.prepare("SELECT pointer FROM native_action_events ORDER BY rowid").all().map(({ pointer }) => decode<T>(pointer));
+  nativeActions<T>(now = this.now()): T[] {
+    return this.events.db.prepare("SELECT pointer FROM native_action_events WHERE next_attempt_at <= ? ORDER BY rowid")
+      .all(now).map(({ pointer }) => decode<T>(pointer));
+  }
+
+  dueNativeActions<T>(now = this.now()): { deliveryId: string; pointer: T; retryCount: number }[] {
+    return this.events.db.prepare("SELECT delivery_id, pointer, retry_count FROM native_action_events WHERE next_attempt_at <= ? ORDER BY rowid")
+      .all(now).map(({ delivery_id, pointer, retry_count }) => ({
+        deliveryId: delivery_id as string,
+        pointer: decode<T>(pointer),
+        retryCount: retry_count as number,
+      }));
+  }
+
+  deferNativeAction(deliveryId: string, nextAttemptAt: number) {
+    this.run("UPDATE native_action_events SET next_attempt_at = ?, retry_count = retry_count + 1 WHERE delivery_id = ?",
+      nextAttemptAt, deliveryId);
   }
 
   finishNativeAction(deliveryId: string) {

@@ -201,6 +201,7 @@ async function main() {
         console.error(`事件总线待处理 (${operation})` + (operation === "relay" ? ` ${id}` : ""));
       },
     }, relaySecret);
+    githubFetcher.bindCooldownStore(eventBus.store.cooldownStore());
     const { leaseSeconds, maxConcurrentTransactions, dispatchTimeoutSeconds } = config.global.transaction;
     const store = dialogueStore = new DurableStore(eventBus.store, { leaseMs: leaseSeconds * 1000, maxConcurrent: maxConcurrentTransactions });
     dialogueEventsPath = join(state.directory, "events.sqlite3");

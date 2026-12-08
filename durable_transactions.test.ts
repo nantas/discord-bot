@@ -890,12 +890,16 @@ test("upgrades the exact deployed EventStore schema, preserving all eight tables
   try {
     db.prepare("VACUUM INTO ?").run(path);
     const additions = new Map([
-      ["event_inbox", ["created_at", "updated_at", "match_outcome"]],
-      ["event_deliveries", ["created_at", "updated_at", "acked_at"]],
-      ["event_routes", ["created_at", "updated_at", "review_dispatched", "review_repository_id", "review_pr_number", "review_head_sha"]],
-      ["event_issue_snapshots", ["close_revision"]],
+      ["event_inbox", ["created_at", "updated_at", "match_outcome", "next_attempt_at", "retry_count"]],
+      ["event_subscriptions", ["replay_next_attempt_at", "replay_retry_count"]],
+      ["event_deliveries", ["created_at", "updated_at", "acked_at", "next_attempt_at", "retry_count"]],
+      ["event_routes", ["created_at", "updated_at", "review_dispatched", "review_repository_id", "review_pr_number", "review_head_sha", "next_attempt_at", "retry_count"]],
+      ["event_issue_snapshots", ["close_revision", "retry_count"]],
     ]);
-    const addedIntegerColumns = new Set(["close_revision", "review_dispatched", "review_repository_id", "review_pr_number"]);
+    const addedIntegerColumns = new Set([
+      "close_revision", "review_dispatched", "review_repository_id", "review_pr_number",
+      "next_attempt_at", "retry_count", "replay_next_attempt_at", "replay_retry_count",
+    ]);
     for (let open = 0; open < 2; open++) {
       const store = new EventStore(path, "fixture");
       try {
@@ -2397,6 +2401,7 @@ test("GitHub review read failures preserve explicit delivery and later settle th
   assert.equal(f.store.approval(body.approvalId)?.receipt, null);
   assert.equal(select(f, "SELECT * FROM native_action_events").length, 1);
   f.failReview = false;
+  f.advance(5_000);
   await f.runtime.processOnce();
   assert.equal(f.store.approval(body.approvalId)?.receipt?.channel, "github");
   await f.bus.processOnce();

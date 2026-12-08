@@ -5,6 +5,7 @@ import type { EventPointer } from "./relay/pointer.ts";
 import { RelayCursorError, type SequencedEvent } from "./event_relay.ts";
 import { issueFingerprint, stableKey, type Decision, type DiscordDispatchEnvelope, type DispatchEnvelope, type EventIdentity, type IssueState,
   type ObjectRef, type ObjectState, type PullRequestState, type Role } from "./event_router.ts";
+import type { GitHubCooldownState, GitHubCooldownStore } from "./native_github.ts";
 
 export type Target = { transactionId: string; role: Role; sessionId: string; generation: number };
 export type EventFilter = { event: string; actions: string[] };
@@ -35,6 +36,7 @@ export type StoredInboxEvent = EventIdentity & { snapshotEvent?: EventIdentity; 
 export type InboxRow = {
   position: number; sequence: number | null; pointer: string; status: string; event: string | null; state: string | null;
   created_at: string | null; updated_at: string | null; match_outcome: MatchOutcome | null;
+  next_attempt_at: number; retry_count: number;
 };
 const eventTelemetryColumns = {
   event_inbox: ["created_at", "updated_at", "match_outcome"],
@@ -44,10 +46,11 @@ const eventTelemetryColumns = {
 export type Subscription = Target & SubscriptionReceipt & {
   repositoryId: number; repository: string; objectKind: ObjectRef["object"]["kind"]; objectNumber: number;
   eventActions: string; activationPosition: number; replayAfter: number; deactivationPosition: number | null;
+  replay_next_attempt_at: number; replay_retry_count: number;
 };
 export type IssueSnapshot = {
   repositoryId: number; repository: string; number: number; revision: number; fingerprint: string;
-  value: string | null; dueAt: number | null; close_revision: number | null;
+  value: string | null; dueAt: number | null; close_revision: number | null; retry_count: number;
 };
 
 type ReviewRow = { transactionId: string; reviewKey: string; status: "claimed" | "publishing" | "published"; receipt: string | null };
@@ -123,7 +126,11 @@ export class EventStore {
         CREATE TABLE IF NOT EXISTS event_issue_snapshots (
           repositoryId INTEGER NOT NULL, repository TEXT NOT NULL, number INTEGER NOT NULL,
           revision INTEGER NOT NULL DEFAULT 0, fingerprint TEXT NOT NULL DEFAULT '', value TEXT, dueAt INTEGER, close_revision INTEGER,
+          retry_count INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY(repositoryId, number)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS github_rate_limits (
+          installation_id INTEGER PRIMARY KEY, cooldown_until INTEGER NOT NULL, secondary_streak INTEGER NOT NULL DEFAULT 0
         ) STRICT;
       `);
       this.atomic(() => {
@@ -147,6 +154,7 @@ export class EventStore {
             UPDATE event_issue_snapshots SET close_revision = revision
             WHERE close_revision IS NULL AND value IS NOT NULL AND json_extract(value, '$.state') = 'closed';`);
         }
+        this.migrateBackoffColumns();
         const upgraded = !this.db.prepare("PRAGMA table_info(bucket_entry_outbox)").all().some(({ name }) => name === "repository");
         migrateBucketLedger(this.db);
         if (upgraded) this.attributeLegacyRoutes();
@@ -161,6 +169,42 @@ export class EventStore {
       this.db.close();
       throw error;
     }
+  }
+
+  private migrateBackoffColumns() {
+    const columns: Record<string, string[]> = {
+      event_inbox: ["next_attempt_at", "retry_count"],
+      event_deliveries: ["next_attempt_at", "retry_count"],
+      event_routes: ["next_attempt_at", "retry_count"],
+      event_pr_broadcasts: ["next_attempt_at", "retry_count"],
+      event_subscriptions: ["replay_next_attempt_at", "replay_retry_count"],
+      event_issue_snapshots: ["retry_count"],
+    };
+    for (const [table, cols] of Object.entries(columns)) {
+      const existing = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map(({ name }) => name));
+      for (const col of cols) {
+        if (!existing.has(col)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0`);
+      }
+    }
+  }
+
+  cooldownStore(): GitHubCooldownStore {
+    return {
+      get: (installationId: number): GitHubCooldownState | undefined => {
+        const row = this.db.prepare("SELECT cooldown_until, secondary_streak FROM github_rate_limits WHERE installation_id = ?")
+          .get(installationId) as { cooldown_until: number; secondary_streak: number } | undefined;
+        return row ? { cooldownUntil: row.cooldown_until, secondaryStreak: row.secondary_streak } : undefined;
+      },
+      set: (installationId: number, state: GitHubCooldownState): void => {
+        this.db.prepare(`INSERT INTO github_rate_limits (installation_id, cooldown_until, secondary_streak)
+          VALUES (?, ?, ?) ON CONFLICT(installation_id) DO UPDATE SET
+          cooldown_until = excluded.cooldown_until, secondary_streak = excluded.secondary_streak`)
+          .run(installationId, state.cooldownUntil, state.secondaryStreak);
+      },
+      clear: (installationId: number): void => {
+        this.db.prepare("DELETE FROM github_rate_limits WHERE installation_id = ?").run(installationId);
+      },
+    };
   }
 
   private migrateReviewRouteCoverage() {
@@ -308,9 +352,14 @@ export class EventStore {
     if (!result.changes) throw new Error("event_ack_not_persisted");
   }
 
-  pendingEvents(afterPosition: number, throughPosition: number): InboxRow[] {
+  pendingEvents(afterPosition: number, throughPosition: number, now = this.now()): InboxRow[] {
     return this.db.prepare(`SELECT * FROM event_inbox WHERE status = 'pending' AND position > ? AND position <= ?
-      ORDER BY position LIMIT 100`).all(afterPosition, throughPosition) as InboxRow[];
+      AND next_attempt_at <= ? ORDER BY position LIMIT 100`).all(afterPosition, throughPosition, now) as InboxRow[];
+  }
+
+  deferEvent(position: number, nextAttemptAt: number): void {
+    this.db.prepare(`UPDATE event_inbox SET next_attempt_at = ?, retry_count = retry_count + 1
+      WHERE position = ? AND status = 'pending'`).run(nextAttemptAt, position);
   }
 
   finish(row: InboxRow, status: string, outcome: MatchOutcome | null, event?: StoredInboxEvent, state?: ObjectState): void {
@@ -382,9 +431,14 @@ export class EventStore {
     return matches.filter((subscription) => accepts(subscription, event));
   }
 
-  pendingReplays(): Subscription[] {
-    return this.db.prepare("SELECT * FROM event_subscriptions WHERE replayPending = 1 AND state = 'active' ORDER BY rowid")
-      .all() as Subscription[];
+  pendingReplays(now = this.now()): Subscription[] {
+    return this.db.prepare("SELECT * FROM event_subscriptions WHERE replayPending = 1 AND state = 'active' AND replay_next_attempt_at <= ? ORDER BY rowid")
+      .all(now) as Subscription[];
+  }
+
+  deferReplay(subscriptionId: string, nextAttemptAt: number): void {
+    this.db.prepare(`UPDATE event_subscriptions SET replay_next_attempt_at = ?, replay_retry_count = replay_retry_count + 1
+      WHERE subscriptionId = ? AND replayPending = 1`).run(nextAttemptAt, subscriptionId);
   }
 
   replayEvents(sub: Subscription): InboxRow[] {
@@ -465,13 +519,18 @@ export class EventStore {
       .run(deliveryRequestId, transactionId, eventKey, JSON.stringify(delivery), this.inboxPosition(), now, now);
   }
 
-  pendingDeliveries(): Delivery[] {
-    return (this.db.prepare(`SELECT payload FROM (
-      SELECT payload, ordering, row_number() OVER (PARTITION BY transactionId ORDER BY ordering, rowid) AS rank
-      FROM event_deliveries AS delivery WHERE receipt IS NULL AND stale = 0
+  pendingDeliveries(now = this.now()): (Delivery & { retryCount?: number })[] {
+    return (this.db.prepare(`SELECT payload, retry_count FROM (
+      SELECT payload, retry_count, ordering, row_number() OVER (PARTITION BY transactionId ORDER BY ordering, rowid) AS rank
+      FROM event_deliveries AS delivery WHERE receipt IS NULL AND stale = 0 AND next_attempt_at <= ?
       AND NOT EXISTS (SELECT 1 FROM event_subscriptions WHERE replayPending = 1 AND transactionId = delivery.transactionId)
-    ) WHERE rank = 1 ORDER BY ordering`).all())
-      .map((row) => JSON.parse(row.payload as string) as Delivery);
+    ) WHERE rank = 1 ORDER BY ordering`).all(now))
+      .map((row) => Object.assign(JSON.parse(row.payload as string) as Delivery, { retryCount: row.retry_count as number }));
+  }
+
+  deferDelivery(deliveryRequestId: string, nextAttemptAt: number): void {
+    this.db.prepare(`UPDATE event_deliveries SET next_attempt_at = ?, retry_count = retry_count + 1
+      WHERE deliveryRequestId = ? AND receipt IS NULL AND stale = 0`).run(nextAttemptAt, deliveryRequestId);
   }
 
   staleDelivery(deliveryRequestId: string): void {
@@ -552,10 +611,15 @@ export class EventStore {
       .run(channelId, stableKey("bucket-entry", key));
   }
 
-  pendingRoutes(actions: readonly Decision["action"][]): RouteIntent[] {
-    return this.db.prepare("SELECT payload FROM event_routes WHERE status = 'pending' AND action IN (SELECT value FROM json_each(?)) ORDER BY rowid")
-      .all(JSON.stringify(actions))
-      .map((row) => JSON.parse(row.payload as string) as RouteIntent);
+  pendingRoutes(actions: readonly Decision["action"][], now = this.now()): (RouteIntent & { retryCount?: number })[] {
+    return this.db.prepare("SELECT payload, retry_count FROM event_routes WHERE status = 'pending' AND next_attempt_at <= ? AND action IN (SELECT value FROM json_each(?)) ORDER BY rowid")
+      .all(now, JSON.stringify(actions))
+      .map((row) => Object.assign(JSON.parse(row.payload as string) as RouteIntent, { retryCount: row.retry_count as number }));
+  }
+
+  deferRoute(requestId: string, nextAttemptAt: number): void {
+    this.db.prepare(`UPDATE event_routes SET next_attempt_at = ?, retry_count = retry_count + 1
+      WHERE requestId = ? AND status = 'pending'`).run(nextAttemptAt, requestId);
   }
 
   reviewRouteCoverage(eventKey: string, requestId: string | null, openHead?: ReviewRef): "dispatched" | "pending" | undefined {
@@ -584,12 +648,18 @@ export class EventStore {
       .run(position, reviewRequestId ?? null);
   }
 
-  pendingPullRequestBroadcasts(): PullRequestBroadcast[] {
-    return this.db.prepare(`SELECT b.position, b.review_request_id, i.pointer, i.event, i.state FROM event_pr_broadcasts b
-      JOIN event_inbox i USING (position) WHERE b.status = 'pending' ORDER BY b.position`).all().map(row => ({
+  pendingPullRequestBroadcasts(now = this.now()): (PullRequestBroadcast & { retryCount: number })[] {
+    return this.db.prepare(`SELECT b.position, b.review_request_id, b.retry_count, i.pointer, i.event, i.state FROM event_pr_broadcasts b
+      JOIN event_inbox i USING (position) WHERE b.status = 'pending' AND b.next_attempt_at <= ? ORDER BY b.position`).all(now).map(row => ({
         position: row.position as number, reviewRequestId: row.review_request_id as string | null,
+        retryCount: row.retry_count as number,
         pointer: JSON.parse(row.pointer as string), event: JSON.parse(row.event as string), state: JSON.parse(row.state as string),
       }));
+  }
+
+  deferPullRequestBroadcast(position: number, nextAttemptAt: number): void {
+    this.db.prepare(`UPDATE event_pr_broadcasts SET next_attempt_at = ?, retry_count = retry_count + 1
+      WHERE position = ? AND status = 'pending'`).run(nextAttemptAt, position);
   }
 
   finishPullRequestBroadcast(position: number, status: "sent" | "skipped"): void {
@@ -608,6 +678,12 @@ export class EventStore {
 
   dueIssues(now: number): IssueSnapshot[] {
     return this.db.prepare("SELECT * FROM event_issue_snapshots WHERE dueAt <= ? ORDER BY dueAt").all(now) as IssueSnapshot[];
+  }
+
+  deferIssue(ref: ObjectRef, nextAttemptAt: number): void {
+    this.db.prepare(`UPDATE event_issue_snapshots SET dueAt = ?, retry_count = retry_count + 1
+      WHERE repositoryId = ? AND number = ? AND dueAt IS NOT NULL`)
+      .run(nextAttemptAt, ref.repository.id, ref.object.number);
   }
 
   issueCloseRevision(ref: ObjectRef): number | null {
@@ -630,7 +706,7 @@ export class EventStore {
       const sameClose = previous?.state === "closed" && previous.closedAt === state.closedAt;
       closeRevision = sameClose ? row.close_revision ?? row.revision : revision;
     }
-    this.db.prepare(`UPDATE event_issue_snapshots SET repository = ?, revision = ?, fingerprint = ?, value = ?, dueAt = ?, close_revision = ?
+    this.db.prepare(`UPDATE event_issue_snapshots SET repository = ?, revision = ?, fingerprint = ?, value = ?, dueAt = ?, close_revision = ?, retry_count = 0
       WHERE repositoryId = ? AND number = ?`).run(ref.repository.fullName, revision, fingerprint, JSON.stringify(state),
         state.state === "open" ? dueAt : null, closeRevision, ref.repository.id, ref.object.number);
     return { revision, changed, baseline, isCloseRevision: closeRevision === revision };

@@ -346,7 +346,9 @@ test("PR activity retries transient reads, skips unverified and self-authored ac
   assert.deepEqual(f.pending, ["pr_broadcast"]);
   assert.deepEqual(readRows(f.database, "SELECT position FROM event_pr_broadcasts WHERE status = 'pending'"), [{ position: 3 }]);
   f.reopen();
+  f.advance();
   await f.bus.processOnce();
+  f.advance();
   await f.bus.processOnce();
   assert.equal(attempts, 3);
   assert.deepEqual(announcements.map(({ id, url }) => [id, url]), [
@@ -433,13 +435,14 @@ test("comment details returning HTTP 503 leave subscription delivery and a later
   f.bus.ackDelivery(f.deliveries[0]);
   await f.bus.processOnce();
   assert.deepEqual(f.deliveries.map(({ action }) => action), ["created", "closed"]);
-  assert.deepEqual(f.pending, ["pr_broadcast", "pr_broadcast"]);
+  assert.deepEqual(f.pending, ["pr_broadcast"]);
   assert.deepEqual(readRows(f.database, "SELECT position, status FROM event_pr_broadcasts ORDER BY position"),
     [{ position: 1, status: "pending" }, { position: 2, status: "skipped" }]);
   f.reopen();
   unavailable = false;
+  f.advance();
   await f.bus.processOnce();
-  assert.equal(attempt, 3);
+  assert.equal(attempt, 2);
   assert.deepEqual(announcements.map(({ url }) => url), [`${publicPR}#issuecomment-7`]);
 });
 
@@ -779,6 +782,7 @@ test("verified 404 and 410 are terminal and a retryable object cannot block anot
   assert.deepEqual(f.acks, [100, 101]);
   transient = false;
   f.bus.ackDelivery(f.deliveries[0]);
+  f.advance();
   await f.bus.processOnce();
   assert.equal(f.routes.length, 1);
   assert.deepEqual(readRows(f.database, "SELECT count(*) AS count FROM event_inbox WHERE status = 'pending'"), [{ count: 0 }]);
@@ -904,6 +908,7 @@ test("subscription registration replays already-persisted comments and keeps suc
     { position: 1, status: "pending" }, { position: 2, status: "pending" },
   ]);
   failRead = false;
+  f.advance();
   await f.bus.processOnce();
   assert.deepEqual(f.deliveries.map(({ deliveryId }) => deliveryId), ["delivery-1"]);
   f.bus.ackDelivery(f.deliveries[0]);
@@ -928,6 +933,7 @@ test("a failed gap reconciliation holds live intents until earlier comments and 
   await f.consume();
   assert.equal(f.deliveries.length, 0);
   assert.deepEqual(f.pending, ["replay"]);
+  f.advance();
   for (let i = 0; i < 3; i++) {
     await f.bus.processOnce();
     assert.equal(f.deliveries.length, i + 1);
@@ -1849,6 +1855,7 @@ test("snapshot polling persists a baseline, retries stage failure and sends veri
   assert.equal(f.routes.length, 0);
   assert.deepEqual(readRows(f.database, "SELECT revision FROM event_issue_snapshots"), [{ revision: 1 }]);
   failed = false;
+  f.advance();
   await f.bus.processOnce();
   assert.deepEqual(readRows(f.database, "SELECT status FROM event_inbox"), [{ status: "pending" }]);
   f.reopen();

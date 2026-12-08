@@ -4,7 +4,7 @@ import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import type { BucketSecrets } from "./bucket_entries.ts";
 import type { EventBus } from "./event_bus.ts";
-import { GitHubObjectUnavailable, type ReadApprovalLifecycle, type ReadApprovalReviews, type ReadGitHubReview, type ReadPublishedReview, type ReadRelatedPullRequest, type ReconcileReviewPublication } from "./event_github.ts";
+import { GitHubObjectUnavailable, retryDelayMs, type ReadApprovalLifecycle, type ReadApprovalReviews, type ReadGitHubReview, type ReadPublishedReview, type ReadRelatedPullRequest, type ReconcileReviewPublication } from "./event_github.ts";
 import { isGitHubRef, isStale, stableKey, validDiscordDispatch, type DiscordDispatchEnvelope, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
 import type { Delivery, RouteIntent, Target } from "./event_store.ts";
 import { type NativeConfig } from "./native_config.ts";
@@ -1123,7 +1123,7 @@ export class DurableRuntime {
   }
 
   private async reconcileNativeActions(signal?: AbortSignal) {
-    for (const pointer of this.store.nativeActions<EventPointer>()) {
+    for (const { deliveryId, pointer, retryCount } of this.store.dueNativeActions<EventPointer>()) {
       if (signal?.aborted) return;
       if (pointer.object.kind === "repository") continue;
       const ref = { repository: pointer.repository, object: pointer.object };
@@ -1133,14 +1133,18 @@ export class DurableRuntime {
           const state = await this.readObject(ref, workflow, signal);
           if (!isStale(pointer, state)) await this.githubEvent(pointer, ref, state, workflow, signal);
         }
-        this.store.finishNativeAction(pointer.deliveryId);
+        this.store.finishNativeAction(deliveryId);
       } catch (error) {
-        if (!(error instanceof GitHubObjectUnavailable)) continue;
+        if (signal?.aborted) return;
+        if (!(error instanceof GitHubObjectUnavailable)) {
+          this.store.deferNativeAction(deliveryId, this.store.now() + retryDelayMs(retryCount, error));
+          continue;
+        }
         this.store.events.atomic(() => {
           for (const approval of this.store.objectApprovals(ref)) {
             this.store.invalidate(approval, "github_object_changed", pointer.receivedAt);
           }
-          this.store.finishNativeAction(pointer.deliveryId);
+          this.store.finishNativeAction(deliveryId);
         });
       }
     }
@@ -1164,8 +1168,9 @@ export class DurableRuntime {
       this.approvalReconcileAfter.set(approval.approvalId, now + interval);
       try {
         await this.reconcileApproval(tx, approval, workflow, signal);
-      } catch {
-        // Leave the approval pending on read failures and retry at the next interval.
+      } catch (error) {
+        const delayMs = retryDelayMs(0, error);
+        if (delayMs > interval) this.approvalReconcileAfter.set(approval.approvalId, now + delayMs);
       }
     }
   }

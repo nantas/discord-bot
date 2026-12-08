@@ -7,6 +7,47 @@ import { isGitHubAuthorLogin } from "./event_router.ts";
 
 const api = "https://api.github.com";
 
+export type GitHubCooldownState = { cooldownUntil: number; secondaryStreak: number };
+export type GitHubCooldownStore = {
+  get(installationId: number): GitHubCooldownState | undefined;
+  set(installationId: number, state: GitHubCooldownState): void;
+  clear?(installationId: number): void;
+};
+
+type RateLimitVerdict = { limited: false } | { limited: true; cooldownUntil: number; secondaryStreak: number };
+
+function parseRetryAfterMs(value: string | null, now: number): number | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1_000;
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? Math.max(0, parsed - now) : undefined;
+}
+
+async function classifyRateLimitResponse(response: Response, now: number, currentStreak: number): Promise<RateLimitVerdict> {
+  if (response.status !== 403 && response.status !== 429) return { limited: false };
+  const remaining = response.headers.get("x-ratelimit-remaining")?.trim();
+  const resetRaw = response.headers.get("x-ratelimit-reset")?.trim();
+  const resetMs = resetRaw && /^\d+$/.test(resetRaw) ? Number(resetRaw) * 1_000 : undefined;
+  const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"), now);
+
+  if (remaining === "0") {
+    const resetUntil = resetMs !== undefined ? resetMs + 1_000 : now + 60_000;
+    const retryUntil = retryAfterMs !== undefined ? now + Math.max(1_000, retryAfterMs) : 0;
+    return { limited: true, cooldownUntil: Math.max(now + 1_000, resetUntil, retryUntil), secondaryStreak: 0 };
+  }
+
+  if (response.status === 403 && retryAfterMs === undefined) {
+    const body = typeof response.clone === "function" ? await response.clone().text().catch(() => "") : "";
+    if (!/rate\s*limit|abuse\s*detection/i.test(body)) return { limited: false };
+  }
+
+  const baseMs = retryAfterMs !== undefined ? Math.max(1_000, retryAfterMs) : 60_000;
+  const nextStreak = currentStreak + 1;
+  const backoffMs = Math.min(30 * 60_000, baseMs * 2 ** Math.min(nextStreak - 1, 10));
+  return { limited: true, cooldownUntil: now + backoffMs, secondaryStreak: nextStreak };
+}
+
 type App = { id: number; key: KeyObject; slug: string };
 type Installation = { id: number; app: App; repository: string };
 type Token = { value: string; expiresAt: number };
@@ -74,7 +115,8 @@ function jwt({ id, key }: App) {
   return `${data}.${sign("RSA-SHA256", Buffer.from(data), key).toString("base64url")}`;
 }
 
-async function appRequest(fetcher: typeof fetch, app: App, path: string, signal: AbortSignal, body?: object) {
+async function appRequest(fetcher: typeof fetch, app: App, path: string, signal: AbortSignal, body?: object,
+  onRateLimit?: (response: Response) => Promise<void>) {
   const response = await fetcher(`${api}${path}`, {
     method: body ? "POST" : "GET",
     headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${jwt(app)}`,
@@ -84,6 +126,7 @@ async function appRequest(fetcher: typeof fetch, app: App, path: string, signal:
     signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
   });
   if (!response.ok || response.redirected) {
+    if (onRateLimit && (response.status === 403 || response.status === 429)) await onRateLimit(response);
     await response.body?.cancel();
     throw new Error("GitHub App 请求失败");
   }
@@ -91,7 +134,45 @@ async function appRequest(fetcher: typeof fetch, app: App, path: string, signal:
 }
 
 export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal, fetcher: typeof fetch = fetch,
-  observeReadCredential?: (value: string) => void) {
+  observeReadCredential?: (value: string) => void, options: { now?: () => number; cooldownStore?: GitHubCooldownStore } = {}) {
+  const now = options.now ?? Date.now;
+  let cooldownStore = options.cooldownStore;
+  const cooldowns = new Map<number, GitHubCooldownState>();
+
+  function getCooldown(installationId: number): GitHubCooldownState | undefined {
+    const mem = cooldowns.get(installationId);
+    const persisted = cooldownStore?.get(installationId);
+    if (!mem && !persisted) return undefined;
+    if (!mem) {
+      cooldowns.set(installationId, persisted!);
+      return persisted;
+    }
+    if (!persisted) return mem;
+    const merged = persisted.cooldownUntil > mem.cooldownUntil ? persisted : mem;
+    cooldowns.set(installationId, merged);
+    return merged;
+  }
+
+  function setCooldown(installationId: number, state: GitHubCooldownState) {
+    cooldowns.set(installationId, state);
+    cooldownStore?.set(installationId, state);
+  }
+
+  function clearCooldown(installationId: number) {
+    const existing = getCooldown(installationId);
+    if (!existing || (existing.cooldownUntil === 0 && existing.secondaryStreak === 0)) return;
+    cooldowns.set(installationId, { cooldownUntil: 0, secondaryStreak: 0 });
+    if (cooldownStore?.clear) cooldownStore.clear(installationId);
+    else cooldownStore?.set(installationId, { cooldownUntil: 0, secondaryStreak: 0 });
+  }
+
+  function cooldownResponse(cooldownUntil: number, currentNow: number) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((cooldownUntil - currentNow) / 1_000));
+    return new Response(JSON.stringify({ message: "GitHub REST API cooldown active" }), {
+      status: 429,
+      headers: { "Content-Type": "application/json", "Retry-After": String(retryAfterSeconds) },
+    });
+  }
   let profiles: Record<string, unknown> | undefined;
   try {
     const entry = JSON.parse(readFileSync(join(homedir(), ".pi", "agent", "gh-agent-identity.json"), "utf8"));
@@ -142,9 +223,19 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     const token = await appRequest(fetcher, installation.app, `/app/installations/${installation.id}/access_tokens`, signal, {
       repositories: [installation.repository.split("/")[1]],
       permissions: { contents: "read", issues: "read", pull_requests: "read" },
+    }, async (response) => {
+      const currentNow = now();
+      const active = getCooldown(installation.id);
+      const verdict = await classifyRateLimitResponse(response, currentNow, active?.secondaryStreak ?? 0);
+      if (verdict.limited) {
+        setCooldown(installation.id, {
+          cooldownUntil: Math.max(active?.cooldownUntil ?? 0, verdict.cooldownUntil),
+          secondaryStreak: verdict.secondaryStreak,
+        });
+      }
     });
     const expiresAt = typeof token?.expires_at === "string" ? Date.parse(token.expires_at) : NaN;
-    if (typeof token?.token !== "string" || !token.token || !(expiresAt > Date.now())) throw new Error("GitHub App 凭据无效");
+    if (typeof token?.token !== "string" || !token.token || !(expiresAt > now())) throw new Error("GitHub App 凭据无效");
     observeReadCredential?.(token.token);
     return { value: token.token, expiresAt };
   }
@@ -171,23 +262,54 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     if (url.origin !== api || url.username || url.password || !repo || !installation || (options?.method ?? request?.method ?? "GET") !== "GET") {
       throw new Error("GitHub 请求超出已验证的只读仓库范围");
     }
+    const requestSignal = options?.signal ?? request?.signal;
+    requestSignal?.throwIfAborted();
+    const currentNow = now();
+    const activeCooldown = getCooldown(installation.id);
+    if (activeCooldown && currentNow < activeCooldown.cooldownUntil) {
+      return cooldownResponse(activeCooldown.cooldownUntil, currentNow);
+    }
     let pending = tokens.get(repo);
-    if (pending && (await pending).expiresAt - Date.now() <= 60_000) {
+    if (pending && (await pending).expiresAt - now() <= 60_000) {
       if (tokens.get(repo) === pending) tokens.delete(repo);
       pending = tokens.get(repo);
     }
     pending ??= mintAndCache(repo, installation);
     const { value } = await pending;
-    const requestSignal = options?.signal ?? request?.signal;
     requestSignal?.throwIfAborted();
     const headers = new Headers(options?.headers ?? request?.headers);
     headers.set("Authorization", `Bearer ${value}`);
     const response = await fetcher(url, { ...options, headers, method: "GET", redirect: "error", signal: requestSignal });
     if (response.status === 401 && tokens.get(repo) === pending) tokens.delete(repo);
+    if (response.status === 403 || response.status === 429) {
+      const verdict = await classifyRateLimitResponse(response, now(), activeCooldown?.secondaryStreak ?? 0);
+      if (verdict.limited) {
+        setCooldown(installation.id, {
+          cooldownUntil: Math.max(activeCooldown?.cooldownUntil ?? 0, verdict.cooldownUntil),
+          secondaryStreak: verdict.secondaryStreak,
+        });
+      } else {
+        clearCooldown(installation.id);
+      }
+    } else {
+      clearCooldown(installation.id);
+    }
     return response;
   };
   return Object.assign(fetchRepository, {
     isReviewAuthor: (login: string) => login.toLowerCase() === `${review.slug.toLowerCase()}[bot]`,
     isSelfAuthor: createSelfAuthorMatcher(profiles, apps, config.global.discordPresentation.excludeGithubAuthors),
+    bindCooldownStore(store: GitHubCooldownStore) {
+      cooldownStore = store;
+      for (const installation of installations.values()) {
+        const persisted = store.get(installation.id);
+        const mem = cooldowns.get(installation.id);
+        if (persisted && (!mem || persisted.cooldownUntil >= mem.cooldownUntil)) {
+          cooldowns.set(installation.id, persisted);
+        } else if (mem && mem.cooldownUntil > (persisted?.cooldownUntil ?? 0)) {
+          store.set(installation.id, mem);
+        }
+      }
+    },
   });
 }

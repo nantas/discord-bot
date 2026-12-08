@@ -19,7 +19,7 @@ export function createRecentGitHubObjectsReader(fetchRepository: typeof fetch): 
         signal: AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]) });
       if (!response.ok) {
         await response.body?.cancel();
-        throw new Error(`github_object_list_${response.status}`);
+        throw githubHttpError(`github_object_list_${response.status}`, response);
       }
       return response;
     };
@@ -75,6 +75,42 @@ export class InvalidGitHubActivity extends Error {
   constructor() { super("invalid_github_pr_activity"); }
 }
 
+export class GitHubHttpError extends Error {
+  readonly status: number;
+  readonly retryAfterMs?: number;
+  constructor(message: string, status: number, retryAfterMs?: number) {
+    super(message);
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+export function readGitHubRetryAfterMs(response: Response, now = Date.now()): number | undefined {
+  if (response.status !== 403 && response.status !== 429) return undefined;
+  const retryAfter = response.headers.get("retry-after")?.trim();
+  if (retryAfter) {
+    if (/^\d+$/.test(retryAfter)) return Math.max(1_000, Number(retryAfter) * 1_000);
+    const parsed = Date.parse(retryAfter);
+    if (Number.isFinite(parsed)) return Math.max(1_000, parsed - now);
+  }
+  if (response.headers.get("x-ratelimit-remaining")?.trim() === "0") {
+    const reset = response.headers.get("x-ratelimit-reset")?.trim();
+    if (reset && /^\d+$/.test(reset)) return Math.max(1_000, Number(reset) * 1_000 + 1_000 - now);
+    return 60_000;
+  }
+  return response.status === 429 ? 60_000 : undefined;
+}
+
+export function retryDelayMs(retryCount: number, error?: unknown): number {
+  const exponential = Math.min(300_000, 5_000 * 2 ** Math.min(retryCount, 6));
+  const retryAfter = error instanceof GitHubHttpError && error.retryAfterMs !== undefined ? error.retryAfterMs : 0;
+  return Math.max(exponential, retryAfter);
+}
+
+function githubHttpError(message: string, response: Response) {
+  return new GitHubHttpError(message, response.status, readGitHubRetryAfterMs(response));
+}
+
 export function createGitHubPullRequestActivityReaders(fetchRepository: typeof fetch) {
   async function readActivity(ref: ObjectRef, workflow: Workflow, id: number, kind: "review" | "inline" | "conversation", signal?: AbortSignal) {
     const { number } = ref.object;
@@ -93,7 +129,7 @@ export function createGitHubPullRequestActivityReaders(fetchRepository: typeof f
     if (!response.ok) {
       await response.body?.cancel();
       if (response.status === 404 || response.status === 410) return;
-      throw new Error(`github_pr_activity_read_${response.status}`);
+      throw githubHttpError(`github_pr_activity_read_${response.status}`, response);
     }
     const item = jsonObject(await response.json());
     const author = readAuthor(item?.user);
@@ -166,7 +202,7 @@ export function createGitHubReviewReader(fetchRepository: typeof fetch): ReadGit
     if (!response.ok) {
       await response.body?.cancel();
       if (response.status === 404 || response.status === 410) return;
-      throw new Error(`github_review_read_${response.status}`);
+      throw githubHttpError(`github_review_read_${response.status}`, response);
     }
     const review = parseHumanApprovalReview(await response.json());
     if (!review || review.reviewId !== reviewId) return;
@@ -187,7 +223,7 @@ export function createGitHubApprovalReviewsReader(fetchRepository: typeof fetch)
       if (!response.ok) {
         await response.body?.cancel();
         if (response.status === 404 || response.status === 410) return;
-        throw new Error(`github_review_read_${response.status}`);
+        throw githubHttpError(`github_review_read_${response.status}`, response);
       }
       const entries: unknown = await response.json();
       if (!Array.isArray(entries)) throw new Error("invalid_github_reviews");
@@ -221,7 +257,7 @@ export function createPublishedReviewReader(fetchRepository: typeof fetch, isRev
     if (!response.ok) {
       await response.body?.cancel();
       if (response.status === 404 || response.status === 410) return false;
-      throw new Error(`github_review_read_${response.status}`);
+      throw githubHttpError(`github_review_read_${response.status}`, response);
     }
     const review = jsonObject(await response.json());
     return review?.id === reviewId && ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"].includes(String(review.state)) &&
@@ -276,7 +312,7 @@ async function timelineIncludes(fetchRepository: typeof fetch, path: string, mat
     if (!response.ok) {
       await response.body?.cancel();
       if (response.status === 404 || response.status === 410) return;
-      throw new Error(`github_timeline_read_${response.status}`);
+      throw githubHttpError(`github_timeline_read_${response.status}`, response);
     }
     const entries: unknown = await response.json();
     if (!Array.isArray(entries)) throw new Error("invalid_github_timeline");
@@ -345,7 +381,7 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
         await verifyRepository();
         throw new GitHubObjectUnavailable(response.status);
       }
-      throw new Error(`github_event_read_${response.status}`);
+      throw githubHttpError(`github_event_read_${response.status}`, response);
     }
     return response;
   }

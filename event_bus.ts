@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { resolveSecret, type NativeConfig, type openNativeState } from "./native_config.ts";
 import { isReleaseAnnouncement, type ProjectEvent } from "./project_agent.ts";
 import { notifySummary, sanitizeControlPlaneText } from "./durable_notice.ts";
-import { GitHubObjectUnavailable, InvalidGitHubActivity, type PullRequestActivityReaders, type ReadRecentGitHubObjects } from "./event_github.ts";
+import { GitHubObjectUnavailable, InvalidGitHubActivity, retryDelayMs, type PullRequestActivityReaders, type ReadRecentGitHubObjects } from "./event_github.ts";
 import { createRelayTransport, RelayCursorError, type RelayTransport } from "./event_relay.ts";
 import { eventIdentity, freezeEnvelope, isIssueTransition, isStale, issueFingerprint, routeIssue, stableKey,
   type Decision, type EventIdentity, type GitHubAuthor, type ObjectRef, type ObjectState, type PullRequestState, type ReadObject, type Workflow } from "./event_router.ts";
@@ -239,29 +239,38 @@ export class EventBus {
   }
 
   private async processInbox(signal?: AbortSignal): Promise<void> {
-    const blocked = new Set<string>();
+    const blocked = new Map<string, number>();
     const throughPosition = this.store.inboxPosition();
     let afterPosition = 0;
     while (!signal?.aborted) {
-      const page = this.store.pendingEvents(afterPosition, throughPosition);
+      const now = this.now();
+      const page = this.store.pendingEvents(afterPosition, throughPosition, now);
       if (!page.length) return;
       for (const row of page) {
         if (signal?.aborted) return;
         const pointer = JSON.parse(row.pointer) as EventPointer;
         if (pointer.object.kind === "repository") {
           const key = `${pointer.repository.id}/${pointer.event}`;
-          if (blocked.has(key)) continue;
+          if (blocked.has(key)) {
+            this.store.deferEvent(row.position, blocked.get(key)!);
+            continue;
+          }
           try {
             this.processRepositoryEvent(row, pointer);
-          } catch {
-            blocked.add(key);
+          } catch (error) {
+            const nextAt = this.now() + retryDelayMs(row.retry_count, error);
+            blocked.set(key, nextAt);
+            this.store.deferEvent(row.position, nextAt);
             this.ports.onPending?.("event", String(row.position));
           }
           continue;
         }
         const ref: ObjectRef = { repository: pointer.repository, object: pointer.object };
         const key = `${ref.repository.id}/${ref.object.kind}/${ref.object.number}`;
-        if (blocked.has(key)) continue;
+        if (blocked.has(key)) {
+          this.store.deferEvent(row.position, blocked.get(key)!);
+          continue;
+        }
         try {
           await this.processEvent(row, pointer, ref, signal);
         } catch (error) {
@@ -272,7 +281,9 @@ export class EventBus {
               this.store.finish(row, error.disposition, "stale");
             });
           } else {
-            blocked.add(key);
+            const nextAt = this.now() + retryDelayMs(row.retry_count, error);
+            blocked.set(key, nextAt);
+            this.store.deferEvent(row.position, nextAt);
             this.ports.onPending?.("event", String(row.position));
           }
         }
@@ -283,7 +294,7 @@ export class EventBus {
 
   private async process(signal?: AbortSignal): Promise<void> {
     await this.processInbox(signal);
-    for (const sub of this.store.pendingReplays()) {
+    for (const sub of this.store.pendingReplays(this.now())) {
       if (signal?.aborted) return;
       try {
         const ref: ObjectRef = { repository: { id: sub.repositoryId, fullName: sub.repository },
@@ -318,21 +329,35 @@ export class EventBus {
           if (accepts(sub, event)) this.store.deliver(sub, ref, state, event, pointer, sub.activationPosition);
         });
       } catch (error) {
+        if (signal?.aborted) return;
         if (error instanceof GitHubObjectUnavailable) this.store.finishReplay(sub);
-        else this.ports.onPending?.("replay", sub.subscriptionId);
+        else {
+          this.store.deferReplay(sub.subscriptionId, this.now() + retryDelayMs(sub.replay_retry_count, error));
+          this.ports.onPending?.("replay", sub.subscriptionId);
+        }
       }
     }
-    for (const delivery of this.ports.sendDelivery ? this.store.pendingDeliveries() : []) {
+    for (const delivery of this.ports.sendDelivery ? this.store.pendingDeliveries(this.now()) : []) {
       if (signal?.aborted) return;
-      try {
-        if ("supplement" in delivery) {
-          await this.ports.sendDelivery!(delivery, signal);
-        } else {
-          const workflow = this.workflow(delivery.ref);
-          if (!workflow) continue;
-          if (await this.validDelivery(delivery, workflow, signal)) await this.ports.sendDelivery!(delivery, signal);
-          else this.store.staleDelivery(delivery.deliveryRequestId);
+      let valid = true;
+      if (!("supplement" in delivery)) {
+        const workflow = this.workflow(delivery.ref);
+        if (!workflow) continue;
+        try {
+          valid = await this.validDelivery(delivery, workflow, signal);
+        } catch (error) {
+          if (signal?.aborted) return;
+          if (error instanceof GitHubObjectUnavailable) this.store.staleDelivery(delivery.deliveryRequestId);
+          else {
+            this.store.deferDelivery(delivery.deliveryRequestId, this.now() + retryDelayMs(delivery.retryCount ?? 0, error));
+            this.ports.onPending?.("delivery", delivery.deliveryRequestId);
+          }
+          continue;
         }
+      }
+      try {
+        if (valid) await this.ports.sendDelivery!(delivery, signal);
+        else this.store.staleDelivery(delivery.deliveryRequestId);
       } catch (error) {
         if (error instanceof GitHubObjectUnavailable) this.store.staleDelivery(delivery.deliveryRequestId);
         else this.ports.onPending?.("delivery", delivery.deliveryRequestId);
@@ -340,13 +365,16 @@ export class EventBus {
     }
     const actions = this.ports.dispatchActions ?? dispatchActions;
     const pendingActions = this.ports.dispatch ? actions : this.ports.enqueueAnnouncement && actions.includes("NOTIFY") ? ["NOTIFY"] as const : [];
-    for (const intent of this.store.pendingRoutes(pendingActions)) {
+    for (const intent of this.store.pendingRoutes(pendingActions, this.now())) {
       if (signal?.aborted) return;
+      let readingGitHub = false;
       try {
         const workflow = this.workflow(intent.ref);
         if (!workflow) continue;
         if (intent.envelope?.object.kind === "pull_request") {
+          readingGitHub = true;
           const current = await this.current(intent.ref, workflow, signal);
+          readingGitHub = false;
           // A delayed opened webhook may first be observed while closed and enter lifecycle review.
           // An opened route frozen while open expires if its live lifecycle changes before launch.
           const closedAfterOpening = intent.event.name === "pull_request" && intent.event.action === "opened" &&
@@ -364,7 +392,9 @@ export class EventBus {
           }
         }
         if (intent.envelope?.action === "EXEC") {
+          readingGitHub = true;
           const live = await this.current(intent.ref, workflow, signal);
+          readingGitHub = false;
           if (live.kind !== "issue" || intent.state.kind !== "issue" || live.state !== "open" ||
             issueFingerprint(live) !== issueFingerprint(intent.state)) {
             this.ports.onPending?.("dispatch", intent.requestId);
@@ -375,8 +405,12 @@ export class EventBus {
         else await this.ports.dispatch!(intent, workflow, signal);
         this.store.finishRoute(intent.requestId, "complete", intent.decision.action === "REVIEW");
       } catch (error) {
+        if (signal?.aborted) return;
         if (error instanceof GitHubObjectUnavailable) this.store.finishRoute(intent.requestId, "stale");
-        else this.ports.onPending?.("dispatch", intent.requestId);
+        else {
+          if (readingGitHub) this.store.deferRoute(intent.requestId, this.now() + retryDelayMs(intent.retryCount ?? 0, error));
+          this.ports.onPending?.("dispatch", intent.requestId);
+        }
       }
     }
     await this.reconcileIssues(signal);
@@ -390,7 +424,7 @@ export class EventBus {
   private async processPullRequestBroadcasts(dispatchesReview: boolean, signal?: AbortSignal) {
     const enqueue = this.ports.enqueueAnnouncement;
     if (!enqueue || !this.ports.pullRequestActivity) return;
-    for (const { position, reviewRequestId, pointer, event, state } of this.store.pendingPullRequestBroadcasts()) {
+    for (const { position, reviewRequestId, retryCount, pointer, event, state } of this.store.pendingPullRequestBroadcasts(this.now())) {
       if (signal?.aborted) return;
       if (pointer.object.kind !== "pull_request") throw new Error("invalid_pr_broadcast_candidate");
       const ref: ObjectRef = { repository: pointer.repository, object: pointer.object };
@@ -415,7 +449,10 @@ export class EventBus {
       } catch (error) {
         if (signal?.aborted) return;
         if (error instanceof InvalidGitHubActivity) this.store.finishPullRequestBroadcast(position, "skipped");
-        else this.ports.onPending?.("pr_broadcast", String(position));
+        else {
+          this.store.deferPullRequestBroadcast(position, this.now() + retryDelayMs(retryCount, error));
+          this.ports.onPending?.("pr_broadcast", String(position));
+        }
       }
     }
   }
@@ -598,8 +635,12 @@ export class EventBus {
           if (!snapshot.baseline && snapshot.changed) this.store.queueSnapshot(ref, current, snapshot.revision, now);
         });
       } catch (error) {
+        if (signal?.aborted) return;
         if (error instanceof GitHubObjectUnavailable) this.store.retireIssue(ref);
-        else this.ports.onPending?.("snapshot", `${issue.repositoryId}/${issue.number}`);
+        else {
+          this.store.deferIssue(ref, now + retryDelayMs(issue.retry_count, error));
+          this.ports.onPending?.("snapshot", `${issue.repositoryId}/${issue.number}`);
+        }
       }
     }
   }
