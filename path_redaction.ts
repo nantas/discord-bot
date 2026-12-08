@@ -1,3 +1,14 @@
+const inlineSlash = String.raw`(?:/|%2f|\\+/|\\+u002f)`;
+const localRoots = "Users|Volumes|private|tmp|var|opt|home|etc|Library|Applications|System|dev|usr";
+const inlineLocalPath = new RegExp(
+  String.raw`(?<![\w./%\\-])(?:file:${inlineSlash}${inlineSlash}|~${inlineSlash}|${inlineSlash}(?:${localRoots})${inlineSlash})[^\s"'\x60<>()\[\]{},;。，；：、！？（）【】「」《》]+`,
+  "gi",
+);
+
+export function redactInlineLocalPaths(value: string): string {
+  return value.replace(inlineLocalPath, path => `[LOCAL PATH]${path.match(/[.:!?]+$/)?.[0] ?? ""}`);
+}
+
 export function redactLocalPaths(value: string, embedded = false): string {
   value = value.replace(/(?:\\+\/|\\+u002f)(?:Users|Volumes|private|home)(?:\\+\/|\\+u002f|\/)[^\r\n"'`<>]*/gi, '[LOCAL PATH]');
   if (embedded) {

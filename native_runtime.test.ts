@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import { createPreviewSecretCache, openNativeState, readNativeConfig, resolveSecret, trustedPath } from "./native_config.ts";
 import { createSelfAuthorMatcher } from "./native_github.ts";
 import { defaultDeployRoot } from "./runtime_release.ts";
@@ -885,6 +886,45 @@ test("a v1-only feed remains visible to the reader and cannot start work or sele
     requestId: "test", submissionId: 1 as never, messageId: "1", authorId: "51" }, { repository: repo });
   assert.deepEqual({ isV2, startWorkAllowed }, { isV2: false, startWorkAllowed: false });
   assert.throws(() => v2Worktree(config, repo), /unknown_repository:owner\/project/);
+});
+
+test("Discord dialogue redacts inline paths and preserves the surrounding prose in both directions", async context => {
+  const events = new EventStore(":memory:", "dialogue-redaction");
+  context.after(() => events.close());
+  const cases = [
+    ["请检查 /Users/fixture/private/outline.md。只回复摘要，不要发到 GitHub。", "请检查 [LOCAL PATH]。只回复摘要，不要发到 GitHub。"],
+    ["See /Users/fixture/a.md, then reply.", "See [LOCAL PATH], then reply."],
+    [String.raw`Path \/Users\/fixture\/secret.json ok`, "Path [LOCAL PATH] ok"],
+    ["Review (file:///tmp/fixture.log), %2FVolumes%2Ffixture%2Freport.md and ~/draft.md. Then reply!",
+      "Review ([LOCAL PATH]), [LOCAL PATH] and [LOCAL PATH]. Then reply!"],
+  ] as const;
+  const modelInputs: string[] = [];
+  const discordReplies: string[] = [];
+  const dialogue = createDialogueService({
+    store: new DurableStore(events), shutdown: context.signal, secrets: () => [], allowedReposAt: () => [repo],
+    onError: error => { throw error; },
+    agent: {
+      openDialogue: async () => 1 as ConversationId,
+      async runDialogue(_id, _request, text) {
+        modelInputs.push(text);
+        return cases[modelInputs.length - 1][0];
+      },
+    },
+    port: {
+      find: async () => undefined,
+      async send(_channel, _target, _marker, _nonce, text) {
+        discordReplies.push(text);
+        return String(discordReplies.length + 100);
+      },
+    },
+  });
+  for (const [index, [text]] of cases.entries()) {
+    await dialogue.accept({ messageId: String(index + 1), guildId: guild, parentChannelId: channel,
+      actualChannelId: channel, authorId: "51", text, allowedRepos: [repo] });
+  }
+  const expected = cases.map(([, redacted]) => redacted);
+  assert.deepEqual(modelInputs, expected);
+  assert.deepEqual(discordReplies, expected);
 });
 
 test("native process ACKs the relay page and stores the verified pointer without a legacy dispatch", async (context) => {
