@@ -315,12 +315,13 @@ export function openHcRunner(stateDir: string, dispatchTimeoutMs: number, hcBin 
       const paths = runnerPath(launchPath);
       const trustProjectResources = workflow.trustProjectResources === true && tx.role === "execution" &&
         basename(dirname(tx.workspace)) !== ".durable-worktrees";
-      // Pass the frozen dispatch on both initial launch and recovery.
+      // Keep legacy runner maintenance and recovery input limited to the requested work.
       writeFileSync(file, JSON.stringify({ sessionId: tx.sessionId, generation: tx.generation,
         role: tx.role, transactionId: tx.transactionId, directory, piSession: tx.piSession, workspace: tx.workspace,
         resume, skill: workflow.entrySkill, repoRoot: workflow.repoRoot, baseBranch: workflow.baseBranch, trustProjectResources,
         ghProfile, secretNames, model, piBin: piExecutable(paths), path: paths.join(delimiter),
-        input: { envelope: tx.envelope, objectUrl, checkpoint: tx.checkpoint } }), { mode: 0o600, flag: "wx" });
+        input: { repository: tx.ref.repository.fullName, objective: tx.envelope.description, objectUrl,
+          checkpoint: tx.checkpoint } }), { mode: 0o600, flag: "wx" });
       try {
         const output = await hc(["run", "--json", "--bg", "--name", name, "--cwd", tx.workspace, "--no-parent", "--no-notify", "--",
           process.execPath, launcher, file], signal);
