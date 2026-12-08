@@ -1,6 +1,6 @@
 # 控制面与执行面通信协议
 
-本文前半是 [Issue #93](https://github.com/nantas/discord-bot/issues/93) 的 v2 目标协议。F1 至 F5 已裁定，见 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。后半从 [v1 遗留协议](#v1-遗留协议) 起描述当前代码。F5 已冻结这些遗留协议，Wave 6 才退役。模块尚未删除。Wave 子票尚未创建，本文不编号。P1、P2、P3 的临时目录验证已通过，记入 #93 仍待 D 类授权。 [系统架构](system-architecture.md) · [配置约定](workflow-config-schema.md) · [路线图](../ROADMAP.md)
+本文前半是 [Issue #93](https://github.com/nantas/discord-bot/issues/93) 的 v2 目标协议。F1 至 F5 已裁定，见 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。后半从 [v1 遗留协议](#v1-遗留协议) 起描述当前代码。F5 已冻结这些遗留协议，Wave 6（[#106](https://github.com/nantas/discord-bot/issues/106)）才退役。模块尚未删除。Wave 子票为 W1 [#100](https://github.com/nantas/discord-bot/issues/100)、W2 [#101](https://github.com/nantas/discord-bot/issues/101)、W3 [#102](https://github.com/nantas/discord-bot/issues/102)、W4a [#103](https://github.com/nantas/discord-bot/issues/103)、W4b [#104](https://github.com/nantas/discord-bot/issues/104)、W5 [#105](https://github.com/nantas/discord-bot/issues/105)、W6 [#106](https://github.com/nantas/discord-bot/issues/106)。P1、P2、P3 的临时目录验证已通过，证据在 [评论 7515104537](https://github.com/nantas/discord-bot/issues/93#issuecomment-7515104537)。 [系统架构](system-architecture.md) · [配置约定](workflow-config-schema.md) · [路线图](../ROADMAP.md)
 
 ## 八个固定语义工具
 
@@ -152,7 +152,7 @@ export interface SemanticToolHostContract {
 
 ## P3 park 与 handed_off
 
-P3 在隔离临时目录对 `pi-durable@1.8.0` 验证通过，未触碰生产状态。记入 #93 仍待 D 类授权。W2 按下述语义实现，不把 parked 提交记成已结算。
+P3 在隔离临时目录对 `pi-durable@1.8.0` 验证通过，未触碰生产状态。证据见 [评论 7515104537](https://github.com/nantas/discord-bot/issues/93#issuecomment-7515104537)。W2（[#101](https://github.com/nantas/discord-bot/issues/101)）按下述语义实现，不把 parked 提交记成已结算。
 
 `ask_operator` 的工具执行返回 `{ kind: "sleep", signals: [HumanGateSignal.key(gateKey)], checkpoint }`。驻留期间 `submission.status` 为 `"placed"`。`isSettled`（`status === "done"` 或 `status === "unanswered"`）为 false，不发出 `SubmissionSettled`。工具 task 处于 `sleeping`，checkpoint 阶段为 parked。父 generation task 处于 `waiting`。
 

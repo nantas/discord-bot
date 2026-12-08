@@ -1,6 +1,6 @@
 # 工作流配置 Schema
 
-本文前半是 [Issue #93](https://github.com/nantas/discord-bot/issues/93) 的 v2 配置目标。F1 与 F4 已裁定，见 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。后半从 [v1 现行 Schema](#v1-现行-schema) 起仍是当前加载契约，直到 W2 改事件路由、W6 删除 `botProtocolPath` 与矩阵。Wave 子票尚未创建，本文不编号。现行 JSON Schema 块与文末样例保持不动，测试仍对照它们。 [控制与执行协议](control-execution-protocol.md) · [系统架构](system-architecture.md) · [路线图](../ROADMAP.md)
+本文前半是 [Issue #93](https://github.com/nantas/discord-bot/issues/93) 的 v2 配置目标。F1 与 F4 已裁定，见 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。后半从 [v1 现行 Schema](#v1-现行-schema) 起仍是当前加载契约，直到 W2（[#101](https://github.com/nantas/discord-bot/issues/101)）改事件路由、W6（[#106](https://github.com/nantas/discord-bot/issues/106)）删除 `botProtocolPath` 与矩阵。Wave 子票为 [#100](https://github.com/nantas/discord-bot/issues/100) 至 [#106](https://github.com/nantas/discord-bot/issues/106)。现行 JSON Schema 块与文末样例保持不动，测试仍对照它们。 [控制与执行协议](control-execution-protocol.md) · [系统架构](system-architecture.md) · [路线图](../ROADMAP.md)
 
 ## v2 仓库能力真源 F1
 

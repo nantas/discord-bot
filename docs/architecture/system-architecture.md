@@ -1,8 +1,8 @@
 # 系统架构
 
-本文同时记录 [Issue #93](https://github.com/nantas/discord-bot/issues/93) 的 v2 目标架构，以及当前代码仍在运行的 v1。支柱 2、支柱 3 与 F1 至 F5 已裁定，见 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。Wave 子票尚未创建，待 D 类授权后回填，本文不编号。依赖与验收以 [路线图](../ROADMAP.md) 为准。
+本文同时记录 [Issue #93](https://github.com/nantas/discord-bot/issues/93) 的 v2 目标架构，以及当前代码仍在运行的 v1。支柱 2、支柱 3 与 F1 至 F5 已裁定，见 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。Wave 子票为 W1 [#100](https://github.com/nantas/discord-bot/issues/100)、W2 [#101](https://github.com/nantas/discord-bot/issues/101)、W3 [#102](https://github.com/nantas/discord-bot/issues/102)、W4a [#103](https://github.com/nantas/discord-bot/issues/103)、W4b [#104](https://github.com/nantas/discord-bot/issues/104)、W5 [#105](https://github.com/nantas/discord-bot/issues/105)、W6 [#106](https://github.com/nantas/discord-bot/issues/106)。依赖与验收以 [路线图](../ROADMAP.md) 为准。
 
-P1、P2、P3 已在隔离临时目录通过本地验证，基线为 `e10cc7c`，生产状态目录未被触碰。把通过证据记入 #93 的评论仍等待 D 类授权，本文不把该评论写成已经发布。
+P1、P2、P3 已在隔离临时目录通过，基线为 `e10cc7c`，生产状态目录未被触碰。通过证据已记入 [评论 7515104537](https://github.com/nantas/discord-bot/issues/93#issuecomment-7515104537)。
 
 控制面在 macOS Aqua 用户登录会话中原生运行，使用本机 `hc`、`gh`、Magpie 网关和授信 worktree。以用户 LaunchAgent 启动并恢复本地状态，登录会话不可用时由云端缓冲 GitHub 事件。`deploy/` 及容器链路仅供上游历史参考，生产链路无需容器和 Tailscale。
 
@@ -29,7 +29,7 @@ v2 用一个单写者 Pi Durable 控制面替换自定义多仓事务协议。�
 
 #### P1 SQLite schema v3
 
-P1 在隔离临时目录验证通过。生产 `stateDir` 未被触碰。记入 #93 仍待 D 类授权。
+P1 在隔离临时目录验证通过。生产 `stateDir` 未被触碰。证据见 [评论 7515104537](https://github.com/nantas/discord-bot/issues/93#issuecomment-7515104537)。
 
 - `pi-durable@1.8.0` 把合成 schema v2 库的 `durable_schema.version` 从 2 升到 3。`PRAGMA user_version` 前后都是 0。只查 `user_version` 挡不住降级。
 - v3 不改 DDL。表、列、索引 SQL 无差异。它只把索引用的 JSON 引号字符串还原：`tasks.kind`、`submissions.request_id`、`documents.kind`、`documents.key_value`。`tasks.kind` 的列文本从带 JSON 引号的 `probe.task` 变为不带引号的 `probe.task`。`documents.kind` 同样去掉 JSON 引号。`documents.key_value` 从 JSON 引号包住的空字符串变为零长度字符串。`record` JSON 与 storage API 读回的对象，以及各表行数，与升级前一致。再次用 1.8.0 打开是幂等的。
@@ -68,7 +68,7 @@ F2 已裁定标准执行形态是 Pi Durable 原生 `Work Child Conversation`。
 
 ### 子进程隔离 P2
 
-P2 在隔离临时目录对 `pi-durable@1.8.0` 验证通过，未触碰生产状态。记入 #93 仍待 D 类授权。W1 把下列失败条件收成仓库断言。
+P2 在隔离临时目录对 `pi-durable@1.8.0` 验证通过，未触碰生产状态。证据见 [评论 7515104537](https://github.com/nantas/discord-bot/issues/93#issuecomment-7515104537)。W1（[#100](https://github.com/nantas/discord-bot/issues/100)）把下列失败条件收成仓库断言。
 
 - 只读 child 必须在第一次 `submit` 之前，用 `AgentChange.tools` 从实际 `tools` 集合物理移除写工具。`modelTools` 只改模型可见列表。探针中 `modelTools` 只留下读工具时，`agent.tools` 只剩该读工具，但 `agent.callable` 仍含已注册的写工具，嵌套 `executeTool` 会真正执行它。因此 `modelTools` 不是安全边界，提示词禁止也不算隔离。
 - 创建时把 child 的 `agent.tools` 收成只读集合后，直接调用和嵌套调用被省略的写工具都返回 `isError: true`（`Tool write_file is not available`），写次数为 0。`executeTool` 只解析对工具调用者开放且已启用的工具。
