@@ -216,12 +216,34 @@ def snapshot(url, fixture=None):
         check(live['version'] == fixture['ledger']['live']['version']
               and [entry['transactionId'] for entry in live['entries']] == fixture['ledger']['live']['transactions'],
               f'Live ledger differs from the fixture manifest: {live}')
+        v2 = content['v2']
+        expected = fixture['v2']
+        check(v2['counts'] == expected['counts'],
+              f"Committed v2 counts differ from the fixture manifest: {v2['counts']}")
+        check([(work['workId'], work['lifecycle']) for work in v2['works']]
+              == [(work['workId'], work['lifecycle']) for work in expected['works']],
+              f"Committed v2 works differ from the fixture manifest: {v2['works']}")
+        check([(gate['gateId'], gate['entry'], gate['payloadHash'], gate['expectedSha']) for gate in v2['gates']]
+              == [(expected['gate']['gateId'], expected['gate']['entry'], expected['gate']['payloadHash'],
+                   expected['gate']['expectedSha'])],
+              f"Committed v2 gate differs from the fixture manifest: {v2['gates']}")
+        check(sorted((effect['effectId'], effect['settlement']) for effect in v2['effects'])
+              == sorted((effect['effectId'], effect['settlement']) for effect in expected['effects']),
+              f"Committed v2 effects differ from the fixture manifest: {v2['effects']}")
     return content
 
 
 def load_fixture(directory):
     fixture = json.loads((directory / 'fixture.json').read_text(encoding='utf-8'))
-    check(set(fixture) == {'approvals', 'herdr', 'ledger'}, f'Unexpected fixture manifest in {directory}')
+    check(set(fixture) == {'approvals', 'herdr', 'ledger', 'v2'}, f'Unexpected fixture manifest in {directory}')
+    v2 = fixture['v2']
+    check(set(v2) == {'works', 'counts', 'gate', 'effects', 'hostile'}, f'Unexpected v2 fixture manifest in {directory}')
+    counts = v2['counts']
+    check(counts['works'] == len(v2['works']) and counts['gates'] == 1
+          and sum(counts['effects'].values()) == len(v2['effects'])
+          and counts['active'] + counts['waitingGate'] + counts['waitingTime'] + counts['done']
+          + counts['stopped'] + counts['handedOff'] == counts['works'],
+          f"Inconsistent v2 fixture counts in {directory}: {counts}")
     return fixture
 
 
@@ -588,6 +610,50 @@ def overview(journey):
     only_ledger_rows()
     check(ledger_rows.count() >= 4, 'The ledger filter must list the persisted ledger entries')
     journey.capture('timeline-ledger-filter')
+    v2 = journey.fixture['v2']
+    counts = v2['counts']
+    projection = section(page, 'WorkIndex 投影')
+    text(projection, (
+        f"Works {counts['works']} · 活跃 {counts['active']} · 等待门禁 {counts['waitingGate']} · "
+        f"等待时间 {counts['waitingTime']} · 完成 {counts['done']} · 停止 {counts['stopped']} · "
+        f"交接 {counts['handedOff']} · 效果 未收敛 {counts['effects']['open']} / 未知 {counts['effects']['unknown']} / "
+        f"回执 {counts['effects']['receipt']}")).wait_for()
+    gate_row = projection.get_by_role('row').filter(has_text=v2['gate']['payloadHash'][:12])
+    gate_row.wait_for()
+    gate_text = gate_row.inner_text()
+    for fragment in ('询问操作者', 'pi.tool', v2['gate']['expectedSha'], v2['gate']['taskId']):
+        check(fragment in gate_text, f'The parked HumanGate row is missing {fragment}: {gate_text}')
+    for work in v2['works']:
+        projection.get_by_role('row').filter(has_text=work['workId']).first.wait_for()
+    journey.capture('overview-v2-projection', full=True)
+    button(projection, v2['works'][1]['workId']).click()
+    works_section = section(page, 'Works 与 Effects')
+    works_section.get_by_role('heading', name=v2['works'][1]['repository'], exact=True).wait_for()
+    text(works_section, f"已提交 Effects · {len(v2['effects'])} 项").wait_for()
+    detail = page.locator('div.panel.stack').filter(has=page.get_by_role('heading', name=v2['works'][1]['repository'], level=2))
+    detail_gate = detail.get_by_role('row').filter(has_text=v2['gate']['payloadHash'][:12])
+    detail_gate.wait_for()
+    check(v2['gate']['expectedSha'] in detail_gate.inner_text(), 'The work detail must pair the gate with its target SHA')
+    waiting = detail.get_by_role('row').filter(has_text='pi.tool').filter(has_text='等待中')
+    waiting.first.wait_for()
+    unknown_effect = detail.get_by_role('row').filter(has_text='effect-unknown')
+    unknown_effect.wait_for()
+    check('结果未知' in unknown_effect.inner_text(), 'The unknown effect must keep its settlement label')
+    transcript = detail.get_by_role('region', name='子会话记录')
+    transcript.get_by_text('等待操作者批准', exact=True).first.wait_for()
+    detail.get_by_text(v2['hostile'], exact=False).first.wait_for()
+    check(page.locator('img').count() == 0, 'External bodies must render as plain text, never as markup')
+    journey.capture('works-gate-detail')
+    button(works_section, '已交接').click()
+    handoff_row = works_section.get_by_role('article').filter(has_text=v2['works'][2]['workId'])
+    handoff_row.wait_for()
+    handoff_row.get_by_text('已交接', exact=True).first.wait_for()
+    check(works_section.get_by_role('article').filter(has_text=v2['works'][1]['workId']).count() == 0,
+          'Filtering to handed-off works must drop the parked work from the list')
+    receipt_effect = works_section.get_by_role('row').filter(has_text='effect-receipt')
+    receipt_effect.wait_for()
+    check('已收回执' in receipt_effect.inner_text(), 'The reconciled effect must show its receipt settlement')
+    journey.capture('works-handoff-filter')
 
 
 def inbox(journey):

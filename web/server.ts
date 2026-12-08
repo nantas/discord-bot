@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { readRuntimeRelease, type RuntimeReleaseInfo } from "../runtime_release.ts";
 import { redactLocalPaths } from "../path_redaction.ts";
 import { redact } from "./redact.ts";
-import { inboxFilters, InvalidPageCursor, maxPageSize, openWebReader, rawKinds, timelineTypes, transactionFilters, validBucketHour } from "./reader.ts";
+import { effectSettlements, inboxFilters, InvalidPageCursor, maxPageSize, openWebReader, rawKinds, timelineTypes, transactionFilters, validBucketHour, workFilters } from "./reader.ts";
 import type { ReaderOptions } from "./reader.ts";
 import { createWebStream } from "./stream.ts";
 import type { StreamOptions } from "./stream.ts";
@@ -360,6 +360,32 @@ export async function startWebConsole(options: WebConsoleOptions) {
       if (path === "/v1/view/dialogue-buckets") {
         if (!queryAllowed(params, pageKeys)) return error(response, 400, "invalid_view_parameters");
         return sendPage(response, params, "dialogue-buckets", 1, reader.dialogueBuckets);
+      }
+      if (path === "/v1/view/works") {
+        const filter = params.get("filter") ?? "all";
+        if (!queryAllowed(params, [...pageKeys, "filter"]) || !member(workFilters, filter)) return error(response, 400, "invalid_view_parameters");
+        return sendPage(response, params, `works:${filter}`, 1, (page) => reader.works(filter, page));
+      }
+      if (path === "/v1/view/effects") {
+        const settlement = params.get("settlement") ?? "all";
+        if (!queryAllowed(params, [...pageKeys, "settlement"]) || !member(effectSettlements, settlement)) {
+          return error(response, 400, "invalid_view_parameters");
+        }
+        return sendPage(response, params, `effects:${settlement}`, 1, (page) => reader.effects(settlement, page));
+      }
+      const workView = /^\/v1\/view\/works\/([^/]+)\/(overview|transcript)$/.exec(path);
+      if (workView) {
+        const [, rawWorkId, kind] = workView;
+        const lookup = decodedId(rawWorkId);
+        const allowed = kind === "transcript" ? pageKeys : [];
+        if (!lookup || !queryAllowed(params, allowed)) return error(response, 400, "invalid_view_parameters");
+        const id = reader.resolveRef("works", lookup);
+        if (!id || id.length > 256 || /[/\\\u0000-\u001f\u007f]/.test(id)) return error(response, 400, "invalid_view_parameters");
+        if (kind === "overview") {
+          const overview = reader.workOverview(id);
+          return overview ? json(response, 200, overview) : error(response, 404, "not_found");
+        }
+        return sendPage(response, params, `works:${id}:transcript`, 1, (page) => reader.workTranscript(id, page));
       }
       const dialogueView = /^\/v1\/view\/dialogue-buckets\/([^/]+)\/transcript$/.exec(path);
       if (dialogueView) {

@@ -620,6 +620,50 @@ test("the Overview displays and updates the live Active Ledger and opens detail 
   assert.match(outlet.textContent, /org\/repo · PR #12.*等待人工/s);
 });
 
+test("the Overview and Works view project committed v2 facts as plain text", async () => {
+  const f = uiFixture(false);
+  const ref = "work-ref-1";
+  const gate = { gateId: "a".repeat(64), taskId: "12", entry: "ask_operator", taskKind: "pi.tool",
+    payloadHash: "b".repeat(64), expectedSha: "c".repeat(40), waitingOn: ["13"], since: hour, workRef: ref };
+  const work = { ref, workId: "work-active-fixture", repository: "fixture/console", target: "pull_request:42",
+    lifecycle: "waiting-gate", disposition: null, anchorTaskId: "10", childConversationId: "7", discordScopeId: "scope-1",
+    effectCounts: { open: 1, unknown: 1, receipt: 0 }, gateCount: 1, effectCount: 1, taskCount: 1,
+    childEntries: 2, lastEntryId: 2, liveSubmissions: 0 };
+  const effect = { effectId: "e-open", workId: work.workId, settlement: "open", intent: "issue.create",
+    payloadSummary: hostile, approvalRef: null, remoteReceipt: null, workRef: ref };
+  const v2 = { counts: { works: 1, active: 0, waitingGate: 1, waitingTime: 0, done: 0, stopped: 1, handedOff: 1,
+    gates: 1, effects: { open: 1, unknown: 1, receipt: 0 } }, works: [work], gates: [gate], effects: [effect] };
+  f.take("snapshot").resolve({ ...snapshot, v2 });
+  await f.paint();
+  f.take("timeline?limit=30").resolve(page());
+  await f.paint();
+  const outlet = f.get("active-view");
+  assert.match(outlet.textContent, /WorkIndex 投影.*Works 1.*挂起门禁.*询问操作者.*已提交工作/s);
+  assert.equal(outlet.all((node) => ["img", "script"].includes(node.tag)).length, 0);
+
+  f.click("Works 与 Effects", f.get("view-nav"));
+  await f.paint();
+  f.take("works?filter=all&limit=24").resolve({ ...page([work]), counts: v2.counts });
+  await f.paint();
+  assert.match(outlet.textContent, /等待门禁门禁 1.*fixture\/console · pull_request:42.*work-active-.*任务 1.*子会话记录 2/s);
+  f.click("等待门禁", outlet);
+  await f.paint();
+  f.take("works?filter=waiting-gate&limit=24").resolve({ ...page([work]), counts: v2.counts });
+  await f.paint();
+  f.click("查看详情", outlet);
+  await f.paint();
+  f.take(`works/${ref}/overview`).resolve({ work, tasks: [{ taskId: "12", kind: "pi.tool", status: "waiting",
+    background: false, abortRequested: false, owner: "10", startedAt: hour, endedAt: null, waitingOn: ["13"],
+    sleepingUntil: null, input: hostile }], gates: [gate], effects: [effect] });
+  await f.paint();
+  f.take(`works/${ref}/transcript?limit=30`).resolve({ ...page([{ entryId: 2, kind: "pi.assistant",
+    entryKind: "pi.assistant", role: "assistant", preview: hostile, toolNames: ["read"] }]), work });
+  await f.paint();
+  assert.match(outlet.textContent, /work-active-.*挂起门禁.*载荷哈希.*目标 SHA.*Pi 任务图.*pi\.tool.*等待中.*Effects.*未收敛.*issue\.create/s);
+  assert.ok(outlet.all((node) => node.textContent === hostile).length >= 2);
+  assert.equal(outlet.all((node) => ["img", "script"].includes(node.tag)).length, 0);
+});
+
 test("slots, queue reasons and generation history are visible and keep telemetry as text", async () => {
   const f = uiFixture(false);
   const queued = { ...tx, status: "queued", queuePosition: 2, queueBlockReason: "slots_full" };
