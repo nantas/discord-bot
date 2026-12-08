@@ -60,7 +60,8 @@ async function attachFixture(t: TestContext): Promise<Fixture> {
       input: { objective: "批准这次外部写入" } }));
     // Pi parks the ask_operator tool task on the HumanGate signal while its generation waits on it.
     task.run(14, 9, "pi.tool", "sleeping", JSON.stringify({ id: 14, conversationId: 9, kind: "pi.tool",
-      background: false, state: { status: "sleeping", until: time + 600_000, signals: ["human_gate"] },
+      background: false, state: { status: "sleeping", until: time + 600_000,
+        signals: [{ signal: "human_gate", key: "gate-1" }] },
       startedAt: time - 2_500, input: { tool: "ask_operator", prompt: "批准这次外部写入" } }));
     const entry = db.prepare("INSERT INTO entries (id, conversation_id, head, commit_seq, record) VALUES (?, ?, NULL, ?, ?)");
     entry.run(1, 7, 1, JSON.stringify({ kind: "pi.user", model: [{ role: "user", content: "检查评论范围" }] }));
@@ -377,6 +378,9 @@ test("wait kinds separate dependency progress, timers, and committed gates", asy
   assert.deepEqual(works.get("w-dep")!.gates, [], "a dependency wait is not a HumanGate");
   assert.equal(works.get("w-timer")!.lifecycle, "waiting-time", "a sleeping timer is not a HumanGate");
   assert.deepEqual(works.get("w-timer")!.gates, []);
+  assert.deepEqual(works.get("w-timer")!.tasks[0].waitingOn, ["timer"], "legacy string signals still project");
+  assert.deepEqual(works.get("w-gate")!.tasks[1].waitingOn, ["human_gate"],
+    "Pi object-shaped { signal, key } records project the signal name");
   assert.equal(works.get("w-gate")!.lifecycle, "waiting-gate");
   assert.equal(works.get("w-gate")!.gates[0].taskId, "14");
 });

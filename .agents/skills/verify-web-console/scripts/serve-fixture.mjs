@@ -256,7 +256,8 @@ async function seedConversations(statePath, persistedLedger) {
       background: false, state: { status: "waiting", on: [103], policy: "all" }, startedAt: time - 3_000 }));
     // Pi parks the ask_operator tool task on the HumanGate signal while its generation waits on it.
     task.run(103, 6, "pi.tool", "sleeping", JSON.stringify({ id: 103, conversationId: 6, kind: "pi.tool",
-      background: false, state: { status: "sleeping", until: v2SleepUntil, signals: ["human_gate"] },
+      background: false, state: { status: "sleeping", until: v2SleepUntil,
+        signals: [{ signal: "human_gate", key: v2Gate.gateId }] },
       startedAt: time - 2_500, input: { tool: "ask_operator" } }));
     task.run(102, 7, "pi.generation", "terminal", JSON.stringify({ id: 102, conversationId: 7, kind: "pi.generation",
       background: false, state: { status: "terminal" }, endedAt: time - 1_000 }));

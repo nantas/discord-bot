@@ -2153,6 +2153,22 @@ function projectionIds(value: unknown): string[] {
     typeof item === "string" || typeof item === "number").map(String) : [];
 }
 
+/**
+ * Pi stores a sleeping task's awaited signals as `{ signal, key }` objects, while an older
+ * string form and numeric task ids appear in generation dependencies. Render the signal name.
+ */
+function projectionSignals(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item): string[] => {
+    if (typeof item === "string" || typeof item === "number") return [String(item)];
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      const name = (item as Record<string, unknown>).signal;
+      if (typeof name === "string" && name) return [name];
+    }
+    return [];
+  });
+}
+
 type RecordedTaskState = {
   kind: string | null;
   owner: string | null;
@@ -2177,7 +2193,7 @@ function recordedTaskState(record: SQLOutputValue | undefined): RecordedTaskStat
   return {
     kind: typeof parsed.kind === "string" ? parsed.kind : null,
     owner: typeof parsed.owner === "string" || typeof parsed.owner === "number" ? String(parsed.owner) : null,
-    waitingOn: state.status === "sleeping" ? projectionIds(state.signals) : projectionIds(state.on),
+    waitingOn: state.status === "sleeping" ? projectionSignals(state.signals) : projectionIds(state.on),
     sleepingUntil: state.status === "sleeping" ? projectionTime(state.until) : null,
     inputSummary: projectionText(input),
     startedAt: projectionTime(parsed.startedAt),

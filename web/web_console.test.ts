@@ -2483,8 +2483,11 @@ async function v2Fixture(t: TestContext) {
       background: false, state: { status: "running" }, startedAt: time - 5_000, input: { objective: "review" } }));
     task.run(11, 8, "pi.generation", "terminal", JSON.stringify({ id: 11, conversationId: 8, kind: "pi.generation",
       background: false, state: { status: "terminal" }, endedAt: time - 1_000 }));
-    task.run(12, 9, "pi.tool", "waiting", JSON.stringify({ id: 12, conversationId: 9, kind: "pi.tool",
-      background: false, state: { status: "waiting", on: [13], policy: "all" }, startedAt: time - 3_000,
+    task.run(12, 9, "pi.generation", "waiting", JSON.stringify({ id: 12, conversationId: 9, kind: "pi.generation",
+      background: false, state: { status: "waiting", on: [14], policy: "all" }, startedAt: time - 3_000 }));
+    task.run(14, 9, "pi.tool", "sleeping", JSON.stringify({ id: 14, conversationId: 9, kind: "pi.tool",
+      background: false, state: { status: "sleeping", until: time + 600_000,
+        signals: [{ signal: "human_gate", key: "gate-1" }] }, startedAt: time - 2_500,
       input: { tool: "ask_operator", prompt: hostileText } }));
     const entry = db.prepare("INSERT INTO entries (id, conversation_id, head, commit_seq, record) VALUES (?, ?, NULL, ?, ?)");
     entry.run(1, 7, 1, JSON.stringify({ kind: "pi.user", model: [{ role: "user", content: "检查评论范围" }] }));
@@ -2521,7 +2524,7 @@ async function v2Fixture(t: TestContext) {
     gate_id TEXT PRIMARY KEY, work_id TEXT NOT NULL, task_id TEXT NOT NULL, payload_hash TEXT NOT NULL,
     expected_sha TEXT, entry TEXT NOT NULL) STRICT;`);
   events.db.prepare(`INSERT INTO v2_pending_gates (gate_id, work_id, task_id, payload_hash, expected_sha, entry)
-    VALUES ('gate-1', 'w-gate', '12', ?, ?, 'ask_operator')`).run("a".repeat(64), "b".repeat(40));
+    VALUES ('gate-1', 'w-gate', '14', ?, ?, 'ask_operator')`).run("a".repeat(64), "b".repeat(40));
   return { stateDir, statePath, events, store };
 }
 
@@ -2556,10 +2559,12 @@ test("works, effects, and work details project committed v2 facts over read-only
   assert.equal(active.childEntries, 2);
 
   const gateWork = works.items.find((item) => item.workId === "w-gate")!;
-  const detail = await readJson<{ work: V2Work; tasks: { taskId: string; status: string }[];
+  const detail = await readJson<{ work: V2Work; tasks: { taskId: string; kind: string; status: string; waitingOn: string[] }[];
     gates: { gateId: string; entry: string; payloadHash: string; expectedSha: string }[];
     effects: V2Effect[] }>(web, `/v1/view/works/${encodeURIComponent(gateWork.ref)}/overview`, headers);
-  assert.deepEqual(detail.tasks.map((task) => [task.taskId, task.status]), [["12", "waiting"]]);
+  assert.deepEqual(detail.tasks.map((task) => [task.taskId, task.kind, task.status]),
+    [["12", "pi.generation", "waiting"], ["14", "pi.tool", "sleeping"]]);
+  assert.deepEqual(detail.tasks[1].waitingOn, ["human_gate"], "Pi object-shaped signals must project by name");
   assert.deepEqual(detail.gates.map((gate) => [gate.gateId, gate.entry, gate.expectedSha]), [["gate-1", "ask_operator", "b".repeat(40)]]);
   assert.equal(detail.gates[0].payloadHash, "a".repeat(64));
   assert.deepEqual(detail.effects.map((effect) => [effect.effectId, effect.settlement]), [["e-unknown", "unknown"]]);
@@ -2695,8 +2700,9 @@ test("v2 projection redacts secrets and local paths and keeps external text lite
   const markup = "<b>demo</b>";
   const db = new DatabaseSync(f.statePath);
   try {
-    db.prepare("UPDATE tasks SET record = ? WHERE id = 12").run(JSON.stringify({ id: 12, conversationId: 9,
-      kind: "pi.tool", background: false, state: { status: "sleeping", until: time + 600_000, signals: ["human_gate"] },
+    db.prepare("UPDATE tasks SET record = ? WHERE id = 14").run(JSON.stringify({ id: 14, conversationId: 9,
+      kind: "pi.tool", background: false, state: { status: "sleeping", until: time + 600_000,
+        signals: [{ signal: "human_gate", key: "gate-1" }] },
       startedAt: time - 3_000, input: { tool: "ask_operator", prompt: `${markup} ${secret} /Users/example/demo.txt` } }));
     db.prepare("UPDATE entries SET record = ? WHERE id = 3").run(JSON.stringify({ kind: "pi.user",
       model: [{ role: "user", content: `${markup} ${secret} /Volumes/team/demo.md` }] }));
@@ -2712,15 +2718,16 @@ test("v2 projection redacts secrets and local paths and keeps external text lite
   const headers = await web.signIn();
   const works = await readJson<V2Page<V2Work>>(web, "/v1/view/works?filter=all&limit=10", headers);
   const gate = works.items.find((item) => item.workId === "w-gate")!;
-  const detail = await readJson<{ tasks: { input: string | null }[]; gates: { payloadHash: string }[] }>(
-    web, `/v1/view/works/${encodeURIComponent(gate.ref)}/overview`, headers);
+  const detail = await readJson<{ tasks: { kind: string; input: string | null; waitingOn: string[] }[];
+    gates: { payloadHash: string }[] }>(web, `/v1/view/works/${encodeURIComponent(gate.ref)}/overview`, headers);
   const transcript = await readJson<{ items: { preview: string }[] }>(
     web, `/v1/view/works/${encodeURIComponent(gate.ref)}/transcript?limit=10`, headers);
   const effects = await readJson<{ items: V2Effect[] }>(web, "/v1/view/effects?settlement=all&limit=10", headers);
   const snapshot = await readJson<V2Snapshot>(web, snapshotPath, headers);
   const open = effects.items.find((effect) => effect.effectId === "e-open")!;
   const receipt = effects.items.find((effect) => effect.effectId === "e-receipt-path")!;
-  const markupTexts = [detail.tasks[0].input, transcript.items[0].preview, open.payloadSummary,
+  assert.deepEqual(detail.tasks.find((task) => task.kind === "pi.tool")!.waitingOn, ["human_gate"]);
+  const markupTexts = [detail.tasks.find((task) => task.kind === "pi.tool")!.input, transcript.items[0].preview, open.payloadSummary,
     snapshot.v2.effects.find((effect) => effect.effectId === "e-open")!.payloadSummary];
   for (const value of [...markupTexts, receipt.remoteReceipt]) {
     assert.ok(typeof value === "string", "every v2 text field must stay a string");
