@@ -4,7 +4,7 @@ import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import type { BucketSecrets } from "./bucket_entries.ts";
 import type { EventBus } from "./event_bus.ts";
-import { GitHubObjectUnavailable, type ReadApprovalLifecycle, type ReadApprovalReviews, type ReadGitHubReview, type ReadPublishedReview, type ReadRelatedPullRequest, type ReconcileReviewPublication } from "./event_github.ts";
+import { GitHubObjectUnavailable, retryDelayMs, type ReadApprovalLifecycle, type ReadApprovalReviews, type ReadGitHubReview, type ReadPublishedReview, type ReadRelatedPullRequest, type ReconcileReviewPublication } from "./event_github.ts";
 import { isGitHubRef, isStale, stableKey, validDiscordDispatch, type DiscordDispatchEnvelope, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
 import type { Delivery, RouteIntent, Target } from "./event_store.ts";
 import { type NativeConfig } from "./native_config.ts";
@@ -1123,7 +1123,7 @@ export class DurableRuntime {
   }
 
   private async reconcileNativeActions(signal?: AbortSignal) {
-    for (const pointer of this.store.nativeActions<EventPointer>()) {
+    for (const { deliveryId, pointer, retryCount } of this.store.dueNativeActions<EventPointer>()) {
       if (signal?.aborted) return;
       if (pointer.object.kind === "repository") continue;
       const ref = { repository: pointer.repository, object: pointer.object };
@@ -1133,14 +1133,19 @@ export class DurableRuntime {
           const state = await this.readObject(ref, workflow, signal);
           if (!isStale(pointer, state)) await this.githubEvent(pointer, ref, state, workflow, signal);
         }
-        this.store.finishNativeAction(pointer.deliveryId);
+        this.store.finishNativeAction(deliveryId);
       } catch (error) {
-        if (!(error instanceof GitHubObjectUnavailable)) continue;
+        if (signal?.aborted) return;
+        if (!(error instanceof GitHubObjectUnavailable)) {
+          const failedAt = this.store.now();
+          this.store.deferNativeAction(deliveryId, failedAt + retryDelayMs(retryCount, error, failedAt));
+          continue;
+        }
         this.store.events.atomic(() => {
           for (const approval of this.store.objectApprovals(ref)) {
             this.store.invalidate(approval, "github_object_changed", pointer.receivedAt);
           }
-          this.store.finishNativeAction(pointer.deliveryId);
+          this.store.finishNativeAction(deliveryId);
         });
       }
     }
@@ -1159,13 +1164,22 @@ export class DurableRuntime {
       if (!workflow) continue;
       const interval = workflow.issue.stageSource.reconcileSeconds * 1000;
       const now = this.store.now();
-      const due = this.approvalReconcileAfter.get(approval.approvalId) ?? approval.requestedAt + interval;
+      const persistedDue = approval.reconcile_next_attempt_at ?? 0;
+      const due = Math.max(persistedDue, this.approvalReconcileAfter.get(approval.approvalId) ?? approval.requestedAt + interval);
       if (now < due) continue;
       this.approvalReconcileAfter.set(approval.approvalId, now + interval);
+      this.store.scheduleApprovalReconcile(approval.approvalId, now + interval, "defer");
       try {
         await this.reconcileApproval(tx, approval, workflow, signal);
-      } catch {
-        // Leave the approval pending on read failures and retry at the next interval.
+        const settledAt = this.store.now();
+        this.approvalReconcileAfter.set(approval.approvalId, settledAt + interval);
+        this.store.scheduleApprovalReconcile(approval.approvalId, settledAt + interval, "reset");
+      } catch (error) {
+        if (signal?.aborted) return;
+        const failedAt = this.store.now();
+        const delayMs = Math.max(interval, retryDelayMs(approval.reconcile_retry_count ?? 0, error, failedAt));
+        this.approvalReconcileAfter.set(approval.approvalId, failedAt + delayMs);
+        this.store.scheduleApprovalReconcile(approval.approvalId, failedAt + delayMs, "fail");
       }
     }
   }

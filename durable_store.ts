@@ -52,6 +52,7 @@ export type Approval = {
   approvalId: string; transactionId: string; generation: number; version: number;
   scope: "work" | "pr-review" | "issue-create" | "discord-exec" | "discord-supplement" | "tx-recovery"; binding?: ApprovalBinding; question: string; handoff: Handoff | null; approverGroup: string;
   fingerprint: string; requestedAt: number; receipt: ApprovalReply | null; invalidated: string | null;
+  reconcile_next_attempt_at?: number; reconcile_retry_count?: number;
 };
 export type PhaseHandoffRecord = {
   handoffKey: string; transactionId: string; generation: number; version: number; phase: string; status: Status;
@@ -191,7 +192,8 @@ export class DurableStore {
         approvalId TEXT PRIMARY KEY, transactionId TEXT NOT NULL REFERENCES transactions(transactionId),
         generation INTEGER NOT NULL, version INTEGER NOT NULL, scope TEXT NOT NULL, question TEXT NOT NULL,
         approverGroup TEXT NOT NULL, fingerprint TEXT NOT NULL, requestedAt INTEGER NOT NULL,
-        receipt TEXT, invalidated TEXT, consumed_at INTEGER
+        receipt TEXT, invalidated TEXT, consumed_at INTEGER,
+        reconcile_next_attempt_at INTEGER NOT NULL DEFAULT 0, reconcile_retry_count INTEGER NOT NULL DEFAULT 0
       ) STRICT;
       CREATE UNIQUE INDEX IF NOT EXISTS approvals_worker_pending_v2 ON approvals(transactionId)
         WHERE scope NOT IN ('tx-recovery', 'discord-supplement') AND receipt IS NULL AND invalidated IS NULL;
@@ -254,7 +256,8 @@ export class DurableStore {
         thread_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, parent_channel_id TEXT NOT NULL, created_at INTEGER NOT NULL
       ) STRICT;
       CREATE TABLE IF NOT EXISTS native_action_events (
-        delivery_id TEXT PRIMARY KEY, pointer TEXT NOT NULL
+        delivery_id TEXT PRIMARY KEY, pointer TEXT NOT NULL,
+        next_attempt_at INTEGER NOT NULL DEFAULT 0, retry_count INTEGER NOT NULL DEFAULT 0
       ) STRICT;
       CREATE TABLE IF NOT EXISTS presentation_closed_objects (
         repository TEXT NOT NULL, object_kind TEXT NOT NULL, object_number INTEGER NOT NULL,
@@ -275,6 +278,20 @@ export class DurableStore {
       `);
       if (!events.db.prepare("PRAGMA table_info(transactions)").all().some(({ name }) => name === "terminalCreatedMs")) {
         events.db.exec("ALTER TABLE transactions ADD COLUMN terminalCreatedMs INTEGER");
+      }
+      const nativeActionColumns = events.db.prepare("PRAGMA table_info(native_action_events)").all();
+      if (!nativeActionColumns.some(({ name }) => name === "next_attempt_at")) {
+        events.db.exec("ALTER TABLE native_action_events ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!nativeActionColumns.some(({ name }) => name === "retry_count")) {
+        events.db.exec("ALTER TABLE native_action_events ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0");
+      }
+      const approvalColumns = events.db.prepare("PRAGMA table_info(approvals)").all();
+      if (!approvalColumns.some(({ name }) => name === "reconcile_next_attempt_at")) {
+        events.db.exec("ALTER TABLE approvals ADD COLUMN reconcile_next_attempt_at INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!approvalColumns.some(({ name }) => name === "reconcile_retry_count")) {
+        events.db.exec("ALTER TABLE approvals ADD COLUMN reconcile_retry_count INTEGER NOT NULL DEFAULT 0");
       }
       if (!events.db.prepare("PRAGMA table_info(transactions)").all().some(({ name }) => name === "object_title")) {
         events.db.exec("ALTER TABLE transactions ADD COLUMN object_title TEXT");
@@ -396,11 +413,26 @@ export class DurableStore {
   }
 
   queueNativeAction(deliveryId: string, pointer: object) {
-    this.run("INSERT INTO native_action_events VALUES (?, ?) ON CONFLICT DO NOTHING", deliveryId, JSON.stringify(pointer));
+    this.run("INSERT INTO native_action_events (delivery_id, pointer) VALUES (?, ?) ON CONFLICT DO NOTHING", deliveryId, JSON.stringify(pointer));
   }
 
-  nativeActions<T>(): T[] {
-    return this.events.db.prepare("SELECT pointer FROM native_action_events ORDER BY rowid").all().map(({ pointer }) => decode<T>(pointer));
+  nativeActions<T>(now = this.now()): T[] {
+    return this.events.db.prepare("SELECT pointer FROM native_action_events WHERE next_attempt_at <= ? ORDER BY rowid")
+      .all(now).map(({ pointer }) => decode<T>(pointer));
+  }
+
+  dueNativeActions<T>(now = this.now()): { deliveryId: string; pointer: T; retryCount: number }[] {
+    return this.events.db.prepare("SELECT delivery_id, pointer, retry_count FROM native_action_events WHERE next_attempt_at <= ? ORDER BY rowid")
+      .all(now).map(({ delivery_id, pointer, retry_count }) => ({
+        deliveryId: delivery_id as string,
+        pointer: decode<T>(pointer),
+        retryCount: retry_count as number,
+      }));
+  }
+
+  deferNativeAction(deliveryId: string, nextAttemptAt: number) {
+    this.run("UPDATE native_action_events SET next_attempt_at = ?, retry_count = retry_count + 1 WHERE delivery_id = ?",
+      nextAttemptAt, deliveryId);
   }
 
   finishNativeAction(deliveryId: string) {
@@ -1713,6 +1745,18 @@ export class DurableStore {
     return this.events.db.prepare(`SELECT approvals.* FROM approvals JOIN transactions USING(transactionId)
       WHERE approvals.receipt IS NULL AND approvals.invalidated IS NULL AND transactions.status NOT IN ('completed', 'cancelled')
       AND approvals.generation = transactions.generation ORDER BY approvals.rowid`).all().map((row) => this.readApproval(row)!);
+  }
+
+  scheduleApprovalReconcile(approvalId: string, nextAttemptAt: number, outcome: "defer" | "fail" | "reset") {
+    if (outcome === "fail") {
+      this.run(`UPDATE approvals SET reconcile_next_attempt_at = ?, reconcile_retry_count = reconcile_retry_count + 1 WHERE approvalId = ?`,
+        nextAttemptAt, approvalId);
+    } else if (outcome === "reset") {
+      this.run(`UPDATE approvals SET reconcile_next_attempt_at = ?, reconcile_retry_count = 0 WHERE approvalId = ?`,
+        nextAttemptAt, approvalId);
+    } else {
+      this.run(`UPDATE approvals SET reconcile_next_attempt_at = ? WHERE approvalId = ?`, nextAttemptAt, approvalId);
+    }
   }
 
   objectApprovals(ref: ObjectRef): Approval[] {

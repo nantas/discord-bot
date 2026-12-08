@@ -346,7 +346,9 @@ test("PR activity retries transient reads, skips unverified and self-authored ac
   assert.deepEqual(f.pending, ["pr_broadcast"]);
   assert.deepEqual(readRows(f.database, "SELECT position FROM event_pr_broadcasts WHERE status = 'pending'"), [{ position: 3 }]);
   f.reopen();
+  f.advance();
   await f.bus.processOnce();
+  f.advance();
   await f.bus.processOnce();
   assert.equal(attempts, 3);
   assert.deepEqual(announcements.map(({ id, url }) => [id, url]), [
@@ -433,13 +435,14 @@ test("comment details returning HTTP 503 leave subscription delivery and a later
   f.bus.ackDelivery(f.deliveries[0]);
   await f.bus.processOnce();
   assert.deepEqual(f.deliveries.map(({ action }) => action), ["created", "closed"]);
-  assert.deepEqual(f.pending, ["pr_broadcast", "pr_broadcast"]);
+  assert.deepEqual(f.pending, ["pr_broadcast"]);
   assert.deepEqual(readRows(f.database, "SELECT position, status FROM event_pr_broadcasts ORDER BY position"),
     [{ position: 1, status: "pending" }, { position: 2, status: "skipped" }]);
   f.reopen();
   unavailable = false;
+  f.advance();
   await f.bus.processOnce();
-  assert.equal(attempt, 3);
+  assert.equal(attempt, 2);
   assert.deepEqual(announcements.map(({ url }) => url), [`${publicPR}#issuecomment-7`]);
 });
 
@@ -779,6 +782,7 @@ test("verified 404 and 410 are terminal and a retryable object cannot block anot
   assert.deepEqual(f.acks, [100, 101]);
   transient = false;
   f.bus.ackDelivery(f.deliveries[0]);
+  f.advance();
   await f.bus.processOnce();
   assert.equal(f.routes.length, 1);
   assert.deepEqual(readRows(f.database, "SELECT count(*) AS count FROM event_inbox WHERE status = 'pending'"), [{ count: 0 }]);
@@ -904,6 +908,7 @@ test("subscription registration replays already-persisted comments and keeps suc
     { position: 1, status: "pending" }, { position: 2, status: "pending" },
   ]);
   failRead = false;
+  f.advance();
   await f.bus.processOnce();
   assert.deepEqual(f.deliveries.map(({ deliveryId }) => deliveryId), ["delivery-1"]);
   f.bus.ackDelivery(f.deliveries[0]);
@@ -928,6 +933,7 @@ test("a failed gap reconciliation holds live intents until earlier comments and 
   await f.consume();
   assert.equal(f.deliveries.length, 0);
   assert.deepEqual(f.pending, ["replay"]);
+  f.advance();
   for (let i = 0; i < 3; i++) {
     await f.bus.processOnce();
     assert.equal(f.deliveries.length, i + 1);
@@ -1849,6 +1855,7 @@ test("snapshot polling persists a baseline, retries stage failure and sends veri
   assert.equal(f.routes.length, 0);
   assert.deepEqual(readRows(f.database, "SELECT revision FROM event_issue_snapshots"), [{ revision: 1 }]);
   failed = false;
+  f.advance();
   await f.bus.processOnce();
   assert.deepEqual(readRows(f.database, "SELECT status FROM event_inbox"), [{ status: "pending" }]);
   f.reopen();
@@ -1966,4 +1973,74 @@ test("GitHub reader binds numeric repository identity and handles organization f
   await assert.rejects(read(issue, workflow()), { name: "Error", message: "github_event_read_404" });
   repositoryId = 666;
   await assert.rejects(read(issue, workflow()), /github_object_repository_mismatch/);
+});
+
+test("deferred inbox head blocks newer events for the same object while allowing other objects to proceed", async (context) => {
+  let failPr = true;
+  const f = fixture(context, {
+    readObject: async (ref) => {
+      if (ref.object.kind === "pull_request" && failPr) throw new Error("503");
+      return ref.object.kind === "issue" ? { ...issueState, labels: ["type:tooling"], stage: "ready" } : prState;
+    },
+  });
+  f.bus.subscribe(sub(pr));
+  await f.bus.processOnce();
+
+  const comment = (n: number) => event(n, pr, { event: "issue_comment", action: "created", commentId: n });
+  f.events.push(comment(1));
+  await f.consume();
+
+  // While event 1 (PR) is deferred, event 2 (same PR) must stay pending; event 3 (different issue) still proceeds.
+  failPr = false;
+  f.events.push(comment(2), event(3, issue));
+  await f.consume();
+  assert.deepEqual(readRows(f.database, "SELECT position, status FROM event_inbox ORDER BY position"), [
+    { position: 1, status: "pending" },
+    { position: 2, status: "pending" },
+    { position: 3, status: "processed" },
+  ]);
+  assert.deepEqual(f.deliveries.map((d) => d.deliveryId), []);
+  assert.equal(f.routes.length, 1);
+
+  f.advance();
+  await f.bus.processOnce();
+  assert.deepEqual(readRows(f.database, "SELECT position, status FROM event_inbox ORDER BY position"), [
+    { position: 1, status: "processed" },
+    { position: 2, status: "processed" },
+    { position: 3, status: "processed" },
+  ]);
+  assert.deepEqual(f.deliveries.map((d) => d.deliveryId), ["delivery-1"]);
+  f.bus.ackDelivery(f.deliveries[0]);
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map((d) => d.deliveryId), ["delivery-1", "delivery-2"]);
+});
+
+test("deferred head-of-line delivery blocks later deliveries for the same transaction until ACKed", async (context) => {
+  let failRead = false;
+  const f = fixture(context, {
+    readObject: async () => {
+      if (failRead) throw new Error("503");
+      return prState;
+    },
+  });
+  f.bus.subscribe(sub(pr, {
+    eventActions: [{ event: "pull_request", actions: ["opened"] }, { event: "issue_comment", actions: ["created"] }],
+  }));
+  f.events.push(event(1, pr), event(2, pr, { event: "issue_comment", action: "created", commentId: 2 }));
+  await f.consume();
+  assert.deepEqual(f.deliveries.map((d) => d.deliveryId), ["delivery-1"]);
+
+  // Re-validation fails for delivery-1: delivery-2 must NOT jump ahead before delivery-1 is ACKed.
+  failRead = true;
+  await f.bus.processOnce();
+  failRead = false;
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map((d) => d.deliveryId), ["delivery-1"]);
+
+  f.advance();
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map((d) => d.deliveryId), ["delivery-1", "delivery-1"]);
+  f.bus.ackDelivery(f.deliveries[0]);
+  await f.bus.processOnce();
+  assert.deepEqual(f.deliveries.map((d) => d.deliveryId), ["delivery-1", "delivery-1", "delivery-2"]);
 });
