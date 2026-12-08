@@ -88,8 +88,7 @@ export function checkHerdrInventorySource(path: string, source: string, today = 
   return [...offendingLines].map(line => `${path}:${line}: ${inventoryDiagnostic}`);
 }
 
-export function checkTestRegistration(paths: readonly string[], packageJson: string): string[] {
-  const script: unknown = JSON.parse(packageJson).scripts?.test;
+export function parseNodeTestFiles(script: unknown): Set<string> {
   const testCommand = typeof script === "string" && /^[ \t]*node[ \t]+--test(?:[ \t]+([^;&|\r\n]*))?$/.exec(script);
   let args = (testCommand && testCommand[1]) || "";
   const registered = new Set<string>();
@@ -99,8 +98,20 @@ export function checkTestRegistration(paths: readonly string[], packageJson: str
     registered.add((word[1] ?? word[2] ?? word[3]).replace(/^\.\//, ""));
     args = args.slice(word[0].length);
   }
-  return paths.filter(path => testExtension.test(path) && !registered.has(path))
-    .map(path => `${path}: Register this file in package.json scripts.test.`);
+  return registered;
+}
+
+export function checkTestRegistration(paths: readonly string[], packageJson: string): string[] {
+  const scripts = (JSON.parse(packageJson).scripts ?? {}) as Record<string, unknown>;
+  const active = parseNodeTestFiles(scripts.test);
+  const legacy = parseNodeTestFiles(scripts["test:legacy-deploy"]);
+  return paths.filter(path => testExtension.test(path)).flatMap(path => {
+    if (path.startsWith("deploy/")) {
+      return active.has(path) || legacy.has(path) ? [] :
+        [`${path}: Register this file in package.json scripts.test or scripts["test:legacy-deploy"].`];
+    }
+    return active.has(path) ? [] : [`${path}: Register this file in package.json scripts.test.`];
+  });
 }
 
 const webSkill = ".agents/skills/verify-web-console";

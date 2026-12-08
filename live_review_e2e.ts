@@ -15,7 +15,7 @@ import { localTerminalOccupiesWorkspace, workspaceTerminalOccupancy, type LocalT
 import { openHcRunner, piSessionFile, type DurableRunner, type RunnerInventory } from "./durable_runner.ts";
 import { DurableRuntime } from "./durable_runtime.ts";
 import type { Approval, Transaction } from "./durable_store.ts";
-import { gitWorktrees } from "./durable_worktree.ts";
+import { gitWorktrees, type WorktreeProvider } from "./durable_worktree.ts";
 import { EventBus } from "./event_bus.ts";
 import { createGitHubReviewReader, createPublishedReviewReader, createReviewPublicationReconciler } from "./event_github.ts";
 import { stableKey, type ReadObject, type Workflow } from "./event_router.ts";
@@ -162,13 +162,13 @@ function createSandbox(root: string, source: Workflow, base: string, scenario: L
 
 type Sandbox = ReturnType<typeof createSandbox>;
 
-function executable(name: string) {
+function executable(name: string, scenario: LiveScenario = "review") {
   for (const directory of cleanPath()) {
     const path = join(directory, name);
     try { accessSync(path, constants.X_OK); if (lstatSync(path).isFile() || lstatSync(path).isSymbolicLink()) return path; }
     catch { /* Continue searching. */ }
   }
-  throw new LiveReviewError(`live-review requires ${name}`);
+  throw new LiveReviewError(`live-${scenario} requires ${name}`);
 }
 
 export function liveReviewProfile(root: string, readableFiles: readonly string[] = [], readableDirs: readonly string[] = []) {
@@ -307,7 +307,7 @@ child.on("exit", code => { process.exitCode = code ?? 1; });
 }
 
 function isolatedWorktrees(box: Sandbox) {
-  const wt = realpathSync(executable("wt"));
+  const wt = realpathSync(executable("wt", box.state.scenario ?? "review"));
   const wrapper = join(box.bin, "wt");
   const home = join(box.root, "home");
   mkdirSync(dirname(runnerTrustFile(box)), { recursive: true });
@@ -536,6 +536,7 @@ export class LiveReviewError extends Error {
 type LiveOptions = Target & {
   workflowPath: string; timeoutSeconds?: number; signal?: AbortSignal; sandboxParent?: string; lockPath?: string; decision?: Decision; model?: string;
   runnerFactory?: (box: Sandbox, model: string, dispatchTimeoutMs: number) => DurableRunner;
+  worktreesFactory?: (box: Sandbox) => WorktreeProvider;
   cleanup?: (box: Sandbox, runner: DurableRunner) => Promise<void>;
 };
 
@@ -549,7 +550,7 @@ export function runLiveScenario(scenario: "review", options: LiveOptions): Promi
 export function runLiveScenario(scenario: LiveScenario, options: LiveOptions): Promise<LiveResult>;
 export async function runLiveScenario(scenario: LiveScenario, { workflowPath, timeoutSeconds = 240, signal: interrupted,
   targetRepo, targetRef, decision = "approve", model: requestedModel, sandboxParent = join(homedir(), "projects", "worktrees"),
-  lockPath, runnerFactory, cleanup = cleanupLiveReviewTerminals }: LiveOptions) {
+  lockPath, runnerFactory, worktreesFactory, cleanup = cleanupLiveReviewTerminals }: LiveOptions) {
   assert.ok(Number.isInteger(timeoutSeconds) && timeoutSeconds > 0 && timeoutSeconds <= 3600);
   assert.ok(decision === "approve" || decision === "reject");
   const source = parseWorkflowConfig(readOnboardingWorkflow(workflowPath));
@@ -596,11 +597,11 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
       return review ? Response.json(review) : new Response(null, { status: 404 });
     };
     let callbackUrl = "";
-    let runtime: DurableRuntime;
+    let runtime: DurableRuntime | undefined;
     const callbackStatuses = trackLiveCallbackStatuses();
     const workspaceFailure = new AbortController();
     const issueApproval = fakeIssueApproval(workflow.repository, decision, async approval => {
-      const receipt = await runtime.discordReply(approval.approvalId, approval.version, approvalActor,
+      const receipt = await runtime!.discordReply(approval.approvalId, approval.version, approvalActor,
         { decision, evidence: "synthetic E2E decision" });
       assert.equal(receipt.decision, decision);
       if (decision === "approve") assert.equal(receipt.issueCreate?.draftHash, approval.binding?.issue?.draftHash);
@@ -608,7 +609,7 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
     let transactionId: string | undefined;
     const bus = new EventBus(join(stateDir, "events.sqlite3"), { consumerId: "live-review-fixture",
       pull: async after => after < pointer.sequence ? [pointer] : [], ack: async () => {} }, busConfig, {
-      readObject, async dispatch(intent, config, signal) { await runtime.dispatch(intent, config, signal); transactionId = intent.envelope?.transactionId; },
+      readObject, async dispatch(intent, config, signal) { await runtime!.dispatch(intent, config, signal); transactionId = intent.envelope?.transactionId; },
     });
     const noDiscord = async () => {};
     let callbacks: Awaited<ReturnType<typeof openDurableCallbacks>> | undefined;
@@ -623,7 +624,7 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
         magpie: { baseUrl: "http://127.0.0.1:3425/v1", model, secretRef: "env:LIVE_REVIEW_UNUSED_MAGPIE" },
         approverGroups: { [workflow.approval.approverGroup]: { discordUserIds: [approvalActor.id], githubUserIds: [] } }, web: {},
       } };
-      const worktrees = scenario === "review" ? { path: () => workflow.repoRoot, ensure: async () => {} } : isolatedWorktrees(box);
+      const worktrees = scenario === "review" ? { path: () => workflow.repoRoot, ensure: async () => {} } : (worktreesFactory ?? isolatedWorktrees)(box);
       runtime = new DurableRuntime({ bus, config, readObject, readLifecycle: async () => true, readRelated: async () => false,
         readReview: createGitHubReviewReader(readFakeApi), readPublishedReview: createPublishedReviewReader(readFakeApi, login => login === fixtureAuthor),
         reconcileReviewPublication: createReviewPublicationReconciler(readFakeApi, login => login === fixtureAuthor),
@@ -742,15 +743,19 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
       assert.ok(handoff?.status === "completed" && handoff.handoff.summary.trim(), "missing completion handoff");
       return { ...result, reviewKey, reviewId: fixtureReviewId, headSha: box.headSha };
     } catch (error) {
-      const tx = transactionId && runtime!.store.transaction(transactionId) || undefined;
-      const handoff = tx && runtime!.store.phaseHandoff(tx.transactionId)?.handoff;
+      const tx = transactionId && runtime?.store.transaction(transactionId) || undefined;
+      const handoff = tx && runtime?.store.phaseHandoff(tx.transactionId)?.handoff;
       const scrub = (value: unknown) => typeof value === "string" ? redactBucketText(value, secrets).slice(0, 450) : undefined;
       const callbacks = transactionId && bus.store.db.prepare(`SELECT json_extract(receipt, '$.status') AS status
         FROM callback_receipts WHERE transactionId = ? AND json_extract(receipt, '$.ok') IS NULL ORDER BY rowid DESC LIMIT 15`).all(transactionId);
       const cause = callbackStatuses.signal.reason ?? error;
       const session = trace(box, tx);
-      failure = new LiveReviewError(cause instanceof assert.AssertionError ? cause.message.split("\n")[0] :
-        ["TimeoutError", "AbortError"].includes((cause as Error).name) ? `live-${scenario} timed out or was interrupted` : `live-${scenario} failed`, {
+      const detail = scrub(cause instanceof Error ? cause.message.split("\n")[0] : undefined);
+      const message = cause instanceof assert.AssertionError ? cause.message.split("\n")[0] :
+        cause instanceof LiveReviewError ? detail || `live-${scenario} failed` :
+        cause instanceof Error && ["TimeoutError", "AbortError"].includes(cause.name) ? `live-${scenario} timed out or was interrupted` :
+        detail ? `live-${scenario} failed: ${detail}` : `live-${scenario} failed`;
+      failure = new LiveReviewError(message, {
         transaction: tx && { id: tx.transactionId, status: tx.status, phase: scrub(tx.phase), waitingReason: scrub(tx.waitingReason), handoff: scrub(handoff?.summary) },
         gh: records(box.auditPath).slice(-20).map(row => ({ command: auditField(row.command, auditCommand),
           method: auditField(row.method, auditMethod), outcome: auditField(row.outcome, auditOutcome),
@@ -762,7 +767,7 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
       });
       throw failure;
     } finally {
-      try { await callbacks?.close(); await runtime!?.sweepOrphanTerminals(); }
+      try { await callbacks?.close(); await runtime?.sweepOrphanTerminals(); }
       catch (error) { failure ??= error; }
       if (!failure && callbackStatuses.signal.aborted) {
         failure = new LiveReviewError(callbackStatuses.signal.reason.message, { callbackStatuses: callbackStatuses.statuses });

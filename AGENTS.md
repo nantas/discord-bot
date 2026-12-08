@@ -35,7 +35,7 @@ Lead 核实任务 PR 已合入后，以刚抓取的实际合入目标（如 `ori
 | 规则 | 执行检查 |
 | --- | --- |
 | 通过 `herdr_inventory.ts` 读取本机 Herdr 清单。 | `listLocalHerdrInventory` 和 `parseLocalHerdrInventory` 校验清单并排除跨机器地址。`npm run check` 检查其他源码中的直接调用和解析。 |
-| 在 `package.json` 的 `scripts.test` 登记每个 `*.test.ts`。 | `npm run check` 核对 Git 中的测试文件和测试命令。 |
+| 活跃 `*.test.ts` 登记在 `package.json` 的 `scripts.test`；历史 `deploy/*.test.ts` 可登记在 `scripts.test` 或 `scripts["test:legacy-deploy"]`。 | `npm run check` 同时核对两组测试命令与 Git 中的测试文件。 |
 | 用当前清单判定终端状态。 | 巡检回归测试覆盖 `absent`、`unknown` 及真实终端状态，账本状态标为上次观测。 |
 | Web 控制台的检查点与 Doctor 指纹跟随验证脚本同步。 | `npm run check` 逐项、有序比对 `verify-web-console` 五个旅程与 `features/*.md`，并核对 Doctor 记录的指纹文件。用户可见 UI 或投影改动同时更新夹具、地图和指纹。 |
 | 真实 `pi` 场景逐条前台串行，非回滚发布锁定批准的 SHA。 | `npm run check` 核对 `e2e-verify.mjs` 的四个 L2 命令及目标仓、ref、模型选项，以及 L4 `--expected-sha` 入口与守卫和共享运行器的排他 PID 锁。 |

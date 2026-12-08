@@ -581,6 +581,17 @@ for (const [decision, failure] of [["approve", undefined], ["reject", undefined]
           await propose;
           if (deliveryError) throw deliveryError;
         },
+        worktreesFactory(box) {
+          return {
+            path(_workflow, transactionId) { return join(box.root, "worktrees", transactionId); },
+            async ensure(_workflow, _transactionId, workspace) {
+              mkdirSync(dirname(workspace), { recursive: true });
+              if (!existsSync(join(workspace, ".git"))) {
+                execFileSync("git", ["clone", "--no-local", "--", box.workflow.repoRoot, workspace], { stdio: "ignore" });
+              }
+            },
+          };
+        },
         runnerFactory(box, model) {
           async function request(scope: string, data = {}) {
             const { tx, callbackUrl, token } = launch;
@@ -654,6 +665,35 @@ for (const [decision, failure] of [["approve", undefined], ["reject", undefined]
       assert.deepEqual(readdirSync(parent), []);
     });
 }
+
+test("live-issue-create preserves a missing wt error and cleans the sandbox", { skip: process.platform !== "darwin" }, async context => {
+  const f = onboardingFixture(context);
+  const parent = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-issue-create-test-"));
+  context.after(() => rmSync(parent, { recursive: true, force: true }));
+  await assert.rejects(runLiveScenario("issue-create", {
+    workflowPath: f.workflowPath, sandboxParent: parent, decision: "approve", model: "magpie/group/workhorse", timeoutSeconds: 4,
+    worktreesFactory() { throw new LiveReviewError("live-issue-create requires wt"); },
+    runnerFactory() { return { async start() { throw new Error("runner must not start"); }, inspect: async () => "live", sessionExists: async () => true, find: async () => "absent", send: async () => {} }; },
+  }), { constructor: LiveReviewError, message: "live-issue-create requires wt" });
+  assert.deepEqual(readdirSync(parent), []);
+});
+
+test("live-issue-create keeps a scrubbed runtime reason and cleans the sandbox", { skip: process.platform !== "darwin" }, async context => {
+  const f = onboardingFixture(context);
+  const parent = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-issue-create-test-"));
+  context.after(() => rmSync(parent, { recursive: true, force: true }));
+  const secret = "github_pat_TESTTOKENVALUE";
+  await assert.rejects(runLiveScenario("issue-create", {
+    workflowPath: f.workflowPath, sandboxParent: parent, decision: "approve", model: "magpie/group/workhorse", timeoutSeconds: 4,
+    worktreesFactory() { throw new Error(`initialization failed ${secret} because the fixture runtime stopped`); },
+  }), (error: unknown) => {
+    assert.ok(error instanceof LiveReviewError);
+    assert.equal(error.message, "live-issue-create failed: initialization failed [REDACTED] because the fixture runtime stopped");
+    assert.equal(error.message.includes(secret), false);
+    return true;
+  });
+  assert.deepEqual(readdirSync(parent), []);
+});
 
 test("live-review cleanup removes only sandbox terminals and their children", async () => {
   const root = "/fixtures/live-review";
