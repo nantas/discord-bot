@@ -89,13 +89,15 @@ export function checkHerdrInventorySource(path: string, source: string, today = 
 }
 
 export function parseNodeTestFiles(script: unknown): Set<string> {
-  const testCommand = typeof script === "string" && /^[ \t]*node[ \t]+--test(?:[ \t]+([^;&|\r\n]*))?$/.exec(script);
+  const testCommand = typeof script === "string" && /^[ \t]*node[ \t]+--test(?:[ \t]+([^;&|<>\r\n]*))?$/.exec(script);
   let args = (testCommand && testCommand[1]) || "";
   const registered = new Set<string>();
   while ((args = args.trimStart()) && !args.startsWith("#")) {
-    const word = /^(?:"([^"$`\\]*)"|'([^']*)'|([^ \t'"`$\\]+))(?=[ \t]|$)/.exec(args);
+    const word = /^(?:"([^"$`\\]*)"|'([^']*)'|([^ \t'"`$\\<>]+))(?=[ \t]|$)/.exec(args);
     if (!word) { registered.clear(); break; }
-    registered.add((word[1] ?? word[2] ?? word[3]).replace(/^\.\//, ""));
+    const token = (word[1] ?? word[2] ?? word[3]).replace(/^\.\//, "");
+    if (token.startsWith("-") || token.includes("<") || token.includes(">")) { registered.clear(); break; }
+    registered.add(token);
     args = args.slice(word[0].length);
   }
   return registered;

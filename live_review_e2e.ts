@@ -751,8 +751,7 @@ export async function runLiveScenario(scenario: LiveScenario, { workflowPath, ti
       const cause = callbackStatuses.signal.reason ?? error;
       const session = trace(box, tx);
       const detail = scrub(cause instanceof Error ? cause.message.split("\n")[0] : undefined);
-      const message = cause instanceof assert.AssertionError ? cause.message.split("\n")[0] :
-        cause instanceof LiveReviewError ? detail || `live-${scenario} failed` :
+      const message = cause instanceof assert.AssertionError || cause instanceof LiveReviewError ? detail || `live-${scenario} failed` :
         cause instanceof Error && ["TimeoutError", "AbortError"].includes(cause.name) ? `live-${scenario} timed out or was interrupted` :
         detail ? `live-${scenario} failed: ${detail}` : `live-${scenario} failed`;
       failure = new LiveReviewError(message, {

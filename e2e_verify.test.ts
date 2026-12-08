@@ -686,9 +686,29 @@ test("live-issue-create keeps a scrubbed runtime reason and cleans the sandbox",
   await assert.rejects(runLiveScenario("issue-create", {
     workflowPath: f.workflowPath, sandboxParent: parent, decision: "approve", model: "magpie/group/workhorse", timeoutSeconds: 4,
     worktreesFactory() { throw new Error(`initialization failed ${secret} because the fixture runtime stopped`); },
+    runnerFactory() { return { async start() { throw new Error("runner must not start"); }, inspect: async () => "live", sessionExists: async () => true, find: async () => "absent", send: async () => {} }; },
   }), (error: unknown) => {
     assert.ok(error instanceof LiveReviewError);
     assert.equal(error.message, "live-issue-create failed: initialization failed [REDACTED] because the fixture runtime stopped");
+    assert.equal(error.message.includes(secret), false);
+    return true;
+  });
+  assert.deepEqual(readdirSync(parent), []);
+});
+
+test("live-issue-create redacts a secret inside an assertion and cleans the sandbox", { skip: process.platform !== "darwin" }, async context => {
+  const f = onboardingFixture(context);
+  const parent = mkdtempSync(join(realpathSync(process.cwd()), ".e2e-issue-create-test-"));
+  context.after(() => rmSync(parent, { recursive: true, force: true }));
+  const secret = "github_pat_ASSERTIONTOKEN";
+  const idle = { async start() { throw new Error("runner must not start"); }, inspect: async () => "live" as const, sessionExists: async () => true, find: async () => "absent" as const, send: async () => {} };
+  await assert.rejects(runLiveScenario("issue-create", {
+    workflowPath: f.workflowPath, sandboxParent: parent, decision: "approve", model: "magpie/group/workhorse", timeoutSeconds: 4,
+    worktreesFactory() { throw new assert.AssertionError({ message: `expected ${secret} in the candidate evidence` }); },
+    runnerFactory() { return idle; },
+  }), (error: unknown) => {
+    assert.ok(error instanceof LiveReviewError);
+    assert.equal(error.message, "expected [REDACTED] in the candidate evidence");
     assert.equal(error.message.includes(secret), false);
     return true;
   });

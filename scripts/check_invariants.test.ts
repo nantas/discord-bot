@@ -87,6 +87,15 @@ test("historical deploy tests may live in test:legacy-deploy while active tests 
     ['deploy/deploy.test.ts: Register this file in package.json scripts.test or scripts["test:legacy-deploy"].']);
   assert.deepEqual(checkTestRegistration(["e2e_verify.test.ts"], manifest({ "test:legacy-deploy": "node --test e2e_verify.test.ts" })),
     ["e2e_verify.test.ts: Register this file in package.json scripts.test."]);
+  for (const script of ["test", "test:legacy-deploy"] as const) {
+    for (const command of [
+      "node --test --test-name-pattern never-matches deploy/deploy.test.ts",
+      "node --test > deploy/deploy.test.ts",
+    ]) {
+      assert.deepEqual(checkTestRegistration(["deploy/deploy.test.ts"], manifest({ [script]: command })),
+        ['deploy/deploy.test.ts: Register this file in package.json scripts.test or scripts["test:legacy-deploy"].'], command);
+    }
+  }
 });
 
 test("the test registration guard ignores script comments and rejects shell control operators", () => {
