@@ -117,20 +117,44 @@ function jwt({ id, key }: App) {
   return `${data}.${sign("RSA-SHA256", Buffer.from(data), key).toString("base64url")}`;
 }
 
+type FailureKind = "rate-limit" | "transient" | "permanent";
+
+class ClassifiedGitHubError extends Error {
+  readonly kind: FailureKind;
+  constructor(message: string, kind: FailureKind) {
+    super(message);
+    this.kind = kind;
+  }
+}
+
 async function appRequest(fetcher: typeof fetch, app: App, path: string, signal: AbortSignal, body?: object,
-  onRateLimit?: (response: Response) => Promise<void>) {
-  const response = await fetcher(`${api}${path}`, {
-    method: body ? "POST" : "GET",
-    headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${jwt(app)}`,
-      "X-GitHub-Api-Version": "2022-11-28", ...(body && { "Content-Type": "application/json" }) },
-    body: body && JSON.stringify(body),
-    redirect: "error",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
-  });
+  onRateLimit?: (response: Response) => Promise<boolean>) {
+  let response: Response;
+  try {
+    response = await fetcher(`${api}${path}`, {
+      method: body ? "POST" : "GET",
+      headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${jwt(app)}`,
+        "X-GitHub-Api-Version": "2022-11-28", ...(body && { "Content-Type": "application/json" }) },
+      body: body && JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    });
+  } catch (error) {
+    if (signal.aborted) throw error;
+    throw new ClassifiedGitHubError("GitHub App 请求失败", "transient");
+  }
   if (!response.ok || response.redirected) {
-    if (onRateLimit && (response.status === 403 || response.status === 429)) await onRateLimit(response);
+    let kind: FailureKind = "permanent";
+    if (!response.redirected) {
+      if (response.status === 403 || response.status === 429) {
+        const limited = onRateLimit ? await onRateLimit(response) : false;
+        kind = limited ? "rate-limit" : "permanent";
+      } else if (response.status >= 500 || response.status === 408) {
+        kind = "transient";
+      }
+    }
     await response.body?.cancel();
-    throw new Error("GitHub App 请求失败");
+    throw new ClassifiedGitHubError("GitHub App 请求失败", kind);
   }
   return record(await response.json());
 }
@@ -209,7 +233,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
   const installations = new Map<string, Installation>();
   const tokens = new Map<string, Promise<Token>>();
 
-  async function recordAppRateLimit(installationId: number, response: Response) {
+  async function recordAppRateLimit(installationId: number, response: Response): Promise<boolean> {
     const currentNow = now();
     const active = getCooldown(installationId);
     const verdict = await classifyRateLimitResponse(response, currentNow, active?.secondaryStreak ?? 0);
@@ -218,7 +242,9 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
         cooldownUntil: Math.max(active?.cooldownUntil ?? 0, verdict.cooldownUntil),
         secondaryStreak: verdict.secondaryStreak,
       });
+      return true;
     }
+    return false;
   }
 
   async function mint(installation: Installation): Promise<Token> {
@@ -227,55 +253,64 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
       permissions: { contents: "read", issues: "read", pull_requests: "read" },
     }, (response) => recordAppRateLimit(installation.id, response));
     const expiresAt = typeof token?.expires_at === "string" ? Date.parse(token.expires_at) : NaN;
-    if (typeof token?.token !== "string" || !token.token || !(expiresAt > now())) throw new Error("GitHub App 凭据无效");
+    if (typeof token?.token !== "string" || !token.token || !(expiresAt > now())) {
+      throw new ClassifiedGitHubError("GitHub App 凭据无效", "permanent");
+    }
     observeReadCredential?.(token.token);
     return { value: token.token, expiresAt };
   }
 
   function mintAndCache(repo: string, installation: Installation) {
-    const pending = mint(installation).catch(() => {
+    const pending = mint(installation).catch((error) => {
       tokens.delete(repo);
-      throw new Error("无法取得 GitHub App 只读凭据");
+      const kind: FailureKind = error instanceof ClassifiedGitHubError ? error.kind : "permanent";
+      throw new ClassifiedGitHubError("无法取得 GitHub App 只读凭据", kind);
     });
     tokens.set(repo, pending);
     return pending;
   }
 
   let initialized = false;
+  let permanentInitError: Error | undefined;
   let initializing: Promise<void> | undefined;
   async function ensureInitialized(lazy = false) {
     if (initialized) return;
+    if (permanentInitError) throw permanentInitError;
     initializing ??= (async () => {
       const initEpochBefore = cooldownEpochs.get(0) ?? 0;
       const nowAtInit = now();
       const activeInitCooldown = Math.max(getCooldown(0)?.cooldownUntil ?? 0, cooldownStore?.active?.(nowAtInit)?.cooldownUntil ?? 0);
       if (nowAtInit < activeInitCooldown) {
-        throw new Error("GitHub App 冷却中");
+        throw new ClassifiedGitHubError("GitHub App 冷却中", "rate-limit");
       }
       try {
         await Promise.all(registered.map(async (app) => {
+          let kind: FailureKind = "permanent";
           try {
             const identity = await appRequest(fetcher, app, "/app", signal, undefined, (r) => recordAppRateLimit(0, r));
             if (identity?.id === app.id && identity.slug === app.slug) return;
-          } catch {
-            // Keep transport and authentication errors out of startup diagnostics.
+          } catch (error) {
+            if (error instanceof ClassifiedGitHubError) kind = error.kind;
           }
-          throw new Error("GitHub App 身份验证失败");
+          throw new ClassifiedGitHubError("GitHub App 身份验证失败", kind);
         }));
 
         for (const repo of config.workflows.keys()) {
           const [executionInstallation, reviewInstallation] = await Promise.all([executionApp, reviewApp].map(async (app) => {
+            let kind: FailureKind = "permanent";
             try {
               const installation = await appRequest(fetcher, app, `/repos/${repo}/installation`, signal, undefined, (r) => recordAppRateLimit(0, r));
               if (installation?.app_id === app.id && isId(installation.id) && installation.suspended_at === null) {
                 return { id: installation.id, app, repository: repo };
               }
-            } catch {
-              // The failed response can contain credentials or API request details.
+            } catch (error) {
+              if (error instanceof ClassifiedGitHubError) kind = error.kind;
             }
-            throw new Error("GitHub App 未在配置仓库中有效安装");
+            throw new ClassifiedGitHubError("GitHub App 未在配置仓库中有效安装", kind);
           }));
-          if (executionInstallation.id === reviewInstallation.id) throw new Error("执行与审查的 GitHub App 安装必须相互独立");
+          if (executionInstallation.id === reviewInstallation.id) {
+            throw new ClassifiedGitHubError("执行与审查的 GitHub App 安装必须相互独立", "permanent");
+          }
           installations.set(repo.toLowerCase(), executionInstallation);
         }
 
@@ -286,7 +321,11 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
         if ((cooldownEpochs.get(0) ?? 0) === initEpochBefore) clearCooldown(0);
         initialized = true;
       } catch (error) {
-        if (lazy) {
+        const kind: FailureKind = error instanceof ClassifiedGitHubError ? error.kind : "permanent";
+        const publicError = new Error(error instanceof Error ? error.message : "GitHub App 初始化失败");
+        if (kind === "permanent") {
+          permanentInitError = publicError;
+        } else if (kind === "transient" && lazy) {
           const currentNow = now();
           const activeAny = Math.max(getCooldown(0)?.cooldownUntil ?? 0, cooldownStore?.active?.(currentNow)?.cooldownUntil ?? 0);
           if (currentNow >= activeAny) {
@@ -296,7 +335,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
             setCooldown(0, { cooldownUntil: currentNow + backoffMs, secondaryStreak: nextStreak });
           }
         }
-        throw error;
+        throw publicError;
       }
     })().finally(() => { initializing = undefined; });
     return initializing;

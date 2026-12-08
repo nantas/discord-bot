@@ -755,3 +755,83 @@ test("real EventBus with 10 due issues bounds lazy /app 503 to one round, surviv
   );
   assert.deepEqual(dayStore.get(0), { cooldownUntil: now + 60_000, secondaryStreak: 1 });
 });
+
+test("permanent init failures (non-rate-limit 403 on access_tokens, 401/404 on /app or installation) never write cooldown, cache in-process without storm, fail on restart, and recover once permissions return", async (context) => {
+  let now = 1_700_000_000_000;
+  const workflows = new Map([[repo.fullName, makeWorkflow(repo.fullName)]]);
+  const { dir, config } = setupFakeAppEnv(context, workflows);
+
+  // 1) access_tokens returns non-rate-limit 403 during lazy init (after cooldown expires)
+  const db1 = openPersistentCooldownStore(join(dir, "perm-mint.sqlite3"));
+  context.after(() => db1.close());
+  db1.set(9001, { cooldownUntil: now + 10_000, secondaryStreak: 1 });
+
+  let mintDenied = true;
+  const wire1: string[] = [];
+  const base1 = createFakeFetcher(() => Response.json({ ok: true }), () => now);
+  const fetch1: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    wire1.push(url.pathname);
+    if (url.pathname.endsWith("/access_tokens") && mintDenied) {
+      return new Response(JSON.stringify({ message: "Resource not accessible by integration" }), {
+        status: 403,
+        headers: { "x-ratelimit-remaining": "4999" },
+      });
+    }
+    return base1.fetcher(input, init);
+  };
+
+  const gh1 = await openNativeGitHub(config, new AbortController().signal, fetch1, undefined, { now: () => now, cooldownStore: db1 });
+  now += 15_000;
+  await assert.rejects(gh1(`https://api.github.com/repos/${repo.fullName}/issues/1`), /无法取得 GitHub App 只读凭据/);
+  assert.equal(db1.get(0), undefined);
+  assert.equal(db1.active?.(now), undefined);
+
+  // Subsequent objects in same process fail with cached permanent error and 0 wire requests
+  const afterFirstPerm = wire1.length;
+  for (let i = 2; i <= 5; i++) {
+    await assert.rejects(gh1(`https://api.github.com/repos/${repo.fullName}/issues/${i}`), /无法取得 GitHub App 只读凭据/);
+  }
+  assert.equal(wire1.length, afterFirstPerm);
+
+  // Restart must NOT skip startup verification (re-runs wire checks and fails clearly)
+  await assert.rejects(
+    openNativeGitHub(config, new AbortController().signal, fetch1, undefined, { now: () => now, cooldownStore: db1 }),
+    /无法取得 GitHub App 只读凭据/,
+  );
+  assert.ok(wire1.length > afterFirstPerm);
+
+  // Once permissions are restored, restart succeeds
+  mintDenied = false;
+  const gh1Ok = await openNativeGitHub(config, new AbortController().signal, fetch1, undefined, { now: () => now, cooldownStore: db1 });
+  assert.equal((await gh1Ok(`https://api.github.com/repos/${repo.fullName}/issues/1`)).status, 200);
+
+  // 2) /app 401 and /installation 404 during lazy init do not write cooldown and fail on restart
+  for (const [label, pathMatch, status, expectedErr] of [
+    ["app401", "/app", 401, /GitHub App 身份验证失败/],
+    ["install404", `/repos/${repo.fullName}/installation`, 404, /GitHub App 未在配置仓库中有效安装/],
+  ] as const) {
+    const db2 = openPersistentCooldownStore(join(dir, `perm-${label}.sqlite3`));
+    context.after(() => db2.close());
+    db2.set(9001, { cooldownUntil: now + 10_000, secondaryStreak: 1 });
+    const wire2: string[] = [];
+    const fetch2: typeof fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      wire2.push(url.pathname);
+      if (url.pathname === pathMatch) return new Response(null, { status });
+      return base1.fetcher(input, init);
+    };
+    const gh2 = await openNativeGitHub(config, new AbortController().signal, fetch2, undefined, { now: () => now, cooldownStore: db2 });
+    now += 15_000;
+    await assert.rejects(gh2(`https://api.github.com/repos/${repo.fullName}/issues/1`), expectedErr);
+    assert.equal(db2.get(0), undefined);
+    const count2 = wire2.length;
+    await assert.rejects(gh2(`https://api.github.com/repos/${repo.fullName}/issues/2`), expectedErr);
+    assert.equal(wire2.length, count2);
+    await assert.rejects(
+      openNativeGitHub(config, new AbortController().signal, fetch2, undefined, { now: () => now, cooldownStore: db2 }),
+      expectedErr,
+    );
+    assert.ok(wire2.length > count2);
+  }
+});
