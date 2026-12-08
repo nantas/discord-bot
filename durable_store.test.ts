@@ -204,6 +204,19 @@ test("enforces WorkIndex and Effects constraints, idempotency, immutability, and
 
   assert.throws(() => store.recordWorkEffectReceipt("eff-1", ""), /invalid_work_effect_receipt/);
   assert.throws(() => store.recordWorkEffectReceipt("eff-1", "   \t\n"), /invalid_work_effect_receipt/);
+  for (const unicodeWs of ["\u00a0", "\u1680", "\u2003", "\u2028", "\u2029", "\u202f", "\u205f", "\u3000", "\ufeff", "\u00a0\u2003\ufeff"]) {
+    assert.throws(() => store.recordWorkEffectReceipt("eff-1", unicodeWs), /invalid_work_effect_receipt/);
+    assert.throws(() => {
+      events.db.prepare(
+        "INSERT INTO effects (effect_id, work_id, intent, canonical_payload_summary, remote_receipt, settlement) VALUES ('eff-bad-ws', 'work-1', 'x', '{}', ?, 'receipt')",
+      ).run(unicodeWs);
+    }, /CHECK constraint failed/i);
+    assert.throws(() => {
+      events.db.prepare(
+        "UPDATE effects SET settlement = 'receipt', remote_receipt = ? WHERE effect_id = 'eff-1'",
+      ).run(unicodeWs);
+    }, /CHECK constraint failed/i);
+  }
   assert.equal(store.getEffect("eff-1")?.settlement, "unknown");
   assert.throws(() => {
     events.db.prepare(
