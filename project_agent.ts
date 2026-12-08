@@ -1,5 +1,7 @@
+import { chmodSync, existsSync, linkSync, rmSync } from "node:fs";
+import { backup, DatabaseSync } from "node:sqlite";
 import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
-import { AssistantEntry, configure, createRegistry, defineDocFamily, defineEntry, Harness, type ConversationId, type SubmissionDraft, type SubmissionId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
+import { AssistantEntry, configure, createRegistry, defineDocFamily, defineEntry, Harness, type ConversationId, type SubmissionDraft, type SubmissionId, type SubmissionRecord, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Models } from "@earendil-works/pi-ai/models";
 import type { Handoff } from "./durable_handoff.ts";
@@ -707,12 +709,118 @@ const SessionConversation = defineDocFamily<{ id: ConversationId | null }, null>
   checkpointWhen: () => true,
 });
 
+export type DurableSqliteBackupResult = {
+  backedUp: boolean;
+  backupPath?: string;
+  existingVersion?: number;
+};
+
+export function verifyDurableSqliteBackup(backupPath: string, expectedVersion: number): void {
+  const verifyDb = new DatabaseSync(backupPath, { readOnly: true });
+  try {
+    const backupVersion = verifyDb.prepare("SELECT version FROM durable_schema LIMIT 1").get()?.version;
+    const quickCheck = verifyDb.prepare("PRAGMA quick_check").get()?.quick_check;
+    if (backupVersion !== expectedVersion || quickCheck !== "ok") {
+      throw new Error("durable_sqlite_backup_verification_failed");
+    }
+  } finally {
+    verifyDb.close();
+  }
+}
+
+export async function prepareDurableSqliteUpgrade(
+  statePath: string,
+  options: {
+    backupPath?: string;
+    backupFn?: (source: DatabaseSync, destination: string) => Promise<unknown>;
+  } = {},
+): Promise<DurableSqliteBackupResult> {
+  if (statePath === ":memory:" || !existsSync(statePath)) return { backedUp: false };
+  const source = new DatabaseSync(statePath, { readOnly: true });
+  let existingVersion: number | undefined;
+  try {
+    const hasSchemaTable = source.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'durable_schema'",
+    ).get();
+    if (!hasSchemaTable) return { backedUp: false };
+    const row = source.prepare("SELECT version FROM durable_schema LIMIT 1").get();
+    existingVersion = typeof row?.version === "number" ? row.version : Number(row?.version);
+    if (!Number.isInteger(existingVersion)) throw new Error("invalid_durable_schema_version");
+    if (existingVersion >= 3) return { backedUp: false, existingVersion };
+
+    const backupPath = options.backupPath ?? `${statePath}.pre-v3.bak`;
+    const verifyExistingBackup = (): DurableSqliteBackupResult => {
+      try {
+        verifyDurableSqliteBackup(backupPath, existingVersion!);
+      } catch (error) {
+        throw new Error(`durable_sqlite_backup_collision_invalid: ${backupPath}`, { cause: error });
+      }
+      return { backedUp: false, backupPath, existingVersion };
+    };
+    if (existsSync(backupPath)) return verifyExistingBackup();
+
+    const stagingPath = `${backupPath}.staging-${process.pid}-${Date.now()}`;
+    try {
+      await (options.backupFn ?? backup)(source, stagingPath);
+      verifyDurableSqliteBackup(stagingPath, existingVersion);
+      chmodSync(stagingPath, 0o600);
+      try {
+        linkSync(stagingPath, backupPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+          return verifyExistingBackup();
+        }
+        throw error;
+      }
+      return { backedUp: true, backupPath, existingVersion };
+    } finally {
+      rmSync(stagingPath, { force: true });
+      rmSync(`${stagingPath}-wal`, { force: true });
+      rmSync(`${stagingPath}-shm`, { force: true });
+    }
+  } finally {
+    source.close();
+  }
+}
+
+export function filterReadOnlyChildTools<T extends string | { readonly name: string }>(
+  candidateTools: readonly T[],
+  disallowedTools: ReadonlySet<string> | readonly string[],
+): T[] {
+  const blocked = disallowedTools instanceof Set ? disallowedTools : new Set(disallowedTools);
+  const allowed: T[] = [];
+  const seen = new Set<string>();
+  for (const tool of candidateTools) {
+    const name = typeof tool === "string" ? tool : tool.name;
+    if (blocked.has(name) || seen.has(name)) continue;
+    seen.add(name);
+    allowed.push(tool);
+  }
+  return allowed;
+}
+
+export async function configureReadOnlyChildTools(
+  tx: Tx,
+  conversationId: ConversationId,
+  change: Omit<Parameters<typeof configure>[2], "tools" | "modelTools"> & {
+    candidateTools: readonly (string | ToolRegistration)[];
+    disallowedTools: ReadonlySet<string> | readonly string[];
+  },
+): Promise<string[]> {
+  const allowed = filterReadOnlyChildTools(change.candidateTools, change.disallowedTools);
+  const { candidateTools: _candidateTools, disallowedTools: _disallowedTools, ...rest } = change;
+  const tools = allowed.map((tool) => (typeof tool === "string" ? ({ name: tool } as ToolRegistration) : tool));
+  await configure(tx, conversationId, { ...rest, tools });
+  return allowed.map((tool) => (typeof tool === "string" ? tool : tool.name));
+}
+
 export async function openProjectAgent({ statePath, models, modelRefs, prompts, github, dialogue, extendDialogueTools }: AgentOptions) {
   const host = new AbortController();
   const summaryAdmissions = new Map<string, Promise<SubmissionId>>();
   const extension = dialogueExtension(projectInstructions(prompts, "dialogue"), dialogue ?? (() => undefined), host.signal, github, extendDialogueTools);
   const registry = createRegistry();
   registry.install(extension);
+  await prepareDurableSqliteUpgrade(statePath);
   const storage = await openNodeSqliteStorage(statePath);
   let harness: Harness;
   try {

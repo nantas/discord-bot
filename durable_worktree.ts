@@ -557,3 +557,98 @@ export function gitWorktrees(roots: readonly string[], options: WorktreeOptions 
     },
   };
 }
+
+export function resolveWorkspaceReadPath(workspaceRoot: string, inputPath: string): string {
+  if (/[\x00-\x1f]/.test(inputPath)) throw new Error("workspace_escape");
+  const canonicalRoot = realpathSync.native(workspaceRoot);
+  const candidate = isAbsolute(inputPath) ? resolve(inputPath) : resolve(canonicalRoot, inputPath);
+  if (!contains(canonicalRoot, candidate)) throw new Error("workspace_escape");
+  const canonicalTarget = realpathSync.native(candidate);
+  if (!contains(canonicalRoot, canonicalTarget)) throw new Error("workspace_escape");
+  return canonicalTarget;
+}
+
+export interface ReadOnlyWorkspaceSeatbeltOptions {
+  workspaceRoot: string;
+  executable: string;
+  args?: readonly string[];
+  readableFiles?: readonly string[];
+  readableDirs?: readonly string[];
+  platform?: NodeJS.Platform;
+}
+
+export interface ReadOnlyWorkspaceSeatbeltCommand {
+  command: "/usr/bin/sandbox-exec";
+  args: string[];
+  profile: string;
+  canonicalRoot: string;
+}
+
+function canonicalExistingPath(path: string): string {
+  return lstatSync(path, { throwIfNoEntry: false }) ? realpathSync.native(path) : resolve(path);
+}
+
+export function buildReadOnlyWorkspaceSeatbeltCommand(
+  options: ReadOnlyWorkspaceSeatbeltOptions,
+): ReadOnlyWorkspaceSeatbeltCommand {
+  if ((options.platform ?? process.platform) !== "darwin") {
+    throw new Error("seatbelt_unsupported_platform");
+  }
+  const canonicalRoot = realpathSync.native(options.workspaceRoot);
+  const rule = (type: string, path: string) => `(${type} ${JSON.stringify(path)})`;
+  const systemReadAllowlist = [
+    rule("literal", "/"),
+    rule("subpath", "/System/Library"),
+    rule("subpath", "/System/Cryptexes"),
+    rule("subpath", "/System/Volumes/Preboot/Cryptexes"),
+    rule("subpath", "/usr/lib"),
+    rule("subpath", "/bin"),
+    rule("subpath", "/usr/bin"),
+    rule("subpath", "/usr/share/icu"),
+    rule("subpath", "/usr/share/zoneinfo"),
+    rule("subpath", "/private/var/db/dyld"),
+    rule("literal", "/dev/null"),
+    rule("literal", "/dev/urandom"),
+    rule("literal", "/dev/random"),
+  ];
+  const readableFiles = new Set<string>((options.readableFiles ?? []).map(canonicalExistingPath));
+  const readableDirs = new Set<string>((options.readableDirs ?? []).map(canonicalExistingPath));
+  if (isAbsolute(options.executable) && lstatSync(options.executable, { throwIfNoEntry: false })) {
+    const canonicalExec = realpathSync.native(options.executable);
+    readableFiles.add(canonicalExec);
+    const execDir = dirname(canonicalExec);
+    const execPrefix = dirname(execDir);
+    const userHome = realpathSync.native(homedir());
+    if (
+      basename(execDir) === "bin"
+      && execPrefix !== "/"
+      && execPrefix !== "/usr"
+      && execPrefix !== "/usr/local"
+      && execPrefix !== userHome
+      && execPrefix !== homedir()
+    ) {
+      readableDirs.add(execPrefix);
+    }
+  }
+  const callerAllowedData = [
+    ...[...readableDirs].map((path) => rule("subpath", path)),
+    ...[...readableFiles].map((path) => rule("literal", path)),
+  ];
+  const profile = [
+    "(version 1)",
+    "(allow default)",
+    "(deny network*)",
+    "(deny file-write*)",
+    "(deny file-read-data)",
+    `(allow file-read-data ${systemReadAllowlist.join(" ")})`,
+    ...(callerAllowedData.length ? [`(allow file-read-data ${callerAllowedData.join(" ")})`] : []),
+    `(allow file-read-data ${rule("subpath", canonicalRoot)})`,
+    '(deny file-read-data (regex #"/[sS][eE][tT][tT][iI][nN][gG][sS][^/]*[.][jJ][sS][oO][nN]$"))',
+  ].join("\n");
+  return {
+    command: "/usr/bin/sandbox-exec",
+    args: ["-p", profile, "--", options.executable, ...(options.args ?? [])],
+    profile,
+    canonicalRoot,
+  };
+}

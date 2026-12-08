@@ -7,6 +7,7 @@ import type { EventStore, ReviewReceipt, ReviewRef, RouteIntent, Target } from "
 import { truncateHandoffText, type Handoff } from "./durable_handoff.ts";
 import type { LifecycleState, QueueBlockReason, RunnerObservation } from "./durable_lifecycle.ts";
 import type { RunnerCleanupMode, RunnerCleanupObservation, RunnerCleanupTarget } from "./durable_runner.ts";
+import type { EffectRecord, WorkIndexRecord, WorkTerminalDisposition } from "./durable_v2_types.ts";
 
 // SQLite uses this identity for phase cards across daily threads. Other notice kinds keep their own slots.
 const githubConsultSlot = `json_extract(last_notice_json,'$.object.kind') = 'issue' AND EXISTS (
@@ -127,6 +128,7 @@ export class DurableStore {
     this.now = options.now ?? Date.now;
     this.leaseMs = options.leaseMs ?? 60_000;
     this.maxConcurrent = options.maxConcurrent ?? 2;
+    events.db.exec("PRAGMA foreign_keys = ON;");
     this.events.atomic(() => {
       events.db.exec(`
       CREATE TABLE IF NOT EXISTS transactions (
@@ -275,6 +277,29 @@ export class DurableStore {
       CREATE TABLE IF NOT EXISTS discord_message_mappings (
         key TEXT PRIMARY KEY, channel_id TEXT NOT NULL, message_id TEXT NOT NULL, thread_id TEXT
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS work_index (
+        work_id TEXT PRIMARY KEY,
+        repository TEXT NOT NULL,
+        target TEXT,
+        anchor_task_id TEXT NOT NULL,
+        child_conversation_id TEXT NOT NULL,
+        discord_scope_id TEXT NOT NULL,
+        disposition TEXT CHECK (disposition IN ('handed_off', 'stopped'))
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS effects (
+        effect_id TEXT PRIMARY KEY,
+        work_id TEXT NOT NULL REFERENCES work_index(work_id),
+        intent TEXT NOT NULL,
+        canonical_payload_summary TEXT NOT NULL,
+        approval_ref TEXT,
+        remote_receipt TEXT,
+        settlement TEXT NOT NULL CHECK (settlement IN ('open', 'receipt', 'unknown')),
+        CHECK (
+          (settlement = 'receipt' AND remote_receipt IS NOT NULL AND length(trim(remote_receipt, char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279))) > 0)
+          OR (settlement IN ('open', 'unknown') AND remote_receipt IS NULL)
+        )
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS effects_by_work ON effects(work_id, effect_id);
       `);
       if (!events.db.prepare("PRAGMA table_info(transactions)").all().some(({ name }) => name === "terminalCreatedMs")) {
         events.db.exec("ALTER TABLE transactions ADD COLUMN terminalCreatedMs INTEGER");
@@ -1822,6 +1847,193 @@ export class DurableStore {
       if (!this.approval(approval.approvalId)!.invalidated) this.beginEffect(key, tx.transactionId, "approval-delivery", approval.approvalId);
       this.phase(tx, tx.phase, "running", tx.summary, tx.checkpoint, null);
       return key;
+    });
+  }
+
+  private readWorkIndex(row: Record<string, unknown> | undefined): WorkIndexRecord | undefined {
+    if (!row) return undefined;
+    return {
+      workId: String(row.work_id),
+      repository: String(row.repository),
+      target: row.target === null ? null : String(row.target),
+      anchorTaskId: String(row.anchor_task_id),
+      childConversationId: String(row.child_conversation_id),
+      discordScopeId: String(row.discord_scope_id),
+      disposition: row.disposition === null ? null : String(row.disposition) as WorkTerminalDisposition,
+    };
+  }
+
+  private readEffect(row: Record<string, unknown> | undefined): EffectRecord | undefined {
+    if (!row) return undefined;
+    return {
+      effectId: String(row.effect_id),
+      workId: String(row.work_id),
+      intent: String(row.intent),
+      canonicalPayloadSummary: String(row.canonical_payload_summary),
+      approvalRef: row.approval_ref === null ? null : String(row.approval_ref),
+      remoteReceipt: row.remote_receipt === null ? null : String(row.remote_receipt),
+      settlement: String(row.settlement) as EffectRecord["settlement"],
+    };
+  }
+
+  getWorkIndex(workId: string): WorkIndexRecord | undefined {
+    return this.readWorkIndex(this.events.db.prepare(
+      `SELECT work_id, repository, target, anchor_task_id, child_conversation_id, discord_scope_id, disposition
+       FROM work_index WHERE work_id = ?`,
+    ).get(workId));
+  }
+
+  registerWorkIndex(record: Omit<WorkIndexRecord, "disposition"> & { disposition?: WorkTerminalDisposition | null }): WorkIndexRecord {
+    for (const [field, value] of [
+      ["workId", record.workId],
+      ["repository", record.repository],
+      ["anchorTaskId", record.anchorTaskId],
+      ["childConversationId", record.childConversationId],
+      ["discordScopeId", record.discordScopeId],
+    ] as const) {
+      if (typeof value !== "string" || value.length === 0) throw new Error(`invalid_work_index_${field}`);
+    }
+    const target = record.target ?? null;
+    if (record.disposition !== undefined && record.disposition !== null
+      && record.disposition !== "handed_off" && record.disposition !== "stopped") {
+      throw new Error(`invalid_work_disposition: ${String(record.disposition)}`);
+    }
+    return this.events.atomic(() => {
+      const existing = this.getWorkIndex(record.workId);
+      if (existing) {
+        const dispositionMatches = record.disposition === undefined || existing.disposition === record.disposition;
+        if (
+          existing.repository !== record.repository
+          || existing.target !== target
+          || existing.anchorTaskId !== record.anchorTaskId
+          || existing.childConversationId !== record.childConversationId
+          || existing.discordScopeId !== record.discordScopeId
+          || !dispositionMatches
+        ) {
+          throw new Error(`work_index_conflict: ${record.workId}`);
+        }
+        return existing;
+      }
+      this.run(
+        `INSERT INTO work_index (work_id, repository, target, anchor_task_id, child_conversation_id, discord_scope_id, disposition)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        record.workId,
+        record.repository,
+        target,
+        record.anchorTaskId,
+        record.childConversationId,
+        record.discordScopeId,
+        record.disposition ?? null,
+      );
+      return this.getWorkIndex(record.workId)!;
+    });
+  }
+
+  setWorkDisposition(workId: string, disposition: WorkTerminalDisposition): WorkIndexRecord {
+    if (disposition !== "handed_off" && disposition !== "stopped") {
+      throw new Error(`invalid_work_disposition: ${String(disposition)}`);
+    }
+    return this.events.atomic(() => {
+      const existing = this.getWorkIndex(workId);
+      if (!existing) throw new Error(`work_index_not_found: ${workId}`);
+      if (existing.disposition === disposition) return existing;
+      if (existing.disposition !== null) {
+        throw new Error(`work_disposition_conflict: ${workId} already ${existing.disposition}`);
+      }
+      this.run(`UPDATE work_index SET disposition = ? WHERE work_id = ? AND disposition IS NULL`, disposition, workId);
+      return this.getWorkIndex(workId)!;
+    });
+  }
+
+  getEffect(effectId: string): EffectRecord | undefined {
+    return this.readEffect(this.events.db.prepare(
+      `SELECT effect_id, work_id, intent, canonical_payload_summary, approval_ref, remote_receipt, settlement
+       FROM effects WHERE effect_id = ?`,
+    ).get(effectId));
+  }
+
+  listWorkEffects(workId: string): EffectRecord[] {
+    return this.events.db.prepare(
+      `SELECT effect_id, work_id, intent, canonical_payload_summary, approval_ref, remote_receipt, settlement
+       FROM effects WHERE work_id = ? ORDER BY effect_id`,
+    ).all(workId).map((row) => this.readEffect(row)!);
+  }
+
+  beginWorkEffect(effect: {
+    effectId: string;
+    workId: string;
+    intent: string;
+    canonicalPayloadSummary: string;
+    approvalRef?: string | null;
+  }): EffectRecord {
+    for (const [field, value] of [
+      ["effectId", effect.effectId],
+      ["workId", effect.workId],
+      ["intent", effect.intent],
+      ["canonicalPayloadSummary", effect.canonicalPayloadSummary],
+    ] as const) {
+      if (typeof value !== "string" || value.length === 0) throw new Error(`invalid_work_effect_${field}`);
+    }
+    const approvalRef = effect.approvalRef ?? null;
+    return this.events.atomic(() => {
+      const existing = this.getEffect(effect.effectId);
+      if (existing) {
+        if (
+          existing.workId !== effect.workId
+          || existing.intent !== effect.intent
+          || existing.canonicalPayloadSummary !== effect.canonicalPayloadSummary
+          || existing.approvalRef !== approvalRef
+        ) {
+          throw new Error(`work_effect_conflict: ${effect.effectId}`);
+        }
+        return existing;
+      }
+      this.run(
+        `INSERT INTO effects (effect_id, work_id, intent, canonical_payload_summary, approval_ref, remote_receipt, settlement)
+         VALUES (?, ?, ?, ?, ?, NULL, 'open')`,
+        effect.effectId,
+        effect.workId,
+        effect.intent,
+        effect.canonicalPayloadSummary,
+        approvalRef,
+      );
+      return this.getEffect(effect.effectId)!;
+    });
+  }
+
+  markWorkEffectUnknown(effectId: string): { claimed: boolean; effect: EffectRecord } {
+    return this.events.atomic(() => {
+      const existing = this.getEffect(effectId);
+      if (!existing) throw new Error(`work_effect_not_found: ${effectId}`);
+      const changes = this.run(
+        `UPDATE effects SET settlement = 'unknown' WHERE effect_id = ? AND settlement = 'open'`,
+        effectId,
+      );
+      return { claimed: changes === 1, effect: this.getEffect(effectId)! };
+    });
+  }
+
+  recordWorkEffectReceipt(effectId: string, remoteReceipt: string): EffectRecord {
+    if (typeof remoteReceipt !== "string" || remoteReceipt.trim().length === 0) {
+      throw new Error(`invalid_work_effect_receipt: ${effectId}`);
+    }
+    return this.events.atomic(() => {
+      const existing = this.getEffect(effectId);
+      if (!existing) throw new Error(`work_effect_not_found: ${effectId}`);
+      if (existing.settlement === "open") {
+        throw new Error(`work_effect_not_unknown: ${effectId}`);
+      }
+      if (existing.settlement === "receipt") {
+        if (existing.remoteReceipt === remoteReceipt) return existing;
+        throw new Error(`work_effect_receipt_conflict: ${effectId}`);
+      }
+      const changes = this.run(
+        `UPDATE effects SET settlement = 'receipt', remote_receipt = ? WHERE effect_id = ? AND settlement = 'unknown'`,
+        remoteReceipt,
+        effectId,
+      );
+      if (changes !== 1) throw new Error(`work_effect_receipt_cas_failed: ${effectId}`);
+      return this.getEffect(effectId)!;
     });
   }
 }
