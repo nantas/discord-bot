@@ -80,7 +80,7 @@ node /Volumes/Shuttle/projects/durable/discord-bot-dist/current/discord_bot.ts \
 ## 从开发 checkout 迁移
 
 1. 获得实机迁移和重启授权，记录现有标签、PID、日志位置、原启动路径和获准发布的完整 SHA。保留启动脚本及私有配置的恢复副本，继续使用现有 `stateDir`、日志和凭据引用。
-2. 从开发仓运行 `rollout --expected-sha "$approved_sha"` 核对目标，确认该提交包含实例需要的全部逐仓配置。若需指定本地提交，另加 `--sha "$approved_sha"`。
+2. 从开发仓运行 `rollout --expected-sha "$approved_sha"` 核对目标，确认该提交包含实例需要的全部逐仓配置。若需指定本地提交或标签，另加 `--sha "$approved_sha"`；该提交必须已合入 `origin/main`，未合入的提交在计划预览和 `--apply` 中均以非零退出。
 3. 保持现有 LaunchAgent 和 PID 运行，将 `~/.config/discord-bot/start.sh` 中的工作目录及入口改为下节所示的 `current` 路径，并切换私有配置中的两类配置路径。随后使用相同参数执行 `rollout --apply --expected-sha "$approved_sha"`。构建通过后 CLI 会切换软链并重启。首次上线若失败且没有旧 dist 版本，恢复原启动脚本及私有配置，按运维手册恢复服务。
 4. 使用 `health` 确认新 PID、`deploy` 与 `runtime` 的发布 ID 和 SHA、ready、日志、快照及 SSE。确认已脱离开发 checkout 后，开发工作区可随已验证的合入快进。以后实机更新和回滚均通过获得授权的发布流程。 [受控上线与服务重启](../.agents/skills/discord-bot-domain/playbooks/durable-agent-ops.md#受控上线与服务重启)
 
@@ -132,6 +132,16 @@ exec /absolute/path/to/node ./discord_bot.ts \
 </dict>
 </plist>
 ```
+
+## 自运维：只读诊断、隔离修复与合入后部署确认
+
+将 `discord-bot` 自身登记为可操作仓库后，Bot 可以诊断自身、在隔离工作树委派修复，并在人工合入后提供与 `/deploy` 等价的部署确认。登记方式是在私有实例的 `workflowConfigs` 中加入一份 `repository` 为本仓、`repoRoot` 与 `selfDeploy.repoPath` 相同的 v2 工作流配置；该工作流的 `discordChannel` 即确认卡的原频道。未登记时不发合入后确认卡，`/deploy` 不受影响。
+
+- **只读诊断**（`self_ops.ts` 的 `collectSelfOpsDiagnostics`）：汇总 `health`、`audit`、脱敏日志、Pi 任务图与 Durable 运行记录、`WorkIndex`、`Effects` 与 relay 游标。全部输出来自只读端口，经已知密钥、凭据模式、`--token`/`api_key` 赋值与本地路径脱敏后才可离开进程，并按 `classifyDiscordInteractionFailure` 归入一类 Discord 交互失败：权限不足、回执过期、按钮投递失败、提及投递失败或未知。
+- **隔离修复 PR 护栏**（`evaluateRepairPrGuard`）：修复代理只能在 `~/projects/worktrees/` 下与主 checkout 互不重叠的工作树和非基线分支上工作；按改动路径命中 L1–L3（脚本命中 L4）并附证据，且独立审查人与作者不同、结论为通过；`autoMerge` 与由 Bot 进程部署均被拒绝。通过后仅开 PR，合并始终由人完成，部署始终经独立 Deployer LaunchAgent。
+- **合入后部署确认卡（F4 方案 A）**：`pull_request` 关闭且已合并且合并者在 `selfDeploy.operatorGroup` 的 GitHub 身份中时，Bot 预检 `origin/main`、确认 PR head 已包含于其中，再用 W3 的 `prepareHumanGate` 与 `renderHumanGatePayload` 在原频道发出 HumanGate 卡片。`payloadHash` 覆盖目标 SHA、`rollout --apply --expected-sha <sha>` 命令与风险范围，模型无法改写。确认走与 `/deploy` 相同的操作者白名单、5 分钟有效期、任务互斥锁与辅助进程；任何白名单内的操作者均可点击，重复投递的合入事件不会产生第二张卡。预检失败、未合入、合并者不在白名单或已知密钥不可用时静默不发卡，操作者改用 `/deploy`。
+
+诊断与修复证据只记录脱敏结果。修复 PR、合入与真实部署分别遵守 C、D、E 类门禁。
 
 ## 启用 Discord 自部署
 

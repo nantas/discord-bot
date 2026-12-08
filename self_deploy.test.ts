@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { MessageFlags, type ButtonInteraction, type ChatInputCommandInteraction, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import { createSelfDeploy, createSelfDeployMonitor, openSelfDeployState } from "./self_deploy.ts";
+import { mergeGateId } from "./self_ops.ts";
 import type { RuntimeReleaseInfo } from "./runtime_release.ts";
 // @ts-expect-error The standalone helper uses native ESM JavaScript.
 import { runSelfDeployHelper } from "./scripts/self_deploy_helper.mjs";
@@ -36,7 +37,7 @@ function fixture(context: TestContext, runtime?: RuntimeReleaseInfo) {
     relay: { baseUrl: "https://relay.example.test/", secretRef: "env:FAKE_RELAY", consumerId: "fake" },
     magpie: { baseUrl: "http://127.0.0.1:1200/", model: "fake", secretRef: "env:FAKE_MAGPIE" }, web: {},
   };
-  const modes = { counts: "0\t12", target, repoRoot: selfDeploy.repoPath, kickError: false };
+  const modes = { counts: "0\t12", target, repoRoot: selfDeploy.repoPath, kickError: false, unmerged: false };
   const gitCalls: string[][] = [];
   const sent: { channel: string; body: RESTPostAPIChannelMessageJSONBody }[] = [];
   const kicked: string[] = [];
@@ -63,6 +64,10 @@ function fixture(context: TestContext, runtime?: RuntimeReleaseInfo) {
       if (name === "fetch") {
         assert.deepEqual(args, ["fetch", "--no-auto-maintenance", "--no-write-fetch-head", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
         return "";
+      }
+      if (name === "rev-list" && args[1] === "--count") {
+        assert.deepEqual(args, ["rev-list", "--count", `${modes.target}..${target}`]);
+        return modes.unmerged ? "1" : "0";
       }
       if (name === "rev-list") { assert.equal(args.at(-1), `${current}...${modes.target}`); return modes.counts; }
       assert.deepEqual(args, ["log", "-10", "--format=%h %s", `${current}..${modes.target}`]);
@@ -189,7 +194,7 @@ test("only one confirmation queues work and a kickstart failure produces a redac
   const [first, second, duplicate] = await Promise.all([click(f), click(f, "self-deploy:confirm:000000000002"), click(f)]);
   assert.match(first.response(), /已入队执行/);
   assert.match(second.response(), /部署正在进行.*000000000001/);
-  assert.match(duplicate.response(), /已使用/);
+  assert.match(duplicate.response(), /已使用|正在处理/);
   assert.deepEqual(f.kicked, [helperLabel]);
   assert.match((await preview(f)).response(), /正在进行/);
   assert.deepEqual(f.state.jobs().map(({ id, status, targetSha, currentSha, notified, preRestartTypecheck }) =>
@@ -641,4 +646,199 @@ test("a deployment receipt replaces unverified diagnostic text and keeps its rec
   assert.equal(f.sent.length, 1);
   assert.equal(f.sent[0].body.content, `部署失败，请检查 LaunchAgent 与本机日志。\n-# self-deploy:${id}`);
   assert.equal(f.state.readJob(id)?.notified, true);
+});
+
+const selfRepository = { repository: "fixture/discord-bot", channelId };
+const merge = { repository: "fixture/discord-bot", number: 7, headSha: target, baseBranch: "main", mergedById: "45" };
+
+function mergeFixture(context: TestContext, overrides: Partial<Parameters<typeof createSelfDeploy>[0]> = {}) {
+  const f = fixture(context);
+  const service = createSelfDeploy({ ...f.options, knownSecrets: () => [token], selfRepository, ...overrides })!;
+  return { ...f, service };
+}
+
+test("post-merge confirmation is a hashed HumanGate card that confirms exactly like /deploy", async context => {
+  const f = mergeFixture(context);
+  const result = await f.service.postMerge(merge);
+  assert.equal(result.offered, true);
+  if (!result.offered) return;
+  assert.equal(result.targetSha, target);
+  assert.equal(result.gateId, mergeGateId(result.id));
+  assert.equal(f.sent.length, 1);
+  const card = f.sent[0];
+  assert.equal(card.channel, channelId);
+  assert.equal(card.body.nonce, `self-deploy-merge:${result.id}`);
+  assert.equal(card.body.enforce_nonce, true);
+  assert.deepEqual(card.body.allowed_mentions, { parse: [] });
+  const rendered = JSON.stringify(card.body);
+  for (const expected of [current, target, "待更新 12 条提交", `rollout --apply --expected-sha ${target}`, "合入 #7", "45 秒",
+    `hg:${result.gateId}:confirm`, `hg:${result.gateId}:cancel`, "确认部署", "取消", "REDACTED"]) {
+    assert.ok(rendered.includes(expected), expected);
+  }
+  assert.ok(!rendered.includes(token));
+  const pending = f.state.readPending(result.id)!;
+  assert.equal(pending.origin, "merge");
+  assert.equal(pending.targetSha, target);
+  assert.equal(pending.requestedBy, "github:45");
+  assert.match(pending.gate!.payloadHash, /^[a-f0-9]{64}$/);
+  assert.equal(f.state.readPendingByGate(result.gateId)?.id, result.id);
+  // A redelivered merge webhook must not produce a second card.
+  assert.deepEqual(await f.service.postMerge(merge), { offered: false, reason: "already_offered" });
+  assert.equal(f.sent.length, 1);
+
+  const outsider = interaction(`hg:${result.gateId}:confirm`, { user: { id: "999", bot: false } });
+  await f.service.button(outsider.button);
+  assert.match(outsider.response(), /无权部署/);
+  const otherChannel = interaction(`hg:${result.gateId}:confirm`, { channelId: "99" });
+  await f.service.button(otherChannel.button);
+  assert.match(otherChannel.response(), /无权部署/);
+  // A tampered pending record cannot pass the payload hash check.
+  f.state.writePending({ ...pending, gate: { ...pending.gate!, payloadHash: "e".repeat(64) } });
+  assert.match((await click(f, `hg:${result.gateId}:confirm`)).response(), /确认无效/);
+  f.state.writePending(pending);
+  // The /deploy button path refuses merge-origin cards, and cancel simply closes the card.
+  assert.match((await click(f, `self-deploy:confirm:${result.id}`)).response(), /确认无效/);
+  const cancelled = await f.service.postMerge({ ...merge, number: 8 });
+  assert.equal(cancelled.offered, true);
+  if (!cancelled.offered) return;
+  const cancel = interaction(`hg:${cancelled.gateId}:cancel`);
+  assert.equal(await f.service.button(cancel.button), true);
+  assert.match(cancel.response(), /已取消/);
+  assert.equal(f.state.readPending(cancelled.id), undefined);
+  assert.deepEqual(f.kicked, []);
+  // Any allowlisted operator may confirm the public card; the job is identical to /deploy.
+  const operator = interaction(`hg:${result.gateId}:confirm`, { user: { id: secondaryOperator, bot: false } });
+  assert.equal(await f.service.button(operator.button), true);
+  assert.match(operator.response(), /已入队执行/);
+  assert.deepEqual(f.kicked, [helperLabel]);
+  assert.deepEqual(f.state.jobs().map(({ id, status, targetSha, currentSha, requestedBy, confirmedBy, preRestartTypecheck }) =>
+    ({ id, status, targetSha, currentSha, requestedBy, confirmedBy, preRestartTypecheck })),
+    [{ id: result.id, status: "queued", targetSha: target, currentSha: current, requestedBy: secondaryOperator, confirmedBy: secondaryOperator, preRestartTypecheck: true }]);
+  assert.equal(f.state.readPending(result.id), undefined);
+  assert.equal(await f.service.button(interaction(`hg:${"f".repeat(64)}:confirm`).button), false);
+});
+
+test("post-merge cards expire after five minutes and are never offered for unmerged or unauthorized merges", async context => {
+  const f = mergeFixture(context);
+  assert.deepEqual(await f.service.postMerge({ ...merge, repository: "fixture/other" }), { offered: false, reason: "repository_not_self" });
+  assert.deepEqual(await f.service.postMerge({ ...merge, mergedById: "999" }), { offered: false, reason: "merge_actor_not_operator" });
+  assert.deepEqual(await f.service.postMerge({ ...merge, mergedById: null }), { offered: false, reason: "merge_actor_not_operator" });
+  assert.deepEqual(await f.service.postMerge({ ...merge, mergedById: undefined }), { offered: false, reason: "merge_actor_not_operator" });
+  f.modes.unmerged = true;
+  assert.deepEqual(await f.service.postMerge(merge), { offered: false, reason: "pr_head_not_merged" });
+  f.modes.unmerged = false;
+  f.modes.counts = "0\t0";
+  assert.deepEqual(await f.service.postMerge(merge), { offered: false, reason: "not_deployable" });
+  f.modes.counts = "1\t2";
+  assert.deepEqual(await f.service.postMerge(merge), { offered: false, reason: "not_deployable" });
+  f.modes.counts = "0\t12";
+  assert.deepEqual(await f.state.pending(), []);
+  assert.deepEqual(f.sent, []);
+  assert.deepEqual(await f.service.postMerge({ ...merge, baseBranch: undefined }), { offered: false, reason: "base_branch_not_main" });
+  assert.deepEqual(await f.service.postMerge({ ...merge, baseBranch: "develop" }), { offered: false, reason: "base_branch_not_main" });
+  assert.deepEqual(await f.state.pending(), []);
+  const noSecrets = mergeFixture(context, { knownSecrets: () => undefined });
+  assert.deepEqual(await noSecrets.service.postMerge(merge), { offered: false, reason: "secrets_unavailable" });
+  const unregistered = mergeFixture(context, { selfRepository: undefined });
+  assert.deepEqual(await unregistered.service.postMerge(merge), { offered: false, reason: "repository_not_self" });
+  const offered = await f.service.postMerge(merge);
+  assert.equal(offered.offered, true);
+  if (!offered.offered) return;
+  f.advance(300_000);
+  assert.match((await click(f, `hg:${offered.gateId}:confirm`)).response(), /已过期/);
+  assert.deepEqual(f.state.jobs(), []);
+  // A failed card send withdraws the pending record so nothing can be confirmed blindly.
+  const base = fixture(context);
+  const diagnostics: string[] = [];
+  const failing = createSelfDeploy({ ...base.options, knownSecrets: () => [token], selfRepository, onError: message => diagnostics.push(message),
+    async send() { throw new Error("Discord unavailable"); } })!;
+  await assert.rejects(failing.postMerge(merge), /Discord unavailable/);
+  assert.deepEqual(base.state.pending(), []);
+  assert.deepEqual(diagnostics, ["合入后部署确认卡发送失败"]);
+});
+
+test("concurrent merge deliveries offer one card and foreign HumanGate buttons pass through untouched", async context => {
+  const f = mergeFixture(context);
+  const gate = Promise.withResolvers<void>();
+  // Hold both calls inside preflight so they race past the synchronous checks together.
+  const gitRun = f.options.gitRun!;
+  const racing = createSelfDeploy({ ...f.options, knownSecrets: () => [token], selfRepository,
+    async gitRun(cwd, args, timeout) { await gate.promise; return gitRun(cwd, args, timeout); } })!;
+  const first = racing.postMerge(merge);
+  const second = racing.postMerge(merge);
+  gate.resolve();
+  const results = await Promise.all([first, second]);
+  assert.deepEqual(results.map(result => result.offered), [true, false]);
+  assert.deepEqual(results[1], { offered: false, reason: "already_pending" });
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.state.pending().length, 1);
+  // A later call for the same PR is still deduplicated by the durable pending record.
+  assert.deepEqual(await racing.postMerge(merge), { offered: false, reason: "already_offered" });
+
+  const foreign = interaction(`hg:${"c".repeat(64)}:approve`);
+  assert.equal(await f.service.button(foreign.button), false);
+  assert.deepEqual(foreign.calls, []);
+  const foreignCancel = interaction(`hg:${mergeGateId("000000000009")}:cancel`);
+  assert.equal(await f.service.button(foreignCancel.button), false);
+  assert.deepEqual(foreignCancel.calls, []);
+  // Only a gate actually issued here receives a reply.
+  const other = createSelfDeploy({ ...f.options, knownSecrets: () => [token], selfRepository, stateDir: f.stateDir })!;
+  const offered = await other.postMerge({ ...merge, number: 9 });
+  assert.equal(offered.offered, true);
+  if (!offered.offered) return;
+  f.advance(300_000);
+  assert.match((await click(f, `hg:${offered.gateId}:confirm`)).response(), /已过期/);
+});
+
+test("two clicks on one merge card settle it once and later clicks on a settled card are answered", async context => {
+  const f = mergeFixture(context);
+  const last = (i: ReturnType<typeof interaction>) => String(i.response());
+  const offered = await f.service.postMerge(merge);
+  assert.equal(offered.offered, true);
+  if (!offered.offered) return;
+  const cancels = [interaction(`hg:${offered.gateId}:cancel`), interaction(`hg:${offered.gateId}:cancel`)];
+  assert.deepEqual(await Promise.all(cancels.map(i => f.service.button(i.button))), [true, true]);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.state.readPending(offered.id), undefined);
+  assert.deepEqual(cancels.map(last).map(text => [/已取消部署/.test(text), /正在处理/.test(text)]), [[true, false], [false, true]]);
+  for (const i of cancels) assert.equal(await f.service.button(i.button), true);
+  assert.match(last(cancels[1]!), /已使用或已取消/);
+
+  // Concurrent confirm clicks queue exactly one job and kick the helper once.
+  f.modes.counts = "0\t1";
+  const confirmed = await f.service.postMerge({ ...merge, number: 10 });
+  assert.equal(confirmed.offered, true);
+  if (!confirmed.offered) return;
+  const confirms = [interaction(`hg:${confirmed.gateId}:confirm`), interaction(`hg:${confirmed.gateId}:confirm`)];
+  assert.deepEqual(await Promise.all(confirms.map(i => f.service.button(i.button))), [true, true]);
+  assert.deepEqual(f.kicked, [helperLabel]);
+  assert.equal(f.state.jobs().length, 1);
+  assert.deepEqual(confirms.map(last).map(text => [/已入队执行/.test(text), /正在处理/.test(text)]).sort(), [[false, true], [true, false]]);
+  assert.equal(await f.service.button(confirms[0]!.button), true);
+  assert.match(last(confirms[0]!), /已使用或已取消/);
+
+  // An expired card answers both the first and the second click; foreign gates are untouched.
+  f.state.writeJob({ ...f.state.jobs()[0]!, status: "failed", error: "synthetic", finishedAt: f.now(), notified: true });
+  const expired = await f.service.postMerge({ ...merge, number: 11 });
+  assert.equal(expired.offered, true);
+  if (!expired.offered) return;
+  f.advance(300_000);
+  const late = interaction(`hg:${expired.gateId}:confirm`);
+  assert.equal(await f.service.button(late.button), true);
+  assert.match(last(late), /已过期/);
+  assert.equal(await f.service.button(late.button), true);
+  assert.match(last(late), /已过期/);
+  assert.equal(f.state.jobs().length, 1);
+  assert.equal(f.kicked.length, 1);
+  const foreign = interaction(`hg:${"e".repeat(64)}:confirm`);
+  assert.equal(await f.service.button(foreign.button), false);
+  assert.deepEqual(foreign.calls, []);
+  // Concurrent clicks on a /deploy card likewise settle once.
+  f.advance(300_000);
+  await preview(f);
+  const pendingId = f.state.pending().at(-1)!.id;
+  const clicks = [interaction(`self-deploy:confirm:${pendingId}`), interaction(`self-deploy:confirm:${pendingId}`)];
+  assert.deepEqual(await Promise.all(clicks.map(i => f.service.button(i.button))), [true, true]);
+  assert.equal(f.state.jobs().length, 2);
+  assert.ok(clicks.map(last).some(text => /正在处理/.test(text)));
 });
