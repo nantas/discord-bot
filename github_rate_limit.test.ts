@@ -641,3 +641,117 @@ test("concurrent token-await race, shorter concurrent 429, and startup mint 429 
   await openNativeGitHub(config, new AbortController().signal, startupMint429Fetcher, undefined, { now: () => now, cooldownStore: startupStore });
   assert.deepEqual(startupWire.slice(beforeRestart), []);
 });
+
+test("real EventBus with 10 due issues bounds lazy /app 503 to one round, survives restart without storm, and clears key-0 streak on recovery", async (context) => {
+  let now = 1_700_000_000_000;
+  const workflows = new Map([[repo.fullName, makeWorkflow(repo.fullName)]]);
+  const { dir, config } = setupFakeAppEnv(context, workflows);
+  const dbPath = join(dir, "bus-init-503.sqlite3");
+
+  let appMode: "503" | "429" | "ok" = "ok";
+  const appWireCalls: string[] = [];
+  const baseFake = createFakeFetcher((url) => {
+    if (url.pathname === `/repos/${repo.fullName}`) return Response.json({ id: repo.id });
+    if (url.pathname.endsWith("/issue-field-values")) return Response.json([]);
+    const match = /\/issues\/(\d+)$/.exec(url.pathname);
+    if (match) {
+      return Response.json({
+        number: Number(match[1]),
+        title: `Issue ${match[1]}`,
+        body: "",
+        state: "open",
+        labels: [],
+        type: null,
+        closed_at: null,
+        updated_at: time,
+      });
+    }
+    return new Response(null, { status: 404 });
+  }, () => now);
+
+  const wireFetcher: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.pathname === "/app") {
+      appWireCalls.push(url.pathname);
+      if (appMode === "503") return new Response(null, { status: 503 });
+      if (appMode === "429") return new Response(null, { status: 429, headers: { "retry-after": "60" } });
+    }
+    return baseFake.fetcher(input, init);
+  };
+
+  // Seed persistent cooldown + 10 due issues before opening deferred client
+  const seedStore = openPersistentCooldownStore(dbPath);
+  seedStore.set(9001, { cooldownUntil: now + 60_000, secondaryStreak: 1 });
+  seedStore.close();
+
+  const openBus = async () => {
+    const cs = openPersistentCooldownStore(dbPath);
+    const ghFetch = await openNativeGitHub(config, new AbortController().signal, wireFetcher, undefined, {
+      now: () => now,
+      cooldownStore: cs,
+    });
+    const bus = new EventBus(
+      dbPath,
+      { consumerId: "test", pull: async () => [], ack: async () => {} },
+      workflows,
+      { readObject: createGitHubObjectReader(ghFetch, undefined, true) },
+      () => now,
+    );
+    ghFetch.bindCooldownStore(bus.store.cooldownStore());
+    cs.close();
+    return { bus, ghFetch };
+  };
+
+  let { bus } = await openBus();
+  for (let n = 1; n <= 10; n++) {
+    bus.watchIssue({ repository: repo, object: { kind: "issue", number: n } });
+  }
+
+  // Cooldown expires; /app returns 503. All 10 due issues in one tick must emit at most 1 round (2 /app calls), not 20.
+  now += 61_000;
+  appMode = "503";
+  const before503 = appWireCalls.length;
+  await bus.processOnce();
+  assert.equal(appWireCalls.length - before503, 2);
+
+  // Restart during the 5s init backoff: 0 /app wire calls
+  bus.close();
+  now += 1_000;
+  ({ bus } = await openBus());
+  await bus.processOnce();
+  assert.equal(appWireCalls.length - before503, 2);
+
+  // Advance past 5s backoff and recover: all 10 issues succeed
+  now += 5_000;
+  appMode = "ok";
+  await bus.processOnce();
+  assert.equal(bus.store.dueIssues(now).length, 0);
+  bus.close();
+
+  // Part 2: startup /app 429 clears key-0 streak after successful init + GET, so next-day 429 stays 60s (not 120s)
+  const dayDbPath = join(dir, "key0-reset.sqlite3");
+  const dayStore = openPersistentCooldownStore(dayDbPath);
+  context.after(() => dayStore.close());
+  appMode = "429";
+  await assert.rejects(
+    openNativeGitHub(config, new AbortController().signal, wireFetcher, undefined, { now: () => now, cooldownStore: dayStore }),
+    /GitHub App 身份验证失败/,
+  );
+  assert.deepEqual(dayStore.get(0), { cooldownUntil: now + 60_000, secondaryStreak: 1 });
+
+  now += 60_000;
+  appMode = "ok";
+  const ghRecovered = await openNativeGitHub(config, new AbortController().signal, wireFetcher, undefined, { now: () => now, cooldownStore: dayStore });
+  const okGet = await ghRecovered(`https://api.github.com/repos/${repo.fullName}/issues/1`);
+  assert.equal(okGet.status, 200);
+  assert.equal(dayStore.get(0), undefined);
+
+  // Next day independent /app 429 Retry-After: 60 must be 60s (streak=1), not 120s
+  now += 86_400_000;
+  appMode = "429";
+  await assert.rejects(
+    openNativeGitHub(config, new AbortController().signal, wireFetcher, undefined, { now: () => now, cooldownStore: dayStore }),
+    /GitHub App 身份验证失败/,
+  );
+  assert.deepEqual(dayStore.get(0), { cooldownUntil: now + 60_000, secondaryStreak: 1 });
+});

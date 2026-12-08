@@ -243,47 +243,68 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
 
   let initialized = false;
   let initializing: Promise<void> | undefined;
-  async function ensureInitialized() {
+  async function ensureInitialized(lazy = false) {
     if (initialized) return;
     initializing ??= (async () => {
-      await Promise.all(registered.map(async (app) => {
-        try {
-          const identity = await appRequest(fetcher, app, "/app", signal, undefined, (r) => recordAppRateLimit(0, r));
-          if (identity?.id === app.id && identity.slug === app.slug) return;
-        } catch {
-          // Keep transport and authentication errors out of startup diagnostics.
-        }
-        throw new Error("GitHub App 身份验证失败");
-      }));
-
-      for (const repo of config.workflows.keys()) {
-        const [executionInstallation, reviewInstallation] = await Promise.all([executionApp, reviewApp].map(async (app) => {
+      const initEpochBefore = cooldownEpochs.get(0) ?? 0;
+      const nowAtInit = now();
+      const activeInitCooldown = Math.max(getCooldown(0)?.cooldownUntil ?? 0, cooldownStore?.active?.(nowAtInit)?.cooldownUntil ?? 0);
+      if (nowAtInit < activeInitCooldown) {
+        throw new Error("GitHub App 冷却中");
+      }
+      try {
+        await Promise.all(registered.map(async (app) => {
           try {
-            const installation = await appRequest(fetcher, app, `/repos/${repo}/installation`, signal, undefined, (r) => recordAppRateLimit(0, r));
-            if (installation?.app_id === app.id && isId(installation.id) && installation.suspended_at === null) {
-              return { id: installation.id, app, repository: repo };
-            }
+            const identity = await appRequest(fetcher, app, "/app", signal, undefined, (r) => recordAppRateLimit(0, r));
+            if (identity?.id === app.id && identity.slug === app.slug) return;
           } catch {
-            // The failed response can contain credentials or API request details.
+            // Keep transport and authentication errors out of startup diagnostics.
           }
-          throw new Error("GitHub App 未在配置仓库中有效安装");
+          throw new Error("GitHub App 身份验证失败");
         }));
-        if (executionInstallation.id === reviewInstallation.id) throw new Error("执行与审查的 GitHub App 安装必须相互独立");
-        installations.set(repo.toLowerCase(), executionInstallation);
-      }
 
-      // Fail startup before Discord can report readiness if the installation lacks read permissions.
-      for (const [repo, installation] of installations) {
-        await mintAndCache(repo, installation);
+        for (const repo of config.workflows.keys()) {
+          const [executionInstallation, reviewInstallation] = await Promise.all([executionApp, reviewApp].map(async (app) => {
+            try {
+              const installation = await appRequest(fetcher, app, `/repos/${repo}/installation`, signal, undefined, (r) => recordAppRateLimit(0, r));
+              if (installation?.app_id === app.id && isId(installation.id) && installation.suspended_at === null) {
+                return { id: installation.id, app, repository: repo };
+              }
+            } catch {
+              // The failed response can contain credentials or API request details.
+            }
+            throw new Error("GitHub App 未在配置仓库中有效安装");
+          }));
+          if (executionInstallation.id === reviewInstallation.id) throw new Error("执行与审查的 GitHub App 安装必须相互独立");
+          installations.set(repo.toLowerCase(), executionInstallation);
+        }
+
+        // Fail startup before Discord can report readiness if the installation lacks read permissions.
+        for (const [repo, installation] of installations) {
+          await mintAndCache(repo, installation);
+        }
+        if ((cooldownEpochs.get(0) ?? 0) === initEpochBefore) clearCooldown(0);
+        initialized = true;
+      } catch (error) {
+        if (lazy) {
+          const currentNow = now();
+          const activeAny = Math.max(getCooldown(0)?.cooldownUntil ?? 0, cooldownStore?.active?.(currentNow)?.cooldownUntil ?? 0);
+          if (currentNow >= activeAny) {
+            const existing0 = getCooldown(0);
+            const nextStreak = (existing0?.secondaryStreak ?? 0) + 1;
+            const backoffMs = Math.min(300_000, 5_000 * 2 ** Math.min(nextStreak - 1, 6));
+            setCooldown(0, { cooldownUntil: currentNow + backoffMs, secondaryStreak: nextStreak });
+          }
+        }
+        throw error;
       }
-      initialized = true;
     })().finally(() => { initializing = undefined; });
     return initializing;
   }
 
   const startupCooldown = cooldownStore?.active?.(now());
   if (!startupCooldown || now() >= startupCooldown.cooldownUntil) {
-    await ensureInitialized();
+    await ensureInitialized(false);
   }
 
   const configuredRepos = new Set([...config.workflows.keys()].map((repo) => repo.toLowerCase()));
@@ -299,11 +320,11 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     requestSignal?.throwIfAborted();
     const currentNow = now();
     if (!initialized) {
-      const deferredCooldown = cooldownStore?.active?.(currentNow);
-      if (deferredCooldown && currentNow < deferredCooldown.cooldownUntil) {
-        return cooldownResponse(deferredCooldown.cooldownUntil, currentNow);
+      const deferredUntil = Math.max(getCooldown(0)?.cooldownUntil ?? 0, cooldownStore?.active?.(currentNow)?.cooldownUntil ?? 0);
+      if (currentNow < deferredUntil) {
+        return cooldownResponse(deferredUntil, currentNow);
       }
-      await ensureInitialized();
+      await ensureInitialized(true);
     }
     const installation = installations.get(repo);
     if (!installation) throw new Error("GitHub 请求超出已验证的只读仓库范围");
