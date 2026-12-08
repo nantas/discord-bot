@@ -232,9 +232,19 @@ export function routeEventV2(
       ?? workflow.routing.pullRequest?.[pointer.event]
       ?? workflow.routing.defaultRoute;
   }
-  const eventKey = state && pointer.object.kind !== "repository"
-    ? eventIdentity(pointer, state, 0).eventKey
-    : stableKey("v2", repository, target, pointer.event, action, pointer.commentId ?? pointer.reviewId ?? pointer.updatedAt ?? pointer.deliveryId);
+  let semanticPart: string | null = null;
+  if (pointer.commentId) {
+    semanticPart = `comment:${pointer.commentId}:${action === "edited" ? pointer.updatedAt ?? "" : ""}`;
+  } else if (pointer.reviewId) {
+    semanticPart = `review:${pointer.reviewId}:${action === "edited" ? pointer.updatedAt ?? "" : ""}`;
+  } else if (state?.kind === "issue") {
+    semanticPart = `issue:${issueFingerprint(state)}:${pointer.updatedAt ?? state.updatedAt}`;
+  } else if (state?.kind === "pull_request") {
+    semanticPart = `pr:${stableKey(state.headSha, state.state, state.draft, state.merged, state.closedAt)}:${pointer.updatedAt ?? state.updatedAt}`;
+  } else {
+    semanticPart = `raw:${pointer.updatedAt ?? pointer.deliveryId}`;
+  }
+  const eventKey = stableKey("v2", repository, target, pointer.event, action, semanticPart);
   return {
     route,
     eventKey,

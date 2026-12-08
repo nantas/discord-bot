@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   configure,
+  defineDoc,
   defineDocFamily,
   defineExtension,
   defineSignal,
@@ -102,6 +103,15 @@ const ScopeSessionDoc = defineDocFamily<{ id: ConversationId | null }, null>({
   checkpointWhen: () => true,
 });
 
+const ConversationScopeDoc = defineDocFamily<{ scopeId: string | null }, null>({
+  kind: "v2.conversation-scope",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ scopeId: null }),
+  checkpointWhen: () => true,
+});
+
 export interface GitHubReadPort {
   readObject(input: { repository: string; kind: "issue" | "pull_request"; number: number }): Promise<unknown>;
   listObjects?(input: { repository: string; kind: "issue" | "pull_request" }): Promise<unknown[]>;
@@ -161,7 +171,7 @@ export interface SemanticToolHostDeps {
   worktrees: WorktreeProviderPort;
   registryContext: (repository: string) => Promise<RepoInstructionContext>;
   presentGate: (request: HumanGateRequest) => Promise<void>;
-  revalidateApplyChange?: (input: RevalidationInput) => Promise<RevalidationResult>;
+  revalidateApplyChange: (input: RevalidationInput) => Promise<RevalidationResult>;
   herdrInventory?: () => Promise<LocalInventoryResult> | LocalInventoryResult;
   healthCheck?: () => Promise<Record<string, unknown>> | Record<string, unknown>;
   onQueueCleanup?: (work: WorkIndexRecord, reason: string) => void | Promise<void>;
@@ -177,7 +187,82 @@ interface PendingGateEntry {
   workId: string;
   taskId: TaskId;
   payloadHash: string;
+  expectedSha: string | null;
   entry: HumanGateEntry;
+}
+
+export function createLiveGitHubApplyRevalidator(deps: {
+  githubRead: GitHubReadPort;
+  serviceIdentity: ServiceIdentity;
+  isActorAuthorized?: (actorId: string, work: WorkIndexRecord) => Promise<boolean> | boolean;
+  requiredIssueStage?: string;
+}): (input: RevalidationInput) => Promise<RevalidationResult> {
+  return async (input: RevalidationInput): Promise<RevalidationResult> => {
+    if (!input.actorId || !input.actorId.trim()) {
+      return { ok: false, reason: "missing_actor_identity" };
+    }
+    if (deps.isActorAuthorized) {
+      const authorized = await deps.isActorAuthorized(input.actorId, input.work);
+      if (!authorized) return { ok: false, reason: "actor_authorization_revoked" };
+    }
+    const target = input.targetRef ?? input.work.target;
+    if (input.work.target && target && target !== input.work.target) {
+      return { ok: false, reason: "target_mismatch" };
+    }
+    if (input.draftHash) {
+      const draftRaw = typeof input.payload.draft === "string"
+        ? input.payload.draft
+        : typeof input.payload.body === "string"
+          ? input.payload.body
+          : JSON.stringify(input.payload);
+      const actualDraftHash = canonicalPayloadSummary("draft", draftRaw);
+      if (input.draftHash !== actualDraftHash && input.draftHash !== String(input.payload.draftHash ?? "")) {
+        return { ok: false, reason: "draft_hash_mismatch" };
+      }
+    }
+    if (!target) {
+      if (input.expectedSha || input.expectedVersion) {
+        return { ok: false, reason: "missing_target_for_version_check" };
+      }
+      return { ok: true };
+    }
+    const issueMatch = /^issue#(\d+)$/i.exec(target);
+    const prMatch = /^pr#(\d+)$/i.exec(target);
+    if (!issueMatch && !prMatch) {
+      return { ok: false, reason: "invalid_target_ref" };
+    }
+    const kind = issueMatch ? "issue" : "pull_request";
+    const number = Number((issueMatch ?? prMatch)![1]);
+    let live: Record<string, unknown> | null | undefined;
+    try {
+      live = (await deps.githubRead.readObject({
+        repository: input.work.repository,
+        kind,
+        number,
+      })) as Record<string, unknown> | null | undefined;
+    } catch {
+      return { ok: false, reason: "live_github_read_failed" };
+    }
+    if (!live || typeof live !== "object") {
+      return { ok: false, reason: "live_target_not_found" };
+    }
+    if (live.state === "closed" && input.intent !== "reopen_issue") {
+      return { ok: false, reason: "live_target_closed" };
+    }
+    if (input.expectedSha && live.headSha !== input.expectedSha) {
+      return { ok: false, reason: "sha_mismatch" };
+    }
+    if (input.expectedVersion && live.updatedAt !== input.expectedVersion && live.version !== input.expectedVersion) {
+      return { ok: false, reason: "version_mismatch" };
+    }
+    if (kind === "issue" && deps.requiredIssueStage) {
+      const stage = typeof live.stage === "string" ? live.stage : null;
+      if (stage !== deps.requiredIssueStage) {
+        return { ok: false, reason: "stage_authorization_revoked" };
+      }
+    }
+    return { ok: true };
+  };
 }
 
 interface FollowUpWaiter {
@@ -355,6 +440,22 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     }),
   ];
 
+  async function resolveCallerScopeId(
+    api: { conversationId: ConversationId; commit<T>(fn: (tx: import("@earendil-works/pi-durable").Tx) => Promise<T> | T, ctx: Context): Promise<T> },
+    context: Context,
+    defaultScopeId?: string,
+  ): Promise<string | undefined> {
+    const cached = scopeByConversation.get(api.conversationId);
+    if (cached) return cached;
+    if (defaultScopeId) return defaultScopeId;
+    const persisted = await api.commit(async (tx) => (await tx.doc(ConversationScopeDoc, `conv:${api.conversationId}`, null)).scopeId, context);
+    if (persisted) {
+      scopeByConversation.set(api.conversationId, persisted);
+      return persisted;
+    }
+    return undefined;
+  }
+
   function makeInspectTool(defaultScopeId?: string): ToolRegistration {
     return defineTool({
       name: "inspect",
@@ -374,8 +475,8 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       }),
       replay: "safe",
       callers: ["model"],
-      async execute(args, api) {
-        const callerScopeId = scopeByConversation.get(api.conversationId) ?? defaultScopeId;
+      async execute(args, api, context) {
+        const callerScopeId = await resolveCallerScopeId(api, context, defaultScopeId);
         const childWork = getWorkIndexByChild(deps.store, String(api.conversationId));
         switch (args.query) {
           case "work": {
@@ -403,13 +504,37 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
             return toolJson({ works });
           }
           case "terminals": {
-            const inventory = deps.herdrInventory
+            const inventory = (deps.herdrInventory
               ? await deps.herdrInventory()
-              : listLocalHerdrInventory(() => { throw new Error("herdr_runner_unavailable"); });
+              : listLocalHerdrInventory(() => { throw new Error("herdr_runner_unavailable"); })) as LocalInventoryResult;
+            const effectiveScope = callerScopeId ?? childWork?.discordScopeId;
+            if (inventory !== "unknown" && effectiveScope) {
+              const visibleWorkIds = new Set(listWorksForScope(deps.store, effectiveScope).map((w) => w.workId));
+              const visibleRoots = new Set(
+                [...worktreeRootsByChild.entries()]
+                  .filter(([cid]) => {
+                    const w = getWorkIndexByChild(deps.store, cid);
+                    return w && w.discordScopeId === effectiveScope;
+                  })
+                  .map(([, path]) => path),
+              );
+              const filteredTerminals = inventory.terminals.filter((term) => {
+                if (term.cwd && visibleRoots.has(term.cwd)) return true;
+                if (term.name && visibleWorkIds.has(term.name)) return true;
+                return false;
+              });
+              return toolJson({ ...inventory, terminals: filteredTerminals });
+            }
             return toolJson(inventory);
           }
           case "worktrees": {
             const list = (await deps.worktrees.list?.()) ?? [];
+            const effectiveScope = callerScopeId ?? childWork?.discordScopeId;
+            if (effectiveScope) {
+              const visibleWorkIds = new Set(listWorksForScope(deps.store, effectiveScope).map((w) => w.workId));
+              const filtered = list.filter((wt) => wt.workId && visibleWorkIds.has(wt.workId));
+              return toolJson({ worktrees: filtered });
+            }
             return toolJson({ worktrees: list });
           }
           case "health": {
@@ -458,11 +583,14 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
         const repository = args.repository.toLowerCase();
         const target = args.target ?? null;
         const wKey = workKey(repository, target, args.objective);
-        const discordScopeId = scopeByConversation.get(api.conversationId) ?? defaultScopeId ?? String(api.conversationId);
+        const discordScopeId = (await resolveCallerScopeId(api, context, defaultScopeId)) ?? String(api.conversationId);
 
         return locks.withWorkLock(wKey, async () => {
           const existing = deps.store.getWorkIndex(wKey);
           if (existing) {
+            if (existing.discordScopeId !== discordScopeId) {
+              return toolJson({ error: "scope_isolation_violation" }, true);
+            }
             if (existing.disposition !== null) {
               return toolJson({ outcome: "ignored_terminal", workId: existing.workId, disposition: existing.disposition });
             }
@@ -546,7 +674,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       replay: "safe",
       callers: ["model"],
       async execute(args, api, context) {
-        const callerScopeId = scopeByConversation.get(api.conversationId) ?? defaultScopeId;
+        const callerScopeId = await resolveCallerScopeId(api, context, defaultScopeId);
         return locks.withWorkLock(args.workId, async () => {
           const work = deps.store.getWorkIndex(args.workId);
           if (!work) return toolJson({ error: "work_not_found" }, true);
@@ -631,7 +759,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       replay: "safe",
       callers: ["model"],
       async execute(args, api, context) {
-        const callerScopeId = scopeByConversation.get(api.conversationId) ?? defaultScopeId;
+        const callerScopeId = await resolveCallerScopeId(api, context, defaultScopeId);
         const work = deps.store.getWorkIndex(args.workId);
         if (work && callerScopeId && work.discordScopeId !== callerScopeId) {
           return toolJson({ error: "scope_isolation_violation" }, true);
@@ -728,6 +856,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
         workId,
         taskId: api.taskId,
         payloadHash,
+        expectedSha: null,
         entry: "ask_operator",
       });
       await deps.presentGate({
@@ -783,12 +912,33 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
 
       const gateId = stableKey("apply_change", work.workId, api.callId);
       const sig = await api.readSignal(HumanGateSignal, gateId, context);
-      const actorId = sig?.kind === "value" ? sig.value.actorId : deps.serviceIdentity.actorId;
-      const targetRef = args.targetRef ?? work.target;
+      if (sig?.kind !== "value") {
+        return toolJson({ error: "gate_approval_missing" }, true);
+      }
+      if (sig.value.optionId !== "approve") {
+        return toolJson({ error: "gate_rejected", optionId: sig.value.optionId }, true);
+      }
+      if (args.expectedSha && sig.value.sha !== args.expectedSha) {
+        return toolJson({ error: "gate_sha_mismatch" }, true);
+      }
+      if (typeof deps.revalidateApplyChange !== "function") {
+        return toolJson({ error: "revalidation_unavailable" }, true);
+      }
 
-      if (deps.revalidateApplyChange) {
+      const actorId = sig.value.actorId;
+      const targetRef = args.targetRef ?? work.target;
+      const effectId = stableKey("effect", work.workId, api.callId);
+
+      // B5: Serialize outbound write critical section under the SAME per-work lock as stop_work.
+      return locks.withWorkLock(work.workId, async () => {
+        const freshWork = deps.store.getWorkIndex(work.workId);
+        if (!freshWork) return toolJson({ error: "work_index_not_found" }, true);
+        if (freshWork.disposition !== null) {
+          return toolJson({ outcome: "ignored_terminal", disposition: freshWork.disposition }, true);
+        }
+
         const reval = await deps.revalidateApplyChange({
-          work,
+          work: freshWork,
           intent: args.intent,
           actorId,
           targetRef,
@@ -800,48 +950,47 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
         if (!reval.ok) {
           return toolJson({ error: "revalidation_failed", reason: reval.reason }, true);
         }
-      }
 
-      const effectId = stableKey("effect", work.workId, api.callId);
-      deps.store.beginWorkEffect({
-        effectId,
-        workId: work.workId,
-        intent: args.intent,
-        canonicalPayloadSummary: canonicalPayloadSummary(args.intent, args.payload),
-        approvalRef: gateId,
-      });
-
-      const { claimed, effect } = deps.store.markWorkEffectUnknown(effectId);
-      if (effect.settlement === "receipt") {
-        return toolJson({ status: "receipt", effectId, remoteReceipt: effect.remoteReceipt });
-      }
-      if (!claimed && effect.settlement === "unknown") {
-        if (deps.github.write.reconcile) {
-          const reconciled = await deps.github.write.reconcile(effect);
-          if (reconciled.status === "found") {
-            const saved = deps.store.recordWorkEffectReceipt(effectId, reconciled.remoteReceipt);
-            return toolJson({ status: "receipt", effectId, remoteReceipt: saved.remoteReceipt });
-          }
-        }
-        return toolJson({
-          status: "unknown",
+        deps.store.beginWorkEffect({
           effectId,
-          message: "External write status is unknown; reconciliation required without resending.",
-        }, true);
-      }
+          workId: freshWork.workId,
+          intent: args.intent,
+          canonicalPayloadSummary: canonicalPayloadSummary(args.intent, args.payload),
+          approvalRef: gateId,
+        });
 
-      const remoteReceipt = await deps.github.write.write({
-        work,
-        intent: args.intent,
-        payload: args.payload as Record<string, unknown>,
-        actorId,
-        serviceIdentity: deps.serviceIdentity,
-        sha: args.expectedSha ?? null,
-        draftHash: args.draftHash ?? null,
-        expectedVersion: args.expectedVersion ?? null,
+        const { claimed, effect } = deps.store.markWorkEffectUnknown(effectId);
+        if (effect.settlement === "receipt") {
+          return toolJson({ status: "receipt", effectId, remoteReceipt: effect.remoteReceipt });
+        }
+        if (!claimed && effect.settlement === "unknown") {
+          if (deps.github.write.reconcile) {
+            const reconciled = await deps.github.write.reconcile(effect);
+            if (reconciled.status === "found") {
+              const saved = deps.store.recordWorkEffectReceipt(effectId, reconciled.remoteReceipt);
+              return toolJson({ status: "receipt", effectId, remoteReceipt: saved.remoteReceipt });
+            }
+          }
+          return toolJson({
+            status: "unknown",
+            effectId,
+            message: "External write status is unknown; reconciliation required without resending.",
+          }, true);
+        }
+
+        const remoteReceipt = await deps.github.write.write({
+          work: freshWork,
+          intent: args.intent,
+          payload: args.payload as Record<string, unknown>,
+          actorId,
+          serviceIdentity: deps.serviceIdentity,
+          sha: args.expectedSha ?? null,
+          draftHash: args.draftHash ?? null,
+          expectedVersion: args.expectedVersion ?? null,
+        });
+        const saved = deps.store.recordWorkEffectReceipt(effectId, remoteReceipt);
+        return toolJson({ status: "receipt", effectId, remoteReceipt: saved.remoteReceipt });
       });
-      const saved = deps.store.recordWorkEffectReceipt(effectId, remoteReceipt);
-      return toolJson({ status: "receipt", effectId, remoteReceipt: saved.remoteReceipt });
     },
     async cancel(_args, api) {
       const work = getWorkIndexByChild(deps.store, String(api.conversationId));
@@ -861,7 +1010,14 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
 
       const args = (call.arguments ?? {}) as Record<string, unknown>;
       const gateId = stableKey("apply_change", work.workId, call.id);
-      const verbatim = buildVerbatim(args);
+      const expectedSha = typeof args.expectedSha === "string" ? args.expectedSha : null;
+      const verbatim = buildVerbatim({
+        ...args,
+        options: [
+          { id: "approve", label: "Approve" },
+          { id: "reject", label: "Reject" },
+        ],
+      });
       const payloadHash = gatePayloadHash(verbatim);
 
       const sig = await api.readSignal(HumanGateSignal, gateId, context);
@@ -871,6 +1027,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
           workId: work.workId,
           taskId: api.taskId,
           payloadHash,
+          expectedSha,
           entry: "apply_change",
         });
         await deps.presentGate({
@@ -900,20 +1057,27 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       if (sig.value.payloadHash !== payloadHash) {
         return { block: "gate_payload_hash_mismatch" };
       }
-      if (deps.revalidateApplyChange) {
-        const reval = await deps.revalidateApplyChange({
-          work,
-          intent: typeof args.intent === "string" ? args.intent : "",
-          actorId: sig.value.actorId,
-          targetRef: typeof args.targetRef === "string" ? args.targetRef : work.target,
-          expectedVersion: typeof args.expectedVersion === "string" ? args.expectedVersion : null,
-          expectedSha: typeof args.expectedSha === "string" ? args.expectedSha : null,
-          draftHash: typeof args.draftHash === "string" ? args.draftHash : null,
-          payload: (args.payload && typeof args.payload === "object" ? args.payload : {}) as Record<string, unknown>,
-        });
-        if (!reval.ok) {
-          return { block: `revalidation_failed:${reval.reason}` };
-        }
+      if (sig.value.optionId !== "approve") {
+        return { block: `gate_rejected:${sig.value.optionId ?? "missing_option"}` };
+      }
+      if (expectedSha !== null && sig.value.sha !== expectedSha) {
+        return { block: "gate_sha_mismatch" };
+      }
+      if (typeof deps.revalidateApplyChange !== "function") {
+        return { block: "revalidation_unavailable" };
+      }
+      const reval = await deps.revalidateApplyChange({
+        work,
+        intent: typeof args.intent === "string" ? args.intent : "",
+        actorId: sig.value.actorId,
+        targetRef: typeof args.targetRef === "string" ? args.targetRef : work.target,
+        expectedVersion: typeof args.expectedVersion === "string" ? args.expectedVersion : null,
+        expectedSha,
+        draftHash: typeof args.draftHash === "string" ? args.draftHash : null,
+        payload: (args.payload && typeof args.payload === "object" ? args.payload : {}) as Record<string, unknown>,
+      });
+      if (!reval.ok) {
+        return { block: `revalidation_failed:${reval.reason}` };
       }
       return {};
     },
@@ -941,7 +1105,6 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     return base;
   }
 
-  const cachedScopeExt = new Map<string, Extension>();
   const defaultScopeExtension = defineExtension({
     name: "v2.scope",
     tools: scopeTools(),
@@ -957,17 +1120,8 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     hooks: [applyChangeBeforeToolHook],
   });
 
-  function scopeExtension(scopeId?: string): Extension {
-    if (!scopeId) return defaultScopeExtension;
-    let ext = cachedScopeExt.get(scopeId);
-    if (!ext) {
-      ext = defineExtension({
-        name: `v2.scope.${scopeId}`,
-        tools: scopeTools(scopeId),
-      });
-      cachedScopeExt.set(scopeId, ext);
-    }
-    return ext;
+  function scopeExtension(_scopeId?: string): Extension {
+    return defaultScopeExtension;
   }
 
   function childExtension(capability: "read" | "write"): Extension {
@@ -981,23 +1135,27 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
   ): Promise<ConversationId> {
     const root = await deps.harness.root(ctx);
     const instructions = buildScopeInstructions(scopeId, visibleRepositories);
-    const tools = scopeTools(scopeId);
+    const tools = defaultScopeExtension.tools ?? scopeTools();
     const id = await root.commit(async (tx) => {
       const doc = await tx.doc(ScopeSessionDoc, `scope:${scopeId}`, null);
       if (doc.id) {
+        const scopeMeta = await tx.doc(ConversationScopeDoc, `conv:${doc.id}`, null);
+        scopeMeta.scopeId = scopeId;
         await configure(tx, doc.id, {
           model: deps.models.scope,
           instructions,
-          extensions: [scopeExtension(scopeId)],
+          extensions: [defaultScopeExtension],
           tools,
         });
         return doc.id;
       }
       const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
+      const scopeMeta = await tx.doc(ConversationScopeDoc, `conv:${created.id}`, null);
+      scopeMeta.scopeId = scopeId;
       await configure(tx, created.id, {
         model: deps.models.scope,
         instructions,
-        extensions: [scopeExtension(scopeId)],
+        extensions: [defaultScopeExtension],
         tools,
       });
       doc.id = created.id;
@@ -1015,9 +1173,18 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     openScopeConversation,
 
     async submitEvent(input: SubmitEventInput, ctx: Context = BACKGROUND_CONTEXT): Promise<SubmitEventOutcome> {
-      const expectedIdentity = input.serviceIdentity ?? deps.serviceIdentity;
-      if (input.triggerKind === "automatic" && input.actorId && input.actorId !== expectedIdentity.actorId) {
-        return "rejected_identity";
+      const expectedIdentity = deps.serviceIdentity;
+      if (input.triggerKind === "automatic") {
+        if (
+          input.serviceIdentity
+          && (input.serviceIdentity.actorId !== expectedIdentity.actorId
+            || input.serviceIdentity.githubApp !== expectedIdentity.githubApp)
+        ) {
+          return "rejected_identity";
+        }
+        if (input.actorId && input.actorId !== expectedIdentity.actorId) {
+          return "rejected_identity";
+        }
       }
       const effectiveActorId = input.triggerKind === "automatic"
         ? expectedIdentity.actorId
@@ -1107,6 +1274,12 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       const gate = pendingGates.get(reply.gateId);
       if (!gate) return "not_found";
       if (reply.payloadHash !== gate.payloadHash) return "invalid";
+      if (gate.entry === "apply_change") {
+        if (reply.optionId !== "approve" && reply.optionId !== "reject") return "invalid";
+        if (gate.expectedSha !== null && reply.optionId === "approve" && reply.sha !== gate.expectedSha) {
+          return "invalid";
+        }
+      }
 
       return locks.withWorkLock(gate.workId, async () => {
         const work = deps.store.getWorkIndex(gate.workId);

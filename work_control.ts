@@ -61,7 +61,7 @@ export type StopOutcome =
   }
   | {
     outcome: "reconcile_required";
-    disposition: "stopped";
+    disposition: WorkTerminalDisposition;
     unknownEffectIds: readonly string[];
     localHandlesReaped: false;
     recoveryApprovalsCreated: 0;
@@ -225,15 +225,16 @@ export async function stopWorkControl(
 
     if (input.disposition === "stopped") {
       await deps.onQueueCleanup?.(updated, input.reason);
-      if (unknownEffectIds.length > 0) {
-        return {
-          outcome: "reconcile_required",
-          disposition: "stopped",
-          unknownEffectIds,
-          localHandlesReaped: false,
-          recoveryApprovalsCreated: 0,
-        };
-      }
+    }
+
+    if (unknownEffectIds.length > 0) {
+      return {
+        outcome: "reconcile_required",
+        disposition: input.disposition,
+        unknownEffectIds,
+        localHandlesReaped: false,
+        recoveryApprovalsCreated: 0,
+      };
     }
 
     return {

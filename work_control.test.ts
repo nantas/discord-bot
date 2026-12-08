@@ -208,6 +208,36 @@ test("stopWorkControl(stopped) returns reconcile_required when an effect is alre
   assert.equal(store.getEffect("eff-unknown-1")?.settlement, "receipt");
   assert.equal(store.getEffect("eff-unknown-2")?.settlement, "unknown");
   assert.equal(listOpenOrUnknownEffects(store, wId).length, 1);
+
+  // B8: handed_off with an unknown effect also returns reconcile_required (never hiding unknown)
+  const wHandoff = workKey("owner/repo", "pr#6", "handoff-unknown");
+  store.registerWorkIndex({
+    workId: wHandoff,
+    repository: "owner/repo",
+    target: "pr#6",
+    anchorTaskId: "task-3",
+    childConversationId: "4",
+    discordScopeId: "channel:100",
+  });
+  store.beginWorkEffect({
+    effectId: "eff-handoff-unknown",
+    workId: wHandoff,
+    intent: "create_pr",
+    canonicalPayloadSummary: '{"intent":"create_pr"}',
+  });
+  store.markWorkEffectUnknown("eff-handoff-unknown");
+  const handoffResult = await stopWorkControl({
+    store,
+    locks,
+    abortConversation: async () => {},
+  }, { workId: wHandoff, disposition: "handed_off", reason: "operator takeover", ctx: BACKGROUND_CONTEXT });
+  assert.equal(handoffResult.outcome, "reconcile_required");
+  if (handoffResult.outcome === "reconcile_required") {
+    assert.equal(handoffResult.disposition, "handed_off");
+    assert.deepEqual(handoffResult.unknownEffectIds, ["eff-handoff-unknown"]);
+    assert.equal(handoffResult.localHandlesReaped, false);
+    assert.equal(handoffResult.recoveryApprovalsCreated, 0);
+  }
 });
 
 test("v2 workflow config, notice/agent routing, and role prompt rendering", async (t) => {
@@ -258,6 +288,15 @@ test("v2 workflow config, notice/agent routing, and role prompt rendering", asyn
     updatedAt: "2026-12-08T12:00:00.000Z",
   });
   assert.equal(draftDecision.route, "notice");
+  assert.notEqual(readyDecision.eventKey, draftDecision.eventKey, "distinct stage transitions must produce distinct eventKeys");
+  const redeliveryDecision = routeEventV2(wf, { ...issueReadyPointer, deliveryId: "del-redelivery" }, {
+    kind: "issue",
+    state: "open",
+    labels: ["type:work-package"],
+    stage: "ready",
+    updatedAt: "2026-12-08T12:00:00.000Z",
+  });
+  assert.equal(redeliveryDecision.eventKey, readyDecision.eventKey, "semantic redeliveries must dedupe to the same eventKey");
 
   // EventBus v2 routing: notice does not wake LLM, agent routes with serviceIdentity
   const dir = mkdtempSync(join(tmpdir(), "w2-bus-"));

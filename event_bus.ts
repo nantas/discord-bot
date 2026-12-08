@@ -571,10 +571,12 @@ export class EventBus {
     if (!workflow) {
       const v2Workflow = this.v2Workflow(ref);
       if (v2Workflow) {
-        const state = this.ports.readObjectV2 ? await this.ports.readObjectV2(ref, v2Workflow, signal) : undefined;
-        if (state && isStale(pointer, state)) return this.store.finish(row, "stale", "stale");
+        if (!this.ports.readObjectV2) throw new Error("v2_read_object_unavailable");
+        if (!this.ports.routeV2) throw new Error("v2_route_unavailable");
+        const state = await this.ports.readObjectV2(ref, v2Workflow, signal);
+        if (isStale(pointer, state)) return this.store.finish(row, "stale", "stale");
         const decision = routeEventV2(v2Workflow, pointer, state);
-        await this.ports.routeV2?.({ ...decision, pointer, workflow: v2Workflow, state }, signal);
+        await this.ports.routeV2({ ...decision, pointer, workflow: v2Workflow, state }, signal);
         const storedEvent: StoredInboxEvent = {
           deliveryId: pointer.deliveryId,
           eventKey: decision.eventKey,
@@ -582,7 +584,7 @@ export class EventBus {
           action: pointer.action ?? "received",
         };
         this.store.atomic(() => {
-          this.ports.onObjectEvent?.(pointer, ref, state?.title, state?.state);
+          this.ports.onObjectEvent?.(pointer, ref, state.title, state.state);
           this.store.finish(row, "processed", "unsubscribed", storedEvent, state);
         });
         return;
