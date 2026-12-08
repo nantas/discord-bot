@@ -930,8 +930,8 @@ export function approvalBadge(decision: ApprovalDecision) {
 
 export function parseHumanGateButton(id: string): { gateId: string; optionId: string } | undefined {
   if (id.length > 100) return;
-  const match = /^gate:choice:([a-f0-9]{64}):([A-Za-z0-9_-]{1,32})$/.exec(id);
-  if (!match || `gate:choice:${match[1]}:${match[2]}` !== id) return;
+  const match = /^hg:([a-f0-9]{64}):([A-Za-z0-9_-]{1,32})(?![\s\S])/.exec(id);
+  if (!match) return;
   return { gateId: match[1], optionId: match[2] };
 }
 
@@ -954,15 +954,28 @@ export function renderHumanGatePayload({ request, webPort }: Pick<PreparedHumanG
   };
 }
 
-export function handleHumanGateButtonInteraction(interaction: { customId: string; user: { id: string; bot: boolean } },
-  request: HumanGateRequest, authorizedActorIds: readonly string[], presented: Pick<HumanGateReply, "payloadHash" | "sha">): HumanGateReply | undefined {
+export interface HumanGatePresentationReceipt extends Pick<HumanGateReply, "gateId" | "payloadHash" | "sha"> {
+  messageId: string;
+  attachmentText?: string | null;
+  active: boolean;
+  settled?: boolean;
+}
+
+export function handleHumanGateButtonInteraction(interaction: { customId: string; messageId?: string; user: { id: string; bot: boolean } },
+  request: HumanGateRequest, authorizedActorIds: readonly string[], presented: HumanGatePresentationReceipt,
+  consumeGate: (gateId: string) => boolean): HumanGateReply | undefined {
   const parsed = parseHumanGateButton(interaction.customId);
   if (!parsed || parsed.gateId !== request.gateId) return;
-  // The caller resolves the immutable hash and SHA from the clicked message's presentation receipt.
-  return validateHumanGateReply(request, {
+  if (presented.settled === true) throw new Error("human_gate_already_settled");
+  if (presented.active !== true || presented.gateId !== request.gateId ||
+    (interaction.messageId !== undefined && interaction.messageId !== presented.messageId)) throw new Error("human_gate_stale_receipt");
+  const reply = validateHumanGateReply(request, {
     gateId: parsed.gateId, payloadHash: presented.payloadHash, actorId: interaction.user.id,
     sha: presented.sha, optionId: parsed.optionId, inputText: null,
-  }, authorizedActorIds, { bot: interaction.user.bot });
+  }, authorizedActorIds, { bot: interaction.user.bot, attachmentText: presented.attachmentText, requireOverflowAttachment: true });
+  // The host atomically claims this gate in its settlement store after all presentation checks pass.
+  if (consumeGate(reply.gateId) !== true) throw new Error("human_gate_already_settled");
+  return reply;
 }
 
 export function approvalFailure(error: unknown) {

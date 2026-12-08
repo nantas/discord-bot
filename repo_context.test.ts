@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -57,6 +58,53 @@ test("workspace reads reject parent segments, outside absolute paths, and extern
     assert.throws(read, /workspace_escape/);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("a directory switched during open cannot return external bytes even if restored before fstat", (t) => {
+  const scratch = fs.realpathSync.native(mkdtempSync(join(tmpdir(), "repo-context-race-")));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const repo = join(scratch, "repo");
+  const dir = join(repo, "dir");
+  const parked = join(repo, "parked");
+  const outside = join(scratch, "outside");
+  const target = join(dir, "AGENTS.md");
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(outside);
+  writeFileSync(target, "SAFE");
+  writeFileSync(join(outside, "AGENTS.md"), "SECRET");
+  assert.equal(readRepoWorkspaceFile(repo, "dir/AGENTS.md"), "SAFE");
+  const open = fs.openSync;
+  const read = fs.readFileSync;
+  let swapped = false;
+  let openedFd: number | undefined;
+  let readFromSwappedFile = false;
+  t.mock.method(fs, "readFileSync", (path: Parameters<typeof read>[0], options: Parameters<typeof read>[1]) => {
+    if (path === openedFd) readFromSwappedFile = true;
+    return read(path, options);
+  });
+  t.mock.method(fs, "openSync", (path: Parameters<typeof open>[0], flags: Parameters<typeof open>[1], mode: Parameters<typeof open>[2]) => {
+    if (path !== target) return open(path, flags, mode);
+    swapped = true;
+    renameSync(dir, parked);
+    symlinkSync(outside, dir);
+    try {
+      openedFd = open(path, flags, mode);
+      return openedFd;
+    } finally {
+      unlinkSync(dir);
+      renameSync(parked, dir);
+    }
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => readRepoWorkspaceFile(repo, "dir/AGENTS.md"), /workspace_escape/);
+    assert.equal(swapped, true);
+    assert.notEqual(openedFd, undefined);
+    assert.equal(readFromSwappedFile, false);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
   }
 });
 
@@ -128,7 +176,7 @@ test("a second repository completes a gate roundtrip from its own instruction fi
     const gateId = "12".repeat(32);
     const prepared = prepareHumanGate({
       gateId, workId: "work-beta", entry: "ask_operator", kind: "decision", recognized: true,
-      title: "choose", prompt: read.agentsText, options: [{ id: "go", label: "Go" }], webPort: 4180,
+      title: "choose", prompt: read.agentsText, options: [{ id: "go", label: "Go" }], knownSecrets: [], webPort: 4180,
     });
     const accepted = validateHumanGateReply(prepared.request, {
       gateId, payloadHash: prepared.request.payload.payloadHash, actorId: "42", sha: null, optionId: "go", inputText: null,

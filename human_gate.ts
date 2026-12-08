@@ -61,25 +61,43 @@ function knownSecretPattern(secrets: readonly string[]) {
   return pieces.length ? new RegExp(pieces.join("|"), "gu") : undefined;
 }
 
-export function redactHumanGateText(value: string, knownSecrets: readonly string[] = []): string {
+function redactHumanGateText(value: string, knownSecrets: readonly string[]): string {
+  payloadText(value);
+  if (/^\s*(?:\{|\[)/.test(value)) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(value); }
+    catch { /* Treat incomplete JSON as opaque text. */ }
+    if (parsed !== undefined) {
+      const original = canonicalJson(parsed);
+      const redacted = canonicalJson(redactStructured(parsed, knownSecrets));
+      return original === redacted ? value : redacted;
+    }
+  }
+  return redactOpaqueText(value, knownSecrets);
+}
+
+function redactOpaqueText(value: string, knownSecrets: readonly string[]): string {
   const pattern = knownSecretPattern(knownSecrets);
   const seeded = pattern ? value.replace(pattern, hidden) : value;
   return redactLocalPaths(seeded
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, hidden)
     .replace(/\bBearer(?:[ \t]+|%20)[A-Za-z0-9._~+/=-]+/gi, hidden)
-    .replace(/\b(?:Basic|Bot)[ \t]+[A-Za-z0-9._~+/=-]{20,}/gi, hidden)
+    .replace(/\bBasic\s+[A-Za-z0-9+/=]{4,}/gi, hidden)
+    .replace(/\bBot[ \t]+[A-Za-z0-9._~+/=-]{20,}/gi, hidden)
     .replace(/((?:^|[\s"'])(?:set-)?cookie\s*:\s*)[^\r\n"']+/gi, `$1${hidden}`)
     .replace(/(\s--(?:[\w-]*token|[\w-]*secret|password|api-key|cookie)\s+)(?:"[^"]*"|'[^']*'|\S+)/gi, `$1${hidden}`)
-    .replace(/\b(https?:\/\/)[^/\s<>"']+:[^/\s<>"']+@/gi, `$1${hidden}@`)
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^/\s<>"']+:[^/\s<>"']+@/gi, `$1${hidden}@`)
     .replace(/\bhttps?:\/\/(?:[\w-]+\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d+\/[\w-]+/gi, hidden)
     .replace(/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+/g, hidden)
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, hidden)
+    .replace(/\bAKIA[A-Z0-9]{16}\b/g, hidden)
     .replace(/\b(?:mfa\.[\w-]{20,}|[\w-]{23,28}\.[\w-]{6}\.[\w-]{20,})\b/g, hidden)
     .replace(/\b(?:transaction_capabilities|callback_receipts)\b[^\r\n]*\b(?:[a-f0-9]{64}|[A-Za-z0-9_-]{43})(?![\w-])/gi, hidden)
     .replace(/\bdcb_cap_[A-Za-z0-9_-]{43}\b/g, hidden)
     .replace(/(["'`])[^"'`\r\n]*\.launch\.json\1/gi, `"${hidden}"`)
     .replace(/(?<![^\s"'`<>,;()[\]{}])[^\s"'`<>,;()[\]{}]*\.launch\.json\b/gi, hidden)
-    .replace(/((?<![\w.-])["']?[\w.-]*(?:token|secret|authorization|cookie|private[_-]?key|api[_-]?key|password|credentials?|capabilit(?:y|ies)|digest)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)/gi, `$1${hidden}`));
+    .replace(/((?<![\w.-])["']?[\w.-]*(?:token|secret|authorization|cookie|private[_-]?key|api[_-]?key|password|credentials?|capabilit(?:y|ies)|digest)["']?\s*[:=]\s*)(?:\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)/gi, `$1${hidden}`)
+    .replace(/(?:file:\\?\/\\?\/)?\\\/(?:Users|Volumes|private|tmp|var|opt|home|etc|Library|Applications|System|dev|usr)\\?\/[^\r\n"'`<>]*/gi, "[LOCAL PATH]"));
 }
 
 function redactStructured(value: unknown, knownSecrets: readonly string[]): unknown {
@@ -93,7 +111,7 @@ function redactStructured(value: unknown, knownSecrets: readonly string[]): unkn
   if (!isPlainObject(value)) fail("human_gate_invalid_json");
   const redacted = new Map<string, unknown>();
   for (const [key, child] of Object.entries(value)) {
-    const safeKey = redactHumanGateText(key, knownSecrets);
+    const safeKey = redactOpaqueText(payloadText(key), knownSecrets);
     if (redacted.has(safeKey)) fail("human_gate_redacted_key_collision");
     redacted.set(safeKey, isSensitiveKey(key) ? hidden : redactStructured(child, knownSecrets));
   }
@@ -111,7 +129,7 @@ function snapshotVerbatim(input: HumanGateVerbatim): HumanGateVerbatim {
     if (!isPlainObject(option) || Object.keys(option).length !== 2 || !Object.hasOwn(option, "id") || !Object.hasOwn(option, "label")) {
       fail("human_gate_option");
     }
-    return { id: requiredText(option.id, "human_gate_option"), label: requiredText(option.label, "human_gate_option") };
+    return { id: requiredText(option.id, "human_gate_option"), label: payloadText(option.label) };
   });
   return {
     title, prompt, options,
@@ -127,7 +145,7 @@ function snapshotVerbatim(input: HumanGateVerbatim): HumanGateVerbatim {
 }
 
 function requiredText(value: unknown, code: string) {
-  if (typeof value !== "string" || value.includes("\0")) fail(code);
+  if (typeof value !== "string" || !value.isWellFormed() || value.includes("\0")) fail(code);
   return value;
 }
 
@@ -163,7 +181,7 @@ export interface PrepareHumanGateInput {
   externalPayload?: unknown;
   botProcessable?: { background?: string | null; rationale?: string | null } | null;
   targetRef?: string | null;
-  knownSecrets?: readonly string[];
+  knownSecrets: readonly string[];
   webPort: number;
 }
 
@@ -191,7 +209,10 @@ export function prepareHumanGate(input: PrepareHumanGateInput): PreparedHumanGat
   if (input.entry !== "ask_operator" && input.entry !== "apply_change") fail("human_gate_entry");
   if (input.kind !== "decision" && input.kind !== "approval" && input.kind !== "input") fail("human_gate_kind");
   if (typeof input.recognized !== "boolean") fail("human_gate_recognized");
-  const secrets = input.knownSecrets ?? [];
+  const secrets = input.knownSecrets;
+  if (!Array.isArray(secrets) || Array.from(secrets).some((secret) => typeof secret !== "string" || !secret.isWellFormed())) {
+    fail("human_gate_secrets_unavailable");
+  }
   const botProcessable = readBotProcessable(input.recognized, input.botProcessable, secrets);
   const verbatim = input.recognized ? recognizedVerbatim(input, secrets) : unrecognizedVerbatim(input, secrets);
   if (input.kind === "input" && verbatim.options.length > 0) fail("human_gate_options");
@@ -266,7 +287,7 @@ function readBotProcessable(recognized: boolean, value: PrepareHumanGateInput["b
 }
 
 export function humanGateButtonId(gateId: string, optionId: string) {
-  return `gate:choice:${gateId}:${optionId}`;
+  return `hg:${gateId}:${optionId}`;
 }
 
 export function humanGateFullText(payload: HumanGatePayload): string {
@@ -306,13 +327,8 @@ export function renderHumanGate(request: HumanGateRequest, webPort: number) {
   if (request.gateId !== payload.gateId) fail("human_gate_gate_id");
   if (payload.payloadHash !== computeHumanGatePayloadHash(payload.verbatimRequired)) fail("human_gate_hash");
   if (!payload.recognized && (payload.botProcessable.background !== null || payload.botProcessable.rationale !== null)) fail("human_gate_downgrade");
-  const fullText = humanGateFullText(payload);
-  const rawKind = payload.verbatimRequired.rawExternalKind;
-  const header = `### HumanGate · ${payload.kind}\n${payload.gateId}`;
-  const metadata = `${payload.payloadHash}${rawKind === null ? "" : `\n${rawKind}`}`;
-  const bodyLimit = Math.max(0, Math.min(3000, textLimit - header.length - metadata.length - 2));
+  const { fullText, header, metadata, bodyLimit, overflow } = humanGateLayout(payload);
   const deepLink = humanGateDeepLink(webPort, payload.gateId);
-  const overflow = fullText.length > bodyLimit;
   const filename = attachmentName(payload);
   const footer = overflow ? `${metadata}\n${filename}\n${deepLink}` : metadata;
   const body = overflow ? `${utf16Prefix(fullText, Math.max(0, bodyLimit - (footer.length - metadata.length) - 1))}…` : fullText;
@@ -323,6 +339,15 @@ export function renderHumanGate(request: HumanGateRequest, webPort: number) {
   const cardText = textBlocks.join("\n");
   if (cardText.length > textLimit) fail("human_gate_card_too_long");
   return { fullText, cardText, textBlocks, overflow, attachment, deepLink };
+}
+
+function humanGateLayout(payload: HumanGatePayload) {
+  const fullText = humanGateFullText(payload);
+  const rawKind = payload.verbatimRequired.rawExternalKind;
+  const header = `### HumanGate · ${payload.kind}\n${payload.gateId}`;
+  const metadata = `${payload.payloadHash}${rawKind === null ? "" : `\n${rawKind}`}`;
+  const bodyLimit = Math.max(0, Math.min(3000, textLimit - header.length - metadata.length - 2));
+  return { fullText, header, metadata, bodyLimit, overflow: fullText.length > bodyLimit };
 }
 
 function utf16Prefix(value: string, maxLength: number) {
@@ -354,7 +379,7 @@ export function humanGateChoiceButtons(request: HumanGateRequest) {
   return payload.verbatimRequired.options.map((option) => {
     const customId = humanGateButtonId(payload.gateId, option.id);
     if (customId.length > 100) fail("human_gate_button_too_long");
-    const label = option.label.replace(/\s+/g, " ").trim().slice(0, 80) || option.id.slice(0, 80);
+    const label = utf16Prefix(option.label.replace(/\s+/g, " ").trim(), 80) || option.id;
     return { optionId: option.id, label, customId };
   });
 }
@@ -362,6 +387,8 @@ export function humanGateChoiceButtons(request: HumanGateRequest) {
 export interface HumanGateReplyCheck {
   bot?: boolean;
   attachment?: Buffer;
+  attachmentText?: string | null;
+  requireOverflowAttachment?: boolean;
 }
 
 export function validateHumanGateReply(request: HumanGateRequest, reply: HumanGateReply, authorizedActorIds: readonly string[],
@@ -396,7 +423,12 @@ export function validateHumanGateReply(request: HumanGateRequest, reply: HumanGa
       if (!verbatimRequired.options.some((option) => option.id === reply.optionId)) fail("human_gate_option");
     } else if (reply.optionId !== null) fail("human_gate_option");
   } else fail("human_gate_kind");
-  if (check.attachment && !check.attachment.equals(Buffer.from(humanGateFullText(request.payload), "utf8"))) fail("human_gate_attachment");
+  if (check.requireOverflowAttachment || check.attachmentText != null || check.attachment) {
+    const { fullText, overflow } = humanGateLayout(request.payload);
+    if (check.requireOverflowAttachment && overflow && typeof check.attachmentText !== "string") fail("human_gate_attachment");
+    if (check.attachmentText != null && check.attachmentText !== fullText) fail("human_gate_attachment");
+    if (check.attachment && !check.attachment.equals(Buffer.from(fullText, "utf8"))) fail("human_gate_attachment");
+  }
   return {
     gateId: reply.gateId, payloadHash: reply.payloadHash, actorId: reply.actorId, sha: reply.sha,
     optionId: reply.optionId, inputText: reply.inputText,

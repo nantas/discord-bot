@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { MessageFlags, MessageType, type REST } from "discord.js";
 import { createMentionHandler, parseHumanGateMention } from "./discord_mention.ts";
-import { discordPresentationPort, handleHumanGateButtonInteraction, parseHumanGateButton, renderHumanGatePayload } from "./durable_discord.ts";
+import { discordPresentationPort, handleHumanGateButtonInteraction, parseHumanGateButton, renderHumanGatePayload, type HumanGatePresentationReceipt } from "./durable_discord.ts";
 import { canonicalJson, computeHumanGatePayloadHash, prepareHumanGate, validateHumanGateReply, type PrepareHumanGateInput } from "./human_gate.ts";
 import type { HumanGateReply, HumanGateVerbatim } from "./durable_v2_types.ts";
 
@@ -25,7 +25,7 @@ function input(overrides: Partial<PrepareHumanGateInput> = {}): PrepareHumanGate
   return {
     gateId, workId: "work-1", entry: "ask_operator", kind: "decision", recognized: true,
     title: "t", prompt: "p", options: [{ id: "keep", label: "Keep" }, { id: "drop", label: "Drop" }],
-    webPort: port, ...overrides,
+    webPort: port, knownSecrets: [], ...overrides,
   };
 }
 
@@ -59,15 +59,63 @@ test("pending options keep their order and reversing them changes the hash", () 
     { gateId, optionId: "keep" },
     { gateId, optionId: "drop" },
   ]);
-  const click = { customId: ids[0]!, user: { id: "42", bot: false } };
-  const choice = handleHumanGateButtonInteraction(click, prepared.request, ["42"], reply(prepared));
+  const click = { customId: ids[0]!, messageId: "card", user: { id: "42", bot: false } };
+  const choice = handleHumanGateButtonInteraction(click, prepared.request, ["42"], receipt(prepared), () => true);
   assert.equal(choice?.optionId, "keep");
-  assert.throws(() => handleHumanGateButtonInteraction(click, prepared.request, ["42"], {
-    payloadHash: "d".repeat(64), sha: null,
-  }), /human_gate_hash/);
+  assert.throws(() => handleHumanGateButtonInteraction(click, prepared.request, ["42"],
+    receipt(prepared, { payloadHash: "d".repeat(64) }), () => assert.fail("tampered gate must not settle")), /human_gate_hash/);
   assert.equal(validateHumanGateReply(prepared.request, choice!, ["42"]).payloadHash, prepared.request.payload.payloadHash);
   const flipped = prepareHumanGate(input({ options: [{ id: "drop", label: "Drop" }, { id: "keep", label: "Keep" }] }));
   assert.notEqual(flipped.request.payload.payloadHash, prepared.request.payload.payloadHash);
+});
+
+test("maximum-length choice ID fits the Discord custom ID and round-trips", () => {
+  const optionId = "a123456789".repeat(3) + "_-";
+  const prepared = prepareHumanGate(input({ options: [{ id: optionId, label: "Keep" }] }));
+  const [customId] = buttonIds(renderHumanGatePayload(prepared));
+  assert.equal(customId, `hg:${gateId}:${optionId}`);
+  assert.equal(customId.length, 100);
+  assert.deepEqual(parseHumanGateButton(customId), { gateId, optionId });
+});
+
+test("stale receipts, replayed clicks, and conflicting choices cannot settle a gate", () => {
+  const prepared = prepareHumanGate(input());
+  const [keep, drop] = buttonIds(renderHumanGatePayload(prepared));
+  const click = { customId: keep, messageId: "card", user: { id: "42", bot: false } };
+  const presented = receipt(prepared);
+  const settled = new Set<string>();
+  const consume = (id: string) => {
+    if (settled.has(id)) return false;
+    settled.add(id);
+    return true;
+  };
+  const handle = (interaction = click, evidence = presented) =>
+    handleHumanGateButtonInteraction(interaction, prepared.request, ["42"], evidence, consume);
+  assert.throws(() => handle(click, { ...presented, active: false }), /human_gate_stale_receipt/);
+  assert.throws(() => handle(click, { ...presented, gateId: "cd".repeat(32) }), /human_gate_stale_receipt/);
+  assert.throws(() => handle({ ...click, messageId: "other-card" }), /human_gate_stale_receipt/);
+  assert.throws(() => handle(click, { ...presented, settled: true }), /human_gate_already_settled/);
+  assert.equal(settled.size, 0);
+  assert.equal(handle()?.optionId, "keep");
+  assert.throws(() => handle(click, { ...presented }), /human_gate_already_settled/);
+  assert.throws(() => handle({ ...click, customId: drop }), /human_gate_already_settled/);
+  assert.deepEqual([...settled], [gateId]);
+});
+
+test("overflow button accepts only the exact attachment on the presentation receipt", () => {
+  const prepared = prepareHumanGate(input({ prompt: "long 🧪\n".repeat(600) }));
+  const [customId] = buttonIds(renderHumanGatePayload(prepared));
+  const click = { customId, messageId: "card", user: { id: "42", bot: false } };
+  let consumes = 0;
+  const handle = (attachmentText?: string | null) => handleHumanGateButtonInteraction(click, prepared.request, ["42"],
+    receipt(prepared, { attachmentText }), () => { consumes += 1; return true; });
+  assert.throws(() => handle(), /human_gate_attachment/);
+  assert.throws(() => handle(null), /human_gate_attachment/);
+  const expected = prepared.attachment!.bytes.toString("utf8");
+  assert.throws(() => handle(expected + "!"), /human_gate_attachment/);
+  assert.equal(consumes, 0);
+  assert.equal(handle(expected)?.optionId, "keep");
+  assert.equal(consumes, 1);
 });
 
 test("exact diff bytes survive the verbatim render and the attachment", () => {
@@ -109,6 +157,37 @@ test("command secrets and local paths are redacted before the hash", () => {
   assert.equal(prepared.request.payload.verbatimRequired.command, "token [REDACTED] then [LOCAL PATH]");
   assert.equal(prepared.request.payload.payloadHash, commandHash);
   assert.equal(createHash("sha256").update(canonicalJson(prepared.request.payload.verbatimRequired), "utf8").digest("hex"), commandHash);
+});
+
+test("gate preparation requires the caller's known-secret context", () => {
+  const { knownSecrets: _omitted, ...missing } = input();
+  assert.throws(() => prepareHumanGate(missing as PrepareHumanGateInput), /human_gate_secrets_unavailable/);
+  assert.throws(() => prepareHumanGate({ ...missing, knownSecrets: null } as unknown as PrepareHumanGateInput), /human_gate_secrets_unavailable/);
+  const prepared = prepareHumanGate(input({ command: "run synthetic-credential", knownSecrets: ["synthetic-credential"] }));
+  assert.equal(prepared.request.payload.verbatimRequired.command, "run [REDACTED]");
+});
+
+test("short Basic auth and escaped local paths are redacted before hashing", () => {
+  const secret = "Basic dXNlcjpwYXNz";
+  const command = String.raw`run ${secret} \/Users\/alice\/repo`;
+  const recognized = prepareHumanGate(input({ command }));
+  assert.equal(recognized.request.payload.verbatimRequired.command, "run [REDACTED] [LOCAL PATH]");
+  const structured = String.raw`{"note":"${secret}","paths":["\/Volumes\/team\/secret","\/private\/var\/hidden","\/home\/alice\/work","\/Users\/alice\/repo"],"keep":null}`;
+  const expected = '{"keep":null,"note":"[REDACTED]","paths":["[LOCAL PATH]","[LOCAL PATH]","[LOCAL PATH]","[LOCAL PATH]"]}';
+  const unknown = prepareHumanGate(input({ recognized: false, externalPayload: structured }));
+  assert.equal(unknown.request.payload.verbatimRequired.rawRedactedPayload, expected);
+  const nested = prepareHumanGate(input({ recognized: false, externalPayload: { nested: structured } }));
+  assert.deepEqual(JSON.parse(nested.fullText), { nested: expected });
+  const opaque = prepareHumanGate(input({ recognized: false, externalPayload: String.raw`note ${secret} \/Volumes\/team\/secret` }));
+  assert.equal(opaque.fullText, "note [REDACTED] [LOCAL PATH]");
+});
+
+test("lone surrogates are rejected before verbatim text enters the hash or attachment", () => {
+  const lone = "\ud800";
+  assert.throws(() => prepareHumanGate(input({ options: [{ id: "keep", label: lone }] })), /human_gate_verbatim/);
+  assert.throws(() => prepareHumanGate(input({ title: lone })), /human_gate_verbatim/);
+  assert.throws(() => prepareHumanGate(input({ diff: lone })), /human_gate_verbatim/);
+  assert.throws(() => prepareHumanGate(input({ recognized: false, externalPayload: { nested: lone } })), /human_gate_verbatim/);
 });
 
 test("long payload splits into a preview, hash, attachment, and local deep link", () => {
@@ -243,6 +322,11 @@ test("presentation send forwards the gate and exact multipart attachment to Disc
   await presentation.send("channel", { content: "legacy" }, "nonce");
   assert.deepEqual(requests[1], { body: { content: "legacy", components: undefined, allowed_mentions: { parse: [] }, nonce: "nonce", enforce_nonce: true }, signal: undefined });
 });
+
+function receipt(prepared: ReturnType<typeof prepareHumanGate>, overrides: Partial<HumanGatePresentationReceipt> = {}): HumanGatePresentationReceipt {
+  const { gateId, payloadHash, sha } = reply(prepared);
+  return { gateId, payloadHash, sha, messageId: "card", active: true, ...overrides };
+}
 
 function buttonIds(rendered: ReturnType<typeof renderHumanGatePayload>) {
   const ids: string[] = [];

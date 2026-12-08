@@ -1,6 +1,6 @@
-import { closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { isRepositoryName, type NativeConfig } from "./native_config.ts";
 import { resolveWorkspaceReadPath } from "./durable_worktree.ts";
 import type { RepoInstructionContext } from "./durable_v2_types.ts";
@@ -42,7 +42,7 @@ export function readRepoInstructionContext(input: {
     throw new Error("registry_path_mismatch");
   }
   if (!registry.has(repoRoot)) throw new Error("registry_path_mismatch");
-  const agentsText = readRepoWorkspaceFile(repoRoot, "AGENTS.md");
+  const agentsText = readWorkspaceFileFromRoot(repoRoot, "AGENTS.md");
   const prompts = listPromptFiles(repoRoot);
   return {
     context: { repository: input.repository, localPath: repoRoot, agentsPath: "AGENTS.md", promptPaths: prompts.map((file) => file.relativePath) },
@@ -52,20 +52,25 @@ export function readRepoInstructionContext(input: {
 }
 
 export function readRepoWorkspaceFile(workspaceRoot: string, inputPath: string): string {
+  let root: string;
+  try {
+    root = realpathSync.native(workspaceRoot);
+  } catch {
+    throw new Error("repo_read_failed");
+  }
+  return readWorkspaceFileFromRoot(root, inputPath);
+}
+
+function readWorkspaceFileFromRoot(root: string, inputPath: string): string {
   if (inputPath.split("/").includes("..")) throw new Error("workspace_escape");
   let target: string;
   try {
-    target = resolveWorkspaceReadPath(workspaceRoot, inputPath);
+    target = resolveWorkspaceReadPath(root, inputPath);
   } catch (error) {
     if (error instanceof Error && error.message === "workspace_escape") throw error;
     throw new Error("repo_read_failed");
   }
-  try {
-    return readRegularFile(target);
-  } catch (error) {
-    if (error instanceof Error && (error.message === "repo_read_failed" || error.message === "workspace_escape")) throw error;
-    throw new Error("repo_read_failed");
-  }
+  return readWorkspaceTarget(root, target);
 }
 
 function listPromptFiles(repoRoot: string): RepoPromptFile[] {
@@ -94,13 +99,40 @@ function listPromptFiles(repoRoot: string): RepoPromptFile[] {
     try {
       target = resolveWorkspaceReadPath(repoRoot, relativePath);
       if (!statSync(target).isFile()) continue;
-      files.push({ relativePath, text: readRegularFile(target) });
+      files.push({ relativePath, text: readWorkspaceTarget(repoRoot, target) });
     } catch (error) {
       if (error instanceof Error && error.message === "workspace_escape") throw error;
       throw new Error("repo_read_failed");
     }
   }
   return files;
+}
+
+function readWorkspaceTarget(root: string, target: string) {
+  const child = relative(root, target);
+  if (!child || child === ".." || child.startsWith(`..${sep}`) || isAbsolute(child)) throw new Error("workspace_escape");
+  const directories = [root];
+  for (const part of child.split(sep).slice(0, -1)) directories.push(join(directories.at(-1)!, part));
+  const statAt = (path: string, directory: boolean) => {
+    const stat = lstatSync(path, { bigint: true });
+    if (stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !stat.isFile())) throw new Error("workspace_escape");
+    return stat;
+  };
+  const sameFile = (left: { dev: bigint; ino: bigint }, right: { dev: bigint; ino: bigint }) => left.dev === right.dev && left.ino === right.ino;
+  let fd: number | undefined;
+  try {
+    const parents = directories.map((path) => statAt(path, true));
+    const before = statAt(target, false);
+    fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || !sameFile(before, opened) || !sameFile(opened, statAt(target, false)) ||
+      directories.some((path, index) => !sameFile(parents[index], statAt(path, true)))) throw new Error("workspace_escape");
+    return readFileSync(fd, "utf8");
+  } catch {
+    throw new Error("workspace_escape");
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 function readRegularFile(path: string) {
