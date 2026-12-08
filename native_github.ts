@@ -25,7 +25,7 @@ function parseRetryAfterMs(value: string | null, now: number): number | undefine
   return Number.isFinite(parsed) ? Math.max(0, parsed - now) : undefined;
 }
 
-async function classifyRateLimitResponse(response: Response, now: number, currentStreak: number): Promise<RateLimitVerdict> {
+async function classifyRateLimitResponse(response: Response, now: number, currentStreak: number, bodyText?: string): Promise<RateLimitVerdict> {
   if (response.status !== 403 && response.status !== 429) return { limited: false };
   const remaining = response.headers.get("x-ratelimit-remaining")?.trim();
   const resetRaw = response.headers.get("x-ratelimit-reset")?.trim();
@@ -39,7 +39,7 @@ async function classifyRateLimitResponse(response: Response, now: number, curren
   }
 
   if (response.status === 403 && retryAfterMs === undefined) {
-    const body = typeof response.clone === "function" ? await response.clone().text().catch(() => "") : "";
+    const body = bodyText ?? (typeof response.clone === "function" ? await response.clone().text().catch(() => "") : "");
     if (!/rate\s*limit|abuse\s*detection/i.test(body)) return { limited: false };
   }
 
@@ -127,8 +127,34 @@ class ClassifiedGitHubError extends Error {
   }
 }
 
+const appBodyByteLimit = 64 * 1024;
+
+async function readBoundedAppBody(response: Response, signal: AbortSignal): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > appBodyByteLimit) {
+        await reader.cancel().catch(() => {});
+        return text + decoder.decode(value.subarray(0, value.byteLength - (bytes - appBodyByteLimit)));
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 async function appRequest(fetcher: typeof fetch, app: App, path: string, signal: AbortSignal, body?: object,
-  onRateLimit?: (response: Response) => Promise<boolean>) {
+  onRateLimit?: (response: Response, bodyText?: string) => Promise<boolean>) {
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
   let response: Response;
   try {
     response = await fetcher(`${api}${path}`, {
@@ -137,8 +163,15 @@ async function appRequest(fetcher: typeof fetch, app: App, path: string, signal:
         "X-GitHub-Api-Version": "2022-11-28", ...(body && { "Content-Type": "application/json" }) },
       body: body && JSON.stringify(body),
       redirect: "error",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+      signal: requestSignal,
     });
+  } catch (error) {
+    if (signal.aborted) throw error;
+    throw new ClassifiedGitHubError("GitHub App 请求失败", "transient");
+  }
+  let bodyText: string;
+  try {
+    bodyText = await readBoundedAppBody(response, requestSignal);
   } catch (error) {
     if (signal.aborted) throw error;
     throw new ClassifiedGitHubError("GitHub App 请求失败", "transient");
@@ -147,19 +180,17 @@ async function appRequest(fetcher: typeof fetch, app: App, path: string, signal:
     let kind: FailureKind = "permanent";
     if (!response.redirected) {
       if (response.status === 403 || response.status === 429) {
-        const limited = onRateLimit ? await onRateLimit(response) : false;
+        const limited = onRateLimit ? await onRateLimit(response, bodyText) : false;
         kind = limited ? "rate-limit" : "permanent";
       } else if (response.status >= 500 || response.status === 408) {
         kind = "transient";
       }
     }
-    await response.body?.cancel();
     throw new ClassifiedGitHubError("GitHub App 请求失败", kind);
   }
   try {
-    return record(await response.json());
-  } catch (error) {
-    if (signal.aborted) throw error;
+    return record(JSON.parse(bodyText));
+  } catch {
     throw new ClassifiedGitHubError("GitHub App 请求失败", "transient");
   }
 }
@@ -238,10 +269,10 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
   const installations = new Map<string, Installation>();
   const tokens = new Map<string, Promise<Token>>();
 
-  async function recordAppRateLimit(installationId: number, response: Response): Promise<boolean> {
+  async function recordAppRateLimit(installationId: number, response: Response, bodyText?: string): Promise<boolean> {
     const currentNow = now();
     const active = getCooldown(installationId);
-    const verdict = await classifyRateLimitResponse(response, currentNow, active?.secondaryStreak ?? 0);
+    const verdict = await classifyRateLimitResponse(response, currentNow, active?.secondaryStreak ?? 0, bodyText);
     if (verdict.limited) {
       setCooldown(installationId, {
         cooldownUntil: Math.max(active?.cooldownUntil ?? 0, verdict.cooldownUntil),
@@ -256,7 +287,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     const token = await appRequest(fetcher, installation.app, `/app/installations/${installation.id}/access_tokens`, signal, {
       repositories: [installation.repository.split("/")[1]],
       permissions: { contents: "read", issues: "read", pull_requests: "read" },
-    }, (response) => recordAppRateLimit(installation.id, response));
+    }, (response, bodyText) => recordAppRateLimit(installation.id, response, bodyText));
     const expiresAt = typeof token?.expires_at === "string" ? Date.parse(token.expires_at) : NaN;
     if (typeof token?.token !== "string" || !token.token || !(expiresAt > now())) {
       throw new ClassifiedGitHubError("GitHub App 凭据无效", "permanent");
@@ -278,7 +309,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
   let initialized = false;
   let permanentInitError: Error | undefined;
   let initializing: Promise<void> | undefined;
-  async function ensureInitialized(lazy = false) {
+  async function ensureInitialized() {
     if (initialized) return;
     if (permanentInitError) throw permanentInitError;
     initializing ??= (async () => {
@@ -292,7 +323,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
         await Promise.all(registered.map(async (app) => {
           let kind: FailureKind = "permanent";
           try {
-            const identity = await appRequest(fetcher, app, "/app", signal, undefined, (r) => recordAppRateLimit(0, r));
+            const identity = await appRequest(fetcher, app, "/app", signal, undefined, (r, b) => recordAppRateLimit(0, r, b));
             if (identity?.id === app.id && identity.slug === app.slug) return;
           } catch (error) {
             if (error instanceof ClassifiedGitHubError) kind = error.kind;
@@ -304,7 +335,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
           const [executionInstallation, reviewInstallation] = await Promise.all([executionApp, reviewApp].map(async (app) => {
             let kind: FailureKind = "permanent";
             try {
-              const installation = await appRequest(fetcher, app, `/repos/${repo}/installation`, signal, undefined, (r) => recordAppRateLimit(0, r));
+              const installation = await appRequest(fetcher, app, `/repos/${repo}/installation`, signal, undefined, (r, b) => recordAppRateLimit(0, r, b));
               if (installation?.app_id === app.id && isId(installation.id) && installation.suspended_at === null) {
                 return { id: installation.id, app, repository: repo };
               }
@@ -330,7 +361,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
         const publicError = new Error(error instanceof Error ? error.message : "GitHub App 初始化失败");
         if (kind === "permanent") {
           permanentInitError = publicError;
-        } else if (kind === "transient" && lazy) {
+        } else if (kind === "transient") {
           const currentNow = now();
           const activeAny = Math.max(getCooldown(0)?.cooldownUntil ?? 0, cooldownStore?.active?.(currentNow)?.cooldownUntil ?? 0);
           if (currentNow >= activeAny) {
@@ -348,7 +379,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
 
   const startupCooldown = cooldownStore?.active?.(now());
   if (!startupCooldown || now() >= startupCooldown.cooldownUntil) {
-    await ensureInitialized(false);
+    await ensureInitialized();
   }
 
   const configuredRepos = new Set([...config.workflows.keys()].map((repo) => repo.toLowerCase()));
@@ -368,7 +399,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
       if (currentNow < deferredUntil) {
         return cooldownResponse(deferredUntil, currentNow);
       }
-      await ensureInitialized(true);
+      await ensureInitialized();
     }
     const installation = installations.get(repo);
     if (!installation) throw new Error("GitHub 请求超出已验证的只读仓库范围");

@@ -837,18 +837,21 @@ test("permanent init failures (non-rate-limit 403 on access_tokens, 401/404 on /
   }
 });
 
-test("real loopback truncated 200 body stream and fetch timeout are classified as transient and recover on same client, while complete non-rate-limit 403 stays permanent", async (context) => {
+test("real loopback truncated 200/401/403/404 body streams after headers are transient and recover on same client, while complete 401/403/404 stay permanent and cold 503 persists backoff", async (context) => {
   let now = 1_700_000_000_000;
   const workflows = new Map([[repo.fullName, makeWorkflow(repo.fullName)]]);
   const { dir, config } = setupFakeAppEnv(context, workflows);
 
-  let truncateApp = true;
+  let truncateStatus: 200 | 401 | 403 | 404 | null = 200;
+  const observedStatuses: number[] = [];
+  let pendingSocketDestroy: (() => void) | undefined;
+
   const server = createServer((req, res) => {
     const url = req.url ?? "/";
-    if (url === "/app" && truncateApp) {
-      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": "500" });
+    if (url === "/app" && truncateStatus !== null) {
+      res.writeHead(truncateStatus, { "Content-Type": "application/json", "Content-Length": "500" });
       res.write("{");
-      res.socket?.destroy();
+      pendingSocketDestroy = () => res.socket?.destroy();
       return;
     }
     if (url === "/app") {
@@ -879,61 +882,85 @@ test("real loopback truncated 200 body stream and fetch timeout are classified a
   context.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   const port = (server.address() as { port: number }).port;
 
-  const db = openPersistentCooldownStore(join(dir, "loopback-trunc.sqlite3"));
-  context.after(() => db.close());
-  db.set(9001, { cooldownUntil: now + 10_000, secondaryStreak: 1 });
-
-  const loopbackFetch: typeof fetch = (input, init) => {
+  const loopbackFetch: typeof fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input);
-    return fetch(`http://127.0.0.1:${port}${url.pathname}${url.search}`, init);
+    const response = await fetch(`http://127.0.0.1:${port}${url.pathname}${url.search}`, init);
+    observedStatuses.push(response.status);
+    if (pendingSocketDestroy) {
+      const destroy = pendingSocketDestroy;
+      pendingSocketDestroy = undefined;
+      setTimeout(destroy, 10);
+    }
+    return response;
   };
 
-  const gh = await openNativeGitHub(config, new AbortController().signal, loopbackFetch, undefined, { now: () => now, cooldownStore: db });
-  now += 15_000;
-  await assert.rejects(gh(`https://api.github.com/repos/${repo.fullName}/issues/1`), /GitHub App 身份验证失败/);
-  assert.equal(db.get(0)?.cooldownUntil, now + 5_000);
+  for (const status of [200, 401, 403, 404] as const) {
+    observedStatuses.length = 0;
+    truncateStatus = status;
+    const db = openPersistentCooldownStore(join(dir, `loopback-trunc-${status}.sqlite3`));
+    context.after(() => db.close());
+    db.set(9001, { cooldownUntil: now + 10_000, secondaryStreak: 1 });
 
-  // Upstream recovers: after backoff, the SAME client re-initializes and succeeds
-  truncateApp = false;
-  now += 10_000;
-  const ok = await gh(`https://api.github.com/repos/${repo.fullName}/issues/1`);
-  assert.equal(ok.status, 200);
-  assert.equal(db.get(0), undefined);
+    const gh = await openNativeGitHub(config, new AbortController().signal, loopbackFetch, undefined, { now: () => now, cooldownStore: db });
+    now += 15_000;
+    await assert.rejects(gh(`https://api.github.com/repos/${repo.fullName}/issues/1`), /GitHub App 身份验证失败/);
+    assert.ok(observedStatuses.includes(status), `expected headers ${status} before body truncation, got ${observedStatuses}`);
+    assert.equal(db.get(0)?.cooldownUntil, now + 5_000);
 
-  // Contrast: fetch TimeoutError and 503 are transient, whereas complete non-rate-limit 403 is permanent
-  let mode: "timeout" | "503" | "403" | "ok" = "timeout";
+    // Upstream recovers: after backoff, the SAME client re-initializes and succeeds
+    truncateStatus = null;
+    now += 10_000;
+    const ok = await gh(`https://api.github.com/repos/${repo.fullName}/issues/1`);
+    assert.equal(ok.status, 200);
+    assert.equal(db.get(0), undefined);
+  }
+
+  // Contrast: cold 503 on initial startup persists key-0 backoff across 3 starts (2 wire calls total), then recovers
+  let coldMode: "503" | "ok" = "503";
+  let coldHits = 0;
   const baseFake = createFakeFetcher(() => Response.json({ ok: true }), () => now);
-  const contrastFetch: typeof fetch = async (input, init) => {
+  const coldFetch: typeof fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input);
     if (url.pathname === "/app") {
-      if (mode === "timeout") throw new DOMException("Timed out", "TimeoutError");
-      if (mode === "503") return new Response(null, { status: 503 });
-      if (mode === "403") return new Response(JSON.stringify({ message: "Forbidden" }), { status: 403, headers: { "x-ratelimit-remaining": "4999" } });
+      coldHits++;
+      if (coldMode === "503") return new Response(null, { status: 503 });
     }
     return baseFake.fetcher(input, init);
   };
-
-  const dbT = openPersistentCooldownStore(join(dir, "contrast-transient.sqlite3"));
-  context.after(() => dbT.close());
-  dbT.set(9001, { cooldownUntil: now + 10_000, secondaryStreak: 1 });
-  const ghT = await openNativeGitHub(config, new AbortController().signal, contrastFetch, undefined, { now: () => now, cooldownStore: dbT });
-  now += 15_000;
-  await assert.rejects(ghT(`https://api.github.com/repos/${repo.fullName}/issues/1`), /GitHub App 身份验证失败/);
-  assert.equal(dbT.get(0)?.cooldownUntil, now + 5_000);
-  mode = "503";
+  const coldDbPath = join(dir, "cold-503.sqlite3");
+  for (let i = 0; i < 3; i++) {
+    const coldDb = openPersistentCooldownStore(coldDbPath);
+    await openNativeGitHub(config, new AbortController().signal, coldFetch, undefined, { now: () => now, cooldownStore: coldDb }).catch(() => {});
+    coldDb.close();
+  }
+  assert.equal(coldHits, 2);
   now += 5_000;
-  await assert.rejects(ghT(`https://api.github.com/repos/${repo.fullName}/issues/1`), /GitHub App 身份验证失败/);
-  assert.equal(dbT.get(0)?.cooldownUntil, now + 10_000);
-  mode = "ok";
-  now += 10_000;
-  assert.equal((await ghT(`https://api.github.com/repos/${repo.fullName}/issues/1`)).status, 200);
+  coldMode = "ok";
+  const coldDbRecovered = openPersistentCooldownStore(coldDbPath);
+  context.after(() => coldDbRecovered.close());
+  const ghColdOk = await openNativeGitHub(config, new AbortController().signal, coldFetch, undefined, { now: () => now, cooldownStore: coldDbRecovered });
+  assert.equal((await ghColdOk(`https://api.github.com/repos/${repo.fullName}/issues/1`)).status, 200);
+  assert.equal(coldDbRecovered.get(0), undefined);
 
-  const dbP = openPersistentCooldownStore(join(dir, "contrast-perm.sqlite3"));
-  context.after(() => dbP.close());
-  dbP.set(9001, { cooldownUntil: now + 10_000, secondaryStreak: 1 });
-  mode = "403";
-  const ghP = await openNativeGitHub(config, new AbortController().signal, contrastFetch, undefined, { now: () => now, cooldownStore: dbP });
-  now += 15_000;
-  await assert.rejects(ghP(`https://api.github.com/repos/${repo.fullName}/issues/1`), /GitHub App 身份验证失败/);
-  assert.equal(dbP.get(0), undefined);
+  // Contrast: complete non-rate-limit 401/403/404 are permanent (no key-0 cooldown, restart still fails)
+  for (const status of [401, 403, 404] as const) {
+    const dbP = openPersistentCooldownStore(join(dir, `contrast-perm-${status}.sqlite3`));
+    context.after(() => dbP.close());
+    const permFetch: typeof fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname === "/app") {
+        return new Response(JSON.stringify({ message: "Denied" }), { status, headers: { "x-ratelimit-remaining": "4999" } });
+      }
+      return baseFake.fetcher(input, init);
+    };
+    await assert.rejects(
+      openNativeGitHub(config, new AbortController().signal, permFetch, undefined, { now: () => now, cooldownStore: dbP }),
+      /GitHub App 身份验证失败/,
+    );
+    assert.equal(dbP.get(0), undefined);
+    await assert.rejects(
+      openNativeGitHub(config, new AbortController().signal, permFetch, undefined, { now: () => now, cooldownStore: dbP }),
+      /GitHub App 身份验证失败/,
+    );
+  }
 });
