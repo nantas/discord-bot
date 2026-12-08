@@ -2449,3 +2449,293 @@ test("the authenticated UI uses matching nonces and renders external text withou
   assert.match(raw.headers.get("content-type") ?? "", /^application\/json/);
   assert.match(JSON.stringify(await raw.json()), /<img src=x onerror=alert\(1\)>/);
 });
+
+// ---------------------------------------------------------------------------
+// Committed v2 projection over read-only HTTP
+// ---------------------------------------------------------------------------
+
+type V2Counts = { works: number; active: number; waitingGate: number; waitingTime: number; done: number; stopped: number;
+  handedOff: number; gates: number; effects: { open: number; unknown: number; receipt: number } };
+type V2Work = { workId: string; ref: string; repository: string; target: string | null; lifecycle: string;
+  disposition: string | null; effectCounts: { open: number; unknown: number; receipt: number }; gateCount: number;
+  childEntries: number; taskCount: number };
+type V2Effect = { effectId: string; workId: string; settlement: string; intent: string; payloadSummary: string | null;
+  remoteReceipt: string | null; workRef: string };
+type V2Page<T> = { items: T[]; nextCursor: string | null; total: number; counts: T extends V2Work ? V2Counts : unknown };
+type V2Snapshot = Snapshot & { v2: { counts: V2Counts; works: V2Work[]; gates: { gateId: string | null; entry: string | null;
+  payloadHash: string | null; expectedSha: string | null; taskId: string }[]; effects: V2Effect[] } };
+
+async function v2Fixture(t: TestContext) {
+  const stateDir = temporaryDirectory(t);
+  const events = new EventStore(join(stateDir, "events.sqlite3"), "test-console-v2", () => time);
+  t.after(() => events.close());
+  const store = new DurableStore(events, { now: () => time });
+  const statePath = join(stateDir, "discord-ask.sqlite3");
+  const storage = await openNodeSqliteStorage(statePath);
+  await storage.close(BACKGROUND_CONTEXT);
+  const db = new DatabaseSync(statePath);
+  try {
+    db.exec("INSERT INTO conversations (id, owner_conversation_id, owner_task_id, record) VALUES " +
+      "(7, NULL, NULL, '{}'), (8, NULL, NULL, '{}'), (9, NULL, NULL, '{}')");
+    const task = db.prepare(`INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record)
+      VALUES (?, ?, ?, ?, 0, 0, ?)`);
+    task.run(10, 7, "pi.generation", "running", JSON.stringify({ id: 10, conversationId: 7, kind: "pi.generation",
+      background: false, state: { status: "running" }, startedAt: time - 5_000, input: { objective: "review" } }));
+    task.run(11, 8, "pi.generation", "terminal", JSON.stringify({ id: 11, conversationId: 8, kind: "pi.generation",
+      background: false, state: { status: "terminal" }, endedAt: time - 1_000 }));
+    task.run(12, 9, "pi.generation", "waiting", JSON.stringify({ id: 12, conversationId: 9, kind: "pi.generation",
+      background: false, state: { status: "waiting", on: [14], policy: "all" }, startedAt: time - 3_000 }));
+    task.run(14, 9, "pi.tool", "sleeping", JSON.stringify({ id: 14, conversationId: 9, kind: "pi.tool",
+      background: false, state: { status: "sleeping", until: time + 600_000,
+        signals: [{ signal: "human_gate", key: "gate-1" }] }, startedAt: time - 2_500,
+      input: { tool: "ask_operator", prompt: hostileText } }));
+    const entry = db.prepare("INSERT INTO entries (id, conversation_id, head, commit_seq, record) VALUES (?, ?, NULL, ?, ?)");
+    entry.run(1, 7, 1, JSON.stringify({ kind: "pi.user", model: [{ role: "user", content: "检查评论范围" }] }));
+    entry.run(2, 7, 2, JSON.stringify({ kind: "pi.assistant", model: [{ role: "assistant", content: [
+      { type: "text", text: "读取 review.md" }, { type: "toolCall", id: "call-1", name: "read", arguments: { path: "review.md" } },
+    ] }] }));
+    entry.run(3, 9, 3, JSON.stringify({ kind: "pi.tool-result", model: [{ role: "toolResult", toolName: "ask_operator",
+      content: "等待操作者" }] }));
+  } finally { db.close(); }
+  store.registerWorkIndex({ workId: "w-active", repository: "fixture/console", target: "pull_request:42",
+    anchorTaskId: "10", childConversationId: "7", discordScopeId: "scope-1" });
+  store.registerWorkIndex({ workId: "w-done", repository: "fixture/console", target: "pull_request:43",
+    anchorTaskId: "11", childConversationId: "8", discordScopeId: "scope-1", disposition: "stopped" });
+  store.registerWorkIndex({ workId: "w-gate", repository: "fixture/hands", target: null,
+    anchorTaskId: "12", childConversationId: "9", discordScopeId: "scope-2" });
+  // A legacy Active Ledger transaction must stay out of every v2 projection.
+  const legacyRef = { repository: { id: 7, fullName: "fixture/legacy" }, object: { kind: "issue" as const, number: 5 } };
+  const legacyEvent = { deliveryId: "delivery-legacy", eventKey: "event-legacy", name: "issues", action: "opened" };
+  const legacyDecision = { action: "CONSULT" as const, description: "Legacy consult",
+    route: { configRevision: "fixture-revision", matchKind: "matrix" as const, issueType: "type:task", issueStage: "draft" } };
+  const legacyIntent: RouteIntent = { requestId: "dispatch-legacy", ref: legacyRef, event: legacyEvent, decision: legacyDecision,
+    state: { kind: "issue", state: "open", labels: ["type:task"], stage: "draft", updatedAt: hour },
+    pointer: { ...legacyRef, deliveryId: legacyEvent.deliveryId, event: legacyEvent.name, action: "opened", receivedAt: hour },
+    envelope: { ...legacyDecision, version: 1, transactionId: "legacy-ledger-tx", requestId: "dispatch-legacy",
+      repository: legacyRef.repository.fullName, object: legacyRef.object, event: legacyEvent, role: "execution",
+      authorization: { source: "repository-policy", evidenceRef: "fixture-policy" } } };
+  store.admit(legacyIntent, join(stateDir, "worktree-legacy"));
+  store.beginWorkEffect({ effectId: "e-open", workId: "w-active", intent: "issue.create",
+    canonicalPayloadSummary: `draft for ${viewer} payload` });
+  store.beginWorkEffect({ effectId: "e-unknown", workId: "w-gate", intent: "review.publish",
+    canonicalPayloadSummary: "review sha 2" });
+  store.markWorkEffectUnknown("e-unknown");
+  events.db.exec(`CREATE TABLE IF NOT EXISTS v2_pending_gates (
+    gate_id TEXT PRIMARY KEY, work_id TEXT NOT NULL, task_id TEXT NOT NULL, payload_hash TEXT NOT NULL,
+    expected_sha TEXT, entry TEXT NOT NULL) STRICT;`);
+  events.db.prepare(`INSERT INTO v2_pending_gates (gate_id, work_id, task_id, payload_hash, expected_sha, entry)
+    VALUES ('gate-1', 'w-gate', '14', ?, ?, 'ask_operator')`).run("a".repeat(64), "b".repeat(40));
+  return { stateDir, statePath, events, store };
+}
+
+const navigationKeys = new Set(["ref", "workRef", "transactionRef", "bucketRef"]);
+
+/** Opaque navigation refs come from a per-process key, so compare the projection without them. */
+function stripRefs(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripRefs);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !navigationKeys.has(key))
+    .map(([key, child]) => [key, stripRefs(child)]));
+}
+
+test("works, effects, and work details project committed v2 facts over read-only HTTP", async (t) => {
+  const f = await v2Fixture(t);
+  const web = await consoleFixture(t, f.stateDir);
+  const headers = await web.signIn();
+
+  const works = await readJson<V2Page<V2Work>>(web, "/v1/view/works?filter=all&limit=10", headers);
+  assert.equal(works.total, 3);
+  assert.deepEqual(works.items.map((item) => [item.workId, item.lifecycle]),
+    [["w-active", "active"], ["w-done", "stopped"], ["w-gate", "waiting-gate"]]);
+  assert.deepEqual(works.counts, { works: 3, active: 1, waitingGate: 1, waitingTime: 0, done: 0, stopped: 1,
+    handedOff: 0, gates: 1, effects: { open: 1, unknown: 1, receipt: 0 } });
+  for (const item of works.items) assert.match(item.ref, /^~1\.[A-Za-z0-9_-]+$/);
+  assert.deepEqual((await readJson<V2Page<V2Work>>(web, "/v1/view/works?filter=waiting-gate", headers)).items
+    .map((item) => item.workId), ["w-gate"]);
+  assert.equal((await readJson<V2Page<V2Work>>(web, "/v1/view/works?filter=done", headers)).items.length, 0);
+
+  const active = works.items.find((item) => item.workId === "w-active")!;
+  assert.deepEqual(active.effectCounts, { open: 1, unknown: 0, receipt: 0 });
+  assert.equal(active.childEntries, 2);
+
+  const gateWork = works.items.find((item) => item.workId === "w-gate")!;
+  const detail = await readJson<{ work: V2Work; tasks: { taskId: string; kind: string; status: string; waitingOn: string[] }[];
+    gates: { gateId: string; entry: string; payloadHash: string; expectedSha: string }[];
+    effects: V2Effect[] }>(web, `/v1/view/works/${encodeURIComponent(gateWork.ref)}/overview`, headers);
+  assert.deepEqual(detail.tasks.map((task) => [task.taskId, task.kind, task.status]),
+    [["12", "pi.generation", "waiting"], ["14", "pi.tool", "sleeping"]]);
+  assert.deepEqual(detail.tasks[1].waitingOn, ["human_gate"], "Pi object-shaped signals must project by name");
+  assert.deepEqual(detail.gates.map((gate) => [gate.gateId, gate.entry, gate.expectedSha]), [["gate-1", "ask_operator", "b".repeat(40)]]);
+  assert.equal(detail.gates[0].payloadHash, "a".repeat(64));
+  assert.deepEqual(detail.effects.map((effect) => [effect.effectId, effect.settlement]), [["e-unknown", "unknown"]]);
+
+  const transcript = await readJson<{ items: { entryId: number; role: string; preview: string; toolNames: string[] }[]; work: V2Work }>(
+    web, `/v1/view/works/${encodeURIComponent(gateWork.ref)}/transcript?limit=10`, headers);
+  assert.deepEqual(transcript.items.map((item) => [item.entryId, item.role, item.preview]), [[3, "toolResult", "等待操作者"]]);
+  const activeTranscript = await readJson<{ items: { entryId: number; role: string; preview: string; toolNames: string[] }[];
+    nextCursor: string | null }>(web, `/v1/view/works/${encodeURIComponent(active.ref)}/transcript?limit=1`, headers);
+  assert.deepEqual(activeTranscript.items.map((item) => [item.entryId, item.toolNames]), [[2, ["read"]]]);
+  assert.equal(activeTranscript.nextCursor !== null, true);
+
+  const openEffects = await readJson<{ items: V2Effect[]; counts: { open: number; unknown: number; receipt: number } }>(
+    web, "/v1/view/effects?settlement=all&limit=10", headers);
+  assert.deepEqual(openEffects.items.map((effect) => [effect.effectId, effect.settlement]),
+    [["e-unknown", "unknown"], ["e-open", "open"]]);
+  assert.equal(openEffects.items[1].payloadSummary, `draft for [REDACTED] payload`);
+  assert.doesNotMatch(JSON.stringify(openEffects), new RegExp(`draft for ${viewer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} payload`));
+
+  const snapshot = await readJson<V2Snapshot>(web, snapshotPath, headers);
+  assert.deepEqual(snapshot.v2.counts, works.counts);
+  assert.equal(snapshot.v2.works.length, 3);
+  assert.deepEqual(snapshot.v2.gates.map((gate) => gate.gateId), ["gate-1"]);
+  assert.equal(snapshot.v2.effects[0].payloadSummary, "review sha 2");
+
+  const post = await web.request("/v1/view/works", { method: "POST", headers });
+  assert.equal(post.status, 405);
+  assert.equal(post.headers.get("allow"), "GET");
+  await post.text();
+  for (const [path, status] of [
+    ["/v1/view/works?filter=bogus", 400], ["/v1/view/effects?settlement=bogus", 400],
+    ["/v1/view/works?limit=0", 400], ["/v1/view/works/missing-work/overview", 404],
+    ["/v1/view/works/missing-work/transcript?limit=4", 404], ["/v1/view/effects?cursor=stale", 400],
+  ] as const) {
+    const response = await web.request(path, { headers });
+    assert.equal(response.status, status, path);
+    await response.text();
+  }
+  const timeline = await readJson<{ nextCursor: string | null }>(web, "/v1/view/timeline?limit=1", headers);
+  assert.ok(timeline.nextCursor);
+  const crossed = await web.request(`/v1/view/works?limit=1&cursor=${encodeURIComponent(timeline.nextCursor)}`, { headers });
+  assert.equal(crossed.status, 400);
+  await crossed.text();
+});
+
+test("deleting derived indexes and views rebuilds the same HTTP projection without the Active Ledger runtime", async (t) => {
+  const f = await v2Fixture(t);
+  const read = async (web: ConsoleFixture, headers: HeadersInit) => ({
+    snapshot: (await readJson<V2Snapshot>(web, snapshotPath, headers)).v2,
+    works: await readJson<V2Page<V2Work>>(web, "/v1/view/works?filter=all&limit=10", headers),
+    effects: await readJson<{ items: V2Effect[] }>(web, "/v1/view/effects?settlement=all&limit=10", headers),
+    detail: await readJson(web, `/v1/view/works/${encodeURIComponent((await readJson<V2Page<V2Work>>(web,
+      "/v1/view/works?filter=all&limit=10", headers)).items[2].ref)}/overview`, headers),
+  });
+  const web = await consoleFixture(t, f.stateDir);
+  const headers = await web.signIn();
+  const before = stripRefs(await read(web, headers)) as Awaited<ReturnType<typeof read>>;
+  const liveBefore = await readJson<Snapshot>(web, snapshotPath, headers);
+  assert.equal(liveBefore.ledger.entries.length, 1, "the legacy Active Ledger runtime keeps its own row");
+  assert.deepEqual(liveBefore.ledger.entries.map((entry) => entry.transactionId), ["legacy-ledger-tx"]);
+  assert.ok(before.snapshot.works.every((work) => work.workId !== "legacy-ledger-tx"));
+  assert.ok(before.effects.items.every((effect) => effect.workId !== "legacy-ledger-tx"));
+  await web.close();
+
+  const eventsDb = new DatabaseSync(join(f.stateDir, "events.sqlite3"));
+  try {
+    eventsDb.exec("CREATE VIEW IF NOT EXISTS derived_v2_works AS SELECT work_id, disposition FROM work_index");
+    eventsDb.exec("CREATE INDEX IF NOT EXISTS derived_effect_work ON effects(work_id)");
+  } finally { eventsDb.close(); }
+  const piDb = new DatabaseSync(f.statePath);
+  try { piDb.exec("CREATE INDEX IF NOT EXISTS derived_entry_seq ON entries(commit_seq)"); } finally { piDb.close(); }
+  for (const path of [join(f.stateDir, "events.sqlite3"), f.statePath]) {
+    const db = new DatabaseSync(path);
+    try {
+      const derived = db.prepare("SELECT name, type FROM sqlite_schema WHERE type IN ('index', 'view') AND name NOT LIKE 'sqlite_%'")
+        .all() as { name: string; type: string }[];
+      assert.ok(derived.length > 0, "the fixture must expose derived indexes to delete");
+      for (const { name, type } of derived) db.exec(`DROP ${type === "view" ? "VIEW" : "INDEX"} "${name.replaceAll('"', '""')}"`);
+    } finally { db.close(); }
+  }
+  // Rewriting the runtime ledger version must not reach the v2 projection either.
+  f.events.db.prepare("UPDATE ledger_revision SET version = 99").run();
+
+  const rebuilt = await consoleFixture(t, f.stateDir);
+  const rebuiltHeaders = await rebuilt.signIn();
+  assert.deepEqual(stripRefs(await read(rebuilt, rebuiltHeaders)), before);
+});
+
+test("SSE raises v2 changes only after the commit lands", async (t) => {
+  const f = await v2Fixture(t);
+  const web = await consoleFixture(t, f.stateDir, { pollIntervalMs: 60_000 });
+  const headers = await web.signIn();
+  const initial = await readJson<V2Snapshot>(web, snapshotPath, headers);
+  assert.equal(initial.v2.counts.works, 3);
+  const stream = await openEvents(t, web, headers, initial.streamCursor);
+  assert.equal(await stream.next(), "comment");
+
+  // An uncommitted work row must not appear and must not advance the stream.
+  f.events.db.exec("BEGIN");
+  f.events.db.prepare(`INSERT INTO work_index (work_id, repository, target, anchor_task_id, child_conversation_id, discord_scope_id, disposition)
+    VALUES ('w-uncommitted', 'fixture/console', NULL, '11', '8', 'scope-1', NULL)`).run();
+  f.events.db.exec("ROLLBACK");
+  web.notify();
+  const unchanged = await readJson<V2Snapshot>(web, snapshotPath, headers);
+  assert.equal(unchanged.v2.counts.works, 3);
+  assert.equal(unchanged.streamCursor, initial.streamCursor);
+
+  f.store.registerWorkIndex({ workId: "w-late", repository: "fixture/console", target: "issue:9",
+    anchorTaskId: "11", childConversationId: "8", discordScopeId: "scope-1" });
+  web.notify();
+  assert.deepEqual(await stream.next(), { id: initial.streamCursor + 1, event: "changed", data: { sources: ["events"] } });
+  const committed = await readJson<V2Snapshot>(web, snapshotPath, headers);
+  assert.equal(committed.v2.counts.works, 4);
+  assert.deepEqual(committed.v2.works.map((work) => work.workId), ["w-active", "w-done", "w-gate", "w-late"]);
+
+  const writer = new DatabaseSync(f.statePath);
+  try {
+    writer.prepare("INSERT INTO entries (id, conversation_id, head, commit_seq, record) VALUES (100, 7, NULL, 4, ?)")
+      .run(JSON.stringify({ kind: "pi.assistant", model: [{ role: "assistant", content: "已提交的结论" }] }));
+  } finally { writer.close(); }
+  web.notify();
+  assert.deepEqual(await stream.next(), { id: initial.streamCursor + 2, event: "changed", data: { sources: ["pi"] } });
+  const transcript = await readJson<{ items: { entryId: number; preview: string }[] }>(
+    web, `/v1/view/works/${encodeURIComponent((await readJson<V2Page<V2Work>>(web, "/v1/view/works?filter=active",
+      headers)).items[0].ref)}/transcript?limit=1`, headers);
+  assert.deepEqual(transcript.items.map((item) => [item.entryId, item.preview]), [[100, "已提交的结论"]]);
+  await stream.disconnect();
+});
+
+test("v2 projection redacts secrets and local paths and keeps external text literal", async (t) => {
+  const f = await v2Fixture(t);
+  const secret = "synthetic-v2-path-secret";
+  const markup = "<b>demo</b>";
+  const db = new DatabaseSync(f.statePath);
+  try {
+    db.prepare("UPDATE tasks SET record = ? WHERE id = 14").run(JSON.stringify({ id: 14, conversationId: 9,
+      kind: "pi.tool", background: false, state: { status: "sleeping", until: time + 600_000,
+        signals: [{ signal: "human_gate", key: "gate-1" }] },
+      startedAt: time - 3_000, input: { tool: "ask_operator", prompt: `${markup} ${secret} /Users/example/demo.txt` } }));
+    db.prepare("UPDATE entries SET record = ? WHERE id = 3").run(JSON.stringify({ kind: "pi.user",
+      model: [{ role: "user", content: `${markup} ${secret} /Volumes/team/demo.md` }] }));
+  } finally { db.close(); }
+  f.events.db.prepare("UPDATE effects SET canonical_payload_summary = ? WHERE effect_id = 'e-open'")
+    .run(`${markup} ${secret} /Users/example/demo.txt`);
+  f.store.beginWorkEffect({ effectId: "e-receipt-path", workId: "w-active", intent: "discord.send",
+    canonicalPayloadSummary: "receipt effect" });
+  f.store.markWorkEffectUnknown("e-receipt-path");
+  f.store.recordWorkEffectReceipt("e-receipt-path", `/private/var/demo/${secret}.txt`);
+
+  const web = await consoleFixture(t, f.stateDir, { redactionSecrets: [secret] });
+  const headers = await web.signIn();
+  const works = await readJson<V2Page<V2Work>>(web, "/v1/view/works?filter=all&limit=10", headers);
+  const gate = works.items.find((item) => item.workId === "w-gate")!;
+  const detail = await readJson<{ tasks: { kind: string; input: string | null; waitingOn: string[] }[];
+    gates: { payloadHash: string }[] }>(web, `/v1/view/works/${encodeURIComponent(gate.ref)}/overview`, headers);
+  const transcript = await readJson<{ items: { preview: string }[] }>(
+    web, `/v1/view/works/${encodeURIComponent(gate.ref)}/transcript?limit=10`, headers);
+  const effects = await readJson<{ items: V2Effect[] }>(web, "/v1/view/effects?settlement=all&limit=10", headers);
+  const snapshot = await readJson<V2Snapshot>(web, snapshotPath, headers);
+  const open = effects.items.find((effect) => effect.effectId === "e-open")!;
+  const receipt = effects.items.find((effect) => effect.effectId === "e-receipt-path")!;
+  assert.deepEqual(detail.tasks.find((task) => task.kind === "pi.tool")!.waitingOn, ["human_gate"]);
+  const markupTexts = [detail.tasks.find((task) => task.kind === "pi.tool")!.input, transcript.items[0].preview, open.payloadSummary,
+    snapshot.v2.effects.find((effect) => effect.effectId === "e-open")!.payloadSummary];
+  for (const value of [...markupTexts, receipt.remoteReceipt]) {
+    assert.ok(typeof value === "string", "every v2 text field must stay a string");
+    assert.ok(!value.includes(secret), `known secrets must be redacted: ${value}`);
+    assert.ok(!value.includes("/Users/example/demo.txt") && !value.includes("/Volumes/team/demo.md")
+      && !value.includes("/private/var/demo"), `local absolute paths must be redacted: ${value}`);
+    assert.ok(value.includes("[LOCAL PATH]"), `redacted text must keep the path marker: ${value}`);
+  }
+  for (const value of markupTexts) assert.ok(value!.includes(markup), `external markup must stay literal text: ${value}`);
+  assert.match(detail.gates[0].payloadHash, /^[a-f0-9]{64}$/, "non-text gate fields stay unchanged");
+});

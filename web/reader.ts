@@ -4,7 +4,8 @@ import type { BigIntStats, Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SQLOutputValue } from "node:sqlite";
-import { approvalViewIdSql, eventTimelineSources, eventTimelineTime, missingContextTime, missingTimelineTime } from "../durable_store.ts";
+import { approvalViewIdSql, committedConversationEntries, eventTimelineSources, eventTimelineTime, missingContextTime, missingTimelineTime, projectV2Facts, v2WorkLifecycles } from "../durable_store.ts";
+import { redactLocalPaths } from "../path_redaction.ts";
 import { stableKey } from "../event_router.ts";
 import { bucketEntryKind, ledgerField, ledgerHour, ledgerTime, redactBucketText } from "../bucket_entries.ts";
 import { redact } from "./redact.ts";
@@ -19,12 +20,16 @@ type RowSource = {
 export const inboxFilters = ["all", "subscribed", "unsubscribed", "delivered", "attention"] as const;
 export const transactionFilters = ["all", "active", "running", "queued", "waiting", "waiting-approval", "waiting-external", "waiting-human", "completed", "cancelled"] as const;
 export const timelineTypes = ["inbox", "delivery", "transaction", "message", "bucket", "ledger"] as const;
+export const workFilters = ["all", ...v2WorkLifecycles] as const;
+export const effectSettlements = ["all", "open", "unknown", "receipt"] as const;
 export const rawKinds = ["inbox", "delivery", "route", "transaction", "effect", "bucket-doc", "bucket-entry", "worker-entry", "callback", "ledger-entry"] as const;
 type InboxFilter = typeof inboxFilters[number];
+type WorkFilter = typeof workFilters[number];
+type EffectFilter = typeof effectSettlements[number];
 type TransactionFilter = typeof transactionFilters[number];
 type TimelineType = typeof timelineTypes[number];
 export type RawKind = typeof rawKinds[number];
-type RefFamily = "buckets" | "dialogue-buckets" | "transactions" | "worker-sessions" | "raw";
+type RefFamily = "buckets" | "dialogue-buckets" | "transactions" | "works" | "worker-sessions" | "raw";
 type Worker = { transactionId: string; workspace: string; piSession: string };
 type Source = "events" | "pi" | "transcripts" | "bucket" | "slots";
 type TranscriptRevision = { stat: Stats; scanned: number; version: number };
@@ -680,6 +685,8 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
 
   const emptySlots = { used: 0, limit: maxConcurrentTransactions, consultUsed: 0,
     consultLimit: Math.max(1, maxConcurrentTransactions - 1), stalledCount: 0, holders: [] };
+  const emptyV2 = { counts: { works: 0, active: 0, waitingGate: 0, waitingTime: 0, done: 0, stopped: 0, handedOff: 0,
+    gates: 0, effects: { open: 0, unknown: 0, receipt: 0 } }, works: [], gates: [], effects: [] };
 
   function snapshot(): Record<string, unknown> {
     const db = eventDb();
@@ -687,7 +694,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     const at = now();
     const empty = { currentHour: hour, bucket: null, buckets: [], dialogueBuckets: [], ledger: { version: 0, entries: [] }, subscriptions: [],
       historicalSubscriptions: [], transactions: [], recentRoutes: [], recentDeliveries: [], cursor: cursorState(undefined),
-      inboxCounts: emptyInboxCounts, transactionCounts: emptyTransactionCounts, slots: emptySlots };
+      inboxCounts: emptyInboxCounts, transactionCounts: emptyTransactionCounts, slots: emptySlots, v2: emptyV2 };
     if (!db) return cleanFields(empty);
     return readTransaction(db, () => {
       const durable = hasTable(db, "transactions");
@@ -735,8 +742,17 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
         ledger: { ...ledger, entries: ledger.entries.map((row) => withRef({ ...row, session_binding: decode(row.session_binding),
           githubUrl: githubUrl(row.repository, row.objectKind, row.objectNumber) }, "transactions", String(row.transactionId))) },
         transactions: transactions.map((row) => withRef({ ...unpack(row, "hcFinishedChildren"), countsSlot: !!row.countsSlot, githubUrl: githubUrl(row.repository, row.objectKind, row.objectNumber) },
-          "transactions", String(row.transactionId))) };
+          "transactions", String(row.transactionId))),
+        v2: v2Snapshot() };
     });
+  }
+
+  function v2Snapshot() {
+    const projection = v2Projection();
+    if (!projection) return emptyV2;
+    return { counts: projection.counts, works: projection.works.slice(0, 50).map(v2WorkView),
+      gates: projection.gates.slice(0, 50).map(v2GateView),
+      effects: projection.effects.slice(-50).reverse().map(v2EffectView) };
   }
 
   function inbox(filter: InboxFilter, { cursor, limit }: Page) {
@@ -1394,6 +1410,117 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     return { data: bytes > maxDetailRecordBytes ? { truncated: true, bytes } : redacted } as const;
   }
 
+  // ---- committed v2 projection -------------------------------------------------
+  // Works, waits, effects and terminal states come from committed `work_index`, `effects`,
+  // and Pi Durable task/transcript rows. Nothing here reads the Active Ledger runtime or a
+  // derived index, so a deleted projection index or view cannot change what is shown.
+
+  function redactPaths(value: unknown): unknown {
+    if (typeof value === "string") return redactLocalPaths(value, true);
+    if (Array.isArray(value)) return value.map(redactPaths);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, child]) => [key, redactPaths(child)]));
+    }
+    return value;
+  }
+
+  /** Committed v2 text hides known secrets and local absolute paths, and stays plain text. */
+  function v2Text(value: unknown, max?: number) {
+    return preview(redact(redactPaths(value), redactionSecrets?.() ?? viewerSecret), max);
+  }
+
+  function v2Projection(workId?: string) {
+    const db = eventDb();
+    return db ? projectV2Facts({ events: db, pi: piDb(), workId }) : undefined;
+  }
+
+  function v2TaskView(task: { taskId: string; kind: string; status: string; background: boolean; abortRequested: boolean;
+    owner: string | null; startedAt: number | null; endedAt: number | null; waitingOn: string[];
+    sleepingUntil: number | null; inputSummary: string | null }) {
+    return cleanFields({ taskId: task.taskId, kind: task.kind, status: task.status, background: task.background,
+      abortRequested: task.abortRequested, owner: task.owner,
+      startedAt: task.startedAt === null ? null : isoTime(task.startedAt),
+      endedAt: task.endedAt === null ? null : isoTime(task.endedAt),
+      waitingOn: task.waitingOn, sleepingUntil: task.sleepingUntil === null ? null : isoTime(task.sleepingUntil),
+      input: v2Text(task.inputSummary) });
+  }
+
+  function v2GateView(gate: { workId: string; gateId: string | null; taskId: string; entry: string | null;
+    payloadHash: string | null; expectedSha: string | null; taskKind: string; waitingOn: string[]; since: number | null }) {
+    return cleanFields({ gateId: gate.gateId, taskId: gate.taskId, entry: gate.entry, taskKind: gate.taskKind,
+      payloadHash: gate.payloadHash, expectedSha: gate.expectedSha, waitingOn: gate.waitingOn,
+      since: gate.since === null ? null : isoTime(gate.since), workRef: navigationRef("works", gate.workId) });
+  }
+
+  function v2EffectView(effect: { effectId: string; workId: string; intent: string; canonicalPayloadSummary: string;
+    approvalRef: string | null; remoteReceipt: string | null; settlement: string }) {
+    return cleanFields({ effectId: effect.effectId, workId: effect.workId, settlement: effect.settlement,
+      intent: v2Text(effect.intent), payloadSummary: v2Text(effect.canonicalPayloadSummary),
+      approvalRef: v2Text(effect.approvalRef), remoteReceipt: v2Text(effect.remoteReceipt),
+      workRef: navigationRef("works", effect.workId) });
+  }
+
+  function v2WorkView(work: { workId: string; repository: string; target: string | null; lifecycle: string;
+    disposition: string | null; anchorTaskId: string; childConversationId: string; discordScopeId: string;
+    effectCounts: { open: number; unknown: number; receipt: number };
+    childConversationEntries: { count: number; lastEntryId: number | null };
+    liveSubmissions: number; gates: unknown[]; effects: unknown[]; tasks: unknown[] }) {
+    return withRef({ workId: work.workId, repository: work.repository, target: work.target, lifecycle: work.lifecycle,
+      disposition: work.disposition, anchorTaskId: work.anchorTaskId, childConversationId: work.childConversationId,
+      discordScopeId: work.discordScopeId, effectCounts: work.effectCounts, gateCount: work.gates.length,
+      effectCount: work.effects.length, taskCount: work.tasks.length,
+      childEntries: work.childConversationEntries.count, lastEntryId: work.childConversationEntries.lastEntryId,
+      liveSubmissions: work.liveSubmissions }, "works", work.workId);
+  }
+
+  function v2Page<T>(values: T[], page: Page, item: (value: T) => unknown) {
+    const start = page.cursor?.[0] ?? 0;
+    const slice = values.slice(start, start + page.limit);
+    const next = start + slice.length < values.length ? [start + slice.length] : null;
+    return { items: slice.map(item), nextCursor: next, hasMore: next !== null, total: values.length };
+  }
+
+  function works(filter: WorkFilter, page: Page) {
+    const projection = v2Projection();
+    if (!projection) return { items: [], nextCursor: null, hasMore: false, total: 0, cursor: cursorState(undefined) };
+    const selected = filter === "all" ? projection.works : projection.works.filter((work) => work.lifecycle === filter);
+    return { ...v2Page(selected, page, (work) => ({ ...v2WorkView(work),
+      gates: work.gates.map(v2GateView) })), counts: projection.counts, cursor: cursorState(eventDb()) };
+  }
+
+  function effects(filter: EffectFilter, page: Page) {
+    const projection = v2Projection();
+    if (!projection) return { items: [], nextCursor: null, hasMore: false, total: 0, cursor: cursorState(undefined) };
+    const selected = (filter === "all" ? projection.effects : projection.effects.filter((effect) => effect.settlement === filter))
+      .slice().reverse();
+    return { ...v2Page(selected, page, v2EffectView), counts: projection.counts.effects, cursor: cursorState(eventDb()) };
+  }
+
+  function workOverview(id: string) {
+    const projection = v2Projection(id);
+    const work = projection?.works[0];
+    if (!work) return;
+    return { work: v2WorkView(work), tasks: work.tasks.map(v2TaskView), gates: work.gates.map(v2GateView),
+      effects: work.effects.map(v2EffectView), counts: projection!.counts };
+  }
+
+  function workTranscript(id: string, page: Page) {
+    const projection = v2Projection(id);
+    const work = projection?.works[0];
+    const storage = piDb();
+    if (!work) return;
+    const rows = committedConversationEntries(storage, work.childConversationId,
+      { before: page.cursor?.[0], limit: page.limit + 1 });
+    const more = rows.length > page.limit;
+    const pageRows = rows.slice(0, page.limit);
+    const items = pageRows.map((row) => {
+      const clean = redact(redactPaths(decode(row.record)), redactionSecrets?.() ?? viewerSecret);
+      return { entryId: row.entryId, commitSeq: row.commitSeq, ...object(clean), ...transcriptSummary(clean) };
+    });
+    return { work: v2WorkView(work), items, nextCursor: more ? [pageRows[pageRows.length - 1].entryId] : null,
+      hasMore: more };
+  }
+
   function close() {
     if (closed) return;
     closed = true;
@@ -1401,7 +1528,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
   }
 
   return { revisions, snapshot, timeline, inbox, transactions, buckets, bucketOverview, hourlyLedger, bucketTranscript, dialogueBuckets, dialogueTranscript,
-    transactionOverview, transactionContext, transactionEvidence, transactionTranscript, raw, resolveRef, close };
+    transactionOverview, transactionContext, transactionEvidence, transactionTranscript, works, workOverview, workTranscript, effects, raw, resolveRef, close };
 }
 
 export type WebReader = ReturnType<typeof openWebReader>;

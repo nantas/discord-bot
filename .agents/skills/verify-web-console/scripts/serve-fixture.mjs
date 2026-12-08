@@ -22,6 +22,20 @@ const dialogueHour = "2026-01-01T00:00:00Z";
 const dialogueChannel = "100000000000000010";
 const dialogueScope = "fixture-dialogue-scope";
 const iso = (ms) => new Date(ms).toISOString();
+// Committed v2 projection fixtures: three work identities, three effect settlements, one parked gate.
+const v2Works = {
+  active: { workId: "work-active", repository: "fixture/console", target: "pull_request:42",
+    anchorTaskId: "100", childConversationId: "5" },
+  gate: { workId: "work-gate", repository: "fixture/hands", target: null,
+    anchorTaskId: "101", childConversationId: "6" },
+  handoff: { workId: "work-handoff", repository: "fixture/console", target: "issue:31",
+    anchorTaskId: "102", childConversationId: "7" },
+};
+const v2Gate = { gateId: "f".repeat(64), taskId: "103", entry: "ask_operator",
+  payloadHash: "d".repeat(64), expectedSha: "e".repeat(40) };
+const v2Hostile = "<img src=x onerror=alert(1)>";
+const v2LocalPath = "/Users/example/fixture/demo.txt";
+const v2SleepUntil = time + 600_000;
 
 function seedEvents(stateDir) {
   const events = new EventStore(join(stateDir, "events.sqlite3"), "verify-web-console", () => time);
@@ -165,6 +179,33 @@ function seedEvents(stateDir) {
     events.queueBucketEntry({ key: "verify-ledger-only", category: "route", transactionId: null,
       eventTime: "2026-01-01T01:40:00Z", text: "Ledger-only routing decision.", repository: ref.repository.fullName,
       objectKind: ref.object.kind, objectNumber: ref.object.number });
+
+    // Committed v2 facts. The console rebuilds works, waits, and effects from these base rows only.
+    store.registerWorkIndex({ workId: v2Works.active.workId, repository: v2Works.active.repository,
+      target: v2Works.active.target, anchorTaskId: v2Works.active.anchorTaskId,
+      childConversationId: v2Works.active.childConversationId, discordScopeId: "scope-fixture" });
+    store.registerWorkIndex({ workId: v2Works.gate.workId, repository: v2Works.gate.repository,
+      target: v2Works.gate.target, anchorTaskId: v2Works.gate.anchorTaskId,
+      childConversationId: v2Works.gate.childConversationId, discordScopeId: "scope-fixture" });
+    store.registerWorkIndex({ workId: v2Works.handoff.workId, repository: v2Works.handoff.repository,
+      target: v2Works.handoff.target, anchorTaskId: v2Works.handoff.anchorTaskId,
+      childConversationId: v2Works.handoff.childConversationId, discordScopeId: "scope-fixture",
+      disposition: "handed_off" });
+    store.beginWorkEffect({ effectId: "effect-open", workId: v2Works.active.workId, intent: "issue.create",
+      canonicalPayloadSummary: `Draft issue for ${v2Works.active.repository}` });
+    store.beginWorkEffect({ effectId: "effect-unknown", workId: v2Works.gate.workId, intent: "review.publish",
+      canonicalPayloadSummary: `Review body ${v2Hostile} ${v2LocalPath}`, approvalRef: v2Gate.payloadHash });
+    store.markWorkEffectUnknown("effect-unknown");
+    store.beginWorkEffect({ effectId: "effect-receipt", workId: v2Works.handoff.workId, intent: "discord.send",
+      canonicalPayloadSummary: "Handoff message" });
+    store.markWorkEffectUnknown("effect-receipt");
+    store.recordWorkEffectReceipt("effect-receipt", `discord:${guild}/${channel}/${message}`);
+    events.db.exec(`CREATE TABLE IF NOT EXISTS v2_pending_gates (
+      gate_id TEXT PRIMARY KEY, work_id TEXT NOT NULL, task_id TEXT NOT NULL, payload_hash TEXT NOT NULL,
+      expected_sha TEXT, entry TEXT NOT NULL) STRICT;`);
+    events.db.prepare(`INSERT INTO v2_pending_gates (gate_id, work_id, task_id, payload_hash, expected_sha, entry)
+      VALUES (?, ?, ?, ?, ?, ?)`).run(v2Gate.gateId, v2Works.gate.workId, v2Gate.taskId,
+        v2Gate.payloadHash, v2Gate.expectedSha, v2Gate.entry);
     // The manifest is the oracle for values the product derives, such as hashed approval IDs and ledger versions.
     return { persistedLedger, manifest: {
       approvals: {
@@ -173,6 +214,23 @@ function seedEvents(stateDir) {
         audit: { approvalId: replied.approvalId, outcome: "accepted", decision: "reply", evidence: "fixture-evidence" },
       },
       herdr,
+      v2: {
+        works: [
+          { workId: v2Works.active.workId, lifecycle: "active", repository: v2Works.active.repository, target: v2Works.active.target },
+          { workId: v2Works.gate.workId, lifecycle: "waiting-gate", repository: v2Works.gate.repository, target: v2Works.gate.target },
+          { workId: v2Works.handoff.workId, lifecycle: "handed_off", repository: v2Works.handoff.repository, target: v2Works.handoff.target },
+        ],
+        counts: { works: 3, active: 1, waitingGate: 1, waitingTime: 0, done: 0, stopped: 0, handedOff: 1, gates: 1,
+          effects: { open: 1, unknown: 1, receipt: 1 } },
+        gate: v2Gate,
+        effects: [
+          { effectId: "effect-open", settlement: "open", intent: "issue.create" },
+          { effectId: "effect-unknown", settlement: "unknown", intent: "review.publish" },
+          { effectId: "effect-receipt", settlement: "receipt", intent: "discord.send" },
+        ],
+        hostile: v2Hostile,
+        localPath: v2LocalPath,
+      },
       ledger: {
         persisted: { version: persistedLedger.version, transactions: persistedLedger.entries.map((entry) => entry.transactionId) },
         live: { version: liveLedger.version, transactions: liveLedger.entries.map((entry) => entry.transactionId) },
@@ -189,12 +247,33 @@ async function seedConversations(statePath, persistedLedger) {
   const db = new DatabaseSync(statePath);
   try {
     db.exec("INSERT INTO conversations VALUES (2, NULL, NULL, '{}'), (3, NULL, NULL, '{}'), (4, NULL, NULL, '{}')");
+    db.exec("INSERT INTO conversations VALUES (5, NULL, NULL, '{}'), (6, NULL, NULL, '{}'), (7, NULL, NULL, '{}')");
+    const task = db.prepare(`INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record)
+      VALUES (?, ?, ?, ?, 0, 0, ?)`);
+    task.run(100, 5, "pi.generation", "running", JSON.stringify({ id: 100, conversationId: 5, kind: "pi.generation",
+      background: false, state: { status: "running" }, startedAt: time - 5_000, input: { objective: "Review PR #42" } }));
+    task.run(101, 6, "pi.generation", "waiting", JSON.stringify({ id: 101, conversationId: 6, kind: "pi.generation",
+      background: false, state: { status: "waiting", on: [103], policy: "all" }, startedAt: time - 3_000 }));
+    // Pi parks the ask_operator tool task on the HumanGate signal while its generation waits on it.
+    task.run(103, 6, "pi.tool", "sleeping", JSON.stringify({ id: 103, conversationId: 6, kind: "pi.tool",
+      background: false, state: { status: "sleeping", until: v2SleepUntil,
+        signals: [{ signal: "human_gate", key: v2Gate.gateId }] },
+      startedAt: time - 2_500, input: { tool: "ask_operator" } }));
+    task.run(102, 7, "pi.generation", "terminal", JSON.stringify({ id: 102, conversationId: 7, kind: "pi.generation",
+      background: false, state: { status: "terminal" }, endedAt: time - 1_000 }));
     const entry = db.prepare("INSERT INTO entries VALUES (?, ?, NULL, ?, ?)");
     entry.run(1, 2, 1, JSON.stringify({ message: { role: "assistant", content: "Bucket review is ready for inspection." } }));
     entry.run(2, 2, 2, JSON.stringify({ message: { role: "user", content: "Check the active review." } }));
     entry.run(3, 3, 1, JSON.stringify({ message: { role: "assistant", content: "Historical bucket handoff." } }));
     entry.run(4, 4, 1, JSON.stringify({ message: { role: "user", content: "Summarize the channel discussion." } }));
     entry.run(5, 4, 2, JSON.stringify({ message: { role: "assistant", content: "Channel discussion is ready for review." } }));
+    entry.run(10, 5, 1, JSON.stringify({ kind: "pi.user", model: [{ role: "user", content: "检查 PR #42" }] }));
+    entry.run(11, 5, 2, JSON.stringify({ kind: "pi.assistant", model: [{ role: "assistant", content: [
+      { type: "text", text: "正在读取 diff" }, { type: "toolCall", id: "fixture-v2-tool", name: "read", arguments: { path: "review.md" } },
+    ] }] }));
+    entry.run(12, 6, 3, JSON.stringify({ kind: "pi.tool-result", model: [{ role: "toolResult", toolName: "ask_operator",
+      content: "等待操作者批准" }] }));
+    entry.run(13, 7, 4, JSON.stringify({ kind: "pi.assistant", model: [{ role: "assistant", content: "工作已交接给本地 Agent" }] }));
     const document = db.prepare("INSERT INTO documents VALUES (?, ?, 1, ?, ?, ?, 2, NULL, '{}')");
     const revision = db.prepare("INSERT INTO document_revisions VALUES (?, 1, 'base', 1, ?)");
     for (const [id, kind, key, scope, owner, body] of [

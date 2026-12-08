@@ -1,6 +1,6 @@
 import { consultFailurePhase, consultFailureSummary, discordRequestTitle, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue, SQLOutputValue } from "node:sqlite";
 import { rebuildBucketLedgerIndex, type BucketCategory } from "./bucket_entries.ts";
 import { issueFingerprint, stableKey, validDiscordDispatch, type DiscordDispatchEnvelope, type DiscordRequestState, type DispatchEnvelope, type ObjectRef, type ObjectState, type TransactionRef } from "./event_router.ts";
 import type { EventStore, ReviewReceipt, ReviewRef, RouteIntent, Target } from "./event_store.ts";
@@ -2036,4 +2036,376 @@ export class DurableStore {
       return this.getEffect(effectId)!;
     });
   }
+}
+
+// ---------------------------------------------------------------------------
+// Committed v2 fact projection (read-only)
+//
+// The Web console and the `durable_attach.ts` observer render the same projection.
+// Every function below only reads committed rows: no CREATE, INSERT, UPDATE, DELETE,
+// no derived index, and no view. Deleting derived indexes or views therefore cannot
+// change the projection, and the Active Ledger runtime is never consulted.
+// ---------------------------------------------------------------------------
+
+export const v2WorkLifecycles = ["active", "waiting-gate", "waiting-time", "done", "stopped", "handed_off"] as const;
+export type V2WorkLifecycle = typeof v2WorkLifecycles[number];
+export const v2TaskStatuses = ["pending", "running", "waiting", "sleeping", "completing", "terminal"] as const;
+export type V2TaskStatus = typeof v2TaskStatuses[number];
+
+export interface V2TaskProjection {
+  taskId: string;
+  kind: string;
+  status: V2TaskStatus;
+  background: boolean;
+  abortRequested: boolean;
+  owner: string | null;
+  startedAt: number | null;
+  endedAt: number | null;
+  waitingOn: string[];
+  sleepingUntil: number | null;
+  /** Committed task input, rendered as plain text by the reader. */
+  inputSummary: string | null;
+}
+
+export interface V2GateProjection {
+  workId: string;
+  /** Present only when the committed gate table records this parked task. */
+  gateId: string | null;
+  taskId: string;
+  entry: string | null;
+  payloadHash: string | null;
+  expectedSha: string | null;
+  taskKind: string;
+  waitingOn: string[];
+  since: number | null;
+}
+
+export interface V2EffectProjection extends EffectRecord {
+  pageKey: number;
+}
+
+export interface V2WorkProjection extends WorkIndexRecord {
+  lifecycle: V2WorkLifecycle;
+  tasks: V2TaskProjection[];
+  gates: V2GateProjection[];
+  effects: V2EffectProjection[];
+  effectCounts: { open: number; unknown: number; receipt: number };
+  childConversationEntries: { count: number; lastEntryId: number | null };
+  liveSubmissions: number;
+}
+
+export interface V2ProjectionCounts {
+  works: number;
+  active: number;
+  waitingGate: number;
+  waitingTime: number;
+  done: number;
+  stopped: number;
+  handedOff: number;
+  gates: number;
+  effects: { open: number; unknown: number; receipt: number };
+}
+
+export interface V2Projection {
+  works: V2WorkProjection[];
+  gates: V2GateProjection[];
+  effects: V2EffectProjection[];
+  counts: V2ProjectionCounts;
+}
+
+export interface V2ProjectionSources {
+  /** Committed control-plane facts: `work_index`, `effects`, and the optional gate table. */
+  events: DatabaseSync;
+  /** Pi Durable committed task graph and transcripts. */
+  pi?: DatabaseSync;
+  /** Restrict the projection to one committed work. */
+  workId?: string;
+}
+
+const v2GateTable = "v2_pending_gates";
+const v2GateColumns = ["gate_id", "work_id", "task_id", "payload_hash", "expected_sha", "entry"] as const;
+const taskStatuses = new Set<string>(v2TaskStatuses);
+
+function projectionHasTable(db: DatabaseSync | undefined, table: string): boolean {
+  return !!db?.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table);
+}
+
+function projectionColumns(db: DatabaseSync, table: string): Set<string> {
+  return new Set(db.prepare("SELECT name FROM pragma_table_info(?)").all(table)
+    .map((row) => String((row as Record<string, SQLOutputValue>).name)));
+}
+
+function projectionId(value: string): number | string {
+  return /^(?:0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : value;
+}
+
+function projectionTime(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function projectionText(value: unknown, max = 512): string | null {
+  if (typeof value !== "string" || !value) return null;
+  return value.length <= max ? value : `${value.slice(0, max)}…`;
+}
+
+function projectionIds(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string | number =>
+    typeof item === "string" || typeof item === "number").map(String) : [];
+}
+
+/**
+ * Pi stores a sleeping task's awaited signals as `{ signal, key }` objects, while an older
+ * string form and numeric task ids appear in generation dependencies. Render the signal name.
+ */
+function projectionSignals(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item): string[] => {
+    if (typeof item === "string" || typeof item === "number") return [String(item)];
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      const name = (item as Record<string, unknown>).signal;
+      if (typeof name === "string" && name) return [name];
+    }
+    return [];
+  });
+}
+
+type RecordedTaskState = {
+  kind: string | null;
+  owner: string | null;
+  waitingOn: string[];
+  sleepingUntil: number | null;
+  inputSummary: string | null;
+  startedAt: number | null;
+  endedAt: number | null;
+};
+
+function recordedTaskState(record: SQLOutputValue | undefined): RecordedTaskState {
+  const empty: RecordedTaskState = { kind: null, owner: null, waitingOn: [], sleepingUntil: null,
+    inputSummary: null, startedAt: null, endedAt: null };
+  if (typeof record !== "string") return empty;
+  let value: unknown;
+  try { value = JSON.parse(record); } catch { return empty; }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return empty;
+  const parsed = value as Record<string, unknown>;
+  const state = parsed.state && typeof parsed.state === "object" && !Array.isArray(parsed.state)
+    ? parsed.state as Record<string, unknown> : {};
+  const input = parsed.input === undefined ? null : JSON.stringify(parsed.input);
+  return {
+    kind: typeof parsed.kind === "string" ? parsed.kind : null,
+    owner: typeof parsed.owner === "string" || typeof parsed.owner === "number" ? String(parsed.owner) : null,
+    waitingOn: state.status === "sleeping" ? projectionSignals(state.signals) : projectionIds(state.on),
+    sleepingUntil: state.status === "sleeping" ? projectionTime(state.until) : null,
+    inputSummary: projectionText(input),
+    startedAt: projectionTime(parsed.startedAt),
+    endedAt: projectionTime(parsed.endedAt),
+  };
+}
+
+function projectedTasks(pi: DatabaseSync | undefined, work: WorkIndexRecord): V2TaskProjection[] {
+  if (!pi || !projectionHasTable(pi, "tasks")) return [];
+  const rows = new Map<string, Record<string, SQLOutputValue>>();
+  const select = pi.prepare(`SELECT id, conversation_id, kind, status, abort_requested, background, record
+    FROM tasks WHERE conversation_id = ? ORDER BY id`);
+  for (const row of select.all(projectionId(work.childConversationId))) rows.set(String(row.id), row);
+  const anchor = pi.prepare(`SELECT id, conversation_id, kind, status, abort_requested, background, record
+    FROM tasks WHERE id = ?`).get(projectionId(work.anchorTaskId));
+  if (anchor) rows.set(String(anchor.id), anchor);
+  return [...rows.values()]
+    .map((row) => {
+      const state = recordedTaskState(row.record);
+      const status = String(row.status);
+      return {
+        taskId: String(row.id),
+        kind: state.kind ?? String(row.kind),
+        status: (taskStatuses.has(status) ? status : "terminal") as V2TaskStatus,
+        background: Number(row.background) === 1,
+        abortRequested: Number(row.abort_requested) === 1,
+        owner: state.owner,
+        startedAt: state.startedAt,
+        endedAt: state.endedAt,
+        waitingOn: state.waitingOn,
+        sleepingUntil: state.sleepingUntil,
+        inputSummary: state.inputSummary,
+      };
+    })
+    .sort((left, right) => Number(left.taskId) - Number(right.taskId) || left.taskId.localeCompare(right.taskId));
+}
+
+function childConversationStats(pi: DatabaseSync | undefined, conversationId: string) {
+  if (!pi || !projectionHasTable(pi, "entries")) return { count: 0, lastEntryId: null };
+  const row = pi.prepare("SELECT count(*) AS count, max(id) AS lastEntryId FROM entries WHERE conversation_id = ?")
+    .get(projectionId(conversationId));
+  return { count: Number(row?.count ?? 0), lastEntryId: row?.lastEntryId == null ? null : Number(row.lastEntryId) };
+}
+
+function liveSubmissionCount(pi: DatabaseSync | undefined, conversationId: string) {
+  if (!pi || !projectionHasTable(pi, "submissions")) return 0;
+  const row = pi.prepare(`SELECT count(*) AS count FROM submissions
+    WHERE conversation_id = ? AND status IN ('queued', 'placed')`).get(projectionId(conversationId));
+  return Number(row?.count ?? 0);
+}
+
+function pendingGateRows(events: DatabaseSync): Map<string, Record<string, SQLOutputValue>> {
+  const gates = new Map<string, Record<string, SQLOutputValue>>();
+  if (!projectionHasTable(events, v2GateTable)) return gates;
+  const columns = projectionColumns(events, v2GateTable);
+  if (!v2GateColumns.every((column) => columns.has(column))) return gates;
+  const rows = events.prepare(`SELECT gate_id, work_id, task_id, payload_hash, expected_sha, entry
+    FROM ${v2GateTable} ORDER BY gate_id`).all() as Record<string, SQLOutputValue>[];
+  for (const row of rows) gates.set(`${String(row.work_id)}\u0000${String(row.task_id)}`, row);
+  return gates;
+}
+
+/**
+ * A parked HumanGate is a committed gate row, not merely a waiting task. Pi parks the tool task
+ * (`ask_operator`, `apply_change`) in `sleeping` while the owning generation stays `waiting` on that
+ * child, so the gate must be joined by its own `task_id` rather than inferred from the parent's wait.
+ */
+function projectedGates(tasks: V2TaskProjection[], workId: string,
+  pending: Map<string, Record<string, SQLOutputValue>>): V2GateProjection[] {
+  const byTask = new Map(tasks.map((task) => [task.taskId, task]));
+  const gates: V2GateProjection[] = [];
+  for (const [key, row] of pending) {
+    if (!key.startsWith(`${workId}\u0000`)) continue;
+    const taskId = String(row.task_id);
+    const task = byTask.get(taskId);
+    gates.push({
+      workId,
+      gateId: String(row.gate_id),
+      taskId,
+      entry: String(row.entry),
+      payloadHash: String(row.payload_hash),
+      expectedSha: row.expected_sha == null ? null : String(row.expected_sha),
+      taskKind: task?.kind ?? "unknown",
+      waitingOn: task?.waitingOn ?? [],
+      since: task?.startedAt ?? null,
+    });
+  }
+  return gates.sort((left, right) => Number(left.taskId) - Number(right.taskId) || left.taskId.localeCompare(right.taskId));
+}
+
+function workLifecycle(work: WorkIndexRecord, tasks: V2TaskProjection[], gates: V2GateProjection[],
+  liveSubmissions: number): V2WorkLifecycle {
+  if (work.disposition === "stopped") return "stopped";
+  if (work.disposition === "handed_off") return "handed_off";
+  if (gates.length > 0) return "waiting-gate";
+  // A sleeping task without a committed gate waits on a timer or a non-gate signal.
+  if (tasks.some((task) => task.status === "sleeping")) return "waiting-time";
+  // A waiting task whose dependency is still running is ordinary progress, not a parked gate.
+  if (tasks.length > 0 && tasks.every((task) => task.status === "terminal") && liveSubmissions === 0) return "done";
+  return "active";
+}
+
+function committedEffectRows(events: DatabaseSync, workId?: string): V2EffectProjection[] {
+  if (!projectionHasTable(events, "effects")) return [];
+  const rows = (workId === undefined
+    ? events.prepare(`SELECT rowid AS pageKey, effect_id, work_id, intent, canonical_payload_summary,
+        approval_ref, remote_receipt, settlement FROM effects ORDER BY rowid`).all()
+    : events.prepare(`SELECT rowid AS pageKey, effect_id, work_id, intent, canonical_payload_summary,
+        approval_ref, remote_receipt, settlement FROM effects WHERE work_id = ? ORDER BY rowid`).all(workId)) as Record<string, SQLOutputValue>[];
+  return rows.map((row) => ({
+    pageKey: Number(row.pageKey),
+    effectId: String(row.effect_id),
+    workId: String(row.work_id),
+    intent: String(row.intent),
+    canonicalPayloadSummary: String(row.canonical_payload_summary),
+    approvalRef: row.approval_ref == null ? null : String(row.approval_ref),
+    remoteReceipt: row.remote_receipt == null ? null : String(row.remote_receipt),
+    settlement: String(row.settlement) as EffectRecord["settlement"],
+  }));
+}
+
+/** Project every committed v2 work, effect, and parked gate straight from durable rows. */
+export function projectV2Facts({ events, pi, workId }: V2ProjectionSources): V2Projection {
+  const works: V2WorkProjection[] = [];
+  const effects = committedEffectRows(events, workId);
+  if (projectionHasTable(events, "work_index")) {
+    const rows = (workId === undefined
+      ? events.prepare(`SELECT work_id, repository, target, anchor_task_id, child_conversation_id, discord_scope_id, disposition
+          FROM work_index ORDER BY work_id`).all()
+      : events.prepare(`SELECT work_id, repository, target, anchor_task_id, child_conversation_id, discord_scope_id, disposition
+          FROM work_index WHERE work_id = ?`).all(workId)) as Record<string, SQLOutputValue>[];
+    const gates = pendingGateRows(events);
+    for (const row of rows) {
+      const work: WorkIndexRecord = {
+        workId: String(row.work_id),
+        repository: String(row.repository),
+        target: row.target == null ? null : String(row.target),
+        anchorTaskId: String(row.anchor_task_id),
+        childConversationId: String(row.child_conversation_id),
+        discordScopeId: String(row.discord_scope_id),
+        disposition: row.disposition == null ? null : String(row.disposition) as WorkTerminalDisposition,
+      };
+      const tasks = projectedTasks(pi, work);
+      const workGates = projectedGates(tasks, work.workId, gates);
+      const workEffects = effects.filter((effect) => effect.workId === work.workId);
+      const liveSubmissions = liveSubmissionCount(pi, work.childConversationId);
+      works.push({
+        ...work,
+        lifecycle: workLifecycle(work, tasks, workGates, liveSubmissions),
+        tasks,
+        gates: workGates,
+        effects: workEffects,
+        effectCounts: {
+          open: workEffects.filter((effect) => effect.settlement === "open").length,
+          unknown: workEffects.filter((effect) => effect.settlement === "unknown").length,
+          receipt: workEffects.filter((effect) => effect.settlement === "receipt").length,
+        },
+        childConversationEntries: childConversationStats(pi, work.childConversationId),
+        liveSubmissions,
+      });
+    }
+  }
+  const liveGates = works.flatMap((work) => work.gates);
+  const effectCounts = {
+    open: effects.filter((effect) => effect.settlement === "open").length,
+    unknown: effects.filter((effect) => effect.settlement === "unknown").length,
+    receipt: effects.filter((effect) => effect.settlement === "receipt").length,
+  };
+  return {
+    works,
+    gates: liveGates,
+    effects,
+    counts: {
+      works: works.length,
+      active: works.filter((work) => work.lifecycle === "active").length,
+      waitingGate: works.filter((work) => work.lifecycle === "waiting-gate").length,
+      waitingTime: works.filter((work) => work.lifecycle === "waiting-time").length,
+      done: works.filter((work) => work.lifecycle === "done").length,
+      stopped: works.filter((work) => work.lifecycle === "stopped").length,
+      handedOff: works.filter((work) => work.lifecycle === "handed_off").length,
+      gates: liveGates.length,
+      effects: effectCounts,
+    },
+  };
+}
+
+/** Read committed transcript entries for one Pi Durable conversation, newest first unless `after` is given. */
+export function committedConversationEntries(
+  pi: DatabaseSync | undefined,
+  conversationId: string,
+  { before, after, limit }: { before?: number; after?: number; limit: number },
+): { entryId: number; conversationId: string; commitSeq: number; record: string }[] {
+  if (!pi || !projectionHasTable(pi, "entries")) return [];
+  const ascending = after !== undefined;
+  const rows = (ascending
+    ? pi.prepare(`SELECT id, conversation_id, commit_seq, record FROM entries
+        WHERE conversation_id = ? AND id > ? ORDER BY id ASC LIMIT ?`).all(projectionId(conversationId), after, limit)
+    : pi.prepare(`SELECT id, conversation_id, commit_seq, record FROM entries
+        WHERE conversation_id = ? AND id < ? ORDER BY id DESC LIMIT ?`)
+      .all(projectionId(conversationId), before ?? Number.MAX_SAFE_INTEGER, limit)) as Record<string, SQLOutputValue>[];
+  return rows.map((row) => ({ entryId: Number(row.id), conversationId: String(row.conversation_id),
+    commitSeq: Number(row.commit_seq), record: String(row.record) }));
+}
+
+/** Detect committed changes without reading transcript payloads. */
+export function committedRevision(db: DatabaseSync | undefined): string {
+  if (!db) return "absent";
+  const dataVersion = Number(db.prepare("PRAGMA data_version").get()?.data_version ?? 0);
+  const sequence = projectionHasTable(db, "durable_metadata")
+    ? String((db.prepare("SELECT next_seq - 1 AS seq FROM durable_metadata").get() as Record<string, SQLOutputValue> | undefined)?.seq ?? 0)
+    : projectionHasTable(db, "entries")
+      ? String((db.prepare("SELECT max(commit_seq) AS seq FROM entries").get() as Record<string, SQLOutputValue> | undefined)?.seq ?? 0)
+      : "0";
+  return `${dataVersion}:${sequence}`;
 }

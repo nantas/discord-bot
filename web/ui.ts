@@ -155,7 +155,8 @@ const connectionBadge = byId("connection");
 const logout = byId("logout");
 const nav = byId("view-nav");
 const views = {
-  timeline: "总览与全局时间线", inbox: "收件箱与投递", transactions: "事务中心", buckets: "Bucket 管理",
+  timeline: "总览与全局时间线", inbox: "收件箱与投递", transactions: "事务中心", works: "Works 与 Effects",
+  buckets: "Bucket 管理",
 };
 const labels = {
   inbox: "收件箱", delivery: "轮询投递", transaction: "事务", message: "发出消息", bucket: "Bucket", ledger: "控制面总账",
@@ -174,13 +175,16 @@ const labels = {
   eventCallback: "事件回执", recovery: "恢复记录", route: "路由决策", subscription: "订阅",
   dispatch: "事务派发", phase: "Phase", blocker: "阻塞", discord: "Discord 通知", "discord.bucket-entry": "控制面记录",
   "discord-send": "Discord 发送", "discord-edit": "Discord 编辑", "discord-thread": "Discord 线程",
+  "waiting-gate": "等待门禁", "waiting-time": "等待时间", done: "已完成", stopped: "已停止", "handed_off": "已交接",
+  sleeping: "驻留等待",
+  open: "未收敛", unknown: "结果未知", receipt: "已收回执", ask_operator: "询问操作者", apply_change: "外部写入门禁",
   recorded: "已记录", "Subscription delivery": "订阅投递", "Worker callback": "Worker 回调", "Worker heartbeat": "Worker 心跳", "Hourly bucket": "小时 Bucket",
 };
 const statuses = {
-  bad: ["stale", "untrusted", "attention"],
-  warn: ["pending", "queued", "waiting", "waiting-human", "waiting-approval", "waiting-external"],
-  good: ["active", "running", "completed", "acknowledged", "delivered", "subscribed", "already_delivered"],
-  neutral: ["unsubscribed", "ignored", "historical", "duplicate", "cancelled"],
+  bad: ["stale", "untrusted", "attention", "unknown"],
+  warn: ["pending", "queued", "waiting", "waiting-human", "waiting-approval", "waiting-external", "waiting-gate", "waiting-time", "open"],
+  good: ["active", "running", "completed", "done", "receipt", "acknowledged", "delivered", "subscribed", "already_delivered"],
+  neutral: ["unsubscribed", "ignored", "historical", "duplicate", "cancelled", "stopped", "handed_off"],
 };
 const utc = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "medium", timeZone: "UTC" });
 let active;
@@ -1121,6 +1125,130 @@ function showBucket(owner, host, ref) {
   remoteList(owner, conversation, path + "/transcript", {}, { name: chatName, render: transcriptRow });
 }
 
+function workLabel(item) {
+  return [item.repository, item.target].filter(Boolean).join(" · ") || "未命名工作";
+}
+function workShortId(item) {
+  return typeof item.workId === "string" ? item.workId.slice(0, 12) : "—";
+}
+function workRow(item, selected, select) {
+  const effects = item.effectCounts ?? { open: 0, unknown: 0, receipt: 0 };
+  const card = box("article", "card phase",
+    box("div", "badges", pill(item.lifecycle), item.disposition ? pill(item.disposition) : undefined,
+      item.gateCount ? pill("attention", "门禁 " + item.gateCount) : undefined),
+    el("h3", workLabel(item), "mono"),
+    el("p", "work " + workShortId(item) + " · 任务 " + (item.taskCount ?? 0) + " · 子会话记录 " + (item.childEntries ?? 0), "mono muted"),
+    el("p", "效果 未收敛 " + effects.open + " · 未知 " + effects.unknown + " · 回执 " + effects.receipt, "summary"),
+    actions(button("查看详情", () => select(item.ref ?? item.workId))));
+  if (selected === (item.ref ?? item.workId)) card.setAttribute("aria-current", "true");
+  return card;
+}
+function gateTable(gates) {
+  return dataTable(["门禁", "入口", "任务", "载荷哈希", "目标 SHA", "等待对象"], gates.map((gate) => [
+    gate.gateId ? gate.gateId.slice(0, 12) : "task-" + gate.taskId,
+    label(gate.entry, gate.taskKind) + " · " + gate.taskKind,
+    gate.taskId,
+    gate.payloadHash ? gate.payloadHash.slice(0, 12) : "—",
+    gate.expectedSha ?? "—",
+    (gate.waitingOn ?? []).join(", ") || "—",
+  ]));
+}
+function taskTable(tasks) {
+  return dataTable(["任务", "类型", "状态", "等待对象", "后台", "中止标记", "开始", "结束"], tasks.map((task) => [
+    task.taskId, task.kind, pill(task.status), (task.waitingOn ?? []).join(", ") || "—",
+    task.background ? "是" : "否", task.abortRequested ? "是" : "否",
+    dateText(task.startedAt) ?? "—", dateText(task.endedAt) ?? "—",
+  ]));
+}
+function effectTable(effects) {
+  return dataTable(["效果", "结算", "意图", "载荷摘要", "回执"], effects.map((effect) => [
+    effect.effectId, pill(effect.settlement), label(effect.intent), effect.payloadSummary ?? "—", effect.remoteReceipt ?? "未收回执",
+  ]));
+}
+function v2Overview(snapshot) {
+  const v2 = snapshot?.v2;
+  if (!v2) return feedback("正在读取 WorkIndex 投影…", true);
+  const counts = v2.counts;
+  const header = el("p", "Works " + counts.works + " · 活跃 " + counts.active + " · 等待门禁 " + counts.waitingGate +
+    " · 等待时间 " + counts.waitingTime + " · 完成 " + counts.done + " · 停止 " + counts.stopped + " · 交接 " + counts.handedOff +
+    " · 效果 未收敛 " + counts.effects.open + " / 未知 " + counts.effects.unknown + " / 回执 " + counts.effects.receipt, "muted");
+  const gates = v2.gates.length ? gateTable(v2.gates) : feedback("没有挂起的门禁。");
+  const works = v2.works.length ? dataTable(["工作", "状态", "效果 未收敛/未知/回执", "子会话记录"], v2.works.map((work) => [
+    button(workShortId(work), () => showView("works", work.ref)),
+    pill(work.lifecycle), (work.effectCounts.open + " / " + work.effectCounts.unknown + " / " + work.effectCounts.receipt),
+    String(work.childEntries ?? 0),
+  ])) : feedback("没有已提交的工作。");
+  return box("div", "stack", header, group("挂起门禁", gates), group("已提交工作", works));
+}
+function showWorkDetail(owner, host, ref) {
+  const path = "works/" + encodeURIComponent(ref);
+  const status = el("div");
+  const gates = el("div", null, "stack");
+  const tasks = el("div", null, "stack");
+  const effects = el("div", null, "stack");
+  const chat = el("div", null, "stack");
+  host.replaceChildren(box("div", "stack", status, gates, tasks, effects, group("子会话记录", chat)));
+  mountOverview(owner, path + "/overview", status, "无法读取工作投影。", (page) => {
+    const work = page.work;
+    status.replaceChildren(
+      el("h2", workLabel(work), "mono"),
+      box("div", "badges", pill(work.lifecycle), work.disposition ? pill(work.disposition) : undefined,
+        el("span", "work " + workShortId(work), "mono muted")),
+      fields([
+        ["仓库", work.repository], ["目标", work.target], ["终态处置", work.disposition],
+        ["Discord 范围", work.discordScopeId], ["Anchor 任务", work.anchorTaskId], ["子会话", work.childConversationId],
+        ["子会话记录", work.childEntries + " 条" + (work.lastEntryId == null ? "" : " · 最新 " + work.lastEntryId)],
+        ["在途提交", work.liveSubmissions], ["门禁", String(work.gateCount)], ["效果", String(work.effectCount)],
+      ]),
+    );
+    gates.replaceChildren(group("挂起门禁", page.gates.length ? gateTable(page.gates) : feedback("该工作没有挂起的门禁。")));
+    tasks.replaceChildren(group("Pi 任务图", page.tasks.length ? taskTable(page.tasks) : feedback("没有该工作的任务记录。")));
+    effects.replaceChildren(group("Effects", page.effects.length ? effectTable(page.effects) : feedback("该工作没有外部写入效果。")));
+  });
+  remoteList(owner, chat, path + "/transcript", {}, { name: "子会话记录", size: 30, render: transcriptRow });
+}
+function showWorks(owner, initial) {
+  const listHost = el("div");
+  const effectsHost = el("div", null, "stack");
+  const detailHost = box("div", "panel stack", feedback("选择一项工作查看已提交投影。"));
+  const listPanel = headingPanel(views.works);
+  let selected;
+  let detail;
+  let list;
+  let filter;
+  function select(ref) {
+    if (ref === selected) return;
+    closeRaw(false);
+    detail?.dispose();
+    detail = scope();
+    selected = ref;
+    showWorkDetail(detail, detailHost, ref);
+  }
+  function load(key) {
+    if (key === filter) return;
+    filter = key;
+    list?.dispose();
+    list = scope();
+    remoteList(list, listHost, "works", { filter: key },
+      { name: views.works, size: 24, rowHeight: 168, render: (item) => workRow(item, selected, select) });
+  }
+  function effectsPanel(snapshot) {
+    const items = snapshot?.v2?.effects ?? [];
+    effectsHost.replaceChildren(group("已提交 Effects · " + items.length + " 项",
+      items.length ? effectTable(items) : feedback("没有已提交的外部写入效果。")));
+  }
+  effectsPanel(latestSnapshot);
+  owner.refreshers.add(() => { list?.refresh(); detail?.refresh(); effectsPanel(latestSnapshot); });
+  owner.cleanups.push(() => { list?.dispose(); detail?.dispose(); });
+  listPanel.append(filters([["all", "全部"], ["active", "进行中"], ["waiting-gate", "等待门禁"], ["waiting-time", "等待时间"],
+    ["done", "完成"], ["stopped", "已停止"], ["handed_off", "已交接"]], "all", load, "工作状态"));
+  listPanel.append(listHost);
+  listPanel.append(effectsHost);
+  load("all");
+  if (initial) select(initial);
+  return box("div", "split", listPanel, detailHost);
+}
+
 const navigators = Object.entries(views).map(([key, name]) => [key, button(name, () => showView(key))]);
 nav.append(...navigators.map(([, node]) => node));
 function showView(key, ref) {
@@ -1140,9 +1268,14 @@ function showView(key, ref) {
       ledger.replaceChildren(activeLedger(latestSnapshot));
       slots.replaceChildren(...[slotHolders(latestSnapshot)].filter(Boolean));
     });
+    const worksPanel = box("div", "stack", v2Overview(latestSnapshot));
+    owner.refreshers.add(() => worksPanel.replaceChildren(v2Overview(latestSnapshot)));
     outlet.replaceChildren(box("div", "stack", slots, headingPanel("Active Ledger", ledger),
+      headingPanel("WorkIndex 投影", worksPanel),
       makeFeed(owner, { path: key, parameter: "types", omitAll: true, name: views[key], render: timelineRow,
         filters: [["all", "全部"], ...["inbox", "delivery", "transaction", "message", "bucket", "ledger"].map((value) => [value, label(value)])], filterName: "时间线分类" })));
+  } else if (key === "works") {
+    outlet.replaceChildren(showWorks(owner, ref));
   } else if (key === "inbox") {
     outlet.replaceChildren(makeFeed(owner, { path: key, parameter: "filter", name: views[key], render: inboxRow, rowHeight: 198,
       filters: [["all", "全部"], ...["subscribed", "unsubscribed", "delivered", "attention"].map((value) => [value, label(value)])], filterName: "收件匹配状态" }));
