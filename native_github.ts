@@ -156,7 +156,12 @@ async function appRequest(fetcher: typeof fetch, app: App, path: string, signal:
     await response.body?.cancel();
     throw new ClassifiedGitHubError("GitHub App 请求失败", kind);
   }
-  return record(await response.json());
+  try {
+    return record(await response.json());
+  } catch (error) {
+    if (signal.aborted) throw error;
+    throw new ClassifiedGitHubError("GitHub App 请求失败", "transient");
+  }
 }
 
 export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal, fetcher: typeof fetch = fetch,
