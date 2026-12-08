@@ -100,6 +100,7 @@ export type WorkflowV2 = {
     pullRequest?: Record<string, WorkflowV2Route>;
     defaultRoute: WorkflowV2Route;
   };
+  stageSource?: { kind: "github-organization-issue-field"; field: string; reconcileSeconds: number };
 };
 type Workflow = {
   version: 1;

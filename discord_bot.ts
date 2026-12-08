@@ -176,13 +176,30 @@ async function main() {
       const secrets = presentationSecrets();
       return secrets && [...secrets, ...observedRelaySecrets, ...githubReadCredentials];
     };
-    const [{ openNativeEventBus }, { createGitHubObjectReader, createRecentGitHubObjectsReader, createGitHubPullRequestActivityReaders, createGitHubReviewReader, createGitHubApprovalReviewsReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createPublishedReviewReader, createReviewPublicationReconciler }, { createLiveGitHubApplyRevalidator, openSemanticToolHost }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts"), import("./semantic_tool_host.ts")]);
+    const [{ openNativeEventBus }, { createGitHubObjectReader, createRecentGitHubObjectsReader, createGitHubPullRequestActivityReaders, createGitHubReviewReader, createGitHubApprovalReviewsReader, createGitHubApprovalLifecycleReader, createGitHubRelatedPullRequestReader, createPublishedReviewReader, createReviewPublicationReconciler }, { createControlledGitHubWritePort, createLiveGitHubApplyRevalidator, createV2ObjectReader, openSemanticToolHost, registerSemanticExtensions }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts"), import("./semantic_tool_host.ts")]);
     const readObject = createGitHubObjectReader(githubFetcher, undefined, true);
+    const v2ObjectReader = createV2ObjectReader({
+      readObject,
+      workflows: config.workflows,
+      v2Workflows: config.v2Workflows,
+      async resolveRepositoryId(repository, signal) {
+        const response = await githubFetcher(`https://api.github.com/repos/${repository}`, { signal });
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw new Error(`repository_unavailable:${repository}`);
+        }
+        const identity = (await response.json()) as { full_name?: string; id?: number } | null;
+        if (identity?.full_name?.toLowerCase() !== repository.toLowerCase() || typeof identity?.id !== "number" || identity.id <= 0) {
+          throw new Error(`repository_identity_mismatch:${repository}`);
+        }
+        return identity.id;
+      },
+    });
     const reported = new Map<string, string>();
     let semanticHost: ReturnType<typeof openSemanticToolHost> | undefined;
     eventBus = openNativeEventBus(config, state, {
       readObject,
-      readObjectV2: (ref, _workflow, signal) => readObject(ref, _workflow as unknown as Parameters<typeof readObject>[1], signal),
+      readObjectV2: v2ObjectReader.readObjectV2,
       async routeV2(intent) {
         const channelId = config.instance.discord.channelIds[intent.workflow.discordChannel];
         if (!channelId) throw new Error("v2_discord_channel_unavailable");
@@ -249,13 +266,7 @@ async function main() {
       githubApp: Object.keys(config.instance.githubApps)[0] ?? "default",
     };
     const v2GitHubRead = {
-      async readObject({ repository, kind, number }: { repository: string; kind: "issue" | "pull_request"; number: number }) {
-        const wf = config.v2Workflows?.get(repository.toLowerCase()) ?? config.workflows.get(repository.toLowerCase());
-        return readObject(
-          { repository: { id: 0, fullName: repository }, object: { kind, number } },
-          wf as unknown as Parameters<typeof readObject>[1],
-        );
-      },
+      readObject: v2ObjectReader.readForHost,
     };
     const stateDir = state.directory;
     semanticHost = openSemanticToolHost({
@@ -265,11 +276,10 @@ async function main() {
       serviceIdentity: v2ServiceIdentity,
       github: {
         read: v2GitHubRead,
-        write: {
-          async write() {
-            throw new Error("v2_github_write_port_not_configured");
-          },
-        },
+        write: createControlledGitHubWritePort({
+          fetchRepository: githubFetcher,
+          serviceIdentity: v2ServiceIdentity,
+        }),
       },
       worktrees: {
         async ensure({ repository }) {
@@ -289,7 +299,9 @@ async function main() {
         };
       },
       presentGate: async (request) => {
-        const channelAlias = config.v2Workflows?.get(request.workId)?.discordChannel
+        const work = store.getWorkIndex(request.workId);
+        const repoKey = work?.repository.toLowerCase();
+        const channelAlias = (repoKey && (config.v2Workflows?.get(repoKey)?.discordChannel ?? config.workflows.get(repoKey)?.discordChannel))
           ?? firstV2Workflow?.discordChannel;
         const channelId = channelAlias ? config.instance.discord.channelIds[channelAlias] : undefined;
         if (!channelId) throw new Error("v2_gate_channel_unavailable");
@@ -302,8 +314,19 @@ async function main() {
       revalidateApplyChange: createLiveGitHubApplyRevalidator({
         githubRead: v2GitHubRead,
         serviceIdentity: v2ServiceIdentity,
+        requiredIssueStage: "ready",
+        isActorAuthorized(actorId, work) {
+          const wf = config.v2Workflows?.get(work.repository.toLowerCase())
+            ?? config.workflows.get(work.repository.toLowerCase());
+          if (!wf) return false;
+          if (wf.version === 2 && actorId === wf.serviceIdentity.actorId) return true;
+          const group = config.instance.approverGroups[wf.approval.approverGroup];
+          if (!group) return false;
+          return group.discordUserIds.includes(actorId) || group.githubUserIds.includes(actorId);
+        },
       }),
     });
+    registerSemanticExtensions(projectAgent.registry, semanticHost);
     dialogueEventsPath = join(state.directory, "events.sqlite3");
     dialogueSecrets = controlPlaneSecrets;
     // openNativeState holds the process lock, so a successor can adopt the same lease owner.

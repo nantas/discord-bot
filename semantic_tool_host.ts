@@ -12,6 +12,7 @@ import {
   type Extension,
   type Harness,
   type ModelRef,
+  type Registry,
   type TaskId,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
@@ -30,9 +31,9 @@ import type {
   WorkIndexRecord,
   WorkTerminalDisposition,
 } from "./durable_v2_types.ts";
-import { stableKey } from "./event_router.ts";
+import { stableKey, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
 import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
-import type { ServiceIdentity } from "./native_config.ts";
+import type { ServiceIdentity, WorkflowV2 } from "./native_config.ts";
 import { configureReadOnlyChildTools } from "./project_agent.ts";
 import { loadRolePrompt, renderRoleInstructions } from "./project_prompts.ts";
 import {
@@ -172,6 +173,10 @@ export interface SemanticToolHostDeps {
   registryContext: (repository: string) => Promise<RepoInstructionContext>;
   presentGate: (request: HumanGateRequest) => Promise<void>;
   revalidateApplyChange: (input: RevalidationInput) => Promise<RevalidationResult>;
+  onReportWorkResult?: (input: { work: WorkIndexRecord; effectId: string; summary: string }) => Promise<string>;
+  reconcileWorkResult?: (effect: EffectRecord) => Promise<ReconcileResult>;
+  onSendDiscordMessage?: (input: { work: WorkIndexRecord; effectId: string; channelId: string; text: string }) => Promise<string>;
+  reconcileDiscordMessage?: (effect: EffectRecord) => Promise<ReconcileResult>;
   herdrInventory?: () => Promise<LocalInventoryResult> | LocalInventoryResult;
   healthCheck?: () => Promise<Record<string, unknown>> | Record<string, unknown>;
   onQueueCleanup?: (work: WorkIndexRecord, reason: string) => void | Promise<void>;
@@ -194,17 +199,19 @@ interface PendingGateEntry {
 export function createLiveGitHubApplyRevalidator(deps: {
   githubRead: GitHubReadPort;
   serviceIdentity: ServiceIdentity;
-  isActorAuthorized?: (actorId: string, work: WorkIndexRecord) => Promise<boolean> | boolean;
+  isActorAuthorized: (actorId: string, work: WorkIndexRecord) => Promise<boolean> | boolean;
   requiredIssueStage?: string;
 }): (input: RevalidationInput) => Promise<RevalidationResult> {
+  const requiredIssueStage = deps.requiredIssueStage ?? "ready";
   return async (input: RevalidationInput): Promise<RevalidationResult> => {
     if (!input.actorId || !input.actorId.trim()) {
       return { ok: false, reason: "missing_actor_identity" };
     }
-    if (deps.isActorAuthorized) {
-      const authorized = await deps.isActorAuthorized(input.actorId, input.work);
-      if (!authorized) return { ok: false, reason: "actor_authorization_revoked" };
+    if (typeof deps.isActorAuthorized !== "function") {
+      return { ok: false, reason: "actor_authorizer_unavailable" };
     }
+    const authorized = await deps.isActorAuthorized(input.actorId, input.work);
+    if (!authorized) return { ok: false, reason: "actor_authorization_revoked" };
     const target = input.targetRef ?? input.work.target;
     if (input.work.target && target && target !== input.work.target) {
       return { ok: false, reason: "target_mismatch" };
@@ -255,14 +262,203 @@ export function createLiveGitHubApplyRevalidator(deps: {
     if (input.expectedVersion && live.updatedAt !== input.expectedVersion && live.version !== input.expectedVersion) {
       return { ok: false, reason: "version_mismatch" };
     }
-    if (kind === "issue" && deps.requiredIssueStage) {
+    if (kind === "issue" && requiredIssueStage) {
       const stage = typeof live.stage === "string" ? live.stage : null;
-      if (stage !== deps.requiredIssueStage) {
+      if (stage !== requiredIssueStage) {
         return { ok: false, reason: "stage_authorization_revoked" };
       }
     }
     return { ok: true };
   };
+}
+
+function toCompatibleWorkflowForObjectRead(workflow: Workflow | WorkflowV2): Workflow {
+  if (workflow.version === 1) return workflow;
+  const stageSource = workflow.stageSource ?? {
+    kind: "github-organization-issue-field" as const,
+    field: "stage",
+    reconcileSeconds: 300,
+  };
+  return {
+    version: 1,
+    configRevision: "v2",
+    repository: workflow.repository,
+    repoRoot: workflow.repoRoot,
+    baseBranch: workflow.baseBranch,
+    entrySkill: "/dev/null/SKILL.md",
+    identityProfiles: { execution: workflow.serviceIdentity.githubApp, review: workflow.serviceIdentity.githubApp },
+    discordChannel: workflow.discordChannel,
+    approval: workflow.approval,
+    actions: { CONSULT: "", EXEC: "", REVIEW: "", NOTIFY: "", SILENT: "" },
+    issue: {
+      primaryLabelPattern: "^type:",
+      stageSource,
+      stageKeys: ["(空)", "draft", "ready", "in-progress", "in-review", "acceptance", "done", "dropped"],
+      emptyStageKey: "(空)",
+      matrix: {},
+      fallback: {},
+      overrides: [],
+    },
+    pullRequest: { subscriptionFirst: true, unsubscribed: "REVIEW", includeDrafts: true, authors: "all" },
+  };
+}
+
+export function createV2ObjectReader(deps: {
+  readObject: ReadObject;
+  resolveRepositoryId: (repository: string, signal?: AbortSignal) => Promise<number>;
+  workflows?: ReadonlyMap<string, Workflow>;
+  v2Workflows?: ReadonlyMap<string, WorkflowV2>;
+}): {
+  readObjectV2: (ref: ObjectRef, workflow: WorkflowV2, signal?: AbortSignal) => Promise<ObjectState>;
+  readForHost: (input: { repository: string; kind: "issue" | "pull_request"; number: number }, signal?: AbortSignal) => Promise<ObjectState>;
+} {
+  const repoIds = new Map<string, number>();
+
+  async function resolveRepoId(repository: string, signal?: AbortSignal): Promise<number> {
+    const key = repository.toLowerCase();
+    const cached = repoIds.get(key);
+    if (cached && cached > 0) return cached;
+    const id = await deps.resolveRepositoryId(key, signal);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      throw new Error(`invalid_repository_id:${repository}`);
+    }
+    repoIds.set(key, id);
+    return id;
+  }
+
+  return {
+    async readObjectV2(ref: ObjectRef, workflow: WorkflowV2, signal?: AbortSignal): Promise<ObjectState> {
+      const repoId = ref.repository.id > 0 ? ref.repository.id : await resolveRepoId(ref.repository.fullName, signal);
+      return deps.readObject(
+        { repository: { id: repoId, fullName: ref.repository.fullName.toLowerCase() }, object: ref.object },
+        toCompatibleWorkflowForObjectRead(workflow),
+        signal,
+      );
+    },
+    async readForHost(input: { repository: string; kind: "issue" | "pull_request"; number: number }, signal?: AbortSignal): Promise<ObjectState> {
+      const repo = input.repository.toLowerCase();
+      const wf = deps.v2Workflows?.get(repo) ?? deps.workflows?.get(repo);
+      if (!wf) throw new Error(`unknown_repository:${repo}`);
+      const repoId = await resolveRepoId(repo, signal);
+      return deps.readObject(
+        { repository: { id: repoId, fullName: repo }, object: { kind: input.kind, number: input.number } },
+        toCompatibleWorkflowForObjectRead(wf),
+        signal,
+      );
+    },
+  };
+}
+
+export function createControlledGitHubWritePort(deps: {
+  fetchRepository: typeof fetch;
+  serviceIdentity: ServiceIdentity;
+}): GitHubWritePort {
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "Content-Type": "application/json",
+  };
+
+  function parseTargetNumber(target: string | null): number | undefined {
+    const match = /^(?:issue|pr)#(\d+)$/i.exec(target ?? "");
+    return match ? Number(match[1]) : undefined;
+  }
+
+  return {
+    async write(input: GitHubWriteInput): Promise<string> {
+      const repo = input.work.repository.toLowerCase();
+      const base = `https://api.github.com/repos/${repo}`;
+      const targetNum = parseTargetNumber(input.work.target)
+        ?? (typeof input.payload.number === "number" ? input.payload.number : undefined);
+
+      let url = "";
+      let method = "POST";
+      let body: Record<string, unknown> = {};
+
+      if (input.intent === "create_issue") {
+        url = `${base}/issues`;
+        body = {
+          title: String(input.payload.title ?? "Issue"),
+          body: String(input.payload.body ?? ""),
+          ...(Array.isArray(input.payload.labels) && { labels: input.payload.labels }),
+        };
+      } else if (input.intent === "issue_comment" || input.intent === "comment") {
+        if (!targetNum) throw new Error("missing_issue_or_pr_number");
+        url = `${base}/issues/${targetNum}/comments`;
+        body = { body: String(input.payload.body ?? "") };
+      } else if (input.intent === "submit_review" || input.intent === "create_review") {
+        if (!targetNum) throw new Error("missing_pr_number");
+        url = `${base}/pulls/${targetNum}/reviews`;
+        body = {
+          event: String(input.payload.event ?? "COMMENT"),
+          body: String(input.payload.body ?? ""),
+          ...(input.sha && { commit_id: input.sha }),
+        };
+      } else if (input.intent === "update_labels" || input.intent === "add_labels") {
+        if (!targetNum) throw new Error("missing_issue_number");
+        url = `${base}/issues/${targetNum}/labels`;
+        body = { labels: Array.isArray(input.payload.labels) ? input.payload.labels : [] };
+      } else if (input.intent === "create_pr") {
+        url = `${base}/pulls`;
+        body = {
+          title: String(input.payload.title ?? "Pull Request"),
+          body: String(input.payload.body ?? ""),
+          head: String(input.payload.head ?? ""),
+          base: String(input.payload.base ?? "main"),
+        };
+      } else {
+        throw new Error(`unsupported_github_write_intent:${input.intent}`);
+      }
+
+      const response = await deps.fetchRepository(url, {
+        method,
+        headers,
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`github_write_failed_${response.status}`);
+      }
+      if (input.intent === "update_labels" || input.intent === "add_labels") {
+        await response.body?.cancel();
+        return `https://github.com/${repo}/issues/${targetNum}`;
+      }
+      const data = (await response.json()) as { html_url?: string; url?: string } | null;
+      const receipt = data?.html_url ?? data?.url;
+      if (typeof receipt !== "string" || !receipt.trim()) {
+        throw new Error("github_write_missing_receipt");
+      }
+      return receipt;
+    },
+
+    async reconcile(effect: EffectRecord): Promise<ReconcileResult> {
+      try {
+        const parsed = JSON.parse(effect.canonicalPayloadSummary) as { payload?: { repository?: string; title?: string; number?: number } };
+        const repo = parsed?.payload?.repository?.toLowerCase();
+        if (!repo) return { status: "unknown" };
+        if (effect.intent === "create_issue" && parsed.payload?.title) {
+          const res = await deps.fetchRepository(`https://api.github.com/repos/${repo}/issues?state=all&per_page=30`, {
+            headers: { Accept: "application/vnd.github+json" },
+          });
+          if (!res.ok) {
+            await res.body?.cancel();
+            return { status: "unknown" };
+          }
+          const items = (await res.json()) as Array<{ title?: string; html_url?: string }>;
+          const matched = items.find((item) => item.title === parsed.payload?.title && typeof item.html_url === "string");
+          return matched ? { status: "found", remoteReceipt: matched.html_url! } : { status: "absent" };
+        }
+        return { status: "unknown" };
+      } catch {
+        return { status: "unknown" };
+      }
+    },
+  };
+}
+
+export function registerSemanticExtensions(registry: Registry, host: SemanticToolHost): void {
+  registry.install(host.scopeExtension());
+  registry.install(host.childExtension("read"));
+  registry.install(host.childExtension("write"));
 }
 
 interface FollowUpWaiter {
@@ -303,6 +499,8 @@ export interface SemanticToolHost {
   submitEvent(input: SubmitEventInput, ctx?: Context): Promise<SubmitEventOutcome>;
   deliverGateReply(reply: HumanGateReply, actorAuthorised: boolean, ctx?: Context): Promise<GateOutcome>;
   stopWork(input: { workId: string; disposition: WorkTerminalDisposition; reason: string }, ctx?: Context): Promise<StopOutcome>;
+  reportWorkResult(input: { workId: string; summary: string; reportKey?: string }): Promise<{ status: "receipt" | "unknown"; effectId: string; remoteReceipt?: string }>;
+  sendDiscordMessage(input: { workId: string; channelId: string; text: string; messageKey?: string }): Promise<{ status: "receipt" | "unknown"; effectId: string; remoteReceipt?: string }>;
   listOpenEffects(workId?: string): EffectRecord[];
   reconcileEffects(workId?: string): Promise<{ checked: number; reconciled: number; stillUnknown: number; open: number }>;
   getPendingGate(gateId: string): PendingGateEntry | undefined;
@@ -343,6 +541,49 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
   const roleTemplate = deps.roleTemplate ?? loadRolePrompt();
   const humanStyle = deps.humanStyle ?? "## 共享短消息规范\n用短句，结论先行。";
   const pendingGates = new Map<string, PendingGateEntry>();
+  deps.store.events.db.exec(`
+    CREATE TABLE IF NOT EXISTS v2_pending_gates (
+      gate_id TEXT PRIMARY KEY,
+      work_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      expected_sha TEXT,
+      entry TEXT NOT NULL
+    ) STRICT;
+  `);
+
+  function savePendingGate(entry: PendingGateEntry): void {
+    pendingGates.set(entry.gateId, entry);
+    deps.store.events.db.prepare(
+      `INSERT OR REPLACE INTO v2_pending_gates (gate_id, work_id, task_id, payload_hash, expected_sha, entry)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(entry.gateId, entry.workId, String(entry.taskId), entry.payloadHash, entry.expectedSha, entry.entry);
+  }
+
+  function loadPendingGate(gateId: string): PendingGateEntry | undefined {
+    const cached = pendingGates.get(gateId);
+    if (cached) return cached;
+    const row = deps.store.events.db.prepare(
+      `SELECT gate_id, work_id, task_id, payload_hash, expected_sha, entry
+       FROM v2_pending_gates WHERE gate_id = ?`,
+    ).get(gateId) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    const loaded: PendingGateEntry = {
+      gateId: String(row.gate_id),
+      workId: String(row.work_id),
+      taskId: (Number.isFinite(Number(row.task_id)) ? Number(row.task_id) : String(row.task_id)) as TaskId,
+      payloadHash: String(row.payload_hash),
+      expectedSha: row.expected_sha === null ? null : String(row.expected_sha),
+      entry: String(row.entry) as HumanGateEntry,
+    };
+    pendingGates.set(gateId, loaded);
+    return loaded;
+  }
+
+  function deletePendingGate(gateId: string): void {
+    pendingGates.delete(gateId);
+    deps.store.events.db.prepare(`DELETE FROM v2_pending_gates WHERE gate_id = ?`).run(gateId);
+  }
   const followUpWaiters = new Map<string, FollowUpWaiter>();
   const scopeByConversation = new Map<ConversationId, string>();
   const worktreeRootsByChild = new Map<string, string>();
@@ -822,7 +1063,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
 
       const sig = await api.readSignal(HumanGateSignal, gateId, context);
       if (sig?.kind === "value") {
-        pendingGates.delete(gateId);
+        deletePendingGate(gateId);
         if (sig.value.payloadHash !== payloadHash) {
           return toolJson({ error: "gate_payload_hash_mismatch" }, true);
         }
@@ -835,36 +1076,39 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
         });
       }
       if (sig?.kind === "expired") {
-        pendingGates.delete(gateId);
+        deletePendingGate(gateId);
         return toolJson({ error: "gate_expired" }, true);
       }
 
-      const payload: HumanGatePayload = {
-        gateId,
-        kind: args.kind as HumanGateKind,
-        recognized: true,
-        verbatimRequired: verbatim,
-        botProcessable: {
-          background: args.background ?? null,
-          rationale: args.rationale ?? null,
-        },
-        payloadHash,
-        targetRef: args.targetRef ?? work?.target ?? null,
-      };
-      pendingGates.set(gateId, {
-        gateId,
-        workId,
-        taskId: api.taskId,
-        payloadHash,
-        expectedSha: null,
-        entry: "ask_operator",
-      });
-      await deps.presentGate({
-        gateId,
-        workId,
-        entry: "ask_operator",
-        payload,
-      });
+      const alreadyPresented = loadPendingGate(gateId);
+      if (!alreadyPresented) {
+        const payload: HumanGatePayload = {
+          gateId,
+          kind: args.kind as HumanGateKind,
+          recognized: true,
+          verbatimRequired: verbatim,
+          botProcessable: {
+            background: args.background ?? null,
+            rationale: args.rationale ?? null,
+          },
+          payloadHash,
+          targetRef: args.targetRef ?? work?.target ?? null,
+        };
+        savePendingGate({
+          gateId,
+          workId,
+          taskId: api.taskId,
+          payloadHash,
+          expectedSha: null,
+          entry: "ask_operator",
+        });
+        await deps.presentGate({
+          gateId,
+          workId,
+          entry: "ask_operator",
+          payload,
+        });
+      }
       return {
         kind: "sleep",
         signals: [HumanGateSignal.key(gateId)],
@@ -875,7 +1119,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       const work = getWorkIndexByChild(deps.store, String(api.conversationId));
       const workId = work?.workId ?? String(api.conversationId);
       const gateId = stableKey("ask_operator", workId, api.callId);
-      pendingGates.delete(gateId);
+      deletePendingGate(gateId);
       // Never reap local terminal/worktree handles and never create recovery approvals.
       await deps.onGateCancel?.(gateId);
     },
@@ -996,7 +1240,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       const work = getWorkIndexByChild(deps.store, String(api.conversationId));
       if (!work) return;
       const gateId = stableKey("apply_change", work.workId, api.callId);
-      pendingGates.delete(gateId);
+      deletePendingGate(gateId);
       await deps.onGateCancel?.(gateId);
     },
   });
@@ -1022,38 +1266,41 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
 
       const sig = await api.readSignal(HumanGateSignal, gateId, context);
       if (!sig) {
-        pendingGates.set(gateId, {
-          gateId,
-          workId: work.workId,
-          taskId: api.taskId,
-          payloadHash,
-          expectedSha,
-          entry: "apply_change",
-        });
-        await deps.presentGate({
-          gateId,
-          workId: work.workId,
-          entry: "apply_change",
-          payload: {
+        const alreadyPresented = loadPendingGate(gateId);
+        if (!alreadyPresented) {
+          savePendingGate({
             gateId,
-            kind: "approval",
-            recognized: true,
-            verbatimRequired: verbatim,
-            botProcessable: {
-              background: typeof args.background === "string" ? args.background : null,
-              rationale: typeof args.rationale === "string" ? args.rationale : null,
-            },
+            workId: work.workId,
+            taskId: api.taskId,
             payloadHash,
-            targetRef: typeof args.targetRef === "string" ? args.targetRef : work.target,
-          },
-        });
+            expectedSha,
+            entry: "apply_change",
+          });
+          await deps.presentGate({
+            gateId,
+            workId: work.workId,
+            entry: "apply_change",
+            payload: {
+              gateId,
+              kind: "approval",
+              recognized: true,
+              verbatimRequired: verbatim,
+              botProcessable: {
+                background: typeof args.background === "string" ? args.background : null,
+                rationale: typeof args.rationale === "string" ? args.rationale : null,
+              },
+              payloadHash,
+              targetRef: typeof args.targetRef === "string" ? args.targetRef : work.target,
+            },
+          });
+        }
         return { sleep: { signals: [HumanGateSignal.key(gateId)] } };
       }
       if (sig.kind === "expired") {
-        pendingGates.delete(gateId);
+        deletePendingGate(gateId);
         return { block: "gate_expired" };
       }
-      pendingGates.delete(gateId);
+      deletePendingGate(gateId);
       if (sig.value.payloadHash !== payloadHash) {
         return { block: "gate_payload_hash_mismatch" };
       }
@@ -1271,7 +1518,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       ctx: Context = BACKGROUND_CONTEXT,
     ): Promise<GateOutcome> {
       if (!actorAuthorised) return "unauthorized";
-      const gate = pendingGates.get(reply.gateId);
+      const gate = loadPendingGate(reply.gateId);
       if (!gate) return "not_found";
       if (reply.payloadHash !== gate.payloadHash) return "invalid";
       if (gate.entry === "apply_change") {
@@ -1301,7 +1548,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
           },
           ctx,
         );
-        if (result === "delivered") pendingGates.delete(reply.gateId);
+        if (result === "delivered") deletePendingGate(reply.gateId);
         return result;
       });
     },
@@ -1318,6 +1565,71 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       }, { ...input, ctx });
     },
 
+    reportWorkResult(input: { workId: string; summary: string; reportKey?: string }) {
+      const effectId = stableKey("result_report", input.workId, input.reportKey ?? input.summary);
+      return locks.withWorkLock(input.workId, async () => {
+        if (!deps.onReportWorkResult) throw new Error("report_work_result_port_unavailable");
+        deps.store.beginWorkEffect({
+          effectId,
+          workId: input.workId,
+          intent: "result_report",
+          canonicalPayloadSummary: canonicalPayloadSummary("result_report", { workId: input.workId, summary: input.summary }),
+        });
+        const { claimed, effect } = deps.store.markWorkEffectUnknown(effectId);
+        if (effect.settlement === "receipt") {
+          return { status: "receipt" as const, effectId, remoteReceipt: effect.remoteReceipt! };
+        }
+        if (!claimed && effect.settlement === "unknown") {
+          if (deps.reconcileWorkResult) {
+            const rec = await deps.reconcileWorkResult(effect);
+            if (rec.status === "found") {
+              const saved = deps.store.recordWorkEffectReceipt(effectId, rec.remoteReceipt);
+              return { status: "receipt" as const, effectId, remoteReceipt: saved.remoteReceipt! };
+            }
+          }
+          return { status: "unknown" as const, effectId };
+        }
+        const remoteReceipt = await deps.onReportWorkResult({ work: deps.store.getWorkIndex(input.workId)!, effectId, summary: input.summary });
+        const saved = deps.store.recordWorkEffectReceipt(effectId, remoteReceipt);
+        return { status: "receipt" as const, effectId, remoteReceipt: saved.remoteReceipt! };
+      });
+    },
+
+    sendDiscordMessage(input: { workId: string; channelId: string; text: string; messageKey?: string }) {
+      const effectId = stableKey("discord_send", input.workId, input.channelId, input.messageKey ?? input.text);
+      return locks.withWorkLock(input.workId, async () => {
+        if (!deps.onSendDiscordMessage) throw new Error("send_discord_message_port_unavailable");
+        deps.store.beginWorkEffect({
+          effectId,
+          workId: input.workId,
+          intent: "discord_send",
+          canonicalPayloadSummary: canonicalPayloadSummary("discord_send", { channelId: input.channelId, text: input.text }),
+        });
+        const { claimed, effect } = deps.store.markWorkEffectUnknown(effectId);
+        if (effect.settlement === "receipt") {
+          return { status: "receipt" as const, effectId, remoteReceipt: effect.remoteReceipt! };
+        }
+        if (!claimed && effect.settlement === "unknown") {
+          if (deps.reconcileDiscordMessage) {
+            const rec = await deps.reconcileDiscordMessage(effect);
+            if (rec.status === "found") {
+              const saved = deps.store.recordWorkEffectReceipt(effectId, rec.remoteReceipt);
+              return { status: "receipt" as const, effectId, remoteReceipt: saved.remoteReceipt! };
+            }
+          }
+          return { status: "unknown" as const, effectId };
+        }
+        const remoteReceipt = await deps.onSendDiscordMessage({
+          work: deps.store.getWorkIndex(input.workId)!,
+          effectId,
+          channelId: input.channelId,
+          text: input.text,
+        });
+        const saved = deps.store.recordWorkEffectReceipt(effectId, remoteReceipt);
+        return { status: "receipt" as const, effectId, remoteReceipt: saved.remoteReceipt! };
+      });
+    },
+
     listOpenEffects(workId?: string): EffectRecord[] {
       return listOpenOrUnknownEffects(deps.store, workId);
     },
@@ -1326,6 +1638,12 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       return reconcileWorkEffects(
         deps.store,
         async (effect) => {
+          if (effect.intent === "result_report" && deps.reconcileWorkResult) {
+            return deps.reconcileWorkResult(effect);
+          }
+          if (effect.intent === "discord_send" && deps.reconcileDiscordMessage) {
+            return deps.reconcileDiscordMessage(effect);
+          }
           if (!deps.github.write.reconcile) return { status: "unknown" };
           return deps.github.write.reconcile(effect);
         },
@@ -1334,7 +1652,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     },
 
     getPendingGate(gateId: string): PendingGateEntry | undefined {
-      return pendingGates.get(gateId);
+      return loadPendingGate(gateId);
     },
   };
 }

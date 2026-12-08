@@ -31,8 +31,11 @@ import type { HumanGateRequest } from "./durable_v2_types.ts";
 import { EventStore } from "./event_store.ts";
 import { configureReadOnlyChildTools } from "./project_agent.ts";
 import {
+  createControlledGitHubWritePort,
   createLiveGitHubApplyRevalidator,
+  createV2ObjectReader,
   openSemanticToolHost,
+  registerSemanticExtensions,
   SEMANTIC_TOOL_NAMES,
   type RevalidationInput,
   type RevalidationResult,
@@ -595,12 +598,134 @@ test("B7: private thread scope isolation prevents wider channel from discovering
   assert.ok(toolResults.some((txt) => txt.includes("scope_isolation_violation")), "Public scope start_work on private target must fail with scope_isolation_violation");
 });
 
-test("B9: four real crash windows with SIGKILL subprocesses produce exact=1 external object and explicit unknown", async () => {
+test("R1/R2/R3: createV2ObjectReader, registerSemanticExtensions, and createControlledGitHubWritePort work without v1 issue config", async (t) => {
+  const { createGitHubObjectReader } = await import("./event_github.ts");
+  const { parseWorkflowConfigV2 } = await import("./native_config.ts");
+
+  const v2Wf = parseWorkflowConfigV2(JSON.stringify({
+    version: 2,
+    repository: "owner/repo",
+    repoRoot: "/tmp/repo",
+    discordChannel: "project",
+    approval: { approverGroup: "maintainers", discord: true, github: true },
+    serviceIdentity: { actorId: "service-bot[bot]", githubApp: "bot-app" },
+    routing: { issue: { ready: "agent" }, defaultRoute: "notice" },
+  }));
+
+  const fetchCalls: string[] = [];
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    fetchCalls.push(`${init?.method ?? "GET"} ${url}`);
+    if (url.endsWith("/repos/owner/repo")) {
+      return new Response(JSON.stringify({ id: 4242, full_name: "owner/repo" }), { status: 200 });
+    }
+    if (url.endsWith("/repos/owner/repo/issues/10")) {
+      return new Response(JSON.stringify({
+        number: 10,
+        state: "open",
+        title: "Test Issue",
+        labels: [{ name: "type:work-package" }],
+        updated_at: "2026-12-08T12:00:00.000Z",
+        repository: { id: 4242, full_name: "owner/repo" },
+      }), { status: 200 });
+    }
+    if (url.endsWith("/repos/owner/repo/issues") && init?.method === "POST") {
+      return new Response(JSON.stringify({ html_url: "https://github.com/owner/repo/issues/101" }), { status: 201 });
+    }
+    if (url.includes("/repos/owner/repo/issues?state=all")) {
+      return new Response(JSON.stringify([{ title: "Created Issue", html_url: "https://github.com/owner/repo/issues/101" }]), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const readObject = createGitHubObjectReader(mockFetch, async () => ({ stage: "ready" }), true);
+  const v2Reader = createV2ObjectReader({
+    readObject,
+    v2Workflows: new Map([[v2Wf.repository, v2Wf]]),
+    async resolveRepositoryId() {
+      return 4242;
+    },
+  });
+
+  // R1: readObjectV2 succeeds with real repositoryId > 0 and no v1 workflow.issue
+  const issueState = await v2Reader.readObjectV2(
+    { repository: { id: 4242, fullName: "owner/repo" }, object: { kind: "issue", number: 10 } },
+    v2Wf,
+  );
+  assert.equal(issueState.kind, "issue");
+  if (issueState.kind === "issue") {
+    assert.equal(issueState.stage, "ready");
+  }
+
+  // R1: readForHost resolves real repositoryId > 0 (never 0)
+  const hostIssueState = await v2Reader.readForHost({ repository: "owner/repo", kind: "issue", number: 10 });
+  assert.equal(hostIssueState.kind, "issue");
+
+  // R2: registerSemanticExtensions installs scope, child(read), child(write) on registry
+  const { host, harness, registry } = await setupHost(t, {
+    steps: [
+      () => fauxAssistantMessage([fauxToolCall("collaborate_local", { action: "list" })], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([fauxText("done")]),
+    ],
+  });
+  const freshRegistry = createRegistry();
+  registerSemanticExtensions(freshRegistry, host);
+  const snapshot = freshRegistry.snapshot();
+  assert.ok(snapshot.extension("v2.scope"));
+  assert.ok(snapshot.extension("v2.child.read"));
+  assert.ok(snapshot.extension("v2.child.write"));
+  const scopeConvId = await host.openScopeConversation("channel:r2");
+  const scopeConv = (await harness.conversation(scopeConvId, BACKGROUND_CONTEXT))!;
+  const r2Sub = await scopeConv.submit({ type: "input", requestId: "req-r2", content: "list", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+  const r2Settled = await r2Sub.wait(BACKGROUND_CONTEXT);
+  assert.equal(r2Settled.status, "done");
+  const r2Entries = await scopeConv.entries({}, 20, undefined, BACKGROUND_CONTEXT);
+  assert.ok(r2Entries.items.some((item) => JSON.stringify(item).includes("collaborate_local_deferred_to_w4a")));
+  void registry;
+  void harness;
+
+  // R3: createControlledGitHubWritePort writes & reconciles via GitHub REST
+  const writePort = createControlledGitHubWritePort({
+    fetchRepository: mockFetch,
+    serviceIdentity: v2Wf.serviceIdentity,
+  });
+  const receipt = await writePort.write({
+    work: {
+      workId: "w-gh",
+      repository: "owner/repo",
+      target: null,
+      anchorTaskId: "t1",
+      childConversationId: "2",
+      discordScopeId: "channel:1",
+      disposition: null,
+    },
+    intent: "create_issue",
+    payload: { repository: "owner/repo", title: "Created Issue", body: "Body" },
+    actorId: "service-bot[bot]",
+    serviceIdentity: v2Wf.serviceIdentity,
+    sha: null,
+    draftHash: null,
+    expectedVersion: null,
+  });
+  assert.equal(receipt, "https://github.com/owner/repo/issues/101");
+  const rec = await writePort.reconcile!({
+    effectId: "e1",
+    workId: "w-gh",
+    intent: "create_issue",
+    canonicalPayloadSummary: JSON.stringify({ intent: "create_issue", payload: { repository: "owner/repo", title: "Created Issue" } }),
+    approvalRef: null,
+    remoteReceipt: null,
+    settlement: "unknown",
+  });
+  assert.deepEqual(rec, { status: "found", remoteReceipt: "https://github.com/owner/repo/issues/101" });
+});
+
+test("B9/R4: four real crash windows with SIGKILL subprocesses execute real production paths and produce exact=1 external object", async () => {
   const boundaries = ["approval", "github_write", "result_report", "discord_send"] as const;
   for (const boundary of boundaries) {
     const dir = mkdtempSync(join(tmpdir(), `w2-crash-${boundary}-`));
     const ledgerPath = join(dir, "ledger.json");
-    writeFileSync(ledgerPath, JSON.stringify({ posts: 0, gates: 0, reports: 0, discordPosts: 0, objects: [], indeterminate: false }));
+    writeFileSync(ledgerPath, JSON.stringify({ posts: 0, gates: 0, reports: 0, discordPosts: 0, objects: [], indeterminate: false, gateReq: null }));
 
     const childCode = `
 import { readFileSync, writeFileSync } from "node:fs";
@@ -613,7 +738,7 @@ import { configure, createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { DurableStore } from "./durable_store.ts";
 import { EventStore } from "./event_store.ts";
-import { openSemanticToolHost } from "./semantic_tool_host.ts";
+import { openSemanticToolHost, registerSemanticExtensions } from "./semantic_tool_host.ts";
 import { workKey } from "./work_control.ts";
 
 const dir = process.env.W2_DIR;
@@ -629,19 +754,38 @@ const storage = await openNodeSqliteStorage(join(dir, "harness.sqlite3"));
 const models = createModels();
 const faux = fauxProvider({ models: [{ id: "m" }] });
 models.setProvider(faux.provider);
-faux.setResponses([
-  () => fauxAssistantMessage([fauxToolCall("apply_change", {
-    intent: "create_issue",
-    title: "Crash Test",
-    prompt: "Approve",
-    expectedSha: "sha-1",
-    payload: { title: "Crash Issue" },
-  })], { stopReason: "toolUse" }),
-  () => fauxAssistantMessage([fauxText("done")]),
-]);
+
+if (boundary === "approval") {
+  faux.setResponses(
+    phase === "kill"
+      ? [
+          () => fauxAssistantMessage([fauxToolCall("ask_operator", {
+            kind: "decision",
+            title: "Approve Path",
+            prompt: "Choose A",
+            options: [{ id: "a", label: "A" }],
+          })], { stopReason: "toolUse" }),
+          () => fauxAssistantMessage([fauxText("resumed-done")]),
+        ]
+      : [
+          () => fauxAssistantMessage([fauxText("resumed-done")]),
+        ],
+  );
+} else {
+  faux.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("apply_change", {
+      intent: "create_issue",
+      title: "Crash Test",
+      prompt: "Approve",
+      expectedSha: "sha-1",
+      payload: { title: "Crash Issue" },
+    })], { stopReason: "toolUse" }),
+    () => fauxAssistantMessage([fauxText("done")]),
+  ]);
+}
+
 const registry = createRegistry();
 let harness;
-let gateReq = null;
 const host = openSemanticToolHost({
   get harness() { return harness; },
   store,
@@ -660,28 +804,49 @@ const host = openSemanticToolHost({
         }
         return "https://github.com/owner/repo/issues/1";
       },
-      async reconcile(eff) {
+      async reconcile() {
         const l = readLedger();
         if (l.indeterminate) return { status: "unknown" };
-        if (eff.intent === "result_report" && l.reports > 0) {
-          return { status: "found", remoteReceipt: "report:1" };
-        }
-        if (eff.intent === "discord_send" && l.discordPosts > 0) {
-          return { status: "found", remoteReceipt: "discord:msg-1" };
-        }
-        if (eff.intent === "create_issue" && l.objects.length > 0) {
-          return { status: "found", remoteReceipt: "https://github.com/owner/repo/issues/1" };
-        }
-        return { status: "absent" };
+        return l.objects.length > 0
+          ? { status: "found", remoteReceipt: "https://github.com/owner/repo/issues/1" }
+          : { status: "absent" };
       },
     },
+  },
+  async onReportWorkResult() {
+    const l = readLedger();
+    l.reports += 1;
+    writeLedger(l);
+    if (boundary === "result_report" && phase === "kill") {
+      process.kill(process.pid, "SIGKILL");
+    }
+    return "report:1";
+  },
+  async reconcileWorkResult() {
+    const l = readLedger();
+    if (l.indeterminate) return { status: "unknown" };
+    return l.reports > 0 ? { status: "found", remoteReceipt: "report:1" } : { status: "absent" };
+  },
+  async onSendDiscordMessage() {
+    const l = readLedger();
+    l.discordPosts += 1;
+    writeLedger(l);
+    if (boundary === "discord_send" && phase === "kill") {
+      process.kill(process.pid, "SIGKILL");
+    }
+    return "discord:msg-1";
+  },
+  async reconcileDiscordMessage() {
+    const l = readLedger();
+    if (l.indeterminate) return { status: "unknown" };
+    return l.discordPosts > 0 ? { status: "found", remoteReceipt: "discord:msg-1" } : { status: "absent" };
   },
   worktrees: { async ensure() { return { path: dir }; } },
   registryContext: async (repo) => ({ repository: repo, localPath: dir, agentsPath: join(dir, "AGENTS.md"), promptPaths: [] }),
   presentGate: async (req) => {
-    gateReq = req;
     const l = readLedger();
     l.gates += 1;
+    l.gateReq = req;
     writeLedger(l);
     if (boundary === "approval" && phase === "kill") {
       process.kill(process.pid, "SIGKILL");
@@ -689,7 +854,7 @@ const host = openSemanticToolHost({
   },
   revalidateApplyChange: async () => ({ ok: true }),
 });
-registry.install(host.childExtension("write"));
+registerSemanticExtensions(registry, host);
 harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
 harness.resume();
 
@@ -717,11 +882,12 @@ if (phase === "kill") {
   if (boundary === "approval" || boundary === "github_write") {
     const conv = await harness.conversation(childId, BACKGROUND_CONTEXT);
     await conv.submit({ type: "input", requestId: "req-crash", content: "go", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
-    for (let i = 0; i < 40 && !gateReq; i += 1) await delay(25);
+    for (let i = 0; i < 40 && !readLedger().gateReq; i += 1) await delay(25);
     if (boundary === "github_write") {
+      const req = readLedger().gateReq;
       await host.deliverGateReply({
-        gateId: gateReq.gateId,
-        payloadHash: gateReq.payload.payloadHash,
+        gateId: req.gateId,
+        payloadHash: req.payload.payloadHash,
         actorId: "op-1",
         sha: "sha-1",
         optionId: "approve",
@@ -730,21 +896,57 @@ if (phase === "kill") {
     }
     await delay(1500);
   } else if (boundary === "result_report") {
-    store.beginWorkEffect({ effectId: "eff-res", workId: wId, intent: "result_report", canonicalPayloadSummary: "{}" });
-    store.markWorkEffectUnknown("eff-res");
-    const l = readLedger(); l.reports += 1; writeLedger(l);
-    process.kill(process.pid, "SIGKILL");
+    await host.reportWorkResult({ workId: wId, summary: "final summary", reportKey: "rep-1" });
   } else if (boundary === "discord_send") {
-    store.beginWorkEffect({ effectId: "eff-disc", workId: wId, intent: "discord_send", canonicalPayloadSummary: "{}" });
-    store.markWorkEffectUnknown("eff-disc");
-    const l = readLedger(); l.discordPosts += 1; writeLedger(l);
-    process.kill(process.pid, "SIGKILL");
+    await host.sendDiscordMessage({ workId: wId, channelId: "100", text: "hello", messageKey: "msg-1" });
   }
-} else {
+} else if (phase === "recover_indeterminate") {
+  const l = readLedger();
+  l.indeterminate = true;
+  writeLedger(l);
   const before = host.listOpenEffects(wId);
   const reconciled = await host.reconcileEffects(wId);
   const after = host.listOpenEffects(wId);
   console.log(JSON.stringify({ before, reconciled, after }));
+} else {
+  const l = readLedger();
+  l.indeterminate = false;
+  writeLedger(l);
+  if (boundary === "approval") {
+    const req = readLedger().gateReq;
+    const outcome = await host.deliverGateReply({
+      gateId: req.gateId,
+      payloadHash: req.payload.payloadHash,
+      actorId: "op-1",
+      sha: null,
+      optionId: "a",
+      inputText: null,
+    }, true);
+    const work = store.getWorkIndex(wId);
+    const conv = await harness.conversation(Number(work.childConversationId), BACKGROUND_CONTEXT);
+    // Wait for original submission to resume & settle
+    let settledStatus = null;
+    for (let i = 0; i < 40; i += 1) {
+      const subRecord = await conv.commit((tx) => tx.submissionByRequest(conv.id, "req-crash"), BACKGROUND_CONTEXT);
+      if (subRecord && (subRecord.status === "done" || subRecord.status === "unanswered")) {
+        settledStatus = subRecord.status;
+        break;
+      }
+      await delay(25);
+    }
+    console.log(JSON.stringify({ outcome, settledStatus }));
+  } else {
+    const before = host.listOpenEffects(wId);
+    const reconciled = await host.reconcileEffects(wId);
+    const after = host.listOpenEffects(wId);
+    let replayResult = null;
+    if (boundary === "result_report") {
+      replayResult = await host.reportWorkResult({ workId: wId, summary: "final summary", reportKey: "rep-1" });
+    } else if (boundary === "discord_send") {
+      replayResult = await host.sendDiscordMessage({ workId: wId, channelId: "100", text: "hello", messageKey: "msg-1" });
+    }
+    console.log(JSON.stringify({ before, reconciled, after, replayResult }));
+  }
 }
 await harness.close(BACKGROUND_CONTEXT);
 eventStore.close();
@@ -757,6 +959,24 @@ eventStore.close();
     });
     assert.equal(killRun.signal, "SIGKILL", `Expected SIGKILL for ${boundary}, got status=${killRun.status} stderr=${killRun.stderr}`);
 
+    if (boundary !== "approval") {
+      const indetRun = spawnSync(process.execPath, ["--input-type=module", "-e", childCode], {
+        cwd: process.cwd(),
+        env: { ...process.env, W2_DIR: dir, W2_BOUNDARY: boundary, W2_PHASE: "recover_indeterminate" },
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      assert.equal(indetRun.status, 0, `Indeterminate recover failed for ${boundary}: ${indetRun.stderr}`);
+      const indet = JSON.parse(indetRun.stdout.trim()) as {
+        before: { settlement: string }[];
+        reconciled: { stillUnknown: number };
+        after: { settlement: string }[];
+      };
+      assert.equal(indet.before[0]?.settlement, "unknown", `${boundary}: must be unknown after SIGKILL`);
+      assert.equal(indet.reconciled.stillUnknown, 1, `${boundary}: indeterminate must stay unknown`);
+      assert.equal(indet.after[0]?.settlement, "unknown", `${boundary}: must remain unknown`);
+    }
+
     const recoverRun = spawnSync(process.execPath, ["--input-type=module", "-e", childCode], {
       cwd: process.cwd(),
       env: { ...process.env, W2_DIR: dir, W2_BOUNDARY: boundary, W2_PHASE: "recover" },
@@ -764,11 +984,7 @@ eventStore.close();
       timeout: 15_000,
     });
     assert.equal(recoverRun.status, 0, `Recover failed for ${boundary}: ${recoverRun.stderr}`);
-    const parsed = JSON.parse(recoverRun.stdout.trim()) as {
-      before: { settlement: string }[];
-      reconciled: { reconciled: number; stillUnknown: number };
-      after: { settlement: string }[];
-    };
+    const parsed = JSON.parse(recoverRun.stdout.trim()) as Record<string, unknown>;
 
     const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
       posts: number;
@@ -778,20 +994,20 @@ eventStore.close();
     };
     if (boundary === "approval") {
       assert.equal(ledger.gates, 1, "approval: expected exact 1 gate card");
-      assert.equal(ledger.posts, 0, "approval: expected 0 GitHub writes");
+      assert.equal(parsed.outcome, "delivered");
+      assert.equal(parsed.settledStatus, "done", "approval: original submission must resume and settle to done");
     } else if (boundary === "github_write") {
       assert.equal(ledger.posts, 1, "github_write: expected exact 1 GitHub POST");
-      assert.equal(parsed.before[0]?.settlement, "unknown", "github_write: must be unknown before reconcile");
-      assert.equal(parsed.reconciled.reconciled, 1, "github_write: must reconcile to receipt");
-      assert.equal(parsed.after.length, 0, "github_write: no open/unknown effects after reconcile");
+      assert.equal((parsed.reconciled as { reconciled: number }).reconciled, 1);
+      assert.equal((parsed.after as unknown[]).length, 0);
     } else if (boundary === "result_report") {
       assert.equal(ledger.reports, 1, "result_report: expected exact 1 report");
-      assert.equal(parsed.before[0]?.settlement, "unknown");
-      assert.equal(parsed.reconciled.reconciled, 1);
+      assert.equal((parsed.reconciled as { reconciled: number }).reconciled, 1);
+      assert.equal((parsed.replayResult as { status: string }).status, "receipt");
     } else if (boundary === "discord_send") {
       assert.equal(ledger.discordPosts, 1, "discord_send: expected exact 1 Discord post");
-      assert.equal(parsed.before[0]?.settlement, "unknown");
-      assert.equal(parsed.reconciled.reconciled, 1);
+      assert.equal((parsed.reconciled as { reconciled: number }).reconciled, 1);
+      assert.equal((parsed.replayResult as { status: string }).status, "receipt");
     }
   }
 });
