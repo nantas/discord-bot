@@ -715,6 +715,19 @@ export type DurableSqliteBackupResult = {
   existingVersion?: number;
 };
 
+export function verifyDurableSqliteBackup(backupPath: string, expectedVersion: number): void {
+  const verifyDb = new DatabaseSync(backupPath, { readOnly: true });
+  try {
+    const backupVersion = verifyDb.prepare("SELECT version FROM durable_schema LIMIT 1").get()?.version;
+    const quickCheck = verifyDb.prepare("PRAGMA quick_check").get()?.quick_check;
+    if (backupVersion !== expectedVersion || quickCheck !== "ok") {
+      throw new Error("durable_sqlite_backup_verification_failed");
+    }
+  } finally {
+    verifyDb.close();
+  }
+}
+
 export async function prepareDurableSqliteUpgrade(
   statePath: string,
   options: {
@@ -736,33 +749,34 @@ export async function prepareDurableSqliteUpgrade(
     if (existingVersion >= 3) return { backedUp: false, existingVersion };
 
     const backupPath = options.backupPath ?? `${statePath}.pre-v3.bak`;
-    if (existsSync(backupPath)) return { backedUp: false, backupPath, existingVersion };
+    const verifyExistingBackup = (): DurableSqliteBackupResult => {
+      try {
+        verifyDurableSqliteBackup(backupPath, existingVersion!);
+      } catch (error) {
+        throw new Error(`durable_sqlite_backup_collision_invalid: ${backupPath}`, { cause: error });
+      }
+      return { backedUp: false, backupPath, existingVersion };
+    };
+    if (existsSync(backupPath)) return verifyExistingBackup();
 
     const stagingPath = `${backupPath}.staging-${process.pid}-${Date.now()}`;
     try {
       await (options.backupFn ?? backup)(source, stagingPath);
-      const verifyDb = new DatabaseSync(stagingPath, { readOnly: true });
-      try {
-        const backupVersion = verifyDb.prepare("SELECT version FROM durable_schema LIMIT 1").get()?.version;
-        const quickCheck = verifyDb.prepare("PRAGMA quick_check").get()?.quick_check;
-        if (backupVersion !== existingVersion || quickCheck !== "ok") {
-          throw new Error("durable_sqlite_backup_verification_failed");
-        }
-      } finally {
-        verifyDb.close();
-      }
+      verifyDurableSqliteBackup(stagingPath, existingVersion);
       chmodSync(stagingPath, 0o600);
       try {
         linkSync(stagingPath, backupPath);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-          return { backedUp: false, backupPath, existingVersion };
+          return verifyExistingBackup();
         }
         throw error;
       }
       return { backedUp: true, backupPath, existingVersion };
     } finally {
       rmSync(stagingPath, { force: true });
+      rmSync(`${stagingPath}-wal`, { force: true });
+      rmSync(`${stagingPath}-shm`, { force: true });
     }
   } finally {
     source.close();

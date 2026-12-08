@@ -295,7 +295,7 @@ export class DurableStore {
         remote_receipt TEXT,
         settlement TEXT NOT NULL CHECK (settlement IN ('open', 'receipt', 'unknown')),
         CHECK (
-          (settlement = 'receipt' AND remote_receipt IS NOT NULL AND length(remote_receipt) > 0)
+          (settlement = 'receipt' AND remote_receipt IS NOT NULL AND length(trim(remote_receipt, char(9, 10, 11, 12, 13, 32))) > 0)
           OR (settlement IN ('open', 'unknown') AND remote_receipt IS NULL)
         )
       ) STRICT;
@@ -2014,7 +2014,7 @@ export class DurableStore {
   }
 
   recordWorkEffectReceipt(effectId: string, remoteReceipt: string): EffectRecord {
-    if (typeof remoteReceipt !== "string" || remoteReceipt.length === 0) {
+    if (typeof remoteReceipt !== "string" || remoteReceipt.trim().length === 0) {
       throw new Error(`invalid_work_effect_receipt: ${effectId}`);
     }
     return this.events.atomic(() => {

@@ -185,6 +185,11 @@ test("enforces WorkIndex and Effects constraints, idempotency, immutability, and
   }, /CHECK constraint failed/i);
   assert.throws(() => {
     events.db.prepare(
+      "INSERT INTO effects (effect_id, work_id, intent, canonical_payload_summary, remote_receipt, settlement) VALUES ('eff-bad3b', 'work-1', 'x', '{}', '   \t\n', 'receipt')",
+    ).run();
+  }, /CHECK constraint failed/i);
+  assert.throws(() => {
+    events.db.prepare(
       "INSERT INTO effects (effect_id, work_id, intent, canonical_payload_summary, remote_receipt, settlement) VALUES ('eff-bad4', 'work-1', 'x', '{}', 'rec-1', 'open')",
     ).run();
   }, /CHECK constraint failed/i);
@@ -198,6 +203,14 @@ test("enforces WorkIndex and Effects constraints, idempotency, immutability, and
   assert.equal(claim2.effect.settlement, "unknown");
 
   assert.throws(() => store.recordWorkEffectReceipt("eff-1", ""), /invalid_work_effect_receipt/);
+  assert.throws(() => store.recordWorkEffectReceipt("eff-1", "   \t\n"), /invalid_work_effect_receipt/);
+  assert.equal(store.getEffect("eff-1")?.settlement, "unknown");
+  assert.throws(() => {
+    events.db.prepare(
+      "UPDATE effects SET settlement = 'receipt', remote_receipt = '   \t\n' WHERE effect_id = 'eff-1'",
+    ).run();
+  }, /CHECK constraint failed/i);
+  assert.equal(store.getEffect("eff-1")?.settlement, "unknown");
   const settled = store.recordWorkEffectReceipt("eff-1", "https://github.com/owner/repo/pull/1");
   assert.equal(settled.settlement, "receipt");
   assert.equal(settled.remoteReceipt, "https://github.com/owner/repo/pull/1");

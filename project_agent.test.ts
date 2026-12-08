@@ -8,10 +8,10 @@ import { EventBus } from "./event_bus.ts";
 import { createRelayTransport } from "./event_relay.ts";
 import type { Workflow } from "./event_router.ts";
 import { normalizePointer } from "./relay/pointer.ts";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { backup, DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -3763,30 +3763,59 @@ test("v2 to v3 pre-upgrade backup, migration, failure safety, and idempotent reo
   assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 0);
   assert.equal(db.prepare("SELECT version FROM durable_schema").get()?.version, 2);
 
-  // 1. Backup failure must abort upgrade BEFORE opening/migrating DB and clean up staging.
+  // 1. Backup failure (and verification failure with sidecars) must abort upgrade and clean up staging + sidecars.
   const preFailHash = await sha256File(dbPath);
   await assert.rejects(
     () => prepareDurableSqliteUpgrade(dbPath, {
       backupPath,
-      backupFn: async () => { throw new Error("simulated_backup_failure"); },
+      backupFn: async (_source, destination) => {
+        await writeFile(destination, "corrupt-staging", "utf8");
+        await writeFile(`${destination}-wal`, "wal", "utf8");
+        await writeFile(`${destination}-shm`, "shm", "utf8");
+        throw new Error("simulated_backup_failure");
+      },
     }),
     /simulated_backup_failure/,
   );
   assert.equal(await sha256File(dbPath), preFailHash);
   assert.equal(existsSync(backupPath), false);
   assert.equal(db.prepare("SELECT version FROM durable_schema").get()?.version, 2);
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes(".staging-")), []);
 
-  // 2. Existing backup must NOT be overwritten.
-  const sentinelBackup = join(dir, "existing.pre-v3.bak");
-  await writeFile(sentinelBackup, "sentinel-backup-bytes", "utf8");
-  const sentinelRes = await prepareDurableSqliteUpgrade(dbPath, { backupPath: sentinelBackup });
-  assert.equal(sentinelRes.backedUp, false);
-  assert.equal(await readFile(sentinelBackup, "utf8"), "sentinel-backup-bytes");
+  // 2a. Corrupt/sentinel existing backup at backupPath must NOT be overwritten AND must block v2->v3 migration.
+  await writeFile(backupPath, "sentinel-backup-bytes", "utf8");
+  await assert.rejects(
+    () => withAgent(dbPath, [], async () => {}),
+    /durable_sqlite_backup_collision_invalid/,
+  );
+  assert.equal(await readFile(backupPath, "utf8"), "sentinel-backup-bytes");
+  assert.equal(db.prepare("SELECT version FROM durable_schema").get()?.version, 2);
+  await rm(backupPath);
 
-  // 3. Normal v2 -> v3 upgrade via openProjectAgent creates verified 0600 backup and migrates to v3.
+  // 2b. Authentic verified pre-v3 backup at backupPath must NOT be overwritten and allows v2->v3 migration.
+  await backup(db, backupPath);
+  const authenticHash = await sha256File(backupPath);
   await withAgent(dbPath, [() => assert.fail("settled v2 answer should replay")], async (agent) => {
     assert.equal(await dialogueAnswer(agent, "v2-dialogue", "v2 question", signal), "v2 answer");
   });
+  assert.equal(await sha256File(backupPath), authenticHash);
+  assert.equal(db.prepare("SELECT version FROM durable_schema").get()?.version, 3);
+  await rm(backupPath);
+  // Restore v2 again to test fresh backup creation + migration in step 3.
+  db.exec(`
+    BEGIN;
+    UPDATE tasks SET kind = json_quote(kind);
+    UPDATE submissions SET request_id = json_quote(request_id) WHERE request_id IS NOT NULL;
+    UPDATE documents SET kind = json_quote(kind), key_value = json_quote(key_value);
+    UPDATE durable_schema SET version = 2;
+    COMMIT;
+  `);
+
+  // 3. Normal v2 -> v3 upgrade via openProjectAgent creates verified 0600 backup, cleans staging, and migrates to v3.
+  await withAgent(dbPath, [() => assert.fail("settled v2 answer should replay")], async (agent) => {
+    assert.equal(await dialogueAnswer(agent, "v2-dialogue", "v2 question", signal), "v2 answer");
+  });
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes(".staging-")), []);
   assert.equal(existsSync(backupPath), true);
   assert.equal((await stat(backupPath)).mode & 0o777, 0o600);
   using backupDb = new DatabaseSync(backupPath, { readOnly: true });

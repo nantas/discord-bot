@@ -777,6 +777,7 @@ test("macOS Seatbelt read-only workspace command confines reads to workspace and
   const secondMarkerDir = scratch(t, tmpdir());
   mkdirSync(workspace, { recursive: true });
   writeFileSync(join(workspace, "inside.txt"), "inside-fixture");
+  writeFileSync(join(workspace, "settings.json"), "{\"secret\":\"must-deny\"}");
   writeFileSync(join(root, "outside-marker.txt"), "outside-secret");
   writeFileSync(join(secondMarkerDir, "host-marker.txt"), "second-outside-secret");
   symlinkSync(join(root, "outside-marker.txt"), join(workspace, "outside-link.txt"));
@@ -790,8 +791,24 @@ test("macOS Seatbelt read-only workspace command confines reads to workspace and
     return execFileSync(cmd.command, cmd.args, { cwd: workspace, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   };
 
-  // Inside workspace read succeeds
+  // Inside workspace read succeeds for both /bin/cat and Node
   assert.equal(runSandboxed("/bin/cat", ["inside.txt"]), "inside-fixture");
+  assert.equal(
+    runSandboxed(process.execPath, ["-e", "process.stdout.write(require('node:fs').readFileSync('inside.txt', 'utf8'))"]),
+    "inside-fixture",
+  );
+
+  // Undeclared system/host path (/etc/hosts) fails with permission denied
+  assert.throws(
+    () => runSandboxed("/bin/cat", ["/etc/hosts"]),
+    (error: { status?: number; stderr?: string }) => error.status !== 0 && /Operation not permitted|Permission denied/i.test(error.stderr ?? ""),
+  );
+
+  // settings.json even inside workspace fails with permission denied
+  assert.throws(
+    () => runSandboxed("/bin/cat", ["settings.json"]),
+    (error: { status?: number; stderr?: string }) => error.status !== 0 && /Operation not permitted|Permission denied/i.test(error.stderr ?? ""),
+  );
 
   // Traversal outside workspace fails with permission denied
   assert.throws(
