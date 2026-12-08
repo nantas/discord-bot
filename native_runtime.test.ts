@@ -894,6 +894,9 @@ test("Discord dialogue redacts inline paths and preserves the surrounding prose 
   const cases = [
     ["请检查 /Users/fixture/private/outline.md。只回复摘要，不要发到 GitHub。", "请检查 [LOCAL PATH]。只回复摘要，不要发到 GitHub。"],
     ["See /Users/fixture/a.md, then reply.", "See [LOCAL PATH], then reply."],
+    ['Read "/Users/fixture/Library/Application Support/private-outline.md", then reply.', 'Read "[LOCAL PATH]", then reply.'],
+    ["Read '/Users/fixture/My Docs/a.md', ok", "Read '[LOCAL PATH]', ok"],
+    ["Check `/Users/fixture/Application Support/file.txt` now", "Check `[LOCAL PATH]` now"],
     [String.raw`Path \/Users\/fixture\/secret.json ok`, "Path [LOCAL PATH] ok"],
     ["Review (file:///tmp/fixture.log), %2FVolumes%2Ffixture%2Freport.md and ~/draft.md. Then reply!",
       "Review ([LOCAL PATH]), [LOCAL PATH] and [LOCAL PATH]. Then reply!"],

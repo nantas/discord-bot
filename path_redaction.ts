@@ -1,12 +1,15 @@
 const inlineSlash = String.raw`(?:/|%2f|\\+/|\\+u002f)`;
 const localRoots = "Users|Volumes|private|tmp|var|opt|home|etc|Library|Applications|System|dev|usr";
+const localPathPrefix = `(?:file:${inlineSlash}${inlineSlash}|~${inlineSlash}|${inlineSlash}(?:${localRoots})${inlineSlash})`;
+const quotedLocalPath = new RegExp(String.raw`(["'\x60])${localPathPrefix}[^\r\n"'\x60<>]*\1`, "gi");
 const inlineLocalPath = new RegExp(
-  String.raw`(?<![\w./%\\-])(?:file:${inlineSlash}${inlineSlash}|~${inlineSlash}|${inlineSlash}(?:${localRoots})${inlineSlash})[^\s"'\x60<>()\[\]{},;。，；：、！？（）【】「」《》]+`,
+  String.raw`(?<![\w./%\\-])${localPathPrefix}[^\s"'\x60<>()\[\]{},;。，；：、！？（）【】「」《》]+`,
   "gi",
 );
 
 export function redactInlineLocalPaths(value: string): string {
-  return value.replace(inlineLocalPath, path => `[LOCAL PATH]${path.match(/[.:!?]+$/)?.[0] ?? ""}`);
+  return value.replace(quotedLocalPath, "$1[LOCAL PATH]$1")
+    .replace(inlineLocalPath, path => `[LOCAL PATH]${path.match(/[.:!?]+$/)?.[0] ?? ""}`);
 }
 
 export function redactLocalPaths(value: string, embedded = false): string {
