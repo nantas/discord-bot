@@ -31,6 +31,8 @@ export type PullRequestState = {
   kind: "pull_request";
   state: "open" | "closed";
   headSha: string;
+  /** Base branch of the pull request, when GitHub supplied it. */
+  baseRef?: string | null;
   draft: boolean;
   closedAt: string | null;
   merged: boolean;

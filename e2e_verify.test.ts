@@ -1817,6 +1817,31 @@ test("deploy rollout requires a confirmed 40-hex expected SHA while rollback sta
   assert.equal(JSON.parse(forbidden.output).error, "expected SHA and typecheck options are for deploy");
 });
 
+test("rollout rejects an unmerged commit in plan preview and --apply without touching the deployment", async context => {
+  const f = rolloutFixture(context);
+  // A repair commit that only exists on the local feature branch is not on origin/main.
+  writeFileSync(join(f.repoRoot, "discord_bot.ts"), "export const version: number = 2;\n");
+  git(f.repoRoot, "add", "discord_bot.ts");
+  git(f.repoRoot, "commit", "-qm", "unmerged repair commit");
+  const unmerged = git(f.repoRoot, "rev-parse", "HEAD");
+  assert.notEqual(unmerged, f.sha);
+  for (const [args, error] of [[["--expected-sha", unmerged], /does not match --expected-sha/], [["--apply", "--expected-sha", unmerged], /does not match --expected-sha/],
+    [["--apply", "--sha", "HEAD", "--expected-sha", unmerged], /not merged into origin\/main/]] as const) {
+    const result = await main(["rollout", ...args], f.options);
+    assert.equal(result.code, 1, result.output);
+    assert.match(result.output, error);
+  }
+  // The merged origin/main tip still previews without applying.
+  const plan = await main(["rollout", "--expected-sha", f.sha], f.options);
+  assert.equal(plan.code, 0);
+  assert.equal(JSON.parse(plan.output).applied, false);
+  assert.deepEqual(f.started, []);
+  assert.equal(f.current().releaseId, f.previous.releaseId);
+  assert.equal(existsSync(join(f.deployRoot, ".staging")), false);
+  // Only read-only Git lookups run; no staging, launchctl or npm.
+  assert.ok(f.calls.every(call => call.file === "git" && ["ls-remote", "rev-parse", "merge-base", "fetch"].includes(call.args[2])));
+});
+
 test("rollout builds the resolved commit, verifies the new process and retains active and previous releases", async context => {
   const f = rolloutFixture(context);
   const result = await main(["rollout", "--apply", "--expected-sha", f.sha, "--retain", "2"], f.options);

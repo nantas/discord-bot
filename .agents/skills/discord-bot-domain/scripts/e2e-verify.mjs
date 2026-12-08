@@ -405,6 +405,13 @@ async function resolveTarget(exec, repoRoot, sourceRef, expectedSha, apply) {
   }
   requireThat(shaPattern.test(sha), 'target must be a 40-hex commit');
   requireThat(expectedSha === undefined || sha === expectedSha, 'target commit does not match --expected-sha');
+  // A deploy target must be merged into origin/main; an explicit --sha cannot ship an unmerged commit.
+  const mainTip = (await git(['ls-remote', '--exit-code', '--heads', 'origin', 'refs/heads/main'], 'could not look up origin/main', 120_000)).trim().split('\t')[0];
+  requireThat(shaPattern.test(mainTip), 'origin did not return the main branch');
+  if (mainTip !== sha) {
+    const ancestor = await exec('git', ['--no-optional-locks', '--no-replace-objects', 'merge-base', '--is-ancestor', sha, mainTip], { cwd: repoRoot });
+    requireThat(ancestor.code === 0, 'target commit is not merged into origin/main');
+  }
   return { sha, shortSha: sha.slice(0, 12), sourceRef, expectedSha: expectedSha ?? null };
 }
 
