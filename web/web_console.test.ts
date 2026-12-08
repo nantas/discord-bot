@@ -2688,3 +2688,47 @@ test("SSE raises v2 changes only after the commit lands", async (t) => {
   assert.deepEqual(transcript.items.map((item) => [item.entryId, item.preview]), [[100, "已提交的结论"]]);
   await stream.disconnect();
 });
+
+test("v2 projection redacts secrets and local paths and keeps external text literal", async (t) => {
+  const f = await v2Fixture(t);
+  const secret = "synthetic-v2-path-secret";
+  const markup = "<b>demo</b>";
+  const db = new DatabaseSync(f.statePath);
+  try {
+    db.prepare("UPDATE tasks SET record = ? WHERE id = 12").run(JSON.stringify({ id: 12, conversationId: 9,
+      kind: "pi.tool", background: false, state: { status: "sleeping", until: time + 600_000, signals: ["human_gate"] },
+      startedAt: time - 3_000, input: { tool: "ask_operator", prompt: `${markup} ${secret} /Users/example/demo.txt` } }));
+    db.prepare("UPDATE entries SET record = ? WHERE id = 3").run(JSON.stringify({ kind: "pi.user",
+      model: [{ role: "user", content: `${markup} ${secret} /Volumes/team/demo.md` }] }));
+  } finally { db.close(); }
+  f.events.db.prepare("UPDATE effects SET canonical_payload_summary = ? WHERE effect_id = 'e-open'")
+    .run(`${markup} ${secret} /Users/example/demo.txt`);
+  f.store.beginWorkEffect({ effectId: "e-receipt-path", workId: "w-active", intent: "discord.send",
+    canonicalPayloadSummary: "receipt effect" });
+  f.store.markWorkEffectUnknown("e-receipt-path");
+  f.store.recordWorkEffectReceipt("e-receipt-path", `/private/var/demo/${secret}.txt`);
+
+  const web = await consoleFixture(t, f.stateDir, { redactionSecrets: [secret] });
+  const headers = await web.signIn();
+  const works = await readJson<V2Page<V2Work>>(web, "/v1/view/works?filter=all&limit=10", headers);
+  const gate = works.items.find((item) => item.workId === "w-gate")!;
+  const detail = await readJson<{ tasks: { input: string | null }[]; gates: { payloadHash: string }[] }>(
+    web, `/v1/view/works/${encodeURIComponent(gate.ref)}/overview`, headers);
+  const transcript = await readJson<{ items: { preview: string }[] }>(
+    web, `/v1/view/works/${encodeURIComponent(gate.ref)}/transcript?limit=10`, headers);
+  const effects = await readJson<{ items: V2Effect[] }>(web, "/v1/view/effects?settlement=all&limit=10", headers);
+  const snapshot = await readJson<V2Snapshot>(web, snapshotPath, headers);
+  const open = effects.items.find((effect) => effect.effectId === "e-open")!;
+  const receipt = effects.items.find((effect) => effect.effectId === "e-receipt-path")!;
+  const markupTexts = [detail.tasks[0].input, transcript.items[0].preview, open.payloadSummary,
+    snapshot.v2.effects.find((effect) => effect.effectId === "e-open")!.payloadSummary];
+  for (const value of [...markupTexts, receipt.remoteReceipt]) {
+    assert.ok(typeof value === "string", "every v2 text field must stay a string");
+    assert.ok(!value.includes(secret), `known secrets must be redacted: ${value}`);
+    assert.ok(!value.includes("/Users/example/demo.txt") && !value.includes("/Volumes/team/demo.md")
+      && !value.includes("/private/var/demo"), `local absolute paths must be redacted: ${value}`);
+    assert.ok(value.includes("[LOCAL PATH]"), `redacted text must keep the path marker: ${value}`);
+  }
+  for (const value of markupTexts) assert.ok(value!.includes(markup), `external markup must stay literal text: ${value}`);
+  assert.match(detail.gates[0].payloadHash, /^[a-f0-9]{64}$/, "non-text gate fields stay unchanged");
+});

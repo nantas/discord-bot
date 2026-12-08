@@ -31,9 +31,11 @@ const v2Works = {
   handoff: { workId: "work-handoff", repository: "fixture/console", target: "issue:31",
     anchorTaskId: "102", childConversationId: "7" },
 };
-const v2Gate = { gateId: "f".repeat(64), taskId: "101", entry: "ask_operator",
+const v2Gate = { gateId: "f".repeat(64), taskId: "103", entry: "ask_operator",
   payloadHash: "d".repeat(64), expectedSha: "e".repeat(40) };
 const v2Hostile = "<img src=x onerror=alert(1)>";
+const v2LocalPath = "/Users/example/fixture/demo.txt";
+const v2SleepUntil = time + 600_000;
 
 function seedEvents(stateDir) {
   const events = new EventStore(join(stateDir, "events.sqlite3"), "verify-web-console", () => time);
@@ -192,7 +194,7 @@ function seedEvents(stateDir) {
     store.beginWorkEffect({ effectId: "effect-open", workId: v2Works.active.workId, intent: "issue.create",
       canonicalPayloadSummary: `Draft issue for ${v2Works.active.repository}` });
     store.beginWorkEffect({ effectId: "effect-unknown", workId: v2Works.gate.workId, intent: "review.publish",
-      canonicalPayloadSummary: `Review body ${v2Hostile}`, approvalRef: v2Gate.payloadHash });
+      canonicalPayloadSummary: `Review body ${v2Hostile} ${v2LocalPath}`, approvalRef: v2Gate.payloadHash });
     store.markWorkEffectUnknown("effect-unknown");
     store.beginWorkEffect({ effectId: "effect-receipt", workId: v2Works.handoff.workId, intent: "discord.send",
       canonicalPayloadSummary: "Handoff message" });
@@ -227,6 +229,7 @@ function seedEvents(stateDir) {
           { effectId: "effect-receipt", settlement: "receipt", intent: "discord.send" },
         ],
         hostile: v2Hostile,
+        localPath: v2LocalPath,
       },
       ledger: {
         persisted: { version: persistedLedger.version, transactions: persistedLedger.entries.map((entry) => entry.transactionId) },
@@ -249,9 +252,12 @@ async function seedConversations(statePath, persistedLedger) {
       VALUES (?, ?, ?, ?, 0, 0, ?)`);
     task.run(100, 5, "pi.generation", "running", JSON.stringify({ id: 100, conversationId: 5, kind: "pi.generation",
       background: false, state: { status: "running" }, startedAt: time - 5_000, input: { objective: "Review PR #42" } }));
-    task.run(101, 6, "pi.tool", "waiting", JSON.stringify({ id: 101, conversationId: 6, kind: "pi.tool",
-      background: false, state: { status: "waiting", on: [103], policy: "all" }, startedAt: time - 3_000,
-      input: { tool: "ask_operator" } }));
+    task.run(101, 6, "pi.generation", "waiting", JSON.stringify({ id: 101, conversationId: 6, kind: "pi.generation",
+      background: false, state: { status: "waiting", on: [103], policy: "all" }, startedAt: time - 3_000 }));
+    // Pi parks the ask_operator tool task on the HumanGate signal while its generation waits on it.
+    task.run(103, 6, "pi.tool", "sleeping", JSON.stringify({ id: 103, conversationId: 6, kind: "pi.tool",
+      background: false, state: { status: "sleeping", until: v2SleepUntil, signals: ["human_gate"] },
+      startedAt: time - 2_500, input: { tool: "ask_operator" } }));
     task.run(102, 7, "pi.generation", "terminal", JSON.stringify({ id: 102, conversationId: 7, kind: "pi.generation",
       background: false, state: { status: "terminal" }, endedAt: time - 1_000 }));
     const entry = db.prepare("INSERT INTO entries VALUES (?, ?, NULL, ?, ?)");

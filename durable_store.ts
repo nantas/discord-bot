@@ -2177,7 +2177,7 @@ function recordedTaskState(record: SQLOutputValue | undefined): RecordedTaskStat
   return {
     kind: typeof parsed.kind === "string" ? parsed.kind : null,
     owner: typeof parsed.owner === "string" || typeof parsed.owner === "number" ? String(parsed.owner) : null,
-    waitingOn: projectionIds(state.on),
+    waitingOn: state.status === "sleeping" ? projectionIds(state.signals) : projectionIds(state.on),
     sleepingUntil: state.status === "sleeping" ? projectionTime(state.until) : null,
     inputSummary: projectionText(input),
     startedAt: projectionTime(parsed.startedAt),
@@ -2240,29 +2240,42 @@ function pendingGateRows(events: DatabaseSync): Map<string, Record<string, SQLOu
   return gates;
 }
 
+/**
+ * A parked HumanGate is a committed gate row, not merely a waiting task. Pi parks the tool task
+ * (`ask_operator`, `apply_change`) in `sleeping` while the owning generation stays `waiting` on that
+ * child, so the gate must be joined by its own `task_id` rather than inferred from the parent's wait.
+ */
 function projectedGates(tasks: V2TaskProjection[], workId: string,
   pending: Map<string, Record<string, SQLOutputValue>>): V2GateProjection[] {
-  return tasks.filter((task) => task.status === "waiting").map((task) => {
-    const gate = pending.get(`${workId}\u0000${task.taskId}`);
-    return {
+  const byTask = new Map(tasks.map((task) => [task.taskId, task]));
+  const gates: V2GateProjection[] = [];
+  for (const [key, row] of pending) {
+    if (!key.startsWith(`${workId}\u0000`)) continue;
+    const taskId = String(row.task_id);
+    const task = byTask.get(taskId);
+    gates.push({
       workId,
-      gateId: gate ? String(gate.gate_id) : null,
-      taskId: task.taskId,
-      entry: gate ? String(gate.entry) : null,
-      payloadHash: gate ? String(gate.payload_hash) : null,
-      expectedSha: gate?.expected_sha == null ? null : String(gate.expected_sha),
-      taskKind: task.kind,
-      waitingOn: task.waitingOn,
-      since: task.startedAt,
-    };
-  });
+      gateId: String(row.gate_id),
+      taskId,
+      entry: String(row.entry),
+      payloadHash: String(row.payload_hash),
+      expectedSha: row.expected_sha == null ? null : String(row.expected_sha),
+      taskKind: task?.kind ?? "unknown",
+      waitingOn: task?.waitingOn ?? [],
+      since: task?.startedAt ?? null,
+    });
+  }
+  return gates.sort((left, right) => Number(left.taskId) - Number(right.taskId) || left.taskId.localeCompare(right.taskId));
 }
 
-function workLifecycle(work: WorkIndexRecord, tasks: V2TaskProjection[], liveSubmissions: number): V2WorkLifecycle {
+function workLifecycle(work: WorkIndexRecord, tasks: V2TaskProjection[], gates: V2GateProjection[],
+  liveSubmissions: number): V2WorkLifecycle {
   if (work.disposition === "stopped") return "stopped";
   if (work.disposition === "handed_off") return "handed_off";
-  if (tasks.some((task) => task.status === "waiting")) return "waiting-gate";
+  if (gates.length > 0) return "waiting-gate";
+  // A sleeping task without a committed gate waits on a timer or a non-gate signal.
   if (tasks.some((task) => task.status === "sleeping")) return "waiting-time";
+  // A waiting task whose dependency is still running is ordinary progress, not a parked gate.
   if (tasks.length > 0 && tasks.every((task) => task.status === "terminal") && liveSubmissions === 0) return "done";
   return "active";
 }
@@ -2308,13 +2321,14 @@ export function projectV2Facts({ events, pi, workId }: V2ProjectionSources): V2P
         disposition: row.disposition == null ? null : String(row.disposition) as WorkTerminalDisposition,
       };
       const tasks = projectedTasks(pi, work);
+      const workGates = projectedGates(tasks, work.workId, gates);
       const workEffects = effects.filter((effect) => effect.workId === work.workId);
       const liveSubmissions = liveSubmissionCount(pi, work.childConversationId);
       works.push({
         ...work,
-        lifecycle: workLifecycle(work, tasks, liveSubmissions),
+        lifecycle: workLifecycle(work, tasks, workGates, liveSubmissions),
         tasks,
-        gates: projectedGates(tasks, work.workId, gates),
+        gates: workGates,
         effects: workEffects,
         effectCounts: {
           open: workEffects.filter((effect) => effect.settlement === "open").length,

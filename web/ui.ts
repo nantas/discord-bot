@@ -176,6 +176,7 @@ const labels = {
   dispatch: "事务派发", phase: "Phase", blocker: "阻塞", discord: "Discord 通知", "discord.bucket-entry": "控制面记录",
   "discord-send": "Discord 发送", "discord-edit": "Discord 编辑", "discord-thread": "Discord 线程",
   "waiting-gate": "等待门禁", "waiting-time": "等待时间", done: "已完成", stopped: "已停止", "handed_off": "已交接",
+  sleeping: "驻留等待",
   open: "未收敛", unknown: "结果未知", receipt: "已收回执", ask_operator: "询问操作者", apply_change: "外部写入门禁",
   recorded: "已记录", "Subscription delivery": "订阅投递", "Worker callback": "Worker 回调", "Worker heartbeat": "Worker 心跳", "Hourly bucket": "小时 Bucket",
 };
@@ -1153,8 +1154,9 @@ function gateTable(gates) {
   ]));
 }
 function taskTable(tasks) {
-  return dataTable(["任务", "类型", "状态", "后台", "中止标记", "开始", "结束"], tasks.map((task) => [
-    task.taskId, task.kind, pill(task.status), task.background ? "是" : "否", task.abortRequested ? "是" : "否",
+  return dataTable(["任务", "类型", "状态", "等待对象", "后台", "中止标记", "开始", "结束"], tasks.map((task) => [
+    task.taskId, task.kind, pill(task.status), (task.waitingOn ?? []).join(", ") || "—",
+    task.background ? "是" : "否", task.abortRequested ? "是" : "否",
     dateText(task.startedAt) ?? "—", dateText(task.endedAt) ?? "—",
   ]));
 }

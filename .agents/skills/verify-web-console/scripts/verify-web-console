@@ -237,7 +237,8 @@ def load_fixture(directory):
     fixture = json.loads((directory / 'fixture.json').read_text(encoding='utf-8'))
     check(set(fixture) == {'approvals', 'herdr', 'ledger', 'v2'}, f'Unexpected fixture manifest in {directory}')
     v2 = fixture['v2']
-    check(set(v2) == {'works', 'counts', 'gate', 'effects', 'hostile'}, f'Unexpected v2 fixture manifest in {directory}')
+    check(set(v2) == {'works', 'counts', 'gate', 'effects', 'hostile', 'localPath'},
+          f'Unexpected v2 fixture manifest in {directory}')
     counts = v2['counts']
     check(counts['works'] == len(v2['works']) and counts['gates'] == 1
           and sum(counts['effects'].values()) == len(v2['effects'])
@@ -634,8 +635,9 @@ def overview(journey):
     detail_gate = detail.get_by_role('row').filter(has_text=v2['gate']['payloadHash'][:12])
     detail_gate.wait_for()
     check(v2['gate']['expectedSha'] in detail_gate.inner_text(), 'The work detail must pair the gate with its target SHA')
-    waiting = detail.get_by_role('row').filter(has_text='pi.tool').filter(has_text='等待中')
+    waiting = detail.get_by_role('row').filter(has_text='pi.tool').filter(has_text='驻留等待')
     waiting.first.wait_for()
+    check('human_gate' in waiting.first.inner_text(), 'The parked tool task must show the signal it waits on')
     unknown_effect = detail.get_by_role('row').filter(has_text='effect-unknown')
     unknown_effect.wait_for()
     check('结果未知' in unknown_effect.inner_text(), 'The unknown effect must keep its settlement label')
@@ -643,6 +645,9 @@ def overview(journey):
     transcript.get_by_text('等待操作者批准', exact=True).first.wait_for()
     detail.get_by_text(v2['hostile'], exact=False).first.wait_for()
     check(page.locator('img').count() == 0, 'External bodies must render as plain text, never as markup')
+    detail_text = detail.inner_text()
+    check(v2['localPath'] not in detail_text, f"Local absolute paths must stay redacted: {v2['localPath']}")
+    check('[LOCAL PATH]' in detail_text, 'The redacted local path marker must be visible')
     journey.capture('works-gate-detail')
     button(works_section, '已交接').click()
     handoff_row = works_section.get_by_role('article').filter(has_text=v2['works'][2]['workId'])

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,9 +55,13 @@ async function attachFixture(t: TestContext): Promise<Fixture> {
       input: { objective: "审查 #42 的范围", credential: "synthetic-attach-secret" } }));
     task.run(11, 8, "pi.generation", "terminal", JSON.stringify({ id: 11, conversationId: 8, kind: "pi.generation",
       background: false, state: { status: "terminal" }, startedAt: time - 9_000, endedAt: time - 8_000 }));
-    task.run(12, 9, "pi.tool", "waiting", JSON.stringify({ id: 12, conversationId: 9, kind: "pi.tool",
-      background: false, state: { status: "waiting", on: [13], policy: "all" }, startedAt: time - 3_000,
-      input: { tool: "ask_operator", prompt: "批准这次外部写入" } }));
+    task.run(12, 9, "pi.generation", "waiting", JSON.stringify({ id: 12, conversationId: 9, kind: "pi.generation",
+      background: false, state: { status: "waiting", on: [14], policy: "all" }, startedAt: time - 3_000,
+      input: { objective: "批准这次外部写入" } }));
+    // Pi parks the ask_operator tool task on the HumanGate signal while its generation waits on it.
+    task.run(14, 9, "pi.tool", "sleeping", JSON.stringify({ id: 14, conversationId: 9, kind: "pi.tool",
+      background: false, state: { status: "sleeping", until: time + 600_000, signals: ["human_gate"] },
+      startedAt: time - 2_500, input: { tool: "ask_operator", prompt: "批准这次外部写入" } }));
     const entry = db.prepare("INSERT INTO entries (id, conversation_id, head, commit_seq, record) VALUES (?, ?, NULL, ?, ?)");
     entry.run(1, 7, 1, JSON.stringify({ kind: "pi.user", model: [{ role: "user", content: "检查评论范围" }] }));
     entry.run(2, 7, 2, JSON.stringify({ kind: "pi.assistant", model: [{ role: "assistant", content: [
@@ -90,7 +94,7 @@ async function attachFixture(t: TestContext): Promise<Fixture> {
     gate_id TEXT PRIMARY KEY, work_id TEXT NOT NULL, task_id TEXT NOT NULL, payload_hash TEXT NOT NULL,
     expected_sha TEXT, entry TEXT NOT NULL) STRICT;`);
   events.db.prepare(`INSERT INTO v2_pending_gates (gate_id, work_id, task_id, payload_hash, expected_sha, entry)
-    VALUES ('gate-1', 'w-gate', '12', ?, ?, 'ask_operator')`).run("a".repeat(64), "b".repeat(40));
+    VALUES ('gate-1', 'w-gate', '14', ?, ?, 'ask_operator')`).run("a".repeat(64), "b".repeat(40));
   return { directory, statePath, eventsPath, events, store };
 }
 
@@ -98,6 +102,16 @@ function projection(fixture: Fixture): V2Projection {
   const events = new DatabaseSync(fixture.eventsPath, { readOnly: true });
   const pi = new DatabaseSync(fixture.statePath, { readOnly: true });
   try { return projectV2Facts({ events, pi }); } finally { events.close(); pi.close(); }
+}
+
+async function waitForLine(read: () => string, match: RegExp, timeoutMs = 8_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const line = read().split("\n").find((value) => match.test(value));
+    if (line !== undefined) return line;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`timed out waiting for ${match}: ${read()}`);
 }
 
 const eventTables = ["work_index", "effects", "v2_pending_gates", "transactions", "transaction_leases"];
@@ -135,10 +149,12 @@ test("projection derives works, waits, effects and terminal states from committe
   const gate = facts.gates[0];
   assert.equal(gate.workId, "w-gate");
   assert.equal(gate.gateId, "gate-1");
+  assert.equal(gate.taskId, "14");
+  assert.equal(gate.taskKind, "pi.tool");
   assert.equal(gate.entry, "ask_operator");
   assert.equal(gate.payloadHash, "a".repeat(64));
   assert.equal(gate.expectedSha, "b".repeat(40));
-  assert.deepEqual(gate.waitingOn, ["13"]);
+  assert.deepEqual(gate.waitingOn, ["human_gate"]);
   const active = facts.works.find((work) => work.workId === "w-active")!;
   assert.deepEqual(active.effectCounts, { open: 1, unknown: 0, receipt: 0 });
   assert.equal(active.childConversationEntries.count, 2);
@@ -211,7 +227,8 @@ test("the attach observer reads committed entries, tool calls, and parked gates 
   assert.match(output, /^work w-active fixture\/console pull_request:42 active effects=1\/0\/0 entries=2$/m);
   assert.match(output, /^work w-gate fixture\/hands - waiting-gate/m);
   assert.match(output, /^gate gate-1 ask_operator work=w-gate hash=aaaaaaaaaaaa sha=bbbb/m);
-  assert.match(output, /^task 12 pi\.tool waiting/m);
+  assert.match(output, /^task 12 pi\.generation waiting/m);
+  assert.match(output, /^task 14 pi\.tool sleeping/m);
   assert.match(output, /^entry 1 w-active pi\.user user: 检查评论范围$/m);
   assert.match(output, /^tool 2 w-active read$/m);
   assert.match(output, /^effect e-receipt receipt work=w-stop/m);
@@ -222,7 +239,7 @@ test("the attach observer reads committed entries, tool calls, and parked gates 
   const events = new DatabaseSync(fixture.eventsPath, { readOnly: true });
   try {
     assert.equal(`${committedRevision(events)}|${committedRevision(pi)}`, revision);
-    assert.equal(pi.prepare("SELECT count(*) AS count FROM tasks").get()!.count, 3);
+    assert.equal(pi.prepare("SELECT count(*) AS count FROM tasks").get()!.count, 4);
   } finally { pi.close(); events.close(); }
 });
 
@@ -256,7 +273,7 @@ test("detaching the observer leaves the child conversation running and creates n
   assert.equal(databaseDigests(fixture).events, eventsDigest.events, "attach must not write control-plane rows");
   const after = new DatabaseSync(fixture.statePath, { readOnly: true });
   try {
-    assert.equal(after.prepare("SELECT count(*) AS count FROM tasks").get()!.count, 3);
+    assert.equal(after.prepare("SELECT count(*) AS count FROM tasks").get()!.count, 4);
   } finally { after.close(); }
 });
 
@@ -322,4 +339,148 @@ test("committed entry pages seek by id in both directions", async (t) => {
     assert.deepEqual(committedConversationEntries(pi, "7", { after: 1, limit: 5 }).map((row) => row.entryId), [2]);
     assert.deepEqual(committedConversationEntries(undefined, "7", { limit: 5 }), []);
   } finally { pi.close(); }
+});
+
+test("a real HumanGate parks on its sleeping tool task and keeps the committed gate", async (t) => {
+  const fixture = await attachFixture(t);
+  const facts = projection(fixture);
+  const work = facts.works.find((item) => item.workId === "w-gate")!;
+  assert.equal(work.lifecycle, "waiting-gate");
+  assert.deepEqual(work.tasks.map((task) => [task.taskId, task.kind, task.status]),
+    [["12", "pi.generation", "waiting"], ["14", "pi.tool", "sleeping"]]);
+  assert.deepEqual(work.tasks[1].waitingOn, ["human_gate"]);
+  assert.deepEqual(work.gates.map((gate) => [gate.gateId, gate.entry, gate.payloadHash?.slice(0, 4),
+    gate.expectedSha?.slice(0, 4), gate.taskId, gate.taskKind]),
+  [["gate-1", "ask_operator", "aaaa", "bbbb", "14", "pi.tool"]]);
+});
+
+test("wait kinds separate dependency progress, timers, and committed gates", async (t) => {
+  const fixture = await attachFixture(t);
+  const writer = new DatabaseSync(fixture.statePath);
+  try {
+    writer.exec("INSERT INTO conversations VALUES (10, NULL, NULL, '{}'), (11, NULL, NULL, '{}')");
+    const task = writer.prepare(`INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record)
+      VALUES (?, ?, ?, ?, 0, 0, ?)`);
+    task.run(20, 10, "pi.generation", "waiting", JSON.stringify({ id: 20, conversationId: 10, kind: "pi.generation",
+      background: false, state: { status: "waiting", on: [21], policy: "all" }, startedAt: time - 1_000 }));
+    task.run(21, 10, "pi.tool", "running", JSON.stringify({ id: 21, conversationId: 10, kind: "pi.tool",
+      background: false, state: { status: "running" }, startedAt: time - 900 }));
+    task.run(22, 11, "pi.generation", "sleeping", JSON.stringify({ id: 22, conversationId: 11, kind: "pi.generation",
+      background: false, state: { status: "sleeping", until: time + 600_000, signals: ["timer"] }, startedAt: time - 800 }));
+  } finally { writer.close(); }
+  fixture.store.registerWorkIndex({ workId: "w-dep", repository: "fixture/dep", target: null,
+    anchorTaskId: "20", childConversationId: "10", discordScopeId: "scope-3" });
+  fixture.store.registerWorkIndex({ workId: "w-timer", repository: "fixture/timer", target: null,
+    anchorTaskId: "22", childConversationId: "11", discordScopeId: "scope-3" });
+  const works = new Map(projection(fixture).works.map((work) => [work.workId, work]));
+  assert.equal(works.get("w-dep")!.lifecycle, "active", "a waiting dependency under a running child is progress");
+  assert.deepEqual(works.get("w-dep")!.gates, [], "a dependency wait is not a HumanGate");
+  assert.equal(works.get("w-timer")!.lifecycle, "waiting-time", "a sleeping timer is not a HumanGate");
+  assert.deepEqual(works.get("w-timer")!.gates, []);
+  assert.equal(works.get("w-gate")!.lifecycle, "waiting-gate");
+  assert.equal(works.get("w-gate")!.gates[0].taskId, "14");
+});
+
+test("the CLI follows committed entries and exits 0 on SIGTERM", async (t) => {
+  const fixture = await attachFixture(t);
+  const child = spawn(process.execPath, ["durable_attach.ts", "--state-dir", fixture.directory, "--poll-ms", "50"],
+    { cwd: decodeURIComponent(new URL(".", import.meta.url).pathname), stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => { stdout += String(chunk); });
+  child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+  t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+  await waitForLine(() => stdout, /^work w-active fixture\/console/m);
+  assert.match(stdout, /^entry 1 w-active pi\.user user: 检查评论范围$/m);
+  const writer = new DatabaseSync(fixture.statePath);
+  try {
+    writer.prepare("INSERT INTO entries (id, conversation_id, head, commit_seq, record) VALUES (100, 7, NULL, 5, ?)")
+      .run(JSON.stringify({ kind: "pi.assistant", model: [{ role: "assistant", content: "跟随中的新提交" }] }));
+  } finally { writer.close(); }
+  await waitForLine(() => stdout, /^entry 100 w-active pi\.assistant assistant: 跟随中的新提交$/m);
+  child.kill("SIGTERM");
+  const code = await new Promise<number | null>((resolve) => child.once("exit", (value) => resolve(value)));
+  assert.equal(code, 0, stderr);
+  assert.match(stdout, /^# detached$/m);
+});
+
+test("follow drains every committed page before waiting for the next revision", async (t) => {
+  const fixture = await attachFixture(t);
+  const attach = openDurableAttach({ statePath: fixture.statePath, eventsPath: fixture.eventsPath });
+  t.after(() => attach.close());
+  const lines: string[] = [];
+  const controller = new AbortController();
+  const following = attach.follow({ signal: controller.signal, write: (line) => lines.push(line), pollMs: 30, limit: 1 });
+  await waitForLine(() => lines.join("\n"), /^entry 1 w-active/m);
+  const writer = new DatabaseSync(fixture.statePath);
+  try {
+    const insert = writer.prepare("INSERT INTO entries (id, conversation_id, head, commit_seq, record) VALUES (?, 7, NULL, ?, ?)");
+    writer.exec("BEGIN");
+    for (const [id, text] of [[100, "分页一"], [101, "分页二"], [102, "分页三"]] as const) {
+      insert.run(id, id, JSON.stringify({ kind: "pi.assistant", model: [{ role: "assistant", content: text }] }));
+    }
+    writer.exec("COMMIT");
+  } finally { writer.close(); }
+  await waitForLine(() => lines.join("\n"), /^entry 102 w-active pi\.assistant assistant: 分页三$/m);
+  controller.abort();
+  await following;
+  const emitted = lines.filter((line) => /^entry 10[0-2] /.test(line));
+  assert.deepEqual(emitted.map((line) => line.split(" ")[1]), ["100", "101", "102"]);
+  assert.equal(lines.filter((line) => line.startsWith("entry 100 ")).length, 1, "pages must not duplicate entries");
+});
+
+test("follow reports effect settlement transitions and receipts", async (t) => {
+  const fixture = await attachFixture(t);
+  const attach = openDurableAttach({ statePath: fixture.statePath, eventsPath: fixture.eventsPath });
+  t.after(() => attach.close());
+  const lines: string[] = [];
+  const controller = new AbortController();
+  const following = attach.follow({ signal: controller.signal, write: (line) => lines.push(line), pollMs: 30 });
+  await waitForLine(() => lines.join("\n"), /^effect e-open open /m);
+  fixture.store.markWorkEffectUnknown("e-open");
+  await waitForLine(() => lines.join("\n"), /^effect e-open unknown /m);
+  fixture.store.recordWorkEffectReceipt("e-open", "receipt-1");
+  await waitForLine(() => lines.join("\n"), /^effect e-open receipt /m);
+  controller.abort();
+  await following;
+  const emitted = lines.filter((line) => line.startsWith("effect e-open "));
+  assert.deepEqual(emitted.map((line) => line.split(" ")[2]), ["open", "unknown", "receipt"]);
+  assert.match(emitted[2], /receipt=receipt-1/);
+});
+
+test("--json redacts secrets and local paths inside nested committed inputs", async (t) => {
+  const fixture = await attachFixture(t);
+  const name = "DURABLE_ATTACH_TEST_SECRET";
+  const previous = process.env[name];
+  process.env[name] = "synthetic-attach-secret";
+  t.after(() => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  });
+  fixture.events.db.prepare("UPDATE effects SET canonical_payload_summary = ? WHERE effect_id = 'e-open'")
+    .run("/Users/example/demo.txt");
+  fixture.events.db.prepare("UPDATE effects SET remote_receipt = ? WHERE effect_id = 'e-receipt'")
+    .run("/Volumes/team/secret.txt");
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  assert.equal(await runDurableAttach(["--state-dir", fixture.directory, "--json", "--redact-secret-env", name],
+    { stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line) }), 0, stderr.join("\n"));
+  const output = stdout.join("\n");
+  const parsed = JSON.parse(output) as V2Projection;
+  assert.equal(output.includes("synthetic-attach-secret"), false, "known secrets must not reach JSON output");
+  assert.equal(output.includes("/Users/example/demo.txt"), false, "local paths must not reach JSON output");
+  assert.equal(output.includes("/Volumes/team/secret.txt"), false, "local paths must not reach JSON output");
+  assert.equal(parsed.effects.find((item) => item.effectId === "e-open")!.canonicalPayloadSummary, "[LOCAL PATH]");
+  assert.equal(parsed.effects.find((item) => item.effectId === "e-receipt")!.remoteReceipt, "[LOCAL PATH]");
+  const task = parsed.works.find((work) => work.workId === "w-active")!.tasks[0];
+  assert.ok(!(task.inputSummary ?? "").includes("synthetic-attach-secret"), "nested task input secrets must be dropped");
+  assert.ok(!(task.inputSummary ?? "").includes("credential"), "sensitive input keys must be dropped");
+  assert.match(task.inputSummary ?? "", /审查 #42 的范围/, "non-sensitive input text stays readable");
+  const text: string[] = [];
+  assert.equal(await runDurableAttach(["--state-dir", fixture.directory, "--once", "--redact-secret-env", name],
+    { stdout: (line) => text.push(line), stderr: (line) => stderr.push(line) }), 0, stderr.join("\n"));
+  const textOutput = text.join("\n");
+  assert.equal(textOutput.includes("synthetic-attach-secret"), false, "text mode must apply the same secret redaction");
+  assert.equal(textOutput.includes("/Users/example/demo.txt"), false, "text mode must apply local path redaction");
+  assert.match(textOutput, /\[LOCAL PATH\]/);
 });

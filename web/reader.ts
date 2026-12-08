@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SQLOutputValue } from "node:sqlite";
 import { approvalViewIdSql, committedConversationEntries, eventTimelineSources, eventTimelineTime, missingContextTime, missingTimelineTime, projectV2Facts, v2WorkLifecycles } from "../durable_store.ts";
+import { redactLocalPaths } from "../path_redaction.ts";
 import { stableKey } from "../event_router.ts";
 import { bucketEntryKind, ledgerField, ledgerHour, ledgerTime, redactBucketText } from "../bucket_entries.ts";
 import { redact } from "./redact.ts";
@@ -1414,6 +1415,20 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
   // and Pi Durable task/transcript rows. Nothing here reads the Active Ledger runtime or a
   // derived index, so a deleted projection index or view cannot change what is shown.
 
+  function redactPaths(value: unknown): unknown {
+    if (typeof value === "string") return redactLocalPaths(value, true);
+    if (Array.isArray(value)) return value.map(redactPaths);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, child]) => [key, redactPaths(child)]));
+    }
+    return value;
+  }
+
+  /** Committed v2 text hides known secrets and local absolute paths, and stays plain text. */
+  function v2Text(value: unknown, max?: number) {
+    return preview(redact(redactPaths(value), redactionSecrets?.() ?? viewerSecret), max);
+  }
+
   function v2Projection(workId?: string) {
     const db = eventDb();
     return db ? projectV2Facts({ events: db, pi: piDb(), workId }) : undefined;
@@ -1427,7 +1442,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
       startedAt: task.startedAt === null ? null : isoTime(task.startedAt),
       endedAt: task.endedAt === null ? null : isoTime(task.endedAt),
       waitingOn: task.waitingOn, sleepingUntil: task.sleepingUntil === null ? null : isoTime(task.sleepingUntil),
-      input: humanText(task.inputSummary) });
+      input: v2Text(task.inputSummary) });
   }
 
   function v2GateView(gate: { workId: string; gateId: string | null; taskId: string; entry: string | null;
@@ -1440,8 +1455,8 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
   function v2EffectView(effect: { effectId: string; workId: string; intent: string; canonicalPayloadSummary: string;
     approvalRef: string | null; remoteReceipt: string | null; settlement: string }) {
     return cleanFields({ effectId: effect.effectId, workId: effect.workId, settlement: effect.settlement,
-      intent: humanText(effect.intent), payloadSummary: humanText(effect.canonicalPayloadSummary),
-      approvalRef: humanText(effect.approvalRef), remoteReceipt: humanText(effect.remoteReceipt),
+      intent: v2Text(effect.intent), payloadSummary: v2Text(effect.canonicalPayloadSummary),
+      approvalRef: v2Text(effect.approvalRef), remoteReceipt: v2Text(effect.remoteReceipt),
       workRef: navigationRef("works", effect.workId) });
   }
 
@@ -1499,7 +1514,7 @@ export function openWebReader({ stateDir, statePath, eventsPath = join(stateDir,
     const more = rows.length > page.limit;
     const pageRows = rows.slice(0, page.limit);
     const items = pageRows.map((row) => {
-      const clean = redact(decode(row.record), redactionSecrets?.() ?? viewerSecret);
+      const clean = redact(redactPaths(decode(row.record)), redactionSecrets?.() ?? viewerSecret);
       return { entryId: row.entryId, commitSeq: row.commitSeq, ...object(clean), ...transcriptSummary(clean) };
     });
     return { work: v2WorkView(work), items, nextCursor: more ? [pageRows[pageRows.length - 1].entryId] : null,

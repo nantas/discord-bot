@@ -12,6 +12,7 @@ import {
   type V2TaskProjection,
   type V2WorkProjection,
 } from "./durable_store.ts";
+import { redactLocalPaths } from "./path_redaction.ts";
 import { redact } from "./web/redact.ts";
 
 // The attach observer reads the same committed Pi Durable facts as the Web console. It opens
@@ -75,6 +76,21 @@ function oneLine(value: unknown, max = 400): string | null {
   return text.length <= max ? text : `${text.slice(0, max)}…`;
 }
 
+function mapStrings(value: unknown, map: (text: string) => string): unknown {
+  if (typeof value === "string") return map(value);
+  if (Array.isArray(value)) return value.map((item) => mapStrings(item, map));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+      .map(([key, child]) => [key, mapStrings(child, map)]));
+  }
+  return value;
+}
+
+/** Redact known secrets and local absolute paths from text and structured output alike. */
+export function redactAttachValue(value: unknown, secrets: readonly string[] = []): unknown {
+  return mapStrings(redact(value, secrets), (text) => redactLocalPaths(text, true));
+}
+
 /** Describe one committed entry without trusting its payload shape. */
 export function describeAttachEntry(record: string): Omit<AttachEntry, "entryId" | "conversationId" | "commitSeq"> {
   let parsed: unknown;
@@ -110,7 +126,7 @@ export function openDurableAttach(options: AttachOptions): DurableAttach {
   const piDb = () => closed ? undefined : pi ??= readOnlyDatabase(statePath);
   const eventsDb = () => closed ? undefined : events ??= readOnlyDatabase(eventsPath);
   const clean = (value: unknown) => {
-    const redacted = redact(value, secrets);
+    const redacted = redactAttachValue(value, secrets);
     return typeof redacted === "string" ? redacted : null;
   };
 
@@ -147,19 +163,26 @@ export function openDurableAttach(options: AttachOptions): DurableAttach {
   function follow({ signal, write, pollMs = 1_000, limit = 200, snapshotFirst = true }: AttachFollowOptions): Promise<void> {
     const seenEntries = new Map<string, number>();
     const seenWorkState = new Map<string, string>();
-    const seenEffects = new Set<string>();
+    const renderedEffects = new Map<string, string>();
+    const effectSignature = (effect: V2EffectProjection) => `${effect.settlement}|${effect.remoteReceipt ?? ""}`;
     const pollEntries = (projection: V2Projection) => {
       for (const work of projection.works) {
         const conversationId = work.childConversationId;
-        const since = seenEntries.get(conversationId) ?? 0;
-        const fresh = committedConversationEntries(piDb(), conversationId, { after: since, limit })
-          .sort((left, right) => left.entryId - right.entryId);
-        for (const row of fresh) {
-          const described = describeAttachEntry(row.record);
-          seenEntries.set(conversationId, Math.max(seenEntries.get(conversationId) ?? 0, row.entryId));
-          const role = described.role === null ? "" : ` ${described.role}`;
-          write(`entry ${row.entryId} ${work.workId} ${described.kind}${role}: ${clean(described.text) ?? ""}`);
-          for (const tool of described.tools) write(`tool ${row.entryId} ${work.workId} ${tool}`);
+        let since = seenEntries.get(conversationId) ?? 0;
+        // Drain every page already committed before waiting for the next revision.
+        for (;;) {
+          const fresh = committedConversationEntries(piDb(), conversationId, { after: since, limit })
+            .sort((left, right) => left.entryId - right.entryId);
+          if (!fresh.length) break;
+          for (const row of fresh) {
+            const described = describeAttachEntry(row.record);
+            since = Math.max(since, row.entryId);
+            const role = described.role === null ? "" : ` ${described.role}`;
+            write(`entry ${row.entryId} ${work.workId} ${described.kind}${role}: ${clean(described.text) ?? ""}`);
+            for (const tool of described.tools) write(`tool ${row.entryId} ${work.workId} ${tool}`);
+          }
+          seenEntries.set(conversationId, since);
+          if (fresh.length < limit) break;
         }
       }
     };
@@ -172,14 +195,13 @@ export function openDurableAttach(options: AttachOptions): DurableAttach {
         renderWork(work, write);
       }
       for (const effect of projection.effects) {
-        seenEffects.add(effect.effectId);
+        renderedEffects.set(effect.effectId, effectSignature(effect));
         write(`effect ${renderEffect(effect)}`);
       }
       pollEntries(projection);
     }
     const wait = () => new Promise<void>((resolve) => {
       const timer = setTimeout(finish, pollMs);
-      timer.unref?.();
       function finish() {
         clearTimeout(timer);
         signal.removeEventListener("abort", finish);
@@ -201,8 +223,9 @@ export function openDurableAttach(options: AttachOptions): DurableAttach {
           renderWork(work, write);
         }
         for (const effect of projection.effects) {
-          if (seenEffects.has(effect.effectId)) continue;
-          seenEffects.add(effect.effectId);
+          const signature = effectSignature(effect);
+          if (renderedEffects.get(effect.effectId) === signature) continue;
+          renderedEffects.set(effect.effectId, signature);
           write(`effect ${renderEffect(effect)}`);
         }
         pollEntries(projection);
@@ -350,7 +373,7 @@ export async function runDurableAttach(
   try {
     const projection = attach.snapshot();
     if (json) {
-      io.stdout(JSON.stringify(projection, null, 2));
+      io.stdout(JSON.stringify(redactAttachValue(projection, options.redactionSecrets ?? []), null, 2));
       return 0;
     }
     const lines: string[] = [];
