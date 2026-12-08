@@ -1,0 +1,135 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { classifyDiscordInteractionFailure, type RepairEvidence, collectSelfOpsDiagnostics, evaluateRepairPrGuard, mergeGateId, redactSelfOpsText,
+  redactSelfOpsValue, requiredVerificationLevels, selfOpsLeak, validateRolloutTarget } from "./self_ops.ts";
+
+const token = "ghp_syntheticNeverDisclose";
+const sha = "b".repeat(40);
+const home = process.env.HOME ?? "/Users/nobody";
+
+const repair = {
+  worktreePath: `${home}/projects/worktrees/discord-bot/feat-issue-1-self-ops`,
+  mainCheckoutPath: `${home}/projects/discord-bot`,
+  branch: "feat/issue-1-self-ops", baseBranch: "main",
+  changedPaths: ["README.md"], headSha: sha,
+  verification: { L1: { passed: true, evidence: "typecheck+check+test 12/12" } },
+  review: { reviewer: "reviewer-agent", author: "repair-agent", verdict: "pass", evidence: "review.md verdict PASS" },
+} satisfies RepairEvidence;
+
+test("diagnostic snapshots redact secrets, credentials and local paths while pinpointing a Discord failure class", async () => {
+  const logs = [
+    `Discord 交互回复失败 token=${token}`,
+    `loaded settings from ${home}/Library/Application Support/Discord Bot/settings.local.json`,
+    `relay cursor persisted=12 acknowledged=12 cookie: session=abc`,
+    "已连接服务器 91，配置的频道为 90",
+  ];
+  const snapshot = await collectSelfOpsDiagnostics({
+    async health() { return { healthy: true, runtime: { mode: "dist", sha }, deploy: { sha }, path: `${home}/dist/current` }; },
+    async audit() { throw new Error("audit unavailable"); },
+    logs: () => logs,
+    async durableRuns() { return [{ id: "run-1", status: "running", apiKey: "sk-syntheticKeyValue", args: ["--token", "abcdef"] }]; },
+    async workIndex() { return [{ workId: "w1", repository: "fixture/discord-bot", state: "parked" }]; },
+    async effects() { return [{ effectId: "e1", intent: "discord_send", settlement: "unknown", text: `Bearer syntheticBearerValue` }]; },
+    async relay() { return { cursor: { persisted: 12, acknowledged: 11 }, baseUrl: "https://user:pass@relay.example.test/" }; },
+  }, { repository: "fixture/discord-bot", secrets: [token, "syntheticBearerValue"], now: () => new Date("2026-12-08T00:00:00Z") });
+  const text = JSON.stringify(snapshot);
+  for (const leak of [token, "syntheticBearerValue", "sk-syntheticKeyValue", home, "Users/nobody", "user:pass@", "session=abc", "abcdef"]) {
+    assert.ok(!text.includes(leak), leak);
+  }
+  assert.equal(selfOpsLeak(snapshot, [token, "syntheticBearerValue"]), undefined);
+  assert.equal(snapshot.discordInteractions.failureClass, "button_delivery_failed");
+  assert.match(snapshot.discordInteractions.evidence[0]!, /Discord 交互回复失败 token=\[REDACTED\]/);
+  assert.equal(snapshot.logs.returned, 4);
+  assert.equal((snapshot.health as { path: string }).path, "[LOCAL PATH]");
+  assert.deepEqual(snapshot.audit, { unavailable: true });
+  assert.deepEqual((snapshot.durableRuns as { apiKey: string }[])[0], { id: "run-1", status: "running", apiKey: "[REDACTED]", args: ["--token", "[REDACTED]"] });
+  assert.deepEqual(snapshot.effects, [{ effectId: "e1", intent: "discord_send", settlement: "unknown", text: "Bearer [REDACTED]" }]);
+  assert.deepEqual(snapshot.relay, { cursor: { persisted: 12, acknowledged: 11 }, baseUrl: "https://[REDACTED]@relay.example.test/" });
+  assert.equal(snapshot.generatedAt, "2026-12-08T00:00:00.000Z");
+  assert.deepEqual(snapshot.redaction, { applied: true });
+  // Without known secrets the structural patterns still fire, and the snapshot stays JSON-safe and bounded.
+  const bare = await collectSelfOpsDiagnostics({ health: () => ({ token: "x".repeat(1000), nested: { deep: { deeper: { value: 1 } } } }), audit: () => ({}),
+    logs: () => [`Discord 部署回执发送失败 Authorization: Bearer abc`] }, { repository: "fixture/discord-bot" });
+  assert.equal(bare.discordInteractions.failureClass, "button_delivery_failed");
+  assert.doesNotMatch(JSON.stringify(bare), /Bearer abc|x{400}/);
+  assert.equal((redactSelfOpsValue(Array.from({ length: 60 }, (_, i) => i), []) as unknown[]).length, 51);
+});
+
+test("failure classification prioritizes permission, then expiry, then delivery and mention failures", () => {
+  assert.equal(classifyDiscordInteractionFailure([]), "unknown");
+  assert.equal(classifyDiscordInteractionFailure(["已连接服务器"]), "unknown");
+  assert.equal(classifyDiscordInteractionFailure(["Discord 交互回复失败", "Discord 审批回复失败 {code:50013}"]), "permission_denied");
+  assert.equal(classifyDiscordInteractionFailure(["Discord 审批回复失败", "human_gate_stale_receipt"]), "expired_receipt");
+  assert.equal(classifyDiscordInteractionFailure(["Discord 审批回复失败"]), "button_delivery_failed");
+  assert.equal(classifyDiscordInteractionFailure(["频道对话处理失败 (Runtime error)"]), "mention_delivery_failed");
+  assert.equal(classifyDiscordInteractionFailure(["部署确认已过期，请重新预检。"]), "expired_receipt");
+  assert.equal(classifyDiscordInteractionFailure(["此账号或频道无权部署。"]), "permission_denied");
+});
+
+test("text redaction covers credentials, webhooks, cookies and paths", () => {
+  const redacted = redactSelfOpsText([
+    `path=${home}/projects/x y=/Volumes/Shuttle/dist token=${token}`,
+    "Bot AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA --token cliValue cookie: a=b",
+    "https://discord.com/api/webhooks/123/abcdef github_pat_XXXXXXXX sk-1234567890",
+    "password: hunter2 api_key: keyValue",
+  ].join("\n"), [token]);
+  assert.equal(redacted, [
+    "path=[LOCAL PATH] y=[LOCAL PATH] token=[REDACTED]",
+    "[REDACTED] --token [REDACTED] cookie: [REDACTED]",
+    "[REDACTED] [REDACTED] [REDACTED]",
+    "password: [REDACTED] api_key: [REDACTED]",
+  ].join("\n"));
+  assert.equal(selfOpsLeak({ a: token }, [token]), "known secret");
+  assert.equal(selfOpsLeak({ a: `${home}/x` }, []), "local path");
+  assert.equal(selfOpsLeak({ a: "sk-abcdefghijklmnop" }, []), "credential pattern");
+});
+
+test("verification levels follow the changed-path routing matrix", () => {
+  assert.deepEqual(requiredVerificationLevels(["discord_bot.ts"]), ["L1"]);
+  assert.deepEqual(requiredVerificationLevels(["prompts/x.md", "event_router.ts"]), ["L1", "L2"]);
+  assert.deepEqual(requiredVerificationLevels(["web/server.ts", "durable_store.ts"]), ["L1", "L3"]);
+  assert.deepEqual(requiredVerificationLevels(["scripts/self_deploy_helper.mjs", "self_deploy.ts", "self_ops.ts"]), ["L1", "L4"]);
+  assert.deepEqual(requiredVerificationLevels(["native_config.ts", "web/ui.ts", "runtime_release.ts"]), ["L1", "L2", "L3", "L4"]);
+});
+
+test("repair PRs require an isolated worktree, matched verification, independent review and no automation", () => {
+  const ok = evaluateRepairPrGuard(repair);
+  assert.deepEqual(ok, { ok: true, openPr: true, merge: "human", deployer: "self_deploy_helper", requiredLevels: ["L1"], violations: [] });
+  const violations = (patch: Partial<RepairEvidence>) => evaluateRepairPrGuard({ ...repair, ...patch }).violations;
+
+  assert.deepEqual(violations({ worktreePath: repair.mainCheckoutPath }), ["repair_must_use_isolated_worktree", "worktree_outside_trusted_root"]);
+  assert.ok(violations({ worktreePath: `${repair.mainCheckoutPath}/worktrees/x` }).includes("repair_must_use_isolated_worktree"));
+  assert.ok(violations({ worktreePath: "/tmp/scratch" }).includes("worktree_outside_trusted_root"));
+  assert.ok(violations({ worktreePath: `${home}/projects/worktrees/../escape` }).includes("worktree_path_invalid"));
+  assert.ok(violations({ branch: "main" }).includes("repair_branch_must_not_be_base"));
+  assert.ok(violations({ changedPaths: [] }).includes("no_changes"));
+  assert.ok(violations({ changedPaths: ["../outside.ts"] }).includes("changed_path_invalid"));
+  assert.ok(violations({ headSha: "abc" }).includes("head_sha_invalid"));
+  assert.ok(violations({ autoMerge: true }).includes("auto_merge_forbidden"));
+  assert.ok(violations({ deployer: "bot" }).includes("bot_process_must_not_deploy"));
+  assert.equal(evaluateRepairPrGuard({ ...repair, deployer: "self_deploy_helper" }).ok, true);
+
+  const missing = violations({ changedPaths: ["web/server.ts", "prompts/x.md", "scripts/self_deploy_helper.mjs"] });
+  assert.deepEqual(missing, ["l2_evidence_missing", "l3_evidence_missing", "l4_evidence_missing"]);
+  const partial = violations({ verification: { L1: { passed: true } } });
+  assert.deepEqual(partial, ["l1_evidence_missing"]);
+  assert.deepEqual(violations({ verification: { L1: { passed: false, evidence: "failed" } } }), ["l1_evidence_missing"]);
+  assert.deepEqual(violations({ review: undefined }), ["independent_review_missing"]);
+  assert.deepEqual(violations({ review: { ...repair.review, reviewer: "repair-agent" } }), ["review_not_independent"]);
+  assert.deepEqual(violations({ review: { ...repair.review, verdict: "pending" } }), ["review_not_passed"]);
+  assert.deepEqual(violations({ review: { ...repair.review, evidence: "" } }), ["review_evidence_missing"]);
+  const custom = evaluateRepairPrGuard({ ...repair, worktreePath: "/srv/worktrees/x", mainCheckoutPath: "/srv/main" }, { worktreeRoot: "/srv/worktrees" });
+  assert.equal(custom.ok, true);
+});
+
+test("rollout targets must be the merged main tip containing the PR head, and merge gate ids are deterministic", () => {
+  assert.deepEqual(validateRolloutTarget({ expectedSha: sha, mainSha: sha }), { ok: true, targetSha: sha });
+  assert.deepEqual(validateRolloutTarget({ expectedSha: sha, mainSha: sha, mergedHeadContained: true }), { ok: true, targetSha: sha });
+  assert.deepEqual(validateRolloutTarget({ expectedSha: "c".repeat(40), mainSha: sha }), { ok: false, reason: "expected_sha_not_merged" });
+  assert.deepEqual(validateRolloutTarget({ expectedSha: sha, mainSha: sha, mergedHeadContained: false }), { ok: false, reason: "pr_head_not_merged" });
+  assert.deepEqual(validateRolloutTarget({ expectedSha: "abc", mainSha: sha }), { ok: false, reason: "expected_sha_invalid" });
+  assert.deepEqual(validateRolloutTarget({ expectedSha: sha, mainSha: "" }), { ok: false, reason: "main_sha_invalid" });
+  assert.match(mergeGateId("000000000001"), /^[a-f0-9]{64}$/);
+  assert.notEqual(mergeGateId("000000000001"), mergeGateId("000000000002"));
+  assert.equal(mergeGateId("000000000001"), mergeGateId("000000000001"));
+});

@@ -1,0 +1,263 @@
+import { createHash } from "node:crypto";
+import { homedir } from "node:os";
+import { isAbsolute, join, sep } from "node:path";
+import { redactBucketText } from "./bucket_entries.ts";
+import { deploymentPathsOverlap } from "./deployment_paths.ts";
+import { redactLocalPaths } from "./path_redaction.ts";
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+const hidden = "[REDACTED]";
+const secretKey = /token|secret|authorization|cookie|password|apikey|credential|privatekey|capability|webhook/i;
+const maxString = 400;
+const maxItems = 50;
+const maxDepth = 8;
+
+/** Redacts known secrets, credential patterns and local paths in free text. */
+export function redactSelfOpsText(value: string, secrets: readonly string[]): string {
+  // Bucket redaction already covers credentials and assignments; narrow home/volume paths first so
+  // only the path token is replaced and neighbouring fields stay readable.
+  const seeded = redactBucketText(value, secrets)
+    .replace(/(?:file:\/\/)?\/(?:Users|Volumes)\/[^\s"'`<>]*/g, "[LOCAL PATH]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, hidden)
+    .replace(/(\s--(?:[\w-]*token|[\w-]*secret|password|api-key|cookie)\s+)(?:"[^"]*"|'[^']*'|\S+)/gi, `$1${hidden}`)
+    // Assignment rules re-match an already redacted value; collapse the doubled marker.
+    .replaceAll(`${hidden}]`, hidden);
+  return redactLocalPaths(seeded);
+}
+
+/** Returns a JSON-safe, redacted and size-bounded copy of a diagnostic value. */
+export function redactSelfOpsValue(value: unknown, secrets: readonly string[], depth = 0): unknown {
+  if (depth >= maxDepth) return "[TRUNCATED]";
+  if (value === null || value === undefined) return value ?? null;
+  if (typeof value === "string") return truncate(redactSelfOpsText(value, secrets));
+  if (typeof value === "number") return Number.isFinite(value) ? value : String(value);
+  if (typeof value === "boolean" || typeof value === "bigint") return typeof value === "bigint" ? value.toString() : value;
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) {
+    let flag = false;
+    const items = value.slice(0, maxItems).map(item => {
+      const safe = flag && typeof item === "string" ? hidden : redactSelfOpsValue(item, secrets, depth + 1);
+      flag = typeof item === "string" && /^--[\w-]*(?:token|secret|password|api-key|cookie)$/i.test(item.trim());
+      return safe;
+    });
+    if (value.length > maxItems) items.push(`[+${value.length - maxItems} more]`);
+    return items;
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).slice(0, maxItems);
+    const result: Record<string, unknown> = {};
+    for (const [key, child] of entries) {
+      const safeKey = truncate(redactSelfOpsText(key, secrets)) as string;
+      if (Object.hasOwn(result, safeKey)) continue;
+      result[safeKey] = secretKey.test(key) ? hidden : redactSelfOpsValue(child, secrets, depth + 1);
+    }
+    return result;
+  }
+  return hidden;
+}
+
+function truncate(value: string) {
+  return value.length > maxString ? `${value.slice(0, maxString)}…` : value;
+}
+
+/** True when any secret, credential pattern or local path survives redaction. */
+export function selfOpsLeak(value: unknown, secrets: readonly string[]): string | undefined {
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  if (secrets.some(secret => secret && text.includes(secret))) return "known secret";
+  if (/\/(?:Users|Volumes)\//.test(text)) return "local path";
+  if (/\b(?:gh[pousr]_|github_pat_|sk-|Bot[ \t]+[A-Za-z0-9._~+/=-]{20,})/.test(text)) return "credential pattern";
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Discord interaction failure classification
+// ---------------------------------------------------------------------------
+
+export type DiscordInteractionFailureClass =
+  | "permission_denied"
+  | "expired_receipt"
+  | "button_delivery_failed"
+  | "mention_delivery_failed"
+  | "unknown";
+
+const failureRules: readonly [DiscordInteractionFailureClass, RegExp][] = [
+  ["permission_denied", /无权|权限|Missing Permissions|Missing Access|Forbidden|\b403\b|\b50013\b|\b10008\b|invalid_approver|not_allowed|unauthorized/i],
+  ["expired_receipt", /已过期|已使用|确认无效|stale_receipt|already_settled|expired|cursor_expired|cursor_ahead/i],
+  ["button_delivery_failed", /交互回复失败|审批回复失败|部署回执发送失败|interaction|button|Unknown interaction|\b10062\b|10008/i],
+  ["mention_delivery_failed", /对话处理失败|问答|mention|@|频道 .* 的 .* 播报暂未完成|discord_message_unknown|discord_not_ready/i],
+];
+
+/** Pinpoints one failure class from redacted log lines; rules are evaluated by priority. */
+export function classifyDiscordInteractionFailure(lines: readonly string[]): DiscordInteractionFailureClass {
+  for (const [kind, pattern] of failureRules) {
+    if (lines.some(line => pattern.test(line))) return kind;
+  }
+  return "unknown";
+}
+
+// ---------------------------------------------------------------------------
+// Read-only diagnostics snapshot
+// ---------------------------------------------------------------------------
+
+export type VerificationLevel = "L1" | "L2" | "L3" | "L4";
+
+/** Ports are read-only. Each returns raw data; the collector redacts before anything leaves. */
+export type SelfOpsPorts = {
+  health: () => unknown | Promise<unknown>;
+  audit: () => unknown | Promise<unknown>;
+  logs?: (lines: number) => readonly string[] | Promise<readonly string[]>;
+  /** Pi task graph and durable run records. */
+  durableRuns?: () => unknown | Promise<unknown>;
+  workIndex?: () => unknown | Promise<unknown>;
+  effects?: () => unknown | Promise<unknown>;
+  relay?: () => unknown | Promise<unknown>;
+};
+
+export type SelfOpsDiagnosticSnapshot = {
+  generatedAt: string;
+  repository: string;
+  health: unknown;
+  audit: unknown;
+  logs: { requested: number; returned: number; redacted: readonly string[] };
+  durableRuns: unknown;
+  workIndex: unknown;
+  effects: unknown;
+  relay: unknown;
+  discordInteractions: { failureClass: DiscordInteractionFailureClass; evidence: readonly string[] };
+  redaction: { applied: true };
+};
+
+export async function collectSelfOpsDiagnostics(ports: SelfOpsPorts, options: {
+  repository: string; secrets?: readonly string[]; logLines?: number; now?: () => Date;
+}): Promise<SelfOpsDiagnosticSnapshot> {
+  const secrets = options.secrets ?? [];
+  const now = options.now ?? (() => new Date());
+  const read = async (port: (() => unknown | Promise<unknown>) | undefined, fallback: unknown) => {
+    if (!port) return fallback;
+    try { return await port(); }
+    catch { return { unavailable: true }; }
+  };
+  const logLines = Math.max(0, Math.min(options.logLines ?? 200, 2000));
+  const rawLogs = await read(ports.logs ? () => ports.logs!(logLines) : undefined, []) as readonly string[];
+  const redacted = rawLogs.map(line => truncate(redactSelfOpsText(line, secrets)));
+  const evidence = redacted.filter(line => failureRules.some(([, pattern]) => pattern.test(line))).slice(-20);
+  return {
+    generatedAt: now().toISOString(),
+    repository: options.repository,
+    health: redactSelfOpsValue(await read(ports.health, { unavailable: true }), secrets),
+    audit: redactSelfOpsValue(await read(ports.audit, { unavailable: true }), secrets),
+    logs: { requested: logLines, returned: redacted.length, redacted },
+    durableRuns: redactSelfOpsValue(await read(ports.durableRuns, { unavailable: true }), secrets),
+    workIndex: redactSelfOpsValue(await read(ports.workIndex, { unavailable: true }), secrets),
+    effects: redactSelfOpsValue(await read(ports.effects, { unavailable: true }), secrets),
+    relay: redactSelfOpsValue(await read(ports.relay, { unavailable: true }), secrets),
+    discordInteractions: { failureClass: classifyDiscordInteractionFailure(redacted), evidence },
+    redaction: { applied: true },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Isolated worktree repair PR guardrails
+// ---------------------------------------------------------------------------
+
+const l2Sources = /^(prompts\/.*\.md|durable_runner[^/]*\.ts|durable_callbacks\.ts|durable_runtime\.ts|native_config\.ts|issue_contract\.ts|event_router\.ts|dialogue_dispatch\.ts|config\/workflows\/.*\.json)$/;
+const l3Sources = /^(web\/.*|durable_store\.ts|dialogue_bucket\.ts|bucket_schedule\.ts)$/;
+const l4Sources = /^(scripts\/self_deploy_helper\.mjs|\.agents\/skills\/discord-bot-domain\/scripts\/e2e-verify\.mjs|self_deploy\.ts|runtime_release\.ts|deployment_paths\.ts|self_ops\.ts)$/;
+
+/** Verification levels matched by the changed paths, per the repository routing matrix. */
+export function requiredVerificationLevels(changedPaths: readonly string[]): VerificationLevel[] {
+  const levels = new Set<VerificationLevel>(["L1"]);
+  for (const path of changedPaths) {
+    if (l2Sources.test(path)) levels.add("L2");
+    if (l3Sources.test(path)) levels.add("L3");
+    if (l4Sources.test(path)) levels.add("L4");
+  }
+  return (["L1", "L2", "L3", "L4"] as const).filter(level => levels.has(level));
+}
+
+export const selfOpsDeployer = "self_deploy_helper";
+
+export type RepairEvidence = {
+  worktreePath: string;
+  mainCheckoutPath: string;
+  branch: string;
+  baseBranch: string;
+  changedPaths: readonly string[];
+  headSha: string;
+  verification: Partial<Record<VerificationLevel, { passed: boolean; evidence?: string }>>;
+  review?: { reviewer: string; author: string; verdict: "pass" | "fail" | "pending"; evidence?: string };
+  /** Both are rejected when they claim automation the Bot process must never perform. */
+  autoMerge?: boolean;
+  deployer?: string;
+};
+
+export type RepairGuardDecision = {
+  ok: boolean;
+  openPr: boolean;
+  merge: "human";
+  deployer: typeof selfOpsDeployer;
+  requiredLevels: VerificationLevel[];
+  violations: string[];
+};
+
+const defaultWorktreeRoot = join(homedir(), "projects", "worktrees");
+
+/**
+ * Decides whether a repair agent may open a PR. Repair agents only work in an isolated
+ * worktree, must attach matched L1–L3 (and L4 when scripts change) evidence plus an
+ * independent review, and never merge or deploy from the Bot process.
+ */
+export function evaluateRepairPrGuard(evidence: RepairEvidence, options: { worktreeRoot?: string } = {}): RepairGuardDecision {
+  const violations: string[] = [];
+  const root = options.worktreeRoot ?? defaultWorktreeRoot;
+  const inside = (parent: string, child: string) => child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+  if (!isAbsolute(evidence.worktreePath) || evidence.worktreePath.split(sep).includes("..")) violations.push("worktree_path_invalid");
+  if (!isAbsolute(evidence.mainCheckoutPath)) violations.push("main_checkout_path_invalid");
+  if (evidence.worktreePath === evidence.mainCheckoutPath || deploymentPathsOverlap(evidence.worktreePath, evidence.mainCheckoutPath)) {
+    violations.push("repair_must_use_isolated_worktree");
+  }
+  if (isAbsolute(evidence.worktreePath) && !inside(root, evidence.worktreePath)) violations.push("worktree_outside_trusted_root");
+  if (!evidence.branch || evidence.branch === evidence.baseBranch || evidence.branch === "main" || evidence.branch === "master") {
+    violations.push("repair_branch_must_not_be_base");
+  }
+  if (evidence.changedPaths.length === 0) violations.push("no_changes");
+  if (evidence.changedPaths.some(path => !path || isAbsolute(path) || path.split("/").includes(".."))) violations.push("changed_path_invalid");
+  if (!/^[a-f0-9]{40}$/.test(evidence.headSha)) violations.push("head_sha_invalid");
+  const requiredLevels = requiredVerificationLevels(evidence.changedPaths);
+  for (const level of requiredLevels) {
+    const result = evidence.verification[level];
+    if (!result || result.passed !== true || !result.evidence?.trim()) violations.push(`${level.toLowerCase()}_evidence_missing`);
+  }
+  if (!evidence.review) violations.push("independent_review_missing");
+  else {
+    if (!evidence.review.reviewer.trim() || evidence.review.reviewer === evidence.review.author) violations.push("review_not_independent");
+    if (evidence.review.verdict !== "pass") violations.push("review_not_passed");
+    if (!evidence.review.evidence?.trim()) violations.push("review_evidence_missing");
+  }
+  if (evidence.autoMerge === true) violations.push("auto_merge_forbidden");
+  if (evidence.deployer !== undefined && evidence.deployer !== selfOpsDeployer) violations.push("bot_process_must_not_deploy");
+  const ok = violations.length === 0;
+  return { ok, openPr: ok, merge: "human", deployer: selfOpsDeployer, requiredLevels, violations };
+}
+
+export type RolloutTargetCheck = { expectedSha: string; mainSha: string; mergedHeadContained?: boolean };
+
+/**
+ * Rejects any target that is not the fetched `origin/main` tip, or whose merged PR head is
+ * not contained in it. Used before a deployment confirmation can even be offered.
+ */
+export function validateRolloutTarget(input: RolloutTargetCheck): { ok: true; targetSha: string } | { ok: false; reason: string } {
+  if (!/^[a-f0-9]{40}$/.test(input.expectedSha)) return { ok: false, reason: "expected_sha_invalid" };
+  if (!/^[a-f0-9]{40}$/.test(input.mainSha)) return { ok: false, reason: "main_sha_invalid" };
+  if (input.expectedSha !== input.mainSha) return { ok: false, reason: "expected_sha_not_merged" };
+  if (input.mergedHeadContained === false) return { ok: false, reason: "pr_head_not_merged" };
+  return { ok: true, targetSha: input.mainSha };
+}
+
+/** Deterministic HumanGate id for a post-merge deployment confirmation. */
+export function mergeGateId(pendingId: string) {
+  return createHash("sha256").update(`self-deploy-merge:${pendingId}`).digest("hex");
+}

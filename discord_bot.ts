@@ -7,6 +7,7 @@ import { createBotProtocolLoader } from "./bot_protocol.ts";
 import { dialogueDispatch, dialogueDispatchTools } from "./dialogue_dispatch.ts";
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 import { createSelfDeploy } from "./self_deploy.ts";
+import { readRepoInstructionContext } from "./repo_context.ts";
 import { EventStore, openPersistentCooldownStore } from "./event_store.ts";
 import { configureBotModels } from "./bot_models.ts";
 import { logReady } from "./bot_ready.ts";
@@ -17,7 +18,9 @@ import { untilAborted } from "./discord_reply.ts";
 import { createAnnouncementPublisher } from "./discord_publish.ts";
 import type { EventBus } from "./event_bus.ts";
 import { openDurableCallbacks } from "./durable_callbacks.ts";
-import { approvalFailure, approvalReceipt, createDurablePresentation, discordPresentationPort, handleApprovalButtonInteraction, handleNoticeDetailInteraction, handleApprovalModalButton, handleApprovalModalSubmit, handleInboxCommandInteraction } from "./durable_discord.ts";
+import { approvalFailure, approvalReceipt, createDurablePresentation, discordPresentationPort, handleApprovalButtonInteraction, handleNoticeDetailInteraction, handleApprovalModalButton, handleApprovalModalSubmit, handleInboxCommandInteraction, renderHumanGatePayload } from "./durable_discord.ts";
+import type { HumanGateRequest } from "./durable_v2_types.ts";
+import type { ObjectRef } from "./event_router.ts";
 import { openHcRunner } from "./durable_runner.ts";
 import { DurableRuntime } from "./durable_runtime.ts";
 import { DurableStore } from "./durable_store.ts";
@@ -197,6 +200,11 @@ async function main() {
     });
     const reported = new Map<string, string>();
     let semanticHost: ReturnType<typeof openSemanticToolHost> | undefined;
+    // The Bot's own registered workflow makes `discord-bot` an operable self-ops repository.
+    const selfDeployRepoPath = config.instance.selfDeploy?.repoPath;
+    const selfWorkflow = selfDeployRepoPath && [...(config.v2Workflows?.values() ?? []), ...config.workflows.values()]
+      .find(wf => wf.repoRoot === selfDeployRepoPath);
+    let offerMergedPullRequest: (ref: ObjectRef, headSha?: string) => Promise<void> = async () => {};
     eventBus = openNativeEventBus(config, state, {
       readObject,
       readObjectV2: v2ObjectReader.readObjectV2,
@@ -246,7 +254,14 @@ async function main() {
         const workflow = config.workflows.get(repository) ?? config.v2Workflows?.get(repository);
         return workflow && config.instance.discord.channelIds[workflow.discordChannel];
       },
-      onObjectEvent: (...args) => durable!.queueGitHubEvent(...args),
+      onObjectEvent: (pointer, ref, title, state) => {
+        durable!.queueGitHubEvent(pointer, ref, title, state);
+        // F4 Option A: a closed, merged PR of the Bot's own repository offers a deployment card.
+        const self = selfWorkflow && ref.repository.fullName.toLowerCase() === selfWorkflow.repository && ref.object.kind === "pull_request";
+        if (self && pointer.event === "pull_request" && pointer.action === "closed") {
+          void offerMergedPullRequest(ref, pointer.headSha).catch(() => console.error("合入后部署确认卡处理失败"));
+        }
+      },
       dispatch: (...args) => durable!.dispatch(...args),
       sendDelivery: (...args) => durable!.deliver(...args),
       onPending(operation, id) {
@@ -269,6 +284,17 @@ async function main() {
       readObject: v2ObjectReader.readForHost,
     };
     const stateDir = state.directory;
+    // Every repository admitted to this instance may supply its own instruction context (F1).
+    const admittedRepos = [...config.workflows.keys(), ...(config.v2Workflows?.keys() ?? [])];
+    const workflowFor = (repository: string) => config.v2Workflows?.get(repository.toLowerCase()) ?? config.workflows.get(repository.toLowerCase());
+    // W3: gate cards are rendered by deterministic code from the hashed verbatim payload.
+    const postHumanGate = async (channelId: string, gate: { request: HumanGateRequest; webPort: number }, marker: string) => {
+      const { files, ...body } = renderHumanGatePayload(gate);
+      const result = await discord.rest.post(Routes.channelMessages(channelId), { body: { ...body, nonce: marker, enforce_nonce: true },
+        ...(files?.length ? { files: [...files] } : {}), signal: shutdown.signal }) as APIMessage;
+      if (typeof result.id !== "string") throw new Error("discord_message_unknown");
+      return result.id;
+    };
     semanticHost = openSemanticToolHost({
       harness: projectAgent.harness,
       store,
@@ -288,28 +314,14 @@ async function main() {
           return { path: wf.repoRoot };
         },
       },
-      registryContext: async (repository) => {
-        const wf = config.v2Workflows?.get(repository.toLowerCase()) ?? config.workflows.get(repository.toLowerCase());
-        const localPath = wf?.repoRoot ?? stateDir;
-        return {
-          repository,
-          localPath,
-          agentsPath: join(localPath, "AGENTS.md"),
-          promptPaths: [],
-        };
-      },
+      registryContext: async (repository) =>
+        readRepoInstructionContext({ repository, allowedRepos: admittedRepos, config }).context,
       presentGate: async (request) => {
         const work = store.getWorkIndex(request.workId);
-        const repoKey = work?.repository.toLowerCase();
-        const channelAlias = (repoKey && (config.v2Workflows?.get(repoKey)?.discordChannel ?? config.workflows.get(repoKey)?.discordChannel))
-          ?? firstV2Workflow?.discordChannel;
+        const channelAlias = (work && workflowFor(work.repository)?.discordChannel) ?? firstV2Workflow?.discordChannel;
         const channelId = channelAlias ? config.instance.discord.channelIds[channelAlias] : undefined;
         if (!channelId) throw new Error("v2_gate_channel_unavailable");
-        await discord.rest.post(`/channels/${channelId}/messages`, {
-          body: {
-            content: `[HumanGate ${request.gateId}] ${request.payload.verbatimRequired.title}\n${request.payload.verbatimRequired.prompt}`,
-          },
-        });
+        await postHumanGate(channelId, { request, webPort: config.global.webListener.port }, `human-gate:${request.gateId}`);
       },
       revalidateApplyChange: createLiveGitHubApplyRevalidator({
         githubRead: v2GitHubRead,
@@ -373,12 +385,26 @@ async function main() {
     selfDeploy = createSelfDeploy({ instance: config.instance, stateDir: state.directory, baseUrl: consoleUrl,
       signal: shutdown.signal, find: findBotMessage,
       redactSecrets: text => redactBucketText(text, controlPlaneSecrets()),
-      async send(channel, body, signal) {
-        const message = await discord.rest.post(Routes.channelMessages(channel), { body, signal }) as APIMessage;
+      knownSecrets: controlPlaneSecrets,
+      selfRepository: selfWorkflow ? { repository: selfWorkflow.repository, channelId: config.instance.discord.channelIds[selfWorkflow.discordChannel] } : undefined,
+      async send(channel, body, signal, files) {
+        const message = await discord.rest.post(Routes.channelMessages(channel), { body, signal,
+          ...(files?.length ? { files: [...files] } : {}) }) as APIMessage;
         if (typeof message.id !== "string") throw new Error("discord_message_unknown");
       },
       onError: message => console.error(message),
     });
+    if (selfWorkflow) {
+      const workflow = selfWorkflow;
+      offerMergedPullRequest = async (ref, headSha) => {
+        const target = workflowFor(ref.repository.fullName);
+        if (!target || ref.object.kind !== "pull_request") return;
+        const state = target.version === 2 ? await v2ObjectReader.readObjectV2(ref, target) : await readObject(ref, target);
+        if (state.kind !== "pull_request" || !state.merged || state.headSha !== headSha) return;
+        await selfDeploy?.postMerge({ repository: ref.repository.fullName, number: ref.object.number, headSha: state.headSha,
+          mergedById: state.mergedBy?.id });
+      };
+    }
     discord.on(Events.InteractionCreate, (interaction) => {
       if (shutdown.signal.aborted) return;
       const options = {signal: shutdown.signal};
@@ -388,7 +414,7 @@ async function main() {
       } else if (interaction.isChatInputCommand() && interaction.commandName === "inbox") {
         void handleInboxCommandInteraction(store, config, interaction, controlPlaneSecrets, consoleUrl).catch(failed);
       } else if (interaction.isButton()) {
-        if (interaction.customId.startsWith("self-deploy:")) return;
+        if (interaction.customId.startsWith("self-deploy:") || interaction.customId.startsWith("hg:")) return;
         if (interaction.customId.startsWith("detail:")) void handleNoticeDetailInteraction(store, config, interaction, controlPlaneSecrets, consoleUrl).catch(failed);
         else if (interaction.customId.startsWith("approval-modal:")) void handleApprovalModalButton(store, config, interaction).catch(failed);
         else void handleApprovalButtonInteraction(runtime, interaction, options)?.catch(failed);
@@ -403,6 +429,9 @@ async function main() {
       void (selfDeploy ? selfDeploy.slash(interaction) : interaction.reply(disabled)).catch(failed);
     } else if (interaction.isButton() && interaction.customId.startsWith("self-deploy:")) {
       void (selfDeploy ? selfDeploy.button(interaction) : interaction.reply(disabled)).catch(failed);
+    } else if (interaction.isButton() && interaction.customId.startsWith("hg:")) {
+      // Post-merge deployment cards share the W3 button format; other gates are not handled here.
+      void selfDeploy?.button(interaction).catch(failed);
     }
   });
   function fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number, includeAnnouncementDetails = false) {
