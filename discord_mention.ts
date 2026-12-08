@@ -14,7 +14,18 @@ type MentionOptions = {
   accept(input: DialogueInput): Promise<void> | undefined;
   onError(error: unknown): void;
   onApproval?(command: NonNullable<ReturnType<typeof parseApprovalMention>>, message: QuestionMessage): Promise<string>;
+  onHumanGateReply?(command: NonNullable<ReturnType<typeof parseHumanGateMention>>, message: QuestionMessage): Promise<string | void> | string | void;
 };
+
+export function parseHumanGateMention(text: string, botId: string) {
+  const mention = /^<@!?(\d+)>[\t ]+/.exec(text);
+  if (!mention || mention[1] !== botId) return;
+  const command = text.slice(mention[0].length);
+  const match = /^gate[\t ]+([a-f0-9]{64})[\t ]+([a-f0-9]{64})(?:[\t ]+([^\0]*))?(?![\s\S])/.exec(command);
+  const argument = match?.[3];
+  if (!match || (argument?.length ?? 0) > 1500) return;
+  return { gateId: match[1], payloadHash: match[2], ...(argument?.trim() ? { argument } : {}) };
+}
 
 export function parseApprovalMention(text: string, botId: string) {
   const mention = /^<@!?(\d+)>[\t ]+/.exec(text);
@@ -26,7 +37,7 @@ export function parseApprovalMention(text: string, botId: string) {
 }
 
 export function createMentionHandler({ guildId, allowedReposAt, directChat, isDedicatedThread, isMappedBotMessage, shutdown,
-  fetchMessage, accept, onApproval }: MentionOptions & { fetchMessage: FetchMessage }) {
+  fetchMessage, accept, onApproval, onHumanGateReply }: MentionOptions & { fetchMessage: FetchMessage }) {
   return async (message: QuestionMessage, botId: string, channel: QuestionChannel) => {
     if (shutdown.aborted || message.guildId !== guildId || message.system || message.webhookId || message.author.bot || message.author.id === botId) return;
     const approval = parseApprovalMention(message.content, botId);
@@ -39,6 +50,14 @@ export function createMentionHandler({ guildId, allowedReposAt, directChat, isDe
     if (!parent) return;
     const allowedRepos = allowedReposAt(parent);
     if (!allowedRepos) return;
+    if (onHumanGateReply) {
+      const gate = parseHumanGateMention(message.content, botId);
+      if (gate) {
+        const result = await onHumanGateReply(gate, message);
+        if (typeof result === "string" && result) await sendDiscordReply(channel.sendPart, result, shutdown);
+        return;
+      }
+    }
 
     const withoutBot = stripBotMention(message.content, botId);
     const mentioned = withoutBot !== message.content;

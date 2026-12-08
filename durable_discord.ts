@@ -11,6 +11,8 @@ import { DurableError, terminalStatus, type Approval, type ApprovalDecision, typ
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 import { chunkStructuredMarkdown, shortenHexHashesForProse, guardHumanText, truncateStructuredMarkdown, withinHumanTextDeadline } from "./human_text_guard.ts";
 import type { PresentHandoff } from "./project_agent.ts";
+import { humanGateChoiceButtons, renderHumanGate, validateHumanGateReply, type PreparedHumanGate } from "./human_gate.ts";
+import type { HumanGateReply, HumanGateRequest } from "./durable_v2_types.ts";
 
 export function approvalButtons(approval: Pick<Approval, "approvalId" | "version" | "receipt" | "invalidated" | "handoff">,
   safeLabel = (label: string) => label) {
@@ -167,10 +169,12 @@ async function respondToApproval(interaction: ApprovalButtonInteraction, decide:
 }
 
 type Components = ReturnType<typeof approvalButtons>;
-type MessageInput = { content: string; sanitizeText?: (text: string) => string; card?: { notice: HumanNotice; marker: string; count: number; mentionUsers?: string[] }; components?: Components; replyTo?: { messageId: string } };
+type DiscordAttachment = { name: string; data: Buffer | Uint8Array | string };
+type MessageInput = { content: string; sanitizeText?: (text: string) => string; card?: { notice: HumanNotice; marker: string; count: number; mentionUsers?: string[] }; components?: Components; replyTo?: { messageId: string }; files?: readonly DiscordAttachment[] };
+type SendMessageInput = MessageInput & { humanGate?: Pick<PreparedHumanGate, "request" | "webPort"> };
 type PresentationChannel = { id: string; guildId?: string; parentId?: string; isThread: boolean; available: boolean };
 export type DiscordPresentationPort = {
-  send(channel: string, message: MessageInput, nonce: string, signal?: AbortSignal): Promise<string>;
+  send(channel: string, message: SendMessageInput, nonce: string, signal?: AbortSignal): Promise<string>;
   find(channel: string, marker: string, since: number, signal?: AbortSignal): Promise<string | undefined>;
   edit(channel: string, id: string, message: MessageInput, signal?: AbortSignal): Promise<void>;
   channel?(id: string, signal?: AbortSignal): Promise<PresentationChannel | undefined>;
@@ -731,7 +735,10 @@ export function discordPresentationPort(client: Pick<Client, "rest" | "user">): 
       }
     },
     async send(channel, message, nonce, signal) {
-      const result = await rest.post(Routes.channelMessages(channel), { body: { ...body(message), nonce, enforce_nonce: true }, signal }) as APIMessage;
+      const payload = message.humanGate ? renderHumanGatePayload(message.humanGate) : { ...body(message), files: message.files };
+      const { files, ...rendered } = payload;
+      const result = await rest.post(Routes.channelMessages(channel), { body: { ...rendered, nonce, enforce_nonce: true }, signal,
+        ...(files?.length ? { files: [...files] } : {}) }) as APIMessage;
       if (typeof result.id !== "string") throw new Error("discord_message_unknown");
       return result.id;
     },
@@ -919,6 +926,56 @@ export function approvalReceipt(decision: ApprovalDecision) {
 
 export function approvalBadge(decision: ApprovalDecision) {
   return { approve: "已批准", reject: "已拒绝", choice: "已选择", reply: "已回复" }[decision];
+}
+
+export function parseHumanGateButton(id: string): { gateId: string; optionId: string } | undefined {
+  if (id.length > 100) return;
+  const match = /^hg:([a-f0-9]{64}):([A-Za-z0-9_-]{1,32})(?![\s\S])/.exec(id);
+  if (!match) return;
+  return { gateId: match[1], optionId: match[2] };
+}
+
+export function renderHumanGatePayload({ request, webPort }: Pick<PreparedHumanGate, "request" | "webPort">) {
+  const prepared = renderHumanGate(request, webPort);
+  const buttons = humanGateChoiceButtons(request);
+  const rows = [];
+  for (let index = 0; index < buttons.length; index += 5) {
+    rows.push({ type: ComponentType.ActionRow, components: buttons.slice(index, index + 5).map((button) => ({
+      type: ComponentType.Button, style: ButtonStyle.Primary, label: button.label, custom_id: button.customId, disabled: false,
+    })) });
+  }
+  return {
+    flags: MessageFlags.IsComponentsV2,
+    allowed_mentions: { parse: [] as const },
+    components: [{ type: ComponentType.Container, components: [
+      ...prepared.textBlocks.map((content) => ({ type: ComponentType.TextDisplay, content })), ...rows,
+    ] }],
+    ...(prepared.attachment ? { files: [{ name: prepared.attachment.filename, data: prepared.attachment.bytes }] } : {}),
+  };
+}
+
+export interface HumanGatePresentationReceipt extends Pick<HumanGateReply, "gateId" | "payloadHash" | "sha"> {
+  messageId: string;
+  attachmentText?: string | null;
+  active: boolean;
+  settled?: boolean;
+}
+
+export function handleHumanGateButtonInteraction(interaction: { customId: string; messageId?: string; user: { id: string; bot: boolean } },
+  request: HumanGateRequest, authorizedActorIds: readonly string[], presented: HumanGatePresentationReceipt,
+  consumeGate: (gateId: string) => boolean): HumanGateReply | undefined {
+  const parsed = parseHumanGateButton(interaction.customId);
+  if (!parsed || parsed.gateId !== request.gateId) return;
+  if (presented.settled === true) throw new Error("human_gate_already_settled");
+  if (presented.active !== true || presented.gateId !== request.gateId ||
+    (interaction.messageId !== undefined && interaction.messageId !== presented.messageId)) throw new Error("human_gate_stale_receipt");
+  const reply = validateHumanGateReply(request, {
+    gateId: parsed.gateId, payloadHash: presented.payloadHash, actorId: interaction.user.id,
+    sha: presented.sha, optionId: parsed.optionId, inputText: null,
+  }, authorizedActorIds, { bot: interaction.user.bot, attachmentText: presented.attachmentText, requireOverflowAttachment: true });
+  // The host atomically claims this gate in its settlement store after all presentation checks pass.
+  if (consumeGate(reply.gateId) !== true) throw new Error("human_gate_already_settled");
+  return reply;
 }
 
 export function approvalFailure(error: unknown) {
