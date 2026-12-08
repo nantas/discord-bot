@@ -633,7 +633,7 @@ test("R1/R2/R3: createV2ObjectReader, registerSemanticExtensions, and createCont
       return new Response(JSON.stringify({ html_url: "https://github.com/owner/repo/issues/101" }), { status: 201 });
     }
     if (url.includes("/repos/owner/repo/issues?state=all")) {
-      return new Response(JSON.stringify([{ title: "Created Issue", html_url: "https://github.com/owner/repo/issues/101" }]), { status: 200 });
+      return new Response(JSON.stringify([{ title: "Created Issue", body: "Body", html_url: "https://github.com/owner/repo/issues/101" }]), { status: 200 });
     }
     return new Response("not found", { status: 404 });
   };
@@ -712,12 +712,96 @@ test("R1/R2/R3: createV2ObjectReader, registerSemanticExtensions, and createCont
     effectId: "e1",
     workId: "w-gh",
     intent: "create_issue",
-    canonicalPayloadSummary: JSON.stringify({ intent: "create_issue", payload: { repository: "owner/repo", title: "Created Issue" } }),
+    canonicalPayloadSummary: JSON.stringify({ intent: "create_issue", payload: { repository: "owner/repo", title: "Created Issue", body: "Body" } }),
     approvalRef: null,
     remoteReceipt: null,
     settlement: "unknown",
   });
   assert.deepEqual(rec, { status: "found", remoteReceipt: "https://github.com/owner/repo/issues/101" });
+});
+
+test("createControlledGitHubWritePort.reconcile propagates work.repository without payload.repository and stays unknown on ambiguous matches", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "w2-reconcile-"));
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "reconcile-test");
+  const store = new DurableStore(eventStore, { leaseMs: 60_000, maxConcurrent: 2 });
+  t.after(() => eventStore.close());
+
+  const work = {
+    workId: "w-reconcile-1",
+    repository: "owner/repo",
+    target: null,
+    anchorTaskId: "t-1",
+    childConversationId: "2",
+    discordScopeId: "channel:1",
+  };
+  store.registerWorkIndex(work);
+
+  let remoteIssues: Array<{ title: string; body: string; html_url: string }> = [];
+  const getUrls: string[] = [];
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if ((init?.method ?? "GET") === "GET" && url.includes("/repos/owner/repo/issues?state=all")) {
+      getUrls.push(url);
+      return new Response(JSON.stringify(remoteIssues), { status: 200 });
+    }
+    if (init?.method === "POST" && url.endsWith("/repos/owner/repo/issues")) {
+      const parsed = JSON.parse(String(init.body)) as { title: string; body: string };
+      const htmlUrl = `https://github.com/owner/repo/issues/${remoteIssues.length + 1}`;
+      remoteIssues.push({ title: parsed.title, body: parsed.body, html_url: htmlUrl });
+      return new Response(JSON.stringify({ html_url: htmlUrl }), { status: 201 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const port = createControlledGitHubWritePort({
+    fetchRepository: mockFetch,
+    serviceIdentity: { actorId: "bot[bot]", githubApp: "app" },
+    getWorkIndex: (workId) => store.getWorkIndex(workId),
+  });
+
+  // (a) Ordinary { title, body } create_issue WITHOUT payload.repository
+  const writtenUrl = await port.write({
+    work: { ...work, disposition: null },
+    intent: "create_issue",
+    payload: { title: "Unique Issue", body: "Exact body" },
+    actorId: "bot[bot]",
+    serviceIdentity: { actorId: "bot[bot]", githubApp: "app" },
+    sha: null,
+    draftHash: null,
+    expectedVersion: null,
+  });
+  assert.equal(writtenUrl, "https://github.com/owner/repo/issues/1");
+
+  store.beginWorkEffect({
+    effectId: "eff-unique",
+    workId: work.workId,
+    intent: "create_issue",
+    canonicalPayloadSummary: JSON.stringify({ intent: "create_issue", payload: { title: "Unique Issue", body: "Exact body" } }),
+  });
+  store.markWorkEffectUnknown("eff-unique");
+
+  const uniqueRes = await port.reconcile!(store.getEffect("eff-unique")!);
+  assert.deepEqual(uniqueRes, { status: "found", remoteReceipt: "https://github.com/owner/repo/issues/1" });
+  assert.ok(getUrls.some((u) => u.includes("/repos/owner/repo/issues?state=all")));
+  store.recordWorkEffectReceipt("eff-unique", (uniqueRes as { status: "found"; remoteReceipt: string }).remoteReceipt);
+  assert.equal(store.getEffect("eff-unique")?.settlement, "receipt");
+
+  // (b) Two remote Issues with identical title & body -> MUST return unknown and preserve settlement === "unknown"
+  remoteIssues = [
+    { title: "Dup Issue", body: "Same body", html_url: "https://github.com/owner/repo/issues/10" },
+    { title: "Dup Issue", body: "Same body", html_url: "https://github.com/owner/repo/issues/11" },
+  ];
+  store.beginWorkEffect({
+    effectId: "eff-dup",
+    workId: work.workId,
+    intent: "create_issue",
+    canonicalPayloadSummary: JSON.stringify({ intent: "create_issue", payload: { title: "Dup Issue", body: "Same body" } }),
+  });
+  store.markWorkEffectUnknown("eff-dup");
+
+  const ambigRes = await port.reconcile!(store.getEffect("eff-dup")!);
+  assert.deepEqual(ambigRes, { status: "unknown" });
+  assert.equal(store.getEffect("eff-dup")?.settlement, "unknown");
 });
 
 test("B9/R4: four real crash windows with SIGKILL subprocesses execute real production paths and produce exact=1 external object", async () => {

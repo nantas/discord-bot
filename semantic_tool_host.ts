@@ -131,7 +131,7 @@ export interface GitHubWriteInput {
 
 export interface GitHubWritePort {
   write(input: GitHubWriteInput): Promise<string>;
-  reconcile?(effect: EffectRecord): Promise<ReconcileResult>;
+  reconcile?(effect: EffectRecord, work?: WorkIndexRecord): Promise<ReconcileResult>;
 }
 
 export interface WorktreeProviderPort {
@@ -352,6 +352,7 @@ export function createV2ObjectReader(deps: {
 export function createControlledGitHubWritePort(deps: {
   fetchRepository: typeof fetch;
   serviceIdentity: ServiceIdentity;
+  getWorkIndex?: (workId: string) => WorkIndexRecord | undefined;
 }): GitHubWritePort {
   const headers = {
     Accept: "application/vnd.github+json",
@@ -430,23 +431,129 @@ export function createControlledGitHubWritePort(deps: {
       return receipt;
     },
 
-    async reconcile(effect: EffectRecord): Promise<ReconcileResult> {
+    async reconcile(effect: EffectRecord, workArg?: WorkIndexRecord): Promise<ReconcileResult> {
       try {
-        const parsed = JSON.parse(effect.canonicalPayloadSummary) as { payload?: { repository?: string; title?: string; number?: number } };
-        const repo = parsed?.payload?.repository?.toLowerCase();
+        const parsed = JSON.parse(effect.canonicalPayloadSummary) as {
+          payload?: Record<string, unknown>;
+          repository?: string;
+          target?: string | null;
+        };
+        const payload = parsed?.payload ?? {};
+        const work = workArg ?? deps.getWorkIndex?.(effect.workId);
+        const repoRaw = (typeof payload.repository === "string" ? payload.repository : undefined)
+          ?? (typeof parsed?.repository === "string" ? parsed.repository : undefined)
+          ?? work?.repository;
+        const repo = repoRaw?.toLowerCase();
         if (!repo) return { status: "unknown" };
-        if (effect.intent === "create_issue" && parsed.payload?.title) {
-          const res = await deps.fetchRepository(`https://api.github.com/repos/${repo}/issues?state=all&per_page=30`, {
+
+        const targetRef = (typeof parsed?.target === "string" ? parsed.target : undefined) ?? work?.target ?? null;
+        const targetNum = parseTargetNumber(targetRef)
+          ?? (typeof payload.number === "number" ? payload.number : undefined);
+        const isTruncated = (res: Response) => /;\s*rel="next"/.test(res.headers.get("link") ?? "");
+
+        if (effect.intent === "create_issue") {
+          const expectedTitle = typeof payload.title === "string" ? payload.title : undefined;
+          if (!expectedTitle) return { status: "unknown" };
+          const expectedBody = typeof payload.body === "string" ? payload.body : "";
+          const res = await deps.fetchRepository(`https://api.github.com/repos/${repo}/issues?state=all&per_page=100`, {
             headers: { Accept: "application/vnd.github+json" },
           });
           if (!res.ok) {
             await res.body?.cancel();
             return { status: "unknown" };
           }
-          const items = (await res.json()) as Array<{ title?: string; html_url?: string }>;
-          const matched = items.find((item) => item.title === parsed.payload?.title && typeof item.html_url === "string");
-          return matched ? { status: "found", remoteReceipt: matched.html_url! } : { status: "absent" };
+          const items = (await res.json()) as Array<{ title?: string; body?: string | null; html_url?: string; pull_request?: unknown }>;
+          const matches = items.filter((item) =>
+            !item.pull_request
+            && item.title === expectedTitle
+            && (item.body ?? "") === expectedBody
+            && typeof item.html_url === "string"
+            && item.html_url.trim().length > 0);
+          if (matches.length === 1) return { status: "found", remoteReceipt: matches[0].html_url! };
+          if (matches.length > 1) return { status: "unknown" };
+          return isTruncated(res) ? { status: "unknown" } : { status: "absent" };
         }
+
+        if (effect.intent === "issue_comment" || effect.intent === "comment") {
+          if (!targetNum || typeof payload.body !== "string") return { status: "unknown" };
+          const expectedBody = payload.body;
+          const res = await deps.fetchRepository(`https://api.github.com/repos/${repo}/issues/${targetNum}/comments?per_page=100`, {
+            headers: { Accept: "application/vnd.github+json" },
+          });
+          if (!res.ok) {
+            await res.body?.cancel();
+            return { status: "unknown" };
+          }
+          const items = (await res.json()) as Array<{ body?: string | null; html_url?: string }>;
+          const matches = items.filter((item) =>
+            (item.body ?? "") === expectedBody
+            && typeof item.html_url === "string"
+            && item.html_url.trim().length > 0);
+          if (matches.length === 1) return { status: "found", remoteReceipt: matches[0].html_url! };
+          if (matches.length > 1) return { status: "unknown" };
+          return isTruncated(res) ? { status: "unknown" } : { status: "absent" };
+        }
+
+        if (effect.intent === "submit_review" || effect.intent === "create_review") {
+          if (!targetNum || typeof payload.body !== "string") return { status: "unknown" };
+          const expectedBody = payload.body;
+          const rawEvent = String(payload.event ?? "COMMENT").toUpperCase();
+          const acceptedStates = new Set<string>([rawEvent]);
+          if (rawEvent === "COMMENT") acceptedStates.add("COMMENTED");
+          if (rawEvent === "APPROVE") acceptedStates.add("APPROVED");
+          if (rawEvent === "REQUEST_CHANGES") acceptedStates.add("CHANGES_REQUESTED");
+
+          const res = await deps.fetchRepository(`https://api.github.com/repos/${repo}/pulls/${targetNum}/reviews?per_page=100`, {
+            headers: { Accept: "application/vnd.github+json" },
+          });
+          if (!res.ok) {
+            await res.body?.cancel();
+            return { status: "unknown" };
+          }
+          const items = (await res.json()) as Array<{ body?: string | null; state?: string; html_url?: string }>;
+          const matches = items.filter((item) =>
+            (item.body ?? "") === expectedBody
+            && typeof item.state === "string"
+            && acceptedStates.has(item.state.toUpperCase())
+            && typeof item.html_url === "string"
+            && item.html_url.trim().length > 0);
+          if (matches.length === 1) return { status: "found", remoteReceipt: matches[0].html_url! };
+          if (matches.length > 1) return { status: "unknown" };
+          return isTruncated(res) ? { status: "unknown" } : { status: "absent" };
+        }
+
+        if (effect.intent === "create_pr") {
+          const expectedTitle = typeof payload.title === "string" ? payload.title : undefined;
+          const expectedHead = typeof payload.head === "string" ? payload.head : undefined;
+          const expectedBase = typeof payload.base === "string" ? payload.base : "main";
+          if (!expectedTitle || !expectedHead) return { status: "unknown" };
+          const expectedBody = typeof payload.body === "string" ? payload.body : "";
+          const res = await deps.fetchRepository(`https://api.github.com/repos/${repo}/pulls?state=all&per_page=100`, {
+            headers: { Accept: "application/vnd.github+json" },
+          });
+          if (!res.ok) {
+            await res.body?.cancel();
+            return { status: "unknown" };
+          }
+          const items = (await res.json()) as Array<{
+            title?: string;
+            body?: string | null;
+            html_url?: string;
+            head?: { ref?: string };
+            base?: { ref?: string };
+          }>;
+          const matches = items.filter((item) =>
+            item.title === expectedTitle
+            && (item.body ?? "") === expectedBody
+            && item.head?.ref === expectedHead
+            && item.base?.ref === expectedBase
+            && typeof item.html_url === "string"
+            && item.html_url.trim().length > 0);
+          if (matches.length === 1) return { status: "found", remoteReceipt: matches[0].html_url! };
+          if (matches.length > 1) return { status: "unknown" };
+          return isTruncated(res) ? { status: "unknown" } : { status: "absent" };
+        }
+
         return { status: "unknown" };
       } catch {
         return { status: "unknown" };
@@ -1199,7 +1306,11 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
           effectId,
           workId: freshWork.workId,
           intent: args.intent,
-          canonicalPayloadSummary: canonicalPayloadSummary(args.intent, args.payload),
+          canonicalPayloadSummary: canonicalPayloadSummary(args.intent, {
+            repository: freshWork.repository,
+            target: freshWork.target,
+            ...(args.payload as Record<string, unknown>),
+          }),
           approvalRef: gateId,
         });
 
@@ -1209,7 +1320,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
         }
         if (!claimed && effect.settlement === "unknown") {
           if (deps.github.write.reconcile) {
-            const reconciled = await deps.github.write.reconcile(effect);
+            const reconciled = await deps.github.write.reconcile(effect, freshWork);
             if (reconciled.status === "found") {
               const saved = deps.store.recordWorkEffectReceipt(effectId, reconciled.remoteReceipt);
               return toolJson({ status: "receipt", effectId, remoteReceipt: saved.remoteReceipt });
@@ -1645,7 +1756,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
             return deps.reconcileDiscordMessage(effect);
           }
           if (!deps.github.write.reconcile) return { status: "unknown" };
-          return deps.github.write.reconcile(effect);
+          return deps.github.write.reconcile(effect, deps.store.getWorkIndex(effect.workId));
         },
         workId,
       );
