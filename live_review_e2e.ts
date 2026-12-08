@@ -52,11 +52,13 @@ export async function runLiveScenario(scenario: Scenario, options: Options) {
           contextWindow: 128_000, maxTokens: 4096 }],
       } } }), { mode: 0o600 });
       const probe = "W6_ONBOARDING_CHECK";
-      const { stdout } = await exec("pi", ["--model", model, "--print", "--offline", "--no-tools", "--no-extensions", "--no-mcp",
+      const running = exec("pi", ["--model", model, "--print", "--offline", "--no-tools", "--no-extensions", "--no-mcp",
         "--no-session", `${prompts[scenario]} Respond with ${probe} and one short sentence.`], {
         cwd: repository, timeout: timeoutSeconds * 1000, maxBuffer: 64 * 1024, signal,
         env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, PI_CODING_AGENT_DIR: agent, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
-      }).catch(error => { throw new LiveVerificationError(`Pi CLI probe failed (${typeof error.code === "number" ? error.code : error.killed ? "timeout" : "start error"})`); });
+      });
+      running.child.stdin?.end();
+      const { stdout } = await running.catch(error => { throw new LiveVerificationError(`Pi CLI probe failed (${typeof error.code === "number" ? error.code : error.killed ? "timeout" : "start error"})`); });
       if (!stdout.includes(probe)) throw new LiveVerificationError("Pi did not return the onboarding check marker");
       const proof = await runIsolatedWorkflowOnboarding({ workflowPath, repoRoot: candidate.repo, committedInstructions: candidate.instructions, model, timeoutSeconds }).catch(error => {
         const reason = error instanceof Error && error.message === "onboarding_wait_timeout" ? "timed out" : "did not satisfy the work assertions";
