@@ -24,6 +24,8 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      - name: Harden Node bin directory permissions
+        run: chmod go-w "$(dirname "$(command -v node)")"
       - run: npm ci
       - run: npm run typecheck
       - run: npm run check
