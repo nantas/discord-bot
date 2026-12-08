@@ -129,31 +129,43 @@ class ClassifiedGitHubError extends Error {
 
 const appBodyByteLimit = 64 * 1024;
 
-async function readBoundedAppBody(response: Response, signal: AbortSignal): Promise<string> {
-  if (!response.body) return "";
+type AppBodyResult = { complete: true; text: string } | { complete: false; reason: "transport" | "size-limit" };
+
+async function readBoundedAppBody(response: Response, requestSignal: AbortSignal, callerSignal: AbortSignal): Promise<AppBodyResult> {
+  if (!response.body) return { complete: true, text: "" };
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let text = "";
   let bytes = 0;
   try {
     for (;;) {
-      signal.throwIfAborted();
+      requestSignal.throwIfAborted();
       const { done, value } = await reader.read();
-      if (done) return text + decoder.decode();
+      if (done) return { complete: true, text: text + decoder.decode() };
       bytes += value.byteLength;
       if (bytes > appBodyByteLimit) {
         await reader.cancel().catch(() => {});
-        return text + decoder.decode(value.subarray(0, value.byteLength - (bytes - appBodyByteLimit)));
+        return { complete: false, reason: "size-limit" };
       }
       text += decoder.decode(value, { stream: true });
     }
+  } catch (error) {
+    if (callerSignal.aborted) throw error;
+    return { complete: false, reason: "transport" };
   } finally {
     reader.releaseLock();
   }
 }
 
+function hasHeaderRateLimit(response: Response, now: number): boolean {
+  if (response.status === 429) return true;
+  if (response.status !== 403) return false;
+  return response.headers.get("x-ratelimit-remaining")?.trim() === "0"
+    || parseRetryAfterMs(response.headers.get("retry-after"), now) !== undefined;
+}
+
 async function appRequest(fetcher: typeof fetch, app: App, path: string, signal: AbortSignal, body?: object,
-  onRateLimit?: (response: Response, bodyText?: string) => Promise<boolean>) {
+  onRateLimit?: (response: Response, bodyText?: string) => Promise<boolean>, now = Date.now) {
   const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
   let response: Response;
   try {
@@ -169,18 +181,22 @@ async function appRequest(fetcher: typeof fetch, app: App, path: string, signal:
     if (signal.aborted) throw error;
     throw new ClassifiedGitHubError("GitHub App 请求失败", "transient");
   }
-  let bodyText: string;
-  try {
-    bodyText = await readBoundedAppBody(response, requestSignal);
-  } catch (error) {
-    if (signal.aborted) throw error;
-    throw new ClassifiedGitHubError("GitHub App 请求失败", "transient");
+
+  let headerLimited = false;
+  if (!response.redirected && (response.status === 403 || response.status === 429) && hasHeaderRateLimit(response, now())) {
+    headerLimited = onRateLimit ? await onRateLimit(response) : true;
   }
+
+  const bodyResult = await readBoundedAppBody(response, requestSignal, signal);
+
   if (!response.ok || response.redirected) {
+    if (!bodyResult.complete) {
+      throw new ClassifiedGitHubError("GitHub App 请求失败", headerLimited ? "rate-limit" : "transient");
+    }
     let kind: FailureKind = "permanent";
     if (!response.redirected) {
       if (response.status === 403 || response.status === 429) {
-        const limited = onRateLimit ? await onRateLimit(response, bodyText) : false;
+        const limited = headerLimited || (onRateLimit ? await onRateLimit(response, bodyResult.text) : false);
         kind = limited ? "rate-limit" : "permanent";
       } else if (response.status >= 500 || response.status === 408) {
         kind = "transient";
@@ -188,8 +204,12 @@ async function appRequest(fetcher: typeof fetch, app: App, path: string, signal:
     }
     throw new ClassifiedGitHubError("GitHub App 请求失败", kind);
   }
+
+  if (!bodyResult.complete) {
+    throw new ClassifiedGitHubError("GitHub App 请求失败", "transient");
+  }
   try {
-    return record(JSON.parse(bodyText));
+    return record(JSON.parse(bodyResult.text));
   } catch {
     throw new ClassifiedGitHubError("GitHub App 请求失败", "transient");
   }
@@ -287,7 +307,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     const token = await appRequest(fetcher, installation.app, `/app/installations/${installation.id}/access_tokens`, signal, {
       repositories: [installation.repository.split("/")[1]],
       permissions: { contents: "read", issues: "read", pull_requests: "read" },
-    }, (response, bodyText) => recordAppRateLimit(installation.id, response, bodyText));
+    }, (response, bodyText) => recordAppRateLimit(installation.id, response, bodyText), now);
     const expiresAt = typeof token?.expires_at === "string" ? Date.parse(token.expires_at) : NaN;
     if (typeof token?.token !== "string" || !token.token || !(expiresAt > now())) {
       throw new ClassifiedGitHubError("GitHub App 凭据无效", "permanent");
@@ -323,7 +343,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
         await Promise.all(registered.map(async (app) => {
           let kind: FailureKind = "permanent";
           try {
-            const identity = await appRequest(fetcher, app, "/app", signal, undefined, (r, b) => recordAppRateLimit(0, r, b));
+            const identity = await appRequest(fetcher, app, "/app", signal, undefined, (r, b) => recordAppRateLimit(0, r, b), now);
             if (identity?.id === app.id && identity.slug === app.slug) return;
           } catch (error) {
             if (error instanceof ClassifiedGitHubError) kind = error.kind;
@@ -335,7 +355,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
           const [executionInstallation, reviewInstallation] = await Promise.all([executionApp, reviewApp].map(async (app) => {
             let kind: FailureKind = "permanent";
             try {
-              const installation = await appRequest(fetcher, app, `/repos/${repo}/installation`, signal, undefined, (r, b) => recordAppRateLimit(0, r, b));
+              const installation = await appRequest(fetcher, app, `/repos/${repo}/installation`, signal, undefined, (r, b) => recordAppRateLimit(0, r, b), now);
               if (installation?.app_id === app.id && isId(installation.id) && installation.suspended_at === null) {
                 return { id: installation.id, app, repository: repo };
               }

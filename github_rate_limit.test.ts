@@ -844,14 +844,19 @@ test("real loopback truncated 200/401/403/404 body streams after headers are tra
 
   let truncateStatus: 200 | 401 | 403 | 404 | null = 200;
   const observedStatuses: number[] = [];
-  let pendingSocketDestroy: (() => void) | undefined;
+  const connSockets = new Map<string, { destroy(): void }>();
+  let nextConnId = 0;
+  let openedTruncated = 0;
+  let destroyedTruncated = 0;
 
   const server = createServer((req, res) => {
     const url = req.url ?? "/";
+    const connId = String(req.headers["x-conn-id"] ?? "");
     if (url === "/app" && truncateStatus !== null) {
+      openedTruncated++;
+      if (req.socket) connSockets.set(connId, req.socket);
       res.writeHead(truncateStatus, { "Content-Type": "application/json", "Content-Length": "500" });
       res.write("{");
-      pendingSocketDestroy = () => res.socket?.destroy();
       return;
     }
     if (url === "/app") {
@@ -879,17 +884,26 @@ test("real loopback truncated 200/401/403/404 body streams after headers are tra
     res.end(JSON.stringify({ ok: true }));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  context.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  context.after(() => new Promise<void>((resolve) => {
+    server.closeAllConnections();
+    server.close(() => resolve());
+  }));
   const port = (server.address() as { port: number }).port;
 
   const loopbackFetch: typeof fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input);
-    const response = await fetch(`http://127.0.0.1:${port}${url.pathname}${url.search}`, init);
+    const connId = String(++nextConnId);
+    const headers = new Headers(init?.headers);
+    headers.set("x-conn-id", connId);
+    const response = await fetch(`http://127.0.0.1:${port}${url.pathname}${url.search}`, { ...init, headers });
     observedStatuses.push(response.status);
-    if (pendingSocketDestroy) {
-      const destroy = pendingSocketDestroy;
-      pendingSocketDestroy = undefined;
-      setTimeout(destroy, 10);
+    const sock = connSockets.get(connId);
+    if (sock) {
+      connSockets.delete(connId);
+      setTimeout(() => {
+        destroyedTruncated++;
+        sock.destroy();
+      }, 10);
     }
     return response;
   };
@@ -914,6 +928,8 @@ test("real loopback truncated 200/401/403/404 body streams after headers are tra
     assert.equal(ok.status, 200);
     assert.equal(db.get(0), undefined);
   }
+  assert.equal(openedTruncated, destroyedTruncated);
+  assert.equal(openedTruncated, 8);
 
   // Contrast: cold 503 on initial startup persists key-0 backoff across 3 starts (2 wire calls total), then recovers
   let coldMode: "503" | "ok" = "503";
@@ -942,25 +958,111 @@ test("real loopback truncated 200/401/403/404 body streams after headers are tra
   assert.equal((await ghColdOk(`https://api.github.com/repos/${repo.fullName}/issues/1`)).status, 200);
   assert.equal(coldDbRecovered.get(0), undefined);
 
-  // Contrast: complete non-rate-limit 401/403/404 are permanent (no key-0 cooldown, restart still fails)
+  // Contrast: complete non-rate-limit 401/403/404 (empty and 65536B at-limit) are permanent (no key-0 cooldown, restart still fails)
   for (const status of [401, 403, 404] as const) {
-    const dbP = openPersistentCooldownStore(join(dir, `contrast-perm-${status}.sqlite3`));
-    context.after(() => dbP.close());
-    const permFetch: typeof fetch = async (input, init) => {
+    for (const body of ["", "x".repeat(65_536)]) {
+      const dbP = openPersistentCooldownStore(join(dir, `contrast-perm-${status}-${body.length}.sqlite3`));
+      context.after(() => dbP.close());
+      const permFetch: typeof fetch = async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.pathname === "/app") {
+          return new Response(body, { status, headers: { "x-ratelimit-remaining": "4999" } });
+        }
+        return baseFake.fetcher(input, init);
+      };
+      await assert.rejects(
+        openNativeGitHub(config, new AbortController().signal, permFetch, undefined, { now: () => now, cooldownStore: dbP }),
+        /GitHub App 身份验证失败/,
+      );
+      assert.equal(dbP.get(0), undefined);
+      await assert.rejects(
+        openNativeGitHub(config, new AbortController().signal, permFetch, undefined, { now: () => now, cooldownStore: dbP }),
+        /GitHub App 身份验证失败/,
+      );
+    }
+  }
+
+  // Over-limit 65537B error body is size-limit cancelled -> complete=false -> transient (never permanent), recovers on same client
+  let overLimit = true;
+  const dbOver = openPersistentCooldownStore(join(dir, "over-limit.sqlite3"));
+  context.after(() => dbOver.close());
+  dbOver.set(9001, { cooldownUntil: now + 10_000, secondaryStreak: 1 });
+  const overFetch: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.pathname === "/app" && overLimit) {
+      return new Response("x".repeat(65_537), { status: 403, headers: { "x-ratelimit-remaining": "4999" } });
+    }
+    return baseFake.fetcher(input, init);
+  };
+  const ghOver = await openNativeGitHub(config, new AbortController().signal, overFetch, undefined, { now: () => now, cooldownStore: dbOver });
+  now += 15_000;
+  await assert.rejects(ghOver(`https://api.github.com/repos/${repo.fullName}/issues/1`), /GitHub App 身份验证失败/);
+  assert.equal(dbOver.get(0)?.cooldownUntil, now + 5_000);
+  overLimit = false;
+  now += 5_000;
+  assert.equal((await ghOver(`https://api.github.com/repos/${repo.fullName}/issues/1`)).status, 200);
+  assert.equal(dbOver.get(0), undefined);
+
+  // 429 + Retry-After: 3600 with truncated/failing body stream preserves 3600s cooldown (not generic 5s)
+  const dbRetryCut = openPersistentCooldownStore(join(dir, "retry-cut.sqlite3"));
+  context.after(() => dbRetryCut.close());
+  const retryCutFetch: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.pathname === "/app") {
+      const brokenBody = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("{"));
+          controller.error(new TypeError("stream truncated"));
+        },
+      });
+      return new Response(brokenBody, { status: 429, headers: { "retry-after": "3600" } });
+    }
+    return baseFake.fetcher(input, init);
+  };
+  await assert.rejects(
+    openNativeGitHub(config, new AbortController().signal, retryCutFetch, undefined, { now: () => now, cooldownStore: dbRetryCut }),
+    /GitHub App 身份验证失败/,
+  );
+  assert.equal(dbRetryCut.get(0)?.cooldownUntil, now + 3_600_000);
+
+  // Complete body-type secondary 403 (no retry-after / remaining=0) triggers >=60s rate-limit cooldown
+  const dbBodySec = openPersistentCooldownStore(join(dir, "body-secondary.sqlite3"));
+  context.after(() => dbBodySec.close());
+  const bodySecFetch: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.pathname === "/app") {
+      return new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit" }), {
+        status: 403,
+        headers: { "x-ratelimit-remaining": "4999" },
+      });
+    }
+    return baseFake.fetcher(input, init);
+  };
+  await assert.rejects(
+    openNativeGitHub(config, new AbortController().signal, bodySecFetch, undefined, { now: () => now, cooldownStore: dbBodySec }),
+    /GitHub App 身份验证失败/,
+  );
+  assert.equal(dbBodySec.get(0)?.cooldownUntil, now + 60_000);
+
+  // 200 OK with empty body or invalid JSON is transient (recovers on same client)
+  for (const bad200 of ["", "{invalid"]) {
+    let sendBad200 = true;
+    const dbBad = openPersistentCooldownStore(join(dir, `bad-200-${bad200.length}.sqlite3`));
+    context.after(() => dbBad.close());
+    dbBad.set(9001, { cooldownUntil: now + 10_000, secondaryStreak: 1 });
+    const badFetch: typeof fetch = async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : input);
-      if (url.pathname === "/app") {
-        return new Response(JSON.stringify({ message: "Denied" }), { status, headers: { "x-ratelimit-remaining": "4999" } });
+      if (url.pathname === "/app" && sendBad200) {
+        return new Response(bad200, { status: 200, headers: { "Content-Type": "application/json" } });
       }
       return baseFake.fetcher(input, init);
     };
-    await assert.rejects(
-      openNativeGitHub(config, new AbortController().signal, permFetch, undefined, { now: () => now, cooldownStore: dbP }),
-      /GitHub App 身份验证失败/,
-    );
-    assert.equal(dbP.get(0), undefined);
-    await assert.rejects(
-      openNativeGitHub(config, new AbortController().signal, permFetch, undefined, { now: () => now, cooldownStore: dbP }),
-      /GitHub App 身份验证失败/,
-    );
+    const ghBad = await openNativeGitHub(config, new AbortController().signal, badFetch, undefined, { now: () => now, cooldownStore: dbBad });
+    now += 15_000;
+    await assert.rejects(ghBad(`https://api.github.com/repos/${repo.fullName}/issues/1`), /GitHub App 身份验证失败/);
+    assert.equal(dbBad.get(0)?.cooldownUntil, now + 5_000);
+    sendBad200 = false;
+    now += 5_000;
+    assert.equal((await ghBad(`https://api.github.com/repos/${repo.fullName}/issues/1`)).status, 200);
   }
 });
