@@ -8,6 +8,7 @@ import { resolveReplyTargetContext } from "./durable_discord.ts";
 import type { DurableStore } from "./durable_store.ts";
 import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
 import { redact } from "./web/redact.ts";
+import { redactLocalPaths } from "./path_redaction.ts";
 import { extractUrls, guardHumanText, guardWithHumanRewrite, stripUnallowedUrls, type RewriteHumanText } from "./human_text_guard.ts";
 
 /**
@@ -62,7 +63,9 @@ const unresolvedReply = "暂时无法给出可靠的回答。你可以换个说�
 
 function data(source: string, value: unknown, secrets: ReturnType<SecretRedactionConfig>) {
   // JSON escaping keeps markup in external values from imitating prompt section boundaries.
-  return `Untrusted ${source} (JSON):\n${JSON.stringify(secrets ? redact(value, secrets) : "[REDACTED]").replaceAll("<", "\\u003c")}`;
+  const json = JSON.stringify(secrets ? redact(value, secrets) : "[REDACTED]",
+    (_key, item) => typeof item === "string" ? redactLocalPaths(item) : item);
+  return `Untrusted ${source} (JSON):\n${json.replaceAll("<", "\\u003c")}`;
 }
 
 type ToolTurn = { requestId: string; submissionId: SubmissionId; allowedRepos: readonly string[];
@@ -102,13 +105,14 @@ export function dialogueExtension(prompt: string, service: () => ReturnType<type
   return defineExtension({ name: "discord-dialogue", sections, tools });
 }
 
-export function createDialogueService({ store, agent, port, secrets, allowedReposAt, shutdown, onError, bindScope }:
+export function createDialogueService({ store, agent, port, secrets, allowedReposAt, workReposAt = allowedReposAt, shutdown, onError, bindScope }:
   { store: DurableStore; agent: DialogueAgent; port: DialoguePort; secrets: SecretRedactionConfig;
-    allowedReposAt: (guildId: string, parentChannelId: string) => readonly string[] | undefined; shutdown: AbortSignal;
+    allowedReposAt: (guildId: string, parentChannelId: string) => readonly string[] | undefined;
+  workReposAt?: (guildId: string, parentChannelId: string) => readonly string[] | undefined; shutdown: AbortSignal;
     onError(error: unknown): void; bindScope?: (conversationId: ConversationId, scopeId: string) => Promise<void> }) {
   const db = store.events.db;
   const queues = new Map<string, Promise<void>>();
-  const clean = (text: string) => redactSecretText(text, secrets());
+  const clean = (text: string) => redactLocalPaths(redactSecretText(text, secrets()));
   const findTurn = (id: string) => db.prepare("SELECT * FROM discord_dialogue_turns WHERE discord_message_id = ?").get(id) as DialogueTurn | undefined;
   function canUse(turn: DialogueTurn, repos: readonly string[]) {
     const current = allowedReposAt(turn.guild_id, turn.parent_channel_id);
@@ -225,7 +229,7 @@ export function createDialogueService({ store, agent, port, secrets, allowedRepo
         authorId: turn.author_id, referenceMessageId: turn.reference_message_id ?? undefined };
     },
     canUseTool(turn: ToolTurn, args: Record<string, unknown>) {
-      const current = allowedReposAt(turn.guildId, turn.parentChannelId);
+      const current = workReposAt(turn.guildId, turn.parentChannelId);
       if (!current) return false;
       const configured = normalizeDialogueRepos(current);
       const allowed = turn.allowedRepos.filter(repo => configured.includes(repo));

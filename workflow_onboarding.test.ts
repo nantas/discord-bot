@@ -116,8 +116,9 @@ for (const decision of ["approve", "reject"] as const) {
     context.after(() => resources.disposeAsync());
     const result = await runIsolatedOnboarding(createOnboardingFixture(resources, primaryFile), decision);
     assert.deepEqual({ ...result, repositories: [...result.repositories].sort() }, { repositories: [sandboxRepo.fullName, primaryRepo.fullName].sort(),
-      works: 2, routes: [`${primaryRepo.fullName}:agent`], gates: 1, githubWrites: decision === "approve" ? 1 : 0, decision, dialogueTurns: 1,
-      automaticEvents: 1, snapshot: 200, sse: 200 });
+      works: 2, routes: [`${primaryRepo.fullName}:agent`, `${sandboxRepo.fullName}:agent`], gates: 1,
+      githubWrites: decision === "approve" ? 1 : 0, decision, dialogueTurns: 1,
+      automaticEvents: 2, snapshot: 200, sse: 200 });
   });
 }
 

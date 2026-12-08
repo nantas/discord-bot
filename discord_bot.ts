@@ -9,7 +9,7 @@ import { dispatchHumanGateButton, instructionWorkflows, isDiscordHumanGateActorA
 import { EventStore, openPersistentCooldownStore } from "./event_store.ts";
 import { configureBotModels } from "./bot_models.ts";
 import { logReady } from "./bot_ready.ts";
-import { readBotSettings, readNativeBotSettings } from "./bot_settings.ts";
+import { readBotSettings, readNativeBotSettings, v2WorkReposByChannel, v2Worktree } from "./bot_settings.ts";
 import { exitAfterCleanup } from "./bot_shutdown.ts";
 import { listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
 import { untilAborted } from "./discord_reply.ts";
@@ -105,6 +105,7 @@ async function main() {
   const instancePath = process.argv[3];
   if (native && (!instancePath || process.argv.length !== 4)) throw new Error("用法：node discord_bot.ts --instance <私有实例配置>");
   const nativeSettings = native ? await readNativeBotSettings(instancePath) : undefined;
+  const v2WorkRepos = nativeSettings && v2WorkReposByChannel(nativeSettings.config);
   const settings = nativeSettings ?? readBotSettings(process.argv[2]);
   const { env } = settings;
   const githubReadCredentials = new Set<string>();
@@ -236,6 +237,7 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
           text: `${intent.pointer.event}:${intent.pointer.action ?? "received"} on ${intent.repository} ${intent.target ?? ""}`.trim(),
           triggerKind: "automatic",
           serviceIdentity: intent.serviceIdentity,
+          visibleRepositories: (v2WorkRepos?.get(channelId) ?? []).map(repository => ({ repository, capability: "write" })),
         });
         if (outcome === "rejected_identity") {
           throw new Error("v2_service_identity_rejected");
@@ -269,25 +271,21 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
     startupCooldownStore = undefined;
     const { leaseSeconds, maxConcurrentTransactions, dispatchTimeoutSeconds } = config.global.transaction;
     const store = dialogueStore = new DurableStore(eventBus.store, { leaseMs: leaseSeconds * 1000, maxConcurrent: maxConcurrentTransactions });
-    const firstV2Workflow = config.v2Workflows?.values().next().value;
-    const v2ServiceIdentity = firstV2Workflow?.serviceIdentity ?? {
-      actorId: config.instance.relay.consumerId,
-      githubApp: Object.keys(config.instance.githubApps)[0] ?? "default",
-    };
+    const v2WorkflowFor = (repository: string) => config.v2Workflows?.get(repository.toLowerCase());
+    const v2ServiceIdentity = (repository: string) => v2WorkflowFor(repository)?.serviceIdentity;
     const v2GitHubRead = {
       readObject: v2ObjectReader.readForHost,
     };
     const isWorkflowActorAuthorized = (actorId: string, work: { repository: string }) => {
-      const wf = config.v2Workflows?.get(work.repository.toLowerCase()) ?? config.workflows.get(work.repository.toLowerCase());
+      const wf = v2WorkflowFor(work.repository);
       if (!wf) return false;
-      if (wf.version === 2 && actorId === wf.serviceIdentity.actorId) return true;
+      if (actorId === wf.serviceIdentity.actorId) return true;
       const group = config.instance.approverGroups[wf.approval.approverGroup];
       if (!group) return false;
       return group.discordUserIds.includes(actorId) || group.githubUserIds.includes(actorId);
     };
     const stateDir = state.directory;
-    // Every repository admitted to this instance may supply its own instruction context (F1).
-    const admittedRepos = [...config.workflows.keys(), ...(config.v2Workflows?.keys() ?? [])];
+    const admittedRepos = [...(config.v2Workflows?.keys() ?? [])];
     const workflowFor = (repository: string) => config.v2Workflows?.get(repository.toLowerCase()) ?? config.workflows.get(repository.toLowerCase());
     // W3: gate cards are rendered by deterministic code from the hashed verbatim payload.
     const postHumanGate = async (channelId: string, gate: { request: HumanGateRequest; webPort: number }, marker: string) => {
@@ -302,20 +300,16 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
       store,
       models: { scope: modelRefs.ask, child: modelRefs.ask },
       serviceIdentity: v2ServiceIdentity,
+      scopeAllowsRepository: (scopeId, repository) => v2WorkRepos?.get(scopeId.replace(/^channel:/, ""))?.includes(repository) ?? false,
       github: {
         read: v2GitHubRead,
         write: createControlledGitHubWritePort({
-          fetchRepository: githubFetcher,
+          fetchRepository: githubFetcher.fetchControlledWrite,
+          readRepository: githubFetcher,
           serviceIdentity: v2ServiceIdentity,
         }),
       },
-      worktrees: {
-        async ensure({ repository }) {
-          const wf = config.v2Workflows?.get(repository.toLowerCase()) ?? config.workflows.get(repository.toLowerCase());
-          if (!wf) throw new Error(`unknown_repository:${repository}`);
-          return { path: wf.repoRoot };
-        },
-      },
+      worktrees: { async ensure({ repository }) { return v2Worktree(config, repository); } },
       registryContext: async (repository) =>
         readRepoInstructionContext({ repository, allowedRepos: admittedRepos, config: { workflows: instructionWorkflows(config) } }).context,
       presentGate: async (request) => {
@@ -445,6 +439,7 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
   }
   const service = dialogue = createDialogueService({ store: receiptStore, agent: projectAgent,
     secrets: dialogueSecrets, allowedReposAt: (guild, parent) => guild === guildId ? allowedReposAt(parent) : undefined,
+    workReposAt: (guild, parent) => guild === guildId ? v2WorkRepos?.get(parent) ?? [] : undefined,
     shutdown: shutdown.signal, onError: dialogueError, bindScope: (id, scopeId) => semanticHost?.bindConversationScope(id, scopeId) ?? Promise.resolve(),
     port: {
       find: findBotMessage,

@@ -5,8 +5,17 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { DurableStore } from "./durable_store.ts";
-import { EventStore, retiredRuntimeTables, retiredRuntimeWrite } from "./event_store.ts";
+import { EventStore, retiredRuntimeWrite } from "./event_store.ts";
 import { parseWorkflowConfigV2 } from "./native_config.ts";
+
+// Historical table names from the pre-cutover EventStore, DurableStore and bucket ledger.
+const legacyTables = [
+  "event_subscriptions", "event_deliveries", "event_routes", "bucket_entry_outbox", "event_reviews",
+  "transaction_review_sessions", "transaction_review_claims", "transaction_capabilities", "callback_receipts",
+  "issue_origin_links", "phase_handoffs", "handoff_presentations", "active_ledger", "ledger_revision",
+  "hourly_buckets", "bucket_channel_reminders", "dialogue_buckets", "dialogue_turns", "dialogue_threads", "bucket_entry_fts",
+];
+const callbackReceiptInsert = "INSERT INTO event_callback_receipts VALUES ('fixture', 'request', '{}', '{}')";
 
 test("F5 drops the retired ledger and dispatch tables while preserving durable work and receipts on every reopen", t => {
   const root = mkdtempSync(join(tmpdir(), "w6-reset-"));
@@ -27,17 +36,26 @@ test("F5 drops the retired ledger and dispatch tables while preserving durable w
     first.db.exec(`INSERT INTO transactions (transactionId, requestId, envelope, repository, repository_id, object_kind, object_number, observed, phase, status, version, role, sessionId, generation, workspace, piSession, replayAfter, summary, nextProbe, updated_at)
       VALUES ('old-tx', 'old-request', '{}', 'fixture/repo', 1, 'issue', 1, '{}', 'dispatch', 'queued', 1, 'execution', 'old-session', 1, '/fixture', 'old-pi', 0, 'legacy', 0, 0);`);
     first.db.exec("CREATE TABLE v2_pending_gates(gate_id TEXT PRIMARY KEY); INSERT INTO v2_pending_gates VALUES ('kept-gate');");
-    for (const name of retiredRuntimeTables) first.db.exec(`CREATE TABLE "${name}" (value TEXT); INSERT INTO "${name}" VALUES ('retired');`);
+    for (const name of legacyTables) first.db.exec(`CREATE TABLE "${name}" (value TEXT); INSERT INTO "${name}" VALUES ('retired');`);
+    first.db.exec(`CREATE TABLE event_callback_receipts (
+      transactionId TEXT NOT NULL, requestId TEXT NOT NULL, payload TEXT NOT NULL, receipt TEXT NOT NULL,
+      PRIMARY KEY(transactionId, requestId)
+    ) STRICT;
+    ${callbackReceiptInsert};
+    CREATE TRIGGER bucket_ledger_insert AFTER INSERT ON bucket_entry_outbox BEGIN SELECT 1; END;
+    CREATE TRIGGER bucket_ledger_update AFTER UPDATE ON bucket_entry_outbox BEGIN SELECT 1; END;
+    CREATE TRIGGER bucket_ledger_delete AFTER DELETE ON bucket_entry_outbox BEGIN SELECT 1; END;`);
   } finally { first.close(); }
   for (let pass = 0; pass < 2; pass++) {
     const events = new EventStore(eventsPath, "w6-fixture");
     try {
       const store = new DurableStore(events);
-      for (const name of retiredRuntimeTables) {
+      for (const name of [...legacyTables, "event_callback_receipts", "bucket_ledger_insert", "bucket_ledger_update", "bucket_ledger_delete"]) {
         assert.equal(events.db.prepare("SELECT name FROM sqlite_schema WHERE name = ?").get(name), undefined, name);
-        assert.throws(() => events.db.exec(`INSERT INTO "${name}" VALUES ('new legacy write')`), /no such table/);
         assert.throws(() => retiredRuntimeWrite(name), { message: "legacy_runtime_retired", status: 410 });
       }
+      for (const name of legacyTables) assert.throws(() => events.db.exec(`INSERT INTO "${name}" VALUES ('new legacy write')`), /no such table/);
+      assert.throws(() => events.db.exec(callbackReceiptInsert), /no such table: event_callback_receipts/);
       assert.equal(events.db.prepare("SELECT count(*) AS count FROM transactions").get()?.count, 0);
       assert.equal(store.getWorkIndex("existing-work")?.disposition, "handed_off");
       assert.equal(store.listWorkEffects("existing-work")[0]?.remoteReceipt, "https://github.com/fixture/repo/issues/2");

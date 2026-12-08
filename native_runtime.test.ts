@@ -11,6 +11,10 @@ import { fileURLToPath } from "node:url";
 import { createPreviewSecretCache, openNativeState, readNativeConfig, resolveSecret, trustedPath } from "./native_config.ts";
 import { createSelfAuthorMatcher } from "./native_github.ts";
 import { defaultDeployRoot } from "./runtime_release.ts";
+import { v2WorkReposByChannel, v2Worktree } from "./bot_settings.ts";
+import { createDialogueService } from "./discord_dialogue.ts";
+import { DurableStore } from "./durable_store.ts";
+import { EventStore } from "./event_store.ts";
 
 const guild = "123456789012345678";
 const channel = "123456789012345679";
@@ -609,6 +613,12 @@ else if (args[0] === 'step') {
           ...(id === 8 ? { pull_request_review_id: 9 } : { state: 'APPROVED', body: 'Looks good @everyone' }) });
       }
       if (url.pathname === '/repos/owner/project') return Response.json({ id: 55, full_name: 'Owner/Project' });
+      if (mode === 'controlled-write' && url.pathname === '/repos/owner/project/issues' && options.method === 'POST') {
+        assert.equal(auth, 'Bearer ' + installationToken + '-write');
+        assert.equal(options.redirect, 'error');
+        assert.deepEqual(JSON.parse(options.body), { title: 'Fixture issue', body: '' });
+        return Response.json({ html_url: 'https://github.com/owner/project/issues/7' }, { status: 201 });
+      }
       if (url.pathname === '/repos/owner/project/releases' || url.pathname === '/repos/owner/project/issues') {
         assert.equal(auth, 'Bearer ' + installationToken);
         if (url.pathname.endsWith('/issues')) setTimeout(() => console.log('fake discovery complete'), 50);
@@ -642,7 +652,13 @@ else if (args[0] === 'step') {
       assert.equal(url.pathname, '/app/installations/111/access_tokens');
       assert.equal(iss, '11');
       assert.equal(options.method, 'POST');
-      assert.deepEqual(JSON.parse(options.body), { repositories: [mode === 'mixed-case' ? 'Project' : 'project'],
+      const requested = JSON.parse(options.body);
+      if (mode === 'controlled-write' && requested.permissions.issues === 'write') {
+        assert.deepEqual(requested, { repositories: ['project'], permissions: { issues: 'write' } });
+        console.log('fake GitHub issue write token request');
+        return Response.json({ token: installationToken + '-write', expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+      }
+      assert.deepEqual(requested, { repositories: [mode === 'mixed-case' ? 'Project' : 'project'],
         permissions: { contents: 'read', issues: 'read', pull_requests: 'read' } });
       console.log('fake GitHub token request');
       if (mode === 'mint-denied') return new Response(installationToken, { status: 422 });
@@ -816,6 +832,59 @@ test("native GitHub shares the scoped token across repository casing and mints w
   assertNoCredentials(result.stdout, result.stderr);
   assert.equal(result.status, 0, result.stderr || String(result.error));
   assert.equal(result.stdout.trim(), "fake GitHub token request");
+});
+
+test("the native controlled write port uses a scoped issue token while the read port refuses POST", async context => {
+  const f = fixture(context);
+  writeFileSync(f.workflowPath, JSON.stringify({ version: 2, repository: f.workflow.repository, repoRoot: f.workflow.repoRoot,
+    discordChannel: f.workflow.discordChannel, approval: f.workflow.approval, serviceIdentity: { actorId: "fixture", githubApp: "executor" },
+    routing: { defaultRoute: "notice" } }));
+  const { args, options } = await childFixture(f);
+  const source = `
+    import assert from 'node:assert/strict';
+    import { readNativeConfig } from ${JSON.stringify(import.meta.resolve("./native_config.ts"))};
+    import { openNativeGitHub } from ${JSON.stringify(import.meta.resolve("./native_github.ts"))};
+    import { createControlledGitHubWritePort } from ${JSON.stringify(import.meta.resolve("./semantic_tool_host.ts"))};
+    const config = readNativeConfig(${JSON.stringify(f.path)});
+    const read = await openNativeGitHub(config, new AbortController().signal);
+    const serviceIdentity = config.v2Workflows.get('owner/project').serviceIdentity;
+    const writePort = createControlledGitHubWritePort({ fetchRepository: read.fetchControlledWrite, readRepository: read,
+      serviceIdentity: repository => config.v2Workflows.get(repository)?.serviceIdentity });
+    const request = { work: { repository: 'owner/project', target: null }, serviceIdentity,
+      intent: 'create_issue', payload: { title: 'Fixture issue' }, actorId: '51' };
+    const issues = 'https://api.github.com/repos/owner/project/issues';
+    await assert.rejects(read(issues, { method: 'POST' }), /只读仓库范围/);
+    await assert.rejects(read.fetchControlledWrite(issues, { method: 'DELETE' }), /接口范围/);
+    await assert.rejects(read.fetchControlledWrite(issues + '?page=1', { method: 'POST' }), /接口范围/);
+    await assert.rejects(read.fetchControlledWrite('https://example.test/repos/owner/project/issues', { method: 'POST' }), /接口范围/);
+    await assert.rejects(read.fetchControlledWrite('https://api.github.com/repos/owner/private/issues', { method: 'POST' }), /接口范围/);
+    await assert.rejects(writePort.write({ ...request, work: { repository: 'owner/private', target: null } }), /identity_rejected/);
+    await assert.rejects(writePort.write({ ...request, serviceIdentity: { ...serviceIdentity, actorId: 'other-service' } }), /identity_rejected/);
+    assert.equal(await writePort.write(request), 'https://github.com/owner/project/issues/7');
+  `;
+  const result = spawnSync(process.execPath, [...args.slice(0, 2), "--input-type=module", "-e", source],
+    { ...options("controlled-write"), encoding: "utf8", timeout: 5_000 });
+  assertNoCredentials(result.stdout, result.stderr);
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+  assert.deepEqual(result.stdout.trim().split("\n"), ["fake GitHub token request", "fake GitHub issue write token request"]);
+});
+
+test("a v1-only feed remains visible to the reader and cannot start work or select a worktree", context => {
+  const f = fixture(context);
+  const config = readNativeConfig(f.path);
+  const workRepos = v2WorkReposByChannel(config);
+  const events = new EventStore(":memory:", "feed-only");
+  context.after(() => events.close());
+  const dialogue = createDialogueService({ store: new DurableStore(events),
+    agent: { openDialogue: async () => assert.fail(), runDialogue: async () => assert.fail() },
+    port: { find: async () => undefined, send: async () => assert.fail() }, secrets: () => [], shutdown: context.signal,
+    allowedReposAt: () => [repo], workReposAt: (_guild, channelId) => workRepos.get(channelId) ?? [], onError: assert.fail });
+  assert.ok(config.workflows.has(repo));
+  const isV2 = config.v2Workflows?.has(repo) ?? false;
+  const startWorkAllowed = dialogue.canUseTool({ guildId: guild, parentChannelId: channel, channelId: channel, allowedRepos: [repo],
+    requestId: "test", submissionId: 1 as never, messageId: "1", authorId: "51" }, { repository: repo });
+  assert.deepEqual({ isV2, startWorkAllowed }, { isV2: false, startWorkAllowed: false });
+  assert.throws(() => v2Worktree(config, repo), /unknown_repository:owner\/project/);
 });
 
 test("native process ACKs the relay page and stores the verified pointer without a legacy dispatch", async (context) => {

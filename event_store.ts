@@ -376,7 +376,7 @@ export const retiredRuntimeTables = [
   "dialogue_turns", "dialogue_buckets", "dialogue_threads", "bucket_channel_reminders", "hourly_buckets",
   "active_ledger", "ledger_revision", "phase_handoffs", "handoff_presentations", "callback_receipts",
   "transaction_review_sessions", "transaction_review_claims", "transaction_capabilities",
-  "event_subscriptions", "event_deliveries", "event_routes", "event_reviews", "issue_origin_links",
+  "event_subscriptions", "event_callback_receipts", "event_deliveries", "event_routes", "event_reviews", "issue_origin_links",
 ] as const;
 export type RetiredRuntimeTable = typeof retiredRuntimeTables[number];
 

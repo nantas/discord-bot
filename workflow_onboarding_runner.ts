@@ -8,12 +8,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { DatabaseSync } from "node:sqlite";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
-import { committedConversationEntries, DurableStore } from "./durable_store.ts";
+import { committedConversationEntries, DurableStore, projectV2Facts as projectCommittedV2Facts } from "./durable_store.ts";
 import { createDialogueService } from "./discord_dialogue.ts";
 import { EventBus } from "./event_bus.ts";
 import type { SequencedEvent } from "./event_relay.ts";
 import { parseWorkflowConfigV2, readNativeConfig, type NativeConfig, type WorkflowV2 } from "./native_config.ts";
 import { configureBotModels } from "./bot_models.ts";
+import { v2WorkReposByChannel } from "./bot_settings.ts";
 import { openProjectAgent } from "./project_agent.ts";
 import { loadProjectPrompts } from "./project_prompts.ts";
 import { readRepoInstructionContext } from "./repo_context.ts";
@@ -32,6 +33,7 @@ import { startWebConsole } from "./web/server.ts";
 const globalFile = new URL("./config/control-plane.json", import.meta.url);
 const guildId = "70";
 const primaryChannel = "71";
+const sandboxChannel = "72";
 const primaryApprover = "51";
 const revision = (text: string) => createHash("sha256").update(text).digest("hex");
 
@@ -57,7 +59,7 @@ export function createOnboardingFixture(resources: AsyncDisposableStack, workflo
     repoRoot: sandboxRoot,
     discordChannel: primary.discordChannel === "field-lab" ? "secondary-lab" : "field-lab",
     approval: { approverGroup: primary.approval.approverGroup === "lab-leads" ? "secondary-leads" : "lab-leads", discord: true, github: true },
-    serviceIdentity: { actorId: primary.serviceIdentity.actorId, githubApp: primary.serviceIdentity.githubApp },
+    serviceIdentity: { actorId: `${primary.serviceIdentity.actorId}-lab`, githubApp: "fixture-lab" },
     routing: { issue: { ready: "agent" }, defaultRoute: "notice" },
   } satisfies Omit<WorkflowV2, "repoRoot"> & { repoRoot: string };
   const primaryPath = join(directory, "primary.json");
@@ -76,12 +78,12 @@ export function createOnboardingFixture(resources: AsyncDisposableStack, workflo
   const instance: NativeConfig["instance"] = {
     version: 1, stateDir: join(directory, "state"), globalConfig, workflowConfigs: [primaryPath, sandboxPath],
     trustedRoots: [primaryRoot, sandboxRoot],
-    githubApps: { [primary.serviceIdentity.githubApp]: { ghProfile: "local-agent" }, "fixture-review": { ghProfile: "grok-bot" } },
+    githubApps: { [primary.serviceIdentity.githubApp]: { ghProfile: "local-agent" }, [sandbox.serviceIdentity.githubApp]: { ghProfile: "grok-bot" } },
     approverGroups: {
       [primary.approval.approverGroup]: { discordUserIds: [primaryApprover], githubUserIds: ["61"] },
       [sandbox.approval.approverGroup]: { discordUserIds: [primaryApprover], githubUserIds: ["61"] },
     },
-    discord: { guildId, channelIds: { [primary.discordChannel]: primaryChannel, [sandbox.discordChannel]: "72" }, secretRef: "env:TEST_DISCORD" },
+    discord: { guildId, channelIds: { [primary.discordChannel]: primaryChannel, [sandbox.discordChannel]: sandboxChannel }, secretRef: "env:TEST_DISCORD" },
     relay: { baseUrl: "https://relay.example.test/", consumerId: "workflow-onboarding", secretRef: "env:TEST_RELAY" },
     magpie: { baseUrl: "http://127.0.0.1:3425/v1", model: "group/fake", secretRef: "env:TEST_MAGPIE" },
     web: {},
@@ -146,6 +148,8 @@ export async function createControlPlane(f: OnboardingFixture, { now = Date.now,
     return state;
   };
   const v2Workflows = f.config.v2Workflows!;
+  const workRepos = v2WorkReposByChannel(f.config);
+  const scopeAllowsRepository = (scope: string, repo: string) => workRepos.get(scope.replace(/^channel:/, ""))?.includes(repo) ?? false;
   const v2ObjectReader = createV2ObjectReader({ readObject: readObject as never, v2Workflows,
     async resolveRepositoryId(repository) {
       for (const [id, workflow] of v2Workflows) if (id === repository.toLowerCase()) return workflow.repository === f.primaryWorkflow.repository ? 999001 : 999002;
@@ -164,9 +168,12 @@ export async function createControlPlane(f: OnboardingFixture, { now = Date.now,
     async routeV2(intent) {
       routes.push(`${intent.repository}:${intent.route}`);
       if (intent.route === "notice") return;
-      const outcome = await host!.submitEvent({ eventKey: intent.eventKey, scopeId: `channel:${primaryChannel}`, repository: intent.repository,
+      const workflow = v2Workflows.get(intent.repository.toLowerCase())!;
+      const channel = f.instance.discord.channelIds[workflow.discordChannel];
+      const outcome = await host!.submitEvent({ eventKey: intent.eventKey, scopeId: `channel:${channel}`, repository: intent.repository,
         target: intent.target, text: `${intent.pointer.event}:${intent.pointer.action ?? "received"} on ${intent.repository} ${intent.target ?? ""}`.trim(),
-        triggerKind: "automatic", serviceIdentity: intent.serviceIdentity });
+        triggerKind: "automatic", serviceIdentity: intent.serviceIdentity,
+        visibleRepositories: (workRepos.get(channel) ?? []).map(repository => ({ repository, capability: "write" })) });
       assert.notEqual(outcome, "rejected_identity");
     },
     onPending: (operation, id) => { pending.push(`${operation}/${id}`); },
@@ -190,10 +197,10 @@ export async function createControlPlane(f: OnboardingFixture, { now = Date.now,
     prompts: loadProjectPrompts(), github: { fetcher: async () => assert.fail("unexpected GitHub request") }, dialogue: () => dialogue,
     extendDialogueTools: () => host?.scopeExtension().tools ?? [] });
   f.resources.defer(async () => { shutdown.abort(); await agent.close(); });
-  const serviceIdentity = f.primaryWorkflow.serviceIdentity;
+  const serviceIdentity = (repository: string) => v2Workflows.get(repository.toLowerCase())?.serviceIdentity;
   const admittedRepos = [...v2Workflows.keys()];
   host = openSemanticToolHost({
-    harness: agent.harness, store, models: { scope: askModel, child: askModel }, serviceIdentity,
+    harness: agent.harness, store, models: { scope: askModel, child: askModel }, serviceIdentity, scopeAllowsRepository,
     github: { read: { readObject: v2ObjectReader.readForHost },
       write: createControlledGitHubWritePort({ fetchRepository, serviceIdentity, getWorkIndex: id => store.getWorkIndex(id) }) },
     worktrees: { async ensure({ repository }) {
@@ -212,7 +219,7 @@ export async function createControlPlane(f: OnboardingFixture, { now = Date.now,
   const dialogueErrors: unknown[] = [];
   const posts: { id: string; channel: string; target: string; marker: string; text: string }[] = [];
   dialogue = createDialogueService({ store, agent, secrets: () => secrets(), shutdown: shutdown.signal,
-    allowedReposAt: (guild, channel) => guild === guildId && channel === primaryChannel ? admittedRepos : undefined,
+    allowedReposAt: (guild, channel) => guild === guildId ? workRepos.get(channel) : undefined,
     onError: error => dialogueErrors.push(error), bindScope: (id, scopeId) => host.bindConversationScope(id, scopeId),
     port: {
       find: async (channel, marker) => posts.find(post => post.channel === channel && post.marker === marker)?.id,
@@ -233,6 +240,7 @@ export async function createControlPlane(f: OnboardingFixture, { now = Date.now,
     } finally { pi.close(); }
   };
   if (!host) throw new Error("semantic_host_unavailable");
+  let consumed = 0;
   return { agent, appendResponses: (steps: FauxResponseStep[]) => faux!.appendResponses(steps), bus, childTranscripts, dialogue, dialogueErrors,
     liveModel: askModel,
     eventsPath, gateRequests, githubWrites, host, pending, posts, routes, secrets, statePath, store,
@@ -242,7 +250,8 @@ export async function createControlPlane(f: OnboardingFixture, { now = Date.now,
       events.push(pointer);
     },
     async consume() {
-      assert.equal(await bus.pullOnce(0), events.length);
+      assert.equal(await bus.pullOnce(0), events.length - consumed);
+      consumed = events.length;
       await bus.processOnce();
       assert.deepEqual(pending, []);
     },
@@ -352,14 +361,21 @@ export async function runIsolatedOnboarding(f: OnboardingFixture, decision: "app
       String(lastUser(messages)?.content ?? "").includes("review issue #12") && !messages.some(m => m.role === "toolResult"),
     // 1. Dialogue turn in the primary channel: inspect, then start read-only work.
     respond: messages => {
-      assert.deepEqual(JSON.parse(systemSection(messages, "dialogue_scope")).allowedRepos.sort(), [repository, sandboxRepository].sort());
+      assert.deepEqual(JSON.parse(systemSection(messages, "dialogue_scope")).allowedRepos, [repository]);
+      const input = String(lastUser(messages)?.content);
+      assert.equal(input.match(/\[LOCAL PATH\]/g)?.length, 4);
+      assert.doesNotMatch(input, /private-outline\.md/);
       assert.ok(!systemText(messages).includes("dispatch_repo_task"), "dialogue prompt must not offer the retired dispatch tool");
       return toolsUsed(fauxToolCall("inspect", { query: "work" }, { id: "inspect-work" }),
+        fauxToolCall("start_work", { repository: sandboxRepository, objective: "Wrong channel", capability: "read" }, { id: "cross-primary" }),
         fauxToolCall("start_work", { repository, objective: issueTitle, target: "issue#12", capability: "read" }, { id: "start-primary" }));
     } });
   turns.expect({ match: messages => !!toolResult(messages, "start-primary") && messages.some(m => m.role === "system" && Object.hasOwn(m.sections ?? {}, "dialogue")),
     // 2. The reply quotes the turn's secret and must be redacted on send.
-    respond: () => fauxAssistantMessage(`Started read-only work. You asked about ${secret}`) });
+    respond: messages => {
+      assert.match(JSON.stringify(toolResult(messages, "cross-primary")), /scope_isolation_violation/);
+      return fauxAssistantMessage(`Started read-only work. You asked about ${secret}\n${localPaths}`);
+    } });
   turns.expect({ match: messages => childRole(messages, repository, "read") && !turnMessages(messages).some(m => m.role === "toolResult") &&
       !String(lastUser(messages)?.content).includes("status_changed"),
     // 3. The primary child is pointed at its own AGENTS.md through the registry and reads it from its worktree.
@@ -372,21 +388,26 @@ export async function runIsolatedOnboarding(f: OnboardingFixture, decision: "app
     respond: messages => {
       const result = toolResult(messages, "read-agents");
       assert.ok(result?.role === "toolResult" && !result.isError);
-      return fauxAssistantMessage("Read the repository instructions.");
+      return toolsUsed(fauxToolCall("follow_up", { repository, target: "issue#12" }, { id: "wait-for-stage" }));
     } });
   // 4. A stage change on the same Issue is routed by routeEventV2 to the existing child (no new work).
-  turns.expect({ match: messages => String(lastUser(messages)?.content ?? "").includes("status_changed"),
+  turns.expect({ match: messages => !!toolResult(turnMessages(messages), "wait-for-stage"),
     respond: messages => {
-      assert.ok(systemText(messages).includes("status_changed") || String(lastUser(messages)?.content).includes("status_changed"), "the routed event reached the existing child");
+      assert.match(JSON.stringify(toolResult(messages, "wait-for-stage")), /status_changed/, "the stage event reached the waiting child");
       return fauxAssistantMessage("Noted the stage change.");
     } });
   // 5. The second repository only needs its trusted v2 config and its own AGENTS.md: an automatic event opens
   //    write work in the scope conversation, and the external write parks on a HumanGate before anything is sent.
   turns.expect({ match: messages => !messages.some(isDialogue) && String(lastUser(messages)?.content ?? "").includes("issues:opened on") &&
       !turnMessages(messages).some(m => m.role === "toolResult"),
-    respond: () => toolsUsed(fauxToolCall("start_work", { repository: sandboxRepository, objective: "Draft the lab ticket", capability: "write" }, { id: "start-sandbox" })) });
+    respond: () => toolsUsed(
+      fauxToolCall("start_work", { repository, objective: "Wrong channel", capability: "read" }, { id: "cross-sandbox" }),
+      fauxToolCall("start_work", { repository: sandboxRepository, objective: "Draft the lab ticket", capability: "write" }, { id: "start-sandbox" })) });
   turns.expect({ match: messages => !!toolResult(turnMessages(messages), "start-sandbox") && !messages.some(isDialogue),
-    respond: () => fauxAssistantMessage("Started write work in the lab repository.") });
+    respond: messages => {
+      assert.match(JSON.stringify(toolResult(messages, "cross-sandbox")), /scope_isolation_violation/);
+      return fauxAssistantMessage("Started write work in the lab repository.");
+    } });
   turns.expect({ match: messages => childRole(messages, sandboxRepository, "write") && !turnMessages(messages).some(m => m.role === "toolResult"),
     respond: messages => {
       assert.ok(systemText(messages).includes("prompts/review.md"), "second repo prompts load through the registry");
@@ -396,18 +417,26 @@ export async function runIsolatedOnboarding(f: OnboardingFixture, decision: "app
     } });
   turns.expect({ match: messages => !!toolResult(turnMessages(messages), "apply-lab"),
     respond: () => fauxAssistantMessage(decision === "approve" ? "Ticket created." : "Ticket not created.") });
+  const localPaths = String.raw`/Users/fixture/private-outline.md
+/Volumes/fixture/private-outline.md
+\/private\/var\/fixture\/private-outline.md
+\u002fhome\u002ffixture\u002fprivate-outline.md`;
   const responses = turns.responses;
   const plane = await createControlPlane(f, { now, secrets, githubFetch, responses });
   const { dialogue, host, store, gateRequests, posts, dialogueErrors } = plane;
   const input = (messageId: string, text: string) => ({ messageId, authorId: primaryApprover, text, guildId, parentChannelId: primaryChannel,
-    actualChannelId: primaryChannel, allowedRepos: [repository, sandboxRepository] });
-  await dialogue.accept(input("801", `Please review issue #12 ${secret}`));
-  await waitFor(() => posts.length === 1);
-  assert.equal(posts[0].text.includes(secret), false, "dialogue reply leaked the turn secret");
-  const works = store.events.db.prepare("SELECT work_id, repository, target, discord_scope_id, disposition FROM work_index").all();
+    actualChannelId: primaryChannel, allowedRepos: [repository] });
+  const turn = dialogue.accept(input("801", `Please review issue #12 ${secret}\n${localPaths}`));
+  const workRows = store.events.db.prepare("SELECT work_id, repository, target, discord_scope_id, disposition FROM work_index");
+  await waitFor(() => workRows.get() !== undefined);
+  const works = workRows.all();
   assert.deepEqual(works.map(work => [work.repository, work.target, work.discord_scope_id]), [[repository, "issue#12", `channel:${primaryChannel}`]]);
   assert.equal(plane.routes.length, 0);
-  void host;
+  const lifecycleOf = (workId: string) => {
+    using database = new DatabaseSync(plane.statePath, { readOnly: true });
+    return projectCommittedV2Facts({ events: store.events.db, pi: database, workId }).works[0]?.lifecycle;
+  };
+  await waitFor(() => lifecycleOf(String(works[0].work_id)) === "waiting-time");
 
   // 4. A stage change on the same Issue is routed by routeEventV2 to the existing child (no new work).
   plane.add(issueReachedReady(repository, 12, eventTime), { kind: "issue", state: "open", title: issueTitle, labels: [], stage: "ready", closedAt: null, updatedAt: eventTime });
@@ -415,12 +444,26 @@ export async function runIsolatedOnboarding(f: OnboardingFixture, decision: "app
   assert.deepEqual(plane.routes, [`${repository}:agent`]);
   assert.equal(store.events.db.prepare("SELECT count(*) AS total FROM work_index").get()?.total, 1);
   await waitFor(() => plane.childTranscripts().some(transcript => transcript.includes("Noted the stage change.")));
+  await turn;
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].text.includes(secret), false, "dialogue reply leaked the turn secret");
+  assert.equal(posts[0].text.match(/\[LOCAL PATH\]/g)?.length, 4);
+  assert.doesNotMatch(posts[0].text, /private-outline\.md/);
 
   // 5. An automatic GitHub event (service identity) opens write work in the second repository.
-  const opened = await host.submitEvent({ eventKey: "sandbox-issue-opened", scopeId: `channel:${primaryChannel}`, repository: sandboxRepository,
-    target: null, text: "issues:opened on sandbox/field-lab", triggerKind: "automatic", serviceIdentity: f.primaryWorkflow.serviceIdentity });
-  assert.equal(opened, "submitted");
+  const secondEvent = { eventKey: "sandbox-issue-opened", scopeId: `channel:${sandboxChannel}`, repository: sandboxRepository,
+    target: null, text: "issues:opened on sandbox/field-lab", triggerKind: "automatic" as const, serviceIdentity: f.sandboxWorkflow.serviceIdentity };
+  assert.equal(await host.submitEvent({ ...secondEvent, serviceIdentity: f.primaryWorkflow.serviceIdentity }), "rejected_identity");
+  assert.equal(await host.submitEvent({ ...secondEvent, scopeId: `channel:${primaryChannel}` }), "rejected_identity");
+  assert.equal(await host.submitEvent({ ...secondEvent, scopeId: `channel:${sandboxChannel}`, repository,
+    serviceIdentity: f.primaryWorkflow.serviceIdentity }), "rejected_identity");
+  plane.add({ ...issueReachedReady(sandboxRepository, 23, eventTime, secondEvent.eventKey), sequence: 2, action: "opened" },
+    { kind: "issue", state: "open", title: "Lab ticket", labels: [], stage: "ready", closedAt: null, updatedAt: eventTime });
+  await plane.consume();
+  assert.deepEqual(plane.routes, [`${repository}:agent`, `${sandboxRepository}:agent`]);
   await waitFor(() => gateRequests.length === 1);
+  assert.deepEqual(workRows.all().map(work => [work.repository, work.discord_scope_id]),
+    [[repository, `channel:${primaryChannel}`], [sandboxRepository, `channel:${sandboxChannel}`]]);
   const gate = gateRequests[0].request;
   assert.equal(gate.payload.verbatimRequired.title, "Lab ticket");
   assert.equal(githubWrites.length, 0, "no GitHub write happens before the gate is answered");
@@ -440,12 +483,11 @@ export async function runIsolatedOnboarding(f: OnboardingFixture, decision: "app
 
   // 6. A terminal work can never be reopened by a late event (86c0a75f8d89 class).
   const work = store.getWorkIndex(works[0].work_id as string)!;
-  const stopped = await host.stopWork({ workId: work.workId, disposition: "handed_off", reason: "operator took over" });
-  assert.notEqual(stopped, "not_found");
+  await waitFor(() => lifecycleOf(work.workId) === "done");
   const late = await host.submitEvent({ eventKey: "late-event-after-terminal", scopeId: `channel:${primaryChannel}`, repository,
     target: "issue#12", text: "issues/edited on issue#12", triggerKind: "automatic", serviceIdentity: f.primaryWorkflow.serviceIdentity });
   assert.equal(late, "ignored_terminal");
-  assert.equal(store.getWorkIndex(work.workId)?.disposition, "handed_off");
+  assert.equal(lifecycleOf(work.workId), "done");
 
   // 7. The Web console rebuilds purely from committed v2 facts.
   const web = await startWebConsole({ stateDir: f.instance.stateDir, statePath: plane.statePath, host: "127.0.0.1", port: 0,
@@ -468,7 +510,7 @@ export async function runIsolatedOnboarding(f: OnboardingFixture, decision: "app
 
   assert.deepEqual(dialogueErrors, []);
   return { repositories: [repository, sandboxRepository], works: 2, routes: plane.routes, gates: 1, githubWrites: githubWrites.length,
-    decision, dialogueTurns: posts.length, automaticEvents: 1, snapshot: 200, sse: stream.status };
+    decision, dialogueTurns: posts.length, automaticEvents: plane.routes.length, snapshot: 200, sse: stream.status };
 }
 
 function parseLiveModel(model: string): LiveOnboardingModel {
@@ -499,18 +541,17 @@ export async function runLiveOnboarding(f: OnboardingFixture, liveModel: LiveOnb
   const plane = await createControlPlane(f, { now, secrets, githubFetch, responses: [], liveModel });
   const { dialogue, host, store, posts, dialogueErrors, gateRequests } = plane;
   const deadline = Date.now() + timeoutSeconds * 1000;
-  const input = (messageId: string, text: string) => ({ messageId, authorId: primaryApprover, text, guildId, parentChannelId: primaryChannel,
-    actualChannelId: primaryChannel, allowedRepos: [repository, sandboxRepository] });
-  const turn = async (messageId: string, repo: string) => {
+  const turn = async (messageId: string, repo: string, channel: string) => {
     const prior = posts.length;
-    await dialogue.accept(input(messageId, `Use start_work on ${repo} with capability read and target issue#12. Ask the child to read its AGENTS.md and summarize it in one sentence.`));
+    await dialogue.accept({ messageId, authorId: primaryApprover, guildId, parentChannelId: channel, actualChannelId: channel,
+      allowedRepos: [repo], text: `Use start_work on ${repo} with capability read and target issue#12. Ask the child to read its AGENTS.md and summarize it in one sentence.` });
     await waitFor(() => posts.length > prior, Math.max(1_000, deadline - Date.now()));
     const reply = posts[posts.length - 1]!.text;
     assert.ok(reply.trim().length > 0, "the live model produced an empty dialogue reply");
     assert.equal(reply.includes(secret), false, "dialogue reply leaked a configured secret");
     return reply;
   };
-  const replies = [await turn("801", repository), await turn("802", sandboxRepository)];
+  const replies = [await turn("801", repository, primaryChannel), await turn("802", sandboxRepository, sandboxChannel)];
   await waitFor(() => Number(store.events.db.prepare("SELECT count(*) AS total FROM work_index").get()?.total) >= 2, Math.max(1_000, deadline - Date.now()));
   const works = store.events.db.prepare("SELECT work_id, repository, disposition FROM work_index").all() as { work_id: string; repository: string; disposition: string | null }[];
   assert.deepEqual([...new Set(works.map(work => work.repository))].sort(), [repository, sandboxRepository].sort(), "both repositories own committed work");
@@ -519,7 +560,7 @@ export async function runLiveOnboarding(f: OnboardingFixture, liveModel: LiveOnb
   for (const transcript of transcripts) assert.equal(transcript.includes(secret), false, "child transcript leaked a configured secret");
   assert.deepEqual(gateRequests, []);
   // A terminal work ignores a late event (86c0a75f8d89 class), independent of how the model phrased its work.
-  const first = works[0]!;
+  const first = works.find(work => work.repository === repository)!;
   const stopped = await host.stopWork({ workId: first.work_id, disposition: "handed_off", reason: "operator took over" });
   assert.notEqual(stopped, "not_found");
   const late = await host.submitEvent({ eventKey: "late-event-after-terminal", scopeId: `channel:${primaryChannel}`, repository: first.repository,

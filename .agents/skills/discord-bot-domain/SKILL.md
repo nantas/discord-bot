@@ -42,8 +42,8 @@ description: Discord Bot 仓库的任务绑定、权限门禁和验收入口。�
 
 | 改动路径或交付动作 | 必跑门禁 |
 | --- | --- |
-| `prompts/*.md`、`durable_runner*.ts`、`durable_callbacks.ts`、`durable_runtime.ts`、`native_config.ts` | L1 + 对应的 L2 真实 `pi` 场景。 |
-| `issue_contract.ts`、`event_router.ts`、`dialogue_dispatch.ts`、`config/workflows/*.json` | L1（含 `issue_contract_diff.test.ts`）+ 受影响工作流的 L2 场景。 |
+| `prompts/*.md`、`durable_runner*.ts`、`durable_runtime.ts`、`native_config.ts`、`discord_dialogue.ts`、`project_agent.ts`、`semantic_tool_host.ts`、`workflow_onboarding_runner.ts`、`live_review_e2e.ts` | L1 + 对应的 L2 真实 `pi` 场景。 |
+| `issue_contract.ts`、`event_router.ts`、`event_bus.ts`、`config/workflows/*.json` | L1（含 `issue_contract_diff.test.ts`）+ 受影响工作流的 L2 场景。 |
 | `web/` 或 Web 读模型及投影文件 `durable_store.ts`、`event_store.ts`、`discord_dialogue.ts` | 同步 `verify-web-console` 夹具、特征图和 Doctor 指纹，完成 L3 真实 Chrome 全量验收。`npm run check` 核对地图与指纹清单。 |
 | 部署、运维脚本变更或准备交付真人测试 | L4 `rollout --expected-sha <sha>`、`health`、`audit` 和带预期的强对账 `observe`。 |
 

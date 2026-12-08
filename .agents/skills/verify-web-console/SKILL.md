@@ -77,6 +77,6 @@ Use the same `VERIFY_DIR` as Launch. Cleanup reads only the process receipt (`st
 ## Helpers
 
 - `scripts/verify-web-console` dispatches the four commands above. Run `.agents/skills/verify-web-console/scripts/verify-web-console --help` for the command list.
-- `scripts/serve-fixture.mjs` is the executable child invoked by Launch. Its invocation is `.agents/skills/verify-web-console/scripts/serve-fixture.mjs "$VERIFY_DIR"` with the private directory and lifecycle already managed by Launch. It seeds four transactions, delivery ACKs, leases, approvals, runner generations, three UTC hours, one Beijing-window dialogue bucket from `bucket_schedule.ts`, and the `fixture.json` manifest. Use Launch as the operator entry point.
+- `scripts/serve-fixture.mjs` is the executable child invoked by Launch. Its invocation is `.agents/skills/verify-web-console/scripts/serve-fixture.mjs "$VERIFY_DIR"` with the private directory and lifecycle already managed by Launch. It seeds committed v2 work, task, gate, transcript, and effect facts, event inbox rows, and the `fixture.json` manifest. Use Launch as the operator entry point.
 
 Use `/maintain-verification-skill` to update the map and journeys as the console changes.
