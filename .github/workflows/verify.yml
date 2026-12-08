@@ -8,9 +8,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,6 +24,8 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      - name: Harden Node bin directory permissions
+        run: chmod go-w "$(dirname "$(command -v node)")"
       - run: npm ci
       - run: npm run typecheck
       - run: npm run check

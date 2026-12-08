@@ -2,6 +2,8 @@
 
 ## 当前状态
 
+[#95](https://github.com/nantas/discord-bot/issues/95) 的 Verify 修复在分支 `fix/issue-95-ci-verify`：`.github/workflows/verify.yml` 跑在 `ubuntu-latest`，避免托管 macOS arm64 runner 长时间抢不到机器而被取消。全部 7 个 `live-issue-create` 合成测试在 Linux CI 与本机 macOS 都跑；真正调用 `/usr/bin/sandbox-exec` 的 macOS Seatbelt 测试仍只在本地 L1 运行。`live-issue-create` 通过沙箱工作树测试替身与宿主 `wt` 解耦。`runLiveScenario` 的 catch 对 AssertionError、LiveReviewError 和普通 Error 保留脱敏后的首行（超时或中断仍用固定文案，空原因回退为通用失败）。历史容器测试 `deploy/deploy.test.ts` 改由 `npm run test:legacy-deploy` 单独运行，不再进入默认 `npm test`。
+
 [#96](https://github.com/nantas/discord-bot/issues/96) 的 GitHub REST 限流与重试风暴修复已实现在分支 `fix/github-rest-cooldown`（代码 SHA `aa448e7`）：按 installation 共享且跨重启持久化 403/429 冷却，并为原生队列与审批对账增加持久有界退避与顺序屏障。冷上下文审查已 PASS；最终完整 L1（`npm run typecheck && npm run check && npm test`）为 1194/1194。两组 L2 目标 SHA 不同，证据不得混为一组：原目标 `dwbonk-design` `origin/dev` `3bb0e7da6fae3b3257715ca922a0bcd4f1dbac97` 下 `isolated`、`preflight`、`live-review`、`live-consult` 通过，`live-exec` 因模型回调缺少正整数 `generation` 返回 HTTP 400 失败；后续目标 `origin/dev` 漂移为 `fb49314f5594a7b3dc922f098bd0514417d479e9` 后，`live-exec` 重跑 4x200 通过且 `sandboxCleaned`，`live-issue-create` 的 approve 在第 4 次模型回调因 generation 400 失败，reject 未运行。L2 未全量通过；操作者已决定收敛范围并交付 PR，修复尚未部署。
 
 [#93](https://github.com/nantas/discord-bot/issues/93) 的 v2 多会话路线图已写入 [路线图](docs/ROADMAP.md)。范围包含 Leader 驱动的跨仓 `HumanGate` 透传协议，以及 `discord-bot` 自主运维与自愈 CI/CD。这两根支柱和 Wave 0 裁决尚未写入 #93。#93 当前正文只有支柱 1，评论数为 0。更新、评论 #93 以及创建 Wave 子票都需要明确的 D 类授权。其中，两根新增支柱、Wave 0 五项裁决和三项探针证据必须在 W1 开始前记入 #93（且失败探针须经修订并复验通过）；Wave 子票可在获授权后另行创建并回填。 [#92](https://github.com/nantas/discord-bot/issues/92) 是待 W0 F5 正式冻结的遗留协议债务。F5 写入 #93 前，不新增自定义回调协议功能，只做只读观察或经明确授权的紧急热修复。F5 生效后，自定义回调补丁正式冻结，直到 W2 替换该路径并由 W6 关闭 #92。

@@ -20,7 +20,7 @@
 - 目标或依赖变化时同步更新路线图。协议、权限或架构变化先在相关 Issue 记录决策，再同步更新架构文档和受影响的验收判据。
 - 通过 Worktrunk（`wt`）创建 `~/projects/worktrees/<repo>/<branch-sanitized>` 下的工作树，使用 `feat/<名称>` 或 `fix/<名称>` 分支。禁止改动主工作区中他人的未提交文件。按实现、独立审查、修复、复审顺序协作。完成本地验证与独立复审后，可推送工作分支并创建 PR 供人工审阅；门禁设在 PR 创建之后，未经明确授权禁止合并到 `main` 或向 `main` 直接推送。
 - 任何 `settings*.json` 都可能含密钥，禁止代理读取或输出其内容。测试、示例和联调记录使用自造假配置。凭据、个人访问令牌、认证文件及私有 transcript 均不得写入 Git、Issue 或日志。
-- 使用 Node.js 24、TypeScript 与 ESM。运行 `npm run typecheck` 和 `npm test`。新增测试文件须加入 `package.json` 的 `test` 脚本。SQLite schema 变更须向后兼容、迁移幂等，并补旧库升级测试。
+- 使用 Node.js 24、TypeScript 与 ESM。运行 `npm run typecheck` 和 `npm test`。新增活跃 `*.test.ts` 须加入 `package.json` 的 `scripts.test`；历史 `deploy/*.test.ts` 可登记在 `scripts.test` 或 `scripts["test:legacy-deploy"]`。SQLite schema 变更须向后兼容、迁移幂等，并补旧库升级测试。
 - 提示词只在 `prompts/*.md` 更新任务、风格和格式。固定护栏变更须通过代码审查。真实环境部署、迁移及正式凭据或配置变更须经明确授权。
 - 用户目标涉及将来可能重复执行的工作流时，完成任务后向用户确认是否添加 playbook，例如放在 `.agents/skills/discord-bot-domain/playbooks/`。
 
@@ -35,7 +35,7 @@ Lead 核实任务 PR 已合入后，以刚抓取的实际合入目标（如 `ori
 | 规则 | 执行检查 |
 | --- | --- |
 | 通过 `herdr_inventory.ts` 读取本机 Herdr 清单。 | `listLocalHerdrInventory` 和 `parseLocalHerdrInventory` 校验清单并排除跨机器地址。`npm run check` 检查其他源码中的直接调用和解析。 |
-| 在 `package.json` 的 `scripts.test` 登记每个 `*.test.ts`。 | `npm run check` 核对 Git 中的测试文件和测试命令。 |
+| 活跃 `*.test.ts` 登记在 `package.json` 的 `scripts.test`；历史 `deploy/*.test.ts` 可登记在 `scripts.test` 或 `scripts["test:legacy-deploy"]`。 | `npm run check` 同时核对两组测试命令与 Git 中的测试文件。 |
 | 用当前清单判定终端状态。 | 巡检回归测试覆盖 `absent`、`unknown` 及真实终端状态，账本状态标为上次观测。 |
 | Web 控制台的检查点与 Doctor 指纹跟随验证脚本同步。 | `npm run check` 逐项、有序比对 `verify-web-console` 五个旅程与 `features/*.md`，并核对 Doctor 记录的指纹文件。用户可见 UI 或投影改动同时更新夹具、地图和指纹。 |
 | 真实 `pi` 场景逐条前台串行，非回滚发布锁定批准的 SHA。 | `npm run check` 核对 `e2e-verify.mjs` 的四个 L2 命令及目标仓、ref、模型选项，以及 L4 `--expected-sha` 入口与守卫和共享运行器的排他 PID 锁。 |

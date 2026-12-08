@@ -79,6 +79,25 @@ test("the test registration guard names a missing path and accepts explicitly re
   assert.deepEqual(checkTestRegistration(paths, manifest('node --test root.test.ts "./scripts/new.test.ts"')), []);
 });
 
+test("historical deploy tests may live in test:legacy-deploy while active tests may not", () => {
+  const manifest = (scripts: Record<string, string>) => JSON.stringify({ scripts });
+  const legacy = "node --test deploy/deploy.test.ts";
+  assert.deepEqual(checkTestRegistration(["deploy/deploy.test.ts"], manifest({ "test:legacy-deploy": legacy })), []);
+  assert.deepEqual(checkTestRegistration(["deploy/deploy.test.ts"], manifest({ test: "node --test" })),
+    ['deploy/deploy.test.ts: Register this file in package.json scripts.test or scripts["test:legacy-deploy"].']);
+  assert.deepEqual(checkTestRegistration(["e2e_verify.test.ts"], manifest({ "test:legacy-deploy": "node --test e2e_verify.test.ts" })),
+    ["e2e_verify.test.ts: Register this file in package.json scripts.test."]);
+  for (const script of ["test", "test:legacy-deploy"] as const) {
+    for (const command of [
+      "node --test --test-name-pattern never-matches deploy/deploy.test.ts",
+      "node --test > deploy/deploy.test.ts",
+    ]) {
+      assert.deepEqual(checkTestRegistration(["deploy/deploy.test.ts"], manifest({ [script]: command })),
+        ['deploy/deploy.test.ts: Register this file in package.json scripts.test or scripts["test:legacy-deploy"].'], command);
+    }
+  }
+});
+
 test("the test registration guard ignores script comments and rejects shell control operators", () => {
   const paths = ["scripts/check_invariants.test.ts", "herdr_inventory.test.ts"];
   const manifest = (test: string) => JSON.stringify({ scripts: { test } });
