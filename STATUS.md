@@ -2,6 +2,8 @@
 
 ## 当前状态
 
+[#93](https://github.com/nantas/discord-bot/issues/93) 的 v2 多会话路线图已写入 [路线图](docs/ROADMAP.md)。范围包含 Leader 驱动的跨仓 `HumanGate` 透传协议，以及 `discord-bot` 自主运维与自愈 CI/CD。这两根支柱和 Wave 0 裁决尚未写入 #93。#93 当前正文只有支柱 1，评论数为 0。更新、评论 #93 以及创建 Wave 子票都需要明确的 D 类授权。其中，两根新增支柱、Wave 0 五项裁决和三项探针证据必须在 W1 开始前记入 #93（且失败探针须经修订并复验通过）；Wave 子票可在获授权后另行创建并回填。 [#92](https://github.com/nantas/discord-bot/issues/92) 是待 W0 F5 正式冻结的遗留协议债务。F5 写入 #93 前，不新增自定义回调协议功能，只做只读观察或经明确授权的紧急热修复。F5 生效后，自定义回调补丁正式冻结，直到 W2 替换该路径并由 W6 关闭 #92。
+
 [#77](https://github.com/nantas/discord-bot/issues/77) 的本仓验证改动由五个 PR 组成。PR #86 对齐 `verify-web-console` 的真实 Chrome 驱动、夹具与特征地图。PR #87 为发布锁定批准 SHA，并为 `observe` 增加强对账。PR #88 使用 `markdown-it` 收口工单契约并加入双仓差分测试。PR #89 提供真实 `pi` 隔离 E2E。本 PR 增加 L1–L4 按改动路由的门禁、`npm run check` 的结构检查及串行实跑剧本。`dwbonk-design` 的配套文档同步（U6）等待明确的 D 类跨仓写入授权。 [PR #86](https://github.com/nantas/discord-bot/pull/86) · [PR #87](https://github.com/nantas/discord-bot/pull/87) · [PR #88](https://github.com/nantas/discord-bot/pull/88) · [PR #89](https://github.com/nantas/discord-bot/pull/89) · [验证矩阵](.agents/skills/discord-bot-domain/SKILL.md#按改动路由的验证矩阵)
 
 [#81](https://github.com/nantas/discord-bot/issues/81) 的实现分支已提供 dist 发布、自检和回滚 CLI，控制台快照可核对运行进程的发布版本。等待获准将本机 LaunchAgent 迁移至 `/Volumes/Shuttle/projects/durable/discord-bot-dist`，并核对新 PID、发布 SHA、日志、快照和 SSE。 [迁移步骤](docs/native-runtime.md#从开发-checkout-迁移)
@@ -61,6 +63,8 @@ PR #36 修复新建 Issue 连续收到 `issues/status_changed`、`opened` 和 `l
 | 核心依赖 | `@earendil-works/pi-durable` 1.6.1、`discord.js` 14.28.1 |
 
 ## 接手指南
+
+- [#93](https://github.com/nantas/discord-bot/issues/93) 的 v2 多会话路线图已记入 [路线图](docs/ROADMAP.md)，包含 Leader 跨仓 `HumanGate` 协议和自主运维 CI/CD。新会话从 Wave 0 的 `F-Arbitration` 与实证探针接手。支柱 2、支柱 3 和 W0 裁决还没有写入 #93，写入前要明确的 D 类授权。 [#92](https://github.com/nantas/discord-bot/issues/92) 在 F5 写入 #93 前只做只读观察或经明确授权的紧急热修复，F5 生效后才正式冻结自定义回调补丁。
 
 1. #6 已验证启动前远端基线自动同步，并通过 `dwbonk-design#202` 真实端到端事务闭环。新建 Issue 重复触发修复的本地回归覆盖两种投递顺序、Stage 迁移和待决审批失效。 [实机工单 #202](https://github.com/hardpixel-games/dwbonk-design/issues/202) · [#6 `dwbonk-design` 接入与端到端验收](https://github.com/nantas/discord-bot/issues/6) · [伴随工单 #198](https://github.com/hardpixel-games/dwbonk-design/issues/198) · [仓内入口](.agents/skills/discord-bot-domain/SKILL.md)
 2. [#11 测试仓验证](https://github.com/nantas/discord-bot/issues/11) 已关闭；实机观察到的两项非阻塞备注——跨海 Webhook 超时兜底，以及 `Discord 审批回复失败` 的处理和无敏诊断——已随 PR #28 合入 `main`。 [实机验收证据](https://github.com/nantas/discord-bot/issues/11#issuecomment-7318507703)

@@ -1,14 +1,289 @@
 # Durable Agent 控制面路线图
 
-目标是在一台 macOS Aqua 主机上完成 `dwbonk-design` 的真实端到端事务闭环，再以同一协议和声明式配置接入其他工作仓。阿里云边缘负责接收 GitHub 事件，Discord 提供交互和审批，本机 Web 提供完整观察，受信工作仓负责实际执行、独立审查与收尾。 [系统架构](architecture/system-architecture.md)
+本文是 [Issue #93](https://github.com/nantas/discord-bot/issues/93) 的仓内多会话实施路线图，基线为 `main` `251d62d`。v2 用一个单写者 Pi Durable 控制面替换自定义多仓事务协议，并加上 Leader 驱动的跨仓人审门禁和本仓自主运维。GitHub Issues 仍是工作票真源。本文记录目标、依赖、路径和可证伪验收判据。创建、编辑或评论 GitHub Issue，包括更新或评论 #93，以及创建 Wave 子票，都要明确的 D 类授权。未获授权时，不把本文、支柱 2 或支柱 3 写成已经同步进 #93。子票在 D 类授权后创建，并回填到下方总览表。 [GitHub Issues](https://github.com/nantas/discord-bot/issues) · [当前状态](../STATUS.md)
 
-非目标包括复建旧 Grok Bot 外环、容器或 Tailscale 运行链路、托管仓库工作区、在云端执行业务决策，以及替人合并、发布或作体验验收。初始 Discord 呈现采用按天或主频道模式。
+本仓 TypeScript 模块位于仓库根目录。不存在 `src/`。
 
-GitHub Issues 是具体任务票的唯一真源。工作项分为**功能开发主线（Waves 1–5）**和**独立并行的运维部署与测试仓验证线（[#11](https://github.com/nantas/discord-bot/issues/11)）**，下文记录目标、依赖、路径和验收判据；工作记录、分派和证据写入 Issue。 [GitHub Issues](https://github.com/nantas/discord-bot/issues) · [当前状态](../STATUS.md)
+## 目标与三大支柱（Issue #93）
 
-Discord 通知呈现由对象标题、通用 Handoff v1.1 和持久审批收据驱动。验收覆盖旧库升级、分级静音、卡片合并、原生 Modal 与按优先级展示的 `/inbox`。 [#37](https://github.com/nantas/discord-bot/issues/37)
+### 支柱 1（Pi Durable 原生控制面）
 
-## 工作项依赖
+控制面是单写者 Pi Durable 架构。每个 Discord 可见范围有一个长期 `Scope Conversation`。每项工作有一个 `Work Anchor Task`。执行落在独立的 `Work Child Conversation`，自带 cwd、worktree、仓内指令和最小工具集。普通本地 Pi 或 Herdr 进程不继承 checkpoint、重放和取消语义，只通过显式适配器协作。
+
+提示只有一套角色渲染模板。模板按固定护栏、可见仓库与能力、仓内职责、活跃工作引用和回答风格渲染。Discord 操作者、消息 ID、回复目标和权限证据放在入站记录，不写入会击穿缓存的系统提示。目标仓不再维护 `bot-protocol.md`。基线 SHA 即仓内指令版本，不再做 `protocolRevision` 握手。
+
+语义工具固定为 8 个。
+
+| 工具 | 用途 |
+| --- | --- |
+| `inspect` | 查询 GitHub、工作历史、本机终端、worktree 和服务健康 |
+| `start_work` | 用 repo、objective、可选 target 与 capability 创建后台工作 |
+| `send_work` | 把补充、纠偏和审查反馈送入原 child |
+| `follow_up` | 用持久 task 等待时间或对象事件 |
+| `stop_work` | 以 `stopped` 或 `handed_off` 结束 Bot 所有权 |
+| `apply_change` | 由 child 请求建 Issue、建 PR、发审查或部署等外部写入 |
+| `ask_operator` | child 驻留在有类型的 signal 上，等待有权人回答 |
+| `collaborate_local` | 列举、启动、通知或停止已登记的本地 Agent |
+
+模型不再看见 generation、version、callback token、HTTP URL、ACK 或 requestId。宿主从真实 task 和提交上下文维护这些值。Scope 不开放裸 shell 或裸 `hc`。child 在第一次 submit 前从实际 `tools` 集合物理移除越权工具。`modelTools` 隐藏不算隔离。
+
+最小持久对象只有 `WorkIndex`、`Effects`、Relay 和通知 outbox。`WorkIndex` 保存 workId、仓库、目标、anchor 与 child 标识、Discord 映射和关闭处置。`Effects` 保存外部写入的意图、规范载荷摘要、批准和远端收据。运行、等待、睡眠和取消只读 Pi task graph。`WorkIndex` 不复制第二套 `running`、`parked` 或 `waiting-human` 生命周期。
+
+`stop_work` 把 `stopped` 和 `handed_off` 分成两种处置，并根治事务 `86c0a75f8d89`。`handed_off` 只产生一次终态，不创建恢复审批，不回收本地终端和 worktree。迟到审批和后续 GitHub 事件只能返回原终态。`stopped` 才进入 Bot 自有资源的异步清理。停止、中止、外部效果对账和 worktree 回收是不同提交。
+
+依赖从 `@earendil-works/pi-durable`、`@earendil-works/pi-ai` 和 `@earendil-works/chord` 的 `1.6.1` 升到 `1.8.0`。核心原语在 `1.6.1` 已存在。升级取 observer 泄漏和 SQLite `BOUND_LIMIT` 修复。SQLite schema v3 索引迁移是单向的。实施前备份，并验证旧库升级与回退保护。未发布 `main` 上的 codemode `api()` 和 `discoveryCatalog()` 不是本方案依赖。本机 CLI `pi 1.8.0` 与 npm 包 `pi-durable@1.6.1` 不是同一事实。
+
+cwd 不是文件系统沙箱。不可信执行必须有超出路径前缀的隔离。外部调用发出后、收据提交前若崩溃，先对账。无法判断的结果保持 `unknown`，禁止盲重发。模型回答、远端写入和 Discord 送达分别验收。Web 只读控制台只展示可从已提交记录重建的投影。旧账本保留只读历史，退役前由原 owner 逐笔对账。新旧控制面不得同时接管同一外部工作。
+
+### 支柱 2（Leader 驱动的跨仓编排与人审门禁）
+
+Discord Bot 控制面由 Leader 级模型驱动。现有 [控制面配置](../config/control-plane.json) 的 `runnerModel` 为 `magpie/group/leader`。Leader 读取仓库注册数据，了解可操作仓库，并唤起目标仓 Lead Agent 执行人类需求。
+
+`~/.config/orbitos/repo_registry.json` 当前只有顶层 `repos`。每条记录只有 `path`。没有 capability、description 或其他元数据。能力说明的真源由 Wave 0 裁定。本文不假设该文件已经带有能力字段。
+
+`HumanGate` v1 是控制面与目标仓之间的透传协议。它不调用、不镜像、也不依赖目标仓内部工作流、矩阵或 playbook。目标仓继续使用自己的 `AGENTS.md` 和领域包。
+
+信息分两类。
+
+| 类别 | 控制面可以做的事 | 例子 |
+| --- | --- | --- |
+| `bot_processable` | 归纳、查询和转述，不改变待决事实 | 进度汇报、跨仓综合、状态查询、与目标 Lead 的常规澄清 |
+| `verbatim_required` | 原样呈现，并由确定性代码绑定回送 | 待决选项、精确 diff、草案、PR、SHA、风险与不可逆影响、命令或契约载荷 |
+
+确定性代码负责 Discord 交互卡片、附件和 Web 深链。每个门禁绑定 `gateId`、`payloadHash` 和 `targetRef` 或 SHA。操作者回送的是驻留信号，不是模型自由改写后的文本。未识别门禁 fail-closed，原样透传，不能降级成 `bot_processable`。
+
+长载荷走附件或 Web 深链。短载荷走卡片。分流阈值在 Wave 0 裁定。门禁渲染不读取 `settings*.json`，日志不记录凭据、令牌或未脱敏正文。
+
+### 支柱 3（discord-bot 自主运维与自愈 CI/CD）
+
+`discord-bot` 本身注册为可操作仓库。控制面可以基于本仓上下文做运行态只读诊断，定位 Discord 交互问题。诊断面包括 `health`、`audit`、脱敏日志、Pi Durable task graph、`WorkIndex`、`Effects` 和 relay 状态。
+
+修复委派给隔离 worktree 内的 Leader 级代理。该代理执行改动命中的 L1 至 L3 验证和独立审查，然后开 PR。人工审阅并合入之前，不部署。
+
+合入后的发布仍走现有独立进程 deployer LaunchAgent。入口是 `scripts/self_deploy_helper.mjs`、`rollout --expected-sha` 和 `preRestartTypecheck`。流程是归档构建、切换重启、部署后 `health`、`audit` 和 `observe --strict`。失败自动回滚。部署超时后的回切验证有额外 45 秒。回执区分已回切但健康未确认、已回切且通过核验，以及没有回切记录。跨重启后向原频道回执。
+
+四条红线同时成立。
+
+1. 修复只发生在隔离 worktree。
+2. 不绕过独立审查和人工 PR 合入。
+3. deployer 与 Bot 进程隔离，Bot 不在自身进程内切换正在运行的 dist。
+4. 零密钥泄漏。诊断、日志、PR 和回执不写入凭据或私有 transcript。
+
+## 非目标与保留边界
+
+非目标如下。
+
+- 不把系统提示当作权限或安全边界。
+- 不假设普通 Pi 或 Herdr 进程自动继承 Pi Durable 的 checkpoint、重放或取消语义。
+- 不承诺 GitHub、Discord 或本地外部进程具有天然 exactly-once 副作用。
+- 不用一个大会话直接操作所有仓库。每项工作保持独立上下文、工具和停止边界。
+- 不复建旧 Grok Bot 外环、容器或 Tailscale 运行链路，也不在云端执行业务决策。
+- 不替人合并、发布或作体验验收。真实发布、启停和账本写入仍要 E 类授权。
+- 不在目标仓实现 Bot 协议镜像，也不为每个仓写控制面条件分支。
+
+删除或退出标准路径的根模块如下。删除完成于 Wave 6。此前只引入替换路径，避免半删除。
+
+| 退出项 | 根目录落点 |
+| --- | --- |
+| 小时和自然窗口 Bucket | `bucket_schedule.ts`、`dialogue_bucket.ts`、`bucket_entries.ts` 及对应测试 |
+| type 与 stage 矩阵 | `event_router.ts`，以及 `config/workflows/*.json` 的 `issue.matrix` |
+| Dispatch Envelope | `dialogue_dispatch.ts` |
+| 模型手写 HTTP 回调 | `durable_callbacks.ts`、`durable_runner.ts`、`durable_runner_child.ts` |
+| generation、version 和租约心跳副本 | `durable_lifecycle.ts`、`durable_store.ts`、`event_store.ts` |
+| `runner_unclosed_turn` 作为内部 child 完成判断 | `live_review_e2e.ts` 及 runner 完成判断 |
+| 强制 `Handoff` 信封 | `durable_handoff.ts`、`durable_notice.ts` 和 `prompts/` 交接模板 |
+| 目标仓 `bot-protocol.md` 镜像 | `bot_protocol.ts`，以及工作流字段 `botProtocolPath` |
+| 第二套 Active Ledger 运行态 | `durable_store.ts` 中的运行态副本。Web 改为可重建投影 |
+
+保留项不因简化而删除。
+
+| 保留能力 | 根目录或子目录 |
+| --- | --- |
+| Relay、验签和去重 | `event_relay.ts`、`relay/` |
+| 审批双入口 | `discord_mention.ts` 及相关审批路径 |
+| 脱敏 | `path_redaction.ts`、`human_text_guard.ts` |
+| 受信 worktree | `durable_worktree.ts` |
+| 独立 dist 与自部署 | `self_deploy.ts`、`deployment_paths.ts`、`runtime_release.ts`、`scripts/self_deploy_helper.mjs` |
+| 外部效果收据、执行与审查身份隔离 | `Effects` 及现有身份配置。两套 App 身份保持不同 |
+| 独立复审 | 可改成原生子会话，但不能取消复审本身 |
+| 只读 GitHub 与入口 | `discord_bot.ts`、`github_rest.ts`、`github_ask_tools.ts`、`native_github.ts` |
+| 配置加载 | `bot_settings.ts`、`native_config.ts`、`check_settings.ts` |
+| 收件与播报兼容 | `event_bus.ts`、`event_github.ts`、`project_agent.ts`、`project_channels.ts`、`project_feed.ts`、`project_poll.ts` |
+| 总账检索、清单和锁 | `ledger_search.ts`、`herdr_inventory.ts`、`pid_lock.ts` |
+| 只读控制台 | `web/` |
+| 契约头 | `issue_contract.ts`。目标仓协议解析器退出后，只保留仍然需要的工单契约 |
+
+## 多 Session 工作项依赖
+
+风险前置，先裁定再改持久化和权限边界。Wave 1 完成后，Wave 2 与 Wave 3 并行。二者都完成后，Wave 4a、Wave 4b 和 Wave 5 并行。Wave 6 最后清退旧协议。
+
+```mermaid
+flowchart TD
+  W0[W0 架构裁定与探针] --> W1[W1 升级与隔离底座]
+  W1 --> W2[W2 单写者控制面]
+  W1 --> W3[W3 跨仓编排与 HumanGate]
+  W2 --> W4a[W4a 本地协作适配器]
+  W3 --> W4a
+  W2 --> W4b[W4b Web 可重建投影]
+  W3 --> W4b
+  W2 --> W5[W5 自主运维 CI/CD]
+  W3 --> W5
+  W4a --> W6[W6 遗留清退与双仓验收]
+  W4b --> W6
+  W5 --> W6
+```
+
+### 总览
+
+| Wave | 目标 | 前置依赖 | 并行策略 | 涉及根目录文件或子目录 | 必跑门禁 | 关联 Issue |
+| --- | --- | --- | --- | --- | --- | --- |
+| W0 | 裁定五项架构缺口，并用三项临时目录探针证伪高风险假设 | 本路线图 PR 已合入 `main`，或经操作者指定为基线分支。#93 保持 OPEN | 串行门禁。支柱 2、支柱 3 和 W0 裁决尚未写入 #93。获得 D 类授权并写入 #93 之前不开始 W1。任一探针失败时，W1 继续阻塞，直到根因消除，或 #93 修订裁决并经探针复验 | 只读现有架构文档。裁定后再改 `docs/architecture/`。不改生产状态目录 | 裁定 PR 跑 L1。探针证据在 D 类授权后写入 #93，不替代 L1 | [#93](https://github.com/nantas/discord-bot/issues/93)。子票待建票（D类授权后回填） |
+| W1 | 升级 Pi Durable `1.8.0`，落地 `WorkIndex` 与 `Effects`，并完成物理裁剪和沙箱隔离原语 | W0 五项裁定和三项探针记录已经 D 类授权写入 #93，且失败探针已复验通过 | 串行。其后的 W2 与 W3 才可并行，且两者文件集不相交 | `package.json`、`package-lock.json`、`durable_store.ts`、`event_store.ts`、`durable_lifecycle.ts`、`durable_runtime.ts`、`durable_worktree.ts`、`pid_lock.ts`、`path_redaction.ts` 及对应测试 | L1。含备份、迁移、原生 SQL 字段预期和回退保护。改 runner 或 runtime 时加对应 L2 | [#93](https://github.com/nantas/discord-bot/issues/93)。子票待建票（D类授权后回填） |
+| W2 | 单写者语义工具、事件过滤触发和 `stop_work` 终态 | W1 | 与 W3 并行且文件不重叠。W2 独占 `config/workflows/*.json`。不删除后续 Wave 仍可能读取的旧投影文件。若 F1 把能力字段放进该配置，该改动排在 W2 合入之后 | `discord_bot.ts`、`project_agent.ts`、`event_router.ts`、`event_bus.ts`、`dialogue_dispatch.ts`、`durable_runner.ts`、`durable_runner_child.ts`、`durable_callbacks.ts`、`durable_handoff.ts`、`prompts/`、`config/workflows/*.json` | L1 加受影响的 L2。L2 覆盖四个崩溃窗口。`live-*` 前台串行 | [#93](https://github.com/nantas/discord-bot/issues/93)、[#92](https://github.com/nantas/discord-bot/issues/92)。子票待建票（D类授权后回填） |
+| W3 | Leader 跨仓唤起、仓库能力发现和 `HumanGate` v1 | W1，且 F1、F2、F3 已经 D 类授权写入 #93 | 与 W2 并行且文件不重叠。W3 独占 `durable_discord.ts`。只消费 W0 冻结的类型接口，不改 W2 文件。不改 `config/workflows/*.json` | `discord_mention.ts`、`discord_publish.ts`、`discord_reply.ts`、`durable_discord.ts`、`durable_notice.ts`、`human_text_guard.ts`，以及 W0 命名的新根模块 | L1 加受影响工作流的 L2。卡片与哈希用确定性夹具断言 | [#93](https://github.com/nantas/discord-bot/issues/93)、[#49](https://github.com/nantas/discord-bot/issues/49)、[#76](https://github.com/nantas/discord-bot/issues/76)。子票待建票（D类授权后回填） |
+| W4a | `collaborate_local` 适配已登记的本地 Agent | W2 与 W3 | 与 W4b、W5 并行 | `herdr_inventory.ts`、`project_agent.ts`、`durable_runner.ts`，以及 W0 命名的适配模块 | L1 加对应 L2 | [#93](https://github.com/nantas/discord-bot/issues/93)、[#76](https://github.com/nantas/discord-bot/issues/76)。子票待建票（D类授权后回填） |
+| W4b | Web 只读控制台改为可重建投影 | W2 与 W3 | 与 W4a、W5 并行。不删除旧 Bucket 文件 | `web/`、`durable_store.ts`，以及仍被控制台读取的投影路径 | L1 加 L3。同步夹具、特征地图和 Doctor 指纹 | [#93](https://github.com/nantas/discord-bot/issues/93)、[#5](https://github.com/nantas/discord-bot/issues/5)。子票待建票（D类授权后回填） |
+| W5 | 本仓自主运维诊断、隔离修复、人审 PR 和自愈发布 | W2 与 W3，且 F4 已写入 #93 | 与 W4a、W4b 并行。无 E 类授权时只做发布计划，不 `--apply` | `self_deploy.ts`、`deployment_paths.ts`、`runtime_release.ts`、`native_config.ts`、`scripts/self_deploy_helper.mjs`、`docs/native-runtime.md`，以及验证脚本中的 rollout 入口 | 代码 PR 跑 L1。部署脚本或真人测试准备跑 L4 计划与强对账。修复委托本身按命中路径跑 L1 至 L3 | [#93](https://github.com/nantas/discord-bot/issues/93)。子票待建票（D类授权后回填） |
+| W6 | 清退遗留协议、双仓纯配置接入，并退役旧账本 | W4a、W4b、W5 | 串行收口 | 删除 Bucket 三文件及测试，退出 `bot_protocol.ts` 与 `botProtocolPath`，收掉强制 Handoff 和运行态 Active Ledger。按需保留 `issue_contract.ts` | L1、L2 和 L3 的并集。准备真人测试前加 L4 | [#93](https://github.com/nantas/discord-bot/issues/93)、[#6](https://github.com/nantas/discord-bot/issues/6)、[#77](https://github.com/nantas/discord-bot/issues/77)、[#92](https://github.com/nantas/discord-bot/issues/92)。子票待建票（D类授权后回填） |
+
+## 分 Wave 详细规格
+
+### W0（架构裁定与高风险探针）
+
+**进入条件。** 本路线图 PR 已合入 `main`，或经操作者指定为基线分支。#93 保持 OPEN。没有未记录的第二套路线图。
+
+**交付边界。** 只裁定下列五项，并完成三项临时目录探针。先用 `/arena` 和 `/architect` 收敛。把裁决写入 #93 本身就是编辑或评论 Issue，必须先有明确的 D 类授权。授权下的裁决写入 #93 之后，才更新 `docs/architecture/`。当前 #93 正文只有支柱 1，评论数为 0。支柱 2、支柱 3 和本路线图尚未同步进该 Issue。W0 不改运行时代码，不读 `settings*.json`，不触碰生产 `stateDir`。
+
+五项 `F-Arbitration` 如下。
+
+1. **F1 仓库能力元数据真源。** 裁定能力说明放在 `repo_registry.json`、`config/workflows/*.json`，还是单独的只读目录。当前注册表只有 `path`。未裁定前，实现不得发明 capability 字段并当作已存在事实。若裁定把字段放进 `config/workflows/*.json`，该文件仍只由 W2 写入。能力字段的配置改动排在 W2 合入之后，不进入与 W2 并行的 W3。
+2. **F2 目标仓 Lead Agent 运行形态。** 裁定目标仓执行体是 Pi Durable child、已登记的对等 root Lead，还是二者分工。#76 的对等联调不是默认运行时形态。`hc_subagent` 不能用来冒充对等 root Lead。
+3. **F3 `HumanGate` v1 透传与长载荷分流契约。** 裁定 `gateId`、`payloadHash`、`targetRef` 或 SHA 的规范字段，卡片、附件和 Web 深链的分流阈值，以及未识别门禁的 fail-closed 原文格式。
+4. **F4 自主运维合入后的部署触发策略。** 裁定人工合入后由原频道显式确认、沿用五分钟 `/deploy` 确认，还是由合入事件进入现有 deployer。三种选择都不得绕过独立审查、人工 PR 合入和进程隔离。
+5. **F5 遗留事务退役与 #92 停修边界。** 裁定旧账本逐笔对账的负责人和新旧控制面互斥接管规则。#92 是遗留协议债务，正式冻结挂在本项裁决下。裁决写入 #93 之前，不新增自定义回调协议功能，只做只读观察或经明确授权的紧急热修复。裁决写入 #93 之后，自定义回调补丁正式冻结，直到 W2 替换该路径并由 W6 关闭 #92。
+
+三项一次性探针都在临时目录运行。通过或失败都要在获得 D 类授权后记入 #93。探针不是生产迁移，也不是 `live-*`。任一探针失败时，W1 保持阻塞，直到根因消除，或 #93 上的裁决被修订并由同一探针复验通过。
+
+1. **SQLite v3 升级回退探针。** 用合成旧库或生产库副本验证 `pi-durable@1.8.0` 能完成 schema v3 升级。回退路径必须拒绝把已迁移库写回旧格式，或拒绝用旧二进制打开已迁移库。失败条件是升级后数据丢失、可静默降级，或探针写到了生产状态目录。
+2. **嵌套 `executeTool` 与 `../` 沙箱探针。** 只读 child 在第一次 submit 前物理移除写工具。嵌套 `executeTool` 不能调用已移除工具。`../` 不能读出隔离根。失败条件是任一路径读到隔离根之外，或调用到已移除工具。提示词禁止不算通过。
+3. **`HumanGate` park 与 `handed_off` 竞态探针。** 构造 parked `ask_operator`，同时提交 `stop_work` 的 `handed_off`。park 不得被当成 `SubmissionSettled`。终态提交后，迟到信号不能复活工作，也不能创建恢复审批。失败条件是账本回到 `waiting-human`，或本地终端被控制面回收。
+
+**验收判据。** 获得 D 类授权后，#93 有五条可引用的裁决和三条探针证据。这些记录现在还不在 #93 上。任一裁决缺失，或任一探针仍失败且未按上文复验时，W1 不得开始。架构文档与 #93 冲突时，以 #93 的最新裁决为准，并在同一 PR 改正文档。
+
+**验证命令。** 文档 PR 在仓库根执行 `npm run typecheck && npm run check && npm test`。探针命令在获得 D 类授权后写入 #93 时必须包含临时目录、包版本、退出码和是否触碰生产库。禁止并发 `live-*`。
+
+### W1（Pi Durable 1.8.0、持久化底座与隔离原语）
+
+**进入条件。** W0 五项裁决和三项探针已经 D 类授权记入 #93，且失败探针已按裁决复验通过。生产库已有备份方案。升级 PR 不与 W2 或 W3 的行为改动混在同一分支。
+
+**交付边界。** 升级三份 `@earendil-works` 依赖到 `1.8.0`。加入 schema v3 单向迁移保护、`WorkIndex` 和 `Effects` 的最小读写。提供 child 工具物理裁剪和超出 cwd 的隔离原语。不在本 Wave 切换 Discord 入口，不删除 Bucket 和回调。
+
+**验收判据。** 旧库升级测试从升级前备份出发，迁移后可读，再次启动不重复迁移。同一套测试核对原生 SQL 字段预期，包括迁移后的表、列和索引与 `1.8.0` schema v3 一致，且回退保护仍拒绝旧格式写回。已迁移库被旧格式写入时失败关闭。只读 child 的嵌套工具调用和 `../` 探针在仓库测试中复现 W0 的失败条件并转为断言。持久化崩溃窗口测试覆盖外部调用已发出但收据未提交的情况，结果保持 `unknown` 而不是第二条外部对象。
+
+**验证命令。** `npm run typecheck && npm run check && npm test`。若改动命中 `durable_runtime.ts` 或 runner，再按领域包前台串行运行对应 `live-*`。记录目标仓 SHA、模型和沙箱清理结果。
+
+### W2（单写者控制面、语义工具与事件触发）
+
+**进入条件。** W1 的 `WorkIndex`、`Effects` 和隔离原语已合入。F5 已经 D 类授权写入 #93，自定义回调补丁已正式冻结。
+
+**交付边界。** 实现 8 个语义工具里除 `collaborate_local` 以外的宿主路径，并向外暴露 W0 冻结的类型接口。W3 只消费该接口，不改本 Wave 的文件。`collaborate_local` 的工具名可以占位，但行为留到 W4a。事件配置只由本 Wave 改 `config/workflows/*.json`，只表达 `notice` 或 `agent`，不再表达 EXEC、CONSULT 或 REVIEW 矩阵。`notice` 进入 outbox 且不唤醒模型。`agent` 以稳定事件键提交给 scope。已有工作的更新直达原 child。自动触发使用配置里的服务身份，不借用最近一位 Discord 用户的权限。
+
+`apply_change` 和 `beforeTool` 在实际外部写入前复核操作者、目标、对象版本、草案或 SHA，以及目标仓当前授权，例如 `stage=ready`。授权已撤销时拒绝写入。`stop_work` 实现 `stopped` 与 `handed_off`。同一工作键上，`stop_work` 与出站发送串行裁决。已经越过发送边界的操作只回查，不得声称已经取消。回执只引用已提交事实。标准路径上模型不可见 generation、version、callback token 和 ACK。本 Wave 不改 `durable_discord.ts`。
+
+**验收判据。** 同一 scope 可以查询、委托、追问和停止。重复、乱序和迟到事件不重复派工，也不复活已关闭工作。自动事件的外部写入使用服务身份。用上一位 Discord 用户权限发出的写入算失败。撤销授权、错误的对象版本、草案或 SHA 后，`apply_change` 被拒绝。复测 `86c0a75f8d89` 的语义时只有一次 `handed_off`，没有恢复审批，本地终端和 worktree 仍归操作者。内部 child 不再产生 `runner_unclosed_turn` 或 `generation must be a positive integer`。parked child 不被记成已结算。私有线程按实际可见范围隔离。私有线程历史不进入更宽可见范围的频道上下文。在审批、GitHub 写入、结果回报和 Discord 发送这四个边界的前后分别终止进程后，恢复结果没有重复的外部对象，无法判断的结果保持为明确的 `unknown`。同一工作键上并发的停止和发送只产生一次裁决。已越过发送边界时，回执是对账结果，不是已取消。
+
+**验证命令。** L1 全量命令。L2 前台串行覆盖查询、咨询、实施、审查、建单批准与拒绝、自动跟进、停止和本地接管。L2 还要在审批、GitHub 写入、结果回报和 Discord 发送每个边界的前后终止进程，并核对零重复外部对象和明确保留的 `unknown`。每条 `live-*` 退出后才能启动下一条。排他 PID 锁阻断并发。
+
+### W3（Leader 跨仓编排、仓库能力发现与 HumanGate v1）
+
+**进入条件。** F1、F2 和 F3 已写入 #93。W1 已提供可引用的 workId 和 effect 标识。不依赖 W2 的全部工具落地，但不得私自定义第二套工具名。
+
+**交付边界。** Leader 按裁定后的能力真源选择仓库，并按 F2 唤起目标仓 Lead。确定性的 `HumanGate` v1 卡片、附件和回送只写在 `durable_discord.ts` 以及 W0 命名的新根模块。W3 不改 W2 的运行时、工具宿主或 `config/workflows/*.json`。`bot_processable` 可以综合。`verbatim_required` 必须原样呈现并绑定 `gateId`、`payloadHash` 和目标 ref 或 SHA。未识别类型原样透传。协议不读取目标仓 playbook，也不要求目标仓新增 `bot-protocol.md`。
+
+**验收判据。** 固定夹具覆盖待决选项、精确 diff、SHA、风险句和命令载荷。这些字段在渲染前后字节级一致，`payloadHash` 不匹配时拒绝回送。未识别门禁不能被模型改写成进度摘要。第二个仓库的样本只通过配置和该仓已有 `AGENTS.md` 完成一次门禁往返。目标仓内部工作流名称不出现在控制面分支里。
+
+**验证命令。** `npm run typecheck && npm run check && npm test`。受影响工作流追加对应 L2，仍前台串行。门禁测试使用自造载荷和沙箱身份。
+
+### W4a（collaborate_local 本地代理适配器）
+
+**进入条件。** W2 已有语义工具宿主。W3 已冻结跨仓身份，本地适配器不再解释 `HumanGate` 载荷。
+
+**交付边界。** 实现 `collaborate_local` 的列举、启动、通知和停止。只操作已登记的本地 Agent。`handed_off` 之后，适配器不得停止或回收操作者留下的终端和 worktree。对等 root Lead 的发现走现有清单，不把 `hc_subagent` 当作跨仓 Lead 通道。
+
+**验收判据。** 未登记目标启动失败。`handed_off` 后的停止调用返回原终态且外部终端仍在。适配器崩溃后重放不产生第二次启动。本地进程不继承 Durable checkpoint 的说法在测试里被固定成显式边界，而不是隐含成功。
+
+**验证命令。** L1。涉及 runner 或提示词时追加一条前台 `live-*`。不与其他 `live-*` 并行。
+
+### W4b（Web 控制台原生可重建投影）
+
+**进入条件。** W2 的提交事实足以重建工作、等待、效果和终态。W3 的门禁回送已经有稳定标识。
+
+**交付边界。** `web/` 改为只读投影。投影可从 Pi task graph、`WorkIndex`、`Effects`、Relay 和 outbox 重建。页面仍无写入和中止接口。旧 Bucket 文件可以仍被旧路径引用，但新投影不得把 Active Ledger 运行态当作第二真源。用户可见变化同步 `verify-web-console` 的夹具、特征地图和 Doctor 指纹。
+
+**验收判据。** 删除派生索引后，控制台能从已提交记录重建同一组工作、等待、效果和终态。SSE 断线不影响执行，重连只看到已提交状态。外部正文按纯文本渲染。指纹或地图与脚本不一致时 `npm run check` 失败。
+
+**验证命令。** L1。然后依次运行 `.agents/skills/verify-web-console/scripts/verify-web-console` 的 `launch`、`doctor`、`drive --feature all` 和 `cleanup`。失败后仍执行 `cleanup`。
+
+### W5（discord-bot 自主运维与自愈 CI/CD）
+
+**进入条件。** F4 已写入 #93。W2 提供本仓工作的停止和效果边界。W3 提供人审门禁，使部署确认不会被模型改写。
+
+**交付边界。** 把本仓登记为可操作仓库。只读诊断覆盖 `health`、`audit`、脱敏日志、task graph、`WorkIndex`、`Effects` 和 relay。修复代理只在隔离 worktree 工作，跑命中的 L1 至 L3 和独立审查并开 PR。合入后的切换仍由独立 deployer LaunchAgent 执行 `scripts/self_deploy_helper.mjs`。发布使用 `rollout --expected-sha`，并遵守 `preRestartTypecheck`。失败回滚包含 45 秒回滚核验和原频道回执。
+
+本 Wave 不实现自动合并，不把 Bot 进程变成 deployer，不在日志中打印密钥。
+
+**验收判据。** 诊断输出可定位一类 Discord 交互失败且不含密钥。修复 PR 来自隔离 worktree，并带独立审查证据。未合入的 SHA 不能进入 `rollout --apply`。计划预览省略或写错 `--expected-sha` 时非零退出。模拟切换失败时出现自动回滚。超时回执能区分健康已确认、健康未确认和没有回切记录。重启后原频道能看到同一部署回执。
+
+**验证命令。** 代码改动跑 L1。部署脚本改动至少跑不含 `--apply` 的 `rollout --expected-sha <sha>` 计划预览，以及 `health` 和 `audit`。准备真人测试前，在 E 类授权下用同一完整 SHA 执行 `rollout --apply --expected-sha <sha>`，再跑 `observe --expect-* --strict`。无授权时把 L4 `--apply` 记为未运行，不把它写成通过。
+
+### W6（遗留协议清退、双仓纯配置接入与旧账本退役）
+
+**进入条件。** W4a、W4b 和 W5 已合入。F5 的退役负责人和互斥接管规则已执行。#92 没有新的回调补丁待合入。
+
+**交付边界。** 删除 Bucket 三模块和标准路径上的矩阵、Dispatch Envelope、模型 HTTP 回调、强制 Handoff、`bot_protocol.ts` 与 `botProtocolPath`。运行态 Active Ledger 退出。旧账本改为只读历史。新旧控制面交接期间，同一外部工作只有一个 owner。
+
+用 `dwbonk-design` 和第二个测试仓证明纯配置接入。第二个仓不需要 `bot-protocol.md`、控制面逐仓分支或双仓协议解析器。
+
+**验收判据。** 仓库搜索在标准路径上找不到模型可见的 generation、version、callback token 或 ACK 合同。`86c0a75f8d89` 类迟到事件不能打开旧工作。第二个仓的接入 diff 只有受信配置和该仓已有指令。Web 投影在旧文件删除后仍可重建。旧库只读查询仍成功，写入旧运行态失败。
+
+**验证命令。** L1、命中的 L2 和 L3 全部前台执行。准备真人测试前补 L4。L2 记录的目标仓 SHA 必须与待验收基线一致。基线推进后重跑受影响场景。
+
+## 多 Session 协作与交接规范
+
+新会话按这个顺序接手。先读 [AGENTS.md](../AGENTS.md) 和 [领域包](../.agents/skills/discord-bot-domain/SKILL.md)，再读 [STATUS.md](../STATUS.md)、本文、`docs/architecture/` 和该 Wave 关联的 GitHub Issue。不要从记忆或旧评论恢复范围。
+
+每个实现使用 Worktrunk 隔离。在目标分支上执行 `wt switch --create`，工作树位于 `~/projects/worktrees/<repo>/<branch-sanitized>`。分支使用 `feat/<名称>` 或 `fix/<名称>`。禁止在主工作区改他人未提交文件。禁止并行会话用 `git worktree add` 或 `git worktree remove` 代替上述入口。
+
+并行 Wave 的写入路径互不相交。W2 独占 Pi Durable 运行时、工具宿主和 `config/workflows/*.json`，并暴露 W0 冻结的类型接口。W3 独占 `durable_discord.ts` 的确定性 `HumanGate` v1 渲染，只消费该接口，不编辑 W2 文件。F1 若要求把仓库能力字段写进 `config/workflows/*.json`，这次配置编辑排在 W2 合入之后，不与 W2 并行。W2 不删除 W4b 仍可能引用的旧投影文件。W5 不改 W4b 的页面结构。后续 Wave 只在前置 Wave 合入后再改同一文件。
+
+`live-review`、`live-consult`、`live-exec` 和 `live-issue-create` 禁止并发。每条命令前台运行并退出后，才启动下一条。共享运行器的排他 PID 锁会阻断并发。测试模型可以用 `magpie/group/workhorse`。生产 `runnerModel` 仍由控制面配置决定。
+
+仓内禁止创建本地 Issue 文件。创建、编辑或评论 GitHub Issue，包括更新或评论 #93 和创建 Wave 子票，都要明确的 D 类授权。未获授权时，裁决、探针证据和子票只能留在本文的待办里，不能写成已经进入 #93。路线图只在目标或依赖变化时更新，并在对应工作项旁链接真实 Issue。子票未创建时保持「待建票（D类授权后回填）」，不发明编号。
+
+PR 描述写明命中的 L1 至 L4、实际命令、目标仓基线 SHA 和实测结果。交付真人测试前必须已有命中层级的真实端到端证据。`isolated` 只算 mock 链路。凭据、令牌和私有 transcript 不得进入 Git、Issue 或日志。未经明确授权，不合并到 `main`，也不对 `main` 直接推送。
+
+## 既有开放 Issue 处置
+
+| Issue | 与本路线图的关系 |
+| --- | --- |
+| [#93](https://github.com/nantas/discord-bot/issues/93) | 主追踪票。当前正文只有支柱 1，评论数为 0。支柱 2、支柱 3 和 W0 裁决尚未写入该 Issue。这些内容要等明确的 D 类授权后才能记入 #93，然后 W1 才能开始。Wave 子票待建票（D类授权后回填）。 |
+| [#92](https://github.com/nantas/discord-bot/issues/92) | 遗留协议债务。`generation` HTTP 400 和 `runner_unclosed_turn` 是待删除机制的存量故障。正式冻结由 W0 的 F5 裁定。写入 #93 前，不新增自定义回调协议功能，只做只读观察或经明确授权的紧急热修复。写入 #93 后，自定义回调补丁正式冻结，直到 W2 替换该路径并由 W6 关闭本票。 |
+| [#77](https://github.com/nantas/discord-bot/issues/77) | 验证门禁继续有效。协议核对对象从 `bot-protocol.md` 改为固定基线 `AGENTS.md`。L1 至 L4 路由不因架构替换而取消。 |
+| [#6](https://github.com/nantas/discord-bot/issues/6) | 首个真实仓和第二个测试仓的纯配置接入目标保留。现行矩阵和 Dispatch Envelope 不是目标架构。端到端验收改到 W6，不把旧接入清单原样当作完成标准。 |
+| [#49](https://github.com/nantas/discord-bot/issues/49) | 跨仓人工双往返的研究样本。Leader 人审门禁是产品化候选，不是 #49 的已验收范围。W3 不把该研究样本写成回归神谕。 |
+| [#76](https://github.com/nantas/discord-bot/issues/76) | 使用非 worker 的对等 root Lead 做联调，不能用 `hc_subagent`。它与运行时单写者 Lead 分开记录。运行形态由 F2 裁定。 |
+
+## v1 已完成基线（历史归档）
+
+下列 v1 条目已经完成，只作历史锚点。它们不是 v2 的实施顺序。v1 的自定义事务协议由上文 Wave 替换。
+
+v1 目标是在一台 macOS Aqua 主机上完成 `dwbonk-design` 的真实端到端事务闭环，再以同一协议和声明式配置接入其他工作仓。阿里云边缘负责接收 GitHub 事件，Discord 提供交互和审批，本机 Web 提供观察，受信工作仓负责执行、独立审查和收尾。 [系统架构](architecture/system-architecture.md)
+
+v1 非目标包括复建旧 Grok Bot 外环、容器或 Tailscale 运行链路、托管仓库工作区、在云端执行业务决策，以及替人合并、发布或作体验验收。
+
+Discord 通知曾由对象标题、通用 Handoff v1.1 和持久审批收据驱动。验收覆盖旧库升级、分级静音、卡片合并、原生 Modal 和按优先级展示的 `/inbox`。 [#37](https://github.com/nantas/discord-bot/issues/37)
+
+### v1 依赖
 
 ```mermaid
 flowchart TD
@@ -18,78 +293,35 @@ flowchart TD
   D --> E[本机控制台]
   D --> F[首仓闭环]
   E --> F
-  A --> G[部署与测试仓验证线 #11]
+  A --> G[部署与测试仓验证线]
   B --> G
   C --> G
   G -->|基线运行环境| F
 ```
 
-## 执行顺序
+### v1 完成记录
 
-每个里程碑在独立功能分支交付，通过 PR 合入 `main`。功能开发主线的前置工作项通过验收并合入 `main` 后，才能启动对应的后续工作项。向后兼容与 SQLite 升级要求仅适用于已随 `main` 发布的 schema。
+1. **Wave 1 已合入 `main`。** [#1](https://github.com/nantas/discord-bot/issues/1) 原生运行与配置，[#2](https://github.com/nantas/discord-bot/issues/2) 云端 Webhook 收件箱 `relay/`。
+2. **Wave 2 已合入 `main`，依赖 #1 和 #2。** [#3](https://github.com/nantas/discord-bot/issues/3) 事件总线与配置路由。
+3. **Wave 3 已合入 `main`。** [#4](https://github.com/nantas/discord-bot/issues/4) 持久事务与双入口审批，[PR #13](https://github.com/nantas/discord-bot/pull/13)。范围包含 loopback 回调、事务锁与租约及换代、小时 Bucket、Active Ledger，以及 Discord 和 GitHub 双渠道审批。
+4. **Wave 4 已合入 `main`，依赖 #4。** [#5](https://github.com/nantas/discord-bot/issues/5) 本机只读 Web 控制台 `web/`，以及 #15 四视图。[PR #16](https://github.com/nantas/discord-bot/pull/16)、[PR #20](https://github.com/nantas/discord-bot/pull/20)、[PR #21](https://github.com/nantas/discord-bot/pull/21)。原生入口只监听 `127.0.0.1`，免登录读取。
+5. **Wave 5 未作为 v2 前置保留。** [#6](https://github.com/nantas/discord-bot/issues/6) 的真实仓接入目标改由 v2 Wave 6 重新验收。见上文处置表。
+6. **Ops-1 已完成。** 阿里云 ECS `webhook.myonantas.cn` 的 `relay/` 使用 TLS 反向代理和 GitHub `hooks` 白名单，已验证健康检查和测试仓 Webhook。
+7. **Ops-2 已完成。** 本机 macOS Aqua Durable Agent 已部署，凭据保存在仓库外。
+8. **Ops-3 已完成，[#11](https://github.com/nantas/discord-bot/issues/11) 已关闭。** 私有测试仓 `nantas/durable-agent-e2e-sandbox` 完成 #1 至 #5 全链路实机验收，覆盖测试仓 Webhook、ECS、本机 EventBus、Discord 通知和 `@bot` 问答，以及 #4 双入口审批和 #5 只读控制台。 [实机验收证据](https://github.com/nantas/discord-bot/issues/11#issuecomment-7318507703)
 
-### 功能开发主线（Waves 1–5）
+### v1 历史工作项锚点
 
-1. **Wave 1（已完成并合入 `main`）**交付 #1 原生运行与配置和 #2 云端 Webhook 收件箱（`relay/`）。
-2. **Wave 2（已完成并合入 `main`，依赖 #1、#2）**交付 #3 事件总线与配置路由。
-3. **Wave 3（已完成并合入 `main`）**交付 #4 持久事务与双入口审批（PR #13 已合并），提供 loopback 回调、事务锁与租约及换代、小时 Bucket、Active Ledger 和 Discord、GitHub 双渠道审批。
-4. **Wave 4（已完成并合入 `main`，依赖 #4）**交付 #5 本机只读 Web 控制台（`web/`）及 #15 四视图。原生入口仅监听 `127.0.0.1` 并免登录读取。 [PR #16](https://github.com/nantas/discord-bot/pull/16) · [PR #20](https://github.com/nantas/discord-bot/pull/20) · [PR #21](https://github.com/nantas/discord-bot/pull/21)
-5. **Wave 5（依赖 #4、#5 和 #11 的基线运行环境）**交付 #6 `dwbonk-design` 接入与端到端验收，接入跨仓 Skill 与 playbooks，在真实授权环境验收闭环，并使用第二个测试仓验证纯配置接入。
+[#1](https://github.com/nantas/discord-bot/issues/1) 在 Aqua 登录会话内启动 Bot，直连本机 `hc`、`gh`、Magpie 和授信 worktree。涉及 `discord_bot.ts`、`bot_settings.ts`、`project_agent.ts` 和仓库外私有配置。 [配置约定](architecture/workflow-config-schema.md)
 
-### 运维部署与测试仓验证线（独立并行，[#11](https://github.com/nantas/discord-bot/issues/11)）
+[#2](https://github.com/nantas/discord-bot/issues/2) 在阿里云提供验签、轻量指针、出站拉取和 ACK。涉及 `relay/`。ECS 无模型、工作仓或执行凭据。 [收件箱设计](architecture/system-architecture.md#阿里云-webhook-收件箱)
 
-本线依托 #1–#3 基线，与 #4、#5 并行推进，不阻塞功能开发；真实环境操作须经人类明确授权。
+[#3](https://github.com/nantas/discord-bot/issues/3) 消费收件箱事件，并按单仓配置路由。涉及事件与订阅 SQLite、`project_channels.ts` 和工作流配置。验收曾覆盖 48 个 Issue 矩阵单元。该矩阵在 v2 退出标准路径。 [控制与执行协议](architecture/control-execution-protocol.md)
 
-1. **Ops-1（已完成，阿里云 ECS `webhook.myonantas.cn` 运行中）**：`relay/` 使用 TLS 反向代理和 GitHub `hooks` 白名单，已验证健康检查及测试仓 Webhook。
-2. **Ops-2（已完成，本机 Aqua LaunchAgent 运行中）**：本机 macOS Aqua Durable Agent 已部署，凭据保存在仓库外。
-3. **Ops-3（已完成，[#11](https://github.com/nantas/discord-bot/issues/11) 已关闭）**：已在私有测试仓 `nantas/durable-agent-e2e-sandbox` 完成 #1–#5 全链路实机端到端验收，覆盖测试仓 Webhook → ECS → 本机 EventBus → Discord 通知及 `@bot` 问答、#4 双入口审批收敛（Discord 按钮与 GitHub 原生 PR Review）和 #5 本机只读 Web 控制台实时观察。 [实机验收证据](https://github.com/nantas/discord-bot/issues/11#issuecomment-7318507703)
+[#54](https://github.com/nantas/discord-bot/issues/54) 依赖 Relay、EventBus 和播报移植 [#52](https://github.com/nantas/discord-bot/issues/52)。原生模式由 EventBus 分流事务卡片与只读公告。 [系统架构](architecture/system-architecture.md#github-动态与对象对账)
 
-### 原生运行与配置 ([#1](https://github.com/nantas/discord-bot/issues/1))
+[#4](https://github.com/nantas/discord-bot/issues/4) 实现当时的信封、工作仓回调、每小时 Bucket、Active Ledger、Discord 呈现和审批收敛。这些内部副本在 v2 由 task graph、`WorkIndex` 和 `Effects` 替换。审批双入口本身保留。
 
-- 目标是在 Aqua 登录会话内稳定启动 Bot，直连本机 `hc`、`gh`、Magpie 和授信 worktree。此项无前置工作票。
-- 涉及 `discord_bot.ts`、`bot_settings.ts`、`project_agent.ts` 和本机私有 `settings.local.json`，以及全局、单仓配置入口。 [配置约定](architecture/workflow-config-schema.md)
-- 验收要求独立测试实例可启动、退出和恢复，Schema 拒绝未知字段与不可信路径，私有配置和状态目录不入库，日志无凭据，并回归现有问答、播报和旧 SQLite 升级。
+[#5](https://github.com/nantas/discord-bot/issues/5) 提供本机只读 Web 控制台。`requireViewerAuth: false` 只绑定 `127.0.0.1`。配置了 `web.secretRef` 且解析失败时，页面壳返回 200，快照、Raw JSON 和 SSE 返回 `503 viewer_unavailable`。v2 Wave 4b 保留只读边界，并改为可重建投影。 [Web 设计](architecture/system-architecture.md#本机只读-web-控制台)
 
-### 云端 Webhook 收件箱 ([#2](https://github.com/nantas/discord-bot/issues/2))
-
-- 目标是在阿里云域名及 ECS 上提供验签、持久轻量指针、出站拉取和 ACK。此项无前置工作票。
-- 涉及 `relay/` 和其独立状态、健康检查与部署说明。 [收件箱设计](architecture/system-architecture.md#阿里云-webhook-收件箱)
-- 验收覆盖原始请求体验签、重复 Delivery、持久写入前后故障、无授权拉取、续游标、重复 ACK 和暂时离线后补收。ECS 无模型、工作仓或执行凭据。
-
-### 事件总线与配置路由 ([#3](https://github.com/nantas/discord-bot/issues/3))
-
-- 目标是消费全部收件箱事件，优先匹配工作仓显式订阅，再按单仓配置路由未命中新事件。依赖原生运行和收件箱。
-- 涉及本地收件处理、事件与订阅 SQLite、`project_channels.ts` 及单仓工作流配置。 [控制与执行协议](architecture/control-execution-protocol.md) · [配置约定](architecture/workflow-config-schema.md)
-- 验收覆盖 48 个 Issue 矩阵单元、异常行、未订阅新 PR 与已订阅 PR、重复和乱序事件，以及两个仓仅靠配置区别路由。无主标签且该仓配置 `fallback.draft=CONSULT` 时，生成合法的冻结回退信封。命中订阅时用模型调用计数验证零唤醒，目标暂不可达或接收回执丢失时按原请求 ID 恢复。首次收到旧关闭 Delivery 时若 PR 已重开再关，核验原元组并跳过旧轮次。PR 新建触发未订阅审查与执行会话补订阅竞争时，同仓、同 PR、同 SHA 的独立审查跨事务只发布一次。
-
-### GitHub 动态与 Release 播报 ([#54](https://github.com/nantas/discord-bot/issues/54))
-
-- 依赖 Relay、EventBus 与上游播报能力移植 [#52](https://github.com/nantas/discord-bot/issues/52)。原生模式由 EventBus 分流事务卡片与只读公告。
-- 验收覆盖 Issue/PR 无双路径播报、发布公告采用中文版本范围摘要及 `SuppressEmbeds`，以及首包丢失后对账补收新 Release、Issue 和 PR。重复扫描及迟到的相同 Webhook 复用本地收据。 [系统架构](architecture/system-architecture.md#github-动态与对象对账)
-
-### 持久事务与双入口审批 ([#4](https://github.com/nantas/discord-bot/issues/4))
-
-- 目标是实现信封、工作仓回调、每小时 Bucket、Active Ledger、Discord 呈现和审批收敛。依赖事件总线。
-- 涉及 `discord_bot.ts`、`project_agent.ts`、`discord_mention.ts`、`discord_publish.ts`，以及事务、回调与审批 SQLite。
-- 验收覆盖有输入才创建 UTC 小时 Bucket、晚到回调更新当前台账、完成项移出台账，以及重启仅恢复未完事务。Discord 采用按天线程或主频道，审批提供带 ID 与版本的 Approve/Reject 按钮和提及命令，校验服务器与配置用户。GitHub 使用原生 review、合并及 Issue 状态或 Stage 变更，经 relay 与 EventBus 收敛。任意等待后收到答复均复核实时对象及事务。同一审批跨入口竞争只提交一次，决定落盘后崩溃只消费一次，无固定到期或催办。
-- 验收覆盖临时离线保留绑定、永久退出后以新 `hc` 终端续接原 Pi session、原 session 丢失后以冻结对象和 checkpoint 换代续接，以及 `hc` 不可用时停止恢复并向 Discord 报告。旧代令牌失效，订阅和未确认投递原子更新，未经对账的旧回报无法覆盖当前 Phase 或跨角色确认投递。重复的合法回调返回原收据。
-
-### 本机只读 Web 控制台 ([#5](https://github.com/nantas/discord-bot/issues/5))
-
-- 目标是使操作者可观察确定性路由与模型工作全过程。依赖持久事务。
-- 涉及 `web/`、本机认证及运行状态只读接口。 [Web 设计](architecture/system-architecture.md#本机只读-web-控制台)
-- 原生入口 `discord_bot.ts` 固定传入 `requireViewerAuth: false`，仅绑定 `127.0.0.1`，免登录读取。启用 viewer 登录和 Cookie 会话由程序启动选项 `requireViewerAuth: true` 决定，实例和全局配置均无此字段。独立本地测试入口显式调用 `startWebConsole({ ..., requireViewerAuth: true })`，验证登录、会话到期时关闭 SSE 和重新登录后恢复读取。
-- 原生模式下，配置了 `web.secretRef` 且解析失败时，页面壳仍返回 `200`，快照、Raw JSON 和 SSE 返回 `503 viewer_unavailable`。操作员凭据或 relay 凭据刷新值解析失败时，只略过该次无法解析的值，数据读取继续使用已解析的值脱敏。
-- 可查看当前 Bucket、Active Ledger、订阅、命名 Phase、完整上下文和 transcript。SSE 断开后工作持续，重连恢复到最新已提交状态。外部正文按纯文本渲染，页面无写入与中止接口。
-
-### `dwbonk-design` 接入与端到端验收 ([#6](https://github.com/nantas/discord-bot/issues/6))
-
-- 目标是用仓内入口 Skill 和 playbooks 完成首个真实闭环。依赖持久事务、本机控制台及部署验证线的基线运行环境。
-- 涉及本仓单仓配置及 `dwbonk-design` 的 `.agents/skills/dwbonk-mode/SKILL.md`、`playbooks/`、现有治理文档及回归。 [工作仓改造清单](architecture/control-execution-protocol.md#dwbonk-design-接入清单)
-- 验收在授权测试仓与服务器验证冷启动路由、验收态需求 audit、任意来源 PR 独立双轴审查、真实 review 自动返工和新 SHA 复审、双渠道审批，以及人合并后工作仓自动收尾退订。回归覆盖仅巡检发现 `ready` 且缺授权、关闭 Issue 与 stage 更新间中断均无写入，以及 `ready` 重试期间标签变化时保留原剧本并复核授权。运行记录可由 Discord 与 Web 追溯。另用第二份测试仓配置证明控制面无逐仓条件分支。
-
-### 运维部署与测试仓端到端验证线 ([#11](https://github.com/nantas/discord-bot/issues/11))
-
-- 目标是并行建立 ECS relay、本机 Aqua Durable Agent 运行环境，并基于 #1–#3 的基线渐进验证测试仓事件链路；与 #4、#5 并行，不阻塞功能开发。
-- 涉及 `relay/`、TLS 反向代理、GitHub `hooks` 白名单、本机私有配置及 Aqua LaunchAgent；真实环境操作须经人类明确授权。
-- 验收覆盖健康检查、真实 Webhook 验签入队、本机启动和重启恢复、无凭据泄漏，以及声明式路由和 Discord NOTIFY；#4、#5 合入后分别增量验证事务审批和只读控制台。
+[#11](https://github.com/nantas/discord-bot/issues/11) 并行建立 ECS relay 和本机 Aqua 运行环境，并完成测试仓事件链路验收。真实环境操作仍须人类明确授权。
