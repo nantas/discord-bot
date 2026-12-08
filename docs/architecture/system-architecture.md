@@ -1,6 +1,95 @@
 # 系统架构
 
-控制面在 macOS Aqua 用户登录会话中原生运行，使用本机 `hc`、`gh`、Magpie 网关和授信 worktree。以用户 LaunchAgent 启动并恢复本地状态，登录会话不可用时由云端缓冲 GitHub 事件。`deploy/` 及容器链路仅供上游历史参考，生产链路无需容器和 Tailscale。 [路线图](../ROADMAP.md)
+本文同时记录 [Issue #93](https://github.com/nantas/discord-bot/issues/93) 的 v2 目标架构，以及当前代码仍在运行的 v1。支柱 2、支柱 3 与 F1 至 F5 已裁定，见 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。Wave 子票为 W1 [#100](https://github.com/nantas/discord-bot/issues/100)、W2 [#101](https://github.com/nantas/discord-bot/issues/101)、W3 [#102](https://github.com/nantas/discord-bot/issues/102)、W4a [#103](https://github.com/nantas/discord-bot/issues/103)、W4b [#104](https://github.com/nantas/discord-bot/issues/104)、W5 [#105](https://github.com/nantas/discord-bot/issues/105)、W6 [#106](https://github.com/nantas/discord-bot/issues/106)。依赖与验收以 [路线图](../ROADMAP.md) 为准。
+
+P1、P2、P3 已在隔离临时目录通过，基线为 `e10cc7c`，生产状态目录未被触碰。通过证据已记入 [评论 7515104537](https://github.com/nantas/discord-bot/issues/93#issuecomment-7515104537)。
+
+控制面在 macOS Aqua 用户登录会话中原生运行，使用本机 `hc`、`gh`、Magpie 网关和授信 worktree。以用户 LaunchAgent 启动并恢复本地状态，登录会话不可用时由云端缓冲 GitHub 事件。`deploy/` 及容器链路仅供上游历史参考，生产链路无需容器和 Tailscale。
+
+## v2 目标架构
+
+v2 用一个单写者 Pi Durable 控制面替换自定义多仓事务协议。下面三节是目标状态。对应根模块在各 Wave 落地前，现行进程仍执行文末的 v1。Wave 6 才删除退出项。在此之前只引入替换路径，不把 v1 模块写成已经删除。
+
+### 支柱 1 单写者 Pi Durable 控制面
+
+每个 Discord 可见范围有一个长期 `Scope Conversation`。每项工作有一个 `Work Anchor Task`。执行落在独立的 `Work Child Conversation`，自带 cwd、worktree、仓内指令和最小工具集。普通本地 Pi 或 Herdr 进程不继承 checkpoint、重放和取消语义，只通过显式适配器协作。
+
+运行、等待、睡眠和取消只读 Pi task graph。最小持久对象只有四类。`WorkIndex` 不复制第二套 `running`、`parked` 或 `waiting-human`。
+
+| 对象 | 保存的事实 |
+| --- | --- |
+| `WorkIndex` | workId、仓库、目标、anchor 与 child 标识、Discord 映射、关闭处置（`handed_off` 或 `stopped`） |
+| `Effects` | 外部写入的意图、规范载荷摘要、批准和远端收据。无法判断的结果保持 `unknown`，禁止盲重发 |
+| Relay | 已验签的事件指针与投递去重 |
+| 通知 outbox | 待送达的 Discord 通知。`notice` 进入 outbox 且不唤醒模型 |
+
+当前代码里的 Active Ledger 运行态副本是 v1，Wave 6 退出。Web 与 CLI 只做可重建观察，不另建状态机。见 [只读观察层 F2](#只读观察层-f2)。语义工具与终态提交见 [控制与执行协议](control-execution-protocol.md#八个固定语义工具)。
+
+依赖从 `@earendil-works/pi-durable`、`@earendil-works/pi-ai` 和 `@earendil-works/chord` 的 `1.6.1` 升到 `1.8.0`。本机 CLI `pi 1.8.0` 与现行 npm 包 `pi-durable@1.6.1` 不是同一事实。升级、备份和降级保护留在 W1。试运行旧事务账本不是必须保留的历史。
+
+#### P1 SQLite schema v3
+
+P1 在隔离临时目录验证通过。生产 `stateDir` 未被触碰。证据见 [评论 7515104537](https://github.com/nantas/discord-bot/issues/93#issuecomment-7515104537)。
+
+- `pi-durable@1.8.0` 把合成 schema v2 库的 `durable_schema.version` 从 2 升到 3。`PRAGMA user_version` 前后都是 0。只查 `user_version` 挡不住降级。
+- v3 不改 DDL。表、列、索引 SQL 无差异。它只把索引用的 JSON 引号字符串还原：`tasks.kind`、`submissions.request_id`、`documents.kind`、`documents.key_value`。`tasks.kind` 的列文本从带 JSON 引号的 `probe.task` 变为不带引号的 `probe.task`。`documents.kind` 同样去掉 JSON 引号。`documents.key_value` 从 JSON 引号包住的空字符串变为零长度字符串。`record` JSON 与 storage API 读回的对象，以及各表行数，与升级前一致。再次用 1.8.0 打开是幂等的。
+- 原生 `pi-durable@1.6.1` 在打开已迁移库时失败关闭。错误是 `SQLite schema version 3 is newer than supported version 2`，发生在 `@earendil-works/chord` 的 `applySqliteMigrations`，早于业务读写。读和写未执行，文件摘要不变。W1 仍保留路线图要求的升级备份和回退保护，不把这条原生打开失败写成还没有验证。
+
+#### F5 试运行旧账本直接重置
+
+当前实例仍处试运行，没有必须保留的旧账本数据。v2 切换时直接清理并重置旧账本，不保留只读旧账本历史，也不做逐笔迁移。新旧控制面不得同时接管同一外部工作。这与 Pi Durable 自身 schema v3 的升级备份不是同一件事。遗留协议补丁（含 [#92](https://github.com/nantas/discord-bot/issues/92)）按 F5 立即停修，Wave 6 再删模块。
+
+### 支柱 2 Leader 跨仓编排与 HumanGate v1
+
+Discord Bot 由 Leader 级模型驱动。现行 [控制面配置](../../config/control-plane.json) 的 `runnerModel` 为 `magpie/group/leader`。Leader 按注册表里的本地路径读取目标仓当前的 `AGENTS.md` 和仓内提示词，再唤起目标仓 Lead。标准路径是 Pi Durable `Work Child Conversation`，不是对等 root Lead，也不用 `hc_subagent` 冒充跨仓 Lead。
+
+`HumanGate` v1 是控制面与目标仓之间的透传协议。它不调用、不镜像、也不依赖目标仓内部工作流、矩阵或 playbook。宿主入口、三种门禁、原文与可归纳分流、长载荷和未识别门禁的失败关闭见 [HumanGate v1 F3](control-execution-protocol.md#humangate-v1-f3)。F1 的路径真源见 [仓库能力真源 F1](workflow-config-schema.md#v2-仓库能力真源-f1)。
+
+### 支柱 3 本仓自主运维与独立 Deployer
+
+`discord-bot` 本身注册为可操作仓库。只读诊断覆盖 `health`、`audit`、脱敏日志、Pi Durable task graph、`WorkIndex`、`Effects` 和 relay。修复只发生在隔离 worktree，命中 L1 至 L3 并经独立审查后开 PR。人工合入 `main` 之前不部署。
+
+F4 已裁定选项 A。合入后在原频道自动发出与 `/deploy` 严格等价的预填确认卡。确认后仍由独立 Deployer LaunchAgent 执行 `scripts/self_deploy_helper.mjs`。Bot 不在自身进程内切换正在运行的 dist。流程见 [F4 选项 A 自主运维](control-execution-protocol.md#f4-选项-a-自主运维)。配置等价见 [部署确认卡](workflow-config-schema.md#v2-部署确认卡与-deploy-等价)。
+
+四条红线同时成立：隔离 worktree、不绕过独立审查和人工 PR 合入、deployer 与 Bot 进程隔离、诊断和回执零密钥。
+
+### 只读观察层 F2
+
+F2 已裁定标准执行形态是 Pi Durable 原生 `Work Child Conversation`。`collaborate_local` 只服务已登记的外部本地 Pi 或 Herdr 会话，适配器落在 W4a 的 `local_collaborator.ts`。
+
+同一条已提交事件流上有两个只读观察者。它们不写入，不建第二状态机，也不改 W2 的运行时或工具宿主。
+
+| 观察者 | 根模块或目录 | Wave | 做什么 |
+| --- | --- | --- | --- |
+| 只读 CLI attach | `durable_attach.ts` | W4b | 订阅 Pi Durable 事件流，在当前终端显示 child 的实时输出、工具调用和 parked 状态 |
+| Web 可重建投影 | `web/` | W4b | 从 Pi task graph、`WorkIndex`、`Effects`、Relay 和通知 outbox 重建只读页面。页面无写入和中止接口 |
+
+断开观察者不改变 child，也不产生第二份生命周期。当前 `web/` 仍读取 v1 总账与 Active Ledger。该行为留在下面的 v1 节，直到 W4b 改投影来源。
+
+### 子进程隔离 P2
+
+P2 在隔离临时目录对 `pi-durable@1.8.0` 验证通过，未触碰生产状态。证据见 [评论 7515104537](https://github.com/nantas/discord-bot/issues/93#issuecomment-7515104537)。W1（[#100](https://github.com/nantas/discord-bot/issues/100)）把下列失败条件收成仓库断言。
+
+- 只读 child 必须在第一次 `submit` 之前，用 `AgentChange.tools` 从实际 `tools` 集合物理移除写工具。`modelTools` 只改模型可见列表。探针中 `modelTools` 只留下读工具时，`agent.tools` 只剩该读工具，但 `agent.callable` 仍含已注册的写工具，嵌套 `executeTool` 会真正执行它。因此 `modelTools` 不是安全边界，提示词禁止也不算隔离。
+- 创建时把 child 的 `agent.tools` 收成只读集合后，直接调用和嵌套调用被省略的写工具都返回 `isError: true`（`Tool write_file is not available`），写次数为 0。`executeTool` 只解析对工具调用者开放且已启用的工具。
+- `AgentState.cwd` 只是传给 `HarnessOptions.env` 的目录，不是文件系统边界。词法路径前缀挡不住 `../`，也挡不住指向隔离根之外的符号链接。
+- W1 在文件系统操作前用 `fs.realpathSync.native` 规范化已存在路径，再用 `path.relative` 做包含检查。`../` 和外部符号链接拒绝为 `workspace_escape`，隔离根内的普通文件放行。macOS 上再经 `/usr/bin/sandbox-exec` 的 Seatbelt 做进程级隔离：默认运行时访问、拒绝宿主临时数据，再只允许规范化后的工作区。探针中 Seatbelt 对隔离根内文件退出 0，对父目录和外部符号链接退出 1（`Operation not permitted`）。
+
+### 并行 Wave 的新根模块
+
+W2 与 W3 文件集不相交。共享类型由 W1 落地，W2 生产，W3 只消费。名称在此冻结，供 W4a 与 W4b 对准模块，不另造文件名。字段见 [冻结接口](control-execution-protocol.md#w2-与-w3-的冻结接口)。
+
+| 模块 | 落地 Wave | 职责 |
+| --- | --- | --- |
+| `durable_v2_types.ts` | W1 | `WorkIndexRecord`、`EffectRecord`、`HumanGateRequest`、`HumanGatePayload`、`HumanGateReply`、`WorkTerminalDisposition`、`RepoInstructionContext`、`SemanticToolHostContract` |
+| `human_gate.ts` | W3 | HumanGate v1 校验、`payloadHash`、确定性 Discord 卡片与附件、失败关闭脱敏 |
+| `repo_context.ts` | W3 | 经 `~/.config/orbitos/repo_registry.json` 的本地路径，在 Bot 白名单内读取目标 `AGENTS.md` 与仓内提示词 |
+| `local_collaborator.ts` | W4a | `collaborate_local` 的显式外部本地 Pi 或 Herdr 适配器 |
+| `durable_attach.ts` | W4b | 只读 CLI 订阅者 |
+
+## v1 现行实现
+
+下列各节描述当前代码，不是 v2 目标。F5 已冻结遗留协议补丁。Bucket、矩阵、Dispatch Envelope、模型 HTTP 回调、强制 Handoff、`bot-protocol.md` 和 Active Ledger 运行态副本都要到 Wave 6 才退出标准路径。在此之前这些文件仍在仓库里，本文不把它们写成已经删除。
 
 ## 四层架构
 
@@ -119,6 +208,8 @@ Issue 和 PR 列表支持按 `open`、`closed` 或 `all` 查询，默认 `open`�
 脱敏覆盖控制面已知凭据，包括 Unicode 规范化以及以空白、反引号或控制字符拆分的形式。所需凭据集合未就绪时用脱敏占位符代替受影响正文。
 
 ## 本机只读 Web 控制台
+
+本节是 v1 现行只读控制台。v2 的可重建投影和 `durable_attach.ts` 见 [只读观察层 F2](#只读观察层-f2)。W4b 落地前，下面的总账与 Active Ledger 读取仍然有效，模块尚未删除。
 
 `web/` 使用本机 HTTP，仅监听 IPv4 `127.0.0.1`。原生入口 `discord_bot.ts` 固定传入 `requireViewerAuth: false`，页面和数据接口免登录，`POST /v1/auth/session` 和 `POST /v1/auth/logout` 返回 `404`。viewer 登录由程序启动选项 `requireViewerAuth: true` 启用，实例和全局配置均无此字段。独立本地测试入口显式调用 `startWebConsole({ ..., requireViewerAuth: true })`，验证以 viewer 凭据换取短期会话 Cookie，以及会话到期时关闭 SSE 并要求重新登录。
 

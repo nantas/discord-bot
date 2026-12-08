@@ -1,6 +1,50 @@
-# 工作流配置 Schema v1
+# 工作流配置 Schema
 
-控制面从私有实例、全局参数、单仓工作流三层读取配置。各层使用 JSON Schema Draft 2020-12，加载后再验证跨文件引用、字段约束和本机信任边界。下面的 Schema 与样例描述目标实现。 [控制与执行协议](control-execution-protocol.md)
+本文前半是 [Issue #93](https://github.com/nantas/discord-bot/issues/93) 的 v2 配置目标。F1 与 F4 已裁定，见 [评论 7513378925](https://github.com/nantas/discord-bot/issues/93#issuecomment-7513378925)。后半从 [v1 现行 Schema](#v1-现行-schema) 起仍是当前加载契约，直到 W2（[#101](https://github.com/nantas/discord-bot/issues/101)）改事件路由、W6（[#106](https://github.com/nantas/discord-bot/issues/106)）删除 `botProtocolPath` 与矩阵。Wave 子票为 [#100](https://github.com/nantas/discord-bot/issues/100) 至 [#106](https://github.com/nantas/discord-bot/issues/106)。现行 JSON Schema 块与文末样例保持不动，测试仍对照它们。 [控制与执行协议](control-execution-protocol.md) · [系统架构](system-architecture.md) · [路线图](../ROADMAP.md)
+
+## v2 仓库能力真源 F1
+
+`~/.config/orbitos/repo_registry.json` 只提供本地路径。当前文件只有顶层 `repos`，每条记录只有 `path`。控制面按该路径直接读取目标仓当前的 `AGENTS.md` 和仓内提示词。
+
+不建固定基线能力缓存，也不建第二能力真源。注册表不因此新增 capability 字段。`config/workflows/*.json` 不承载能力说明。实现不得发明 capability 字段并当作已存在事实。准入白名单与读写权限仍由 Bot 受信配置控制。`repo_context.ts` 只在该白名单内读文件，见 [冻结接口](control-execution-protocol.md#w2-与-w3-的冻结接口)。
+
+## v2 单仓路由
+
+W2 独占 `config/workflows/*.json` 的事件路由改写，且不在该文件写入仓库能力字段。W3 不改这些文件。
+
+目标形状只表达两类路由。
+
+| 路由 | 行为 |
+| --- | --- |
+| `notice` | 进入通知 outbox，不唤醒模型 |
+| `agent` | 以稳定事件键提交给 scope。已有工作的更新直达原 child |
+
+`issue.matrix` 里的 `EXEC`、`CONSULT`、`REVIEW`，以及 `botProtocolPath`，都退出目标配置。删除完成于 W2 的路由切换和 W6 的模块清退。在此之前，下面的 v1 Schema 仍要求这些字段，当前代码仍加载它们。
+
+自动触发使用配置里的服务身份，不借用最近一位 Discord 用户的权限。该身份留在 Bot 受信配置中，不写进 `repo_registry.json`，也不表现为 capability 字段。
+
+## v2 本仓登记与部署确认卡
+
+`discord-bot` 本身注册为可操作仓库。登记方式仍是注册表中的一条本地 `path`，加上 Bot 受信配置里的白名单和写权限。不把本仓能力说明写进 `repo_registry.json` 或 `config/workflows/*.json`。
+
+## v2 部署确认卡与 deploy 等价
+
+F4 选项 A 的合入后确认卡与手动 `/deploy` 严格等价，不另建一套过期时间、白名单或锁。它复用本节 v1 `selfDeploy` 已经定义的字段。
+
+| 确认卡行为 | 与 `/deploy` 共用的配置 |
+| --- | --- |
+| 操作员白名单 | `selfDeploy.operatorGroup` 指向的 `approverGroups` |
+| 允许发起的频道 | `selfDeploy.allowedChannelAliases`，省略时为配置 Guild 中的频道 |
+| 五分钟过期与互斥锁 | 与 `/deploy` 同一套运行时规则，不在工作流 JSON 里另写 capability |
+| 独立 Deployer | `selfDeploy.helperLabel` 指向的按需 LaunchAgent，执行 `scripts/self_deploy_helper.mjs` |
+| 重启前类型检查 | `selfDeploy.preRestartTypecheck`，默认 `true` |
+| 目标 SHA | 卡片预填 `rollout --expected-sha`。未合入的 SHA 不能进入 `--apply` |
+
+Bot 进程与 Deployer 进程隔离。确认卡不授予 Bot 在自身进程内切换正在运行的 dist 的权限。流程见 [F4 选项 A 自主运维](control-execution-protocol.md#f4-选项-a-自主运维)。启用步骤见 [安装与启用](../native-runtime.md#启用-discord-自部署)。
+
+## v1 现行 Schema
+
+控制面从私有实例、全局参数、单仓工作流三层读取配置。各层使用 JSON Schema Draft 2020-12，加载后再验证跨文件引用、字段约束和本机信任边界。下面的 Schema 与样例描述当前 v1 加载契约，直到 W2/W6 切换。它们不是 v2 的能力缓存，也不新增 capability 字段。
 
 | 层 | 目标位置 | 职责 |
 | --- | --- | --- |
