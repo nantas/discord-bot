@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { ApplicationCommandType, Client, Events, GatewayIntentBits, MessageFlags, PermissionFlagsBits, Routes, type APIMessage, type SendableChannels } from "discord.js";
+import { ApplicationCommandType, Client, Events, GatewayIntentBits, MessageFlags, PermissionFlagsBits, Routes, type APIMessage, type ButtonInteraction, type SendableChannels } from "discord.js";
 import { createDialogueBuckets } from "./dialogue_bucket.ts";
 import { createBucketRollover } from "./durable_notice.ts";
 import { createBotProtocolLoader } from "./bot_protocol.ts";
@@ -8,7 +8,7 @@ import { dialogueDispatch, dialogueDispatchTools } from "./dialogue_dispatch.ts"
 import { redactBucketText, type BucketSecrets } from "./bucket_entries.ts";
 import { createSelfDeploy } from "./self_deploy.ts";
 import { readRepoInstructionContext } from "./repo_context.ts";
-import { instructionWorkflows } from "./self_ops.ts";
+import { dispatchHumanGateButton, instructionWorkflows } from "./self_ops.ts";
 import { EventStore, openPersistentCooldownStore } from "./event_store.ts";
 import { configureBotModels } from "./bot_models.ts";
 import { logReady } from "./bot_ready.ts";
@@ -166,6 +166,7 @@ async function main() {
   const nativeFeeds = new Map<string, ReturnType<typeof openProjectFeed>>();
   let durable: DurableRuntime | undefined;
   let selfDeploy: ReturnType<typeof createSelfDeploy>;
+let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undefined;
   let dialogueStore: DurableStore | undefined;
   let dialogueEventsPath = statePath.replace(/\.messages\.sqlite3$/, ".dialogue.sqlite3");
   let dialogueSecrets: BucketSecrets = () => [token, env.MAGPIE_API_KEY?.trim(), githubToken].filter((value): value is string => !!value);
@@ -284,6 +285,14 @@ async function main() {
     const v2GitHubRead = {
       readObject: v2ObjectReader.readForHost,
     };
+    const isWorkflowActorAuthorized = (actorId: string, work: { repository: string }) => {
+      const wf = config.v2Workflows?.get(work.repository.toLowerCase()) ?? config.workflows.get(work.repository.toLowerCase());
+      if (!wf) return false;
+      if (wf.version === 2 && actorId === wf.serviceIdentity.actorId) return true;
+      const group = config.instance.approverGroups[wf.approval.approverGroup];
+      if (!group) return false;
+      return group.discordUserIds.includes(actorId) || group.githubUserIds.includes(actorId);
+    };
     const stateDir = state.directory;
     // Every repository admitted to this instance may supply its own instruction context (F1).
     const admittedRepos = [...config.workflows.keys(), ...(config.v2Workflows?.keys() ?? [])];
@@ -328,16 +337,15 @@ async function main() {
         githubRead: v2GitHubRead,
         serviceIdentity: v2ServiceIdentity,
         requiredIssueStage: "ready",
-        isActorAuthorized(actorId, work) {
-          const wf = config.v2Workflows?.get(work.repository.toLowerCase())
-            ?? config.workflows.get(work.repository.toLowerCase());
-          if (!wf) return false;
-          if (wf.version === 2 && actorId === wf.serviceIdentity.actorId) return true;
-          const group = config.instance.approverGroups[wf.approval.approverGroup];
-          if (!group) return false;
-          return group.discordUserIds.includes(actorId) || group.githubUserIds.includes(actorId);
-        },
+        isActorAuthorized: isWorkflowActorAuthorized,
       }),
+    });
+    // W3 `hg:` buttons: self-deploy cards first, then the semantic host's pending gates.
+    dispatchGate = interaction => dispatchHumanGateButton(interaction, {
+      deployButton: button => selfDeploy ? selfDeploy.button(button as ButtonInteraction) : Promise.resolve(false),
+      host: semanticHost,
+      isActorAuthorized: (actorId, pending) => { const work = store.getWorkIndex(pending.workId); return !!work && isWorkflowActorAuthorized(actorId, work); },
+      reply: content => interaction.reply({ content, flags: MessageFlags.Ephemeral }),
     });
     registerSemanticExtensions(projectAgent.registry, semanticHost);
     dialogueEventsPath = join(state.directory, "events.sqlite3");
@@ -431,8 +439,8 @@ async function main() {
     } else if (interaction.isButton() && interaction.customId.startsWith("self-deploy:")) {
       void (selfDeploy ? selfDeploy.button(interaction) : interaction.reply(disabled)).catch(failed);
     } else if (interaction.isButton() && interaction.customId.startsWith("hg:")) {
-      // Post-merge deployment cards share the W3 button format; other gates are not handled here.
-      void selfDeploy?.button(interaction).catch(failed);
+      // Post-merge deployment cards share the W3 button format; remaining gates go to the semantic host.
+      void (dispatchGate ? dispatchGate(interaction) : Promise.resolve(false)).catch(failed);
     }
   });
   function fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number, includeAnnouncementDetails = false) {

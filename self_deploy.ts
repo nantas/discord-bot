@@ -514,39 +514,71 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
     return { offered: true, id, gateId, targetSha: plan.targetSha };
   }
 
+  // Merge gates this process settled, so a repeated click on its own card is answered, not passed through.
+  const settledMergeGates = new Map<string, "expired" | "cancelled" | "confirmed">();
+  const settleMergeGate = (record: Pending, outcome: "expired" | "cancelled" | "confirmed") => {
+    if (!record.gate) return;
+    settledMergeGates.delete(record.gate.gateId);
+    settledMergeGates.set(record.gate.gateId, outcome);
+    if (settledMergeGates.size > 256) settledMergeGates.delete(settledMergeGates.keys().next().value!);
+  };
+  const inFlightGateClaims = new Set<string>();
+  const ephemeral = async (i: ButtonInteraction, content: string) => {
+    const { MessageFlags } = await import("discord.js");
+    await i.reply({ content, flags: MessageFlags.Ephemeral });
+  };
+
   const button = async (i: ButtonInteraction): Promise<boolean> => {
-    // Only self-deploy gates are handled here; other HumanGate buttons pass through untouched.
-    const merge = mergeButtonPattern.exec(i.customId);
-    if (i.customId.startsWith("hg:")) {
-      const found = merge?.[0] === i.customId ? state.readPendingByGate(merge[1]) : undefined;
-      if (!found) return false;
-      const { MessageFlags } = await import("discord.js");
-      const respond = (content: string) => i.reply({ content, flags: MessageFlags.Ephemeral });
-      if (!allowed(i)) { await respond("此账号或频道无权部署。"); return true; }
-      const prepared = mergeGateRequest(found);
+    // Only self-deploy cards are handled here; other HumanGate buttons pass through untouched.
+    const customId = typeof i.customId === "string" ? i.customId : "";
+    const merge = mergeButtonPattern.exec(customId);
+    const own = buttonPattern.exec(customId);
+    const gateId = merge?.[0] === customId ? merge[1] : undefined;
+    const claimKey = gateId ?? (own?.[0] === customId ? own[2] : undefined);
+    if (!claimKey) {
+      if (!customId.startsWith("self-deploy:")) return false;
+      await ephemeral(i, "部署确认无效。");
+      return true;
+    }
+    const found = gateId ? state.readPendingByGate(gateId) : undefined;
+    if (gateId && !found) {
+      const settled = settledMergeGates.get(gateId);
+      if (settled === "expired") { await ephemeral(i, "部署确认已过期，请重新预检。"); return true; }
+      if (settled) { await ephemeral(i, "部署确认已使用或已取消。"); return true; }
+      return false;
+    }
+    // Claim synchronously: two clicks on one card must never both settle it.
+    if (inFlightGateClaims.has(claimKey)) { await ephemeral(i, "部署确认正在处理，请稍候。"); return true; }
+    inFlightGateClaims.add(claimKey);
+    try {
+      if (gateId && found) {
+        const { MessageFlags } = await import("discord.js");
+        const respond = (content: string) => i.reply({ content, flags: MessageFlags.Ephemeral });
+        if (!allowed(i)) { await respond("此账号或频道无权部署。"); return true; }
+        const prepared = mergeGateRequest(found);
       let reply;
       try {
         reply = validateHumanGateReply(prepared.request, { gateId: found.gate!.gateId, payloadHash: found.gate!.payloadHash, actorId: i.user.id,
           sha: found.targetSha, optionId: merge![2], inputText: null }, [...operators], { bot: i.user.bot });
       } catch { await respond("部署确认无效或已使用。"); return true; }
       if (found.scope !== scope || found.channelId !== i.channelId) { await respond("部署确认无效或已使用。"); return true; }
+      // The pending record is removed only after the claim above, so a second click cannot reach here.
       state.removePending(found.id);
       await confirm({ ...found, requestedBy: i.user.id }, reply.optionId === "cancel" ? "cancel" : "confirm", i);
       return true;
-    }
-    const { MessageFlags } = await import("discord.js");
-    const match = buttonPattern.exec(i.customId);
-    const respond = (content: string) => i.reply({ content, flags: MessageFlags.Ephemeral });
-    if (!allowed(i)) { await respond("此账号或频道无权部署。"); return true; }
-    if (!match || match[0] !== i.customId) { await respond("部署确认无效。"); return true; }
-    const [, action, id] = match;
-    const record = state.readPending(id);
+      }
+      const { MessageFlags } = await import("discord.js");
+      const respond = (content: string) => i.reply({ content, flags: MessageFlags.Ephemeral });
+      if (!allowed(i)) { await respond("此账号或频道无权部署。"); return true; }
+      const [, action, id] = own!;
+      const record = state.readPending(id);
     if (!record || record.origin === "merge" || record.scope !== scope || record.channelId !== i.channelId || record.requestedBy !== i.user.id) {
       await respond("部署确认无效或已使用。"); return true;
     }
-    state.removePending(id);
-    await confirm(record, action as "confirm" | "cancel", i);
-    return true;
+      state.removePending(id);
+      await confirm(record, action as "confirm" | "cancel", i);
+      return true;
+    } finally { inFlightGateClaims.delete(claimKey); }
   };
 
   async function confirm(record: Pending, action: "confirm" | "cancel", i: ButtonInteraction) {
@@ -554,8 +586,12 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
     const respond = (content: string) => i.reply({ content, flags: MessageFlags.Ephemeral });
     const id = record.id;
     const { scope: _scope, gate: _gate, origin: _origin, ...pending } = record;
-    if (now() >= pending.createdAt + confirmationMs) { await respond("部署确认已过期，请重新预检。"); return; }
-    if (action === "cancel") { await i.update({ content: "已取消部署。", components: [] }); return; }
+    if (now() >= pending.createdAt + confirmationMs) {
+      settleMergeGate(record, "expired");
+      await respond("部署确认已过期，请重新预检。"); return;
+    }
+    if (action === "cancel") { settleMergeGate(record, "cancelled"); await i.update({ content: "已取消部署。", components: [] }); return; }
+    settleMergeGate(record, "confirmed");
     signal.throwIfAborted();
     const unlock = state.lockJobs();
     if (!unlock) { await respond("部署状态正在更新，请重新预检。"); return; }

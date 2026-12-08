@@ -194,7 +194,7 @@ test("only one confirmation queues work and a kickstart failure produces a redac
   const [first, second, duplicate] = await Promise.all([click(f), click(f, "self-deploy:confirm:000000000002"), click(f)]);
   assert.match(first.response(), /已入队执行/);
   assert.match(second.response(), /部署正在进行.*000000000001/);
-  assert.match(duplicate.response(), /已使用/);
+  assert.match(duplicate.response(), /已使用|正在处理/);
   assert.deepEqual(f.kicked, [helperLabel]);
   assert.match((await preview(f)).response(), /正在进行/);
   assert.deepEqual(f.state.jobs().map(({ id, status, targetSha, currentSha, notified, preRestartTypecheck }) =>
@@ -788,4 +788,57 @@ test("concurrent merge deliveries offer one card and foreign HumanGate buttons p
   if (!offered.offered) return;
   f.advance(300_000);
   assert.match((await click(f, `hg:${offered.gateId}:confirm`)).response(), /已过期/);
+});
+
+test("two clicks on one merge card settle it once and later clicks on a settled card are answered", async context => {
+  const f = mergeFixture(context);
+  const last = (i: ReturnType<typeof interaction>) => String(i.response());
+  const offered = await f.service.postMerge(merge);
+  assert.equal(offered.offered, true);
+  if (!offered.offered) return;
+  const cancels = [interaction(`hg:${offered.gateId}:cancel`), interaction(`hg:${offered.gateId}:cancel`)];
+  assert.deepEqual(await Promise.all(cancels.map(i => f.service.button(i.button))), [true, true]);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.state.readPending(offered.id), undefined);
+  assert.deepEqual(cancels.map(last).map(text => [/已取消部署/.test(text), /正在处理/.test(text)]), [[true, false], [false, true]]);
+  for (const i of cancels) assert.equal(await f.service.button(i.button), true);
+  assert.match(last(cancels[1]!), /已使用或已取消/);
+
+  // Concurrent confirm clicks queue exactly one job and kick the helper once.
+  f.modes.counts = "0\t1";
+  const confirmed = await f.service.postMerge({ ...merge, number: 10 });
+  assert.equal(confirmed.offered, true);
+  if (!confirmed.offered) return;
+  const confirms = [interaction(`hg:${confirmed.gateId}:confirm`), interaction(`hg:${confirmed.gateId}:confirm`)];
+  assert.deepEqual(await Promise.all(confirms.map(i => f.service.button(i.button))), [true, true]);
+  assert.deepEqual(f.kicked, [helperLabel]);
+  assert.equal(f.state.jobs().length, 1);
+  assert.deepEqual(confirms.map(last).map(text => [/已入队执行/.test(text), /正在处理/.test(text)]).sort(), [[false, true], [true, false]]);
+  assert.equal(await f.service.button(confirms[0]!.button), true);
+  assert.match(last(confirms[0]!), /已使用或已取消/);
+
+  // An expired card answers both the first and the second click; foreign gates are untouched.
+  f.state.writeJob({ ...f.state.jobs()[0]!, status: "failed", error: "synthetic", finishedAt: f.now(), notified: true });
+  const expired = await f.service.postMerge({ ...merge, number: 11 });
+  assert.equal(expired.offered, true);
+  if (!expired.offered) return;
+  f.advance(300_000);
+  const late = interaction(`hg:${expired.gateId}:confirm`);
+  assert.equal(await f.service.button(late.button), true);
+  assert.match(last(late), /已过期/);
+  assert.equal(await f.service.button(late.button), true);
+  assert.match(last(late), /已过期/);
+  assert.equal(f.state.jobs().length, 1);
+  assert.equal(f.kicked.length, 1);
+  const foreign = interaction(`hg:${"e".repeat(64)}:confirm`);
+  assert.equal(await f.service.button(foreign.button), false);
+  assert.deepEqual(foreign.calls, []);
+  // Concurrent clicks on a /deploy card likewise settle once.
+  f.advance(300_000);
+  await preview(f);
+  const pendingId = f.state.pending().at(-1)!.id;
+  const clicks = [interaction(`self-deploy:confirm:${pendingId}`), interaction(`self-deploy:confirm:${pendingId}`)];
+  assert.deepEqual(await Promise.all(clicks.map(i => f.service.button(i.button))), [true, true]);
+  assert.equal(f.state.jobs().length, 2);
+  assert.ok(clicks.map(last).some(text => /正在处理/.test(text)));
 });

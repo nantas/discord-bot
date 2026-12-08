@@ -297,6 +297,48 @@ export function instructionWorkflows(config: {
     ...[...(config.v2Workflows?.values() ?? [])].map(workflow => [workflow.repository.toLowerCase(), { repoRoot: workflow.repoRoot }] as const)]);
 }
 
+export type HumanGateHostPort = {
+  getPendingGate(gateId: string): { workId: string; payloadHash: string; expectedSha: string | null } | undefined;
+  deliverGateReply(reply: { gateId: string; payloadHash: string; actorId: string; sha: string | null; optionId: string | null;
+    inputText: string | null }, actorAuthorised: boolean): Promise<string>;
+};
+export type HumanGateButton = { customId: string; user: { id: string; bot: boolean } };
+
+const humanGateButtonPattern = /^hg:([^:\s]+):([^\s]+)$/;
+
+/** Human replies for the semantic host's gate outcomes; unknown outcomes stay generic. */
+export const humanGateOutcomeText: Record<string, string> = {
+  delivered: "已提交，事务将继续推进。",
+  unauthorized: "你没有该确认卡的权限。",
+  ignored_terminal: "该工作已结束，确认不再生效。",
+  not_found: "确认卡无效或已过期。",
+  invalid: "确认与卡片不一致，请核对后重试。",
+  stale: "确认已失效，请查看最新卡片。",
+};
+
+/**
+ * Routes one `hg:` button: self-deploy cards first, then the semantic host's pending gates.
+ * Returns `false` without replying when neither side recognises the gate.
+ */
+export async function dispatchHumanGateButton(interaction: HumanGateButton, deps: {
+  deployButton: (interaction: HumanGateButton) => Promise<boolean>;
+  host?: HumanGateHostPort;
+  isActorAuthorized: (actorId: string, pending: { workId: string }) => boolean | Promise<boolean>;
+  reply: (content: string) => Promise<unknown>;
+}): Promise<boolean> {
+  if (await deps.deployButton(interaction)) return true;
+  const match = humanGateButtonPattern.exec(interaction.customId);
+  if (!match || !deps.host) return false;
+  const [, gateId, optionId] = match;
+  const pending = deps.host.getPendingGate(gateId);
+  if (!pending) return false;
+  const authorized = !interaction.user.bot && await deps.isActorAuthorized(interaction.user.id, pending);
+  const outcome = await deps.host.deliverGateReply({ gateId, payloadHash: pending.payloadHash, actorId: interaction.user.id,
+    sha: pending.expectedSha, optionId, inputText: null }, authorized);
+  await deps.reply(humanGateOutcomeText[outcome] ?? "确认卡暂时无法处理，请稍后重试。");
+  return true;
+}
+
 export function mergeGateId(pendingId: string) {
   return createHash("sha256").update(`self-deploy-merge:${pendingId}`).digest("hex");
 }

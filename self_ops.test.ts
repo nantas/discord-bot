@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { readRepoInstructionContext } from "./repo_context.ts";
-import { canonicalSelfOpsPath, classifyDiscordInteractionFailure, instructionWorkflows, type RepairEvidence, collectSelfOpsDiagnostics, evaluateRepairPrGuard, mergeGateId, redactSelfOpsText,
+import { canonicalSelfOpsPath, classifyDiscordInteractionFailure, dispatchHumanGateButton, instructionWorkflows, type RepairEvidence, collectSelfOpsDiagnostics, evaluateRepairPrGuard, mergeGateId, redactSelfOpsText,
   redactSelfOpsValue, requiredVerificationLevels, selfOpsLeak, validateRolloutTarget } from "./self_ops.ts";
 
 const token = "ghp_syntheticNeverDisclose";
@@ -210,3 +210,44 @@ test("the registry-context adapter admits v2-only repositories alongside v1 work
 function realpathish(path: string) {
   return canonicalSelfOpsPath(path);
 }
+
+test("hg: buttons go to self-deploy first, then to the semantic host with the pending gate's exact reply", async () => {
+  const gateId = "a".repeat(64);
+  const calls: { deploy: string[]; replies: unknown[]; delivered: unknown[]; authorized: string[] } = { deploy: [], replies: [], delivered: [], authorized: [] };
+  const run = async (outcome: string, pending: { workId: string; payloadHash: string; expectedSha: string | null } | undefined, { bot = false, authorized = true } = {}) => {
+    const host = { getPendingGate: (id: string) => (id === gateId ? pending : undefined),
+      async deliverGateReply(reply: unknown, actorAuthorised: boolean) { calls.delivered.push({ reply, actorAuthorised }); return outcome; } };
+    const interaction = { customId: `hg:${gateId}:approve`, user: { id: "92", bot } };
+    const handled = await dispatchHumanGateButton(interaction, {
+      async deployButton() { calls.deploy.push(interaction.customId); return false; },
+      host, isActorAuthorized: async actorId => { calls.authorized.push(actorId); return authorized; },
+      reply: async content => { calls.replies.push(content); },
+    });
+    return { handled, reply: calls.replies.at(-1) };
+  };
+  const pending = { workId: "w1", payloadHash: "b".repeat(64), expectedSha: "c".repeat(40) };
+  const ok = await run("delivered", pending);
+  assert.deepEqual(ok, { handled: true, reply: "已提交，事务将继续推进。" });
+  assert.deepEqual(calls.delivered, [{ reply: { gateId, payloadHash: pending.payloadHash, actorId: "92", sha: pending.expectedSha, optionId: "approve", inputText: null },
+    actorAuthorised: true }]);
+  assert.deepEqual(calls.authorized, ["92"]);
+  assert.equal((await run("unauthorized", pending, { authorized: false })).reply, "你没有该确认卡的权限。");
+  assert.equal(calls.delivered.at(-1)!.actorAuthorised, false);
+  assert.equal((await run("unauthorized", pending, { bot: true })).reply, "你没有该确认卡的权限。");
+  assert.deepEqual(calls.authorized, ["92", "92"], "a bot never reaches the authorizer");
+  assert.equal((await run("ignored_terminal", pending)).reply, "该工作已结束，确认不再生效。");
+  assert.equal((await run("invalid", { ...pending, expectedSha: null })).reply, "确认与卡片不一致，请核对后重试。");
+  assert.equal(calls.delivered.at(-1)!.reply.sha, null);
+  assert.equal((await run("stale", pending)).reply, "确认已失效，请查看最新卡片。");
+  assert.equal((await run("something_new", pending)).reply, "确认卡暂时无法处理，请稍后重试。");
+  // Unknown gates and self-deploy-handled clicks never reach the host or send a bogus reply.
+  const before = calls.delivered.length;
+  const replies = calls.replies.length;
+  assert.equal((await run("delivered", undefined)).handled, false);
+  const deploy = await dispatchHumanGateButton({ customId: `hg:${"d".repeat(64)}:confirm`, user: { id: "92", bot: false } }, {
+    deployButton: async () => true, isActorAuthorized: () => assert.fail("unused"), reply: async () => assert.fail("unused"),
+  });
+  assert.equal(deploy, true);
+  assert.equal(calls.delivered.length, before);
+  assert.equal(calls.replies.length, replies);
+});
