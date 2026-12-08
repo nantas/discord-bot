@@ -737,12 +737,16 @@ test("createControlledGitHubWritePort.reconcile propagates work.repository witho
   store.registerWorkIndex(work);
 
   let remoteIssues: Array<{ title: string; body: string; html_url: string }> = [];
+  let linkHeader = "";
   const getUrls: string[] = [];
   const mockFetch: typeof fetch = async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     if ((init?.method ?? "GET") === "GET" && url.includes("/repos/owner/repo/issues?state=all")) {
       getUrls.push(url);
-      return new Response(JSON.stringify(remoteIssues), { status: 200 });
+      return new Response(JSON.stringify(remoteIssues), {
+        status: 200,
+        headers: linkHeader ? { link: linkHeader } : undefined,
+      });
     }
     if (init?.method === "POST" && url.endsWith("/repos/owner/repo/issues")) {
       const parsed = JSON.parse(String(init.body)) as { title: string; body: string };
@@ -802,6 +806,12 @@ test("createControlledGitHubWritePort.reconcile propagates work.repository witho
   const ambigRes = await port.reconcile!(store.getEffect("eff-dup")!);
   assert.deepEqual(ambigRes, { status: "unknown" });
   assert.equal(store.getEffect("eff-dup")?.settlement, "unknown");
+
+  // (c) Page 1 has 1 matching Issue AND Link: rel="next" (truncated) -> MUST return unknown, never found
+  remoteIssues = [{ title: "Dup Issue", body: "Same body", html_url: "https://github.com/owner/repo/issues/1" }];
+  linkHeader = '<https://api.github.com/repos/owner/repo/issues?state=all&per_page=100&page=2>; rel="next"';
+  const truncRes = await port.reconcile!(store.getEffect("eff-dup")!);
+  assert.deepEqual(truncRes, { status: "unknown" });
 });
 
 test("B9/R4: four real crash windows with SIGKILL subprocesses execute real production paths and produce exact=1 external object", async () => {

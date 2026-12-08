@@ -449,7 +449,18 @@ export function createControlledGitHubWritePort(deps: {
         const targetRef = (typeof parsed?.target === "string" ? parsed.target : undefined) ?? work?.target ?? null;
         const targetNum = parseTargetNumber(targetRef)
           ?? (typeof payload.number === "number" ? payload.number : undefined);
-        const isTruncated = (res: Response) => /;\s*rel="next"/.test(res.headers.get("link") ?? "");
+        const resolveMatches = (
+          matches: Array<{ html_url?: string }>,
+          res: Response,
+          itemCount: number,
+        ): ReconcileResult => {
+          if (matches.length > 1) return { status: "unknown" };
+          if (/;\s*rel="next"/.test(res.headers.get("link") ?? "") || itemCount >= 100) {
+            return { status: "unknown" };
+          }
+          if (matches.length === 1) return { status: "found", remoteReceipt: matches[0].html_url! };
+          return { status: "absent" };
+        };
 
         if (effect.intent === "create_issue") {
           const expectedTitle = typeof payload.title === "string" ? payload.title : undefined;
@@ -469,9 +480,7 @@ export function createControlledGitHubWritePort(deps: {
             && (item.body ?? "") === expectedBody
             && typeof item.html_url === "string"
             && item.html_url.trim().length > 0);
-          if (matches.length === 1) return { status: "found", remoteReceipt: matches[0].html_url! };
-          if (matches.length > 1) return { status: "unknown" };
-          return isTruncated(res) ? { status: "unknown" } : { status: "absent" };
+          return resolveMatches(matches, res, items.length);
         }
 
         if (effect.intent === "issue_comment" || effect.intent === "comment") {
@@ -489,9 +498,7 @@ export function createControlledGitHubWritePort(deps: {
             (item.body ?? "") === expectedBody
             && typeof item.html_url === "string"
             && item.html_url.trim().length > 0);
-          if (matches.length === 1) return { status: "found", remoteReceipt: matches[0].html_url! };
-          if (matches.length > 1) return { status: "unknown" };
-          return isTruncated(res) ? { status: "unknown" } : { status: "absent" };
+          return resolveMatches(matches, res, items.length);
         }
 
         if (effect.intent === "submit_review" || effect.intent === "create_review") {
@@ -517,9 +524,7 @@ export function createControlledGitHubWritePort(deps: {
             && acceptedStates.has(item.state.toUpperCase())
             && typeof item.html_url === "string"
             && item.html_url.trim().length > 0);
-          if (matches.length === 1) return { status: "found", remoteReceipt: matches[0].html_url! };
-          if (matches.length > 1) return { status: "unknown" };
-          return isTruncated(res) ? { status: "unknown" } : { status: "absent" };
+          return resolveMatches(matches, res, items.length);
         }
 
         if (effect.intent === "create_pr") {
@@ -549,9 +554,7 @@ export function createControlledGitHubWritePort(deps: {
             && item.base?.ref === expectedBase
             && typeof item.html_url === "string"
             && item.html_url.trim().length > 0);
-          if (matches.length === 1) return { status: "found", remoteReceipt: matches[0].html_url! };
-          if (matches.length > 1) return { status: "unknown" };
-          return isTruncated(res) ? { status: "unknown" } : { status: "absent" };
+          return resolveMatches(matches, res, items.length);
         }
 
         return { status: "unknown" };
