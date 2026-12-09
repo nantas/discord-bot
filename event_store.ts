@@ -391,8 +391,12 @@ export function retiredRuntimeWrite(table: string): never {
 /** Drop every retired legacy table, trigger and index that still exists in this database. */
 export function resetRetiredRuntime(db: DatabaseSync): string[] {
   const retired = db.prepare(`SELECT type, name FROM sqlite_schema WHERE name IN (${retiredRuntimeTables.map(() => "?").join(", ")})
-    AND type IN ('table', 'trigger', 'index') ORDER BY CASE type WHEN 'trigger' THEN 0 WHEN 'index' THEN 1 ELSE 2 END`)
+    AND type IN ('table', 'trigger', 'index')`)
     .all(...retiredRuntimeTables);
+  const typeOrder: Record<string, number> = { trigger: 0, index: 1, table: 2 };
+  retired.sort((a, b) => typeOrder[String(a.type)] - typeOrder[String(b.type)] ||
+    (retiredRuntimeTables as readonly string[]).indexOf(String(a.name)) -
+    (retiredRuntimeTables as readonly string[]).indexOf(String(b.name)));
   const names = retired.map(({ type, name }) => {
     db.exec(`DROP ${String(type).toUpperCase()} IF EXISTS "${String(name)}"`);
     return String(name);
