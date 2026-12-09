@@ -29,6 +29,7 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj, str } from "@earendil-works/pi-schema";
 import { DurableStore } from "./durable_store.ts";
+import { discordPresentationPort } from "./durable_discord.ts";
 import type { HumanGateRequest } from "./durable_v2_types.ts";
 import { EventStore } from "./event_store.ts";
 import { configureReadOnlyChildTools } from "./project_agent.ts";
@@ -1786,4 +1787,165 @@ test("host.reportWorkResult recovers partial multi-segment push via absent recon
   const newAfterStop = await host.reportWorkResult({ workId: wId, summary: "new summary", reportKey: "rep-new" });
   assert.equal(newAfterStop.status, "unknown");
   assert.equal(sent.length, 2);
+});
+
+test("host.reportWorkResult with discordPresentationPort covers partLookupError, laterHistory (48h + 100+ msgs), and changedPayload", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "w2-probes-"));
+  mkdirSync(dir, { recursive: true });
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test-consumer");
+  let clock = 1_700_000_000_000;
+  const store = new DurableStore(eventStore, { leaseMs: 60_000, maxConcurrent: 2, now: () => clock });
+  const storage = await openNodeSqliteStorage(join(dir, "harness.sqlite3"));
+
+  const models = createModels();
+  models.setProvider(fauxProvider({ models: [{ id: "faux-model" }] }).provider);
+  const registry = createRegistry();
+
+  type StoredMsg = { id: string; author: { id: string }; content: string; timestamp: string };
+  const channelMessages: StoredMsg[] = [];
+  let failSecondPost = true;
+  let failPartLookup = false;
+  let postCount = 0;
+
+  const presentation = discordPresentationPort({
+    user: { id: "bot-1" } as never,
+    rest: {
+      async get(_route: string, options?: { query?: URLSearchParams }) {
+        const before = options?.query?.get("before");
+        const limit = Number(options?.query?.get("limit") ?? "100");
+        const ordered = [...channelMessages].reverse();
+        const startIdx = before ? ordered.findIndex((m) => m.id === before) + 1 : 0;
+        return ordered.slice(startIdx, startIdx + limit);
+      },
+      async post(_route: string, options?: { body?: { content?: string } }) {
+        postCount += 1;
+        if (postCount === 2 && failSecondPost) {
+          throw new Error("discord_500_tail");
+        }
+        const msg: StoredMsg = {
+          id: `m-${channelMessages.length + 1}`,
+          author: { id: "bot-1" },
+          content: String(options?.body?.content ?? ""),
+          timestamp: new Date(clock).toISOString(),
+        };
+        channelMessages.push(msg);
+        return { id: msg.id };
+      },
+    } as never,
+  });
+
+  const discordPort = createDiscordWorkResultPort({
+    store,
+    now: () => clock,
+    secrets: () => [],
+    async postMessage(channelId, body) {
+      postCount += 1;
+      if (postCount === 2 && failSecondPost) {
+        throw new Error("discord_500_tail");
+      }
+      const msg: StoredMsg = {
+        id: `m-${channelMessages.length + 1}`,
+        author: { id: "bot-1" },
+        content: body.content,
+        timestamp: new Date(clock).toISOString(),
+      };
+      channelMessages.push(msg);
+      void channelId;
+      return msg.id;
+    },
+    async findMessage(channelId, marker, since) {
+      if (failPartLookup && !marker.endsWith(":end")) {
+        throw new Error("discord_history_timeout");
+      }
+      return presentation.find(channelId, marker, since, AbortSignal.timeout(5_000));
+    },
+  });
+
+  let harness!: Harness;
+  const host = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "service-bot[bot]", githubApp: "bot-app" },
+    github: {
+      read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } },
+      write: { async write() { return "unused"; } },
+    },
+    worktrees: { async ensure() { return { path: dir }; } },
+    registryContext: async (repository) => ({
+      repository,
+      localPath: dir,
+      agentsPath: join(dir, "AGENTS.md"),
+      promptPaths: [],
+    }),
+    presentGate: async () => {},
+    revalidateApplyChange: async () => ({ ok: true }),
+    onReportWorkResult: discordPort.onReportWorkResult,
+    reconcileWorkResult: discordPort.reconcileWorkResult,
+  });
+
+  registry.install(host.scopeExtension());
+  registry.install(host.childExtension("read"));
+  registry.install(host.childExtension("write"));
+  harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  harness.resume();
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  const wId = workKey("owner/repo", "issue#404", "probes");
+  store.registerWorkIndex({
+    workId: wId,
+    repository: "owner/repo",
+    target: "issue#404",
+    anchorTaskId: "t-404",
+    childConversationId: "404",
+    discordScopeId: "channel:404",
+  });
+
+  const longSummary = `${"alpha ".repeat(200)}\n\n${"beta ".repeat(200)}`;
+  // Initial attempt: segment 1 posted at t0, segment 2 fails
+  await assert.rejects(
+    () => host.reportWorkResult({ workId: wId, summary: longSummary, reportKey: "rep-probes" }),
+    /discord_500_tail/,
+  );
+  assert.equal(channelMessages.length, 1);
+
+  // Probe 1 (partLookupError): endMarker is absent, then segment 1 lookup throws -> returns unknown with zero new POSTs
+  failPartLookup = true;
+  const postsBeforeLookupErr = postCount;
+  const lookupErrRes = await host.reportWorkResult({ workId: wId, summary: longSummary, reportKey: "rep-probes" });
+  assert.equal(lookupErrRes.status, "unknown");
+  assert.equal(postCount, postsBeforeLookupErr);
+  assert.equal(channelMessages.length, 1);
+
+  // Probe 2 (laterHistory): advance clock 48 hours and insert 120 newer messages -> effect.createdAt paginates to segment 1, skips re-posting it, and sends only segment 2
+  failPartLookup = false;
+  failSecondPost = false;
+  clock += 48 * 3600 * 1000;
+  for (let i = 0; i < 120; i += 1) {
+    channelMessages.push({
+      id: `noise-${i + 1}`,
+      author: { id: "user-1" },
+      content: `noise ${i}`,
+      timestamp: new Date(clock - (120 - i) * 1000).toISOString(),
+    });
+  }
+  const postsBeforeRecover = postCount;
+  const recovered = await host.reportWorkResult({ workId: wId, summary: longSummary, reportKey: "rep-probes" });
+  assert.equal(recovered.status, "receipt");
+  assert.equal(postCount, postsBeforeRecover + 1);
+  assert.equal(channelMessages.at(-1)?.content.includes("beta "), true);
+
+  // Probe 3 (changedPayload): replaying same reportKey with different summary throws work_effect_conflict even after receipt + stopWork
+  await assert.rejects(
+    () => host.reportWorkResult({ workId: wId, summary: "tampered summary", reportKey: "rep-probes" }),
+    /work_effect_conflict/,
+  );
+  await host.stopWork({ workId: wId, disposition: "stopped", reason: "done" }, BACKGROUND_CONTEXT);
+  await assert.rejects(
+    () => host.reportWorkResult({ workId: wId, summary: "tampered summary", reportKey: "rep-probes" }),
+    /work_effect_conflict/,
+  );
 });

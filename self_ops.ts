@@ -449,6 +449,8 @@ export function createDiscordWorkResultPort(deps: {
   reconcileWorkResult: (effect: EffectRecord) => Promise<ReconcileResult>;
 } {
   const now = deps.now ?? Date.now;
+  const resolveSince = (effectId: string) =>
+    deps.store.getEffectCreatedAt(effectId) ?? (now() - 86_400_000);
   return {
     async onReportWorkResult({ work, effectId, summary }) {
       const channelId = work.discordScopeId.match(/^channel:([1-9][0-9]*)$/)?.[1];
@@ -457,11 +459,16 @@ export function createDiscordWorkResultPort(deps: {
       const cleaned = redactSecretText(redactInlineLocalPaths(summary), knownSecrets).trim();
       const segments = splitDiscordReply(cleaned || "任务已完成。");
       const endMarker = `r:${effectId.slice(0, 16)}:end`;
-      const since = now() - 86_400_000;
+      const since = resolveSince(effectId);
       let lastMessageId = "";
       for (let i = 0; i < segments.length; i += 1) {
         const marker = i === segments.length - 1 ? endMarker : `r:${effectId.slice(0, 16)}:${i}`;
-        const existing = await deps.findMessage(channelId, marker, since).catch(() => undefined);
+        let existing: string | undefined;
+        try {
+          existing = await deps.findMessage(channelId, marker, since);
+        } catch (error) {
+          throw new Error("result_history_unavailable", { cause: error });
+        }
         const messageId = existing ?? await deps.postMessage(channelId, {
           content: `${segments[i]}\n-# ${marker}`,
           nonce: marker,
@@ -477,8 +484,9 @@ export function createDiscordWorkResultPort(deps: {
       const channelId = work?.discordScopeId.match(/^channel:([1-9][0-9]*)$/)?.[1];
       if (!channelId) return { status: "unknown" };
       const endMarker = `r:${effect.effectId.slice(0, 16)}:end`;
+      const since = resolveSince(effect.effectId);
       try {
-        const found = await deps.findMessage(channelId, endMarker, now() - 86_400_000);
+        const found = await deps.findMessage(channelId, endMarker, since);
         return found ? { status: "found", remoteReceipt: found } : { status: "absent" };
       } catch {
         return { status: "unknown" };

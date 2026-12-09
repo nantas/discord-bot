@@ -1634,11 +1634,21 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
 
   function reportWorkResult(input: { workId: string; summary: string; reportKey?: string }) {
     const effectId = stableKey("result_report", input.workId, input.reportKey ?? input.summary);
+    const payloadSummary = canonicalPayloadSummary("result_report", { workId: input.workId, summary: input.summary });
     return locks.withWorkLock(input.workId, async () => {
       if (!deps.onReportWorkResult) throw new Error("report_work_result_port_unavailable");
       const existingEffect = deps.store.getEffect(effectId);
-      if (existingEffect?.settlement === "receipt") {
-        return { status: "receipt" as const, effectId, remoteReceipt: existingEffect.remoteReceipt! };
+      if (existingEffect) {
+        if (
+          existingEffect.workId !== input.workId
+          || existingEffect.intent !== "result_report"
+          || existingEffect.canonicalPayloadSummary !== payloadSummary
+        ) {
+          throw new Error(`work_effect_conflict: ${effectId}`);
+        }
+        if (existingEffect.settlement === "receipt") {
+          return { status: "receipt" as const, effectId, remoteReceipt: existingEffect.remoteReceipt! };
+        }
       }
       const currentWork = deps.store.getWorkIndex(input.workId);
       const hasPendingGate = !!deps.store.events.db.prepare(
@@ -1651,7 +1661,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
         effectId,
         workId: input.workId,
         intent: "result_report",
-        canonicalPayloadSummary: canonicalPayloadSummary("result_report", { workId: input.workId, summary: input.summary }),
+        canonicalPayloadSummary: payloadSummary,
       });
       const { claimed, effect } = deps.store.markWorkEffectUnknown(effectId);
       if (effect.settlement === "receipt") {
@@ -1671,9 +1681,16 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
           return { status: "unknown" as const, effectId };
         }
       }
-      const remoteReceipt = await deps.onReportWorkResult({ work: currentWork, effectId, summary: input.summary });
-      const saved = deps.store.recordWorkEffectReceipt(effectId, remoteReceipt);
-      return { status: "receipt" as const, effectId, remoteReceipt: saved.remoteReceipt! };
+      try {
+        const remoteReceipt = await deps.onReportWorkResult({ work: currentWork, effectId, summary: input.summary });
+        const saved = deps.store.recordWorkEffectReceipt(effectId, remoteReceipt);
+        return { status: "receipt" as const, effectId, remoteReceipt: saved.remoteReceipt! };
+      } catch (error) {
+        if (error instanceof Error && error.message === "result_history_unavailable") {
+          return { status: "unknown" as const, effectId };
+        }
+        throw error;
+      }
     });
   }
 
