@@ -518,13 +518,8 @@ async function restartLaunchAgent({ exec, label, service, pid, alive, wait, tole
         return excludedPid;
       }
     }
-    const candidate = await captureLogSince();
     await stop(current.pid, true);
     excludedPid = current.pid;
-    if ((await pollReplacement()).pid) {
-      commitLogSince(candidate);
-      return excludedPid;
-    }
   }
   throw new VerificationError('LaunchAgent restarted before a clean log window could be captured');
 }

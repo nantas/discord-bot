@@ -1067,6 +1067,39 @@ for (const scenario of ["pre-switch-error", "auto-old-error", "auto-start-error"
   });
 }
 
+test("allow-stopped fails closed when launchd continuously respawns before an idle log boundary", async context => {
+  const f = rolloutFixture(context, { stopped: true });
+  const stdoutLog = join(f.deployRoot, "stdout.log");
+  const stderrLog = join(f.deployRoot, "stderr.log");
+  writeFileSync(stdoutLog, "");
+  writeFileSync(stderrLog, "");
+  let pid = 0;
+  let nextPid = 3000;
+  let kills = 0;
+  const exec = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) => {
+    if (file !== "/bin/launchctl") return f.options.exec(file, args, opts);
+    if (args[0] === "list") {
+      if (f.current().sha === f.sha && !pid) pid = ++nextPid;
+      return { code: 0, stdout: `${pid || "-"}\t0\t${serviceLabel}\n` };
+    }
+    if (args[0] === "kill") {
+      kills++;
+      appendFileSync(stdoutLog, "discord-project-bot ready\n");
+      pid = 0;
+      return { code: 0, stdout: "" };
+    }
+    assert.equal(args[0], "kickstart");
+    pid = ++nextPid;
+    appendFileSync(stdoutLog, "discord-project-bot ready\n");
+    return { code: 0, stdout: "" };
+  };
+  await assert.rejects(rollout({ ...f.options, exec, stdoutLog, stderrLog, readLog: undefined,
+    alive: (value: number) => value === pid, apply: true, allowStopped: true, expectedSha: f.sha }),
+    /LaunchAgent restarted before a clean log window could be captured/);
+  assert.ok(kills >= 3);
+  assert.equal(f.current().releaseId, f.previous.releaseId);
+});
+
 test("rollback recovery tolerates the failing new PID exiting during SIGTERM", async context => {
   const f = rolloutFixture(context, { badReplacement: true });
   let kills = 0;
