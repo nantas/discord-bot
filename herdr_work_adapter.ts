@@ -140,6 +140,45 @@ export function extractLatestAssistantTurn(sessionPath: string): AssistantTurn |
   return latest;
 }
 
+export function hasSessionMessageActivity(sessionPath: string): boolean {
+  const stat = lstatSync(sessionPath, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error("unsafe_work_session_file");
+  }
+
+  const raw = readFileSync(sessionPath, "utf8");
+  const lines = raw.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+
+    let entry: unknown;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+
+    let messageObj: Record<string, unknown> | undefined;
+    if (record.type === "message" && record.message && typeof record.message === "object") {
+      messageObj = record.message as Record<string, unknown>;
+    } else if (record.role === "user" || record.role === "assistant") {
+      messageObj = record;
+    }
+
+    if (messageObj && (messageObj.role === "user" || messageObj.role === "assistant")) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function ensureHerdrWorkHandlesSchema(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS herdr_work_handles (
@@ -157,6 +196,7 @@ export function ensureHerdrWorkHandlesSchema(db: DatabaseSync): void {
   const cols = db.prepare(`PRAGMA table_info(herdr_work_handles)`).all() as { name?: unknown }[];
   if (!cols.some((c) => c.name === "initial_send_state")) {
     db.exec(`ALTER TABLE herdr_work_handles ADD COLUMN initial_send_state TEXT NOT NULL DEFAULT 'pending'`);
+    db.exec(`UPDATE herdr_work_handles SET initial_send_state = 'sent' WHERE address IS NOT NULL`);
   }
 }
 
@@ -466,7 +506,11 @@ export function createHerdrWorkAdapter(deps: HerdrWorkAdapterDeps): HerdrWorkAda
           const boundSessionPath = existingHandle?.sessionPath ?? sessionPath;
           const effectiveRepoPath = existingHandle?.repoPath ?? input.repoPath;
           const alreadySent = existingHandle?.initialSendState === "sent";
-          if (alreadySent || input.objective.length === 0 || extractLatestAssistantTurn(boundSessionPath) !== null) {
+          const terminalActive =
+            bound.status === "working"
+            || (typeof bound.turn === "number" && bound.turn > 0)
+            || hasSessionMessageActivity(boundSessionPath);
+          if (alreadySent || input.objective.length === 0 || terminalActive) {
             upsertHandle(db, {
               workId: input.workId,
               terminalName,

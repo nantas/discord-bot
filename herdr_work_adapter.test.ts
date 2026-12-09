@@ -17,6 +17,7 @@ import {
   createHerdrWorkAdapter,
   ensureHerdrWorkHandlesSchema,
   extractLatestAssistantTurn,
+  hasSessionMessageActivity,
   HERDR_WORK_TERMINAL_NAME_RE,
   herdrWorkSessionPath,
   herdrWorkTerminalName,
@@ -933,4 +934,86 @@ test("regression(Fix 4): startWork returns ignored_terminal for stopped work eve
     disposition: "stopped",
     localHandlesReaped: false,
   });
+});
+
+test("regression(R3-round2): ACK lost while terminal is working or JSONL has user message does not re-send on rebind", async (t) => {
+  const { stateDir, repoPath, store, eventStore } = setupEnv(t);
+  const workId = "work-ack-lost-working";
+  const terminalName = herdrWorkTerminalName(workId);
+  const sessionPath = herdrWorkSessionPath(stateDir, workId);
+
+  let runCalls = 0;
+  let sendCalls = 0;
+  let live = false;
+
+  const adapter = createHerdrWorkAdapter({
+    store,
+    stateDir,
+    hcExec: async (args) => {
+      if (args[0] === "ls") {
+        return JSON.stringify({
+          terminals: live
+            ? [{ address: "t950", state: "live", name: terminalName, cwd: repoPath, status: "working" }]
+            : [],
+        });
+      }
+      if (args[0] === "run") {
+        runCalls += 1;
+        live = true;
+        return JSON.stringify({ address: "t950" });
+      }
+      if (args[0] === "send") {
+        sendCalls += 1;
+        // Objective was actually delivered and terminal is now working + JSONL has user message,
+        // but the ACK was lost over IPC.
+        writeFileSync(
+          sessionPath,
+          `${JSON.stringify({
+            type: "message",
+            id: "u-1",
+            message: { role: "user", content: [{ type: "text", text: "Do work" }] },
+          })}\n`,
+          "utf8",
+        );
+        throw new Error("send_ack_lost");
+      }
+      throw new Error(`unexpected hc args: ${args.join(" ")}`);
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      adapter.startWork({
+        workId,
+        repository: "nantas/discord-bot",
+        target: "issue:119",
+        repoPath,
+        objective: "Do work",
+        discordScopeId: "scope:1",
+        anchorTaskId: "task:1",
+      }),
+    /send_ack_lost/,
+  );
+
+  assert.equal(hasSessionMessageActivity(sessionPath), true);
+  assert.equal(extractLatestAssistantTurn(sessionPath), null);
+
+  // Rebind sees working terminal + user message activity -> must NOT re-send!
+  const rebound = await adapter.startWork({
+    workId,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Do work",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.ok("status" in rebound && rebound.status === "rebound");
+  assert.equal(runCalls, 1);
+  assert.equal(sendCalls, 1);
+
+  const row = eventStore.db
+    .prepare("SELECT initial_send_state FROM herdr_work_handles WHERE work_id = ?")
+    .get(workId) as { initial_send_state: string } | undefined;
+  assert.equal(row?.initial_send_state, "sent");
 });
