@@ -363,6 +363,28 @@ export class EventBus {
     }
   }
 
+  private async readExternalIssueComment(pointer: EventPointer, ref: ObjectRef, workflow: WorkflowV2, allowEdited: boolean, signal?: AbortSignal) {
+    const readers = this.ports.pullRequestActivity;
+    const readableAction = pointer.action === "created" || (allowEdited && pointer.action === "edited");
+    if (!readableAction || !pointer.commentId || !readers) return;
+    try {
+      const comment = await readers.readIssueComment(ref, workflow, pointer.commentId, signal);
+      if (comment && !readers.isSelfAuthor(comment.author)) return comment;
+    } catch (error) {
+      if (!(error instanceof InvalidGitHubActivity)) throw error;
+    }
+  }
+
+  private issueCommentAnnouncement(pointer: EventPointer, ref: ObjectRef, state: ObjectState,
+    comment: NonNullable<Awaited<ReturnType<PullRequestActivityReaders["readIssueComment"]>>>): ProjectEvent {
+    const { number } = ref.object;
+    const commentTarget = state.kind === "pull_request" ? "pull_request" : "issue";
+    const text = (value?: string | null) => value ? sanitizeControlPlaneText(value, this.ports.secrets?.() ?? []) : undefined;
+    return { id: stableKey(commentTarget === "pull_request" ? "pr-issue-comment-feed" : "issue-comment-feed", ref.repository.id, number, comment.commentId),
+      at: pointer.receivedAt, type: "IssueCommentEvent", action: "created", commentTarget, actor: comment.author.login,
+      number, title: text(state.title), commentBody: text(comment.body), url: comment.url };
+  }
+
   private async processEvent(row: InboxRow, pointer: EventPointer, ref: ObjectRef, signal?: AbortSignal): Promise<void> {
     const workflow = this.workflow(ref);
     if (!workflow) {
@@ -376,7 +398,21 @@ export class EventBus {
         const decision = EventBus.route(v2Workflow, pointer, state);
         const broadcast = decision.route === "notice" && state.kind === "pull_request" &&
           !!this.ports.pullRequestActivity && !!this.ports.enqueueAnnouncement && isPullRequestBroadcast(pointer, state);
-        if (!broadcast) await this.ports.routeV2({ ...decision, pointer, workflow: v2Workflow, state }, signal);
+        if (!broadcast) {
+          if (pointer.event === "issue_comment") {
+            const comment = await this.readExternalIssueComment(pointer, ref, v2Workflow, decision.route === "agent", signal);
+            if (signal?.aborted) return;
+            if (comment) {
+              if (decision.route === "notice" && this.ports.enqueueAnnouncement) {
+                this.ports.enqueueAnnouncement(v2Workflow, this.issueCommentAnnouncement(pointer, ref, state, comment));
+              } else {
+                await this.ports.routeV2({ ...decision, pointer: { ...pointer, actor: comment.author.login }, workflow: v2Workflow, state }, signal);
+              }
+            }
+          } else {
+            await this.ports.routeV2({ ...decision, pointer, workflow: v2Workflow, state }, signal);
+          }
+        }
         const storedEvent: StoredInboxEvent = {
           deliveryId: pointer.deliveryId,
           eventKey: decision.eventKey,

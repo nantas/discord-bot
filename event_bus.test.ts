@@ -9,7 +9,8 @@ import { EventBus, openNativeEventBus, type EventBusPorts } from "./event_bus.ts
 import { createGitHubObjectReader, createGitHubPullRequestActivityReaders, createRecentGitHubObjectsReader, InvalidGitHubActivity } from "./event_github.ts";
 import { createRelayTransport, type SequencedEvent } from "./event_relay.ts";
 import { stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
-import { openNativeState, type NativeConfig } from "./native_config.ts";
+import { openNativeState, type NativeConfig, type WorkflowV2 } from "./native_config.ts";
+import { createSelfAuthorMatcher } from "./native_github.ts";
 import type { ProjectEvent } from "./project_agent.ts";
 import { openProjectFeed } from "./project_feed.ts";
 import { normalizePointer } from "./relay/pointer.ts";
@@ -147,6 +148,204 @@ test("PR activity readers reject mismatched object IDs and cross-repository or c
     const readers = createGitHubPullRequestActivityReaders(async () => Response.json(response));
     await assert.rejects(readers[read](pr, workflow(), 1), InvalidGitHubActivity);
   }
+});
+
+const issueApiUrl = `https://api.github.com/repos/${repo.fullName}/issues/${issue.object.number}`;
+const issueUrl = `https://github.com/${repo.fullName}/issues/${issue.object.number}`;
+
+function issueComment(sequence: number, ref = issue, action = "created") {
+  return event(sequence, ref, { event: "issue_comment", action, commentId: sequence, actor: "webhook-sender" });
+}
+
+function issueCommentFixture(context: TestContext, readers?: EventBusPorts["pullRequestActivity"], stage: string | null = null) {
+  const announcements: ProjectEvent[] = [];
+  const routes: Parameters<NonNullable<EventBusPorts["routeV2"]>>[0][] = [];
+  const workflow: WorkflowV2 & { configRevision: string } = {
+    version: 2, repository: repo.fullName, repoRoot: "/fake/repo", discordChannel: "test-channel", configRevision: "revision-1",
+    approval: { approverGroup: "maintainers", discord: true, github: true },
+    serviceIdentity: { actorId: "discord-bot", githubApp: "local-agent" },
+    routing: { issue: { ready: "agent" }, defaultRoute: "notice", ...(stage === "ready" ? { pullRequest: { issue_comment: "agent" } } : {}) },
+  };
+  const fakeSecret = "fake-comment-fixture-value";
+  const f = fixture(context, {
+    v2Workflows: new Map([[repo.fullName, workflow]]),
+    readObjectV2: async (ref) => ref.object.kind === "issue" ? { ...issueState, stage, title: `Title ${fakeSecret}` } : prState,
+    pullRequestActivity: readers,
+    secrets: () => [fakeSecret],
+    routeV2: async (intent) => { routes.push(intent); },
+    enqueueAnnouncement: (_workflow, item) => announcements.push(item),
+  }, new Map());
+  return { ...f, announcements, routes, fakeSecret, statuses: () => readRows(f.database, "SELECT status FROM event_inbox ORDER BY position") };
+}
+
+test("conversation readers bind issue comments to the issue and PR review readers reject issues", async () => {
+  const comment = { id: 1, issue_url: issueApiUrl, user: outside, body: "Useful comment" };
+  let item = comment;
+  const requests: string[] = [];
+  const readers = createGitHubPullRequestActivityReaders(async (input) => {
+    requests.push(String(input));
+    return Response.json(item);
+  });
+  assert.deepEqual(await readers.readIssueComment(issue, workflow(), 1), {
+    commentId: 1, author: outside, body: comment.body, url: `${issueUrl}#issuecomment-1`,
+  });
+  for (item of [{ ...comment, issue_url: `${issueApiUrl}0` },
+    { ...comment, issue_url: issueApiUrl.replace(repo.fullName, otherRepo.fullName) },
+    { ...comment, id: 2 }, { ...comment, user: { ...outside, id: 0 } }]) {
+    await assert.rejects(readers.readIssueComment(issue, workflow(), 1), InvalidGitHubActivity);
+  }
+  assert.deepEqual(requests, Array(5).fill(`https://api.github.com/repos/${repo.fullName}/issues/comments/1`));
+  await assert.rejects(readers.readIssueComment(issue, { repository: otherRepo.fullName }, 1), InvalidGitHubActivity);
+  await assert.rejects(readers.readPullRequestReview(issue, workflow(), 1), InvalidGitHubActivity);
+  await assert.rejects(readers.readPullRequestReviewComment(issue, workflow(), 1), InvalidGitHubActivity);
+  assert.equal(requests.length, 5);
+});
+
+const selfCommentAuthors = [
+  { login: "Human-Login", id: 101 }, { login: "local-app[bot]", id: 102 },
+  { login: "grok-app[bot]", id: 103 }, { login: "extra-login", id: 104 },
+  { login: "renamed-local-app[bot]", id: 105 }, { login: "renamed-grok-app[bot]", id: 106 },
+  { login: "verified-app[bot]", id: 107 }, { login: "renamed-verified-app[bot]", id: 108 }, { login: "extra-account", id: 109 },
+];
+const isSelfCommentAuthor = createSelfAuthorMatcher({
+  human: { login: "human-login" }, "local-agent": { botUserId: 105 }, "grok-bot": { botUserId: 106 }, verified: { botUserId: 108 },
+}, new Map([["local-agent", { slug: "local-app" }], ["grok-bot", { slug: "grok-app" }], ["verified", { slug: "verified-app" }]]),
+["extra-login", "109"]);
+
+for (const stage of [null, "ready"] as const) {
+  test(`v2 issue comment ${stage === "ready" ? "agent" : "notice"} route filters every configured self author`, async (context) => {
+    const requests: number[] = [];
+    const authors = [...selfCommentAuthors.slice(0, 4), outside, ...selfCommentAuthors.slice(4)];
+    const f = issueCommentFixture(context, {
+      ...createGitHubPullRequestActivityReaders(async (input) => {
+        const id = Number(new URL(String(input)).pathname.split("/").at(-1));
+        requests.push(id);
+        return Response.json({ id, issue_url: issueApiUrl, user: authors[id - 1], body: `Comment ${f.fakeSecret}` });
+      }), isSelfAuthor: isSelfCommentAuthor,
+    }, stage);
+    // The first relay page contains four self-authored comments and one external comment on the same issue.
+    const firstPage = [1, 2, 3, 4, 5];
+    f.events.push(...firstPage.map((id) => issueComment(id)));
+    await f.consume();
+    assert.deepEqual(requests, firstPage);
+    assert.deepEqual(f.statuses(), firstPage.map(() => ({ status: "processed" })));
+    const remaining = authors.slice(5).map((_, index) => index + 6);
+    f.events.push(...remaining.map((id) => issueComment(id)));
+    await f.consume();
+    assert.deepEqual(requests, [...firstPage, ...remaining]);
+    assert.deepEqual(f.statuses(), authors.map(() => ({ status: "processed" })));
+    if (stage === "ready") {
+      assert.deepEqual(f.announcements, []);
+      assert.equal(f.routes.length, 1);
+      assert.equal(f.routes[0].route, "agent");
+      const { sequence: _sequence, ...pointer } = issueComment(5);
+      assert.deepEqual(f.routes[0].pointer, { ...pointer, actor: outside.login });
+    } else {
+      assert.deepEqual(f.routes, []);
+      assert.deepEqual(f.announcements, [{ id: stableKey("issue-comment-feed", repo.id, issue.object.number, 5), at: time,
+        type: "IssueCommentEvent", action: "created", commentTarget: "issue", actor: outside.login, number: issue.object.number,
+        title: "Title [REDACTED]", commentBody: "Comment [REDACTED]", url: `${issueUrl}#issuecomment-5` }]);
+    }
+  });
+}
+
+test("v2 issue comment notice route skips edited and deleted issue or PR comments and comments without IDs or readers", async (context) => {
+  const readActivity = context.mock.fn(async () => new Response(null, { status: 404 }));
+  const f = issueCommentFixture(context, activityReaders(readActivity));
+  f.events.push(issueComment(1, issue, "edited"), issueComment(2, issue, "deleted"),
+    issueComment(3, pr, "edited"), issueComment(4, pr, "deleted"), { ...issueComment(5), commentId: undefined });
+  await f.consume();
+  assert.equal(readActivity.mock.callCount(), 0);
+  assert.deepEqual(f.announcements, []);
+  assert.deepEqual(f.routes, []);
+  assert.deepEqual(f.statuses(), f.events.map(() => ({ status: "processed" })));
+
+  const withoutReaders = issueCommentFixture(context);
+  withoutReaders.events.push(issueComment(1), issueComment(2, pr));
+  await withoutReaders.consume();
+  assert.deepEqual(withoutReaders.announcements, []);
+  assert.deepEqual(withoutReaders.routes, []);
+  assert.deepEqual(withoutReaders.statuses(), [{ status: "processed" }, { status: "processed" }]);
+});
+
+test("v2 issue comment agent route verifies edited comments and skips self-authored edits and every deletion", async (context) => {
+  const requests: number[] = [];
+  const f = issueCommentFixture(context, {
+    ...createGitHubPullRequestActivityReaders(async (input) => {
+      const id = Number(new URL(String(input)).pathname.split("/").at(-1));
+      requests.push(id);
+      const prComment = id === 4 || id === 5;
+      return Response.json({ id, issue_url: prComment ? apiIssue : issueApiUrl, user: id === 1 ? selfCommentAuthors[0] : outside, body: "Edited" });
+    }), isSelfAuthor: isSelfCommentAuthor,
+  }, "ready");
+  // Self-authored and external edits on the issue, a deleted issue comment, then an external edit and a deletion on the PR.
+  f.events.push(issueComment(1, issue, "edited"), issueComment(2, issue, "edited"), issueComment(3, issue, "deleted"),
+    issueComment(4, pr, "edited"), issueComment(5, pr, "deleted"));
+  await f.consume();
+  assert.deepEqual(requests, [1, 2, 4]);
+  assert.deepEqual(f.statuses(), f.events.map(() => ({ status: "processed" })));
+  assert.deepEqual(f.announcements, []);
+  assert.deepEqual(f.routes.map((route) => [route.route, route.pointer.action, route.pointer.actor]),
+    [["agent", "edited", outside.login], ["agent", "edited", outside.login]]);
+  const { sequence: _issueSequence, ...issuePointer } = issueComment(2, issue, "edited");
+  assert.deepEqual(f.routes[0].pointer, { ...issuePointer, actor: outside.login });
+  assert.equal(f.routes[0]?.state?.kind, "issue");
+  const { sequence: _prSequence, ...prPointer } = issueComment(4, pr, "edited");
+  assert.deepEqual(f.routes[1].pointer, { ...prPointer, actor: outside.login });
+  assert.equal(f.routes[1]?.state?.kind, "pull_request");
+});
+
+test("an external issue comment read that finishes after abort is neither announced nor routed and stays pending", async (context) => {
+  let abort!: () => void;
+  let release!: () => void;
+  const readers = { ...activityReaders(), readIssueComment: async () => {
+    abort();
+    await new Promise<void>((resolve) => { release = resolve; });
+    return { commentId: 1, author: outside, body: "Late comment", url: `${issueUrl}#issuecomment-1` };
+  } };
+  for (const stage of [null, "ready"] as const) {
+    const controller = new AbortController();
+    abort = () => controller.abort();
+    const f = issueCommentFixture(context, readers, stage);
+    f.events.push(issueComment(1));
+    await f.bus.pullOnce(0);
+    const processing = f.bus.processOnce(controller.signal);
+    while (!release) await new Promise((resolve) => setTimeout(resolve, 1));
+    release();
+    await processing;
+    assert.deepEqual(f.announcements, []);
+    assert.deepEqual(f.routes, []);
+    assert.deepEqual(f.statuses(), [{ status: "pending" }]);
+    release = undefined!;
+  }
+});
+
+test("v2 issue comments skip missing or invalid activity and retry transient GitHub errors after backoff", async (context) => {
+  let transient = true;
+  const requests: number[] = [];
+  const f = issueCommentFixture(context, activityReaders(async (input) => {
+    const id = Number(new URL(String(input)).pathname.split("/").at(-1));
+    requests.push(id);
+    if (id === 1) return new Response(null, { status: 404 });
+    if (id === 3 && transient) return new Response(null, { status: 503 });
+    return Response.json({ id, issue_url: id === 2 ? `${issueApiUrl}0` : issueApiUrl, user: outside });
+  }));
+  f.events.push(...[1, 2, 3].map((id) => issueComment(id)));
+  await f.consume();
+  assert.deepEqual(requests, [1, 2, 3]);
+  assert.deepEqual(f.statuses(), [{ status: "processed" }, { status: "processed" }, { status: "pending" }]);
+  assert.equal(f.announcements.length, 0);
+  assert.deepEqual(f.pending, ["event"]);
+  transient = false;
+  await f.bus.processOnce();
+  assert.deepEqual(requests, [1, 2, 3]);
+  f.advance();
+  await f.bus.processOnce();
+  assert.deepEqual(requests, [1, 2, 3, 3]);
+  assert.deepEqual(f.statuses(), f.events.map(() => ({ status: "processed" })));
+  assert.deepEqual(f.routes, []);
+  assert.equal(f.announcements.length, 1);
+  assert.equal(f.announcements[0].url, `${issueUrl}#issuecomment-3`);
 });
 
 test("GitHub reader binds numeric repository identity and handles organization field values and failed reads", async () => {

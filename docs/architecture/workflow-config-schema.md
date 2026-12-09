@@ -177,7 +177,7 @@ Bot 进程与 Deployer 进程隔离。确认卡不授予 Bot 在自身进程内�
         "excludeGithubAuthors": {
           "type": "array", "uniqueItems": true, "default": [],
           "items": {"type": "string", "minLength": 1, "pattern": "^(?:[1-9][0-9]*|(?![0-9]+$)[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}(?:\\[bot\\])?)(?![\\s\\S])"},
-          "description": "Additional GitHub logins or positive integer user IDs excluded from PR activity broadcasts."
+          "description": "Additional GitHub logins or positive integer user IDs excluded from PR activity broadcasts, issue comment notices, and automatic issue_comment agent routing."
         },
         "hourlyThreads": {
           "type": "object", "additionalProperties": false, "required": ["enabled"],

@@ -124,7 +124,8 @@ export function createGitHubPullRequestActivityReaders(fetchRepository: typeof f
   async function readActivity(ref: ObjectRef, workflow: Pick<Workflow, "repository">, id: number, kind: "review" | "inline" | "conversation", signal?: AbortSignal) {
     const { number } = ref.object;
     const repo = workflow.repository;
-    if (ref.object.kind !== "pull_request" || repo.toLowerCase() !== ref.repository.fullName.toLowerCase() ||
+    if ((ref.object.kind !== "pull_request" && (kind !== "conversation" || ref.object.kind !== "issue")) ||
+      repo.toLowerCase() !== ref.repository.fullName.toLowerCase() ||
       !isSequence(ref.repository.id) || !ref.repository.id || !isSequence(number) || !number || !isSequence(id) || !id) {
       throw new InvalidGitHubActivity();
     }
@@ -147,7 +148,8 @@ export function createGitHubPullRequestActivityReaders(fetchRepository: typeof f
     if (item?.id !== id || !author || typeof parentUrl !== "string" || parentUrl.toLowerCase() !== expectedParent.toLowerCase()) {
       throw new InvalidGitHubActivity();
     }
-    return { item, author, body: typeof item.body === "string" ? item.body : undefined, url: `https://github.com/${repo}/pull/${number}` };
+    const url = `https://github.com/${repo}/${ref.object.kind === "pull_request" ? "pull" : "issues"}/${number}`;
+    return { item, author, body: typeof item.body === "string" ? item.body : undefined, url };
   }
 
   return {
