@@ -479,12 +479,20 @@ async function switchCurrent(root, releaseId) {
   finally { await rm(temporary, { force: true }); }
 }
 
-async function restartLaunchAgent({ exec, label, service, pid, alive, wait }) {
+async function restartLaunchAgent({ exec, label, service, pid, alive, wait, tolerateExited = false }) {
   if (!pid) {
     await checked(exec, '/bin/launchctl', ['kickstart', service], {}, 'could not kickstart LaunchAgent');
     return;
   }
-  await checked(exec, '/bin/launchctl', ['kill', 'SIGTERM', service], {}, 'could not request LaunchAgent shutdown');
+  if (!tolerateExited) {
+    await checked(exec, '/bin/launchctl', ['kill', 'SIGTERM', service], {}, 'could not request LaunchAgent shutdown');
+  } else if (alive(pid)) {
+    try {
+      await checked(exec, '/bin/launchctl', ['kill', 'SIGTERM', service], {}, 'could not request LaunchAgent shutdown');
+    } catch (error) {
+      if (alive(pid)) throw error;
+    }
+  }
   for (let attempt = 0; attempt < 30 && alive(pid); attempt++) await wait(1000);
   requireThat(!alive(pid), 'old LaunchAgent PID did not exit');
   let replacement = await launchInfo(exec, label);
@@ -517,7 +525,7 @@ async function logMarkers(readLog, stdoutLog, stderrLog) {
   return { stdout: stdout.marker, stderr: stderr.marker };
 }
 
-export async function rollout({ apply = false, rollback = false, sha, expectedSha, expectedTargetSha, expectedCurrentSha,
+export async function rollout({ apply = false, rollback = false, allowStopped = false, sha, expectedSha, expectedTargetSha, expectedCurrentSha,
   verifyTypecheck = false, release: requestedId, retain = defaultRetain,
   baseUrl, label = 'com.nantas.discord-bot', repoRoot, deployRoot = defaultDeployRoot,
   stdoutLog = defaultStdoutLog, stderrLog = defaultStderrLog, exec = command, fetcher = fetch, readLog = logTail,
@@ -530,6 +538,8 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
   requireThat(expectedSha === undefined || expectedTargetSha === undefined || expectedSha === expectedTargetSha,
     'conflicting expected target SHAs');
   expectedSha ??= expectedTargetSha;
+  requireThat(typeof allowStopped === 'boolean', 'allowStopped must be a boolean');
+  requireThat(!rollback || !allowStopped, '--allow-stopped is for deploy');
   requireThat(typeof verifyTypecheck === 'boolean', 'verifyTypecheck must be a boolean');
   requireThat(!rollback || (expectedSha === undefined && expectedCurrentSha === undefined && !verifyTypecheck),
     'expected SHA and typecheck options are for deploy');
@@ -555,8 +565,8 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
   if (!apply) return redact({ applied: false, action, current, target, plan, ...(rollback ? {} : { retain, availableRollback }) });
 
   const before = await launchInfo(exec, label);
-  requireThat(rollback ? before.state !== null : before.state === 'running' && before.pid > 0,
-    rollback ? 'rollback requires a loaded LaunchAgent' : 'rollout requires a running LaunchAgent');
+  requireThat(rollback || allowStopped ? before.state !== null : before.state === 'running' && before.pid > 0,
+    rollback ? 'rollback requires a loaded LaunchAgent' : allowStopped ? 'rollout requires a loaded LaunchAgent' : 'rollout requires a running LaunchAgent');
   let logSince = await logMarkers(readLog, stdoutLog, stderrLog);
   const currentEntry = await pathType(join(root, 'current'));
   requireThat(!currentEntry || (currentEntry.isSymbolicLink() && (current.valid || rollback)),
@@ -577,15 +587,18 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
       await prepareRelease({ root, repoRoot, exec, target, now, verifyTypecheck });
     requireThat(release, 'selected rollback release changed during preparation');
     const unchanged = await launchInfo(exec, label);
-    requireThat(unchanged.pid === before.pid && unchanged.state === before.state, 'LaunchAgent changed during rollout preparation');
+    const recoveringStopped = allowStopped && before.state !== 'running';
+    if (!recoveringStopped) requireThat(unchanged.pid === before.pid && unchanged.state === before.state, 'LaunchAgent changed during rollout preparation');
+    else requireThat(unchanged.state !== null, 'LaunchAgent unloaded during rollout preparation');
+    const activePid = unchanged.pid;
     logSince = await logMarkers(readLog, stdoutLog, stderrLog);
     const options = { baseUrl, label, deployRoot: root, exec, fetcher, stdoutLog, stderrLog, readLog, logSince };
-    const restart = pid => restartLaunchAgent({ exec, label, service, pid, alive, wait });
+    const restart = pid => restartLaunchAgent({ exec, label, service, pid, alive, wait, tolerateExited: recoveringStopped });
     await switchCurrent(root, release.releaseId);
     let status;
     try {
-      await restart(before.pid);
-      status = await waitForRelease(options, release, before.pid, wait);
+      await restart(activePid);
+      status = await waitForRelease(options, release, activePid, wait);
     } catch (error) {
       const failure = new VerificationError(error instanceof VerificationError ? error.message : 'replacement verification failed', { cause: error });
       failure.diagnostic = { autoRolledBack: false, restoredRelease: null, rollbackHealthy: false };
@@ -621,7 +634,7 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
         prunedReleases.push(candidate.releaseId);
       }
     }
-    return redact({ applied: true, action, release, previousRelease: previous.releaseId, prunedReleases, previousPid: before.pid,
+    return redact({ applied: true, action, release, previousRelease: previous.releaseId, prunedReleases, previousPid: activePid,
       ranNpmCi: !rollback, health: status });
   } finally { unlock(); }
 }
@@ -1227,7 +1240,7 @@ const repeatableFlags = new Set(['expect-action', 'expect-approval']);
 const flags = {
   preflight: { workflow: 'value', offline: true, ...targetFlags }, isolated: { workflow: 'value', 'repo-root': 'value', model: 'value', timeout: 'value' },
   'live-review': liveFlags, 'live-consult': liveFlags, 'live-exec': liveFlags, 'live-issue-create': liveFlags,
-  health: healthFlags, audit: { 'base-url': 'value', markdown: true }, rollout: { ...healthFlags, apply: true, rollback: true, sha: 'value', 'expected-sha': 'value', 'verify-typecheck': true, release: 'value', retain: 'value' },
+  health: healthFlags, audit: { 'base-url': 'value', markdown: true }, rollout: { ...healthFlags, apply: true, rollback: true, 'allow-stopped': true, sha: 'value', 'expected-sha': 'value', 'verify-typecheck': true, release: 'value', retain: 'value' },
   observe: { since: 'value', 'base-url': 'value', 'expect-action': 'value', 'expect-min-tx': 'value', 'expect-source-message': 'value',
     'expect-approval': 'value', 'expect-created-issue': true, 'expect-presentation': true, 'expect-no-drift': true,
     'expect-no-runner-crash': true, strict: true },

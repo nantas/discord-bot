@@ -26,6 +26,7 @@
   node "$verify" rollout --apply --expected-sha "$approved_sha"
   ```
 
+- 若不兼容的回滚导致已加载的 LaunchAgent 停止或反复崩溃，可在获准前向部署时加 `--allow-stopped`；仍须提供获批准的完整 `--expected-sha`。该选项不适用于回滚。
 - 使用实际的 `--label`，必要时加 `--deploy-root`、`--stdout-log`、`--stderr-log` 和 `--base-url`。默认保留最新 5 个版本及当前、切换前版本，可用 `--retain` 调整至至少 2 个。核对新 PID、`deploy` 和 `runtime` 的 SHA 与发布 ID、`readySeen`、完整日志窗口内的零错误及快照、SSE。失败时检查 `autoRolledBack`、`restoredRelease` 和 `rollbackHealthy`。
 - 用 `node "$verify" rollout --rollback` 查看回滚计划。`--rollback` 免除部署 SHA 要求，并拒绝 `--expected-sha`。默认选择当前版本以外最新的有效发布，可用 `--release <id>` 精确选择，或用 `--sha <40-hex>` 选择该 SHA 下最新的可用版本。获准后使用相同参数加 `--apply`，并核对恢复后的 PID、SHA 和健康。也可直接运行 `<deploy-root>/current/.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs` 中的 `rollout --rollback`，省略 `--repo-root`。标签仍已加载但进程已停止时，回滚会切换版本并启动服务。
   [独立发布目录](../../../../docs/native-runtime.md#独立发布目录) · [首次迁移](../../../../docs/native-runtime.md#从开发-checkout-迁移)

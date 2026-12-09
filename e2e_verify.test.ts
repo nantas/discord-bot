@@ -849,6 +849,70 @@ function rolloutFixture(context: TestContext, { npmFailure = false, invalidScrip
       wait: async () => {}, now: () => Date.parse(buildTime) } };
 }
 
+test("allow-stopped preserves deploy guards and supports preview", async context => {
+  const f = rolloutFixture(context, { stopped: true });
+  await assert.rejects(rollout({ ...f.options, apply: true, expectedSha: f.sha }), /rollout requires a running LaunchAgent/);
+  await assert.rejects(rollout({ ...f.options, rollback: true, allowStopped: true }), /--allow-stopped is for deploy/);
+  await assert.rejects(rollout({ ...f.options, allowStopped: "true", expectedSha: f.sha }), /allowStopped must be a boolean/);
+  const unloaded = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) =>
+    file === "/bin/launchctl" && args[0] === "list" ? { code: 0, stdout: "" } : f.options.exec(file, args, opts);
+  await assert.rejects(rollout({ ...f.options, exec: unloaded, apply: true, allowStopped: true, expectedSha: f.sha }), /rollout requires a loaded LaunchAgent/);
+  const preview = await main(["rollout", "--allow-stopped", "--expected-sha", f.sha], f.options);
+  assert.equal(preview.code, 0);
+  assert.equal(JSON.parse(preview.output).applied, false);
+});
+
+test("allow-stopped starts a stopped service and verifies the new release", async context => {
+  const f = rolloutFixture(context, { stopped: true });
+  const result = await rollout({ ...f.options, apply: true, allowStopped: true, expectedSha: f.sha });
+  assert.equal(result.applied, true);
+  assert.equal(result.previousPid, null);
+  assert.equal(f.current().sha, f.sha);
+  assert.equal(result.health.launchAgent.pid, 1002);
+  assert.ok(f.calls.some(call => call.file === "/bin/launchctl" && call.args[0] === "kickstart"));
+  assert.ok(!f.calls.some(call => call.file === "/bin/launchctl" && call.args[0] === "kill"));
+});
+
+for (const transient of ["alive", "exited", "exits during kill"] as const) {
+  test(`allow-stopped handles transient PID ${transient}`, async context => {
+    const f = rolloutFixture(context, { stopped: true });
+    let lists = 0;
+    let transientAlive = transient !== "exited";
+    const actions: string[] = [];
+    const exec = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) => {
+      if (file === "/bin/launchctl" && args[0] === "list" && ++lists === 2) return { code: 0, stdout: `4321\t0\t${serviceLabel}\n` };
+      if (file === "/bin/launchctl" && args[0] === "kill") {
+        actions.push("kill");
+        transientAlive = false;
+        return { code: transient === "exits during kill" ? 1 : 0, stdout: "" };
+      }
+      if (file === "/bin/launchctl" && args[0] === "kickstart") actions.push("kickstart");
+      return f.options.exec(file, args, opts);
+    };
+    const result = await rollout({ ...f.options, exec, alive: (pid: number) => pid === 4321 ? transientAlive : f.options.alive(pid),
+      apply: true, allowStopped: true, expectedSha: f.sha });
+    assert.equal(result.applied, true);
+    assert.equal(result.previousPid, 4321);
+    assert.equal(f.current().sha, f.sha);
+    assert.deepEqual(actions, transient === "exited" ? ["kickstart"] : ["kill", "kickstart"]);
+  });
+}
+
+test("allow-stopped retains stability checks for a running service and rejects unloading", async context => {
+  for (const stopped of [false, true]) {
+    const f = rolloutFixture(context, { stopped });
+    let lists = 0;
+    const exec = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) => {
+      if (file === "/bin/launchctl" && args[0] === "list" && ++lists === 2)
+        return { code: 0, stdout: stopped ? "" : `9999\t0\t${serviceLabel}\n` };
+      return f.options.exec(file, args, opts);
+    };
+    await assert.rejects(rollout({ ...f.options, exec, apply: true, allowStopped: true, expectedSha: f.sha }),
+      stopped ? /LaunchAgent unloaded during rollout preparation/ : /LaunchAgent changed during rollout preparation/);
+    assert.equal(f.current().releaseId, f.previous.releaseId);
+  }
+});
+
 test("rollout dry-runs resolve deploy and rollback targets without updating refs or calling LaunchAgent", async context => {
   const f = rolloutFixture(context);
   const result = await main(["rollout", "--deploy-root", f.deployRoot, "--retain", "2", "--expected-sha", f.sha], f.options);
