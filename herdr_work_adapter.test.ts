@@ -1,0 +1,599 @@
+import assert from "node:assert/strict";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { DurableStore } from "./durable_store.ts";
+import { EventStore } from "./event_store.ts";
+import {
+  createHerdrWorkAdapter,
+  ensureHerdrWorkHandlesSchema,
+  extractLatestAssistantTurn,
+  HERDR_WORK_TERMINAL_NAME_RE,
+  herdrWorkSessionPath,
+  herdrWorkTerminalName,
+} from "./herdr_work_adapter.ts";
+
+function setupEnv(t: test.TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "herdr-work-adapter-test-"));
+  const dbPath = join(dir, "durable.sqlite");
+  const stateDir = join(dir, "state");
+  const repoPath = join(dir, "repo");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(repoPath, { recursive: true });
+
+  const eventStore = new EventStore(dbPath, "test-consumer");
+  const store = new DurableStore(eventStore, { leaseMs: 60_000, maxConcurrent: 2 });
+
+  t.after(() => {
+    eventStore.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  return { dir, dbPath, stateDir, repoPath, eventStore, store };
+}
+
+test("deterministic naming and safe session path reject symlinks", (t) => {
+  const { dir, stateDir } = setupEnv(t);
+  const name1 = herdrWorkTerminalName("work-alpha-1");
+  const name2 = herdrWorkTerminalName("work-alpha-1");
+  const name3 = herdrWorkTerminalName("work-beta-2");
+
+  assert.equal(name1, name2);
+  assert.notEqual(name1, name3);
+  assert.match(name1, HERDR_WORK_TERMINAL_NAME_RE);
+  assert.ok(name1.startsWith("bot-"));
+
+  const sessionPath = herdrWorkSessionPath(stateDir, "work-alpha-1");
+  assert.ok(sessionPath.endsWith(".jsonl"));
+  const wsDirStat = statSync(join(stateDir, "work-sessions"));
+  assert.equal(wsDirStat.isDirectory(), true);
+  assert.equal(wsDirStat.mode & 0o077, 0);
+
+  // Symlinked session file must be rejected
+  const symlinkWorkId = "work-symlink-file";
+  const targetSessionPath = herdrWorkSessionPath(stateDir, symlinkWorkId);
+  const realTarget = join(dir, "outside.jsonl");
+  writeFileSync(realTarget, "", "utf8");
+  symlinkSync(realTarget, targetSessionPath);
+  assert.throws(() => herdrWorkSessionPath(stateDir, symlinkWorkId), /unsafe_work_session_file/);
+
+  // Symlinked work-sessions dir must be rejected
+  const badStateDir = join(dir, "bad-state");
+  mkdirSync(badStateDir, { recursive: true });
+  symlinkSync(join(dir, "repo"), join(badStateDir, "work-sessions"));
+  assert.throws(() => herdrWorkSessionPath(badStateDir, "work-1"), /unsafe_work_sessions_dir/);
+});
+
+test("extractLatestAssistantTurn handles Pi JSONL shapes, ignores tool-only turns, and tolerates truncated tail", (t) => {
+  const { dir, stateDir } = setupEnv(t);
+  const sessionPath = herdrWorkSessionPath(stateDir, "work-jsonl");
+
+  assert.equal(extractLatestAssistantTurn(sessionPath), null);
+
+  const lines = [
+    JSON.stringify({ type: "session", id: "sess-1" }),
+    JSON.stringify({
+      type: "message",
+      id: "msg-1",
+      message: { role: "user", content: [{ type: "text", text: "Fix bug" }] },
+    }),
+    JSON.stringify({
+      type: "message",
+      id: "msg-2",
+      message: { role: "assistant", content: [{ type: "text", text: "First response" }] },
+    }),
+    // Tool-call-only turn should be skipped
+    JSON.stringify({
+      type: "message",
+      id: "msg-3",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "checking files" },
+          { type: "toolCall", id: "tc-1", name: "read", arguments: {} },
+        ],
+      },
+    }),
+    // Direct role shape with substantive text
+    JSON.stringify({
+      id: "msg-4",
+      role: "assistant",
+      content: [
+        { type: "tool_use", id: "tu-1", name: "bash" },
+        { type: "text", text: "Final summary ready" },
+      ],
+    }),
+    // Truncated trailing line (mid-write)
+    '{"type":"message","id":"msg-5","message":{"role":"assistant","content":[{"type":"text","te',
+  ];
+  writeFileSync(sessionPath, `${lines.join("\n")}\n`, "utf8");
+
+  const turn = extractLatestAssistantTurn(sessionPath);
+  assert.deepEqual(turn, { entryId: "msg-4", text: "Final summary ready" });
+
+  // Symlinked session file is rejected
+  const symPath = join(dir, "sym-session.jsonl");
+  symlinkSync(sessionPath, symPath);
+  assert.ok(lstatSync(symPath).isSymbolicLink());
+  assert.throws(() => extractLatestAssistantTurn(symPath), /unsafe_work_session_file/);
+});
+
+test("startWork is idempotent, rebinds on crash recovery without duplicate spawn, and fails closed on unknown inventory", async (t) => {
+  const { stateDir, repoPath, store } = setupEnv(t);
+  const workId = "work-rebind-1";
+  const terminalName = herdrWorkTerminalName(workId);
+
+  let inventoryMode: "empty" | "live" | "unknown" = "unknown";
+  const hcCalls: string[][] = [];
+
+  const adapter = createHerdrWorkAdapter({
+    store,
+    stateDir,
+    hcExec: async (args) => {
+      hcCalls.push(args);
+      if (args[0] === "ls") {
+        if (inventoryMode === "unknown") return "not-json";
+        if (inventoryMode === "empty") return JSON.stringify({ terminals: [] });
+        return JSON.stringify({
+          terminals: [
+            { address: "t101", state: "live", name: terminalName, cwd: repoPath, status: "idle" },
+          ],
+        });
+      }
+      if (args[0] === "run") {
+        return JSON.stringify({ address: "t101", created_ms: 1000 });
+      }
+      if (args[0] === "send") {
+        return JSON.stringify({ ok: true });
+      }
+      throw new Error(`unexpected hc args: ${args.join(" ")}`);
+    },
+  });
+
+  // 1. Unknown inventory fails closed without spawning
+  const unknownRes = await adapter.startWork({
+    workId,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Implement adapter",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.deepEqual(unknownRes, { status: "unknown", reason: "inventory_unavailable" });
+  assert.equal(hcCalls.some((c) => c[0] === "run"), false);
+
+  // 2. Empty inventory -> starts pi --session <sessionPath> and delivers objective
+  inventoryMode = "empty";
+  const started = await adapter.startWork({
+    workId,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Implement adapter",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.ok("status" in started && started.status === "started");
+  assert.equal(started.address, "t101");
+  assert.equal(started.terminalName, terminalName);
+  const runCall = hcCalls.find((c) => c[0] === "run");
+  assert.ok(runCall);
+  assert.ok(runCall.includes("--session"));
+  assert.ok(runCall.includes(started.sessionPath));
+  assert.ok(runCall.includes("--cwd"));
+  assert.ok(runCall.includes(repoPath));
+  assert.ok(runCall.includes("--name"));
+  assert.ok(runCall.includes(terminalName));
+  assert.ok(hcCalls.some((c) => c[0] === "send" && c[1] === "t101" && c[2] === "Implement adapter"));
+
+  // 3. Crash recovery / second startWork sees live terminal -> rebinds without duplicate spawn
+  inventoryMode = "live";
+  const runCountBefore = hcCalls.filter((c) => c[0] === "run").length;
+  const rebound = await adapter.startWork({
+    workId,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Implement adapter",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.ok("status" in rebound && rebound.status === "rebound");
+  assert.equal(rebound.address, "t101");
+  assert.equal(hcCalls.filter((c) => c[0] === "run").length, runCountBefore);
+});
+
+test("sendWork delivers to live terminal and respawns with identical --session JSONL after exit", async (t) => {
+  const { stateDir, repoPath, store } = setupEnv(t);
+  const workId = "work-send-respawn";
+  const terminalName = herdrWorkTerminalName(workId);
+
+  let terminalState: "none" | "live1" | "finished1" | "live2" = "none";
+  const runCalls: string[][] = [];
+  const sendCalls: string[][] = [];
+
+  const adapter = createHerdrWorkAdapter({
+    store,
+    stateDir,
+    hcExec: async (args) => {
+      if (args[0] === "ls") {
+        if (terminalState === "none") return JSON.stringify({ terminals: [] });
+        if (terminalState === "live1") {
+          return JSON.stringify({
+            terminals: [{ address: "t201", state: "live", name: terminalName, cwd: repoPath, status: "idle" }],
+          });
+        }
+        if (terminalState === "finished1") {
+          return JSON.stringify({
+            terminals: [{ address: "t201", state: "finished", name: terminalName, cwd: repoPath, exit_code: 0 }],
+          });
+        }
+        return JSON.stringify({
+          terminals: [{ address: "t202", state: "live", name: terminalName, cwd: repoPath, status: "idle" }],
+        });
+      }
+      if (args[0] === "run") {
+        runCalls.push(args);
+        if (runCalls.length === 1) {
+          terminalState = "live1";
+          return JSON.stringify({ address: "t201" });
+        }
+        terminalState = "live2";
+        return JSON.stringify({ address: "t202" });
+      }
+      if (args[0] === "send") {
+        sendCalls.push(args);
+        return JSON.stringify({ ok: true });
+      }
+      throw new Error(`unexpected hc args: ${args.join(" ")}`);
+    },
+  });
+
+  const started = await adapter.startWork({
+    workId,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Initial objective",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.ok("status" in started && started.status === "started");
+  const sessionPath = started.sessionPath;
+
+  // Send to live terminal
+  const sentLive = await adapter.sendWork({ workId, text: "Follow up 1" });
+  assert.deepEqual(sentLive, { status: "sent", workId, address: "t201", respawned: false });
+
+  // Terminal exits -> sendWork respawns with identical --session path
+  terminalState = "finished1";
+  const sentRespawn = await adapter.sendWork({ workId, text: "Resume work" });
+  assert.deepEqual(sentRespawn, { status: "sent", workId, address: "t202", respawned: true });
+  assert.equal(runCalls.length, 2);
+  assert.ok(runCalls[1].includes(sessionPath));
+  assert.ok(sendCalls.some((c) => c[1] === "t202" && c[2] === "Resume work"));
+});
+
+test("reconcileWork delivers onResult idempotently, retries on failure, and bridges blocked gate to sendWork", async (t) => {
+  const { stateDir, repoPath, store } = setupEnv(t);
+  const workId = "work-reconcile-gate";
+  const terminalName = herdrWorkTerminalName(workId);
+
+  let status: "working" | "blocked" | "idle" = "working";
+  let failOnBlocked = true;
+  let failOnResult = true;
+  const blockedEvents: { workId: string; question: string; gateKey: string }[] = [];
+  const resultEvents: { workId: string; summary: string; reportKey: string }[] = [];
+  const sendCalls: string[][] = [];
+
+  let adapter!: ReturnType<typeof createHerdrWorkAdapter>;
+  adapter = createHerdrWorkAdapter({
+    store,
+    stateDir,
+    hcExec: async (args) => {
+      if (args[0] === "ls") {
+        if (status === "working" && sendCalls.length === 0) {
+          return JSON.stringify({ terminals: [] });
+        }
+        return JSON.stringify({
+          terminals: [{ address: "t301", state: "live", name: terminalName, cwd: repoPath, status }],
+        });
+      }
+      if (args[0] === "run") {
+        return JSON.stringify({ address: "t301" });
+      }
+      if (args[0] === "send") {
+        sendCalls.push(args);
+        return JSON.stringify({ ok: true });
+      }
+      throw new Error(`unexpected hc args: ${args.join(" ")}`);
+    },
+    onBlocked: async (evt) => {
+      if (failOnBlocked) throw new Error("transient_gate_error");
+      blockedEvents.push(evt);
+      // Verify calling sendWork from inside onBlocked does NOT deadlock
+      await adapter.sendWork({ workId: evt.workId, text: "Operator answer: proceed" });
+    },
+    onResult: async (evt) => {
+      if (failOnResult) throw new Error("transient_result_error");
+      resultEvents.push(evt);
+    },
+  });
+
+  const started = await adapter.startWork({
+    workId,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Do work",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.ok("status" in started && started.status === "started");
+  const sessionPath = started.sessionPath;
+
+  // Working state
+  const workingRes = await adapter.reconcileWork(workId);
+  assert.equal(workingRes.state, "working");
+
+  // Blocked state with assistant question
+  status = "blocked";
+  writeFileSync(
+    sessionPath,
+    `${JSON.stringify({
+      type: "message",
+      id: "gate-turn-1",
+      message: { role: "assistant", content: [{ type: "text", text: "Should I proceed with migration?" }] },
+    })}\n`,
+    "utf8",
+  );
+
+  // First blocked attempt fails -> last_blocked_entry_id NOT persisted
+  await assert.rejects(() => adapter.reconcileWork(workId), /transient_gate_error/);
+  assert.equal(blockedEvents.length, 0);
+
+  // Retry succeeds and sends operator answer via sendWork
+  failOnBlocked = false;
+  const blockedRes = await adapter.reconcileWork(workId);
+  assert.equal(blockedRes.state, "blocked");
+  assert.equal(blockedEvents.length, 1);
+  assert.equal(blockedEvents[0].gateKey, "gate-turn-1");
+  assert.ok(sendCalls.some((c) => c[1] === "t301" && c[2] === "Operator answer: proceed"));
+
+  // Reconcile again while still blocked with same entryId -> idempotent, no duplicate onBlocked
+  await adapter.reconcileWork(workId);
+  assert.equal(blockedEvents.length, 1);
+
+  // Idle state with final summary
+  status = "idle";
+  writeFileSync(
+    sessionPath,
+    [
+      JSON.stringify({
+        type: "message",
+        id: "gate-turn-1",
+        message: { role: "assistant", content: [{ type: "text", text: "Should I proceed with migration?" }] },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "result-turn-2",
+        message: { role: "assistant", content: [{ type: "text", text: "Migration completed." }] },
+      }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+
+  // First result attempt fails -> last_delivered_entry_id NOT persisted
+  await assert.rejects(() => adapter.reconcileWork(workId), /transient_result_error/);
+  assert.equal(resultEvents.length, 0);
+
+  // Retry succeeds
+  failOnResult = false;
+  const idleRes = await adapter.reconcileWork(workId);
+  assert.equal(idleRes.state, "idle");
+  assert.equal(resultEvents.length, 1);
+  assert.equal(resultEvents[0].reportKey, "result-turn-2");
+  assert.equal(resultEvents[0].summary, "Migration completed.");
+
+  // Reconcile again with same entryId -> idempotent, no duplicate onResult
+  await adapter.reconcileWork(workId);
+  assert.equal(resultEvents.length, 1);
+});
+
+test("handed_off never kills/removes terminal and blocks subsequent startWork/sendWork", async (t) => {
+  const { stateDir, repoPath, store } = setupEnv(t);
+  const workId = "work-handed-off";
+  const terminalName = herdrWorkTerminalName(workId);
+  const hcCalls: string[][] = [];
+  let spawned = false;
+
+  const adapter = createHerdrWorkAdapter({
+    store,
+    stateDir,
+    hcExec: async (args) => {
+      hcCalls.push(args);
+      if (args[0] === "ls") {
+        return JSON.stringify({
+          terminals: spawned
+            ? [{ address: "t401", state: "live", name: terminalName, cwd: repoPath, status: "idle" }]
+            : [],
+        });
+      }
+      if (args[0] === "run") {
+        spawned = true;
+        return JSON.stringify({ address: "t401" });
+      }
+      if (args[0] === "send") return JSON.stringify({ ok: true });
+      throw new Error(`unexpected hc args: ${args.join(" ")}`);
+    },
+  });
+
+  await adapter.startWork({
+    workId,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Hand off later",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+
+  const stopRes = await adapter.stopWork({ workId, disposition: "handed_off", reason: "operator_takeover" });
+  assert.deepEqual(stopRes, {
+    outcome: "committed_terminal",
+    disposition: "handed_off",
+    localHandlesReaped: false,
+  });
+  assert.equal(hcCalls.some((c) => c[0] === "kill" || c[0] === "rm"), false);
+
+  const startAgain = await adapter.startWork({
+    workId,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Should be ignored",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.deepEqual(startAgain, {
+    outcome: "ignored_terminal",
+    disposition: "handed_off",
+    localHandlesReaped: false,
+  });
+
+  const sendAgain = await adapter.sendWork({ workId, text: "Should be ignored" });
+  assert.deepEqual(sendAgain, {
+    outcome: "ignored_terminal",
+    disposition: "handed_off",
+    localHandlesReaped: false,
+  });
+});
+
+test("stopped verifies ownership before kill+rm and retains terminal on unknown inventory or mismatch", async (t) => {
+  const { stateDir, repoPath, store } = setupEnv(t);
+  const workUnknown = "work-stop-unknown";
+  const workMismatch = "work-stop-mismatch";
+  const workOwned = "work-stop-owned";
+
+  let invOverride: string | null = null;
+  const hcCalls: string[][] = [];
+  const terminals = new Map<string, { address: string; name: string }>();
+
+  const adapter = createHerdrWorkAdapter({
+    store,
+    stateDir,
+    hcExec: async (args) => {
+      hcCalls.push(args);
+      if (args[0] === "ls") {
+        if (invOverride !== null) return invOverride;
+        return JSON.stringify({
+          terminals: [...terminals.values()].map((entry) => ({
+            address: entry.address,
+            state: "live",
+            name: entry.name,
+            cwd: repoPath,
+            status: "idle",
+          })),
+        });
+      }
+      if (args[0] === "run") {
+        const nameIdx = args.indexOf("--name");
+        const name = args[nameIdx + 1];
+        const address = `t50${terminals.size + 1}`;
+        terminals.set(name, { address, name });
+        return JSON.stringify({ address });
+      }
+      if (args[0] === "send" || args[0] === "kill" || args[0] === "rm") {
+        return JSON.stringify({ ok: true });
+      }
+      throw new Error(`unexpected hc args: ${args.join(" ")}`);
+    },
+  });
+
+  for (const workId of [workUnknown, workMismatch, workOwned]) {
+    await adapter.startWork({
+      workId,
+      repository: "nantas/discord-bot",
+      target: workId,
+      repoPath,
+      objective: "Start",
+      discordScopeId: "scope:1",
+      anchorTaskId: `task:${workId}`,
+    });
+  }
+
+  // 1. Unknown inventory -> retains terminal
+  invOverride = "corrupt-json";
+  const resUnknown = await adapter.stopWork({ workId: workUnknown, disposition: "stopped", reason: "cancel" });
+  assert.deepEqual(resUnknown, {
+    outcome: "committed_terminal",
+    disposition: "stopped",
+    localHandlesReaped: false,
+    reason: "inventory_unknown",
+  });
+  assert.equal(hcCalls.some((c) => c[0] === "kill" || c[0] === "rm"), false);
+
+  // 2. Ownership mismatch -> retains terminal
+  invOverride = JSON.stringify({
+    terminals: [
+      { address: "t502", state: "live", name: "someone-elses-terminal", cwd: repoPath, status: "idle" },
+    ],
+  });
+  const resMismatch = await adapter.stopWork({ workId: workMismatch, disposition: "stopped", reason: "cancel" });
+  assert.deepEqual(resMismatch, {
+    outcome: "committed_terminal",
+    disposition: "stopped",
+    localHandlesReaped: false,
+    reason: "ownership_mismatch",
+  });
+  assert.equal(hcCalls.some((c) => c[0] === "kill" || c[0] === "rm"), false);
+
+  // 3. Verified ownership -> kills and removes terminal
+  invOverride = null;
+  const resOwned = await adapter.stopWork({ workId: workOwned, disposition: "stopped", reason: "cancel" });
+  assert.deepEqual(resOwned, {
+    outcome: "committed_terminal",
+    disposition: "stopped",
+    localHandlesReaped: true,
+  });
+  assert.ok(hcCalls.some((c) => c[0] === "kill" && c[1] === "t503"));
+  assert.ok(hcCalls.some((c) => c[0] === "rm" && c[1] === "t503"));
+});
+
+test("herdr_work_handles schema is idempotent on double-open with zero FK violations", (t) => {
+  const { dbPath, stateDir } = setupEnv(t);
+  const es1 = new EventStore(dbPath, "test-consumer");
+  ensureHerdrWorkHandlesSchema(es1.db);
+  es1.db.prepare(
+    `INSERT INTO herdr_work_handles (work_id, terminal_name, address, session_path, repo_path, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run("w-double-open", "bot-1234", "t999", join(stateDir, "s.jsonl"), "/tmp/repo", 12345);
+  es1.close();
+
+  const es2 = new EventStore(dbPath, "test-consumer");
+  const store2 = new DurableStore(es2, { leaseMs: 60_000, maxConcurrent: 2 });
+  createHerdrWorkAdapter({
+    store: store2,
+    stateDir,
+    hcExec: async () => JSON.stringify({ terminals: [] }),
+  });
+
+  const fkViolations = es2.db.prepare("PRAGMA foreign_key_check").all();
+  assert.deepEqual(fkViolations, []);
+
+  const row = es2.db.prepare("SELECT work_id, address FROM herdr_work_handles WHERE work_id = ?").get("w-double-open") as
+    | { work_id: string; address: string }
+    | undefined;
+  assert.deepEqual(row ? { ...row } : undefined, { work_id: "w-double-open", address: "t999" });
+  es2.close();
+});
