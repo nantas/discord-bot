@@ -849,6 +849,280 @@ function rolloutFixture(context: TestContext, { npmFailure = false, invalidScrip
       wait: async () => {}, now: () => Date.parse(buildTime) } };
 }
 
+test("allow-stopped preserves deploy guards and supports preview", async context => {
+  const f = rolloutFixture(context, { stopped: true });
+  await assert.rejects(rollout({ ...f.options, apply: true, expectedSha: f.sha }), /rollout requires a running LaunchAgent/);
+  await assert.rejects(rollout({ ...f.options, rollback: true, allowStopped: true }), /--allow-stopped is for deploy/);
+  await assert.rejects(rollout({ ...f.options, allowStopped: "true", expectedSha: f.sha }), /allowStopped must be a boolean/);
+  const unloaded = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) =>
+    file === "/bin/launchctl" && args[0] === "list" ? { code: 0, stdout: "" } : f.options.exec(file, args, opts);
+  await assert.rejects(rollout({ ...f.options, exec: unloaded, apply: true, allowStopped: true, expectedSha: f.sha }), /rollout requires a loaded LaunchAgent/);
+  const preview = await main(["rollout", "--allow-stopped", "--expected-sha", f.sha], f.options);
+  assert.equal(preview.code, 0);
+  assert.equal(JSON.parse(preview.output).applied, false);
+});
+
+test("allow-stopped starts a stopped service and verifies the new release", async context => {
+  const f = rolloutFixture(context, { stopped: true });
+  const result = await rollout({ ...f.options, apply: true, allowStopped: true, expectedSha: f.sha });
+  assert.equal(result.applied, true);
+  assert.equal(result.previousPid, null);
+  assert.equal(f.current().sha, f.sha);
+  assert.equal(result.health.launchAgent.pid, 1002);
+  assert.ok(f.calls.some(call => call.file === "/bin/launchctl" && call.args[0] === "kickstart"));
+  assert.ok(!f.calls.some(call => call.file === "/bin/launchctl" && call.args[0] === "kill"));
+});
+
+for (const transient of ["alive", "exited", "exits during kill"] as const) {
+  test(`allow-stopped handles transient PID ${transient}`, async context => {
+    const f = rolloutFixture(context, { stopped: true });
+    let lists = 0;
+    let transientAlive = transient !== "exited";
+    const actions: string[] = [];
+    const exec = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) => {
+      if (file === "/bin/launchctl" && args[0] === "list" && ++lists === 2) return { code: 0, stdout: `4321\t0\t${serviceLabel}\n` };
+      if (file === "/bin/launchctl" && args[0] === "kill") {
+        actions.push("kill");
+        transientAlive = false;
+        return { code: transient === "exits during kill" ? 1 : 0, stdout: "" };
+      }
+      if (file === "/bin/launchctl" && args[0] === "kickstart") actions.push("kickstart");
+      return f.options.exec(file, args, opts);
+    };
+    const result = await rollout({ ...f.options, exec, alive: (pid: number) => pid === 4321 ? transientAlive : f.options.alive(pid),
+      apply: true, allowStopped: true, expectedSha: f.sha });
+    assert.equal(result.applied, true);
+    assert.equal(result.previousPid, 4321);
+    assert.equal(f.current().sha, f.sha);
+    assert.deepEqual(actions, ["kill", "kickstart"]);
+  });
+}
+
+test("default rollout still rejects mid-preparation LaunchAgent changes", async context => {
+  const f = rolloutFixture(context);
+  let lists = 0;
+  const exec = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) => {
+    if (file === "/bin/launchctl" && args[0] === "list" && ++lists === 2) return { code: 0, stdout: `9999\t0\t${serviceLabel}\n` };
+    return f.options.exec(file, args, opts);
+  };
+  await assert.rejects(rollout({ ...f.options, exec, apply: true, expectedSha: f.sha }), /LaunchAgent changed during rollout preparation/);
+  assert.equal(f.current().releaseId, f.previous.releaseId);
+});
+
+test("allow-stopped recovers when a transient crash-loop PID exits during preparation", async context => {
+  const f = rolloutFixture(context, { stopped: true });
+  let lists = 0;
+  const exec = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) => {
+    if (file === "/bin/launchctl" && args[0] === "list" && ++lists === 1) return { code: 0, stdout: `4321\t0\t${serviceLabel}\n` };
+    return f.options.exec(file, args, opts);
+  };
+  const result = await rollout({ ...f.options, exec, apply: true, allowStopped: true, expectedSha: f.sha });
+  assert.equal(result.applied, true);
+  assert.equal(result.previousPid, null);
+  assert.equal(f.current().sha, f.sha);
+});
+
+test("allow-stopped forwards when a crash-loop PID exits during SIGTERM", async context => {
+  const f = rolloutFixture(context, { stopped: true });
+  let lists = 0;
+  let transientAlive = true;
+  const actions: string[] = [];
+  const exec = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) => {
+    if (file === "/bin/launchctl" && args[0] === "list" && ++lists <= 2) return { code: 0, stdout: `4321\t0\t${serviceLabel}\n` };
+    if (file === "/bin/launchctl" && args[0] === "kill") {
+      actions.push("kill");
+      transientAlive = false;
+      return { code: 1, stdout: "" };
+    }
+    if (file === "/bin/launchctl" && args[0] === "kickstart") actions.push("kickstart");
+    return f.options.exec(file, args, opts);
+  };
+  const result = await rollout({ ...f.options, exec, alive: (pid: number) => pid === 4321 ? transientAlive : f.options.alive(pid),
+    apply: true, allowStopped: true, expectedSha: f.sha });
+  assert.equal(result.applied, true);
+  assert.equal(result.previousPid, 4321);
+  assert.equal(f.current().sha, f.sha);
+  assert.deepEqual(actions, ["kill", "kickstart"]);
+});
+
+test("allow-stopped discards pre-switch errors from the old crashing generation but keeps new-release errors", async context => {
+  // pre-switch-error: the old process writes to stderr after the post-prepare marker and before kickstart.
+  {
+    const f = rolloutFixture(context, { stopped: true });
+    let lists = 0;
+    let poisoned = false;
+    let absoluteReads = 0;
+    const exec = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) => {
+      if (file === "/bin/launchctl" && args[0] === "list" && ++lists === 3) poisoned = true;
+      return f.options.exec(file, args, opts);
+    };
+    const readLog = async (file: string, since?: { size: number; dev: number; ino: number }) => {
+      if (since) return { complete: true, marker: { size: 100, dev: 1, ino: 2 }, text: file.endsWith("stdout.log") ? "discord-project-bot ready" : "" };
+      absoluteReads++;
+      const stderr = poisoned && absoluteReads <= 3 ? "Error: old crash\n" : "";
+      return { complete: true, marker: { size: poisoned && absoluteReads <= 3 ? 17 : 0, dev: 1, ino: 2 },
+        text: file.endsWith("stdout.log") ? "discord-project-bot ready" : stderr };
+    };
+    const result = await rollout({ ...f.options, exec, readLog, apply: true, allowStopped: true, expectedSha: f.sha });
+    assert.equal(result.applied, true);
+    assert.equal(f.current().sha, f.sha);
+  }
+  // post-start-error: the new release itself writes an error after kickstart, so the rollout must fail and roll back.
+  {
+    const f = rolloutFixture(context, { stopped: true });
+    let stderrBuffer = "";
+    let poisoned = false;
+    const exec = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) => {
+      if (file === "/bin/launchctl" && args[0] === "kickstart" && !poisoned) {
+        poisoned = true;
+        stderrBuffer += "Error: new crash\n";
+      }
+      return f.options.exec(file, args, opts);
+    };
+    const readLog = async (file: string, since?: { size: number; dev: number; ino: number }) => {
+      const start = since ? Math.min(since.size, stderrBuffer.length) : 0;
+      return { complete: true, marker: { size: stderrBuffer.length, dev: 1, ino: 2 },
+        text: file.endsWith("stdout.log") ? "discord-project-bot ready" : stderrBuffer.slice(start) };
+    };
+    await assert.rejects(rollout({ ...f.options, exec, readLog, apply: true, allowStopped: true, expectedSha: f.sha }),
+      /replacement verification failed|did not become healthy/);
+    assert.equal(f.current().releaseId, f.previous.releaseId);
+  }
+});
+
+for (const scenario of ["pre-switch-error", "auto-old-error", "auto-start-error", "post-start-error"] as const) {
+  test(`file-backed generation log boundary: ${scenario}`, async context => {
+    const f = rolloutFixture(context, { stopped: true });
+    const stdoutLog = join(f.deployRoot, "stdout.log");
+    const stderrLog = join(f.deployRoot, "stderr.log");
+    writeFileSync(stdoutLog, "");
+    writeFileSync(stderrLog, "");
+    let pid = 0;
+    let nextPid = 2000;
+    let markerReads = 0;
+    let autoSpawned = false;
+    let recycled = false;
+    let oldError = false;
+    const isForward = () => f.current().sha === f.sha;
+    const start = (bad: boolean) => {
+      pid = ++nextPid;
+      if (bad) appendFileSync(stderrLog, "Error: new startup failure\n");
+      appendFileSync(stdoutLog, "discord-project-bot ready\n");
+    };
+    const exec = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) => {
+      if (file !== "/bin/launchctl") return f.options.exec(file, args, opts);
+      if (args[0] === "list") {
+        if (scenario === "auto-old-error" && isForward() && !autoSpawned) {
+          autoSpawned = true;
+          start(false);
+        }
+        return { code: 0, stdout: `${pid || "-"}\t0\t${serviceLabel}\n` };
+      }
+      if (args[0] === "kill") {
+        assert.ok(pid);
+        recycled = true;
+        pid = 0;
+      } else {
+        assert.equal(args[0], "kickstart");
+        start(isForward() && (scenario === "auto-start-error" || scenario === "post-start-error"));
+      }
+      return { code: 0, stdout: "" };
+    };
+    // Real files, inode/size markers and byte-offset reads model logTail's measurement window.
+    const readLog = async (file: string, since?: { size: number; dev: number; ino: number }) => {
+      if (!since && file === stdoutLog) {
+        markerReads++;
+        if (markerReads === 2 && !oldError) {
+          oldError = true;
+          appendFileSync(stderrLog, "Error: old crash\n");
+        }
+        if (scenario === "auto-start-error" && markerReads === 3 && !autoSpawned && isForward()) {
+          autoSpawned = true;
+          start(true);
+        }
+      }
+      const stat = statSync(file);
+      const bytes = readFileSync(file);
+      const continued = !since || since.dev === stat.dev && since.ino === stat.ino && since.size <= stat.size;
+      return { text: bytes.subarray(since && continued ? since.size : 0).toString(),
+        marker: { size: stat.size, dev: stat.dev, ino: stat.ino }, complete: continued };
+    };
+    const fetcher = async (url: URL) => url.pathname.endsWith("/events") ? new Response(null, {
+      headers: { "content-type": "text/event-stream" },
+    }) : Response.json({ runtime: { mode: "dist", ...f.current(), pid }, cursor: { persisted: 2, acknowledged: 1 },
+      dialogueBuckets: [], transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 3 });
+    const options = { ...f.options, exec, readLog, fetcher, stdoutLog, stderrLog, alive: (value: number) => value === pid,
+      apply: true, allowStopped: true, expectedSha: f.sha };
+    if (scenario === "auto-start-error" || scenario === "post-start-error") {
+      await assert.rejects(rollout(options), /replacement LaunchAgent did not become healthy/);
+      assert.equal(f.current().releaseId, f.previous.releaseId);
+      if (scenario === "auto-start-error") assert.equal(recycled, true);
+    } else {
+      const result = await rollout(options);
+      assert.equal(result.applied, true);
+      assert.equal(result.health.logs.stderrErrorCount, 0);
+      assert.equal(f.current().sha, f.sha);
+      if (scenario === "auto-old-error") assert.equal(recycled, true);
+    }
+  });
+}
+
+test("allow-stopped fails closed when launchd continuously respawns before an idle log boundary", async context => {
+  const f = rolloutFixture(context, { stopped: true });
+  const stdoutLog = join(f.deployRoot, "stdout.log");
+  const stderrLog = join(f.deployRoot, "stderr.log");
+  writeFileSync(stdoutLog, "");
+  writeFileSync(stderrLog, "");
+  let pid = 0;
+  let nextPid = 3000;
+  let kills = 0;
+  const exec = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) => {
+    if (file !== "/bin/launchctl") return f.options.exec(file, args, opts);
+    if (args[0] === "list") {
+      if (f.current().sha === f.sha && !pid) pid = ++nextPid;
+      return { code: 0, stdout: `${pid || "-"}\t0\t${serviceLabel}\n` };
+    }
+    if (args[0] === "kill") {
+      kills++;
+      appendFileSync(stdoutLog, "discord-project-bot ready\n");
+      pid = 0;
+      return { code: 0, stdout: "" };
+    }
+    assert.equal(args[0], "kickstart");
+    pid = ++nextPid;
+    appendFileSync(stdoutLog, "discord-project-bot ready\n");
+    return { code: 0, stdout: "" };
+  };
+  await assert.rejects(rollout({ ...f.options, exec, stdoutLog, stderrLog, readLog: undefined,
+    alive: (value: number) => value === pid, apply: true, allowStopped: true, expectedSha: f.sha }),
+    /LaunchAgent restarted before a clean log window could be captured/);
+  assert.ok(kills >= 3);
+  assert.equal(f.current().releaseId, f.previous.releaseId);
+});
+
+test("rollback recovery tolerates the failing new PID exiting during SIGTERM", async context => {
+  const f = rolloutFixture(context, { badReplacement: true });
+  let kills = 0;
+  let exited = false;
+  const exec = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) => {
+    if (file === "/bin/launchctl" && args[0] === "kill") {
+      const rollbackKill = ++kills === 2;
+      if (rollbackKill) exited = true;
+      const result = f.options.exec(file, args, opts);
+      return rollbackKill ? { code: 1, stdout: "" } : result;
+    }
+    return f.options.exec(file, args, opts);
+  };
+  const alive = (pid: number) => exited && pid === 1002 ? false : f.options.alive(pid);
+  await assert.rejects(rollout({ ...f.options, exec, alive, apply: true, sha: f.sha, expectedSha: f.sha }), (error: unknown) => {
+    assert.deepEqual((error as { diagnostic: unknown }).diagnostic,
+      { autoRolledBack: true, restoredRelease: f.previous.releaseId, rollbackHealthy: true });
+    return true;
+  });
+  assert.equal(f.current().releaseId, f.previous.releaseId);
+  assert.deepEqual(f.started, [f.sha.slice(0, 12) + "-20261209T102030000Z", f.previous.releaseId]);
+});
+
 test("rollout dry-runs resolve deploy and rollback targets without updating refs or calling LaunchAgent", async context => {
   const f = rolloutFixture(context);
   const result = await main(["rollout", "--deploy-root", f.deployRoot, "--retain", "2", "--expected-sha", f.sha], f.options);

@@ -479,20 +479,49 @@ async function switchCurrent(root, releaseId) {
   finally { await rm(temporary, { force: true }); }
 }
 
-async function restartLaunchAgent({ exec, label, service, pid, alive, wait }) {
-  if (!pid) {
+async function restartLaunchAgent({ exec, label, service, pid, alive, wait, tolerateExited = false, captureLogSince, commitLogSince }) {
+  const stop = async (oldPid, tolerate) => {
+    try {
+      await checked(exec, '/bin/launchctl', ['kill', 'SIGTERM', service], {}, 'could not request LaunchAgent shutdown');
+    } catch (error) {
+      if (!tolerate || alive(oldPid)) throw error;
+    }
+    for (let attempt = 0; attempt < 30 && alive(oldPid); attempt++) await wait(1000);
+    requireThat(!alive(oldPid), 'old LaunchAgent PID did not exit');
+  };
+  const pollReplacement = async () => {
+    let replacement = await launchInfo(exec, label);
+    for (let attempt = 0; attempt < 3 && !replacement.pid; attempt++) {
+      await wait(1000);
+      replacement = await launchInfo(exec, label);
+    }
+    return replacement;
+  };
+  if (!captureLogSince) {
+    if (pid) {
+      await stop(pid, tolerateExited);
+      if ((await pollReplacement()).pid) return pid;
+    }
     await checked(exec, '/bin/launchctl', ['kickstart', service], {}, 'could not kickstart LaunchAgent');
-    return;
+    return pid;
   }
-  await checked(exec, '/bin/launchctl', ['kill', 'SIGTERM', service], {}, 'could not request LaunchAgent shutdown');
-  for (let attempt = 0; attempt < 30 && alive(pid); attempt++) await wait(1000);
-  requireThat(!alive(pid), 'old LaunchAgent PID did not exit');
-  let replacement = await launchInfo(exec, label);
-  for (let attempt = 0; attempt < 3 && !replacement.pid; attempt++) {
-    await wait(1000);
-    replacement = await launchInfo(exec, label);
+  let excludedPid = pid;
+  if (pid) await stop(pid, tolerateExited);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let current = await launchInfo(exec, label);
+    if (!current.pid) {
+      const candidate = await captureLogSince();
+      current = await launchInfo(exec, label);
+      if (!current.pid) {
+        commitLogSince(candidate);
+        await checked(exec, '/bin/launchctl', ['kickstart', service], {}, 'could not kickstart LaunchAgent');
+        return excludedPid;
+      }
+    }
+    await stop(current.pid, true);
+    excludedPid = current.pid;
   }
-  if (!replacement.pid) await checked(exec, '/bin/launchctl', ['kickstart', service], {}, 'could not kickstart LaunchAgent');
+  throw new VerificationError('LaunchAgent restarted before a clean log window could be captured');
 }
 
 async function waitForRelease(options, release, previousPid, wait) {
@@ -517,7 +546,7 @@ async function logMarkers(readLog, stdoutLog, stderrLog) {
   return { stdout: stdout.marker, stderr: stderr.marker };
 }
 
-export async function rollout({ apply = false, rollback = false, sha, expectedSha, expectedTargetSha, expectedCurrentSha,
+export async function rollout({ apply = false, rollback = false, allowStopped = false, sha, expectedSha, expectedTargetSha, expectedCurrentSha,
   verifyTypecheck = false, release: requestedId, retain = defaultRetain,
   baseUrl, label = 'com.nantas.discord-bot', repoRoot, deployRoot = defaultDeployRoot,
   stdoutLog = defaultStdoutLog, stderrLog = defaultStderrLog, exec = command, fetcher = fetch, readLog = logTail,
@@ -530,6 +559,8 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
   requireThat(expectedSha === undefined || expectedTargetSha === undefined || expectedSha === expectedTargetSha,
     'conflicting expected target SHAs');
   expectedSha ??= expectedTargetSha;
+  requireThat(typeof allowStopped === 'boolean', 'allowStopped must be a boolean');
+  requireThat(!rollback || !allowStopped, '--allow-stopped is for deploy');
   requireThat(typeof verifyTypecheck === 'boolean', 'verifyTypecheck must be a boolean');
   requireThat(!rollback || (expectedSha === undefined && expectedCurrentSha === undefined && !verifyTypecheck),
     'expected SHA and typecheck options are for deploy');
@@ -555,8 +586,8 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
   if (!apply) return redact({ applied: false, action, current, target, plan, ...(rollback ? {} : { retain, availableRollback }) });
 
   const before = await launchInfo(exec, label);
-  requireThat(rollback ? before.state !== null : before.state === 'running' && before.pid > 0,
-    rollback ? 'rollback requires a loaded LaunchAgent' : 'rollout requires a running LaunchAgent');
+  requireThat(rollback || allowStopped ? before.state !== null : before.state === 'running' && before.pid > 0,
+    rollback ? 'rollback requires a loaded LaunchAgent' : allowStopped ? 'rollout requires a loaded LaunchAgent' : 'rollout requires a running LaunchAgent');
   let logSince = await logMarkers(readLog, stdoutLog, stderrLog);
   const currentEntry = await pathType(join(root, 'current'));
   requireThat(!currentEntry || (currentEntry.isSymbolicLink() && (current.valid || rollback)),
@@ -577,15 +608,22 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
       await prepareRelease({ root, repoRoot, exec, target, now, verifyTypecheck });
     requireThat(release, 'selected rollback release changed during preparation');
     const unchanged = await launchInfo(exec, label);
-    requireThat(unchanged.pid === before.pid && unchanged.state === before.state, 'LaunchAgent changed during rollout preparation');
+    // An explicit --allow-stopped opts into crash-loop recovery semantics: any loaded state is accepted,
+    // the PID is re-read after preparation, and an already exited transient PID is tolerated at restart.
+    const recoveringStopped = allowStopped;
+    if (!recoveringStopped) requireThat(unchanged.pid === before.pid && unchanged.state === before.state, 'LaunchAgent changed during rollout preparation');
+    else requireThat(unchanged.state !== null, 'LaunchAgent unloaded during rollout preparation');
+    const activePid = unchanged.pid;
     logSince = await logMarkers(readLog, stdoutLog, stderrLog);
     const options = { baseUrl, label, deployRoot: root, exec, fetcher, stdoutLog, stderrLog, readLog, logSince };
-    const restart = pid => restartLaunchAgent({ exec, label, service, pid, alive, wait });
+    const restart = pid => restartLaunchAgent({ exec, label, service, pid, alive, wait, tolerateExited: recoveringStopped,
+      captureLogSince: recoveringStopped ? () => logMarkers(readLog, stdoutLog, stderrLog) : undefined,
+      commitLogSince: marker => { options.logSince = marker; } });
     await switchCurrent(root, release.releaseId);
     let status;
     try {
-      await restart(before.pid);
-      status = await waitForRelease(options, release, before.pid, wait);
+      const excludedPid = await restart(activePid);
+      status = await waitForRelease(options, release, excludedPid, wait);
     } catch (error) {
       const failure = new VerificationError(error instanceof VerificationError ? error.message : 'replacement verification failed', { cause: error });
       failure.diagnostic = { autoRolledBack: false, restoredRelease: null, rollbackHealthy: false };
@@ -605,8 +643,8 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
           // Restore service even if capturing a clean recovery log window fails.
           let rollbackSince;
           try { rollbackSince = await logMarkers(readLog, stdoutLog, stderrLog); } catch { /* recovery still needs a restart */ }
-          await restartLaunchAgent({ exec: recoveryExec, label, service, pid: replacement.pid, alive, wait: recoveryWait });
-          const restored = await waitForRelease({ ...options, exec: recoveryExec, logSince: rollbackSince }, previous, replacement.pid, recoveryWait);
+          const rollbackExcludedPid = await restartLaunchAgent({ exec: recoveryExec, label, service, pid: replacement.pid, alive, wait: recoveryWait, tolerateExited: true });
+          const restored = await waitForRelease({ ...options, exec: recoveryExec, logSince: rollbackSince }, previous, rollbackExcludedPid, recoveryWait);
           failure.diagnostic.rollbackHealthy = Boolean(rollbackSince && restored.healthy);
         } catch { /* keep the original rollout failure and recovery status */ }
         finally { if (failure.diagnostic.autoRolledBack) await publishRecovery(); }
@@ -621,7 +659,7 @@ export async function rollout({ apply = false, rollback = false, sha, expectedSh
         prunedReleases.push(candidate.releaseId);
       }
     }
-    return redact({ applied: true, action, release, previousRelease: previous.releaseId, prunedReleases, previousPid: before.pid,
+    return redact({ applied: true, action, release, previousRelease: previous.releaseId, prunedReleases, previousPid: activePid,
       ranNpmCi: !rollback, health: status });
   } finally { unlock(); }
 }
@@ -1227,7 +1265,7 @@ const repeatableFlags = new Set(['expect-action', 'expect-approval']);
 const flags = {
   preflight: { workflow: 'value', offline: true, ...targetFlags }, isolated: { workflow: 'value', 'repo-root': 'value', model: 'value', timeout: 'value' },
   'live-review': liveFlags, 'live-consult': liveFlags, 'live-exec': liveFlags, 'live-issue-create': liveFlags,
-  health: healthFlags, audit: { 'base-url': 'value', markdown: true }, rollout: { ...healthFlags, apply: true, rollback: true, sha: 'value', 'expected-sha': 'value', 'verify-typecheck': true, release: 'value', retain: 'value' },
+  health: healthFlags, audit: { 'base-url': 'value', markdown: true }, rollout: { ...healthFlags, apply: true, rollback: true, 'allow-stopped': true, sha: 'value', 'expected-sha': 'value', 'verify-typecheck': true, release: 'value', retain: 'value' },
   observe: { since: 'value', 'base-url': 'value', 'expect-action': 'value', 'expect-min-tx': 'value', 'expect-source-message': 'value',
     'expect-approval': 'value', 'expect-created-issue': true, 'expect-presentation': true, 'expect-no-drift': true,
     'expect-no-runner-crash': true, strict: true },
