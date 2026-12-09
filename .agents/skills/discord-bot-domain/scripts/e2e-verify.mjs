@@ -323,8 +323,11 @@ export async function health({ baseUrl, label = 'com.nantas.discord-bot', deploy
   ]);
   const { state, pid, lastExitCode } = info;
   const { persisted, acknowledged } = object(snapshot.cursor);
+  // v2 releases expose snapshot.v2.{works,gates,effects} instead of the legacy dialogueBuckets;
+  // accepting both keeps rollback verification of pre-v2 releases working.
+  const hasV2Snapshot = Array.isArray(snapshot.v2?.works) && Array.isArray(snapshot.v2?.gates) && Array.isArray(snapshot.v2?.effects);
   const snapshotOk = Number.isSafeInteger(persisted) && Number.isSafeInteger(acknowledged) &&
-    Array.isArray(snapshot.dialogueBuckets) && Number.isSafeInteger(snapshot.transactionCounts?.total) &&
+    (hasV2Snapshot || Array.isArray(snapshot.dialogueBuckets)) && Number.isSafeInteger(snapshot.transactionCounts?.total) &&
     Number.isSafeInteger(snapshot.inboxCounts?.total) && Number.isSafeInteger(snapshot.streamCursor);
   const { slots, slotWarnings } = slotsSummary(snapshot.slots);
   const runtime = Object.hasOwn(snapshot, 'runtime') ? fields(snapshot.runtime,
@@ -332,8 +335,10 @@ export async function health({ baseUrl, label = 'com.nantas.discord-bot', deploy
     { mode: 'unavailable_pre_rollout', releaseId: null, sha: null, pid: null };
   const runtimeMatchesDeploy = deploy.valid && runtime.mode === 'dist' && runtime.sha === deploy.sha &&
     runtime.releaseId === deploy.releaseId && pid > 0 && runtime.pid === pid;
+  // launchctl list retains the PREVIOUS run's exit status while a replacement PID is running,
+  // so lastExitCode is reported for observability but must not gate health.
   const healthy = !slots?.allSlotsStalled && deploy.valid && runtimeMatchesDeploy && state === 'running' && pid > 0 &&
-    lastExitCode === 0 && logs.readySeen === true && logs.logReadable.stderr && snapshotOk && sse.ok;
+    logs.readySeen === true && logs.logReadable.stderr && snapshotOk && sse.ok;
   return redact({ healthy, deploy, runtime, runtimeMatchesDeploy, slots, slotWarnings, launchAgent: { state, pid, lastExitCode }, logs,
     snapshot: { status: 200, ok: snapshotOk, transactionCounts: numericCounts(snapshot.transactionCounts), inboxCounts: numericCounts(snapshot.inboxCounts),
       dialogueBucketsCount: list(snapshot.dialogueBuckets).length, cursor: { persisted: scalar(persisted), acknowledged: scalar(acknowledged),

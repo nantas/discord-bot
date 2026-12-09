@@ -664,6 +664,71 @@ test("health probes snapshot and promptly disconnects SSE, emitting only safe st
   assert.equal((await health(options)).healthy, true);
 });
 
+test("health accepts v2 snapshots without dialogueBuckets and ignores non-zero prior exit status", { timeout: 15_000 }, async context => {
+  const root = temporary(context);
+  const deployRoot = join(root, "dist");
+  const published = writeRelease(deployRoot, "8", "2026-11-01T00:00:00.000Z");
+  activateRelease(deployRoot, published.releaseId);
+  const repoRoot = join(root, "repo");
+  mkdirSync(repoRoot);
+  git(repoRoot, "init", "-b", "feature");
+  git(repoRoot, "commit", "--allow-empty", "-m", "fixture");
+  const runtime = { mode: "dist", ...published, pid: 345 };
+  // launchctl list keeps the PREVIOUS crashed run's exit status while the replacement PID runs.
+  let launchctlStatus = 1;
+  let snapshot: object = { cursor: { persisted: 15, acknowledged: 12 }, v2: { counts: {}, works: [], gates: [], effects: [] },
+    transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
+  const baseUrl = await loopback(context, (req, res) => {
+    if (req.url === "/v1/view/snapshot") return json(res, snapshot);
+    assert.equal(req.url, "/v1/view/events");
+    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+    res.write("event: hello\ndata: {}\n\n");
+  });
+  const exec = async (file: string, args: string[]) => {
+    assert.equal(file, "/bin/launchctl");
+    assert.deepEqual(args, ["list"]);
+    return { code: 0, stdout: `345\t${launchctlStatus}\t${serviceLabel}\n` };
+  };
+  const readLog = async (path: string) => {
+    assert.ok(["/tmp/stdout.log", "/tmp/stderr.log"].includes(path));
+    return { complete: true, text: path.endsWith("stdout.log") ? "discord-project-bot ready" : "" };
+  };
+  const options = { baseUrl, label: serviceLabel, repoRoot, deployRoot, exec, readLog, stdoutLog: "/tmp/stdout.log", stderrLog: "/tmp/stderr.log" };
+
+  // Pure v2 snapshot (no dialogueBuckets key) with a non-zero prior exit status while running.
+  const result = await health(options);
+  assert.equal(result.healthy, true);
+  assert.equal(result.snapshot.ok, true);
+  assert.deepEqual(result.launchAgent, { state: "running", pid: 345, lastExitCode: 1 });
+
+  // Rollback compatibility: a legacy snapshot with dialogueBuckets is still accepted.
+  snapshot = { cursor: { persisted: 15, acknowledged: 12 }, dialogueBuckets: [{}],
+    transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
+  assert.equal((await health(options)).snapshot.ok, true);
+
+  // Neither v2 arrays nor dialogueBuckets present: snapshot and health must both fail.
+  snapshot = { cursor: { persisted: 15, acknowledged: 12 }, transactionCounts: { total: 4 }, inboxCounts: { total: 8 },
+    streamCursor: 987, transactions: [], runtime };
+  const missingBoth = await health(options);
+  assert.equal(missingBoth.snapshot.ok, false);
+  assert.equal(missingBoth.healthy, false);
+
+  // Invalid v2 payload (missing effects array) still fails without dialogueBuckets.
+  snapshot = { cursor: { persisted: 15, acknowledged: 12 }, v2: { works: [], gates: [] },
+    transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
+  assert.equal((await health(options)).snapshot.ok, false);
+
+  // stopped agent with a non-zero status stays unhealthy.
+  launchctlStatus = 1;
+  snapshot = { cursor: { persisted: 15, acknowledged: 12 }, v2: { counts: {}, works: [], gates: [], effects: [] },
+    transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
+  const stoppedExec = async (file: string, args: string[]) => ({ code: 0, stdout: `-\t1\t${serviceLabel}\n` });
+  const stopped = await health({ ...options, exec: stoppedExec });
+  assert.deepEqual(stopped.launchAgent, { state: "stopped", pid: null, lastExitCode: 1 });
+  assert.equal(stopped.healthy, false);
+  assert.equal(stopped.snapshot.ok, true);
+});
+
 test("audit excludes remote Durable Agent terminals from local reclamation candidates", async () => {
   const result = await audit({
     exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [
@@ -1098,6 +1163,49 @@ test("allow-stopped fails closed when launchd continuously respawns before an id
     /LaunchAgent restarted before a clean log window could be captured/);
   assert.ok(kills >= 3);
   assert.equal(f.current().releaseId, f.previous.releaseId);
+});
+
+test("rollout --apply succeeds from stopped state to a pure v2 snapshot with retained non-zero launchctl status", async context => {
+  const f = rolloutFixture(context, { stopped: true });
+  const stdoutLog = join(f.deployRoot, "stdout.log");
+  const stderrLog = join(f.deployRoot, "stderr.log");
+  writeFileSync(stdoutLog, "");
+  writeFileSync(stderrLog, "");
+  let pid = 0;
+  const exec = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) => {
+    if (file !== "/bin/launchctl") return f.options.exec(file, args, opts);
+    if (args[0] === "list") return { code: 0, stdout: pid ? `9001\t1\t${serviceLabel}\n` : `-\t1\t${serviceLabel}\n` };
+    if (args[0] === "kill") {
+      pid = 0;
+      return { code: 0, stdout: "" };
+    }
+    assert.equal(args[0], "kickstart");
+    const release = f.current();
+    f.started.push(release.releaseId);
+    pid = 9001;
+    appendFileSync(stdoutLog, "discord-project-bot ready\n");
+    return { code: 0, stdout: "" };
+  };
+  // Pure v2 snapshot: no dialogueBuckets anywhere; launchctl keeps status 1 while PID 9001 runs.
+  const fetcher = async (url: URL) => url.pathname.endsWith("/events") ? new Response(null, {
+    headers: { "content-type": "text/event-stream" },
+  }) : Response.json({ runtime: { mode: "dist", ...f.current(), pid }, cursor: { persisted: 2, acknowledged: 1 },
+    v2: { counts: {}, works: [], gates: [], effects: [] }, transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 3 });
+  const readLog = async (file: string, since?: { size: number; dev: number; ino: number }) => {
+    const stat = statSync(file);
+    const bytes = readFileSync(file);
+    const continued = !since || since.dev === stat.dev && since.ino === stat.ino && since.size <= stat.size;
+    return { text: bytes.subarray(since && continued ? since.size : 0).toString(),
+      marker: { size: stat.size, dev: stat.dev, ino: stat.ino }, complete: continued };
+  };
+  const result = await rollout({ ...f.options, exec, fetcher, readLog, stdoutLog, stderrLog,
+    alive: (value: number) => value === pid, apply: true, allowStopped: true, expectedSha: f.sha });
+  assert.equal(result.applied, true);
+  assert.equal(f.current().sha, f.sha);
+  assert.equal(result.health.healthy, true);
+  assert.equal(result.health.snapshot.ok, true);
+  assert.equal(result.health.logs.stderrErrorCount, 0);
+  assert.deepEqual(result.health.launchAgent, { state: "running", pid: 9001, lastExitCode: 1 });
 });
 
 test("rollback recovery tolerates the failing new PID exiting during SIGTERM", async context => {
