@@ -12,6 +12,7 @@ import { defaultDeployRoot, parseReleaseMetadata, readRuntimeRelease, releaseIdP
 import { canonicalDeploymentPath, deploymentPathsOverlap } from '../../../../deployment_paths.ts';
 import { redactLocalPaths } from '../../../../path_redaction.ts';
 import { acquirePidLock } from '../../../../pid_lock.ts';
+import { isValidHealthSnapshot } from '../../../../web/snapshot_contract.ts';
 
 export { defaultDeployRoot };
 
@@ -323,17 +324,17 @@ export async function health({ baseUrl, label = 'com.nantas.discord-bot', deploy
   ]);
   const { state, pid, lastExitCode } = info;
   const { persisted, acknowledged } = object(snapshot.cursor);
-  const snapshotOk = Number.isSafeInteger(persisted) && Number.isSafeInteger(acknowledged) &&
-    Array.isArray(snapshot.dialogueBuckets) && Number.isSafeInteger(snapshot.transactionCounts?.total) &&
-    Number.isSafeInteger(snapshot.inboxCounts?.total) && Number.isSafeInteger(snapshot.streamCursor);
+  const snapshotOk = isValidHealthSnapshot(snapshot);
   const { slots, slotWarnings } = slotsSummary(snapshot.slots);
   const runtime = Object.hasOwn(snapshot, 'runtime') ? fields(snapshot.runtime,
     ['mode', 'releaseId', 'sha', 'shortSha', 'builtAt', 'sourceRef', 'lockfileSha256', 'pid']) :
     { mode: 'unavailable_pre_rollout', releaseId: null, sha: null, pid: null };
   const runtimeMatchesDeploy = deploy.valid && runtime.mode === 'dist' && runtime.sha === deploy.sha &&
     runtime.releaseId === deploy.releaseId && pid > 0 && runtime.pid === pid;
+  // launchctl list retains the PREVIOUS run's exit status while a replacement PID is running,
+  // so lastExitCode is reported for observability but must not gate health.
   const healthy = !slots?.allSlotsStalled && deploy.valid && runtimeMatchesDeploy && state === 'running' && pid > 0 &&
-    lastExitCode === 0 && logs.readySeen === true && logs.logReadable.stderr && snapshotOk && sse.ok;
+    logs.readySeen === true && logs.logReadable.stderr && snapshotOk && sse.ok;
   return redact({ healthy, deploy, runtime, runtimeMatchesDeploy, slots, slotWarnings, launchAgent: { state, pid, lastExitCode }, logs,
     snapshot: { status: 200, ok: snapshotOk, transactionCounts: numericCounts(snapshot.transactionCounts), inboxCounts: numericCounts(snapshot.inboxCounts),
       dialogueBucketsCount: list(snapshot.dialogueBuckets).length, cursor: { persisted: scalar(persisted), acknowledged: scalar(acknowledged),

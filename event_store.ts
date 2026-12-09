@@ -397,10 +397,36 @@ export function resetRetiredRuntime(db: DatabaseSync): string[] {
   retired.sort((a, b) => typeOrder[String(a.type)] - typeOrder[String(b.type)] ||
     (retiredRuntimeTables as readonly string[]).indexOf(String(a.name)) -
     (retiredRuntimeTables as readonly string[]).indexOf(String(b.name)));
-  const names = retired.map(({ type, name }) => {
-    db.exec(`DROP ${String(type).toUpperCase()} IF EXISTS "${String(name)}"`);
-    return String(name);
-  });
+  const names: string[] = [];
+  const tables = new Map<string, string[]>();
+  const incoming = new Map<string, number>();
+  for (const { type, name } of retired) {
+    const identifier = String(name);
+    if (type === "table") {
+      tables.set(identifier, []);
+      incoming.set(identifier, 0);
+    } else {
+      db.exec(`DROP ${String(type).toUpperCase()} IF EXISTS "${identifier}"`);
+      names.push(identifier);
+    }
+  }
+  for (const [child, parents] of tables) {
+    const targets = new Set(db.prepare(`PRAGMA foreign_key_list("${child}")`).all().map(row => String(row.table).toLowerCase()));
+    for (const parent of targets) {
+      if (parent === child || !tables.has(parent)) continue;
+      parents.push(parent);
+      incoming.set(parent, incoming.get(parent)! + 1);
+    }
+  }
+  while (tables.size > 0) {
+    // Preserve the configured order among available tables. If only a cycle remains,
+    // attempt its first table and let SQLite reject any unsafe drop in the transaction.
+    const child = [...tables.keys()].find(table => incoming.get(table) === 0) ?? tables.keys().next().value!;
+    db.exec(`DROP TABLE IF EXISTS "${child}"`);
+    names.push(child);
+    for (const parent of tables.get(child)!) incoming.set(parent, incoming.get(parent)! - 1);
+    tables.delete(child);
+  }
   if (names.length > 0) {
     const exists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
     // These tables can coexist with v2 on a trial database. Reset their rows in foreign-key order.

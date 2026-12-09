@@ -18,6 +18,7 @@ import { stableKey } from "../event_router.ts";
 import { EventStore } from "../event_store.ts";
 import { readNativeConfig, resolveOperatorSecret, resolveSecret } from "../native_config.ts";
 import type { WebConsoleOptions } from "./server.ts";
+import { isValidHealthSnapshot } from "./snapshot_contract.ts";
 import { renderWebConsolePage } from "./ui.ts";
 
 const viewer = "v!";
@@ -1649,6 +1650,7 @@ test("works, effects, and work details project committed v2 facts over read-only
   assert.doesNotMatch(JSON.stringify(openEffects), new RegExp(`draft for ${viewer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} payload`));
 
   const snapshot = await readJson<V2Snapshot>(web, snapshotPath, headers);
+  assert.equal(isValidHealthSnapshot(snapshot), true);
   assert.deepEqual(snapshot.v2.counts, works.counts);
   assert.equal(snapshot.v2.works.length, 3);
   assert.deepEqual(snapshot.v2.gates.map((gate) => gate.gateId), ["gate-1"]);

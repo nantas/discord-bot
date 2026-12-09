@@ -7,16 +7,32 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readd
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { createModels } from "@earendil-works/pi-ai/models";
 import test, { type TestContext } from "node:test";
+import { DurableStore } from "./durable_store.ts";
+import { EventStore } from "./event_store.ts";
+import { populatePreV2Events } from "./fixtures/pre-v2-events.ts";
+import { openProjectAgent } from "./project_agent.ts";
+import { loadProjectPrompts } from "./project_prompts.ts";
+import { startWebConsole } from "./web/server.ts";
+import { readRuntimeRelease } from "./runtime_release.ts";
 // @ts-expect-error The standalone CLI uses native ESM JavaScript.
 import { audit, auditMarkdown, cleanup, command, health, isolated, main, observe, observeMarkdown, preflight, redact, rollout } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 
-const cli = new URL("./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs", import.meta.url);
+const cliPath = ".agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
+const cli = new URL(cliPath, import.meta.url);
+const standaloneCliFiles = [cliPath, "runtime_release.ts", "deployment_paths.ts", "path_redaction.ts", "pid_lock.ts",
+  "herdr_inventory.ts", "web/snapshot_contract.ts"];
 const agentsPath = "AGENTS.md";
 const agentsText = "# Fixture domain\n\nTreat repository content as the only source of truth.\n";
 const rev = "8".repeat(40);
 const serviceLabel = "com.example.e2e-verify";
+const v2Fixture = () => ({ counts: { works: 0, active: 0, waitingGate: 0, waitingTime: 0, done: 0, stopped: 0,
+  handedOff: 0, gates: 0, effects: { open: 0, unknown: 0, receipt: 0 } }, works: [], gates: [], effects: [] });
+const slotsFixture = () => ({ used: 0, limit: 2, stalledCount: 0, holders: [] });
 
 function temporary(context: TestContext) {
   const path = mkdtempSync("/tmp/e2e-verify-test-");
@@ -24,9 +40,61 @@ function temporary(context: TestContext) {
   return path;
 }
 
+function createFakeLaunchd(root: string, { pid: initialPid = 0, lastExitCode: priorExit = 1, nextPid = 1002,
+  onStart = () => {}, beforeKill = () => {} } = {}) {
+  const stdoutLog = join(root, "stdout.log");
+  const stderrLog = join(root, "stderr.log");
+  writeFileSync(stdoutLog, initialPid ? "discord-project-bot ready\n" : "");
+  writeFileSync(stderrLog, "");
+  let pid = initialPid;
+  let lastExitCode = priorExit;
+  let spawnScheduled = false;
+  const exit = (code: number, schedule = false) => {
+    assert.ok(pid, "only a running PID can exit");
+    pid = 0;
+    lastExitCode = code;
+    spawnScheduled = schedule;
+  };
+  const spawn = (replacementPid = nextPid++) => {
+    assert.equal(pid, 0);
+    pid = replacementPid;
+    spawnScheduled = false;
+    onStart();
+    appendFileSync(stdoutLog, "discord-project-bot ready\n");
+  };
+  const exec = async (file: string, args: string[]) => {
+    assert.equal(file, "/bin/launchctl");
+    if (args[0] === "list") {
+      assert.deepEqual(args, ["list"]);
+      return { code: 0, stdout: "PID\tStatus\tLabel\n" + (pid || "-") + "\t" + lastExitCode + "\t" + serviceLabel + "\n" };
+    }
+    const target = "gui/" + process.getuid!() + "/" + serviceLabel;
+    if (args[0] === "kill") {
+      assert.deepEqual(args, ["kill", "SIGTERM", target]);
+      beforeKill();
+      if (!pid) return { code: 3, stdout: "" };
+      exit(-15);
+    } else {
+      assert.deepEqual(args, ["kickstart", target]);
+      if (!pid) spawn();
+    }
+    return { code: 0, stdout: "" };
+  };
+  return { get pid() { return pid; }, get spawnScheduled() { return spawnScheduled; }, stdoutLog, stderrLog, spawn, exit, exec,
+    alive: (value: number) => pid > 0 && value === pid };
+}
+
 function git(cwd: string, ...args: string[]) {
   return execFileSync("git", ["-c", "user.name=Verification Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", ...args],
     { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, LC_ALL: "C", LANG: "C" } }).trimEnd();
+}
+
+function copyStandaloneCliFiles(root: string) {
+  for (const file of standaloneCliFiles) {
+    const destination = join(root, file);
+    mkdirSync(dirname(destination), { recursive: true });
+    copyFileSync(new URL(file, import.meta.url), destination);
+  }
 }
 
 function worktreeRemovalFixture(directory: string) {
@@ -664,6 +732,126 @@ test("health probes snapshot and promptly disconnects SSE, emitting only safe st
   assert.equal((await health(options)).healthy, true);
 });
 
+test("health accepts v2 snapshots without dialogueBuckets and ignores non-zero prior exit status", { timeout: 15_000 }, async context => {
+  const root = temporary(context);
+  const deployRoot = join(root, "dist");
+  const published = writeRelease(deployRoot, "8", "2026-11-01T00:00:00.000Z");
+  activateRelease(deployRoot, published.releaseId);
+  const repoRoot = join(root, "repo");
+  mkdirSync(repoRoot);
+  git(repoRoot, "init", "-b", "feature");
+  git(repoRoot, "commit", "--allow-empty", "-m", "fixture");
+  const runtime = { mode: "dist", ...published, pid: 345 };
+  // launchctl list keeps the PREVIOUS crashed run's exit status while the replacement PID runs.
+  let launchctlStatus = 1;
+  let snapshot: object = { cursor: { persisted: 15, acknowledged: 12 }, v2: v2Fixture(), slots: slotsFixture(),
+    transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
+  const baseUrl = await loopback(context, (req, res) => {
+    if (req.url === "/v1/view/snapshot") return json(res, snapshot);
+    assert.equal(req.url, "/v1/view/events");
+    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+    res.write("event: hello\ndata: {}\n\n");
+  });
+  const exec = async (file: string, args: string[]) => {
+    assert.equal(file, "/bin/launchctl");
+    assert.deepEqual(args, ["list"]);
+    return { code: 0, stdout: `345\t${launchctlStatus}\t${serviceLabel}\n` };
+  };
+  const readLog = async (path: string) => {
+    assert.ok(["/tmp/stdout.log", "/tmp/stderr.log"].includes(path));
+    return { complete: true, text: path.endsWith("stdout.log") ? "discord-project-bot ready" : "" };
+  };
+  const options = { baseUrl, label: serviceLabel, repoRoot, deployRoot, exec, readLog, stdoutLog: "/tmp/stdout.log", stderrLog: "/tmp/stderr.log" };
+
+  // Pure v2 snapshot (no dialogueBuckets key) with a non-zero prior exit status while running.
+  const result = await health(options);
+  assert.equal(result.healthy, true);
+  assert.equal(result.snapshot.ok, true);
+  assert.deepEqual(result.launchAgent, { state: "running", pid: 345, lastExitCode: 1 });
+
+  // Rollback compatibility: a legacy snapshot with dialogueBuckets is still accepted.
+  snapshot = { cursor: { persisted: 15, acknowledged: 12 }, dialogueBuckets: [{}],
+    transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
+  assert.equal((await health(options)).snapshot.ok, true);
+
+  // Neither v2 arrays nor dialogueBuckets present: snapshot and health must both fail.
+  snapshot = { cursor: { persisted: 15, acknowledged: 12 }, transactionCounts: { total: 4 }, inboxCounts: { total: 8 },
+    streamCursor: 987, transactions: [], runtime };
+  const missingBoth = await health(options);
+  assert.equal(missingBoth.snapshot.ok, false);
+  assert.equal(missingBoth.healthy, false);
+
+  // Invalid v2 payload (missing effects array) still fails without dialogueBuckets.
+  snapshot = { cursor: { persisted: 15, acknowledged: 12 }, v2: { works: [], gates: [] },
+    transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
+  assert.equal((await health(options)).snapshot.ok, false);
+
+  // A present v2 object must be complete, even if a legacy array is also present.
+  for (const mutation of [
+    (snap: any) => { delete snap.v2.counts; },
+    (snap: any) => { delete snap.v2.counts.effects; },
+    (snap: any) => { delete snap.v2.effects; },
+    (snap: any) => { delete snap.slots; },
+    (snap: any) => { delete snap.v2.effects; snap.dialogueBuckets = []; },
+    (snap: any) => { snap.v2 = null; snap.dialogueBuckets = []; },
+    (snap: any) => { snap.v2.counts.active = "0"; },
+  ]) {
+    const malformed = { cursor: { persisted: 15, acknowledged: 12 }, v2: v2Fixture(), slots: slotsFixture(),
+      transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
+    mutation(malformed);
+    snapshot = malformed;
+    const rejected = await health(options);
+    assert.equal(rejected.snapshot.ok, false);
+    assert.equal(rejected.healthy, false);
+  }
+
+  // stopped agent with a non-zero status stays unhealthy.
+  launchctlStatus = 1;
+  snapshot = { cursor: { persisted: 15, acknowledged: 12 }, v2: v2Fixture(), slots: slotsFixture(),
+    transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
+  const stoppedExec = async (file: string, args: string[]) => ({ code: 0, stdout: `-\t1\t${serviceLabel}\n` });
+  const stopped = await health({ ...options, exec: stoppedExec });
+  assert.deepEqual(stopped.launchAgent, { state: "stopped", pid: null, lastExitCode: 1 });
+  assert.equal(stopped.healthy, false);
+  assert.equal(stopped.snapshot.ok, true);
+});
+
+test("health, audit and observe accept the real Web Console v2 snapshot and SSE", { timeout: 15_000 }, async context => {
+  const root = temporary(context);
+  const deployRoot = join(root, "dist");
+  const published = writeRelease(deployRoot, "8", "2026-11-01T00:00:00.000Z");
+  activateRelease(deployRoot, published.releaseId);
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir);
+  const runtime = readRuntimeRelease(new URL(`file://${join(deployRoot, "current", "release.json")}`));
+  assert.equal(runtime.mode, "dist");
+  const statePath = join(stateDir, "discord-ask.sqlite3");
+  const events = new EventStore(join(stateDir, "events.sqlite3"), "cli-contract");
+  context.after(() => events.close());
+  const store = new DurableStore(events);
+  store.registerWorkIndex({ workId: "contract-work", repository: "fixture/repo", target: "issue#1", anchorTaskId: "1",
+    childConversationId: "2", discordScopeId: "channel:3", disposition: "handed_off" });
+  const server = await startWebConsole({ host: "127.0.0.1", port: 0, stateDir, statePath,
+    runtime: { ...runtime, pid: 345 }, requireViewerAuth: false, pollIntervalMs: 60_000 });
+  context.after(server.close);
+  const baseUrl = `http://127.0.0.1:${server.port}`;
+  const result = await health({ baseUrl, deployRoot, label: serviceLabel,
+    exec: async () => ({ code: 0, stdout: `345\t1\t${serviceLabel}\n` }),
+    readLog: async (path: string) => ({ complete: true, text: path.endsWith("stdout.log") ? "discord-project-bot ready" : "" }),
+    stdoutLog: "/tmp/stdout.log", stderrLog: "/tmp/stderr.log" });
+  assert.equal(result.healthy, true);
+  assert.equal(result.snapshot.ok, true);
+  assert.equal(result.runtimeMatchesDeploy, true);
+  assert.equal(result.sse.ok, true);
+  assert.equal(result.launchAgent.lastExitCode, 1);
+  const report = await audit({ baseUrl, exec: async () => ({ code: 0, stdout: '{"terminals":[]}' }) });
+  assert.equal(report.hcAvailable, true);
+  assert.deepEqual(report.durableTerminals, []);
+  const observation = await observe({ baseUrl, strict: true });
+  assert.equal(observation.reconciliation.passed, true);
+  assert.deepEqual(observation.discordRequests, []);
+});
+
 test("audit excludes remote Durable Agent terminals from local reclamation candidates", async () => {
   const result = await audit({
     exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [
@@ -807,27 +995,17 @@ function rolloutFixture(context: TestContext, { npmFailure = false, invalidScrip
   const calls: { file: string; args: string[]; cwd?: string; timeout?: number }[] = [];
   const started: string[] = [];
   const current = () => JSON.parse(readFileSync(join(deployRoot, "current", "release.json"), "utf8"));
-  let pid = stopped ? 0 : 1001;
   let failInstall = npmFailure;
   let observedRuntime = { mode: "dist", ...previous };
+  const launchd = createFakeLaunchd(root, { pid: stopped ? 0 : 1001, lastExitCode: stopped ? 1 : 0,
+    onStart: () => {
+      const release = current();
+      started.push(release.releaseId);
+      observedRuntime = badReplacement && started.length === 1 ? { mode: "dist", ...previous } : { mode: "dist", ...release };
+    } });
   const exec = async (file: string, args: string[], opts: { cwd?: string; timeout?: number } = {}) => {
     calls.push({ file, args, ...opts });
-    if (file === "/bin/launchctl") {
-      if (args[0] === "list") return { code: 0, stdout: `${pid || "-"}\t${pid ? 0 : 1}\t${serviceLabel}\n` };
-      if (args[0] === "kill") {
-        assert.deepEqual(args, ["kill", "SIGTERM", `gui/${process.getuid!()}/${serviceLabel}`]);
-        assert.ok(pid);
-        pid = 0;
-      } else {
-        assert.deepEqual(args, ["kickstart", `gui/${process.getuid!()}/${serviceLabel}`]);
-        assert.equal(pid, 0);
-        const release = current();
-        started.push(release.releaseId);
-        pid = 1001 + started.length;
-        observedRuntime = badReplacement && started.length === 1 ? { mode: "dist", ...previous } : { mode: "dist", ...release };
-      }
-      return { code: 0, stdout: "" };
-    }
+    if (file === "/bin/launchctl") return launchd.exec(file, args);
     assert.ok(["git", "tar", "npm", process.execPath].includes(file));
     if (file === "npm" && failInstall) {
       failInstall = false;
@@ -838,15 +1016,11 @@ function rolloutFixture(context: TestContext, { npmFailure = false, invalidScrip
   };
   const fetcher = async (url: URL) => url.pathname.endsWith("/events") ? new Response(null, {
     headers: { "content-type": "text/event-stream" },
-  }) : Response.json({ runtime: { ...observedRuntime, pid: runtimePid || pid }, cursor: { persisted: 2, acknowledged: 1 }, dialogueBuckets: [],
-    transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 3 });
-  const readLog = async (file: string, since?: { size: number; dev: number; ino: number }) => {
-    if (since) assert.ok(since.size < pid, "log window must start before the replacement PID writes");
-    return { complete: true, marker: { size: pid, dev: 1, ino: 2 }, text: file.endsWith("stdout.log") ? "discord-project-bot ready" : "" };
-  };
-  return { calls, started, sha, lockfileSha256, current, deployRoot, repoRoot, previous, newest, oldest,
-    options: { deployRoot, repoRoot, exec, label: serviceLabel, fetcher, readLog, alive: (value: number) => value === pid,
-      wait: async () => {}, now: () => Date.parse(buildTime) } };
+  }) : Response.json({ runtime: { ...observedRuntime, pid: runtimePid || launchd.pid }, cursor: { persisted: 2, acknowledged: 1 },
+    dialogueBuckets: [], transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 3 });
+  return { calls, started, sha, lockfileSha256, current, deployRoot, repoRoot, previous, newest, oldest, launchd,
+    options: { deployRoot, repoRoot, exec, label: serviceLabel, fetcher, alive: launchd.alive,
+      stdoutLog: launchd.stdoutLog, stderrLog: launchd.stderrLog, wait: async () => {}, now: () => Date.parse(buildTime) } };
 }
 
 test("allow-stopped preserves deploy guards and supports preview", async context => {
@@ -1100,6 +1274,94 @@ test("allow-stopped fails closed when launchd continuously respawns before an id
   assert.equal(f.current().releaseId, f.previous.releaseId);
 });
 
+test("rollout --apply succeeds from stopped state to a pure v2 snapshot with retained non-zero launchctl status", async context => {
+  const f = rolloutFixture(context, { stopped: true });
+  const fetcher = async (url: URL) => url.pathname.endsWith("/events") ? new Response(null, {
+    headers: { "content-type": "text/event-stream" },
+  }) : Response.json({ runtime: { mode: "dist", ...f.current(), pid: f.launchd.pid }, cursor: { persisted: 2, acknowledged: 1 },
+    v2: v2Fixture(), slots: slotsFixture(), transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 3 });
+  const result = await rollout({ ...f.options, fetcher, apply: true, allowStopped: true, expectedSha: f.sha });
+  assert.equal(result.applied, true);
+  assert.equal(f.current().sha, f.sha);
+  assert.equal(result.health.healthy, true);
+  assert.equal(result.health.snapshot.ok, true);
+  assert.equal(result.health.logs.stderrErrorCount, 0);
+  assert.deepEqual(result.health.launchAgent, { state: "running", pid: 1002, lastExitCode: 1 });
+});
+
+test("pre-merge upgrade rehearsal upgrades both SQLite stores and verifies a recovered launchd generation over HTTP and SSE", { timeout: 2_000 }, async context => {
+  const root = temporary(context);
+  const deployRoot = join(root, "dist");
+  const published = writeRelease(deployRoot, "8", "2026-11-01T00:00:00.000Z");
+  activateRelease(deployRoot, published.releaseId);
+  const runtime = readRuntimeRelease(new URL("file://" + join(deployRoot, "current", "release.json")));
+  assert.equal(runtime.mode, "dist");
+  const eventsPath = join(root, "events.sqlite3");
+  populatePreV2Events(eventsPath);
+  const statePath = join(root, "discord-ask.sqlite3");
+  {
+    using before = new DatabaseSync(statePath);
+    before.exec(readFileSync(new URL("./fixtures/pre-v3-pi-durable.sql", import.meta.url), "utf8"));
+    assert.equal(before.prepare("SELECT version FROM durable_schema").get()?.version, 2);
+  }
+
+  const agent = await openProjectAgent({ statePath, models: createModels(), prompts: loadProjectPrompts(), modelRefs: {
+    ask: { provider: "faux", modelId: "unused" }, announce: { provider: "faux", modelId: "unused" }, digest: { provider: "faux", modelId: "unused" },
+  } });
+  try {
+    const backupPath = statePath + ".pre-v3.bak";
+    assert.equal(statSync(backupPath).mode & 0o777, 0o600);
+    using backup = new DatabaseSync(backupPath, { readOnly: true });
+    using upgraded = new DatabaseSync(statePath, { readOnly: true });
+    assert.equal(backup.prepare("SELECT version FROM durable_schema").get()?.version, 2);
+    assert.equal(upgraded.prepare("SELECT version FROM durable_schema").get()?.version, 3);
+    assert.deepEqual(upgraded.prepare("PRAGMA foreign_key_check").all(), []);
+    const events = new EventStore(eventsPath, "fixture");
+    try {
+      new DurableStore(events);
+      assert.deepEqual(events.db.prepare("PRAGMA foreign_key_check").all(), []);
+      assert.equal(events.db.prepare("SELECT name FROM sqlite_schema WHERE name = 'dialogue_turns'").get(), undefined);
+      const launchd = createFakeLaunchd(root, { pid: 345, lastExitCode: 0, beforeKill: () => launchd.exit(1, true) });
+      const { exec, stdoutLog, stderrLog } = launchd;
+      const logMarkers = [stdoutLog, stderrLog].map(file => {
+        const { dev, ino, size } = statSync(file);
+        return { dev, ino, size };
+      });
+      const target = "gui/" + process.getuid!() + "/" + serviceLabel;
+      assert.match((await exec("/bin/launchctl", ["list"])).stdout, /345\t0/);
+      assert.equal((await exec("/bin/launchctl", ["kill", "SIGTERM", target])).code, 3);
+      assert.equal(launchd.spawnScheduled, true);
+      assert.match((await exec("/bin/launchctl", ["list"])).stdout, /-\t1/);
+      assert.equal((await exec("/bin/launchctl", ["kickstart", target])).code, 0);
+      assert.equal(launchd.spawnScheduled, false);
+      assert.notEqual(launchd.pid, 345);
+      const server = await startWebConsole({ host: "127.0.0.1", port: 0, stateDir: root, statePath, eventsPath,
+        runtime: { ...runtime, pid: launchd.pid }, requireViewerAuth: false, pollIntervalMs: 60_000 });
+      try {
+        const baseUrl = "http://127.0.0.1:" + server.port;
+        const status = await health({ baseUrl, deployRoot, label: serviceLabel, exec, stdoutLog, stderrLog,
+          logSince: { stdout: logMarkers[0], stderr: logMarkers[1] } });
+        assert.equal(status.healthy, true);
+        assert.equal(status.snapshot.ok, true);
+        assert.equal(status.snapshot.cursor.persisted, 7);
+        assert.equal(status.runtimeMatchesDeploy, true);
+        assert.equal(status.sse.ok, true);
+        assert.deepEqual(status.launchAgent, { state: "running", pid: launchd.pid, lastExitCode: 1 });
+        assert.equal(status.logs.measurementWindow.complete, true);
+        assert.equal(status.logs.stderrErrorCount, 0);
+        const report = await audit({ baseUrl, exec: async (file: string, args: string[]) => {
+          assert.equal(file, "hc");
+          assert.deepEqual(args, ["ls", "--all", "--json"]);
+          return { code: 0, stdout: '{"terminals":[]}' };
+        } });
+        assert.equal(report.hcAvailable, true);
+        assert.deepEqual(report.durableTerminals, []);
+        assert.equal((await observe({ baseUrl, strict: true })).reconciliation.passed, true);
+      } finally { await server.close(); }
+    } finally { events.close(); }
+  } finally { await agent.close(); }
+});
+
 test("rollback recovery tolerates the failing new PID exiting during SIGTERM", async context => {
   const f = rolloutFixture(context, { badReplacement: true });
   let kills = 0;
@@ -1310,19 +1572,45 @@ test("explicit rollback kickstarts a stopped LaunchAgent and verifies the restor
   assert.deepEqual(mutations.map(call => call.args[0]), ["kickstart"]);
 });
 
+test("archived CLI imports without node_modules and enforces rollout arguments", context => {
+  const root = temporary(context);
+  const archive = join(root, "cli.tar");
+  const extracted = join(root, "extracted");
+  git(dirname(fileURLToPath(import.meta.url)), "archive", "--output=" + archive, "HEAD");
+  mkdirSync(extracted);
+  execFileSync("tar", ["-xf", archive, "-C", extracted]);
+  for (let directory = realpathSync(extracted); ; directory = dirname(directory)) {
+    assert.equal(existsSync(join(directory, "node_modules")), false, directory);
+    if (directory === dirname(directory)) break;
+  }
+
+  const options = { cwd: extracted, encoding: "utf8" as const, timeout: 5000, env: { PATH: process.env.PATH } };
+  const imported = spawnSync(process.execPath, ["--input-type=module", "-e",
+    `import assert from "node:assert/strict";
+     const cli = await import(${JSON.stringify(`./${cliPath}`)});
+     assert.equal(typeof cli.main, "function");`], options);
+  assert.ifError(imported.error);
+  assert.equal(imported.status, 0, imported.stdout + imported.stderr);
+
+  for (const [flags, error] of [
+    [[], "--expected-sha is required for deploy rollout and must be a 40-hex commit"],
+    [["--rollback"], "--allow-stopped is for deploy"],
+  ] as const) {
+    const child = spawnSync(process.execPath, [join(extracted, cliPath), "rollout", ...flags, "--allow-stopped",
+      "--repo-root", extracted, "--deploy-root", join(root, "deploy"), "--label", serviceLabel], options);
+    assert.ifError(child.error);
+    assert.equal(child.status, 1, child.stdout + child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), { ok: false, error });
+  }
+});
+
 test("archived CLI previews and applies standalone rollback outside Git and rejects Git deploy roots", context => {
   const f = rolloutFixture(context);
-  const entry = ".agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
-  const files = [entry, "runtime_release.ts", "deployment_paths.ts", "path_redaction.ts", "pid_lock.ts", "herdr_inventory.ts"];
-  for (const file of files) {
-    const destination = join(f.repoRoot, file);
-    mkdirSync(dirname(destination), { recursive: true });
-    copyFileSync(new URL(file, import.meta.url), destination);
-  }
-  git(f.repoRoot, "add", "--", ...files);
+  copyStandaloneCliFiles(f.repoRoot);
+  git(f.repoRoot, "add", "--", ...standaloneCliFiles);
   git(f.repoRoot, "commit", "-qm", "archived rollback tooling");
   const archive = join(dirname(f.repoRoot), "rollback-cli.tar");
-  git(f.repoRoot, "archive", "--output=" + archive, "HEAD", "--", ...files);
+  git(f.repoRoot, "archive", "--output=" + archive, "HEAD", "--", ...standaloneCliFiles);
   for (const release of [f.previous, f.newest]) {
     execFileSync("tar", ["-xf", archive, "-C", join(f.deployRoot, "releases", release.releaseId)]);
   }
@@ -1342,7 +1630,7 @@ test("archived CLI previews and applies standalone rollback outside Git and reje
     stub[promisify.custom] = async (file, args, opts) => {
       if (file === 'git') return run(file, args, opts);
       if (file !== '/bin/launchctl') throw new Error('unexpected command');
-      if (args[0] === 'list') return { stdout: (pid ?? '-') + '\\t' + (pid ? '0' : '1') + '\\t' + ${JSON.stringify(serviceLabel)} + '\\n' };
+      if (args[0] === 'list') return { stdout: (pid ?? '-') + '\\t1\\t' + ${JSON.stringify(serviceLabel)} + '\\n' };
       if (args[0] !== 'kickstart' || pid) throw new Error('unexpected launchctl mutation');
       pid = 2147483647;
       appendFileSync(${JSON.stringify(stdout)}, 'discord-project-bot ready\\n');
@@ -1355,7 +1643,7 @@ test("archived CLI previews and applies standalone rollback outside Git and reje
       Response.json({ runtime: { ...JSON.parse(readFileSync(join(${JSON.stringify(f.deployRoot)}, 'current', 'release.json'), 'utf8')), mode: 'dist', pid },
         cursor: { persisted: 0, acknowledged: 0 }, dialogueBuckets: [], transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 0 });
   `;
-  const installed = join(f.deployRoot, "current", entry);
+  const installed = join(f.deployRoot, "current", cliPath);
   const invoke = (root: string, ...args: string[]) => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(hook)}`,
     installed, "rollout", "--rollback", "--deploy-root", root, "--label", serviceLabel, "--stdout-log", stdout, "--stderr-log", stderr, ...args],
     { cwd: dirname(f.deployRoot), encoding: "utf8", timeout: 5000 });

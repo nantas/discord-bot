@@ -1,7 +1,8 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { createRequire, isBuiltin } from "node:module";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import MarkdownIt from "markdown-it";
 import ts from "typescript";
 
@@ -220,6 +221,101 @@ function readInvariantFile(repoRoot: string, path: string, errors: string[]): st
   }
 }
 
+type RuntimeModuleReference = { kind: "import" | "require"; argument: ts.Expression | undefined };
+
+function runtimeModuleReference(node: ts.Node, staticOnly: boolean): RuntimeModuleReference | undefined {
+  // Node 24 strips inline type specifiers but still loads the module through the empty declaration.
+  // Use import type or export type to erase the whole declaration.
+  if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
+    return { kind: "import", argument: node.moduleSpecifier };
+  }
+  if (ts.isExportDeclaration(node) && !node.isTypeOnly && node.moduleSpecifier) {
+    return { kind: "import", argument: node.moduleSpecifier };
+  }
+  if (staticOnly || !ts.isCallExpression(node)) return;
+  const callee = node.expression;
+  if (callee.kind === ts.SyntaxKind.ImportKeyword) return { kind: "import", argument: node.arguments[0] };
+  // createRequire takes a base filename. The function it returns loads the module.
+  if ((ts.isIdentifier(callee) && callee.text === "require") ||
+    (ts.isCallExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "createRequire")) {
+    return { kind: "require", argument: node.arguments[0] };
+  }
+}
+
+function resolveProductionImport(repoRoot: string, importer: string, specifier: string, kind: RuntimeModuleReference["kind"]): string | undefined {
+  try {
+    const insideRepo = (path: string) => {
+      const fromRoot = relative(repoRoot, path);
+      return !isAbsolute(fromRoot) && fromRoot !== ".." && !fromRoot.startsWith(`..${sep}`);
+    };
+    const lexicalPath = kind === "require" ? resolve(dirname(importer), specifier) :
+      fileURLToPath(new URL(specifier, pathToFileURL(importer)));
+    if (!insideRepo(lexicalPath)) return;
+    const target = kind === "require" ? createRequire(importer).resolve(specifier) : lexicalPath;
+    if (!insideRepo(target)) return;
+    const canonical = realpathSync(target);
+    if (insideRepo(canonical) && statSync(canonical).isFile()) return canonical;
+  } catch {
+    // Report an unresolved import at its source location.
+  }
+}
+
+export function checkProductionDependencyGraph(repoRoot: string): string[] {
+  repoRoot = realpathSync(repoRoot);
+  const readErrors: string[] = [];
+  const manifest = readInvariantFile(repoRoot, "package.json", readErrors);
+  if (manifest === undefined) return readErrors;
+  const dependencies = new Set(Object.keys(JSON.parse(manifest).dependencies ?? {}));
+  const errors = new Set<string>();
+
+  function walk(entries: string[], staticOnly: boolean) {
+    const pending = entries.map(path => resolve(repoRoot, path));
+    const visited = new Set<string>();
+    for (const path of pending) {
+      if (visited.has(path)) continue;
+      visited.add(path);
+      const name = relative(repoRoot, path);
+      const source = readInvariantFile(repoRoot, name, readErrors);
+      if (source === undefined) continue;
+      const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
+
+      function visit(node: ts.Node) {
+        const reference = runtimeModuleReference(node, staticOnly);
+        if (reference) checkReference(node, reference);
+        ts.forEachChild(node, visit);
+      }
+
+      function checkReference(node: ts.Node, { kind, argument }: RuntimeModuleReference) {
+        const { line } = file.getLineAndCharacterOfPosition(node.getStart(file));
+        const location = `${name}:${line + 1}`;
+        if (!argument || !ts.isStringLiteralLike(argument)) {
+          errors.add(`${location}: Production dynamic import/require must use a static string literal specifier so the production dependency graph can be verified.`);
+          return;
+        }
+        const specifier = argument.text;
+        if (specifier.startsWith("./") || specifier.startsWith("../")) {
+          const target = resolveProductionImport(repoRoot, path, specifier, kind);
+          if (target) pending.push(target);
+          else errors.add(`${location}: Cannot resolve relative production import ${JSON.stringify(specifier)} to a file inside the repository.`);
+        } else if (!isBuiltin(specifier)) {
+          const packageName = specifier.split("/", specifier.startsWith("@") ? 2 : 1).join("/");
+          if (staticOnly) {
+            errors.add(`${location}: E2E CLI startup imports external package ${JSON.stringify(packageName)} via ${JSON.stringify(specifier)}. Use a built-in or local module, or defer the import until the command runs.`);
+          } else if (!dependencies.has(packageName)) {
+            errors.add(`${location}: Production module imports non-runtime package ${JSON.stringify(packageName)} via ${JSON.stringify(specifier)} (not in package.json dependencies). Remove the import or declare the package in dependencies.`);
+          }
+        }
+      }
+      visit(file);
+    }
+  }
+
+  walk(["discord_bot.ts", "web/server.ts", e2eCli], false);
+  // The CLI must load from an archive before command-specific imports can run.
+  walk([e2eCli], true);
+  return [...new Set(readErrors), ...errors];
+}
+
 function markdownSection(source: string, heading: string) {
   const tokens = markdown.parse(source, {});
   const starts = tokens.flatMap((token, index) =>
@@ -420,10 +516,61 @@ function abortsWhenLockHeld(statement: ts.Statement | undefined): boolean {
       ts.isBlock(branch) && branch.statements.length === 1 && ts.isThrowStatement(branch.statements[0]));
 }
 
+function checkHealthSnapshot(cli: ts.SourceFile): string[] {
+  const errors: string[] = [];
+  const imported = cli.statements.filter(ts.isImportDeclaration).some(node => {
+    const clause = node.importClause;
+    return ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === "../../../../web/snapshot_contract.ts" &&
+      clause && !clause.isTypeOnly && clause.namedBindings && ts.isNamedImports(clause.namedBindings) &&
+      clause.namedBindings.elements.some(element => !element.isTypeOnly && !element.propertyName && element.name.text === "isValidHealthSnapshot");
+  });
+  const body = findFunction(cli, "health")?.body?.statements ?? [];
+  const bindings = new Map(variables(body).flatMap(node =>
+    ts.isIdentifier(node.name) && node.initializer ? [[node.name.text, unwrapExpression(node.initializer)]] : []));
+  const snapshotOk = bindings.get("snapshotOk");
+  if (!imported || !snapshotOk || !ts.isCallExpression(snapshotOk) || snapshotOk.questionDotToken ||
+    !isNamed(snapshotOk.expression, "isValidHealthSnapshot") || snapshotOk.arguments.length !== 1 ||
+    !isNamed(snapshotOk.arguments[0], "snapshot")) {
+    errors.push(`${e2eCli}: health() must set snapshotOk using isValidHealthSnapshot from web/snapshot_contract.ts.`);
+  }
+  const healthy = bindings.get("healthy");
+  function requiresSnapshot(expression: ts.Expression): boolean {
+    const conjunction = binary(expression, ts.SyntaxKind.AmpersandAmpersandToken);
+    return conjunction ? requiresSnapshot(conjunction.left) || requiresSnapshot(conjunction.right) : isNamed(expression, "snapshotOk");
+  }
+  if (!healthy || !binary(healthy, ts.SyntaxKind.AmpersandAmpersandToken) || !requiresSnapshot(healthy)) {
+    errors.push(`${e2eCli}: health() must include snapshotOk as a required condition in the healthy conjunction.`);
+  }
+  const followed = new Set<string>();
+  function usesPriorExit(node: ts.Node): boolean {
+    if (ts.isIdentifier(node)) {
+      if (node.text === "lastExitCode") return true;
+      const value = bindings.get(node.text);
+      if (value && !followed.has(node.text)) {
+        followed.add(node.text);
+        if (usesPriorExit(value)) return true;
+      }
+    }
+    return ts.forEachChild(node, usesPriorExit) === true;
+  }
+  if (healthy && usesPriorExit(healthy)) {
+    errors.push(`${e2eCli}: health() must not gate healthy on launchctl lastExitCode from the previous run.`);
+  }
+  function checksLegacyBuckets(node: ts.Node): boolean {
+    return (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text === "dialogueBuckets" ||
+      ts.forEachChild(node, checksLegacyBuckets) === true;
+  }
+  if (body.some(statement => !ts.isReturnStatement(statement) && checksLegacyBuckets(statement))) {
+    errors.push(`${e2eCli}: health() must validate legacy dialogueBuckets through isValidHealthSnapshot from web/snapshot_contract.ts.`);
+  }
+  return errors;
+}
+
 export function checkE2eVerifyGates(repoRoot: string): string[] {
   const errors: string[] = [];
   const cli = readInvariantSource(repoRoot, e2eCli, errors);
   if (cli) {
+    errors.push(...checkHealthSnapshot(cli));
     const bindings = new Map(variables(cli.statements).flatMap(node =>
       ts.isIdentifier(node.name) && node.initializer ? [[node.name.text, node.initializer]] : []));
     const commands = objectProperties(bindings.get("commands"), bindings);
@@ -476,6 +623,50 @@ export function checkE2eVerifyGates(repoRoot: string): string[] {
   return errors;
 }
 
+export function checkAgentDocLinks(repoRoot: string): string[] {
+  const skills = ".agents/skills";
+  const skillPaths = existsSync(resolve(repoRoot, ".git")) ?
+    execFileSync("git", ["ls-files", "--cached", "-z", "--", skills], { cwd: repoRoot, encoding: "utf8" }).split("\0") :
+    // Source archives omit Git metadata. Every skill file in the archive is tracked at the archived ref.
+    existsSync(resolve(repoRoot, skills)) ? readdirSync(resolve(repoRoot, skills), { recursive: true, encoding: "utf8" }).map(path => join(skills, path)) : [];
+  const parser = new MarkdownIt();
+  const parseLink = parser.inline.ruler.getRules("").find(rule => rule.name === "link");
+  if (!parseLink) throw new Error("Markdown link rule is unavailable for the agent document link check.");
+  // Inline tokens have no source map of their own. Preserve the link's offset within the mapped block.
+  parser.inline.ruler.at("link", (state, silent) => {
+    const position = state.pos;
+    const firstToken = state.tokens.length;
+    if (!parseLink(state, silent)) return false;
+    if (!silent) {
+      const link = state.tokens.slice(firstToken).find(token => token.type === "link_open");
+      if (link) link.meta = { lineOffset: state.src.slice(0, position).split("\n").length - 1 };
+    }
+    return true;
+  });
+  const errors: string[] = [];
+  for (const path of ["AGENTS.md", ...new Set(skillPaths.filter(path => path.endsWith(".md")))].sort()) {
+    const file = resolve(repoRoot, path);
+    if (!existsSync(file)) continue;
+    let blockLine = 0;
+    for (const token of parser.parse(readFileSync(file, "utf8"), {})) {
+      if (token.map) blockLine = token.map[0];
+      for (const child of token.children ?? []) {
+        if (child.type !== "link_open" || typeof child.meta?.lineOffset !== "number") continue;
+        const target = child.attrGet("href");
+        if (typeof target !== "string" || /^(?:[a-z][a-z\d+.-]*:|\/)/i.test(target)) continue;
+        const pathname = target.split(/[?#]/, 1)[0];
+        if (!pathname || isAbsolute(pathname)) continue;
+        const line = blockLine + child.meta.lineOffset + 1;
+        let decodedPath: string;
+        try { decodedPath = decodeURIComponent(pathname); }
+        catch { decodedPath = pathname; }
+        if (!existsSync(resolve(dirname(file), decodedPath))) errors.push(`${path}:${line}: Broken relative link -> ${target}`);
+      }
+    }
+  }
+  return errors;
+}
+
 export function checkRepository(): string[] {
   const paths = [...new Set(execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], {
     cwd: root, encoding: "utf8",
@@ -483,13 +674,15 @@ export function checkRepository(): string[] {
   return [...paths.filter(path => path !== inventoryModule && !testExtension.test(path) && /\.(?:ts|mjs)$/.test(path))
     .flatMap(path => checkHerdrInventorySource(path, readFileSync(resolve(root, path), "utf8"))),
   ...checkTestRegistration(paths, readFileSync(resolve(root, "package.json"), "utf8")),
+  ...checkProductionDependencyGraph(root),
   ...checkVerifyWebConsoleParity(root),
-  ...checkE2eVerifyGates(root)];
+  ...checkE2eVerifyGates(root),
+  ...checkAgentDocLinks(root)];
 }
 
 if (import.meta.main) {
   const errors = checkRepository();
   for (const error of errors) console.error(error);
   if (errors.length) process.exitCode = 1;
-  else console.log("Herdr inventory, test registration, Web Console parity, and E2E gate checks passed.");
+  else console.log("Herdr inventory, test registration, production dependencies, Web Console parity, E2E gates, and agent document links passed.");
 }

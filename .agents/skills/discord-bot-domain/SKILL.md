@@ -45,6 +45,7 @@ description: Discord Bot 仓库的任务绑定、权限门禁和验收入口。�
 | `prompts/*.md`、`durable_runner*.ts`、`durable_runtime.ts`、`native_config.ts`、`discord_dialogue.ts`、`project_agent.ts`、`semantic_tool_host.ts`、`workflow_onboarding_runner.ts`、`live_review_e2e.ts` | L1 + 对应的 L2 真实 `pi` 场景。 |
 | `issue_contract.ts`、`event_router.ts`、`event_bus.ts`、`config/workflows/*.json` | L1（含 `issue_contract_diff.test.ts`）+ 受影响工作流的 L2 场景。 |
 | `web/` 或 Web 读模型及投影文件 `durable_store.ts`、`event_store.ts`、`discord_dialogue.ts` | 同步 `verify-web-console` 夹具、特征图和 Doctor 指纹，完成 L3 真实 Chrome 全量验收。`npm run check` 核对地图与指纹清单。 |
+| SQLite 迁移、Web 健康快照、LaunchAgent 恢复或发布验证 | L1 合并前升级彩排由 `npm test` 运行。在临时目录升级旧版事件库和 Pi Durable 库，核对 `0600` 备份、外键完整性，以及替换 PID 保留上次退出码时真实 HTTP 和 SSE 上的 `health`、`audit` 和 `observe`。该场景通过模拟 launchd 复现恢复时序。 |
 | 部署、运维脚本变更或准备交付真人测试 | L4 `rollout --expected-sha <sha>`、`health`、`audit` 和带预期的强对账 `observe`。 |
 
 ### PR 门禁与验证技能维护
@@ -68,7 +69,7 @@ PR 描述列明命中的层级、实际执行的命令、目标仓基线 SHA 和
 | 接入与运维 CLI | `node --test --test-timeout=10000 e2e_verify.test.ts`。实机只读操作见[日常巡检](playbooks/durable-agent-ops.md#日常只读巡检) |
 | `prompts/*.md` | 用自造输入运行受影响的提示词，核对任务、风格和输出格式 |
 | Discord 出站文案、`human_text_guard.ts` 或卡片渲染 | `node --test --test-timeout=10000 human_text_guard.test.ts durable_notice.test.ts durable_transactions.test.ts`，并按 [离线双轨评测](playbooks/human-copy-eval.md) 复测合成样本 |
-| 文档与技能 | 核对 frontmatter、相对链接、标题锚点和任务路由 |
+| 文档与技能 | `npm run check` 检查相对链接的目标文件。核对 frontmatter、标题锚点和任务路由。 |
 
 [Node.js 与测试要求](../../../AGENTS.md#治理规则)
 
