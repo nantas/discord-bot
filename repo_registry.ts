@@ -316,7 +316,7 @@ function assertPlainDirectory(path: string, error: string) {
 
 // One normalized file per repository. The validated repository name contains a single slash, so the
 // slug never introduces a path separator or a traversal component.
-function workflowSlug(repository: string) {
+export function workflowSlug(repository: string) {
   const [owner, name, ...rest] = repository.split("/");
   if (!owner || !name || rest.length) throw new Error("workflow_invalid");
   return `${owner}__${name}`.toLowerCase();
