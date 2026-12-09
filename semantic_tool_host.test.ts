@@ -1316,3 +1316,253 @@ test("collaborate_local in SemanticToolHost supports start/notify/stop, fail-clo
   assert.equal(injectedCalled, true);
   assert.ok(JSON.stringify(res).includes("non_durable_local_process"));
 });
+
+test("fresh SemanticToolHost lazily rehydrates worktreeRootsByChild from persisted WorkIndex for read_file and inspect terminals", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "w2-rehydrate-"));
+  const worktreeDir = join(dir, "worktree");
+  mkdirSync(worktreeDir, { recursive: true });
+  writeFileSync(join(worktreeDir, "README.md"), "rehydrated content\n");
+
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test-consumer");
+  const store = new DurableStore(eventStore, { leaseMs: 60_000, maxConcurrent: 2 });
+  const storage = await openNodeSqliteStorage(join(dir, "harness.sqlite3"));
+
+  const models = createModels();
+  const faux = fauxProvider({ models: [{ id: "faux-model" }] });
+  models.setProvider(faux.provider);
+  const registry = createRegistry();
+
+  // Simulate a persisted work from before restart (no in-memory worktreeRootsByChild entry)
+  const wId = workKey("owner/repo", "issue#42", "inspect readme");
+  store.registerWorkIndex({
+    workId: wId,
+    repository: "owner/repo",
+    target: "issue#42",
+    anchorTaskId: "t-prev",
+    childConversationId: "999",
+    discordScopeId: "channel:42",
+  });
+
+  let harness!: Harness;
+  const freshHost = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "service-bot[bot]", githubApp: "bot-app" },
+    github: {
+      read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } },
+      write: { async write() { return "unused"; } },
+    },
+    worktrees: {
+      async ensure() { return { path: worktreeDir }; },
+    },
+    registryContext: async (repository) => ({
+      repository,
+      localPath: worktreeDir,
+      agentsPath: join(worktreeDir, "AGENTS.md"),
+      promptPaths: [],
+    }),
+    presentGate: async () => {},
+    revalidateApplyChange: async () => ({ ok: true }),
+    herdrInventory: () => ({
+      terminals: [{ address: "t1abc" as never, state: "live", cwd: worktreeDir, name: "other-name" }],
+      complete: true,
+      remoteCount: 0,
+    }),
+  });
+
+  registry.install(freshHost.scopeExtension());
+  registry.install(freshHost.childExtension("read"));
+  registry.install(freshHost.childExtension("write"));
+  harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  harness.resume();
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  const readFileTool = freshHost.childTools("read").find((tool) => tool.name === "read_file")!;
+  const readRes = await readFileTool.execute({ path: "README.md" }, {
+    conversationId: 999 as never,
+    taskId: "t-read" as never,
+    callId: "c-read",
+    toolName: "read_file",
+    readSignal: async () => null,
+    commit: async (fn: (tx: never) => Promise<unknown>) => fn({} as never),
+    conversation: async () => null,
+    executeTool: async () => ({ content: [] }),
+  } as never, BACKGROUND_CONTEXT);
+  assert.equal(readRes.isError, undefined);
+  assert.ok(JSON.stringify(readRes).includes("rehydrated content"));
+
+  const inspectTool = freshHost.scopeTools("channel:42").find((tool) => tool.name === "inspect")!;
+  const termRes = await inspectTool.execute({ query: "terminals" }, {
+    conversationId: 1 as never,
+    taskId: "t-term" as never,
+    callId: "c-term",
+    toolName: "inspect",
+    readSignal: async () => null,
+    commit: async (fn: (tx: never) => Promise<unknown>) => fn({} as never),
+    conversation: async () => null,
+    executeTool: async () => ({ content: [] }),
+  } as never, BACKGROUND_CONTEXT);
+  const parsed = JSON.parse((termRes.output![0] as { text: string }).text) as { terminals: Array<{ address: string }> };
+  assert.equal(parsed.terminals.length, 1);
+  assert.equal(parsed.terminals[0].address, "t1abc");
+});
+
+test("child completion hook triggers reportWorkResult idempotently and suppresses terminal or gated works", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "w2-autopush-"));
+  mkdirSync(dir, { recursive: true });
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test-consumer");
+  const store = new DurableStore(eventStore, { leaseMs: 60_000, maxConcurrent: 2 });
+  const storage = await openNodeSqliteStorage(join(dir, "harness.sqlite3"));
+
+  const models = createModels();
+  const faux = fauxProvider({ models: [{ id: "faux-model" }] });
+  models.setProvider(faux.provider);
+  faux.setResponses([
+    fauxAssistantMessage([fauxText("Child finished analysis.")]),
+    fauxAssistantMessage([fauxToolCall("ask_operator", { kind: "decision", title: "Choose", prompt: "Pick one" })]),
+    fauxAssistantMessage([fauxText("Should be suppressed when terminal.")]),
+  ]);
+  const registry = createRegistry();
+
+  const pushed: Array<{ workId: string; effectId: string; summary: string }> = [];
+  let harness!: Harness;
+  const host = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "service-bot[bot]", githubApp: "bot-app" },
+    github: {
+      read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } },
+      write: { async write() { return "unused"; } },
+    },
+    worktrees: { async ensure() { return { path: dir }; } },
+    registryContext: async (repository) => ({
+      repository,
+      localPath: dir,
+      agentsPath: join(dir, "AGENTS.md"),
+      promptPaths: [],
+    }),
+    presentGate: async () => {},
+    revalidateApplyChange: async () => ({ ok: true }),
+    onReportWorkResult: async (input) => {
+      pushed.push({ workId: input.work.workId, effectId: input.effectId, summary: input.summary });
+      return `discord-msg-${pushed.length}`;
+    },
+  });
+
+  registry.install(host.scopeExtension());
+  registry.install(host.childExtension("read"));
+  registry.install(host.childExtension("write"));
+  harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  harness.resume();
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  const root = await harness.root(BACKGROUND_CONTEXT);
+  const childReadConvId = await root.commit(async (tx) => {
+    const c = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    await configure(tx, c.id, {
+      model: MODEL_REF,
+      instructions: "child",
+      extensions: [host.childExtension("read")],
+      tools: host.childTools("read"),
+    });
+    return c.id;
+  }, BACKGROUND_CONTEXT);
+
+  const wId1 = workKey("owner/repo", "issue#101", "auto report");
+  store.registerWorkIndex({
+    workId: wId1,
+    repository: "owner/repo",
+    target: "issue#101",
+    anchorTaskId: "t-101",
+    childConversationId: String(childReadConvId),
+    discordScopeId: "channel:101",
+  });
+
+  const conv1 = (await harness.conversation(childReadConvId, BACKGROUND_CONTEXT))!;
+  const sub1 = await conv1.submit({ type: "input", requestId: "req-auto-1", content: "run", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+  const sub1Settled = await sub1.wait(BACKGROUND_CONTEXT);
+  await harness.waitForIdle(BACKGROUND_CONTEXT);
+  assert.equal(pushed.length, 1);
+  assert.equal(pushed[0].workId, wId1);
+  assert.equal(pushed[0].summary, "Child finished analysis.");
+
+  // Verify idempotent replay using the recorded effect's answer entry key
+  const effects = store.listWorkEffects(wId1);
+  assert.equal(effects.length, 1);
+  assert.equal(effects[0].settlement, "receipt");
+  assert.equal(effects[0].remoteReceipt, "discord-msg-1");
+  if (sub1Settled.status === "done") {
+    const replay = await host.reportWorkResult({
+      workId: wId1,
+      summary: "Child finished analysis.",
+      reportKey: String(sub1Settled.answer),
+    });
+    assert.equal(replay.status, "receipt");
+    assert.equal(replay.remoteReceipt, "discord-msg-1");
+    assert.equal(pushed.length, 1);
+  }
+
+  // Second child parks on ask_operator -> no premature report
+  const childGatedConvId = await root.commit(async (tx) => {
+    const c = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    await configure(tx, c.id, {
+      model: MODEL_REF,
+      instructions: "child",
+      extensions: [host.childExtension("write")],
+      tools: host.childTools("write"),
+    });
+    return c.id;
+  }, BACKGROUND_CONTEXT);
+  const wId2 = workKey("owner/repo", "issue#102", "gated");
+  store.registerWorkIndex({
+    workId: wId2,
+    repository: "owner/repo",
+    target: "issue#102",
+    anchorTaskId: "t-102",
+    childConversationId: String(childGatedConvId),
+    discordScopeId: "channel:102",
+  });
+  const conv2 = (await harness.conversation(childGatedConvId, BACKGROUND_CONTEXT))!;
+  await conv2.submit({ type: "input", requestId: "req-gated-1", content: "ask", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+  for (let i = 0; i < 40; i += 1) {
+    const pending = store.events.db.prepare("SELECT 1 FROM v2_pending_gates WHERE work_id = ?").get(wId2);
+    if (pending) break;
+    await delay(25);
+  }
+  assert.equal(pushed.length, 1);
+
+  // Terminal work suppression: mark work stopped before completion
+  const childTermConvId = await root.commit(async (tx) => {
+    const c = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    await configure(tx, c.id, {
+      model: MODEL_REF,
+      instructions: "child",
+      extensions: [host.childExtension("read")],
+      tools: host.childTools("read"),
+    });
+    return c.id;
+  }, BACKGROUND_CONTEXT);
+  const wId3 = workKey("owner/repo", "issue#103", "terminal");
+  store.registerWorkIndex({
+    workId: wId3,
+    repository: "owner/repo",
+    target: "issue#103",
+    anchorTaskId: "t-103",
+    childConversationId: String(childTermConvId),
+    discordScopeId: "channel:103",
+    disposition: "stopped",
+  });
+  const conv3 = (await harness.conversation(childTermConvId, BACKGROUND_CONTEXT))!;
+  const sub3 = await conv3.submit({ type: "input", requestId: "req-term-1", content: "run", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+  await sub3.wait(BACKGROUND_CONTEXT);
+  await harness.waitForIdle(BACKGROUND_CONTEXT);
+  assert.equal(pushed.length, 1);
+});
