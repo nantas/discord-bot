@@ -140,6 +140,11 @@ const acceptedPorts: Record<string, readonly string[]> = {
 };
 
 function urlRepositorySegments(value: string): [string, string] | undefined {
+  // Reject raw markers before the URL parser normalizes them: an empty query or fragment folds to
+  // "", and "/%2e/" resolves to a parent segment, so both would otherwise look canonical.
+  if (value.includes("?") || value.includes("#") || value.includes("%") || /\/\.\.?(?:\/|$)/.test(value)) {
+    return undefined;
+  }
   let url: URL;
   try {
     url = new URL(value);
@@ -147,8 +152,7 @@ function urlRepositorySegments(value: string): [string, string] | undefined {
     return undefined;
   }
   const ports = acceptedPorts[url.protocol];
-  if (!ports || !githubHosts.has(url.hostname.toLowerCase()) || !ports.includes(url.port) ||
-    url.search !== "" || url.hash !== "" || url.pathname.includes("%")) return undefined;
+  if (!ports || !githubHosts.has(url.hostname.toLowerCase()) || !ports.includes(url.port)) return undefined;
   const segments = url.pathname.split("/").filter(Boolean);
   if (segments.length !== 2) return undefined;
   const name = segments[1].replace(/\.git$/i, "");
