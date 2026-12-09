@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { DurableStore } from "./durable_store.ts";
-import { EventStore, retiredRuntimeTables, retiredRuntimeWrite } from "./event_store.ts";
+import { EventStore, resetRetiredRuntime, retiredRuntimeTables, retiredRuntimeWrite } from "./event_store.ts";
+import { populatePreV2Events } from "./fixtures/pre-v2-events.ts";
 import { parseWorkflowConfigV2 } from "./native_config.ts";
 
 // Historical table names from the pre-cutover EventStore, DurableStore and bucket ledger.
@@ -66,124 +67,63 @@ test("F5 drops the retired ledger and dispatch tables while preserving durable w
 });
 
 
-// Exact CREATE TABLE definitions from 47d3e0058e8d:durable_store.ts.
-test("F5 resets populated pre-v2 foreign keys while preserving v2 facts", t => {
+test("F5 upgrades every populated table from the frozen pre-v2 database and preserves v2 facts on both opens", t => {
   const root = mkdtempSync(join(tmpdir(), "w6-fk-reset-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const path = join(root, "events.sqlite3");
-  const initial = new EventStore(path, "cutover");
-  const store = new DurableStore(initial);
-  store.registerWorkIndex({ workId: "work", repository: "fixture/repo", target: "issue#1", anchorTaskId: "1",
-    childConversationId: "2", discordScopeId: "channel:3", disposition: "handed_off" });
-  store.beginWorkEffect({ effectId: "effect", workId: "work", intent: "issue.create", canonicalPayloadSummary: "fixture" });
-  store.markWorkEffectUnknown("effect");
-  store.recordWorkEffectReceipt("effect", "receipt");
-  const workBefore = initial.db.prepare("SELECT * FROM work_index").all();
-  const effectsBefore = initial.db.prepare("SELECT * FROM effects").all();
-  initial.db.exec(`
-CREATE TABLE IF NOT EXISTS transaction_review_sessions (
-        transactionId TEXT PRIMARY KEY REFERENCES transactions(transactionId), generation INTEGER NOT NULL,
-        sessionId TEXT NOT NULL, terminal TEXT, pr_number INTEGER NOT NULL
-      ) STRICT;
-CREATE TABLE IF NOT EXISTS transaction_review_claims (
-        reviewKey TEXT PRIMARY KEY, transactionId TEXT NOT NULL, sessionId TEXT NOT NULL, generation INTEGER NOT NULL
-      ) STRICT;
-CREATE TABLE IF NOT EXISTS transaction_capabilities (
-        transactionId TEXT NOT NULL REFERENCES transactions(transactionId), generation INTEGER NOT NULL,
-        role TEXT NOT NULL, sessionId TEXT NOT NULL, digest BLOB NOT NULL, scopes TEXT NOT NULL,
-        PRIMARY KEY(transactionId, generation, role, sessionId)
-      ) STRICT;
-CREATE TABLE IF NOT EXISTS callback_receipts (
-        transactionId TEXT NOT NULL REFERENCES transactions(transactionId), requestId TEXT NOT NULL,
-        digest TEXT NOT NULL, role TEXT NOT NULL, sessionId TEXT NOT NULL, generation INTEGER NOT NULL,
-        receipt TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(transactionId, requestId)
-      ) STRICT;
-CREATE TABLE IF NOT EXISTS issue_origin_links (
-        approval_id TEXT PRIMARY KEY NOT NULL REFERENCES approvals(approvalId),
-        origin_tx_id TEXT NOT NULL REFERENCES transactions(transactionId),
-        target_repository TEXT NOT NULL, issue_number INTEGER NOT NULL, created_at INTEGER NOT NULL
-      ) STRICT;
-CREATE TABLE IF NOT EXISTS phase_handoffs (
-        handoffKey TEXT PRIMARY KEY, transactionId TEXT NOT NULL REFERENCES transactions(transactionId),
-        generation INTEGER NOT NULL, version INTEGER NOT NULL, phase TEXT NOT NULL, status TEXT NOT NULL,
-        handoff TEXT NOT NULL, created_at INTEGER NOT NULL, presented_at INTEGER
-      ) STRICT;
-CREATE TABLE IF NOT EXISTS handoff_presentations (
-        cache_key TEXT PRIMARY KEY, body TEXT NOT NULL, created_at INTEGER NOT NULL
-      ) STRICT;
-CREATE TABLE IF NOT EXISTS active_ledger (
-        transactionId TEXT PRIMARY KEY REFERENCES transactions(transactionId), phase TEXT NOT NULL,
-        status TEXT NOT NULL, waiting_reason TEXT, summary TEXT NOT NULL, session_binding TEXT NOT NULL,
-        version INTEGER NOT NULL, updated_at INTEGER NOT NULL
-      ) STRICT;
-CREATE TABLE IF NOT EXISTS ledger_revision (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), version INTEGER NOT NULL) STRICT;
-CREATE TABLE IF NOT EXISTS hourly_buckets (
-        hour TEXT PRIMARY KEY, conversation_id INTEGER, ledger_version INTEGER NOT NULL, created_at INTEGER NOT NULL
-      ) STRICT;
-CREATE TABLE IF NOT EXISTS bucket_channel_reminders (
-        channel_id TEXT NOT NULL, window_start TEXT NOT NULL, scope TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT,
-        attempted_at INTEGER, message_id TEXT, PRIMARY KEY (channel_id, window_start)
-      ) STRICT;
-CREATE TABLE IF NOT EXISTS dialogue_buckets (
-        guild_id TEXT NOT NULL, parent_channel_id TEXT NOT NULL, scope_hash TEXT NOT NULL, utc_hour TEXT NOT NULL,
-        conversation_id INTEGER, allowed_repos_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-        PRIMARY KEY (guild_id, parent_channel_id, scope_hash, utc_hour), UNIQUE (conversation_id)
-      ) STRICT;
-CREATE TABLE IF NOT EXISTS dialogue_turns (
-        discord_message_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, parent_channel_id TEXT NOT NULL,
-        actual_channel_id TEXT NOT NULL, scope_hash TEXT NOT NULL, utc_hour TEXT NOT NULL,
-        conversation_id INTEGER, request_id TEXT NOT NULL UNIQUE, submission_id INTEGER, author_id TEXT NOT NULL,
-        inbound_text TEXT NOT NULL, reference_message_id TEXT, status TEXT NOT NULL CHECK(status IN ('queued','outbox','done','withheld')),
-        reply_segments_json TEXT NOT NULL DEFAULT '[]', sent_message_ids_json TEXT NOT NULL DEFAULT '[]',
-        attempted_segments INTEGER NOT NULL DEFAULT 0, github_calls INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-        FOREIGN KEY (guild_id, parent_channel_id, scope_hash, utc_hour)
-          REFERENCES dialogue_buckets(guild_id, parent_channel_id, scope_hash, utc_hour)
-      ) STRICT;
-CREATE TABLE IF NOT EXISTS dialogue_threads (
-        thread_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, parent_channel_id TEXT NOT NULL, created_at INTEGER NOT NULL
-      ) STRICT;
-    INSERT INTO transactions (transactionId, requestId, envelope, repository, repository_id, object_kind, object_number, observed, phase, status, version, role, sessionId, generation, workspace, piSession, replayAfter, summary, nextProbe, updated_at)
-      VALUES ('tx', 'request', '{}', 'fixture/repo', 1, 'issue', 1, '{}', 'dispatch', 'queued', 1, 'execution', 'session', 1, '/fixture', 'pi', 0, 'legacy', 0, 0);
-    INSERT INTO approvals (approvalId, transactionId, generation, version, scope, question, approverGroup, fingerprint, requestedAt) VALUES ('approval', 'tx', 1, 1, 'scope', 'question', 'group', 'fingerprint', 0);
-    INSERT INTO approval_audit (approvalId, evidence, reply, outcome, created_at) VALUES ('approval', 'evidence', 'reply', 'outcome', 0);
-    INSERT INTO issue_origin_links VALUES ('approval', 'tx', 'fixture/repo', 1, 0);
-    INSERT INTO phase_handoffs VALUES ('handoff', 'tx', 1, 1, 'phase', 'status', '{}', 0, NULL);
-    INSERT INTO active_ledger VALUES ('tx', 'phase', 'status', NULL, 'summary', 'binding', 1, 0);
-    INSERT INTO callback_receipts VALUES ('tx', 'request', 'digest', 'role', 'session', 1, '{}', 0);
-    INSERT INTO transaction_capabilities VALUES ('tx', 1, 'role', 'session', X'01', '{}');
-    INSERT INTO transaction_review_sessions VALUES ('tx', 1, 'session', NULL, 1);
-    INSERT INTO transaction_review_claims VALUES ('review', 'tx', 'session', 1);
-    INSERT INTO transaction_sessions (launch_key, transactionId, generation, role, sessionId, started_at) VALUES ('launch', 'tx', 1, 'role', 'session', 0);
-    INSERT INTO transaction_leases (transactionId, owner, generation, lease_until, heartbeat_at) VALUES ('tx', 'owner', 1, 0, 0);
-    INSERT INTO runner_cleanup_queue (terminal, workspace, transactionId, generation, role, mode, reason, next_attempt_at, created_at) VALUES ('terminal', '/fixture', 'tx', 1, 'primary', 'close', 'reason', 0, 0);
-    INSERT INTO worktree_cleanup_queue (transactionId, workspace, reason, next_attempt_at, created_at, updated_at) VALUES ('tx', '/fixture', 'reason', 0, 0, 0);
-    INSERT INTO transaction_recovery_audit VALUES ('tx', 1, 1, '{}', '{}', 0);
-    INSERT INTO transaction_effects (key, transactionId, kind, target, receipt, created_at) VALUES ('legacy-effect', 'tx', 'kind', 'target', NULL, 0);
-    INSERT INTO dialogue_buckets VALUES ('guild', 'channel', 'scope', 'hour', NULL, '[]', 0, 0);
-    INSERT INTO dialogue_turns (discord_message_id, guild_id, parent_channel_id, actual_channel_id, scope_hash, utc_hour, request_id, author_id, inbound_text, status, created_at, updated_at) VALUES ('message', 'guild', 'channel', 'channel', 'scope', 'hour', 'turn-request', 'author', 'hello', 'queued', 0, 0);
-    CREATE TABLE bucket_entry_outbox (id INTEGER PRIMARY KEY);
-    INSERT INTO bucket_entry_outbox VALUES (1);
-    CREATE VIRTUAL TABLE bucket_entry_fts USING fts5(content, content='bucket_entry_outbox');
-    CREATE TABLE event_callback_receipts (transactionId TEXT NOT NULL, requestId TEXT NOT NULL, payload TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(transactionId, requestId)) STRICT;
-    INSERT INTO event_callback_receipts VALUES ('tx', 'request', '{}', '{}');
-  `);
-  assert.equal(initial.db.prepare("PRAGMA foreign_keys").get()?.foreign_keys, 1);
-  assert.deepEqual(initial.db.prepare("PRAGMA foreign_key_check").all(), []);
-  initial.close();
+  populatePreV2Events(path);
+
+  // Copy committed v2 facts into the legacy file without opening it through the upgrade path yet.
+  const v2Path = join(root, "v2.sqlite3");
+  const v2 = new EventStore(v2Path, "fixture");
+  const before = new Map();
+  try {
+    const store = new DurableStore(v2);
+    store.registerWorkIndex({ workId: "work", repository: "fixture/repo", target: "issue#1", anchorTaskId: "1",
+      childConversationId: "2", discordScopeId: "channel:3", disposition: "handed_off" });
+    store.beginWorkEffect({ effectId: "effect", workId: "work", intent: "issue.create", canonicalPayloadSummary: "fixture" });
+    store.markWorkEffectUnknown("effect");
+    store.recordWorkEffectReceipt("effect", "receipt");
+    using legacy = new DatabaseSync(path);
+    legacy.prepare("ATTACH DATABASE ? AS v2").run(v2Path);
+    for (const table of ["work_index", "effects"]) {
+      const ddl = v2.db.prepare("SELECT sql FROM sqlite_schema WHERE name = ?").get(table)?.sql;
+      assert.ok(typeof ddl === "string", `Missing v2 schema for ${table}`);
+      legacy.exec(ddl);
+      legacy.exec(`INSERT INTO main.${table} SELECT * FROM v2.${table}`);
+      before.set(table, v2.db.prepare(`SELECT * FROM ${table}`).all());
+    }
+  } finally { v2.close(); }
+
   for (let pass = 0; pass < 2; pass++) {
-    const events = new EventStore(path, "cutover");
+    const events = new EventStore(path, "fixture");
     try {
       new DurableStore(events);
+      assert.equal(events.db.prepare("PRAGMA foreign_keys").get()?.foreign_keys, 1);
       assert.deepEqual(events.db.prepare("PRAGMA foreign_key_check").all(), []);
+      assert.deepEqual(events.db.prepare("SELECT name FROM sqlite_schema WHERE name GLOB 'bucket_entry_fts*'").all(), []);
       for (const name of retiredRuntimeTables) assert.equal(events.db.prepare("SELECT name FROM sqlite_schema WHERE name = ?").get(name), undefined, name);
       for (const name of ["transactions", "approvals", "approval_audit", "transaction_sessions", "transaction_leases", "runner_cleanup_queue", "worktree_cleanup_queue", "transaction_recovery_audit", "transaction_effects"]) {
         assert.equal(events.db.prepare(`SELECT count(*) AS count FROM "${name}"`).get()?.count, 0, name);
       }
-      assert.deepEqual(events.db.prepare("SELECT * FROM work_index").all(), workBefore);
-      assert.deepEqual(events.db.prepare("SELECT * FROM effects").all(), effectsBefore);
+      for (const [table, rows] of before) assert.deepEqual(events.db.prepare(`SELECT * FROM ${table}`).all(), rows, table);
+      assert.equal(events.cursor().persisted, 7);
+      assert.equal(events.cursor().acknowledged, 5);
     } finally { events.close(); }
   }
+});
+
+test("F5 drops a populated foreign key child earlier than its parent even when retirement order is reversed", () => {
+  using db = new DatabaseSync(":memory:", { enableForeignKeyConstraints: true });
+  db.exec(`
+    CREATE TABLE dialogue_turns (id INTEGER PRIMARY KEY);
+    CREATE TABLE dialogue_buckets (parent INTEGER NOT NULL REFERENCES dialogue_turns(id));
+    INSERT INTO dialogue_turns VALUES (1);
+    INSERT INTO dialogue_buckets VALUES (1);
+  `);
+  assert.ok(retiredRuntimeTables.indexOf("dialogue_turns") < retiredRuntimeTables.indexOf("dialogue_buckets"));
+  assert.deepEqual(resetRetiredRuntime(db), ["dialogue_buckets", "dialogue_turns"]);
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
 });
 
 test("the public dwbonk workflow accepts only the v2 route and service identity contract", () => {
