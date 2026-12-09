@@ -1,7 +1,8 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { isBuiltin } from "node:module";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import MarkdownIt from "markdown-it";
 import ts from "typescript";
 
@@ -218,6 +219,85 @@ function readInvariantFile(repoRoot: string, path: string, errors: string[]): st
   } catch (error) {
     errors.push(`${path}: Cannot read invariant input (${(error as NodeJS.ErrnoException).code ?? "unknown error"}).`);
   }
+}
+
+function runtimeModuleSpecifier(node: ts.Node, staticOnly: boolean): ts.Expression | undefined {
+  // Node 24 strips inline type specifiers but still loads the module through the empty declaration.
+  // Use import type or export type to erase the whole declaration.
+  if (ts.isImportDeclaration(node)) return node.importClause?.isTypeOnly ? undefined : node.moduleSpecifier;
+  if (ts.isExportDeclaration(node)) return node.isTypeOnly ? undefined : node.moduleSpecifier;
+  if (staticOnly || !ts.isCallExpression(node)) return;
+  const callee = node.expression;
+  // createRequire takes a base filename. The function it returns loads the module.
+  if (callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === "require") ||
+    (ts.isCallExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "createRequire")) {
+    return node.arguments[0];
+  }
+}
+
+function resolveProductionImport(repoRoot: string, importer: string, specifier: string): string | undefined {
+  try {
+    const target = fileURLToPath(new URL(specifier, pathToFileURL(importer)));
+    const insideRepo = (path: string) => {
+      const fromRoot = relative(repoRoot, path);
+      return !isAbsolute(fromRoot) && fromRoot !== ".." && !fromRoot.startsWith(`..${sep}`);
+    };
+    if (!insideRepo(target)) return;
+    const canonical = realpathSync(target);
+    if (insideRepo(canonical) && statSync(canonical).isFile()) return canonical;
+  } catch {
+    // Report an unresolved import at its source location.
+  }
+}
+
+export function checkProductionDependencyGraph(repoRoot: string): string[] {
+  repoRoot = realpathSync(repoRoot);
+  const readErrors: string[] = [];
+  const manifest = readInvariantFile(repoRoot, "package.json", readErrors);
+  if (manifest === undefined) return readErrors;
+  const dependencies = new Set(Object.keys(JSON.parse(manifest).dependencies ?? {}));
+  const errors = new Set<string>();
+
+  function walk(entries: string[], staticOnly: boolean) {
+    const pending = entries.map(path => resolve(repoRoot, path));
+    const visited = new Set<string>();
+    for (const path of pending) {
+      if (visited.has(path)) continue;
+      visited.add(path);
+      const name = relative(repoRoot, path);
+      const source = readInvariantFile(repoRoot, name, readErrors);
+      if (source === undefined) continue;
+      const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
+
+      function visit(node: ts.Node) {
+        const argument = runtimeModuleSpecifier(node, staticOnly);
+        if (argument && ts.isStringLiteralLike(argument)) {
+          const specifier = argument.text;
+          const { line } = file.getLineAndCharacterOfPosition(node.getStart(file));
+          const location = `${name}:${line + 1}`;
+          if (specifier.startsWith("./") || specifier.startsWith("../")) {
+            const target = resolveProductionImport(repoRoot, path, specifier);
+            if (target) pending.push(target);
+            else errors.add(`${location}: Cannot resolve relative production import ${JSON.stringify(specifier)} to a file inside the repository.`);
+          } else if (!isBuiltin(specifier)) {
+            const packageName = specifier.split("/", specifier.startsWith("@") ? 2 : 1).join("/");
+            if (staticOnly) {
+              errors.add(`${location}: E2E CLI startup imports external package ${JSON.stringify(packageName)} via ${JSON.stringify(specifier)}. Use a built-in or local module, or defer the import until the command runs.`);
+            } else if (!dependencies.has(packageName)) {
+              errors.add(`${location}: Production module imports non-runtime package ${JSON.stringify(packageName)} via ${JSON.stringify(specifier)} (not in package.json dependencies). Remove the import or declare the package in dependencies.`);
+            }
+          }
+        }
+        ts.forEachChild(node, visit);
+      }
+      visit(file);
+    }
+  }
+
+  walk(["discord_bot.ts", "web/server.ts", e2eCli], false);
+  // The CLI must load from an archive before command-specific imports can run.
+  walk([e2eCli], true);
+  return [...new Set(readErrors), ...errors];
 }
 
 function markdownSection(source: string, heading: string) {
@@ -578,6 +658,7 @@ export function checkRepository(): string[] {
   return [...paths.filter(path => path !== inventoryModule && !testExtension.test(path) && /\.(?:ts|mjs)$/.test(path))
     .flatMap(path => checkHerdrInventorySource(path, readFileSync(resolve(root, path), "utf8"))),
   ...checkTestRegistration(paths, readFileSync(resolve(root, "package.json"), "utf8")),
+  ...checkProductionDependencyGraph(root),
   ...checkVerifyWebConsoleParity(root),
   ...checkE2eVerifyGates(root),
   ...checkAgentDocLinks(root)];
@@ -587,5 +668,5 @@ if (import.meta.main) {
   const errors = checkRepository();
   for (const error of errors) console.error(error);
   if (errors.length) process.exitCode = 1;
-  else console.log("Herdr inventory, test registration, Web Console parity, E2E gates, and agent document links passed.");
+  else console.log("Herdr inventory, test registration, production dependencies, Web Console parity, E2E gates, and agent document links passed.");
 }

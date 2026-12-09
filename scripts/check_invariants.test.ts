@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  checkAgentDocLinks, checkE2eVerifyGates, checkHerdrInventorySource, checkRepository, checkTestRegistration, checkVerifyWebConsoleParity,
+  checkAgentDocLinks, checkE2eVerifyGates, checkHerdrInventorySource, checkProductionDependencyGraph, checkRepository,
+  checkTestRegistration, checkVerifyWebConsoleParity,
 } from "./check_invariants.ts";
 
 const command = `await exec('hc', ['ls', '--all', '--json']);`;
@@ -243,6 +244,107 @@ test("the Web Console guard checks Doctor scope and fails closed on source or fi
 });
 
 const e2eCli = ".agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
+
+function productionFixture(t: TestContext) {
+  const fixture = fixtureRepo(t);
+  fixture.write("package.json", JSON.stringify({
+    dependencies: { "discord.js": "1", "@earendil-works/pi-durable": "1" },
+    devDependencies: { typescript: "1" },
+  }));
+  for (const path of ["discord_bot.ts", "web/server.ts", e2eCli]) fixture.write(path, "");
+  return fixture;
+}
+
+const nonRuntimeTypeScript = (location: string, specifier = "typescript") =>
+  `${location}: Production module imports non-runtime package "typescript" via "${specifier}" (not in package.json dependencies). Remove the import or declare the package in dependencies.`;
+
+test("production dependency graph rejects direct side-effect imports of dev packages", t => {
+  const { root, write } = productionFixture(t);
+  write("discord_bot.ts", '\nimport "typescript";');
+  assert.deepEqual(checkProductionDependencyGraph(root), [nonRuntimeTypeScript("discord_bot.ts:2")]);
+});
+
+test("production dependency graph follows static, dynamic, and CommonJS imports through cycles", t => {
+  const { root, write } = productionFixture(t);
+  write("discord_bot.ts", 'import "./helper.ts";');
+  write("helper.ts", 'export * from "./discord_bot.ts";\nimport ts from "typescript";');
+  write("web/server.ts", 'export * from "./reader.ts";\nimport "../helper.ts";');
+  write("web/reader.ts", `
+export async function read() { return await import("typescript/lib/package"); }
+const require = createRequire("/checkout/web/reader.ts");
+require("typescript");
+createRequire(import.meta.url)("typescript");
+`);
+  assert.deepEqual(checkProductionDependencyGraph(root), [
+    nonRuntimeTypeScript("helper.ts:2"),
+    nonRuntimeTypeScript("web/reader.ts:2", "typescript/lib/package"),
+    nonRuntimeTypeScript("web/reader.ts:4"),
+    nonRuntimeTypeScript("web/reader.ts:5"),
+  ]);
+});
+
+test("production dependency graph rejects missing files and symlinks outside the checkout", t => {
+  const { root, write } = productionFixture(t);
+  const external = fixtureRepo(t);
+  external.write("outside.ts", "");
+  symlinkSync(join(external.root, "outside.ts"), join(root, "outside.ts"));
+  write("discord_bot.ts", 'import "./local.ts";');
+  write("local.ts", 'import "./missing.ts";\nimport "./outside.ts";\nimport "./web";');
+  assert.deepEqual(checkProductionDependencyGraph(root), [
+    'local.ts:1: Cannot resolve relative production import "./missing.ts" to a file inside the repository.',
+    'local.ts:2: Cannot resolve relative production import "./outside.ts" to a file inside the repository.',
+    'local.ts:3: Cannot resolve relative production import "./web" to a file inside the repository.',
+  ]);
+});
+
+test("production dependency graph skips type-only declarations and accepts declared dependencies and built-ins", t => {
+  const { root, write } = productionFixture(t);
+  write("discord_bot.ts", `
+import type { Node } from "typescript";
+export type { TypeChecker } from "typescript";
+export type * from "typescript";
+import type { Absent } from "./missing.ts";
+import "node:fs/promises";
+import "fs";
+import "discord.js";
+import "@earendil-works/pi-durable/storage/sqlite/node";
+// import "undeclared";
+const sample = 'require("undeclared")';
+`);
+  write("unreachable.ts", 'import "typescript";');
+  assert.deepEqual(checkProductionDependencyGraph(root), []);
+});
+
+test("production dependency graph retains empty, inline-type, and mixed imports and re-exports", t => {
+  const { root, write } = productionFixture(t);
+  write("discord_bot.ts", `import {} from "typescript";
+import ts, { type Node } from "typescript";
+import { type SourceFile, createSourceFile } from "typescript";
+export {} from "typescript";
+export { type Program, createProgram } from "typescript";
+import { type Node } from "typescript";
+export { type TypeChecker } from "typescript";
+`);
+  assert.deepEqual(checkProductionDependencyGraph(root),
+    [1, 2, 3, 4, 5, 6, 7].map(line => nonRuntimeTypeScript(`discord_bot.ts:${line}`)));
+});
+
+test("E2E CLI graph excludes npm packages throughout startup and allows declared dependencies in lazy modules", t => {
+  const { root, write } = productionFixture(t);
+  write(e2eCli, `import "discord.js";
+export * from "../../../../startup.ts";
+export function load() { return import("../../../../lazy.ts"); }
+`);
+  write("startup.ts", 'import "@earendil-works/pi-durable/storage/sqlite/node";');
+  write("lazy.ts", 'import "discord.js";');
+  assert.deepEqual(checkProductionDependencyGraph(root), [
+    `${e2eCli}:1: E2E CLI startup imports external package "discord.js" via "discord.js". Use a built-in or local module, or defer the import until the command runs.`,
+    'startup.ts:1: E2E CLI startup imports external package "@earendil-works/pi-durable" via "@earendil-works/pi-durable/storage/sqlite/node". Use a built-in or local module, or defer the import until the command runs.',
+  ]);
+  write("lazy.ts", 'import "typescript";');
+  assert.equal(checkProductionDependencyGraph(root)[0], nonRuntimeTypeScript("lazy.ts:1"));
+});
+
 const liveRunner = "live_review_e2e.ts";
 const shaAlias = "expectedSha ??= expectedTargetSha";
 const rolloutGuard = "rollback || typeof expectedSha === 'string' && shaPattern.test(expectedSha)";

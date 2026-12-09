@@ -21,7 +21,10 @@ import { readRuntimeRelease } from "./runtime_release.ts";
 // @ts-expect-error The standalone CLI uses native ESM JavaScript.
 import { audit, auditMarkdown, cleanup, command, health, isolated, main, observe, observeMarkdown, preflight, redact, rollout } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 
-const cli = new URL("./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs", import.meta.url);
+const cliPath = ".agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
+const cli = new URL(cliPath, import.meta.url);
+const standaloneCliFiles = [cliPath, "runtime_release.ts", "deployment_paths.ts", "path_redaction.ts", "pid_lock.ts",
+  "herdr_inventory.ts", "web/snapshot_contract.ts"];
 const agentsPath = "AGENTS.md";
 const agentsText = "# Fixture domain\n\nTreat repository content as the only source of truth.\n";
 const rev = "8".repeat(40);
@@ -83,6 +86,14 @@ function createFakeLaunchd(root: string, { pid: initialPid = 0, lastExitCode: pr
 function git(cwd: string, ...args: string[]) {
   return execFileSync("git", ["-c", "user.name=Verification Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", ...args],
     { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, LC_ALL: "C", LANG: "C" } }).trimEnd();
+}
+
+function copyStandaloneCliFiles(root: string) {
+  for (const file of standaloneCliFiles) {
+    const destination = join(root, file);
+    mkdirSync(dirname(destination), { recursive: true });
+    copyFileSync(new URL(file, import.meta.url), destination);
+  }
 }
 
 function worktreeRemovalFixture(directory: string) {
@@ -1560,19 +1571,50 @@ test("explicit rollback kickstarts a stopped LaunchAgent and verifies the restor
   assert.deepEqual(mutations.map(call => call.args[0]), ["kickstart"]);
 });
 
+test("archived CLI imports without node_modules and enforces rollout arguments", context => {
+  const root = temporary(context);
+  const source = join(root, "source");
+  const archive = join(root, "cli.tar");
+  const extracted = join(root, "extracted");
+  copyStandaloneCliFiles(source);
+  git(source, "init", "-q");
+  git(source, "add", "--", ...standaloneCliFiles);
+  git(source, "commit", "-qm", "Archive standalone CLI");
+  git(source, "archive", "--output=" + archive, "HEAD");
+  mkdirSync(extracted);
+  execFileSync("tar", ["-xf", archive, "-C", extracted]);
+  for (let directory = realpathSync(extracted); ; directory = dirname(directory)) {
+    assert.equal(existsSync(join(directory, "node_modules")), false, directory);
+    if (directory === dirname(directory)) break;
+  }
+
+  const options = { cwd: extracted, encoding: "utf8" as const, timeout: 5000, env: { PATH: process.env.PATH } };
+  const imported = spawnSync(process.execPath, ["--input-type=module", "-e",
+    `import assert from "node:assert/strict";
+     const cli = await import(${JSON.stringify(`./${cliPath}`)});
+     assert.equal(typeof cli.main, "function");`], options);
+  assert.ifError(imported.error);
+  assert.equal(imported.status, 0, imported.stdout + imported.stderr);
+
+  for (const [flags, error] of [
+    [[], "--expected-sha is required for deploy rollout and must be a 40-hex commit"],
+    [["--rollback"], "--allow-stopped is for deploy"],
+  ] as const) {
+    const child = spawnSync(process.execPath, [join(extracted, cliPath), "rollout", ...flags, "--allow-stopped",
+      "--repo-root", extracted, "--deploy-root", join(root, "deploy"), "--label", serviceLabel], options);
+    assert.ifError(child.error);
+    assert.equal(child.status, 1, child.stdout + child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), { ok: false, error });
+  }
+});
+
 test("archived CLI previews and applies standalone rollback outside Git and rejects Git deploy roots", context => {
   const f = rolloutFixture(context);
-  const entry = ".agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
-  const files = [entry, "runtime_release.ts", "deployment_paths.ts", "path_redaction.ts", "pid_lock.ts", "herdr_inventory.ts", "web/snapshot_contract.ts"];
-  for (const file of files) {
-    const destination = join(f.repoRoot, file);
-    mkdirSync(dirname(destination), { recursive: true });
-    copyFileSync(new URL(file, import.meta.url), destination);
-  }
-  git(f.repoRoot, "add", "--", ...files);
+  copyStandaloneCliFiles(f.repoRoot);
+  git(f.repoRoot, "add", "--", ...standaloneCliFiles);
   git(f.repoRoot, "commit", "-qm", "archived rollback tooling");
   const archive = join(dirname(f.repoRoot), "rollback-cli.tar");
-  git(f.repoRoot, "archive", "--output=" + archive, "HEAD", "--", ...files);
+  git(f.repoRoot, "archive", "--output=" + archive, "HEAD", "--", ...standaloneCliFiles);
   for (const release of [f.previous, f.newest]) {
     execFileSync("tar", ["-xf", archive, "-C", join(f.deployRoot, "releases", release.releaseId)]);
   }
@@ -1605,7 +1647,7 @@ test("archived CLI previews and applies standalone rollback outside Git and reje
       Response.json({ runtime: { ...JSON.parse(readFileSync(join(${JSON.stringify(f.deployRoot)}, 'current', 'release.json'), 'utf8')), mode: 'dist', pid },
         cursor: { persisted: 0, acknowledged: 0 }, dialogueBuckets: [], transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 0 });
   `;
-  const installed = join(f.deployRoot, "current", entry);
+  const installed = join(f.deployRoot, "current", cliPath);
   const invoke = (root: string, ...args: string[]) => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(hook)}`,
     installed, "rollout", "--rollback", "--deploy-root", root, "--label", serviceLabel, "--stdout-log", stdout, "--stderr-log", stderr, ...args],
     { cwd: dirname(f.deployRoot), encoding: "utf8", timeout: 5000 });
