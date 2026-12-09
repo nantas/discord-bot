@@ -438,6 +438,13 @@ function checkHealthSnapshot(cli: ts.SourceFile): string[] {
     errors.push(`${e2eCli}: health() must set snapshotOk using isValidHealthSnapshot from web/snapshot_contract.ts.`);
   }
   const healthy = bindings.get("healthy");
+  function requiresSnapshot(expression: ts.Expression): boolean {
+    const conjunction = binary(expression, ts.SyntaxKind.AmpersandAmpersandToken);
+    return conjunction ? requiresSnapshot(conjunction.left) || requiresSnapshot(conjunction.right) : isNamed(expression, "snapshotOk");
+  }
+  if (!healthy || !binary(healthy, ts.SyntaxKind.AmpersandAmpersandToken) || !requiresSnapshot(healthy)) {
+    errors.push(`${e2eCli}: health() must include snapshotOk as a required condition in the healthy conjunction.`);
+  }
   const followed = new Set<string>();
   function usesPriorExit(node: ts.Node): boolean {
     if (ts.isIdentifier(node)) {

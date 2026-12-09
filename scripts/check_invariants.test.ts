@@ -249,7 +249,7 @@ const rolloutGuard = "rollback || typeof expectedSha === 'string' && shaPattern.
 const cli = `import { isValidHealthSnapshot } from '../../../../web/snapshot_contract.ts';
 async function health() {
   const snapshotOk = isValidHealthSnapshot(snapshot);
-  const healthy = snapshotOk && state === 'running';
+  const healthy = state === 'running' && (logs.readySeen && snapshotOk) && sse.ok;
   return { healthy, lastExitCode, dialogueBucketsCount: list(snapshot.dialogueBuckets).length };
 }
 const shaPattern = /^[0-9a-f]{40}$/;
@@ -316,8 +316,10 @@ test("the E2E gate guard rejects registration, flags, rollout and PID lock drift
     ["PID lock result ignored", liveRunner, runner.replace("if (!unlock) throw new Error('lock is held');", ""), /abort when the lock is held/],
     ["wrong snapshot contract source", e2eCli, cli.replace("web/snapshot_contract.ts", "web/reader.ts"), /isValidHealthSnapshot from web\/snapshot_contract\.ts/],
     ["snapshot contract imported but ignored", e2eCli, cli.replace("= isValidHealthSnapshot(snapshot)", "= true"), /must set snapshotOk using isValidHealthSnapshot/],
-    ["inline legacy snapshot fallback", e2eCli, cli.replace("snapshotOk &&", "(snapshotOk || Array.isArray(snapshot['dialogueBuckets'])) &&"), /must validate legacy dialogueBuckets through isValidHealthSnapshot/],
-    ["running PID gated on prior exit", e2eCli, cli.replace("snapshotOk &&", "snapshotOk && lastExitCode === 0 &&"), /must not gate healthy on launchctl lastExitCode/],
+    ["healthy omits the snapshot check", e2eCli, cli.replace(" && snapshotOk", ""), /must include snapshotOk as a required condition/],
+    ["healthy can bypass the snapshot check", e2eCli, cli.replace("logs.readySeen && snapshotOk", "logs.readySeen || snapshotOk"), /must include snapshotOk as a required condition/],
+    ["inline legacy snapshot fallback", e2eCli, cli.replace("&& snapshotOk", "&& (snapshotOk || Array.isArray(snapshot['dialogueBuckets']))"), /must validate legacy dialogueBuckets through isValidHealthSnapshot/],
+    ["running PID gated on prior exit", e2eCli, cli.replace("&& snapshotOk", "&& snapshotOk && lastExitCode === 0"), /must not gate healthy on launchctl lastExitCode/],
     ["invalid JavaScript", e2eCli, `${cli}\nconst unfinished =`, /e2e-verify\.mjs:\d+: Expression expected/],
   ] as const) {
     await t.test(name, subtest => {
