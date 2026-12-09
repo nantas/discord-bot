@@ -420,10 +420,54 @@ function abortsWhenLockHeld(statement: ts.Statement | undefined): boolean {
       ts.isBlock(branch) && branch.statements.length === 1 && ts.isThrowStatement(branch.statements[0]));
 }
 
+function checkHealthSnapshot(cli: ts.SourceFile): string[] {
+  const errors: string[] = [];
+  const imported = cli.statements.filter(ts.isImportDeclaration).some(node => {
+    const clause = node.importClause;
+    return ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === "../../../../web/snapshot_contract.ts" &&
+      clause && !clause.isTypeOnly && clause.namedBindings && ts.isNamedImports(clause.namedBindings) &&
+      clause.namedBindings.elements.some(element => !element.isTypeOnly && !element.propertyName && element.name.text === "isValidHealthSnapshot");
+  });
+  const body = findFunction(cli, "health")?.body?.statements ?? [];
+  const bindings = new Map(variables(body).flatMap(node =>
+    ts.isIdentifier(node.name) && node.initializer ? [[node.name.text, unwrapExpression(node.initializer)]] : []));
+  const snapshotOk = bindings.get("snapshotOk");
+  if (!imported || !snapshotOk || !ts.isCallExpression(snapshotOk) || snapshotOk.questionDotToken ||
+    !isNamed(snapshotOk.expression, "isValidHealthSnapshot") || snapshotOk.arguments.length !== 1 ||
+    !isNamed(snapshotOk.arguments[0], "snapshot")) {
+    errors.push(`${e2eCli}: health() must set snapshotOk using isValidHealthSnapshot from web/snapshot_contract.ts.`);
+  }
+  const healthy = bindings.get("healthy");
+  const followed = new Set<string>();
+  function usesPriorExit(node: ts.Node): boolean {
+    if (ts.isIdentifier(node)) {
+      if (node.text === "lastExitCode") return true;
+      const value = bindings.get(node.text);
+      if (value && !followed.has(node.text)) {
+        followed.add(node.text);
+        if (usesPriorExit(value)) return true;
+      }
+    }
+    return ts.forEachChild(node, usesPriorExit) === true;
+  }
+  if (healthy && usesPriorExit(healthy)) {
+    errors.push(`${e2eCli}: health() must not gate healthy on launchctl lastExitCode from the previous run.`);
+  }
+  function checksLegacyBuckets(node: ts.Node): boolean {
+    return (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text === "dialogueBuckets" ||
+      ts.forEachChild(node, checksLegacyBuckets) === true;
+  }
+  if (body.some(statement => !ts.isReturnStatement(statement) && checksLegacyBuckets(statement))) {
+    errors.push(`${e2eCli}: health() must validate legacy dialogueBuckets through isValidHealthSnapshot from web/snapshot_contract.ts.`);
+  }
+  return errors;
+}
+
 export function checkE2eVerifyGates(repoRoot: string): string[] {
   const errors: string[] = [];
   const cli = readInvariantSource(repoRoot, e2eCli, errors);
   if (cli) {
+    errors.push(...checkHealthSnapshot(cli));
     const bindings = new Map(variables(cli.statements).flatMap(node =>
       ts.isIdentifier(node.name) && node.initializer ? [[node.name.text, node.initializer]] : []));
     const commands = objectProperties(bindings.get("commands"), bindings);

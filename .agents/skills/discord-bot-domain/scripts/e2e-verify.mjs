@@ -12,6 +12,7 @@ import { defaultDeployRoot, parseReleaseMetadata, readRuntimeRelease, releaseIdP
 import { canonicalDeploymentPath, deploymentPathsOverlap } from '../../../../deployment_paths.ts';
 import { redactLocalPaths } from '../../../../path_redaction.ts';
 import { acquirePidLock } from '../../../../pid_lock.ts';
+import { isValidHealthSnapshot } from '../../../../web/snapshot_contract.ts';
 
 export { defaultDeployRoot };
 
@@ -323,23 +324,7 @@ export async function health({ baseUrl, label = 'com.nantas.discord-bot', deploy
   ]);
   const { state, pid, lastExitCode } = info;
   const { persisted, acknowledged } = object(snapshot.cursor);
-  const plainObject = value => value !== null && typeof value === 'object' &&
-    (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
-  const v2 = snapshot.v2;
-  const counts = v2?.counts;
-  const effectCounts = counts?.effects;
-  const slotsValue = snapshot.slots;
-  const hasValidV2Snapshot = plainObject(v2) && plainObject(counts) && plainObject(effectCounts) &&
-    ['works', 'active', 'waitingGate', 'waitingTime', 'done', 'stopped', 'handedOff', 'gates']
-      .every(key => Number.isSafeInteger(counts[key])) &&
-    ['open', 'unknown', 'receipt'].every(key => Number.isSafeInteger(effectCounts[key])) &&
-    Array.isArray(v2.works) && Array.isArray(v2.gates) && Array.isArray(v2.effects) &&
-    plainObject(slotsValue) && ['used', 'limit', 'stalledCount'].every(key => Number.isSafeInteger(slotsValue[key])) &&
-    Array.isArray(slotsValue.holders);
-  const snapshotOk = Number.isSafeInteger(persisted) && Number.isSafeInteger(acknowledged) &&
-    (Object.hasOwn(snapshot, 'v2') ? hasValidV2Snapshot : Array.isArray(snapshot.dialogueBuckets)) &&
-    Number.isSafeInteger(snapshot.transactionCounts?.total) &&
-    Number.isSafeInteger(snapshot.inboxCounts?.total) && Number.isSafeInteger(snapshot.streamCursor);
+  const snapshotOk = isValidHealthSnapshot(snapshot);
   const { slots, slotWarnings } = slotsSummary(snapshot.slots);
   const runtime = Object.hasOwn(snapshot, 'runtime') ? fields(snapshot.runtime,
     ['mode', 'releaseId', 'sha', 'shortSha', 'builtAt', 'sourceRef', 'lockfileSha256', 'pid']) :

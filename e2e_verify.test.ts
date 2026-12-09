@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
+import { DurableStore } from "./durable_store.ts";
+import { EventStore } from "./event_store.ts";
 import { startWebConsole } from "./web/server.ts";
 import { readRuntimeRelease } from "./runtime_release.ts";
 // @ts-expect-error The standalone CLI uses native ESM JavaScript.
@@ -753,7 +755,7 @@ test("health accepts v2 snapshots without dialogueBuckets and ignores non-zero p
   assert.equal(stopped.snapshot.ok, true);
 });
 
-test("health accepts the real Web Console v2 snapshot and SSE", { timeout: 15_000 }, async context => {
+test("health, audit and observe accept the real Web Console v2 snapshot and SSE", { timeout: 15_000 }, async context => {
   const root = temporary(context);
   const deployRoot = join(root, "dist");
   const published = writeRelease(deployRoot, "8", "2026-11-01T00:00:00.000Z");
@@ -762,10 +764,17 @@ test("health accepts the real Web Console v2 snapshot and SSE", { timeout: 15_00
   mkdirSync(stateDir);
   const runtime = readRuntimeRelease(new URL(`file://${join(deployRoot, "current", "release.json")}`));
   assert.equal(runtime.mode, "dist");
-  const server = await startWebConsole({ host: "127.0.0.1", port: 0, stateDir, statePath: join(stateDir, "state.sqlite3"),
+  const statePath = join(stateDir, "events.sqlite3");
+  const events = new EventStore(statePath, "cli-contract");
+  context.after(() => events.close());
+  const store = new DurableStore(events);
+  store.registerWorkIndex({ workId: "contract-work", repository: "fixture/repo", target: "issue#1", anchorTaskId: "1",
+    childConversationId: "2", discordScopeId: "channel:3", disposition: "handed_off" });
+  const server = await startWebConsole({ host: "127.0.0.1", port: 0, stateDir, statePath,
     runtime: { ...runtime, pid: 345 }, requireViewerAuth: false, pollIntervalMs: 60_000 });
   context.after(server.close);
-  const result = await health({ baseUrl: `http://127.0.0.1:${server.port}`, deployRoot, label: serviceLabel,
+  const baseUrl = `http://127.0.0.1:${server.port}`;
+  const result = await health({ baseUrl, deployRoot, label: serviceLabel,
     exec: async () => ({ code: 0, stdout: `345\t1\t${serviceLabel}\n` }),
     readLog: async (path: string) => ({ complete: true, text: path.endsWith("stdout.log") ? "discord-project-bot ready" : "" }),
     stdoutLog: "/tmp/stdout.log", stderrLog: "/tmp/stderr.log" });
@@ -774,6 +783,12 @@ test("health accepts the real Web Console v2 snapshot and SSE", { timeout: 15_00
   assert.equal(result.runtimeMatchesDeploy, true);
   assert.equal(result.sse.ok, true);
   assert.equal(result.launchAgent.lastExitCode, 1);
+  const report = await audit({ baseUrl, exec: async () => ({ code: 0, stdout: '{"terminals":[]}' }) });
+  assert.equal(report.hcAvailable, true);
+  assert.deepEqual(report.durableTerminals, []);
+  const observation = await observe({ baseUrl, strict: true });
+  assert.equal(observation.reconciliation.passed, true);
+  assert.deepEqual(observation.discordRequests, []);
 });
 
 test("audit excludes remote Durable Agent terminals from local reclamation candidates", async () => {
