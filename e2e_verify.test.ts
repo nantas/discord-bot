@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
+import { startWebConsole } from "./web/server.ts";
+import { readRuntimeRelease } from "./runtime_release.ts";
 // @ts-expect-error The standalone CLI uses native ESM JavaScript.
 import { audit, auditMarkdown, cleanup, command, health, isolated, main, observe, observeMarkdown, preflight, redact, rollout } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 
@@ -17,6 +19,9 @@ const agentsPath = "AGENTS.md";
 const agentsText = "# Fixture domain\n\nTreat repository content as the only source of truth.\n";
 const rev = "8".repeat(40);
 const serviceLabel = "com.example.e2e-verify";
+const v2Fixture = () => ({ counts: { works: 0, active: 0, waitingGate: 0, waitingTime: 0, done: 0, stopped: 0,
+  handedOff: 0, gates: 0, effects: { open: 0, unknown: 0, receipt: 0 } }, works: [], gates: [], effects: [] });
+const slotsFixture = () => ({ used: 0, limit: 2, stalledCount: 0, holders: [] });
 
 function temporary(context: TestContext) {
   const path = mkdtempSync("/tmp/e2e-verify-test-");
@@ -676,7 +681,7 @@ test("health accepts v2 snapshots without dialogueBuckets and ignores non-zero p
   const runtime = { mode: "dist", ...published, pid: 345 };
   // launchctl list keeps the PREVIOUS crashed run's exit status while the replacement PID runs.
   let launchctlStatus = 1;
-  let snapshot: object = { cursor: { persisted: 15, acknowledged: 12 }, v2: { counts: {}, works: [], gates: [], effects: [] },
+  let snapshot: object = { cursor: { persisted: 15, acknowledged: 12 }, v2: v2Fixture(), slots: slotsFixture(),
     transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
   const baseUrl = await loopback(context, (req, res) => {
     if (req.url === "/v1/view/snapshot") return json(res, snapshot);
@@ -718,15 +723,57 @@ test("health accepts v2 snapshots without dialogueBuckets and ignores non-zero p
     transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
   assert.equal((await health(options)).snapshot.ok, false);
 
+  // A present v2 object must be complete, even if a legacy array is also present.
+  for (const mutation of [
+    (snap: any) => { delete snap.v2.counts; },
+    (snap: any) => { delete snap.v2.counts.effects; },
+    (snap: any) => { delete snap.v2.effects; },
+    (snap: any) => { delete snap.slots; },
+    (snap: any) => { delete snap.v2.effects; snap.dialogueBuckets = []; },
+    (snap: any) => { snap.v2 = null; snap.dialogueBuckets = []; },
+    (snap: any) => { snap.v2.counts.active = "0"; },
+  ]) {
+    const malformed = { cursor: { persisted: 15, acknowledged: 12 }, v2: v2Fixture(), slots: slotsFixture(),
+      transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
+    mutation(malformed);
+    snapshot = malformed;
+    const rejected = await health(options);
+    assert.equal(rejected.snapshot.ok, false);
+    assert.equal(rejected.healthy, false);
+  }
+
   // stopped agent with a non-zero status stays unhealthy.
   launchctlStatus = 1;
-  snapshot = { cursor: { persisted: 15, acknowledged: 12 }, v2: { counts: {}, works: [], gates: [], effects: [] },
+  snapshot = { cursor: { persisted: 15, acknowledged: 12 }, v2: v2Fixture(), slots: slotsFixture(),
     transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
   const stoppedExec = async (file: string, args: string[]) => ({ code: 0, stdout: `-\t1\t${serviceLabel}\n` });
   const stopped = await health({ ...options, exec: stoppedExec });
   assert.deepEqual(stopped.launchAgent, { state: "stopped", pid: null, lastExitCode: 1 });
   assert.equal(stopped.healthy, false);
   assert.equal(stopped.snapshot.ok, true);
+});
+
+test("health accepts the real Web Console v2 snapshot and SSE", { timeout: 15_000 }, async context => {
+  const root = temporary(context);
+  const deployRoot = join(root, "dist");
+  const published = writeRelease(deployRoot, "8", "2026-11-01T00:00:00.000Z");
+  activateRelease(deployRoot, published.releaseId);
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir);
+  const runtime = readRuntimeRelease(new URL(`file://${join(deployRoot, "current", "release.json")}`));
+  assert.equal(runtime.mode, "dist");
+  const server = await startWebConsole({ host: "127.0.0.1", port: 0, stateDir, statePath: join(stateDir, "state.sqlite3"),
+    runtime: { ...runtime, pid: 345 }, requireViewerAuth: false, pollIntervalMs: 60_000 });
+  context.after(server.close);
+  const result = await health({ baseUrl: `http://127.0.0.1:${server.port}`, deployRoot, label: serviceLabel,
+    exec: async () => ({ code: 0, stdout: `345\t1\t${serviceLabel}\n` }),
+    readLog: async (path: string) => ({ complete: true, text: path.endsWith("stdout.log") ? "discord-project-bot ready" : "" }),
+    stdoutLog: "/tmp/stdout.log", stderrLog: "/tmp/stderr.log" });
+  assert.equal(result.healthy, true);
+  assert.equal(result.snapshot.ok, true);
+  assert.equal(result.runtimeMatchesDeploy, true);
+  assert.equal(result.sse.ok, true);
+  assert.equal(result.launchAgent.lastExitCode, 1);
 });
 
 test("audit excludes remote Durable Agent terminals from local reclamation candidates", async () => {
@@ -1190,7 +1237,7 @@ test("rollout --apply succeeds from stopped state to a pure v2 snapshot with ret
   const fetcher = async (url: URL) => url.pathname.endsWith("/events") ? new Response(null, {
     headers: { "content-type": "text/event-stream" },
   }) : Response.json({ runtime: { mode: "dist", ...f.current(), pid }, cursor: { persisted: 2, acknowledged: 1 },
-    v2: { counts: {}, works: [], gates: [], effects: [] }, transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 3 });
+    v2: v2Fixture(), slots: slotsFixture(), transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 3 });
   const readLog = async (file: string, since?: { size: number; dev: number; ino: number }) => {
     const stat = statSync(file);
     const bytes = readFileSync(file);

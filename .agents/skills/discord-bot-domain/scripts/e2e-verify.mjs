@@ -323,11 +323,22 @@ export async function health({ baseUrl, label = 'com.nantas.discord-bot', deploy
   ]);
   const { state, pid, lastExitCode } = info;
   const { persisted, acknowledged } = object(snapshot.cursor);
-  // v2 releases expose snapshot.v2.{works,gates,effects} instead of the legacy dialogueBuckets;
-  // accepting both keeps rollback verification of pre-v2 releases working.
-  const hasV2Snapshot = Array.isArray(snapshot.v2?.works) && Array.isArray(snapshot.v2?.gates) && Array.isArray(snapshot.v2?.effects);
+  const plainObject = value => value !== null && typeof value === 'object' &&
+    (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+  const v2 = snapshot.v2;
+  const counts = v2?.counts;
+  const effectCounts = counts?.effects;
+  const slotsValue = snapshot.slots;
+  const hasValidV2Snapshot = plainObject(v2) && plainObject(counts) && plainObject(effectCounts) &&
+    ['works', 'active', 'waitingGate', 'waitingTime', 'done', 'stopped', 'handedOff', 'gates']
+      .every(key => Number.isSafeInteger(counts[key])) &&
+    ['open', 'unknown', 'receipt'].every(key => Number.isSafeInteger(effectCounts[key])) &&
+    Array.isArray(v2.works) && Array.isArray(v2.gates) && Array.isArray(v2.effects) &&
+    plainObject(slotsValue) && ['used', 'limit', 'stalledCount'].every(key => Number.isSafeInteger(slotsValue[key])) &&
+    Array.isArray(slotsValue.holders);
   const snapshotOk = Number.isSafeInteger(persisted) && Number.isSafeInteger(acknowledged) &&
-    (hasV2Snapshot || Array.isArray(snapshot.dialogueBuckets)) && Number.isSafeInteger(snapshot.transactionCounts?.total) &&
+    (Object.hasOwn(snapshot, 'v2') ? hasValidV2Snapshot : Array.isArray(snapshot.dialogueBuckets)) &&
+    Number.isSafeInteger(snapshot.transactionCounts?.total) &&
     Number.isSafeInteger(snapshot.inboxCounts?.total) && Number.isSafeInteger(snapshot.streamCursor);
   const { slots, slotWarnings } = slotsSummary(snapshot.slots);
   const runtime = Object.hasOwn(snapshot, 'runtime') ? fields(snapshot.runtime,
