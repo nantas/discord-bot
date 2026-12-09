@@ -45,7 +45,9 @@ const workflowsDirectoryMode = 0o700;
 const gitTimeoutMs = 5_000;
 
 export function isRegistryId(id: string) {
-  return !!id && !/[/\\\p{Cc}]/u.test(id);
+  // Prototype-related names would be swallowed or reinterpreted by ordinary object assignment in
+  // this module or any downstream JSON consumer, so they are rejected instead of silently lost.
+  return !!id && !/[/\\\p{Cc}]/u.test(id) && id !== "__proto__" && id !== "constructor" && id !== "prototype";
 }
 
 export function isRegistryPath(path: string) {
@@ -72,7 +74,8 @@ export function parseRegistryText(text: string): RegistryFile {
   if (Object.keys(parsed).length !== 1 || !Object.hasOwn(parsed, "repos")) registryError("expected only a top-level repos object");
   const repos = parsed.repos;
   if (!isPlainObject(repos)) registryError("repos must be an object");
-  const entries: Record<string, RegistryRepoEntry> = {};
+  // A null prototype keeps every accepted id a real own property, so no id can be lost on write.
+  const entries: Record<string, RegistryRepoEntry> = Object.create(null);
   for (const [id, value] of Object.entries(repos)) {
     if (!isRegistryId(id)) registryError(`invalid repository id ${JSON.stringify(id)}`);
     if (!isPlainObject(value)) registryError(`repos.${id} must be an object`);
@@ -106,7 +109,7 @@ function readRegistryText(path: string): string | undefined {
 
 function loadRegistry(path: string): RegistryFile {
   const text = readRegistryText(path);
-  return text === undefined ? { repos: {} } : parseRegistryText(text);
+  return text === undefined ? { repos: Object.create(null) } : parseRegistryText(text);
 }
 
 function canonicalDirectory(path: string): string | undefined {
@@ -127,13 +130,37 @@ function isRegularFile(path: string) {
 }
 
 /** Normalizes a local Git remote to a lowercase `owner/repo`, or null for anything else. */
+const githubHosts = new Set(["github.com", "www.github.com"]);
+// The URL parser drops a scheme's default port, so an explicit default port arrives as "".
+const acceptedPorts: Record<string, readonly string[]> = {
+  "https:": ["", "443"],
+  "http:": ["", "80"],
+  "ssh:": ["", "22"],
+  "git:": ["", "9418"],
+};
+
+function urlRepositorySegments(value: string): [string, string] | undefined {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return undefined;
+  }
+  const ports = acceptedPorts[url.protocol];
+  if (!ports || !githubHosts.has(url.hostname.toLowerCase()) || !ports.includes(url.port) ||
+    url.search !== "" || url.hash !== "" || url.pathname.includes("%")) return undefined;
+  const segments = url.pathname.split("/").filter(Boolean);
+  if (segments.length !== 2) return undefined;
+  const name = segments[1].replace(/\.git$/i, "");
+  return name ? [segments[0], name] : undefined;
+}
+
 export function normalizeGitRemote(remote: string): string | null {
   const value = remote.trim();
   const scp = /^git@github\.com:([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i.exec(value);
-  const url = /^(?:https?|git|ssh):\/\/(?:[^@/\s]+@)?(?:www\.)?github\.com\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(value);
-  const match = scp ?? url;
-  if (!match) return null;
-  const repository = `${match[1]}/${match[2]}`.toLowerCase();
+  const segments: [string, string] | undefined = scp ? [scp[1], scp[2]] : urlRepositorySegments(value);
+  if (!segments) return null;
+  const repository = segments.join("/").toLowerCase();
   return isRepositoryName(repository) ? repository : null;
 }
 
@@ -156,22 +183,23 @@ export function discoverRegistryRepos(options: DiscoverRegistryOptions = {}): { 
   const includeDisabled = options.includeDisabled === true;
   const text = readRegistryText(registryPath);
   if (text === undefined) {
-    options.onWarning?.(`仓库注册表不存在：${registryPath}`);
+    // Warnings leave the process, so they carry a stable reason code and never an id or a path.
+    options.onWarning?.("repo_registry_unreadable");
     return { repos: [], skipped: [] };
   }
   const registry = parseRegistryText(text);
   // Resolve and deduplicate every entry first, so the outcome of a duplicate canonical directory
   // does not depend on whether disabled entries were requested.
-  const resolved: { id: string; path: string; botEnabled: boolean; canonicalPath: string | undefined }[] = [];
+  const resolved: { index: number; id: string; path: string; botEnabled: boolean; canonicalPath: string | undefined }[] = [];
   const canonicalPaths = new Map<string, string>();
-  for (const [id, entry] of Object.entries(registry.repos)) {
+  for (const [index, [id, entry]] of Object.entries(registry.repos).entries()) {
     const canonicalPath = canonicalDirectory(entry.path);
     if (canonicalPath !== undefined) {
       const existing = canonicalPaths.get(canonicalPath);
       if (existing !== undefined) throw new Error(`registry_duplicate_path: ${existing} and ${id} resolve to the same directory`);
       canonicalPaths.set(canonicalPath, id);
     }
-    resolved.push({ id, path: entry.path, botEnabled: entry.bot !== false, canonicalPath });
+    resolved.push({ index, id, path: entry.path, botEnabled: entry.bot !== false, canonicalPath });
   }
   const repos: DiscoveredRegistryRepo[] = [];
   const skipped: SkippedRegistryEntry[] = [];
@@ -179,7 +207,7 @@ export function discoverRegistryRepos(options: DiscoverRegistryOptions = {}): { 
     if (!entry.botEnabled && !includeDisabled) continue;
     if (entry.canonicalPath === undefined) {
       skipped.push({ id: entry.id, path: entry.path, reason: "missing_or_not_directory" });
-      options.onWarning?.(`注册仓库目录不可用，已跳过：${entry.id}`);
+      options.onWarning?.(`repo_registry_entry_skipped:#${entry.index}:missing_or_not_directory`);
       continue;
     }
     repos.push({
@@ -219,7 +247,8 @@ function assertRegistryWritable(path: string) {
 }
 
 // The temp file lives in the target directory so `renameSync` is an atomic same-filesystem replace.
-function writeRegistryAtomic(path: string, registry: RegistryFile) {  assertRegistryWritable(path);
+function writeRegistryAtomic(path: string, registry: RegistryFile) {
+  assertRegistryWritable(path);
   const temp = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
   let fd: number | undefined;
   try {

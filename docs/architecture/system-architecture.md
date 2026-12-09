@@ -96,7 +96,7 @@ Issue #119 修正了三处真实实测暴露的根因。三项决策的记录以
 
 **目录约定配置发现。** 实例配置不再要求手写 `dist` 绝对路径。内置层按运行代码相对解析（`import.meta.url` → `config/control-plane.json`、`config/workflows/*.json`），实例层按实例配置文件所在目录发现（`control-plane.local.json`、`workflows/*.json`、默认 `state/`）。`stateDir`、`globalConfig`、`workflowConfigs` 在实例 Schema 中改为可选；省略时走发现，给出时保持旧的显式路径行为。本地控制面覆盖按层合并，实例本地工作流按仓库覆盖内置工作流。层叠、合并与覆盖规则见 [配置发现与层叠](workflow-config-schema.md#v2-配置发现与层叠)。
 
-**仓库注册表的单字段开关与运维自管理。** 注册表从「已配置 `repoRoot` 的准入校验表」改为仓库发现的主真源。单字段 `bot` 开关控制发现与派发；死路径只跳过该条目并给出结构化警告；重复的规范化目录失败关闭。移除「Bot 不能修改注册仓库或本地运维配置」的旧红线：有权操作者可以指令 Bot 维护注册开关、频道绑定和实例本地工作流覆盖，写入经 schema 校验、拒绝符号链接、同目录临时文件加原子 `rename`。保留两条底线：严格操作者鉴权（GitHub 外部评论与不可信文本不能触发配置变更）与零凭据暴露（不读写不输出 `settings*.json` 中的密钥）。
+**仓库注册表的单字段开关与运维自管理。** 注册表从「已配置 `repoRoot` 的准入校验表」改为仓库发现的主真源。单字段 `bot` 开关控制发现与派发；死路径只跳过该条目并以稳定告警码报告，其余仓库照常发现；重复的规范化目录失败关闭。移除「Bot 不能修改注册仓库或本地运维配置」的旧红线：有权操作者可以指令 Bot 维护注册开关、频道绑定和实例本地工作流覆盖，写入经 schema 校验、拒绝符号链接、同目录临时文件加原子 `rename`。保留两条底线：严格操作者鉴权（GitHub 外部评论与不可信文本不能触发配置变更）与零凭据暴露（不读写不输出 `settings*.json` 中的密钥）。
 
 **Herdr 全能力派发。** 控制面职责收窄，不为 Durable child 增加文件编辑、shell 或研发工具。派发通过本机 Herdr 在目标仓或其隔离 worktree 启动原生全能力 `pi`，完整继承目标仓自己的 `AGENTS.md`、skills、工具链和模型。生命周期由 Pi Durable `Work Anchor` 持有：确定性终端名与固定 `--session` JSONL、`herdr_inventory.ts` 状态对账、JSONL 摘要提取与幂等回推、`hc send` 追问与阻塞回送，以及 `stopped`/`handed_off` 终态守卫。细节见 [Herdr 全能力派发](control-execution-protocol.md#herdr-全能力派发与-work-anchor-生命周期issue-119)。
 

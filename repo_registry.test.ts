@@ -57,11 +57,13 @@ function fixture(context: TestContext) {
 test("discovers enabled repositories and skips dead paths without failing the registry", context => {
   const f = fixture(context);
   const warnings: string[] = [];
+  // Private sentinels prove that warnings never carry a raw alias or a local path.
+  const aliasSentinel = "alias-sentinel-do-not-leak";
   f.writeRegistry({
     alpha: { path: f.alpha },
     beta: { path: f.beta, bot: true },
     gamma: { path: f.gamma, bot: false },
-    dead: { path: f.dead },
+    [aliasSentinel]: { path: f.dead },
     file: { path: f.plainFile },
   });
   const before = readFileSync(f.registryPath, "utf8");
@@ -80,20 +82,29 @@ test("discovers enabled repositories and skips dead paths without failing the re
   assert.equal(discovered.repos[1].repository, "nantas/discord-bot");
   assert.equal(discovered.repos[1].hasAgentsMd, false);
   assert.deepEqual(discovered.skipped, [
-    { id: "dead", path: f.dead, reason: "missing_or_not_directory" },
+    { id: aliasSentinel, path: f.dead, reason: "missing_or_not_directory" },
     { id: "file", path: f.plainFile, reason: "missing_or_not_directory" },
   ]);
-  assert.deepEqual(warnings, ["注册仓库目录不可用，已跳过：dead", "注册仓库目录不可用，已跳过：file"]);
+  assert.deepEqual(warnings, [
+    "repo_registry_entry_skipped:#3:missing_or_not_directory",
+    "repo_registry_entry_skipped:#4:missing_or_not_directory",
+  ]);
+  for (const warning of warnings) {
+    assert.ok(!warning.includes(aliasSentinel), `warning leaked a registry alias: ${warning}`);
+    assert.ok(!warning.includes(f.base), `warning leaked a local path: ${warning}`);
+  }
 
   const all = discoverRegistryRepos({ registryPath: f.registryPath, includeDisabled: true });
   assert.deepEqual(all.repos.map((repo) => [repo.id, repo.botEnabled]),
     [["alpha", true], ["beta", true], ["gamma", false]]);
   assert.equal(all.repos[2].repository, null);
-  assert.deepEqual(all.skipped.map((entry) => entry.id), ["dead", "file"]);
+  assert.deepEqual(all.skipped.map((entry) => entry.id), [aliasSentinel, "file"]);
 
-  const missing = discoverRegistryRepos({ registryPath: join(f.base, "absent.json"), onWarning: (message) => warnings.push(message) });
+  const missingPath = join(f.base, "absent.json");
+  const missing = discoverRegistryRepos({ registryPath: missingPath, onWarning: (message) => warnings.push(message) });
   assert.deepEqual(missing, { repos: [], skipped: [] });
-  assert.match(warnings.at(-1) ?? "", /仓库注册表不存在/);
+  assert.equal(warnings.at(-1), "repo_registry_unreadable");
+  assert.ok(!warnings.at(-1)?.includes(missingPath));
 });
 
 test("reads canonical owner/repo from ordinary and linked-worktree Git remotes", context => {
@@ -121,11 +132,37 @@ test("reads canonical owner/repo from ordinary and linked-worktree Git remotes",
     ["git@github.com:Owner/Repo.git", "owner/repo"],
     ["ssh://git@github.com/Owner/Repo.git", "owner/repo"],
     ["git://github.com/owner/repo.git", "owner/repo"],
+    ["ssh://git@github.com:22/Owner/Repo.git", "owner/repo"],
+    ["https://github.com:443/Owner/Repo.git", "owner/repo"],
+    ["http://github.com:80/owner/repo", "owner/repo"],
+    ["git://github.com:9418/owner/repo.git", "owner/repo"],
+    ["ssh://git@github.com:2222/Owner/Repo.git", null],
+    ["https://github.com:8443/Owner/Repo.git", null],
+    ["https://github.com/owner/repo?ref=main", null],
+    ["https://github.com/owner/repo#readme", null],
+    ["https://github.com/owner/repo/tree/main", null],
+    ["https://github.com/owner/%2Frepo", null],
     ["https://gitlab.com/owner/repo.git", null],
     ["/Volumes/scratch/repo.git", null],
     ["https://github.com/owner", null],
     ["", null],
   ] as const) assert.equal(normalizeGitRemote(remote), expected, remote);
+});
+
+test("rejects prototype-related ids instead of silently dropping them on write", context => {
+  const f = fixture(context);
+  const raw = (id: string) => `{"repos":{"${id}":{"path":"${f.alpha}"}}}`;
+  for (const id of ["__proto__", "constructor", "prototype"]) {
+    assert.throws(() => parseRegistryText(raw(id)), /registry_invalid/, id);
+    assert.throws(() => upsertRegistryRepo(f.registryPath, id, f.alpha), /registry_repo_id_invalid/, id);
+  }
+  // Names that merely contain those words stay valid and survive a write-then-read round trip.
+  f.writeRegistry({ alpha: { path: f.alpha } });
+  assert.deepEqual(upsertRegistryRepo(f.registryPath, "proto-constructor-repo", f.gamma), { path: f.gamma });
+  const persisted = JSON.parse(readFileSync(f.registryPath, "utf8")) as { repos: Record<string, unknown> };
+  assert.deepEqual(persisted.repos["proto-constructor-repo"], { path: f.gamma });
+  assert.deepEqual(discoverRegistryRepos({ registryPath: f.registryPath }).repos.map((repo) => repo.id),
+    ["alpha", "proto-constructor-repo"]);
 });
 
 test("rejects malformed registries, unsafe paths and symlinked registry files", context => {
