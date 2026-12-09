@@ -479,33 +479,54 @@ async function switchCurrent(root, releaseId) {
   finally { await rm(temporary, { force: true }); }
 }
 
-async function restartLaunchAgent({ exec, label, service, pid, alive, wait, tolerateExited = false, onBeforeKickstart }) {
-  const kickstart = async () => {
-    // Refresh the log measurement boundary only when no replacement process is running yet,
-    // so early output from an already spawned replacement is never discarded.
-    if (onBeforeKickstart && !(await launchInfo(exec, label)).pid) await onBeforeKickstart();
-    await checked(exec, '/bin/launchctl', ['kickstart', service], {}, 'could not kickstart LaunchAgent');
-  };
-  if (!pid) {
-    await kickstart();
-    return;
-  }
-  if (pid) {
+async function restartLaunchAgent({ exec, label, service, pid, alive, wait, tolerateExited = false, captureLogSince, commitLogSince }) {
+  const stop = async (oldPid, tolerate) => {
     try {
       await checked(exec, '/bin/launchctl', ['kill', 'SIGTERM', service], {}, 'could not request LaunchAgent shutdown');
     } catch (error) {
-      // A crash-looping PID may exit on its own before SIGTERM lands; tolerating that exit must not skip the wait below.
-      if (!tolerateExited || alive(pid)) throw error;
+      if (!tolerate || alive(oldPid)) throw error;
+    }
+    for (let attempt = 0; attempt < 30 && alive(oldPid); attempt++) await wait(1000);
+    requireThat(!alive(oldPid), 'old LaunchAgent PID did not exit');
+  };
+  const pollReplacement = async () => {
+    let replacement = await launchInfo(exec, label);
+    for (let attempt = 0; attempt < 3 && !replacement.pid; attempt++) {
+      await wait(1000);
+      replacement = await launchInfo(exec, label);
+    }
+    return replacement;
+  };
+  if (!captureLogSince) {
+    if (pid) {
+      await stop(pid, tolerateExited);
+      if ((await pollReplacement()).pid) return pid;
+    }
+    await checked(exec, '/bin/launchctl', ['kickstart', service], {}, 'could not kickstart LaunchAgent');
+    return pid;
+  }
+  let excludedPid = pid;
+  if (pid) await stop(pid, tolerateExited);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let current = await launchInfo(exec, label);
+    if (!current.pid) {
+      const candidate = await captureLogSince();
+      current = await launchInfo(exec, label);
+      if (!current.pid) {
+        commitLogSince(candidate);
+        await checked(exec, '/bin/launchctl', ['kickstart', service], {}, 'could not kickstart LaunchAgent');
+        return excludedPid;
+      }
+    }
+    const candidate = await captureLogSince();
+    await stop(current.pid, true);
+    excludedPid = current.pid;
+    if ((await pollReplacement()).pid) {
+      commitLogSince(candidate);
+      return excludedPid;
     }
   }
-  for (let attempt = 0; attempt < 30 && alive(pid); attempt++) await wait(1000);
-  requireThat(!alive(pid), 'old LaunchAgent PID did not exit');
-  let replacement = await launchInfo(exec, label);
-  for (let attempt = 0; attempt < 3 && !replacement.pid; attempt++) {
-    await wait(1000);
-    replacement = await launchInfo(exec, label);
-  }
-  if (!replacement.pid) await kickstart();
+  throw new VerificationError('LaunchAgent restarted before a clean log window could be captured');
 }
 
 async function waitForRelease(options, release, previousPid, wait) {
@@ -601,12 +622,13 @@ export async function rollout({ apply = false, rollback = false, allowStopped = 
     logSince = await logMarkers(readLog, stdoutLog, stderrLog);
     const options = { baseUrl, label, deployRoot: root, exec, fetcher, stdoutLog, stderrLog, readLog, logSince };
     const restart = pid => restartLaunchAgent({ exec, label, service, pid, alive, wait, tolerateExited: recoveringStopped,
-      onBeforeKickstart: recoveringStopped ? async () => { options.logSince = await logMarkers(readLog, stdoutLog, stderrLog); } : undefined });
+      captureLogSince: recoveringStopped ? () => logMarkers(readLog, stdoutLog, stderrLog) : undefined,
+      commitLogSince: marker => { options.logSince = marker; } });
     await switchCurrent(root, release.releaseId);
     let status;
     try {
-      await restart(activePid);
-      status = await waitForRelease(options, release, activePid, wait);
+      const excludedPid = await restart(activePid);
+      status = await waitForRelease(options, release, excludedPid, wait);
     } catch (error) {
       const failure = new VerificationError(error instanceof VerificationError ? error.message : 'replacement verification failed', { cause: error });
       failure.diagnostic = { autoRolledBack: false, restoredRelease: null, rollbackHealthy: false };
@@ -626,9 +648,10 @@ export async function rollout({ apply = false, rollback = false, allowStopped = 
           // Restore service even if capturing a clean recovery log window fails.
           let rollbackSince;
           try { rollbackSince = await logMarkers(readLog, stdoutLog, stderrLog); } catch { /* recovery still needs a restart */ }
-          await restartLaunchAgent({ exec: recoveryExec, label, service, pid: replacement.pid, alive, wait: recoveryWait, tolerateExited: true,
-            onBeforeKickstart: async () => { try { rollbackSince = await logMarkers(readLog, stdoutLog, stderrLog); } catch { /* recovery still needs a restart */ } } });
-          const restored = await waitForRelease({ ...options, exec: recoveryExec, logSince: rollbackSince }, previous, replacement.pid, recoveryWait);
+          const rollbackExcludedPid = await restartLaunchAgent({ exec: recoveryExec, label, service, pid: replacement.pid, alive, wait: recoveryWait, tolerateExited: true,
+            captureLogSince: async () => { try { return await logMarkers(readLog, stdoutLog, stderrLog); } catch { return undefined; } },
+            commitLogSince: marker => { if (marker) rollbackSince = marker; } });
+          const restored = await waitForRelease({ ...options, exec: recoveryExec, logSince: rollbackSince }, previous, rollbackExcludedPid, recoveryWait);
           failure.diagnostic.rollbackHealthy = Boolean(rollbackSince && restored.healthy);
         } catch { /* keep the original rollout failure and recovery status */ }
         finally { if (failure.diagnostic.autoRolledBack) await publishRecovery(); }

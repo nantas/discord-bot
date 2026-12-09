@@ -990,6 +990,83 @@ test("allow-stopped discards pre-switch errors from the old crashing generation 
   }
 });
 
+for (const scenario of ["pre-switch-error", "auto-old-error", "auto-start-error", "post-start-error"] as const) {
+  test(`file-backed generation log boundary: ${scenario}`, async context => {
+    const f = rolloutFixture(context, { stopped: true });
+    const stdoutLog = join(f.deployRoot, "stdout.log");
+    const stderrLog = join(f.deployRoot, "stderr.log");
+    writeFileSync(stdoutLog, "");
+    writeFileSync(stderrLog, "");
+    let pid = 0;
+    let nextPid = 2000;
+    let markerReads = 0;
+    let autoSpawned = false;
+    let recycled = false;
+    let oldError = false;
+    const isForward = () => f.current().sha === f.sha;
+    const start = (bad: boolean) => {
+      pid = ++nextPid;
+      if (bad) appendFileSync(stderrLog, "Error: new startup failure\n");
+      appendFileSync(stdoutLog, "discord-project-bot ready\n");
+    };
+    const exec = async (file: string, args: string[], opts?: { cwd?: string; timeout?: number }) => {
+      if (file !== "/bin/launchctl") return f.options.exec(file, args, opts);
+      if (args[0] === "list") {
+        if (scenario === "auto-old-error" && isForward() && !autoSpawned) {
+          autoSpawned = true;
+          start(false);
+        }
+        return { code: 0, stdout: `${pid || "-"}\t0\t${serviceLabel}\n` };
+      }
+      if (args[0] === "kill") {
+        assert.ok(pid);
+        recycled = true;
+        pid = 0;
+      } else {
+        assert.equal(args[0], "kickstart");
+        start(isForward() && (scenario === "auto-start-error" || scenario === "post-start-error"));
+      }
+      return { code: 0, stdout: "" };
+    };
+    // Real files, inode/size markers and byte-offset reads model logTail's measurement window.
+    const readLog = async (file: string, since?: { size: number; dev: number; ino: number }) => {
+      if (!since && file === stdoutLog) {
+        markerReads++;
+        if (markerReads === 2 && !oldError) {
+          oldError = true;
+          appendFileSync(stderrLog, "Error: old crash\n");
+        }
+        if (scenario === "auto-start-error" && markerReads === 3 && !autoSpawned && isForward()) {
+          autoSpawned = true;
+          start(true);
+        }
+      }
+      const stat = statSync(file);
+      const bytes = readFileSync(file);
+      const continued = !since || since.dev === stat.dev && since.ino === stat.ino && since.size <= stat.size;
+      return { text: bytes.subarray(since && continued ? since.size : 0).toString(),
+        marker: { size: stat.size, dev: stat.dev, ino: stat.ino }, complete: continued };
+    };
+    const fetcher = async (url: URL) => url.pathname.endsWith("/events") ? new Response(null, {
+      headers: { "content-type": "text/event-stream" },
+    }) : Response.json({ runtime: { mode: "dist", ...f.current(), pid }, cursor: { persisted: 2, acknowledged: 1 },
+      dialogueBuckets: [], transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 3 });
+    const options = { ...f.options, exec, readLog, fetcher, stdoutLog, stderrLog, alive: (value: number) => value === pid,
+      apply: true, allowStopped: true, expectedSha: f.sha };
+    if (scenario === "auto-start-error" || scenario === "post-start-error") {
+      await assert.rejects(rollout(options), /replacement LaunchAgent did not become healthy/);
+      assert.equal(f.current().releaseId, f.previous.releaseId);
+      if (scenario === "auto-start-error") assert.equal(recycled, true);
+    } else {
+      const result = await rollout(options);
+      assert.equal(result.applied, true);
+      assert.equal(result.health.logs.stderrErrorCount, 0);
+      assert.equal(f.current().sha, f.sha);
+      if (scenario === "auto-old-error") assert.equal(recycled, true);
+    }
+  });
+}
+
 test("rollback recovery tolerates the failing new PID exiting during SIGTERM", async context => {
   const f = rolloutFixture(context, { badReplacement: true });
   let kills = 0;
