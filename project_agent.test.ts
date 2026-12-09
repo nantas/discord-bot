@@ -26,7 +26,8 @@ import { DurableStore } from "./durable_store.ts";
 import { EventStore } from "./event_store.ts";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
-import { configureReadOnlyChildTools, fetchProjectActivity, filterReadOnlyChildTools, openProjectAgent, prepareDurableSqliteUpgrade, type ProjectEvent, type ProjectSnapshot, type SummarizeRequest } from "./project_agent.ts";
+import { guardHumanText } from "./human_text_guard.ts";
+import { configureReadOnlyChildTools, fetchProjectActivity, filterReadOnlyChildTools, formatPullRequestAnnouncement, openProjectAgent, prepareDurableSqliteUpgrade, type ProjectEvent, type ProjectSnapshot, type SummarizeRequest } from "./project_agent.ts";
 import { projectChannels } from "./project_channels.ts";
 import { AnnouncementRejected, openProjectFeed } from "./project_feed.ts";
 import { nextProjectPollAt, planProjectPoll, pollProjectChannels, runProjectPoll } from "./project_poll.ts";
@@ -689,6 +690,50 @@ test("Relay Release pointers produce a Chinese version range with verified links
   assert.match(content, /## Bug 修复\n- 修复编辑器卡顿。/);
   assert.doesNotMatch(content, /此条超过三项。|releaseSummaries|otherEvents/);
   for (const tag of releaseTags) assert.ok(content.includes(`<https://github.com/${repo}/releases/tag/${encodeURIComponent(tag)}>`));
+});
+
+test("routed issue comments preserve their verified anchor and use a guarded fallback without summarizing", async () => {
+  const repo = "owner/project";
+  const base = `https://github.com/${repo}/issues/12`;
+  const event: ProjectEvent = { id: "issue-comment", type: "IssueCommentEvent", action: "created", actor: "outside-user",
+    commentTarget: "issue", at: fetchedAt, number: 12, title: "修复 *导出*", commentBody: "复现成功。\n可补充日志。", url: `${base}#issuecomment-91` };
+  const link = `[${repo}#12](<${event.url}>)`;
+  const expected = `outside-user 在议题中发表了评论 ${link} · 修复 \\*导出\\*\n复现成功。 可补充日志。`;
+  const guard = (content: string, url: string) => guardHumanText(content, {
+    surface: "announce", allowedUrls: [url], expectedEventCount: 1, forbidMergedClaim: true,
+  });
+  const formatted = formatPullRequestAnnouncement(repo, event);
+  assert.equal(formatted, expected);
+  assert.deepEqual(guard(formatted!, event.url).issues, []);
+  assert.equal(formatPullRequestAnnouncement(repo, { ...event, url: `${base}#issuecomment-01` }),
+    expected.replace(event.url, base));
+  assert.equal(formatPullRequestAnnouncement(repo, { ...event, commentTarget: "commit" }), undefined);
+  const basic = formatPullRequestAnnouncement(repo, { ...event, actor: undefined, title: undefined, commentBody: undefined });
+  assert.equal(basic, `在议题中发表了评论 ${link}`);
+  assert.deepEqual(guard(basic!, event.url).issues, []);
+
+  const publications: string[] = [];
+  const errors: string[] = [];
+  const feed = openProjectFeed({ statePath: ":memory:", channelId: "test-channel", now: () => Date.parse(fetchedAt), repos: [repo], routedEvents: true,
+    announcementIntervals: new Map([["IssueCommentEvent", null]]),
+    summarize: async () => assert.fail("routed issue comments must render without the summarizer"),
+    publish: async ({ content }) => { publications.push(content); }, onError: (_source, reason) => errors.push(reason),
+  });
+  try {
+    const rejected = [
+      { ...event, id: "bad-title", url: `${base}#issuecomment-92`, title: "本批共 99 条事件" },
+      { ...event, id: "bad-comment", url: `${base}#issuecomment-93`, commentBody: "本批共 99 条事件" },
+    ];
+    for (const item of rejected) {
+      assert.ok(guard(formatPullRequestAnnouncement(repo, item)!, item.url).issues.includes("unexpected_event_count"));
+    }
+    for (const item of [event, ...rejected]) feed.enqueue(repo, item);
+    await feed.tick({ fetchedAt, repositories: [] }, AbortSignal.timeout(5_000));
+    assert.deepEqual(errors, []);
+    assert.deepEqual(publications, [expected, ...rejected.map((item) => basic!.replace(event.url, item.url))]);
+  } finally {
+    feed.close();
+  }
 });
 
 test("a notes-free Release and Push unpack ordinary text on retry and recovery", async () => {

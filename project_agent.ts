@@ -460,14 +460,15 @@ export function formatPullRequestAnnouncement(repo: string, event: ProjectEvent)
       anchor = /^#discussion_r[1-9][0-9]*$/;
       break;
     case "IssueCommentEvent":
-      if (event.commentTarget !== "pull_request") return;
-      activity = "在 PR 中发表了评论";
+      if (event.commentTarget !== "pull_request" && event.commentTarget !== "issue") return;
+      activity = event.commentTarget === "issue" ? "在议题中发表了评论" : "在 PR 中发表了评论";
       anchor = /^#issuecomment-[1-9][0-9]*$/;
       break;
     default:
       return;
   }
-  const base = `https://github.com/${repo}/pull/${event.number}`;
+  const pathSegment = event.type === "IssueCommentEvent" && event.commentTarget === "issue" ? "issues" : "pull";
+  const base = `https://github.com/${repo}/${pathSegment}/${event.number}`;
   const fragment = event.url.startsWith(base) ? event.url.slice(base.length) : "";
   const url = anchor?.test(fragment) ? base + fragment : base;
   const display = (value: string | undefined, limit: number) => discordText((value ?? "")
@@ -477,7 +478,7 @@ export function formatPullRequestAnnouncement(repo: string, event: ProjectEvent)
   const path = display(event.filePath, 120);
   const excerpt = display(event.commentBody, 350);
   const actor = display(event.actor, 60);
-  const heading = `${actor} ${activity} [${repo}#${event.number}](<${url}>)${title ? ` · ${title}` : ""}`;
+  const heading = `${actor ? `${actor} ` : ""}${activity} [${repo}#${event.number}](<${url}>)${title ? ` · ${title}` : ""}`;
   return [heading, path, excerpt].filter(Boolean).join("\n");
 }
 
