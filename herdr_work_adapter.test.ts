@@ -17,7 +17,7 @@ import {
   createHerdrWorkAdapter,
   ensureHerdrWorkHandlesSchema,
   extractLatestAssistantTurn,
-  hasSessionMessageActivity,
+  hasMatchingUserObjective,
   HERDR_WORK_TERMINAL_NAME_RE,
   herdrWorkSessionPath,
   herdrWorkTerminalName,
@@ -995,10 +995,11 @@ test("regression(R3-round2): ACK lost while terminal is working or JSONL has use
     /send_ack_lost/,
   );
 
-  assert.equal(hasSessionMessageActivity(sessionPath), true);
+  assert.equal(hasMatchingUserObjective(sessionPath, "Do work"), true);
+  assert.equal(hasMatchingUserObjective(sessionPath, "Different objective"), false);
   assert.equal(extractLatestAssistantTurn(sessionPath), null);
 
-  // Rebind sees working terminal + user message activity -> must NOT re-send!
+  // Rebind sees matching user objective -> marks 'sent' and must NOT re-send!
   const rebound = await adapter.startWork({
     workId,
     repository: "nantas/discord-bot",
@@ -1016,4 +1017,203 @@ test("regression(R3-round2): ACK lost while terminal is working or JSONL has use
     .prepare("SELECT initial_send_state FROM herdr_work_handles WHERE work_id = ?")
     .get(workId) as { initial_send_state: string } | undefined;
   assert.equal(row?.initial_send_state, "sent");
+});
+
+test("regression(3-state): legacy upgrade (delivered vs undelivered) and initial_send failure followed by sendWork(followup)", async (t) => {
+  // 1. Legacy table migration without initial_send_state column
+  const dir = mkdtempSync(join(tmpdir(), "herdr-legacy-upgrade-"));
+  const dbPath = join(dir, "durable.sqlite");
+  const stateDir = join(dir, "state");
+  const repoPath = join(dir, "repo");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(repoPath, { recursive: true });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const workDelivered = "work-legacy-delivered";
+  const workUndelivered = "work-legacy-undelivered";
+  const nameDelivered = herdrWorkTerminalName(workDelivered);
+  const nameUndelivered = herdrWorkTerminalName(workUndelivered);
+  const sessionDelivered = herdrWorkSessionPath(stateDir, workDelivered);
+  const sessionUndelivered = herdrWorkSessionPath(stateDir, workUndelivered);
+
+  writeFileSync(
+    sessionDelivered,
+    `${JSON.stringify({ role: "user", content: "Legacy delivered objective" })}\n`,
+    "utf8",
+  );
+  writeFileSync(sessionUndelivered, "", "utf8");
+
+  const es1 = new EventStore(dbPath, "test-consumer");
+  const store1 = new DurableStore(es1, { leaseMs: 60_000, maxConcurrent: 2 });
+  // Create legacy schema WITHOUT initial_send_state
+  es1.db.exec(`
+    CREATE TABLE herdr_work_handles (
+      work_id TEXT PRIMARY KEY,
+      terminal_name TEXT NOT NULL,
+      address TEXT,
+      session_path TEXT NOT NULL,
+      repo_path TEXT NOT NULL,
+      last_delivered_entry_id TEXT,
+      last_blocked_entry_id TEXT,
+      updated_at INTEGER NOT NULL
+    ) STRICT;
+  `);
+  store1.registerWorkIndex({
+    workId: workDelivered,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    anchorTaskId: "task:1",
+    childConversationId: `herdr:${nameDelivered}`,
+    discordScopeId: "scope:1",
+  });
+  store1.registerWorkIndex({
+    workId: workUndelivered,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    anchorTaskId: "task:2",
+    childConversationId: `herdr:${nameUndelivered}`,
+    discordScopeId: "scope:1",
+  });
+  es1.db.prepare(
+    `INSERT INTO herdr_work_handles (work_id, terminal_name, address, session_path, repo_path, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(workDelivered, nameDelivered, "t1001", sessionDelivered, repoPath, 100);
+  es1.db.prepare(
+    `INSERT INTO herdr_work_handles (work_id, terminal_name, address, session_path, repo_path, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(workUndelivered, nameUndelivered, "t1002", sessionUndelivered, repoPath, 100);
+  es1.close();
+
+  const es2 = new EventStore(dbPath, "test-consumer");
+  t.after(() => es2.close());
+  const store2 = new DurableStore(es2, { leaseMs: 60_000, maxConcurrent: 2 });
+
+  const sentCalls: string[][] = [];
+  const adapter = createHerdrWorkAdapter({
+    store: store2,
+    stateDir,
+    hcExec: async (args) => {
+      if (args[0] === "ls") {
+        return JSON.stringify({
+          terminals: [
+            { address: "t1001", state: "live", name: nameDelivered, cwd: repoPath, status: "idle" },
+            { address: "t1002", state: "live", name: nameUndelivered, cwd: repoPath, status: "idle" },
+          ],
+        });
+      }
+      if (args[0] === "send") {
+        sentCalls.push(args);
+        return JSON.stringify({ ok: true });
+      }
+      throw new Error(`unexpected hc args: ${args.join(" ")}`);
+    },
+  });
+
+  // Migrated rows start as 'unknown'
+  const migratedDelivered = es2.db
+    .prepare("SELECT initial_send_state FROM herdr_work_handles WHERE work_id = ?")
+    .get(workDelivered) as { initial_send_state: string };
+  assert.equal(migratedDelivered.initial_send_state, "unknown");
+
+  // Upgrade delivered -> JSONL has matching user objective -> 0 sends, becomes 'sent'
+  const resDelivered = await adapter.startWork({
+    workId: workDelivered,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Legacy delivered objective",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.ok("status" in resDelivered && resDelivered.status === "rebound");
+  assert.equal(sentCalls.filter((c) => c[1] === "t1001").length, 0);
+
+  // Upgrade undelivered -> idle + no matching objective in JSONL -> delivers once, becomes 'sent'
+  const resUndelivered = await adapter.startWork({
+    workId: workUndelivered,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Legacy undelivered objective",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:2",
+  });
+  assert.ok("status" in resUndelivered && resUndelivered.status === "rebound");
+  assert.deepEqual(
+    sentCalls.filter((c) => c[1] === "t1002"),
+    [["send", "t1002", "Legacy undelivered objective"]],
+  );
+
+  // 2. initial_send fails, then sendWork("followup") writes a different user message, then startWork rebinds -> still delivers objective!
+  const workFollowup = "work-followup-before-rebind";
+  const nameFollowup = herdrWorkTerminalName(workFollowup);
+  const sessionFollowup = herdrWorkSessionPath(stateDir, workFollowup);
+  let liveFollowup = false;
+  let failInitialSend = true;
+  const followupSends: string[][] = [];
+
+  const adapterFollowup = createHerdrWorkAdapter({
+    store: store2,
+    stateDir,
+    hcExec: async (args) => {
+      if (args[0] === "ls") {
+        return JSON.stringify({
+          terminals: liveFollowup
+            ? [{ address: "t1003", state: "live", name: nameFollowup, cwd: repoPath, status: "idle" }]
+            : [],
+        });
+      }
+      if (args[0] === "run") {
+        liveFollowup = true;
+        return JSON.stringify({ address: "t1003" });
+      }
+      if (args[0] === "send") {
+        if (failInitialSend && args[2] === "Primary objective") {
+          throw new Error("initial_send_failed");
+        }
+        followupSends.push(args);
+        if (args[2] === "followup") {
+          writeFileSync(
+            sessionFollowup,
+            `${JSON.stringify({ type: "message", id: "f-1", message: { role: "user", content: [{ type: "text", text: "followup" }] } })}\n`,
+            "utf8",
+          );
+        }
+        return JSON.stringify({ ok: true });
+      }
+      throw new Error(`unexpected hc args: ${args.join(" ")}`);
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      adapterFollowup.startWork({
+        workId: workFollowup,
+        repository: "nantas/discord-bot",
+        target: "issue:119",
+        repoPath,
+        objective: "Primary objective",
+        discordScopeId: "scope:1",
+        anchorTaskId: "task:3",
+      }),
+    /initial_send_failed/,
+  );
+
+  await adapterFollowup.sendWork({ workId: workFollowup, text: "followup" });
+  failInitialSend = false;
+
+  const reboundFollowup = await adapterFollowup.startWork({
+    workId: workFollowup,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Primary objective",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:3",
+  });
+  assert.ok("status" in reboundFollowup && reboundFollowup.status === "rebound");
+  assert.deepEqual(followupSends, [
+    ["send", "t1003", "followup"],
+    ["send", "t1003", "Primary objective"],
+  ]);
 });

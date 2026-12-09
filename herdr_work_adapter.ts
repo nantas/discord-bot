@@ -140,7 +140,10 @@ export function extractLatestAssistantTurn(sessionPath: string): AssistantTurn |
   return latest;
 }
 
-export function hasSessionMessageActivity(sessionPath: string): boolean {
+export function hasMatchingUserObjective(sessionPath: string, objective: string): boolean {
+  const targetObjective = objective.trim();
+  if (!targetObjective) return false;
+
   const stat = lstatSync(sessionPath, { throwIfNoEntry: false });
   if (!stat) return false;
   if (stat.isSymbolicLink() || !stat.isFile()) {
@@ -167,17 +170,20 @@ export function hasSessionMessageActivity(sessionPath: string): boolean {
     let messageObj: Record<string, unknown> | undefined;
     if (record.type === "message" && record.message && typeof record.message === "object") {
       messageObj = record.message as Record<string, unknown>;
-    } else if (record.role === "user" || record.role === "assistant") {
+    } else if (record.role === "user") {
       messageObj = record;
     }
 
-    if (messageObj && (messageObj.role === "user" || messageObj.role === "assistant")) {
+    if (!messageObj || messageObj.role !== "user") continue;
+    if (extractTextFromContent(messageObj.content) === targetObjective) {
       return true;
     }
   }
 
   return false;
 }
+
+export type InitialSendState = "pending" | "unknown" | "sent";
 
 export function ensureHerdrWorkHandlesSchema(db: DatabaseSync): void {
   db.exec(`
@@ -195,8 +201,7 @@ export function ensureHerdrWorkHandlesSchema(db: DatabaseSync): void {
   `);
   const cols = db.prepare(`PRAGMA table_info(herdr_work_handles)`).all() as { name?: unknown }[];
   if (!cols.some((c) => c.name === "initial_send_state")) {
-    db.exec(`ALTER TABLE herdr_work_handles ADD COLUMN initial_send_state TEXT NOT NULL DEFAULT 'pending'`);
-    db.exec(`UPDATE herdr_work_handles SET initial_send_state = 'sent' WHERE address IS NOT NULL`);
+    db.exec(`ALTER TABLE herdr_work_handles ADD COLUMN initial_send_state TEXT NOT NULL DEFAULT 'unknown'`);
   }
 }
 
@@ -206,10 +211,16 @@ interface HerdrWorkHandleRow {
   address: LocalTerminalAddress | null;
   sessionPath: string;
   repoPath: string;
-  initialSendState: "pending" | "sent";
+  initialSendState: InitialSendState;
   lastDeliveredEntryId: string | null;
   lastBlockedEntryId: string | null;
   updatedAt: number;
+}
+
+function parseInitialSendState(value: unknown): InitialSendState {
+  if (value === "sent") return "sent";
+  if (value === "unknown") return "unknown";
+  return "pending";
 }
 
 function readHandle(db: DatabaseSync, workId: string): HerdrWorkHandleRow | undefined {
@@ -226,7 +237,7 @@ function readHandle(db: DatabaseSync, workId: string): HerdrWorkHandleRow | unde
     address: rawAddress && isLocalTerminalAddress(rawAddress) ? rawAddress : null,
     sessionPath: String(row.session_path),
     repoPath: String(row.repo_path),
-    initialSendState: row.initial_send_state === "sent" ? "sent" : "pending",
+    initialSendState: parseInitialSendState(row.initial_send_state),
     lastDeliveredEntryId: row.last_delivered_entry_id === null ? null : String(row.last_delivered_entry_id),
     lastBlockedEntryId: row.last_blocked_entry_id === null ? null : String(row.last_blocked_entry_id),
     updatedAt: Number(row.updated_at),
@@ -241,7 +252,7 @@ function upsertHandle(
     address: LocalTerminalAddress | null;
     sessionPath: string;
     repoPath: string;
-    initialSendState?: "pending" | "sent";
+    initialSendState?: InitialSendState;
     updatedAt: number;
   },
 ): void {
@@ -505,12 +516,9 @@ export function createHerdrWorkAdapter(deps: HerdrWorkAdapterDeps): HerdrWorkAda
         if (bound && bound.state === "live") {
           const boundSessionPath = existingHandle?.sessionPath ?? sessionPath;
           const effectiveRepoPath = existingHandle?.repoPath ?? input.repoPath;
-          const alreadySent = existingHandle?.initialSendState === "sent";
-          const terminalActive =
-            bound.status === "working"
-            || (typeof bound.turn === "number" && bound.turn > 0)
-            || hasSessionMessageActivity(boundSessionPath);
-          if (alreadySent || input.objective.length === 0 || terminalActive) {
+          const state = existingHandle?.initialSendState ?? "pending";
+
+          if (state === "sent" || input.objective.trim().length === 0) {
             upsertHandle(db, {
               workId: input.workId,
               terminalName,
@@ -529,13 +537,51 @@ export function createHerdrWorkAdapter(deps: HerdrWorkAdapterDeps): HerdrWorkAda
             };
           }
 
+          if (hasMatchingUserObjective(boundSessionPath, input.objective)) {
+            upsertHandle(db, {
+              workId: input.workId,
+              terminalName,
+              address: bound.address,
+              sessionPath: boundSessionPath,
+              repoPath: effectiveRepoPath,
+              initialSendState: "sent",
+              updatedAt: now(),
+            });
+            return {
+              status: "rebound",
+              workId: input.workId,
+              address: bound.address,
+              terminalName,
+              sessionPath: boundSessionPath,
+            };
+          }
+
+          if (state === "unknown" && bound.status === "working") {
+            upsertHandle(db, {
+              workId: input.workId,
+              terminalName,
+              address: bound.address,
+              sessionPath: boundSessionPath,
+              repoPath: effectiveRepoPath,
+              initialSendState: "unknown",
+              updatedAt: now(),
+            });
+            return {
+              status: "rebound",
+              workId: input.workId,
+              address: bound.address,
+              terminalName,
+              sessionPath: boundSessionPath,
+            };
+          }
+
           upsertHandle(db, {
             workId: input.workId,
             terminalName,
             address: bound.address,
             sessionPath: boundSessionPath,
             repoPath: effectiveRepoPath,
-            initialSendState: "pending",
+            initialSendState: "unknown",
             updatedAt: now(),
           });
           await deps.hcExec(["send", bound.address, input.objective]);
@@ -561,17 +607,21 @@ export function createHerdrWorkAdapter(deps: HerdrWorkAdapterDeps): HerdrWorkAda
           sessionPath: effectiveSessionPath,
         });
 
+        const hasObjective = input.objective.trim().length > 0;
         upsertHandle(db, {
           workId: input.workId,
           terminalName,
           address,
           sessionPath: effectiveSessionPath,
           repoPath: input.repoPath,
-          initialSendState: input.objective.length > 0 ? "pending" : "sent",
+          initialSendState: hasObjective ? "pending" : "sent",
           updatedAt: now(),
         });
 
-        if (input.objective.length > 0) {
+        if (hasObjective) {
+          db.prepare(
+            `UPDATE herdr_work_handles SET initial_send_state = 'unknown', updated_at = ? WHERE work_id = ?`,
+          ).run(now(), input.workId);
           await deps.hcExec(["send", address, input.objective]);
           db.prepare(
             `UPDATE herdr_work_handles SET initial_send_state = 'sent', updated_at = ? WHERE work_id = ?`,
