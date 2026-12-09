@@ -351,6 +351,7 @@ export function writeWorkflowFileAtomic(target: string, workflow: unknown) {
   if (!isWorkflowConfigV2(text)) throw new Error("workflow_invalid");
   parseWorkflowConfigV2(text, "实例工作流");
   const directory = dirname(target);
+  if (!assertPlainDirectory(directory, "workflow_path_invalid")) throw new Error("workflow_path_invalid");
   const existing = lstatSync(target, { throwIfNoEntry: false });
   if (existing && (existing.isSymbolicLink() || !existing.isFile())) throw new Error("workflow_path_invalid");
   const temp = join(directory, `.${basename(target)}.${randomUUID()}.tmp`);

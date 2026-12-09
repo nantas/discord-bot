@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isRepositoryName, readNativeConfig, type AnyWorkflow, type NativeConfig, type WorkflowV2 } from "./native_config.ts";
 import {
@@ -125,13 +125,25 @@ export function assertAuthorizedOperator(config: NativeConfig, actor: SelfOpsAct
   }
 }
 
+// One write queue per canonical instance path, shared by every operator object that targets the
+// same instance, so a slow consumer can never let a later write interleave with an earlier rollback.
+const instanceQueues = new Map<string, Promise<unknown>>();
+
+function queueKey(instancePath: string) {
+  try {
+    return realpathSync.native(resolve(instancePath));
+  } catch {
+    return resolve(instancePath);
+  }
+}
+
 export function createOperatorSelfOps(deps: OperatorSelfOpsDeps) {
-  // Every mutation, reload and rollback runs one at a time, so a slow consumer can never let a
-  // later write interleave with an earlier rollback.
-  let tail: Promise<unknown> = Promise.resolve();
   function exclusive<T>(task: () => Promise<T>): Promise<T> {
-    const run = tail.then(task, task);
-    tail = run.catch(() => {});
+    const key = queueKey(deps.instancePath);
+    const run = (instanceQueues.get(key) ?? Promise.resolve()).then(task, task);
+    const settled = run.catch(() => {});
+    instanceQueues.set(key, settled);
+    void settled.then(() => { if (instanceQueues.get(key) === settled) instanceQueues.delete(key); });
     return run;
   }
   function discover(includeDisabled?: boolean) {
@@ -193,16 +205,18 @@ export function createOperatorSelfOps(deps: OperatorSelfOpsDeps) {
     const instanceDir = dirname(deps.instancePath);
     const canonicalInstanceDir = canonicalDirectory(instanceDir);
     if (canonicalInstanceDir === undefined) throw new Error("instance_dir_invalid");
+    const workflowsDir = join(canonicalInstanceDir, "workflows");
+    assertWorkflowDirectory(workflowsDir);
     const repository = workflow.repository.toLowerCase();
     // The instance layer may already define this repository under an operator-chosen file name. Two
-    // files for one repository in a layer conflict, so the existing file is updated in place.
-    const target = existingWorkflowFile(join(canonicalInstanceDir, "workflows"), repository)
-      ?? join(canonicalInstanceDir, "workflows", `${workflowSlug(repository)}.json`);
+    // files for one repository in a layer conflict, so the file the running configuration actually
+    // loaded for it is updated in place. Discovery mode loads every file in the directory, and an
+    // explicit `workflowConfigs` list is the only other source, so no directory scan is needed.
+    const target = loadedWorkflowFile(config.instance.workflowConfigs, workflowsDir, repository)
+      ?? join(workflowsDir, `${workflowSlug(repository)}.json`);
     const link = lstatSync(target, { throwIfNoEntry: false });
     const previous = link?.isFile() ? readFileSync(target, "utf8") : undefined;
-    if (previous === undefined) {
-      mkdirSync(join(canonicalInstanceDir, "workflows"), { mode: 0o700, recursive: true });
-    }
+    if (previous === undefined) mkdirSync(workflowsDir, { mode: 0o700, recursive: true });
     const written = writeWorkflowFileAtomic(target, workflow);
     try {
       const next = readNativeConfig(deps.instancePath, { builtinConfigDir: deps.builtinConfigDir });
@@ -210,8 +224,10 @@ export function createOperatorSelfOps(deps: OperatorSelfOpsDeps) {
       // An instance that lists `workflowConfigs` explicitly never discovers a new file by
       // convention; a write that the running configuration did not pick up is not a success.
       const canonicalWritten = realpathSync.native(written);
+      // JSON normalization drops optional fields that were passed as explicit `undefined`.
+      const expected = JSON.parse(JSON.stringify({ ...workflow, repository, repoRoot: root }));
       if (!next.instance.workflowConfigs.includes(canonicalWritten) || !loaded
-        || !isDeepStrictEqual(omitRevision(loaded), { ...workflow, repository, repoRoot: root })) {
+        || !isDeepStrictEqual(JSON.parse(JSON.stringify(omitRevision(loaded))), expected)) {
         throw new Error("workflow_override_not_loaded");
       }
       await deps.onReloadConfig?.(next);
@@ -232,18 +248,23 @@ function omitRevision({ configRevision, ...workflow }: WorkflowV2 & { configRevi
   return workflow;
 }
 
-/** The plain regular workflow file in `directory` that already defines `repository`, if any. */
-function existingWorkflowFile(directory: string, repository: string) {
-  let names: string[];
-  try {
-    names = readdirSync(directory).filter((name) => name.endsWith(".json")).sort();
-  } catch {
-    return undefined;
-  }
-  for (const name of names) {
-    const path = join(directory, name);
-    const stat = lstatSync(path, { throwIfNoEntry: false });
-    if (!stat?.isFile()) continue;
+/** Refuses a linked or non-directory `workflows/` layer before anything enumerates or writes it. */
+function assertWorkflowDirectory(directory: string) {
+  const stat = lstatSync(directory, { throwIfNoEntry: false });
+  if (stat && (stat.isSymbolicLink() || !stat.isDirectory())) throw new Error("workflow_path_invalid");
+}
+
+const settingsFile = /^settings.*\.json$/;
+
+/**
+ * The loaded workflow file under `directory` (a plain regular file, never `settings*.json`) that
+ * defines `repository`. Only files the running configuration actually loaded are considered, so an
+ * inactive sibling never wins over the effective one.
+ */
+function loadedWorkflowFile(loaded: readonly string[], directory: string, repository: string) {
+  for (const path of loaded) {
+    if (dirname(path) !== directory || settingsFile.test(basename(path))) continue;
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) continue;
     try {
       const parsed = JSON.parse(readFileSync(path, "utf8")) as { repository?: unknown };
       if (typeof parsed?.repository === "string" && parsed.repository.toLowerCase() === repository) return path;

@@ -456,3 +456,95 @@ test("restores the previous override atomically and reports a rollback that cann
   }
   assert.deepEqual(readdirSync(workflowsDir).filter((name) => !name.includes(".tmp")), ["owner__gamma.json", "owner__gamma.json.rollback"]);
 });
+
+test("shares one write queue between operator objects that target the same instance", async context => {
+  const f = fixture(context);
+  let calls = 0;
+  const events: string[] = [];
+  const reload = async () => {
+    const call = ++calls;
+    events.push(`start-${call}`);
+    await new Promise((resolve) => setTimeout(resolve, call === 1 ? 40 : 5));
+    events.push(`end-${call}`);
+    if (call === 1) throw new Error("first_reload_rejected");
+  };
+  const first = f.selfOps({ operatorGroup: "operators", onReloadConfig: reload });
+  const second = f.selfOps({ operatorGroup: "operators", onReloadConfig: reload });
+  const target = join(f.instanceDir, "workflows", "owner__gamma.json");
+  const later = f.workflow("owner/gamma", f.gamma, "project", { baseBranch: "dev" });
+
+  const results = await Promise.allSettled([
+    first.ops.upsertWorkflow({ actor: operator, workflow: f.workflow("owner/gamma", f.gamma) }),
+    second.ops.upsertWorkflow({ actor: operator, workflow: later }),
+  ]);
+  assert.deepEqual(results.map((result) => result.status), ["rejected", "fulfilled"]);
+  assert.deepEqual(events, ["start-1", "end-1", "start-2", "end-2"], "the queue is shared, not per object");
+  assert.deepEqual(JSON.parse(readFileSync(target, "utf8")), later);
+  assert.equal(second.config().v2Workflows!.get("owner/gamma")?.baseBranch, "dev");
+  assert.deepEqual(readdirSync(join(f.instanceDir, "workflows")), ["owner__gamma.json"]);
+});
+
+test("refuses a linked or non-directory workflows layer before enumerating or writing it", async context => {
+  const f = fixture(context);
+  const { ops } = f.selfOps({ operatorGroup: "operators" });
+  const real = join(f.base, "elsewhere", "workflows");
+  mkdirSync(real, { recursive: true });
+  symlinkSync(real, join(f.instanceDir, "workflows"));
+  await assert.rejects(ops.upsertWorkflow({ actor: operator, workflow: f.workflow("owner/gamma", f.gamma) }), /^Error: workflow_path_invalid$/);
+  assert.deepEqual(readdirSync(real), [], "nothing is written through the link");
+  rmSync(join(f.instanceDir, "workflows"));
+
+  writeFileSync(join(f.instanceDir, "workflows"), "not a directory");
+  try {
+    await assert.rejects(ops.upsertWorkflow({ actor: operator, workflow: f.workflow("owner/gamma", f.gamma) }), /^Error: workflow_path_invalid$/);
+    assert.equal(readFileSync(join(f.instanceDir, "workflows"), "utf8"), "not a directory");
+  } finally {
+    rmSync(join(f.instanceDir, "workflows"));
+  }
+});
+
+test("never targets settings*.json inside the workflows directory", async context => {
+  const f = fixture(context);
+  const shadow = join(f.instanceDir, "workflows", "settings.shadow.json");
+  f.writeJson(shadow, f.workflow("owner/gamma", f.gamma));
+  f.instance.workflowConfigs = [join(f.builtinConfigDir, "workflows", "alpha.json")];
+  f.save();
+  const { ops, config } = f.selfOps({ operatorGroup: "operators" });
+  const before = readFileSync(shadow, "utf8");
+
+  // The unloaded settings file is not matched; the slug path is written, found unloaded, and removed.
+  await assert.rejects(ops.upsertWorkflow({ actor: operator, workflow: f.workflow("owner/gamma", f.gamma) }), /^Error: workflow_override_not_loaded$/);
+  assert.equal(readFileSync(shadow, "utf8"), before);
+  assert.deepEqual(readdirSync(join(f.instanceDir, "workflows")), ["settings.shadow.json"]);
+  assert.deepEqual([...config().v2Workflows!.keys()], ["owner/alpha"]);
+});
+
+test("explicit workflow lists update the loaded file, not an inactive sibling with the same repository", async context => {
+  const f = fixture(context);
+  const active = join(f.instanceDir, "workflows", "active.json");
+  const inactive = join(f.instanceDir, "workflows", "000-inactive.json");
+  f.writeJson(inactive, f.workflow("owner/gamma", f.gamma, "project", { baseBranch: "stale" }));
+  f.writeJson(active, f.workflow("owner/gamma", f.gamma));
+  f.instance.workflowConfigs = [join(f.builtinConfigDir, "workflows", "alpha.json"), active];
+  f.save();
+  const { ops, config } = f.selfOps({ operatorGroup: "operators" });
+  const inactiveBefore = readFileSync(inactive, "utf8");
+
+  const result = await ops.upsertWorkflow({ actor: operator, workflow: f.workflow("owner/gamma", f.gamma, "project", { baseBranch: "dev" }) });
+  assert.equal(result.path, realpathSync(active));
+  assert.equal(JSON.parse(readFileSync(active, "utf8")).baseBranch, "dev");
+  assert.equal(readFileSync(inactive, "utf8"), inactiveBefore);
+  assert.equal(config().v2Workflows!.get("owner/gamma")?.baseBranch, "dev");
+  assert.deepEqual(readdirSync(join(f.instanceDir, "workflows")), ["000-inactive.json", "active.json"]);
+});
+
+test("treats optional fields passed as explicit undefined like omitted fields", async context => {
+  const f = fixture(context);
+  const { ops, config } = f.selfOps({ operatorGroup: "operators" });
+  const workflow = f.workflow("owner/gamma", f.gamma, "project", { baseBranch: undefined, stageSource: undefined });
+  const result = await ops.upsertWorkflow({ actor: operator, workflow });
+  assert.equal(result.config.v2Workflows!.get("owner/gamma")?.baseBranch, undefined);
+  assert.equal(config().v2Workflows!.get("owner/gamma")?.baseBranch, undefined);
+  assert.deepEqual(JSON.parse(readFileSync(result.path, "utf8")), { version: 2, repository: "owner/gamma", repoRoot: f.gamma, discordChannel: "project",
+    approval: workflow.approval, serviceIdentity: workflow.serviceIdentity, routing: workflow.routing });
+});
