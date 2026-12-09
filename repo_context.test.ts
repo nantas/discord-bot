@@ -172,8 +172,8 @@ test("unrelated dead or non-directory registry entries are skipped while missing
     writeFileSync(notADir, "not a directory\n");
     const registry = writeRegistry(scratch, {
       alpha: repo,
-      dead: deadRepo,
-      fileEntry: notADir,
+      "secret-alias-dead": deadRepo,
+      "secret-alias-file": notADir,
     });
     const warnings: string[] = [];
     const read = readRepoInstructionContext({
@@ -185,8 +185,13 @@ test("unrelated dead or non-directory registry entries are skipped while missing
     });
     assert.equal(read.agentsText, "alpha ok\n");
     assert.equal(warnings.length, 2);
-    assert.ok(warnings.some((w) => w.includes("dead")));
-    assert.ok(warnings.some((w) => w.includes("fileEntry")));
+    assert.ok(warnings.some((w) => w.includes("#2") && w.includes("missing_or_unreadable")));
+    assert.ok(warnings.some((w) => w.includes("#3") && w.includes("not_a_directory")));
+    for (const w of warnings) {
+      assert.equal(w.includes("secret-alias"), false);
+      assert.equal(w.includes(deadRepo), false);
+      assert.equal(w.includes(notADir), false);
+    }
 
     assert.throws(() => readRepoInstructionContext({
       repository: "fixture/alpha",

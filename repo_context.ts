@@ -167,7 +167,9 @@ function parseRegistry(text: string, onWarning?: (message: string) => void) {
   const repos = (parsed as { repos: unknown }).repos;
   if (!repos || typeof repos !== "object" || Array.isArray(repos)) throw new Error("registry_invalid");
   const paths = new Set<string>();
+  let index = 0;
   for (const [id, value] of Object.entries(repos)) {
+    index += 1;
     if (!isRegistryId(id) || !value || typeof value !== "object" || Array.isArray(value)) throw new Error("registry_invalid");
     const keys = Object.keys(value);
     if (keys.length !== 1 || keys[0] !== "path") throw new Error("registry_invalid");
@@ -179,11 +181,11 @@ function parseRegistry(text: string, onWarning?: (message: string) => void) {
       canonical = realpathSync.native(repoPath);
       isDir = statSync(canonical).isDirectory();
     } catch {
-      onWarning?.(`Skipping missing or unreadable repo_registry entry: ${id}`);
+      onWarning?.(`Skipping repo_registry entry #${index}: missing_or_unreadable`);
       continue;
     }
     if (!isDir) {
-      onWarning?.(`Skipping non-directory repo_registry entry: ${id}`);
+      onWarning?.(`Skipping repo_registry entry #${index}: not_a_directory`);
       continue;
     }
     if (paths.has(canonical)) throw new Error("registry_invalid");

@@ -475,6 +475,7 @@ test("createDiscordWorkResultPort posts with enforce_nonce, redacts secrets, and
   });
 
   const effectId = "e".repeat(64);
+  const endMarker = `r:${"e".repeat(16)}:end`;
   const receipt = await port.onReportWorkResult({
     work,
     effectId,
@@ -483,9 +484,9 @@ test("createDiscordWorkResultPort posts with enforce_nonce, redacts secrets, and
   assert.equal(receipt, "msg-1");
   assert.equal(posted.length, 1);
   assert.equal(posted[0].body.enforce_nonce, true);
-  assert.equal(posted[0].body.nonce, `r:${"e".repeat(22)}`);
+  assert.equal(posted[0].body.nonce, endMarker);
   assert.ok(!posted[0].body.content.includes("super-secret-token"));
-  assert.ok(posted[0].body.content.endsWith(`-# r:${"e".repeat(22)}`));
+  assert.ok(posted[0].body.content.endsWith(`-# ${endMarker}`));
 
   const found = await port.reconcileWorkResult({
     effectId,
@@ -498,7 +499,7 @@ test("createDiscordWorkResultPort posts with enforce_nonce, redacts secrets, and
   });
   assert.deepEqual(found, { status: "found", remoteReceipt: "msg-1" });
 
-  const absent = await port.reconcileWorkResult({
+  const missing = await port.reconcileWorkResult({
     effectId: "f".repeat(64),
     workId: work.workId,
     intent: "result_report",
@@ -507,5 +508,77 @@ test("createDiscordWorkResultPort posts with enforce_nonce, redacts secrets, and
     remoteReceipt: null,
     settlement: "unknown",
   });
-  assert.deepEqual(absent, { status: "absent" });
+  assert.deepEqual(missing, { status: "unknown" });
+
+  // Regression 1: secrets() returning undefined must fail closed to [REDACTED]
+  const redactedPosts: string[] = [];
+  const failClosedPort = createDiscordWorkResultPort({
+    store,
+    secrets: () => undefined,
+    async postMessage(_channelId, body) {
+      redactedPosts.push(body.content);
+      return "msg-redacted";
+    },
+    async findMessage() {
+      return undefined;
+    },
+  });
+  await failClosedPort.onReportWorkResult({
+    work,
+    effectId: "a".repeat(64),
+    summary: "Sensitive plaintext that must never leak",
+  });
+  assert.equal(redactedPosts.length, 1);
+  assert.ok(!redactedPosts[0].includes("Sensitive plaintext"));
+  assert.ok(redactedPosts[0].startsWith("[REDACTED]\n-# "));
+
+  // Regression 2: multi-segment send where segment 2 fails must reconcile as unknown (not receipt), and replay must not re-send segment 1
+  const multiPosted: Array<{ content: string; nonce: string }> = [];
+  let failSecond = true;
+  const multiPort = createDiscordWorkResultPort({
+    store,
+    secrets: () => [],
+    async postMessage(_channelId, body) {
+      if (multiPosted.length === 1 && failSecond) {
+        throw new Error("discord_500_on_second_segment");
+      }
+      multiPosted.push({ content: body.content, nonce: body.nonce });
+      return `multi-${multiPosted.length}`;
+    },
+    async findMessage(_channelId, marker) {
+      const idx = multiPosted.findIndex((p) => p.content.endsWith(marker));
+      return idx >= 0 ? `multi-${idx + 1}` : undefined;
+    },
+  });
+  const longSummary = `${"alpha ".repeat(200)}\n\n${"beta ".repeat(200)}`;
+  const multiEffectId = "b".repeat(64);
+  await assert.rejects(() => multiPort.onReportWorkResult({ work, effectId: multiEffectId, summary: longSummary }), /discord_500_on_second_segment/);
+  assert.equal(multiPosted.length, 1);
+  const partialReconcile = await multiPort.reconcileWorkResult({
+    effectId: multiEffectId,
+    workId: work.workId,
+    intent: "result_report",
+    canonicalPayloadSummary: "{}",
+    approvalRef: null,
+    remoteReceipt: null,
+    settlement: "unknown",
+  });
+  assert.deepEqual(partialReconcile, { status: "unknown" });
+
+  // Retry succeeds and sends only segment 2 without duplicating segment 1
+  failSecond = false;
+  const completedReceipt = await multiPort.onReportWorkResult({ work, effectId: multiEffectId, summary: longSummary });
+  assert.equal(completedReceipt, "multi-2");
+  assert.equal(multiPosted.length, 2);
+  assert.ok(multiPosted[1].content.endsWith(`-# r:${"b".repeat(16)}:end`));
+  const completedReconcile = await multiPort.reconcileWorkResult({
+    effectId: multiEffectId,
+    workId: work.workId,
+    intent: "result_report",
+    canonicalPayloadSummary: "{}",
+    approvalRef: null,
+    remoteReceipt: null,
+    settlement: "unknown",
+  });
+  assert.deepEqual(completedReconcile, { status: "found", remoteReceipt: "multi-2" });
 });

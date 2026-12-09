@@ -20,7 +20,9 @@ import {
   createRegistry,
   defineExtension,
   defineTool,
+  GenerationTask,
   Harness,
+  hook,
   ToolResultEntry,
   type ModelRef,
 } from "@earendil-works/pi-durable";
@@ -1565,4 +1567,113 @@ test("child completion hook triggers reportWorkResult idempotently and suppresse
   await sub3.wait(BACKGROUND_CONTEXT);
   await harness.waitForIdle(BACKGROUND_CONTEXT);
   assert.equal(pushed.length, 1);
+});
+
+test("concurrent stopWork and GenerationTask.afterRun do not deadlock and suppress late result push", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "w2-stop-race-"));
+  mkdirSync(dir, { recursive: true });
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test-consumer");
+  const store = new DurableStore(eventStore, { leaseMs: 60_000, maxConcurrent: 2 });
+  const storage = await openNodeSqliteStorage(join(dir, "harness.sqlite3"));
+
+  const models = createModels();
+  const faux = fauxProvider({ models: [{ id: "faux-model" }] });
+  models.setProvider(faux.provider);
+  faux.setResponses([fauxAssistantMessage([fauxText("Raced result text.")])]);
+  const registry = createRegistry();
+
+  const inAfterRun = Promise.withResolvers<void>();
+  const allowAfterRunContinue = Promise.withResolvers<void>();
+  const pauseExt = defineExtension({
+    name: "test.pause-after-run",
+    tools: [],
+    hooks: [hook(GenerationTask, {
+      async afterRun() {
+        inAfterRun.resolve();
+        await allowAfterRunContinue.promise;
+        return undefined;
+      },
+    })],
+  });
+
+  let pushedCount = 0;
+  let harness!: Harness;
+  const host = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "service-bot[bot]", githubApp: "bot-app" },
+    github: {
+      read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } },
+      write: { async write() { return "unused"; } },
+    },
+    worktrees: { async ensure() { return { path: dir }; } },
+    registryContext: async (repository) => ({
+      repository,
+      localPath: dir,
+      agentsPath: join(dir, "AGENTS.md"),
+      promptPaths: [],
+    }),
+    presentGate: async () => {},
+    revalidateApplyChange: async () => ({ ok: true }),
+    onReportWorkResult: async () => {
+      pushedCount += 1;
+      return `msg-${pushedCount}`;
+    },
+  });
+
+  registry.install(host.scopeExtension());
+  registry.install(pauseExt);
+  registry.install(host.childExtension("read"));
+  registry.install(host.childExtension("write"));
+  harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  harness.resume();
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  const root = await harness.root(BACKGROUND_CONTEXT);
+  const childId = await root.commit(async (tx) => {
+    const c = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    await configure(tx, c.id, {
+      model: MODEL_REF,
+      instructions: "child",
+      extensions: [pauseExt, host.childExtension("read")],
+      tools: host.childTools("read"),
+    });
+    return c.id;
+  }, BACKGROUND_CONTEXT);
+
+  const wId = workKey("owner/repo", "issue#202", "stop race");
+  store.registerWorkIndex({
+    workId: wId,
+    repository: "owner/repo",
+    target: "issue#202",
+    anchorTaskId: "t-202",
+    childConversationId: String(childId),
+    discordScopeId: "channel:202",
+  });
+
+  const conv = (await harness.conversation(childId, BACKGROUND_CONTEXT))!;
+  await conv.submit({ type: "input", requestId: "req-race", content: "go", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+
+  // Wait until GenerationTask.afterRun is actively in flight
+  await inAfterRun.promise;
+
+  // Start stopWork concurrently while afterRun is running, then release pauseExt
+  const stopPromise = host.stopWork({ workId: wId, disposition: "stopped", reason: "concurrent-stop" }, BACKGROUND_CONTEXT);
+  await delay(25);
+  allowAfterRunContinue.resolve();
+
+  const stopOutcome = await Promise.race([
+    stopPromise,
+    delay(5_000).then(() => { throw new Error("stopWork deadlocked with afterRun"); }),
+  ]);
+  assert.equal(stopOutcome.outcome, "committed_terminal");
+  assert.equal(stopOutcome.disposition, "stopped");
+
+  await harness.waitForIdle(BACKGROUND_CONTEXT);
+  assert.equal(store.getWorkIndex(wId)?.disposition, "stopped");
+  assert.equal(pushedCount, 0);
 });

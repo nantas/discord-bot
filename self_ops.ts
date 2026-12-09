@@ -453,31 +453,33 @@ export function createDiscordWorkResultPort(deps: {
     async onReportWorkResult({ work, effectId, summary }) {
       const channelId = work.discordScopeId.match(/^channel:([1-9][0-9]*)$/)?.[1];
       if (!channelId) throw new Error("v2_result_channel_unavailable");
-      const knownSecrets = deps.secrets() ?? [];
+      const knownSecrets = deps.secrets();
       const cleaned = redactSecretText(redactInlineLocalPaths(summary), knownSecrets).trim();
       const segments = splitDiscordReply(cleaned || "任务已完成。");
-      const primaryMarker = `r:${effectId.slice(0, 22)}`;
-      let firstMessageId = "";
+      const endMarker = `r:${effectId.slice(0, 16)}:end`;
+      const since = now() - 86_400_000;
+      let lastMessageId = "";
       for (let i = 0; i < segments.length; i += 1) {
-        const marker = i === 0 ? primaryMarker : `r:${effectId.slice(0, 20)}:${i}`;
-        const messageId = await deps.postMessage(channelId, {
+        const marker = i === segments.length - 1 ? endMarker : `r:${effectId.slice(0, 16)}:${i}`;
+        const existing = await deps.findMessage(channelId, marker, since).catch(() => undefined);
+        const messageId = existing ?? await deps.postMessage(channelId, {
           content: `${segments[i]}\n-# ${marker}`,
           nonce: marker,
           enforce_nonce: true,
           allowed_mentions: { parse: [] },
         });
-        if (i === 0) firstMessageId = messageId;
+        lastMessageId = messageId;
       }
-      return firstMessageId;
+      return lastMessageId;
     },
     async reconcileWorkResult(effect) {
       const work = deps.store.getWorkIndex(effect.workId);
       const channelId = work?.discordScopeId.match(/^channel:([1-9][0-9]*)$/)?.[1];
       if (!channelId) return { status: "unknown" };
-      const marker = `r:${effect.effectId.slice(0, 22)}`;
+      const endMarker = `r:${effect.effectId.slice(0, 16)}:end`;
       try {
-        const found = await deps.findMessage(channelId, marker, now() - 86_400_000);
-        return found ? { status: "found", remoteReceipt: found } : { status: "absent" };
+        const found = await deps.findMessage(channelId, endMarker, now() - 86_400_000);
+        return found ? { status: "found", remoteReceipt: found } : { status: "unknown" };
       } catch {
         return { status: "unknown" };
       }
