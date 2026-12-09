@@ -283,6 +283,35 @@ createRequire(import.meta.url)("typescript");
   ]);
 });
 
+test("production dependency graph rejects computed and missing runtime specifiers", t => {
+  const { root, write } = productionFixture(t);
+  write("discord_bot.ts", 'import "./loader.cjs";\nconst pkg = "typescript";\nawait import(pkg);');
+  write("loader.cjs", 'const mod = "typescript";\nrequire(mod);\nrequire();');
+  assert.deepEqual(checkProductionDependencyGraph(root), ["discord_bot.ts:3", "loader.cjs:2", "loader.cjs:3"].map(location =>
+    `${location}: Production dynamic import/require must use a static string literal specifier so the production dependency graph can be verified.`));
+});
+
+test("production dependency graph uses Node extension resolution for CommonJS relative imports", t => {
+  const { root, write } = productionFixture(t);
+  const external = fixtureRepo(t);
+  external.write("outside.js", "");
+  symlinkSync(join(external.root, "outside.js"), join(root, "outside.js"));
+  write("discord_bot.ts", 'import "./loader.cjs";');
+  write("loader.cjs", 'require("./helper");');
+  write("helper.js", 'require("node:fs");');
+  assert.deepEqual(checkProductionDependencyGraph(root), []);
+
+  write("helper.js", 'require("discord.js");\nrequire("typescript");');
+  write("loader.cjs", 'require("./helper");\nrequire("./missing");\nrequire("./outside");');
+  write("web/server.ts", 'import "../helper";');
+  assert.deepEqual(checkProductionDependencyGraph(root), [
+    'web/server.ts:1: Cannot resolve relative production import "../helper" to a file inside the repository.',
+    'loader.cjs:2: Cannot resolve relative production import "./missing" to a file inside the repository.',
+    'loader.cjs:3: Cannot resolve relative production import "./outside" to a file inside the repository.',
+    nonRuntimeTypeScript("helper.js:2"),
+  ]);
+});
+
 test("production dependency graph rejects missing files and symlinks outside the checkout", t => {
   const { root, write } = productionFixture(t);
   const external = fixtureRepo(t);

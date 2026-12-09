@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { createModels } from "@earendil-works/pi-ai/models";
 import test, { type TestContext } from "node:test";
 import { DurableStore } from "./durable_store.ts";
@@ -1573,14 +1574,9 @@ test("explicit rollback kickstarts a stopped LaunchAgent and verifies the restor
 
 test("archived CLI imports without node_modules and enforces rollout arguments", context => {
   const root = temporary(context);
-  const source = join(root, "source");
   const archive = join(root, "cli.tar");
   const extracted = join(root, "extracted");
-  copyStandaloneCliFiles(source);
-  git(source, "init", "-q");
-  git(source, "add", "--", ...standaloneCliFiles);
-  git(source, "commit", "-qm", "Archive standalone CLI");
-  git(source, "archive", "--output=" + archive, "HEAD");
+  git(dirname(fileURLToPath(import.meta.url)), "archive", "--output=" + archive, "HEAD");
   mkdirSync(extracted);
   execFileSync("tar", ["-xf", archive, "-C", extracted]);
   for (let directory = realpathSync(extracted); ; directory = dirname(directory)) {

@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { isBuiltin } from "node:module";
+import { createRequire, isBuiltin } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import MarkdownIt from "markdown-it";
@@ -221,27 +221,37 @@ function readInvariantFile(repoRoot: string, path: string, errors: string[]): st
   }
 }
 
-function runtimeModuleSpecifier(node: ts.Node, staticOnly: boolean): ts.Expression | undefined {
+type RuntimeModuleReference = { kind: "import" | "require"; argument: ts.Expression | undefined };
+
+function runtimeModuleReference(node: ts.Node, staticOnly: boolean): RuntimeModuleReference | undefined {
   // Node 24 strips inline type specifiers but still loads the module through the empty declaration.
   // Use import type or export type to erase the whole declaration.
-  if (ts.isImportDeclaration(node)) return node.importClause?.isTypeOnly ? undefined : node.moduleSpecifier;
-  if (ts.isExportDeclaration(node)) return node.isTypeOnly ? undefined : node.moduleSpecifier;
+  if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
+    return { kind: "import", argument: node.moduleSpecifier };
+  }
+  if (ts.isExportDeclaration(node) && !node.isTypeOnly && node.moduleSpecifier) {
+    return { kind: "import", argument: node.moduleSpecifier };
+  }
   if (staticOnly || !ts.isCallExpression(node)) return;
   const callee = node.expression;
+  if (callee.kind === ts.SyntaxKind.ImportKeyword) return { kind: "import", argument: node.arguments[0] };
   // createRequire takes a base filename. The function it returns loads the module.
-  if (callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === "require") ||
+  if ((ts.isIdentifier(callee) && callee.text === "require") ||
     (ts.isCallExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "createRequire")) {
-    return node.arguments[0];
+    return { kind: "require", argument: node.arguments[0] };
   }
 }
 
-function resolveProductionImport(repoRoot: string, importer: string, specifier: string): string | undefined {
+function resolveProductionImport(repoRoot: string, importer: string, specifier: string, kind: RuntimeModuleReference["kind"]): string | undefined {
   try {
-    const target = fileURLToPath(new URL(specifier, pathToFileURL(importer)));
     const insideRepo = (path: string) => {
       const fromRoot = relative(repoRoot, path);
       return !isAbsolute(fromRoot) && fromRoot !== ".." && !fromRoot.startsWith(`..${sep}`);
     };
+    const lexicalPath = kind === "require" ? resolve(dirname(importer), specifier) :
+      fileURLToPath(new URL(specifier, pathToFileURL(importer)));
+    if (!insideRepo(lexicalPath)) return;
+    const target = kind === "require" ? createRequire(importer).resolve(specifier) : lexicalPath;
     if (!insideRepo(target)) return;
     const canonical = realpathSync(target);
     if (insideRepo(canonical) && statSync(canonical).isFile()) return canonical;
@@ -270,25 +280,31 @@ export function checkProductionDependencyGraph(repoRoot: string): string[] {
       const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
 
       function visit(node: ts.Node) {
-        const argument = runtimeModuleSpecifier(node, staticOnly);
-        if (argument && ts.isStringLiteralLike(argument)) {
-          const specifier = argument.text;
-          const { line } = file.getLineAndCharacterOfPosition(node.getStart(file));
-          const location = `${name}:${line + 1}`;
-          if (specifier.startsWith("./") || specifier.startsWith("../")) {
-            const target = resolveProductionImport(repoRoot, path, specifier);
-            if (target) pending.push(target);
-            else errors.add(`${location}: Cannot resolve relative production import ${JSON.stringify(specifier)} to a file inside the repository.`);
-          } else if (!isBuiltin(specifier)) {
-            const packageName = specifier.split("/", specifier.startsWith("@") ? 2 : 1).join("/");
-            if (staticOnly) {
-              errors.add(`${location}: E2E CLI startup imports external package ${JSON.stringify(packageName)} via ${JSON.stringify(specifier)}. Use a built-in or local module, or defer the import until the command runs.`);
-            } else if (!dependencies.has(packageName)) {
-              errors.add(`${location}: Production module imports non-runtime package ${JSON.stringify(packageName)} via ${JSON.stringify(specifier)} (not in package.json dependencies). Remove the import or declare the package in dependencies.`);
-            }
+        const reference = runtimeModuleReference(node, staticOnly);
+        if (reference) checkReference(node, reference);
+        ts.forEachChild(node, visit);
+      }
+
+      function checkReference(node: ts.Node, { kind, argument }: RuntimeModuleReference) {
+        const { line } = file.getLineAndCharacterOfPosition(node.getStart(file));
+        const location = `${name}:${line + 1}`;
+        if (!argument || !ts.isStringLiteralLike(argument)) {
+          errors.add(`${location}: Production dynamic import/require must use a static string literal specifier so the production dependency graph can be verified.`);
+          return;
+        }
+        const specifier = argument.text;
+        if (specifier.startsWith("./") || specifier.startsWith("../")) {
+          const target = resolveProductionImport(repoRoot, path, specifier, kind);
+          if (target) pending.push(target);
+          else errors.add(`${location}: Cannot resolve relative production import ${JSON.stringify(specifier)} to a file inside the repository.`);
+        } else if (!isBuiltin(specifier)) {
+          const packageName = specifier.split("/", specifier.startsWith("@") ? 2 : 1).join("/");
+          if (staticOnly) {
+            errors.add(`${location}: E2E CLI startup imports external package ${JSON.stringify(packageName)} via ${JSON.stringify(specifier)}. Use a built-in or local module, or defer the import until the command runs.`);
+          } else if (!dependencies.has(packageName)) {
+            errors.add(`${location}: Production module imports non-runtime package ${JSON.stringify(packageName)} via ${JSON.stringify(specifier)} (not in package.json dependencies). Remove the import or declare the package in dependencies.`);
           }
         }
-        ts.forEachChild(node, visit);
       }
       visit(file);
     }
