@@ -1,11 +1,11 @@
 # 在 macOS Aqua 用户会话运行 Discord Bot
 
-在登录用户下使用 Node.js 24。私有配置文件由启动命令指定，使用当前用户拥有的 `0600` 普通文件。其所在目录及 `stateDir` 仅对该用户开放，例如 `~/Library/Application Support/Discord Bot` 下的 `0700` 目录。JSON 中的所有文件和目录引用均使用绝对路径。
+在登录用户下使用 Node.js 24。私有配置文件由启动命令指定，使用当前用户拥有的 `0600` 普通文件。其所在目录及 `stateDir` 仅对该用户开放，例如 `~/Library/Application Support/Discord Bot` 下的 `0700` 目录。JSON 中的路径引用均使用绝对路径；`stateDir`、`globalConfig` 与 `workflowConfigs` 可以省略，由目录约定自动发现。
 
 ## 准备配置
 
 1. 将下面的示例填入私有目录下的 `settings.local.json`。示例地址、ID 和路径均为占位符。用 `chmod 600` 设置文件权限。
-2. 将 `globalConfig` 指向 `<deploy-root>/current/config/control-plane.json`，将 `workflowConfigs` 指向 `<deploy-root>/current/config/workflows/` 内的逐仓 JSON。启动时校验三层配置并解析配置文件、工作仓根与入口 Skill 的真实路径。当前进程在加载后继续使用启动时的配置。每份单仓配置必须引用本实例已登记的 Discord 频道和审批组。 [全局参数](../config/control-plane.json) · [工作流配置约定](architecture/workflow-config-schema.md)
+2. 省略 `stateDir`、`globalConfig` 和 `workflowConfigs`，让实例按目录约定自动发现：默认从运行代码旁的 `config/control-plane.json` 与 `config/workflows/*.json` 读取（开发工作树或任意 dist 发布目录都适用），再用私有配置所在目录的 `control-plane.local.json` 与 `workflows/*.json` 覆盖，状态目录默认为同目录下的 `state/`。需要固定到具体路径时才写这三个字段，行为与旧配置一致。启动时校验三层配置并解析配置文件、工作仓根与入口 Skill 的真实路径。当前进程在加载后继续使用启动时的配置。每份单仓配置必须引用本实例已登记的 Discord 频道和审批组。 [全局参数](../config/control-plane.json) · [配置发现与层叠](architecture/workflow-config-schema.md#v2-配置发现与层叠)
 3. 在 Pi 的 `~/.pi/agent/gh-agent-identity.json` 登记 `local-agent` 和 `grok-bot`，各自提供 `appId`、`slug` 和 `privateKeyPath`。密钥路径使用绝对路径或 `~/`。两个 App 都须安装到每个配置仓库。GitHub 问答、播报及本机事件总线通过 `local-agent` 的短期仓库只读令牌访问 GitHub，需有 Contents、Issues 和 Pull requests 读取权限。Issue 路由还需能通过仓库的 issue-field-values API 读到配置的组织字段。
 4. 为 Relay、Discord 和 Magpie 填写 `keychain:<服务名>` 或 `env:<环境变量名>`。Keychain 项须允许登录用户的 `/usr/bin/security` 读取。使用环境变量时由启动环境提供值。先验证手动启动，再配置用户 LaunchAgent。
 
@@ -41,6 +41,8 @@
   "web": { "secretRef": "keychain:Discord Bot Viewer" }
 }
 ```
+
+省略 `stateDir`、`globalConfig` 和 `workflowConfigs` 的等价写法见上面的目录约定；任一个字段给出时按该字段的显式路径加载。任何 `settings*.json` 都不保存凭据明文，只保存 `keychain:` 或 `env:` 引用。
 
 ## 独立发布目录
 

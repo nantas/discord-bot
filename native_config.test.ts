@@ -1,0 +1,233 @@
+import assert from "node:assert/strict";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { readNativeConfig } from "./native_config.ts";
+
+const guild = "123456789012345678";
+const projectChannel = "123456789012345679";
+const otherChannel = "123456789012345680";
+
+/**
+ * Discovery fixtures never touch the real instance. Every synthetic file lives under a private
+ * temporary directory, and the instance file stays a 0600 regular file in a 0700 directory.
+ */
+function fixture(context: TestContext) {
+  const base = mkdtempSync(join(tmpdir(), "discord-config-discovery-"));
+  context.after(() => rmSync(base, { recursive: true, force: true }));
+  const instanceDir = join(base, "instance");
+  mkdirSync(instanceDir, { mode: 0o700 });
+  const builtinConfigDir = join(base, "code", "config");
+  const trustedRoot = join(base, "trusted");
+  const alphaRoot = join(trustedRoot, "alpha");
+  const betaRoot = join(trustedRoot, "beta");
+  for (const root of [alphaRoot, betaRoot]) {
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "SKILL.md"), "synthetic skill");
+  }
+  const instancePath = join(instanceDir, "settings.local.json");
+
+  const instance = {
+    version: 1,
+    trustedRoots: [trustedRoot],
+    githubApps: { executor: { ghProfile: "local-agent" }, reviewer: { ghProfile: "grok-bot" } },
+    approverGroups: { maintainers: { discordUserIds: [guild], githubUserIds: ["42"] } },
+    relay: { baseUrl: "https://relay.example.test/", consumerId: "unit", secretRef: "env:C1_RELAY" },
+    discord: { guildId: guild, channelIds: { project: projectChannel, other: otherChannel }, secretRef: "env:C1_DISCORD" },
+    magpie: { baseUrl: "http://127.0.0.1:3425/v1", model: "group/fake", secretRef: "env:C1_MAGPIE" },
+    web: {},
+  };
+  const controlPlane = {
+    version: 1,
+    discordPresentation: { mode: "channel", timezone: "Asia/Shanghai", hourlyThreads: { enabled: false } },
+    webListener: { host: "127.0.0.1", port: 5432 },
+    transaction: { maxConcurrentTransactions: 2, leaseSeconds: 60, heartbeatSeconds: 15, dispatchTimeoutSeconds: 120 },
+    relayTransport: "sse",
+  };
+  function workflow(repository: string, repoRoot: string, discordChannel: string) {
+    return {
+      version: 2, repository, repoRoot, discordChannel,
+      approval: { approverGroup: "maintainers", discord: true, github: true },
+      serviceIdentity: { actorId: "discord-bot", githubApp: "executor" },
+      routing: { defaultRoute: "notice" },
+    };
+  }
+  function writeJson(path: string, value: unknown, mode?: number) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(value), mode === undefined ? undefined : { mode });
+  }
+  function save() {
+    writeFileSync(instancePath, JSON.stringify(instance), { mode: 0o600 });
+  }
+  mkdirSync(join(builtinConfigDir, "workflows"), { recursive: true });
+  writeJson(join(builtinConfigDir, "control-plane.json"), controlPlane);
+  writeJson(join(builtinConfigDir, "workflows", "alpha.json"), workflow("owner/alpha", alphaRoot, "project"));
+  save();
+  return {
+    base, instanceDir, builtinConfigDir, instancePath, trustedRoot, alphaRoot, betaRoot,
+    instance, controlPlane, workflow, writeJson, save,
+    localDir: (path: string) => join(instanceDir, path),
+    builtinDir: (path: string) => join(builtinConfigDir, path),
+  };
+}
+
+test("discovers the built-in layer plus instance-local overrides by directory convention", context => {
+  const f = fixture(context);
+  f.writeJson(join(f.instanceDir, "control-plane.local.json"), {
+    objectReconcileSeconds: 600,
+    transaction: { leaseSeconds: 90, heartbeatSeconds: 20 },
+    discordPresentation: { hourlyThreads: { enabled: true } },
+  });
+  f.writeJson(join(f.instanceDir, "workflows", "beta.json"), f.workflow("owner/beta", f.betaRoot, "other"));
+
+  const config = readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir });
+  const canonicalInstanceDir = realpathSync(f.instanceDir);
+  const canonicalBuiltinDir = realpathSync(f.builtinConfigDir);
+
+  assert.equal(config.instance.stateDir, join(canonicalInstanceDir, "state"));
+  assert.equal(config.instance.globalConfig, join(canonicalBuiltinDir, "control-plane.json"));
+  // Nested object merge: the local layer only overrides the fields it names.
+  assert.equal(config.global.objectReconcileSeconds, 600);
+  const { transaction } = config.global;
+  assert.equal(transaction.maxConcurrentTransactions, 2);
+  assert.equal(transaction.leaseSeconds, 90);
+  assert.equal(transaction.heartbeatSeconds, 20);
+  assert.equal(transaction.dispatchTimeoutSeconds, 120);
+  assert.equal(config.global.discordPresentation.timezone, "Asia/Shanghai");
+  assert.equal(config.global.discordPresentation.hourlyThreads.enabled, true);
+  assert.deepEqual([...config.v2Workflows.keys()].sort(), ["owner/alpha", "owner/beta"]);
+  assert.equal(config.v2Workflows.get("owner/alpha")?.repoRoot, realpathSync.native(f.alphaRoot));
+  assert.equal(config.v2Workflows.get("owner/beta")?.repoRoot, realpathSync.native(f.betaRoot));
+  assert.equal(config.v2Workflows.get("owner/beta")?.discordChannel, "other");
+  assert.deepEqual(config.instance.workflowConfigs, [
+    join(canonicalBuiltinDir, "workflows", "alpha.json"),
+    join(canonicalInstanceDir, "workflows", "beta.json"),
+  ]);
+});
+
+test("keeps a discovered instance identical when the code directory is relocated", context => {
+  const f = fixture(context);
+  f.writeJson(join(f.instanceDir, "control-plane.local.json"), { webListener: { port: 6000 } });
+  f.writeJson(join(f.instanceDir, "workflows", "beta.json"), f.workflow("owner/beta", f.betaRoot, "other"));
+  const before = readFileSync(f.instancePath, "utf8");
+  const relocated = join(f.base, "dist", "releases", "second", "config");
+  cpSync(f.builtinConfigDir, relocated, { recursive: true });
+
+  const first = readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir });
+  const second = readNativeConfig(f.instancePath, { builtinConfigDir: relocated });
+
+  assert.equal(readFileSync(f.instancePath, "utf8"), before, "relocation must not rewrite the instance file");
+  assert.equal(second.instance.stateDir, first.instance.stateDir);
+  assert.deepEqual(second.global, first.global);
+  assert.deepEqual([...second.v2Workflows.keys()], [...first.v2Workflows.keys()]);
+  assert.equal(second.global.webListener.port, 6000);
+  assert.equal(second.instance.globalConfig, join(realpathSync(relocated), "control-plane.json"));
+});
+
+test("lets an instance-local workflow override the built-in workflow for the same repository", context => {
+  const f = fixture(context);
+  f.writeJson(join(f.instanceDir, "workflows", "alpha-local.json"),
+    f.workflow("Owner/Alpha", f.betaRoot, "other"));
+
+  const config = readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir });
+  assert.deepEqual([...config.v2Workflows.keys()], ["owner/alpha"]);
+  assert.equal(config.v2Workflows.get("owner/alpha")?.discordChannel, "other");
+  assert.equal(config.v2Workflows.get("owner/alpha")?.repoRoot, realpathSync.native(f.betaRoot));
+
+  // A second file for the same repository inside one layer stays a clean conflict.
+  f.writeJson(join(f.instanceDir, "workflows", "alpha-duplicate.json"), f.workflow("owner/alpha", f.alphaRoot, "project"));
+  assert.throws(() => readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir }), /重复配置仓库/);
+  rmSync(join(f.instanceDir, "workflows", "alpha-duplicate.json"));
+
+  f.writeJson(f.builtinDir("workflows/beta.json"), f.workflow("owner/alpha", f.alphaRoot, "project"));
+  assert.throws(() => readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir }), /重复配置仓库/);
+});
+
+test("keeps explicit instance paths exactly backwards compatible", context => {
+  const f = fixture(context);
+  const explicitState = join(f.base, "explicit-state");
+  const explicitGlobal = join(f.base, "explicit", "control-plane.json");
+  const explicitWorkflow = join(f.base, "explicit", "alpha.json");
+  f.writeJson(explicitGlobal, { ...f.controlPlane, objectReconcileSeconds: 480 });
+  f.writeJson(explicitWorkflow, f.workflow("owner/alpha", f.alphaRoot, "project"));
+  // Discovery layers must be ignored while the instance names explicit paths.
+  f.writeJson(join(f.instanceDir, "control-plane.local.json"), { objectReconcileSeconds: 123 });
+  f.writeJson(join(f.instanceDir, "workflows", "beta.json"), f.workflow("owner/beta", f.betaRoot, "other"));
+  writeFileSync(f.instancePath, JSON.stringify({
+    ...f.instance, stateDir: explicitState, globalConfig: explicitGlobal, workflowConfigs: [explicitWorkflow],
+  }), { mode: 0o600 });
+
+  const config = readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir });
+  assert.equal(config.instance.stateDir, explicitState);
+  assert.equal(config.instance.globalConfig, realpathSync(explicitGlobal));
+  assert.deepEqual(config.instance.workflowConfigs, [realpathSync(explicitWorkflow)]);
+  assert.equal(config.global.objectReconcileSeconds, 480);
+  assert.deepEqual([...config.v2Workflows.keys()], ["owner/alpha"]);
+
+  // An explicit empty list stays explicit: it disables discovery instead of falling back to it.
+  writeFileSync(f.instancePath, JSON.stringify({ ...f.instance, workflowConfigs: [] }), { mode: 0o600 });
+  const none = readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir });
+  assert.equal(none.instance.stateDir, join(realpathSync(f.instanceDir), "state"));
+  assert.deepEqual(none.instance.workflowConfigs, []);
+  assert.equal(none.v2Workflows.size, 0);
+
+  // Mixing one explicit field with discovery reuses the declared state directory.
+  writeFileSync(f.instancePath, JSON.stringify({ ...f.instance, stateDir: explicitState }), { mode: 0o600 });
+  const mixed = readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir });
+  assert.equal(mixed.instance.stateDir, explicitState);
+  assert.deepEqual([...mixed.v2Workflows.keys()].sort(), ["owner/alpha", "owner/beta"]);
+});
+
+test("defaults the built-in layer to the config directory beside the running code", context => {
+  const f = fixture(context);
+  writeFileSync(f.instancePath, JSON.stringify({ ...f.instance, workflowConfigs: [] }), { mode: 0o600 });
+  const config = readNativeConfig(f.instancePath);
+  const builtinGlobal = fileURLToPath(new URL("./config/control-plane.json", import.meta.url));
+  const expected = JSON.parse(readFileSync(builtinGlobal, "utf8"));
+  assert.equal(config.instance.globalConfig, realpathSync(builtinGlobal));
+  assert.equal(config.global.webListener.port, expected.webListener.port);
+  assert.equal(config.global.discordPresentation.timezone, expected.discordPresentation.timezone);
+  assert.equal(config.instance.stateDir, join(realpathSync(f.instanceDir), "state"));
+  assert.equal(config.v2Workflows.size, 0);
+});
+
+test("rejects unsafe, malformed or misnamed discovery layers", context => {
+  const f = fixture(context);
+  const localPath = join(f.instanceDir, "control-plane.local.json");
+  const target = join(f.base, "elsewhere.json");
+  f.writeJson(target, { objectReconcileSeconds: 300 });
+  symlinkSync(target, localPath);
+  assert.throws(() => readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir }), /全局配置本地覆盖/);
+  rmSync(localPath);
+
+  for (const [local, expected] of [["[]", /必须\u662f JSON 对象/u], ["[123]", /必须\u662f JSON 对象/u], ["\"text\"", /必须\u662f JSON 对象/u],
+    [JSON.stringify({ unknownLayerKey: true }), /未知的配置字段/],
+    [JSON.stringify({ transaction: { unknownField: 1 } }), /未知的配置字段/]] as const) {
+    writeFileSync(localPath, local);
+    assert.throws(() => readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir }), expected, local);
+  }
+  rmSync(localPath);
+
+  const builtinGlobal = f.builtinDir("control-plane.json");
+  const savedGlobal = readFileSync(builtinGlobal, "utf8");
+  rmSync(builtinGlobal);
+  assert.throws(() => readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir }),
+    /全局配置.*必须指向可用文件/);
+  writeFileSync(builtinGlobal, savedGlobal);
+
+  const workflowsDir = f.localDir("workflows");
+  writeFileSync(workflowsDir, "not a directory");
+  assert.throws(() => readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir }), /实例仓库配置.*必须是目录/);
+  rmSync(workflowsDir);
+});
+
+test("tolerates missing workflow layers and loads no workflow", context => {
+  const f = fixture(context);
+  rmSync(f.builtinDir("workflows"), { recursive: true });
+  const config = readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir });
+  assert.deepEqual(config.instance.workflowConfigs, []);
+  assert.equal(config.workflows.size, 0);
+  assert.equal(config.v2Workflows.size, 0);
+});

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "stateDir", "globalConfig", "workflowConfigs", "relay", "discord", "magpie", "web", "trustedRoots", "githubApps", "approverGroups"],
+  "required": ["version", "relay", "discord", "magpie", "web", "trustedRoots", "githubApps", "approverGroups"],
   "$defs": {
     "path": {"type": "string", "pattern": "^/[^\\u0000]+$"},
     "text": {"type": "string", "minLength": 1},
@@ -11,9 +11,9 @@
   },
   "properties": {
     "version": {"const": 1},
-    "stateDir": {"$ref": "#/$defs/path"},
-    "globalConfig": {"$ref": "#/$defs/path"},
-    "workflowConfigs": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/path"}},
+    "stateDir": {"$ref": "#/$defs/path", "description": "Optional. Defaults to <instance directory>/state when omitted."},
+    "globalConfig": {"$ref": "#/$defs/path", "description": "Optional. When omitted, <code directory>/config/control-plane.json is loaded and <instance directory>/control-plane.local.json is merged over it."},
+    "workflowConfigs": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/path"}, "description": "Optional. When omitted, sorted <code directory>/config/workflows/*.json and <instance directory>/workflows/*.json are discovered; an instance-local file overrides the built-in file for the same repository."},
     "trustedRoots": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/path"}},
     "githubApps": {
       "type": "object",

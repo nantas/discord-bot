@@ -17,7 +17,7 @@
 | `ask_operator` | child 驻留在有类型的 signal 上，等待有权人回答 |
 | `collaborate_local` | 列举、启动、通知或停止已登记的本地 Agent |
 
-`stop_work` 把 `stopped` 和 `handed_off` 分成两种处置。`handed_off` 只产生一次终态，不创建恢复审批，不回收本地终端和 worktree。迟到审批和后续 GitHub 事件只能返回原终态。`stopped` 才进入 Bot 自有资源的异步清理。停止、中止、外部效果对账和 worktree 回收是不同提交。同一 `work_key` 上，`stop_work` 与出站发送串行裁决。
+`stop_work` 把 `stopped` 和 `handed_off` 分成两种处置。`handed_off` 只产生一次终态，不创建恢复审批，不回收本地终端和 worktree。迟到审批和后续 GitHub 事件只能返回原终态。`stopped` 才进入 Bot 自有资源的异步清理。停止、中止、外部效果对账和 worktree 回收是不同提交。同一 `work_key` 上，`stop_work` 与出站发送串行裁决。执行面是本机 Herdr 里的原生全能力 `pi` 终端，生命周期见 [Herdr 全能力派发](#herdr-全能力派发与-work-anchor-生命周期issue-119)。控制面不为 Durable child 增加文件编辑、shell 或研发工具。
 
 `apply_change` 在实际外部写入前复核操作者、目标、对象版本、草案或 SHA，以及目标仓当前授权。授权已撤销时拒绝写入。自动触发使用配置里的服务身份，不借用最近一位 Discord 用户的权限。
 
@@ -179,3 +179,30 @@ F4 已裁定选项 A。人工审阅 PR 并合入 `main` 之后，Bot 在原频�
 发布使用 `rollout --expected-sha`，并遵守 `preRestartTypecheck`。流程是归档构建、切换重启、部署后 `health`、`audit` 和 `observe --strict`。失败自动回滚。部署超时后的回切验证有额外 45 秒。回执区分已回切但健康未确认、已回切且通过核验，以及没有回切记录。跨重启后向原频道回执。
 
 修复路径是：隔离 worktree 内修复，命中 L1 至 L3 与独立审查，人工把 PR 合入 `main`，然后才出现上述确认卡。不得绕过独立审查、人工合入和进程隔离。配置字段与 `/deploy` 的对应关系见 [部署确认卡](workflow-config-schema.md#v2-部署确认卡与-deploy-等价)。
+
+## Herdr 全能力派发与 Work Anchor 生命周期（Issue #119）
+
+标准派发不再在 Durable 进程内运行只带受限工具集的 `Work Child Conversation`。控制面仍由 Pi Durable `Work Anchor` 持有每项工作的持久状态，执行面改为本机 Herdr 中的原生全能力 `pi` 终端，它完整继承目标仓自己的 `AGENTS.md`、skills、工具链与模型。控制面职责收窄为 Discord 与 GitHub 入口、会话上下文、权限与人审门禁、Work Anchor 生命周期编排，以及现有的少量只读查询（GitHub API 与 `inspect`）。
+
+生命周期是确定性的，不引入自定义 HTTP 回调或 generation 协议。
+
+| 阶段 | 行为 |
+| --- | --- |
+| 幂等启动与崩溃重连 | 启动前把确定性终端名（如 `bot-<workId>`）和固定会话路径 `--session <stateDir>/work-sessions/<workId>.jsonl` 写入 `WorkIndex` 与 `Effects`。重启恢复先用 `herdr_inventory.ts` 对账，同名终端存在则直接重绑，不启动第二个终端 |
+| 会话级断点续跑 | 原生 Pi 历史落在固定 `--session` JSONL。终端异常退出后可用同一 `--session` 在原 worktree 续跑 |
+| 运行态监测 | `herdr_inventory.ts` 读取 Herdr 原生 `state`（`live`/`finished`）、`status`（`idle`/`working`/`done`/`blocked`/`error`）与 `turn`，由 Work Anchor 定期或按事件对账 |
+| 结果回传 | 终端进入 `done`/`idle` 后，从固定会话 JSONL 提取最新交付摘要，经 `Effects` 幂等推回原 Discord 频道或线程 |
+| 追问 | 操作者在 Discord 追问时用 `hc send` 投递原终端；终端已退出则用原 `--session` 拉起续跑 |
+| 阻塞人工裁决 | 终端进入 `blocked` 时，Anchor 在 Discord 渲染 HumanGate 卡片并挂起 signal；有权人回复后用 `hc send` 回送继续执行 |
+| 停止与人工接管 | 沿用 `WorkIndex` 单写者终态守卫。`handed_off` 只解除 Bot 所有权，保留终端与 worktree 供操作者在 Herdr 直接接管；`stopped` 才由控制面显式 `hc kill && hc rm` 回收 Bot 自建终端 |
+
+不承诺外部本地进程具备 Pi Durable 内核级单步 tool replay。同一工作只认一个 owner，控制面不并行启动第二个执行面。回送通道只有 `hc send` 与已提交的 `Effects`，不新增自定义回调。
+
+## 操作者配置维护（Issue #119）
+
+控制面可以在有权操作者的指令下维护仓库注册开关、频道绑定和实例本地 `workflows/*.json` 覆盖配置。写入前按 [仓库注册表](workflow-config-schema.md#v2-仓库注册表) 的规则校验，拒绝符号链接，在目标目录内写临时文件后原子 `rename`，成功后刷新运行时视图。
+
+两条不可退让的底线仍然成立。
+
+1. **严格操作者鉴权。** 只执行来自已验证有权 Discord 操作者的配置修改指令。GitHub 外部评论或不可信文本不能触发任何配置变更。
+2. **零凭据暴露。** 不读取、不输出、不写入 `settings*.json` 中的密钥与认证凭据。注册表与实例本地工作流都不保存凭据。

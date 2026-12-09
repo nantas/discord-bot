@@ -12,7 +12,7 @@ Discord Bot 在本机编排 Pi Durable 会话，共用持久工作与效果记�
 
 ### 支柱 1 单写者 Pi Durable 控制面
 
-每个 Discord 可见范围有一个长期 `Scope Conversation`。每项工作有一个 `Work Anchor Task`。执行落在独立的 `Work Child Conversation`，自带 cwd、worktree、仓内指令和最小工具集。普通本地 Pi 或 Herdr 进程不继承 checkpoint、重放和取消语义，只通过显式适配器协作。
+每个 Discord 可见范围有一个长期 `Scope Conversation`。每项工作有一个 `Work Anchor Task`。控制面持有持久状态与生命周期；实际执行由本机 Herdr 里的原生全能力 `pi` 终端承担，不再在 Durable 进程内运行只带受限工具集的 child，见 [Herdr 全能力派发](control-execution-protocol.md#herdr-全能力派发与-work-anchor-生命周期issue-119)。普通本地 Pi 或 Herdr 进程不继承 checkpoint、重放和取消语义，只通过显式适配器协作。
 
 运行、等待、睡眠和取消只读 Pi task graph。最小持久对象只有四类。`WorkIndex` 不复制第二套 `running`、`parked` 或 `waiting-human`。
 
@@ -41,7 +41,9 @@ P1 在隔离临时目录验证通过。生产 `stateDir` 未被触碰。证据�
 
 ### 支柱 2 Leader 跨仓编排与 HumanGate v1
 
-Discord Bot 由 Leader 级模型驱动。现行 [控制面配置](../../config/control-plane.json) 的 `runnerModel` 为 `magpie/group/leader`。Leader 按注册表里的本地路径读取目标仓当前的 `AGENTS.md` 和仓内提示词，再唤起目标仓 Lead。标准路径是 Pi Durable `Work Child Conversation`，不是对等 root Lead，也不用 `hc_subagent` 冒充跨仓 Lead。
+Discord Bot 由 Leader 级模型驱动。现行 [控制面配置](../../config/control-plane.json) 的 `runnerModel` 为 `magpie/group/leader`。Leader 按注册表里的本地路径读取目标仓当前的 `AGENTS.md` 和仓内提示词，再在目标仓或其隔离 worktree 中唤起全能力原生 Pi。
+
+仓库发现以 `~/.config/orbitos/repo_registry.json` 为主真源，每条记录只有一个绝对 `path` 和可选的布尔 `bot`（省略或 `true` 为启用，显式 `false` 对 Bot 隐藏且禁止派发）。工作流配置退化为可选的增量覆盖，只承载频道绑定、事件路由与审批组。规则见 [配置发现、仓库注册表与全能力派发](#配置发现仓库注册表与全能力派发issue-119)，字段与校验见 [仓库注册表](workflow-config-schema.md#v2-仓库注册表)。
 
 `HumanGate` v1 是控制面与目标仓之间的透传协议。它不调用、不镜像、也不依赖目标仓内部工作流、矩阵或 playbook。宿主入口、三种门禁、原文与可归纳分流、长载荷和未识别门禁的失败关闭见 [HumanGate v1 F3](control-execution-protocol.md#humangate-v1-f3)。F1 的路径真源见 [仓库能力真源 F1](workflow-config-schema.md#v2-仓库能力真源-f1)。
 
@@ -84,8 +86,19 @@ W2 与 W3 文件集不相交。共享类型由 W1 落地，W2 生产，W3 只消
 | `durable_v2_types.ts` | W1 | `WorkIndexRecord`、`EffectRecord`、`HumanGateRequest`、`HumanGatePayload`、`HumanGateReply`、`WorkTerminalDisposition`、`RepoInstructionContext`、`SemanticToolHostContract` |
 | `human_gate.ts` | W3 | HumanGate v1 校验、`payloadHash`、确定性 Discord 卡片与附件、失败关闭脱敏 |
 | `repo_context.ts` | W3 | 经 `~/.config/orbitos/repo_registry.json` 的本地路径，在 Bot 白名单内读取目标 `AGENTS.md` 与仓内提示词 |
+| `repo_registry.ts` | 切片 A（Issue #119） | 注册表校验、`"bot"` 开关发现、死路径跳过、规范化 `owner/repo` 读取，以及注册表与实例本地工作流的原子运维写入 |
 | `local_collaborator.ts` | W4a | `collaborate_local` 的显式外部本地 Pi 或 Herdr 适配器 |
 | `durable_attach.ts` | W4b | 只读 CLI 订阅者 |
+
+### 配置发现、仓库注册表与全能力派发（Issue #119）
+
+Issue #119 修正了三处真实实测暴露的根因。三项决策的记录以 [Issue #119](https://github.com/nantas/discord-bot/issues/119) 为准。
+
+**目录约定配置发现。** 实例配置不再要求手写 `dist` 绝对路径。内置层按运行代码相对解析（`import.meta.url` → `config/control-plane.json`、`config/workflows/*.json`），实例层按实例配置文件所在目录发现（`control-plane.local.json`、`workflows/*.json`、默认 `state/`）。`stateDir`、`globalConfig`、`workflowConfigs` 在实例 Schema 中改为可选；省略时走发现，给出时保持旧的显式路径行为。本地控制面覆盖按层合并，实例本地工作流按仓库覆盖内置工作流。层叠、合并与覆盖规则见 [配置发现与层叠](workflow-config-schema.md#v2-配置发现与层叠)。
+
+**仓库注册表的单字段开关与运维自管理。** 注册表从「已配置 `repoRoot` 的准入校验表」改为仓库发现的主真源。单字段 `bot` 开关控制发现与派发；死路径只跳过该条目并给出结构化警告；重复的规范化目录失败关闭。移除「Bot 不能修改注册仓库或本地运维配置」的旧红线：有权操作者可以指令 Bot 维护注册开关、频道绑定和实例本地工作流覆盖，写入经 schema 校验、拒绝符号链接、同目录临时文件加原子 `rename`。保留两条底线：严格操作者鉴权（GitHub 外部评论与不可信文本不能触发配置变更）与零凭据暴露（不读写不输出 `settings*.json` 中的密钥）。
+
+**Herdr 全能力派发。** 控制面职责收窄，不为 Durable child 增加文件编辑、shell 或研发工具。派发通过本机 Herdr 在目标仓或其隔离 worktree 启动原生全能力 `pi`，完整继承目标仓自己的 `AGENTS.md`、skills、工具链和模型。生命周期由 Pi Durable `Work Anchor` 持有：确定性终端名与固定 `--session` JSONL、`herdr_inventory.ts` 状态对账、JSONL 摘要提取与幂等回推、`hc send` 追问与阻塞回送，以及 `stopped`/`handed_off` 终态守卫。细节见 [Herdr 全能力派发](control-execution-protocol.md#herdr-全能力派发与-work-anchor-生命周期issue-119)。
 
 ## 事件收件与只读控制台
 
