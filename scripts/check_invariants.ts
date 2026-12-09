@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import MarkdownIt from "markdown-it";
 import ts from "typescript";
@@ -520,6 +520,50 @@ export function checkE2eVerifyGates(repoRoot: string): string[] {
   return errors;
 }
 
+export function checkAgentDocLinks(repoRoot: string): string[] {
+  const skills = ".agents/skills";
+  const skillPaths = existsSync(resolve(repoRoot, ".git")) ?
+    execFileSync("git", ["ls-files", "--cached", "-z", "--", skills], { cwd: repoRoot, encoding: "utf8" }).split("\0") :
+    // Source archives omit Git metadata. Every skill file in the archive is tracked at the archived ref.
+    existsSync(resolve(repoRoot, skills)) ? readdirSync(resolve(repoRoot, skills), { recursive: true, encoding: "utf8" }).map(path => join(skills, path)) : [];
+  const parser = new MarkdownIt();
+  const parseLink = parser.inline.ruler.getRules("").find(rule => rule.name === "link");
+  if (!parseLink) throw new Error("Markdown link rule is unavailable for the agent document link check.");
+  // Inline tokens have no source map of their own. Preserve the link's offset within the mapped block.
+  parser.inline.ruler.at("link", (state, silent) => {
+    const position = state.pos;
+    const firstToken = state.tokens.length;
+    if (!parseLink(state, silent)) return false;
+    if (!silent) {
+      const link = state.tokens.slice(firstToken).find(token => token.type === "link_open");
+      if (link) link.meta = { lineOffset: state.src.slice(0, position).split("\n").length - 1 };
+    }
+    return true;
+  });
+  const errors: string[] = [];
+  for (const path of ["AGENTS.md", ...new Set(skillPaths.filter(path => path.endsWith(".md")))].sort()) {
+    const file = resolve(repoRoot, path);
+    if (!existsSync(file)) continue;
+    let blockLine = 0;
+    for (const token of parser.parse(readFileSync(file, "utf8"), {})) {
+      if (token.map) blockLine = token.map[0];
+      for (const child of token.children ?? []) {
+        if (child.type !== "link_open" || typeof child.meta?.lineOffset !== "number") continue;
+        const target = child.attrGet("href");
+        if (typeof target !== "string" || /^(?:[a-z][a-z\d+.-]*:|\/)/i.test(target)) continue;
+        const pathname = target.split(/[?#]/, 1)[0];
+        if (!pathname || isAbsolute(pathname)) continue;
+        const line = blockLine + child.meta.lineOffset + 1;
+        let decodedPath: string;
+        try { decodedPath = decodeURIComponent(pathname); }
+        catch { decodedPath = pathname; }
+        if (!existsSync(resolve(dirname(file), decodedPath))) errors.push(`${path}:${line}: Broken relative link -> ${target}`);
+      }
+    }
+  }
+  return errors;
+}
+
 export function checkRepository(): string[] {
   const paths = [...new Set(execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], {
     cwd: root, encoding: "utf8",
@@ -528,12 +572,13 @@ export function checkRepository(): string[] {
     .flatMap(path => checkHerdrInventorySource(path, readFileSync(resolve(root, path), "utf8"))),
   ...checkTestRegistration(paths, readFileSync(resolve(root, "package.json"), "utf8")),
   ...checkVerifyWebConsoleParity(root),
-  ...checkE2eVerifyGates(root)];
+  ...checkE2eVerifyGates(root),
+  ...checkAgentDocLinks(root)];
 }
 
 if (import.meta.main) {
   const errors = checkRepository();
   for (const error of errors) console.error(error);
   if (errors.length) process.exitCode = 1;
-  else console.log("Herdr inventory, test registration, Web Console parity, and E2E gate checks passed.");
+  else console.log("Herdr inventory, test registration, Web Console parity, E2E gates, and agent document links passed.");
 }

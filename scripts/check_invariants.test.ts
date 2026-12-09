@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  checkE2eVerifyGates, checkHerdrInventorySource, checkRepository, checkTestRegistration, checkVerifyWebConsoleParity,
+  checkAgentDocLinks, checkE2eVerifyGates, checkHerdrInventorySource, checkRepository, checkTestRegistration, checkVerifyWebConsoleParity,
 } from "./check_invariants.ts";
 
 const command = `await exec('hc', ['ls', '--all', '--json']);`;
@@ -325,6 +326,24 @@ test("the E2E gate guard rejects registration, flags, rollout and PID lock drift
       assert.match(checkE2eVerifyGates(root).join("\n"), expected);
     });
   }
+});
+
+test("agent doc links report the exact line and relative target in an archive or checkout", t => {
+  const { root, write } = fixtureRepo(t);
+  const skill = ".agents/skills/example/playbooks/ops.md";
+  const untracked = ".agents/skills/example/scratch.md";
+  write("AGENTS.md", ["# Rules", "", "See [the guide](.agents/skills/example/playbooks/ops.md#intro).",
+    "See [external](http://example.com) [HTTPS](https://example.com) [wiki](repo://wiki/example.md)",
+    "and [contact](mailto:fixture@example.com) or [this heading](#rules).", "", "```md", "[example](placeholder.md)", "```"].join("\n"));
+  write(skill, ["# Intro", "", "Read the", "[retired feature](../missing.md#details) or [reference](<../with spaces.md>).", "",
+    "| topic |", "| --- |", "| [second](broken.md) |"].join("\n"));
+  write(".agents/skills/example/with spaces.md", "# Reference");
+  write(untracked, "[scratch](absent.md)");
+  const expected = [`${skill}:4: Broken relative link -> ../missing.md#details`, `${skill}:8: Broken relative link -> broken.md`];
+  assert.deepEqual(checkAgentDocLinks(root), [...expected, `${untracked}:1: Broken relative link -> absent.md`]);
+  execFileSync("git", ["init", "-q"], { cwd: root });
+  execFileSync("git", ["add", "--", "AGENTS.md", skill], { cwd: root });
+  assert.deepEqual(checkAgentDocLinks(root), expected);
 });
 
 test("the checkout passes the invariant checks", () => {
