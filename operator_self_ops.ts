@@ -1,9 +1,11 @@
-import { lstatSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { randomBytes } from "node:crypto";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { isRepositoryName, readNativeConfig, type AnyWorkflow, type NativeConfig, type WorkflowV2 } from "./native_config.ts";
 import {
   defaultRegistryPath, discoverRegistryRepos, removeRegistryRepo, setRegistryRepoBotEnabled, upsertRegistryRepo,
-  workflowSlug, writeInstanceWorkflowOverride, type SkippedRegistryEntry,
+  workflowSlug, writeWorkflowFileAtomic, type SkippedRegistryEntry,
 } from "./repo_registry.ts";
 
 /**
@@ -42,7 +44,9 @@ export function discoverControlPlaneRepos(input: {
     if (!byRoot.has(root)) byRoot.set(root, workflow);
   }
 
-  const { repos, skipped } = discoverRegistryRepos({ registryPath: input.registryPath, includeDisabled: input.includeDisabled, onWarning });
+  // Every registry entry takes part in the merge, so a workflow can never re-enable a repository
+  // that the registry explicitly disabled. Callers filter disabled entries out of the result.
+  const { repos, skipped } = discoverRegistryRepos({ registryPath: input.registryPath, includeDisabled: true, onWarning });
   const matched = new Set<AnyWorkflow>();
   const info: ControlPlaneRepoInfo[] = repos.map((repo) => {
     // A registered directory is matched to its workflow by repository name or by canonical root.
@@ -73,7 +77,8 @@ export function discoverControlPlaneRepos(input: {
       channelId: config.instance.discord.channelIds[workflow.discordChannel] ?? null,
     });
   }
-  return { repos: info, skipped };
+  if (input.includeDisabled === true) return { repos: info, skipped };
+  return { repos: info.filter((repo) => repo.id === null || repo.botEnabled), skipped: skipped.filter((entry) => entry.botEnabled) };
 }
 
 export type OperatorSelfOpsDeps = {
@@ -121,6 +126,14 @@ export function assertAuthorizedOperator(config: NativeConfig, actor: SelfOpsAct
 }
 
 export function createOperatorSelfOps(deps: OperatorSelfOpsDeps) {
+  // Every mutation, reload and rollback runs one at a time, so a slow consumer can never let a
+  // later write interleave with an earlier rollback.
+  let tail: Promise<unknown> = Promise.resolve();
+  function exclusive<T>(task: () => Promise<T>): Promise<T> {
+    const run = tail.then(task, task);
+    tail = run.catch(() => {});
+    return run;
+  }
   function discover(includeDisabled?: boolean) {
     return discoverControlPlaneRepos({ config: deps.getConfig(), registryPath: deps.registryPath, includeDisabled, onWarning: deps.onWarning });
   }
@@ -134,59 +147,123 @@ export function createOperatorSelfOps(deps: OperatorSelfOpsDeps) {
       return discover(options.includeDisabled);
     },
 
-    async setRepoBot(input: { actor: SelfOpsActor; repoId: string; enabled: boolean }) {
-      authorize(input.actor);
-      const entry = setRegistryRepoBotEnabled(registryPath(), input.repoId, input.enabled);
-      return { entry, ...discover(true) };
+    setRepoBot(input: { actor: SelfOpsActor; repoId: string; enabled: boolean }) {
+      return exclusive(async () => {
+        authorize(input.actor);
+        const entry = setRegistryRepoBotEnabled(registryPath(), input.repoId, input.enabled);
+        return { entry, ...discover(true) };
+      });
     },
 
-    async upsertRepo(input: { actor: SelfOpsActor; repoId: string; repoPath: string; bot?: boolean }) {
-      authorize(input.actor);
-      const canonical = canonicalDirectory(input.repoPath);
-      if (canonical === undefined || !insideRoots(canonical, deps.getConfig().trustedRoots)) throw new Error("untrusted_repo_path");
-      const entry = upsertRegistryRepo(registryPath(), input.repoId, input.repoPath, { bot: input.bot });
-      return { entry, ...discover(true) };
+    upsertRepo(input: { actor: SelfOpsActor; repoId: string; repoPath: string; bot?: boolean }) {
+      return exclusive(async () => {
+        authorize(input.actor);
+        const canonical = canonicalDirectory(input.repoPath);
+        if (canonical === undefined || !insideRoots(canonical, deps.getConfig().trustedRoots)) throw new Error("untrusted_repo_path");
+        const entry = upsertRegistryRepo(registryPath(), input.repoId, input.repoPath, { bot: input.bot });
+        return { entry, ...discover(true) };
+      });
     },
 
-    async removeRepo(input: { actor: SelfOpsActor; repoId: string }) {
-      authorize(input.actor);
-      removeRegistryRepo(registryPath(), input.repoId);
-      return discover(true);
+    removeRepo(input: { actor: SelfOpsActor; repoId: string }) {
+      return exclusive(async () => {
+        authorize(input.actor);
+        removeRegistryRepo(registryPath(), input.repoId);
+        return discover(true);
+      });
     },
 
     /** Writes an instance workflow override, then reloads. A failed reload restores the previous file. */
-    async upsertWorkflow(input: { actor: SelfOpsActor; workflow: WorkflowV2 }) {
-      authorize(input.actor);
-      const config = deps.getConfig();
-      const { workflow } = input;
-      if (!workflow || workflow.version !== 2 || !isRepositoryName(workflow.repository)) throw new Error("workflow_invalid");
-      const root = canonicalDirectory(workflow.repoRoot);
-      if (root === undefined || !insideRoots(root, config.trustedRoots)) throw new Error("untrusted_repo_path");
-      if (!Object.hasOwn(config.instance.discord.channelIds, workflow.discordChannel)) throw new Error("workflow_channel_unknown");
-      if (!Object.hasOwn(config.instance.approverGroups, workflow.approval.approverGroup)) throw new Error("workflow_approver_group_unknown");
-      if (!Object.hasOwn(config.instance.githubApps, workflow.serviceIdentity.githubApp)) throw new Error("workflow_github_app_unknown");
-
-      const instanceDir = dirname(deps.instancePath);
-      const target = join(canonicalDirectory(instanceDir) ?? instanceDir, "workflows", `${workflowSlug(workflow.repository.toLowerCase())}.json`);
-      const link = lstatSync(target, { throwIfNoEntry: false });
-      const previous = link?.isFile() ? readFileSync(target, "utf8") : undefined;
-      const written = writeInstanceWorkflowOverride(instanceDir, workflow);
-      try {
-        const next = readNativeConfig(deps.instancePath, { builtinConfigDir: deps.builtinConfigDir });
-        await deps.onReloadConfig?.(next);
-        return { path: written, config: next };
-      } catch (error) {
-        // Never leave a workflow on disk that the running configuration could not load.
-        try {
-          unlinkSync(written);
-          if (previous !== undefined) {
-            const restore = `${target}.rollback`;
-            writeFileSync(restore, previous, { mode: 0o600 });
-            renameSync(restore, target);
-          }
-        } catch { /* The rejected override is already removed; nothing more can be undone. */ }
-        throw error;
-      }
+    upsertWorkflow(input: { actor: SelfOpsActor; workflow: WorkflowV2 }) {
+      return exclusive(() => upsertWorkflow(input));
     },
   };
+
+  async function upsertWorkflow(input: { actor: SelfOpsActor; workflow: WorkflowV2 }) {
+    authorize(input.actor);
+    const config = deps.getConfig();
+    const { workflow } = input;
+    if (!workflow || workflow.version !== 2 || !isRepositoryName(workflow.repository)) throw new Error("workflow_invalid");
+    const root = canonicalDirectory(workflow.repoRoot);
+    if (root === undefined || !insideRoots(root, config.trustedRoots)) throw new Error("untrusted_repo_path");
+    if (!Object.hasOwn(config.instance.discord.channelIds, workflow.discordChannel)) throw new Error("workflow_channel_unknown");
+    if (!Object.hasOwn(config.instance.approverGroups, workflow.approval.approverGroup)) throw new Error("workflow_approver_group_unknown");
+    if (!Object.hasOwn(config.instance.githubApps, workflow.serviceIdentity.githubApp)) throw new Error("workflow_github_app_unknown");
+
+    const instanceDir = dirname(deps.instancePath);
+    const canonicalInstanceDir = canonicalDirectory(instanceDir);
+    if (canonicalInstanceDir === undefined) throw new Error("instance_dir_invalid");
+    const repository = workflow.repository.toLowerCase();
+    // The instance layer may already define this repository under an operator-chosen file name. Two
+    // files for one repository in a layer conflict, so the existing file is updated in place.
+    const target = existingWorkflowFile(join(canonicalInstanceDir, "workflows"), repository)
+      ?? join(canonicalInstanceDir, "workflows", `${workflowSlug(repository)}.json`);
+    const link = lstatSync(target, { throwIfNoEntry: false });
+    const previous = link?.isFile() ? readFileSync(target, "utf8") : undefined;
+    if (previous === undefined) {
+      mkdirSync(join(canonicalInstanceDir, "workflows"), { mode: 0o700, recursive: true });
+    }
+    const written = writeWorkflowFileAtomic(target, workflow);
+    try {
+      const next = readNativeConfig(deps.instancePath, { builtinConfigDir: deps.builtinConfigDir });
+      const loaded = next.v2Workflows?.get(repository);
+      // An instance that lists `workflowConfigs` explicitly never discovers a new file by
+      // convention; a write that the running configuration did not pick up is not a success.
+      const canonicalWritten = realpathSync.native(written);
+      if (!next.instance.workflowConfigs.includes(canonicalWritten) || !loaded
+        || !isDeepStrictEqual(omitRevision(loaded), { ...workflow, repository, repoRoot: root })) {
+        throw new Error("workflow_override_not_loaded");
+      }
+      await deps.onReloadConfig?.(next);
+      return { path: written, config: next };
+    } catch (error) {
+      // Never leave a workflow on disk that the running configuration could not load.
+      try {
+        rollback(written, previous);
+      } catch (rollbackError) {
+        throw rollbackError;
+      }
+      throw error;
+    }
+  }
+}
+
+function omitRevision({ configRevision, ...workflow }: WorkflowV2 & { configRevision: string }): WorkflowV2 {
+  return workflow;
+}
+
+/** The plain regular workflow file in `directory` that already defines `repository`, if any. */
+function existingWorkflowFile(directory: string, repository: string) {
+  let names: string[];
+  try {
+    names = readdirSync(directory).filter((name) => name.endsWith(".json")).sort();
+  } catch {
+    return undefined;
+  }
+  for (const name of names) {
+    const path = join(directory, name);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat?.isFile()) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(path, "utf8")) as { repository?: unknown };
+      if (typeof parsed?.repository === "string" && parsed.repository.toLowerCase() === repository) return path;
+    } catch { /* An unreadable file is left to readNativeConfig to report. */ }
+  }
+  return undefined;
+}
+
+/** Restores `previous` over `target` atomically, or removes a newly created file. Never silent. */
+function rollback(target: string, previous: string | undefined) {
+  const temp = join(dirname(target), `.${basename(target)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    if (previous === undefined) {
+      unlinkSync(target);
+      return;
+    }
+    writeFileSync(temp, previous, { mode: 0o600, flag: "wx" });
+    renameSync(temp, target);
+  } catch (cause) {
+    try { unlinkSync(temp); } catch { /* The temp file may never have been created. */ }
+    throw new Error("workflow_rollback_failed", { cause });
+  }
 }

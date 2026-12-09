@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -58,6 +58,7 @@ function fixture(context: TestContext) {
   const instance = {
     version: 1 as const,
     selfDeploy: undefined as object | undefined,
+    workflowConfigs: undefined as string[] | undefined,
     trustedRoots: [trustedRoot],
     githubApps: { executor: { ghProfile: "local-agent" }, reviewer: { ghProfile: "grok-bot" } },
     approverGroups: {
@@ -135,7 +136,7 @@ test("merges registry repositories with configured workflows into one control-pl
   const warnings: string[] = [];
 
   const { repos, skipped } = discoverControlPlaneRepos({ config: f.load(), registryPath: f.registryPath, includeDisabled: true, onWarning: (code) => warnings.push(code) });
-  assert.deepEqual(skipped, [{ id: aliasSentinel, path: f.dead, reason: "missing_or_not_directory" }]);
+  assert.deepEqual(skipped, [{ id: aliasSentinel, path: f.dead, reason: "missing_or_not_directory", botEnabled: true }]);
   assert.deepEqual(warnings, ["repo_registry_entry_skipped:#3:missing_or_not_directory"]);
   for (const warning of warnings) {
     assert.ok(!warning.includes(aliasSentinel) && !warning.includes(f.base), `warning leaked private data: ${warning}`);
@@ -155,18 +156,29 @@ test("merges registry repositories with configured workflows into one control-pl
   ]);
 });
 
-test("hides disabled registry repositories by default and lists them on request", context => {
+test("hides disabled registry repositories by default even when a workflow configures them", context => {
   const f = fixture(context);
-  f.writeRegistry({ alpha: { path: f.alpha }, gamma: { path: f.gamma, bot: false } });
-  const enabled = discoverControlPlaneRepos({ config: f.load(), registryPath: f.registryPath });
-  assert.deepEqual(enabled.repos.map((repo) => [repo.id, repo.botEnabled]), [["alpha", true]]);
+  const sentinel = "disabled-dead-sentinel";
+  f.writeRegistry({ alpha: { path: f.alpha }, gamma: { path: f.gamma, bot: false }, [sentinel]: { path: f.dead, bot: false } });
+  f.writeJson(join(f.instanceDir, "workflows", "gamma.json"), f.workflow("owner/gamma", f.gamma));
+  const disabledWarnings: string[] = [];
+  const enabled = discoverControlPlaneRepos({ config: f.load(), registryPath: f.registryPath, onWarning: (code) => disabledWarnings.push(code) });
+  assert.deepEqual(enabled.repos.map((repo) => [repo.id, repo.repository, repo.botEnabled]), [["alpha", "owner/alpha", true]]);
+  assert.deepEqual(enabled.skipped, [], "a disabled dead entry is hidden like any other disabled entry");
   const all = discoverControlPlaneRepos({ config: f.load(), registryPath: f.registryPath, includeDisabled: true });
-  assert.deepEqual(all.repos.map((repo) => [repo.id, repo.botEnabled]), [["alpha", true], ["gamma", false]]);
+  assert.deepEqual(all.repos.map((repo) => [repo.id, repo.botEnabled, repo.configuredWorkflow]), [["alpha", true, true], ["gamma", false, true]]);
+  assert.equal(all.repos[1].discordChannel, "project");
+  assert.deepEqual(all.skipped.map((entry) => entry.id), [sentinel]);
+  for (const warning of disabledWarnings) assert.ok(!warning.includes(sentinel) && !warning.includes(f.base), warning);
+  // The operator view applies the same filter.
+  const { ops } = f.selfOps({ operatorGroup: "operators" });
+  assert.deepEqual(ops.listRepos().repos.map((repo) => repo.id), ["alpha"]);
+  assert.deepEqual(ops.listRepos({ includeDisabled: true }).repos.map((repo) => [repo.id, repo.botEnabled]), [["alpha", true], ["gamma", false]]);
   // Missing registry file: only configured workflows remain, with one code-only warning and no throw.
   const warnings: string[] = [];
   const missing = discoverControlPlaneRepos({ config: f.load(), registryPath: join(f.base, "absent.json"), onWarning: (code) => warnings.push(code) });
-  assert.deepEqual(missing, { repos: [{ id: null, repository: "owner/alpha", canonicalPath: realpathSync.native(f.alpha), botEnabled: true, hasAgentsMd: true,
-    configuredWorkflow: true, discordChannel: "project", channelId: projectChannel }], skipped: [] });
+  assert.deepEqual(missing.repos.map((repo) => [repo.id, repo.repository, repo.botEnabled]), [[null, "owner/alpha", true], [null, "owner/gamma", true]]);
+  assert.deepEqual(missing.skipped, []);
   assert.deepEqual(warnings, ["repo_registry_unreadable"]);
 });
 
@@ -344,4 +356,103 @@ test("validates workflow bindings before writing and rolls back when the reload 
     assert.equal(readFileSync(target, "utf8"), original, `${expected} must not replace the previous file`);
   }
   assert.equal(existsSync(join(f.base, "escape")), false);
+});
+
+test("updates an existing instance workflow file in place instead of adding a second definition", async context => {
+  const f = fixture(context);
+  const custom = join(f.instanceDir, "workflows", "gamma.json");
+  f.writeJson(custom, f.workflow("owner/gamma", f.gamma));
+  // Explicit workflow lists keep working as long as they already name the file being updated.
+  f.instance.workflowConfigs = [join(f.builtinConfigDir, "workflows", "alpha.json"), custom];
+  f.save();
+  const { ops, config } = f.selfOps({ operatorGroup: "operators" });
+
+  const result = await ops.upsertWorkflow({ actor: operator, workflow: f.workflow("Owner/Gamma", f.gamma, "project", { baseBranch: "dev" }) });
+  assert.equal(result.path, realpathSync(custom));
+  assert.deepEqual(readdirSync(join(f.instanceDir, "workflows")), ["gamma.json"], "no owner__gamma.json duplicate is created");
+  assert.deepEqual(JSON.parse(readFileSync(custom, "utf8")), f.workflow("Owner/Gamma", f.gamma, "project", { baseBranch: "dev" }));
+  assert.equal(config().v2Workflows!.get("owner/gamma")?.baseBranch, "dev");
+  assert.equal(config().v2Workflows!.has("owner/alpha"), true);
+  assert.equal(statMode(custom), 0o600);
+});
+
+function statMode(path: string) {
+  return lstatSync(path).mode & 0o777;
+}
+
+test("refuses a write that an explicit workflowConfigs list would never load, and cleans it up", async context => {
+  const f = fixture(context);
+  f.instance.workflowConfigs = [join(f.builtinConfigDir, "workflows", "alpha.json")];
+  f.save();
+  const { ops, config } = f.selfOps({ operatorGroup: "operators" });
+  const target = join(f.instanceDir, "workflows", "owner__gamma.json");
+  await assert.rejects(ops.upsertWorkflow({ actor: operator, workflow: f.workflow("owner/gamma", f.gamma) }), /^Error: workflow_override_not_loaded$/);
+  assert.equal(existsSync(target), false, "the ineffective override is removed again");
+  assert.deepEqual([...config().v2Workflows!.keys()], ["owner/alpha"]);
+  assert.deepEqual(readdirSync(join(f.instanceDir, "workflows")), []);
+
+  // A file the explicit list already names is updated in place and therefore does load.
+  const listed = join(f.instanceDir, "workflows", "gamma-custom.json");
+  f.writeJson(listed, f.workflow("owner/gamma", f.gamma));
+  f.instance.workflowConfigs = [join(f.builtinConfigDir, "workflows", "alpha.json"), listed];
+  f.save();
+  const second = f.selfOps({ operatorGroup: "operators" });
+  const updated = await second.ops.upsertWorkflow({ actor: operator, workflow: f.workflow("owner/gamma", f.gamma, "project", { baseBranch: "dev" }) });
+  assert.equal(updated.path, realpathSync(listed));
+  assert.equal(second.config().v2Workflows!.get("owner/gamma")?.baseBranch, "dev");
+  assert.deepEqual(readdirSync(join(f.instanceDir, "workflows")), ["gamma-custom.json"]);
+});
+
+test("serializes concurrent workflow writes so a failed rollback never removes a later success", async context => {
+  const f = fixture(context);
+  let calls = 0;
+  const events: string[] = [];
+  const { ops, config } = f.selfOps({ operatorGroup: "operators", onReloadConfig: async () => {
+    const call = ++calls;
+    events.push(`start-${call}`);
+    await new Promise((resolve) => setTimeout(resolve, call === 1 ? 40 : 5));
+    events.push(`end-${call}`);
+    if (call === 1) throw new Error("first_reload_rejected");
+  } });
+  const target = join(f.instanceDir, "workflows", "owner__gamma.json");
+  const second = f.workflow("owner/gamma", f.gamma, "project", { baseBranch: "dev" });
+
+  const results = await Promise.allSettled([
+    ops.upsertWorkflow({ actor: operator, workflow: f.workflow("owner/gamma", f.gamma) }),
+    ops.upsertWorkflow({ actor: operator, workflow: second }),
+  ]);
+  assert.deepEqual(results.map((result) => result.status), ["rejected", "fulfilled"]);
+  assert.equal((results[0] as PromiseRejectedResult).reason.message, "first_reload_rejected");
+  assert.deepEqual(events, ["start-1", "end-1", "start-2", "end-2"], "reloads never overlap");
+  assert.deepEqual(JSON.parse(readFileSync(target, "utf8")), second, "the first rollback does not delete the second write");
+  assert.equal(config().v2Workflows!.get("owner/gamma")?.baseBranch, "dev");
+  assert.deepEqual(readdirSync(join(f.instanceDir, "workflows")), ["owner__gamma.json"]);
+  assert.equal(calls, 2);
+});
+
+test("restores the previous override atomically and reports a rollback that cannot complete", async context => {
+  const f = fixture(context);
+  const workflowsDir = join(f.instanceDir, "workflows");
+  const target = join(workflowsDir, "owner__gamma.json");
+  mkdirSync(workflowsDir);
+  const original = `${JSON.stringify(f.workflow("owner/gamma", f.gamma), null, 2)}\n`;
+  writeFileSync(target, original, { mode: 0o600 });
+  const valid = f.workflow("owner/gamma", f.gamma, "project", { baseBranch: "dev" });
+  const rejecting = () => f.selfOps({ operatorGroup: "operators", onReloadConfig: () => { throw new Error("reload_rejected"); } });
+
+  // A directory squatting on the former fixed `.rollback` name must not defeat the restore.
+  mkdirSync(`${target}.rollback`);
+  await assert.rejects(rejecting().ops.upsertWorkflow({ actor: operator, workflow: valid }), /reload_rejected$/);
+  assert.equal(readFileSync(target, "utf8"), original);
+  assert.deepEqual(readdirSync(workflowsDir).filter((name) => name !== "owner__gamma.json.rollback"), ["owner__gamma.json"]);
+
+  // When the restore itself cannot write, the failure is reported instead of swallowed: the
+  // consumer rejects the reload and makes the directory unwritable before rollback runs.
+  const unrollable = f.selfOps({ operatorGroup: "operators", onReloadConfig: () => { chmodSync(workflowsDir, 0o500); throw new Error("reload_rejected"); } });
+  try {
+    await assert.rejects(unrollable.ops.upsertWorkflow({ actor: operator, workflow: valid }), /^Error: workflow_rollback_failed$/);
+  } finally {
+    chmodSync(workflowsDir, 0o700);
+  }
+  assert.deepEqual(readdirSync(workflowsDir).filter((name) => !name.includes(".tmp")), ["owner__gamma.json", "owner__gamma.json.rollback"]);
 });
