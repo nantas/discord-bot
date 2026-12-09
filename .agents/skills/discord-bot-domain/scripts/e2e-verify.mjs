@@ -490,13 +490,12 @@ async function restartLaunchAgent({ exec, label, service, pid, alive, wait, tole
     await kickstart();
     return;
   }
-  if (!tolerateExited) {
-    await checked(exec, '/bin/launchctl', ['kill', 'SIGTERM', service], {}, 'could not request LaunchAgent shutdown');
-  } else if (alive(pid)) {
+  if (pid) {
     try {
       await checked(exec, '/bin/launchctl', ['kill', 'SIGTERM', service], {}, 'could not request LaunchAgent shutdown');
     } catch (error) {
-      if (alive(pid)) throw error;
+      // A crash-looping PID may exit on its own before SIGTERM lands; tolerating that exit must not skip the wait below.
+      if (!tolerateExited || alive(pid)) throw error;
     }
   }
   for (let attempt = 0; attempt < 30 && alive(pid); attempt++) await wait(1000);

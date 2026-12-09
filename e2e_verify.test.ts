@@ -894,7 +894,7 @@ for (const transient of ["alive", "exited", "exits during kill"] as const) {
     assert.equal(result.applied, true);
     assert.equal(result.previousPid, 4321);
     assert.equal(f.current().sha, f.sha);
-    assert.deepEqual(actions, transient === "exited" ? ["kickstart"] : ["kill", "kickstart"]);
+    assert.deepEqual(actions, ["kill", "kickstart"]);
   });
 }
 
