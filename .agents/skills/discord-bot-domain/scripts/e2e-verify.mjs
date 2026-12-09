@@ -648,9 +648,7 @@ export async function rollout({ apply = false, rollback = false, allowStopped = 
           // Restore service even if capturing a clean recovery log window fails.
           let rollbackSince;
           try { rollbackSince = await logMarkers(readLog, stdoutLog, stderrLog); } catch { /* recovery still needs a restart */ }
-          const rollbackExcludedPid = await restartLaunchAgent({ exec: recoveryExec, label, service, pid: replacement.pid, alive, wait: recoveryWait, tolerateExited: true,
-            captureLogSince: async () => { try { return await logMarkers(readLog, stdoutLog, stderrLog); } catch { return undefined; } },
-            commitLogSince: marker => { if (marker) rollbackSince = marker; } });
+          const rollbackExcludedPid = await restartLaunchAgent({ exec: recoveryExec, label, service, pid: replacement.pid, alive, wait: recoveryWait, tolerateExited: true });
           const restored = await waitForRelease({ ...options, exec: recoveryExec, logSince: rollbackSince }, previous, rollbackExcludedPid, recoveryWait);
           failure.diagnostic.rollbackHealthy = Boolean(rollbackSince && restored.healthy);
         } catch { /* keep the original rollout failure and recovery status */ }
