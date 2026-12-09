@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "discordPresentation", "webListener", "callbackListener", "transaction", "relayTransport"],
+  "required": ["version", "discordPresentation", "webListener", "transaction", "relayTransport"],
   "$defs": {
     "seconds": {"type": "integer", "minimum": 1},
     "listener": {
@@ -12,14 +12,15 @@
   },
   "properties": {
     "version": {"const": 1},
-    "bucketSeconds": {"const": 3600},
+    "bucketSeconds": {"const": 3600, "deprecated": true, "description": "Retired with the legacy Bucket runtime. Accepted so existing configs keep loading; never read."},
     "bucketSchedule": {
       "type": "object", "additionalProperties": false, "required": ["timezone", "boundaries"],
       "properties": {
         "timezone": {"type": "string", "minLength": 1},
         "boundaries": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 0, "maximum": 23}}
       },
-      "default": {"timezone": "Asia/Shanghai", "boundaries": [0, 8, 12, 14, 16, 18, 20, 22]}
+      "deprecated": true,
+      "description": "Retired with the legacy Bucket runtime. Accepted so existing configs keep loading; never read."
     },
     "channels": {
       "type": "object",
@@ -46,7 +47,7 @@
       }
     },
     "webListener": {"$ref": "#/$defs/listener"},
-    "callbackListener": {"$ref": "#/$defs/listener"},
+    "callbackListener": {"$ref": "#/$defs/listener", "deprecated": true, "description": "Retired with the model HTTP callback. Accepted so existing configs keep loading; never read."},
     "transaction": {
       "type": "object", "additionalProperties": false,
       "required": ["maxConcurrentTransactions", "leaseSeconds", "heartbeatSeconds", "dispatchTimeoutSeconds"],

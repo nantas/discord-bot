@@ -13,11 +13,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createContext, Script } from "node:vm";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { openDurableCallbacks } from "../durable_callbacks.ts";
-import type { DurableRuntime } from "../durable_runtime.ts";
 import { DurableStore } from "../durable_store.ts";
 import { stableKey } from "../event_router.ts";
-import { EventStore, type RouteIntent } from "../event_store.ts";
+import { EventStore } from "../event_store.ts";
 import { readNativeConfig, resolveOperatorSecret, resolveSecret } from "../native_config.ts";
 import type { WebConsoleOptions } from "./server.ts";
 import { renderWebConsolePage } from "./ui.ts";
@@ -124,13 +122,18 @@ function storeFixture(t: TestContext, now = () => time) {
     const requestId = `dispatch-${id}`;
     const decision = { action: "CONSULT" as const, description,
       route: { configRevision: "fixture-revision", matchKind: "matrix" as const, issueType: "type:task", issueStage: "draft" } };
-    const intent: RouteIntent = { requestId, ref, event, decision,
-      state: { kind: "issue", state: "open", labels: ["type:task"], stage: "draft", updatedAt: hour },
+    const intent = { requestId, ref, event, decision,
+      state: { kind: "issue" as const, state: "open" as const, labels: ["type:task"], stage: "draft", updatedAt: hour },
       pointer: { ...ref, deliveryId: event.deliveryId, event: event.name, action: event.action, receivedAt: hour },
       envelope: { ...decision, version: 1, transactionId: id, requestId, repository: ref.repository.fullName, object: ref.object,
         event, role: "execution", authorization: { source: "repository-policy", evidenceRef: "fixture-policy" } },
     };
-    return { tx: store.admit(intent, stateDir), intent };
+    events.db.prepare(`INSERT INTO transactions (transactionId, requestId, envelope, repository, repository_id,
+      object_kind, object_number, observed, phase, status, version, role, sessionId, generation, workspace, piSession,
+      replayAfter, summary, nextProbe, updated_at, ready_at, last_progress_at)
+      VALUES (?, ?, ?, ?, 1, 'issue', 42, ?, 'dispatch', 'queued', 1, 'execution', ?, 1, ?, ?, 0, ?, 0, ?, ?, ?)`)
+      .run(id, requestId, JSON.stringify(intent.envelope), ref.repository.fullName, JSON.stringify(intent.state), id, stateDir, id, description, now(), now(), now());
+    return { tx: store.transaction(id)!, intent };
   }
   function worker(id: string, sessionId: string, ...items: object[]) {
     const directory = join(stateDir, "worker-sessions", stableKey("worker-session", id));
@@ -140,10 +143,7 @@ function storeFixture(t: TestContext, now = () => time) {
     writeFileSync(path, [header, ...items].map((item) => JSON.stringify(item) + "\n").join(""));
     return { path, directory, header };
   }
-  function legacyBucket(conversationId: number | null = null, version = 0) {
-    events.db.prepare("INSERT INTO hourly_buckets VALUES (?, ?, ?, ?)").run(hour, conversationId, version, now());
-  }
-  return { stateDir, events, store, admit, worker, legacyBucket };
+  return { stateDir, events, store, admit, worker };
 }
 
 test("console binds only to IPv4 loopback and enforces viewer HTTP boundaries", async (t) => {
@@ -279,39 +279,6 @@ test("instance configuration supports legacy viewers and requires distinct opera
   assert.throws(() => readNativeConfig(instancePath), /web\.operatorSecretRef.*web\.secretRef/);
 });
 
-test("operator retry rejects the viewer and fails closed if distinct references resolve to the same value", async (t) => {
-  const f = storeFixture(t);
-  const { tx } = f.admit("active");
-  const viewerEnv = "DISCORD_WEB_TEST_VIEWER";
-  const operatorEnv = "DISCORD_WEB_TEST_OPERATOR";
-  for (const [name, value] of [[viewerEnv, viewer], [operatorEnv, operator]]) {
-    const previous = process.env[name];
-    t.after(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous; });
-    process.env[name] = value;
-  }
-  // Run the real callback HTTP authentication and stop before any recovery side effects.
-  const retryBlocked = t.mock.fn(async () => tx);
-  const runtime = { store: f.store, retryBlocked } as unknown as DurableRuntime;
-  const service = await openDurableCallbacks(runtime, { port: 0,
-    operatorSecret: () => resolveOperatorSecret(`env:${operatorEnv}`, `env:${viewerEnv}`) });
-  t.after(service.close);
-  const disabled = await openDurableCallbacks(runtime, { port: 0 });
-  t.after(disabled.close);
-  const retry = (url: string, credential: string) => fetch(`${url}/v1/operator/transactions/retry`, {
-    method: "POST", headers: { ...jsonHeaders, authorization: `Bearer ${credential}` }, signal: AbortSignal.timeout(5_000),
-    body: JSON.stringify({ transactionId: tx.transactionId, generation: 1, version: 1, evidence: "fixture audit" }),
-  });
-  assert.equal((await retry(disabled.url, operator)).status, 404);
-  assert.equal((await retry(service.url, viewer)).status, 401);
-  assert.equal(retryBlocked.mock.callCount(), 0);
-  assert.equal((await retry(service.url, operator)).status, 200);
-  process.env[operatorEnv] = viewer;
-  assert.equal((await retry(service.url, viewer)).status, 401);
-  delete process.env[viewerEnv];
-  process.env[operatorEnv] = operator;
-  assert.equal((await retry(service.url, operator)).status, 401);
-  assert.equal(retryBlocked.mock.callCount(), 1);
-});
 
 type Page<Item> = { items: Item[]; nextCursor: string | null };
 function pagePath(path: string, cursor: string | null, limit = 1) {
@@ -389,121 +356,6 @@ test("snapshot scrubs path segments and credentials from a release ref while kee
   assert.equal(release.sourceRef, "feature/ghp_fakeCredential/Users/fixture/private-project");
 });
 
-test("snapshot and paginated views expose committed SQLite and worker records with credentials redacted", async (t) => {
-  const f = storeFixture(t);
-  const capability = "A".repeat(43);
-  const digest = "b".repeat(64);
-  const launchName = "private-worker.launch.json";
-  const stdout = `before${viewer}after before${operator}after ${hostileText}`;
-  const output = `${stdout}\n${capability}\ntransaction_capabilities (${digest})\ncallback_receipts.digest=${digest}\n./${launchName}`;
-  const { tx, intent } = f.admit("active", output);
-  const other = f.admit("finished").tx;
-  f.store.phase(other, "收尾", "completed", "Complete", null, null);
-  const approval = f.store.openApproval(tx, "ask-approval", "work", "Review the planned change?", "maintainers", intent.state);
-  f.events.route(intent);
-  f.events.finishRoute(intent.requestId, "complete");
-  const subscription = { ...tx, ...intent.ref, replayAfter: 0, eventActions: [{ event: "issues", actions: ["edited"] }] };
-  const active = f.events.subscribe({ ...subscription, requestId: "subscribe-current" });
-  const historical = f.events.subscribe({ ...subscription, requestId: "subscribe-previous" });
-  f.events.unsubscribe({ ...tx, ...historical, requestId: "unsubscribe-previous", reason: "fixture ended", evidenceRef: "fixture" });
-  const binding = f.events.pendingReplays()[0];
-  assert.equal(binding.subscriptionId, active.subscriptionId);
-  f.events.finishReplay(binding);
-  const delivered = { ...intent.event, eventKey: "follow-up-edit", action: "edited" };
-  f.events.deliver(binding, intent.ref, intent.state, delivered, { ...intent.pointer, action: "edited" }, 1);
-  f.events.ackDelivery(f.events.pendingDeliveries()[0]);
-  const eventTime = new Date(time).toISOString();
-  f.events.db.prepare("UPDATE event_routes SET created_at = ? WHERE requestId = ?").run(eventTime, tx.requestId);
-  f.events.db.prepare("UPDATE event_deliveries SET created_at = ? WHERE transactionId = ?").run(eventTime, tx.transactionId);
-  f.events.db.prepare("INSERT INTO transaction_capabilities VALUES (?, 1, 'execution', ?, ?, '[]')")
-    .run(tx.transactionId, tx.sessionId, Buffer.from(digest, "hex"));
-  f.events.db.prepare("INSERT INTO callback_receipts VALUES (?, 'callback-record', ?, 'execution', ?, 1, ?, 0)")
-    .run(tx.transactionId, digest, tx.sessionId, JSON.stringify({ toolResult: output, transaction_capabilities: [capability] }));
-  const current = f.worker(tx.transactionId, tx.piSession, { type: "toolResult", stdout: output, callbackToken: capability }, { type: "message", text: "Latest worker message" });
-  f.worker(tx.transactionId, "previous-session", { type: "message", text: "Old worker message" });
-  writeFileSync(join(current.directory, "fixture.launch.jsonl"), JSON.stringify({ ...current.header, id: "fixture.launch" }) + "\n{}");
-
-  const statePath = join(f.stateDir, "discord-ask.sqlite3");
-  const pi = await openNodeSqliteStorage(statePath);
-  await pi.close(BACKGROUND_CONTEXT);
-  const writer = new DatabaseSync(statePath);
-  t.after(() => writer.close());
-  writer.exec(`INSERT INTO conversations VALUES (2, NULL, NULL, '{"title":"Control conversation"}'), (3, 2, NULL, '{}'), (4, NULL, NULL, '{}');
-    INSERT INTO tasks VALUES (5, 3, '"test-task"', 'running', 0, 0, '{}');
-    INSERT INTO conversations VALUES (6, NULL, 5, '{}');
-    INSERT INTO entries VALUES (10, 6, NULL, 1, '{"text":"Nested task message"}'), (11, 4, NULL, 2, '{"text":"Unrelated conversation"}');
-    INSERT INTO documents VALUES (20, '"test-document"', 0, '"test-key"', 'task', 5, 2, NULL, '{}');`);
-  writer.prepare("INSERT INTO document_revisions VALUES (20, 2, 'base', 0, ?)").run(JSON.stringify({ toolResult: output }));
-  f.legacyBucket(2, 4);
-  const web = await consoleFixture(t, f.stateDir);
-  const headers = await web.signIn();
-
-  const snapshot = await readJson<Snapshot>(web, snapshotPath, headers);
-  assert.equal(opened.get(statePath), true);
-  assert.equal(opened.get(join(f.stateDir, "events.sqlite3")), true);
-  assert.equal(snapshot.currentHour, hour);
-  assert.ok(snapshot.bucket);
-  assert.match(snapshot.bucket.ref, /^~1\.[A-Za-z0-9_-]+$/);
-  const { ref: bucketRef, ...bucketFields } = snapshot.bucket;
-  assert.deepEqual(bucketFields, { hour, conversationId: 2, ledgerVersion: 4, createdAt: time, ledgerEntryCount: 6 });
-  assert.deepEqual(snapshot.buckets, [snapshot.bucket]);
-  assert.equal(snapshot.ledger.version, 4);
-  assert.deepEqual(snapshot.ledger.entries.map(({ transactionId, phase }) => ({ transactionId, phase })),
-    [{ transactionId: "active", phase: "等待审批" }]);
-  assert.deepEqual(snapshot.transactions.map(({ transactionId, phase, status, approvalCount }) => ({ transactionId, phase, status, approvalCount })), [
-    { transactionId: "active", phase: "等待审批", status: "waiting-approval", approvalCount: 1 },
-    { transactionId: "finished", phase: "收尾", status: "completed", approvalCount: 0 },
-  ]);
-  assert.deepEqual(snapshot.subscriptions.map((sub) => sub.subscriptionId), [active.subscriptionId]);
-  assert.deepEqual(snapshot.historicalSubscriptions.map((sub) => sub.subscriptionId), [historical.subscriptionId]);
-  assert.deepEqual(snapshot.recentRoutes.map(({ requestId, action, status }) => ({ requestId, action, status })),
-    [{ requestId: "dispatch-active", action: "CONSULT", status: "complete" }]);
-  assert.deepEqual(snapshot.recentDeliveries.map(({ eventKey, receipt }) => ({ eventKey, ack: receipt.eventKey })),
-    [{ eventKey: "follow-up-edit", ack: "follow-up-edit" }]);
-
-  const firstBucket = await readJson<Page<unknown> & { conversation: unknown }>(web, pagePath(bucketPath, null), headers);
-  assert.deepEqual(firstBucket.conversation, { title: "Control conversation" });
-  assert.deepEqual(await readJson(web, `/v1/view/buckets/${bucketRef}/transcript?limit=100`, headers),
-    await readJson(web, `${bucketPath}?limit=100`, headers));
-  const bucket = await collectPages<{ kind: string; content: { text?: string; toolResult?: string } }>(web, bucketPath, headers);
-  assert.deepEqual(bucket.items.map(({ kind }) => kind), ["entry", "document"]);
-  assert.deepEqual(bucket.items[0].content, { text: "Nested task message" });
-  const context = await collectPages<{ kind: string; content: Record<string, unknown> }>(web, contextPath, headers);
-  assert.deepEqual(context.items.map(({ kind }) => kind),
-    ["callback", "approval", "delivery", "route", "eventCallback", "eventCallback", "eventCallback", "subscription", "subscription"]);
-  assert.equal(context.items[1].content.approvalId, approval.approvalId);
-  assert.equal(context.items[1].content.question, "Review the planned change?");
-  assert.equal(context.items[0].content.requestId, "callback-record");
-  assert.ok(!Object.hasOwn(context.items[0].content, "digest"));
-  const contextMetadata = await readJson<{ transaction: { envelope: { event: { eventKey: string } }; observed: { labels: string[] } } }>(web, contextPath, headers);
-  assert.equal(contextMetadata.transaction.envelope.event.eventKey, "event-active");
-  assert.deepEqual(contextMetadata.transaction.observed.labels, ["type:task"]);
-  const worker = await collectPages<{ type: string; text?: string; stdout?: string }>(web, transcriptPath, headers);
-  assert.deepEqual(worker.items.map(({ type }) => type), ["session", "toolResult", "message"]);
-  assert.equal(worker.items[2].text, "Latest worker message");
-  assert.ok(!Object.hasOwn(worker.items[1], "callbackToken"));
-  const previous = await readJson<Page<{ text?: string }> & { sessions: { id: string }[]; sessionId: string }>(web,
-    `${transcriptPath}?sessionId=previous-session`, headers);
-  assert.equal(previous.sessionId, "previous-session");
-  assert.deepEqual(previous.sessions.map((session) => session.id).sort(), ["previous-session", tx.piSession].sort());
-  assert.equal(previous.items[1].text, "Old worker message");
-  assert.equal((await web.request(`${transcriptPath}?sessionId=unknown`, { headers })).status, 404);
-
-  for (const view of [snapshot, bucket.pages, context.pages, worker.pages]) {
-    const serialized = JSON.stringify(view);
-    for (const credential of [viewer, operator, capability, digest, launchName]) {
-      assert.ok(!serialized.includes(credential), `response leaked fixture credential ${credential}`);
-    }
-    assert.ok(serialized.includes(`before[REDACTED]after before[REDACTED]after ${hostileText}`));
-  }
-  const cursor = worker.pages[0].nextCursor;
-  assert.ok(cursor);
-  for (const invalid of [pagePath(contextPath, cursor), pagePath(`${transcriptPath}?sessionId=previous-session`, cursor),
-    pagePath(transcriptPath, cursor.slice(1)), `${transcriptPath}?offset=1`, `${transcriptPath}?limit=0`]) {
-    assert.equal((await web.request(invalid, { headers })).status, 400, invalid);
-  }
-});
-
 type Snapshot = {
   cursor: { persisted: number; acknowledged: number };
   streamCursor: number;
@@ -518,374 +370,6 @@ type Snapshot = {
   recentRoutes: { requestId: string; action: string; status: string }[];
   recentDeliveries: { eventKey: string; receipt: { eventKey: string } }[];
 };
-
-test("inbox separates match outcome, successful delivery ACK, routing, and ignored pointers", async (t) => {
-  const f = storeFixture(t);
-  const { tx, intent } = f.admit("inbox-target");
-  f.events.db.exec("UPDATE event_cursor SET persisted = 9, acknowledged = 7");
-  const insert = f.events.db.prepare(`INSERT INTO event_inbox
-    (position, sequence, deliveryId, repositoryId, objectKind, objectNumber, pointer, status, event, match_outcome, created_at)
-    VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`);
-  const pointer = { ...intent.pointer, diagnostic: `Bearer ${"a".repeat(28)} ${viewer}`, nested: { token: "private-record" } };
-  const fixtures = [
-    [1, "processed", "subscribed", "acked"], [2, "processed", "unsubscribed", "routed"],
-    [3, "processed", "already_delivered", "unacked"], [4, "processed", "already_delivered", "stale-ack"],
-    [5, "untrusted", null, null], [6, "pending", null, null], [7, "ignored", null, null],
-    [8, "processed", null, "legacy-sub"], [9, "processed", null, "legacy-route"],
-    [10, "duplicate", null, null], [11, "object_gone", null, null],
-  ] as const;
-  for (const [position, status, outcome, eventKey] of fixtures) {
-    const object = status === "ignored" ? { kind: "repository" } : pointer.object;
-    insert.run(position, position, `delivery-${position}`, object.kind, "number" in object ? object.number : null,
-      JSON.stringify({ ...pointer, object, deliveryId: `delivery-${position}` }), status,
-      eventKey ? JSON.stringify({ ...intent.event, eventKey }) : null, outcome, position === 1 ? new Date(time).toISOString() : null);
-  }
-  const delivery = f.events.db.prepare(`INSERT INTO event_deliveries
-    (deliveryRequestId, transactionId, eventKey, payload, ordering, receipt, stale, acked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
-  for (const [index, eventKey, acknowledged, stale] of [[1, "acked", true, 0], [3, "unacked", false, 0],
-    [4, "stale-ack", true, 1], [8, "legacy-sub", false, 0]] as const) {
-    delivery.run(`request-${index}`, tx.transactionId, eventKey, JSON.stringify({ ...intent, pointer }), index,
-      acknowledged ? JSON.stringify({ eventKey }) : null, stale, index === 1 ? hour : null);
-  }
-  const route = f.events.db.prepare(`INSERT INTO event_routes (routeKey, eventKey, requestId, payload, action, status)
-    VALUES (?, ?, ?, ?, 'CONSULT', 'complete')`);
-  route.run("route-2", "routed", "route-request-2", JSON.stringify(intent));
-  route.run("route-9", "legacy-route", "route-request-9", JSON.stringify(intent));
-  const web = await consoleFixture(t, f.stateDir);
-  const headers = await web.signIn();
-  type Inbox = { position: number; timestamp: string; status: string; matchOutcome: string | null; rawUrl: string;
-    deliveries: { transactionId: string; transactionRef: string; acknowledged: boolean; stale: boolean; ackedAt: string | null;
-      rawUrl: string }[];
-    route: { action: string; decision: { route: { matchKind: string } }; rawUrl: string } | null };
-  const path = "/v1/view/inbox";
-  const all = await collectPages<Inbox>(web, path, headers, 2);
-  assert.deepEqual(all.items.map(({ position }) => position), [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
-  const page = await readJson<Page<Inbox> & { hasMore: boolean; cursor: Snapshot["cursor"] }>(web, `${path}?limit=1`, headers);
-  assert.equal(page.hasMore, true);
-  assert.deepEqual(page.cursor, { persisted: 9, acknowledged: 7 });
-  assert.deepEqual(Object.fromEntries(all.items.map((item) => [item.position, item.matchOutcome])), {
-    1: "subscribed", 2: "unsubscribed", 3: "already_delivered", 4: "already_delivered", 5: "untrusted", 6: null,
-    7: null, 8: "subscribed", 9: "unsubscribed", 10: "duplicate", 11: "stale",
-  });
-  const byPosition = new Map(all.items.map((item) => [item.position, item]));
-  assert.equal(byPosition.get(7)?.status, "ignored");
-  assert.equal(byPosition.get(6)?.status, "pending");
-  assert.equal(byPosition.get(2)?.timestamp, "2026-01-01T03:00:00.000Z");
-  const ack = byPosition.get(1)!.deliveries[0];
-  assert.deepEqual({ ...ack, rawUrl: undefined, deliveryRequestId: undefined, transactionRef: undefined }, {
-    transactionId: tx.transactionId, acknowledged: true, stale: false, ackedAt: hour, rawUrl: undefined, deliveryRequestId: undefined,
-    transactionRef: undefined,
-  });
-  assert.match(ack.transactionRef!, /^~1\.[A-Za-z0-9_-]+$/);
-  assert.equal(byPosition.get(3)!.deliveries[0].acknowledged, false);
-  assert.equal(byPosition.get(4)!.deliveries[0].stale, true);
-  const decision = byPosition.get(2)!.route!;
-  assert.equal(decision.action, "CONSULT");
-  assert.equal(decision.decision.route.matchKind, "matrix");
-  for (const [filter, positions] of Object.entries({ subscribed: [8, 1], unsubscribed: [9, 2], delivered: [1], attention: [11, 5, 4] })) {
-    const result = await collectPages<Inbox>(web, `${path}?filter=${filter}`, headers);
-    assert.deepEqual(result.items.map(({ position }) => position), positions, filter);
-  }
-  const summary = await readJson<Snapshot & { inboxCounts: unknown }>(web, snapshotPath, headers);
-  assert.deepEqual(summary.cursor, page.cursor);
-  assert.deepEqual(summary.inboxCounts, { total: 11, subscribed: 2, unsubscribed: 2, pending: 1, delivered: 1, attention: 3 });
-  assert.equal(byPosition.get(1)!.rawUrl, "/v1/view/raw/inbox/1");
-  const raw = await readJson<{ pointer: Record<string, unknown> }>(web, byPosition.get(1)!.rawUrl, headers);
-  assert.equal(raw.pointer.diagnostic, "[REDACTED] [REDACTED]");
-  assert.deepEqual(raw.pointer.nested, {});
-  const rawDelivery = await readJson<{ deliveryRequestId: string }>(web, ack.rawUrl, headers);
-  assert.equal(rawDelivery.deliveryRequestId, "request-1");
-  const rawRoute = await readJson<{ routeKey: string }>(web, decision.rawUrl, headers);
-  assert.equal(rawRoute.routeKey, "route-2");
-  for (const invalid of [`${path}?filter=unknown`, `${path}?filter=all&filter=all`, pagePath(`${path}?filter=subscribed`, page.nextCursor),
-    "/v1/view/raw/inbox/01", "/v1/view/raw/inbox/a%2Fb", "/v1/view/raw/unknown/1", "/v1/view/raw/inbox/1?token=ignored"]) {
-    assert.equal((await web.request(invalid, { headers })).status, 400, invalid);
-  }
-  assert.equal((await web.request("/v1/view/raw/inbox/999", { headers })).status, 404);
-  const rawResponse = await web.request(byPosition.get(1)!.rawUrl, { headers });
-  assert.match(rawResponse.headers.get("content-security-policy") ?? "", /default-src 'none'/);
-  for (const endpoint of [path, byPosition.get(1)!.rawUrl]) {
-    assert.equal((await web.request(endpoint, { headers, method: "POST" })).status, 405);
-    assert.equal((await web.request(endpoint, { headers: { ...headers, origin: "https://example.test" } })).status, 403);
-  }
-});
-
-test("timeline and list pages clamp limits, keep tied timestamps stable, and reject cross-view cursors", async (t) => {
-  const f = storeFixture(t);
-  const { tx, intent } = f.admit("active");
-  f.admit("queued");
-  f.store.phase(tx, "Running", "running", "Working on the issue", null, null);
-  const waiting = f.admit("waiting").tx;
-  f.store.phase(waiting, "Review", "waiting-approval", "Needs approval", null, "Check scope");
-  const blocked = f.admit("blocked").tx;
-  f.store.phase(blocked, "Recovery", "waiting-human", "Needs help", null, "Runner unavailable");
-  const done = f.admit("done").tx;
-  f.store.phase(done, "Finish", "completed", "Concluded", null, null);
-  f.legacyBucket();
-  f.events.db.exec(`INSERT INTO hourly_buckets VALUES ('2026-01-01T02:00:00Z', NULL, 0, ${time - 3600_000})`);
-  const pointer = JSON.stringify({ ...intent.pointer, receivedAt: new Date(time).toISOString() });
-  f.events.db.prepare(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < 116)
-    INSERT INTO event_inbox (position, sequence, deliveryId, repositoryId, objectKind, objectNumber, pointer, status, created_at)
-    SELECT i, i, 'delivery-' || i, 1, 'issue', 42, ?, 'pending', CASE WHEN i % 2 = 0 THEN ? END FROM ids`)
-    .run(pointer, new Date(time).toISOString());
-  f.events.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering)
-    VALUES ('delivery-one', 'active', 'event-one', ?, 1)`).run(JSON.stringify({ ...intent, pointer: JSON.parse(pointer) }));
-  f.events.db.prepare(`INSERT INTO transaction_effects (key, transactionId, kind, target, receipt, created_at)
-    VALUES ('discord-one', 'active', 'discord-send', 'channel', 'complete', ?)`).run(time);
-  f.events.db.prepare(`INSERT INTO callback_receipts (transactionId, requestId, digest, role, sessionId, generation, receipt, created_at)
-    VALUES ('active', 'callback-one', 'secret-digest', 'execution', ?, 1, '{}', ?)`).run(tx.sessionId, time);
-  const web = await consoleFixture(t, f.stateDir);
-  const headers = await web.signIn();
-  type Entry = { id: string; category: string; timestamp: string; rawUrl: string; title: string };
-  const timelinePath = "/v1/view/timeline";
-  for (const path of [timelinePath, "/v1/view/inbox"]) {
-    assert.equal((await readJson<Page<Entry>>(web, path, headers)).items.length, 30);
-    const max = await readJson<Page<Entry> & { hasMore: boolean }>(web, `${path}?limit=1000`, headers);
-    assert.equal(max.items.length, 100);
-    assert.equal(max.hasMore, true);
-    const last = await readJson<Page<Entry> & { hasMore: boolean }>(web, pagePath(path, max.nextCursor, 100), headers);
-    assert.equal(last.items.length, path === timelinePath ? 35 : 16);
-    assert.equal(last.nextCursor, null);
-    assert.equal(last.hasMore, false);
-  }
-  const result = await collectPages<Entry>(web, timelinePath, headers, 9);
-  assert.equal(new Set(result.items.map(({ id }) => id)).size, 135);
-  assert.deepEqual(result.items.slice(0, 9).map(({ category }) => category), Array(9).fill("ledger"));
-  assert.deepEqual(result.items.slice(9, 18).map(({ category }) => category),
-    ["bucket", "message", "message", "transaction", "transaction", "transaction", "transaction", "transaction", "delivery"]);
-  assert.ok(result.items.slice(0, -1).every(({ timestamp, title }) => timestamp === "2026-01-01T03:45:00.000Z" && !!title));
-  assert.equal(result.items.at(-1)?.timestamp, "2026-01-01T02:45:00.000Z");
-  assert.deepEqual(result.items.filter(({ category }) => category === "inbox").map(({ rawUrl }) => Number(rawUrl.split("/").at(-1))),
-    Array.from({ length: 116 }, (_, index) => 116 - index));
-  for (const entry of result.items.slice(0, 9)) await readJson(web, entry.rawUrl, headers);
-  const selection = await collectPages<Entry>(web, `${timelinePath}?types=delivery,message`, headers);
-  assert.deepEqual(selection.items.map(({ category }) => category), ["message", "message", "delivery"]);
-  const firstCursor = result.pages[0].nextCursor!;
-  assert.equal((await web.request(pagePath(`${timelinePath}?types=inbox`, firstCursor), { headers })).status, 400);
-  const base64url = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  const alternate = firstCursor.slice(0, -1) + base64url[base64url.indexOf(firstCursor.at(-1)!) + 1];
-  assert.equal((await web.request(pagePath(timelinePath, alternate), { headers })).status, 400);
-  for (const query of ["types=", "types=inbox,inbox", "types=invalid", "limit=1.5", "limit=0", "limit=01", "cursor="]) {
-    assert.equal((await web.request(`${timelinePath}?${query}`, { headers })).status, 400, query);
-  }
-  const list = "/v1/view/transactions";
-  type TxItem = { transactionId: string; waitingReason: string | null };
-  for (const [status, ids] of Object.entries({ all: ["done", "blocked", "waiting", "queued", "active"],
-    active: ["blocked", "waiting", "queued", "active"], running: ["active"], queued: ["queued"], waiting: ["blocked", "waiting"], completed: ["done"] })) {
-    const transactions = await collectPages<TxItem>(web, `${list}?status=${status}`, headers);
-    assert.deepEqual(transactions.items.map(({ transactionId }) => transactionId), ids, status);
-  }
-  const snapshot = await readJson<Snapshot & { transactionCounts: unknown }>(web, snapshotPath, headers);
-  assert.deepEqual(snapshot.transactionCounts, { total: 5, running: 1, queued: 1, waitingApproval: 1, waitingHuman: 1,
-    waitingExternal: 0, completed: 1, cancelled: 0 });
-});
-
-test("timeline folds heartbeat runs before pagination while transaction audit retains every receipt", async (t) => {
-  let now = time;
-  const f = storeFixture(t, () => now);
-  const { tx } = f.admit("active");
-  f.admit("other");
-  assert.ok(f.store.claim(tx, "fixture-runner"));
-  const bus = { subscribe: f.events.subscribe.bind(f.events) };
-  const service = await openDurableCallbacks({ bus, store: f.store } as DurableRuntime, { port: 0 });
-  t.after(service.close);
-  const token = f.store.issueToken(tx);
-  async function callback(scope: "phase" | "heartbeat" | "subscriptions", requestId: string, data = {}) {
-    const response = await fetch(`${service.url}/v1/callbacks/${scope}`, {
-      method: "POST", headers: { ...jsonHeaders, authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000),
-      body: JSON.stringify({ transactionId: tx.transactionId, sessionId: tx.sessionId, role: tx.role,
-        generation: tx.generation, requestId, ...data }),
-    });
-    assert.equal(response.status, 200, requestId);
-    return response.json();
-  }
-  const phase = { phase: "Validate", status: "running", summary: "Work progressed", heartbeat: true };
-  await callback("phase", "phase-start", { ...phase, version: tx.version });
-  const heartbeatIds = Array.from({ length: 36 }, (_, index) => `heartbeat-${index + 1}`);
-  for (const requestId of heartbeatIds) {
-    now++;
-    await callback("heartbeat", requestId);
-  }
-  const firstRunLatest = now;
-  // The version change matters even though the status and phase name remain the same.
-  await callback("phase", "phase-progress", { ...phase, version: tx.version + 1 });
-  const heartbeatBeforeSubscription = await callback("heartbeat", "heartbeat-before-subscription");
-  const subscription = await callback("subscriptions", "subscribe", {
-    operation: "register", eventActions: [{ event: "issues", actions: ["closed"] }],
-  });
-  assert.ok(subscription.subscriptionId);
-  assert.equal(subscription.activationSequence, 0);
-  await callback("heartbeat", "heartbeat-final");
-  const latestReceipt = await callback("heartbeat", "heartbeat-latest");
-  assert.deepEqual(latestReceipt, heartbeatBeforeSubscription);
-  assert.deepEqual(await callback("heartbeat", "heartbeat-latest"), latestReceipt);
-
-  const db = f.events.db;
-  const legacy = db.prepare("INSERT INTO callback_receipts VALUES (?, ?, 'fixture-digest', ?, ?, ?, ?, ?)");
-  const oldHeartbeat = { leaseUntil: time + 60_000, version: tx.version + 1, phase: "Validate", status: "running" };
-  legacy.run("other", "other-tx", tx.role, tx.sessionId, tx.generation, JSON.stringify(oldHeartbeat), time - 1);
-  legacy.run("active", "other-role", "review", tx.sessionId, tx.generation, JSON.stringify(oldHeartbeat), time - 1);
-  legacy.run("active", "other-session", tx.role, "old-session", tx.generation, JSON.stringify(oldHeartbeat), time - 1);
-  legacy.run("active", "other-generation", tx.role, tx.sessionId, tx.generation + 1, JSON.stringify(oldHeartbeat), time - 1);
-  legacy.run("active", "status-change", tx.role, tx.sessionId, tx.generation,
-    JSON.stringify({ ...oldHeartbeat, status: "waiting-approval" }), time - 2);
-  legacy.run("active", "before-status-change", tx.role, tx.sessionId, tx.generation, JSON.stringify(oldHeartbeat), time - 3);
-  legacy.run("active", "legacy-malformed", tx.role, tx.sessionId, tx.generation, "{", time - 4);
-  db.prepare(`INSERT INTO transaction_effects (key, transactionId, kind, target, receipt, created_at)
-    VALUES ('discord-update', 'active', 'discord-send', 'channel', 'complete', ?)`).run(time);
-
-  const web = await consoleFixture(t, f.stateDir);
-  const headers = await web.signIn();
-  type Item = { id: string; title: string; rawUrl: string; transactionId: string; status: string; summary: string; role: string; timestamp: string };
-  const path = "/v1/view/timeline?types=message";
-  const firstPage = await readJson<Page<Item>>(web, pagePath(path, null, 7), headers);
-  assert.deepEqual(firstPage.items.map(({ title }) => title), [
-    "Worker heartbeat", "Worker callback", "Worker heartbeat", "Worker callback", "Worker heartbeat", "Worker callback", "discord-send",
-  ]);
-  assert.equal(firstPage.items[4].timestamp, new Date(firstRunLatest).toISOString());
-  const { items } = await collectPages<Item>(web, path, headers, 2);
-  assert.deepEqual(items.slice(0, firstPage.items.length), firstPage.items);
-  assert.equal(new Set(items.map(({ id }) => id)).size, 14);
-  const records = await Promise.all(items.map((item) => readJson<{ requestId?: string; key?: string; receipt?: unknown }>(web, item.rawUrl, headers)));
-  assert.deepEqual(records.map(({ requestId, key }) => requestId ?? key), [
-    "heartbeat-latest", "subscribe", "heartbeat-before-subscription", "phase-progress", "heartbeat-36", "phase-start", "discord-update",
-    "other-generation", "other-session", "other-role", "other-tx", "status-change", "before-status-change", "legacy-malformed",
-  ]);
-  assert.deepEqual(records[0].receipt, latestReceipt);
-  assert.deepEqual(records[1].receipt, subscription);
-  assert.deepEqual(records[2].receipt, heartbeatBeforeSubscription);
-  assert.equal(items[9].role, "review");
-  assert.equal(items[10].transactionId, "other");
-  assert.deepEqual([items[11].status, items[11].summary], ["waiting-approval", "Validate"]);
-
-  const audit = await collectPages<{ kind: string; content: { requestId: string }; rawUrl: string }>(web, contextPath, headers, 10);
-  const heartbeats = audit.items.filter(({ kind, content }) => kind === "callback" && content.requestId.startsWith("heartbeat-"));
-  assert.deepEqual(heartbeats.map(({ content }) => content.requestId),
-    [...heartbeatIds, "heartbeat-before-subscription", "heartbeat-final", "heartbeat-latest"]);
-  const oldest = await readJson<{ requestId: string; receipt: typeof oldHeartbeat }>(web, heartbeats[0].rawUrl, headers);
-  assert.equal(oldest.requestId, "heartbeat-1");
-  assert.deepEqual({ ...oldest.receipt, leaseUntil: null }, { ...oldHeartbeat, leaseUntil: null, ok: true, directive: "continue" });
-  assert.ok(oldest.receipt.leaseUntil > time);
-});
-
-test("transaction and legacy timeline continuations seek indexed timestamps and tied rowids", async (t) => {
-  const f = storeFixture(t);
-  f.admit("original");
-  const { db } = f.events;
-  // Build old rows before reopening the stores, then verify the upgrade can be repeated.
-  db.exec(`DROP INDEX transactions_updated; DROP INDEX event_inbox_timeline; DROP INDEX event_deliveries_timeline;
-    WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < 6000)
-    INSERT INTO event_inbox (position, deliveryId, repositoryId, objectKind, pointer, status)
-    SELECT i, 'legacy-' || i, 1, 'issue', '{"receivedAt":"2026-01-01T03:45:00Z"}', 'processed' FROM ids;
-    INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering)
-    SELECT 'legacy-' || position, 'original', 'legacy-' || position, '{"pointer":{"receivedAt":"2026-01-01T03:45:00.000Z"}}',
-      position FROM event_inbox;
-    INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering)
-      VALUES ('legacy-broken', 'original', 'legacy-broken', 'malformed pointer', 7000);`);
-  f.admit("first-tie");
-  f.admit("second-tie");
-  db.exec("UPDATE transactions SET updated_at = updated_at - 1 WHERE transactionId = 'original'");
-  new DurableStore(f.events);
-  new DurableStore(f.events);
-  // A malformed legacy payload sorts to the unbounded tail instead of failing the index build.
-  assert.deepEqual(db.prepare(`SELECT coalesce(CAST(round(unixepoch(created_at, 'subsec') * 1000) AS INTEGER),
-    CAST(round(unixepoch(CASE WHEN json_valid(payload) THEN json_extract(payload, '$.pointer.receivedAt') END, 'subsec') * 1000) AS INTEGER),
-    -8640000000000000) AS stamp FROM event_deliveries WHERE deliveryRequestId = 'legacy-broken'`).get()?.stamp,
-    -8640000000000000);
-  assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN ('event_deliveries_timeline', 'event_inbox_timeline', 'transactions_updated') ORDER BY name")
-    .all().map(({ name }) => name), ["event_deliveries_timeline", "event_inbox_timeline", "transactions_updated"]);
-  const web = await consoleFixture(t, f.stateDir);
-  const headers = await web.signIn();
-  const path = join(f.stateDir, "events.sqlite3");
-  inspectedPaths.add(path);
-  t.after(() => inspectedPaths.delete(path));
-  const verifyPlans = (index: string, continuation: boolean) => {
-    const plans = queryPlans.splice(0).flat();
-    assert.ok(plans.length, "expected captured query plans");
-    assert.ok(plans.some((plan) => plan.includes(`USING INDEX ${index}`)), JSON.stringify(plans));
-    assert.ok(plans.every((plan) => !plan.includes("TEMP B-TREE")), JSON.stringify(plans));
-    if (continuation) assert.ok(plans.some((plan) => plan.includes(`USING INDEX ${index}`) && plan.includes("rowid<?")), JSON.stringify(plans));
-  };
-  for (const [category, index] of [["inbox", "event_inbox_timeline"], ["delivery", "event_deliveries_timeline"]]) {
-    const timeline = `/v1/view/timeline?types=${category}`;
-    const first = await readJson<Page<{ id: string }>>(web, pagePath(timeline, null, 1), headers);
-    verifyPlans(index, false);
-    const next = await readJson<Page<{ id: string }>>(web, pagePath(timeline, first.nextCursor, 1), headers);
-    verifyPlans(index, true);
-    assert.equal(first.items[0].id, `${category}:${category === "inbox" ? 1 : 2}:6000`);
-    assert.equal(next.items[0].id, `${category}:${category === "inbox" ? 1 : 2}:5999`);
-  }
-  const transactions = "/v1/view/transactions";
-  const first = await readJson<Page<{ transactionId: string }>>(web, pagePath(transactions, null, 1), headers);
-  verifyPlans("transactions_updated", false);
-  const next = await readJson<Page<{ transactionId: string }>>(web, pagePath(transactions, first.nextCursor, 2), headers);
-  verifyPlans("transactions_updated", true);
-  assert.equal(first.items[0].transactionId, "second-tie");
-  assert.deepEqual(next.items.map((row) => row.transactionId), ["first-tie", "original"]);
-});
-
-test("transaction context pages across Phase callbacks and receipts in chronological keyset order", async (t) => {
-  const f = storeFixture(t);
-  const { tx, intent } = f.admit("active");
-  const { db } = f.events;
-  const launchKey = stableKey("launch", tx.transactionId, tx.generation, null, tx.version);
-  const launchReceipt = { terminal: "worker-launch", boundVersion: tx.version + 1 };
-  db.prepare(`INSERT INTO transaction_effects (key, transactionId, kind, target, receipt, created_at)
-    VALUES (?, ?, 'runner-launch', ?, ?, ?)`).run(launchKey, tx.transactionId, launchReceipt.terminal, JSON.stringify(launchReceipt), time - 1);
-  const approval = f.store.openApproval(tx, "ask-approval", "work", "Review the planned change?", "maintainers", intent.state);
-  const addCallback = db.prepare(`INSERT INTO callback_receipts VALUES (?, ?, 'fixture-digest', 'execution', ?, ?, ?, ?)`);
-  for (let i = 0; i < 30; i++) {
-    const offset = i < 2 ? 2 - i : Math.min(i + 1, 27);
-    addCallback.run(tx.transactionId, `phase-${i}`, tx.sessionId, tx.generation,
-      JSON.stringify({ phase: `Phase ${i}`, status: "running", summary: `Completed step ${i}`, version: i + 1 }), time + offset);
-  }
-  const tiedTime = time + 27;
-  db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering)
-    VALUES ('follow-up', ?, 'follow-up', ?, 1)`).run(tx.transactionId,
-    JSON.stringify({ pointer: { ...intent.pointer, receivedAt: new Date(tiedTime).toISOString() } }));
-  db.prepare(`INSERT INTO approval_audit (approvalId, evidence, reply, outcome, created_at, transactionId)
-    VALUES (?, 'discord-interaction:fixture', 'Plain approval reply', 'recorded', ?, ?)`).run(approval.approvalId, tiedTime + 1, tx.transactionId);
-  db.prepare("INSERT INTO transaction_recovery_audit VALUES (?, 1, 1, '{}', 'Manual recovery evidence', ?)").run(tx.transactionId, tiedTime + 2);
-  f.events.route(intent);
-  db.prepare("UPDATE event_routes SET created_at = ? WHERE requestId = ?").run(new Date(tiedTime + 3).toISOString(), tx.requestId);
-  f.events.subscribe({ ...tx, ...intent.ref, replayAfter: 0, requestId: "subscribe", eventActions: [{ event: "issues", actions: ["edited"] }] });
-
-  const web = await consoleFixture(t, f.stateDir);
-  const headers = await web.signIn();
-  type Entry = { kind: string; position: number; timestamp: number | null; rawUrl?: string; content: Record<string, unknown> };
-  type ContextPage = Page<Entry> & { hasMore: boolean };
-  const first = await readJson<ContextPage>(web, pagePath(contextPath, null, 30), headers);
-  assert.equal(first.items.length, 30);
-  assert.equal(first.hasMore, true);
-  assert.ok(first.nextCursor);
-  const second = await readJson<ContextPage>(web, pagePath(contextPath, first.nextCursor, 30), headers);
-  assert.equal(second.hasMore, false);
-  assert.equal(second.nextCursor, null);
-  const entries = [...first.items, ...second.items];
-  assert.deepEqual(entries.map(({ kind, position, timestamp }) => [kind, position, timestamp]), [
-    ["effect", 1, time - 1], ["approval", 1, time], ["callback", 2, time + 1], ["callback", 1, time + 2],
-    ...Array.from({ length: 28 }, (_, i) => ["callback", i + 3, time + Math.min(i + 3, 27)]),
-    ["delivery", 1, tiedTime], ["approvalAudit", 1, tiedTime + 1], ["recovery", 1, tiedTime + 2], ["route", 1, tiedTime + 3],
-    ["eventCallback", 1, null], ["subscription", 1, null],
-  ]);
-  assert.deepEqual(first.items[0].content.receipt, JSON.stringify(launchReceipt));
-  assert.ok(first.items[0].rawUrl);
-  await readJson(web, first.items[0].rawUrl, headers);
-  assert.equal(second.items[0].content.requestId, "phase-28");
-  const approvalAudit = entries.find(({ kind }) => kind === "approvalAudit")!.content;
-  assert.deepEqual([approvalAudit.reply, approvalAudit.evidence], ["Plain approval reply", "discord-interaction:fixture"]);
-  assert.equal(entries.find(({ kind }) => kind === "recovery")!.content.evidence, "Manual recovery evidence");
-  const crossSourceTie = await readJson<ContextPage>(web, pagePath(contextPath, null, 32), headers);
-  assert.ok(crossSourceTie.nextCursor);
-  assert.deepEqual(crossSourceTie.items, entries.slice(0, 32));
-  const afterTie = await readJson<ContextPage>(web, pagePath(contextPath, crossSourceTie.nextCursor, 32), headers);
-  assert.deepEqual(afterTie.items, entries.slice(32));
-  const untimed = await readJson<ContextPage>(web, pagePath(contextPath, null, 37), headers);
-  assert.ok(untimed.nextCursor);
-  assert.deepEqual((await readJson<ContextPage>(web, pagePath(contextPath, untimed.nextCursor, 37), headers)).items, entries.slice(37));
-  const tampered = `9${first.nextCursor.slice(1)}`;
-  assert.equal((await web.request(pagePath(contextPath, tampered, 30), { headers })).status, 400);
-});
 
 test("the overview backfills legacy Discord approval views and reports pending edits with their original message link", async (t) => {
   const f = storeFixture(t);
@@ -919,8 +403,6 @@ test("the overview backfills legacy Discord approval views and reports pending e
   map.run(approvalSend, channel, message, thread);
   map.run(mappedEdit, channel, message, thread);
   map.run(blockerSend, channel, "blocker-message", thread);
-  db.prepare(`INSERT INTO callback_receipts VALUES (?, 'worker-phase', 'fixture-digest', 'execution', ?, 1, ?, ?)`).run(
-    tx.transactionId, tx.sessionId, JSON.stringify({ version: 2, phase: "Independent review", status: "running" }), time + 6);
   new DurableStore(f.events);
   new DurableStore(f.events);
   const web = await consoleFixture(t, f.stateDir, { discordGuildId: guild });
@@ -940,7 +422,7 @@ test("the overview backfills legacy Discord approval views and reports pending e
   assert.ok(items.some((row) => row.kind === "approval"));
   assert.deepEqual(overview, fields);
   assert.deepEqual(overview.sentMessages.map(({ id, kind, messageId, status }) => [id, kind, messageId, status]), [
-    ["worker-phase", "callback", null, "running"], [blockerSend, "discord-send", "blocker-message", "completed"],
+    [blockerSend, "discord-send", "blocker-message", "completed"],
     [mappedEdit, "discord-edit", message, "completed"], [pendingEdit, "discord-edit", message, "pending"],
     [approvalEdit, "discord-edit", message, "completed"], [presentedView, "discord-approval-view", message, "completed"],
     [approvalSend, "discord-send", message, "completed"],
@@ -948,8 +430,6 @@ test("the overview backfills legacy Discord approval views and reports pending e
   const pending = overview.sentMessages.find(({ id }) => id === pendingEdit)!;
   assert.deepEqual([pending.channelId, pending.threadId, pending.discordUrl],
     [channel, thread, `https://discord.com/channels/${guild}/${thread}/${message}`]);
-  const callback = overview.sentMessages[0];
-  assert.deepEqual([callback.phase, callback.status, callback.messageSummary], ["Independent review", "running", "Independent review"]);
   assert.equal(overview.sentMessagesHasMore, false);
 });
 
@@ -958,8 +438,7 @@ test("transaction evidence and observe detail fetches open zero worker transcrip
   const { tx } = f.admit("evidence-active");
   f.events.db.prepare(`UPDATE transactions SET object_kind = 'discord_request',
     envelope = json_set(envelope, '$.object.kind', 'discord_request') WHERE transactionId = ?`).run(tx.transactionId);
-  f.events.db.prepare(`INSERT INTO callback_receipts VALUES (?, 'phase-done', 'fixture-digest', 'execution', ?, 1, ?, ?)`).run(
-    tx.transactionId, tx.sessionId, JSON.stringify({ status: "completed", summary: "Fixture completion" }), time);
+  f.store.beginEffect("evidence-send", tx.transactionId, "discord-send", "channel");
   f.store.beginEffect(`work:${tx.transactionId}:evidence`, tx.transactionId, "work", "fixture target");
   const { path: transcript } = f.worker(tx.transactionId, tx.piSession,
     { type: "message", message: { role: "assistant", content: "Synthetic private worker summary" } });
@@ -987,7 +466,7 @@ test("transaction evidence and observe detail fetches open zero worker transcrip
     assert.ok(first.nextCursor);
     const second = await readJson<EvidencePage>(web, `${detail}/evidence?cursor=${first.nextCursor}`, {});
     assert.equal(second.latestWorkerSummary, null);
-    assert.deepEqual([...first.items, ...second.items].map(item => item.kind).sort(), ["callback", "effect"]);
+    assert.deepEqual([...first.items, ...second.items].map(item => item.kind).sort(), ["effect", "effect"]);
     assert.equal((await web.request(`${detail}/context?cursor=${first.nextCursor}`)).status, 400);
     assert.equal((await web.request(`${detail}/evidence`, { method: "POST" })).status, 405);
     assert.equal(transcriptOpens, 0);
@@ -1175,76 +654,6 @@ test("worker summaries find late directory entries and skip scans on direct and 
   assert.deepEqual(scans(), [2, 0]);
 });
 
-test("transaction views link Discord effects and callbacks and summarize the worker transcript", async (t) => {
-  const f = storeFixture(t);
-  const { tx } = f.admit("active");
-  f.admit("failed-launch");
-  f.admit("terminal-only");
-  f.events.db.exec("UPDATE transactions SET terminal = 'hc-live', terminalName = 'live' WHERE transactionId = 'terminal-only'");
-  const addEffect = f.events.db.prepare(`INSERT INTO transaction_effects
-    (key, transactionId, kind, target, receipt, created_at, message_summary) VALUES (?, ?, ?, ?, ?, ?, ?)`);
-  addEffect.run("launch", "active", "runner-launch", "hc-worker", '{"terminal":"worker-1","boundVersion":2}', time, null);
-  addEffect.run("upcoming", "active", "runner-launch", "hc-unconfirmed", null, time + 10, null);
-  addEffect.run("failed", "failed-launch", "runner-launch", "hc-failed", '{"started":false}', time, null);
-  addEffect.run("send", "active", "discord-send", "channel", "message-1", time + 1, `Sent update ${viewer}`);
-  addEffect.run("edit", "active", "discord-edit", "channel", "message-1", time + 2, "Edited update");
-  addEffect.run("thread", "active", "discord-thread", "channel", "thread-1", time + 3, "Opened thread");
-  addEffect.run("unresolved", "active", "discord-send", "channel", null, time + 4, "Unconfirmed send");
-  addEffect.run("other", "active", "work", "channel", "receipt", time + 4, "Different effect");
-  f.events.db.exec(`INSERT INTO discord_message_mappings (key, channel_id, message_id, thread_id) VALUES
-    ('send', 'channel', 'message-1', 'thread-1'), ('edit', 'channel', 'message-1', 'thread-1'), ('thread', 'channel', 'anchor', 'thread-1');`);
-  f.events.db.prepare(`INSERT INTO callback_receipts (transactionId, requestId, digest, role, sessionId, generation, receipt, created_at)
-    VALUES (?, 'worker-phase', 'fixture-digest', 'execution', ?, 1, ?, ?)`).run(tx.transactionId, tx.sessionId,
-    JSON.stringify({ phase: "Independent review", status: "running", summary: `Worker reported ${operator}`, cookie: "private-cookie" }), time + 4);
-  f.worker(tx.transactionId, tx.piSession, ...Array.from({ length: 110 }, (_, i) => ({ type: "message", message: {
-    role: "assistant", timestamp: time + i, content: [{ type: "text", text: `Result ${i} ${viewer}` }, { type: "toolCall", name: "inspect" }],
-  }, callbackToken: "hidden-token" })));
-  const web = await consoleFixture(t, f.stateDir);
-  const headers = await web.signIn();
-  type Tx = { transactionId: string; agentLaunched: boolean; messageCount: number; rawUrl: string };
-  const list = await readJson<Page<Tx>>(web, "/v1/view/transactions", headers);
-  assert.deepEqual(list.items.map(({ transactionId, agentLaunched, messageCount }) => [transactionId, agentLaunched, messageCount]),
-    [["terminal-only", true, 0], ["failed-launch", false, 0], ["active", true, 5]]);
-  type Sent = { id: string; kind: string; status: string; channelId: string | null; messageId: string | null; threadId: string | null;
-    messageSummary: string; rawUrl: string };
-  const context = await readJson<{ agentStatus: unknown; sentMessages: Sent[]; rawUrl: string }>(web, contextPath, headers);
-  assert.deepEqual(context.agentStatus, { launched: true, terminal: "worker-1", terminalName: "hc-worker", launchReceiptAt: time,
-    latestDiscordUrl: null });
-  assert.deepEqual(context.sentMessages.map(({ id, kind, channelId, messageId, threadId, messageSummary }) =>
-    [id, kind, channelId, messageId, threadId, messageSummary]), [
-    ["worker-phase", "callback", null, null, null, "Worker reported [REDACTED]"],
-    ["unresolved", "discord-send", null, null, null, "Unconfirmed send"],
-    ["thread", "discord-thread", "channel", "anchor", "thread-1", "Opened thread"],
-    ["edit", "discord-edit", "channel", "message-1", "thread-1", "Edited update"],
-    ["send", "discord-send", "channel", "message-1", "thread-1", "Sent update [REDACTED]"],
-  ]);
-  const callback = await readJson<{ receipt: Record<string, unknown> }>(web, context.sentMessages[0].rawUrl, headers);
-  assert.equal(callback.receipt.summary, "Worker reported [REDACTED]");
-  assert.ok(!Object.hasOwn(callback, "digest") && !Object.hasOwn(callback.receipt, "cookie"));
-  assert.equal(context.sentMessages[1].status, "pending");
-  const effect = await readJson<{ key: string; message_summary: string }>(web, context.sentMessages[4].rawUrl, headers);
-  assert.deepEqual([effect.key, effect.message_summary], ["send", "Sent update [REDACTED]"]);
-  assert.equal(context.rawUrl, list.items[2].rawUrl);
-  assert.equal((await readJson<{ transactionId: string }>(web, context.rawUrl, headers)).transactionId, "active");
-  type WorkerMessage = { role: string; kind: string; timestamp: number; preview: string; toolNames: string[]; rawUrl: string };
-  const first = await readJson<Page<WorkerMessage>>(web, transcriptPath, headers);
-  assert.equal(first.items.length, 30);
-  const message = first.items[1];
-  const { role, kind, timestamp, preview: text, toolNames } = message;
-  assert.deepEqual({ role, kind, timestamp, text, toolNames }, {
-    role: "assistant", kind: "message", timestamp: time, text: "Result 0 [REDACTED]", toolNames: ["inspect"],
-  });
-  const raw = await readJson<{ record: Record<string, unknown> }>(web, message.rawUrl, headers);
-  assert.ok(JSON.stringify(raw.record).includes("Result 0 [REDACTED]"));
-  assert.ok(!Object.hasOwn(raw.record, "callbackToken"));
-  const max = await readJson<Page<WorkerMessage>>(web, `${transcriptPath}?limit=1000`, headers);
-  assert.equal(max.items.length, 100);
-  const tail = await readJson<Page<WorkerMessage>>(web, pagePath(transcriptPath, max.nextCursor, 100), headers);
-  assert.equal(tail.items.length, 11);
-  assert.equal(tail.items[0].preview, "Result 99 [REDACTED]");
-  assert.equal(tail.nextCursor, null);
-});
-
 test("transaction navigation exposes validated action targets and the current worker's latest text", async (t) => {
   const f = storeFixture(t);
   const { tx, intent } = f.admit("active");
@@ -1314,103 +723,6 @@ test("transaction navigation exposes validated action targets and the current wo
   const noDiscord = await readJson<Overview>(invalidGuild, overviewPath, await invalidGuild.signIn());
   assert.equal(noDiscord.links.discordUrl, null);
   assert.ok(noDiscord.sentMessages.every(({ discordUrl }) => discordUrl === null));
-});
-
-test("bucket overview counts persisted ledger entries, startup documents, and owned transcript records", async (t) => {
-  const f = storeFixture(t);
-  const { tx } = f.admit("persisted");
-  const statePath = join(f.stateDir, "discord-ask.sqlite3");
-  const pi = await openNodeSqliteStorage(statePath);
-  await pi.close(BACKGROUND_CONTEXT);
-  const writer = new DatabaseSync(statePath);
-  t.after(() => writer.close());
-  writer.exec(`INSERT INTO conversations VALUES (2, NULL, NULL, '{}'), (3, 2, NULL, '{}'), (4, NULL, NULL, '{}');
-    INSERT INTO entries VALUES (11, 4, NULL, 1, '{"text":"Unrelated conversation"}');
-    INSERT INTO documents VALUES
-      (20, '"discord.session-conversation"', 1, '"utc-hour:${hour}"', 'session', 1, 2, NULL, '{}'),
-      (21, 'discord.bucket-ledger', 1, 'utc-hour:${hour}', 'session', 1, 2, NULL, '{}'),
-      (22, '"fixture.startup"', 0, '"startup-key"', 'conversation', 3, 3, NULL, '{}'),
-      (23, '"unrelated"', 0, '"private-key"', 'conversation', 4, 3, NULL, '{}');
-    INSERT INTO document_revisions VALUES (20, 2, 'base', 1, '{"id":2}'), (21, 3, 'base', 1, '{"version":1,"entries":[]}'),
-      (22, 3, 'base', 1, '{"mode":"observe"}'), (23, 3, 'base', 1, '{}');`);
-  const commit = writer.prepare("INSERT INTO document_revisions VALUES (21, 4, 'base', 1, ?)");
-  commit.run(JSON.stringify({ version: 2, entries: [{ transactionId: tx.transactionId, phase: "Review", status: "waiting-human",
-    waiting_reason: "Confirm scope", summary: `Ledger summary ${viewer}`, version: 3, updated_at: time, session_binding: "{}" }] }));
-  const addEntry = writer.prepare("INSERT INTO entries VALUES (?, 3, NULL, ?, ?)");
-  addEntry.run(10, 5, JSON.stringify({ model: [{ role: "assistant", timestamp: time, content: [{ type: "toolCall", name: "status" },
-    { type: "text", text: `Bucket reply ${operator}` }] }], secret: "private-entry" }));
-  addEntry.run(12, 6, JSON.stringify({ stdout: "界".repeat(100_000) }));
-  f.legacyBucket(2, 2);
-  f.events.db.exec(`INSERT INTO hourly_buckets VALUES ('2026-01-01T02:00:00Z', NULL, 0, ${time - 3600_000});
-    CREATE TEMP TABLE old_outbox AS SELECT key, payload, ready FROM bucket_entry_outbox;
-    DROP TABLE bucket_entry_outbox;
-    DROP TABLE bucket_entry_fts;
-    CREATE TABLE bucket_entry_outbox (key TEXT PRIMARY KEY, payload TEXT NOT NULL, ready INTEGER NOT NULL) STRICT;
-    INSERT INTO bucket_entry_outbox SELECT * FROM old_outbox;
-    DROP TABLE old_outbox;`);
-  const migrated = new EventStore(join(f.stateDir, "events.sqlite3"), "test-console");
-  migrated.close();
-  const web = await consoleFixture(t, f.stateDir);
-  const headers = await web.signIn();
-  type Bucket = { hour: string; isCurrent: boolean; lifecycleState: string; persistedTransactionCount: number; rawUrl: string; ref: string };
-  const list = await collectPages<Bucket & { ledgerEntryCount: number }>(web, "/v1/view/buckets", headers);
-  assert.deepEqual(list.items.map(({ ledgerEntryCount }) => ledgerEntryCount), [1, 0]);
-  const migratedLedger = await collectPages<{ repository: string; transactionId: string }>(web, `/v1/view/buckets/${hour}/ledger`, headers);
-  assert.deepEqual(migratedLedger.items.map(({ repository, transactionId }) => [repository, transactionId]), [["owner/project", "persisted"]]);
-  assert.deepEqual(list.items.map(({ hour: key, isCurrent, lifecycleState, persistedTransactionCount }) =>
-    [key, isCurrent, lifecycleState, persistedTransactionCount]), [[hour, true, "active", 1], ["2026-01-01T02:00:00Z", false, "historical", 0]]);
-  const overviewPath = `/v1/view/buckets/${list.items[0].ref}/overview`;
-  type Ledger = { version: number; entryCount: number; entries: (Snapshot["ledger"]["entries"][number] & { waitingReason: string; rawUrl: string })[] };
-  type Doc = { scope: string; kind: string; key: string; revision: number; rawUrl: string; summary: string; content: unknown };
-  const overview = await readJson<{ bucket: Bucket; persistedLedger: Ledger; startupDocuments: Doc[]; contextStats: unknown }>(web, overviewPath, headers);
-  assert.deepEqual(overview.bucket, list.items[0]);
-  assert.equal(overview.persistedLedger.version, 2);
-  assert.equal(overview.persistedLedger.entryCount, 1);
-  const { ledger } = await readJson<Snapshot>(web, snapshotPath, headers);
-  const { repository, objectKind, objectNumber, githubUrl, terminalName, ref } = ledger.entries[0];
-  assert.deepEqual([repository, objectKind, objectNumber, githubUrl, terminalName],
-    ["owner/project", "issue", 42, "https://github.com/owner/project/issues/42", null]);
-  const { rawUrl: entryRawUrl, ...entry } = overview.persistedLedger.entries[0];
-  assert.deepEqual(entry, {
-    transactionId: "persisted", repository: "owner/project", objectKind: "issue", objectNumber: 42,
-    githubUrl: "https://github.com/owner/project/issues/42", ref, phase: "Review", status: "waiting-human",
-    waitingReason: "Confirm scope", summary: "Ledger summary [REDACTED]", version: 3, updatedAt: time,
-  });
-  assert.equal((await readJson<{ transactionId: string }>(web, entryRawUrl, headers)).transactionId, tx.transactionId);
-  assert.deepEqual(overview.startupDocuments.map(({ scope, kind, key, revision }) => [scope, kind, key, revision]), [
-    ["session", "discord.session-conversation", `utc-hour:${hour}`, 2], ["session", "discord.bucket-ledger", `utc-hour:${hour}`, 4],
-    ["conversation", "fixture.startup", "startup-key", 3],
-  ]);
-  assert.deepEqual(overview.contextStats, { entryCount: 2, documentCount: 3, documentRevisionCount: 4, persistedTransactionCount: 1 });
-  assert.equal(overview.startupDocuments[1].summary, "Ledger revision 2 · 1 transactions");
-  assert.deepEqual(overview.startupDocuments.map((doc) => doc.content), [{ id: 2 }, { version: 2, entries: [{ transactionId: tx.transactionId,
-    phase: "Review", status: "waiting-human", waiting_reason: "Confirm scope", summary: "Ledger summary [REDACTED]", version: 3,
-    updated_at: time, session_binding: "{}" }] }, { mode: "observe" }]);
-  const raw = await readJson<{ revision: { content: { version: number } } }>(web, list.items[0].rawUrl, headers);
-  assert.equal(raw.revision.content.version, 2);
-  const revise = writer.prepare("UPDATE document_revisions SET content = ? WHERE document_id = ? AND seq = ?");
-  revise.run(JSON.stringify(JSON.stringify(raw.revision.content)), 21, 4);
-  revise.run(JSON.stringify('{"id":2}'), 20, 2);
-  const wrapped = await readJson<typeof overview>(web, overviewPath, headers);
-  assert.deepEqual(wrapped.persistedLedger, overview.persistedLedger);
-  assert.deepEqual(wrapped.startupDocuments.map((doc) => doc.content), overview.startupDocuments.map((doc) => doc.content));
-  const oversizedBody = JSON.stringify({ log: "x".repeat(256 * 1024) });
-  revise.run(oversizedBody, 22, 3);
-  const bounded = await readJson<typeof overview>(web, overviewPath, headers);
-  assert.deepEqual(bounded.startupDocuments[2].content, { truncated: true, bytes: oversizedBody.length });
-  const first = await readJson<Page<{ role: string; kind: string; preview: string; toolNames: string[]; rawUrl: string }>>(web, `${bucketPath}?limit=1`, headers);
-  const item = first.items[0];
-  assert.deepEqual([item.role, item.kind, item.preview, item.toolNames], ["assistant", "entry", "Bucket reply [REDACTED]", ["status"]]);
-  const rawEntry = await readJson<{ record: Record<string, unknown> }>(web, item.rawUrl, headers);
-  assert.ok(!Object.hasOwn(rawEntry.record, "secret"));
-  const transcript = await collectPages<typeof item>(web, bucketPath, headers, 1);
-  const oversized = await readJson<{ truncated: boolean; bytes: number }>(web, transcript.items[1].rawUrl, headers);
-  assert.equal(oversized.truncated, true);
-  assert.ok(oversized.bytes > 256 * 1024);
-  assert.equal((await readJson<{ seq: number }>(web, transcript.items[2].rawUrl, headers)).seq, 2);
-  assert.equal((await web.request("/v1/view/raw/bucket-entry/11", { headers })).status, 400);
-  assert.equal((await web.request("/v1/view/buckets/2026-02-30T02:00:00Z/overview", { headers })).status, 400);
-  assert.equal((await web.request("/v1/view/buckets/2026-02-28T02:00:00Z/overview", { headers })).status, 404);
 });
 
 test("snapshot, list and detail expose lifecycle state and stream queue, session and lease-expiry changes", async t => {
@@ -1484,102 +796,6 @@ test("snapshot, list and detail expose lifecycle state and stream queue, session
   await stream.disconnect();
 });
 
-test("continuous ledger drives timeline, UTC hours, redacted raw details and SSE without Pi storage", async (t) => {
-  const f = storeFixture(t);
-  const earlier = "2026-01-01T02:59:59.987Z";
-  f.events.queueBucketEntry({ key: "ledger:earlier", category: "route", transactionId: null, repository: "owner/project",
-    objectKind: "issue", objectNumber: 42, eventTime: earlier, text: "Late route" });
-  f.events.queueBucketEntry({ key: "ledger:current", category: "phase", transactionId: null, eventTime: hour, text: "Phase finished" });
-  const split = operator.slice(0, 1) + "\u200b`" + operator.slice(1);
-  f.events.queueBucketEntry({ key: "ledger:discord", category: "discord", transactionId: null, eventTime: hour,
-    repository: "owner/project", text: `<script>record</script> ${split}` }, false);
-  const web = await consoleFixture(t, f.stateDir, { pollIntervalMs: 20 });
-  const headers = await web.signIn();
-  const initial = await readJson<Snapshot>(web, snapshotPath, headers);
-  const before = await collectPages<{ hour: string; conversationId: number | null; ledgerEntryCount: number }>(web, "/v1/view/buckets", headers);
-  assert.deepEqual(before.items.map(({ hour, conversationId, ledgerEntryCount }) => [hour, conversationId, ledgerEntryCount]),
-    [[hour, null, 1], ["2026-01-01T02:00:00Z", null, 1]]);
-  type Item = { title: string; summary: string; timestamp: string; channelId: string | null; rawUrl: string; githubUrl: string | null };
-  const url = "/v1/view/timeline?types=ledger";
-  assert.deepEqual((await collectPages<Item>(web, url, headers)).items.map(({ title }) => title), ["phase", "route"]);
-  const stream = await openEvents(t, web, headers, initial.streamCursor);
-  assert.equal(await stream.next(), "comment");
-  f.events.completeBucketEntry("ledger:discord", "12345");
-  assert.deepEqual(await stream.next(), { id: initial.streamCursor + 1, event: "changed", data: { sources: ["events"] } });
-  await stream.disconnect();
-  const timeline = (await collectPages<Item>(web, url, headers)).items;
-  assert.deepEqual(timeline.map(({ title, timestamp }) => [title, timestamp]), [["discord", new Date(hour).toISOString()],
-    ["phase", new Date(hour).toISOString()], ["route", earlier]]);
-  assert.equal(timeline[2].githubUrl, "https://github.com/owner/project/issues/42");
-  assert.equal(timeline[0].summary, "<script>record</script> [REDACTED]");
-  const ledger = await collectPages<Item>(web, `/v1/view/buckets/${hour}/ledger`, headers);
-  assert.deepEqual(ledger.items.map(({ rawUrl, channelId }) => [rawUrl, channelId]), [[timeline[0].rawUrl, "12345"], [timeline[1].rawUrl, null]]);
-  const raw = await readJson<{ payload: { text: string } }>(web, ledger.items[0].rawUrl, headers);
-  assert.equal(raw.payload.text, "<script>record</script> [REDACTED]");
-  assert.equal((await web.request(`/v1/view/buckets/${hour}/ledger`, { headers, method: "POST" })).status, 405);
-  assert.equal(f.events.db.prepare("SELECT count(*) AS count FROM hourly_buckets").get()?.count, 0);
-});
-
-test("short viewer secrets can overlap display IDs without breaking detail navigation", async (t) => {
-  const f = storeFixture(t);
-  const secret = "2026";
-  const id = `transaction-${secret}`;
-  const { tx, intent } = f.admit(id);
-  f.legacyBucket();
-  f.events.db.prepare(`INSERT INTO event_inbox (position, deliveryId, repositoryId, objectKind, pointer, status, event)
-    VALUES (1, ?, 1, 'issue', ?, 'processed', ?)`).run(intent.event.deliveryId, JSON.stringify(intent.pointer), JSON.stringify(intent.event));
-  f.events.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering)
-    VALUES ('delivery-one', ?, ?, ?, 1)`).run(id, intent.event.eventKey, JSON.stringify(intent));
-  const previous = `previous-${secret}-session`;
-  f.worker(id, tx.piSession, { stdout: "Current result" });
-  f.worker(id, previous, { stdout: "Previous result" });
-  const web = await consoleFixture(t, f.stateDir, { viewerSecret: secret });
-  const login = await web.login(secret);
-  assert.equal(login.status, 204);
-  const headers = { cookie: login.headers.get("set-cookie")!.split(";")[0] };
-  const snapshot = await readJson<Snapshot>(web, snapshotPath, headers);
-  const transaction = snapshot.transactions[0];
-  assert.ok(transaction.transactionId.includes("[REDACTED]"));
-  assert.ok(!transaction.transactionId.includes(secret));
-  assert.match(transaction.ref, /^~1\.[A-Za-z0-9_-]+$/);
-  const base = `/v1/view/transactions/${encodeURIComponent(transaction.ref)}`;
-  const context = await readJson<{ transaction: { transactionId: string; shortId: string; ref: string } }>(web, `${base}/context`, headers);
-  assert.equal(context.transaction.transactionId, transaction.transactionId);
-  assert.equal(context.transaction.ref, transaction.ref);
-  assert.equal(context.transaction.shortId, "[REDACTED]");
-  const list = await readJson<Page<{ shortId: string; ref: string }>>(web, "/v1/view/transactions", headers);
-  assert.equal(list.items.find((item) => item.ref === transaction.ref)?.shortId, "[REDACTED]");
-  const timeline = await readJson<Page<{ category: string; transactionId: string; transactionRef: string;
-    bucketHour: string; bucketRef: string }>>(web, "/v1/view/timeline", headers);
-  const openTransaction = async (ref: string) => {
-    assert.equal(ref, transaction.ref);
-    const detail = await readJson<typeof context>(web, `/v1/view/transactions/${encodeURIComponent(ref)}/context`, headers);
-    assert.equal(detail.transaction.transactionId, transaction.transactionId);
-  };
-  for (const category of ["transaction", "delivery"]) {
-    const item = timeline.items.find((row) => row.category === category)!;
-    assert.equal(item.transactionId, `transaction-[REDACTED]`);
-    await openTransaction(item.transactionRef);
-  }
-  const bucket = timeline.items.find((row) => row.category === "bucket")!;
-  assert.equal(bucket.bucketHour, "[REDACTED]-01-01T03:00:00Z");
-  assert.match(bucket.bucketRef, /^~1\.[A-Za-z0-9_-]+$/);
-  const overview = await readJson<{ bucket: { hour: string } }>(web, `/v1/view/buckets/${bucket.bucketRef}/overview`, headers);
-  assert.equal(overview.bucket.hour, bucket.bucketHour);
-  type Delivery = { transactionId: string; transactionRef: string };
-  const inbox = await readJson<Page<{ deliveries: Delivery[] }>>(web, "/v1/view/inbox", headers);
-  assert.equal(inbox.items[0].deliveries[0].transactionId, `transaction-[REDACTED]`);
-  await openTransaction(inbox.items[0].deliveries[0].transactionRef);
-  type Item = { stdout?: string };
-  const page = await readJson<Page<Item> & { sessions: { id: string; ref: string }[] }>(web, `${base}/transcript`, headers);
-  assert.equal(page.items.at(-1)?.stdout, "Current result");
-  const session = page.sessions.find(({ id }) => id === "previous-[REDACTED]-session");
-  assert.ok(session);
-  const history = await collectPages<Item>(web, `${base}/transcript?sessionId=${encodeURIComponent(session.ref)}`, headers);
-  assert.equal(history.items.at(-1)?.stdout, "Previous result");
-  assert.equal((await web.request(`/v1/view/buckets/${transaction.ref}/transcript`, { headers })).status, 404);
-});
-
 test("successful viewer login remembers a rotated Keychain relay secret", { skip: process.platform !== "darwin" }, async (t) => {
   const f = storeFixture(t);
   const initial = "relay-fixture-before";
@@ -1613,100 +829,28 @@ test("successful viewer login remembers a rotated Keychain relay secret", { skip
   assert.equal(keychain.mock.callCount(), 2);
 });
 
-test("snapshot, details and SSE use cached redaction values without consulting lazy providers", async (t) => {
-  const f = storeFixture(t);
-  const lazySecret = "f!lazy";
-  const registered = "f!registered";
-  const unfiltered = `before${viewer}${operator}${lazySecret}${registered}after`;
-  const { tx } = f.admit("active", unfiltered);
-  f.worker(tx.transactionId, tx.piSession, { stdout: unfiltered });
-  f.legacyBucket();
-  const providers = [viewer, operator, lazySecret].map((secret) => t.mock.fn(() => secret));
-  const web = await consoleFixture(t, f.stateDir, { viewerSecret: providers[0], operatorSecret: providers[1], redactionSecrets: [providers[2]] });
-  assert.deepEqual(providers.map((provider) => provider.mock.callCount()), [0, 0, 0]);
-  const headers = await web.signIn();
-  assert.deepEqual(providers.map((provider) => provider.mock.callCount()), [1, 1, 1]);
-  for (const provider of providers) provider.mock.resetCalls();
-  web.registerRedactionSecret(registered);
-  const snapshot = await readJson<Snapshot>(web, snapshotPath, headers);
-  const stream = await openEvents(t, web, headers, snapshot.streamCursor);
-  assert.equal(await stream.next(), "comment");
-  web.notify();
-  await stream.disconnect();
-  const context = await readJson<{ transaction: { summary: string } }>(web, contextPath, headers);
-  const worker = await readJson<Page<{ stdout?: string }>>(web, transcriptPath, headers);
-  await readJson(web, bucketPath, headers);
-  const expected = `before${"[REDACTED]".repeat(4)}after`;
-  assert.equal(snapshot.transactions[0].summary, expected);
-  assert.equal(context.transaction.summary, expected);
-  assert.equal(worker.items[1].stdout, expected);
-  assert.deepEqual(providers.map((provider) => provider.mock.callCount()), [0, 0, 0]);
-});
-
-test("SQLite detail pages budget UTF-8 payloads and advance past oversized records", async (t) => {
-  const f = storeFixture(t);
-  const { tx } = f.admit("active");
-  const statePath = join(f.stateDir, "discord-ask.sqlite3");
-  const pi = await openNodeSqliteStorage(statePath);
-  await pi.close(BACKGROUND_CONTEXT);
-  const writer = new DatabaseSync(statePath);
-  t.after(() => writer.close());
-  writer.exec(`INSERT INTO conversations VALUES (2, NULL, NULL, '{}');
-    INSERT INTO documents VALUES (20, '"test-document"', 0, '"test-key"', 'conversation', 2, 8, NULL, '{}');`);
-  const entry = writer.prepare("INSERT INTO entries VALUES (?, 2, NULL, ?, ?)");
-  const normal = JSON.stringify({ output: "界".repeat(70 * 1024) });
-  const oversized = JSON.stringify({ output: "x".repeat(2 * 1024 * 1024) });
-  for (let i = 1; i <= 3; i++) entry.run(i, i, normal);
-  for (let i = 4; i <= 6; i++) entry.run(i, i, oversized);
-  writer.prepare("INSERT INTO document_revisions VALUES (20, 8, 'base', 0, ?)").run(oversized);
-  f.legacyBucket(2, 4);
-  const receipt = f.events.db.prepare("INSERT INTO callback_receipts VALUES (?, ?, 'fixture-digest', 'execution', ?, 1, ?, 0)");
-  for (let i = 1; i <= 3; i++) receipt.run(tx.transactionId, `oversized-${i}`, tx.sessionId, oversized);
-  f.events.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering, receipt, stale)
-    VALUES ('delivery', ?, 'event', ?, 1, '{}', 0)`).run(tx.transactionId, oversized);
-  f.events.db.prepare(`INSERT INTO event_routes (routeKey, eventKey, requestId, payload, action, status)
-    VALUES ('route', 'event', ?, ?, 'CONSULT', 'complete')`).run(tx.requestId, oversized);
-  const web = await consoleFixture(t, f.stateDir);
-  const headers = await web.signIn();
-  type Item = { kind: string; content: unknown };
-  payloadReads.length = 0;
-  const bucket = await collectPages<Item>(web, bucketPath, headers, 100);
-  assert.deepEqual(bucket.pages.map(({ items }) => items.length), [2, 1, 1, 1, 1, 1]);
-  assert.deepEqual(bucket.items.slice(3).map(({ content }) => content), Array(4).fill({ truncated: true, bytes: Buffer.byteLength(oversized) }));
-  assert.equal(bucket.items.at(-1)?.kind, "document");
-  assert.ok(bucket.pages.every((page) => Buffer.byteLength(JSON.stringify(page)) < 512 * 1024));
-  const context = await collectPages<Item>(web, contextPath, headers, 100);
-  assert.deepEqual(context.pages.map(({ items }) => items.length), [1, 1, 1, 1, 1]);
-  assert.deepEqual(context.items.map(({ kind }) => kind), ["callback", "callback", "callback", "delivery", "route"]);
-  for (const { content } of context.items) {
-    assert.match(JSON.stringify(content), /^\{"truncated":true,"bytes":\d+\}$/);
-    assert.ok((content as { bytes: number }).bytes > 2 * 1024 * 1024);
-  }
-  assert.ok(context.pages.every((page) => Buffer.byteLength(JSON.stringify(page)) < 8 * 1024));
-  assert.deepEqual(payloadReads, Array(3).fill(Buffer.byteLength(normal)), "SQLite should transfer only the payloads included in the page");
-});
-
 test("SQLite context pagination seeks sparse transaction rows without empty continuation pages", async (t) => {
   const f = storeFixture(t);
   f.admit("active");
   f.admit("unrelated");
   f.events.db.exec(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<9000)
-    INSERT INTO callback_receipts SELECT CASE WHEN i IN (1, 8999, 9000) THEN 'active' ELSE 'unrelated' END,
-      'request-' || i, 'hidden-storage-digest', 'execution', 'sparse-fixture', 1, '{}', i FROM ids;`);
+    INSERT INTO transaction_effects (key, transactionId, kind, target, receipt, created_at)
+      SELECT 'request-' || i, CASE WHEN i IN (1, 8999, 9000) THEN 'active' ELSE 'unrelated' END,
+      'discord-send', 'channel', NULL, i FROM ids;`);
   const web = await consoleFixture(t, f.stateDir);
   const headers = await web.signIn();
-  type Item = { kind: string; content: { requestId: string } };
+  type Item = { kind: string; content: { key: string } };
   const path = join(f.stateDir, "events.sqlite3");
   inspectedPaths.add(path);
   t.after(() => inspectedPaths.delete(path));
   queryPlans.length = 0;
   const result = await collectPages<Item>(web, contextPath, headers);
-  const callbackPlans = queryPlans.splice(0).flat().filter((step) => step.includes("callback_receipts_context") && !step.includes("event_callback"));
+  const callbackPlans = queryPlans.splice(0).flat().filter((step) => step.includes("transaction_effects_context") && !step.includes("event_callback"));
   assert.ok(callbackPlans.some((step) => step.includes("created_at=? AND rowid>?")), JSON.stringify(callbackPlans));
   assert.ok(callbackPlans.some((step) => step.includes("created_at>?")), JSON.stringify(callbackPlans));
   assert.deepEqual(result.pages.map(({ items }) => items.length), [1, 1, 1]);
-  assert.deepEqual(result.items.map(({ kind, content }) => [kind, content.requestId]),
-    [["callback", "request-1"], ["callback", "request-8999"], ["callback", "request-9000"]]);
+  assert.deepEqual(result.items.map(({ kind, content }) => [kind, content.key]),
+    [["effect", "request-1"], ["effect", "request-8999"], ["effect", "request-9000"]]);
   assert.ok(!JSON.stringify(result.pages).includes("hidden-storage-digest"));
 });
 
@@ -1791,42 +935,6 @@ test("worker pagination bounds reads and resumes across an oversized unfinished 
   const finished = await collectPages<Item>(web, transcriptPath, headers, 1, first.nextCursor);
   assert.deepEqual(finished.items.map((item) => item.stdout ?? item.type),
     ["Before the oversized line", "oversized_record", "After the oversized line"]);
-});
-
-test("callbacks require a prefixed capability and Web redaction preserves adjacent text", async (t) => {
-  const f = storeFixture(t);
-  const { tx } = f.admit("active");
-  assert.ok(f.store.claim(tx, "fixture-runner"));
-  const service = await openDurableCallbacks({ store: f.store } as DurableRuntime, { port: 0 });
-  t.after(service.close);
-  const phase = (token: string, summary: string) => fetch(`${service.url}/v1/callbacks/phase`, {
-    method: "POST", headers: { ...jsonHeaders, authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000),
-    body: JSON.stringify({ transactionId: tx.transactionId, sessionId: tx.sessionId, role: tx.role, generation: tx.generation,
-      requestId: "report-phase", version: tx.version, phase: "实施", status: "running", summary }),
-  });
-  const legacy = "a".repeat(43);
-  f.store.issueToken(tx);
-  f.events.db.prepare("UPDATE transaction_capabilities SET digest = ? WHERE transactionId = ?")
-    .run(createHash("sha256").update(legacy).digest(), tx.transactionId);
-  assert.doesNotThrow(() => f.store.authenticate(tx, legacy, "phase"));
-  const rejected = await phase(legacy, "Legacy callback must be rejected");
-  assert.equal(rejected.status, 401);
-  assert.deepEqual(await rejected.json(), { error: "invalid_capability" });
-
-  const capability = f.store.issueToken(tx);
-  const stdout = `before${capability}after`;
-  const accepted = await phase(capability, stdout);
-  assert.equal(accepted.status, 200);
-  assert.deepEqual(await accepted.json(), { version: tx.version + 1, phase: "实施", status: "running" });
-  f.worker(tx.transactionId, tx.piSession, { type: "toolResult", stdout });
-  const web = await consoleFixture(t, f.stateDir);
-  const headers = await web.signIn();
-  const snapshot = await readJson<Snapshot>(web, snapshotPath, headers);
-  const worker = await collectPages<{ stdout?: string }>(web, transcriptPath, headers);
-  const context = await readJson<{ transaction: { summary: string } }>(web, contextPath, headers);
-  assert.equal(snapshot.transactions[0].summary, "before[REDACTED]after");
-  assert.equal(worker.items[1].stdout, "before[REDACTED]after");
-  assert.equal(context.transaction.summary, "before[REDACTED]after");
 });
 
 test("worker transcripts require private directories and a matching workspace", async (t) => {
@@ -2238,36 +1346,6 @@ test("async secret refresh coalesces view requests and fails closed before calli
   }
 });
 
-test("transaction list and detail identify separate events for the same PR, including a legacy route receipt", async (t) => {
-  const f = storeFixture(t);
-  const cases = [
-    { id: "11111111-opened", event: "pull_request", action: "opened", generation: 1 },
-    { id: "22222222-comment", event: "issue_comment", action: "created", generation: 4 },
-    { id: "33333333-closed", event: "pull_request", action: "closed", generation: 2 },
-  ];
-  const update = f.events.db.prepare(`UPDATE transactions SET object_kind = 'pull_request', object_number = 2,
-    envelope = ?, generation = ?, updated_at = ? WHERE transactionId = ?`);
-  for (const [index, fixture] of cases.entries()) {
-    const { intent } = f.admit(fixture.id);
-    const envelope = { ...intent.envelope, event: index === 1 ? undefined : { ...intent.event, name: fixture.event, action: fixture.action } };
-    update.run(JSON.stringify(envelope), fixture.generation, time + index, fixture.id);
-    if (index === 1) f.events.route({ ...intent, pointer: { ...intent.pointer, event: fixture.event, action: fixture.action } });
-  }
-  const web = await consoleFixture(t, f.stateDir, { requireViewerAuth: false });
-  type Identity = { triggerEvent: string; generation: number; shortId: string; updatedAt: number };
-  const list = await readJson<Page<Identity & { ref: string; objectNumber: number }>>(web, "/v1/view/transactions", {});
-  assert.equal(list.items.length, 3);
-  for (const [index, fixture] of cases.entries()) {
-    const { ref, objectNumber, ...item } = list.items[2 - index];
-    assert.equal(objectNumber, 2);
-    const expected = { triggerEvent: `${fixture.event}.${fixture.action}`, generation: fixture.generation,
-      shortId: fixture.id.slice(0, 8), updatedAt: time + index };
-    for (const key of Object.keys(expected) as (keyof Identity)[]) assert.equal(item[key], expected[key]);
-    const { transaction } = await readJson<{ transaction: Identity }>(web, `/v1/view/transactions/${ref}/overview`, {});
-    for (const key of Object.keys(expected) as (keyof Identity)[]) assert.equal(transaction[key], expected[key]);
-  }
-});
-
 test("SSE hands off snapshot commits, prefers Last-Event-ID, resyncs, and leaves durable writes running", async (t) => {
   const f = storeFixture(t);
   let tx = f.admit("active").tx;
@@ -2295,7 +1373,6 @@ test("SSE hands off snapshot commits, prefers Last-Event-ID, resyncs, and leaves
   advance("独立审查");
   web.notify();
   assert.equal(f.store.transaction(tx.transactionId)?.phase, "独立审查");
-  assert.equal(f.store.ledger().entries[0].summary, "Committed 独立审查");
 
   const stale = await openEvents(t, web, headers, initial.streamCursor);
   assert.deepEqual(await stale.next(), { event: "resync", data: { cursor: firstId + 2 } });
@@ -2412,7 +1489,6 @@ test("SSE stops replay immediately if the session expires between queued events"
 test("the authenticated UI uses matching nonces and renders external text without write controls", async (t) => {
   const f = storeFixture(t);
   f.admit("active", hostileText);
-  f.legacyBucket();
   const web = await consoleFixture(t, f.stateDir);
   const headers = await web.signIn();
   const response = await web.request("/", { headers });
@@ -2503,18 +1579,6 @@ async function v2Fixture(t: TestContext) {
     anchorTaskId: "11", childConversationId: "8", discordScopeId: "scope-1", disposition: "stopped" });
   store.registerWorkIndex({ workId: "w-gate", repository: "fixture/hands", target: null,
     anchorTaskId: "12", childConversationId: "9", discordScopeId: "scope-2" });
-  // A legacy Active Ledger transaction must stay out of every v2 projection.
-  const legacyRef = { repository: { id: 7, fullName: "fixture/legacy" }, object: { kind: "issue" as const, number: 5 } };
-  const legacyEvent = { deliveryId: "delivery-legacy", eventKey: "event-legacy", name: "issues", action: "opened" };
-  const legacyDecision = { action: "CONSULT" as const, description: "Legacy consult",
-    route: { configRevision: "fixture-revision", matchKind: "matrix" as const, issueType: "type:task", issueStage: "draft" } };
-  const legacyIntent: RouteIntent = { requestId: "dispatch-legacy", ref: legacyRef, event: legacyEvent, decision: legacyDecision,
-    state: { kind: "issue", state: "open", labels: ["type:task"], stage: "draft", updatedAt: hour },
-    pointer: { ...legacyRef, deliveryId: legacyEvent.deliveryId, event: legacyEvent.name, action: "opened", receivedAt: hour },
-    envelope: { ...legacyDecision, version: 1, transactionId: "legacy-ledger-tx", requestId: "dispatch-legacy",
-      repository: legacyRef.repository.fullName, object: legacyRef.object, event: legacyEvent, role: "execution",
-      authorization: { source: "repository-policy", evidenceRef: "fixture-policy" } } };
-  store.admit(legacyIntent, join(stateDir, "worktree-legacy"));
   store.beginWorkEffect({ effectId: "e-open", workId: "w-active", intent: "issue.create",
     canonicalPayloadSummary: `draft for ${viewer} payload` });
   store.beginWorkEffect({ effectId: "e-unknown", workId: "w-gate", intent: "review.publish",
@@ -2603,9 +1667,9 @@ test("works, effects, and work details project committed v2 facts over read-only
     assert.equal(response.status, status, path);
     await response.text();
   }
-  const timeline = await readJson<{ nextCursor: string | null }>(web, "/v1/view/timeline?limit=1", headers);
-  assert.ok(timeline.nextCursor);
-  const crossed = await web.request(`/v1/view/works?limit=1&cursor=${encodeURIComponent(timeline.nextCursor)}`, { headers });
+  const effectPage = await readJson<{ nextCursor: string | null }>(web, "/v1/view/effects?limit=1", headers);
+  assert.ok(effectPage.nextCursor);
+  const crossed = await web.request(`/v1/view/works?limit=1&cursor=${encodeURIComponent(effectPage.nextCursor)}`, { headers });
   assert.equal(crossed.status, 400);
   await crossed.text();
 });
@@ -2622,11 +1686,8 @@ test("deleting derived indexes and views rebuilds the same HTTP projection witho
   const web = await consoleFixture(t, f.stateDir);
   const headers = await web.signIn();
   const before = stripRefs(await read(web, headers)) as Awaited<ReturnType<typeof read>>;
-  const liveBefore = await readJson<Snapshot>(web, snapshotPath, headers);
-  assert.equal(liveBefore.ledger.entries.length, 1, "the legacy Active Ledger runtime keeps its own row");
-  assert.deepEqual(liveBefore.ledger.entries.map((entry) => entry.transactionId), ["legacy-ledger-tx"]);
-  assert.ok(before.snapshot.works.every((work) => work.workId !== "legacy-ledger-tx"));
-  assert.ok(before.effects.items.every((effect) => effect.workId !== "legacy-ledger-tx"));
+  const snapshot = await readJson<Snapshot>(web, snapshotPath, headers);
+  assert.equal(Object.hasOwn(snapshot, "ledger"), false);
   await web.close();
 
   const eventsDb = new DatabaseSync(join(f.stateDir, "events.sqlite3"));
@@ -2645,8 +1706,6 @@ test("deleting derived indexes and views rebuilds the same HTTP projection witho
       for (const { name, type } of derived) db.exec(`DROP ${type === "view" ? "VIEW" : "INDEX"} "${name.replaceAll('"', '""')}"`);
     } finally { db.close(); }
   }
-  // Rewriting the runtime ledger version must not reach the v2 projection either.
-  f.events.db.prepare("UPDATE ledger_revision SET version = 99").run();
 
   const rebuilt = await consoleFixture(t, f.stateDir);
   const rebuiltHeaders = await rebuilt.signIn();

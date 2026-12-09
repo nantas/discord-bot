@@ -194,7 +194,7 @@ test("the projection never reads the Active Ledger runtime as a second source of
   const fixture = await attachFixture(t);
   const before = JSON.stringify(projection(fixture));
   // The Active Ledger runtime tables must not feed the projection at all.
-  fixture.events.db.prepare("INSERT INTO ledger_revision (singleton, version) VALUES (1, 9) ON CONFLICT(singleton) DO UPDATE SET version = 9").run();
+  fixture.events.db.exec("CREATE TABLE active_ledger (id TEXT); CREATE TABLE ledger_revision (singleton INTEGER PRIMARY KEY, version INTEGER); INSERT INTO ledger_revision VALUES (1, 9);");
   assert.equal(JSON.stringify(projection(fixture)), before);
   fixture.events.db.exec("DROP TABLE active_ledger; DROP TABLE ledger_revision;");
   assert.equal(JSON.stringify(projection(fixture)), before);

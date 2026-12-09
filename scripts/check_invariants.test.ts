@@ -129,8 +129,8 @@ const doctorPath = `${webSkill}/SKILL.md`;
 const doctor = "## Doctor\n\nFingerprint covers `discord_bot.ts`, `native_config.ts`, `event_store.ts`, " +
   "`durable_store.ts`, `event_router.ts`, `scripts/serve-fixture.mjs`, and `web/*.ts`.\n";
 const overview = "## Sub-features\n\n- `first` — Open the overview.\n- `second` — Follow the link.\n";
-const registeredFeatures = "('overview-timeline', 'inbox-deliveries', 'transactions-scene', 'hourly-buckets', 'raw-json-and-layout')";
-const registeredHandlers = "dict(zip(FEATURES, (overview, inbox, transactions, buckets, raw_json)))";
+const registeredFeatures = "('overview-timeline', 'inbox-deliveries', 'transactions-scene', 'works-and-effects', 'raw-json-and-layout')";
+const registeredHandlers = "dict(zip(FEATURES, (overview, inbox, transactions, works_and_effects, raw_json)))";
 const driver = `FEATURES = ${registeredFeatures}
 FINGERPRINT_SOURCES = ('discord_bot.ts', 'native_config.ts', 'event_store.ts', 'durable_store.ts', 'event_router.ts')
 
@@ -150,8 +150,8 @@ def inbox(journey):
 def transactions(journey):
     journey.capture('transactions')
 
-def buckets(journey):
-    journey.capture('buckets')
+def works_and_effects(journey):
+    journey.capture('works_and_effects')
 
 def raw_json(journey):
     journey.capture('raw-json')
@@ -169,7 +169,7 @@ function webFixture(t: TestContext) {
   fixture.write(overviewPath, overview);
   for (const [doc, checkpoint] of [
     ["inbox-deliveries", "inbox"], ["transactions-scene", "transactions"],
-    ["hourly-buckets", "buckets"], ["raw-json-and-layout", "raw-json"],
+    ["works-and-effects", "works_and_effects"], ["raw-json-and-layout", "raw-json"],
   ]) {
     fixture.write(`${webSkill}/features/${doc}.md`, `## Sub-features\n\n- \`${checkpoint}\` — Inspect the view.\n`);
   }
@@ -185,7 +185,7 @@ test("the Web Console guard accepts an explicit ordered drive mapping", t => {
   const { root, write } = webFixture(t);
   write(driverPath, driver.replace(registeredHandlers, `{
         'overview-timeline': overview, 'inbox-deliveries': inbox, 'transactions-scene': transactions,
-        'hourly-buckets': buckets, 'raw-json-and-layout': raw_json,
+        'works-and-effects': works_and_effects, 'raw-json-and-layout': raw_json,
     }`));
   assert.deepEqual(checkVerifyWebConsoleParity(root), []);
 });
@@ -195,7 +195,7 @@ test("the Web Console guard rejects unregistered and misrouted journeys", async 
     ["feature dropped from FEATURES", driver.replace(", 'raw-json-and-layout')", ")"), /FEATURES must register.*raw-json-and-layout/],
     ["handler dropped from drive", driver.replace(", raw_json)))", ")))"), /drive handler registration.*raw-json-and-layout/],
     ["handlers swapped in drive", driver.replace("overview, inbox, transactions", "inbox, overview, transactions"), /drive handler registration/],
-    ["handler appended to drive", driver.replace("buckets, raw_json)))", "buckets, raw_json, overview)))"), /drive handler registration/],
+    ["handler appended to drive", driver.replace("works_and_effects, raw_json)))", "works_and_effects, raw_json, overview)))"), /drive handler registration/],
   ] as const) {
     await t.test(name, subtest => {
       const { root, write } = webFixture(subtest);

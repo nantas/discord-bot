@@ -7,7 +7,11 @@ import {
   defineSignal,
   defineTool,
   hook,
+  InboxDoc,
+  LiveDoc,
   ToolTask,
+  type Cursor,
+  type Tx,
   type ConversationId,
   type Extension,
   type Harness,
@@ -162,6 +166,16 @@ export interface RevalidationInput {
 
 export type RevalidationResult = { ok: true } | { ok: false; reason: string };
 
+type RepositoryServiceIdentity = ServiceIdentity | ((repository: string) => ServiceIdentity | undefined);
+
+function repositoryIdentity(source: RepositoryServiceIdentity, repository: string): ServiceIdentity | undefined {
+  return typeof source === "function" ? source(repository.toLowerCase()) : source;
+}
+
+function sameIdentity(left: ServiceIdentity, right: ServiceIdentity): boolean {
+  return left.actorId === right.actorId && left.githubApp === right.githubApp;
+}
+
 export interface SemanticToolHostDeps {
   harness: Harness;
   store: DurableStore;
@@ -169,7 +183,8 @@ export interface SemanticToolHostDeps {
     scope: ModelRef;
     child: ModelRef;
   };
-  serviceIdentity: ServiceIdentity;
+  serviceIdentity: RepositoryServiceIdentity;
+  scopeAllowsRepository?: (scopeId: string, repository: string) => boolean;
   github: {
     read: GitHubReadPort;
     write: GitHubWritePort;
@@ -208,7 +223,7 @@ interface PendingGateEntry {
 
 export function createLiveGitHubApplyRevalidator(deps: {
   githubRead: GitHubReadPort;
-  serviceIdentity: ServiceIdentity;
+  serviceIdentity: RepositoryServiceIdentity;
   isActorAuthorized: (actorId: string, work: WorkIndexRecord) => Promise<boolean> | boolean;
   requiredIssueStage?: string;
 }): (input: RevalidationInput) => Promise<RevalidationResult> {
@@ -219,6 +234,9 @@ export function createLiveGitHubApplyRevalidator(deps: {
     }
     if (typeof deps.isActorAuthorized !== "function") {
       return { ok: false, reason: "actor_authorizer_unavailable" };
+    }
+    if (!repositoryIdentity(deps.serviceIdentity, input.work.repository)) {
+      return { ok: false, reason: "repository_identity_unavailable" };
     }
     const authorized = await deps.isActorAuthorized(input.actorId, input.work);
     if (!authorized) return { ok: false, reason: "actor_authorization_revoked" };
@@ -361,13 +379,16 @@ export function createV2ObjectReader(deps: {
 
 export function createControlledGitHubWritePort(deps: {
   fetchRepository: typeof fetch;
-  serviceIdentity: ServiceIdentity;
+  readRepository?: typeof fetch;
+  serviceIdentity: RepositoryServiceIdentity;
   getWorkIndex?: (workId: string) => WorkIndexRecord | undefined;
 }): GitHubWritePort {
   const headers = {
     Accept: "application/vnd.github+json",
     "Content-Type": "application/json",
   };
+
+  const readRepository = deps.readRepository ?? deps.fetchRepository;
 
   function parseTargetNumber(target: string | null): number | undefined {
     const match = /^(?:issue|pr)#(\d+)$/i.exec(target ?? "");
@@ -377,6 +398,8 @@ export function createControlledGitHubWritePort(deps: {
   return {
     async write(input: GitHubWriteInput): Promise<string> {
       const repo = input.work.repository.toLowerCase();
+      const identity = repositoryIdentity(deps.serviceIdentity, repo);
+      if (!identity || !sameIdentity(identity, input.serviceIdentity)) throw new Error("repository_identity_rejected");
       const base = `https://api.github.com/repos/${repo}`;
       const targetNum = parseTargetNumber(input.work.target)
         ?? (typeof input.payload.number === "number" ? input.payload.number : undefined);
@@ -454,7 +477,7 @@ export function createControlledGitHubWritePort(deps: {
           ?? (typeof parsed?.repository === "string" ? parsed.repository : undefined)
           ?? work?.repository;
         const repo = repoRaw?.toLowerCase();
-        if (!repo) return { status: "unknown" };
+        if (!repo || (work && work.repository.toLowerCase() !== repo) || !repositoryIdentity(deps.serviceIdentity, repo)) return { status: "unknown" };
 
         const targetRef = (typeof parsed?.target === "string" ? parsed.target : undefined) ?? work?.target ?? null;
         const targetNum = parseTargetNumber(targetRef)
@@ -476,7 +499,7 @@ export function createControlledGitHubWritePort(deps: {
           const expectedTitle = typeof payload.title === "string" ? payload.title : undefined;
           if (!expectedTitle) return { status: "unknown" };
           const expectedBody = typeof payload.body === "string" ? payload.body : "";
-          const res = await deps.fetchRepository(`https://api.github.com/repos/${repo}/issues?state=all&per_page=100`, {
+          const res = await readRepository(`https://api.github.com/repos/${repo}/issues?state=all&per_page=100`, {
             headers: { Accept: "application/vnd.github+json" },
           });
           if (!res.ok) {
@@ -496,7 +519,7 @@ export function createControlledGitHubWritePort(deps: {
         if (effect.intent === "issue_comment" || effect.intent === "comment") {
           if (!targetNum || typeof payload.body !== "string") return { status: "unknown" };
           const expectedBody = payload.body;
-          const res = await deps.fetchRepository(`https://api.github.com/repos/${repo}/issues/${targetNum}/comments?per_page=100`, {
+          const res = await readRepository(`https://api.github.com/repos/${repo}/issues/${targetNum}/comments?per_page=100`, {
             headers: { Accept: "application/vnd.github+json" },
           });
           if (!res.ok) {
@@ -520,7 +543,7 @@ export function createControlledGitHubWritePort(deps: {
           if (rawEvent === "APPROVE") acceptedStates.add("APPROVED");
           if (rawEvent === "REQUEST_CHANGES") acceptedStates.add("CHANGES_REQUESTED");
 
-          const res = await deps.fetchRepository(`https://api.github.com/repos/${repo}/pulls/${targetNum}/reviews?per_page=100`, {
+          const res = await readRepository(`https://api.github.com/repos/${repo}/pulls/${targetNum}/reviews?per_page=100`, {
             headers: { Accept: "application/vnd.github+json" },
           });
           if (!res.ok) {
@@ -543,7 +566,7 @@ export function createControlledGitHubWritePort(deps: {
           const expectedBase = typeof payload.base === "string" ? payload.base : "main";
           if (!expectedTitle || !expectedHead) return { status: "unknown" };
           const expectedBody = typeof payload.body === "string" ? payload.body : "";
-          const res = await deps.fetchRepository(`https://api.github.com/repos/${repo}/pulls?state=all&per_page=100`, {
+          const res = await readRepository(`https://api.github.com/repos/${repo}/pulls?state=all&per_page=100`, {
             headers: { Accept: "application/vnd.github+json" },
           });
           if (!res.ok) {
@@ -616,6 +639,8 @@ export interface SemanticToolHost {
     visibleRepositories?: readonly { repository: string; capability: "read" | "write" | "none" }[],
     ctx?: Context,
   ): Promise<ConversationId>;
+  /** Bind an existing conversation (for example a channel's dialogue conversation) to a Discord scope. */
+  bindConversationScope(conversationId: ConversationId, scopeId: string, ctx?: Context): Promise<void>;
   submitEvent(input: SubmitEventInput, ctx?: Context): Promise<SubmitEventOutcome>;
   deliverGateReply(reply: HumanGateReply, actorAuthorised: boolean, ctx?: Context): Promise<GateOutcome>;
   stopWork(input: { workId: string; disposition: WorkTerminalDisposition; reason: string }, ctx?: Context): Promise<StopOutcome>;
@@ -706,6 +731,23 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     };
     pendingGates.set(gateId, loaded);
     return loaded;
+  }
+
+  async function naturallyDone(tx: Tx, work: WorkIndexRecord, conversationId: ConversationId): Promise<boolean> {
+    if (deps.store.events.db.prepare("SELECT 1 FROM v2_pending_gates WHERE work_id = ? LIMIT 1").get(work.workId)) return false;
+    if ((await tx.doc(LiveDoc, conversationId)).run || (await tx.doc(InboxDoc, conversationId)).items.length > 0) return false;
+    const anchorId = Number(work.anchorTaskId);
+    const anchor = Number.isSafeInteger(anchorId) ? await tx.task(anchorId as TaskId) : undefined;
+    if (anchor && anchor.state.status !== "terminal") return false;
+    let found = !!anchor;
+    let cursor: Cursor | undefined;
+    do {
+      const page = await tx.scanTasks({ conversationId }, 100, cursor);
+      if (page.items.some(task => task.state.status !== "terminal")) return false;
+      found ||= page.items.length > 0;
+      cursor = page.next;
+    } while (cursor);
+    return found;
   }
 
   function deletePendingGate(gateId: string): void {
@@ -825,6 +867,14 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     return undefined;
   }
 
+  async function scopeAllowsRepository(scopeId: string | undefined, repository: string,
+    api: { conversationId: ConversationId; commit<T>(fn: (tx: Tx) => Promise<T>, ctx: Context): Promise<T> }, ctx: Context) {
+    if (!scopeId || deps.scopeAllowsRepository?.(scopeId, repository) !== false) return true;
+    // Dialogue tools enforce the parent channel's allowlist, including replies inside threads.
+    // The automatic-event conversation has its own persisted binding to the configured channel.
+    return api.commit(async tx => (await tx.doc(ScopeSessionDoc, `scope:${scopeId}`, null)).id !== api.conversationId, ctx);
+  }
+
   function makeInspectTool(defaultScopeId?: string): ToolRegistration {
     return defineTool({
       name: "inspect",
@@ -912,6 +962,11 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
           }
           case "github": {
             if (!args.repository) return toolJson({ error: "missing_repository" }, true);
+            const repository = args.repository.toLowerCase();
+            if ((childWork && childWork.repository !== repository) ||
+              !await scopeAllowsRepository(callerScopeId, repository, api, context)) {
+              return toolJson({ error: "scope_isolation_violation" }, true);
+            }
             if (args.objectKind && args.objectNumber) {
               const objResult = await deps.github.read.readObject({
                 repository: args.repository,
@@ -950,9 +1005,13 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       callers: ["model"],
       async execute(args, api, context) {
         const repository = args.repository.toLowerCase();
+        const scopeId = await resolveCallerScopeId(api, context, defaultScopeId);
+        if (!repositoryIdentity(deps.serviceIdentity, repository) || !await scopeAllowsRepository(scopeId, repository, api, context)) {
+          return toolJson({ error: "scope_isolation_violation" }, true);
+        }
         const target = args.target ?? null;
         const wKey = workKey(repository, target, args.objective);
-        const discordScopeId = (await resolveCallerScopeId(api, context, defaultScopeId)) ?? String(api.conversationId);
+        const discordScopeId = scopeId ?? String(api.conversationId);
 
         return locks.withWorkLock(wKey, async () => {
           const existing = deps.store.getWorkIndex(wKey);
@@ -1373,6 +1432,8 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
           return toolJson({ outcome: "ignored_terminal", disposition: freshWork.disposition }, true);
         }
 
+        const serviceIdentity = repositoryIdentity(deps.serviceIdentity, freshWork.repository);
+        if (!serviceIdentity) return toolJson({ error: "repository_identity_unavailable" }, true);
         const reval = await deps.revalidateApplyChange({
           work: freshWork,
           intent: args.intent,
@@ -1392,9 +1453,9 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
           workId: freshWork.workId,
           intent: args.intent,
           canonicalPayloadSummary: canonicalPayloadSummary(args.intent, {
+            ...(args.payload as Record<string, unknown>),
             repository: freshWork.repository,
             target: freshWork.target,
-            ...(args.payload as Record<string, unknown>),
           }),
           approvalRef: gateId,
         });
@@ -1423,7 +1484,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
           intent: args.intent,
           payload: args.payload as Record<string, unknown>,
           actorId,
-          serviceIdentity: deps.serviceIdentity,
+          serviceIdentity,
           sha: args.expectedSha ?? null,
           draftHash: args.draftHash ?? null,
           expectedVersion: args.expectedVersion ?? null,
@@ -1615,78 +1676,58 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     childExtension,
     openScopeConversation,
 
+    async bindConversationScope(conversationId: ConversationId, scopeId: string, ctx: Context = BACKGROUND_CONTEXT): Promise<void> {
+      const conversation = await deps.harness.conversation(conversationId, ctx);
+      if (!conversation) throw new Error("scope_conversation_missing");
+      await conversation.commit(async (tx) => {
+        (await tx.doc(ConversationScopeDoc, `conv:${conversationId}`, null)).scopeId = scopeId;
+      }, ctx);
+      scopeByConversation.set(conversationId, scopeId);
+    },
+
     async submitEvent(input: SubmitEventInput, ctx: Context = BACKGROUND_CONTEXT): Promise<SubmitEventOutcome> {
-      const expectedIdentity = deps.serviceIdentity;
-      if (input.triggerKind === "automatic") {
-        if (
-          input.serviceIdentity
-          && (input.serviceIdentity.actorId !== expectedIdentity.actorId
-            || input.serviceIdentity.githubApp !== expectedIdentity.githubApp)
-        ) {
-          return "rejected_identity";
-        }
-        if (input.actorId && input.actorId !== expectedIdentity.actorId) {
-          return "rejected_identity";
-        }
-      }
+      const repository = input.repository.toLowerCase();
+      const expectedIdentity = repositoryIdentity(deps.serviceIdentity, repository);
+      if (!expectedIdentity || deps.scopeAllowsRepository?.(input.scopeId, repository) === false) return "rejected_identity";
+      if (input.triggerKind === "automatic" && (
+        (input.serviceIdentity && !sameIdentity(input.serviceIdentity, expectedIdentity)) ||
+        (input.actorId && input.actorId !== expectedIdentity.actorId)
+      )) return "rejected_identity";
       const effectiveActorId = input.triggerKind === "automatic"
         ? expectedIdentity.actorId
         : (input.actorId ?? expectedIdentity.actorId);
 
       if (submittedEventKeys.has(input.eventKey)) return "duplicate";
 
-      const repository = input.repository.toLowerCase();
       const existingWork = input.target
         ? findWorkIndexByTarget(deps.store, repository, input.target, input.scopeId)
         : undefined;
 
       if (existingWork) {
         return locks.withWorkLock(existingWork.workId, async () => {
-          const fresh = deps.store.getWorkIndex(existingWork.workId);
-          if (fresh && fresh.disposition !== null) {
-            submittedEventKeys.add(input.eventKey);
-            return "ignored_terminal";
-          }
-          const targetWork = fresh ?? existingWork;
-          // Wake any parked follow_up waiter on this work/target.
-          const waiterKey = stableKey("follow_up", targetWork.workId, repository, input.target);
+          if (submittedEventKeys.has(input.eventKey)) return "duplicate";
+          const work = deps.store.getWorkIndex(existingWork.workId) ?? existingWork;
+          const child = await deps.harness.conversation(Number(work.childConversationId) as ConversationId, ctx);
+          if (!child) return "ignored_terminal";
+          const waiterKey = stableKey("follow_up", work.workId, repository, input.target);
           const waiter = followUpWaiters.get(waiterKey);
-          if (waiter) {
-            const sigResult = await deps.harness.signal(
-              waiter.taskId,
-              FollowUpEventSignal,
-              waiter.signalKey,
-              {
-                eventKey: input.eventKey,
-                repository,
-                target: input.target,
-                text: input.text,
-                actorId: effectiveActorId,
-              },
-              ctx,
-            );
-            if (sigResult === "delivered") {
-              followUpWaiters.delete(waiterKey);
-              submittedEventKeys.add(input.eventKey);
-              return "routed_to_child";
+          let delivered = false;
+          // Check completion and admit the event on the same Pi commit line.
+          const outcome = await child.commit(async (tx): Promise<SubmitEventOutcome> => {
+            if (work.disposition || await naturallyDone(tx, work, child.id)) return "ignored_terminal";
+            if (await tx.submissionByRequest(child.id, input.eventKey)) return "duplicate";
+            if (waiter) {
+              delivered = await tx.signal(waiter.taskId, FollowUpEventSignal, waiter.signalKey, {
+                eventKey: input.eventKey, repository, target: input.target, text: input.text, actorId: effectiveActorId,
+              }) === "delivered";
+              if (delivered) return "routed_to_child";
             }
-          }
-
-          const childConv = await deps.harness.conversation(Number(targetWork.childConversationId) as ConversationId, ctx);
-          if (!childConv) return "ignored_terminal";
-          const existingSub = await childConv.commit((tx) => tx.submissionByRequest(childConv.id, input.eventKey), ctx);
-          if (existingSub) {
-            submittedEventKeys.add(input.eventKey);
-            return "duplicate";
-          }
-          await childConv.submit({
-            type: "input",
-            requestId: input.eventKey,
-            content: input.text,
-            whenBusy: "followUp",
+            await child.admit(tx, { type: "input", requestId: input.eventKey, content: input.text, whenBusy: "followUp" });
+            return "routed_to_child";
           }, ctx);
+          if (delivered && followUpWaiters.get(waiterKey) === waiter) followUpWaiters.delete(waiterKey);
           submittedEventKeys.add(input.eventKey);
-          return "routed_to_child";
+          return outcome;
         });
       }
 

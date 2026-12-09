@@ -16,11 +16,6 @@ const fakeSecret = "verify-web-console-synthetic-secret";
 const guild = "100000000000000001";
 const channel = "100000000000000002";
 const message = "100000000000000003";
-// Beijing 8-window boundary from bucket_schedule.ts: 08:00 Asia/Shanghai on 2026-01-01.
-// The console lists this UTC window key as-is and does not render the Beijing label.
-const dialogueHour = "2026-01-01T00:00:00Z";
-const dialogueChannel = "100000000000000010";
-const dialogueScope = "fixture-dialogue-scope";
 const iso = (ms) => new Date(ms).toISOString();
 // Committed v2 projection fixtures: three work identities, three effect settlements, one parked gate.
 const v2Works = {
@@ -44,6 +39,17 @@ function seedEvents(stateDir) {
     const store = new DurableStore(events, { now: () => now });
     const ref = { repository: { id: 41, fullName: "fixture/console" },
       object: { kind: "pull_request", number: 42, headSha: "a".repeat(40) } };
+    function seedTransaction({ envelope, state, ref, requestId }, workspace) {
+      const { transactionId, role, description } = envelope;
+      events.db.prepare(`INSERT INTO transactions (transactionId, requestId, envelope, repository, repository_id,
+        object_kind, object_number, head_sha, observed, phase, status, version, role, sessionId, generation, workspace,
+        piSession, replayAfter, summary, nextProbe, updated_at, ready_at, last_progress_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'dispatch', 'queued', 1, ?, ?, 1, ?, ?, 0, ?, 0, ?, ?, ?)`)
+        .run(transactionId, requestId, JSON.stringify(envelope), ref.repository.fullName, ref.repository.id,
+          ref.object.kind, ref.object.number, ref.object.headSha, JSON.stringify(state), role, transactionId, workspace,
+          transactionId, description, now, now, now);
+      return store.transaction(transactionId);
+    }
     const triggers = [
       ["openpr01", "pull_request", "opened", "独立审查", "running", "Initial review recorded."],
       ["comment2", "issue_comment", "created", "等待确认", "waiting-human", "Review comment needs a scope decision."],
@@ -65,24 +71,16 @@ function seedEvents(stateDir) {
           event, role: "review", authorization: { source: "repository-policy", evidenceRef: "fixture-policy" } } };
       const workspace = join(stateDir, "worktree");
       mkdirSync(workspace, { recursive: true });
-      const tx = store.admit(intent, workspace);
+      const tx = seedTransaction(intent, workspace);
       store.phase(tx, phase, status, summary, null, index === 1 ? "Confirm comment scope" : null);
       events.db.prepare("UPDATE transactions SET generation = ?, terminal = ?, terminalName = ? WHERE transactionId = ?")
         .run(index + 1, `verify/web-${id}`, `Worker ${index + 1}`, transactionId);
-      events.route(intent);
-      events.finishRoute(requestId, "complete");
       events.commitPage(index, [{ ...pointer, sequence: index + 1 }]);
       return { tx, event, pointer, state };
     });
-    const [{ tx: initial }, { tx, event, pointer, state }] = entries;
-    events.subscribe({ ...initial, ...ref, requestId: "subscribe-comment", replayAfter: 1,
-      eventActions: [{ event: "issue_comment", actions: ["created"] }] });
-    const subscription = events.pendingReplays()[0];
-    events.finishReplay(subscription);
-    events.deliver(subscription, ref, state, event, pointer, 2);
-    events.ackDelivery(events.pendingDeliveries()[0]);
+    const [{ tx: initial }, { tx }] = entries;
     for (const [index, row] of events.pendingEvents(0, 3).entries()) {
-      events.finish(row, "processed", index === 1 ? "subscribed" : "unsubscribed", entries[index].event, entries[index].state);
+      events.finish(row, index === 2 ? "stale" : "processed", index === 2 ? "stale" : "unsubscribed", entries[index].event, entries[index].state);
     }
     events.acknowledge(3);
 
@@ -97,9 +95,6 @@ function seedEvents(stateDir) {
     store.consume(comment, store.approval(replied.approvalId));
     comment = store.transaction(tx.transactionId);
     const pending = store.openApproval(comment, "approval-comment-2", "work", "Confirm comment scope", "maintainers", comment.observed);
-
-    // The hour's persisted ledger checkpoint is taken before the queued admission: two entries on the first screen.
-    const persistedLedger = store.ledger();
 
     // A fourth transaction waits for a slot so the queue filter and queue metadata render.
     const queueRef = { repository: { id: 43, fullName: "fixture/queue" },
@@ -116,10 +111,9 @@ function seedEvents(stateDir) {
         event: { deliveryId: "delivery-queue4", eventKey: "event-queue4", name: "pull_request", action: "synchronize" },
         role: "review", authorization: { source: "repository-policy", evidenceRef: "fixture-policy" } } };
     now = time + 5000;
-    store.admit(queueIntent, join(stateDir, "worktree-queue"));
+    seedTransaction(queueIntent, join(stateDir, "worktree-queue"));
     events.db.prepare("UPDATE transactions SET queue_position = 2, queue_block_reason = 'slots_full' WHERE transactionId = ?")
       .run("queue4-fixture");
-    const liveLedger = store.ledger();
 
     // Live leases drive the execution slot stat, the stalled badge and the slot holder table.
     const lease = events.db.prepare(`INSERT INTO transaction_leases (transactionId, owner, generation, lease_until, heartbeat_at, counts_slot)
@@ -141,13 +135,6 @@ function seedEvents(stateDir) {
     session.run("verify-generation-2", tx.transactionId, 2, tx.sessionId, tx.piSession, "verify/web-comment2", "durable-current",
       time - 10_000, null, null);
 
-    // The acknowledged delivery keeps the recorded ACK; a stale and a pending delivery show the other ACK states.
-    const deliveryPayload = events.db.prepare("SELECT payload FROM event_deliveries WHERE receipt IS NOT NULL LIMIT 1").get().payload;
-    const delivery = events.db.prepare(`INSERT INTO event_deliveries (deliveryRequestId, transactionId, eventKey, payload, ordering,
-      receipt, stale, created_at, updated_at, acked_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)`);
-    delivery.run("delivery-stale-comment", "closepr3-fixture", event.eventKey, deliveryPayload, 1, 1, iso(time), iso(time));
-    delivery.run("delivery-pending-comment", "queue4-fixture", event.eventKey, deliveryPayload, 0, 0, iso(time), iso(time));
-
     const sessionDir = join(stateDir, "worker-sessions", stableKey("worker-session", tx.transactionId));
     mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
     const transcript = [
@@ -163,23 +150,6 @@ function seedEvents(stateDir) {
     events.db.prepare(`INSERT INTO transaction_effects (key, transactionId, kind, target, receipt, created_at, message_summary)
       VALUES ('verify-discord', ?, 'discord-send', ?, ?, ?, 'Discord review update')`).run(tx.transactionId, channel, message, time + 6000);
     events.db.prepare("INSERT INTO discord_message_mappings (key, channel_id, message_id) VALUES ('verify-discord', ?, ?)").run(channel, message);
-    events.db.prepare(`INSERT INTO callback_receipts VALUES (?, 'verify-callback', 'fixture-digest', 'review', ?, 2, ?, ?)`)
-      .run(tx.transactionId, tx.sessionId, JSON.stringify({ phase: "等待确认", status: "waiting-human",
-        summary: `Worker callback ${fakeSecret}`, output: "spreadsheet-column-".repeat(75) }), time + 6001);
-    const heartbeat = events.db.prepare("INSERT INTO callback_receipts VALUES (?, ?, 'fixture-digest', 'review', ?, 1, ?, ?)");
-    for (let index = 1; index <= 40; index++) {
-      heartbeat.run(initial.transactionId, `verify-heartbeat-${index}`, initial.sessionId,
-        JSON.stringify({ leaseUntil: time + index + 60_000, version: 1, phase: "独立审查", status: "running" }), time + index);
-    }
-    events.db.prepare("INSERT INTO hourly_buckets VALUES (?, ?, ?, ?)").run(hour, 2, persistedLedger.version, time);
-    events.db.prepare("INSERT INTO hourly_buckets VALUES (?, 3, 0, ?)").run("2026-01-01T02:00:00Z", time - 3600_000);
-    events.db.prepare(`INSERT INTO dialogue_buckets (guild_id, parent_channel_id, scope_hash, utc_hour, conversation_id,
-      allowed_repos_json, created_at, updated_at) VALUES (?, ?, ?, ?, 4, ?, ?, ?)`)
-      .run(guild, dialogueChannel, dialogueScope, dialogueHour, '["fixture/console"]', time, time);
-    events.queueBucketEntry({ key: "verify-ledger-only", category: "route", transactionId: null,
-      eventTime: "2026-01-01T01:40:00Z", text: "Ledger-only routing decision.", repository: ref.repository.fullName,
-      objectKind: ref.object.kind, objectNumber: ref.object.number });
-
     // Committed v2 facts. The console rebuilds works, waits, and effects from these base rows only.
     store.registerWorkIndex({ workId: v2Works.active.workId, repository: v2Works.active.repository,
       target: v2Works.active.target, anchorTaskId: v2Works.active.anchorTaskId,
@@ -194,7 +164,7 @@ function seedEvents(stateDir) {
     store.beginWorkEffect({ effectId: "effect-open", workId: v2Works.active.workId, intent: "issue.create",
       canonicalPayloadSummary: `Draft issue for ${v2Works.active.repository}` });
     store.beginWorkEffect({ effectId: "effect-unknown", workId: v2Works.gate.workId, intent: "review.publish",
-      canonicalPayloadSummary: `Review body ${v2Hostile} ${v2LocalPath}`, approvalRef: v2Gate.payloadHash });
+      canonicalPayloadSummary: `Review body ${v2Hostile} ${v2LocalPath} ${fakeSecret}`, approvalRef: v2Gate.payloadHash });
     store.markWorkEffectUnknown("effect-unknown");
     store.beginWorkEffect({ effectId: "effect-receipt", workId: v2Works.handoff.workId, intent: "discord.send",
       canonicalPayloadSummary: "Handoff message" });
@@ -207,7 +177,7 @@ function seedEvents(stateDir) {
       VALUES (?, ?, ?, ?, ?, ?)`).run(v2Gate.gateId, v2Works.gate.workId, v2Gate.taskId,
         v2Gate.payloadHash, v2Gate.expectedSha, v2Gate.entry);
     // The manifest is the oracle for values the product derives, such as hashed approval IDs and ledger versions.
-    return { persistedLedger, manifest: {
+    return { manifest: {
       approvals: {
         replied: { approvalId: replied.approvalId, scope: "pr-review", approverGroup: "maintainers" },
         pending: { approvalId: pending.approvalId, scope: "work", approverGroup: "maintainers", question: "Confirm comment scope" },
@@ -231,22 +201,17 @@ function seedEvents(stateDir) {
         hostile: v2Hostile,
         localPath: v2LocalPath,
       },
-      ledger: {
-        persisted: { version: persistedLedger.version, transactions: persistedLedger.entries.map((entry) => entry.transactionId) },
-        live: { version: liveLedger.version, transactions: liveLedger.entries.map((entry) => entry.transactionId) },
-      },
     } };
   } finally {
     events.close();
   }
 }
 
-async function seedConversations(statePath, persistedLedger) {
+async function seedConversations(statePath) {
   const storage = await openNodeSqliteStorage(statePath);
   await storage.close(BACKGROUND_CONTEXT);
   const db = new DatabaseSync(statePath);
   try {
-    db.exec("INSERT INTO conversations VALUES (2, NULL, NULL, '{}'), (3, NULL, NULL, '{}'), (4, NULL, NULL, '{}')");
     db.exec("INSERT INTO conversations VALUES (5, NULL, NULL, '{}'), (6, NULL, NULL, '{}'), (7, NULL, NULL, '{}')");
     const task = db.prepare(`INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record)
       VALUES (?, ?, ?, ?, 0, 0, ?)`);
@@ -262,11 +227,6 @@ async function seedConversations(statePath, persistedLedger) {
     task.run(102, 7, "pi.generation", "terminal", JSON.stringify({ id: 102, conversationId: 7, kind: "pi.generation",
       background: false, state: { status: "terminal" }, endedAt: time - 1_000 }));
     const entry = db.prepare("INSERT INTO entries VALUES (?, ?, NULL, ?, ?)");
-    entry.run(1, 2, 1, JSON.stringify({ message: { role: "assistant", content: "Bucket review is ready for inspection." } }));
-    entry.run(2, 2, 2, JSON.stringify({ message: { role: "user", content: "Check the active review." } }));
-    entry.run(3, 3, 1, JSON.stringify({ message: { role: "assistant", content: "Historical bucket handoff." } }));
-    entry.run(4, 4, 1, JSON.stringify({ message: { role: "user", content: "Summarize the channel discussion." } }));
-    entry.run(5, 4, 2, JSON.stringify({ message: { role: "assistant", content: "Channel discussion is ready for review." } }));
     entry.run(10, 5, 1, JSON.stringify({ kind: "pi.user", model: [{ role: "user", content: "检查 PR #42" }] }));
     entry.run(11, 5, 2, JSON.stringify({ kind: "pi.assistant", model: [{ role: "assistant", content: [
       { type: "text", text: "正在读取 diff" }, { type: "toolCall", id: "fixture-v2-tool", name: "read", arguments: { path: "review.md" } },
@@ -274,17 +234,6 @@ async function seedConversations(statePath, persistedLedger) {
     entry.run(12, 6, 3, JSON.stringify({ kind: "pi.tool-result", model: [{ role: "toolResult", toolName: "ask_operator",
       content: "等待操作者批准" }] }));
     entry.run(13, 7, 4, JSON.stringify({ kind: "pi.assistant", model: [{ role: "assistant", content: "工作已交接给本地 Agent" }] }));
-    const document = db.prepare("INSERT INTO documents VALUES (?, ?, 1, ?, ?, ?, 2, NULL, '{}')");
-    const revision = db.prepare("INSERT INTO document_revisions VALUES (?, 1, 'base', 1, ?)");
-    for (const [id, kind, key, scope, owner, body] of [
-      [20, "fixture.startup", "startup-key", "conversation", 2, { mode: "observe", guide: "Inspect the persisted review." }],
-      [21, "discord.session-conversation", `utc-hour:${hour}`, "session", 1, { id: 2 }],
-      [22, "discord.bucket-ledger", `utc-hour:${hour}`, "session", 1, persistedLedger],
-      [23, "discord.session-conversation", `utc-hour:${dialogueHour}`, "session", 1, { id: 4 }],
-    ]) {
-      document.run(id, JSON.stringify(kind), JSON.stringify(key), scope, owner);
-      revision.run(id, JSON.stringify(body));
-    }
   } finally {
     db.close();
   }
@@ -294,7 +243,7 @@ const [stateDir] = process.argv.slice(2);
 if (!stateDir || process.argv.length !== 3) throw new Error("serve-fixture requires the managed state directory");
 const statePath = join(stateDir, "discord-ask.sqlite3");
 const seeded = seedEvents(stateDir);
-await seedConversations(statePath, seeded.persistedLedger);
+await seedConversations(statePath);
 const server = await startWebConsole({ host: "127.0.0.1", port: 0, stateDir, statePath, now: () => time,
   requireViewerAuth: false, viewerSecret: fakeSecret, discordGuildId: guild, renderPage: renderWebConsolePage });
 process.once("SIGTERM", () => { void server.close().then(() => process.exit(0)); });

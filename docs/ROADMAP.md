@@ -115,7 +115,7 @@ F4 已裁定采用选项 A。人工审阅 PR 并合入 `main` 之后，Bot 在�
 | 只读 GitHub 与入口 | `discord_bot.ts`、`github_rest.ts`、`github_ask_tools.ts`、`native_github.ts` |
 | 配置加载 | `bot_settings.ts`、`native_config.ts`、`check_settings.ts` |
 | 收件与播报兼容 | `event_bus.ts`、`event_github.ts`、`project_agent.ts`、`project_channels.ts`、`project_feed.ts`、`project_poll.ts` |
-| 总账检索、清单和锁 | `ledger_search.ts`、`herdr_inventory.ts`、`pid_lock.ts` |
+| 本机清单和锁 | `herdr_inventory.ts`、`pid_lock.ts` |
 | 只读控制台 | `web/` |
 | 契约头 | `issue_contract.ts`。目标仓协议解析器退出后，只保留仍然需要的工单契约 |
 
@@ -254,7 +254,7 @@ flowchart TD
 
 **验收判据。** 仓库搜索在标准路径上找不到模型可见的 generation、version、callback token 或 ACK 合同。`86c0a75f8d89` 类迟到事件不能打开旧工作。第二个仓的接入 diff 只有受信配置和该仓已有指令。Web 投影在旧文件删除后仍可重建。切换后的控制面不再读取试运行旧账本。对已清理旧运行态的写入失败关闭。Pi Durable schema v3 的升级与降级保护仍按 W1 的工程护栏验收，不把旧事务账本当作必须保留的历史。
 
-**验证命令。** L1、命中的 L2 和 L3 全部前台执行。准备真人测试前补 L4。L2 记录的目标仓 SHA 必须与待验收基线一致。基线推进后重跑受影响场景。
+**验证命令。** L1 核对编译、静态门禁和测试。L2 对真实仓及只有 `AGENTS.md` 的临时 Git 仓前台串行解析候选 SHA 和运行 `pi`。L3 用真实 Chrome 跑五个旅程，包括 Works 与 Effects，并回收夹具。L4 使用批准的 `--expected-sha` 预览发布计划。记录每项结果与实际 SHA。
 
 ## 多 Session 协作与交接规范
 

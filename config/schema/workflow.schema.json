@@ -3,7 +3,6 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "repository", "repoRoot", "entrySkill", "identityProfiles", "discordChannel", "approval", "actions", "issue", "pullRequest"],
-  "dependentRequired": {"botProtocolPath": ["baseBranch"]},
   "$defs": {
     "text": {"type": "string", "minLength": 1},
     "issueAction": {"enum": ["CONSULT", "EXEC", "NOTIFY", "SILENT"]},
@@ -14,7 +13,6 @@
     "repository": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
     "repoRoot": {"type": "string", "pattern": "^/"},
     "baseBranch": {"$ref": "#/$defs/text"},
-    "botProtocolPath": {"$ref": "#/$defs/text"},
     "allowedIssueTargetRepos": {
       "type": "array", "uniqueItems": true,
       "items": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"}
@@ -39,7 +37,7 @@
     },
     "issue": {
       "type": "object", "additionalProperties": false,
-      "required": ["primaryLabelPattern", "stageSource", "stageKeys", "emptyStageKey", "matrix", "fallback", "overrides"],
+      "required": ["primaryLabelPattern", "stageSource", "stageKeys", "emptyStageKey"],
       "properties": {
         "primaryLabelPattern": {"$ref": "#/$defs/text"},
         "contractNamespace": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"},
@@ -53,8 +51,8 @@
         },
         "stageKeys": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/text"}},
         "emptyStageKey": {"$ref": "#/$defs/text"},
-        "matrix": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/row"}},
-        "fallback": {"$ref": "#/$defs/row"},
+        "matrix": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/row"}, "deprecated": true, "description": "Retired with the legacy issue matrix. Accepted so existing configs keep loading; never read."},
+        "fallback": {"$ref": "#/$defs/row", "deprecated": true, "description": "Retired with the legacy issue matrix. Accepted so existing configs keep loading; never read."},
         "overrides": {
           "type": "array",
           "items": {

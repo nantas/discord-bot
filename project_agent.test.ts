@@ -21,7 +21,7 @@ import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type FauxRe
 import { configure, createRegistry, defineExtension, defineTool, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { applySqliteMigrations, SQLITE_MIGRATIONS } from "@earendil-works/pi-durable/storage/sqlite";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { createDialogueBuckets } from "./dialogue_bucket.ts";
+import { createDialogueService } from "./discord_dialogue.ts";
 import { DurableStore } from "./durable_store.ts";
 import { EventStore } from "./event_store.ts";
 import { configureBotModels } from "./bot_models.ts";
@@ -63,11 +63,11 @@ async function withDialogueAgent(responses: FauxResponseStep[], run: (dialogue: 
   github?: Parameters<typeof openProjectAgent>[0]["github"]) {
   const events = new EventStore(":memory:", "dialogue-tests");
   const store = new DurableStore(events);
-  let service: ReturnType<typeof createDialogueBuckets>;
+  let service: ReturnType<typeof createDialogueService>;
   const answers: string[] = [];
   try {
     await withAgent(":memory:", responses, async agent => {
-      service = createDialogueBuckets({ store, eventsPath: ":memory:", agent,
+      service = createDialogueService({ store, agent,
         secrets: () => github?.token ? [github.token] : [], allowedReposAt: () => ["owner/project"],
         shutdown: AbortSignal.timeout(10_000), onError: assert.fail,
         port: { find: async () => undefined, send: async (_channel, _target, _marker, _nonce, text) => {
@@ -87,8 +87,7 @@ async function withDialogueAgent(responses: FauxResponseStep[], run: (dialogue: 
 
 async function dialogueAnswer(agent: ProjectAgent, requestId: string, text: string, signal: AbortSignal) {
   const conversation = await agent.openDialogue("test-channel", signal);
-  return agent.runDialogue(conversation, requestId, text, async () => ({ requestId, scope: "", submissionId: null,
-    protocols: "", ledger: "", rollover: "", replyTarget: "" }), () => {}, signal);
+  return agent.runDialogue(conversation, requestId, text, async () => ({ requestId, scope: "", submissionId: null, replyTarget: "" }), () => {}, signal);
 }
 
 function githubCall(name: string, repo: string, number: number, id: string) {
@@ -149,41 +148,6 @@ function summaryModelInput(context: Parameters<FauxResponseFactory>[0]) {
   return input;
 }
 
-test("Durable Agent presents a redacted handoff as one stateless reply and rejects unverifiable links", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "durable-handoff-agent-"));
-  const statePath = join(directory, "agent.sqlite3");
-  const signal = AbortSignal.timeout(5000);
-  const handoff = { summary: "已核对 [redacted]\n\n- 结论稳定\n- 待人工确认范围", options: [{ id: "keep", label: "保留" }],
-    evidence: [{ label: "记录", url: "https://example.test/report" }] };
-  const input = { key: "presentation-key", noticeKind: "phase-handoff", action: "CONSULT", title: "咨询对象",
-    requestQuestion: "范围是否需要扩大？", handoff, allowedUrls: ["https://example.test/report"],
-    sanitizeText: (text: string) => text, maxLength: 2400 };
-  const prompts: string[] = [];
-  const calls = (text: string): FauxResponseStep => (context) => {
-    prompts.push(JSON.stringify(context.messages.filter((message) => message.role === "system")));
-    return fauxAssistantMessage(text);
-  };
-  try {
-    await withAgent(statePath, [calls("已核对记录，范围暂不需要扩大。\n\n- 结论稳定，可继续推进。")], async (agent) => {
-      assert.equal(await agent.presentHandoff(input, signal), "已核对记录，范围暂不需要扩大。\n\n- 结论稳定，可继续推进。");
-    });
-    const system = prompts.join("\n");
-    assert.match(system, /不可信/);
-    assert.match(system, /首屏省去完整哈希/);
-    assert.match(system, /短标签/);
-
-    await withAgent(statePath, [calls("详情见 https://evil.example.test/steal 。")], async (agent) => {
-      assert.equal(await agent.presentHandoff(input, signal), undefined, "a link outside the evidence whitelist fails the hard gate");
-    });
-
-    await withAgent(statePath, [calls("已核对记录——范围稳定。"), calls("已核对记录，范围稳定。")], async (agent) => {
-      assert.equal(await agent.presentHandoff(input, signal), "已核对记录，范围稳定。", "one soft rewrite repairs the draft");
-    });
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
 test("Dialogue GitHub tools expose only projected Issue, PR and first-page file data with canonical links", async () => {
   const repo = "owner/project";
   const token = "fake-ask-token";
@@ -220,16 +184,14 @@ test("Dialogue GitHub tools expose only projected Issue, PR and first-page file 
     const dialogue = context.messages.filter(message => message.role === "system").map(message => message.sections?.dialogue ?? "").join("\n");
     assert.match(dialogue, /Never act as the target repository's expert/);
     assert.match(dialogue, /bodyTruncated.*read_github_body.*list_issue_comments/);
-    assert.match(dialogue, /本回合直接调用 `dispatch_repo_task`/);
+    assert.match(dialogue, /本回合用 `start_work`/);
     assert.match(dialogue, /只按字面或现有信息讨论/);
-    assert.match(dialogue, /续派 `CONSULT`、`EXEC` 或 `ISSUE_CREATE`.*ReplyTargetContext\.transaction\.id.*parentTransactionId/);
-    assert.match(dialogue, /只有 `CONSULT` 或 `EXEC` 针对已有 Issue 时才传 `issueNumber`/);
-    assert.match(dialogue, /`ISSUE_CREATE` 用 `parentTransactionId` 继承交接来起草新 Issue，可选 `targetRepository`/);
-    assert.match(dialogue, /`pullRequestNumber` 只用于针对 PR 的 `CONSULT` 和 `REVIEW`/);
+    assert.match(dialogue, /`send_work`.*原工作/);
+    assert.doesNotMatch(dialogue, /dispatch_repo_task|parentTransactionId/);
     const tools = context.messages.flatMap((message) => message.role === "system" ? message.toolsAdded ?? [] : []);
     assert.deepEqual(tools.map(({ name }) => name).sort(),
       ["get_issue", "get_pull_request", "list_issue_comments", "list_issues", "list_pull_request_files", "list_pull_requests",
-        "read_github_body", "search_ledger_history"]);
+        "read_github_body"]);
     assert.match(tools.find(({ name }) => name === "list_pull_request_files")?.description ?? "", /省略补丁和完整 diff/);
     return fauxAssistantMessage([
       githubCall("get_issue", "OWNER/PROJECT", 1, "issue"), githubCall("get_issue", repo, 2, "issue-alias"),
@@ -696,7 +658,6 @@ test("Relay Release pointers produce a Chinese version range with verified links
     const bus = new EventBus(":memory:", transport, new Map([[repo, { repository: repo } as Workflow]]), {
       readObject: async () => assert.fail("unexpected Issue/PR lookup"),
       enqueueAnnouncement: (workflow, event) => feed.enqueue(workflow.repository, event),
-      dispatch: async () => assert.fail("unexpected transaction"),
     }, () => now);
     try {
       assert.equal(await bus.pullOnce(0), 2);

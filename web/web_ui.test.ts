@@ -194,7 +194,7 @@ test("the self-contained console shell preserves the nonce and avoids markup sin
   assert.doesNotMatch(markup, /id="logout"/);
   assert.match(renderWebConsolePage(nonce, true), /id="logout"/);
   assert.doesNotMatch(markup, /\.row(?:\s*>\s*\.card)?\s*\{[^}]*(?:\boverflow\s*:|\bheight\s*:)/);
-  for (const name of ["总览与全局时间线", "收件箱与投递", "事务中心", "Bucket 管理", "Raw JSON"]) assert.ok(html.includes(name));
+  for (const name of ["总览与全局时间线", "收件箱与投递", "事务中心", "Works 与 Effects", "Raw JSON"]) assert.ok(html.includes(name));
 });
 
 test("GitHub scene links accept only issue and pull request paths", async () => {
@@ -386,22 +386,13 @@ test("the active tab aborts old pages, refreshes from SSE, and fetches and clear
   assert.equal(pendingTimeline.signal.aborted, true);
   pendingTimeline.resolve(page(timelineItems(0)));
   await f.paint();
-  const matrix = { action: "EXEC", decision: { action: "EXEC", description: "按仓库规则执行",
-    route: { configRevision: "fixture-revision", matchKind: "matrix", issueType: "type:task", issueStage: "ready" } } };
-  const fallback = { action: "CONSULT", decision: { action: "CONSULT", description: "请求澄清",
-    route: { configRevision: "fixture-revision", matchKind: "fallback", issueType: null, issueStage: "draft", fallbackReason: "missing_type" } } };
-  const inbox = { ...timelineItems(0)[0], deliveries: [{ stale: true, ackedAt: hour, transactionId: "tx", rawUrl: "/v1/view/raw/delivery/demo" }],
-    matchOutcome: "subscribed", updatedAt: hour, route: matrix, routes: [matrix, fallback] };
-  f.take("inbox?filter=all&limit=30").resolve(page([inbox, { ...inbox, rawUrl: undefined, matchOutcome: "unsubscribed", route: fallback, routes: [] }]));
+  const inbox = { ...timelineItems(0)[0], updatedAt: hour, event: "issues", action: "opened" };
+  f.take("inbox?filter=all&limit=30").resolve(page([inbox]));
   await f.paint();
   const view = f.get("active-view");
   assert.equal(view.querySelector("a").href, "https://github.com/org/repo/issues/5");
-  assert.match(view.textContent, /已订阅.*ACK 已过期.*EXEC · 矩阵 · type:task · ready · 按仓库规则执行/);
-  assert.match(view.textContent, /CONSULT · 回退 · draft · 缺少主标签 · 请求澄清/);
-  const routeDisclosure = view.all((node) => node.tag === "details" && node.firstChild?.textContent === "路由决定 · 2")[0];
-  routeDisclosure.open = true;
-  routeDisclosure.emit("toggle");
-  assert.match(routeDisclosure.textContent, /矩阵 · type:task · ready.*回退 · draft · 缺少主标签/);
+  assert.match(view.textContent, /issues · opened/);
+  assert.doesNotMatch(view.textContent, /路由决定|投递记录/);
   assert.doesNotMatch(f.get("active-view").textContent, /事件 0/);
   assert.deepEqual(f.requests, []);
   f.click("Raw JSON");
@@ -505,81 +496,6 @@ test("transaction details lead with scene actions and keep failures and requests
   assert.equal(outlet.all((node) => node.tag === "pre" && node.textContent === hostile).length, 1);
 });
 
-test("Bucket detail shows the persisted ledger, readable startup documents, and paginated chat together", async () => {
-  const f = uiFixture();
-  await openView(f, "Bucket 管理", "buckets?limit=24", page([bucket]));
-  f.click("查看详情");
-  const ledgerEntry = { ...tx, waitingReason: "等待独立审查", summary: "历史检查点" };
-  f.take("buckets/hour/overview").resolve({ bucket: { ...bucket, rawUrl: "/v1/view/raw/bucket/hour" },
-    persistedLedger: { version: 5, entries: [ledgerEntry], entryCount: 1 }, contextStats: { entryCount: 2, documentCount: 2 },
-    startupDocuments: [{ kind: "启动配置", content: { mode: "observe", scope: { task: hostile, enabled: false } } },
-      { kind: "启动说明", content: "检查新事件" }] });
-  await f.paint();
-  f.take("buckets/hour/transcript?limit=30").resolve(page([{ kind: "entry", entryKind: "message", role: "assistant",
-    timestamp: hour, preview: "短预览", content: { message: { content: [{ text: "启动工作并复核回执" }] } } }], "next"));
-  await f.paint();
-  const outlet = f.get("active-view");
-  const table = outlet.querySelector("table");
-  assert.match(outlet.textContent, /活跃.*台账版本 5.*台账条目 1.*对话记录 2.*文档 2/s);
-  assert.match(table.textContent, /org\/repo · PR #12.*独立审查.*等待人工.*等待独立审查.*历史检查点.*查看事务/s);
-  assert.equal(table.querySelector("a").href, githubUrl);
-  assert.match(f.viewport("本周期 Agent 聊天记录").textContent, /启动工作并复核回执/);
-  assert.match(outlet.textContent, /启动与持久化文档.*模式observe.*enabledfalse.*检查新事件/s);
-  assert.ok(outlet.all((node) => node.tag === "span" && node.textContent === hostile).length);
-  assert.equal(outlet.all((node) => ["details", "img", "script"].includes(node.tag)).length, 0);
-  f.take("buckets/hour/transcript?limit=30&cursor=next").resolve(page());
-  await f.paint();
-  f.click("查看事务", table);
-  f.take("transactions/tx1/overview");
-});
-
-test("Bucket management switches to channel dialogue and renders the scoped transcript as plain text", async () => {
-  const f = uiFixture();
-  await openView(f, "Bucket 管理", "buckets?limit=24", page([bucket]));
-  f.click("频道对话 Bucket");
-  await f.paint();
-  f.take("dialogue-buckets?limit=24").resolve(page([{ ref: "dialogue-ref", hour, parentChannelId: "123456789012345678",
-    allowedRepos: ["org/repo"], conversationId: 4 }]));
-  await f.paint();
-  f.click("查看频道对话");
-  await f.paint();
-  f.take("dialogue-buckets/dialogue-ref/transcript?limit=30").resolve(page([{ kind: "entry", role: "assistant", preview: hostile,
-    rawUrl: "/v1/view/raw/bucket-entry/item" }]));
-  await f.paint();
-  const outlet = f.get("active-view");
-  assert.match(outlet.textContent, /频道对话 · .*123456789012345678.*org\/repo/s);
-  const transcript = f.viewport("频道对话记录");
-  assert.ok(transcript.textContent.includes(hostile));
-  assert.equal(transcript.all(node => ["img", "script"].includes(node.tag)).length, 0);
-  f.click("Raw JSON", transcript);
-  f.take("raw/bucket-entry/item").resolve({ message: hostile });
-  await f.paint();
-  assert.match(f.get("raw-content").textContent, /"message"/);
-});
-
-test("an SQLite-only hour displays ledger records as plain text and opens their raw payload", async () => {
-  const f = uiFixture();
-  const current = { ...bucket, ledgerEntryCount: 2, conversationId: null, ledgerVersion: null };
-  await openView(f, "Bucket 管理", "buckets?limit=24", page([current]));
-  f.click("查看详情");
-  f.take("buckets/hour/overview").resolve({ bucket: current, persistedLedger: null, startupDocuments: [] });
-  await f.paint();
-  f.take("buckets/hour/transcript?limit=30").resolve(page());
-  await f.paint();
-  const entry = { category: "ledger", status: "recorded", title: "phase", timestamp: hour, summary: hostile,
-    truncated: true, originalBytes: 17000, rawUrl: "/v1/view/raw/ledger-entry/test-ref" };
-  f.take("buckets/hour/ledger?limit=20").resolve(page([entry]));
-  await f.paint();
-  const view = f.viewport("本小时控制面总账");
-  assert.match(view.textContent, /控制面总账.*Phase.*17000/s);
-  assert.ok(view.textContent.includes(hostile));
-  assert.equal(view.all((node) => ["img", "script"].includes(node.tag)).length, 0);
-  f.click("Raw JSON", view);
-  f.take("raw/ledger-entry/test-ref").resolve({ payload: { text: hostile } });
-  await f.paint();
-  assert.match(f.get("raw-content").textContent, /"payload"/);
-});
-
 async function openView(f: ReturnType<typeof uiFixture>, name: string, path: string, data: unknown) {
   f.take("snapshot").resolve(snapshot);
   await f.paint();
@@ -589,36 +505,6 @@ async function openView(f: ReturnType<typeof uiFixture>, name: string, path: str
   f.take(path).resolve(data);
   await f.paint();
 }
-
-test("the Overview displays and updates the live Active Ledger and opens detail using its opaque ref", async () => {
-  const f = uiFixture(false);
-  const ref = "tx.dG9rZW4.signature";
-  const current = { ...tx, ref, transactionId: "internal-transaction-id" };
-  const entry = { ref, transactionId: current.transactionId, repository: "org/repo", objectKind: "pull_request", objectNumber: 12,
-    githubUrl, phase: "Review started", status: "running", waiting_reason: null as string | null, summary: "Initial review" };
-  const live = { ...snapshot, transactions: [current], ledger: { version: 17, entries: [entry] } };
-  f.take("snapshot").resolve(live);
-  await f.paint();
-  f.take("timeline?limit=30").resolve(page());
-  await f.paint();
-  const outlet = f.get("active-view");
-  assert.match(outlet.textContent, /Active Ledger.*台账版本 17.*org\/repo · PR #12.*Review started.*运行中.*Initial review/s);
-
-  await f.refresh({ ...live, ledger: { version: 18, entries: [{ ...entry, phase: "Review pending", status: "waiting-human", waiting_reason: hostile }] } });
-  f.take("timeline?limit=30").resolve(page());
-  assert.match(outlet.textContent, /台账版本 18.*Review pending.*等待人工/s);
-  assert.doesNotMatch(outlet.textContent, /Review started|internal-transaction-id/);
-  assert.ok(outlet.all((node) => node.tag === "span" && node.textContent === hostile).length);
-  assert.equal(outlet.all((node) => ["img", "script"].includes(node.tag)).length, 0);
-  const link = outlet.querySelector("a");
-  assert.equal(link.textContent, "org/repo · PR #12");
-  assert.equal(outlet.all((node) => node.tag === "a" && node.textContent === "前往 GitHub")[0].href, githubUrl);
-  link.emit("click");
-  f.take(`transactions/${ref}/overview`).resolve({ ...transactionDetails, transaction: current });
-  await f.paint();
-  f.take("transactions?status=all&limit=30").resolve(page([current]));
-  assert.match(outlet.textContent, /org\/repo · PR #12.*等待人工/s);
-});
 
 test("the Overview and Works view project committed v2 facts as plain text", async () => {
   const f = uiFixture(false);
@@ -781,96 +667,6 @@ test("transaction sub-lists pause offscreen and SSE preserves the sent-message a
   assert.deepEqual(f.requests, []);
 });
 
-test("Bucket overview and transcript coalesce SSE refreshes and abort when leaving the detail", async () => {
-  const f = uiFixture();
-  await openView(f, "Bucket 管理", "buckets?limit=24", page([bucket]));
-  f.click("查看详情");
-  const initial = f.take("buckets/hour/overview");
-  await f.paint();
-  const chat = f.take("buckets/hour/transcript?limit=30");
-  for (let i = 0; i < 2; i++) {
-    await f.refresh();
-    f.take("buckets?limit=24").resolve(page([bucket]));
-    await f.paint();
-    assert.deepEqual(f.requests, []);
-  }
-  initial.resolve(bucketDetails);
-  await f.paint();
-  f.take("buckets/hour/overview").resolve({ ...bucketDetails, bucket: { ...bucket, ledgerVersion: 6 } });
-  await f.paint();
-  assert.match(f.get("active-view").textContent, /台账版本 6/);
-  assert.deepEqual(f.requests, []);
-
-  await f.refresh();
-  f.take("buckets?limit=24").resolve(page([bucket]));
-  const obsolete = f.take("buckets/hour/overview");
-  await f.paint();
-  await f.refresh();
-  f.take("buckets?limit=24").resolve(page([bucket]));
-  f.click("收件箱与投递", f.get("view-nav"));
-  assert.equal(obsolete.signal.aborted, true);
-  assert.equal(chat.signal.aborted, true);
-  obsolete.resolve(bucketDetails);
-  chat.resolve(page());
-  await f.paint();
-  f.take("inbox?filter=all&limit=30").resolve(page());
-  await f.paint();
-  assert.deepEqual(f.requests, []);
-});
-
-test("Bucket transcript renders expandable structured document revisions as text and retains Raw JSON", async () => {
-  const f = uiFixture();
-  await openView(f, "Bucket 管理", "buckets?limit=24", page([bucket]));
-  f.click("查看详情");
-  f.take("buckets/hour/overview").resolve(bucketDetails);
-  await f.paint();
-  const revision = { kind: "document", entryKind: "document", revisionKind: "base", documentVersion: 1, role: null, timestamp: null, toolNames: [] };
-  const ledger = { ...revision, itemId: "21", seq: 4, preview: "discord.bucket-ledger", document: {}, rawUrl: "/v1/view/raw/bucket-doc/ledger",
-    content: { version: 2, entries: [{ transactionId: "persisted", phase: "Review", status: "waiting-human", waiting_reason: hostile, summary: "Confirm scope", version: 3 }] } };
-  const session = { ...revision, itemId: "20", seq: 2, preview: "discord.session-conversation", content: { id: 2 }, rawUrl: "/v1/view/raw/bucket-doc/session" };
-  const startup = { ...revision, itemId: "22", seq: 3, preview: "fixture.startup", content: { mode: "observe" }, rawUrl: "/v1/view/raw/bucket-doc/startup" };
-  f.take("buckets/hour/transcript?limit=30").resolve({ ...page([session, startup, ledger]), bucket });
-  await f.paint();
-  const outlet = f.get("active-view");
-  assert.doesNotMatch(outlet.textContent, /observe|Confirm scope/);
-  const sections = outlet.all((node) => node.tag === "details");
-  assert.equal(sections.length, 3);
-  for (const section of sections) { section.open = true; section.emit("toggle"); }
-  assert.match(sections[0].textContent, /会话 ID2/);
-  assert.match(sections[1].textContent, /模式observe/);
-  assert.match(sections[2].textContent, /台账版本2.*对象Phase状态等待原因摘要.*persistedReview等待人工.*Confirm scope/s);
-  assert.equal(sections[2].all((node) => node.tag === "span" && node.textContent === hostile).length, 1);
-  assert.equal(outlet.all((node) => ["img", "script", "iframe"].includes(node.tag)).length, 0);
-  assert.deepEqual(f.requests, []);
-  f.click("Raw JSON", outlet, 2);
-  f.take("raw/bucket-doc/ledger").resolve({ revision: { content: ledger.content } });
-  await f.paint();
-  assert.match(f.get("raw-content").textContent, /"waiting_reason"/);
-});
-
-test("Bucket lifecycle entries show category, time, truncation, plain text and Raw JSON", async () => {
-  const f = uiFixture();
-  await openView(f, "Bucket 管理", "buckets?limit=24", page([bucket]));
-  f.click("查看详情");
-  f.take("buckets/hour/overview").resolve(bucketDetails);
-  await f.paint();
-  const text = hostile + "🙂".repeat(4_000);
-  const record = { kind: "discord.bucket-entry", data: { text, category: "discord", eventTime: hour, truncated: true, originalBytes: 17000 } };
-  f.take("buckets/hour/transcript?limit=30").resolve({ ...page([{ kind: "entry", entryKind: record.kind, role: "discord", timestamp: hour,
-    preview: hostile, content: record, truncated: true, originalBytes: 17000, rawUrl: "/v1/view/raw/bucket-entry/test-ref" }]), bucket });
-  await f.paint();
-  const outlet = f.get("active-view");
-  assert.match(outlet.textContent, /Discord 通知.*控制面记录.*正文已截断到 16 KiB，原文 17000 字节。/s);
-  const card = outlet.all((node) => node.tag === "article" && node.textContent.includes("Discord 通知"))[0];
-  assert.equal((card.querySelector("time") as Element & { dateTime: string }).dateTime, "2026-01-01T03:00:00.000Z");
-  assert.equal(card.querySelector("pre").textContent, text);
-  assert.equal(card.all((node) => ["img", "script", "iframe"].includes(node.tag)).length, 0);
-  f.click("Raw JSON", card);
-  f.take("raw/bucket-entry/test-ref").resolve({ record });
-  await f.paint();
-  assert.match(f.get("raw-content").textContent, /discord\.bucket-entry/);
-});
-
 test("transaction Phase and receipt timeline appends items in server order", async () => {
   const f = uiFixture(false);
   await openView(f, "事务中心", "transactions?status=all&limit=30", page([tx]));
@@ -883,8 +679,8 @@ test("transaction Phase and receipt timeline appends items in server order", asy
   await f.paint();
   const first = Date.parse(hour);
   f.take("transactions/tx1/context?limit=30").resolve(page([
-    { kind: "callback", timestamp: first + 1000, content: { receipt: { phase: "Review", summary: "Review started" } } },
-    { kind: "delivery", timestamp: first + 2000, content: { payload: { pointer: { event: "issues", action: "opened" } }, receipt: {} } },
+    { kind: "effect", timestamp: first + 1000, content: { kind: "discord-send", messageSummary: "Review started" } },
+    { kind: "effect", timestamp: first + 2000, content: { kind: "discord-edit", messageSummary: "Issue update" } },
     { kind: "approval", timestamp: first + 3000, content: { question: "Confirm scope" } },
   ], "more"));
   await f.paint();
@@ -897,11 +693,11 @@ test("transaction Phase and receipt timeline appends items in server order", asy
   await f.paint();
   const rows = f.viewport(timeline).all((node) => node.attributes.get("role") === "listitem");
   assert.deepEqual(rows.map((row) => row.querySelector("span").textContent),
-    ["Worker 回调", "轮询投递", "审批", "审批审计", "恢复记录", "执行记录", "审批审计"]);
+    ["执行记录", "执行记录", "审批", "审批审计", "恢复记录", "执行记录", "审批审计"]);
   assert.equal(rows[5].querySelector("a").href, discordUrl);
   assert.deepEqual(rows.map((row) => (row.querySelector("time") as Element & { dateTime: string }).dateTime),
     [1, 2, 3, 4, 5, 6, 7].map((second) => `2026-01-01T03:00:0${second}.000Z`));
-  for (const [index, summary] of ["Review started", "issues", "Confirm scope", "approve", "runner exited", "Discord receipt", "Plain approval reply"].entries()) {
+  for (const [index, summary] of ["Review started", "Issue update", "Confirm scope", "approve", "runner exited", "Discord receipt", "Plain approval reply"].entries()) {
     assert.ok(rows[index].textContent.includes(summary));
   }
 });

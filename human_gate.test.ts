@@ -290,7 +290,7 @@ test("input replies are bounded and mention parsing stays optional", async () =>
   assert.equal(parseHumanGateMention(`<@99> approve ${gateId}`, "99"), undefined);
   const seen: string[] = [];
   const handler = createMentionHandler({
-    guildId: "guild", allowedReposAt: () => ["owner/project"], directChat: new Set(), isDedicatedThread: () => false,
+    guildId: "guild", allowedReposAt: () => ["owner/project"], directChat: new Set(),
     shutdown: new AbortController().signal, onError: () => undefined, accept: async () => { seen.push("accepted"); }, fetchMessage: async () => { throw new Error("unused"); },
     onHumanGateReply: async (command) => {
       seen.push(command.gateId);

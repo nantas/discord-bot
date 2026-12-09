@@ -334,17 +334,25 @@ test("submitEvent enforces serviceIdentity on automatic triggers, deduplicates, 
   });
   assert.equal(routed, "routed_to_child");
 
-  // 5. After handed_off, late event returns ignored_terminal without submitting
-  await host.stopWork({ workId: wId, disposition: "handed_off", reason: "done" });
-  const late = await host.submitEvent({
-    eventKey: "ev-3",
-    scopeId: "channel:100",
-    repository: "owner/repo",
-    target: "issue#10",
-    text: "late webhook",
-    triggerKind: "automatic",
-  });
-  assert.equal(late, "ignored_terminal");
+  const child = (await harness.conversation(childId, BACKGROUND_CONTEXT))!;
+  await child.waitForIdle(BACKGROUND_CONTEXT);
+  assert.equal(store.getWorkIndex(wId)?.disposition, null, "natural completion has no operator disposition");
+  const late = {
+    scopeId: "channel:100", repository: "owner/repo", text: "late webhook", triggerKind: "automatic" as const,
+  };
+  assert.equal(await host.submitEvent({ ...late, eventKey: "ev-done", target: "issue#10" }), "ignored_terminal");
+  assert.equal(await child.commit(tx => tx.submissionByRequest(childId, "ev-done"), BACKGROUND_CONTEXT), undefined);
+
+  for (const disposition of ["stopped", "handed_off"] as const) {
+    const target = disposition === "stopped" ? "issue#11" : "issue#12";
+    const terminalChild = await harness.createConversation({ ownership: { kind: "ownerless" } }, BACKGROUND_CONTEXT);
+    const terminalId = workKey("owner/repo", target, "work");
+    store.registerWorkIndex({ workId: terminalId, repository: "owner/repo", target,
+      anchorTaskId: "t-terminal", childConversationId: String(terminalChild.id), discordScopeId: "channel:100" });
+    await host.stopWork({ workId: terminalId, disposition, reason: "operator disposition" });
+    assert.equal(store.getWorkIndex(terminalId)?.disposition, disposition);
+    assert.equal(await host.submitEvent({ ...late, eventKey: `ev-${disposition}`, target }), "ignored_terminal");
+  }
 });
 
 test("ask_operator park stays placed, concurrent stop_work(handed_off) wins race, and late signal returns ignored_terminal", async (t) => {

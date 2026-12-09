@@ -3,7 +3,7 @@ import { listLocalHerdrInventory } from "../../../../herdr_inventory.ts";
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -97,30 +97,47 @@ async function publicWorkflowPath(alias, repoRoot) {
 
 export async function preflight({ workflow: alias, offline = false, targetRepo, targetRef, repoRoot = checkout, exec = command } = {}) {
   const workflowPath = await publicWorkflowPath(alias, repoRoot);
-  const [{ parseWorkflowConfig }, { readOnboardingWorkflow }, { inspectLiveCandidate, LiveReviewError }] = await Promise.all([
-    import('../../../../native_config.ts'), import('../../../../workflow_onboarding_runner.ts'), import('../../../../live_review_e2e.ts'),
+  const [{ parseWorkflowConfigV2 }, { readOnboardingWorkflow, inspectOnboardingCandidate }] = await Promise.all([
+    import('../../../../native_config.ts'), import('../../../../workflow_onboarding_runner.ts'),
   ]);
-  const workflow = parseWorkflowConfig(readOnboardingWorkflow(workflowPath));
   try {
-    const { repo, ...candidate } = await inspectLiveCandidate(workflow, { targetRepo, targetRef }, {
+    const workflow = parseWorkflowConfigV2(readOnboardingWorkflow(workflowPath));
+    const { instructions, repo, ...candidate } = await inspectOnboardingCandidate(workflow, { targetRepo, targetRef }, {
       verifyRemote: !offline, execute: (cwd, args) => gitAt(exec, cwd)(args, 'could not inspect candidate revision', 25_000),
     });
     return { workflow: alias, repository: workflow.repository, ...candidate };
   } catch (error) {
-    if (error instanceof LiveReviewError) throw new VerificationError(error.message);
-    throw error;
+    // Configuration and Git inspection failures are safe to show; they never carry credentials or transcripts.
+    if (error instanceof VerificationError || error instanceof Error && typeof error.code === "string") throw error;
+    throw new Error(error instanceof Error ? error.message : String(error));
   }
 }
 
-export async function isolated({ workflow, repoRoot = checkout, run } = {}) {
+/**
+ * L2: the two-repository pure-config proof. Without `--model` it runs offline against a faux model and
+ * asserts every deterministic step. With `--model magpie/<id>` the same control plane drives a real model
+ * through the local Magpie gateway; live runs are serialised by `<sandbox parent>/.e2e-live.lock`.
+ */
+export async function isolated({ workflow, repoRoot = checkout, run, model, timeout = '240', runLive } = {}) {
   const workflowPath = await publicWorkflowPath(workflow, repoRoot);
+  requireThat(model === undefined || /^magpie\/[^\s\u0000-\u001f\u007f-\u009f]+$/.test(model), '--model must be a magpie/<model-id> identifier');
+  requireThat(/^[1-9]\d*$/.test(timeout) && Number(timeout) <= 3600, '--timeout must be an integer between 1 and 3600 seconds');
+  const { parseWorkflowConfigV2 } = await import('../../../../native_config.ts');
+  const target = parseWorkflowConfigV2(await readFile(workflowPath, 'utf8')).repoRoot;
+  let unlock;
+  if (model !== undefined) {
+    const { acquirePidLock } = await import('../../../../pid_lock.ts');
+    unlock = acquirePidLock(join(tmpdir(), '.e2e-live.lock'), process.pid, { metadata: { command: 'isolated', model, startedAt: new Date().toISOString() },
+      onHeld(pid) { if (pid) throw new VerificationError(`another live E2E scenario is already running (pid ${pid})`); } });
+    requireThat(unlock, 'another live E2E scenario holds the lock or is reclaiming it');
+  }
   try {
-    const onboarding = run ?? (await import('../../../../workflow_onboarding_runner.ts')).runIsolatedWorkflowOnboarding;
-    return { workflow, ...await onboarding({ workflowPath }) };
+    const onboarding = run ?? runLive ?? (await import('../../../../workflow_onboarding_runner.ts')).runIsolatedWorkflowOnboarding;
+    return { workflow, ...await onboarding({ workflowPath, ...(model !== undefined && { model, timeoutSeconds: Number(timeout) }) }) };
   } catch (error) {
     // Runtime assertions can include protocol text or private checkout paths.
     throw new VerificationError('isolated onboarding did not pass', { cause: error });
-  }
+  } finally { unlock?.(); }
 }
 
 export const liveReview = options => live('review', options);
@@ -128,30 +145,17 @@ export const liveConsult = options => live('consult', options);
 export const liveExec = options => live('exec', options);
 export const liveIssueCreate = options => live('issue-create', options);
 
-async function live(scenario, { workflow, timeout = '240', targetRepo, targetRef, decision, model, repoRoot = checkout, runLive } = {}) {
+async function live(scenario, { workflow, timeout = '240', targetRepo, targetRef, model = 'magpie/group/workhorse', repoRoot = checkout } = {}) {
   requireThat(/^[1-9]\d*$/.test(timeout) && Number(timeout) <= 3600, '--timeout must be an integer between 1 and 3600 seconds');
-  requireThat(decision === undefined || scenario === 'issue-create' && ['approve', 'reject'].includes(decision), '--decision must be approve or reject');
-  requireThat(model === undefined || /^magpie\/[^\s\u0000-\u001f\u007f-\u009f]+$/.test(model), '--model must be a magpie/<model> identifier');
+  requireThat(/^magpie\/[^\s\u0000-\u001f\u007f-\u009f]+$/.test(model), '--model must be a magpie/<model-id> identifier');
   const workflowPath = await publicWorkflowPath(workflow, repoRoot);
-  const { runLiveScenario, LiveReviewError } = await import('../../../../live_review_e2e.ts');
-  const signals = new AbortController();
-  const interrupt = () => signals.abort();
-  process.once('SIGINT', interrupt);
-  process.once('SIGTERM', interrupt);
+  const { LiveVerificationError, runLiveScenario } = await import('../../../../live_review_e2e.ts');
   try {
-    const options = { workflowPath, timeoutSeconds: Number(timeout), signal: signals.signal, targetRepo, targetRef, scenario,
-      ...(model !== undefined && { model }),
-      ...(scenario === 'issue-create' && { decision: decision ?? 'approve' }) };
-    return { workflow, ...await (runLive ? runLive(options) : runLiveScenario(scenario, options)) };
+    return { workflow, ...await runLiveScenario(scenario, { workflowPath, targetRepo, targetRef, model, timeoutSeconds: Number(timeout) }) };
   } catch (error) {
-    if (!(error instanceof LiveReviewError)) throw new VerificationError(`live-${scenario} sandbox setup or cleanup failed`);
-    const failure = new VerificationError(error.message);
-    failure.diagnostic = error.diagnostic;
-    failure.retainedSandbox = error.retainedSandbox;
-    throw failure;
-  } finally {
-    process.off('SIGINT', interrupt);
-    process.off('SIGTERM', interrupt);
+    // Subprocess errors can include stdout with model content or its environment. Report only the class.
+    if (error instanceof LiveVerificationError || error instanceof Error && /^another live E2E scenario/.test(error.message)) throw new VerificationError(error.message);
+    throw new VerificationError(`live-${scenario} onboarding failed`);
   }
 }
 
@@ -889,11 +893,8 @@ export async function observe({ since, baseUrl, fetcher = fetch, expectAction, e
   }
   const get = consoleClient(baseUrl, fetcher);
   const snapshot = await responseJson(await get(snapshotPath), 'snapshot');
-  requireThat(Array.isArray(snapshot.transactions) && Array.isArray(snapshot.dialogueBuckets), 'unexpected snapshot shape');
+  requireThat(Array.isArray(snapshot.transactions), 'unexpected snapshot shape');
   const after = value => since === undefined || (typeof value === 'number' ? value : Date.parse(value)) >= timestamp;
-  const dialogueBuckets = snapshot.dialogueBuckets.filter(bucket => after(bucket.updatedAt ?? bucket.createdAt)).map(bucket => ({
-    ...fields(bucket, ['hour', 'parentChannelId', 'createdAt', 'updatedAt']), allowedRepos: list(bucket.allowedRepos).map(scalar),
-  }));
   const discordRequests = [];
   const { slots, slotWarnings } = slotsSummary(snapshot.slots);
   const warnings = [...slotWarnings];
@@ -915,16 +916,16 @@ export async function observe({ since, baseUrl, fetcher = fetch, expectAction, e
   const reconciled = reconcileObserved({ discordRequests, warnings, channelDriftCount },
     { actions, minTx: expectMinTx === undefined ? undefined : Number(expectMinTx), sourceMessage: expectSourceMessage, approvals,
       createdIssue: expectCreatedIssue, presentation: expectPresentation, noDrift: expectNoDrift, noRunnerCrash: expectNoRunnerCrash, strict });
-  return redact({ since: since ?? null, dialogueBuckets, discordRequests, evidenceEndpointStatus, slots, channelDriftCount, warnings,
+  return redact({ since: since ?? null, discordRequests, evidenceEndpointStatus, slots, channelDriftCount, warnings,
     reconciliation: reconciled });
 }
 
 const markdownCell = value => String(value ?? '—')
   .replace(/[\r\n\u0000-\u001f]/g, ' ').replace(/[\\`*_{}\[\]<>|@]/g, '\\$&');
 export function observeMarkdown(observation) {
-  const { since, dialogueBuckets, discordRequests, evidenceEndpointStatus, channelDriftCount, warnings, slots, reconciliation } = redact(observation);
+  const { since, discordRequests, evidenceEndpointStatus, channelDriftCount, warnings, slots, reconciliation } = redact(observation);
   const sections = ['## Discord Bot onboarding evidence', '', `Since: ${markdownCell(since ?? 'current snapshot')}`,
-    `Dialogue buckets: ${dialogueBuckets.length} · Discord requests: ${discordRequests.length} · Channel drift: ${channelDriftCount}`,
+    `Discord requests: ${discordRequests.length} · Channel drift: ${channelDriftCount}`,
     `Evidence endpoint: ${evidenceEndpointStatus}`];
   if (slots) sections.push(`Execution slots: ${slots.used}/${slots.limit} · Stalled: ${slots.stalledCount}`);
   if (reconciliation?.checked) {
@@ -942,11 +943,6 @@ export function observeMarkdown(observation) {
         `- **channelDrift** for ${id}. Source channel ${warning.sourceChannelId}, latest channel ${warning.latestChannelId ?? 'unavailable'}, drifted channels ${warning.driftedChannels.join(', ')}.` :
         `- ${markdownCell(warning.type)}${warning.transactionId == null ? '' : ` for ${id}`}. ${markdownCell(warning.note)}`);
     }
-  }
-  if (dialogueBuckets.length) {
-    sections.push('', '### Dialogue buckets', '', '| Window start (UTC) | Parent channel | Allowed repos | Created | Updated |', '| --- | --- | --- | --- | --- |');
-    for (const bucket of dialogueBuckets) sections.push(`| ${[bucket.hour, bucket.parentChannelId, bucket.allowedRepos.join(', '),
-      bucket.createdAt, bucket.updatedAt].map(markdownCell).join(' | ')} |`);
   }
   for (const tx of discordRequests) {
     sections.push('', `### ${markdownCell(tx.action ?? 'Discord request')} · ${markdownCell(tx.shortId ?? tx.transactionId)}`, '',
@@ -1229,8 +1225,8 @@ const liveFlags = { workflow: 'value', timeout: 'value', model: 'value', ...targ
 const healthFlags = { 'base-url': 'value', label: 'value', 'repo-root': 'value', 'deploy-root': 'value', 'stdout-log': 'value', 'stderr-log': 'value' };
 const repeatableFlags = new Set(['expect-action', 'expect-approval']);
 const flags = {
-  preflight: { workflow: 'value', offline: true, ...targetFlags }, isolated: { workflow: 'value' },
-  'live-review': liveFlags, 'live-consult': liveFlags, 'live-exec': liveFlags, 'live-issue-create': { ...liveFlags, decision: 'value' },
+  preflight: { workflow: 'value', offline: true, ...targetFlags }, isolated: { workflow: 'value', 'repo-root': 'value', model: 'value', timeout: 'value' },
+  'live-review': liveFlags, 'live-consult': liveFlags, 'live-exec': liveFlags, 'live-issue-create': liveFlags,
   health: healthFlags, audit: { 'base-url': 'value', markdown: true }, rollout: { ...healthFlags, apply: true, rollback: true, sha: 'value', 'expected-sha': 'value', 'verify-typecheck': true, release: 'value', retain: 'value' },
   observe: { since: 'value', 'base-url': 'value', 'expect-action': 'value', 'expect-min-tx': 'value', 'expect-source-message': 'value',
     'expect-approval': 'value', 'expect-created-issue': true, 'expect-presentation': true, 'expect-no-drift': true,
@@ -1268,11 +1264,10 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
       `## E2E ${name}\n\n${json.split('\n').map(line => `    ${line}`).join('\n')}`;
     return { output, code: failed ? 1 : 0 };
   } catch (error) {
-    const message = error instanceof VerificationError || name === 'preflight' && error.constructor === Error ? error.message :
+    // Preflight reports configuration and Git inspection failures verbatim; they carry no credentials or transcripts.
+    const message = error instanceof VerificationError || name === 'preflight' && error instanceof Error && !('retainedSandbox' in error) ? error.message :
       error.name === 'TimeoutError' ? 'local verification timed out' : 'verification failed';
     const report = redact({ ok: false, error: message, diagnostic: error instanceof VerificationError ? error.diagnostic : undefined });
-    // The sandbox path is required for local reconciliation.
-    if (name?.startsWith('live-') && error instanceof VerificationError && error.retainedSandbox) report.retainedSandbox = error.retainedSandbox;
     return { output: JSON.stringify(report, null, 2), code: 1 };
   }
 }

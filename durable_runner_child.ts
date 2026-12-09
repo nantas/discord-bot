@@ -15,7 +15,7 @@ try {
     throw new Error("unsafe_runner_handoff");
   }
   input = JSON.parse(readFileSync(fd, "utf8")) as {
-    token: string; callbackUrl: string; heartbeatSeconds: number; transactionId: string; sessionId: string;
+    transactionId: string; sessionId: string;
     generation: number; role: string; directory: string; piSession: string; workspace: string; resume: boolean; skill: string;
     repoRoot: string; baseBranch?: string; trustProjectResources?: boolean; input: object;
     ghProfile: string; secretNames: string[]; model?: string; piBin?: string; path?: string;
@@ -36,10 +36,9 @@ if (terminal && /^[a-z0-9][a-z0-9_-]*$/i.test(terminal)) {
   }
 }
 
-const { token, callbackUrl, heartbeatSeconds, transactionId, sessionId, generation, role, directory, piSession, resume, skill } = input;
-const env: NodeJS.ProcessEnv = { ...process.env, DURABLE_CALLBACK_TOKEN: token, DURABLE_CALLBACK_URL: callbackUrl,
-  DURABLE_TRANSACTION_ID: transactionId, DURABLE_SESSION_ID: sessionId, DURABLE_GENERATION: String(generation),
-  DURABLE_ROLE: role, PI_GH_IDENTITY: input.ghProfile, PATH: input.path ?? process.env.PATH };
+const { transactionId, generation, directory, piSession, resume, skill } = input;
+// The worker inherits no control-plane capability: no callback endpoint, token or generation binding.
+const env: NodeJS.ProcessEnv = { ...process.env, PI_GH_IDENTITY: input.ghProfile, PATH: input.path ?? process.env.PATH };
 stripGitRoutingEnv(env);
 // Pi selects its Git identity from the transaction profile after spawn.
 for (const name of ["DISCORD_BOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
@@ -51,7 +50,7 @@ if (resume && !piSessionFile(directory, piSession, input.workspace)) {
 }
 const args = ["--session-dir", directory, resume ? "--session" : "--session-id", piSession, "--skill", skill];
 if (input.model !== undefined) args.push("--model", input.model);
-const trustProjectResources = input.trustProjectResources === true && role === "execution" &&
+const trustProjectResources = input.trustProjectResources === true && input.role === "execution" &&
   basename(dirname(input.workspace)) !== ".durable-worktrees";
 if (!trustProjectResources) args.push("--no-approve");
 const prompt = readFileSync(new URL("./prompts/durable-dispatch.md", import.meta.url), "utf8").trim();
@@ -74,61 +73,29 @@ const worker = spawn(input.piBin ?? "pi", args, { stdio: "inherit", env });
 const stop = new AbortController();
 const configuredGrace = Number(process.env.DURABLE_EXIT_GRACE_MS);
 const graceMs = Number.isInteger(configuredGrace) && configuredGrace > 0 && configuredGrace <= 2_147_483_647 ? configuredGrace : 5_000;
-let inFlight = false;
 let cleanShutdown = false;
 let graceTimer: NodeJS.Timeout | undefined;
-
-function stopHeartbeat() {
-  clearInterval(timer);
-  stop.abort();
-}
 
 function shutdown() {
   if (stop.signal.aborted || worker.exitCode !== null || worker.signalCode !== null) return;
   cleanShutdown = true;
-  stopHeartbeat();
+  stop.abort();
   worker.kill("SIGTERM");
   graceTimer = setTimeout(() => {
     if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
   }, graceMs).unref();
 }
 
-async function heartbeat() {
-  if (inFlight) return;
-  inFlight = true;
-  try {
-    const response = await fetch(`${callbackUrl}/v1/callbacks/heartbeat`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({ transactionId, sessionId, generation, role, requestId: randomUUID() }),
-      signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5_000)]),
-    });
-    if (response.status === 409) {
-      shutdown();
-      await response.body?.cancel();
-      return;
-    }
-    if (response.status !== 200 && response.status !== 401) {
-      await response.body?.cancel();
-      return;
-    }
-    const body = await response.json();
-    if (response.status === 200 ? body?.directive === "shutdown" || body?.status === "completed" : body?.error === "invalid_capability") shutdown();
-  } catch { /* A failed or malformed heartbeat does not end a worker session. */ }
-  finally { inFlight = false; }
-}
-
-const timer = setInterval(() => { void heartbeat(); }, heartbeatSeconds * 1000);
 for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
   process.on(signal, shutdown);
 }
 worker.once("error", (error: NodeJS.ErrnoException) => {
   console.error("durable_pi_spawn_failed", error.code);
   process.exitCode = error.code === "ENOENT" ? 127 : 1;
-  stopHeartbeat();
+  stop.abort();
 });
 worker.once("exit", (code) => {
   clearTimeout(graceTimer);
   process.exitCode = cleanShutdown ? 0 : code ?? 1;
-  stopHeartbeat();
+  stop.abort();
 });

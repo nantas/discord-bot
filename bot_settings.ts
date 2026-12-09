@@ -54,12 +54,29 @@ export function readBotSettings(path: string | undefined) {
   return { env, channelRepos, askChannels };
 }
 
+export function v2Worktree(config: import("./native_config.ts").NativeConfig, repository: string) {
+  const workflow = config.v2Workflows?.get(repository.toLowerCase());
+  if (!workflow) throw new Error(`unknown_repository:${repository}`);
+  return { path: workflow.repoRoot };
+}
+
+export function v2WorkReposByChannel(config: import("./native_config.ts").NativeConfig) {
+  const channels = new Map<string, string[]>();
+  for (const workflow of config.v2Workflows?.values() ?? []) {
+    const id = config.instance.discord.channelIds[workflow.discordChannel];
+    const repos = channels.get(id) ?? [];
+    repos.push(workflow.repository.toLowerCase());
+    channels.set(id, repos);
+  }
+  return channels;
+}
+
 export async function readNativeBotSettings(path: string) {
   const { readNativeConfig, resolveSecret } = await import("./native_config.ts");
   const config = readNativeConfig(path);
   const { discord, magpie } = config.instance;
   const channels = new Map<string, string[]>();
-  for (const workflow of config.workflows.values()) {
+  for (const workflow of [...config.workflows.values(), ...(config.v2Workflows?.values() ?? [])]) {
     const id = discord.channelIds[workflow.discordChannel];
     const repos = channels.get(id) ?? [];
     repos.push(workflow.repository);
