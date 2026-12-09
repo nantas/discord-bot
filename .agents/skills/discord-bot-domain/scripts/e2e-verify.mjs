@@ -479,9 +479,15 @@ async function switchCurrent(root, releaseId) {
   finally { await rm(temporary, { force: true }); }
 }
 
-async function restartLaunchAgent({ exec, label, service, pid, alive, wait, tolerateExited = false }) {
-  if (!pid) {
+async function restartLaunchAgent({ exec, label, service, pid, alive, wait, tolerateExited = false, onBeforeKickstart }) {
+  const kickstart = async () => {
+    // Refresh the log measurement boundary only when no replacement process is running yet,
+    // so early output from an already spawned replacement is never discarded.
+    if (onBeforeKickstart && !(await launchInfo(exec, label)).pid) await onBeforeKickstart();
     await checked(exec, '/bin/launchctl', ['kickstart', service], {}, 'could not kickstart LaunchAgent');
+  };
+  if (!pid) {
+    await kickstart();
     return;
   }
   if (!tolerateExited) {
@@ -500,7 +506,7 @@ async function restartLaunchAgent({ exec, label, service, pid, alive, wait, tole
     await wait(1000);
     replacement = await launchInfo(exec, label);
   }
-  if (!replacement.pid) await checked(exec, '/bin/launchctl', ['kickstart', service], {}, 'could not kickstart LaunchAgent');
+  if (!replacement.pid) await kickstart();
 }
 
 async function waitForRelease(options, release, previousPid, wait) {
@@ -587,13 +593,16 @@ export async function rollout({ apply = false, rollback = false, allowStopped = 
       await prepareRelease({ root, repoRoot, exec, target, now, verifyTypecheck });
     requireThat(release, 'selected rollback release changed during preparation');
     const unchanged = await launchInfo(exec, label);
-    const recoveringStopped = allowStopped && before.state !== 'running';
+    // An explicit --allow-stopped opts into crash-loop recovery semantics: any loaded state is accepted,
+    // the PID is re-read after preparation, and an already exited transient PID is tolerated at restart.
+    const recoveringStopped = allowStopped;
     if (!recoveringStopped) requireThat(unchanged.pid === before.pid && unchanged.state === before.state, 'LaunchAgent changed during rollout preparation');
     else requireThat(unchanged.state !== null, 'LaunchAgent unloaded during rollout preparation');
     const activePid = unchanged.pid;
     logSince = await logMarkers(readLog, stdoutLog, stderrLog);
     const options = { baseUrl, label, deployRoot: root, exec, fetcher, stdoutLog, stderrLog, readLog, logSince };
-    const restart = pid => restartLaunchAgent({ exec, label, service, pid, alive, wait, tolerateExited: recoveringStopped });
+    const restart = pid => restartLaunchAgent({ exec, label, service, pid, alive, wait, tolerateExited: recoveringStopped,
+      onBeforeKickstart: recoveringStopped ? async () => { options.logSince = await logMarkers(readLog, stdoutLog, stderrLog); } : undefined });
     await switchCurrent(root, release.releaseId);
     let status;
     try {
@@ -618,7 +627,8 @@ export async function rollout({ apply = false, rollback = false, allowStopped = 
           // Restore service even if capturing a clean recovery log window fails.
           let rollbackSince;
           try { rollbackSince = await logMarkers(readLog, stdoutLog, stderrLog); } catch { /* recovery still needs a restart */ }
-          await restartLaunchAgent({ exec: recoveryExec, label, service, pid: replacement.pid, alive, wait: recoveryWait });
+          await restartLaunchAgent({ exec: recoveryExec, label, service, pid: replacement.pid, alive, wait: recoveryWait, tolerateExited: true,
+            onBeforeKickstart: async () => { try { rollbackSince = await logMarkers(readLog, stdoutLog, stderrLog); } catch { /* recovery still needs a restart */ } } });
           const restored = await waitForRelease({ ...options, exec: recoveryExec, logSince: rollbackSince }, previous, replacement.pid, recoveryWait);
           failure.diagnostic.rollbackHealthy = Boolean(rollbackSince && restored.healthy);
         } catch { /* keep the original rollout failure and recovery status */ }
