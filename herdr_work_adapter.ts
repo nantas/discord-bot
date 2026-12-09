@@ -148,11 +148,16 @@ export function ensureHerdrWorkHandlesSchema(db: DatabaseSync): void {
       address TEXT,
       session_path TEXT NOT NULL,
       repo_path TEXT NOT NULL,
+      initial_send_state TEXT NOT NULL DEFAULT 'pending',
       last_delivered_entry_id TEXT,
       last_blocked_entry_id TEXT,
       updated_at INTEGER NOT NULL
     ) STRICT;
   `);
+  const cols = db.prepare(`PRAGMA table_info(herdr_work_handles)`).all() as { name?: unknown }[];
+  if (!cols.some((c) => c.name === "initial_send_state")) {
+    db.exec(`ALTER TABLE herdr_work_handles ADD COLUMN initial_send_state TEXT NOT NULL DEFAULT 'pending'`);
+  }
 }
 
 interface HerdrWorkHandleRow {
@@ -161,6 +166,7 @@ interface HerdrWorkHandleRow {
   address: LocalTerminalAddress | null;
   sessionPath: string;
   repoPath: string;
+  initialSendState: "pending" | "sent";
   lastDeliveredEntryId: string | null;
   lastBlockedEntryId: string | null;
   updatedAt: number;
@@ -169,7 +175,7 @@ interface HerdrWorkHandleRow {
 function readHandle(db: DatabaseSync, workId: string): HerdrWorkHandleRow | undefined {
   const row = db.prepare(
     `SELECT work_id, terminal_name, address, session_path, repo_path,
-            last_delivered_entry_id, last_blocked_entry_id, updated_at
+            initial_send_state, last_delivered_entry_id, last_blocked_entry_id, updated_at
      FROM herdr_work_handles WHERE work_id = ?`,
   ).get(workId) as Record<string, unknown> | undefined;
   if (!row) return undefined;
@@ -180,6 +186,7 @@ function readHandle(db: DatabaseSync, workId: string): HerdrWorkHandleRow | unde
     address: rawAddress && isLocalTerminalAddress(rawAddress) ? rawAddress : null,
     sessionPath: String(row.session_path),
     repoPath: String(row.repo_path),
+    initialSendState: row.initial_send_state === "sent" ? "sent" : "pending",
     lastDeliveredEntryId: row.last_delivered_entry_id === null ? null : String(row.last_delivered_entry_id),
     lastBlockedEntryId: row.last_blocked_entry_id === null ? null : String(row.last_blocked_entry_id),
     updatedAt: Number(row.updated_at),
@@ -194,9 +201,33 @@ function upsertHandle(
     address: LocalTerminalAddress | null;
     sessionPath: string;
     repoPath: string;
+    initialSendState?: "pending" | "sent";
     updatedAt: number;
   },
 ): void {
+  if (handle.initialSendState !== undefined) {
+    db.prepare(
+      `INSERT INTO herdr_work_handles (
+         work_id, terminal_name, address, session_path, repo_path, initial_send_state, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(work_id) DO UPDATE SET
+         terminal_name = excluded.terminal_name,
+         address = excluded.address,
+         session_path = excluded.session_path,
+         repo_path = excluded.repo_path,
+         initial_send_state = excluded.initial_send_state,
+         updated_at = excluded.updated_at`,
+    ).run(
+      handle.workId,
+      handle.terminalName,
+      handle.address,
+      handle.sessionPath,
+      handle.repoPath,
+      handle.initialSendState,
+      handle.updatedAt,
+    );
+    return;
+  }
   db.prepare(
     `INSERT INTO herdr_work_handles (
        work_id, terminal_name, address, session_path, repo_path, updated_at
@@ -282,7 +313,7 @@ export type ReconcileWorkResult =
   | { state: "unknown" }
   | { state: "working"; address: LocalTerminalAddress; turn: unknown }
   | { state: "blocked"; address: LocalTerminalAddress; question: string | null; gateKey: string | null }
-  | { state: "idle" | "done" | "finished"; address: LocalTerminalAddress; summary: string | null; reportKey: string | null }
+  | { state: "idle" | "done" | "finished" | "completed_turn"; address: LocalTerminalAddress; summary: string | null; reportKey: string | null }
   | { state: "error"; address: LocalTerminalAddress; exitCode: number | null }
   | { state: "absent"; sessionPath: string | null };
 
@@ -338,6 +369,7 @@ export function createHerdrWorkAdapter(deps: HerdrWorkAdapterDeps): HerdrWorkAda
   const db = deps.store.events.db;
   ensureHerdrWorkHandlesSchema(db);
   const locks = deps.locks ?? createWorkLockManager();
+  const reconcileLocks = createWorkLockManager();
   const now = deps.now ?? Date.now;
   const piBin = deps.piBin ?? "pi";
 
@@ -399,7 +431,6 @@ export function createHerdrWorkAdapter(deps: HerdrWorkAdapterDeps): HerdrWorkAda
         throw new Error("invalid_repo_path");
       }
       const terminalName = herdrWorkTerminalName(input.workId);
-      const sessionPath = herdrWorkSessionPath(deps.stateDir, input.workId);
 
       return locks.withWorkLock(input.workId, async () => {
         const existingWork = deps.store.getWorkIndex(input.workId);
@@ -422,6 +453,8 @@ export function createHerdrWorkAdapter(deps: HerdrWorkAdapterDeps): HerdrWorkAda
           });
         }
 
+        const sessionPath = herdrWorkSessionPath(deps.stateDir, input.workId);
+
         const inv = await readInventory();
         if (inv === "unknown") {
           return { status: "unknown", reason: "inventory_unavailable" };
@@ -431,14 +464,41 @@ export function createHerdrWorkAdapter(deps: HerdrWorkAdapterDeps): HerdrWorkAda
         const bound = findBoundTerminal(inv.terminals, terminalName, existingHandle?.address ?? null);
         if (bound && bound.state === "live") {
           const boundSessionPath = existingHandle?.sessionPath ?? sessionPath;
+          const effectiveRepoPath = existingHandle?.repoPath ?? input.repoPath;
+          const alreadySent = existingHandle?.initialSendState === "sent";
+          if (alreadySent || input.objective.length === 0 || extractLatestAssistantTurn(boundSessionPath) !== null) {
+            upsertHandle(db, {
+              workId: input.workId,
+              terminalName,
+              address: bound.address,
+              sessionPath: boundSessionPath,
+              repoPath: effectiveRepoPath,
+              initialSendState: "sent",
+              updatedAt: now(),
+            });
+            return {
+              status: "rebound",
+              workId: input.workId,
+              address: bound.address,
+              terminalName,
+              sessionPath: boundSessionPath,
+            };
+          }
+
           upsertHandle(db, {
             workId: input.workId,
             terminalName,
             address: bound.address,
             sessionPath: boundSessionPath,
-            repoPath: existingHandle?.repoPath ?? input.repoPath,
+            repoPath: effectiveRepoPath,
+            initialSendState: "pending",
             updatedAt: now(),
           });
+          await deps.hcExec(["send", bound.address, input.objective]);
+          db.prepare(
+            `UPDATE herdr_work_handles SET initial_send_state = 'sent', updated_at = ? WHERE work_id = ?`,
+          ).run(now(), input.workId);
+
           return {
             status: "rebound",
             workId: input.workId,
@@ -463,11 +523,15 @@ export function createHerdrWorkAdapter(deps: HerdrWorkAdapterDeps): HerdrWorkAda
           address,
           sessionPath: effectiveSessionPath,
           repoPath: input.repoPath,
+          initialSendState: input.objective.length > 0 ? "pending" : "sent",
           updatedAt: now(),
         });
 
         if (input.objective.length > 0) {
           await deps.hcExec(["send", address, input.objective]);
+          db.prepare(
+            `UPDATE herdr_work_handles SET initial_send_state = 'sent', updated_at = ? WHERE work_id = ?`,
+          ).run(now(), input.workId);
         }
 
         return {
@@ -525,19 +589,20 @@ export function createHerdrWorkAdapter(deps: HerdrWorkAdapterDeps): HerdrWorkAda
           };
         }
 
+        const safeSessionPath = herdrWorkSessionPath(deps.stateDir, input.workId);
         const newAddress = await spawnPiTerminal({
           workId: input.workId,
           intent: "herdr_work_respawn",
           terminalName: handle.terminalName,
           repoPath: handle.repoPath,
-          sessionPath: handle.sessionPath,
+          sessionPath: safeSessionPath,
         });
 
         upsertHandle(db, {
           workId: input.workId,
           terminalName: handle.terminalName,
           address: newAddress,
-          sessionPath: handle.sessionPath,
+          sessionPath: safeSessionPath,
           repoPath: handle.repoPath,
           updatedAt: now(),
         });
@@ -554,133 +619,153 @@ export function createHerdrWorkAdapter(deps: HerdrWorkAdapterDeps): HerdrWorkAda
     },
 
     async reconcileWork(workId) {
-      const snapshot = await locks.withWorkLock(workId, async (): Promise<
-        | { kind: "immediate"; result: ReconcileWorkResult }
-        | {
-          kind: "blocked";
-          address: LocalTerminalAddress;
-          turn: AssistantTurn | null;
-          lastBlockedEntryId: string | null;
-        }
-        | {
-          kind: "result";
-          state: "idle" | "done" | "finished";
-          address: LocalTerminalAddress;
-          turn: AssistantTurn | null;
-          lastDeliveredEntryId: string | null;
-        }
-      > => {
-        const work = deps.store.getWorkIndex(workId);
-        if (!work) {
-          return { kind: "immediate", result: { state: "absent", sessionPath: null } };
-        }
-        if (work.disposition !== null) {
-          return { kind: "immediate", result: { state: "terminal", disposition: work.disposition } };
-        }
-
-        const handle = readHandle(db, workId);
-        if (!handle) {
-          return { kind: "immediate", result: { state: "absent", sessionPath: null } };
-        }
-
-        const inv = await readInventory();
-        if (inv === "unknown") {
-          return { kind: "immediate", result: { state: "unknown" } };
-        }
-
-        const bound = findBoundTerminal(inv.terminals, handle.terminalName, handle.address);
-        if (!bound) {
-          return { kind: "immediate", result: { state: "absent", sessionPath: handle.sessionPath } };
-        }
-
-        if (bound.state === "live") {
-          if (bound.status === "working") {
-            return {
-              kind: "immediate",
-              result: { state: "working", address: bound.address, turn: bound.turn },
-            };
+      return reconcileLocks.withWorkLock(workId, async () => {
+        const snapshot = await locks.withWorkLock(workId, async (): Promise<
+          | { kind: "immediate"; result: ReconcileWorkResult }
+          | {
+            kind: "blocked";
+            address: LocalTerminalAddress;
+            turn: AssistantTurn | null;
+            lastBlockedEntryId: string | null;
           }
-          if (bound.status === "blocked") {
+          | {
+            kind: "result";
+            state: "idle" | "done" | "finished";
+            address: LocalTerminalAddress;
+            turn: AssistantTurn | null;
+            lastDeliveredEntryId: string | null;
+          }
+        > => {
+          const work = deps.store.getWorkIndex(workId);
+          if (!work) {
+            return { kind: "immediate", result: { state: "absent", sessionPath: null } };
+          }
+          if (work.disposition !== null) {
+            return { kind: "immediate", result: { state: "terminal", disposition: work.disposition } };
+          }
+
+          const handle = readHandle(db, workId);
+          if (!handle) {
+            return { kind: "immediate", result: { state: "absent", sessionPath: null } };
+          }
+
+          const inv = await readInventory();
+          if (inv === "unknown") {
+            return { kind: "immediate", result: { state: "unknown" } };
+          }
+
+          const bound = findBoundTerminal(inv.terminals, handle.terminalName, handle.address);
+          if (!bound) {
+            return { kind: "immediate", result: { state: "absent", sessionPath: handle.sessionPath } };
+          }
+
+          if (bound.state === "live") {
+            if (bound.status === "working") {
+              return {
+                kind: "immediate",
+                result: { state: "working", address: bound.address, turn: bound.turn },
+              };
+            }
+            if (bound.status === "blocked") {
+              const turn = extractLatestAssistantTurn(handle.sessionPath);
+              return {
+                kind: "blocked",
+                address: bound.address,
+                turn,
+                lastBlockedEntryId: handle.lastBlockedEntryId,
+              };
+            }
+            if (bound.status === "error") {
+              return {
+                kind: "immediate",
+                result: { state: "error", address: bound.address, exitCode: bound.exit_code ?? null },
+              };
+            }
+            // idle, done, or unspecified live status
             const turn = extractLatestAssistantTurn(handle.sessionPath);
             return {
-              kind: "blocked",
+              kind: "result",
+              state: bound.status === "done" ? "done" : "idle",
               address: bound.address,
               turn,
-              lastBlockedEntryId: handle.lastBlockedEntryId,
+              lastDeliveredEntryId: handle.lastDeliveredEntryId,
             };
           }
-          if (bound.status === "error") {
+
+          // finished terminal
+          if (bound.exit_code !== undefined && bound.exit_code !== 0) {
             return {
               kind: "immediate",
-              result: { state: "error", address: bound.address, exitCode: bound.exit_code ?? null },
+              result: { state: "error", address: bound.address, exitCode: bound.exit_code },
             };
           }
-          // idle, done, or unspecified live status
+
           const turn = extractLatestAssistantTurn(handle.sessionPath);
           return {
             kind: "result",
-            state: bound.status === "done" ? "done" : "idle",
+            state: "finished",
             address: bound.address,
             turn,
             lastDeliveredEntryId: handle.lastDeliveredEntryId,
           };
+        });
+
+        if (snapshot.kind === "immediate") {
+          return snapshot.result;
         }
 
-        // finished terminal
-        if (bound.exit_code !== undefined && bound.exit_code !== 0) {
+        if (snapshot.kind === "blocked") {
+          const { turn, address } = snapshot;
+          const latestWork = deps.store.getWorkIndex(workId);
+          if (latestWork && latestWork.disposition !== null) {
+            return { state: "terminal", disposition: latestWork.disposition };
+          }
+          const latestHandle = readHandle(db, workId);
+          const lastBlockedEntryId = latestHandle?.lastBlockedEntryId ?? snapshot.lastBlockedEntryId;
+          if (turn && turn.entryId !== lastBlockedEntryId && deps.onBlocked) {
+            await deps.onBlocked({ workId, question: turn.text, gateKey: turn.entryId });
+            await locks.withWorkLock(workId, async () => {
+              db.prepare(
+                `UPDATE herdr_work_handles SET last_blocked_entry_id = ?, updated_at = ? WHERE work_id = ?`,
+              ).run(turn.entryId, now(), workId);
+            });
+          }
           return {
-            kind: "immediate",
-            result: { state: "error", address: bound.address, exitCode: bound.exit_code },
+            state: "blocked",
+            address,
+            question: turn?.text ?? null,
+            gateKey: turn?.entryId ?? null,
           };
         }
 
-        const turn = extractLatestAssistantTurn(handle.sessionPath);
-        return {
-          kind: "result",
-          state: "finished",
-          address: bound.address,
-          turn,
-          lastDeliveredEntryId: handle.lastDeliveredEntryId,
-        };
-      });
-
-      if (snapshot.kind === "immediate") {
-        return snapshot.result;
-      }
-
-      if (snapshot.kind === "blocked") {
-        const { turn, lastBlockedEntryId, address } = snapshot;
-        if (turn && turn.entryId !== lastBlockedEntryId && deps.onBlocked) {
-          await deps.onBlocked({ workId, question: turn.text, gateKey: turn.entryId });
+        const { state, turn, address } = snapshot;
+        const latestWork = deps.store.getWorkIndex(workId);
+        if (latestWork && latestWork.disposition !== null) {
+          return { state: "terminal", disposition: latestWork.disposition };
+        }
+        const latestHandle = readHandle(db, workId);
+        const lastDeliveredEntryId = latestHandle?.lastDeliveredEntryId ?? snapshot.lastDeliveredEntryId;
+        if (turn && turn.entryId !== lastDeliveredEntryId && deps.onResult) {
+          await deps.onResult({ workId, summary: turn.text, reportKey: turn.entryId });
           await locks.withWorkLock(workId, async () => {
             db.prepare(
-              `UPDATE herdr_work_handles SET last_blocked_entry_id = ?, updated_at = ? WHERE work_id = ?`,
+              `UPDATE herdr_work_handles SET last_delivered_entry_id = ?, updated_at = ? WHERE work_id = ?`,
             ).run(turn.entryId, now(), workId);
           });
+          return {
+            state: "completed_turn",
+            address,
+            summary: turn.text,
+            reportKey: turn.entryId,
+          };
         }
         return {
-          state: "blocked",
+          state,
           address,
-          question: turn?.text ?? null,
-          gateKey: turn?.entryId ?? null,
+          summary: turn?.text ?? null,
+          reportKey: turn?.entryId ?? null,
         };
-      }
-
-      const { state, turn, lastDeliveredEntryId, address } = snapshot;
-      if (turn && turn.entryId !== lastDeliveredEntryId && deps.onResult) {
-        await deps.onResult({ workId, summary: turn.text, reportKey: turn.entryId });
-        await locks.withWorkLock(workId, async () => {
-          db.prepare(
-            `UPDATE herdr_work_handles SET last_delivered_entry_id = ?, updated_at = ? WHERE work_id = ?`,
-          ).run(turn.entryId, now(), workId);
-        });
-      }
-      return {
-        state,
-        address,
-        summary: turn?.text ?? null,
-        reportKey: turn?.entryId ?? null,
-      };
+      });
     },
 
     async stopWork(input) {

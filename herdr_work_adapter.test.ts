@@ -397,16 +397,17 @@ test("reconcileWork delivers onResult idempotently, retries on failure, and brid
   await assert.rejects(() => adapter.reconcileWork(workId), /transient_result_error/);
   assert.equal(resultEvents.length, 0);
 
-  // Retry succeeds
+  // Retry succeeds -> returns completed_turn when new result is delivered
   failOnResult = false;
-  const idleRes = await adapter.reconcileWork(workId);
-  assert.equal(idleRes.state, "idle");
+  const completedRes = await adapter.reconcileWork(workId);
+  assert.equal(completedRes.state, "completed_turn");
   assert.equal(resultEvents.length, 1);
   assert.equal(resultEvents[0].reportKey, "result-turn-2");
   assert.equal(resultEvents[0].summary, "Migration completed.");
 
-  // Reconcile again with same entryId -> idempotent, no duplicate onResult
-  await adapter.reconcileWork(workId);
+  // Reconcile again with same entryId -> idempotent, no duplicate onResult, returns idle
+  const idleAgain = await adapter.reconcileWork(workId);
+  assert.equal(idleAgain.state, "idle");
   assert.equal(resultEvents.length, 1);
 });
 
@@ -596,4 +597,340 @@ test("herdr_work_handles schema is idempotent on double-open with zero FK violat
     | undefined;
   assert.deepEqual(row ? { ...row } : undefined, { work_id: "w-double-open", address: "t999" });
   es2.close();
+});
+
+test("regression(Blocker 1): crash recovery rebind delivers pending initial objective after spawn_response or initial_send failure", async (t) => {
+  const { stateDir, repoPath, store } = setupEnv(t);
+
+  // Case A: hc run succeeds on Herdr side but response is lost -> next startWork rebinds and sends objective (1 run + 1 send)
+  const workLostResp = "work-lost-spawn-resp";
+  const nameLostResp = herdrWorkTerminalName(workLostResp);
+  let liveLostResp = false;
+  let runCountA = 0;
+  let sendCountA = 0;
+
+  const adapterA = createHerdrWorkAdapter({
+    store,
+    stateDir,
+    hcExec: async (args) => {
+      if (args[0] === "ls") {
+        return JSON.stringify({
+          terminals: liveLostResp
+            ? [{ address: "t601", state: "live", name: nameLostResp, cwd: repoPath, status: "idle" }]
+            : [],
+        });
+      }
+      if (args[0] === "run") {
+        runCountA += 1;
+        liveLostResp = true;
+        throw new Error("spawn_response_lost");
+      }
+      if (args[0] === "send") {
+        sendCountA += 1;
+        return JSON.stringify({ ok: true });
+      }
+      throw new Error(`unexpected hc args: ${args.join(" ")}`);
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      adapterA.startWork({
+        workId: workLostResp,
+        repository: "nantas/discord-bot",
+        target: "issue:119",
+        repoPath,
+        objective: "First objective",
+        discordScopeId: "scope:1",
+        anchorTaskId: "task:1",
+      }),
+    /spawn_response_lost/,
+  );
+
+  const reboundA = await adapterA.startWork({
+    workId: workLostResp,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "First objective",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.ok("status" in reboundA && reboundA.status === "rebound");
+  assert.equal(runCountA, 1);
+  assert.equal(sendCountA, 1);
+
+  // Subsequent startWork does not re-send initial objective
+  const reboundA2 = await adapterA.startWork({
+    workId: workLostResp,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "First objective",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.ok("status" in reboundA2 && reboundA2.status === "rebound");
+  assert.equal(runCountA, 1);
+  assert.equal(sendCountA, 1);
+
+  // Case B: hc run succeeds, initial hc send fails -> handle persisted as pending, next startWork rebinds and sends
+  const workSendFail = "work-initial-send-fail";
+  const nameSendFail = herdrWorkTerminalName(workSendFail);
+  let liveSendFail = false;
+  let failSend = true;
+  let runCountB = 0;
+  let successSendCountB = 0;
+
+  const adapterB = createHerdrWorkAdapter({
+    store,
+    stateDir,
+    hcExec: async (args) => {
+      if (args[0] === "ls") {
+        return JSON.stringify({
+          terminals: liveSendFail
+            ? [{ address: "t602", state: "live", name: nameSendFail, cwd: repoPath, status: "idle" }]
+            : [],
+        });
+      }
+      if (args[0] === "run") {
+        runCountB += 1;
+        liveSendFail = true;
+        return JSON.stringify({ address: "t602" });
+      }
+      if (args[0] === "send") {
+        if (failSend) throw new Error("initial_send_failed");
+        successSendCountB += 1;
+        return JSON.stringify({ ok: true });
+      }
+      throw new Error(`unexpected hc args: ${args.join(" ")}`);
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      adapterB.startWork({
+        workId: workSendFail,
+        repository: "nantas/discord-bot",
+        target: "issue:119",
+        repoPath,
+        objective: "Second objective",
+        discordScopeId: "scope:1",
+        anchorTaskId: "task:1",
+      }),
+    /initial_send_failed/,
+  );
+
+  failSend = false;
+  const reboundB = await adapterB.startWork({
+    workId: workSendFail,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Second objective",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.ok("status" in reboundB && reboundB.status === "rebound");
+  assert.equal(runCountB, 1);
+  assert.equal(successSendCountB, 1);
+});
+
+test("regression(Blocker 2): concurrent reconcileWork invokes onBlocked/onResult once and allows sendWork inside onBlocked", async (t) => {
+  const { stateDir, repoPath, store } = setupEnv(t);
+  const workId = "work-concurrent-reconcile";
+  const terminalName = herdrWorkTerminalName(workId);
+
+  let status: "blocked" | "idle" = "blocked";
+  let blockedCalls = 0;
+  let resultCalls = 0;
+  const sendCalls: string[][] = [];
+
+  let adapter!: ReturnType<typeof createHerdrWorkAdapter>;
+  adapter = createHerdrWorkAdapter({
+    store,
+    stateDir,
+    hcExec: async (args) => {
+      if (args[0] === "ls") {
+        return JSON.stringify({
+          terminals: sendCalls.length === 0 && status === "blocked" && blockedCalls === 0
+            ? []
+            : [{ address: "t701", state: "live", name: terminalName, cwd: repoPath, status }],
+        });
+      }
+      if (args[0] === "run") return JSON.stringify({ address: "t701" });
+      if (args[0] === "send") {
+        sendCalls.push(args);
+        return JSON.stringify({ ok: true });
+      }
+      throw new Error(`unexpected hc args: ${args.join(" ")}`);
+    },
+    onBlocked: async (evt) => {
+      blockedCalls += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      await adapter.sendWork({ workId: evt.workId, text: "Approved" });
+    },
+    onResult: async () => {
+      resultCalls += 1;
+      await new Promise((r) => setTimeout(r, 25));
+    },
+  });
+
+  const started = await adapter.startWork({
+    workId,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Concurrent check",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.ok("status" in started && started.status === "started");
+  const sessionPath = started.sessionPath;
+
+  writeFileSync(
+    sessionPath,
+    `${JSON.stringify({
+      type: "message",
+      id: "blk-1",
+      message: { role: "assistant", content: [{ type: "text", text: "Need approval" }] },
+    })}\n`,
+    "utf8",
+  );
+
+  const [b1, b2] = await Promise.all([adapter.reconcileWork(workId), adapter.reconcileWork(workId)]);
+  assert.equal(b1.state, "blocked");
+  assert.equal(b2.state, "blocked");
+  assert.equal(blockedCalls, 1);
+  assert.ok(sendCalls.some((c) => c[1] === "t701" && c[2] === "Approved"));
+
+  status = "idle";
+  writeFileSync(
+    sessionPath,
+    `${JSON.stringify({
+      type: "message",
+      id: "res-1",
+      message: { role: "assistant", content: [{ type: "text", text: "Done!" }] },
+    })}\n`,
+    "utf8",
+  );
+
+  const [r1, r2] = await Promise.all([adapter.reconcileWork(workId), adapter.reconcileWork(workId)]);
+  assert.equal(resultCalls, 1);
+  const states = [r1.state, r2.state].sort();
+  assert.deepEqual(states, ["completed_turn", "idle"]);
+});
+
+test("regression(Blocker 3): sendWork respawn rejects unsafe sessionPath replaced by directory without calling hc run", async (t) => {
+  const { stateDir, repoPath, store } = setupEnv(t);
+  const workId = "work-unsafe-respawn";
+  const terminalName = herdrWorkTerminalName(workId);
+
+  let terminalState: "none" | "live" | "finished" = "none";
+  let runCalls = 0;
+
+  const adapter = createHerdrWorkAdapter({
+    store,
+    stateDir,
+    hcExec: async (args) => {
+      if (args[0] === "ls") {
+        if (terminalState === "none") return JSON.stringify({ terminals: [] });
+        if (terminalState === "live") {
+          return JSON.stringify({
+            terminals: [{ address: "t801", state: "live", name: terminalName, cwd: repoPath, status: "idle" }],
+          });
+        }
+        return JSON.stringify({
+          terminals: [{ address: "t801", state: "finished", name: terminalName, cwd: repoPath, exit_code: 0 }],
+        });
+      }
+      if (args[0] === "run") {
+        runCalls += 1;
+        terminalState = "live";
+        return JSON.stringify({ address: "t801" });
+      }
+      if (args[0] === "send") return JSON.stringify({ ok: true });
+      throw new Error(`unexpected hc args: ${args.join(" ")}`);
+    },
+  });
+
+  const started = await adapter.startWork({
+    workId,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Init",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.ok("status" in started && started.status === "started");
+
+  // Replace sessionPath with a directory after terminal finishes
+  terminalState = "finished";
+  rmSync(started.sessionPath, { recursive: true, force: true });
+  mkdirSync(started.sessionPath, { recursive: true });
+
+  await assert.rejects(() => adapter.sendWork({ workId, text: "Resume" }), /unsafe_work_session_file/);
+  assert.equal(runCalls, 1);
+});
+
+test("regression(Fix 4): startWork returns ignored_terminal for stopped work even if session path is unsafe", async (t) => {
+  const { stateDir, repoPath, store } = setupEnv(t);
+  const workId = "work-stopped-unsafe-path";
+  const terminalName = herdrWorkTerminalName(workId);
+  let spawned = false;
+
+  const adapter = createHerdrWorkAdapter({
+    store,
+    stateDir,
+    hcExec: async (args) => {
+      if (args[0] === "ls") {
+        return JSON.stringify({
+          terminals: spawned
+            ? [{ address: "t901", state: "live", name: terminalName, cwd: repoPath, status: "idle" }]
+            : [],
+        });
+      }
+      if (args[0] === "run") {
+        spawned = true;
+        return JSON.stringify({ address: "t901" });
+      }
+      if (args[0] === "send" || args[0] === "kill" || args[0] === "rm") {
+        return JSON.stringify({ ok: true });
+      }
+      throw new Error(`unexpected hc args: ${args.join(" ")}`);
+    },
+  });
+
+  const started = await adapter.startWork({
+    workId,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Start",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.ok("status" in started && started.status === "started");
+
+  await adapter.stopWork({ workId, disposition: "stopped", reason: "done" });
+
+  // Corrupt sessionPath into a directory after stopping
+  rmSync(started.sessionPath, { recursive: true, force: true });
+  mkdirSync(started.sessionPath, { recursive: true });
+
+  const res = await adapter.startWork({
+    workId,
+    repository: "nantas/discord-bot",
+    target: "issue:119",
+    repoPath,
+    objective: "Start again",
+    discordScopeId: "scope:1",
+    anchorTaskId: "task:1",
+  });
+  assert.deepEqual(res, {
+    outcome: "ignored_terminal",
+    disposition: "stopped",
+    localHandlesReaped: false,
+  });
 });
