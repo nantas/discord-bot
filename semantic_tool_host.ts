@@ -1636,6 +1636,10 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     const effectId = stableKey("result_report", input.workId, input.reportKey ?? input.summary);
     return locks.withWorkLock(input.workId, async () => {
       if (!deps.onReportWorkResult) throw new Error("report_work_result_port_unavailable");
+      const existingEffect = deps.store.getEffect(effectId);
+      if (existingEffect?.settlement === "receipt") {
+        return { status: "receipt" as const, effectId, remoteReceipt: existingEffect.remoteReceipt! };
+      }
       const currentWork = deps.store.getWorkIndex(input.workId);
       const hasPendingGate = !!deps.store.events.db.prepare(
         "SELECT 1 FROM v2_pending_gates WHERE work_id = ? LIMIT 1",
@@ -1660,8 +1664,12 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
             const saved = deps.store.recordWorkEffectReceipt(effectId, rec.remoteReceipt);
             return { status: "receipt" as const, effectId, remoteReceipt: saved.remoteReceipt! };
           }
+          if (rec.status !== "absent") {
+            return { status: "unknown" as const, effectId };
+          }
+        } else {
+          return { status: "unknown" as const, effectId };
         }
-        return { status: "unknown" as const, effectId };
       }
       const remoteReceipt = await deps.onReportWorkResult({ work: currentWork, effectId, summary: input.summary });
       const saved = deps.store.recordWorkEffectReceipt(effectId, remoteReceipt);

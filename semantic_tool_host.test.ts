@@ -32,6 +32,7 @@ import { DurableStore } from "./durable_store.ts";
 import type { HumanGateRequest } from "./durable_v2_types.ts";
 import { EventStore } from "./event_store.ts";
 import { configureReadOnlyChildTools } from "./project_agent.ts";
+import { createDiscordWorkResultPort } from "./self_ops.ts";
 import {
   createControlledGitHubWritePort,
   createLiveGitHubApplyRevalidator,
@@ -1676,4 +1677,113 @@ test("concurrent stopWork and GenerationTask.afterRun do not deadlock and suppre
   await harness.waitForIdle(BACKGROUND_CONTEXT);
   assert.equal(store.getWorkIndex(wId)?.disposition, "stopped");
   assert.equal(pushedCount, 0);
+});
+
+test("host.reportWorkResult recovers partial multi-segment push via absent reconciliation and preserves settled receipts after stopWork", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "w2-e2e-report-"));
+  mkdirSync(dir, { recursive: true });
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test-consumer");
+  const store = new DurableStore(eventStore, { leaseMs: 60_000, maxConcurrent: 2 });
+  const storage = await openNodeSqliteStorage(join(dir, "harness.sqlite3"));
+
+  const models = createModels();
+  models.setProvider(fauxProvider({ models: [{ id: "faux-model" }] }).provider);
+  const registry = createRegistry();
+
+  const sent: Array<{ channelId: string; content: string; nonce: string }> = [];
+  let failSecondPost = true;
+  let findThrows = false;
+  const discordPort = createDiscordWorkResultPort({
+    store,
+    secrets: () => [],
+    async postMessage(channelId, body) {
+      if (sent.length === 1 && failSecondPost) {
+        throw new Error("discord_500_tail");
+      }
+      sent.push({ channelId, content: body.content, nonce: body.nonce });
+      return `msg-${sent.length}`;
+    },
+    async findMessage(channelId, marker) {
+      if (findThrows) throw new Error("discord_read_history_unavailable");
+      const idx = sent.findIndex((m) => m.channelId === channelId && m.content.endsWith(marker));
+      return idx >= 0 ? `msg-${idx + 1}` : undefined;
+    },
+  });
+
+  let harness!: Harness;
+  const host = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "service-bot[bot]", githubApp: "bot-app" },
+    github: {
+      read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } },
+      write: { async write() { return "unused"; } },
+    },
+    worktrees: { async ensure() { return { path: dir }; } },
+    registryContext: async (repository) => ({
+      repository,
+      localPath: dir,
+      agentsPath: join(dir, "AGENTS.md"),
+      promptPaths: [],
+    }),
+    presentGate: async () => {},
+    revalidateApplyChange: async () => ({ ok: true }),
+    onReportWorkResult: discordPort.onReportWorkResult,
+    reconcileWorkResult: discordPort.reconcileWorkResult,
+  });
+
+  registry.install(host.scopeExtension());
+  registry.install(host.childExtension("read"));
+  registry.install(host.childExtension("write"));
+  harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  harness.resume();
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  const wId = workKey("owner/repo", "issue#303", "multi-segment e2e");
+  store.registerWorkIndex({
+    workId: wId,
+    repository: "owner/repo",
+    target: "issue#303",
+    anchorTaskId: "t-303",
+    childConversationId: "303",
+    discordScopeId: "channel:303",
+  });
+
+  const longSummary = `${"alpha ".repeat(200)}\n\n${"beta ".repeat(200)}`;
+  // 1. Segment 2 fails -> effect stays unknown, only segment 1 was sent
+  await assert.rejects(
+    () => host.reportWorkResult({ workId: wId, summary: longSummary, reportKey: "rep-multi" }),
+    /discord_500_tail/,
+  );
+  assert.equal(sent.length, 1);
+
+  // 2. While findMessage throws (reconcile returns unknown), host.reportWorkResult stays unknown without blind resend
+  findThrows = true;
+  const uncertain = await host.reportWorkResult({ workId: wId, summary: longSummary, reportKey: "rep-multi" });
+  assert.equal(uncertain.status, "unknown");
+  assert.equal(sent.length, 1);
+
+  // 3. Transport recovers -> reconcile returns absent -> host.reportWorkResult skips segment 1, sends segment 2, and settles receipt
+  findThrows = false;
+  failSecondPost = false;
+  const recovered = await host.reportWorkResult({ workId: wId, summary: longSummary, reportKey: "rep-multi" });
+  assert.equal(recovered.status, "receipt");
+  assert.equal(recovered.remoteReceipt, "msg-2");
+  assert.equal(sent.length, 2);
+  assert.ok(sent[1].content.includes("beta "));
+
+  // 4. After stopWork(stopped), replaying the settled effect still returns its original receipt, while a new reportKey is suppressed
+  await host.stopWork({ workId: wId, disposition: "stopped", reason: "done" }, BACKGROUND_CONTEXT);
+  const replayedAfterStop = await host.reportWorkResult({ workId: wId, summary: longSummary, reportKey: "rep-multi" });
+  assert.equal(replayedAfterStop.status, "receipt");
+  assert.equal(replayedAfterStop.remoteReceipt, "msg-2");
+  assert.equal(sent.length, 2);
+
+  const newAfterStop = await host.reportWorkResult({ workId: wId, summary: "new summary", reportKey: "rep-new" });
+  assert.equal(newAfterStop.status, "unknown");
+  assert.equal(sent.length, 2);
 });

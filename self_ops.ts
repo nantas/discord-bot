@@ -479,7 +479,7 @@ export function createDiscordWorkResultPort(deps: {
       const endMarker = `r:${effect.effectId.slice(0, 16)}:end`;
       try {
         const found = await deps.findMessage(channelId, endMarker, now() - 86_400_000);
-        return found ? { status: "found", remoteReceipt: found } : { status: "unknown" };
+        return found ? { status: "found", remoteReceipt: found } : { status: "absent" };
       } catch {
         return { status: "unknown" };
       }

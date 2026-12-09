@@ -508,7 +508,7 @@ test("createDiscordWorkResultPort posts with enforce_nonce, redacts secrets, and
     remoteReceipt: null,
     settlement: "unknown",
   });
-  assert.deepEqual(missing, { status: "unknown" });
+  assert.deepEqual(missing, { status: "absent" });
 
   // Regression 1: secrets() returning undefined must fail closed to [REDACTED]
   const redactedPosts: string[] = [];
@@ -563,7 +563,7 @@ test("createDiscordWorkResultPort posts with enforce_nonce, redacts secrets, and
     remoteReceipt: null,
     settlement: "unknown",
   });
-  assert.deepEqual(partialReconcile, { status: "unknown" });
+  assert.deepEqual(partialReconcile, { status: "absent" });
 
   // Retry succeeds and sends only segment 2 without duplicating segment 1
   failSecond = false;
