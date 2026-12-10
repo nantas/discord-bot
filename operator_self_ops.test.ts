@@ -4,8 +4,11 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { createDialogueService } from "./discord_dialogue.ts";
+import { DurableStore } from "./durable_store.ts";
+import { EventStore } from "./event_store.ts";
 import { readNativeConfig, type NativeConfig, type WorkflowV2 } from "./native_config.ts";
-import { assertAuthorizedOperator, createOperatorSelfOps, discoverControlPlaneRepos, type SelfOpsActor } from "./operator_self_ops.ts";
+import { assertAuthorizedOperator, createOperatorSelfOps, discoverControlPlaneRepos, handleReposCommandInteraction, type ReposCommandInteraction, type SelfOpsActor } from "./operator_self_ops.ts";
 
 const operatorId = "111111111111111111";
 const outsiderId = "222222222222222222";
@@ -547,4 +550,128 @@ test("treats optional fields passed as explicit undefined like omitted fields", 
   assert.equal(config().v2Workflows!.get("owner/gamma")?.baseBranch, undefined);
   assert.deepEqual(JSON.parse(readFileSync(result.path, "utf8")), { version: 2, repository: "owner/gamma", repoRoot: f.gamma, discordChannel: "project",
     approval: workflow.approval, serviceIdentity: workflow.serviceIdentity, routing: workflow.routing });
+});
+
+test("/repos slash handler enforces operator authorization and emits zero local paths or secrets", async context => {
+  const f = fixture(context);
+  f.writeRegistry({ alpha: { path: f.alpha }, gamma: { path: f.gamma, bot: false }, dead: { path: f.dead } });
+  const { ops, config } = f.selfOps({ operatorGroup: "operators" });
+  const secretToken = "ghp_syntheticSuperSecret12345";
+
+  function makeInteraction(input: {
+    userId: string;
+    bot?: boolean;
+    subcommand: string;
+    includeDisabled?: boolean;
+    repoId?: string;
+  }) {
+    const replies: { content: string; flags?: number }[] = [];
+    const interaction: ReposCommandInteraction = {
+      user: { id: input.userId, bot: input.bot },
+      options: {
+        getSubcommand: () => input.subcommand,
+        getBoolean: (name) => (name === "include_disabled" ? input.includeDisabled ?? null : null),
+        getString: (name) => (name === "repo_id" ? input.repoId ?? null : null),
+      },
+      async reply(opts) {
+        replies.push(opts);
+      },
+    };
+    return { interaction, replies };
+  }
+
+  // Unauthorized user and bot user are rejected ephemerally with zero mutations
+  for (const denied of [
+    makeInteraction({ userId: outsiderId, subcommand: "list" }),
+    makeInteraction({ userId: operatorId, bot: true, subcommand: "disable", repoId: "alpha" }),
+  ]) {
+    await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops, secrets: () => [secretToken] }, denied.interaction);
+    assert.equal(denied.replies.length, 1);
+    assert.equal(denied.replies[0]?.flags, 64);
+    assert.equal(denied.replies[0]?.content, "你没有执行仓库管理命令的权限。");
+  }
+  assert.equal((f.readRegistry().repos.alpha as { bot?: boolean } | undefined)?.bot, undefined);
+
+  // When secrets() returns undefined, output is strictly withheld (fail-closed)
+  const unavailableSecrets = makeInteraction({ userId: operatorId, subcommand: "list" });
+  await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops, secrets: () => undefined }, unavailableSecrets.interaction);
+  assert.equal(unavailableSecrets.replies.length, 1);
+  assert.equal(unavailableSecrets.replies[0]?.flags, 64);
+  assert.equal(unavailableSecrets.replies[0]?.content, "当前脱敏配置暂不可用，已暂停输出仓库信息。");
+
+  // Authorized list excludes disabled by default and never leaks local paths
+  const listDefault = makeInteraction({ userId: operatorId, subcommand: "list" });
+  await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops, secrets: () => [secretToken] }, listDefault.interaction);
+  const reply1 = listDefault.replies[0]!;
+  assert.equal(reply1.flags, 64);
+  assert.equal(reply1.content.includes("alpha"), true);
+  assert.equal(reply1.content.includes("gamma"), false);
+  assert.equal(reply1.content.includes(f.base), false);
+  assert.equal(reply1.content.includes(f.alpha), false);
+  assert.equal(reply1.content.includes(f.dead), false);
+  assert.equal(reply1.content.includes("missing_or_not_directory"), true);
+
+  // include_disabled: true shows disabled repo
+  const listAll = makeInteraction({ userId: operatorId, subcommand: "list", includeDisabled: true });
+  await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops, secrets: () => [secretToken] }, listAll.interaction);
+  assert.equal(listAll.replies[0]?.content.includes("gamma"), true);
+  assert.equal(listAll.replies[0]?.content.includes("禁用"), true);
+
+  // disable / enable / remove / unknown
+  const disableRes = makeInteraction({ userId: operatorId, subcommand: "disable", repoId: "alpha" });
+  await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops }, disableRes.interaction);
+  assert.equal(disableRes.replies[0]?.content, "已禁用仓库 `alpha`。");
+  assert.equal((f.readRegistry().repos.alpha as { bot?: boolean } | undefined)?.bot, false);
+
+  const enableRes = makeInteraction({ userId: operatorId, subcommand: "enable", repoId: "alpha" });
+  await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops }, enableRes.interaction);
+  assert.equal(enableRes.replies[0]?.content, "已启用仓库 `alpha`。");
+  assert.equal((f.readRegistry().repos.alpha as { bot?: boolean } | undefined)?.bot, undefined);
+
+  const removeRes = makeInteraction({ userId: operatorId, subcommand: "remove", repoId: "gamma" });
+  await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops }, removeRes.interaction);
+  assert.equal(removeRes.replies[0]?.content, "已从注册表移除仓库 `gamma`。");
+  assert.equal(f.readRegistry().repos.gamma, undefined);
+
+  const unknownRes = makeInteraction({ userId: operatorId, subcommand: "disable", repoId: "missing" });
+  await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops }, unknownRes.interaction);
+  assert.equal(unknownRes.replies[0]?.content, "找不到指定的仓库注册项。");
+});
+
+test("discord_dialogue canUseTool permits inspect(repos/health) in 0-workflow channels while enforcing start_work isolation", context => {
+  const dir = mkdtempSync(join(tmpdir(), "dialogue-repos-gate-"));
+  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test");
+  context.after(() => eventStore.close());
+  const store = new DurableStore(eventStore);
+  const shutdown = new AbortController();
+
+  const service = createDialogueService({
+    store,
+    agent: { openDialogue: async () => 1 as never, runDialogue: async () => null },
+    port: { find: async () => undefined, send: async () => "m1" },
+    secrets: () => [],
+    allowedReposAt: (_g, channelId) => (channelId === "ask-ch" ? [] : undefined),
+    workReposAt: (_g, channelId) => (channelId === "ask-ch" ? [] : undefined),
+    shutdown: shutdown.signal,
+    onError: assert.fail,
+  });
+
+  const configuredTurn = {
+    requestId: "r1",
+    submissionId: "s1" as never,
+    allowedRepos: [],
+    guildId: "g1",
+    parentChannelId: "ask-ch",
+    channelId: "ask-ch",
+    messageId: "m1",
+    authorId: "u1",
+  };
+  assert.equal(service.canUseTool(configuredTurn, { query: "repos" }), true);
+  assert.equal(service.canUseTool(configuredTurn, { query: "health" }), true);
+  assert.equal(service.canUseTool(configuredTurn, { query: "repos", repository: "owner/alpha" }), false);
+  assert.equal(service.canUseTool(configuredTurn, { repository: "owner/alpha", objective: "test", capability: "read" }), false);
+
+  const unconfiguredTurn = { ...configuredTurn, parentChannelId: "unknown-ch", channelId: "unknown-ch" };
+  assert.equal(service.canUseTool(unconfiguredTurn, { query: "repos" }), false);
 });

@@ -22,7 +22,7 @@ import {
   type TaskId,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
-import { arr, int, lit, map, nullable, obj, opt, str, union, unknown } from "@earendil-works/pi-schema";
+import { arr, bool, int, lit, map, nullable, obj, opt, str, union, unknown } from "@earendil-works/pi-schema";
 import type { DurableStore } from "./durable_store.ts";
 import type {
   EffectRecord,
@@ -39,14 +39,19 @@ import type {
 } from "./durable_v2_types.ts";
 import { stableKey, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./event_router.ts";
 import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
+import { herdrWorkTerminalName, type HerdrWorkAdapter, type StopWorkResult } from "./herdr_work_adapter.ts";
 import {
   createLocalCollaborator,
   type LocalCollaborationTarget,
   type LocalCollaboratorPort,
 } from "./local_collaborator.ts";
 import type { ServiceIdentity, WorkflowV2 } from "./native_config.ts";
+import type { ControlPlaneRepoInfo } from "./operator_self_ops.ts";
+import { redactInlineLocalPaths } from "./path_redaction.ts";
 import { configureReadOnlyChildTools } from "./project_agent.ts";
 import { loadRolePrompt, renderRoleInstructions } from "./project_prompts.ts";
+import type { SkippedRegistryEntry } from "./repo_registry.ts";
+import { redactSecretText, type SecretRedactionConfig } from "./text_redact.ts";
 import {
   canonicalPayloadSummary,
   createWorkLockManager,
@@ -200,6 +205,12 @@ export interface SemanticToolHostDeps {
   onSendDiscordMessage?: (input: { work: WorkIndexRecord; effectId: string; channelId: string; text: string }) => Promise<string>;
   reconcileDiscordMessage?: (effect: EffectRecord) => Promise<ReconcileResult>;
   herdrInventory?: () => Promise<LocalInventoryResult> | LocalInventoryResult;
+  herdrWorkAdapter?: HerdrWorkAdapter;
+  listRepos?: (options?: { includeDisabled?: boolean }) => {
+    repos: ControlPlaneRepoInfo[];
+    skipped: SkippedRegistryEntry[];
+  };
+  secrets?: SecretRedactionConfig;
   hcExec?: (args: string[]) => Promise<string>;
   localCollaborator?: LocalCollaboratorPort;
   localCollaborationTargets?:
@@ -221,6 +232,7 @@ interface PendingGateEntry {
   payloadHash: string;
   expectedSha: string | null;
   entry: HumanGateEntry;
+  kind?: HumanGateKind;
 }
 
 export function createLiveGitHubApplyRevalidator(deps: {
@@ -333,11 +345,17 @@ function toCompatibleWorkflowForObjectRead(workflow: Workflow | WorkflowV2): Wor
   };
 }
 
+type WorkflowMapOrGetter<T> = ReadonlyMap<string, T> | (() => ReadonlyMap<string, T> | undefined);
+
+function resolveWorkflowMap<T>(source: WorkflowMapOrGetter<T> | undefined): ReadonlyMap<string, T> | undefined {
+  return typeof source === "function" ? source() : source;
+}
+
 export function createV2ObjectReader(deps: {
   readObject: ReadObject;
   resolveRepositoryId: (repository: string, signal?: AbortSignal) => Promise<number>;
-  workflows?: ReadonlyMap<string, Workflow>;
-  v2Workflows?: ReadonlyMap<string, WorkflowV2>;
+  workflows?: WorkflowMapOrGetter<Workflow>;
+  v2Workflows?: WorkflowMapOrGetter<WorkflowV2>;
 }): {
   readObjectV2: (ref: ObjectRef, workflow: WorkflowV2, signal?: AbortSignal) => Promise<ObjectState>;
   readForHost: (input: { repository: string; kind: "issue" | "pull_request"; number: number }, signal?: AbortSignal) => Promise<ObjectState>;
@@ -367,7 +385,7 @@ export function createV2ObjectReader(deps: {
     },
     async readForHost(input: { repository: string; kind: "issue" | "pull_request"; number: number }, signal?: AbortSignal): Promise<ObjectState> {
       const repo = input.repository.toLowerCase();
-      const wf = deps.v2Workflows?.get(repo) ?? deps.workflows?.get(repo);
+      const wf = resolveWorkflowMap(deps.v2Workflows)?.get(repo) ?? resolveWorkflowMap(deps.workflows)?.get(repo);
       if (!wf) throw new Error(`unknown_repository:${repo}`);
       const repoId = await resolveRepoId(repo, signal);
       return deps.readObject(
@@ -645,7 +663,14 @@ export interface SemanticToolHost {
   bindConversationScope(conversationId: ConversationId, scopeId: string, ctx?: Context): Promise<void>;
   submitEvent(input: SubmitEventInput, ctx?: Context): Promise<SubmitEventOutcome>;
   deliverGateReply(reply: HumanGateReply, actorAuthorised: boolean, ctx?: Context): Promise<GateOutcome>;
-  stopWork(input: { workId: string; disposition: WorkTerminalDisposition; reason: string }, ctx?: Context): Promise<StopOutcome>;
+  presentExternalBlockedGate(input: {
+    workId: string;
+    question: string;
+    gateKey: string;
+  }): Promise<{ gateId: string; status: "presented" | "already_pending" | "ignored_terminal" }>;
+  clearExternalBlockedGates(workId: string): void;
+  resolveGate(reply: HumanGateReply, ctx?: Context): Promise<{ ok: true } | { ok: false; reason: string }>;
+  stopWork(input: { workId: string; disposition: WorkTerminalDisposition; reason: string }, ctx?: Context): Promise<StopOutcome | StopWorkResult>;
   reportWorkResult(input: { workId: string; summary: string; reportKey?: string }): Promise<{ status: "receipt" | "unknown"; effectId: string; remoteReceipt?: string }>;
   sendDiscordMessage(input: { workId: string; channelId: string; text: string; messageKey?: string }): Promise<{ status: "receipt" | "unknown"; effectId: string; remoteReceipt?: string }>;
   listOpenEffects(workId?: string): EffectRecord[];
@@ -705,31 +730,51 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       expected_sha TEXT,
       entry TEXT NOT NULL
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS herdr_pending_gates (
+      gate_id TEXT PRIMARY KEY,
+      work_id TEXT NOT NULL,
+      gate_key TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      request_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    ) STRICT;
   `);
+  const v2GateCols = deps.store.events.db.prepare(`PRAGMA table_info(v2_pending_gates)`).all() as { name?: unknown }[];
+  if (!v2GateCols.some((c) => c.name === "kind")) {
+    deps.store.events.db.exec(`ALTER TABLE v2_pending_gates ADD COLUMN kind TEXT`);
+  }
 
   function savePendingGate(entry: PendingGateEntry): void {
     pendingGates.set(entry.gateId, entry);
     deps.store.events.db.prepare(
-      `INSERT OR REPLACE INTO v2_pending_gates (gate_id, work_id, task_id, payload_hash, expected_sha, entry)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(entry.gateId, entry.workId, String(entry.taskId), entry.payloadHash, entry.expectedSha, entry.entry);
+      `INSERT OR REPLACE INTO v2_pending_gates (gate_id, work_id, task_id, payload_hash, expected_sha, entry, kind)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(entry.gateId, entry.workId, String(entry.taskId), entry.payloadHash, entry.expectedSha, entry.entry, entry.kind ?? null);
   }
 
   function loadPendingGate(gateId: string): PendingGateEntry | undefined {
     const cached = pendingGates.get(gateId);
     if (cached) return cached;
     const row = deps.store.events.db.prepare(
-      `SELECT gate_id, work_id, task_id, payload_hash, expected_sha, entry
+      `SELECT gate_id, work_id, task_id, payload_hash, expected_sha, entry, kind
        FROM v2_pending_gates WHERE gate_id = ?`,
     ).get(gateId) as Record<string, unknown> | undefined;
     if (!row) return undefined;
+    const rawKind = row.kind;
+    const entry = String(row.entry) as HumanGateEntry;
+    const kind: HumanGateKind | undefined = rawKind === "approval" || rawKind === "decision" || rawKind === "input"
+      ? rawKind
+      : entry === "apply_change"
+        ? "approval"
+        : undefined;
     const loaded: PendingGateEntry = {
       gateId: String(row.gate_id),
       workId: String(row.work_id),
       taskId: (Number.isFinite(Number(row.task_id)) ? Number(row.task_id) : String(row.task_id)) as TaskId,
       payloadHash: String(row.payload_hash),
       expectedSha: row.expected_sha === null ? null : String(row.expected_sha),
-      entry: String(row.entry) as HumanGateEntry,
+      entry,
+      kind,
     };
     pendingGates.set(gateId, loaded);
     return loaded;
@@ -757,6 +802,8 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     deps.store.events.db.prepare(`DELETE FROM v2_pending_gates WHERE gate_id = ?`).run(gateId);
   }
   const followUpWaiters = new Map<string, FollowUpWaiter>();
+  const externalBlockedGates = new Map<string, { workId: string; payloadHash: string; gateKey: string }>();
+  const gateLocks = createWorkLockManager();
   const scopeByConversation = new Map<ConversationId, string>();
   const worktreeRootsByChild = new Map<string, string>();
   const submittedEventKeys = new Set<string>();
@@ -892,10 +939,89 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     return api.commit(async tx => (await tx.doc(ScopeSessionDoc, `scope:${scopeId}`, null)).id !== api.conversationId, ctx);
   }
 
+  function buildHerdrObjective(input: {
+    repository: string;
+    target: string | null;
+    capability: "read" | "write";
+    repoCtx: RepoInstructionContext;
+    objective: string;
+  }): string {
+    const promptRefs = input.repoCtx.promptPaths.length > 0
+      ? input.repoCtx.promptPaths.join(", ")
+      : "none";
+    const capabilityNote = input.capability === "read"
+      ? "read-only investigation and analysis; do not modify files or perform external writes."
+      : "implementation/write allowed locally; external writes or destructive actions require operator confirmation.";
+    return [
+      `Repository: ${input.repository}`,
+      `Target: ${input.target ?? "none"}`,
+      `Capability: ${input.capability} (${capabilityNote})`,
+      `Instructions: ${input.repoCtx.agentsPath}; Prompts: ${promptRefs}`,
+      "",
+      "Objective:",
+      input.objective,
+    ].join("\n");
+  }
+
+  function saveExternalBlockedGate(entry: {
+    gateId: string;
+    workId: string;
+    gateKey: string;
+    payloadHash: string;
+    request: HumanGateRequest;
+  }): void {
+    externalBlockedGates.set(entry.gateId, {
+      workId: entry.workId,
+      payloadHash: entry.payloadHash,
+      gateKey: entry.gateKey,
+    });
+    deps.store.events.db.prepare(
+      `INSERT OR REPLACE INTO herdr_pending_gates (gate_id, work_id, gate_key, payload_hash, request_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(entry.gateId, entry.workId, entry.gateKey, entry.payloadHash, JSON.stringify(entry.request), now());
+  }
+
+  function loadExternalBlockedGate(gateId: string): { workId: string; payloadHash: string; gateKey: string } | undefined {
+    const cached = externalBlockedGates.get(gateId);
+    if (cached) return cached;
+    const row = deps.store.events.db.prepare(
+      `SELECT work_id, gate_key, payload_hash FROM herdr_pending_gates WHERE gate_id = ?`,
+    ).get(gateId) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    const loaded = {
+      workId: String(row.work_id),
+      gateKey: String(row.gate_key),
+      payloadHash: String(row.payload_hash),
+    };
+    externalBlockedGates.set(gateId, loaded);
+    return loaded;
+  }
+
+  function deleteExternalBlockedGate(gateId: string): void {
+    externalBlockedGates.delete(gateId);
+    deps.store.events.db.prepare(`DELETE FROM herdr_pending_gates WHERE gate_id = ?`).run(gateId);
+  }
+
+  function clearExternalGatesForWork(workId: string): void {
+    for (const [gateId, gate] of externalBlockedGates) {
+      if (gate.workId === workId) externalBlockedGates.delete(gateId);
+    }
+    deps.store.events.db.prepare(`DELETE FROM herdr_pending_gates WHERE work_id = ?`).run(workId);
+  }
+
+  function hasExternalPendingGate(workId: string): boolean {
+    for (const gate of externalBlockedGates.values()) {
+      if (gate.workId === workId) return true;
+    }
+    return !!deps.store.events.db.prepare(
+      `SELECT 1 FROM herdr_pending_gates WHERE work_id = ? LIMIT 1`,
+    ).get(workId);
+  }
+
   function makeInspectTool(defaultScopeId?: string): ToolRegistration {
     return defineTool({
       name: "inspect",
-      description: "Inspect work history, GitHub objects, local Herdr terminals, worktrees, or service health.",
+      description: "Inspect work history, GitHub objects, local Herdr terminals, worktrees, repositories, or service health.",
       parameters: obj({
         query: union([
           lit("work"),
@@ -903,9 +1029,11 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
           lit("worktrees"),
           lit("health"),
           lit("github"),
+          lit("repos"),
         ]),
         workId: opt(str()),
         repository: opt(str()),
+        includeDisabled: opt(bool()),
         objectKind: opt(union([lit("issue"), lit("pull_request")])),
         objectNumber: opt(int({ minimum: 1 })),
       }),
@@ -947,9 +1075,18 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
             if (inventory !== "unknown" && effectiveScope) {
               const scopeWorks = listWorksForScope(deps.store, effectiveScope);
               const visibleWorkIds = new Set(scopeWorks.map((w) => w.workId));
+              const visibleTerminalNames = new Set(scopeWorks.map((w) => herdrWorkTerminalName(w.workId)));
+              const visibleAddresses = new Set<string>();
+              for (const w of scopeWorks) {
+                const handle = deps.herdrWorkAdapter?.getHandle(w.workId);
+                if (handle) {
+                  visibleTerminalNames.add(handle.terminalName);
+                  if (handle.address) visibleAddresses.add(handle.address);
+                }
+              }
               await Promise.all(
                 scopeWorks
-                  .filter((w) => w.disposition === null && !worktreeRootsByChild.has(w.childConversationId))
+                  .filter((w) => w.disposition === null && !w.childConversationId.startsWith("herdr:") && !worktreeRootsByChild.has(w.childConversationId))
                   .map((w) => resolveChildWorktreeRoot(w.childConversationId).catch(() => undefined)),
               );
               const visibleRoots = new Set(
@@ -962,7 +1099,8 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
               );
               const filteredTerminals = inventory.terminals.filter((term) => {
                 if (term.cwd && visibleRoots.has(term.cwd)) return true;
-                if (term.name && visibleWorkIds.has(term.name)) return true;
+                if (term.name && (visibleWorkIds.has(term.name) || visibleTerminalNames.has(term.name))) return true;
+                if (visibleAddresses.has(term.address)) return true;
                 return false;
               });
               return toolJson({ ...inventory, terminals: filteredTerminals });
@@ -1007,6 +1145,42 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
             }
             return toolJson({ error: "missing_object_selector" }, true);
           }
+          case "repos": {
+            if (!deps.listRepos) {
+              return toolJson({ repos: [], skippedCount: 0, skippedReasons: [] });
+            }
+            const knownSecrets = deps.secrets ? deps.secrets() : [];
+            if (knownSecrets === undefined) {
+              return toolJson({ error: "redaction_unavailable" }, true);
+            }
+            let result: { repos: ControlPlaneRepoInfo[]; skipped: SkippedRegistryEntry[] };
+            try {
+              result = deps.listRepos({ includeDisabled: args.includeDisabled });
+            } catch (error) {
+              const msg = error instanceof Error ? error.message : "";
+              const code = msg.startsWith("registry_invalid")
+                ? "registry_invalid"
+                : msg === "registry_unsafe" || msg === "registry_unreadable"
+                  ? "repo_registry_unreadable"
+                  : "repo_registry_unavailable";
+              return toolJson({ error: code }, true);
+            }
+            const sanitize = (value: string | null) =>
+              value === null ? null : redactInlineLocalPaths(redactSecretText(value, knownSecrets));
+            return toolJson({
+              repos: result.repos.map(({ id, repository, botEnabled, hasAgentsMd, configuredWorkflow, discordChannel, channelId }) => ({
+                id: sanitize(id),
+                repository: sanitize(repository),
+                botEnabled,
+                hasAgentsMd,
+                configuredWorkflow,
+                discordChannel: sanitize(discordChannel),
+                channelId,
+              })),
+              skippedCount: result.skipped.length,
+              skippedReasons: result.skipped.map((s) => s.reason),
+            });
+          }
           default:
             return toolJson({ error: "unsupported_inspect_query" }, true);
         }
@@ -1035,6 +1209,67 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
         const target = args.target ?? null;
         const wKey = workKey(repository, target, args.objective);
         const discordScopeId = scopeId ?? String(api.conversationId);
+
+        if (deps.herdrWorkAdapter) {
+          const existing = deps.store.getWorkIndex(wKey);
+          if (existing) {
+            if (existing.discordScopeId !== discordScopeId) {
+              return toolJson({ error: "scope_isolation_violation" }, true);
+            }
+            if (existing.disposition !== null) {
+              return toolJson({ outcome: "ignored_terminal", workId: existing.workId, disposition: existing.disposition });
+            }
+            const isHerdrOwned =
+              deps.herdrWorkAdapter.getHandle(existing.workId) !== null
+              || existing.childConversationId.startsWith("herdr:");
+            if (!isHerdrOwned) {
+              return toolJson({
+                workId: existing.workId,
+                repository: existing.repository,
+                target: existing.target,
+                status: "already_active",
+              });
+            }
+          }
+          const worktree = await deps.worktrees.ensure({
+            repository,
+            workId: wKey,
+            target,
+            capability: args.capability,
+          });
+          const repoCtx = await deps.registryContext(repository);
+          const builtObjective = buildHerdrObjective({
+            repository,
+            target,
+            capability: args.capability,
+            repoCtx,
+            objective: args.objective,
+          });
+          const result = await deps.herdrWorkAdapter.startWork({
+            workId: wKey,
+            repository,
+            target,
+            repoPath: worktree.path,
+            objective: builtObjective,
+            discordScopeId: String(discordScopeId),
+            anchorTaskId: String(api.taskId),
+          });
+          if ("outcome" in result) {
+            return toolJson({ outcome: "ignored_terminal", workId: wKey, disposition: result.disposition });
+          }
+          if (result.status === "unknown") {
+            return toolJson({ error: "herdr_inventory_unavailable" }, true);
+          }
+          return toolJson({
+            workId: wKey,
+            repository,
+            target,
+            capability: args.capability,
+            status: result.status,
+            terminalName: result.terminalName,
+            address: result.address,
+          });
+        }
 
         return locks.withWorkLock(wKey, async () => {
           const existing = deps.store.getWorkIndex(wKey);
@@ -1126,6 +1361,32 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       callers: ["model"],
       async execute(args, api, context) {
         const callerScopeId = await resolveCallerScopeId(api, context, defaultScopeId);
+        const existingWork = deps.store.getWorkIndex(args.workId);
+        if (!existingWork) return toolJson({ error: "work_not_found" }, true);
+        if (callerScopeId && existingWork.discordScopeId !== callerScopeId) {
+          return toolJson({ error: "scope_isolation_violation" }, true);
+        }
+        if (existingWork.disposition !== null) {
+          return toolJson({ outcome: "ignored_terminal", workId: existingWork.workId, disposition: existingWork.disposition });
+        }
+        if (deps.herdrWorkAdapter?.getHandle(existingWork.workId)) {
+          const sent = await deps.herdrWorkAdapter.sendWork({ workId: existingWork.workId, text: args.text });
+          if ("outcome" in sent) {
+            return toolJson({ outcome: "ignored_terminal", workId: existingWork.workId, disposition: sent.disposition });
+          }
+          if (sent.status === "unknown") {
+            return toolJson({ error: "herdr_inventory_unavailable" }, true);
+          }
+          if (sent.status === "not_found") {
+            return toolJson({ error: "work_not_found" }, true);
+          }
+          return toolJson({
+            outcome: "sent",
+            workId: existingWork.workId,
+            address: sent.address,
+            respawned: sent.respawned,
+          });
+        }
         return locks.withWorkLock(args.workId, async () => {
           const work = deps.store.getWorkIndex(args.workId);
           if (!work) return toolJson({ error: "work_not_found" }, true);
@@ -1214,6 +1475,17 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
         const work = deps.store.getWorkIndex(args.workId);
         if (work && callerScopeId && work.discordScopeId !== callerScopeId) {
           return toolJson({ error: "scope_isolation_violation" }, true);
+        }
+        if (deps.herdrWorkAdapter?.getHandle(args.workId)) {
+          const outcome = await deps.herdrWorkAdapter.stopWork({
+            workId: args.workId,
+            disposition: args.disposition,
+            reason: args.reason,
+          });
+          if (outcome.outcome === "committed_terminal" || outcome.outcome === "already_terminal") {
+            clearExternalGatesForWork(args.workId);
+          }
+          return toolJson(outcome, outcome.outcome === "not_found" || outcome.outcome === "disposition_conflict");
         }
         const outcome = await stopWorkControl({
           store: deps.store,
@@ -1375,6 +1647,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
           payloadHash,
           expectedSha: null,
           entry: "ask_operator",
+          kind: args.kind as HumanGateKind,
         });
         await deps.presentGate({
           gateId,
@@ -1555,6 +1828,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
             payloadHash,
             expectedSha,
             entry: "apply_change",
+            kind: "approval",
           });
           await deps.presentGate({
             gateId,
@@ -1651,7 +1925,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
         }
       }
       const currentWork = deps.store.getWorkIndex(input.workId);
-      const hasPendingGate = !!deps.store.events.db.prepare(
+      const hasPendingGate = hasExternalPendingGate(input.workId) || !!deps.store.events.db.prepare(
         "SELECT 1 FROM v2_pending_gates WHERE work_id = ? LIMIT 1",
       ).get(input.workId);
       if (!currentWork || currentWork.disposition !== null || hasPendingGate) {
@@ -1747,6 +2021,68 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
 
   function childExtension(capability: "read" | "write"): Extension {
     return capability === "read" ? childReadExtension : childWriteExtension;
+  }
+
+  async function deliverGateReplyUnlocked(
+    reply: HumanGateReply,
+    actorAuthorised: boolean,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<GateOutcome> {
+    if (!actorAuthorised) return "unauthorized";
+    const extGate = loadExternalBlockedGate(reply.gateId);
+    if (extGate) {
+      if (reply.payloadHash !== extGate.payloadHash) return "invalid";
+      const work = deps.store.getWorkIndex(extGate.workId);
+      if (work && work.disposition !== null) {
+        deleteExternalBlockedGate(reply.gateId);
+        return "ignored_terminal";
+      }
+      const text = reply.inputText?.trim() || reply.optionId?.trim() || "";
+      if (!text) return "invalid";
+      if (!deps.herdrWorkAdapter) return "closed";
+      const sent = await deps.herdrWorkAdapter.sendWork({ workId: extGate.workId, text });
+      if ("outcome" in sent) {
+        deleteExternalBlockedGate(reply.gateId);
+        return "ignored_terminal";
+      }
+      if (sent.status === "not_found") return "not_found";
+      if (sent.status !== "sent") return "closed";
+      deleteExternalBlockedGate(reply.gateId);
+      return "delivered";
+    }
+    const gate = loadPendingGate(reply.gateId);
+    if (!gate) return "not_found";
+    if (reply.payloadHash !== gate.payloadHash) return "invalid";
+    if (gate.entry === "apply_change") {
+      if (reply.optionId !== "approve" && reply.optionId !== "reject") return "invalid";
+      if (gate.expectedSha !== null && reply.optionId === "approve" && reply.sha !== gate.expectedSha) {
+        return "invalid";
+      }
+    }
+
+    return locks.withWorkLock(gate.workId, async () => {
+      const work = deps.store.getWorkIndex(gate.workId);
+      // P3 invariant: check WorkIndex terminal status BEFORE calling harness.signal().
+      if (work && work.disposition !== null) {
+        return "ignored_terminal";
+      }
+      const result = await deps.harness.signal(
+        gate.taskId,
+        HumanGateSignal,
+        reply.gateId,
+        {
+          gateId: reply.gateId,
+          payloadHash: reply.payloadHash,
+          actorId: reply.actorId,
+          sha: reply.sha,
+          optionId: reply.optionId,
+          inputText: reply.inputText,
+        },
+        ctx,
+      );
+      if (result === "delivered") deletePendingGate(reply.gateId);
+      return result;
+    });
   }
 
   async function openScopeConversation(
@@ -1866,48 +2202,123 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       return "submitted";
     },
 
+    async presentExternalBlockedGate(input) {
+      const gateId = stableKey("herdr_blocked", input.workId, input.gateKey);
+      const work = deps.store.getWorkIndex(input.workId);
+      if (!work || work.disposition !== null) {
+        return { gateId, status: "ignored_terminal" as const };
+      }
+      if (loadExternalBlockedGate(gateId)) {
+        return { gateId, status: "already_pending" as const };
+      }
+      let redactedQuestion: string;
+      if (deps.secrets) {
+        const knownSecrets = deps.secrets();
+        redactedQuestion = knownSecrets === undefined
+          ? "[REDACTED]"
+          : redactInlineLocalPaths(redactSecretText(input.question, knownSecrets));
+      } else {
+        redactedQuestion = redactInlineLocalPaths(redactSecretText(input.question, []));
+      }
+      const verbatim = buildVerbatim({
+        title: `后台工作需要你的输入 (${work.repository})`,
+        prompt: redactedQuestion,
+        options: [],
+      });
+      const payloadHash = gatePayloadHash(verbatim);
+      const request: HumanGateRequest = {
+        gateId,
+        workId: input.workId,
+        entry: "ask_operator",
+        payload: {
+          gateId,
+          kind: "input",
+          recognized: true,
+          verbatimRequired: verbatim,
+          botProcessable: {
+            background: null,
+            rationale: null,
+          },
+          payloadHash,
+          targetRef: work.target,
+        },
+      };
+      await deps.presentGate(request);
+      return locks.withWorkLock(input.workId, async () => {
+        const latestWork = deps.store.getWorkIndex(input.workId);
+        if (!latestWork || latestWork.disposition !== null) {
+          return { gateId, status: "ignored_terminal" as const };
+        }
+        saveExternalBlockedGate({
+          gateId,
+          workId: input.workId,
+          gateKey: input.gateKey,
+          payloadHash,
+          request,
+        });
+        return { gateId, status: "presented" as const };
+      });
+    },
+
+    clearExternalBlockedGates(workId: string): void {
+      clearExternalGatesForWork(workId);
+    },
+
+    async resolveGate(
+      reply: HumanGateReply,
+      ctx: Context = BACKGROUND_CONTEXT,
+    ): Promise<{ ok: true } | { ok: false; reason: string }> {
+      return gateLocks.withWorkLock(reply.gateId, async () => {
+        const extGate = loadExternalBlockedGate(reply.gateId);
+        if (extGate) {
+          if (reply.payloadHash !== extGate.payloadHash) {
+            return { ok: false, reason: "payload_hash_mismatch" };
+          }
+          const work = deps.store.getWorkIndex(extGate.workId);
+          if (!work || work.disposition !== null) {
+            deleteExternalBlockedGate(reply.gateId);
+            return { ok: false, reason: "work_terminal" };
+          }
+          const text = reply.inputText?.trim() || reply.optionId?.trim() || "";
+          if (!text) {
+            return { ok: false, reason: "empty_input" };
+          }
+          if (!deps.herdrWorkAdapter) {
+            return { ok: false, reason: "herdr_adapter_unavailable" };
+          }
+          const sent = await deps.herdrWorkAdapter.sendWork({ workId: extGate.workId, text });
+          if ("outcome" in sent) {
+            deleteExternalBlockedGate(reply.gateId);
+            return { ok: false, reason: "work_terminal" };
+          }
+          if (sent.status !== "sent") {
+            return { ok: false, reason: "herdr_send_failed" };
+          }
+          deleteExternalBlockedGate(reply.gateId);
+          return { ok: true };
+        }
+        const outcome = await deliverGateReplyUnlocked(reply, true, ctx);
+        if (outcome === "delivered") return { ok: true };
+        return { ok: false, reason: outcome };
+      });
+    },
+
     async deliverGateReply(
       reply: HumanGateReply,
       actorAuthorised: boolean,
       ctx: Context = BACKGROUND_CONTEXT,
     ): Promise<GateOutcome> {
-      if (!actorAuthorised) return "unauthorized";
-      const gate = loadPendingGate(reply.gateId);
-      if (!gate) return "not_found";
-      if (reply.payloadHash !== gate.payloadHash) return "invalid";
-      if (gate.entry === "apply_change") {
-        if (reply.optionId !== "approve" && reply.optionId !== "reject") return "invalid";
-        if (gate.expectedSha !== null && reply.optionId === "approve" && reply.sha !== gate.expectedSha) {
-          return "invalid";
-        }
-      }
-
-      return locks.withWorkLock(gate.workId, async () => {
-        const work = deps.store.getWorkIndex(gate.workId);
-        // P3 invariant: check WorkIndex terminal status BEFORE calling harness.signal().
-        if (work && work.disposition !== null) {
-          return "ignored_terminal";
-        }
-        const result = await deps.harness.signal(
-          gate.taskId,
-          HumanGateSignal,
-          reply.gateId,
-          {
-            gateId: reply.gateId,
-            payloadHash: reply.payloadHash,
-            actorId: reply.actorId,
-            sha: reply.sha,
-            optionId: reply.optionId,
-            inputText: reply.inputText,
-          },
-          ctx,
-        );
-        if (result === "delivered") deletePendingGate(reply.gateId);
-        return result;
-      });
+      return gateLocks.withWorkLock(reply.gateId, () => deliverGateReplyUnlocked(reply, actorAuthorised, ctx));
     },
 
-    stopWork(input: { workId: string; disposition: WorkTerminalDisposition; reason: string }, ctx: Context = BACKGROUND_CONTEXT) {
+    async stopWork(input: { workId: string; disposition: WorkTerminalDisposition; reason: string }, ctx: Context = BACKGROUND_CONTEXT) {
+      if (deps.herdrWorkAdapter?.getHandle(input.workId)) {
+        const outcome = await deps.herdrWorkAdapter.stopWork(input);
+        if (outcome.outcome === "committed_terminal" || outcome.outcome === "already_terminal") {
+          clearExternalGatesForWork(input.workId);
+        }
+        return outcome;
+      }
       return stopWorkControl({
         store: deps.store,
         locks,
@@ -1978,6 +2389,18 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     },
 
     getPendingGate(gateId: string): PendingGateEntry | undefined {
+      const extGate = loadExternalBlockedGate(gateId);
+      if (extGate) {
+        return {
+          gateId,
+          workId: extGate.workId,
+          taskId: 0 as TaskId,
+          payloadHash: extGate.payloadHash,
+          expectedSha: null,
+          entry: "ask_operator",
+          kind: "input",
+        };
+      }
       return loadPendingGate(gateId);
     },
   };

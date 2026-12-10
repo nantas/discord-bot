@@ -232,6 +232,40 @@ test("a second repository completes a gate roundtrip from its own instruction fi
   }
 });
 
+test("registry bot flag allows omitted or true and rejects false with repository_disabled", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "repo-context-bot-flag-"));
+  try {
+    const enabledRepo = join(scratch, "enabled");
+    const omittedRepo = join(scratch, "omitted");
+    const disabledRepo = join(scratch, "disabled");
+    for (const dir of [enabledRepo, omittedRepo, disabledRepo]) {
+      mkdirSync(dir);
+      writeFileSync(join(dir, "AGENTS.md"), "ok\n");
+    }
+    const registry = join(scratch, "registry.json");
+    writeFileSync(registry, JSON.stringify({
+      repos: {
+        enabled: { path: enabledRepo, bot: true },
+        omitted: { path: omittedRepo },
+        disabled: { path: disabledRepo, bot: false },
+      },
+    }));
+    const enabledRead = readRepoInstructionContext({
+      repository: "fixture/alpha", allowedRepos: ["fixture/alpha"], config: workflow(enabledRepo), registryPath: registry,
+    });
+    assert.equal(enabledRead.agentsText, "ok\n");
+    const omittedRead = readRepoInstructionContext({
+      repository: "fixture/alpha", allowedRepos: ["fixture/alpha"], config: workflow(omittedRepo), registryPath: registry,
+    });
+    assert.equal(omittedRead.agentsText, "ok\n");
+    assert.throws(() => readRepoInstructionContext({
+      repository: "fixture/alpha", allowedRepos: ["fixture/alpha"], config: workflow(disabledRepo), registryPath: registry,
+    }), /repository_disabled/);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
 test("instruction modules do not name target workflow branches", () => {
   const source = `${readFileSync(new URL("./repo_context.ts", import.meta.url), "utf8")}\n${readFileSync(new URL("./human_gate.ts", import.meta.url), "utf8")}`;
   for (const name of ["EXEC", "CONSULT", "REVIEW", "dwbonk", "fixture"]) assert.equal(source.includes(name), false, name);
