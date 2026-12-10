@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import { readNativeConfig, resolveSecret, type WorkflowV2 } from "./native_config.ts";
+import type { Workflow } from "./durable_v2_types.ts";
 import { defaultRegistryPath, discoverRegistryRepos } from "./repo_registry.ts";
 import { redactOutbound } from "./text_redact.ts";
 
@@ -33,7 +34,8 @@ export interface ControlPolicy {
   stateDir: string;
   trustedRoots: readonly string[];
   repos: ReadonlyMap<string, RepoPolicy>;
-  workflows: readonly WorkflowV2[];
+  workflows: readonly (WorkflowV2 & { configRevision: string })[];
+  legacyWorkflows: ReadonlyMap<string, Workflow>;
   /** Discord channel id to the repositories bound to it. */
   channels: ReadonlyMap<string, readonly string[]>;
   approverGroups: ReadonlyMap<string, ApproverGroupPolicy>;
@@ -232,6 +234,7 @@ function buildPolicy({ config, discovered, options, registryPath, secrets, loade
     trustedRoots: [...config.trustedRoots],
     repos: freezeMap(repos),
     workflows: freeze([...(config.v2Workflows?.values() ?? [])]),
+    legacyWorkflows: freezeMap(config.workflows),
     channels: freezeMap([...channels].map(([id, list]) => [id, [...list]] as [string, readonly string[]])),
     approverGroups: freezeMap(Object.entries(instance.approverGroups).map(([name, group]) => [name, { ...group, discordUserIds: [...group.discordUserIds],
       githubUserIds: [...group.githubUserIds] }] as [string, ApproverGroupPolicy])),

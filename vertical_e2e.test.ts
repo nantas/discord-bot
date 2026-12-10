@@ -1,0 +1,457 @@
+import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { createAssistantMessageEventStream, type AssistantMessage, type ProviderStreams } from "@earendil-works/pi-ai";
+import { createModels, createProvider } from "@earendil-works/pi-ai/models";
+import type { ControlPlane, ControlDiscordPort } from "./control_plane.ts";
+import { ControlStore, type WorkRecord } from "./control_store.ts";
+import type { ConversationPort } from "./conversation_memory.ts";
+import type { EventBus } from "./event_bus.ts";
+import { openControlRuntime } from "./discord_bot.ts";
+import { createRelayTransport, type SequencedEvent } from "./event_relay.ts";
+import { populatePreV2Events } from "./fixtures/pre-v2-events.ts";
+import { startHealthServer } from "./health_contract.ts";
+import { type HerdrExecutor, worktreeBranch, type WorkReceipt, type WorktreePort } from "./herdr_executor.ts";
+import { PolicyProvider } from "./policy_provider.ts";
+import { readRuntimeRelease } from "./runtime_release.ts";
+
+const actor = "10001";
+const outsider = "10002";
+const channel = "20001";
+const designChannel = "20002";
+const repoName = "fixture/alpha";
+const designName = "fixture/dwbonk-design";
+const secret = "ghp_onlyForVerticalFixture0123456789";
+const privatePath = "/Users/fixture/private-file.md";
+const sensitive = `${secret} ${privatePath}`;
+const epoch = Date.parse("2026-06-02T12:00:00Z");
+const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const writeJson = (path: string, payload: unknown) => writeFileSync(path, JSON.stringify(payload), { mode: 0o600 });
+
+function fakeModel() {
+  const modelRef = { provider: "fixture", modelId: "vertical" };
+  const baseUrl = "http://127.0.0.1";
+  const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const history: string[] = [];
+  const stream: ProviderStreams["stream"] = (model, context) => {
+    const last = context.messages.filter(message => message.role !== "system").at(-1);
+    const requestStart = last?.role === "user" && last.content === "Start fixture work";
+    history.push(JSON.stringify(context.messages.filter(message => message.role === "user")));
+    const message: AssistantMessage = {
+      role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+      usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },
+      content: requestStart ? [{ type: "toolCall", id: "call_start", name: "start_work", arguments: { objective: "Check the fixture" } }]
+        : [{ type: "text", text: "Fixture response" }],
+      stopReason: requestStart ? "toolUse" : "stop",
+    };
+    const response = createAssistantMessageEventStream();
+    response.push({ type: "start", partial: { ...message, content: [], stopReason: "pending" } });
+    if (requestStart && message.content[0]?.type === "toolCall") {
+      response.push({ type: "toolcall_end", contentIndex: 0, toolCall: message.content[0], partial: message });
+    } else {
+      response.push({ type: "text_end", contentIndex: 0, content: "Fixture response", partial: message });
+    }
+    response.push({ type: "done", reason: requestStart ? "toolUse" : "stop", message });
+    return response;
+  };
+  const models = createModels();
+  models.setProvider(createProvider({ id: modelRef.provider, name: "Vertical fixture", baseUrl, api: { stream, streamSimple: stream },
+    auth: { apiKey: { name: "Fixture", resolve: async () => ({ auth: { apiKey: "fixture-model-key" } }) } },
+    models: [{ id: modelRef.modelId, name: "Vertical fixture", api: "fixture", provider: modelRef.provider, baseUrl,
+      input: ["text"], reasoning: false, cost, contextWindow: 128_000, maxTokens: 8_192 }] }));
+  return { models, modelRef, history };
+}
+
+async function eventually(check: () => unknown) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (check()) return;
+    await delay(10);
+  }
+  assert.ok(check(), "expected asynchronous control-plane delivery");
+}
+
+async function fixture(context: TestContext) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "thin-vertical-")));
+  const trusted = join(root, "trusted");
+  const repoRoot = join(trusted, "alpha");
+  const designRoot = join(trusted, "dwbonk-design");
+  const worktreesRoot = join(trusted, "worktrees");
+  const builtinConfigDir = join(root, "config");
+  const instance = join(root, "instance");
+  const instancePath = join(instance, "fixture.json");
+  const registryPath = join(instance, "repo_registry.json");
+  const stateDir = join(instance, "state");
+  const shutdown = new AbortController();
+  let store: ControlStore;
+  let bus: EventBus;
+  let memory: ConversationPort;
+  let plane: ControlPlane;
+  let executor: HerdrExecutor;
+  let tick: Awaited<ReturnType<typeof openControlRuntime>>["tick"];
+  let health: Awaited<ReturnType<typeof startHealthServer>> | undefined;
+  let clock = epoch;
+  const now = () => clock;
+  context.after(async () => {
+    shutdown.abort();
+    await health?.close();
+    await memory?.close();
+    bus?.close();
+    store?.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  for (const [directory, remote] of [[repoRoot, repoName], [designRoot, designName]] as const) {
+    mkdirSync(directory, { recursive: true });
+    git(directory, "init", "-q", "-b", "main");
+    git(directory, "-c", "user.name=Vertical Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Fixture baseline");
+    git(directory, "remote", "add", "origin", `https://github.com/${remote}.git`);
+  }
+  mkdirSync(worktreesRoot);
+  mkdirSync(join(builtinConfigDir, "workflows"), { recursive: true });
+  mkdirSync(join(instance, "workflows"), { recursive: true, mode: 0o700 });
+  writeJson(join(builtinConfigDir, "control-plane.json"), {
+    version: 1, discordPresentation: { mode: "channel", timezone: "UTC", hourlyThreads: { enabled: false } },
+    webListener: { host: "127.0.0.1", port: 5432 }, relayTransport: "sse",
+    transaction: { maxConcurrentTransactions: 2, leaseSeconds: 60, heartbeatSeconds: 15, dispatchTimeoutSeconds: 120 },
+  });
+  const workflow = (repository: string, repoRoot: string, discordChannel: string, defaultRoute: "agent" | "notice") => ({
+    version: 2, repository, repoRoot, baseBranch: "main", discordChannel, approval: { approverGroup: "owners", discord: true, github: true },
+    serviceIdentity: { actorId: "fixture-bot", githubApp: "executor" }, routing: { defaultRoute },
+  });
+  writeJson(join(builtinConfigDir, "workflows", "alpha.json"), workflow(repoName, repoRoot, "alpha", "agent"));
+  writeJson(instancePath, {
+    version: 1, stateDir, trustedRoots: [trusted], githubApps: { executor: { ghProfile: "local-agent" }, reviewer: { ghProfile: "grok-bot" } },
+    approverGroups: { owners: { discordUserIds: [actor], githubUserIds: ["42"] } },
+    relay: { baseUrl: "https://relay.example.test", consumerId: "fixture", secretRef: "env:FIXTURE_RELAY" },
+    discord: { guildId: "10000", channelIds: { alpha: channel, design: designChannel }, secretRef: "env:FIXTURE_DISCORD" },
+    magpie: { baseUrl: "http://127.0.0.1:3425/v1", model: "fixture/vertical", secretRef: "env:FIXTURE_MAGPIE" }, web: {},
+  });
+  writeJson(registryPath, { repos: { alpha: { path: repoRoot } } });
+  const policy = await PolicyProvider.create({ instancePath, registryPath, builtinConfigDir, now,
+    env: { FIXTURE_RELAY: "vertical-relay-secret", FIXTURE_DISCORD: "vertical-discord-secret", FIXTURE_MAGPIE: "vertical-magpie-secret" } });
+  const model = fakeModel();
+  const sent: { address: string; text: string }[] = [];
+  const terminals = new Map<string, { address: string; name: string; cwd: string; state: "live" | "finished" }>();
+  const commands: string[] = [];
+  const cleared: string[] = [];
+  let nextTerminal = 0;
+  const inventory = () => JSON.stringify({ terminals: [...terminals.values()] });
+  const hcExec = async (args: readonly string[]) => {
+    commands.push(args[0]!);
+    switch (args[0]) {
+      case "ls": assert.deepEqual(args, ["ls", "--all", "--json"]); return inventory();
+      case "run": {
+        const address = `t${++nextTerminal}`;
+        const cwd = args[args.indexOf("--cwd") + 1]!;
+        assert.ok(cwd.startsWith(worktreesRoot + "/"));
+        assert.ok(args.includes("--session"));
+        terminals.set(address, { address, cwd, name: args[args.indexOf("--name") + 1]!, state: "live" });
+        return JSON.stringify({ address });
+      }
+      case "send":
+        assert.equal(terminals.get(args[1]!)?.state, "live");
+        sent.push({ address: args[1]!, text: args[2]! });
+        return "";
+      case "kill": terminals.get(args[1]!)!.state = "finished"; return "";
+      case "rm": terminals.delete(args[1]!); return "";
+      default: throw new Error(`unexpected fixture hc: ${args[0]}`);
+    }
+  };
+  // The injected runner creates actual Git worktrees, without invoking the host's Worktrunk configuration.
+  const worktrees: WorktreePort = {
+    path: (_repo, _base, id) => join(worktreesRoot, id),
+    async ensure(repo, base, id, cwd) { git(repo, "worktree", "add", "-qb", worktreeBranch(id), cwd, base ?? "main"); },
+    async cleanup(_repo, _base, _id, cwd) { cleared.push(cwd); return { status: "unavailable", reason: "fixture" }; },
+  };
+  const messages: { channelId: string; content: string; options?: Parameters<ControlDiscordPort["send"]>[2] }[] = [];
+  const discord: ControlDiscordPort = { opsChannelId: channel, async send(channelId, content, options) {
+    messages.push({ channelId, content, options }); return String(messages.length);
+  } };
+  const snapshot = () => ({ ok: true, ready: true, pid: process.pid, startedAt: epoch, release: readRuntimeRelease(),
+    worksCount: store.listActiveWorks().length, gatesCount: store.listOpenGates().length,
+    frictionsCount: Number(store.db.prepare("SELECT count(*) AS n FROM frictions").get()?.n), runtimeVersion: 3 });
+  const queue: SequencedEvent[] = [];
+  const acks: number[] = [];
+  const comments = new Map<number, string>();
+  const httpRequests: string[] = [];
+  let limited: 403 | 429 | undefined;
+  const github: typeof fetch = async input => {
+    const url = new URL(String(input));
+    assert.equal(url.origin, "https://api.github.com");
+    httpRequests.push(url.pathname);
+    const [, , owner, repo, , resource, commentId] = url.pathname.split("/");
+    const repository = `${owner}/${repo}`;
+    assert.ok([repoName, designName].includes(repository));
+    const rootUrl = `${url.origin}/repos/${repository}`;
+    if (!resource) return Response.json({ id: repository === repoName ? 31 : 32, full_name: repository });
+    if (resource === "comments") {
+      if (limited) return new Response(null, { status: limited, headers: { "retry-after": "60" } });
+      return Response.json({ id: Number(commentId), issue_url: `${rootUrl}/issues/7`, user: { id: 99, login: "fixture-user" }, body: comments.get(Number(commentId)) });
+    }
+    if (url.pathname.endsWith("/issue-field-values")) return Response.json([]);
+    assert.equal(resource, "7");
+    return Response.json({ number: 7, state: "open", title: "Fixture discussion", labels: [], updated_at: new Date(epoch).toISOString() });
+  };
+  const relay = createRelayTransport(policy.current().relay.baseUrl, "fixture", "vertical-relay-secret", async (input, options) => {
+    const url = new URL(String(input));
+    assert.equal(new Headers(options?.headers).get("x-relay-consumer"), "fixture");
+    if (url.pathname === "/v1/ack") {
+      const sequence = JSON.parse(String(options?.body)).sequence;
+      acks.push(sequence);
+      return Response.json({ acknowledged: sequence });
+    }
+    assert.equal(url.pathname, "/v1/events");
+    const after = Number(url.searchParams.get("after"));
+    const events = queue.filter(event => event.sequence > after);
+    return Response.json({ events, nextAfter: events.at(-1)?.sequence ?? after });
+  });
+  async function open() {
+    store = new ControlStore(stateDir, { now, knownSecrets: () => policy.knownSecrets() });
+    const runtime = await openControlRuntime({ store, policy, port: discord, hcExec, worktrees, snapshot, github, relay, shutdown,
+      discordReady: () => true, isSelfAuthor: () => false, models: model.models, model: model.modelRef, now,
+      instructions: "Fixture control plane", report: (message, error) => { if (message !== "事件总线待处理 (event)") assert.fail(`${message}: ${String(error)}`); } });
+    ({ executor, plane, memory, eventBus: bus, tick } = runtime);
+  }
+
+  await open();
+  health = await startHealthServer({ getSnapshot: snapshot });
+  const baseUrl = `http://${health.host}:${health.port}`;
+  async function command(name: string, args = "", channelId = channel, userId = actor) { return plane.command(name, args, { channelId, userId }); }
+  async function start(objective: string, channelId = channel): Promise<WorkRecord> {
+    const result = JSON.parse(await command("start", objective, channelId));
+    assert.equal(result.started.outcome, "started");
+    return store.getWork(result.workId)!;
+  }
+  function comment(repository: string, id: number, body: string, deliveryId = `delivery-${id}`) {
+    comments.set(id, body);
+    const timestamp = new Date(now()).toISOString();
+    queue.push({ sequence: queue.length + 1, deliveryId, repository: { id: repository === repoName ? 31 : 32, fullName: repository }, object: { kind: "issue", number: 7 },
+      event: "issue_comment", action: "created", actor: "fixture-user", commentId: id, updatedAt: timestamp, receivedAt: timestamp });
+  }
+  async function consume() { await bus.pullOnce(0); await bus.processOnce(); }
+  function receipt(work: WorkRecord, value: Omit<WorkReceipt, "version" | "workId">) {
+    const path = work.receiptPath!;
+    writeJson(path + ".tmp", { version: 1, workId: work.workId, ...value });
+    renameSync(path + ".tmp", path);
+  }
+  async function cli(command: string) {
+    const hcPath = join(root, "hc");
+    writeFileSync(join(root, "inventory.json"), inventory());
+    writeFileSync(hcPath, '#!/bin/sh\ntest "$*" = "ls --all --json" || exit 1\nexec /bin/cat "${0%/*}/inventory.json"\n', { mode: 0o700 });
+    const { stdout } = await promisify(execFile)(process.execPath,
+      [fileURLToPath(new URL("./cli.ts", import.meta.url)), command, "--json", "--state-dir", stateDir, "--base-url", baseUrl],
+      { env: { ...process.env, PATH: `${root}:${process.env.PATH}` }, timeout: 5000 });
+    return JSON.parse(stdout);
+  }
+  return { get store() { return store; }, get executor() { return executor; }, get plane() { return plane; }, policy, messages, sent, terminals, commands, cleared,
+    acks, httpRequests, advance(ms: number) { clock += ms; }, set limited(value: typeof limited) { limited = value; }, policyPath: registryPath,
+    model, baseUrl, repoRoot, worktreesRoot, tick: () => tick(), command, start, comment, consume, receipt, cli,
+    async restart() { await memory.close(); bus.close(); store.close(); await open(); },
+    addDesign() {
+      writeJson(join(instance, "workflows", "design.json"), workflow(designName, designRoot, "design", "notice"));
+      writeJson(registryPath, { repos: { alpha: { path: repoRoot }, "dwbonk-design": { path: designRoot } } });
+    },
+  };
+}
+
+test("vertical A: Discord tool authorization, Relay string work ID, gate and completion feedback, and CLI", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  const inbound = (messageId: string, userId: string, text: string) => f.plane.handleMessage({ channelId: channel, messageId, userId, text, bot: false });
+  const before = f.policy.current();
+  await inbound("1", outsider, `Start fixture work ${sensitive}`);
+  await inbound("2", outsider, `/reload ${sensitive}`);
+  assert.equal(f.policy.current(), before);
+  assert.equal(f.model.history.length, 0);
+  assert.deepEqual(f.store.listWorks(), []);
+  assert.equal(f.messages.length, 2);
+  for (const message of f.messages) assert.match(message.content, /无权/);
+  assert.doesNotMatch(JSON.stringify(f.messages), /ghp_onlyForVerticalFixture|private-file/);
+
+  await inbound("3", actor, "Start fixture work");
+  const [work] = f.store.listWorks();
+  assert.ok(work);
+  assert.equal(work.status, "running");
+  assert.match(work.workId, /^w_[0-9a-f]{12}$/);
+  assert.match(git(work.worktreePath!, "branch", "--show-current"), /^durable\/[a-f0-9]{12}$/);
+  assert.equal(git(f.repoRoot, "branch", "--show-current"), "main");
+  assert.ok(work.worktreePath!.startsWith(f.worktreesRoot + "/"));
+  assert.match(readFileSync(work.taskPath!, "utf8"), /Check the fixture/);
+
+  f.comment(repoName, 1, `Please update ${work.workId} with this fixture feedback`);
+  await f.consume();
+  await eventually(() => f.sent.length === 2);
+  f.comment(repoName, 1, `Please update ${work.workId} with this fixture feedback`, "delivery-1");
+  await f.consume();
+  assert.deepEqual(f.acks, [1, 2]);
+  assert.equal(f.sent.length, 2);
+  assert.equal(f.sent[1]?.address, work.herdrAddress);
+  assert.match(f.sent[1]!.text, /fixture feedback/);
+  assert.deepEqual(JSON.parse(f.store.getEventCursor("fixture", "relay:cursor")!.cursorValue), { persisted: 2, acknowledged: 2 });
+  assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM event_cursors WHERE source = 'github'").get()?.n, 1);
+
+  f.receipt(work, { status: "blocked", summary: "Review needed", gate: { kind: "approval", title: "Review fixture",
+    payload: `Confirm fixture containing ${sensitive}`, options: ["Approve", "Reject"] } });
+  assert.deepEqual((await f.executor.pollActive()).map(item => item.state), ["blocked"]);
+  const [gate] = f.store.listOpenGates(work.workId);
+  assert.ok(gate?.messageId);
+  assert.equal(f.store.getWork(work.workId)?.status, "blocked");
+  assert.match(gate.redactedPayload, /Confirm fixture containing/);
+  assert.doesNotMatch(JSON.stringify(gate) + JSON.stringify(f.messages), /ghp_onlyForVerticalFixture|private-file/);
+  const card = f.messages.find(message => message.options?.buttons?.length);
+  assert.equal(card?.channelId, channel);
+  assert.match(card.content, /Review fixture/);
+  assert.equal((await f.cli("status")).openGates, 1);
+  assert.equal((await f.cli("gates")).gates[0].gate_id, gate.gateId);
+  const audit = await f.cli("audit");
+  assert.equal(audit.complete, true);
+  assert.equal(audit.works[0].herdr, "live");
+  assert.equal(audit.works[0].work_id, work.workId);
+  const customId = card.options!.buttons![0]!.customId;
+  assert.match((await f.plane.onButton({ customId, userId: outsider, channelId: channel }))!, /无权/);
+  assert.match((await f.plane.onButton({ customId, userId: actor, channelId: channel }))!, /已通过/);
+  await eventually(() => f.store.getWork(work.workId)?.status === "running");
+  assert.equal(f.store.getGate(gate.gateId)?.status, "approved");
+  assert.equal(existsSync(work.receiptPath!), false);
+  assert.match(f.sent.at(-1)!.text, /已通过/);
+
+  f.receipt(work, { status: "completed", summary: `Fixture complete ${sensitive}`, artifacts: ["fixture.md"] });
+  assert.deepEqual((await f.executor.pollActive()).map(item => item.state), ["done"]);
+  assert.deepEqual(await f.executor.pollActive(), []);
+  assert.match(f.messages.at(-1)!.content, /Fixture complete/);
+  await inbound("4", actor, "What happened?");
+  assert.match(f.model.history.at(-1)!, /\[控制面观察\].*Review fixture.*\[控制面观察\].*Fixture complete/);
+  assert.doesNotMatch(JSON.stringify(f.messages) + f.model.history.at(-1), /ghp_onlyForVerticalFixture|private-file/);
+  assert.equal((await f.cli("works")).works[0].status, "done");
+  assert.equal((await f.cli("status")).activeWorks, 0);
+  assert.deepEqual((await f.cli("frictions")).frictions, []);
+  const health = await f.cli("health");
+  assert.equal(health.ok, true);
+  assert.equal(health.snapshot.worksCount, 0);
+  const status = await fetch(`${f.baseUrl}/api/status`);
+  assert.deepEqual(await status.json(), health.snapshot);
+});
+
+test("vertical B: restart preserves terminal state and handoff, dead workers use diagnostic fallback only", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  const done = await f.start("Fixture completes");
+  f.receipt(done, { status: "completed", summary: "Finished" });
+  await f.executor.pollActive();
+  const initialCalls = f.commands.length;
+  await f.restart();
+  assert.deepEqual(await f.executor.pollActive(), []);
+  assert.equal(f.commands.length, initialCalls);
+  const initialSends = f.sent.length;
+  f.comment(repoName, 1, `Late follow-up for ${done.workId}`);
+  await f.consume();
+  assert.equal(f.store.getWork(done.workId)?.status, "done");
+  assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM event_cursors WHERE source = 'github'").get()?.n, 1);
+  assert.equal(f.sent.length, initialSends);
+  assert.deepEqual(await f.executor.pollActive(), []);
+
+  const handed = await f.start("Fixture requires takeover");
+  assert.match(await f.command("stop", `${handed.workId} handoff`), /committed_terminal/);
+  assert.equal(f.store.getWork(handed.workId)?.status, "handed_off");
+  assert.equal(f.store.listFrictions({ workId: handed.workId })[0]?.kind, "forced_handoff");
+  assert.equal(f.terminals.get(handed.herdrAddress!)?.state, "live");
+  assert.equal(git(handed.worktreePath!, "branch", "--show-current"), handed.branchName);
+  assert.deepEqual(f.cleared, []);
+  assert.ok(!f.commands.includes("kill") && !f.commands.includes("rm"));
+
+  const dead = await f.start("Fixture worker exits early");
+  writeFileSync(dead.sessionPath!, JSON.stringify({ message: { role: "assistant", content: `Claimed completion ${sensitive}` } }) + "\n");
+  assert.equal((await f.executor.pollActive())[0]?.state, "running", "session text alone cannot settle a live worker");
+  f.terminals.get(dead.herdrAddress!)!.state = "finished";
+  assert.equal((await f.executor.pollActive())[0]?.state, "failed");
+  assert.equal(f.store.getWork(dead.workId)?.errorReason, "herdr_dead");
+  const [friction] = f.store.listFrictions({ workId: dead.workId, kind: "herdr_dead" });
+  assert.match(friction!.detailsJson!, /Claimed completion/);
+  assert.doesNotMatch(friction!.detailsJson!, /ghp_onlyForVerticalFixture|private-file/);
+  assert.deepEqual(await f.executor.pollActive(), []);
+});
+
+test("vertical C: hot-reload adds a repo and live Discord and GitHub routing, and rejects invalid configuration atomically", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  assert.match(await f.command("start", "Before reload", designChannel), /没有唯一绑定/);
+  f.addDesign();
+  assert.match(await f.command("reload", ""), /已重载配置/);
+  const valid = f.policy.current();
+  assert.equal(valid.repos.get(designName)?.source, "workflow+registry");
+  const work = await f.start("Design repository work", designChannel);
+  assert.equal(work.repo, designName);
+  f.comment(designName, 1, `Design update for ${work.workId}`);
+  await f.consume();
+  await eventually(() => f.sent.length === 2);
+  assert.equal(f.sent[1]?.address, work.herdrAddress);
+  assert.equal(f.messages.at(-1)?.channelId, designChannel);
+  assert.match(f.messages.at(-1)!.content, /Design update/);
+
+  writeJson(f.policyPath, { repos: { invalid: { path: `relative ${sensitive}` } } });
+  const denial = await f.command("reload", "");
+  assert.match(denial, /沿用上一次有效配置/);
+  assert.doesNotMatch(denial, /ghp_onlyForVerticalFixture|private-file/);
+  assert.equal(f.policy.current(), valid);
+  f.comment(designName, 2, `Design still routed for ${work.workId}`);
+  await f.consume();
+  await eventually(() => f.sent.length === 3);
+  assert.match(f.sent[2]!.text, /Design still routed/);
+});
+
+test("vertical D: Watchdog redacts and deduplicates alerts and GitHub 403/429 defer Relay processing", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  const work = await f.start("Observe stalled work");
+  f.store.recordEffect({ effectId: "fixture-unknown", workId: work.workId, kind: `fixture ${sensitive}` });
+  f.store.markEffectUnknown("fixture-unknown");
+  f.advance(61 * 60_000);
+  assert.deepEqual((await f.tick()).map(item => item.kind).sort(), ["unknown_effect", "work_timeout"]);
+  assert.deepEqual(await f.tick(), []);
+  assert.deepEqual(f.store.listFrictions().map(item => item.kind).sort(), ["unknown_effect", "work_timeout"]);
+  const alerts = f.messages.filter(message => message.content.includes("控制面巡检"));
+  assert.deepEqual(alerts.map(message => message.channelId), [channel, channel]);
+  assert.doesNotMatch(JSON.stringify(alerts), /ghp_onlyForVerticalFixture|private-file/);
+  assert.equal(f.store.getWork(work.workId)?.status, "running");
+
+  for (const status of [403, 429] as const) {
+    f.limited = status;
+    f.comment(repoName, status, `GitHub resumed ${work.workId}`);
+    await f.consume();
+    const requests = f.httpRequests.length;
+    const sends = f.sent.length;
+    f.limited = undefined;
+    await f.consume();
+    assert.equal(f.httpRequests.length, requests);
+    assert.equal(f.sent.length, sends);
+    f.advance(61_000);
+    await f.consume();
+    await eventually(() => f.sent.length === sends + 1);
+    assert.match(f.sent.at(-1)!.text, /GitHub resumed/);
+  }
+});
+
+test("vertical D: a populated v1 and v2 ledger migrates twice and keeps the cursor and v2 work", context => {
+  const stateDir = mkdtempSync(join(tmpdir(), "thin-vertical-upgrade-"));
+  context.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const path = join(stateDir, "events.sqlite3");
+  populatePreV2Events(path);
+  {
+    using db = new DatabaseSync(path);
+    db.exec(`CREATE TABLE v2_work_index (work_id TEXT PRIMARY KEY, repository TEXT NOT NULL, target TEXT,
+      discord_scope_id TEXT NOT NULL, disposition TEXT) STRICT;
+      INSERT INTO v2_work_index VALUES ('w_legacy', 'fixture/alpha', 'issue#7', '20001', 'handed_off');`);
+  }
+  for (const attempt of [1, 2]) {
+    const store = new ControlStore(stateDir);
+    try {
+      assert.deepEqual(store.db.prepare("PRAGMA foreign_key_check").all(), [], `open ${attempt}`);
+      assert.equal(store.getWork("w_legacy")?.status, "handed_off");
+      assert.equal(store.getWork("w_legacy")?.channelId, channel);
+      assert.deepEqual(JSON.parse(store.getLatestCursor("fixture")!.cursorValue), { persisted: 7, acknowledged: 5 });
+      assert.equal(store.db.prepare("SELECT name FROM sqlite_schema WHERE name = 'transactions'").get(), undefined);
+    } finally { store.close(); }
+  }
+});

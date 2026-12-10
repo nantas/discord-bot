@@ -1,5 +1,10 @@
+import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+
+export function herdrTerminalName(workId: string): string {
+  return `bot-${createHash("sha256").update(workId, "utf8").digest("hex").slice(0, 16)}`;
+}
 
 export type LocalTerminalAddress = string & { readonly __localTerminalAddress: unique symbol };
 export const isLocalTerminalAddress = (address: unknown): address is LocalTerminalAddress =>

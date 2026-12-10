@@ -81,23 +81,13 @@ test("the test registration guard names a missing path and accepts explicitly re
   assert.deepEqual(checkTestRegistration(paths, manifest('node --test root.test.ts "./scripts/new.test.ts"')), []);
 });
 
-test("historical deploy tests may live in test:legacy-deploy while active tests may not", () => {
-  const manifest = (scripts: Record<string, string>) => JSON.stringify({ scripts });
-  const legacy = "node --test deploy/deploy.test.ts";
-  assert.deepEqual(checkTestRegistration(["deploy/deploy.test.ts"], manifest({ "test:legacy-deploy": legacy })), []);
-  assert.deepEqual(checkTestRegistration(["deploy/deploy.test.ts"], manifest({ test: "node --test" })),
-    ['deploy/deploy.test.ts: Register this file in package.json scripts.test or scripts["test:legacy-deploy"].']);
-  assert.deepEqual(checkTestRegistration(["e2e_verify.test.ts"], manifest({ "test:legacy-deploy": "node --test e2e_verify.test.ts" })),
-    ["e2e_verify.test.ts: Register this file in package.json scripts.test."]);
-  for (const script of ["test", "test:legacy-deploy"] as const) {
-    for (const command of [
-      "node --test --test-name-pattern never-matches deploy/deploy.test.ts",
-      "node --test > deploy/deploy.test.ts",
-    ]) {
-      assert.deepEqual(checkTestRegistration(["deploy/deploy.test.ts"], manifest({ [script]: command })),
-        ['deploy/deploy.test.ts: Register this file in package.json scripts.test or scripts["test:legacy-deploy"].'], command);
-    }
+test("the test registration guard requires an unfiltered default test command", () => {
+  const paths = ["vertical_e2e.test.ts"];
+  const expected = ["vertical_e2e.test.ts: Register this file in package.json scripts.test."];
+  for (const test of ["node --test", "node --test --test-name-pattern never-matches vertical_e2e.test.ts", "node --test > vertical_e2e.test.ts"]) {
+    assert.deepEqual(checkTestRegistration(paths, JSON.stringify({ scripts: { test } })), expected, test);
   }
+  assert.deepEqual(checkTestRegistration(paths, JSON.stringify({ scripts: { other: "node --test vertical_e2e.test.ts" } })), expected);
 });
 
 test("the test registration guard ignores script comments and rejects shell control operators", () => {
@@ -265,11 +255,12 @@ async function health() {
 }
 const shaPattern = /^[0-9a-f]{40}$/;
 const commands = { 'live-review': liveReview, 'live-consult': liveConsult,
-  'live-exec': liveExec, 'live-issue-create': liveIssueCreate, rollout };
+  'live-exec': liveExec, 'live-issue-create': liveIssueCreate, audit, observe, rollout };
 const targetFlags = { 'target-repo': 'value', 'target-ref': 'value' };
 const liveFlags = { model: 'value', ...targetFlags };
 const flags = { 'live-review': liveFlags, 'live-consult': liveFlags, 'live-exec': liveFlags,
-  'live-issue-create': { ...liveFlags, decision: 'value' }, rollout: { 'expected-sha': 'value' } };
+  'live-issue-create': { ...liveFlags, decision: 'value' }, audit: { 'state-dir': 'value' }, observe: { 'state-dir': 'value' },
+  rollout: { 'expected-sha': 'value' } };
 async function rollout({ rollback = false, sha, expectedSha, expectedTargetSha } = {}) {
   ${shaAlias};
   requireThat(${rolloutGuard}, 'missing --expected-sha');
@@ -302,6 +293,8 @@ test("the E2E gate guard rejects registration, flags, rollout and health contrac
     ["missing model flag", e2eCli, cli.replace("model: 'value', ", ""), /live-review must accept --model/],
     ["missing target repo flag", e2eCli, cli.replace("'target-repo': 'value', ", ""), /live-exec must accept --target-repo/],
     ["non-value flag on a single command", e2eCli, cli.replace("...liveFlags, decision", "...liveFlags, 'target-ref': true, decision"), /live-issue-create must accept --target-ref/],
+    ["missing audit ledger flag", e2eCli, cli.replace("audit: { 'state-dir': 'value' }", "audit: {}"), /audit must accept --state-dir/],
+    ["missing observe handler", e2eCli, cli.replace("audit, observe, rollout", "audit, rollout"), /observe must accept --state-dir/],
     ["missing rollout flag", e2eCli, cli.replace("{ 'expected-sha': 'value' }", "{}"), /rollout must require a 40-hex --expected-sha/],
     ["rollout guard weakened", e2eCli, cli.replace("rollback || typeof expectedSha", "rollback || !expectedSha || typeof expectedSha"), /rollout must require a 40-hex --expected-sha/],
     ["rollout guard skips previews", e2eCli, cli.replace("  requireThat(", "  if (apply) requireThat("), /rollout must require a 40-hex --expected-sha/],

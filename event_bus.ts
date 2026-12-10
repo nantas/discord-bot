@@ -15,7 +15,7 @@ export type EventBusPorts = {
   /** Live configuration: a getter is read on every use; a fixed map is accepted for fixtures. */
   v2Workflows?: ReadonlyMap<string, WorkflowV2 & { configRevision: string }> | (() => ReadonlyMap<string, WorkflowV2 & { configRevision: string }>);
   readObjectV2?: (ref: ObjectRef, workflow: WorkflowV2, signal?: AbortSignal) => Promise<ObjectState>;
-  routeV2?: (intent: V2RouteDecision & { pointer: EventPointer; workflow: WorkflowV2; state?: ObjectState }, signal?: AbortSignal) => Promise<void>;
+  routeV2?: (intent: V2RouteDecision & { pointer: EventPointer; workflow: WorkflowV2; state?: ObjectState; commentBody?: string }, signal?: AbortSignal) => Promise<void>;
   readRecentObjects?: ReadRecentGitHubObjects;
   pullRequestActivity?: PullRequestActivityReaders & { isSelfAuthor: (author: GitHubAuthor) => boolean };
   /** Routine news for the control plane to broadcast; it adds the repository and applies its own redaction gate. */
@@ -414,7 +414,8 @@ export class EventBus {
               if (decision.route === "notice" && this.ports.enqueueAnnouncement) {
                 this.ports.enqueueAnnouncement(v2Workflow, this.issueCommentAnnouncement(pointer, ref, state, comment));
               } else {
-                await this.ports.routeV2({ ...decision, pointer: { ...pointer, actor: comment.author.login }, workflow: v2Workflow, state }, signal);
+                await this.ports.routeV2({ ...decision, pointer: { ...pointer, actor: comment.author.login }, workflow: v2Workflow, state,
+                  commentBody: comment.body ? redactSecretText(comment.body, this.ports.secrets?.() ?? []) : undefined }, signal);
               }
             }
           } else {
@@ -504,13 +505,15 @@ const eventTypes: Record<string, GitHubEvent["type"]> = { issues: "IssuesEvent",
 
 /** A routed (non-broadcast) GitHub occurrence as the control plane sees it: untrusted text plus its workflow routing. */
 export function routedEvent(pointer: EventPointer, workflow: Pick<Workflow, "repository">, state: ObjectState | undefined, eventKey: string,
-  route: V2RouteDecision["route"], actor?: GitHubAuthor): GitHubEvent & { route: V2RouteDecision["route"] } {
+  route: V2RouteDecision["route"], commentBody?: string): GitHubEvent & { route: V2RouteDecision["route"] } {
   const number = "number" in pointer.object ? pointer.object.number : undefined;
   const repository = workflow.repository.toLowerCase();
   return {
     id: eventKey, type: eventTypes[pointer.event] ?? "IssuesEvent", repository, route,
     url: number === undefined ? `https://github.com/${repository}` : `https://github.com/${repository}/${pointer.object.kind === "pull_request" ? "pull" : "issues"}/${number}`,
-    at: pointer.receivedAt, actor: actor?.login ?? pointer.actor, action: pointer.action ?? "received", number, title: state?.title ?? undefined,
+    at: pointer.receivedAt, actor: pointer.actor, action: pointer.action ?? "received", number, title: state?.title ?? undefined,
+    commentBody, commentTarget: pointer.event === "issue_comment" && (pointer.object.kind === "issue" || pointer.object.kind === "pull_request")
+      ? pointer.object.kind : undefined,
     merged: state?.kind === "pull_request" ? state.merged : undefined,
   };
 }

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ControlStore, FrictionKind, GateRecord, WorkRecord, WorkStatus } from "./control_store.ts";
-import { isLocalTerminalAddress, listLocalHerdrInventory, type LocalInventoryResult, type LocalTerminal, type LocalTerminalAddress } from "./herdr_inventory.ts";
+import { herdrTerminalName, isLocalTerminalAddress, listLocalHerdrInventory, type LocalInventoryResult, type LocalTerminal, type LocalTerminalAddress } from "./herdr_inventory.ts";
 import { gitWorktrees, type WorktreeCleanupResult } from "./durable_worktree.ts";
 import type { PolicyProvider, RepoPolicy } from "./policy_provider.ts";
 import { isTerminalWorkStatus } from "./control_store.ts";
@@ -200,9 +200,7 @@ function canonicalDirectory(path: string) {
   try { return join(realpathSync.native(dirname(absolute)), basename(absolute)); } catch { return absolute; }
 }
 
-export function herdrTerminalName(workId: string): string {
-  return `bot-${createHash("sha256").update(workId, "utf8").digest("hex").slice(0, 16)}`;
-}
+export { herdrTerminalName } from "./herdr_inventory.ts";
 
 interface LaunchMeta { sendState: "pending" | "unknown" | "sent" }
 const launchKey = (workId: string) => `launch:${workId}`;

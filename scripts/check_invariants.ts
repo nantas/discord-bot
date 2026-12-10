@@ -107,14 +107,8 @@ export function parseNodeTestFiles(script: unknown): Set<string> {
 export function checkTestRegistration(paths: readonly string[], packageJson: string): string[] {
   const scripts = (JSON.parse(packageJson).scripts ?? {}) as Record<string, unknown>;
   const active = parseNodeTestFiles(scripts.test);
-  const legacy = parseNodeTestFiles(scripts["test:legacy-deploy"]);
-  return paths.filter(path => testExtension.test(path)).flatMap(path => {
-    if (path.startsWith("deploy/")) {
-      return active.has(path) || legacy.has(path) ? [] :
-        [`${path}: Register this file in package.json scripts.test or scripts["test:legacy-deploy"].`];
-    }
-    return active.has(path) ? [] : [`${path}: Register this file in package.json scripts.test.`];
-  });
+  return paths.filter(path => testExtension.test(path) && !active.has(path))
+    .map(path => `${path}: Register this file in package.json scripts.test.`);
 }
 
 const e2eCli = ".agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
@@ -406,6 +400,12 @@ export function checkE2eVerifyGates(repoRoot: string): string[] {
         if (!value || !ts.isStringLiteral(value) || value.text !== "value") {
           errors.push(`${e2eCli}: ${command} must accept --${flag} as a value flag.`);
         }
+      }
+    }
+    for (const name of ["audit", "observe"]) {
+      const stateDir = objectProperties(flags?.get(name), bindings)?.get("state-dir");
+      if (commands?.get(name)?.getText() !== name || !stateDir || !ts.isStringLiteral(stateDir) || stateDir.text !== "value") {
+        errors.push(`${e2eCli}: ${name} must accept --state-dir as a value flag.`);
       }
     }
     const expectedSha = objectProperties(flags?.get("rollout"), bindings)?.get("expected-sha");

@@ -1,82 +1,55 @@
 ---
 name: discord-bot-domain
-description: Discord Bot 仓库的任务绑定、权限门禁和验收入口。按任务查阅本机 Durable Agent 运维、Web 控制台、ECS relay 或工作仓接入验收。
+description: Discord Bot 多仓控制面的任务绑定、权限门禁、本机运行、Relay 运维和工作仓接入验收。
 ---
 
 # Discord Bot 领域包
 
 ## Task Binding
 
-按仓库阅读顺序核对关联 Issue、负责人、依赖和验收判据。只读调查、独立审查和无需单独跟踪的仓内文档整理可标为 `未建单`，记录理由。Lead 在写入任务的 D7 `Scope` 中记录 `Task Anchor`，包含 Issue 或免绑定理由、分支、工作树、基线 SHA、权威文档和就绪证据。 [新会话阅读顺序](../../../AGENTS.md#新会话阅读顺序) · [治理规则](../../../AGENTS.md#治理规则)
+Lead 在工作单元记录关联 Issue、分支、工作树、基线 SHA、依赖与验收证据。只读调查、独立审查及无需单独跟踪的文档整理可记录未建单原因。 [仓库协作约定](../../../AGENTS.md)
 
 ## Domain Gates
 
-| 类别 | 触发 | 记录 |
-| --- | --- | --- |
-| A 类 | 只读巡检、对账和调查 | 目标实例或对象、实际读操作和脱敏证据 |
-| C 类 | 本地验证与独立复审通过后的工作分支推送和 PR 创建 | 按宿主许可执行。PR 附目标分支、提交 SHA、验证和审查证据 |
-| D 类 | 合并 PR、跨仓写入、创建或回写 Issue | 在 `D-Gate Queue` 记录有权人的明确授权、目标和拟写入内容 |
-| E 类 | 真实环境部署、启停、重启、迁移、运行资源回收、正式凭据或配置变更、触发真实测试事件 | 记录有权人的逐项授权、目标实例、范围、预期结果和脱敏证据。已验证合入的任务按仓库本地收尾规则执行 |
-| F 类 | 协议、权限、架构、固定护栏变更或缺少权威验收判据 | 在 `F-Arbitration` 记录待裁定项和证据。按仓库治理规则同步决策 |
+| 类别 | 操作 |
+| --- | --- |
+| A | 只读巡检、对账和调查。记录目标、读取方式和脱敏结果。 |
+| C | 在本地验证与独立审查后推送工作分支、创建 PR。附目标分支、提交 SHA、验证与审查记录。 |
+| D | 合并 PR、跨仓写入、创建或回写 Issue。记录明确授权、目标和拟写入内容。 |
+| E | 真实环境部署、启停、重启、迁移、资源回收、正式凭据或配置变更、真实测试事件。记录逐项授权、目标实例、范围与结果。 |
+| F | 协议、权限、架构、固定护栏或缺少权威验收依据。记录待裁定问题与证据，并按仓库约定同步裁决。 |
 
-[仓库治理规则](../../../AGENTS.md#治理规则) · [合入后本地收尾](../../../AGENTS.md#合入后本地收尾)
+[治理规则](../../../AGENTS.md#治理规则) · [已合入任务的本地收尾](../../../AGENTS.md#合入后本地收尾)
 
 ## Verification
 
-### L1–L4 验证金字塔
-
-在仓库根目录执行检查。判据取自架构文档和关联 Issue。记录实际命令、退出码及脱敏关键输出。各层通过各自的验收判据。 [测试入口](../../../package.json) · [Issue #77](https://github.com/nantas/discord-bot/issues/77)
-
-| 层级 | 必须取得的证据 |
+| 层级 | 执行与证据 |
 | --- | --- |
-| L1 确定性本地门禁 | `npm run typecheck && npm run check && npm test`。`npm run check` 核对 Herdr 清单来源、测试登记、生产依赖图、E2E 门禁及文档相对链接。 |
-| L2 真实 `pi` 接入验证 | 运行 `e2e-verify.mjs preflight`，再按改动运行 `live-review`、`live-consult`、`live-exec` 或 `live-issue-create`。用 `--target-repo <path>` 和 `--target-ref <ref>` 选仓与提交。记录目标 SHA、模型、Pi CLI 探针和 Pi Durable 工作证据。 [执行命令](playbooks/e2e-onboarding-verify.md) |
-| L4 受控上线与强对账 | 非回滚发布必须传 `rollout --expected-sha <sha>`，获 E 类授权后以同一完整 SHA 加 `--apply`。运行 `health` 与 `audit`，核对新 PID 和实际发布 SHA。用 `observe --expect-* --strict` 按源消息对账审批、副作用和呈现，期望链缺失、频道漂移或运行器异常退出均返回非零。 [受控上线](playbooks/durable-agent-ops.md#受控上线与服务重启) · [强对账命令](playbooks/e2e-onboarding-verify.md#验收证据与合入后收尾) |
-
-**禁止并发执行多个 `live-*` 场景。** 每条命令须在前台执行并退出后再启动下一条，本机排他 PID 锁会阻断并发。测试可传 `--model magpie/group/workhorse`，覆盖本次测试的模型选择，避免占满 `group/leader` 并发。生产默认模型仍由 `config/control-plane.json` 配置。
+| L1 本地门禁 | Node.js 24 下运行 `npm run typecheck && npm run check && npm test`。验证登记、Herdr 清单来源、生产依赖与发布入口。`vertical_e2e.test.ts` 运行生产装配和真实 SQLite，使用合成网络、进程端口。 |
+| L2 真实 Pi 接入 | `e2e-verify.mjs preflight --workflow <alias> --target-repo <path> --target-ref <ref>`，然后在获准的实例上逐条用真实 Herdr Pi 派发和对账，记录目标 SHA、模型、`workId` 及脱敏结果。旧 `live-*` CLI 运行器已退役。 |
+| L4 受控发布 | 非回滚发布须先运行 `rollout --expected-sha <sha>`，获得 E 类授权后以同一完整 SHA 加 `--apply`。执行 `health`、`audit --state-dir <dir>` 及带预期的 `observe --state-dir <dir> --strict`。核对新 PID、发布 SHA 和工作证据。 |
 
 ### 按改动路由的验证矩阵
 
-改动命中多行时，执行各行要求的全部层级。仓库的 L1 检查适用于每个 PR。
-
-| 改动路径或交付动作 | 必跑门禁 |
+| 改动范围 | 证据 |
 | --- | --- |
-| `prompts/*.md`、`native_config.ts`、`discord_dialogue.ts`、`project_agent.ts`、`semantic_tool_host.ts`、`config/workflows/*.json` | L1 + 对应的 L2 真实 `pi` 场景。 |
-| `event_bus.ts`、`durable_store.ts`、`event_store.ts` | L1 + 受影响工作流的 L2/L3 场景。 |
-| SQLite 迁移、健康探针 `health_contract.ts`、LaunchAgent 恢复或发布验证 | L1 合并前升级彩排由 `npm test` 运行。在临时目录升级旧版事件库和 Pi Durable 库，核对 `0600` 备份、外键完整性，以及替换 PID 保留上次退出码时真实 HTTP `/health` 上的 `health`、`audit` 和 `observe`。 |
-| 部署、运维脚本变更或准备交付真人测试 | L4 `rollout --expected-sha <sha>`、`health`、`audit` 和带预期的强对账 `observe`。 |
+| 所有 PR | L1。 |
+| 提示词、模型工具、`PolicyProvider`、`ControlPlane`、`HerdrExecutor`、EventBus 或工作流 | L1 与受影响工作流的 L2。执行真实场景前确认目标仓基线。 |
+| SQLite 迁移、健康协议和 LaunchAgent 恢复 | L1 覆盖历史库升级、真实回环健康和替换 PID。 |
+| 生产发布、运维脚本的实机验证或准备交付真人测试 | 按改动完成适用的 L2 和 L4，先取得目标实例授权。 |
 
-### PR 门禁与验证技能维护
-
-PR 描述列明命中的层级、实际执行的命令、目标仓基线 SHA 和实测结果。上线与审查按下列条件验收，并定期抽检已合入 PR 的实跑证据。
-
-- `NoHumanTestWithoutRealE2E`。交付真人测试前，取得改动命中的真实端到端证据。
-- `NoCrossRepoDriftAtHumanTest`。核对待验收的目标仓 SHA 与 L2 记录一致。目标仓基线推进后，重新运行受影响的契约及真实 `pi` 场景。
-- `RolloutPinnedToApprovedSha`。计划、发布和上线健康证据使用同一个获批完整 SHA。
-
-### 定向回归
-
-| 改动范围 | 定向验收 |
-| --- | --- |
-| Durable Agent、Discord Bot、事件总线、事务与 SQLite | `node --test --test-timeout=10000 native_runtime.test.ts event_bus.test.ts durable_store.test.ts`。按变更核对路由、去重、恢复、审批或旧库升级 |
-| Relay 入队与消费 | `node --test --test-timeout=10000 relay/relay.test.ts`。按变更核对验签、持久入队、去重、拉取或 ACK |
-| 接入与运维 CLI | `node --test --test-timeout=10000 e2e_verify.test.ts`。实机只读操作见[日常巡检](playbooks/durable-agent-ops.md#日常只读巡检) |
-| `prompts/*.md` | 用自造输入运行受影响的提示词，核对任务、风格和输出格式 |
-| Discord 出站文案、`human_text_guard.ts` 或卡片渲染 | `node --test --test-timeout=10000 human_text_guard.test.ts human_gate.test.ts`，并按 [离线双轨评测](playbooks/human-copy-eval.md) 复测合成样本 |
-| 文档与技能 | `npm run check` 检查相对链接的目标文件。核对 frontmatter、标题锚点和任务路由。 |
-
-[Node.js 与测试要求](../../../AGENTS.md#治理规则)
+PR 记录命中层级、实际命令、被测目标 SHA、退出码和结果。真实场景逐条前台执行，在上一条结束后启动下一条。真人验收前应取得适用的真实端到端证据。 [接入与发版验收](playbooks/e2e-onboarding-verify.md)
 
 ## Playbook routing
 
-| 任务触发 | 入口 |
+| 任务 | 入口 |
 | --- | --- |
-| 本机 LaunchAgent 上线或重启、日常巡检、Herdr 对账、SQLite 账本或恢复 | [本机 Durable Agent 运维](playbooks/durable-agent-ops.md) |
-| ECS relay 部署、Caddy、健康容量或消费游标 | [Relay 运维与验证](playbooks/relay-ops-and-verify.md) |
-| 新工作仓接入、协议更新或发版后的 Discord 派发验收 | [工作仓接入与发版验收](playbooks/e2e-onboarding-verify.md) |
-| Discord 出站文案的人类可读性验收（零上下文读者测试 + D1–D6 评分） | [面向人类文案的离线双轨评测](playbooks/human-copy-eval.md) |
+| 运行状态、Herdr、SQLite、受控发布 | [本机 Durable Agent 运维](playbooks/durable-agent-ops.md) |
+| ECS Relay、Caddy、容量和消费游标 | [Relay 运维与验证](playbooks/relay-ops-and-verify.md) |
+| 新工作仓接入、发布或工作流验收 | [工作仓接入与发版验收](playbooks/e2e-onboarding-verify.md) |
+| Discord 消息、门禁及摘要的可读性验证 | [面向人类文案的离线评测](playbooks/human-copy-eval.md) |
 
 ## Redlines
 
-- 测试、示例和联调用自造数据。禁止代理读取或输出 `settings*.json`、私有实例配置、LaunchAgent 环境值、真实凭据、令牌（含 PAT）和会话 Cookie。事故诊断可在本机只读检查 `worker-sessions/` 下的 JSONL，仅提取脱敏后的模型、工具和回调轨迹。禁止把原始 transcript 或密钥写入 Git、Issue、PR 或日志。 [会话排障](playbooks/durable-agent-ops.md#审查运行器会话排障)
-- 生产 relay 的 `GET /v1/events` 和 `POST /v1/ack` 只由配置好的消费者调用。 [消费与游标对账](playbooks/relay-ops-and-verify.md#消费与游标对账)
+- 测试与联调用自造数据。禁止代理读取或输出 `settings*.json`、真实凭据、令牌、会话 Cookie 和 LaunchAgent 环境值。诊断工单只提交脱敏事实。Worker 会话文件由执行器在无回执且异常退出时用于故障兜底。
+- 生产 Relay 的 `GET /v1/events` 和 `POST /v1/ack` 仅由配置好的消费者调用。 [消费与游标对账](playbooks/relay-ops-and-verify.md#消费与游标对账)

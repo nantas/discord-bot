@@ -216,7 +216,8 @@ async function appRequest(fetcher: typeof fetch, app: App, path: string, signal:
 }
 
 export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal, fetcher: typeof fetch = fetch,
-  observeReadCredential?: (value: string) => void, options: { now?: () => number; cooldownStore?: GitHubCooldownStore } = {}) {
+  observeReadCredential?: (value: string) => void, options: { now?: () => number; cooldownStore?: GitHubCooldownStore;
+    allowReadRepository?: (repo: string) => boolean; excludedAuthors?: () => readonly string[] } = {}) {
   const now = options.now ?? Date.now;
   let cooldownStore = options.cooldownStore;
   const cooldowns = new Map<number, GitHubCooldownState>();
@@ -328,6 +329,42 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
   }
 
   const repositories = new Set([...config.workflows.keys(), ...(config.v2Workflows?.keys() ?? [])]);
+  const configuredRepos = new Set([...repositories].map(repo => repo.toLowerCase()));
+  const allowReadRepository = options.allowReadRepository ?? (repo => configuredRepos.has(repo));
+  const verifying = new Map<string, Promise<void>>();
+
+  async function verifyRepository(repo: string, writeApp?: App) {
+    const verifyInstallation = async (app: App) => {
+      let kind: FailureKind = "permanent";
+      try {
+        const installation = await appRequest(fetcher, app, `/repos/${repo}/installation`, signal, undefined, (r, b) => recordAppRateLimit(0, r, b), now);
+        if (installation?.app_id === app.id && isId(installation.id) && installation.suspended_at === null) {
+          return { id: installation.id, app, repository: repo };
+        }
+      } catch (error) {
+        if (error instanceof ClassifiedGitHubError) kind = error.kind;
+      }
+      throw new ClassifiedGitHubError("GitHub App 未在配置仓库中有效安装", kind);
+    };
+    const [executionInstallation, reviewInstallation] = await Promise.all([executionApp, reviewApp].map(verifyInstallation));
+    if (executionInstallation.id === reviewInstallation.id) {
+      throw new ClassifiedGitHubError("执行与审查的 GitHub App 安装必须相互独立", "permanent");
+    }
+    installations.set(repo.toLowerCase(), executionInstallation);
+    if (writeApp) writeInstallations.set(repo, writeApp === executionApp ? executionInstallation :
+      writeApp === reviewApp ? reviewInstallation : await verifyInstallation(writeApp));
+  }
+
+  async function ensureRepository(repo: string) {
+    if (installations.has(repo)) return;
+    let pending = verifying.get(repo);
+    if (!pending) {
+      pending = verifyRepository(repo).finally(() => verifying.delete(repo));
+      verifying.set(repo, pending);
+    }
+    await pending;
+  }
+
   let initialized = false;
   let permanentInitError: Error | undefined;
   let initializing: Promise<void> | undefined;
@@ -357,25 +394,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
           const workflow = config.v2Workflows?.get(repo);
           const writeApp = workflow && apps.get(config.instance.githubApps[workflow.serviceIdentity.githubApp]?.ghProfile ?? "");
           if (workflow && !writeApp) throw new ClassifiedGitHubError("GitHub 写入 App 未登记", "permanent");
-          const verifyInstallation = async (app: App) => {
-            let kind: FailureKind = "permanent";
-            try {
-              const installation = await appRequest(fetcher, app, `/repos/${repo}/installation`, signal, undefined, (r, b) => recordAppRateLimit(0, r, b), now);
-              if (installation?.app_id === app.id && isId(installation.id) && installation.suspended_at === null) {
-                return { id: installation.id, app, repository: repo };
-              }
-            } catch (error) {
-              if (error instanceof ClassifiedGitHubError) kind = error.kind;
-            }
-            throw new ClassifiedGitHubError("GitHub App 未在配置仓库中有效安装", kind);
-          };
-          const [executionInstallation, reviewInstallation] = await Promise.all([executionApp, reviewApp].map(verifyInstallation));
-          if (executionInstallation.id === reviewInstallation.id) {
-            throw new ClassifiedGitHubError("执行与审查的 GitHub App 安装必须相互独立", "permanent");
-          }
-          installations.set(repo.toLowerCase(), executionInstallation);
-          if (writeApp) writeInstallations.set(repo, writeApp === executionApp ? executionInstallation :
-            writeApp === reviewApp ? reviewInstallation : await verifyInstallation(writeApp));
+          await verifyRepository(repo, writeApp);
         }
 
         // Fail startup before Discord can report readiness if the installation lacks read permissions.
@@ -410,8 +429,6 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     await ensureInitialized();
   }
 
-  const configuredRepos = new Set([...repositories].map((repo) => repo.toLowerCase()));
-
   const repositoryURL = (input: Parameters<typeof fetch>[0]) => {
     const url = new URL(input instanceof Request ? input.url : input);
     const match = /^\/repos\/([a-z\d-]+\/[a-z\d_.-]+)(\/.*)?$/i.exec(url.pathname);
@@ -431,6 +448,12 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
       }
       await ensureInitialized();
     }
+    if (!writePermission && !installations.has(repo)) {
+      const deferredUntil = getCooldown(0)?.cooldownUntil ?? 0;
+      if (now() < deferredUntil) return cooldownResponse(deferredUntil, now());
+      await ensureRepository(repo);
+    }
+    if (!writePermission && !allowReadRepository(repo)) throw new Error("GitHub 请求超出已验证的只读仓库范围");
     const installation = (writePermission ? writeInstallations : installations).get(repo);
     if (!installation) throw new Error("GitHub 仓库 App 安装未经验证");
     const activeCooldown = getCooldown(installation.id);
@@ -444,6 +467,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     }
     const { value } = await (writePermission ? mint(installation, writePermission) : (pending ??= mintAndCache(repo, installation)));
     requestSignal?.throwIfAborted();
+    if (!writePermission && !allowReadRepository(repo)) throw new Error("GitHub 请求超出已验证的只读仓库范围");
     const nowAfterToken = now();
     const cooldownAfterToken = getCooldown(installation.id);
     if (cooldownAfterToken && nowAfterToken < cooldownAfterToken.cooldownUntil) {
@@ -474,7 +498,7 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
   const fetchRepository: typeof fetch = async (input, options) => {
     const request = input instanceof Request ? input : undefined;
     const { url, repo } = repositoryURL(input);
-    if (!repo || !configuredRepos.has(repo) || (options?.method ?? request?.method ?? "GET") !== "GET") {
+    if (!repo || !allowReadRepository(repo) || (options?.method ?? request?.method ?? "GET") !== "GET") {
       throw new Error("GitHub 请求超出已验证的只读仓库范围");
     }
     return requestRepository(url, repo, "GET", options, request);
@@ -494,10 +518,13 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     return requestRepository(url, repo, method, options, undefined, permission);
   };
 
+  const matchesVerifiedAuthor = createSelfAuthorMatcher(profiles, apps,
+    options.excludedAuthors ? [] : config.global.discordPresentation.excludeGithubAuthors);
   return Object.assign(fetchRepository, {
     fetchControlledWrite,
     isReviewAuthor: (login: string) => login.toLowerCase() === `${review.slug.toLowerCase()}[bot]`,
-    isSelfAuthor: createSelfAuthorMatcher(profiles, apps, config.global.discordPresentation.excludeGithubAuthors),
+    isSelfAuthor: (author: { login?: string; id?: number | string } | undefined) => matchesVerifiedAuthor(author) || (!!author &&
+      (options.excludedAuthors?.().some(exclusion => exclusion === author.login?.toLowerCase() || exclusion === String(author.id)) ?? false)),
     bindCooldownStore(store: GitHubCooldownStore) {
       cooldownStore = store;
       for (const installation of installations.values()) {

@@ -1,12 +1,10 @@
 # 面向人类文案的离线双轨评测
 
-用于验证 Discord 出站文案是否真的能让人类读者一眼看懂。评测对象是脱敏的合成样本：确定性模板渲染结果、受控叙述段渲染结果，以及它们的合成输入。评测不联网、不推送，也不读取真实信封、私信、凭据或本机配置。
-
-适用时机：改动 `prompts/human-style.md`、`prompts/durable-handoff.md`、`prompts/dialogue.md`、`prompts/announce.md`、`prompts/digest.md`、`human_text_guard.ts`、`durable_discord.ts` 的渲染路径，或调整 `presentHandoff` 与叙述缓存的任何环节。
+用脱敏合成样本验证 Discord 读者能否理解事实、状态与可执行操作。适用于 `control_plane.ts`、`github_templates.ts`、`human_gate.ts` 或 `prompts/control-plane.md` 变更带来的消息变化。
 
 ## 输入样本
 
-样本文件由实现方放在仓库之外，通常是 `~/.pi/agent/hc-runs/<run>/work/golden-samples-rendered.md`。每个样本包含三部分：合成输入、确定性模板输出、受控叙述段输出。样本覆盖全部带 `handoff` 的卡片（完成的只读咨询、阶段交接、Lead 发起的审批卡、Lead 主动等待人工的阻塞卡）、失败咨询、自然窗口提醒、`/inbox`、技术详情分片，以及对话回复、播报、汇总、版本发布四类自由文本。
+样本文件由实现方放在仓库之外，通常是 `~/.pi/agent/hc-runs/<run>/work/golden-samples-rendered.md`。每个样本写明合成输入与真实渲染输出。按改动覆盖涉及的门禁卡、裁决回执、工作汇总、GitHub 通知、Watchdog 告警或对话回复。对需要裁决的样本保留正文与按钮文案。
 
 样本必须用自造数据：虚构仓库、虚构人员、虚构凭据占位符（如 `synthetic-credential`）。出现真实标识、真实链接或真实凭据时，样本作废并重做。
 
@@ -28,9 +26,7 @@
 
 ### 通道 B · D1–D6 评分
 
-Discord 文案以 `prompts/human-style.md` 为准。它在中文正文中优先于 `unslop` 第 19 条。中文使用全角引号“这样”，英文使用直引号。`unslop` 的其他规则照常适用。
-
-按 `prompts/human-style.md` 的六个维度各给 1–7 整数分：
+模型回复风格参见 `prompts/control-plane.md`。按表中六个维度各给 1–7 整数分。
 
 | 维度 | 关注点 |
 | --- | --- |

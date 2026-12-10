@@ -590,6 +590,10 @@ else if (args[0] === 'step') {
           return Response.json([{ issue_field_name: 'stage', data_type: 'single_select', value: 1, single_select_option: { name: 'ready' } }]);
         }
       }
+      if (mode === 'hot-reload' && url.pathname === '/repos/owner/dwbonk-design/issues') {
+        assert.equal(auth, 'Bearer ' + installationToken);
+        return Response.json({ repository: 'owner/dwbonk-design' });
+      }
       if (mode === 'mixed-case' && ['/repos/owner/project/issues', '/repos/owner/project/pulls'].includes(url.pathname.toLowerCase())) {
         assert.equal(auth, 'Bearer ' + installationToken);
         assert.equal(options.method, 'GET');
@@ -647,6 +651,13 @@ else if (args[0] === 'step') {
         return mode === 'denied' && iss === '12' ? new Response(installationToken, { status: 404 })
           : Response.json({ app_id: Number(iss), id: Number(iss) + 100, suspended_at: null });
       }
+      if (mode === 'hot-reload' && url.pathname === '/repos/owner/dwbonk-design/installation') {
+        console.log('fake hot-add installation ' + iss);
+        return Response.json({ app_id: Number(iss), id: Number(iss) + 100, suspended_at: null });
+      }
+      if (mode === 'hot-reload' && url.pathname === '/repos/owner/uninstalled/installation') {
+        return new Response(null, { status: 404 });
+      }
       assert.equal(url.pathname, '/app/installations/111/access_tokens');
       assert.equal(iss, '11');
       assert.equal(options.method, 'POST');
@@ -656,9 +667,14 @@ else if (args[0] === 'step') {
         console.log('fake GitHub issue write token request');
         return Response.json({ token: installationToken + '-write', expires_at: new Date(Date.now() + 3_600_000).toISOString() });
       }
-      assert.deepEqual(requested, { repositories: [mode === 'mixed-case' ? 'Project' : 'project'],
-        permissions: { contents: 'read', issues: 'read', pull_requests: 'read' } });
-      console.log('fake GitHub token request');
+      if (mode === 'hot-reload' && requested.repositories[0] === 'dwbonk-design') {
+        assert.deepEqual(requested, { repositories: ['dwbonk-design'], permissions: { contents: 'read', issues: 'read', pull_requests: 'read' } });
+        console.log('fake hot-add token request');
+      } else {
+        assert.deepEqual(requested, { repositories: [mode === 'mixed-case' ? 'Project' : 'project'],
+          permissions: { contents: 'read', issues: 'read', pull_requests: 'read' } });
+        console.log('fake GitHub token request');
+      }
       if (mode === 'mint-denied') return new Response(installationToken, { status: 422 });
       return Response.json({ token: installationToken, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
     };
@@ -765,6 +781,43 @@ test("native GitHub shares the scoped token across repository casing and mints w
   assertNoCredentials(result.stdout, result.stderr);
   assert.equal(result.status, 0, result.stderr || String(result.error));
   assert.equal(result.stdout.trim(), "fake GitHub token request");
+});
+
+test("GitHub hot-add verifies both installations and shares a scoped token before reading a newly allowed repository", async context => {
+  const f = fixture(context);
+  const { args, options } = await childFixture(f);
+  const source = `
+    import assert from 'node:assert/strict';
+    import { readNativeConfig } from ${JSON.stringify(import.meta.resolve("./native_config.ts"))};
+    import { openNativeGitHub } from ${JSON.stringify(import.meta.resolve("./native_github.ts"))};
+    const config = readNativeConfig(${JSON.stringify(f.path)});
+    const repos = new Set(['owner/project']);
+    const excluded = [];
+    const read = await openNativeGitHub(config, new AbortController().signal, fetch, undefined,
+      { allowReadRepository: repo => repos.has(repo), excludedAuthors: () => excluded });
+    const issues = 'https://api.github.com/repos/owner/dwbonk-design/issues';
+    await assert.rejects(read(issues), /超出已验证的只读仓库范围/);
+    repos.add('owner/dwbonk-design');
+    for (const response of await Promise.all([read(issues), read(issues)])) {
+      assert.deepEqual(await response.json(), { repository: 'owner/dwbonk-design' });
+    }
+    repos.delete('owner/dwbonk-design');
+    await assert.rejects(read(issues), /超出已验证的只读仓库范围/);
+    repos.add('owner/uninstalled');
+    await assert.rejects(read('https://api.github.com/repos/owner/uninstalled/issues'), /未在配置仓库中有效安装/);
+    const author = { login: 'External-Actor', id: 19 };
+    assert.equal(read.isSelfAuthor(author), false);
+    excluded.push('19');
+    assert.equal(read.isSelfAuthor(author), true);
+    excluded.pop();
+    assert.equal(read.isSelfAuthor(author), false);
+  `;
+  const result = spawnSync(process.execPath, [...args.slice(0, 2), "--input-type=module", "-e", source],
+    { ...options("hot-reload"), encoding: "utf8", timeout: 5_000 });
+  assertNoCredentials(result.stdout, result.stderr);
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+  assert.deepEqual(result.stdout.trim().split("\n").sort(), ["fake GitHub token request", "fake hot-add installation 11",
+    "fake hot-add installation 12", "fake hot-add token request"]);
 });
 
 test("the native read port refuses every write and stays inside verified repositories", async context => {

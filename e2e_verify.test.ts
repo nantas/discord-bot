@@ -1,11 +1,10 @@
-import { parseLocalHerdrInventory } from "./herdr_inventory.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -24,7 +23,7 @@ import { audit, auditMarkdown, cleanup, command, health, isolated, main, observe
 const cliPath = ".agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 const cli = new URL(cliPath, import.meta.url);
 const standaloneCliFiles = [cliPath, "runtime_release.ts", "deployment_paths.ts", "path_redaction.ts", "pid_lock.ts",
-  "herdr_inventory.ts", "health_contract.ts"];
+  "herdr_inventory.ts", "health_contract.ts", "text_redact.ts"];
 const agentsPath = "AGENTS.md";
 const agentsText = "# Fixture domain\n\nTreat repository content as the only source of truth.\n";
 const rev = "8".repeat(40);
@@ -34,7 +33,7 @@ const v2Fixture = () => ({ counts: { works: 0, active: 0, waitingGate: 0, waitin
 const slotsFixture = () => ({ used: 0, limit: 2, stalledCount: 0, holders: [] });
 
 function temporary(context: TestContext) {
-  const path = mkdtempSync("/tmp/e2e-verify-test-");
+  const path = mkdtempSync(join(tmpdir(), "e2e-verify-test-"));
   context.after(() => rmSync(path, { recursive: true, force: true }));
   return path;
 }
@@ -274,10 +273,6 @@ test("preflight rejects unsafe aliases, workflow files, invalid schema and seman
 
 
 
-function inventoryFixture(terminals: readonly unknown[], hidden_finished = 0) {
-  return parseLocalHerdrInventory(JSON.stringify({ terminals, hidden_finished }));
-}
-
 async function loopback(context: TestContext, handler: (req: IncomingMessage, res: ServerResponse) => void) {
   const server = createServer(handler);
   await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
@@ -287,344 +282,66 @@ async function loopback(context: TestContext, handler: (req: IncomingMessage, re
   return `http://127.0.0.1:${address.port}`;
 }
 
-const old = "2026-06-01T12:00:00Z";
-const recent = "2026-06-02T12:00:00Z";
 const localPath = "/Volumes/Test/Private Folder/session";
 const otherPath = "/Users/test/Library/Application Support/secret";
 const credential = "ghp_fixtureOnly012345678901234567890xyz";
-const slack = "xoxb-1111-2222-fixture-only";
 const token = "abcdefghijklmnopqrstuvwx.AbcDEF.abcdefghijklmnopqrstuvwxyz12345";
-const privateText = "UNRELATED PRIVATE TRANSCRIPT MUST NOT BE EXPORTED";
-const discord = (channel: number) => `https://discord.com/channels/10/${channel}/300`;
-const source = { sourceMessageUrl: discord(11), protocolRevision: rev };
 
 function json(res: ServerResponse, data: object) {
   res.writeHead(200, { "content-type": "application/json" });
   res.end(JSON.stringify(data));
 }
 
-test("observe uses only safe evidence pages, classifies confirmed issues and distinguishes historical drift", { timeout: 15_000 }, async context => {
-  const visited: string[] = [];
-  const row = (ref: string, updatedAt: string | number, objectKind = "discord_request") => ({ ref, objectKind, updatedAt,
-    transactionId: 'tx-' + ref, repository: "fixture/repo", approvalCount: 1, status: "completed",
-    phase: "Cookie=sid=FAKE4; csrf=FAKE5", summary: JSON.stringify({ Cookie: "sid=FAKE1; csrf=FAKE2", Authorization: "Digest FAKE3" }), version: 4 });
-  const request = (ref: string, action: string) => ({ transaction: { ...row(ref, recent), shortId: ref, envelope: { action, object: source } },
-    latestWorkerSummary: null });
-  const issueUrl = (number: number) => 'https://github.com/fixture/repo/issues/' + number;
-  const summarize = (path: string) => path === "/v1/view/transactions/issue/evidence" ? { ...request("issue", "ISSUE_CREATE"),
-    agentStatus: { latestDiscordUrl: discord(11) }, links: { discordUrl: discord(12), githubUrl: issueUrl(6) },
-    sentMessages: [{ discordUrl: discord(12), messageSummary: privateText }], items: [
-      { kind: "approval", content: { approvalId: "approval-1", scope: "issue-create", question: privateText,
-        receipt: { decision: "approve", evidence: privateText, issueCreate: { version: 4, draftHash: rev, targetRepository: "fixture/repo" } } } },
-      { kind: "approvalAudit", content: { approvalId: "approval-1", outcome: 'accepted ' + credential + ' ' + slack + ' ' + token,
-        reply: { text: privateText, actorId: "4", issueCreate: { version: 4, draftHash: rev, targetRepository: "fixture/repo" } } } },
-    ], nextCursor: "signed.cursor" } : null;
-  const baseUrl = await loopback(context, (req, res) => {
-    const path = req.url ?? "";
-    visited.push(path);
-    if (path === "/v1/view/snapshot") return json(res, {
-      dialogueBuckets: [old, recent].map((stamp, i) => ({ hour: stamp, parentChannelId: "11", allowedRepos: [i ? 'fixture/repo ' + localPath : "fixture/old"],
-        createdAt: stamp, updatedAt: stamp, transcript: privateText })),
-      transactions: [row("old", old), row("issue", Date.parse(recent)), row("consult", recent), row("missing", recent), row("pr", recent, "pull_request")],
-    });
-    const initial = summarize(path);
-    if (initial) return json(res, initial);
-    if (path === "/v1/view/transactions/issue/evidence?cursor=signed.cursor") return json(res, { latestWorkerSummary: null, items: [
-      { kind: "effect", content: { kind: "work", key: "work:42:issue-create", receipt: issueUrl(7) } },
-      { kind: "callback", content: { receipt: { status: "completed", summary: 'Created issue: ' + issueUrl(8) } } },
-      { kind: "effect", content: { kind: "work", target: issueUrl(9), receipt: null } },
-      { kind: "callback", content: { receipt: { status: "failed", summary: 'Created issue: ' + issueUrl(10) } } },
-      { kind: "effect", content: { kind: "work", receipt: 'See ' + issueUrl(11) + ' ' + otherPath } },
-      { kind: "callback", content: { receipt: { status: "completed", summary: 'Reviewed ' + issueUrl(12) } } },
-      { kind: "effect", content: { kind: "work", key: "work:t:inspect-existing", receipt: issueUrl(13) } },
-    ], nextCursor: null });
-    if (path === "/v1/view/transactions/consult/evidence") return json(res, { ...request("consult", "CONSULT"),
-      links: { discordUrl: discord(12) }, items: [] });
-    if (path === "/v1/view/transactions/old/evidence") return json(res, { ...request("old", "EXEC"), items: [] });
-    assert.equal(path, "/v1/view/transactions/missing/evidence");
-    res.writeHead(404).end();
-  });
-  const report = await observe({ since: recent, baseUrl });
-  assert.equal(report.evidenceEndpointStatus, "unavailable_pre_rollout");
-  assert.equal(report.discordRequests.length, 3);
-  const [issue, consult, missing] = report.discordRequests;
-  assert.equal(issue.channelDrift, false);
-  assert.equal(issue.latestChannelId, "11");
-  assert.deepEqual(issue.historicalDriftedChannels, ["12"]);
-  assert.equal(consult.channelDrift, true);
-  assert.equal(consult.latestChannelId, "12");
-  assert.deepEqual(consult.driftedChannels, ["12"]);
-  assert.equal(missing.evidenceEndpointStatus, "unavailable_pre_rollout");
-  assert.equal(missing.status, "completed");
-  assert.equal(report.channelDriftCount, 1);
-  assert.deepEqual(report.warnings.map((warning: { type: string }) => warning.type), ["channelDrift", "unavailable_pre_rollout"]);
-  assert.equal(issue.protocolRevision, rev);
-  assert.equal(issue.approvals[0].receipt.decision, "approve");
-  assert.equal(issue.approvals[0].receipt.version, 4);
-  assert.equal(issue.approvals[0].receipt.targetRepository, "fixture/repo");
-  assert.equal(issue.approvals[0].receipt.draftHash, rev);
-  assert.equal(issue.approvalAudits[0].reply.actorId, "4");
-  assert.equal(issue.approvalAudits[0].reply.draftHash, rev);
-  assert.deepEqual(issue.createdIssueUrls, [7, 8].map(issueUrl));
-  assert.deepEqual(issue.mentionedIssueUrls, [6, 9, 10, 11, 12, 13].map(issueUrl));
-  const markdown = observeMarkdown(report);
-  assert.match(markdown, /\*\*channelDrift\*\*/);
-  assert.match(markdown, /Created Issue <https:\/\/github.com\/fixture\/repo\/issues\/7>/);
-  assert.match(markdown, /Mentioned Issue <https:\/\/github.com\/fixture\/repo\/issues\/9>/);
-  for (const output of [JSON.stringify(report), markdown]) for (const privateValue of ["/Volumes/", "/Users/", credential, slack, token, privateText,
-    "FAKE1", "FAKE2", "FAKE3", "FAKE4", "FAKE5", "sid=", "csrf="]) assert.ok(!output.includes(privateValue));
-  assert.deepEqual(visited, ["/v1/view/snapshot", "/v1/view/transactions/issue/evidence", "/v1/view/transactions/issue/evidence?cursor=signed.cursor",
-    "/v1/view/transactions/consult/evidence", "/v1/view/transactions/missing/evidence"]);
-  const jsonCli = await main(["observe", "--base-url", baseUrl, "--since", recent]);
-  const markdownCli = await main(["observe", "--base-url", baseUrl, "--since", recent, "--markdown"]);
-  assert.equal(jsonCli.code, 0);
-  assert.equal(markdownCli.code, 0);
-  for (const { output } of [jsonCli, markdownCli]) assert.doesNotMatch(output, /FAKE[1-5]|sid=|csrf=/);
-  assert.equal((await observe({ baseUrl })).discordRequests.length, 4);
-  await assert.rejects(observe({ since: "tomorrow", baseUrl }), /ISO/);
-  await assert.rejects(observe({ baseUrl: "https://relay.example.test" }), /127\.0\.0\.1/);
-});
-
-test("observe removes entire header-bearing fields, including double-encoded JSON with a trailing backslash", { timeout: 15_000 }, async context => {
-  const normal = "Reviewed the onboarding result";
-  const summaries = [
-    JSON.stringify(JSON.stringify({ Authorization: "Digest fixture\\", Cookie: "sid=FAKE2" })),
-    JSON.stringify({ Cookie: "sid=FAKE1; csrf=FAKE2", Authorization: "Digest FAKE3" }),
-    "heading\nCookie: sid=FAKE1; csrf=FAKE2\ncontinuation FAKE3",
-    'Authorization\n"\n: Digest FAKE3',
-    'Recorded header `Cookie: sid=FAKE2; csrf=FAKE3`',
-    'Recorded header `Cookie`: sid=FAKE6',
-    normal,
-  ];
-  const baseUrl = await loopback(context, (req, res) => {
-    if (req.url === "/v1/view/snapshot") return json(res, { dialogueBuckets: [], transactions: summaries.map((_, i) => ({
-      transactionId: `tx-${i}`, objectKind: "discord_request", ref: `sample-${i}`, summary: summaries[i],
-      phase: i === 0 ? "Cookie=sid=FAKE4; csrf=FAKE5" : "done",
-    })) });
-    const ref = req.url?.match(/^\/v1\/view\/transactions\/sample-(\d+)\/evidence$/);
-    assert.ok(ref && Number(ref[1]) < summaries.length);
-    json(res, { latestWorkerSummary: null, items: [] });
-  });
-  const jsonReport = await main(["observe", "--base-url", baseUrl]);
-  const markdownReport = await main(["observe", "--base-url", baseUrl, "--markdown"]);
-  for (const report of [jsonReport, markdownReport]) {
-    assert.equal(report.code, 0);
-    assert.doesNotMatch(report.output, /FAKE[1-6]|fixture|sid=|csrf=/);
-    assert.ok(report.output.includes(normal));
+test("observe reconciles current ledger evidence over HTTP and fails when a scoped expectation is missing", async context => {
+  const dir = temporary(context);
+  let clock = Date.parse("2026-06-01T00:00:00Z");
+  const store = new ControlStore(dir, { now: () => clock });
+  context.after(() => store.close());
+  store.createWork({ workId: "w_other", repo: "fixture/repo", channelId: "11", objective: "older work" });
+  store.transitionWork("w_other", "failed");
+  store.recordFriction({ kind: "herdr_dead", workId: "w_other", summary: "old failure" });
+  const since = "2026-06-02T00:00:00Z";
+  clock = Date.parse(since);
+  const workId = "w_chain";
+  store.createWork({ workId, repo: "fixture/repo", channelId: "11", objective: "new work" });
+  const gate = store.openGate({ workId, channelId: "11", kind: "approval", title: "Review", payload: {} });
+  store.resolveGate({ gateId: gate.gateId, decision: "approved", decidedBy: "42" });
+  store.recordEffect({ workId, effectId: "effect-1", kind: "fixture" });
+  store.recordEventCursor({ consumerId: "fixture", deliveryId: "delivery-1", eventType: "issue_comment", source: "relay", cursorValue: "1" });
+  store.transitionWork(workId, "done", { summary: `Completed ${credential} ${otherPath} Authorization: privateHeader` });
+  const server = await startHealthServer({ getSnapshot: () => verificationSnapshot() });
+  context.after(() => server.close());
+  const baseUrl = `http://${server.host}:${server.port}`;
+  const args = ["observe", "--base-url", baseUrl, "--state-dir", dir, "--since", since,
+    "--expect-work", workId, "--expect-status", "done", "--expect-gate", "approved", "--expect-effect", "pending",
+    "--expect-delivery", "delivery-1", "--expect-min-works", "1", "--strict"];
+  const result = await main(args);
+  assert.equal(result.code, 0, result.output);
+  const report = JSON.parse(result.output);
+  assert.deepEqual(report.works.map((work: { work_id: string }) => work.work_id), [workId]);
+  assert.equal(report.gates[0].gate_id, gate.gateId);
+  assert.equal(report.effects[0].effect_id, "effect-1");
+  assert.equal(report.deliveries[0].delivery_id, "delivery-1");
+  assert.doesNotMatch(result.output + observeMarkdown(report), /privateHeader|ghp_fixtureOnly|Application Support/);
+  for (const [flag, wrong, check] of [["--expect-work", "w_missing", "work"], ["--expect-status", "running", "work_status"],
+    ["--expect-gate", "rejected", "gate_status"], ["--expect-effect", "committed", "effect_status"],
+    ["--expect-delivery", "missing", "delivery"], ["--expect-min-works", "2", "work_count"]]) {
+    const mutated = [...args];
+    mutated[mutated.indexOf(flag!) + 1] = wrong!;
+    const failed = await main(mutated);
+    assert.equal(failed.code, 1, failed.output);
+    assert.ok(JSON.parse(failed.output).reconciliation.failures.includes(check));
   }
-  const requests = JSON.parse(jsonReport.output).discordRequests;
-  assert.deepEqual(requests.map((item: { summary: string }) => item.summary), [...Array(summaries.length - 1).fill("[REDACTED]"), normal]);
-  assert.equal(requests[0].phase, "[REDACTED]");
+  store.recordFriction({ kind: "herdr_dead", workId, summary: "worker exited" });
+  assert.deepEqual(JSON.parse((await main(args)).output).reconciliation.failures, ["runner_crash"]);
+  await assert.rejects(observe({ stateDir: dir, since: "tomorrow", baseUrl }), /ISO/);
+  await assert.rejects(observe({ stateDir: dir, baseUrl: "https://relay.example.test" }), /127\.0\.0\.1/);
 });
 
-test("observe reconciles the expected event chain and fails closed on every unmet expectation", { timeout: 15_000 }, async context => {
-  const issueUrl = "https://github.com/fixture/repo/issues/7";
-  const row = { transactionId: "tx-chain", objectKind: "discord_request", ref: "chain", updatedAt: recent,
-    repository: "fixture/repo", approvalCount: 1, status: "completed", phase: "completed", version: 5 };
-  const evidence = () => ({ transaction: { ...row, shortId: "chain", envelope: { action: "ISSUE_CREATE", object: source } },
-    latestWorkerSummary: null, latestDiscordUrl: discord(11), presentationReceiptCount: 1, latestPresentationStatus: "completed",
-    runnerExits: [], runnerAbnormalExitCount: 0, nextCursor: null, items: [
-      { kind: "approval", content: { approvalId: "approval-1", scope: "issue-create", receipt: { decision: "approve" },
-        invalidated: null, consumedAt: null } },
-      { kind: "approvalAudit", content: { approvalId: "approval-1", outcome: "accepted", reply: { decision: "approve" },
-        createdAt: recent } },
-      { kind: "callback", content: { receipt: { status: "completed", summary: "Created the GitHub issue: " + issueUrl } } },
-    ] });
-  let detail: object = evidence();
-  let available = true;
-  const baseUrl = await loopback(context, (req, res) => {
-    if (req.url === "/v1/view/snapshot") return json(res, { dialogueBuckets: [], transactions: [row] });
-    if (req.url === "/v1/view/transactions/chain/evidence" && available) return json(res, detail);
-    res.writeHead(404).end();
-  });
-  // No expectations keep the previous report shape and exit code.
-  const plainCli = await main(["observe", "--base-url", baseUrl, "--since", recent]);
-  assert.equal(plainCli.code, 0, plainCli.output);
-  assert.deepEqual(JSON.parse(plainCli.output).reconciliation, { checked: 0, passed: true, failures: [] });
-
-  const full = await observe({ since: recent, baseUrl, expectAction: ["ISSUE_CREATE"], expectMinTx: 1,
-    expectSourceMessage: discord(11), expectApproval: ["issue-create:approved", "issue-create"], expectCreatedIssue: true,
-    expectPresentation: true, expectNoDrift: true, expectNoRunnerCrash: true });
-  assert.deepEqual(full.reconciliation, { checked: 9, passed: true, failures: [] });
-  assert.deepEqual(full.discordRequests[0].runnerExits, []);
-  assert.equal(full.discordRequests[0].presentationReceiptCount, 1);
-  assert.equal(full.discordRequests[0].latestPresentationStatus, "completed");
-  const completeCli = await main(["observe", "--base-url", baseUrl, "--since", recent, "--expect-action", "issue_create",
-    "--expect-min-tx", "1", "--expect-source-message", discord(11), "--expect-approval", "issue-create:approved,issue-create",
-    "--expect-created-issue", "--expect-presentation", "--expect-no-drift", "--expect-no-runner-crash"]);
-  assert.equal(completeCli.code, 0, completeCli.output);
-  const completePayload = JSON.parse(completeCli.output);
-  assert.equal(completePayload.ok, true);
-  assert.deepEqual(completePayload.reconciliation, { checked: 9, passed: true, failures: [] });
-  assert.match(observeMarkdown(full), /Reconciliation: passed \(9 checks\)/);
-
-  const missing = await observe({ since: recent, baseUrl, expectAction: ["CONSULT", "EXEC"], expectMinTx: 3,
-    expectSourceMessage: discord(12), expectApproval: ["work:approved"] });
-  assert.deepEqual(missing.reconciliation.failures.map((failure: { check: string; note: string }) => [failure.check, failure.note]), [
-    ["expectAction", "no matched transaction ran CONSULT in the window."],
-    ["expectAction", "no matched transaction ran EXEC in the window."],
-    ["expectMinTx", "matched 0 transaction(s) for the expected source message but expected at least 3."],
-    ["expectSourceMessage", "no matched transaction used the expected source message."],
-    ["expectApproval", "no matched transaction recorded approval work:approved."],
-  ]);
-  assert.equal(missing.reconciliation.checked, 5);
-  const missingCli = await main(["observe", "--base-url", baseUrl, "--since", recent, "--expect-min-tx", "2"]);
-  assert.equal(missingCli.code, 1);
-  const missingPayload = JSON.parse(missingCli.output);
-  assert.equal(missingPayload.ok, false);
-  assert.deepEqual(missingPayload.reconciliation.failures.map((failure: { check: string }) => failure.check), ["expectMinTx"]);
-
-  detail = { ...evidence(), latestDiscordUrl: null, presentationReceiptCount: 0, latestPresentationStatus: null,
-    items: [{ kind: "approval", content: { approvalId: "approval-1", scope: "issue-create", receipt: { decision: "approve" },
-      invalidated: null, consumedAt: null } }] };
-  const bare = await main(["observe", "--base-url", baseUrl, "--expect-created-issue", "--expect-presentation"]);
-  assert.equal(bare.code, 1);
-  assert.deepEqual(JSON.parse(bare.output).reconciliation.failures.map((failure: { check: string }) => failure.check),
-    ["expectCreatedIssue", "expectPresentation"]);
-  assert.match(observeMarkdown(JSON.parse(bare.output)), /### Reconciliation failures/);
-  // A completed presentation receipt satisfies the check even when no message URL is projected.
-  detail = { ...evidence(), latestDiscordUrl: null, latestPresentationStatus: "completed" };
-  assert.equal((await observe({ since: recent, baseUrl, expectPresentation: true })).reconciliation.passed, true);
-
-  detail = { ...evidence(), latestDiscordUrl: discord(12) };
-  const drifted = await main(["observe", "--base-url", baseUrl, "--since", recent, "--strict"]);
-  assert.equal(drifted.code, 1);
-  const driftedPayload = JSON.parse(drifted.output);
-  assert.deepEqual(driftedPayload.reconciliation.failures.map((failure: { check: string }) => failure.check),
-    ["expectNoDrift"]);
-  assert.equal(driftedPayload.reconciliation.checked, 3);
-
-  detail = { ...evidence(), runnerExits: [{ exitCode: 66, generation: 1, version: 3, consecutiveCrashes: 2, recordedAt: Date.parse(recent) }] };
-  const crashed = await observe({ since: recent, baseUrl, expectNoRunnerCrash: true });
-  assert.deepEqual(crashed.discordRequests[0].runnerExits,
-    [{ exitCode: 66, generation: 1, version: 3, consecutiveCrashes: 2, recordedAt: Date.parse(recent) }]);
-  assert.deepEqual(crashed.reconciliation, { checked: 1, passed: false,
-    failures: [{ check: "expectNoRunnerCrash", note: "abnormal runner exits were recorded for chain (1 abnormal exit(s), latest exit 66)." }] });
-  const crashedCli = await main(["observe", "--base-url", baseUrl, "--expect-no-runner-crash"]);
-  assert.equal(crashedCli.code, 1);
-  assert.deepEqual(JSON.parse(crashedCli.output).reconciliation.failures.map((failure: { check: string }) => failure.check),
-    ["expectNoRunnerCrash"]);
-
-  // An older console that serves evidence without the crash projection cannot prove the absence of crashes.
-  detail = { ...evidence(), runnerExits: undefined };
-  const oldPayloadCli = await main(["observe", "--base-url", baseUrl, "--strict"]);
-  assert.equal(oldPayloadCli.code, 1);
-  const oldPayload = JSON.parse(oldPayloadCli.output);
-  assert.deepEqual(oldPayload.reconciliation.failures.map((failure: { check: string }) => failure.check), ["expectNoRunnerCrash"]);
-  assert.match(oldPayload.reconciliation.failures[0].note, /crash evidence is unavailable for chain\./);
-  assert.equal(oldPayload.discordRequests[0].runnerExits, null);
-  assert.equal((await main(["observe", "--base-url", baseUrl, "--expect-no-runner-crash"])).code, 1);
-
-  // A capped display window without the authoritative aggregate cannot prove the absence of crashes.
-  detail = { ...evidence(), runnerExits: Array.from({ length: 20 }, (_, index) => ({ exitCode: 0, generation: 1,
-    version: index, consecutiveCrashes: 1, recordedAt: Date.parse(recent) + index })), runnerAbnormalExitCount: undefined };
-  const uncounted = await main(["observe", "--base-url", baseUrl, "--expect-no-runner-crash"]);
-  assert.equal(uncounted.code, 1, uncounted.output);
-  assert.match(JSON.parse(uncounted.output).reconciliation.failures[0].note,
-    /authoritative crash count is unavailable for chain/);
-  assert.equal((await main(["observe", "--base-url", baseUrl, "--strict"])).code, 1);
-
-  available = false;
-  const unavailableGate = await main(["observe", "--base-url", baseUrl, "--expect-no-runner-crash"]);
-  assert.equal(unavailableGate.code, 1);
-  assert.match(JSON.parse(unavailableGate.output).reconciliation.failures[0].note, /crash evidence is unavailable for tx-chain\./);
-  const strictCli = await main(["observe", "--base-url", baseUrl, "--strict"]);
-  assert.equal(strictCli.code, 1);
-  const strictPayload = JSON.parse(strictCli.output);
-  assert.deepEqual(strictPayload.reconciliation.failures.map((failure: { check: string }) => failure.check),
-    ["expectNoRunnerCrash", "strict"]);
-  assert.match(strictPayload.reconciliation.failures[1].note, /unavailable_pre_rollout/);
-  assert.equal((await observe({ baseUrl })).evidenceEndpointStatus, "unavailable_pre_rollout");
-  for (const args of [["--expect-action", ","], ["--expect-approval", " "], ["--expect-action", " , "],
-    ["--expect-action", "CONSULT", "--expect-action", ","], ["--expect-approval", "work", "--expect-approval", " "]]) {
-    const result = await main(["observe", "--base-url", baseUrl, ...args]);
-    assert.equal(result.code, 1, result.output);
-    assert.match(JSON.parse(result.output).error, /requires a non-empty value/);
-  }
-  await assert.rejects(observe({ baseUrl, expectAction: [] }), /--expect-action requires a non-empty value/);
-  await assert.rejects(observe({ baseUrl, expectApproval: ["work,"] }), /--expect-approval requires a non-empty value/);
-  await assert.rejects(observe({ baseUrl, expectMinTx: "many" }), /non-negative integer/);
-  await assert.rejects(observe({ baseUrl, expectSourceMessage: "https://example.test/message" }), /Discord message URL/);
-  await assert.rejects(observe({ baseUrl, expectApproval: ["issue create"] }), /SCOPE/);
-});
-
-test("observe derives approval state from the approval record rather than the audit disposition", { timeout: 15_000 }, async context => {
-  const row = { transactionId: "tx-approval", objectKind: "discord_request", ref: "approval", updatedAt: recent,
-    shortId: "approval", status: "completed" };
-  const approval = (approvalId: string, content: object) => ({ kind: "approval",
-    content: { approvalId, scope: "work", invalidated: null, consumedAt: null, ...content } });
-  const audit = (approvalId: string, outcome: string, reply?: object) => ({ kind: "approvalAudit",
-    content: { approvalId, outcome, ...(reply ? { reply } : {}), createdAt: recent } });
-  let items: object[] = [];
-  const baseUrl = await loopback(context, (req, res) => {
-    if (req.url === "/v1/view/snapshot") return json(res, { dialogueBuckets: [], transactions: [row] });
-    if (req.url === "/v1/view/transactions/approval/evidence") return json(res, { transaction: { ...row,
-      envelope: { action: "EXEC", object: source } }, latestWorkerSummary: null, runnerExits: [], runnerAbnormalExitCount: 0,
-      nextCursor: null, items });
-    res.writeHead(404).end();
-  });
-  const failures = async (expectApproval: string[]) =>
-    (await observe({ since: recent, baseUrl, expectApproval })).reconciliation.failures.map((failure: { check: string }) => failure.check);
-
-  // durable_store records audit outcome "accepted" for the first valid reply, including a reject decision.
-  items = [approval("a1", { receipt: { decision: "reject" } }), audit("a1", "accepted", { decision: "reject" })];
-  assert.deepEqual(await failures(["work:rejected"]), []);
-  assert.deepEqual(await failures(["work:approved"]), ["expectApproval"]);
-  assert.deepEqual(await failures(["work:pending"]), ["expectApproval"]);
-
-  // A pending approval carries no receipt, no status, and no consumed timestamp.
-  items = [approval("a2", { receipt: null }), audit("a2", "accepted")];
-  assert.deepEqual(await failures(["work:pending"]), []);
-  assert.deepEqual(await failures(["work:approved"]), ["expectApproval"]);
-  assert.deepEqual(await failures(["work:rejected"]), ["expectApproval"]);
-
-  items = [approval("a3", { receipt: null, invalidated: "transaction_changed" })];
-  assert.deepEqual(await failures(["work:invalidated"]), []);
-  assert.deepEqual(await failures(["work:pending"]), ["expectApproval"]);
-
-  // A receipt without a decision falls back to the audited reply decision, never to the audit outcome.
-  items = [approval("a4", { receipt: { status: "recorded" } }), audit("a4", "accepted", { decision: "approve" })];
-  assert.deepEqual(await failures(["work:approved"]), []);
-
-  // A multiple-choice reply matches both the decision token and the selected choice ID.
-  items = [approval("a5", { receipt: { decision: "choice", choice: "use-a" } }),
-    audit("a5", "accepted", { decision: "choice", choice: "use-a" })];
-  assert.deepEqual(await failures(["work:use-a"]), []);
-  assert.deepEqual(await failures(["work:choice"]), []);
-  assert.deepEqual(await failures(["work:approved"]), ["expectApproval"]);
-  items = [approval("a6", { receipt: { status: "recorded" } }),
-    audit("a6", "accepted", { decision: "choice", choice: "use-b" })];
-  assert.deepEqual(await failures(["work:use-b"]), []);
-  const cli = await main(["observe", "--base-url", baseUrl, "--since", recent, "--expect-approval", "work:rejected"]);
-  assert.equal(cli.code, 1);
-  assert.deepEqual(JSON.parse(cli.output).reconciliation.failures.map((failure: { check: string }) => failure.check),
-    ["expectApproval"]);
-});
-
-test("global strict keeps stalled slot holders outside the Discord request window", { timeout: 15_000 }, async context => {
-  const row = { transactionId: "tx-live", objectKind: "discord_request", ref: "live", updatedAt: recent, shortId: "live" };
-  const evidence = { transaction: { ...row, envelope: { action: "EXEC", object: source } }, latestWorkerSummary: null,
-    runnerExits: [], runnerAbnormalExitCount: 0, latestDiscordUrl: discord(11), presentationReceiptCount: 1,
-    latestPresentationStatus: "completed", nextCursor: null, items: [] };
-  const slots = { used: 1, limit: 4, holders: [{ transactionId: "issue-slot-holder", objectKind: "issue",
-    stalledSince: 1, stallReason: "runner_unclosed_turn" }] };
-  const baseUrl = await loopback(context, (req, res) => {
-    if (req.url === "/v1/view/snapshot") return json(res, { dialogueBuckets: [], transactions: [row], slots });
-    if (req.url === "/v1/view/transactions/live/evidence") return json(res, evidence);
-    res.writeHead(404).end();
-  });
-  const strict = await main(["observe", "--base-url", baseUrl, "--since", recent, "--strict"]);
-  assert.equal(strict.code, 1, strict.output);
-  const payload = JSON.parse(strict.output);
-  assert.deepEqual(payload.reconciliation.failures.map((failure: { check: string }) => failure.check), ["strict"]);
-  assert.match(payload.reconciliation.failures[0].note, /stalledSlotHolder/);
-  assert.deepEqual([payload.slots.used, payload.slots.limit, payload.slots.allSlotsStalled], [1, 4, false]);
-  // Scoping the warning filter still applies when a source chain is requested.
-  const scoped = await main(["observe", "--base-url", baseUrl, "--since", recent, "--expect-source-message",
-    source.sourceMessageUrl, "--strict"]);
-  assert.equal(scoped.code, 0, scoped.output);
-});
-
+function verificationSnapshot(): HealthSnapshot {
+  return { ok: true, ready: true, pid: process.pid, startedAt: 1000, release: readRuntimeRelease(),
+    worksCount: 0, gatesCount: 0, frictionsCount: 0, runtimeVersion: 3 };
+}
 
 function writeRelease(root: string, digit: string, builtAt: string) {
   const sha = digit.repeat(40);
@@ -794,105 +511,48 @@ test("health accepts the real startHealthServer /health endpoint", { timeout: 15
   assert.equal(statusBody.worksCount, 1);
 });
 
-test("audit excludes remote Durable Agent terminals from local reclamation candidates", async () => {
-  const result = await audit({
-    exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [
-      { address: "linux-work/t17", state: "live", cwd: "/home/nantas", name: "durable-remote", status: "idle" },
-    ] }) }),
-    fetcher: async () => Response.json({ transactions: [] }),
+test("audit reconciles only current local terminal identities and keeps the read-only ledger visible", async context => {
+  const stateDir = temporary(context);
+  const store = new ControlStore(stateDir);
+  context.after(() => store.close());
+  const workId = "w_audit";
+  const cwd = "/Users/fixture/private-worktree";
+  const name = "bot-" + createHash("sha256").update(workId).digest("hex").slice(0, 16);
+  store.createWork({ workId, repo: "fixture/repo", channelId: "11", objective: `Work ${credential} ${cwd}` });
+  store.updateWork(workId, { herdrAddress: "t1", worktreePath: cwd });
+  store.openGate({ workId, channelId: "11", kind: "approval", title: "Check", payload: {} });
+  store.recordEffect({ workId, effectId: "e1", kind: "fixture" });
+  store.markEffectUnknown("e1");
+  store.recordFriction({ kind: "unknown_effect", workId, summary: "unknown fixture effect" });
+  store.recordEventCursor({ consumerId: "fixture", deliveryId: "d1", eventType: "issue_comment", source: "relay", cursorValue: "1" });
+  const seen: string[] = [];
+  const baseUrl = await loopback(context, (req, res) => {
+    seen.push(req.url ?? "");
+    assert.equal(req.url, "/api/status");
+    json(res, verificationSnapshot());
   });
-  assert.equal(result.hcAvailable, true);
-  assert.deepEqual(result.durableTerminals, []);
-});
-
-test("audit reports current Herdr presence separately from last runner observation", async () => {
-  const waitingHuman = ["t2g9", "t2ft", "t2fc"].map((terminal, i) => ({
-    terminal, status: "waiting-human", shortId: `parked-${i}`, hcState: "live", hcStatus: "working",
-  }));
-  const fetcher = async () => Response.json({ transactions: waitingHuman });
-  const run = (inventory: unknown) => audit({ fetcher,
-    exec: async () => ({ code: 0, stdout: JSON.stringify(inventory) }),
-  });
-  const empty = await run({ terminals: [] });
-  assert.equal(auditMarkdown(empty).match(/absent（上次观测: live · working）/g)?.length, 3, auditMarkdown(empty));
-  for (const [i, row] of empty.unfinishedTransactions.waitingHuman.entries()) {
-    assert.equal(row.terminal, waitingHuman[i].terminal);
-    assert.deepEqual(row.currentTerminal, { state: "absent" });
-    assert.deepEqual(row.lastRunnerObservation, { state: "live", status: "working" });
-  }
-
-  const terminal = { address: "t2g9", state: "live", status: "idle" };
-  const present = await run({ terminals: [terminal] });
-  assert.deepEqual(present.unfinishedTransactions.waitingHuman[0].currentTerminal, terminal);
-  assert.deepEqual(present.unfinishedTransactions.waitingHuman[0].lastRunnerObservation, { state: "live", status: "working" });
-  assert.match(auditMarkdown(present), /t2g9 · live · idle/);
-  const finished = await run({ terminals: [{ ...terminal, state: "finished", status: "done" }] });
-  assert.deepEqual(finished.unfinishedTransactions.waitingHuman[0].currentTerminal, { ...terminal, state: "finished", status: "done" });
-
-  for (const inventory of [{ terminals: [terminal], hidden_finished: 1 }, { terminals: null }]) {
-    const unknown = await run(inventory);
-    assert.deepEqual(unknown.unfinishedTransactions.waitingHuman.map((row: { currentTerminal: unknown }) => row.currentTerminal),
-      [{ state: "unknown" }, { state: "unknown" }, { state: "unknown" }]);
-    assert.doesNotMatch(auditMarkdown(unknown), /\| live · working \|/);
-  }
-});
-
-test("audit detects reused addresses with conflicting Herdr terminal identity", async () => {
-  const transaction = { shortId: "aaaaaaaaaaaa", terminal: "t1", terminalName: `durable-${"a".repeat(24)}`,
-    status: "waiting-human", hcState: "live", hcStatus: "working" };
-  const current = { address: "t1", state: "live", status: "working" };
-  const run = (terminal: object) => audit({ fetcher: async () => Response.json({ transactions: [transaction] }),
-    exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [terminal] }) }),
-  });
-  for (const terminal of [
-    { ...current, name: `durable-${"b".repeat(24)}`, cwd: "/repos/durable-bbbbbbbbbbbb" },
-    { ...current, name: transaction.terminalName, cwd: "/repos/durable-bbbbbbbbbbbb" },
-    { ...current, name: "interactive-shell", cwd: "/repos/standalone" },
-  ]) {
-    const result = await run(terminal);
-    const [parked] = result.unfinishedTransactions.waitingHuman;
-    assert.deepEqual(parked.currentTerminal, { state: "unknown" });
-    assert.deepEqual(parked.lastRunnerObservation, { state: "live", status: "working" });
-    assert.equal(result.durableTerminals[0].classification, "unknown");
-    assert.equal(result.durableTerminals[0].shortId, null);
-    assert.doesNotMatch(auditMarkdown(result), /t1 · live · working/);
-  }
-  const present = await run({ ...current, name: transaction.terminalName, cwd: "/repos/durable-aaaaaaaaaaaa" });
-  assert.deepEqual(present.unfinishedTransactions.waitingHuman[0].currentTerminal, current);
-});
-
-test("audit keeps a verified parent current when its child shares the worktree", async () => {
-  const shortId = "aaaaaaaaaaaa";
-  const name = `durable-${"a".repeat(24)}`;
-  const cwd = `/projects/durable-${shortId}`;
-  const parent = { address: "t1", name, cwd, state: "live", status: "working" };
-  const child = { address: "t2", parent: parent.address, name: "reviewer", cwd, state: "live", status: "working" };
-  for (const terminals of [[parent], [child, parent]]) {
-    const result = await audit({
-      fetcher: async () => Response.json({ transactions: [{ shortId, status: "running", terminal: parent.address, terminalName: name }] }),
-      exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals }) }),
-    });
-    assert.deepEqual(result.unfinishedTransactions.running[0].currentTerminal, { address: "t1", state: "live", status: "working" });
-    assert.ok(!result.warnings.some((warning: { type: string }) => warning.type === "terminalBindingConflict"));
-    assert.match(auditMarkdown(result), /t1 · live · working/);
-    assert.deepEqual(result.durableTerminals.map(({ address, activeChildrenCount }: { address: string; activeChildrenCount: number }) =>
-      [address, activeChildrenCount]), [["t1", terminals.length - 1]]);
-  }
-});
-
-test("audit classifies every terminal as unknown for an incomplete Herdr inventory", async () => {
-  const result = await audit({
-    fetcher: async () => Response.json({ transactions: [{ shortId: "parked", status: "waiting-human", terminal: "t1" }] }),
-    exec: async () => ({ code: 0, stdout: JSON.stringify({ hidden_finished: 1, terminals: [
-      { address: "t1", state: "live", status: "idle", name: "durable-parked" },
-      { address: "t2", state: "finished", name: "durable-completed" },
-      { address: "t3", state: "live", status: "working", name: "durable-active" },
-    ] }) }),
-  });
-  assert.equal(result.hcComplete, false);
-  assert.deepEqual(result.unfinishedTransactions.waitingHuman[0].currentTerminal, { state: "unknown" });
-  assert.deepEqual(result.durableTerminals.map((terminal: { classification: string }) => terminal.classification),
-    ["unknown", "unknown", "unknown"]);
+  const terminal = { address: "t1", name, cwd, state: "live" };
+  const run = (inventory: unknown) => audit({ baseUrl, stateDir, exec: async (file: string, args: string[]) => {
+    assert.equal(file, "hc");
+    assert.deepEqual(args, ["ls", "--all", "--json"]);
+    return { code: 0, stdout: JSON.stringify(inventory) };
+  } });
+  const report = await run({ terminals: [terminal] });
+  assert.equal(report.works[0].herdr, "live");
+  assert.equal(report.gates[0].status, "open");
+  assert.equal(report.effects[0].effect_id, "e1");
+  assert.equal(report.frictions[0].kind, "unknown_effect");
+  assert.equal(report.deliveries[0].delivery_id, "d1");
+  assert.doesNotMatch(JSON.stringify(report) + auditMarkdown(report), /ghp_fixtureOnly|private-worktree/);
+  for (const [inventory, expected] of [
+    [{ terminals: [{ ...terminal, state: "finished" }] }, "finished"],
+    [{ terminals: [{ ...terminal, address: "other/t1" }] }, "absent"],
+    [{ terminals: [{ ...terminal, cwd: "/Users/fixture/reused" }] }, "ownership_mismatch"],
+    [{ terminals: [terminal], hidden_finished: 1 }, "unknown"],
+    [{ terminals: [null] }, "unknown"],
+  ] as const) assert.equal((await run(inventory)).works[0].herdr, expected);
+  assert.equal((await audit({ baseUrl, stateDir, exec: async () => { throw new Error(credential); } })).works[0].herdr, "unknown");
+  assert.equal(seen.length, 7);
 });
 
 const buildTime = "2026-12-09T10:20:30.000Z";
@@ -1291,6 +951,12 @@ test("pre-merge upgrade rehearsal upgrades the conversation and control stores a
         assert.deepEqual(status.launchAgent, { state: "running", pid: launchd.pid, lastExitCode: 1 });
         assert.equal(status.logs.measurementWindow.complete, true);
         assert.equal(status.logs.stderrErrorCount, 0);
+        const audited = await audit({ baseUrl, stateDir: root, exec: async () => ({ code: 0, stdout: '{"terminals":[]}' }) });
+        assert.equal(audited.snapshot.pid, launchd.pid);
+        assert.equal(audited.hcComplete, true);
+        const observed = await observe({ baseUrl, stateDir: root, expectDelivery: "legacy:event_cursor", strict: true });
+        assert.equal(observed.reconciliation.passed, true);
+        assert.equal(observed.snapshot.release.sha, published.sha);
       } finally { await server.close(); }
     } finally { events.close(); }
   } finally { await memory.close(); }
@@ -1507,7 +1173,9 @@ test("explicit rollback kickstarts a stopped LaunchAgent and verifies the restor
 });
 
 test("archived CLI imports without node_modules and enforces rollout arguments", context => {
-  const root = temporary(context);
+  // A shared TMPDIR can itself have node_modules. The extraction uses a separate ancestor chain.
+  const root = mkdtempSync(join(homedir(), ".e2e-verify-archive-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
   const archive = join(root, "cli.tar");
   const extracted = join(root, "extracted");
   git(dirname(fileURLToPath(import.meta.url)), "archive", "--output=" + archive, "HEAD");
@@ -1713,172 +1381,6 @@ test("deploy and rollback reject roots overlapping the source, worktree root, or
   assert.equal(git(separate, "status", "--porcelain"), "");
   assert.equal(existsSync(join(boundary, "new-dist")), false);
   assert.ok(f.calls.every(call => call.file === "git" && call.args.includes("rev-parse")));
-});
-
-test("audit reconciles terminals and unfinished transactions using only the Herdr list and snapshot", async () => {
-  const runningId = "111111111111" + "a".repeat(52);
-  const parkedId = "222222222222" + "b".repeat(52);
-  const transactions = [
-    { transactionId: runningId, status: "running", repository: "example/repo", objectKind: "pull_request", objectNumber: 4,
-      phase: "review", hcState: "live", hcStatus: "done", stalledSince: 1200, stallReason: `secret=${credential}` },
-    { transactionId: parkedId, status: "waiting-human", phase: "handoff", waitingReason: `Worktree ${localPath}`,
-      summary: privateText, checkpoint: privateText },
-    { shortId: "approval", status: "waiting-approval", waitingReason: `Bearer ${token}` },
-    { shortId: "external", status: "waiting-external", waitingReason: "Waiting on upstream" },
-    { shortId: "queued", status: "queued", queuePosition: 2, queueBlockReason: "global_limit", terminal: "tb" },
-    { shortId: "closed", status: "completed", terminalName: "durable-completed" },
-    { shortId: "cancelled", status: "cancelled", terminalName: "durable-cancelled" },
-  ];
-  const terminals = [
-    { address: "t1", name: "durable-working", state: "live", status: "working" },
-    { address: "t2", name: "durable-parent", state: "live", status: "done" },
-    { address: "t3", parent: "t2", name: "helper", state: "live" },
-    { address: "t4", name: "durable-effect-key", state: "live", status: "done" },
-    { address: "t5", parent: "t4", name: "helper", state: "finished" },
-    { address: "t6", cwd: `/Users/fake/projects/durable-${parkedId.slice(0, 12)}/subdir`, state: "live", status: "done" },
-    { address: "t7", name: "durable-unmatched", state: "live", status: "idle" },
-    { address: "t8", name: "durable-completed", state: "live", status: "done" },
-    { address: "t9", name: "durable-cancelled", state: "live", status: "done" },
-    { address: "ta", name: `durable-${credential}`, state: "finished" },
-    { address: "tb", name: "durable-queued", state: "live", status: "done" },
-  ];
-  const calls: string[] = [];
-  const dependencies = {
-    exec: async (file: string, args: string[]) => {
-      assert.deepEqual([file, ...args], ["hc", "ls", "--all", "--json"]);
-      calls.push("hc");
-      return { code: 0, stdout: JSON.stringify({ terminals }) };
-    },
-    fetcher: async (url: URL, options: RequestInit) => {
-      assert.equal(url.href, "http://127.0.0.1:7444/v1/view/snapshot");
-      assert.equal(options.method ?? "GET", "GET");
-      assert.equal(options.body, undefined);
-      calls.push("snapshot");
-      return Response.json({ transactions, slots: { used: 1, limit: 1, consultUsed: 0, consultLimit: 1, stalledCount: 1,
-        holders: [{ transactionId: runningId, terminal: "t4", stalledSince: 1200, stallReason: `Bearer ${slack}` }] },
-      privateTranscript: privateText });
-    },
-  };
-  const result = await audit({ baseUrl: "http://127.0.0.1:7444", ...dependencies });
-  assert.deepEqual(calls.sort(), ["hc", "snapshot"]);
-  assert.equal(result.hcAvailable, true);
-  assert.equal(result.slots.allSlotsStalled, true);
-  assert.deepEqual(result.warnings.map((warning: { type: string }) => warning.type), ["stalledSlotHolder", "allSlotsStalled"]);
-  assert.deepEqual(Object.fromEntries(result.durableTerminals.map((row: { address: string; classification: string }) => [row.address, row.classification])), {
-    t1: "active", t2: "active", t4: "stalled_running", t6: "reclaimable_parked", t7: "reclaimable_parked",
-    t8: "reclaimable_parked", t9: "reclaimable_parked", ta: "reclaimable_finished", tb: "unknown",
-  });
-  const parent = result.durableTerminals.find((row: { address: string }) => row.address === "t2");
-  assert.equal(parent.status, "done");
-  assert.equal(parent.activeChildrenCount, 1);
-  assert.equal(result.durableTerminals.find((row: { address: string }) => row.address === "t4").activeChildrenCount, 0);
-  const unfinished = result.unfinishedTransactions;
-  assert.deepEqual(Object.fromEntries(Object.entries(unfinished).map(([group, rows]) => [group, (rows as { shortId: string }[]).map(row => row.shortId)])), {
-    waitingHuman: ["222222222222"], waitingApproval: ["approval"], waitingExternal: ["external"], running: ["111111111111"], queued: ["queued"],
-  });
-  assert.deepEqual(unfinished.running[0], { shortId: "111111111111", repository: "example/repo", objectKind: "pull_request", objectNumber: 4,
-    status: "running", phase: "review", waitingReason: null, queuePosition: null, queueBlockReason: null,
-    lastRunnerObservation: { state: "live", status: "done" }, currentTerminal: { address: "t4", state: "live", status: "done" },
-    stalledSince: 1200, stallReason: "[REDACTED]", terminal: "t4" });
-  assert.equal(unfinished.waitingHuman[0].terminal, "t6");
-  assert.equal(unfinished.waitingHuman[0].waitingReason, "Worktree [LOCAL PATH]");
-  assert.equal(unfinished.queued[0].queuePosition, 2);
-  assert.equal(unfinished.queued[0].queueBlockReason, "global_limit");
-  const markdown = auditMarkdown(result);
-  assert.match(markdown, /执行槽 1\/1.*停滞 1/);
-  assert.match(markdown, /\| t2 \| durable-parent \| live \| done \| 1 \| active \|/);
-  assert.match(markdown, /#### waiting-human \(1\)/);
-  assert.match(markdown, /2 · global\\_limit/);
-  for (const value of [JSON.stringify(result), markdown]) {
-    for (const secret of [credential, token, slack, localPath, privateText, "/Users/fake", "cwd", "checkpoint"]) {
-      assert.ok(!value.includes(secret), `an unapproved audit field or value was present: ${secret}`);
-    }
-    assert.match(value, /REDACTED/);
-    assert.match(value, /LOCAL PATH/);
-  }
-  const cliResult = await main(["audit", "--base-url", "http://127.0.0.1:7444", "--markdown"], dependencies);
-  assert.deepEqual(cliResult, { code: 0, output: markdown });
-  assert.equal((await main(["audit", "--apply"], dependencies)).code, 1);
-});
-
-test("audit retains a running slot holder outside the snapshot transaction window", async () => {
-  const transactionId = "123456789abc" + "d".repeat(52);
-  const result = await audit({
-    exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [{ address: "tc", name: "durable-effect", state: "live", status: "done" }] }) }),
-    fetcher: async () => Response.json({
-      transactions: Array.from({ length: 100 }, (_, i) => ({ shortId: `queued-${i}`, status: "queued" })),
-      slots: { used: 1, limit: 2, holders: [{ transactionId, terminal: "tc", phase: "review", hcStatus: "done" }] },
-    }),
-  });
-  assert.deepEqual(result.durableTerminals.map(({ classification, shortId }: { classification: string; shortId: string }) => ({ classification, shortId })),
-    [{ classification: "stalled_running", shortId: "123456789abc" }]);
-  const [holder] = result.unfinishedTransactions.running;
-  assert.deepEqual([holder.shortId, holder.status, holder.phase, holder.terminal], ["123456789abc", "running", "review", "tc"]);
-  assert.equal(result.unfinishedTransactions.queued.length, 100);
-});
-
-test("audit denies reclaimable classifications to finished and live terminals with conflicting bindings", async () => {
-  const terminals = [
-    { address: "ta", name: "durable-222222222222", state: "finished" },
-    { address: "t1", name: "durable-444444444444", state: "live", status: "working" },
-  ];
-  const result = await audit({
-    exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals }) }),
-    fetcher: async () => Response.json({ transactions: [
-      { shortId: "111111111111", terminal: "ta", status: "completed" },
-      { shortId: "222222222222", status: "waiting-human" },
-      { shortId: "333333333333", terminal: "t1", status: "running" },
-      { shortId: "444444444444", status: "cancelled" },
-    ] }),
-  });
-  assert.deepEqual(result.durableTerminals.map(({ classification, shortId }: { classification: string; shortId: string | null }) => [classification, shortId]),
-    [["unknown", null], ["unknown", null]]);
-  assert.deepEqual(result.warnings.map((warning: { type: string }) => warning.type), ["terminalBindingConflict", "terminalBindingConflict"]);
-  assert.match(auditMarkdown(result), /终端 ta 的事务归属存在冲突/);
-});
-
-test("audit redacts paths with parentheses and pipes without changing the Markdown columns", async () => {
-  for (const path of ["/Users/example/Work (archive)/private-note.md", "/Users/example/Work|archive/private-note.md",
-    "/tmp/Work|archive/private-note.md"]) {
-    const dependencies = {
-      exec: async () => ({ code: 0, stdout: JSON.stringify({ terminals: [
-        { address: "td", name: `durable-example ${path}`, cwd: path, state: "live", status: "idle" },
-        { address: "te", cwd: `${path}/durable-222222222222`, state: "finished" },
-      ] }) }),
-      fetcher: async () => Response.json({ transactions: [
-        { shortId: "222222222222", status: "waiting-human", repository: "fixture|repo", phase: `Phase ${path}`, waitingReason: `Review ${path}` },
-      ] }),
-    };
-    const result = await audit(dependencies);
-    assert.equal(result.durableTerminals[0].name, "durable-example [LOCAL PATH]");
-    assert.equal(result.durableTerminals[1].shortId, "222222222222");
-    assert.equal(result.unfinishedTransactions.waitingHuman[0].phase, "Phase [LOCAL PATH]");
-    assert.equal(result.unfinishedTransactions.waitingHuman[0].waitingReason, "Review [LOCAL PATH]");
-    const markdown = auditMarkdown(result);
-    const cliJson = await main(["audit"], dependencies);
-    assert.equal(cliJson.code, 0);
-    for (const output of [JSON.stringify(result), cliJson.output, markdown]) {
-      assert.doesNotMatch(output, /private-note\.md|\/Users\/example|\/tmp\/Work|archive/);
-      assert.match(output, /LOCAL PATH/);
-    }
-    const tableRows = markdown.split("\n").filter((line: string) => line.startsWith("|"));
-    assert.deepEqual(tableRows.map((line: string) => (line.match(/(?<!\\)\|/g) ?? []).length), [9, 9, 9, 9, 8, 8, 8]);
-    assert.match(tableRows[6], /fixture\\\|repo \| Phase .* \| Review .* \|/);
-  }
-});
-
-test("audit keeps the ledger visible when the Herdr command fails or its JSON is invalid", async () => {
-  const fetcher = async () => Response.json({ transactions: [{ status: "queued", shortId: "still-visible" }] });
-  for (const exec of [async () => ({ code: 1, stdout: credential }), async () => ({ code: 0, stdout: `invalid ${credential}` }),
-    async () => ({ code: 0, stdout: JSON.stringify({ terminals: [null] }) }), async () => { throw new Error(credential); }]) {
-    const result = await audit({ exec, fetcher });
-    assert.equal(result.hcAvailable, false);
-    assert.deepEqual(result.durableTerminals, []);
-    assert.deepEqual(result.warnings.map((warning: { type: string }) => warning.type), ["hcUnavailable"]);
-    assert.equal(result.unfinishedTransactions.queued[0].shortId, "still-visible");
-    assert.match(auditMarkdown(result), /Herdr 清单不可用/);
-    assert.ok(!JSON.stringify(result).includes(credential));
-  }
 });
 
 test("rollout requires readable logs before building and retries an unsuccessful install from fresh staging", async context => {
