@@ -29,12 +29,12 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj, str } from "@earendil-works/pi-schema";
 import { DurableStore } from "./durable_store.ts";
-import { discordPresentationPort } from "./durable_discord.ts";
+import { discordPresentationPort, renderHumanGatePayload } from "./durable_discord.ts";
 import type { HumanGateRequest } from "./durable_v2_types.ts";
 import { EventStore } from "./event_store.ts";
 import { createHerdrWorkAdapter, herdrWorkSessionPath, herdrWorkTerminalName } from "./herdr_work_adapter.ts";
 import { configureReadOnlyChildTools } from "./project_agent.ts";
-import { createDiscordWorkResultPort } from "./self_ops.ts";
+import { createDiscordWorkResultPort, dispatchHumanGateButton, dispatchHumanGateModal } from "./self_ops.ts";
 import {
   createControlledGitHubWritePort,
   createLiveGitHubApplyRevalidator,
@@ -2281,4 +2281,533 @@ test("herdrWorkAdapter integration: start_work, inspect terminals, send_work, re
   assert.equal(handoffPayload.disposition, "handed_off");
   assert.equal(handoffPayload.localHandlesReaped, false);
   assert.equal(terminals.has(startPayload2.address), true);
+});
+
+test("R5 Blocker 1: input gate renders hg:<id>:input button, button shows modal, modal submits to herdrWorkAdapter.sendWork", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sth-r5-b1-"));
+  const repoDir = join(dir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test");
+  const store = new DurableStore(eventStore);
+  const storage = await openNodeSqliteStorage(join(dir, "durable.sqlite3"));
+  const models = createModels();
+  const registry = createRegistry();
+
+  const sentMessages: string[] = [];
+  const hcExec = async (args: string[]): Promise<string> => {
+    if (args[0] === "ls") {
+      return JSON.stringify({ terminals: [{ address: "t1", name: herdrWorkTerminalName(workId), state: "live", status: "blocked", cwd: repoDir }] });
+    }
+    if (args[0] === "send") {
+      sentMessages.push(args.at(-1)!);
+      return JSON.stringify({ sent: true });
+    }
+    throw new Error(`unexpected hc command: ${args.join(" ")}`);
+  };
+
+  const herdrWorkAdapter = createHerdrWorkAdapter({ store, stateDir: dir, hcExec });
+  const presented: HumanGateRequest[] = [];
+  let harness!: Harness;
+  const host = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "bot-1", githubApp: "app-1" },
+    github: {
+      read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } },
+      write: { async write() { return "unused"; } },
+    },
+    worktrees: { async ensure() { return { path: repoDir }; } },
+    registryContext: async (repository) => ({ repository, localPath: repoDir, agentsPath: "AGENTS.md", promptPaths: [] }),
+    presentGate: async (req) => { presented.push(req); },
+    revalidateApplyChange: async () => ({ ok: true }),
+    herdrWorkAdapter,
+  });
+  registry.install(host.scopeExtension());
+  harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  harness.resume();
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  const workId = workKey("owner/alpha", "issue#11", "modal");
+  store.registerWorkIndex({
+    workId,
+    repository: "owner/alpha",
+    target: "issue#11",
+    anchorTaskId: "t-11",
+    childConversationId: `herdr:${herdrWorkTerminalName(workId)}`,
+    discordScopeId: "channel:100",
+  });
+  eventStore.db.prepare(
+    `INSERT INTO herdr_work_handles (work_id, terminal_name, address, session_path, repo_path, initial_send_state, updated_at)
+     VALUES (?, ?, 't1', ?, ?, 'sent', ?)`,
+  ).run(workId, herdrWorkTerminalName(workId), herdrWorkSessionPath(dir, workId), repoDir, Date.now());
+  await host.presentExternalBlockedGate({ workId, question: "Which target branch?", gateKey: "gk-1" });
+  const req = presented[0]!;
+  const rendered = renderHumanGatePayload({ request: req, webPort: 4180 });
+  const actionRows = (rendered.components[0]?.components ?? []).filter(
+    (c): c is { type: number; components: { type: number; style: number; custom_id: string; label: string; disabled: boolean }[] } => c.type === 1,
+  );
+  assert.equal(actionRows.length, 1);
+  const btn = actionRows[0]!.components[0]!;
+  assert.equal(btn.custom_id, `hg:${req.gateId}:input`);
+  assert.equal(btn.label, "输入回复");
+
+  // Unauthorized button click is rejected and never opens modal
+  const unauthReplies: string[] = [];
+  const unauthModals: unknown[] = [];
+  const handledUnauth = await dispatchHumanGateButton({
+    customId: btn.custom_id,
+    user: { id: "outsider", bot: false },
+    showModal: async (m) => { unauthModals.push(m); },
+  }, {
+    deployButton: async () => false,
+    host,
+    isActorAuthorized: () => false,
+    reply: async (msg) => { unauthReplies.push(msg); },
+  });
+  assert.equal(handledUnauth, true);
+  assert.equal(unauthModals.length, 0);
+  assert.equal(unauthReplies[0], "你没有该确认卡的权限。");
+  assert.equal(sentMessages.length, 0);
+
+  // Authorized button click opens modal hg-modal:<gateId> with field "reply"
+  const authModals: { custom_id: string; components: { components: { custom_id: string }[] }[] }[] = [];
+  const handledAuth = await dispatchHumanGateButton({
+    customId: btn.custom_id,
+    user: { id: "op-1", bot: false },
+    showModal: async (m) => { authModals.push(m); },
+  }, {
+    deployButton: async () => false,
+    host,
+    isActorAuthorized: () => true,
+    reply: async () => assert.fail("should open modal instead of replying"),
+  });
+  assert.equal(handledAuth, true);
+  assert.equal(authModals[0]?.custom_id, `hg-modal:${req.gateId}`);
+  assert.equal(authModals[0]?.components[0]?.components[0]?.custom_id, "reply");
+  assert.equal(sentMessages.length, 0);
+
+  // Modal submit routes through dispatchHumanGateModal -> deliverGateReply -> herdrWorkAdapter.sendWork
+  const modalReplies: string[] = [];
+  const handledModal = await dispatchHumanGateModal({
+    customId: authModals[0]!.custom_id,
+    user: { id: "op-1", bot: false },
+    fields: { getTextInputValue: (id) => (id === "reply" ? "Proceed with main" : "") },
+  }, {
+    host,
+    isActorAuthorized: () => true,
+    reply: async (msg) => { modalReplies.push(msg); },
+  });
+  assert.equal(handledModal, true);
+  assert.equal(modalReplies[0], "已提交，事务将继续推进。");
+  assert.deepEqual(sentMessages, ["Proceed with main"]);
+});
+
+test("R5 Blocker 2: herdr_pending_gates survives process restart and resolves to original terminal", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sth-r5-b2-"));
+  const repoDir = join(dir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  const eventsDbPath = join(dir, "events.sqlite3");
+  const durableDbPath = join(dir, "durable.sqlite3");
+  const models = createModels();
+  const workId = workKey("owner/alpha", "issue#12", "restart");
+  const sentMessages: string[] = [];
+  const hcExec = async (args: string[]): Promise<string> => {
+    if (args[0] === "ls") {
+      return JSON.stringify({ terminals: [{ address: "t2", name: herdrWorkTerminalName(workId), state: "live", status: "blocked", cwd: repoDir }] });
+    }
+    if (args[0] === "send") {
+      sentMessages.push(args.at(-1)!);
+      return JSON.stringify({ sent: true });
+    }
+    throw new Error(`unexpected hc command: ${args.join(" ")}`);
+  };
+
+  // Boot 1: present blocked gate
+  const eventStore1 = new EventStore(eventsDbPath, "test");
+  const store1 = new DurableStore(eventStore1);
+  const storage1 = await openNodeSqliteStorage(durableDbPath);
+  const registry1 = createRegistry();
+  const adapter1 = createHerdrWorkAdapter({ store: store1, stateDir: dir, hcExec });
+  const presented: HumanGateRequest[] = [];
+  let harness1!: Harness;
+  const host1 = openSemanticToolHost({
+    get harness() { return harness1; },
+    store: store1,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "bot-1", githubApp: "app-1" },
+    github: { read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } }, write: { async write() { return "unused"; } } },
+    worktrees: { async ensure() { return { path: repoDir }; } },
+    registryContext: async (repository) => ({ repository, localPath: repoDir, agentsPath: "AGENTS.md", promptPaths: [] }),
+    presentGate: async (req) => { presented.push(req); },
+    revalidateApplyChange: async () => ({ ok: true }),
+    herdrWorkAdapter: adapter1,
+  });
+  registry1.install(host1.scopeExtension());
+  harness1 = await Harness.open(storage1, { models, registry: registry1, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  store1.registerWorkIndex({
+    workId,
+    repository: "owner/alpha",
+    target: "issue#12",
+    anchorTaskId: "t-12",
+    childConversationId: `herdr:${herdrWorkTerminalName(workId)}`,
+    discordScopeId: "channel:100",
+  });
+  eventStore1.db.prepare(
+    `INSERT INTO herdr_work_handles (work_id, terminal_name, address, session_path, repo_path, initial_send_state, updated_at)
+     VALUES (?, ?, 't2', ?, ?, 'sent', ?)`,
+  ).run(workId, herdrWorkTerminalName(workId), herdrWorkSessionPath(dir, workId), repoDir, Date.now());
+  const gateRes = await host1.presentExternalBlockedGate({ workId, question: "Confirm deploy?", gateKey: "gk-restart" });
+  assert.equal(gateRes.status, "presented");
+  await harness1.close(BACKGROUND_CONTEXT).catch(() => {});
+  eventStore1.close();
+
+  // Boot 2: fresh EventStore, Harness, SemanticToolHost, HerdrWorkAdapter on same SQLite
+  const eventStore2 = new EventStore(eventsDbPath, "test");
+  const store2 = new DurableStore(eventStore2);
+  const storage2 = await openNodeSqliteStorage(durableDbPath);
+  const registry2 = createRegistry();
+  const adapter2 = createHerdrWorkAdapter({ store: store2, stateDir: dir, hcExec });
+  let harness2!: Harness;
+  const host2 = openSemanticToolHost({
+    get harness() { return harness2; },
+    store: store2,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "bot-1", githubApp: "app-1" },
+    github: { read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } }, write: { async write() { return "unused"; } } },
+    worktrees: { async ensure() { return { path: repoDir }; } },
+    registryContext: async (repository) => ({ repository, localPath: repoDir, agentsPath: "AGENTS.md", promptPaths: [] }),
+    presentGate: async () => {},
+    revalidateApplyChange: async () => ({ ok: true }),
+    herdrWorkAdapter: adapter2,
+  });
+  registry2.install(host2.scopeExtension());
+  harness2 = await Harness.open(storage2, { models, registry: registry2, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  t.after(async () => {
+    await harness2.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore2.close();
+  });
+
+  const pendingAfterRestart = host2.getPendingGate(gateRes.gateId);
+  assert.ok(pendingAfterRestart);
+  assert.equal(pendingAfterRestart.workId, workId);
+  assert.equal(pendingAfterRestart.kind, "input");
+
+  const outcome = await host2.deliverGateReply({
+    gateId: gateRes.gateId,
+    payloadHash: presented[0]!.payload.payloadHash,
+    actorId: "op-1",
+    sha: null,
+    optionId: null,
+    inputText: "Yes, deploy",
+  }, true);
+  assert.equal(outcome, "delivered");
+  assert.deepEqual(sentMessages, ["Yes, deploy"]);
+  assert.equal(host2.getPendingGate(gateRes.gateId), undefined);
+});
+
+test("R5 Blocker 3: onResult throws on unknown status without advancing cursor and clears external blocked gate on local unblock", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sth-r5-b3-"));
+  const repoDir = join(dir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test");
+  const store = new DurableStore(eventStore);
+  const storage = await openNodeSqliteStorage(join(dir, "durable.sqlite3"));
+  const models = createModels();
+  const registry = createRegistry();
+  const workId = workKey("owner/alpha", "issue#13", "cursor");
+
+  const hcExec = async (args: string[]): Promise<string> => {
+    if (args[0] === "ls") {
+      return JSON.stringify({ terminals: [{ address: "t3", name: herdrWorkTerminalName(workId), state: "live", status: "idle", cwd: repoDir }] });
+    }
+    throw new Error(`unexpected hc command: ${args.join(" ")}`);
+  };
+
+  let failResultReport = true;
+  let hostRef!: ReturnType<typeof openSemanticToolHost>;
+  const adapter = createHerdrWorkAdapter({
+    store,
+    stateDir: dir,
+    hcExec,
+    onResult: async ({ workId: wid, summary, reportKey }) => {
+      hostRef.clearExternalBlockedGates(wid);
+      const res = await hostRef.reportWorkResult({ workId: wid, summary, reportKey });
+      if (res.status === "unknown") {
+        throw new Error("work_result_delivery_unknown");
+      }
+    },
+  });
+
+  let harness!: Harness;
+  hostRef = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "bot-1", githubApp: "app-1" },
+    github: { read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } }, write: { async write() { return "unused"; } } },
+    worktrees: { async ensure() { return { path: repoDir }; } },
+    registryContext: async (repository) => ({ repository, localPath: repoDir, agentsPath: "AGENTS.md", promptPaths: [] }),
+    presentGate: async () => {},
+    revalidateApplyChange: async () => ({ ok: true }),
+    herdrWorkAdapter: adapter,
+    onReportWorkResult: async () => {
+      if (failResultReport) {
+        // Simulate a pending apply_change gate or unreadable Discord history returning unknown
+        throw new Error("discord_read_history_unavailable");
+      }
+      return "discord:msg-13";
+    },
+  });
+  registry.install(hostRef.scopeExtension());
+  harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  store.registerWorkIndex({
+    workId,
+    repository: "owner/alpha",
+    target: "issue#13",
+    anchorTaskId: "t-13",
+    childConversationId: `herdr:${herdrWorkTerminalName(workId)}`,
+    discordScopeId: "channel:100",
+  });
+  eventStore.db.prepare(
+    `INSERT INTO herdr_work_handles (work_id, terminal_name, address, session_path, repo_path, initial_send_state, updated_at)
+     VALUES (?, ?, 't3', ?, ?, 'sent', ?)`,
+  ).run(workId, herdrWorkTerminalName(workId), herdrWorkSessionPath(dir, workId), repoDir, Date.now());
+
+  // Present an external blocked gate (simulating operator later unblocked locally in terminal)
+  const blockedGate = await hostRef.presentExternalBlockedGate({ workId, question: "Need input", gateKey: "gk-local" });
+  assert.equal(blockedGate.status, "presented");
+
+  // Also insert a v2_pending_gates row to verify reportWorkResult returns unknown when v2 gate is pending
+  eventStore.db.prepare(
+    `INSERT INTO v2_pending_gates (gate_id, work_id, task_id, payload_hash, expected_sha, entry)
+     VALUES ('v2-gate-13', ?, '13', 'hash13', NULL, 'apply_change')`,
+  ).run(workId);
+
+  const sessionPath = herdrWorkSessionPath(dir, workId);
+  writeFileSync(sessionPath, `${JSON.stringify({
+    type: "message",
+    id: "turn-final-13",
+    message: { role: "assistant", content: [{ type: "text", text: "Done after local unblock" }] },
+  })}\n`);
+
+  // (a) v2_pending_gates causes reportWorkResult to return unknown -> onResult throws -> last_delivered_entry_id stays null
+  await assert.rejects(() => adapter.reconcileWork(workId), /work_result_delivery_unknown/);
+  assert.equal(adapter.getHandle(workId)?.lastDeliveredEntryId, null);
+  // External blocked gate was cleared, while v2_pending_gates was untouched
+  assert.equal(hostRef.getPendingGate(blockedGate.gateId), undefined);
+  assert.ok(hostRef.getPendingGate("v2-gate-13"));
+
+  // (b) Once v2_pending_gates clears and Discord succeeds, reconcileWork advances last_delivered_entry_id
+  eventStore.db.prepare(`DELETE FROM v2_pending_gates WHERE gate_id = 'v2-gate-13'`).run();
+  failResultReport = false;
+  const recOk = await adapter.reconcileWork(workId);
+  assert.equal(recOk.state, "completed_turn");
+  assert.equal(adapter.getHandle(workId)?.lastDeliveredEntryId, "turn-final-13");
+});
+
+test("R5 Blocker 4: start_work returns already_active for active legacy Pi Durable work without spawning Herdr terminal", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sth-r5-b4-"));
+  const repoDir = join(dir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test");
+  const store = new DurableStore(eventStore);
+  const storage = await openNodeSqliteStorage(join(dir, "durable.sqlite3"));
+  const models = createModels();
+  const registry = createRegistry();
+
+  let hcRunCount = 0;
+  const hcExec = async (args: string[]): Promise<string> => {
+    if (args[0] === "run") hcRunCount += 1;
+    if (args[0] === "ls") return JSON.stringify({ terminals: [] });
+    throw new Error(`unexpected hc command: ${args.join(" ")}`);
+  };
+  const herdrWorkAdapter = createHerdrWorkAdapter({ store, stateDir: dir, hcExec });
+  let harness!: Harness;
+  const host = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "bot-1", githubApp: "app-1" },
+    scopeAllowsRepository: () => true,
+    github: { read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } }, write: { async write() { return "unused"; } } },
+    worktrees: { async ensure() { return { path: repoDir }; } },
+    registryContext: async (repository) => ({ repository, localPath: repoDir, agentsPath: "AGENTS.md", promptPaths: [] }),
+    presentGate: async () => {},
+    revalidateApplyChange: async () => ({ ok: true }),
+    herdrWorkAdapter,
+  });
+  registry.install(host.scopeExtension());
+  harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  const convId = await host.openScopeConversation("channel:100");
+  const fakeApi = {
+    conversationId: convId,
+    taskId: 1 as never,
+    callId: "c-legacy",
+    commit: async <T>(fn: (tx: never) => Promise<T> | T) => fn({ doc: async () => ({ scopeId: "channel:100", id: convId }) } as never),
+  } as never;
+
+  const wId = workKey("owner/alpha", "issue#14", "legacy objective");
+  store.registerWorkIndex({
+    workId: wId,
+    repository: "owner/alpha",
+    target: "issue#14",
+    anchorTaskId: "t-14",
+    childConversationId: "999",
+    discordScopeId: "channel:100",
+  });
+
+  const startTool = host.scopeTools("channel:100").find((tool) => tool.name === "start_work")!;
+  const res = await startTool.execute({
+    repository: "owner/alpha",
+    target: "issue#14",
+    capability: "read",
+    objective: "legacy objective",
+  } as never, fakeApi, BACKGROUND_CONTEXT);
+  const payload = JSON.parse(res.output?.[0]?.type === "text" ? res.output[0].text : "");
+  assert.equal(payload.status, "already_active");
+  assert.equal(payload.workId, wId);
+  assert.equal(hcRunCount, 0);
+});
+
+test("R5 Blockers 5 & 6 and Fix 7: repos error/secret redaction, blocked gate secret redaction, and dynamic v2ObjectReader", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sth-r5-b567-"));
+  const repoDir = join(dir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test");
+  const store = new DurableStore(eventStore);
+  const storage = await openNodeSqliteStorage(join(dir, "durable.sqlite3"));
+  const models = createModels();
+  const registry = createRegistry();
+
+  let secretState: readonly string[] | undefined = ["SyntheticKnownValue"];
+  let listReposMode: "ok" | "corrupt" = "ok";
+  const presented: HumanGateRequest[] = [];
+  let harness!: Harness;
+  const host = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "bot-1", githubApp: "app-1" },
+    github: { read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } }, write: { async write() { return "unused"; } } },
+    worktrees: { async ensure() { return { path: repoDir }; } },
+    registryContext: async (repository) => ({ repository, localPath: repoDir, agentsPath: "AGENTS.md", promptPaths: [] }),
+    presentGate: async (req) => { presented.push(req); },
+    revalidateApplyChange: async () => ({ ok: true }),
+    secrets: () => secretState,
+    listRepos: () => {
+      if (listReposMode === "corrupt") {
+        throw new Error(`registry_invalid: /Users/secret/path/bad_alias`);
+      }
+      return {
+        repos: [{
+          id: "ghp_syntheticPatAlias1234567890123456",
+          repository: "owner/alpha",
+          canonicalPath: "/Users/secret/alpha",
+          botEnabled: true,
+          hasAgentsMd: true,
+          configuredWorkflow: true,
+          discordChannel: "project",
+          channelId: "111",
+        }],
+        skipped: [],
+      };
+    },
+  });
+  registry.install(host.scopeExtension());
+  harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  const convId = await host.openScopeConversation("channel:100");
+  const fakeApi = {
+    conversationId: convId,
+    taskId: 1 as never,
+    callId: "c-sec",
+    commit: async <T>(fn: (tx: never) => Promise<T> | T) => fn({ doc: async () => ({ scopeId: "channel:100", id: convId }) } as never),
+  } as never;
+  const inspectTool = host.scopeTools("channel:100").find((tool) => tool.name === "inspect")!;
+
+  // Blocker 5: PAT-shaped id is redacted
+  const okRes = await inspectTool.execute({ query: "repos" } as never, fakeApi, BACKGROUND_CONTEXT);
+  const okText = okRes.output?.[0]?.type === "text" ? okRes.output[0].text : "";
+  assert.equal(okText.includes("ghp_syntheticPatAlias"), false);
+  assert.equal(okText.includes("[REDACTED]"), true);
+
+  // Blocker 5: corrupted registry error maps to stable path-free code
+  listReposMode = "corrupt";
+  const errRes = await inspectTool.execute({ query: "repos" } as never, fakeApi, BACKGROUND_CONTEXT);
+  assert.equal(errRes.isError, true);
+  const errText = errRes.output?.[0]?.type === "text" ? errRes.output[0].text : "";
+  assert.equal(errText.includes("/Users/secret"), false);
+  assert.equal(errText.includes("bad_alias"), false);
+  assert.deepEqual(JSON.parse(errText), { error: "registry_invalid" });
+
+  // Blocker 5: secrets() === undefined fails closed
+  listReposMode = "ok";
+  secretState = undefined;
+  const unavailRes = await inspectTool.execute({ query: "repos" } as never, fakeApi, BACKGROUND_CONTEXT);
+  assert.equal(unavailRes.isError, true);
+  assert.deepEqual(JSON.parse(unavailRes.output?.[0]?.type === "text" ? unavailRes.output[0].text : ""), { error: "redaction_unavailable" });
+
+  // Blocker 6: blocked gate redacts known secret, and withholds entire prompt when secrets() === undefined
+  const wId = workKey("owner/alpha", "issue#15", "sec");
+  store.registerWorkIndex({
+    workId: wId,
+    repository: "owner/alpha",
+    target: "issue#15",
+    anchorTaskId: "t-15",
+    childConversationId: `herdr:${herdrWorkTerminalName(wId)}`,
+    discordScopeId: "channel:100",
+  });
+  secretState = ["SyntheticKnownValue"];
+  await host.presentExternalBlockedGate({ workId: wId, question: "Use token SyntheticKnownValue?", gateKey: "gk-sec-1" });
+  assert.equal(presented[0]?.payload.verbatimRequired.prompt.includes("SyntheticKnownValue"), false);
+  assert.equal(presented[0]?.payload.verbatimRequired.prompt.includes("[REDACTED]"), true);
+
+  secretState = undefined;
+  await host.presentExternalBlockedGate({ workId: wId, question: "Another secret SyntheticKnownValue?", gateKey: "gk-sec-2" });
+  assert.equal(presented[1]?.payload.verbatimRequired.prompt, "[REDACTED]");
+
+  // Fix 7: createV2ObjectReader with getters immediately sees hot-reloaded workflows
+  const liveV2Workflows = new Map();
+  const reader = createV2ObjectReader({
+    readObject: async (ref) => ({
+      kind: "issue",
+      repository: ref.repository.fullName,
+      number: 1,
+      title: "ok",
+      state: "open",
+      url: "https://example.test/1",
+    }) as never,
+    resolveRepositoryId: async () => 42,
+    v2Workflows: () => liveV2Workflows,
+  });
+  await assert.rejects(() => reader.readForHost({ repository: "owner/new-repo", kind: "issue", number: 1 }), /unknown_repository/);
+  liveV2Workflows.set("owner/new-repo", {
+    version: 2,
+    repository: "owner/new-repo",
+    repoRoot: repoDir,
+    discordChannel: "project",
+    approval: { approverGroup: "approvers" },
+    serviceIdentity: { actorId: "bot-1", githubApp: "app-1" },
+    routing: { notice: [], agent: ["issues.opened"] },
+  });
+  const loaded = await reader.readForHost({ repository: "owner/new-repo", kind: "issue", number: 1 });
+  assert.equal(loaded.title, "ok");
 });

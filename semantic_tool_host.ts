@@ -51,7 +51,7 @@ import { redactInlineLocalPaths } from "./path_redaction.ts";
 import { configureReadOnlyChildTools } from "./project_agent.ts";
 import { loadRolePrompt, renderRoleInstructions } from "./project_prompts.ts";
 import type { SkippedRegistryEntry } from "./repo_registry.ts";
-import { redactSecretText } from "./text_redact.ts";
+import { redactSecretText, type SecretRedactionConfig } from "./text_redact.ts";
 import {
   canonicalPayloadSummary,
   createWorkLockManager,
@@ -210,6 +210,7 @@ export interface SemanticToolHostDeps {
     repos: ControlPlaneRepoInfo[];
     skipped: SkippedRegistryEntry[];
   };
+  secrets?: SecretRedactionConfig;
   hcExec?: (args: string[]) => Promise<string>;
   localCollaborator?: LocalCollaboratorPort;
   localCollaborationTargets?:
@@ -231,6 +232,7 @@ interface PendingGateEntry {
   payloadHash: string;
   expectedSha: string | null;
   entry: HumanGateEntry;
+  kind?: HumanGateKind;
 }
 
 export function createLiveGitHubApplyRevalidator(deps: {
@@ -343,11 +345,17 @@ function toCompatibleWorkflowForObjectRead(workflow: Workflow | WorkflowV2): Wor
   };
 }
 
+type WorkflowMapOrGetter<T> = ReadonlyMap<string, T> | (() => ReadonlyMap<string, T> | undefined);
+
+function resolveWorkflowMap<T>(source: WorkflowMapOrGetter<T> | undefined): ReadonlyMap<string, T> | undefined {
+  return typeof source === "function" ? source() : source;
+}
+
 export function createV2ObjectReader(deps: {
   readObject: ReadObject;
   resolveRepositoryId: (repository: string, signal?: AbortSignal) => Promise<number>;
-  workflows?: ReadonlyMap<string, Workflow>;
-  v2Workflows?: ReadonlyMap<string, WorkflowV2>;
+  workflows?: WorkflowMapOrGetter<Workflow>;
+  v2Workflows?: WorkflowMapOrGetter<WorkflowV2>;
 }): {
   readObjectV2: (ref: ObjectRef, workflow: WorkflowV2, signal?: AbortSignal) => Promise<ObjectState>;
   readForHost: (input: { repository: string; kind: "issue" | "pull_request"; number: number }, signal?: AbortSignal) => Promise<ObjectState>;
@@ -377,7 +385,7 @@ export function createV2ObjectReader(deps: {
     },
     async readForHost(input: { repository: string; kind: "issue" | "pull_request"; number: number }, signal?: AbortSignal): Promise<ObjectState> {
       const repo = input.repository.toLowerCase();
-      const wf = deps.v2Workflows?.get(repo) ?? deps.workflows?.get(repo);
+      const wf = resolveWorkflowMap(deps.v2Workflows)?.get(repo) ?? resolveWorkflowMap(deps.workflows)?.get(repo);
       if (!wf) throw new Error(`unknown_repository:${repo}`);
       const repoId = await resolveRepoId(repo, signal);
       return deps.readObject(
@@ -660,6 +668,7 @@ export interface SemanticToolHost {
     question: string;
     gateKey: string;
   }): Promise<{ gateId: string; status: "presented" | "already_pending" | "ignored_terminal" }>;
+  clearExternalBlockedGates(workId: string): void;
   resolveGate(reply: HumanGateReply, ctx?: Context): Promise<{ ok: true } | { ok: false; reason: string }>;
   stopWork(input: { workId: string; disposition: WorkTerminalDisposition; reason: string }, ctx?: Context): Promise<StopOutcome | StopWorkResult>;
   reportWorkResult(input: { workId: string; summary: string; reportKey?: string }): Promise<{ status: "receipt" | "unknown"; effectId: string; remoteReceipt?: string }>;
@@ -720,6 +729,14 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       payload_hash TEXT NOT NULL,
       expected_sha TEXT,
       entry TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS herdr_pending_gates (
+      gate_id TEXT PRIMARY KEY,
+      work_id TEXT NOT NULL,
+      gate_key TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      request_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL
     ) STRICT;
   `);
 
@@ -933,17 +950,59 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     ].join("\n");
   }
 
+  function saveExternalBlockedGate(entry: {
+    gateId: string;
+    workId: string;
+    gateKey: string;
+    payloadHash: string;
+    request: HumanGateRequest;
+  }): void {
+    externalBlockedGates.set(entry.gateId, {
+      workId: entry.workId,
+      payloadHash: entry.payloadHash,
+      gateKey: entry.gateKey,
+    });
+    deps.store.events.db.prepare(
+      `INSERT OR REPLACE INTO herdr_pending_gates (gate_id, work_id, gate_key, payload_hash, request_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(entry.gateId, entry.workId, entry.gateKey, entry.payloadHash, JSON.stringify(entry.request), now());
+  }
+
+  function loadExternalBlockedGate(gateId: string): { workId: string; payloadHash: string; gateKey: string } | undefined {
+    const cached = externalBlockedGates.get(gateId);
+    if (cached) return cached;
+    const row = deps.store.events.db.prepare(
+      `SELECT work_id, gate_key, payload_hash FROM herdr_pending_gates WHERE gate_id = ?`,
+    ).get(gateId) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    const loaded = {
+      workId: String(row.work_id),
+      gateKey: String(row.gate_key),
+      payloadHash: String(row.payload_hash),
+    };
+    externalBlockedGates.set(gateId, loaded);
+    return loaded;
+  }
+
+  function deleteExternalBlockedGate(gateId: string): void {
+    externalBlockedGates.delete(gateId);
+    deps.store.events.db.prepare(`DELETE FROM herdr_pending_gates WHERE gate_id = ?`).run(gateId);
+  }
+
   function clearExternalGatesForWork(workId: string): void {
     for (const [gateId, gate] of externalBlockedGates) {
       if (gate.workId === workId) externalBlockedGates.delete(gateId);
     }
+    deps.store.events.db.prepare(`DELETE FROM herdr_pending_gates WHERE work_id = ?`).run(workId);
   }
 
   function hasExternalPendingGate(workId: string): boolean {
     for (const gate of externalBlockedGates.values()) {
       if (gate.workId === workId) return true;
     }
-    return false;
+    return !!deps.store.events.db.prepare(
+      `SELECT 1 FROM herdr_pending_gates WHERE work_id = ? LIMIT 1`,
+    ).get(workId);
   }
 
   function makeInspectTool(defaultScopeId?: string): ToolRegistration {
@@ -1077,15 +1136,32 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
             if (!deps.listRepos) {
               return toolJson({ repos: [], skippedCount: 0, skippedReasons: [] });
             }
-            const result = deps.listRepos({ includeDisabled: args.includeDisabled });
+            const knownSecrets = deps.secrets ? deps.secrets() : [];
+            if (knownSecrets === undefined) {
+              return toolJson({ error: "redaction_unavailable" }, true);
+            }
+            let result: { repos: ControlPlaneRepoInfo[]; skipped: SkippedRegistryEntry[] };
+            try {
+              result = deps.listRepos({ includeDisabled: args.includeDisabled });
+            } catch (error) {
+              const msg = error instanceof Error ? error.message : "";
+              const code = msg.startsWith("registry_invalid")
+                ? "registry_invalid"
+                : msg === "registry_unsafe" || msg === "registry_unreadable"
+                  ? "repo_registry_unreadable"
+                  : "repo_registry_unavailable";
+              return toolJson({ error: code }, true);
+            }
+            const sanitize = (value: string | null) =>
+              value === null ? null : redactInlineLocalPaths(redactSecretText(value, knownSecrets));
             return toolJson({
               repos: result.repos.map(({ id, repository, botEnabled, hasAgentsMd, configuredWorkflow, discordChannel, channelId }) => ({
-                id,
-                repository,
+                id: sanitize(id),
+                repository: sanitize(repository),
                 botEnabled,
                 hasAgentsMd,
                 configuredWorkflow,
-                discordChannel,
+                discordChannel: sanitize(discordChannel),
                 channelId,
               })),
               skippedCount: result.skipped.length,
@@ -1129,6 +1205,17 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
             }
             if (existing.disposition !== null) {
               return toolJson({ outcome: "ignored_terminal", workId: existing.workId, disposition: existing.disposition });
+            }
+            const isHerdrOwned =
+              deps.herdrWorkAdapter.getHandle(existing.workId) !== null
+              || existing.childConversationId.startsWith("herdr:");
+            if (!isHerdrOwned) {
+              return toolJson({
+                workId: existing.workId,
+                repository: existing.repository,
+                target: existing.target,
+                status: "already_active",
+              });
             }
           }
           const worktree = await deps.worktrees.ensure({
@@ -2044,10 +2131,18 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       if (!work || work.disposition !== null) {
         return { gateId, status: "ignored_terminal" as const };
       }
-      if (externalBlockedGates.has(gateId)) {
+      if (loadExternalBlockedGate(gateId)) {
         return { gateId, status: "already_pending" as const };
       }
-      const redactedQuestion = redactInlineLocalPaths(redactSecretText(input.question, []));
+      let redactedQuestion: string;
+      if (deps.secrets) {
+        const knownSecrets = deps.secrets();
+        redactedQuestion = knownSecrets === undefined
+          ? "[REDACTED]"
+          : redactInlineLocalPaths(redactSecretText(input.question, knownSecrets));
+      } else {
+        redactedQuestion = redactInlineLocalPaths(redactSecretText(input.question, []));
+      }
       const verbatim = buildVerbatim({
         title: `后台工作需要你的输入 (${work.repository})`,
         prompt: redactedQuestion,
@@ -2071,32 +2166,33 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
           targetRef: work.target,
         },
       };
-      externalBlockedGates.set(gateId, {
+      await deps.presentGate(request);
+      saveExternalBlockedGate({
+        gateId,
         workId: input.workId,
-        payloadHash,
         gateKey: input.gateKey,
+        payloadHash,
+        request,
       });
-      try {
-        await deps.presentGate(request);
-      } catch (error) {
-        externalBlockedGates.delete(gateId);
-        throw error;
-      }
       return { gateId, status: "presented" as const };
+    },
+
+    clearExternalBlockedGates(workId: string): void {
+      clearExternalGatesForWork(workId);
     },
 
     async resolveGate(
       reply: HumanGateReply,
       ctx: Context = BACKGROUND_CONTEXT,
     ): Promise<{ ok: true } | { ok: false; reason: string }> {
-      const extGate = externalBlockedGates.get(reply.gateId);
+      const extGate = loadExternalBlockedGate(reply.gateId);
       if (extGate) {
         if (reply.payloadHash !== extGate.payloadHash) {
           return { ok: false, reason: "payload_hash_mismatch" };
         }
         const work = deps.store.getWorkIndex(extGate.workId);
         if (!work || work.disposition !== null) {
-          externalBlockedGates.delete(reply.gateId);
+          deleteExternalBlockedGate(reply.gateId);
           return { ok: false, reason: "work_terminal" };
         }
         const text = reply.inputText?.trim() || reply.optionId?.trim() || "";
@@ -2108,13 +2204,13 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
         }
         const sent = await deps.herdrWorkAdapter.sendWork({ workId: extGate.workId, text });
         if ("outcome" in sent) {
-          externalBlockedGates.delete(reply.gateId);
+          deleteExternalBlockedGate(reply.gateId);
           return { ok: false, reason: "work_terminal" };
         }
         if (sent.status !== "sent") {
           return { ok: false, reason: "herdr_send_failed" };
         }
-        externalBlockedGates.delete(reply.gateId);
+        deleteExternalBlockedGate(reply.gateId);
         return { ok: true };
       }
       const outcome = await this.deliverGateReply(reply, true, ctx);
@@ -2128,12 +2224,12 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       ctx: Context = BACKGROUND_CONTEXT,
     ): Promise<GateOutcome> {
       if (!actorAuthorised) return "unauthorized";
-      const extGate = externalBlockedGates.get(reply.gateId);
+      const extGate = loadExternalBlockedGate(reply.gateId);
       if (extGate) {
         if (reply.payloadHash !== extGate.payloadHash) return "invalid";
         const work = deps.store.getWorkIndex(extGate.workId);
         if (work && work.disposition !== null) {
-          externalBlockedGates.delete(reply.gateId);
+          deleteExternalBlockedGate(reply.gateId);
           return "ignored_terminal";
         }
         const text = reply.inputText?.trim() || reply.optionId?.trim() || "";
@@ -2141,12 +2237,12 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
         if (!deps.herdrWorkAdapter) return "closed";
         const sent = await deps.herdrWorkAdapter.sendWork({ workId: extGate.workId, text });
         if ("outcome" in sent) {
-          externalBlockedGates.delete(reply.gateId);
+          deleteExternalBlockedGate(reply.gateId);
           return "ignored_terminal";
         }
         if (sent.status === "not_found") return "not_found";
         if (sent.status !== "sent") return "closed";
-        externalBlockedGates.delete(reply.gateId);
+        deleteExternalBlockedGate(reply.gateId);
         return "delivered";
       }
       const gate = loadPendingGate(reply.gateId);
@@ -2262,7 +2358,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     },
 
     getPendingGate(gateId: string): PendingGateEntry | undefined {
-      const extGate = externalBlockedGates.get(gateId);
+      const extGate = loadExternalBlockedGate(gateId);
       if (extGate) {
         return {
           gateId,
@@ -2271,6 +2367,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
           payloadHash: extGate.payloadHash,
           expectedSha: null,
           entry: "ask_operator",
+          kind: "input",
         };
       }
       return loadPendingGate(gateId);

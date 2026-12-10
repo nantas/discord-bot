@@ -8,7 +8,7 @@ import {
   defaultRegistryPath, discoverRegistryRepos, removeRegistryRepo, setRegistryRepoBotEnabled, upsertRegistryRepo,
   workflowSlug, writeWorkflowFileAtomic, type SkippedRegistryEntry,
 } from "./repo_registry.ts";
-import { redactSecretText } from "./text_redact.ts";
+import { redactSecretText, type SecretRedactionConfig } from "./text_redact.ts";
 
 /**
  * Identity of whoever asked for a control-plane change. Only a Discord operator can authorize a
@@ -374,13 +374,14 @@ export async function handleReposCommandInteraction(
     config: NativeConfig;
     operatorGroup?: string;
     ops: Pick<ReturnType<typeof createOperatorSelfOps>, "listRepos" | "setRepoBot" | "removeRepo">;
-    secrets?: readonly string[];
+    secrets?: SecretRedactionConfig;
   },
   interaction: ReposCommandInteraction,
 ): Promise<void> {
+  const resolvedSecrets = deps.secrets ? deps.secrets() : [];
   const reply = (text: string) =>
     interaction.reply({
-      content: formatSafeReposReply(text, deps.secrets),
+      content: formatSafeReposReply(text, resolvedSecrets ?? []),
       flags: EPHEMERAL_FLAG,
     });
 
@@ -396,6 +397,13 @@ export async function handleReposCommandInteraction(
 
   try {
     assertAuthorizedOperator(deps.config, actor, deps.operatorGroup);
+    if (resolvedSecrets === undefined) {
+      await interaction.reply({
+        content: "当前脱敏配置暂不可用，已暂停输出仓库信息。",
+        flags: EPHEMERAL_FLAG,
+      });
+      return;
+    }
     const subcommand = interaction.options.getSubcommand();
     switch (subcommand) {
       case "list": {

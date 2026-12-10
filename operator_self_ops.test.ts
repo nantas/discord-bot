@@ -585,16 +585,23 @@ test("/repos slash handler enforces operator authorization and emits zero local 
     makeInteraction({ userId: outsiderId, subcommand: "list" }),
     makeInteraction({ userId: operatorId, bot: true, subcommand: "disable", repoId: "alpha" }),
   ]) {
-    await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops, secrets: [secretToken] }, denied.interaction);
+    await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops, secrets: () => [secretToken] }, denied.interaction);
     assert.equal(denied.replies.length, 1);
     assert.equal(denied.replies[0]?.flags, 64);
     assert.equal(denied.replies[0]?.content, "你没有执行仓库管理命令的权限。");
   }
   assert.equal((f.readRegistry().repos.alpha as { bot?: boolean } | undefined)?.bot, undefined);
 
+  // When secrets() returns undefined, output is strictly withheld (fail-closed)
+  const unavailableSecrets = makeInteraction({ userId: operatorId, subcommand: "list" });
+  await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops, secrets: () => undefined }, unavailableSecrets.interaction);
+  assert.equal(unavailableSecrets.replies.length, 1);
+  assert.equal(unavailableSecrets.replies[0]?.flags, 64);
+  assert.equal(unavailableSecrets.replies[0]?.content, "当前脱敏配置暂不可用，已暂停输出仓库信息。");
+
   // Authorized list excludes disabled by default and never leaks local paths
   const listDefault = makeInteraction({ userId: operatorId, subcommand: "list" });
-  await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops, secrets: [secretToken] }, listDefault.interaction);
+  await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops, secrets: () => [secretToken] }, listDefault.interaction);
   const reply1 = listDefault.replies[0]!;
   assert.equal(reply1.flags, 64);
   assert.equal(reply1.content.includes("alpha"), true);
@@ -606,7 +613,7 @@ test("/repos slash handler enforces operator authorization and emits zero local 
 
   // include_disabled: true shows disabled repo
   const listAll = makeInteraction({ userId: operatorId, subcommand: "list", includeDisabled: true });
-  await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops, secrets: [secretToken] }, listAll.interaction);
+  await handleReposCommandInteraction({ config: config(), operatorGroup: "operators", ops, secrets: () => [secretToken] }, listAll.interaction);
   assert.equal(listAll.replies[0]?.content.includes("gamma"), true);
   assert.equal(listAll.replies[0]?.content.includes("禁用"), true);
 

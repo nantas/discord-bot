@@ -15,6 +15,7 @@ import {
   createV2HerdrInventoryPort,
   createV2WorktreeLister,
   dispatchHumanGateButton,
+  dispatchHumanGateModal,
   instructionWorkflows,
   isDiscordHumanGateActorAuthorized,
 } from "./self_ops.ts";
@@ -200,8 +201,8 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
     const readObject = createGitHubObjectReader(githubFetcher, undefined, true);
     const v2ObjectReader = createV2ObjectReader({
       readObject,
-      workflows: config.workflows,
-      v2Workflows: config.v2Workflows,
+      workflows: () => currentConfig!.workflows,
+      v2Workflows: () => currentConfig!.v2Workflows,
       async resolveRepositoryId(repository, signal) {
         const response = await githubFetcher(`https://api.github.com/repos/${repository}`, { signal });
         if (!response.ok) {
@@ -342,7 +343,11 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
       hcExec: async (args) => (await execFileAsync("hc", args, { timeout: 15_000, signal: shutdown.signal })).stdout,
       onResult: async ({ workId, summary, reportKey }) => {
         if (!semanticHost) throw new Error("semantic_host_unavailable");
-        await semanticHost.reportWorkResult({ workId, summary, reportKey });
+        semanticHost.clearExternalBlockedGates(workId);
+        const res = await semanticHost.reportWorkResult({ workId, summary, reportKey });
+        if (res.status === "unknown") {
+          throw new Error("work_result_delivery_unknown");
+        }
       },
       onBlocked: async ({ workId, question, gateKey }) => {
         if (!semanticHost) throw new Error("semantic_host_unavailable");
@@ -391,6 +396,7 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
       ),
       herdrWorkAdapter,
       listRepos: (opts) => operatorSelfOps!.listRepos(opts),
+      secrets: controlPlaneSecrets,
       onReportWorkResult: workResultPort.onReportWorkResult,
       reconcileWorkResult: workResultPort.reconcileWorkResult,
     });
@@ -451,12 +457,23 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
       const options = {signal: shutdown.signal};
       const failed = () => console.error("Discord 交互回复失败");
       if (interaction.isModalSubmit()) {
-        void handleApprovalModalSubmit(runtime, interaction, options)?.catch(failed);
+        if (interaction.customId.startsWith("hg-modal:")) {
+          void dispatchHumanGateModal(interaction, {
+            host: semanticHost,
+            isActorAuthorized: (actor, pending) => {
+              const work = store.getWorkIndex(pending.workId);
+              return !!work && isDiscordHumanGateActorAuthorized(currentConfig!, work, actor);
+            },
+            reply: content => interaction.reply({ content, flags: MessageFlags.Ephemeral }),
+          }).catch(failed);
+        } else {
+          void handleApprovalModalSubmit(runtime, interaction, options)?.catch(failed);
+        }
       } else if (interaction.isChatInputCommand() && interaction.commandName === "inbox") {
         void handleInboxCommandInteraction(store, currentConfig!, interaction, controlPlaneSecrets, consoleUrl).catch(failed);
       } else if (interaction.isChatInputCommand() && interaction.commandName === "repos") {
         void handleReposCommandInteraction(
-          { config: currentConfig!, ops: operatorSelfOps!, secrets: controlPlaneSecrets() ?? [] },
+          { config: currentConfig!, ops: operatorSelfOps!, secrets: controlPlaneSecrets },
           interaction,
         ).catch(failed);
       } else if (interaction.isButton()) {

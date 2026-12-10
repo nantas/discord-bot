@@ -304,11 +304,26 @@ export function instructionWorkflows(config: {
 }
 
 export type HumanGateHostPort = {
-  getPendingGate(gateId: string): { workId: string; payloadHash: string; expectedSha: string | null } | undefined;
+  getPendingGate(gateId: string): { workId: string; payloadHash: string; expectedSha: string | null; kind?: string } | undefined;
   deliverGateReply(reply: { gateId: string; payloadHash: string; actorId: string; sha: string | null; optionId: string | null;
     inputText: string | null }, actorAuthorised: boolean): Promise<string>;
 };
-export type HumanGateButton = { customId: string; user: { id: string; bot: boolean }; guildId?: string | null };
+export type HumanGateButton = {
+  customId: string;
+  user: { id: string; bot: boolean };
+  guildId?: string | null;
+  showModal?: (modal: {
+    custom_id: string;
+    title: string;
+    components: { type: number; components: { type: number; custom_id: string; label: string; style: number; required: boolean; max_length?: number }[] }[];
+  }) => Promise<unknown>;
+};
+export type HumanGateModalSubmit = {
+  customId: string;
+  user: { id: string; bot: boolean };
+  guildId?: string | null;
+  fields: { getTextInputValue(customId: string): string };
+};
 
 export type DiscordGateConfig = {
   workflows: ReadonlyMap<string, { approval: { approverGroup: string } }>;
@@ -330,6 +345,7 @@ export function isDiscordHumanGateActorAuthorized(config: DiscordGateConfig, wor
 }
 
 const humanGateButtonPattern = /^hg:([^:\s]+):([^\s]+)$/;
+const humanGateModalPattern = /^hg-modal:([^:\s]+)$/;
 
 /** Human replies for the semantic host's gate outcomes; unknown outcomes stay generic. */
 export const humanGateOutcomeText: Record<string, string> = {
@@ -358,8 +374,73 @@ export async function dispatchHumanGateButton(interaction: HumanGateButton, deps
   const pending = deps.host.getPendingGate(gateId);
   if (!pending) return false;
   const authorized = await deps.isActorAuthorized(interaction, pending);
+  if (optionId === "input" && pending.kind === "input") {
+    if (!authorized) {
+      await deps.reply(humanGateOutcomeText.unauthorized);
+      return true;
+    }
+    if (!interaction.showModal) {
+      await deps.reply("确认卡暂时无法打开输入框，请稍后重试。");
+      return true;
+    }
+    await interaction.showModal({
+      custom_id: `hg-modal:${gateId}`,
+      title: "输入回复",
+      components: [{
+        type: 1,
+        components: [{
+          type: 4,
+          custom_id: "reply",
+          label: "回复内容",
+          style: 2,
+          required: true,
+          max_length: 1500,
+        }],
+      }],
+    });
+    return true;
+  }
   const outcome = await deps.host.deliverGateReply({ gateId, payloadHash: pending.payloadHash, actorId: interaction.user.id,
     sha: pending.expectedSha, optionId, inputText: null }, authorized);
+  await deps.reply(humanGateOutcomeText[outcome] ?? "确认卡暂时无法处理，请稍后重试。");
+  return true;
+}
+
+/**
+ * Routes one `hg-modal:` submission to `deliverGateReply` with `inputText`.
+ * Returns `false` when the modal customId does not belong to HumanGate.
+ */
+export async function dispatchHumanGateModal(interaction: HumanGateModalSubmit, deps: {
+  host?: HumanGateHostPort;
+  isActorAuthorized: (interaction: HumanGateModalSubmit, pending: { workId: string }) => boolean | Promise<boolean>;
+  reply: (content: string) => Promise<unknown>;
+}): Promise<boolean> {
+  const match = humanGateModalPattern.exec(interaction.customId);
+  if (!match || !deps.host) return false;
+  const [, gateId] = match;
+  const pending = deps.host.getPendingGate(gateId);
+  if (!pending) {
+    await deps.reply(humanGateOutcomeText.not_found);
+    return true;
+  }
+  const authorized = await deps.isActorAuthorized(interaction, pending);
+  if (!authorized) {
+    await deps.reply(humanGateOutcomeText.unauthorized);
+    return true;
+  }
+  const inputText = interaction.fields.getTextInputValue("reply").trim();
+  if (!inputText) {
+    await deps.reply("请输入有效的回复内容。");
+    return true;
+  }
+  const outcome = await deps.host.deliverGateReply({
+    gateId,
+    payloadHash: pending.payloadHash,
+    actorId: interaction.user.id,
+    sha: null,
+    optionId: null,
+    inputText,
+  }, authorized);
   await deps.reply(humanGateOutcomeText[outcome] ?? "确认卡暂时无法处理，请稍后重试。");
   return true;
 }
