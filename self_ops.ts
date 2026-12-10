@@ -4,7 +4,13 @@ import { homedir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { redactSecretText } from "./text_redact.ts";
 import { deploymentPathsOverlap } from "./deployment_paths.ts";
-import { redactLocalPaths } from "./path_redaction.ts";
+import { splitDiscordReply } from "./discord_reply.ts";
+import type { DurableStore } from "./durable_store.ts";
+import type { EffectRecord, WorkIndexRecord } from "./durable_v2_types.ts";
+import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
+import { redactInlineLocalPaths, redactLocalPaths } from "./path_redaction.ts";
+import { readRuntimeRelease, type RuntimeReleaseInfo } from "./runtime_release.ts";
+import type { ReconcileResult } from "./work_control.ts";
 
 // ---------------------------------------------------------------------------
 // Redaction
@@ -360,4 +366,131 @@ export async function dispatchHumanGateButton(interaction: HumanGateButton, deps
 
 export function mergeGateId(pendingId: string) {
   return createHash("sha256").update(`self-deploy-merge:${pendingId}`).digest("hex");
+}
+
+// ---------------------------------------------------------------------------
+// V2 production ports (inspect & result push)
+// ---------------------------------------------------------------------------
+
+export function createV2HealthCheckPort(deps: {
+  store: DurableStore;
+  startedAt: number;
+  readRelease?: () => RuntimeReleaseInfo;
+  now?: () => number;
+  pid?: number;
+}): () => Record<string, unknown> {
+  const readRelease = deps.readRelease ?? (() => readRuntimeRelease(new URL("./release.json", import.meta.url)));
+  const now = deps.now ?? Date.now;
+  const pid = deps.pid ?? process.pid;
+  return () => {
+    const runtime = readRelease();
+    const row = deps.store.events.db.prepare(
+      "SELECT COUNT(*) AS count FROM work_index WHERE disposition IS NULL",
+    ).get() as { count: number } | undefined;
+    return {
+      status: "ok",
+      timestamp: now(),
+      pid,
+      startedAt: deps.startedAt,
+      runtime: {
+        mode: runtime.mode,
+        releaseId: runtime.releaseId,
+        sha: runtime.sha,
+        shortSha: runtime.shortSha,
+        builtAt: runtime.builtAt,
+        sourceRef: runtime.sourceRef,
+      },
+      activeWorks: Number(row?.count ?? 0),
+    };
+  };
+}
+
+export function createV2WorktreeLister(deps: {
+  store: DurableStore;
+  worktreeFor: (repository: string) => { path: string };
+}): () => Promise<readonly { repository: string; path: string; workId: string }[]> {
+  return async () => {
+    const rows = deps.store.events.db.prepare(
+      "SELECT work_id, repository FROM work_index WHERE disposition IS NULL ORDER BY rowid ASC",
+    ).all() as Array<{ work_id: string; repository: string }>;
+    const items: { repository: string; path: string; workId: string }[] = [];
+    for (const row of rows) {
+      try {
+        const wt = deps.worktreeFor(row.repository);
+        items.push({ repository: row.repository, path: wt.path, workId: row.work_id });
+      } catch {
+        // Skip works whose workflow is no longer configured.
+      }
+    }
+    return items;
+  };
+}
+
+export function createV2HerdrInventoryPort(
+  hcExec: (args: string[]) => Promise<string>,
+): () => Promise<LocalInventoryResult> {
+  return async () => {
+    try {
+      return await listLocalHerdrInventory(hcExec);
+    } catch {
+      return "unknown";
+    }
+  };
+}
+
+export function createDiscordWorkResultPort(deps: {
+  store: DurableStore;
+  postMessage: (channelId: string, body: { content: string; nonce: string; enforce_nonce: true; allowed_mentions: { parse: [] } }) => Promise<string>;
+  findMessage: (channelId: string, marker: string, since: number) => Promise<string | undefined>;
+  secrets: () => readonly string[] | undefined;
+  now?: () => number;
+}): {
+  onReportWorkResult: (input: { work: WorkIndexRecord; effectId: string; summary: string }) => Promise<string>;
+  reconcileWorkResult: (effect: EffectRecord) => Promise<ReconcileResult>;
+} {
+  const now = deps.now ?? Date.now;
+  const resolveSince = (effectId: string) =>
+    deps.store.getEffectCreatedAt(effectId) ?? (now() - 86_400_000);
+  return {
+    async onReportWorkResult({ work, effectId, summary }) {
+      const channelId = work.discordScopeId.match(/^channel:([1-9][0-9]*)$/)?.[1];
+      if (!channelId) throw new Error("v2_result_channel_unavailable");
+      const knownSecrets = deps.secrets();
+      const cleaned = redactSecretText(redactInlineLocalPaths(summary), knownSecrets).trim();
+      const segments = splitDiscordReply(cleaned || "任务已完成。");
+      const endMarker = `r:${effectId.slice(0, 16)}:end`;
+      const since = resolveSince(effectId);
+      let lastMessageId = "";
+      for (let i = 0; i < segments.length; i += 1) {
+        const marker = i === segments.length - 1 ? endMarker : `r:${effectId.slice(0, 16)}:${i}`;
+        let existing: string | undefined;
+        try {
+          existing = await deps.findMessage(channelId, marker, since);
+        } catch (error) {
+          throw new Error("result_history_unavailable", { cause: error });
+        }
+        const messageId = existing ?? await deps.postMessage(channelId, {
+          content: `${segments[i]}\n-# ${marker}`,
+          nonce: marker,
+          enforce_nonce: true,
+          allowed_mentions: { parse: [] },
+        });
+        lastMessageId = messageId;
+      }
+      return lastMessageId;
+    },
+    async reconcileWorkResult(effect) {
+      const work = deps.store.getWorkIndex(effect.workId);
+      const channelId = work?.discordScopeId.match(/^channel:([1-9][0-9]*)$/)?.[1];
+      if (!channelId) return { status: "unknown" };
+      const endMarker = `r:${effect.effectId.slice(0, 16)}:end`;
+      const since = resolveSince(effect.effectId);
+      try {
+        const found = await deps.findMessage(channelId, endMarker, since);
+        return found ? { status: "found", remoteReceipt: found } : { status: "absent" };
+      } catch {
+        return { status: "unknown" };
+      }
+    },
+  };
 }

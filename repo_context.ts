@@ -28,13 +28,14 @@ export function readRepoInstructionContext(input: {
   config: RepoContextSource;
   registryPath?: string;
   mode?: "read" | "write";
+  onWarning?: (message: string) => void;
 }): RepoInstructionRead {
   if (input.mode !== undefined && input.mode !== "read" && input.mode !== "write") throw new Error("repo_context_mode");
   if (!isRepositoryName(input.repository)) throw new Error("repository_not_admitted");
   const workflow = input.config.workflows.get(input.repository);
   if (!workflow) throw new Error("repository_not_admitted");
   if (!input.allowedRepos.includes(input.repository)) throw new Error("repository_not_allowed");
-  const registry = readRegistry(input.registryPath ?? defaultRegistryPath);
+  const registry = readRegistry(input.registryPath ?? defaultRegistryPath, input.onWarning ?? ((message) => console.warn(message)));
   let repoRoot: string;
   try {
     repoRoot = realpathSync.native(workflow.repoRoot);
@@ -145,15 +146,15 @@ function readRegularFile(path: string) {
   }
 }
 
-function readRegistry(path: string) {
+function readRegistry(path: string, onWarning?: (message: string) => void) {
   try {
-    return parseRegistry(readRegularFile(path));
+    return parseRegistry(readRegularFile(path), onWarning);
   } catch {
     throw new Error("registry_invalid");
   }
 }
 
-function parseRegistry(text: string) {
+function parseRegistry(text: string, onWarning?: (message: string) => void) {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -166,19 +167,28 @@ function parseRegistry(text: string) {
   const repos = (parsed as { repos: unknown }).repos;
   if (!repos || typeof repos !== "object" || Array.isArray(repos)) throw new Error("registry_invalid");
   const paths = new Set<string>();
+  let index = 0;
   for (const [id, value] of Object.entries(repos)) {
+    index += 1;
     if (!isRegistryId(id) || !value || typeof value !== "object" || Array.isArray(value)) throw new Error("registry_invalid");
     const keys = Object.keys(value);
     if (keys.length !== 1 || keys[0] !== "path") throw new Error("registry_invalid");
     const repoPath = (value as { path: unknown }).path;
     if (typeof repoPath !== "string" || !isRegistryPath(repoPath)) throw new Error("registry_invalid");
     let canonical: string;
+    let isDir = false;
     try {
       canonical = realpathSync.native(repoPath);
+      isDir = statSync(canonical).isDirectory();
     } catch {
-      throw new Error("registry_invalid");
+      onWarning?.(`Skipping repo_registry entry #${index}: missing_or_unreadable`);
+      continue;
     }
-    if (paths.has(canonical) || !statSync(canonical).isDirectory()) throw new Error("registry_invalid");
+    if (!isDir) {
+      onWarning?.(`Skipping repo_registry entry #${index}: not_a_directory`);
+      continue;
+    }
+    if (paths.has(canonical)) throw new Error("registry_invalid");
     paths.add(canonical);
   }
   return paths;

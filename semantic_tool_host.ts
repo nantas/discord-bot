@@ -1,11 +1,13 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
+  AssistantEntry,
   configure,
   defineDoc,
   defineDocFamily,
   defineExtension,
   defineSignal,
   defineTool,
+  GenerationTask,
   hook,
   InboxDoc,
   LiveDoc,
@@ -759,6 +761,21 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
   const worktreeRootsByChild = new Map<string, string>();
   const submittedEventKeys = new Set<string>();
 
+  async function resolveChildWorktreeRoot(childConversationId: string): Promise<string | undefined> {
+    const cached = worktreeRootsByChild.get(childConversationId);
+    if (cached) return cached;
+    const work = getWorkIndexByChild(deps.store, childConversationId);
+    if (!work) return undefined;
+    const ensured = await deps.worktrees.ensure({
+      repository: work.repository,
+      workId: work.workId,
+      target: work.target,
+      capability: "read",
+    });
+    worktreeRootsByChild.set(childConversationId, ensured.path);
+    return ensured.path;
+  }
+
   function buildScopeInstructions(
     scopeId: string,
     visibleRepositories: readonly { repository: string; capability: "read" | "write" | "none" }[] = [],
@@ -802,7 +819,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       replay: "safe",
       callers: ["model", "tools"],
       async execute(args, api) {
-        const root = worktreeRootsByChild.get(String(api.conversationId));
+        const root = await resolveChildWorktreeRoot(String(api.conversationId));
         if (!root) return toolJson({ error: "worktree_root_not_bound" }, true);
         try {
           return toolJson(readWorkspaceFile(root, args.path, { offset: args.offset, limit: args.limit }));
@@ -820,7 +837,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       replay: "safe",
       callers: ["model", "tools"],
       async execute(args, api) {
-        const root = worktreeRootsByChild.get(String(api.conversationId));
+        const root = await resolveChildWorktreeRoot(String(api.conversationId));
         if (!root) return toolJson({ error: "worktree_root_not_bound" }, true);
         try {
           return toolJson(listWorkspaceDir(root, args.path ?? "."));
@@ -840,7 +857,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       replay: "safe",
       callers: ["model", "tools"],
       async execute(args, api) {
-        const root = worktreeRootsByChild.get(String(api.conversationId));
+        const root = await resolveChildWorktreeRoot(String(api.conversationId));
         if (!root) return toolJson({ error: "worktree_root_not_bound" }, true);
         try {
           return toolJson(searchWorkspaceText(root, args.pattern, { path: args.path, maxMatches: args.maxMatches }));
@@ -928,7 +945,13 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
               : listLocalHerdrInventory(() => { throw new Error("herdr_runner_unavailable"); })) as LocalInventoryResult;
             const effectiveScope = callerScopeId ?? childWork?.discordScopeId;
             if (inventory !== "unknown" && effectiveScope) {
-              const visibleWorkIds = new Set(listWorksForScope(deps.store, effectiveScope).map((w) => w.workId));
+              const scopeWorks = listWorksForScope(deps.store, effectiveScope);
+              const visibleWorkIds = new Set(scopeWorks.map((w) => w.workId));
+              await Promise.all(
+                scopeWorks
+                  .filter((w) => w.disposition === null && !worktreeRootsByChild.has(w.childConversationId))
+                  .map((w) => resolveChildWorktreeRoot(w.childConversationId).catch(() => undefined)),
+              );
               const visibleRoots = new Set(
                 [...worktreeRootsByChild.entries()]
                   .filter(([cid]) => {
@@ -1609,6 +1632,100 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     return base;
   }
 
+  function reportWorkResult(input: { workId: string; summary: string; reportKey?: string }) {
+    const effectId = stableKey("result_report", input.workId, input.reportKey ?? input.summary);
+    const payloadSummary = canonicalPayloadSummary("result_report", { workId: input.workId, summary: input.summary });
+    return locks.withWorkLock(input.workId, async () => {
+      if (!deps.onReportWorkResult) throw new Error("report_work_result_port_unavailable");
+      const existingEffect = deps.store.getEffect(effectId);
+      if (existingEffect) {
+        if (
+          existingEffect.workId !== input.workId
+          || existingEffect.intent !== "result_report"
+          || existingEffect.canonicalPayloadSummary !== payloadSummary
+        ) {
+          throw new Error(`work_effect_conflict: ${effectId}`);
+        }
+        if (existingEffect.settlement === "receipt") {
+          return { status: "receipt" as const, effectId, remoteReceipt: existingEffect.remoteReceipt! };
+        }
+      }
+      const currentWork = deps.store.getWorkIndex(input.workId);
+      const hasPendingGate = !!deps.store.events.db.prepare(
+        "SELECT 1 FROM v2_pending_gates WHERE work_id = ? LIMIT 1",
+      ).get(input.workId);
+      if (!currentWork || currentWork.disposition !== null || hasPendingGate) {
+        return { status: "unknown" as const, effectId };
+      }
+      deps.store.beginWorkEffect({
+        effectId,
+        workId: input.workId,
+        intent: "result_report",
+        canonicalPayloadSummary: payloadSummary,
+      });
+      const { claimed, effect } = deps.store.markWorkEffectUnknown(effectId);
+      if (effect.settlement === "receipt") {
+        return { status: "receipt" as const, effectId, remoteReceipt: effect.remoteReceipt! };
+      }
+      if (!claimed && effect.settlement === "unknown") {
+        if (deps.reconcileWorkResult) {
+          const rec = await deps.reconcileWorkResult(effect);
+          if (rec.status === "found") {
+            const saved = deps.store.recordWorkEffectReceipt(effectId, rec.remoteReceipt);
+            return { status: "receipt" as const, effectId, remoteReceipt: saved.remoteReceipt! };
+          }
+          if (rec.status !== "absent") {
+            return { status: "unknown" as const, effectId };
+          }
+        } else {
+          return { status: "unknown" as const, effectId };
+        }
+      }
+      try {
+        const remoteReceipt = await deps.onReportWorkResult({ work: currentWork, effectId, summary: input.summary });
+        const saved = deps.store.recordWorkEffectReceipt(effectId, remoteReceipt);
+        return { status: "receipt" as const, effectId, remoteReceipt: saved.remoteReceipt! };
+      } catch (error) {
+        if (error instanceof Error && error.message === "result_history_unavailable") {
+          return { status: "unknown" as const, effectId };
+        }
+        throw error;
+      }
+    });
+  }
+
+  const childCompletionAfterRunHook = hook(GenerationTask, {
+    async afterRun(run, api, context) {
+      if (!deps.onReportWorkResult) return undefined;
+      const work = getWorkIndexByChild(deps.store, String(api.conversationId));
+      if (!work || work.disposition !== null) return undefined;
+      if (deps.store.events.db.prepare("SELECT 1 FROM v2_pending_gates WHERE work_id = ? LIMIT 1").get(work.workId)) {
+        return undefined;
+      }
+      const entry = await api.entry(run.answer, context);
+      const assistant = AssistantEntry.is(entry) ? entry.model?.[0] : undefined;
+      const text = Array.isArray(assistant?.content)
+        ? assistant.content
+            .filter((part): part is { type: "text"; text: string } =>
+              !!part && typeof part === "object" && part.type === "text" && typeof part.text === "string")
+            .map((part) => part.text)
+            .join("")
+            .trim()
+        : "";
+      if (!text) return undefined;
+      try {
+        await reportWorkResult({
+          workId: work.workId,
+          summary: text,
+          reportKey: String(run.answer),
+        });
+      } catch {
+        // Leave the effect as unknown for reconciliation without faulting the child generation task.
+      }
+      return undefined;
+    },
+  });
+
   const defaultScopeExtension = defineExtension({
     name: "v2.scope",
     tools: scopeTools(),
@@ -1616,12 +1733,12 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
   const childReadExtension = defineExtension({
     name: "v2.child.read",
     tools: childTools("read"),
-    hooks: [],
+    hooks: [childCompletionAfterRunHook],
   });
   const childWriteExtension = defineExtension({
     name: "v2.child.write",
     tools: childTools("write"),
-    hooks: [applyChangeBeforeToolHook],
+    hooks: [applyChangeBeforeToolHook, childCompletionAfterRunHook],
   });
 
   function scopeExtension(_scopeId?: string): Extension {
@@ -1802,35 +1919,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       }, { ...input, ctx });
     },
 
-    reportWorkResult(input: { workId: string; summary: string; reportKey?: string }) {
-      const effectId = stableKey("result_report", input.workId, input.reportKey ?? input.summary);
-      return locks.withWorkLock(input.workId, async () => {
-        if (!deps.onReportWorkResult) throw new Error("report_work_result_port_unavailable");
-        deps.store.beginWorkEffect({
-          effectId,
-          workId: input.workId,
-          intent: "result_report",
-          canonicalPayloadSummary: canonicalPayloadSummary("result_report", { workId: input.workId, summary: input.summary }),
-        });
-        const { claimed, effect } = deps.store.markWorkEffectUnknown(effectId);
-        if (effect.settlement === "receipt") {
-          return { status: "receipt" as const, effectId, remoteReceipt: effect.remoteReceipt! };
-        }
-        if (!claimed && effect.settlement === "unknown") {
-          if (deps.reconcileWorkResult) {
-            const rec = await deps.reconcileWorkResult(effect);
-            if (rec.status === "found") {
-              const saved = deps.store.recordWorkEffectReceipt(effectId, rec.remoteReceipt);
-              return { status: "receipt" as const, effectId, remoteReceipt: saved.remoteReceipt! };
-            }
-          }
-          return { status: "unknown" as const, effectId };
-        }
-        const remoteReceipt = await deps.onReportWorkResult({ work: deps.store.getWorkIndex(input.workId)!, effectId, summary: input.summary });
-        const saved = deps.store.recordWorkEffectReceipt(effectId, remoteReceipt);
-        return { status: "receipt" as const, effectId, remoteReceipt: saved.remoteReceipt! };
-      });
-    },
+    reportWorkResult,
 
     sendDiscordMessage(input: { workId: string; channelId: string; text: string; messageKey?: string }) {
       const effectId = stableKey("discord_send", input.workId, input.channelId, input.messageKey ?? input.text);

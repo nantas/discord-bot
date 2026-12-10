@@ -210,6 +210,7 @@ export class DurableStore {
         approval_ref TEXT,
         remote_receipt TEXT,
         settlement TEXT NOT NULL CHECK (settlement IN ('open', 'receipt', 'unknown')),
+        created_at INTEGER,
         CHECK (
           (settlement = 'receipt' AND remote_receipt IS NOT NULL AND length(trim(remote_receipt, char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279))) > 0)
           OR (settlement IN ('open', 'unknown') AND remote_receipt IS NULL)
@@ -219,6 +220,9 @@ export class DurableStore {
       `);
       if (!events.db.prepare("PRAGMA table_info(transactions)").all().some(({ name }) => name === "terminalCreatedMs")) {
         events.db.exec("ALTER TABLE transactions ADD COLUMN terminalCreatedMs INTEGER");
+      }
+      if (!events.db.prepare("PRAGMA table_info(effects)").all().some(({ name }) => name === "created_at")) {
+        events.db.exec("ALTER TABLE effects ADD COLUMN created_at INTEGER");
       }
       const nativeActionColumns = events.db.prepare("PRAGMA table_info(native_action_events)").all();
       if (!nativeActionColumns.some(({ name }) => name === "next_attempt_at")) {
@@ -1276,6 +1280,13 @@ export class DurableStore {
     ).get(effectId));
   }
 
+  getEffectCreatedAt(effectId: string): number | undefined {
+    const row = this.events.db.prepare(
+      `SELECT created_at FROM effects WHERE effect_id = ?`,
+    ).get(effectId) as { created_at: unknown } | undefined;
+    return typeof row?.created_at === "number" ? row.created_at : undefined;
+  }
+
   listWorkEffects(workId: string): EffectRecord[] {
     return this.events.db.prepare(
       `SELECT effect_id, work_id, intent, canonical_payload_summary, approval_ref, remote_receipt, settlement
@@ -1313,13 +1324,14 @@ export class DurableStore {
         return existing;
       }
       this.run(
-        `INSERT INTO effects (effect_id, work_id, intent, canonical_payload_summary, approval_ref, remote_receipt, settlement)
-         VALUES (?, ?, ?, ?, ?, NULL, 'open')`,
+        `INSERT INTO effects (effect_id, work_id, intent, canonical_payload_summary, approval_ref, remote_receipt, settlement, created_at)
+         VALUES (?, ?, ?, ?, ?, NULL, 'open', ?)`,
         effect.effectId,
         effect.workId,
         effect.intent,
         effect.canonicalPayloadSummary,
         approvalRef,
+        this.now(),
       );
       return this.getEffect(effect.effectId)!;
     });

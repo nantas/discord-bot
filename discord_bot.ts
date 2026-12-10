@@ -1,11 +1,21 @@
+import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
 import { ApplicationCommandType, Client, Events, GatewayIntentBits, MessageFlags, PermissionFlagsBits, Routes, type APIMessage, type ButtonInteraction, type SendableChannels } from "discord.js";
 import { createDialogueService } from "./discord_dialogue.ts";
 import { redactSecretText, type SecretRedactionConfig } from "./text_redact.ts";
 import { createSelfDeploy } from "./self_deploy.ts";
 import { readRepoInstructionContext } from "./repo_context.ts";
-import { dispatchHumanGateButton, instructionWorkflows, isDiscordHumanGateActorAuthorized } from "./self_ops.ts";
+import {
+  createDiscordWorkResultPort,
+  createV2HealthCheckPort,
+  createV2HerdrInventoryPort,
+  createV2WorktreeLister,
+  dispatchHumanGateButton,
+  instructionWorkflows,
+  isDiscordHumanGateActorAuthorized,
+} from "./self_ops.ts";
 import { EventStore, openPersistentCooldownStore } from "./event_store.ts";
 import { configureBotModels } from "./bot_models.ts";
 import { logReady } from "./bot_ready.ts";
@@ -40,6 +50,8 @@ function required(env: NodeJS.ProcessEnv, name: string) {
   return value;
 }
 
+const execFileAsync = promisify(execFile);
+const startedAt = Date.now();
 const native = process.argv[2] === "--instance";
 const shutdown = new AbortController();
 let state: ReturnType<typeof openNativeState> | undefined;
@@ -295,6 +307,21 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
       if (typeof result.id !== "string") throw new Error("discord_message_unknown");
       return result.id;
     };
+    const workResultPort = createDiscordWorkResultPort({
+      store,
+      secrets: controlPlaneSecrets,
+      async postMessage(channelId, body) {
+        const result = await discord.rest.post(Routes.channelMessages(channelId), {
+          body,
+          signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(30_000)]),
+        }) as APIMessage;
+        if (typeof result.id !== "string") throw new Error("discord_message_unknown");
+        return result.id;
+      },
+      findMessage(channelId, marker, since) {
+        return findBotMessage(channelId, marker, since, AbortSignal.any([shutdown.signal, AbortSignal.timeout(30_000)]));
+      },
+    });
     semanticHost = openSemanticToolHost({
       harness: projectAgent.harness,
       store,
@@ -309,7 +336,10 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
           serviceIdentity: v2ServiceIdentity,
         }),
       },
-      worktrees: { async ensure({ repository }) { return v2Worktree(config, repository); } },
+      worktrees: {
+        async ensure({ repository }) { return v2Worktree(config, repository); },
+        list: createV2WorktreeLister({ store, worktreeFor: repository => v2Worktree(config, repository) }),
+      },
       registryContext: async (repository) =>
         readRepoInstructionContext({ repository, allowedRepos: admittedRepos, config: { workflows: instructionWorkflows(config) } }).context,
       presentGate: async (request) => {
@@ -324,6 +354,12 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
         requiredIssueStage: "ready",
         isActorAuthorized: isWorkflowActorAuthorized,
       }),
+      healthCheck: createV2HealthCheckPort({ store, startedAt }),
+      herdrInventory: createV2HerdrInventoryPort(async (args) =>
+        (await execFileAsync("hc", args, { timeout: 5_000, signal: shutdown.signal })).stdout,
+      ),
+      onReportWorkResult: workResultPort.onReportWorkResult,
+      reconcileWorkResult: workResultPort.reconcileWorkResult,
     });
     // W3 `hg:` buttons: self-deploy cards first, then the semantic host's pending gates.
     dispatchGate = interaction => dispatchHumanGateButton(interaction, {
