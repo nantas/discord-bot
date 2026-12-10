@@ -30,6 +30,8 @@ export interface SkippedRegistryEntry {
   id: string;
   path: string;
   reason: "missing_or_not_directory";
+  /** False only for an explicit `"bot": false`. Omitted means enabled. */
+  botEnabled: boolean;
 }
 
 export interface DiscoverRegistryOptions {
@@ -210,7 +212,7 @@ export function discoverRegistryRepos(options: DiscoverRegistryOptions = {}): { 
   for (const entry of resolved) {
     if (!entry.botEnabled && !includeDisabled) continue;
     if (entry.canonicalPath === undefined) {
-      skipped.push({ id: entry.id, path: entry.path, reason: "missing_or_not_directory" });
+      skipped.push({ id: entry.id, path: entry.path, reason: "missing_or_not_directory", botEnabled: entry.botEnabled });
       options.onWarning?.(`repo_registry_entry_skipped:#${entry.index}:missing_or_not_directory`);
       continue;
     }
@@ -316,7 +318,7 @@ function assertPlainDirectory(path: string, error: string) {
 
 // One normalized file per repository. The validated repository name contains a single slash, so the
 // slug never introduces a path separator or a traversal component.
-function workflowSlug(repository: string) {
+export function workflowSlug(repository: string) {
   const [owner, name, ...rest] = repository.split("/");
   if (!owner || !name || rest.length) throw new Error("workflow_invalid");
   return `${owner}__${name}`.toLowerCase();
@@ -333,14 +335,23 @@ export function writeInstanceWorkflowOverride(instanceDir: string, workflow: unk
   if (!isWorkflowConfigV2(text)) throw new Error("workflow_invalid");
   const parsed = parseWorkflowConfigV2(text, "实例工作流");
   const target = join(canonical, "workflows", `${workflowSlug(parsed.repository)}.json`);
-  const directory = dirname(target);
-  if (!assertPlainDirectory(directory, "workflow_path_invalid")) {
+  if (!assertPlainDirectory(dirname(target), "workflow_path_invalid")) {
     try {
-      mkdirSync(directory, { mode: workflowsDirectoryMode });
+      mkdirSync(dirname(target), { mode: workflowsDirectoryMode });
     } catch {
       throw new Error("workflow_unwritable");
     }
   }
+  return writeWorkflowFileAtomic(target, workflow);
+}
+
+/** Validates a v2 workflow and atomically replaces `target`, refusing to write through a link. */
+export function writeWorkflowFileAtomic(target: string, workflow: unknown) {
+  const text = JSON.stringify(workflow, null, 2);
+  if (!isWorkflowConfigV2(text)) throw new Error("workflow_invalid");
+  parseWorkflowConfigV2(text, "实例工作流");
+  const directory = dirname(target);
+  if (!assertPlainDirectory(directory, "workflow_path_invalid")) throw new Error("workflow_path_invalid");
   const existing = lstatSync(target, { throwIfNoEntry: false });
   if (existing && (existing.isSymbolicLink() || !existing.isFile())) throw new Error("workflow_path_invalid");
   const temp = join(directory, `.${basename(target)}.${randomUUID()}.tmp`);

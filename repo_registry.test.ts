@@ -82,8 +82,8 @@ test("discovers enabled repositories and skips dead paths without failing the re
   assert.equal(discovered.repos[1].repository, "nantas/discord-bot");
   assert.equal(discovered.repos[1].hasAgentsMd, false);
   assert.deepEqual(discovered.skipped, [
-    { id: aliasSentinel, path: f.dead, reason: "missing_or_not_directory" },
-    { id: "file", path: f.plainFile, reason: "missing_or_not_directory" },
+    { id: aliasSentinel, path: f.dead, reason: "missing_or_not_directory", botEnabled: true },
+    { id: "file", path: f.plainFile, reason: "missing_or_not_directory", botEnabled: true },
   ]);
   assert.deepEqual(warnings, [
     "repo_registry_entry_skipped:#3:missing_or_not_directory",
