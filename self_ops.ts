@@ -304,7 +304,7 @@ export function instructionWorkflows(config: {
 }
 
 export type HumanGateHostPort = {
-  getPendingGate(gateId: string): { workId: string; payloadHash: string; expectedSha: string | null; kind?: string } | undefined;
+  getPendingGate(gateId: string): { workId: string; payloadHash: string; expectedSha: string | null; kind?: string; entry?: string } | undefined;
   deliverGateReply(reply: { gateId: string; payloadHash: string; actorId: string; sha: string | null; optionId: string | null;
     inputText: string | null }, actorAuthorised: boolean): Promise<string>;
 };
@@ -374,7 +374,7 @@ export async function dispatchHumanGateButton(interaction: HumanGateButton, deps
   const pending = deps.host.getPendingGate(gateId);
   if (!pending) return false;
   const authorized = await deps.isActorAuthorized(interaction, pending);
-  if (optionId === "input" && pending.kind === "input") {
+  if (optionId === "input" && (pending.kind === "input" || (pending.kind === undefined && pending.entry === "ask_operator"))) {
     if (!authorized) {
       await deps.reply(humanGateOutcomeText.unauthorized);
       return true;

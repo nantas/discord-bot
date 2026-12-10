@@ -3095,3 +3095,105 @@ test("R5-round2 Fix 3: concurrent stopWork(handed_off) during presentGate preven
   const countRow = eventStore.db.prepare(`SELECT COUNT(*) AS count FROM herdr_pending_gates WHERE work_id = ?`).get(workId) as { count: number };
   assert.equal(countRow.count, 0);
 });
+
+test("R5-round3: legacy v2_pending_gates row without kind column opens modal on hg:<id>:input and delivers inputText", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sth-r5r3-legacy-"));
+  const repoDir = join(dir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  const eventsDbPath = join(dir, "events.sqlite3");
+
+  // Create legacy v2_pending_gates table WITHOUT kind column and insert an ask_operator row
+  const legacyEventStore = new EventStore(eventsDbPath, "test");
+  legacyEventStore.db.exec(`
+    CREATE TABLE v2_pending_gates (
+      gate_id TEXT PRIMARY KEY,
+      work_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      expected_sha TEXT,
+      entry TEXT NOT NULL
+    ) STRICT;
+  `);
+  const legacyGateId = "ab".repeat(32);
+  const legacyPayloadHash = "cd".repeat(32);
+  const workId = workKey("owner/alpha", "issue#24", "legacy-kind");
+  legacyEventStore.db.prepare(
+    `INSERT INTO v2_pending_gates (gate_id, work_id, task_id, payload_hash, expected_sha, entry)
+     VALUES (?, ?, '99', ?, NULL, 'ask_operator')`,
+  ).run(legacyGateId, workId, legacyPayloadHash);
+  legacyEventStore.close();
+
+  // Reopen with current openSemanticToolHost (runs ALTER TABLE ADD COLUMN kind TEXT)
+  const eventStore = new EventStore(eventsDbPath, "test");
+  const store = new DurableStore(eventStore);
+  const registry = createRegistry();
+  const signalled: unknown[] = [];
+  const fakeHarness = {
+    async root() { throw new Error("unused"); },
+    async conversation() { return undefined; },
+    async signal(taskId: unknown, _sig: unknown, key: string, value: unknown) {
+      signalled.push({ taskId, key, value });
+      return "delivered" as const;
+    },
+  } as unknown as Harness;
+
+  const host = openSemanticToolHost({
+    harness: fakeHarness,
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "bot-1", githubApp: "app-1" },
+    github: { read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } }, write: { async write() { return "unused"; } } },
+    worktrees: { async ensure() { return { path: repoDir }; } },
+    registryContext: async (repository) => ({ repository, localPath: repoDir, agentsPath: "AGENTS.md", promptPaths: [] }),
+    presentGate: async () => {},
+    revalidateApplyChange: async () => ({ ok: true }),
+  });
+  registry.install(host.scopeExtension());
+  store.registerWorkIndex({
+    workId,
+    repository: "owner/alpha",
+    target: "issue#24",
+    anchorTaskId: "t-24",
+    childConversationId: "24",
+    discordScopeId: "channel:100",
+  });
+  t.after(async () => {
+    eventStore.close();
+  });
+
+  const pending = host.getPendingGate(legacyGateId);
+  assert.ok(pending);
+  assert.equal(pending.kind, undefined);
+  assert.equal(pending.entry, "ask_operator");
+
+  const modals: { custom_id: string }[] = [];
+  const btnHandled = await dispatchHumanGateButton({
+    customId: `hg:${legacyGateId}:input`,
+    user: { id: "op-1", bot: false },
+    showModal: async (m) => { modals.push(m); },
+  }, {
+    deployButton: async () => false,
+    host,
+    isActorAuthorized: () => true,
+    reply: async () => assert.fail("legacy ask_operator input button must open modal"),
+  });
+  assert.equal(btnHandled, true);
+  assert.equal(modals[0]?.custom_id, `hg-modal:${legacyGateId}`);
+  assert.equal(signalled.length, 0);
+
+  const modalReplies: string[] = [];
+  const modalHandled = await dispatchHumanGateModal({
+    customId: modals[0]!.custom_id,
+    user: { id: "op-1", bot: false },
+    fields: { getTextInputValue: () => "Legacy reply text" },
+  }, {
+    host,
+    isActorAuthorized: () => true,
+    reply: async (msg) => { modalReplies.push(msg); },
+  });
+  assert.equal(modalHandled, true);
+  assert.equal(modalReplies[0], "已提交，事务将继续推进。");
+  assert.equal(signalled.length, 1);
+  assert.equal((signalled[0] as { value: { inputText: string; optionId: null } }).value.inputText, "Legacy reply text");
+  assert.equal((signalled[0] as { value: { inputText: string; optionId: null } }).value.optionId, null);
+});
