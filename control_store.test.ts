@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 import { ControlStore, WorkLock, canonicalJson, retiredTables, sha256 } from "./control_store.ts";
 
 const secret = "sk-live-abcdefghijklmnop";
+const legacyObjectiveSecret = "OpaqueLegacyObjective3857";
 
 function store(context: TestContext, suffix = "", knownSecrets: () => readonly string[] = () => [secret]) {
   const root = mkdtempSync(join(tmpdir(), "control-store-"));
@@ -79,7 +80,7 @@ function seedLegacy(path: string) {
     INSERT INTO v2_pending_gates(gate_id, work_id) VALUES ('gate', 'w-1');
     INSERT INTO herdr_pending_gates(gate_id, work_id) VALUES ('gate', 'w-1');
     INSERT INTO herdr_work_handles VALUES ('w-1', 'tabc');
-    INSERT INTO work_index VALUES ('w-stopped', 'owner/repo', 'issue#1', '1', 'conv', 'channel:100', 'stopped');
+    INSERT INTO work_index VALUES ('w-stopped', 'owner/repo', 'issue#1 ${legacyObjectiveSecret} /Users/fixture/private.md', '1', 'conv', 'channel:100', 'stopped');
     INSERT INTO work_index VALUES ('w-open', 'owner/repo', 'issue#2', '2', 'conv', 'channel:100', NULL);
     INSERT INTO effects VALUES ('e-receipt', 'w-stopped', 'issue.create', '{}', NULL, 'https://github.com/owner/repo/issues/9', 'receipt');
     INSERT INTO effects VALUES ('e-unknown', 'w-open', 'discord-send', '{}', NULL, NULL, 'unknown');
@@ -105,7 +106,7 @@ test("opening a populated legacy database twice is idempotent, violates no forei
   const seededTables = (new DatabaseSync(path).prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get() as { n: number }).n;
 
   for (let pass = 0; pass < 2; pass++) {
-    const control = new ControlStore(root);
+    const control = new ControlStore(root, { knownSecrets: () => [legacyObjectiveSecret] });
     try {
       const { db } = control;
       for (const table of ["transactions", "transaction_leases", "runner_cleanup_queue", "transaction_sessions", "transaction_recovery_audit",
@@ -135,6 +136,8 @@ test("opening a populated legacy database twice is idempotent, violates no forei
 
       const works = new Map(control.listWorks().map(work => [work.workId, work]));
       assert.equal(works.size, 4, "three indexed works and one retired owner for orphan gates, on every pass");
+      assert.equal(works.get("w-stopped")?.objective, "issue#1 [REDACTED] [LOCAL PATH]");
+      assert.equal(db.prepare("SELECT objective FROM works WHERE work_id = 'w-stopped'").get()?.objective, "issue#1 [REDACTED] [LOCAL PATH]");
       assert.equal(works.get("w-stopped")?.status, "stopped");
       assert.equal(works.get("w-stopped")?.channelId, "100");
       assert.equal(works.get("w-open")?.status, "handed_off", "an unfinished legacy work is handed to a human instead of resumed");
@@ -310,4 +313,20 @@ test("the canonical gate payload hash binds custom option order and redacted lab
   assert.notEqual(first.payloadHash, swapped.payloadHash);
   assert.throws(() => control.resolveGate({ gateId: swapped.gateId, expectedPayloadHash: first.payloadHash, decidedBy: "1", decision: "approved" }), /gate_payload_mismatch/);
   assert.equal(control.getGate(swapped.gateId)?.status, "open");
+});
+
+
+test("opening a previous thin ledger redacts stored opaque objectives without altering lifecycle timestamps", context => {
+  const { control, stateDir } = store(context);
+  const work = control.createWork({ workId: "previous-thin", repo: "fixture/project", channelId: "900", objective: "Fixture" });
+  control.db.prepare("UPDATE works SET objective = ? WHERE work_id = ?").run(`Legacy ${legacyObjectiveSecret}`, work.workId);
+  control.clearRuntimeMeta("objective_redaction_v1");
+  control.close();
+  for (let pass = 0; pass < 2; pass++) {
+    const reopened = new ControlStore(stateDir, { knownSecrets: () => [legacyObjectiveSecret] });
+    try {
+      assert.deepEqual(reopened.getWork(work.workId), { ...work, objective: "Legacy [REDACTED]" });
+      assert.deepEqual(reopened.db.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally { reopened.close(); }
+  }
 });

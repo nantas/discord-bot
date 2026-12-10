@@ -320,6 +320,16 @@ export class ControlStore {
     if (!this.columns("gates").has("decision_option")) this.db.exec("ALTER TABLE gates ADD COLUMN decision_option TEXT");
     if (!this.columns("effects").has("approval_ref")) this.db.exec("ALTER TABLE effects ADD COLUMN approval_ref TEXT");
     this.importLegacyRows(now);
+    // Existing thin ledgers may already contain objectives written before write-boundary redaction.
+    if (this.getRuntimeMeta("objective_redaction_v1") !== true) {
+      const secrets = this.knownSecrets();
+      const redact = this.db.prepare("UPDATE works SET objective = ? WHERE work_id = ?");
+      for (const row of this.db.prepare("SELECT work_id, objective FROM works").all()) {
+        const objective = redactOutbound(String(row.objective), secrets);
+        if (objective !== row.objective) redact.run(objective, row.work_id);
+      }
+      this.setRuntimeMeta("objective_redaction_v1", true);
+    }
     this.dropRetiredTables();
     const violations = this.db.prepare("PRAGMA foreign_key_check").all();
     if (violations.length) throw new Error(`control_store_foreign_key_violation:${violations.map(row => String(row.table)).join(",")}`);

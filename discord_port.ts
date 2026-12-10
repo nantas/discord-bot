@@ -1,6 +1,6 @@
 import { Client, Events, MessageFlags, Routes, type APIMessage, type ButtonInteraction, type ChatInputCommandInteraction,
   type RESTPostAPIChannelMessageJSONBody } from "discord.js";
-import { splitDiscordReply } from "./discord_reply.ts";
+import { assertDiscordNonce, splitDiscordReply } from "./discord_reply.ts";
 import type { ControlDiscordPort, ControlPlane } from "./control_plane.ts";
 
 /** Guild slash commands; each maps to `ControlPlane.command(name, "<option values>")`. */
@@ -25,6 +25,7 @@ export interface DeployInteractions {
 export function createDiscordPort(client: Pick<Client, "rest">, shutdown: AbortController): ControlDiscordPort {
   return {
     async send(channelId, content, options = {}) {
+      if (options.nonce) assertDiscordNonce(options.nonce);
       const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(30_000)]);
       const parts = splitDiscordReply(content);
       let first = "";

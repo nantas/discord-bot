@@ -175,6 +175,7 @@ export type StartResult =
   | { outcome: "failed"; workId: string; reason: string };
 
 export type SendResult =
+  | { outcome: "superseded" }
   | { outcome: "sent"; workId: string; address: LocalTerminalAddress; launched: boolean }
   | { outcome: "ignored_terminal"; status: WorkStatus }
   | { outcome: "not_found" }
@@ -268,6 +269,7 @@ export class HerdrExecutor {
     if (byName.length > 1 || (byAddress && byAddress.name !== name)) return "ownership_mismatch";
     const terminal = byAddress ?? byName[0];
     if (!terminal) return "absent";
+    if (terminal.address !== work.herdrAddress && (!terminal.cwd || !work.worktreePath)) return "ownership_mismatch";
     if (terminal.cwd && (!work.worktreePath || canonicalDirectory(terminal.cwd) !== canonicalDirectory(work.worktreePath))) {
       return "ownership_mismatch";
     }
@@ -458,20 +460,20 @@ export class HerdrExecutor {
 
   private async resumeLocked(work: WorkRecord, pending: PendingResume): Promise<SendResult> {
     const workId = work.workId;
-    const receipt = this.readReceipt(work);
-    if (receipt && receipt.hash !== pending.receiptHash && receipt.receipt.status !== "blocked") {
-      this.store.setPendingResume(workId, null);
+    const settleReplacement = async (): Promise<SendResult | undefined> => {
+      const receipt = this.readReceipt(work);
+      if (!receipt || !pending.receiptHash || receipt.hash === pending.receiptHash) return;
+      this.finishResume(workId, pending);
       const applied = await this.applyReceipt(work, receipt.receipt, receipt.hash);
-      if (applied.state === "done" || applied.state === "failed") return { outcome: "ignored_terminal", status: applied.work.status };
-    }
+      return applied.state === "done" || applied.state === "failed"
+        ? { outcome: "ignored_terminal", status: applied.work.status } : { outcome: "superseded" };
+    };
+    const replacement = await settleReplacement();
+    if (replacement) return replacement;
     const bound = this.findTerminal(await this.readInventory(), work);
+    const lateReplacement = await settleReplacement();
+    if (lateReplacement) return lateReplacement;
     if (bound === "absent" && work.herdrAddress || typeof bound !== "string" && bound.state === "finished") {
-      const late = this.readReceipt(work);
-      if (late && late.hash !== pending.receiptHash && late.receipt.status !== "blocked") {
-        this.store.setPendingResume(workId, null);
-        const applied = await this.applyReceipt(work, late.receipt, late.hash);
-        if (applied.state === "done" || applied.state === "failed") return { outcome: "ignored_terminal", status: applied.work.status };
-      }
       await this.markDead(work, bound === "absent" ? undefined : bound);
       this.store.setPendingResume(workId, null);
       return { outcome: "failed", workId, reason: "herdr_dead" };
@@ -485,14 +487,17 @@ export class HerdrExecutor {
       this.ownershipFriction(work, "resume_delivery_failed");
       return { outcome: "unknown", reason: "inventory_unavailable" };
     }
-    // Consuming the exact receipt in SQLite avoids unlinking a replacement written during delivery.
+    this.finishResume(workId, pending);
+    return { outcome: "sent", workId, address: bound.address, launched: false };
+  }
+
+  private finishResume(workId: string, pending: PendingResume) {
     this.store.atomic(() => {
       this.store.setRuntimeMeta(`consumed_receipt:${workId}`, { gateId: pending.gateId, hash: pending.receiptHash });
       this.store.transitionWork(workId, "running");
       this.store.setPendingResume(workId, null);
       this.store.clearRuntimeMeta(`ownership:${workId}`);
     });
-    return { outcome: "sent", workId, address: bound.address, launched: false };
   }
 
   /** A finished or absent terminal with no receipt is a dead worker: fail once, record friction, stop polling. */
@@ -573,7 +578,7 @@ export class HerdrExecutor {
       const resumed = await this.resumeLocked(work, pending);
       work = this.store.getWork(workId)!;
       if (isTerminalWorkStatus(work.status)) return { state: "terminal", work };
-      if (resumed.outcome !== "sent") return { state: "unknown", workId };
+      if (resumed.outcome !== "sent" && resumed.outcome !== "superseded") return { state: "unknown", workId };
     }
     const receipt = await this.readAndApplyReceipt(work);
     if (receipt) return receipt;

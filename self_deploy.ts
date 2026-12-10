@@ -1,3 +1,4 @@
+import { assertDiscordNonce } from "./discord_reply.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -64,7 +65,9 @@ export type DeployJob = {
 };
 
 /** Deterministic HumanGate card for a merged `discord-bot` PR; the hash pins SHA, command and risk scope. */
-export type MergeGate = { gateId: string; payloadHash: string; behind: number; subjects: readonly string[]; pullRequest: string; deliveryPending?: true };
+export type MergeGate = { gateId: string; payloadHash: string; behind: number; subjects: readonly string[]; pullRequest: string; deliveryPending?: true; nonce?: string; messageId?: string };
+
+export type MergeOfferJournal = (offer: { gateId: string; targetSha: string; channelId: string; nonce: string; sent: boolean; messageId?: string }) => void;
 
 type Pending = Pick<DeployJob, "id" | "currentSha" | "targetSha" | "requestedBy" | "channelId" | "createdAt"> & {
   scope: string;
@@ -325,6 +328,7 @@ export function createSelfDeployMonitor({ state, signal, send, find, now = Date.
         } finally { unlock(); }
         try {
           const marker = `self-deploy:${job.id}`;
+          assertDiscordNonce(marker);
           const existing = attempted && await find?.(job.channelId, marker, job.finishedAt ?? job.createdAt, signal);
           if (!existing) {
             const outcome = job.status === "succeeded"
@@ -503,7 +507,7 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
   }
 
   // F4 Option A: a human merged a PR into `main`; offer the same confirmation as `/deploy`.
-  async function postMerge(pr: MergedPullRequest): Promise<MergeCardResult> {
+  async function postMerge(pr: MergedPullRequest, journal?: MergeOfferJournal): Promise<MergeCardResult> {
     const policy = current();
     if (!policy?.selfRepository || pr.repository.toLowerCase() !== policy.selfRepository.repository.toLowerCase()) {
       return { offered: false, reason: "repository_not_self" };
@@ -519,18 +523,21 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
     const key = `${pr.repository.toLowerCase()}#${pr.number}`;
     if (inFlightMergeKeys.has(key)) return { offered: false, reason: "already_pending" };
     inFlightMergeKeys.add(key);
-    try { return await offerMerged(pr, policy); } finally { inFlightMergeKeys.delete(key); }
+    try { return await offerMerged(pr, policy, journal); } finally { inFlightMergeKeys.delete(key); }
   }
 
-  async function offerMerged(pr: MergedPullRequest, policy: SelfDeployPolicy): Promise<MergeCardResult> {
+  async function offerMerged(pr: MergedPullRequest, policy: SelfDeployPolicy, journal?: MergeOfferJournal): Promise<MergeCardResult> {
     const channelId = policy.selfRepository!.channelId;
     const scope = scopeOf(policy);
     const existing = busy();
     if (existing) return { offered: false, reason: "busy" };
     const previous = state.pending().find(entry => entry.origin === "merge" && entry.gate?.pullRequest === String(pr.number) && entry.scope === scope);
     if (previous?.gate) {
-      if (!previous.gate.deliveryPending) return { offered: false, reason: "already_offered" };
-      if (previous.channelId === channelId && now() < previous.createdAt + confirmationMs) return sendMergeCard(previous, policy);
+      if (!previous.gate.deliveryPending) {
+        journalMergeOffer(previous, journal);
+        return { offered: false, reason: "already_offered" };
+      }
+      if (previous.channelId === channelId && now() < previous.createdAt + confirmationMs) return sendMergeCard(previous, policy, journal);
       state.removePending(previous.id);
     }
     const plan = await preflight(policy.deploy);
@@ -551,25 +558,42 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
     const pending: Pending = { id, currentSha: plan.currentSha, targetSha: plan.targetSha, channelId, requestedBy: `github:${pr.mergedById}`,
       createdAt: now(), scope, origin: "merge", gate: { gateId, payloadHash: "", behind: plan.behind, subjects: plan.subjects,
         pullRequest: String(pr.number), deliveryPending: true } };
-    return sendMergeCard(pending, latest);
+    return sendMergeCard(pending, latest, journal);
   }
 
-  async function sendMergeCard(pending: Pending, policy: SelfDeployPolicy): Promise<MergeCardResult> {
+  function mergeNonce(id: string) {
+    const nonce = createHash("sha256").update(`self-deploy-merge:${id}`).digest("hex").slice(0, 24);
+    assertDiscordNonce(nonce);
+    return nonce;
+  }
+
+  function journalMergeOffer(pending: Pending, journal?: MergeOfferJournal) {
+    const gate = pending.gate!;
+    journal?.({ gateId: gate.gateId, targetSha: pending.targetSha, channelId: pending.channelId,
+      nonce: gate.nonce ?? mergeNonce(pending.id), sent: !gate.deliveryPending, messageId: gate.messageId });
+  }
+
+  async function sendMergeCard(pending: Pending, policy: SelfDeployPolicy, journal?: MergeOfferJournal): Promise<MergeCardResult> {
     const { id, channelId } = pending;
     const gate = pending.gate!;
     const prepared = mergeGateRequest(pending, policy);
     gate.payloadHash = prepared.request.payload.payloadHash;
+    const nonce = gate.nonce ??= mergeNonce(id);
+    assertDiscordNonce(nonce);
     state.writePending(pending);
+    journalMergeOffer(pending, journal);
     try {
       const { files, ...body } = renderHumanGatePayload(prepared);
-      const message = { ...body, allowed_mentions: { parse: [] }, nonce: `self-deploy-merge:${id}`, enforce_nonce: true } as RESTPostAPIChannelMessageJSONBody;
-      await send(channelId, message, signal, files);
+      const message = { ...body, allowed_mentions: { parse: [] }, nonce, enforce_nonce: true } as RESTPostAPIChannelMessageJSONBody;
+      const posted = await send(channelId, message, signal, files);
+      if (posted && typeof posted === "object" && "id" in posted && typeof posted.id === "string") gate.messageId = posted.id;
       delete gate.deliveryPending;
       state.writePending(pending);
     } catch (error) {
       if (!signal.aborted) onError?.("合入后部署确认卡发送失败");
       throw error;
     }
+    journalMergeOffer(pending, journal);
     return { offered: true, id, gateId: gate.gateId, targetSha: pending.targetSha };
   }
 

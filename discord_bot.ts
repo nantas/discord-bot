@@ -174,7 +174,7 @@ async function main() {
       return { deploy, guildId: current.discord.guildId, channelIds: current.discord.channelIds,
         discordOperators: group?.discordUserIds ?? [], githubOperators: group?.githubUserIds ?? [], selfRepository: selfRepository(current) };
     }, find: (...args) => discordPresentationPort(discord).find(...args),
-    async send(channel, body, signal, files) { await discord.rest.post(Routes.channelMessages(channel), { body, signal, ...(files?.length ? { files: [...files] } : {}) }); },
+    async send(channel, body, signal, files) { return discord.rest.post(Routes.channelMessages(channel), { body, signal, ...(files?.length ? { files: [...files] } : {}) }); },
     onError: message => report(message) });
   const deploy: DeployInteractions | undefined = selfDeploy && { slash: async interaction => selfDeploy.slash(interaction as ChatInputCommandInteraction),
     button: interaction => selfDeploy.button(interaction as ButtonInteraction) };

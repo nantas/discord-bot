@@ -716,7 +716,8 @@ test("post-merge confirmation is a hashed HumanGate card that confirms exactly l
   assert.equal(f.sent.length, 1);
   const card = f.sent[0];
   assert.equal(card.channel, channelId);
-  assert.equal(card.body.nonce, `self-deploy-merge:${result.id}`);
+  assert.match(String(card.body.nonce), /^[a-f0-9]{24}$/);
+  assert.ok(String(card.body.nonce).length <= 25);
   assert.equal(card.body.enforce_nonce, true);
   assert.deepEqual(card.body.allowed_mentions, { parse: [] });
   const rendered = JSON.stringify(card.body);
@@ -903,4 +904,31 @@ test("two clicks on one merge card settle it once and later clicks on a settled 
   assert.deepEqual(await Promise.all(clicks.map(i => f.service.button(i.button))), [true, true]);
   assert.equal(f.state.jobs().length, 2);
   assert.ok(clicks.map(last).some(text => /正在处理/.test(text)));
+});
+
+
+test("merge-card journal is durable before posting and reconciles the Discord receipt after a crash", async context => {
+  const base = fixture(context);
+  const journals: { sent: boolean; messageId?: string; nonce: string }[] = [];
+  const nonces: string[] = [];
+  const config = { ...base.options, knownSecrets: () => [token], selfRepository,
+    async send(_channel: string, body: RESTPostAPIChannelMessageJSONBody) {
+      const pending = base.state.pending()[0];
+      assert.equal(pending?.gate?.deliveryPending, true);
+      assert.equal(journals.at(-1)?.sent, false);
+      assert.equal(pending?.gate?.nonce, journals.at(-1)?.nonce);
+      assert.ok(typeof body.nonce === "string" && body.nonce.length <= 25);
+      nonces.push(body.nonce);
+      return { id: "discord-confirmation-42" };
+    } };
+  await assert.rejects(createSelfDeploy(config)!.postMerge(merge, offer => {
+    if (offer.sent) throw new Error("simulated failure after Discord ack, before ledger update");
+    journals.push(offer);
+  }), /after Discord ack/);
+  assert.equal(base.state.pending()[0]?.gate?.messageId, "discord-confirmation-42");
+  assert.deepEqual(await createSelfDeploy(config)!.postMerge(merge, offer => journals.push(offer)), { offered: false, reason: "already_offered" });
+  assert.equal(nonces.length, 1);
+  assert.deepEqual(journals.map(offer => [offer.sent, offer.messageId, offer.nonce]), [
+    [false, undefined, nonces[0]], [true, "discord-confirmation-42", nonces[0]],
+  ]);
 });

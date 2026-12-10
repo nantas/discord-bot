@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { ButtonStyle, ComponentType, DiscordAPIError, MessageFlags, Routes, type APIMessage, type Client, type REST } from "discord.js";
+import { assertDiscordNonce } from "./discord_reply.ts";
 import { redactLocalPaths } from "./path_redaction.ts";
 import { redactOutbound } from "./text_redact.ts";
 
@@ -571,6 +572,7 @@ export function discordPresentationPort(client: Pick<Client, "rest" | "user">): 
       }
     },
     async send(channel, message, nonce, signal) {
+      assertDiscordNonce(nonce);
       const payload = message.humanGate ? renderHumanGatePayload(message.humanGate) : {
         content: message.content ?? "", components: undefined, allowed_mentions: { parse: [] as const }, files: message.files,
       };

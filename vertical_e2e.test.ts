@@ -576,3 +576,28 @@ test("vertical D: a populated v1 and v2 ledger migrates twice and keeps the curs
     } finally { store.close(); }
   }
 });
+
+
+test("vertical: a new blocked receipt supersedes an unconfirmed old resume after restart", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  const work = await f.start("Check two consecutive gates");
+  f.receipt(work, { status: "blocked", summary: "First decision", gate: { kind: "approval", title: "First gate", payload: "fixture" } });
+  await f.executor.pollActive();
+  const [first] = f.store.listOpenGates(work.workId);
+  f.faults.onWorkerSend = () => {
+    f.receipt(work, { status: "blocked", summary: "Second decision", gate: { kind: "approval", title: "Second gate", payload: "fixture" } });
+    throw new Error("delivery accepted but response lost");
+  };
+  assert.match(await f.command("gate", `${first!.gateId} approve`), /回送待确认/);
+  assert.equal(f.store.getPendingResume(work.workId)?.gateId, first!.gateId);
+  assert.equal(f.sent.length, 2);
+  await f.restart();
+  f.faults.onWorkerSend = undefined;
+  assert.equal((await f.executor.pollActive())[0]?.state, "blocked");
+  assert.equal(f.store.getPendingResume(work.workId), null);
+  const [second] = f.store.listOpenGates(work.workId);
+  assert.notEqual(first!.gateId, second?.gateId);
+  assert.equal(second?.title, "Second gate");
+  assert.equal(f.store.getGate(first!.gateId)?.status, "approved");
+  assert.equal(f.sent.length, 2, "the stale first decision was not sent to the second gate");
+});

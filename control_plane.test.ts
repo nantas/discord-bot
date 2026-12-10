@@ -31,16 +31,18 @@ function fixture(context: TestContext) {
   const policy = { current, isDiscordApprover: (userId: string, group?: string) => userId === approver && (!group || group === state.approverGroup), isGithubApprover: (userId: string) => userId === "7",
     resolveRepoForChannel: () => repo, reload: async () => { state.reloads++; return { ok: true, reloadedAt: "2026-01-02T00:00:00.000Z", policy: current() }; },
     knownSecrets: () => [secret] } as unknown as PolicyProvider;
+  const faults = { discord: false, deployAck: false, workerOutcome: "sent" as "sent" | "failed" | "not_found" | "ignored_terminal" };
   const calls = { executor: [] as string[], sends: [] as { channelId: string; content: string; options?: unknown }[], memory: [] as string[] };
   const work = (workId: string) => store.getWork(workId);
   const executor = {
     async start(workId: string) { calls.executor.push(`start ${workId}`); return { outcome: "started", workId, address: "t1", worktreePath: "/tmp/w" }; },
-    async send(workId: string, text: string) { calls.executor.push(`send ${workId} ${text.split("\n")[0]}`); return { outcome: "sent", workId, address: "t1", launched: false }; },
+    async send(workId: string, text: string) { calls.executor.push(`send ${workId} ${text.split("\n")[0]}`); return { outcome: faults.workerOutcome, workId, address: "t1", launched: false }; },
     async resume(workId: string) { calls.executor.push(`resume ${workId} ${store.getPendingResume(workId)?.text}`);
       store.setPendingResume(workId, null); return { outcome: "sent", workId, address: "t1", launched: false }; },
     async stop(workId: string, disposition: string) { calls.executor.push(`stop ${workId} ${disposition}`); return { outcome: "committed_terminal", work: work(workId), herdr: "absent", worktree: null }; },
   } as unknown as HerdrExecutor;
   const discord: ControlDiscordPort = { opsChannelId: "900", async send(channelId, content, options) {
+    if (faults.discord) throw new Error("fixture Discord unavailable");
     calls.sends.push({ channelId, content, options }); return `m${calls.sends.length}`; } };
   const memory = { turnOf: () => ({ channelId: "900", requesterId: approver }),
     async ask(channelId: string, _requestId: string, text: string, user: string) {
@@ -48,12 +50,23 @@ function fixture(context: TestContext) {
       return `回答 ${secret}`;
     },
     async observe(channelId: string, note: string) { calls.memory.push(`observe ${channelId} ${note}`); }, async close() {} };
-  const deploy: ControlPlaneDeps["deploy"] = { async postMerge(pr) { calls.executor.push(`deploy ${pr.number} ${pr.headSha}`);
+  let deployPosted = false;
+  const deploy: ControlPlaneDeps["deploy"] = { async postMerge(pr, journal) {
+    const offer = { gateId: "g", targetSha: pr.headSha, channelId: "900", nonce: "fake-deploy-nonce" };
+    if (deployPosted) {
+      journal({ ...offer, sent: true, messageId: "deploy-fixture-msg" });
+      return { offered: false, reason: "already_offered" };
+    }
+    journal({ ...offer, sent: false });
+    calls.executor.push(`deploy ${pr.number} ${pr.headSha}`);
+    deployPosted = true;
+    if (faults.deployAck) throw new Error("fixture crash after Discord ack");
+    journal({ ...offer, sent: true, messageId: "deploy-fixture-msg" });
     return { offered: true, id: "1", gateId: "g", targetSha: pr.headSha }; } };
   const plane = new ControlPlane({ store, policy, executor, discord, memory: () => memory, deploy,
     hcExec: async () => '{"terminals":[{"address":"t1","state":"live","name":"bot-x"}]}', health: () => ({ ready: true, token: secret }),
     shutdown: new AbortController() });
-  return { plane, store, calls, registryPath, state, reloads: () => state.reloads };
+  return { plane, store, calls, registryPath, state, faults, reloads: () => state.reloads };
 }
 
 const actor = { channelId: "900", userId: approver };
@@ -189,6 +202,7 @@ test("a merged PR of the Bot's own repository by an authorized GitHub approver r
   assert.deepEqual(f.calls.executor, ["deploy 7 " + "a".repeat(40)]);
   const gate = f.store.listOpenGates()[0]!;
   assert.equal(gate.kind, "self_deploy");
+  assert.equal(gate.messageId, "deploy-fixture-msg");
   assert.match(gate.title, /合入 #7 后部署确认/);
   assert.equal(f.store.getWork(gate.workId)!.status, "handed_off");
   assert.ok(gate.expiresAt, "the offer expires with the deployment confirmation window");
@@ -253,4 +267,61 @@ test("repo-scoped commands, gate buttons and tools follow the repository approva
   const result = await tool.execute({ objective: "cross-group" } as never, { conversationId: "c" } as never, undefined as never);
   assert.match(JSON.stringify(result), /无权操作此仓库/);
   assert.equal(f.calls.executor.length, 2);
+});
+
+
+test("No on a Yes/No approval rejects and records gate friction", async context => {
+  const f = fixture(context);
+  const work = f.store.createWork({ workId: "w_yes_no", repo: repo.repository, channelId: "900", objective: "Decide" });
+  const gate = f.store.openGate({ workId: work.workId, channelId: "900", kind: "approval", title: "Continue?", payload: "fixture", options: ["Yes", "No"] });
+  assert.match(await f.plane.command("gate", `${gate.gateId} nO`, actor), /已拒绝：No/);
+  assert.equal(f.store.getGate(gate.gateId)?.status, "rejected");
+  assert.equal(f.store.listFrictions({ kind: "gate_rejected", workId: work.workId }).length, 1);
+});
+
+test("a failed worker delivery retries, and permanent skips are never journaled as delivered", async context => {
+  const f = fixture(context);
+  f.store.createWork({ workId: "w_target", repo: repo.repository, channelId: "900", objective: "Fixture" });
+  f.store.createWork({ workId: "w_second", repo: repo.repository, channelId: "900", objective: "Fixture" });
+  const comment: GitHubEvent = { repository: repo.repository, id: "rev2-skip", type: "IssueCommentEvent", url: "https://github.com/owner/project/issues/1",
+    actor: "fixture", commentBody: "See w_target and w_second" };
+  const deliveryId = "owner/project:IssueCommentEvent:rev2-skip";
+  const key = `github_delivery:${deliveryId}`;
+  f.faults.workerOutcome = "failed";
+  await assert.rejects(f.plane.onGitHubEvent(comment), /github_worker_delivery_pending/);
+  assert.deepEqual(f.store.getRuntimeMeta<{ delivered: string[] }>(key)?.delivered, []);
+  assert.equal(f.store.getEventCursor("github-events", deliveryId), undefined);
+  f.faults.workerOutcome = "ignored_terminal";
+  f.faults.discord = true;
+  await assert.rejects(f.plane.onGitHubEvent(comment), /fixture Discord unavailable/);
+  const plan = f.store.getRuntimeMeta<{ delivered: string[]; skipped: string[] }>(key);
+  assert.deepEqual(plan?.delivered, []);
+  assert.deepEqual(new Set(plan?.skipped), new Set(["worker:w_target", "worker:w_second"]));
+  const sends = f.calls.executor.length;
+  f.faults.discord = false;
+  await f.plane.onGitHubEvent(comment);
+  assert.equal(f.calls.executor.length, sends);
+  assert.ok(f.store.getEventCursor("github-events", deliveryId));
+});
+
+
+test("a posted deployment card is journaled before posting and settles an already-offered replay without a failure", async context => {
+  const f = fixture(context);
+  f.state.repos.set(self.repository, self);
+  f.faults.deployAck = true;
+  const merged: GitHubEvent = { id: "rev2-crash", repository: self.repository, type: "PullRequestEvent", action: "closed", merged: true,
+    number: 7, url: "https://github.com/owner/discord-bot/pull/7", mergedById: "7", headSha: "c".repeat(40), baseBranch: "main" };
+  await assert.rejects(f.plane.onGitHubEvent(merged), /crash after Discord ack/);
+  const [pending] = f.store.listOpenGates();
+  assert.equal(pending?.kind, "self_deploy");
+  assert.equal(pending?.messageId, null);
+  assert.equal(JSON.parse(pending!.redactedPayload).nonce, "fake-deploy-nonce");
+  assert.equal(f.store.getEventCursor("github-events", `${self.repository}:PullRequestEvent:rev2-crash`), undefined);
+  f.faults.deployAck = false;
+  await f.plane.onGitHubEvent(merged);
+  assert.equal(f.store.listOpenGates().length, 1);
+  assert.equal(f.store.getGate(pending!.gateId)?.messageId, "deploy-fixture-msg");
+  assert.deepEqual(f.store.listFrictions(), []);
+  assert.equal(f.calls.executor.length, 1);
+  assert.ok(f.store.getEventCursor("github-events", `${self.repository}:PullRequestEvent:rev2-crash`));
 });

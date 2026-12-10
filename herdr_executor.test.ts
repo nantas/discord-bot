@@ -533,3 +533,32 @@ test("parseWorkReceipt enforces the contract and renderTask documents it", () =>
     assert.ok(task.includes(needle), needle);
   }
 });
+
+
+test("a terminal at a new address cannot rebind with only a name and no cwd", async context => {
+  const h = await harness(context);
+  h.createWork("address-change");
+  const started = await h.executor.start("address-change");
+  assert.equal(started.outcome, "started");
+  if (started.outcome !== "started") return;
+  const old = h.herdr.terminals.get(started.address)!;
+  h.herdr.terminals.delete(started.address);
+  const candidate = { ...old, address: "t99" };
+  Reflect.deleteProperty(candidate, "cwd");
+  h.herdr.terminals.set(candidate.address, candidate);
+  assert.equal((await h.executor.start("address-change")).outcome, "unknown");
+  assert.equal((await h.executor.send("address-change", "private")).outcome, "unknown");
+  assert.equal((await h.executor.inspectOne("address-change")).state, "unknown");
+  h.receipt("address-change", { workId: "address-change", version: 1, status: "blocked", summary: "Wait", gate: { kind: "approval", title: "Proceed?", payload: "fixture" } });
+  await h.executor.inspectOne("address-change");
+  const [gate] = h.store.listOpenGates("address-change");
+  h.store.resolveGate({ gateId: gate!.gateId, decision: "approved", decidedBy: guild, resumeText: "Private decision" });
+  assert.equal((await h.executor.resume("address-change")).outcome, "unknown");
+  assert.equal(h.store.getWork("address-change")?.herdrAddress, started.address);
+  const stopped = await h.executor.stop("address-change", "stopped");
+  assert.equal(stopped.outcome === "committed_terminal" && stopped.herdr, "ownership_mismatch");
+  assert.equal(h.herdr.terminals.get("t99")?.state, "live");
+  assert.equal(h.herdr.sent.length, 1);
+  assert.deepEqual(h.wt.cleaned, []);
+  assert.ok(!h.herdr.calls.some(call => call[0] === "kill" || call[0] === "rm"));
+});
