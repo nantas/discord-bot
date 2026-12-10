@@ -345,6 +345,7 @@ export function isDiscordHumanGateActorAuthorized(config: DiscordGateConfig, wor
 }
 
 const humanGateButtonPattern = /^hg:([^:\s]+):([^\s]+)$/;
+const humanGateInputButtonPattern = /^hg-input:([^:\s]+)$/;
 const humanGateModalPattern = /^hg-modal:([^:\s]+)$/;
 
 /** Human replies for the semantic host's gate outcomes; unknown outcomes stay generic. */
@@ -368,15 +369,19 @@ export async function dispatchHumanGateButton(interaction: HumanGateButton, deps
   reply: (content: string) => Promise<unknown>;
 }): Promise<boolean> {
   if (await deps.deployButton(interaction)) return true;
-  const match = humanGateButtonPattern.exec(interaction.customId);
-  if (!match || !deps.host) return false;
-  const [, gateId, optionId] = match;
-  const pending = deps.host.getPendingGate(gateId);
-  if (!pending) return false;
-  const authorized = await deps.isActorAuthorized(interaction, pending);
-  if (optionId === "input" && (pending.kind === "input" || (pending.kind === undefined && pending.entry === "ask_operator"))) {
+  if (!deps.host) return false;
+  const inputMatch = humanGateInputButtonPattern.exec(interaction.customId);
+  if (inputMatch) {
+    const [, gateId] = inputMatch;
+    const pending = deps.host.getPendingGate(gateId);
+    if (!pending) return false;
+    const authorized = await deps.isActorAuthorized(interaction, pending);
     if (!authorized) {
       await deps.reply(humanGateOutcomeText.unauthorized);
+      return true;
+    }
+    if (pending.kind !== "input" && !(pending.kind === undefined && pending.entry === "ask_operator")) {
+      await deps.reply(humanGateOutcomeText.invalid);
       return true;
     }
     if (!interaction.showModal) {
@@ -400,6 +405,12 @@ export async function dispatchHumanGateButton(interaction: HumanGateButton, deps
     });
     return true;
   }
+  const match = humanGateButtonPattern.exec(interaction.customId);
+  if (!match) return false;
+  const [, gateId, optionId] = match;
+  const pending = deps.host.getPendingGate(gateId);
+  if (!pending) return false;
+  const authorized = await deps.isActorAuthorized(interaction, pending);
   const outcome = await deps.host.deliverGateReply({ gateId, payloadHash: pending.payloadHash, actorId: interaction.user.id,
     sha: pending.expectedSha, optionId, inputText: null }, authorized);
   await deps.reply(humanGateOutcomeText[outcome] ?? "确认卡暂时无法处理，请稍后重试。");
@@ -426,6 +437,10 @@ export async function dispatchHumanGateModal(interaction: HumanGateModalSubmit, 
   const authorized = await deps.isActorAuthorized(interaction, pending);
   if (!authorized) {
     await deps.reply(humanGateOutcomeText.unauthorized);
+    return true;
+  }
+  if (pending.kind !== "input" && !(pending.kind === undefined && pending.entry === "ask_operator")) {
+    await deps.reply(humanGateOutcomeText.invalid);
     return true;
   }
   const inputText = interaction.fields.getTextInputValue("reply").trim();

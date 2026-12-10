@@ -376,7 +376,7 @@ function botAside(bot: HumanGatePayload["botProcessable"]) {
 export function humanGateChoiceButtons(request: HumanGateRequest) {
   const { payload } = request;
   if (payload.kind === "input" && payload.verbatimRequired.options.length === 0) {
-    const customId = humanGateButtonId(payload.gateId, "input");
+    const customId = `hg-input:${payload.gateId}`;
     if (customId.length > 100) fail("human_gate_button_too_long");
     return [{ optionId: "input", label: "输入回复", customId }];
   }

@@ -45,7 +45,7 @@ import {
   type RevalidationInput,
   type RevalidationResult,
 } from "./semantic_tool_host.ts";
-import { workKey } from "./work_control.ts";
+import { gatePayloadHash, workKey } from "./work_control.ts";
 
 const MODEL_REF: ModelRef = { provider: "faux", modelId: "faux-model" };
 
@@ -2352,7 +2352,7 @@ test("R5 Blocker 1: input gate renders hg:<id>:input button, button shows modal,
   );
   assert.equal(actionRows.length, 1);
   const btn = actionRows[0]!.components[0]!;
-  assert.equal(btn.custom_id, `hg:${req.gateId}:input`);
+  assert.equal(btn.custom_id, `hg-input:${req.gateId}`);
   assert.equal(btn.label, "输入回复");
 
   // Unauthorized button click is rejected and never opens modal
@@ -2977,7 +2977,7 @@ test("R5-round2 Blocker 2: Pi Durable ask_operator(kind=input) opens modal on hg
     (c): c is { type: number; components: { type: number; style: number; custom_id: string; label: string; disabled: boolean }[] } => c.type === 1,
   );
   const btn = actionRows[0]!.components[0]!;
-  assert.equal(btn.custom_id, `hg:${req.gateId}:input`);
+  assert.equal(btn.custom_id, `hg-input:${req.gateId}`);
 
   const modals: { custom_id: string }[] = [];
   const btnHandled = await dispatchHumanGateButton({
@@ -3168,7 +3168,7 @@ test("R5-round3: legacy v2_pending_gates row without kind column opens modal on 
 
   const modals: { custom_id: string }[] = [];
   const btnHandled = await dispatchHumanGateButton({
-    customId: `hg:${legacyGateId}:input`,
+    customId: `hg-input:${legacyGateId}`,
     user: { id: "op-1", bot: false },
     showModal: async (m) => { modals.push(m); },
   }, {
@@ -3196,4 +3196,120 @@ test("R5-round3: legacy v2_pending_gates row without kind column opens modal on 
   assert.equal(signalled.length, 1);
   assert.equal((signalled[0] as { value: { inputText: string; optionId: null } }).value.inputText, "Legacy reply text");
   assert.equal((signalled[0] as { value: { inputText: string; optionId: null } }).value.optionId, null);
+});
+
+test("R5-round4: decision option { id: 'input' } renders hg:<id>:input and settles optionId='input' even when legacy kind is undefined", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sth-r5r4-ns-"));
+  const repoDir = join(dir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  const eventsDbPath = join(dir, "events.sqlite3");
+
+  const decisionGateId = "ef".repeat(32);
+  const decisionVerbatim = {
+    title: "Pick mode",
+    prompt: "Choose option",
+    options: [{ id: "input", label: "Input Mode" }],
+    diff: null,
+    draft: null,
+    pullRequest: null,
+    sha: null,
+    command: null,
+    blastRadius: null,
+    rawExternalKind: null,
+    rawRedactedPayload: null,
+  };
+  const decisionPayloadHash = gatePayloadHash(decisionVerbatim);
+  const workId = workKey("owner/alpha", "issue#25", "decision-input-option");
+  const legacyEventStore = new EventStore(eventsDbPath, "test");
+  legacyEventStore.db.exec(`
+    CREATE TABLE v2_pending_gates (
+      gate_id TEXT PRIMARY KEY,
+      work_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      expected_sha TEXT,
+      entry TEXT NOT NULL
+    ) STRICT;
+  `);
+  legacyEventStore.db.prepare(
+    `INSERT INTO v2_pending_gates (gate_id, work_id, task_id, payload_hash, expected_sha, entry)
+     VALUES (?, ?, '99', ?, NULL, 'ask_operator')`,
+  ).run(decisionGateId, workId, decisionPayloadHash);
+  legacyEventStore.close();
+
+  const eventStore = new EventStore(eventsDbPath, "test");
+  const store = new DurableStore(eventStore);
+  const registry = createRegistry();
+  const signalled: unknown[] = [];
+  const fakeHarness = {
+    async root() { throw new Error("unused"); },
+    async conversation() { return undefined; },
+    async signal(taskId: unknown, _sig: unknown, key: string, value: unknown) {
+      signalled.push({ taskId, key, value });
+      return "delivered" as const;
+    },
+  } as unknown as Harness;
+
+  const host = openSemanticToolHost({
+    harness: fakeHarness,
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "bot-1", githubApp: "app-1" },
+    github: { read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } }, write: { async write() { return "unused"; } } },
+    worktrees: { async ensure() { return { path: repoDir }; } },
+    registryContext: async (repository) => ({ repository, localPath: repoDir, agentsPath: "AGENTS.md", promptPaths: [] }),
+    presentGate: async () => {},
+    revalidateApplyChange: async () => ({ ok: true }),
+  });
+  registry.install(host.scopeExtension());
+  store.registerWorkIndex({
+    workId,
+    repository: "owner/alpha",
+    target: "issue#25",
+    anchorTaskId: "t-25",
+    childConversationId: "25",
+    discordScopeId: "channel:100",
+  });
+  t.after(() => eventStore.close());
+
+  // Verify decision card with option { id: "input" } renders hg:<id>:input (not hg-input:<id>)
+  const renderedDecision = renderHumanGatePayload({
+    request: {
+      gateId: decisionGateId,
+      workId,
+      entry: "ask_operator",
+      payload: {
+        gateId: decisionGateId,
+        kind: "decision",
+        recognized: true,
+        verbatimRequired: decisionVerbatim,
+        botProcessable: { background: null, rationale: null },
+        payloadHash: decisionPayloadHash,
+        targetRef: null,
+      },
+    },
+    webPort: 4180,
+  });
+  const decisionRows = (renderedDecision.components[0]?.components ?? []).filter(
+    (c): c is { type: number; components: { type: number; style: number; custom_id: string; label: string; disabled: boolean }[] } => c.type === 1,
+  );
+  assert.equal(decisionRows[0]?.components[0]?.custom_id, `hg:${decisionGateId}:input`);
+
+  // Clicking hg:<id>:input on legacy kind=undefined gate settles optionId="input" directly without modal
+  const buttonReplies: string[] = [];
+  const handled = await dispatchHumanGateButton({
+    customId: `hg:${decisionGateId}:input`,
+    user: { id: "op-1", bot: false },
+    showModal: async () => assert.fail("decision option hg:<id>:input must never open modal"),
+  }, {
+    deployButton: async () => false,
+    host,
+    isActorAuthorized: () => true,
+    reply: async (msg) => { buttonReplies.push(msg); },
+  });
+  assert.equal(handled, true);
+  assert.equal(buttonReplies[0], "已提交，事务将继续推进。");
+  assert.equal(signalled.length, 1);
+  assert.equal((signalled[0] as { value: { optionId: string; inputText: null } }).value.optionId, "input");
+  assert.equal((signalled[0] as { value: { optionId: string; inputText: null } }).value.inputText, null);
 });

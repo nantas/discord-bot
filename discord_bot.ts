@@ -477,7 +477,7 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
           interaction,
         ).catch(failed);
       } else if (interaction.isButton()) {
-        if (interaction.customId.startsWith("self-deploy:") || interaction.customId.startsWith("hg:")) return;
+        if (interaction.customId.startsWith("self-deploy:") || interaction.customId.startsWith("hg:") || interaction.customId.startsWith("hg-input:")) return;
         if (interaction.customId.startsWith("detail:")) void handleNoticeDetailInteraction(store, config, interaction, controlPlaneSecrets, consoleUrl).catch(failed);
         else if (interaction.customId.startsWith("approval-modal:")) void handleApprovalModalButton(store, config, interaction).catch(failed);
         else void handleApprovalButtonInteraction(runtime, interaction, options)?.catch(failed);
@@ -492,7 +492,7 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
       void (selfDeploy ? selfDeploy.slash(interaction) : interaction.reply(disabled)).catch(failed);
     } else if (interaction.isButton() && interaction.customId.startsWith("self-deploy:")) {
       void (selfDeploy ? selfDeploy.button(interaction) : interaction.reply(disabled)).catch(failed);
-    } else if (interaction.isButton() && interaction.customId.startsWith("hg:")) {
+    } else if (interaction.isButton() && (interaction.customId.startsWith("hg:") || interaction.customId.startsWith("hg-input:"))) {
       // Post-merge deployment cards share the W3 button format; remaining gates go to the semantic host.
       void (dispatchGate ? dispatchGate(interaction) : Promise.resolve(false)).catch(failed);
     }
