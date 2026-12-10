@@ -6,6 +6,8 @@ import { ApplicationCommandType, Client, Events, GatewayIntentBits, MessageFlags
 import { createDialogueService } from "./discord_dialogue.ts";
 import { redactSecretText, type SecretRedactionConfig } from "./text_redact.ts";
 import { createSelfDeploy } from "./self_deploy.ts";
+import { createHerdrWorkAdapter, type HerdrWorkAdapter } from "./herdr_work_adapter.ts";
+import { createOperatorSelfOps, handleReposCommandInteraction, REPOS_SLASH_COMMAND } from "./operator_self_ops.ts";
 import { readRepoInstructionContext } from "./repo_context.ts";
 import {
   createDiscordWorkResultPort,
@@ -31,7 +33,7 @@ import type { ObjectRef } from "./event_router.ts";
 import { openHcRunner } from "./durable_runner.ts";
 import { DurableRuntime } from "./durable_runtime.ts";
 import { DurableStore } from "./durable_store.ts";
-import type { openNativeState } from "./native_config.ts";
+import type { NativeConfig, openNativeState } from "./native_config.ts";
 import { discordText, fetchProjectActivity, openProjectAgent, type ProjectEvent } from "./project_agent.ts";
 import { projectChannels, type ProjectChannel } from "./project_channels.ts";
 import { openProjectFeed } from "./project_feed.ts";
@@ -58,6 +60,7 @@ let state: ReturnType<typeof openNativeState> | undefined;
 let eventBus: EventBus | undefined;
 let compatibilityEvents: EventStore | undefined;
 let dialogueTask: Promise<void> | undefined;
+let herdrReconcileTask: Promise<void> | undefined;
 let eventTask: Promise<void> | undefined;
 let durableTask: Promise<void> | undefined;
 let webConsole: Awaited<ReturnType<typeof startWebConsole>> | undefined;
@@ -80,7 +83,7 @@ function stop() {
         (async () => {
           if (finishQuestions) questionsDone = Promise.race([finishQuestions(), sleep(5_000, undefined, { ref: false })]);
           await questionsDone;
-          await Promise.allSettled([announcementTask, eventTask, durableTask, dialogueTask]);
+          await Promise.allSettled([announcementTask, eventTask, durableTask, dialogueTask, herdrReconcileTask]);
         })(),
       ]);
       if (viewer.status === "rejected") throw viewer.reason;
@@ -117,7 +120,8 @@ async function main() {
   const instancePath = process.argv[3];
   if (native && (!instancePath || process.argv.length !== 4)) throw new Error("用法：node discord_bot.ts --instance <私有实例配置>");
   const nativeSettings = native ? await readNativeBotSettings(instancePath) : undefined;
-  const v2WorkRepos = nativeSettings && v2WorkReposByChannel(nativeSettings.config);
+  let currentConfig: NativeConfig | undefined = nativeSettings?.config;
+  let currentV2WorkRepos = nativeSettings && v2WorkReposByChannel(nativeSettings.config);
   const settings = nativeSettings ?? readBotSettings(process.argv[2]);
   const { env } = settings;
   const githubReadCredentials = new Set<string>();
@@ -177,6 +181,8 @@ async function main() {
   let selfDeploy: ReturnType<typeof createSelfDeploy>;
 let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undefined;
   let dialogueStore: DurableStore | undefined;
+  let operatorSelfOps: ReturnType<typeof createOperatorSelfOps> | undefined;
+  let herdrWorkAdapter: HerdrWorkAdapter | undefined;
   let dialogueEventsPath = statePath.replace(/\.messages\.sqlite3$/, ".dialogue.sqlite3");
   let dialogueSecrets: SecretRedactionConfig = () => [token, env.MAGPIE_API_KEY?.trim(), githubToken].filter((value): value is string => !!value);
   if (nativeSettings && state && githubFetcher) {
@@ -249,7 +255,7 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
           text: `${intent.pointer.event}:${intent.pointer.action ?? "received"} on ${intent.repository} ${intent.target ?? ""}`.trim(),
           triggerKind: "automatic",
           serviceIdentity: intent.serviceIdentity,
-          visibleRepositories: (v2WorkRepos?.get(channelId) ?? []).map(repository => ({ repository, capability: "write" })),
+          visibleRepositories: (currentV2WorkRepos?.get(channelId) ?? []).map(repository => ({ repository, capability: "write" })),
         });
         if (outcome === "rejected_identity") {
           throw new Error("v2_service_identity_rejected");
@@ -283,7 +289,7 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
     startupCooldownStore = undefined;
     const { leaseSeconds, maxConcurrentTransactions, dispatchTimeoutSeconds } = config.global.transaction;
     const store = dialogueStore = new DurableStore(eventBus.store, { leaseMs: leaseSeconds * 1000, maxConcurrent: maxConcurrentTransactions });
-    const v2WorkflowFor = (repository: string) => config.v2Workflows?.get(repository.toLowerCase());
+    const v2WorkflowFor = (repository: string) => currentConfig!.v2Workflows?.get(repository.toLowerCase());
     const v2ServiceIdentity = (repository: string) => v2WorkflowFor(repository)?.serviceIdentity;
     const v2GitHubRead = {
       readObject: v2ObjectReader.readForHost,
@@ -292,13 +298,12 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
       const wf = v2WorkflowFor(work.repository);
       if (!wf) return false;
       if (actorId === wf.serviceIdentity.actorId) return true;
-      const group = config.instance.approverGroups[wf.approval.approverGroup];
+      const group = currentConfig!.instance.approverGroups[wf.approval.approverGroup];
       if (!group) return false;
       return group.discordUserIds.includes(actorId) || group.githubUserIds.includes(actorId);
     };
     const stateDir = state.directory;
-    const admittedRepos = [...(config.v2Workflows?.keys() ?? [])];
-    const workflowFor = (repository: string) => config.v2Workflows?.get(repository.toLowerCase()) ?? config.workflows.get(repository.toLowerCase());
+    const workflowFor = (repository: string) => currentConfig!.v2Workflows?.get(repository.toLowerCase()) ?? currentConfig!.workflows.get(repository.toLowerCase());
     // W3: gate cards are rendered by deterministic code from the hashed verbatim payload.
     const postHumanGate = async (channelId: string, gate: { request: HumanGateRequest; webPort: number }, marker: string) => {
       const { files, ...body } = renderHumanGatePayload(gate);
@@ -322,12 +327,34 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
         return findBotMessage(channelId, marker, since, AbortSignal.any([shutdown.signal, AbortSignal.timeout(30_000)]));
       },
     });
+    operatorSelfOps = createOperatorSelfOps({
+      getConfig: () => currentConfig!,
+      instancePath,
+      onReloadConfig(next) {
+        currentConfig = next;
+        currentV2WorkRepos = v2WorkReposByChannel(next);
+      },
+      onWarning: (code) => console.warn(`repo_registry warning: ${code}`),
+    });
+    herdrWorkAdapter = createHerdrWorkAdapter({
+      store,
+      stateDir,
+      hcExec: async (args) => (await execFileAsync("hc", args, { timeout: 15_000, signal: shutdown.signal })).stdout,
+      onResult: async ({ workId, summary, reportKey }) => {
+        if (!semanticHost) throw new Error("semantic_host_unavailable");
+        await semanticHost.reportWorkResult({ workId, summary, reportKey });
+      },
+      onBlocked: async ({ workId, question, gateKey }) => {
+        if (!semanticHost) throw new Error("semantic_host_unavailable");
+        await semanticHost.presentExternalBlockedGate({ workId, question, gateKey });
+      },
+    });
     semanticHost = openSemanticToolHost({
       harness: projectAgent.harness,
       store,
       models: { scope: modelRefs.ask, child: modelRefs.ask },
       serviceIdentity: v2ServiceIdentity,
-      scopeAllowsRepository: (scopeId, repository) => v2WorkRepos?.get(scopeId.replace(/^channel:/, ""))?.includes(repository) ?? false,
+      scopeAllowsRepository: (scopeId, repository) => currentV2WorkRepos?.get(scopeId.replace(/^channel:/, ""))?.includes(repository) ?? false,
       github: {
         read: v2GitHubRead,
         write: createControlledGitHubWritePort({
@@ -337,16 +364,20 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
         }),
       },
       worktrees: {
-        async ensure({ repository }) { return v2Worktree(config, repository); },
-        list: createV2WorktreeLister({ store, worktreeFor: repository => v2Worktree(config, repository) }),
+        async ensure({ repository }) { return v2Worktree(currentConfig!, repository); },
+        list: createV2WorktreeLister({ store, worktreeFor: repository => v2Worktree(currentConfig!, repository) }),
       },
       registryContext: async (repository) =>
-        readRepoInstructionContext({ repository, allowedRepos: admittedRepos, config: { workflows: instructionWorkflows(config) } }).context,
+        readRepoInstructionContext({
+          repository,
+          allowedRepos: [...(currentConfig!.v2Workflows?.keys() ?? [])],
+          config: { workflows: instructionWorkflows(currentConfig!) },
+        }).context,
       presentGate: async (request) => {
         const work = store.getWorkIndex(request.workId);
         const channelId = work?.discordScopeId.match(/^channel:([1-9][0-9]*)$/)?.[1];
         if (!channelId) throw new Error("v2_gate_channel_unavailable");
-        await postHumanGate(channelId, { request, webPort: config.global.webListener.port }, `human-gate:${request.gateId}`);
+        await postHumanGate(channelId, { request, webPort: currentConfig!.global.webListener.port }, `human-gate:${request.gateId}`);
       },
       revalidateApplyChange: createLiveGitHubApplyRevalidator({
         githubRead: v2GitHubRead,
@@ -358,6 +389,8 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
       herdrInventory: createV2HerdrInventoryPort(async (args) =>
         (await execFileAsync("hc", args, { timeout: 5_000, signal: shutdown.signal })).stdout,
       ),
+      herdrWorkAdapter,
+      listRepos: (opts) => operatorSelfOps!.listRepos(opts),
       onReportWorkResult: workResultPort.onReportWorkResult,
       reconcileWorkResult: workResultPort.reconcileWorkResult,
     });
@@ -365,7 +398,7 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
     dispatchGate = interaction => dispatchHumanGateButton(interaction, {
       deployButton: button => selfDeploy ? selfDeploy.button(button as ButtonInteraction) : Promise.resolve(false),
       host: semanticHost,
-      isActorAuthorized: (actor, pending) => { const work = store.getWorkIndex(pending.workId); return !!work && isDiscordHumanGateActorAuthorized(config, work, actor); },
+      isActorAuthorized: (actor, pending) => { const work = store.getWorkIndex(pending.workId); return !!work && isDiscordHumanGateActorAuthorized(currentConfig!, work, actor); },
       reply: content => interaction.reply({ content, flags: MessageFlags.Ephemeral }),
     });
     registerSemanticExtensions(projectAgent.registry, semanticHost);
@@ -420,7 +453,12 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
       if (interaction.isModalSubmit()) {
         void handleApprovalModalSubmit(runtime, interaction, options)?.catch(failed);
       } else if (interaction.isChatInputCommand() && interaction.commandName === "inbox") {
-        void handleInboxCommandInteraction(store, config, interaction, controlPlaneSecrets, consoleUrl).catch(failed);
+        void handleInboxCommandInteraction(store, currentConfig!, interaction, controlPlaneSecrets, consoleUrl).catch(failed);
+      } else if (interaction.isChatInputCommand() && interaction.commandName === "repos") {
+        void handleReposCommandInteraction(
+          { config: currentConfig!, ops: operatorSelfOps!, secrets: controlPlaneSecrets() ?? [] },
+          interaction,
+        ).catch(failed);
       } else if (interaction.isButton()) {
         if (interaction.customId.startsWith("self-deploy:") || interaction.customId.startsWith("hg:")) return;
         if (interaction.customId.startsWith("detail:")) void handleNoticeDetailInteraction(store, config, interaction, controlPlaneSecrets, consoleUrl).catch(failed);
@@ -475,7 +513,7 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
   }
   const service = dialogue = createDialogueService({ store: receiptStore, agent: projectAgent,
     secrets: dialogueSecrets, allowedReposAt: (guild, parent) => guild === guildId ? allowedReposAt(parent) : undefined,
-    workReposAt: (guild, parent) => guild === guildId ? v2WorkRepos?.get(parent) ?? [] : undefined,
+    workReposAt: (guild, parent) => guild === guildId ? currentV2WorkRepos?.get(parent) ?? [] : undefined,
     shutdown: shutdown.signal, onError: dialogueError, bindScope: (id, scopeId) => semanticHost?.bindConversationScope(id, scopeId) ?? Promise.resolve(),
     port: {
       find: findBotMessage,
@@ -522,6 +560,26 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
         await sleep(10_000, undefined, { signal: shutdown.signal, ref: false });
       }
     })().catch(error => { if (!shutdown.signal.aborted) dialogueError(error); });
+    if (herdrWorkAdapter) {
+      const adapter = herdrWorkAdapter;
+      herdrReconcileTask = (async () => {
+        while (!shutdown.signal.aborted) {
+          for (const handle of adapter.listActiveHandles()) {
+            if (shutdown.signal.aborted) break;
+            try {
+              await adapter.reconcileWork(handle.workId);
+            } catch (error) {
+              if (!shutdown.signal.aborted) {
+                console.error(`Herdr 工作对账失败 (${handle.workId.slice(0, 8)}): ${errorDetail(error)}`);
+              }
+            }
+          }
+          await sleep(5_000, undefined, { signal: shutdown.signal, ref: false }).catch(() => {});
+        }
+      })().catch((error) => {
+        if (!shutdown.signal.aborted) console.error(`Herdr 对账循环退出 (${errorDetail(error)})`);
+      });
+    }
     try {
       const channelIds = [...subscriptions.keys(), ...askChannels];
       const channels = await Promise.all(channelIds.map(async (channelId) => {
@@ -539,6 +597,8 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
       if (durable) void ready.guilds.fetch(guildId).then(guild => guild.commands.create({ name: "inbox",
         description: "查看当前待你处理的阻塞、审批与实操清单（仅自己可见）" }))
         .catch(() => console.error("注册 /inbox 命令失败"));
+      if (operatorSelfOps) void ready.guilds.fetch(guildId).then(guild => guild.commands.create(REPOS_SLASH_COMMAND as never))
+        .catch(() => console.error("注册 /repos 命令失败"));
       void removeLegacyAskCommand(
         async () => (await ready.guilds.fetch(guildId)).commands.fetch(),
         (error) => console.error(`清理旧 /ask 命令失败 (${errorDetail(error)})`),

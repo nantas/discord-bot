@@ -205,7 +205,7 @@ export function ensureHerdrWorkHandlesSchema(db: DatabaseSync): void {
   }
 }
 
-interface HerdrWorkHandleRow {
+export interface HerdrWorkHandle {
   workId: string;
   terminalName: string;
   address: LocalTerminalAddress | null;
@@ -223,13 +223,7 @@ function parseInitialSendState(value: unknown): InitialSendState {
   return "pending";
 }
 
-function readHandle(db: DatabaseSync, workId: string): HerdrWorkHandleRow | undefined {
-  const row = db.prepare(
-    `SELECT work_id, terminal_name, address, session_path, repo_path,
-            initial_send_state, last_delivered_entry_id, last_blocked_entry_id, updated_at
-     FROM herdr_work_handles WHERE work_id = ?`,
-  ).get(workId) as Record<string, unknown> | undefined;
-  if (!row) return undefined;
+function rowToHandle(row: Record<string, unknown>): HerdrWorkHandle {
   const rawAddress = row.address === null ? null : String(row.address);
   return {
     workId: String(row.work_id),
@@ -242,6 +236,16 @@ function readHandle(db: DatabaseSync, workId: string): HerdrWorkHandleRow | unde
     lastBlockedEntryId: row.last_blocked_entry_id === null ? null : String(row.last_blocked_entry_id),
     updatedAt: Number(row.updated_at),
   };
+}
+
+function readHandle(db: DatabaseSync, workId: string): HerdrWorkHandle | undefined {
+  const row = db.prepare(
+    `SELECT work_id, terminal_name, address, session_path, repo_path,
+            initial_send_state, last_delivered_entry_id, last_blocked_entry_id, updated_at
+     FROM herdr_work_handles WHERE work_id = ?`,
+  ).get(workId) as Record<string, unknown> | undefined;
+  if (!row) return undefined;
+  return rowToHandle(row);
 }
 
 function upsertHandle(
@@ -393,6 +397,8 @@ export interface HerdrWorkAdapter {
   sendWork(input: { workId: string; text: string }): Promise<SendWorkResult>;
   reconcileWork(workId: string): Promise<ReconcileWorkResult>;
   stopWork(input: { workId: string; disposition: WorkTerminalDisposition; reason: string }): Promise<StopWorkResult>;
+  getHandle(workId: string): HerdrWorkHandle | null;
+  listActiveHandles(): HerdrWorkHandle[];
 }
 
 function findBoundTerminal(
@@ -865,7 +871,7 @@ export function createHerdrWorkAdapter(deps: HerdrWorkAdapterDeps): HerdrWorkAda
     async stopWork(input) {
       const committed = await locks.withWorkLock(input.workId, async (): Promise<
         | { kind: "done"; result: StopWorkResult }
-        | { kind: "committed"; handle: HerdrWorkHandleRow | undefined }
+        | { kind: "committed"; handle: HerdrWorkHandle | undefined }
       > => {
         const work = deps.store.getWorkIndex(input.workId);
         if (!work) {
@@ -957,6 +963,22 @@ export function createHerdrWorkAdapter(deps: HerdrWorkAdapterDeps): HerdrWorkAda
         disposition: "stopped",
         localHandlesReaped: true,
       };
+    },
+
+    getHandle(workId) {
+      return readHandle(db, workId) ?? null;
+    },
+
+    listActiveHandles() {
+      const rows = db.prepare(
+        `SELECT h.work_id, h.terminal_name, h.address, h.session_path, h.repo_path,
+                h.initial_send_state, h.last_delivered_entry_id, h.last_blocked_entry_id, h.updated_at
+         FROM herdr_work_handles h
+         INNER JOIN work_index w ON w.work_id = h.work_id
+         WHERE w.disposition IS NULL
+         ORDER BY h.updated_at ASC, h.work_id ASC`,
+      ).all() as Record<string, unknown>[];
+      return rows.map(rowToHandle);
     },
   };
 }

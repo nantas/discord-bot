@@ -230,7 +230,7 @@ export function createDialogueService({ store, agent, port, secrets, allowedRepo
     },
     canUseTool(turn: ToolTurn, args: Record<string, unknown>) {
       const current = workReposAt(turn.guildId, turn.parentChannelId);
-      if (!current) return false;
+      if (current === undefined) return false;
       const configured = normalizeDialogueRepos(current);
       const allowed = turn.allowedRepos.filter(repo => configured.includes(repo));
       if (typeof args.repository === "string" && !allowed.includes(args.repository.toLowerCase())) return false;
@@ -241,6 +241,9 @@ export function createDialogueService({ store, agent, port, secrets, allowedRepo
       if (args.query === "work" && !args.workId) {
         const rows = db.prepare("SELECT repository FROM work_index WHERE discord_scope_id = ?").all(`channel:${turn.channelId}`);
         if (rows.some(row => !allowed.includes(String(row.repository)))) return false;
+      }
+      if (args.query === "repos" || args.query === "health") {
+        return true;
       }
       return true;
     },

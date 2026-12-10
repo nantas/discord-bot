@@ -1,11 +1,9 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { isRepositoryName, type NativeConfig } from "./native_config.ts";
 import { resolveWorkspaceReadPath } from "./durable_worktree.ts";
 import type { RepoInstructionContext } from "./durable_v2_types.ts";
-
-const defaultRegistryPath = join(homedir(), ".config", "orbitos", "repo_registry.json");
+import { defaultRegistryPath, parseRegistryText } from "./repo_registry.ts";
 
 export interface RepoContextSource {
   workflows: ReadonlyMap<string, Pick<NonNullable<ReturnType<NativeConfig["workflows"]["get"]>>, "repoRoot">>;
@@ -42,7 +40,9 @@ export function readRepoInstructionContext(input: {
   } catch {
     throw new Error("registry_path_mismatch");
   }
-  if (!registry.has(repoRoot)) throw new Error("registry_path_mismatch");
+  const botEnabled = registry.get(repoRoot);
+  if (botEnabled === undefined) throw new Error("registry_path_mismatch");
+  if (!botEnabled) throw new Error("repository_disabled");
   const agentsText = readWorkspaceFileFromRoot(repoRoot, "AGENTS.md");
   const prompts = listPromptFiles(repoRoot);
   return {
@@ -146,39 +146,21 @@ function readRegularFile(path: string) {
   }
 }
 
-function readRegistry(path: string, onWarning?: (message: string) => void) {
+function readRegistry(path: string, onWarning?: (message: string) => void): Map<string, boolean> {
+  let parsed: ReturnType<typeof parseRegistryText>;
   try {
-    return parseRegistry(readRegularFile(path), onWarning);
+    parsed = parseRegistryText(readRegularFile(path));
   } catch {
     throw new Error("registry_invalid");
   }
-}
-
-function parseRegistry(text: string, onWarning?: (message: string) => void) {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new Error("registry_invalid");
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("registry_invalid");
-  const top = Object.keys(parsed);
-  if (top.length !== 1 || top[0] !== "repos") throw new Error("registry_invalid");
-  const repos = (parsed as { repos: unknown }).repos;
-  if (!repos || typeof repos !== "object" || Array.isArray(repos)) throw new Error("registry_invalid");
-  const paths = new Set<string>();
+  const paths = new Map<string, boolean>();
   let index = 0;
-  for (const [id, value] of Object.entries(repos)) {
+  for (const entry of Object.values(parsed.repos)) {
     index += 1;
-    if (!isRegistryId(id) || !value || typeof value !== "object" || Array.isArray(value)) throw new Error("registry_invalid");
-    const keys = Object.keys(value);
-    if (keys.length !== 1 || keys[0] !== "path") throw new Error("registry_invalid");
-    const repoPath = (value as { path: unknown }).path;
-    if (typeof repoPath !== "string" || !isRegistryPath(repoPath)) throw new Error("registry_invalid");
     let canonical: string;
     let isDir = false;
     try {
-      canonical = realpathSync.native(repoPath);
+      canonical = realpathSync.native(entry.path);
       isDir = statSync(canonical).isDirectory();
     } catch {
       onWarning?.(`Skipping repo_registry entry #${index}: missing_or_unreadable`);
@@ -189,15 +171,7 @@ function parseRegistry(text: string, onWarning?: (message: string) => void) {
       continue;
     }
     if (paths.has(canonical)) throw new Error("registry_invalid");
-    paths.add(canonical);
+    paths.set(canonical, entry.bot !== false);
   }
   return paths;
-}
-
-function isRegistryId(id: string) {
-  return !!id && !/[/\\\p{Cc}]/u.test(id);
-}
-
-function isRegistryPath(path: string) {
-  return isAbsolute(path) && !path.includes("\0") && !path.includes("\\") && !path.includes("..");
 }

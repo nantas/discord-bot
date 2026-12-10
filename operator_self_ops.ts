@@ -3,10 +3,12 @@ import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync,
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isRepositoryName, readNativeConfig, type AnyWorkflow, type NativeConfig, type WorkflowV2 } from "./native_config.ts";
+import { redactInlineLocalPaths } from "./path_redaction.ts";
 import {
   defaultRegistryPath, discoverRegistryRepos, removeRegistryRepo, setRegistryRepoBotEnabled, upsertRegistryRepo,
   workflowSlug, writeWorkflowFileAtomic, type SkippedRegistryEntry,
 } from "./repo_registry.ts";
+import { redactSecretText } from "./text_redact.ts";
 
 /**
  * Identity of whoever asked for a control-plane change. Only a Discord operator can authorize a
@@ -286,5 +288,171 @@ function rollback(target: string, previous: string | undefined) {
   } catch (cause) {
     try { unlinkSync(temp); } catch { /* The temp file may never have been created. */ }
     throw new Error("workflow_rollback_failed", { cause });
+  }
+}
+
+export const REPOS_SLASH_COMMAND = {
+  name: "repos",
+  description: "查看或管理已注册的仓库（仅运维授权人员）",
+  options: [
+    {
+      type: 1, // ApplicationCommandOptionType.Subcommand
+      name: "list",
+      description: "列出已发现的仓库及工作流绑定状态",
+      options: [
+        {
+          type: 5, // ApplicationCommandOptionType.Boolean
+          name: "include_disabled",
+          description: "是否包含已禁用的仓库",
+          required: false,
+        },
+      ],
+    },
+    {
+      type: 1,
+      name: "enable",
+      description: "启用指定注册仓库",
+      options: [
+        {
+          type: 3, // ApplicationCommandOptionType.String
+          name: "repo_id",
+          description: "仓库注册表 ID",
+          required: true,
+        },
+      ],
+    },
+    {
+      type: 1,
+      name: "disable",
+      description: "禁用指定注册仓库",
+      options: [
+        {
+          type: 3,
+          name: "repo_id",
+          description: "仓库注册表 ID",
+          required: true,
+        },
+      ],
+    },
+    {
+      type: 1,
+      name: "remove",
+      description: "从注册表移除指定仓库",
+      options: [
+        {
+          type: 3,
+          name: "repo_id",
+          description: "仓库注册表 ID",
+          required: true,
+        },
+      ],
+    },
+  ],
+} as const;
+
+export interface ReposCommandInteraction {
+  user: { id: string; bot?: boolean };
+  options: {
+    getSubcommand(required?: boolean): string;
+    getBoolean(name: string, required?: boolean): boolean | null;
+    getString(name: string, required?: boolean): string | null;
+  };
+  reply(options: { content: string; flags?: number }): Promise<unknown>;
+}
+
+const EPHEMERAL_FLAG = 64;
+const MAX_DISCORD_EPHEMERAL_CHARS = 1900;
+
+function formatSafeReposReply(text: string, secrets: readonly string[] = []): string {
+  const redacted = redactInlineLocalPaths(redactSecretText(text, secrets));
+  if (redacted.length <= MAX_DISCORD_EPHEMERAL_CHARS) return redacted;
+  return `${redacted.slice(0, MAX_DISCORD_EPHEMERAL_CHARS - 12)}\n...(已截断)`;
+}
+
+export async function handleReposCommandInteraction(
+  deps: {
+    config: NativeConfig;
+    operatorGroup?: string;
+    ops: Pick<ReturnType<typeof createOperatorSelfOps>, "listRepos" | "setRepoBot" | "removeRepo">;
+    secrets?: readonly string[];
+  },
+  interaction: ReposCommandInteraction,
+): Promise<void> {
+  const reply = (text: string) =>
+    interaction.reply({
+      content: formatSafeReposReply(text, deps.secrets),
+      flags: EPHEMERAL_FLAG,
+    });
+
+  if (interaction.user.bot) {
+    await reply("你没有执行仓库管理命令的权限。");
+    return;
+  }
+
+  const actor: SelfOpsActor = {
+    source: "discord_operator",
+    discordUserId: interaction.user.id,
+  };
+
+  try {
+    assertAuthorizedOperator(deps.config, actor, deps.operatorGroup);
+    const subcommand = interaction.options.getSubcommand();
+    switch (subcommand) {
+      case "list": {
+        const includeDisabled = interaction.options.getBoolean("include_disabled") ?? false;
+        const { repos, skipped } = deps.ops.listRepos({ includeDisabled });
+        const lines = repos.map((repo) => {
+          const idLabel = repo.id ? `\`${repo.id}\`` : "`(仅工作流)`";
+          const repoName = repo.repository ?? "(未识别仓库)";
+          const statusLabel = repo.botEnabled ? "启用" : "禁用";
+          const agentsLabel = repo.hasAgentsMd ? "有 AGENTS.md" : "无 AGENTS.md";
+          const workflowLabel = repo.configuredWorkflow ? `工作流: ${repo.discordChannel}` : "未配置工作流";
+          return `- ${idLabel} · ${repoName} · ${statusLabel} · ${agentsLabel} · ${workflowLabel}`;
+        });
+        const body = lines.length > 0 ? lines.join("\n") : "当前没有符合条件的仓库。";
+        const skippedNote = skipped.length > 0
+          ? `\n已跳过 ${skipped.length} 项无效或不可达目录（${[...new Set(skipped.map((s) => s.reason))].join(", ")}）。`
+          : "";
+        await reply(`${body}${skippedNote}`);
+        return;
+      }
+      case "enable":
+      case "disable": {
+        const repoId = interaction.options.getString("repo_id", true)?.trim() ?? "";
+        const enabled = subcommand === "enable";
+        await deps.ops.setRepoBot({ actor, repoId, enabled });
+        await reply(`已${enabled ? "启用" : "禁用"}仓库 \`${repoId}\`。`);
+        return;
+      }
+      case "remove": {
+        const repoId = interaction.options.getString("repo_id", true)?.trim() ?? "";
+        await deps.ops.removeRepo({ actor, repoId });
+        await reply(`已从注册表移除仓库 \`${repoId}\`。`);
+        return;
+      }
+      default: {
+        await reply("不支持的仓库管理子命令。");
+        return;
+      }
+    }
+  } catch (error) {
+    const code = error instanceof Error ? error.message : "";
+    if (code === "operator_authorization_required") {
+      await reply("你没有执行仓库管理命令的权限。");
+      return;
+    }
+    if (code === "registry_repo_unknown") {
+      await reply("找不到指定的仓库注册项。");
+      return;
+    }
+    if (code === "registry_invalid") {
+      await reply("仓库注册表无效，请检查本机配置。");
+      return;
+    }
+    if (code === "registry_unwritable" || code === "registry_unsafe") {
+      await reply("仓库注册表不可写入或路径不安全。");
+      return;
+    }
+    await reply("仓库管理操作失败，请稍后重试。");
   }
 }

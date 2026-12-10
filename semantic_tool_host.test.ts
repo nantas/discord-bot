@@ -32,6 +32,7 @@ import { DurableStore } from "./durable_store.ts";
 import { discordPresentationPort } from "./durable_discord.ts";
 import type { HumanGateRequest } from "./durable_v2_types.ts";
 import { EventStore } from "./event_store.ts";
+import { createHerdrWorkAdapter, herdrWorkSessionPath, herdrWorkTerminalName } from "./herdr_work_adapter.ts";
 import { configureReadOnlyChildTools } from "./project_agent.ts";
 import { createDiscordWorkResultPort } from "./self_ops.ts";
 import {
@@ -1948,4 +1949,336 @@ test("host.reportWorkResult with discordPresentationPort covers partLookupError,
     () => host.reportWorkResult({ workId: wId, summary: "tampered summary", reportKey: "rep-probes" }),
     /work_effect_conflict/,
   );
+});
+
+test("inspect(query: repos) strips local filesystem paths and forwards includeDisabled", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sth-repos-"));
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test");
+  const store = new DurableStore(eventStore);
+  const storage = await openNodeSqliteStorage(join(dir, "durable.sqlite3"));
+  const models = createModels();
+  const registry = createRegistry();
+  let seenIncludeDisabled: boolean | undefined;
+  let harness!: Harness;
+  const host = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "bot-1", githubApp: "app-1" },
+    github: {
+      read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } },
+      write: { async write() { return "unused"; } },
+    },
+    worktrees: { async ensure() { return { path: dir }; } },
+    registryContext: async (repository) => ({
+      repository,
+      localPath: dir,
+      agentsPath: "AGENTS.md",
+      promptPaths: [],
+    }),
+    presentGate: async () => {},
+    revalidateApplyChange: async () => ({ ok: true }),
+    listRepos: (options) => {
+      seenIncludeDisabled = options?.includeDisabled;
+      return {
+        repos: [
+          {
+            id: "alpha",
+            repository: "owner/alpha",
+            canonicalPath: "/Users/secret-home/projects/alpha",
+            botEnabled: true,
+            hasAgentsMd: true,
+            configuredWorkflow: true,
+            discordChannel: "project",
+            channelId: "111",
+          },
+          ...(options?.includeDisabled
+            ? [{
+                id: "beta",
+                repository: "owner/beta",
+                canonicalPath: "/Users/secret-home/projects/beta",
+                botEnabled: false,
+                hasAgentsMd: false,
+                configuredWorkflow: false,
+                discordChannel: null,
+                channelId: null,
+              }]
+            : []),
+        ],
+        skipped: [
+          { id: "dead-alias", path: "/Users/secret-home/dead", reason: "missing_or_not_directory", botEnabled: true },
+        ],
+      };
+    },
+  });
+  registry.install(host.scopeExtension());
+  harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  harness.resume();
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  const inspectTool = host.scopeTools("channel:111").find((tool) => tool.name === "inspect")!;
+  const convId = await host.openScopeConversation("channel:111");
+  const fakeApi = {
+    conversationId: convId,
+    taskId: 1 as never,
+    callId: "c1",
+    commit: async <T>(fn: (tx: never) => Promise<T> | T) => fn({ doc: async () => ({ scopeId: "channel:111", id: convId }) } as never),
+  } as never;
+
+  const res1 = await inspectTool.execute({ query: "repos" } as never, fakeApi, BACKGROUND_CONTEXT);
+  assert.equal(seenIncludeDisabled, undefined);
+  const text1 = res1.output?.[0]?.type === "text" ? res1.output[0].text : "";
+  assert.equal(text1.includes("/Users/secret-home"), false);
+  assert.equal(text1.includes("dead-alias"), false);
+  const parsed1 = JSON.parse(text1);
+  assert.equal(parsed1.repos.length, 1);
+  assert.equal(parsed1.repos[0].repository, "owner/alpha");
+  assert.equal(parsed1.skippedCount, 1);
+  assert.deepEqual(parsed1.skippedReasons, ["missing_or_not_directory"]);
+
+  const res2 = await inspectTool.execute({ query: "repos", includeDisabled: true } as never, fakeApi, BACKGROUND_CONTEXT);
+  assert.equal(seenIncludeDisabled, true);
+  const parsed2 = JSON.parse(res2.output?.[0]?.type === "text" ? res2.output[0].text : "");
+  assert.equal(parsed2.repos.length, 2);
+  assert.equal(parsed2.repos[1].botEnabled, false);
+});
+
+test("herdrWorkAdapter integration: start_work, inspect terminals, send_work, reconcile result, blocked gate roundtrip, and stop_work", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sth-herdr-"));
+  const repoDir = join(dir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(join(repoDir, "AGENTS.md"), "repo instructions\n");
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test");
+  const store = new DurableStore(eventStore);
+  const storage = await openNodeSqliteStorage(join(dir, "durable.sqlite3"));
+  const models = createModels();
+  const registry = createRegistry();
+
+  const hcCalls: string[][] = [];
+  const terminals = new Map<string, { address: string; name: string; state: "live" | "finished"; status: string; cwd: string }>();
+  const presentedGates: HumanGateRequest[] = [];
+  const reportedResults: { workId: string; summary: string; effectId: string }[] = [];
+  let semanticHostRef: ReturnType<typeof openSemanticToolHost> | undefined;
+
+  let seq = 0;
+  const hcExec = async (args: string[]): Promise<string> => {
+    hcCalls.push(args);
+    const cmd = args[0];
+    if (cmd === "ls") {
+      return JSON.stringify({
+        terminals: [...terminals.values()].map((term) => ({
+          address: term.address,
+          name: term.name,
+          state: term.state,
+          status: term.status,
+          cwd: term.cwd,
+        })),
+      });
+    }
+    if (cmd === "run") {
+      const nameIdx = args.indexOf("--name");
+      const cwdIdx = args.indexOf("--cwd");
+      const name = args[nameIdx + 1]!;
+      const cwd = args[cwdIdx + 1]!;
+      seq += 1;
+      const address = `t${seq}`;
+      terminals.set(address, { address, name, state: "live", status: "idle", cwd });
+      return JSON.stringify({ address });
+    }
+    if (cmd === "send") {
+      return JSON.stringify({ sent: true });
+    }
+    if (cmd === "kill") {
+      const addr = args[1]!;
+      const term = terminals.get(addr);
+      if (term) term.state = "finished";
+      return JSON.stringify({ ok: true });
+    }
+    if (cmd === "rm") {
+      terminals.delete(args[1]!);
+      return JSON.stringify({ ok: true });
+    }
+    throw new Error(`unexpected hc command: ${args.join(" ")}`);
+  };
+
+  const herdrWorkAdapter = createHerdrWorkAdapter({
+    store,
+    stateDir: dir,
+    hcExec,
+    onResult: async ({ workId, summary, reportKey }) => {
+      await semanticHostRef!.reportWorkResult({ workId, summary, reportKey });
+    },
+    onBlocked: async ({ workId, question, gateKey }) => {
+      await semanticHostRef!.presentExternalBlockedGate({ workId, question, gateKey });
+    },
+  });
+
+  let harness!: Harness;
+  const host = semanticHostRef = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "bot-1", githubApp: "app-1" },
+    scopeAllowsRepository: (scopeId, repo) => scopeId === "channel:100" && repo === "owner/alpha",
+    github: {
+      read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } },
+      write: { async write() { return "unused"; } },
+    },
+    worktrees: { async ensure() { return { path: repoDir }; } },
+    registryContext: async (repository) => ({
+      repository,
+      localPath: repoDir,
+      agentsPath: "AGENTS.md",
+      promptPaths: ["prompts/review.md"],
+    }),
+    presentGate: async (req) => {
+      presentedGates.push(req);
+    },
+    revalidateApplyChange: async () => ({ ok: true }),
+    herdrInventory: async () => {
+      const { listLocalHerdrInventory } = await import("./herdr_inventory.ts");
+      return listLocalHerdrInventory(hcExec);
+    },
+    herdrWorkAdapter,
+    onReportWorkResult: async ({ work, effectId, summary }) => {
+      reportedResults.push({ workId: work.workId, effectId, summary });
+      return `discord:${effectId}`;
+    },
+  });
+
+  registry.install(host.scopeExtension());
+  harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  harness.resume();
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  const convId = await host.openScopeConversation("channel:100");
+  const fakeApi = {
+    conversationId: convId,
+    taskId: 42 as never,
+    callId: "c-herdr",
+    commit: async <T>(fn: (tx: never) => Promise<T> | T) => fn({ doc: async () => ({ scopeId: "channel:100", id: convId }) } as never),
+  } as never;
+
+  const tools = host.scopeTools("channel:100");
+  const startTool = tools.find((tool) => tool.name === "start_work")!;
+  const inspectTool = tools.find((tool) => tool.name === "inspect")!;
+  const sendTool = tools.find((tool) => tool.name === "send_work")!;
+  const stopTool = tools.find((tool) => tool.name === "stop_work")!;
+
+  const startRes = await startTool.execute({
+    repository: "owner/alpha",
+    target: "issue#7",
+    capability: "write",
+    objective: "Implement fix and run tests",
+  } as never, fakeApi, BACKGROUND_CONTEXT);
+  const startPayload = JSON.parse(startRes.output?.[0]?.type === "text" ? startRes.output[0].text : "");
+  assert.equal(startPayload.status, "started");
+  assert.equal(startPayload.terminalName, herdrWorkTerminalName(startPayload.workId));
+  assert.equal(startPayload.address, "t1");
+  assert.equal("sessionPath" in startPayload, false);
+
+  const workId = startPayload.workId as string;
+  assert.equal(herdrWorkAdapter.listActiveHandles().length, 1);
+  assert.equal(herdrWorkAdapter.getHandle(workId)?.address, startPayload.address);
+
+  // inspect(query: "terminals") discovers the Herdr terminal for this scope
+  const termRes = await inspectTool.execute({ query: "terminals" } as never, fakeApi, BACKGROUND_CONTEXT);
+  const termPayload = JSON.parse(termRes.output?.[0]?.type === "text" ? termRes.output[0].text : "");
+  assert.equal(termPayload.terminals.length, 1);
+  assert.equal(termPayload.terminals[0].name, startPayload.terminalName);
+
+  // send_work routes through herdrWorkAdapter
+  const sendRes = await sendTool.execute({ workId, text: "Also add a unit test" } as never, fakeApi, BACKGROUND_CONTEXT);
+  const sendPayload = JSON.parse(sendRes.output?.[0]?.type === "text" ? sendRes.output[0].text : "");
+  assert.equal(sendPayload.outcome, "sent");
+  assert.equal(sendPayload.address, startPayload.address);
+
+  // Simulate blocked turn -> reconcileWork -> presentExternalBlockedGate -> resolveGate -> sendWork
+  const sessionPath = herdrWorkSessionPath(dir, workId);
+  writeFileSync(sessionPath, `${JSON.stringify({
+    type: "message",
+    id: "turn-blocked-1",
+    message: { role: "assistant", content: [{ type: "text", text: "Should I target branch main or release? Path /Users/secret/file" }] },
+  })}\n`);
+  terminals.get(startPayload.address)!.status = "blocked";
+
+  const recBlocked = await herdrWorkAdapter.reconcileWork(workId);
+  assert.equal(recBlocked.state, "blocked");
+  assert.equal(presentedGates.length, 1);
+  const gateReq = presentedGates[0]!;
+  assert.equal(gateReq.payload.kind, "input");
+  assert.equal(gateReq.payload.verbatimRequired.prompt.includes("/Users/secret/file"), false);
+  assert.ok(host.getPendingGate(gateReq.gateId));
+
+  const badHash = await host.resolveGate({
+    gateId: gateReq.gateId,
+    payloadHash: "wrong-hash",
+    actorId: "op-1",
+    sha: null,
+    optionId: null,
+    inputText: "Target main",
+  });
+  assert.deepEqual(badHash, { ok: false, reason: "payload_hash_mismatch" });
+
+  const resolved = await host.resolveGate({
+    gateId: gateReq.gateId,
+    payloadHash: gateReq.payload.payloadHash,
+    actorId: "op-1",
+    sha: null,
+    optionId: null,
+    inputText: "Target main",
+  });
+  assert.deepEqual(resolved, { ok: true });
+  assert.equal(host.getPendingGate(gateReq.gateId), undefined);
+  assert.ok(hcCalls.some((c) => c[0] === "send" && c.includes("Target main")));
+
+  // Simulate completed turn -> reconcileWork -> reportWorkResult
+  writeFileSync(sessionPath, `${JSON.stringify({
+    type: "message",
+    id: "turn-done-2",
+    message: { role: "assistant", content: [{ type: "text", text: "Implemented fix on main and tests pass." }] },
+  })}\n`, { flag: "a" });
+  terminals.get(startPayload.address)!.status = "idle";
+
+  const recDone = await herdrWorkAdapter.reconcileWork(workId);
+  assert.equal(recDone.state, "completed_turn");
+  assert.equal(reportedResults.length, 1);
+  assert.equal(reportedResults[0]?.summary, "Implemented fix on main and tests pass.");
+
+  // stop_work(stopped) kills and removes terminal, and removes from listActiveHandles
+  const stopRes = await stopTool.execute({
+    workId,
+    disposition: "stopped",
+    reason: "operator_done",
+  } as never, fakeApi, BACKGROUND_CONTEXT);
+  const stopPayload = JSON.parse(stopRes.output?.[0]?.type === "text" ? stopRes.output[0].text : "");
+  assert.equal(stopPayload.outcome, "committed_terminal");
+  assert.equal(stopPayload.localHandlesReaped, true);
+  assert.equal(herdrWorkAdapter.listActiveHandles().length, 0);
+  assert.equal(terminals.size, 0);
+
+  // Second work with handed_off keeps terminal alive
+  const startRes2 = await startTool.execute({
+    repository: "owner/alpha",
+    target: "issue#8",
+    capability: "read",
+    objective: "Investigate issue 8",
+  } as never, fakeApi, BACKGROUND_CONTEXT);
+  const startPayload2 = JSON.parse(startRes2.output?.[0]?.type === "text" ? startRes2.output[0].text : "");
+  const handoffRes = await stopTool.execute({
+    workId: startPayload2.workId,
+    disposition: "handed_off",
+    reason: "human_takeover",
+  } as never, fakeApi, BACKGROUND_CONTEXT);
+  const handoffPayload = JSON.parse(handoffRes.output?.[0]?.type === "text" ? handoffRes.output[0].text : "");
+  assert.equal(handoffPayload.outcome, "committed_terminal");
+  assert.equal(handoffPayload.disposition, "handed_off");
+  assert.equal(handoffPayload.localHandlesReaped, false);
+  assert.equal(terminals.has(startPayload2.address), true);
 });
