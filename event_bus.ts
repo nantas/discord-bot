@@ -1,13 +1,12 @@
 import { join } from "node:path";
-import type { SecretRedactionConfig } from "./text_redact.ts";
+import { redactSecretText, type SecretRedactionConfig } from "./text_redact.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveSecret, type NativeConfig, type openNativeState, type WorkflowV2 } from "./native_config.ts";
 import { isReleaseAnnouncement, type ProjectEvent } from "./project_agent.ts";
-import { sanitizeControlPlaneText } from "./durable_notice.ts";
 import { GitHubObjectUnavailable, InvalidGitHubActivity, retryDelayMs, type PullRequestActivityReaders, type ReadRecentGitHubObjects } from "./event_github.ts";
 import { createRelayTransport, RelayCursorError, type RelayTransport } from "./event_relay.ts";
 import { eventIdentity, isIssueTransition, isStale, issueFingerprint, routeEventV2, stableKey,
-  type EventIdentity, type GitHubAuthor, type ObjectRef, type ObjectState, type PullRequestState, type ReadObject, type V2RouteDecision, type Workflow } from "./event_router.ts";
+  type EventIdentity, type GitHubAuthor, type ObjectRef, type ObjectState, type PullRequestState, type ReadObject, type V2RouteDecision, type Workflow } from "./durable_v2_types.ts";
 import { EventStore, type InboxRow, type StoredInboxEvent } from "./event_store.ts";
 import { isSequence, type EventPointer } from "./relay/pointer.ts";
 
@@ -326,7 +325,7 @@ export class EventBus {
     const { number } = ref.object;
     const base = `https://github.com/${workflow.repository}/pull/${number}`;
     const secrets = this.ports.secrets;
-    const text = (value?: string | null) => value ? sanitizeControlPlaneText(value, secrets?.() ?? []) : undefined;
+    const text = (value?: string | null) => value ? redactSecretText(value, secrets?.() ?? []) : undefined;
     const common = { at: pointer.receivedAt, number, title: text(state.title) };
     const external = (author?: GitHubAuthor) => author && !readers.isSelfAuthor(author);
     const key = (kind: string, id: number) => stableKey(kind, ref.repository.id, number, id);
@@ -379,7 +378,7 @@ export class EventBus {
     comment: NonNullable<Awaited<ReturnType<PullRequestActivityReaders["readIssueComment"]>>>): ProjectEvent {
     const { number } = ref.object;
     const commentTarget = state.kind === "pull_request" ? "pull_request" : "issue";
-    const text = (value?: string | null) => value ? sanitizeControlPlaneText(value, this.ports.secrets?.() ?? []) : undefined;
+    const text = (value?: string | null) => value ? redactSecretText(value, this.ports.secrets?.() ?? []) : undefined;
     return { id: stableKey(commentTarget === "pull_request" ? "pr-issue-comment-feed" : "issue-comment-feed", ref.repository.id, number, comment.commentId),
       at: pointer.receivedAt, type: "IssueCommentEvent", action: "created", commentTarget, actor: comment.author.login,
       number, title: text(state.title), commentBody: text(comment.body), url: comment.url };

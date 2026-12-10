@@ -8,7 +8,7 @@ import test, { type TestContext } from "node:test";
 import { EventBus, openNativeEventBus, type EventBusPorts } from "./event_bus.ts";
 import { createGitHubObjectReader, createGitHubPullRequestActivityReaders, createRecentGitHubObjectsReader, InvalidGitHubActivity } from "./event_github.ts";
 import { createRelayTransport, type SequencedEvent } from "./event_relay.ts";
-import { stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./event_router.ts";
+import { stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./durable_v2_types.ts";
 import { openNativeState, type NativeConfig, type WorkflowV2 } from "./native_config.ts";
 import { createSelfAuthorMatcher } from "./native_github.ts";
 import type { ProjectEvent } from "./project_agent.ts";

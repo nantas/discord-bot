@@ -386,8 +386,7 @@ async function defaultHelperFixture(context: TestContext, outcome: "success" | "
       return { code: 0, stdout: "" };
     },
     async fetcher(url: URL) {
-      if (url.pathname === "/v1/view/events") return new Response(null, { headers: { "content-type": "text/event-stream" } });
-      assert.equal(url.pathname, "/v1/view/snapshot");
+      assert.equal(url.pathname, "/health");
       const release = JSON.parse(readFileSync(join(deployRoot, "current", "release.json"), "utf8"));
       snapshots.push([pid, release.sha]);
       const forwardTimeout = outcome !== "success" && pid === newPid;
@@ -404,8 +403,10 @@ async function defaultHelperFixture(context: TestContext, outcome: "success" | "
         assert.equal(f.state.readJob(id)?.status, "failed");
         assert.equal(f.sent.length, 1);
       }
-      return Response.json({ runtime: { mode: "dist", ...release, pid: forwardTimeout || recoveryTimeout ? previousPid : pid }, cursor: { persisted: 0, acknowledged: 0 }, dialogueBuckets: [],
-        transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 0 });
+      return Response.json({
+        ok: true, ready: true, pid: forwardTimeout || recoveryTimeout ? previousPid : pid, startedAt: 1000,
+        release: { mode: "dist", ...release }, worksCount: 0, gatesCount: 0, frictionsCount: 0, runtimeVersion: 2,
+      });
     },
   });
   assert.equal(git(repoPath, "rev-parse", "HEAD"), currentSha);

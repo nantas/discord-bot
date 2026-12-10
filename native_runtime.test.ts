@@ -708,13 +708,12 @@ else if (args[0] === 'step') {
       if (mode === 'discord-error') throw new Error(discordToken);
       if (mode === 'legacy-login-error') throw new Error('legacy fake login diagnostic');
       const consoleUrl = 'http://127.0.0.1:' + process.env.C1_WEB_PORT;
-      const home = await loopbackFetch(consoleUrl, { signal: AbortSignal.timeout(2000) });
-      assert.equal(home.status, 200);
-      assert.equal(home.headers.get('set-cookie'), null);
-      assert.doesNotMatch(await home.text(), /id="logout"|<form\\b/);
-      const snapshot = await loopbackFetch(consoleUrl + '/v1/view/snapshot', { signal: AbortSignal.timeout(2000) });
-      assert.equal(snapshot.status, 200);
-      await snapshot.json();
+      const health = await loopbackFetch(consoleUrl + '/health', { signal: AbortSignal.timeout(2000) });
+      assert.equal(health.status, 200);
+      assert.equal(health.headers.get('set-cookie'), null);
+      const snapshot = await health.json();
+      assert.equal(snapshot.ok, true);
+      assert.equal(snapshot.runtimeVersion, 2);
       this.emit(Events.ClientReady, {
         channels: { fetch: async (id) => ({ id, isSendable: () => true, isDMBased: () => false, guildId: guild }) },
         guilds: { fetch: async () => ({ commands: { fetch: async () => new Map() } }) },

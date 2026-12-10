@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { EventPointer } from "./relay/pointer.ts";
 import { RelayCursorError, type SequencedEvent } from "./event_relay.ts";
-import { issueFingerprint, stableKey, type EventIdentity, type IssueState, type ObjectRef, type ObjectState, type PullRequestState } from "./event_router.ts";
+import { issueFingerprint, stableKey, type EventIdentity, type IssueState, type ObjectRef, type ObjectState, type PullRequestState } from "./durable_v2_types.ts";
 import type { GitHubCooldownState, GitHubCooldownStore } from "./native_github.ts";
 import { DurableError } from "./durable_store.ts";
 

@@ -5,7 +5,7 @@ import type { ButtonInteraction, ChatInputCommandInteraction, RESTPostAPIChannel
 import type { readNativeConfig } from "./native_config.ts";
 import { guardHumanText, truncateStructuredMarkdown } from "./human_text_guard.ts";
 import { prepareHumanGate, validateHumanGateReply } from "./human_gate.ts";
-import { renderHumanGatePayload } from "./durable_discord.ts";
+import { renderHumanGatePayload } from "./human_gate.ts";
 import { readRuntimeRelease, releaseIdPattern } from "./runtime_release.ts";
 import { mergeGateId, validateRolloutTarget } from "./self_ops.ts";
 import { acquirePidLock, isPidLockHeld } from "./pid_lock.ts";

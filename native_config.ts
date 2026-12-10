@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { lifecycleDefaults, type LifecyclePolicy } from "./durable_lifecycle.ts";
+import { lifecycleDefaults, type LifecyclePolicy } from "./durable_v2_types.ts";
 import { defaultDeployRoot } from "./runtime_release.ts";
 import { canonicalDeploymentPath, deploymentPathsOverlap } from "./deployment_paths.ts";
 

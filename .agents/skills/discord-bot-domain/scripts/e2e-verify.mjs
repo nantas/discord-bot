@@ -2,6 +2,7 @@
 import { listLocalHerdrInventory } from "../../../../herdr_inventory.ts";
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { constants, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -12,7 +13,7 @@ import { defaultDeployRoot, parseReleaseMetadata, readRuntimeRelease, releaseIdP
 import { canonicalDeploymentPath, deploymentPathsOverlap } from '../../../../deployment_paths.ts';
 import { redactLocalPaths } from '../../../../path_redaction.ts';
 import { acquirePidLock } from '../../../../pid_lock.ts';
-import { isValidHealthSnapshot } from '../../../../web/snapshot_contract.ts';
+import { isValidHealthSnapshot } from '../../../../health_contract.ts';
 
 export { defaultDeployRoot };
 
@@ -20,8 +21,8 @@ const checkout = fileURLToPath(new URL('../../../../', import.meta.url));
 const safeRemove = join(homedir(), '.pi/agent/skills/worktrunk-isolation/scripts/wt-safe-remove.sh');
 const execute = promisify(execFile);
 const shaPattern = /^[0-9a-f]{40}$/;
+const healthPath = '/health';
 const snapshotPath = '/v1/view/snapshot';
-const eventsPath = '/v1/view/events';
 export const defaultRetain = 5;
 const defaultStdoutLog = join(homedir(), '.config/discord-bot/logs/stdout.log');
 const defaultStderrLog = join(homedir(), '.config/discord-bot/logs/stderr.log');
@@ -96,11 +97,54 @@ async function publicWorkflowPath(alias, repoRoot) {
   return join(directory, `${alias}.json`);
 }
 
+function readOnboardingWorkflow(workflowPath) {
+  requireThat(/^[a-z0-9._-]+\.json$/.test(basename(workflowPath)) && !/^settings.*\.json$/i.test(basename(workflowPath)),
+    'onboarding requires a public workflow JSON file');
+  const fd = openSync(workflowPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    requireThat(stat.isFile() && stat.nlink === 1 && stat.size <= 1024 * 1024, 'expected a regular workflow JSON file');
+    const text = readFileSync(fd, 'utf8');
+    requireThat(JSON.parse(text).version === 2, 'onboarding requires a version 2 workflow: the legacy matrix and bot protocol are retired');
+    return text;
+  } finally { closeSync(fd); }
+}
+
+async function inspectOnboardingCandidate(workflow, { targetRepo, targetRef }, { verifyRemote = false, execute }) {
+  const baseBranch = workflow.baseBranch ?? 'main';
+  const fail = (message) => { throw new Error(message); };
+  let repo;
+  try {
+    repo = realpathSync(targetRepo ?? workflow.repoRoot);
+    const bare = (await execute(repo, ['rev-parse', '--is-bare-repository'])).trim() === 'true';
+    repo = realpathSync((await execute(repo, ['rev-parse', bare ? '--absolute-git-dir' : '--show-toplevel'])).trimEnd());
+  } catch { return fail('target repo must be an existing Git repository'); }
+  const checked = async (args, message) => {
+    try { return await execute(repo, args); }
+    catch { return fail(message); }
+  };
+  const ref = targetRef ?? `refs/remotes/origin/${baseBranch}`;
+  const revision = (await checked(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`],
+    targetRef === undefined ? 'missing local origin baseline' : 'target ref does not resolve to a commit')).trim();
+  if (!/^[0-9a-f]{40}$/.test(revision)) fail('target revision must be a 40-hex commit');
+  const remoteSynced = verifyRemote && targetRef === undefined ? true : null;
+  if (remoteSynced) {
+    const remote = (await checked(['ls-remote', '--heads', 'origin', `refs/heads/${baseBranch}`], 'could not query origin baseline')).trim();
+    if (remote !== `${revision}\trefs/heads/${baseBranch}`) fail('local origin baseline differs from origin');
+  }
+  const entry = await checked(['--literal-pathspecs', 'ls-tree', '-z', revision, '--', 'AGENTS.md'], 'could not inspect baseline tree');
+  const match = /^(?:100644|100755) blob ([0-9a-f]{40})\t/.exec(entry);
+  if (!match || entry.slice(match[0].length) !== 'AGENTS.md\0') return fail('AGENTS.md must be a regular blob at the baseline commit');
+  const agentsBytes = Number(await checked(['cat-file', '-s', match[1]], 'could not read AGENTS.md size'));
+  if (!Number.isInteger(agentsBytes) || agentsBytes <= 0 || agentsBytes > 262_144) fail('AGENTS.md is empty or exceeds 262144 bytes');
+  const instructions = await checked(['show', '--no-ext-diff', '--no-textconv', `${revision}:AGENTS.md`], 'could not read AGENTS.md');
+  if (!instructions.trim() || instructions.includes('\0')) fail('AGENTS.md is empty or unsafe');
+  return { repo, baseBranch, remoteSynced, revision, agentsBytes, instructions };
+}
+
 export async function preflight({ workflow: alias, offline = false, targetRepo, targetRef, repoRoot = checkout, exec = command } = {}) {
   const workflowPath = await publicWorkflowPath(alias, repoRoot);
-  const [{ parseWorkflowConfigV2 }, { readOnboardingWorkflow, inspectOnboardingCandidate }] = await Promise.all([
-    import('../../../../native_config.ts'), import('../../../../workflow_onboarding_runner.ts'),
-  ]);
+  const { parseWorkflowConfigV2 } = await import('../../../../native_config.ts');
   try {
     const workflow = parseWorkflowConfigV2(readOnboardingWorkflow(workflowPath));
     const { instructions, repo, ...candidate } = await inspectOnboardingCandidate(workflow, { targetRepo, targetRef }, {
@@ -124,7 +168,7 @@ export async function isolated({ workflow, repoRoot = checkout, run, model, time
   requireThat(model === undefined || /^magpie\/[^\s\u0000-\u001f\u007f-\u009f]+$/.test(model), '--model must be a magpie/<model-id> identifier');
   requireThat(/^[1-9]\d*$/.test(timeout) && Number(timeout) <= 3600, '--timeout must be an integer between 1 and 3600 seconds');
   const { parseWorkflowConfigV2 } = await import('../../../../native_config.ts');
-  const target = parseWorkflowConfigV2(await readFile(workflowPath, 'utf8')).repoRoot;
+  parseWorkflowConfigV2(await readFile(workflowPath, 'utf8'));
   let unlock;
   if (model !== undefined) {
     const { acquirePidLock } = await import('../../../../pid_lock.ts');
@@ -133,9 +177,11 @@ export async function isolated({ workflow, repoRoot = checkout, run, model, time
     requireThat(unlock, 'another live E2E scenario holds the lock or is reclaiming it');
   }
   try {
-    const onboarding = run ?? runLive ?? (await import('../../../../workflow_onboarding_runner.ts')).runIsolatedWorkflowOnboarding;
+    const onboarding = run ?? runLive;
+    requireThat(typeof onboarding === 'function', 'isolated onboarding runner has been retired');
     return { workflow, ...await onboarding({ workflowPath, ...(model !== undefined && { model, timeoutSeconds: Number(timeout) }) }) };
   } catch (error) {
+    if (error instanceof VerificationError) throw error;
     // Runtime assertions can include protocol text or private checkout paths.
     throw new VerificationError('isolated onboarding did not pass', { cause: error });
   } finally { unlock?.(); }
@@ -146,18 +192,14 @@ export const liveConsult = options => live('consult', options);
 export const liveExec = options => live('exec', options);
 export const liveIssueCreate = options => live('issue-create', options);
 
-async function live(scenario, { workflow, timeout = '240', targetRepo, targetRef, model = 'magpie/group/workhorse', repoRoot = checkout } = {}) {
+async function live(scenario, { workflow, timeout = '240', targetRepo, targetRef, model = 'magpie/group/workhorse', repoRoot = checkout, runLive } = {}) {
   requireThat(/^[1-9]\d*$/.test(timeout) && Number(timeout) <= 3600, '--timeout must be an integer between 1 and 3600 seconds');
   requireThat(/^magpie\/[^\s\u0000-\u001f\u007f-\u009f]+$/.test(model), '--model must be a magpie/<model-id> identifier');
   const workflowPath = await publicWorkflowPath(workflow, repoRoot);
-  const { LiveVerificationError, runLiveScenario } = await import('../../../../live_review_e2e.ts');
-  try {
-    return { workflow, ...await runLiveScenario(scenario, { workflowPath, targetRepo, targetRef, model, timeoutSeconds: Number(timeout) }) };
-  } catch (error) {
-    // Subprocess errors can include stdout with model content or its environment. Report only the class.
-    if (error instanceof LiveVerificationError || error instanceof Error && /^another live E2E scenario/.test(error.message)) throw new VerificationError(error.message);
-    throw new VerificationError(`live-${scenario} onboarding failed`);
+  if (typeof runLive !== 'function') {
+    throw new VerificationError(`live-${scenario} runner has been retired`);
   }
+  return { workflow, ...await runLive(scenario, { workflowPath, targetRepo, targetRef, model, timeoutSeconds: Number(timeout) }) };
 }
 
 function consoleOrigin(baseUrl) {
@@ -179,15 +221,6 @@ async function responseJson(response, name) {
     throw new VerificationError(`${name} returned HTTP ${response.status}`);
   }
   return object(await response.json());
-}
-
-async function sseProbe(get) {
-  const controller = new AbortController();
-  try {
-    const response = await get(eventsPath, AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]));
-    const contentType = response.headers.get('content-type')?.split(';', 1)[0] ?? null;
-    return { status: response.status, contentType, ok: response.status === 200 && contentType === 'text/event-stream' };
-  } finally { controller.abort(); }
 }
 
 function worktrees(porcelain) {
@@ -318,28 +351,26 @@ export async function health({ baseUrl, label = 'com.nantas.discord-bot', deploy
   stdoutLog = defaultStdoutLog, stderrLog = defaultStderrLog, readLog = logTail, logSince, signal } = {}) {
   const get = consoleClient(baseUrl, fetcher, signal);
   launchTarget(label);
-  const [deploy, info, snapshot, sse, logs] = await Promise.all([
-    currentDeployment(deployRoot), launchInfo(exec, label), get(snapshotPath).then(response => responseJson(response, 'snapshot')), sseProbe(get),
+  const [deploy, info, snapshot, logs] = await Promise.all([
+    currentDeployment(deployRoot), launchInfo(exec, label), get(healthPath).then(response => responseJson(response, 'health')),
     logSummary(stdoutLog, stderrLog, readLog, logSince),
   ]);
   const { state, pid, lastExitCode } = info;
-  const { persisted, acknowledged } = object(snapshot.cursor);
   const snapshotOk = isValidHealthSnapshot(snapshot);
-  const { slots, slotWarnings } = slotsSummary(snapshot.slots);
-  const runtime = Object.hasOwn(snapshot, 'runtime') ? fields(snapshot.runtime,
-    ['mode', 'releaseId', 'sha', 'shortSha', 'builtAt', 'sourceRef', 'lockfileSha256', 'pid']) :
-    { mode: 'unavailable_pre_rollout', releaseId: null, sha: null, pid: null };
+  const runtime = Object.hasOwn(snapshot, 'release') ? {
+    ...fields(snapshot.release, ['mode', 'releaseId', 'sha', 'shortSha', 'builtAt', 'sourceRef', 'lockfileSha256']),
+    pid: scalar(snapshot.pid),
+  } : { mode: 'unavailable_pre_rollout', releaseId: null, sha: null, pid: null };
   const runtimeMatchesDeploy = deploy.valid && runtime.mode === 'dist' && runtime.sha === deploy.sha &&
     runtime.releaseId === deploy.releaseId && pid > 0 && runtime.pid === pid;
   // launchctl list retains the PREVIOUS run's exit status while a replacement PID is running,
   // so lastExitCode is reported for observability but must not gate health.
-  const healthy = !slots?.allSlotsStalled && deploy.valid && runtimeMatchesDeploy && state === 'running' && pid > 0 &&
-    logs.readySeen === true && logs.logReadable.stderr && snapshotOk && sse.ok;
-  return redact({ healthy, deploy, runtime, runtimeMatchesDeploy, slots, slotWarnings, launchAgent: { state, pid, lastExitCode }, logs,
-    snapshot: { status: 200, ok: snapshotOk, transactionCounts: numericCounts(snapshot.transactionCounts), inboxCounts: numericCounts(snapshot.inboxCounts),
-      dialogueBucketsCount: list(snapshot.dialogueBuckets).length, cursor: { persisted: scalar(persisted), acknowledged: scalar(acknowledged),
-        lag: Number.isSafeInteger(persisted) && Number.isSafeInteger(acknowledged) ? persisted - acknowledged : null },
-      streamCursor: scalar(snapshot.streamCursor) }, sse });
+  const healthy = deploy.valid && runtimeMatchesDeploy && state === 'running' && pid > 0 &&
+    logs.readySeen === true && logs.logReadable.stderr && snapshotOk && snapshot.ok === true && snapshot.ready === true;
+  return redact({ healthy, deploy, runtime, runtimeMatchesDeploy, launchAgent: { state, pid, lastExitCode }, logs,
+    snapshot: { status: 200, ok: snapshotOk, ready: scalar(snapshot.ready), worksCount: scalar(snapshot.worksCount),
+      gatesCount: scalar(snapshot.gatesCount), frictionsCount: scalar(snapshot.frictionsCount),
+      runtimeVersion: scalar(snapshot.runtimeVersion) } });
 }
 
 function processAlive(pid) {
@@ -448,11 +479,11 @@ async function prepareRelease({ root, repoRoot, exec, target, now, verifyTypeche
     }
     requireThat((await pathType(join(staging, 'node_modules', '.package-lock.json')))?.isFile(),
       'npm ci did not produce the installed package lockfile');
-    const scripts = ['discord_bot.ts', 'durable_runner_child.ts'];
+    const scripts = ['discord_bot.ts'];
     for (const file of [...scripts, 'config/control-plane.json', 'config/schema/instance.schema.json']) {
       requireThat((await pathType(join(staging, file)))?.isFile(), 'release is missing required runtime file: ' + file);
     }
-    for (const directory of ['prompts', 'web']) {
+    for (const directory of ['prompts']) {
       requireThat((await pathType(join(staging, directory)))?.isDirectory(), 'release is missing runtime directory: ' + directory);
     }
     for (const script of scripts) {

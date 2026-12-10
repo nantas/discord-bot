@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { migrateFeed } from "./migrate_feed.ts";
 import type { ProjectEvent } from "./project_agent.ts";
 import { projectChannels } from "./project_channels.ts";
 import { AnnouncementRejected, openProjectFeed } from "./project_feed.ts";
@@ -624,13 +623,6 @@ test("upgrading an e8fdacf feed and its migrated copy preserves send state, cont
       }
     }
     const original = storedRows(shared, false);
-    await writeFile(config, JSON.stringify({
-      DISCORD_BOT_TOKEN: "fake-token", DISCORD_GUILD_ID: "123456789012345679", DISCORD_MODEL_PROVIDER: "magpie",
-      DISCORD_CHANNEL_REPOS: { [channelId]: [repo] }, STATE_PATH: "/state/feed.sqlite3", DISCORD_ASK_STATE_PATH: "/state/ask.sqlite3",
-    }));
-    await migrateFeed(config, 0n, directory);
-    assert.deepEqual(storedRows(shared, false), original);
-    assert.deepEqual(storedRows(statePath, false), original);
 
     let now = start;
     const published: { content: string; nonce: string }[] = [];
@@ -655,7 +647,7 @@ test("upgrading an e8fdacf feed and its migrated copy preserves send state, cont
         onError: (source, reason) => assert.fail(`${source}: ${reason}`),
       });
     }
-    for (const path of [shared, statePath]) {
+    for (const path of [shared]) {
       for (let reopen = 0; reopen < 2; reopen++) {
         const feed = open(path);
         try {
@@ -669,7 +661,7 @@ test("upgrading an e8fdacf feed and its migrated copy preserves send state, cont
     }
 
     now += 60_000;
-    const feed = open(statePath);
+    const feed = open(shared);
     try {
       const signal = AbortSignal.timeout(10_000);
       await feed.tick(snapshot(now, {}), signal);
@@ -684,7 +676,7 @@ test("upgrading an e8fdacf feed and its migrated copy preserves send state, cont
         { content: "digest saved", nonce: digestNonce(4) },
         { content: "digest regenerated", nonce: digestNonce(5) },
       ]);
-      const [pending, windows] = storedRows(statePath, true);
+      const [pending, windows] = storedRows(shared, true);
       assert.equal(pending.length, 0);
       assert.deepEqual(windows, [original[1][3]]);
     } finally {

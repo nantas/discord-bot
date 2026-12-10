@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
   checkAgentDocLinks, checkE2eVerifyGates, checkHerdrInventorySource, checkProductionDependencyGraph, checkRepository,
-  checkTestRegistration, checkVerifyWebConsoleParity,
+  checkTestRegistration,
 } from "./check_invariants.ts";
 
 const command = `await exec('hc', ['ls', '--all', '--json']);`;
@@ -124,125 +124,6 @@ function fixtureRepo(t: TestContext) {
   };
 }
 
-const webSkill = ".agents/skills/verify-web-console";
-const driverPath = `${webSkill}/scripts/verify-web-console`;
-const overviewPath = `${webSkill}/features/overview-timeline.md`;
-const doctorPath = `${webSkill}/SKILL.md`;
-const doctor = "## Doctor\n\nFingerprint covers `discord_bot.ts`, `native_config.ts`, `event_store.ts`, " +
-  "`durable_store.ts`, `event_router.ts`, `scripts/serve-fixture.mjs`, and `web/*.ts`.\n";
-const overview = "## Sub-features\n\n- `first` — Open the overview.\n- `second` — Follow the link.\n";
-const registeredFeatures = "('overview-timeline', 'inbox-deliveries', 'transactions-scene', 'works-and-effects', 'raw-json-and-layout')";
-const registeredHandlers = "dict(zip(FEATURES, (overview, inbox, transactions, works_and_effects, raw_json)))";
-const driver = `FEATURES = ${registeredFeatures}
-FINGERPRINT_SOURCES = ('discord_bot.ts', 'native_config.ts', 'event_store.ts', 'durable_store.ts', 'event_router.ts')
-
-def fingerprint_paths():
-    paths = [REPO / name for name in FINGERPRINT_SOURCES]
-    paths.append(SCRIPTS / 'serve-fixture.mjs')
-    paths.extend((REPO / 'web').glob('*.ts'))
-    return sorted(paths)
-
-def overview(journey):
-    # journey.capture('commented-out')
-    return journey.capture('first'), journey.capture("second", full=True)
-
-def inbox(journey):
-    journey.capture('inbox')
-
-def transactions(journey):
-    journey.capture('transactions')
-
-def works_and_effects(journey):
-    journey.capture('works_and_effects')
-
-def raw_json(journey):
-    journey.capture('raw-json')
-
-def drive(state, doctor_report, feature, artifacts):
-    selected = ${registeredHandlers}
-    for name in FEATURES if feature == 'all' else (feature,):
-        selected[name](journey)
-`;
-
-function webFixture(t: TestContext) {
-  const fixture = fixtureRepo(t);
-  fixture.write(driverPath, driver);
-  fixture.write(doctorPath, doctor);
-  fixture.write(overviewPath, overview);
-  for (const [doc, checkpoint] of [
-    ["inbox-deliveries", "inbox"], ["transactions-scene", "transactions"],
-    ["works-and-effects", "works_and_effects"], ["raw-json-and-layout", "raw-json"],
-  ]) {
-    fixture.write(`${webSkill}/features/${doc}.md`, `## Sub-features\n\n- \`${checkpoint}\` — Inspect the view.\n`);
-  }
-  return fixture;
-}
-
-test("the Web Console guard accepts ordered checkpoints and exact Doctor entries", t => {
-  const { root } = webFixture(t);
-  assert.deepEqual(checkVerifyWebConsoleParity(root), []);
-});
-
-test("the Web Console guard accepts an explicit ordered drive mapping", t => {
-  const { root, write } = webFixture(t);
-  write(driverPath, driver.replace(registeredHandlers, `{
-        'overview-timeline': overview, 'inbox-deliveries': inbox, 'transactions-scene': transactions,
-        'works-and-effects': works_and_effects, 'raw-json-and-layout': raw_json,
-    }`));
-  assert.deepEqual(checkVerifyWebConsoleParity(root), []);
-});
-
-test("the Web Console guard rejects unregistered and misrouted journeys", async t => {
-  for (const [name, source, diagnostic] of [
-    ["feature dropped from FEATURES", driver.replace(", 'raw-json-and-layout')", ")"), /FEATURES must register.*raw-json-and-layout/],
-    ["handler dropped from drive", driver.replace(", raw_json)))", ")))"), /drive handler registration.*raw-json-and-layout/],
-    ["handlers swapped in drive", driver.replace("overview, inbox, transactions", "inbox, overview, transactions"), /drive handler registration/],
-    ["handler appended to drive", driver.replace("works_and_effects, raw_json)))", "works_and_effects, raw_json, overview)))"), /drive handler registration/],
-  ] as const) {
-    await t.test(name, subtest => {
-      const { root, write } = webFixture(subtest);
-      write(driverPath, source);
-      assert.match(checkVerifyWebConsoleParity(root).join("\n"), diagnostic);
-    });
-  }
-});
-
-test("the Web Console guard rejects renamed, missing, extra, reordered and duplicate checkpoints", async t => {
-  for (const [name, path, content, expected] of [
-    ["renamed in the driver", driverPath, driver.replace('capture("second"', 'capture("renamed"'), /renamed/],
-    ["missing in Markdown", overviewPath, "## Sub-features\n\n- `first`\n", /Driver: \["first","second"\]/],
-    ["extra in the driver", driverPath, driver.replace("return journey.capture('first'),", "return journey.capture('first'), journey.capture('extra'),"), /extra/],
-    ["reordered in Markdown", overviewPath, "## Sub-features\n\n- `second`\n- `first`\n", /Markdown: \["second","first"\]/],
-    ["duplicated in Markdown", overviewPath, `${overview}- \`first\` — Repeated.\n`, /Markdown: \["first","second","first"\]/],
-    ["dynamic in the driver", driverPath, driver.replace('capture("second"', "capture(checkpoint"), /expected a literal checkpoint name/],
-  ] as const) {
-    await t.test(name, subtest => {
-      const { root, write } = webFixture(subtest);
-      write(path, content);
-      assert.match(checkVerifyWebConsoleParity(root).join("\n"), expected);
-    });
-  }
-});
-
-test("the Web Console guard checks Doctor scope and fails closed on source or file drift", async t => {
-  for (const [name, path, content, expected] of [
-    ["entry outside Doctor", doctorPath, doctor.replace("`event_router.ts`, ", "") + "\n## Elsewhere\n\n`event_router.ts`\n", /Doctor is missing fingerprint entry event_router\.ts/],
-    ["glob marker replaced by a file", doctorPath, doctor.replace("web/*.ts", "web/ui.ts"), /Doctor is missing fingerprint entry web\/\*\.ts/],
-    ["extra driver fingerprint", driverPath, driver.replace("'event_router.ts')", "'event_router.ts', 'new.ts')"), /Doctor is missing fingerprint entry new\.ts/],
-    ["driver drops a required fingerprint", driverPath, driver.replace(", 'event_router.ts'", ""), /fingerprint_paths is missing event_router\.ts/],
-    ["fingerprint glob drift", driverPath, driver.replace("glob('*.ts')", "glob('*.mjs')"), /fingerprint_paths has an unsupported shape/],
-    ["invalid Python", driverPath, `${driver}\ndef broken(`, /Cannot parse checkpoint, feature registration, and fingerprint invariants/],
-    ["missing feature file", overviewPath, undefined, /overview-timeline\.md: Cannot read invariant input/],
-  ] as const) {
-    await t.test(name, subtest => {
-      const { root, write } = webFixture(subtest);
-      if (content === undefined) unlinkSync(join(root, path));
-      else write(path, content);
-      assert.match(checkVerifyWebConsoleParity(root).join("\n"), expected);
-    });
-  }
-});
-
 const e2eCli = ".agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 
 function productionFixture(t: TestContext) {
@@ -251,7 +132,7 @@ function productionFixture(t: TestContext) {
     dependencies: { "discord.js": "1", "@earendil-works/pi-durable": "1" },
     devDependencies: { typescript: "1" },
   }));
-  for (const path of ["discord_bot.ts", "web/server.ts", e2eCli]) fixture.write(path, "");
+  for (const path of ["discord_bot.ts", e2eCli]) fixture.write(path, "");
   return fixture;
 }
 
@@ -268,18 +149,18 @@ test("production dependency graph follows static, dynamic, and CommonJS imports 
   const { root, write } = productionFixture(t);
   write("discord_bot.ts", 'import "./helper.ts";');
   write("helper.ts", 'export * from "./discord_bot.ts";\nimport ts from "typescript";');
-  write("web/server.ts", 'export * from "./reader.ts";\nimport "../helper.ts";');
-  write("web/reader.ts", `
+  write("discord_bot.ts", 'import "./helper.ts";\nimport "./reader.ts";');
+  write("reader.ts", `
 export async function read() { return await import("typescript/lib/package"); }
-const require = createRequire("/checkout/web/reader.ts");
+const require = createRequire("/checkout/reader.ts");
 require("typescript");
 createRequire(import.meta.url)("typescript");
 `);
   assert.deepEqual(checkProductionDependencyGraph(root), [
     nonRuntimeTypeScript("helper.ts:2"),
-    nonRuntimeTypeScript("web/reader.ts:2", "typescript/lib/package"),
-    nonRuntimeTypeScript("web/reader.ts:4"),
-    nonRuntimeTypeScript("web/reader.ts:5"),
+    nonRuntimeTypeScript("reader.ts:2", "typescript/lib/package"),
+    nonRuntimeTypeScript("reader.ts:4"),
+    nonRuntimeTypeScript("reader.ts:5"),
   ]);
 });
 
@@ -303,9 +184,9 @@ test("production dependency graph uses Node extension resolution for CommonJS re
 
   write("helper.js", 'require("discord.js");\nrequire("typescript");');
   write("loader.cjs", 'require("./helper");\nrequire("./missing");\nrequire("./outside");');
-  write("web/server.ts", 'import "../helper";');
+  write("discord_bot.ts", 'import "./loader.cjs";\nimport "./absent";');
   assert.deepEqual(checkProductionDependencyGraph(root), [
-    'web/server.ts:1: Cannot resolve relative production import "../helper" to a file inside the repository.',
+    'discord_bot.ts:2: Cannot resolve relative production import "./absent" to a file inside the repository.',
     'loader.cjs:2: Cannot resolve relative production import "./missing" to a file inside the repository.',
     'loader.cjs:3: Cannot resolve relative production import "./outside" to a file inside the repository.',
     nonRuntimeTypeScript("helper.js:2"),
@@ -374,14 +255,13 @@ export function load() { return import("../../../../lazy.ts"); }
   assert.equal(checkProductionDependencyGraph(root)[0], nonRuntimeTypeScript("lazy.ts:1"));
 });
 
-const liveRunner = "live_review_e2e.ts";
 const shaAlias = "expectedSha ??= expectedTargetSha";
 const rolloutGuard = "rollback || typeof expectedSha === 'string' && shaPattern.test(expectedSha)";
-const cli = `import { isValidHealthSnapshot } from '../../../../web/snapshot_contract.ts';
+const cli = `import { isValidHealthSnapshot } from '../../../../health_contract.ts';
 async function health() {
   const snapshotOk = isValidHealthSnapshot(snapshot);
-  const healthy = state === 'running' && (logs.readySeen && snapshotOk) && sse.ok;
-  return { healthy, lastExitCode, dialogueBucketsCount: list(snapshot.dialogueBuckets).length };
+  const healthy = state === 'running' && (logs.readySeen && snapshotOk);
+  return { healthy, lastExitCode };
 }
 const shaPattern = /^[0-9a-f]{40}$/;
 const commands = { 'live-review': liveReview, 'live-consult': liveConsult,
@@ -396,34 +276,26 @@ async function rollout({ rollback = false, sha, expectedSha, expectedTargetSha }
   const targetCommit = rollback ? null : await resolveTarget(expectedSha);
 }
 `;
-const runner = `import { acquirePidLock } from './pid_lock.ts';
-export async function runLiveScenario() {
-  const unlock = acquirePidLock(lockPath ?? join(parent, '.e2e-live.lock'), process.pid);
-  if (!unlock) throw new Error('lock is held');
-}
-`;
 
 function e2eFixture(t: TestContext) {
   const fixture = fixtureRepo(t);
   fixture.write(e2eCli, cli);
-  fixture.write(liveRunner, runner);
   return fixture;
 }
 
-test("the E2E gate guard accepts command flags, a rollout guard and the shared PID lock", t => {
+test("the E2E gate guard accepts command flags and a rollout guard", t => {
   const { root } = e2eFixture(t);
   assert.deepEqual(checkE2eVerifyGates(root), []);
 });
 
-test("the E2E gate guard accepts parenthesized checks, an equivalent alias fallback and a braced lock throw", t => {
+test("the E2E gate guard accepts parenthesized checks and an equivalent alias fallback", t => {
   const { root, write } = e2eFixture(t);
   write(e2eCli, cli.replace(shaAlias, "expectedSha = (expectedSha ?? (expectedTargetSha))").replace(rolloutGuard,
     "((rollback) || ((typeof (expectedSha) === ('string')) && (shaPattern.test((expectedSha)))))"));
-  write(liveRunner, runner.replace("if (!unlock) throw new Error('lock is held');", "if ((!(unlock))) { throw new Error('lock is held'); }"));
   assert.deepEqual(checkE2eVerifyGates(root), []);
 });
 
-test("the E2E gate guard rejects registration, flags, rollout and PID lock drift", async t => {
+test("the E2E gate guard rejects registration, flags, rollout and health contract drift", async t => {
   for (const [name, path, content, expected] of [
     ["unregistered live command", e2eCli, cli.replace("'live-consult': liveConsult,", "/* 'live-consult': liveConsult, */"), /Missing live-consult registration/],
     ["wrong handler", e2eCli, cli.replace("'live-exec': liveExec", "'live-exec': liveReview"), /Missing live-exec registration for liveExec/],
@@ -441,15 +313,10 @@ test("the E2E gate guard rejects registration, flags, rollout and PID lock drift
     ["rollout fills approval from a shadowed alias", e2eCli, cli.replace(shaAlias, `((expectedTargetSha) => { ${shaAlias}; })(sha)`), /may only fill an absent expectedSha/],
     ["rollout defaults the expected SHA to --sha", e2eCli, cli.replace("sha, expectedSha,", "sha, expectedSha = sha,"), /may only fill an absent expectedSha/],
     ["rollout destructures an unapproved SHA after the guard", e2eCli, cli.replace("  const targetCommit", "  ([expectedSha] = [sha]);\n  const targetCommit"), /may only fill an absent expectedSha/],
-    ["PID lock imported but not called", liveRunner, runner.replace("acquirePidLock(lockPath ?? join(parent, '.e2e-live.lock'), process.pid)", "() => {}"), /must import and call acquirePidLock/],
-    ["PID lock no longer shared across scenarios", liveRunner, runner.replace("'.e2e-live.lock'", "scenario + '.lock'"), /shared \.e2e-live\.lock/],
-    ["PID lock called without the import", liveRunner, runner.replace("import { acquirePidLock } from './pid_lock.ts';", ""), /must import and call acquirePidLock/],
-    ["PID lock result ignored", liveRunner, runner.replace("if (!unlock) throw new Error('lock is held');", ""), /abort when the lock is held/],
-    ["wrong snapshot contract source", e2eCli, cli.replace("web/snapshot_contract.ts", "web/reader.ts"), /isValidHealthSnapshot from web\/snapshot_contract\.ts/],
+    ["wrong snapshot contract source", e2eCli, cli.replace("health_contract.ts", "other.ts"), /isValidHealthSnapshot from health_contract\.ts/],
     ["snapshot contract imported but ignored", e2eCli, cli.replace("= isValidHealthSnapshot(snapshot)", "= true"), /must set snapshotOk using isValidHealthSnapshot/],
     ["healthy omits the snapshot check", e2eCli, cli.replace(" && snapshotOk", ""), /must include snapshotOk as a required condition/],
     ["healthy can bypass the snapshot check", e2eCli, cli.replace("logs.readySeen && snapshotOk", "logs.readySeen || snapshotOk"), /must include snapshotOk as a required condition/],
-    ["inline legacy snapshot fallback", e2eCli, cli.replace("&& snapshotOk", "&& (snapshotOk || Array.isArray(snapshot['dialogueBuckets']))"), /must validate legacy dialogueBuckets through isValidHealthSnapshot/],
     ["running PID gated on prior exit", e2eCli, cli.replace("&& snapshotOk", "&& snapshotOk && lastExitCode === 0"), /must not gate healthy on launchctl lastExitCode/],
     ["invalid JavaScript", e2eCli, `${cli}\nconst unfinished =`, /e2e-verify\.mjs:\d+: Expression expected/],
   ] as const) {

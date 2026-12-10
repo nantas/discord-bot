@@ -10,7 +10,7 @@ import type {
   WorkTerminalDisposition,
 } from "./durable_v2_types.ts";
 import { resolveWorkspaceReadPath } from "./durable_worktree.ts";
-import { stableKey } from "./event_router.ts";
+import { stableKey } from "./durable_v2_types.ts";
 
 export type WorkKey = string;
 

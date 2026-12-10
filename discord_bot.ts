@@ -28,11 +28,8 @@ import { listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./
 import { untilAborted } from "./discord_reply.ts";
 import { createAnnouncementPublisher } from "./discord_publish.ts";
 import type { EventBus } from "./event_bus.ts";
-import { approvalFailure, approvalReceipt, createDurablePresentation, discordPresentationPort, handleApprovalButtonInteraction, handleNoticeDetailInteraction, handleApprovalModalButton, handleApprovalModalSubmit, handleInboxCommandInteraction, renderHumanGatePayload } from "./durable_discord.ts";
-import type { HumanGateRequest } from "./durable_v2_types.ts";
-import type { ObjectRef } from "./event_router.ts";
-import { openHcRunner } from "./durable_runner.ts";
-import { DurableRuntime } from "./durable_runtime.ts";
+import { discordPresentationPort, renderHumanGatePayload } from "./human_gate.ts";
+import type { HumanGateRequest, ObjectRef } from "./durable_v2_types.ts";
 import { DurableStore } from "./durable_store.ts";
 import type { NativeConfig, openNativeState } from "./native_config.ts";
 import { discordText, fetchProjectActivity, openProjectAgent, type ProjectEvent } from "./project_agent.ts";
@@ -40,8 +37,8 @@ import { projectChannels, type ProjectChannel } from "./project_channels.ts";
 import { openProjectFeed } from "./project_feed.ts";
 import { runProjectPoll } from "./project_poll.ts";
 import { loadProjectPrompts } from "./project_prompts.ts";
-import type { startWebConsole } from "./web/server.ts";
-import { renderWebConsolePage } from "./web/ui.ts";
+import { startHealthServer } from "./health_contract.ts";
+import { readRuntimeRelease } from "./runtime_release.ts";
 
 function errorName(error: unknown): string {
   return error instanceof Error ? error.name : "Unknown error";
@@ -63,8 +60,8 @@ let compatibilityEvents: EventStore | undefined;
 let dialogueTask: Promise<void> | undefined;
 let herdrReconcileTask: Promise<void> | undefined;
 let eventTask: Promise<void> | undefined;
-let durableTask: Promise<void> | undefined;
-let webConsole: Awaited<ReturnType<typeof startWebConsole>> | undefined;
+let healthServer: Awaited<ReturnType<typeof startHealthServer>> | undefined;
+let botReady = false;
 let agent: Awaited<ReturnType<typeof openProjectAgent>> | undefined;
 let client: Client | undefined;
 let finishQuestions: (() => Promise<unknown>) | undefined;
@@ -80,11 +77,11 @@ function stop() {
   void exitAfterCleanup(async () => {
     try {
       const [viewer, runtime] = await Promise.allSettled([
-        webConsole?.close(),
+        healthServer?.close(),
         (async () => {
           if (finishQuestions) questionsDone = Promise.race([finishQuestions(), sleep(5_000, undefined, { ref: false })]);
           await questionsDone;
-          await Promise.allSettled([announcementTask, eventTask, durableTask, dialogueTask, herdrReconcileTask]);
+          await Promise.allSettled([announcementTask, eventTask, dialogueTask, herdrReconcileTask]);
         })(),
       ]);
       if (viewer.status === "rejected") throw viewer.reason;
@@ -137,7 +134,6 @@ async function main() {
   const githubFetcher = nativeSettings
     ? await (await import("./native_github.ts")).openNativeGitHub(nativeSettings.config, shutdown.signal, undefined, value => {
       githubReadCredentials.add(value);
-      webConsole?.registerRedactionSecret(value);
     }, { cooldownStore: startupCooldownStore }) : undefined;
   shutdown.signal.throwIfAborted();
   const token = required(env, "DISCORD_BOT_TOKEN");
@@ -178,7 +174,6 @@ async function main() {
   });
   const publishAnnouncement = createAnnouncementPublisher(discord.rest);
   const nativeFeeds = new Map<string, ReturnType<typeof openProjectFeed>>();
-  let durable: DurableRuntime | undefined;
   let selfDeploy: ReturnType<typeof createSelfDeploy>;
 let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undefined;
   let dialogueStore: DurableStore | undefined;
@@ -188,16 +183,16 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
   let dialogueSecrets: SecretRedactionConfig = () => [token, env.MAGPIE_API_KEY?.trim(), githubToken].filter((value): value is string => !!value);
   if (nativeSettings && state && githubFetcher) {
     const { config } = nativeSettings;
-    const { createPreviewSecretCache, resolveSecretRefAsync } = await import("./native_config.ts");
+    const { createPreviewSecretCache } = await import("./native_config.ts");
     const runtimeSecrets = [token, env.MAGPIE_API_KEY?.trim(), githubToken];
-    const { relaySecret, viewerSecret, operatorSecret, resolveOperatorCredential, presentationSecrets } =
+    const { relaySecret, presentationSecrets } =
       createPreviewSecretCache(config.instance, runtimeSecrets);
     const observedRelaySecrets = new Set<string>();
     const controlPlaneSecrets = () => {
       const secrets = presentationSecrets();
       return secrets && [...secrets, ...observedRelaySecrets, ...githubReadCredentials];
     };
-    const [{ openNativeEventBus }, { createGitHubObjectReader, createRecentGitHubObjectsReader, createGitHubPullRequestActivityReaders, createGitHubReviewReader, createGitHubApprovalReviewsReader, createGitHubApprovalLifecycleReader }, { createControlledGitHubWritePort, createLiveGitHubApplyRevalidator, createV2ObjectReader, openSemanticToolHost, registerSemanticExtensions }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts"), import("./semantic_tool_host.ts")]);
+    const [{ openNativeEventBus }, { createGitHubObjectReader, createRecentGitHubObjectsReader, createGitHubPullRequestActivityReaders }, { createControlledGitHubWritePort, createLiveGitHubApplyRevalidator, createV2ObjectReader, openSemanticToolHost, registerSemanticExtensions }] = await Promise.all([import("./event_bus.ts"), import("./event_github.ts"), import("./semantic_tool_host.ts")]);
     const readObject = createGitHubObjectReader(githubFetcher, undefined, true);
     const v2ObjectReader = createV2ObjectReader({
       readObject,
@@ -271,8 +266,7 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
         feed.enqueue(workflow.repository, event);
       },
       secrets: controlPlaneSecrets,
-      onObjectEvent: (pointer, ref, title, state) => {
-        durable!.queueGitHubEvent(pointer, ref, title, state);
+      onObjectEvent: (pointer, ref) => {
         // F4 Option A: a closed, merged PR of the Bot's own repository offers a deployment card.
         const self = selfWorkflow && ref.repository.fullName.toLowerCase() === selfWorkflow.repository && ref.object.kind === "pull_request";
         if (self && pointer.event === "pull_request" && pointer.action === "closed") {
@@ -288,7 +282,7 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
     githubFetcher.bindCooldownStore(eventBus.store.cooldownStore());
     startupCooldownStore?.close();
     startupCooldownStore = undefined;
-    const { leaseSeconds, maxConcurrentTransactions, dispatchTimeoutSeconds } = config.global.transaction;
+    const { leaseSeconds, maxConcurrentTransactions } = config.global.transaction;
     const store = dialogueStore = new DurableStore(eventBus.store, { leaseMs: leaseSeconds * 1000, maxConcurrent: maxConcurrentTransactions });
     const v2WorkflowFor = (repository: string) => currentConfig!.v2Workflows?.get(repository.toLowerCase());
     const v2ServiceIdentity = (repository: string) => v2WorkflowFor(repository)?.serviceIdentity;
@@ -410,26 +404,25 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
     registerSemanticExtensions(projectAgent.registry, semanticHost);
     dialogueEventsPath = join(state.directory, "events.sqlite3");
     dialogueSecrets = controlPlaneSecrets;
-    // openNativeState holds the process lock, so a successor can adopt the same lease owner.
-    const runtime = durable = new DurableRuntime({ bus: eventBus, store, config, readObject, secrets: controlPlaneSecrets, owner: `native:${config.instance.relay.consumerId}`,
-      readReview: createGitHubReviewReader(githubFetcher), readApprovalReviews: createGitHubApprovalReviewsReader(githubFetcher),
-      readLifecycle: createGitHubApprovalLifecycleReader(githubFetcher),
-      presentation: createDurablePresentation(store, config, discordPresentationPort(discord), controlPlaneSecrets),
-      runner: openHcRunner(state.directory, dispatchTimeoutSeconds * 1000) });
-    const { startWebConsole } = await import("./web/server.ts");
+    const release = readRuntimeRelease();
+    healthServer = await startHealthServer({
+      host: config.global.webListener.host,
+      port: config.global.webListener.port,
+      getSnapshot: () => ({
+        ok: true,
+        ready: botReady && !shutdown.signal.aborted,
+        pid: process.pid,
+        startedAt,
+        release,
+        worksCount: Number((store.events.db.prepare("SELECT count(*) AS total FROM work_index").get() as { total?: number } | undefined)?.total ?? 0),
+        gatesCount: Number((store.events.db.prepare("SELECT count(*) AS total FROM v2_pending_gates").get() as { total?: number } | undefined)?.total ?? 0),
+        frictionsCount: 0,
+        runtimeVersion: 2,
+      }),
+    });
     shutdown.signal.throwIfAborted();
-    webConsole = await startWebConsole({ ...config.global.webListener,
-      requireViewerAuth: false, viewerSecret, operatorSecret, redactionSecrets: [...runtimeSecrets, ...githubReadCredentials],
-      // Keep the startup credential and the current Keychain value in the redaction set.
-      relayRedaction: { startupSecret: relaySecret, refresh: config.instance.relay.secretRef.startsWith("keychain:") ? async () => {
-        const secret = await resolveSecretRefAsync(config.instance.relay.secretRef);
-        observedRelaySecrets.add(secret);
-        return secret;
-      } : undefined },
-      stateDir: state.directory, statePath, discordGuildId: guildId, maxConcurrentTransactions, renderPage: renderWebConsolePage });
-    shutdown.signal.throwIfAborted();
-    const consoleUrl = `http://${config.global.webListener.host}:${config.global.webListener.port}/`;
-    selfDeploy = createSelfDeploy({ instance: config.instance, stateDir: state.directory, baseUrl: consoleUrl,
+    const healthBaseUrl = `http://${healthServer.host}:${healthServer.port}/`;
+    selfDeploy = createSelfDeploy({ instance: config.instance, stateDir: state.directory, baseUrl: healthBaseUrl,
       signal: shutdown.signal, find: findBotMessage,
       redactSecrets: text => redactSecretText(text, controlPlaneSecrets()),
       knownSecrets: controlPlaneSecrets,
@@ -454,33 +447,21 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
     }
     discord.on(Events.InteractionCreate, (interaction) => {
       if (shutdown.signal.aborted) return;
-      const options = {signal: shutdown.signal};
       const failed = () => console.error("Discord 交互回复失败");
-      if (interaction.isModalSubmit()) {
-        if (interaction.customId.startsWith("hg-modal:")) {
-          void dispatchHumanGateModal(interaction, {
-            host: semanticHost,
-            isActorAuthorized: (actor, pending) => {
-              const work = store.getWorkIndex(pending.workId);
-              return !!work && isDiscordHumanGateActorAuthorized(currentConfig!, work, actor);
-            },
-            reply: content => interaction.reply({ content, flags: MessageFlags.Ephemeral }),
-          }).catch(failed);
-        } else {
-          void handleApprovalModalSubmit(runtime, interaction, options)?.catch(failed);
-        }
-      } else if (interaction.isChatInputCommand() && interaction.commandName === "inbox") {
-        void handleInboxCommandInteraction(store, currentConfig!, interaction, controlPlaneSecrets, consoleUrl).catch(failed);
+      if (interaction.isModalSubmit() && interaction.customId.startsWith("hg-modal:")) {
+        void dispatchHumanGateModal(interaction, {
+          host: semanticHost,
+          isActorAuthorized: (actor, pending) => {
+            const work = store.getWorkIndex(pending.workId);
+            return !!work && isDiscordHumanGateActorAuthorized(currentConfig!, work, actor);
+          },
+          reply: content => interaction.reply({ content, flags: MessageFlags.Ephemeral }),
+        }).catch(failed);
       } else if (interaction.isChatInputCommand() && interaction.commandName === "repos") {
         void handleReposCommandInteraction(
           { config: currentConfig!, ops: operatorSelfOps!, secrets: controlPlaneSecrets },
           interaction,
         ).catch(failed);
-      } else if (interaction.isButton()) {
-        if (interaction.customId.startsWith("self-deploy:") || interaction.customId.startsWith("hg:") || interaction.customId.startsWith("hg-input:")) return;
-        if (interaction.customId.startsWith("detail:")) void handleNoticeDetailInteraction(store, config, interaction, controlPlaneSecrets, consoleUrl).catch(failed);
-        else if (interaction.customId.startsWith("approval-modal:")) void handleApprovalModalButton(store, config, interaction).catch(failed);
-        else void handleApprovalButtonInteraction(runtime, interaction, options)?.catch(failed);
       }
     });
   }
@@ -552,15 +533,12 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
       "SELECT 1 FROM discord_message_mappings WHERE channel_id = ? AND message_id = ? LIMIT 1").get(channel, message),
     shutdown: shutdown.signal,
     accept: service.accept,
-    onApproval: durable && ((command, message) => durable!.discordReply(command.approvalId, undefined,
-      { guildId: message.guildId, id: message.author.id, bot: message.author.bot ?? false },
-      { decision: command.decision, reason: command.reason, evidence: `discord-message:${message.id}` }, shutdown.signal)
-      .then((result) => approvalReceipt(result.decision), approvalFailure)),
     onError: dialogueError,
   });
 
   discord.once(Events.ClientReady, async (ready) => {
     if (shutdown.signal.aborted) return;
+    botReady = true;
     if (selfDeploy) void selfDeploy.monitor.scan();
     void ready.guilds.fetch(guildId).then(async ({ commands }) => {
       if (selfDeploy) {
@@ -611,9 +589,6 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
         return subscription ? { channel, subscription } : undefined;
       }));
       if (shutdown.signal.aborted) return;
-      if (durable) void ready.guilds.fetch(guildId).then(guild => guild.commands.create({ name: "inbox",
-        description: "查看当前待你处理的阻塞、审批与实操清单（仅自己可见）" }))
-        .catch(() => console.error("注册 /inbox 命令失败"));
       if (operatorSelfOps) void ready.guilds.fetch(guildId).then(guild => guild.commands.create(REPOS_SLASH_COMMAND as never))
         .catch(() => console.error("注册 /repos 命令失败"));
       void removeLegacyAskCommand(
@@ -633,11 +608,6 @@ let dispatchGate: ((interaction: ButtonInteraction) => Promise<boolean>) | undef
       }
       eventTask = eventBus?.run(shutdown.signal).catch(() => {
         console.error("事件总线循环退出");
-        process.exitCode = 1;
-        stop();
-      });
-      durableTask = durable?.run(shutdown.signal).catch(() => {
-        console.error("持久事务循环退出");
         process.exitCode = 1;
         stop();
       });

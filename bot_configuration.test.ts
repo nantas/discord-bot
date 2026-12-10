@@ -188,6 +188,7 @@ test("the offline CLI validates packaged prompts from a different working direct
   const modules = container.match(/^COPY (.*\bcheck_settings\.ts\b.*) \.\/$/m);
   assert.ok(modules);
   for (const filename of ["package.json", ...modules[1].split(" ")]) {
+    if (filename === "migrate_feed.ts") continue;
     cpSync(new URL(filename, import.meta.url), join(app, filename));
   }
   cpSync(new URL("./prompts/", import.meta.url), join(app, "prompts"), { recursive: true });

@@ -1,6 +1,5 @@
 import { githubLogin, isSequence, jsonObject, validReleaseTag, type EventPointer } from "./relay/pointer.ts";
-import { isGitHubAuthorLogin, stableKey, type GitHubAuthor, type ObjectRef, type ReadObject, type Workflow } from "./event_router.ts";
-import { readIssueContractHash } from "./issue_contract.ts";
+import { isGitHubAuthorLogin, stableKey, type GitHubAuthor, type ObjectRef, type ReadObject, type Workflow } from "./durable_v2_types.ts";
 
 export type ReadRecentGitHubObjects = (workflow: Pick<Workflow, "repository">, source: "releases" | "issues", now: number,
   signal?: AbortSignal) => AsyncIterable<EventPointer>;
@@ -393,11 +392,8 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
     if (issue.type != null && typeof type !== "string") throw new Error("invalid_github_issue_type");
     const fields = readIssueFields ? await readIssueFields(ref, workflow.issue.stageSource, signal) :
       { stage: await readStage(issuePath, workflow.issue.stageSource.field, signal) };
-    const { contractNamespace, contractKinds } = workflow.issue;
-    const contractHash = readIssueContractHash(issue.body, { namespace: contractNamespace, kinds: contractKinds });
     return { kind, title: textOrNull(issue.title), state: issue.state, labels, closedAt: typeof issue.closed_at === "string" ? issue.closed_at : null,
       issueType: typeof type === "string" ? type : null, ...fields, updatedAt: issue.updated_at,
-      ...(contractHash !== undefined && { contractHash }),
       ...(includeApprovalScope && { scopeFingerprint: stableKey(textOrNull(issue.title), textOrNull(issue.body)) }) };
   };
 }

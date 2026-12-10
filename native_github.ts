@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import type { NativeConfig } from "./native_config.ts";
-import { isGitHubAuthorLogin } from "./event_router.ts";
+import { isGitHubAuthorLogin } from "./durable_v2_types.ts";
 
 const api = "https://api.github.com";
 

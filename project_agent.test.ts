@@ -6,7 +6,7 @@ import { MessageFlags, type REST } from "discord.js";
 import { createAnnouncementPublisher } from "./discord_publish.ts";
 import { EventBus } from "./event_bus.ts";
 import { createRelayTransport } from "./event_relay.ts";
-import type { Workflow } from "./event_router.ts";
+import type { Workflow } from "./durable_v2_types.ts";
 import { normalizePointer } from "./relay/pointer.ts";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";

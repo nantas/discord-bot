@@ -1,6 +1,6 @@
 # 项目协作约定
 
-本仓在 macOS Aqua 用户会话中运行原生 Durable Agent 与 Discord Bot，负责接收事件、调度和跟踪工作仓事务。`relay/` 是阿里云上的薄收件箱，`web/` 是本机只读控制台。`deploy/`、容器文件和 README 中的容器运行说明保留作为上游历史参考。
+本仓在 macOS Aqua 用户会话中运行原生 Durable Agent 与 Discord Bot，负责接收事件、调度和跟踪工作仓事务。`relay/` 是阿里云上的薄收件箱，`health_contract.ts` 提供本机只读 `/health` JSON 探针。`deploy/`、容器文件和 README 中的容器运行说明保留作为上游历史参考。
 
 ## Domain Pack
 
@@ -37,10 +37,9 @@ Lead 核实任务 PR 已合入后，以刚抓取的实际合入目标（如 `ori
 | 通过 `herdr_inventory.ts` 读取本机 Herdr 清单。 | `listLocalHerdrInventory` 和 `parseLocalHerdrInventory` 校验清单并排除跨机器地址。`npm run check` 检查其他源码中的直接调用和解析。 |
 | 活跃 `*.test.ts` 登记在 `package.json` 的 `scripts.test`；历史 `deploy/*.test.ts` 可登记在 `scripts.test` 或 `scripts["test:legacy-deploy"]`。 | `npm run check` 同时核对两组测试命令与 Git 中的测试文件。 |
 | 用当前清单判定终端状态。 | 巡检回归测试覆盖 `absent`、`unknown` 及真实终端状态，账本状态标为上次观测。 |
-| Web 控制台的检查点与 Doctor 指纹跟随验证脚本同步。 | `npm run check` 逐项、有序比对 `verify-web-console` 五个旅程与 `features/*.md`，并核对 Doctor 记录的指纹文件。用户可见 UI 或投影改动同时更新夹具、地图和指纹。 |
-| Web 快照的健康判据由 `web/snapshot_contract.ts` 维护。 | `npm run check` 检查 CLI 调用共享验证器。Web 和 CLI 测试使用真实 HTTP 快照与 SSE。 |
+| 健康探针判据由 `health_contract.ts` 维护。 | `npm run check` 检查 CLI 调用共享验证器 `isValidHealthSnapshot`。`e2e_verify.test.ts` 使用真实 HTTP `/health` 验证。 |
 | SQLite 按数据库声明的外键依赖清退旧表。 | `resetRetiredRuntime` 依据 `PRAGMA foreign_key_list` 决定删除顺序。`w6_cutover.test.ts` 用所有表均有行的历史库验证两次打开、零外键违例及 v2 记录保留。 |
-| 合并前彩排覆盖 launchd 崩溃恢复和旧库升级。 | `e2e_verify.test.ts` 模拟替换 PID 保留上次退出码，使用真实 SQLite、文件日志、HTTP 和 SSE 验证 `health`、`audit` 与 `observe`。 |
+| 合并前彩排覆盖 launchd 崩溃恢复和旧库升级。 | `e2e_verify.test.ts` 模拟替换 PID 保留上次退出码，使用真实 SQLite、文件日志与 HTTP `/health` 验证 `health`、`audit` 与 `observe`。 |
 | 仓库指令及技能文档的相对链接指向现有文件。 | `npm run check` 报告来源文件、行号和失效目标。 |
 | 真实 `pi` 场景逐条前台串行，非回滚发布锁定批准的 SHA。 | `npm run check` 核对 `e2e-verify.mjs` 的四个 L2 命令及目标仓、ref、模型选项，以及 L4 `--expected-sha` 入口与守卫和共享运行器的排他 PID 锁。 |
 | 按改动路径执行 L1–L4 验证门禁。交付真人测试前须有命中层级的真实端到端证据。 | PR 描述记录命中的层级、实际命令、目标仓基线 SHA 和实测结果。多处改动取各项门禁的并集。 [按改动路由的验证矩阵](.agents/skills/discord-bot-domain/SKILL.md#按改动路由的验证矩阵) |

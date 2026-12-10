@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { ButtonStyle, ComponentType, DiscordAPIError, MessageFlags, Routes, type APIMessage, type Client, type REST } from "discord.js";
 import { redactLocalPaths } from "./path_redaction.ts";
 import { guardHumanText } from "./human_text_guard.ts";
 import type { HumanGateEntry, HumanGateKind, HumanGatePayload, HumanGateReply, HumanGateRequest, HumanGateVerbatim } from "./durable_v2_types.ts";
@@ -437,5 +438,117 @@ export function validateHumanGateReply(request: HumanGateRequest, reply: HumanGa
   return {
     gateId: reply.gateId, payloadHash: reply.payloadHash, actorId: reply.actorId, sha: reply.sha,
     optionId: reply.optionId, inputText: reply.inputText,
+  };
+}
+
+export function parseHumanGateButton(id: string): { gateId: string; optionId: string } | undefined {
+  if (id.length > 100) return;
+  const match = /^hg:([a-f0-9]{64}):([A-Za-z0-9_-]{1,32})(?![\s\S])/.exec(id);
+  if (!match) return;
+  return { gateId: match[1], optionId: match[2] };
+}
+
+export function renderHumanGatePayload({ request, webPort }: Pick<PreparedHumanGate, "request" | "webPort">) {
+  const prepared = renderHumanGate(request, webPort);
+  const buttons = humanGateChoiceButtons(request);
+  const rows = [];
+  for (let index = 0; index < buttons.length; index += 5) {
+    rows.push({ type: ComponentType.ActionRow, components: buttons.slice(index, index + 5).map((button) => ({
+      type: ComponentType.Button, style: ButtonStyle.Primary, label: button.label, custom_id: button.customId, disabled: false,
+    })) });
+  }
+  return {
+    flags: MessageFlags.IsComponentsV2,
+    allowed_mentions: { parse: [] as const },
+    components: [{ type: ComponentType.Container, components: [
+      ...prepared.textBlocks.map((content) => ({ type: ComponentType.TextDisplay, content })), ...rows,
+    ] }],
+    ...(prepared.attachment ? { files: [{ name: prepared.attachment.filename, data: prepared.attachment.bytes }] } : {}),
+  };
+}
+
+export interface HumanGatePresentationReceipt extends Pick<HumanGateReply, "gateId" | "payloadHash" | "sha"> {
+  messageId: string;
+  attachmentText?: string | null;
+  active: boolean;
+  settled?: boolean;
+}
+
+export function handleHumanGateButtonInteraction(interaction: { customId: string; messageId?: string; user: { id: string; bot: boolean } },
+  request: HumanGateRequest, authorizedActorIds: readonly string[], presented: HumanGatePresentationReceipt,
+  consumeGate: (gateId: string) => boolean): HumanGateReply | undefined {
+  const parsed = parseHumanGateButton(interaction.customId);
+  if (!parsed || parsed.gateId !== request.gateId) return;
+  if (presented.settled === true) throw new Error("human_gate_already_settled");
+  if (presented.active !== true || presented.gateId !== request.gateId ||
+    (interaction.messageId !== undefined && interaction.messageId !== presented.messageId)) throw new Error("human_gate_stale_receipt");
+  const reply = validateHumanGateReply(request, {
+    gateId: parsed.gateId, payloadHash: presented.payloadHash, actorId: interaction.user.id,
+    sha: presented.sha, optionId: parsed.optionId, inputText: null,
+  }, authorizedActorIds, { bot: interaction.user.bot, attachmentText: presented.attachmentText, requireOverflowAttachment: true });
+  // The host atomically claims this gate in its settlement store after all presentation checks pass.
+  if (consumeGate(reply.gateId) !== true) throw new Error("human_gate_already_settled");
+  return reply;
+}
+
+export type DiscordPresentationPort = {
+  channel: (id: string, signal?: AbortSignal) => Promise<{ id: string; guildId?: string; parentId?: string; isThread: boolean; available: boolean } | undefined>;
+  send: (channel: string, message: { humanGate?: Pick<PreparedHumanGate, "request" | "webPort">; content?: string; files?: { name: string; data: Buffer }[] }, nonce: string, signal?: AbortSignal) => Promise<string>;
+  find: (channel: string, marker: string, since: number, signal?: AbortSignal) => Promise<string | undefined>;
+  edit: (channel: string, id: string, message: { content?: string }, signal?: AbortSignal) => Promise<void>;
+};
+
+function hasMarker(value: unknown, marker: string): boolean {
+  if (!value || typeof value !== "object") return false;
+  const item = value as { content?: string; components?: unknown[] };
+  return !!item.content?.endsWith(marker) || !!item.components?.some(child => hasMarker(child, marker));
+}
+
+function isChannelUnavailableError(error: unknown): boolean {
+  return error instanceof DiscordAPIError && (error.status === 404 || error.status === 403);
+}
+
+export function discordPresentationPort(client: Pick<Client, "rest" | "user">): DiscordPresentationPort {
+  const rest: REST = client.rest;
+  return {
+    async channel(id, signal) {
+      try {
+        const channel = await rest.get(Routes.channel(id), { signal }) as { id: string; guild_id?: string; parent_id?: string | null;
+          type: number; thread_metadata?: { locked?: boolean; archived?: boolean } };
+        const isThread = [10, 11, 12].includes(channel.type);
+        return { id: channel.id, guildId: channel.guild_id, parentId: channel.parent_id ?? undefined, isThread,
+          available: !isThread || (!channel.thread_metadata?.locked && !channel.thread_metadata?.archived) };
+      } catch (error) {
+        if (isChannelUnavailableError(error)) return;
+        throw error;
+      }
+    },
+    async send(channel, message, nonce, signal) {
+      const payload = message.humanGate ? renderHumanGatePayload(message.humanGate) : {
+        content: message.content ?? "", components: undefined, allowed_mentions: { parse: [] as const }, files: message.files,
+      };
+      const { files, ...rendered } = payload;
+      const result = await rest.post(Routes.channelMessages(channel), { body: { ...rendered, nonce, enforce_nonce: true }, signal,
+        ...(files?.length ? { files: [...files] } : {}) }) as APIMessage;
+      if (typeof result.id !== "string") throw new Error("discord_message_unknown");
+      return result.id;
+    },
+    async find(channel, marker, since, signal) {
+      const botId = client.user?.id;
+      if (!botId) throw new Error("discord_not_ready");
+      let before: string | undefined;
+      for (;;) {
+        const query = new URLSearchParams({ limit: "100", ...(before && { before }) });
+        const messages = await rest.get(Routes.channelMessages(channel), { query, signal }) as APIMessage[];
+        const found = messages.find(message => message.author.id === botId && hasMarker(message, marker));
+        if (found) return found.id;
+        const oldest = messages.at(-1);
+        if (!oldest || messages.length < 100 || Date.parse(oldest.timestamp) < since - 300_000) return;
+        before = oldest.id;
+      }
+    },
+    async edit(channel, id, message, signal) {
+      await rest.patch(Routes.channelMessage(channel, id), { body: { content: message.content ?? "" }, signal });
+    },
   };
 }

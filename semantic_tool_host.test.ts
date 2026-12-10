@@ -29,7 +29,7 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj, str } from "@earendil-works/pi-schema";
 import { DurableStore } from "./durable_store.ts";
-import { discordPresentationPort, renderHumanGatePayload } from "./durable_discord.ts";
+import { discordPresentationPort, renderHumanGatePayload } from "./human_gate.ts";
 import type { HumanGateRequest } from "./durable_v2_types.ts";
 import { EventStore } from "./event_store.ts";
 import { createHerdrWorkAdapter, herdrWorkSessionPath, herdrWorkTerminalName } from "./herdr_work_adapter.ts";
@@ -175,13 +175,7 @@ async function setupHost(
   };
 }
 
-test("SemanticToolHost exposes all 8 frozen semantic tool names and collaborate_local lists with non-Durable boundary", async (t) => {
-  const { host, harness, faux } = await setupHost(t, {
-    steps: [
-      () => fauxAssistantMessage([fauxToolCall("collaborate_local", { action: "list" })], { stopReason: "toolUse" }),
-      () => fauxAssistantMessage([fauxText("listed")]),
-    ],
-  });
+test("SemanticToolHost exposes all 7 frozen semantic tool names", async () => {
   assert.deepEqual(SEMANTIC_TOOL_NAMES, [
     "inspect",
     "start_work",
@@ -190,18 +184,7 @@ test("SemanticToolHost exposes all 8 frozen semantic tool names and collaborate_
     "stop_work",
     "apply_change",
     "ask_operator",
-    "collaborate_local",
   ]);
-
-  const scopeId = await host.openScopeConversation("channel:100");
-  const conv = (await harness.conversation(scopeId, BACKGROUND_CONTEXT))!;
-  const sub = await conv.submit({ type: "input", requestId: "req-collab", content: "list local", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
-  const settled = await sub.wait(BACKGROUND_CONTEXT);
-  assert.equal(settled.status, "done");
-  const entriesPage = await conv.entries({}, 50, undefined, BACKGROUND_CONTEXT);
-  const toolResults = entriesPage.items.map((e) => JSON.stringify(e));
-  assert.ok(toolResults.some((txt) => txt.includes("non_durable_local_process")), `Expected non_durable_local_process in ${JSON.stringify(toolResults)}`);
-  assert.ok(toolResults.some((txt) => txt.includes("inheritsDurableCheckpoint")), `Expected inheritsDurableCheckpoint in ${JSON.stringify(toolResults)}`);
 });
 
 test("read-only child physically omits apply_change and blocks nested executeTool while allowing pure Node workspace reads", async (t) => {
@@ -678,7 +661,7 @@ test("R1/R2/R3: createV2ObjectReader, registerSemanticExtensions, and createCont
   // R2: registerSemanticExtensions installs scope, child(read), child(write) on registry
   const { host, harness, registry } = await setupHost(t, {
     steps: [
-      () => fauxAssistantMessage([fauxToolCall("collaborate_local", { action: "list" })], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([fauxToolCall("inspect", { query: "works" })], { stopReason: "toolUse" }),
       () => fauxAssistantMessage([fauxText("done")]),
     ],
   });
@@ -694,7 +677,7 @@ test("R1/R2/R3: createV2ObjectReader, registerSemanticExtensions, and createCont
   const r2Settled = await r2Sub.wait(BACKGROUND_CONTEXT);
   assert.equal(r2Settled.status, "done");
   const r2Entries = await scopeConv.entries({}, 20, undefined, BACKGROUND_CONTEXT);
-  assert.ok(r2Entries.items.some((item) => JSON.stringify(item).includes("non_durable_local_process")));
+  assert.ok(r2Entries.items.some((item) => JSON.stringify(item).includes("works")));
   void registry;
   void harness;
 
@@ -1118,208 +1101,6 @@ eventStore.close();
       assert.equal((parsed.replayResult as { status: string }).status, "receipt");
     }
   }
-});
-
-test("collaborate_local in SemanticToolHost supports start/notify/stop, fail-closed unregistered targets, handed_off non-reap, and injected port", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "w4a-host-collab-"));
-  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test-consumer");
-  const store = new DurableStore(eventStore, { leaseMs: 60_000, maxConcurrent: 2 });
-  const storage = await openNodeSqliteStorage(join(dir, "harness.sqlite3"));
-  t.after(async () => {
-    await harness?.close(BACKGROUND_CONTEXT).catch(() => {});
-    eventStore.close();
-  });
-
-  const models = createModels();
-  const faux = fauxProvider({ models: [{ id: "faux-model" }] });
-  models.setProvider(faux.provider);
-  faux.setResponses([
-    () => fauxAssistantMessage([
-      fauxToolCall("collaborate_local", { action: "start", targetId: "unregistered" }),
-    ], { stopReason: "toolUse" }),
-    () => fauxAssistantMessage([
-      fauxToolCall("collaborate_local", { action: "start", targetId: "local-dev", objective: "run local" }),
-    ], { stopReason: "toolUse" }),
-    () => fauxAssistantMessage([
-      fauxToolCall("collaborate_local", { action: "notify", targetId: "local-dev", message: "status?" }),
-    ], { stopReason: "toolUse" }),
-    () => fauxAssistantMessage([
-      fauxToolCall("collaborate_local", { action: "stop", targetId: "local-dev", reason: "done" }),
-    ], { stopReason: "toolUse" }),
-    () => fauxAssistantMessage([fauxText("collab complete")]),
-  ]);
-
-  const hcCalls: string[][] = [];
-  let live = false;
-  let harness!: Harness;
-  const host = openSemanticToolHost({
-    get harness() {
-      return harness;
-    },
-    store,
-    models: { scope: MODEL_REF, child: MODEL_REF },
-    serviceIdentity: { actorId: "service-bot[bot]", githubApp: "bot-app" },
-    github: {
-      read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } },
-      write: { async write() { return "unused"; } },
-    },
-    worktrees: { async ensure() { return { path: dir }; } },
-    registryContext: async (repository) => ({
-      repository,
-      localPath: dir,
-      agentsPath: join(dir, "AGENTS.md"),
-      promptPaths: [],
-    }),
-    presentGate: async () => {},
-    revalidateApplyChange: async () => ({ ok: true }),
-    localCollaborationTargets: [
-      {
-        targetId: "local-dev",
-        repository: "owner/repo",
-        localPath: dir,
-        sessionKind: "pi",
-        terminalName: "local-dev-term",
-      },
-    ],
-    hcExec: async (args) => {
-      hcCalls.push(args);
-      if (args[0] === "ls") {
-        return JSON.stringify({
-          terminals: live
-            ? [{ address: "t88", state: "live", cwd: dir, name: "local-dev-term" }]
-            : [],
-        });
-      }
-      if (args[0] === "run") {
-        live = true;
-        return JSON.stringify({ address: "t88" });
-      }
-      if (args[0] === "send" || args[0] === "stop") {
-        if (args[0] === "stop") live = false;
-        return JSON.stringify({ ok: true });
-      }
-      throw new Error(`unexpected hc command: ${args.join(" ")}`);
-    },
-  });
-
-  const registry = createRegistry();
-  registerSemanticExtensions(registry, host);
-  harness = await Harness.open(
-    storage,
-    { models, registry, settings: { extensions: [] } },
-    BACKGROUND_CONTEXT,
-  );
-  harness.resume();
-
-  const scopeConvId = await host.openScopeConversation("channel:w4a");
-  const conv = (await harness.conversation(scopeConvId, BACKGROUND_CONTEXT))!;
-  const sub = await conv.submit({
-    type: "input",
-    requestId: "req-w4a-flow",
-    content: "collaborate locally",
-    whenBusy: "followUp",
-  }, BACKGROUND_CONTEXT);
-  const settled = await sub.wait(BACKGROUND_CONTEXT);
-  assert.equal(settled.status, "done");
-
-  const entries = await conv.entries({}, 50, undefined, BACKGROUND_CONTEXT);
-  const serialized = JSON.stringify(entries.items);
-  assert.ok(serialized.includes("unregistered_local_target"));
-  assert.ok(serialized.includes("t88"));
-  assert.ok(serialized.includes("non_durable_local_process"));
-  assert.deepEqual(hcCalls, [
-    ["run", "--cwd", dir, "--name", "local-dev-term"],
-    ["ls", "--all", "--json"],
-    ["send", "t88", "status?"],
-    ["ls", "--all", "--json"],
-    ["stop", "t88"],
-  ]);
-
-  // Verify handed_off work never reaps local terminal on stop via SemanticToolHost
-  store.registerWorkIndex({
-    workId: "w-host-handed-off",
-    repository: "owner/repo",
-    target: "local-dev",
-    anchorTaskId: "t-ho",
-    childConversationId: "local:local-dev:w-host-handed-off",
-    discordScopeId: "channel:w4a",
-    disposition: "handed_off",
-  });
-  live = true;
-  const hcCountBefore = hcCalls.length;
-  faux.setResponses([
-    () => fauxAssistantMessage([
-      fauxToolCall("collaborate_local", { action: "stop", targetId: "local-dev", workId: "w-host-handed-off" }),
-    ], { stopReason: "toolUse" }),
-    () => fauxAssistantMessage([fauxText("handed off preserved")]),
-  ]);
-  const subHo = await conv.submit({
-    type: "input",
-    requestId: "req-w4a-ho",
-    content: "stop handed off",
-    whenBusy: "followUp",
-  }, BACKGROUND_CONTEXT);
-  const settledHo = await subHo.wait(BACKGROUND_CONTEXT);
-  assert.equal(settledHo.status, "done");
-  assert.equal(hcCalls.length, hcCountBefore);
-  const hoEntries = await conv.entries({}, 50, undefined, BACKGROUND_CONTEXT);
-  const hoSerialized = JSON.stringify(hoEntries.items);
-  assert.ok(hoSerialized.includes("handed_off"));
-  assert.ok(hoSerialized.includes("localHandlesReaped"));
-  assert.ok(!hoSerialized.includes('"localHandlesReaped": true'));
-
-  // Verify injected localCollaborator port is respected
-  let injectedCalled = false;
-  const injectedHost = openSemanticToolHost({
-    get harness() {
-      return harness;
-    },
-    store,
-    models: { scope: MODEL_REF, child: MODEL_REF },
-    serviceIdentity: { actorId: "service-bot[bot]", githubApp: "bot-app" },
-    github: {
-      read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } },
-      write: { async write() { return "unused"; } },
-    },
-    worktrees: { async ensure() { return { path: dir }; } },
-    registryContext: async (repository) => ({
-      repository,
-      localPath: dir,
-      agentsPath: join(dir, "AGENTS.md"),
-      promptPaths: [],
-    }),
-    presentGate: async () => {},
-    revalidateApplyChange: async () => ({ ok: true }),
-    localCollaborator: {
-      async list() {
-        injectedCalled = true;
-        return {
-          ok: true,
-          action: "list",
-          registeredTargets: [],
-          inventory: { terminals: [], complete: true, remoteCount: 0 },
-          inheritsDurableCheckpoint: false,
-          externalProcessBoundary: "non_durable_local_process",
-        };
-      },
-      async start() { throw new Error("unexpected"); },
-      async notify() { throw new Error("unexpected"); },
-      async stop() { throw new Error("unexpected"); },
-    },
-  });
-  const listTool = injectedHost.scopeTools("channel:injected").find((tool) => tool.name === "collaborate_local")!;
-  const res = await listTool.execute({ action: "list" }, {
-    conversationId: 1 as never,
-    taskId: "t-inj" as never,
-    callId: "c-inj",
-    toolName: "collaborate_local",
-    readSignal: async () => null,
-    commit: async (fn: (tx: never) => Promise<unknown>) => fn({} as never),
-    conversation: async () => null,
-    executeTool: async () => ({ content: [] }),
-  } as never, BACKGROUND_CONTEXT);
-  assert.equal(injectedCalled, true);
-  assert.ok(JSON.stringify(res).includes("non_durable_local_process"));
 });
 
 test("fresh SemanticToolHost lazily rehydrates worktreeRootsByChild from persisted WorkIndex for read_file and inspect terminals", async (t) => {

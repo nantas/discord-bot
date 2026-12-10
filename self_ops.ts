@@ -181,9 +181,9 @@ export async function collectSelfOpsDiagnostics(ports: SelfOpsPorts, options: {
 // Isolated worktree repair PR guardrails
 // ---------------------------------------------------------------------------
 
-const l2Sources = /^(prompts\/.*\.md|durable_runner[^/]*\.ts|durable_runtime\.ts|native_config\.ts|issue_contract\.ts|event_(?:router|bus)\.ts|discord_dialogue\.ts|project_agent\.ts|semantic_tool_host\.ts|workflow_onboarding_runner\.ts|live_review_e2e\.ts|config\/workflows\/.*\.json)$/;
-const l3Sources = /^(web\/.*|durable_store\.ts|event_store\.ts|discord_dialogue\.ts|\.agents\/skills\/verify-web-console\/.*)$/;
-const l4Sources = /^(scripts\/self_deploy_helper\.mjs|\.agents\/skills\/discord-bot-domain\/scripts\/e2e-verify\.mjs|self_deploy\.ts|runtime_release\.ts|deployment_paths\.ts|self_ops\.ts)$/;
+const l2Sources = /^(prompts\/.*\.md|native_config\.ts|event_bus\.ts|discord_dialogue\.ts|project_agent\.ts|semantic_tool_host\.ts|config\/workflows\/.*\.json)$/;
+const l3Sources = /^(durable_store\.ts|event_store\.ts|discord_dialogue\.ts)$/;
+const l4Sources = /^(scripts\/self_deploy_helper\.mjs|\.agents\/skills\/discord-bot-domain\/scripts\/e2e-verify\.mjs|health_contract\.ts|self_deploy\.ts|runtime_release\.ts|deployment_paths\.ts|self_ops\.ts)$/;
 
 /** Verification levels matched by the changed paths, per the repository routing matrix. */
 export function requiredVerificationLevels(changedPaths: readonly string[]): VerificationLevel[] {

@@ -6,12 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
-import { DurableRuntime } from "./durable_runtime.ts";
 import { DurableStore } from "./durable_store.ts";
 import { EventBus } from "./event_bus.ts";
-import { createGitHubObjectReader, createGitHubReviewReader } from "./event_github.ts";
+import { createGitHubObjectReader } from "./event_github.ts";
 import type { SequencedEvent } from "./event_relay.ts";
-import type { Workflow } from "./event_router.ts";
+import type { Workflow } from "./durable_v2_types.ts";
 import { EventStore, openPersistentCooldownStore } from "./event_store.ts";
 import type { NativeConfig } from "./native_config.ts";
 import { openNativeGitHub } from "./native_github.ts";
@@ -288,22 +287,7 @@ test("backlogged issues, inbox events, and native actions do not multiply reques
     ghFetch.bindCooldownStore(bus.store.cooldownStore());
     cooldownStore.close();
     const dStore = new DurableStore(bus.store, { now: () => now });
-    const runtime = new DurableRuntime({
-      bus,
-      store: dStore,
-      config,
-      runner: { find: async () => "absent" } as never,
-      readObject,
-      readReview: createGitHubReviewReader(ghFetch),
-      readLifecycle: async () => true,
-      presentation: {
-        create: async () => ({ messageId: "m1" }),
-        update: async () => {},
-      } as never,
-      owner: "test",
-      worktrees: {} as never,
-    });
-    return { bus, dStore, runtime };
+    return { bus, dStore };
   };
 
   let stack = await openStack();
@@ -338,7 +322,6 @@ test("backlogged issues, inbox events, and native actions do not multiply reques
 
   await stack.bus.pullOnce(0);
   await stack.bus.processOnce();
-  await stack.runtime.processOnce();
 
   // Only 1-2 initial in-flight GETs from the very first object (Promise.all of issue + repo), never 10x objects!
   const beforeCooldownCalls = externalCalls.length;
@@ -348,7 +331,6 @@ test("backlogged issues, inbox events, and native actions do not multiply reques
   for (let s = 1; s <= 20; s++) {
     now += 1_000;
     await stack.bus.processOnce();
-    await stack.runtime.processOnce();
   }
   assert.equal(externalCalls.length, beforeCooldownCalls, "zero external requests during cooldown");
 
@@ -357,14 +339,12 @@ test("backlogged issues, inbox events, and native actions do not multiply reques
   stack = await openStack();
   now += 5_000;
   await stack.bus.processOnce();
-  await stack.runtime.processOnce();
   assert.equal(externalCalls.length, beforeCooldownCalls, "zero external requests after restart during cooldown");
 
   // Advance past cooldown into timeout period -> each due item attempts once, then backs off (not every 1s!)
   now = resetEpochSec * 1000 + 2_000;
   serverMode = "timeout";
   await stack.bus.processOnce();
-  await stack.runtime.processOnce();
   const afterFirstTimeoutBurst = externalCalls.length;
   assert.ok(afterFirstTimeoutBurst > beforeCooldownCalls);
 
@@ -372,7 +352,6 @@ test("backlogged issues, inbox events, and native actions do not multiply reques
   for (let s = 1; s <= 4; s++) {
     now += 1_000;
     await stack.bus.processOnce();
-    await stack.runtime.processOnce();
   }
   assert.equal(externalCalls.length, afterFirstTimeoutBurst, "bounded backoff prevents 1s retry storm on timeouts");
 
@@ -380,13 +359,8 @@ test("backlogged issues, inbox events, and native actions do not multiply reques
   now += 10_000;
   serverMode = "ok";
   await stack.bus.processOnce();
-  await stack.runtime.processOnce();
   assert.equal(
     stack.bus.store.db.prepare("SELECT count(*) AS count FROM event_inbox WHERE status = 'pending'").get()?.count,
-    0,
-  );
-  assert.equal(
-    stack.bus.store.db.prepare("SELECT count(*) AS count FROM native_action_events").get()?.count,
     0,
   );
   assert.equal(

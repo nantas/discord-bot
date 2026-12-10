@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { MessageFlags, MessageType, type REST } from "discord.js";
 import { createMentionHandler, parseHumanGateMention } from "./discord_mention.ts";
-import { discordPresentationPort, handleHumanGateButtonInteraction, parseHumanGateButton, renderHumanGatePayload, type HumanGatePresentationReceipt } from "./durable_discord.ts";
+import { discordPresentationPort, handleHumanGateButtonInteraction, parseHumanGateButton, renderHumanGatePayload, type HumanGatePresentationReceipt } from "./human_gate.ts";
 import { canonicalJson, computeHumanGatePayloadHash, prepareHumanGate, validateHumanGateReply, type PrepareHumanGateInput } from "./human_gate.ts";
 import type { HumanGateReply, HumanGateVerbatim } from "./durable_v2_types.ts";
 

@@ -1,11 +1,53 @@
-import { consultFailurePhase, consultFailureSummary, type HumanNotice, type PresentationSlot } from "./durable_notice.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue, SQLOutputValue } from "node:sqlite";
-import { issueFingerprint, stableKey, type ObjectRef, type ObjectState, type Role, type StoredDispatch, type TransactionRef } from "./event_router.ts";
 import { resetRetiredRuntime, type EventStore } from "./event_store.ts";
-import type { LifecycleState, QueueBlockReason, RunnerObservation } from "./durable_lifecycle.ts";
-import type { RunnerCleanupMode, RunnerCleanupObservation, RunnerCleanupTarget } from "./durable_runner.ts";
-import type { EffectRecord, WorkIndexRecord, WorkTerminalDisposition } from "./durable_v2_types.ts";
+import type {
+  EffectRecord,
+  HumanNotice,
+  LifecycleState,
+  ObjectRef,
+  ObjectState,
+  PresentationSlot,
+  QueueBlockReason,
+  Role,
+  RunnerCleanupMode,
+  RunnerCleanupObservation,
+  RunnerCleanupTarget,
+  RunnerObservation,
+  StoredDispatch,
+  TransactionRef,
+  WorkIndexRecord,
+  WorkTerminalDisposition,
+} from "./durable_v2_types.ts";
+import { issueFingerprint, stableKey } from "./durable_v2_types.ts";
+
+const consultFailurePhase = "咨询失败";
+function consultFailureSummary(reason: string) {
+  const code = reason.split(":", 1)[0];
+  const confirmed: Record<string, string> = {
+    worktree_unavailable: "事务工作树不可用。检查允许的工作目录、远端分支和访问权限后可以重试。",
+    protocol_revision_drifted: "受信协议已随远端基线变化，本次咨询未执行，原事务不能恢复。核对目标仓协议变更后可以重新发起。",
+    runner_crash_limit: "后台处理进程连续退出。检查日志处理退出原因后可以重试。",
+    runner_circuit_open: "后台处理进程连续退出，已停止自动重试。检查日志后可以重试。",
+    runner_exited: "咨询进程在提交结果前退出。请检查日志。",
+    hc_unavailable: "无法连接 Herdr。确认本机服务和登录会话可用后可以重试。",
+    workflow_binding_changed: "工作流绑定已变更。核对仓库和工作流配置后可以重试。",
+    dispatch_object_changed: "GitHub 对象已变更。核对最新状态后可以重试。",
+    dispatch_object_unavailable: "无法读取 GitHub 对象。确认对象和仓库权限后可以重试。",
+    runner_blocked: "后台处理进程持续阻塞，已暂停事务。处理阻塞后可以重试。",
+    runner_progress_timeout: "后台处理进程长时间没有提交进展，已暂停事务。确认它是否仍在工作，再决定重试或取消。",
+    runner_unclosed_turn: "后台处理进程回合已结束，但事务没有提交结果或等待状态。核对最后一次操作后可以重试。",
+  };
+  const unknown: Record<string, string> = {
+    dispatch_failed: "任务是否已启动仍待确认。先核对原会话和任务记录，再决定是否重新发起。",
+    runner_launch_unknown: "后台处理进程启动结果未知。先核对原终端和启动记录，确认没有执行过写入再重试。",
+    runner_status_unknown: "无法确认后台处理进程状态。先查看原终端是否仍在执行，再决定是否重试。",
+    side_effect_unknown: "外部操作结果未知。先核对目标仓库与操作记录，避免重复执行。",
+  };
+  const text = Object.hasOwn(confirmed, code) ? confirmed[code]
+    : Object.hasOwn(unknown, code) ? unknown[code] : "请查看技术详情，核对最后一次操作的收据后再决定是否重试。";
+  return `只读咨询没有返回结果。${text}处理后可在频道发起新的咨询。`;
+}
 
 // SQLite uses this identity for phase cards across daily threads. Other notice kinds keep their own slots.
 const githubConsultSlot = `json_extract(last_notice_json,'$.object.kind') = 'issue' AND EXISTS (

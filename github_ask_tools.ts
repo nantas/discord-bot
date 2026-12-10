@@ -2,7 +2,6 @@ import { withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { redactSecretText, type SecretRedactionConfig } from "./text_redact.ts";
 import { cancelGitHubBody, fetchGitHubResponse, githubHeaders, githubText, readGitHubJson, type GitHubRestOptions } from "./github_rest.ts";
-import { readIssueContractHash } from "./issue_contract.ts";
 
 const outputByteLimit = 24 * 1024;
 const filePageSize = 10;
@@ -305,8 +304,7 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
       if (stageFilter !== undefined && stage !== stageFilter) continue;
       const summary = itemSummary(item, base, !isIssue, text);
       if (!summary) return;
-      items.push({ ...summary, stage: stage === null ? null : text(stage, 100),
-        ...(isIssue && { contractHash: text(readIssueContractHash(item.raw.body), 64) }) });
+      items.push({ ...summary, stage: stage === null ? null : text(stage, 100) });
     }
     return {
       repo, url: `${base}/${isIssue ? "issues" : "pulls"}`, state, page, perPage,
@@ -328,7 +326,7 @@ export function githubAskTools(authorize: GitHubAskAuthorization, hostSignal: Ab
       return { kind: isPull ? "pull_request" : "issue", ...summary, ...body,
         ...(body.bodyTruncated && { nextBodyOffset: body.body.length }),
         merged: name === "get_pull_request" ? item.raw.merged : undefined,
-        ...(!isPull && { issueType: text(record(item.raw.type)?.name, 100), contractHash: text(readIssueContractHash(item.raw.body), 64) }),
+        ...(!isPull && { issueType: text(record(item.raw.type)?.name, 100) }),
         ...(hasStage && (stage === undefined ? { stageStatus: "unavailable" } : { stage: stage === null ? null : text(stage, 100) })),
       };
     }, activeSecrets);

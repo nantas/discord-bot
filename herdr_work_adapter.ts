@@ -4,7 +4,7 @@ import { isAbsolute, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { DurableStore } from "./durable_store.ts";
 import type { WorkTerminalDisposition } from "./durable_v2_types.ts";
-import { stableKey } from "./event_router.ts";
+import { stableKey } from "./durable_v2_types.ts";
 import {
   isLocalTerminalAddress,
   listLocalHerdrInventory,

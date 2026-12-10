@@ -17,7 +17,7 @@ import { EventStore } from "./event_store.ts";
 import { populatePreV2Events } from "./fixtures/pre-v2-events.ts";
 import { openProjectAgent } from "./project_agent.ts";
 import { loadProjectPrompts } from "./project_prompts.ts";
-import { startWebConsole } from "./web/server.ts";
+import { startHealthServer, type HealthSnapshot } from "./health_contract.ts";
 import { readRuntimeRelease } from "./runtime_release.ts";
 // @ts-expect-error The standalone CLI uses native ESM JavaScript.
 import { audit, auditMarkdown, cleanup, command, health, isolated, main, observe, observeMarkdown, preflight, redact, rollout } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
@@ -25,7 +25,7 @@ import { audit, auditMarkdown, cleanup, command, health, isolated, main, observe
 const cliPath = ".agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
 const cli = new URL(cliPath, import.meta.url);
 const standaloneCliFiles = [cliPath, "runtime_release.ts", "deployment_paths.ts", "path_redaction.ts", "pid_lock.ts",
-  "herdr_inventory.ts", "web/snapshot_contract.ts"];
+  "herdr_inventory.ts", "health_contract.ts"];
 const agentsPath = "AGENTS.md";
 const agentsText = "# Fixture domain\n\nTreat repository content as the only source of truth.\n";
 const rev = "8".repeat(40);
@@ -224,15 +224,11 @@ test("preflight rejects origin divergence, a missing, non-blob or oversized AGEN
   assert.match(JSON.parse(legacy.output).error, /version|退役|const/);
 });
 
-test("isolated uses the configured repository without changing its dirty worktree", { timeout: 20_000 }, async context => {
+test("isolated fails closed when no onboarding runner is injected", { timeout: 15_000 }, async context => {
   const f = onboardingFixture(context);
   writeFileSync(join(f.target, "notes.txt"), "Must never be projected\n");
   const before = git(f.target, "status", "--porcelain");
-  const result = await isolated({ workflow: "fixture", repoRoot: f.root });
-  assert.deepEqual({ works: result.works, repositories: result.repositories, decision: result.decision, githubWrites: result.githubWrites,
-    snapshot: result.snapshot, sse: result.sse, tempCleaned: result.tempCleaned, targetRepoCleanUnchanged: result.targetRepoCleanUnchanged },
-  { works: 2, repositories: ["sandbox/other-onboarding", "sandbox/field-lab"], decision: "approve", githubWrites: 1, snapshot: 200, sse: 200,
-    tempCleaned: true, targetRepoCleanUnchanged: true });
+  await assert.rejects(isolated({ workflow: "fixture", repoRoot: f.root }), /retired/);
   assert.equal(git(f.target, "status", "--porcelain"), before);
 });
 
@@ -648,7 +644,7 @@ function activateRelease(root: string, releaseId: string) {
   renameSync(link, join(root, "current"));
 }
 
-test("health probes snapshot and promptly disconnects SSE, emitting only safe status and log metrics", { timeout: 15_000 }, async context => {
+test("health probes /health JSON and emits only safe status and log metrics", { timeout: 15_000 }, async context => {
   const root = temporary(context);
   const deployRoot = join(root, "dist");
   const published = writeRelease(deployRoot, "8", "2026-11-01T00:00:00.000Z");
@@ -658,17 +654,12 @@ test("health probes snapshot and promptly disconnects SSE, emitting only safe st
   git(repoRoot, "init", "-b", "feature");
   git(repoRoot, "commit", "--allow-empty", "-m", "fixture");
   writeFileSync(join(repoRoot, "dirty"), "uncommitted");
-  let runtime: object | undefined = { mode: "dist", ...published, pid: 345 };
-  let sseClosed: () => void;
-  let slots: object | undefined;
-  const aborted = new Promise<void>(resolve => { sseClosed = resolve; });
+  let runtime: { mode: string; releaseId?: string | null; sha?: string | null; shortSha?: string | null; builtAt?: string | null; sourceRef?: string | null; lockfileSha256?: string | null } = { mode: "dist", ...published };
+  const pid = 345;
   const baseUrl = await loopback(context, (req, res) => {
-    if (req.url === "/v1/view/snapshot") return json(res, { cursor: { persisted: 15, acknowledged: 12 }, dialogueBuckets: [{}],
-      transactionCounts: { total: 4, running: 2, secret: credential }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], slots, runtime });
-    assert.equal(req.url, "/v1/view/events");
-    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
-    res.write("event: hello\ndata: {}\n\n");
-    res.once("close", sseClosed);
+    assert.equal(req.url, "/health");
+    return json(res, { ok: true, ready: true, pid, startedAt: 1000, release: runtime,
+      worksCount: 4, gatesCount: 1, frictionsCount: 0, runtimeVersion: 2, secret: credential });
   });
   const exec = async (file: string, args: string[]) => {
     assert.equal(file, "/bin/launchctl");
@@ -681,25 +672,22 @@ test("health probes snapshot and promptly disconnects SSE, emitting only safe st
   };
   const options = { baseUrl, label: serviceLabel, repoRoot, deployRoot, exec, readLog, stdoutLog: "/tmp/stdout.log", stderrLog: "/tmp/stderr.log" };
   const result = await health(options);
-  await aborted;
-  assert.deepEqual(result, { healthy: true, slots: null, slotWarnings: [], deploy: { valid: true, ...published }, runtime, runtimeMatchesDeploy: true, launchAgent: { state: "running", pid: 345, lastExitCode: 0 },
+  assert.deepEqual(result, { healthy: true, deploy: { valid: true, ...published }, runtime: { ...runtime, pid: 345 }, runtimeMatchesDeploy: true, launchAgent: { state: "running", pid: 345, lastExitCode: 0 },
     logs: { logReadable: { stdout: true, stderr: true }, measurementWindow: { mode: "retained_tail", maxBytesPerLog: 262144, complete: true },
-      readySeen: true, stderrErrorCount: 2 }, snapshot: { status: 200, ok: true, transactionCounts: { total: 4, running: 2 }, inboxCounts: { total: 8 },
-      dialogueBucketsCount: 1, cursor: { persisted: 15, acknowledged: 12, lag: 3 }, streamCursor: 987 },
-    sse: { status: 200, contentType: "text/event-stream", ok: true } });
+      readySeen: true, stderrErrorCount: 2 }, snapshot: { status: 200, ok: true, ready: true, worksCount: 4, gatesCount: 1, frictionsCount: 0, runtimeVersion: 2 } });
   assert.equal(git(repoRoot, "branch", "--show-current"), "feature");
   assert.equal(git(repoRoot, "status", "--porcelain"), "?? dirty");
   for (const drift of [{ sha: "1".repeat(40) }, { releaseId: "888888888888-other" }]) {
-    runtime = { mode: "dist", ...published, pid: 345, ...drift };
+    runtime = { mode: "dist", ...published, ...drift };
     const result = await health(options);
     assert.equal(result.healthy, false);
     assert.equal(result.runtimeMatchesDeploy, false);
   }
-  runtime = undefined;
-  const legacy = await health(options);
-  assert.deepEqual(legacy.runtime, { mode: "unavailable_pre_rollout", releaseId: null, sha: null, pid: null });
-  assert.equal(legacy.healthy, false);
-  runtime = { mode: "dist", ...published, pid: 345 };
+  runtime = { mode: "checkout", releaseId: null, sha: null, shortSha: null, builtAt: null, sourceRef: null, lockfileSha256: null };
+  const checkoutMode = await health(options);
+  assert.equal(checkoutMode.runtimeMatchesDeploy, false);
+  assert.equal(checkoutMode.healthy, false);
+  runtime = { mode: "dist", ...published };
   const markdown = await main(["health", "--markdown", "--stdout-log", "/tmp/stdout.log", "--stderr-log", "/tmp/stderr.log"], options);
   assert.equal(markdown.code, 0);
   assert.match(markdown.output, /^## E2E health/);
@@ -709,30 +697,9 @@ test("health probes snapshot and promptly disconnects SSE, emitting only safe st
   assert.deepEqual(unreadable.logs.logReadable, { stdout: false, stderr: false });
   assert.equal(unreadable.logs.readySeen, null);
   assert.equal(unreadable.logs.stderrErrorCount, null);
-
-  slots = { used: 1, limit: 2, consultUsed: 1, consultLimit: 1, stalledCount: 0, holders: [{ transactionId: "first", status: "running" }] };
-  const normal = await health(options);
-  assert.equal(normal.healthy, true);
-  assert.equal(normal.slots.used, 1);
-  assert.equal(normal.slots.allSlotsStalled, false);
-  assert.deepEqual(normal.slotWarnings, []);
-  slots = { used: 2, limit: 2, stalledCount: 0, holders: [{ transactionId: "first", stalledSince: 0 },
-    { transactionId: "second", stalledSince: 42, stallReason: "runner_unclosed_turn" }] };
-  const wedged = await health(options);
-  assert.equal(wedged.healthy, false);
-  assert.equal(wedged.slots.allSlotsStalled, true);
-  assert.deepEqual(wedged.slotWarnings.map((warning: { type: string }) => warning.type), ["stalledSlotHolder", "stalledSlotHolder", "allSlotsStalled"]);
-  const observeReport = await observe({ baseUrl });
-  assert.equal(observeReport.slots.stalledCount, 2);
-  assert.deepEqual(observeReport.warnings, wedged.slotWarnings);
-  assert.match(observeMarkdown(observeReport), /Execution slots: 2\/2 · Stalled: 2.*allSlotsStalled/s);
-  slots = { used: 2, limit: 2, stalledCount: 2 };
-  assert.equal((await health(options)).healthy, false);
-  slots = { used: 2, limit: 2, stalledCount: 1 };
-  assert.equal((await health(options)).healthy, true);
 });
 
-test("health accepts v2 snapshots without dialogueBuckets and ignores non-zero prior exit status", { timeout: 15_000 }, async context => {
+test("health validates HealthSnapshot contract and ignores non-zero prior exit status", { timeout: 15_000 }, async context => {
   const root = temporary(context);
   const deployRoot = join(root, "dist");
   const published = writeRelease(deployRoot, "8", "2026-11-01T00:00:00.000Z");
@@ -741,16 +708,16 @@ test("health accepts v2 snapshots without dialogueBuckets and ignores non-zero p
   mkdirSync(repoRoot);
   git(repoRoot, "init", "-b", "feature");
   git(repoRoot, "commit", "--allow-empty", "-m", "fixture");
-  const runtime = { mode: "dist", ...published, pid: 345 };
-  // launchctl list keeps the PREVIOUS crashed run's exit status while the replacement PID runs.
+  const release = { mode: "dist" as const, ...published };
   let launchctlStatus = 1;
-  let snapshot: object = { cursor: { persisted: 15, acknowledged: 12 }, v2: v2Fixture(), slots: slotsFixture(),
-    transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
+  const validSnapshot = (): HealthSnapshot => ({
+    ok: true, ready: true, pid: 345, startedAt: 1000, release,
+    worksCount: 2, gatesCount: 0, frictionsCount: 0, runtimeVersion: 2,
+  });
+  let snapshot: Record<string, unknown> = validSnapshot() as unknown as Record<string, unknown>;
   const baseUrl = await loopback(context, (req, res) => {
-    if (req.url === "/v1/view/snapshot") return json(res, snapshot);
-    assert.equal(req.url, "/v1/view/events");
-    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
-    res.write("event: hello\ndata: {}\n\n");
+    assert.equal(req.url, "/health");
+    return json(res, snapshot);
   });
   const exec = async (file: string, args: string[]) => {
     assert.equal(file, "/bin/launchctl");
@@ -763,41 +730,21 @@ test("health accepts v2 snapshots without dialogueBuckets and ignores non-zero p
   };
   const options = { baseUrl, label: serviceLabel, repoRoot, deployRoot, exec, readLog, stdoutLog: "/tmp/stdout.log", stderrLog: "/tmp/stderr.log" };
 
-  // Pure v2 snapshot (no dialogueBuckets key) with a non-zero prior exit status while running.
   const result = await health(options);
   assert.equal(result.healthy, true);
   assert.equal(result.snapshot.ok, true);
   assert.deepEqual(result.launchAgent, { state: "running", pid: 345, lastExitCode: 1 });
 
-  // Rollback compatibility: a legacy snapshot with dialogueBuckets is still accepted.
-  snapshot = { cursor: { persisted: 15, acknowledged: 12 }, dialogueBuckets: [{}],
-    transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
-  assert.equal((await health(options)).snapshot.ok, true);
-
-  // Neither v2 arrays nor dialogueBuckets present: snapshot and health must both fail.
-  snapshot = { cursor: { persisted: 15, acknowledged: 12 }, transactionCounts: { total: 4 }, inboxCounts: { total: 8 },
-    streamCursor: 987, transactions: [], runtime };
-  const missingBoth = await health(options);
-  assert.equal(missingBoth.snapshot.ok, false);
-  assert.equal(missingBoth.healthy, false);
-
-  // Invalid v2 payload (missing effects array) still fails without dialogueBuckets.
-  snapshot = { cursor: { persisted: 15, acknowledged: 12 }, v2: { works: [], gates: [] },
-    transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
-  assert.equal((await health(options)).snapshot.ok, false);
-
-  // A present v2 object must be complete, even if a legacy array is also present.
   for (const mutation of [
-    (snap: any) => { delete snap.v2.counts; },
-    (snap: any) => { delete snap.v2.counts.effects; },
-    (snap: any) => { delete snap.v2.effects; },
-    (snap: any) => { delete snap.slots; },
-    (snap: any) => { delete snap.v2.effects; snap.dialogueBuckets = []; },
-    (snap: any) => { snap.v2 = null; snap.dialogueBuckets = []; },
-    (snap: any) => { snap.v2.counts.active = "0"; },
+    (snap: any) => { delete snap.release; },
+    (snap: any) => { snap.pid = 0; },
+    (snap: any) => { snap.worksCount = "2"; },
+    (snap: any) => { delete snap.gatesCount; },
+    (snap: any) => { delete snap.frictionsCount; },
+    (snap: any) => { snap.runtimeVersion = 0; },
+    (snap: any) => { snap.ok = "true"; },
   ]) {
-    const malformed = { cursor: { persisted: 15, acknowledged: 12 }, v2: v2Fixture(), slots: slotsFixture(),
-      transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
+    const malformed = validSnapshot() as unknown as Record<string, unknown>;
     mutation(malformed);
     snapshot = malformed;
     const rejected = await health(options);
@@ -805,34 +752,33 @@ test("health accepts v2 snapshots without dialogueBuckets and ignores non-zero p
     assert.equal(rejected.healthy, false);
   }
 
-  // stopped agent with a non-zero status stays unhealthy.
+  snapshot = { ...validSnapshot(), ready: false };
+  assert.equal((await health(options)).healthy, false);
+
   launchctlStatus = 1;
-  snapshot = { cursor: { persisted: 15, acknowledged: 12 }, v2: v2Fixture(), slots: slotsFixture(),
-    transactionCounts: { total: 4 }, inboxCounts: { total: 8 }, streamCursor: 987, transactions: [], runtime };
-  const stoppedExec = async (file: string, args: string[]) => ({ code: 0, stdout: `-\t1\t${serviceLabel}\n` });
+  snapshot = validSnapshot() as unknown as Record<string, unknown>;
+  const stoppedExec = async () => ({ code: 0, stdout: `-\t1\t${serviceLabel}\n` });
   const stopped = await health({ ...options, exec: stoppedExec });
   assert.deepEqual(stopped.launchAgent, { state: "stopped", pid: null, lastExitCode: 1 });
   assert.equal(stopped.healthy, false);
   assert.equal(stopped.snapshot.ok, true);
 });
 
-test("health, audit and observe accept the real Web Console v2 snapshot and SSE", { timeout: 15_000 }, async context => {
+test("health accepts the real startHealthServer /health endpoint", { timeout: 15_000 }, async context => {
   const root = temporary(context);
   const deployRoot = join(root, "dist");
   const published = writeRelease(deployRoot, "8", "2026-11-01T00:00:00.000Z");
   activateRelease(deployRoot, published.releaseId);
-  const stateDir = join(root, "state");
-  mkdirSync(stateDir);
   const runtime = readRuntimeRelease(new URL(`file://${join(deployRoot, "current", "release.json")}`));
   assert.equal(runtime.mode, "dist");
-  const statePath = join(stateDir, "discord-ask.sqlite3");
-  const events = new EventStore(join(stateDir, "events.sqlite3"), "cli-contract");
-  context.after(() => events.close());
-  const store = new DurableStore(events);
-  store.registerWorkIndex({ workId: "contract-work", repository: "fixture/repo", target: "issue#1", anchorTaskId: "1",
-    childConversationId: "2", discordScopeId: "channel:3", disposition: "handed_off" });
-  const server = await startWebConsole({ host: "127.0.0.1", port: 0, stateDir, statePath,
-    runtime: { ...runtime, pid: 345 }, requireViewerAuth: false, pollIntervalMs: 60_000 });
+  const server = await startHealthServer({
+    host: "127.0.0.1",
+    port: 0,
+    getSnapshot: () => ({
+      ok: true, ready: true, pid: 345, startedAt: Date.now(), release: runtime,
+      worksCount: 1, gatesCount: 0, frictionsCount: 0, runtimeVersion: 2,
+    }),
+  });
   context.after(server.close);
   const baseUrl = `http://127.0.0.1:${server.port}`;
   const result = await health({ baseUrl, deployRoot, label: serviceLabel,
@@ -842,14 +788,11 @@ test("health, audit and observe accept the real Web Console v2 snapshot and SSE"
   assert.equal(result.healthy, true);
   assert.equal(result.snapshot.ok, true);
   assert.equal(result.runtimeMatchesDeploy, true);
-  assert.equal(result.sse.ok, true);
   assert.equal(result.launchAgent.lastExitCode, 1);
-  const report = await audit({ baseUrl, exec: async () => ({ code: 0, stdout: '{"terminals":[]}' }) });
-  assert.equal(report.hcAvailable, true);
-  assert.deepEqual(report.durableTerminals, []);
-  const observation = await observe({ baseUrl, strict: true });
-  assert.equal(observation.reconciliation.passed, true);
-  assert.deepEqual(observation.discordRequests, []);
+  const statusRes = await fetch(`${baseUrl}/api/status`);
+  assert.equal(statusRes.status, 200);
+  const statusBody = await statusRes.json() as HealthSnapshot;
+  assert.equal(statusBody.worksCount, 1);
 });
 
 test("audit excludes remote Durable Agent terminals from local reclamation candidates", async () => {
@@ -972,7 +915,7 @@ function rolloutFixture(context: TestContext, { npmFailure = false, invalidScrip
     "config/control-plane.json": "{}",
     "config/schema/instance.schema.json": "{}",
     "prompts/example.md": "Fixture prompt.",
-    "web/index.ts": "export {};\n",
+    "scripts/probe.ts": "export {};\n",
   };
   for (const [name, content] of Object.entries(files)) {
     const file = join(repoRoot, name);
@@ -1014,10 +957,10 @@ function rolloutFixture(context: TestContext, { npmFailure = false, invalidScrip
     const result = spawnSync(file, args, { ...opts, encoding: "utf8", env: { ...process.env, npm_config_offline: "true" } });
     return { code: result.status ?? -1, stdout: result.stdout };
   };
-  const fetcher = async (url: URL) => url.pathname.endsWith("/events") ? new Response(null, {
-    headers: { "content-type": "text/event-stream" },
-  }) : Response.json({ runtime: { ...observedRuntime, pid: runtimePid || launchd.pid }, cursor: { persisted: 2, acknowledged: 1 },
-    dialogueBuckets: [], transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 3 });
+  const fetcher = async () => Response.json({
+    ok: true, ready: true, pid: runtimePid || launchd.pid, startedAt: 1000,
+    release: observedRuntime, worksCount: 0, gatesCount: 0, frictionsCount: 0, runtimeVersion: 2,
+  });
   return { calls, started, sha, lockfileSha256, current, deployRoot, repoRoot, previous, newest, oldest, launchd,
     options: { deployRoot, repoRoot, exec, label: serviceLabel, fetcher, alive: launchd.alive,
       stdoutLog: launchd.stdoutLog, stderrLog: launchd.stderrLog, wait: async () => {}, now: () => Date.parse(buildTime) } };
@@ -1221,10 +1164,10 @@ for (const scenario of ["pre-switch-error", "auto-old-error", "auto-start-error"
       return { text: bytes.subarray(since && continued ? since.size : 0).toString(),
         marker: { size: stat.size, dev: stat.dev, ino: stat.ino }, complete: continued };
     };
-    const fetcher = async (url: URL) => url.pathname.endsWith("/events") ? new Response(null, {
-      headers: { "content-type": "text/event-stream" },
-    }) : Response.json({ runtime: { mode: "dist", ...f.current(), pid }, cursor: { persisted: 2, acknowledged: 1 },
-      dialogueBuckets: [], transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 3 });
+    const fetcher = async () => Response.json({
+      ok: true, ready: true, pid, startedAt: 1000,
+      release: { mode: "dist", ...f.current() }, worksCount: 0, gatesCount: 0, frictionsCount: 0, runtimeVersion: 2,
+    });
     const options = { ...f.options, exec, readLog, fetcher, stdoutLog, stderrLog, alive: (value: number) => value === pid,
       apply: true, allowStopped: true, expectedSha: f.sha };
     if (scenario === "auto-start-error" || scenario === "post-start-error") {
@@ -1276,10 +1219,10 @@ test("allow-stopped fails closed when launchd continuously respawns before an id
 
 test("rollout --apply succeeds from stopped state to a pure v2 snapshot with retained non-zero launchctl status", async context => {
   const f = rolloutFixture(context, { stopped: true });
-  const fetcher = async (url: URL) => url.pathname.endsWith("/events") ? new Response(null, {
-    headers: { "content-type": "text/event-stream" },
-  }) : Response.json({ runtime: { mode: "dist", ...f.current(), pid: f.launchd.pid }, cursor: { persisted: 2, acknowledged: 1 },
-    v2: v2Fixture(), slots: slotsFixture(), transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 3 });
+  const fetcher = async () => Response.json({
+    ok: true, ready: true, pid: f.launchd.pid, startedAt: 1000,
+    release: { mode: "dist", ...f.current() }, worksCount: 0, gatesCount: 0, frictionsCount: 0, runtimeVersion: 2,
+  });
   const result = await rollout({ ...f.options, fetcher, apply: true, allowStopped: true, expectedSha: f.sha });
   assert.equal(result.applied, true);
   assert.equal(f.current().sha, f.sha);
@@ -1335,28 +1278,19 @@ test("pre-merge upgrade rehearsal upgrades both SQLite stores and verifies a rec
       assert.equal((await exec("/bin/launchctl", ["kickstart", target])).code, 0);
       assert.equal(launchd.spawnScheduled, false);
       assert.notEqual(launchd.pid, 345);
-      const server = await startWebConsole({ host: "127.0.0.1", port: 0, stateDir: root, statePath, eventsPath,
-        runtime: { ...runtime, pid: launchd.pid }, requireViewerAuth: false, pollIntervalMs: 60_000 });
+      const server = await startHealthServer({ host: "127.0.0.1", port: 0,
+        getSnapshot: () => ({ ok: true, ready: true, pid: launchd.pid, startedAt: 1000, release: runtime,
+          worksCount: 0, gatesCount: 0, frictionsCount: 0, runtimeVersion: 2 }) });
       try {
         const baseUrl = "http://127.0.0.1:" + server.port;
         const status = await health({ baseUrl, deployRoot, label: serviceLabel, exec, stdoutLog, stderrLog,
           logSince: { stdout: logMarkers[0], stderr: logMarkers[1] } });
         assert.equal(status.healthy, true);
         assert.equal(status.snapshot.ok, true);
-        assert.equal(status.snapshot.cursor.persisted, 7);
         assert.equal(status.runtimeMatchesDeploy, true);
-        assert.equal(status.sse.ok, true);
         assert.deepEqual(status.launchAgent, { state: "running", pid: launchd.pid, lastExitCode: 1 });
         assert.equal(status.logs.measurementWindow.complete, true);
         assert.equal(status.logs.stderrErrorCount, 0);
-        const report = await audit({ baseUrl, exec: async (file: string, args: string[]) => {
-          assert.equal(file, "hc");
-          assert.deepEqual(args, ["ls", "--all", "--json"]);
-          return { code: 0, stdout: '{"terminals":[]}' };
-        } });
-        assert.equal(report.hcAvailable, true);
-        assert.deepEqual(report.durableTerminals, []);
-        assert.equal((await observe({ baseUrl, strict: true })).reconciliation.passed, true);
       } finally { await server.close(); }
     } finally { events.close(); }
   } finally { await agent.close(); }
@@ -1494,7 +1428,7 @@ test("rollout builds the resolved commit, verifies the new process and retains a
   assert.ok(f.calls.some(call => call.file === "git" && call.args.includes("fetch")));
   assert.ok(f.calls.some(call => call.file === "git" && call.args.includes("archive") && call.args.at(-1) === f.sha));
   assert.deepEqual(f.calls.filter(call => call.file === process.execPath).map(call => call.args),
-    [["--check", "discord_bot.ts"], ["--check", "durable_runner_child.ts"]]);
+    [["--check", "discord_bot.ts"]]);
   const install = f.calls.find(call => call.file === "npm");
   assert.deepEqual(install?.args, ["ci", "--omit=dev"]);
   assert.equal(install?.timeout, 180_000);
@@ -1638,10 +1572,11 @@ test("archived CLI previews and applies standalone rollback outside Git and reje
     };
     cp.execFile = stub;
     syncBuiltinESMExports();
-    globalThis.fetch = async url => url.pathname.endsWith('/events') ?
-      new Response(null, { headers: { 'content-type': 'text/event-stream' } }) :
-      Response.json({ runtime: { ...JSON.parse(readFileSync(join(${JSON.stringify(f.deployRoot)}, 'current', 'release.json'), 'utf8')), mode: 'dist', pid },
-        cursor: { persisted: 0, acknowledged: 0 }, dialogueBuckets: [], transactionCounts: { total: 0 }, inboxCounts: { total: 0 }, streamCursor: 0 });
+    globalThis.fetch = async () => Response.json({
+      ok: true, ready: true, pid, startedAt: 1000,
+      release: { ...JSON.parse(readFileSync(join(${JSON.stringify(f.deployRoot)}, 'current', 'release.json'), 'utf8')), mode: 'dist' },
+      worksCount: 0, gatesCount: 0, frictionsCount: 0, runtimeVersion: 2,
+    });
   `;
   const installed = join(f.deployRoot, "current", cliPath);
   const invoke = (root: string, ...args: string[]) => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(hook)}`,
@@ -1655,7 +1590,7 @@ test("archived CLI previews and applies standalone rollback outside Git and reje
   assert.equal(applied.status, 0, applied.stdout + applied.stderr);
   assert.equal(f.current().releaseId, f.newest.releaseId);
   assert.equal(JSON.parse(applied.stdout).health.runtime.pid, 2147483647);
-  for (const root of [f.repoRoot, join(f.repoRoot, "web")]) {
+  for (const root of [f.repoRoot, join(f.repoRoot, "scripts")]) {
     const unsafe = invoke(root, "--apply");
     assert.equal(unsafe.status, 1);
     assert.match(unsafe.stdout, /must be disjoint from the source repository/);
@@ -1678,7 +1613,7 @@ test("rollback rejects Git roots and fails closed when a Git probe cannot execut
     probes.push(args.at(-1)!);
     return { code: -1, stdout: "" };
   } };
-  for (const deployRoot of [f.repoRoot, join(f.repoRoot, "web"), nested]) {
+  for (const deployRoot of [f.repoRoot, join(f.repoRoot, "scripts"), nested]) {
     const result = await main(["rollout", "--rollback", "--apply", "--deploy-root", deployRoot], unavailable);
     assert.equal(result.code, 1);
     assert.match(result.output, /deploy-root must be disjoint from the source repository/);
@@ -1767,7 +1702,7 @@ test("deploy and rollback reject roots overlapping the source, worktree root, or
   git(separate, "init", "--separate-git-dir", boundary);
   for (const [repoRoot, deployRoot] of [[f.repoRoot, f.repoRoot], [f.repoRoot, dirname(f.repoRoot)],
     [f.repoRoot, join(f.repoRoot, "new-dist")], [f.repoRoot, join(alias, "new-dist")],
-    [join(f.repoRoot, "web"), join(f.repoRoot, "new-dist")], [separate, join(boundary, "new-dist")]]) {
+    [join(f.repoRoot, "scripts"), join(f.repoRoot, "new-dist")], [separate, join(boundary, "new-dist")]]) {
     for (const [flags, confirmed] of [[[], ["--expected-sha", f.sha]], [["--apply"], ["--expected-sha", f.sha]], [["--rollback", "--apply"], []]] as const) {
       const result = await main(["rollout", "--repo-root", repoRoot, "--deploy-root", deployRoot, ...flags, ...confirmed], f.options);
       assert.equal(result.code, 1);

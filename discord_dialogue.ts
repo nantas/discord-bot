@@ -2,12 +2,10 @@ import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDoc, defineExtension, defineTool, LiveDoc, section, type ConversationId, type SubmissionId,
   type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
-import { redactSecretText, truncateUtf8, type SecretRedactionConfig } from "./text_redact.ts";
+import { redact, redactSecretText, truncateUtf8, type SecretRedactionConfig } from "./text_redact.ts";
 import { splitDiscordReply } from "./discord_reply.ts";
-import { resolveReplyTargetContext } from "./durable_discord.ts";
 import type { DurableStore } from "./durable_store.ts";
 import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
-import { redact } from "./web/redact.ts";
 import { redactInlineLocalPaths } from "./path_redaction.ts";
 import { extractUrls, guardHumanText, guardWithHumanRewrite, stripUnallowedUrls, type RewriteHumanText } from "./human_text_guard.ts";
 
@@ -20,6 +18,33 @@ import { extractUrls, guardHumanText, guardWithHumanRewrite, stripUnallowedUrls,
  * hourly bucket, no control-plane ledger projection and no per-repo dispatch: the conversation reads
  * GitHub through the shared read-only tools and starts work through the SemanticToolHost scope tools.
  */
+function resolveReplyTargetContext(store: DurableStore, channel: string, message: string, allowedRepos: readonly string[]) {
+  const db = store.events.db;
+  const slots = db.prepare(`SELECT last_notice_json FROM presentation_slots s
+    WHERE s.thread_id = ? AND s.message_id = ? AND EXISTS (
+      SELECT 1 FROM discord_message_mappings m WHERE m.channel_id = s.thread_id AND m.message_id = s.message_id
+    ) LIMIT 2`).all(channel, message);
+  if (slots.length !== 1) return;
+  const notice = JSON.parse(String(slots[0].last_notice_json)) as {
+    kind: string; lifecycle: string; transactionId?: string; approvalId?: string;
+    object: { repository: string; kind: "issue" | "pull_request"; number: number; title: string | null };
+  };
+  const tx = notice.transactionId ? store.transaction(notice.transactionId) : undefined;
+  const repository = notice.object.repository.toLowerCase();
+  if (notice.transactionId && (!tx || tx.ref.repository.fullName.toLowerCase() !== repository ||
+    tx.ref.object.kind !== notice.object.kind || tx.ref.object.number !== notice.object.number)) return;
+  if (!allowedRepos.includes(repository)) return;
+  const approval = notice.approvalId ? store.approval(notice.approvalId) : undefined;
+  if (notice.kind === "approval" && (!approval || !tx || approval.transactionId !== tx.transactionId)) return;
+  return {
+    cardKind: notice.kind, lifecycle: notice.lifecycle, repository,
+    object: { kind: notice.object.kind, number: notice.object.number, title: tx ? tx.objectTitle ?? null : notice.object.title },
+    transaction: tx && { id: tx.transactionId, status: tx.status, phase: tx.phase, action: tx.envelope.action },
+    approval: approval && { status: approval.invalidated ? "invalidated" : approval.receipt ? "resolved" : "pending",
+      decision: approval.receipt?.decision, question: approval.question },
+  };
+}
+
 export type DialogueInput = {
   guildId: string; parentChannelId: string; actualChannelId: string; messageId: string;
   authorId: string; text: string; referenceMessageId?: string; allowedRepos: readonly string[];
@@ -143,7 +168,7 @@ export function createDialogueService({ store, agent, port, secrets, allowedRepo
   async function project(turn: DialogueTurn, repos: readonly string[]): Promise<Projection> {
     const projected: Projection = { ...emptyProjection, requestId: turn.request_id, scope: clean(JSON.stringify({ allowedRepos: repos })) };
     if (turn.reference_message_id) try {
-      const target = resolveReplyTargetContext(store, turn.actual_channel_id, turn.reference_message_id, repos, secrets);
+      const target = resolveReplyTargetContext(store, turn.actual_channel_id, turn.reference_message_id, repos);
       if (target) {
         // Preserve the authoritative state fields when an object title or card body is long.
         if (target.object.title) target.object.title = truncateUtf8(clean(target.object.title), 600);

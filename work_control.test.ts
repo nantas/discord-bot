@@ -6,7 +6,7 @@ import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { DurableStore } from "./durable_store.ts";
 import { EventBus } from "./event_bus.ts";
-import { routeEventV2 } from "./event_router.ts";
+import { routeEventV2 } from "./durable_v2_types.ts";
 import { EventStore } from "./event_store.ts";
 import { isWorkflowConfigV2, parseWorkflowConfigV2 } from "./native_config.ts";
 import { loadRolePrompt, renderRoleInstructions } from "./project_prompts.ts";

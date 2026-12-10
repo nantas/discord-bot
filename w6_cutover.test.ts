@@ -139,7 +139,7 @@ test("the public dwbonk workflow accepts only the v2 route and service identity 
 
 test("the standard model entry points and prompts do not expose retired dispatch and HTTP callback fields", () => {
   for (const path of ["discord_bot.ts", "discord_dialogue.ts", "project_agent.ts", "project_prompts.ts", "semantic_tool_host.ts",
-    "durable_runner_child.ts", "prompts/dialogue.md", "prompts/durable-dispatch.md"]) {
+    "prompts/dialogue.md", "prompts/durable-dispatch.md"]) {
     const source = readFileSync(new URL(path, import.meta.url), "utf8");
     assert.doesNotMatch(source, /DURABLE_CALLBACK_[A-Z_]+|\bdispatch_repo_task\b|\bsearch_ledger_history\b|\bbotProtocolPath\b/, path);
   }

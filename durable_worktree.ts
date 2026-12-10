@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "n
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import type { Workflow } from "./event_router.ts";
+import type { Workflow } from "./durable_v2_types.ts";
 import { isGitBranchName, trustedPath } from "./native_config.ts";
 
 export type WorktreeCleanupResult = { status: "removed" } | { status: "blocked"; reason: string } | { status: "unavailable"; reason?: string };

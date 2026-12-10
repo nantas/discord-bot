@@ -116,10 +116,10 @@ test("text redaction covers credentials, webhooks, cookies and paths", () => {
 
 test("verification levels follow the changed-path routing matrix", () => {
   assert.deepEqual(requiredVerificationLevels(["discord_bot.ts"]), ["L1"]);
-  assert.deepEqual(requiredVerificationLevels(["prompts/x.md", "event_router.ts"]), ["L1", "L2"]);
-  assert.deepEqual(requiredVerificationLevels(["web/server.ts", "durable_store.ts"]), ["L1", "L3"]);
+  assert.deepEqual(requiredVerificationLevels(["prompts/x.md", "event_bus.ts"]), ["L1", "L2"]);
+  assert.deepEqual(requiredVerificationLevels(["durable_store.ts", "event_store.ts"]), ["L1", "L3"]);
   assert.deepEqual(requiredVerificationLevels(["scripts/self_deploy_helper.mjs", "self_deploy.ts", "self_ops.ts"]), ["L1", "L4"]);
-  assert.deepEqual(requiredVerificationLevels(["native_config.ts", "web/ui.ts", "runtime_release.ts"]), ["L1", "L2", "L3", "L4"]);
+  assert.deepEqual(requiredVerificationLevels(["native_config.ts", "durable_store.ts", "runtime_release.ts"]), ["L1", "L2", "L3", "L4"]);
 });
 
 test("repair PRs require an isolated worktree, matched verification, independent review and no automation", () => {
@@ -139,7 +139,7 @@ test("repair PRs require an isolated worktree, matched verification, independent
   assert.ok(violations({ deployer: "bot" }).includes("bot_process_must_not_deploy"));
   assert.equal(evaluateRepairPrGuard({ ...repair, deployer: "self_deploy_helper" }).ok, true);
 
-  const missing = violations({ changedPaths: ["web/server.ts", "prompts/x.md", "scripts/self_deploy_helper.mjs"] });
+  const missing = violations({ changedPaths: ["durable_store.ts", "prompts/x.md", "scripts/self_deploy_helper.mjs"] });
   assert.deepEqual(missing, ["l2_evidence_missing", "l3_evidence_missing", "l4_evidence_missing"]);
   const partial = violations({ verification: { L1: { passed: true } } });
   assert.deepEqual(partial, ["l1_evidence_missing"]);
