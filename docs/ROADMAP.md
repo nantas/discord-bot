@@ -8,7 +8,7 @@
 
 ### 支柱 1（Pi Durable 原生控制面）
 
-控制面是单写者 Pi Durable 架构。每个 Discord 可见范围有一个长期 `Scope Conversation`。每项工作有一个 `Work Anchor Task`。执行落在独立的 `Work Child Conversation`，自带 cwd、worktree、仓内指令和最小工具集。普通本地 Pi 或 Herdr 进程不继承 checkpoint、重放和取消语义，只通过显式适配器协作。
+控制面是单写者 Pi Durable 架构。每个 Discord 可见范围有一个长期 `Scope Conversation`。每项工作有一个 `Work Anchor Task`。控制面持有持久状态与生命周期，执行由本机 Herdr 中的原生全能力 `pi` 承担，见 [Issue #119 架构修订](#issue-119-架构修订与实施切片)。普通本地 Pi 或 Herdr 进程不继承 checkpoint、重放和取消语义，只通过显式适配器协作。
 
 提示只有一套角色渲染模板。模板按固定护栏、可见仓库与能力、仓内职责、活跃工作引用和回答风格渲染。Discord 操作者、消息 ID、回复目标和权限证据放在入站记录，不写入会击穿缓存的系统提示。目标仓不再维护 `bot-protocol.md`。基线 SHA 即仓内指令版本，不再做 `protocolRevision` 握手。
 
@@ -39,7 +39,7 @@ cwd 不是文件系统沙箱。不可信执行必须有超出路径前缀的隔�
 
 Discord Bot 控制面由 Leader 级模型驱动。现有 [控制面配置](../config/control-plane.json) 的 `runnerModel` 为 `magpie/group/leader`。Leader 读取仓库注册数据，了解可操作仓库，并唤起目标仓 Lead Agent 执行人类需求。
 
-`~/.config/orbitos/repo_registry.json` 当前只有顶层 `repos`。每条记录只有 `path`。F1 已裁定，能力说明不写入该文件，也不另建第二真源或固定基线缓存。控制面按注册表里的本地路径直接读取目标仓当前的 `AGENTS.md` 和仓内提示词。准入白名单与读写权限仍由 Bot 受信配置控制。
+`~/.config/orbitos/repo_registry.json` 只有顶层 `repos`。每条记录只有一个本地 `path` 和可选的布尔 `bot`，后者是 Issue #119 裁定的发现与派发开关。F1 已裁定，能力说明不写入该文件，也不另建第二真源或固定基线缓存。控制面按注册表里的本地路径直接读取目标仓当前的 `AGENTS.md` 和仓内提示词；注册表因此是仓库发现的主真源，`config/workflows/*.json` 退化为可选的增量覆盖。准入白名单与读写权限仍由 Bot 受信配置控制。
 
 `HumanGate` v1 是控制面与目标仓之间的透传协议。它不调用、不镜像、也不依赖目标仓内部工作流、矩阵或 playbook。目标仓继续使用自己的 `AGENTS.md` 和领域包。
 
@@ -256,6 +256,26 @@ flowchart TD
 
 **验证命令。** L1 核对编译、静态门禁和测试。L2 对真实仓及只有 `AGENTS.md` 的临时 Git 仓前台串行解析候选 SHA 和运行 `pi`。L3 用真实 Chrome 跑五个旅程，包括 Works 与 Effects，并回收夹具。L4 使用批准的 `--expected-sha` 预览发布计划。记录每项结果与实际 SHA。
 
+## Issue #119 架构修订与实施切片
+
+[Issue #119](https://github.com/nantas/discord-bot/issues/119) 记录了 W6 之后真实 Discord 实测暴露的三类根因及其裁定。这些裁定修正本文早前关于配置必须手写绝对路径、注册表只是准入校验表、执行落在受限 Durable child 的表述；支柱 1 至支柱 3 的其余约束不变。协议细节见 [控制与执行协议](architecture/control-execution-protocol.md)、[系统架构](architecture/system-architecture.md) 和 [配置 Schema](architecture/workflow-config-schema.md)。
+
+1. **目录约定配置发现。** 默认配置按运行入口相对解析：`config/control-plane.json` 与 `config/workflows/*.json` 由 `import.meta.url` 定位，开发工作树与任意 `dist` 发布目录都不失效。实例配置文件所在目录自动提供 `control-plane.local.json`、`workflows/*.json` 和默认 `state/`。`config/schema/instance.schema.json` 中 `stateDir`、`globalConfig`、`workflowConfigs` 改为可选，省略时走发现，给出时保持旧的显式路径行为。层叠规则见 [配置发现与层叠](architecture/workflow-config-schema.md#v2-配置发现与层叠)。
+2. **`repo_registry.json` 单字段 `"bot"` 开关与运维自管理。** 省略或 `true` 允许发现与派发，显式 `false` 对 Bot 隐藏且禁止派发。注册表成为仓库发现的主真源，工作流配置退化为可选的增量覆盖。移除「Bot 不能修改注册仓库或运维配置」的旧红线：有权操作者可以指令 Bot 维护注册开关、频道绑定和实例本地工作流覆盖，写入经 schema 校验、拒绝符号链接并原子替换。保留两条不可退让的底线：严格操作者鉴权，以及零凭据暴露。字段与校验见 [仓库注册表](architecture/workflow-config-schema.md#v2-仓库注册表)。
+3. **Herdr 全能力派发。** 控制面保留 Discord 与 GitHub 入口、会话上下文、人审门禁、Work Anchor 生命周期编排和少量只读查询，不再为 Durable child 扩展文件编辑、shell 或研发工具。派发通过本机 Herdr 启动原生全能力 `pi`，由确定性终端名与固定 `--session` JSONL、`herdr_inventory.ts` 对账、摘要幂等回推、`hc send` 追问与阻塞回送，以及 `stopped`/`handed_off` 终态守卫管理。生命周期见 [Herdr 全能力派发](architecture/control-execution-protocol.md#herdr-全能力派发与-work-anchor-生命周期issue-119)。
+
+实施切片如下。`fix/v2-production-wiring` 提供前置止血：注册表死路径容错、worktree 懒恢复、`inspect` 生产只读端口和 child 结果回传接线。
+
+| 切片 | 内容 | 涉及根模块 | 必跑门禁 |
+| --- | --- | --- | --- |
+| A | 文档同步、目录约定配置发现、注册表 `"bot"` 开关发现与原子运维写入 | `docs/`、`config/schema/instance.schema.json`、`native_config.ts`、`repo_registry.ts` 及对应测试 | L1 |
+| B | 控制面接入已启用注册仓库发现，以及受操作者鉴权保护的注册表开关与实例本地工作流原子写入与刷新 | `repo_context.ts`、`semantic_tool_host.ts`、`self_ops.ts`、`discord_bot.ts` | L1 加受影响工作流的 L2 |
+| C | Herdr 全能力 Pi 派发与 Work Anchor 生命周期适配器 | `local_collaborator.ts`、`herdr_inventory.ts`、`semantic_tool_host.ts`、`durable_*` | L1 加 L2 |
+
+验收判据以 Issue 为准。L1 需覆盖：省略 `stateDir`、`globalConfig`、`workflowConfigs` 时的自动发现与迁移目录后的配置稳定性；注册表 `"bot"` 默认开启、显式 `false` 隐藏、死路径跳过；操作者鉴权下的注册表与本地工作流原子修改，以及不可信来源拒绝；Herdr 生命周期适配器（幂等启动、重启重绑、JSONL 摘要幂等回推、`hc send` 追问、`handed_off` 不杀终端、`stopped` 回收终端）。实机验收在真实 Discord 频道完成已启用注册仓发现、对话指令修改仓库开关与配置，以及向目标仓派发原生 Herdr Pi 终端并自动回传结果与支持 `handed_off` 接管。
+
+非目标：不在 Pi Durable 进程内扩展代码编辑、shell 或研发工具集；不承诺外部本地进程具备 Durable 内核级单步 tool replay；不放开未经操作者鉴权的外部事件修改任何配置，也不读取或输出任何凭据。
+
 ## 多 Session 协作与交接规范
 
 新会话按这个顺序接手。先读 [AGENTS.md](../AGENTS.md) 和 [领域包](../.agents/skills/discord-bot-domain/SKILL.md)，再读 [STATUS.md](../STATUS.md)、本文、`docs/architecture/` 和该 Wave 关联的 GitHub Issue。不要从记忆或旧评论恢复范围。
@@ -280,7 +300,8 @@ PR 描述写明命中的 L1 至 L4、实际命令、目标仓基线 SHA 和实�
 | [#77](https://github.com/nantas/discord-bot/issues/77) | 验证门禁继续有效。协议核对改为按注册表本地路径读取目标仓当前 `AGENTS.md`，不建固定基线能力缓存。L1 至 L4 路由不因架构替换而取消。 |
 | [#6](https://github.com/nantas/discord-bot/issues/6) | 首个真实仓和第二个测试仓的纯配置接入目标保留。现行矩阵和 Dispatch Envelope 不是目标架构。端到端验收改到 W6，不把旧接入清单原样当作完成标准。 |
 | [#49](https://github.com/nantas/discord-bot/issues/49) | 跨仓人工双往返的研究样本。Leader 人审门禁是产品化候选，不是 #49 的已验收范围。W3 不把该研究样本写成回归神谕。 |
-| [#76](https://github.com/nantas/discord-bot/issues/76) | 使用非 worker 的对等 root Lead 做联调，不能用 `hc_subagent`。它与运行时单写者 Lead 分开记录。F2 已裁定标准路径是 Pi Durable `Work Child Conversation`。对等会话只走显式的 `collaborate_local`。 |
+| [#76](https://github.com/nantas/discord-bot/issues/76) | 使用非 worker 的对等 root Lead 做联调，不能用 `hc_subagent`。它与运行时单写者 Lead 分开记录。F2 已裁定标准路径是 Pi Durable `Work Child Conversation`；Issue #119 已把执行面改为本机 Herdr 全能力原生 Pi，控制面仍由 `Work Anchor` 持有。对等会话只走显式的 `collaborate_local`。 |
+| [#119](https://github.com/nantas/discord-bot/issues/119) | 配置目录约定发现、注册表 `"bot"` 开关与 Herdr 全能力派发的架构修订。已裁定，实施切片见 [Issue #119 架构修订与实施切片](#issue-119-架构修订与实施切片)。 |
 
 ## v1 已完成基线（历史归档）
 

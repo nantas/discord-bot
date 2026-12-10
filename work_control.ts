@@ -195,22 +195,26 @@ export async function stopWorkControl(
     ctx: Context;
   },
 ): Promise<StopOutcome> {
-  return deps.locks.withWorkLock(input.workId, async () => {
+  const locked = await deps.locks.withWorkLock(input.workId, async () => {
     const existing = deps.store.getWorkIndex(input.workId);
-    if (!existing) return { outcome: "not_found" };
+    if (!existing) return { early: { outcome: "not_found" } as StopOutcome };
     if (existing.disposition !== null) {
       if (existing.disposition === input.disposition) {
         return {
-          outcome: "already_terminal",
-          disposition: existing.disposition,
-          already: true,
-          localHandlesReaped: false,
-          recoveryApprovalsCreated: 0,
+          early: {
+            outcome: "already_terminal",
+            disposition: existing.disposition,
+            already: true,
+            localHandlesReaped: false,
+            recoveryApprovalsCreated: 0,
+          } as StopOutcome,
         };
       }
       return {
-        outcome: "disposition_conflict",
-        disposition: existing.disposition,
+        early: {
+          outcome: "disposition_conflict",
+          disposition: existing.disposition,
+        } as StopOutcome,
       };
     }
 
@@ -220,31 +224,39 @@ export async function stopWorkControl(
       .map((effect) => effect.effectId);
 
     // P3 frozen invariant: commit terminal disposition in WorkIndex BEFORE calling conv.abort(ctx).
+    // Release the work lock before aborting the conversation so in-flight afterRun hooks cannot deadlock.
     const updated = deps.store.setWorkDisposition(input.workId, input.disposition);
-    await deps.abortConversation(updated.childConversationId, input.ctx);
+    return { updated, unknownEffectIds };
+  });
 
-    if (input.disposition === "stopped") {
-      await deps.onQueueCleanup?.(updated, input.reason);
-    }
+  if ("early" in locked && locked.early) {
+    return locked.early;
+  }
 
-    if (unknownEffectIds.length > 0) {
-      return {
-        outcome: "reconcile_required",
-        disposition: input.disposition,
-        unknownEffectIds,
-        localHandlesReaped: false,
-        recoveryApprovalsCreated: 0,
-      };
-    }
+  const { updated, unknownEffectIds } = locked;
+  await deps.abortConversation(updated.childConversationId, input.ctx);
 
+  if (input.disposition === "stopped") {
+    await deps.onQueueCleanup?.(updated, input.reason);
+  }
+
+  if (unknownEffectIds.length > 0) {
     return {
-      outcome: "committed_terminal",
+      outcome: "reconcile_required",
       disposition: input.disposition,
-      already: false,
+      unknownEffectIds,
       localHandlesReaped: false,
       recoveryApprovalsCreated: 0,
     };
-  });
+  }
+
+  return {
+    outcome: "committed_terminal",
+    disposition: input.disposition,
+    already: false,
+    localHandlesReaped: false,
+    recoveryApprovalsCreated: 0,
+  };
 }
 
 export type ReconcileResult =

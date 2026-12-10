@@ -161,6 +161,50 @@ test("invalid registries, missing admission, and channel exclusion are rejected"
   }
 });
 
+test("unrelated dead or non-directory registry entries are skipped while missing requested repo fails", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "repo-context-dead-"));
+  try {
+    const repo = join(scratch, "alpha");
+    const notADir = join(scratch, "regular-file");
+    const deadRepo = join(scratch, "does-not-exist");
+    mkdirSync(repo);
+    writeFileSync(join(repo, "AGENTS.md"), "alpha ok\n");
+    writeFileSync(notADir, "not a directory\n");
+    const registry = writeRegistry(scratch, {
+      alpha: repo,
+      "secret-alias-dead": deadRepo,
+      "secret-alias-file": notADir,
+    });
+    const warnings: string[] = [];
+    const read = readRepoInstructionContext({
+      repository: "fixture/alpha",
+      allowedRepos: ["fixture/alpha"],
+      config: workflow(repo),
+      registryPath: registry,
+      onWarning: (msg) => warnings.push(msg),
+    });
+    assert.equal(read.agentsText, "alpha ok\n");
+    assert.equal(warnings.length, 2);
+    assert.ok(warnings.some((w) => w.includes("#2") && w.includes("missing_or_unreadable")));
+    assert.ok(warnings.some((w) => w.includes("#3") && w.includes("not_a_directory")));
+    for (const w of warnings) {
+      assert.equal(w.includes("secret-alias"), false);
+      assert.equal(w.includes(deadRepo), false);
+      assert.equal(w.includes(notADir), false);
+    }
+
+    assert.throws(() => readRepoInstructionContext({
+      repository: "fixture/alpha",
+      allowedRepos: ["fixture/alpha"],
+      config: workflow(deadRepo),
+      registryPath: registry,
+      onWarning: () => {},
+    }), /registry_path_mismatch/);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
 test("a second repository completes a gate roundtrip from its own instruction file", () => {
   const scratch = mkdtempSync(join(tmpdir(), "repo-context-beta-"));
   try {

@@ -3,9 +3,35 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { MemoryStorage } from "@earendil-works/pi-durable/storage/memory";
+import { DurableStore } from "./durable_store.ts";
+import { EventStore } from "./event_store.ts";
 import { readRepoInstructionContext } from "./repo_context.ts";
-import { canonicalSelfOpsPath, classifyDiscordInteractionFailure, dispatchHumanGateButton, instructionWorkflows, isDiscordHumanGateActorAuthorized, type RepairEvidence, collectSelfOpsDiagnostics, evaluateRepairPrGuard, mergeGateId, redactSelfOpsText,
-  redactSelfOpsValue, requiredVerificationLevels, selfOpsLeak, validateRolloutTarget } from "./self_ops.ts";
+import { openSemanticToolHost } from "./semantic_tool_host.ts";
+import {
+  canonicalSelfOpsPath,
+  classifyDiscordInteractionFailure,
+  collectSelfOpsDiagnostics,
+  createDiscordWorkResultPort,
+  createV2HealthCheckPort,
+  createV2HerdrInventoryPort,
+  createV2WorktreeLister,
+  dispatchHumanGateButton,
+  evaluateRepairPrGuard,
+  instructionWorkflows,
+  isDiscordHumanGateActorAuthorized,
+  mergeGateId,
+  redactSelfOpsText,
+  redactSelfOpsValue,
+  requiredVerificationLevels,
+  selfOpsLeak,
+  validateRolloutTarget,
+  type RepairEvidence,
+} from "./self_ops.ts";
 
 const token = "ghp_syntheticNeverDisclose";
 const sha = "b".repeat(40);
@@ -296,4 +322,263 @@ test("Discord gate buttons authorize only discordUserIds of the workflow's appro
   }), false);
   assert.equal(replies.length, before);
   assert.equal(isDiscordHumanGateActorAuthorized(config, { repository: "fixture/v2" }, { customId: "x", user: { id: "93", bot: false }, guildId: "91" }), true);
+});
+
+test("v2 production inspect ports return release health, local Herdr terminals, and active worktrees", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "w5-inspect-ports-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test-consumer");
+  t.after(() => eventStore.close());
+  const store = new DurableStore(eventStore, { leaseMs: 60_000, maxConcurrent: 2 });
+
+  const wtPath = join(dir, "repo-wt");
+  mkdirSync(wtPath, { recursive: true });
+  store.registerWorkIndex({
+    workId: "work-active",
+    repository: "owner/repo",
+    target: "issue#1",
+    anchorTaskId: "t-1",
+    childConversationId: "101",
+    discordScopeId: "channel:555",
+  });
+  store.registerWorkIndex({
+    workId: "work-stopped",
+    repository: "owner/repo",
+    target: "issue#2",
+    anchorTaskId: "t-2",
+    childConversationId: "102",
+    discordScopeId: "channel:555",
+    disposition: "stopped",
+  });
+
+  const models = createModels();
+  models.setProvider(fauxProvider({ models: [{ id: "m" }] }).provider);
+  const registry = createRegistry();
+  let harness!: Harness;
+  const host = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: { provider: "faux", modelId: "m" }, child: { provider: "faux", modelId: "m" } },
+    serviceIdentity: { actorId: "bot[bot]", githubApp: "app" },
+    github: { read: { async readObject() { return {}; } }, write: { async write() { return "unused"; } } },
+    worktrees: {
+      async ensure() { return { path: wtPath }; },
+      list: createV2WorktreeLister({ store, worktreeFor: () => ({ path: wtPath }) }),
+    },
+    registryContext: async (repository) => ({ repository, localPath: wtPath, agentsPath: "AGENTS.md", promptPaths: [] }),
+    presentGate: async () => {},
+    revalidateApplyChange: async () => ({ ok: true }),
+    healthCheck: createV2HealthCheckPort({
+      store,
+      startedAt: 1_700_000_000_000,
+      now: () => 1_700_000_010_000,
+      pid: 4242,
+      readRelease: () => ({
+        mode: "dist",
+        releaseId: "abc1234-r1",
+        sha: "a".repeat(40),
+        shortSha: "a".repeat(7),
+        builtAt: "2026-12-09T00:00:00Z",
+        sourceRef: "main",
+        lockfileSha256: "b".repeat(64),
+      }),
+    }),
+    herdrInventory: createV2HerdrInventoryPort(async (args) => {
+      assert.deepEqual(args, ["ls", "--all", "--json"]);
+      return JSON.stringify({
+        terminals: [
+          { address: "t1abc", state: "live", cwd: wtPath, name: "work-active" },
+          { address: "t2xyz", state: "live", cwd: "/tmp/unrelated", name: "unrelated" },
+        ],
+        hidden_finished: 0,
+      });
+    }),
+  });
+  registry.install(host.scopeExtension());
+  harness = await Harness.open(new MemoryStorage(), { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  harness.resume();
+  t.after(async () => { await harness.close(BACKGROUND_CONTEXT).catch(() => {}); });
+
+  const inspectTool = host.scopeTools("channel:555").find((tool) => tool.name === "inspect")!;
+  const fakeApi = {
+    conversationId: 1 as never,
+    taskId: "t-inspect" as never,
+    callId: "c-inspect",
+    toolName: "inspect",
+    readSignal: async () => null,
+    commit: async (fn: (tx: never) => Promise<unknown>) => fn({} as never),
+    conversation: async () => null,
+    executeTool: async () => ({ content: [] }),
+  } as never;
+
+  const healthRes = await inspectTool.execute({ query: "health" }, fakeApi, BACKGROUND_CONTEXT);
+  const health = JSON.parse((healthRes.output![0] as { text: string }).text);
+  assert.deepEqual(health, {
+    status: "ok",
+    timestamp: 1_700_000_010_000,
+    pid: 4242,
+    startedAt: 1_700_000_000_000,
+    runtime: {
+      mode: "dist",
+      releaseId: "abc1234-r1",
+      sha: "a".repeat(40),
+      shortSha: "a".repeat(7),
+      builtAt: "2026-12-09T00:00:00Z",
+      sourceRef: "main",
+    },
+    activeWorks: 1,
+  });
+
+  const termRes = await inspectTool.execute({ query: "terminals" }, fakeApi, BACKGROUND_CONTEXT);
+  const terms = JSON.parse((termRes.output![0] as { text: string }).text);
+  assert.equal(terms.terminals.length, 1);
+  assert.equal(terms.terminals[0].address, "t1abc");
+
+  const wtRes = await inspectTool.execute({ query: "worktrees" }, fakeApi, BACKGROUND_CONTEXT);
+  const wts = JSON.parse((wtRes.output![0] as { text: string }).text);
+  assert.deepEqual(wts.worktrees, [{ repository: "owner/repo", path: wtPath, workId: "work-active" }]);
+
+  // Missing/failing hc binary gracefully returns "unknown"
+  const brokenInventory = createV2HerdrInventoryPort(async () => { throw new Error("ENOENT"); });
+  assert.equal(await brokenInventory(), "unknown");
+});
+
+test("createDiscordWorkResultPort posts with enforce_nonce, redacts secrets, and reconciles by marker", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "w5-result-port-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test-consumer");
+  t.after(() => eventStore.close());
+  const store = new DurableStore(eventStore, { leaseMs: 60_000, maxConcurrent: 2 });
+
+  const work = store.registerWorkIndex({
+    workId: "w-push-1",
+    repository: "owner/repo",
+    target: "issue#7",
+    anchorTaskId: "t-7",
+    childConversationId: "201",
+    discordScopeId: "channel:777",
+  });
+
+  const posted: Array<{ channelId: string; body: { content: string; nonce: string; enforce_nonce: true } }> = [];
+  const port = createDiscordWorkResultPort({
+    store,
+    secrets: () => ["super-secret-token"],
+    async postMessage(channelId, body) {
+      posted.push({ channelId, body });
+      return `msg-${posted.length}`;
+    },
+    async findMessage(channelId, marker) {
+      assert.equal(channelId, "777");
+      const match = posted.find((p) => p.channelId === channelId && p.body.content.endsWith(marker));
+      return match ? "msg-1" : undefined;
+    },
+  });
+
+  const effectId = "e".repeat(64);
+  const endMarker = `r:${"e".repeat(16)}:end`;
+  const receipt = await port.onReportWorkResult({
+    work,
+    effectId,
+    summary: `Done with super-secret-token at ${home}/secret/file`,
+  });
+  assert.equal(receipt, "msg-1");
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].body.enforce_nonce, true);
+  assert.equal(posted[0].body.nonce, endMarker);
+  assert.ok(!posted[0].body.content.includes("super-secret-token"));
+  assert.ok(posted[0].body.content.endsWith(`-# ${endMarker}`));
+
+  const found = await port.reconcileWorkResult({
+    effectId,
+    workId: work.workId,
+    intent: "result_report",
+    canonicalPayloadSummary: "{}",
+    approvalRef: null,
+    remoteReceipt: null,
+    settlement: "unknown",
+  });
+  assert.deepEqual(found, { status: "found", remoteReceipt: "msg-1" });
+
+  const missing = await port.reconcileWorkResult({
+    effectId: "f".repeat(64),
+    workId: work.workId,
+    intent: "result_report",
+    canonicalPayloadSummary: "{}",
+    approvalRef: null,
+    remoteReceipt: null,
+    settlement: "unknown",
+  });
+  assert.deepEqual(missing, { status: "absent" });
+
+  // Regression 1: secrets() returning undefined must fail closed to [REDACTED]
+  const redactedPosts: string[] = [];
+  const failClosedPort = createDiscordWorkResultPort({
+    store,
+    secrets: () => undefined,
+    async postMessage(_channelId, body) {
+      redactedPosts.push(body.content);
+      return "msg-redacted";
+    },
+    async findMessage() {
+      return undefined;
+    },
+  });
+  await failClosedPort.onReportWorkResult({
+    work,
+    effectId: "a".repeat(64),
+    summary: "Sensitive plaintext that must never leak",
+  });
+  assert.equal(redactedPosts.length, 1);
+  assert.ok(!redactedPosts[0].includes("Sensitive plaintext"));
+  assert.ok(redactedPosts[0].startsWith("[REDACTED]\n-# "));
+
+  // Regression 2: multi-segment send where segment 2 fails must reconcile as unknown (not receipt), and replay must not re-send segment 1
+  const multiPosted: Array<{ content: string; nonce: string }> = [];
+  let failSecond = true;
+  const multiPort = createDiscordWorkResultPort({
+    store,
+    secrets: () => [],
+    async postMessage(_channelId, body) {
+      if (multiPosted.length === 1 && failSecond) {
+        throw new Error("discord_500_on_second_segment");
+      }
+      multiPosted.push({ content: body.content, nonce: body.nonce });
+      return `multi-${multiPosted.length}`;
+    },
+    async findMessage(_channelId, marker) {
+      const idx = multiPosted.findIndex((p) => p.content.endsWith(marker));
+      return idx >= 0 ? `multi-${idx + 1}` : undefined;
+    },
+  });
+  const longSummary = `${"alpha ".repeat(200)}\n\n${"beta ".repeat(200)}`;
+  const multiEffectId = "b".repeat(64);
+  await assert.rejects(() => multiPort.onReportWorkResult({ work, effectId: multiEffectId, summary: longSummary }), /discord_500_on_second_segment/);
+  assert.equal(multiPosted.length, 1);
+  const partialReconcile = await multiPort.reconcileWorkResult({
+    effectId: multiEffectId,
+    workId: work.workId,
+    intent: "result_report",
+    canonicalPayloadSummary: "{}",
+    approvalRef: null,
+    remoteReceipt: null,
+    settlement: "unknown",
+  });
+  assert.deepEqual(partialReconcile, { status: "absent" });
+
+  // Retry succeeds and sends only segment 2 without duplicating segment 1
+  failSecond = false;
+  const completedReceipt = await multiPort.onReportWorkResult({ work, effectId: multiEffectId, summary: longSummary });
+  assert.equal(completedReceipt, "multi-2");
+  assert.equal(multiPosted.length, 2);
+  assert.ok(multiPosted[1].content.endsWith(`-# r:${"b".repeat(16)}:end`));
+  const completedReconcile = await multiPort.reconcileWorkResult({
+    effectId: multiEffectId,
+    workId: work.workId,
+    intent: "result_report",
+    canonicalPayloadSummary: "{}",
+    approvalRef: null,
+    remoteReceipt: null,
+    settlement: "unknown",
+  });
+  assert.deepEqual(completedReconcile, { status: "found", remoteReceipt: "multi-2" });
 });
