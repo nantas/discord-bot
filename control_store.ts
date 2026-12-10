@@ -45,6 +45,9 @@ export interface PendingResume {
   receiptHash: string | null;
 }
 
+export type GateDecision = "approved" | "rejected";
+export type GateOption = string | { label: string; decision: GateDecision };
+
 export interface GateRecord {
   gateId: string;
   workId: string;
@@ -56,7 +59,7 @@ export interface GateRecord {
   redactedPayload: string;
   payloadHash: string;
   contextRef: string | null;
-  options: readonly string[] | null;
+  options: readonly GateOption[] | null;
   status: GateStatus;
   decidedBy: string | null;
   decisionNote: string | null;
@@ -528,7 +531,7 @@ export class ControlStore {
       gateId: String(row.gate_id), workId: String(row.work_id), channelId: String(row.channel_id),
       messageId: row.message_id === null ? null : String(row.message_id), kind: String(row.kind), title: String(row.title),
       redactedPayload: String(row.redacted_payload), payloadHash: String(row.payload_hash), contextRef: row.context_ref === null ? null : String(row.context_ref),
-      options: row.options_json === null ? null : JSON.parse(String(row.options_json)) as string[],
+      options: row.options_json === null ? null : JSON.parse(String(row.options_json)) as GateOption[],
       status: String(row.status) as GateStatus, decidedBy: row.decided_by === null ? null : String(row.decided_by),
       decisionNote: row.decision_note === null ? null : String(row.decision_note), decisionOption: row.decision_option === null ? null : String(row.decision_option),
       expiresAt: row.expires_at === null ? null : String(row.expires_at),
@@ -538,14 +541,16 @@ export class ControlStore {
 
   /** Persists only redacted text. The hash covers the redacted form so replays compare what was stored. */
   openGate(input: { workId: string; channelId: string; messageId?: string | null; kind: string; title: string; payload: unknown;
-    contextRef?: string | null; ttlSeconds?: number | null; options?: readonly string[] }): GateRecord {
+    contextRef?: string | null; ttlSeconds?: number | null; options?: readonly GateOption[] }): GateRecord {
     if (!input.title.trim()) throw new Error("gate_title_required");
     const secrets = this.knownSecrets();
     const title = redactOutbound(input.title, secrets);
     const redactedPayload = typeof input.payload === "string" ? redactOutbound(input.payload, secrets) : JSON.stringify(redactObject(input.payload, secrets));
     let hashedPayload: unknown = redactedPayload;
     try { hashedPayload = JSON.parse(redactedPayload); } catch { /* Opaque text is hashed as-is. */ }
-    const options = input.options?.map(option => redactOutbound(option, secrets).replace(/\s+/g, " ").trim());
+    const redactLabel = (label: string) => redactOutbound(label, secrets).replace(/\s+/g, " ").trim();
+    const options = input.options?.map(option => typeof option === "string"
+      ? redactLabel(option) : { label: redactLabel(option.label), decision: option.decision });
     const payloadHash = sha256(canonicalJson({ kind: input.kind, title, payload: hashedPayload, ...(options && { options }) }));
     const now = this.timestamp();
     const expiresAt = input.ttlSeconds ? new Date(this.now() + input.ttlSeconds * 1000).toISOString() : null;
@@ -575,8 +580,8 @@ export class ControlStore {
   }
 
   updateGateMessage(gateId: string, messageId: string): GateRecord {
-    const result = this.db.prepare("UPDATE gates SET message_id = ? WHERE gate_id = ? AND status = 'open'").run(messageId, gateId);
-    if (!result.changes) throw new Error("gate_not_open");
+    const result = this.db.prepare("UPDATE gates SET message_id = ? WHERE gate_id = ?").run(messageId, gateId);
+    if (!result.changes) throw new Error("gate_not_found");
     return this.getGate(gateId)!;
   }
 

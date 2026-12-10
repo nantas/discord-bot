@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { defineTool, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
-import { type ControlStore, type GateRecord, type WorkRecord } from "./control_store.ts";
+import { type ControlStore, type GateDecision, type GateOption, type GateRecord, type WorkRecord } from "./control_store.ts";
 import type { GateOpenedEvent, HerdrExecutor, WorkUpdateEvent } from "./herdr_executor.ts";
 import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
 import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
@@ -43,9 +43,9 @@ export interface ControlPlaneDeps {
 
 const workLabels: Record<WorkRecord["status"], string> = { running: "运行中", blocked: "等待确认", done: "已完成", stopped: "已停止",
   handed_off: "已移交人工", failed: "失败" };
-// Only an affirmative selection grants approval. A negative qualifier overrides an affirmative word.
-const affirmative = /^(?:yes|approve|accept|allow|confirm|continue|proceed|ship|go ahead)\b|^(?:是|批准|通过|同意|确认|继续|确认部署|继续执行)[\s。！!]*$/iu;
-const rejection = /\b(?:no|not|deny|reject|cancel|abort|hold|decline|refuse|block|pause|stop|defer)\b|否|拒绝|取消|不通过|不批准|不同意|停止|不要|暂缓|暂停|稍后|保留/u;
+// A legacy string can approve only if the entire label is a recognized affirmation.
+const affirmativeLabels = new Set(["approve", "approved", "yes", "confirm", "allow", "proceed", "deploy", "merge", "ok", "accept", "go ahead",
+  "是", "同意", "批准", "通过", "确认", "确认部署"]);
 const eventConsumer = "github-events";
 const deployTtlSeconds = 5 * 60;
 
@@ -56,8 +56,8 @@ function oneLine(value: unknown, limit: number): string {
   return typeof value === "string" ? clip(value.replace(/\s+/g, " ").trim(), limit) : "";
 }
 
-function gateOptions(gate: GateRecord): string[] {
-  if (gate.options?.length) return [...gate.options];
+function gateOptions(gate: GateRecord): readonly GateOption[] {
+  if (gate.options?.length) return gate.options;
   try {
     const payload = JSON.parse(gate.redactedPayload) as { options?: unknown } | null;
     if (payload && Array.isArray(payload.options) && payload.options.length && payload.options.every(option => typeof option === "string" && option.trim())) {
@@ -65,6 +65,14 @@ function gateOptions(gate: GateRecord): string[] {
     }
   } catch { /* Opaque text has the default options. */ }
   return ["approve", "reject"];
+}
+
+const optionLabel = (option: GateOption) => typeof option === "string" ? option : option.label;
+const listOptions = (options: readonly GateOption[]) => options.map((option, index) => `${index + 1}=${optionLabel(option)}`).join(" / ");
+
+function optionDecision(option: GateOption): GateDecision {
+  if (typeof option !== "string") return option.decision === "approved" ? "approved" : "rejected";
+  return affirmativeLabels.has(option.toLowerCase().replace(/[.!。！]+$/, "").trim()) ? "approved" : "rejected";
 }
 
 function activeWorker(work: WorkRecord | undefined): boolean {
@@ -246,7 +254,7 @@ export class ControlPlane {
       case "gates": {
         const gates = store.listOpenGates();
         if (!gates.length) return this.out("没有待确认事项。");
-        return this.out(gates.map(gate => `• \`${gate.gateId}\` 工作 ${gate.workId} · ${oneLine(gate.title, 120)}\n  选项：${gateOptions(gate).map((option, index) => `${index + 1}=${option}`).join(" / ")}` +
+        return this.out(gates.map(gate => `• \`${gate.gateId}\` 工作 ${gate.workId} · ${oneLine(gate.title, 120)}\n  选项：${listOptions(gateOptions(gate))}` +
           `\n  ${oneLine(gate.redactedPayload, 200)}`).join("\n"));
       }
       case "frictions": {
@@ -274,7 +282,7 @@ export class ControlPlane {
         const gate = head ? store.getGate(head) : undefined;
         const choices = rest.join(" ");
         const normalized = choices.toLowerCase();
-        const label = gate && gateOptions(gate).sort((a, b) => b.length - a.length).find(option =>
+        const label = gate && gateOptions(gate).map(optionLabel).sort((a, b) => b.length - a.length).find(option =>
           normalized === option.toLowerCase() || normalized.startsWith(`${option.toLowerCase()} `));
         return this.decideGate(head ?? "", label || rest[0] || "", label ? choices.slice(label.length).trim() : rest.slice(1).join(" "), actor.userId);
       }
@@ -316,7 +324,7 @@ export class ControlPlane {
   private gateCard(gate: GateRecord): string {
     const options = gateOptions(gate);
     return this.out([`**需要确认：${gate.title}**`, `工作 \`${gate.workId}\` · 类型 ${gate.kind} · 校验 \`${gate.payloadHash.slice(0, 16)}\``,
-      clip(gate.redactedPayload, 700), `选项：${options.map((option, index) => `${index + 1}=${option}`).join(" / ")}`,
+      clip(gate.redactedPayload, 700), `选项：${listOptions(options)}`,
       `点击按钮，或回复 \`/gate ${gate.gateId} <序号|选项> [说明]\``].join("\n"));
   }
 
@@ -325,7 +333,7 @@ export class ControlPlane {
     const options = gateOptions(gate);
     const card = this.gateCard(gate);
     const messageId = await this.safe(() => this.deps.discord.send(gate.channelId, card,
-      { buttons: options.slice(0, 5).map((label, index) => ({ label: oneLine(label, 80) || String(index + 1), customId: this.gateButtonId(gate.gateId, index) })),
+      { buttons: options.slice(0, 5).map((label, index) => ({ label: oneLine(optionLabel(label), 80) || String(index + 1), customId: this.gateButtonId(gate.gateId, index) })),
         nonce: this.nonce(card) }), "") as string;
     if (messageId) this.store.updateGateMessage(gate.gateId, messageId);
     await this.remember(work.channelId, `[控制面观察] 工作 ${work.workId} 进入等待确认：${oneLine(gate.title, 200)}（确认 ${gate.gateId}）`);
@@ -348,9 +356,10 @@ export class ControlPlane {
     if (gate.kind === "self_deploy") return this.out("部署确认请在部署确认卡上点击按钮处理。");
     const options = gateOptions(gate);
     const selection = option.trim().toLowerCase();
-    const label = /^[1-9]\d*$/.test(selection) ? options[Number(selection) - 1] : options.find(item => item.toLowerCase() === selection);
-    if (!label) return this.out(`选项无效。可用：${options.map((item, index) => `${index + 1}=${item}`).join(" / ")}`);
-    const decision = affirmative.test(label) && !rejection.test(label.toLowerCase()) ? "approved" : "rejected";
+    const selected = /^[1-9]\d*$/.test(selection) ? options[Number(selection) - 1] : options.find(item => optionLabel(item).toLowerCase() === selection);
+    if (!selected) return this.out(`选项无效。可用：${listOptions(options)}`);
+    const label = optionLabel(selected);
+    const decision = optionDecision(selected);
     let replay = false;
     try {
       ({ replay } = await this.store.withWorkLock(gate.workId, async () => {
@@ -479,7 +488,7 @@ export class ControlPlane {
           title: `合入 #${event.number} 后部署确认`, contextRef: `deploy:${offer.gateId}`,
           payload: { pullRequest: event.number, headSha: event.headSha, targetSha: offer.targetSha, deployGateId: offer.gateId, nonce: offer.nonce } }).gateId;
       }
-      if (offer.messageId && store.getGate(ledgerGateId!)?.status === "open") store.updateGateMessage(ledgerGateId!, offer.messageId);
+      if (offer.messageId) store.updateGateMessage(ledgerGateId!, offer.messageId);
       store.setRuntimeMeta(key, { externalGateId: offer.gateId, ledgerGateId: ledgerGateId!, sent: offer.sent } satisfies OfferRecord);
     });
     const offered = await deploy.postMerge({ repository: event.repository, number: event.number, headSha: event.headSha,

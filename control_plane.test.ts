@@ -21,7 +21,8 @@ const repo = { repository: "owner/project", repoRoot: "/example/project", baseBr
 function fixture(context: TestContext) {
   const stateDir = mkdtempSync(join(tmpdir(), "control-plane-"));
   context.after(() => rmSync(stateDir, { recursive: true, force: true }));
-  const store = new ControlStore(stateDir, { knownSecrets: () => [secret] });
+  let clock = Date.parse("2026-01-01T00:00:00Z");
+  const store = new ControlStore(stateDir, { knownSecrets: () => [secret], now: () => clock });
   context.after(() => store.close());
   const registryPath = join(stateDir, "repo_registry.json");
   const state = { reloads: 0, approverGroup: "ops", repos: new Map([[repo.repository, repo as (typeof repo | typeof self)]]) };
@@ -31,7 +32,7 @@ function fixture(context: TestContext) {
   const policy = { current, isDiscordApprover: (userId: string, group?: string) => userId === approver && (!group || group === state.approverGroup), isGithubApprover: (userId: string) => userId === "7",
     resolveRepoForChannel: () => repo, reload: async () => { state.reloads++; return { ok: true, reloadedAt: "2026-01-02T00:00:00.000Z", policy: current() }; },
     knownSecrets: () => [secret] } as unknown as PolicyProvider;
-  const faults = { discord: false, deployAck: false, workerOutcome: "sent" as "sent" | "failed" | "not_found" | "ignored_terminal" };
+  const faults = { discord: false, deployAck: false, expireDeployGate: false, workerOutcome: "sent" as "sent" | "failed" | "not_found" | "ignored_terminal" };
   const calls = { executor: [] as string[], sends: [] as { channelId: string; content: string; options?: unknown }[], memory: [] as string[] };
   const work = (workId: string) => store.getWork(workId);
   const executor = {
@@ -61,6 +62,10 @@ function fixture(context: TestContext) {
     calls.executor.push(`deploy ${pr.number} ${pr.headSha}`);
     deployPosted = true;
     if (faults.deployAck) throw new Error("fixture crash after Discord ack");
+    if (faults.expireDeployGate) {
+      clock += 5 * 60_000;
+      store.listOpenGates();
+    }
     journal({ ...offer, sent: true, messageId: "deploy-fixture-msg" });
     return { offered: true, id: "1", gateId: "g", targetSha: pr.headSha }; } };
   const plane = new ControlPlane({ store, policy, executor, discord, memory: () => memory, deploy,
@@ -270,13 +275,19 @@ test("repo-scoped commands, gate buttons and tools follow the repository approva
 });
 
 
-test("No on a Yes/No approval rejects and records gate friction", async context => {
+test("approval strings fail closed and custom wording requires explicit semantics", async context => {
   const f = fixture(context);
   const work = f.store.createWork({ workId: "w_yes_no", repo: repo.repository, channelId: "900", objective: "Decide" });
-  const gate = f.store.openGate({ workId: work.workId, channelId: "900", kind: "approval", title: "Continue?", payload: "fixture", options: ["Yes", "No"] });
-  assert.match(await f.plane.command("gate", `${gate.gateId} nO`, actor), /已拒绝：No/);
-  assert.equal(f.store.getGate(gate.gateId)?.status, "rejected");
-  assert.equal(f.store.listFrictions({ kind: "gate_rejected", workId: work.workId }).length, 1);
+  for (const [option, expected] of [
+    ["Continue monitoring; don't deploy", "rejected"], ["No", "rejected"], ["Okay for discussion", "rejected"],
+    ["Approve", "approved"], ["Yes", "approved"], ["确认", "approved"], ["确认后不要部署", "rejected"],
+    [{ label: "Use plan B", decision: "approved" }, "approved"], [{ label: "Start a new review", decision: "rejected" }, "rejected"],
+  ] as const) {
+    const gate = f.store.openGate({ workId: work.workId, channelId: "900", kind: "approval", title: "Continue?", payload: "fixture", options: [option] });
+    await f.plane.command("gate", `${gate.gateId} 1`, actor);
+    assert.equal(f.store.getGate(gate.gateId)?.status, expected, JSON.stringify(option));
+  }
+  assert.equal(f.store.listFrictions({ kind: "gate_rejected", workId: work.workId }).length, 5);
 });
 
 test("a failed worker delivery retries, and permanent skips are never journaled as delivered", async context => {
@@ -324,4 +335,20 @@ test("a posted deployment card is journaled before posting and settles an alread
   assert.deepEqual(f.store.listFrictions(), []);
   assert.equal(f.calls.executor.length, 1);
   assert.ok(f.store.getEventCursor("github-events", `${self.repository}:PullRequestEvent:rev2-crash`));
+});
+
+
+test("a Discord deployment acknowledgment updates an expired gate without reopening it", async context => {
+  const f = fixture(context);
+  f.state.repos.set(self.repository, self);
+  f.faults.expireDeployGate = true;
+  const merged: GitHubEvent = { id: "rev3-expiry", repository: self.repository, type: "PullRequestEvent", action: "closed", merged: true,
+    number: 8, url: "https://github.com/owner/discord-bot/pull/8", mergedById: "7", headSha: "d".repeat(40), baseBranch: "main" };
+  await f.plane.onGitHubEvent(merged);
+  const record = f.store.db.prepare("SELECT status, message_id, decided_at, expires_at FROM gates WHERE kind = 'self_deploy'").get();
+  assert.equal(record?.status, "expired");
+  assert.equal(record?.message_id, "deploy-fixture-msg");
+  assert.equal(record?.expires_at, "2026-01-01T00:05:00.000Z");
+  assert.equal(record?.decided_at, record?.expires_at);
+  assert.deepEqual(f.store.listOpenGates(), []);
 });

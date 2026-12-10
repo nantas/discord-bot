@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { ControlStore, FrictionKind, GateRecord, PendingResume, WorkRecord, WorkStatus } from "./control_store.ts";
+import type { ControlStore, FrictionKind, GateOption, GateRecord, PendingResume, WorkRecord, WorkStatus } from "./control_store.ts";
 import { herdrTerminalName, isLocalTerminalAddress, listLocalHerdrInventory, type LocalInventoryResult, type LocalTerminal, type LocalTerminalAddress } from "./herdr_inventory.ts";
 import { gitWorktrees, type WorktreeCleanupResult } from "./durable_worktree.ts";
 import type { PolicyProvider, RepoPolicy } from "./policy_provider.ts";
@@ -44,7 +44,7 @@ export interface WorkReceiptGate {
   kind: string;
   title: string;
   payload: string | Record<string, unknown>;
-  options?: readonly string[];
+  options?: readonly GateOption[];
 }
 
 /** The only completion contract. The Bot never infers an outcome from a transcript when this file is absent. */
@@ -95,9 +95,13 @@ export function validateReceiptGate(value: unknown): ReceiptGateCheck {
     if (value.payload.length > receiptLimits.payload) return { ok: false, error: "receipt_invalid_gate_payload" };
   } else if (!isPlainObject(value.payload) || JSON.stringify(value.payload).length > receiptLimits.payload) return { ok: false, error: "receipt_invalid_gate_payload" };
   if (value.options !== undefined && (!Array.isArray(value.options) || value.options.length > receiptLimits.options ||
-    !value.options.every(option => typeof option === "string" && option.trim() && option.length <= 100))) return { ok: false, error: "receipt_invalid_gate_options" };
+    !value.options.every(option => {
+      const label = typeof option === "string" ? option : isPlainObject(option) && option.label;
+      return typeof label === "string" && label.trim() && label.length <= 100 &&
+        (typeof option === "string" || (option.decision === "approved" || option.decision === "rejected"));
+    }))) return { ok: false, error: "receipt_invalid_gate_options" };
   return { ok: true, gate: { kind: value.kind, title: value.title, payload: value.payload as WorkReceiptGate["payload"],
-    ...(value.options === undefined ? {} : { options: [...value.options as string[]] }) } };
+    ...(value.options === undefined ? {} : { options: [...value.options as GateOption[]] }) } };
 }
 
 /** What the worker is told at launch. Paths are local to the Bot host and never leave it. */
@@ -142,7 +146,8 @@ export function renderTask(input: { workId: string; objective: string; repo: str
     "",
     "- `completed`: the goal is achieved. Put a self-contained summary in `summary`.",
     "- `blocked`: you need a human decision. `gate` is REQUIRED: `kind` is a short lowercase identifier, `title` is one line,",
-    "  `payload` is the exact question or draft, `options` lists the allowed answers. Omit or malform `gate` and the Bot opens an alert gate instead.",
+    "  `payload` is the question or draft. Use simple option labels such as Approve and Reject, or specify custom options as objects with `label` and `decision` (`approved` or `rejected`).",
+    "  An omitted or malformed `gate` opens an alert gate.",
     "- `failed`: the goal cannot be achieved. Explain why in `summary`.",
     "- Write each receipt atomically (write a temp file in the same directory, then rename it over the target). After a gate decision, write a new receipt when the work next settles.",
     "",
@@ -462,7 +467,9 @@ export class HerdrExecutor {
     const workId = work.workId;
     const settleReplacement = async (): Promise<SendResult | undefined> => {
       const receipt = this.readReceipt(work);
-      if (!receipt || !pending.receiptHash || receipt.hash === pending.receiptHash) return;
+      if (!receipt) return;
+      // Terminal receipts settle the work even when a legacy gate has no fingerprint.
+      if (receipt.receipt.status === "blocked" && (!pending.receiptHash || receipt.hash === pending.receiptHash)) return;
       this.finishResume(workId, pending);
       const applied = await this.applyReceipt(work, receipt.receipt, receipt.hash);
       return applied.state === "done" || applied.state === "failed"
@@ -522,7 +529,7 @@ export class HerdrExecutor {
       const parsed = parseWorkReceipt(raw, work.workId);
       const hash = createHash("sha256").update(`${stat.dev}:${stat.ino}:${stat.mtimeMs}:`).update(raw).digest("hex");
       const consumed = this.store.getRuntimeMeta<{ hash: string | null }>(`consumed_receipt:${work.workId}`);
-      if (parsed.ok && hash !== consumed?.hash) return { receipt: parsed.receipt, hash };
+      if (parsed.ok && (parsed.receipt.status !== "blocked" || hash !== consumed?.hash)) return { receipt: parsed.receipt, hash };
     } catch (error) {
       if (!["ENOENT", "ELOOP", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
     } finally { if (file !== undefined) closeSync(file); }

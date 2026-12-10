@@ -450,13 +450,14 @@ test("vertical D: Watchdog redacts and deduplicates alerts and GitHub 403/429 de
 test("vertical: an approved gate survives failed delivery and restart, keeps custom options and resumes once", { timeout: 15_000 }, async context => {
   const f = await fixture(context);
   const work = await f.start("Preserve the pending decision");
-  const options = ["Ship the compatibility patch", "Hold for input", "Ship the alternative"];
+  const options = [{ label: "Ship the compatibility patch", decision: "approved" }, "Hold for input",
+    { label: "Ship the alternative", decision: "approved" }] as const;
   f.receipt(work, { status: "blocked", summary: "Need a decision", gate: { kind: "approval", title: "Custom gate", payload: "Custom payload", options } });
   await f.executor.pollActive();
   const [gate] = f.store.listOpenGates(work.workId);
   assert.deepEqual(gate?.options, options);
   const card = f.messages.find(message => message.options?.buttons?.length);
-  assert.deepEqual(card?.options?.buttons?.map(item => item.label), options);
+  assert.deepEqual(card?.options?.buttons?.map(item => item.label), options.map(item => typeof item === "string" ? item : item.label));
   assert.match(await f.command("gate", `${gate!.gateId} reejct`), /选项无效/);
   assert.match(await f.command("gate", `${gate!.gateId} approve`), /选项无效/);
   assert.equal(f.store.getGate(gate!.gateId)?.status, "open");
@@ -464,7 +465,7 @@ test("vertical: an approved gate survives failed delivery and restart, keeps cus
   f.faults.sendWorker = true;
   assert.match((await f.plane.onButton({ customId: card!.options!.buttons![0]!.customId, userId: actor, channelId: channel }))!, /回送待确认/);
   assert.equal(f.store.getGate(gate!.gateId)?.status, "approved");
-  assert.equal(f.store.getGate(gate!.gateId)?.decisionOption, options[0]);
+  assert.equal(f.store.getGate(gate!.gateId)?.decisionOption, options[0].label);
   assert.match(await f.command("gate", `${gate!.gateId} Ship the alternative`), /已被处理/);
   assert.equal(f.store.getWork(work.workId)?.status, "blocked");
   assert.equal(f.store.getPendingResume(work.workId)?.gateId, gate!.gateId);

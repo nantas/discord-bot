@@ -249,8 +249,10 @@ test("openGate redacts before persisting, hashes the redacted form and resolveGa
   expiring.updateGateMessage(kept.gateId, "msg-1");
   assert.equal(expiring.getGate(kept.gateId)?.messageId, "msg-1");
   assert.equal(expiring.supersedeOpenGates("w-2"), 1);
-  assert.equal(expiring.getGate(kept.gateId)?.status, "superseded");
-  assert.throws(() => expiring.updateGateMessage(kept.gateId, "msg-2"), /gate_not_open/);
+  const retired = expiring.getGate(kept.gateId)!;
+  assert.equal(retired.status, "superseded");
+  assert.deepEqual(expiring.updateGateMessage(kept.gateId, "msg-2"), { ...retired, messageId: "msg-2" });
+  assert.throws(() => expiring.updateGateMessage("missing-gate", "msg-3"), /gate_not_found/);
 });
 
 test("effects, cursors, frictions and runtime meta round-trip with redaction", context => {
@@ -311,6 +313,9 @@ test("the canonical gate payload hash binds custom option order and redacted lab
   assert.deepEqual(first.options, ["Ship", "Hold"]);
   const swapped = control.openGate({ ...input, options: ["Hold", "Ship"] });
   assert.notEqual(first.payloadHash, swapped.payloadHash);
+  const approve = control.openGate({ ...input, options: [{ label: "Plan B", decision: "approved" }] });
+  const reject = control.openGate({ ...input, options: [{ label: "Plan B", decision: "rejected" }] });
+  assert.notEqual(approve.payloadHash, reject.payloadHash);
   assert.throws(() => control.resolveGate({ gateId: swapped.gateId, expectedPayloadHash: first.payloadHash, decidedBy: "1", decision: "approved" }), /gate_payload_mismatch/);
   assert.equal(control.getGate(swapped.gateId)?.status, "open");
 });

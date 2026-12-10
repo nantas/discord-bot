@@ -562,3 +562,33 @@ test("a terminal at a new address cannot rebind with only a name and no cwd", as
   assert.deepEqual(h.wt.cleaned, []);
   assert.ok(!h.herdr.calls.some(call => call[0] === "kill" || call[0] === "rm"));
 });
+
+
+test("terminal receipts settle pending legacy gates without a receipt hash before worker death checks", async context => {
+  const h = await harness(context);
+  for (const [id, status, ended, operation] of [
+    ["legacy-complete", "completed", "absent", "poll"], ["legacy-failed", "failed", "finished", "send"],
+  ] as const) {
+    h.createWork(id);
+    const started = await h.executor.start(id);
+    assert.equal(started.outcome, "started");
+    if (started.outcome !== "started") return;
+    h.store.transitionWork(id, "blocked");
+    const gate = h.store.openGate({ workId: id, channelId: channel, kind: "approval", title: "Legacy", payload: "fixture" });
+    h.store.resolveGate({ gateId: gate.gateId, decision: "approved", decidedBy: guild, resumeText: "Do not replay me" });
+    assert.equal(h.store.getPendingResume(id)?.receiptHash, null);
+    h.receipt(id, { version: 1, workId: id, status, summary: "Terminal proof" });
+    if (ended === "absent") h.herdr.terminals.delete(started.address);
+    else h.herdr.terminals.get(started.address)!.state = "finished";
+    const sends = h.herdr.sent.length;
+    if (operation === "poll") await h.executor.pollActive();
+    else await h.executor.send(id, "late follow-up");
+    const settled = h.store.getWork(id);
+    assert.equal(settled?.status, status === "completed" ? "done" : "failed");
+    assert.equal(settled?.errorReason, status === "completed" ? null : "worker_failed");
+    assert.equal(settled?.summary, "Terminal proof");
+    assert.equal(h.store.getPendingResume(id), null);
+    assert.equal(h.herdr.sent.length, sends);
+    assert.deepEqual(h.store.listFrictions({ workId: id, kind: "herdr_dead" }), []);
+  }
+});
