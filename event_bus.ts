@@ -19,7 +19,7 @@ export type EventBusPorts = {
   readRecentObjects?: ReadRecentGitHubObjects;
   pullRequestActivity?: PullRequestActivityReaders & { isSelfAuthor: (author: GitHubAuthor) => boolean };
   /** Routine news for the control plane to broadcast; it adds the repository and applies its own redaction gate. */
-  enqueueAnnouncement?: (workflow: Pick<Workflow, "repository" | "discordChannel">, event: GitHubEventInput) => void;
+  enqueueAnnouncement?: (workflow: Pick<Workflow, "repository" | "discordChannel">, event: GitHubEventInput) => void | Promise<void>;
   secrets?: SecretRedactionConfig;
   // Synchronous durable observers commit with routing and can reconcile independently.
   onObjectEvent?: (pointer: EventPointer, ref: ObjectRef, title?: string | null, state?: ObjectState["state"]) => void;
@@ -227,7 +227,7 @@ export class EventBus {
             continue;
           }
           try {
-            this.processRepositoryEvent(row, pointer);
+            await this.processRepositoryEvent(row, pointer);
           } catch (error) {
             const failedAt = this.now();
             const nextAt = failedAt + retryDelayMs(row.retry_count, error, failedAt);
@@ -294,7 +294,7 @@ export class EventBus {
       try {
         const announcement = await this.pullRequestAnnouncement(pointer, ref, workflow, state, signal);
         if (signal?.aborted) return;
-        if (announcement) enqueue(workflow, announcement);
+        if (announcement) await enqueue(workflow, announcement);
         this.store.finishPullRequestBroadcast(position, announcement ? "sent" : "skipped");
       } catch (error) {
         if (signal?.aborted) return;
@@ -308,7 +308,7 @@ export class EventBus {
     }
   }
 
-  private processRepositoryEvent(row: InboxRow, pointer: EventPointer): void {
+  private async processRepositoryEvent(row: InboxRow, pointer: EventPointer): Promise<void> {
     const workflow = this.workflows().get(pointer.repository.fullName.toLowerCase()) ?? liveWorkflows(this.ports.v2Workflows).get(pointer.repository.fullName.toLowerCase());
     if (!workflow) return this.store.finish(row, "untrusted", "untrusted");
     const enqueue = this.ports.enqueueAnnouncement;
@@ -318,7 +318,7 @@ export class EventBus {
     const common = { actor, at: pointer.receivedAt, action };
     if (pointer.event === "release" && releaseTag && isReleaseAnnouncement(action)) {
       if (this.store.releaseSeen(pointer, row.position)) return this.store.finish(row, "duplicate", "duplicate");
-      enqueue(workflow, { ...common, id: stableKey("release-feed", pointer.repository.id, releaseId ?? releaseTag),
+      await enqueue(workflow, { ...common, id: stableKey("release-feed", pointer.repository.id, releaseId ?? releaseTag),
         type: "ReleaseEvent", url: `${base}/releases/tag/${encodeURIComponent(releaseTag)}`, tag: releaseTag,
         releaseId, at: publishedAt ?? pointer.receivedAt });
     } else return this.store.finish(row, "ignored", null);
@@ -412,7 +412,7 @@ export class EventBus {
             if (signal?.aborted) return;
             if (comment) {
               if (decision.route === "notice" && this.ports.enqueueAnnouncement) {
-                this.ports.enqueueAnnouncement(v2Workflow, this.issueCommentAnnouncement(pointer, ref, state, comment));
+                await this.ports.enqueueAnnouncement(v2Workflow, this.issueCommentAnnouncement(pointer, ref, state, comment));
               } else {
                 await this.ports.routeV2({ ...decision, pointer: { ...pointer, actor: comment.author.login }, workflow: v2Workflow, state,
                   commentBody: comment.body ? redactSecretText(comment.body, this.ports.secrets?.() ?? []) : undefined }, signal);

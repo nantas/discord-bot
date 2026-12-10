@@ -46,7 +46,7 @@ export interface ControlPolicy {
   herdr: HerdrPolicy;
   /** Loopback listener for the health probe. */
   webListener: { host: string; port: number };
-  selfDeploy: Readonly<Record<string, unknown>> | null;
+  selfDeploy: Readonly<NonNullable<NativeConfigSnapshot["instance"]["selfDeploy"]>> | null;
   /** Lowercase GitHub logins the Bot never echoes: its own identities and configured exclusions. */
   readonly excludedAuthors: readonly string[];
   readonly knownSecrets: readonly string[];
@@ -244,7 +244,7 @@ function buildPolicy({ config, discovered, options, registryPath, secrets, loade
     magpie: freeze({ baseUrl: instance.magpie.baseUrl, model: instance.magpie.model }),
     herdr: freeze({ hcBin: "hc", piBin: "pi", pollSeconds: 15, ...options.herdr }),
     webListener: freeze({ ...config.global.webListener }),
-    selfDeploy: instance.selfDeploy ? freeze({ ...instance.selfDeploy } as Record<string, unknown>) : null,
+    selfDeploy: instance.selfDeploy ? freeze({ ...instance.selfDeploy }) : null,
     excludedAuthors: freeze([...new Set([
       ...(config.global?.discordPresentation?.excludeGithubAuthors ?? []),
       ...[...repos.values()].flatMap(repo => repo.serviceIdentity === null ? [] : [repo.serviceIdentity.actorId]),

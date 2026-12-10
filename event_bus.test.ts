@@ -172,7 +172,7 @@ function issueCommentFixture(context: TestContext, readers?: EventBusPorts["pull
     pullRequestActivity: readers,
     secrets: () => [fakeSecret],
     routeV2: async (intent) => { routes.push(intent); },
-    enqueueAnnouncement: (_workflow, item) => announcements.push(item),
+    enqueueAnnouncement: (_workflow, item) => { announcements.push(item); },
   }, new Map());
   return { ...f, announcements, routes, fakeSecret, statuses: () => readRows(f.database, "SELECT status FROM event_inbox ORDER BY position") };
 }
@@ -400,7 +400,7 @@ test("object discovery restores new Release, Issue and PR after restart, announc
       ]);
       return Response.json([historical, issueEntry], { headers: { Link: `<${url}&page=2>; rel="next"` } });
     }),
-    enqueueAnnouncement: (_workflow, item) => announcements.push(item),
+    enqueueAnnouncement: (_workflow, item) => { announcements.push(item); },
   });
   await Promise.all([f.bus.reconcileObjectsOnce(), f.bus.reconcileObjectsOnce()]);
   assert.equal(requests.length, 5);
@@ -626,4 +626,30 @@ test("deferred inbox head blocks newer events for the same object while allowing
     { position: 3, status: "processed" },
   ]);
   await f.bus.processOnce();
+});
+
+
+test("PR broadcast stays pending until Discord accepts it and retries after reopening the inbox", async context => {
+  let available = false;
+  const attempts: string[] = [];
+  const f = fixture(context, {
+    pullRequestActivity: activityReaders(),
+    async enqueueAnnouncement(_workflow, item) {
+      attempts.push(item.id);
+      if (!available) throw new Error("Discord is temporarily unavailable");
+    },
+  });
+  f.state = { ...prState, author: outside };
+  f.events.push(event(1, pr, { action: "opened" }));
+  await f.consume();
+  assert.equal(attempts.length, 1);
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_pr_broadcasts"), [{ status: "pending" }]);
+  available = true;
+  f.reopen();
+  await f.bus.processOnce();
+  assert.equal(attempts.length, 1, "the persisted retry delay is respected after restart");
+  f.advance();
+  await f.bus.processOnce();
+  assert.deepEqual(attempts, [attempts[0], attempts[0]]);
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_pr_broadcasts"), [{ status: "sent" }]);
 });

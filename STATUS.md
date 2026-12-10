@@ -2,7 +2,7 @@
 
 ## Issue #125
 
-工作分支为 `feat/thin-control-plane`，开始本轮验收时的干净基线为 `0f128e0`。当前候选交付包含生产装配垂直回归和新版 `audit` 与 `observe`。验收运行真实 SQLite、真实回执文件与只读 HTTP，通过合成端口提供 Discord、GitHub、Relay 和 Herdr 输入。 [Issue #125](https://github.com/nantas/discord-bot/issues/125) · [目标与验收](docs/ROADMAP.md)
+工作分支为 `feat/thin-control-plane`，开始本轮验收时的干净基线为 `0f128e0`。当前候选交付包含生产装配垂直回归和新版 `audit` 与 `observe`。验收运行真实 SQLite、真实回执文件与只读 HTTP，通过合成端口提供 Discord、GitHub、Relay 和 Herdr 输入。独立审查后的回归覆盖生产工作树创建、终端归属、门禁和 GitHub 回送恢复、旧库审批留证及实时部署授权。 [Issue #125](https://github.com/nantas/discord-bot/issues/125) · [目标与验收](docs/ROADMAP.md)
 
 ## 本机服务状态
 

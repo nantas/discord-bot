@@ -682,7 +682,7 @@ function readLedger(stateDir, since = '', workId = null) {
         FROM gates g JOIN works w ON w.work_id = g.work_id
         WHERE coalesce(g.decided_at, g.created_at) >= ? AND (? IS NULL OR g.work_id = ?)
         ORDER BY g.created_at DESC, g.gate_id`, since, workId, workId),
-      effects: all(`SELECT effect_id, work_id, kind, status, payload_hash, created_at, updated_at
+      effects: all(`SELECT effect_id, work_id, kind, status, payload_hash, approval_ref, created_at, updated_at
         FROM effects WHERE updated_at >= ? AND (? IS NULL OR work_id = ?) ORDER BY updated_at DESC, effect_id`, since, workId, workId),
       frictions: all(`SELECT friction_id, kind, work_id, repo, summary, created_at FROM frictions
         WHERE created_at >= ? AND (? IS NULL OR work_id = ?) ORDER BY created_at DESC, friction_id`, since, workId, workId),

@@ -25,7 +25,7 @@ Discord Bot 在一个 macOS Aqua 用户会话运行。`discord_bot.ts` 装配控
 | `frictions` | 超时、终端退出、人工移交、拒绝和运维巡检等事实。 |
 | `runtime_meta` | 启动过程和其他运行元数据。 |
 
-EventBus 的 inbox、对象快照、对账队列和 GitHub 安装级冷却记录共用该 SQLite 文件。升级在打开账本时保存兼容的游标及有效的 v2 工作与效果，按外键依赖移除退役表。旧运行器的未完成工作交给人工核对。 [控制与执行协议](control-execution-protocol.md)
+EventBus 的 inbox、对象快照、对账队列和 GitHub 安装级冷却记录共用该 SQLite 文件。升级在打开账本时保存兼容的游标及有效的 v2 工作与效果，按外键依赖移除退役表。旧运行器的未完成工作交给人工核对。历史待决门禁以 `superseded` 归档，保留脱敏来源标识与效果的审批关联。 [控制与执行协议](control-execution-protocol.md)
 
 ## 阿里云 Webhook 收件箱
 
@@ -33,7 +33,7 @@ EventBus 的 inbox、对象快照、对账队列和 GitHub 安装级冷却记录
 
 ## GitHub 动态与工作反馈
 
-`notice` 事件通过确定性的 Issue、PR、评论与 Release 模板呈现。可路由的评论携带经 GitHub 校验的正文。文中出现本仓活跃工作 ID 时，以原字符串 ID 向对应 Herdr 终端追加消息。`agent` 路由也可将 GitHub 观察写入该频道对话上下文。Bot 自身身份及配置排除的作者由规则过滤。
+`notice` 事件通过确定性的 Issue、PR、评论与 Release 模板呈现。可路由的评论携带经 GitHub 校验的正文。文中出现本仓活跃工作 ID 时，以原字符串 ID 向对应 Herdr 终端追加消息。`agent` 路由对未命中工作的事件启动独立只读分流，结果发回绑定频道。各接收端确认投递后分别落盘。投递失败从原队列重试，最终事件去重游标在投递结算后写入。Bot 自身身份及配置排除的作者由规则过滤。
 
 出站文本、卡片和附件使用 `text_redact.ts` 的 `redactOutbound()` 安全边界。门禁先脱敏入账再发送，摘要与观察也经过脱敏。生产配置只保存凭据引用，状态目录与对话 SQLite 使用私有权限。
 

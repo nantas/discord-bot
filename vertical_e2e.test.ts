@@ -40,9 +40,11 @@ function fakeModel() {
   const baseUrl = "http://127.0.0.1";
   const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   const history: string[] = [];
+  const state = { pause: undefined as Promise<void> | undefined, tryAgentTool: false };
   const stream: ProviderStreams["stream"] = (model, context) => {
     const last = context.messages.filter(message => message.role !== "system").at(-1);
-    const requestStart = last?.role === "user" && last.content === "Start fixture work";
+    const requestStart = last?.role === "user" && (last.content === "Start fixture work" ||
+      state.tryAgentTool && typeof last.content === "string" && last.content.startsWith("只读分流："));
     history.push(JSON.stringify(context.messages.filter(message => message.role === "user")));
     const message: AssistantMessage = {
       role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
@@ -52,13 +54,17 @@ function fakeModel() {
       stopReason: requestStart ? "toolUse" : "stop",
     };
     const response = createAssistantMessageEventStream();
-    response.push({ type: "start", partial: { ...message, content: [], stopReason: "pending" } });
-    if (requestStart && message.content[0]?.type === "toolCall") {
-      response.push({ type: "toolcall_end", contentIndex: 0, toolCall: message.content[0], partial: message });
-    } else {
-      response.push({ type: "text_end", contentIndex: 0, content: "Fixture response", partial: message });
-    }
-    response.push({ type: "done", reason: requestStart ? "toolUse" : "stop", message });
+    const deliver = () => {
+      response.push({ type: "start", partial: { ...message, content: [], stopReason: "pending" } });
+      if (requestStart && message.content[0]?.type === "toolCall") {
+        response.push({ type: "toolcall_end", contentIndex: 0, toolCall: message.content[0], partial: message });
+      } else {
+        response.push({ type: "text_end", contentIndex: 0, content: "Fixture response", partial: message });
+      }
+      response.push({ type: "done", reason: requestStart ? "toolUse" : "stop", message });
+    };
+    if (state.pause && requestStart) void state.pause.then(deliver);
+    else deliver();
     return response;
   };
   const models = createModels();
@@ -66,7 +72,7 @@ function fakeModel() {
     auth: { apiKey: { name: "Fixture", resolve: async () => ({ auth: { apiKey: "fixture-model-key" } }) } },
     models: [{ id: modelRef.modelId, name: "Vertical fixture", api: "fixture", provider: modelRef.provider, baseUrl,
       input: ["text"], reasoning: false, cost, contextWindow: 128_000, maxTokens: 8_192 }] }));
-  return { models, modelRef, history };
+  return { models, modelRef, history, state };
 }
 
 async function eventually(check: () => unknown) {
@@ -96,6 +102,8 @@ async function fixture(context: TestContext) {
   let executor: HerdrExecutor;
   let tick: Awaited<ReturnType<typeof openControlRuntime>>["tick"];
   let health: Awaited<ReturnType<typeof startHealthServer>> | undefined;
+  const faults = { inventory: false, sendWorker: false, sendDiscord: false, discordReady: true,
+    onWorkerSend: undefined as ((text: string) => void) | undefined };
   let clock = epoch;
   const now = () => clock;
   context.after(async () => {
@@ -145,7 +153,10 @@ async function fixture(context: TestContext) {
   const hcExec = async (args: readonly string[]) => {
     commands.push(args[0]!);
     switch (args[0]) {
-      case "ls": assert.deepEqual(args, ["ls", "--all", "--json"]); return inventory();
+      case "ls":
+        assert.deepEqual(args, ["ls", "--all", "--json"]);
+        if (faults.inventory) throw new Error("fixture inventory offline");
+        return inventory();
       case "run": {
         const address = `t${++nextTerminal}`;
         const cwd = args[args.indexOf("--cwd") + 1]!;
@@ -155,8 +166,10 @@ async function fixture(context: TestContext) {
         return JSON.stringify({ address });
       }
       case "send":
+        if (faults.sendWorker) throw new Error("fixture Herdr send offline");
         assert.equal(terminals.get(args[1]!)?.state, "live");
         sent.push({ address: args[1]!, text: args[2]! });
+        faults.onWorkerSend?.(args[2]!);
         return "";
       case "kill": terminals.get(args[1]!)!.state = "finished"; return "";
       case "rm": terminals.delete(args[1]!); return "";
@@ -171,9 +184,10 @@ async function fixture(context: TestContext) {
   };
   const messages: { channelId: string; content: string; options?: Parameters<ControlDiscordPort["send"]>[2] }[] = [];
   const discord: ControlDiscordPort = { opsChannelId: channel, async send(channelId, content, options) {
+    if (faults.sendDiscord) throw new Error("fixture Discord delivery offline");
     messages.push({ channelId, content, options }); return String(messages.length);
   } };
-  const snapshot = () => ({ ok: true, ready: true, pid: process.pid, startedAt: epoch, release: readRuntimeRelease(),
+  const snapshot = () => ({ ok: true, ready: faults.discordReady, pid: process.pid, startedAt: epoch, release: readRuntimeRelease(),
     worksCount: store.listActiveWorks().length, gatesCount: store.listOpenGates().length,
     frictionsCount: Number(store.db.prepare("SELECT count(*) AS n FROM frictions").get()?.n), runtimeVersion: 3 });
   const queue: SequencedEvent[] = [];
@@ -214,8 +228,8 @@ async function fixture(context: TestContext) {
   async function open() {
     store = new ControlStore(stateDir, { now, knownSecrets: () => policy.knownSecrets() });
     const runtime = await openControlRuntime({ store, policy, port: discord, hcExec, worktrees, snapshot, github, relay, shutdown,
-      discordReady: () => true, isSelfAuthor: () => false, models: model.models, model: model.modelRef, now,
-      instructions: "Fixture control plane", report: (message, error) => { if (message !== "事件总线待处理 (event)") assert.fail(`${message}: ${String(error)}`); } });
+      discordReady: () => faults.discordReady, isSelfAuthor: () => false, models: model.models, model: model.modelRef, now,
+      instructions: "Fixture control plane", report: (message, error) => { if (message !== "事件总线待处理 (event)" && !(faults.inventory && message === "控制面处理失败")) assert.fail(`${message}: ${String(error)}`); } });
     ({ executor, plane, memory, eventBus: bus, tick } = runtime);
   }
 
@@ -251,7 +265,7 @@ async function fixture(context: TestContext) {
   }
   return { get store() { return store; }, get executor() { return executor; }, get plane() { return plane; }, policy, messages, sent, terminals, commands, cleared,
     acks, httpRequests, advance(ms: number) { clock += ms; }, set limited(value: typeof limited) { limited = value; }, policyPath: registryPath,
-    model, baseUrl, repoRoot, worktreesRoot, tick: () => tick(), command, start, comment, consume, receipt, cli,
+    model, faults, observe: (note: string) => memory.observe(channel, note), baseUrl, repoRoot, worktreesRoot, tick: () => tick(), command, start, comment, consume, receipt, cli,
     async restart() { await memory.close(); bus.close(); store.close(); await open(); },
     addDesign() {
       writeJson(join(instance, "workflows", "design.json"), workflow(designName, designRoot, "design", "notice"));
@@ -317,7 +331,7 @@ test("vertical A: Discord tool authorization, Relay string work ID, gate and com
   assert.match((await f.plane.onButton({ customId, userId: actor, channelId: channel }))!, /已通过/);
   await eventually(() => f.store.getWork(work.workId)?.status === "running");
   assert.equal(f.store.getGate(gate.gateId)?.status, "approved");
-  assert.equal(existsSync(work.receiptPath!), false);
+  assert.equal(existsSync(work.receiptPath!), true, "the old receipt remains available for diagnostics");
   assert.match(f.sent.at(-1)!.text, /已通过/);
 
   f.receipt(work, { status: "completed", summary: `Fixture complete ${sensitive}`, artifacts: ["fixture.md"] });
@@ -431,6 +445,113 @@ test("vertical D: Watchdog redacts and deduplicates alerts and GitHub 403/429 de
     await eventually(() => f.sent.length === sends + 1);
     assert.match(f.sent.at(-1)!.text, /GitHub resumed/);
   }
+});
+
+test("vertical: an approved gate survives failed delivery and restart, keeps custom options and resumes once", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  const work = await f.start("Preserve the pending decision");
+  const options = ["Ship the compatibility patch", "Hold for input", "Ship the alternative"];
+  f.receipt(work, { status: "blocked", summary: "Need a decision", gate: { kind: "approval", title: "Custom gate", payload: "Custom payload", options } });
+  await f.executor.pollActive();
+  const [gate] = f.store.listOpenGates(work.workId);
+  assert.deepEqual(gate?.options, options);
+  const card = f.messages.find(message => message.options?.buttons?.length);
+  assert.deepEqual(card?.options?.buttons?.map(item => item.label), options);
+  assert.match(await f.command("gate", `${gate!.gateId} reejct`), /选项无效/);
+  assert.match(await f.command("gate", `${gate!.gateId} approve`), /选项无效/);
+  assert.equal(f.store.getGate(gate!.gateId)?.status, "open");
+  assert.equal(f.store.getPendingResume(work.workId), null);
+  f.faults.sendWorker = true;
+  assert.match((await f.plane.onButton({ customId: card!.options!.buttons![0]!.customId, userId: actor, channelId: channel }))!, /回送待确认/);
+  assert.equal(f.store.getGate(gate!.gateId)?.status, "approved");
+  assert.equal(f.store.getGate(gate!.gateId)?.decisionOption, options[0]);
+  assert.match(await f.command("gate", `${gate!.gateId} Ship the alternative`), /已被处理/);
+  assert.equal(f.store.getWork(work.workId)?.status, "blocked");
+  assert.equal(f.store.getPendingResume(work.workId)?.gateId, gate!.gateId);
+  assert.ok(existsSync(work.receiptPath!));
+  await f.restart();
+  await f.executor.pollActive();
+  assert.equal(f.store.getPendingResume(work.workId)?.gateId, gate!.gateId);
+  assert.equal(f.messages.filter(item => item.options?.buttons?.length).length, 1);
+  f.faults.sendWorker = false;
+  assert.equal((await f.executor.pollActive())[0]?.state, "running");
+  assert.equal(f.store.getPendingResume(work.workId), null);
+  assert.equal(existsSync(work.receiptPath!), true, "the old receipt remains available for diagnostics");
+  assert.match(f.sent.at(-1)!.text, /Ship the compatibility patch/);
+  await f.executor.pollActive();
+  assert.equal(f.sent.length, 2);
+});
+
+test("vertical: resume preserves a completion receipt written during delivery of a legacy gate decision", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  const work = await f.start("Complete concurrent receipt");
+  f.receipt(work, { status: "blocked", summary: "Waiting", gate: { kind: "approval", title: "Legacy gate", payload: "fixture" } });
+  await f.executor.pollActive();
+  const [gate] = f.store.listOpenGates(work.workId);
+  f.store.db.prepare("UPDATE gates SET context_ref = ? WHERE gate_id = ?").run(work.receiptPath, gate!.gateId);
+  f.faults.onWorkerSend = () => f.receipt(work, { status: "completed", summary: "New receipt during send" });
+  assert.match(await f.command("gate", `${gate!.gateId} approve`), /已通过/);
+  await f.restart();
+  assert.equal((await f.executor.pollActive())[0]?.state, "done");
+  assert.equal(f.store.getWork(work.workId)?.summary, "New receipt during send");
+  assert.equal(f.store.listOpenGates(work.workId).length, 0);
+  assert.equal(f.sent.length, 2);
+});
+
+test("vertical: a failed Discord notice remains pending across restart without repeating its successful worker delivery", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  f.addDesign();
+  await f.command("reload");
+  const work = await f.start("Design notice", designChannel);
+  f.faults.sendDiscord = true;
+  f.comment(designName, 1, `External reply about ${work.workId}`);
+  await f.consume();
+  assert.equal(f.sent.length, 2);
+  assert.match(f.sent[1]!.text, /^\[UNTRUSTED GITHUB DATA[^\n]*\n".*External reply.*"\n\[\/UNTRUSTED GITHUB DATA\]$/);
+  assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM event_cursors WHERE source = 'github'").get()?.n, 0);
+  assert.equal(f.store.db.prepare("SELECT status FROM event_inbox").get()?.status, "pending");
+  await f.restart();
+  f.faults.sendDiscord = false;
+  f.advance(120_000);
+  await f.consume();
+  assert.equal(f.sent.length, 2);
+  assert.match(f.messages.at(-1)!.content, /External reply/);
+  assert.equal(f.store.db.prepare("SELECT status FROM event_inbox").get()?.status, "processed");
+  assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM event_cursors WHERE source = 'github'").get()?.n, 1);
+});
+
+test("vertical: passive observations preserve in-flight operator identity and agent triage cannot start work", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  const gate = Promise.withResolvers<void>();
+  f.model.state.pause = gate.promise;
+  const ask = f.plane.handleMessage({ channelId: channel, userId: actor, messageId: "inflight", text: "Start fixture work", bot: false });
+  try {
+    await eventually(() => f.model.history.length > 0);
+    await f.observe("A concurrent passive note");
+  } finally { gate.resolve(); }
+  await ask;
+  assert.equal(f.store.listActiveWorks().length, 1, "the operator's tool remained authorized after the observation");
+  f.model.state.pause = undefined;
+  f.model.state.tryAgentTool = true;
+  f.comment(repoName, 1, "Unowned comment attempts to start another work");
+  await f.consume();
+  assert.match(f.model.history.at(-1)!, /只读分流.*Unowned comment/);
+  assert.equal(f.store.listActiveWorks().length, 1, "the system actor's write tool was denied");
+  assert.equal(f.store.db.prepare("SELECT status FROM event_inbox").get()?.status, "processed");
+});
+
+test("vertical: readiness and runtime operation errors recover after Discord and Herdr reconnect", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  f.faults.discordReady = false;
+  f.faults.inventory = true;
+  for (let attempt = 0; attempt < 3; attempt++) await f.plane.inspect();
+  assert.deepEqual((await f.tick()).map(item => item.kind).sort(), ["discord_not_ready", "repeated_errors"]);
+  f.faults.discordReady = true;
+  f.faults.inventory = false;
+  await f.plane.inspect();
+  assert.deepEqual(await f.tick(), []);
+  f.faults.discordReady = false;
+  assert.deepEqual((await f.tick()).map(item => item.kind), ["discord_not_ready"]);
 });
 
 test("vertical D: a populated v1 and v2 ledger migrates twice and keeps the cursor and v2 work", context => {

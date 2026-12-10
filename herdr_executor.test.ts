@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { ControlStore } from "./control_store.ts";
-import { HerdrExecutor, herdrTerminalName, parseWorkReceipt, renderTask, validateReceiptGate, worktreeBranch, type WorktreePort } from "./herdr_executor.ts";
+import { HerdrExecutor, gitWorktreePort, herdrTerminalName, parseWorkReceipt, renderTask, validateReceiptGate, worktreeBranch, type WorktreePort } from "./herdr_executor.ts";
 import { PolicyProvider } from "./policy_provider.ts";
 import type { WorktreeCleanupResult } from "./durable_worktree.ts";
 
@@ -203,15 +204,15 @@ test("a blocked receipt with a valid gate opens one redacted gate, blocks the wo
   assert.equal(h.gates.length, 1);
 
   // The operator approves; the decision goes back to the worker and the consumed receipt is cleared.
-  h.store.resolveGate({ gateId: first.gate.gateId, decision: "approved", decidedBy: guild });
+  h.store.resolveGate({ gateId: first.gate.gateId, decision: "approved", decidedBy: guild, resumeText: "Approved: go ahead" });
   assert.ok(existsSync(first.work.receiptPath!), "receipt still present before resume");
-  const resumed = await h.executor.resume("w-1", "Approved: go ahead");
+  const resumed = await h.executor.resume("w-1");
   assert.equal(resumed.outcome, "sent");
   assert.equal(h.store.getWork("w-1")?.status, "running");
-  assert.ok(!existsSync(first.work.receiptPath!));
+  assert.ok(existsSync(first.work.receiptPath!), "the old receipt is consumed logically, without deleting a concurrent replacement");
   assert.equal(h.herdr.sent.at(-1)?.text, "Approved: go ahead");
   assert.equal((await h.executor.inspectOne("w-1")).state, "running");
-  assert.deepEqual(await h.executor.resume("w-1", "again"), { outcome: "not_found" }, "resume only applies to a blocked work");
+  assert.deepEqual(await h.executor.resume("w-1"), { outcome: "not_found" }, "resume only applies to a blocked work");
 });
 
 test("a blocked receipt without a valid gate opens a fallback alert gate and records friction instead of hanging", async context => {
@@ -333,13 +334,13 @@ test("a live terminal keeps the work running and send delivers to it; a failed l
   h.createWork("w-2");
   h.herdr.state.runFails = true;
   const failed = await h.executor.start("w-2");
-  assert.deepEqual(failed, { outcome: "failed", workId: "w-2", reason: "hc_run_failed" });
-  assert.equal(h.store.getWork("w-2")?.errorReason, "herdr_dead");
+  assert.deepEqual(failed, { outcome: "unknown", reason: "inventory_unavailable" });
+  assert.equal(h.store.getWork("w-2")?.status, "running");
   assert.deepEqual(h.store.listUnknownEffects("w-2").map(effect => effect.kind), ["herdr_work_start"], "an unconfirmed launch stays unknown for reconciliation");
   h.herdr.state.runFails = false;
   h.createWork("w-3");
   h.herdr.state.runAddress = "not-an-address";
-  assert.equal((await h.executor.start("w-3")).outcome, "failed");
+  assert.equal((await h.executor.start("w-3")).outcome, "unknown");
   assert.deepEqual(h.store.listEffects("w-3").map(effect => effect.status), ["unknown"]);
 });
 
@@ -410,6 +411,96 @@ test("stop never kills a terminal the Bot does not own and tolerates an unknown 
   assert.equal(unknown.outcome === "committed_terminal" && unknown.herdr, "unknown");
   assert.equal(h.store.getWork("w-2")?.status, "stopped");
   assert.ok(!h.herdr.calls.some(call => call[0] === "kill"));
+});
+
+test("production worktree port creates a real isolated branch and rejects a reused worktree checked out on another branch", async context => {
+  const root = realpathSync(mkdtempSync(join(homedir(), ".thin-worktree-test-")));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  const parent = join(root, "worktrees");
+  const trustFile = join(root, "pi-trust.json");
+  const wtBin = join(root, "wt");
+  mkdirSync(repo);
+  mkdirSync(parent);
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git(repo, "init", "-qb", "main");
+  git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "initial");
+  writeFileSync(trustFile, JSON.stringify({ [root]: true }));
+  writeFileSync(wtBin, `#!${process.execPath}
+const { execFileSync } = require('node:child_process');
+const args = process.argv.slice(2);
+if (args[0] === 'step') {
+  const [, branch, template] = /^\\{% set branch = "([^"]+)" %\\}(.*)$/.exec(args[4]);
+  console.log(JSON.stringify({ result: template.replace('{{ branch | sanitize }}', branch.replaceAll('/', '-')) }));
+} else if (args[0] === 'switch') {
+  const workspace = JSON.parse(args[args.indexOf('--config-set') + 1].slice('worktree-path='.length));
+  execFileSync('git', ['worktree', 'add', '-qb', args[2], workspace, args[4]]);
+  console.log(JSON.stringify({ path: workspace, branch: args[2] }));
+} else process.exit(1);
+`, { mode: 0o700 });
+  const port = gitWorktreePort([root], { trustFile, wtBin, worktreeParentOverride: parent });
+  const workId = "fresh-work";
+  const workspace = port.path(repo, null, workId);
+  assert.equal(existsSync(workspace), false);
+  await port.ensure(repo, null, workId, workspace);
+  assert.equal(git(workspace, "branch", "--show-current"), worktreeBranch(workId));
+  assert.equal(git(repo, "branch", "--show-current"), "main");
+  git(workspace, "switch", "-c", "unrelated");
+  await assert.rejects(port.ensure(repo, null, workId, workspace), /worktree_binding_changed/);
+});
+
+test("send and poll prioritize receipts, and incomplete inventory can neither deliver nor fail active work", async context => {
+  const h = await harness(context);
+  h.createWork("receive");
+  const started = await h.executor.start("receive");
+  assert.equal(started.outcome, "started");
+  if (started.outcome !== "started") return;
+  const bound = h.herdr.terminals.get(started.address)!;
+  h.herdr.state.inventoryJson = JSON.stringify({ terminals: [bound], hidden_finished: 1 });
+  assert.equal((await h.executor.send("receive", "late question")).outcome, "unknown");
+  assert.equal((await h.executor.inspectOne("receive")).state, "unknown");
+  assert.equal(h.herdr.sent.length, 1);
+  h.herdr.state.inventoryJson = undefined;
+  h.herdr.terminals.delete(started.address);
+  h.receipt("receive", { version: 1, workId: "receive", status: "completed", summary: "Receipt wins" });
+  assert.deepEqual(await h.executor.send("receive", "too late"), { outcome: "ignored_terminal", status: "done" });
+  assert.equal(h.store.getWork("receive")?.status, "done");
+  assert.deepEqual(h.store.listFrictions(), []);
+});
+
+test("address reuse, unnamed and wrong-cwd terminals cannot receive work messages or trigger cleanup", async context => {
+  const h = await harness(context);
+  for (const change of [{ name: "foreigner" }, { name: undefined }, { cwd: "/Users/fixture/unrelated" }]) {
+    const id = `foreign-${h.herdr.runs().length}`;
+    h.createWork(id);
+    const started = await h.executor.start(id);
+    assert.equal(started.outcome, "started");
+    if (started.outcome !== "started") return;
+    Object.assign(h.herdr.terminals.get(started.address)!, change);
+    assert.equal((await h.executor.send(id, "private follow-up")).outcome, "unknown");
+    assert.equal((await h.executor.inspectOne(id)).state, "unknown");
+    assert.equal(h.store.getWork(id)?.status, "running");
+    const result = await h.executor.stop(id, "stopped");
+    assert.equal(result.outcome === "committed_terminal" && result.herdr, "ownership_mismatch");
+    assert.equal(h.herdr.terminals.get(started.address)?.state, "live");
+    assert.ok(h.store.listFrictions({ workId: id }).some(row => row.kind === "watchdog_alert"));
+  }
+  assert.equal(h.herdr.sent.length, 3);
+  assert.deepEqual(h.wt.cleaned, []);
+  assert.ok(!h.herdr.calls.some(call => call[0] === "kill" || call[0] === "rm"));
+});
+
+test("a persisted unbound work starts once when inventory recovers on a later poll", async context => {
+  const h = await harness(context);
+  h.createWork("retry-start");
+  h.herdr.state.inventoryUnavailable = true;
+  assert.equal((await h.executor.start("retry-start")).outcome, "unknown");
+  assert.equal(h.store.getWork("retry-start")?.herdrAddress, null);
+  h.herdr.state.inventoryUnavailable = false;
+  assert.equal((await h.executor.pollActive())[0]?.state, "running");
+  assert.equal((await h.executor.pollActive())[0]?.state, "running");
+  assert.equal(h.herdr.runs().length, 1);
+  assert.equal(h.herdr.sent.length, 1);
 });
 
 test("parseWorkReceipt enforces the contract and renderTask documents it", () => {

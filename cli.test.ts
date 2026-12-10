@@ -99,3 +99,31 @@ test("an unknown state directory and an unknown command report a redacted error 
   assert.equal(await main(["deploy"], io), 2);
   assert.match(out[1]!, /用法：node cli\.ts/);
 });
+
+
+test("status and audit use the complete active set and never need config to redact an opaque objective secret", async context => {
+  const stateDir = mkdtempSync(join(tmpdir(), "cli-active-history-"));
+  context.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const opaque = "ArbitraryInstanceValue6851";
+  let clock = Date.parse("2026-01-02T00:00:00Z");
+  const store = new ControlStore(stateDir, { now: () => clock++, knownSecrets: () => [opaque] });
+  try {
+    store.createWork({ workId: "w_old", repo: "owner/project", channelId: "900", objective: `Investigate ${opaque}` });
+    store.atomic(() => {
+      for (let i = 0; i < 510; i++) store.createWork({ workId: `w_active_${i}`, repo: "owner/project", channelId: "900", objective: "fixture" });
+      for (let i = 0; i < 220; i++) {
+        const { workId } = store.createWork({ workId: `w_done_${i}`, repo: "owner/project", channelId: "900", objective: "fixture" });
+        store.transitionWork(workId, "done");
+      }
+    });
+    assert.equal(store.listActiveWorks().length, 511);
+    assert.equal(store.db.prepare("SELECT objective FROM works WHERE work_id = 'w_old'").get()?.objective, "Investigate [REDACTED]");
+  } finally { store.close(); }
+  assert.ok(readState(stateDir).works.every(row => row.status === "done"));
+  const status = await collect(parseArgs(["status", "--state-dir", stateDir]));
+  assert.equal(status.activeWorks, 511);
+  const audit = await collect(parseArgs(["audit", "--state-dir", stateDir]), async () => '{"terminals":[]}');
+  const old = (audit.works as { work_id: string; objective: string }[]).find(row => row.work_id === "w_old");
+  assert.equal(old?.objective, "Investigate [REDACTED]");
+  assert.ok(!JSON.stringify(audit).includes(opaque));
+});

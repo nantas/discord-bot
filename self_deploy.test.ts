@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { MessageFlags, type ButtonInteraction, type ChatInputCommandInteraction, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
-import { createSelfDeploy, createSelfDeployMonitor, mergeGateId, openSelfDeployState } from "./self_deploy.ts";
+import { createSelfDeploy, createSelfDeployMonitor, mergeGateId, openSelfDeployState, type SelfDeployPolicy } from "./self_deploy.ts";
 import type { RuntimeReleaseInfo } from "./runtime_release.ts";
 // @ts-expect-error The standalone helper uses native ESM JavaScript.
 import { runSelfDeployHelper } from "./scripts/self_deploy_helper.mjs";
@@ -127,6 +127,55 @@ test("Guild, bot, identity and configured channel checks reject both deployment 
   assert.deepEqual(f.gitCalls, []);
   assert.deepEqual(f.kicked, []);
   assert.equal(createSelfDeploy({ ...f.options, instance: { ...f.options.instance, selfDeploy: undefined } }), undefined);
+});
+
+test("live deployment policy tightens old cards and expands approvers, channels and repository targets", async context => {
+  const f = fixture(context);
+  const destination = "94";
+  const original = f.options.instance.selfDeploy!;
+  const replacement = "/example/replacement";
+  const repo = { repository: "fixture/bot", channelId };
+  let policy: SelfDeployPolicy = { deploy: original, guildId, channelIds: new Map([["ops", channelId], ["new", destination]]),
+    discordOperators: [operatorId], githubOperators: ["45"], selfRepository: repo };
+  let preflightPath = "";
+  const service = createSelfDeploy({ ...f.options, getPolicy: () => policy, knownSecrets: () => [token],
+    gitRun: async (cwd, args, timeout) => {
+      preflightPath = cwd;
+      if (args[0] === "rev-parse" && args[1] === "--show-toplevel") return cwd;
+      return f.options.gitRun!(original.repoPath, args, timeout);
+    } })!;
+  const first = interaction();
+  await service.slash(first.slash);
+  assert.match(first.response(), /确认部署/);
+  const stale = interaction(`self-deploy:confirm:${id}`);
+  policy = { ...policy, discordOperators: [secondaryOperator], deploy: { ...original, operatorGroup: "new-team", allowedChannelAliases: ["new"] },
+    githubOperators: ["46"], selfRepository: { ...repo, channelId: destination } };
+  await service.button(stale.button);
+  assert.match(stale.response(), /无权部署/);
+  assert.deepEqual(f.kicked, []);
+  const oldChannel = interaction(undefined, { user: { id: secondaryOperator, bot: false } });
+  await service.slash(oldChannel.slash);
+  assert.match(oldChannel.response(), /无权部署/);
+  const newChannel = interaction(undefined, { user: { id: secondaryOperator, bot: false }, channelId: destination });
+  policy = { ...policy, deploy: { ...policy.deploy, repoPath: replacement } };
+  await service.slash(newChannel.slash);
+  assert.match(newChannel.response(), /确认部署/);
+  assert.equal(preflightPath, replacement);
+  const input = { repository: repo.repository, number: 7, headSha: target, baseBranch: "main" };
+  assert.deepEqual(await service.postMerge({ ...input, mergedById: "45" }), { offered: false, reason: "merge_actor_not_operator" });
+  const offered = await service.postMerge({ ...input, mergedById: "46" });
+  assert.equal(offered.offered, true);
+  assert.equal(f.sent[0]?.channel, destination);
+  if (!offered.offered) return;
+  const approveMerge = interaction(`hg:${offered.gateId}:confirm`, { channelId: destination, user: { id: secondaryOperator, bot: false } });
+  policy = { ...policy, githubOperators: [] };
+  assert.equal(await service.button(approveMerge.button), true);
+  assert.match(approveMerge.response(), /权限已变更/);
+  assert.deepEqual(f.kicked, []);
+  policy = { ...policy, githubOperators: ["46"] };
+  assert.equal(await service.button(approveMerge.button), true);
+  assert.deepEqual(f.kicked, [helperLabel]);
+  assert.equal(f.state.jobs().at(-1)?.repoPath, replacement);
 });
 
 test("preflight verifies the canonical checkout and reports divergence or no change from the running commit", async context => {
@@ -747,13 +796,26 @@ test("post-merge cards expire after five minutes and are never offered for unmer
   f.advance(300_000);
   assert.match((await click(f, `hg:${offered.gateId}:confirm`)).response(), /已过期/);
   assert.deepEqual(f.state.jobs(), []);
-  // A failed card send withdraws the pending record so nothing can be confirmed blindly.
+  // A failed send keeps an unconfirmed delivery. A retry uses the same card and nonce.
   const base = fixture(context);
   const diagnostics: string[] = [];
-  const failing = createSelfDeploy({ ...base.options, knownSecrets: () => [token], selfRepository, onError: message => diagnostics.push(message),
-    async send() { throw new Error("Discord unavailable"); } })!;
+  const attempts: unknown[] = [];
+  const options = { ...base.options, knownSecrets: () => [token], selfRepository, onError: (message: string) => diagnostics.push(message) };
+  const failing = createSelfDeploy({ ...options, async send(_channel, body) {
+    attempts.push(body.nonce);
+    throw new Error("Discord unavailable");
+  } })!;
   await assert.rejects(failing.postMerge(merge), /Discord unavailable/);
-  assert.deepEqual(base.state.pending(), []);
+  const [pending] = base.state.pending();
+  assert.equal(pending?.gate?.deliveryPending, true);
+  const premature = interaction(`hg:${pending!.gate!.gateId}:confirm`);
+  await failing.button(premature.button);
+  assert.match(premature.response(), /待送达确认/);
+  assert.deepEqual(base.kicked, []);
+  const restarted = createSelfDeploy({ ...options, async send(_channel, body) { attempts.push(body.nonce); } })!;
+  assert.deepEqual(await restarted.postMerge(merge), { offered: true, id: pending!.id, gateId: pending!.gate!.gateId, targetSha: target });
+  assert.deepEqual(attempts, [attempts[0], attempts[0]]);
+  assert.equal(base.state.pending()[0]?.gate?.deliveryPending, undefined);
   assert.deepEqual(diagnostics, ["合入后部署确认卡发送失败"]);
 });
 

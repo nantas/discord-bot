@@ -47,8 +47,8 @@ function seedLegacy(path: string) {
     CREATE VIRTUAL TABLE bucket_entry_fts USING fts5(body);
     CREATE TRIGGER bucket_ledger_insert AFTER INSERT ON active_ledger BEGIN SELECT 1; END;
     CREATE TABLE worktree_bindings (work_id TEXT PRIMARY KEY, path TEXT NOT NULL) STRICT;
-    CREATE TABLE v2_pending_gates (gate_id TEXT PRIMARY KEY, work_id TEXT NOT NULL) STRICT;
-    CREATE TABLE herdr_pending_gates (gate_id TEXT PRIMARY KEY, work_id TEXT NOT NULL) STRICT;
+    CREATE TABLE v2_pending_gates (gate_id TEXT PRIMARY KEY, work_id TEXT NOT NULL, entry TEXT) STRICT;
+    CREATE TABLE herdr_pending_gates (gate_id TEXT PRIMARY KEY, work_id TEXT NOT NULL, request_json TEXT) STRICT;
     CREATE TABLE herdr_work_handles (work_id TEXT PRIMARY KEY, address TEXT) STRICT;
     CREATE TABLE work_index (work_id TEXT PRIMARY KEY, repository TEXT NOT NULL, target TEXT, anchor_task_id TEXT NOT NULL,
       child_conversation_id TEXT NOT NULL, discord_scope_id TEXT NOT NULL, disposition TEXT CHECK (disposition IN ('handed_off', 'stopped'))) STRICT;
@@ -76,8 +76,8 @@ function seedLegacy(path: string) {
     INSERT INTO active_ledger VALUES (1);
     INSERT INTO bucket_entry_fts VALUES ('legacy searchable entry');
     INSERT INTO worktree_bindings VALUES ('w-1', '/tmp/w');
-    INSERT INTO v2_pending_gates VALUES ('gate', 'w-1');
-    INSERT INTO herdr_pending_gates VALUES ('gate', 'w-1');
+    INSERT INTO v2_pending_gates(gate_id, work_id) VALUES ('gate', 'w-1');
+    INSERT INTO herdr_pending_gates(gate_id, work_id) VALUES ('gate', 'w-1');
     INSERT INTO herdr_work_handles VALUES ('w-1', 'tabc');
     INSERT INTO work_index VALUES ('w-stopped', 'owner/repo', 'issue#1', '1', 'conv', 'channel:100', 'stopped');
     INSERT INTO work_index VALUES ('w-open', 'owner/repo', 'issue#2', '2', 'conv', 'channel:100', NULL);
@@ -88,7 +88,12 @@ function seedLegacy(path: string) {
     INSERT INTO v2_effects VALUES ('e-v2', 'w-v2', 'issue.create', '{}', 'https://github.com/owner/v2/issues/3', 'receipt');
     INSERT INTO event_inbox VALUES (1, 'delivery-1');
   `);
-  // An effect whose work never existed can only be present when the legacy writer bypassed its own constraint.
+  db.exec(`UPDATE effects SET approval_ref = 'gate' WHERE effect_id = 'e-receipt';
+   ALTER TABLE v2_pending_gates ADD COLUMN task_id TEXT;
+   ALTER TABLE herdr_pending_gates ADD COLUMN created_at INTEGER;`);
+ db.prepare("UPDATE v2_pending_gates SET entry = ?").run(JSON.stringify({ summary: "Legacy ghp_onlySyntheticApproval0123 /Users/fixture/approval.txt" }));
+ db.prepare("UPDATE herdr_pending_gates SET request_json = ?").run(JSON.stringify({ summary: "Herdr ghp_onlySyntheticApproval0123 /Users/fixture/approval.txt" }));
+ // An effect whose work never existed can only be present when the legacy writer bypassed its own constraint.
   db.exec(`PRAGMA foreign_keys = OFF; INSERT INTO effects VALUES ('e-orphan', 'w-missing', 'discord-send', '{}', NULL, NULL, 'open'); PRAGMA foreign_keys = ON;`);
 }
 
@@ -129,12 +134,19 @@ test("opening a populated legacy database twice is idempotent, violates no forei
       assert.deepEqual(JSON.parse(cursor.cursorValue), { persisted: 7, acknowledged: 5 });
 
       const works = new Map(control.listWorks().map(work => [work.workId, work]));
-      assert.equal(works.size, 3, "one row per legacy work, on every pass");
+      assert.equal(works.size, 4, "three indexed works and one retired owner for orphan gates, on every pass");
       assert.equal(works.get("w-stopped")?.status, "stopped");
       assert.equal(works.get("w-stopped")?.channelId, "100");
       assert.equal(works.get("w-open")?.status, "handed_off", "an unfinished legacy work is handed to a human instead of resumed");
       assert.equal(works.get("w-v2")?.status, "handed_off");
       assert.equal(works.get("w-v2")?.repo, "owner/v2");
+      const archivedGates = db.prepare("SELECT gate_id, context_ref, status, redacted_payload FROM gates ORDER BY gate_id").all();
+      assert.equal(archivedGates.length, 2);
+      assert.deepEqual(archivedGates.map(row => row.status), ["superseded", "superseded"]);
+      assert.deepEqual(archivedGates.map(row => row.context_ref), ["gate", "gate"]);
+      assert.deepEqual(archivedGates.map(row => JSON.parse(String(row.redacted_payload)).origin).sort(), ["herdr_pending_gates", "v2_pending_gates"]);
+      assert.doesNotMatch(JSON.stringify(archivedGates), /ghp_onlySyntheticApproval|approval\.txt/);
+      assert.equal(control.listEffects("w-stopped").find(effect => effect.effectId === "e-receipt")?.approvalRef, archivedGates[0]?.context_ref);
       assert.deepEqual(control.listActiveWorks(), []);
 
       const effects = new Map(control.listEffects("w-open").map(effect => [effect.effectId, effect]));
@@ -156,7 +168,7 @@ test("opening a populated legacy database twice is idempotent, violates no forei
   // The second pass must not have duplicated anything: reopen once more and count.
   const third = new ControlStore(root);
   try {
-    assert.equal(third.listWorks().length, 3);
+    assert.equal(third.listWorks().length, 4);
     assert.equal(third.listEffects("w-open").length, 2);
     assert.equal(third.getLatestCursor("legacy-consumer")?.deliveryId, "legacy:event_cursor");
   } finally { third.close(); }
@@ -285,4 +297,17 @@ test("WorkLock serializes callers per work and keeps different works independent
   assert.deepEqual(events, ["a1-start", "b-start", "a1-end", "a2-start"]);
   await assert.rejects(lock.withWorkLock("a", async () => { throw new Error("boom"); }), /boom/);
   assert.equal(await lock.withWorkLock("a", async () => "recovered"), "recovered");
+});
+
+
+test("the canonical gate payload hash binds custom option order and redacted labels", context => {
+  const { control } = store(context);
+  const work = control.createWork({ workId: "custom-gate", repo: "fixture/project", channelId: "900", objective: "Review" });
+  const input = { workId: work.workId, channelId: work.channelId, kind: "approval", title: "Approve release", payload: "Same payload" };
+  const first = control.openGate({ ...input, options: ["Ship", "Hold"] });
+  assert.deepEqual(first.options, ["Ship", "Hold"]);
+  const swapped = control.openGate({ ...input, options: ["Hold", "Ship"] });
+  assert.notEqual(first.payloadHash, swapped.payloadHash);
+  assert.throws(() => control.resolveGate({ gateId: swapped.gateId, expectedPayloadHash: first.payloadHash, decidedBy: "1", decision: "approved" }), /gate_payload_mismatch/);
+  assert.equal(control.getGate(swapped.gateId)?.status, "open");
 });

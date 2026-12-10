@@ -32,7 +32,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
 }
 
 type Row = Record<string, unknown>;
-interface Reader { works: Row[]; openGates: Row[]; frictions: Row[]; unknownEffects: Row[]; cursors: Row[] }
+interface Reader { works: Row[]; active: Row[]; openGates: Row[]; frictions: Row[]; unknownEffects: Row[]; cursors: Row[] }
 
 /** Opens the control store's database without writing: no migration, no cursor update, no lock held past the read. */
 export function readState(stateDir: string): Reader {
@@ -43,6 +43,7 @@ export function readState(stateDir: string): Reader {
     const all = (sql: string, ...args: (string | number)[]) => db.prepare(sql).all(...args) as Row[];
     return {
       works: all("SELECT * FROM works ORDER BY created_at DESC, work_id DESC LIMIT 200"),
+      active: all("SELECT * FROM works WHERE status IN ('running', 'blocked') ORDER BY created_at DESC, work_id DESC"),
       openGates: all("SELECT * FROM gates WHERE status = 'open' AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at, gate_id", new Date().toISOString()),
       frictions: all("SELECT * FROM frictions ORDER BY created_at DESC, friction_id DESC LIMIT 100"),
       unknownEffects: all("SELECT * FROM effects WHERE status = 'unknown' ORDER BY created_at, effect_id"),
@@ -70,7 +71,7 @@ const defaultHcExec = (args: readonly string[]) => new Promise<string>((resolve,
 /** Gathers one command's data. Reads never write: the store is opened read-only and Herdr is only listed. */
 export async function collect(options: CliOptions, hcExec: (args: readonly string[]) => Promise<string> = defaultHcExec): Promise<Record<string, unknown>> {
   const state = options.stateDir ? readState(options.stateDir) : undefined;
-  const active = state?.works.filter(work => work.status === "running" || work.status === "blocked") ?? [];
+  const active = state?.active ?? [];
   switch (options.command) {
     case "health": {
       if (!options.baseUrl) throw new Error(`health 需要 --base-url <url>。${usage}`);

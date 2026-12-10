@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { ControlStore, FrictionKind, GateRecord, WorkRecord, WorkStatus } from "./control_store.ts";
+import type { ControlStore, FrictionKind, GateRecord, PendingResume, WorkRecord, WorkStatus } from "./control_store.ts";
 import { herdrTerminalName, isLocalTerminalAddress, listLocalHerdrInventory, type LocalInventoryResult, type LocalTerminal, type LocalTerminalAddress } from "./herdr_inventory.ts";
 import { gitWorktrees, type WorktreeCleanupResult } from "./durable_worktree.ts";
 import type { PolicyProvider, RepoPolicy } from "./policy_provider.ts";
@@ -24,13 +24,13 @@ export function worktreeBranch(workId: string): string {
   return `durable/${createHash("sha256").update(workId, "utf8").digest("hex").slice(0, 12)}`;
 }
 
-export function gitWorktreePort(trustedRoots: readonly string[], options: { worktreeParentOverride?: string } = {}): WorktreePort {
+export function gitWorktreePort(trustedRoots: readonly string[], options: Parameters<typeof gitWorktrees>[1] = {}): WorktreePort {
   const provider = gitWorktrees(trustedRoots, options);
   const asWorkflow = (repoRoot: string, baseBranch: string | null) => ({ repoRoot, baseBranch: baseBranch ?? undefined, version: 2 } as never);
   return {
     path: (repoRoot, baseBranch, workId) => provider.path(asWorkflow(repoRoot, baseBranch), createHash("sha256").update(workId, "utf8").digest("hex")),
     ensure: async (repoRoot, baseBranch, workId, workspace) =>
-      provider.ensure(asWorkflow(repoRoot, baseBranch), createHash("sha256").update(workId, "utf8").digest("hex"), workspace, false),
+      provider.ensure(asWorkflow(repoRoot, baseBranch), createHash("sha256").update(workId, "utf8").digest("hex"), workspace, true),
     cleanup: async (repoRoot, baseBranch, workId, workspace) =>
       provider.cleanup!(asWorkflow(repoRoot, baseBranch), createHash("sha256").update(workId, "utf8").digest("hex"), workspace),
   };
@@ -144,7 +144,7 @@ export function renderTask(input: { workId: string; objective: string; repo: str
     "- `blocked`: you need a human decision. `gate` is REQUIRED: `kind` is a short lowercase identifier, `title` is one line,",
     "  `payload` is the exact question or draft, `options` lists the allowed answers. Omit or malform `gate` and the Bot opens an alert gate instead.",
     "- `failed`: the goal cannot be achieved. Explain why in `summary`.",
-    "- Write the receipt once, atomically (write a temp file in the same directory, then rename it over the target). Do not rewrite it later.",
+    "- Write each receipt atomically (write a temp file in the same directory, then rename it over the target). After a gate decision, write a new receipt when the work next settles.",
     "",
   ].join("\n");
 }
@@ -260,9 +260,29 @@ export class HerdrExecutor {
     return { sendState: "pending", ...meta };
   }
 
-  private findTerminal(snapshot: Exclude<LocalInventoryResult, "unknown">, work: WorkRecord): LocalTerminal | undefined {
+  private findTerminal(snapshot: LocalInventoryResult, work: WorkRecord): LocalTerminal | "absent" | "unknown" | "ownership_mismatch" {
+    if (snapshot === "unknown" || !snapshot.complete) return "unknown";
     const name = herdrTerminalName(work.workId);
-    return snapshot.terminals.find(terminal => terminal.address === work.herdrAddress || (terminal.name === name && work.herdrAddress === null));
+    const byName = snapshot.terminals.filter(terminal => terminal.name === name);
+    const byAddress = snapshot.terminals.find(terminal => terminal.address === work.herdrAddress);
+    if (byName.length > 1 || (byAddress && byAddress.name !== name)) return "ownership_mismatch";
+    const terminal = byAddress ?? byName[0];
+    if (!terminal) return "absent";
+    if (terminal.cwd && (!work.worktreePath || canonicalDirectory(terminal.cwd) !== canonicalDirectory(work.worktreePath))) {
+      return "ownership_mismatch";
+    }
+    if (!work.worktreePath && !work.herdrAddress) return "ownership_mismatch";
+    return terminal;
+  }
+
+  private ownershipFriction(work: WorkRecord, reason: string) {
+    const key = `ownership:${work.workId}`;
+    if (this.store.getRuntimeMeta(key) === reason) return;
+    this.store.atomic(() => {
+      this.store.recordFriction({ kind: "watchdog_alert", workId: work.workId, repo: work.repo,
+        summary: "Herdr ownership could not be confirmed; resources were preserved", details: { reason } });
+      this.store.setRuntimeMeta(key, reason);
+    });
   }
 
   private async notify(event: WorkUpdateEvent): Promise<void> {
@@ -342,115 +362,178 @@ export class HerdrExecutor {
       const work = this.store.getWork(workId);
       if (!work) throw new Error("work_not_found");
       if (isTerminalWorkStatus(work.status)) return { outcome: "ignored_terminal", status: work.status };
-      const repo = this.deps.policy.current().repos.get(work.repo);
-      if (!repo) throw new Error(`unknown_repository:${work.repo}`);
-      const snapshot = await this.readInventory();
-      if (snapshot === "unknown") return { outcome: "unknown", reason: "inventory_unavailable" };
-      const bound = this.findTerminal(snapshot, work);
-      if (bound?.state === "live") {
-        const worktreePath = work.worktreePath ?? bound.cwd ?? this.port().path(repo.repoRoot, repo.baseBranch, work.workId);
-    // Rebind only to a terminal running in our worktree; anything else belongs to someone else.
-    if (work.worktreePath && bound.cwd && canonicalDirectory(bound.cwd) !== canonicalDirectory(work.worktreePath)) {
-      throw new Error("herdr_terminal_worktree_mismatch");
-    }
-        this.store.updateWork(work.workId, { herdrAddress: bound.address, ...(work.worktreePath ? {} : { worktreePath }) });
-        try {
-          await this.sendInitial(work, bound.address);
-        } catch (error) {
-          await this.failWork(work, "herdr_dead", null, { kind: "herdr_dead", summary: "Bound Herdr terminal did not accept the initial message", details: { address: bound.address, state: "live", error: error instanceof Error ? error.message : "send_failed" } });
-          return { outcome: "failed", workId, reason: "herdr_dead" };
-        }
-        return { outcome: "rebound", workId, address: bound.address, worktreePath };
-      }
-      if (bound?.state === "finished") {
-        await this.markDead(work, bound, snapshot);
-        return { outcome: "failed", workId, reason: "herdr_dead" };
-      }
-      try {
-        const { address, worktreePath } = await this.launch(work, repo);
-        await this.sendInitial(this.store.getWork(workId)!, address);
-        return { outcome: "started", workId, address, worktreePath };
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : "launch_failed";
-        if (reason === "hc_run_failed") {
-          // The launch effect stays unknown: a terminal may exist that this host could not bind.
-          await this.failWork(work, "herdr_dead", null, { kind: "herdr_dead", summary: "Herdr run command failed; the launch effect is unknown", details: { address: null, state: "unknown", error: reason } });
-        } else {
-          await this.failWork(work, "launch_failed", null, this.launchFailure(reason));
-        }
-        return { outcome: "failed", workId, reason };
-      }
+      return this.startLocked(work, await this.readInventory());
     });
   }
 
-  /** Delivers text to the live terminal. A work that was never launched is launched first; a dead terminal fails the work. */
+  private async startLocked(work: WorkRecord, snapshot: LocalInventoryResult): Promise<StartResult> {
+    const workId = work.workId;
+    const bound = this.findTerminal(snapshot, work);
+    if (bound === "unknown" || bound === "ownership_mismatch") {
+      if (bound === "ownership_mismatch") this.ownershipFriction(work, bound);
+      return { outcome: "unknown", reason: "inventory_unavailable" };
+    }
+    if (bound !== "absent") {
+      if (bound.state === "finished") {
+        const applied = await this.readAndApplyReceipt(work);
+        if (applied?.state === "done" || applied?.state === "failed") return { outcome: "ignored_terminal", status: applied.work.status };
+        await this.markDead(work, bound);
+        return { outcome: "failed", workId, reason: "herdr_dead" };
+      }
+      this.store.updateWork(workId, { herdrAddress: bound.address });
+      for (const effect of this.store.listUnknownEffects(workId)) {
+        if (effect.kind === "herdr_work_start") this.store.reconcileEffect(effect.effectId, { address: bound.address });
+      }
+      try { await this.sendInitial(work, bound.address); }
+      catch { return { outcome: "unknown", reason: "inventory_unavailable" }; }
+      return { outcome: "rebound", workId, address: bound.address, worktreePath: work.worktreePath! };
+    }
+    if (work.herdrAddress) {
+      const applied = await this.readAndApplyReceipt(work);
+      if (applied?.state === "done" || applied?.state === "failed") return { outcome: "ignored_terminal", status: applied.work.status };
+      await this.markDead(work, undefined);
+      return { outcome: "failed", workId, reason: "herdr_dead" };
+    }
+    if (this.store.listUnknownEffects(workId).some(effect => effect.kind === "herdr_work_start")) {
+      this.ownershipFriction(work, "launch_unconfirmed");
+      return { outcome: "unknown", reason: "inventory_unavailable" };
+    }
+    let launched: Awaited<ReturnType<HerdrExecutor["launch"]>>;
+    try {
+      const repo = this.deps.policy.current().repos.get(work.repo);
+      if (!repo) throw new Error("unknown_repository");
+      launched = await this.launch(work, repo);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "launch_failed";
+      if (reason === "hc_run_failed") return { outcome: "unknown", reason: "inventory_unavailable" };
+      await this.failWork(work, "launch_failed", null, this.launchFailure(reason));
+      return { outcome: "failed", workId, reason };
+    }
+    const updated = this.store.getWork(workId)!;
+    const verified = this.findTerminal(await this.readInventory(), updated);
+    if (typeof verified === "string" || verified.state !== "live") return { outcome: "unknown", reason: "inventory_unavailable" };
+    try { await this.sendInitial(updated, verified.address); }
+    catch { return { outcome: "unknown", reason: "inventory_unavailable" }; }
+    return { outcome: "started", workId, ...launched };
+  }
+
+  /** Receipt and terminal reconciliation share the same work lock as follow-up and polling. */
   async send(workId: string, text: string): Promise<SendResult> {
     return this.store.withWorkLock(workId, async () => {
       const work = this.store.getWork(workId);
       if (!work) return { outcome: "not_found" };
-      if (isTerminalWorkStatus(work.status)) return { outcome: "ignored_terminal", status: work.status };
-      return this.deliver(work, text);
+      const current = await this.reconcile(work);
+      if (current.state === "terminal" || current.state === "done") return { outcome: "ignored_terminal", status: current.work.status };
+      if (current.state === "failed") return { outcome: "failed", workId, reason: current.reason ?? "failed" };
+      let address: LocalTerminalAddress;
+      if (current.state === "running") address = current.address;
+      else if (current.state === "blocked") {
+        const bound = this.findTerminal(await this.readInventory(), current.work);
+        if (typeof bound === "string" || bound.state !== "live") return { outcome: "unknown", reason: "inventory_unavailable" };
+        address = bound.address;
+      } else return { outcome: "unknown", reason: "inventory_unavailable" };
+      await this.deps.hcExec(["send", address, redactOutbound(text, this.secrets())]);
+      return { outcome: "sent", workId, address, launched: work.herdrAddress === null };
     });
   }
 
-  /** After a gate is decided: clears the consumed receipt, returns the work to running and delivers the decision. */
-  async resume(workId: string, text: string): Promise<SendResult> {
+  /** Upgrade an open gate which recorded the receipt path before file fingerprints were introduced. */
+  legacyGateReceiptHash(gate: GateRecord): string | undefined {
+    const work = this.store.getWork(gate.workId);
+    if (!work?.receiptPath || work.receiptPath !== gate.contextRef) return;
+    const receipt = this.readReceipt(work);
+    return receipt?.receipt.status === "blocked" ? receipt.hash : undefined;
+  }
+
+  async resume(workId: string): Promise<SendResult> {
     return this.store.withWorkLock(workId, async () => {
       const work = this.store.getWork(workId);
       if (!work) return { outcome: "not_found" };
       if (isTerminalWorkStatus(work.status)) return { outcome: "ignored_terminal", status: work.status };
-      if (work.status !== "blocked") return { outcome: "not_found" };
-      if (work.receiptPath) rmSync(work.receiptPath, { force: true });
-      this.store.transitionWork(workId, "running");
-      return this.deliver(this.store.getWork(workId)!, text);
+      const pending = this.store.getPendingResume(workId);
+      if (!pending) return { outcome: "not_found" };
+      return this.resumeLocked(work, pending);
     });
   }
 
-  private async deliver(work: WorkRecord, text: string): Promise<SendResult> {
-    const snapshot = await this.readInventory();
-    if (snapshot === "unknown") return { outcome: "unknown", reason: "inventory_unavailable" };
-    const bound = this.findTerminal(snapshot, work);
-    if (bound?.state === "live") {
-      await this.deps.hcExec(["send", bound.address, text]);
-      return { outcome: "sent", workId: work.workId, address: bound.address, launched: false };
+  private async resumeLocked(work: WorkRecord, pending: PendingResume): Promise<SendResult> {
+    const workId = work.workId;
+    const receipt = this.readReceipt(work);
+    if (receipt && receipt.hash !== pending.receiptHash && receipt.receipt.status !== "blocked") {
+      this.store.setPendingResume(workId, null);
+      const applied = await this.applyReceipt(work, receipt.receipt, receipt.hash);
+      if (applied.state === "done" || applied.state === "failed") return { outcome: "ignored_terminal", status: applied.work.status };
     }
-    if (work.herdrAddress !== null || bound?.state === "finished") {
-      await this.markDead(work, bound, snapshot);
-      return { outcome: "failed", workId: work.workId, reason: "herdr_dead" };
+    const bound = this.findTerminal(await this.readInventory(), work);
+    if (bound === "absent" && work.herdrAddress || typeof bound !== "string" && bound.state === "finished") {
+      const late = this.readReceipt(work);
+      if (late && late.hash !== pending.receiptHash && late.receipt.status !== "blocked") {
+        this.store.setPendingResume(workId, null);
+        const applied = await this.applyReceipt(work, late.receipt, late.hash);
+        if (applied.state === "done" || applied.state === "failed") return { outcome: "ignored_terminal", status: applied.work.status };
+      }
+      await this.markDead(work, bound === "absent" ? undefined : bound);
+      this.store.setPendingResume(workId, null);
+      return { outcome: "failed", workId, reason: "herdr_dead" };
     }
-    const repo = this.deps.policy.current().repos.get(work.repo);
-    if (!repo) throw new Error(`unknown_repository:${work.repo}`);
-    try {
-      const { address } = await this.launch(work, repo);
-      await this.deps.hcExec(["send", address, text]);
-      return { outcome: "sent", workId: work.workId, address, launched: true };
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : "launch_failed";
-      await this.failWork(work, "launch_failed", null, this.launchFailure(reason));
-      return { outcome: "failed", workId: work.workId, reason };
+    if (typeof bound === "string" || bound.state !== "live") {
+      this.ownershipFriction(work, `resume_${typeof bound === "string" ? bound : "finished"}`);
+      return { outcome: "unknown", reason: "inventory_unavailable" };
     }
+    try { await this.deps.hcExec(["send", bound.address, pending.text]); }
+    catch {
+      this.ownershipFriction(work, "resume_delivery_failed");
+      return { outcome: "unknown", reason: "inventory_unavailable" };
+    }
+    // Consuming the exact receipt in SQLite avoids unlinking a replacement written during delivery.
+    this.store.atomic(() => {
+      this.store.setRuntimeMeta(`consumed_receipt:${workId}`, { gateId: pending.gateId, hash: pending.receiptHash });
+      this.store.transitionWork(workId, "running");
+      this.store.setPendingResume(workId, null);
+      this.store.clearRuntimeMeta(`ownership:${workId}`);
+    });
+    return { outcome: "sent", workId, address: bound.address, launched: false };
   }
 
   /** A finished or absent terminal with no receipt is a dead worker: fail once, record friction, stop polling. */
-  private async markDead(work: WorkRecord, terminal: LocalTerminal | undefined, snapshot: Exclude<LocalInventoryResult, "unknown">): Promise<void> {
-    const diagnostic = work.sessionPath ? readLatestAssistantText(work.sessionPath) : null;
+  private async markDead(work: WorkRecord, terminal: LocalTerminal | undefined): Promise<void> {
+    let diagnostic: string | null = null;
+    try { if (work.sessionPath) diagnostic = readLatestAssistantText(work.sessionPath); } catch { /* Diagnostics are optional. */ }
     await this.failWork(work, "herdr_dead", diagnostic, { kind: "herdr_dead", summary: `Herdr terminal ${terminal ? "finished" : "absent"} without a receipt`, details: {
       address: terminal?.address ?? work.herdrAddress ?? null, state: terminal ? "finished" : "absent", exitCode: terminal?.exit_code ?? null,
-      herdrStatus: terminal?.status ?? null, inventoryComplete: snapshot.complete,
+      herdrStatus: terminal?.status ?? null, inventoryComplete: true,
       diagnostic: diagnostic === null ? null : redactOutbound(diagnostic, this.secrets()).slice(0, 1_500) || null } });
   }
 
-  private async applyReceipt(work: WorkRecord, receiptPath: string): Promise<InspectResult> {
-    const stat = lstatSync(receiptPath, { throwIfNoEntry: false });
-    if (!stat) return { state: "unknown", workId: work.workId };
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 1024 * 1024) return { state: "unknown", workId: work.workId };
-    const parsed = parseWorkReceipt(readFileSync(receiptPath, "utf8"), work.workId);
-    if (!parsed.ok) return { state: "unknown", workId: work.workId };
-    const { receipt } = parsed;
+  private readReceipt(work: WorkRecord): { receipt: WorkReceipt; hash: string } | undefined {
+    const path = work.receiptPath;
+    if (!path) return;
+    let file: number | undefined;
+    try {
+      file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const stat = fstatSync(file);
+      if (!stat.isFile() || stat.size > 1024 * 1024) return;
+      const raw = readFileSync(file, "utf8");
+      const parsed = parseWorkReceipt(raw, work.workId);
+      const hash = createHash("sha256").update(`${stat.dev}:${stat.ino}:${stat.mtimeMs}:`).update(raw).digest("hex");
+      const consumed = this.store.getRuntimeMeta<{ hash: string | null }>(`consumed_receipt:${work.workId}`);
+      if (parsed.ok && hash !== consumed?.hash) return { receipt: parsed.receipt, hash };
+    } catch (error) {
+      if (!["ENOENT", "ELOOP", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    } finally { if (file !== undefined) closeSync(file); }
+  }
+
+  private async readAndApplyReceipt(work: WorkRecord): Promise<InspectResult | undefined> {
+    const receipt = this.readReceipt(work);
+    return receipt && this.applyReceipt(work, receipt.receipt, receipt.hash);
+  }
+
+  private async applyReceipt(work: WorkRecord, receipt: WorkReceipt, hash: string): Promise<InspectResult> {
     const gateCheck = receipt.status === "blocked" && receipt.gate !== undefined ? validateReceiptGate(receipt.gate) : undefined;
     const summary = redactOutbound(receipt.summary, this.secrets()).slice(0, 1_500) || null;
     if (receipt.status === "completed") {
       this.store.transitionWork(work.workId, "done", { summary });
+      this.store.supersedeOpenGates(work.workId);
       const updated = this.store.getWork(work.workId)!;
       await this.notify({ workId: work.workId, status: "done", summary: updated.summary, reason: null });
       return { state: "done", work: updated, reason: null };
@@ -463,43 +546,68 @@ export class HerdrExecutor {
       await this.notify({ workId: work.workId, status: "failed", summary: updated.summary, reason: "worker_failed" });
       return { state: "failed", work: updated, reason: "worker_failed" };
     }
-    const open = this.store.listOpenGates(work.workId).filter(gate => gate.status === "open");
-    let gate: GateRecord;
-    if (open.length) {
-      gate = open[0]!;
-    } else {
+    const existing = this.store.listOpenGates(work.workId)[0];
+    const gate = this.store.atomic(() => {
+      if (work.status !== "blocked" || work.summary !== summary) this.store.transitionWork(work.workId, "blocked", { summary });
+      if (existing) return existing;
       if (gateCheck?.ok) {
-        gate = this.store.openGate({ workId: work.workId, channelId: work.channelId, kind: gateCheck.gate.kind, title: gateCheck.gate.title, payload: gateCheck.gate.payload,
-          contextRef: receiptPath });
-      } else {
-        gate = this.store.openGate({ workId: work.workId, channelId: work.channelId, kind: "alert", title: "Worker blocked without a valid gate",
-          payload: summary ?? "The worker reported blocked but did not provide a decision payload.", contextRef: receiptPath });
-        this.store.recordFriction({ kind: "watchdog_alert", workId: work.workId, repo: work.repo, summary: "Blocked receipt without a valid gate payload",
-          details: { gateError: gateCheck ? gateCheck.error : "receipt_missing_gate" } });
+        const input = gateCheck.gate;
+        return this.store.openGate({ workId: work.workId, channelId: work.channelId, kind: input.kind, title: input.title, payload: input.payload,
+          contextRef: `receipt:${hash}`, options: input.options?.length ? input.options : ["approve", "reject"] });
       }
-      await this.deps.onGateOpened?.({ gate, work: this.store.getWork(work.workId)! });
+      this.store.recordFriction({ kind: "watchdog_alert", workId: work.workId, repo: work.repo, summary: "Blocked receipt without a valid gate payload",
+        details: { gateError: gateCheck ? gateCheck.error : "receipt_missing_gate" } });
+      return this.store.openGate({ workId: work.workId, channelId: work.channelId, kind: "alert", title: "Worker blocked without a valid gate",
+        payload: summary ?? "The worker reported blocked but did not provide a decision payload.", contextRef: `receipt:${hash}` });
+    });
+    const blocked = this.store.getWork(work.workId)!;
+    if (!existing) await this.deps.onGateOpened?.({ gate, work: blocked });
+    return { state: "blocked", work: blocked, gate };
+  }
+
+  private async reconcile(work: WorkRecord): Promise<InspectResult> {
+    const workId = work.workId;
+    if (isTerminalWorkStatus(work.status)) return { state: "terminal", work };
+    const pending = this.store.getPendingResume(workId);
+    if (pending) {
+      const resumed = await this.resumeLocked(work, pending);
+      work = this.store.getWork(workId)!;
+      if (isTerminalWorkStatus(work.status)) return { state: "terminal", work };
+      if (resumed.outcome !== "sent") return { state: "unknown", workId };
     }
-    this.store.transitionWork(work.workId, "blocked", { summary });
-    return { state: "blocked", work: this.store.getWork(work.workId)!, gate };
+    const receipt = await this.readAndApplyReceipt(work);
+    if (receipt) return receipt;
+    const snapshot = await this.readInventory();
+    const bound = this.findTerminal(snapshot, work);
+    if (bound === "unknown" || bound === "ownership_mismatch") {
+      if (bound === "ownership_mismatch") this.ownershipFriction(work, bound);
+      return { state: "unknown", workId };
+    }
+    if (bound !== "absent" && bound.state === "finished" || bound === "absent" && work.herdrAddress !== null) {
+      // Recheck after the inventory round-trip, which can race the worker's final write.
+      const lateReceipt = await this.readAndApplyReceipt(work);
+      if (lateReceipt) return lateReceipt;
+      await this.markDead(work, bound === "absent" ? undefined : bound);
+      return { state: "failed", work: this.store.getWork(workId)!, reason: "herdr_dead" };
+    }
+    if (work.herdrAddress === null || this.launchMeta(workId).sendState !== "sent") {
+      const started = await this.startLocked(work, snapshot);
+      const updated = this.store.getWork(workId)!;
+      if (started.outcome === "started" || started.outcome === "rebound") {
+        return { state: "running", work: updated, address: started.address, herdrStatus: null };
+      }
+      if (started.outcome === "failed") return { state: "failed", work: updated, reason: updated.errorReason };
+      return { state: "unknown", workId };
+    }
+    if (bound === "absent") return { state: "unknown", workId };
+    this.store.clearRuntimeMeta(`ownership:${workId}`);
+    return { state: "running", work, address: bound.address, herdrStatus: bound.status ?? null };
   }
 
   async inspectOne(workId: string): Promise<InspectResult> {
     return this.store.withWorkLock(workId, async () => {
       const work = this.store.getWork(workId);
-      if (!work) return { state: "unknown", workId };
-      if (isTerminalWorkStatus(work.status)) return { state: "terminal", work };
-      if (work.receiptPath) {
-        const applied = await this.applyReceipt(work, work.receiptPath);
-        if (applied.state !== "unknown") return applied;
-      }
-      if (work.herdrAddress === null) return { state: "unknown", workId };
-      const snapshot = await this.readInventory();
-      if (snapshot === "unknown") return { state: "unknown", workId };
-      const bound = this.findTerminal(snapshot, work);
-      if (bound?.state === "live") return { state: "running", work, address: bound.address, herdrStatus: bound.status ?? null };
-      if (bound === undefined && !snapshot.complete) return { state: "unknown", workId };
-      await this.markDead(work, bound, snapshot);
-      return { state: "failed", work: this.store.getWork(workId)!, reason: "herdr_dead" };
+      return work ? this.reconcile(work) : { state: "unknown", workId };
     });
   }
 
@@ -526,23 +634,26 @@ export class HerdrExecutor {
         await this.notify({ workId, status: "handed_off", summary: updated.summary, reason: "forced_handoff" });
         return { outcome: "committed_terminal", work: updated, herdr: "preserved", worktree: null };
       }
-      const snapshot = await this.readInventory();
-      let herdr: HerdrStopOutcome = "unknown";
-      if (snapshot !== "unknown") {
-        const bound = this.findTerminal(snapshot, work);
-        // Herdr addresses can be reused: only a terminal carrying our name, or an unnamed one at our persisted address, is ours.
-        if (bound && bound.name !== undefined && bound.name !== herdrTerminalName(workId)) {
-          herdr = "ownership_mismatch";
-        } else if (bound) {
+      const bound = this.findTerminal(await this.readInventory(), work);
+      let herdr: HerdrStopOutcome;
+      if (typeof bound === "string") {
+        herdr = bound === "absent" && this.store.listUnknownEffects(workId).some(effect => effect.kind === "herdr_work_start")
+          ? "unknown" : bound;
+      } else {
+        try {
           if (bound.state === "live") await this.deps.hcExec(["kill", bound.address]);
-          await this.deps.hcExec(["rm", bound.address]);
-          herdr = "killed";
-        } else {
-          herdr = "absent";
-        }
+          const afterKill = this.findTerminal(await this.readInventory(), work);
+          if (afterKill === "absent") herdr = "killed";
+          else if (typeof afterKill === "string") herdr = afterKill;
+          else if (afterKill.state === "finished") {
+            await this.deps.hcExec(["rm", afterKill.address]);
+            herdr = "killed";
+          } else herdr = "unknown";
+        } catch { herdr = "unknown"; }
       }
+      if (herdr === "unknown" || herdr === "ownership_mismatch") this.ownershipFriction(work, herdr);
       let worktree: WorktreeCleanupResult | null = null;
-      if (work.worktreePath) {
+      if (work.worktreePath && (herdr === "killed" || herdr === "absent")) {
         const repo = this.deps.policy.current().repos.get(work.repo);
         try {
           worktree = await this.port().cleanup(repo?.repoRoot ?? work.worktreePath, repo?.baseBranch ?? null, workId, work.worktreePath);

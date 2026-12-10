@@ -64,7 +64,7 @@ export type DeployJob = {
 };
 
 /** Deterministic HumanGate card for a merged `discord-bot` PR; the hash pins SHA, command and risk scope. */
-export type MergeGate = { gateId: string; payloadHash: string; behind: number; subjects: readonly string[]; pullRequest: string };
+export type MergeGate = { gateId: string; payloadHash: string; behind: number; subjects: readonly string[]; pullRequest: string; deliveryPending?: true };
 
 type Pending = Pick<DeployJob, "id" | "currentSha" | "targetSha" | "requestedBy" | "channelId" | "createdAt"> & {
   scope: string;
@@ -369,34 +369,51 @@ async function kickstart(label: string) {
   if (result.code !== 0) throw new Error("无法启动部署 LaunchAgent，请核对加载状态。");
 }
 
+type DeployConfig = NonNullable<Instance["selfDeploy"]>;
+type SelfRepository = { repository: string; channelId: string };
+export type SelfDeployPolicy = {
+  deploy: DeployConfig;
+  guildId: string;
+  channelIds: ReadonlyMap<string, string>;
+  discordOperators: readonly string[];
+  githubOperators: readonly string[];
+  selfRepository?: SelfRepository;
+};
+
 export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, find, now = Date.now,
   gitRun = git, readRelease = readRuntimeRelease, startHelper = kickstart, randomId = () => randomBytes(6).toString("hex"),
-  redactSecrets = redactText, knownSecrets, selfRepository, isOperator, onError }: {
+  redactSecrets = redactText, knownSecrets, selfRepository, getPolicy, onError }: {
   instance: Instance; stateDir: string; baseUrl: string; signal: AbortSignal;
   send: SendReceipt; find?: FindReceipt; now?: () => number; gitRun?: Git;
   readRelease?: typeof readRuntimeRelease; startHelper?: (label: string) => Promise<void>;
   randomId?: () => string; redactSecrets?: Redact; knownSecrets?: () => readonly string[] | undefined;
   /** The Bot's own registered workflow; its presence enables the post-merge deployment card. */
-  selfRepository?: { repository: string; channelId: string }; onError?: DeployDiagnostic;
-  /** Live Discord operator ids of the deployment operator group; defaults to the startup snapshot. */
-  isOperator?: () => readonly string[];
+  selfRepository?: SelfRepository; onError?: DeployDiagnostic;
+  getPolicy?: () => SelfDeployPolicy | undefined;
 }) {
-  const config = instance.selfDeploy;
-  if (!config) return;
-  const deploy = config;
-  const runtime = readRelease();
-  if (!isLaunchAgentLabel(deploy.launchAgentLabel) || !isLaunchAgentLabel(deploy.helperLabel)) {
+  const current = getPolicy ?? (() => {
+    const deploy = instance?.selfDeploy;
+    if (!deploy) return;
+    const group = instance.approverGroups[deploy.operatorGroup];
+    return { deploy, guildId: instance.discord.guildId, channelIds: new Map(Object.entries(instance.discord.channelIds)),
+      discordOperators: group?.discordUserIds ?? [], githubOperators: group?.githubUserIds ?? [], selfRepository };
+  });
+  const initial = current();
+  if (!initial) return;
+  if (!isLaunchAgentLabel(initial.deploy.launchAgentLabel) || !isLaunchAgentLabel(initial.deploy.helperLabel)) {
     throw new Error("部署 LaunchAgent 标签无效");
   }
-  // Membership is read on every check so a policy reload takes effect without a restart.
-  const operators = () => new Set(isOperator?.() ?? instance.approverGroups[deploy.operatorGroup]?.discordUserIds ?? []);
-  const channels = deploy.allowedChannelAliases?.map(alias => instance.discord.channelIds[alias]);
-  const scope = createHash("sha256").update(JSON.stringify([instance.discord.guildId, baseUrl, config])).digest("hex");
+  const runtime = readRelease();
   const state = openSelfDeployState(stateDir);
   const monitor = createSelfDeployMonitor({ state, signal, send, find, now, redactSecrets, onError });
-  const allowed = (i: ChatInputCommandInteraction | ButtonInteraction) => i.guildId === instance.discord.guildId
-    && !i.user.bot && operators().has(i.user.id) && (!channels || channels.includes(i.channelId));
-  const channelAllowed = (channelId: string) => !channels || channels.includes(channelId);
+  const scopeOf = ({ guildId, deploy }: SelfDeployPolicy) => {
+    const { allowedChannelAliases: _channels, operatorGroup: _group, ...target } = deploy;
+    return createHash("sha256").update(JSON.stringify([guildId, baseUrl, target])).digest("hex");
+  };
+  const channelAllowed = (policy: SelfDeployPolicy, channelId: string) => !policy.deploy.allowedChannelAliases ||
+    policy.deploy.allowedChannelAliases.some(alias => policy.channelIds.get(alias) === channelId);
+  const allowed = (policy: SelfDeployPolicy | undefined, i: ChatInputCommandInteraction | ButtonInteraction): policy is SelfDeployPolicy =>
+    !!policy && i.guildId === policy.guildId && !i.user.bot && policy.discordOperators.includes(i.user.id) && channelAllowed(policy, i.channelId);
   const webPort = Number(URL.parse(baseUrl)?.port) || 80;
   const inFlightMergeKeys = new Set<string>();
   const busy = () => {
@@ -410,7 +427,7 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
 
   type Plan = { currentSha: string; targetSha: string; ahead: number; behind: number; subjects: string[] };
   // Shared by `/deploy` and the post-merge card so both resolve the same pinned target.
-  async function preflight(): Promise<Plan | { message: string }> {
+  async function preflight(deploy: DeployConfig): Promise<Plan | { message: string }> {
     const run = (argv: string[], timeout?: number) => gitRun(deploy.repoPath, argv, timeout);
     const { escapeMarkdown } = await import("discord.js");
     try {
@@ -435,26 +452,30 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
     }
   }
 
-  function cardText(plan: Plan) {
+  function cardText(plan: Plan, deploy: DeployConfig) {
     return `当前提交 ${plan.currentSha}\n目标提交 ${plan.targetSha}\n待更新 ${plan.behind} 条提交${plan.behind > 10 ? "，列出最近 10 条" : ""}\n${plan.subjects.join("\n")}\n重启前 typecheck ${deploy.preRestartTypecheck === false ? "关闭" : "开启"}。确认有效期 5 分钟。`;
   }
 
   const slash = async (i: ChatInputCommandInteraction) => {
     const { MessageFlags, ComponentType, ButtonStyle } = await import("discord.js");
     await i.deferReply({ flags: MessageFlags.Ephemeral });
-    if (!allowed(i)) { await i.editReply("此账号或频道无权部署。"); return; }
+    const policy = current();
+    if (!allowed(policy, i)) { await i.editReply("此账号或频道无权部署。"); return; }
     const existing = busy();
     if (existing) { await i.editReply(existing); return; }
-    const plan = await preflight();
+    const plan = await preflight(policy.deploy);
     if (!("behind" in plan)) { await i.editReply(plan.message); return; }
-    const { currentSha, targetSha, behind, subjects } = plan;
+    const { currentSha, targetSha } = plan;
+    const latest = current();
+    const scope = scopeOf(policy);
+    if (!allowed(latest, i) || scopeOf(latest) !== scope) { await i.editReply("部署权限或配置已变更，请重新预检。"); return; }
     try {
       signal.throwIfAborted();
       const id = randomId();
       if (!jobIdPattern.test(id) || state.readPending(id) || state.readJob(id)) throw new Error("无法分配部署编号");
       state.writePending({ id, currentSha, targetSha, channelId: i.channelId, requestedBy: i.user.id, createdAt: now(), scope });
       await i.editReply({
-        content: cardText(plan),
+        content: cardText(plan, latest.deploy),
         allowedMentions: { parse: [] }, flags: MessageFlags.SuppressEmbeds,
         components: [{ type: ComponentType.ActionRow, components: [
           { type: ComponentType.Button, custom_id: `self-deploy:confirm:${id}`, style: ButtonStyle.Danger, label: "确认部署" },
@@ -466,77 +487,90 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
     }
   };
 
-  function mergeGateRequest(pending: Pending) {
+  function mergeGateRequest(pending: Pending, policy: SelfDeployPolicy) {
     const gate = pending.gate!;
     return prepareHumanGate({
       gateId: gate.gateId, workId: `self-deploy:${pending.id}`, entry: "apply_change", kind: "approval", recognized: true,
       title: `合入 #${gate.pullRequest} 后部署确认`,
-      prompt: cardText({ currentSha: pending.currentSha, targetSha: pending.targetSha, ahead: 0, behind: gate.behind, subjects: [...gate.subjects] }),
+      prompt: cardText({ currentSha: pending.currentSha, targetSha: pending.targetSha, ahead: 0, behind: gate.behind, subjects: [...gate.subjects] }, policy.deploy),
       options: [{ id: "confirm", label: "确认部署" }, { id: "cancel", label: "取消" }],
-      pullRequest: `https://github.com/${selfRepository!.repository}/${gate.pullRequest}`,
+      pullRequest: `https://github.com/${policy.selfRepository!.repository}/${gate.pullRequest}`,
       sha: pending.targetSha, targetRef: pending.targetSha,
       command: `rollout --apply --expected-sha ${pending.targetSha}`,
-      blastRadius: `重启 LaunchAgent ${config!.launchAgentLabel}；失败自动回切并 45 秒核验。`,
+      blastRadius: `重启 LaunchAgent ${policy.deploy.launchAgentLabel}；失败自动回切并 45 秒核验。`,
       knownSecrets: knownSecrets?.() ?? [], webPort,
     });
   }
 
   // F4 Option A: a human merged a PR into `main`; offer the same confirmation as `/deploy`.
   async function postMerge(pr: MergedPullRequest): Promise<MergeCardResult> {
-    if (!selfRepository || pr.repository.toLowerCase() !== selfRepository.repository.toLowerCase()) {
+    const policy = current();
+    if (!policy?.selfRepository || pr.repository.toLowerCase() !== policy.selfRepository.repository.toLowerCase()) {
       return { offered: false, reason: "repository_not_self" };
     }
     // Fail closed: the gate hash must cover every runtime secret before any card leaves.
     if (!knownSecrets?.()) return { offered: false, reason: "secrets_unavailable" };
-    const channelId = selfRepository!.channelId;
-    const githubOperators = new Set(instance.approverGroups[config!.operatorGroup]?.githubUserIds);
-    if (!channelAllowed(channelId)) return { offered: false, reason: "channel_not_allowed" };
-    if (pr.mergedById == null || !githubOperators.has(String(pr.mergedById))) return { offered: false, reason: "merge_actor_not_operator" };
+    const channelId = policy.selfRepository.channelId;
+    if (!channelAllowed(policy, channelId)) return { offered: false, reason: "channel_not_allowed" };
+    if (pr.mergedById == null || !policy.githubOperators.includes(String(pr.mergedById))) return { offered: false, reason: "merge_actor_not_operator" };
     if (pr.baseBranch !== "main") return { offered: false, reason: "base_branch_not_main" };
     if (!deploySha.test(pr.headSha)) return { offered: false, reason: "head_sha_invalid" };
     // Claim synchronously: concurrent deliveries of the same merge must yield one card.
     const key = `${pr.repository.toLowerCase()}#${pr.number}`;
     if (inFlightMergeKeys.has(key)) return { offered: false, reason: "already_pending" };
     inFlightMergeKeys.add(key);
-    try { return await offerMerged(pr); } finally { inFlightMergeKeys.delete(key); }
+    try { return await offerMerged(pr, policy); } finally { inFlightMergeKeys.delete(key); }
   }
 
-  async function offerMerged(pr: MergedPullRequest): Promise<MergeCardResult> {
-    const channelId = selfRepository!.channelId;
-    const githubOperators = new Set(instance.approverGroups[deploy.operatorGroup]?.githubUserIds);
-    if (!channelAllowed(channelId)) return { offered: false, reason: "channel_not_allowed" };
+  async function offerMerged(pr: MergedPullRequest, policy: SelfDeployPolicy): Promise<MergeCardResult> {
+    const channelId = policy.selfRepository!.channelId;
+    const scope = scopeOf(policy);
     const existing = busy();
     if (existing) return { offered: false, reason: "busy" };
-    // Redelivered webhooks must not produce a second card for the same merged pull request.
-    if (state.pending().some(entry => entry.origin === "merge" && entry.gate?.pullRequest === String(pr.number))) {
-      return { offered: false, reason: "already_offered" };
+    const previous = state.pending().find(entry => entry.origin === "merge" && entry.gate?.pullRequest === String(pr.number) && entry.scope === scope);
+    if (previous?.gate) {
+      if (!previous.gate.deliveryPending) return { offered: false, reason: "already_offered" };
+      if (previous.channelId === channelId && now() < previous.createdAt + confirmationMs) return sendMergeCard(previous, policy);
+      state.removePending(previous.id);
     }
-    const plan = await preflight();
+    const plan = await preflight(policy.deploy);
     if (!("behind" in plan)) return { offered: false, reason: "not_deployable" };
     let contained: boolean;
-    try { contained = await gitRun(deploy.repoPath, ["rev-list", "--count", `${plan.targetSha}..${pr.headSha}`]) === "0"; }
+    try { contained = await gitRun(policy.deploy.repoPath, ["rev-list", "--count", `${plan.targetSha}..${pr.headSha}`]) === "0"; }
     catch { return { offered: false, reason: "not_deployable" }; }
     const target = validateRolloutTarget({ expectedSha: plan.targetSha, mainSha: plan.targetSha, mergedHeadContained: contained });
     if (!target.ok) return { offered: false, reason: target.reason };
+    const latest = current();
+    if (!latest || scopeOf(latest) !== scope || latest.selfRepository?.channelId !== channelId ||
+      latest.selfRepository.repository !== policy.selfRepository!.repository || !channelAllowed(latest, channelId) ||
+      !latest.githubOperators.includes(String(pr.mergedById))) return { offered: false, reason: "policy_changed" };
     signal.throwIfAborted();
     const id = randomId();
     if (!jobIdPattern.test(id) || state.readPending(id) || state.readJob(id)) throw new Error("无法分配部署编号");
     const gateId = mergeGateId(id);
     const pending: Pending = { id, currentSha: plan.currentSha, targetSha: plan.targetSha, channelId, requestedBy: `github:${pr.mergedById}`,
-      createdAt: now(), scope, origin: "merge", gate: { gateId, payloadHash: "", behind: plan.behind, subjects: plan.subjects, pullRequest: String(pr.number) } };
-    const prepared = mergeGateRequest(pending);
-    pending.gate!.payloadHash = prepared.request.payload.payloadHash;
+      createdAt: now(), scope, origin: "merge", gate: { gateId, payloadHash: "", behind: plan.behind, subjects: plan.subjects,
+        pullRequest: String(pr.number), deliveryPending: true } };
+    return sendMergeCard(pending, latest);
+  }
+
+  async function sendMergeCard(pending: Pending, policy: SelfDeployPolicy): Promise<MergeCardResult> {
+    const { id, channelId } = pending;
+    const gate = pending.gate!;
+    const prepared = mergeGateRequest(pending, policy);
+    gate.payloadHash = prepared.request.payload.payloadHash;
     state.writePending(pending);
     try {
       const { files, ...body } = renderHumanGatePayload(prepared);
       const message = { ...body, allowed_mentions: { parse: [] }, nonce: `self-deploy-merge:${id}`, enforce_nonce: true } as RESTPostAPIChannelMessageJSONBody;
       await send(channelId, message, signal, files);
+      delete gate.deliveryPending;
+      state.writePending(pending);
     } catch (error) {
-      state.removePending(id);
       if (!signal.aborted) onError?.("合入后部署确认卡发送失败");
       throw error;
     }
-    return { offered: true, id, gateId, targetSha: plan.targetSha };
+    return { offered: true, id, gateId: gate.gateId, targetSha: pending.targetSha };
   }
 
   // Merge gates this process settled, so a repeated click on its own card is answered, not passed through.
@@ -576,39 +610,45 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
     if (inFlightGateClaims.has(claimKey)) { await ephemeral(i, "部署确认正在处理，请稍候。"); return true; }
     inFlightGateClaims.add(claimKey);
     try {
-      if (gateId && found) {
-        const { MessageFlags } = await import("discord.js");
-        const respond = (content: string) => i.reply({ content, flags: MessageFlags.Ephemeral });
-        if (!allowed(i)) { await respond("此账号或频道无权部署。"); return true; }
-        const prepared = mergeGateRequest(found);
-      let reply;
-      try {
-        reply = validateHumanGateReply(prepared.request, { gateId: found.gate!.gateId, payloadHash: found.gate!.payloadHash, actorId: i.user.id,
-          sha: found.targetSha, optionId: merge![2], inputText: null }, [...operators()], { bot: i.user.bot });
-      } catch { await respond("部署确认无效或已使用。"); return true; }
-      if (found.scope !== scope || found.channelId !== i.channelId) { await respond("部署确认无效或已使用。"); return true; }
-      // The pending record is removed only after the claim above, so a second click cannot reach here.
-      state.removePending(found.id);
-      await confirm({ ...found, requestedBy: i.user.id }, reply.optionId === "cancel" ? "cancel" : "confirm", i);
-      return true;
-      }
       const { MessageFlags } = await import("discord.js");
       const respond = (content: string) => i.reply({ content, flags: MessageFlags.Ephemeral });
-      if (!allowed(i)) { await respond("此账号或频道无权部署。"); return true; }
+      const policy = current();
+      if (!allowed(policy, i)) { await respond("此账号或频道无权部署。"); return true; }
+      const scope = scopeOf(policy);
+      if (gateId && found) {
+        if (found.gate!.deliveryPending) { await respond("部署确认卡仍待送达确认，请稍后重试。"); return true; }
+        if (found.scope !== scope || found.channelId !== i.channelId || policy.selfRepository?.channelId !== i.channelId ||
+          !policy.githubOperators.includes(found.requestedBy.replace(/^github:/, ""))) {
+          await respond("部署确认无效或权限已变更。"); return true;
+        }
+        const prepared = mergeGateRequest(found, policy);
+        let reply;
+        try {
+          reply = validateHumanGateReply(prepared.request, { gateId: found.gate!.gateId, payloadHash: found.gate!.payloadHash, actorId: i.user.id,
+            sha: found.targetSha, optionId: merge![2], inputText: null }, [...policy.discordOperators], { bot: i.user.bot });
+        } catch { await respond("部署确认无效或已使用。"); return true; }
+        state.removePending(found.id);
+        await confirm({ ...found, requestedBy: i.user.id }, reply.optionId === "cancel" ? "cancel" : "confirm", i, policy.deploy, found.requestedBy.slice("github:".length));
+        return true;
+      }
       const [, action, id] = own!;
       const record = state.readPending(id);
-    if (!record || record.origin === "merge" || record.scope !== scope || record.channelId !== i.channelId || record.requestedBy !== i.user.id) {
-      await respond("部署确认无效或已使用。"); return true;
-    }
+      if (!record || record.origin === "merge" || record.scope !== scope || record.channelId !== i.channelId || record.requestedBy !== i.user.id) {
+        await respond("部署确认无效或已使用。"); return true;
+      }
       state.removePending(id);
-      await confirm(record, action as "confirm" | "cancel", i);
+      await confirm(record, action as "confirm" | "cancel", i, policy.deploy);
       return true;
     } finally { inFlightGateClaims.delete(claimKey); }
   };
 
-  async function confirm(record: Pending, action: "confirm" | "cancel", i: ButtonInteraction) {
+  async function confirm(record: Pending, action: "confirm" | "cancel", i: ButtonInteraction, deploy: DeployConfig, mergedBy?: string) {
     const { MessageFlags } = await import("discord.js");
     const respond = (content: string) => i.reply({ content, flags: MessageFlags.Ephemeral });
+    const latest = current();
+    if (!allowed(latest, i) || record.scope !== scopeOf(latest) || (mergedBy !== undefined && !latest.githubOperators.includes(mergedBy))) {
+      await respond("部署权限或配置已变更，请重新预检。"); return;
+    }
     const id = record.id;
     const { scope: _scope, gate: _gate, origin: _origin, ...pending } = record;
     if (now() >= pending.createdAt + confirmationMs) {

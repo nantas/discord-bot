@@ -32,7 +32,6 @@ const exec = promisify(execFile);
 const release = readRuntimeRelease();
 const instructions = readFileSync(new URL("./prompts/control-plane.md", import.meta.url), "utf8");
 let stopping = false;
-let botReady = false;
 let conversation: ConversationPort | undefined;
 let client: Client | undefined;
 let controlStore: ControlStore | undefined;
@@ -90,39 +89,54 @@ export async function openControlRuntime({ store, policy, port, github, isSelfAu
   snapshot, discordReady, selfDeploy, model, models, instructions, now = Date.now, report }: ControlRuntimeOptions) {
   const stateDir = policy.current().stateDir;
   const secrets = () => policy.knownSecrets();
-  const executor = new HerdrExecutor({ store, stateDir, policy, hcExec, worktrees,
+  const watchdog = new Watchdog({ relayCursor: () => store.getLatestCursor(relay.consumerId), discordReady, hcExec, now });
+  const track = async <T>(source: string, operation: () => Promise<T>, failed: (result: T) => boolean = () => false) => {
+    try {
+      const result = await operation();
+      if (failed(result)) watchdog.recordError(source);
+      else watchdog.recordSuccess(source);
+      return result;
+    } catch (error) {
+      if (!shutdown.signal.aborted) watchdog.recordError(source);
+      throw error;
+    }
+  };
+  const discordPort: ControlDiscordPort = { ...port, send: (...args) => track("Discord 投递", () => port.send(...args)) };
+  const runHerdr: typeof hcExec = args => track(`Herdr ${args[0]}`, () => hcExec(args));
+  const requestGitHub: typeof github = (input, init) => track("GitHub HTTP", () => github(input, init), response => response.status >= 500 || response.status === 429);
+  const eventTransport: RelayTransport = { ...relay, pull: (...args) => track("Relay 拉取", () => relay.pull(...args)),
+    ack: (...args) => track("Relay ACK", () => relay.ack(...args)) };
+  const executor = new HerdrExecutor({ store, stateDir, policy, hcExec: runHerdr, worktrees,
     onWorkUpdate: event => plane.onWorkUpdate(event).catch(error => report("工作状态通知失败", error)),
     onGateOpened: event => plane.presentGate(event).catch(error => report("确认卡发送失败", error)) });
-  const plane: ControlPlane = new ControlPlane({ store, policy, executor, discord: port, hcExec, health: snapshot, github: { fetcher: github },
+  const plane: ControlPlane = new ControlPlane({ store, policy, executor, discord: discordPort, hcExec: runHerdr, health: snapshot, github: { fetcher: requestGitHub },
     deploy: selfDeploy, shutdown, memory: () => memory, onError: error => report("控制面处理失败", error) });
   const memory: ConversationPort = await openConversationMemory({ statePath: join(stateDir, "control-plane.sqlite3"), models, model, instructions,
     tools: () => plane.tools(), now }).catch(error => { throw new Error("无法打开 Pi Durable SQLite 状态", { cause: error }); });
 
-  const readObject = createGitHubObjectReader(github, undefined, true);
-  const eventBus = new EventBus(store, relay,
+  const readObject = createGitHubObjectReader(requestGitHub, undefined, true);
+  const eventBus = new EventBus(store, eventTransport,
     () => policy.current().legacyWorkflows, {
       readObject, v2Workflows: () => new Map(policy.current().workflows.map(workflow => [workflow.repository, workflow])),
       readObjectV2: createV2ObjectReader({ readObject, resolveRepositoryId: async (repository, signal) => {
-        const response = await github(`https://api.github.com/repos/${repository}`, { signal });
+        const response = await requestGitHub(`https://api.github.com/repos/${repository}`, { signal });
         if (!response.ok) { await response.body?.cancel(); throw new Error(`repository_unavailable:${repository}`); }
         const identity = await response.json() as { full_name?: string; id?: number } | null;
         if (identity?.full_name?.toLowerCase() !== repository.toLowerCase() || typeof identity.id !== "number" || identity.id <= 0) throw new Error(`repository_identity_mismatch:${repository}`);
         return identity.id;
       } }).readObjectV2,
       routeV2: async intent => { await plane.onGitHubEvent(routedEvent(intent.pointer, intent.workflow, intent.state, intent.eventKey, intent.route, intent.commentBody)); },
-      readRecentObjects: createRecentGitHubObjectsReader(github),
-      pullRequestActivity: { ...createGitHubPullRequestActivityReaders(github), isSelfAuthor },
-      // Routine news is handed over untracked: the inbox records it, the control plane deduplicates by delivery identity.
-      enqueueAnnouncement: (workflow, event) => { void plane.onGitHubEvent({ ...event, repository: workflow.repository.toLowerCase() }).catch(error => report("GitHub 事件处理失败", error)); },
+      readRecentObjects: createRecentGitHubObjectsReader(requestGitHub),
+      pullRequestActivity: { ...createGitHubPullRequestActivityReaders(requestGitHub), isSelfAuthor },
+      enqueueAnnouncement: (workflow, event) => plane.onGitHubEvent({ ...event, repository: workflow.repository.toLowerCase() }),
       secrets, onPending: (operation, id) => report(`事件总线待处理 (${operation})${operation === "relay" ? ` ${redactOutbound(id)}` : ""}`),
     }, now);
-  const watchdog = new Watchdog({ relayCursor: () => store.getLatestCursor(relay.consumerId), discordReady, hcExec, now });
   const tick = () => {
     const current = policy.current();
     const channel = opsChannel(current);
     return watchdog.reportOnce(current, store, channel ? content => port.send(channel, content) : undefined);
   };
-  return { executor, plane, memory, eventBus, watchdog, tick };
+  return { executor, plane, memory, eventBus, watchdog, tick, track };
 }
 
 /** One composition root: policy, store, executor, control plane, event bus, watchdog, deploy, health and Discord. */
@@ -138,7 +152,7 @@ async function main() {
   const events = new EventStore(store, first.relay.consumerId);
   const hcExec = async (args: readonly string[]) => (await exec("hc", args, { timeout: 15_000, signal: shutdown.signal })).stdout;
   const count = (table: string) => Number(store.db.prepare(`SELECT count(*) AS total FROM ${table}`).get()!.total);
-  const snapshot = (): HealthSnapshot => ({ ok: true, ready: botReady && !shutdown.signal.aborted, pid: process.pid, startedAt, release,
+  const snapshot = (): HealthSnapshot => ({ ok: true, ready: !!client?.isReady() && !shutdown.signal.aborted, pid: process.pid, startedAt, release,
     worksCount: store.listActiveWorks().length, gatesCount: store.listOpenGates().length, frictionsCount: count("frictions"), runtimeVersion: 3 });
   healthServer = await startHealthServer({ ...first.webListener, getSnapshot: snapshot });
 
@@ -150,31 +164,39 @@ async function main() {
       return current.legacyWorkflows.has(repo) || current.workflows.some(workflow => workflow.repository === repo);
     }, excludedAuthors: () => policy.current().excludedAuthors });
   const { models, modelRef } = await configureControlModels({ baseUrl: first.magpie.baseUrl, apiKey: resolveSecret(config.instance.magpie.secretRef), modelId: first.magpie.model });
-  const selfDeploy = config.instance.selfDeploy ? createSelfDeploy({ instance: config.instance, stateDir: state.directory,
+  const selfDeploy = createSelfDeploy({ instance: config.instance, stateDir: state.directory,
     baseUrl: `http://${healthServer.host}:${healthServer.port}/`, signal: shutdown.signal, knownSecrets: secrets,
-    redactSecrets: text => redactOutbound(text, secrets()), isOperator: () => policy.current().approverGroups.get(config.instance.selfDeploy!.operatorGroup)?.discordUserIds ?? [],
-    selfRepository: selfRepository(policy.current()), find: (...args) => discordPresentationPort(discord).find(...args),
+    redactSecrets: text => redactOutbound(text, secrets()), getPolicy: () => {
+      const current = policy.current();
+      const deploy = current.selfDeploy;
+      if (!deploy) return;
+      const group = current.approverGroups.get(deploy.operatorGroup);
+      return { deploy, guildId: current.discord.guildId, channelIds: current.discord.channelIds,
+        discordOperators: group?.discordUserIds ?? [], githubOperators: group?.githubUserIds ?? [], selfRepository: selfRepository(current) };
+    }, find: (...args) => discordPresentationPort(discord).find(...args),
     async send(channel, body, signal, files) { await discord.rest.post(Routes.channelMessages(channel), { body, signal, ...(files?.length ? { files: [...files] } : {}) }); },
-    onError: message => report(message) }) : undefined;
+    onError: message => report(message) });
   const deploy: DeployInteractions | undefined = selfDeploy && { slash: async interaction => selfDeploy.slash(interaction as ChatInputCommandInteraction),
     button: interaction => selfDeploy.button(interaction as ButtonInteraction) };
 
   const relay = createRelayTransport(first.relay.baseUrl, first.relay.consumerId, resolveSecret(config.instance.relay.secretRef));
-  const { executor, plane, memory, eventBus, watchdog, tick } = await openControlRuntime({ store, policy, port, github, isSelfAuthor: github.isSelfAuthor,
-    relay, hcExec, shutdown, snapshot, discordReady: () => botReady, selfDeploy, model: modelRef, models, instructions, report });
+  const { executor, plane, memory, eventBus, watchdog, tick, track } = await openControlRuntime({ store, policy, port, github, isSelfAuthor: github.isSelfAuthor,
+    relay, hcExec, shutdown, snapshot, discordReady: () => discord.isReady() && !shutdown.signal.aborted, selfDeploy, model: modelRef, models, instructions, report });
   conversation = memory;
   watchdog.start(shutdown.signal, tick);
 
   finishDiscord = listenDiscord(discord, { guildId: config.instance.discord.guildId, shutdown, controlPlane: plane,
     channelIds: () => new Set(policy.current().discord.channelIds.values()), deploy, onError: error => report("Discord 输入处理失败", error) });
-  discord.on(Events.Error, error => report("Discord 客户端错误", error));
+  discord.on(Events.Error, error => { watchdog.recordError("Discord 网关"); report("Discord 客户端错误", error); });
+  discord.on(Events.ShardDisconnect, () => watchdog.recordError("Discord 网关"));
+  discord.on(Events.ShardResume, () => watchdog.recordSuccess("Discord 网关"));
+  discord.on(Events.ShardReady, () => watchdog.recordSuccess("Discord 网关"));
   discord.once(Events.ClientReady, (ready) => {
     if (shutdown.signal.aborted) return;
-    botReady = true;
     void selfDeploy?.monitor.scan();
     void registerCommands(ready, config.instance.discord.guildId, !!selfDeploy).catch(error => report("注册斜杠命令失败", error));
     void eventBus.run(shutdown.signal).catch(() => { report("事件总线循环退出"); process.exitCode = 1; stop(); });
-    void (async () => { while (!shutdown.signal.aborted) { await executor.pollActive().catch(error => report("工作轮询失败", error)); await sleep(5_000, undefined, { signal: shutdown.signal, ref: false }).catch(() => {}); } })();
+    void (async () => { while (!shutdown.signal.aborted) { await track("工作轮询", () => executor.pollActive()).catch(error => report("工作轮询失败", error)); await sleep(5_000, undefined, { signal: shutdown.signal, ref: false }).catch(() => {}); } })();
     logReady();
   });
   try { await discord.login(resolveSecret(config.instance.discord.secretRef)); } catch (error) { throw new Error("Discord 登录失败", { cause: error }); }

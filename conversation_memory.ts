@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, linkSync, rmSync } from "node:fs";
 import { backup, DatabaseSync } from "node:sqlite";
 import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
-import { AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, defineExtension, Harness, UserEntry, type ConversationId,
+import { AssistantEntry, configure, createRegistry, defineDocFamily, defineExtension, Harness, UserEntry, type ConversationId,
   type ModelRef, type ToolRegistration } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Models } from "@earendil-works/pi-ai/models";
@@ -17,14 +17,11 @@ export interface ConversationPort {
   close(): Promise<void>;
 }
 
+export const githubTriageActor = "system:github";
+
 const ChannelConversation = defineDocFamily<{ id: ConversationId | null }, null>({
   kind: "control-plane.channel-conversation", version: 1, scope: "session", family: true,
   initial: () => ({ id: null }), checkpointWhen: () => true,
-});
-
-const ChannelScope = defineDoc<{ channelId: string; requesterId: string }>({
-  kind: "control-plane.channel-scope", version: 1, scope: "conversation", history: "latest", fork: "initial",
-  initial: () => ({ channelId: "", requesterId: "" }), checkpointWhen: () => true,
 });
 
 export type DurableSqliteBackupResult = { backedUp: boolean; backupPath?: string; existingVersion?: number };
@@ -119,44 +116,53 @@ export async function openConversationMemory({ statePath, models, model, instruc
   harness.resume();
   const configuration = () => ({ model, instructions, extensions: [extension], tools: registrations });
 
-  async function conversation(channelId: string, requesterId: string, context: Context) {
+  async function conversation(scope: string, context: Context) {
     const conversationId = await root.commit(async tx => {
-      const session = await tx.doc(ChannelConversation, `channel:${channelId}`, null);
+      const session = await tx.doc(ChannelConversation, scope, null);
       if (session.id === null) {
         const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
         await configure(tx, created.id, configuration());
-        Object.assign(await tx.doc(ChannelScope, created.id), { channelId, requesterId });
         session.id = created.id;
-      } else {
-        Object.assign(await tx.doc(ChannelScope, session.id), { channelId, requesterId });
       }
-      turns.set(session.id, { channelId, requesterId });
       return session.id;
     }, context);
     return harness.conversation(conversationId, context);
   }
 
+  const asks = new Map<string, Promise<unknown>>();
   return {
     turnOf: conversationId => turns.get(conversationId),
     async ask(channelId, requestId, text, requesterId, signal) {
-      const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
-      const target = await conversation(channelId, requesterId, context);
-      if (!target) throw new Error("control_plane_conversation_missing");
-      const submissionId = await target.commit(async tx => (await tx.submissionByRequest(target.id, requestId))?.id ??
-        awaitWithContext(target.admit(tx, { type: "input", requestId, content: text, whenBusy: "followUp" }), context), context);
-      const submission = await harness.submission(submissionId, context);
-      if (!submission) throw new Error("control_plane_submission_missing");
-      const result = await submission.wait(context);
-      if (result.status !== "done" || result.type === "continue" || result.answer === undefined) return null;
-      return target.commit(async tx => {
-        const entry = await tx.entry(AssistantEntry, result.answer);
-        const message = entry?.model?.[0];
-        if (message?.role !== "assistant") return null;
-        return message.content.filter(part => part.type === "text").map(part => part.text).join("\n").trim() || null;
-      }, context);
+      const scope = requesterId === githubTriageActor ? `triage:${channelId}` : `channel:${channelId}`;
+      const previous = asks.get(scope) ?? Promise.resolve();
+      const task = previous.catch(() => undefined).then(async () => {
+        signal.throwIfAborted();
+        const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
+        const target = await conversation(scope, context);
+        if (!target) throw new Error("control_plane_conversation_missing");
+        turns.set(target.id, { channelId, requesterId });
+        try {
+          const submissionId = await target.commit(async tx => (await tx.submissionByRequest(target.id, requestId))?.id ??
+            awaitWithContext(target.admit(tx, { type: "input", requestId, content: text, whenBusy: "followUp" }), context), context);
+          const submission = await harness.submission(submissionId, context);
+          if (!submission) throw new Error("control_plane_submission_missing");
+          const result = await submission.wait(context);
+          if (result.status !== "done" || result.type === "continue" || result.answer === undefined) return null;
+          return await target.commit(async tx => {
+            const entry = await tx.entry(AssistantEntry, result.answer);
+            const message = entry?.model?.[0];
+            if (message?.role !== "assistant") return null;
+            return message.content.filter(part => part.type === "text").map(part => part.text).join("\n").trim() || null;
+          }, context);
+        } finally { turns.delete(target.id); }
+      });
+      asks.set(scope, task);
+      try { return await task; }
+      finally { if (asks.get(scope) === task) asks.delete(scope); }
     },
+
     async observe(channelId, note) {
-      const target = await conversation(channelId, "", BACKGROUND_CONTEXT);
+      const target = await conversation(`channel:${channelId}`, BACKGROUND_CONTEXT);
       if (!target) throw new Error("control_plane_conversation_missing");
       await target.commit(tx => target.admit(tx, { type: "write", entry: { kind: UserEntry.kind,
         model: [{ role: "user", content: note, timestamp: now() }] } }), BACKGROUND_CONTEXT);

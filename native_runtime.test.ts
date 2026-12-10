@@ -716,6 +716,26 @@ else if (args[0] === 'step') {
         guilds: { fetch: async () => ({ commands: { fetch: async () => new Map(), set: async () => new Map() } }) },
       });
     };
+    if (mode === 'reconnect') {
+      const originalLogin = Client.prototype.login;
+      let ready = false;
+      Client.prototype.isReady = () => ready;
+      Client.prototype.login = async function (token) {
+        await originalLogin.call(this, token);
+        const url = 'http://127.0.0.1:' + process.env.C1_WEB_PORT + '/health';
+        const getReady = async () => (await (await loopbackFetch(url)).json()).ready;
+        ready = true;
+        assert.equal(await getReady(), true);
+        ready = false;
+        this.emit(Events.ShardDisconnect, {}, 0);
+        this.emit(Events.ShardReconnecting, 0);
+        assert.equal(await getReady(), false);
+        ready = true;
+        this.emit(Events.ShardResume, 0, 0);
+        assert.equal(await getReady(), true);
+        console.log('fake Discord reconnected');
+      };
+    }
     Client.prototype.destroy = async function () { console.log('fake Discord disconnected'); };
   `);
   // Reserve two distinct loopback ports together, then release them before starting the child.
@@ -841,6 +861,13 @@ test("the native read port refuses every write and stays inside verified reposit
   assertNoCredentials(result.stdout, result.stderr);
   assert.equal(result.status, 0, result.stderr || String(result.error));
   assert.equal(result.stdout.trim(), "fake GitHub token request");
+});
+
+test("native health follows the current Discord gateway readiness through disconnect and reconnect", async context => {
+  const f = fixture(context);
+  const { args, options } = await childFixture(f);
+  const result = await runUntil(args, options("reconnect"), "fake Discord reconnected", "SIGTERM");
+  assert.equal(result.code, 0, result.stderr);
 });
 
 test("native process ACKs the relay page and stores the verified pointer without a legacy dispatch", async (context) => {
