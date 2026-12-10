@@ -2811,3 +2811,287 @@ test("R5 Blockers 5 & 6 and Fix 7: repos error/secret redaction, blocked gate se
   const loaded = await reader.readForHost({ repository: "owner/new-repo", kind: "issue", number: 1 });
   assert.equal(loaded.title, "ok");
 });
+
+test("R5-round2 Blocker 1: concurrent modal submissions on same gate deliver once and reject second", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sth-r5r2-b1-"));
+  const repoDir = join(dir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test");
+  const store = new DurableStore(eventStore);
+  const storage = await openNodeSqliteStorage(join(dir, "durable.sqlite3"));
+  const models = createModels();
+  const registry = createRegistry();
+  const workId = workKey("owner/alpha", "issue#21", "race-modal");
+
+  const sentMessages: string[] = [];
+  const hcExec = async (args: string[]): Promise<string> => {
+    if (args[0] === "ls") {
+      return JSON.stringify({ terminals: [{ address: "t21", name: herdrWorkTerminalName(workId), state: "live", status: "blocked", cwd: repoDir }] });
+    }
+    if (args[0] === "send") {
+      await delay(25);
+      sentMessages.push(args.at(-1)!);
+      return JSON.stringify({ sent: true });
+    }
+    throw new Error(`unexpected hc command: ${args.join(" ")}`);
+  };
+
+  const adapter = createHerdrWorkAdapter({ store, stateDir: dir, hcExec });
+  const presented: HumanGateRequest[] = [];
+  let harness!: Harness;
+  const host = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "bot-1", githubApp: "app-1" },
+    github: { read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } }, write: { async write() { return "unused"; } } },
+    worktrees: { async ensure() { return { path: repoDir }; } },
+    registryContext: async (repository) => ({ repository, localPath: repoDir, agentsPath: "AGENTS.md", promptPaths: [] }),
+    presentGate: async (req) => { presented.push(req); },
+    revalidateApplyChange: async () => ({ ok: true }),
+    herdrWorkAdapter: adapter,
+  });
+  registry.install(host.scopeExtension());
+  harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  store.registerWorkIndex({
+    workId,
+    repository: "owner/alpha",
+    target: "issue#21",
+    anchorTaskId: "t-21",
+    childConversationId: `herdr:${herdrWorkTerminalName(workId)}`,
+    discordScopeId: "channel:100",
+  });
+  eventStore.db.prepare(
+    `INSERT INTO herdr_work_handles (work_id, terminal_name, address, session_path, repo_path, initial_send_state, updated_at)
+     VALUES (?, ?, 't21', ?, ?, 'sent', ?)`,
+  ).run(workId, herdrWorkTerminalName(workId), herdrWorkSessionPath(dir, workId), repoDir, Date.now());
+
+  await host.presentExternalBlockedGate({ workId, question: "Single answer please?", gateKey: "gk-race" });
+  const gateId = presented[0]!.gateId;
+
+  const submit = async (text: string) => {
+    const replies: string[] = [];
+    await dispatchHumanGateModal({
+      customId: `hg-modal:${gateId}`,
+      user: { id: "op-1", bot: false },
+      fields: { getTextInputValue: () => text },
+    }, {
+      host,
+      isActorAuthorized: () => true,
+      reply: async (msg) => { replies.push(msg); },
+    });
+    return replies[0];
+  };
+
+  const [r1, r2] = await Promise.all([submit("answer one"), submit("answer two")]);
+  assert.deepEqual(sentMessages, ["answer one"]);
+  assert.equal(r1, "已提交，事务将继续推进。");
+  assert.equal(r2, "确认卡无效或已过期。");
+});
+
+test("R5-round2 Blocker 2: Pi Durable ask_operator(kind=input) opens modal on hg:<id>:input and wakes signal with inputText", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sth-r5r2-b2-"));
+  const repoDir = join(dir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test");
+  const store = new DurableStore(eventStore);
+  const storage = await openNodeSqliteStorage(join(dir, "durable.sqlite3"));
+
+  let gateSeenResolve!: (req: HumanGateRequest) => void;
+  const gateSeen = new Promise<HumanGateRequest>((resolve) => { gateSeenResolve = resolve; });
+
+  const models = createModels();
+  const faux = fauxProvider({ models: [{ id: "faux-model" }] });
+  models.setProvider(faux.provider);
+  faux.setResponses([
+    () => fauxAssistantMessage([
+      fauxToolCall("ask_operator", {
+        kind: "input",
+        title: "Need target branch",
+        prompt: "Which branch should I inspect?",
+      }),
+    ], { stopReason: "toolUse" }),
+    () => fauxAssistantMessage([fauxText("completed after input")]),
+  ]);
+
+  const registry = createRegistry();
+  let harness!: Harness;
+  const host = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "bot-1", githubApp: "app-1" },
+    github: { read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } }, write: { async write() { return "unused"; } } },
+    worktrees: { async ensure() { return { path: repoDir }; } },
+    registryContext: async (repository) => ({ repository, localPath: repoDir, agentsPath: "AGENTS.md", promptPaths: [] }),
+    presentGate: async (req) => { gateSeenResolve(req); },
+    revalidateApplyChange: async () => ({ ok: true }),
+  });
+
+  const childExt = host.childExtension("read");
+  registry.install(host.scopeExtension());
+  registry.install(childExt);
+  harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  harness.resume();
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  const root = await harness.root(BACKGROUND_CONTEXT);
+  const childId = await root.commit(async (tx) => {
+    const c = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    await configure(tx, c.id, {
+      model: MODEL_REF,
+      instructions: "child",
+      extensions: [childExt],
+      tools: host.childTools("read"),
+    });
+    return c.id;
+  }, BACKGROUND_CONTEXT);
+
+  const workId = workKey("owner/alpha", "issue#22", "durable-input");
+  store.registerWorkIndex({
+    workId,
+    repository: "owner/alpha",
+    target: "issue#22",
+    anchorTaskId: "t-22",
+    childConversationId: String(childId),
+    discordScopeId: "channel:100",
+  });
+
+  const childConv = await harness.conversation(childId, BACKGROUND_CONTEXT);
+  await childConv!.submit({ type: "input", requestId: "req-22", content: "start", whenBusy: "followUp" }, BACKGROUND_CONTEXT);
+
+  const req = await gateSeen;
+  assert.equal(req.payload.kind, "input");
+  assert.equal(host.getPendingGate(req.gateId)?.kind, "input");
+
+  const rendered = renderHumanGatePayload({ request: req, webPort: 4180 });
+  const actionRows = (rendered.components[0]?.components ?? []).filter(
+    (c): c is { type: number; components: { type: number; style: number; custom_id: string; label: string; disabled: boolean }[] } => c.type === 1,
+  );
+  const btn = actionRows[0]!.components[0]!;
+  assert.equal(btn.custom_id, `hg:${req.gateId}:input`);
+
+  const modals: { custom_id: string }[] = [];
+  const btnHandled = await dispatchHumanGateButton({
+    customId: btn.custom_id,
+    user: { id: "op-1", bot: false },
+    showModal: async (m) => { modals.push(m); },
+  }, {
+    deployButton: async () => false,
+    host,
+    isActorAuthorized: () => true,
+    reply: async () => assert.fail("button must open modal instead of replying"),
+  });
+  assert.equal(btnHandled, true);
+  assert.equal(modals[0]?.custom_id, `hg-modal:${req.gateId}`);
+
+  // Confirm signal was NOT woken by button click
+  const entriesBeforeModal = await childConv!.entries({}, 50, undefined, BACKGROUND_CONTEXT);
+  assert.equal(entriesBeforeModal.items.some((e) => ToolResultEntry.is(e)), false);
+
+  const modalReplies: string[] = [];
+  const modalHandled = await dispatchHumanGateModal({
+    customId: modals[0]!.custom_id,
+    user: { id: "op-1", bot: false },
+    fields: { getTextInputValue: () => "Proceed with option A" },
+  }, {
+    host,
+    isActorAuthorized: () => true,
+    reply: async (msg) => { modalReplies.push(msg); },
+  });
+  assert.equal(modalHandled, true);
+  assert.equal(modalReplies[0], "已提交，事务将继续推进。");
+
+  let askResult: unknown;
+  for (let i = 0; i < 40; i += 1) {
+    const entriesAfterModal = await childConv!.entries({}, 50, undefined, BACKGROUND_CONTEXT);
+    askResult = entriesAfterModal.items.find((e) => ToolResultEntry.is(e));
+    if (askResult) break;
+    await delay(25);
+  }
+  assert.ok(askResult);
+  const askJson = JSON.stringify(askResult);
+  assert.equal(askJson.includes("Proceed with option A"), true);
+  assert.equal(askJson.includes('\\"optionId\\":null'), true);
+});
+
+test("R5-round2 Fix 3: concurrent stopWork(handed_off) during presentGate prevents persisting stale herdr_pending_gates", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sth-r5r2-f3-"));
+  const repoDir = join(dir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  const eventStore = new EventStore(join(dir, "events.sqlite3"), "test");
+  const store = new DurableStore(eventStore);
+  const storage = await openNodeSqliteStorage(join(dir, "durable.sqlite3"));
+  const models = createModels();
+  const registry = createRegistry();
+  const workId = workKey("owner/alpha", "issue#23", "race-stop");
+
+  const hcExec = async (args: string[]): Promise<string> => {
+    if (args[0] === "ls") {
+      return JSON.stringify({ terminals: [{ address: "t23", name: herdrWorkTerminalName(workId), state: "live", status: "blocked", cwd: repoDir }] });
+    }
+    throw new Error(`unexpected hc command: ${args.join(" ")}`);
+  };
+
+  let gateInFlight!: () => void;
+  const gateStarted = new Promise<void>((resolve) => { gateInFlight = resolve; });
+  let releasePresentGate!: () => void;
+  const presentGateBarrier = new Promise<void>((resolve) => { releasePresentGate = resolve; });
+
+  const adapter = createHerdrWorkAdapter({ store, stateDir: dir, hcExec });
+  let harness!: Harness;
+  const host = openSemanticToolHost({
+    get harness() { return harness; },
+    store,
+    models: { scope: MODEL_REF, child: MODEL_REF },
+    serviceIdentity: { actorId: "bot-1", githubApp: "app-1" },
+    github: { read: { async readObject({ repository, kind, number }) { return { repository, kind, number }; } }, write: { async write() { return "unused"; } } },
+    worktrees: { async ensure() { return { path: repoDir }; } },
+    registryContext: async (repository) => ({ repository, localPath: repoDir, agentsPath: "AGENTS.md", promptPaths: [] }),
+    presentGate: async () => {
+      gateInFlight();
+      await presentGateBarrier;
+    },
+    revalidateApplyChange: async () => ({ ok: true }),
+    herdrWorkAdapter: adapter,
+  });
+  registry.install(host.scopeExtension());
+  harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
+  t.after(async () => {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    eventStore.close();
+  });
+
+  store.registerWorkIndex({
+    workId,
+    repository: "owner/alpha",
+    target: "issue#23",
+    anchorTaskId: "t-23",
+    childConversationId: `herdr:${herdrWorkTerminalName(workId)}`,
+    discordScopeId: "channel:100",
+  });
+  eventStore.db.prepare(
+    `INSERT INTO herdr_work_handles (work_id, terminal_name, address, session_path, repo_path, initial_send_state, updated_at)
+     VALUES (?, ?, 't23', ?, ?, 'sent', ?)`,
+  ).run(workId, herdrWorkTerminalName(workId), herdrWorkSessionPath(dir, workId), repoDir, Date.now());
+
+  const presentPromise = host.presentExternalBlockedGate({ workId, question: "Need input", gateKey: "gk-race-stop" });
+  await gateStarted;
+  const stopOutcome = await host.stopWork({ workId, disposition: "handed_off", reason: "human_takeover" });
+  assert.equal(stopOutcome.outcome, "committed_terminal");
+  releasePresentGate();
+
+  const presentOutcome = await presentPromise;
+  assert.equal(presentOutcome.status, "ignored_terminal");
+  assert.equal(host.getPendingGate(presentOutcome.gateId), undefined);
+  const countRow = eventStore.db.prepare(`SELECT COUNT(*) AS count FROM herdr_pending_gates WHERE work_id = ?`).get(workId) as { count: number };
+  assert.equal(countRow.count, 0);
+});

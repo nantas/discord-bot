@@ -739,30 +739,42 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       created_at INTEGER NOT NULL
     ) STRICT;
   `);
+  const v2GateCols = deps.store.events.db.prepare(`PRAGMA table_info(v2_pending_gates)`).all() as { name?: unknown }[];
+  if (!v2GateCols.some((c) => c.name === "kind")) {
+    deps.store.events.db.exec(`ALTER TABLE v2_pending_gates ADD COLUMN kind TEXT`);
+  }
 
   function savePendingGate(entry: PendingGateEntry): void {
     pendingGates.set(entry.gateId, entry);
     deps.store.events.db.prepare(
-      `INSERT OR REPLACE INTO v2_pending_gates (gate_id, work_id, task_id, payload_hash, expected_sha, entry)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(entry.gateId, entry.workId, String(entry.taskId), entry.payloadHash, entry.expectedSha, entry.entry);
+      `INSERT OR REPLACE INTO v2_pending_gates (gate_id, work_id, task_id, payload_hash, expected_sha, entry, kind)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(entry.gateId, entry.workId, String(entry.taskId), entry.payloadHash, entry.expectedSha, entry.entry, entry.kind ?? null);
   }
 
   function loadPendingGate(gateId: string): PendingGateEntry | undefined {
     const cached = pendingGates.get(gateId);
     if (cached) return cached;
     const row = deps.store.events.db.prepare(
-      `SELECT gate_id, work_id, task_id, payload_hash, expected_sha, entry
+      `SELECT gate_id, work_id, task_id, payload_hash, expected_sha, entry, kind
        FROM v2_pending_gates WHERE gate_id = ?`,
     ).get(gateId) as Record<string, unknown> | undefined;
     if (!row) return undefined;
+    const rawKind = row.kind;
+    const entry = String(row.entry) as HumanGateEntry;
+    const kind: HumanGateKind | undefined = rawKind === "approval" || rawKind === "decision" || rawKind === "input"
+      ? rawKind
+      : entry === "apply_change"
+        ? "approval"
+        : undefined;
     const loaded: PendingGateEntry = {
       gateId: String(row.gate_id),
       workId: String(row.work_id),
       taskId: (Number.isFinite(Number(row.task_id)) ? Number(row.task_id) : String(row.task_id)) as TaskId,
       payloadHash: String(row.payload_hash),
       expectedSha: row.expected_sha === null ? null : String(row.expected_sha),
-      entry: String(row.entry) as HumanGateEntry,
+      entry,
+      kind,
     };
     pendingGates.set(gateId, loaded);
     return loaded;
@@ -791,6 +803,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
   }
   const followUpWaiters = new Map<string, FollowUpWaiter>();
   const externalBlockedGates = new Map<string, { workId: string; payloadHash: string; gateKey: string }>();
+  const gateLocks = createWorkLockManager();
   const scopeByConversation = new Map<ConversationId, string>();
   const worktreeRootsByChild = new Map<string, string>();
   const submittedEventKeys = new Set<string>();
@@ -1634,6 +1647,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
           payloadHash,
           expectedSha: null,
           entry: "ask_operator",
+          kind: args.kind as HumanGateKind,
         });
         await deps.presentGate({
           gateId,
@@ -1814,6 +1828,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
             payloadHash,
             expectedSha,
             entry: "apply_change",
+            kind: "approval",
           });
           await deps.presentGate({
             gateId,
@@ -2008,6 +2023,68 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
     return capability === "read" ? childReadExtension : childWriteExtension;
   }
 
+  async function deliverGateReplyUnlocked(
+    reply: HumanGateReply,
+    actorAuthorised: boolean,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<GateOutcome> {
+    if (!actorAuthorised) return "unauthorized";
+    const extGate = loadExternalBlockedGate(reply.gateId);
+    if (extGate) {
+      if (reply.payloadHash !== extGate.payloadHash) return "invalid";
+      const work = deps.store.getWorkIndex(extGate.workId);
+      if (work && work.disposition !== null) {
+        deleteExternalBlockedGate(reply.gateId);
+        return "ignored_terminal";
+      }
+      const text = reply.inputText?.trim() || reply.optionId?.trim() || "";
+      if (!text) return "invalid";
+      if (!deps.herdrWorkAdapter) return "closed";
+      const sent = await deps.herdrWorkAdapter.sendWork({ workId: extGate.workId, text });
+      if ("outcome" in sent) {
+        deleteExternalBlockedGate(reply.gateId);
+        return "ignored_terminal";
+      }
+      if (sent.status === "not_found") return "not_found";
+      if (sent.status !== "sent") return "closed";
+      deleteExternalBlockedGate(reply.gateId);
+      return "delivered";
+    }
+    const gate = loadPendingGate(reply.gateId);
+    if (!gate) return "not_found";
+    if (reply.payloadHash !== gate.payloadHash) return "invalid";
+    if (gate.entry === "apply_change") {
+      if (reply.optionId !== "approve" && reply.optionId !== "reject") return "invalid";
+      if (gate.expectedSha !== null && reply.optionId === "approve" && reply.sha !== gate.expectedSha) {
+        return "invalid";
+      }
+    }
+
+    return locks.withWorkLock(gate.workId, async () => {
+      const work = deps.store.getWorkIndex(gate.workId);
+      // P3 invariant: check WorkIndex terminal status BEFORE calling harness.signal().
+      if (work && work.disposition !== null) {
+        return "ignored_terminal";
+      }
+      const result = await deps.harness.signal(
+        gate.taskId,
+        HumanGateSignal,
+        reply.gateId,
+        {
+          gateId: reply.gateId,
+          payloadHash: reply.payloadHash,
+          actorId: reply.actorId,
+          sha: reply.sha,
+          optionId: reply.optionId,
+          inputText: reply.inputText,
+        },
+        ctx,
+      );
+      if (result === "delivered") deletePendingGate(reply.gateId);
+      return result;
+    });
+  }
+
   async function openScopeConversation(
     scopeId: string,
     visibleRepositories: readonly { repository: string; capability: "read" | "write" | "none" }[] = [],
@@ -2167,14 +2244,20 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
         },
       };
       await deps.presentGate(request);
-      saveExternalBlockedGate({
-        gateId,
-        workId: input.workId,
-        gateKey: input.gateKey,
-        payloadHash,
-        request,
+      return locks.withWorkLock(input.workId, async () => {
+        const latestWork = deps.store.getWorkIndex(input.workId);
+        if (!latestWork || latestWork.disposition !== null) {
+          return { gateId, status: "ignored_terminal" as const };
+        }
+        saveExternalBlockedGate({
+          gateId,
+          workId: input.workId,
+          gateKey: input.gateKey,
+          payloadHash,
+          request,
+        });
+        return { gateId, status: "presented" as const };
       });
-      return { gateId, status: "presented" as const };
     },
 
     clearExternalBlockedGates(workId: string): void {
@@ -2185,37 +2268,39 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       reply: HumanGateReply,
       ctx: Context = BACKGROUND_CONTEXT,
     ): Promise<{ ok: true } | { ok: false; reason: string }> {
-      const extGate = loadExternalBlockedGate(reply.gateId);
-      if (extGate) {
-        if (reply.payloadHash !== extGate.payloadHash) {
-          return { ok: false, reason: "payload_hash_mismatch" };
-        }
-        const work = deps.store.getWorkIndex(extGate.workId);
-        if (!work || work.disposition !== null) {
+      return gateLocks.withWorkLock(reply.gateId, async () => {
+        const extGate = loadExternalBlockedGate(reply.gateId);
+        if (extGate) {
+          if (reply.payloadHash !== extGate.payloadHash) {
+            return { ok: false, reason: "payload_hash_mismatch" };
+          }
+          const work = deps.store.getWorkIndex(extGate.workId);
+          if (!work || work.disposition !== null) {
+            deleteExternalBlockedGate(reply.gateId);
+            return { ok: false, reason: "work_terminal" };
+          }
+          const text = reply.inputText?.trim() || reply.optionId?.trim() || "";
+          if (!text) {
+            return { ok: false, reason: "empty_input" };
+          }
+          if (!deps.herdrWorkAdapter) {
+            return { ok: false, reason: "herdr_adapter_unavailable" };
+          }
+          const sent = await deps.herdrWorkAdapter.sendWork({ workId: extGate.workId, text });
+          if ("outcome" in sent) {
+            deleteExternalBlockedGate(reply.gateId);
+            return { ok: false, reason: "work_terminal" };
+          }
+          if (sent.status !== "sent") {
+            return { ok: false, reason: "herdr_send_failed" };
+          }
           deleteExternalBlockedGate(reply.gateId);
-          return { ok: false, reason: "work_terminal" };
+          return { ok: true };
         }
-        const text = reply.inputText?.trim() || reply.optionId?.trim() || "";
-        if (!text) {
-          return { ok: false, reason: "empty_input" };
-        }
-        if (!deps.herdrWorkAdapter) {
-          return { ok: false, reason: "herdr_adapter_unavailable" };
-        }
-        const sent = await deps.herdrWorkAdapter.sendWork({ workId: extGate.workId, text });
-        if ("outcome" in sent) {
-          deleteExternalBlockedGate(reply.gateId);
-          return { ok: false, reason: "work_terminal" };
-        }
-        if (sent.status !== "sent") {
-          return { ok: false, reason: "herdr_send_failed" };
-        }
-        deleteExternalBlockedGate(reply.gateId);
-        return { ok: true };
-      }
-      const outcome = await this.deliverGateReply(reply, true, ctx);
-      if (outcome === "delivered") return { ok: true };
-      return { ok: false, reason: outcome };
+        const outcome = await deliverGateReplyUnlocked(reply, true, ctx);
+        if (outcome === "delivered") return { ok: true };
+        return { ok: false, reason: outcome };
+      });
     },
 
     async deliverGateReply(
@@ -2223,61 +2308,7 @@ export function openSemanticToolHost(deps: SemanticToolHostDeps): SemanticToolHo
       actorAuthorised: boolean,
       ctx: Context = BACKGROUND_CONTEXT,
     ): Promise<GateOutcome> {
-      if (!actorAuthorised) return "unauthorized";
-      const extGate = loadExternalBlockedGate(reply.gateId);
-      if (extGate) {
-        if (reply.payloadHash !== extGate.payloadHash) return "invalid";
-        const work = deps.store.getWorkIndex(extGate.workId);
-        if (work && work.disposition !== null) {
-          deleteExternalBlockedGate(reply.gateId);
-          return "ignored_terminal";
-        }
-        const text = reply.inputText?.trim() || reply.optionId?.trim() || "";
-        if (!text) return "invalid";
-        if (!deps.herdrWorkAdapter) return "closed";
-        const sent = await deps.herdrWorkAdapter.sendWork({ workId: extGate.workId, text });
-        if ("outcome" in sent) {
-          deleteExternalBlockedGate(reply.gateId);
-          return "ignored_terminal";
-        }
-        if (sent.status === "not_found") return "not_found";
-        if (sent.status !== "sent") return "closed";
-        deleteExternalBlockedGate(reply.gateId);
-        return "delivered";
-      }
-      const gate = loadPendingGate(reply.gateId);
-      if (!gate) return "not_found";
-      if (reply.payloadHash !== gate.payloadHash) return "invalid";
-      if (gate.entry === "apply_change") {
-        if (reply.optionId !== "approve" && reply.optionId !== "reject") return "invalid";
-        if (gate.expectedSha !== null && reply.optionId === "approve" && reply.sha !== gate.expectedSha) {
-          return "invalid";
-        }
-      }
-
-      return locks.withWorkLock(gate.workId, async () => {
-        const work = deps.store.getWorkIndex(gate.workId);
-        // P3 invariant: check WorkIndex terminal status BEFORE calling harness.signal().
-        if (work && work.disposition !== null) {
-          return "ignored_terminal";
-        }
-        const result = await deps.harness.signal(
-          gate.taskId,
-          HumanGateSignal,
-          reply.gateId,
-          {
-            gateId: reply.gateId,
-            payloadHash: reply.payloadHash,
-            actorId: reply.actorId,
-            sha: reply.sha,
-            optionId: reply.optionId,
-            inputText: reply.inputText,
-          },
-          ctx,
-        );
-        if (result === "delivered") deletePendingGate(reply.gateId);
-        return result;
-      });
+      return gateLocks.withWorkLock(reply.gateId, () => deliverGateReplyUnlocked(reply, actorAuthorised, ctx));
     },
 
     async stopWork(input: { workId: string; disposition: WorkTerminalDisposition; reason: string }, ctx: Context = BACKGROUND_CONTEXT) {
