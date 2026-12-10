@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit",
     "check": "node scripts/check_invariants.ts",
     "test:legacy-deploy": "node --test deploy/deploy.test.ts",
-    "test": "node --test scripts/check_invariants.test.ts human_text_guard.test.ts github_ask_tools.test.ts github_rate_limit.test.ts bot_configuration.test.ts native_runtime.test.ts e2e_verify.test.ts self_deploy.test.ts project_agent.test.ts project_digest.test.ts discord_delivery.test.ts discord_mention.test.ts discord_reply.test.ts relay/relay.test.ts event_bus.test.ts durable_store.test.ts herdr_inventory.test.ts durable_worktree.test.ts w6_cutover.test.ts repo_context.test.ts human_gate.test.ts work_control.test.ts semantic_tool_host.test.ts self_ops.test.ts native_config.test.ts repo_registry.test.ts operator_self_ops.test.ts herdr_work_adapter.test.ts",
+    "test": "node --test scripts/check_invariants.test.ts human_text_guard.test.ts github_ask_tools.test.ts github_rate_limit.test.ts bot_configuration.test.ts native_runtime.test.ts e2e_verify.test.ts self_deploy.test.ts project_agent.test.ts project_digest.test.ts discord_delivery.test.ts discord_mention.test.ts discord_reply.test.ts relay/relay.test.ts event_bus.test.ts durable_store.test.ts herdr_inventory.test.ts durable_worktree.test.ts w6_cutover.test.ts repo_context.test.ts human_gate.test.ts work_control.test.ts semantic_tool_host.test.ts self_ops.test.ts native_config.test.ts repo_registry.test.ts operator_self_ops.test.ts herdr_work_adapter.test.ts text_redact.test.ts control_store.test.ts policy_provider.test.ts herdr_executor.test.ts",
     "deploy": "node deploy/deploy.ts"
   },
   "dependencies": {
