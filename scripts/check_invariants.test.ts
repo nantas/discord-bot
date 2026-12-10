@@ -132,7 +132,7 @@ function productionFixture(t: TestContext) {
     dependencies: { "discord.js": "1", "@earendil-works/pi-durable": "1" },
     devDependencies: { typescript: "1" },
   }));
-  for (const path of ["discord_bot.ts", e2eCli]) fixture.write(path, "");
+  for (const path of ["discord_bot.ts", "cli.ts", e2eCli]) fixture.write(path, "");
   return fixture;
 }
 

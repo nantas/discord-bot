@@ -1,15 +1,17 @@
-import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { basename, dirname } from "node:path";
 import type { EventPointer } from "./relay/pointer.ts";
 import { RelayCursorError, type SequencedEvent } from "./event_relay.ts";
 import { issueFingerprint, stableKey, type EventIdentity, type IssueState, type ObjectRef, type ObjectState, type PullRequestState } from "./durable_v2_types.ts";
 import type { GitHubCooldownState, GitHubCooldownStore } from "./native_github.ts";
-import { DurableError } from "./durable_store.ts";
+import { ControlStore } from "./control_store.ts";
 
 export type EventFilter = { event: string; actions: string[] };
 export type PullRequestBroadcast = { position: number; pointer: EventPointer; event: EventIdentity; state: PullRequestState };
 
 type Cursor = { consumerId: string; persisted: number; acknowledged: number };
+/** The relay cursor is one row of the control store's `event_cursors`, written in the same transaction as the inbox. */
+const relayCursorId = "relay:cursor";
 export type MatchOutcome = "unsubscribed" | "untrusted" | "stale" | "duplicate" | "ignored";
 export type StoredInboxEvent = EventIdentity & { snapshotEvent?: EventIdentity; snapshotIndependent?: boolean };
 export type InboxRow = {
@@ -27,19 +29,18 @@ export type IssueSnapshot = {
 
 export class EventStore {
   readonly db: DatabaseSync;
+  readonly store: ControlStore;
+  private readonly consumerId: string;
   private readonly now: () => number;
-  constructor(path: string, consumerId: string, now = Date.now) {
+
+  /** `path` is the control store database inside a state directory; pass a `ControlStore` to share the owner's connection. */
+  constructor(location: string | ControlStore, consumerId: string, now = Date.now) {
     this.now = now;
-    this.db = new DatabaseSync(path);
+    this.consumerId = consumerId;
+    this.store = typeof location === "string" ? new ControlStore(dirname(location), { filename: basename(location) }) : location;
+    this.db = this.store.db;
     try {
       this.db.exec(`
-        PRAGMA busy_timeout = 5000;
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = FULL;
-        CREATE TABLE IF NOT EXISTS event_cursor (
-          singleton INTEGER PRIMARY KEY CHECK (singleton = 1), consumerId TEXT NOT NULL,
-          persisted INTEGER NOT NULL DEFAULT 0, acknowledged INTEGER NOT NULL DEFAULT 0
-        ) STRICT;
         CREATE TABLE IF NOT EXISTS event_inbox (
           position INTEGER PRIMARY KEY, sequence INTEGER UNIQUE, deliveryId TEXT NOT NULL,
           repositoryId INTEGER NOT NULL, objectKind TEXT NOT NULL, objectNumber INTEGER,
@@ -63,8 +64,6 @@ export class EventStore {
         ) STRICT;
       `);
       this.atomic(() => {
-        this.db.prepare("INSERT INTO event_cursor (singleton, consumerId) VALUES (1, ?) ON CONFLICT DO NOTHING").run(consumerId);
-        if (this.cursor().consumerId !== consumerId) throw new Error("event_consumer_identity_mismatch");
         for (const [table, columns] of Object.entries(eventTelemetryColumns)) {
           const existing = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map(({ name }) => name));
           for (const column of columns) {
@@ -86,10 +85,9 @@ export class EventStore {
         this.db.exec(`
           CREATE INDEX IF NOT EXISTS event_inbox_created ON event_inbox(created_at, position);
         `);
-        resetRetiredRuntime(this.db);
       });
     } catch (error) {
-      this.db.close();
+      this.store.close();
       throw error;
     }
   }
@@ -132,23 +130,20 @@ export class EventStore {
     };
   }
 
-  close(): void { this.db.close(); }
+  close(): void { this.store.close(); }
 
-  atomic<T>(run: () => T): T {
-    if (this.db.isTransaction) return run();
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const result = run();
-      this.db.exec("COMMIT");
-      return result;
-    } catch (error) {
-      if (this.db.isTransaction) this.db.exec("ROLLBACK");
-      throw error;
-    }
+  atomic<T>(run: () => T): T { return this.store.atomic(run); }
+
+  /** Latest relay sequence position. A database opened before the cutover adopts its imported legacy cursor. */
+  cursor(): Cursor {
+    const recorded = this.store.getLatestCursor(this.consumerId);
+    const value = recorded ? JSON.parse(recorded.cursorValue) as Partial<Cursor> | null : null;
+    return { consumerId: this.consumerId, persisted: value?.persisted ?? 0, acknowledged: value?.acknowledged ?? 0 };
   }
 
-  cursor(): Cursor {
-    return this.db.prepare("SELECT consumerId, persisted, acknowledged FROM event_cursor").get() as Cursor;
+  private saveCursor(cursor: Pick<Cursor, "persisted" | "acknowledged">): void {
+    this.store.recordEventCursor({ consumerId: this.consumerId, deliveryId: relayCursorId, source: "relay", eventType: "relay_sequence",
+      cursorValue: JSON.stringify({ persisted: cursor.persisted, acknowledged: cursor.acknowledged }) });
   }
 
   inboxPosition(): number {
@@ -168,21 +163,22 @@ export class EventStore {
 
   commitPage(after: number, events: SequencedEvent[]): number {
     return this.atomic(() => {
-      if (this.cursor().persisted !== after) throw new Error("event_cursor_changed");
+      const cursor = this.cursor();
+      if (cursor.persisted !== after) throw new Error("event_cursor_changed");
       let sequence = after;
       const timestamp = this.timestamp();
       for (const { sequence: next, ...pointer } of events) {
         if (next !== ++sequence) throw new RelayCursorError("sequence_gap", sequence);
         this.insertEvent(pointer, next, timestamp);
       }
-      this.db.prepare("UPDATE event_cursor SET persisted = ?").run(sequence);
+      this.saveCursor({ persisted: sequence, acknowledged: cursor.acknowledged });
       return sequence;
     });
   }
 
   resumeRelayAt(boundary: number): void {
-    this.db.prepare("UPDATE event_cursor SET persisted = ?, acknowledged = ? WHERE persisted = acknowledged AND persisted < ?")
-      .run(boundary, boundary, boundary);
+    const cursor = this.cursor();
+    if (cursor.persisted === cursor.acknowledged && cursor.persisted < boundary) this.saveCursor({ persisted: boundary, acknowledged: boundary });
   }
 
   releaseSeen(pointer: EventPointer, before?: number): boolean {
@@ -216,8 +212,9 @@ export class EventStore {
   }
 
   acknowledge(sequence: number): void {
-    const result = this.db.prepare("UPDATE event_cursor SET acknowledged = max(acknowledged, ?) WHERE persisted >= ?").run(sequence, sequence);
-    if (!result.changes) throw new Error("event_ack_not_persisted");
+    const cursor = this.cursor();
+    if (cursor.persisted < sequence) throw new Error("event_ack_not_persisted");
+    this.saveCursor({ persisted: cursor.persisted, acknowledged: Math.max(cursor.acknowledged, sequence) });
   }
 
   pendingEvents(afterPosition: number, throughPosition: number): InboxRow[] {
@@ -362,81 +359,4 @@ export function openPersistentCooldownStore(path: string): GitHubCooldownStore &
     },
     close() { db.close(); },
   };
-}
-
-/**
- * F5 clean reset. The trial-run control plane keeps no legacy Bucket, Active Ledger, forced Handoff
- * or model HTTP callback state. Opening an existing events database drops those tables, triggers and
- * indexes once, idempotently. Every other table (inbox, snapshots, broadcasts, deliveries, routes,
- * reviews, v2 facts) and Pi Durable's own database stay untouched, and nothing in the control plane
- * reads or writes the retired tables again.
- */
-export const retiredRuntimeTables = [
-  "bucket_entry_fts", "bucket_ledger_insert", "bucket_ledger_update", "bucket_ledger_delete", "bucket_entry_outbox",
-  "dialogue_turns", "dialogue_buckets", "dialogue_threads", "bucket_channel_reminders", "hourly_buckets",
-  "active_ledger", "ledger_revision", "phase_handoffs", "handoff_presentations", "callback_receipts",
-  "transaction_review_sessions", "transaction_review_claims", "transaction_capabilities",
-  "event_subscriptions", "event_callback_receipts", "event_deliveries", "event_routes", "event_reviews", "issue_origin_links",
-] as const;
-export type RetiredRuntimeTable = typeof retiredRuntimeTables[number];
-
-/** Fail closed when a caller tries to write state that belongs to the retired legacy runtime. */
-export function retiredRuntimeWrite(table: string): never {
-  if ((retiredRuntimeTables as readonly string[]).includes(table)) {
-    throw new DurableError(410, "legacy_runtime_retired", table);
-  }
-  throw new Error(`unknown_runtime_table:${table}`);
-}
-
-/** Drop every retired legacy table, trigger and index that still exists in this database. */
-export function resetRetiredRuntime(db: DatabaseSync): string[] {
-  const retired = db.prepare(`SELECT type, name FROM sqlite_schema WHERE name IN (${retiredRuntimeTables.map(() => "?").join(", ")})
-    AND type IN ('table', 'trigger', 'index')`)
-    .all(...retiredRuntimeTables);
-  const typeOrder: Record<string, number> = { trigger: 0, index: 1, table: 2 };
-  retired.sort((a, b) => typeOrder[String(a.type)] - typeOrder[String(b.type)] ||
-    (retiredRuntimeTables as readonly string[]).indexOf(String(a.name)) -
-    (retiredRuntimeTables as readonly string[]).indexOf(String(b.name)));
-  const names: string[] = [];
-  const tables = new Map<string, string[]>();
-  const incoming = new Map<string, number>();
-  for (const { type, name } of retired) {
-    const identifier = String(name);
-    if (type === "table") {
-      tables.set(identifier, []);
-      incoming.set(identifier, 0);
-    } else {
-      db.exec(`DROP ${String(type).toUpperCase()} IF EXISTS "${identifier}"`);
-      names.push(identifier);
-    }
-  }
-  for (const [child, parents] of tables) {
-    const targets = new Set(db.prepare(`PRAGMA foreign_key_list("${child}")`).all().map(row => String(row.table).toLowerCase()));
-    for (const parent of targets) {
-      if (parent === child || !tables.has(parent)) continue;
-      parents.push(parent);
-      incoming.set(parent, incoming.get(parent)! + 1);
-    }
-  }
-  while (tables.size > 0) {
-    // Preserve the configured order among available tables. If only a cycle remains,
-    // attempt its first table and let SQLite reject any unsafe drop in the transaction.
-    const child = [...tables.keys()].find(table => incoming.get(table) === 0) ?? tables.keys().next().value!;
-    db.exec(`DROP TABLE IF EXISTS "${child}"`);
-    names.push(child);
-    for (const parent of tables.get(child)!) incoming.set(parent, incoming.get(parent)! - 1);
-    tables.delete(child);
-  }
-  if (names.length > 0) {
-    const exists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
-    // These tables can coexist with v2 on a trial database. Reset their rows in foreign-key order.
-    for (const table of ["approval_audit", "approvals", "transaction_recovery_audit", "transaction_sessions", "runner_cleanup_queue",
-      "worktree_cleanup_queue", "transaction_leases", "native_action_events", "presentation_pending", "presentation_slots",
-      "presentation_closed_objects"] as const) {
-      if (exists.get(table)) db.exec(`DELETE FROM ${table}`);
-    }
-    if (exists.get("transaction_effects")) db.exec("DELETE FROM transaction_effects WHERE transactionId IS NOT NULL");
-    if (exists.get("transactions")) db.exec("DELETE FROM transactions");
-  }
-  return names;
 }

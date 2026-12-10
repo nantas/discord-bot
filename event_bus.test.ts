@@ -11,8 +11,7 @@ import { createRelayTransport, type SequencedEvent } from "./event_relay.ts";
 import { stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./durable_v2_types.ts";
 import { openNativeState, type NativeConfig, type WorkflowV2 } from "./native_config.ts";
 import { createSelfAuthorMatcher } from "./native_github.ts";
-import type { ProjectEvent } from "./project_agent.ts";
-import { openProjectFeed } from "./project_feed.ts";
+import type { GitHubEventInput } from "./github_templates.ts";
 import { normalizePointer } from "./relay/pointer.ts";
 import { createRelay } from "./relay/server.ts";
 
@@ -100,7 +99,7 @@ function readRows(database: string, sql: string) {
 
 test("an expired relay cursor resumes at the retained boundary and ignores pushes while forwarding releases", async (context) => {
   const controller = new AbortController();
-  const received: ProjectEvent[] = [];
+  const received: GitHubEventInput[] = [];
   const push = normalizePointer(Buffer.from(JSON.stringify({ repository: { id: repo.id, full_name: repo.fullName },
     ref: "refs/heads/main", after: head, sender: { login: "contributor" } })), "push-delivery", "push", time)!;
   const f = fixture(context, {
@@ -158,7 +157,7 @@ function issueComment(sequence: number, ref = issue, action = "created") {
 }
 
 function issueCommentFixture(context: TestContext, readers?: EventBusPorts["pullRequestActivity"], stage: string | null = null) {
-  const announcements: ProjectEvent[] = [];
+  const announcements: GitHubEventInput[] = [];
   const routes: Parameters<NonNullable<EventBusPorts["routeV2"]>>[0][] = [];
   const workflow: WorkflowV2 & { configRevision: string } = {
     version: 2, repository: repo.fullName, repoRoot: "/fake/repo", discordChannel: "test-channel", configRevision: "revision-1",
@@ -376,7 +375,7 @@ test("GitHub reader binds numeric repository identity and handles organization f
 
 test("object discovery restores new Release, Issue and PR after restart, announces releases and ignores subsequent real openings", async (context) => {
   const base = `https://api.github.com/repos/${repo.fullName}`;
-  const announcements: ProjectEvent[] = [];
+  const announcements: GitHubEventInput[] = [];
   const requests: URL[] = [];
   const release = { id: 50, tag_name: "release/v2", published_at: time, draft: false, prerelease: false,
     url: `${base}/releases/50`, author: { login: "release-author" } };
@@ -428,7 +427,7 @@ test("object discovery restores new Release, Issue and PR after restart, announc
     [{ status: "duplicate", count: 3 }, { status: "processed", count: 3 }]);
 });
 
-test("native event bus uses the registered relay credential without re-resolving it", async (context) => {
+test("native event bus signs relay pulls with the supplied consumer credential and never re-resolves it", async (context) => {
   const directory = mkdtempSync(join(tmpdir(), "native-event-bus-relay-"));
   const state = openNativeState(directory);
   context.after(() => { state.close(); rmSync(directory, { recursive: true, force: true }); });
@@ -439,19 +438,20 @@ test("native event bus uses the registered relay credential without re-resolving
   } as NativeConfig;
   const relayFetch = context.mock.method(globalThis, "fetch", async (_input: Parameters<typeof fetch>[0], options?: RequestInit) => {
     assert.equal(new Headers(options?.headers).get("authorization"), `Bearer ${relaySecret}`);
+    assert.equal(new Headers(options?.headers).get("x-relay-consumer"), "test-consumer");
     return Response.json({ events: [], nextAfter: 0 });
   });
-  const bus = openNativeEventBus(config, state, {
-    readObject: async () => assert.fail("unexpected object lookup"),
-  }, relaySecret);
+  const bus = openNativeEventBus(join(state.directory, "events.sqlite3"), { baseUrl: config.instance.relay.baseUrl, consumerId: config.instance.relay.consumerId, token: relaySecret },
+    () => config.workflows, { readObject: async () => assert.fail("unexpected object lookup") });
   try {
     await bus.pullOnce(0);
     assert.equal(relayFetch.mock.callCount(), 1);
+    assert.deepEqual({ ...bus.store.cursor() }, { consumerId: "test-consumer", persisted: 0, acknowledged: 0 });
+    assert.equal(bus.store.store.getEventCursor("test-consumer", "relay:cursor"), undefined);
   } finally {
     bus.close();
   }
 });
-
 
 test("pull and commit failures leave ACK untouched; lost ACK, restarts, duplicate deliveries and cursor errors retain progress", async (context) => {
   const f = fixture(context);
@@ -462,7 +462,7 @@ test("pull and commit failures leave ACK untouched; lost ACK, restarts, duplicat
   assert.deepEqual(f.acks, []);
   f.fault = undefined;
   const db = new DatabaseSync(f.database);
-  db.exec("CREATE TRIGGER fail_commit BEFORE UPDATE OF persisted ON event_cursor BEGIN SELECT RAISE(ABORT, 'write interrupted'); END");
+  db.exec("CREATE TRIGGER fail_commit BEFORE INSERT ON event_cursors WHEN NEW.delivery_id = 'relay:cursor' BEGIN SELECT RAISE(ABORT, 'write interrupted'); END");
   await assert.rejects(f.bus.pullOnce(0), /write interrupted/);
   assert.deepEqual(readRows(f.database, "SELECT sequence FROM event_inbox"), []);
   assert.deepEqual(f.acks, []);

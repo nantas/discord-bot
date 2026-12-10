@@ -216,7 +216,8 @@ export function checkProductionDependencyGraph(repoRoot: string): string[] {
     }
   }
 
-  walk(["discord_bot.ts", e2eCli], false);
+  // Both production entry points: the Bot and the read-only operator CLI.
+  walk(["discord_bot.ts", "cli.ts", e2eCli], false);
   // The CLI must load from an archive before command-specific imports can run.
   walk([e2eCli], true);
   return [...new Set(readErrors), ...errors];

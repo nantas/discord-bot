@@ -155,6 +155,8 @@ const legacyWorkDisposition: Record<string, TerminalWorkStatus> = { handed_off: 
 
 export interface ControlStoreOptions {
   now?: () => number;
+  /** Database file name inside the state directory; only test fixtures that own a directory choose another. */
+  filename?: string;
   knownSecrets?: () => readonly string[];
   lock?: WorkLock;
 }
@@ -172,7 +174,7 @@ export class ControlStore {
     this.secrets = options.knownSecrets ?? (() => []);
     this.lock = options.lock ?? new WorkLock();
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(join(stateDir, "events.sqlite3"));
+    this.db = new DatabaseSync(join(stateDir, options.filename ?? "events.sqlite3"));
     try {
       this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;");
       this.atomic(() => this.migrate());
@@ -612,6 +614,11 @@ export class ControlStore {
       consumerId: String(row.consumer_id), deliveryId: String(row.delivery_id), source: String(row.source), eventType: String(row.event_type),
       repo: row.repo === null ? null : String(row.repo), cursorValue: String(row.cursor_value), receivedAt: String(row.received_at),
     };
+  }
+
+  getEventCursor(consumerId: string, deliveryId: string): EventCursor | undefined {
+    const row = this.db.prepare("SELECT * FROM event_cursors WHERE consumer_id = ? AND delivery_id = ?").get(consumerId, deliveryId) as Record<string, unknown> | undefined;
+    return row && this.rowToCursor(row);
   }
 
   /** Latest recorded cursor for a consumer; numeric cursors compare numerically, otherwise by receipt time. */

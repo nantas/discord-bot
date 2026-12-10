@@ -1,0 +1,148 @@
+import { setTimeout as delay } from "node:timers/promises";
+import type { ControlPolicy } from "./policy_provider.ts";
+import type { FrictionKind } from "./control_store.ts";
+import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
+import { redactOutbound } from "./text_redact.ts";
+
+export type AnomalyKind = "discord_not_ready" | "relay_stalled" | "work_timeout" | "herdr_inventory_unavailable" | "unknown_effect" | "repeated_errors";
+
+export interface Anomaly {
+  kind: AnomalyKind;
+  /** Stable identity used to rate-limit repeats of the same observation. */
+  key: string;
+  friction: FrictionKind;
+  summary: string;
+  details?: Record<string, unknown>;
+}
+
+export interface WatchedWork { workId: string; repo: string; status: string; updatedAt: string }
+export interface WatchedEffect { effectId: string; workId: string; kind: string }
+
+export interface WatchdogDeps {
+  now?: () => number;
+  relayCursor: () => { consumerId: string; receivedAt: string } | undefined;
+  discordReady: () => boolean;
+  hcExec: (args: readonly string[]) => Promise<string>;
+  /** A source must report this many consecutive errors before it is flagged. */
+  errorThreshold?: number;
+  intervalMs?: number;
+  /** The same anomaly is recorded and alerted at most this often. */
+  repeatMs?: number;
+  relayStallMs?: number;
+  workStallMs?: number;
+}
+
+const defaults = { errorThreshold: 3, intervalMs: 60_000, repeatMs: 6 * 3_600_000, relayStallMs: 15 * 60_000, workStallMs: 60 * 60_000 };
+
+/** State the watchdog reads. Everything here is read-only; findings go back through `record`. */
+export interface WatchedState {
+  listActiveWorks(): WatchedWork[];
+  listUnknownEffects(): WatchedEffect[];
+  recordFriction(input: { kind: FrictionKind; workId?: string | null; repo?: string | null; summary: string; details?: unknown }): unknown;
+}
+
+/**
+ * Independent read-only observer of the control plane. It never shares the conversation's model
+ * session and never mutates works: it only records deduplicated frictions and, when an ops channel
+ * is configured, raises a redacted alert.
+ */
+export class Watchdog {
+  private readonly deps: WatchdogDeps;
+  private readonly now: () => number;
+  private readonly errorThreshold: number;
+  private readonly intervalMs: number;
+  private readonly repeatMs: number;
+  private readonly relayStallMs: number;
+  private readonly workStallMs: number;
+  private readonly seen = new Map<string, number>();
+  private readonly errors = new Map<string, number>();
+  private running: Promise<void> | undefined;
+
+  constructor(deps: WatchdogDeps) {
+    this.deps = deps;
+    this.now = deps.now ?? Date.now;
+    ({ errorThreshold: this.errorThreshold = defaults.errorThreshold, intervalMs: this.intervalMs = defaults.intervalMs,
+      repeatMs: this.repeatMs = defaults.repeatMs, relayStallMs: this.relayStallMs = defaults.relayStallMs,
+      workStallMs: this.workStallMs = defaults.workStallMs } = deps);
+  }
+
+  /** Counts a failed operation of one source; the count resets on the next success. */
+  recordError(source: string) { this.errors.set(source, (this.errors.get(source) ?? 0) + 1); }
+  recordSuccess(source: string) { this.errors.delete(source); }
+
+  /** One observation pass. Returns every anomaly it found, including ones `report` later suppresses as repeats. */
+  async checkOnce(works: readonly WatchedWork[], effects: readonly WatchedEffect[]): Promise<Anomaly[]> {
+    const now = this.now();
+    const anomalies: Anomaly[] = [];
+    if (!this.deps.discordReady()) {
+      anomalies.push({ kind: "discord_not_ready", key: "discord_not_ready", friction: "watchdog_alert", summary: "Discord 客户端未就绪" });
+    }
+    const cursor = this.deps.relayCursor();
+    if (cursor && now - Date.parse(cursor.receivedAt) > this.relayStallMs) {
+      anomalies.push({ kind: "relay_stalled", key: "relay_stalled", friction: "relay_stalled", summary: "Relay 游标长时间未前进",
+        details: { consumerId: cursor.consumerId, lastReceivedAt: cursor.receivedAt } });
+    }
+    let inventory: LocalInventoryResult = "unknown";
+    if (works.length) {
+      try { inventory = await listLocalHerdrInventory(this.deps.hcExec); } catch { inventory = "unknown"; }
+      if (inventory === "unknown" || !inventory.complete) {
+        anomalies.push({ kind: "herdr_inventory_unavailable", key: "herdr_inventory_unavailable", friction: "watchdog_alert",
+          summary: inventory === "unknown" ? "Herdr 清单不可用，无法核对活跃工作" : "Herdr 清单不完整，无法核对活跃工作" });
+      }
+      for (const work of works) {
+        if (now - Date.parse(work.updatedAt) <= this.workStallMs) continue;
+        anomalies.push({ kind: "work_timeout", key: `work_timeout:${work.workId}`, friction: "work_timeout",
+          summary: `活跃工作 ${work.workId} 超过预期时间没有进展`, details: { workId: work.workId, repo: work.repo, status: work.status } });
+      }
+    }
+    for (const effect of effects) {
+      anomalies.push({ kind: "unknown_effect", key: `unknown_effect:${effect.effectId}`, friction: "unknown_effect",
+        summary: `工作 ${effect.workId} 的 ${effect.kind} 效应结果未知，需人工对账`, details: { effectId: effect.effectId } });
+    }
+    for (const [source, count] of this.errors) {
+      if (count >= this.errorThreshold) {
+        anomalies.push({ kind: "repeated_errors", key: `repeated_errors:${source}`, friction: "watchdog_alert", summary: `${source} 连续失败 ${count} 次` });
+      }
+    }
+    return anomalies;
+  }
+
+  /** Records a friction and alerts for each anomaly that is new or past its repeat interval. */
+  async reportOnce(policy: ControlPolicy, state: WatchedState, alert?: (content: string) => Promise<unknown>): Promise<Anomaly[]> {
+    const found = await this.checkOnce(state.listActiveWorks(), state.listUnknownEffects());
+    const now = this.now();
+    const raised: Anomaly[] = [];
+    for (const anomaly of found) {
+      const last = this.seen.get(anomaly.key);
+      if (last !== undefined && now - last < this.repeatMs) continue;
+      this.seen.set(anomaly.key, now);
+      state.recordFriction({ kind: anomaly.friction, workId: typeof anomaly.details?.workId === "string" ? anomaly.details.workId : null,
+        summary: anomaly.summary, details: anomaly.details });
+      raised.push(anomaly);
+      if (alert) {
+        await alert(redactOutbound(`**控制面巡检**：${anomaly.summary}${anomaly.details ? `\n${JSON.stringify(anomaly.details)}` : ""}`, policy.knownSecrets))
+          .catch(() => undefined);
+      }
+    }
+    // An anomaly that cleared may be raised again when it returns.
+    const live = new Set(found.map(anomaly => anomaly.key));
+    for (const key of this.seen.keys()) if (!live.has(key)) this.seen.delete(key);
+    return raised;
+  }
+
+  /** Runs `tick` on an independent timer until `signal` aborts. A failing tick never stops the loop. */
+  start(signal: AbortSignal, tick: () => Promise<unknown>): void {
+    this.running ??= (async () => {
+      while (!signal.aborted) {
+        try {
+          await tick();
+        } catch { /* The next tick observes the same state. */ }
+        await delay(this.intervalMs, undefined, { signal }).catch(() => {});
+      }
+    })();
+  }
+
+  async stop(): Promise<void> {
+    await this.running;
+  }
+}

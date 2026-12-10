@@ -38,7 +38,7 @@ Lead 核实任务 PR 已合入后，以刚抓取的实际合入目标（如 `ori
 | 活跃 `*.test.ts` 登记在 `package.json` 的 `scripts.test`；历史 `deploy/*.test.ts` 可登记在 `scripts.test` 或 `scripts["test:legacy-deploy"]`。 | `npm run check` 同时核对两组测试命令与 Git 中的测试文件。 |
 | 用当前清单判定终端状态。 | 巡检回归测试覆盖 `absent`、`unknown` 及真实终端状态，账本状态标为上次观测。 |
 | 健康探针判据由 `health_contract.ts` 维护。 | `npm run check` 检查 CLI 调用共享验证器 `isValidHealthSnapshot`。`e2e_verify.test.ts` 使用真实 HTTP `/health` 验证。 |
-| SQLite 按数据库声明的外键依赖清退旧表。 | `resetRetiredRuntime` 依据 `PRAGMA foreign_key_list` 决定删除顺序。`w6_cutover.test.ts` 用所有表均有行的历史库验证两次打开、零外键违例及 v2 记录保留。 |
+| SQLite 按数据库声明的外键依赖清退旧表。 | `ControlStore` 打开时依据 `PRAGMA foreign_key_list` 决定删除顺序，并把旧 relay 游标迁入 `event_cursors`。`control_store.test.ts` 用所有表均有行的历史库验证两次打开、零外键违例及需保留的记录；`e2e_verify.test.ts` 验证真实进程升级旧库。 |
 | 合并前彩排覆盖 launchd 崩溃恢复和旧库升级。 | `e2e_verify.test.ts` 模拟替换 PID 保留上次退出码，使用真实 SQLite、文件日志与 HTTP `/health` 验证 `health`、`audit` 与 `observe`。 |
 | 仓库指令及技能文档的相对链接指向现有文件。 | `npm run check` 报告来源文件、行号和失效目标。 |
 | 真实 `pi` 场景逐条前台串行，非回滚发布锁定批准的 SHA。 | `npm run check` 核对 `e2e-verify.mjs` 的四个 L2 命令及目标仓、ref、模型选项，以及 L4 `--expected-sha` 入口与守卫和共享运行器的排他 PID 锁。 |

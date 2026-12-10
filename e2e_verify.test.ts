@@ -12,11 +12,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createModels } from "@earendil-works/pi-ai/models";
 import test, { type TestContext } from "node:test";
-import { DurableStore } from "./durable_store.ts";
+import { ControlStore } from "./control_store.ts";
+import { openConversationMemory } from "./conversation_memory.ts";
 import { EventStore } from "./event_store.ts";
 import { populatePreV2Events } from "./fixtures/pre-v2-events.ts";
-import { openProjectAgent } from "./project_agent.ts";
-import { loadProjectPrompts } from "./project_prompts.ts";
 import { startHealthServer, type HealthSnapshot } from "./health_contract.ts";
 import { readRuntimeRelease } from "./runtime_release.ts";
 // @ts-expect-error The standalone CLI uses native ESM JavaScript.
@@ -1232,7 +1231,7 @@ test("rollout --apply succeeds from stopped state to a pure v2 snapshot with ret
   assert.deepEqual(result.health.launchAgent, { state: "running", pid: 1002, lastExitCode: 1 });
 });
 
-test("pre-merge upgrade rehearsal upgrades both SQLite stores and verifies a recovered launchd generation over HTTP and SSE", { timeout: 2_000 }, async context => {
+test("pre-merge upgrade rehearsal upgrades the conversation and control stores and verifies a recovered launchd generation over HTTP", { timeout: 2_000 }, async context => {
   const root = temporary(context);
   const deployRoot = join(root, "dist");
   const published = writeRelease(deployRoot, "8", "2026-11-01T00:00:00.000Z");
@@ -1248,9 +1247,7 @@ test("pre-merge upgrade rehearsal upgrades both SQLite stores and verifies a rec
     assert.equal(before.prepare("SELECT version FROM durable_schema").get()?.version, 2);
   }
 
-  const agent = await openProjectAgent({ statePath, models: createModels(), prompts: loadProjectPrompts(), modelRefs: {
-    ask: { provider: "faux", modelId: "unused" }, announce: { provider: "faux", modelId: "unused" }, digest: { provider: "faux", modelId: "unused" },
-  } });
+  const memory = await openConversationMemory({ statePath, models: createModels(), model: { provider: "faux", modelId: "unused" }, instructions: "", tools: () => [] });
   try {
     const backupPath = statePath + ".pre-v3.bak";
     assert.equal(statSync(backupPath).mode & 0o777, 0o600);
@@ -1259,11 +1256,14 @@ test("pre-merge upgrade rehearsal upgrades both SQLite stores and verifies a rec
     assert.equal(backup.prepare("SELECT version FROM durable_schema").get()?.version, 2);
     assert.equal(upgraded.prepare("SELECT version FROM durable_schema").get()?.version, 3);
     assert.deepEqual(upgraded.prepare("PRAGMA foreign_key_check").all(), []);
+    // The control store adopts the legacy relay cursor, retires the v1 runtime tables and keeps the event inbox.
     const events = new EventStore(eventsPath, "fixture");
     try {
-      new DurableStore(events);
       assert.deepEqual(events.db.prepare("PRAGMA foreign_key_check").all(), []);
-      assert.equal(events.db.prepare("SELECT name FROM sqlite_schema WHERE name = 'dialogue_turns'").get(), undefined);
+      for (const table of ["dialogue_turns", "event_cursor", "work_index", "v2_pending_gates", "herdr_work_handles"]) {
+        assert.equal(events.db.prepare("SELECT name FROM sqlite_schema WHERE name = ?").get(table), undefined, table);
+      }
+      assert.deepEqual({ ...events.cursor() }, { consumerId: "fixture", persisted: 7, acknowledged: 5 });
       const launchd = createFakeLaunchd(root, { pid: 345, lastExitCode: 0, beforeKill: () => launchd.exit(1, true) });
       const { exec, stdoutLog, stderrLog } = launchd;
       const logMarkers = [stdoutLog, stderrLog].map(file => {
@@ -1293,7 +1293,7 @@ test("pre-merge upgrade rehearsal upgrades both SQLite stores and verifies a rec
         assert.equal(status.logs.stderrErrorCount, 0);
       } finally { await server.close(); }
     } finally { events.close(); }
-  } finally { await agent.close(); }
+  } finally { await memory.close(); }
 });
 
 test("rollback recovery tolerates the failing new PID exiting during SIGTERM", async context => {

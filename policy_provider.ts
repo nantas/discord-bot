@@ -42,7 +42,11 @@ export interface ControlPolicy {
   discord: { guildId: string; channelIds: ReadonlyMap<string, string> };
   magpie: { baseUrl: string; model: string };
   herdr: HerdrPolicy;
+  /** Loopback listener for the health probe. */
+  webListener: { host: string; port: number };
   selfDeploy: Readonly<Record<string, unknown>> | null;
+  /** Lowercase GitHub logins the Bot never echoes: its own identities and configured exclusions. */
+  readonly excludedAuthors: readonly string[];
   readonly knownSecrets: readonly string[];
 }
 
@@ -236,7 +240,12 @@ function buildPolicy({ config, discovered, options, registryPath, secrets, loade
     discord: { guildId: instance.discord.guildId, channelIds: freezeMap(Object.entries(instance.discord.channelIds)) },
     magpie: freeze({ baseUrl: instance.magpie.baseUrl, model: instance.magpie.model }),
     herdr: freeze({ hcBin: "hc", piBin: "pi", pollSeconds: 15, ...options.herdr }),
+    webListener: freeze({ ...config.global.webListener }),
     selfDeploy: instance.selfDeploy ? freeze({ ...instance.selfDeploy } as Record<string, unknown>) : null,
+    excludedAuthors: freeze([...new Set([
+      ...(config.global?.discordPresentation?.excludeGithubAuthors ?? []),
+      ...[...repos.values()].flatMap(repo => repo.serviceIdentity === null ? [] : [repo.serviceIdentity.actorId]),
+    ].map(author => author.trim().toLowerCase()).filter(Boolean))].sort()),
     knownSecrets: secrets,
   };
   freeze(policy.discord);

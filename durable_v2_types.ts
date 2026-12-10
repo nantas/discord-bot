@@ -2,78 +2,6 @@ import { createHash } from "node:crypto";
 import type { NativeConfig, ServiceIdentity, WorkflowV2, WorkflowV2Route } from "./native_config.ts";
 import type { EventPointer } from "./relay/pointer.ts";
 
-export type WorkTerminalDisposition = "handed_off" | "stopped";
-
-/** 只保存身份与终态处置。不保存 running、parked 或 waiting-human。 */
-export interface WorkIndexRecord {
-  workId: string;
-  repository: string;
-  target: string | null;
-  anchorTaskId: string;
-  childConversationId: string;
-  discordScopeId: string;
-  disposition: WorkTerminalDisposition | null;
-}
-
-export interface EffectRecord {
-  effectId: string;
-  workId: string;
-  intent: string;
-  canonicalPayloadSummary: string;
-  approvalRef: string | null;
-  remoteReceipt: string | null;
-  /** 无法判断时保持 unknown，禁止写成第二条外部对象。 */
-  settlement: "open" | "receipt" | "unknown";
-}
-
-export type HumanGateKind = "decision" | "approval" | "input";
-export type HumanGateEntry = "ask_operator" | "apply_change";
-
-export interface HumanGateVerbatim {
-  title: string;
-  prompt: string;
-  options: readonly { id: string; label: string }[];
-  diff: string | null;
-  draft: string | null;
-  pullRequest: string | null;
-  sha: string | null;
-  command: string | null;
-  blastRadius: string | null;
-  /** 未识别外部门禁的原始类型。recognized 为 true 时必须是 null。 */
-  rawExternalKind: string | null;
-  /** 未识别外部门禁脱敏后的全文。recognized 为 true 时必须是 null。 */
-  rawRedactedPayload: string | null;
-}
-
-export interface HumanGatePayload {
-  gateId: string;
-  kind: HumanGateKind;
-  /** false 时先脱敏，再整段作为 verbatim_required 交付，禁止降级。 */
-  recognized: boolean;
-  verbatimRequired: HumanGateVerbatim;
-  /** 只允许背景摘要和推荐理由，不进入 payloadHash。 */
-  botProcessable: { background: string | null; rationale: string | null };
-  payloadHash: string;
-  targetRef: string | null;
-}
-
-export interface HumanGateRequest {
-  gateId: string;
-  workId: string;
-  entry: HumanGateEntry;
-  payload: HumanGatePayload;
-}
-
-/** 回送是驻留信号。不是模型改写后的自由文本。 */
-export interface HumanGateReply {
-  gateId: string;
-  payloadHash: string;
-  actorId: string;
-  sha: string | null;
-  optionId: string | null;
-  inputText: string | null;
-}
-
 /** 本地路径来自注册表。能力正文来自目标仓文件，不写回注册表。 */
 export interface RepoInstructionContext {
   repository: string;
@@ -82,30 +10,9 @@ export interface RepoInstructionContext {
   promptPaths: readonly string[];
 }
 
-export interface SemanticToolHostContract {
-  readonly tools: readonly [
-    "inspect",
-    "start_work",
-    "send_work",
-    "follow_up",
-    "stop_work",
-    "apply_change",
-    "ask_operator",
-  ];
-}
-
-// Shared event, lifecycle, and legacy-compat types used across v2 control-plane modules.
+// Event, object-state and lifecycle types shared by the event bus, GitHub readers and workflow config.
 export type Workflow = NativeConfig["workflows"] extends ReadonlyMap<string, infer W> ? W : never;
 export type Role = "execution" | "review";
-export type StoredDispatch = {
-  transactionId: string; requestId: string; repository: string; event: EventIdentity; description: string;
-  route: { configRevision: string };
-} & (
-    | { action: "REVIEW"; role: "review"; object: { kind: "pull_request"; number: number; headSha: string } }
-    | { action: "EXEC" | "CONSULT"; role: "execution"; object: { kind: "issue"; number: number; contractHash?: string } }
-    | { action: "CONSULT" | "REVIEW" | "EXEC" | "ISSUE_CREATE"; role: "execution" | "review";
-        object: { kind: "discord_request"; number: 0; sourceMessageUrl: string } }
-  );
 export type EventObject = Exclude<EventPointer["object"], { kind: "repository" }>;
 export type ObjectRef = { repository: EventPointer["repository"]; object: EventObject };
 export type IssueState = {
@@ -141,7 +48,6 @@ export type PullRequestState = {
 export type ObjectState = IssueState | PullRequestState;
 export type ReadObject = (ref: ObjectRef, workflow: Workflow, signal?: AbortSignal) => Promise<ObjectState>;
 export type EventIdentity = { deliveryId: string; eventKey: string; name: string; action: string };
-export type TransactionRef = ObjectRef;
 
 export function stableKey(...parts: (string | number | boolean | null)[]): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
@@ -198,8 +104,6 @@ export function isStale(pointer: EventPointer, state: ObjectState): boolean {
   if (pointer.action === "reopened" && state.state !== "open") return true;
   return (pointer.action === "opened" || pointer.action === "synchronize") && !!pointer.headSha && pointer.headSha !== state.headSha;
 }
-
-export type EventRouteV2 = WorkflowV2Route;
 
 export interface V2RouteDecision {
   route: EventRouteV2;
@@ -261,31 +165,6 @@ export const lifecycleDefaults = {
   queueAgingSeconds: 900,
 };
 export type LifecyclePolicy = Partial<typeof lifecycleDefaults>;
-export type HcTurnStatus = "working" | "done" | "idle" | "blocked" | "error" | "unknown";
-export type RunnerObservation =
-  | { state: "live"; hcStatus: HcTurnStatus; turn?: string | number; activeChildren: number;
-      activeChildIds?: readonly string[]; recentFinishedChildren: readonly string[]; inventoryComplete?: boolean; name?: string; createdMs?: number }
-  | { state: "finished"; exitCode?: number; reason?: string }
-  | { state: "missing"; inventoryComplete: boolean }
-  | { state: "mismatch" | "unavailable" };
-export type StallReason = "runner_unclosed_turn" | "runner_blocked" | "runner_error";
-export type LifecycleState = { lastProgressAt: number; stalledSince: number | null; stallReason: StallReason | null };
-export type QueueBlockReason = "slots_full" | "consult_slot_cap" | "retry_backoff" | "unresolved_effects" |
-  "lease_held" | "workflow_unavailable" | "runner_cleanup_pending";
-export type RunnerCleanupTarget = { terminal: string; terminalName: string | null; terminalCreatedMs: number | null; workspace: string };
-export type RunnerCleanupObservation = { state: "live" | "finished"; name?: string; createdMs?: number };
-export type RunnerCleanupMode = "close" | "remove-finished";
-export type NoticeDisposition = "decide" | "recover" | "action" | "fyi";
-export type NoticeLifecycle = "open" | "resolved" | "invalidated" | "superseded";
-export type ObjectMeta = { repository: string; kind: TransactionRef["object"]["kind"]; number: number; title: string | null; url: string };
-export type HumanNotice = {
-  kind: "approval" | "blocker" | "phase-handoff" | "notify"; object: ObjectMeta;
-  disposition: NoticeDisposition; lifecycle: NoticeLifecycle; badge: string; summary: string;
-  transactionId?: string; approvalId?: string; handoffKey?: string; phase?: string; waitingReason?: string; approvalPreview?: string; requestSummary?: string;
-  richConsult?: boolean; presentedBody?: string; synthetic?: boolean;
-};
-export type PresentationSlot = {
-  pending_sync?: number;
-  slot_key: string; channel_id: string; thread_id: string; message_id: string; disposition: NoticeDisposition;
-  digest: string; update_count: number; format_version: "legacy" | "v2"; last_notice_json: string; created_at: number; updated_at: number;
-};
+
+/** Workflow routing of one event: shown to operators, or handed to the control plane for a decision. */
+export type EventRouteV2 = WorkflowV2Route;

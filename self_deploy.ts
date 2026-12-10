@@ -3,11 +3,9 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, un
 import { isAbsolute, join } from "node:path";
 import type { ButtonInteraction, ChatInputCommandInteraction, RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import type { readNativeConfig } from "./native_config.ts";
-import { guardHumanText, truncateStructuredMarkdown } from "./human_text_guard.ts";
-import { prepareHumanGate, validateHumanGateReply } from "./human_gate.ts";
-import { renderHumanGatePayload } from "./human_gate.ts";
+import { prepareHumanGate, renderHumanGatePayload, validateHumanGateReply } from "./human_gate.ts";
 import { readRuntimeRelease, releaseIdPattern } from "./runtime_release.ts";
-import { mergeGateId, validateRolloutTarget } from "./self_ops.ts";
+import { redactOutbound } from "./text_redact.ts";
 import { acquirePidLock, isPidLockHeld } from "./pid_lock.ts";
 // @ts-expect-error The standalone rollout CLI uses native ESM JavaScript.
 import { command, isLaunchAgentLabel, redact } from "./.agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
@@ -75,6 +73,33 @@ type Pending = Pick<DeployJob, "id" | "currentSha" | "targetSha" | "requestedBy"
 };
 
 export type DeployAttachment = { name: string; data: Buffer };
+
+export type RolloutTargetCheck = { expectedSha: string; mainSha: string; mergedHeadContained?: boolean };
+
+/** Rejects any target that is not the fetched `origin/main` tip, or whose merged PR head is not contained in it. */
+export function validateRolloutTarget(input: RolloutTargetCheck): { ok: true; targetSha: string } | { ok: false; reason: string } {
+  if (!/^[a-f0-9]{40}$/.test(input.expectedSha)) return { ok: false, reason: "expected_sha_invalid" };
+  if (!/^[a-f0-9]{40}$/.test(input.mainSha)) return { ok: false, reason: "main_sha_invalid" };
+  if (input.expectedSha !== input.mainSha) return { ok: false, reason: "expected_sha_not_merged" };
+  if (input.mergedHeadContained === false) return { ok: false, reason: "pr_head_not_merged" };
+  return { ok: true, targetSha: input.mainSha };
+}
+
+/** Deterministic HumanGate id for a post-merge deployment confirmation. */
+export function mergeGateId(pendingId: string) {
+  return createHash("sha256").update(`self-deploy-merge:${pendingId}`).digest("hex");
+}
+
+/**
+ * One redacted line for a deployment card. Credentials are replaced in place; a link or a local path
+ * withholds the whole line, because an operator must never follow or open unverified diagnostic text.
+ */
+function deployLine(text: string, maxLength: number): string | undefined {
+  const redacted = redactOutbound(text);
+  if (/https?:\/\/|\[LOCAL PATH\]/i.test(redacted)) return undefined;
+  const line = redacted.replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
+  return (line.length > maxLength ? `${line.slice(0, maxLength - 1).trimEnd()}…` : line) || undefined;
+}
 
 /** Input for the F4 Option A post-merge deployment confirmation card. */
 export type MergedPullRequest = {
@@ -259,10 +284,7 @@ type Redact = (text: string) => string;
 const redactText: Redact = value => redact(value) as string;
 
 function safeDeployDetail(text: string, sanitizeText: Redact, maxLength: number) {
-  const result = guardHumanText(text, {
-    surface: "deployment", allowedUrls: [], sanitizeText: value => redactText(sanitizeText(value)), maxLength,
-  });
-  return result.ok ? result.text : undefined;
+  return deployLine(redactText(sanitizeText(text)), maxLength);
 }
 
 export function createSelfDeployMonitor({ state, signal, send, find, now = Date.now, redactSecrets = redactText,
@@ -349,13 +371,15 @@ async function kickstart(label: string) {
 
 export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, find, now = Date.now,
   gitRun = git, readRelease = readRuntimeRelease, startHelper = kickstart, randomId = () => randomBytes(6).toString("hex"),
-  redactSecrets = redactText, knownSecrets, selfRepository, onError }: {
+  redactSecrets = redactText, knownSecrets, selfRepository, isOperator, onError }: {
   instance: Instance; stateDir: string; baseUrl: string; signal: AbortSignal;
   send: SendReceipt; find?: FindReceipt; now?: () => number; gitRun?: Git;
   readRelease?: typeof readRuntimeRelease; startHelper?: (label: string) => Promise<void>;
   randomId?: () => string; redactSecrets?: Redact; knownSecrets?: () => readonly string[] | undefined;
   /** The Bot's own registered workflow; its presence enables the post-merge deployment card. */
   selfRepository?: { repository: string; channelId: string }; onError?: DeployDiagnostic;
+  /** Live Discord operator ids of the deployment operator group; defaults to the startup snapshot. */
+  isOperator?: () => readonly string[];
 }) {
   const config = instance.selfDeploy;
   if (!config) return;
@@ -364,13 +388,14 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
   if (!isLaunchAgentLabel(deploy.launchAgentLabel) || !isLaunchAgentLabel(deploy.helperLabel)) {
     throw new Error("部署 LaunchAgent 标签无效");
   }
-  const operators = new Set(instance.approverGroups[deploy.operatorGroup]?.discordUserIds);
+  // Membership is read on every check so a policy reload takes effect without a restart.
+  const operators = () => new Set(isOperator?.() ?? instance.approverGroups[deploy.operatorGroup]?.discordUserIds ?? []);
   const channels = deploy.allowedChannelAliases?.map(alias => instance.discord.channelIds[alias]);
   const scope = createHash("sha256").update(JSON.stringify([instance.discord.guildId, baseUrl, config])).digest("hex");
   const state = openSelfDeployState(stateDir);
   const monitor = createSelfDeployMonitor({ state, signal, send, find, now, redactSecrets, onError });
   const allowed = (i: ChatInputCommandInteraction | ButtonInteraction) => i.guildId === instance.discord.guildId
-    && !i.user.bot && operators.has(i.user.id) && (!channels || channels.includes(i.channelId));
+    && !i.user.bot && operators().has(i.user.id) && (!channels || channels.includes(i.channelId));
   const channelAllowed = (channelId: string) => !channels || channels.includes(channelId);
   const webPort = Number(URL.parse(baseUrl)?.port) || 80;
   const inFlightMergeKeys = new Set<string>();
@@ -403,7 +428,7 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
       if (ahead) return { message: "运行中的提交无法快进到 origin/main。" };
       if (!behind) return { message: `当前已是最新提交 ${currentSha}，无需部署。` };
       const subjects = (await run(["log", "-10", "--format=%h %s", `${currentSha}..${targetSha}`])).split("\n")
-        .slice(0, 10).map(line => truncateStructuredMarkdown(escapeMarkdown(safeDeployDetail(line, redactSecrets, 140) ?? "提交说明已省略。"), 140, "…"));
+        .slice(0, 10).map(line => deployLine(escapeMarkdown(safeDeployDetail(line, redactSecrets, 140) ?? "提交说明已省略。"), 140)!);
       return { currentSha, targetSha, ahead, behind, subjects };
     } catch {
       return { message: "部署预检失败，请核对本机仓库、origin/main 和日志。" };
@@ -559,7 +584,7 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
       let reply;
       try {
         reply = validateHumanGateReply(prepared.request, { gateId: found.gate!.gateId, payloadHash: found.gate!.payloadHash, actorId: i.user.id,
-          sha: found.targetSha, optionId: merge![2], inputText: null }, [...operators], { bot: i.user.bot });
+          sha: found.targetSha, optionId: merge![2], inputText: null }, [...operators()], { bot: i.user.bot });
       } catch { await respond("部署确认无效或已使用。"); return true; }
       if (found.scope !== scope || found.channelId !== i.channelId) { await respond("部署确认无效或已使用。"); return true; }
       // The pending record is removed only after the claim above, so a second click cannot reach here.

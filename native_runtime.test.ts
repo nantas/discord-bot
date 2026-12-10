@@ -8,13 +8,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import type { ConversationId } from "@earendil-works/pi-durable";
 import { createPreviewSecretCache, openNativeState, readNativeConfig, resolveSecret, trustedPath } from "./native_config.ts";
 import { createSelfAuthorMatcher } from "./native_github.ts";
 import { defaultDeployRoot } from "./runtime_release.ts";
-import { v2WorkReposByChannel, v2Worktree } from "./bot_settings.ts";
-import { createDialogueService } from "./discord_dialogue.ts";
-import { DurableStore } from "./durable_store.ts";
 import { EventStore } from "./event_store.ts";
 
 const guild = "123456789012345678";
@@ -611,7 +607,8 @@ else if (args[0] === 'step') {
         const id = Number(url.pathname.split('/').at(-1));
         return Response.json({ id, pull_request_url: 'https://api.github.com/repos/owner/project/pulls/1',
           user: { id: id === 10 ? 52 : 51, login: id === 10 ? 'synthetic-grok-bot[bot]' : 'external-contributor' },
-          ...(id === 8 ? { pull_request_review_id: 9 } : { state: 'APPROVED', body: 'Looks good @everyone' }) });
+          ...(id === 8 ? { pull_request_review_id: 9 } : { state: 'APPROVED', body: 'Looks good @everyone',
+            url: 'https://github.com/owner/project/pull/1#pullrequestreview-' + id }) });
       }
       if (url.pathname === '/repos/owner/project') return Response.json({ id: 55, full_name: 'Owner/Project' });
       if (mode === 'controlled-write' && url.pathname === '/repos/owner/project/issues' && options.method === 'POST') {
@@ -667,56 +664,40 @@ else if (args[0] === 'step') {
     };
     Client.prototype.login = async function (token) {
       assert.equal(token, discordToken);
-      this.rest.get = async (route) => {
-        assert.equal(route, '/channels/fake-day-anchor');
-        throw Object.assign(new Error('thread absent'), { status: 404 });
-      };
+      // Every control-plane message is a redacted template with a content-derived nonce; nothing else is posted.
       this.rest.post = async (route, { body }) => {
-        if (mode === 'pr-feed') {
-          if (body.components) return { id: 'fake-transaction-card' };
-          assert.equal(route, '/channels/' + channel + '/messages');
-          assert.equal(body.enforce_nonce, true);
-          assert.equal(body.flags, MessageFlags.SuppressEmbeds);
-          assert.deepEqual(body.allowed_mentions, {parse:[]});
-          assert.ok(body.content.includes('external-contributor'));
-          if (body.content.includes('打开了 PR')) {
-            assert.ok(body.content.includes('https://github.com/owner/project/pull/1'));
-            return { id: 'fake-pr-open' };
-          }
-          assert.ok(body.content.includes('https://github.com/owner/project/pull/1#pullrequestreview-9'));
+        assert.equal(route, '/channels/' + channel + '/messages');
+        assert.equal(body.enforce_nonce, true);
+        assert.match(body.nonce, /^[a-f0-9]{24}$/);
+        assert.deepEqual(body.allowed_mentions, { parse: [], replied_user: false });
+        assert.equal(body.components, undefined);
+        if (mode === 'pr-feed' || mode === 'relay') {
+          assert.ok(body.content.includes('https://github.com/owner/project/pull/1'), body.content);
+          assert.ok(body.content.includes('external-contributor'), body.content);
+          if (mode === 'relay' || body.content.includes('已提交')) return { id: 'fake-pr-open' };
+          assert.ok(body.content.includes('APPROVED'), body.content);
           setTimeout(() => console.log('fake external PR activity sent'), 100);
           return { id: 'fake-external-review' };
         }
         if (mode === 'notify') {
-          assert.equal(route, '/channels/' + channel + '/messages');
-          assert.equal(body.enforce_nonce, true);
-          assert.match(body.nonce, /^[a-f0-9]{24}$/);
-          assert.equal(body.flags, MessageFlags.SuppressEmbeds);
-          assert.deepEqual(body.allowed_mentions, {parse:[]});
-          assert.ok(body.content.includes('[Issue #1](https://github.com/owner/project/issues/1)'));
-          assert.equal(body.components, undefined);
+          assert.ok(body.content.includes('https://github.com/owner/project/issues/1'), body.content);
+          assert.ok(body.content.includes('已创建'), body.content);
           setTimeout(() => console.log('fake event notification complete'), 100);
           return { id: 'fake-event-notification' };
         }
-        assert.equal(route, '/channels/' + channel + '/messages');
-        assert.equal(body.enforce_nonce, true);
-        assert.equal(body.content, 'legacy pending summary');
-        console.log('fake send ' + body.nonce);
-        if (mode === 'crash') await new Promise(() => {});
-        return { id: 'fake-discord-message' };
+        throw new Error('unexpected Discord post in mode ' + mode);
       };
       if (mode === 'discord-error') throw new Error(discordToken);
-      if (mode === 'legacy-login-error') throw new Error('legacy fake login diagnostic');
       const consoleUrl = 'http://127.0.0.1:' + process.env.C1_WEB_PORT;
       const health = await loopbackFetch(consoleUrl + '/health', { signal: AbortSignal.timeout(2000) });
       assert.equal(health.status, 200);
       assert.equal(health.headers.get('set-cookie'), null);
       const snapshot = await health.json();
       assert.equal(snapshot.ok, true);
-      assert.equal(snapshot.runtimeVersion, 2);
+      assert.equal(snapshot.runtimeVersion, 3);
       this.emit(Events.ClientReady, {
         channels: { fetch: async (id) => ({ id, isSendable: () => true, isDMBased: () => false, guildId: guild }) },
-        guilds: { fetch: async () => ({ commands: { fetch: async () => new Map() } }) },
+        guilds: { fetch: async () => ({ commands: { fetch: async () => new Map(), set: async () => new Map() } }) },
       });
     };
     Client.prototype.destroy = async function () { console.log('fake Discord disconnected'); };
@@ -741,25 +722,6 @@ else if (args[0] === 'step') {
   return { args, options };
 }
 
-function seedLegacyFeed(f: ReturnType<typeof fixture>) {
-  mkdirSync(f.stateDir, { mode: 0o700 });
-  const path = join(f.stateDir, `github-discord.${channel}.sqlite3`);
-  using db = new DatabaseSync(path);
-  db.exec(`
-    CREATE TABLE repositories (name TEXT PRIMARY KEY);
-    CREATE TABLE seen (id TEXT PRIMARY KEY);
-    CREATE TABLE pending_announcements (
-      id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, repo TEXT NOT NULL, events TEXT NOT NULL,
-      content TEXT, attempt INTEGER NOT NULL DEFAULT 0, sending INTEGER NOT NULL DEFAULT 0
-    );
-  `);
-  db.prepare("INSERT INTO repositories VALUES (?)").run(repo);
-  db.prepare("INSERT INTO seen VALUES ('old')").run();
-  db.prepare("INSERT INTO pending_announcements VALUES (?, ?, ?, ?, ?, 0, 1)").run(id, channel, repo,
-    JSON.stringify([{ id: "old", type: "PushEvent", at: new Date().toISOString(), url: `https://github.com/${repo}` }]), "legacy pending summary");
-  return path;
-}
-
 async function runUntil(args: string[], options: ReturnType<Awaited<ReturnType<typeof childFixture>>["options"]>, marker: string, finish: NodeJS.Signals) {
   const child = spawn(process.execPath, args, options);
   let stdout = "";
@@ -779,35 +741,6 @@ async function runUntil(args: string[], options: ReturnType<Awaited<ReturnType<t
   assert.ok(sent, `process did not reach marker ${marker}\n${stdout}\n${stderr}`);
   return { ...result, stdout, stderr };
 }
-
-test("native process recovers the same legacy announcement after process death, then drains SIGTERM and SIGINT", async (context) => {
-  const f = fixture(context);
-  const database = seedLegacyFeed(f);
-  const { args, options } = await childFixture(f);
-  const marker = `fake send ${id.slice(0, 24)}`;
-  const first = await runUntil(args, options("crash"), marker, "SIGKILL");
-  assert.equal(first.signal, "SIGKILL", first.stderr);
-  assert.match(first.stdout, /discord-project-bot ready/);
-  {
-    using db = new DatabaseSync(database, { readOnly: true });
-    assert.deepEqual({ ...db.prepare("SELECT sending, nonce FROM pending_announcements").get() }, { sending: 1, nonce: id.slice(0, 24) });
-  }
-  const second = await runUntil(args, options("recover"), marker, "SIGTERM");
-  assert.equal(second.code, 0, second.stderr);
-  assert.match(second.stdout, /fake Discord disconnected/);
-  {
-    using db = new DatabaseSync(database, { readOnly: true });
-    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM pending_announcements").get()?.count, 0);
-    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM seen WHERE id = 'old'").get()?.count, 1);
-  }
-  const third = await runUntil(args, options("steady"), "fake discovery complete", "SIGINT");
-  assert.equal(third.code, 0, third.stderr);
-  assert.match(third.stdout, /fake Discord disconnected/);
-  assert.doesNotMatch(third.stdout, /fake send|unexpected Events API polling/);
-  const requests = third.stdout.split("\n").filter((line) => line === "fake GitHub token request");
-  assert.equal(requests.length, 1);
-  assert.match(third.stdout, /fake GitHub token request[\s\S]*discord-project-bot ready[\s\S]*fake discovery complete/);
-});
 
 test("native GitHub shares the scoped token across repository casing and mints with the original repository name", async context => {
   const f = fixture(context);
@@ -834,100 +767,27 @@ test("native GitHub shares the scoped token across repository casing and mints w
   assert.equal(result.stdout.trim(), "fake GitHub token request");
 });
 
-test("the native controlled write port uses a scoped issue token while the read port refuses POST", async context => {
+test("the native read port refuses every write and stays inside verified repositories", async context => {
   const f = fixture(context);
-  writeFileSync(f.workflowPath, JSON.stringify({ version: 2, repository: f.workflow.repository, repoRoot: f.workflow.repoRoot,
-    discordChannel: f.workflow.discordChannel, approval: f.workflow.approval, serviceIdentity: { actorId: "fixture", githubApp: "executor" },
-    routing: { defaultRoute: "notice" } }));
   const { args, options } = await childFixture(f);
   const source = `
     import assert from 'node:assert/strict';
     import { readNativeConfig } from ${JSON.stringify(import.meta.resolve("./native_config.ts"))};
     import { openNativeGitHub } from ${JSON.stringify(import.meta.resolve("./native_github.ts"))};
-    import { createControlledGitHubWritePort } from ${JSON.stringify(import.meta.resolve("./semantic_tool_host.ts"))};
     const config = readNativeConfig(${JSON.stringify(f.path)});
     const read = await openNativeGitHub(config, new AbortController().signal);
-    const serviceIdentity = config.v2Workflows.get('owner/project').serviceIdentity;
-    const writePort = createControlledGitHubWritePort({ fetchRepository: read.fetchControlledWrite, readRepository: read,
-      serviceIdentity: repository => config.v2Workflows.get(repository)?.serviceIdentity });
-    const request = { work: { repository: 'owner/project', target: null }, serviceIdentity,
-      intent: 'create_issue', payload: { title: 'Fixture issue' }, actorId: '51' };
     const issues = 'https://api.github.com/repos/owner/project/issues';
     await assert.rejects(read(issues, { method: 'POST' }), /只读仓库范围/);
     await assert.rejects(read.fetchControlledWrite(issues, { method: 'DELETE' }), /接口范围/);
     await assert.rejects(read.fetchControlledWrite(issues + '?page=1', { method: 'POST' }), /接口范围/);
     await assert.rejects(read.fetchControlledWrite('https://example.test/repos/owner/project/issues', { method: 'POST' }), /接口范围/);
     await assert.rejects(read.fetchControlledWrite('https://api.github.com/repos/owner/private/issues', { method: 'POST' }), /接口范围/);
-    await assert.rejects(writePort.write({ ...request, work: { repository: 'owner/private', target: null } }), /identity_rejected/);
-    await assert.rejects(writePort.write({ ...request, serviceIdentity: { ...serviceIdentity, actorId: 'other-service' } }), /identity_rejected/);
-    assert.equal(await writePort.write(request), 'https://github.com/owner/project/issues/7');
   `;
   const result = spawnSync(process.execPath, [...args.slice(0, 2), "--input-type=module", "-e", source],
-    { ...options("controlled-write"), encoding: "utf8", timeout: 5_000 });
+    { ...options("read-only"), encoding: "utf8", timeout: 5_000 });
   assertNoCredentials(result.stdout, result.stderr);
   assert.equal(result.status, 0, result.stderr || String(result.error));
-  assert.deepEqual(result.stdout.trim().split("\n"), ["fake GitHub token request", "fake GitHub issue write token request"]);
-});
-
-test("a v1-only feed remains visible to the reader and cannot start work or select a worktree", context => {
-  const f = fixture(context);
-  const config = readNativeConfig(f.path);
-  const workRepos = v2WorkReposByChannel(config);
-  const events = new EventStore(":memory:", "feed-only");
-  context.after(() => events.close());
-  const dialogue = createDialogueService({ store: new DurableStore(events),
-    agent: { openDialogue: async () => assert.fail(), runDialogue: async () => assert.fail() },
-    port: { find: async () => undefined, send: async () => assert.fail() }, secrets: () => [], shutdown: context.signal,
-    allowedReposAt: () => [repo], workReposAt: (_guild, channelId) => workRepos.get(channelId) ?? [], onError: assert.fail });
-  assert.ok(config.workflows.has(repo));
-  const isV2 = config.v2Workflows?.has(repo) ?? false;
-  const startWorkAllowed = dialogue.canUseTool({ guildId: guild, parentChannelId: channel, channelId: channel, allowedRepos: [repo],
-    requestId: "test", submissionId: 1 as never, messageId: "1", authorId: "51" }, { repository: repo });
-  assert.deepEqual({ isV2, startWorkAllowed }, { isV2: false, startWorkAllowed: false });
-  assert.throws(() => v2Worktree(config, repo), /unknown_repository:owner\/project/);
-});
-
-test("Discord dialogue redacts inline paths and preserves the surrounding prose in both directions", async context => {
-  const events = new EventStore(":memory:", "dialogue-redaction");
-  context.after(() => events.close());
-  const cases = [
-    ["请检查 /Users/fixture/private/outline.md。只回复摘要，不要发到 GitHub。", "请检查 [LOCAL PATH]。只回复摘要，不要发到 GitHub。"],
-    ["See /Users/fixture/a.md, then reply.", "See [LOCAL PATH], then reply."],
-    ['Read "/Users/fixture/Library/Application Support/private-outline.md", then reply.', 'Read "[LOCAL PATH]", then reply.'],
-    [`Read "/Users/fixture/Library/Application Support/John's Notes/private-outline.md", then reply.`, 'Read "[LOCAL PATH]", then reply.'],
-    ["Read '/Users/fixture/My Docs/a.md', ok", "Read '[LOCAL PATH]', ok"],
-    ["Check `/Users/fixture/Application Support/file.txt` now", "Check `[LOCAL PATH]` now"],
-    [String.raw`Path \/Users\/fixture\/secret.json ok`, "Path [LOCAL PATH] ok"],
-    ["Review (file:///tmp/fixture.log), %2FVolumes%2Ffixture%2Freport.md and ~/draft.md. Then reply!",
-      "Review ([LOCAL PATH]), [LOCAL PATH] and [LOCAL PATH]. Then reply!"],
-  ] as const;
-  const modelInputs: string[] = [];
-  const discordReplies: string[] = [];
-  const dialogue = createDialogueService({
-    store: new DurableStore(events), shutdown: context.signal, secrets: () => [], allowedReposAt: () => [repo],
-    onError: error => { throw error; },
-    agent: {
-      openDialogue: async () => 1 as ConversationId,
-      async runDialogue(_id, _request, text) {
-        modelInputs.push(text);
-        return cases[modelInputs.length - 1][0];
-      },
-    },
-    port: {
-      find: async () => undefined,
-      async send(_channel, _target, _marker, _nonce, text) {
-        discordReplies.push(text);
-        return String(discordReplies.length + 100);
-      },
-    },
-  });
-  for (const [index, [text]] of cases.entries()) {
-    await dialogue.accept({ messageId: String(index + 1), guildId: guild, parentChannelId: channel,
-      actualChannelId: channel, authorId: "51", text, allowedRepos: [repo] });
-  }
-  const expected = cases.map(([, redacted]) => redacted);
-  assert.deepEqual(modelInputs, expected);
-  assert.deepEqual(discordReplies, expected);
+  assert.equal(result.stdout.trim(), "fake GitHub token request");
 });
 
 test("native process ACKs the relay page and stores the verified pointer without a legacy dispatch", async (context) => {
@@ -936,28 +796,34 @@ test("native process ACKs the relay page and stores the verified pointer without
   const result = await runUntil(args, options("relay"), "fake PR read complete", "SIGTERM");
   assert.equal(result.code, 0, result.stderr);
   using db = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
-  assert.deepEqual({ ...db.prepare("SELECT persisted, acknowledged FROM event_cursor").get() }, { persisted: 1, acknowledged: 1 });
+  // One relay cursor row in the control store's event_cursors table, acknowledged after the inbox commit.
+  const cursors = db.prepare("SELECT consumer_id, delivery_id, cursor_value FROM event_cursors WHERE source = 'relay'").all();
+  assert.deepEqual(cursors.map(row => ({ ...row })), [{ consumer_id: "unit", delivery_id: "relay:cursor", cursor_value: JSON.stringify({ persisted: 1, acknowledged: 1 }) }]);
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'event_cursor'").get(), undefined);
   const state = JSON.parse(db.prepare("SELECT state FROM event_inbox WHERE sequence = 1").get()!.state as string);
   assert.equal(state.kind, "pull_request");
   assert.equal(state.headSha, "a".repeat(40));
-  assert.equal(db.prepare("SELECT count(*) AS count FROM transactions").get()?.count, 0);
-  assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'event_routes'").get(), undefined);
+  for (const table of ["transactions", "event_routes", "work_index"]) assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = ?").get(table), undefined, table);
 });
 
-test("native process broadcasts one external review, ignores push and keeps PR opening in the feed", async context => {
+test("native process broadcasts an external PR opening and review from deterministic templates, ignoring push and self-authored reviews", async context => {
   const f = fixture(context);
   const { args, options } = await childFixture(f);
   const result = await runUntil(args, options("pr-feed"), "fake external PR activity sent", "SIGTERM");
   assert.equal(result.code, 0, result.stderr);
   using events = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
-  assert.equal(events.prepare("SELECT status FROM event_inbox WHERE sequence = 1").get()?.status, "ignored");
-  assert.equal(events.prepare("SELECT count(*) AS count FROM transactions").get()?.count, 0);
-  using feed = new DatabaseSync(join(f.stateDir, `github-discord.${channel}.sqlite3`), { readOnly: true });
-  assert.equal(feed.prepare("SELECT count(*) AS count FROM seen").get()?.count, 2);
-  assert.equal(feed.prepare("SELECT count(*) AS count FROM pending_announcements").get()?.count, 0);
+  // Push is ignored; the PR opening and both review events are processed, and the queue keeps only external reviews.
+  assert.deepEqual(events.prepare("SELECT sequence, status FROM event_inbox ORDER BY sequence").all().map(row => ({ ...row })),
+    [{ sequence: 1, status: "ignored" }, { sequence: 2, status: "processed" }, { sequence: 3, status: "processed" },
+      { sequence: 4, status: "processed" }, { sequence: 5, status: "processed" }]);
+  // The review comment and its review both announce review 9; the control plane deduplicates them to one Discord post.
+  assert.deepEqual(events.prepare("SELECT status, count(*) AS count FROM event_pr_broadcasts GROUP BY status ORDER BY status").all().map(row => ({ ...row })),
+    [{ status: "sent", count: 3 }, { status: "skipped", count: 1 }]);
+  assert.equal(events.prepare("SELECT count(*) AS count FROM event_cursors WHERE consumer_id = 'github-events'").get()?.count, 2);
+  assert.equal(events.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'transactions'").get(), undefined);
 });
 
-test("native process routes a v2 notice to Discord with a stable nonce", async (context) => {
+test("native process hands a v2 notice route to the control plane, which posts a redacted template with a stable nonce", async (context) => {
   const f = fixture(context);
   writeFileSync(f.workflowPath, JSON.stringify({ version: 2, repository: f.workflow.repository, repoRoot: f.workflow.repoRoot,
     discordChannel: f.workflow.discordChannel, approval: f.workflow.approval, serviceIdentity: { actorId: "fixture", githubApp: "executor" },
@@ -967,7 +833,10 @@ test("native process routes a v2 notice to Discord with a stable nonce", async (
   assert.equal(result.code, 0, result.stderr);
   using db = new DatabaseSync(join(f.stateDir, "events.sqlite3"), { readOnly: true });
   assert.equal(db.prepare("SELECT status FROM event_inbox WHERE sequence = 1").get()?.status, "processed");
-  assert.equal(db.prepare("SELECT count(*) AS count FROM transactions").get()?.count, 0);
+  // The control plane records the delivery it acted on.
+  assert.deepEqual(db.prepare("SELECT consumer_id, repo FROM event_cursors WHERE source = 'github'").all().map(row => ({ ...row })),
+    [{ consumer_id: "github-events", repo: "owner/project" }]);
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'transactions'").get(), undefined);
   assert.doesNotMatch(result.stdout, /unexpected Events API polling/);
 });
 
@@ -976,7 +845,7 @@ test("native startup rejects an uncovered review installation and suppresses cre
   for (const [mode, expected] of [
     ["wrong-app", /GitHub App 身份验证失败/],
     ["denied", /未在配置仓库中有效安装/],
-    ["magpie-error", /无法初始化 Magpie/],
+    ["magpie-error", /无法连接 Magpie/],
     ["discord-error", /Discord 登录失败/],
   ] as const) {
     const result = spawnSync(process.execPath, args, { ...options(mode), encoding: "utf8", timeout: 5_000 });
@@ -997,19 +866,16 @@ test("native startup never declares readiness when GitHub denies the required re
   assert.doesNotMatch(result.stdout, /discord-project-bot ready/);
 });
 
-test("legacy environment startup preserves Discord login diagnostics", async (context) => {
+test("startup requires --instance and explains the usage without touching state", async (context) => {
   const { args, options } = await childFixture(fixture(context));
-  const childOptions = options("legacy-login-error");
-  const result = spawnSync(process.execPath, args.slice(0, 3), {
-    ...childOptions,
-    env: { ...childOptions.env, DISCORD_BOT_TOKEN: discordToken, DISCORD_GUILD_ID: guild, DISCORD_CHANNEL_ID: channel,
-      GITHUB_REPOS: repo, DISCORD_MODEL_PROVIDER: "magpie", DISCORD_ASK_MODEL: "group/fake", MAGPIE_API_KEY: magpieKey },
-    encoding: "utf8", timeout: 5_000,
-  });
-  assertNoCredentials(result.stdout, result.stderr);
-  assert.equal(result.status, 1, result.stderr || String(result.error));
-  assert.match(result.stderr, /legacy fake login diagnostic/);
-  assert.doesNotMatch(result.stdout, /discord-project-bot ready/);
+  for (const argv of [[entry], [entry, "--instance"]]) {
+    const result = spawnSync(process.execPath, argv, { ...options("usage"), encoding: "utf8", timeout: 5_000 });
+    assertNoCredentials(result.stdout, result.stderr);
+    assert.equal(result.status, 1, result.stderr || String(result.error));
+    assert.match(result.stderr, /用法：node discord_bot\.ts --instance/);
+    assert.doesNotMatch(result.stdout, /discord-project-bot ready/);
+  }
+  assert.equal(args.at(-2), "--instance");
 });
 
 test("SIGTERM cancels App startup before opening Discord or SQLite", async (context) => {

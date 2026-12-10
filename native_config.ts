@@ -707,7 +707,7 @@ export function openNativeState(path: string) {
     const directory = realpathSync.native(statePath);
     // SQLite opens databases and sidecars by name. Reject links before it opens any native state.
     for (const name of readdirSync(directory)) {
-      if (!/^(?:runtime\.lock|events\.sqlite3|discord-ask\.messages\.sqlite3|github-discord(?:\.\d+)?\.sqlite3)(?:-(?:journal|wal|shm))?$/.test(name)) continue;
+      if (!/^(?:runtime\.lock|events\.sqlite3|control-plane\.sqlite3|discord-ask\.messages\.sqlite3|github-discord(?:\.\d+)?\.sqlite3)(?:-(?:journal|wal|shm))?$/.test(name)) continue;
       const file = lstatSync(join(directory, name), { throwIfNoEntry: false });
       if (file && (!file.isFile() || !owned(file) || file.nlink !== 1)) return invalid(location, "包含不安全的状态文件");
     }

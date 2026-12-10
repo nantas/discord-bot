@@ -5,8 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { MessageFlags, type ButtonInteraction, type ChatInputCommandInteraction, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
-import { createSelfDeploy, createSelfDeployMonitor, openSelfDeployState } from "./self_deploy.ts";
-import { mergeGateId } from "./self_ops.ts";
+import { createSelfDeploy, createSelfDeployMonitor, mergeGateId, openSelfDeployState } from "./self_deploy.ts";
 import type { RuntimeReleaseInfo } from "./runtime_release.ts";
 // @ts-expect-error The standalone helper uses native ESM JavaScript.
 import { runSelfDeployHelper } from "./scripts/self_deploy_helper.mjs";

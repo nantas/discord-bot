@@ -56,7 +56,7 @@
 1. 列出每组的事务 ID、代际、版本、取消原因及预计影响，逐组取得授权。
 2. 用 `launchctl bootout "$agent"` 卸载实例并等待原 PID 退出，确认账本无写入进程。记录同一 LaunchAgent 的 plist 路径供恢复。
 3. 设 `umask 077`，在操作者控制的私有目录使用 SQLite `.backup` 取得一致副本，确认副本可读且完整，再开始写入。
-4. 从原库用只读查询取得 `event_cursor.consumerId`。使用该 ID 打开 `EventStore`，经 `DurableStore.transaction()` 重读并核对已授权的代际与版本，逐项调用 `DurableStore.cancelTransaction(tx, reason, actor)`。版本变化或调用失败时停止该组并报告已提交的项。禁止直接使用 SQL 更新或删除账本行。 [EventStore](../../../../event_store.ts) · [DurableStore](../../../../durable_store.ts)
+4. 从原库只读查询取得 relay 游标：`SELECT consumer_id, cursor_value FROM event_cursors WHERE delivery_id = 'relay:cursor'`。停止或移交工作一律通过控制面：Discord `/stop <workId> [handoff]`，或代码中的 `HerdrExecutor.stop(workId, "handed_off" | "stopped")`。等待确认的事项用 `/gates` 核对后由授权人员决定。版本变化或调用失败时停止该组并报告已处理的项。禁止直接使用 SQL 更新或删除 `works`、`gates`、`effects` 行。 [ControlStore](../../../../control_store.ts) · [HerdrExecutor](../../../../herdr_executor.ts)
 5. 用 `launchctl bootstrap "gui/$(id -u)" "$plist"` 加载原实例。复跑 `health` 和 `audit --markdown`，核对新 PID、已取消事务、其余事务和槽位。仅在私下向操作者交付备份完整路径。对外证据只写脱敏路径和核验结果。
 
 ## 审查运行器会话排障

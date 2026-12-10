@@ -1,8 +1,55 @@
 import { createHash } from "node:crypto";
 import { ButtonStyle, ComponentType, DiscordAPIError, MessageFlags, Routes, type APIMessage, type Client, type REST } from "discord.js";
 import { redactLocalPaths } from "./path_redaction.ts";
-import { guardHumanText } from "./human_text_guard.ts";
-import type { HumanGateEntry, HumanGateKind, HumanGatePayload, HumanGateReply, HumanGateRequest, HumanGateVerbatim } from "./durable_v2_types.ts";
+import { redactOutbound } from "./text_redact.ts";
+
+export type HumanGateKind = "decision" | "approval" | "input";
+export type HumanGateEntry = "ask_operator" | "apply_change";
+
+export interface HumanGateVerbatim {
+  title: string;
+  prompt: string;
+  options: readonly { id: string; label: string }[];
+  diff: string | null;
+  draft: string | null;
+  pullRequest: string | null;
+  sha: string | null;
+  command: string | null;
+  blastRadius: string | null;
+  /** 未识别外部门禁的原始类型。recognized 为 true 时必须是 null。 */
+  rawExternalKind: string | null;
+  /** 未识别外部门禁脱敏后的全文。recognized 为 true 时必须是 null。 */
+  rawRedactedPayload: string | null;
+}
+
+export interface HumanGatePayload {
+  gateId: string;
+  kind: HumanGateKind;
+  /** false 时先脱敏，再整段作为 verbatim_required 交付，禁止降级。 */
+  recognized: boolean;
+  verbatimRequired: HumanGateVerbatim;
+  /** 只允许背景摘要和推荐理由，不进入 payloadHash。 */
+  botProcessable: { background: string | null; rationale: string | null };
+  payloadHash: string;
+  targetRef: string | null;
+}
+
+export interface HumanGateRequest {
+  gateId: string;
+  workId: string;
+  entry: HumanGateEntry;
+  payload: HumanGatePayload;
+}
+
+/** 回送是驻留信号。不是模型改写后的自由文本。 */
+export interface HumanGateReply {
+  gateId: string;
+  payloadHash: string;
+  actorId: string;
+  sha: string | null;
+  optionId: string | null;
+  inputText: string | null;
+}
 
 const hidden = "[REDACTED]";
 const textLimit = 4000;
@@ -365,8 +412,8 @@ function botAside(bot: HumanGatePayload["botProcessable"]) {
   for (const [name, value] of [["background", bot.background], ["rationale", bot.rationale]] as const) {
     if (!value) continue;
     try {
-      const guarded = guardHumanText(value, { surface: "handoff-card" });
-      if (guarded.ok && guarded.text) lines.push(`${name}: ${guarded.text}`);
+      const redacted = redactOutbound(value).replace(/[\r\n]+/g, " ").trim();
+      if (redacted) lines.push(`${name}: ${redacted}`);
     } catch {
       // A display guard failure omits the aside. The verbatim payload stays unchanged.
     }
