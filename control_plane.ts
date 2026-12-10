@@ -68,7 +68,13 @@ function gateOptions(gate: GateRecord): readonly GateOption[] {
 }
 
 const optionLabel = (option: GateOption) => typeof option === "string" ? option : option.label;
-const listOptions = (options: readonly GateOption[]) => options.map((option, index) => `${index + 1}=${optionLabel(option)}`).join(" / ");
+function formatGateOptionDisplay(option: GateOption): string {
+  if (typeof option === "string") return option;
+  const prefix = optionDecision(option) === "approved" ? "[批准]" : "[拒绝]";
+  return `${prefix} ${option.label}`;
+}
+
+const listOptions = (options: readonly GateOption[]) => options.map((option, index) => `${index + 1}=${formatGateOptionDisplay(option)}`).join(" / ");
 
 function optionDecision(option: GateOption): GateDecision {
   if (typeof option !== "string") return option.decision === "approved" ? "approved" : "rejected";
@@ -333,7 +339,8 @@ export class ControlPlane {
     const options = gateOptions(gate);
     const card = this.gateCard(gate);
     const messageId = await this.safe(() => this.deps.discord.send(gate.channelId, card,
-      { buttons: options.slice(0, 5).map((label, index) => ({ label: oneLine(optionLabel(label), 80) || String(index + 1), customId: this.gateButtonId(gate.gateId, index) })),
+      { buttons: options.slice(0, 5).map((option, index) => ({ label: oneLine(formatGateOptionDisplay(option), 80) || String(index + 1),
+        customId: this.gateButtonId(gate.gateId, index) })),
         nonce: this.nonce(card) }), "") as string;
     if (messageId) this.store.updateGateMessage(gate.gateId, messageId);
     await this.remember(work.channelId, `[控制面观察] 工作 ${work.workId} 进入等待确认：${oneLine(gate.title, 200)}（确认 ${gate.gateId}）`);

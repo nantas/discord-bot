@@ -6,7 +6,7 @@ import test, { type TestContext } from "node:test";
 import { ControlStore } from "./control_store.ts";
 import type { ControlDiscordPort, ControlPlaneDeps } from "./control_plane.ts";
 import { ControlPlane } from "./control_plane.ts";
-import type { HerdrExecutor } from "./herdr_executor.ts";
+import { validateReceiptGate, type HerdrExecutor } from "./herdr_executor.ts";
 import type { PolicyProvider } from "./policy_provider.ts";
 import type { GitHubEvent } from "./github_templates.ts";
 import { discoverRegistryRepos } from "./repo_registry.ts";
@@ -288,6 +288,25 @@ test("approval strings fail closed and custom wording requires explicit semantic
     assert.equal(f.store.getGate(gate.gateId)?.status, expected, JSON.stringify(option));
   }
   assert.equal(f.store.listFrictions({ kind: "gate_rejected", workId: work.workId }).length, 5);
+});
+
+test("structured gate decisions are visible in card text, truncated buttons and the gate listing", async context => {
+  const f = fixture(context);
+  const longLabel = "Hold " + "x".repeat(90);
+  const parsed = validateReceiptGate({ kind: "approval", title: "Review options", payload: "fixture",
+    options: [{ label: "Keep monitoring", decision: "approved" }, { label: longLabel, decision: "rejected" }] });
+  assert.ok(parsed.ok);
+  const work = f.store.createWork({ workId: "w_visible_decision", repo: repo.repository, channelId: "900", objective: "Decide" });
+  const gate = f.store.openGate({ ...parsed.gate, workId: work.workId, channelId: work.channelId });
+  await f.plane.presentGate({ gate, work });
+  const message = f.calls.sends[0]!;
+  const optionsLine = `选项：1=[批准] Keep monitoring / 2=[拒绝] ${longLabel}`;
+  assert.ok(message.content.includes(optionsLine), message.content);
+  assert.ok((await f.plane.command("gates", "", actor)).includes(optionsLine));
+  const buttons = (message.options as { buttons: { label: string }[] }).buttons;
+  assert.equal(buttons[0]?.label, "[批准] Keep monitoring");
+  assert.equal(buttons[1]?.label.length, 80);
+  assert.ok(buttons[1]?.label.startsWith("[拒绝] Hold "));
 });
 
 test("a failed worker delivery retries, and permanent skips are never journaled as delivered", async context => {

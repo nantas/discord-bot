@@ -457,7 +457,7 @@ test("vertical: an approved gate survives failed delivery and restart, keeps cus
   const [gate] = f.store.listOpenGates(work.workId);
   assert.deepEqual(gate?.options, options);
   const card = f.messages.find(message => message.options?.buttons?.length);
-  assert.deepEqual(card?.options?.buttons?.map(item => item.label), options.map(item => typeof item === "string" ? item : item.label));
+  assert.deepEqual(card?.options?.buttons?.map(item => item.label), ["[批准] Ship the compatibility patch", "Hold for input", "[批准] Ship the alternative"]);
   assert.match(await f.command("gate", `${gate!.gateId} reejct`), /选项无效/);
   assert.match(await f.command("gate", `${gate!.gateId} approve`), /选项无效/);
   assert.equal(f.store.getGate(gate!.gateId)?.status, "open");
