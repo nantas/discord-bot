@@ -4,9 +4,61 @@
 
 ## v2 仓库能力真源 F1
 
-`~/.config/orbitos/repo_registry.json` 只提供本地路径。当前文件只有顶层 `repos`，每条记录只有 `path`。控制面按该路径直接读取目标仓当前的 `AGENTS.md` 和仓内提示词。
+`~/.config/orbitos/repo_registry.json` 只提供本地路径和单个可选的 `"bot"` 开关。控制面按该路径直接读取目标仓当前的 `AGENTS.md` 和仓内提示词。
 
-不建固定基线能力缓存，也不建第二能力真源。注册表不因此新增 capability 字段。`config/workflows/*.json` 不承载能力说明。实现不得发明 capability 字段并当作已存在事实。准入白名单与读写权限仍由 Bot 受信配置控制。`repo_context.ts` 只在该白名单内读文件，见 [冻结接口](control-execution-protocol.md#w2-与-w3-的冻结接口)。
+注册表是仓库发现的主真源。每个启用且目录存在的条目都会成为可发现仓库；`config/workflows/*.json` 与 `<instanceDir>/workflows/*.json` 退化为可选的增量覆盖，只承载频道绑定、事件路由与审批组。字段、校验和运维写入规则见 [仓库注册表](#v2-仓库注册表)。
+
+不建固定基线能力缓存，也不建第二能力真源。注册表不因此新增 capability 字段。工作流配置不承载能力说明。实现不得发明 capability 字段并当作已存在事实。准入白名单与读写权限仍由 Bot 受信配置控制。`repo_context.ts` 只在该白名单内读文件，见 [冻结接口](control-execution-protocol.md#w2-与-w3-的冻结接口)。
+
+## v2 配置发现与层叠
+
+实例配置的三层按目录约定解析，不再要求手写 `dist` 绝对路径。内置层跟随运行代码，实例层跟随实例配置文件，两者都不因切换开发工作树或发布目录而失效。
+
+| 层 | 位置 | 内容 |
+| --- | --- | --- |
+| 内置层 | 运行代码旁的 `config/`，由 `import.meta.url` 相对解析 | `control-plane.json`、`workflows/*.json` |
+| 实例层 | 实例配置文件（如 `settings.local.json`）所在目录 | `control-plane.local.json`、`workflows/*.json`、默认 `state/` |
+| 显式层 | 实例配置中的 `stateDir`、`globalConfig`、`workflowConfigs` | 与旧配置完全等价的显式路径 |
+
+`stateDir` 省略时取 `<instanceDir>/state`。`globalConfig` 省略时先载入内置层 `config/control-plane.json`，若 `<instanceDir>/control-plane.local.json` 存在则以覆盖语义合并：`discordPresentation`、`webListener`、`transaction`、`channels` 按内层字段合并，其余顶层字段整体替换，合并结果再按 `control-plane.schema.json` 与 IANA 时区、心跳小于租期等运行时规则校验。`control-plane.local.json` 必须是普通文件，符号链接会被拒绝。
+
+`workflowConfigs` 省略时按文件名排序扫描内置层 `config/workflows/` 与实例层 `workflows/` 的 `*.json`（符号链接条目交给普通文件校验，不会被静默跳过）。同一 `repository`（大小写不敏感）在实例层出现时覆盖内置层对应文件，用于局部改动频道或审批组；同一层内重复配置仓库仍然失败关闭。显式 `workflowConfigs: []` 表示显式关闭自动发现，而不是回落到约定发现。
+
+三层都保留旧行为：给出显式路径时按原顺序加载，不合并也没有覆盖语义，加载后的 `instance.globalConfig` 与 `instance.workflowConfigs` 仍是规范化绝对路径，因此迁移前后行为可对照。走发现时 `instance.globalConfig` 报告实际载入的基础控制面配置（内置层 `config/control-plane.json`），`instance.workflowConfigs` 列出实际载入的全部工作流文件；本地覆盖层不是第二份全局配置。
+
+## v2 仓库注册表
+
+`~/.config/orbitos/repo_registry.json` 顶层只有 `repos`，每条记录只有一个绝对 `path` 和可选的布尔 `bot`。
+
+```json
+{
+  "repos": {
+    "dwbonk-design": {"path": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design"},
+    "discord-bot": {"path": "/Volumes/Shuttle/projects/discord-bot", "bot": false}
+  }
+}
+```
+
+| 字段或情况 | 行为 |
+| --- | --- |
+| `bot` 省略或为 `true` | 允许 Bot 发现该仓库并向其派发任务 |
+| `bot` 为 `false` | 对 Bot 隐藏且禁止派发。条目仍留在注册表里，由操作者决定何时恢复 |
+| 启用的条目 `path` 不存在或不是目录 | 跳过该条目并继续发现其余仓库。`skipped` 返回条目别名与路径，告警只输出稳定原因码与条目序号（如 `repo_registry_entry_skipped:#3:missing_or_not_directory`），不拼接别名或本机路径。`bot` 为 `false` 的条目不会解析路径，也不会产生告警 |
+| 注册表文件不存在 | 返回空发现结果，告警为 `repo_registry_unreadable` |
+| 两条记录指向同一个规范化目录 | 失败关闭，不做静默别名 |
+| `path` 为相对路径、含 `..`、NUL 或反斜杠，`bot` 不是布尔值，条目含未知字段 | 失败关闭 |
+| 条目别名含 `/`、`\`、控制字符，或为 `__proto__`、`constructor`、`prototype` | 失败关闭。原型相关名称一律在写入前拒绝，避免被对象赋值吞掉 |
+| 注册表文件或条目结构损坏 | 失败关闭 |
+| 注册表文件是符号链接 | 失败关闭 |
+
+仓库的规范 `owner/repo` 只从本地 Git 读取（`git remote get-url origin`，因此链接工作树里 `.git` 为指针文件时同样可用）。命中 GitHub 地址时规范化为小写 `owner/repo`，其他远端或没有远端时为 `null`。仓库发现还会报告目标仓当前是否有 `AGENTS.md`。发现结果不写回注册表，注册表也不保存能力正文。
+
+运维写入只发生在 `repo_registry.ts`：先按上面的规则校验，拒绝符号链接，在目标目录内写临时文件，再用原子 `rename` 替换。启停开关只改 `bot` 字段并保留其他条目；新增和更新条目要求绝对路径且指向现存目录，并拒绝与其它条目重复的规范化目录；删除条目要求条目存在。实例本地工作流覆盖写到 `<instanceDir>/workflows/<owner>__<repo>.json`，写入前按 `workflow.v2.schema.json` 和 v2 规则校验，拒绝路径穿越与符号链接。
+
+两条不可退让的底线。
+
+1. **严格操作者鉴权。** 只执行来自已验证有权 Discord 操作者的配置修改指令。GitHub 外部评论或不可信文本不能触发任何配置变更。
+2. **零凭据暴露。** 不读取、不输出、不写入 `settings*.json` 中的密钥与认证凭据；注册表与实例本地工作流都不保存凭据。
 
 ## v2 单仓路由
 
@@ -25,7 +77,7 @@ W2 独占 `config/workflows/*.json` 的事件路由改写，且不在该文件�
 
 ## v2 本仓登记与部署确认卡
 
-`discord-bot` 本身注册为可操作仓库。登记方式仍是注册表中的一条本地 `path`，加上 Bot 受信配置里的白名单和写权限。不把本仓能力说明写进 `repo_registry.json` 或 `config/workflows/*.json`。
+`discord-bot` 本身注册为可操作仓库。登记方式是注册表中的一条本地 `path`（`bot` 省略或为 `true`），加上 Bot 受信配置里的白名单和写权限，以及本仓 v2 工作流提供的频道绑定与 `selfDeploy`。不把本仓能力说明写进 `repo_registry.json` 或 `config/workflows/*.json`。
 
 ## v2 部署确认卡与 deploy 等价
 
@@ -44,14 +96,14 @@ Bot 进程与 Deployer 进程隔离。确认卡不授予 Bot 在自身进程内�
 
 ## 私有实例 Schema
 
-实例引用受信目录、仓库配置、频道、审批组和 GitHub App。生产凭据只通过已登记的密钥引用解析。
+实例引用受信目录、仓库配置、频道、审批组和 GitHub App。生产凭据只通过已登记的密钥引用解析。`stateDir`、`globalConfig` 与 `workflowConfigs` 是可选的：省略时走 [配置发现与层叠](#v2-配置发现与层叠)，给出时保持旧的显式路径行为。
 
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "stateDir", "globalConfig", "workflowConfigs", "relay", "discord", "magpie", "web", "trustedRoots", "githubApps", "approverGroups"],
+  "required": ["version", "relay", "discord", "magpie", "web", "trustedRoots", "githubApps", "approverGroups"],
   "$defs": {
     "path": {"type": "string", "pattern": "^/[^\\u0000]+$"},
     "text": {"type": "string", "minLength": 1},
@@ -60,9 +112,9 @@ Bot 进程与 Deployer 进程隔离。确认卡不授予 Bot 在自身进程内�
   },
   "properties": {
     "version": {"const": 1},
-    "stateDir": {"$ref": "#/$defs/path"},
-    "globalConfig": {"$ref": "#/$defs/path"},
-    "workflowConfigs": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/path"}},
+    "stateDir": {"$ref": "#/$defs/path", "description": "Optional. Defaults to <instance directory>/state when omitted."},
+    "globalConfig": {"$ref": "#/$defs/path", "description": "Optional. When omitted, <code directory>/config/control-plane.json is loaded and <instance directory>/control-plane.local.json is merged over it."},
+    "workflowConfigs": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/path"}, "description": "Optional. When omitted, sorted <code directory>/config/workflows/*.json and <instance directory>/workflows/*.json are discovered; an instance-local file overrides the built-in file for the same repository."},
     "trustedRoots": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/path"}},
     "githubApps": {
       "type": "object",

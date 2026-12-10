@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { lifecycleDefaults, type LifecyclePolicy } from "./durable_lifecycle.ts";
 import { defaultDeployRoot } from "./runtime_release.ts";
@@ -43,12 +44,14 @@ type SelfDeployConfig = {
   timeoutSec?: number;
 };
 
-type PrivateInstance = {
+// stateDir, globalConfig and workflowConfigs are optional in the instance schema. Omitting them
+// selects directory-convention discovery; supplying them keeps the pre-existing explicit behavior.
+type InstanceInput = {
   selfDeploy?: SelfDeployConfig;
   version: 1;
-  stateDir: string;
-  globalConfig: string;
-  workflowConfigs: string[];
+  stateDir?: string;
+  globalConfig?: string;
+  workflowConfigs?: string[];
   trustedRoots: string[];
   githubApps: Record<string, { ghProfile: string }>;
   approverGroups: Record<string, { discordUserIds: string[]; githubUserIds: string[] }>;
@@ -57,6 +60,8 @@ type PrivateInstance = {
   magpie: { baseUrl: string; model: string; secretRef: string };
   web: { secretRef?: string; operatorSecretRef?: string };
 };
+
+type PrivateInstance = InstanceInput & { stateDir: string; globalConfig: string; workflowConfigs: string[] };
 
 type Listener = { host: "127.0.0.1"; port: number };
 type ControlPlane = {
@@ -212,11 +217,16 @@ function validate(value: unknown, schema: Schema, root: Schema, location: string
 }
 
 function parseLayer<T>(text: string, layer: "instance" | "control-plane" | "workflow", location: string): T {
-  const schema = JSON.parse(readFileSync(new URL(`./config/schema/${layer}.schema.json`, import.meta.url), "utf8")) as Schema & { $schema: string };
-  if (schema.$schema !== draft) invalid(layer, "使用了不支持的 Schema 方言");
+  const schema = layerSchema(layer);
   const value = readJson(text, location);
   validate(value, schema, schema, location);
   return value as T;
+}
+
+function layerSchema(layer: "instance" | "control-plane" | "workflow") {
+  const schema = JSON.parse(readFileSync(new URL(`./config/schema/${layer}.schema.json`, import.meta.url), "utf8")) as Schema & { $schema: string };
+  if (schema.$schema !== draft) invalid(layer, "使用了不支持的 Schema 方言");
+  return schema;
 }
 
 function absolutePath(path: string, location: string) {
@@ -406,8 +416,116 @@ function validateWorkflow(workflow: Workflow, location: string) {
   }
 }
 
-export function readNativeConfig(path: string) {
-  const instance = parseLayer<PrivateInstance>(readPrivateInstance(path), "instance", "私有实例");
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+// Only these control-plane layers merge with an instance-local override. Every other top-level key
+// replaces the built-in value so a local file cannot accidentally keep a retired or stale field.
+const mergeableControlPlaneKeys = new Set(["discordPresentation", "webListener", "transaction", "channels"]);
+
+function mergeControlPlaneLayer(base: Record<string, unknown>, overrides: Record<string, unknown>) {
+  const merged: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(overrides)) {
+    const current = merged[key];
+    merged[key] = mergeableControlPlaneKeys.has(key) && isPlainObject(current) && isPlainObject(value)
+      ? mergeControlPlaneLayer(current, value) : value;
+  }
+  return merged;
+}
+
+// The instance file itself is already validated as a private 0600 regular file. Its directory is the
+// anchor for directory-convention discovery, so resolve it through the same canonical path.
+function instanceDirectory(path: string) {
+  try {
+    return dirname(realpathSync.native(resolve(path)));
+  } catch {
+    return invalid("私有实例", "无法解析配置文件的所在目录");
+  }
+}
+
+// Optional instance-local layers must be plain, non-symlinked regular files.
+function readOptionalLayerFile(path: string, location: string) {
+  let fd: number | undefined;
+  try {
+    if (!lstatSync(path, { throwIfNoEntry: false })) return undefined;
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    if (!fstatSync(fd).isFile()) return invalid(location, "必须是普通文件");
+    return readFileSync(fd, "utf8");
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith(location)) throw error;
+    return invalid(location, "无法读取普通文件");
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+type ControlPlaneSource = { canonical: string; global: ControlPlane };
+
+function finalizeControlPlane(global: ControlPlane) {
+  global.discordPresentation.excludeGithubAuthors ??= [];
+  global.objectReconcileSeconds ??= 900;
+  global.transaction = { ...lifecycleDefaults, ...global.transaction };
+  validateControlPlane(global);
+  return global;
+}
+
+function loadControlPlane(explicit: string | undefined, instanceDir: string, builtinConfigDir: string): ControlPlaneSource {
+  if (explicit !== undefined) {
+    const file = readLayerFile(explicit, "全局配置");
+    return { canonical: file.canonical, global: finalizeControlPlane(parseLayer<ControlPlane>(file.text, "control-plane", "全局配置")) };
+  }
+  const base = readLayerFile(join(builtinConfigDir, "control-plane.json"), "全局配置");
+  const baseValue = parseLayer<ControlPlane>(base.text, "control-plane", "全局配置");
+  const localText = readOptionalLayerFile(join(instanceDir, "control-plane.local.json"), "全局配置本地覆盖");
+  if (localText === undefined) return { canonical: base.canonical, global: finalizeControlPlane(baseValue) };
+  const overrides = readJson(localText, "全局配置本地覆盖");
+  if (!isPlainObject(overrides)) invalid("全局配置本地覆盖", "必须是 JSON 对象");
+  const merged = mergeControlPlaneLayer(baseValue as unknown as Record<string, unknown>, overrides);
+  const schema = layerSchema("control-plane");
+  validate(merged, schema, schema, "全局配置");
+  return { canonical: base.canonical, global: finalizeControlPlane(merged as unknown as ControlPlane) };
+}
+
+type WorkflowLayer = "builtin" | "instance" | "explicit";
+type WorkflowSource = { path: string; location: string; layer: WorkflowLayer };
+
+// Built-in and instance-local workflow layers are declared by directory convention: sorted *.json
+// files under <config>/workflows. A missing directory simply contributes no workflow.
+function workflowLayerFiles(directory: string, layer: Exclude<WorkflowLayer, "explicit">): WorkflowSource[] {
+  const label = layer === "builtin" ? "内置仓库配置" : "实例仓库配置";
+  const stat = (() => {
+    try {
+      return statSync(directory, { throwIfNoEntry: false });
+    } catch {
+      return invalid(label, "无法读取目录");
+    }
+  })();
+  if (!stat) return [];
+  if (!stat.isDirectory()) invalid(label, "必须是目录");
+  let names: string[];
+  try {
+    // Symlinked entries stay visible so a link is validated by readLayerFile instead of being
+    // silently dropped; directories and non-file specials are refused there.
+    names = readdirSync(directory, { withFileTypes: true })
+      .filter((entry) => entry.name.endsWith(".json") && !entry.isDirectory())
+      .map((entry) => entry.name).sort();
+  } catch {
+    return invalid(label, "无法读取目录");
+  }
+  return names.map((name, index) => ({ path: join(directory, name), location: `${label}[${index}]`, layer }));
+}
+
+export function readNativeConfig(path: string, options: { builtinConfigDir?: string } = {}) {
+  const parsed = parseLayer<InstanceInput>(readPrivateInstance(path), "instance", "私有实例");
+  const instanceDir = instanceDirectory(path);
+  const builtinConfigDir = resolve(options.builtinConfigDir ?? fileURLToPath(new URL("./config", import.meta.url)));
+  const instance: PrivateInstance = {
+    ...parsed,
+    stateDir: parsed.stateDir ?? join(instanceDir, "state"),
+    globalConfig: parsed.globalConfig ?? join(builtinConfigDir, "control-plane.json"),
+    workflowConfigs: [],
+  };
   validateInstance(instance);
   const trustedRoots = instance.trustedRoots.map((root) => realPath(root, "实例 trustedRoots", true));
   if (new Set(trustedRoots).size !== trustedRoots.length) invalid("实例 trustedRoots", "包含重复的真实路径");
@@ -429,29 +547,39 @@ export function readNativeConfig(path: string) {
     deploy.preRestartTypecheck ??= true;
     deploy.timeoutSec ??= 300;
   }
-  const globalFile = readLayerFile(instance.globalConfig, "全局配置");
-  instance.globalConfig = globalFile.canonical;
-  const global = parseLayer<ControlPlane>(globalFile.text, "control-plane", "全局配置");
-  global.discordPresentation.excludeGithubAuthors ??= [];
-  global.objectReconcileSeconds ??= 900;
-  global.transaction = { ...lifecycleDefaults, ...global.transaction };
-  validateControlPlane(global);
+  const controlPlane = loadControlPlane(parsed.globalConfig, instanceDir, builtinConfigDir);
+  instance.globalConfig = controlPlane.canonical;
+  const global = controlPlane.global;
   for (const alias of Object.keys(global.channels ?? {})) {
     if (!Object.hasOwn(instance.discord.channelIds, alias)) throw new Error(`全局配置引用未知 Discord 频道别名：${alias}`);
   }
 
+  const sources: WorkflowSource[] = parsed.workflowConfigs === undefined
+    ? [...workflowLayerFiles(join(builtinConfigDir, "workflows"), "builtin"),
+      ...workflowLayerFiles(join(instanceDir, "workflows"), "instance")]
+    : parsed.workflowConfigs.map((file, index) => ({ path: file, location: `仓库配置[${index}]`, layer: "explicit" }));
+  const files = new Set([controlPlane.canonical]);
+  const loaded: { file: string; location: string; layer: WorkflowLayer; workflow: AnyWorkflow & { configRevision: string } }[] = [];
+  for (const source of sources) {
+    const { canonical, text } = readLayerFile(source.path, source.location);
+    if (files.has(canonical)) invalid(source.location, "重复载入配置文件");
+    files.add(canonical);
+    loaded.push({ file: canonical, location: source.location, layer: source.layer,
+      workflow: isWorkflowConfigV2(text) ? parseWorkflowConfigV2(text, source.location) : parseWorkflowConfig(text, source.location) });
+  }
+  // An instance-local file for the same repository overrides the built-in file. Duplicates inside
+  // one layer, or between explicit paths, still fail as conflicting repository configurations.
+  const effective = new Map<string, (typeof loaded)[number]>();
+  for (const item of loaded) {
+    const existing = effective.get(item.workflow.repository);
+    if (!existing) effective.set(item.workflow.repository, item);
+    else if (existing.layer === "builtin" && item.layer === "instance") effective.set(item.workflow.repository, item);
+    else invalid(item.location, "重复配置仓库");
+  }
   const workflows = new Map<string, Workflow & { configRevision: string }>();
   const v2Workflows = new Map<string, WorkflowV2 & { configRevision: string }>();
-  const files = new Set([globalFile.canonical]);
-  for (const [index, file] of instance.workflowConfigs.entries()) {
-    const location = `仓库配置[${index}]`;
-    const { canonical, text } = readLayerFile(file, location);
-    if (files.has(canonical)) invalid(location, "重复载入配置文件");
-    files.add(canonical);
-    instance.workflowConfigs[index] = canonical;
-    const workflow = isWorkflowConfigV2(text) ? parseWorkflowConfigV2(text, location) : parseWorkflowConfig(text, location);
+  for (const { location, workflow } of effective.values()) {
     const { repository } = workflow;
-    if (workflows.has(repository) || v2Workflows.has(repository)) invalid(location, "重复配置仓库");
     if (!Object.hasOwn(instance.discord.channelIds, workflow.discordChannel)) invalid(location, "引用了未登记的 Discord 频道");
     if (!Object.hasOwn(instance.approverGroups, workflow.approval.approverGroup)) invalid(location, "引用了未登记的审批组");
     if (workflow.version === 2) {
@@ -469,6 +597,7 @@ export function readNativeConfig(path: string) {
         entrySkill: trustedPath(workflow.entrySkill, trustedRoots, "entrySkill") });
     }
   }
+  instance.workflowConfigs = loaded.map((item) => item.file);
   return { instance, global, trustedRoots, workflows, v2Workflows };
 }
 
