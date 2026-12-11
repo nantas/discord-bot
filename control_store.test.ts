@@ -781,6 +781,8 @@ test("rework regressions: atomic terminal guard, tenant check, monotonic rollove
 
   // 4. Monotonic date rollover & carryover inheritance in ensureActiveBucket
   assert.throws(() => c1.ensureActiveBucket({ channelId: "ch-a", repo: "owner/repo-a", bucketDate: "bad-date" }), /invalid_bucket_date/);
+  assert.throws(() => c1.ensureActiveBucket({ channelId: "ch-a", repo: "owner/repo-a", bucketDate: "2026-13-99" }), /invalid_bucket_date/);
+  assert.throws(() => c1.ensureActiveBucket({ channelId: "ch-a", repo: "owner/repo-a", bucketDate: "2026-02-30" }), /invalid_bucket_date/);
   const skewed = c1.ensureActiveBucket({ channelId: "ch-a", repo: "owner/repo-a", bucketDate: "2026-01-02" });
   assert.equal(skewed.rolledOver, false);
   assert.equal(skewed.bucket.bucketDate, "2026-01-03");
@@ -809,7 +811,7 @@ test("rework regressions: atomic terminal guard, tenant check, monotonic rollove
   assert.equal(rExplicitNull.closedBucket?.closingSummary, "Closed cleanly");
   assert.equal(rExplicitNull.bucket.carryoverSummary, null);
 
-  // 5. Contiguous consumed_step_seq in settleWorkStep
+  // 5. Contiguous consumed_step_seq in settleWorkStep (including deliveryState: "failed")
   c1.createChannelLease({ workId: "w-steps", repo: "owner/repo", channelId: "ch-steps", objective: "Step order" });
   c1.createWorkStep({ workId: "w-steps", stepSeq: 1, intent: "Step 1", contextPath: "/tmp/c1", receiptPath: "/tmp/r1" });
   c1.createWorkStep({ workId: "w-steps", stepSeq: 2, intent: "Step 2", contextPath: "/tmp/c2", receiptPath: "/tmp/r2" });
@@ -817,6 +819,19 @@ test("rework regressions: atomic terminal guard, tenant check, monotonic rollove
   assert.equal(c1.getWork("w-steps")?.consumedStepSeq, 0);
   c1.settleWorkStep({ workId: "w-steps", stepSeq: 1, outcomeStatus: "completed", summary: "S1 done" });
   assert.equal(c1.getWork("w-steps")?.consumedStepSeq, 2);
+
+  c1.createChannelLease({ workId: "w-steps-fail", repo: "owner/repo", channelId: "ch-steps-fail", objective: "Step order fail" });
+  c1.createWorkStep({ workId: "w-steps-fail", stepSeq: 1, intent: "Step 1", contextPath: "/tmp/c1", receiptPath: "/tmp/r1" });
+  c1.createWorkStep({ workId: "w-steps-fail", stepSeq: 2, intent: "Step 2", contextPath: "/tmp/c2", receiptPath: "/tmp/r2" });
+  c1.settleWorkStep({ workId: "w-steps-fail", stepSeq: 2, outcomeStatus: "completed", summary: "S2 ok" });
+  assert.equal(c1.getWork("w-steps-fail")?.consumedStepSeq, 0);
+  const failedS1 = c1.settleWorkStep({ workId: "w-steps-fail", stepSeq: 1, outcomeStatus: "failed", deliveryState: "failed", summary: "S1 failed" });
+  assert.equal(failedS1.settled, true);
+  assert.ok(failedS1.step.settledAt !== null);
+  assert.equal(c1.getWork("w-steps-fail")?.consumedStepSeq, 2);
+  const replayFailedS1 = c1.settleWorkStep({ workId: "w-steps-fail", stepSeq: 1, outcomeStatus: "completed", summary: "Overwrite" });
+  assert.equal(replayFailedS1.settled, false);
+  assert.equal(replayFailedS1.step.outcomeStatus, "failed");
 
   // 6. NUL & control char sanitization in escapeFts5Query
   assert.equal(escapeFts5Query("a\u0000b\u0007c"), '"a" "b" "c"');

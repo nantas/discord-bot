@@ -1122,6 +1122,10 @@ export class ControlStore {
     closingSummaryBuilder?: (closingBucket: ChannelBucketRecord) => { closingSummary: string; carryoverSummary?: string | null } | string;
   }): { bucket: ChannelBucketRecord; rolledOver: boolean; closedBucket?: ChannelBucketRecord } {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(input.bucketDate)) throw new Error("invalid_bucket_date");
+    const [year, month, day] = input.bucketDate.split("-").map(Number);
+    if (new Date(Date.UTC(year, month - 1, day)).toISOString().slice(0, 10) !== input.bucketDate) {
+      throw new Error("invalid_bucket_date");
+    }
     return this.atomic(() => {
       const repo = this.normalizeRepo(input.repo);
       const existing = this.getActiveBucket(input.channelId);
@@ -1364,10 +1368,10 @@ export class ControlStore {
       const workRow = this.db.prepare("SELECT consumed_step_seq FROM works WHERE work_id = ?")
         .get(input.workId) as { consumed_step_seq: number };
       let consumed = Number(workRow.consumed_step_seq ?? 0);
-      while (true) {
-        const nextStep = this.db.prepare("SELECT delivery_state FROM work_steps WHERE work_id = ? AND step_seq = ?")
-          .get(input.workId, consumed + 1) as { delivery_state: string } | undefined;
-        if (nextStep?.delivery_state !== "settled") break;
+      const following = this.db.prepare("SELECT step_seq, settled_at FROM work_steps WHERE work_id = ? AND step_seq > ? ORDER BY step_seq ASC")
+        .all(input.workId, consumed) as { step_seq: number; settled_at: string | null }[];
+      for (const row of following) {
+        if (Number(row.step_seq) !== consumed + 1 || row.settled_at === null) break;
         consumed += 1;
       }
       this.db.prepare("UPDATE works SET consumed_step_seq = ?, updated_at = ? WHERE work_id = ?")
