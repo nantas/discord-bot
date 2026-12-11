@@ -1156,7 +1156,7 @@ export class HerdrExecutor {
   async pollActive(): Promise<InspectResult[]> {
     const results: InspectResult[] = [];
     for (const work of this.store.listUnsettledWorks()) {
-      if (work.status !== "hibernated") results.push(await this.inspectOne(work.workId));
+      if (work.status !== "hibernated" || this.store.getRuntimeMeta(leaseCloseKey(work.workId))) results.push(await this.inspectOne(work.workId));
     }
     return results;
   }

@@ -1325,3 +1325,42 @@ test("stop retry after worktree removal clears worktreePath with zero watchdog_a
   assert.equal(JSON.parse(closeEvents[0]!.payloadRedacted).worktreeStatus, "removed");
   assert.equal(h.store.getRuntimeMeta(`lease_close:${leaseId}`), undefined);
 });
+
+test("pollActive converges hibernated leases with pending lease_close markers while skipping normal hibernated leases", async context => {
+  const h = await harness(context);
+  await hibernate(h);
+
+  const otherId = "w-lease-normal";
+  const otherSessionId = "51033e70-8501-408a-97c7-7f804653c8bd";
+  h.createWork(otherId);
+  assert.equal((await h.executor.dispatchStep({ workId: otherId, intentRedacted: "Normal hibernated lease", contextMarkdown: "Ctx" })).outcome, "sent");
+  const otherWork = h.store.getWork(otherId)!;
+  writeFileSync(otherWork.sessionPath!, `${JSON.stringify({ type: "session", version: 3, id: otherSessionId, cwd: otherWork.worktreePath! })}\n`);
+  h.receipt(otherId, { version: 2, workId: otherId, stepSeq: 1, status: "completed", summary: "Normal step complete" });
+  assert.equal((await h.executor.inspectOne(otherId)).state, "idle_warm");
+  h.clock.now += idleTtlMs;
+  await h.executor.reapIdleLeases();
+  assert.equal(h.store.getWork(otherId)?.status, "hibernated");
+
+  h.store.db.exec("CREATE TRIGGER fail_close BEFORE INSERT ON handoff_events WHEN NEW.kind = 'lease_closed' BEGIN SELECT RAISE(ABORT, 'close_write_failed'); END");
+  await assert.rejects(h.executor.stop(leaseId, "done"), /close_write_failed/);
+  assert.deepEqual(h.store.getRuntimeMeta(`lease_close:${leaseId}`), { disposition: "done", worktreeRemoved: true });
+  assert.equal(h.store.getWork(leaseId)?.status, "hibernated");
+
+  h.store.db.exec("DROP TRIGGER fail_close");
+  const restarted = new HerdrExecutor({ ...h.deps });
+  const results = await restarted.pollActive();
+  assert.equal(results.length, 1);
+  assert.equal(results[0]!.state, "terminal");
+  if (results[0]!.state !== "terminal") throw new Error("expected terminal");
+  assert.equal(results[0]!.work.workId, leaseId);
+  assert.equal(results[0]!.work.status, "done");
+  assert.equal(results[0]!.work.worktreePath, null);
+  assert.equal(h.store.listHandoffEventsAfter(channel).filter(e => e.kind === "lease_closed").length, 1);
+  assert.equal(h.store.getRuntimeMeta(`lease_close:${leaseId}`), undefined);
+
+  assert.equal(h.store.getWork(otherId)?.status, "hibernated");
+  const callsAfterConvergence = h.herdr.calls.length;
+  assert.deepEqual(await restarted.pollActive(), []);
+  assert.equal(h.herdr.calls.length, callsAfterConvergence, "normal hibernated lease triggers zero Herdr calls in pollActive");
+});
