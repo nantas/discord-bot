@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
-import { ControlStore, WorkLock, canonicalJson, retiredTables, sha256 } from "./control_store.ts";
+import { ControlStore, WorkLock, canonicalJson, computeBucketDate, escapeFts5Query, retiredTables, sha256 } from "./control_store.ts";
+import { populatePreV2Events } from "./fixtures/pre-v2-events.ts";
 
 const secret = "sk-live-abcdefghijklmnop";
 const legacyObjectiveSecret = "OpaqueLegacyObjective3857";
@@ -125,9 +126,13 @@ test("opening a populated legacy database twice is idempotent, violates no forei
       assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");
       assert.ok(Number(db.prepare("PRAGMA busy_timeout").get()?.timeout) >= 5000);
 
-      const core = ["works", "gates", "effects", "event_cursors", "frictions", "runtime_meta"];
+      const core = [
+        "bucket_turns", "bucket_turns_fts", "bucket_turns_fts_config", "bucket_turns_fts_data",
+        "bucket_turns_fts_docsize", "bucket_turns_fts_idx", "channel_buckets", "effects",
+        "event_cursors", "frictions", "gates", "handoff_events", "runtime_meta", "work_steps", "works",
+      ];
       assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()
-        .map(row => String(row.name)), ["event_cursors", "event_inbox", ...core.filter(name => name !== "event_cursors")].sort());
+        .map(row => String(row.name)), ["event_inbox", ...core].sort());
 
       const cursor = control.getLatestCursor("legacy-consumer")!;
       assert.equal(cursor.deliveryId, "legacy:event_cursor");
@@ -177,10 +182,14 @@ test("opening a populated legacy database twice is idempotent, violates no forei
   } finally { third.close(); }
 });
 
-test("a fresh state directory gets exactly the six core tables and pragmas", context => {
+test("a fresh state directory gets the core tables, FTS5 shadow tables and pragmas", context => {
   const { db } = store(context);
   const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => String(row.name));
-  assert.deepEqual(tables, ["effects", "event_cursors", "frictions", "gates", "runtime_meta", "works"]);
+  assert.deepEqual(tables, [
+    "bucket_turns", "bucket_turns_fts", "bucket_turns_fts_config", "bucket_turns_fts_data",
+    "bucket_turns_fts_docsize", "bucket_turns_fts_idx", "channel_buckets", "effects",
+    "event_cursors", "frictions", "gates", "handoff_events", "runtime_meta", "work_steps", "works",
+  ]);
   assert.equal(db.prepare("PRAGMA foreign_keys").get()?.foreign_keys, 1);
   assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");
 });
@@ -347,3 +356,384 @@ test("opening a previous thin ledger redacts stored opaque objectives without al
     } finally { reopened.close(); }
   }
 });
+
+test("three-way idempotent upgrade: blank, pre-v2 fixture, and populated pre-#132 v2 DB opened twice with zero FK violations", context => {
+  // 1. Blank DB opened twice
+  const blankDir = mkdtempSync(join(tmpdir(), "control-store-blank-"));
+  context.after(() => rmSync(blankDir, { recursive: true, force: true }));
+  for (let pass = 0; pass < 2; pass++) {
+    const c = new ControlStore(blankDir);
+    try {
+      assert.deepEqual(c.db.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally { c.close(); }
+  }
+
+  // 2. Populated fixtures/pre-v2-events.sql DB opened twice
+  const preV2Dir = mkdtempSync(join(tmpdir(), "control-store-prev2-"));
+  context.after(() => rmSync(preV2Dir, { recursive: true, force: true }));
+  populatePreV2Events(join(preV2Dir, "events.sqlite3"));
+  for (let pass = 0; pass < 2; pass++) {
+    const c = new ControlStore(preV2Dir);
+    try {
+      assert.deepEqual(c.db.prepare("PRAGMA foreign_key_check").all(), []);
+      assert.ok(c.getRelayCursor("fixture"));
+    } finally { c.close(); }
+  }
+
+  // 3. Populated pre-#132 v2 DB with active works, gates, effects, event_cursors, and frictions opened twice
+  const v2Dir = mkdtempSync(join(tmpdir(), "control-store-v2-"));
+  context.after(() => rmSync(v2Dir, { recursive: true, force: true }));
+  {
+    using db = new DatabaseSync(join(v2Dir, "events.sqlite3"), { enableForeignKeyConstraints: true });
+    db.exec(`
+      CREATE TABLE works (
+        work_id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        thread_id TEXT,
+        requester_id TEXT,
+        objective TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('running', 'blocked', 'done', 'stopped', 'handed_off', 'failed')),
+        herdr_address TEXT,
+        worktree_path TEXT,
+        branch_name TEXT,
+        task_path TEXT,
+        receipt_path TEXT,
+        session_path TEXT,
+        summary TEXT,
+        error_reason TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT
+      ) STRICT;
+      CREATE TABLE gates (
+        gate_id TEXT PRIMARY KEY,
+        work_id TEXT NOT NULL REFERENCES works(work_id),
+        channel_id TEXT NOT NULL,
+        message_id TEXT,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        redacted_payload TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        context_ref TEXT,
+        status TEXT NOT NULL CHECK (status IN ('open', 'approved', 'rejected', 'expired', 'superseded')),
+        decided_by TEXT,
+        decision_note TEXT,
+        expires_at TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT,
+        options_json TEXT,
+        decision_option TEXT
+      ) STRICT;
+      CREATE TABLE effects (
+        effect_id TEXT PRIMARY KEY,
+        work_id TEXT NOT NULL REFERENCES works(work_id),
+        kind TEXT NOT NULL,
+        target_ref TEXT,
+        payload_hash TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'committed', 'unknown', 'failed', 'reconciled')),
+        receipt_json TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        approval_ref TEXT
+      ) STRICT;
+      CREATE TABLE event_cursors (
+        consumer_id TEXT NOT NULL,
+        delivery_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        repo TEXT,
+        cursor_value TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        PRIMARY KEY (consumer_id, delivery_id)
+      ) STRICT;
+      CREATE TABLE frictions (
+        friction_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('manual_correction', 'forced_handoff', 'work_timeout', 'herdr_dead', 'gate_rejected',
+          'unknown_effect', 'watchdog_alert', 'relay_stalled')),
+        work_id TEXT REFERENCES works(work_id),
+        repo TEXT,
+        summary TEXT NOT NULL,
+        details_json TEXT,
+        created_at TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE runtime_meta (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      INSERT INTO works VALUES ('w-legacy-v2', 'owner/repo', '100', NULL, 'u1', 'Keep v2 work', 'running', 't1', '/tmp/wt', 'feat/x',
+        NULL, NULL, NULL, NULL, NULL, '2026-12-10T00:00:00.000Z', '2026-12-10T00:00:00.000Z', NULL);
+      INSERT INTO gates VALUES ('g-v2', 'w-legacy-v2', '100', 'm1', 'approval', 'Ship', '{}', 'hash1', NULL, 'open',
+        NULL, NULL, NULL, '2026-12-10T00:00:00.000Z', NULL, NULL, NULL);
+      INSERT INTO effects VALUES ('e-v2', 'w-legacy-v2', 'github_comment', 'issue#1', 'hash2', 'committed', '{"ok":true}', NULL,
+        '2026-12-10T00:00:00.000Z', '2026-12-10T00:00:00.000Z', 'g-v2');
+      INSERT INTO event_cursors VALUES ('github-events', 'relay:cursor', 'relay', 'webhook', 'owner/repo', '42', '2026-12-10T00:00:00.000Z');
+      INSERT INTO frictions VALUES ('f-v2', 'watchdog_alert', 'w-legacy-v2', 'owner/repo', 'Slow step', NULL, '2026-12-10T00:00:00.000Z');
+    `);
+  }
+
+  for (let pass = 0; pass < 2; pass++) {
+    const c = new ControlStore(v2Dir);
+    try {
+      assert.deepEqual(c.db.prepare("PRAGMA foreign_key_check").all(), []);
+      const work = c.getWork("w-legacy-v2")!;
+      assert.equal(work.objective, "Keep v2 work");
+      assert.equal(work.piSessionId, null);
+      assert.equal(work.currentStepSeq, 0);
+      assert.equal(work.consumedStepSeq, 0);
+      assert.equal(work.lastProjectedTurnSeq, 0);
+      assert.equal(work.idleSinceAt, null);
+      assert.equal(work.hibernatedAt, null);
+      assert.equal(c.getGate("g-v2")?.status, "open");
+      assert.equal(c.listEffects("w-legacy-v2").length, 1);
+      assert.equal(c.getRelayCursor("github-events")?.cursorValue, "42");
+      assert.equal(c.listFrictions({ workId: "w-legacy-v2" }).length, 1);
+      // Verify FK constraints still point to `works` (inserting a gate for nonexistent work fails).
+      assert.throws(() => c.openGate({ workId: "nonexistent", channelId: "100", kind: "approval", title: "Bad", payload: "x" }), /FOREIGN KEY/);
+    } finally { c.close(); }
+  }
+});
+
+test("computeBucketDate 04:00 cutoff, ensureActiveBucket rollover, redaction, and one-active-bucket constraint", context => {
+  // 03:59 -> previous calendar day; 04:00 -> current calendar day; 04:01 -> current calendar day
+  assert.equal(computeBucketDate(Date.parse("2026-12-11T03:59:59+08:00"), 4, "Asia/Shanghai"), "2026-12-10");
+  assert.equal(computeBucketDate(Date.parse("2026-12-11T04:00:00+08:00"), 4, "Asia/Shanghai"), "2026-12-11");
+  assert.equal(computeBucketDate(Date.parse("2026-12-11T04:01:00+08:00"), 4, "Asia/Shanghai"), "2026-12-11");
+  // Year boundary at 03:59
+  assert.equal(computeBucketDate(Date.parse("2026-01-01T03:59:00+08:00"), 4, "Asia/Shanghai"), "2025-12-31");
+  // Explicit US timezone
+  assert.equal(computeBucketDate(Date.parse("2026-07-15T03:30:00-07:00"), 4, "America/Los_Angeles"), "2026-07-14");
+  assert.equal(computeBucketDate(Date.parse("2026-07-15T04:00:00-07:00"), 4, "America/Los_Angeles"), "2026-07-15");
+
+  const { control, db } = store(context);
+  const first = control.ensureActiveBucket({ channelId: "ch-1", repo: "Owner/Repo-A", bucketDate: "2026-12-10" });
+  assert.equal(first.rolledOver, false);
+  assert.equal(first.bucket.bucketId, "bkt_ch-1_2026-12-10");
+  assert.equal(first.bucket.repo, "owner/repo-a");
+  assert.equal(first.bucket.status, "active");
+
+  // Same date returns existing unchanged
+  const sameDay = control.ensureActiveBucket({ channelId: "ch-1", repo: "Owner/Repo-A", bucketDate: "2026-12-10" });
+  assert.equal(sameDay.rolledOver, false);
+  assert.equal(sameDay.bucket.bucketId, first.bucket.bucketId);
+
+  // DB partial unique index rejects a second active bucket in the same channel
+  assert.throws(() => {
+    db.prepare(`INSERT INTO channel_buckets (bucket_id, channel_id, repo, bucket_date, status, opened_at)
+      VALUES ('bkt_ch-1_dup', 'ch-1', 'owner/repo-a', '2026-12-10', 'active', '2026-12-10T05:00:00.000Z')`).run();
+  }, /UNIQUE/);
+
+  // Record turns and check last_turn_seq + redaction
+  const t1 = control.recordBucketTurn({
+    bucketId: first.bucket.bucketId,
+    channelId: "ch-1",
+    repo: "Owner/Repo-A",
+    discordMessageId: "msg-1",
+    actorId: "u-1",
+    prompt: `Check token ${secret} at /Users/nantas/secret`,
+    reply: `Ack ${secret}`,
+  });
+  assert.equal(t1.promptRedacted, "Check token [REDACTED] at [LOCAL PATH]");
+  assert.equal(t1.replyRedacted, "Ack [REDACTED]");
+  assert.equal(control.getBucket(first.bucket.bucketId)?.lastTurnSeq, t1.turnSeq);
+  assert.equal(control.listBucketTurnsAfter(first.bucket.bucketId, 0).length, 1);
+  assert.equal(control.listBucketTurnsAfter(first.bucket.bucketId, t1.turnSeq).length, 0);
+
+  // Rollover to next day atomically closes old bucket with redacted summaries
+  const rollover = control.ensureActiveBucket({
+    channelId: "ch-1",
+    repo: "Owner/Repo-A",
+    bucketDate: "2026-12-11",
+    closingSummaryBuilder: () => ({
+      closingSummary: `Closed with ${secret} at /Users/nantas/repo`,
+      carryoverSummary: `Carryover ${secret}`,
+    }),
+  });
+  assert.equal(rollover.rolledOver, true);
+  assert.equal(rollover.closedBucket?.status, "closed");
+  assert.equal(rollover.closedBucket?.closingSummary, "Closed with [REDACTED] at [LOCAL PATH]");
+  assert.equal(rollover.bucket.prevBucketId, first.bucket.bucketId);
+  assert.equal(rollover.bucket.carryoverSummary, "Carryover [REDACTED]");
+  assert.equal(rollover.bucket.status, "active");
+});
+
+test("FTS5 multi-channel same-repo search, cross-repo/ops zero-leakage, injection escaping, and trigger sync", context => {
+  const { control } = store(context);
+  const bAMain = control.ensureActiveBucket({ channelId: "ch-a-main", repo: "owner/repo-a", bucketDate: "2026-12-11" }).bucket;
+  const bACombat = control.ensureActiveBucket({ channelId: "ch-a-combat", repo: "owner/repo-a", bucketDate: "2026-12-11" }).bucket;
+  const bBMain = control.ensureActiveBucket({ channelId: "ch-b-main", repo: "owner/repo-b", bucketDate: "2026-12-11" }).bucket;
+  const bOps = control.ensureActiveBucket({ channelId: "ch-ops", repo: null, bucketDate: "2026-12-11" }).bucket;
+
+  control.recordBucketTurn({ bucketId: bAMain.bucketId, channelId: "ch-a-main", repo: "owner/repo-a", discordMessageId: "m1", actorId: "u1", prompt: "Fix shader pipeline alpha" });
+  control.recordBucketTurn({ bucketId: bACombat.bucketId, channelId: "ch-a-combat", repo: "owner/repo-a", discordMessageId: "m2", actorId: "u1", prompt: "Combat shader hitstop tuning" });
+  control.recordBucketTurn({ bucketId: bBMain.bucketId, channelId: "ch-b-main", repo: "owner/repo-b", discordMessageId: "m3", actorId: "u1", prompt: "RepoB shader unrelated" });
+  control.recordBucketTurn({ bucketId: bOps.bucketId, channelId: "ch-ops", repo: null, discordMessageId: "m4", actorId: "u1", prompt: "Ops shader deploy check" });
+
+  // Channel scope returns only that channel
+  const chOnly = control.searchBucketHistory({ channelId: "ch-a-main", repo: "owner/repo-a", scope: "channel", query: "shader" });
+  assert.deepEqual(chOnly.map(m => m.discordMessageId), ["m1"]);
+
+  // Repo scope returns both #repo-a-main and #repo-a-combat, zero from #repo-b-main or #ops
+  const repoA = control.searchBucketHistory({ channelId: "ch-a-main", repo: "Owner/Repo-A", scope: "repo", query: "shader" });
+  assert.deepEqual(repoA.map(m => m.discordMessageId).sort(), ["m1", "m2"]);
+
+  // Ops channel (repo: null) with scope: "repo" returns [] cleanly and never leaks repo turns
+  assert.deepEqual(control.searchBucketHistory({ channelId: "ch-ops", repo: null, scope: "repo", query: "shader" }), []);
+  assert.deepEqual(control.searchBucketHistory({ channelId: "ch-ops", repo: null, scope: "repo" }), []);
+
+  // FTS5 special characters / injection strings do not throw
+  assert.equal(escapeFts5Query('foo:bar "baz" OR *'), '"foo:bar" """baz""" "OR" "*"');
+  assert.doesNotThrow(() => control.searchBucketHistory({ channelId: "ch-a-main", repo: "owner/repo-a", scope: "repo", query: 'foo:bar "baz" OR *' }));
+  assert.doesNotThrow(() => control.searchBucketHistory({ channelId: "ch-a-main", repo: "owner/repo-a", scope: "repo", query: "NEAR(shader, hitstop) ^NOT" }));
+
+  // UPDATE trigger sync: update reply on m1 and search for new reply keyword
+  control.updateBucketTurnReply({ channelId: "ch-a-main", discordMessageId: "m1", reply: `Resolved unicorn_token ${secret}` });
+  const afterUpdate = control.searchBucketHistory({ channelId: "ch-a-main", repo: "owner/repo-a", scope: "channel", query: "unicorn_token" });
+  assert.equal(afterUpdate.length, 1);
+  assert.equal(afterUpdate[0]?.replyRedacted, "Resolved unicorn_token [REDACTED]");
+
+  // DELETE trigger sync: delete m2 and verify FTS no longer matches "hitstop"
+  control.db.prepare("DELETE FROM bucket_turns WHERE discord_message_id = 'm2'").run();
+  const afterDelete = control.searchBucketHistory({ channelId: "ch-a-combat", repo: "owner/repo-a", scope: "repo", query: "hitstop" });
+  assert.deepEqual(afterDelete, []);
+});
+
+test("sleepable stepped lease lifecycle, single unsettled lease guard, immutable work_steps, and monotonic handoff_events", context => {
+  let clock = Date.parse("2026-12-11T05:00:00.000Z");
+  const root = mkdtempSync(join(tmpdir(), "control-store-lease-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const control = new ControlStore(root, { now: () => clock, knownSecrets: () => [secret] });
+  context.after(() => control.close());
+
+  // Create coding lease with pi_session_id
+  const lease = control.createChannelLease({
+    workId: "w-lease-1",
+    repo: "owner/repo",
+    channelId: "ch-lease",
+    objective: "Implement feature",
+    piSessionId: "pi-sess-abc",
+  });
+  assert.equal(lease.status, "running");
+  assert.equal(lease.piSessionId, "pi-sess-abc");
+  assert.equal(control.findUnsettledChannelLease("ch-lease")?.workId, "w-lease-1");
+
+  // Second coding lease in same channel is rejected
+  assert.throws(() => control.createChannelLease({
+    workId: "w-lease-2",
+    repo: "owner/repo",
+    channelId: "ch-lease",
+    objective: "Conflicting lease",
+  }), /channel_lease_already_exists:w-lease-1/);
+
+  // Manual deploy-* work does NOT block and is excluded by findUnsettledChannelLease
+  const deployWork = control.createWork({ workId: "deploy-123", repo: "owner/repo", channelId: "ch-lease", objective: "Deploy" });
+  assert.equal(deployWork.workId, "deploy-123");
+  assert.equal(control.findUnsettledChannelLease("ch-lease")?.workId, "w-lease-1");
+
+  // Step 1: create -> sent -> settle (immutable)
+  const step1 = control.createWorkStep({
+    workId: "w-lease-1",
+    intent: `Run step 1 with ${secret}`,
+    contextPath: "/tmp/ctx-1.md",
+    receiptPath: "/tmp/rec-1.json",
+  });
+  assert.equal(step1.stepSeq, 1);
+  assert.equal(step1.intentRedacted, "Run step 1 with [REDACTED]");
+  assert.equal(step1.deliveryState, "pending");
+  assert.equal(control.getWork("w-lease-1")?.currentStepSeq, 1);
+
+  assert.equal(control.markWorkStepSent("w-lease-1", 1).deliveryState, "sent");
+
+  clock += 10_000;
+  const firstSettle = control.settleWorkStep({
+    workId: "w-lease-1",
+    stepSeq: 1,
+    outcomeStatus: "completed",
+    summary: `Step 1 ok ${secret}`,
+    artifacts: { commit: "abc123", path: "/Users/nantas/out.txt" },
+  });
+  assert.equal(firstSettle.settled, true);
+  assert.equal(firstSettle.step.deliveryState, "settled");
+  assert.equal(firstSettle.step.outcomeStatus, "completed");
+  assert.equal(firstSettle.step.summaryRedacted, "Step 1 ok [REDACTED]");
+  assert.deepEqual(JSON.parse(firstSettle.step.artifactsJson!), { commit: "abc123", path: "[LOCAL PATH]" });
+  assert.equal(control.getWork("w-lease-1")?.consumedStepSeq, 1);
+
+  // Second settle attempt does NOT overwrite frozen snapshot
+  clock += 10_000;
+  const secondSettle = control.settleWorkStep({
+    workId: "w-lease-1",
+    stepSeq: 1,
+    outcomeStatus: "failed",
+    summary: "Should not overwrite",
+    artifacts: { commit: "evil" },
+  });
+  assert.equal(secondSettle.settled, false);
+  assert.deepEqual(secondSettle.step, firstSettle.step);
+
+  // Sleepable transitions: running -> idle_warm -> hibernated -> running -> done
+  clock += 5_000;
+  const warm = control.transitionWork("w-lease-1", "idle_warm").work;
+  assert.equal(warm.status as string, "idle_warm");
+  assert.ok(warm.idleSinceAt);
+  assert.equal(warm.piSessionId, "pi-sess-abc");
+  assert.equal(control.findUnsettledChannelLease("ch-lease")?.workId, "w-lease-1");
+
+  clock += 60_000;
+  const hibernated = control.transitionWork("w-lease-1", "hibernated").work;
+  assert.equal(hibernated.status as string, "hibernated");
+  assert.ok(hibernated.hibernatedAt);
+  assert.equal(hibernated.piSessionId, "pi-sess-abc");
+  assert.equal(control.findUnsettledChannelLease("ch-lease")?.workId, "w-lease-1");
+
+  clock += 5_000;
+  const resumed = control.transitionWork("w-lease-1", "running").work;
+  assert.equal(resumed.status, "running");
+  assert.equal(resumed.idleSinceAt, null);
+  assert.equal(resumed.hibernatedAt, null);
+  assert.equal(resumed.piSessionId, "pi-sess-abc");
+
+  const finished = control.transitionWork("w-lease-1", "done", { summary: `All done ${secret}` }).work;
+  assert.equal(finished.status, "done");
+  assert.equal(finished.summary, "All done [REDACTED]");
+  assert.equal(control.findUnsettledChannelLease("ch-lease"), undefined);
+
+  // Now a new coding lease can be created in ch-lease
+  const lease2 = control.createChannelLease({
+    workId: "w-lease-2",
+    repo: "owner/repo",
+    channelId: "ch-lease",
+    objective: "Next lease",
+  });
+  assert.equal(lease2.workId, "w-lease-2");
+
+  // Monotonic handoff_events with redaction and channel isolation
+  const h1 = control.appendHandoffEvent({
+    channelId: "ch-lease",
+    repo: "Owner/Repo",
+    workId: "w-lease-1",
+    stepSeq: 1,
+    kind: "step_completed",
+    payload: { summary: `Done ${secret}`, path: "/Users/nantas/x" },
+  });
+  const hOther = control.appendHandoffEvent({
+    channelId: "ch-other",
+    repo: "owner/repo",
+    kind: "late_github_event",
+    payload: "PR merged",
+  });
+  const h2 = control.appendHandoffEvent({
+    channelId: "ch-lease",
+    repo: "owner/repo",
+    workId: "w-lease-1",
+    kind: "lease_closed",
+    payload: "Closed",
+  });
+  assert.ok(h1.handoffSeq < hOther.handoffSeq && hOther.handoffSeq < h2.handoffSeq);
+  assert.deepEqual(JSON.parse(h1.payloadRedacted), { summary: "Done [REDACTED]", path: "[LOCAL PATH]" });
+  assert.deepEqual(control.listHandoffEventsAfter("ch-lease", 0).map(e => e.handoffSeq), [h1.handoffSeq, h2.handoffSeq]);
+  assert.deepEqual(control.listHandoffEventsAfter("ch-lease", h1.handoffSeq).map(e => e.handoffSeq), [h2.handoffSeq]);
+});
+

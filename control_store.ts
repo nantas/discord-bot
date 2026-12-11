@@ -7,13 +7,31 @@ import { redactObject, redactOutbound } from "./text_redact.ts";
 export const workIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 export const terminalWorkStatuses = ["done", "stopped", "handed_off", "failed"] as const;
 export const activeWorkStatuses = ["running", "blocked"] as const;
+export const sleepableWorkStatuses = ["idle_warm", "hibernated"] as const;
+export const unsettledWorkStatuses = [...activeWorkStatuses, ...sleepableWorkStatuses] as const;
+export const bucketStatuses = ["active", "closed"] as const;
+export const stepDeliveryStates = ["pending", "sent", "settled", "failed"] as const;
+export const stepOutcomeStatuses = ["completed", "blocked", "failed"] as const;
+export const handoffEventKinds = [
+  "step_completed",
+  "gate_opened",
+  "gate_decided",
+  "step_failed",
+  "lease_closed",
+  "late_github_event",
+] as const;
 export const gateStatuses = ["open", "approved", "rejected", "expired", "superseded"] as const;
 export const effectStatuses = ["pending", "committed", "unknown", "failed", "reconciled"] as const;
 export const frictionKinds = ["manual_correction", "forced_handoff", "work_timeout", "herdr_dead", "gate_rejected",
   "unknown_effect", "watchdog_alert", "relay_stalled"] as const;
 
 export type WorkStatus = typeof terminalWorkStatuses[number] | typeof activeWorkStatuses[number];
+export type LeaseStatus = WorkStatus | typeof sleepableWorkStatuses[number];
 export type TerminalWorkStatus = typeof terminalWorkStatuses[number];
+export type BucketStatus = typeof bucketStatuses[number];
+export type StepDeliveryState = typeof stepDeliveryStates[number];
+export type StepOutcomeStatus = typeof stepOutcomeStatuses[number];
+export type HandoffEventKind = typeof handoffEventKinds[number];
 export type GateStatus = typeof gateStatuses[number];
 export type EffectStatus = typeof effectStatuses[number];
 export type FrictionKind = typeof frictionKinds[number];
@@ -32,11 +50,73 @@ export interface WorkRecord {
   taskPath: string | null;
   receiptPath: string | null;
   sessionPath: string | null;
+  piSessionId: string | null;
+  currentStepSeq: number;
+  consumedStepSeq: number;
+  lastProjectedTurnSeq: number;
+  idleSinceAt: string | null;
+  hibernatedAt: string | null;
   summary: string | null;
   errorReason: string | null;
   createdAt: string;
   updatedAt: string;
   finishedAt: string | null;
+}
+
+export interface ChannelBucketRecord {
+  bucketId: string;
+  channelId: string;
+  repo: string | null;
+  bucketDate: string;
+  status: BucketStatus;
+  prevBucketId: string | null;
+  carryoverSummary: string | null;
+  closingSummary: string | null;
+  lastTurnSeq: number;
+  openedAt: string;
+  closedAt: string | null;
+}
+
+export interface BucketTurnRecord {
+  turnSeq: number;
+  bucketId: string;
+  channelId: string;
+  repo: string | null;
+  discordMessageId: string;
+  actorId: string;
+  promptRedacted: string;
+  replyRedacted: string | null;
+  linkedWorkId: string | null;
+  createdAt: string;
+}
+
+export interface BucketHistoryMatch extends BucketTurnRecord {
+  bucketDate: string;
+}
+
+export interface WorkStepRecord {
+  workId: string;
+  stepSeq: number;
+  intentRedacted: string;
+  contextPath: string;
+  receiptPath: string;
+  deliveryState: StepDeliveryState;
+  outcomeStatus: StepOutcomeStatus | null;
+  summaryRedacted: string | null;
+  artifactsJson: string | null;
+  createdAt: string;
+  settledAt: string | null;
+}
+
+export interface HandoffEventRecord {
+  handoffSeq: number;
+  channelId: string;
+  repo: string | null;
+  workId: string | null;
+  stepSeq: number | null;
+  kind: HandoffEventKind;
+  payloadRedacted: string;
+  createdAt: string;
 }
 
 export interface PendingResume {
@@ -103,9 +183,39 @@ export interface FrictionRecord {
   createdAt: string;
 }
 
-export type WorkPatch = Partial<Pick<WorkRecord, "herdrAddress" | "worktreePath" | "branchName" | "taskPath" | "receiptPath" | "sessionPath">>;
+export type WorkPatch = Partial<Pick<WorkRecord,
+  "herdrAddress" | "worktreePath" | "branchName" | "taskPath" | "receiptPath" | "sessionPath"
+  | "piSessionId" | "currentStepSeq" | "consumedStepSeq" | "lastProjectedTurnSeq">>;
 
-export function isTerminalWorkStatus(status: WorkStatus): status is TerminalWorkStatus {
+/**
+ * Computes the 04:00-cutoff daily bucket date (YYYY-MM-DD) in the given IANA timeZone (or system local).
+ * Messages between 00:00 and 03:59 belong to the previous calendar day; at/after 04:00 belong to the current day.
+ */
+export function computeBucketDate(epochMs: number, cutoffHourLocal = 4, timeZone?: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date(epochMs));
+  const lookup = (type: string) => Number(parts.find(part => part.type === type)?.value ?? 0);
+  const year = lookup("year");
+  const month = lookup("month");
+  const day = lookup("day");
+  const hour = lookup("hour");
+  const adjusted = new Date(Date.UTC(year, month - 1, day - (hour < cutoffHourLocal ? 1 : 0)));
+  return adjusted.toISOString().slice(0, 10);
+}
+
+/** Escapes user-supplied FTS5 query strings into space-joined double-quoted literal phrases. */
+export function escapeFts5Query(raw: string): string {
+  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  return tokens.map(token => `"${token.replaceAll('"', '""')}"`).join(" ");
+}
+
+export function isTerminalWorkStatus(status: LeaseStatus): status is TerminalWorkStatus {
   return (terminalWorkStatuses as readonly string[]).includes(status);
 }
 
@@ -189,6 +299,7 @@ export class ControlStore {
     this.db = new DatabaseSync(join(stateDir, options.filename ?? "events.sqlite3"));
     try {
       this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;");
+      this.upgradeWorksTableIfNeeded();
       this.atomic(() => this.migrate());
     } catch (error) {
       this.db.close();
@@ -231,14 +342,7 @@ export class ControlStore {
     return new Set(this.db.prepare(`PRAGMA table_info("${table}")`).all().map(({ name }) => String(name)));
   }
 
-  /** Idempotent: safe on an empty directory, a populated v1/v2 database, or a second open of either. */
-  private migrate(): void {
-    const now = this.timestamp();
-    // The v1 effects table shares its name with the core ledger. Move it aside before the core table is created.
-    if (this.tableExists("effects") && !this.columns("effects").has("payload_hash")) {
-      this.db.exec('ALTER TABLE "effects" RENAME TO "legacy_effects_retired"');
-    }
-    this.db.exec(`
+  private static readonly worksTableSql = `
       CREATE TABLE IF NOT EXISTS works (
         work_id TEXT PRIMARY KEY,
         repo TEXT NOT NULL,
@@ -246,13 +350,19 @@ export class ControlStore {
         thread_id TEXT,
         requester_id TEXT,
         objective TEXT NOT NULL,
-        status TEXT NOT NULL CHECK (status IN ('running', 'blocked', 'done', 'stopped', 'handed_off', 'failed')),
+        status TEXT NOT NULL CHECK (status IN ('running', 'blocked', 'idle_warm', 'hibernated', 'done', 'stopped', 'handed_off', 'failed')),
         herdr_address TEXT,
         worktree_path TEXT,
         branch_name TEXT,
         task_path TEXT,
         receipt_path TEXT,
         session_path TEXT,
+        pi_session_id TEXT,
+        current_step_seq INTEGER NOT NULL DEFAULT 0,
+        consumed_step_seq INTEGER NOT NULL DEFAULT 0,
+        last_projected_turn_seq INTEGER NOT NULL DEFAULT 0,
+        idle_since_at TEXT,
+        hibernated_at TEXT,
         summary TEXT,
         error_reason TEXT,
         created_at TEXT NOT NULL,
@@ -260,7 +370,56 @@ export class ControlStore {
         finished_at TEXT
       ) STRICT;
       CREATE INDEX IF NOT EXISTS works_status ON works(status, updated_at);
-      CREATE INDEX IF NOT EXISTS works_channel ON works(channel_id, status);
+      CREATE INDEX IF NOT EXISTS works_channel ON works(channel_id, status);`;
+
+  /**
+   * Rebuilds a pre-#132 `works` table outside the migration transaction so `PRAGMA foreign_keys = OFF`
+   * and `PRAGMA legacy_alter_table = ON` take effect and preserve all child foreign-key references.
+   */
+  private upgradeWorksTableIfNeeded(): void {
+    if (!this.tableExists("works")) return;
+    const cols = this.columns("works");
+    const row = this.db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'works'").get() as { sql: string } | undefined;
+    const hasNewCols = cols.has("pi_session_id") && cols.has("current_step_seq") && cols.has("consumed_step_seq")
+      && cols.has("last_projected_turn_seq") && cols.has("idle_since_at") && cols.has("hibernated_at");
+    const hasNewCheck = Boolean(row?.sql.includes("'idle_warm'") && row?.sql.includes("'hibernated'"));
+    if (hasNewCols && hasNewCheck) return;
+
+    this.db.exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;");
+    try {
+      this.atomic(() => {
+        this.db.exec('ALTER TABLE "works" RENAME TO "works_pre_132"');
+        this.db.exec(ControlStore.worksTableSql);
+        this.db.exec(`
+          INSERT INTO "works" (
+            work_id, repo, channel_id, thread_id, requester_id, objective, status,
+            herdr_address, worktree_path, branch_name, task_path, receipt_path, session_path,
+            summary, error_reason, created_at, updated_at, finished_at
+          )
+          SELECT
+            work_id, repo, channel_id, thread_id, requester_id, objective, status,
+            herdr_address, worktree_path, branch_name, task_path, receipt_path, session_path,
+            summary, error_reason, created_at, updated_at, finished_at
+          FROM "works_pre_132";
+          DROP TABLE "works_pre_132";
+        `);
+      });
+    } finally {
+      this.db.exec("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;");
+    }
+    const fkErrors = this.db.prepare("PRAGMA foreign_key_check").all();
+    if (fkErrors.length) throw new Error("foreign_key_check_failed");
+  }
+
+  /** Idempotent: safe on an empty directory, a populated v1/v2 database, or a second open of either. */
+  private migrate(): void {
+    const now = this.timestamp();
+    // The v1 effects table shares its name with the core ledger. Move it aside before the core table is created.
+    if (this.tableExists("effects") && !this.columns("effects").has("payload_hash")) {
+      this.db.exec('ALTER TABLE "effects" RENAME TO "legacy_effects_retired"');
+    }
+    this.db.exec(ControlStore.worksTableSql);
+    this.db.exec(`
       CREATE TABLE IF NOT EXISTS gates (
         gate_id TEXT PRIMARY KEY,
         work_id TEXT NOT NULL REFERENCES works(work_id),
@@ -318,6 +477,80 @@ export class ControlStore {
         value_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS channel_buckets (
+        bucket_id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        repo TEXT,
+        bucket_date TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'closed')),
+        prev_bucket_id TEXT REFERENCES channel_buckets(bucket_id),
+        carryover_summary TEXT,
+        closing_summary TEXT,
+        last_turn_seq INTEGER NOT NULL DEFAULT 0,
+        opened_at TEXT NOT NULL,
+        closed_at TEXT
+      ) STRICT;
+      CREATE UNIQUE INDEX IF NOT EXISTS channel_buckets_one_active ON channel_buckets(channel_id) WHERE status = 'active';
+      CREATE INDEX IF NOT EXISTS channel_buckets_repo_date ON channel_buckets(repo, bucket_date DESC);
+      CREATE TABLE IF NOT EXISTS bucket_turns (
+        turn_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        bucket_id TEXT NOT NULL REFERENCES channel_buckets(bucket_id),
+        channel_id TEXT NOT NULL,
+        repo TEXT,
+        discord_message_id TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        prompt_redacted TEXT NOT NULL,
+        reply_redacted TEXT,
+        linked_work_id TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE (channel_id, discord_message_id)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS bucket_turns_bucket_seq ON bucket_turns(bucket_id, turn_seq ASC);
+      CREATE VIRTUAL TABLE IF NOT EXISTS bucket_turns_fts USING fts5(
+        prompt_redacted,
+        reply_redacted,
+        content='bucket_turns',
+        content_rowid='turn_seq'
+      );
+      CREATE TRIGGER IF NOT EXISTS bucket_turns_fts_ai AFTER INSERT ON bucket_turns BEGIN
+        INSERT INTO bucket_turns_fts(rowid, prompt_redacted, reply_redacted)
+        VALUES (new.turn_seq, new.prompt_redacted, coalesce(new.reply_redacted, ''));
+      END;
+      CREATE TRIGGER IF NOT EXISTS bucket_turns_fts_au AFTER UPDATE OF prompt_redacted, reply_redacted ON bucket_turns BEGIN
+        INSERT INTO bucket_turns_fts(bucket_turns_fts, rowid, prompt_redacted, reply_redacted)
+        VALUES ('delete', old.turn_seq, old.prompt_redacted, coalesce(old.reply_redacted, ''));
+        INSERT INTO bucket_turns_fts(rowid, prompt_redacted, reply_redacted)
+        VALUES (new.turn_seq, new.prompt_redacted, coalesce(new.reply_redacted, ''));
+      END;
+      CREATE TRIGGER IF NOT EXISTS bucket_turns_fts_ad AFTER DELETE ON bucket_turns BEGIN
+        INSERT INTO bucket_turns_fts(bucket_turns_fts, rowid, prompt_redacted, reply_redacted)
+        VALUES ('delete', old.turn_seq, old.prompt_redacted, coalesce(old.reply_redacted, ''));
+      END;
+      CREATE TABLE IF NOT EXISTS work_steps (
+        work_id TEXT NOT NULL REFERENCES works(work_id),
+        step_seq INTEGER NOT NULL,
+        intent_redacted TEXT NOT NULL,
+        context_path TEXT NOT NULL,
+        receipt_path TEXT NOT NULL,
+        delivery_state TEXT NOT NULL CHECK (delivery_state IN ('pending', 'sent', 'settled', 'failed')),
+        outcome_status TEXT CHECK (outcome_status IN ('completed', 'blocked', 'failed')),
+        summary_redacted TEXT,
+        artifacts_json TEXT,
+        created_at TEXT NOT NULL,
+        settled_at TEXT,
+        PRIMARY KEY (work_id, step_seq)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS handoff_events (
+        handoff_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel_id TEXT NOT NULL,
+        repo TEXT,
+        work_id TEXT REFERENCES works(work_id),
+        step_seq INTEGER,
+        kind TEXT NOT NULL CHECK (kind IN ('step_completed', 'gate_opened', 'gate_decided', 'step_failed', 'lease_closed', 'late_github_event')),
+        payload_redacted TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS handoff_events_channel_seq ON handoff_events(channel_id, handoff_seq ASC);
     `);
     if (!this.columns("gates").has("options_json")) this.db.exec("ALTER TABLE gates ADD COLUMN options_json TEXT");
     if (!this.columns("gates").has("decision_option")) this.db.exec("ALTER TABLE gates ADD COLUMN decision_option TEXT");
@@ -457,6 +690,12 @@ export class ControlStore {
       worktreePath: row.worktree_path === null ? null : String(row.worktree_path),
       branchName: row.branch_name === null ? null : String(row.branch_name), taskPath: row.task_path === null ? null : String(row.task_path),
       receiptPath: row.receipt_path === null ? null : String(row.receipt_path), sessionPath: row.session_path === null ? null : String(row.session_path),
+      piSessionId: row.pi_session_id === null ? null : String(row.pi_session_id),
+      currentStepSeq: Number(row.current_step_seq ?? 0),
+      consumedStepSeq: Number(row.consumed_step_seq ?? 0),
+      lastProjectedTurnSeq: Number(row.last_projected_turn_seq ?? 0),
+      idleSinceAt: row.idle_since_at === null ? null : String(row.idle_since_at),
+      hibernatedAt: row.hibernated_at === null ? null : String(row.hibernated_at),
       summary: row.summary === null ? null : String(row.summary), errorReason: row.error_reason === null ? null : String(row.error_reason),
       createdAt: String(row.created_at), updatedAt: String(row.updated_at), finishedAt: row.finished_at === null ? null : String(row.finished_at),
     };
@@ -467,18 +706,38 @@ export class ControlStore {
     return row && this.rowToWork(row);
   }
 
-  createWork(input: { workId: string; repo: string; channelId: string; threadId?: string | null; requesterId?: string | null; objective: string }): WorkRecord {
+  createWork(input: { workId: string; repo: string; channelId: string; threadId?: string | null; requesterId?: string | null; objective: string; piSessionId?: string | null; singleChannelLease?: boolean }): WorkRecord {
     if (!workIdPattern.test(input.workId)) throw new Error("invalid_work_id");
-    const now = this.timestamp();
-    this.db.prepare(`INSERT INTO works (work_id, repo, channel_id, thread_id, requester_id, objective, status, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)`)
-      .run(input.workId, input.repo, input.channelId, input.threadId ?? null, input.requesterId ?? null, redactOutbound(input.objective, this.knownSecrets()), now, now);
-    return this.selectWork(input.workId)!;
+    return this.atomic(() => {
+      if (input.singleChannelLease && !input.workId.startsWith("deploy-")) {
+        const unsettled = this.findUnsettledChannelLease(input.channelId);
+        if (unsettled) throw new Error(`channel_lease_already_exists:${unsettled.workId}`);
+      }
+      const now = this.timestamp();
+      this.db.prepare(`INSERT INTO works (work_id, repo, channel_id, thread_id, requester_id, objective, status, pi_session_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)`)
+        .run(input.workId, input.repo, input.channelId, input.threadId ?? null, input.requesterId ?? null,
+          redactOutbound(input.objective, this.knownSecrets()), input.piSessionId ?? null, now, now);
+      return this.selectWork(input.workId)!;
+    });
+  }
+
+  /** Creates a coding lease while enforcing at most one unsettled non-deploy lease per channel. */
+  createChannelLease(input: { workId: string; repo: string; channelId: string; threadId?: string | null; requesterId?: string | null; objective: string; piSessionId?: string | null }): WorkRecord {
+    return this.createWork({ ...input, singleChannelLease: true });
+  }
+
+  /** Returns the active/idle_warm/hibernated coding lease for a channel, excluding manual `deploy-*` records. */
+  findUnsettledChannelLease(channelId: string): WorkRecord | undefined {
+    const row = this.db.prepare(`SELECT * FROM works
+      WHERE channel_id = ? AND status IN ('running', 'blocked', 'idle_warm', 'hibernated') AND work_id NOT LIKE 'deploy-%'
+      ORDER BY created_at DESC, work_id DESC LIMIT 1`).get(channelId) as Record<string, unknown> | undefined;
+    return row && this.rowToWork(row);
   }
 
   getWork(workId: string): WorkRecord | undefined { return this.selectWork(workId); }
 
-  listWorks(filter: { statuses?: readonly WorkStatus[]; repo?: string; channelId?: string; limit?: number } = {}): WorkRecord[] {
+  listWorks(filter: { statuses?: readonly LeaseStatus[]; repo?: string; channelId?: string; limit?: number } = {}): WorkRecord[] {
     const clauses: string[] = [];
     const args: (string | number)[] = [];
     if (filter.statuses?.length) {
@@ -502,8 +761,18 @@ export class ControlStore {
   updateWork(workId: string, patch: WorkPatch): WorkRecord {
     const entries = Object.entries(patch).filter(([, value]) => value !== undefined);
     if (!entries.length) return this.selectWork(workId)!;
-    const columns: Record<keyof WorkPatch, string> = { herdrAddress: "herdr_address", worktreePath: "worktree_path", branchName: "branch_name",
-      taskPath: "task_path", receiptPath: "receipt_path", sessionPath: "session_path" };
+    const columns: Record<keyof WorkPatch, string> = {
+      herdrAddress: "herdr_address",
+      worktreePath: "worktree_path",
+      branchName: "branch_name",
+      taskPath: "task_path",
+      receiptPath: "receipt_path",
+      sessionPath: "session_path",
+      piSessionId: "pi_session_id",
+      currentStepSeq: "current_step_seq",
+      consumedStepSeq: "consumed_step_seq",
+      lastProjectedTurnSeq: "last_projected_turn_seq",
+    };
     const assignments = entries.map(([key]) => `${columns[key as keyof WorkPatch]} = ?`);
     const result = this.db.prepare(`UPDATE works SET ${assignments.join(", ")}, updated_at = ? WHERE work_id = ?`)
       .run(...entries.map(([, value]) => value), this.timestamp(), workId);
@@ -512,15 +781,31 @@ export class ControlStore {
   }
 
   /** Terminal states are irreversible: a late transition returns the existing record unchanged. */
-  transitionWork(workId: string, status: WorkStatus, patch: { summary?: string | null; errorReason?: string | null } = {}): { work: WorkRecord; changed: boolean } {
+  transitionWork(workId: string, status: LeaseStatus, patch: { summary?: string | null; errorReason?: string | null; piSessionId?: string | null; currentStepSeq?: number; consumedStepSeq?: number; lastProjectedTurnSeq?: number } = {}): { work: WorkRecord; changed: boolean } {
     const existing = this.selectWork(workId);
     if (!existing) throw new Error("work_not_found");
     if (isTerminalWorkStatus(existing.status)) return { work: existing, changed: false };
     const now = this.timestamp();
     const terminal = isTerminalWorkStatus(status);
+    const secrets = this.knownSecrets();
+    const summary = patch.summary == null ? null : redactOutbound(patch.summary, secrets);
+    const hasErrorReason = typeof patch.errorReason === "string";
+    const errorReason = hasErrorReason ? redactOutbound(patch.errorReason!, secrets) : null;
+    const idleSinceAt = status === "idle_warm"
+      ? (existing.idleSinceAt ?? now)
+      : status === "running" ? null : existing.idleSinceAt;
+    const hibernatedAt = status === "hibernated"
+      ? now
+      : status === "running" ? null : existing.hibernatedAt;
+    const piSessionId = patch.piSessionId !== undefined ? patch.piSessionId : existing.piSessionId;
+    const currentStepSeq = patch.currentStepSeq ?? existing.currentStepSeq;
+    const consumedStepSeq = patch.consumedStepSeq ?? existing.consumedStepSeq;
+    const lastProjectedTurnSeq = patch.lastProjectedTurnSeq ?? existing.lastProjectedTurnSeq;
     this.db.prepare(`UPDATE works SET status = ?, summary = coalesce(?, summary), error_reason = CASE WHEN ? THEN ? ELSE error_reason END,
-      updated_at = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END WHERE work_id = ?`)
-      .run(status, patch.summary ?? null, typeof patch.errorReason === "string" ? 1 : 0, patch.errorReason ?? null, now, terminal ? 1 : 0, now, workId);
+      pi_session_id = ?, current_step_seq = ?, consumed_step_seq = ?, last_projected_turn_seq = ?,
+      idle_since_at = ?, hibernated_at = ?, updated_at = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END WHERE work_id = ?`)
+      .run(status, summary, hasErrorReason ? 1 : 0, errorReason, piSessionId, currentStepSeq, consumedStepSeq, lastProjectedTurnSeq,
+        idleSinceAt, hibernatedAt, now, terminal ? 1 : 0, now, workId);
     return { work: this.selectWork(workId)!, changed: true };
   }
 
@@ -751,5 +1036,357 @@ export class ControlStore {
   getRuntimeMeta<T = unknown>(key: string): T | undefined {
     const row = this.db.prepare("SELECT value_json FROM runtime_meta WHERE key = ?").get(key) as { value_json: string } | undefined;
     return row === undefined ? undefined : JSON.parse(row.value_json) as T;
+  }
+
+  // ----- channel_buckets & bucket_turns (04:00 daily buckets & tenant-isolated FTS5) -----
+
+  computeBucketDate(epochMs: number, cutoffHourLocal = 4, timeZone?: string): string {
+    return computeBucketDate(epochMs, cutoffHourLocal, timeZone);
+  }
+
+  private normalizeRepo(repo: string | null | undefined): string | null {
+    if (repo === null || repo === undefined) return null;
+    const trimmed = repo.trim().toLowerCase();
+    return trimmed.length ? trimmed : null;
+  }
+
+  private rowToBucket(row: Record<string, unknown>): ChannelBucketRecord {
+    return {
+      bucketId: String(row.bucket_id),
+      channelId: String(row.channel_id),
+      repo: row.repo === null ? null : String(row.repo),
+      bucketDate: String(row.bucket_date),
+      status: String(row.status) as BucketStatus,
+      prevBucketId: row.prev_bucket_id === null ? null : String(row.prev_bucket_id),
+      carryoverSummary: row.carryover_summary === null ? null : String(row.carryover_summary),
+      closingSummary: row.closing_summary === null ? null : String(row.closing_summary),
+      lastTurnSeq: Number(row.last_turn_seq ?? 0),
+      openedAt: String(row.opened_at),
+      closedAt: row.closed_at === null ? null : String(row.closed_at),
+    };
+  }
+
+  private rowToBucketTurn(row: Record<string, unknown>): BucketTurnRecord {
+    return {
+      turnSeq: Number(row.turn_seq),
+      bucketId: String(row.bucket_id),
+      channelId: String(row.channel_id),
+      repo: row.repo === null ? null : String(row.repo),
+      discordMessageId: String(row.discord_message_id),
+      actorId: String(row.actor_id),
+      promptRedacted: String(row.prompt_redacted),
+      replyRedacted: row.reply_redacted === null ? null : String(row.reply_redacted),
+      linkedWorkId: row.linked_work_id === null ? null : String(row.linked_work_id),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  getBucket(bucketId: string): ChannelBucketRecord | undefined {
+    const row = this.db.prepare("SELECT * FROM channel_buckets WHERE bucket_id = ?").get(bucketId) as Record<string, unknown> | undefined;
+    return row && this.rowToBucket(row);
+  }
+
+  getActiveBucket(channelId: string): ChannelBucketRecord | undefined {
+    const row = this.db.prepare("SELECT * FROM channel_buckets WHERE channel_id = ? AND status = 'active'").get(channelId) as Record<string, unknown> | undefined;
+    return row && this.rowToBucket(row);
+  }
+
+  listChannelBuckets(filter: { channelId?: string; repo?: string | null; status?: BucketStatus; limit?: number } = {}): ChannelBucketRecord[] {
+    const clauses: string[] = [];
+    const args: (string | number)[] = [];
+    if (filter.channelId !== undefined) { clauses.push("channel_id = ?"); args.push(filter.channelId); }
+    if (filter.repo !== undefined) {
+      if (filter.repo === null) clauses.push("repo IS NULL");
+      else { clauses.push("repo = ?"); args.push(filter.repo.toLowerCase()); }
+    }
+    if (filter.status !== undefined) { clauses.push("status = ?"); args.push(filter.status); }
+    args.push(filter.limit ?? 100);
+    const rows = this.db.prepare(`SELECT * FROM channel_buckets ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
+      ORDER BY bucket_date DESC, opened_at DESC, bucket_id DESC LIMIT ?`).all(...args) as Record<string, unknown>[];
+    return rows.map(row => this.rowToBucket(row));
+  }
+
+  ensureActiveBucket(input: {
+    channelId: string;
+    repo: string | null;
+    bucketDate: string;
+    closingSummaryBuilder?: (closingBucket: ChannelBucketRecord) => { closingSummary: string; carryoverSummary?: string | null } | string;
+  }): { bucket: ChannelBucketRecord; rolledOver: boolean; closedBucket?: ChannelBucketRecord } {
+    return this.atomic(() => {
+      const repo = this.normalizeRepo(input.repo);
+      const existing = this.getActiveBucket(input.channelId);
+      if (existing && existing.bucketDate === input.bucketDate) {
+        return { bucket: existing, rolledOver: false };
+      }
+      const secrets = this.knownSecrets();
+      const now = this.timestamp();
+      let prevBucketId: string | null = null;
+      let carryoverSummary: string | null = null;
+      let closedBucket: ChannelBucketRecord | undefined;
+
+      if (existing) {
+        const built = input.closingSummaryBuilder?.(existing);
+        let closingSummary: string | null = null;
+        if (typeof built === "string") {
+          closingSummary = redactOutbound(built, secrets);
+          carryoverSummary = closingSummary;
+        } else if (built) {
+          closingSummary = redactOutbound(built.closingSummary, secrets);
+          carryoverSummary = built.carryoverSummary == null ? null : redactOutbound(built.carryoverSummary, secrets);
+        }
+        this.db.prepare("UPDATE channel_buckets SET status = 'closed', closing_summary = ?, closed_at = ? WHERE bucket_id = ? AND status = 'active'")
+          .run(closingSummary, now, existing.bucketId);
+        prevBucketId = existing.bucketId;
+        closedBucket = this.getBucket(existing.bucketId)!;
+      } else {
+        const latestClosed = this.db.prepare("SELECT bucket_id FROM channel_buckets WHERE channel_id = ? ORDER BY bucket_date DESC, opened_at DESC LIMIT 1")
+          .get(input.channelId) as { bucket_id: string } | undefined;
+        prevBucketId = latestClosed?.bucket_id ?? null;
+      }
+
+      const bucketId = `bkt_${input.channelId}_${input.bucketDate}`;
+      this.db.prepare(`INSERT INTO channel_buckets (bucket_id, channel_id, repo, bucket_date, status, prev_bucket_id, carryover_summary, last_turn_seq, opened_at)
+        VALUES (?, ?, ?, ?, 'active', ?, ?, 0, ?)`)
+        .run(bucketId, input.channelId, repo, input.bucketDate, prevBucketId, carryoverSummary, now);
+      return { bucket: this.getBucket(bucketId)!, rolledOver: Boolean(closedBucket), closedBucket };
+    });
+  }
+
+  recordBucketTurn(input: {
+    bucketId: string;
+    channelId: string;
+    repo: string | null;
+    discordMessageId: string;
+    actorId: string;
+    prompt: string;
+    reply?: string | null;
+    linkedWorkId?: string | null;
+  }): BucketTurnRecord {
+    return this.atomic(() => {
+      const secrets = this.knownSecrets();
+      const now = this.timestamp();
+      const repo = this.normalizeRepo(input.repo);
+      const promptRedacted = redactOutbound(input.prompt, secrets);
+      const replyRedacted = input.reply == null ? null : redactOutbound(input.reply, secrets);
+      const info = this.db.prepare(`INSERT INTO bucket_turns
+        (bucket_id, channel_id, repo, discord_message_id, actor_id, prompt_redacted, reply_redacted, linked_work_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(input.bucketId, input.channelId, repo, input.discordMessageId, input.actorId,
+          promptRedacted, replyRedacted, input.linkedWorkId ?? null, now);
+      const turnSeq = Number(info.lastInsertRowid);
+      this.db.prepare("UPDATE channel_buckets SET last_turn_seq = MAX(last_turn_seq, ?) WHERE bucket_id = ?")
+        .run(turnSeq, input.bucketId);
+      const row = this.db.prepare("SELECT * FROM bucket_turns WHERE turn_seq = ?").get(turnSeq) as Record<string, unknown>;
+      return this.rowToBucketTurn(row);
+    });
+  }
+
+  updateBucketTurnReply(input: { channelId: string; discordMessageId: string; reply: string | null; linkedWorkId?: string | null }): BucketTurnRecord {
+    const secrets = this.knownSecrets();
+    const replyRedacted = input.reply == null ? null : redactOutbound(input.reply, secrets);
+    const result = input.linkedWorkId !== undefined
+      ? this.db.prepare("UPDATE bucket_turns SET reply_redacted = ?, linked_work_id = ? WHERE channel_id = ? AND discord_message_id = ?")
+          .run(replyRedacted, input.linkedWorkId, input.channelId, input.discordMessageId)
+      : this.db.prepare("UPDATE bucket_turns SET reply_redacted = ? WHERE channel_id = ? AND discord_message_id = ?")
+          .run(replyRedacted, input.channelId, input.discordMessageId);
+    if (!result.changes) throw new Error("bucket_turn_not_found");
+    const row = this.db.prepare("SELECT * FROM bucket_turns WHERE channel_id = ? AND discord_message_id = ?")
+      .get(input.channelId, input.discordMessageId) as Record<string, unknown>;
+    return this.rowToBucketTurn(row);
+  }
+
+  listBucketTurnsAfter(bucketId: string, afterTurnSeq = 0, limit = 200): BucketTurnRecord[] {
+    const rows = this.db.prepare("SELECT * FROM bucket_turns WHERE bucket_id = ? AND turn_seq > ? ORDER BY turn_seq ASC LIMIT ?")
+      .all(bucketId, afterTurnSeq, limit) as Record<string, unknown>[];
+    return rows.map(row => this.rowToBucketTurn(row));
+  }
+
+  searchBucketHistory(input: {
+    channelId: string;
+    repo: string | null;
+    scope: "channel" | "repo";
+    query?: string;
+    bucketDate?: string;
+    limit?: number;
+  }): BucketHistoryMatch[] {
+    const limit = input.limit ?? 50;
+    const clauses: string[] = [];
+    const args: (string | number)[] = [];
+
+    if (input.scope === "channel") {
+      clauses.push("t.channel_id = ?");
+      args.push(input.channelId);
+    } else {
+      const repo = this.normalizeRepo(input.repo);
+      if (repo === null) return [];
+      clauses.push("t.repo IS NOT NULL AND t.repo = ?");
+      args.push(repo);
+    }
+
+    if (input.bucketDate !== undefined) {
+      clauses.push("b.bucket_date = ?");
+      args.push(input.bucketDate);
+    }
+
+    const escapedQuery = input.query ? escapeFts5Query(input.query) : "";
+    if (escapedQuery) {
+      clauses.push("bucket_turns_fts MATCH ?");
+      args.push(escapedQuery);
+      args.push(limit);
+      const rows = this.db.prepare(`SELECT t.*, b.bucket_date FROM bucket_turns t
+        JOIN channel_buckets b ON b.bucket_id = t.bucket_id
+        JOIN bucket_turns_fts ON bucket_turns_fts.rowid = t.turn_seq
+        WHERE ${clauses.join(" AND ")}
+        ORDER BY bm25(bucket_turns_fts), t.turn_seq DESC LIMIT ?`).all(...args) as Record<string, unknown>[];
+      return rows.map(row => ({ ...this.rowToBucketTurn(row), bucketDate: String(row.bucket_date) }));
+    }
+
+    args.push(limit);
+    const rows = this.db.prepare(`SELECT t.*, b.bucket_date FROM bucket_turns t
+      JOIN channel_buckets b ON b.bucket_id = t.bucket_id
+      WHERE ${clauses.join(" AND ")}
+      ORDER BY t.turn_seq DESC LIMIT ?`).all(...args) as Record<string, unknown>[];
+    return rows.map(row => ({ ...this.rowToBucketTurn(row), bucketDate: String(row.bucket_date) }));
+  }
+
+  // ----- work_steps (stepped execution receipts) -----
+
+  private rowToWorkStep(row: Record<string, unknown>): WorkStepRecord {
+    return {
+      workId: String(row.work_id),
+      stepSeq: Number(row.step_seq),
+      intentRedacted: String(row.intent_redacted),
+      contextPath: String(row.context_path),
+      receiptPath: String(row.receipt_path),
+      deliveryState: String(row.delivery_state) as StepDeliveryState,
+      outcomeStatus: row.outcome_status === null ? null : String(row.outcome_status) as StepOutcomeStatus,
+      summaryRedacted: row.summary_redacted === null ? null : String(row.summary_redacted),
+      artifactsJson: row.artifacts_json === null ? null : String(row.artifacts_json),
+      createdAt: String(row.created_at),
+      settledAt: row.settled_at === null ? null : String(row.settled_at),
+    };
+  }
+
+  getWorkStep(workId: string, stepSeq: number): WorkStepRecord | undefined {
+    const row = this.db.prepare("SELECT * FROM work_steps WHERE work_id = ? AND step_seq = ?").get(workId, stepSeq) as Record<string, unknown> | undefined;
+    return row && this.rowToWorkStep(row);
+  }
+
+  listWorkSteps(workId: string): WorkStepRecord[] {
+    const rows = this.db.prepare("SELECT * FROM work_steps WHERE work_id = ? ORDER BY step_seq ASC").all(workId) as Record<string, unknown>[];
+    return rows.map(row => this.rowToWorkStep(row));
+  }
+
+  createWorkStep(input: {
+    workId: string;
+    stepSeq?: number;
+    intent: string;
+    contextPath: string;
+    receiptPath: string;
+    deliveryState?: StepDeliveryState;
+  }): WorkStepRecord {
+    return this.atomic(() => {
+      const work = this.selectWork(input.workId);
+      if (!work) throw new Error("work_not_found");
+      const maxRow = this.db.prepare("SELECT coalesce(MAX(step_seq), 0) AS max_seq FROM work_steps WHERE work_id = ?")
+        .get(input.workId) as { max_seq: number };
+      const stepSeq = input.stepSeq ?? Math.max(work.currentStepSeq, Number(maxRow.max_seq)) + 1;
+      const now = this.timestamp();
+      const intentRedacted = redactOutbound(input.intent, this.knownSecrets());
+      const deliveryState = input.deliveryState ?? "pending";
+      this.db.prepare(`INSERT INTO work_steps
+        (work_id, step_seq, intent_redacted, context_path, receipt_path, delivery_state, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(input.workId, stepSeq, intentRedacted, input.contextPath, input.receiptPath, deliveryState, now);
+      this.db.prepare("UPDATE works SET current_step_seq = MAX(current_step_seq, ?), updated_at = ? WHERE work_id = ?")
+        .run(stepSeq, now, input.workId);
+      return this.getWorkStep(input.workId, stepSeq)!;
+    });
+  }
+
+  markWorkStepSent(workId: string, stepSeq: number): WorkStepRecord {
+    const existing = this.getWorkStep(workId, stepSeq);
+    if (!existing) throw new Error("work_step_not_found");
+    if (existing.deliveryState === "pending") {
+      this.db.prepare("UPDATE work_steps SET delivery_state = 'sent' WHERE work_id = ? AND step_seq = ? AND delivery_state = 'pending'")
+        .run(workId, stepSeq);
+    }
+    return this.getWorkStep(workId, stepSeq)!;
+  }
+
+  /**
+   * Settles a step receipt once. Subsequent settle calls on an already-settled step do not overwrite
+   * the frozen outcome, summary, artifacts, or settledAt snapshot.
+   */
+  settleWorkStep(input: {
+    workId: string;
+    stepSeq: number;
+    outcomeStatus: StepOutcomeStatus;
+    summary?: string | null;
+    artifacts?: unknown;
+    deliveryState?: "settled" | "failed";
+  }): { step: WorkStepRecord; settled: boolean } {
+    return this.atomic(() => {
+      const existing = this.getWorkStep(input.workId, input.stepSeq);
+      if (!existing) throw new Error("work_step_not_found");
+      if (existing.deliveryState === "settled" || existing.settledAt !== null) {
+        return { step: existing, settled: false };
+      }
+      const secrets = this.knownSecrets();
+      const now = this.timestamp();
+      const summaryRedacted = input.summary == null ? null : redactOutbound(input.summary, secrets);
+      const artifactsJson = input.artifacts === undefined ? null : JSON.stringify(redactObject(input.artifacts, secrets));
+      const deliveryState = input.deliveryState ?? "settled";
+      this.db.prepare(`UPDATE work_steps
+        SET delivery_state = ?, outcome_status = ?, summary_redacted = ?, artifacts_json = ?, settled_at = ?
+        WHERE work_id = ? AND step_seq = ? AND settled_at IS NULL`)
+        .run(deliveryState, input.outcomeStatus, summaryRedacted, artifactsJson, now, input.workId, input.stepSeq);
+      this.db.prepare("UPDATE works SET consumed_step_seq = MAX(consumed_step_seq, ?), updated_at = ? WHERE work_id = ?")
+        .run(input.stepSeq, now, input.workId);
+      return { step: this.getWorkStep(input.workId, input.stepSeq)!, settled: true };
+    });
+  }
+
+  // ----- handoff_events (unidirectional events.sqlite3 -> control-plane.sqlite3) -----
+
+  private rowToHandoffEvent(row: Record<string, unknown>): HandoffEventRecord {
+    return {
+      handoffSeq: Number(row.handoff_seq),
+      channelId: String(row.channel_id),
+      repo: row.repo === null ? null : String(row.repo),
+      workId: row.work_id === null ? null : String(row.work_id),
+      stepSeq: row.step_seq === null ? null : Number(row.step_seq),
+      kind: String(row.kind) as HandoffEventKind,
+      payloadRedacted: String(row.payload_redacted),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  appendHandoffEvent(input: {
+    channelId: string;
+    repo?: string | null;
+    workId?: string | null;
+    stepSeq?: number | null;
+    kind: HandoffEventKind;
+    payload: unknown;
+  }): HandoffEventRecord {
+    if (!(handoffEventKinds as readonly string[]).includes(input.kind)) throw new Error("invalid_handoff_event_kind");
+    const secrets = this.knownSecrets();
+    const payloadRedacted = typeof input.payload === "string"
+      ? redactOutbound(input.payload, secrets)
+      : JSON.stringify(redactObject(input.payload, secrets));
+    const repo = this.normalizeRepo(input.repo);
+    const now = this.timestamp();
+    const info = this.db.prepare(`INSERT INTO handoff_events (channel_id, repo, work_id, step_seq, kind, payload_redacted, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(input.channelId, repo, input.workId ?? null, input.stepSeq ?? null, input.kind, payloadRedacted, now);
+    const row = this.db.prepare("SELECT * FROM handoff_events WHERE handoff_seq = ?").get(Number(info.lastInsertRowid)) as Record<string, unknown>;
+    return this.rowToHandoffEvent(row);
+  }
+
+  listHandoffEventsAfter(channelId: string, afterSeq = 0, limit = 200): HandoffEventRecord[] {
+    const rows = this.db.prepare("SELECT * FROM handoff_events WHERE channel_id = ? AND handoff_seq > ? ORDER BY handoff_seq ASC LIMIT ?")
+      .all(channelId, afterSeq, limit) as Record<string, unknown>[];
+    return rows.map(row => this.rowToHandoffEvent(row));
   }
 }
