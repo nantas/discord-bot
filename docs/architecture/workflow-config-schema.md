@@ -25,7 +25,7 @@
 }
 ```
 
-注册表只保存路径与开关。GitHub 路由、审批和 Discord 绑定来自单仓工作流。仓库的 `AGENTS.md`、skills 和工作约定供隔离工作树中的原生 Pi 使用。
+注册表只保存路径与开关。GitHub 路由、审批和 Discord 绑定来自单仓工作流。目标架构中，每仓配置一个 `primary` 和多个 `topic` 频道，全局 `ops` 频道不绑定仓库。启用 `all_authorized` 时获准操作员无需 `@bot` 即可直聊；`mention_only` 仍需提及。仓库频道跨仓只读受权限约束，写操作锁定本仓，`ops` 禁止仓库写入。对应 JSON Schema 文件随 [#131](https://github.com/nantas/discord-bot/issues/131) 与 `config/schema/*.schema.json` 同步演进；下方示例和 Schema 描述当前加载器。仓库的 `AGENTS.md`、skills 和工作约定供隔离工作树中的原生 Pi 使用。
 
 ## 单仓工作流
 
