@@ -26,7 +26,7 @@ function normalizeStatus(status: unknown, agent: unknown): NormalizedStatus | un
   if (typeof status === "object" && !Array.isArray(status)) {
     const { app, state } = status as Record<string, unknown>;
     if (typeof state !== "string" || app !== undefined && app !== null && typeof app !== "string") return undefined;
-    return { status: state, agent: typeof app === "string" ? app : resolvedAgent };
+    return { status: state, agent: typeof app === "string" ? app : (resolvedAgent ?? "") };
   }
   return undefined;
 }

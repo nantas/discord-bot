@@ -817,3 +817,18 @@ test("inspectCleanliness fails closed to unavailable on invalid, missing, main, 
   rmSync(join(wtGitDir, "index.lock"));
   assert.equal(await inspectCleanliness(repo, "main", wt), "clean");
 });
+
+test("inspectCleanliness accepts clean SHA-256 Git repositories and worktrees", async t => {
+  const root = scratch(t, tmpdir());
+  const repo = join(root, "repo-sha256");
+  mkdirSync(repo);
+  git(repo, "init", "--object-format=sha256", "-q", "-b", "main");
+  writeFileSync(join(repo, "tracked.txt"), "initial\n");
+  git(repo, "add", "tracked.txt");
+  git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgSign=false",
+    "-c", "core.hooksPath=/dev/null", "commit", "-qm", "initial");
+
+  const wt = join(root, "wt-sha256");
+  git(repo, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-qb", "feat/sha256", wt, "main");
+  assert.equal(await inspectCleanliness(repo, "main", wt, { trustedRoots: [root] }), "clean");
+});

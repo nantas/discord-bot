@@ -29,7 +29,7 @@ function isHerdrCommand(node: ts.Expression | undefined): boolean {
   if (node && ts.isPropertyAccessExpression(node)) node = node.name;
   if (!node || !(ts.isIdentifier(node) || ts.isStringLiteralLike(node))) return false;
   const command = node.text.split(/[\\/]/).at(-1);
-  return /^(?:hc(?:_?bin|exec)?|herdr(?:_?bin|-?core)?)(?:\.exe)?$/i.test(command ?? "");
+  return /^(?:(?:run_?)?herdr(?:_?bin|-?core)?|hc(?:_?bin|exec)?)(?:\.exe)?$/i.test(command ?? "");
 }
 
 function unwrapExpression(node: ts.Expression): ts.Expression {

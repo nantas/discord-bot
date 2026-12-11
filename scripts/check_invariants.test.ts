@@ -65,9 +65,14 @@ test("the inventory guard resolves local string variables used as Herdr argv ele
 
 test("the inventory guard rejects direct hc get --json outside the owner", () => {
   const direct = 'await hcExec(["get", address, "--json"]);';
+  const wrappedGet = "const runHerdr = (args: string[]) => hcExec(args);\nawait runHerdr(['get', address, '--json']);";
+  const wrappedLs = "await runHerdr(['ls', '--all', '--json']);";
   const shellString = 'await shell("hc get t1 --json");';
   const singleQuoted = 'await shell("hc get \'t7\' --json");';
   assert.equal(checkHerdrInventorySource("production.ts", direct).length, 1);
+  assert.equal(checkHerdrInventorySource("discord_bot.ts", wrappedGet).length, 1);
+  assert.match(checkHerdrInventorySource("discord_bot.ts", wrappedGet)[0] ?? "", /^discord_bot\.ts:2:/);
+  assert.equal(checkHerdrInventorySource("discord_bot.ts", wrappedLs).length, 1);
   assert.equal(checkHerdrInventorySource("production.ts", shellString).length, 1);
   assert.equal(checkHerdrInventorySource("production.ts", singleQuoted).length, 1);
   assert.deepEqual(checkHerdrInventorySource("herdr_inventory.ts", `${direct}\n${shellString}`), []);

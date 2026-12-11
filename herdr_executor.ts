@@ -1029,7 +1029,8 @@ export class HerdrExecutor {
     if (receipt) return this.applyStepReceipt(work, receipt);
     this.observeSessionId(work);
     work = this.store.getWork(workId)!;
-    const bound = this.findTerminal(await this.readInventory(), work);
+    const snapshot = await this.readInventory();
+    const bound = this.findTerminal(snapshot, work);
     if (bound === "unknown" || bound === "ownership_mismatch") {
       if (bound === "ownership_mismatch") this.ownershipFriction(work, bound);
       return { state: "unknown", workId };
@@ -1038,10 +1039,20 @@ export class HerdrExecutor {
     if (terminal === "absent" || terminal.state === "finished") {
       const lateReceipt = step && this.readStepReceipt(work, nextSeq);
       if (lateReceipt) return this.applyStepReceipt(work, lateReceipt);
-      // A launch with an unknown outcome and no observed address may still appear in later inventory.
-      if (terminal === "absent" && !work.herdrAddress && this.store.listUnknownEffects(workId).some(effect => effect.kind === "herdr_work_start")) {
-        this.ownershipFriction(work, "launch_unconfirmed");
-        return { state: "unknown", workId };
+      if (work.status === "idle_warm" && work.idleSinceAt !== null &&
+        this.store.getRuntimeMeta(`idle_reap:${workId}`) === work.idleSinceAt) {
+        if (await this.reapTerminal(work)) return { state: "hibernated", work: this.hibernateReapedWork(workId) };
+        return { state: "idle_warm", work: this.store.getWork(workId)! };
+      }
+      if (terminal === "absent" && !work.herdrAddress) {
+        // A launch with an unknown outcome and no observed address may still appear in later inventory.
+        if (this.store.listUnknownEffects(workId).some(effect => effect.kind === "herdr_work_start")) {
+          this.ownershipFriction(work, "launch_unconfirmed");
+          return { state: "unknown", workId };
+        }
+        if (work.status === "running" && step?.deliveryState === "pending") {
+          return this.recoverPreLaunchStep(work, step, snapshot);
+        }
       }
       await this.markDead(work, terminal === "absent" ? undefined : terminal);
       return { state: "failed", work: this.store.getWork(workId)!, reason: "herdr_dead" };
@@ -1130,12 +1141,52 @@ export class HerdrExecutor {
         }
         if (work.piSessionId && header.id !== work.piSessionId) return;
         if (!await this.reapTerminal(work)) return;
-        this.store.atomic(() => {
-          this.store.updateWork(workId, { herdrAddress: null });
-          this.store.transitionWork(workId, "hibernated");
-          this.store.clearRuntimeMeta(`idle_reap:${workId}`);
-        });
+        this.hibernateReapedWork(workId);
       });
+    }
+  }
+
+  private hibernateReapedWork(workId: string): WorkRecord {
+    return this.store.atomic(() => {
+      this.store.updateWork(workId, { herdrAddress: null });
+      const { work } = this.store.transitionWork(workId, "hibernated");
+      this.store.clearRuntimeMeta(`idle_reap:${workId}`);
+      return work;
+    });
+  }
+
+  private async recoverPreLaunchStep(
+    work: WorkRecord,
+    step: WorkStepRecord,
+    snapshot: LocalInventoryResult,
+  ): Promise<InspectResult> {
+    const { workId } = work;
+    const repo = this.deps.policy.current().repos?.get(work.repo);
+    if (!repo || !work.worktreePath || !work.sessionPath || !work.taskPath) return { state: "unknown", workId };
+    if (work.piSessionId !== null) {
+      const sessionError = this.validateColdWake(work);
+      if (sessionError) {
+        this.ownershipFriction(work, sessionError);
+        return { state: "unknown", workId };
+      }
+    }
+    if (snapshot === "unknown" || localTerminalOccupiesWorkspace(work.worktreePath, snapshot) !== "clear") {
+      this.ownershipFriction(work, "ownership_mismatch");
+      return { state: "unknown", workId };
+    }
+    try {
+      const address = await this.runPi(work, work.worktreePath, work.sessionPath);
+      const current = this.store.getWork(workId)!;
+      const ready = await this.waitForPiIdle(current, address);
+      if (!ready) return { state: "running", work: current, address, herdrStatus: null };
+      if (ready.state === "finished") {
+        await this.markDead(current, ready);
+        return { state: "failed", work: this.store.getWork(workId)!, reason: "herdr_dead" };
+      }
+      await this.deliverStep(current, step, ready);
+      return { state: "running", work: this.store.getWork(workId)!, address: ready.address, herdrStatus: ready.status ?? null };
+    } catch {
+      return { state: "unknown", workId };
     }
   }
 

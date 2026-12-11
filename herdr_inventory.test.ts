@@ -80,9 +80,19 @@ test("isPiIdleTerminal accepts only live idle pi (or unspecified-agent) terminal
   assert.equal(isPiIdleTerminal({ state: "live", status: "idle", agent: "pi" }), true);
   assert.equal(isPiIdleTerminal({ state: "live", status: "idle" }), true);
   assert.equal(isPiIdleTerminal({ state: "live", status: "idle", agent: "zsh" }), false);
+  assert.equal(isPiIdleTerminal({ state: "live", status: "idle", agent: "" }), false);
   assert.equal(isPiIdleTerminal({ state: "live", status: "working", agent: "pi" }), false);
   assert.equal(isPiIdleTerminal({ state: "finished", status: "idle", agent: "pi" }), false);
   assert.equal(isPiIdleTerminal({ state: "live", status: undefined, agent: "pi" }), false);
+
+  const missingApp = parseLocalHerdrTerminal(JSON.stringify({ address: "t1", state: "live", status: { state: "idle" } }));
+  assert.ok(missingApp !== "unknown");
+  assert.equal(missingApp.agent, "");
+  assert.equal(isPiIdleTerminal(missingApp), false);
+
+  const withPiApp = parseLocalHerdrTerminal(JSON.stringify({ address: "t1", state: "live", status: { app: "pi", state: "idle" } }));
+  assert.ok(withPiApp !== "unknown");
+  assert.equal(isPiIdleTerminal(withPiApp), true);
 });
 
 test("occupancy fails closed for incomplete inventories and unverifiable local CWDs", () => {

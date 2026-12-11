@@ -1001,3 +1001,114 @@ test("a failed v2 receipt freezes failure details and emits one step_failed even
     summary: "Failed with [REDACTED]", artifacts: ["build.log"] }]);
   assert.deepEqual(h.store.listHandoffEventsAfter(channel).map(event => event.kind), ["step_failed"]);
 });
+
+test("interrupted idle reap followed by pollActive preserves idle_warm and finishes hibernation", async context => {
+  const h = await harness(context);
+  await completeFirstStep(h);
+  h.clock.now += idleTtlMs;
+  let failRm = true;
+  h.herdr.state.beforeCommand = async ([command]) => {
+    if (command === "rm" && failRm) throw new Error("temporary rm failure");
+  };
+  await h.executor.reapIdleLeases();
+  assert.equal(h.store.getWork(leaseId)?.status, "idle_warm");
+  await h.executor.pollActive();
+  assert.equal(h.store.getWork(leaseId)?.status, "idle_warm");
+  failRm = false;
+  await h.executor.reapIdleLeases();
+  assert.equal(h.store.getWork(leaseId)?.status, "hibernated");
+  assert.equal(h.store.getWork(leaseId)?.herdrAddress, null);
+});
+
+test("pre-runPi crash with unavailable repo preserves running pending step without markDead", async context => {
+  const h = await harness(context);
+  const workDir = join(h.root, "state", "works", leaseId);
+  const worktreePath = join(h.root, "trusted", "wt-prelaunch");
+  mkdirSync(workDir, { recursive: true });
+  mkdirSync(worktreePath, { recursive: true });
+  h.store.createWork({ workId: leaseId, repo: "missing/repo", channelId: channel, objective: "Recover pre-launch" });
+  h.store.updateWork(leaseId, {
+    worktreePath,
+    taskPath: join(workDir, "task.md"),
+    sessionPath: join(workDir, "session.jsonl"),
+    receiptPath: join(workDir, "step-1.json"),
+  });
+  h.store.createWorkStep({
+    workId: leaseId,
+    stepSeq: 1,
+    intent: "step one",
+    contextPath: join(workDir, "step-1-context.md"),
+    receiptPath: join(workDir, "step-1.json"),
+  });
+  const minimalExecutor = new HerdrExecutor({
+    store: h.store,
+    stateDir: join(h.root, "state"),
+    policy: { knownSecrets: () => [], current: () => ({}) } as never,
+    hcExec: async () => JSON.stringify({ terminals: [], hidden_finished: 0 }),
+  });
+  const inspected = await minimalExecutor.inspectOne(leaseId);
+  assert.equal(inspected.state, "unknown");
+  const after = h.store.getWork(leaseId)!;
+  assert.equal(after.status, "running");
+  assert.equal(after.consumedStepSeq, 0);
+  assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "pending");
+  assert.equal(h.store.listEffects(leaseId).length, 0);
+});
+
+test("pre-runPi crash with valid repo recovers by launching Pi and delivering step 1", async context => {
+  const h = await harness(context);
+  const workDir = join(h.root, "state", "works", leaseId);
+  const worktreePath = h.wt.path(h.repoRoot, "dev", leaseId);
+  mkdirSync(workDir, { recursive: true });
+  mkdirSync(worktreePath, { recursive: true });
+  const taskPath = join(workDir, "task.md");
+  const contextPath = join(workDir, "step-1-context.md");
+  const receiptPath = join(workDir, "step-1.json");
+  const sessionPath = join(workDir, "session.jsonl");
+  writeFileSync(taskPath, "step task");
+  writeFileSync(contextPath, "step context");
+  h.createWork(leaseId);
+  h.store.updateWork(leaseId, { worktreePath, taskPath, sessionPath, receiptPath });
+  h.store.createWorkStep({ workId: leaseId, stepSeq: 1, intent: "step one", contextPath, receiptPath });
+  const inspected = await h.executor.inspectOne(leaseId);
+  assert.equal(inspected.state, "running");
+  assert.equal(h.herdr.runs().length, 1);
+  assert.equal(h.herdr.sent.length, 1);
+  assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "sent");
+});
+
+test("hc get object status missing app pi keeps dispatchStep pending with 0 sends", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  const baseExec = h.herdr.hcExec;
+  const result = await new HerdrExecutor({
+    store: h.store,
+    stateDir: join(h.root, "state"),
+    policy: { current: () => ({
+      trustedRoots: [join(h.root, "trusted")],
+      repos: new Map([["owner/repo", { repoRoot: h.repoRoot, repository: "owner/repo", baseBranch: "dev" }]]),
+      herdr: { piBin: "/fixture/pi" },
+    }), knownSecrets: () => [] } as never,
+    worktrees: h.wt,
+    now: () => h.clock.now,
+    readyTimeoutMs: 50,
+    sleep: async ms => { h.clock.now += ms; },
+    hcExec: async args => {
+      if (args[0] === "ls") {
+        const parsed = JSON.parse(await baseExec(args));
+        for (const terminal of parsed.terminals) terminal.status = null;
+        return JSON.stringify(parsed);
+      }
+      if (args[0] === "get") {
+        const parsed = JSON.parse(await baseExec(args));
+        parsed.status = { state: "idle" };
+        delete parsed.agent;
+        return JSON.stringify(parsed);
+      }
+      return baseExec(args);
+    },
+  }).dispatchStep({ workId: leaseId, intentRedacted: "one", contextMarkdown: "one" });
+  assert.equal(result.outcome, "pending");
+  assert.equal(h.herdr.sent.length, 0);
+  assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "pending");
+});

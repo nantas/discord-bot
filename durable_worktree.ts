@@ -659,7 +659,7 @@ export async function inspectCleanliness(
     const resolveCommit = async (cwd: string, revision: string): Promise<string | undefined> => {
       try {
         const sha = (await run(cwd, ["rev-parse", "--verify", "--end-of-options", `${revision}^{commit}`])).trimEnd();
-        return commitId.test(sha) ? sha : undefined;
+        return objectId.test(sha) ? sha : undefined;
       } catch {
         return undefined;
       }
