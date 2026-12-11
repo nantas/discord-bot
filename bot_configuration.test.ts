@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { configureControlModels } from "./bot_models.ts";
+import { parseWorkflowConfigV2 } from "./native_config.ts";
 
 const workhorse = { id: "group/workhorse", context_window: 64_000, max_output_tokens: 8_000, reasoning: true };
 const baseUrl = "http://127.0.0.1:3425/v1";
@@ -43,6 +44,13 @@ test("startup rejects an unavailable model unless unlisted models are allowed", 
   await assert.rejects(configureControlModels({ baseUrl, apiKey: "magpie", modelId: workhorse.id, fetcher: async () => Response.json({}) }), /无效的模型列表/);
   await assert.rejects(configureControlModels({ baseUrl, apiKey: "magpie", modelId: workhorse.id,
     fetcher: async () => { throw new TypeError("connection refused"); } }), /无法连接 Magpie/);
+});
+
+test("the packaged workflow declares its primary Discord channel", () => {
+  const file = readFileSync(new URL("./config/workflows/dwbonk-design.json", import.meta.url), "utf8");
+  const workflow = parseWorkflowConfigV2(file);
+  assert.deepEqual(workflow.discordChannels, [{ alias: "dwbonk-design", role: "primary" }]);
+  assert.equal(workflow.discordChannel, "dwbonk-design");
 });
 
 test("the control-plane conversation prompt is a nonempty packaged file", () => {

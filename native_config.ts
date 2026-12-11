@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { lifecycleDefaults, type LifecyclePolicy } from "./durable_v2_types.ts";
 import { defaultDeployRoot } from "./runtime_release.ts";
 import { canonicalDeploymentPath, deploymentPathsOverlap } from "./deployment_paths.ts";
+import type { ChannelBindingPolicy, ChannelTriggerMode } from "./policy_provider.ts";
 
 const draft = "https://json-schema.org/draft/2020-12/schema";
 
@@ -56,7 +57,12 @@ type InstanceInput = {
   githubApps: Record<string, { ghProfile: string }>;
   approverGroups: Record<string, { discordUserIds: string[]; githubUserIds: string[] }>;
   relay: { baseUrl: string; consumerId: string; secretRef: string };
-  discord: { guildId: string; channelIds: Record<string, string>; secretRef: string };
+  discord: {
+    guildId: string;
+    channelIds: Record<string, string>;
+    opsChannels?: Record<string, ChannelOptions & { operatorGroup: string }>;
+    secretRef: string;
+  };
   magpie: { baseUrl: string; model: string; secretRef: string };
   web: { secretRef?: string; operatorSecretRef?: string };
 };
@@ -64,14 +70,13 @@ type InstanceInput = {
 type PrivateInstance = InstanceInput & { stateDir: string; globalConfig: string; workflowConfigs: string[] };
 
 type Listener = { host: "127.0.0.1"; port: number };
+type ChannelOptions = { triggerMode?: ChannelTriggerMode; dailyCutoffHourLocal?: number };
+type RepoChannelOptions = ChannelOptions & { allowCrossRepoRead?: boolean };
+type WorkflowChannel = RepoChannelOptions & { alias: string; role: "primary" | "topic" };
 type ControlPlane = {
   version: 1;
-  /** @deprecated Retired with the legacy Bucket runtime. Accepted so existing configs keep loading; never read. */
-  bucketSeconds?: 3600;
-  /** @deprecated Retired with the legacy Bucket runtime. Accepted so existing configs keep loading; never read. */
-  bucketSchedule?: { timezone: string; boundaries: readonly number[] };
-  channels?: Record<string, { directChat?: boolean }>;
-  discordPresentation: { mode: "daily" | "channel"; timezone: string; mentionApprovers?: boolean; excludeGithubAuthors?: string[]; hourlyThreads: { enabled: boolean } };
+  channels?: Record<string, RepoChannelOptions & { directChat?: boolean }>;
+  discordPresentation: { mode: "daily" | "channel"; timezone: string; mentionApprovers?: boolean; excludeGithubAuthors?: string[] };
   webListener: Listener;
   /** @deprecated Retired with the model HTTP callback. Accepted so existing configs keep loading; never read. */
   callbackListener?: Listener;
@@ -99,7 +104,9 @@ export type WorkflowV2 = {
   repository: string;
   repoRoot: string;
   baseBranch?: string;
+  /** Primary alias, also populated when the file specifies discordChannels. */
   discordChannel: string;
+  discordChannels?: WorkflowChannel[];
   approval: { approverGroup: string; discord: true; github: true };
   serviceIdentity: ServiceIdentity;
   routing: {
@@ -325,9 +332,6 @@ function validateControlPlane(global: ControlPlane) {
   } catch {
     invalid("全局 discordPresentation.timezone", "必须是 IANA 时区");
   }
-  // Retired keys stay loadable but inert: no Bucket clock and no callback listener is ever started.
-  delete global.bucketSeconds;
-  delete global.bucketSchedule;
   delete global.callbackListener;
   if (global.transaction.heartbeatSeconds >= global.transaction.leaseSeconds) invalid("全局 transaction", "心跳间隔必须小于租期");
 }
@@ -366,14 +370,24 @@ export function parseWorkflowConfigV2(text: string, location = "仓库配置"): 
   if (schema.$schema !== draft) invalid("workflow.v2", "使用了不支持的 Schema 方言");
   const parsed = readJson(text, location);
   validate(parsed, schema, schema, location);
-  const workflow = parsed as WorkflowV2;
+  const workflow = parsed as Omit<WorkflowV2, "discordChannel"> & { discordChannel?: string };
+  if ((workflow.discordChannel === undefined) === (workflow.discordChannels === undefined)) {
+    invalid(location, "必须且只能配置 discordChannel 或 discordChannels");
+  }
+  const discordChannels: WorkflowChannel[] = workflow.discordChannels ?? [{ alias: workflow.discordChannel!, role: "primary" }];
+  const primary = discordChannels.filter(channel => channel.role === "primary");
+  if (primary.length !== 1) invalid(`${location}.discordChannels`, "必须恰好声明一个 primary 频道");
+  if (new Set(discordChannels.map(channel => channel.alias)).size !== discordChannels.length) {
+    invalid(`${location}.discordChannels`, "包含重复的 Discord 频道别名");
+  }
   const repository = workflow.repository.toLowerCase();
   if (!isRepositoryName(repository)) invalid(location, "仓库标识无效");
   absolutePath(workflow.repoRoot, "repoRoot");
   if (workflow.baseBranch !== undefined && !isGitBranchName(workflow.baseBranch)) {
     invalid(`${location}.baseBranch`, "必须是合法的 Git 短分支名");
   }
-  return { ...workflow, repository, configRevision: createHash("sha256").update(text).digest("hex") };
+  return { ...workflow, repository, discordChannels, discordChannel: primary[0]!.alias,
+    configRevision: createHash("sha256").update(text).digest("hex") };
 }
 
 export function isWorkflowConfigV2(text: string): boolean {
@@ -462,6 +476,22 @@ function readOptionalLayerFile(path: string, location: string) {
 
 type ControlPlaneSource = { canonical: string; global: ControlPlane };
 
+function readControlPlaneLayer(text: string, location: string) {
+  const value = readJson(text, location);
+  if (!isPlainObject(value)) return invalid(location, "必须是 JSON 对象");
+  // The retired bucket settings are accepted for existing instances and discarded at the file boundary.
+  delete value.bucketSeconds;
+  delete value.bucketSchedule;
+  if (isPlainObject(value.discordPresentation)) delete value.discordPresentation.hourlyThreads;
+  return value;
+}
+
+function checkedControlPlane(value: Record<string, unknown>) {
+  const schema = layerSchema("control-plane");
+  validate(value, schema, schema, "全局配置");
+  return value as unknown as ControlPlane;
+}
+
 function finalizeControlPlane(global: ControlPlane) {
   global.discordPresentation.excludeGithubAuthors ??= [];
   global.objectReconcileSeconds ??= 900;
@@ -473,18 +503,17 @@ function finalizeControlPlane(global: ControlPlane) {
 function loadControlPlane(explicit: string | undefined, instanceDir: string, builtinConfigDir: string): ControlPlaneSource {
   if (explicit !== undefined) {
     const file = readLayerFile(explicit, "全局配置");
-    return { canonical: file.canonical, global: finalizeControlPlane(parseLayer<ControlPlane>(file.text, "control-plane", "全局配置")) };
+    const value = readControlPlaneLayer(file.text, "全局配置");
+    return { canonical: file.canonical, global: finalizeControlPlane(checkedControlPlane(value)) };
   }
   const base = readLayerFile(join(builtinConfigDir, "control-plane.json"), "全局配置");
-  const baseValue = parseLayer<ControlPlane>(base.text, "control-plane", "全局配置");
+  const baseValue = readControlPlaneLayer(base.text, "全局配置");
+  const baseConfig = checkedControlPlane(baseValue);
   const localText = readOptionalLayerFile(join(instanceDir, "control-plane.local.json"), "全局配置本地覆盖");
-  if (localText === undefined) return { canonical: base.canonical, global: finalizeControlPlane(baseValue) };
-  const overrides = readJson(localText, "全局配置本地覆盖");
-  if (!isPlainObject(overrides)) invalid("全局配置本地覆盖", "必须是 JSON 对象");
-  const merged = mergeControlPlaneLayer(baseValue as unknown as Record<string, unknown>, overrides);
-  const schema = layerSchema("control-plane");
-  validate(merged, schema, schema, "全局配置");
-  return { canonical: base.canonical, global: finalizeControlPlane(merged as unknown as ControlPlane) };
+  if (localText === undefined) return { canonical: base.canonical, global: finalizeControlPlane(baseConfig) };
+  const overrides = readControlPlaneLayer(localText, "全局配置本地覆盖");
+  const merged = mergeControlPlaneLayer(baseValue, overrides);
+  return { canonical: base.canonical, global: finalizeControlPlane(checkedControlPlane(merged)) };
 }
 
 type WorkflowLayer = "builtin" | "instance" | "explicit";
@@ -551,7 +580,27 @@ export function readNativeConfig(path: string, options: { builtinConfigDir?: str
   instance.globalConfig = controlPlane.canonical;
   const global = controlPlane.global;
   for (const alias of Object.keys(global.channels ?? {})) {
-    if (!Object.hasOwn(instance.discord.channelIds, alias)) throw new Error(`全局配置引用未知 Discord 频道别名：${alias}`);
+    if (!Object.hasOwn(instance.discord.channelIds, alias)) invalid("全局配置 channels", "引用未知 Discord 频道别名");
+  }
+  const channelBindings = new Map<string, ChannelBindingPolicy>();
+  const channelIdFor = (alias: string, location: string) => {
+    if (!Object.hasOwn(instance.discord.channelIds, alias)) invalid(location, "引用了未登记的 Discord 频道");
+    const id = instance.discord.channelIds[alias]!;
+    if (channelBindings.has(id)) invalid(location, "Discord 频道 ID 或别名存在重复绑定");
+    return id;
+  };
+  const channelOptions = (alias: string, options: ChannelOptions) => {
+    const defaults = Object.hasOwn(global.channels ?? {}, alias) ? global.channels![alias] : undefined;
+    return {
+      triggerMode: options.triggerMode ?? defaults?.triggerMode ?? "all_authorized" as const,
+      dailyCutoffHourLocal: options.dailyCutoffHourLocal ?? defaults?.dailyCutoffHourLocal ?? 4,
+    };
+  };
+  for (const [alias, options] of Object.entries(instance.discord.opsChannels ?? {})) {
+    const location = "实例 discord.opsChannels";
+    const channelId = channelIdFor(alias, location);
+    if (!Object.hasOwn(instance.approverGroups, options.operatorGroup)) invalid(location, "引用了未登记的运维组");
+    channelBindings.set(channelId, { kind: "ops", alias, channelId, operatorGroup: options.operatorGroup, ...channelOptions(alias, options) });
   }
 
   const sources: WorkflowSource[] = parsed.workflowConfigs === undefined
@@ -580,8 +629,17 @@ export function readNativeConfig(path: string, options: { builtinConfigDir?: str
   const v2Workflows = new Map<string, WorkflowV2 & { configRevision: string }>();
   for (const { location, workflow } of effective.values()) {
     const { repository } = workflow;
-    if (!Object.hasOwn(instance.discord.channelIds, workflow.discordChannel)) invalid(location, "引用了未登记的 Discord 频道");
-    if (!Object.hasOwn(instance.approverGroups, workflow.approval.approverGroup)) invalid(location, "引用了未登记的审批组");
+    const { approverGroup } = workflow.approval;
+    if (!Object.hasOwn(instance.approverGroups, approverGroup)) invalid(location, "引用了未登记的审批组");
+    const channels: WorkflowChannel[] = (workflow.version === 2 ? workflow.discordChannels : undefined)
+      ?? [{ alias: workflow.discordChannel, role: "primary" }];
+    for (const channel of channels) {
+      const { alias, role } = channel;
+      const channelId = channelIdFor(alias, location);
+      const defaults = Object.hasOwn(global.channels ?? {}, alias) ? global.channels![alias] : undefined;
+      channelBindings.set(channelId, { kind: "repo", alias, channelId, repo: repository, role, approverGroup,
+        ...channelOptions(alias, channel), allowCrossRepoRead: channel.allowCrossRepoRead ?? defaults?.allowCrossRepoRead ?? true });
+    }
     if (workflow.version === 2) {
       if (!Object.hasOwn(instance.githubApps, workflow.serviceIdentity.githubApp)) {
         invalid(location, "v2 服务身份引用了未登记的 GitHub App");
@@ -598,7 +656,7 @@ export function readNativeConfig(path: string, options: { builtinConfigDir?: str
     }
   }
   instance.workflowConfigs = loaded.map((item) => item.file);
-  return { instance, global, trustedRoots, workflows, v2Workflows };
+  return { instance, global, trustedRoots, workflows, v2Workflows, channelBindings };
 }
 
 export type NativeConfig = Omit<ReturnType<typeof readNativeConfig>, "v2Workflows"> & {

@@ -25,11 +25,21 @@
 }
 ```
 
-注册表只保存路径与开关。GitHub 路由、审批和 Discord 绑定来自单仓工作流。目标架构中，每仓配置一个 `primary` 和多个 `topic` 频道，全局 `ops` 频道不绑定仓库。启用 `all_authorized` 时获准操作员无需 `@bot` 即可直聊；`mention_only` 仍需提及。仓库频道跨仓只读受权限约束，写操作锁定本仓，`ops` 禁止仓库写入。对应 JSON Schema 文件随 [#131](https://github.com/nantas/discord-bot/issues/131) 与 `config/schema/*.schema.json` 同步演进；下方示例和 Schema 描述当前加载器。仓库的 `AGENTS.md`、skills 和工作约定供隔离工作树中的原生 Pi 使用。
+注册表只保存路径与开关。GitHub 路由、审批和 Discord 仓库频道绑定来自单仓工作流。仓库的 `AGENTS.md`、skills 和工作约定供隔离工作树中的原生 Pi 使用。
+
+## 频道绑定与权限
+
+实例的 `discord.channelIds` 将频道别名映射为 Discord ID。可在 `discord.opsChannels` 按别名声明全局运维频道，例如 `"opsChannels": {"operations": {"operatorGroup": "operators"}}`。`operatorGroup` 引用实例的 `approverGroups`。每个频道 ID 或别名只能由一个仓库或一个运维绑定持有。`/reload` 遇到冲突时沿用上一份有效快照。
+
+每条频道绑定可设置 `triggerMode` 和 `dailyCutoffHourLocal`。控制面 `channels.<alias>` 提供该别名的默认值，绑定上的字段优先。`triggerMode` 默认 `all_authorized`，绑定组成员可直接聊天，其他账号的普通闲聊会被忽略。`mention_only` 要求普通消息显式提及 Bot。两种模式均转发显式调用以便鉴权。`dailyCutoffHourLocal` 为 0 到 23 的整数，默认 4。
+
+仓库绑定可用 `allowCrossRepoRead` 控制读取范围，默认 `true`。获准读取者须属于目标仓审批组或全局运维组。设为 `false` 时只允许读取当前频道的仓库。仓库写操作要求当前频道绑定目标仓且发起人属于该仓审批组。运维频道可跨仓只读，仓库变更需从对应仓库频道发起。
+
+旧控制面文件中的 `bucketSeconds`、`bucketSchedule` 和 `discordPresentation.hourlyThreads` 会在加载时丢弃。频道触发模式由 `triggerMode` 决定。
 
 ## 单仓工作流
 
-以下为 v2 工作流示例。`repository` 对应 GitHub 仓库，`repoRoot` 指受信 checkout，`baseBranch` 决定隔离任务基线。`discordChannel` 与 `approval.approverGroup` 须引用实例中已有的别名。`serviceIdentity.githubApp` 引用实例登记的 GitHub App。
+以下为 v2 工作流示例。`repository` 对应 GitHub 仓库，`repoRoot` 指受信 checkout，`baseBranch` 决定隔离任务基线。`discordChannels` 须有一个 `primary` 和零个或多个 `topic`，各条 `alias` 引用实例登记的频道。未关联具体工作的 GitHub 事件发往 `primary`。旧文件可用单个 `discordChannel` 声明主频道，沿用该别名的频道默认值。`approval.approverGroup` 引用实例审批组，`serviceIdentity.githubApp` 引用实例登记的 GitHub App。
 
 ```json
 {
@@ -37,7 +47,10 @@
   "repository": "example/design",
   "repoRoot": "/Users/operator/projects/design",
   "baseBranch": "dev",
-  "discordChannel": "design",
+  "discordChannels": [
+    { "alias": "design", "role": "primary" },
+    { "alias": "design-review", "role": "topic", "triggerMode": "mention_only", "allowCrossRepoRead": false }
+  ],
   "approval": { "approverGroup": "maintainers", "discord": true, "github": true },
   "serviceIdentity": { "actorId": "example-bot", "githubApp": "local-agent" },
   "routing": {
@@ -57,7 +70,7 @@
 
 ## JSON Schema 参考
 
-以下 Schema 描述当前加载器接受的配置。上文与运行手册说明哪些兼容字段仍用于当前控制面。
+以下 Schema 描述当前配置字段。上文与运行手册说明现有实例的兼容行为。
 
 ### 私有实例
 
@@ -127,6 +140,17 @@
       "properties": {
         "guildId": {"$ref": "#/$defs/id"},
         "channelIds": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/id"}},
+        "opsChannels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object", "additionalProperties": false, "required": ["operatorGroup"],
+            "properties": {
+              "operatorGroup": {"$ref": "#/$defs/text"},
+              "triggerMode": {"enum": ["all_authorized", "mention_only"]},
+              "dailyCutoffHourLocal": {"type": "integer", "minimum": 0, "maximum": 23}
+            }
+          }
+        },
         "secretRef": {"$ref": "#/$defs/secretRef"}
       }
     },
@@ -166,25 +190,20 @@
   },
   "properties": {
     "version": {"const": 1},
-    "bucketSeconds": {"const": 3600, "deprecated": true, "description": "Retired with the legacy Bucket runtime. Accepted so existing configs keep loading; never read."},
-    "bucketSchedule": {
-      "type": "object", "additionalProperties": false, "required": ["timezone", "boundaries"],
-      "properties": {
-        "timezone": {"type": "string", "minLength": 1},
-        "boundaries": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 0, "maximum": 23}}
-      },
-      "deprecated": true,
-      "description": "Retired with the legacy Bucket runtime. Accepted so existing configs keep loading; never read."
-    },
     "channels": {
       "type": "object",
       "additionalProperties": {
         "type": "object", "additionalProperties": false,
-        "properties": {"directChat": {"type": "boolean", "default": false}}
+        "properties": {
+          "triggerMode": {"enum": ["all_authorized", "mention_only"]},
+          "dailyCutoffHourLocal": {"type": "integer", "minimum": 0, "maximum": 23},
+          "allowCrossRepoRead": {"type": "boolean"},
+          "directChat": {"type": "boolean", "deprecated": true, "description": "Legacy field. Use triggerMode to select how messages are admitted."}
+        }
       }
     },
     "discordPresentation": {
-      "type": "object", "additionalProperties": false, "required": ["mode", "timezone", "hourlyThreads"],
+      "type": "object", "additionalProperties": false, "required": ["mode", "timezone"],
       "properties": {
         "mode": {"enum": ["daily", "channel"], "default": "channel", "description": "Workflow broadcasts go to the main channel. daily is a deprecated alias for channel."},
         "timezone": {"type": "string", "minLength": 1},
@@ -193,10 +212,6 @@
           "type": "array", "uniqueItems": true, "default": [],
           "items": {"type": "string", "minLength": 1, "pattern": "^(?:[1-9][0-9]*|(?![0-9]+$)[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}(?:\\[bot\\])?)(?![\\s\\S])"},
           "description": "Additional GitHub logins or positive integer user IDs excluded from PR activity broadcasts, issue comment notices, and automatic issue_comment agent routing."
-        },
-        "hourlyThreads": {
-          "type": "object", "additionalProperties": false, "required": ["enabled"],
-          "properties": {"enabled": {"type": "boolean", "default": false}}
         }
       }
     },
@@ -232,7 +247,8 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "repository", "repoRoot", "discordChannel", "approval", "serviceIdentity", "routing"],
+  "required": ["version", "repository", "repoRoot", "approval", "serviceIdentity", "routing"],
+  "oneOf": [{"required": ["discordChannel"]}, {"required": ["discordChannels"]}],
   "$defs": {
     "text": {"type": "string", "minLength": 1},
     "routeV2": {"enum": ["notice", "agent"]},
@@ -243,7 +259,22 @@
     "repository": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
     "repoRoot": {"type": "string", "pattern": "^/"},
     "baseBranch": {"$ref": "#/$defs/text"},
-    "discordChannel": {"$ref": "#/$defs/text"},
+    "discordChannel": {"$ref": "#/$defs/text", "deprecated": true},
+    "discordChannels": {
+      "type": "array",
+      "contains": {"required": ["role"], "properties": {"role": {"const": "primary"}}},
+      "maxContains": 1,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["alias", "role"],
+        "properties": {
+          "alias": {"$ref": "#/$defs/text"},
+          "role": {"enum": ["primary", "topic"]},
+          "triggerMode": {"enum": ["all_authorized", "mention_only"]},
+          "dailyCutoffHourLocal": {"type": "integer", "minimum": 0, "maximum": 23},
+          "allowCrossRepoRead": {"type": "boolean"}
+        }
+      }
+    },
     "approval": {
       "type": "object",
       "additionalProperties": false,

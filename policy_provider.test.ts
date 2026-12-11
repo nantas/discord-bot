@@ -9,6 +9,11 @@ import { PolicyProvider } from "./policy_provider.ts";
 const guild = "123456789012345678";
 const projectChannel = "123456789012345679";
 const otherChannel = "123456789012345680";
+const topicChannel = "123456789012345681";
+const closedTopicChannel = "123456789012345682";
+const opsChannel = "123456789012345683";
+const opsUser = "1001";
+const betaUser = "999";
 const fakeSecrets: NodeJS.ProcessEnv = {
   S_RELAY: "relay-secret-0123456789", S_DISCORD: "discord-secret-0123456789", S_MAGPIE: "magpie-secret-0123456789",
 };
@@ -75,7 +80,11 @@ test("the first snapshot aggregates workflows, channels, approvers, services and
   assert.equal(policy.repos.get("owner/alpha")?.source, "workflow");
   assert.equal(policy.repos.get("owner/alpha")?.channelId, projectChannel);
   assert.equal(policy.repos.get("owner/alpha")?.baseBranch, null);
-  assert.deepEqual(policy.channels.get(projectChannel), ["owner/alpha"]);
+  assert.deepEqual(provider.resolveChannelBinding(projectChannel), {
+    kind: "repo", channelId: projectChannel, alias: "project", repo: "owner/alpha", role: "primary",
+    approverGroup: "maintainers", triggerMode: "all_authorized", dailyCutoffHourLocal: 4, allowCrossRepoRead: true,
+  });
+  assert.equal(provider.resolvePrimaryChannelForRepo("Owner/Alpha"), policy.channels.get(projectChannel));
   assert.deepEqual([...policy.workflows.map(workflow => workflow.repository)], ["owner/alpha"]);
   assert.equal(provider.isDiscordApprover(guild), true);
   assert.equal(provider.isDiscordApprover("999", "maintainers"), false);
@@ -92,6 +101,93 @@ test("the first snapshot aggregates workflows, channels, approvers, services and
   assert.deepEqual([...provider.knownSecrets()].sort(), ["discord-secret-0123456789", "magpie-secret-0123456789", "relay-secret-0123456789"]);
   assert.equal(provider.resolveRepoForChannel(projectChannel)?.repository, "owner/alpha");
   assert.ok(Object.isFrozen(policy) && Object.isFrozen(policy.repos.get("owner/alpha")));
+});
+
+function multiChannelFixture(context: TestContext) {
+  const f = fixture(context);
+  const alphaFile = join(f.builtinConfigDir, "workflows", "alpha.json");
+  const betaFile = join(f.builtinConfigDir, "workflows", "beta.json");
+  const instance = { ...f.instance,
+    approverGroups: { ...f.instance.approverGroups, operators: { discordUserIds: [opsUser], githubUserIds: ["8"] } },
+    discord: { ...f.instance.discord, channelIds: { ...f.instance.discord.channelIds, topic: topicChannel,
+      closed: closedTopicChannel, ops: opsChannel, alternate: projectChannel }, opsChannels: { ops: { operatorGroup: "operators" } } },
+  };
+  const { discordChannel: _legacy, ...alphaBase } = f.workflow("Owner/Alpha", f.alphaRoot, "project");
+  const alpha = { ...alphaBase, discordChannels: [{ alias: "topic", role: "topic", triggerMode: "mention_only", dailyCutoffHourLocal: 23 },
+    { alias: "project", role: "primary" }, { alias: "closed", role: "topic", allowCrossRepoRead: false }] };
+  const beta = { ...f.workflow("owner/beta", f.betaRoot, "other"),
+    approval: { approverGroup: "observers", discord: true, github: true } };
+  f.writeJson(f.instancePath, instance);
+  f.writeJson(alphaFile, alpha);
+  f.writeJson(betaFile, beta);
+  return { ...f, instance, alphaFile, betaFile, alpha, beta };
+}
+
+test("one primary, two topics and global ops resolve with strict single-repo writes", async context => {
+  const f = multiChannelFixture(context);
+  const provider = await PolicyProvider.create(f.options);
+  assert.equal(provider.resolvePrimaryChannelForRepo("OWNER/ALPHA")?.channelId, projectChannel);
+  assert.equal(provider.resolvePrimaryChannelForRepo("owner/missing"), undefined);
+  assert.equal(provider.resolveRepoForChannel(topicChannel, "OWNER/ALPHA")?.repository, "owner/alpha");
+  assert.equal(provider.resolveRepoForChannel(opsChannel), undefined);
+  assert.deepEqual(provider.resolveChannelBinding(topicChannel), {
+    kind: "repo", alias: "topic", channelId: topicChannel, repo: "owner/alpha", role: "topic", approverGroup: "maintainers",
+    triggerMode: "mention_only", dailyCutoffHourLocal: 23, allowCrossRepoRead: true,
+  });
+  assert.deepEqual(provider.resolveChannelBinding(opsChannel), {
+    kind: "ops", alias: "ops", channelId: opsChannel, operatorGroup: "operators", triggerMode: "all_authorized", dailyCutoffHourLocal: 4,
+  });
+  assert.equal(provider.resolveChannelBinding("123"), undefined);
+  const matrix = [
+    [opsUser, opsChannel, "Owner/Alpha", true, false],
+    [opsUser, opsChannel, "owner/beta", true, false],
+    [betaUser, opsChannel, "owner/beta", true, false],
+    [betaUser, opsChannel, "owner/alpha", false, false],
+    ["1234", opsChannel, "owner/beta", false, false],
+    [betaUser, projectChannel, "owner/beta", true, false],
+    [opsUser, topicChannel, "owner/beta", true, false],
+    [guild, topicChannel, "OWNER/ALPHA", true, true],
+    [betaUser, topicChannel, "owner/alpha", false, false],
+    [guild, projectChannel, "owner/beta", false, false],
+    [betaUser, closedTopicChannel, "owner/beta", false, false],
+    [opsUser, closedTopicChannel, "owner/beta", false, false],
+    [guild, closedTopicChannel, "owner/alpha", true, true],
+    [betaUser, otherChannel, "owner/beta", true, true],
+    [guild, "789", "owner/alpha", false, false],
+    [opsUser, opsChannel, "owner/missing", false, false],
+  ] as const;
+  for (const [user, channel, repo, read, write] of matrix) {
+    assert.equal(provider.canReadRepoInChannel(user, channel, repo), read, `${user} reading ${repo} from ${channel}`);
+    assert.equal(provider.canWriteRepoInChannel(user, channel, repo), write, `${user} writing ${repo} from ${channel}`);
+  }
+});
+
+test("invalid channel ownership and primary cardinality reject creation and keep the last valid reload", async context => {
+  const f = multiChannelFixture(context);
+  const provider = await PolicyProvider.create(f.options);
+  const before = provider.current();
+  const conflict = /Discord 频道 ID 或别名存在重复绑定/;
+  const primary = /恰好声明一个 primary/;
+  const cases = [
+    [f.betaFile, f.beta, { ...f.beta, discordChannel: "project" }, conflict],
+    [f.betaFile, f.beta, { ...f.beta, discordChannel: "alternate" }, conflict],
+    [f.betaFile, f.beta, { ...f.beta, discordChannel: "ops" }, conflict],
+    [f.instancePath, f.instance, { ...f.instance, discord: { ...f.instance.discord,
+      opsChannels: { alternate: { operatorGroup: "operators" } } } }, conflict],
+    [f.alphaFile, f.alpha, { ...f.alpha, discordChannels: [{ alias: "project", role: "topic" }] }, primary],
+    [f.alphaFile, f.alpha, { ...f.alpha, discordChannels: [{ alias: "project", role: "primary" }, { alias: "topic", role: "primary" }] }, primary],
+  ] as const;
+  for (const [path, valid, invalid, expected] of cases) {
+    f.writeJson(path, invalid);
+    await assert.rejects(() => PolicyProvider.create(f.options), expected);
+    const result = await provider.reload();
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.match(result.error, expected);
+    assert.equal(result.policy, before);
+    assert.equal(provider.current(), before);
+    f.writeJson(path, valid);
+  }
+  assert.equal((await provider.reload()).ok, true);
 });
 
 test("secrets never leak into serialized snapshots or inspection output", async context => {
@@ -124,10 +220,10 @@ test("reload hot-adds a workflow layer entry and a registry entry without restar
   assert.equal(result.policy, provider.current());
   assert.equal(result.reloadedAt, result.policy.loadedAt);
   assert.deepEqual([...result.policy.repos.keys()].sort(), ["gamma", "owner/alpha", "owner/beta"]);
-  assert.deepEqual(result.policy.channels.get(otherChannel), ["owner/beta"]);
+  assert.equal(result.policy.channels.get(otherChannel), provider.resolvePrimaryChannelForRepo("owner/beta"));
   assert.equal(provider.resolveRepoForChannel(otherChannel)?.repository, "owner/beta");
   assert.equal(provider.resolveRepoForChannel(projectChannel, "Owner/Beta"), undefined, "a hint bound to another channel is refused");
-  assert.equal(provider.resolveRepoForChannel(projectChannel, "gamma")?.repository, "gamma", "an unbound registry repo is reachable with a hint");
+  assert.equal(provider.resolveRepoForChannel(projectChannel, "gamma"), undefined, "registry discovery does not grant a channel write binding");
   assert.equal(provider.resolveRepoForChannel(projectChannel, "nope"), undefined);
   assert.deepEqual([...result.policy.workflows.map(workflow => workflow.repository)].sort(), ["owner/alpha", "owner/beta"]);
 });

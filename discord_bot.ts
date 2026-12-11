@@ -62,9 +62,10 @@ function selfRepository(current: ControlPolicy) {
   return repo?.channelId ? { repository: repo.repository, channelId: repo.channelId } : undefined;
 }
 
-/** Alerts go to the Bot's own repository channel, else the first configured channel. */
+/** Prefer the global operations channel for runtime alerts. */
 function opsChannel(current: ControlPolicy): string | undefined {
-  return selfRepository(current)?.channelId ?? current.discord.channelIds.values().next().value;
+  return [...current.channels.values()].find(binding => binding.kind === "ops")?.channelId
+    ?? selfRepository(current)?.channelId ?? current.channels.keys().next().value;
 }
 
 type ControlRuntimeOptions = Pick<Parameters<typeof openConversationMemory>[0], "models" | "model" | "instructions"> & {
@@ -211,7 +212,7 @@ async function main() {
   watchdog.start(shutdown.signal, tick);
 
   finishDiscord = listenDiscord(discord, { guildId: config.instance.discord.guildId, shutdown, controlPlane: plane,
-    channelIds: () => new Set(policy.current().discord.channelIds.values()), deploy, onError: error => report("Discord 输入处理失败", error) });
+    policy, deploy, onError: error => report("Discord 输入处理失败", error) });
   discord.on(Events.Error, error => { watchdog.recordError("Discord 网关"); report("Discord 客户端错误", error); });
   discord.once(Events.ClientReady, (ready) => {
     if (shutdown.signal.aborted) return;

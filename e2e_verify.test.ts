@@ -131,7 +131,8 @@ function onboardingFixture(context: TestContext) {
   git(target, "update-ref", "refs/remotes/origin/dev", revision);
   // Pure-config onboarding: the target repository only brings its own AGENTS.md and a trusted v2 workflow.
   const config = { ...JSON.parse(readFileSync(new URL("./config/workflows/dwbonk-design.json", import.meta.url), "utf8")),
-    repository: "sandbox/other-onboarding", repoRoot: target, baseBranch: "dev", discordChannel: "fixture-channel",
+    repository: "sandbox/other-onboarding", repoRoot: target, baseBranch: "dev",
+    discordChannels: [{ alias: "fixture-channel", role: "primary" }],
     approval: { approverGroup: "fixture-group", discord: true, github: true },
     serviceIdentity: { actorId: "fixture-service", githubApp: "local-agent" } };
   const save = (overrides = {}) => writeFileSync(workflowPath, JSON.stringify({ ...config, ...overrides }));

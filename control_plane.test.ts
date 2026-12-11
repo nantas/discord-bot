@@ -29,14 +29,27 @@ function fixture(context: TestContext) {
   const current = () => ({ loadedAt: "2026-01-01T00:00:00.000Z", registryPath, repos: state.repos, excludedAuthors: ["self-bot"],
     discord: { channelIds: { main: "900" } }, selfDeploy: { repoPath: "/example/bot", operatorGroup: "ops" }, knownSecrets: [secret],
     approverGroups: new Map([["ops", { discordUserIds: [approver], githubUserIds: ["7"] }]]) });
-  const policy = { current, isDiscordApprover: (userId: string, group?: string) => userId === approver && (!group || group === state.approverGroup), isGithubApprover: (userId: string) => userId === "7",
-    resolveRepoForChannel: () => repo, reload: async () => { state.reloads++; return { ok: true, reloadedAt: "2026-01-02T00:00:00.000Z", policy: current() }; },
+  const isDiscordApprover = (userId: string, group?: string) => userId === approver && (!group || group === state.approverGroup);
+  const resolveChannelBinding = (channelId: string) => channelId === "901" ? { kind: "ops" } : channelId === "900" ? { kind: "repo" } : undefined;
+  const policy = { current, isDiscordApprover, isGithubApprover: (userId: string) => userId === "7",
+    resolveChannelBinding,
+    isAuthorizedInChannel: (userId: string, channelId: string) => userId === approver && !!resolveChannelBinding(channelId),
+    canReadRepoInChannel: (userId: string, channelId: string, target: string) => isDiscordApprover(userId, state.repos.get(target)?.approverGroup)
+      && state.repos.has(target) && !!resolveChannelBinding(channelId),
+    canWriteRepoInChannel: (userId: string, channelId: string, target: string) => channelId === "900" && target === repo.repository
+      && isDiscordApprover(userId, repo.approverGroup),
+    resolveRepoForChannel: (channelId: string) => channelId === "900" ? repo : undefined,
+    reload: async () => { state.reloads++; return { ok: true, reloadedAt: "2026-01-02T00:00:00.000Z", policy: current() }; },
     knownSecrets: () => [secret] } as unknown as PolicyProvider;
   const faults = { discord: false, deployAck: false, expireDeployGate: false, workerOutcome: "sent" as "sent" | "failed" | "not_found" | "ignored_terminal" };
   const calls = { executor: [] as string[], sends: [] as { channelId: string; content: string; options?: unknown }[], memory: [] as string[] };
   const work = (workId: string) => store.getWork(workId);
   const executor = {
-    async start(workId: string) { calls.executor.push(`start ${workId}`); return { outcome: "started", workId, address: "t1", worktreePath: "/tmp/w" }; },
+    async start(workId: string) {
+      calls.executor.push(`start ${workId}`);
+      store.updateWork(workId, { herdrAddress: "t1" });
+      return { outcome: "started", workId, address: "t1", worktreePath: "/tmp/w" };
+    },
     async send(workId: string, text: string) { calls.executor.push(`send ${workId} ${text.split("\n")[0]}`); return { outcome: faults.workerOutcome, workId, address: "t1", launched: false }; },
     async resume(workId: string) { calls.executor.push(`resume ${workId} ${store.getPendingResume(workId)?.text}`);
       store.setPendingResume(workId, null); return { outcome: "sent", workId, address: "t1", launched: false }; },
@@ -97,6 +110,21 @@ test("operator commands are deterministic redacted tables, and every command nee
   assert.equal(await f.plane.command("stop", "", actor), "用法：`/stop <workId> [handoff]`");
   await f.plane.command("stop", "w_abc123 handoff", actor);
   assert.deepEqual(f.calls.executor, ["stop w_abc123 handed_off"]);
+});
+
+test("operations-channel commands can read a repository but cannot change its work or gate", async context => {
+  const f = fixture(context);
+  const ops = { ...actor, channelId: "901" };
+  const work = f.store.createWork({ workId: "w_ops_boundary", repo: repo.repository, channelId: actor.channelId, objective: "Scoped work" });
+  const gate = f.store.openGate({ workId: work.workId, channelId: actor.channelId, kind: "approval", title: "Scoped gate", payload: "fixture" });
+  assert.match(await f.plane.command("works", "", ops), /Scoped work/);
+  assert.match(await f.plane.command("gates", "", ops), /Scoped gate/);
+  assert.match(await f.plane.command("start", "new work", ops), /没有唯一绑定/);
+  assert.match(await f.plane.command("send", `${work.workId} update`, ops), /无权操作/);
+  assert.match(await f.plane.command("stop", work.workId, ops), /无权操作/);
+  assert.match(await f.plane.command("gate", `${gate.gateId} approve`, ops), /无权决定/);
+  assert.equal(f.store.getGate(gate.gateId)?.status, "open");
+  assert.deepEqual(f.calls.executor, []);
 });
 
 test("/repos manages the registry through repo_registry.ts and reloads the live policy", async context => {

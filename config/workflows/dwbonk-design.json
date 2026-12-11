@@ -3,7 +3,7 @@
   "repository": "hardpixel-games/dwbonk-design",
   "repoRoot": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design",
   "baseBranch": "dev",
-  "discordChannel": "dwbonk-design",
+  "discordChannels": [{"alias": "dwbonk-design", "role": "primary"}],
   "approval": {"approverGroup": "dwbonk-maintainers", "discord": true, "github": true},
   "serviceIdentity": {"actorId": "discord-bot", "githubApp": "local-agent"},
   "routing": {

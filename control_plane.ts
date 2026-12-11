@@ -116,17 +116,19 @@ export class ControlPlane {
     void task.catch(error => this.deps.onError?.(error));
   }
 
-  /** Uniform authorization: every state-changing path asks the live policy the same question. */
   isAuthorized(userId: string) { return this.deps.policy.isDiscordApprover(userId); }
 
-  private canOperateRepo(userId: string, repository: string) {
-    const group = this.deps.policy.current().repos.get(repository)?.approverGroup;
-    return !!group && this.deps.policy.isDiscordApprover(userId, group);
+  private canOperateWork(userId: string, channelId: string, workId: string) {
+    const work = this.store.getWork(workId);
+    return !!work && this.deps.policy.canWriteRepoInChannel(userId, channelId, work.repo);
   }
 
-  private canOperateWork(userId: string, workId: string) {
-    const work = this.store.getWork(workId);
-    return !!work && this.canOperateRepo(userId, work.repo);
+  private repoVisibility(actor: { userId: string; channelId: string } | undefined) {
+    const { policy } = this.deps;
+    const binding = actor && policy.resolveChannelBinding(actor.channelId);
+    return (repo: string | null | undefined) => !actor || (repo
+      ? policy.canReadRepoInChannel(actor.userId, actor.channelId, repo)
+      : binding?.kind === "ops" && policy.isAuthorizedInChannel(actor.userId, actor.channelId));
   }
 
   private async safe<T>(task: () => Promise<T>, fallback: T): Promise<T> {
@@ -145,20 +147,22 @@ export class ControlPlane {
 
   // ----- the four semantic tools -----
 
-  async inspect(): Promise<string> {
+  async inspect(actor?: { userId: string; channelId: string }): Promise<string> {
     const policy = this.deps.policy.current();
+    const visible = this.repoVisibility(actor);
+    const works = this.store.listWorks({ limit: 30 }).filter(work => visible(work.repo));
     const inventory: LocalInventoryResult = await this.safe(() => listLocalHerdrInventory(this.deps.hcExec), "unknown") as LocalInventoryResult;
     const view = redactObject({
-      repos: [...policy.repos.values()].map(repo => ({ repository: repo.repository, channelId: repo.channelId, baseBranch: repo.baseBranch, approverGroup: repo.approverGroup })),
+      repos: [...policy.repos.values()].filter(repo => visible(repo.repository)).map(repo => ({ repository: repo.repository, channelId: repo.channelId, baseBranch: repo.baseBranch, approverGroup: repo.approverGroup })),
       policyLoadedAt: policy.loadedAt,
-      works: this.store.listWorks({ limit: 30 }).map(work => ({ workId: work.workId, repo: work.repo, status: work.status, objective: oneLine(work.objective, 200),
+      works: works.map(work => ({ workId: work.workId, repo: work.repo, status: work.status, objective: oneLine(work.objective, 200),
         herdrAddress: work.herdrAddress, updatedAt: work.updatedAt, summary: work.summary === null ? null : oneLine(work.summary, 300), errorReason: work.errorReason })),
-      gates: this.store.listOpenGates().map(gate => ({ gateId: gate.gateId, workId: gate.workId, kind: gate.kind, title: oneLine(gate.title, 200), payloadHash: gate.payloadHash,
+      gates: this.store.listOpenGates().filter(gate => visible(this.store.getWork(gate.workId)?.repo)).map(gate => ({ gateId: gate.gateId, workId: gate.workId, kind: gate.kind, title: oneLine(gate.title, 200), payloadHash: gate.payloadHash,
         options: gateOptions(gate), preview: oneLine(gate.redactedPayload, 300), expiresAt: gate.expiresAt })),
-      frictions: this.store.listFrictions({ limit: 20 }).map(friction => ({ kind: friction.kind, workId: friction.workId, repo: friction.repo, summary: oneLine(friction.summary, 200), createdAt: friction.createdAt })),
-      unknownEffects: this.store.listUnknownEffects().map(effect => ({ effectId: effect.effectId, workId: effect.workId, kind: effect.kind })),
+      frictions: this.store.listFrictions({ limit: 20 }).filter(friction => visible(friction.repo ?? (friction.workId ? this.store.getWork(friction.workId)?.repo : undefined))).map(friction => ({ kind: friction.kind, workId: friction.workId, repo: friction.repo, summary: oneLine(friction.summary, 200), createdAt: friction.createdAt })),
+      unknownEffects: this.store.listUnknownEffects().filter(effect => visible(effect.workId ? this.store.getWork(effect.workId)?.repo : undefined)).map(effect => ({ effectId: effect.effectId, workId: effect.workId, kind: effect.kind })),
       herdr: inventory === "unknown" ? "unknown" : { complete: inventory.complete, remoteCount: inventory.remoteCount,
-        terminals: inventory.terminals.map(terminal => ({ address: terminal.address, state: terminal.state, name: terminal.name, status: terminal.status })) },
+        terminals: inventory.terminals.filter(terminal => !actor || works.some(work => work.herdrAddress === terminal.address)).map(terminal => ({ address: terminal.address, state: terminal.state, name: terminal.name, status: terminal.status })) },
       health: this.deps.health(),
     }, this.secrets());
     return clip(JSON.stringify(view), 12_000);
@@ -166,8 +170,8 @@ export class ControlPlane {
 
   async startWork(input: { channelId: string; requesterId: string; objective: string; repo?: string }): Promise<string> {
     const repo = this.deps.policy.resolveRepoForChannel(input.channelId, input.repo);
-    if (!repo) return `无法确定仓库：请用 \`repo\` 指定，且该仓库须绑定到当前频道。可用：${[...this.deps.policy.current().repos.keys()].join(", ") || "无"}`;
-    if (!this.canOperateRepo(input.requesterId, repo.repository)) return "该账号无权操作此仓库。";
+    if (!repo) return "请在目标仓库绑定的频道内启动工作。";
+    if (!this.deps.policy.canWriteRepoInChannel(input.requesterId, input.channelId, repo.repository)) return "该账号无权操作此仓库。";
     const objective = input.objective.trim();
     if (!objective) return "请提供工作目标。用法：`!start <目标>`";
     const workId = `w_${randomBytes(6).toString("hex")}`;
@@ -176,13 +180,13 @@ export class ControlPlane {
     return this.describe({ started, workId });
   }
 
-  async sendWork(workId: string, text: string, userId: string): Promise<string> {
-    if (!this.canOperateWork(userId, workId)) return "该工作不存在或该账号无权操作。";
+  async sendWork(workId: string, text: string, userId: string, channelId: string): Promise<string> {
+    if (!this.canOperateWork(userId, channelId, workId)) return "该工作不存在或该账号无权操作。";
     return this.describe({ sent: await this.deps.executor.send(workId, text), workId });
   }
 
-  async stopWork(workId: string, disposition: "stopped" | "handed_off", userId: string): Promise<string> {
-    if (!this.canOperateWork(userId, workId)) return "该工作不存在或该账号无权操作。";
+  async stopWork(workId: string, disposition: "stopped" | "handed_off", userId: string, channelId: string): Promise<string> {
+    if (!this.canOperateWork(userId, channelId, workId)) return "该工作不存在或该账号无权操作。";
     return this.describe({ stopped: await this.deps.executor.stop(workId, disposition), workId });
   }
 
@@ -194,7 +198,7 @@ export class ControlPlane {
   tools(): ToolRegistration[] {
     const turn = async (api: { conversationId: ConversationId }) => {
       const current = this.deps.memory().turnOf(api.conversationId);
-      if (!current || !this.isAuthorized(current.requesterId)) throw new Error("unauthorized: 该用户无权操作工作。");
+      if (!current || !this.deps.policy.isAuthorizedInChannel(current.requesterId, current.channelId)) throw new Error("unauthorized: 该用户无权操作工作。");
       return current;
     };
     const control = (name: string, description: string, properties: object, required: string[],
@@ -205,17 +209,18 @@ export class ControlPlane {
           return result(await run((args ?? {}) as Record<string, unknown>, current));
         } }) as ToolRegistration;
     return [
-      control("inspect", "查看工作、确认、摩擦、Herdr 终端、仓库和健康状态。只读。", {}, [], async () => this.inspect()),
+      control("inspect", "查看工作、确认、摩擦、Herdr 终端、仓库和健康状态。只读。", {}, [], async (_, current) =>
+        this.inspect({ userId: current.requesterId, channelId: current.channelId })),
       control("start_work", "在当前频道绑定的仓库里启动一项隔离工作树中的 Herdr 工作。", { objective: { type: "string" }, repo: { type: "string" } }, ["objective"],
         async (args, current) => this.startWork({ channelId: current.channelId, requesterId: current.requesterId, objective: String(args.objective), repo: args.repo === undefined ? undefined : String(args.repo) })),
       control("send_work", "向一个活跃工作追加说明。", { work_id: { type: "string" }, text: { type: "string" } }, ["work_id", "text"],
-        async (args, current) => this.sendWork(String(args.work_id), String(args.text), current.requesterId)),
+        async (args, current) => this.sendWork(String(args.work_id), String(args.text), current.requesterId, current.channelId)),
       control("stop_work", "停止一项工作：stopped 终止终端并清理工作树，handed_off 保留现场交给人工。", { work_id: { type: "string" },
         disposition: { type: "string", enum: ["stopped", "handed_off"] } }, ["work_id", "disposition"],
-        async (args, current) => this.stopWork(String(args.work_id), args.disposition === "handed_off" ? "handed_off" : "stopped", current.requesterId)),
+        async (args, current) => this.stopWork(String(args.work_id), args.disposition === "handed_off" ? "handed_off" : "stopped", current.requesterId, current.channelId)),
       ...githubAskTools(async (api, _context, _tool, repository) => {
         const turn = this.deps.memory().turnOf(api.conversationId);
-        return !!turn && this.canOperateRepo(turn.requesterId, repository.toLowerCase());
+        return !!turn && this.deps.policy.canReadRepoInChannel(turn.requesterId, turn.channelId, repository);
       },
         this.deps.shutdown.signal, () => this.secrets(), this.deps.github),
     ];
@@ -233,17 +238,22 @@ export class ControlPlane {
   }
 
   private async converse(message: InboundMessage): Promise<string | undefined> {
-    if (!this.isAuthorized(message.userId)) return this.out("该账号无权使用控制面。");
+    if (!this.deps.policy.isAuthorizedInChannel(message.userId, message.channelId)) return this.out("该账号无权使用控制面。");
     const answer = await this.safe(() => this.deps.memory().ask(message.channelId, message.messageId, redactOutbound(message.text, this.secrets()),
       message.userId, this.deps.shutdown.signal), undefined);
     return answer ? this.out(String(answer)) : this.out("暂时无法给出可靠的回答。你可以换个说法再问一次。");
   }
 
   async command(name: string, args: string, actor: { channelId: string; userId: string }): Promise<string> {
-    if (!this.isAuthorized(actor.userId)) return this.out("该账号无权执行控制面命令。");
+    const provider = this.deps.policy;
+    if (name === "start" && this.isAuthorized(actor.userId) && !provider.resolveChannelBinding(actor.channelId)) {
+      return this.out("当前频道没有唯一绑定的仓库，无法启动工作。");
+    }
+    if (!provider.isAuthorizedInChannel(actor.userId, actor.channelId)) return this.out("该账号无权执行控制面命令。");
     const [head, ...rest] = args.split(/\s+/);
     const store = this.store;
-    const policy = this.deps.policy.current();
+    const policy = provider.current();
+    const visible = this.repoVisibility(actor);
     switch (name) {
       case "status": {
         const unknown = store.listUnknownEffects().length;
@@ -252,19 +262,20 @@ export class ControlPlane {
           `健康：${clip(JSON.stringify(redactObject(this.deps.health() as object, this.secrets())), 600)}`].join("\n"));
       }
       case "works": {
-        const works = head === "all" ? store.listWorks({ limit: 30 }) : store.listActiveWorks();
+        const works = (head === "all" ? store.listWorks({ limit: 30 }) : store.listActiveWorks()).filter(work => visible(work.repo));
         if (!works.length) return this.out("当前没有活跃工作。用 `/works all` 查看最近记录。");
         return this.out(works.map(work => `• \`${work.workId}\` [${work.repo}] ${workLabels[work.status]} · ${oneLine(work.objective, 100)}` +
           (work.summary ? `\n  ${oneLine(work.summary, 200)}` : "") + (work.errorReason ? `\n  原因：${oneLine(work.errorReason, 100)}` : "")).join("\n"));
       }
       case "gates": {
-        const gates = store.listOpenGates();
+        const gates = store.listOpenGates().filter(gate => visible(store.getWork(gate.workId)?.repo));
         if (!gates.length) return this.out("没有待确认事项。");
         return this.out(gates.map(gate => `• \`${gate.gateId}\` 工作 ${gate.workId} · ${oneLine(gate.title, 120)}\n  选项：${listOptions(gateOptions(gate))}` +
           `\n  ${oneLine(gate.redactedPayload, 200)}`).join("\n"));
       }
       case "frictions": {
-        const frictions = store.listFrictions({ limit: 10 });
+        const frictions = store.listFrictions({ limit: 10 }).filter(friction =>
+          visible(friction.repo ?? (friction.workId ? store.getWork(friction.workId)?.repo : undefined)));
         if (!frictions.length) return this.out("没有记录到摩擦。");
         return this.out(frictions.map(friction => `• ${friction.createdAt.slice(0, 19).replace("T", " ")} ${friction.kind}${friction.workId ? ` ${friction.workId}` : ""} · ${oneLine(friction.summary, 200)}`).join("\n"));
       }
@@ -281,16 +292,16 @@ export class ControlPlane {
         return this.out(await this.startWork({ channelId: actor.channelId, requesterId: actor.userId, objective: args }));
       }
       case "send":
-        return head && rest.length ? this.out(await this.sendWork(head, rest.join(" "), actor.userId)) : this.out("用法：`/send <workId> <说明>`");
+        return head && rest.length ? this.out(await this.sendWork(head, rest.join(" "), actor.userId, actor.channelId)) : this.out("用法：`/send <workId> <说明>`");
       case "stop":
-        return head ? this.out(await this.stopWork(head, rest[0] === "handoff" ? "handed_off" : "stopped", actor.userId)) : this.out("用法：`/stop <workId> [handoff]`");
+        return head ? this.out(await this.stopWork(head, rest[0] === "handoff" ? "handed_off" : "stopped", actor.userId, actor.channelId)) : this.out("用法：`/stop <workId> [handoff]`");
       case "gate": {
         const gate = head ? store.getGate(head) : undefined;
         const choices = rest.join(" ");
         const normalized = choices.toLowerCase();
         const label = gate && gateOptions(gate).map(optionLabel).sort((a, b) => b.length - a.length).find(option =>
           normalized === option.toLowerCase() || normalized.startsWith(`${option.toLowerCase()} `));
-        return this.decideGate(head ?? "", label || rest[0] || "", label ? choices.slice(label.length).trim() : rest.slice(1).join(" "), actor.userId);
+        return this.decideGate(head ?? "", label || rest[0] || "", label ? choices.slice(label.length).trim() : rest.slice(1).join(" "), actor.userId, actor.channelId);
       }
       case "deploy":
         return this.out("请使用 `/deploy` 斜杠命令预检并确认部署。");
@@ -351,16 +362,16 @@ export class ControlPlane {
     if (!match) return undefined;
     const gate = this.store.getGate(match[1]!);
     if (gate && gate.channelId !== button.channelId) return this.out("此确认属于其他频道。");
-    return this.decideGate(match[1]!, String(Number(match[2]) + 1), "", button.userId);
+    return this.decideGate(match[1]!, String(Number(match[2]) + 1), "", button.userId, button.channelId);
   }
 
-  async decideGate(gateId: string, option: string, note: string, userId: string): Promise<string> {
-    if (!this.isAuthorized(userId)) return this.out("该账号无权决定该确认。");
+  async decideGate(gateId: string, option: string, note: string, userId: string, channelId: string): Promise<string> {
+    if (!this.deps.policy.isAuthorizedInChannel(userId, channelId)) return this.out("该账号无权决定该确认。");
     const gate = this.store.getGate(gateId);
     if (!gate) return this.out("确认不存在。");
-    if (!this.canOperateWork(userId, gate.workId)) return this.out("该账号无权决定该确认。");
     // Deployment confirmations are settled on their own card, whose hash pins the target commit.
     if (gate.kind === "self_deploy") return this.out("部署确认请在部署确认卡上点击按钮处理。");
+    if (!this.canOperateWork(userId, channelId, gate.workId)) return this.out("该账号无权决定该确认。");
     const options = gateOptions(gate);
     const selection = option.trim().toLowerCase();
     const selected = /^[1-9]\d*$/.test(selection) ? options[Number(selection) - 1] : options.find(item => optionLabel(item).toLowerCase() === selection);
@@ -370,7 +381,7 @@ export class ControlPlane {
     let replay = false;
     try {
       ({ replay } = await this.store.withWorkLock(gate.workId, async () => {
-        if (!this.canOperateWork(userId, gate.workId)) throw new Error("gate_unauthorized");
+        if (!this.canOperateWork(userId, channelId, gate.workId)) throw new Error("gate_unauthorized");
         const resumeReceiptHash = gate.contextRef && !gate.contextRef.startsWith("receipt:")
           ? this.deps.executor.legacyGateReceiptHash(gate) : undefined;
         const resumeText = this.out(`确认 ${gate.gateId}「${gate.title}」已${decision === "approved" ? "通过" : "被拒绝"}。决定：${label}${note ? `。说明：${clip(note, 500)}` : ""}。`);

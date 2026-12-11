@@ -216,8 +216,9 @@ test("object reconciliation defaults to 900 seconds and validates an explicit in
 test("retired scheduler settings are inert while lifecycle bounds still apply", context => {
   const f = fixture(context);
   const loaded = readNativeConfig(f.path).global;
-  assert.equal(loaded.bucketSeconds, undefined);
-  assert.equal(loaded.bucketSchedule, undefined);
+  assert.equal(Object.hasOwn(loaded, "bucketSeconds"), false);
+  assert.equal(Object.hasOwn(loaded, "bucketSchedule"), false);
+  assert.equal(Object.hasOwn(loaded.discordPresentation, "hourlyThreads"), false);
   assert.equal(loaded.callbackListener, undefined);
   assert.deepEqual(loaded.transaction, { ...f.global.transaction, unclosedTurnGraceSeconds: 60, blockedGraceSeconds: 30,
     errorGraceSeconds: 15, progressTimeoutSeconds: 3600, queueAgingSeconds: 900 });
@@ -339,7 +340,7 @@ test("rejects unknown fields at nested levels in each layer, omitting both field
   const f = fixture(context);
   for (const [path, malformed] of [
     [f.path, { ...f.instance, githubApps: { ...f.instance.githubApps, reviewer: { ghProfile: "grok-bot", [secret]: secret } } }],
-    [f.globalPath, { ...f.global, discordPresentation: { ...f.global.discordPresentation, hourlyThreads: { enabled: false, [secret]: secret } } }],
+    [f.globalPath, { ...f.global, channels: { project: { triggerMode: "all_authorized", [secret]: secret } } }],
     [f.workflowPath, { ...f.workflow, issue: { ...f.workflow.issue, overrides: [{ ...f.workflow.issue.overrides[0], [secret]: secret }] } }],
   ] as const) {
     writeFileSync(path, JSON.stringify(malformed));
