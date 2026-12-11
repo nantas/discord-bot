@@ -209,6 +209,7 @@ export async function openConversationMemory({ statePath, models, model, instruc
     const target = await requireConversation(conversationId, context);
     let afterSeq = await target.commit(async tx => {
       const sync = await tx.doc(BucketSyncDoc, scope, null);
+      const channel = await tx.doc(ChannelWatermarkDoc, channelId, null);
       if (!sync.seeded) {
         const carryover = input.carryoverSummary?.trim();
         const leases = input.activeLeasesSummary?.trim();
@@ -220,7 +221,7 @@ export async function openConversationMemory({ statePath, models, model, instruc
         }
         sync.seeded = true;
       }
-      return sync.syncedHandoffSeq;
+      return Math.max(sync.syncedHandoffSeq, channel.syncedHandoffSeq);
     }, context);
 
     let synced = 0;
@@ -235,16 +236,17 @@ export async function openConversationMemory({ statePath, models, model, instruc
         signal?.throwIfAborted();
         const committed = await target.commit(async tx => {
           const sync = await tx.doc(BucketSyncDoc, scope, null);
-          if (event.handoffSeq <= sync.syncedHandoffSeq) return false;
           const channel = await tx.doc(ChannelWatermarkDoc, channelId, null);
+          const floor = Math.max(sync.syncedHandoffSeq, channel.syncedHandoffSeq);
+          if (event.handoffSeq <= floor) return false;
           // Pi Durable requires all document reads before the transaction's sole admission.
           await target.admit(tx, { type: "write", entry: writeEntry(formatHandoffEventForMemory(event)) });
-          sync.syncedHandoffSeq = event.handoffSeq;
+          sync.syncedHandoffSeq = Math.max(sync.syncedHandoffSeq, event.handoffSeq);
           channel.syncedHandoffSeq = Math.max(channel.syncedHandoffSeq, event.handoffSeq);
           return true;
         }, context);
         if (committed) synced++;
-        afterSeq = event.handoffSeq;
+        afterSeq = Math.max(afterSeq, event.handoffSeq);
       }
     }
   }

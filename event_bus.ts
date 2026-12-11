@@ -390,7 +390,8 @@ export class EventBus {
     const text = (value?: string | null) => value ? redactSecretText(value, this.ports.secrets?.() ?? []) : undefined;
     return { id: stableKey(commentTarget === "pull_request" ? "pr-issue-comment-feed" : "issue-comment-feed", ref.repository.id, number, comment.commentId),
       at: pointer.receivedAt, type: "IssueCommentEvent", action: "created", commentTarget, actor: comment.author.login,
-      number, title: text(state.title), commentBody: text(comment.body), url: comment.url };
+      number, title: text(state.title), commentBody: text(comment.body), url: comment.url,
+      ...(state.kind === "pull_request" && state.headRef ? { ref: state.headRef } : {}) };
   }
 
   private async processEvent(row: InboxRow, pointer: EventPointer, ref: ObjectRef, signal?: AbortSignal): Promise<void> {

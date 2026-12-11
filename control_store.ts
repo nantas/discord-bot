@@ -750,6 +750,31 @@ export class ControlStore {
     return rows.map(row => this.rowToWork(row));
   }
 
+  findWorksMentionedInText(repo: string, text: string): WorkRecord[] {
+    const tokens = [...new Set(text.match(/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/g) ?? [])];
+    if (!tokens.length) return [];
+    const normalizedRepo = this.normalizeRepo(repo);
+    const seen = new Map<string, WorkRecord>();
+    for (let i = 0; i < tokens.length; i += 200) {
+      const batch = tokens.slice(i, i + 200);
+      const rows = this.db.prepare(`SELECT * FROM works WHERE lower(trim(repo)) = ? AND work_id IN (${batch.map(() => "?").join(", ")})
+        ORDER BY CASE WHEN status IN ('running', 'blocked', 'idle_warm', 'hibernated') THEN 0 ELSE 1 END,
+        updated_at DESC, created_at DESC`).all(normalizedRepo, ...batch) as Record<string, unknown>[];
+      for (const row of rows) {
+        const work = this.rowToWork(row);
+        const escaped = work.workId.replaceAll(/[$()*+.?[\\\]^{|}]/g, "\\$&");
+        if (new RegExp(`(^|[^A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])`).test(text)) {
+          seen.set(work.workId, work);
+        }
+      }
+    }
+    const unsettled = new Set<string>(["running", "blocked", "idle_warm", "hibernated"]);
+    return [...seen.values()].sort((a, b) =>
+      Number(unsettled.has(b.status)) - Number(unsettled.has(a.status)) ||
+      b.updatedAt.localeCompare(a.updatedAt) ||
+      b.createdAt.localeCompare(a.createdAt));
+  }
+
   listWorks(filter: { statuses?: readonly LeaseStatus[]; repo?: string; channelId?: string; limit?: number } = {}): WorkRecord[] {
     const clauses: string[] = [];
     const args: (string | number)[] = [];
@@ -919,7 +944,19 @@ export class ControlStore {
         this.setPendingResume(gate.workId, { gateId: gate.gateId, text: input.resumeText,
           receiptHash: gate.contextRef?.startsWith("receipt:") ? gate.contextRef.slice(8) : input.resumeReceiptHash ?? null });
       }
-      return { gate: this.getGate(input.gateId)!, replay: false };
+      const resolvedGate = this.getGate(input.gateId)!;
+      const work = this.selectWork(gate.workId);
+      if (work) {
+        this.appendHandoffEvent({
+          channelId: resolvedGate.channelId,
+          repo: work.repo,
+          workId: work.workId,
+          stepSeq: work.currentStepSeq || null,
+          kind: "gate_decided",
+          payload: { gateId: resolvedGate.gateId, decision: input.decision, option, note: resolvedGate.decisionNote },
+        });
+      }
+      return { gate: resolvedGate, replay: false };
     });
   }
 

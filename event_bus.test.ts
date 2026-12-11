@@ -667,3 +667,17 @@ test("PR broadcast stays pending until Discord accepts it and retries after reop
   assert.deepEqual(attempts, [attempts[0], attempts[0]]);
   assert.deepEqual(readRows(f.database, "SELECT status FROM event_pr_broadcasts"), [{ status: "sent" }]);
 });
+
+test("notice-routed PR issue_comment retains headRef on the emitted announcement", async context => {
+  const f = issueCommentFixture(context, activityReaders(async () => Response.json({
+    id: 1, issue_url: apiIssue, user: outside, body: "PR comment",
+  })));
+  const state = { ...prState, author: outside, headRef: "durable/original-topic" };
+  const busPorts = (f.bus as unknown as { ports: EventBusPorts }).ports;
+  busPorts.readObjectV2 = async () => state;
+  f.events.push(issueComment(1, pr));
+  await f.consume();
+  assert.equal(f.announcements.length, 1);
+  assert.equal(f.announcements[0]?.type, "IssueCommentEvent");
+  assert.equal(f.announcements[0]?.ref, "durable/original-topic");
+});

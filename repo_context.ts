@@ -372,13 +372,15 @@ export async function readRepoAtRef(input: ReadRepoAtRefInput): Promise<ReadRepo
     if (showResult.stdout.includes(0x00)) {
       return { ok: false, error: "binary_file_unsupported" };
     }
-    const { text, truncated } = truncateUtf8Buffer(showResult.stdout, maxBytes);
+    const rawText = showResult.stdout.toString("utf8");
+    const redacted = redactOutbound(rawText, secrets);
+    const { text, truncated } = truncateUtf8Buffer(Buffer.from(redacted, "utf8"), maxBytes);
     return {
       ok: true,
       ref,
       commit,
       mode: "file",
-      output: redactOutbound(text, secrets),
+      output: text,
       truncated,
     };
   }
@@ -424,13 +426,14 @@ export async function readRepoAtRef(input: ReadRepoAtRefInput): Promise<ReadRepo
     } else {
       cappedText = rawText;
     }
-    const byteCapped = truncateUtf8Buffer(Buffer.from(cappedText, "utf8"), maxBytes);
+    const redacted = redactOutbound(cappedText, secrets);
+    const byteCapped = truncateUtf8Buffer(Buffer.from(redacted, "utf8"), maxBytes);
     return {
       ok: true,
       ref,
       commit,
       mode: "grep",
-      output: redactOutbound(byteCapped.text, secrets),
+      output: byteCapped.text,
       truncated: truncated || byteCapped.truncated,
     };
   }
@@ -457,13 +460,15 @@ export async function readRepoAtRef(input: ReadRepoAtRefInput): Promise<ReadRepo
     if (logResult.exitCode !== 0) {
       return { ok: false, error: "git_read_failed" };
     }
-    const { text, truncated } = truncateUtf8Buffer(logResult.stdout, maxBytes);
+    const rawText = logResult.stdout.toString("utf8");
+    const redacted = redactOutbound(rawText, secrets);
+    const { text, truncated } = truncateUtf8Buffer(Buffer.from(redacted, "utf8"), maxBytes);
     return {
       ok: true,
       ref,
       commit,
       mode: "log",
-      output: redactOutbound(text, secrets),
+      output: text,
       truncated,
     };
   }

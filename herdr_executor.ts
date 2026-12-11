@@ -781,10 +781,6 @@ export class HerdrExecutor {
         this.store.updateWork(workId, { taskPath, receiptPath, sessionPath, worktreePath, branchName: branch,
           herdrAddress: bound === "absent" ? null : bound.address });
         if (pending) {
-          const gate = this.store.getGate(pending.gateId);
-          this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, stepSeq: work.consumedStepSeq,
-            kind: "gate_decided", payload: { gateId: pending.gateId, decision: gate?.status, option: gate?.decisionOption,
-              note: gate?.decisionNote, nextStepSeq: stepSeq } });
           this.store.setPendingResume(workId, null);
         }
         this.store.transitionWork(workId, "running");
@@ -1312,14 +1308,16 @@ export class HerdrExecutor {
       if (isTerminalWorkStatus(work.status)) {
         return { outcome: work.status === disposition ? "already_terminal" : "disposition_conflict", status: work.status };
       }
-      this.store.transitionWork(workId, disposition, disposition === "done" ? {} : { errorReason: disposition === "handed_off" ? "forced_handoff" : "stopped" });
-      this.store.supersedeOpenGates(workId);
-      const updated = this.store.getWork(workId)!;
       if (disposition === "handed_off") {
-        this.store.recordFriction({ kind: "forced_handoff", workId, repo: work.repo, summary: "Work handed off to a human operator",
-          details: { herdrAddress: work.herdrAddress, worktreePath: work.worktreePath } });
-        this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
-          payload: { status: disposition, herdr: "preserved", worktreeStatus: null } });
+        const updated = this.store.atomic(() => {
+          this.store.transitionWork(workId, disposition, { errorReason: "forced_handoff" });
+          this.store.supersedeOpenGates(workId);
+          this.store.recordFriction({ kind: "forced_handoff", workId, repo: work.repo, summary: "Work handed off to a human operator",
+            details: { herdrAddress: work.herdrAddress, worktreePath: work.worktreePath } });
+          this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
+            payload: { status: disposition, herdr: "preserved", worktreeStatus: null } });
+          return this.store.getWork(workId)!;
+        });
         await this.notify({ workId, status: "handed_off", summary: updated.summary, reason: "forced_handoff" });
         return { outcome: "committed_terminal", work: updated, herdr: "preserved", worktree: null };
       }
@@ -1340,7 +1338,6 @@ export class HerdrExecutor {
           } else herdr = "unknown";
         } catch { herdr = "unknown"; }
       }
-      if (herdr === "unknown" || herdr === "ownership_mismatch") this.ownershipFriction(work, herdr);
       let worktree: WorktreeCleanupResult | null = null;
       if (work.worktreePath && (herdr === "killed" || herdr === "absent")) {
         const repo = this.deps.policy.current().repos.get(work.repo);
@@ -1355,17 +1352,23 @@ export class HerdrExecutor {
         } catch {
           worktree = { status: "unavailable" };
         }
-        if (worktree.status !== "removed") {
+      }
+      const updated = this.store.atomic(() => {
+        if (herdr === "unknown" || herdr === "ownership_mismatch") this.ownershipFriction(work, herdr);
+        if (worktree && worktree.status !== "removed") {
           this.store.recordFriction({ kind: "watchdog_alert", workId, repo: work.repo, summary: "Worktree could not be removed after stop",
             details: { worktree, herdr } });
-        } else {
+        } else if (worktree?.status === "removed") {
           this.store.updateWork(workId, { worktreePath: null });
         }
-      }
-      this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
-        payload: { status: disposition, herdr, worktreeStatus: worktree?.status ?? null } });
+        this.store.transitionWork(workId, disposition, disposition === "done" ? {} : { errorReason: "stopped" });
+        this.store.supersedeOpenGates(workId);
+        this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
+          payload: { status: disposition, herdr, worktreeStatus: worktree?.status ?? null } });
+        return this.store.getWork(workId)!;
+      });
       await this.notify({ workId, status: disposition, summary: updated.summary, reason: disposition === "done" ? "closed" : "stopped" });
-      return { outcome: "committed_terminal", work: this.store.getWork(workId)!, herdr, worktree };
+      return { outcome: "committed_terminal", work: updated, herdr, worktree };
     });
   }
 }

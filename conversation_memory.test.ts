@@ -261,3 +261,33 @@ test("an older Pi Durable schema is backed up before the upgrade", async context
     await memory.close();
   }
 });
+
+test("replaying an older bucket after a newer bucket consumed an event admits zero duplicates", async context => {
+  const dir = mkdtempSync(join(tmpdir(), "conversation-replay-"));
+  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new ControlStore(dir);
+  context.after(() => store.close());
+  const channelId = "900";
+  store.createWork({ workId: "w1", repo: "owner/repo", channelId, objective: "test" });
+  store.appendHandoffEvent({ channelId, repo: "owner/repo", workId: "w1", kind: "step_completed", payload: { n: 1 } });
+  store.appendHandoffEvent({ channelId, repo: "owner/repo", workId: "w1", kind: "step_completed", payload: { n: 2 } });
+
+  const model = recordingModel();
+  const statePath = join(dir, "control-plane.sqlite3");
+  const memory = await open(statePath, {
+    models: model.models,
+    model: model.model,
+    readHandoffEvents: (ch, afterSeq) => store.listHandoffEventsAfter(ch, afterSeq),
+  });
+  try {
+    await memory.askBucket({ channelId, bucketDate: "2026-01-01", requestId: "r1", requesterId: "u1", text: "day1", signal: AbortSignal.timeout(5_000) });
+    store.appendHandoffEvent({ channelId, repo: "owner/repo", workId: "w1", kind: "step_completed", payload: { n: 3 } });
+    await memory.askBucket({ channelId, bucketDate: "2026-01-02", requestId: "r2", requesterId: "u1", text: "day2", signal: AbortSignal.timeout(5_000) });
+    await memory.askBucket({ channelId, bucketDate: "2026-01-01", requestId: "r3", requesterId: "u1", text: "day1-retry", signal: AbortSignal.timeout(5_000) });
+
+    const copiesOf3 = model.history.flat().filter(entry => entry.includes('"n":3'));
+    assert.equal(copiesOf3.length, 1, "event 3 must be admitted into bucket memory strictly once");
+  } finally {
+    await memory.close();
+  }
+});

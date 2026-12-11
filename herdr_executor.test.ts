@@ -1199,3 +1199,21 @@ for (const agent of [undefined, "pi"]) {
     assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "pending");
   });
 }
+
+test("stop recovers atomically if a prior lease_closed handoff journal write failed", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  const started = await h.executor.start(leaseId);
+  assert.equal(started.outcome, "started");
+
+  h.store.db.exec("CREATE TRIGGER fail_close BEFORE INSERT ON handoff_events BEGIN SELECT RAISE(ABORT, 'close_write_failed'); END");
+  await assert.rejects(h.executor.stop(leaseId, "done"), /close_write_failed/);
+  h.store.db.exec("DROP TRIGGER fail_close");
+
+  assert.notEqual(h.store.getWork(leaseId)?.status, "done", "work must remain non-terminal when lease_closed fails");
+  const retry = await h.executor.stop(leaseId, "done");
+  assert.equal(retry.outcome, "committed_terminal");
+  if (retry.outcome !== "committed_terminal") throw new Error("expected committed_terminal");
+  assert.equal(retry.work.status, "done");
+  assert.equal(h.store.listHandoffEventsAfter(channel).filter(e => e.kind === "lease_closed").length, 1);
+});

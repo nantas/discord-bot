@@ -227,12 +227,26 @@ export class ControlPlane {
       this.store.createWork({ workId, repo: binding.repo, channelId, requesterId, objective: intentRedacted, singleChannelLease: true });
       return this.store.updateWork(workId, { branchName: worktreeBranch(workId) });
     });
-    const turns = this.store.listChannelTurnsAfter(channelId, work.lastProjectedTurnSeq, 200);
+    const allTurns: ReturnType<ControlStore["listChannelTurnsAfter"]> = [];
+    let turnCursor = work.lastProjectedTurnSeq;
+    for (;;) {
+      const page = this.store.listChannelTurnsAfter(channelId, turnCursor, 200);
+      if (!page.length) break;
+      allTurns.push(...page);
+      const nextCursor = page.at(-1)!.turnSeq;
+      if (nextCursor <= turnCursor) break;
+      turnCursor = nextCursor;
+      if (page.length < 200) break;
+    }
+    const maxTurnSeq = allTurns.at(-1)?.turnSeq ?? work.lastProjectedTurnSeq;
+    const repoTurns = allTurns.filter(item => item.repo === work.repo);
+    const omittedCount = Math.max(0, repoTurns.length - 60);
+    const recentTurns = omittedCount > 0 ? repoTurns.slice(-60) : repoTurns;
     const steps = this.store.listWorkSteps(workId).filter(step => step.settledAt !== null).slice(-5);
     const contextMarkdown = redactOutbound([
       "## 此频道的新对话",
-      ...turns.filter(item => item.repo === work.repo)
-        .map(item => `- #${item.turnSeq} 问：${oneLine(item.promptRedacted, 800)} · 答：${oneLine(item.replyRedacted, 800)}`),
+      ...(omittedCount > 0 ? [`（已省略较早的 ${omittedCount} 条对话，保留最近 60 条含最新指令）`] : []),
+      ...recentTurns.map(item => `- #${item.turnSeq} 问：${oneLine(item.promptRedacted, 800)} · 答：${oneLine(item.replyRedacted, 800)}`),
       "## 此租约最近已结算的步骤",
       ...steps.map(step => `- Step ${step.stepSeq} (${step.outcomeStatus}) · ${oneLine(step.intentRedacted, 500)} · ${oneLine(step.summaryRedacted, 1_000)}` +
         (step.artifactsJson ? ` · 产物 ${oneLine(step.artifactsJson, 500)}` : "")),
@@ -243,7 +257,7 @@ export class ControlPlane {
       return this.describe({ ok: false, workId, reusedLease: !!existing, outcome: dispatched.outcome, status: currentWork?.status });
     }
     this.store.atomic(() => {
-      this.store.updateWork(workId, { lastProjectedTurnSeq: Math.max(currentWork?.lastProjectedTurnSeq ?? 0, turns.at(-1)?.turnSeq ?? 0) });
+      this.store.updateWork(workId, { lastProjectedTurnSeq: Math.max(currentWork?.lastProjectedTurnSeq ?? 0, maxTurnSeq) });
       if (turn) {
         this.store.updateBucketTurnReply({ channelId, discordMessageId: turn.discordMessageId, reply: turn.replyRedacted, linkedWorkId: workId });
       }
@@ -427,9 +441,14 @@ export class ControlPlane {
       case "close":
         if (args && args !== "close" && args !== "handoff") return this.out("用法：`/close [handoff]`");
         return this.serializeChannel(actor.channelId, async () => this.out(await this.closeWorkLease(actor, head === "handoff" ? "handed_off" : "done")));
-      case "stop":
+      case "stop": {
+        const bare = !head || head === "handoff";
+        const disposition: CloseWorkDisposition = head === "handoff" || rest[0] === "handoff"
+          ? "handed_off"
+          : bare ? "done" : "stopped";
         return this.serializeChannel(actor.channelId, async () => this.out(await this.closeWorkLease(actor,
-          head === "handoff" || rest[0] === "handoff" ? "handed_off" : "stopped", head === "handoff" ? undefined : head)));
+          disposition, bare ? undefined : head)));
+      }
       case "gate": {
         const gate = head ? store.getGate(head) : undefined;
         const choices = rest.join(" ");
@@ -539,14 +558,8 @@ export class ControlPlane {
           ? this.deps.executor.legacyGateReceiptHash(gate) : undefined;
         const resumeText = this.out(`确认 ${gate.gateId}「${gate.title}」已${decision === "approved" ? "通过" : "被拒绝"}。决定：${label}${note ? `。说明：${clip(note, 500)}` : ""}。`);
         return this.store.atomic(() => {
-          const resolved = this.store.resolveGate({ gateId, decision, decidedBy: userId, note: note || null, expectedPayloadHash: gate.payloadHash,
+          return this.store.resolveGate({ gateId, decision, decidedBy: userId, note: note || null, expectedPayloadHash: gate.payloadHash,
             option: label, resumeText, resumeReceiptHash });
-          if (!resolved.replay) {
-            const work = this.store.getWork(gate.workId)!;
-            this.store.appendHandoffEvent({ channelId: gate.channelId, repo: work.repo, workId: work.workId,
-              stepSeq: work.currentStepSeq || null, kind: "gate_decided", payload: { gateId, decision, option: label, note } });
-          }
-          return resolved;
         });
       }));
     } catch (error) {
@@ -609,7 +622,7 @@ export class ControlPlane {
         .filter(Boolean).join("\n");
       const previous = store.getRuntimeMeta<{ workers: string[]; delivered: string[]; skipped?: string[]; channelId?: string | null; workId?: string }>(key);
       const branch = normalizeBranchRef(event.ref);
-      const mentioned = store.listWorks({ repo, limit: 100 }).filter(work => mentions(text, work.workId));
+      const mentioned = store.findWorksMentionedInText(repo, text);
       const unsettled = new Set<string>(unsettledWorkStatuses);
       const matches = [...new Map([...mentioned, ...(branch ? store.findWorksByBranch(repo, branch) : [])]
         .map(work => [work.workId, work])).values()]
@@ -644,8 +657,7 @@ export class ControlPlane {
         if (!work || !liveWorker(work)) {
           plan.skipped.push(target);
         } else {
-          const result = await (work.currentStepSeq > 0
-            ? this.deps.executor.deliverLiveExternal(workId, external) : this.deps.executor.send(workId, external));
+          const result = await this.deps.executor.deliverLiveExternal(workId, external);
           if (result.outcome === "sent") plan.delivered.push(target);
           else if (result.outcome === "not_found" || result.outcome === "ignored_terminal" ||
             (result.outcome === "failed" && (["lease_not_live", "terminal_not_live", "step_dispatch_required"].includes(result.reason) ||

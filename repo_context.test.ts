@@ -620,3 +620,65 @@ test("readRepoAtRef supports SHA-256 Git repositories", async () => {
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+test("readRepoAtRef redacts before truncating at both 256-byte and 12000-byte boundaries across file, grep, and log", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "repo-context-redact-boundary-"));
+  const repo = join(scratch, "repo");
+  try {
+    initGitRepo(repo);
+    const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+    const marker = "EXAMPLE-SECRET-MARKER";
+    const prodSecret = "synthetic-prod-secret-value";
+
+    // Probe D: 256-byte cap with secret straddling byte 256 in file, grep, and log
+    writeFileSync(join(repo, "small.txt"), `${".".repeat(249)}${marker}\n`, "utf8");
+    // V1: 12000-byte production cap with secret starting at byte 11994 in file and grep
+    writeFileSync(join(repo, "prod.txt"), `${"a".repeat(11994)}${prodSecret}\n`, "utf8");
+    git("add", "small.txt", "prod.txt");
+    git("commit", "-m", `${".".repeat(234)}${marker}`);
+
+    const fileSmall = await readRepoAtRef({
+      repoRoot: repo, baseBranch: "main", trustedRoots: [scratch], mode: "file", target: "small.txt", maxBytes: 256, knownSecrets: [marker],
+    });
+    assert.equal(fileSmall.ok, true);
+    if (fileSmall.ok) {
+      assert.equal(fileSmall.truncated, true);
+      assert.equal(fileSmall.output.includes("EXAMPLE"), false, "256-byte file cap must not leak secret prefix");
+    }
+
+    const fileProd = await readRepoAtRef({
+      repoRoot: repo, baseBranch: "main", trustedRoots: [scratch], mode: "file", target: "prod.txt", maxBytes: 12_000, knownSecrets: [prodSecret],
+    });
+    assert.equal(fileProd.ok, true);
+    if (fileProd.ok) {
+      assert.equal(fileProd.truncated, true);
+      assert.equal(fileProd.output.includes("synthe"), false, "12000-byte file cap must not leak secret prefix");
+    }
+
+    const grepSmall = await readRepoAtRef({
+      repoRoot: repo, baseBranch: "main", trustedRoots: [scratch], mode: "grep", target: "EXAMPLE", maxBytes: 256, knownSecrets: [marker],
+    });
+    assert.equal(grepSmall.ok, true);
+    if (grepSmall.ok) {
+      assert.equal(grepSmall.output.includes("EXAMPLE"), false, "256-byte grep cap must not leak secret prefix");
+    }
+
+    const grepProd = await readRepoAtRef({
+      repoRoot: repo, baseBranch: "main", trustedRoots: [scratch], mode: "grep", target: "synthe", maxBytes: 12_000, knownSecrets: [prodSecret],
+    });
+    assert.equal(grepProd.ok, true);
+    if (grepProd.ok) {
+      assert.equal(grepProd.output.includes("synthe"), false, "12000-byte grep cap must not leak secret prefix");
+    }
+
+    const logSmall = await readRepoAtRef({
+      repoRoot: repo, baseBranch: "main", trustedRoots: [scratch], mode: "log", target: "", maxBytes: 256, knownSecrets: [marker],
+    });
+    assert.equal(logSmall.ok, true);
+    if (logSmall.ok) {
+      assert.equal(logSmall.output.includes("EXAMPLE"), false, "256-byte log cap must not leak secret prefix");
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
