@@ -1217,3 +1217,75 @@ test("stop recovers atomically if a prior lease_closed handoff journal write fai
   assert.equal(retry.work.status, "done");
   assert.equal(h.store.listHandoffEventsAfter(channel).filter(e => e.kind === "lease_closed").length, 1);
 });
+
+test("interrupted stop is protected from pollActive for both stepped and legacy leases and completes on retry", async context => {
+  for (const mode of ["stepped", "legacy"] as const) {
+    const h = await harness(context);
+    h.createWork(leaseId);
+    if (mode === "stepped") {
+      assert.equal((await dispatch(h)).outcome, "sent");
+      writeSession(h);
+    } else {
+      assert.equal((await h.executor.start(leaseId)).outcome, "started");
+    }
+
+    h.store.db.exec("CREATE TRIGGER fail_close BEFORE INSERT ON handoff_events WHEN NEW.kind = 'lease_closed' BEGIN SELECT RAISE(ABORT, 'close_write_failed'); END");
+    await assert.rejects(h.executor.stop(leaseId, "done"), /close_write_failed/);
+    assert.equal(h.store.getWork(leaseId)?.status, "running");
+    assert.equal(h.herdr.terminals.size, 0);
+    assert.ok(h.store.getRuntimeMeta(`lease_close:${leaseId}`), "lease_close marker must persist after failed commit");
+
+    // Watchdog pollActive while close is still interrupted must never transition the lease to failed.
+    const polledBeforeDrop = await h.executor.pollActive();
+    assert.deepEqual(polledBeforeDrop, [{ state: "unknown", workId: leaseId }]);
+    assert.notEqual(h.store.getWork(leaseId)?.status, "failed");
+
+    h.store.db.exec("DROP TRIGGER fail_close");
+    const polledAfterDrop = await h.executor.pollActive();
+    assert.deepEqual(polledAfterDrop, [{ state: "unknown", workId: leaseId }]);
+    assert.notEqual(h.store.getWork(leaseId)?.status, "failed");
+
+    const retry = await h.executor.stop(leaseId, "done");
+    assert.equal(retry.outcome, "committed_terminal");
+    if (retry.outcome !== "committed_terminal") throw new Error("expected committed_terminal");
+    assert.equal(retry.work.status, "done");
+    assert.equal(retry.work.worktreePath, null);
+    assert.equal(h.store.listHandoffEventsAfter(channel).filter(e => e.kind === "lease_closed").length, 1);
+    assert.equal(h.store.getRuntimeMeta(`lease_close:${leaseId}`), undefined, "lease_close marker must be cleared on commit");
+    assert.equal(h.store.listFrictions({ workId: leaseId, kind: "herdr_dead" }).length, 0);
+  }
+});
+
+test("stop retry after worktree removal clears worktreePath with zero watchdog_alert frictions", async context => {
+  const h = await harness(context);
+  const baseInspect = h.wt.inspectCleanliness!;
+  h.wt.inspectCleanliness = async (repoRoot, base, workspace) =>
+    existsSync(workspace) ? baseInspect(repoRoot, base, workspace) : "unavailable";
+
+  h.createWork(leaseId);
+  assert.equal((await dispatch(h)).outcome, "sent");
+  writeSession(h);
+  const worktreePath = h.store.getWork(leaseId)!.worktreePath!;
+  assert.equal(existsSync(worktreePath), true);
+
+  h.store.db.exec("CREATE TRIGGER fail_close BEFORE INSERT ON handoff_events WHEN NEW.kind = 'lease_closed' BEGIN SELECT RAISE(ABORT, 'close_write_failed'); END");
+  await assert.rejects(h.executor.stop(leaseId, "done"), /close_write_failed/);
+  assert.equal(existsSync(worktreePath), false, "first stop removes the worktree directory on disk");
+  assert.equal(h.store.getWork(leaseId)?.worktreePath, worktreePath, "rolled-back DB still retains old worktreePath");
+  assert.deepEqual(h.store.getRuntimeMeta(`lease_close:${leaseId}`), { disposition: "done", worktreeRemoved: true });
+
+  h.store.db.exec("DROP TRIGGER fail_close");
+  const retry = await h.executor.stop(leaseId, "done");
+  assert.equal(retry.outcome, "committed_terminal");
+  if (retry.outcome !== "committed_terminal") throw new Error("expected committed_terminal");
+  assert.deepEqual(retry.worktree, { status: "removed" });
+  assert.equal(retry.work.status, "done");
+  assert.equal(retry.work.worktreePath, null);
+  assert.equal(h.wt.inspected.length, 1, "retry must not re-inspect an already removed worktree");
+  assert.equal(h.wt.cleaned.length, 1, "retry must not re-clean an already removed worktree");
+  assert.equal(h.store.listFrictions({ workId: leaseId, kind: "watchdog_alert" }).length, 0);
+  const closeEvents = h.store.listHandoffEventsAfter(channel).filter(e => e.kind === "lease_closed");
+  assert.equal(closeEvents.length, 1);
+  assert.equal(JSON.parse(closeEvents[0]!.payloadRedacted).worktreeStatus, "removed");
+  assert.equal(h.store.getRuntimeMeta(`lease_close:${leaseId}`), undefined);
+});

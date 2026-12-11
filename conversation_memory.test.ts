@@ -291,3 +291,36 @@ test("replaying an older bucket after a newer bucket consumed an event admits ze
     await memory.close();
   }
 });
+
+test("retrying an older bucket after a newer bucket opens never steals handoff events from the active bucket", async context => {
+  const data = fixture(context);
+  const day2 = { channelId: day1.channelId, bucketDate: "2026-06-03" };
+  const memory = await data.open();
+  try {
+    assert.equal(await memory.syncBucketHandoffs(day1), 0);
+    assert.equal(await memory.syncBucketHandoffs(day2), 0);
+    data.appendThird();
+    assert.equal(await memory.syncBucketHandoffs(day1), 0, "stale bucket sync must admit zero events");
+    assert.equal(await memory.askBucket({ ...askInput, ...day1, requestId: "day1-retry", text: "day1 retry" }), "Fixture response");
+    assert.equal(data.history.at(-1)?.includes(observations[2]), false, "stale bucket retry must not steal the active bucket's event");
+
+    assert.equal(await memory.syncBucketHandoffs(day2), 1, "active bucket must admit the new event");
+    assert.equal(await memory.askBucket({ ...askInput, ...day2, requestId: "day2-ask", text: "day2 ask" }), "Fixture response");
+    assert.equal(data.history.at(-1)?.includes(observations[2]), true, "active bucket model must receive the new event");
+    assert.equal(userEntries(data.statePath).filter(row => row.content === observations[2]).length, 1);
+  } finally {
+    await memory.close();
+  }
+
+  // Verify the active bucket fence persists across restarts.
+  const fourth = data.store.appendHandoffEvent({ channelId: day1.channelId, repo: "fixture/repo",
+    kind: "late_github_event", payload: "重启后的新事件" });
+  assert.ok(fourth.handoffSeq > 0);
+  const reopened = await data.open();
+  try {
+    assert.equal(await reopened.syncBucketHandoffs(day1), 0);
+    assert.equal(await reopened.syncBucketHandoffs(day2), 1);
+  } finally {
+    await reopened.close();
+  }
+});

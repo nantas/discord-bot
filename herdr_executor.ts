@@ -322,6 +322,8 @@ function writePrivateFile(path: string, contents: string): void {
 
 interface LaunchMeta { sendState: "pending" | "unknown" | "sent" }
 const launchKey = (workId: string) => `launch:${workId}`;
+interface LeaseCloseMeta { disposition: CloseWorkDisposition; worktreeRemoved?: boolean }
+const leaseCloseKey = (workId: string) => `lease_close:${workId}`;
 
 /** Reads the last assistant message of a Pi session transcript. Diagnostic only; never a completion signal. */
 export function readLatestAssistantText(sessionPath: string): string | null {
@@ -558,6 +560,7 @@ export class HerdrExecutor {
       const work = this.store.getWork(workId);
       if (!work) throw new Error("work_not_found");
       if (isTerminalWorkStatus(work.status)) return { outcome: "ignored_terminal", status: work.status };
+      if (this.store.getRuntimeMeta(leaseCloseKey(workId))) return { outcome: "unknown", reason: "inventory_unavailable" };
       if (work.currentStepSeq > 0 || work.status === "hibernated") return { outcome: "failed", workId, reason: "step_dispatch_required" };
       return this.startLocked(work, await this.readInventory());
     });
@@ -672,6 +675,7 @@ export class HerdrExecutor {
         work = this.store.getWork(workId)!;
       }
       if (isTerminalWorkStatus(work.status)) return { outcome: "ignored_terminal", status: work.status };
+      if (this.store.getRuntimeMeta(leaseCloseKey(workId))) return { outcome: "busy", workId };
       if (work.status === "blocked" || work.currentStepSeq > work.consumedStepSeq) return { outcome: "busy", workId };
       return this.dispatchStepLocked(work, input);
     });
@@ -682,6 +686,7 @@ export class HerdrExecutor {
       const work = this.store.getWork(workId);
       if (!work) return { outcome: "not_found" };
       if (isTerminalWorkStatus(work.status)) return { outcome: "ignored_terminal", status: work.status };
+      if (this.store.getRuntimeMeta(leaseCloseKey(workId))) return { outcome: "unknown", reason: "inventory_unavailable" };
       const pending = this.store.getPendingResume(workId);
       if (!pending || work.currentStepSeq === 0) return { outcome: "not_found" };
       return this.resumeStepLocked(work, pending);
@@ -845,6 +850,7 @@ export class HerdrExecutor {
       const work = this.store.getWork(workId);
       if (!work) return { outcome: "not_found" };
       if (isTerminalWorkStatus(work.status)) return { outcome: "ignored_terminal", status: work.status };
+      if (this.store.getRuntimeMeta(leaseCloseKey(workId))) return { outcome: "unknown", reason: "inventory_unavailable" };
       const pending = this.store.getPendingResume(workId);
       if (!pending) return { outcome: "not_found" };
       if (work.currentStepSeq > 0) return this.resumeStepLocked(work, pending);
@@ -1022,6 +1028,7 @@ export class HerdrExecutor {
 
   private async reconcileStep(work: WorkRecord): Promise<InspectResult> {
     const { workId } = work;
+    if (this.store.getRuntimeMeta(leaseCloseKey(workId))) return { state: "unknown", workId };
     if (work.status === "blocked") {
       const pending = this.store.getPendingResume(workId);
       if (pending) {
@@ -1083,6 +1090,7 @@ export class HerdrExecutor {
     const workId = work.workId;
     if (isTerminalWorkStatus(work.status)) return { state: "terminal", work };
     if (work.status === "hibernated") return { state: "hibernated", work };
+    if (this.store.getRuntimeMeta(leaseCloseKey(workId))) return { state: "unknown", workId };
     if (work.currentStepSeq > 0) return this.reconcileStep(work);
     const pending = this.store.getPendingResume(workId);
     if (pending) {
@@ -1145,6 +1153,7 @@ export class HerdrExecutor {
       await this.store.withWorkLock(workId, async () => {
         const work = this.store.getWork(workId);
         if (work?.status !== "idle_warm" || !this.expired(work.idleSinceAt, this.deps.idleTtlMs ?? 20 * 60 * 1000)) return;
+        if (this.store.getRuntimeMeta(leaseCloseKey(workId))) return;
         const header = this.sessionHeader(work);
         this.observeSessionId(work, header);
         if (!header) {
@@ -1250,6 +1259,7 @@ export class HerdrExecutor {
         const work = this.store.getWork(workId);
         if (work?.status !== "hibernated" || !work.worktreePath ||
           !this.expired(work.hibernatedAt, this.deps.archiveTtlMs ?? 7 * 24 * 60 * 60 * 1000)) return;
+        if (this.store.getRuntimeMeta(leaseCloseKey(workId))) return;
         const key = `archive_preserved:${workId}`;
         if (this.store.getRuntimeMeta(key) === work.hibernatedAt) return;
         const preserve = (reason: string) => this.store.atomic(() => {
@@ -1308,6 +1318,7 @@ export class HerdrExecutor {
       if (isTerminalWorkStatus(work.status)) {
         return { outcome: work.status === disposition ? "already_terminal" : "disposition_conflict", status: work.status };
       }
+      const closeKey = leaseCloseKey(workId);
       if (disposition === "handed_off") {
         const updated = this.store.atomic(() => {
           this.store.transitionWork(workId, disposition, { errorReason: "forced_handoff" });
@@ -1316,11 +1327,15 @@ export class HerdrExecutor {
             details: { herdrAddress: work.herdrAddress, worktreePath: work.worktreePath } });
           this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
             payload: { status: disposition, herdr: "preserved", worktreeStatus: null } });
+          this.store.clearRuntimeMeta(closeKey);
           return this.store.getWork(workId)!;
         });
         await this.notify({ workId, status: "handed_off", summary: updated.summary, reason: "forced_handoff" });
         return { outcome: "committed_terminal", work: updated, herdr: "preserved", worktree: null };
       }
+      const pendingClose = this.store.getRuntimeMeta<LeaseCloseMeta>(closeKey);
+      const worktreeAlreadyRemoved = pendingClose?.worktreeRemoved === true;
+      this.store.setRuntimeMeta(closeKey, { disposition, worktreeRemoved: worktreeAlreadyRemoved } satisfies LeaseCloseMeta);
       const bound = this.findTerminal(await this.readInventory(), work);
       let herdr: HerdrStopOutcome;
       if (typeof bound === "string") {
@@ -1339,7 +1354,9 @@ export class HerdrExecutor {
         } catch { herdr = "unknown"; }
       }
       let worktree: WorktreeCleanupResult | null = null;
-      if (work.worktreePath && (herdr === "killed" || herdr === "absent")) {
+      if (work.worktreePath && worktreeAlreadyRemoved) {
+        worktree = { status: "removed" };
+      } else if (work.worktreePath && (herdr === "killed" || herdr === "absent")) {
         const repo = this.deps.policy.current().repos.get(work.repo);
         try {
           const port = this.port();
@@ -1351,6 +1368,9 @@ export class HerdrExecutor {
             : cleanliness === "unavailable" ? { status: "unavailable", reason: cleanliness } : { status: "blocked", reason: cleanliness };
         } catch {
           worktree = { status: "unavailable" };
+        }
+        if (worktree.status === "removed") {
+          this.store.setRuntimeMeta(closeKey, { disposition, worktreeRemoved: true } satisfies LeaseCloseMeta);
         }
       }
       const updated = this.store.atomic(() => {
@@ -1365,6 +1385,7 @@ export class HerdrExecutor {
         this.store.supersedeOpenGates(workId);
         this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
           payload: { status: disposition, herdr, worktreeStatus: worktree?.status ?? null } });
+        this.store.clearRuntimeMeta(closeKey);
         return this.store.getWork(workId)!;
       });
       await this.notify({ workId, status: disposition, summary: updated.summary, reason: disposition === "done" ? "closed" : "stopped" });

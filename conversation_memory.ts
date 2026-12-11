@@ -80,9 +80,9 @@ const BucketSyncDoc = defineDocFamily<{ conversationId: ConversationId | null; s
   initial: () => ({ conversationId: null, syncedHandoffSeq: 0, seeded: false }), checkpointWhen: () => true,
 });
 
-const ChannelWatermarkDoc = defineDocFamily<{ syncedHandoffSeq: number }, null>({
+const ChannelWatermarkDoc = defineDocFamily<{ syncedHandoffSeq: number; activeBucketDate: string | null }, null>({
   kind: "control-plane.channel-watermark", version: 1, scope: "session", family: true,
-  initial: () => ({ syncedHandoffSeq: 0 }), checkpointWhen: () => true,
+  initial: () => ({ syncedHandoffSeq: 0, activeBucketDate: null }), checkpointWhen: () => true,
 });
 
 export type DurableSqliteBackupResult = { backedUp: boolean; backupPath?: string; existingVersion?: number };
@@ -196,8 +196,12 @@ export async function openConversationMemory({ statePath, models, model, instruc
     const scope = `bucket:${channelId}:${bucketDate}`;
     const conversationId = await root.commit(async tx => {
       const sync = await tx.doc(BucketSyncDoc, scope, null);
+      const channel = await tx.doc(ChannelWatermarkDoc, channelId, null);
+      const activeDate = channel.activeBucketDate ?? null;
+      if (activeDate === null || bucketDate > activeDate) {
+        channel.activeBucketDate = bucketDate;
+      }
       if (sync.conversationId === null) {
-        const channel = await tx.doc(ChannelWatermarkDoc, channelId, null);
         const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
         await configure(tx, created.id, configuration());
         sync.conversationId = created.id;
@@ -207,7 +211,7 @@ export async function openConversationMemory({ statePath, models, model, instruc
       return sync.conversationId;
     }, context);
     const target = await requireConversation(conversationId, context);
-    let afterSeq = await target.commit(async tx => {
+    let { afterSeq, stale } = await target.commit(async tx => {
       const sync = await tx.doc(BucketSyncDoc, scope, null);
       const channel = await tx.doc(ChannelWatermarkDoc, channelId, null);
       if (!sync.seeded) {
@@ -221,8 +225,13 @@ export async function openConversationMemory({ statePath, models, model, instruc
         }
         sync.seeded = true;
       }
-      return Math.max(sync.syncedHandoffSeq, channel.syncedHandoffSeq);
+      const activeDate = channel.activeBucketDate ?? null;
+      return {
+        afterSeq: Math.max(sync.syncedHandoffSeq, channel.syncedHandoffSeq),
+        stale: activeDate !== null && bucketDate < activeDate,
+      };
     }, context);
+    if (stale) return { target, synced: 0 };
 
     let synced = 0;
     // The ledger may return a bounded page. Advance from the last committed event on each read.
@@ -234,18 +243,21 @@ export async function openConversationMemory({ statePath, models, model, instruc
       if (!events.length) return { target, synced };
       for (const event of events) {
         signal?.throwIfAborted();
-        const committed = await target.commit(async tx => {
+        const outcome = await target.commit(async tx => {
           const sync = await tx.doc(BucketSyncDoc, scope, null);
           const channel = await tx.doc(ChannelWatermarkDoc, channelId, null);
+          const activeDate = channel.activeBucketDate ?? null;
+          if (activeDate !== null && bucketDate < activeDate) return "stale" as const;
           const floor = Math.max(sync.syncedHandoffSeq, channel.syncedHandoffSeq);
-          if (event.handoffSeq <= floor) return false;
+          if (event.handoffSeq <= floor) return "skipped" as const;
           // Pi Durable requires all document reads before the transaction's sole admission.
           await target.admit(tx, { type: "write", entry: writeEntry(formatHandoffEventForMemory(event)) });
           sync.syncedHandoffSeq = Math.max(sync.syncedHandoffSeq, event.handoffSeq);
           channel.syncedHandoffSeq = Math.max(channel.syncedHandoffSeq, event.handoffSeq);
-          return true;
+          return "committed" as const;
         }, context);
-        if (committed) synced++;
+        if (outcome === "stale") return { target, synced };
+        if (outcome === "committed") synced++;
         afterSeq = Math.max(afterSeq, event.handoffSeq);
       }
     }

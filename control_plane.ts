@@ -240,13 +240,10 @@ export class ControlPlane {
     }
     const maxTurnSeq = allTurns.at(-1)?.turnSeq ?? work.lastProjectedTurnSeq;
     const repoTurns = allTurns.filter(item => item.repo === work.repo);
-    const omittedCount = Math.max(0, repoTurns.length - 60);
-    const recentTurns = omittedCount > 0 ? repoTurns.slice(-60) : repoTurns;
     const steps = this.store.listWorkSteps(workId).filter(step => step.settledAt !== null).slice(-5);
     const contextMarkdown = redactOutbound([
       "## 此频道的新对话",
-      ...(omittedCount > 0 ? [`（已省略较早的 ${omittedCount} 条对话，保留最近 60 条含最新指令）`] : []),
-      ...recentTurns.map(item => `- #${item.turnSeq} 问：${oneLine(item.promptRedacted, 800)} · 答：${oneLine(item.replyRedacted, 800)}`),
+      ...repoTurns.map(item => `- #${item.turnSeq} 问：${oneLine(item.promptRedacted, 800)} · 答：${oneLine(item.replyRedacted, 800)}`),
       "## 此租约最近已结算的步骤",
       ...steps.map(step => `- Step ${step.stepSeq} (${step.outcomeStatus}) · ${oneLine(step.intentRedacted, 500)} · ${oneLine(step.summaryRedacted, 1_000)}` +
         (step.artifactsJson ? ` · 产物 ${oneLine(step.artifactsJson, 500)}` : "")),

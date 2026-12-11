@@ -836,7 +836,7 @@ test("late workId mention routes to originating channel even after 100 newer wor
   assert.equal(f.store.listHandoffEventsAfter("903", 0).at(-1)?.workId, "w_topic");
 });
 
-test("dispatch_work_step paginates past 200 unprojected turns and preserves the newest turn", async context => {
+test("dispatch_work_step paginates past 200 unprojected turns and preserves all turns", async context => {
   const f = fixture(context);
   const { bucket } = f.store.ensureActiveBucket({ channelId: "900", repo: repo.repository, bucketDate: "2026-01-01" });
   for (let i = 1; i <= 201; i++) {
@@ -846,7 +846,23 @@ test("dispatch_work_step paginates past 200 unprojected turns and preserves the 
   }
   const dispatched = JSON.parse(await f.runTool("dispatch_work_step", { intent: "execute" }));
   assert.equal(dispatched.ok, true);
+  assert.ok(f.calls.steps[0]?.contextMarkdown.includes("turn-1"), "earliest turn 1 must be preserved in contextMarkdown");
   assert.ok(f.calls.steps[0]?.contextMarkdown.includes("turn-201"), "newest turn 201 must be included in contextMarkdown");
-  assert.ok(f.calls.steps[0]?.contextMarkdown.includes("已省略较早的 141 条对话"));
   assert.equal(f.store.getWork(dispatched.workId)?.lastProjectedTurnSeq, 201);
+});
+
+test("dispatch_work_step retains all 61 unprojected turns without dropping early requirements", async context => {
+  const f = fixture(context);
+  const { bucket } = f.store.ensureActiveBucket({ channelId: "900", repo: repo.repository, bucketDate: "2026-01-01" });
+  for (let i = 1; i <= 61; i++) {
+    f.store.recordBucketTurn({
+      bucketId: bucket.bucketId, channelId: "900", repo: repo.repository, discordMessageId: `req_${i}`, actorId: approver,
+      prompt: i === 1 ? "Keep the CSV export" : `note ${i}`,
+    });
+  }
+  const dispatched = JSON.parse(await f.runTool("dispatch_work_step", { intent: "implement these requirements" }));
+  assert.equal(dispatched.ok, true);
+  assert.ok(f.calls.steps[0]?.contextMarkdown.includes("Keep the CSV export"), "turn 1 requirement must be included");
+  assert.ok(f.calls.steps[0]?.contextMarkdown.includes("note 61"), "turn 61 note must be included");
+  assert.equal(f.store.getWork(dispatched.workId)?.lastProjectedTurnSeq, 61);
 });
