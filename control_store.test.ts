@@ -737,3 +737,120 @@ test("sleepable stepped lease lifecycle, single unsettled lease guard, immutable
   assert.deepEqual(control.listHandoffEventsAfter("ch-lease", h1.handoffSeq).map(e => e.handoffSeq), [h2.handoffSeq]);
 });
 
+test("rework regressions: atomic terminal guard, tenant check, monotonic rollover, carryover default, contiguous steps, hibernated_at replay, NUL sanitize, FK rollback", context => {
+  // 1. Atomic terminal guard: concurrent second connection committing done cannot be overwritten by hibernated
+  let clock = Date.parse("2026-12-11T05:00:00.000Z");
+  const root = mkdtempSync(join(tmpdir(), "control-store-rework-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const c1 = new ControlStore(root, { now: () => clock, knownSecrets: () => [secret] });
+  context.after(() => c1.close());
+  const c2 = new ControlStore(root, { now: () => clock, knownSecrets: () => [secret] });
+  context.after(() => c2.close());
+
+  c1.createChannelLease({ workId: "w-race", repo: "owner/repo", channelId: "ch-race", objective: "Race test", piSessionId: "pi-race" });
+  const done = c2.transitionWork("w-race", "done", { summary: "Finished on c2" });
+  assert.equal(done.changed, true);
+  const lateHibernate = c1.transitionWork("w-race", "hibernated");
+  assert.equal(lateHibernate.changed, false);
+  assert.equal(lateHibernate.work.status, "done");
+  assert.equal(c1.getWork("w-race")?.status, "done");
+
+  // 2. Preserve hibernated_at on replay, clear on wake
+  c1.createChannelLease({ workId: "w-hib-replay", repo: "owner/repo", channelId: "ch-hib", objective: "Hib replay" });
+  const hFirst = c1.transitionWork("w-hib-replay", "hibernated").work;
+  const firstHibAt = hFirst.hibernatedAt;
+  assert.ok(firstHibAt);
+  clock += 30_000;
+  const hReplay = c1.transitionWork("w-hib-replay", "hibernated").work;
+  assert.equal(hReplay.hibernatedAt, firstHibAt);
+  const hWoke = c1.transitionWork("w-hib-replay", "running").work;
+  assert.equal(hWoke.hibernatedAt, null);
+
+  // 3. Tenant validation in recordBucketTurn
+  const bA = c1.ensureActiveBucket({ channelId: "ch-a", repo: "owner/repo-a", bucketDate: "2026-01-03" }).bucket;
+  assert.throws(() => c1.recordBucketTurn({
+    bucketId: bA.bucketId, channelId: "ch-a", repo: "owner/repo-b", discordMessageId: "m-bad-repo", actorId: "u1", prompt: "leak",
+  }), /bucket_tenant_mismatch/);
+  assert.throws(() => c1.recordBucketTurn({
+    bucketId: bA.bucketId, channelId: "ch-other", repo: "owner/repo-a", discordMessageId: "m-bad-ch", actorId: "u1", prompt: "leak",
+  }), /bucket_tenant_mismatch/);
+  assert.throws(() => c1.recordBucketTurn({
+    bucketId: "bkt_missing", channelId: "ch-a", repo: "owner/repo-a", discordMessageId: "m-missing", actorId: "u1", prompt: "leak",
+  }), /bucket_not_found/);
+  assert.deepEqual(c1.searchBucketHistory({ channelId: "ch-a", repo: "owner/repo-b", scope: "repo", query: "leak" }), []);
+
+  // 4. Monotonic date rollover & carryover inheritance in ensureActiveBucket
+  assert.throws(() => c1.ensureActiveBucket({ channelId: "ch-a", repo: "owner/repo-a", bucketDate: "bad-date" }), /invalid_bucket_date/);
+  const skewed = c1.ensureActiveBucket({ channelId: "ch-a", repo: "owner/repo-a", bucketDate: "2026-01-02" });
+  assert.equal(skewed.rolledOver, false);
+  assert.equal(skewed.bucket.bucketDate, "2026-01-03");
+  const sameAfterSkew = c1.ensureActiveBucket({ channelId: "ch-a", repo: "owner/repo-a", bucketDate: "2026-01-03" });
+  assert.equal(sameAfterSkew.rolledOver, false);
+  assert.equal(sameAfterSkew.bucket.bucketId, bA.bucketId);
+
+  // carryoverSummary undefined defaults to redacted closingSummary; explicit null stays null
+  const rDefault = c1.ensureActiveBucket({
+    channelId: "ch-a",
+    repo: "owner/repo-a",
+    bucketDate: "2026-01-04",
+    closingSummaryBuilder: () => ({ closingSummary: `Default carry ${secret}` }),
+  });
+  assert.equal(rDefault.rolledOver, true);
+  assert.equal(rDefault.closedBucket?.closingSummary, "Default carry [REDACTED]");
+  assert.equal(rDefault.bucket.carryoverSummary, "Default carry [REDACTED]");
+
+  const rExplicitNull = c1.ensureActiveBucket({
+    channelId: "ch-a",
+    repo: "owner/repo-a",
+    bucketDate: "2026-01-05",
+    closingSummaryBuilder: () => ({ closingSummary: "Closed cleanly", carryoverSummary: null }),
+  });
+  assert.equal(rExplicitNull.rolledOver, true);
+  assert.equal(rExplicitNull.closedBucket?.closingSummary, "Closed cleanly");
+  assert.equal(rExplicitNull.bucket.carryoverSummary, null);
+
+  // 5. Contiguous consumed_step_seq in settleWorkStep
+  c1.createChannelLease({ workId: "w-steps", repo: "owner/repo", channelId: "ch-steps", objective: "Step order" });
+  c1.createWorkStep({ workId: "w-steps", stepSeq: 1, intent: "Step 1", contextPath: "/tmp/c1", receiptPath: "/tmp/r1" });
+  c1.createWorkStep({ workId: "w-steps", stepSeq: 2, intent: "Step 2", contextPath: "/tmp/c2", receiptPath: "/tmp/r2" });
+  c1.settleWorkStep({ workId: "w-steps", stepSeq: 2, outcomeStatus: "completed", summary: "S2 done" });
+  assert.equal(c1.getWork("w-steps")?.consumedStepSeq, 0);
+  c1.settleWorkStep({ workId: "w-steps", stepSeq: 1, outcomeStatus: "completed", summary: "S1 done" });
+  assert.equal(c1.getWork("w-steps")?.consumedStepSeq, 2);
+
+  // 6. NUL & control char sanitization in escapeFts5Query
+  assert.equal(escapeFts5Query("a\u0000b\u0007c"), '"a" "b" "c"');
+  assert.doesNotThrow(() => c1.searchBucketHistory({ channelId: "ch-a", repo: "owner/repo-a", scope: "channel", query: "a\u0000b" }));
+
+  // 7. upgradeWorksTableIfNeeded rolls back on invalid FK row before commit
+  const badFkDir = mkdtempSync(join(tmpdir(), "control-store-badfk-"));
+  context.after(() => rmSync(badFkDir, { recursive: true, force: true }));
+  {
+    using rawDb = new DatabaseSync(join(badFkDir, "events.sqlite3"));
+    rawDb.exec(`
+      PRAGMA foreign_keys = OFF;
+      CREATE TABLE works (
+        work_id TEXT PRIMARY KEY, repo TEXT NOT NULL, channel_id TEXT NOT NULL, thread_id TEXT, requester_id TEXT,
+        objective TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('running', 'blocked', 'done', 'stopped', 'handed_off', 'failed')),
+        herdr_address TEXT, worktree_path TEXT, branch_name TEXT, task_path TEXT, receipt_path TEXT, session_path TEXT,
+        summary TEXT, error_reason TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT
+      ) STRICT;
+      CREATE TABLE gates (
+        gate_id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES works(work_id), channel_id TEXT NOT NULL, message_id TEXT,
+        kind TEXT NOT NULL, title TEXT NOT NULL, redacted_payload TEXT NOT NULL, payload_hash TEXT NOT NULL, context_ref TEXT,
+        status TEXT NOT NULL CHECK (status IN ('open', 'approved', 'rejected', 'expired', 'superseded')),
+        decided_by TEXT, decision_note TEXT, expires_at TEXT, created_at TEXT NOT NULL, decided_at TEXT,
+        options_json TEXT, decision_option TEXT
+      ) STRICT;
+      INSERT INTO works VALUES ('w-ok', 'o/r', '1', NULL, NULL, 'ok', 'running', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL);
+      INSERT INTO gates VALUES ('g-orphan', 'w-missing', '1', NULL, 'approval', 'Orphan', '{}', 'h', NULL, 'open', NULL, NULL, NULL, '2026-01-01T00:00:00Z', NULL, NULL, NULL);
+    `);
+  }
+  assert.throws(() => new ControlStore(badFkDir), /foreign_key_check_failed/);
+  // Verify rollback left the original pre-#132 works table intact (not half-migrated)
+  {
+    using verifyDb = new DatabaseSync(join(badFkDir, "events.sqlite3"));
+    const cols = new Set(verifyDb.prepare("PRAGMA table_info(works)").all().map(r => String(r.name)));
+    assert.equal(cols.has("pi_session_id"), false);
+  }
+});

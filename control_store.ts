@@ -211,7 +211,8 @@ export function computeBucketDate(epochMs: number, cutoffHourLocal = 4, timeZone
 
 /** Escapes user-supplied FTS5 query strings into space-joined double-quoted literal phrases. */
 export function escapeFts5Query(raw: string): string {
-  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  const sanitized = raw.replace(/[\u0000-\u001f\u007f]/g, " ");
+  const tokens = sanitized.trim().split(/\s+/).filter(Boolean);
   return tokens.map(token => `"${token.replaceAll('"', '""')}"`).join(" ");
 }
 
@@ -403,12 +404,12 @@ export class ControlStore {
           FROM "works_pre_132";
           DROP TABLE "works_pre_132";
         `);
+        const fkErrors = this.db.prepare("PRAGMA foreign_key_check").all();
+        if (fkErrors.length) throw new Error("foreign_key_check_failed");
       });
     } finally {
       this.db.exec("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;");
     }
-    const fkErrors = this.db.prepare("PRAGMA foreign_key_check").all();
-    if (fkErrors.length) throw new Error("foreign_key_check_failed");
   }
 
   /** Idempotent: safe on an empty directory, a populated v1/v2 database, or a second open of either. */
@@ -706,6 +707,11 @@ export class ControlStore {
     return row && this.rowToWork(row);
   }
 
+  /**
+   * Legacy compatibility entry point for pre-#134 callers and multi-work test fixtures.
+   * New coding leases must use `createChannelLease()` (or pass `singleChannelLease: true`)
+   * to enforce at most one unsettled non-deploy lease per channel.
+   */
   createWork(input: { workId: string; repo: string; channelId: string; threadId?: string | null; requesterId?: string | null; objective: string; piSessionId?: string | null; singleChannelLease?: boolean }): WorkRecord {
     if (!workIdPattern.test(input.workId)) throw new Error("invalid_work_id");
     return this.atomic(() => {
@@ -782,31 +788,34 @@ export class ControlStore {
 
   /** Terminal states are irreversible: a late transition returns the existing record unchanged. */
   transitionWork(workId: string, status: LeaseStatus, patch: { summary?: string | null; errorReason?: string | null; piSessionId?: string | null; currentStepSeq?: number; consumedStepSeq?: number; lastProjectedTurnSeq?: number } = {}): { work: WorkRecord; changed: boolean } {
-    const existing = this.selectWork(workId);
-    if (!existing) throw new Error("work_not_found");
-    if (isTerminalWorkStatus(existing.status)) return { work: existing, changed: false };
-    const now = this.timestamp();
-    const terminal = isTerminalWorkStatus(status);
-    const secrets = this.knownSecrets();
-    const summary = patch.summary == null ? null : redactOutbound(patch.summary, secrets);
-    const hasErrorReason = typeof patch.errorReason === "string";
-    const errorReason = hasErrorReason ? redactOutbound(patch.errorReason!, secrets) : null;
-    const idleSinceAt = status === "idle_warm"
-      ? (existing.idleSinceAt ?? now)
-      : status === "running" ? null : existing.idleSinceAt;
-    const hibernatedAt = status === "hibernated"
-      ? now
-      : status === "running" ? null : existing.hibernatedAt;
-    const piSessionId = patch.piSessionId !== undefined ? patch.piSessionId : existing.piSessionId;
-    const currentStepSeq = patch.currentStepSeq ?? existing.currentStepSeq;
-    const consumedStepSeq = patch.consumedStepSeq ?? existing.consumedStepSeq;
-    const lastProjectedTurnSeq = patch.lastProjectedTurnSeq ?? existing.lastProjectedTurnSeq;
-    this.db.prepare(`UPDATE works SET status = ?, summary = coalesce(?, summary), error_reason = CASE WHEN ? THEN ? ELSE error_reason END,
-      pi_session_id = ?, current_step_seq = ?, consumed_step_seq = ?, last_projected_turn_seq = ?,
-      idle_since_at = ?, hibernated_at = ?, updated_at = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END WHERE work_id = ?`)
-      .run(status, summary, hasErrorReason ? 1 : 0, errorReason, piSessionId, currentStepSeq, consumedStepSeq, lastProjectedTurnSeq,
-        idleSinceAt, hibernatedAt, now, terminal ? 1 : 0, now, workId);
-    return { work: this.selectWork(workId)!, changed: true };
+    return this.atomic(() => {
+      const existing = this.selectWork(workId);
+      if (!existing) throw new Error("work_not_found");
+      if (isTerminalWorkStatus(existing.status)) return { work: existing, changed: false };
+      const now = this.timestamp();
+      const terminal = isTerminalWorkStatus(status);
+      const secrets = this.knownSecrets();
+      const summary = patch.summary == null ? null : redactOutbound(patch.summary, secrets);
+      const hasErrorReason = typeof patch.errorReason === "string";
+      const errorReason = hasErrorReason ? redactOutbound(patch.errorReason!, secrets) : null;
+      const idleSinceAt = status === "idle_warm"
+        ? (existing.idleSinceAt ?? now)
+        : status === "running" ? null : existing.idleSinceAt;
+      const hibernatedAt = status === "hibernated"
+        ? (existing.hibernatedAt ?? now)
+        : status === "running" ? null : existing.hibernatedAt;
+      const piSessionId = patch.piSessionId !== undefined ? patch.piSessionId : existing.piSessionId;
+      const currentStepSeq = patch.currentStepSeq ?? existing.currentStepSeq;
+      const consumedStepSeq = patch.consumedStepSeq ?? existing.consumedStepSeq;
+      const lastProjectedTurnSeq = patch.lastProjectedTurnSeq ?? existing.lastProjectedTurnSeq;
+      const result = this.db.prepare(`UPDATE works SET status = ?, summary = coalesce(?, summary), error_reason = CASE WHEN ? THEN ? ELSE error_reason END,
+        pi_session_id = ?, current_step_seq = ?, consumed_step_seq = ?, last_projected_turn_seq = ?,
+        idle_since_at = ?, hibernated_at = ?, updated_at = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END
+        WHERE work_id = ? AND status NOT IN ('done', 'stopped', 'handed_off', 'failed')`)
+        .run(status, summary, hasErrorReason ? 1 : 0, errorReason, piSessionId, currentStepSeq, consumedStepSeq, lastProjectedTurnSeq,
+          idleSinceAt, hibernatedAt, now, terminal ? 1 : 0, now, workId);
+      return { work: this.selectWork(workId)!, changed: Number(result.changes) > 0 };
+    });
   }
 
   // ----- gates -----
@@ -1112,10 +1121,11 @@ export class ControlStore {
     bucketDate: string;
     closingSummaryBuilder?: (closingBucket: ChannelBucketRecord) => { closingSummary: string; carryoverSummary?: string | null } | string;
   }): { bucket: ChannelBucketRecord; rolledOver: boolean; closedBucket?: ChannelBucketRecord } {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(input.bucketDate)) throw new Error("invalid_bucket_date");
     return this.atomic(() => {
       const repo = this.normalizeRepo(input.repo);
       const existing = this.getActiveBucket(input.channelId);
-      if (existing && existing.bucketDate === input.bucketDate) {
+      if (existing && input.bucketDate <= existing.bucketDate) {
         return { bucket: existing, rolledOver: false };
       }
       const secrets = this.knownSecrets();
@@ -1132,7 +1142,11 @@ export class ControlStore {
           carryoverSummary = closingSummary;
         } else if (built) {
           closingSummary = redactOutbound(built.closingSummary, secrets);
-          carryoverSummary = built.carryoverSummary == null ? null : redactOutbound(built.carryoverSummary, secrets);
+          carryoverSummary = built.carryoverSummary === undefined
+            ? closingSummary
+            : built.carryoverSummary === null
+              ? null
+              : redactOutbound(built.carryoverSummary, secrets);
         }
         this.db.prepare("UPDATE channel_buckets SET status = 'closed', closing_summary = ?, closed_at = ? WHERE bucket_id = ? AND status = 'active'")
           .run(closingSummary, now, existing.bucketId);
@@ -1163,9 +1177,15 @@ export class ControlStore {
     linkedWorkId?: string | null;
   }): BucketTurnRecord {
     return this.atomic(() => {
+      const bucket = this.db.prepare("SELECT channel_id, repo FROM channel_buckets WHERE bucket_id = ?")
+        .get(input.bucketId) as { channel_id: string; repo: string | null } | undefined;
+      if (!bucket) throw new Error("bucket_not_found");
+      const repo = this.normalizeRepo(input.repo);
+      if (input.channelId !== bucket.channel_id || repo !== bucket.repo) {
+        throw new Error("bucket_tenant_mismatch");
+      }
       const secrets = this.knownSecrets();
       const now = this.timestamp();
-      const repo = this.normalizeRepo(input.repo);
       const promptRedacted = redactOutbound(input.prompt, secrets);
       const replyRedacted = input.reply == null ? null : redactOutbound(input.reply, secrets);
       const info = this.db.prepare(`INSERT INTO bucket_turns
@@ -1341,8 +1361,17 @@ export class ControlStore {
         SET delivery_state = ?, outcome_status = ?, summary_redacted = ?, artifacts_json = ?, settled_at = ?
         WHERE work_id = ? AND step_seq = ? AND settled_at IS NULL`)
         .run(deliveryState, input.outcomeStatus, summaryRedacted, artifactsJson, now, input.workId, input.stepSeq);
-      this.db.prepare("UPDATE works SET consumed_step_seq = MAX(consumed_step_seq, ?), updated_at = ? WHERE work_id = ?")
-        .run(input.stepSeq, now, input.workId);
+      const workRow = this.db.prepare("SELECT consumed_step_seq FROM works WHERE work_id = ?")
+        .get(input.workId) as { consumed_step_seq: number };
+      let consumed = Number(workRow.consumed_step_seq ?? 0);
+      while (true) {
+        const nextStep = this.db.prepare("SELECT delivery_state FROM work_steps WHERE work_id = ? AND step_seq = ?")
+          .get(input.workId, consumed + 1) as { delivery_state: string } | undefined;
+        if (nextStep?.delivery_state !== "settled") break;
+        consumed += 1;
+      }
+      this.db.prepare("UPDATE works SET consumed_step_seq = ?, updated_at = ? WHERE work_id = ?")
+        .run(consumed, now, input.workId);
       return { step: this.getWorkStep(input.workId, input.stepSeq)!, settled: true };
     });
   }
