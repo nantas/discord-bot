@@ -73,7 +73,7 @@ test("gateway readiness tracks shard status and reconnect events", () => {
   const client = Object.assign(emitter, { isReady: () => true, ws: { shards: new Map([[0, shard]]) } }) as unknown as Client;
   const shutdown = new AbortController();
   const calls: string[] = [];
-  const ready = trackDiscordReadiness(client, shutdown.signal, { recordError: () => calls.push("error"), recordSuccess: () => calls.push("success") });
+  const ready = trackDiscordReadiness(client, shutdown.signal, { recordError: () => calls.push("error"), recordSuccess: () => calls.push("success"), markDiscordReady: () => calls.push("ready") });
   assert.equal(ready(), false);
   emitter.emit(Events.ClientReady);
   assert.equal(ready(), true);
@@ -88,7 +88,7 @@ test("gateway readiness tracks shard status and reconnect events", () => {
   assert.equal(ready(), false);
   emitter.emit(Events.ShardReady);
   assert.equal(ready(), true);
-  assert.deepEqual(calls, ["success", "error", "success", "error", "success"]);
+  assert.deepEqual(calls, ["success", "ready", "error", "success", "ready", "error", "success", "ready"]);
   shutdown.abort();
   assert.equal(ready(), false);
 });
@@ -107,6 +107,30 @@ test("startup grace suppresses only Discord readiness, and ends after first read
   assert.deepEqual(await immediate.checkOnce([], []), []);
   ready = false;
   assert.equal((await immediate.checkOnce([], []))[0]?.kind, "discord_not_ready");
+});
+
+test("the grace clock starts when the watchdog starts, not when it is constructed", async () => {
+  let now = Date.parse("2026-03-01T00:00:00.000Z");
+  const shutdown = new AbortController();
+  const watchdog = new Watchdog({ ...quiet, now: () => now, discordReady: () => false, discordStartupGraceMs: 60_000, intervalMs: 5 });
+  now += 5 * 60_000; // a slow database migration before start() must not consume the grace window
+  const ticks: Anomaly[][] = [];
+  watchdog.start(shutdown.signal, async () => { ticks.push(await watchdog.checkOnce([], [])); });
+  now += 1;
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(ticks[0], [], "within the grace window from start(), discord_not_ready stays quiet");
+  now += 60_000;
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.ok(ticks.some(t => t.some(a => a.kind === "discord_not_ready")), "after start() + grace, it fires");
+  shutdown.abort();
+  await watchdog.stop();
+});
+
+test("a ready-then-disconnected client inside the grace window raises discord_not_ready immediately", async () => {
+  const now = Date.parse("2026-03-01T00:00:00.000Z");
+  const watchdog = new Watchdog({ ...quiet, now: () => now, discordReady: () => false, discordStartupGraceMs: 60_000 });
+  watchdog.markDiscordReady(); // ClientReady fired, then ShardDisconnect before the next tick
+  assert.deepEqual((await watchdog.checkOnce([], [])).map(a => a.kind), ["discord_not_ready"]);
 });
 
 test("consecutive errors are flagged only at the threshold and reset by a success", async () => {

@@ -85,10 +85,10 @@ type ControlRuntimeOptions = Pick<Parameters<typeof openConversationMemory>[0], 
 };
 
 /** Track gateway transitions separately because Client.isReady() can remain true during reconnects. */
-export function trackDiscordReadiness(discord: Client, signal: AbortSignal, errors: Pick<Watchdog, "recordError" | "recordSuccess">) {
+export function trackDiscordReadiness(discord: Client, signal: AbortSignal, errors: Pick<Watchdog, "recordError" | "recordSuccess" | "markDiscordReady">) {
   let connected = false;
   const disconnected = () => { connected = false; errors.recordError("Discord 网关"); };
-  const ready = () => { connected = true; errors.recordSuccess("Discord 网关"); };
+  const ready = () => { connected = true; errors.recordSuccess("Discord 网关"); errors.markDiscordReady(); };
   discord.on(Events.ShardDisconnect, disconnected);
   discord.on(Events.ShardReconnecting, disconnected);
   discord.on(Events.ClientReady, ready);

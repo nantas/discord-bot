@@ -56,7 +56,8 @@ export class Watchdog {
   private readonly intervalMs: number;
   private readonly repeatMs: number;
   private readonly discordStartupGraceMs: number;
-  private readonly startedAt: number;
+  /** The grace clock begins when the Watchdog starts running, not when it is constructed. */
+  private discordGraceStartedAt: number | undefined;
   private discordSeenReady = false;
   private readonly relayStallMs: number;
   private readonly workStallMs: number;
@@ -67,7 +68,6 @@ export class Watchdog {
   constructor(deps: WatchdogDeps) {
     this.deps = deps;
     this.now = deps.now ?? Date.now;
-    this.startedAt = this.now();
     this.discordStartupGraceMs = deps.discordStartupGraceMs ?? 60_000;
     ({ errorThreshold: this.errorThreshold = defaults.errorThreshold, intervalMs: this.intervalMs = defaults.intervalMs,
       repeatMs: this.repeatMs = defaults.repeatMs, relayStallMs: this.relayStallMs = defaults.relayStallMs,
@@ -78,13 +78,17 @@ export class Watchdog {
   recordError(source: string) { this.errors.set(source, (this.errors.get(source) ?? 0) + 1); }
   recordSuccess(source: string) { this.errors.delete(source); }
 
+  /** Ends the startup grace immediately, so a ready-then-disconnected client is never suppressed. */
+  markDiscordReady() { this.discordSeenReady = true; }
+
   /** One observation pass. Returns every anomaly it found, including ones `report` later suppresses as repeats. */
   async checkOnce(works: readonly WatchedWork[], effects: readonly WatchedEffect[]): Promise<Anomaly[]> {
     const now = this.now();
+    this.discordGraceStartedAt ??= now;
     const anomalies: Anomaly[] = [];
     if (this.deps.discordReady()) {
       this.discordSeenReady = true;
-    } else if (this.discordSeenReady || now - this.startedAt >= this.discordStartupGraceMs) {
+    } else if (this.discordSeenReady || now - this.discordGraceStartedAt >= this.discordStartupGraceMs) {
       anomalies.push({ kind: "discord_not_ready", key: "discord_not_ready", friction: "watchdog_alert", summary: "Discord 客户端未就绪" });
     }
     const cursor = this.deps.relayCursor();
@@ -153,6 +157,7 @@ export class Watchdog {
 
   /** Runs `tick` on an independent timer until `signal` aborts. A failing tick never stops the loop. */
   start(signal: AbortSignal, tick: () => Promise<unknown>): void {
+    this.discordGraceStartedAt ??= this.now();
     this.running ??= (async () => {
       while (!signal.aborted) {
         try {
