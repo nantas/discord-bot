@@ -102,7 +102,7 @@ async function fixture(context: TestContext) {
   let executor: HerdrExecutor;
   let tick: Awaited<ReturnType<typeof openControlRuntime>>["tick"];
   let health: Awaited<ReturnType<typeof startHealthServer>> | undefined;
-  const faults = { inventory: false, sendWorker: false, sendDiscord: false, discordReady: true,
+  const faults = { inventory: false, sendWorker: false, sendDiscord: false, discordReady: true, relayDown: false, ackDown: false,
     onWorkerSend: undefined as ((text: string) => void) | undefined };
   let clock = epoch;
   const now = () => clock;
@@ -215,7 +215,9 @@ async function fixture(context: TestContext) {
   const relay = createRelayTransport(policy.current().relay.baseUrl, "fixture", "vertical-relay-secret", async (input, options) => {
     const url = new URL(String(input));
     assert.equal(new Headers(options?.headers).get("x-relay-consumer"), "fixture");
+    if (faults.relayDown) return new Response(null, { status: 503 });
     if (url.pathname === "/v1/ack") {
+      if (faults.ackDown) return new Response(null, { status: 503 });
       const sequence = JSON.parse(String(options?.body)).sequence;
       acks.push(sequence);
       return Response.json({ acknowledged: sequence });
@@ -264,8 +266,8 @@ async function fixture(context: TestContext) {
     return JSON.parse(stdout);
   }
   return { get store() { return store; }, get executor() { return executor; }, get plane() { return plane; }, policy, messages, sent, terminals, commands, cleared,
-    acks, httpRequests, advance(ms: number) { clock += ms; }, set limited(value: typeof limited) { limited = value; }, policyPath: registryPath,
-    model, faults, observe: (note: string) => memory.observe(channel, note), baseUrl, repoRoot, worktreesRoot, tick: () => tick(), command, start, comment, consume, receipt, cli,
+    acks, httpRequests, faults, advance(ms: number) { clock += ms; }, set limited(value: typeof limited) { limited = value; }, policyPath: registryPath,
+    model, observe: (note: string) => memory.observe(channel, note), baseUrl, repoRoot, worktreesRoot, tick: () => tick(), command, start, comment, consume, receipt, cli,
     async restart() { await memory.close(); bus.close(); store.close(); await open(); },
     addDesign() {
       writeJson(join(instance, "workflows", "design.json"), workflow(designName, designRoot, "design", "notice"));
@@ -421,7 +423,10 @@ test("vertical D: Watchdog redacts and deduplicates alerts and GitHub 403/429 de
   const work = await f.start("Observe stalled work");
   f.store.recordEffect({ effectId: "fixture-unknown", workId: work.workId, kind: `fixture ${sensitive}` });
   f.store.markEffectUnknown("fixture-unknown");
+  // A successful idle pull keeps Relay contact fresh, like the production event loop would.
+  await f.consume();
   f.advance(61 * 60_000);
+  await f.consume();
   assert.deepEqual((await f.tick()).map(item => item.kind).sort(), ["unknown_effect", "work_timeout"]);
   assert.deepEqual(await f.tick(), []);
   assert.deepEqual(f.store.listFrictions().map(item => item.kind).sort(), ["unknown_effect", "work_timeout"]);
@@ -543,6 +548,7 @@ test("vertical: passive observations preserve in-flight operator identity and ag
 
 test("vertical: readiness and runtime operation errors recover after Discord and Herdr reconnect", { timeout: 15_000 }, async context => {
   const f = await fixture(context);
+  await f.tick(); // Observe initial readiness before simulating a runtime disconnect.
   f.faults.discordReady = false;
   f.faults.inventory = true;
   for (let attempt = 0; attempt < 3; attempt++) await f.plane.inspect();
@@ -601,4 +607,50 @@ test("vertical: a new blocked receipt supersedes an unconfirmed old resume after
   assert.equal(second?.title, "Second gate");
   assert.equal(f.store.getGate(first!.gateId)?.status, "approved");
   assert.equal(f.sent.length, 2, "the stale first decision was not sent to the second gate");
+});
+
+test("vertical: watchdog relay_stalled stays quiet on an idle relay and fires only on genuine stalls", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  const relayStalled = () => f.store.listFrictions({ kind: "relay_stalled" });
+
+  // Idle relay: events were consumed and fully acknowledged, then hours pass with no new GitHub events.
+  f.comment(repoName, 1, "idle fixture comment");
+  await f.consume();
+  assert.deepEqual(JSON.parse(f.store.getLatestCursor("fixture")!.cursorValue), { persisted: 1, acknowledged: 1 });
+  // Hours pass, but the production loop keeps polling Relay even when idle; each successful pull refreshes contact.
+  for (let step = 0; step < 24; step++) {
+    f.advance(15 * 60_000);
+    await f.consume();
+    await f.tick();
+  }
+  assert.equal(relayStalled().length, 0, "an acknowledged cursor idling past relayStallMs is not a stall");
+
+  // Genuine stall: Relay stops responding entirely.
+  f.faults.relayDown = true;
+  f.advance(30 * 60_000);
+  await f.consume().catch(() => undefined);
+  await f.tick();
+  f.faults.relayDown = false;
+  assert.equal(relayStalled().length, 1);
+  assert.match(relayStalled()[0]!.summary, /Relay 长时间无成功通信|Relay 游标长时间未确认/);
+  // Relay recovers; a successful poll refreshes contact and clears the previous anomaly.
+  await f.consume();
+  await f.tick();
+
+  // Genuine stall: persist a real event while the ACK endpoint fails, then retry it successfully.
+  f.faults.ackDown = true;
+  f.comment(repoName, 2, "acked-later fixture comment");
+  await assert.rejects(f.consume(), /relay_http_503/);
+  assert.deepEqual(JSON.parse(f.store.getRelayCursor("fixture")!.cursorValue), { persisted: 2, acknowledged: 1 });
+  f.advance(16 * 60_000);
+  await f.tick();
+  const backlog = relayStalled().find(row => row.summary === "Relay 游标长时间未确认");
+  assert.ok(backlog);
+  const details = JSON.parse(backlog.detailsJson!) as { persisted: number; acknowledged: number };
+  assert.equal(details.persisted, 2);
+  assert.equal(details.acknowledged, 1);
+  f.faults.ackDown = false;
+  await f.consume();
+  assert.deepEqual(JSON.parse(f.store.getRelayCursor("fixture")!.cursorValue), { persisted: 2, acknowledged: 2 });
+  assert.equal((await f.tick()).filter(a => a.kind === "relay_stalled").length, 0);
 });

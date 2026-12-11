@@ -20,7 +20,9 @@ export interface WatchedEffect { effectId: string; workId: string; kind: string 
 
 export interface WatchdogDeps {
   now?: () => number;
-  relayCursor: () => { consumerId: string; receivedAt: string } | undefined;
+  relayCursor: () => { consumerId: string; receivedAt: string; persisted?: number; acknowledged?: number } | undefined;
+  /** Epoch ms of the last successful Relay poll/ACK (or Relay loop start); a finite value enables contact-stall detection. */
+  relayLastContactAt?: () => number | undefined;
   discordReady: () => boolean;
   hcExec: (args: readonly string[]) => Promise<string>;
   /** A source must report this many consecutive errors before it is flagged. */
@@ -28,6 +30,7 @@ export interface WatchdogDeps {
   intervalMs?: number;
   /** The same anomaly is recorded and alerted at most this often. */
   repeatMs?: number;
+  discordStartupGraceMs?: number;
   relayStallMs?: number;
   workStallMs?: number;
 }
@@ -52,6 +55,10 @@ export class Watchdog {
   private readonly errorThreshold: number;
   private readonly intervalMs: number;
   private readonly repeatMs: number;
+  private readonly discordStartupGraceMs: number;
+  /** The grace clock begins when the Watchdog starts running, not when it is constructed. */
+  private discordGraceStartedAt: number | undefined;
+  private discordSeenReady = false;
   private readonly relayStallMs: number;
   private readonly workStallMs: number;
   private readonly seen = new Map<string, number>();
@@ -61,6 +68,7 @@ export class Watchdog {
   constructor(deps: WatchdogDeps) {
     this.deps = deps;
     this.now = deps.now ?? Date.now;
+    this.discordStartupGraceMs = deps.discordStartupGraceMs ?? 60_000;
     ({ errorThreshold: this.errorThreshold = defaults.errorThreshold, intervalMs: this.intervalMs = defaults.intervalMs,
       repeatMs: this.repeatMs = defaults.repeatMs, relayStallMs: this.relayStallMs = defaults.relayStallMs,
       workStallMs: this.workStallMs = defaults.workStallMs } = deps);
@@ -70,17 +78,34 @@ export class Watchdog {
   recordError(source: string) { this.errors.set(source, (this.errors.get(source) ?? 0) + 1); }
   recordSuccess(source: string) { this.errors.delete(source); }
 
+  /** Ends the startup grace immediately, so a ready-then-disconnected client is never suppressed. */
+  markDiscordReady() { this.discordSeenReady = true; }
+
   /** One observation pass. Returns every anomaly it found, including ones `report` later suppresses as repeats. */
   async checkOnce(works: readonly WatchedWork[], effects: readonly WatchedEffect[]): Promise<Anomaly[]> {
     const now = this.now();
+    this.discordGraceStartedAt ??= now;
     const anomalies: Anomaly[] = [];
-    if (!this.deps.discordReady()) {
+    if (this.deps.discordReady()) {
+      this.discordSeenReady = true;
+    } else if (this.discordSeenReady || now - this.discordGraceStartedAt >= this.discordStartupGraceMs) {
       anomalies.push({ kind: "discord_not_ready", key: "discord_not_ready", friction: "watchdog_alert", summary: "Discord 客户端未就绪" });
     }
     const cursor = this.deps.relayCursor();
-    if (cursor && now - Date.parse(cursor.receivedAt) > this.relayStallMs) {
-      anomalies.push({ kind: "relay_stalled", key: "relay_stalled", friction: "relay_stalled", summary: "Relay 游标长时间未前进",
-        details: { consumerId: cursor.consumerId, lastReceivedAt: cursor.receivedAt } });
+    const receivedAt = cursor ? Date.parse(cursor.receivedAt) : NaN;
+    const unackedBacklog = !!cursor && Number.isFinite(receivedAt) && Number.isFinite(cursor.persisted) && Number.isFinite(cursor.acknowledged)
+      && cursor.persisted! > cursor.acknowledged! && now - receivedAt > this.relayStallMs;
+    const lastContact = this.deps.relayLastContactAt?.();
+    const contactStalled = Number.isFinite(lastContact) && now - lastContact! > this.relayStallMs;
+    // An idle repository legitimately leaves an old cursor with nothing to acknowledge; only a genuine
+    // unacknowledged backlog or a lack of successful Relay contact is a stall.
+    if (unackedBacklog || contactStalled) {
+      const [summary, details] = unackedBacklog
+        ? ["Relay 游标长时间未确认", { consumerId: cursor!.consumerId, persisted: cursor!.persisted, acknowledged: cursor!.acknowledged, lastReceivedAt: cursor!.receivedAt }]
+        : ["Relay 长时间无成功通信", { ...(cursor ? { consumerId: cursor.consumerId } : {}), lastContactAt: new Date(lastContact!).toISOString() }];
+      anomalies.push({ kind: "relay_stalled", key: "relay_stalled", friction: "relay_stalled", summary,
+        details: unackedBacklog && contactStalled
+          ? { ...details, lastContactAt: new Date(lastContact!).toISOString() } : details });
     }
     let inventory: LocalInventoryResult = "unknown";
     if (works.length) {
@@ -132,6 +157,7 @@ export class Watchdog {
 
   /** Runs `tick` on an independent timer until `signal` aborts. A failing tick never stops the loop. */
   start(signal: AbortSignal, tick: () => Promise<unknown>): void {
+    this.discordGraceStartedAt ??= this.now();
     this.running ??= (async () => {
       while (!signal.aborted) {
         try {

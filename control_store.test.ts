@@ -255,6 +255,18 @@ test("openGate redacts before persisting, hashes the redacted form and resolveGa
   assert.throws(() => expiring.updateGateMessage("missing-gate", "msg-3"), /gate_not_found/);
 });
 
+test("relay cursor lookup prefers its authoritative row over newer legacy and GitHub rows", context => {
+  const { control } = store(context);
+  const record = (deliveryId: string, cursorValue: string) => control.recordEventCursor({ consumerId: "github-events", deliveryId, source: "fixture", eventType: "fixture", cursorValue });
+  record("legacy:event_cursor", "legacy");
+  assert.equal(control.getRelayCursor("github-events")?.cursorValue, "legacy");
+  record("relay:cursor", "relay");
+  record("legacy:event_cursor", "new legacy");
+  record("github:latest", "unrelated");
+  assert.equal(control.getRelayCursor("github-events")?.cursorValue, "relay");
+  assert.equal(control.getRelayCursor("missing"), undefined);
+});
+
 test("effects, cursors, frictions and runtime meta round-trip with redaction", context => {
   const { control } = store(context);
   control.createWork({ workId: "w-1", repo: "owner/repo", channelId: "1", objective: "x" });

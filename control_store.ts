@@ -698,6 +698,10 @@ export class ControlStore {
     return row && this.rowToCursor(row);
   }
 
+  getRelayCursor(consumerId: string): EventCursor | undefined {
+    return this.getEventCursor(consumerId, "relay:cursor") ?? this.getEventCursor(consumerId, "legacy:event_cursor");
+  }
+
   /** Latest recorded cursor for a consumer; numeric cursors compare numerically, otherwise by receipt time. */
   getLatestCursor(consumerId: string, repo?: string): EventCursor | undefined {
     const rows = (repo === undefined

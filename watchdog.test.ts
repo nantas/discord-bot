@@ -1,3 +1,6 @@
+import { EventEmitter } from "node:events";
+import { Client, Events, Status } from "discord.js";
+import { trackDiscordReadiness } from "./discord_bot.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,7 +26,7 @@ test("one pass reports each anomaly kind from read-only state", async () => {
   const now = Date.parse("2026-03-01T00:00:00.000Z");
   const checks: string[] = [];
   const watchdog = new Watchdog({ ...quiet, now: () => now, relayStallMs: 1_000, workStallMs: hour,
-    relayCursor: () => ({ consumerId: "unit", receivedAt: new Date(now - 2_000).toISOString() }), discordReady: () => false,
+    relayCursor: () => ({ consumerId: "unit", receivedAt: new Date(now - 2_000).toISOString(), persisted: 5, acknowledged: 2 }), discordReady: () => false, discordStartupGraceMs: 0,
     hcExec: async args => { checks.push(args.join(" ")); return "not json"; } });
   const s = state([work("w_stalled", 2 * hour, now), work("w_fresh", 60_000, now)], [{ effectId: "e1", workId: "w_fresh", kind: "herdr_work_start" }]);
   const found = await watchdog.checkOnce(s.watched.listActiveWorks(), s.watched.listUnknownEffects());
@@ -32,6 +35,102 @@ test("one pass reports each anomaly kind from read-only state", async () => {
   assert.equal(found.find(anomaly => anomaly.kind === "work_timeout")!.details?.workId, "w_stalled");
   const clean = await new Watchdog({ ...quiet, now: () => now }).checkOnce([], []);
   assert.deepEqual(clean, []);
+});
+
+test("an idle relay with an acknowledged cursor and fresh contact never raises relay_stalled, even after hours", async () => {
+  const now = Date.parse("2026-03-01T00:00:00.000Z");
+  const watchdog = new Watchdog({ ...quiet, now: () => now, relayStallMs: 15 * 60_000,
+    relayCursor: () => ({ consumerId: "unit", receivedAt: new Date(now - 6 * hour).toISOString(), persisted: 9, acknowledged: 9 }),
+    relayLastContactAt: () => now });
+  const found = await watchdog.checkOnce([], []);
+  assert.deepEqual(found, [], "an idle repository with an acknowledged cursor is not a stall");
+});
+
+test("relay_stalled is raised for an unacknowledged backlog and for stalled relay contact", async () => {
+  const now = Date.parse("2026-03-01T00:00:00.000Z");
+  const backlog = await new Watchdog({ ...quiet, now: () => now, relayStallMs: 15 * 60_000,
+    relayCursor: () => ({ consumerId: "unit", receivedAt: new Date(now - 30 * 60_000).toISOString(), persisted: 9, acknowledged: 7 }),
+    relayLastContactAt: () => now }).checkOnce([], []);
+  assert.deepEqual(backlog.map(anomaly => anomaly.summary), ["Relay 游标长时间未确认"]);
+  assert.deepEqual(backlog[0]!.details, { consumerId: "unit", persisted: 9, acknowledged: 7, lastReceivedAt: new Date(now - 30 * 60_000).toISOString() });
+
+  const contact = await new Watchdog({ ...quiet, now: () => now, relayStallMs: 15 * 60_000,
+    relayCursor: () => ({ consumerId: "unit", receivedAt: new Date(now - 30 * 60_000).toISOString(), persisted: 9, acknowledged: 9 }),
+    relayLastContactAt: () => now - 30 * 60_000 }).checkOnce([], []);
+  assert.deepEqual(contact.map(anomaly => anomaly.summary), ["Relay 长时间无成功通信"]);
+  assert.deepEqual(contact[0]!.details, { consumerId: "unit", lastContactAt: new Date(now - 30 * 60_000).toISOString() });
+
+  const both = await new Watchdog({ ...quiet, now: () => now, relayStallMs: 15 * 60_000,
+    relayCursor: () => ({ consumerId: "unit", receivedAt: new Date(now - 30 * 60_000).toISOString(), persisted: 9, acknowledged: 7 }),
+    relayLastContactAt: () => now - 30 * 60_000 }).checkOnce([], []);
+  assert.equal(both.length, 1, "one relay_stalled anomaly per pass, preferring the more specific unacked-backlog reason");
+  assert.equal(both[0]!.summary, "Relay 游标长时间未确认");
+});
+
+test("gateway readiness tracks shard status and reconnect events", () => {
+  const emitter = new EventEmitter();
+  const shard = { status: Status.Ready };
+  const client = Object.assign(emitter, { isReady: () => true, ws: { shards: new Map([[0, shard]]) } }) as unknown as Client;
+  const shutdown = new AbortController();
+  const calls: string[] = [];
+  const ready = trackDiscordReadiness(client, shutdown.signal, { recordError: () => calls.push("error"), recordSuccess: () => calls.push("success"), markDiscordReady: () => calls.push("ready") });
+  assert.equal(ready(), false);
+  emitter.emit(Events.ClientReady);
+  assert.equal(ready(), true);
+  shard.status = Status.Connecting;
+  assert.equal(ready(), false);
+  shard.status = Status.Ready;
+  emitter.emit(Events.ShardReconnecting);
+  assert.equal(ready(), false);
+  emitter.emit(Events.ShardResume);
+  assert.equal(ready(), true);
+  emitter.emit(Events.ShardDisconnect);
+  assert.equal(ready(), false);
+  emitter.emit(Events.ShardReady);
+  assert.equal(ready(), true);
+  assert.deepEqual(calls, ["success", "ready", "error", "success", "ready", "error", "success", "ready"]);
+  shutdown.abort();
+  assert.equal(ready(), false);
+});
+
+test("startup grace suppresses only Discord readiness, and ends after first ready", async () => {
+  let now = Date.parse("2026-03-01T00:00:00.000Z");
+  let ready = false;
+  const watchdog = new Watchdog({ ...quiet, now: () => now, discordReady: () => ready, discordStartupGraceMs: 60_000, workStallMs: 1_000 });
+  const works = [work("stalled", 2_000, now)];
+  const effects = [{ effectId: "unknown", workId: "stalled", kind: "fixture" }];
+  assert.deepEqual((await watchdog.checkOnce(works, effects)).map(a => a.kind).sort(), ["unknown_effect", "work_timeout"]);
+  now += 60_000;
+  assert.ok((await watchdog.checkOnce([], [])).some(a => a.kind === "discord_not_ready"));
+  const immediate = new Watchdog({ ...quiet, now: () => now, discordReady: () => ready });
+  ready = true;
+  assert.deepEqual(await immediate.checkOnce([], []), []);
+  ready = false;
+  assert.equal((await immediate.checkOnce([], []))[0]?.kind, "discord_not_ready");
+});
+
+test("the grace clock starts when the watchdog starts, not when it is constructed", async () => {
+  let now = Date.parse("2026-03-01T00:00:00.000Z");
+  const shutdown = new AbortController();
+  const watchdog = new Watchdog({ ...quiet, now: () => now, discordReady: () => false, discordStartupGraceMs: 60_000, intervalMs: 5 });
+  now += 5 * 60_000; // a slow database migration before start() must not consume the grace window
+  const ticks: Anomaly[][] = [];
+  watchdog.start(shutdown.signal, async () => { ticks.push(await watchdog.checkOnce([], [])); });
+  now += 1;
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(ticks[0], [], "within the grace window from start(), discord_not_ready stays quiet");
+  now += 60_000;
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.ok(ticks.some(t => t.some(a => a.kind === "discord_not_ready")), "after start() + grace, it fires");
+  shutdown.abort();
+  await watchdog.stop();
+});
+
+test("a ready-then-disconnected client inside the grace window raises discord_not_ready immediately", async () => {
+  const now = Date.parse("2026-03-01T00:00:00.000Z");
+  const watchdog = new Watchdog({ ...quiet, now: () => now, discordReady: () => false, discordStartupGraceMs: 60_000 });
+  watchdog.markDiscordReady(); // ClientReady fired, then ShardDisconnect before the next tick
+  assert.deepEqual((await watchdog.checkOnce([], [])).map(a => a.kind), ["discord_not_ready"]);
 });
 
 test("consecutive errors are flagged only at the threshold and reset by a success", async () => {
@@ -51,12 +150,18 @@ test("frictions and alerts are recorded once per anomaly and repeat interval, an
   let now = Date.parse("2026-03-01T00:00:00.000Z");
   const alerts: string[] = [];
   const watchdog = new Watchdog({ ...quiet, now: () => now, repeatMs: 1_000, relayStallMs: 0,
-    relayCursor: () => ({ consumerId: "unit", receivedAt: new Date(now - 5_000).toISOString() }) });
+    relayCursor: () => ({ consumerId: "unit", receivedAt: new Date(now - 5_000).toISOString(), persisted: 3, acknowledged: 2 }),
+    relayLastContactAt: () => now - 5_000 });
   const s = state([work("w_stalled", 2 * hour, now)]);
   const raised = await watchdog.reportOnce(base, s.watched, async content => { alerts.push(content); });
   assert.deepEqual(raised.map(anomaly => anomaly.kind), ["relay_stalled", "work_timeout"]);
   assert.deepEqual(s.frictions.map(friction => friction.kind), ["relay_stalled", "work_timeout"]);
-  assert.match(alerts[0]!, /^\*\*控制面巡检\*\*：Relay 游标长时间未前进\n\{"consumerId":"unit","lastReceivedAt":".*"\}$/);
+  const repeatAlert = JSON.parse(alerts[0]!.split("\n")[1]!) as { consumerId: string; persisted: number; acknowledged: number; lastReceivedAt: string; lastContactAt: string };
+  assert.equal(repeatAlert.consumerId, "unit");
+  assert.equal(repeatAlert.persisted, 3);
+  assert.equal(repeatAlert.acknowledged, 2);
+  assert.ok(repeatAlert.lastReceivedAt);
+  assert.ok(repeatAlert.lastContactAt);
   assert.deepEqual(await watchdog.reportOnce(base, s.watched, async content => { alerts.push(content); }), [], "nothing new inside the repeat interval");
   now += 999;
   assert.deepEqual(await watchdog.reportOnce(base, s.watched), [], "still inside the repeat interval");
@@ -69,11 +174,12 @@ test("frictions and alerts are recorded once per anomaly and repeat interval, an
 });
 
 test("alerts are redacted and a failing alert sink never breaks the pass", async () => {
-  const watchdog = new Watchdog({ ...quiet, relayStallMs: 0, relayCursor: () => ({ consumerId: "unit", receivedAt: "2020-01-01T00:00:00.000Z" }) });
+  const watchdog = new Watchdog({ ...quiet, relayStallMs: 0, relayCursor: () => ({ consumerId: "unit", receivedAt: "2020-01-01T00:00:00.000Z", persisted: 1, acknowledged: 0 }) });
   const alerts: string[] = [];
   await watchdog.reportOnce(base, state([]).watched, async content => { alerts.push(content); throw new Error("discord down"); });
-  assert.deepEqual(alerts, ["**控制面巡检**：Relay 游标长时间未前进\n{\"consumerId\":\"unit\",\"lastReceivedAt\":\"2020-01-01T00:00:00.000Z\"}"]);
-  const leaked = await new Watchdog({ ...quiet, relayStallMs: 0, relayCursor: () => ({ consumerId: "watchdog-secret-value", receivedAt: "2020-01-01T00:00:00.000Z" }) })
+  assert.equal(alerts[0]!.split("\n")[0], "**控制面巡检**：Relay 游标长时间未确认");
+  assert.deepEqual(JSON.parse(alerts[0]!.split("\n")[1]!), { consumerId: "unit", persisted: 1, acknowledged: 0, lastReceivedAt: "2020-01-01T00:00:00.000Z" });
+  const leaked = await new Watchdog({ ...quiet, relayStallMs: 0, relayCursor: () => ({ consumerId: "watchdog-secret-value", receivedAt: "2020-01-01T00:00:00.000Z", persisted: 1, acknowledged: 0 }) })
     .reportOnce(base, state([]).watched, async content => { alerts.push(content); });
   assert.equal(leaked.length, 1);
   assert.ok(!alerts.at(-1)!.includes("watchdog-secret-value"));

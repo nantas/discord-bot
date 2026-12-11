@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { Client, Events, GatewayIntentBits, Routes, type ButtonInteraction, type ChatInputCommandInteraction } from "discord.js";
+import { Client, Events, GatewayIntentBits, Routes, Status, type ButtonInteraction, type ChatInputCommandInteraction } from "discord.js";
 import { configureControlModels } from "./bot_models.ts";
 import { logReady } from "./bot_ready.ts";
 import { exitAfterCleanup } from "./bot_shutdown.ts";
@@ -84,12 +84,34 @@ type ControlRuntimeOptions = Pick<Parameters<typeof openConversationMemory>[0], 
   report: (message: string, error?: unknown) => void;
 };
 
+/** Track gateway transitions separately because Client.isReady() can remain true during reconnects. */
+export function trackDiscordReadiness(discord: Client, signal: AbortSignal, errors: Pick<Watchdog, "recordError" | "recordSuccess" | "markDiscordReady">) {
+  let connected = false;
+  const disconnected = () => { connected = false; errors.recordError("Discord 网关"); };
+  const ready = () => { connected = true; errors.recordSuccess("Discord 网关"); errors.markDiscordReady(); };
+  discord.on(Events.ShardDisconnect, disconnected);
+  discord.on(Events.ShardReconnecting, disconnected);
+  discord.on(Events.ClientReady, ready);
+  discord.on(Events.ShardResume, ready);
+  discord.on(Events.ShardReady, ready);
+  return () => discord.isReady() && !signal.aborted && connected &&
+    (discord.ws.shards.size === 0 || [...discord.ws.shards.values()].every(shard => shard.status === Status.Ready));
+}
+
 /** Production wiring with injectable process and network boundaries. */
 export async function openControlRuntime({ store, policy, port, github, isSelfAuthor, relay, hcExec, worktrees, shutdown,
   snapshot, discordReady, selfDeploy, model, models, instructions, now = Date.now, report }: ControlRuntimeOptions) {
   const stateDir = policy.current().stateDir;
   const secrets = () => policy.knownSecrets();
-  const watchdog = new Watchdog({ relayCursor: () => store.getLatestCursor(relay.consumerId), discordReady, hcExec, now });
+  let lastRelayContactAt: number | undefined;
+  const watchdog = new Watchdog({ relayCursor: () => {
+    const cursor = store.getRelayCursor(relay.consumerId);
+    if (!cursor) return undefined;
+    const value = (() => { try { return JSON.parse(cursor.cursorValue) as unknown; } catch { return undefined; } })();
+    const persisted = typeof value === "object" && value !== null && typeof (value as { persisted?: unknown }).persisted === "number" ? (value as { persisted: number }).persisted : undefined;
+    const acknowledged = typeof value === "object" && value !== null && typeof (value as { acknowledged?: unknown }).acknowledged === "number" ? (value as { acknowledged: number }).acknowledged : undefined;
+    return { consumerId: cursor.consumerId, receivedAt: cursor.receivedAt, persisted, acknowledged };
+  }, relayLastContactAt: () => lastRelayContactAt, discordReady, hcExec, now });
   const track = async <T>(source: string, operation: () => Promise<T>, failed: (result: T) => boolean = () => false) => {
     try {
       const result = await operation();
@@ -104,8 +126,9 @@ export async function openControlRuntime({ store, policy, port, github, isSelfAu
   const discordPort: ControlDiscordPort = { ...port, send: (...args) => track("Discord 投递", () => port.send(...args)) };
   const runHerdr: typeof hcExec = args => track(`Herdr ${args[0]}`, () => hcExec(args));
   const requestGitHub: typeof github = (input, init) => track("GitHub HTTP", () => github(input, init), response => response.status >= 500 || response.status === 429);
-  const eventTransport: RelayTransport = { ...relay, pull: (...args) => track("Relay 拉取", () => relay.pull(...args)),
-    ack: (...args) => track("Relay ACK", () => relay.ack(...args)) };
+  const eventTransport: RelayTransport = { ...relay,
+    pull: (...args) => { lastRelayContactAt ??= now(); return track("Relay 拉取", () => relay.pull(...args)).then(result => { if (!args[2]?.aborted) lastRelayContactAt = now(); return result; }); },
+    ack: (...args) => { lastRelayContactAt ??= now(); return track("Relay ACK", () => relay.ack(...args)).then(result => { if (!args[1]?.aborted) lastRelayContactAt = now(); return result; }); } };
   const executor = new HerdrExecutor({ store, stateDir, policy, hcExec: runHerdr, worktrees,
     onWorkUpdate: event => plane.onWorkUpdate(event).catch(error => report("工作状态通知失败", error)),
     onGateOpened: event => plane.presentGate(event).catch(error => report("确认卡发送失败", error)) });
@@ -152,7 +175,8 @@ async function main() {
   const events = new EventStore(store, first.relay.consumerId);
   const hcExec = async (args: readonly string[]) => (await exec("hc", args, { timeout: 15_000, signal: shutdown.signal })).stdout;
   const count = (table: string) => Number(store.db.prepare(`SELECT count(*) AS total FROM ${table}`).get()!.total);
-  const snapshot = (): HealthSnapshot => ({ ok: true, ready: !!client?.isReady() && !shutdown.signal.aborted, pid: process.pid, startedAt, release,
+  let discordReady = () => false;
+  const snapshot = (): HealthSnapshot => ({ ok: true, ready: discordReady(), pid: process.pid, startedAt, release,
     worksCount: store.listActiveWorks().length, gatesCount: store.listOpenGates().length, frictionsCount: count("frictions"), runtimeVersion: 3 });
   healthServer = await startHealthServer({ ...first.webListener, getSnapshot: snapshot });
 
@@ -181,16 +205,14 @@ async function main() {
 
   const relay = createRelayTransport(first.relay.baseUrl, first.relay.consumerId, resolveSecret(config.instance.relay.secretRef));
   const { executor, plane, memory, eventBus, watchdog, tick, track } = await openControlRuntime({ store, policy, port, github, isSelfAuthor: github.isSelfAuthor,
-    relay, hcExec, shutdown, snapshot, discordReady: () => discord.isReady() && !shutdown.signal.aborted, selfDeploy, model: modelRef, models, instructions, report });
+    relay, hcExec, shutdown, snapshot, discordReady: () => discordReady(), selfDeploy, model: modelRef, models, instructions, report });
+  discordReady = trackDiscordReadiness(discord, shutdown.signal, watchdog);
   conversation = memory;
   watchdog.start(shutdown.signal, tick);
 
   finishDiscord = listenDiscord(discord, { guildId: config.instance.discord.guildId, shutdown, controlPlane: plane,
     channelIds: () => new Set(policy.current().discord.channelIds.values()), deploy, onError: error => report("Discord 输入处理失败", error) });
   discord.on(Events.Error, error => { watchdog.recordError("Discord 网关"); report("Discord 客户端错误", error); });
-  discord.on(Events.ShardDisconnect, () => watchdog.recordError("Discord 网关"));
-  discord.on(Events.ShardResume, () => watchdog.recordSuccess("Discord 网关"));
-  discord.on(Events.ShardReady, () => watchdog.recordSuccess("Discord 网关"));
   discord.once(Events.ClientReady, (ready) => {
     if (shutdown.signal.aborted) return;
     void selfDeploy?.monitor.scan();
