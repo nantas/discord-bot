@@ -89,7 +89,15 @@ export async function openControlRuntime({ store, policy, port, github, isSelfAu
   snapshot, discordReady, selfDeploy, model, models, instructions, now = Date.now, report }: ControlRuntimeOptions) {
   const stateDir = policy.current().stateDir;
   const secrets = () => policy.knownSecrets();
-  const watchdog = new Watchdog({ relayCursor: () => store.getLatestCursor(relay.consumerId), discordReady, hcExec, now });
+  let lastRelayContactAt = now();
+  const watchdog = new Watchdog({ relayCursor: () => {
+    const cursor = store.getLatestCursor(relay.consumerId);
+    if (!cursor) return undefined;
+    const value = (() => { try { return JSON.parse(cursor.cursorValue) as unknown; } catch { return undefined; } })();
+    const persisted = typeof value === "object" && value !== null && typeof (value as { persisted?: unknown }).persisted === "number" ? (value as { persisted: number }).persisted : undefined;
+    const acknowledged = typeof value === "object" && value !== null && typeof (value as { acknowledged?: unknown }).acknowledged === "number" ? (value as { acknowledged: number }).acknowledged : undefined;
+    return { consumerId: cursor.consumerId, receivedAt: cursor.receivedAt, persisted, acknowledged };
+  }, relayLastContactAt: () => lastRelayContactAt, discordReady, hcExec, now });
   const track = async <T>(source: string, operation: () => Promise<T>, failed: (result: T) => boolean = () => false) => {
     try {
       const result = await operation();
@@ -104,8 +112,9 @@ export async function openControlRuntime({ store, policy, port, github, isSelfAu
   const discordPort: ControlDiscordPort = { ...port, send: (...args) => track("Discord 投递", () => port.send(...args)) };
   const runHerdr: typeof hcExec = args => track(`Herdr ${args[0]}`, () => hcExec(args));
   const requestGitHub: typeof github = (input, init) => track("GitHub HTTP", () => github(input, init), response => response.status >= 500 || response.status === 429);
-  const eventTransport: RelayTransport = { ...relay, pull: (...args) => track("Relay 拉取", () => relay.pull(...args)),
-    ack: (...args) => track("Relay ACK", () => relay.ack(...args)) };
+  const eventTransport: RelayTransport = { ...relay,
+    pull: (...args) => track("Relay 拉取", () => relay.pull(...args)).then(result => { lastRelayContactAt = now(); return result; }),
+    ack: (...args) => track("Relay ACK", () => relay.ack(...args)).then(result => { lastRelayContactAt = now(); return result; }) };
   const executor = new HerdrExecutor({ store, stateDir, policy, hcExec: runHerdr, worktrees,
     onWorkUpdate: event => plane.onWorkUpdate(event).catch(error => report("工作状态通知失败", error)),
     onGateOpened: event => plane.presentGate(event).catch(error => report("确认卡发送失败", error)) });
@@ -183,7 +192,6 @@ async function main() {
   const { executor, plane, memory, eventBus, watchdog, tick, track } = await openControlRuntime({ store, policy, port, github, isSelfAuthor: github.isSelfAuthor,
     relay, hcExec, shutdown, snapshot, discordReady: () => discord.isReady() && !shutdown.signal.aborted, selfDeploy, model: modelRef, models, instructions, report });
   conversation = memory;
-  watchdog.start(shutdown.signal, tick);
 
   finishDiscord = listenDiscord(discord, { guildId: config.instance.discord.guildId, shutdown, controlPlane: plane,
     channelIds: () => new Set(policy.current().discord.channelIds.values()), deploy, onError: error => report("Discord 输入处理失败", error) });
@@ -197,6 +205,8 @@ async function main() {
     void registerCommands(ready, config.instance.discord.guildId, !!selfDeploy).catch(error => report("注册斜杠命令失败", error));
     void eventBus.run(shutdown.signal).catch(() => { report("事件总线循环退出"); process.exitCode = 1; stop(); });
     void (async () => { while (!shutdown.signal.aborted) { await track("工作轮询", () => executor.pollActive()).catch(error => report("工作轮询失败", error)); await sleep(5_000, undefined, { signal: shutdown.signal, ref: false }).catch(() => {}); } })();
+    // Start Watchdog only once the client is ready so the login handshake cannot trigger a false discord_not_ready.
+    watchdog.start(shutdown.signal, tick);
     logReady();
   });
   try { await discord.login(resolveSecret(config.instance.discord.secretRef)); } catch (error) { throw new Error("Discord 登录失败", { cause: error }); }

@@ -20,7 +20,9 @@ export interface WatchedEffect { effectId: string; workId: string; kind: string 
 
 export interface WatchdogDeps {
   now?: () => number;
-  relayCursor: () => { consumerId: string; receivedAt: string } | undefined;
+  relayCursor: () => { consumerId: string; receivedAt: string; persisted?: number; acknowledged?: number } | undefined;
+  /** Epoch ms of the last successful Relay poll/ACK (or Relay loop start); a finite value enables contact-stall detection. */
+  relayLastContactAt?: () => number | undefined;
   discordReady: () => boolean;
   hcExec: (args: readonly string[]) => Promise<string>;
   /** A source must report this many consecutive errors before it is flagged. */
@@ -78,9 +80,20 @@ export class Watchdog {
       anomalies.push({ kind: "discord_not_ready", key: "discord_not_ready", friction: "watchdog_alert", summary: "Discord 客户端未就绪" });
     }
     const cursor = this.deps.relayCursor();
-    if (cursor && now - Date.parse(cursor.receivedAt) > this.relayStallMs) {
-      anomalies.push({ kind: "relay_stalled", key: "relay_stalled", friction: "relay_stalled", summary: "Relay 游标长时间未前进",
-        details: { consumerId: cursor.consumerId, lastReceivedAt: cursor.receivedAt } });
+    const receivedAt = cursor ? Date.parse(cursor.receivedAt) : NaN;
+    const unackedBacklog = !!cursor && Number.isFinite(receivedAt) && Number.isFinite(cursor.persisted) && Number.isFinite(cursor.acknowledged)
+      && cursor.persisted! > cursor.acknowledged! && now - receivedAt > this.relayStallMs;
+    const lastContact = this.deps.relayLastContactAt?.();
+    const contactStalled = Number.isFinite(lastContact) && now - lastContact! > this.relayStallMs;
+    // An idle repository legitimately leaves an old cursor with nothing to acknowledge; only a genuine
+    // unacknowledged backlog or a lack of successful Relay contact is a stall.
+    if (unackedBacklog || contactStalled) {
+      const [summary, details] = unackedBacklog
+        ? ["Relay 游标长时间未确认", { consumerId: cursor!.consumerId, persisted: cursor!.persisted, acknowledged: cursor!.acknowledged, lastReceivedAt: cursor!.receivedAt }]
+        : ["Relay 长时间无成功通信", { ...(cursor ? { consumerId: cursor.consumerId } : {}), lastContactAt: new Date(lastContact!).toISOString() }];
+      anomalies.push({ kind: "relay_stalled", key: "relay_stalled", friction: "relay_stalled", summary,
+        details: unackedBacklog && contactStalled
+          ? { ...details, lastContactAt: new Date(lastContact!).toISOString() } : details });
     }
     let inventory: LocalInventoryResult = "unknown";
     if (works.length) {
