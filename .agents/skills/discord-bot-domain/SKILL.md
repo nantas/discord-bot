@@ -47,6 +47,7 @@ PR 记录命中层级、实际命令、被测目标 SHA、退出码和结果。�
 | 运行状态、Herdr、SQLite、受控发布 | [本机 Durable Agent 运维](playbooks/durable-agent-ops.md) |
 | ECS Relay、Caddy、容量和消费游标 | [Relay 运维与验证](playbooks/relay-ops-and-verify.md) |
 | 新工作仓接入、发布或工作流验收 | [工作仓接入与发版验收](playbooks/e2e-onboarding-verify.md) |
+| 无服务或凭据的本地离线验证 | [本地离线验证](playbooks/local-offline-verify.md) |
 | Discord 消息、门禁及摘要的可读性验证 | [面向人类文案的离线评测](playbooks/human-copy-eval.md) |
 
 ## Redlines
