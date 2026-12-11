@@ -8,15 +8,13 @@
 
 ## 新会话阅读顺序
 
-1. [STATUS.md](STATUS.md) 是临时交接记录。在用期间按需查阅基线、阻塞和接手步骤。停用后跳过，从相关 Issue、PR 和路线图接手。
-2. 读 [路线图](docs/ROADMAP.md)，确认目标、工作项依赖与验收判据。
-3. 通读 `docs/architecture/` 的 [系统架构](docs/architecture/system-architecture.md)、[控制与执行协议](docs/architecture/control-execution-protocol.md) 和 [配置约定](docs/architecture/workflow-config-schema.md)。
-4. 最后查阅 [GitHub Issues](https://github.com/nantas/discord-bot/issues)，确认工作票、负责人、依赖及最新验收证据，再开始实现。
+1. 读 [路线图](docs/ROADMAP.md)，确认目标、工作项依赖与验收判据。
+2. 通读 `docs/architecture/` 的 [系统架构](docs/architecture/system-architecture.md)、[控制与执行协议](docs/architecture/control-execution-protocol.md) 和 [配置约定](docs/architecture/workflow-config-schema.md)。
+3. 最后查阅 [GitHub Issues](https://github.com/nantas/discord-bot/issues)，确认当前运行基线、阻塞、持续规划、工作票、负责人、依赖及最新验证证据，再开始实现。
 
 ## 治理规则
 
-- 具体工作票、拆分、分派、讨论和验收证据统一记录于 GitHub Issues。路线图记录目标与依赖，建票后在相应工作项处链接真实 Issue，仓内禁止维护本地 Issue 文件。
-- `STATUS.md` 在用期间，Lead 在定范围和派发时判断任务是否会改变接手所需的基线、阻塞或接手步骤。适用的更新纳入同一个功能或修复 PR，附关联 Issue 链接。审查者在创建 PR 前按实际交付核对适用的更新。并行 PR 冲突时保留双方相关条目。交接更新随相关工作交付，无需单开状态 PR。
+- 临时交接文件已停用。工作票、拆分、分派、讨论、当前运行基线、阻塞、持续规划和验收证据统一记录于 GitHub Issues。路线图记录目标与依赖，建票后在相应工作项处链接真实 Issue；仓内禁止维护本地状态或 Issue 文件。
 - 目标或依赖变化时同步更新路线图。协议、权限或架构变化先在相关 Issue 记录决策，再同步更新架构文档和受影响的验收判据。
 - 通过 Worktrunk（`wt`）创建 `~/projects/worktrees/<repo>/<branch-sanitized>` 下的工作树，使用 `feat/<名称>` 或 `fix/<名称>` 分支。禁止改动主工作区中他人的未提交文件。按实现、独立审查、修复、复审顺序协作。完成本地验证与独立复审后，可推送工作分支并创建 PR 供人工审阅；门禁设在 PR 创建之后，未经明确授权禁止合并到 `main` 或向 `main` 直接推送。
 - 任何 `settings*.json` 都可能含密钥，禁止代理读取或输出其内容。测试、示例和联调记录使用自造假配置。凭据、个人访问令牌、认证文件及私有 transcript 均不得写入 Git、Issue 或日志。

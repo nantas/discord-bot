@@ -1,6 +1,6 @@
 # 多仓研发控制面路线图
 
-[#125](https://github.com/nantas/discord-bot/issues/125) 将本机 Discord Bot 收敛到单装配入口、单工作账本和 Herdr 执行面。Discord 命令和只读 CLI 承担监管入口。GitHub Issues 保存审批、工作票和验收证据。[系统架构](architecture/system-architecture.md) · [当前交接](../STATUS.md)
+[#125](https://github.com/nantas/discord-bot/issues/125) 将本机 Discord Bot 收敛到单装配入口、单工作账本和 Herdr 执行面。Discord 命令和只读 CLI 承担监管入口。GitHub Issues 保存审批、工作票和验收证据。[系统架构](architecture/system-architecture.md) · [后续演进与基线 #128](https://github.com/nantas/discord-bot/issues/128)
 
 ## 当前目标
 
@@ -11,6 +11,10 @@
 | 声明式多仓 | 增加实例工作流、频道绑定和仓库注册，运行中的 Bot 通过 `/reload` 接入新仓。无效配置时保留上一次有效策略。[接入依赖 #6](https://github.com/nantas/discord-bot/issues/6) |
 | 运行可观测性 | Watchdog 将超时和未知效应记成摩擦，同一异常在重报间隔内仅告警一次。GitHub REST 403/429 冷却及队列退避有回归覆盖。[限流依赖 #96](https://github.com/nantas/discord-bot/issues/96) |
 | 独立发布 | 批准的完整 SHA 经独立 dist 发布，核对新 PID、实际发布 SHA、`/health` 和账本。授权恢复运行后，在 `dwbonk-design` 完成真实 Discord、GitHub 与 Herdr 闭环。 |
+
+## 后续演进
+
+#125 完成 `dwbonk-design` 实机收尾后，持续演进由 [#128](https://github.com/nantas/discord-bot/issues/128) 跟踪，以真实摩擦、运行观察和新仓接入驱动，不预先制定繁重的阶段计划。
 
 ## 验收顺序
 
