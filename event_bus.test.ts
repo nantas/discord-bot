@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
-import { EventBus, openNativeEventBus, type EventBusPorts } from "./event_bus.ts";
+import { EventBus, openNativeEventBus, routedEvent, type EventBusPorts } from "./event_bus.ts";
 import { createGitHubObjectReader, createGitHubPullRequestActivityReaders, createRecentGitHubObjectsReader, InvalidGitHubActivity } from "./event_github.ts";
 import { createRelayTransport, type SequencedEvent } from "./event_relay.ts";
 import { stableKey, type IssueState, type ObjectRef, type PullRequestState, type Workflow } from "./durable_v2_types.ts";
@@ -628,6 +628,20 @@ test("deferred inbox head blocks newer events for the same object while allowing
   await f.bus.processOnce();
 });
 
+
+test("PR and PR comment events retain the head branch", async context => {
+  const received: GitHubEventInput[] = [];
+  const f = fixture(context, { pullRequestActivity: activityReaders(), enqueueAnnouncement(_workflow, item) { received.push(item); } });
+  const state = { ...prState, author: outside, headRef: "feature/example" };
+  f.state = state;
+  const pointer = normalizePointer(Buffer.from(JSON.stringify({ repository: { id: repo.id, full_name: repo.fullName },
+    action: "opened", number: pr.object.number, pull_request: { number: pr.object.number } })), "head-ref", "pull_request", time)!;
+  assert.equal(routedEvent(pointer, workflow(), state, "key", "notice").ref, "feature/example");
+  f.events.push(event(1, pr, { action: "opened" }));
+  await f.consume();
+  assert.equal(received[0]?.ref, "feature/example");
+  assert.equal(routedEvent({ ...pointer, event: "issue_comment", action: "created" }, workflow(), state, "comment", "notice").ref, "feature/example");
+});
 
 test("PR broadcast stays pending until Discord accepts it and retries after reopening the inbox", async context => {
   let available = false;

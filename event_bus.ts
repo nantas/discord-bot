@@ -334,7 +334,7 @@ export class EventBus {
     const base = `https://github.com/${workflow.repository}/pull/${number}`;
     const secrets = this.ports.secrets;
     const text = (value?: string | null) => value ? redactSecretText(value, secrets?.() ?? []) : undefined;
-    const common = { at: pointer.receivedAt, number, title: text(state.title) };
+    const common = { at: pointer.receivedAt, number, title: text(state.title), ref: state.headRef };
     const external = (author?: GitHubAuthor) => author && !readers.isSelfAuthor(author);
     const key = (kind: string, id: number) => stableKey(kind, ref.repository.id, number, id);
     const reviewAnnouncement = (review: NonNullable<Awaited<ReturnType<typeof readers.readPullRequestReview>>>): GitHubEventInput | undefined => {
@@ -515,5 +515,6 @@ export function routedEvent(pointer: EventPointer, workflow: Pick<Workflow, "rep
     commentBody, commentTarget: pointer.event === "issue_comment" && (pointer.object.kind === "issue" || pointer.object.kind === "pull_request")
       ? pointer.object.kind : undefined,
     merged: state?.kind === "pull_request" ? state.merged : undefined,
+    ref: state?.kind === "pull_request" ? state.headRef : undefined,
   };
 }

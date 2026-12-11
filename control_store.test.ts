@@ -590,6 +590,30 @@ test("computeBucketDate 04:00 cutoff, ensureActiveBucket rollover, redaction, an
   assert.equal(rollover.bucket.status, "active");
 });
 
+test("channel lease lookup helpers cross buckets and prioritize unsettled branches", context => {
+  const { control } = store(context);
+  const first = control.ensureActiveBucket({ channelId: "c", repo: "owner/repo", bucketDate: "2026-01-01" }).bucket;
+  const one = control.recordBucketTurn({ bucketId: first.bucketId, channelId: "c", repo: "owner/repo", discordMessageId: "m1", actorId: "u", prompt: "one" });
+  const next = control.ensureActiveBucket({ channelId: "c", repo: "owner/repo", bucketDate: "2026-01-02" }).bucket;
+  const two = control.recordBucketTurn({ bucketId: next.bucketId, channelId: "c", repo: "owner/repo", discordMessageId: "m2", actorId: "u", prompt: "two" });
+  assert.deepEqual(control.getBucketTurnByMessage("c", "m1"), one);
+  assert.equal(control.getBucketTurnByMessage("other", "m1"), undefined);
+  assert.deepEqual(control.listChannelTurnsAfter("c").map(t => t.turnSeq), [one.turnSeq, two.turnSeq]);
+  assert.deepEqual(control.listChannelTurnsAfter("c", one.turnSeq, 1), [two]);
+  assert.equal(control.getLatestHandoffSeq("c"), 0);
+  const event = control.appendHandoffEvent({ channelId: "c", kind: "lease_closed", payload: {} });
+  control.appendHandoffEvent({ channelId: "other", kind: "lease_closed", payload: {} });
+  assert.equal(control.getLatestHandoffSeq("c"), event.handoffSeq);
+  for (const id of ["w-old", "w-live"]) {
+    control.createWork({ workId: id, repo: "owner/repo", channelId: "c", objective: id });
+    control.updateWork(id, { branchName: "feat/test" });
+  }
+  control.transitionWork("w-old", "done");
+  assert.deepEqual(control.findWorksByBranch("Owner/Repo", "feat/test").map(w => w.workId), ["w-live", "w-old"]);
+  assert.deepEqual(control.findWorksByBranch("owner/repo", "feat/other"), []);
+  assert.equal(control.findWorksByBranch("owner/repo", "feat/test", 1).length, 1);
+});
+
 test("FTS5 multi-channel same-repo search, cross-repo/ops zero-leakage, injection escaping, and trigger sync", context => {
   const { control } = store(context);
   const bAMain = control.ensureActiveBucket({ channelId: "ch-a-main", repo: "owner/repo-a", bucketDate: "2026-12-11" }).bucket;

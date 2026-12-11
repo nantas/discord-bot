@@ -1,58 +1,238 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test, { type TestContext } from "node:test";
-import { createModels } from "@earendil-works/pi-ai/models";
-import { defineTool } from "@earendil-works/pi-durable";
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
-import { openConversationMemory, prepareDurableSqliteUpgrade } from "./conversation_memory.ts";
+import test, { type TestContext } from "node:test";
+import { createAssistantMessageEventStream, type AssistantMessage, type ProviderStreams } from "@earendil-works/pi-ai";
+import { createModels, createProvider } from "@earendil-works/pi-ai/models";
+import { defineTool, UserEntry } from "@earendil-works/pi-durable";
+import { computeBucketDate, openConversationMemory, prepareDurableSqliteUpgrade } from "./conversation_memory.ts";
+import { ControlStore } from "./control_store.ts";
 
-async function open(statePath: string, toolCalls: string[] = []) {
-  const tools = () => [defineTool({ name: "inspect", description: "read state", parameters: { type: "object", properties: {} }, replay: "unsafe", callers: ["model"],
-    async execute(_args, api) { toolCalls.push(`inspect ${String(api.conversationId)}`); return { output: [{ type: "text", text: "{}" }] }; } })];
-  return openConversationMemory({ statePath, models: createModels(), model: { provider: "faux", modelId: "unused" }, instructions: "You are the control plane.", tools });
+type OpenOptions = Partial<Parameters<typeof openConversationMemory>[0]>;
+
+async function open(statePath: string, options?: OpenOptions) {
+  return openConversationMemory({ statePath, models: createModels(), model: { provider: "faux", modelId: "unused" },
+    instructions: "You are the control plane.", tools: () => [], ...options });
 }
 
-test("per-channel memory keeps observation notes across restarts without starting a model run", async context => {
+function recordingModel() {
+  const model = { provider: "fixture", modelId: "memory" };
+  const baseUrl = "http://127.0.0.1";
+  const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const history: string[][] = [];
+  const stream: ProviderStreams["stream"] = (ref, context) => {
+    history.push(context.messages.filter(message => message.role === "user").map(message => {
+      if (typeof message.content === "string") return message.content;
+      return message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n");
+    }));
+    const message: AssistantMessage = {
+      role: "assistant", api: ref.api, provider: ref.provider, model: ref.id, timestamp: Date.now(),
+      usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },
+      content: [{ type: "text", text: "Fixture response" }], stopReason: "stop",
+    };
+    const response = createAssistantMessageEventStream();
+    response.push({ type: "start", partial: { ...message, content: [], stopReason: "pending" } });
+    response.push({ type: "text_end", contentIndex: 0, content: "Fixture response", partial: message });
+    response.push({ type: "done", reason: "stop", message });
+    return response;
+  };
+  const models = createModels();
+  models.setProvider(createProvider({ id: model.provider, name: "Memory fixture", baseUrl, api: { stream, streamSimple: stream },
+    auth: { apiKey: { name: "Fixture", resolve: async () => ({ auth: { apiKey: "fixture-model-key" } }) } },
+    models: [{ id: model.modelId, name: "Memory fixture", api: "fixture", provider: model.provider, baseUrl,
+      input: ["text"], reasoning: false, cost, contextWindow: 128_000, maxTokens: 8_192 }] }));
+  return { models, model, history };
+}
+
+const day1 = { channelId: "900", bucketDate: "2026-06-02" };
+const askInput = { ...day1, requestId: "request-1", text: "现在怎么样？", requesterId: "42", signal: new AbortController().signal };
+const summaries = { carryoverSummary: "昨天交付了审查结果", activeLeasesSummary: "w_lease 等待后续步骤" };
+const seed = "前一日摘要\n昨天交付了审查结果\n\n当前未结租约\nw_lease 等待后续步骤";
+const observations = [
+  "[控制面观察] 步骤完成 · fixture/repo · w_lease · 第 1 步\n检查通过",
+  '[控制面观察] 等待确认 · w_lease · 第 2 步\n{"summary":"等待评审","gateId":"g_fixture"}',
+  "[控制面观察] 迟到的 GitHub 事件 · fixture/repo\n收到了评审意见",
+];
+
+function fixture(context: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "conversation-memory-"));
-  context.after(() => rmSync(dir, { recursive: true, force: true }));
   const statePath = join(dir, "control-plane.sqlite3");
-  const memory = await open(statePath);
+  const store = new ControlStore(dir);
+  const provider = recordingModel();
+  context.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const input = { channelId: day1.channelId, workId: "w_lease" };
+  store.createChannelLease({ ...input, repo: "fixture/repo", objective: "Inspect the fixture" });
+  const appendFirst = () => store.appendHandoffEvent({ ...input, repo: "fixture/repo", stepSeq: 1,
+    kind: "step_completed", payload: "检查通过" });
+  const appendSecond = () => store.appendHandoffEvent({ ...input, stepSeq: 2,
+    kind: "gate_opened", payload: { summary: "等待评审", gateId: "g_fixture" } });
+  const appendThird = () => store.appendHandoffEvent({ channelId: input.channelId, repo: "fixture/repo",
+    kind: "late_github_event", payload: "收到了评审意见" });
+  return { statePath, store, appendFirst, appendSecond, appendThird, history: provider.history,
+    open: (options?: OpenOptions) => open(statePath, { ...provider,
+      readHandoffEvents: (channelId, afterSeq) => store.listHandoffEventsAfter(channelId, afterSeq), ...options }) };
+}
+
+function entries(statePath: string) {
+  using db = new DatabaseSync(statePath, { readOnly: true });
+  return db.prepare(`SELECT conversation_id AS conversationId, commit_seq AS commitSeq,
+    json_extract(record, '$.kind') AS kind, json_extract(record, '$.model[0].content') AS content
+    FROM entries ORDER BY id`).all();
+}
+
+function userEntries(statePath: string) {
+  return entries(statePath).filter(row => row.kind === UserEntry.kind);
+}
+
+test("uses the local 04:00 cutoff and rolls over calendar boundaries", () => {
+  const local = (year: number, month: number, day: number, hour: number, minute = 0) =>
+    new Date(year, month - 1, day, hour, minute).getTime();
+  assert.equal(computeBucketDate(local(2026, 6, 2, 3, 59)), "2026-06-01");
+  assert.equal(computeBucketDate(local(2026, 6, 2, 4)), "2026-06-02");
+  assert.equal(computeBucketDate(local(2024, 3, 1, 3)), "2024-02-29");
+  assert.equal(computeBucketDate(local(2026, 1, 1, 3, 30)), "2025-12-31");
+  assert.equal(computeBucketDate(local(2026, 6, 2, 5, 59), 6), "2026-06-01");
+  assert.equal(computeBucketDate(local(2026, 6, 2, 6), 6), "2026-06-02");
+  assert.equal(computeBucketDate(local(2026, 6, 2, 0), 0), "2026-06-02");
+  assert.equal(computeBucketDate(local(2026, 6, 2, 23), 23), "2026-06-02");
+  for (const cutoff of [-1, 24, 4.5, NaN]) assert.throws(() => computeBucketDate(0, cutoff), RangeError);
+});
+
+test("restarts before ask, then admits three ledger events in order before the operator input", async context => {
+  const data = fixture(context);
+  const initial = await data.open();
+  try {
+    data.appendFirst();
+    data.appendSecond();
+    data.appendThird();
+    data.store.appendHandoffEvent({ channelId: "901", kind: "lease_closed", payload: "另一个频道的租约" });
+  } finally {
+    await initial.close();
+  }
+  const memory = await data.open({ readHandoffEvents: (channelId, afterSeq) =>
+    data.store.listHandoffEventsAfter(channelId, afterSeq, 2).reverse() });
   try {
     assert.equal(memory.turnOf("unknown" as never), undefined);
-    await memory.observe("900", "[控制面观察] 工作 w_one 已完成");
-    await memory.observe("900", "[控制面观察] 工作 w_two 等待确认");
-    await memory.observe("901", "[GitHub 观察] 另一个频道");
+    assert.equal(await memory.askBucket(askInput), "Fixture response");
+    assert.deepEqual(data.history, [[...observations, askInput.text]]);
+    const users = userEntries(data.statePath);
+    assert.equal(users.length, 4);
+    assert.deepEqual(users.slice(0, 3).map(row => row.content), observations);
+    assert.equal(new Set(users.map(row => row.commitSeq)).size, 4);
+    assert.equal(new Set(users.map(row => row.conversationId)).size, 1);
+    const count = entries(data.statePath).length;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      assert.equal(await memory.syncBucketHandoffs(day1), 0);
+      assert.equal(entries(data.statePath).length, count);
+    }
+    assert.equal(await memory.askBucket({ ...askInput, text: "duplicate request" }), "Fixture response");
+    assert.equal(data.history.length, 1);
+    assert.equal(entries(data.statePath).length, count);
+    assert.equal(statSync(data.statePath).mode & 0o777, 0o600);
   } finally {
     await memory.close();
   }
-  const entries = () => {
-    const db = new DatabaseSync(statePath, { readOnly: true });
-    try { return (db.prepare("SELECT count(*) AS count FROM entries").get()!.count); } finally { db.close(); }
-  };
-  assert.equal(entries(), 3, "each note is one durable history entry");
-  const reopened = await open(statePath);
+});
+
+test("a failed second admission leaves the first event committed and resumes from it after restart", async context => {
+  const data = fixture(context);
+  const first = data.appendFirst();
+  data.appendSecond();
+  data.appendThird();
+  const memory = await data.open();
   try {
-    await reopened.observe("900", "[控制面观察] 重启后的记录");
-    assert.equal(reopened.turnOf("c" as never), undefined);
+    using db = new DatabaseSync(data.statePath);
+    db.exec(`CREATE TRIGGER fail_second_handoff BEFORE INSERT ON entries
+      WHEN instr(NEW.record, 'g_fixture') > 0 BEGIN SELECT RAISE(ABORT, 'fixture second event failure'); END;`);
+    await assert.rejects(memory.syncBucketHandoffs(day1), /fixture second event failure/);
+    assert.deepEqual(userEntries(data.statePath).map(row => row.content), observations.slice(0, 1));
+    db.exec("DROP TRIGGER fail_second_handoff");
+  } finally {
+    await memory.close();
+  }
+  const cursors: number[] = [];
+  const reopened = await data.open({ readHandoffEvents(channelId, afterSeq) {
+    cursors.push(afterSeq);
+    return data.store.listHandoffEventsAfter(channelId, afterSeq);
+  } });
+  try {
+    assert.equal(await reopened.syncBucketHandoffs(day1), 2);
+    assert.equal(cursors[0], first.handoffSeq);
+    assert.deepEqual(userEntries(data.statePath).map(row => row.content), observations);
+    assert.deepEqual(data.history, [], "sync does not start a model run");
   } finally {
     await reopened.close();
   }
-  assert.equal(entries(), 4);
-  assert.equal(statSync(statePath).mode & 0o777, 0o600, "the conversation database stays private");
 });
 
-test("a model that cannot answer yields null instead of a fabricated reply, and the turn is bound to its channel", async context => {
+test("the next bucket seeds once and inherits the last synchronized event across restarts", async context => {
+  const data = fixture(context);
+  data.appendFirst();
+  const second = data.appendSecond();
+  const memory = await data.open();
+  try {
+    assert.equal(await memory.syncBucketHandoffs(day1), 2);
+  } finally {
+    await memory.close();
+  }
+  data.appendThird();
+  const day2 = { channelId: day1.channelId, bucketDate: "2026-06-03", ...summaries };
+  const cursors: number[] = [];
+  const reopened = await data.open({ readHandoffEvents(channelId, afterSeq) {
+    cursors.push(afterSeq);
+    return data.store.listHandoffEventsAfter(channelId, afterSeq);
+  } });
+  try {
+    assert.equal(await reopened.syncBucketHandoffs(day2), 1);
+    assert.equal(cursors[0], second.handoffSeq);
+    const users = userEntries(data.statePath);
+    assert.deepEqual(users.map(row => row.content), [observations[0], observations[1], seed, observations[2]]);
+    assert.equal(users[0].conversationId, users[1].conversationId);
+    assert.equal(users[2].conversationId, users[3].conversationId);
+    assert.notEqual(users[0].conversationId, users[2].conversationId);
+  } finally {
+    await reopened.close();
+  }
+  const next = await data.open();
+  try {
+    assert.equal(await next.askBucket({ ...askInput, ...day2 }), "Fixture response");
+    assert.deepEqual(data.history, [[seed, observations[2], askInput.text]]);
+    assert.equal(userEntries(data.statePath).filter(row => row.content === seed).length, 1);
+  } finally {
+    await next.close();
+  }
+});
+
+test("GitHub triage has its own history and leaves pending operator handoff events untouched", async context => {
+  const data = fixture(context);
+  data.appendFirst();
+  const memory = await data.open();
+  try {
+    assert.equal(await memory.askTriage(day1.channelId, "request-1", "分流此 GitHub 事件", askInput.signal), "Fixture response");
+    assert.deepEqual(data.history, [["分流此 GitHub 事件"]]);
+    assert.equal(userEntries(data.statePath).length, 1);
+    assert.equal(await memory.askBucket(askInput), "Fixture response");
+    assert.equal(await memory.askTriage(day1.channelId, "request-2", "检查后续事件", askInput.signal), "Fixture response");
+    assert.deepEqual(data.history, [["分流此 GitHub 事件"], [observations[0], askInput.text], ["分流此 GitHub 事件", "检查后续事件"]]);
+  } finally {
+    await memory.close();
+  }
+});
+
+test("a model that cannot answer yields null", async context => {
   const dir = mkdtempSync(join(tmpdir(), "conversation-memory-ask-"));
   context.after(() => rmSync(dir, { recursive: true, force: true }));
   const toolCalls: string[] = [];
-  const memory = await open(join(dir, "control-plane.sqlite3"), toolCalls);
+  const tools = () => [defineTool({ name: "inspect", description: "read state", parameters: { type: "object", properties: {} }, replay: "unsafe", callers: ["model"],
+    async execute(_args, api) { toolCalls.push(`inspect ${String(api.conversationId)}`); return { output: [{ type: "text", text: "{}" }] }; } })];
+  const memory = await open(join(dir, "control-plane.sqlite3"), { tools });
   try {
-    const outcome = await memory.ask("900", "request-1", "现在怎么样？", "42", new AbortController().signal).then(value => ({ value }), error => ({ error }));
-    assert.ok(!("error" in outcome), `ask rejected: ${"error" in outcome ? String(outcome.error) : ""}`);
-    assert.equal(outcome.value, null);
+    assert.equal(await memory.askBucket(askInput), null);
     assert.deepEqual(toolCalls, [], "a model that never runs cannot call a tool");
   } finally {
     await memory.close();
@@ -76,7 +256,7 @@ test("an older Pi Durable schema is backed up before the upgrade", async context
     using upgraded = new DatabaseSync(statePath, { readOnly: true });
     assert.equal(upgraded.prepare("SELECT version FROM durable_schema").get()?.version, 3);
     assert.deepEqual(upgraded.prepare("PRAGMA foreign_key_check").all(), []);
-    await memory.observe("900", "after upgrade");
+    await memory.askBucket({ ...askInput, text: "after upgrade" });
   } finally {
     await memory.close();
   }

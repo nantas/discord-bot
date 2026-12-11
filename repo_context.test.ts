@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs, { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { prepareHumanGate, validateHumanGateReply } from "./human_gate.ts";
-import { readRepoInstructionContext, readRepoWorkspaceFile, type RepoContextSource } from "./repo_context.ts";
+import { readRepoAtRef, readRepoInstructionContext, readRepoWorkspaceFile, type RepoContextSource } from "./repo_context.ts";
 
 test("registry path read returns current instruction files and no cached copy", () => {
   const scratch = mkdtempSync(join(tmpdir(), "repo-context-"));
@@ -280,3 +281,342 @@ function writeRegistry(scratch: string, repos: Record<string, string>) {
   writeFileSync(path, JSON.stringify({ repos: Object.fromEntries(Object.entries(repos).map(([id, repoPath]) => [id, { path: repoPath }])) }));
   return path;
 }
+
+function initGitRepo(repoPath: string, extraInitArgs: readonly string[] = []) {
+  mkdirSync(repoPath, { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", ["-C", repoPath, ...args], { encoding: "utf8" });
+  git("init", "-b", "main", ...extraInitArgs);
+  git("config", "user.name", "Test User");
+  git("config", "user.email", "test@example.com");
+  return git;
+}
+
+test("readRepoAtRef reads file, grep, and log from baseBranch ignoring dirty working tree and untracked secrets", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "repo-ref-read-"));
+  try {
+    const repo = join(scratch, "repo");
+    const git = initGitRepo(repo);
+    mkdirSync(join(repo, "src"), { recursive: true });
+    writeFileSync(join(repo, "src", "app.ts"), "export const version = 1;\nexport const flag = '--open-files-in-pager=sh';\nexport const opt = '-e';\n");
+    writeFileSync(join(repo, "README.md"), "# Test Repo\n");
+    git("add", ".");
+    git("commit", "-m", "feat: initial commit");
+
+    writeFileSync(join(repo, "src", "app.ts"), "export const version = 2;\n");
+    git("add", "src/app.ts");
+    git("commit", "-m", "feat: bump version");
+
+    // Dirty uncommitted edit and untracked secret in working tree
+    writeFileSync(join(repo, "src", "app.ts"), "DIRTY_UNCOMMITTED_CHANGE\n");
+    writeFileSync(join(repo, "untracked_secret.txt"), "UNTRACKED_SECRET_VALUE\n");
+
+    // Pollute GIT_DIR / GIT_WORK_TREE in process.env to verify sanitized env strips them
+    const prevGitDir = process.env.GIT_DIR;
+    const prevWorkTree = process.env.GIT_WORK_TREE;
+    process.env.GIT_DIR = join(scratch, "nonexistent.git");
+    process.env.GIT_WORK_TREE = scratch;
+    try {
+      const fileRes = await readRepoAtRef({
+        repoRoot: repo,
+        baseBranch: "main",
+        trustedRoots: [scratch],
+        mode: "file",
+        target: "src/app.ts",
+      });
+      assert.equal(fileRes.ok, true);
+      if (fileRes.ok) {
+        assert.equal(fileRes.ref, "main");
+        assert.match(fileRes.commit, /^[0-9a-f]{40}$/);
+        assert.equal(fileRes.output, "export const version = 2;\n");
+        assert.equal(fileRes.truncated, false);
+        assert.equal(fileRes.output.includes("DIRTY_UNCOMMITTED_CHANGE"), false);
+      }
+
+      const grepHit = await readRepoAtRef({
+        repoRoot: repo,
+        baseBranch: "main",
+        trustedRoots: [scratch],
+        mode: "grep",
+        target: "version",
+      });
+      assert.equal(grepHit.ok, true);
+      if (grepHit.ok) {
+        assert.ok(grepHit.output.includes("src/app.ts:1:export const version = 2;"));
+        assert.equal(grepHit.output.includes("DIRTY_UNCOMMITTED_CHANGE"), false);
+        assert.equal(grepHit.output.includes("UNTRACKED_SECRET_VALUE"), false);
+      }
+
+      const grepMiss = await readRepoAtRef({
+        repoRoot: repo,
+        baseBranch: "main",
+        trustedRoots: [scratch],
+        mode: "grep",
+        target: "UNTRACKED_SECRET_VALUE",
+      });
+      assert.equal(grepMiss.ok, true);
+      if (grepMiss.ok) {
+        assert.equal(grepMiss.output, "");
+        assert.equal(grepMiss.truncated, false);
+      }
+
+      const logAll = await readRepoAtRef({
+        repoRoot: repo,
+        baseBranch: "main",
+        trustedRoots: [scratch],
+        mode: "log",
+        target: "",
+      });
+      assert.equal(logAll.ok, true);
+      if (logAll.ok) {
+        assert.ok(logAll.output.includes("feat: bump version"));
+        assert.ok(logAll.output.includes("feat: initial commit"));
+      }
+
+      const logReadme = await readRepoAtRef({
+        repoRoot: repo,
+        baseBranch: "main",
+        trustedRoots: [scratch],
+        mode: "log",
+        target: "README.md",
+      });
+      assert.equal(logReadme.ok, true);
+      if (logReadme.ok) {
+        assert.ok(logReadme.output.includes("feat: initial commit"));
+        assert.equal(logReadme.output.includes("feat: bump version"), false);
+      }
+    } finally {
+      if (prevGitDir === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = prevGitDir;
+      if (prevWorkTree === undefined) delete process.env.GIT_WORK_TREE;
+      else process.env.GIT_WORK_TREE = prevWorkTree;
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("readRepoAtRef blocks flag injection, path traversal, invalid refs, and untrusted or symlinked roots", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "repo-ref-security-"));
+  try {
+    const trusted = join(scratch, "trusted");
+    const untrusted = join(scratch, "untrusted");
+    const repo = join(trusted, "repo");
+    const symlinkRepo = join(trusted, "symlink-repo");
+    const git = initGitRepo(repo);
+    writeFileSync(join(repo, "flags.txt"), "line1 --open-files-in-pager=sh\nline2 -e\n");
+    git("add", ".");
+    git("commit", "-m", "init");
+    symlinkSync(repo, symlinkRepo);
+
+    // Flag-like grep patterns are treated literally, never as flags
+    const grepFlag1 = await readRepoAtRef({
+      repoRoot: repo,
+      baseBranch: null,
+      trustedRoots: [trusted],
+      mode: "grep",
+      target: "--open-files-in-pager=sh",
+    });
+    assert.equal(grepFlag1.ok, true);
+    if (grepFlag1.ok) assert.ok(grepFlag1.output.includes("flags.txt:1:line1 --open-files-in-pager=sh"));
+
+    const grepFlag2 = await readRepoAtRef({
+      repoRoot: repo,
+      baseBranch: null,
+      trustedRoots: [trusted],
+      mode: "grep",
+      target: "-e",
+    });
+    assert.equal(grepFlag2.ok, true);
+    if (grepFlag2.ok) assert.ok(grepFlag2.output.includes("flags.txt:2:line2 -e"));
+
+    const grepNoMatchFlag = await readRepoAtRef({
+      repoRoot: repo,
+      baseBranch: null,
+      trustedRoots: [trusted],
+      mode: "grep",
+      target: "--version",
+    });
+    assert.equal(grepNoMatchFlag.ok, true);
+    if (grepNoMatchFlag.ok) assert.equal(grepNoMatchFlag.output, "");
+
+    // Invalid paths
+    for (const badPath of ["../secret", "/etc/passwd", "a:b", "-foo", "a/./b", "a\\b", ""]) {
+      const res = await readRepoAtRef({
+        repoRoot: repo,
+        baseBranch: "main",
+        trustedRoots: [trusted],
+        mode: "file",
+        target: badPath,
+      });
+      assert.deepEqual(res, { ok: false, error: "invalid_path" }, `expected invalid_path for ${badPath}`);
+    }
+
+    // Invalid refs
+    for (const badRef of ["--all", "main..other", "HEAD@{1}", "bad ref", "main\0"]) {
+      const res = await readRepoAtRef({
+        repoRoot: repo,
+        baseBranch: badRef,
+        trustedRoots: [trusted],
+        mode: "file",
+        target: "flags.txt",
+      });
+      assert.deepEqual(res, { ok: false, error: "invalid_ref" }, `expected invalid_ref for ${badRef}`);
+    }
+
+    // Nonexistent ref
+    assert.deepEqual(
+      await readRepoAtRef({
+        repoRoot: repo,
+        baseBranch: "nonexistent-branch",
+        trustedRoots: [trusted],
+        mode: "file",
+        target: "flags.txt",
+      }),
+      { ok: false, error: "ref_not_found" },
+    );
+
+    // Untrusted and symlinked repoRoot
+    initGitRepo(untrusted);
+    assert.deepEqual(
+      await readRepoAtRef({
+        repoRoot: untrusted,
+        baseBranch: "main",
+        trustedRoots: [trusted],
+        mode: "log",
+        target: "",
+      }),
+      { ok: false, error: "repo_root_untrusted" },
+    );
+    assert.deepEqual(
+      await readRepoAtRef({
+        repoRoot: symlinkRepo,
+        baseBranch: "main",
+        trustedRoots: [trusted],
+        mode: "log",
+        target: "",
+      }),
+      { ok: false, error: "repo_root_untrusted" },
+    );
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("readRepoAtRef rejects binary files, redacts secrets across modes, and truncates cleanly", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "repo-ref-redact-"));
+  try {
+    const repo = join(scratch, "repo");
+    const git = initGitRepo(repo);
+    const knownSecret = "my-super-secret-value-12345";
+    const ghLikeToken = "ghp_" + "a".repeat(36);
+    writeFileSync(join(repo, "binary.bin"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x0d, 0x0a]));
+    writeFileSync(join(repo, "secrets.txt"), `known=${knownSecret}\ntoken=${ghLikeToken}\n`);
+    writeFileSync(join(repo, "large.txt"), `${"A".repeat(253)}😀${"B".repeat(200)}\n`);
+    git("add", ".");
+    git("commit", "-m", `add ${knownSecret} and ${ghLikeToken}`);
+
+    // Binary file rejected
+    assert.deepEqual(
+      await readRepoAtRef({
+        repoRoot: repo,
+        baseBranch: "main",
+        trustedRoots: [scratch],
+        mode: "file",
+        target: "binary.bin",
+      }),
+      { ok: false, error: "binary_file_unsupported" },
+    );
+
+    // Redaction in file, grep, and log
+    for (const [mode, target] of [
+      ["file", "secrets.txt"],
+      ["grep", "known="],
+      ["log", ""],
+    ] as const) {
+      const res = await readRepoAtRef({
+        repoRoot: repo,
+        baseBranch: "main",
+        trustedRoots: [scratch],
+        mode,
+        target,
+        knownSecrets: [knownSecret],
+      });
+      assert.equal(res.ok, true);
+      if (res.ok) {
+        assert.equal(res.output.includes(knownSecret), false, `${mode} leaked knownSecret`);
+        assert.equal(res.output.includes(ghLikeToken), false, `${mode} leaked ghLikeToken`);
+        assert.ok(res.output.includes("[REDACTED]"), `${mode} missing [REDACTED]`);
+      }
+    }
+
+    // Truncation at maxBytes=256 without splitting 4-byte emoji at byte 253..257
+    const truncRes = await readRepoAtRef({
+      repoRoot: repo,
+      baseBranch: "main",
+      trustedRoots: [scratch],
+      mode: "file",
+      target: "large.txt",
+      maxBytes: 256,
+    });
+    assert.equal(truncRes.ok, true);
+    if (truncRes.ok) {
+      assert.equal(truncRes.truncated, true);
+      assert.equal(truncRes.output, "A".repeat(253));
+      assert.equal(truncRes.output.includes("\uFFFD"), false);
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("readRepoAtRef supports SHA-256 Git repositories", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "repo-ref-sha256-"));
+  try {
+    const repo = join(scratch, "repo256");
+    const git = initGitRepo(repo, ["--object-format=sha256"]);
+    writeFileSync(join(repo, "hello.txt"), "sha256 hello\n");
+    git("add", ".");
+    git("commit", "-m", "sha256 commit");
+
+    const fileRes = await readRepoAtRef({
+      repoRoot: repo,
+      baseBranch: "main",
+      trustedRoots: [scratch],
+      mode: "file",
+      target: "hello.txt",
+    });
+    assert.equal(fileRes.ok, true);
+    if (fileRes.ok) {
+      assert.match(fileRes.commit, /^[0-9a-f]{64}$/);
+      assert.equal(fileRes.output, "sha256 hello\n");
+    }
+
+    const grepRes = await readRepoAtRef({
+      repoRoot: repo,
+      baseBranch: "main",
+      trustedRoots: [scratch],
+      mode: "grep",
+      target: "sha256",
+    });
+    assert.equal(grepRes.ok, true);
+    if (grepRes.ok) {
+      assert.match(grepRes.commit, /^[0-9a-f]{64}$/);
+      assert.ok(grepRes.output.includes("hello.txt:1:sha256 hello"));
+    }
+
+    const logRes = await readRepoAtRef({
+      repoRoot: repo,
+      baseBranch: "main",
+      trustedRoots: [scratch],
+      mode: "log",
+      target: "hello.txt",
+    });
+    assert.equal(logRes.ok, true);
+    if (logRes.ok) {
+      assert.match(logRes.commit, /^[0-9a-f]{64}$/);
+      assert.ok(logRes.output.includes("sha256 commit"));
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});

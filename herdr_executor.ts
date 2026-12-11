@@ -228,6 +228,7 @@ export interface HerdrExecutorDeps {
 }
 
 export type TerminalWorkStatus = "stopped" | "handed_off";
+export type CloseWorkDisposition = TerminalWorkStatus | "done";
 export type HerdrStopOutcome = "killed" | "absent" | "unknown" | "ownership_mismatch" | "preserved";
 
 export type StartResult =
@@ -643,6 +644,21 @@ export class HerdrExecutor {
       } else return { outcome: "unknown", reason: "inventory_unavailable" };
       await this.deps.hcExec(["send", address, redactOutbound(text, this.secrets())]);
       return { outcome: "sent", workId, address, launched: work.herdrAddress === null };
+    });
+  }
+
+  /** Forwards external evidence only to a live terminal already owned by this lease. */
+  async deliverLiveExternal(workId: string, text: string): Promise<SendResult> {
+    return this.store.withWorkLock(workId, async () => {
+      const work = this.store.getWork(workId);
+      if (!work) return { outcome: "not_found" };
+      if (isTerminalWorkStatus(work.status)) return { outcome: "ignored_terminal", status: work.status };
+      if (work.status !== "running" && work.status !== "idle_warm") return { outcome: "failed", workId, reason: "lease_not_live" };
+      const bound = this.findTerminal(await this.readInventory(), work);
+      if (bound === "unknown") return { outcome: "unknown", reason: "inventory_unavailable" };
+      if (typeof bound === "string" || bound.state !== "live") return { outcome: "failed", workId, reason: "terminal_not_live" };
+      await this.deps.hcExec(["send", bound.address, redactOutbound(text, this.secrets())]);
+      return { outcome: "sent", workId, address: bound.address, launched: false };
     });
   }
 
@@ -1289,19 +1305,21 @@ export class HerdrExecutor {
   }
 
   /** `handed_off` preserves everything for a human; `stopped` terminates the terminal and removes the Bot-owned worktree. */
-  async stop(workId: string, disposition: TerminalWorkStatus): Promise<StopResult> {
+  async stop(workId: string, disposition: CloseWorkDisposition): Promise<StopResult> {
     return this.store.withWorkLock(workId, async () => {
       const work = this.store.getWork(workId);
       if (!work) return { outcome: "not_found" };
       if (isTerminalWorkStatus(work.status)) {
         return { outcome: work.status === disposition ? "already_terminal" : "disposition_conflict", status: work.status };
       }
-      this.store.transitionWork(workId, disposition, { errorReason: disposition === "handed_off" ? "forced_handoff" : "stopped" });
+      this.store.transitionWork(workId, disposition, disposition === "done" ? {} : { errorReason: disposition === "handed_off" ? "forced_handoff" : "stopped" });
       this.store.supersedeOpenGates(workId);
       const updated = this.store.getWork(workId)!;
       if (disposition === "handed_off") {
         this.store.recordFriction({ kind: "forced_handoff", workId, repo: work.repo, summary: "Work handed off to a human operator",
           details: { herdrAddress: work.herdrAddress, worktreePath: work.worktreePath } });
+        this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
+          payload: { status: disposition, herdr: "preserved", worktreeStatus: null } });
         await this.notify({ workId, status: "handed_off", summary: updated.summary, reason: "forced_handoff" });
         return { outcome: "committed_terminal", work: updated, herdr: "preserved", worktree: null };
       }
@@ -1327,7 +1345,13 @@ export class HerdrExecutor {
       if (work.worktreePath && (herdr === "killed" || herdr === "absent")) {
         const repo = this.deps.policy.current().repos.get(work.repo);
         try {
-          worktree = await this.port().cleanup(repo?.repoRoot ?? work.worktreePath, repo?.baseBranch ?? null, workId, work.worktreePath);
+          const port = this.port();
+          const root = repo?.repoRoot ?? work.worktreePath;
+          const base = repo?.baseBranch ?? null;
+          const cleanliness = disposition === "done" && port.inspectCleanliness
+            ? await port.inspectCleanliness(root, base, work.worktreePath) : "clean";
+          worktree = cleanliness === "clean" ? await port.cleanup(root, base, workId, work.worktreePath)
+            : cleanliness === "unavailable" ? { status: "unavailable", reason: cleanliness } : { status: "blocked", reason: cleanliness };
         } catch {
           worktree = { status: "unavailable" };
         }
@@ -1338,7 +1362,9 @@ export class HerdrExecutor {
           this.store.updateWork(workId, { worktreePath: null });
         }
       }
-      await this.notify({ workId, status: "stopped", summary: updated.summary, reason: "stopped" });
+      this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
+        payload: { status: disposition, herdr, worktreeStatus: worktree?.status ?? null } });
+      await this.notify({ workId, status: disposition, summary: updated.summary, reason: disposition === "done" ? "closed" : "stopped" });
       return { outcome: "committed_terminal", work: this.store.getWork(workId)!, herdr, worktree };
     });
   }

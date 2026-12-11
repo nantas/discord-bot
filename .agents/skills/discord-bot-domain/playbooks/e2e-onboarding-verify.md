@@ -21,8 +21,8 @@ node "$verify" preflight --workflow "$workflow" --target-repo "$target_repo" --t
 ```
 
 1. 在获准实例登记目标仓和频道，安装受信 GitHub App，写入 v2 工作流。用 `/reload` 确认新的策略生效。
-2. 用获准 Discord 身份在目标频道逐条运行 `!start <目标>`。在本机清单核对原生 Pi、隔离工作树和目标分支基线。查看 `task.md`，确认目标仓及 `workId`。
-3. 在获准测试仓提交一条引用该 `workId` 的 GitHub 评论，确认原 worker 收到。让 Worker 写一个 `blocked` 回执，在 Discord 核对脱敏门禁，裁决后确认回送，最后检查 `completed` 回执、频道摘要与本地终态。
+2. 用获准 Discord 身份在目标频道用自然语言派发一个真实改动需求，控制面默认续接或创建该频道唯一未结租约并启动隔离工作树中的原生 Pi。在本机清单核对原生 Pi、隔离工作树和目标分支基线；用 `node cli.ts works --state-dir "$state_dir" --json` 核对租约状态与 `pi_session_id`，用 `/buckets [关键词]` 确认对话已入当日桶。
+3. 在获准测试仓提交一条引用该租约 `workId` 的 GitHub 评论，确认原 worker 收到。让 Worker 写一个 `blocked` 回执，在 Discord 核对脱敏门禁，裁决后确认回送，最后检查 `completed` 回执、结构化结果卡与本地终态。再验证回收链路：等待空闲 20 分钟后租约转 `hibernated`（无终端属正常），`cli.ts audit` 核对 Herdr 清单状态；随后用 `/close` 或 `/close handoff` 显式关闭或移交，确认干净工作树回收或现场保留。
 
 旧 `live-review`、`live-consult`、`live-exec`、`live-issue-create` 的进程内运行器已退役。以上步骤使用当前 Herdr 执行路径。记录实际模型、目标仓 SHA、工作 ID、观察窗口和结果。
 

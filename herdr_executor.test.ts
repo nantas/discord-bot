@@ -391,6 +391,8 @@ test("stop with handed_off preserves the terminal and worktree; stop with stoppe
   assert.deepEqual(h.store.listFrictions({ workId: "w-1" }).map(friction => friction.kind), ["forced_handoff"]);
   assert.equal(h.store.listOpenGates("w-1").length, 0, "open gates are superseded");
   assert.equal(h.updates.at(-1)?.status, "handed_off");
+  assert.deepEqual(JSON.parse(h.store.listHandoffEventsAfter(channel).at(-1)!.payloadRedacted),
+    { status: "handed_off", herdr: "preserved", worktreeStatus: null });
   assert.deepEqual(await h.executor.stop("w-1", "handed_off"), { outcome: "already_terminal", status: "handed_off" });
   assert.deepEqual(await h.executor.stop("w-1", "stopped"), { outcome: "disposition_conflict", status: "handed_off" });
   assert.deepEqual(await h.executor.stop("missing", "stopped"), { outcome: "not_found" });
@@ -420,6 +422,30 @@ test("stop with handed_off preserves the terminal and worktree; stop with stoppe
   assert.deepEqual(blocked.outcome === "committed_terminal" && blocked.worktree, { status: "blocked", reason: "dirty_worktree" });
   assert.deepEqual(h.store.listFrictions({ workId: "w-3" }).map(friction => friction.kind), ["watchdog_alert"]);
   assert.ok(h.store.getWork("w-3")?.worktreePath, "a blocked worktree path stays recorded for the operator");
+});
+
+test("done closes clean leases and preserves dirty worktrees", async context => {
+  const h = await harness(context);
+  for (const cleanliness of ["clean", "dirty_or_ahead", "unavailable"] as const) {
+    const id = `w-${cleanliness}`;
+    h.createWork(id);
+    const started = await h.executor.start(id);
+    assert.equal(started.outcome, "started");
+    if (started.outcome !== "started") throw new Error("not started");
+    h.wt.cleanliness = cleanliness;
+    const result = await h.executor.stop(id, "done");
+    assert.equal(result.outcome, "committed_terminal");
+    if (result.outcome !== "committed_terminal") throw new Error("not closed");
+    assert.equal(result.work.status, "done");
+    assert.equal(result.work.errorReason, null);
+    assert.equal(result.herdr, "killed");
+    assert.equal(h.wt.cleaned.includes(started.worktreePath), cleanliness === "clean");
+    assert.equal(existsSync(started.worktreePath), cleanliness !== "clean");
+    assert.equal(h.store.listFrictions({ workId: id }).some(item => item.kind === "watchdog_alert"), cleanliness !== "clean");
+    assert.deepEqual(JSON.parse(h.store.listHandoffEventsAfter(channel).at(-1)!.payloadRedacted),
+      { status: "done", herdr: "killed", worktreeStatus: cleanliness === "clean" ? "removed" : cleanliness === "unavailable" ? "unavailable" : "blocked" });
+    assert.equal(h.updates.at(-1)?.reason, "closed");
+  }
 });
 
 test("stop never kills a terminal the Bot does not own and tolerates an unknown inventory", async context => {
@@ -654,6 +680,45 @@ async function hibernate(h: Harness) {
   assert.equal(h.herdr.terminals.size, 0);
   return work;
 }
+
+test("external evidence is forwarded only to the owned live terminal of a stepped lease", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  const step = await dispatch(h);
+  if (step.outcome !== "sent") throw new Error(`Unexpected dispatch: ${step.outcome}`);
+  assert.deepEqual(await h.executor.send(leaseId, "ordinary follow-up"), { outcome: "failed", workId: leaseId, reason: "step_dispatch_required" });
+  const assertDelivery = async (text: string) => {
+    assert.deepEqual(await h.executor.deliverLiveExternal(leaseId, text),
+      { outcome: "sent", workId: leaseId, address: step.address, launched: false });
+    assert.deepEqual(h.herdr.calls.at(-1), ["send", step.address, text.replace(secret, "[REDACTED]")]);
+    assert.equal(h.store.listWorkSteps(leaseId).length, 1);
+  };
+  await assertDelivery(`external while running ${secret}`);
+  writeSession(h);
+  h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 1, status: "completed", summary: "Done" });
+  assert.equal((await h.executor.inspectOne(leaseId)).state, "idle_warm");
+  await assertDelivery("external while warm");
+
+  const terminal = h.herdr.terminals.get(step.address)!;
+  const ownedName = terminal.name;
+  terminal.name = "unrelated-terminal";
+  const sendCount = h.herdr.sent.length;
+  assert.deepEqual(await h.executor.deliverLiveExternal(leaseId, "external with conflicting ownership"),
+    { outcome: "failed", workId: leaseId, reason: "terminal_not_live" });
+  assert.equal(h.herdr.sent.length, sendCount);
+  terminal.name = ownedName;
+  h.clock.now += idleTtlMs;
+  await h.executor.reapIdleLeases();
+  assert.equal(h.store.getWork(leaseId)?.status, "hibernated");
+  const callCount = h.herdr.calls.length;
+  assert.deepEqual(await h.executor.deliverLiveExternal(leaseId, "external while asleep"),
+    { outcome: "failed", workId: leaseId, reason: "lease_not_live" });
+  assert.equal(h.herdr.calls.length, callCount, "hibernated delivery requires no Herdr invocation");
+  h.store.transitionWork(leaseId, "done");
+  assert.deepEqual(await h.executor.deliverLiveExternal(leaseId, "external after close"), { outcome: "ignored_terminal", status: "done" });
+  assert.deepEqual(await h.executor.deliverLiveExternal("missing", "external without a lease"), { outcome: "not_found" });
+  assert.equal(h.herdr.calls.length, callCount);
+});
 
 function assertPiCommand(args: string[], sessionPath: string) {
   const dirs = [dirname(process.execPath), "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
