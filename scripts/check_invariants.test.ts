@@ -24,8 +24,7 @@ console.log(response.hidden_finished);`;
   assert.ok(errors.every(error => /listLocalHerdrInventory or parseLocalHerdrInventory from herdr_inventory\.ts/.test(error)));
   assert.deepEqual(checkHerdrInventorySource("herdr_inventory.ts", source), []);
   assert.deepEqual(checkHerdrInventorySource("fixture.test.ts", source), []);
-  assert.deepEqual(checkHerdrInventorySource("production.ts", `// hc ls --all --json\nawait hc(['get', '--json', 't7']);`), []);
-});
+  assert.equal(checkHerdrInventorySource("production.ts", `// hc ls --all --json\nawait hc(['get', '--json', 't7']);`).length, 1);});
 
 test("the inventory guard distinguishes Herdr argv from package-manager argv", () => {
   for (const source of [
@@ -62,6 +61,17 @@ test("the inventory guard resolves local string variables used as Herdr argv ele
   const declaration = `const command = 'ls'; const all = '--all'; const json = '--json';`;
   assert.equal(checkHerdrInventorySource("runtime.ts", `${declaration}\nawait hc([command, all, json]);`).length, 1);
   assert.deepEqual(checkHerdrInventorySource("runtime.ts", `${declaration}\nawait execFile('npm', [command, all, json]);`), []);
+});
+
+test("the inventory guard rejects direct hc get --json outside the owner", () => {
+  const direct = 'await hcExec(["get", address, "--json"]);';
+  const shellString = 'await shell("hc get t1 --json");';
+  const singleQuoted = 'await shell("hc get \'t7\' --json");';
+  assert.equal(checkHerdrInventorySource("production.ts", direct).length, 1);
+  assert.equal(checkHerdrInventorySource("production.ts", shellString).length, 1);
+  assert.equal(checkHerdrInventorySource("production.ts", singleQuoted).length, 1);
+  assert.deepEqual(checkHerdrInventorySource("herdr_inventory.ts", `${direct}\n${shellString}`), []);
+  assert.deepEqual(checkHerdrInventorySource("fixture.test.ts", `${direct}\n${shellString}`), []);
 });
 
 test("the inventory exception requires a same-line reason, valid expiry and approver", () => {

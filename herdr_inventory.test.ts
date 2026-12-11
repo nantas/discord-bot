@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { listLocalHerdrInventory, localTerminalOccupiesWorkspace, parseLocalHerdrInventory } from "./herdr_inventory.ts";
+import { getLocalHerdrTerminal, isPiIdleTerminal, listLocalHerdrInventory, localTerminalOccupiesWorkspace,
+  parseLocalHerdrInventory, parseLocalHerdrTerminal, type LocalTerminal, type LocalTerminalAddress } from "./herdr_inventory.ts";
 
 const local = { address: "t17", state: "live", cwd: "/fixture/other", parent: null };
 const remote = { address: "linux-work/t17", state: "live", cwd: "/home/nantas" };
@@ -27,6 +28,61 @@ test("inventory rejects malformed rows, duplicate local addresses, and invalid h
     assert.equal(parseLocalHerdrInventory(JSON.stringify(response)), "unknown", JSON.stringify(response));
   }
   assert.equal(parseLocalHerdrInventory("invalid JSON"), "unknown");
+});
+
+test("inventory normalizes hc ls string statuses and hc get object statuses with agent fields", () => {
+  const snapshot = parseLocalHerdrInventory(JSON.stringify({ terminals: [
+    { address: "t1", state: "live", status: "idle", agent: "pi" },
+    { address: "t2", state: "live", status: "working" },
+    { address: "t3", state: "live", status: { app: "pi", state: "idle", msg: "waiting" } },
+    { address: "t4", state: "live", status: null },
+  ] }));
+  assert.ok(typeof snapshot !== "string");
+  assert.deepEqual(snapshot.terminals.map(row => [row.address, row.status, row.agent]), [
+    ["t1", "idle", "pi"], ["t2", "working", undefined], ["t3", "idle", "pi"], ["t4", undefined, undefined],
+  ]);
+  // Malformed non-string/non-object status and agent values fail closed.
+  for (const malformed of [17, true, ["idle"], { app: "pi", state: 17 }, { app: "pi" }]) {
+    assert.equal(parseLocalHerdrInventory(JSON.stringify({ terminals: [{ address: "t1", state: "live", status: malformed }] })),
+      "unknown", JSON.stringify(malformed));
+  }
+  assert.equal(parseLocalHerdrInventory(JSON.stringify({ terminals: [{ address: "t1", state: "live", agent: 17 }] })), "unknown");
+});
+
+const idleAddress = "t1" as LocalTerminalAddress;
+const idlePi: LocalTerminal = { address: idleAddress, state: "live", status: "idle", agent: "pi" };
+const idleDefaults = { parent: undefined, cwd: undefined, name: undefined, exit_code: undefined, created_ms: undefined, turn: undefined };
+
+test("parseLocalHerdrTerminal and getLocalHerdrTerminal parse single hc get responses", async () => {
+  const direct = parseLocalHerdrTerminal(JSON.stringify(idlePi));
+  assert.ok(direct !== "unknown");
+  assert.deepEqual(direct, { ...idlePi, ...idleDefaults });
+  assert.deepEqual(parseLocalHerdrTerminal(JSON.stringify({ address: "t1", state: "live", status: { app: "pi", state: "idle" } })),
+    { ...idlePi, ...idleDefaults });
+  assert.deepEqual(parseLocalHerdrTerminal(JSON.stringify({ address: "t1", state: "live", name: null, parent: null,
+    exit_code: null, cwd: "/fixture/workspace", status: { app: "pi", state: "idle" } })),
+    { ...idlePi, ...idleDefaults, cwd: "/fixture/workspace" });
+  assert.equal(parseLocalHerdrTerminal(JSON.stringify({ address: "t1", state: "live", name: 123 })), "unknown");
+  for (const raw of ["invalid JSON", "null", JSON.stringify({ address: "linux-work/t1", state: "live" }),
+    JSON.stringify({ address: "t2", state: "weird", status: "idle" })]) {
+    assert.equal(parseLocalHerdrTerminal(raw), "unknown", raw);
+  }
+  const parsed = await getLocalHerdrTerminal(async args => {
+    assert.deepEqual(args, ["get", idleAddress, "--json"]);
+    return JSON.stringify(idlePi);
+  }, idleAddress);
+  assert.deepEqual(parsed, { ...idlePi, ...idleDefaults });
+  assert.equal(await getLocalHerdrTerminal(async () => JSON.stringify({ ...idlePi, address: "t9" }), idleAddress), "unknown");
+  assert.equal(await getLocalHerdrTerminal(async () => "broken", idleAddress), "unknown");
+});
+
+test("isPiIdleTerminal accepts only live idle pi (or unspecified-agent) terminals", () => {
+  assert.equal(isPiIdleTerminal({ state: "live", status: "idle", agent: "pi" }), true);
+  assert.equal(isPiIdleTerminal({ state: "live", status: "idle" }), true);
+  assert.equal(isPiIdleTerminal({ state: "live", status: "idle", agent: "zsh" }), false);
+  assert.equal(isPiIdleTerminal({ state: "live", status: "working", agent: "pi" }), false);
+  assert.equal(isPiIdleTerminal({ state: "finished", status: "idle", agent: "pi" }), false);
+  assert.equal(isPiIdleTerminal({ state: "live", status: undefined, agent: "pi" }), false);
 });
 
 test("occupancy fails closed for incomplete inventories and unverifiable local CWDs", () => {

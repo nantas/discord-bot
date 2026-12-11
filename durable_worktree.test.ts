@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { buildReadOnlyWorkspaceSeatbeltCommand, gitWorktrees, resolveWorkspaceReadPath } from "./durable_worktree.ts";
+import { buildReadOnlyWorkspaceSeatbeltCommand, gitWorktrees, inspectCleanliness, resolveWorkspaceReadPath } from "./durable_worktree.ts";
 import type { Workflow } from "./durable_v2_types.ts";
 
 const id = "0123456789abcdef".repeat(4);
@@ -673,4 +673,147 @@ test("macOS Seatbelt read-only workspace command confines reads to workspace and
     (error: { status?: number; stderr?: string }) => error.status !== 0 && /Operation not permitted|Permission denied/i.test(error.stderr ?? ""),
   );
   assert.equal(existsSync(join(workspace, "write-attempt.txt")), false);
+});
+
+test("inspectCleanliness reports clean for clean worktree with origin/<baseBranch>, local <baseBranch>, and null/undefined baseBranch", async t => {
+  const root = scratch(t, tmpdir());
+  const repo = join(root, "repo");
+  mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "main");
+  writeFileSync(join(repo, "tracked.txt"), "initial\n");
+  git(repo, "add", "tracked.txt");
+  git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgSign=false",
+    "-c", "core.hooksPath=/dev/null", "commit", "-qm", "initial");
+
+  const wt = join(root, "wt-clean");
+  git(repo, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-qb", "feat/clean", wt, "main");
+
+  // Local-only baseBranch ("main")
+  assert.equal(await inspectCleanliness(repo, "main", wt, { trustedRoots: [root] }), "clean");
+  // null / undefined baseBranch falls back to repoRoot HEAD
+  assert.equal(await inspectCleanliness(repo, null, wt, { trustedRoots: [root] }), "clean");
+  assert.equal(await inspectCleanliness(repo, undefined, wt, { trustedRoots: [root] }), "clean");
+
+  // With refs/remotes/origin/main
+  const mainSha = git(repo, "rev-parse", "main");
+  git(repo, "update-ref", "refs/remotes/origin/main", mainSha);
+  assert.equal(await inspectCleanliness(repo, "main", wt), "clean");
+});
+
+test("inspectCleanliness reports dirty_or_ahead for unstaged, staged, untracked, and skip-worktree changes", async t => {
+  const root = scratch(t, tmpdir());
+  const repo = join(root, "repo");
+  mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "main");
+  writeFileSync(join(repo, "tracked.txt"), "initial\n");
+  git(repo, "add", "tracked.txt");
+  git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgSign=false",
+    "-c", "core.hooksPath=/dev/null", "commit", "-qm", "initial");
+
+  const wt = join(root, "wt-dirty");
+  git(repo, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-qb", "feat/dirty", wt, "main");
+
+  // 1. Unstaged modification
+  writeFileSync(join(wt, "tracked.txt"), "unstaged\n");
+  assert.equal(await inspectCleanliness(repo, "main", wt), "dirty_or_ahead");
+  git(wt, "checkout", "--", "tracked.txt");
+  assert.equal(await inspectCleanliness(repo, "main", wt), "clean");
+
+  // 2. Staged change
+  writeFileSync(join(wt, "tracked.txt"), "staged\n");
+  git(wt, "add", "tracked.txt");
+  assert.equal(await inspectCleanliness(repo, "main", wt), "dirty_or_ahead");
+  git(wt, "reset", "--hard", "HEAD", "-q");
+  assert.equal(await inspectCleanliness(repo, "main", wt), "clean");
+
+  // 3. Untracked file
+  writeFileSync(join(wt, "untracked.txt"), "untracked\n");
+  assert.equal(await inspectCleanliness(repo, "main", wt), "dirty_or_ahead");
+  rmSync(join(wt, "untracked.txt"));
+  assert.equal(await inspectCleanliness(repo, "main", wt), "clean");
+
+  // 4. Skip-worktree index flag
+  git(wt, "update-index", "--skip-worktree", "tracked.txt");
+  assert.equal(await inspectCleanliness(repo, "main", wt), "dirty_or_ahead");
+});
+
+test("inspectCleanliness reports dirty_or_ahead for ahead commits and clean once merged into origin/<baseBranch>", async t => {
+  const root = scratch(t, tmpdir());
+  const repo = join(root, "repo");
+  mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "main");
+  writeFileSync(join(repo, "tracked.txt"), "initial\n");
+  git(repo, "add", "tracked.txt");
+  git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgSign=false",
+    "-c", "core.hooksPath=/dev/null", "commit", "-qm", "initial");
+  git(repo, "update-ref", "refs/remotes/origin/main", git(repo, "rev-parse", "main"));
+
+  const wt = join(root, "wt-ahead");
+  git(repo, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-qb", "feat/ahead", wt, "main");
+
+  writeFileSync(join(wt, "tracked.txt"), "committed\n");
+  git(wt, "add", "tracked.txt");
+  git(wt, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgSign=false",
+    "-c", "core.hooksPath=/dev/null", "commit", "-qm", "ahead commit");
+
+  // Clean working tree, but 1 commit ahead of origin/main -> dirty_or_ahead
+  assert.equal(await inspectCleanliness(repo, "main", wt), "dirty_or_ahead");
+
+  // Fast-forward origin/main to include the commit -> 0 ahead commits -> clean
+  const aheadSha = git(wt, "rev-parse", "HEAD");
+  git(repo, "update-ref", "refs/remotes/origin/main", aheadSha);
+  assert.equal(await inspectCleanliness(repo, "main", wt), "clean");
+});
+
+test("inspectCleanliness fails closed to unavailable on invalid, missing, main, untrusted, in-progress, or aborted inputs", async t => {
+  const root = scratch(t, tmpdir());
+  const otherRoot = scratch(t, tmpdir());
+  const repo = join(root, "repo");
+  mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "main");
+  writeFileSync(join(repo, "tracked.txt"), "initial\n");
+  git(repo, "add", "tracked.txt");
+  git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgSign=false",
+    "-c", "core.hooksPath=/dev/null", "commit", "-qm", "initial");
+
+  const wt = join(root, "wt-check");
+  git(repo, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-qb", "feat/check", wt, "main");
+  const wtGitDir = git(wt, "rev-parse", "--path-format=absolute", "--git-dir");
+
+  // Missing worktree
+  assert.equal(await inspectCleanliness(repo, "main", join(root, "missing-wt")), "unavailable");
+  // Main repo path passed as worktree
+  assert.equal(await inspectCleanliness(repo, "main", repo), "unavailable");
+  // Relative paths
+  assert.equal(await inspectCleanliness("relative/repo", "main", wt), "unavailable");
+  assert.equal(await inspectCleanliness(repo, "main", "relative/wt"), "unavailable");
+  // Invalid baseBranch
+  assert.equal(await inspectCleanliness(repo, "", wt), "unavailable");
+  assert.equal(await inspectCleanliness(repo, "HEAD", wt), "unavailable");
+  assert.equal(await inspectCleanliness(repo, "bad..branch", wt), "unavailable");
+  // Missing baseBranch ref
+  assert.equal(await inspectCleanliness(repo, "nonexistent-branch", wt), "unavailable");
+  // Untrusted path outside trustedRoots
+  assert.equal(await inspectCleanliness(repo, "main", wt, { trustedRoots: [otherRoot] }), "unavailable");
+  // Symlink worktree
+  const symlinkWt = join(root, "wt-symlink");
+  symlinkSync(wt, symlinkWt);
+  assert.equal(await inspectCleanliness(repo, "main", symlinkWt), "unavailable");
+  // Aborted signal
+  const ac = new AbortController();
+  ac.abort();
+  assert.equal(await inspectCleanliness(repo, "main", wt, { signal: ac.signal }), "unavailable");
+
+  // MERGE_HEAD in progress
+  const headSha = git(wt, "rev-parse", "HEAD");
+  writeFileSync(join(wtGitDir, "MERGE_HEAD"), `${headSha}\n`);
+  assert.equal(await inspectCleanliness(repo, "main", wt), "unavailable");
+  rmSync(join(wtGitDir, "MERGE_HEAD"));
+  assert.equal(await inspectCleanliness(repo, "main", wt), "clean");
+
+  // .lock file in progress
+  writeFileSync(join(wtGitDir, "index.lock"), "");
+  assert.equal(await inspectCleanliness(repo, "main", wt), "unavailable");
+  rmSync(join(wtGitDir, "index.lock"));
+  assert.equal(await inspectCleanliness(repo, "main", wt), "clean");
 });
