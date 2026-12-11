@@ -1163,6 +1163,18 @@ export class HerdrExecutor {
     const { workId } = work;
     const repo = this.deps.policy.current().repos?.get(work.repo);
     if (!repo || !work.worktreePath || !work.sessionPath || !work.taskPath) return { state: "unknown", workId };
+    let worktreePath: string;
+    try {
+      worktreePath = this.trustedWorktreePath(work.worktreePath, repo);
+      // Canonicalization follows symlinks, so also check the recorded directory entry.
+      if (!lstatSync(resolve(work.worktreePath), { throwIfNoEntry: false })?.isDirectory() ||
+          !lstatSync(worktreePath, { throwIfNoEntry: false })?.isDirectory()) {
+        throw new Error("invalid_worktree_path");
+      }
+    } catch {
+      this.ownershipFriction(work, "invalid_worktree_path");
+      return { state: "unknown", workId };
+    }
     if (work.piSessionId !== null) {
       const sessionError = this.validateColdWake(work);
       if (sessionError) {
@@ -1170,12 +1182,12 @@ export class HerdrExecutor {
         return { state: "unknown", workId };
       }
     }
-    if (snapshot === "unknown" || localTerminalOccupiesWorkspace(work.worktreePath, snapshot) !== "clear") {
+    if (snapshot === "unknown" || localTerminalOccupiesWorkspace(worktreePath, snapshot) !== "clear") {
       this.ownershipFriction(work, "ownership_mismatch");
       return { state: "unknown", workId };
     }
     try {
-      const address = await this.runPi(work, work.worktreePath, work.sessionPath);
+      const address = await this.runPi(work, worktreePath, work.sessionPath);
       const current = this.store.getWork(workId)!;
       const ready = await this.waitForPiIdle(current, address);
       if (!ready) return { state: "running", work: current, address, herdrStatus: null };

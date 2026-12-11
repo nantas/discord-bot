@@ -92,7 +92,26 @@ test("isPiIdleTerminal accepts only live idle pi (or unspecified-agent) terminal
 
   const withPiApp = parseLocalHerdrTerminal(JSON.stringify({ address: "t1", state: "live", status: { app: "pi", state: "idle" } }));
   assert.ok(withPiApp !== "unknown");
+  assert.equal(withPiApp.agent, "pi");
   assert.equal(isPiIdleTerminal(withPiApp), true);
+});
+
+test("hc get object status requires app even with a top-level pi agent", () => {
+  const terminal = parseLocalHerdrTerminal(JSON.stringify({ address: "t1", state: "live", agent: "pi", status: { state: "idle" } }));
+  assert.ok(terminal !== "unknown");
+  assert.equal(terminal.status, "idle");
+  assert.equal(terminal.agent, "");
+  assert.equal(isPiIdleTerminal(terminal), false);
+});
+
+test("hc ls string idle status accepts a pi agent or an omitted agent", () => {
+  const snapshot = parseLocalHerdrInventory(JSON.stringify({ terminals: [
+    { address: "t1", state: "live", status: "idle" },
+    { address: "t2", state: "live", status: "idle", agent: "pi" },
+  ] }));
+  assert.ok(snapshot !== "unknown");
+  assert.deepEqual(snapshot.terminals.map(terminal => terminal.agent), [undefined, "pi"]);
+  assert.deepEqual(snapshot.terminals.map(isPiIdleTerminal), [true, true]);
 });
 
 test("occupancy fails closed for incomplete inventories and unverifiable local CWDs", () => {

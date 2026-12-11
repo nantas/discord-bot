@@ -21,7 +21,8 @@ function fakeHerdr() {
   const sent: { address: string; text: string }[] = [];
   const state = {
     inventoryUnavailable: false, inventoryJson: undefined as string | undefined, runFails: false, runAddress: undefined as string | undefined, counter: 0,
-    runStatus: "idle" as Terminal["status"], runState: "live" as Terminal["state"], getStatus: null as { app: string; state: string } | null,
+    runStatus: "idle" as Terminal["status"], runState: "live" as Terminal["state"],
+    getStatus: null as { app?: string; state: string } | null, getAgent: undefined as string | undefined,
     beforeCommand: undefined as ((args: readonly string[]) => Promise<void>) | undefined,
   };
   const hcExec = async (args: readonly string[]) => {
@@ -42,7 +43,7 @@ function fakeHerdr() {
     }
     if (list[0] === "get") {
       assert.deepEqual(list, ["get", list[1], "--json"]);
-      return JSON.stringify({ ...terminals.get(list[1]!), status: state.getStatus });
+      return JSON.stringify({ ...terminals.get(list[1]!), status: state.getStatus, agent: state.getAgent });
     }
     if (list[0] === "send") { sent.push({ address: list[1]!, text: list[2]! }); return ""; }
     if (list[0] === "kill") { const terminal = terminals.get(list[1]!); if (terminal) terminal.state = "finished"; return ""; }
@@ -1077,38 +1078,59 @@ test("pre-runPi crash with valid repo recovers by launching Pi and delivering st
   assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "sent");
 });
 
-test("hc get object status missing app pi keeps dispatchStep pending with 0 sends", async context => {
-  const h = await harness(context);
-  h.createWork(leaseId);
-  const baseExec = h.herdr.hcExec;
-  const result = await new HerdrExecutor({
-    store: h.store,
-    stateDir: join(h.root, "state"),
-    policy: { current: () => ({
-      trustedRoots: [join(h.root, "trusted")],
-      repos: new Map([["owner/repo", { repoRoot: h.repoRoot, repository: "owner/repo", baseBranch: "dev" }]]),
-      herdr: { piBin: "/fixture/pi" },
-    }), knownSecrets: () => [] } as never,
-    worktrees: h.wt,
-    now: () => h.clock.now,
-    readyTimeoutMs: 50,
-    sleep: async ms => { h.clock.now += ms; },
-    hcExec: async args => {
-      if (args[0] === "ls") {
-        const parsed = JSON.parse(await baseExec(args));
-        for (const terminal of parsed.terminals) terminal.status = null;
-        return JSON.stringify(parsed);
-      }
-      if (args[0] === "get") {
-        const parsed = JSON.parse(await baseExec(args));
-        parsed.status = { state: "idle" };
-        delete parsed.agent;
-        return JSON.stringify(parsed);
-      }
-      return baseExec(args);
-    },
-  }).dispatchStep({ workId: leaseId, intentRedacted: "one", contextMarkdown: "one" });
-  assert.equal(result.outcome, "pending");
-  assert.equal(h.herdr.sent.length, 0);
-  assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "pending");
-});
+for (const invalidPath of ["outside current trusted roots", "repo root", "symlink", "missing directory"]) {
+  test(`pre-runPi recovery preserves the pending step (${invalidPath})`, async context => {
+    const h = await harness(context);
+    const workDir = join(h.root, "state", "works", leaseId);
+    const worktreeDir = join(h.root, "trusted", "wt-prelaunch");
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(worktreeDir);
+    const taskPath = join(workDir, "task.md");
+    const contextPath = join(workDir, "step-1-context.md");
+    const receiptPath = join(workDir, "step-1.json");
+    const sessionPath = join(workDir, "session.jsonl");
+    writeFileSync(taskPath, "step task");
+    writeFileSync(contextPath, "step context");
+    const formerlyTrustedPath = join(h.root, "previously-trusted", "worktree");
+    mkdirSync(formerlyTrustedPath, { recursive: true });
+    const symlinkPath = join(h.root, "trusted", "worktree-link");
+    symlinkSync(worktreeDir, symlinkPath, "dir");
+    const worktreePath = {
+      "outside current trusted roots": formerlyTrustedPath,
+      "repo root": h.repoRoot,
+      "symlink": symlinkPath,
+      "missing directory": join(h.root, "trusted", "missing"),
+    }[invalidPath]!;
+    h.createWork(leaseId);
+    h.store.updateWork(leaseId, { worktreePath, taskPath, sessionPath, receiptPath });
+    h.store.createWorkStep({ workId: leaseId, stepSeq: 1, intent: "step one", contextPath, receiptPath });
+
+    assert.deepEqual(await h.executor.inspectOne(leaseId), { state: "unknown", workId: leaseId });
+    assert.equal(h.herdr.runs().length, 0);
+    assert.equal(h.herdr.sent.length, 0);
+    assert.deepEqual(h.store.listEffects(leaseId), []);
+    assert.equal(h.store.getWork(leaseId)?.status, "running");
+    assert.equal(h.store.getWork(leaseId)?.worktreePath, worktreePath);
+    assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "pending");
+    assert.equal(readFileSync(taskPath, "utf8"), "step task");
+    assert.equal(readFileSync(contextPath, "utf8"), "step context");
+    const [friction] = h.store.listFrictions({ workId: leaseId, kind: "watchdog_alert" });
+    assert.deepEqual(JSON.parse(friction!.detailsJson!), { reason: "invalid_worktree_path" });
+  });
+}
+
+for (const agent of [undefined, "pi"]) {
+  test(`hc get object status missing app keeps dispatchStep pending with top-level agent ${agent}`, async context => {
+    const h = await harness(context);
+    h.createWork(leaseId);
+    h.herdr.state.runStatus = null;
+    h.herdr.state.getStatus = { state: "idle" };
+    h.herdr.state.getAgent = agent;
+
+    const result = await h.executor.dispatchStep({ workId: leaseId, intentRedacted: "one", contextMarkdown: "one" });
+    assert.ok(h.herdr.calls.some(call => call[0] === "get"));
+    assert.equal(result.outcome, "pending");
+    assert.equal(h.herdr.sent.length, 0);
+    assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "pending");
+  });
+}
