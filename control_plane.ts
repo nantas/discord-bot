@@ -150,7 +150,7 @@ export class ControlPlane {
   async inspect(actor?: { userId: string; channelId: string }): Promise<string> {
     const policy = this.deps.policy.current();
     const visible = this.repoVisibility(actor);
-    const works = this.store.listWorks({ limit: 30 }).filter(work => visible(work.repo));
+    const works = this.store.listWorks({ limit: actor ? -1 : 30 }).filter(work => visible(work.repo)).slice(0, 30);
     const inventory: LocalInventoryResult = await this.safe(() => listLocalHerdrInventory(this.deps.hcExec), "unknown") as LocalInventoryResult;
     const view = redactObject({
       repos: [...policy.repos.values()].filter(repo => visible(repo.repository)).map(repo => ({ repository: repo.repository, channelId: repo.channelId, baseBranch: repo.baseBranch, approverGroup: repo.approverGroup })),
@@ -159,7 +159,10 @@ export class ControlPlane {
         herdrAddress: work.herdrAddress, updatedAt: work.updatedAt, summary: work.summary === null ? null : oneLine(work.summary, 300), errorReason: work.errorReason })),
       gates: this.store.listOpenGates().filter(gate => visible(this.store.getWork(gate.workId)?.repo)).map(gate => ({ gateId: gate.gateId, workId: gate.workId, kind: gate.kind, title: oneLine(gate.title, 200), payloadHash: gate.payloadHash,
         options: gateOptions(gate), preview: oneLine(gate.redactedPayload, 300), expiresAt: gate.expiresAt })),
-      frictions: this.store.listFrictions({ limit: 20 }).filter(friction => visible(friction.repo ?? (friction.workId ? this.store.getWork(friction.workId)?.repo : undefined))).map(friction => ({ kind: friction.kind, workId: friction.workId, repo: friction.repo, summary: oneLine(friction.summary, 200), createdAt: friction.createdAt })),
+      frictions: this.store.listFrictions({ limit: actor ? -1 : 20 })
+        .filter(friction => visible(friction.repo ?? (friction.workId ? this.store.getWork(friction.workId)?.repo : undefined)))
+        .slice(0, 20).map(friction => ({ kind: friction.kind, workId: friction.workId, repo: friction.repo,
+          summary: oneLine(friction.summary, 200), createdAt: friction.createdAt })),
       unknownEffects: this.store.listUnknownEffects().filter(effect => visible(effect.workId ? this.store.getWork(effect.workId)?.repo : undefined)).map(effect => ({ effectId: effect.effectId, workId: effect.workId, kind: effect.kind })),
       herdr: inventory === "unknown" ? "unknown" : { complete: inventory.complete, remoteCount: inventory.remoteCount,
         terminals: inventory.terminals.filter(terminal => !actor || works.some(work => work.herdrAddress === terminal.address)).map(terminal => ({ address: terminal.address, state: terminal.state, name: terminal.name, status: terminal.status })) },
@@ -262,7 +265,8 @@ export class ControlPlane {
           `健康：${clip(JSON.stringify(redactObject(this.deps.health() as object, this.secrets())), 600)}`].join("\n"));
       }
       case "works": {
-        const works = (head === "all" ? store.listWorks({ limit: 30 }) : store.listActiveWorks()).filter(work => visible(work.repo));
+        const visibleWorks = (head === "all" ? store.listWorks({ limit: -1 }) : store.listActiveWorks()).filter(work => visible(work.repo));
+        const works = head === "all" ? visibleWorks.slice(0, 30) : visibleWorks;
         if (!works.length) return this.out("当前没有活跃工作。用 `/works all` 查看最近记录。");
         return this.out(works.map(work => `• \`${work.workId}\` [${work.repo}] ${workLabels[work.status]} · ${oneLine(work.objective, 100)}` +
           (work.summary ? `\n  ${oneLine(work.summary, 200)}` : "") + (work.errorReason ? `\n  原因：${oneLine(work.errorReason, 100)}` : "")).join("\n"));
@@ -274,8 +278,8 @@ export class ControlPlane {
           `\n  ${oneLine(gate.redactedPayload, 200)}`).join("\n"));
       }
       case "frictions": {
-        const frictions = store.listFrictions({ limit: 10 }).filter(friction =>
-          visible(friction.repo ?? (friction.workId ? store.getWork(friction.workId)?.repo : undefined)));
+        const frictions = store.listFrictions({ limit: -1 }).filter(friction =>
+          visible(friction.repo ?? (friction.workId ? store.getWork(friction.workId)?.repo : undefined))).slice(0, 10);
         if (!frictions.length) return this.out("没有记录到摩擦。");
         return this.out(frictions.map(friction => `• ${friction.createdAt.slice(0, 19).replace("T", " ")} ${friction.kind}${friction.workId ? ` ${friction.workId}` : ""} · ${oneLine(friction.summary, 200)}`).join("\n"));
       }
@@ -285,7 +289,7 @@ export class ControlPlane {
           : this.out(`配置重载失败，沿用上一次有效配置：${reloaded.error}`);
       }
       case "repos":
-        return this.repos(head ?? "list", rest);
+        return this.repos(head ?? "list", rest, actor);
       case "start": {
         const repo = this.deps.policy.resolveRepoForChannel(actor.channelId);
         if (!repo) return this.out("当前频道没有唯一绑定的仓库，无法启动工作。");
@@ -310,8 +314,22 @@ export class ControlPlane {
     }
   }
 
-  private async repos(sub: string, args: string[]): Promise<string> {
-    const registryPath = this.deps.policy.current().registryPath ?? defaultRegistryPath;
+  private async repos(sub: string, args: string[], actor: { channelId: string; userId: string }): Promise<string> {
+    const { policy } = this.deps;
+    const current = policy.current();
+    const operatorGroup = current.selfDeploy?.operatorGroup;
+    const isGlobalOperator = Boolean(operatorGroup && policy.isDiscordApprover(actor.userId, operatorGroup));
+    const registryPath = current.registryPath ?? defaultRegistryPath;
+    if (!isGlobalOperator) {
+      if (sub !== "list") return this.out("该账号无权修改仓库注册表。");
+      try {
+        const { repos } = discoverRegistryRepos({ registryPath });
+        const visible = repos.filter(repo => repo.repository && policy.canReadRepoInChannel(actor.userId, actor.channelId, repo.repository));
+        return this.out(visible.map(repo => `• ${repo.id} ${repo.repository}`).join("\n") || "没有可查看的仓库注册表条目。");
+      } catch {
+        return this.out("暂时无法读取仓库注册表。");
+      }
+    }
     const [id, path] = args;
     if (sub !== "list" && !id) return this.out("用法：`/repos list|add <id> <path>|update <id> <path>|enable <id>|disable <id>|remove <id>`");
     if ((sub === "add" || sub === "update") && !path) return this.out("`add` 和 `update` 需要仓库路径。");

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { ControlStore } from "./control_store.ts";
 import type { ControlDiscordPort, ControlPlaneDeps } from "./control_plane.ts";
@@ -13,10 +14,14 @@ import { discoverRegistryRepos } from "./repo_registry.ts";
 
 const approver = "42";
 const outsider = "43";
+const repoAActor = { userId: "44", channelId: "900" };
+const repoBActor = { userId: "45", channelId: "902" };
 const secret = "synthetic-control-plane-secret";
 const self = { repository: "owner/discord-bot", repoRoot: "/example/bot", channelId: "900", approverGroup: "ops" };
 const repo = { repository: "owner/project", repoRoot: "/example/project", baseBranch: "main", channelId: "900", approverGroup: "ops",
   serviceIdentity: null, routing: null, configRevision: "r1", source: "registry" as const, registryId: "owner/project" };
+const repoA = { ...repo, approverGroup: "repo-a", registryId: "repo-a" };
+const repoB = { ...repo, repository: "owner/other", channelId: repoBActor.channelId, approverGroup: "repo-b", registryId: "repo-b" };
 
 function fixture(context: TestContext) {
   const stateDir = mkdtempSync(join(tmpdir(), "control-plane-"));
@@ -29,11 +34,17 @@ function fixture(context: TestContext) {
   const current = () => ({ loadedAt: "2026-01-01T00:00:00.000Z", registryPath, repos: state.repos, excludedAuthors: ["self-bot"],
     discord: { channelIds: { main: "900" } }, selfDeploy: { repoPath: "/example/bot", operatorGroup: "ops" }, knownSecrets: [secret],
     approverGroups: new Map([["ops", { discordUserIds: [approver], githubUserIds: ["7"] }]]) });
-  const isDiscordApprover = (userId: string, group?: string) => userId === approver && (!group || group === state.approverGroup);
-  const resolveChannelBinding = (channelId: string) => channelId === "901" ? { kind: "ops" } : channelId === "900" ? { kind: "repo" } : undefined;
+  const groups = new Map([[repoAActor.userId, repoA.approverGroup], [repoBActor.userId, repoB.approverGroup]]);
+  const isDiscordApprover = (userId: string, group?: string) => {
+    const membership = userId === approver ? state.approverGroup : groups.get(userId);
+    return !!membership && (!group || group === membership);
+  };
+  const resolveChannelBinding = (channelId: string) => channelId === "901" ? { kind: "ops" }
+    : channelId === repoAActor.channelId || channelId === repoBActor.channelId ? { kind: "repo" } : undefined;
   const policy = { current, isDiscordApprover, isGithubApprover: (userId: string) => userId === "7",
     resolveChannelBinding,
-    isAuthorizedInChannel: (userId: string, channelId: string) => userId === approver && !!resolveChannelBinding(channelId),
+    isAuthorizedInChannel: (userId: string, channelId: string) => (userId === approver && !!resolveChannelBinding(channelId))
+      || (userId === repoAActor.userId && channelId === repoAActor.channelId) || (userId === repoBActor.userId && channelId === repoBActor.channelId),
     canReadRepoInChannel: (userId: string, channelId: string, target: string) => isDiscordApprover(userId, state.repos.get(target)?.approverGroup)
       && state.repos.has(target) && !!resolveChannelBinding(channelId),
     canWriteRepoInChannel: (userId: string, channelId: string, target: string) => channelId === "900" && target === repo.repository
@@ -84,7 +95,7 @@ function fixture(context: TestContext) {
   const plane = new ControlPlane({ store, policy, executor, discord, memory: () => memory, deploy,
     hcExec: async () => '{"terminals":[{"address":"t1","state":"live","name":"bot-x"}]}', health: () => ({ ready: true, token: secret }),
     shutdown: new AbortController() });
-  return { plane, store, calls, registryPath, state, faults, reloads: () => state.reloads };
+  return { plane, store, calls, registryPath, state, faults, reloads: () => state.reloads, advanceClock: () => { clock += 1_000; } };
 }
 
 const actor = { channelId: "900", userId: approver };
@@ -141,6 +152,71 @@ test("/repos manages the registry through repo_registry.ts and reloads the live 
   assert.deepEqual(readRegistry(f.registryPath), []);
   assert.match(await f.plane.command("repos", "enable missing", actor), /仓库注册表更新失败：registry_repo_unknown/);
   assert.equal(f.reloads(), 3);
+});
+
+test("/repos scopes a repository approver's read and rejects every registry mutation", async context => {
+  const f = fixture(context);
+  f.state.repos.set(repoA.repository, repoA);
+  f.state.repos.set(repoB.repository, repoB);
+  const root = dirname(f.registryPath);
+  const checkout = (id: string, repository?: string) => {
+    const path = join(root, id);
+    mkdirSync(path);
+    if (repository) {
+      execFileSync("git", ["init", "-q", path]);
+      execFileSync("git", ["-C", path, "remote", "add", "origin", `https://github.com/${repository}.git`]);
+    }
+    return { path };
+  };
+  const registry = { repos: {
+    "repo-a": checkout("repo-a", repoA.repository),
+    "repo-b": checkout("repo-b", repoB.repository),
+    disabled: { ...checkout("disabled", repoA.repository), bot: false },
+    unrecognized: checkout("unrecognized"),
+    skipped: { path: join(root, "missing") },
+  } };
+  const unchanged = JSON.stringify(registry);
+  writeFileSync(f.registryPath, unchanged, { mode: 0o600 });
+  assert.equal(await f.plane.command("repos", "list", repoAActor), "• repo-a owner/project");
+  assert.equal(await f.plane.command("repos", "list", repoBActor), "• repo-b owner/other");
+  const alternate = checkout("alternate").path;
+  for (const args of [`add new-entry ${alternate}`, `update repo-b ${alternate}`, "enable disabled", "disable repo-b", "remove repo-b", "unknown repo-b"]) {
+    assert.equal(await f.plane.command("repos", args, repoAActor), "该账号无权修改仓库注册表。");
+    assert.equal(readFileSync(f.registryPath, "utf8"), unchanged);
+  }
+  f.state.repos.delete(repoA.repository);
+  assert.equal(await f.plane.command("repos", "list", repoAActor), "没有可查看的仓库注册表条目。");
+  assert.equal(f.reloads(), 0);
+  const globalList = await f.plane.command("repos", "list", { ...actor, channelId: "901" });
+  assert.match(globalList, /repo-b owner\/other/);
+  assert.match(globalList, /disabled owner\/project · 已禁用/);
+  assert.match(globalList, /unrecognized （未识别远程仓库）/);
+  assert.match(globalList, /skipped · 目录不存在或不是目录/);
+  writeFileSync(f.registryPath, JSON.stringify({ repos: { ...registry.repos, duplicate: registry.repos["repo-b"] } }));
+  assert.equal(await f.plane.command("repos", "list", repoAActor), "暂时无法读取仓库注册表。");
+  assert.equal(f.reloads(), 1, "only the global operator's list reloaded policy");
+});
+
+test("recent work and friction limits apply to visible rows", async context => {
+  const f = fixture(context);
+  f.state.repos.set(repoA.repository, repoA);
+  f.state.repos.set(repoB.repository, repoB);
+  f.store.createWork({ workId: "w_visible", repo: repoA.repository, channelId: repoA.channelId, objective: "Visible work" });
+  f.store.recordFriction({ kind: "herdr_dead", workId: "w_visible", summary: "Visible friction" });
+  f.advanceClock();
+  for (let index = 0; index < 35; index++) {
+    f.store.createWork({ workId: `w_hidden_${index}`, repo: repoB.repository, channelId: repoB.channelId, objective: "Hidden work" });
+  }
+  for (let index = 0; index < 25; index++) {
+    f.store.recordFriction({ kind: "herdr_dead", repo: repoB.repository, workId: `w_hidden_${index}`, summary: "Hidden friction" });
+  }
+  assert.equal(await f.plane.command("works", "all", repoAActor), "• `w_visible` [owner/project] 运行中 · Visible work");
+  assert.equal(await f.plane.command("frictions", "", repoAActor), "• 2026-01-01 00:00:00 herdr_dead w_visible · Visible friction");
+  const output = await f.plane.inspect(repoAActor);
+  const view = JSON.parse(output);
+  assert.deepEqual(view.works.map((work: { workId: string }) => work.workId), ["w_visible"]);
+  assert.deepEqual(view.frictions.map((friction: { summary: string }) => friction.summary), ["Visible friction"]);
+  assert.doesNotMatch(output, /owner\/other|w_hidden|Hidden/);
 });
 
 function readRegistry(registryPath: string) {
