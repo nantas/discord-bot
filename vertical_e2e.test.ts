@@ -548,6 +548,7 @@ test("vertical: passive observations preserve in-flight operator identity and ag
 
 test("vertical: readiness and runtime operation errors recover after Discord and Herdr reconnect", { timeout: 15_000 }, async context => {
   const f = await fixture(context);
+  await f.tick(); // Observe initial readiness before simulating a runtime disconnect.
   f.faults.discordReady = false;
   f.faults.inventory = true;
   for (let attempt = 0; attempt < 3; attempt++) await f.plane.inspect();
@@ -632,20 +633,24 @@ test("vertical: watchdog relay_stalled stays quiet on an idle relay and fires on
   f.faults.relayDown = false;
   assert.equal(relayStalled().length, 1);
   assert.match(relayStalled()[0]!.summary, /Relay 长时间无成功通信|Relay 游标长时间未确认/);
-  // Relay recovers; a successful poll refreshes contact.
+  // Relay recovers; a successful poll refreshes contact and clears the previous anomaly.
   await f.consume();
-
-  // Genuine stall: events persisted but the ACK never lands, leaving persisted > acknowledged.
-  // (Advance past the repeat interval so the deduplicated relay_stalled key can raise again.)
-  const before = relayStalled().length;
-  await f.consume();
-  f.store.recordEventCursor({ consumerId: "fixture", deliveryId: "relay:cursor", source: "relay", eventType: "relay_sequence",
-    cursorValue: JSON.stringify({ persisted: 2, acknowledged: 1 }) });
-  f.advance(6 * 3_600_000);
   await f.tick();
-  assert.equal(relayStalled().length, before + 1);
-  assert.equal(relayStalled()[0]!.summary, "Relay 游标长时间未确认");
-  const details = JSON.parse(relayStalled()[0]!.detailsJson!) as { persisted: number; acknowledged: number };
+
+  // Genuine stall: persist a real event while the ACK endpoint fails, then retry it successfully.
+  f.faults.ackDown = true;
+  f.comment(repoName, 2, "acked-later fixture comment");
+  await assert.rejects(f.consume(), /relay_http_503/);
+  assert.deepEqual(JSON.parse(f.store.getRelayCursor("fixture")!.cursorValue), { persisted: 2, acknowledged: 1 });
+  f.advance(16 * 60_000);
+  await f.tick();
+  const backlog = relayStalled().find(row => row.summary === "Relay 游标长时间未确认");
+  assert.ok(backlog);
+  const details = JSON.parse(backlog.detailsJson!) as { persisted: number; acknowledged: number };
   assert.equal(details.persisted, 2);
   assert.equal(details.acknowledged, 1);
+  f.faults.ackDown = false;
+  await f.consume();
+  assert.deepEqual(JSON.parse(f.store.getRelayCursor("fixture")!.cursorValue), { persisted: 2, acknowledged: 2 });
+  assert.equal((await f.tick()).filter(a => a.kind === "relay_stalled").length, 0);
 });

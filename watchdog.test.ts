@@ -1,3 +1,6 @@
+import { EventEmitter } from "node:events";
+import { Client, Events, Status } from "discord.js";
+import { trackDiscordReadiness } from "./discord_bot.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,7 +26,7 @@ test("one pass reports each anomaly kind from read-only state", async () => {
   const now = Date.parse("2026-03-01T00:00:00.000Z");
   const checks: string[] = [];
   const watchdog = new Watchdog({ ...quiet, now: () => now, relayStallMs: 1_000, workStallMs: hour,
-    relayCursor: () => ({ consumerId: "unit", receivedAt: new Date(now - 2_000).toISOString(), persisted: 5, acknowledged: 2 }), discordReady: () => false,
+    relayCursor: () => ({ consumerId: "unit", receivedAt: new Date(now - 2_000).toISOString(), persisted: 5, acknowledged: 2 }), discordReady: () => false, discordStartupGraceMs: 0,
     hcExec: async args => { checks.push(args.join(" ")); return "not json"; } });
   const s = state([work("w_stalled", 2 * hour, now), work("w_fresh", 60_000, now)], [{ effectId: "e1", workId: "w_fresh", kind: "herdr_work_start" }]);
   const found = await watchdog.checkOnce(s.watched.listActiveWorks(), s.watched.listUnknownEffects());
@@ -62,6 +65,48 @@ test("relay_stalled is raised for an unacknowledged backlog and for stalled rela
     relayLastContactAt: () => now - 30 * 60_000 }).checkOnce([], []);
   assert.equal(both.length, 1, "one relay_stalled anomaly per pass, preferring the more specific unacked-backlog reason");
   assert.equal(both[0]!.summary, "Relay 游标长时间未确认");
+});
+
+test("gateway readiness tracks shard status and reconnect events", () => {
+  const emitter = new EventEmitter();
+  const shard = { status: Status.Ready };
+  const client = Object.assign(emitter, { isReady: () => true, ws: { shards: new Map([[0, shard]]) } }) as unknown as Client;
+  const shutdown = new AbortController();
+  const calls: string[] = [];
+  const ready = trackDiscordReadiness(client, shutdown.signal, { recordError: () => calls.push("error"), recordSuccess: () => calls.push("success") });
+  assert.equal(ready(), false);
+  emitter.emit(Events.ClientReady);
+  assert.equal(ready(), true);
+  shard.status = Status.Connecting;
+  assert.equal(ready(), false);
+  shard.status = Status.Ready;
+  emitter.emit(Events.ShardReconnecting);
+  assert.equal(ready(), false);
+  emitter.emit(Events.ShardResume);
+  assert.equal(ready(), true);
+  emitter.emit(Events.ShardDisconnect);
+  assert.equal(ready(), false);
+  emitter.emit(Events.ShardReady);
+  assert.equal(ready(), true);
+  assert.deepEqual(calls, ["success", "error", "success", "error", "success"]);
+  shutdown.abort();
+  assert.equal(ready(), false);
+});
+
+test("startup grace suppresses only Discord readiness, and ends after first ready", async () => {
+  let now = Date.parse("2026-03-01T00:00:00.000Z");
+  let ready = false;
+  const watchdog = new Watchdog({ ...quiet, now: () => now, discordReady: () => ready, discordStartupGraceMs: 60_000, workStallMs: 1_000 });
+  const works = [work("stalled", 2_000, now)];
+  const effects = [{ effectId: "unknown", workId: "stalled", kind: "fixture" }];
+  assert.deepEqual((await watchdog.checkOnce(works, effects)).map(a => a.kind).sort(), ["unknown_effect", "work_timeout"]);
+  now += 60_000;
+  assert.ok((await watchdog.checkOnce([], [])).some(a => a.kind === "discord_not_ready"));
+  const immediate = new Watchdog({ ...quiet, now: () => now, discordReady: () => ready });
+  ready = true;
+  assert.deepEqual(await immediate.checkOnce([], []), []);
+  ready = false;
+  assert.equal((await immediate.checkOnce([], []))[0]?.kind, "discord_not_ready");
 });
 
 test("consecutive errors are flagged only at the threshold and reset by a success", async () => {

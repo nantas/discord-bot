@@ -136,7 +136,7 @@ export class EventStore {
 
   /** Latest relay sequence position. A database opened before the cutover adopts its imported legacy cursor. */
   cursor(): Cursor {
-    const recorded = this.store.getLatestCursor(this.consumerId);
+    const recorded = this.store.getRelayCursor(this.consumerId);
     const value = recorded ? JSON.parse(recorded.cursorValue) as Partial<Cursor> | null : null;
     return { consumerId: this.consumerId, persisted: value?.persisted ?? 0, acknowledged: value?.acknowledged ?? 0 };
   }

@@ -30,6 +30,7 @@ export interface WatchdogDeps {
   intervalMs?: number;
   /** The same anomaly is recorded and alerted at most this often. */
   repeatMs?: number;
+  discordStartupGraceMs?: number;
   relayStallMs?: number;
   workStallMs?: number;
 }
@@ -54,6 +55,9 @@ export class Watchdog {
   private readonly errorThreshold: number;
   private readonly intervalMs: number;
   private readonly repeatMs: number;
+  private readonly discordStartupGraceMs: number;
+  private readonly startedAt: number;
+  private discordSeenReady = false;
   private readonly relayStallMs: number;
   private readonly workStallMs: number;
   private readonly seen = new Map<string, number>();
@@ -63,6 +67,8 @@ export class Watchdog {
   constructor(deps: WatchdogDeps) {
     this.deps = deps;
     this.now = deps.now ?? Date.now;
+    this.startedAt = this.now();
+    this.discordStartupGraceMs = deps.discordStartupGraceMs ?? 60_000;
     ({ errorThreshold: this.errorThreshold = defaults.errorThreshold, intervalMs: this.intervalMs = defaults.intervalMs,
       repeatMs: this.repeatMs = defaults.repeatMs, relayStallMs: this.relayStallMs = defaults.relayStallMs,
       workStallMs: this.workStallMs = defaults.workStallMs } = deps);
@@ -76,7 +82,9 @@ export class Watchdog {
   async checkOnce(works: readonly WatchedWork[], effects: readonly WatchedEffect[]): Promise<Anomaly[]> {
     const now = this.now();
     const anomalies: Anomaly[] = [];
-    if (!this.deps.discordReady()) {
+    if (this.deps.discordReady()) {
+      this.discordSeenReady = true;
+    } else if (this.discordSeenReady || now - this.startedAt >= this.discordStartupGraceMs) {
       anomalies.push({ kind: "discord_not_ready", key: "discord_not_ready", friction: "watchdog_alert", summary: "Discord 客户端未就绪" });
     }
     const cursor = this.deps.relayCursor();
