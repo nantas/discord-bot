@@ -43,7 +43,7 @@ export interface WorkRecord {
   threadId: string | null;
   requesterId: string | null;
   objective: string;
-  status: WorkStatus;
+  status: LeaseStatus;
   herdrAddress: string | null;
   worktreePath: string | null;
   branchName: string | null;
@@ -686,7 +686,7 @@ export class ControlStore {
     return {
       workId: String(row.work_id), repo: String(row.repo), channelId: String(row.channel_id),
       threadId: row.thread_id === null ? null : String(row.thread_id), requesterId: row.requester_id === null ? null : String(row.requester_id),
-      objective: String(row.objective), status: String(row.status) as WorkStatus,
+      objective: String(row.objective), status: String(row.status) as LeaseStatus,
       herdrAddress: row.herdr_address === null ? null : String(row.herdr_address),
       worktreePath: row.worktree_path === null ? null : String(row.worktree_path),
       branchName: row.branch_name === null ? null : String(row.branch_name), taskPath: row.task_path === null ? null : String(row.task_path),
@@ -763,6 +763,11 @@ export class ControlStore {
       .all().map(row => this.rowToWork(row));
   }
 
+  listUnsettledWorks(): WorkRecord[] {
+    return this.db.prepare("SELECT * FROM works WHERE status IN ('running', 'blocked', 'idle_warm', 'hibernated') ORDER BY created_at DESC, work_id DESC")
+      .all().map(row => this.rowToWork(row));
+  }
+
   /** Non-status fields may be recorded at any time; status changes go through transitionWork. */
   updateWork(workId: string, patch: WorkPatch): WorkRecord {
     const entries = Object.entries(patch).filter(([, value]) => value !== undefined);
@@ -780,10 +785,17 @@ export class ControlStore {
       lastProjectedTurnSeq: "last_projected_turn_seq",
     };
     const assignments = entries.map(([key]) => `${columns[key as keyof WorkPatch]} = ?`);
-    const result = this.db.prepare(`UPDATE works SET ${assignments.join(", ")}, updated_at = ? WHERE work_id = ?`)
-      .run(...entries.map(([, value]) => value), this.timestamp(), workId);
-    if (!result.changes) throw new Error("work_not_found");
-    return this.selectWork(workId)!;
+    return this.atomic(() => {
+      if (patch.piSessionId !== undefined) {
+        const existing = this.selectWork(workId);
+        if (!existing) throw new Error("work_not_found");
+        if (existing.piSessionId !== null && patch.piSessionId !== existing.piSessionId) throw new Error("pi_session_id_immutable");
+      }
+      const result = this.db.prepare(`UPDATE works SET ${assignments.join(", ")}, updated_at = ? WHERE work_id = ?`)
+        .run(...entries.map(([, value]) => value), this.timestamp(), workId);
+      if (!result.changes) throw new Error("work_not_found");
+      return this.selectWork(workId)!;
+    });
   }
 
   /** Terminal states are irreversible: a late transition returns the existing record unchanged. */
@@ -791,6 +803,7 @@ export class ControlStore {
     return this.atomic(() => {
       const existing = this.selectWork(workId);
       if (!existing) throw new Error("work_not_found");
+      if (patch.piSessionId !== undefined && existing.piSessionId !== null && patch.piSessionId !== existing.piSessionId) throw new Error("pi_session_id_immutable");
       if (isTerminalWorkStatus(existing.status)) return { work: existing, changed: false };
       const now = this.timestamp();
       const terminal = isTerminalWorkStatus(status);

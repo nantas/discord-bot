@@ -41,7 +41,7 @@ export interface ControlPlaneDeps {
   onError?: (error: unknown) => void;
 }
 
-const workLabels: Record<WorkRecord["status"], string> = { running: "运行中", blocked: "等待确认", done: "已完成", stopped: "已停止",
+const workLabels: Record<WorkRecord["status"], string> = { running: "运行中", blocked: "等待确认", idle_warm: "热待命", hibernated: "已休眠", done: "已完成", stopped: "已停止",
   handed_off: "已移交人工", failed: "失败" };
 // A legacy string can approve only if the entire label is a recognized affirmation.
 const affirmativeLabels = new Set(["approve", "approved", "yes", "confirm", "allow", "proceed", "deploy", "merge", "ok", "accept", "go ahead",

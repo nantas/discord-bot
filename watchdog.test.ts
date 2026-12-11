@@ -8,9 +8,11 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { ControlPolicy } from "./policy_provider.ts";
 import { Watchdog, type Anomaly, type WatchedState } from "./watchdog.ts";
+import { herdrTerminalName } from "./herdr_inventory.ts";
 
 const base = { knownSecrets: ["watchdog-secret-value"] } as unknown as ControlPolicy;
-const work = (workId: string, ageMs: number, now: number) => ({ workId, repo: "owner/project", status: "running", updatedAt: new Date(now - ageMs).toISOString() });
+const work = (workId: string, ageMs: number, now: number, extra: Partial<{ status: string; herdrAddress: string }> = {}) =>
+  ({ workId, repo: "owner/project", status: "running", updatedAt: new Date(now - ageMs).toISOString(), ...extra });
 const hour = 3_600_000;
 
 function state(works: ReturnType<typeof work>[], effects: { effectId: string; workId: string; kind: string }[] = []) {
@@ -19,6 +21,61 @@ function state(works: ReturnType<typeof work>[], effects: { effectId: string; wo
     recordFriction: input => { frictions.push({ kind: input.kind, summary: input.summary }); return undefined; } };
   return { watched, frictions };
 }
+
+test("a hibernated lease with an empty inventory and old updatedAt raises nothing and never calls hcExec", async () => {
+  const now = Date.parse("2026-03-01T00:00:00.000Z");
+  const calls: string[] = [];
+  const watchdog = new Watchdog({ ...quiet, now: () => now, workStallMs: hour,
+    hcExec: async args => { calls.push(args.join(" ")); return '{"terminals":[]}'; } });
+  const found = await watchdog.checkOnce([work("w_hib", 8 * hour, now, { status: "hibernated", herdrAddress: "t1" })], []);
+  assert.deepEqual(found, [], "hibernated leases expect zero live terminals and are never timed out");
+  assert.deepEqual(calls, [], "the inventory is not even read when only hibernated leases exist");
+});
+
+function inventoryState(works: ReturnType<typeof work>[]) {
+  const watched: WatchedState = { listActiveWorks: () => works, listUnknownEffects: () => [], recordFriction: () => undefined };
+  const hcExec = async () => '{"terminals":[{"address":"t1","state":"live","name":"' + herdrTerminalName("w_live") + '"},{"address":"t3","state":"finished","name":"' + herdrTerminalName("w_finished") + '"}],"hidden_finished":0}';
+  return { watched, hcExec };
+}
+
+test("terminal-backed works whose terminal is absent or finished raise herdr_dead, and idle_warm with a live terminal is quiet", async () => {
+  const now = Date.parse("2026-03-01T00:00:00.000Z");
+  const liveWork = work("w_live", 8 * hour, now, { status: "idle_warm", herdrAddress: "t1" });
+  const absent = work("w_absent", 60_000, now, { status: "running", herdrAddress: "t2" });
+  const finished = work("w_finished", 60_000, now, { status: "blocked", herdrAddress: "t3" });
+  const unmatched = work("w_unmatched", 60_000, now, { status: "running", herdrAddress: "t1" }); // address live but name mismatch
+  const s = inventoryState([liveWork, absent, finished, unmatched]);
+  const watchdog = new Watchdog({ relayCursor: () => undefined, discordReady: () => true, hcExec: s.hcExec, now: () => now, workStallMs: hour });
+  const found = await watchdog.checkOnce(s.watched.listActiveWorks(), []);
+  assert.deepEqual(found.map(anomaly => anomaly.kind), ["herdr_dead", "herdr_dead", "herdr_dead"]);
+  const absentAnomaly = found[0]!;
+  assert.equal(absentAnomaly.key, "herdr_dead:w_absent");
+  assert.deepEqual(absentAnomaly.details, { workId: "w_absent", repo: "owner/project", status: "running", herdrAddress: "t2", terminalState: "absent" });
+  assert.equal(found[1]!.details?.terminalState, "finished");
+  assert.equal(found[2]!.details?.terminalState, "ownership_mismatch", "a live terminal with a mismatched name is an ownership mismatch, not absence");
+  assert.ok(!found.some(anomaly => anomaly.kind === "work_timeout"), "idle_warm is waiting for the reaper, not stalled");
+  assert.ok(!found.some(anomaly => anomaly.kind === "herdr_dead" && anomaly.details?.workId === "w_live"));
+});
+
+test("reportOnce runs lease maintenance hooks; a throwing hook records an error without breaking the pass", async () => {
+  const now = Date.parse("2026-03-01T00:00:00.000Z");
+  const calls: string[] = [];
+  const s = state([]);
+  const watchdog = new Watchdog({ ...quiet, now: () => now, leaseMaintenance: {
+    reapIdleLeases: async () => { calls.push("reap"); },
+    archiveStaleHibernatedLeases: async () => { calls.push("archive"); } } });
+  await watchdog.reportOnce(base, s.watched);
+  assert.deepEqual(calls, ["reap", "archive"]);
+  const failing = new Watchdog({ ...quiet, now: () => now, leaseMaintenance: {
+    reapIdleLeases: async () => { throw new Error("reaper down"); },
+    archiveStaleHibernatedLeases: async () => { calls.push("archive-after-reap-failure"); } } });
+  const found = await failing.reportOnce(base, s.watched);
+  assert.deepEqual(found, []);
+  assert.deepEqual(calls, ["reap", "archive", "archive-after-reap-failure"],
+    "the archive hook still runs when the reap hook throws");
+  assert.deepEqual(await failing.checkOnce([], []).then(a => a.filter(anomaly => anomaly.kind === "repeated_errors").map(anomaly => anomaly.key)), [],
+    "one failure is below the repeated_errors threshold");
+});
 
 const quiet = { relayCursor: () => undefined, discordReady: () => true, hcExec: async () => '{"terminals":[]}' };
 

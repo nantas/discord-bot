@@ -10,6 +10,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const inventoryModule = "herdr_inventory.ts";
 const testExtension = /\.test\.ts$/;
 const inventoryCommand = /\bhc\s+['"]?ls['"]?\s+['"]?(?:--all['"]?\s+['"]?--json|--json['"]?\s+['"]?--all)(?![\w-])/;
+const terminalGetCommand = /\bhc\s+['"]?get\b.*--json/;
 const inventoryDiagnostic = "Use listLocalHerdrInventory or parseLocalHerdrInventory from herdr_inventory.ts for Herdr inventory.";
 
 function hasApprovedException(line: string, today: string) {
@@ -28,7 +29,7 @@ function isHerdrCommand(node: ts.Expression | undefined): boolean {
   if (node && ts.isPropertyAccessExpression(node)) node = node.name;
   if (!node || !(ts.isIdentifier(node) || ts.isStringLiteralLike(node))) return false;
   const command = node.text.split(/[\\/]/).at(-1);
-  return /^(?:hc(?:_?bin|exec)?|herdr(?:_?bin|-?core)?)(?:\.exe)?$/i.test(command ?? "");
+  return /^(?:(?:run_?)?herdr(?:_?bin|-?core)?|hc(?:_?bin|exec)?)(?:\.exe)?$/i.test(command ?? "");
 }
 
 function unwrapExpression(node: ts.Expression): ts.Expression {
@@ -75,14 +76,15 @@ export function checkHerdrInventorySource(path: string, source: string, today = 
       const value = argument && localValue(argument);
       if (value && ts.isArrayLiteralExpression(value)) {
         const args = new Set(value.elements.map(localValue).filter(ts.isStringLiteralLike).map(element => element.text));
-        if (args.has("ls") && args.has("--all") && args.has("--json")) report(unwrapExpression(argument));
+        if ((args.has("ls") && args.has("--all") && args.has("--json")) || args.has("get") && args.has("--json"))
+          report(unwrapExpression(argument));
       }
     }
     // This wire field is interpreted only by the inventory decoder.
     const rawInventoryField = ts.isIdentifier(node) && node.text === "hidden_finished" ||
       ts.isStringLiteralLike(node) && node.text === "hidden_finished" &&
         (ts.isElementAccessExpression(node.parent) || ts.isPropertyAssignment(node.parent) || ts.isBindingElement(node.parent));
-    if ((ts.isStringLiteralLike(node) && inventoryCommand.test(node.text)) || rawInventoryField) report(node);
+    if ((ts.isStringLiteralLike(node) && (inventoryCommand.test(node.text) || terminalGetCommand.test(node.text))) || rawInventoryField) report(node);
     ts.forEachChild(node, visit);
   }
   visit(file);

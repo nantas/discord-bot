@@ -162,7 +162,7 @@ async function fixture(context: TestContext) {
         const cwd = args[args.indexOf("--cwd") + 1]!;
         assert.ok(cwd.startsWith(worktreesRoot + "/"));
         assert.ok(args.includes("--session"));
-        terminals.set(address, { address, cwd, name: args[args.indexOf("--name") + 1]!, state: "live" });
+        terminals.set(address, { address, cwd, name: args[args.indexOf("--name") + 1]!, state: "live", ...{ status: "idle" } });
         return JSON.stringify({ address });
       }
       case "send":

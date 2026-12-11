@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
-import { ControlStore, WorkLock, canonicalJson, computeBucketDate, escapeFts5Query, retiredTables, sha256 } from "./control_store.ts";
+import { ControlStore, WorkLock, canonicalJson, computeBucketDate, escapeFts5Query, retiredTables, sha256, type WorkRecord } from "./control_store.ts";
 import { populatePreV2Events } from "./fixtures/pre-v2-events.ts";
 
 const secret = "sk-live-abcdefghijklmnop";
@@ -18,6 +18,37 @@ function store(context: TestContext, suffix = "", knownSecrets: () => readonly s
   context.after(() => control.close());
   return { control, stateDir, db: control.db };
 }
+
+test("unsettled works include sleeping leases and exclude terminal works", context => {
+  const { control } = store(context);
+  const statuses = ["running", "blocked", "idle_warm", "hibernated", "done", "stopped", "handed_off", "failed"] as const;
+  for (const status of statuses) {
+    control.createWork({ workId: `w-${status}`, repo: "owner/repo", channelId: status, objective: "test" });
+    if (status !== "running") control.transitionWork(`w-${status}`, status);
+  }
+  const warm: WorkRecord["status"] = "idle_warm";
+  const hibernated: WorkRecord["status"] = "hibernated";
+  assert.equal(control.getWork("w-idle_warm")?.status, warm);
+  assert.equal(control.getWork("w-hibernated")?.status, hibernated);
+  assert.deepEqual(control.listUnsettledWorks().map(work => work.workId).sort(), ["w-blocked", "w-hibernated", "w-idle_warm", "w-running"]);
+  assert.deepEqual(control.listActiveWorks().map(work => work.workId).sort(), ["w-blocked", "w-running"]);
+});
+
+test("pi session identity is immutable once set", context => {
+  const { control } = store(context);
+  control.createWork({ workId: "w-session", repo: "owner/repo", channelId: "1", objective: "test" });
+  assert.equal(control.updateWork("w-session", { piSessionId: "uuid-1" }).piSessionId, "uuid-1");
+  assert.equal(control.updateWork("w-session", { piSessionId: "uuid-1" }).piSessionId, "uuid-1");
+  assert.equal(control.transitionWork("w-session", "blocked", { piSessionId: "uuid-1" }).work.piSessionId, "uuid-1");
+  for (const piSessionId of ["uuid-2", null]) {
+    assert.throws(() => control.updateWork("w-session", { piSessionId }), /pi_session_id_immutable/);
+    assert.throws(() => control.transitionWork("w-session", "running", { piSessionId }), /pi_session_id_immutable/);
+  }
+  assert.equal(control.getWork("w-session")?.piSessionId, "uuid-1");
+  assert.equal(control.getWork("w-session")?.status, "blocked");
+  control.createWork({ workId: "w-transition-session", repo: "owner/repo", channelId: "2", objective: "test" });
+  assert.equal(control.transitionWork("w-transition-session", "running", { piSessionId: "uuid-1" }).work.piSessionId, "uuid-1");
+});
 
 /**
  * A populated database from the retired runtime: every v1 transaction table, the v2 work index and
@@ -676,14 +707,14 @@ test("sleepable stepped lease lifecycle, single unsettled lease guard, immutable
   // Sleepable transitions: running -> idle_warm -> hibernated -> running -> done
   clock += 5_000;
   const warm = control.transitionWork("w-lease-1", "idle_warm").work;
-  assert.equal(warm.status as string, "idle_warm");
+  assert.equal(warm.status, "idle_warm");
   assert.ok(warm.idleSinceAt);
   assert.equal(warm.piSessionId, "pi-sess-abc");
   assert.equal(control.findUnsettledChannelLease("ch-lease")?.workId, "w-lease-1");
 
   clock += 60_000;
   const hibernated = control.transitionWork("w-lease-1", "hibernated").work;
-  assert.equal(hibernated.status as string, "hibernated");
+  assert.equal(hibernated.status, "hibernated");
   assert.ok(hibernated.hibernatedAt);
   assert.equal(hibernated.piSessionId, "pi-sess-abc");
   assert.equal(control.findUnsettledChannelLease("ch-lease")?.workId, "w-lease-1");

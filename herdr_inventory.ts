@@ -13,7 +13,39 @@ export const isRemoteTerminalAddress = (address: unknown): boolean =>
   typeof address === "string" && /^[^/\s]+\/t[0-9a-z]+$/.test(address);
 
 export type LocalTerminal = { address: LocalTerminalAddress; state: "live" | "finished"; parent?: string;
-  name?: string; cwd?: string; status?: string; exit_code?: number; created_ms?: number; turn?: unknown };
+  name?: string; cwd?: string; status?: string; agent?: string; exit_code?: number; created_ms?: number; turn?: unknown };
+type NormalizedStatus = { status?: string; agent?: string };
+
+// `hc ls --all --json` reports `status: "idle"` with `agent: "pi"`; `hc get <addr> --json` reports
+// `status: { app, state, msg? }` or `status: null`. Normalize both to a plain status string.
+function normalizeStatus(status: unknown, agent: unknown): NormalizedStatus | undefined {
+  if (agent !== undefined && agent !== null && typeof agent !== "string") return undefined;
+  const resolvedAgent = typeof agent === "string" ? agent : undefined;
+  if (status === undefined || status === null) return { agent: resolvedAgent };
+  if (typeof status === "string") return { status, agent: resolvedAgent };
+  if (typeof status === "object" && !Array.isArray(status)) {
+    const { app, state } = status as Record<string, unknown>;
+    if (typeof state !== "string" || app !== undefined && app !== null && typeof app !== "string") return undefined;
+    return { status: state, agent: typeof app === "string" ? app : "" };
+  }
+  return undefined;
+}
+
+function parseTerminalRow(row: unknown): LocalTerminal | undefined {
+  if (typeof row !== "object" || row === null || Array.isArray(row)) return undefined;
+  const wire = row as Record<string, unknown>;
+  if ((wire.state !== "live" && wire.state !== "finished") ||
+    (wire.parent != null && typeof wire.parent !== "string")) return undefined;
+  const { address, state, parent, name, cwd, status, agent, exit_code, created_ms, turn } = wire;
+  if (isRemoteTerminalAddress(address)) return undefined;
+  if (!isLocalTerminalAddress(address) || (name != null && typeof name !== "string")) return undefined;
+  const normalized = normalizeStatus(status, agent);
+  if (normalized === undefined) return undefined;
+  return { address, state, parent: parent ?? undefined, name: name ?? undefined, cwd: typeof cwd === "string" ? cwd : undefined,
+    status: normalized.status, agent: normalized.agent,
+    exit_code: typeof exit_code === "number" ? exit_code : undefined,
+    created_ms: typeof created_ms === "number" ? created_ms : undefined, turn };
+}
 export type LocalInventorySnapshot = { terminals: readonly LocalTerminal[]; complete: boolean; remoteCount: number };
 export type LocalInventoryResult = LocalInventorySnapshot | "unknown";
 
@@ -29,20 +61,34 @@ export function parseLocalHerdrInventory(rawJson: string): LocalInventoryResult 
     for (const row of response.terminals) {
       if ((row?.state !== "live" && row?.state !== "finished") ||
         (row.parent != null && typeof row.parent !== "string")) return "unknown";
-      const { address, state, parent, name, cwd, status, exit_code, created_ms, turn } = row;
-      if (isRemoteTerminalAddress(address)) { remoteCount++; continue; }
-      if (!isLocalTerminalAddress(address) || addresses.has(address) || (name !== undefined && typeof name !== "string")) return "unknown";
-      addresses.add(address);
-      terminals.push({ address, state, parent: parent ?? undefined, name, cwd: typeof cwd === "string" ? cwd : undefined,
-        status: typeof status === "string" ? status : undefined, exit_code: typeof exit_code === "number" ? exit_code : undefined,
-        created_ms: typeof created_ms === "number" ? created_ms : undefined, turn });
+      if (isRemoteTerminalAddress(row.address)) { remoteCount++; continue; }
+      const terminal = parseTerminalRow(row);
+      if (!terminal || addresses.has(terminal.address)) return "unknown";
+      addresses.add(terminal.address);
+      terminals.push(terminal);
     }
     return { terminals, complete: hidden === undefined || hidden === 0, remoteCount };
   } catch { return "unknown"; }
 }
 
-export async function listLocalHerdrInventory(hcExec: (args: string[]) => Promise<string>): Promise<LocalInventoryResult> {
+export async function listLocalHerdrInventory(hcExec: (args: readonly string[]) => Promise<string>): Promise<LocalInventoryResult> {
   return parseLocalHerdrInventory(await hcExec(["ls", "--all", "--json"]));
+}
+
+export function parseLocalHerdrTerminal(rawJson: string): LocalTerminal | "unknown" {
+  try { return parseTerminalRow(JSON.parse(rawJson)) ?? "unknown"; }
+  catch { return "unknown"; }
+}
+
+export async function getLocalHerdrTerminal(hcExec: (args: readonly string[]) => Promise<string>,
+  address: LocalTerminalAddress): Promise<LocalTerminal | "unknown"> {
+  const parsed = parseLocalHerdrTerminal(await hcExec(["get", address, "--json"]));
+  return parsed !== "unknown" && parsed.address === address ? parsed : "unknown";
+}
+
+export function isPiIdleTerminal(terminal: Pick<LocalTerminal, "state" | "status" | "agent">): boolean {
+  return terminal.state === "live" && terminal.status === "idle" &&
+    (terminal.agent === undefined || terminal.agent === "pi");
 }
 
 function realTerminalPath(path: string) {

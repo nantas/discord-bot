@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { isAbsolute, join } from "node:path";
 import { isValidHealthSnapshot, type HealthSnapshot } from "./health_contract.ts";
-import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
+import { listLocalHerdrInventory, herdrTerminalName, type LocalInventoryResult } from "./herdr_inventory.ts";
 import { redactObject, redactOutbound } from "./text_redact.ts";
 
 export const usage = "用法：node cli.ts <status|works|gates|frictions|health|audit> [--state-dir <dir>] [--base-url <url>] [--json]";
@@ -32,7 +32,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
 }
 
 type Row = Record<string, unknown>;
-interface Reader { works: Row[]; active: Row[]; openGates: Row[]; frictions: Row[]; unknownEffects: Row[]; cursors: Row[] }
+interface Reader { works: Row[]; active: Row[]; unsettled: Row[]; openGates: Row[]; frictions: Row[]; unknownEffects: Row[]; cursors: Row[] }
 
 /** Opens the control store's database without writing: no migration, no cursor update, no lock held past the read. */
 export function readState(stateDir: string): Reader {
@@ -44,6 +44,7 @@ export function readState(stateDir: string): Reader {
     return {
       works: all("SELECT * FROM works ORDER BY created_at DESC, work_id DESC LIMIT 200"),
       active: all("SELECT * FROM works WHERE status IN ('running', 'blocked') ORDER BY created_at DESC, work_id DESC"),
+      unsettled: all("SELECT * FROM works WHERE status IN ('running', 'blocked', 'idle_warm', 'hibernated') ORDER BY created_at DESC, work_id DESC"),
       openGates: all("SELECT * FROM gates WHERE status = 'open' AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at, gate_id", new Date().toISOString()),
       frictions: all("SELECT * FROM frictions ORDER BY created_at DESC, friction_id DESC LIMIT 100"),
       unknownEffects: all("SELECT * FROM effects WHERE status = 'unknown' ORDER BY created_at, effect_id"),
@@ -90,9 +91,14 @@ export async function collect(options: CliOptions, hcExec: (args: readonly strin
       let inventory: LocalInventoryResult;
       try { inventory = await listLocalHerdrInventory(hcExec); } catch { inventory = "unknown"; }
       const terminals = inventory === "unknown" ? [] : inventory.terminals;
-      return { complete: inventory === "unknown" ? false : inventory.complete, works: active.map(work => {
-        const bound = terminals.find(terminal => terminal.address === work.herdr_address);
-        return { ...work, herdr: inventory === "unknown" || (!inventory.complete && !bound) ? "unknown" : bound ? bound.state : "absent" };
+      const inventoryUnavailable = inventory === "unknown" || !inventory.complete;
+      return { complete: inventory === "unknown" ? false : inventory.complete, works: state!.unsettled.map(work => {
+        const bound = terminals.find(terminal => terminal.address === work.herdr_address
+          || (work.work_id !== undefined && terminal.name === herdrTerminalName(String(work.work_id))));
+        const herdr = work.status === "hibernated"
+          ? bound ? bound.state : inventoryUnavailable ? "unknown" : "hibernated"
+          : inventoryUnavailable && !bound ? "unknown" : bound ? bound.state : "absent";
+        return { ...work, herdr };
       }), unknownEffects: state!.unknownEffects };
     }
   }
@@ -117,8 +123,8 @@ const longIdColumn = 36;
 /** Human-readable output. Every cell is redacted; JSON output redacts every string in the structure. */
 export function render(options: CliOptions, data: Record<string, unknown>): string {
   const rows = (key: string) => (data[key] as Row[] | undefined) ?? [];
-  const label = (value: unknown) => ({ running: "运行中", blocked: "等待确认", done: "已完成", stopped: "已停止", handed_off: "已移交", failed: "失败" } as Record<string, string>)[String(value)] ?? String(value);
-  const worksColumns = [["work_id", idColumn], ["repo", 20], ["status", 8], ["updated_at", 24], ["objective", 60]] as const;
+  const label = (value: unknown) => ({ running: "运行中", blocked: "等待确认", idle_warm: "热待命", hibernated: "已休眠", done: "已完成", stopped: "已停止", handed_off: "已移交", failed: "失败" } as Record<string, string>)[String(value)] ?? String(value);
+  const worksColumns = [["work_id", idColumn], ["repo", 20], ["status", 8], ["consumed_step_seq", 17], ["pi_session_id", longIdColumn], ["updated_at", 24], ["objective", 60]] as const;
   const auditColumns = [["work_id", idColumn], ["repo", 20], ["status", 8], ["updated_at", 24], ["herdr", 10]] as const;
   const body = (() => {
     switch (options.command) {

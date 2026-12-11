@@ -25,6 +25,38 @@ async function seeded(context: TestContext) {
   return stateDir;
 }
 
+async function seededLeases(context: TestContext) {
+  const stateDir = mkdtempSync(join(tmpdir(), "cli-leases-"));
+  context.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const store = new ControlStore(stateDir, { knownSecrets: () => [] });
+  const idle = store.createWork({ workId: "w_idle", repo: "owner/project", channelId: "900", objective: "warm lease", piSessionId: "sess-idle-123" });
+  store.updateWork(idle.workId, { herdrAddress: "t9", consumedStepSeq: 3 });
+  store.transitionWork(idle.workId, "idle_warm");
+  const hib = store.createWork({ workId: "w_hib", repo: "owner/project", channelId: "901", objective: "hibernated lease", piSessionId: "sess-hib-456" });
+  store.updateWork(hib.workId, { herdrAddress: "t8", consumedStepSeq: 7 });
+  store.transitionWork(hib.workId, "hibernated");
+  store.close();
+  return stateDir;
+}
+
+test("works and audit surface idle_warm and hibernated leases with session and step columns", async context => {
+  const stateDir = await seededLeases(context);
+  const out: string[] = [];
+  assert.equal(await main(["works", "--state-dir", stateDir], { out: text => out.push(text), err: text => out.push(text) }), 0);
+  assert.match(lines(out[0]!), /w_idle +owner\/project +热待命 +3 +sess-idle-123 +\S+ +warm lease/);
+  assert.match(lines(out[0]!), /w_hib +owner\/project +已休眠 +7 +sess-hib-456 +\S+ +hibernated lease/);
+  const audit = await collect(parseArgs(["audit", "--state-dir", stateDir]), async () =>
+    '{"terminals":[{"address":"t9","state":"live","name":"bot-x"}],"hidden_finished":0}');
+  const rows = audit.works as { work_id: string; status: string; herdr: string }[];
+  const hibOrder = (rows: { work_id: string; herdr: string }[]) => Object.fromEntries(rows.map(row => [row.work_id, row.herdr]));
+  assert.deepEqual(hibOrder(rows), { w_idle: "live", w_hib: "hibernated" },
+    "a hibernated lease with an empty inventory reports hibernated, not absent");
+  const emptyInventory = await collect(parseArgs(["audit", "--state-dir", stateDir]), async () => '{"terminals":[],"hidden_finished":0}');
+  const emptyRows = emptyInventory.works as { work_id: string; herdr: string }[];
+  assert.deepEqual(hibOrder(emptyRows), { w_idle: "absent", w_hib: "hibernated" },
+    "idle_warm without its terminal is absent while hibernated without one stays hibernated");
+});
+
 test("arguments are strict: a known command, an absolute state directory and a loopback base URL", () => {
   assert.deepEqual(parseArgs(["works", "--state-dir", "/tmp/x", "--json"]), { command: "works", stateDir: "/tmp/x", json: true });
   assert.throws(() => parseArgs([]), /用法：node cli\.ts/);
@@ -44,7 +76,7 @@ test("the CLI reads the control store's tables read-only and redacts every cell"
   assert.equal(reader.openGates.length, 1);
   const out: string[] = [];
   assert.equal(await main(["works", "--state-dir", stateDir], { out: text => out.push(text), err: text => out.push(text) }), 0);
-  assert.match(lines(out[0]!), /^work_id +repo +status +updated_at +objective\n-+\nw_two +owner\/project +已完成 +\S+ +second\nw_one +owner\/project +运行中 +\S+ +Fix \S*\[REDACTED\]$/);
+  assert.match(lines(out[0]!), /^work_id +repo +status +consumed_step_seq +pi_session_id +updated_at +objective\n-+\nw_two +owner\/project +已完成 +0 +- +\S+ +second\nw_one +owner\/project +运行中 +0 +- +\S+ +Fix \S*\[REDACTED\]$/);
   assert.ok(!out[0]!.includes(secret));
   out.length = 0;
   await main(["frictions", "--state-dir", stateDir, "--json"], { out: text => out.push(text), err: text => out.push(text) });

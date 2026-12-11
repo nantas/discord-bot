@@ -609,3 +609,107 @@ export function buildReadOnlyWorkspaceSeatbeltCommand(
     canonicalRoot,
   };
 }
+
+export type WorktreeCleanliness = "clean" | "dirty_or_ahead" | "unavailable";
+
+function isValidInputPath(path: string): boolean {
+  return typeof path === "string" && isAbsolute(path) && !/[\x00-\x1f]/.test(path) && !path.split(sep).includes("..");
+}
+
+function hasOperationInProgress(gitDir: string): boolean {
+  return operationFiles.some((file) => exists(join(gitDir, file))) || readdirSync(gitDir).some((name) => name.endsWith(".lock"));
+}
+
+export async function inspectCleanliness(
+  repoRoot: string,
+  baseBranch: string | null | undefined,
+  worktreePath: string,
+  options?: { trustedRoots?: readonly string[]; signal?: AbortSignal },
+): Promise<WorktreeCleanliness> {
+  const signal = options?.signal;
+  if (signal?.aborted) return "unavailable";
+  if (!isValidInputPath(repoRoot) || !isValidInputPath(worktreePath)) return "unavailable";
+  if (baseBranch !== null && baseBranch !== undefined && !isGitBranchName(baseBranch)) return "unavailable";
+
+  try {
+    if (!lstatSync(repoRoot, { throwIfNoEntry: false })?.isDirectory() ||
+      !lstatSync(worktreePath, { throwIfNoEntry: false })?.isDirectory()) {
+      return "unavailable";
+    }
+    const canonicalRepo = options?.trustedRoots
+      ? trustedPath(repoRoot, options.trustedRoots, "repoRoot")
+      : realpathSync.native(repoRoot);
+    const canonicalWorktree = options?.trustedRoots
+      ? trustedPath(worktreePath, options.trustedRoots, "worktree")
+      : realpathSync.native(worktreePath);
+    if (canonicalWorktree === canonicalRepo) return "unavailable";
+
+    const run = async (cwd: string, args: string[]) => {
+      const timeout = AbortSignal.timeout(30_000);
+      const { stdout } = await exec("git", [...gitHooksDisabled, ...cleanupGitSettings, ...args], {
+        cwd,
+        env: gitEnv(),
+        timeout: 30_000,
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+      return stdout;
+    };
+    const gitDirectory = async (cwd: string, option: "--git-dir" | "--git-common-dir") =>
+      realpathSync.native((await run(cwd, ["rev-parse", "--path-format=absolute", option])).trimEnd());
+    const resolveCommit = async (cwd: string, revision: string): Promise<string | undefined> => {
+      try {
+        const sha = (await run(cwd, ["rev-parse", "--verify", "--end-of-options", `${revision}^{commit}`])).trimEnd();
+        return objectId.test(sha) ? sha : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const repoCommonDir = await gitDirectory(canonicalRepo, "--git-common-dir");
+    const wtToplevel = realpathSync.native((await run(canonicalWorktree, ["rev-parse", "--show-toplevel"])).trimEnd());
+    if (wtToplevel !== canonicalWorktree) return "unavailable";
+    if (await gitDirectory(canonicalWorktree, "--git-common-dir") !== repoCommonDir) return "unavailable";
+
+    const wtGitDir = await gitDirectory(canonicalWorktree, "--git-dir");
+    if (dirname(wtGitDir) !== join(repoCommonDir, "worktrees")) return "unavailable";
+    const pointer = join(wtGitDir, "gitdir");
+    const worktreeGitFile = join(canonicalWorktree, ".git");
+    if (!lstatSync(pointer, { throwIfNoEntry: false })?.isFile() ||
+      !exists(worktreeGitFile) ||
+      realpathSync.native(resolve(wtGitDir, readFileSync(pointer, "utf8").trimEnd())) !== realpathSync.native(worktreeGitFile)) {
+      return "unavailable";
+    }
+
+    if (hasOperationInProgress(wtGitDir)) return "unavailable";
+
+    if (exists(join(wtGitDir, "modules")) || await scanGit(canonicalWorktree, ["ls-files", "--stage", "-z"], scanRecords("\0", (record) => {
+      if (!record.startsWith("160000 ")) return false;
+      const submodule = join(canonicalWorktree, record.slice(record.indexOf("\t") + 1));
+      return !!lstatSync(submodule, { throwIfNoEntry: false })?.isDirectory() && exists(join(submodule, ".git"));
+    }), signal)) {
+      return "unavailable";
+    }
+
+    if (await scanGit(canonicalWorktree, ["ls-files", "-v", "-z"], scanRecords("\0", (record) => /^[a-zS]/.test(record)), signal) ||
+      await scanGit(canonicalWorktree, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], (chunk) => chunk.length > 0, signal)) {
+      return "dirty_or_ahead";
+    }
+
+    if (hasOperationInProgress(wtGitDir)) return "unavailable";
+
+    const baseSha = baseBranch == null
+      ? await resolveCommit(canonicalRepo, "HEAD")
+      : (await resolveCommit(canonicalRepo, `refs/remotes/origin/${baseBranch}`))
+        ?? (await resolveCommit(canonicalRepo, `refs/heads/${baseBranch}`));
+    if (!baseSha) return "unavailable";
+
+    const aheadCount = (await run(canonicalWorktree, ["rev-list", "--count", `${baseSha}..HEAD`])).trimEnd();
+    if (!/^\d+$/.test(aheadCount)) return "unavailable";
+    if (aheadCount !== "0") return "dirty_or_ahead";
+
+    if (hasOperationInProgress(wtGitDir)) return "unavailable";
+    return "clean";
+  } catch {
+    return "unavailable";
+  }
+}

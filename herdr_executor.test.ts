@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { ControlStore } from "./control_store.ts";
-import { HerdrExecutor, gitWorktreePort, herdrTerminalName, parseWorkReceipt, renderTask, validateReceiptGate, worktreeBranch, type WorktreePort } from "./herdr_executor.ts";
+import { HerdrExecutor, buildHerdrPiCommand, gitWorktreePort, herdrTerminalName, parseStepReceipt, parseWorkReceipt, renderTask, validateReceiptGate, worktreeBranch, type WorktreePort } from "./herdr_executor.ts";
 import { PolicyProvider } from "./policy_provider.ts";
-import type { WorktreeCleanupResult } from "./durable_worktree.ts";
+import type { WorktreeCleanliness, WorktreeCleanupResult } from "./durable_worktree.ts";
 
 const guild = "123456789012345678";
 const channel = "123456789012345679";
@@ -15,13 +15,20 @@ const secret = "discord-secret-0123456789";
 
 /** In-memory Herdr: `run` starts a live terminal, `kill` finishes it, `rm` removes it, inventory reflects the map. */
 function fakeHerdr() {
-  const terminals = new Map<string, { address: string; state: "live" | "finished"; name: string; cwd: string; status: string; exit_code?: number }>();
+  type Terminal = { address: string; state: "live" | "finished"; name: string; cwd: string; status: string | null; exit_code?: number };
+  const terminals = new Map<string, Terminal>();
   const calls: string[][] = [];
   const sent: { address: string; text: string }[] = [];
-  const state = { inventoryUnavailable: false, inventoryJson: undefined as string | undefined, runFails: false, runAddress: undefined as string | undefined, counter: 0 };
+  const state = {
+    inventoryUnavailable: false, inventoryJson: undefined as string | undefined, runFails: false, runAddress: undefined as string | undefined, counter: 0,
+    runStatus: "idle" as Terminal["status"], runState: "live" as Terminal["state"],
+    getStatus: null as { app?: string; state: string } | null, getAgent: undefined as string | undefined,
+    beforeCommand: undefined as ((args: readonly string[]) => Promise<void>) | undefined,
+  };
   const hcExec = async (args: readonly string[]) => {
     const list = [...args];
     calls.push(list);
+    await state.beforeCommand?.(list);
     if (list[0] === "ls") {
       if (state.inventoryUnavailable) throw new Error("hc unavailable");
       return state.inventoryJson ?? JSON.stringify({ terminals: [...terminals.values()] });
@@ -31,8 +38,12 @@ function fakeHerdr() {
       const cwd = list[list.indexOf("--cwd") + 1]!;
       const name = list[list.indexOf("--name") + 1]!;
       const address = state.runAddress ?? `t${++state.counter}`;
-      terminals.set(address, { address, state: "live", name, cwd, status: "idle" });
+      terminals.set(address, { address, state: state.runState, name, cwd, status: state.runStatus });
       return JSON.stringify({ address });
+    }
+    if (list[0] === "get") {
+      assert.deepEqual(list, ["get", list[1], "--json"]);
+      return JSON.stringify({ ...terminals.get(list[1]!), status: state.getStatus, agent: state.getAgent });
     }
     if (list[0] === "send") { sent.push({ address: list[1]!, text: list[2]! }); return ""; }
     if (list[0] === "kill") { const terminal = terminals.get(list[1]!); if (terminal) terminal.state = "finished"; return ""; }
@@ -43,19 +54,33 @@ function fakeHerdr() {
   return { hcExec, terminals, calls, sent, state, runs };
 }
 
-function fakeWorktree(base: string): WorktreePort & { ensured: string[]; cleaned: string[]; result: WorktreeCleanupResult } {
-  const wt = {
-    ensured: [] as string[], cleaned: [] as string[], result: { status: "removed" } as WorktreeCleanupResult,
-    path: (repoRoot: string, _base: string | null, workId: string) => join(base, "trusted", "worktrees", workId.slice(0, 12)),
-    async ensure(_repoRoot: string, _base: string | null, workId: string, workspace: string) { wt.ensured.push(workspace); assert.ok(workId); },
-    async cleanup(_repoRoot: string, _base: string | null, _workId: string, workspace: string) { wt.cleaned.push(workspace); return wt.result; },
+function fakeWorktree(base: string) {
+  const wt: WorktreePort & { ensured: string[]; cleaned: string[]; result: WorktreeCleanupResult; inspected: string[]; cleanliness: WorktreeCleanliness } = {
+    ensured: [], cleaned: [], result: { status: "removed" },
+    inspected: [], cleanliness: "clean",
+    path: (_repoRoot: string, _base: string | null, workId: string) => join(base, "trusted", "worktrees", workId.slice(0, 12)),
+    async ensure(_repoRoot: string, _base: string | null, workId: string, workspace: string) {
+      wt.ensured.push(workspace);
+      assert.ok(workId);
+      mkdirSync(workspace, { recursive: true });
+    },
+    async cleanup(_repoRoot: string, _base: string | null, _workId: string, workspace: string) {
+      wt.cleaned.push(workspace);
+      if (wt.result.status === "removed") rmSync(workspace, { recursive: true });
+      return wt.result;
+    },
+    async inspectCleanliness(_repoRoot: string, _base: string | null, workspace: string) {
+      wt.inspected.push(workspace);
+      return wt.cleanliness;
+    },
   };
   return wt;
 }
 
 interface Harness {
   root: string; repoRoot: string; store: ControlStore; herdr: ReturnType<typeof fakeHerdr>; wt: ReturnType<typeof fakeWorktree>;
-  executor: HerdrExecutor; updates: { workId: string; status: string; summary: string | null; reason: string | null }[]; gates: string[];
+  executor: HerdrExecutor; updates: { workId: string; status: string; summary: string | null; reason: string | null; stepSeq?: number; artifacts?: readonly string[] }[]; gates: string[];
+  clock: { now: number; sleeps: number[]; afterSleep?: () => void };
   receipt: (workId: string, value: unknown) => void; createWork: (workId: string) => void;
 }
 
@@ -91,7 +116,8 @@ async function harness(context: TestContext, options: { worktreePath?: string } 
   writeJson(registryPath, { repos: {} });
   const policy = await PolicyProvider.create({ instancePath, registryPath, builtinConfigDir, env: { S_RELAY: "relay-secret-0123456789", S_DISCORD: secret, S_MAGPIE: "magpie-secret-0123456789" } });
   const stateDir = join(root, "state");
-  const store = new ControlStore(stateDir, { knownSecrets: () => policy.knownSecrets() });
+  const clock: Harness["clock"] = { now: Date.parse("2026-01-01T00:00:00Z"), sleeps: [] };
+  const store = new ControlStore(stateDir, { now: () => clock.now, knownSecrets: () => policy.knownSecrets() });
   context.after(() => store.close());
   const herdr = fakeHerdr();
   const wt = fakeWorktree(root);
@@ -100,6 +126,8 @@ async function harness(context: TestContext, options: { worktreePath?: string } 
   const gates: Harness["gates"] = [];
   const executor = new HerdrExecutor({
     store, stateDir, policy, hcExec: herdr.hcExec, worktrees: wt,
+    now: () => clock.now, readyTimeoutMs: 300,
+    sleep: async ms => { clock.sleeps.push(ms); clock.now += ms; clock.afterSleep?.(); },
     onWorkUpdate: event => { updates.push(event); },
     onGateOpened: event => { gates.push(event.gate.gateId); },
   });
@@ -109,7 +137,7 @@ async function harness(context: TestContext, options: { worktreePath?: string } 
     assert.ok(work.receiptPath, "receipt path is recorded at launch");
     writeFileSync(work.receiptPath, typeof value === "string" ? value : JSON.stringify(value));
   };
-  return { root, repoRoot, store, herdr, wt, executor, updates, gates, receipt, createWork };
+  return { root, repoRoot, store, herdr, wt, executor, updates, gates, clock, receipt, createWork };
 }
 
 test("start launches Pi only inside the isolated worktree, writes task.md and records the terminal", async context => {
@@ -592,3 +620,517 @@ test("terminal receipts settle pending legacy gates without a receipt hash befor
     assert.deepEqual(h.store.listFrictions({ workId: id, kind: "herdr_dead" }), []);
   }
 });
+
+const leaseId = "w-lease";
+const sessionId = "41033e70-8501-408a-97c7-7f804653c8bc";
+const idleTtlMs = 20 * 60 * 1000;
+const archiveTtlMs = 7 * 24 * 60 * 60 * 1000;
+
+function dispatch(h: Harness, intentRedacted = "Implement the first change", contextMarkdown = "Incremental context") {
+  return h.executor.dispatchStep({ workId: leaseId, intentRedacted, contextMarkdown });
+}
+
+function writeSession(h: Harness, id = sessionId, cwd = h.store.getWork(leaseId)!.worktreePath!) {
+  const work = h.store.getWork(leaseId)!;
+  writeFileSync(work.sessionPath!, `${JSON.stringify({ type: "session", version: 3, id, cwd })}\nignored transcript entry\n`);
+}
+
+async function completeFirstStep(h: Harness) {
+  h.createWork(leaseId);
+  assert.equal((await dispatch(h)).outcome, "sent");
+  writeSession(h);
+  h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 1, status: "completed", summary: "First change complete", artifacts: ["src/first.ts"] });
+  assert.equal((await h.executor.inspectOne(leaseId)).state, "idle_warm");
+  assert.equal(h.store.getWork(leaseId)?.piSessionId, sessionId);
+  return h.store.getWork(leaseId)!;
+}
+
+async function hibernate(h: Harness) {
+  await completeFirstStep(h);
+  h.clock.now += idleTtlMs;
+  await h.executor.reapIdleLeases();
+  const work = h.store.getWork(leaseId)!;
+  assert.equal(work.status, "hibernated");
+  assert.equal(h.herdr.terminals.size, 0);
+  return work;
+}
+
+function assertPiCommand(args: string[], sessionPath: string) {
+  const dirs = [dirname(process.execPath), "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+  const command = args.slice(args.indexOf("--") + 1);
+  assert.equal(command.length, 5);
+  assert.deepEqual(command.slice(0, 2), ["/usr/bin/env", `PATH=${[...new Set(dirs)].join(":")}`]);
+  assert.deepEqual(command.slice(3), ["--session", sessionPath]);
+}
+
+test("step launch injects Node PATH and waits until the local Pi inventory reports idle", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  h.herdr.state.runStatus = null;
+  h.clock.afterSleep = () => {
+    assert.equal(h.herdr.sent.length, 0);
+    h.herdr.terminals.get("t1")!.status = "idle";
+  };
+  assert.equal((await dispatch(h)).outcome, "sent");
+  assert.deepEqual(h.clock.sleeps, [100]);
+  assert.deepEqual(buildHerdrPiCommand("/fake/pi", "/fake/session.jsonl", "/usr/bin/node"),
+    ["/usr/bin/env", "PATH=/usr/bin:/usr/local/bin:/bin:/usr/sbin:/sbin", "/fake/pi", "--session", "/fake/session.jsonl"]);
+  const work = h.store.getWork(leaseId)!;
+  assertPiCommand(h.herdr.runs()[0]!, work.sessionPath!);
+  const step = h.store.getWorkStep(leaseId, 1)!;
+  assert.equal(step.deliveryState, "sent");
+  assert.equal(h.herdr.sent.length, 1);
+  assert.ok(h.herdr.sent[0]!.text.includes(work.taskPath!));
+  for (const file of [step.contextPath, work.taskPath!]) assert.equal(statSync(file).mode & 0o777, 0o600);
+  for (const path of [dirname(step.contextPath), dirname(step.receiptPath)]) assert.equal(statSync(path).mode & 0o777, 0o700);
+  assert.equal(readFileSync(step.contextPath, "utf8"), "Incremental context");
+  const task = readFileSync(work.taskPath!, "utf8");
+  for (const term of [step.contextPath, step.receiptPath, '"version": 2', '"stepSeq": 1', "rename"]) assert.ok(task.includes(term));
+});
+
+test("readiness also uses the single-terminal Pi status object", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  h.herdr.state.runStatus = null;
+  h.herdr.state.getStatus = { app: "pi", state: "idle" };
+  assert.equal((await dispatch(h)).outcome, "sent");
+  assert.deepEqual(h.herdr.calls.filter(([command]) => command === "get" || command === "send").map(([command]) => command), ["get", "send"]);
+  assert.equal(h.clock.sleeps.length, 0);
+});
+
+test("if the terminal finishes during readiness polling, diagnose immediately without sending", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  h.herdr.state.runStatus = "working";
+  h.clock.afterSleep = () => {
+    const terminal = h.herdr.terminals.get("t1")!;
+    terminal.state = "finished";
+    terminal.exit_code = 127;
+  };
+  assert.deepEqual(await dispatch(h), { outcome: "failed", workId: leaseId, reason: "herdr_dead" });
+  assert.deepEqual(h.clock.sleeps, [100]);
+  assert.deepEqual(h.herdr.sent, []);
+  assert.equal(h.store.getWork(leaseId)?.status, "failed");
+  const [friction] = h.store.listFrictions({ workId: leaseId, kind: "herdr_dead" });
+  assert.equal(JSON.parse(friction!.detailsJson!).exitCode, 127);
+});
+
+for (const version of [1, 2]) {
+  test(`v${version} readiness timeout leaves delivery pending and polling sends once when Pi is idle`, async context => {
+    const h = await harness(context);
+    h.createWork(leaseId);
+    h.herdr.state.runStatus = null;
+    h.herdr.state.getStatus = { app: "other", state: "idle" };
+    const result = version === 1 ? await h.executor.start(leaseId) : await dispatch(h);
+    assert.deepEqual(result, { outcome: "pending", workId: leaseId, address: "t1", reason: "pi_not_ready", ...(version === 2 ? { stepSeq: 1 } : {}) });
+    assert.deepEqual(h.clock.sleeps, [100, 100, 100]);
+    if (version === 2) assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "pending");
+    else assert.deepEqual(h.store.getRuntimeMeta(`launch:${leaseId}`), { sendState: "pending" });
+    await h.executor.pollActive();
+    assert.equal(h.herdr.sent.length, 0);
+    h.herdr.state.getStatus = { app: "pi", state: "idle" };
+    await h.executor.pollActive();
+    await h.executor.pollActive();
+    assert.equal(h.herdr.sent.length, 1);
+    assert.equal(h.herdr.runs().length, 1);
+    if (version === 2) assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "sent");
+  });
+}
+
+test("two immutable step receipts survive a 20-minute idle reap and cold wake of the same session", async context => {
+  const h = await harness(context);
+  const warm = await completeFirstStep(h);
+  const frozenStep = h.store.getWorkStep(leaseId, 1)!;
+  assert.equal(warm.idleSinceAt, new Date(h.clock.now).toISOString());
+  assert.equal(h.herdr.terminals.get(warm.herdrAddress!)?.state, "live");
+  h.clock.now += idleTtlMs - 1;
+  await h.executor.reapIdleLeases();
+  assert.equal(h.store.getWork(leaseId)?.status, "idle_warm");
+  h.clock.now++;
+  await h.executor.reapIdleLeases();
+  const sleeping = h.store.getWork(leaseId)!;
+  assert.equal(sleeping.status, "hibernated");
+  assert.equal(sleeping.hibernatedAt, new Date(h.clock.now).toISOString());
+  assert.equal(sleeping.herdrAddress, null);
+  assert.equal(sleeping.piSessionId, sessionId);
+  assert.equal(sleeping.sessionPath, warm.sessionPath);
+  assert.equal(sleeping.worktreePath, warm.worktreePath);
+  assert.deepEqual(h.herdr.calls.filter(([command]) => command === "kill" || command === "rm"), [["kill", "t1"], ["rm", "t1"]]);
+  assert.equal(h.herdr.terminals.size, 0);
+  const calls = h.herdr.calls.length;
+  assert.deepEqual(await h.executor.pollActive(), []);
+  assert.deepEqual(await h.executor.inspectOne(leaseId), { state: "hibernated", work: sleeping });
+  assert.equal(h.herdr.calls.length, calls);
+
+  h.herdr.state.runStatus = "working";
+  h.clock.afterSleep = () => {
+    assert.equal(h.herdr.sent.length, 1, "cold wake cannot send until Pi is ready");
+    h.herdr.terminals.get("t2")!.status = "idle";
+  };
+  assert.deepEqual(await dispatch(h, "Implement the second change"), { outcome: "sent", workId: leaseId, stepSeq: 2, address: "t2", launched: true });
+  assertPiCommand(h.herdr.runs()[1]!, warm.sessionPath!);
+  assert.equal(h.store.getWork(leaseId)?.hibernatedAt, null);
+  assert.equal(h.store.getWork(leaseId)?.idleSinceAt, null);
+  writeFileSync(frozenStep.receiptPath, JSON.stringify({ version: 2, workId: leaseId, stepSeq: 1, status: "failed", summary: "Must not replay" }));
+  h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 1, status: "completed", summary: "Wrong file index" });
+  assert.equal((await h.executor.inspectOne(leaseId)).state, "running");
+  assert.equal(h.store.getWork(leaseId)?.consumedStepSeq, 1);
+  h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 2, status: "completed", summary: `Second change ${secret}`, artifacts: [`artifact ${secret}`] });
+  assert.equal((await h.executor.inspectOne(leaseId)).state, "idle_warm");
+  assert.equal((await h.executor.inspectOne(leaseId)).state, "idle_warm");
+  assert.deepEqual(h.store.listWorkSteps(leaseId).map(({ stepSeq, outcomeStatus, deliveryState }) => [stepSeq, outcomeStatus, deliveryState]),
+    [[1, "completed", "settled"], [2, "completed", "settled"]]);
+  assert.equal(h.store.getWork(leaseId)?.consumedStepSeq, 2);
+  assert.equal(h.store.getWork(leaseId)?.piSessionId, sessionId);
+  assert.deepEqual(h.store.getWorkStep(leaseId, 1), frozenStep);
+  assert.deepEqual(h.store.listHandoffEventsAfter(channel).map(({ kind, stepSeq }) => [kind, stepSeq]), [["step_completed", 1], ["step_completed", 2]]);
+  assert.deepEqual(h.updates[1], { workId: leaseId, status: "idle_warm", stepSeq: 2, reason: null,
+    summary: "Second change [REDACTED]", artifacts: ["artifact [REDACTED]"] });
+});
+
+for (const invalid of ["missing", "symlink", "wrong-id", "wrong-cwd"] as const) {
+  test(`a ${invalid} session fails closed before creating a step or waking`, async context => {
+    const h = await harness(context);
+    const sleeping = await hibernate(h);
+    const task = readFileSync(sleeping.taskPath!, "utf8");
+    if (invalid === "missing") rmSync(sleeping.sessionPath!);
+    else if (invalid === "wrong-id") writeSession(h, "different-id");
+    else if (invalid === "wrong-cwd") writeSession(h, sessionId, h.repoRoot);
+    else {
+      const target = join(h.root, "fixture-transcript.jsonl");
+      writeFileSync(target, readFileSync(sleeping.sessionPath!, "utf8"));
+      rmSync(sleeping.sessionPath!);
+      symlinkSync(target, sleeping.sessionPath!);
+    }
+    const reason = invalid === "wrong-id" ? "pi_session_id_mismatch" : "pi_session_header_invalid";
+    assert.deepEqual(await dispatch(h), { outcome: "failed", workId: leaseId, reason });
+    assert.equal(h.herdr.runs().length, 1);
+    assert.equal(h.herdr.sent.length, 1);
+    assert.deepEqual(h.store.getWork(leaseId), sleeping);
+    assert.equal(h.store.listWorkSteps(leaseId).length, 1);
+    assert.equal(readFileSync(sleeping.taskPath!, "utf8"), task);
+    assert.equal(h.store.listFrictions({ workId: leaseId, kind: "watchdog_alert" }).length, 1);
+  });
+}
+
+for (const recycled of ["absent", "finished"] as const) {
+  test(`gate decision cold-wakes a ${recycled} terminal into the next step`, async context => {
+    const h = await harness(context);
+    h.createWork(leaseId);
+    assert.equal((await dispatch(h)).outcome, "sent");
+    writeSession(h);
+    h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 1, status: "blocked", summary: "Waiting for a decision",
+      gate: { kind: "approval", title: "Continue?", payload: `Fixture ${secret}` } });
+    const settled = await h.executor.inspectOne(leaseId);
+    assert.equal(settled.state, "blocked");
+    if (settled.state !== "blocked") return;
+    assert.equal(settled.gate.redactedPayload, "Fixture [REDACTED]");
+    assert.equal(settled.work.piSessionId, sessionId);
+    assert.deepEqual(await dispatch(h), { outcome: "busy", workId: leaseId });
+    const address = settled.work.herdrAddress!;
+    if (recycled === "absent") h.herdr.terminals.delete(address);
+    else h.herdr.terminals.get(address)!.state = "finished";
+    h.store.resolveGate({ gateId: settled.gate.gateId, decision: "approved", decidedBy: guild, resumeText: `Proceed with the change ${secret}` });
+    if (recycled === "absent") {
+      rmSync(settled.work.sessionPath!);
+      assert.equal((await h.executor.resumeAfterGate(leaseId)).outcome, "failed");
+      assert.equal(h.herdr.runs().length, 1);
+      assert.equal(h.store.getWork(leaseId)?.status, "blocked");
+      assert.ok(h.store.getPendingResume(leaseId));
+      writeSession(h);
+    }
+    // Exercise both public resume entry points.
+    const resumed = recycled === "absent" ? await h.executor.resumeAfterGate(leaseId) : await h.executor.resume(leaseId);
+    assert.deepEqual(resumed, { outcome: "sent", workId: leaseId, stepSeq: 2, address: "t2", launched: true });
+    assert.equal(h.herdr.terminals.has(address), false);
+    assertPiCommand(h.herdr.runs()[1]!, settled.work.sessionPath!);
+    assert.equal(h.store.getWork(leaseId)?.piSessionId, sessionId);
+    assert.equal(h.store.getPendingResume(leaseId), null);
+    assert.equal(readFileSync(h.store.getWorkStep(leaseId, 2)!.contextPath, "utf8"), "Proceed with the change [REDACTED]");
+    assert.deepEqual(h.store.listHandoffEventsAfter(channel).map(event => event.kind), ["gate_opened", "gate_decided"]);
+    assert.equal((await h.executor.resumeAfterGate(leaseId)).outcome, "not_found");
+    assert.equal(h.herdr.sent.length, 2);
+  });
+}
+
+for (const first of ["reap", "dispatch"] as const) {
+  test(`${first} holding the lock first delivers Step 2 exactly once without losing it`, async context => {
+    const h = await harness(context);
+    await completeFirstStep(h);
+    h.clock.now += idleTtlMs;
+    const entered = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const pauseOn = first === "reap" ? "kill" : "send";
+    h.herdr.state.beforeCommand = async ([command]) => {
+      if (command !== pauseOn) return;
+      entered.resolve();
+      await proceed.promise;
+    };
+    const followup = "Deliver the follow-up exactly once";
+    const reaping = first === "reap" ? h.executor.reapIdleLeases() : undefined;
+    const dispatching = first === "dispatch" ? dispatch(h, followup) : undefined;
+    await entered.promise;
+    const second = first === "reap" ? dispatch(h, followup) : h.executor.reapIdleLeases();
+    proceed.resolve();
+    const [result] = await Promise.all([dispatching ?? second, reaping ?? second]);
+    assert.ok(result && result.outcome === "sent");
+    assert.equal(result.address, first === "reap" ? "t2" : "t1");
+    assert.equal(h.herdr.sent.length, 2);
+    assert.equal(h.herdr.sent.filter(({ text }) => text.startsWith(followup)).length, 1);
+    assert.equal(h.herdr.calls.filter(([command]) => command === "kill").length, first === "reap" ? 1 : 0);
+    assert.equal(h.herdr.terminals.size, 1);
+    assert.equal(h.store.getWorkStep(leaseId, 2)?.deliveryState, "sent");
+    assert.equal(h.store.getWork(leaseId)?.status, "running");
+  });
+}
+
+for (const condition of ["clean", "dirty_or_ahead", "unavailable", "occupied", "unremoved"] as const) {
+  test(`archival with ${condition} worktree is fail-closed at the 7-day boundary`, async context => {
+    const h = await harness(context);
+    const sleeping = await hibernate(h);
+    const history = h.store.listWorkSteps(leaseId);
+    if (condition === "occupied") {
+      h.herdr.terminals.set("t99", { address: "t99", state: "live", name: "other-terminal", cwd: sleeping.worktreePath!, status: "idle" });
+    } else if (condition === "unremoved") h.wt.result = { status: "blocked", reason: "dirty_worktree" };
+    else h.wt.cleanliness = condition;
+    h.clock.now += archiveTtlMs - 1;
+    await h.executor.archiveStaleHibernatedLeases();
+    assert.deepEqual(h.wt.inspected, []);
+    assert.deepEqual(h.wt.cleaned, []);
+    assert.deepEqual(h.store.getWork(leaseId), sleeping);
+    h.clock.now++;
+    await h.executor.archiveStaleHibernatedLeases();
+    h.wt.cleanliness = "clean";
+    h.wt.result = { status: "removed" };
+    h.herdr.terminals.delete("t99");
+    await h.executor.archiveStaleHibernatedLeases();
+    const archived = h.store.getWork(leaseId)!;
+    assert.equal(archived.piSessionId, sessionId);
+    assert.equal(archived.sessionPath, sleeping.sessionPath);
+    assert.deepEqual(h.store.listWorkSteps(leaseId), history);
+    const closes = h.store.listHandoffEventsAfter(channel).filter(({ kind }) => kind === "lease_closed");
+    if (condition === "clean") {
+      assert.equal(archived.status, "done");
+      assert.equal(archived.worktreePath, null);
+      assert.equal(existsSync(sleeping.worktreePath!), false);
+      assert.deepEqual(h.wt.cleaned, [sleeping.worktreePath]);
+      assert.equal(closes.length, 1);
+    } else {
+      assert.deepEqual(archived, sleeping);
+      assert.equal(existsSync(sleeping.worktreePath!), true);
+      assert.equal(h.wt.cleaned.length, condition === "unremoved" ? 1 : 0);
+      assert.equal(closes.length, 0);
+    }
+  });
+}
+
+test("an incomplete inventory prevents a cold wake without allocating another step", async context => {
+  const h = await harness(context);
+  const sleeping = await hibernate(h);
+  h.herdr.state.inventoryJson = JSON.stringify({ terminals: [], hidden_finished: 1 });
+  assert.deepEqual(await dispatch(h), { outcome: "unknown", reason: "inventory_unavailable" });
+  assert.deepEqual(h.store.getWork(leaseId), sleeping);
+  assert.equal(h.herdr.runs().length, 1);
+});
+
+test("reaping preserves a lease when the observed session ID differs from the locked ID", async context => {
+  const h = await harness(context);
+  const warm = await completeFirstStep(h);
+  writeSession(h, "unexpected-session-id");
+  h.clock.now += idleTtlMs;
+  await h.executor.reapIdleLeases();
+  await h.executor.reapIdleLeases();
+  assert.deepEqual(h.store.getWork(leaseId), warm);
+  assert.equal(h.herdr.terminals.get(warm.herdrAddress!)?.state, "live");
+  assert.equal(h.store.listFrictions({ workId: leaseId, kind: "watchdog_alert" }).length, 1);
+});
+
+test("a terminal absent before reaping is diagnosed as unexpectedly dead", async context => {
+  const h = await harness(context);
+  const warm = await completeFirstStep(h);
+  h.herdr.terminals.delete(warm.herdrAddress!);
+  h.clock.now += idleTtlMs;
+  await h.executor.reapIdleLeases();
+  assert.deepEqual(h.store.getWork(leaseId), warm);
+  assert.equal((await h.executor.inspectOne(leaseId)).state, "failed");
+  assert.equal(h.store.getWork(leaseId)?.errorReason, "herdr_dead");
+});
+
+test("a reap interrupted after removing the terminal finishes hibernation on retry", async context => {
+  const h = await harness(context);
+  const warm = await completeFirstStep(h);
+  h.clock.now += idleTtlMs;
+  h.herdr.state.beforeCommand = async ([command]) => {
+    if (command !== "rm") return;
+    h.herdr.terminals.delete(warm.herdrAddress!);
+    throw new Error("Fixture lost the removal acknowledgment");
+  };
+  await h.executor.reapIdleLeases();
+  assert.equal(h.store.getWork(leaseId)?.status, "idle_warm");
+  await h.executor.reapIdleLeases();
+  assert.equal(h.store.getWork(leaseId)?.status, "hibernated");
+  assert.equal(h.herdr.calls.filter(([command]) => command === "kill" || command === "rm").length, 2);
+});
+
+test("a symlink to a steps directory cannot redirect context writes", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  const legacy = await h.executor.start(leaseId);
+  assert.equal(legacy.outcome, "started");
+  const workDir = dirname(h.store.getWork(leaseId)!.taskPath!);
+  symlinkSync(h.root, join(workDir, "steps"));
+  assert.deepEqual(await dispatch(h), { outcome: "failed", workId: leaseId, reason: "step_preparation_failed" });
+  assert.equal(h.store.getWork(leaseId)?.currentStepSeq, 0);
+  assert.equal(h.herdr.sent.length, 1);
+  assert.equal(existsSync(join(h.root, "step-1-context.md")), false);
+});
+
+test("a failed v2 receipt freezes failure details and emits one step_failed event", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  assert.equal((await dispatch(h)).outcome, "sent");
+  writeSession(h);
+  const invalidSequence = { version: 2, workId: leaseId, stepSeq: 2, status: "failed", summary: "Wrong sequence" };
+  assert.deepEqual(parseStepReceipt(JSON.stringify(invalidSequence), leaseId, 1), { ok: false, error: "receipt_step_seq_mismatch" });
+  h.receipt(leaseId, { ...invalidSequence, stepSeq: 1, summary: `Failed with ${secret}`, artifacts: ["build.log"] });
+  assert.equal((await h.executor.inspectOne(leaseId)).state, "failed");
+  assert.equal((await h.executor.inspectOne(leaseId)).state, "terminal");
+  assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "failed");
+  assert.equal(h.store.getWork(leaseId)?.consumedStepSeq, 1);
+  assert.equal(h.store.getWork(leaseId)?.piSessionId, sessionId);
+  assert.deepEqual(h.updates, [{ workId: leaseId, status: "failed", stepSeq: 1, reason: "worker_failed",
+    summary: "Failed with [REDACTED]", artifacts: ["build.log"] }]);
+  assert.deepEqual(h.store.listHandoffEventsAfter(channel).map(event => event.kind), ["step_failed"]);
+});
+
+test("interrupted idle reap followed by pollActive preserves idle_warm and finishes hibernation", async context => {
+  const h = await harness(context);
+  await completeFirstStep(h);
+  h.clock.now += idleTtlMs;
+  let failRm = true;
+  h.herdr.state.beforeCommand = async ([command]) => {
+    if (command === "rm" && failRm) throw new Error("temporary rm failure");
+  };
+  await h.executor.reapIdleLeases();
+  assert.equal(h.store.getWork(leaseId)?.status, "idle_warm");
+  await h.executor.pollActive();
+  assert.equal(h.store.getWork(leaseId)?.status, "idle_warm");
+  failRm = false;
+  await h.executor.reapIdleLeases();
+  assert.equal(h.store.getWork(leaseId)?.status, "hibernated");
+  assert.equal(h.store.getWork(leaseId)?.herdrAddress, null);
+});
+
+test("pre-runPi crash with unavailable repo preserves running pending step without markDead", async context => {
+  const h = await harness(context);
+  const workDir = join(h.root, "state", "works", leaseId);
+  const worktreePath = join(h.root, "trusted", "wt-prelaunch");
+  mkdirSync(workDir, { recursive: true });
+  mkdirSync(worktreePath, { recursive: true });
+  h.store.createWork({ workId: leaseId, repo: "missing/repo", channelId: channel, objective: "Recover pre-launch" });
+  h.store.updateWork(leaseId, {
+    worktreePath,
+    taskPath: join(workDir, "task.md"),
+    sessionPath: join(workDir, "session.jsonl"),
+    receiptPath: join(workDir, "step-1.json"),
+  });
+  h.store.createWorkStep({
+    workId: leaseId,
+    stepSeq: 1,
+    intent: "step one",
+    contextPath: join(workDir, "step-1-context.md"),
+    receiptPath: join(workDir, "step-1.json"),
+  });
+  const minimalExecutor = new HerdrExecutor({
+    store: h.store,
+    stateDir: join(h.root, "state"),
+    policy: { knownSecrets: () => [], current: () => ({}) } as never,
+    hcExec: async () => JSON.stringify({ terminals: [], hidden_finished: 0 }),
+  });
+  const inspected = await minimalExecutor.inspectOne(leaseId);
+  assert.equal(inspected.state, "unknown");
+  const after = h.store.getWork(leaseId)!;
+  assert.equal(after.status, "running");
+  assert.equal(after.consumedStepSeq, 0);
+  assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "pending");
+  assert.equal(h.store.listEffects(leaseId).length, 0);
+});
+
+test("pre-runPi crash with valid repo recovers by launching Pi and delivering step 1", async context => {
+  const h = await harness(context);
+  const workDir = join(h.root, "state", "works", leaseId);
+  const worktreePath = h.wt.path(h.repoRoot, "dev", leaseId);
+  mkdirSync(workDir, { recursive: true });
+  mkdirSync(worktreePath, { recursive: true });
+  const taskPath = join(workDir, "task.md");
+  const contextPath = join(workDir, "step-1-context.md");
+  const receiptPath = join(workDir, "step-1.json");
+  const sessionPath = join(workDir, "session.jsonl");
+  writeFileSync(taskPath, "step task");
+  writeFileSync(contextPath, "step context");
+  h.createWork(leaseId);
+  h.store.updateWork(leaseId, { worktreePath, taskPath, sessionPath, receiptPath });
+  h.store.createWorkStep({ workId: leaseId, stepSeq: 1, intent: "step one", contextPath, receiptPath });
+  const inspected = await h.executor.inspectOne(leaseId);
+  assert.equal(inspected.state, "running");
+  assert.equal(h.herdr.runs().length, 1);
+  assert.equal(h.herdr.sent.length, 1);
+  assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "sent");
+});
+
+for (const invalidPath of ["outside current trusted roots", "repo root", "symlink", "missing directory"]) {
+  test(`pre-runPi recovery preserves the pending step (${invalidPath})`, async context => {
+    const h = await harness(context);
+    const workDir = join(h.root, "state", "works", leaseId);
+    const worktreeDir = join(h.root, "trusted", "wt-prelaunch");
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(worktreeDir);
+    const taskPath = join(workDir, "task.md");
+    const contextPath = join(workDir, "step-1-context.md");
+    const receiptPath = join(workDir, "step-1.json");
+    const sessionPath = join(workDir, "session.jsonl");
+    writeFileSync(taskPath, "step task");
+    writeFileSync(contextPath, "step context");
+    const formerlyTrustedPath = join(h.root, "previously-trusted", "worktree");
+    mkdirSync(formerlyTrustedPath, { recursive: true });
+    const symlinkPath = join(h.root, "trusted", "worktree-link");
+    symlinkSync(worktreeDir, symlinkPath, "dir");
+    const worktreePath = {
+      "outside current trusted roots": formerlyTrustedPath,
+      "repo root": h.repoRoot,
+      "symlink": symlinkPath,
+      "missing directory": join(h.root, "trusted", "missing"),
+    }[invalidPath]!;
+    h.createWork(leaseId);
+    h.store.updateWork(leaseId, { worktreePath, taskPath, sessionPath, receiptPath });
+    h.store.createWorkStep({ workId: leaseId, stepSeq: 1, intent: "step one", contextPath, receiptPath });
+
+    assert.deepEqual(await h.executor.inspectOne(leaseId), { state: "unknown", workId: leaseId });
+    assert.equal(h.herdr.runs().length, 0);
+    assert.equal(h.herdr.sent.length, 0);
+    assert.deepEqual(h.store.listEffects(leaseId), []);
+    assert.equal(h.store.getWork(leaseId)?.status, "running");
+    assert.equal(h.store.getWork(leaseId)?.worktreePath, worktreePath);
+    assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "pending");
+    assert.equal(readFileSync(taskPath, "utf8"), "step task");
+    assert.equal(readFileSync(contextPath, "utf8"), "step context");
+    const [friction] = h.store.listFrictions({ workId: leaseId, kind: "watchdog_alert" });
+    assert.deepEqual(JSON.parse(friction!.detailsJson!), { reason: "invalid_worktree_path" });
+  });
+}
+
+for (const agent of [undefined, "pi"]) {
+  test(`hc get object status missing app keeps dispatchStep pending with top-level agent ${agent}`, async context => {
+    const h = await harness(context);
+    h.createWork(leaseId);
+    h.herdr.state.runStatus = null;
+    h.herdr.state.getStatus = { state: "idle" };
+    h.herdr.state.getAgent = agent;
+
+    const result = await h.executor.dispatchStep({ workId: leaseId, intentRedacted: "one", contextMarkdown: "one" });
+    assert.ok(h.herdr.calls.some(call => call[0] === "get"));
+    assert.equal(result.outcome, "pending");
+    assert.equal(h.herdr.sent.length, 0);
+    assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "pending");
+  });
+}

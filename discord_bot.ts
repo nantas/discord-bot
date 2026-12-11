@@ -112,7 +112,8 @@ export async function openControlRuntime({ store, policy, port, github, isSelfAu
     const persisted = typeof value === "object" && value !== null && typeof (value as { persisted?: unknown }).persisted === "number" ? (value as { persisted: number }).persisted : undefined;
     const acknowledged = typeof value === "object" && value !== null && typeof (value as { acknowledged?: unknown }).acknowledged === "number" ? (value as { acknowledged: number }).acknowledged : undefined;
     return { consumerId: cursor.consumerId, receivedAt: cursor.receivedAt, persisted, acknowledged };
-  }, relayLastContactAt: () => lastRelayContactAt, discordReady, hcExec, now });
+  }, relayLastContactAt: () => lastRelayContactAt, discordReady, hcExec, now,
+    leaseMaintenance: { reapIdleLeases: () => executor.reapIdleLeases(), archiveStaleHibernatedLeases: () => executor.archiveStaleHibernatedLeases() } });
   const track = async <T>(source: string, operation: () => Promise<T>, failed: (result: T) => boolean = () => false) => {
     try {
       const result = await operation();
@@ -130,7 +131,7 @@ export async function openControlRuntime({ store, policy, port, github, isSelfAu
   const eventTransport: RelayTransport = { ...relay,
     pull: (...args) => { lastRelayContactAt ??= now(); return track("Relay 拉取", () => relay.pull(...args)).then(result => { if (!args[2]?.aborted) lastRelayContactAt = now(); return result; }); },
     ack: (...args) => { lastRelayContactAt ??= now(); return track("Relay ACK", () => relay.ack(...args)).then(result => { if (!args[1]?.aborted) lastRelayContactAt = now(); return result; }); } };
-  const executor = new HerdrExecutor({ store, stateDir, policy, hcExec: runHerdr, worktrees,
+  const executor = new HerdrExecutor({ store, stateDir, policy, hcExec: runHerdr, worktrees, now,
     onWorkUpdate: event => plane.onWorkUpdate(event).catch(error => report("工作状态通知失败", error)),
     onGateOpened: event => plane.presentGate(event).catch(error => report("确认卡发送失败", error)) });
   const plane: ControlPlane = new ControlPlane({ store, policy, executor, discord: discordPort, hcExec: runHerdr, health: snapshot, github: { fetcher: requestGitHub },
@@ -219,7 +220,7 @@ async function main() {
     void selfDeploy?.monitor.scan();
     void registerCommands(ready, config.instance.discord.guildId, !!selfDeploy).catch(error => report("注册斜杠命令失败", error));
     void eventBus.run(shutdown.signal).catch(() => { report("事件总线循环退出"); process.exitCode = 1; stop(); });
-    void (async () => { while (!shutdown.signal.aborted) { await track("工作轮询", () => executor.pollActive()).catch(error => report("工作轮询失败", error)); await sleep(5_000, undefined, { signal: shutdown.signal, ref: false }).catch(() => {}); } })();
+    void (async () => { while (!shutdown.signal.aborted) { await track("工作轮询", async () => { await executor.reapIdleLeases(); await executor.pollActive(); }).catch(error => report("工作轮询失败", error)); await sleep(5_000, undefined, { signal: shutdown.signal, ref: false }).catch(() => {}); } })();
     logReady();
   });
   try { await discord.login(resolveSecret(config.instance.discord.secretRef)); } catch (error) { throw new Error("Discord 登录失败", { cause: error }); }
