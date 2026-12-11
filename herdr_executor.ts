@@ -1028,7 +1028,16 @@ export class HerdrExecutor {
 
   private async reconcileStep(work: WorkRecord): Promise<InspectResult> {
     const { workId } = work;
-    if (this.store.getRuntimeMeta(leaseCloseKey(workId))) return { state: "unknown", workId };
+    const pendingClose = this.store.getRuntimeMeta<LeaseCloseMeta>(leaseCloseKey(workId));
+    if (pendingClose) {
+      try {
+        const finished = await this.finishPendingCloseLocked(work, pendingClose);
+        return { state: "terminal", work: finished.work };
+      } catch {
+        // The committed close stays durable; the next poll retries it instead of failing the lease.
+        return { state: "unknown", workId };
+      }
+    }
     if (work.status === "blocked") {
       const pending = this.store.getPendingResume(workId);
       if (pending) {
@@ -1089,8 +1098,17 @@ export class HerdrExecutor {
   private async reconcile(work: WorkRecord): Promise<InspectResult> {
     const workId = work.workId;
     if (isTerminalWorkStatus(work.status)) return { state: "terminal", work };
+    const pendingClose = this.store.getRuntimeMeta<LeaseCloseMeta>(leaseCloseKey(workId));
+    if (pendingClose) {
+      try {
+        const finished = await this.finishPendingCloseLocked(work, pendingClose);
+        return { state: "terminal", work: finished.work };
+      } catch {
+        // The committed close stays durable; the next poll retries it instead of failing the lease.
+        return { state: "unknown", workId };
+      }
+    }
     if (work.status === "hibernated") return { state: "hibernated", work };
-    if (this.store.getRuntimeMeta(leaseCloseKey(workId))) return { state: "unknown", workId };
     if (work.currentStepSeq > 0) return this.reconcileStep(work);
     const pending = this.store.getPendingResume(workId);
     if (pending) {
@@ -1318,79 +1336,110 @@ export class HerdrExecutor {
       if (isTerminalWorkStatus(work.status)) {
         return { outcome: work.status === disposition ? "already_terminal" : "disposition_conflict", status: work.status };
       }
-      const closeKey = leaseCloseKey(workId);
+      // A persisted close marker is a committed intent: finish it before any branch can decide a different disposition.
+      const existingClose = this.store.getRuntimeMeta<LeaseCloseMeta>(leaseCloseKey(workId));
+      if (existingClose) {
+        const finished = await this.finishPendingCloseLocked(work, existingClose);
+        if (existingClose.disposition !== disposition) {
+          return { outcome: "disposition_conflict", status: finished.work.status };
+        }
+        return { outcome: "committed_terminal", work: finished.work, herdr: finished.herdr, worktree: finished.worktree };
+      }
       if (disposition === "handed_off") {
-        const updated = this.store.atomic(() => {
-          this.store.transitionWork(workId, disposition, { errorReason: "forced_handoff" });
-          this.store.supersedeOpenGates(workId);
-          this.store.recordFriction({ kind: "forced_handoff", workId, repo: work.repo, summary: "Work handed off to a human operator",
-            details: { herdrAddress: work.herdrAddress, worktreePath: work.worktreePath } });
-          this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
-            payload: { status: disposition, herdr: "preserved", worktreeStatus: null } });
-          this.store.clearRuntimeMeta(closeKey);
-          return this.store.getWork(workId)!;
-        });
+        const updated = this.commitPreservedCloseLocked(work);
         await this.notify({ workId, status: "handed_off", summary: updated.summary, reason: "forced_handoff" });
         return { outcome: "committed_terminal", work: updated, herdr: "preserved", worktree: null };
       }
-      const pendingClose = this.store.getRuntimeMeta<LeaseCloseMeta>(closeKey);
-      const worktreeAlreadyRemoved = pendingClose?.worktreeRemoved === true;
-      this.store.setRuntimeMeta(closeKey, { disposition, worktreeRemoved: worktreeAlreadyRemoved } satisfies LeaseCloseMeta);
-      const bound = this.findTerminal(await this.readInventory(), work);
-      let herdr: HerdrStopOutcome;
-      if (typeof bound === "string") {
-        herdr = bound === "absent" && this.store.listUnknownEffects(workId).some(effect => effect.kind === "herdr_work_start")
-          ? "unknown" : bound;
-      } else {
-        try {
-          if (bound.state === "live") await this.deps.hcExec(["kill", bound.address]);
-          const afterKill = this.findTerminal(await this.readInventory(), work);
-          if (afterKill === "absent") herdr = "killed";
-          else if (typeof afterKill === "string") herdr = afterKill;
-          else if (afterKill.state === "finished") {
-            await this.deps.hcExec(["rm", afterKill.address]);
-            herdr = "killed";
-          } else herdr = "unknown";
-        } catch { herdr = "unknown"; }
-      }
-      let worktree: WorktreeCleanupResult | null = null;
-      if (work.worktreePath && worktreeAlreadyRemoved) {
-        worktree = { status: "removed" };
-      } else if (work.worktreePath && (herdr === "killed" || herdr === "absent")) {
-        const repo = this.deps.policy.current().repos.get(work.repo);
-        try {
-          const port = this.port();
-          const root = repo?.repoRoot ?? work.worktreePath;
-          const base = repo?.baseBranch ?? null;
-          const cleanliness = disposition === "done" && port.inspectCleanliness
-            ? await port.inspectCleanliness(root, base, work.worktreePath) : "clean";
-          worktree = cleanliness === "clean" ? await port.cleanup(root, base, workId, work.worktreePath)
-            : cleanliness === "unavailable" ? { status: "unavailable", reason: cleanliness } : { status: "blocked", reason: cleanliness };
-        } catch {
-          worktree = { status: "unavailable" };
-        }
-        if (worktree.status === "removed") {
-          this.store.setRuntimeMeta(closeKey, { disposition, worktreeRemoved: true } satisfies LeaseCloseMeta);
-        }
-      }
-      const updated = this.store.atomic(() => {
-        if (herdr === "unknown" || herdr === "ownership_mismatch") this.ownershipFriction(work, herdr);
-        if (worktree && worktree.status !== "removed") {
-          this.store.recordFriction({ kind: "watchdog_alert", workId, repo: work.repo, summary: "Worktree could not be removed after stop",
-            details: { worktree, herdr } });
-        } else if (worktree?.status === "removed") {
-          this.store.updateWork(workId, { worktreePath: null });
-        }
-        this.store.transitionWork(workId, disposition, disposition === "done" ? {} : { errorReason: "stopped" });
-        this.store.supersedeOpenGates(workId);
-        this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
-          payload: { status: disposition, herdr, worktreeStatus: worktree?.status ?? null } });
-        this.store.clearRuntimeMeta(closeKey);
-        return this.store.getWork(workId)!;
-      });
-      await this.notify({ workId, status: disposition, summary: updated.summary, reason: disposition === "done" ? "closed" : "stopped" });
-      return { outcome: "committed_terminal", work: updated, herdr, worktree };
+      this.store.setRuntimeMeta(leaseCloseKey(workId), { disposition, worktreeRemoved: false } satisfies LeaseCloseMeta);
+      const finished = await this.finishPendingCloseLocked(work, { disposition, worktreeRemoved: false });
+      return { outcome: "committed_terminal", work: finished.work, herdr: finished.herdr, worktree: finished.worktree };
     });
+  }
+
+  /** Commits a handoff that keeps the terminal, the worktree and every other resource for the operator. */
+  private commitPreservedCloseLocked(work: WorkRecord): WorkRecord {
+    const { workId } = work;
+    return this.store.atomic(() => {
+      this.store.transitionWork(workId, "handed_off", { errorReason: "forced_handoff" });
+      this.store.supersedeOpenGates(workId);
+      this.store.recordFriction({ kind: "forced_handoff", workId, repo: work.repo, summary: "Work handed off to a human operator",
+        details: { herdrAddress: work.herdrAddress, worktreePath: work.worktreePath } });
+      this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
+        payload: { status: "handed_off", herdr: "preserved", worktreeStatus: null } });
+      this.store.clearRuntimeMeta(leaseCloseKey(workId));
+      return this.store.getWork(workId)!;
+    });
+  }
+
+  /**
+   * Finishes a close intent that was persisted before its destructive steps ran. Called while holding the work lock, so
+   * a restarted executor, a watchdog poll and an operator retry all converge the same interrupted close exactly once.
+   */
+  private async finishPendingCloseLocked(work: WorkRecord, pendingClose: LeaseCloseMeta):
+    Promise<{ work: WorkRecord; herdr: HerdrStopOutcome; worktree: WorktreeCleanupResult | null }> {
+    const { workId } = work;
+    const { disposition } = pendingClose;
+    if (disposition === "handed_off") {
+      const handed = this.commitPreservedCloseLocked(work);
+      await this.notify({ workId, status: "handed_off", summary: handed.summary, reason: "forced_handoff" });
+      return { work: handed, herdr: "preserved", worktree: null };
+    }
+    const closeKey = leaseCloseKey(workId);
+    const worktreeAlreadyRemoved = pendingClose.worktreeRemoved === true;
+    const bound = this.findTerminal(await this.readInventory(), work);
+    let herdr: HerdrStopOutcome;
+    if (typeof bound === "string") {
+      herdr = bound === "absent" && this.store.listUnknownEffects(workId).some(effect => effect.kind === "herdr_work_start")
+        ? "unknown" : bound;
+    } else {
+      try {
+        if (bound.state === "live") await this.deps.hcExec(["kill", bound.address]);
+        const afterKill = this.findTerminal(await this.readInventory(), work);
+        if (afterKill === "absent") herdr = "killed";
+        else if (typeof afterKill === "string") herdr = afterKill;
+        else if (afterKill.state === "finished") {
+          await this.deps.hcExec(["rm", afterKill.address]);
+          herdr = "killed";
+        } else herdr = "unknown";
+      } catch { herdr = "unknown"; }
+    }
+    let worktree: WorktreeCleanupResult | null = null;
+    if (work.worktreePath && worktreeAlreadyRemoved) {
+      worktree = { status: "removed" };
+    } else if (work.worktreePath && (herdr === "killed" || herdr === "absent")) {
+      const repo = this.deps.policy.current().repos.get(work.repo);
+      try {
+        const port = this.port();
+        const root = repo?.repoRoot ?? work.worktreePath;
+        const base = repo?.baseBranch ?? null;
+        const cleanliness = disposition === "done" && port.inspectCleanliness
+          ? await port.inspectCleanliness(root, base, work.worktreePath) : "clean";
+        worktree = cleanliness === "clean" ? await port.cleanup(root, base, workId, work.worktreePath)
+          : cleanliness === "unavailable" ? { status: "unavailable", reason: cleanliness } : { status: "blocked", reason: cleanliness };
+      } catch {
+        worktree = { status: "unavailable" };
+      }
+      if (worktree.status === "removed") {
+        this.store.setRuntimeMeta(closeKey, { disposition, worktreeRemoved: true } satisfies LeaseCloseMeta);
+      }
+    }
+    const updated = this.store.atomic(() => {
+      if (herdr === "unknown" || herdr === "ownership_mismatch") this.ownershipFriction(work, herdr);
+      if (worktree && worktree.status !== "removed") {
+        this.store.recordFriction({ kind: "watchdog_alert", workId, repo: work.repo, summary: "Worktree could not be removed after stop",
+          details: { worktree, herdr } });
+      } else if (worktree?.status === "removed") {
+        this.store.updateWork(workId, { worktreePath: null });
+      }
+      this.store.transitionWork(workId, disposition, disposition === "done" ? {} : { errorReason: "stopped" });
+      this.store.supersedeOpenGates(workId);
+      this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
+        payload: { status: disposition, herdr, worktreeStatus: worktree?.status ?? null } });
+      this.store.clearRuntimeMeta(closeKey);
+      return this.store.getWork(workId)!;
+    });
+    await this.notify({ workId, status: disposition, summary: updated.summary, reason: disposition === "done" ? "closed" : "stopped" });
+    return { work: updated, herdr, worktree };
   }
 }
 

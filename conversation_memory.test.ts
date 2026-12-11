@@ -292,6 +292,42 @@ test("replaying an older bucket after a newer bucket consumed an event admits ze
   }
 });
 
+test("a legacy watermark without an active bucket date restores the fence from the persisted bucket documents", async context => {
+  const data = fixture(context);
+  const day2 = { channelId: day1.channelId, bucketDate: "2026-06-03" };
+  const legacy = await data.open();
+  try {
+    assert.equal(await legacy.syncBucketHandoffs(day1), 0);
+    assert.equal(await legacy.syncBucketHandoffs(day2), 0);
+  } finally {
+    await legacy.close();
+  }
+  // An older build persisted both bucket documents but recorded no active date on the channel watermark.
+  {
+    using db = new DatabaseSync(data.statePath);
+    const watermark = db.prepare(`SELECT id FROM documents
+      WHERE kind = 'control-plane.channel-watermark' AND key_value = ? AND retired_at IS NULL`).get(day1.channelId) as { id: number };
+    const revisions = db.prepare("SELECT seq, content FROM document_revisions WHERE document_id = ?").all(watermark.id) as { seq: number; content: string }[];
+    assert.equal(revisions.length, 1, "the watermark keeps a single current revision");
+    const value = JSON.parse(revisions[0]!.content);
+    assert.equal(value.activeBucketDate, day2.bucketDate, "the active date is persisted before it is stripped");
+    delete value.activeBucketDate;
+    db.prepare("UPDATE document_revisions SET content = ? WHERE document_id = ? AND seq = ?")
+      .run(JSON.stringify(value), watermark.id, revisions[0]!.seq);
+  }
+  data.appendThird();
+  const memory = await data.open();
+  try {
+    assert.equal(await memory.syncBucketHandoffs(day1), 0, "the bucket retried first must not take the active bucket's event");
+    assert.equal(await memory.syncBucketHandoffs(day2), 1, "the recovered active bucket admits the event");
+    assert.equal(userEntries(data.statePath).filter(row => row.content === observations[2]).length, 1);
+    assert.equal(await memory.askBucket({ ...askInput, ...day2, requestId: "day2-legacy-ask", text: "day2 legacy ask" }), "Fixture response");
+    assert.equal(data.history.at(-1)?.includes(observations[2]), true, "the active bucket model receives the event");
+  } finally {
+    await memory.close();
+  }
+});
+
 test("retrying an older bucket after a newer bucket opens never steals handoff events from the active bucket", async context => {
   const data = fixture(context);
   const day2 = { channelId: day1.channelId, bucketDate: "2026-06-03" };

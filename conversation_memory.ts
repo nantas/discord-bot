@@ -85,6 +85,31 @@ const ChannelWatermarkDoc = defineDocFamily<{ syncedHandoffSeq: number; activeBu
   initial: () => ({ syncedHandoffSeq: 0, activeBucketDate: null }), checkpointWhen: () => true,
 });
 
+const bucketScopePattern = /^bucket:(.+):(\d{4}-\d{2}-\d{2})$/;
+
+/**
+ * Recovers each channel's newest bucket date from the bucket documents earlier builds already persisted. Older builds
+ * kept no active date on the channel watermark, so without this read the first retried bucket would look current and
+ * take the active bucket's events.
+ */
+function readPersistedActiveBucketDates(statePath: string): Map<string, string> {
+  const activeDates = new Map<string, string>();
+  if (statePath === ":memory:" || !existsSync(statePath)) return activeDates;
+  const source = new DatabaseSync(statePath, { readOnly: true });
+  try {
+    if (!source.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'documents'").get()) return activeDates;
+    const rows = source.prepare("SELECT key_value FROM documents WHERE kind = 'control-plane.bucket-sync' AND retired_at IS NULL").all();
+    for (const row of rows) {
+      const match = bucketScopePattern.exec(String(row.key_value));
+      if (!match) continue;
+      const channelId = match[1]!;
+      const bucketDate = match[2]!;
+      if (bucketDate > (activeDates.get(channelId) ?? "")) activeDates.set(channelId, bucketDate);
+    }
+  } finally { source.close(); }
+  return activeDates;
+}
+
 export type DurableSqliteBackupResult = { backedUp: boolean; backupPath?: string; existingVersion?: number };
 
 export function verifyDurableSqliteBackup(backupPath: string, expectedVersion: number): void {
@@ -155,6 +180,8 @@ export async function openConversationMemory({ statePath, models, model, instruc
   now?: () => number;
 }): Promise<ConversationPort> {
   await prepareDurableSqliteUpgrade(statePath);
+  // A persisted bucket document is the surviving proof of which date was active before this process started.
+  const persistedActiveDates = readPersistedActiveBucketDates(statePath);
   const storage = await openNodeSqliteStorage(statePath);
   // The database holds operator conversation text: keep it as private as the state directory.
   chmodSync(statePath, 0o600);
@@ -197,10 +224,14 @@ export async function openConversationMemory({ statePath, models, model, instruc
     const conversationId = await root.commit(async tx => {
       const sync = await tx.doc(BucketSyncDoc, scope, null);
       const channel = await tx.doc(ChannelWatermarkDoc, channelId, null);
-      const activeDate = channel.activeBucketDate ?? null;
-      if (activeDate === null || bucketDate > activeDate) {
-        channel.activeBucketDate = bucketDate;
-      }
+      const persistedFloor = persistedActiveDates.get(channelId) ?? null;
+      const currentActive = channel.activeBucketDate ?? null;
+      const baselineActive = currentActive === null ? persistedFloor
+        : persistedFloor === null ? currentActive
+        : persistedFloor > currentActive ? persistedFloor : currentActive;
+      const nextActive = baselineActive === null || bucketDate > baselineActive ? bucketDate : baselineActive;
+      if (channel.activeBucketDate !== nextActive) channel.activeBucketDate = nextActive;
+      if (persistedFloor === null || nextActive > persistedFloor) persistedActiveDates.set(channelId, nextActive);
       if (sync.conversationId === null) {
         const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
         await configure(tx, created.id, configuration());
