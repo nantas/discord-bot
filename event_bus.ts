@@ -1,29 +1,34 @@
-import { join } from "node:path";
-import type { SecretRedactionConfig } from "./text_redact.ts";
+import { redactSecretText, type SecretRedactionConfig } from "./text_redact.ts";
 import { setTimeout as delay } from "node:timers/promises";
-import { resolveSecret, type NativeConfig, type openNativeState, type WorkflowV2 } from "./native_config.ts";
-import { isReleaseAnnouncement, type ProjectEvent } from "./project_agent.ts";
-import { sanitizeControlPlaneText } from "./durable_notice.ts";
+import type { WorkflowV2 } from "./native_config.ts";
+import { isReleaseAnnouncement, type GitHubEvent, type GitHubEventInput } from "./github_templates.ts";
+import type { ControlStore } from "./control_store.ts";
 import { GitHubObjectUnavailable, InvalidGitHubActivity, retryDelayMs, type PullRequestActivityReaders, type ReadRecentGitHubObjects } from "./event_github.ts";
 import { createRelayTransport, RelayCursorError, type RelayTransport } from "./event_relay.ts";
-import { eventIdentity, isIssueTransition, isStale, issueFingerprint, routeEventV2, stableKey,
-  type EventIdentity, type GitHubAuthor, type ObjectRef, type ObjectState, type PullRequestState, type ReadObject, type V2RouteDecision, type Workflow } from "./event_router.ts";
+import { eventIdentity, isIssueTransition, isStale, routeEventV2, stableKey,
+  type GitHubAuthor, type ObjectRef, type ObjectState, type PullRequestState, type ReadObject, type V2RouteDecision, type Workflow } from "./durable_v2_types.ts";
 import { EventStore, type InboxRow, type StoredInboxEvent } from "./event_store.ts";
-import { isSequence, type EventPointer } from "./relay/pointer.ts";
+import type { EventPointer } from "./relay/pointer.ts";
 
 export type EventBusPorts = {
   readObject: ReadObject;
-  v2Workflows?: ReadonlyMap<string, WorkflowV2 & { configRevision: string }>;
+  /** Live configuration: a getter is read on every use; a fixed map is accepted for fixtures. */
+  v2Workflows?: ReadonlyMap<string, WorkflowV2 & { configRevision: string }> | (() => ReadonlyMap<string, WorkflowV2 & { configRevision: string }>);
   readObjectV2?: (ref: ObjectRef, workflow: WorkflowV2, signal?: AbortSignal) => Promise<ObjectState>;
-  routeV2?: (intent: V2RouteDecision & { pointer: EventPointer; workflow: WorkflowV2; state?: ObjectState }, signal?: AbortSignal) => Promise<void>;
+  routeV2?: (intent: V2RouteDecision & { pointer: EventPointer; workflow: WorkflowV2; state?: ObjectState; commentBody?: string }, signal?: AbortSignal) => Promise<void>;
   readRecentObjects?: ReadRecentGitHubObjects;
   pullRequestActivity?: PullRequestActivityReaders & { isSelfAuthor: (author: GitHubAuthor) => boolean };
-  enqueueAnnouncement?: (workflow: Pick<Workflow, "repository" | "discordChannel">, event: ProjectEvent) => void;
+  /** Routine news for the control plane to broadcast; it adds the repository and applies its own redaction gate. */
+  enqueueAnnouncement?: (workflow: Pick<Workflow, "repository" | "discordChannel">, event: GitHubEventInput) => void | Promise<void>;
   secrets?: SecretRedactionConfig;
   // Synchronous durable observers commit with routing and can reconcile independently.
   onObjectEvent?: (pointer: EventPointer, ref: ObjectRef, title?: string | null, state?: ObjectState["state"]) => void;
   onPending?: (operation: "relay" | "event" | "snapshot" | "discovery" | "pr_broadcast", id: string) => void;
 };
+
+function liveWorkflows(source: EventBusPorts["v2Workflows"]): ReadonlyMap<string, WorkflowV2 & { configRevision: string }> {
+  return source === undefined ? new Map() : typeof source === "function" ? source() : source;
+}
 
 const prOpeningActions = ["opened", "ready_for_review", "reopened"];
 const broadcastReviewStates = ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"];
@@ -45,7 +50,7 @@ function isPullRequestBroadcast({ event, action, reviewId, commentId }: EventPoi
 export class EventBus {
   readonly store: EventStore;
   private readonly relay: RelayTransport;
-  private readonly workflows: ReadonlyMap<string, Workflow>;
+  private readonly workflows: () => ReadonlyMap<string, Workflow>;
   private readonly ports: EventBusPorts;
   private readonly now: () => number;
   private readonly objectReconcileSeconds: number;
@@ -54,10 +59,12 @@ export class EventBus {
   private broadcasting?: Promise<void>;
   private discovering?: Promise<void>;
 
-  constructor(path: string, relay: RelayTransport, workflows: ReadonlyMap<string, Workflow>, ports: EventBusPorts, now = Date.now, objectReconcileSeconds = 900) {
-    this.store = new EventStore(path, relay.consumerId, now);
+  /** `location` is the state directory's control database or the owner's `ControlStore`. Workflows are read through a getter on every use. */
+  constructor(location: string | ControlStore, relay: RelayTransport, workflows: ReadonlyMap<string, Workflow> | (() => ReadonlyMap<string, Workflow>),
+    ports: EventBusPorts, now = Date.now, objectReconcileSeconds = 900) {
+    this.store = new EventStore(location, relay.consumerId, now);
     this.relay = relay;
-    this.workflows = workflows;
+    this.workflows = typeof workflows === "function" ? workflows : () => workflows;
     this.ports = ports;
     this.now = now;
     this.objectReconcileSeconds = objectReconcileSeconds;
@@ -93,11 +100,11 @@ export class EventBus {
   }
 
   private workflow(ref: ObjectRef): Workflow | undefined {
-    return this.workflows.get(ref.repository.fullName.toLowerCase());
+    return this.workflows().get(ref.repository.fullName.toLowerCase());
   }
 
   private v2Workflow(ref: ObjectRef): (WorkflowV2 & { configRevision: string }) | undefined {
-    return this.ports.v2Workflows?.get(ref.repository.fullName.toLowerCase());
+    return liveWorkflows(this.ports.v2Workflows).get(ref.repository.fullName.toLowerCase());
   }
 
   private async current(ref: ObjectRef, workflow: Workflow | WorkflowV2, signal?: AbortSignal): Promise<ObjectState> {
@@ -166,7 +173,7 @@ export class EventBus {
     const read = this.ports.readRecentObjects;
     if (!read) return;
     const now = this.now();
-    for (const workflow of [...this.workflows.values(), ...(this.ports.v2Workflows?.values() ?? [])]) {
+    for (const workflow of [...this.workflows().values(), ...(liveWorkflows(this.ports.v2Workflows).values() ?? [])]) {
       for (const source of ["releases", "issues"] as const) {
         if (signal?.aborted) return;
         try {
@@ -220,7 +227,7 @@ export class EventBus {
             continue;
           }
           try {
-            this.processRepositoryEvent(row, pointer);
+            await this.processRepositoryEvent(row, pointer);
           } catch (error) {
             const failedAt = this.now();
             const nextAt = failedAt + retryDelayMs(row.retry_count, error, failedAt);
@@ -287,7 +294,7 @@ export class EventBus {
       try {
         const announcement = await this.pullRequestAnnouncement(pointer, ref, workflow, state, signal);
         if (signal?.aborted) return;
-        if (announcement) enqueue(workflow, announcement);
+        if (announcement) await enqueue(workflow, announcement);
         this.store.finishPullRequestBroadcast(position, announcement ? "sent" : "skipped");
       } catch (error) {
         if (signal?.aborted) return;
@@ -301,8 +308,8 @@ export class EventBus {
     }
   }
 
-  private processRepositoryEvent(row: InboxRow, pointer: EventPointer): void {
-    const workflow = this.workflows.get(pointer.repository.fullName.toLowerCase()) ?? this.ports.v2Workflows?.get(pointer.repository.fullName.toLowerCase());
+  private async processRepositoryEvent(row: InboxRow, pointer: EventPointer): Promise<void> {
+    const workflow = this.workflows().get(pointer.repository.fullName.toLowerCase()) ?? liveWorkflows(this.ports.v2Workflows).get(pointer.repository.fullName.toLowerCase());
     if (!workflow) return this.store.finish(row, "untrusted", "untrusted");
     const enqueue = this.ports.enqueueAnnouncement;
     if (!enqueue) return this.store.finish(row, "ignored", null);
@@ -311,7 +318,7 @@ export class EventBus {
     const common = { actor, at: pointer.receivedAt, action };
     if (pointer.event === "release" && releaseTag && isReleaseAnnouncement(action)) {
       if (this.store.releaseSeen(pointer, row.position)) return this.store.finish(row, "duplicate", "duplicate");
-      enqueue(workflow, { ...common, id: stableKey("release-feed", pointer.repository.id, releaseId ?? releaseTag),
+      await enqueue(workflow, { ...common, id: stableKey("release-feed", pointer.repository.id, releaseId ?? releaseTag),
         type: "ReleaseEvent", url: `${base}/releases/tag/${encodeURIComponent(releaseTag)}`, tag: releaseTag,
         releaseId, at: publishedAt ?? pointer.receivedAt });
     } else return this.store.finish(row, "ignored", null);
@@ -319,18 +326,18 @@ export class EventBus {
   }
 
   private async pullRequestAnnouncement(pointer: EventPointer, ref: ObjectRef, workflow: Pick<Workflow, "repository">, state: PullRequestState,
-    signal?: AbortSignal): Promise<ProjectEvent | undefined> {
+    signal?: AbortSignal): Promise<GitHubEventInput | undefined> {
     const readers = this.ports.pullRequestActivity;
     if (!readers || !this.ports.enqueueAnnouncement) return;
     const { event, action, reviewId, commentId } = pointer;
     const { number } = ref.object;
     const base = `https://github.com/${workflow.repository}/pull/${number}`;
     const secrets = this.ports.secrets;
-    const text = (value?: string | null) => value ? sanitizeControlPlaneText(value, secrets?.() ?? []) : undefined;
+    const text = (value?: string | null) => value ? redactSecretText(value, secrets?.() ?? []) : undefined;
     const common = { at: pointer.receivedAt, number, title: text(state.title) };
     const external = (author?: GitHubAuthor) => author && !readers.isSelfAuthor(author);
     const key = (kind: string, id: number) => stableKey(kind, ref.repository.id, number, id);
-    const reviewAnnouncement = (review: NonNullable<Awaited<ReturnType<typeof readers.readPullRequestReview>>>): ProjectEvent | undefined => {
+    const reviewAnnouncement = (review: NonNullable<Awaited<ReturnType<typeof readers.readPullRequestReview>>>): GitHubEventInput | undefined => {
       if (broadcastReviewStates.includes(review.state) && external(review.author)) {
         return { ...common, id: key("pr-review-feed", review.reviewId), type: "PullRequestReviewEvent", action: "submitted",
           actor: review.author.login, reviewState: review.state, commentBody: text(review.body), url: review.url };
@@ -341,7 +348,8 @@ export class EventBus {
       const actor = merged && state.mergedBy !== undefined ? state.mergedBy : state.author;
       if (actor && external(actor)) {
         return { ...common, id: stableKey("pr-feed", eventIdentity(pointer, state, 0).eventKey), type: "PullRequestEvent", action,
-          actor: actor.login, merged, url: base };
+          actor: actor.login, merged, url: base,
+          ...(merged ? { mergedById: String(state.mergedBy?.id), headSha: state.headSha, baseBranch: state.baseRef ?? null } : {}) };
       }
     } else if (event === "pull_request_review" && action === "submitted" && reviewId) {
       const review = await readers.readPullRequestReview(ref, workflow, reviewId, signal);
@@ -376,10 +384,10 @@ export class EventBus {
   }
 
   private issueCommentAnnouncement(pointer: EventPointer, ref: ObjectRef, state: ObjectState,
-    comment: NonNullable<Awaited<ReturnType<PullRequestActivityReaders["readIssueComment"]>>>): ProjectEvent {
+    comment: NonNullable<Awaited<ReturnType<PullRequestActivityReaders["readIssueComment"]>>>): GitHubEventInput {
     const { number } = ref.object;
     const commentTarget = state.kind === "pull_request" ? "pull_request" : "issue";
-    const text = (value?: string | null) => value ? sanitizeControlPlaneText(value, this.ports.secrets?.() ?? []) : undefined;
+    const text = (value?: string | null) => value ? redactSecretText(value, this.ports.secrets?.() ?? []) : undefined;
     return { id: stableKey(commentTarget === "pull_request" ? "pr-issue-comment-feed" : "issue-comment-feed", ref.repository.id, number, comment.commentId),
       at: pointer.receivedAt, type: "IssueCommentEvent", action: "created", commentTarget, actor: comment.author.login,
       number, title: text(state.title), commentBody: text(comment.body), url: comment.url };
@@ -404,9 +412,10 @@ export class EventBus {
             if (signal?.aborted) return;
             if (comment) {
               if (decision.route === "notice" && this.ports.enqueueAnnouncement) {
-                this.ports.enqueueAnnouncement(v2Workflow, this.issueCommentAnnouncement(pointer, ref, state, comment));
+                await this.ports.enqueueAnnouncement(v2Workflow, this.issueCommentAnnouncement(pointer, ref, state, comment));
               } else {
-                await this.ports.routeV2({ ...decision, pointer: { ...pointer, actor: comment.author.login }, workflow: v2Workflow, state }, signal);
+                await this.ports.routeV2({ ...decision, pointer: { ...pointer, actor: comment.author.login }, workflow: v2Workflow, state,
+                  commentBody: comment.body ? redactSecretText(comment.body, this.ports.secrets?.() ?? []) : undefined }, signal);
               }
             }
           } else {
@@ -483,9 +492,28 @@ export class EventBus {
   }
 }
 
-export function openNativeEventBus(config: NativeConfig, state: ReturnType<typeof openNativeState>, ports: EventBusPorts,
-  relaySecret = resolveSecret(config.instance.relay.secretRef)): EventBus {
-  const { baseUrl, consumerId } = config.instance.relay;
-  return new EventBus(join(state.directory, "events.sqlite3"), createRelayTransport(baseUrl, consumerId, relaySecret),
-    config.workflows, { ...ports, v2Workflows: ports.v2Workflows ?? config.v2Workflows }, Date.now, config.global?.objectReconcileSeconds);
+/** Wires the relay transport for the live policy's consumer; the secret is resolved once because credentials do not hot-reload. */
+export function openNativeEventBus(location: string | ControlStore, relay: { baseUrl: string; consumerId: string; token: string },
+  workflows: ReadonlyMap<string, Workflow> | (() => ReadonlyMap<string, Workflow>), ports: EventBusPorts, options: { now?: () => number; objectReconcileSeconds?: number } = {}): EventBus {
+  const transport = createRelayTransport(relay.baseUrl, relay.consumerId, relay.token);
+  return new EventBus(location, transport, workflows, ports, options.now ?? Date.now, options.objectReconcileSeconds);
+}
+
+const eventTypes: Record<string, GitHubEvent["type"]> = { issues: "IssuesEvent", issue_comment: "IssueCommentEvent", pull_request: "PullRequestEvent",
+  pull_request_review: "PullRequestReviewEvent", pull_request_review_comment: "PullRequestReviewCommentEvent", push: "PushEvent", release: "ReleaseEvent",
+  commit_comment: "CommitCommentEvent" };
+
+/** A routed (non-broadcast) GitHub occurrence as the control plane sees it: untrusted text plus its workflow routing. */
+export function routedEvent(pointer: EventPointer, workflow: Pick<Workflow, "repository">, state: ObjectState | undefined, eventKey: string,
+  route: V2RouteDecision["route"], commentBody?: string): GitHubEvent & { route: V2RouteDecision["route"] } {
+  const number = "number" in pointer.object ? pointer.object.number : undefined;
+  const repository = workflow.repository.toLowerCase();
+  return {
+    id: eventKey, type: eventTypes[pointer.event] ?? "IssuesEvent", repository, route,
+    url: number === undefined ? `https://github.com/${repository}` : `https://github.com/${repository}/${pointer.object.kind === "pull_request" ? "pull" : "issues"}/${number}`,
+    at: pointer.receivedAt, actor: pointer.actor, action: pointer.action ?? "received", number, title: state?.title ?? undefined,
+    commentBody, commentTarget: pointer.event === "issue_comment" && (pointer.object.kind === "issue" || pointer.object.kind === "pull_request")
+      ? pointer.object.kind : undefined,
+    merged: state?.kind === "pull_request" ? state.merged : undefined,
+  };
 }

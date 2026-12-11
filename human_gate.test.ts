@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { MessageFlags, MessageType, type REST } from "discord.js";
-import { createMentionHandler, parseHumanGateMention } from "./discord_mention.ts";
-import { discordPresentationPort, handleHumanGateButtonInteraction, parseHumanGateButton, renderHumanGatePayload, type HumanGatePresentationReceipt } from "./durable_discord.ts";
+import { MessageFlags, type REST } from "discord.js";
+import { discordPresentationPort, handleHumanGateButtonInteraction, parseHumanGateButton, renderHumanGatePayload, type HumanGatePresentationReceipt } from "./human_gate.ts";
 import { canonicalJson, computeHumanGatePayloadHash, prepareHumanGate, validateHumanGateReply, type PrepareHumanGateInput } from "./human_gate.ts";
-import type { HumanGateReply, HumanGateVerbatim } from "./durable_v2_types.ts";
+import type { HumanGateReply, HumanGateVerbatim } from "./human_gate.ts";
 
 const gateId = "ab".repeat(32);
 const port = 4180;
@@ -278,32 +277,13 @@ test("key order does not change the hash and bot text stays outside it", () => {
   assert.notDeepEqual(left.request.payload.botProcessable, right.request.payload.botProcessable);
 });
 
-test("input replies are bounded and mention parsing stays optional", async () => {
+test("input replies are bounded", async () => {
   const prepared = prepareHumanGate(input({ kind: "input", entry: "apply_change", options: [] }));
   const accepted = reply(prepared, { optionId: null, inputText: "ship the note" });
   assert.equal(validateHumanGateReply(prepared.request, accepted, ["42"]).inputText, "ship the note");
   assert.throws(() => validateHumanGateReply(prepared.request, reply(prepared, { optionId: null, inputText: "" }), ["42"]), /human_gate_input/);
   assert.throws(() => validateHumanGateReply(prepared.request, reply(prepared, { optionId: null, inputText: "a\0b" }), ["42"]), /human_gate_input/);
   assert.throws(() => validateHumanGateReply(prepared.request, reply(prepared, { optionId: null, inputText: "x".repeat(1501) }), ["42"]), /human_gate_input/);
-  const parsed = parseHumanGateMention(`<@!99> gate ${gateId} ${prepared.request.payload.payloadHash} ship the note`, "99");
-  assert.deepEqual(parsed, { gateId, payloadHash: prepared.request.payload.payloadHash, argument: "ship the note" });
-  assert.equal(parseHumanGateMention(`<@99> approve ${gateId}`, "99"), undefined);
-  const seen: string[] = [];
-  const handler = createMentionHandler({
-    guildId: "guild", allowedReposAt: () => ["owner/project"], directChat: new Set(),
-    shutdown: new AbortController().signal, onError: () => undefined, accept: async () => { seen.push("accepted"); }, fetchMessage: async () => { throw new Error("unused"); },
-    onHumanGateReply: async (command) => {
-      seen.push(command.gateId);
-      return "已记录";
-    },
-  });
-  let sent = "";
-  await handler({
-    id: "m1", guildId: "guild", channelId: "main", author: { id: "42", bot: false }, system: false, webhookId: null,
-    type: MessageType.Default, reference: null, content: `<@99> gate ${gateId} ${prepared.request.payload.payloadHash} keep`,
-  }, "99", { sendPart: async (part) => { sent = part.content ?? ""; return { id: "r1" }; } });
-  assert.deepEqual(seen, [gateId]);
-  assert.equal(sent, "已记录");
 });
 
 test("presentation send forwards the gate and exact multipart attachment to Discord REST", async () => {

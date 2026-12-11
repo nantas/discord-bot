@@ -1,6 +1,11 @@
 import { addAbortListener } from "node:events";
 import { MessageReferenceType, MessageType, type MessageReference, type MessageReplyOptions } from "discord.js";
 
+/** Discord accepts nonce strings of at most 25 characters. */
+export function assertDiscordNonce(nonce: string): void {
+  if (nonce.length > 25) throw new Error("discord_nonce_too_long");
+}
+
 export type ReplyMessage = {
   id: string;
   channelId: string;

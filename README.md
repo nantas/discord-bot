@@ -1,12 +1,16 @@
-# GitHub 项目动态 Bot
+# Discord 多仓研发控制面
 
-一个 Node.js 进程运行 Discord Bot 和 Pi Durable。每个项目频道可以订阅一批 GitHub 仓库，Bot 即时播报或定时汇总这些仓库的新事件。频道成员可以 @ Bot 查询同一批仓库的近期动态，也可以直接回复 Bot 的消息继续提问。对话按父频道、仓库授权范围和 UTC 小时保存上下文。
+Discord Bot 在 macOS Aqua 会话中接收 GitHub 事件和操作者指令。授权的频道成员可派发隔离工作树中的原生 Herdr Pi、裁决受控门禁，并查询工作与运行摩擦。Bot 保留逐频道对话上下文并用确定性模板呈现 GitHub 动态。 [系统架构](docs/architecture/system-architecture.md)
 
 ## macOS 原生运行
 
-在 Aqua 登录会话中使用 `npm start -- --instance <私有实例配置>` 启动。三层配置、本机凭据、SQLite 恢复和用户 LaunchAgent 的设置见原生运行说明。 [macOS 原生运行说明](docs/native-runtime.md)
+使用 Node.js 24 和 `npm start -- --instance <私有实例配置>` 启动。通过 Discord `/status` 或 `node cli.ts status --state-dir <目录> --json` 查看工作。回环 `/health` 返回运行状态。三层配置、SQLite 恢复和独立 dist 发布见运行手册。 [macOS 原生运行说明](docs/native-runtime.md)
 
-## 开发运行
+## 上游历史参考
+
+以下开发、订阅和部署示例描述原容器版本。当前原生入口及私有配置见上节。
+
+### 历史开发运行
 
 需要 Node.js 24+。`npm start` 直接运行 TypeScript 入口，无需预编译。在 Discord Developer Portal 创建应用，用 `bot` 安装范围将它加入服务器。在 **Bot > Privileged Gateway Intents** 中开启 **Message Content Intent**。给 Bot 授予 **View Channel**、**Send Messages**、**Read Message History** 和 **Send Messages in Threads** 权限。开启 Discord 开发者模式后，复制服务器和频道的 ID。 [Discord Developer Portal](https://discord.com/developers/applications)
 
@@ -60,7 +64,7 @@ npm start -- ./settings.test.json
 
 启动时会验证并打印各用途实际使用的模型 ID。Magpie 启动校验只读取一次模型目录。候选镜像的离线配置检查只验证模型 ID 格式。运行时失败会由当前模型的重试和待发机制处理。
 
-频道对话、即时播报和定时汇总各有独立的提示词。启动和离线配置检查验证这些文件可读且非空，启动日志记录各文件的 SHA-256。安全和事实护栏由代码追加到每份提示词之后。 [频道对话](prompts/dialogue.md) · [即时播报](prompts/announce.md) · [定时汇总](prompts/digest.md)
+频道对话、即时播报和定时汇总各有独立的提示词。启动和离线配置检查验证这些文件可读且非空，启动日志记录各文件的 SHA-256。安全和事实护栏由代码追加到每份提示词之后。 [历史提示词](https://github.com/nantas/discord-bot/tree/a36748a/prompts)
 
 播报每轮读取到期频道所订阅仓库的最近 100 条 GitHub Events。高频仓库或长时间停机可能超出这个窗口，事件到达也可能延迟。对话模型可读取当前频道授权范围内的连续总账和 GitHub 对象。 [GitHub Events API](https://docs.github.com/en/rest/activity/events#list-repository-events)
 
@@ -76,7 +80,7 @@ npm start -- ./settings.test.json
 
 每个频道使用独立的播报 SQLite 文件。例如，`STATE_PATH` 是 `github-discord.sqlite3` 时，频道 `123456789012345680` 使用 `github-discord.123456789012345680.sqlite3`。从旧共享播报库升级时，一键部署会在最终停机并完成状态备份后自动迁移，以沿用已见事件和本频道的待发数据。 [自动迁移](docs/container-deployment.md#迁移已有播报库)
 
-父频道和下属线程共用同一作用域内的 UTC 小时对话。新小时的首轮可参考上一个小时同作用域内的简短对话尾注。原生配置可按频道开启 `directChat`。回复审批卡可以讨论和草拟意见，正式决定使用卡片或确定性审批命令。为私有仓库配置订阅时，频道的访问权限决定谁能看到播报和回答。 [频道对话与触发规则](docs/architecture/system-architecture.md#频道对话-bucket)
+父频道和下属线程共用同一作用域内的 UTC 小时对话。新小时的首轮可参考上一个小时同作用域内的简短对话尾注。原生配置可按频道开启 `directChat`。回复审批卡可以讨论和草拟意见，正式决定使用卡片或确定性审批命令。为私有仓库配置订阅时，频道的访问权限决定谁能看到播报和回答。
 
 ### 仅问答频道
 

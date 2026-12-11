@@ -1,6 +1,6 @@
 import { githubLogin, isSequence, jsonObject, validReleaseTag, type EventPointer } from "./relay/pointer.ts";
-import { isGitHubAuthorLogin, stableKey, type GitHubAuthor, type ObjectRef, type ReadObject, type Workflow } from "./event_router.ts";
-import { readIssueContractHash } from "./issue_contract.ts";
+import { isGitHubAuthorLogin, stableKey, type GitHubAuthor, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./durable_v2_types.ts";
+import type { WorkflowV2 } from "./native_config.ts";
 
 export type ReadRecentGitHubObjects = (workflow: Pick<Workflow, "repository">, source: "releases" | "issues", now: number,
   signal?: AbortSignal) => AsyncIterable<EventPointer>;
@@ -393,11 +393,59 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
     if (issue.type != null && typeof type !== "string") throw new Error("invalid_github_issue_type");
     const fields = readIssueFields ? await readIssueFields(ref, workflow.issue.stageSource, signal) :
       { stage: await readStage(issuePath, workflow.issue.stageSource.field, signal) };
-    const { contractNamespace, contractKinds } = workflow.issue;
-    const contractHash = readIssueContractHash(issue.body, { namespace: contractNamespace, kinds: contractKinds });
     return { kind, title: textOrNull(issue.title), state: issue.state, labels, closedAt: typeof issue.closed_at === "string" ? issue.closed_at : null,
       issueType: typeof type === "string" ? type : null, ...fields, updatedAt: issue.updated_at,
-      ...(contractHash !== undefined && { contractHash }),
       ...(includeApprovalScope && { scopeFingerprint: stableKey(textOrNull(issue.title), textOrNull(issue.body)) }) };
+  };
+}
+
+/** A v2 workflow expressed in the v1 shape the object reader already verifies against. */
+function toCompatibleWorkflowForObjectRead(workflow: Workflow | WorkflowV2): Workflow {
+  if (workflow.version === 1) return workflow;
+  const stageSource = workflow.stageSource ?? {
+    kind: "github-organization-issue-field" as const,
+    field: "stage",
+    reconcileSeconds: 300,
+  };
+  return {
+    version: 1,
+    configRevision: "v2",
+    repository: workflow.repository,
+    repoRoot: workflow.repoRoot,
+    baseBranch: workflow.baseBranch,
+    entrySkill: "/dev/null/SKILL.md",
+    identityProfiles: { execution: workflow.serviceIdentity.githubApp, review: workflow.serviceIdentity.githubApp },
+    discordChannel: workflow.discordChannel,
+    approval: workflow.approval,
+    actions: { CONSULT: "", EXEC: "", REVIEW: "", NOTIFY: "", SILENT: "" },
+    issue: {
+      primaryLabelPattern: "^type:",
+      stageSource,
+      stageKeys: ["(空)", "draft", "ready", "in-progress", "in-review", "acceptance", "done", "dropped"],
+      emptyStageKey: "(空)",
+      matrix: {},
+      fallback: {},
+      overrides: [],
+    },
+    pullRequest: { subscriptionFirst: true, unsubscribed: "REVIEW", includeDrafts: true, authors: "all" },
+  };
+}
+
+/** Reads issues and pull requests of v2 workflows after binding the repository's numeric GitHub identity. */
+export function createV2ObjectReader(deps: { readObject: ReadObject; resolveRepositoryId: (repository: string, signal?: AbortSignal) => Promise<number> }): {
+  readObjectV2: (ref: ObjectRef, workflow: WorkflowV2, signal?: AbortSignal) => Promise<ObjectState>;
+} {
+  const repoIds = new Map<string, number>();
+  return {
+    async readObjectV2(ref, workflow, signal) {
+      const key = ref.repository.fullName.toLowerCase();
+      let repoId = ref.repository.id > 0 ? ref.repository.id : repoIds.get(key);
+      if (!repoId) {
+        repoId = await deps.resolveRepositoryId(key, signal);
+        if (!Number.isSafeInteger(repoId) || repoId <= 0) throw new Error(`invalid_repository_id:${key}`);
+        repoIds.set(key, repoId);
+      }
+      return deps.readObject({ repository: { id: repoId, fullName: key }, object: ref.object }, toCompatibleWorkflowForObjectRead(workflow), signal);
+    },
   };
 }

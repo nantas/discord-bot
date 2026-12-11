@@ -1,0 +1,100 @@
+import { Client, Events, MessageFlags, Routes, type APIMessage, type ButtonInteraction, type ChatInputCommandInteraction,
+  type RESTPostAPIChannelMessageJSONBody } from "discord.js";
+import { assertDiscordNonce, splitDiscordReply } from "./discord_reply.ts";
+import type { ControlDiscordPort, ControlPlane } from "./control_plane.ts";
+
+/** Guild slash commands; each maps to `ControlPlane.command(name, "<option values>")`. */
+export const slashCommands = [
+  { name: "status", description: "查看控制面状态（仅运维授权人员）" },
+  { name: "works", description: "列出工作（仅运维授权人员）", options: [{ type: 3, name: "scope", description: "active 或 all", required: false,
+    choices: [{ name: "active", value: "active" }, { name: "all", value: "all" }] }] },
+  { name: "gates", description: "列出待确认事项（仅运维授权人员）" },
+  { name: "frictions", description: "列出最近的摩擦记录（仅运维授权人员）" },
+  { name: "reload", description: "重载策略配置（仅运维授权人员）" },
+  { name: "repos", description: "查看或管理仓库注册表（仅运维授权人员）", options: [{ type: 3, name: "args",
+    description: "list | add <id> <path> | update <id> <path> | enable <id> | disable <id> | remove <id>", required: false }] },
+];
+export const deployCommand = { name: "deploy", description: "预检并受控更新本机 discord-bot 服务（仅运维授权人员）" };
+
+export interface DeployInteractions {
+  slash(interaction: ChatInputCommandInteraction): Promise<void>;
+  button(interaction: ButtonInteraction): Promise<unknown>;
+}
+
+/** Sends already-redacted text for the control plane. Long text is split; buttons and the reply reference ride the first part. */
+export function createDiscordPort(client: Pick<Client, "rest">, shutdown: AbortController): ControlDiscordPort {
+  return {
+    async send(channelId, content, options = {}) {
+      if (options.nonce) assertDiscordNonce(options.nonce);
+      const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(30_000)]);
+      const parts = splitDiscordReply(content);
+      let first = "";
+      let previous: string | undefined;
+      for (const [index, part] of parts.entries()) {
+        const body: RESTPostAPIChannelMessageJSONBody = { content: part, allowed_mentions: { parse: [], replied_user: false } };
+        const reference = previous ?? (index === 0 ? options.replyTo : undefined);
+        if (reference) body.message_reference = { message_id: reference, fail_if_not_exists: false };
+        if (index === 0 && options.nonce) { body.nonce = options.nonce; body.enforce_nonce = true; }
+        if (index === 0 && options.buttons?.length) {
+          body.components = [{ type: 1, components: options.buttons.map(button => ({ type: 2, style: 1, label: button.label, custom_id: button.customId })) }];
+        }
+        const message = await client.rest.post(Routes.channelMessages(channelId), { body, signal }) as APIMessage;
+        if (typeof message.id !== "string") throw new Error("discord_message_unknown");
+        first ||= message.id;
+        previous = message.id;
+      }
+      return first;
+    },
+  };
+}
+
+async function replyText(interaction: Pick<ChatInputCommandInteraction, "reply" | "followUp">, text: string) {
+  const [head, ...rest] = splitDiscordReply(text);
+  await interaction.reply({ content: head ?? "" });
+  for (const part of rest) await interaction.followUp({ content: part });
+}
+
+/**
+ * Routes Discord input to the control plane. A message counts as addressed when it mentions the bot
+ * or starts with a `/name` or `!name` command, and only inside configured channels.
+ */
+export function listenDiscord(client: Client, deps: { guildId: string; shutdown: AbortController; controlPlane: ControlPlane;
+  channelIds: () => ReadonlySet<string>; deploy?: DeployInteractions; onError: (error: unknown) => void }): () => Promise<unknown> {
+  const running = new Set<Promise<void>>();
+  const track = (task: Promise<unknown>) => {
+    const tracked = task.then(() => undefined, deps.onError).finally(() => { running.delete(tracked); });
+    running.add(tracked);
+  };
+  const names = new Set(slashCommands.map(command => command.name));
+  client.on(Events.MessageCreate, message => {
+    if (deps.shutdown.signal.aborted || !message.inGuild() || message.guildId !== deps.guildId || message.author.bot || !deps.channelIds().has(message.channelId)) return;
+    const botId = client.user?.id;
+    if (!botId) return;
+    const text = message.content.replace(new RegExp(`^<@!?${botId}>[\\t\\n]*`), "").trim();
+    if (!message.mentions.users.has(botId) && !/^[/!][a-z_]+(?:[\t\n\s]|$)/.test(text)) return;
+    track(deps.controlPlane.handleMessage({ channelId: message.channelId, userId: message.author.id, messageId: message.id, text, bot: false }));
+  });
+  client.on(Events.InteractionCreate, interaction => {
+    if (deps.shutdown.signal.aborted || !interaction.inGuild()) return;
+    const failed = () => deps.onError(new Error("discord_interaction_failed"));
+    if (interaction.isChatInputCommand() && interaction.commandName === deployCommand.name) {
+      void (deps.deploy ? deps.deploy.slash(interaction) : interaction.reply({ content: "此实例未启用部署命令。", flags: MessageFlags.Ephemeral })).catch(failed);
+    } else if (interaction.isChatInputCommand() && names.has(interaction.commandName)) {
+      const args = interaction.options.data.flatMap(option => option.value === undefined ? [] : [String(option.value)]).join(" ");
+      track(deps.controlPlane.command(interaction.commandName, args, { channelId: interaction.channelId, userId: interaction.user.id })
+        .then(answer => replyText(interaction, answer)).catch(failed));
+    } else if (interaction.isButton() && interaction.customId.startsWith("cpg:")) {
+      track(deps.controlPlane.onButton({ customId: interaction.customId, userId: interaction.user.id, channelId: interaction.channelId })
+        .then(answer => answer ? interaction.reply({ content: answer, flags: MessageFlags.Ephemeral }) : undefined).catch(failed));
+    } else if (interaction.isButton() && deps.deploy && (interaction.customId.startsWith("self-deploy:") || interaction.customId.startsWith("hg:"))) {
+      track(deps.deploy.button(interaction).catch(failed));
+    }
+  });
+  return () => Promise.allSettled(running);
+}
+
+/** Replaces the guild's command list; `/deploy` is offered only when the instance enables self-deploy. */
+export async function registerCommands(client: Pick<Client, "guilds">, guildId: string, withDeploy: boolean): Promise<void> {
+  const commands = await (await client.guilds.fetch(guildId)).commands;
+  await commands.set([...slashCommands, ...(withDeploy ? [deployCommand] : [])] as never);
+}

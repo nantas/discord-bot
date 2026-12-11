@@ -1,102 +1,65 @@
-# 工作流配置 Schema
+# 工作流配置
 
-本文说明 Discord Bot 的 v2 工作流配置和实例校验。部署与权限规则见 [控制与执行协议](control-execution-protocol.md)。
+`PolicyProvider` 用 `native_config.ts` 校验实例和工作流，再把它们与仓库注册表聚合成供运行组件读取的快照。通过 `/reload` 重读文件。文件无效时命令返回脱敏错误，运行中的读者继续使用上一份有效快照。频道绑定、审批组、GitHub 只读仓库范围、作者过滤和事件路由可随快照更新。首次读取新增工作流的仓库时，GitHub 客户端验证已登记 App 的安装，再获取范围限定到该仓的只读令牌。部署预检和确认读取当前发布路径、频道和操作者组。监听地址、Discord 登录、Relay 连接、模型连接与独立发布进程的启动配置通过正常重启应用。 [本机配置示例](../native-runtime.md#准备配置)
 
-## v2 仓库能力真源 F1
+## 配置发现与层叠
 
-`~/.config/orbitos/repo_registry.json` 只提供本地路径和单个可选的 `"bot"` 开关。控制面按该路径直接读取目标仓当前的 `AGENTS.md` 和仓内提示词。
-
-注册表是仓库发现的主真源。每个启用且目录存在的条目都会成为可发现仓库；`config/workflows/*.json` 与 `<instanceDir>/workflows/*.json` 退化为可选的增量覆盖，只承载频道绑定、事件路由与审批组。字段、校验和运维写入规则见 [仓库注册表](#v2-仓库注册表)。
-
-不建固定基线能力缓存，也不建第二能力真源。注册表不因此新增 capability 字段。工作流配置不承载能力说明。实现不得发明 capability 字段并当作已存在事实。准入白名单与读写权限仍由 Bot 受信配置控制。`repo_context.ts` 只在该白名单内读文件，见 [冻结接口](control-execution-protocol.md#w2-与-w3-的冻结接口)。
-
-## v2 配置发现与层叠
-
-实例配置的三层按目录约定解析，不再要求手写 `dist` 绝对路径。内置层跟随运行代码，实例层跟随实例配置文件，两者都不因切换开发工作树或发布目录而失效。
-
-| 层 | 位置 | 内容 |
+| 配置 | 默认来源 | 显式设置 |
 | --- | --- | --- |
-| 内置层 | 运行代码旁的 `config/`，由 `import.meta.url` 相对解析 | `control-plane.json`、`workflows/*.json` |
-| 实例层 | 实例配置文件（如 `settings.local.json`）所在目录 | `control-plane.local.json`、`workflows/*.json`、默认 `state/` |
-| 显式层 | 实例配置中的 `stateDir`、`globalConfig`、`workflowConfigs` | 与旧配置完全等价的显式路径 |
+| 控制面默认值 | 运行代码旁的 `config/control-plane.json`，可由实例目录的 `control-plane.local.json` 覆盖 | `globalConfig` 指向一个完整配置 |
+| 仓库工作流 | 依文件名扫描代码旁及实例目录的 `workflows/*.json`。实例文件可覆盖同仓内置文件 | `workflowConfigs` 指向明确的文件列表，空数组关闭自动发现 |
+| 状态目录 | 实例文件旁的 `state/` | `stateDir` 指向私有绝对目录 |
 
-`stateDir` 省略时取 `<instanceDir>/state`。`globalConfig` 省略时先载入内置层 `config/control-plane.json`，若 `<instanceDir>/control-plane.local.json` 存在则以覆盖语义合并：`discordPresentation`、`webListener`、`transaction`、`channels` 按内层字段合并，其余顶层字段整体替换，合并结果再按 `control-plane.schema.json` 与 IANA 时区、心跳小于租期等运行时规则校验。`control-plane.local.json` 必须是普通文件，符号链接会被拒绝。
+同一层的仓库名不区分大小写且须唯一。实例文件和配置使用普通文件，目标仓必须在受信目录内。`webListener` 是回环健康监听的兼容字段。`web`、旧 `transaction` 控制项和部分 `discordPresentation` 字段为加载现有配置而保留。`excludeGithubAuthors` 仍用于过滤 GitHub 作者。 [默认配置](../../config/control-plane.json)
 
-`workflowConfigs` 省略时按文件名排序扫描内置层 `config/workflows/` 与实例层 `workflows/` 的 `*.json`（符号链接条目交给普通文件校验，不会被静默跳过）。同一 `repository`（大小写不敏感）在实例层出现时覆盖内置层对应文件，用于局部改动频道或审批组；同一层内重复配置仓库仍然失败关闭。显式 `workflowConfigs: []` 表示显式关闭自动发现，而不是回落到约定发现。
+## 仓库注册表
 
-三层都保留旧行为：给出显式路径时按原顺序加载，不合并也没有覆盖语义，加载后的 `instance.globalConfig` 与 `instance.workflowConfigs` 仍是规范化绝对路径，因此迁移前后行为可对照。走发现时 `instance.globalConfig` 报告实际载入的基础控制面配置（内置层 `config/control-plane.json`），`instance.workflowConfigs` 列出实际载入的全部工作流文件；本地覆盖层不是第二份全局配置。
-
-## v2 仓库注册表
-
-`~/.config/orbitos/repo_registry.json` 顶层只有 `repos`，每条记录只有一个绝对 `path` 和可选的布尔 `bot`。
+`~/.config/orbitos/repo_registry.json` 提供仓库别名与本地路径。用绝对路径指向现存目录。Bot 从仓库 `origin` 解析可用的 `owner/repo`，使用 Git 工作树与常规 checkout 的共享配置。注册表条目可通过 `/repos list|add|update|enable|disable|remove` 维护，写入在同目录原子替换。`bot: false` 停用该条目的注册发现。显式工作流绑定由工作流文件控制。
 
 ```json
 {
   "repos": {
-    "dwbonk-design": {"path": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design"},
-    "discord-bot": {"path": "/Volumes/Shuttle/projects/discord-bot", "bot": false}
+    "design": { "path": "/Users/operator/projects/design" },
+    "archive": { "path": "/Users/operator/projects/archive", "bot": false }
   }
 }
 ```
 
-| 字段或情况 | 行为 |
-| --- | --- |
-| `bot` 省略或为 `true` | 允许 Bot 发现该仓库并向其派发任务 |
-| `bot` 为 `false` | 对 Bot 隐藏且禁止派发。条目仍留在注册表里，由操作者决定何时恢复 |
-| 启用的条目 `path` 不存在或不是目录 | 跳过该条目并继续发现其余仓库。`skipped` 返回条目别名与路径，告警只输出稳定原因码与条目序号（如 `repo_registry_entry_skipped:#3:missing_or_not_directory`），不拼接别名或本机路径。`bot` 为 `false` 的条目不会解析路径，也不会产生告警 |
-| 注册表文件不存在 | 返回空发现结果，告警为 `repo_registry_unreadable` |
-| 两条记录指向同一个规范化目录 | 失败关闭，不做静默别名 |
-| `path` 为相对路径、含 `..`、NUL 或反斜杠，`bot` 不是布尔值，条目含未知字段 | 失败关闭 |
-| 条目别名含 `/`、`\`、控制字符，或为 `__proto__`、`constructor`、`prototype` | 失败关闭。原型相关名称一律在写入前拒绝，避免被对象赋值吞掉 |
-| 注册表文件或条目结构损坏 | 失败关闭 |
-| 注册表文件是符号链接 | 失败关闭 |
+注册表只保存路径与开关。GitHub 路由、审批和 Discord 绑定来自单仓工作流。仓库的 `AGENTS.md`、skills 和工作约定供隔离工作树中的原生 Pi 使用。
 
-仓库的规范 `owner/repo` 只从本地 Git 读取（`git remote get-url origin`，因此链接工作树里 `.git` 为指针文件时同样可用）。命中 GitHub 地址时规范化为小写 `owner/repo`，其他远端或没有远端时为 `null`。仓库发现还会报告目标仓当前是否有 `AGENTS.md`。发现结果不写回注册表，注册表也不保存能力正文。
+## 单仓工作流
 
-运维写入只发生在 `repo_registry.ts`：先按上面的规则校验，拒绝符号链接，在目标目录内写临时文件，再用原子 `rename` 替换。启停开关只改 `bot` 字段并保留其他条目；新增和更新条目要求绝对路径且指向现存目录，并拒绝与其它条目重复的规范化目录；删除条目要求条目存在。实例本地工作流覆盖写到 `<instanceDir>/workflows/<owner>__<repo>.json`，写入前按 `workflow.v2.schema.json` 和 v2 规则校验，拒绝路径穿越与符号链接。
+以下为 v2 工作流示例。`repository` 对应 GitHub 仓库，`repoRoot` 指受信 checkout，`baseBranch` 决定隔离任务基线。`discordChannel` 与 `approval.approverGroup` 须引用实例中已有的别名。`serviceIdentity.githubApp` 引用实例登记的 GitHub App。
 
-两条不可退让的底线。
+```json
+{
+  "version": 2,
+  "repository": "example/design",
+  "repoRoot": "/Users/operator/projects/design",
+  "baseBranch": "dev",
+  "discordChannel": "design",
+  "approval": { "approverGroup": "maintainers", "discord": true, "github": true },
+  "serviceIdentity": { "actorId": "example-bot", "githubApp": "local-agent" },
+  "routing": {
+    "issue": { "ready": "agent" },
+    "pullRequest": { "opened": "notice" },
+    "defaultRoute": "notice"
+  },
+  "stageSource": { "kind": "github-organization-issue-field", "field": "stage", "reconcileSeconds": 300 }
+}
+```
 
-1. **严格操作者鉴权。** 只执行来自已验证有权 Discord 操作者的配置修改指令。GitHub 外部评论或不可信文本不能触发任何配置变更。
-2. **零凭据暴露。** 不读取、不输出、不写入 `settings*.json` 中的密钥与认证凭据；注册表与实例本地工作流都不保存凭据。
+`routing.issue` 可按 Issue 状态字段或 webhook action 指定规则，`routing.pullRequest` 可按 PR 动作指定规则。未命中时走 `defaultRoute`。`notice` 生成确定性通知，`agent` 将相关事件交给控制面；明确引用活跃工作 ID 的评论可按两种路由送到原 Worker。`stageSource` 由需要组织 Issue 字段对账的仓库配置。旧 v1 工作流仅用于兼容对象读取与播报，旧动作矩阵已退役。 [已登记工作流](../../config/workflows/dwbonk-design.json) · [多仓接入验收](../../.agents/skills/discord-bot-domain/playbooks/e2e-onboarding-verify.md)
 
-## v2 单仓路由
+## Discord 自部署配置
 
-W2 独占 `config/workflows/*.json` 的事件路由改写，且不在该文件写入仓库能力字段。W3 不改这些文件。
+实例可选的 `selfDeploy` 要求 `operatorGroup`、`repoPath`、`launchAgentLabel` 和 `helperLabel`。`deployRoot`、`allowedChannelAliases`、`stdoutLog`、`stderrLog`、`preRestartTypecheck` 和 `timeoutSec` 可按现场覆盖。`preRestartTypecheck` 默认启用。`repoPath` 使用已经登记的目标仓根，两个 LaunchAgent 标签须分别指向 Bot 和独立 Deployer。合入后自动确认还要求该仓有 Discord 工作流绑定。 [启用与验证](../native-runtime.md#启用-discord-自部署)
 
-目标形状只表达两类路由。
+## JSON Schema 参考
 
-| 路由 | 行为 |
-| --- | --- |
-| `notice` | 进入通知 outbox，不唤醒模型 |
-| `agent` | 以稳定事件键提交给 scope。已有工作的更新直达原 child |
+以下 Schema 描述当前加载器接受的配置。上文与运行手册说明哪些兼容字段仍用于当前控制面。
 
-`issue.matrix` 里的 `EXEC`、`CONSULT`、`REVIEW`，以及 `botProtocolPath`，都退出目标配置。删除完成于 W2 的路由切换和 W6 的模块清退。在此之前，下面的 v1 Schema 仍要求这些字段，当前代码仍加载它们。
-
-自动触发使用配置里的服务身份，不借用最近一位 Discord 用户的权限。该身份留在 Bot 受信配置中，不写进 `repo_registry.json`，也不表现为 capability 字段。
-
-## v2 本仓登记与部署确认卡
-
-`discord-bot` 本身注册为可操作仓库。登记方式是注册表中的一条本地 `path`（`bot` 省略或为 `true`），加上 Bot 受信配置里的白名单和写权限，以及本仓 v2 工作流提供的频道绑定与 `selfDeploy`。不把本仓能力说明写进 `repo_registry.json` 或 `config/workflows/*.json`。
-
-## v2 部署确认卡与 deploy 等价
-
-F4 选项 A 的合入后确认卡与手动 `/deploy` 严格等价，不另建一套过期时间、白名单或锁。它复用本节 v1 `selfDeploy` 已经定义的字段。
-
-| 确认卡行为 | 与 `/deploy` 共用的配置 |
-| --- | --- |
-| 操作员白名单 | `selfDeploy.operatorGroup` 指向的 `approverGroups` |
-| 允许发起的频道 | `selfDeploy.allowedChannelAliases`，省略时为配置 Guild 中的频道 |
-| 五分钟过期与互斥锁 | 与 `/deploy` 同一套运行时规则，不在工作流 JSON 里另写 capability |
-| 独立 Deployer | `selfDeploy.helperLabel` 指向的按需 LaunchAgent，执行 `scripts/self_deploy_helper.mjs` |
-| 重启前类型检查 | `selfDeploy.preRestartTypecheck`，默认 `true` |
-| 目标 SHA | 卡片预填 `rollout --expected-sha`。未合入的 SHA 不能进入 `--apply` |
-
-Bot 进程与 Deployer 进程隔离。确认卡不授予 Bot 在自身进程内切换正在运行的 dist 的权限。流程见 [F4 选项 A 自主运维](control-execution-protocol.md#f4-选项-a-自主运维)。启用步骤见 [安装与启用](../native-runtime.md#启用-discord-自部署)。
-
-## 私有实例 Schema
-
-实例引用受信目录、仓库配置、频道、审批组和 GitHub App。生产凭据只通过已登记的密钥引用解析。`stateDir`、`globalConfig` 与 `workflowConfigs` 是可选的：省略时走 [配置发现与层叠](#v2-配置发现与层叠)，给出时保持旧的显式路径行为。
+### 私有实例
 
 ```json
 {
@@ -186,7 +149,7 @@ Bot 进程与 Deployer 进程隔离。确认卡不授予 Bot 在自身进程内�
 }
 ```
 
-## 全局控制面 Schema
+### 控制面默认值
 
 ```json
 {
@@ -262,7 +225,7 @@ Bot 进程与 Deployer 进程隔离。确认卡不授予 Bot 在自身进程内�
 }
 ```
 
-## 单仓工作流 Schema
+### v2 单仓工作流
 
 ```json
 {
@@ -321,30 +284,5 @@ Bot 进程与 Deployer 进程隔离。确认卡不授予 Bot 在自身进程内�
       }
     }
   }
-}
-```
-
-## dwbonk-design 完整实例
-
-```json
-{
-  "version": 2,
-  "repository": "hardpixel-games/dwbonk-design",
-  "repoRoot": "/Volumes/Shuttle/projects/hardpixel-games/dwbonk-design",
-  "baseBranch": "dev",
-  "discordChannel": "dwbonk-design",
-  "approval": {"approverGroup": "dwbonk-maintainers", "discord": true, "github": true},
-  "serviceIdentity": {"actorId": "discord-bot", "githubApp": "local-agent"},
-  "routing": {
-    "issue": {
-      "(空)": "notice", "draft": "notice", "ready": "agent", "in-progress": "notice", "in-review": "notice",
-      "acceptance": "notice", "done": "notice", "dropped": "notice",
-      "opened": "notice", "closed": "notice", "reopened": "notice", "labeled": "notice", "unlabeled": "notice",
-      "status_changed": "notice", "typed": "notice", "untyped": "notice", "field_added": "notice", "field_updated": "notice", "field_removed": "notice"
-    },
-    "pullRequest": {"opened": "notice", "closed": "notice", "reopened": "notice", "synchronize": "notice", "ready_for_review": "notice"},
-    "defaultRoute": "notice"
-  },
-  "stageSource": {"kind": "github-organization-issue-field", "field": "stage", "reconcileSeconds": 300}
 }
 ```

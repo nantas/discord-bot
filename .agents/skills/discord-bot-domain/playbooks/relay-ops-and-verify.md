@@ -18,4 +18,4 @@
 | Relay 返回 `410 cursor_expired` | HTTP 响应的 `minAfter` 为保留边界。本机记录 `cursor_expired (<序号>)` 后自动调用 `resumeRelayAt(boundary)` 并重试。只有本机 `persisted` 与 `acknowledged` 相同且落后于边界时才更新两者。续拉后用边界、本机持久收件和 Recent Deliveries 核对遗漏，经授权按缺口补投 |
 | Relay 返回 `409 cursor_not_delivered` 或 `409 ack_not_delivered` | HTTP 响应分别用 `maxAfter`、`maxSequence` 报告边界，本机将其记录为 `cursor_ahead (<序号>)`。消费循环重试并保留原游标。用记录的序号核对本机游标、消费者身份、目标实例和已发范围，确认差异后再由获授权的操作者处理 |
 
-本地游标查询走本机账本流程。记录已确认的入队、落盘和 ACK，列出剩余缺口。需要代码修复时从仓库治理规则进入隔离工作树，运行 relay 定向验收。 [本机账本](durable-agent-ops.md#sqlite-账本巡检在线恢复与授权离线清理) · [本机工作树路径](durable-agent-ops.md#本机环境与代码修复) · [领域验证矩阵](../SKILL.md#verification)
+本地 `node cli.ts status --state-dir "$state_dir" --json` 读取 `event_cursors`。消费记录 `relay:cursor` 的 `cursor_value` 保存 `persisted` 和 `acknowledged`。GitHub 去重键记录在同表，由 `source` 区分。记录已确认的入队、落盘和 ACK，列出剩余缺口。修复后运行 `node --test --test-timeout=15000 relay/relay.test.ts event_bus.test.ts vertical_e2e.test.ts`。 [本机账本](durable-agent-ops.md#sqlite-账本与恢复) · [本机工作树路径](durable-agent-ops.md#本机环境与代码修复) · [领域验证矩阵](../SKILL.md#按改动路由的验证矩阵)

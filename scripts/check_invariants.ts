@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -107,111 +107,11 @@ export function parseNodeTestFiles(script: unknown): Set<string> {
 export function checkTestRegistration(paths: readonly string[], packageJson: string): string[] {
   const scripts = (JSON.parse(packageJson).scripts ?? {}) as Record<string, unknown>;
   const active = parseNodeTestFiles(scripts.test);
-  const legacy = parseNodeTestFiles(scripts["test:legacy-deploy"]);
-  return paths.filter(path => testExtension.test(path)).flatMap(path => {
-    if (path.startsWith("deploy/")) {
-      return active.has(path) || legacy.has(path) ? [] :
-        [`${path}: Register this file in package.json scripts.test or scripts["test:legacy-deploy"].`];
-    }
-    return active.has(path) ? [] : [`${path}: Register this file in package.json scripts.test.`];
-  });
+  return paths.filter(path => testExtension.test(path) && !active.has(path))
+    .map(path => `${path}: Register this file in package.json scripts.test.`);
 }
 
-const webSkill = ".agents/skills/verify-web-console";
 const e2eCli = ".agents/skills/discord-bot-domain/scripts/e2e-verify.mjs";
-const liveRunner = "live_review_e2e.ts";
-const featureDocs = {
-  overview: "overview-timeline",
-  inbox: "inbox-deliveries",
-  transactions: "transactions-scene",
-  works_and_effects: "works-and-effects",
-  raw_json: "raw-json-and-layout",
-};
-const requiredFingerprint = [
-  "discord_bot.ts", "native_config.ts", "event_store.ts", "durable_store.ts", "event_router.ts",
-  "scripts/serve-fixture.mjs", "web/*.ts",
-];
-const markdown = new MarkdownIt();
-
-// Parse the Python driver without importing it or its browser dependencies.
-const inspectWebDriver = String.raw`
-import ast
-from itertools import zip_longest
-import json
-import sys
-
-source = ast.parse(sys.stdin.read())
-
-def function(name):
-    matches = [node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == name]
-    if len(matches) != 1:
-        sys.exit(f'expected exactly one {name} function')
-    return matches[0]
-
-def named(node, name):
-    return isinstance(node, ast.Name) and node.id == name
-
-def assignment(body, name):
-    matches = [node.value for node in body if isinstance(node, ast.Assign)
-               and any(named(target, name) for target in node.targets)]
-    if len(matches) != 1:
-        sys.exit(f'expected exactly one assignment to {name}')
-    return matches[0]
-
-def literal_strings(node, name):
-    if not isinstance(node, (ast.Tuple, ast.List)) or not all(
-            isinstance(item, ast.Constant) and isinstance(item.value, str) for item in node.elts):
-        sys.exit(f'expected a literal {name} list or tuple')
-    return [item.value for item in node.elts]
-
-def drive_handlers(feature_ids):
-    selected = assignment(function('drive').body, 'selected')
-    if isinstance(selected, ast.Dict):
-        keys = literal_strings(ast.List(elts=selected.keys), 'drive feature IDs')
-        handlers = selected.values
-    else:
-        if not (isinstance(selected, ast.Call) and named(selected.func, 'dict')
-                and len(selected.args) == 1 and not selected.keywords):
-            sys.exit('expected a drive handler mapping or dict(zip(FEATURES, (...)))')
-        pairs = selected.args[0]
-        if not (isinstance(pairs, ast.Call) and named(pairs.func, 'zip')
-                and len(pairs.args) == 2 and not pairs.keywords and named(pairs.args[0], 'FEATURES')
-                and isinstance(pairs.args[1], (ast.Tuple, ast.List))):
-            sys.exit('expected drive to zip FEATURES to a literal handler list or tuple')
-        keys, handlers = feature_ids, pairs.args[1].elts
-    if not all(isinstance(handler, ast.Name) for handler in handlers):
-        sys.exit('drive handler registration must use named handlers')
-    # Unlike zip(), keep unmatched entries so the parity check can report a dropped or extra handler.
-    return list(zip_longest(keys, (handler.id for handler in handlers)))
-
-def checkpoints(name):
-    calls = sorted((node for node in ast.walk(function(name)) if isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute) and node.func.attr == 'capture'
-                    and isinstance(node.func.value, ast.Name) and node.func.value.id == 'journey'),
-                   key=lambda node: (node.lineno, node.col_offset))
-    values = []
-    for call in calls:
-        if not call.args or not isinstance(call.args[0], ast.Constant) or not isinstance(call.args[0].value, str):
-            sys.exit(f'{name}: expected a literal checkpoint name at line {call.lineno}')
-        values.append(call.args[0].value)
-    return values
-
-# Match the composition of fingerprint_paths. Read the literal source list separately so
-# new fingerprint entries have to be documented and unsupported expressions fail closed.
-expected = ast.parse('''
-paths = [REPO / name for name in FINGERPRINT_SOURCES]
-paths.append(SCRIPTS / 'serve-fixture.mjs')
-paths.extend((REPO / 'web').glob('*.ts'))
-return sorted(paths)
-''')
-if ast.dump(ast.Module(body=function('fingerprint_paths').body, type_ignores=[])) != ast.dump(expected):
-    sys.exit('fingerprint_paths has an unsupported shape; update the static Doctor parity check')
-fingerprint = literal_strings(assignment(source.body, 'FINGERPRINT_SOURCES'), 'FINGERPRINT_SOURCES')
-fingerprint += ['scripts/serve-fixture.mjs', 'web/*.ts']
-feature_ids = literal_strings(assignment(source.body, 'FEATURES'), 'FEATURES')
-print(json.dumps(dict(features={name: checkpoints(name) for name in sys.argv[1:]}, fingerprint=fingerprint,
-                      featureIds=feature_ids, registration=drive_handlers(feature_ids))))
-`;
 
 function readInvariantFile(repoRoot: string, path: string, errors: string[]): string | undefined {
   try {
@@ -310,90 +210,11 @@ export function checkProductionDependencyGraph(repoRoot: string): string[] {
     }
   }
 
-  walk(["discord_bot.ts", "web/server.ts", e2eCli], false);
+  // Both production entry points: the Bot and the read-only operator CLI.
+  walk(["discord_bot.ts", "cli.ts", e2eCli], false);
   // The CLI must load from an archive before command-specific imports can run.
   walk([e2eCli], true);
   return [...new Set(readErrors), ...errors];
-}
-
-function markdownSection(source: string, heading: string) {
-  const tokens = markdown.parse(source, {});
-  const starts = tokens.flatMap((token, index) =>
-    token.type === "heading_open" && token.level === 0 && tokens[index + 1]?.content === heading ? [index] : []);
-  if (starts.length !== 1) return undefined;
-  const start = starts[0];
-  const end = tokens.findIndex((token, index) => index > start && token.type === "heading_open" &&
-    token.level === 0 && Number(token.tag.slice(1)) <= Number(tokens[start].tag.slice(1)));
-  return tokens.slice(start + 3, end === -1 ? undefined : end);
-}
-
-export function checkVerifyWebConsoleParity(repoRoot: string): string[] {
-  const errors: string[] = [];
-  const driverPath = `${webSkill}/scripts/verify-web-console`;
-  const source = readInvariantFile(repoRoot, driverPath, errors);
-  if (source === undefined) return errors;
-  const result = spawnSync("python3", ["-I", "-c", inspectWebDriver, ...Object.keys(featureDocs)], {
-    input: source, encoding: "utf8", timeout: 5000,
-  });
-  if (result.status !== 0) {
-    return [`${driverPath}: Cannot parse checkpoint, feature registration, and fingerprint invariants: ${result.error?.message ?? result.stderr.trim()}.`];
-  }
-  const { features, fingerprint, featureIds, registration } = JSON.parse(result.stdout) as {
-    features: Record<string, string[]>;
-    fingerprint: string[];
-    featureIds: string[];
-    registration: [string | null, string | null][];
-  };
-  const expectedIds = Object.values(featureDocs);
-  if (JSON.stringify(featureIds) !== JSON.stringify(expectedIds)) {
-    errors.push(`${driverPath}: FEATURES must register ${JSON.stringify(expectedIds)} in order. Found ${JSON.stringify(featureIds)}.`);
-  }
-  const expectedRegistration = Object.entries(featureDocs).map(([handler, id]) => [id, handler]);
-  if (JSON.stringify(registration) !== JSON.stringify(expectedRegistration)) {
-    errors.push(`${driverPath}: drive handler registration must match ${JSON.stringify(expectedRegistration)} in order. ` +
-      `Found ${JSON.stringify(registration)}.`);
-  }
-  for (const [feature, doc] of Object.entries(featureDocs)) {
-    const path = `${webSkill}/features/${doc}.md`;
-    const content = readInvariantFile(repoRoot, path, errors);
-    if (content === undefined) continue;
-    const section = markdownSection(content, "Sub-features");
-    if (!section) {
-      errors.push(`${path}: Expected exactly one Sub-features section.`);
-      continue;
-    }
-    const documented = section.flatMap((token, index) => {
-      if (token.type !== "list_item_open" || token.level !== 1) return [];
-      const name = section[index + 2]?.children?.[0];
-      return [name?.type === "code_inline" ? name.content : "<unnamed checkpoint>"];
-    });
-    const actual = features[feature];
-    if (!actual.length || new Set(actual).size !== actual.length || documented.length !== actual.length ||
-      actual.some((name, index) => name !== documented[index])) {
-      errors.push(`${path}: Sub-features checkpoints must match ${feature} in order and without duplicates. ` +
-        `Driver: ${JSON.stringify(actual)}. Markdown: ${JSON.stringify(documented)}.`);
-    }
-  }
-
-  for (const entry of requiredFingerprint) {
-    if (!fingerprint.includes(entry)) errors.push(`${driverPath}: fingerprint_paths is missing ${entry}.`);
-  }
-  const skillPath = `${webSkill}/SKILL.md`;
-  const skill = readInvariantFile(repoRoot, skillPath, errors);
-  if (skill === undefined) return errors;
-  const doctor = markdownSection(skill, "Doctor");
-  if (!doctor) return [...errors, `${skillPath}: Expected exactly one Doctor section.`];
-  const documented = new Set(doctor.flatMap(token => (token.children ?? [])
-    .filter(child => child.type === "code_inline" &&
-      (fingerprint.includes(child.content) || /^[\w./*-]+\.(?:ts|mjs)$/.test(child.content)))
-    .map(child => child.content)));
-  for (const entry of new Set(fingerprint)) {
-    if (!documented.has(entry)) errors.push(`${skillPath}: Doctor is missing fingerprint entry ${entry}.`);
-  }
-  for (const entry of documented) {
-    if (!fingerprint.includes(entry)) errors.push(`${skillPath}: Doctor lists an unknown fingerprint entry ${entry}.`);
-  }
-  return errors;
 }
 
 function readInvariantSource(repoRoot: string, path: string, errors: string[]): ts.SourceFile | undefined {
@@ -520,7 +341,7 @@ function checkHealthSnapshot(cli: ts.SourceFile): string[] {
   const errors: string[] = [];
   const imported = cli.statements.filter(ts.isImportDeclaration).some(node => {
     const clause = node.importClause;
-    return ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === "../../../../web/snapshot_contract.ts" &&
+    return ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === "../../../../health_contract.ts" &&
       clause && !clause.isTypeOnly && clause.namedBindings && ts.isNamedImports(clause.namedBindings) &&
       clause.namedBindings.elements.some(element => !element.isTypeOnly && !element.propertyName && element.name.text === "isValidHealthSnapshot");
   });
@@ -531,7 +352,7 @@ function checkHealthSnapshot(cli: ts.SourceFile): string[] {
   if (!imported || !snapshotOk || !ts.isCallExpression(snapshotOk) || snapshotOk.questionDotToken ||
     !isNamed(snapshotOk.expression, "isValidHealthSnapshot") || snapshotOk.arguments.length !== 1 ||
     !isNamed(snapshotOk.arguments[0], "snapshot")) {
-    errors.push(`${e2eCli}: health() must set snapshotOk using isValidHealthSnapshot from web/snapshot_contract.ts.`);
+    errors.push(`${e2eCli}: health() must set snapshotOk using isValidHealthSnapshot from health_contract.ts.`);
   }
   const healthy = bindings.get("healthy");
   function requiresSnapshot(expression: ts.Expression): boolean {
@@ -555,13 +376,6 @@ function checkHealthSnapshot(cli: ts.SourceFile): string[] {
   }
   if (healthy && usesPriorExit(healthy)) {
     errors.push(`${e2eCli}: health() must not gate healthy on launchctl lastExitCode from the previous run.`);
-  }
-  function checksLegacyBuckets(node: ts.Node): boolean {
-    return (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text === "dialogueBuckets" ||
-      ts.forEachChild(node, checksLegacyBuckets) === true;
-  }
-  if (body.some(statement => !ts.isReturnStatement(statement) && checksLegacyBuckets(statement))) {
-    errors.push(`${e2eCli}: health() must validate legacy dialogueBuckets through isValidHealthSnapshot from web/snapshot_contract.ts.`);
   }
   return errors;
 }
@@ -588,6 +402,12 @@ export function checkE2eVerifyGates(repoRoot: string): string[] {
         }
       }
     }
+    for (const name of ["audit", "observe"]) {
+      const stateDir = objectProperties(flags?.get(name), bindings)?.get("state-dir");
+      if (commands?.get(name)?.getText() !== name || !stateDir || !ts.isStringLiteral(stateDir) || stateDir.text !== "value") {
+        errors.push(`${e2eCli}: ${name} must accept --state-dir as a value flag.`);
+      }
+    }
     const expectedSha = objectProperties(flags?.get("rollout"), bindings)?.get("expected-sha");
     const shaPattern = bindings.get("shaPattern");
     const rollout = findFunction(cli, "rollout");
@@ -598,26 +418,6 @@ export function checkE2eVerifyGates(repoRoot: string): string[] {
     }
     if (rollout && hasUnexpectedShaWrite(rollout)) {
       errors.push(`${e2eCli}: rollout may only fill an absent expectedSha from the expectedTargetSha option.`);
-    }
-  }
-
-  const runner = readInvariantSource(repoRoot, liveRunner, errors);
-  if (runner) {
-    const imported = runner.statements.filter(ts.isImportDeclaration).some(node => {
-      const clause = node.importClause;
-      return ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === "./pid_lock.ts" &&
-        clause && !clause.isTypeOnly && clause.namedBindings && ts.isNamedImports(clause.namedBindings) &&
-        clause.namedBindings.elements.some(element => !element.isTypeOnly && !element.propertyName && element.name.text === "acquirePidLock");
-    });
-    const body = findFunction(runner, "runLiveScenario")?.body?.statements ?? [];
-    const acquire = body.findIndex(statement => variables([statement]).some(node => {
-      if (node.name.getText() !== "unlock" || !node.initializer || !ts.isCallExpression(node.initializer)) return false;
-      const { expression, arguments: [path, pid] } = node.initializer;
-      return expression.getText() === "acquirePidLock" && pid?.getText() === "process.pid" &&
-        path?.getText().replace(/\s/g, "").replaceAll('"', "'") === "lockPath??join(parent,'.e2e-live.lock')";
-    }));
-    if (!imported || acquire === -1 || !abortsWhenLockHeld(body[acquire + 1])) {
-      errors.push(`${liveRunner}: runLiveScenario must import and call acquirePidLock from ./pid_lock.ts on the shared .e2e-live.lock and abort when the lock is held.`);
     }
   }
   return errors;
@@ -675,7 +475,6 @@ export function checkRepository(): string[] {
     .flatMap(path => checkHerdrInventorySource(path, readFileSync(resolve(root, path), "utf8"))),
   ...checkTestRegistration(paths, readFileSync(resolve(root, "package.json"), "utf8")),
   ...checkProductionDependencyGraph(root),
-  ...checkVerifyWebConsoleParity(root),
   ...checkE2eVerifyGates(root),
   ...checkAgentDocLinks(root)];
 }
@@ -684,5 +483,5 @@ if (import.meta.main) {
   const errors = checkRepository();
   for (const error of errors) console.error(error);
   if (errors.length) process.exitCode = 1;
-  else console.log("Herdr inventory, test registration, production dependencies, Web Console parity, E2E gates, and agent document links passed.");
+  else console.log("Herdr inventory, test registration, production dependencies, E2E gates, and agent document links passed.");
 }

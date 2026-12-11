@@ -1,18 +1,21 @@
 #!/usr/bin/env node
-import { listLocalHerdrInventory } from "../../../../herdr_inventory.ts";
+import { herdrTerminalName, listLocalHerdrInventory } from "../../../../herdr_inventory.ts";
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { constants, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { defaultDeployRoot, parseReleaseMetadata, readRuntimeRelease, releaseIdPattern, sourceRefPattern } from '../../../../runtime_release.ts';
 import { canonicalDeploymentPath, deploymentPathsOverlap } from '../../../../deployment_paths.ts';
+import { DatabaseSync } from 'node:sqlite';
 import { redactLocalPaths } from '../../../../path_redaction.ts';
+import { redactOutbound } from '../../../../text_redact.ts';
 import { acquirePidLock } from '../../../../pid_lock.ts';
-import { isValidHealthSnapshot } from '../../../../web/snapshot_contract.ts';
+import { isValidHealthSnapshot } from '../../../../health_contract.ts';
 
 export { defaultDeployRoot };
 
@@ -20,16 +23,13 @@ const checkout = fileURLToPath(new URL('../../../../', import.meta.url));
 const safeRemove = join(homedir(), '.pi/agent/skills/worktrunk-isolation/scripts/wt-safe-remove.sh');
 const execute = promisify(execFile);
 const shaPattern = /^[0-9a-f]{40}$/;
-const snapshotPath = '/v1/view/snapshot';
-const eventsPath = '/v1/view/events';
+const healthPath = '/health';
+const defaultStateDir = join(homedir(), '.config/discord-bot/state');
 export const defaultRetain = 5;
 const defaultStdoutLog = join(homedir(), '.config/discord-bot/logs/stdout.log');
 const defaultStderrLog = join(homedir(), '.config/discord-bot/logs/stderr.log');
 const logLimit = 256 * 1024;
-const issueUrlPattern = /https:\/\/github\.com\/[a-z0-9-]+\/[a-z0-9_.-]+\/issues\/[1-9]\d*(?![\w/%-])/gi;
-const discordUrlPattern = /^https:\/\/discord\.com\/channels\/(?:\d+|@me)\/(\d+)\/\d+$/;
 const object = value => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-const list = value => Array.isArray(value) ? value : [];
 const scalar = value => ['string', 'number', 'boolean'].includes(typeof value) ? value : null;
 const fields = (value, names) => Object.fromEntries(names.map(name => [name, scalar(value?.[name])]));
 
@@ -38,22 +38,9 @@ function requireThat(condition, message) {
   if (!condition) throw new VerificationError(message);
 }
 
-const credentialPatterns = [
-  /\b(?:bearer|basic)[ \t]+[a-z0-9._~+\/=-]+|\bbot[ \t]+[a-z0-9._~+\/=-]{15,}/gi,
-  /\b(?:gh[pousr]_|github_pat_|xox[a-z0-9]*-|AIza|sk-(?:proj-|live-|test-)?|AKIA|ASIA)[a-z0-9_-]+/gi,
-  /\b(?:mfa\.[\w-]{20,}|[\w-]{23,28}\.[\w-]{6,8}\.[\w-]{20,})\b/g,
-  /\b(?:password|passwd|api[-_ ]?key|(?:access|refresh|discord|bot)[-_ ]?token|secret|token)["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;<>]+)/gi,
-  /\bhttps?:\/\/[^\s/<>]+:[^\s/<>]+@/gi,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
-];
-
 const sensitiveHeader = /\b(?:(?:set-)?cookie|authorization)\s*["'`\\]*\s*[:=]/i;
 
-function redactText(value) {
-  value = value.split(/\r?\n/).map(line => sensitiveHeader.test(line) ? '[REDACTED]' : line).join('\n');
-  for (const pattern of credentialPatterns) value = value.replace(pattern, '[REDACTED]');
-  return redactLocalPaths(value);
-}
+const redactText = value => sensitiveHeader.test(value) ? '[REDACTED]' : redactOutbound(redactLocalPaths(value));
 
 export function redact(value) {
   if (typeof value === 'string') return sensitiveHeader.test(value) ? '[REDACTED]' : redactText(value);
@@ -96,11 +83,54 @@ async function publicWorkflowPath(alias, repoRoot) {
   return join(directory, `${alias}.json`);
 }
 
+function readOnboardingWorkflow(workflowPath) {
+  requireThat(/^[a-z0-9._-]+\.json$/.test(basename(workflowPath)) && !/^settings.*\.json$/i.test(basename(workflowPath)),
+    'onboarding requires a public workflow JSON file');
+  const fd = openSync(workflowPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    requireThat(stat.isFile() && stat.nlink === 1 && stat.size <= 1024 * 1024, 'expected a regular workflow JSON file');
+    const text = readFileSync(fd, 'utf8');
+    requireThat(JSON.parse(text).version === 2, 'onboarding requires a version 2 workflow: the legacy matrix and bot protocol are retired');
+    return text;
+  } finally { closeSync(fd); }
+}
+
+async function inspectOnboardingCandidate(workflow, { targetRepo, targetRef }, { verifyRemote = false, execute }) {
+  const baseBranch = workflow.baseBranch ?? 'main';
+  const fail = (message) => { throw new Error(message); };
+  let repo;
+  try {
+    repo = realpathSync(targetRepo ?? workflow.repoRoot);
+    const bare = (await execute(repo, ['rev-parse', '--is-bare-repository'])).trim() === 'true';
+    repo = realpathSync((await execute(repo, ['rev-parse', bare ? '--absolute-git-dir' : '--show-toplevel'])).trimEnd());
+  } catch { return fail('target repo must be an existing Git repository'); }
+  const checked = async (args, message) => {
+    try { return await execute(repo, args); }
+    catch { return fail(message); }
+  };
+  const ref = targetRef ?? `refs/remotes/origin/${baseBranch}`;
+  const revision = (await checked(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`],
+    targetRef === undefined ? 'missing local origin baseline' : 'target ref does not resolve to a commit')).trim();
+  if (!/^[0-9a-f]{40}$/.test(revision)) fail('target revision must be a 40-hex commit');
+  const remoteSynced = verifyRemote && targetRef === undefined ? true : null;
+  if (remoteSynced) {
+    const remote = (await checked(['ls-remote', '--heads', 'origin', `refs/heads/${baseBranch}`], 'could not query origin baseline')).trim();
+    if (remote !== `${revision}\trefs/heads/${baseBranch}`) fail('local origin baseline differs from origin');
+  }
+  const entry = await checked(['--literal-pathspecs', 'ls-tree', '-z', revision, '--', 'AGENTS.md'], 'could not inspect baseline tree');
+  const match = /^(?:100644|100755) blob ([0-9a-f]{40})\t/.exec(entry);
+  if (!match || entry.slice(match[0].length) !== 'AGENTS.md\0') return fail('AGENTS.md must be a regular blob at the baseline commit');
+  const agentsBytes = Number(await checked(['cat-file', '-s', match[1]], 'could not read AGENTS.md size'));
+  if (!Number.isInteger(agentsBytes) || agentsBytes <= 0 || agentsBytes > 262_144) fail('AGENTS.md is empty or exceeds 262144 bytes');
+  const instructions = await checked(['show', '--no-ext-diff', '--no-textconv', `${revision}:AGENTS.md`], 'could not read AGENTS.md');
+  if (!instructions.trim() || instructions.includes('\0')) fail('AGENTS.md is empty or unsafe');
+  return { repo, baseBranch, remoteSynced, revision, agentsBytes, instructions };
+}
+
 export async function preflight({ workflow: alias, offline = false, targetRepo, targetRef, repoRoot = checkout, exec = command } = {}) {
   const workflowPath = await publicWorkflowPath(alias, repoRoot);
-  const [{ parseWorkflowConfigV2 }, { readOnboardingWorkflow, inspectOnboardingCandidate }] = await Promise.all([
-    import('../../../../native_config.ts'), import('../../../../workflow_onboarding_runner.ts'),
-  ]);
+  const { parseWorkflowConfigV2 } = await import('../../../../native_config.ts');
   try {
     const workflow = parseWorkflowConfigV2(readOnboardingWorkflow(workflowPath));
     const { instructions, repo, ...candidate } = await inspectOnboardingCandidate(workflow, { targetRepo, targetRef }, {
@@ -124,7 +154,7 @@ export async function isolated({ workflow, repoRoot = checkout, run, model, time
   requireThat(model === undefined || /^magpie\/[^\s\u0000-\u001f\u007f-\u009f]+$/.test(model), '--model must be a magpie/<model-id> identifier');
   requireThat(/^[1-9]\d*$/.test(timeout) && Number(timeout) <= 3600, '--timeout must be an integer between 1 and 3600 seconds');
   const { parseWorkflowConfigV2 } = await import('../../../../native_config.ts');
-  const target = parseWorkflowConfigV2(await readFile(workflowPath, 'utf8')).repoRoot;
+  parseWorkflowConfigV2(await readFile(workflowPath, 'utf8'));
   let unlock;
   if (model !== undefined) {
     const { acquirePidLock } = await import('../../../../pid_lock.ts');
@@ -133,9 +163,11 @@ export async function isolated({ workflow, repoRoot = checkout, run, model, time
     requireThat(unlock, 'another live E2E scenario holds the lock or is reclaiming it');
   }
   try {
-    const onboarding = run ?? runLive ?? (await import('../../../../workflow_onboarding_runner.ts')).runIsolatedWorkflowOnboarding;
+    const onboarding = run ?? runLive;
+    requireThat(typeof onboarding === 'function', 'isolated onboarding runner has been retired');
     return { workflow, ...await onboarding({ workflowPath, ...(model !== undefined && { model, timeoutSeconds: Number(timeout) }) }) };
   } catch (error) {
+    if (error instanceof VerificationError) throw error;
     // Runtime assertions can include protocol text or private checkout paths.
     throw new VerificationError('isolated onboarding did not pass', { cause: error });
   } finally { unlock?.(); }
@@ -146,18 +178,14 @@ export const liveConsult = options => live('consult', options);
 export const liveExec = options => live('exec', options);
 export const liveIssueCreate = options => live('issue-create', options);
 
-async function live(scenario, { workflow, timeout = '240', targetRepo, targetRef, model = 'magpie/group/workhorse', repoRoot = checkout } = {}) {
+async function live(scenario, { workflow, timeout = '240', targetRepo, targetRef, model = 'magpie/group/workhorse', repoRoot = checkout, runLive } = {}) {
   requireThat(/^[1-9]\d*$/.test(timeout) && Number(timeout) <= 3600, '--timeout must be an integer between 1 and 3600 seconds');
   requireThat(/^magpie\/[^\s\u0000-\u001f\u007f-\u009f]+$/.test(model), '--model must be a magpie/<model-id> identifier');
   const workflowPath = await publicWorkflowPath(workflow, repoRoot);
-  const { LiveVerificationError, runLiveScenario } = await import('../../../../live_review_e2e.ts');
-  try {
-    return { workflow, ...await runLiveScenario(scenario, { workflowPath, targetRepo, targetRef, model, timeoutSeconds: Number(timeout) }) };
-  } catch (error) {
-    // Subprocess errors can include stdout with model content or its environment. Report only the class.
-    if (error instanceof LiveVerificationError || error instanceof Error && /^another live E2E scenario/.test(error.message)) throw new VerificationError(error.message);
-    throw new VerificationError(`live-${scenario} onboarding failed`);
+  if (typeof runLive !== 'function') {
+    throw new VerificationError(`live-${scenario} runner has been retired`);
   }
+  return { workflow, ...await runLive(scenario, { workflowPath, targetRepo, targetRef, model, timeoutSeconds: Number(timeout) }) };
 }
 
 function consoleOrigin(baseUrl) {
@@ -179,15 +207,6 @@ async function responseJson(response, name) {
     throw new VerificationError(`${name} returned HTTP ${response.status}`);
   }
   return object(await response.json());
-}
-
-async function sseProbe(get) {
-  const controller = new AbortController();
-  try {
-    const response = await get(eventsPath, AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]));
-    const contentType = response.headers.get('content-type')?.split(';', 1)[0] ?? null;
-    return { status: response.status, contentType, ok: response.status === 200 && contentType === 'text/event-stream' };
-  } finally { controller.abort(); }
 }
 
 function worktrees(porcelain) {
@@ -266,28 +285,6 @@ async function logSummary(stdoutLog, stderrLog, readLog, logSince) {
     stderrErrorCount: logReadable.stderr ? stderr.text.split(/\r?\n/).filter(line => /\b(?:[a-z]*error|fatal|exception|uncaught|unhandled)\b/i.test(line)).length : null };
 }
 
-function numericCounts(value) {
-  return Object.fromEntries(Object.entries(object(value)).filter(([, count]) => Number.isSafeInteger(count) && count >= 0));
-}
-
-function slotsSummary(value) {
-  const { used, limit, consultUsed, consultLimit, stalledCount: reported, holders: records } = object(value);
-  if (![used, limit].every(n => Number.isSafeInteger(n) && n >= 0)) return { slots: null, slotWarnings: [] };
-  const holders = list(records).map(row => fields(row, [
-    'transactionId', 'ref', 'objectKind', 'status', 'phase', 'terminal', 'hcState', 'hcStatus', 'stalledSince', 'stallReason', 'leaseUntil',
-  ]));
-  const stalled = holders.filter(holder => holder.stalledSince != null);
-  const stalledCount = Math.max(Number.isSafeInteger(reported) ? reported : 0, stalled.length);
-  const saturated = limit > 0 && used >= limit;
-  const allSlotsStalled = saturated && stalledCount >= limit;
-  const slotWarnings = stalled.map(holder => ({ type: 'stalledSlotHolder', transactionId: holder.transactionId,
-    note: holder.stallReason ?? 'Execution slot holder is stalled.' }));
-  if (stalledCount > stalled.length) slotWarnings.push({ type: 'stalledSlots', note: `${stalledCount} execution slot holders are stalled.` });
-  if (saturated) slotWarnings.push({ type: allSlotsStalled ? 'allSlotsStalled' : 'slotsSaturated',
-    note: allSlotsStalled ? 'Execution slots are saturated by stalled holders.' : 'All execution slots are in use.' });
-  return { slots: { used, limit, consultUsed: scalar(consultUsed), consultLimit: scalar(consultLimit), stalledCount, allSlotsStalled, holders }, slotWarnings };
-}
-
 async function pathType(path) {
   try { return await lstat(path); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
@@ -318,28 +315,26 @@ export async function health({ baseUrl, label = 'com.nantas.discord-bot', deploy
   stdoutLog = defaultStdoutLog, stderrLog = defaultStderrLog, readLog = logTail, logSince, signal } = {}) {
   const get = consoleClient(baseUrl, fetcher, signal);
   launchTarget(label);
-  const [deploy, info, snapshot, sse, logs] = await Promise.all([
-    currentDeployment(deployRoot), launchInfo(exec, label), get(snapshotPath).then(response => responseJson(response, 'snapshot')), sseProbe(get),
+  const [deploy, info, snapshot, logs] = await Promise.all([
+    currentDeployment(deployRoot), launchInfo(exec, label), get(healthPath).then(response => responseJson(response, 'health')),
     logSummary(stdoutLog, stderrLog, readLog, logSince),
   ]);
   const { state, pid, lastExitCode } = info;
-  const { persisted, acknowledged } = object(snapshot.cursor);
   const snapshotOk = isValidHealthSnapshot(snapshot);
-  const { slots, slotWarnings } = slotsSummary(snapshot.slots);
-  const runtime = Object.hasOwn(snapshot, 'runtime') ? fields(snapshot.runtime,
-    ['mode', 'releaseId', 'sha', 'shortSha', 'builtAt', 'sourceRef', 'lockfileSha256', 'pid']) :
-    { mode: 'unavailable_pre_rollout', releaseId: null, sha: null, pid: null };
+  const runtime = Object.hasOwn(snapshot, 'release') ? {
+    ...fields(snapshot.release, ['mode', 'releaseId', 'sha', 'shortSha', 'builtAt', 'sourceRef', 'lockfileSha256']),
+    pid: scalar(snapshot.pid),
+  } : { mode: 'unavailable_pre_rollout', releaseId: null, sha: null, pid: null };
   const runtimeMatchesDeploy = deploy.valid && runtime.mode === 'dist' && runtime.sha === deploy.sha &&
     runtime.releaseId === deploy.releaseId && pid > 0 && runtime.pid === pid;
   // launchctl list retains the PREVIOUS run's exit status while a replacement PID is running,
   // so lastExitCode is reported for observability but must not gate health.
-  const healthy = !slots?.allSlotsStalled && deploy.valid && runtimeMatchesDeploy && state === 'running' && pid > 0 &&
-    logs.readySeen === true && logs.logReadable.stderr && snapshotOk && sse.ok;
-  return redact({ healthy, deploy, runtime, runtimeMatchesDeploy, slots, slotWarnings, launchAgent: { state, pid, lastExitCode }, logs,
-    snapshot: { status: 200, ok: snapshotOk, transactionCounts: numericCounts(snapshot.transactionCounts), inboxCounts: numericCounts(snapshot.inboxCounts),
-      dialogueBucketsCount: list(snapshot.dialogueBuckets).length, cursor: { persisted: scalar(persisted), acknowledged: scalar(acknowledged),
-        lag: Number.isSafeInteger(persisted) && Number.isSafeInteger(acknowledged) ? persisted - acknowledged : null },
-      streamCursor: scalar(snapshot.streamCursor) }, sse });
+  const healthy = deploy.valid && runtimeMatchesDeploy && state === 'running' && pid > 0 &&
+    logs.readySeen === true && logs.logReadable.stderr && snapshotOk && snapshot.ok === true && snapshot.ready === true;
+  return redact({ healthy, deploy, runtime, runtimeMatchesDeploy, launchAgent: { state, pid, lastExitCode }, logs,
+    snapshot: { status: 200, ok: snapshotOk, ready: scalar(snapshot.ready), worksCount: scalar(snapshot.worksCount),
+      gatesCount: scalar(snapshot.gatesCount), frictionsCount: scalar(snapshot.frictionsCount),
+      runtimeVersion: scalar(snapshot.runtimeVersion) } });
 }
 
 function processAlive(pid) {
@@ -448,11 +443,11 @@ async function prepareRelease({ root, repoRoot, exec, target, now, verifyTypeche
     }
     requireThat((await pathType(join(staging, 'node_modules', '.package-lock.json')))?.isFile(),
       'npm ci did not produce the installed package lockfile');
-    const scripts = ['discord_bot.ts', 'durable_runner_child.ts'];
+    const scripts = ['discord_bot.ts'];
     for (const file of [...scripts, 'config/control-plane.json', 'config/schema/instance.schema.json']) {
       requireThat((await pathType(join(staging, file)))?.isFile(), 'release is missing required runtime file: ' + file);
     }
-    for (const directory of ['prompts', 'web']) {
+    for (const directory of ['prompts']) {
       requireThat((await pathType(join(staging, directory)))?.isDirectory(), 'release is missing runtime directory: ' + directory);
     }
     for (const script of scripts) {
@@ -667,485 +662,110 @@ export async function rollout({ apply = false, rollback = false, allowStopped = 
 
 const discordUrl = value => typeof value === 'string' && discordUrlPattern.test(value) ? value : null;
 const channel = value => discordUrl(value)?.match(discordUrlPattern)[1] ?? null;
-function issueUrls(value) {
-  if (typeof value === 'string') return redact(value).match(issueUrlPattern) ?? [];
-  if (Array.isArray(value)) return value.flatMap(issueUrls);
-  if (value && typeof value === 'object') return Object.values(value).flatMap(issueUrls);
-  return [];
-}
+const activeStatuses = ['running', 'blocked'];
+const workStatuses = [...activeStatuses, 'done', 'stopped', 'handed_off', 'failed'];
+const gateStatuses = ['open', 'approved', 'rejected', 'expired', 'superseded'];
+const effectStatuses = ['pending', 'committed', 'unknown', 'failed', 'reconciled'];
 
-function issueCreateBinding(reply) {
-  return { ...fields(reply?.issueCreate, ['draftHash', 'targetRepository']), version: scalar(reply?.issueCreate?.version ?? reply?.version) };
-}
-
-function approvalEvidence(item) {
-  const content = object(item.content);
-  const reply = object(content.receipt);
-  return { ...fields(content, ['approvalId', 'scope', 'status', 'generation', 'version', 'requestedAt', 'consumedAt', 'invalidated']),
-    receipt: typeof content.receipt === 'object' && content.receipt ?
-      { ...fields(reply, ['id', 'status', 'decision', 'choice', 'version', 'channel', 'actor', 'actorId']), ...issueCreateBinding(reply) } :
-      typeof content.receipt === 'string' && /^(?:approved|rejected|pending|invalidated)$/.test(content.receipt) ? content.receipt : null };
-}
-
-function auditEvidence(item) {
-  const content = object(item.content);
-  const reply = object(content.reply);
-  return { ...fields(content, ['approvalId', 'outcome', 'createdAt']),
-    reply: { ...fields(reply, ['decision', 'choice', 'source', 'channel', 'actor', 'actorId']), ...issueCreateBinding(reply) } };
-}
-
-async function transactionEvidence(get, ref) {
-  requireThat(typeof ref === 'string' && ref && ref !== '.' && ref !== '..', 'snapshot transaction has no valid view ref');
-  const path = `/v1/view/transactions/${encodeURIComponent(ref)}/evidence`;
-  const first = await get(path);
-  if (first.status === 404) {
-    await first.body?.cancel();
-    return { evidenceEndpointStatus: 'unavailable_pre_rollout', items: [] };
-  }
-  const evidence = await responseJson(first, 'transaction evidence');
-  requireThat(Array.isArray(evidence.items) && evidence.latestWorkerSummary === null, 'unexpected transaction evidence shape');
-  const items = [...evidence.items];
-  const cursors = new Set();
-  let cursor = evidence.nextCursor;
-  while (cursor) {
-    requireThat(typeof cursor === 'string' && !cursors.has(cursor) && cursors.size < 200, 'invalid or excessive transaction evidence pagination');
-    cursors.add(cursor);
-    const page = await responseJson(await get(`${path}?cursor=${encodeURIComponent(cursor)}`), 'transaction evidence');
-    requireThat(Array.isArray(page.items) && page.latestWorkerSummary === null, 'unexpected transaction evidence shape');
-    items.push(...page.items);
-    cursor = page.nextCursor;
-  }
-  return { ...evidence, items, evidenceEndpointStatus: 'available' };
-}
-
-function exactIssueUrl(value) {
-  const text = typeof value === 'string' ? value.trim() : '';
-  return issueUrls(text)[0] === text ? text : null;
-}
-
-function confirmedCompletionUrl(receipt) {
-  const explicit = exactIssueUrl(receipt.createdIssueUrl ?? receipt.issueUrl);
-  if (explicit) return explicit;
-  const summary = typeof receipt.summary === 'string' ? redact(receipt.summary) : '';
-  return exactIssueUrl(summary.match(
-    /(?:^|\n)\s*(?:created\s+(?:the\s+)?(?:github\s+)?issue(?:\s+#\d+)?|(?:github\s+)?issue(?:\s+#\d+)?\s+(?:was\s+)?created|已创建\s*(?:GitHub\s*)?(?:Issue|工单))\s*[:：]?\s*<?(https:\/\/github\.com\/[^\s<>]+)>?(?:\s|$)/i)?.[1]?.replace(/[.,;]+$/, ''));
-}
-
-function summarizeIssues(items, action, links, summary) {
-  const created = new Set();
-  const mentioned = new Set(issueUrls([links.githubUrl, summary]));
-  for (const item of items) {
-    if (item.kind !== 'effect' && item.kind !== 'callback') continue;
-    const { kind, key, receipt, target } = object(item.content);
-    for (const url of issueUrls([receipt, target])) mentioned.add(url);
-    const work = item.kind === 'effect' && kind === 'work' && typeof key === 'string' && /:issue-create$/i.test(key);
-    const completed = item.kind === 'callback' && action === 'ISSUE_CREATE' && receipt?.status === 'completed';
-    const url = work ? exactIssueUrl(receipt) : completed ? confirmedCompletionUrl(receipt) : null;
-    if (url) created.add(url);
-  }
-  return { createdIssueUrls: [...created], mentionedIssueUrls: [...mentioned].filter(url => !created.has(url)) };
-}
-
-function summarizeRequest(row, detail) {
-  const tx = { ...row, ...object(detail.transaction) };
-  const envelope = object(tx.envelope ?? detail.envelope);
-  const links = object(detail.links);
-  const sourceMessageUrl = discordUrl(envelope.object?.sourceMessageUrl ?? tx.sourceMessageUrl ?? detail.sourceMessageUrl);
-  const latestDiscordUrl = discordUrl(detail.latestDiscordUrl ?? detail.agentStatus?.latestDiscordUrl ?? tx.latestDiscordUrl ?? links.discordUrl);
-  // A missing projection means the console served no crash evidence; it must not look like "no crashes".
-  const runnerExits = Array.isArray(detail.runnerExits)
-    ? detail.runnerExits.map(exit => fields(exit, ['exitCode', 'generation', 'version', 'consecutiveCrashes', 'recordedAt'])) : null;
-  const runnerAbnormalExitCount = Number.isSafeInteger(detail.runnerAbnormalExitCount) ? detail.runnerAbnormalExitCount : null;
-  const presentationReceiptCount = Number.isSafeInteger(detail.presentationReceiptCount) ? detail.presentationReceiptCount : null;
-  const latestPresentationStatus = ['completed', 'pending'].includes(detail.latestPresentationStatus) ? detail.latestPresentationStatus : null;
-  const sourceChannelId = channel(sourceMessageUrl);
-  const latestChannelId = channel(latestDiscordUrl);
-  const channelDrift = Boolean(sourceChannelId && latestChannelId && sourceChannelId !== latestChannelId);
-  const historicalDriftedChannels = sourceChannelId ? [...new Set(list(detail.sentMessages)
-    .map(sent => discordUrl(sent.discordUrl ?? sent.url)).filter(url => url !== latestDiscordUrl)
-    .map(channel).filter(id => id && id !== sourceChannelId))] : [];
-  const approvals = list(detail.items).filter(item => item.kind === 'approval').map(approvalEvidence);
-  return { ...fields(tx, ['transactionId', 'shortId', 'repository', 'status', 'phase', 'version', 'updatedAt', 'summary']),
-    action: scalar(envelope.action), protocolRevision: scalar(envelope.object?.protocolRevision),
-    approvalCount: Number.isSafeInteger(row.approvalCount) ? row.approvalCount : approvals.length, approvals,
-    approvalAudits: list(detail.items).filter(item => item.kind === 'approvalAudit').map(auditEvidence),
-    ...summarizeIssues(list(detail.items), envelope.action, links, tx.summary), sourceMessageUrl, latestDiscordUrl,
-    presentationReceiptCount, latestPresentationStatus, runnerExits, runnerAbnormalExitCount,
-    evidenceEndpointStatus: detail.evidenceEndpointStatus, channelDrift, sourceChannelId, latestChannelId,
-    driftedChannels: channelDrift ? [latestChannelId] : [], historicalDriftedChannels };
-}
-
-// Approval receipts record the business decision; approval audits only record whether a reply was accepted.
-const decisionTokens = {
-  approved: ['approved', 'approve', 'accepted', 'accept', 'allowed', 'allow'],
-  rejected: ['rejected', 'reject', 'denied', 'deny'],
-};
-const strictWarningTypes = ['unavailable_pre_rollout', 'stalledSlotHolder', 'stalledSlots', 'slotsSaturated', 'allSlotsStalled'];
-
-function canonicalDecision(value) {
-  const token = String(value).trim().toLowerCase();
-  for (const [decision, aliases] of Object.entries(decisionTokens)) if (aliases.includes(token)) return decision;
-  return token;
-}
-
-function normalizedList(value, flag) {
-  if (value === undefined || value === null) return [];
-  const values = Array.isArray(value) ? value : [value];
-  const tokens = values.flatMap(entry => String(entry).split(',')).map(entry => entry.trim());
-  requireThat(tokens.length > 0 && tokens.every(Boolean), `${flag} requires a non-empty value`);
-  return tokens;
-}
-
-function decisionStates(record) {
-  const decision = typeof record.decision === 'string' && record.decision ? canonicalDecision(record.decision) : null;
-  const choice = typeof record.choice === 'string' && record.choice ? canonicalDecision(record.choice) : null;
-  // A multiple-choice reply records the decision "choice" plus the selected choice ID; both are valid outcomes.
-  if (decision) return decision === 'choice' && choice ? [decision, choice] : [decision];
-  return choice ? [choice] : [];
-}
-
-function approvalMatches(tx, { scope, outcome }) {
-  const approvals = tx.approvals.filter(approval => approval.scope === scope);
-  if (!outcome) return approvals.length > 0;
-  const expected = canonicalDecision(outcome);
-  // The audit disposition (accepted/denied) never substitutes for the recorded business decision.
-  const auditStates = tx.approvalAudits.reduce((states, audit) => {
-    const recorded = decisionStates(object(audit.reply));
-    if (recorded.length) {
-      const key = String(audit.approvalId ?? '');
-      states.set(key, [...(states.get(key) ?? []), ...recorded]);
-    }
-    return states;
-  }, new Map());
-  return approvals.some(approval => approvalStates(approval, auditStates).includes(expected));
-}
-
-function approvalStates(approval, auditStates) {
-  if (approval.invalidated) return ['invalidated'];
-  const receipt = approval.receipt;
-  if (typeof receipt === 'string') return [canonicalDecision(receipt)];
-  const recorded = decisionStates(object(receipt));
-  if (recorded.length) return recorded;
-  const audited = auditStates.get(String(approval.approvalId ?? ''));
-  if (audited?.length) return audited;
-  return receipt == null && !approval.invalidated && approval.consumedAt == null ? ['pending'] : [];
-}
-
-function reconcileObserved(observation, expectations) {
-  const { actions = [], minTx, sourceMessage, approvals = [], createdIssue = false, presentation = false,
-    noDrift = false, noRunnerCrash = false, strict = false } = expectations;
-  const requests = observation.discordRequests;
-  // A supplied source binds every transaction-level expectation to that source's chain.
-  const scoped = sourceMessage === undefined ? requests : requests.filter(tx => tx.sourceMessageUrl === sourceMessage);
-  const scopedIds = new Set(scoped.map(tx => tx.transactionId).filter(id => typeof id === 'string'));
-  const failures = [];
-  let checked = 0;
-  const expect = (condition, check, note) => {
-    checked++;
-    if (!condition) failures.push({ check, note });
-  };
-  const label = tx => String(tx.shortId ?? tx.transactionId ?? 'unknown');
-  for (const action of actions) {
-    expect(scoped.some(tx => String(tx.action ?? '').toUpperCase() === action), 'expectAction',
-      `no matched transaction ran ${action} in the window.`);
-  }
-  if (minTx !== undefined) {
-    expect(scoped.length >= minTx, 'expectMinTx', sourceMessage === undefined ?
-      `matched ${scoped.length} transaction(s) but expected at least ${minTx}.` :
-      `matched ${scoped.length} transaction(s) for the expected source message but expected at least ${minTx}.`);
-  }
-  if (sourceMessage !== undefined) {
-    expect(scoped.length > 0, 'expectSourceMessage', 'no matched transaction used the expected source message.');
-  }
-  for (const approval of approvals) {
-    expect(scoped.some(tx => approvalMatches(tx, approval)), 'expectApproval',
-      `no matched transaction recorded approval ${approval.outcome ? `${approval.scope}:${approval.outcome}` : approval.scope}.`);
-  }
-  if (createdIssue) {
-    expect(scoped.some(tx => tx.createdIssueUrls.length > 0), 'expectCreatedIssue',
-      'no matched transaction has a confirmed created Issue URL.');
-  }
-  if (presentation) {
-    const missing = scoped.filter(tx => !tx.latestDiscordUrl && tx.latestPresentationStatus !== 'completed');
-    expect(scoped.length > 0 && !missing.length, 'expectPresentation', scoped.length ?
-      `no Discord presentation receipt for ${missing.map(label).join(', ')}.` : 'no matched transaction carries a Discord presentation receipt.');
-  }
-  if (noDrift) {
-    const drifted = scoped.filter(tx => tx.channelDrift).length;
-    expect(drifted === 0, 'expectNoDrift', `${drifted} matched transaction(s) posted outside their source channel.`);
-  }
-  if (noRunnerCrash) {
-    // This gate checks recorded process exits (durable runner-crash receipts); stalled or unclosed turns
-    // stay separate slot warnings and are covered by --strict. A capped display window proves absence only
-    // together with the authoritative aggregate; missing evidence never passes the gate.
-    const unavailable = scoped.filter(tx => tx.runnerExits === null);
-    const uncounted = scoped.filter(tx => tx.runnerExits !== null && typeof tx.runnerAbnormalExitCount !== 'number');
-    const abnormal = [];
-    for (const tx of scoped) {
-      if (tx.runnerExits === null || typeof tx.runnerAbnormalExitCount !== 'number') continue;
-      const codes = tx.runnerExits.filter(exit => exit.exitCode !== 0).map(exit => `exit ${exit.exitCode ?? 'unknown'}`);
-      if (codes.length || tx.runnerAbnormalExitCount > 0) {
-        const total = Math.max(tx.runnerAbnormalExitCount, codes.length);
-        abnormal.push(`${label(tx)} (${total} abnormal exit(s)${codes.length ? `, latest ${codes.join(', ')}` : ', beyond the latest receipts'})`);
-      }
-    }
-    const notes = [];
-    if (unavailable.length) notes.push(`crash evidence is unavailable for ${unavailable.map(label).join(', ')}`);
-    if (uncounted.length) notes.push(`authoritative crash count is unavailable for ${uncounted.map(label).join(', ')}`);
-    if (abnormal.length) notes.push(`abnormal runner exits were recorded for ${abnormal.join(', ')}`);
-    expect(!notes.length, 'expectNoRunnerCrash', `${notes.join('; ')}.`);
-  }
-  if (strict) {
-    // Source scoping only narrows warnings when the caller names a source chain.
-    const inScope = sourceMessage === undefined ? () => true
-      : warning => warning.transactionId == null || scopedIds.has(warning.transactionId);
-    const flagged = strictWarningTypes.filter(type => observation.warnings.some(warning => warning.type === type && inScope(warning)));
-    expect(!flagged.length, 'strict', `strict mode rejected ${flagged.join(', ')} warnings.`);
-  }
-  return { checked, passed: !failures.length, failures };
-}
-
-export async function observe({ since, baseUrl, fetcher = fetch, expectAction, expectMinTx, expectSourceMessage, expectApproval,
-  expectCreatedIssue = false, expectPresentation = false, expectNoDrift = false, expectNoRunnerCrash = false, strict = false } = {}) {
-  const timestamp = since === undefined ? -Infinity : Date.parse(since);
-  requireThat(since === undefined || /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.test(since) &&
-    Number.isFinite(timestamp), 'since must be an ISO timestamp with timezone');
-  const actions = normalizedList(expectAction, '--expect-action').map(action => action.toUpperCase());
-  requireThat(actions.every(action => /^[A-Z][A-Z0-9_]*$/.test(action)), 'expected actions must be protocol action names');
-  requireThat(expectMinTx === undefined || /^\d+$/.test(String(expectMinTx)) && Number.isSafeInteger(Number(expectMinTx)),
-    'expected transaction count must be a non-negative integer');
-  requireThat(expectSourceMessage === undefined || discordUrl(expectSourceMessage) !== null,
-    'expected source message must be a Discord message URL');
-  const approvals = normalizedList(expectApproval, '--expect-approval').map(spec => {
-    const separator = spec.indexOf(':');
-    const scope = separator < 0 ? spec : spec.slice(0, separator);
-    const outcome = separator < 0 ? undefined : spec.slice(separator + 1).toLowerCase();
-    requireThat(/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(scope) && (outcome === undefined || /^[a-z][a-z_-]*$/.test(outcome)),
-      'expected approval must be SCOPE or SCOPE:OUTCOME');
-    return { scope, outcome };
-  });
-  requireThat([expectCreatedIssue, expectPresentation, expectNoDrift, expectNoRunnerCrash, strict]
-    .every(value => typeof value === 'boolean'), 'observe expectation flags must be booleans');
-  if (strict) {
-    expectNoDrift = true;
-    expectNoRunnerCrash = true;
-  }
-  const get = consoleClient(baseUrl, fetcher);
-  const snapshot = await responseJson(await get(snapshotPath), 'snapshot');
-  requireThat(Array.isArray(snapshot.transactions), 'unexpected snapshot shape');
-  const after = value => since === undefined || (typeof value === 'number' ? value : Date.parse(value)) >= timestamp;
-  const discordRequests = [];
-  const { slots, slotWarnings } = slotsSummary(snapshot.slots);
-  const warnings = [...slotWarnings];
-  for (const row of snapshot.transactions) {
-    if (row.objectKind !== 'discord_request' || !after(row.updatedAt)) continue;
-    const detail = await transactionEvidence(get, row.ref);
-    const tx = summarizeRequest(row, detail);
-    discordRequests.push(tx);
-    if (tx.channelDrift) warnings.push({ type: 'channelDrift', transactionId: tx.transactionId,
-      sourceChannelId: tx.sourceChannelId, latestChannelId: tx.latestChannelId, driftedChannels: tx.driftedChannels });
-    if (tx.evidenceEndpointStatus === 'unavailable_pre_rollout') {
-      warnings.push({ type: 'unavailable_pre_rollout', transactionId: tx.transactionId,
-        note: 'The console did not serve the evidence endpoint. Snapshot fields are available; transaction evidence is unavailable.' });
-    }
-  }
-  const evidenceEndpointStatus = warnings.some(warning => warning.type === 'unavailable_pre_rollout') ? 'unavailable_pre_rollout' :
-    discordRequests.length ? 'available' : 'not_requested';
-  const channelDriftCount = discordRequests.filter(tx => tx.channelDrift).length;
-  const reconciled = reconcileObserved({ discordRequests, warnings, channelDriftCount },
-    { actions, minTx: expectMinTx === undefined ? undefined : Number(expectMinTx), sourceMessage: expectSourceMessage, approvals,
-      createdIssue: expectCreatedIssue, presentation: expectPresentation, noDrift: expectNoDrift, noRunnerCrash: expectNoRunnerCrash, strict });
-  return redact({ since: since ?? null, discordRequests, evidenceEndpointStatus, slots, channelDriftCount, warnings,
-    reconciliation: reconciled });
-}
-
-const markdownCell = value => String(value ?? '—')
-  .replace(/[\r\n\u0000-\u001f]/g, ' ').replace(/[\\`*_{}\[\]<>|@]/g, '\\$&');
-export function observeMarkdown(observation) {
-  const { since, discordRequests, evidenceEndpointStatus, channelDriftCount, warnings, slots, reconciliation } = redact(observation);
-  const sections = ['## Discord Bot onboarding evidence', '', `Since: ${markdownCell(since ?? 'current snapshot')}`,
-    `Discord requests: ${discordRequests.length} · Channel drift: ${channelDriftCount}`,
-    `Evidence endpoint: ${evidenceEndpointStatus}`];
-  if (slots) sections.push(`Execution slots: ${slots.used}/${slots.limit} · Stalled: ${slots.stalledCount}`);
-  if (reconciliation?.checked) {
-    sections.push(`Reconciliation: ${reconciliation.passed ? 'passed' : 'failed'} (${reconciliation.checked} checks)`);
-    if (reconciliation.failures.length) {
-      sections.push('', '### Reconciliation failures', '');
-      for (const failure of reconciliation.failures) sections.push(`- ${markdownCell(failure.check)} · ${markdownCell(failure.note)}`);
-    }
-  }
-  if (warnings.length) {
-    sections.push('', '### Warnings', '');
-    for (const warning of warnings) {
-      const id = markdownCell(warning.transactionId);
-      sections.push(warning.type === 'channelDrift' ?
-        `- **channelDrift** for ${id}. Source channel ${warning.sourceChannelId}, latest channel ${warning.latestChannelId ?? 'unavailable'}, drifted channels ${warning.driftedChannels.join(', ')}.` :
-        `- ${markdownCell(warning.type)}${warning.transactionId == null ? '' : ` for ${id}`}. ${markdownCell(warning.note)}`);
-    }
-  }
-  for (const tx of discordRequests) {
-    sections.push('', `### ${markdownCell(tx.action ?? 'Discord request')} · ${markdownCell(tx.shortId ?? tx.transactionId)}`, '',
-      `- Repository ${markdownCell(tx.repository)}. Transaction ${markdownCell(tx.transactionId)}.`,
-      `- Status ${markdownCell(tx.status)} · Phase ${markdownCell(tx.phase)} · Version ${markdownCell(tx.version)}.`,
-      `- Bot protocol revision ${markdownCell(tx.protocolRevision)}.`, `- Approvals ${tx.approvalCount}.`);
-    for (const approval of tx.approvals) sections.push(`  - ${[approval.approvalId, approval.scope,
-      approval.status ?? approval.receipt?.decision ?? approval.receipt?.choice ?? (approval.invalidated ? 'invalidated' : approval.consumedAt ? 'consumed' : approval.receipt ? 'recorded' : 'pending')].map(markdownCell).join(' · ')}`);
-    for (const audit of tx.approvalAudits) sections.push(`  - Audit ${[audit.approvalId, audit.outcome, audit.createdAt].map(markdownCell).join(' · ')}`);
-    if (tx.summary) sections.push(`- Summary ${markdownCell(tx.summary)}.`);
-    if (tx.presentationReceiptCount != null) sections.push(`- Presentation receipts ${markdownCell(tx.presentationReceiptCount)} · latest ${markdownCell(tx.latestPresentationStatus ?? 'unavailable')}.`);
-    for (const exit of list(tx.runnerExits)) sections.push(`- Runner exit ${markdownCell(exit.exitCode ?? 'unknown')} at version ${markdownCell(exit.version)} (generation ${markdownCell(exit.generation)}).`);
-    if (tx.runnerAbnormalExitCount > 0) sections.push(`- Abnormal runner exits ${markdownCell(tx.runnerAbnormalExitCount)} (all recorded exits, beyond the latest receipts too).`);
-    if (tx.historicalDriftedChannels.length) sections.push(`- Historical Discord channels ${tx.historicalDriftedChannels.join(', ')}.`);
-    if (tx.sourceMessageUrl) sections.push(`- Source message <${tx.sourceMessageUrl}>`);
-    if (tx.latestDiscordUrl) sections.push(`- Latest Discord message <${tx.latestDiscordUrl}>`);
-    for (const url of tx.createdIssueUrls) sections.push(`- Created Issue <${url}>`);
-    for (const url of tx.mentionedIssueUrls) sections.push(`- Mentioned Issue <${url}>`);
-  }
-  const draft = redactText(sections.join('\n'));
-  requireThat(draft === redactText(draft), 'Markdown contains unredacted evidence');
-  return draft;
-}
-
-const unfinishedStatuses = {
-  waitingHuman: 'waiting-human', waitingApproval: 'waiting-approval', waitingExternal: 'waiting-external', running: 'running', queued: 'queued',
-};
-const auditTransactionFields = ['shortId', 'repository', 'objectKind', 'objectNumber', 'status', 'phase', 'waitingReason',
-  'queuePosition', 'queueBlockReason', 'stalledSince', 'stallReason', 'terminal'];
-
-async function herdrInventory(exec) {
+function readLedger(stateDir, since = '', workId = null) {
+  requireThat(isAbsolute(stateDir), '--state-dir must be an absolute path');
+  const db = new DatabaseSync(join(stateDir, 'events.sqlite3'), { readOnly: true });
   try {
-    return await listLocalHerdrInventory(async args => {
-      const { code, stdout } = await exec('hc', args);
-      if (code !== 0) throw new Error('Herdr list failed');
-      return stdout;
-    });
-  } catch {
-    // Do not expose command failures or inventory data through errors.
-    return 'unknown';
-  }
+    db.exec('BEGIN');
+    const all = (sql, ...args) => db.prepare(sql).all(...args);
+    return {
+      works: all(`SELECT work_id, repo, channel_id, status, herdr_address, worktree_path, objective, summary, error_reason,
+        created_at, updated_at, finished_at FROM works WHERE updated_at >= ? AND (? IS NULL OR work_id = ?)
+        ORDER BY updated_at DESC, work_id`, since, workId, workId),
+      gates: all(`SELECT g.gate_id, g.work_id, g.channel_id, w.channel_id AS work_channel_id, g.message_id, g.kind,
+        g.title, g.payload_hash, g.status, g.created_at, g.decided_at, g.expires_at
+        FROM gates g JOIN works w ON w.work_id = g.work_id
+        WHERE coalesce(g.decided_at, g.created_at) >= ? AND (? IS NULL OR g.work_id = ?)
+        ORDER BY g.created_at DESC, g.gate_id`, since, workId, workId),
+      effects: all(`SELECT effect_id, work_id, kind, status, payload_hash, approval_ref, created_at, updated_at
+        FROM effects WHERE updated_at >= ? AND (? IS NULL OR work_id = ?) ORDER BY updated_at DESC, effect_id`, since, workId, workId),
+      frictions: all(`SELECT friction_id, kind, work_id, repo, summary, created_at FROM frictions
+        WHERE created_at >= ? AND (? IS NULL OR work_id = ?) ORDER BY created_at DESC, friction_id`, since, workId, workId),
+      // A delivery cursor does not attest that a delivery was sent to a worker.
+      deliveries: all(`SELECT consumer_id, delivery_id, source, event_type, repo, cursor_value, received_at
+        FROM event_cursors WHERE received_at >= ? ORDER BY received_at DESC, consumer_id, delivery_id`, since),
+    };
+  } finally { db.close(); }
 }
 
-function terminalClassification({ state, status }, activeChildrenCount, transaction, hcComplete, ambiguous) {
-  if (!hcComplete || ambiguous) return 'unknown';
-  if (state === 'finished') return 'reclaimable_finished';
-  if (state !== 'live') return 'unknown';
-  if (status === 'working' || activeChildrenCount > 0) return 'active';
-  if (transaction?.status === 'running') return 'stalled_running';
-  if (!transaction || String(transaction.status).startsWith('waiting-') ||
-    ['completed', 'cancelled'].includes(transaction.status)) return 'reclaimable_parked';
-  return 'unknown';
+async function readProbe(baseUrl, fetcher, path) {
+  const snapshot = await responseJson(await consoleClient(baseUrl, fetcher)(path), path);
+  requireThat(isValidHealthSnapshot(snapshot), `invalid ${path} snapshot`);
+  return { ...fields(snapshot, ['ok', 'ready', 'pid', 'startedAt', 'worksCount', 'gatesCount', 'frictionsCount', 'runtimeVersion']),
+    release: fields(snapshot.release, ['mode', 'releaseId', 'sha', 'shortSha', 'builtAt', 'sourceRef', 'lockfileSha256']) };
 }
 
-export async function audit({ baseUrl, fetcher = fetch, exec = command } = {}) {
-  const get = consoleClient(baseUrl, fetcher);
-  const [snapshot, inventory] = await Promise.all([
-    get(snapshotPath).then(response => responseJson(response, 'snapshot')), herdrInventory(exec),
-  ]);
-  const hcAvailable = inventory !== 'unknown';
-  const hcComplete = hcAvailable && inventory.complete;
-  const terminals = hcAvailable ? inventory.terminals : [];
-  requireThat(Array.isArray(snapshot.transactions), 'unexpected snapshot shape');
-  const { slots, slotWarnings } = slotsSummary(snapshot.slots);
-  const warnings = [...slotWarnings];
-  if (!hcAvailable) warnings.push({ type: 'hcUnavailable', note: '无法读取 Herdr 终端清单。' });
-  else if (!hcComplete) warnings.push({ type: 'hcIncomplete', note: 'Herdr 终端清单不完整。' });
-  const holders = list(slots?.holders);
-  const slotById = new Map(holders.filter(row => row.transactionId != null).map(row => [row.transactionId, row]));
-  const snapshotIds = new Set(snapshot.transactions.map(row => row?.transactionId).filter(id => id != null));
-  const rows = [...snapshot.transactions, ...holders.filter(row => !snapshotIds.has(row.transactionId))
-    .map(row => ({ ...row, status: row.status ?? 'running' }))];
-  const transactions = rows.map(row => {
-    const prefix = typeof row?.transactionId === 'string' ? row.transactionId.match(/^[0-9a-f]{12}/)?.[0] : null;
-    const evidence = fields(row, auditTransactionFields);
-    const slotTerminal = slotById.get(row?.transactionId)?.terminal;
-    evidence.terminal ??= slotTerminal ?? null;
-    evidence.shortId ??= prefix ?? null;
-    evidence.lastRunnerObservation = { state: row?.hcState ?? null, status: row?.hcStatus ?? null };
-    return { prefix, slotTerminal, terminalName: row?.terminalName, evidence, terminals: [], conflicted: false };
-  });
-  const activeChildCounts = new Map();
-  for (const { parent, state } of terminals) {
-    if (state === 'live') activeChildCounts.set(parent, (activeChildCounts.get(parent) ?? 0) + 1);
+function auditWork(work, inventory) {
+  const { worktree_path, ...record } = work;
+  const terminals = inventory === 'unknown' ? [] : inventory.terminals;
+  const bound = terminals.find(terminal => work.herdr_address === terminal.address);
+  let herdr = 'unknown';
+  if (inventory !== 'unknown' && inventory.complete) {
+    if (!bound) herdr = work.herdr_address ? 'absent' : 'unbound';
+    else if (bound.name !== herdrTerminalName(work.work_id) || bound.cwd !== worktree_path) herdr = 'ownership_mismatch';
+    else herdr = bound.state;
   }
-  const durableTerminals = [];
-  for (const terminal of terminals) {
-    const { address, name, cwd, parent, state, status } = terminal;
-    const durableName = typeof name === 'string' && name.startsWith('durable-');
-    const workspaceId = typeof cwd === 'string' ? cwd.match(/\/durable-([0-9a-f]{12})/)?.[1] : null;
-    const nameId = durableName ? name.match(/^durable-([0-9a-f]{12})(?![0-9a-f])/)?.[1] : null;
-    const prefixes = [nameId, workspaceId].filter(Boolean);
-    const matches = transactions.filter(tx => tx.evidence.terminal === address || tx.slotTerminal === address ||
-      (durableName && (tx.evidence.terminal === name || tx.terminalName === name)) ||
-      (!parent && prefixes.some(prefix => prefix === tx.evidence.shortId || prefix === tx.prefix)));
-    // A child shares its parent's workspace without binding it to a transaction.
-    if (!matches.length && (parent || !durableName && !workspaceId)) continue;
-    const identityConflict = matches.some(tx => {
-      const transactionId = tx.prefix ?? (/^[0-9a-f]{12}$/.test(tx.evidence.shortId) ? tx.evidence.shortId : null);
-      return (name != null && tx.terminalName != null && name !== tx.terminalName) ||
-        (workspaceId != null && transactionId != null && workspaceId !== transactionId);
-    });
-    const ambiguous = identityConflict || matches.length > 1 || Boolean(nameId && workspaceId && nameId !== workspaceId);
-    const match = matches.length === 1 && !ambiguous ? matches[0] : null;
-    const tx = match?.evidence;
-    const activeChildrenCount = activeChildCounts.get(address) ?? 0;
-    if (ambiguous) {
-      warnings.push({ type: 'terminalBindingConflict', note: `终端 ${address} 的事务归属存在冲突。` });
-      for (const candidate of matches) candidate.conflicted = true;
-    }
-    match?.terminals.push(terminal);
-    durableTerminals.push({ ...fields(terminal, ['address', 'name', 'state', 'status']), activeChildrenCount,
-      classification: terminalClassification({ state, status }, activeChildrenCount, tx, hcComplete, ambiguous),
-      shortId: tx?.shortId ?? null, transactionStatus: tx?.status ?? null });
-  }
-  for (const { evidence, terminals: matched, conflicted } of transactions) {
-    const live = matched.filter(terminal => terminal.state === 'live');
-    const bound = matched.find(terminal => terminal.address === evidence.terminal);
-    const current = bound ?? (live.length === 1 ? live[0] : matched.length === 1 ? matched[0] : undefined);
-    evidence.terminal ??= current?.address ?? null;
-    if (!hcComplete || conflicted) evidence.currentTerminal = { state: 'unknown' };
-    else if (current) evidence.currentTerminal = fields(current, ['address', 'state', 'status']);
-    else evidence.currentTerminal = { state: matched.length ? 'unknown' : 'absent' };
-  }
-  const unfinished = transactions.map(tx => tx.evidence);
-  const unfinishedTransactions = Object.fromEntries(Object.entries(unfinishedStatuses).map(([group, status]) =>
-    [group, unfinished.filter(row => row.status === status)]));
-  return redact({ hcAvailable, hcComplete, slots, durableTerminals, unfinishedTransactions, warnings });
+  return { ...record, herdr };
 }
 
-export function auditMarkdown(result) {
-  const { hcAvailable, hcComplete, slots, durableTerminals, unfinishedTransactions, warnings } = redact(result);
-  const sections = ['## Durable Agent 巡检', '', `Herdr 清单${hcAvailable ? (hcComplete ? '可用' : '不完整') : '不可用'}。`];
-  sections.push(slots ? `执行槽 ${slots.used}/${slots.limit} · 咨询槽 ${markdownCell(slots.consultUsed)}/${markdownCell(slots.consultLimit)} · 停滞 ${slots.stalledCount}` : '执行槽数据不可用。');
-  if (warnings.length) {
-    sections.push('');
-    for (const { type, note } of warnings) sections.push(`- ${markdownCell(type)} · ${markdownCell(note)}`);
-  }
-  const row = values => `| ${values.map(markdownCell).join(' | ')} |`;
-  sections.push('', '### Herdr 终端', '');
-  if (!hcAvailable) sections.push('终端分类待核实。');
-  else if (!durableTerminals.length) sections.push('当前清单无 Durable Agent 终端。');
-  else {
-    sections.push('| 地址 | 名称 | 进程状态 | 回合状态 | 活跃子终端 | 分类 | 事务 | 账本状态 |', '| --- | --- | --- | --- | --- | --- | --- | --- |');
-    for (const t of durableTerminals) sections.push(row([t.address, t.name, t.state, t.status, t.activeChildrenCount, t.classification, t.shortId, t.transactionStatus]));
-  }
-  sections.push('', '### 未完事务');
-  for (const [group, status] of Object.entries(unfinishedStatuses)) {
-    const transactions = unfinishedTransactions[group];
-    sections.push('', `#### ${status} (${transactions.length})`);
-    if (!transactions.length) continue;
-    sections.push('', '| 事务 | 仓库与对象 | Phase | 等待原因 | 排队位置与原因 | Herdr | 停滞时间与原因 |', '| --- | --- | --- | --- | --- | --- | --- |');
-    const join = (...values) => values.filter(value => value != null).join(' · ') || null;
-    for (const tx of transactions) {
-      const current = tx.currentTerminal;
-      const observed = join(tx.lastRunnerObservation.state, tx.lastRunnerObservation.status);
-      const herdr = current.address ? join(current.address, current.state, current.status)
-        : `${current.state}${observed ? `（上次观测: ${observed}）` : ''}`;
-      sections.push(row([tx.shortId, join(tx.repository, tx.objectKind, tx.objectNumber), tx.phase,
-        tx.waitingReason, join(tx.queuePosition, tx.queueBlockReason), herdr, join(tx.stalledSince, tx.stallReason)]));
-    }
-  }
-  return sections.join('\n');
+export async function audit({ baseUrl, stateDir = defaultStateDir, fetcher = fetch, exec = command } = {}) {
+  const [snapshot, inventory] = await Promise.all([readProbe(baseUrl, fetcher, '/api/status'),
+    listLocalHerdrInventory(args => checked(exec, 'hc', args, { timeout: 10_000 }, 'Herdr inventory unavailable')).catch(() => 'unknown')]);
+  const ledger = readLedger(stateDir);
+  const now = new Date().toISOString();
+  return redact({ snapshot, hcAvailable: inventory !== 'unknown', hcComplete: inventory !== 'unknown' && inventory.complete,
+    works: ledger.works.filter(work => activeStatuses.includes(work.status)).map(work => auditWork(work, inventory)),
+    gates: ledger.gates.filter(gate => gate.status === 'open' && (gate.expires_at === null || gate.expires_at > now)),
+    effects: ledger.effects.filter(effect => effect.status === 'unknown'), frictions: ledger.frictions.slice(0, 100),
+    deliveries: ledger.deliveries.slice(0, 20) });
 }
+
+function checkedSince(since) {
+  if (since === undefined) return '';
+  const time = Date.parse(since);
+  requireThat(/^\d{4}-\d{2}-\d{2}T/.test(since) && Number.isFinite(time), '--since must be an ISO timestamp');
+  return new Date(time).toISOString();
+}
+
+export async function observe({ since, baseUrl, stateDir = defaultStateDir, fetcher = fetch, expectWork, expectStatus,
+  expectGate, expectEffect, expectDelivery, expectMinWorks, expectNoRunnerCrash = false, strict = false } = {}) {
+  const from = checkedSince(since);
+  requireThat(expectStatus === undefined || expectWork && workStatuses.includes(expectStatus), '--expect-status requires --expect-work and a valid work status');
+  requireThat(expectGate === undefined || expectWork && gateStatuses.includes(expectGate), '--expect-gate requires --expect-work and a valid gate status');
+  requireThat(expectEffect === undefined || expectWork && effectStatuses.includes(expectEffect), '--expect-effect requires --expect-work and a valid effect status');
+  requireThat(expectMinWorks === undefined || /^\d+$/.test(String(expectMinWorks)) && Number.isSafeInteger(Number(expectMinWorks)),
+    '--expect-min-works must be a non-negative integer');
+  const snapshot = await readProbe(baseUrl, fetcher, healthPath);
+  const { works: records, ...ledger } = readLedger(stateDir, from, expectWork ?? null);
+  const works = records.map(({ worktree_path, ...work }) => work);
+  const failures = [];
+  const check = (condition, name) => { if (!condition) failures.push(name); };
+  if (expectWork) check(works.some(work => work.work_id === expectWork), 'work');
+  if (expectStatus) check(works.some(work => work.status === expectStatus), 'work_status');
+  if (expectGate) check(ledger.gates.some(gate => gate.status === expectGate), 'gate_status');
+  if (expectEffect) check(ledger.effects.some(effect => effect.status === expectEffect), 'effect_status');
+  if (expectDelivery) check(ledger.deliveries.some(delivery => delivery.delivery_id === expectDelivery), 'delivery');
+  if (expectMinWorks !== undefined) check(works.length >= Number(expectMinWorks), 'work_count');
+  if (strict || expectNoRunnerCrash) check(!ledger.frictions.some(item => item.kind === 'herdr_dead'), 'runner_crash');
+  if (strict) {
+    check(snapshot.ok && snapshot.ready, 'health');
+    check(ledger.gates.every(gate => gate.channel_id === gate.work_channel_id), 'gate_channel');
+  }
+  return redact({ since: from || null, snapshot, works, ...ledger, reconciliation: { passed: failures.length === 0, failures } });
+}
+
+function evidenceMarkdown(title, result) {
+  const json = JSON.stringify(redact(result), null, 2);
+  return `## ${title}\n\n${json.split('\n').map(line => `    ${line}`).join('\n')}`;
+}
+
+export const auditMarkdown = result => evidenceMarkdown('Control plane audit', result);
+export const observeMarkdown = result => evidenceMarkdown('Control plane observation', result);
 
 export async function cleanup({ apply = false, target = 'origin/main', repoRoot, exec = command, removalScript = safeRemove } = {}) {
   requireThat(target === 'origin/main' || target === 'main', 'cleanup target must be origin/main or main');
@@ -1262,13 +882,12 @@ const commands = { preflight, isolated, 'live-review': liveReview, 'live-consult
 const targetFlags = { 'target-repo': 'value', 'target-ref': 'value' };
 const liveFlags = { workflow: 'value', timeout: 'value', model: 'value', ...targetFlags };
 const healthFlags = { 'base-url': 'value', label: 'value', 'repo-root': 'value', 'deploy-root': 'value', 'stdout-log': 'value', 'stderr-log': 'value' };
-const repeatableFlags = new Set(['expect-action', 'expect-approval']);
 const flags = {
   preflight: { workflow: 'value', offline: true, ...targetFlags }, isolated: { workflow: 'value', 'repo-root': 'value', model: 'value', timeout: 'value' },
   'live-review': liveFlags, 'live-consult': liveFlags, 'live-exec': liveFlags, 'live-issue-create': liveFlags,
-  health: healthFlags, audit: { 'base-url': 'value', markdown: true }, rollout: { ...healthFlags, apply: true, rollback: true, 'allow-stopped': true, sha: 'value', 'expected-sha': 'value', 'verify-typecheck': true, release: 'value', retain: 'value' },
-  observe: { since: 'value', 'base-url': 'value', 'expect-action': 'value', 'expect-min-tx': 'value', 'expect-source-message': 'value',
-    'expect-approval': 'value', 'expect-created-issue': true, 'expect-presentation': true, 'expect-no-drift': true,
+  health: healthFlags, audit: { 'base-url': 'value', 'state-dir': 'value' }, rollout: { ...healthFlags, apply: true, rollback: true, 'allow-stopped': true, sha: 'value', 'expected-sha': 'value', 'verify-typecheck': true, release: 'value', retain: 'value' },
+  observe: { since: 'value', 'base-url': 'value', 'state-dir': 'value', 'expect-work': 'value', 'expect-status': 'value',
+    'expect-min-works': 'value', 'expect-gate': 'value', 'expect-effect': 'value', 'expect-delivery': 'value',
     'expect-no-runner-crash': true, strict: true },
   cleanup: { apply: true, check: true, target: 'value', 'repo-root': 'value' },
 };
@@ -1282,15 +901,13 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
       const flag = args[i];
       const key = flag.slice(2);
       const option = key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-      const repeatable = repeatableFlags.has(key);
       requireThat(flag.startsWith('--') && (key === 'markdown' || Object.hasOwn(flags[name], key)) &&
-        (repeatable || !Object.hasOwn(opts, option)), 'unknown or duplicate option');
+        !Object.hasOwn(opts, option), 'unknown or duplicate option');
       if (key === 'markdown' || flags[name][key] === true) opts[option] = true;
       else {
         const value = args[++i];
         requireThat(value && !value.startsWith('--'), `missing value for --${key}`);
-        if (repeatable) opts[option] = [...(opts[option] ?? []), value];
-        else opts[option] = value;
+        opts[option] = value;
       }
     }
     requireThat(!(opts.apply && opts.check), '--apply and --check are mutually exclusive');

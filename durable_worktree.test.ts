@@ -6,7 +6,7 @@ import { basename, delimiter, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { buildReadOnlyWorkspaceSeatbeltCommand, gitWorktrees, resolveWorkspaceReadPath } from "./durable_worktree.ts";
-import type { Workflow } from "./event_router.ts";
+import type { Workflow } from "./durable_v2_types.ts";
 
 const id = "0123456789abcdef".repeat(4);
 const branch = "durable/0123456789ab";
@@ -583,35 +583,6 @@ test("cleanup preserves a ref checked out elsewhere or advanced during removal",
   git(repoRoot, "update-ref", "refs/heads/preserve", newTip);
   assert.deepEqual(await f.provider.cleanup(f.workflow, id, workspace), unexpectedRef);
   assert.equal(git(repoRoot, "rev-parse", "preserve"), newTip);
-});
-
-test("runner strips inherited Git routing and commit identity while passing the Pi GitHub profile", (t) => {
-  const directory = scratch(t, tmpdir());
-  const piBin = join(directory, "fake-pi");
-  const handoff = join(directory, "launch.json");
-  const launcher = fileURLToPath(new URL("./durable_runner_child.ts", import.meta.url));
-  const poison = {
-    ...poisonedGitRouting(join(directory, "unrelated")),
-    GIT_AUTHOR_NAME: "Stale Author",
-    GIT_AUTHOR_EMAIL: "stale-author@example.test",
-    GIT_AUTHOR_DATE: "2001-01-01T00:00:00Z",
-    GIT_COMMITTER_NAME: "Stale Committer",
-    GIT_COMMITTER_EMAIL: "stale-committer@example.test",
-    GIT_COMMITTER_DATE: "2002-01-01T00:00:00Z",
-  };
-  writeFileSync(piBin, `#!${process.execPath}
-const leaked = ${JSON.stringify(Object.keys(poison))}.filter(k => Object.hasOwn(process.env, k));
-console.log(JSON.stringify({ leaked, profile: process.env.PI_GH_IDENTITY }));
-`, { mode: 0o700 });
-  writeFileSync(handoff, JSON.stringify({ token: "fake", callbackUrl: "http://127.0.0.1:1", heartbeatSeconds: 60,
-    transactionId: id, sessionId: "session", generation: 1, role: "execution", directory, piSession: "fixture-session",
-    workspace: directory, resume: false, skill: join(directory, "missing-skill.md"), repoRoot: directory,
-    ghProfile: "local-agent", secretNames: [], piBin, input: {},
-  }), { mode: 0o600 });
-  const result = execFileSync(process.execPath, [launcher, handoff], { cwd: directory, encoding: "utf8",
-    env: { ...poison, PI_GH_IDENTITY: "stale-profile" },
-  });
-  assert.deepEqual(JSON.parse(result), { leaked: [], profile: "local-agent" });
 });
 
 test("resolveWorkspaceReadPath allows inside files and rejects traversal, sibling prefixes, and external symlinks", t => {
