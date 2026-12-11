@@ -2,7 +2,8 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "repository", "repoRoot", "discordChannel", "approval", "serviceIdentity", "routing"],
+  "required": ["version", "repository", "repoRoot", "approval", "serviceIdentity", "routing"],
+  "oneOf": [{"required": ["discordChannel"]}, {"required": ["discordChannels"]}],
   "$defs": {
     "text": {"type": "string", "minLength": 1},
     "routeV2": {"enum": ["notice", "agent"]},
@@ -13,7 +14,22 @@
     "repository": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
     "repoRoot": {"type": "string", "pattern": "^/"},
     "baseBranch": {"$ref": "#/$defs/text"},
-    "discordChannel": {"$ref": "#/$defs/text"},
+    "discordChannel": {"$ref": "#/$defs/text", "deprecated": true},
+    "discordChannels": {
+      "type": "array",
+      "contains": {"required": ["role"], "properties": {"role": {"const": "primary"}}},
+      "maxContains": 1,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["alias", "role"],
+        "properties": {
+          "alias": {"$ref": "#/$defs/text"},
+          "role": {"enum": ["primary", "topic"]},
+          "triggerMode": {"enum": ["all_authorized", "mention_only"]},
+          "dailyCutoffHourLocal": {"type": "integer", "minimum": 0, "maximum": 23},
+          "allowCrossRepoRead": {"type": "boolean"}
+        }
+      }
+    },
     "approval": {
       "type": "object",
       "additionalProperties": false,

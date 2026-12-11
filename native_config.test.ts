@@ -78,6 +78,7 @@ test("discovers the built-in layer plus instance-local overrides by directory co
   f.writeJson(join(f.instanceDir, "control-plane.local.json"), {
     objectReconcileSeconds: 600,
     transaction: { leaseSeconds: 90, heartbeatSeconds: 20 },
+    channels: { project: { triggerMode: "mention_only", dailyCutoffHourLocal: 0 } },
     discordPresentation: { hourlyThreads: { enabled: true } },
   });
   f.writeJson(join(f.instanceDir, "workflows", "beta.json"), f.workflow("owner/beta", f.betaRoot, "other"));
@@ -96,7 +97,11 @@ test("discovers the built-in layer plus instance-local overrides by directory co
   assert.equal(transaction.heartbeatSeconds, 20);
   assert.equal(transaction.dispatchTimeoutSeconds, 120);
   assert.equal(config.global.discordPresentation.timezone, "Asia/Shanghai");
-  assert.equal(config.global.discordPresentation.hourlyThreads.enabled, true);
+  assert.equal(Object.hasOwn(config.global.discordPresentation, "hourlyThreads"), false);
+  assert.deepEqual(config.channelBindings.get(projectChannel), {
+    kind: "repo", channelId: projectChannel, alias: "project", repo: "owner/alpha", role: "primary",
+    approverGroup: "maintainers", triggerMode: "mention_only", dailyCutoffHourLocal: 0, allowCrossRepoRead: true,
+  });
   assert.deepEqual([...config.v2Workflows.keys()].sort(), ["owner/alpha", "owner/beta"]);
   assert.equal(config.v2Workflows.get("owner/alpha")?.repoRoot, realpathSync.native(f.alphaRoot));
   assert.equal(config.v2Workflows.get("owner/beta")?.repoRoot, realpathSync.native(f.betaRoot));
@@ -105,6 +110,30 @@ test("discovers the built-in layer plus instance-local overrides by directory co
     join(canonicalBuiltinDir, "workflows", "alpha.json"),
     join(canonicalInstanceDir, "workflows", "beta.json"),
   ]);
+});
+
+test("rejects invalid channel options and unknown operations groups", context => {
+  const f = fixture(context);
+  const load = () => readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir });
+  const file = f.localDir("control-plane.local.json");
+  for (const [options, expected] of [
+    [{ dailyCutoffHourLocal: -1 }, /dailyCutoffHourLocal/], [{ dailyCutoffHourLocal: 24 }, /dailyCutoffHourLocal/],
+    [{ dailyCutoffHourLocal: 4.5 }, /dailyCutoffHourLocal/], [{ triggerMode: "always" }, /triggerMode/],
+    [{ allowCrossRepoRead: "false" }, /allowCrossRepoRead/],
+  ] as const) {
+    f.writeJson(file, { channels: { project: options } });
+    assert.throws(load, expected);
+  }
+  rmSync(file);
+  const writeOps = (opsChannels: object) => f.writeJson(f.instancePath, { ...f.instance, discord: { ...f.instance.discord, opsChannels } });
+  writeOps({ absent: { operatorGroup: "maintainers" } });
+  assert.throws(load, /未登记的 Discord 频道/);
+  writeOps({ other: { operatorGroup: "absent" } });
+  assert.throws(load, /未登记的运维组/);
+  writeOps({ other: { operatorGroup: "maintainers", triggerMode: "mention_only", dailyCutoffHourLocal: 23 } });
+  assert.deepEqual(load().channelBindings.get(otherChannel), {
+    kind: "ops", channelId: otherChannel, alias: "other", operatorGroup: "maintainers", triggerMode: "mention_only", dailyCutoffHourLocal: 23,
+  });
 });
 
 test("keeps a discovered instance identical when the code directory is relocated", context => {

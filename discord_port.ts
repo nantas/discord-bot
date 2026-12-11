@@ -2,6 +2,8 @@ import { Client, Events, MessageFlags, Routes, type APIMessage, type ButtonInter
   type RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import { assertDiscordNonce, splitDiscordReply } from "./discord_reply.ts";
 import type { ControlDiscordPort, ControlPlane } from "./control_plane.ts";
+import type { PolicyProvider } from "./policy_provider.ts";
+import { redactOutbound } from "./text_redact.ts";
 
 /** Guild slash commands; each maps to `ControlPlane.command(name, "<option values>")`. */
 export const slashCommands = [
@@ -54,12 +56,11 @@ async function replyText(interaction: Pick<ChatInputCommandInteraction, "reply" 
   for (const part of rest) await interaction.followUp({ content: part });
 }
 
-/**
- * Routes Discord input to the control plane. A message counts as addressed when it mentions the bot
- * or starts with a `/name` or `!name` command, and only inside configured channels.
- */
-export function listenDiscord(client: Client, deps: { guildId: string; shutdown: AbortController; controlPlane: ControlPlane;
-  channelIds: () => ReadonlySet<string>; deploy?: DeployInteractions; onError: (error: unknown) => void }): () => Promise<unknown> {
+/** Routes Discord input using the live binding and admission policy. */
+export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guildId: string; shutdown: AbortController;
+  controlPlane: Pick<ControlPlane, "handleMessage" | "command" | "onButton">;
+  policy: Pick<PolicyProvider, "resolveChannelBinding" | "isAuthorizedInChannel">;
+  deploy?: DeployInteractions; onError: (error: unknown) => void }): () => Promise<unknown> {
   const running = new Set<Promise<void>>();
   const track = (task: Promise<unknown>) => {
     const tracked = task.then(() => undefined, deps.onError).finally(() => { running.delete(tracked); });
@@ -67,18 +68,28 @@ export function listenDiscord(client: Client, deps: { guildId: string; shutdown:
   };
   const names = new Set(slashCommands.map(command => command.name));
   client.on(Events.MessageCreate, message => {
-    if (deps.shutdown.signal.aborted || !message.inGuild() || message.guildId !== deps.guildId || message.author.bot || !deps.channelIds().has(message.channelId)) return;
+    if (deps.shutdown.signal.aborted || !message.inGuild() || message.guildId !== deps.guildId || message.author.bot) return;
+    const { channelId } = message;
+    const userId = message.author.id;
+    const binding = deps.policy.resolveChannelBinding(channelId);
+    if (!binding) return;
     const botId = client.user?.id;
-    if (!botId) return;
-    const text = message.content.replace(new RegExp(`^<@!?${botId}>[\\t\\n]*`), "").trim();
-    if (!message.mentions.users.has(botId) && !/^[/!][a-z_]+(?:[\t\n\s]|$)/.test(text)) return;
-    track(deps.controlPlane.handleMessage({ channelId: message.channelId, userId: message.author.id, messageId: message.id, text, bot: false }));
+    const content = message.content.trim();
+    const prefix = /^<@!?(\d+)>/.exec(content);
+    const prefixed = !!botId && prefix?.[1] === botId;
+    const text = prefixed ? content.slice(prefix![0].length).trimStart() : content;
+    if (!text) return;
+    const addressed = prefixed || (!!botId && message.mentions.users.has(botId));
+    const command = /^[/!][a-z_]+(?:[ \t\n]|$)/.test(text);
+    if (!addressed && !command && (binding.triggerMode !== "all_authorized" || !deps.policy.isAuthorizedInChannel(userId, channelId))) return;
+    track(deps.controlPlane.handleMessage({ channelId, userId, messageId: message.id, text, bot: false }));
   });
   client.on(Events.InteractionCreate, interaction => {
-    if (deps.shutdown.signal.aborted || !interaction.inGuild()) return;
+    if (deps.shutdown.signal.aborted || !interaction.inGuild() || interaction.guildId !== deps.guildId
+      || !interaction.channelId || !deps.policy.resolveChannelBinding(interaction.channelId)) return;
     const failed = () => deps.onError(new Error("discord_interaction_failed"));
     if (interaction.isChatInputCommand() && interaction.commandName === deployCommand.name) {
-      void (deps.deploy ? deps.deploy.slash(interaction) : interaction.reply({ content: "此实例未启用部署命令。", flags: MessageFlags.Ephemeral })).catch(failed);
+      track((deps.deploy ? deps.deploy.slash(interaction) : interaction.reply({ content: redactOutbound("此实例未启用部署命令。"), flags: MessageFlags.Ephemeral })).catch(failed));
     } else if (interaction.isChatInputCommand() && names.has(interaction.commandName)) {
       const args = interaction.options.data.flatMap(option => option.value === undefined ? [] : [String(option.value)]).join(" ");
       track(deps.controlPlane.command(interaction.commandName, args, { channelId: interaction.channelId, userId: interaction.user.id })

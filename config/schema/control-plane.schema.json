@@ -12,25 +12,20 @@
   },
   "properties": {
     "version": {"const": 1},
-    "bucketSeconds": {"const": 3600, "deprecated": true, "description": "Retired with the legacy Bucket runtime. Accepted so existing configs keep loading; never read."},
-    "bucketSchedule": {
-      "type": "object", "additionalProperties": false, "required": ["timezone", "boundaries"],
-      "properties": {
-        "timezone": {"type": "string", "minLength": 1},
-        "boundaries": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 0, "maximum": 23}}
-      },
-      "deprecated": true,
-      "description": "Retired with the legacy Bucket runtime. Accepted so existing configs keep loading; never read."
-    },
     "channels": {
       "type": "object",
       "additionalProperties": {
         "type": "object", "additionalProperties": false,
-        "properties": {"directChat": {"type": "boolean", "default": false}}
+        "properties": {
+          "triggerMode": {"enum": ["all_authorized", "mention_only"]},
+          "dailyCutoffHourLocal": {"type": "integer", "minimum": 0, "maximum": 23},
+          "allowCrossRepoRead": {"type": "boolean"},
+          "directChat": {"type": "boolean", "deprecated": true, "description": "Legacy field. Use triggerMode to select how messages are admitted."}
+        }
       }
     },
     "discordPresentation": {
-      "type": "object", "additionalProperties": false, "required": ["mode", "timezone", "hourlyThreads"],
+      "type": "object", "additionalProperties": false, "required": ["mode", "timezone"],
       "properties": {
         "mode": {"enum": ["daily", "channel"], "default": "channel", "description": "Workflow broadcasts go to the main channel. daily is a deprecated alias for channel."},
         "timezone": {"type": "string", "minLength": 1},
@@ -39,10 +34,6 @@
           "type": "array", "uniqueItems": true, "default": [],
           "items": {"type": "string", "minLength": 1, "pattern": "^(?:[1-9][0-9]*|(?![0-9]+$)[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}(?:\\[bot\\])?)(?![\\s\\S])"},
           "description": "Additional GitHub logins or positive integer user IDs excluded from PR activity broadcasts, issue comment notices, and automatic issue_comment agent routing."
-        },
-        "hourlyThreads": {
-          "type": "object", "additionalProperties": false, "required": ["enabled"],
-          "properties": {"enabled": {"type": "boolean", "default": false}}
         }
       }
     },

@@ -6,6 +6,13 @@ import { redactOutbound } from "./text_redact.ts";
 
 export type RepoSource = "workflow" | "registry" | "workflow+registry";
 
+export type ChannelTriggerMode = "all_authorized" | "mention_only";
+
+export type ChannelBindingPolicy =
+  | { kind: "ops"; channelId: string; alias: string; operatorGroup: string; triggerMode: ChannelTriggerMode; dailyCutoffHourLocal: number }
+  | { kind: "repo"; channelId: string; alias: string; repo: string; role: "primary" | "topic"; approverGroup: string;
+      triggerMode: ChannelTriggerMode; dailyCutoffHourLocal: number; allowCrossRepoRead: boolean };
+
 /** One dispatchable repository: its trusted checkout, optional Discord binding and approval group. */
 export interface RepoPolicy {
   /** Lowercase `owner/repo`, or the registry id when the remote cannot be derived. */
@@ -36,8 +43,8 @@ export interface ControlPolicy {
   repos: ReadonlyMap<string, RepoPolicy>;
   workflows: readonly (WorkflowV2 & { configRevision: string })[];
   legacyWorkflows: ReadonlyMap<string, Workflow>;
-  /** Discord channel id to the repositories bound to it. */
-  channels: ReadonlyMap<string, readonly string[]>;
+  /** One binding per Discord channel id. */
+  channels: ReadonlyMap<string, Readonly<ChannelBindingPolicy>>;
   approverGroups: ReadonlyMap<string, ApproverGroupPolicy>;
   relay: { baseUrl: string; consumerId: string };
   github: ReadonlyMap<string, { ghProfile: string }>;
@@ -162,15 +169,44 @@ export class PolicyProvider {
     return isApprover(this.current().approverGroups, "githubUserIds", githubUserId, group);
   }
 
-  /** A hint selects its repository when it is unbound or bound to this channel; without one the channel must be unambiguous. */
-  resolveRepoForChannel(channelId: string, repoHint?: string): RepoPolicy | undefined {
-    const { repos, channels } = this.current();
-    if (repoHint) {
-      const repo = repos.get(repoHint.trim().toLowerCase());
-      return repo && (repo.channelId === null || repo.channelId === channelId) ? repo : undefined;
+  resolveChannelBinding(channelId: string): ChannelBindingPolicy | undefined {
+    return this.current().channels.get(channelId);
+  }
+
+  resolvePrimaryChannelForRepo(repo: string): Extract<ChannelBindingPolicy, { kind: "repo" }> | undefined {
+    const id = this.current().repos.get(repo.toLowerCase())?.channelId;
+    const binding = id ? this.resolveChannelBinding(id) : undefined;
+    return binding?.kind === "repo" && binding.role === "primary" ? binding : undefined;
+  }
+
+  isAuthorizedInChannel(userId: string, channelId: string): boolean {
+    const binding = this.resolveChannelBinding(channelId);
+    return !!binding && this.isDiscordApprover(userId, binding.kind === "ops" ? binding.operatorGroup : binding.approverGroup);
+  }
+
+  canReadRepoInChannel(userId: string, channelId: string, targetRepo: string): boolean {
+    const { channels, repos, approverGroups } = this.current();
+    const binding = channels.get(channelId);
+    const target = repos.get(targetRepo.toLowerCase());
+    if (!binding || !target || (binding.kind === "repo" && !binding.allowCrossRepoRead && binding.repo !== target.repository)) return false;
+    if (target.approverGroup !== null && isApprover(approverGroups, "discordUserIds", userId, target.approverGroup)) return true;
+    for (const channel of channels.values()) {
+      if (channel.kind === "ops" && isApprover(approverGroups, "discordUserIds", userId, channel.operatorGroup)) return true;
     }
-    const bound = channels.get(channelId) ?? [];
-    return bound.length === 1 ? repos.get(bound[0]!) : undefined;
+    return false;
+  }
+
+  canWriteRepoInChannel(userId: string, channelId: string, targetRepo: string): boolean {
+    const binding = this.resolveChannelBinding(channelId);
+    return binding?.kind === "repo" && binding.repo === targetRepo.toLowerCase()
+      && this.isDiscordApprover(userId, binding.approverGroup);
+  }
+
+  /** Resolves the repository owned by a primary or topic channel. */
+  resolveRepoForChannel(channelId: string, repoHint?: string): RepoPolicy | undefined {
+    const binding = this.resolveChannelBinding(channelId);
+    if (binding?.kind !== "repo" || (repoHint && binding.repo !== repoHint.trim().toLowerCase())) return undefined;
+    return this.current().repos.get(binding.repo);
   }
 
   knownSecrets(): readonly string[] {
@@ -221,11 +257,6 @@ function buildPolicy({ config, discovered, options, registryPath, secrets, loade
       serviceIdentity: null, routing: null, configRevision: null, source: "registry", registryId: entry.id,
     });
   }
-  const channels = new Map<string, string[]>();
-  for (const repo of repos.values()) {
-    if (repo.channelId === null) continue;
-    channels.set(repo.channelId, [...(channels.get(repo.channelId) ?? []), repo.repository].sort());
-  }
   const policy: ControlPolicy = {
     loadedAt,
     instancePath: options.instancePath,
@@ -235,7 +266,7 @@ function buildPolicy({ config, discovered, options, registryPath, secrets, loade
     repos: freezeMap(repos),
     workflows: freeze([...(config.v2Workflows?.values() ?? [])]),
     legacyWorkflows: freezeMap(config.workflows),
-    channels: freezeMap([...channels].map(([id, list]) => [id, [...list]] as [string, readonly string[]])),
+    channels: freezeMap(config.channelBindings),
     approverGroups: freezeMap(Object.entries(instance.approverGroups).map(([name, group]) => [name, { ...group, discordUserIds: [...group.discordUserIds],
       githubUserIds: [...group.githubUserIds] }] as [string, ApproverGroupPolicy])),
     relay: freeze({ baseUrl: instance.relay.baseUrl, consumerId: instance.relay.consumerId }),

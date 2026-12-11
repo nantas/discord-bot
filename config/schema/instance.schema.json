@@ -63,6 +63,17 @@
       "properties": {
         "guildId": {"$ref": "#/$defs/id"},
         "channelIds": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/id"}},
+        "opsChannels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object", "additionalProperties": false, "required": ["operatorGroup"],
+            "properties": {
+              "operatorGroup": {"$ref": "#/$defs/text"},
+              "triggerMode": {"enum": ["all_authorized", "mention_only"]},
+              "dailyCutoffHourLocal": {"type": "integer", "minimum": 0, "maximum": 23}
+            }
+          }
+        },
         "secretRef": {"$ref": "#/$defs/secretRef"}
       }
     },
