@@ -11,7 +11,7 @@
 
 ## 派发与跟进
 
-- `dispatch_work_step` 按当前频道继续默认租约。`currentChannelLeaseWorkId` 为 `null` 时可在当前仓库频道创建租约。其他频道的未结租约（`inCurrentChannel: false`）不会阻止在当前频道派发。目标写清要做的事、范围和验收条件。当前频道已有未结租约时，如需另开工作，先用 `/close` 或使用另一个话题频道。
+- `dispatch_work_step` 按当前频道继续默认租约。用未指定仓库筛选的 `inspect_fleet` 判断当前频道能否创建租约。若 `currentChannelLeaseBlockedByOtherRepo` 为 `true`，请告知操作者当前频道换绑前的租约需要由有权限的人员关闭，关闭后才能派发。其余情况下，当前仓库频道的 `currentChannelLeaseWorkId` 为 `null` 时可创建租约。其他频道的未结租约（`inCurrentChannel: false`）不会阻止在当前频道派发。目标写清要做的事、范围和验收条件。当前频道已有未结租约时，如需另开工作，先用 `/close` 或使用另一个话题频道。
 - `close_work_lease` 根据明确请求结束租约，支持 `done`、`stopped` 和 `handed_off`。移交人工时保留现场。
 - 清楚且在权限范围内的派发直接执行，回执只报工作 ID、步骤和派发状态。工作结果和确认卡会直接发到频道，避免重复播报。范围含糊或涉及共享分支、部署、凭据时，先请操作者明确。
 - 等待确认时由人点击卡片或用 `/gate` 决定。你可以解释背景，审批由操作者完成。

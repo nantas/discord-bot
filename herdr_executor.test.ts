@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { ControlStore } from "./control_store.ts";
 import { HerdrExecutor, buildHerdrPiCommand, gitWorktreePort, herdrTerminalName, parseStepReceipt, parseWorkReceipt, renderTask, validateReceiptGate, worktreeBranch, type WorktreePort } from "./herdr_executor.ts";
@@ -737,6 +737,15 @@ test("buildHerdrPiCommand prioritizes the absolute Pi directory and accepts an e
     "/custom/pi/bin/pi", "--session", "/fixture/session.jsonl"]);
 });
 
+test("buildHerdrPiCommand excludes relative PATH directories", () => {
+  const command = buildHerdrPiCommand("./pi", "/fixture/session.jsonl", "/opt/node/bin/node", {
+    envPath: ":/usr/bin:.:tools::/usr/bin:", homeDir: "relative-home",
+  });
+  assert.deepEqual(command, ["/usr/bin/env",
+    "PATH=/opt/node/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/usr/local/bin:/bin:/usr/sbin:/sbin",
+    "./pi", "--session", "/fixture/session.jsonl"]);
+});
+
 test("buildHerdrPiCommand uses the process PATH and home directory by default", () => {
   const previousPath = process.env.PATH;
   process.env.PATH = "/fixture/inherited/bin";
@@ -767,8 +776,66 @@ test("step 2 continues an idle_warm lease on its live Pi terminal after status d
   assert.equal(h.store.getWorkStep(leaseId, 2)?.deliveryState, "sent");
 });
 
+test("a warm pending step still accepts done when polling resumes after a restart", async context => {
+  const h = await harness(context);
+  const work = await completeFirstStep(h);
+  const terminal = h.herdr.terminals.get(work.herdrAddress!)!;
+  terminal.status = "working";
+  assert.equal((await dispatch(h, "Implement the second change")).outcome, "pending");
+  assert.equal(h.herdr.sent.length, 1);
+  const restarted = new HerdrExecutor(h.deps);
+  terminal.status = "done";
+  await restarted.pollActive();
+  await restarted.pollActive();
+  assert.equal(h.store.getWorkStep(leaseId, 2)?.deliveryState, "sent");
+  assert.deepEqual(h.herdr.sent.map(({ address }) => address), [work.herdrAddress, work.herdrAddress]);
+  assert.equal(h.herdr.runs().length, 1);
+});
+
+for (const mode of ["legacy start", "fresh step 1", "cold-wake step 3"] as const) {
+  test(`${mode} waits for idle when a newly launched Pi reports done`, async context => {
+    const h = await harness(context);
+    if (mode === "cold-wake step 3") {
+      await completeFirstStep(h);
+      assert.equal((await dispatch(h, "Second change")).outcome, "sent");
+      h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 2, status: "completed", summary: "Step 2 complete" });
+      assert.equal((await h.executor.inspectOne(leaseId)).state, "idle_warm");
+      h.clock.now += idleTtlMs;
+      await h.executor.reapIdleLeases();
+      assert.equal(h.store.getWork(leaseId)?.status, "hibernated");
+    } else {
+      h.createWork(leaseId);
+    }
+    const stepSeq = mode === "cold-wake step 3" ? 3 : 1;
+    const sendsBefore = h.herdr.sent.length;
+    const runsBefore = h.herdr.runs().length;
+    h.herdr.state.runStatus = "done";
+    const result = mode === "legacy start" ? await h.executor.start(leaseId) : await dispatch(h, "Next change");
+    assert.equal(result.outcome, "pending");
+    const restarted = new HerdrExecutor(h.deps);
+    await restarted.pollActive();
+    assert.equal(h.herdr.sent.length, sendsBefore);
+    if (mode !== "legacy start") assert.equal(h.store.getWorkStep(leaseId, stepSeq)?.deliveryState, "pending");
+    h.herdr.terminals.get(result.address)!.status = "idle";
+    await restarted.pollActive();
+    await restarted.pollActive();
+    assert.equal(h.herdr.sent.length, sendsBefore + 1);
+    assert.equal(h.herdr.sent.at(-1)?.address, result.address);
+    assert.equal(h.herdr.runs().length, runsBefore + 1);
+    if (mode !== "legacy start") assert.equal(h.store.getWorkStep(leaseId, stepSeq)?.deliveryState, "sent");
+  });
+}
+
 function assertPiCommand(args: string[], sessionPath: string) {
-  assert.deepEqual(args.slice(args.indexOf("--") + 1), buildHerdrPiCommand("pi", sessionPath));
+  const separator = args.indexOf("--");
+  assert.ok(separator >= 0);
+  const [env, path, ...piArgs] = args.slice(separator + 1);
+  assert.equal(env, "/usr/bin/env");
+  assert.ok(path?.startsWith("PATH="));
+  const dirs = path.slice("PATH=".length).split(":");
+  assert.equal(dirs[0], dirname(process.execPath));
+  assert.ok(dirs.every(isAbsolute));
+  assert.deepEqual(piArgs, ["pi", "--session", sessionPath]);
 }
 
 test("step launch injects Node PATH and waits until the local Pi inventory reports idle", async context => {
@@ -1177,8 +1244,17 @@ test("pre-runPi crash with valid repo recovers by launching Pi and delivering st
   h.createWork(leaseId);
   h.store.updateWork(leaseId, { worktreePath, taskPath, sessionPath, receiptPath });
   h.store.createWorkStep({ workId: leaseId, stepSeq: 1, intent: "step one", contextPath, receiptPath });
+  h.herdr.state.runStatus = "done";
   const inspected = await h.executor.inspectOne(leaseId);
   assert.equal(inspected.state, "running");
+  assert.equal(h.herdr.sent.length, 0);
+  assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "pending");
+  const restarted = new HerdrExecutor(h.deps);
+  await restarted.pollActive();
+  assert.equal(h.herdr.sent.length, 0);
+  h.herdr.terminals.get("t1")!.status = "idle";
+  await restarted.pollActive();
+  await restarted.pollActive();
   assert.equal(h.herdr.runs().length, 1);
   assert.equal(h.herdr.sent.length, 1);
   assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "sent");

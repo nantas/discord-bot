@@ -278,12 +278,12 @@ export { herdrTerminalName } from "./herdr_inventory.ts";
 export function buildHerdrPiCommand(piBin: string, sessionPath: string, execPath = process.execPath,
   options?: { envPath?: string; homeDir?: string }): string[] {
   const homeDir = options?.homeDir ?? homedir();
-  const inheritedDirs = (options?.envPath ?? process.env.PATH ?? "").split(":").filter(Boolean);
+  const inheritedDirs = (options?.envPath ?? process.env.PATH ?? "").split(":");
   const dirs = [dirname(execPath)];
-  if (piBin.includes("/")) dirs.push(dirname(piBin));
+  if (isAbsolute(piBin)) dirs.push(dirname(piBin));
   if (homeDir) dirs.push(join(homeDir, ".pi", "agent", "bin"), join(homeDir, ".local", "bin"));
   dirs.push("/opt/homebrew/bin", "/opt/homebrew/sbin", ...inheritedDirs, "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin");
-  const path = [...new Set(dirs)].join(":");
+  const path = [...new Set(dirs.filter(isAbsolute))].join(":");
   return ["/usr/bin/env", `PATH=${path}`, piBin, "--session", sessionPath];
 }
 
@@ -332,6 +332,7 @@ interface LaunchMeta { sendState: "pending" | "unknown" | "sent" }
 const launchKey = (workId: string) => `launch:${workId}`;
 interface LeaseCloseMeta { disposition: CloseWorkDisposition; worktreeRemoved?: boolean }
 const leaseCloseKey = (workId: string) => `lease_close:${workId}`;
+const stepReadyKey = (workId: string, stepSeq: number) => `step_ready:${workId}:${stepSeq}`;
 
 /** Reads the last assistant message of a Pi session transcript. Diagnostic only; never a completion signal. */
 export function readLatestAssistantText(sessionPath: string): string | null {
@@ -396,7 +397,7 @@ export class HerdrExecutor {
     return terminal;
   }
 
-  private async waitForPiIdle(work: WorkRecord, address: LocalTerminalAddress): Promise<LocalTerminal | undefined> {
+  private async waitForPiIdle(work: WorkRecord, address: LocalTerminalAddress, allowDone = false): Promise<LocalTerminal | undefined> {
     const timeoutMs = this.deps.readyTimeoutMs ?? 15_000;
     const deadline = this.now() + timeoutMs;
     const pollMs = Math.max(1, this.deps.readyPollMs ?? 100);
@@ -410,7 +411,7 @@ export class HerdrExecutor {
         if (typeof terminal !== "string" && terminal.address === address) {
           const status = await Promise.race([this.terminalStatus(work, terminal), timeout]);
           if (!status) return;
-          if (status.state === "finished" || this.now() <= deadline && this.hasTerminalCwd(work, status) && isPiIdleTerminal(status)) return status;
+          if (status.state === "finished" || this.now() <= deadline && this.hasTerminalCwd(work, status) && isPiIdleTerminal(status, { allowDone })) return status;
         }
         const remaining = deadline - this.now();
         if (remaining <= 0) return;
@@ -466,6 +467,7 @@ export class HerdrExecutor {
         this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, stepSeq,
           kind: "step_failed", payload: { summary: safeSummary, reason } });
         this.store.clearRuntimeMeta(`step_send:${workId}:${stepSeq}`);
+        this.store.clearRuntimeMeta(stepReadyKey(workId, stepSeq));
       }
       this.store.supersedeOpenGates(workId);
       this.store.recordFriction({ kind: friction.kind, workId, repo: work.repo, summary: friction.summary, details: friction.details ?? {} });
@@ -769,6 +771,8 @@ export class HerdrExecutor {
     const repo = this.deps.policy.current().repos.get(work.repo);
     if (!repo) return wakeFailure("unknown_repository");
     const stepSeq = work.currentStepSeq + 1;
+    // The completed turn signal belongs to this existing terminal. Replacement terminals must report idle.
+    const warmAddress = !coldWake && work.consumedStepSeq > 0 && bound !== "absent" ? bound.address : undefined;
     const intent = redactOutbound(input.intentRedacted, this.secrets());
     let step: WorkStepRecord;
     try {
@@ -791,6 +795,7 @@ export class HerdrExecutor {
         baseBranch: repo.baseBranch, taskPath, receiptPath, contextPath, stepSeq }));
       step = this.store.atomic(() => {
         const created = this.store.createWorkStep({ workId, stepSeq, intent, contextPath, receiptPath });
+        if (warmAddress) this.store.setRuntimeMeta(stepReadyKey(workId, stepSeq), warmAddress);
         this.store.updateWork(workId, { taskPath, receiptPath, sessionPath, worktreePath, branchName: branch,
           herdrAddress: bound === "absent" ? null : bound.address });
         if (pending) {
@@ -811,7 +816,7 @@ export class HerdrExecutor {
       return { outcome: "unknown", reason: "inventory_unavailable" };
     }
     const current = this.store.getWork(workId)!;
-    const terminal = await this.waitForPiIdle(current, address);
+    const terminal = await this.waitForPiIdle(current, address, warmAddress === address);
     if (!terminal) return { outcome: "pending", workId, stepSeq, address, reason: "pi_not_ready" };
     if (terminal.state === "finished") {
       await this.markDead(current, terminal);
@@ -841,6 +846,7 @@ export class HerdrExecutor {
     this.store.atomic(() => {
       this.store.markWorkStepSent(work.workId, step.stepSeq);
       this.store.clearRuntimeMeta(key);
+      this.store.clearRuntimeMeta(stepReadyKey(work.workId, step.stepSeq));
     });
     return true;
   }
@@ -1016,6 +1022,7 @@ export class HerdrExecutor {
       const updated = this.store.transitionWork(workId, status, { summary, ...(reason ? { errorReason: reason } : {}) }).work;
       this.store.supersedeOpenGates(workId);
       this.store.clearRuntimeMeta(`step_send:${workId}:${stepSeq}`);
+      this.store.clearRuntimeMeta(stepReadyKey(workId, stepSeq));
       if (status === "blocked") {
         const gate = this.openReceiptGate(work, receipt.gate, summary?.slice(0, 1_500) ?? null, `step:${stepSeq}`);
         this.store.appendHandoffEvent({ channelId, repo, workId, stepSeq, kind: "gate_opened",
@@ -1098,7 +1105,10 @@ export class HerdrExecutor {
       return { state: "unknown", workId };
     }
     work = this.bindTerminal(work, terminal);
-    if (step?.deliveryState === "pending" && isPiIdleTerminal(terminal)) await this.deliverStep(work, step, terminal);
+    if (step?.deliveryState === "pending") {
+      const allowDone = this.store.getRuntimeMeta(stepReadyKey(workId, step.stepSeq)) === terminal.address;
+      if (isPiIdleTerminal(terminal, { allowDone })) await this.deliverStep(work, step, terminal);
+    }
     if (work.status === "idle_warm") return { state: "idle_warm", work };
     return { state: "running", work, address: terminal.address, herdrStatus: terminal.status ?? null };
   }
@@ -1234,6 +1244,7 @@ export class HerdrExecutor {
       return { state: "unknown", workId };
     }
     try {
+      this.store.clearRuntimeMeta(stepReadyKey(workId, step.stepSeq));
       const address = await this.runPi(work, worktreePath, work.sessionPath);
       const current = this.store.getWork(workId)!;
       const ready = await this.waitForPiIdle(current, address);
@@ -1375,6 +1386,7 @@ export class HerdrExecutor {
       this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
         payload: { status: "handed_off", herdr: "preserved", worktreeStatus: null } });
       this.store.clearRuntimeMeta(leaseCloseKey(workId));
+      this.store.clearRuntimeMeta(stepReadyKey(workId, work.currentStepSeq));
       return this.store.getWork(workId)!;
     });
   }
@@ -1444,6 +1456,7 @@ export class HerdrExecutor {
       this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
         payload: { status: disposition, herdr, worktreeStatus: worktree?.status ?? null } });
       this.store.clearRuntimeMeta(closeKey);
+      this.store.clearRuntimeMeta(stepReadyKey(workId, work.currentStepSeq));
       return this.store.getWork(workId)!;
     });
     await this.notify({ workId, status: disposition, summary: updated.summary, reason: disposition === "done" ? "closed" : "stopped" });

@@ -177,10 +177,14 @@ export class ControlPlane {
     const visible = (candidate: string | null | undefined) => (!repo || candidate === repo) && canSee(candidate);
     const works = this.store.listWorks({ limit: actor ? -1 : 30 }).filter(work => visible(work.repo)).slice(0, 30);
     const binding = actor && this.deps.policy.resolveChannelBinding(actor.channelId);
+    const channelLease = actor ? this.store.findUnsettledChannelLease(actor.channelId) : undefined;
     const channelContext = actor ? {
       currentChannel: binding ? { channelId: actor.channelId, alias: binding.alias, kind: binding.kind,
         role: binding.kind === "repo" ? binding.role : "ops", repo: binding.kind === "repo" ? binding.repo : null } : { channelId: actor.channelId },
-      currentChannelLeaseWorkId: this.store.findUnsettledChannelLease(actor.channelId)?.workId ?? null,
+      currentChannelLeaseWorkId: binding?.kind === "repo" && channelLease?.repo === binding.repo && visible(channelLease.repo)
+        ? channelLease.workId : null,
+      ...(binding?.kind === "repo" && channelLease && channelLease.repo !== binding.repo
+        ? { currentChannelLeaseBlockedByOtherRepo: true } : {}),
     } : {};
     const inventory: LocalInventoryResult = await this.safe(() => listLocalHerdrInventory(this.deps.hcExec), "unknown") as LocalInventoryResult;
     const view = redactObject({

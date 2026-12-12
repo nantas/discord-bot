@@ -688,7 +688,35 @@ test("bucket substring search isolates Chinese prompt and reply matches by repo,
   assert.deepEqual(control.searchBucketHistory({ ...input, scope: "repo" }).map(m => m.discordMessageId), ["reply", "prompt"]);
 });
 
-test("bucket substring search matches literal LIKE metacharacters", async context => {
+for (const currentRepo of ["demo/a", null]) {
+  test(`channel bucket search applies its repo boundary before the limit (${currentRepo ?? "ops"})`, context => {
+    const { control } = store(context);
+    const channelId = "rebound";
+    for (const [repo, bucketDate, discordMessageId, prompt] of [
+      ["demo/b", "2026-12-10", "old", "历史检索 旧仓独有词"],
+      [currentRepo, "2026-12-11", "current", "同仓历史检索记录"],
+    ] as const) {
+      const { bucketId } = control.ensureActiveBucket({ channelId, repo, bucketDate }).bucket;
+      control.recordBucketTurn({ bucketId, channelId, repo, discordMessageId, actorId: "u1", prompt });
+    }
+    const input = { channelId, repo: currentRepo?.toUpperCase() ?? null, scope: "channel" as const, limit: 1 };
+    assert.deepEqual(control.searchBucketHistory({ ...input, query: "历史检索" }).map(m => m.discordMessageId), ["current"]);
+    assert.deepEqual(control.searchBucketHistory({ ...input, query: "同仓" }).map(m => m.discordMessageId), ["current"]);
+    assert.deepEqual(control.searchBucketHistory({ ...input, query: "仓独有" }), []);
+    assert.deepEqual(control.searchBucketHistory({ ...input, limit: 2 }).map(m => m.discordMessageId), ["current"]);
+  });
+}
+
+test("bucket substring lookup folds ASCII even with case-sensitive LIKE enabled", context => {
+  const { control } = store(context);
+  const scope = { channelId: "ch-topic", repo: "demo/a", scope: "channel" as const };
+  const { bucketId } = control.ensureActiveBucket({ ...scope, bucketDate: "2026-12-11" }).bucket;
+  control.recordBucketTurn({ ...scope, bucketId, discordMessageId: "mixed", actorId: "u1", prompt: "验证标签V135_ALPHA_READONLY" });
+  control.db.exec("PRAGMA case_sensitive_like = ON");
+  assert.deepEqual(control.searchBucketHistory({ ...scope, query: "V135_ALPHA_READONLY" }).map(m => m.discordMessageId), ["mixed"]);
+});
+
+test("bucket substring search matches percent, underscore and backslash literally", async context => {
   const { control } = store(context);
   const scope = { channelId: "ch-a-main", repo: "owner/repo-a", scope: "channel" as const };
   const { bucketId } = control.ensureActiveBucket({ ...scope, bucketDate: "2026-12-11" }).bucket;

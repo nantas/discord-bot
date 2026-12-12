@@ -1306,13 +1306,16 @@ export class ControlStore {
     const clauses: string[] = [];
     const args: (string | number)[] = [];
 
+    const repo = this.normalizeRepo(input.repo);
+    if (repo === null && (input.scope === "repo" || input.repo !== null)) return [];
     if (input.scope === "channel") {
       clauses.push("t.channel_id = ?");
       args.push(input.channelId);
+    }
+    if (repo === null) {
+      clauses.push("b.repo IS NULL");
     } else {
-      const repo = this.normalizeRepo(input.repo);
-      if (repo === null) return [];
-      clauses.push("t.repo IS NOT NULL AND t.repo = ?");
+      clauses.push("b.repo = ?");
       args.push(repo);
     }
 
@@ -1335,12 +1338,10 @@ export class ControlStore {
       rows = this.db.prepare(`${select} WHERE ${scope} ORDER BY t.turn_seq DESC LIMIT ?`).all(...args, limit);
     }
 
-    // SQLite LIKE treats NUL as the end of its pattern.
     if (query && !query.includes("\u0000") && rows.length < limit) {
-      const pattern = `%${query.replace(/[\\%_]/g, "\\$&")}%`;
       const matches = this.db.prepare(`${select}
-        WHERE ${scope} AND (lower(t.prompt_redacted) LIKE ? ESCAPE '\\' OR lower(coalesce(t.reply_redacted, '')) LIKE ? ESCAPE '\\')
-        ORDER BY t.turn_seq DESC LIMIT ?`).all(...args, pattern, pattern, limit);
+        WHERE ${scope} AND (instr(lower(t.prompt_redacted), lower(?)) > 0 OR instr(lower(coalesce(t.reply_redacted, '')), lower(?)) > 0)
+        ORDER BY t.turn_seq DESC LIMIT ?`).all(...args, query, query, limit);
       const rankedTurns = new Set(rows.map(row => row.turn_seq));
       for (const match of matches) {
         if (rankedTurns.has(match.turn_seq)) continue;
