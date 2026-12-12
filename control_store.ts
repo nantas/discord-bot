@@ -1168,7 +1168,7 @@ export class ControlStore {
     if (filter.status !== undefined) { clauses.push("status = ?"); args.push(filter.status); }
     args.push(filter.limit ?? 100);
     const rows = this.db.prepare(`SELECT * FROM channel_buckets ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
-      ORDER BY bucket_date DESC, opened_at DESC, bucket_id DESC LIMIT ?`).all(...args) as Record<string, unknown>[];
+      ORDER BY bucket_date DESC, opened_at DESC, rowid DESC LIMIT ?`).all(...args) as Record<string, unknown>[];
     return rows.map(row => this.rowToBucket(row));
   }
 
@@ -1186,9 +1186,10 @@ export class ControlStore {
     return this.atomic(() => {
       const repo = this.normalizeRepo(input.repo);
       const existing = this.getActiveBucket(input.channelId);
-      if (existing && input.bucketDate <= existing.bucketDate) {
+      if (existing && existing.repo === repo && input.bucketDate <= existing.bucketDate) {
         return { bucket: existing, rolledOver: false };
       }
+      const effectiveDate = existing && input.bucketDate < existing.bucketDate ? existing.bucketDate : input.bucketDate;
       const secrets = this.knownSecrets();
       const now = this.timestamp();
       let prevBucketId: string | null = null;
@@ -1211,18 +1212,24 @@ export class ControlStore {
         }
         this.db.prepare("UPDATE channel_buckets SET status = 'closed', closing_summary = ?, closed_at = ? WHERE bucket_id = ? AND status = 'active'")
           .run(closingSummary, now, existing.bucketId);
-        prevBucketId = existing.bucketId;
+        if (existing.repo === repo) prevBucketId = existing.bucketId;
+        else carryoverSummary = null;
         closedBucket = this.getBucket(existing.bucketId)!;
       } else {
-        const latestClosed = this.db.prepare("SELECT bucket_id FROM channel_buckets WHERE channel_id = ? ORDER BY bucket_date DESC, opened_at DESC LIMIT 1")
-          .get(input.channelId) as { bucket_id: string } | undefined;
+        const latestClosed = this.db.prepare(`SELECT bucket_id FROM channel_buckets
+          WHERE channel_id = ? AND repo IS ? AND status = 'closed'
+          ORDER BY bucket_date DESC, opened_at DESC, rowid DESC LIMIT 1`)
+          .get(input.channelId, repo) as { bucket_id: string } | undefined;
         prevBucketId = latestClosed?.bucket_id ?? null;
       }
 
-      const bucketId = `bkt_${input.channelId}_${input.bucketDate}`;
+      const baseId = `bkt_${input.channelId}_${effectiveDate}`;
+      const bucketExists = this.db.prepare("SELECT 1 FROM channel_buckets WHERE bucket_id = ?");
+      let bucketId = baseId;
+      for (let revision = 2; bucketExists.get(bucketId); revision++) bucketId = `${baseId}_r${revision}`;
       this.db.prepare(`INSERT INTO channel_buckets (bucket_id, channel_id, repo, bucket_date, status, prev_bucket_id, carryover_summary, last_turn_seq, opened_at)
         VALUES (?, ?, ?, ?, 'active', ?, ?, 0, ?)`)
-        .run(bucketId, input.channelId, repo, input.bucketDate, prevBucketId, carryoverSummary, now);
+        .run(bucketId, input.channelId, repo, effectiveDate, prevBucketId, carryoverSummary, now);
       return { bucket: this.getBucket(bucketId)!, rolledOver: Boolean(closedBucket), closedBucket };
     });
   }

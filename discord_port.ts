@@ -1,7 +1,7 @@
 import { Client, Events, MessageFlags, Routes, type APIMessage, type ButtonInteraction, type ChatInputCommandInteraction,
   type RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import { assertDiscordNonce, splitDiscordReply } from "./discord_reply.ts";
-import type { ControlDiscordPort, ControlPlane } from "./control_plane.ts";
+import { channelBindingTenant, type ControlDiscordPort, type ControlPlane } from "./control_plane.ts";
 import type { PolicyProvider } from "./policy_provider.ts";
 import { redactOutbound } from "./text_redact.ts";
 
@@ -53,10 +53,21 @@ export function createDiscordPort(client: Pick<Client, "rest">, shutdown: AbortC
   };
 }
 
-async function replyText(interaction: Pick<ChatInputCommandInteraction, "reply" | "followUp">, text: string) {
+const changedBindingNotice = "频道绑定或操作权限已变更。";
+
+async function replyText(interaction: ChatInputCommandInteraction, text: string, stillCurrent: () => boolean) {
+  if (!text || !stillCurrent()) {
+    if (interaction.deferred) await interaction.editReply({ content: changedBindingNotice });
+    else await interaction.reply({ content: changedBindingNotice, flags: MessageFlags.Ephemeral });
+    return;
+  }
   const [head, ...rest] = splitDiscordReply(text);
-  await interaction.reply({ content: head ?? "" });
-  for (const part of rest) await interaction.followUp({ content: part });
+  if (interaction.deferred) await interaction.editReply({ content: head ?? "" });
+  else await interaction.reply({ content: head ?? "" });
+  for (const part of rest) {
+    if (!stillCurrent()) break;
+    await interaction.followUp({ content: part });
+  }
 }
 
 /** Routes Discord input using the live binding and admission policy. */
@@ -88,18 +99,28 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
     track(deps.controlPlane.handleMessage({ channelId, userId, messageId: message.id, text, bot: false }));
   });
   client.on(Events.InteractionCreate, interaction => {
-    if (deps.shutdown.signal.aborted || !interaction.inGuild() || interaction.guildId !== deps.guildId
-      || !interaction.channelId || !deps.policy.resolveChannelBinding(interaction.channelId)) return;
+    if (deps.shutdown.signal.aborted || !interaction.inGuild() || interaction.guildId !== deps.guildId || !interaction.channelId) return;
+    const channelId = interaction.channelId;
+    const tenant = channelBindingTenant(deps.policy.resolveChannelBinding(channelId));
+    if (tenant === undefined) return;
+    const userId = interaction.user.id;
+    const authorized = deps.policy.isAuthorizedInChannel(userId, channelId);
+    const stillCurrent = () => channelBindingTenant(deps.policy.resolveChannelBinding(channelId)) === tenant
+      && (!authorized || deps.policy.isAuthorizedInChannel(userId, channelId));
     const failed = () => deps.onError(new Error("discord_interaction_failed"));
     if (interaction.isChatInputCommand() && interaction.commandName === deployCommand.name) {
       track((deps.deploy ? deps.deploy.slash(interaction) : interaction.reply({ content: redactOutbound("此实例未启用部署命令。"), flags: MessageFlags.Ephemeral })).catch(failed));
     } else if (interaction.isChatInputCommand() && names.has(interaction.commandName)) {
       const args = interaction.options.data.flatMap(option => option.value === undefined ? [] : [String(option.value)]).join(" ");
-      track(deps.controlPlane.command(interaction.commandName, args, { channelId: interaction.channelId, userId: interaction.user.id })
-        .then(answer => replyText(interaction, answer)).catch(failed));
+      const canReply = interaction.commandName === "reload" ? () => true : stillCurrent;
+      track(deps.controlPlane.command(interaction.commandName, args, { channelId, userId })
+        .then(answer => replyText(interaction, answer, canReply)).catch(failed));
     } else if (interaction.isButton() && interaction.customId.startsWith("cpg:")) {
-      track(deps.controlPlane.onButton({ customId: interaction.customId, userId: interaction.user.id, channelId: interaction.channelId })
-        .then(answer => answer ? interaction.reply({ content: answer, flags: MessageFlags.Ephemeral }) : undefined).catch(failed));
+      track(deps.controlPlane.onButton({ customId: interaction.customId, userId, channelId })
+        .then(answer => {
+          if (!stillCurrent()) return interaction.reply({ content: changedBindingNotice, flags: MessageFlags.Ephemeral });
+          return answer ? interaction.reply({ content: answer, flags: MessageFlags.Ephemeral }) : undefined;
+        }).catch(failed));
     } else if (interaction.isButton() && deps.deploy && (interaction.customId.startsWith("self-deploy:") || interaction.customId.startsWith("hg:"))) {
       track(deps.deploy.button(interaction).catch(failed));
     }

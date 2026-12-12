@@ -11,6 +11,7 @@ export interface AskBucketInput {
   channelId: string;
   bucketId?: string;
   bucketDate: string;
+  repo?: string | null;
   requestId: string;
   text: string;
   requesterId: string;
@@ -21,7 +22,9 @@ export interface AskBucketInput {
 
 export interface SyncBucketInput {
   channelId: string;
+  bucketId?: string;
   bucketDate: string;
+  repo?: string | null;
   carryoverSummary?: string | null;
   activeLeasesSummary?: string | null;
   signal?: AbortSignal;
@@ -37,7 +40,7 @@ export interface ConversationPort {
   turnOf(conversationId: ConversationId): ConversationTurn | undefined;
   askBucket(input: AskBucketInput): Promise<string | null>;
   syncBucketHandoffs(input: SyncBucketInput): Promise<number>;
-  askTriage(channelId: string, requestId: string, text: string, signal: AbortSignal): Promise<string | null>;
+  askTriage(channelId: string, requestId: string, text: string, signal: AbortSignal, bucketId?: string): Promise<string | null>;
   close(): Promise<void>;
 }
 
@@ -80,20 +83,62 @@ const BucketSyncDoc = defineDocFamily<{ conversationId: ConversationId | null; s
   initial: () => ({ conversationId: null, syncedHandoffSeq: 0, seeded: false }), checkpointWhen: () => true,
 });
 
-const ChannelWatermarkDoc = defineDocFamily<{ syncedHandoffSeq: number; activeBucketDate: string | null }, null>({
+const GitHubDeliveryDoc = defineDocFamily<{ admitted: boolean }, null>({
+  kind: "control-plane.github-delivery", version: 1, scope: "session", family: true,
+  initial: () => ({ admitted: false }), checkpointWhen: () => true,
+});
+
+const ChannelWatermarkDoc = defineDocFamily<{
+  syncedHandoffSeq: number; activeBucketDate: string | null; activeBucketRevision?: number;
+}, null>({
   kind: "control-plane.channel-watermark", version: 1, scope: "session", family: true,
   initial: () => ({ syncedHandoffSeq: 0, activeBucketDate: null }), checkpointWhen: () => true,
 });
 
-const bucketScopePattern = /^bucket:(.+):(\d{4}-\d{2}-\d{2})$/;
+const bucketScopePattern = /^bucket:([\s\S]+):(\d{4}-\d{2}-\d{2})(?::(?:r(\d+)|id[A-Za-z0-9_-]*))?$/;
+type BucketPosition = { date: string; revision: number };
 
-/**
- * Recovers each channel's newest bucket date from the bucket documents earlier builds already persisted. Older builds
- * kept no active date on the channel watermark, so without this read the first retried bucket would look current and
- * take the active bucket's events.
- */
-function readPersistedActiveBucketDates(statePath: string): Map<string, string> {
-  const activeDates = new Map<string, string>();
+function isLaterBucket(bucket: BucketPosition, date: string | null | undefined, revision = 1): boolean {
+  return !date || bucket.date > date || (bucket.date === date && bucket.revision > revision);
+}
+
+function bucketScope(input: SyncBucketInput) {
+  const { channelId, bucketDate: date, bucketId } = input;
+  const baseScope = `bucket:${channelId}:${date}`;
+  const baseId = `bkt_${channelId}_${date}`;
+  if (bucketId === undefined || bucketId === baseId) return { scope: baseScope, date, revision: 1 };
+  const suffix = bucketId.startsWith(`${baseId}_`) ? bucketId.slice(baseId.length + 1) : "";
+  if (/^r[1-9]\d*$/.test(suffix)) return { scope: `${baseScope}:${suffix}`, date, revision: Number(suffix.slice(1)) };
+  return { scope: `${baseScope}:id${Buffer.from(bucketId).toString("base64url")}`, date, revision: 1 };
+}
+
+export function readHandoffPayload(event: HandoffEventRecord): { bucketId?: unknown; targetRepo?: unknown; deliveryId?: unknown; deployGateId?: unknown } | undefined {
+  try {
+    const payload: unknown = JSON.parse(event.payloadRedacted);
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) return payload;
+  } catch { /* Older handoffs can have plain-text payloads. */ }
+}
+
+type ReadBucket = (bucketId: string) => { channelId: string; repo: string | null } | undefined;
+
+function admitsHandoff(input: SyncBucketInput, event: HandoffEventRecord, payload: ReturnType<typeof readHandoffPayload>, readBucket?: ReadBucket): boolean {
+  if (input.repo === undefined) return true;
+  if (event.kind === "late_github_event") {
+    if (payload?.targetRepo !== undefined) return payload.targetRepo === input.repo;
+    if (typeof payload?.bucketId === "string") {
+      const origin = readBucket?.(payload.bucketId);
+      if (origin?.channelId === input.channelId) return origin.repo === input.repo;
+    }
+    if (input.repo !== null) return event.repo === input.repo;
+    return payload?.bucketId === (input.bucketId ?? `bkt_${input.channelId}_${input.bucketDate}`);
+  }
+  if (event.repo === null || event.repo === input.repo) return true;
+  return input.repo === null && event.kind === "gate_opened" && typeof payload?.deployGateId === "string" && payload.deployGateId.length > 0;
+}
+
+/** Recover the active position from existing bucket documents when the channel watermark lacks it. */
+function readPersistedActiveBucketDates(statePath: string): Map<string, BucketPosition> {
+  const activeDates = new Map<string, BucketPosition>();
   if (statePath === ":memory:" || !existsSync(statePath)) return activeDates;
   const source = new DatabaseSync(statePath, { readOnly: true });
   try {
@@ -103,8 +148,9 @@ function readPersistedActiveBucketDates(statePath: string): Map<string, string> 
       const match = bucketScopePattern.exec(String(row.key_value));
       if (!match) continue;
       const channelId = match[1]!;
-      const bucketDate = match[2]!;
-      if (bucketDate > (activeDates.get(channelId) ?? "")) activeDates.set(channelId, bucketDate);
+      const bucket = { date: match[2]!, revision: Number(match[3] ?? 1) };
+      const active = activeDates.get(channelId);
+      if (isLaterBucket(bucket, active?.date, active?.revision)) activeDates.set(channelId, bucket);
     }
   } finally { source.close(); }
   return activeDates;
@@ -174,13 +220,14 @@ export async function prepareDurableSqliteUpgrade(statePath: string, options: { 
  * `tools` is read once at open. Tool handlers read live policy on each call.
  */
 export async function openConversationMemory({ statePath, models, model, instructions, tools,
-  readHandoffEvents = () => [], now = Date.now }: {
+  readHandoffEvents = () => [], readBucket, now = Date.now }: {
   statePath: string; models: Models; model: ModelRef; instructions: string; tools: () => readonly ToolRegistration[];
   readHandoffEvents?: (channelId: string, afterSeq: number) => readonly HandoffEventRecord[];
+  readBucket?: ReadBucket;
   now?: () => number;
 }): Promise<ConversationPort> {
   await prepareDurableSqliteUpgrade(statePath);
-  // A persisted bucket document is the surviving proof of which date was active before this process started.
+  // A persisted bucket document records which date and revision were active before this process started.
   const persistedActiveDates = readPersistedActiveBucketDates(statePath);
   const storage = await openNodeSqliteStorage(statePath);
   // The database holds operator conversation text: keep it as private as the state directory.
@@ -219,19 +266,18 @@ export async function openConversationMemory({ statePath, models, model, instruc
   }
 
   async function syncBucket(input: SyncBucketInput, context: Context) {
-    const { channelId, bucketDate, signal } = input;
-    const scope = `bucket:${channelId}:${bucketDate}`;
+    const { channelId, signal } = input;
+    const bucket = bucketScope(input);
+    const { scope, date, revision } = bucket;
     const conversationId = await root.commit(async tx => {
       const sync = await tx.doc(BucketSyncDoc, scope, null);
       const channel = await tx.doc(ChannelWatermarkDoc, channelId, null);
-      const persistedFloor = persistedActiveDates.get(channelId) ?? null;
-      const currentActive = channel.activeBucketDate ?? null;
-      const baselineActive = currentActive === null ? persistedFloor
-        : persistedFloor === null ? currentActive
-        : persistedFloor > currentActive ? persistedFloor : currentActive;
-      const nextActive = baselineActive === null || bucketDate > baselineActive ? bucketDate : baselineActive;
-      if (channel.activeBucketDate !== nextActive) channel.activeBucketDate = nextActive;
-      if (persistedFloor === null || nextActive > persistedFloor) persistedActiveDates.set(channelId, nextActive);
+      const persistedFloor = persistedActiveDates.get(channelId);
+      const candidate = persistedFloor && isLaterBucket(persistedFloor, date, revision) ? persistedFloor : bucket;
+      if (isLaterBucket(candidate, channel.activeBucketDate, channel.activeBucketRevision)) {
+        channel.activeBucketDate = candidate.date;
+        channel.activeBucketRevision = candidate.revision;
+      }
       if (sync.conversationId === null) {
         const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
         await configure(tx, created.id, configuration());
@@ -256,10 +302,10 @@ export async function openConversationMemory({ statePath, models, model, instruc
         }
         sync.seeded = true;
       }
-      const activeDate = channel.activeBucketDate ?? null;
       return {
         afterSeq: Math.max(sync.syncedHandoffSeq, channel.syncedHandoffSeq),
-        stale: activeDate !== null && bucketDate < activeDate,
+        stale: !!channel.activeBucketDate && isLaterBucket({ date: channel.activeBucketDate,
+          revision: channel.activeBucketRevision ?? 1 }, date, revision),
       };
     }, context);
     if (stale) return { target, synced: 0 };
@@ -277,15 +323,23 @@ export async function openConversationMemory({ statePath, models, model, instruc
         const outcome = await target.commit(async tx => {
           const sync = await tx.doc(BucketSyncDoc, scope, null);
           const channel = await tx.doc(ChannelWatermarkDoc, channelId, null);
-          const activeDate = channel.activeBucketDate ?? null;
-          if (activeDate !== null && bucketDate < activeDate) return "stale" as const;
+          if (channel.activeBucketDate && isLaterBucket({ date: channel.activeBucketDate,
+            revision: channel.activeBucketRevision ?? 1 }, date, revision)) return "stale" as const;
           const floor = Math.max(sync.syncedHandoffSeq, channel.syncedHandoffSeq);
           if (event.handoffSeq <= floor) return "skipped" as const;
+          const payload = event.kind === "late_github_event" || event.kind === "gate_opened" ? readHandoffPayload(event) : undefined;
+          const eligible = admitsHandoff(input, event, payload, readBucket);
+          const delivery = eligible && event.kind === "late_github_event" && typeof payload?.deliveryId === "string" && payload.deliveryId
+            ? await tx.doc(GitHubDeliveryDoc, JSON.stringify([scope, payload.deliveryId]), null) : undefined;
+          const admit = eligible && !delivery?.admitted;
           // Pi Durable requires all document reads before the transaction's sole admission.
-          await target.admit(tx, { type: "write", entry: writeEntry(formatHandoffEventForMemory(event)) });
-          sync.syncedHandoffSeq = Math.max(sync.syncedHandoffSeq, event.handoffSeq);
-          channel.syncedHandoffSeq = Math.max(channel.syncedHandoffSeq, event.handoffSeq);
-          return "committed" as const;
+          if (admit) {
+            await target.admit(tx, { type: "write", entry: writeEntry(formatHandoffEventForMemory(event)) });
+            if (delivery) delivery.admitted = true;
+          }
+          sync.syncedHandoffSeq = event.handoffSeq;
+          channel.syncedHandoffSeq = event.handoffSeq;
+          return admit ? "committed" as const : "skipped" as const;
         }, context);
         if (outcome === "stale") return { target, synced };
         if (outcome === "committed") synced++;
@@ -335,8 +389,8 @@ export async function openConversationMemory({ statePath, models, model, instruc
       const { synced } = await syncBucket(input, context);
       return synced;
     }),
-    askTriage: (channelId, requestId, text, signal) => {
-      const scope = `triage:${channelId}`;
+    askTriage: (channelId, requestId, text, signal, bucketId) => {
+      const scope = bucketId === undefined ? `triage:${channelId}` : `triage-bucket:${bucketId}`;
       return serialize(scope, signal, async context => {
         const id = await root.commit(async tx => {
           const session = await tx.doc(ChannelConversation, scope, null);

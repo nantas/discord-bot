@@ -59,6 +59,7 @@ async function fixture(context: TestContext) {
   const answers: string[] = [];
   const errors: unknown[] = [];
   const shutdown = new AbortController();
+  let beforeStop: (() => Promise<void>) | undefined;
   const controlPlane = new ControlPlane({ policy, store, shutdown,
     discord: { async send(_channel, text) { answers.push(text); return "message"; } },
     memory: () => ({ turnOf: () => undefined, async askBucket({ channelId, text }) {
@@ -70,6 +71,7 @@ async function fixture(context: TestContext) {
     }, async syncBucketHandoffs() { return 0; }, async askTriage() { return null; }, async close() {} }),
     executor: { async stop(workId, disposition) {
       stops.push({ workId, disposition });
+      await beforeStop?.();
       return { outcome: "committed_terminal", work: store.transitionWork(workId, disposition).work, herdr: "absent", worktree: null };
     } } as ControlPlaneDeps["executor"], hcExec: async () => "{}", health: () => ({}),
   });
@@ -87,13 +89,22 @@ async function fixture(context: TestContext) {
       mentions: { users: new Set(options.mention ? [botId] : []) },
     });
   };
-  const interaction = (channelId: string, commandName?: string, option?: { name: string; value: string }) => client.emit(Events.InteractionCreate, {
-    inGuild: () => true, guildId, channelId, user: { id: owner }, commandName, customId: "cpg:test:0", options: { data: option ? [option] : [] },
+  const interaction = (channelId: string, commandName?: string, option?: { name: string; value: string }, deferred = false) => client.emit(Events.InteractionCreate, {
+    inGuild: () => true, guildId, channelId, user: { id: owner }, commandName, deferred, customId: "cpg:test:0", options: { data: option ? [option] : [] },
     isChatInputCommand: () => commandName !== undefined, isButton: () => commandName === undefined,
-    reply: async ({ content }: { content: string }) => { answers.push(content); },
+    reply: async ({ content }: { content: string }) => {
+      if (deferred) throw new Error("already deferred");
+      answers.push(content);
+    },
+    editReply: async ({ content }: { content: string }) => {
+      assert.ok(deferred);
+      answers.push(content);
+    },
   });
   const invalidate = () => write(workflowPath, { ...workflow, discordChannels: [{ alias: "project", role: "topic" }] });
-  return { policy, store, calls, chats, stops, answers, errors, wait, message, interaction, setMode, invalidate };
+  return { policy, store, calls, chats, stops, answers, errors, wait, message, interaction, setMode, invalidate,
+    onStop: (callback: typeof beforeStop) => { beforeStop = callback; },
+    rebind: () => write(workflowPath, { ...workflow, repository: "owner/rebound", discordChannel: "project" }) };
 }
 
 test("Discord admits only bound-channel authorized chatter and honors explicit inputs", async context => {
@@ -147,6 +158,29 @@ test("Discord routes the /buckets query and /close mode", async context => {
   assert.deepEqual(f.stops, [{ workId: "w_handoff", disposition: "handed_off" }, { workId: "w_close", disposition: "done" }]);
   assert.deepEqual(f.errors, []);
 });
+
+for (const deferred of [false, true]) {
+  test(`Discord slash replies cannot disclose an old tenant's outcome after rebind (${deferred ? "deferred" : "inline"})`, async context => {
+    const f = await fixture(context);
+    const work = f.store.createWork({ workId: "w_old_slash", repo: "owner/project", channelId: repoChannel, objective: "Fixture" });
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    f.onStop(async () => { started.resolve(); await release.promise; });
+    f.interaction(repoChannel, "close", undefined, deferred);
+    await started.promise;
+    f.rebind();
+    try {
+      assert.equal((await f.policy.reload()).ok, true);
+      assert.equal(f.policy.resolvePrimaryChannelForRepo("owner/rebound")?.channelId, repoChannel);
+    } finally {
+      release.resolve();
+      await f.wait();
+    }
+    assert.deepEqual(f.answers, ["频道绑定或操作权限已变更。"]);
+    assert.equal(f.store.getWork(work.workId)?.status, "done");
+    assert.deepEqual(f.errors, []);
+  });
+}
 
 test("Discord follows text and slash reloads and keeps the last valid binding after failure", async context => {
   const f = await fixture(context);

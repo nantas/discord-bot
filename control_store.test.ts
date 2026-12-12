@@ -590,6 +590,63 @@ test("computeBucketDate 04:00 cutoff, ensureActiveBucket rollover, redaction, an
   assert.equal(rollover.bucket.status, "active");
 });
 
+test("same-day rebinding archives each tenant and isolates bucket lineage", context => {
+  const { control, db } = store(context);
+  const channelId = "ch-rebind";
+  const bucketDate = "2026-12-11";
+  const repoA = "owner/repo-a";
+  const first = control.ensureActiveBucket({ channelId, repo: repoA, bucketDate }).bucket;
+  let previous = first;
+  for (const [repo, suffix, date] of [
+    [null, "_r2", bucketDate],
+    ["owner/repo-b", "_r3", "2026-12-10"],
+    [repoA, "_r4", bucketDate],
+  ] as const) {
+    const summary = `Closed ${previous.bucketId}`;
+    const result = control.ensureActiveBucket({ channelId, repo, bucketDate: date,
+      closingSummaryBuilder: bucket => ({ closingSummary: `Closed ${bucket.bucketId}`, carryoverSummary: "Tenant-only handoff" }),
+    });
+    assert.equal(result.rolledOver, true);
+    assert.equal(result.closedBucket?.bucketId, previous.bucketId);
+    assert.equal(result.closedBucket?.status, "closed");
+    assert.equal(result.closedBucket?.closingSummary, summary);
+    assert.ok(result.closedBucket?.closedAt);
+    assert.equal(result.bucket.bucketId, `${first.bucketId}${suffix}`);
+    assert.equal(result.bucket.bucketDate, bucketDate);
+    assert.equal(result.bucket.repo, repo);
+    assert.equal(result.bucket.prevBucketId, null);
+    assert.equal(result.bucket.carryoverSummary, null);
+    assert.deepEqual(control.listChannelBuckets({ channelId, status: "active" }), [result.bucket]);
+    previous = result.bucket;
+  }
+  assert.throws(() => db.prepare(`INSERT INTO channel_buckets (bucket_id, channel_id, repo, bucket_date, status, opened_at)
+    VALUES (?, ?, ?, ?, 'active', '2026-12-11T05:00:00.000Z')`).run("duplicate", channelId, repoA, bucketDate), /UNIQUE/);
+
+  const next = control.ensureActiveBucket({ channelId, repo: repoA, bucketDate: "2026-12-12",
+    closingSummaryBuilder: () => "Same-tenant handoff" }).bucket;
+  assert.equal(next.prevBucketId, previous.bucketId);
+  assert.equal(next.carryoverSummary, "Same-tenant handoff");
+
+  db.prepare("UPDATE channel_buckets SET status = 'closed' WHERE bucket_id = ?").run(next.bucketId);
+  const ops = control.ensureActiveBucket({ channelId, repo: null, bucketDate: "2026-12-12" }).bucket;
+  assert.equal(ops.bucketId, `${next.bucketId}_r2`);
+  assert.equal(ops.prevBucketId, `${first.bucketId}_r2`);
+});
+
+test("bucket list breaks equal timestamps by insertion order across double-digit revisions", context => {
+  const root = mkdtempSync(join(tmpdir(), "control-store-bucket-order-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const control = new ControlStore(root, { now: () => Date.parse("2026-06-03T05:00:00Z") });
+  context.after(() => control.close());
+  const channelId = "ch-many-rebinds";
+  const bucketDate = "2026-06-03";
+  for (let index = 0; index < 10; index++) {
+    control.ensureActiveBucket({ channelId, bucketDate, repo: index % 2 ? null : "fixture/repo" });
+  }
+  assert.deepEqual(control.listChannelBuckets({ channelId, limit: 2 }).map(bucket => bucket.bucketId),
+    [`bkt_${channelId}_${bucketDate}_r10`, `bkt_${channelId}_${bucketDate}_r9`]);
+});
+
 test("channel lease lookup helpers cross buckets and prioritize unsettled branches", context => {
   const { control } = store(context);
   const first = control.ensureActiveBucket({ channelId: "c", repo: "owner/repo", bucketDate: "2026-01-01" }).bucket;
