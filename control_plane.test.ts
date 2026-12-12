@@ -436,6 +436,24 @@ test("fleet inspection hides the previous repo lease after a channel is rebound"
   assert.deepEqual(view.works, []);
 });
 
+test("dispatch in a rebound channel hides the old lease and does not suggest /close", async context => {
+  const f = fixture(context);
+  const topic = { ...actor, channelId: "903" };
+  const prior = { ...repoB, repository: "demo/b", approverGroup: "ops" };
+  f.state.repos.set(prior.repository, prior);
+  const work = f.store.createChannelLease({ workId: "w_rebound_dispatch", repo: prior.repository, channelId: topic.channelId, objective: "Previous repo work" });
+  for (const newLease of [false, true]) {
+    const output = await f.runTool("dispatch_work_step", { intent: "Topic work", new_lease: newLease }, topic);
+    const result = JSON.parse(output);
+    assert.equal(result.ok, false);
+    assert.ok(!output.includes(work.workId));
+    assert.ok(!output.includes(prior.repository));
+    assert.ok(!output.includes("/close"));
+    assert.match(result.error, /具备原仓库权限的操作者关闭旧租约/);
+  }
+  assert.deepEqual(f.calls.steps, []);
+});
+
 test("fleet inspection does not return a stale ops channel lease outside the visible repos", async context => {
   const f = fixture(context);
   f.state.repos.set(repoB.repository, repoB);

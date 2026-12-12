@@ -228,7 +228,10 @@ export class ControlPlane {
     const intentRedacted = redactOutbound(intent.trim(), this.secrets());
     if (!intentRedacted) return this.describe({ ok: false, error: "请提供这一步的目标。" });
     const existing = this.store.findUnsettledChannelLease(channelId);
-    if (existing && (newLease || existing.repo !== binding.repo)) {
+    if (existing && existing.repo !== binding.repo) {
+      return this.describe({ ok: false, error: "当前频道仍有旧绑定仓库的未结租约，无法在此派发。请由具备原仓库权限的操作者关闭旧租约，或使用另一个话题频道。" });
+    }
+    if (existing && newLease) {
       return this.describe({ ok: false, error: "频道已有未结租约。请用 /close 关闭租约，或使用另一个话题频道。", workId: existing.workId });
     }
     const currentTurn = this.activeTurns.get(channelId);

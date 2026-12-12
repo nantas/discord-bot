@@ -792,6 +792,69 @@ test("a warm pending step still accepts done when polling resumes after a restar
   assert.equal(h.herdr.runs().length, 1);
 });
 
+for (const swap of [
+  { timing: "before dispatch", status: "done" },
+  { timing: "before dispatch", status: "working" },
+  { timing: "before dispatch with polling", status: "done" },
+  { timing: "after pending", status: "done" },
+] as const) {
+  test(`step 2 waits for idle after a terminal address change ${swap.timing} (${swap.status})`, async context => {
+    const h = await harness(context);
+    const work = await completeFirstStep(h);
+    assert.equal(work.herdrAddress, "t1");
+    const initial = h.herdr.terminals.get("t1")!;
+    const replacement = { ...initial, address: "t2", status: swap.status };
+    const swapTerminals = () => {
+      h.herdr.terminals.delete("t1");
+      h.herdr.terminals.set("t2", replacement);
+    };
+    let store = h.store;
+    let executor = h.executor;
+    context.after(() => store.close());
+    const reopen = () => {
+      store.close();
+      store = new ControlStore(h.deps.stateDir, { now: () => h.clock.now, knownSecrets: () => h.deps.policy.knownSecrets() });
+      executor = new HerdrExecutor({ ...h.deps, store });
+    };
+    if (swap.timing === "after pending") initial.status = "working";
+    else swapTerminals();
+    if (swap.timing === "before dispatch with polling") {
+      await executor.pollActive();
+      assert.equal(store.getWork(leaseId)?.herdrAddress, "t2");
+      reopen();
+    }
+    const result = await executor.dispatchStep({ workId: leaseId, intentRedacted: "Implement the second change", contextMarkdown: "Second step context" });
+    assert.deepEqual(result, { outcome: "pending", workId: leaseId, stepSeq: 2,
+      address: swap.timing === "after pending" ? "t1" : "t2", reason: "pi_not_ready" });
+    assert.equal(h.herdr.sent.length, 1);
+    if (swap.timing === "after pending") swapTerminals();
+
+    reopen();
+    h.herdr.terminals.get("t2")!.status = "done";
+    await executor.pollActive();
+    assert.equal(store.getWorkStep(leaseId, 2)?.deliveryState, "pending");
+    assert.equal(h.herdr.sent.length, 1);
+
+    h.herdr.terminals.get("t2")!.status = "idle";
+    await executor.pollActive();
+    await executor.pollActive();
+    assert.equal(store.getWorkStep(leaseId, 2)?.deliveryState, "sent");
+    assert.deepEqual(h.herdr.sent.map(({ address }) => address), ["t1", "t2"]);
+    assert.equal(h.herdr.runs().length, 1);
+
+    if (swap.timing === "before dispatch with polling") {
+      writeFileSync(store.getWorkStep(leaseId, 2)!.receiptPath,
+        JSON.stringify({ version: 2, workId: leaseId, stepSeq: 2, status: "completed", summary: "Step 2 complete" }));
+      assert.equal((await executor.inspectOne(leaseId)).state, "idle_warm");
+      h.herdr.terminals.get("t2")!.status = "done";
+      assert.deepEqual(await executor.dispatchStep({ workId: leaseId, intentRedacted: "Third change", contextMarkdown: "Third step context" }),
+        { outcome: "sent", workId: leaseId, stepSeq: 3, address: "t2", launched: false });
+      assert.deepEqual(h.herdr.sent.map(({ address }) => address), ["t1", "t2", "t2"]);
+      assert.equal(h.herdr.runs().length, 1);
+    }
+  });
+}
+
 for (const mode of ["legacy start", "fresh step 1", "cold-wake step 3"] as const) {
   test(`${mode} waits for idle when a newly launched Pi reports done`, async context => {
     const h = await harness(context);
