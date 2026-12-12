@@ -19,7 +19,7 @@
 | 表 | 内容 |
 | --- | --- |
 | `channel_buckets` | 频道自然日桶、状态、前日脱敏摘要和轮转关系，每频道至多一个活跃桶。 |
-| `bucket_turns`、`bucket_turns_fts` | 脱敏回合及同步的 FTS5 索引，检索受频道或仓库边界限制。 |
+| `bucket_turns`、`bucket_turns_fts` | 脱敏回合及 FTS5 索引。检索优先使用 `MATCH` 排序，命中不足 `limit` 时回退到大小写不敏感的字面子串匹配 `instr(lower(...), lower(?)) > 0`，支持中日韩文字及其与 ASCII 的混合子串；频道和仓库边界在 `LIMIT` 前过滤，`ops` 严格限定 `scope: "channel"`、`repo IS NULL`。 |
 | `works` | 租约身份、仓库、频道、工作树、`pi_session_id`、步骤游标与生命周期，包括 `idle_warm` 和 `hibernated`。 |
 | `work_steps` | 分步投递状态及首次消费时固化的脱敏回执和产物。 |
 | `handoff_events` | 单调递增、只追加的单向交接事件。 |
@@ -31,7 +31,7 @@
 
 打开账本时幂等迁移，保留兼容游标与有效工作，依据外键依赖处理旧表并验证外键。EventBus inbox、对象快照、对账队列及安装级冷却也共用该库。[控制与执行协议](control-execution-protocol.md)
 
-`control-plane.sqlite3` 的 `BucketSyncDoc` 保存 `conversationId` 和 `syncedHandoffSeq`。每次对话前按序拉取更高序号的 `handoff_events`，每条事件在独立事务中写入一条对话记录并同时推进水位线。崩溃后从已提交水位线续传，避免丢失与重复；业务账本不反向保存确认列。本地时间 `04:00` 切桶时，新桶继承前日脱敏摘要、未结租约和频道最新水位线。
+`control-plane.sqlite3` 的 `BucketSyncDoc`（`kind = 'control-plane.bucket-sync'`）保存 `conversationId` 和 `syncedHandoffSeq`；`ChannelWatermarkDoc`（`kind = 'control-plane.channel-watermark'`）保存 `syncedHandoffSeq` 和 `activeBucketDate`，保证交接事件单调消费，并防止重试或升级时已关闭的旧桶抢占活跃桶。每次对话前按序拉取更高序号的 `handoff_events`，每条事件在独立事务中写入一条对话记录并同时推进水位线。崩溃后从已提交水位线续传，避免丢失与重复；业务账本不反向保存确认列。本地时间 `04:00` 切桶时，新桶继承前日脱敏摘要、未结租约和频道最新水位线。
 
 ## 阿里云 Webhook 收件箱
 
