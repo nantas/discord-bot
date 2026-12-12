@@ -66,7 +66,7 @@
 
 ## Discord 自部署配置
 
-实例可选的 `selfDeploy` 要求 `operatorGroup`、`repoPath`、`launchAgentLabel` 和 `helperLabel`。`deployRoot`、`allowedChannelAliases`、`stdoutLog`、`stderrLog`、`preRestartTypecheck` 和 `timeoutSec` 可按现场覆盖。`preRestartTypecheck` 默认启用。`repoPath` 使用已经登记的目标仓根，两个 LaunchAgent 标签须分别指向 Bot 和独立 Deployer。合入后自动确认还要求该仓有 Discord 工作流绑定。 [启用与验证](../native-runtime.md#启用-discord-自部署)
+实例可选的 `selfDeploy` 要求 `operatorGroup`、`repoPath`、`launchAgentLabel` 和 `helperLabel`。`deployRoot`、`allowedChannelAliases`、`stdoutLog`、`stderrLog`、`preRestartTypecheck` 和 `timeoutSec` 可按现场覆盖。`preRestartTypecheck` 默认启用。`repoPath` 使用已经登记的目标仓根，两个 LaunchAgent 标签须分别指向 Bot 和独立 Deployer。`/deploy` 及所有 Discord 斜杠命令和按钮交互均要求发起频道已绑定为仓库频道或 `ops` 频道；即使省略 `allowedChannelAliases`，未绑定频道的交互也会被静默忽略。合入后自动确认还要求该仓有 Discord 工作流绑定。 [启用与验证](../native-runtime.md#启用-discord-自部署)
 
 ## JSON Schema 参考
 

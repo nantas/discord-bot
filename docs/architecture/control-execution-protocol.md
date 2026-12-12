@@ -8,14 +8,15 @@
 
 进程内只读工具包括 `inspect_fleet`、`search_past_buckets`、`read_repo_at_ref` 和 `github_ask_tools`。历史检索限定频道或同仓，Git 检视只读取受信仓库基准分支对象。查询状态、Issue、代码及普通事件分流无需工作树或 Herdr 进程。
 
-编码工具 `dispatch_work_step` 默认续接频道唯一未结租约，无租约时创建；已有未结租约时请求新租约须先关闭或移交原租约。`close_work_lease` 支持完成、停止或人工移交。
+编码工具 `dispatch_work_step` 默认续接频道唯一未结租约，无租约时创建；已有未结租约时请求新租约须先关闭或移交原租约。`close_work_lease` 支持完成、停止或人工移交。`inspect_fleet` 提供 `currentChannel`、`currentChannelLeaseWorkId`、冲突时的 `currentChannelLeaseBlockedByOtherRepo` 和 `works[].inCurrentChannel`。频道换绑后若仍有旧仓未结租约，派发会被阻止且不暴露旧租约的 `workId`；须由具备原仓权限的操作者关闭旧租约，或使用其他话题频道。
 
 | 命令 | 行为 |
 | --- | --- |
 | `/status`、`/works [all]`、`/gates`、`/frictions` | 查询状态、工作、门禁及摩擦。 |
 | `/reload`、`/repos` | 热加载配置或管理仓库注册表。 |
-| `/buckets [关键词]`、`/close [handoff]` | 查询历史桶或关闭、移交当前租约。 |
-| `/gate <gateId> <选项> [说明]` | 以选项或卡片按钮裁决门禁。 |
+| `/buckets [关键词]`、`/close [handoff]` | 斜杠命令：查询历史桶或关闭、移交当前租约；`/close` 不接受 `workId`。 |
+| `/stop [workId] [handoff]` | 文本命令：无参记为 `done`，`handoff` 记为 `handed_off`，指定 `workId` 默认记为 `stopped`。 |
+| `/gate <gateId> <选项> [说明]` | 文本命令：以选项裁决门禁，也可使用卡片按钮。 |
 | `/deploy` | 在启用时预检并确认独立发布。 |
 
 ## 隔离启动与回执
@@ -41,7 +42,7 @@
 
 `version`、`workId`、`stepSeq`、`status` 和 `summary` 必填；状态为 `completed`、`blocked` 或 `failed`。回执内容必须可共享且不含凭据，摘要与门禁载荷在入账和出站前脱敏。
 
-启动命令向 `PATH` 注入当前 Node 可执行文件所在目录。首次启动及唤醒均须确认终端名称、规范化工作目录、`live` 状态及 Pi `idle` 就绪后才投递；未就绪时保留待投递状态供对账。冷唤醒前须确认会话文件为普通文件，`session.jsonl` 首行的 `type` 为 `session`、`id === pi_session_id` 且 `cwd` 的真实路径与工作树一致；校验失败拒绝启动并保留现场。
+`buildHerdrPiCommand` 按顺序合并当前 Node 可执行文件目录、绝对路径 `piBin` 的目录（如适用）、`~/.pi/agent/bin`、`~/.local/bin`、`/opt/homebrew/bin`、`/opt/homebrew/sbin`、继承的 `PATH` 和系统路径 `/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`，过滤非绝对路径并去重。投递前须确认终端名称、规范化工作目录及 `live` 状态；首次启动、冷唤醒、启动前恢复和重绑或替换终端（`terminal_rebound`）严格要求 Pi `idle`，已完成此前步骤的同地址热续接接受 `idle` 或 `done`。未就绪时保留待投递状态供对账。冷唤醒前须确认会话文件为普通文件，`session.jsonl` 首行的 `type` 为 `session`、`id === pi_session_id` 且 `cwd` 的真实路径与工作树一致；校验失败拒绝启动并保留现场。
 
 ## 裁决与终态
 

@@ -14,9 +14,9 @@
 
 对话按本地时间 `04:00` 切桶，新桶继承前日脱敏摘要、未结租约和频道最新水位线。每频道至多一个活跃桶。
 
-- `/buckets [关键词]` 列出频道历史桶；关键词检索走 `bucket_turns` 的 FTS5 索引（进程内工具 `search_past_buckets`），检索结果限定同频道或同仓，无跨仓泄漏。
+- `/buckets [关键词]` 列出频道历史桶；关键词检索优先使用 `bucket_turns` 的 FTS5 索引（进程内工具 `search_past_buckets`），命中不足时自动回退大小写不敏感的字面子串匹配（`instr`），支持中日韩文字及混合词；频道和仓库过滤在 `LIMIT` 前执行。
 - 交接事件按序追加到业务账本的 `handoff_events`；对话库 `control-plane.sqlite3` 每次对话前按序拉取更高序号事件，逐条事务写入并推进水位线，业务账本不反向保存确认列。
-- 水位线卡住或重复时，只读打开 `stateDir/control-plane.sqlite3` 检查 `BucketSyncDoc` 的 `syncedHandoffSeq`，并与 `handoff_events` 最大序号对照；崩溃续传从已提交水位线开始，不应出现丢失或重复。诊断只读，不手工改库。
+- 水位线卡住或重复时，只读打开 `stateDir/control-plane.sqlite3`，检查 `documents` 表中 `kind = 'control-plane.bucket-sync'` 和 `kind = 'control-plane.channel-watermark'` 的 `syncedHandoffSeq` 及后者的 `activeBucketDate`，并与 `handoff_events` 最大序号对照；崩溃续传从已提交水位线开始，不应出现丢失或重复。诊断只读，不手工改库。
 
 ## 可休眠分步编码租约运维
 
@@ -41,7 +41,7 @@ node cli.ts audit --state-dir "$state_dir" --json
 
 - `/close`：完成或停止当前租约并回收自建资源，仅对干净工作树执行安全检查后删除。
 - `/close handoff`：移交人工，租约转 `handed_off`，终端与工作树继续保留现场。
-- `/stop` 保留为 `/close` 的兼容别名。
+- 文本命令 `/stop` 无参和 `/stop handoff` 分别等同于 `/close` 和 `/close handoff`；`/stop <workId>` 将目标租约记为 `stopped`，而 `/close` 不接受 `<workId>`。
 
 归档或回收前先跑 `node cli.ts audit --state-dir "$state_dir" --json` 确认无 `absent` 或 `ownership_mismatch`；保留类结果须人工核实归属后再决定是否回收。
 
