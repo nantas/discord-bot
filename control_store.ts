@@ -1306,13 +1306,16 @@ export class ControlStore {
     const clauses: string[] = [];
     const args: (string | number)[] = [];
 
+    const repo = this.normalizeRepo(input.repo);
+    if (repo === null && (input.scope === "repo" || input.repo !== null)) return [];
     if (input.scope === "channel") {
       clauses.push("t.channel_id = ?");
       args.push(input.channelId);
+    }
+    if (repo === null) {
+      clauses.push("b.repo IS NULL");
     } else {
-      const repo = this.normalizeRepo(input.repo);
-      if (repo === null) return [];
-      clauses.push("t.repo IS NOT NULL AND t.repo = ?");
+      clauses.push("b.repo = ?");
       args.push(repo);
     }
 
@@ -1321,24 +1324,31 @@ export class ControlStore {
       args.push(input.bucketDate);
     }
 
-    const escapedQuery = input.query ? escapeFts5Query(input.query) : "";
+    const query = input.query?.trim() ?? "";
+    const scope = clauses.join(" AND ");
+    const select = `SELECT t.*, b.bucket_date FROM bucket_turns t JOIN channel_buckets b ON b.bucket_id = t.bucket_id`;
+    const escapedQuery = escapeFts5Query(query);
+    let rows: Record<string, unknown>[] = [];
     if (escapedQuery) {
-      clauses.push("bucket_turns_fts MATCH ?");
-      args.push(escapedQuery);
-      args.push(limit);
-      const rows = this.db.prepare(`SELECT t.*, b.bucket_date FROM bucket_turns t
-        JOIN channel_buckets b ON b.bucket_id = t.bucket_id
+      rows = this.db.prepare(`${select}
         JOIN bucket_turns_fts ON bucket_turns_fts.rowid = t.turn_seq
-        WHERE ${clauses.join(" AND ")}
-        ORDER BY bm25(bucket_turns_fts), t.turn_seq DESC LIMIT ?`).all(...args) as Record<string, unknown>[];
-      return rows.map(row => ({ ...this.rowToBucketTurn(row), bucketDate: String(row.bucket_date) }));
+        WHERE ${scope} AND bucket_turns_fts MATCH ?
+        ORDER BY bm25(bucket_turns_fts), t.turn_seq DESC LIMIT ?`).all(...args, escapedQuery, limit);
+    } else if (!query) {
+      rows = this.db.prepare(`${select} WHERE ${scope} ORDER BY t.turn_seq DESC LIMIT ?`).all(...args, limit);
     }
 
-    args.push(limit);
-    const rows = this.db.prepare(`SELECT t.*, b.bucket_date FROM bucket_turns t
-      JOIN channel_buckets b ON b.bucket_id = t.bucket_id
-      WHERE ${clauses.join(" AND ")}
-      ORDER BY t.turn_seq DESC LIMIT ?`).all(...args) as Record<string, unknown>[];
+    if (query && !query.includes("\u0000") && rows.length < limit) {
+      const matches = this.db.prepare(`${select}
+        WHERE ${scope} AND (instr(lower(t.prompt_redacted), lower(?)) > 0 OR instr(lower(coalesce(t.reply_redacted, '')), lower(?)) > 0)
+        ORDER BY t.turn_seq DESC LIMIT ?`).all(...args, query, query, limit);
+      const rankedTurns = new Set(rows.map(row => row.turn_seq));
+      for (const match of matches) {
+        if (rankedTurns.has(match.turn_seq)) continue;
+        rows.push(match);
+        if (rows.length >= limit) break;
+      }
+    }
     return rows.map(row => ({ ...this.rowToBucketTurn(row), bucketDate: String(row.bucket_date) }));
   }
 

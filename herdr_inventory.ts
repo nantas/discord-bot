@@ -86,8 +86,9 @@ export async function getLocalHerdrTerminal(hcExec: (args: readonly string[]) =>
   return parsed !== "unknown" && parsed.address === address ? parsed : "unknown";
 }
 
-export function isPiIdleTerminal(terminal: Pick<LocalTerminal, "state" | "status" | "agent">): boolean {
-  return terminal.state === "live" && terminal.status === "idle" &&
+export function isPiIdleTerminal(terminal: Pick<LocalTerminal, "state" | "status" | "agent">, options?: { allowDone?: boolean }): boolean {
+  // Herdr reports done at the prompt after a completed turn. New terminals must report idle.
+  return terminal.state === "live" && (terminal.status === "idle" || (options?.allowDone === true && terminal.status === "done")) &&
     (terminal.agent === undefined || terminal.agent === "pi");
 }
 

@@ -31,7 +31,7 @@ function fixture(context: TestContext) {
   const store = new ControlStore(stateDir, { knownSecrets: () => [secret], now: () => clock });
   context.after(() => store.close());
   const registryPath = join(stateDir, "repo_registry.json");
-  const state = { reloads: 0, approverGroup: "ops", repos: new Map([[repo.repository, repo as (typeof repo | typeof self)]]) };
+  const state = { reloads: 0, approverGroup: "ops", allowCrossRepoRead: false, repos: new Map([[repo.repository, repo as (typeof repo | typeof self)]]) };
   const current = () => ({ loadedAt: "2026-01-01T00:00:00.000Z", registryPath, repos: state.repos, excludedAuthors: ["self-bot"],
     trustedRoots: [stateDir], discord: { channelIds: { main: "900" } }, selfDeploy: { repoPath: "/example/bot", operatorGroup: "ops" }, knownSecrets: [secret],
     approverGroups: new Map([["ops", { discordUserIds: [approver], githubUserIds: ["7"] }]]) });
@@ -45,7 +45,7 @@ function fixture(context: TestContext) {
     if (channelId === "901") return { ...common, kind: "ops", operatorGroup: "ops" };
     if (!["900", "902", "903"].includes(channelId)) return undefined;
     const repository = channelId === "902" ? repoB.repository : repo.repository;
-    return { ...common, kind: "repo", repo: repository, role: channelId === "903" ? "topic" : "primary", allowCrossRepoRead: false,
+    return { ...common, kind: "repo", repo: repository, role: channelId === "903" ? "topic" : "primary", allowCrossRepoRead: state.allowCrossRepoRead,
       approverGroup: state.repos.get(repository)?.approverGroup ?? "none" };
   };
   const policy = { current, isDiscordApprover, isGithubApprover: (userId: string) => userId === "7",
@@ -55,7 +55,7 @@ function fixture(context: TestContext) {
     canReadRepoInChannel: (userId: string, channelId: string, target: string) => {
       const binding = resolveChannelBinding(channelId);
       return isDiscordApprover(userId, state.repos.get(target)?.approverGroup) && state.repos.has(target)
-        && (binding?.kind === "ops" || binding?.repo === target);
+        && (binding?.kind === "ops" || (binding?.kind === "repo" && (binding.allowCrossRepoRead || binding.repo === target)));
     },
     canWriteRepoInChannel: (userId: string, channelId: string, target: string) => {
       const binding = resolveChannelBinding(channelId);
@@ -386,7 +386,9 @@ test("fleet inspection scopes live rows and exposes the stepped lease identity",
   assert.match(await f.runTool("inspect_fleet", { repo: repoB.repository }), /无权读取/);
   assert.deepEqual(f.calls.inventory, []);
   const view = JSON.parse(await f.runTool("inspect_fleet", { repo: repo.repository.toUpperCase() }, ops));
-  assert.deepEqual(view.works[0], { workId: "w_fleet", repo: repo.repository, channelId: "900", branchName: "durable/fixture",
+  assert.deepEqual(view.currentChannel, { channelId: "901", alias: "901", kind: "ops", role: "ops", repo: null });
+  assert.equal(view.currentChannelLeaseWorkId, null);
+  assert.deepEqual(view.works[0], { workId: "w_fleet", repo: repo.repository, channelId: "900", inCurrentChannel: false, branchName: "durable/fixture",
     status: "idle_warm", piSessionId: "pi_fixture", currentStepSeq: 3, consumedStepSeq: 2,
     idleSinceAt: f.store.getWork(work.workId)?.idleSinceAt, hibernatedAt: null, herdrAddress: "t1", objective: "Fix [REDACTED]", summary: null, errorReason: null });
   assert.equal(view.herdr.terminals[0].name, "bot-x");
@@ -396,6 +398,83 @@ test("fleet inspection scopes live rows and exposes the stepped lease identity",
   assert.match(await f.plane.command("works", "", actor), /热待命.*Step 3.*Pi pi_fixture/);
   f.store.transitionWork(work.workId, "hibernated");
   assert.match(await f.plane.command("works", "", actor), /已休眠.*Step 3.*Pi pi_fixture/);
+});
+
+test("fleet inspection distinguishes the topic channel lease from the primary channel lease", async context => {
+  const f = fixture(context);
+  const topic = { ...actor, channelId: "903" };
+  const primaryLease = f.store.createChannelLease({ workId: "w_primary", repo: repo.repository, channelId: actor.channelId, objective: "Primary work" });
+  const topicView = JSON.parse(await f.runTool("inspect_fleet", {}, topic));
+  assert.deepEqual(topicView.currentChannel, { channelId: topic.channelId, alias: "903", kind: "repo", role: "topic", repo: repo.repository });
+  assert.equal(topicView.currentChannelLeaseWorkId, null);
+  assert.deepEqual(topicView.works.map(({ workId, inCurrentChannel }: { workId: string; inCurrentChannel: boolean }) => [workId, inCurrentChannel]),
+    [[primaryLease.workId, false]]);
+
+  const dispatch = JSON.parse(await f.runTool("dispatch_work_step", { intent: "Topic work", new_lease: true }, topic));
+  assert.equal(dispatch.ok, true);
+  const afterDispatch = JSON.parse(await f.plane.inspect(topic));
+  assert.equal(afterDispatch.currentChannelLeaseWorkId, dispatch.workId);
+  assert.equal(afterDispatch.works.find((work: { workId: string }) => work.workId === dispatch.workId)?.inCurrentChannel, true);
+  assert.equal(afterDispatch.works.find((work: { workId: string }) => work.workId === primaryLease.workId)?.inCurrentChannel, false);
+
+  const unboundView = JSON.parse(await f.plane.inspect({ ...actor, channelId: "999" }));
+  assert.deepEqual(unboundView.currentChannel, { channelId: "999" });
+  assert.equal(unboundView.currentChannelLeaseWorkId, null);
+});
+
+test("fleet inspection hides the previous repo lease after a channel is rebound", async context => {
+  const f = fixture(context);
+  const prior = { ...repoB, repository: "demo/b", approverGroup: "ops" };
+  f.state.repos.set(prior.repository, prior);
+  const work = f.store.createChannelLease({ workId: "w_previous_binding", repo: prior.repository, channelId: "903", objective: "Previous repo work" });
+  const output = await f.runTool("inspect_fleet", {}, { ...actor, channelId: "903" });
+  const view = JSON.parse(output);
+  assert.equal(view.currentChannelLeaseWorkId, null);
+  assert.equal(view.currentChannelLeaseBlockedByOtherRepo, true);
+  assert.ok(!output.includes(work.workId));
+  assert.ok(!output.includes(prior.repository));
+  assert.deepEqual(view.works, []);
+});
+
+test("dispatch in a rebound channel hides the old lease and does not suggest /close", async context => {
+  const f = fixture(context);
+  const topic = { ...actor, channelId: "903" };
+  const prior = { ...repoB, repository: "demo/b", approverGroup: "ops" };
+  f.state.repos.set(prior.repository, prior);
+  const work = f.store.createChannelLease({ workId: "w_rebound_dispatch", repo: prior.repository, channelId: topic.channelId, objective: "Previous repo work" });
+  for (const newLease of [false, true]) {
+    const output = await f.runTool("dispatch_work_step", { intent: "Topic work", new_lease: newLease }, topic);
+    const result = JSON.parse(output);
+    assert.equal(result.ok, false);
+    assert.ok(!output.includes(work.workId));
+    assert.ok(!output.includes(prior.repository));
+    assert.ok(!output.includes("/close"));
+    assert.match(result.error, /具备原仓库权限的操作者关闭旧租约/);
+  }
+  assert.deepEqual(f.calls.steps, []);
+});
+
+test("fleet inspection does not return a stale ops channel lease outside the visible repos", async context => {
+  const f = fixture(context);
+  f.state.repos.set(repoB.repository, repoB);
+  const work = f.store.createChannelLease({ workId: "w_stale_ops", repo: repoB.repository, channelId: "901", objective: "Previous repo work" });
+  const output = await f.runTool("inspect_fleet", {}, { ...actor, channelId: "901" });
+  const view = JSON.parse(output);
+  assert.equal(view.currentChannelLeaseWorkId, null);
+  assert.equal(view.currentChannelLeaseBlockedByOtherRepo, undefined);
+  assert.ok(!output.includes(work.workId));
+});
+
+test("fleet inspection respects an explicit repo filter for the current channel lease", async context => {
+  const f = fixture(context);
+  f.state.repos.set(repoB.repository, { ...repoB, approverGroup: "ops" });
+  f.state.allowCrossRepoRead = true;
+  const work = f.store.createChannelLease({ workId: "w_filtered_out", repo: repo.repository, channelId: actor.channelId, objective: "Current repo work" });
+  const output = await f.plane.inspect(actor, repoB.repository);
+  const view = JSON.parse(output);
+  assert.deepEqual(view.repos.map((entry: { repository: string }) => entry.repository), [repoB.repository]);
+  assert.equal(view.currentChannelLeaseWorkId, null);
+  assert.ok(!output.includes(work.workId));
 });
 
 test("repo-scoped tools, commands and gate buttons follow the repository approval group", async context => {

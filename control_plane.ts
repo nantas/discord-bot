@@ -176,11 +176,23 @@ export class ControlPlane {
     if (repo && !canSee(repo)) return this.describe({ ok: false, error: "该账号无权读取此仓库。" });
     const visible = (candidate: string | null | undefined) => (!repo || candidate === repo) && canSee(candidate);
     const works = this.store.listWorks({ limit: actor ? -1 : 30 }).filter(work => visible(work.repo)).slice(0, 30);
+    const binding = actor && this.deps.policy.resolveChannelBinding(actor.channelId);
+    const channelLease = actor ? this.store.findUnsettledChannelLease(actor.channelId) : undefined;
+    const channelContext = actor ? {
+      currentChannel: binding ? { channelId: actor.channelId, alias: binding.alias, kind: binding.kind,
+        role: binding.kind === "repo" ? binding.role : "ops", repo: binding.kind === "repo" ? binding.repo : null } : { channelId: actor.channelId },
+      currentChannelLeaseWorkId: binding?.kind === "repo" && channelLease?.repo === binding.repo && visible(channelLease.repo)
+        ? channelLease.workId : null,
+      ...(binding?.kind === "repo" && channelLease && channelLease.repo !== binding.repo
+        ? { currentChannelLeaseBlockedByOtherRepo: true } : {}),
+    } : {};
     const inventory: LocalInventoryResult = await this.safe(() => listLocalHerdrInventory(this.deps.hcExec), "unknown") as LocalInventoryResult;
     const view = redactObject({
+      ...channelContext,
       repos: [...policy.repos.values()].filter(repo => visible(repo.repository)).map(repo => ({ repository: repo.repository, channelId: repo.channelId, baseBranch: repo.baseBranch, approverGroup: repo.approverGroup })),
       policyLoadedAt: policy.loadedAt,
       works: works.map(work => ({ workId: work.workId, repo: work.repo, channelId: work.channelId, branchName: work.branchName,
+        ...(actor ? { inCurrentChannel: work.channelId === actor.channelId } : {}),
         status: work.status, piSessionId: work.piSessionId, currentStepSeq: work.currentStepSeq, consumedStepSeq: work.consumedStepSeq,
         idleSinceAt: work.idleSinceAt, hibernatedAt: work.hibernatedAt, herdrAddress: work.herdrAddress,
         objective: oneLine(work.objective, 200), summary: work.summary === null ? null : clip(work.summary, 300), errorReason: work.errorReason })),
@@ -216,7 +228,10 @@ export class ControlPlane {
     const intentRedacted = redactOutbound(intent.trim(), this.secrets());
     if (!intentRedacted) return this.describe({ ok: false, error: "请提供这一步的目标。" });
     const existing = this.store.findUnsettledChannelLease(channelId);
-    if (existing && (newLease || existing.repo !== binding.repo)) {
+    if (existing && existing.repo !== binding.repo) {
+      return this.describe({ ok: false, error: "当前频道仍有旧绑定仓库的未结租约，无法在此派发。请由具备原仓库权限的操作者关闭旧租约，或使用另一个话题频道。" });
+    }
+    if (existing && newLease) {
       return this.describe({ ok: false, error: "频道已有未结租约。请用 /close 关闭租约，或使用另一个话题频道。", workId: existing.workId });
     }
     const currentTurn = this.activeTurns.get(channelId);
