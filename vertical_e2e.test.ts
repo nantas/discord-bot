@@ -627,6 +627,60 @@ test("vertical: a failed Discord notice remains pending across restart without r
   assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM event_cursors WHERE source = 'github'").get()?.n, 1);
 });
 
+test("vertical: legacy ops handoffs survive the 04:00 rollover when their source bucket belongs to the channel", { timeout: 15_000 }, async context => {
+  const f = await fixture(context, { buckets: true, at: new Date(2026, 5, 3, 3, 59).getTime() });
+  const bucketDate = "2026-06-02";
+  const formerRepo = f.store.ensureActiveBucket({ channelId: opsChannel, repo: bucketRepoA, bucketDate }).bucket;
+  const ops = f.store.ensureActiveBucket({ channelId: opsChannel, repo: null, bucketDate }).bucket;
+  const foreign = f.store.ensureActiveBucket({ channelId: "other-ops", repo: null, bucketDate }).bucket;
+  for (const [bucket, notice] of [[formerRepo, "Legacy repo notice"], [ops, "Legacy ops notice"], [foreign, "Legacy foreign notice"]] as const) {
+    f.store.appendHandoffEvent({ channelId: opsChannel, repo: bucketRepoA, kind: "late_github_event",
+      payload: { bucketId: bucket.bucketId, deliveryId: `fixture:${notice}`, notice } });
+  }
+  f.advance(120_000);
+  await f.restart();
+  await f.inbound("Read prior ops observations", opsChannel);
+  assert.equal(f.store.getActiveBucket(opsChannel)?.prevBucketId, ops.bucketId);
+  const history = f.model.history.at(-1)!;
+  assert.match(history, /Legacy ops notice/);
+  assert.doesNotMatch(history, /Legacy (repo|foreign) notice/);
+});
+
+for (const [route, legacyPlan] of [["agent", false], ["notice", false], ["agent", true]] as const) {
+  test(`vertical: GitHub ${route} retry across 04:00 reuses its original handoff and triage${legacyPlan ? " with a bucket-keyed plan" : ""}`,
+    { timeout: 15_000 }, async context => {
+    const f = await fixture(context, { buckets: true, at: new Date(2026, 5, 3, 3, 59).getTime() });
+    const delivery = { id: `overnight-${route}`, repository: bucketRepoA, type: "IssueCommentEvent" as const,
+      url: "https://github.com/owner/repo-a/issues/7", commentBody: `Overnight ${route} fixture`, route };
+    f.faults.sendDiscord = true;
+    await assert.rejects(f.plane.onGitHubEvent(delivery), /fixture Discord delivery offline/);
+    f.faults.sendDiscord = false;
+    const first = f.store.getActiveBucket(channel)!;
+    assert.equal(first.bucketDate, "2026-06-02");
+    if (legacyPlan) {
+      const deliveryId = `${delivery.repository}:${delivery.type}:${delivery.id}`;
+      f.store.setRuntimeMeta(`github_delivery:${deliveryId}`, { workers: [], channelId: channel,
+        delivered: [`handoff:${channel}:${first.bucketId}`] });
+    }
+    await f.inbound("Read before 04:00");
+    assert.match(f.model.history.at(-1)!, /控制面观察.*Overnight/);
+
+    f.advance(120_000);
+    await f.restart();
+    await f.inbound("Open the new bucket after 04:00");
+    assert.equal(f.store.getActiveBucket(channel)?.bucketDate, "2026-06-03");
+    await f.plane.onGitHubEvent(delivery);
+    await f.inbound("Read after retry");
+    const handoffs = f.store.listHandoffEventsAfter(channel).filter(event => event.kind === "late_github_event");
+    const observations = f.model.history.flatMap(history => (JSON.parse(history) as { content: string }[])
+      .filter(({ content }) => typeof content === "string" && content.startsWith("[控制面观察]") && content.includes(`Overnight ${route} fixture`)));
+    const triage = f.model.history.filter(history => /只读分流：.*Overnight/.test(history));
+    assert.deepEqual({ handoffs: handoffs.length, observations: observations.length, triage: triage.length },
+      { handoffs: 1, observations: 1, triage: route === "agent" ? 1 : 0 });
+    assert.equal(JSON.parse(handoffs[0]!.payloadRedacted).bucketId, first.bucketId);
+  });
+}
+
 test("vertical: passive observations preserve in-flight operator identity and agent triage cannot start work", { timeout: 15_000 }, async context => {
   const f = await fixture(context);
   const gate = Promise.withResolvers<void>();

@@ -662,17 +662,21 @@ export class ControlPlane {
     return [...policy.repos.values()].find(repo => repo.repoRoot === policy.selfDeploy?.repoPath)?.repository;
   }
 
-  private hasLegacyGitHubHandoff(bucket: ChannelBucketRecord, deliveryId: string): boolean {
+  private findLegacyGitHubHandoffBucket(bucket: ChannelBucketRecord, deliveryId: string): string | undefined {
     let cursor = 0;
     for (;;) {
       const events = this.store.listHandoffEventsAfter(bucket.channelId, cursor);
-      if (!events.length) return false;
+      if (!events.length) return;
       for (const event of events) {
         if (event.kind !== "late_github_event") continue;
         const payload = readHandoffPayload(event);
         if (payload?.deliveryId !== deliveryId) continue;
-        if (payload.bucketId !== undefined ? payload.bucketId === bucket.bucketId
-          : (payload.targetRepo === undefined ? event.repo : payload.targetRepo) === bucket.repo) return true;
+        if (typeof payload.bucketId === "string") {
+          const origin = this.store.getBucket(payload.bucketId);
+          if (origin?.channelId === bucket.channelId && origin.repo === bucket.repo) return origin.bucketId;
+        } else if (payload.bucketId === undefined && (payload.targetRepo === undefined ? event.repo : payload.targetRepo) === bucket.repo) {
+          return bucket.bucketId;
+        }
       }
       cursor = events.at(-1)!.handoffSeq;
     }
@@ -691,7 +695,7 @@ export class ControlPlane {
       const text = [event.title, event.commentBody, event.pullRequestBody, event.releaseBody, event.changeSummary, ...(event.commitSubjects ?? [])]
         .filter(Boolean).join("\n");
       const previous = store.getRuntimeMeta<{ workers: string[]; delivered: string[]; skipped?: string[];
-        channelId?: string | null; workId?: string }>(key);
+        channelId?: string | null; workId?: string; triageBuckets?: Record<string, string> }>(key);
       const branch = normalizeBranchRef(event.ref);
       const mentioned = store.findWorksMentionedInText(repo, text);
       const unsettled = new Set<string>(unsettledWorkStatuses);
@@ -718,7 +722,8 @@ export class ControlPlane {
       };
       const plan = { workers: previous?.workers ?? matches.filter(work => liveWorker(work) && (event.route === "agent" || mentions(text, work.workId)))
         .map(work => work.workId), delivered: previous?.delivered ?? [], skipped: previous?.skipped ?? [], channelId,
-        workId: previous?.channelId === undefined ? primary?.workId : previous.workId };
+        workId: previous?.channelId === undefined ? primary?.workId : previous.workId,
+        triageBuckets: previous?.triageBuckets ?? {} };
       store.setRuntimeMeta(key, plan);
       const deliver = async (target: string, send: () => Promise<unknown>) => {
         if (plan.delivered.includes(target)) return;
@@ -728,18 +733,23 @@ export class ControlPlane {
       };
       const bucketId = channelId ? await this.serializeChannel(channelId, async () => store.atomic(() => {
         requireCurrentRoute();
-        const bucket = this.ensureBucket(channelId);
         const legacyTarget = `handoff:${channelId}`;
-        const target = `${legacyTarget}:${bucket.bucketId}`;
-        if (!plan.delivered.includes(target)) {
-          if (!plan.delivered.includes(legacyTarget) || !this.hasLegacyGitHubHandoff(bucket, deliveryId)) {
-            store.appendHandoffEvent({ channelId, repo, workId: plan.workId, kind: "late_github_event",
-              payload: { deliveryId, bucketId: bucket.bucketId, targetRepo: bucket.repo, notice: rendered } });
-          }
-          plan.delivered.push(target);
-          store.setRuntimeMeta(key, plan);
+        const tenantKey = channelRepo === null ? "ops" : `repo:${channelRepo}`;
+        const target = `${legacyTarget}:${tenantKey}`;
+        const recorded = plan.triageBuckets[target];
+        if (recorded && plan.delivered.includes(target)) return recorded;
+
+        const bucket = this.ensureBucket(channelId);
+        const legacyPlan = plan.delivered.some(entry => entry === legacyTarget || entry.startsWith(`${legacyTarget}:bkt_`));
+        const original = legacyPlan ? this.findLegacyGitHubHandoffBucket(bucket, deliveryId) : undefined;
+        if (original === undefined) {
+          store.appendHandoffEvent({ channelId, repo, workId: plan.workId, kind: "late_github_event",
+            payload: { deliveryId, bucketId: bucket.bucketId, targetRepo: bucket.repo, notice: rendered } });
         }
-        return bucket.bucketId;
+        plan.triageBuckets[target] = original ?? bucket.bucketId;
+        if (!plan.delivered.includes(target)) plan.delivered.push(target);
+        store.setRuntimeMeta(key, plan);
+        return plan.triageBuckets[target];
       })) : undefined;
       for (const workId of plan.workers) {
         const target = `worker:${workId}`;

@@ -885,8 +885,9 @@ for (const legacy of [false, true]) {
     await assert.rejects(f.plane.onGitHubEvent(event), /fixture Discord unavailable/);
     const payloads = f.store.listHandoffEventsAfter(topic).map(item => JSON.parse(item.payloadRedacted));
     assert.deepEqual(payloads.map(payload => [payload.bucketId, payload.targetRepo]), [[first.bucketId, legacy ? undefined : repo.repository], [ops.bucketId, null]]);
-    const delivered = f.store.getRuntimeMeta<{ delivered: string[] }>(key)?.delivered;
-    assert.ok(delivered?.includes(`handoff:${topic}:${ops.bucketId}`));
+    const plan = f.store.getRuntimeMeta<{ delivered: string[]; triageBuckets: Record<string, string> }>(key);
+    assert.ok(plan?.delivered.includes(`handoff:${topic}:ops`));
+    assert.equal(plan?.triageBuckets[`handoff:${topic}:ops`], ops.bucketId);
     f.faults.discord = false;
     await f.plane.onGitHubEvent(event);
     assert.equal(f.calls.sends.at(-1)?.channelId, topic);
@@ -982,8 +983,10 @@ test("a failed worker delivery retries, and permanent skips are never journaled 
   const key = `github_delivery:${deliveryId}`;
   f.faults.workerOutcome = "failed";
   await assert.rejects(f.plane.onGitHubEvent(comment), /github_worker_delivery_pending/);
-  const handoffTarget = `handoff:900:${f.store.getActiveBucket("900")!.bucketId}`;
-  assert.deepEqual(f.store.getRuntimeMeta<{ delivered: string[] }>(key)?.delivered, [handoffTarget]);
+  const handoffTarget = `handoff:900:repo:${repo.repository}`;
+  const initialPlan = f.store.getRuntimeMeta<{ delivered: string[]; triageBuckets: Record<string, string> }>(key);
+  assert.deepEqual(initialPlan?.delivered, [handoffTarget]);
+  assert.equal(initialPlan?.triageBuckets[handoffTarget], f.store.getActiveBucket("900")!.bucketId);
   assert.equal(f.store.getEventCursor("github-events", deliveryId), undefined);
   f.faults.workerOutcome = "ignored_terminal";
   f.faults.discord = true;

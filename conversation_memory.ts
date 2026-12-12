@@ -119,10 +119,16 @@ export function readHandoffPayload(event: HandoffEventRecord): { bucketId?: unkn
   } catch { /* Older handoffs can have plain-text payloads. */ }
 }
 
-function admitsHandoff(input: SyncBucketInput, event: HandoffEventRecord, payload: ReturnType<typeof readHandoffPayload>): boolean {
+type ReadBucket = (bucketId: string) => { channelId: string; repo: string | null } | undefined;
+
+function admitsHandoff(input: SyncBucketInput, event: HandoffEventRecord, payload: ReturnType<typeof readHandoffPayload>, readBucket?: ReadBucket): boolean {
   if (input.repo === undefined) return true;
   if (event.kind === "late_github_event") {
     if (payload?.targetRepo !== undefined) return payload.targetRepo === input.repo;
+    if (typeof payload?.bucketId === "string") {
+      const origin = readBucket?.(payload.bucketId);
+      if (origin?.channelId === input.channelId) return origin.repo === input.repo;
+    }
     if (input.repo !== null) return event.repo === input.repo;
     return payload?.bucketId === (input.bucketId ?? `bkt_${input.channelId}_${input.bucketDate}`);
   }
@@ -214,9 +220,10 @@ export async function prepareDurableSqliteUpgrade(statePath: string, options: { 
  * `tools` is read once at open. Tool handlers read live policy on each call.
  */
 export async function openConversationMemory({ statePath, models, model, instructions, tools,
-  readHandoffEvents = () => [], now = Date.now }: {
+  readHandoffEvents = () => [], readBucket, now = Date.now }: {
   statePath: string; models: Models; model: ModelRef; instructions: string; tools: () => readonly ToolRegistration[];
   readHandoffEvents?: (channelId: string, afterSeq: number) => readonly HandoffEventRecord[];
+  readBucket?: ReadBucket;
   now?: () => number;
 }): Promise<ConversationPort> {
   await prepareDurableSqliteUpgrade(statePath);
@@ -321,7 +328,7 @@ export async function openConversationMemory({ statePath, models, model, instruc
           const floor = Math.max(sync.syncedHandoffSeq, channel.syncedHandoffSeq);
           if (event.handoffSeq <= floor) return "skipped" as const;
           const payload = event.kind === "late_github_event" || event.kind === "gate_opened" ? readHandoffPayload(event) : undefined;
-          const eligible = admitsHandoff(input, event, payload);
+          const eligible = admitsHandoff(input, event, payload, readBucket);
           const delivery = eligible && event.kind === "late_github_event" && typeof payload?.deliveryId === "string" && payload.deliveryId
             ? await tx.doc(GitHubDeliveryDoc, JSON.stringify([scope, payload.deliveryId]), null) : undefined;
           const admit = eligible && !delivery?.admitted;
