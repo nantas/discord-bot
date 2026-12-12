@@ -66,6 +66,7 @@ test("clip keeps surrogate pairs and marks every cut", () => {
 
 test("V2 GitHub notices distinguish confirmed merges, closures, releases, reviews, comments and pushes", () => {
   const cases: [Partial<GitHubEvent>, number, RegExp][] = [
+    [{ type: "PullRequestEvent", action: "opened" }, 0x3B82F6, /PR #12 已提交/],
     [{ type: "PullRequestEvent", action: "closed", merged: true }, 0x8B5CF6, /PR #12 已合并/],
     [{ type: "PullRequestEvent", action: "closed", merged: false }, 0x64748B, /PR #12 已关闭/],
     [{ type: "IssuesEvent", action: "closed" }, 0x64748B, /议题 #12 已关闭/],

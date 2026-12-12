@@ -369,7 +369,7 @@ export function renderGitHubEventCard(event: GitHubEvent, secrets: Secrets = [])
   const change = action === "opened" ? "已创建" : action === "closed" ? "已关闭" : action === "reopened" ? "已重新打开"
     : action === "ready_for_review" ? "已就绪待评审" : "有更新";
   const headlines = {
-    IssuesEvent: `议题${n} ${change}`, PullRequestEvent: `PR${n} ${merged ? "已合并" : change}`,
+    IssuesEvent: `议题${n} ${change}`, PullRequestEvent: `PR${n} ${merged ? "已合并" : action === "opened" ? "已提交" : change}`,
     PullRequestReviewEvent: `PR${n} 收到评审`, PullRequestReviewCommentEvent: `PR${n} 有新的评审评论`,
     IssueCommentEvent: `${event.commentTarget === "pull_request" ? "PR" : "议题"}${n} 有新评论`, CommitCommentEvent: "提交有新评论",
     ReleaseEvent: `发布${event.releasePrerelease ? "预览版" : "新版本"}`, PushEvent: "有新推送",
