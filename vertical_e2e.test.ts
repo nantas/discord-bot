@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,13 +9,15 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { createAssistantMessageEventStream, type AssistantMessage, type ProviderStreams } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, type AssistantMessage, type ProviderStreams, type ToolCall } from "@earendil-works/pi-ai";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
+import { Events, type Client } from "discord.js";
 import type { ControlPlane, ControlDiscordPort } from "./control_plane.ts";
 import { ControlStore, type WorkRecord } from "./control_store.ts";
 import type { ConversationPort } from "./conversation_memory.ts";
 import type { EventBus } from "./event_bus.ts";
 import { openControlRuntime } from "./discord_bot.ts";
+import { listenDiscord } from "./discord_port.ts";
 import { createRelayTransport, type SequencedEvent } from "./event_relay.ts";
 import { populatePreV2Events } from "./fixtures/pre-v2-events.ts";
 import { startHealthServer } from "./health_contract.ts";
@@ -35,35 +38,46 @@ const epoch = Date.parse("2026-06-02T12:00:00Z");
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 const writeJson = (path: string, payload: unknown) => writeFileSync(path, JSON.stringify(payload), { mode: 0o600 });
 
+type ToolRequest = Pick<ToolCall, "name" | "arguments">;
+
 function fakeModel() {
   const modelRef = { provider: "fixture", modelId: "vertical" };
   const baseUrl = "http://127.0.0.1";
   const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   const history: string[] = [];
+  const toolResults: { name: string; text: string; isError: boolean }[] = [];
+  const requests = new Map<string, ToolRequest>([
+    ["Start fixture work", { name: "dispatch_work_step", arguments: { intent: "Check the fixture" } }],
+  ]);
   const state = { pause: undefined as Promise<void> | undefined, tryAgentTool: false };
   const stream: ProviderStreams["stream"] = (model, context) => {
     const last = context.messages.filter(message => message.role !== "system").at(-1);
-    const requestStart = last?.role === "user" && (last.content === "Start fixture work" ||
-      state.tryAgentTool && typeof last.content === "string" && last.content.startsWith("只读分流："));
+    const prompt = last?.role === "user" && typeof last.content === "string" ? last.content : "";
+    const request = requests.get(prompt) ?? (state.tryAgentTool && prompt.startsWith("只读分流：")
+      ? requests.get("Start fixture work") : undefined);
     history.push(JSON.stringify(context.messages.filter(message => message.role === "user")));
+    if (last?.role === "toolResult") {
+      toolResults.push({ name: last.toolName, isError: last.isError,
+        text: last.content.flatMap(item => item.type === "text" ? [item.text] : []).join("\n") });
+    }
     const message: AssistantMessage = {
       role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
       usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },
-      content: requestStart ? [{ type: "toolCall", id: "call_start", name: "start_work", arguments: { objective: "Check the fixture" } }]
+      content: request ? [{ type: "toolCall", id: `call_${history.length}`, ...request }]
         : [{ type: "text", text: "Fixture response" }],
-      stopReason: requestStart ? "toolUse" : "stop",
+      stopReason: request ? "toolUse" : "stop",
     };
     const response = createAssistantMessageEventStream();
     const deliver = () => {
       response.push({ type: "start", partial: { ...message, content: [], stopReason: "pending" } });
-      if (requestStart && message.content[0]?.type === "toolCall") {
+      if (request && message.content[0]?.type === "toolCall") {
         response.push({ type: "toolcall_end", contentIndex: 0, toolCall: message.content[0], partial: message });
       } else {
         response.push({ type: "text_end", contentIndex: 0, content: "Fixture response", partial: message });
       }
-      response.push({ type: "done", reason: requestStart ? "toolUse" : "stop", message });
+      response.push({ type: "done", reason: request ? "toolUse" : "stop", message });
     };
-    if (state.pause && requestStart) void state.pause.then(deliver);
+    if (state.pause && request) void state.pause.then(deliver);
     else deliver();
     return response;
   };
@@ -72,7 +86,7 @@ function fakeModel() {
     auth: { apiKey: { name: "Fixture", resolve: async () => ({ auth: { apiKey: "fixture-model-key" } }) } },
     models: [{ id: modelRef.modelId, name: "Vertical fixture", api: "fixture", provider: modelRef.provider, baseUrl,
       input: ["text"], reasoning: false, cost, contextWindow: 128_000, maxTokens: 8_192 }] }));
-  return { models, modelRef, history, state };
+  return { models, modelRef, history, state, requests, toolResults };
 }
 
 async function eventually(check: () => unknown) {
@@ -83,7 +97,15 @@ async function eventually(check: () => unknown) {
   assert.ok(check(), "expected asynchronous control-plane delivery");
 }
 
-async function fixture(context: TestContext) {
+const combatChannel = "20003";
+const opsChannel = "20004";
+const bucketRepoA = "owner/repo-a";
+const bucketRepoB = "owner/repo-b";
+const committedCode = "export const damage = 10;\n";
+
+async function fixture(context: TestContext, options: { buckets?: boolean; at?: number } = {}) {
+  const repositoryA = options.buckets ? bucketRepoA : repoName;
+  const repositoryB = options.buckets ? bucketRepoB : designName;
   const root = realpathSync(mkdtempSync(join(tmpdir(), "thin-vertical-")));
   const trusted = join(root, "trusted");
   const repoRoot = join(trusted, "alpha");
@@ -104,7 +126,7 @@ async function fixture(context: TestContext) {
   let health: Awaited<ReturnType<typeof startHealthServer>> | undefined;
   const faults = { inventory: false, sendWorker: false, sendDiscord: false, discordReady: true, relayDown: false, ackDown: false,
     onWorkerSend: undefined as ((text: string) => void) | undefined };
-  let clock = epoch;
+  let clock = options.at ?? epoch;
   const now = () => clock;
   context.after(async () => {
     shutdown.abort();
@@ -114,9 +136,13 @@ async function fixture(context: TestContext) {
     store?.close();
     rmSync(root, { recursive: true, force: true });
   });
-  for (const [directory, remote] of [[repoRoot, repoName], [designRoot, designName]] as const) {
+  for (const [directory, remote] of [[repoRoot, repositoryA], [designRoot, repositoryB]] as const) {
     mkdirSync(directory, { recursive: true });
     git(directory, "init", "-q", "-b", "main");
+    if (options.buckets) {
+      writeFileSync(join(directory, "combat.ts"), committedCode);
+      git(directory, "add", "combat.ts");
+    }
     git(directory, "-c", "user.name=Vertical Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Fixture baseline");
     git(directory, "remote", "add", "origin", `https://github.com/${remote}.git`);
   }
@@ -132,12 +158,25 @@ async function fixture(context: TestContext) {
     version: 2, repository, repoRoot, baseBranch: "main", discordChannel, approval: { approverGroup: "owners", discord: true, github: true },
     serviceIdentity: { actorId: "fixture-bot", githubApp: "executor" }, routing: { defaultRoute },
   });
-  writeJson(join(builtinConfigDir, "workflows", "alpha.json"), workflow(repoName, repoRoot, "alpha", "agent"));
+  const binding = (alias: string, role: "primary" | "topic") => ({ alias, role, triggerMode: "all_authorized", dailyCutoffHourLocal: 4 });
+  if (options.buckets) {
+    const { discordChannel: _, ...first } = workflow(repositoryA, repoRoot, "repo-a-main", "notice");
+    const { discordChannel: __, ...second } = workflow(repositoryB, designRoot, "repo-b-main", "notice");
+    writeJson(join(builtinConfigDir, "workflows", "alpha.json"), {
+      ...first, discordChannels: [binding("repo-a-main", "primary"), binding("repo-a-combat", "topic")],
+    });
+    writeJson(join(builtinConfigDir, "workflows", "design.json"), { ...second, discordChannels: [binding("repo-b-main", "primary")] });
+  } else {
+    writeJson(join(builtinConfigDir, "workflows", "alpha.json"), workflow(repositoryA, repoRoot, "alpha", "agent"));
+  }
   writeJson(instancePath, {
     version: 1, stateDir, trustedRoots: [trusted], githubApps: { executor: { ghProfile: "local-agent" }, reviewer: { ghProfile: "grok-bot" } },
     approverGroups: { owners: { discordUserIds: [actor], githubUserIds: ["42"] } },
     relay: { baseUrl: "https://relay.example.test", consumerId: "fixture", secretRef: "env:FIXTURE_RELAY" },
-    discord: { guildId: "10000", channelIds: { alpha: channel, design: designChannel }, secretRef: "env:FIXTURE_DISCORD" },
+    discord: { guildId: "10000", secretRef: "env:FIXTURE_DISCORD", ...(options.buckets ? {
+      channelIds: { "repo-a-main": channel, "repo-a-combat": combatChannel, "repo-b-main": designChannel, "bot-ops": opsChannel },
+      opsChannels: { "bot-ops": { operatorGroup: "owners", triggerMode: "all_authorized", dailyCutoffHourLocal: 4 } },
+    } : { channelIds: { alpha: channel, design: designChannel } }) },
     magpie: { baseUrl: "http://127.0.0.1:3425/v1", model: "fixture/vertical", secretRef: "env:FIXTURE_MAGPIE" }, web: {},
   });
   writeJson(registryPath, { repos: { alpha: { path: repoRoot } } });
@@ -147,6 +186,8 @@ async function fixture(context: TestContext) {
   const sent: { address: string; text: string }[] = [];
   const terminals = new Map<string, { address: string; name: string; cwd: string; state: "live" | "finished" }>();
   const commands: string[] = [];
+  const launches: string[][] = [];
+  const terminalCleanup: string[][] = [];
   const cleared: string[] = [];
   let nextTerminal = 0;
   const inventory = () => JSON.stringify({ terminals: [...terminals.values()] });
@@ -158,6 +199,7 @@ async function fixture(context: TestContext) {
         if (faults.inventory) throw new Error("fixture inventory offline");
         return inventory();
       case "run": {
+        launches.push([...args]);
         const address = `t${++nextTerminal}`;
         const cwd = args[args.indexOf("--cwd") + 1]!;
         assert.ok(cwd.startsWith(worktreesRoot + "/"));
@@ -165,14 +207,20 @@ async function fixture(context: TestContext) {
         terminals.set(address, { address, cwd, name: args[args.indexOf("--name") + 1]!, state: "live", ...{ status: "idle" } });
         return JSON.stringify({ address });
       }
+      case "get": {
+        assert.deepEqual(args, ["get", args[1], "--json"]);
+        const terminal = terminals.get(args[1]!);
+        assert.ok(terminal);
+        return JSON.stringify({ ...terminal, status: terminal.state === "live" ? { app: "pi", state: "idle" } : null });
+      }
       case "send":
         if (faults.sendWorker) throw new Error("fixture Herdr send offline");
         assert.equal(terminals.get(args[1]!)?.state, "live");
         sent.push({ address: args[1]!, text: args[2]! });
         faults.onWorkerSend?.(args[2]!);
         return "";
-      case "kill": terminals.get(args[1]!)!.state = "finished"; return "";
-      case "rm": terminals.delete(args[1]!); return "";
+      case "kill": terminalCleanup.push([...args]); terminals.get(args[1]!)!.state = "finished"; return "";
+      case "rm": terminalCleanup.push([...args]); terminals.delete(args[1]!); return "";
       default: throw new Error(`unexpected fixture hc: ${args[0]}`);
     }
   };
@@ -180,10 +228,14 @@ async function fixture(context: TestContext) {
   const worktrees: WorktreePort = {
     path: (_repo, _base, id) => join(worktreesRoot, id),
     async ensure(repo, base, id, cwd) { git(repo, "worktree", "add", "-qb", worktreeBranch(id), cwd, base ?? "main"); },
-    async cleanup(_repo, _base, _id, cwd) { cleared.push(cwd); return { status: "unavailable", reason: "fixture" }; },
+    async cleanup(repo, _base, _id, cwd) {
+      cleared.push(cwd);
+      git(repo, "worktree", "remove", cwd);
+      return { status: "removed" };
+    },
   };
   const messages: { channelId: string; content: string; options?: Parameters<ControlDiscordPort["send"]>[2] }[] = [];
-  const discord: ControlDiscordPort = { opsChannelId: channel, async send(channelId, content, options) {
+  const discord: ControlDiscordPort = { opsChannelId: options.buckets ? opsChannel : channel, async send(channelId, content, options) {
     if (faults.sendDiscord) throw new Error("fixture Discord delivery offline");
     messages.push({ channelId, content, options }); return String(messages.length);
   } };
@@ -193,6 +245,7 @@ async function fixture(context: TestContext) {
   const queue: SequencedEvent[] = [];
   const acks: number[] = [];
   const comments = new Map<number, string>();
+  let pullRequestHead: string | undefined;
   const httpRequests: string[] = [];
   let limited: 403 | 429 | undefined;
   const github: typeof fetch = async input => {
@@ -201,15 +254,21 @@ async function fixture(context: TestContext) {
     httpRequests.push(url.pathname);
     const [, , owner, repo, , resource, commentId] = url.pathname.split("/");
     const repository = `${owner}/${repo}`;
-    assert.ok([repoName, designName].includes(repository));
+    assert.ok([repositoryA, repositoryB].includes(repository));
     const rootUrl = `${url.origin}/repos/${repository}`;
-    if (!resource) return Response.json({ id: repository === repoName ? 31 : 32, full_name: repository });
+    if (!resource) return Response.json({ id: repository === repositoryA ? 31 : 32, full_name: repository });
     if (resource === "comments") {
       if (limited) return new Response(null, { status: limited, headers: { "retry-after": "60" } });
       return Response.json({ id: Number(commentId), issue_url: `${rootUrl}/issues/7`, user: { id: 99, login: "fixture-user" }, body: comments.get(Number(commentId)) });
     }
     if (url.pathname.endsWith("/issue-field-values")) return Response.json([]);
     assert.equal(resource, "7");
+    if (url.pathname.endsWith("/pulls/7")) {
+      assert.ok(pullRequestHead);
+      return Response.json({ number: 7, state: "open", title: "Fixture pull request", body: "", draft: false, merged: false, closed_at: null,
+        head: { ref: pullRequestHead, sha: git(repoRoot, "rev-parse", "main") }, base: { ref: "main", repo: { id: 31 } },
+        updated_at: new Date(now()).toISOString() });
+    }
     return Response.json({ number: 7, state: "open", title: "Fixture discussion", labels: [], updated_at: new Date(epoch).toISOString() });
   };
   const relay = createRelayTransport(policy.current().relay.baseUrl, "fixture", "vertical-relay-secret", async (input, options) => {
@@ -239,21 +298,47 @@ async function fixture(context: TestContext) {
   health = await startHealthServer({ getSnapshot: snapshot });
   const baseUrl = `http://${health.host}:${health.port}`;
   async function command(name: string, args = "", channelId = channel, userId = actor) { return plane.command(name, args, { channelId, userId }); }
-  async function start(objective: string, channelId = channel): Promise<WorkRecord> {
-    const result = JSON.parse(await command("start", objective, channelId));
-    assert.equal(result.started.outcome, "started");
+  let messageSeq = 0;
+  async function inbound(text: string, channelId = channel) {
+    const messageId = `fixture-message-${++messageSeq}`;
+    await plane.handleMessage({ channelId, messageId, userId: actor, text, bot: false });
+    return messageId;
+  }
+  async function callTool(prompt: string, request: ToolRequest, channelId = channel) {
+    const before = model.toolResults.length;
+    model.requests.set(prompt, request);
+    const messageId = await inbound(prompt, channelId);
+    assert.equal(model.toolResults.length, before + 1);
+    const result = model.toolResults[before]!;
+    assert.equal(result.name, request.name);
+    assert.equal(result.isError, false, result.text);
+    return { result: JSON.parse(result.text), messageId };
+  }
+  async function start(intent: string, channelId = channel): Promise<WorkRecord> {
+    const { result } = await callTool(intent, { name: "dispatch_work_step", arguments: { intent } }, channelId);
+    assert.equal(result.outcome, "sent");
     return store.getWork(result.workId)!;
   }
-  function comment(repository: string, id: number, body: string, deliveryId = `delivery-${id}`) {
+  // Legacy gate reconciliation still handles work already created before step receipts existed.
+  async function startLegacy(objective: string): Promise<WorkRecord> {
+    const workId = `w_${"1".padStart(12, "0")}`;
+    store.createWork({ workId, repo: repositoryA, channelId: channel, requesterId: actor, objective });
+    assert.equal((await executor.start(workId)).outcome, "started");
+    return store.getWork(workId)!;
+  }
+  function comment(repository: string, id: number, body: string, deliveryId = `delivery-${id}`, branch?: string) {
     comments.set(id, body);
     const timestamp = new Date(now()).toISOString();
-    queue.push({ sequence: queue.length + 1, deliveryId, repository: { id: repository === repoName ? 31 : 32, fullName: repository }, object: { kind: "issue", number: 7 },
+    if (branch) pullRequestHead = branch;
+    queue.push({ sequence: queue.length + 1, deliveryId, repository: { id: repository === repositoryA ? 31 : 32, fullName: repository },
+      object: { kind: branch ? "pull_request" : "issue", number: 7 },
       event: "issue_comment", action: "created", actor: "fixture-user", commentId: id, updatedAt: timestamp, receivedAt: timestamp });
   }
   async function consume() { await bus.pullOnce(0); await bus.processOnce(); }
   function receipt(work: WorkRecord, value: Omit<WorkReceipt, "version" | "workId">) {
     const path = work.receiptPath!;
-    writeJson(path + ".tmp", { version: 1, workId: work.workId, ...value });
+    const step = work.currentStepSeq ? { version: 2, stepSeq: work.currentStepSeq } : { version: 1 };
+    writeJson(path + ".tmp", { ...step, workId: work.workId, ...value });
     renameSync(path + ".tmp", path);
   }
   async function cli(command: string) {
@@ -266,8 +351,9 @@ async function fixture(context: TestContext) {
     return JSON.parse(stdout);
   }
   return { get store() { return store; }, get executor() { return executor; }, get plane() { return plane; }, policy, messages, sent, terminals, commands, cleared,
-    acks, httpRequests, faults, advance(ms: number) { clock += ms; }, set limited(value: typeof limited) { limited = value; }, policyPath: registryPath,
-    model, observe: (note: string) => memory.observe(channel, note), baseUrl, repoRoot, worktreesRoot, tick: () => tick(), command, start, comment, consume, receipt, cli,
+    launches, terminalCleanup, shutdown, acks, httpRequests, faults, advance(ms: number) { clock += ms; }, setTime(at: number) { clock = at; },
+    set limited(value: typeof limited) { limited = value; }, policyPath: registryPath, model, baseUrl, repoRoot, designRoot, worktreesRoot,
+    tick: () => tick(), command, inbound, callTool, start, startLegacy, comment, consume, receipt, cli,
     async restart() { await memory.close(); bus.close(); store.close(); await open(); },
     addDesign() {
       writeJson(join(instance, "workflows", "design.json"), workflow(designName, designRoot, "design", "notice"));
@@ -334,15 +420,24 @@ test("vertical A: Discord tool authorization, Relay string work ID, gate and com
   await eventually(() => f.store.getWork(work.workId)?.status === "running");
   assert.equal(f.store.getGate(gate.gateId)?.status, "approved");
   assert.equal(existsSync(work.receiptPath!), true, "the old receipt remains available for diagnostics");
-  assert.match(f.sent.at(-1)!.text, /已通过/);
-
-  f.receipt(work, { status: "completed", summary: `Fixture complete ${sensitive}`, artifacts: ["fixture.md"] });
-  assert.deepEqual((await f.executor.pollActive()).map(item => item.state), ["done"]);
-  assert.deepEqual(await f.executor.pollActive(), []);
+  const resumed = f.store.getWork(work.workId)!;
+  assert.equal(resumed.currentStepSeq, 2);
+  assert.ok(f.sent.at(-1)!.text.includes(resumed.taskPath!));
+  const continuation = f.store.getWorkStep(work.workId, 2)!;
+  assert.ok(readFileSync(resumed.taskPath!, "utf8").includes(continuation.contextPath!));
+  assert.match(readFileSync(continuation.contextPath!, "utf8"), /已通过/);
+  f.receipt(resumed, { status: "completed", summary: `Fixture complete ${sensitive}`, artifacts: ["fixture.md"] });
+  assert.deepEqual((await f.executor.pollActive()).map(item => item.state), ["idle_warm"]);
+  const completionNoticeCount = f.messages.length;
+  assert.deepEqual((await f.executor.pollActive()).map(item => item.state), ["idle_warm"]);
+  assert.equal(f.messages.length, completionNoticeCount, "polling again did not emit the completion twice");
   assert.match(f.messages.at(-1)!.content, /Fixture complete/);
   await inbound("4", actor, "What happened?");
   assert.match(f.model.history.at(-1)!, /\[控制面观察\].*Review fixture.*\[控制面观察\].*Fixture complete/);
   assert.doesNotMatch(JSON.stringify(f.messages) + f.model.history.at(-1), /ghp_onlyForVerticalFixture|private-file/);
+  const closed = await f.callTool("Close the completed fixture", { name: "close_work_lease", arguments: { disposition: "done" } });
+  assert.deepEqual(closed.result, { workId: work.workId, outcome: "committed_terminal", status: "done" });
+  assert.deepEqual(await f.executor.pollActive(), []);
   assert.equal((await f.cli("works")).works[0].status, "done");
   assert.equal((await f.cli("status")).activeWorks, 0);
   assert.deepEqual((await f.cli("frictions")).frictions, []);
@@ -357,7 +452,8 @@ test("vertical B: restart preserves terminal state and handoff, dead workers use
   const f = await fixture(context);
   const done = await f.start("Fixture completes");
   f.receipt(done, { status: "completed", summary: "Finished" });
-  await f.executor.pollActive();
+  assert.equal((await f.executor.pollActive())[0]?.state, "idle_warm");
+  assert.match(await f.command("close"), /committed_terminal/);
   const initialCalls = f.commands.length;
   await f.restart();
   assert.deepEqual(await f.executor.pollActive(), []);
@@ -371,13 +467,15 @@ test("vertical B: restart preserves terminal state and handoff, dead workers use
   assert.deepEqual(await f.executor.pollActive(), []);
 
   const handed = await f.start("Fixture requires takeover");
-  assert.match(await f.command("stop", `${handed.workId} handoff`), /committed_terminal/);
+  const beforeHandoffCleanup = f.terminalCleanup.length;
+  const beforeHandoffWorktrees = f.cleared.length;
+  assert.match(await f.command("close", "handoff"), /committed_terminal/);
   assert.equal(f.store.getWork(handed.workId)?.status, "handed_off");
   assert.equal(f.store.listFrictions({ workId: handed.workId })[0]?.kind, "forced_handoff");
   assert.equal(f.terminals.get(handed.herdrAddress!)?.state, "live");
   assert.equal(git(handed.worktreePath!, "branch", "--show-current"), handed.branchName);
-  assert.deepEqual(f.cleared, []);
-  assert.ok(!f.commands.includes("kill") && !f.commands.includes("rm"));
+  assert.equal(f.cleared.length, beforeHandoffWorktrees);
+  assert.equal(f.terminalCleanup.length, beforeHandoffCleanup);
 
   const dead = await f.start("Fixture worker exits early");
   writeFileSync(dead.sessionPath!, JSON.stringify({ message: { role: "assistant", content: `Claimed completion ${sensitive}` } }) + "\n");
@@ -393,7 +491,10 @@ test("vertical B: restart preserves terminal state and handoff, dead workers use
 
 test("vertical C: hot-reload adds a repo and live Discord and GitHub routing, and rejects invalid configuration atomically", { timeout: 15_000 }, async context => {
   const f = await fixture(context);
-  assert.match(await f.command("start", "Before reload", designChannel), /没有唯一绑定/);
+  const startsBeforeReload = f.launches.length;
+  await f.inbound("Before reload", designChannel);
+  assert.match(f.messages.at(-1)!.content, /无权/);
+  assert.equal(f.launches.length, startsBeforeReload);
   f.addDesign();
   assert.match(await f.command("reload", ""), /已重载配置/);
   const valid = f.policy.current();
@@ -454,7 +555,7 @@ test("vertical D: Watchdog redacts and deduplicates alerts and GitHub 403/429 de
 
 test("vertical: an approved gate survives failed delivery and restart, keeps custom options and resumes once", { timeout: 15_000 }, async context => {
   const f = await fixture(context);
-  const work = await f.start("Preserve the pending decision");
+  const work = await f.startLegacy("Preserve the pending decision");
   const options = [{ label: "Ship the compatibility patch", decision: "approved" }, "Hold for input",
     { label: "Ship the alternative", decision: "approved" }] as const;
   f.receipt(work, { status: "blocked", summary: "Need a decision", gate: { kind: "approval", title: "Custom gate", payload: "Custom payload", options } });
@@ -490,7 +591,7 @@ test("vertical: an approved gate survives failed delivery and restart, keeps cus
 
 test("vertical: resume preserves a completion receipt written during delivery of a legacy gate decision", { timeout: 15_000 }, async context => {
   const f = await fixture(context);
-  const work = await f.start("Complete concurrent receipt");
+  const work = await f.startLegacy("Complete concurrent receipt");
   f.receipt(work, { status: "blocked", summary: "Waiting", gate: { kind: "approval", title: "Legacy gate", payload: "fixture" } });
   await f.executor.pollActive();
   const [gate] = f.store.listOpenGates(work.workId);
@@ -533,7 +634,8 @@ test("vertical: passive observations preserve in-flight operator identity and ag
   const ask = f.plane.handleMessage({ channelId: channel, userId: actor, messageId: "inflight", text: "Start fixture work", bot: false });
   try {
     await eventually(() => f.model.history.length > 0);
-    await f.observe("A concurrent passive note");
+    f.store.appendHandoffEvent({ channelId: channel, repo: repoName, kind: "late_github_event",
+      payload: { notice: "A concurrent passive note" } });
   } finally { gate.resolve(); }
   await ask;
   assert.equal(f.store.listActiveWorks().length, 1, "the operator's tool remained authorized after the observation");
@@ -542,6 +644,10 @@ test("vertical: passive observations preserve in-flight operator identity and ag
   f.comment(repoName, 1, "Unowned comment attempts to start another work");
   await f.consume();
   assert.match(f.model.history.at(-1)!, /只读分流.*Unowned comment/);
+  assert.equal(f.model.toolResults.at(-1)?.name, "dispatch_work_step");
+  assert.equal(f.model.toolResults.at(-1)?.isError, true);
+  await f.inbound("Read the passive note");
+  assert.match(f.model.history.at(-1)!, /A concurrent passive note/);
   assert.equal(f.store.listActiveWorks().length, 1, "the system actor's write tool was denied");
   assert.equal(f.store.db.prepare("SELECT status FROM event_inbox").get()?.status, "processed");
 });
@@ -587,7 +693,7 @@ test("vertical D: a populated v1 and v2 ledger migrates twice and keeps the curs
 
 test("vertical: a new blocked receipt supersedes an unconfirmed old resume after restart", { timeout: 15_000 }, async context => {
   const f = await fixture(context);
-  const work = await f.start("Check two consecutive gates");
+  const work = await f.startLegacy("Check two consecutive gates");
   f.receipt(work, { status: "blocked", summary: "First decision", gate: { kind: "approval", title: "First gate", payload: "fixture" } });
   await f.executor.pollActive();
   const [first] = f.store.listOpenGates(work.workId);
@@ -607,6 +713,191 @@ test("vertical: a new blocked receipt supersedes an unconfirmed old resume after
   assert.equal(second?.title, "Second gate");
   assert.equal(f.store.getGate(first!.gateId)?.status, "approved");
   assert.equal(f.sent.length, 2, "the stale first decision was not sent to the second gate");
+});
+
+test("vertical: authorized multi-channel buckets roll at 04:00 and cold-wake the original Pi session", { timeout: 15_000 }, async context => {
+  const local = (day: number, hour: number, minute = 0) => new Date(2026, 5, day, hour, minute).getTime();
+  const f = await fixture(context, { buckets: true, at: local(10, 15) });
+  const discordClient = Object.assign(new EventEmitter(), { user: { id: "10003" } });
+  const discordErrors: unknown[] = [];
+  const drain = listenDiscord(discordClient as unknown as Pick<Client, "on" | "user">, {
+    guildId: "10000", shutdown: f.shutdown, controlPlane: f.plane, policy: f.policy, onError: error => discordErrors.push(error),
+  });
+  let messageSequence = 0;
+  async function discordMessage(channelId: string, content: string) {
+    const id = `bucket-message-${++messageSequence}`;
+    discordClient.emit(Events.MessageCreate, { id, channelId, content, guildId: "10000", inGuild: () => true,
+      author: { id: actor, bot: false }, mentions: { users: new Map() } });
+    await drain();
+    assert.deepEqual(discordErrors, []);
+    assert.equal(f.messages.at(-1)?.channelId, channelId);
+    assert.equal(f.messages.at(-1)?.options?.replyTo, id);
+    return id;
+  }
+  async function tool(channelId: string, prompt: string, request: ToolRequest) {
+    const before = f.model.toolResults.length;
+    f.model.requests.set(prompt, request);
+    const messageId = await discordMessage(channelId, prompt);
+    assert.equal(f.model.toolResults.length, before + 1);
+    const result = f.model.toolResults[before]!;
+    assert.equal(result.name, request.name);
+    assert.equal(result.isError, false, result.text);
+    return { result: JSON.parse(result.text), messageId };
+  }
+
+  const keyword = "combatcalibration";
+  const codePrompt = `Inspect combat.ts for ${keyword}`;
+  const dirtyCode = "export const damage = 999; // uncommitted\n";
+  writeFileSync(join(f.repoRoot, "combat.ts"), dirtyCode);
+  const code = await tool(combatChannel, codePrompt, { name: "read_repo_at_ref", arguments: { mode: "file", target: "combat.ts" } });
+  assert.equal(code.result.ok, true);
+  assert.equal(code.result.output, committedCode);
+  assert.equal(readFileSync(join(f.repoRoot, "combat.ts"), "utf8"), dirtyCode);
+  assert.equal(f.launches.length, 0);
+  assert.deepEqual(readdirSync(f.worktreesRoot), []);
+  for (const repoRoot of [f.repoRoot, f.designRoot]) assert.equal(git(repoRoot, "worktree", "list", "--porcelain").match(/^worktree /gm)?.length, 1);
+
+  const dayOne = f.store.getActiveBucket(combatChannel)!;
+  assert.match(dayOne.bucketId, /^bkt_.*_2026-06-10$/);
+  const firstIntent = "Implement the initial damage rule";
+  const first = await tool(combatChannel, firstIntent, { name: "dispatch_work_step", arguments: { intent: firstIntent } });
+  assert.equal(first.result.outcome, "sent");
+  assert.equal(first.result.stepSeq, 1);
+  assert.equal(first.result.reusedLease, false);
+  const workId: string = first.result.workId;
+  const work = f.store.getWork(workId)!;
+  const firstWatermark = work.lastProjectedTurnSeq;
+  assert.equal(firstWatermark, f.store.getBucketTurnByMessage(combatChannel, first.messageId)?.turnSeq);
+  assert.ok(work.herdrAddress && work.sessionPath && work.worktreePath && work.receiptPath && work.branchName);
+  assert.match(work.sessionPath, /\/session\.jsonl$/);
+  assert.match(work.receiptPath, /\/receipts\/step-1\.json$/);
+  const session = { type: "session", id: "sess-134-e2e", cwd: realpathSync(work.worktreePath) };
+  writeFileSync(work.sessionPath, `${JSON.stringify(session)}\n`);
+  const summary = "Initial damage rule is implemented";
+  const artifact = "docs/combat-result.md";
+  const afterDispatch = f.model.history.length;
+  const messageCount = f.messages.length;
+  f.receipt(work, { status: "completed", summary: `${summary} ${sensitive}`, artifacts: [artifact] });
+  assert.deepEqual((await f.executor.pollActive()).map(item => item.state), ["idle_warm"]);
+  assert.equal(f.model.history.length, afterDispatch, "the worker receipt did not invoke the model");
+  const notices = f.messages.slice(messageCount);
+  assert.equal(notices.length, 1);
+  const card = notices[0]!;
+  assert.equal(card.channelId, combatChannel);
+  assert.equal(card.options?.replyTo, undefined);
+  for (const field of [workId, "Step 1", "热待命", summary, artifact]) assert.ok(card.content.includes(field), field);
+  assert.doesNotMatch(card.content, /ghp_onlyForVerticalFixture|private-file/);
+  assert.equal(f.launches.length, 1);
+
+  f.advance(21 * 60_000);
+  await f.tick();
+  const asleep = f.store.getWork(workId)!;
+  assert.equal(asleep.status, "hibernated");
+  assert.equal(asleep.herdrAddress, null);
+  assert.equal(asleep.piSessionId, session.id);
+  assert.deepEqual(f.terminalCleanup, [["kill", work.herdrAddress], ["rm", work.herdrAddress]]);
+  assert.equal(f.terminals.has(work.herdrAddress), false);
+
+  f.setTime(local(11, 4));
+  assert.equal(f.store.getActiveBucket(combatChannel)?.bucketId, dayOne.bucketId);
+  const afterCutoff = "Continue the damage discussion after cutoff";
+  const firstDayTwoCall = f.model.history.length;
+  await discordMessage(combatChannel, afterCutoff);
+  const dayTwo = f.store.getActiveBucket(combatChannel)!;
+  assert.match(dayTwo.bucketId, /^bkt_.*_2026-06-11$/);
+  const closed = f.store.getBucket(dayOne.bucketId)!;
+  assert.equal(closed.status, "closed");
+  assert.ok(closed.closingSummary?.includes(codePrompt));
+  assert.equal(dayTwo.carryoverSummary, closed.closingSummary);
+  const modelUsers: { content: string }[] = JSON.parse(f.model.history[firstDayTwoCall]!);
+  const seed = modelUsers.find(message => message.content.startsWith("前一日摘要\n"));
+  assert.ok(seed);
+  assert.ok(seed.content.includes(`前一日摘要\n${closed.closingSummary}`));
+  const leaseList = seed.content.split("当前未结租约\n")[1];
+  assert.ok(leaseList?.includes(`- ${workId}`));
+  assert.ok(leaseList.includes("Step 1"));
+  assert.ok(leaseList.includes(summary));
+  assert.ok(leaseList.includes(work.branchName), "the carryover lease list identifies the original coding branch");
+  assert.equal(modelUsers.filter(message => message.content.startsWith("[控制面观察]") &&
+    message.content.includes(summary) && message.content.includes(artifact)).length, 1);
+  assert.equal(f.launches.length, 1);
+
+  // A comment on the original branch reaches the topic while its lease is still asleep.
+  const lateNote = "Late review of the damage branch";
+  const beforeComment = f.messages.length;
+  const handoffSeq = f.store.getLatestHandoffSeq(combatChannel);
+  f.comment(bucketRepoA, 134, lateNote, "fixture-pr-comment", work.branchName);
+  await f.consume();
+  await eventually(() => f.messages.slice(beforeComment).some(message => message.content.includes(lateNote)));
+  assert.deepEqual(f.messages.slice(beforeComment).filter(message => message.content.includes(lateNote)).map(message => message.channelId), [combatChannel]);
+  const lateEvents = f.store.listHandoffEventsAfter(combatChannel, handoffSeq).filter(event => event.kind === "late_github_event");
+  assert.equal(lateEvents.length, 1);
+  assert.equal(lateEvents[0]!.workId, workId);
+  assert.equal(lateEvents[0]!.repo, bucketRepoA);
+  assert.equal(JSON.parse(lateEvents[0]!.payloadRedacted).bucketId, dayTwo.bucketId);
+  assert.match(lateEvents[0]!.payloadRedacted, /Late review of the damage branch/);
+  assert.equal(f.store.getWork(workId)?.status, "hibernated");
+  assert.equal(f.launches.length, 1);
+
+  const secondIntent = "Refine the damage rule after review";
+  const second = await tool(combatChannel, secondIntent, { name: "dispatch_work_step", arguments: { intent: secondIntent } });
+  assert.equal(second.result.workId, workId);
+  assert.equal(second.result.reusedLease, true);
+  assert.equal(second.result.stepSeq, 2);
+  assert.equal(second.result.outcome, "sent");
+  const awake = f.store.getWork(workId)!;
+  assert.equal(awake.status, "running");
+  assert.equal(awake.piSessionId, session.id);
+  assert.ok(awake.herdrAddress);
+  assert.notEqual(awake.herdrAddress, work.herdrAddress);
+  assert.equal(awake.worktreePath, work.worktreePath);
+  assert.equal(f.launches.length, 2);
+  const wake = f.launches[1]!;
+  assert.ok(wake.includes("--session"));
+  assert.equal(wake[wake.indexOf("--session") + 1], work.sessionPath);
+  assert.equal(readFileSync(work.sessionPath, "utf8"), `${JSON.stringify(session)}\n`);
+  const stepTwo = f.store.getWorkStep(workId, 2)!;
+  assert.match(stepTwo.contextPath!, /\/steps\/step-2-context\.md$/);
+  const markdown = readFileSync(stepTwo.contextPath!, "utf8");
+  const expectedTurns = f.store.listChannelTurnsAfter(combatChannel, firstWatermark);
+  assert.deepEqual(expectedTurns.map(turn => turn.promptRedacted), [afterCutoff, secondIntent]);
+  assert.deepEqual([...markdown.matchAll(/^- #(\d+) 问：/gm)].map(match => Number(match[1])), expectedTurns.map(turn => turn.turnSeq));
+  for (const turn of expectedTurns) assert.ok(markdown.includes(`问：${turn.promptRedacted}`));
+  assert.ok(!markdown.includes(codePrompt));
+  assert.ok(!markdown.includes(`问：${firstIntent}`));
+  assert.match(markdown, /Step 1 \(completed\).*Initial damage rule is implemented.*docs\/combat-result\.md/);
+  assert.doesNotMatch(markdown, /ghp_onlyForVerticalFixture|private-file/);
+  assert.equal(awake.lastProjectedTurnSeq, expectedTurns.at(-1)!.turnSeq);
+
+  const search: ToolRequest = { name: "search_past_buckets", arguments: { query: keyword, scope: "repo" } };
+  const sameRepo = await tool(channel, "Search our repository history", search);
+  assert.equal(sameRepo.result.length, 1);
+  assert.equal(sameRepo.result[0].bucketId, dayOne.bucketId);
+  assert.equal(sameRepo.result[0].channelId, combatChannel);
+  assert.equal(sameRepo.result[0].promptRedacted, codePrompt);
+  await discordMessage(channel, `/buckets ${keyword}`);
+  assert.ok(f.messages.at(-1)!.content.includes(`2026-06-10 · <#${combatChannel}> · ${codePrompt}`));
+  const otherRepo = await tool(designChannel, "Search the second repository history", search);
+  assert.deepEqual(otherRepo.result, []);
+  await discordMessage(designChannel, `/buckets ${keyword}`);
+  assert.equal(f.messages.at(-1)!.content, "没有匹配的分桶记录。");
+  assert.equal(f.launches.length, 2);
+
+  const otherWork = await tool(designChannel, "Implement the second repository change", {
+    name: "dispatch_work_step", arguments: { intent: "Implement the second repository change" },
+  });
+  assert.equal(otherWork.result.outcome, "sent");
+  const fleet = await tool(opsChannel, "Inspect fleet health", { name: "inspect_fleet", arguments: {} });
+  assert.deepEqual(fleet.result.works.map((item: WorkRecord) => [item.repo, item.workId]).sort(),
+    [[bucketRepoA, workId], [bucketRepoB, otherWork.result.workId]]);
+  assert.equal(fleet.result.health.ok, true);
+  assert.equal(fleet.result.health.ready, true);
+  const denied = await tool(opsChannel, "Attempt an operations-channel write", {
+    name: "dispatch_work_step", arguments: { intent: "Change a repository from operations" },
+  });
+  assert.deepEqual(denied.result, { ok: false, error: "请在绑定目标仓库的频道里派发工作。" });
+  assert.equal(f.launches.length, 3);
+  assert.equal(f.store.listWorks().length, 2);
 });
 
 test("vertical: watchdog relay_stalled stays quiet on an idle relay and fires only on genuine stalls", { timeout: 15_000 }, async context => {

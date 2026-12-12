@@ -38,6 +38,7 @@ export type PullRequestState = {
   kind: "pull_request";
   state: "open" | "closed";
   headSha: string;
+  headRef?: string;
   baseRef?: string | null;
   draft: boolean;
   closedAt: string | null;

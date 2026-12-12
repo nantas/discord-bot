@@ -1,0 +1,54 @@
+# 多频道分桶与休眠租约运维
+
+本手册覆盖多频道权限、自然日分桶、可休眠编码租约、工作树归档与零进程只读检视的日常运维。所有排查优先使用只读 CLI 与 Discord 命令，不直接写业务账本。 [领域门禁](../SKILL.md#domain-gates) · [系统架构](../../../../docs/architecture/system-architecture.md)
+
+## 多频道与全局 `ops` 权限核查
+
+每仓绑定一个 `primary` 和若干 `topic` 频道，另有无仓全局 `ops` 频道。权限由实例配置与单仓工作流合并而成，`/reload` 全量校验后原子发布快照；无效配置热加载时沿用上一份有效快照。 [频道绑定与权限](../../../../docs/architecture/workflow-config-schema.md#频道绑定与权限)
+
+- `triggerMode` 默认 `all_authorized`：审批组成员可免 `@bot` 直接聊天，未授权账号的普通闲聊被静默忽略；`mention_only` 要求普通消息显式提及 Bot。两种模式均放行显式命令与提及，再经鉴权。
+- 仓库频道可按 `allowCrossRepoRead` 跨仓只读；写操作锁死本仓，要求频道绑定该仓且发起人属于该仓审批组。`ops` 频道可跨仓只读，禁止任何仓库写入。
+- 核查顺序：`/repos` 确认注册表条目，`/reload` 应用并确认新策略生效，再以获准身份和未授权账号各发一条消息验证直聊与静默行为。
+
+## 自然日 `04:00` 分桶与水位线排查
+
+对话按本地时间 `04:00` 切桶，新桶继承前日脱敏摘要、未结租约和频道最新水位线。每频道至多一个活跃桶。
+
+- `/buckets [关键词]` 列出频道历史桶；关键词检索走 `bucket_turns` 的 FTS5 索引（进程内工具 `search_past_buckets`），检索结果限定同频道或同仓，无跨仓泄漏。
+- 交接事件按序追加到业务账本的 `handoff_events`；对话库 `control-plane.sqlite3` 每次对话前按序拉取更高序号事件，逐条事务写入并推进水位线，业务账本不反向保存确认列。
+- 水位线卡住或重复时，只读打开 `stateDir/control-plane.sqlite3` 检查 `BucketSyncDoc` 的 `syncedHandoffSeq`，并与 `handoff_events` 最大序号对照；崩溃续传从已提交水位线开始，不应出现丢失或重复。诊断只读，不手工改库。
+
+## 可休眠分步编码租约运维
+
+默认流转：在频道内用自然语言派发 -> 控制面绑定或续接该频道唯一未结租约并启动隔离工作树中的原生 Pi -> 工兵回执后直出脱敏结构化结果卡 -> 完成 `completed` 转入 `idle_warm` 热待命 -> 空闲满 20 分钟回收进程转 `hibernated` -> 后续对话凭不可变 `pi_session_id` 校验后冷唤醒。已有未结租约时请求新租约须先 `/close` 或 `/close handoff`。 [裁决与终态](../../../../docs/architecture/control-execution-protocol.md#裁决与终态)
+
+排障用只读 CLI，注意 `--state-dir` 须为绝对路径：
+
+```sh
+node cli.ts works --state-dir "$state_dir" --json
+node cli.ts audit --state-dir "$state_dir" --json
+```
+
+- `works` 输出各租约的 `status`、`consumed_step_seq`、`pi_session_id` 与目标；`idle_warm` 表示终端热待命，`hibernated` 表示进程已回收但会话与工作树保留。
+- `audit` 对照本机 Herdr 清单核对未结租约的终端。清单不完整时状态为 `unknown`；`hibernated` 租约无终端属于正常休眠；未休眠租约在完整清单中缺失已绑定地址时报告 `absent`，地址对应其他名称或路径时报告 `ownership_mismatch`。
+- 冷唤醒失败常见于会话校验：确认 `session.jsonl` 首行 `type` 为 `session`、`id` 与 `pi_session_id` 一致且 `cwd` 与工作树真实路径一致；校验失败执行器拒绝启动并保留现场，不覆盖会话文件。
+
+## 7 天干净工作树归档与显式回收
+
+自 `hibernated_at` 起满 7 天未唤醒，且确认无终端占用、工作树干净且无领先提交时自动归档。脏、领先或清洁度无法确认的工作树永久保留；归属未知时保留资源并记录摩擦。
+
+显式回收在 Discord 进行：
+
+- `/close`：完成或停止当前租约并回收自建资源，仅对干净工作树执行安全检查后删除。
+- `/close handoff`：移交人工，租约转 `handed_off`，终端与工作树继续保留现场。
+- `/stop` 保留为 `/close` 的兼容别名。
+
+归档或回收前先跑 `node cli.ts audit --state-dir "$state_dir" --json` 确认无 `absent` 或 `ownership_mismatch`；保留类结果须人工核实归属后再决定是否回收。
+
+## 迟到 GitHub 事件与零进程只读检视
+
+查询状态（`/status`、`/works`、`/gates`、`/frictions`）、查 Issue、对受信仓库基准分支的 Git 只读检视（`read_repo_at_ref`、`github_ask_tools`）以及普通事件分流均不创建工作树、不启动 Herdr 进程。旧桶关闭后的迟到 GitHub 事件写入 `handoff_events` 并路由至原频道当前活跃桶；引用工作 ID 或匹配租约分支的事件回到原发起频道。检视耗 CPU 或磁盘属正常，不代表产生了执行面资源；确认"零进程"以 `node cli.ts works --state-dir "$state_dir" --json` 中无新增运行中租约为准。
+
+## 验收证据
+
+运维验证按改动路由至 L1 与适用的 L2/L4，记录命令、退出码与脱敏结果。 [验证矩阵](../SKILL.md#按改动路由的验证矩阵) · [本机巡检](durable-agent-ops.md#日常只读巡检)

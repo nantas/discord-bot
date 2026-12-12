@@ -366,6 +366,7 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
       const pr = await get(`${repository}/pulls/${number}`, signal, verifyRepository);
       const baseRepository = jsonObject(jsonObject(pr?.base)?.repo);
       const headSha = jsonObject(pr?.head)?.sha;
+      const headRef = jsonObject(pr?.head)?.ref;
       if (baseRepository?.id !== ref.repository.id || pr?.number !== number ||
         (pr.state !== "open" && pr.state !== "closed") || typeof headSha !== "string" || typeof pr.updated_at !== "string" ||
         typeof pr.draft !== "boolean" || typeof pr.merged !== "boolean" || (pr.closed_at !== null && typeof pr.closed_at !== "string")) {
@@ -375,7 +376,7 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
       const scopeFingerprint = stableKey(textOrNull(pr.title), textOrNull(pr.body), textOrNull(baseRef));
       const author = readAuthor(pr.user);
       const mergedBy = pr.merged_by == null ? undefined : readAuthor(pr.merged_by) ?? null;
-      return { kind, title: textOrNull(pr.title), state: pr.state, headSha, ...(typeof baseRef === "string" && { baseRef }), draft: pr.draft, merged: pr.merged,
+      return { kind, title: textOrNull(pr.title), state: pr.state, headSha, ...(typeof headRef === "string" && headRef.trim() ? { headRef } : {}), ...(typeof baseRef === "string" && { baseRef }), draft: pr.draft, merged: pr.merged,
         closedAt: pr.closed_at, updatedAt: pr.updated_at,
         ...(author && { author }), ...(mergedBy !== undefined && { mergedBy }), ...(includeApprovalScope && { scopeFingerprint }) };
     }

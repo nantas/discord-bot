@@ -56,5 +56,11 @@ test("the packaged workflow declares its primary Discord channel", () => {
 test("the control-plane conversation prompt is a nonempty packaged file", () => {
   const prompt = readFileSync(new URL("./prompts/control-plane.md", import.meta.url), "utf8");
   assert.ok(prompt.trim().length > 200);
-  for (const tool of ["inspect", "start_work", "send_work", "stop_work"]) assert.ok(prompt.includes(`\`${tool}\``), tool);
+  for (const tool of ["inspect_fleet", "search_past_buckets", "read_repo_at_ref", "dispatch_work_step", "close_work_lease"]) {
+    assert.ok(prompt.includes(`\`${tool}\``), tool);
+  }
+  assert.match(prompt, /GitHub 只读工具/);
+  assert.match(prompt, /零工作进程启动/);
+  assert.match(prompt, /运维频道对工作租约只读/);
+  assert.match(prompt, /避免重复播报/);
 });

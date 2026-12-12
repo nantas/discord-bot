@@ -79,7 +79,8 @@ function fakeWorktree(base: string) {
 
 interface Harness {
   root: string; repoRoot: string; store: ControlStore; herdr: ReturnType<typeof fakeHerdr>; wt: ReturnType<typeof fakeWorktree>;
-  executor: HerdrExecutor; updates: { workId: string; status: string; summary: string | null; reason: string | null; stepSeq?: number; artifacts?: readonly string[] }[]; gates: string[];
+  executor: HerdrExecutor; deps: ConstructorParameters<typeof HerdrExecutor>[0];
+  updates: { workId: string; status: string; summary: string | null; reason: string | null; stepSeq?: number; artifacts?: readonly string[] }[]; gates: string[];
   clock: { now: number; sleeps: number[]; afterSleep?: () => void };
   receipt: (workId: string, value: unknown) => void; createWork: (workId: string) => void;
 }
@@ -124,20 +125,21 @@ async function harness(context: TestContext, options: { worktreePath?: string } 
   if (options.worktreePath) wt.path = () => options.worktreePath!;
   const updates: Harness["updates"] = [];
   const gates: Harness["gates"] = [];
-  const executor = new HerdrExecutor({
+  const deps: ConstructorParameters<typeof HerdrExecutor>[0] = {
     store, stateDir, policy, hcExec: herdr.hcExec, worktrees: wt,
     now: () => clock.now, readyTimeoutMs: 300,
     sleep: async ms => { clock.sleeps.push(ms); clock.now += ms; clock.afterSleep?.(); },
     onWorkUpdate: event => { updates.push(event); },
     onGateOpened: event => { gates.push(event.gate.gateId); },
-  });
+  };
+  const executor = new HerdrExecutor(deps);
   const createWork = (workId: string) => store.createWork({ workId, repo: "owner/repo", channelId: channel, threadId: null, requesterId: "u1", objective: "Fix the failing test" });
   const receipt = (workId: string, value: unknown) => {
     const work = store.getWork(workId)!;
     assert.ok(work.receiptPath, "receipt path is recorded at launch");
     writeFileSync(work.receiptPath, typeof value === "string" ? value : JSON.stringify(value));
   };
-  return { root, repoRoot, store, herdr, wt, executor, updates, gates, clock, receipt, createWork };
+  return { root, repoRoot, store, herdr, wt, executor, deps, updates, gates, clock, receipt, createWork };
 }
 
 test("start launches Pi only inside the isolated worktree, writes task.md and records the terminal", async context => {
@@ -391,6 +393,8 @@ test("stop with handed_off preserves the terminal and worktree; stop with stoppe
   assert.deepEqual(h.store.listFrictions({ workId: "w-1" }).map(friction => friction.kind), ["forced_handoff"]);
   assert.equal(h.store.listOpenGates("w-1").length, 0, "open gates are superseded");
   assert.equal(h.updates.at(-1)?.status, "handed_off");
+  assert.deepEqual(JSON.parse(h.store.listHandoffEventsAfter(channel).at(-1)!.payloadRedacted),
+    { status: "handed_off", herdr: "preserved", worktreeStatus: null });
   assert.deepEqual(await h.executor.stop("w-1", "handed_off"), { outcome: "already_terminal", status: "handed_off" });
   assert.deepEqual(await h.executor.stop("w-1", "stopped"), { outcome: "disposition_conflict", status: "handed_off" });
   assert.deepEqual(await h.executor.stop("missing", "stopped"), { outcome: "not_found" });
@@ -420,6 +424,30 @@ test("stop with handed_off preserves the terminal and worktree; stop with stoppe
   assert.deepEqual(blocked.outcome === "committed_terminal" && blocked.worktree, { status: "blocked", reason: "dirty_worktree" });
   assert.deepEqual(h.store.listFrictions({ workId: "w-3" }).map(friction => friction.kind), ["watchdog_alert"]);
   assert.ok(h.store.getWork("w-3")?.worktreePath, "a blocked worktree path stays recorded for the operator");
+});
+
+test("done closes clean leases and preserves dirty worktrees", async context => {
+  const h = await harness(context);
+  for (const cleanliness of ["clean", "dirty_or_ahead", "unavailable"] as const) {
+    const id = `w-${cleanliness}`;
+    h.createWork(id);
+    const started = await h.executor.start(id);
+    assert.equal(started.outcome, "started");
+    if (started.outcome !== "started") throw new Error("not started");
+    h.wt.cleanliness = cleanliness;
+    const result = await h.executor.stop(id, "done");
+    assert.equal(result.outcome, "committed_terminal");
+    if (result.outcome !== "committed_terminal") throw new Error("not closed");
+    assert.equal(result.work.status, "done");
+    assert.equal(result.work.errorReason, null);
+    assert.equal(result.herdr, "killed");
+    assert.equal(h.wt.cleaned.includes(started.worktreePath), cleanliness === "clean");
+    assert.equal(existsSync(started.worktreePath), cleanliness !== "clean");
+    assert.equal(h.store.listFrictions({ workId: id }).some(item => item.kind === "watchdog_alert"), cleanliness !== "clean");
+    assert.deepEqual(JSON.parse(h.store.listHandoffEventsAfter(channel).at(-1)!.payloadRedacted),
+      { status: "done", herdr: "killed", worktreeStatus: cleanliness === "clean" ? "removed" : cleanliness === "unavailable" ? "unavailable" : "blocked" });
+    assert.equal(h.updates.at(-1)?.reason, "closed");
+  }
 });
 
 test("stop never kills a terminal the Bot does not own and tolerates an unknown inventory", async context => {
@@ -654,6 +682,45 @@ async function hibernate(h: Harness) {
   assert.equal(h.herdr.terminals.size, 0);
   return work;
 }
+
+test("external evidence is forwarded only to the owned live terminal of a stepped lease", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  const step = await dispatch(h);
+  if (step.outcome !== "sent") throw new Error(`Unexpected dispatch: ${step.outcome}`);
+  assert.deepEqual(await h.executor.send(leaseId, "ordinary follow-up"), { outcome: "failed", workId: leaseId, reason: "step_dispatch_required" });
+  const assertDelivery = async (text: string) => {
+    assert.deepEqual(await h.executor.deliverLiveExternal(leaseId, text),
+      { outcome: "sent", workId: leaseId, address: step.address, launched: false });
+    assert.deepEqual(h.herdr.calls.at(-1), ["send", step.address, text.replace(secret, "[REDACTED]")]);
+    assert.equal(h.store.listWorkSteps(leaseId).length, 1);
+  };
+  await assertDelivery(`external while running ${secret}`);
+  writeSession(h);
+  h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 1, status: "completed", summary: "Done" });
+  assert.equal((await h.executor.inspectOne(leaseId)).state, "idle_warm");
+  await assertDelivery("external while warm");
+
+  const terminal = h.herdr.terminals.get(step.address)!;
+  const ownedName = terminal.name;
+  terminal.name = "unrelated-terminal";
+  const sendCount = h.herdr.sent.length;
+  assert.deepEqual(await h.executor.deliverLiveExternal(leaseId, "external with conflicting ownership"),
+    { outcome: "failed", workId: leaseId, reason: "terminal_not_live" });
+  assert.equal(h.herdr.sent.length, sendCount);
+  terminal.name = ownedName;
+  h.clock.now += idleTtlMs;
+  await h.executor.reapIdleLeases();
+  assert.equal(h.store.getWork(leaseId)?.status, "hibernated");
+  const callCount = h.herdr.calls.length;
+  assert.deepEqual(await h.executor.deliverLiveExternal(leaseId, "external while asleep"),
+    { outcome: "failed", workId: leaseId, reason: "lease_not_live" });
+  assert.equal(h.herdr.calls.length, callCount, "hibernated delivery requires no Herdr invocation");
+  h.store.transitionWork(leaseId, "done");
+  assert.deepEqual(await h.executor.deliverLiveExternal(leaseId, "external after close"), { outcome: "ignored_terminal", status: "done" });
+  assert.deepEqual(await h.executor.deliverLiveExternal("missing", "external without a lease"), { outcome: "not_found" });
+  assert.equal(h.herdr.calls.length, callCount);
+});
 
 function assertPiCommand(args: string[], sessionPath: string) {
   const dirs = [dirname(process.execPath), "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
@@ -1134,3 +1201,166 @@ for (const agent of [undefined, "pi"]) {
     assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "pending");
   });
 }
+
+test("stop recovers atomically if a prior lease_closed handoff journal write failed", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  const started = await h.executor.start(leaseId);
+  assert.equal(started.outcome, "started");
+
+  h.store.db.exec("CREATE TRIGGER fail_close BEFORE INSERT ON handoff_events BEGIN SELECT RAISE(ABORT, 'close_write_failed'); END");
+  await assert.rejects(h.executor.stop(leaseId, "done"), /close_write_failed/);
+  h.store.db.exec("DROP TRIGGER fail_close");
+
+  assert.notEqual(h.store.getWork(leaseId)?.status, "done", "work must remain non-terminal when lease_closed fails");
+  const retry = await h.executor.stop(leaseId, "done");
+  assert.equal(retry.outcome, "committed_terminal");
+  if (retry.outcome !== "committed_terminal") throw new Error("expected committed_terminal");
+  assert.equal(retry.work.status, "done");
+  assert.equal(h.store.listHandoffEventsAfter(channel).filter(e => e.kind === "lease_closed").length, 1);
+});
+
+test("interrupted stop is protected from pollActive while it cannot commit and converges on retry", async context => {
+  for (const mode of ["stepped", "legacy"] as const) {
+    const h = await harness(context);
+    h.createWork(leaseId);
+    if (mode === "stepped") {
+      assert.equal((await dispatch(h)).outcome, "sent");
+      writeSession(h);
+    } else {
+      assert.equal((await h.executor.start(leaseId)).outcome, "started");
+    }
+
+    h.store.db.exec("CREATE TRIGGER fail_close BEFORE INSERT ON handoff_events WHEN NEW.kind = 'lease_closed' BEGIN SELECT RAISE(ABORT, 'close_write_failed'); END");
+    await assert.rejects(h.executor.stop(leaseId, "done"), /close_write_failed/);
+    assert.equal(h.store.getWork(leaseId)?.status, "running");
+    assert.equal(h.herdr.terminals.size, 0);
+    assert.ok(h.store.getRuntimeMeta(`lease_close:${leaseId}`), "lease_close marker must persist after failed commit");
+
+    // A restarted executor only sees the persisted close marker, never in-memory state.
+    const restarted = new HerdrExecutor({ ...h.deps });
+    // Watchdog pollActive retries the committed close and can neither fail the lease nor clear its marker uncommitted.
+    const polledBeforeDrop = await restarted.pollActive();
+    assert.deepEqual(polledBeforeDrop, [{ state: "unknown", workId: leaseId }]);
+    assert.equal(h.store.getWork(leaseId)?.status, "running");
+    assert.ok(h.store.getRuntimeMeta(`lease_close:${leaseId}`), "a failed retry keeps the committed close marker");
+    assert.equal(h.store.listHandoffEventsAfter(channel).filter(e => e.kind === "lease_closed").length, 0);
+
+    h.store.db.exec("DROP TRIGGER fail_close");
+    const polledAfterDrop = await restarted.pollActive();
+    assert.equal(polledAfterDrop.length, 1);
+    assert.equal(polledAfterDrop[0]?.state, "terminal", "the watchdog finishes the interrupted close without another manual close");
+    const converged = h.store.getWork(leaseId)!;
+    assert.equal(converged.status, "done");
+    assert.equal(converged.worktreePath, null);
+    assert.equal(h.store.listHandoffEventsAfter(channel).filter(e => e.kind === "lease_closed").length, 1);
+    assert.equal(h.store.getRuntimeMeta(`lease_close:${leaseId}`), undefined, "lease_close marker must be cleared on commit");
+
+    assert.deepEqual(await restarted.stop(leaseId, "done"), { outcome: "already_terminal", status: "done" });
+    assert.deepEqual(await restarted.stop(leaseId, "handed_off"), { outcome: "disposition_conflict", status: "done" });
+    assert.equal(h.herdr.terminals.size, 0);
+    assert.equal(h.store.listHandoffEventsAfter(channel).filter(e => e.kind === "lease_closed").length, 1);
+    assert.equal(h.store.listFrictions({ workId: leaseId, kind: "herdr_dead" }).length, 0);
+  }
+});
+
+test("a conflicting handoff after an interrupted done close finishes the original close intent", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  assert.equal((await dispatch(h)).outcome, "sent");
+  writeSession(h);
+  const worktreePath = h.store.getWork(leaseId)!.worktreePath!;
+
+  h.store.db.exec("CREATE TRIGGER fail_close BEFORE INSERT ON handoff_events WHEN NEW.kind = 'lease_closed' BEGIN SELECT RAISE(ABORT, 'close_write_failed'); END");
+  await assert.rejects(h.executor.stop(leaseId, "done"), /close_write_failed/);
+  h.store.db.exec("DROP TRIGGER fail_close");
+  assert.equal(existsSync(worktreePath), false, "the interrupted close already removed the worktree");
+  assert.deepEqual(h.store.getRuntimeMeta(`lease_close:${leaseId}`), { disposition: "done", worktreeRemoved: true });
+
+  // The restarted executor sees a committed done close; a handed_off request may never overwrite it with a false receipt.
+  const restarted = new HerdrExecutor({ ...h.deps });
+  assert.deepEqual(await restarted.stop(leaseId, "handed_off"), { outcome: "disposition_conflict", status: "done" });
+  const work = h.store.getWork(leaseId)!;
+  assert.equal(work.status, "done");
+  assert.equal(work.worktreePath, null);
+  assert.equal(work.errorReason, null);
+  const closeEvents = h.store.listHandoffEventsAfter(channel).filter(e => e.kind === "lease_closed");
+  assert.equal(closeEvents.length, 1, "the original close writes exactly one receipt");
+  assert.deepEqual(JSON.parse(closeEvents[0]!.payloadRedacted), { status: "done", herdr: "absent", worktreeStatus: "removed" });
+  assert.equal(h.store.getRuntimeMeta(`lease_close:${leaseId}`), undefined);
+  assert.deepEqual(h.store.listFrictions({ workId: leaseId, kind: "forced_handoff" }), [], "a conflicting handoff never records a preserved handoff");
+  assert.equal(h.wt.cleaned.length, 1, "convergence never cleans an already removed worktree twice");
+});
+
+test("stop retry after worktree removal clears worktreePath with zero watchdog_alert frictions", async context => {
+  const h = await harness(context);
+  const baseInspect = h.wt.inspectCleanliness!;
+  h.wt.inspectCleanliness = async (repoRoot, base, workspace) =>
+    existsSync(workspace) ? baseInspect(repoRoot, base, workspace) : "unavailable";
+
+  h.createWork(leaseId);
+  assert.equal((await dispatch(h)).outcome, "sent");
+  writeSession(h);
+  const worktreePath = h.store.getWork(leaseId)!.worktreePath!;
+  assert.equal(existsSync(worktreePath), true);
+
+  h.store.db.exec("CREATE TRIGGER fail_close BEFORE INSERT ON handoff_events WHEN NEW.kind = 'lease_closed' BEGIN SELECT RAISE(ABORT, 'close_write_failed'); END");
+  await assert.rejects(h.executor.stop(leaseId, "done"), /close_write_failed/);
+  assert.equal(existsSync(worktreePath), false, "first stop removes the worktree directory on disk");
+  assert.equal(h.store.getWork(leaseId)?.worktreePath, worktreePath, "rolled-back DB still retains old worktreePath");
+  assert.deepEqual(h.store.getRuntimeMeta(`lease_close:${leaseId}`), { disposition: "done", worktreeRemoved: true });
+
+  h.store.db.exec("DROP TRIGGER fail_close");
+  const retry = await h.executor.stop(leaseId, "done");
+  assert.equal(retry.outcome, "committed_terminal");
+  if (retry.outcome !== "committed_terminal") throw new Error("expected committed_terminal");
+  assert.deepEqual(retry.worktree, { status: "removed" });
+  assert.equal(retry.work.status, "done");
+  assert.equal(retry.work.worktreePath, null);
+  assert.equal(h.wt.inspected.length, 1, "retry must not re-inspect an already removed worktree");
+  assert.equal(h.wt.cleaned.length, 1, "retry must not re-clean an already removed worktree");
+  assert.equal(h.store.listFrictions({ workId: leaseId, kind: "watchdog_alert" }).length, 0);
+  const closeEvents = h.store.listHandoffEventsAfter(channel).filter(e => e.kind === "lease_closed");
+  assert.equal(closeEvents.length, 1);
+  assert.equal(JSON.parse(closeEvents[0]!.payloadRedacted).worktreeStatus, "removed");
+  assert.equal(h.store.getRuntimeMeta(`lease_close:${leaseId}`), undefined);
+});
+
+test("pollActive converges hibernated leases with pending lease_close markers while skipping normal hibernated leases", async context => {
+  const h = await harness(context);
+  await hibernate(h);
+
+  const otherId = "w-lease-normal";
+  const otherSessionId = "51033e70-8501-408a-97c7-7f804653c8bd";
+  h.createWork(otherId);
+  assert.equal((await h.executor.dispatchStep({ workId: otherId, intentRedacted: "Normal hibernated lease", contextMarkdown: "Ctx" })).outcome, "sent");
+  const otherWork = h.store.getWork(otherId)!;
+  writeFileSync(otherWork.sessionPath!, `${JSON.stringify({ type: "session", version: 3, id: otherSessionId, cwd: otherWork.worktreePath! })}\n`);
+  h.receipt(otherId, { version: 2, workId: otherId, stepSeq: 1, status: "completed", summary: "Normal step complete" });
+  assert.equal((await h.executor.inspectOne(otherId)).state, "idle_warm");
+  h.clock.now += idleTtlMs;
+  await h.executor.reapIdleLeases();
+  assert.equal(h.store.getWork(otherId)?.status, "hibernated");
+
+  h.store.db.exec("CREATE TRIGGER fail_close BEFORE INSERT ON handoff_events WHEN NEW.kind = 'lease_closed' BEGIN SELECT RAISE(ABORT, 'close_write_failed'); END");
+  await assert.rejects(h.executor.stop(leaseId, "done"), /close_write_failed/);
+  assert.deepEqual(h.store.getRuntimeMeta(`lease_close:${leaseId}`), { disposition: "done", worktreeRemoved: true });
+  assert.equal(h.store.getWork(leaseId)?.status, "hibernated");
+
+  h.store.db.exec("DROP TRIGGER fail_close");
+  const restarted = new HerdrExecutor({ ...h.deps });
+  const results = await restarted.pollActive();
+  assert.equal(results.length, 1);
+  assert.equal(results[0]!.state, "terminal");
+  if (results[0]!.state !== "terminal") throw new Error("expected terminal");
+  assert.equal(results[0]!.work.workId, leaseId);
+  assert.equal(results[0]!.work.status, "done");
+  assert.equal(results[0]!.work.worktreePath, null);
+  assert.equal(h.store.listHandoffEventsAfter(channel).filter(e => e.kind === "lease_closed").length, 1);
+  assert.equal(h.store.getRuntimeMeta(`lease_close:${leaseId}`), undefined);
+
+  assert.equal(h.store.getWork(otherId)?.status, "hibernated");
+  const callsAfterConvergence = h.herdr.calls.length;
+  assert.deepEqual(await restarted.pollActive(), []);
+  assert.equal(h.herdr.calls.length, callsAfterConvergence, "normal hibernated lease triggers zero Herdr calls in pollActive");
+});

@@ -743,6 +743,38 @@ export class ControlStore {
 
   getWork(workId: string): WorkRecord | undefined { return this.selectWork(workId); }
 
+  findWorksByBranch(repo: string, branchName: string, limit = 20): WorkRecord[] {
+    const rows = this.db.prepare(`SELECT * FROM works WHERE lower(trim(repo)) = ? AND branch_name = ?
+      ORDER BY CASE WHEN status IN ('running', 'blocked', 'idle_warm', 'hibernated') THEN 0 ELSE 1 END,
+      updated_at DESC, created_at DESC LIMIT ?`).all(this.normalizeRepo(repo), branchName, limit) as Record<string, unknown>[];
+    return rows.map(row => this.rowToWork(row));
+  }
+
+  findWorksMentionedInText(repo: string, text: string): WorkRecord[] {
+    const tokens = [...new Set(text.match(/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/g) ?? [])];
+    if (!tokens.length) return [];
+    const normalizedRepo = this.normalizeRepo(repo);
+    const seen = new Map<string, WorkRecord>();
+    for (let i = 0; i < tokens.length; i += 200) {
+      const batch = tokens.slice(i, i + 200);
+      const rows = this.db.prepare(`SELECT * FROM works WHERE lower(trim(repo)) = ? AND work_id IN (${batch.map(() => "?").join(", ")})
+        ORDER BY CASE WHEN status IN ('running', 'blocked', 'idle_warm', 'hibernated') THEN 0 ELSE 1 END,
+        updated_at DESC, created_at DESC`).all(normalizedRepo, ...batch) as Record<string, unknown>[];
+      for (const row of rows) {
+        const work = this.rowToWork(row);
+        const escaped = work.workId.replaceAll(/[$()*+.?[\\\]^{|}]/g, "\\$&");
+        if (new RegExp(`(^|[^A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])`).test(text)) {
+          seen.set(work.workId, work);
+        }
+      }
+    }
+    const unsettled = new Set<string>(["running", "blocked", "idle_warm", "hibernated"]);
+    return [...seen.values()].sort((a, b) =>
+      Number(unsettled.has(b.status)) - Number(unsettled.has(a.status)) ||
+      b.updatedAt.localeCompare(a.updatedAt) ||
+      b.createdAt.localeCompare(a.createdAt));
+  }
+
   listWorks(filter: { statuses?: readonly LeaseStatus[]; repo?: string; channelId?: string; limit?: number } = {}): WorkRecord[] {
     const clauses: string[] = [];
     const args: (string | number)[] = [];
@@ -912,7 +944,19 @@ export class ControlStore {
         this.setPendingResume(gate.workId, { gateId: gate.gateId, text: input.resumeText,
           receiptHash: gate.contextRef?.startsWith("receipt:") ? gate.contextRef.slice(8) : input.resumeReceiptHash ?? null });
       }
-      return { gate: this.getGate(input.gateId)!, replay: false };
+      const resolvedGate = this.getGate(input.gateId)!;
+      const work = this.selectWork(gate.workId);
+      if (work) {
+        this.appendHandoffEvent({
+          channelId: resolvedGate.channelId,
+          repo: work.repo,
+          workId: work.workId,
+          stepSeq: work.currentStepSeq || null,
+          kind: "gate_decided",
+          payload: { gateId: resolvedGate.gateId, decision: input.decision, option, note: resolvedGate.decisionNote },
+        });
+      }
+      return { gate: resolvedGate, replay: false };
     });
   }
 
@@ -1232,6 +1276,18 @@ export class ControlStore {
     return this.rowToBucketTurn(row);
   }
 
+  getBucketTurnByMessage(channelId: string, discordMessageId: string): BucketTurnRecord | undefined {
+    const row = this.db.prepare("SELECT * FROM bucket_turns WHERE channel_id = ? AND discord_message_id = ?")
+      .get(channelId, discordMessageId) as Record<string, unknown> | undefined;
+    return row && this.rowToBucketTurn(row);
+  }
+
+  listChannelTurnsAfter(channelId: string, afterTurnSeq = 0, limit = 200): BucketTurnRecord[] {
+    const rows = this.db.prepare("SELECT * FROM bucket_turns WHERE channel_id = ? AND turn_seq > ? ORDER BY turn_seq ASC LIMIT ?")
+      .all(channelId, afterTurnSeq, limit) as Record<string, unknown>[];
+    return rows.map(row => this.rowToBucketTurn(row));
+  }
+
   listBucketTurnsAfter(bucketId: string, afterTurnSeq = 0, limit = 200): BucketTurnRecord[] {
     const rows = this.db.prepare("SELECT * FROM bucket_turns WHERE bucket_id = ? AND turn_seq > ? ORDER BY turn_seq ASC LIMIT ?")
       .all(bucketId, afterTurnSeq, limit) as Record<string, unknown>[];
@@ -1428,6 +1484,12 @@ export class ControlStore {
       .run(input.channelId, repo, input.workId ?? null, input.stepSeq ?? null, input.kind, payloadRedacted, now);
     const row = this.db.prepare("SELECT * FROM handoff_events WHERE handoff_seq = ?").get(Number(info.lastInsertRowid)) as Record<string, unknown>;
     return this.rowToHandoffEvent(row);
+  }
+
+  getLatestHandoffSeq(channelId: string): number {
+    const row = this.db.prepare("SELECT coalesce(MAX(handoff_seq), 0) AS max_seq FROM handoff_events WHERE channel_id = ?")
+      .get(channelId) as { max_seq: number };
+    return Number(row.max_seq);
   }
 
   listHandoffEventsAfter(channelId: string, afterSeq = 0, limit = 200): HandoffEventRecord[] {

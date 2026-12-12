@@ -135,9 +135,9 @@ export async function openControlRuntime({ store, policy, port, github, isSelfAu
     onWorkUpdate: event => plane.onWorkUpdate(event).catch(error => report("工作状态通知失败", error)),
     onGateOpened: event => plane.presentGate(event).catch(error => report("确认卡发送失败", error)) });
   const plane: ControlPlane = new ControlPlane({ store, policy, executor, discord: discordPort, hcExec: runHerdr, health: snapshot, github: { fetcher: requestGitHub },
-    deploy: selfDeploy, shutdown, memory: () => memory, onError: error => report("控制面处理失败", error) });
+    deploy: selfDeploy, shutdown, now, memory: () => memory, onError: error => report("控制面处理失败", error) });
   const memory: ConversationPort = await openConversationMemory({ statePath: join(stateDir, "control-plane.sqlite3"), models, model, instructions,
-    tools: () => plane.tools(), now }).catch(error => { throw new Error("无法打开 Pi Durable SQLite 状态", { cause: error }); });
+    tools: () => plane.tools(), now, readHandoffEvents: (channelId, afterSeq) => store.listHandoffEventsAfter(channelId, afterSeq) }).catch(error => { throw new Error("无法打开 Pi Durable SQLite 状态", { cause: error }); });
 
   const readObject = createGitHubObjectReader(requestGitHub, undefined, true);
   const eventBus = new EventBus(store, eventTransport,

@@ -54,15 +54,24 @@ async function fixture(context: TestContext) {
   const policy = await PolicyProvider.create({ instancePath, registryPath: join(dir, "registry.json"), resolveSecret: () => "synthetic-credential" });
   const client = Object.assign(new EventEmitter(), { user: { id: botId } });
   const calls: string[] = [];
+  const chats = new Map<string, string[]>();
+  const stops: { workId: string; disposition: string }[] = [];
   const answers: string[] = [];
   const errors: unknown[] = [];
   const shutdown = new AbortController();
   const controlPlane = new ControlPlane({ policy, store, shutdown,
     discord: { async send(_channel, text) { answers.push(text); return "message"; } },
-    memory: () => ({ turnOf: () => undefined, async ask(_channel, _id, text) {
-      calls.push(text); return "回答";
-    }, async observe() {}, async close() {} }),
-    executor: {} as ControlPlaneDeps["executor"], hcExec: async () => "{}", health: () => ({}),
+    memory: () => ({ turnOf: () => undefined, async askBucket({ channelId, text }) {
+      calls.push(text);
+      const channelChats = chats.get(channelId) ?? [];
+      channelChats.push(text);
+      chats.set(channelId, channelChats);
+      return "回答";
+    }, async syncBucketHandoffs() { return 0; }, async askTriage() { return null; }, async close() {} }),
+    executor: { async stop(workId, disposition) {
+      stops.push({ workId, disposition });
+      return { outcome: "committed_terminal", work: store.transitionWork(workId, disposition).work, herdr: "absent", worktree: null };
+    } } as ControlPlaneDeps["executor"], hcExec: async () => "{}", health: () => ({}),
   });
   const wait = listenDiscord(client as unknown as Parameters<typeof listenDiscord>[0], {
     guildId, shutdown, policy, controlPlane: {
@@ -78,13 +87,13 @@ async function fixture(context: TestContext) {
       mentions: { users: new Set(options.mention ? [botId] : []) },
     });
   };
-  const interaction = (channelId: string, commandName?: string) => client.emit(Events.InteractionCreate, {
-    inGuild: () => true, guildId, channelId, user: { id: owner }, commandName, customId: "cpg:test:0", options: { data: [] },
+  const interaction = (channelId: string, commandName?: string, option?: { name: string; value: string }) => client.emit(Events.InteractionCreate, {
+    inGuild: () => true, guildId, channelId, user: { id: owner }, commandName, customId: "cpg:test:0", options: { data: option ? [option] : [] },
     isChatInputCommand: () => commandName !== undefined, isButton: () => commandName === undefined,
     reply: async ({ content }: { content: string }) => { answers.push(content); },
   });
   const invalidate = () => write(workflowPath, { ...workflow, discordChannels: [{ alias: "project", role: "topic" }] });
-  return { policy, calls, answers, errors, wait, message, interaction, setMode, invalidate };
+  return { policy, store, calls, chats, stops, answers, errors, wait, message, interaction, setMode, invalidate };
 }
 
 test("Discord admits only bound-channel authorized chatter and honors explicit inputs", async context => {
@@ -101,7 +110,7 @@ test("Discord admits only bound-channel authorized chatter and honors explicit i
   f.message(" \t ");
   f.message(`<@${botId}>  `);
   await f.wait();
-  assert.deepEqual(f.calls, ["direct chat", "prefixed chat", "global operator chatter"]);
+  assert.deepEqual(f.chats, new Map([[repoChannel, ["direct chat", "prefixed chat"]], [opsChannel, ["global operator chatter"]]]));
   assert.deepEqual(f.answers, ["回答", "回答", "回答"]);
 
   f.message(`<@${botId}> request`, { user: operator, mention: true });
@@ -117,6 +126,25 @@ test("Discord admits only bound-channel authorized chatter and honors explicit i
   assert.deepEqual(f.calls.slice(3), ["cpg:test:0"]);
   assert.equal(f.answers.filter(text => text.startsWith("控制面：")).length, 1);
   assert.equal(f.answers.filter(text => text === "确认回执").length, 1);
+  assert.deepEqual(f.errors, []);
+});
+
+test("Discord routes the /buckets query and /close mode", async context => {
+  const f = await fixture(context);
+  f.message("planning ledger");
+  f.message("unrelated notes");
+  await f.wait();
+  f.interaction(repoChannel, "buckets", { name: "query", value: "planning ledger" });
+  await f.wait();
+  assert.match(f.answers.at(-1)!, /planning ledger/);
+  assert.doesNotMatch(f.answers.at(-1)!, /unrelated notes/);
+  for (const [workId, mode] of [["w_handoff", "handoff"], ["w_close", undefined]] as const) {
+    f.store.createWork({ workId, repo: "owner/project", channelId: repoChannel, objective: "fixture" });
+    f.interaction(repoChannel, "close", mode ? { name: "mode", value: mode } : undefined);
+    await f.wait();
+    assert.match(f.answers.at(-1)!, /committed_terminal/);
+  }
+  assert.deepEqual(f.stops, [{ workId: "w_handoff", disposition: "handed_off" }, { workId: "w_close", disposition: "done" }]);
   assert.deepEqual(f.errors, []);
 });
 

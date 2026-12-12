@@ -5,16 +5,67 @@ import { AssistantEntry, configure, createRegistry, defineDocFamily, defineExten
   type ModelRef, type ToolRegistration } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Models } from "@earendil-works/pi-ai/models";
+import type { HandoffEventRecord } from "./control_store.ts";
 
-/** One channel's conversation: the control-plane model's only durable memory. No child task graphs live here. */
+export interface AskBucketInput {
+  channelId: string;
+  bucketId?: string;
+  bucketDate: string;
+  requestId: string;
+  text: string;
+  requesterId: string;
+  carryoverSummary?: string | null;
+  activeLeasesSummary?: string | null;
+  signal: AbortSignal;
+}
+
+export interface SyncBucketInput {
+  channelId: string;
+  bucketDate: string;
+  carryoverSummary?: string | null;
+  activeLeasesSummary?: string | null;
+  signal?: AbortSignal;
+}
+
+interface ConversationTurn {
+  channelId: string;
+  requesterId: string;
+  bucketId?: string;
+}
+
 export interface ConversationPort {
-  /** The channel and requester of the latest message submitted to a conversation. */
-  turnOf(conversationId: ConversationId): { channelId: string; requesterId: string } | undefined;
-  /** Submits one operator message and returns the model's final text, or null when it produced none. */
-  ask(channelId: string, requestId: string, text: string, requesterId: string, signal: AbortSignal): Promise<string | null>;
-  /** Appends a note to the channel's history without starting a model run. */
-  observe(channelId: string, note: string): Promise<void>;
+  turnOf(conversationId: ConversationId): ConversationTurn | undefined;
+  askBucket(input: AskBucketInput): Promise<string | null>;
+  syncBucketHandoffs(input: SyncBucketInput): Promise<number>;
+  askTriage(channelId: string, requestId: string, text: string, signal: AbortSignal): Promise<string | null>;
   close(): Promise<void>;
+}
+
+export function computeBucketDate(timestampMs: number, cutoffHourLocal = 4): string {
+  if (!Number.isInteger(cutoffHourLocal) || cutoffHourLocal < 0 || cutoffHourLocal > 23) {
+    throw new RangeError("cutoffHourLocal must be an integer from 0 to 23");
+  }
+  const local = new Date(timestampMs);
+  if (local.getHours() < cutoffHourLocal) local.setDate(local.getDate() - 1);
+  const year = String(local.getFullYear()).padStart(4, "0");
+  const month = String(local.getMonth() + 1).padStart(2, "0");
+  const day = String(local.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+const handoffLabels: Record<HandoffEventRecord["kind"], string> = {
+  step_completed: "步骤完成",
+  step_failed: "步骤失败",
+  gate_opened: "等待确认",
+  gate_decided: "确认已处理",
+  lease_closed: "租约已关闭",
+  late_github_event: "迟到的 GitHub 事件",
+};
+
+export function formatHandoffEventForMemory(event: HandoffEventRecord): string {
+  const subject = [event.repo, event.workId, event.stepSeq === null ? null : `第 ${event.stepSeq} 步`].filter(Boolean).join(" · ");
+  const heading = `[控制面观察] ${handoffLabels[event.kind]}${subject ? ` · ${subject}` : ""}`;
+  return event.payloadRedacted ? `${heading}\n${event.payloadRedacted}` : heading;
 }
 
 export const githubTriageActor = "system:github";
@@ -23,6 +74,41 @@ const ChannelConversation = defineDocFamily<{ id: ConversationId | null }, null>
   kind: "control-plane.channel-conversation", version: 1, scope: "session", family: true,
   initial: () => ({ id: null }), checkpointWhen: () => true,
 });
+
+const BucketSyncDoc = defineDocFamily<{ conversationId: ConversationId | null; syncedHandoffSeq: number; seeded: boolean }, null>({
+  kind: "control-plane.bucket-sync", version: 1, scope: "session", family: true,
+  initial: () => ({ conversationId: null, syncedHandoffSeq: 0, seeded: false }), checkpointWhen: () => true,
+});
+
+const ChannelWatermarkDoc = defineDocFamily<{ syncedHandoffSeq: number; activeBucketDate: string | null }, null>({
+  kind: "control-plane.channel-watermark", version: 1, scope: "session", family: true,
+  initial: () => ({ syncedHandoffSeq: 0, activeBucketDate: null }), checkpointWhen: () => true,
+});
+
+const bucketScopePattern = /^bucket:(.+):(\d{4}-\d{2}-\d{2})$/;
+
+/**
+ * Recovers each channel's newest bucket date from the bucket documents earlier builds already persisted. Older builds
+ * kept no active date on the channel watermark, so without this read the first retried bucket would look current and
+ * take the active bucket's events.
+ */
+function readPersistedActiveBucketDates(statePath: string): Map<string, string> {
+  const activeDates = new Map<string, string>();
+  if (statePath === ":memory:" || !existsSync(statePath)) return activeDates;
+  const source = new DatabaseSync(statePath, { readOnly: true });
+  try {
+    if (!source.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'documents'").get()) return activeDates;
+    const rows = source.prepare("SELECT key_value FROM documents WHERE kind = 'control-plane.bucket-sync' AND retired_at IS NULL").all();
+    for (const row of rows) {
+      const match = bucketScopePattern.exec(String(row.key_value));
+      if (!match) continue;
+      const channelId = match[1]!;
+      const bucketDate = match[2]!;
+      if (bucketDate > (activeDates.get(channelId) ?? "")) activeDates.set(channelId, bucketDate);
+    }
+  } finally { source.close(); }
+  return activeDates;
+}
 
 export type DurableSqliteBackupResult = { backedUp: boolean; backupPath?: string; existingVersion?: number };
 
@@ -84,19 +170,24 @@ export async function prepareDurableSqliteUpgrade(statePath: string, options: { 
 }
 
 /**
- * Opens the per-channel conversation memory on Pi Durable SQLite. `tools` is read once at open; tool
- * handlers are expected to read live policy themselves on every call.
+ * Opens daily operator buckets and separate GitHub triage conversations on Pi Durable SQLite.
+ * `tools` is read once at open. Tool handlers read live policy on each call.
  */
-export async function openConversationMemory({ statePath, models, model, instructions, tools, now = Date.now }: {
-  statePath: string; models: Models; model: ModelRef; instructions: string; tools: () => readonly ToolRegistration[]; now?: () => number;
+export async function openConversationMemory({ statePath, models, model, instructions, tools,
+  readHandoffEvents = () => [], now = Date.now }: {
+  statePath: string; models: Models; model: ModelRef; instructions: string; tools: () => readonly ToolRegistration[];
+  readHandoffEvents?: (channelId: string, afterSeq: number) => readonly HandoffEventRecord[];
+  now?: () => number;
 }): Promise<ConversationPort> {
   await prepareDurableSqliteUpgrade(statePath);
+  // A persisted bucket document is the surviving proof of which date was active before this process started.
+  const persistedActiveDates = readPersistedActiveBucketDates(statePath);
   const storage = await openNodeSqliteStorage(statePath);
   // The database holds operator conversation text: keep it as private as the state directory.
   chmodSync(statePath, 0o600);
   const registry = createRegistry();
   const registrations = [...tools()];
-  const turns = new Map<ConversationId, { channelId: string; requesterId: string }>();
+  const turns = new Map<ConversationId, ConversationTurn>();
   const extension = defineExtension({ name: "control-plane-conversation", sections: [], tools: registrations });
   registry.install(extension);
   let harness: Harness;
@@ -116,56 +207,149 @@ export async function openConversationMemory({ statePath, models, model, instruc
   harness.resume();
   const configuration = () => ({ model, instructions, extensions: [extension], tools: registrations });
 
-  async function conversation(scope: string, context: Context) {
-    const conversationId = await root.commit(async tx => {
-      const session = await tx.doc(ChannelConversation, scope, null);
-      if (session.id === null) {
-        const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
-        await configure(tx, created.id, configuration());
-        session.id = created.id;
-      }
-      return session.id;
-    }, context);
-    return harness.conversation(conversationId, context);
+  async function requireConversation(id: ConversationId, context: Context) {
+    const target = await harness.conversation(id, context);
+    if (!target) throw new Error("control_plane_conversation_missing");
+    return target;
+  }
+  type Conversation = Awaited<ReturnType<typeof requireConversation>>;
+
+  function writeEntry(content: string) {
+    return { kind: UserEntry.kind, model: [{ role: "user" as const, content, timestamp: now() }] };
   }
 
-  const asks = new Map<string, Promise<unknown>>();
+  async function syncBucket(input: SyncBucketInput, context: Context) {
+    const { channelId, bucketDate, signal } = input;
+    const scope = `bucket:${channelId}:${bucketDate}`;
+    const conversationId = await root.commit(async tx => {
+      const sync = await tx.doc(BucketSyncDoc, scope, null);
+      const channel = await tx.doc(ChannelWatermarkDoc, channelId, null);
+      const persistedFloor = persistedActiveDates.get(channelId) ?? null;
+      const currentActive = channel.activeBucketDate ?? null;
+      const baselineActive = currentActive === null ? persistedFloor
+        : persistedFloor === null ? currentActive
+        : persistedFloor > currentActive ? persistedFloor : currentActive;
+      const nextActive = baselineActive === null || bucketDate > baselineActive ? bucketDate : baselineActive;
+      if (channel.activeBucketDate !== nextActive) channel.activeBucketDate = nextActive;
+      if (persistedFloor === null || nextActive > persistedFloor) persistedActiveDates.set(channelId, nextActive);
+      if (sync.conversationId === null) {
+        const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
+        await configure(tx, created.id, configuration());
+        sync.conversationId = created.id;
+        sync.syncedHandoffSeq = channel.syncedHandoffSeq;
+        sync.seeded = false;
+      }
+      return sync.conversationId;
+    }, context);
+    const target = await requireConversation(conversationId, context);
+    let { afterSeq, stale } = await target.commit(async tx => {
+      const sync = await tx.doc(BucketSyncDoc, scope, null);
+      const channel = await tx.doc(ChannelWatermarkDoc, channelId, null);
+      if (!sync.seeded) {
+        const carryover = input.carryoverSummary?.trim();
+        const leases = input.activeLeasesSummary?.trim();
+        const summaries = [];
+        if (carryover) summaries.push(`前一日摘要\n${carryover}`);
+        if (leases) summaries.push(`当前未结租约\n${leases}`);
+        if (summaries.length) {
+          await target.admit(tx, { type: "write", entry: writeEntry(summaries.join("\n\n")) });
+        }
+        sync.seeded = true;
+      }
+      const activeDate = channel.activeBucketDate ?? null;
+      return {
+        afterSeq: Math.max(sync.syncedHandoffSeq, channel.syncedHandoffSeq),
+        stale: activeDate !== null && bucketDate < activeDate,
+      };
+    }, context);
+    if (stale) return { target, synced: 0 };
+
+    let synced = 0;
+    // The ledger may return a bounded page. Advance from the last committed event on each read.
+    for (;;) {
+      signal?.throwIfAborted();
+      const events = readHandoffEvents(channelId, afterSeq)
+        .filter(event => event.handoffSeq > afterSeq)
+        .sort((a, b) => a.handoffSeq - b.handoffSeq);
+      if (!events.length) return { target, synced };
+      for (const event of events) {
+        signal?.throwIfAborted();
+        const outcome = await target.commit(async tx => {
+          const sync = await tx.doc(BucketSyncDoc, scope, null);
+          const channel = await tx.doc(ChannelWatermarkDoc, channelId, null);
+          const activeDate = channel.activeBucketDate ?? null;
+          if (activeDate !== null && bucketDate < activeDate) return "stale" as const;
+          const floor = Math.max(sync.syncedHandoffSeq, channel.syncedHandoffSeq);
+          if (event.handoffSeq <= floor) return "skipped" as const;
+          // Pi Durable requires all document reads before the transaction's sole admission.
+          await target.admit(tx, { type: "write", entry: writeEntry(formatHandoffEventForMemory(event)) });
+          sync.syncedHandoffSeq = Math.max(sync.syncedHandoffSeq, event.handoffSeq);
+          channel.syncedHandoffSeq = Math.max(channel.syncedHandoffSeq, event.handoffSeq);
+          return "committed" as const;
+        }, context);
+        if (outcome === "stale") return { target, synced };
+        if (outcome === "committed") synced++;
+        afterSeq = Math.max(afterSeq, event.handoffSeq);
+      }
+    }
+  }
+
+  async function ask(target: Conversation, requestId: string, text: string, turn: ConversationTurn, context: Context) {
+    turns.set(target.id, turn);
+    try {
+      const submissionId = await target.commit(async tx => (await tx.submissionByRequest(target.id, requestId))?.id ??
+        awaitWithContext(target.admit(tx, { type: "input", requestId, content: text, whenBusy: "followUp" }), context), context);
+      const submission = await harness.submission(submissionId, context);
+      if (!submission) throw new Error("control_plane_submission_missing");
+      const result = await submission.wait(context);
+      if (result.status !== "done" || result.type === "continue" || result.answer === undefined) return null;
+      return await target.commit(async tx => {
+        const entry = await tx.entry(AssistantEntry, result.answer);
+        const message = entry?.model?.[0];
+        if (message?.role !== "assistant") return null;
+        return message.content.filter(part => part.type === "text").map(part => part.text).join("\n").trim() || null;
+      }, context);
+    } finally { turns.delete(target.id); }
+  }
+
+  const pending = new Map<string, Promise<unknown>>();
+  async function serialize<T>(scope: string, signal: AbortSignal | undefined, run: (context: Context) => Promise<T>): Promise<T> {
+    const previous = pending.get(scope) ?? Promise.resolve();
+    const task = previous.catch(() => undefined).then(() => {
+      signal?.throwIfAborted();
+      return run(signal ? withAbortSignal(signal, BACKGROUND_CONTEXT) : BACKGROUND_CONTEXT);
+    });
+    pending.set(scope, task);
+    try { return await task; }
+    finally { if (pending.get(scope) === task) pending.delete(scope); }
+  }
+
   return {
     turnOf: conversationId => turns.get(conversationId),
-    async ask(channelId, requestId, text, requesterId, signal) {
-      const scope = requesterId === githubTriageActor ? `triage:${channelId}` : `channel:${channelId}`;
-      const previous = asks.get(scope) ?? Promise.resolve();
-      const task = previous.catch(() => undefined).then(async () => {
-        signal.throwIfAborted();
-        const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
-        const target = await conversation(scope, context);
-        if (!target) throw new Error("control_plane_conversation_missing");
-        turns.set(target.id, { channelId, requesterId });
-        try {
-          const submissionId = await target.commit(async tx => (await tx.submissionByRequest(target.id, requestId))?.id ??
-            awaitWithContext(target.admit(tx, { type: "input", requestId, content: text, whenBusy: "followUp" }), context), context);
-          const submission = await harness.submission(submissionId, context);
-          if (!submission) throw new Error("control_plane_submission_missing");
-          const result = await submission.wait(context);
-          if (result.status !== "done" || result.type === "continue" || result.answer === undefined) return null;
-          return await target.commit(async tx => {
-            const entry = await tx.entry(AssistantEntry, result.answer);
-            const message = entry?.model?.[0];
-            if (message?.role !== "assistant") return null;
-            return message.content.filter(part => part.type === "text").map(part => part.text).join("\n").trim() || null;
-          }, context);
-        } finally { turns.delete(target.id); }
+    askBucket: input => serialize(`bucket:${input.channelId}`, input.signal, async context => {
+      const { channelId, requesterId, bucketId, requestId, text } = input;
+      const { target } = await syncBucket(input, context);
+      return ask(target, requestId, text, { channelId, requesterId, ...(bucketId === undefined ? {} : { bucketId }) }, context);
+    }),
+    syncBucketHandoffs: input => serialize(`bucket:${input.channelId}`, input.signal, async context => {
+      const { synced } = await syncBucket(input, context);
+      return synced;
+    }),
+    askTriage: (channelId, requestId, text, signal) => {
+      const scope = `triage:${channelId}`;
+      return serialize(scope, signal, async context => {
+        const id = await root.commit(async tx => {
+          const session = await tx.doc(ChannelConversation, scope, null);
+          if (session.id === null) {
+            const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
+            await configure(tx, created.id, configuration());
+            session.id = created.id;
+          }
+          return session.id;
+        }, context);
+        const target = await requireConversation(id, context);
+        return ask(target, requestId, text, { channelId, requesterId: githubTriageActor }, context);
       });
-      asks.set(scope, task);
-      try { return await task; }
-      finally { if (asks.get(scope) === task) asks.delete(scope); }
-    },
-
-    async observe(channelId, note) {
-      const target = await conversation(`channel:${channelId}`, BACKGROUND_CONTEXT);
-      if (!target) throw new Error("control_plane_conversation_missing");
-      await target.commit(tx => target.admit(tx, { type: "write", entry: { kind: UserEntry.kind,
-        model: [{ role: "user", content: note, timestamp: now() }] } }), BACKGROUND_CONTEXT);
     },
     close: () => harness.close(BACKGROUND_CONTEXT),
   };
