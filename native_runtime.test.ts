@@ -706,7 +706,8 @@ else if (args[0] === 'step') {
             return { id: 'fake-pr-open' };
           }
           assertLink('https://github.com/owner/project/pull/1#pullrequestreview-9');
-          assert.ok(text.includes('APPROVED'), text);
+          assert.ok(text.includes('已批准'), text);
+          assert.ok(!text.includes('APPROVED'), text);
           assert.ok(!text.includes('@everyone'), text);
           setTimeout(() => console.log('fake external PR activity sent'), 100);
           return { id: 'fake-external-review' };
