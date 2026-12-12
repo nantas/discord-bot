@@ -13,7 +13,7 @@ import { createAssistantMessageEventStream, type AssistantMessage, type Provider
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { Events, type Client } from "discord.js";
 import { ComponentType, type APIButtonComponentWithCustomId } from "discord.js";
-import { assertValidV2Message } from "./discord_cards.ts";
+import { assertValidModal, assertValidV2Message, type RenderedV2Message } from "./discord_cards.ts";
 import type { ControlPlane, ControlDiscordPort } from "./control_plane.ts";
 import { ControlStore, type WorkRecord } from "./control_store.ts";
 import type { ConversationPort } from "./conversation_memory.ts";
@@ -237,7 +237,12 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
     },
   };
   const messages: { channelId: string; content: string; buttons?: APIButtonComponentWithCustomId[]; options?: Parameters<ControlDiscordPort["send"]>[2] }[] = [];
-  const discord: ControlDiscordPort = { opsChannelId: options.buckets ? opsChannel : channel, async edit() { assert.fail("unexpected edit"); }, async send(channelId, message, options) {
+  const edits: { channelId: string; messageId: string; message: RenderedV2Message }[] = [];
+  const discord: ControlDiscordPort = { opsChannelId: options.buckets ? opsChannel : channel, async edit(channelId, messageId, message) {
+    assert.equal(message.kind, "v2");
+    assertValidV2Message(message);
+    edits.push({ channelId, messageId, message });
+  }, async send(channelId, message, options) {
     if (faults.sendDiscord) throw new Error("fixture Discord delivery offline");
     if (message.kind === "text") messages.push({ channelId, content: message.content, options });
     else {
@@ -359,7 +364,7 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
       { env: { ...process.env, PATH: `${root}:${process.env.PATH}` }, timeout: 5000 });
     return JSON.parse(stdout);
   }
-  return { get store() { return store; }, get executor() { return executor; }, get plane() { return plane; }, policy, messages, sent, terminals, commands, cleared,
+  return { get store() { return store; }, get executor() { return executor; }, get plane() { return plane; }, policy, messages, edits, sent, terminals, commands, cleared,
     launches, terminalCleanup, shutdown, acks, httpRequests, faults, advance(ms: number) { clock += ms; }, setTime(at: number) { clock = at; },
     set limited(value: typeof limited) { limited = value; }, policyPath: registryPath, model, baseUrl, repoRoot, designRoot, worktreesRoot,
     tick: () => tick(), command, inbound, callTool, start, startLegacy, comment, consume, receipt, cli,
@@ -425,7 +430,23 @@ test("vertical A: Discord tool authorization, Relay string work ID, gate and com
   assert.equal(audit.works[0].work_id, work.workId);
   const customId = card.buttons![0]!.custom_id;
   assert.match((await f.plane.onButton({ customId, userId: outsider, channelId: channel }))!, /无权/);
-  assert.match((await f.plane.onButton({ customId, userId: actor, channelId: channel }))!, /已通过/);
+  const source = { userId: actor, channelId: channel, messageId: gate.messageId, stillCurrent: () => true };
+  const modal = f.plane.planInteraction({ ...source, kind: "button", customId: card.buttons!.at(-1)!.custom_id });
+  assert.equal(modal?.mode, "modal");
+  assertValidModal(modal.modal);
+  const submission = f.plane.planInteraction({ ...source, kind: "submit", customId: modal.modal.custom_id, values: ["0"], note: "记录已复核" });
+  assert.ok(submission?.mode === "defer_reply" && submission.ephemeral);
+  const confirmation = await submission.run();
+  assert.ok(confirmation.action === "reply" && confirmation.ephemeral && confirmation.message.kind === "text");
+  assert.match(confirmation.message.content, /已通过.*记录已复核/);
+  assert.equal(f.edits[0].messageId, gate.messageId);
+  assert.match(f.edits[0].message.previewText!, /已由 <@10001> 裁决：Approve（记录已复核）/);
+  const replay = f.plane.planInteraction({ ...source, kind: "button", customId });
+  assert.equal(replay?.mode, "defer_update");
+  const replayed = await replay.run();
+  assert.ok(replayed.action === "update" && replayed.message.kind === "v2");
+  assertValidV2Message(replayed.message);
+  assert.deepEqual(replayed.message, f.edits[0].message);
   await eventually(() => f.store.getWork(work.workId)?.status === "running");
   assert.equal(f.store.getGate(gate.gateId)?.status, "approved");
   assert.equal(existsSync(work.receiptPath!), true, "the old receipt remains available for diagnostics");
@@ -446,6 +467,9 @@ test("vertical A: Discord tool authorization, Relay string work ID, gate and com
   assert.doesNotMatch(JSON.stringify(f.messages) + f.model.history.at(-1), /ghp_onlyForVerticalFixture|private-file/);
   const closed = await f.callTool("Close the completed fixture", { name: "close_work_lease", arguments: { disposition: "done" } });
   assert.deepEqual(closed.result, { workId: work.workId, outcome: "committed_terminal", status: "done" });
+  assert.equal(f.edits[1].messageId, String(completionNoticeCount));
+  assert.match(f.edits[1].message.previewText!, /第 2 步 · 已完成.*Fixture complete.*fixture.md/s);
+  assert.doesNotMatch(JSON.stringify(f.edits[1].message), /"disabled":false/);
   assert.deepEqual(await f.executor.pollActive(), []);
   assert.equal((await f.cli("works")).works[0].status, "done");
   assert.equal((await f.cli("status")).activeWorks, 0);
@@ -562,6 +586,29 @@ test("vertical D: Watchdog redacts and deduplicates alerts and GitHub 403/429 de
   }
 });
 
+test("vertical: text stop and close update the latest receipt in place and keep the command reply", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  for (const [command, status, label] of [["close", "done", "已完成"], ["stop", "stopped", "已停止"], ["close handoff", "handed_off", "已移交人工"]]) {
+    const work = await f.start(`Prepare ${command}`);
+    f.receipt(work, { status: "completed", summary: "Ready for review", artifacts: ["docs/check.md"] });
+    assert.equal((await f.executor.inspectOne(work.workId)).state, "idle_warm");
+    const receiptId = f.store.getWork(work.workId)!.lastCardMessageId;
+    assert.ok(receiptId);
+    const before = f.messages.length;
+    const replyTo = await f.inbound(`/${command}${command === "stop" ? ` ${work.workId}` : ""}`);
+    assert.equal(f.messages.length, before + 1);
+    assert.equal(f.messages.at(-1)!.options?.replyTo, replyTo);
+    assert.deepEqual(JSON.parse(f.messages.at(-1)!.content), { workId: work.workId, outcome: "committed_terminal", status });
+    const edit = f.edits.at(-1)!;
+    assert.equal(edit.messageId, receiptId);
+    assert.equal(edit.channelId, channel);
+    assert.ok(edit.message.previewText!.includes(label));
+    assert.match(edit.message.previewText!, /Ready for review.*docs\/check.md/s);
+    assert.equal(JSON.stringify(edit.message.components).match(/"disabled":true/g)?.length, 2);
+  }
+  assert.equal(f.edits.length, 3);
+});
+
 test("vertical: an approved gate survives failed delivery and restart, keeps custom options and resumes once", { timeout: 15_000 }, async context => {
   const f = await fixture(context);
   const work = await f.startLegacy("Preserve the pending decision");
@@ -572,7 +619,7 @@ test("vertical: an approved gate survives failed delivery and restart, keeps cus
   const [gate] = f.store.listOpenGates(work.workId);
   assert.deepEqual(gate?.options, options);
   const card = f.messages.find(message => message.buttons?.length);
-  assert.deepEqual(card?.buttons?.map(item => item.label), ["[批准] Ship the compatibility patch", "Hold for input", "[批准] Ship the alternative"]);
+  assert.deepEqual(card?.buttons?.map(item => item.label), ["[批准] Ship the compatibility patch", "Hold for input", "[批准] Ship the alternative", "附说明裁决…"]);
   assert.match(await f.command("gate", `${gate!.gateId} reejct`), /选项无效/);
   assert.match(await f.command("gate", `${gate!.gateId} approve`), /选项无效/);
   assert.equal(f.store.getGate(gate!.gateId)?.status, "open");
@@ -848,7 +895,10 @@ test("vertical: authorized multi-channel buckets roll at 04:00 and cold-wake the
   const card = notices[0]!;
   assert.equal(card.channelId, combatChannel);
   assert.equal(card.options?.replyTo, undefined);
-  for (const field of [workId, "Step 1", "热待命", summary, artifact]) assert.ok(card.content.includes(field), field);
+  for (const field of [workId, "第 1 步", "热待命", summary, artifact]) assert.ok(card.content.includes(field), field);
+  const original = f.store.getWork(workId)?.lastCardMessageId;
+  assert.equal(original, String(messageCount + 1));
+  assert.deepEqual(card.buttons?.map(button => button.label), ["关闭并回收", "移交人工"]);
   assert.doesNotMatch(card.content, /ghp_onlyForVerticalFixture|private-file/);
   assert.equal(f.launches.length, 1);
 
@@ -856,6 +906,11 @@ test("vertical: authorized multi-channel buckets roll at 04:00 and cold-wake the
   await f.tick();
   const asleep = f.store.getWork(workId)!;
   assert.equal(asleep.status, "hibernated");
+  assert.equal(f.messages.length, messageCount + 1);
+  assert.equal(f.edits.length, 1);
+  assert.equal(f.edits[0].messageId, original);
+  assert.match(f.edits[0].message.previewText!, /已休眠.*Initial damage rule.*combat-result.md/s);
+  assert.doesNotMatch(JSON.stringify(f.edits[0].message), /"disabled":true/);
   assert.equal(asleep.herdrAddress, null);
   assert.equal(asleep.piSessionId, session.id);
   assert.deepEqual(f.terminalCleanup, [["kill", work.herdrAddress], ["rm", work.herdrAddress]]);
@@ -961,6 +1016,31 @@ test("vertical: authorized multi-channel buckets roll at 04:00 and cold-wake the
   assert.deepEqual(denied.result, { ok: false, error: "请在绑定目标仓库的频道里派发工作。" });
   assert.equal(f.launches.length, 3);
   assert.equal(f.store.listWorks().length, 2);
+
+  const source = { kind: "button" as const, channelId: combatChannel, userId: actor, stillCurrent: () => true };
+  const stale = { ...source, messageId: original!, customId: card.buttons![0].custom_id };
+  for (const status of ["running", "idle_warm"]) {
+    const old = f.plane.planInteraction(stale);
+    assert.equal(old?.mode, "defer_update");
+    const denied = await old.run();
+    assert.ok(denied.action === "reply" && denied.ephemeral && denied.message.kind === "text");
+    assert.equal(f.store.getWork(workId)?.status, status);
+    if (status === "running") {
+      f.receipt(awake, { status: "completed", summary: "Second rule verified" });
+      assert.equal((await f.executor.inspectOne(workId)).state, "idle_warm");
+    }
+  }
+  assert.equal(f.edits[1].messageId, original);
+  assert.match(f.edits[1].message.previewText!, /已有后续步骤.*Initial damage rule/s);
+  assert.doesNotMatch(JSON.stringify(f.edits[1].message), /"disabled":false/);
+  const latest = f.store.getWork(workId)!;
+  const handoff = f.plane.planInteraction({ ...source, messageId: latest.lastCardMessageId!, customId: f.messages.at(-1)!.buttons![1].custom_id });
+  assert.equal(handoff?.mode, "defer_update");
+  const updated = await handoff.run();
+  assert.ok(updated.action === "update" && updated.message.kind === "v2");
+  assertValidV2Message(updated.message);
+  assert.match(updated.message.previewText!, /第 2 步 · 已移交人工.*Second rule verified/s);
+  assert.equal(f.store.getWork(workId)?.status, "handed_off");
 });
 
 test("vertical: watchdog relay_stalled stays quiet on an idle relay and fires only on genuine stalls", { timeout: 15_000 }, async context => {

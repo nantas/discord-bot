@@ -9,7 +9,7 @@ import { ControlPlane, type ControlPlaneDeps } from "./control_plane.ts";
 import { ControlStore } from "./control_store.ts";
 import { assertValidModal, assertValidV2Message, renderDeployReceiptCard, renderWorkGateModal,
   renderWorkStepCard, type InteractionPlan, type RenderedModal, type RenderedV2Message } from "./discord_cards.ts";
-import { createDiscordPort, listenDiscord, type ControlInteraction } from "./discord_port.ts";
+import { createDiscordPort, listenDiscord, slashCommands, type ControlInteraction } from "./discord_port.ts";
 import { PolicyProvider, type ChannelTriggerMode } from "./policy_provider.ts";
 
 const guildId = "100";
@@ -75,7 +75,8 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
       stops.push({ workId, disposition });
       await beforeStop?.();
       return { outcome: "committed_terminal", work: store.transitionWork(workId, disposition).work, herdr: "absent", worktree: null };
-    } } as ControlPlaneDeps["executor"], hcExec: async () => "{}", health: () => ({}),
+    } } as ControlPlaneDeps["executor"], hcExec: async () => "{}", health: () => ({ ok: true, ready: true, pid: 123,
+      release: { mode: "checkout", sha: null }, runtimeVersion: 3, frictionsCount: 0 }),
   });
   const wait = listenDiscord(client as unknown as Parameters<typeof listenDiscord>[0], {
     guildId, shutdown, policy, controlPlane: { planInteraction,
@@ -140,6 +141,17 @@ test("Discord admits only bound-channel authorized chatter and honors explicit i
   assert.deepEqual(f.calls.slice(3), [`cpg:g_${"1".repeat(32)}:0`]);
   assert.equal(f.answers.filter(text => text.startsWith("控制面：")).length, 1);
   assert.equal(f.answers.filter(text => text === "确认回执").length, 1);
+  assert.deepEqual(f.errors, []);
+});
+
+test("a slash reload reports the new policy even if the invoking channel changed tenants", async context => {
+  const f = await fixture(context);
+  assert.equal(slashCommands.some(command => command.name === "gate"), false);
+  f.rebind();
+  f.interaction(repoChannel, "reload");
+  await f.wait();
+  assert.equal(f.policy.resolvePrimaryChannelForRepo("owner/rebound")?.channelId, repoChannel);
+  assert.match(f.answers[0], /^已重载配置/);
   assert.deepEqual(f.errors, []);
 });
 

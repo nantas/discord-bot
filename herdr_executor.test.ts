@@ -973,6 +973,24 @@ for (const version of [1, 2]) {
   });
 }
 
+test("a queued step card close rechecks the idle lease and step under the work lock", async context => {
+  const h = await harness(context);
+  await completeFirstStep(h);
+  const expected = { stepSeq: 1, stillCurrent: () => true };
+  const dispatching = dispatch(h, "Continue before the old close acquires the lock");
+  const closing = h.executor.stop(leaseId, "done", expected);
+  assert.equal((await dispatching).outcome, "sent");
+  assert.equal((await closing).outcome, "stale_step");
+  assert.equal((await h.executor.stop(leaseId, "handed_off", { ...expected, stepSeq: 2 })).outcome, "stale_step");
+  assert.equal(h.store.getWork(leaseId)?.status, "running");
+  h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 2, status: "completed", summary: "Second result" });
+  assert.equal((await h.executor.inspectOne(leaseId)).state, "idle_warm");
+  assert.equal((await h.executor.stop(leaseId, "done", expected)).outcome, "stale_step");
+  assert.equal((await h.executor.stop(leaseId, "done", { stepSeq: 2, stillCurrent: () => false })).outcome, "stale_step");
+  assert.equal(h.herdr.terminals.size, 1);
+  assert.equal((await h.executor.stop(leaseId, "handed_off", { ...expected, stepSeq: 2 })).outcome, "committed_terminal");
+});
+
 test("two immutable step receipts survive a 20-minute idle reap and cold wake of the same session", async context => {
   const h = await harness(context);
   const warm = await completeFirstStep(h);
@@ -1020,7 +1038,8 @@ test("two immutable step receipts survive a 20-minute idle reap and cold wake of
   assert.equal(h.store.getWork(leaseId)?.piSessionId, sessionId);
   assert.deepEqual(h.store.getWorkStep(leaseId, 1), frozenStep);
   assert.deepEqual(h.store.listHandoffEventsAfter(channel).map(({ kind, stepSeq }) => [kind, stepSeq]), [["step_completed", 1], ["step_completed", 2]]);
-  assert.deepEqual(h.updates[1], { workId: leaseId, status: "idle_warm", stepSeq: 2, reason: null,
+  assert.deepEqual(h.updates[1], { workId: leaseId, status: "hibernated", stepSeq: 1, reason: null, summary: warm.summary, silent: true });
+  assert.deepEqual(h.updates[2], { workId: leaseId, status: "idle_warm", stepSeq: 2, reason: null,
     summary: "Second change [REDACTED]", artifacts: ["artifact [REDACTED]"] });
 });
 
@@ -1147,6 +1166,8 @@ for (const condition of ["clean", "dirty_or_ahead", "unavailable", "occupied", "
     const closes = h.store.listHandoffEventsAfter(channel).filter(({ kind }) => kind === "lease_closed");
     if (condition === "clean") {
       assert.equal(archived.status, "done");
+      assert.deepEqual(h.updates.filter(update => update.status === "done"), [{ workId: leaseId, status: "done", stepSeq: sleeping.currentStepSeq,
+        reason: "archived_idle_lease", summary: sleeping.summary, silent: true }]);
       assert.equal(archived.worktreePath, null);
       assert.equal(existsSync(sleeping.worktreePath!), false);
       assert.deepEqual(h.wt.cleaned, [sleeping.worktreePath]);

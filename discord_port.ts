@@ -86,12 +86,12 @@ export function createDiscordPort(client: Pick<Client, "rest" | "user">, shutdow
 const changedBindingNotice = "频道绑定或操作权限已变更。";
 export type ControlInteraction = { userId: string; channelId: string; stillCurrent: () => boolean } & (
   | { kind: "slash"; name: string; args: string }
-  | { kind: "button"; customId: string; messageId: string }
+  | { kind: "button"; customId: string; messageId: string; sourceEphemeral?: boolean }
   | { kind: "select"; customId: string; messageId: string; values: readonly string[] }
   | { kind: "submit"; customId: string; messageId?: string; values: readonly string[]; note: string });
 type DiscordInteraction = ChatInputCommandInteraction | ButtonInteraction | StringSelectMenuInteraction | ModalSubmitInteraction;
 
-async function executePlan(interaction: DiscordInteraction, plan: InteractionPlan, stillCurrent: () => boolean) {
+async function executePlan(interaction: DiscordInteraction, plan: InteractionPlan, stillCurrent: () => boolean, shutdown: AbortSignal) {
   const stale = { content: changedBindingNotice, allowedMentions };
   if (!stillCurrent()) { await interaction.reply({ ...stale, flags: MessageFlags.Ephemeral }); return; }
   if (plan.mode === "modal") {
@@ -107,7 +107,9 @@ async function executePlan(interaction: DiscordInteraction, plan: InteractionPla
     await interaction.deferReply(plan.ephemeral ? { flags: MessageFlags.Ephemeral } : {});
   }
   const result = stillCurrent() ? await plan.run() : undefined;
-  if (!result || !stillCurrent()) {
+  // Reload may intentionally change the binding that admitted this command.
+  const reload = interaction.isChatInputCommand() && interaction.commandName === "reload";
+  if (!result || shutdown.aborted || (!reload && !stillCurrent())) {
     if (plan.mode === "defer_update") await interaction.followUp({ ...stale, flags: MessageFlags.Ephemeral });
     else await interaction.editReply(stale);
     return;
@@ -192,7 +194,8 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
         const action = decodeCustomId(customId);
         if (!action) return deny("此操作无效，请重新查询。");
         if (interaction.isButton() && action.kind !== "submit") {
-          input = { ...actor, kind: "button", customId, messageId: interaction.message.id };
+          input = { ...actor, kind: "button", customId, messageId: interaction.message.id,
+            sourceEphemeral: interaction.message.flags?.has(MessageFlags.Ephemeral) };
         } else if (interaction.isStringSelectMenu() && action.kind === "view") {
           input = { ...actor, kind: "select", customId, messageId: interaction.message.id, values: interaction.values };
         } else if (interaction.isModalSubmit() && action.kind === "submit") {
@@ -201,13 +204,13 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
         } else return deny("此操作无效，请重新查询。");
       }
       const plan = deps.controlPlane.planInteraction?.(input);
-      if (plan) return executePlan(interaction, plan, stillCurrent);
+      if (plan) return executePlan(interaction, plan, stillCurrent, deps.shutdown.signal);
       if (input.kind !== "slash" && input.kind !== "button") return deny("此操作已失效，请重新查询。");
       return executePlan(interaction, { mode: "defer_reply", ephemeral: input.kind === "button", run: async () => {
         const content = input.kind === "slash" ? await deps.controlPlane.command(input.name, input.args, actor)
           : await deps.controlPlane.onButton(input);
         return { action: "reply", message: { kind: "text", content: content ?? "此操作已失效，请重新查询。" } };
-      } }, stillCurrent);
+      } }, stillCurrent, deps.shutdown.signal);
     };
     track(route().catch(failed));
   });

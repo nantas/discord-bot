@@ -68,6 +68,28 @@ test("work step lifetime, exact attachment threshold, redaction and Markdown iso
   assert.ok(parts(long, 0x22C55E).some(item => item.type === C.File && item.file.url === "attachment://step-3-summary.md"));
 });
 
+test("legacy 128-character work IDs do not discard a receipt or an entire page", () => {
+  const workId = "w_" + "a".repeat(126);
+  const legacy = renderWorkStepCard({ repo: "acme/widget-app", workId, status: "idle_warm", stepSeq: 1, summary: "legacy result" });
+  assert.equal(buttons(legacy, 0xF59E0B).length, 0);
+  assert.match(legacy.previewText!, /legacy result.*\/close/s);
+  const list = renderWorksListCard({ page: 0, total: 1, scope: "active", items: [{ title: workId, id: workId }] });
+  parts(list, 0x3B82F6);
+  assert.ok(list.previewText?.includes(workId));
+});
+
+test("legacy and superseded work cards describe their own receipt and reserve the filter route", () => {
+  const base = { repo: "acme/widget-app", workId: "w_synthetic", status: "idle_warm" as const };
+  const legacy = renderWorkStepCard({ ...base, stepSeq: 0, summary: "x".repeat(1601) });
+  parts(legacy, 0xF59E0B);
+  assert.doesNotMatch(legacy.previewText!, /第 0 步/);
+  assert.equal(legacy.files?.[0].name, "work-w_synthetic-summary.md");
+  const prior = renderWorkStepCard({ ...base, stepSeq: 1, actionsDisabled: true });
+  assert.match(prior.previewText!, /第 1 步 · 热待命\n-# 已有后续步骤，请在新卡片操作。/);
+  assert.ok(buttons(prior, 0xF59E0B).every(button => button.disabled));
+  assert.throws(() => renderWorksListCard({ scope: "filter", page: 0, total: 0, items: [] }), /list_scope/);
+});
+
 test("work gates show semantic choices, safe notes, a Label modal and a disabled resolution", () => {
   const open = buttons(renderWorkGateCard(gate, secrets), 0xF59E0B);
   assert.deepEqual(open.map(item => item.style), [ButtonStyle.Success, ButtonStyle.Danger, ButtonStyle.Secondary, ButtonStyle.Secondary]);

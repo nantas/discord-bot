@@ -212,18 +212,23 @@ const stepStates = {
   handed_off: [colors.slate, "已移交人工", "请人工接手。"], failed: [colors.red, "执行失败", "请核对失败原因。"],
 } as const;
 export type WorkStepView = { repo: string; workId: string; stepSeq: number; status: keyof typeof stepStates;
-  branchName?: string | null; summary?: string | null; artifacts?: readonly string[] };
+  branchName?: string | null; summary?: string | null; artifacts?: readonly string[]; actionsDisabled?: boolean };
 export function renderWorkStepCard(view: WorkStepView, secrets: Secrets = []) {
   const { workId, stepSeq, status } = view;
   const [color, state, next] = stepStates[status];
-  const disabled = status !== "idle_warm" && status !== "hibernated";
+  const disabled = view.actionsDisabled || (status !== "idle_warm" && status !== "hibernated");
+  const heading = stepSeq ? `第 ${stepSeq} 步 · ${state}` : state;
+  const hint = view.actionsDisabled ? "-# 已有后续步骤，请在新卡片操作。" : next;
   const full = redactOutbound([view.summary, ...(view.artifacts?.length ? ["产物", ...view.artifacts.map(item => `- ${item}`)] : [])].filter(Boolean).join("\n"), secrets);
-  const attachment = full.length > 1600 ? { name: `step-${stepSeq}-summary.md`, text: full } : undefined;
+  const attachment = full.length > 1600 ? { name: stepSeq ? `step-${stepSeq}-summary.md` : `work-${workId}-summary.md`, text: full } : undefined;
   const excerpt = attachment ? full.slice(0, 500).replace(/[\uD800-\uDBFF]$/, "") : full;
-  const parts: APIComponentInContainer[] = [text(`### [${headline(view.repo, secrets)}] 第 ${stepSeq} 步 · ${state}\n${next}\n-# 工作 \`${workId}\`${view.branchName ? ` · 分支 ${line(view.branchName, secrets)}` : ""}`)];
+  const parts: APIComponentInContainer[] = [text(`### [${headline(view.repo, secrets)}] ${heading}\n${hint}\n-# 工作 \`${workId}\`${view.branchName ? ` · 分支 ${line(view.branchName, secrets)}` : ""}`)];
   if (full) parts.push(separator, text(external(excerpt, secrets, 3200) + (attachment ? `…\n-# 省略 ${full.length - excerpt.length} 个字符，完整摘要与产物见附件。` : "")));
-  parts.push(...rows((["close", "handoff"] as const).map(kind => button(encodeCustomId({ kind, workId, stepSeq }),
-    kind === "close" ? "关闭并回收" : "移交人工", ButtonStyle.Secondary, disabled))));
+  // Older work IDs can be 128 bytes. Never truncate a routing key to fit Discord's 100-byte limit.
+  if (Buffer.byteLength(`cpw:handoff:${workId}:${stepSeq}`) <= 100) {
+    parts.push(...rows((["close", "handoff"] as const).map(kind => button(encodeCustomId({ kind, workId, stepSeq }),
+      kind === "close" ? "关闭并回收" : "移交人工", ButtonStyle.Secondary, disabled))));
+  } else if (!disabled) parts.push(text("请用 `/close` 关闭当前租约，或用 `/close handoff` 移交人工。"));
   return card(color, parts, secrets, attachment);
 }
 
@@ -300,6 +305,14 @@ export function renderStatusCard(view: StatusView, secrets: Secrets = []) {
   ], secrets);
 }
 
+export function renderDetailCard(title: string, detail: string, secrets: Secrets = []) {
+  const full = redactOutbound(detail, secrets);
+  const preview = full.slice(0, 3400).replace(/[\uD800-\uDBFF]$/, "");
+  const attachment = full.length > preview.length ? { name: "details.md", text: full } : undefined;
+  return card(colors.blue, [text(`### ${headline(title, secrets)}`), separator,
+    text(external(preview, secrets, 3400) + (attachment ? `…\n-# 省略 ${full.length - preview.length} 个字符，完整记录见附件。` : ""))], secrets, attachment);
+}
+
 export const listPageSize = 8;
 export type ListView = { scope: string; page: number; total: number; token?: string;
   /** Only the requested page, filtered for the current actor and tenant before rendering. */
@@ -308,6 +321,7 @@ export type ListView = { scope: string; page: number; total: number; token?: str
 const listTitles = { works: "工作租约", gates: "门禁", frictions: "最近摩擦", buckets: "分桶历史", repos: "仓库" };
 function renderList(view: keyof typeof listTitles, model: ListView, secrets: Secrets) {
   const { items, page, total, scope, scopes, token: queryToken } = model;
+  check(scope !== "filter", "list_scope");
   check(items.length <= listPageSize, "page_size");
   const pages = Math.max(1, Math.ceil(total / listPageSize));
   const id = (index: number) => viewId(view, scope, index, queryToken);
@@ -315,7 +329,8 @@ function renderList(view: keyof typeof listTitles, model: ListView, secrets: Sec
   if (!items.length) parts.push(text("没有匹配的记录，无需操作。"));
   for (const item of items) {
     const entry = text(`**${line(item.title, secrets, 130)}**${item.detail ? `\n${line(item.detail, secrets, 280)}` : ""}`);
-    parts.push(item.id ? { type: C.Section, components: [entry], accessory: button(encodeCustomId({ kind: "item", view, id: item.id }), "详情") } : entry);
+    parts.push(item.id && Buffer.byteLength(`cpv:item:${view}:${item.id}`) <= 100
+      ? { type: C.Section, components: [entry], accessory: button(encodeCustomId({ kind: "item", view, id: item.id }), "详情") } : entry);
   }
   if (scopes?.length) {
     check(scopes.length <= 25 && scopes.every(option => token(option.value) && option.value.length <= 100), "scope_options");
