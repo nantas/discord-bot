@@ -207,6 +207,7 @@ export interface WorkUpdateEvent {
   summary: string | null;
   reason: string | null;
   stepSeq?: number;
+  silent?: boolean;
   artifacts?: readonly string[];
 }
 export interface GateOpenedEvent { gate: GateRecord; work: WorkRecord }
@@ -262,7 +263,7 @@ export type InspectResult =
   | { state: "unknown"; workId: string };
 
 export type StopResult =
-  | { outcome: "not_found" }
+  | { outcome: "not_found" | "stale_step" }
   | { outcome: "already_terminal" | "disposition_conflict"; status: LeaseStatus }
   | { outcome: "committed_terminal"; work: WorkRecord; herdr: HerdrStopOutcome; worktree: WorktreeCleanupResult | null };
 
@@ -1091,7 +1092,7 @@ export class HerdrExecutor {
       if (lateReceipt) return this.applyStepReceipt(work, lateReceipt);
       if (work.status === "idle_warm" && work.idleSinceAt !== null &&
         this.store.getRuntimeMeta(`idle_reap:${workId}`) === work.idleSinceAt) {
-        if (await this.reapTerminal(work)) return { state: "hibernated", work: this.hibernateReapedWork(workId) };
+        if (await this.reapTerminal(work)) return { state: "hibernated", work: await this.hibernateReapedWork(workId) };
         return { state: "idle_warm", work: this.store.getWork(workId)! };
       }
       if (terminal === "absent" && !work.herdrAddress) {
@@ -1205,19 +1206,21 @@ export class HerdrExecutor {
         }
         if (work.piSessionId && header.id !== work.piSessionId) return;
         if (!await this.reapTerminal(work)) return;
-        this.hibernateReapedWork(workId);
+        await this.hibernateReapedWork(workId);
       });
     }
   }
 
-  private hibernateReapedWork(workId: string): WorkRecord {
-    return this.store.atomic(() => {
+  private async hibernateReapedWork(workId: string): Promise<WorkRecord> {
+    const sleeping = this.store.atomic(() => {
       this.store.updateWork(workId, { herdrAddress: null });
       const { work } = this.store.transitionWork(workId, "hibernated");
       this.store.clearRuntimeMeta(`idle_reap:${workId}`);
       this.store.clearRuntimeMeta(terminalReboundKey(workId));
       return work;
     });
+    await this.notify({ workId, status: "hibernated", stepSeq: sleeping.currentStepSeq, summary: sleeping.summary, reason: null, silent: true });
+    return sleeping;
   }
 
   private async recoverPreLaunchStep(
@@ -1351,18 +1354,22 @@ export class HerdrExecutor {
           this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
             payload: { status: "done", reason: "archived_idle_lease" } });
         });
+        await this.notify({ workId, status: "done", stepSeq: work.currentStepSeq, summary: work.summary, reason: "archived_idle_lease", silent: true });
       });
     }
   }
 
   /** `handed_off` preserves everything for a human; `stopped` terminates the terminal and removes the Bot-owned worktree. */
-  async stop(workId: string, disposition: CloseWorkDisposition): Promise<StopResult> {
+  async stop(workId: string, disposition: CloseWorkDisposition, card?: { stepSeq: number; stillCurrent: () => boolean }): Promise<StopResult> {
     return this.store.withWorkLock(workId, async () => {
       const work = this.store.getWork(workId);
       if (!work) return { outcome: "not_found" };
       if (isTerminalWorkStatus(work.status)) {
         return { outcome: work.status === disposition ? "already_terminal" : "disposition_conflict", status: work.status };
       }
+      // A step may have started or settled while the click waited for this lock.
+      if (card && (!card.stillCurrent() || work.currentStepSeq !== card.stepSeq || work.consumedStepSeq !== card.stepSeq ||
+        (work.status !== "idle_warm" && work.status !== "hibernated"))) return { outcome: "stale_step" };
       // A persisted close marker is a committed intent: finish it before any branch can decide a different disposition.
       const existingClose = this.store.getRuntimeMeta<LeaseCloseMeta>(leaseCloseKey(workId));
       if (existingClose) {
@@ -1374,11 +1381,12 @@ export class HerdrExecutor {
       }
       if (disposition === "handed_off") {
         const updated = this.commitPreservedCloseLocked(work);
-        await this.notify({ workId, status: "handed_off", summary: updated.summary, reason: "forced_handoff" });
+        if (!card) await this.notify({ workId, status: "handed_off", summary: updated.summary, reason: "forced_handoff" });
         return { outcome: "committed_terminal", work: updated, herdr: "preserved", worktree: null };
       }
       this.store.setRuntimeMeta(leaseCloseKey(workId), { disposition, worktreeRemoved: false } satisfies LeaseCloseMeta);
-      const finished = await this.finishPendingCloseLocked(work, { disposition, worktreeRemoved: false });
+      // A button click updates its own card through the interaction response.
+      const finished = await this.finishPendingCloseLocked(work, { disposition, worktreeRemoved: false }, !card);
       return { outcome: "committed_terminal", work: finished.work, herdr: finished.herdr, worktree: finished.worktree };
     });
   }
@@ -1404,7 +1412,7 @@ export class HerdrExecutor {
    * Finishes a close intent that was persisted before its destructive steps ran. Called while holding the work lock, so
    * a restarted executor, a watchdog poll and an operator retry all converge the same interrupted close exactly once.
    */
-  private async finishPendingCloseLocked(work: WorkRecord, pendingClose: LeaseCloseMeta):
+  private async finishPendingCloseLocked(work: WorkRecord, pendingClose: LeaseCloseMeta, notify = true):
     Promise<{ work: WorkRecord; herdr: HerdrStopOutcome; worktree: WorktreeCleanupResult | null }> {
     const { workId } = work;
     const { disposition } = pendingClose;
@@ -1469,7 +1477,7 @@ export class HerdrExecutor {
       this.store.clearRuntimeMeta(terminalReboundKey(workId));
       return this.store.getWork(workId)!;
     });
-    await this.notify({ workId, status: disposition, summary: updated.summary, reason: disposition === "done" ? "closed" : "stopped" });
+    if (notify) await this.notify({ workId, status: disposition, summary: updated.summary, reason: disposition === "done" ? "closed" : "stopped" });
     return { work: updated, herdr, worktree };
   }
 }

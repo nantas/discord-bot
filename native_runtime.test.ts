@@ -687,18 +687,34 @@ else if (args[0] === 'step') {
         assert.equal(body.enforce_nonce, true);
         assert.match(body.nonce, /^[a-f0-9]{24}$/);
         assert.deepEqual(body.allowed_mentions, { parse: [], replied_user: false });
-        assert.equal(body.components, undefined);
+        assert.equal(body.flags, MessageFlags.IsComponentsV2);
+        assert.equal(body.content, undefined);
+        assert.equal(body.embeds, undefined);
+        assert.equal(body.components.length, 1);
+        const [container] = body.components;
+        assert.equal(container.type, 17);
+        const [section, footer] = container.components;
+        assert.equal(section.type, 9);
+        assert.equal(section.components[0].type, 10);
+        assert.equal(footer.type, 10);
+        const text = section.components[0].content;
+        const assertLink = url => assert.deepEqual(section.accessory, { type: 2, style: 5, label: '查看 GitHub', url });
         if (mode === 'pr-feed' || mode === 'relay') {
-          assert.ok(body.content.includes('https://github.com/owner/project/pull/1'), body.content);
-          assert.ok(body.content.includes('external-contributor'), body.content);
-          if (mode === 'relay' || body.content.includes('已提交')) return { id: 'fake-pr-open' };
-          assert.ok(body.content.includes('APPROVED'), body.content);
+          assert.ok(footer.content.includes('external-contributor'), footer.content);
+          if (mode === 'relay' || text.includes('已提交')) {
+            assertLink('https://github.com/owner/project/pull/1');
+            return { id: 'fake-pr-open' };
+          }
+          assertLink('https://github.com/owner/project/pull/1#pullrequestreview-9');
+          assert.ok(text.includes('已批准'), text);
+          assert.ok(!text.includes('APPROVED'), text);
+          assert.ok(!text.includes('@everyone'), text);
           setTimeout(() => console.log('fake external PR activity sent'), 100);
           return { id: 'fake-external-review' };
         }
         if (mode === 'notify') {
-          assert.ok(body.content.includes('https://github.com/owner/project/issues/1'), body.content);
-          assert.ok(body.content.includes('已创建'), body.content);
+          assertLink('https://github.com/owner/project/issues/1');
+          assert.ok(text.includes('已创建'), text);
           setTimeout(() => console.log('fake event notification complete'), 100);
           return { id: 'fake-event-notification' };
         }

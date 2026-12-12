@@ -2,7 +2,8 @@ import { assertDiscordNonce } from "./discord_reply.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import type { ButtonInteraction, ChatInputCommandInteraction, RESTPostAPIChannelMessageJSONBody } from "discord.js";
+import { MessageFlags, type ButtonInteraction, type ChatInputCommandInteraction } from "discord.js";
+import { interactionV2Options, renderDeployPreflightCard, renderDeployReceiptCard, renderDeployUpdateCard, type RenderedV2Message } from "./discord_cards.ts";
 import type { readNativeConfig } from "./native_config.ts";
 import { prepareHumanGate, renderHumanGatePayload, validateHumanGateReply } from "./human_gate.ts";
 import { readRuntimeRelease, releaseIdPattern } from "./runtime_release.ts";
@@ -74,8 +75,6 @@ type Pending = Pick<DeployJob, "id" | "currentSha" | "targetSha" | "requestedBy"
   origin?: "merge";
   gate?: MergeGate;
 };
-
-export type DeployAttachment = { name: string; data: Buffer };
 
 export type RolloutTargetCheck = { expectedSha: string; mainSha: string; mergedHeadContained?: boolean };
 
@@ -280,8 +279,7 @@ export function timeoutDeployJob(job: DeployJob, now: number): DeployJob {
 }
 
 type DeployState = ReturnType<typeof openSelfDeployState>;
-type SendReceipt = (channel: string, body: RESTPostAPIChannelMessageJSONBody, signal: AbortSignal,
-  files?: readonly DeployAttachment[]) => Promise<unknown>;
+type SendReceipt = (channel: string, message: RenderedV2Message, options: { nonce: string }) => Promise<unknown>;
 type FindReceipt = (channel: string, marker: string, since: number, signal: AbortSignal) => Promise<unknown>;
 type Redact = (text: string) => string;
 const redactText: Redact = value => redact(value) as string;
@@ -290,10 +288,10 @@ function safeDeployDetail(text: string, sanitizeText: Redact, maxLength: number)
   return deployLine(redactText(sanitizeText(text)), maxLength);
 }
 
-export function createSelfDeployMonitor({ state, signal, send, find, now = Date.now, redactSecrets = redactText,
+export function createSelfDeployMonitor({ state, signal, send, find, now = Date.now, redactSecrets = redactText, knownSecrets,
   intervalMs = 3_000, onError = () => {} }: {
   state: DeployState; signal: AbortSignal; send: SendReceipt; find?: FindReceipt; now?: () => number;
-  redactSecrets?: Redact; intervalMs?: number; onError?: DeployDiagnostic;
+  redactSecrets?: Redact; knownSecrets?: () => readonly string[] | undefined; intervalMs?: number; onError?: DeployDiagnostic;
 }) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running = false;
@@ -331,13 +329,10 @@ export function createSelfDeployMonitor({ state, signal, send, find, now = Date.
           assertDiscordNonce(marker);
           const existing = attempted && await find?.(job.channelId, marker, job.finishedAt ?? job.createdAt, signal);
           if (!existing) {
-            const outcome = job.status === "succeeded"
-              ? `部署成功，提交 ${job.deployedSha}，PID ${job.previousPid} → ${job.newPid}，${job.ranNpmCi ? "已运行" : "跳过"} npm ci。`
-              : `部署失败，${safeDeployDetail(job.error ?? "", redactSecrets, 300) ??
-                (job.recovery && safeDeployDetail(`${describeDeployRecovery(job.recovery)}。`, redactSecrets, 300)) ??
-                "请检查 LaunchAgent 与本机日志。"}`;
-            await send(job.channelId, { content: `${outcome}\n-# ${marker}`, allowed_mentions: { parse: [] },
-              nonce: marker, enforce_nonce: true }, signal);
+            const detail = safeDeployDetail(job.error ?? "", redactSecrets, 300) ??
+              (job.recovery && safeDeployDetail(`${describeDeployRecovery(job.recovery)}。`, redactSecrets, 300));
+            await send(job.channelId, renderDeployReceiptCard({ id: job.id, success: job.status === "succeeded", targetSha: job.targetSha,
+              previousPid: job.previousPid, newPid: job.newPid, ranNpmCi: job.ranNpmCi, detail }, knownSecrets?.()), { nonce: marker });
           }
           state.writeJob({ ...job, notificationAttempted: true, notified: true });
         } catch {
@@ -409,7 +404,7 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
   }
   const runtime = readRelease();
   const state = openSelfDeployState(stateDir);
-  const monitor = createSelfDeployMonitor({ state, signal, send, find, now, redactSecrets, onError });
+  const monitor = createSelfDeployMonitor({ state, signal, send, find, now, redactSecrets, knownSecrets, onError });
   const scopeOf = ({ guildId, deploy }: SelfDeployPolicy) => {
     const { allowedChannelAliases: _channels, operatorGroup: _group, ...target } = deploy;
     return createHash("sha256").update(JSON.stringify([guildId, baseUrl, target])).digest("hex");
@@ -433,7 +428,6 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
   // Shared by `/deploy` and the post-merge card so both resolve the same pinned target.
   async function preflight(deploy: DeployConfig): Promise<Plan | { message: string }> {
     const run = (argv: string[], timeout?: number) => gitRun(deploy.repoPath, argv, timeout);
-    const { escapeMarkdown } = await import("discord.js");
     try {
       if (await run(["rev-parse", "--show-toplevel"]) !== deploy.repoPath) return { message: "部署路径必须是仓库根目录。" };
       if (runtime.mode === "invalid") return { message: "运行中的发布清单无效，请人工核对服务版本。" };
@@ -447,9 +441,9 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
       const ahead = Number(counts[1]);
       const behind = Number(counts[2]);
       if (ahead) return { message: "运行中的提交无法快进到 origin/main。" };
-      if (!behind) return { message: `当前已是最新提交 ${currentSha}，无需部署。` };
+      if (!behind) return { message: `当前已是最新提交 \`${currentSha.slice(0, 7)}\`，无需部署。` };
       const subjects = (await run(["log", "-10", "--format=%h %s", `${currentSha}..${targetSha}`])).split("\n")
-        .slice(0, 10).map(line => deployLine(escapeMarkdown(safeDeployDetail(line, redactSecrets, 140) ?? "提交说明已省略。"), 140)!);
+        .slice(0, 10).map(line => safeDeployDetail(line, redactSecrets, 140) ?? "提交说明已省略。");
       return { currentSha, targetSha, ahead, behind, subjects };
     } catch {
       return { message: "部署预检失败，请核对本机仓库、origin/main 和日志。" };
@@ -460,35 +454,34 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
     return `当前提交 ${plan.currentSha}\n目标提交 ${plan.targetSha}\n待更新 ${plan.behind} 条提交${plan.behind > 10 ? "，列出最近 10 条" : ""}\n${plan.subjects.join("\n")}\n重启前 typecheck ${deploy.preRestartTypecheck === false ? "关闭" : "开启"}。确认有效期 5 分钟。`;
   }
 
-  const slash = async (i: ChatInputCommandInteraction) => {
-    const { MessageFlags, ComponentType, ButtonStyle } = await import("discord.js");
+  const slash = async (i: ChatInputCommandInteraction, stillCurrent = () => true) => {
     await i.deferReply({ flags: MessageFlags.Ephemeral });
     const policy = current();
-    if (!allowed(policy, i)) { await i.editReply("此账号或频道无权部署。"); return; }
+    if (!stillCurrent() || !allowed(policy, i)) { await i.editReply("此账号或频道无权部署。"); return; }
     const existing = busy();
     if (existing) { await i.editReply(existing); return; }
     const plan = await preflight(policy.deploy);
+    if (!stillCurrent()) { await i.editReply("频道绑定或操作权限已变更。"); return; }
     if (!("behind" in plan)) { await i.editReply(plan.message); return; }
     const { currentSha, targetSha } = plan;
     const latest = current();
     const scope = scopeOf(policy);
     if (!allowed(latest, i) || scopeOf(latest) !== scope) { await i.editReply("部署权限或配置已变更，请重新预检。"); return; }
+    let preview: RenderedV2Message;
     try {
       signal.throwIfAborted();
       const id = randomId();
       if (!jobIdPattern.test(id) || state.readPending(id) || state.readJob(id)) throw new Error("无法分配部署编号");
-      state.writePending({ id, currentSha, targetSha, channelId: i.channelId, requestedBy: i.user.id, createdAt: now(), scope });
-      await i.editReply({
-        content: cardText(plan, latest.deploy),
-        allowedMentions: { parse: [] }, flags: MessageFlags.SuppressEmbeds,
-        components: [{ type: ComponentType.ActionRow, components: [
-          { type: ComponentType.Button, custom_id: `self-deploy:confirm:${id}`, style: ButtonStyle.Danger, label: "确认部署" },
-          { type: ComponentType.Button, custom_id: `self-deploy:cancel:${id}`, style: ButtonStyle.Secondary, label: "取消" },
-        ] }],
-      });
+      const createdAt = now();
+      preview = renderDeployPreflightCard({ ...plan, id, typecheck: latest.deploy.preRestartTypecheck !== false,
+        expireUnix: (createdAt + confirmationMs) / 1000 }, knownSecrets?.());
+      state.writePending({ id, currentSha, targetSha, channelId: i.channelId, requestedBy: i.user.id, createdAt, scope });
     } catch {
       await i.editReply("部署预检失败，请核对本机仓库、origin/main 和日志。");
+      return;
     }
+    // A lost edit response may already have made the message V2. Never retry it with content.
+    await i.editReply(interactionV2Options(preview));
   };
 
   function mergeGateRequest(pending: Pending, policy: SelfDeployPolicy) {
@@ -583,10 +576,9 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
     state.writePending(pending);
     journalMergeOffer(pending, journal);
     try {
-      const { files, ...body } = renderHumanGatePayload(prepared);
-      const message = { ...body, allowed_mentions: { parse: [] }, nonce, enforce_nonce: true } as RESTPostAPIChannelMessageJSONBody;
-      const posted = await send(channelId, message, signal, files);
-      if (posted && typeof posted === "object" && "id" in posted && typeof posted.id === "string") gate.messageId = posted.id;
+      const posted = await send(channelId, renderHumanGatePayload(prepared), { nonce });
+      if (typeof posted === "string") gate.messageId = posted;
+      else if (posted && typeof posted === "object" && "id" in posted && typeof posted.id === "string") gate.messageId = posted.id;
       delete gate.deliveryPending;
       state.writePending(pending);
     } catch (error) {
@@ -607,11 +599,10 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
   };
   const inFlightGateClaims = new Set<string>();
   const ephemeral = async (i: ButtonInteraction, content: string) => {
-    const { MessageFlags } = await import("discord.js");
     await i.reply({ content, flags: MessageFlags.Ephemeral });
   };
 
-  const button = async (i: ButtonInteraction): Promise<boolean> => {
+  const button = async (i: ButtonInteraction, stillCurrent = () => true): Promise<boolean> => {
     // Only self-deploy cards are handled here; other HumanGate buttons pass through untouched.
     const customId = typeof i.customId === "string" ? i.customId : "";
     const merge = mergeButtonPattern.exec(customId);
@@ -623,6 +614,8 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
       await ephemeral(i, "部署确认无效。");
       return true;
     }
+    // A concurrent click can arrive after the atomic claim has consumed the pending record.
+    if (inFlightGateClaims.has(claimKey)) { await ephemeral(i, "部署确认正在处理，请稍候。"); return true; }
     const found = gateId ? state.readPendingByGate(gateId) : undefined;
     if (gateId && !found) {
       const settled = settledMergeGates.get(gateId);
@@ -631,13 +624,11 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
       return false;
     }
     // Claim synchronously: two clicks on one card must never both settle it.
-    if (inFlightGateClaims.has(claimKey)) { await ephemeral(i, "部署确认正在处理，请稍候。"); return true; }
     inFlightGateClaims.add(claimKey);
     try {
-      const { MessageFlags } = await import("discord.js");
       const respond = (content: string) => i.reply({ content, flags: MessageFlags.Ephemeral });
       const policy = current();
-      if (!allowed(policy, i)) { await respond("此账号或频道无权部署。"); return true; }
+      if (!stillCurrent() || !allowed(policy, i)) { await respond("此账号或频道无权部署。"); return true; }
       const scope = scopeOf(policy);
       if (gateId && found) {
         if (found.gate!.deliveryPending) { await respond("部署确认卡仍待送达确认，请稍后重试。"); return true; }
@@ -652,7 +643,7 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
             sha: found.targetSha, optionId: merge![2], inputText: null }, [...policy.discordOperators], { bot: i.user.bot });
         } catch { await respond("部署确认无效或已使用。"); return true; }
         state.removePending(found.id);
-        await confirm({ ...found, requestedBy: i.user.id }, reply.optionId === "cancel" ? "cancel" : "confirm", i, policy.deploy, found.requestedBy.slice("github:".length));
+        await confirm({ ...found, requestedBy: i.user.id }, reply.optionId === "cancel" ? "cancel" : "confirm", i, policy.deploy, stillCurrent, found.requestedBy.slice("github:".length));
         return true;
       }
       const [, action, id] = own!;
@@ -661,16 +652,15 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
         await respond("部署确认无效或已使用。"); return true;
       }
       state.removePending(id);
-      await confirm(record, action as "confirm" | "cancel", i, policy.deploy);
+      await confirm(record, action as "confirm" | "cancel", i, policy.deploy, stillCurrent);
       return true;
     } finally { inFlightGateClaims.delete(claimKey); }
   };
 
-  async function confirm(record: Pending, action: "confirm" | "cancel", i: ButtonInteraction, deploy: DeployConfig, mergedBy?: string) {
-    const { MessageFlags } = await import("discord.js");
+  async function confirm(record: Pending, action: "confirm" | "cancel", i: ButtonInteraction, deploy: DeployConfig, stillCurrent: () => boolean, mergedBy?: string) {
     const respond = (content: string) => i.reply({ content, flags: MessageFlags.Ephemeral });
     const latest = current();
-    if (!allowed(latest, i) || record.scope !== scopeOf(latest) || (mergedBy !== undefined && !latest.githubOperators.includes(mergedBy))) {
+    if (!stillCurrent() || !allowed(latest, i) || record.scope !== scopeOf(latest) || (mergedBy !== undefined && !latest.githubOperators.includes(mergedBy))) {
       await respond("部署权限或配置已变更，请重新预检。"); return;
     }
     const id = record.id;
@@ -679,7 +669,9 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
       settleMergeGate(record, "expired");
       await respond("部署确认已过期，请重新预检。"); return;
     }
-    if (action === "cancel") { settleMergeGate(record, "cancelled"); await i.update({ content: "已取消部署。", components: [] }); return; }
+    const update = (status: "queued" | "failed" | "cancelled", error?: string) => interactionV2Options(renderDeployUpdateCard({
+      id, status, targetSha: record.targetSha, gateId: record.gate?.gateId, error }, knownSecrets?.()));
+    if (action === "cancel") { settleMergeGate(record, "cancelled"); await i.update(update("cancelled")); return; }
     settleMergeGate(record, "confirmed");
     signal.throwIfAborted();
     const unlock = state.lockJobs();
@@ -699,7 +691,7 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
     if (!job) { await respond(existing!); return; }
     // Once the job is durable, trigger the helper even if Discord fails to acknowledge the button.
     const acknowledged = i.deferUpdate().then(() => true, () => false);
-    let content = `部署 ${id} 已入队执行。`;
+    let failure: string | undefined;
     try { await startHelper(deploy.helperLabel); }
     catch {
       const error = "无法启动部署 LaunchAgent，请核对加载状态。";
@@ -708,14 +700,16 @@ export function createSelfDeploy({ instance, stateDir, baseUrl, signal, send, fi
         try {
           if (state.readJob(id)?.status === "queued") {
             state.writeJob({ ...job, status: "failed", error, finishedAt: now(), notified: false });
-            content = error;
+            failure = error;
           }
         } finally { release(); }
       }
     }
     void monitor.scan();
-    if (await acknowledged) await i.editReply({ content, components: [] });
-    else await respond(content);
+    const deferred = await acknowledged;
+    if (!stillCurrent()) return;
+    if (deferred) await i.editReply(update(failure ? "failed" : "queued", failure));
+    else await respond(failure ?? `部署 ${id} 已入队执行。`);
   }
 
   return { slash, button, postMerge, monitor };

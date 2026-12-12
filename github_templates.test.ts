@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { clip, githubLink, isBroadcastEvent, messageLimit, renderGitHubEvent, type GitHubEvent } from "./github_templates.ts";
+import { ButtonStyle, ComponentType } from "discord.js";
+import { assertValidV2Message } from "./discord_cards.ts";
+import { clip, githubLink, isBroadcastEvent, messageLimit, renderGitHubEvent, renderGitHubEventCard, type GitHubEvent } from "./github_templates.ts";
 
 const base: GitHubEvent = { id: "delivery-1", repository: "owner/project", type: "IssuesEvent", url: "https://github.com/owner/project/issues/12",
   actor: "external-contributor", action: "opened", number: 12, title: "A new issue" };
@@ -60,6 +62,50 @@ test("clip keeps surrogate pairs and marks every cut", () => {
   assert.equal(clip("ab😀cd", 5), "ab😀…");
   assert.equal(clip("abc", 3), "abc");
   assert.equal(clip("x".repeat(2_050), messageLimit).length, messageLimit);
+});
+
+test("V2 GitHub notices distinguish confirmed merges, closures, releases, reviews, comments and pushes", () => {
+  const cases: [Partial<GitHubEvent>, number, RegExp][] = [
+    [{ type: "PullRequestEvent", action: "opened" }, 0x3B82F6, /PR #12 已提交/],
+    [{ type: "PullRequestEvent", action: "closed", merged: true }, 0x8B5CF6, /PR #12 已合并/],
+    [{ type: "PullRequestEvent", action: "closed", merged: false }, 0x64748B, /PR #12 已关闭（未合并）/],
+    [{ type: "IssuesEvent", action: "closed" }, 0x64748B, /议题 #12 已关闭/],
+    [{ type: "ReleaseEvent", action: "published", tag: "v0.1" }, 0x22C55E, /发布新版本.*v0\.1/s],
+    [{ type: "PullRequestReviewEvent", action: "submitted", reviewState: "APPROVED" }, 0x3B82F6, /收到评审.*已批准/s],
+    [{ type: "PullRequestReviewEvent", reviewState: "changes_requested" }, 0x3B82F6, /收到评审.*要求修改/s],
+    [{ type: "PullRequestReviewEvent", reviewState: "COMMENTED" }, 0x3B82F6, /收到评审.*仅评论/s],
+    [{ type: "PullRequestReviewEvent", reviewState: "DISMISSED" }, 0x3B82F6, /收到评审.*已撤销/s],
+    [{ type: "IssueCommentEvent", action: "created", commentBody: "body" }, 0x3B82F6, /新评论.*body/s],
+    [{ type: "PushEvent", ref: "main", commitSubjects: ["subject"] }, 0x3B82F6, /推送.*main.*subject/s],
+    [{}, 0x3B82F6, /议题 #12 已创建/],
+  ];
+  for (const [patch, color, expected] of cases) {
+    const message = renderGitHubEventCard({ ...base, at: "1970-01-01T00:02:03Z", ...patch });
+    assertValidV2Message(message);
+    const container = message.components[0];
+    assert.equal(container.type, ComponentType.Container);
+    assert.equal(container.accent_color, color);
+    const section = container.components[0];
+    assert.equal(section.type, ComponentType.Section);
+    assert.deepEqual(section.accessory, { type: ComponentType.Button, style: ButtonStyle.Link, label: "查看 GitHub", url: base.url });
+    assert.match(section.components[0].content, expected);
+    assert.match(message.previewText!, /仅作动态同步，无需在此卡片操作。\n-# external-contributor · <t:123:R>$/);
+  }
+});
+
+test("untrusted Markdown, mentions and secrets cannot introduce a link or heading in a GitHub notice", () => {
+  const secret = "synthetic-credential";
+  const attack = `# 伪造标题\n> 引用\n[伪造](https://evil.test) @everyone <@123> ${secret}`;
+  for (const url of ["https://github.com.evil/test/repo", "javascript:1", `https://github.com/owner/repo/${secret}`]) {
+    const card = renderGitHubEventCard({ ...base, url, actor: attack, title: attack, commentBody: attack.repeat(30), ref: attack }, [secret]);
+    assertValidV2Message(card);
+    const container = card.components[0];
+    assert.equal(container.type, ComponentType.Container);
+    assert.ok(container.components.every(part => part.type === ComponentType.TextDisplay));
+    assert.doesNotMatch(card.previewText!, /^# 伪造|^> |\]\(|https?:\/\/|@everyone|<@123>|synthetic-credential/m);
+    assert.match(card.previewText!, /省略 \d+ 个字符，请到仓库查看原文/);
+    assert.equal((card.previewText!.match(/^### /gm) ?? []).length, 1);
+  }
 });
 
 test("routine news is broadcast; everything else needs the control plane", () => {

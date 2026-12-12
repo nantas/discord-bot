@@ -20,7 +20,7 @@
 | --- | --- |
 | `channel_buckets` | 频道自然日桶、状态、前日脱敏摘要和轮转关系，每频道至多一个活跃桶。 |
 | `bucket_turns`、`bucket_turns_fts` | 脱敏回合及 FTS5 索引。检索优先使用 `MATCH` 排序，命中不足 `limit` 时回退到大小写不敏感的字面子串匹配 `instr(lower(...), lower(?)) > 0`，支持中日韩文字及其与 ASCII 的混合子串；频道和仓库边界在 `LIMIT` 前过滤，`ops` 严格限定 `scope: "channel"`、`repo IS NULL`。 |
-| `works` | 租约身份、仓库、频道、工作树、`pi_session_id`、步骤游标与生命周期，包括 `idle_warm` 和 `hibernated`。 |
+| `works` | 租约身份、仓库、频道、工作树、`pi_session_id`、步骤游标与生命周期，以及最近结果卡的 `last_card_message_id` 和 `last_card_step_seq`。 |
 | `work_steps` | 分步投递状态及首次消费时固化的脱敏回执和产物。 |
 | `handoff_events` | 单调递增、只追加的单向交接事件。 |
 | `gates` | 待裁决项、脱敏载荷、哈希、消息引用和裁决。 |
@@ -40,6 +40,8 @@
 ## GitHub 动态与工作反馈
 
 仓库级事件路由至该仓 `primary` 频道当前活跃桶。引用工作 ID 或匹配租约分支的事件优先路由至仍绑定该仓的原发起频道，否则回退至该仓 `primary` 频道或全局 `ops` 频道，交接事件写入 `handoff_events`。需要工兵处理且租约可接收的评论按安全信封投递；普通通知及只读分流不启动 Herdr。投递失败按队列重试并以游标去重。
+
+`discord_cards.ts` 统一渲染并校验 Components V2 卡片、表单和附件。`discord_port.ts` 复核频道绑定与权限，按 `ControlPlane.planInteraction()` 的结果立即打开门禁表单，或先确认交互再更新原卡、回复查询。门禁裁决、步骤更替、休眠和租约收尾使用账本中的消息引用。公开状态面板只展示全局运行指标，分页列表与详情按点击者权限私密返回。[交互与裁决协议](control-execution-protocol.md#discord-入口)
 
 出站文本、卡片、附件及入账摘要通过 `text_redact.ts` 的 `redactOutbound()` 脱敏。状态目录和对话 SQLite 使用私有权限。
 

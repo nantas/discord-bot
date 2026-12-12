@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { ButtonStyle, ComponentType, DiscordAPIError, MessageFlags, Routes, type APIMessage, type Client, type REST } from "discord.js";
+import { DiscordAPIError, Routes, type APIMessage, type Client, type REST } from "discord.js";
+import { renderHumanGateV2Card } from "./discord_cards.ts";
 import { assertDiscordNonce } from "./discord_reply.ts";
 import { redactLocalPaths } from "./path_redaction.ts";
 import { redactOutbound } from "./text_redact.ts";
@@ -53,7 +54,8 @@ export interface HumanGateReply {
 }
 
 const hidden = "[REDACTED]";
-const textLimit = 4000;
+// Leave room for the V2 heading marker and the exact omission count.
+const textLimit = 3940;
 const verbatimKeys = ["title", "prompt", "options", "diff", "draft", "pullRequest", "sha", "command", "blastRadius", "rawExternalKind", "rawRedactedPayload"] as const;
 
 const sensitiveKey = /token|secret|authorization|cookie|password|apikey|credential|privatekey|capability/;
@@ -127,7 +129,7 @@ function redactHumanGateText(value: string, knownSecrets: readonly string[]): st
 
 function redactOpaqueText(value: string, knownSecrets: readonly string[]): string {
   const pattern = knownSecretPattern(knownSecrets);
-  const seeded = pattern ? value.replace(pattern, hidden) : value;
+  const seeded = redactOutbound(pattern ? value.replace(pattern, hidden) : value, knownSecrets);
   return redactLocalPaths(seeded
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, hidden)
     .replace(/\bBearer(?:[ \t]+|%20)[A-Za-z0-9._~+/=-]+/gi, hidden)
@@ -393,8 +395,9 @@ export function renderHumanGate(request: HumanGateRequest, webPort: number) {
 function humanGateLayout(payload: HumanGatePayload) {
   const fullText = humanGateFullText(payload);
   const rawKind = payload.verbatimRequired.rawExternalKind;
-  const header = `### HumanGate · ${payload.kind}\n${payload.gateId}`;
-  const metadata = `${payload.payloadHash}${rawKind === null ? "" : `\n${rawKind}`}`;
+  const next = payload.kind === "input" ? "请核对原文并输入回复。" : payload.verbatimRequired.options.length ? "请核对原文后选择一项。" : "请人工核对原文。";
+  const header = `需要人工确认\n${next}`;
+  const metadata = `门禁 ${payload.gateId}\n校验 ${payload.payloadHash}${rawKind === null ? "" : `\n${rawKind}`}`;
   const bodyLimit = Math.max(0, Math.min(3000, textLimit - header.length - metadata.length - 2));
   return { fullText, header, metadata, bodyLimit, overflow: fullText.length > bodyLimit };
 }
@@ -430,7 +433,7 @@ export function humanGateChoiceButtons(request: HumanGateRequest) {
     return [{ optionId: "input", label: "输入回复", customId }];
   }
   if (payload.kind === "input" || payload.verbatimRequired.options.length === 0) return [];
-  return payload.verbatimRequired.options.map((option) => {
+  return payload.verbatimRequired.options.slice(0, 25).map((option) => {
     const customId = humanGateButtonId(payload.gateId, option.id);
     if (customId.length > 100) fail("human_gate_button_too_long");
     const label = utf16Prefix(option.label.replace(/\s+/g, " ").trim(), 80) || option.id;
@@ -499,20 +502,8 @@ export function parseHumanGateButton(id: string): { gateId: string; optionId: st
 export function renderHumanGatePayload({ request, webPort }: Pick<PreparedHumanGate, "request" | "webPort">) {
   const prepared = renderHumanGate(request, webPort);
   const buttons = humanGateChoiceButtons(request);
-  const rows = [];
-  for (let index = 0; index < buttons.length; index += 5) {
-    rows.push({ type: ComponentType.ActionRow, components: buttons.slice(index, index + 5).map((button) => ({
-      type: ComponentType.Button, style: ButtonStyle.Primary, label: button.label, custom_id: button.customId, disabled: false,
-    })) });
-  }
-  return {
-    flags: MessageFlags.IsComponentsV2,
-    allowed_mentions: { parse: [] as const },
-    components: [{ type: ComponentType.Container, components: [
-      ...prepared.textBlocks.map((content) => ({ type: ComponentType.TextDisplay, content })), ...rows,
-    ] }],
-    ...(prepared.attachment ? { files: [{ name: prepared.attachment.filename, data: prepared.attachment.bytes }] } : {}),
-  };
+  return renderHumanGateV2Card({ ...prepared, buttons, omittedChoices: Math.max(0, request.payload.verbatimRequired.options.length - buttons.length),
+    omitted: prepared.overflow ? prepared.fullText.length - prepared.textBlocks[1].length + 1 : 0 });
 }
 
 export interface HumanGatePresentationReceipt extends Pick<HumanGateReply, "gateId" | "payloadHash" | "sha"> {
@@ -573,10 +564,10 @@ export function discordPresentationPort(client: Pick<Client, "rest" | "user">): 
     },
     async send(channel, message, nonce, signal) {
       assertDiscordNonce(nonce);
-      const payload = message.humanGate ? renderHumanGatePayload(message.humanGate) : {
-        content: message.content ?? "", components: undefined, allowed_mentions: { parse: [] as const }, files: message.files,
-      };
-      const { files, ...rendered } = payload;
+      const gate = message.humanGate && renderHumanGatePayload(message.humanGate);
+      const files = gate ? gate.files : message.files;
+      const rendered = { ...(gate ? { components: gate.components, flags: gate.flags } : { content: message.content ?? "" }),
+        allowed_mentions: { parse: [], replied_user: false } };
       const result = await rest.post(Routes.channelMessages(channel), { body: { ...rendered, nonce, enforce_nonce: true }, signal,
         ...(files?.length ? { files: [...files] } : {}) }) as APIMessage;
       if (typeof result.id !== "string") throw new Error("discord_message_unknown");

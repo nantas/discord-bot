@@ -5,8 +5,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { ControlStore } from "./control_store.ts";
+import { ButtonStyle, ComponentType, type APIButtonComponentWithCustomId } from "discord.js";
+import { assertValidModal, assertValidV2Message, type InteractionPlan, type InteractionResult, type RenderedV2Message } from "./discord_cards.ts";
+import type { ControlInteraction } from "./discord_port.ts";
 import type { ControlDiscordPort, ControlPlaneDeps } from "./control_plane.ts";
-import { ControlPlane } from "./control_plane.ts";
+import { ControlPlane, projectRepoListRows } from "./control_plane.ts";
 import { HerdrExecutor, validateReceiptGate, worktreeBranch, type DispatchStepInput } from "./herdr_executor.ts";
 import { PolicyProvider, type ChannelBindingPolicy } from "./policy_provider.ts";
 import type { AskBucketInput, ConversationPort } from "./conversation_memory.ts";
@@ -69,7 +72,8 @@ function fixture(context: TestContext) {
     reload: async () => { state.reloads++; return { ok: true, reloadedAt: "2026-01-02T00:00:00.000Z", policy: current() }; },
     knownSecrets: () => [secret] } as unknown as PolicyProvider;
   const faults = { discord: false, deployAck: false, expireDeployGate: false, workerOutcome: "sent" as "sent" | "failed" | "not_found" | "ignored_terminal", stepPending: false };
-  const calls = { executor: [] as string[], sends: [] as { channelId: string; content: string; options?: unknown }[], memory: [] as string[],
+  const calls = { executor: [] as string[], edits: [] as { channelId: string; messageId: string; message: RenderedV2Message }[],
+    sends: [] as { channelId: string; content: string; options?: unknown; buttons?: APIButtonComponentWithCustomId[]; card?: RenderedV2Message }[], memory: [] as string[],
     asks: [] as AskBucketInput[], steps: [] as DispatchStepInput[], inventory: [] as (readonly string[])[] };
   const executor = {
     async dispatchStep(input: DispatchStepInput) {
@@ -96,9 +100,21 @@ function fixture(context: TestContext) {
       return { outcome: "committed_terminal", work: store.transitionWork(workId, disposition).work, herdr: "absent", worktree: null };
     },
   } as unknown as HerdrExecutor;
-  const discord: ControlDiscordPort = { opsChannelId: "901", async send(channelId, content, options) {
+  const discord: ControlDiscordPort = { opsChannelId: "901", async edit(channelId, messageId, message) {
+    assert.equal(message.kind, "v2");
+    assertValidV2Message(message);
+    calls.edits.push({ channelId, messageId, message });
     if (faults.discord) throw new Error("fixture Discord unavailable");
-    calls.sends.push({ channelId, content, options }); return `m${calls.sends.length}`; } };
+  }, async send(channelId, message, options) {
+    if (faults.discord) throw new Error("fixture Discord unavailable");
+    if (message.kind === "text") calls.sends.push({ channelId, content: message.content, options });
+    else {
+      assertValidV2Message(message);
+      const buttons = message.components.flatMap(part => part.type === ComponentType.Container ? part.components.flatMap(row =>
+        row.type === ComponentType.ActionRow ? row.components.filter((item): item is APIButtonComponentWithCustomId => item.type === ComponentType.Button && "custom_id" in item) : []) : []);
+      calls.sends.push({ channelId, content: message.previewText!, options, buttons, card: message });
+    }
+    return `m${calls.sends.length}`; } };
   let turn: ReturnType<ConversationPort["turnOf"]> = { channelId: "900", requesterId: approver };
   let onAsk: ((input: AskBucketInput) => Promise<string | null>) | undefined;
   const memory: ConversationPort = { turnOf: () => turn,
@@ -130,9 +146,10 @@ function fixture(context: TestContext) {
     }
     journal({ ...offer, sent: true, messageId: "deploy-fixture-msg" });
     return { offered: true, id: "1", gateId: "g", targetSha: pr.headSha }; } };
+  const health = { ok: true, ready: true, token: secret, pid: 432, runtimeVersion: 3, frictionsCount: 7, release: { mode: "dist", sha: "b".repeat(40) } };
   const plane = new ControlPlane({ store, policy, executor, discord, memory: () => memory, deploy,
     hcExec: async args => { calls.inventory.push(args); return '{"terminals":[{"address":"t1","state":"live","name":"bot-x"}]}'; },
-    health: () => ({ ready: true, token: secret }), now: () => clock, shutdown: new AbortController() });
+    health: () => health, now: () => clock, shutdown: new AbortController() });
   const tools = plane.tools();
   const runTool = async (name: string, args: object, actor?: { channelId: string; userId: string }, activePlane = plane) => {
     const previous = turn;
@@ -143,13 +160,43 @@ function fixture(context: TestContext) {
       return response.output[0]!.text;
     } finally { if (actor) turn = previous; }
   };
-  return { plane, store, calls, registryPath, state, faults, tools, runTool,
+  return { plane, store, calls, registryPath, state, faults, tools, runTool, health, policy,
     onAsk: (handler: typeof onAsk) => { onAsk = handler; }, setClock: (time: number) => { clock = time; },
     reloads: () => state.reloads, advanceClock: () => { clock += 1_000; } };
 }
 
 const actor = { channelId: "900", userId: approver };
 const outsiderActor = { channelId: "900", userId: outsider };
+const slash = (name: string, args = "", by = actor): ControlInteraction => ({ ...by, kind: "slash", name, args, stillCurrent: () => true });
+const click = (customId: string, by = actor, messageId = "m1") => ({ ...by, kind: "button" as const, customId, messageId, stillCurrent: () => true });
+const select = (customId: string, value: string): ControlInteraction => ({ ...click(customId), kind: "select", values: [value] });
+async function execute(plan: InteractionPlan | undefined, mode: "defer_reply" | "defer_update", ephemeral = true) {
+  assert.ok(plan && plan.mode !== "modal");
+  assert.equal(plan.mode, mode);
+  if (plan.mode === "defer_reply") assert.equal(plan.ephemeral, ephemeral);
+  const result = await plan.run();
+  assert.notEqual(result.action, "noop");
+  if (result.action !== "noop" && result.message.kind === "v2") {
+    assertValidV2Message(result.message);
+    assert.ok(!JSON.stringify(result.message.components).includes(secret));
+    for (const file of result.message.files ?? []) assert.ok(!file.data.toString().includes(secret));
+  }
+  return result;
+}
+function cardResult(result: InteractionResult, action: "reply" | "update" = "reply") {
+  assert.ok(result.action === action && result.message.kind === "v2", JSON.stringify(result));
+  return result.message;
+}
+function privateNotice(result: InteractionResult, text: RegExp) {
+  assert.ok(result.action === "reply" && result.ephemeral && result.message.kind === "text");
+  assert.match(result.message.content, text);
+}
+function controls(message: RenderedV2Message) {
+  const container = message.components[0];
+  assert.equal(container.type, ComponentType.Container);
+  return { color: container.accent_color, buttons: container.components.flatMap(row => row.type === ComponentType.ActionRow
+    ? row.components.filter((item): item is APIButtonComponentWithCustomId => item.type === ComponentType.Button && "custom_id" in item) : []) };
+}
 const message = (text: string, userId = approver) => ({ channelId: "900", userId, messageId: "m1", text, bot: false });
 
 test("operator commands are deterministic redacted tables, and every command needs an approver", async context => {
@@ -159,8 +206,7 @@ test("operator commands are deterministic redacted tables, and every command nee
   }
   assert.equal(f.reloads(), 0, "an unauthorized /reload never touches the policy");
   f.store.createWork({ workId: "w_abc123", repo: repo.repository, channelId: "900", objective: `Fix login ${secret}`, requesterId: approver });
-  assert.match(await f.plane.command("status", "", actor),
-    /^控制面：策略加载于 2026-01-01T00:00:00\.000Z，仓库 1 个\n活跃工作 1 · 待确认 0 · 未决效应 0\n健康：\{"ready":true,"token":?\[REDACTED\]\}$/);
+  assert.equal(await f.plane.command("status", "", actor), "控制面：运行正常 · 仓库 1 个\n活跃租约 1 · 待确认事项 0 · 待核查操作 0 · 累计摩擦 7 条");
   assert.equal(await f.plane.command("works", "", actor), "• `w_abc123` [owner/project] 运行中 · Fix login [REDACTED]");
   assert.equal(await f.plane.command("gates", "", actor), "没有待确认事项。");
   assert.equal(await f.plane.command("frictions", "", actor), "没有记录到摩擦。");
@@ -189,11 +235,173 @@ test("operations-channel commands can read a repository but cannot change its wo
   assert.deepEqual(f.calls.executor, []);
 });
 
+test("the dashboard shows global counts but its private shortcuts and detail views recheck repository visibility", async context => {
+  const f = fixture(context);
+  f.state.repos.set(repoB.repository, repoB);
+  for (const status of ["running", "blocked", "idle_warm", "hibernated"] as const) {
+    const hidden = status !== "running";
+    const target = hidden ? repoB : repo;
+    const work = f.store.createWork({ workId: `w_${status}`, repo: target.repository, channelId: target.channelId,
+      objective: hidden ? "private work" : `visible work ${secret}` });
+    f.store.transitionWork(work.workId, status);
+    f.store.openGate({ ...work, title: hidden ? "private gate" : "visible gate", kind: "approval", payload: "fixture" });
+    f.store.recordFriction({ workId: work.workId, kind: "manual_correction", summary: hidden ? "private friction" : "visible friction" });
+    if (hidden) {
+      f.store.recordEffect({ workId: work.workId, effectId: status, kind: "fixture" });
+      f.store.markEffectUnknown(status);
+    }
+  }
+  const dashboard = cardResult(await execute(f.plane.planInteraction(slash("status")), "defer_reply", false));
+  assert.equal(controls(dashboard).color, 0x22C55E);
+  assert.match(dashboard.previewText!, /`dist` `bbbbbbb` · PID 432 · 运行时 v3/);
+  assert.match(dashboard.previewText!, /运行中\*\* 1 .*阻塞工作\*\* 1.*热待命\*\* 1 .*已休眠\*\* 1/s);
+  assert.match(dashboard.previewText!, /待确认事项\*\* 4 .*待核查操作\*\* 3 .*累计摩擦\*\* 7 条.*2 个仓库 · 策略加载 <t:1767225600:R>/s);
+  assert.match(dashboard.previewText!, /4 项待确认事项、1 项阻塞工作、3 项待核查操作/);
+  assert.doesNotMatch(dashboard.previewText!, /无需操作/);
+  assert.doesNotMatch(dashboard.previewText!, /private|visible|token|\{"/);
+  f.health.ready = false;
+  const refresh = cardResult(await execute(f.plane.planInteraction(click("cpv:status:current:0")), "defer_update"), "update");
+  assert.equal(controls(refresh).color, 0xEF4444);
+  assert.match(refresh.previewText!, /Discord 未就绪/);
+  for (const button of controls(dashboard).buttons) {
+    const result = cardResult(await execute(f.plane.planInteraction({ ...click(button.custom_id), sourceEphemeral: false }), "defer_reply"));
+    assert.match(result.previewText!, /共 1 条.*visible/s);
+    assert.doesNotMatch(result.previewText!, /private|owner\/other/);
+  }
+  assert.deepEqual(f.calls.executor, []);
+  assert.deepEqual(f.calls.inventory, []);
+});
+
+test("works, gates and frictions paginate after visibility filtering, with read-only private details", async context => {
+  const f = fixture(context);
+  f.state.repos.set(repoB.repository, repoB);
+  let gateId = "";
+  for (let i = 0; i < 42; i++) {
+    const target = i < 9 ? repo : repoB;
+    const label = i < 9 ? `visible${i}` : `private${i}`;
+    f.advanceClock();
+    const work = f.store.createWork({ workId: `w_${i}`, repo: target.repository, channelId: target.channelId, objective: `${label} ${secret}` });
+    const gate = f.store.openGate({ ...work, kind: "approval", title: label, payload: `evidence ${secret}`, options: ["approve", "reject"] });
+    if (!i) gateId = gate.gateId;
+    f.store.recordFriction({ workId: work.workId, kind: "manual_correction", summary: label });
+  }
+  for (const [name, scope] of [["works", "active"], ["gates", "open"], ["frictions", "recent"]]) {
+    const first = cardResult(await execute(f.plane.planInteraction(slash(name)), "defer_reply"));
+    assert.match(first.previewText!, /共 9 条.*第 1 \/ 2 页/s);
+    assert.equal(first.previewText!.match(/visible/g)?.length, 8);
+    assert.doesNotMatch(first.previewText!, /private/);
+    const [previous, next] = controls(first).buttons;
+    assert.ok(previous.disabled && !next.disabled);
+    assert.equal(next.custom_id, `cpv:${name}:${scope}:1`);
+    const second = cardResult(await execute(f.plane.planInteraction(click(next.custom_id)), "defer_update"), "update");
+    assert.match(second.previewText!, /共 9 条.*第 2 \/ 2 页/s);
+    assert.equal(second.previewText!.match(/visible/g)?.length, 1);
+    assert.ok(controls(second).buttons.at(-1)?.disabled);
+  }
+  f.store.transitionWork("w_0", "stopped");
+  const all = cardResult(await execute(f.plane.planInteraction(select("cpv:works:filter:0", "all")), "defer_update"), "update");
+  assert.match(all.previewText!, /共 9 条/);
+  const active = cardResult(await execute(f.plane.planInteraction(slash("works", "active")), "defer_reply"));
+  assert.match(active.previewText!, /共 8 条/);
+  const work = click("cpv:item:works:w_0");
+  const gate = click(`cpv:item:gates:${gateId}`);
+  assert.match(cardResult(await execute(f.plane.planInteraction(work), "defer_reply")).previewText!, /已停止.*visible0 \[REDACTED\]/s);
+  const preview = cardResult(await execute(f.plane.planInteraction(gate), "defer_reply"));
+  assert.match(preview.previewText!, /等待确认.*请回到原确认卡点击按钮裁决.*裁决前工作暂停。\n1\. 批准 · approve\n2\. 拒绝 · reject\nevidence \[REDACTED\]/s);
+  assert.ok(preview.previewText!.includes(`/gate ${gateId} <序号> [说明]`));
+  assert.equal(controls(preview).buttons.length, 0);
+  const pending = [work, gate].map(input => f.plane.planInteraction(input));
+  f.state.repos.delete(repo.repository);
+  for (const plan of pending) privateNotice(await execute(plan, "defer_reply"), /无权/);
+  privateNotice(await execute(f.plane.planInteraction(select("cpv:works:filter:0", "search")), "defer_update"), /失效/);
+});
+
+test("private list copy distinguishes decisions, history and blocked work with concrete next actions", async context => {
+  const f = fixture(context);
+  const work = f.store.createWork({ workId: "w_example", repo: repo.repository, channelId: actor.channelId, objective: "Verify" });
+  f.store.transitionWork(work.workId, "blocked");
+  const gate = f.store.openGate({ ...work, title: "是否继续", payload: "核实结果", kind: "approval", options: ["approve", "reject"] });
+  const active = cardResult(await execute(f.plane.planInteraction(slash("works")), "defer_reply"));
+  assert.match(active.previewText!, /工作租约 · 活跃租约（共 1 条）.*`owner\/project` · `w_example`.*等待确认，请运行 `\/gates` 查看并处理。裁决前工作暂停。/s);
+  const pending = cardResult(await execute(f.plane.planInteraction(slash("gates")), "defer_reply"));
+  assert.match(pending.previewText!, /点击对应的「详情」查看裁决方式。裁决前，相关工作暂停。.*是否继续.*方案 1 · 批准 · approve\n方案 2 · 拒绝 · reject\n核实结果/s);
+  assert.doesNotMatch(pending.previewText!, /1=|选项：|g_[a-f0-9]{32}/);
+  await f.plane.decideGate(gate.gateId, "2", "已暂停。", actor.userId, actor.channelId);
+  const detail = cardResult(await execute(f.plane.planInteraction(click(`cpv:item:gates:${gate.gateId}`)), "defer_reply"));
+  assert.match(detail.previewText!, /已拒绝 · <@42> 选择「reject」.*说明「已暂停」/s);
+  assert.equal(controls(detail).buttons.length, 0);
+  const history = cardResult(await execute(f.plane.planInteraction(slash("frictions")), "defer_reply"));
+  assert.match(history.previewText!, /确认被拒绝 · `w_example` · <t:1767225600:R>.*是否继续.*原确认卡.*`\/works`/s);
+  assert.doesNotMatch(history.previewText!, /gate_rejected|确认被拒绝：/);
+});
+
+test("bucket days count actual turns and search page tokens are bounded, expiring and scoped to user, tenant and channel", async context => {
+  const f = fixture(context);
+  const topic = { ...actor, channelId: "903" };
+  for (let day = 1; day <= 10; day++) {
+    const { bucket } = f.store.ensureActiveBucket({ channelId: topic.channelId, repo: repo.repository,
+      bucketDate: `2026-01-${String(day).padStart(2, "0")}`, closingSummaryBuilder: () => "Daily summary" });
+    for (let turn = 1; turn <= 2; turn++) f.store.recordBucketTurn({ ...bucket, discordMessageId: `msg-${day}-${turn}`, actorId: actor.userId,
+      prompt: `${turn === 1 ? "widget" : "unrelated"} ${day}` });
+  }
+  assert.match(await f.plane.command("buckets", "", topic), /2026-01-10 · 进行中 · 2 轮对话.*Daily summary/s);
+  const days = cardResult(await execute(f.plane.planInteraction(slash("buckets", "", topic)), "defer_reply"));
+  assert.match(days.previewText!, /共 10 条.*2026-01-10 · 进行中 · 2 轮对话.*已结束 · 2 轮对话.*Daily summary/s);
+  const older = cardResult(await execute(f.plane.planInteraction(click("cpv:buckets:days:1", topic)), "defer_update"), "update");
+  assert.match(older.previewText!, /第 2 \/ 2 页.*2026-01-01/s);
+  const turns = cardResult(await execute(f.plane.planInteraction({ ...select("cpv:buckets:filter:0", "turns"), ...topic }), "defer_update"), "update");
+  assert.match(turns.previewText!, /共 20 条.*unrelated 10.*widget 10/s);
+  const query = async () => cardResult(await execute(f.plane.planInteraction(slash("buckets", "widget", topic)), "defer_reply"));
+  const hits = await query();
+  assert.match(hits.previewText!, /共 10 条.*widget/s);
+  assert.doesNotMatch(hits.previewText!, /unrelated/);
+  const id = controls(hits).buttons[1].custom_id;
+  assert.match(id, /^cpv:buckets:search:1:[\w-]{16}$/);
+  assert.doesNotMatch(id, /widget/);
+  assert.match(cardResult(await execute(f.plane.planInteraction(click(id, topic)), "defer_update"), "update").previewText!, /第 2 \/ 2 页/);
+  const invalid = async (input: ControlInteraction) => privateNotice(await execute(f.plane.planInteraction(input), "defer_update"), /重新运行 `\/buckets/);
+  await invalid(click(id, actor));
+  await invalid(click(id, { ...topic, userId: repoAActor.userId }));
+  await invalid(click("cpv:buckets:search:1", topic));
+  await invalid(click("cpv:buckets:search:1:unknown", topic));
+  f.state.topicRepo = null;
+  await invalid(click(id, topic));
+  f.state.topicRepo = repo.repository;
+  for (let i = 0; i < 256; i++) await query();
+  await invalid(click(id, topic));
+  const fresh = controls(await query()).buttons[1].custom_id;
+  f.setClock(Date.parse("2026-01-01T00:15:00Z"));
+  await invalid(click(fresh, topic));
+});
+
+test("blank and list slash repos share the operator projection and never reload during pagination", async context => {
+  const f = fixture(context);
+  const repos = Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`widget-${index}`, { path: join(dirname(f.registryPath), `missing-${index}`) }]));
+  writeFileSync(f.registryPath, JSON.stringify({ repos }));
+  const rows = projectRepoListRows(f.policy, actor);
+  assert.equal(rows.length, 10);
+  assert.equal(rows[0].missing, true);
+  assert.ok(!JSON.stringify(rows).includes(dirname(f.registryPath)));
+  for (const args of ["", "  ", "list", "list all", "  list\tmore "]) {
+    const first = cardResult(await execute(f.plane.planInteraction(slash("repos", args)), "defer_reply"));
+    assert.match(first.previewText!, /共 10 条.*第 1 \/ 2 页/s);
+    const last = cardResult(await execute(f.plane.planInteraction(click(controls(first).buttons[1].custom_id)), "defer_update"), "update");
+    assert.match(last.previewText!, /第 2 \/ 2 页.*`widget-9`.*目录异常.*`\/repos update`.*`\/repos disable`/s);
+  }
+  assert.equal(f.reloads(), 0);
+  for (const sub of ["disable", "enable", "remove", "add", "update", "unknown"]) {
+    const result = await execute(f.plane.planInteraction(slash("repos", `${sub} widget-1`)), "defer_reply");
+    assert.ok(result.action === "reply" && result.ephemeral && result.message.kind === "text");
+    if (sub === "disable") assert.match(result.message.content, /策略已重载/);
+  }
+});
+
 test("/repos manages the registry through repo_registry.ts and reloads the live policy", async context => {
   const f = fixture(context);
   const checkout = mkdtempSync(join(tmpdir(), "registry-checkout-"));
   context.after(() => rmSync(checkout, { recursive: true, force: true }));
-  assert.equal(await f.plane.command("repos", "", actor), "用法：`/repos list|add <id> <path>|update <id> <path>|enable <id>|disable <id>|remove <id>`");
+  assert.equal(await f.plane.command("repos", "", actor), "没有可查看的仓库注册表条目。");
+  assert.equal(f.reloads(), 0);
   const added = await f.plane.command("repos", `add sample ${checkout}`, actor);
   assert.match(added, /• sample （未识别远程仓库） · 已启用 · 未纳入策略\n策略已重载/);
   assert.equal(readRegistry(f.registryPath)[0]?.botEnabled, true);
@@ -228,6 +436,12 @@ test("/repos scopes a repository approver's read and rejects every registry muta
   } };
   const unchanged = JSON.stringify(registry);
   writeFileSync(f.registryPath, unchanged, { mode: 0o600 });
+  assert.deepEqual(projectRepoListRows(f.policy, repoAActor), [{ id: "repo-a", repository: repoA.repository }]);
+  const privateList = cardResult(await execute(f.plane.planInteraction(slash("repos", "list extra", repoAActor)), "defer_reply"));
+  assert.match(privateList.previewText!, /`repo-a` · `owner\/project`/);
+  assert.doesNotMatch(privateList.previewText!, /owner\/other|disabled|skipped/);
+  assert.deepEqual(projectRepoListRows(f.policy, { ...actor, channelId: "unbound" }), []);
+  assert.equal(projectRepoListRows(f.policy, actor).find(row => row.id === "repo-a")?.inPolicy, true);
   assert.equal(await f.plane.command("repos", "list", repoAActor), "• repo-a owner/project");
   assert.equal(await f.plane.command("repos", "list", repoBActor), "• repo-b owner/other");
   const alternate = checkout("alternate").path;
@@ -245,7 +459,7 @@ test("/repos scopes a repository approver's read and rejects every registry muta
   assert.match(globalList, /skipped · 目录不存在或不是目录/);
   writeFileSync(f.registryPath, JSON.stringify({ repos: { ...registry.repos, duplicate: registry.repos["repo-b"] } }));
   assert.equal(await f.plane.command("repos", "list", repoAActor), "暂时无法读取仓库注册表。");
-  assert.equal(f.reloads(), 1, "only the global operator's list reloaded policy");
+  assert.equal(f.reloads(), 0, "listing registry entries must never reload policy");
 });
 
 test("recent work and friction limits apply to visible rows", async context => {
@@ -295,10 +509,10 @@ test("the legacy gate loop posts a redacted card, journals it and resumes the wo
   await f.plane.presentGate({ gate, work });
   const card = f.calls.sends[0]!;
   assert.equal(f.store.getGate(gate.gateId)!.messageId, "m1");
-  assert.match(card.content, /^\*\*需要确认：Deploy \[REDACTED]\?'\*\*\n工作 `w_gate` · 类型 approval · 校验 `[a-f0-9]{16}`\n\{"question":"Ship it\?","options":\["Ship now","Hold","key=\[REDACTED\]"\]\}\n/);
-  assert.match(card.content, /\n选项：1=Ship now \/ 2=Hold \/ 3=key=\[REDACTED\]\n点击按钮，或回复 `\/gate g_[a-f0-9]{32} <序号\|选项> \[说明\]`$/);
-  const options = card.options as { buttons: { label: string; customId: string }[]; nonce: string };
-  assert.deepEqual(options.buttons.map(button => [button.label, button.customId]), [["Ship now", `cpg:${gate.gateId}:0`], ["Hold", `cpg:${gate.gateId}:1`], ["key=[REDACTED]", `cpg:${gate.gateId}:2`]]);
+  assert.match(card.content, /^### 等待确认 · Deploy \[REDACTED\]\?'\n请点击下方按钮选择方案，裁决前工作暂停。\n1\. 拒绝 · Ship now\n2\. 拒绝 · Hold\n3\. 拒绝 · key=\[REDACTED\]\n/);
+  assert.match(card.content, /\{"question":"Ship it\?","options":\["Ship now","Hold","key=\[REDACTED\]"\]\}\n-# 工作 `w_gate` · 确认编号 `g_[a-f0-9]{32}` · 校验 `[a-f0-9]{16}`\n-# 也可回复 `\/gate g_[a-f0-9]{32} <序号> \[说明\]`。$/);
+  const options = card.options as { nonce: string };
+  assert.deepEqual(card.buttons?.map(button => [button.label, button.custom_id]), [["拒绝 · Ship now", `cpg:d:${gate.gateId}:0`], ["拒绝 · Hold", `cpg:d:${gate.gateId}:1`], ["拒绝 · key=[REDACTED]", `cpg:d:${gate.gateId}:2`], ["附说明裁决…", `cpg:m:${gate.gateId}`]]);
   assert.match(options.nonce, /^[a-f0-9]{24}$/);
   const [opened] = f.store.listHandoffEventsAfter("900");
   assert.equal(opened?.kind, "gate_opened");
@@ -310,6 +524,8 @@ test("the legacy gate loop posts a redacted card, journals it and resumes the wo
   assert.equal(await f.plane.onButton({ customId: `cpg:g_${"0".repeat(32)}:0`, userId: approver, channelId: "900" }), "确认不存在。");
   assert.equal(await f.plane.command("gate", `${gate.gateId} 9`, actor), "选项无效。可用：1=Ship now / 2=Hold / 3=key=[REDACTED]");
   assert.equal(await f.plane.command("gate", `${gate.gateId} 2 hold ${secret} please`, actor), `确认 \`${gate.gateId}\` 已拒绝：Hold（hold [REDACTED] please）`);
+  assert.equal(f.calls.edits[0].messageId, "m1");
+  assert.match(f.calls.edits[0].message.previewText!, /已拒绝 · <@42> 选择「Hold」.*说明「hold \[REDACTED\] please」/s);
   // The worker's objective keeps the verbatim title; the decision note is redacted before it leaves.
   assert.equal(f.calls.executor[0], `resume w_gate 确认 ${gate.gateId}「Deploy [REDACTED]?'」已被拒绝。决定：Hold。说明：hold [REDACTED] please。`);
   assert.equal(f.store.listFrictions({ kind: "gate_rejected" }).length, 1);
@@ -320,12 +536,101 @@ test("the legacy gate loop posts a redacted card, journals it and resumes the wo
   assert.match(f.calls.executor[1]!, /^resume w_gate 确认 .*「Again」已通过。决定：approve。$/);
 });
 
+test("gate interactions share a single decision, including modal replay, conflicts and failed Discord edits", async context => {
+  const f = fixture(context);
+  const work = f.store.createWork({ workId: "w_modal", repo: repo.repository, channelId: actor.channelId, objective: "Review" });
+  const options = [{ label: "继续", decision: "approved" }, { label: "暂停", decision: "rejected" }] as const;
+  const gate = f.store.openGate({ ...work, kind: "approval", title: "是否继续", payload: `说明 ${secret}`, options });
+  await f.plane.presentGate({ work, gate });
+  const [approve, reject, note] = f.calls.sends[0].buttons!;
+  assert.deepEqual([approve.style, reject.style, note.style], [ButtonStyle.Success, ButtonStyle.Danger, ButtonStyle.Secondary]);
+  const opened = f.plane.planInteraction(click(note.custom_id));
+  assert.equal(opened?.mode, "modal");
+  assertValidModal(opened.modal);
+  const [choice, field] = opened.modal.components;
+  assert.ok(choice.type === ComponentType.Label && choice.component.type === ComponentType.StringSelect);
+  assert.equal(choice.component.custom_id, "choice");
+  assert.deepEqual(choice.component.options.map(o => o.value), ["0", "1"]);
+  assert.ok(field.type === ComponentType.Label && field.component.type === ComponentType.TextInput && field.component.custom_id === "note");
+  const submit = { ...click(opened.modal.custom_id), kind: "submit" as const, values: ["1"], note: `等待复核 ${secret}` };
+  for (const values of [[], ["-1"], ["01"], ["2"], ["0", "1"]]) {
+    privateNotice(await execute(f.plane.planInteraction({ ...submit, values }), "defer_reply"), /无效/);
+  }
+  privateNotice(await execute(f.plane.planInteraction({ ...submit, userId: outsider }), "defer_reply"), /权限/);
+  assert.equal(f.store.getGate(gate.gateId)?.status, "open");
+  f.faults.discord = true;
+  privateNotice(await execute(f.plane.planInteraction(submit), "defer_reply"), /已拒绝.*等待复核 \[REDACTED\]/);
+  const stored = f.store.getGate(gate.gateId)!;
+  assert.equal(stored.status, "rejected");
+  assert.equal(stored.decisionNote, "等待复核 [REDACTED]");
+  assert.equal(f.calls.edits[0].messageId, stored.messageId);
+  const edited = f.calls.edits[0].message;
+  assert.match(edited.previewText!, /^### 已拒绝 · <@42> 选择「暂停」.*说明「等待复核 \[REDACTED\]」.*校验 `[a-f0-9]{16}` · <t:\d+:R>$/s);
+  assert.equal(controls(edited).color, 0xEF4444);
+  assert.ok(controls(edited).buttons.every(b => b.disabled));
+  f.faults.discord = false;
+  privateNotice(await execute(f.plane.planInteraction(click(note.custom_id)), "defer_reply"), /已被处理/);
+  assert.equal(f.calls.edits.length, 2, "the obsolete modal button also repairs a failed card edit");
+  assert.deepEqual(f.calls.edits[1], f.calls.edits[0]);
+  privateNotice(await execute(f.plane.planInteraction(click(approve.custom_id)), "defer_update"), /已被处理/);
+  assert.equal(f.calls.edits.length, 3, "a conflicting click repairs a previously failed edit");
+  assert.deepEqual(f.calls.edits[2], f.calls.edits[0]);
+  f.state.repos.set(repoA.repository, repoA);
+  privateNotice(await execute(f.plane.planInteraction(click(reject.custom_id, repoAActor)), "defer_update"), /已被处理/);
+  assert.deepEqual(f.calls.edits[3], f.calls.edits[0], "a different authorized approver restores the original decision and actor");
+  privateNotice(await execute(f.plane.planInteraction(click(reject.custom_id)), "defer_update"), /无权/);
+  assert.equal(f.calls.edits.length, 4, "a revoked approver cannot repair the card");
+  f.state.repos.set(repo.repository, repo);
+  const replay = cardResult(await execute(f.plane.planInteraction(click(`cpg:${gate.gateId}:1`)), "defer_update"), "update");
+  assert.deepEqual(replay, edited);
+  assert.deepEqual(f.store.getGate(gate.gateId), stored);
+  assert.equal(f.calls.executor.length, 1);
+  assert.equal(f.store.listFrictions({ kind: "gate_rejected" }).length, 1);
+  assert.equal(f.store.listHandoffEventsAfter(actor.channelId).filter(row => row.kind === "gate_decided").length, 1);
+});
+
+test("decision races and late modal submissions respect live gate and channel authorization", async context => {
+  const f = fixture(context);
+  const topic = { ...actor, channelId: "903" };
+  const work = f.store.createWork({ workId: "w_gate_race", repo: repo.repository, channelId: topic.channelId, objective: "Review" });
+  const gate = f.store.openGate({ ...work, kind: "approval", title: "Review", payload: "fixture", options: ["approve", "reject"] });
+  const open = click(`cpg:m:${gate.gateId}`, topic);
+  const choice = click(`cpg:d:${gate.gateId}:0`, topic);
+  const submit = { ...click(`cpg:ms:${gate.gateId}`, topic), kind: "submit" as const, values: ["1"], note: "No" };
+  assert.equal(f.plane.planInteraction(open)?.mode, "modal");
+  privateNotice(await execute(f.plane.planInteraction({ ...open, stillCurrent: () => false }), "defer_reply"), /权限/);
+  privateNotice(await execute(f.plane.planInteraction({ ...open, channelId: "900" }), "defer_reply"), /其他频道/);
+  f.state.approverGroup = "different";
+  privateNotice(await execute(f.plane.planInteraction(open), "defer_reply"), /无权/);
+  privateNotice(await execute(f.plane.planInteraction(choice), "defer_update"), /无权/);
+  f.state.approverGroup = "ops";
+  const pending = f.plane.planInteraction(submit);
+  f.state.topicRepo = repoB.repository;
+  privateNotice(await execute(pending, "defer_reply"), /变更/);
+  privateNotice(await execute(f.plane.planInteraction(submit), "defer_reply"), /无权/);
+  f.state.topicRepo = repo.repository;
+  assert.equal(f.store.getGate(gate.gateId)?.status, "open");
+  const [approved, conflict] = await Promise.all([execute(f.plane.planInteraction(choice), "defer_update"), execute(f.plane.planInteraction(submit), "defer_reply")]);
+  const resolved = cardResult(approved, "update");
+  assert.equal(controls(resolved).color, 0x22C55E);
+  assert.match(resolved.previewText!, /已批准 · <@42> 选择「approve」/);
+  assert.ok(controls(resolved).buttons.every(b => b.disabled));
+  privateNotice(conflict, /已被处理/);
+  assert.equal(f.calls.executor.length, 1);
+  assert.equal(f.store.getGate(gate.gateId)?.status, "approved");
+  const expired = f.store.openGate({ ...work, kind: "approval", title: "Expired", payload: "", ttlSeconds: 1 });
+  f.advanceClock();
+  privateNotice(await execute(f.plane.planInteraction(click(`cpg:m:${expired.gateId}`, topic)), "defer_reply"), /过期/);
+  const empty = f.store.openGate({ ...work, kind: "approval", title: "Empty", payload: "", options: [] });
+  privateNotice(await execute(f.plane.planInteraction(click(`cpg:m:${empty.gateId}`, topic)), "defer_reply"), /没有可选项/);
+});
+
 test("legacy work updates post directly and journal the redacted outcome", async context => {
   const f = fixture(context);
   const work = f.store.createWork({ workId: "w_done", repo: repo.repository, channelId: "900", objective: "ship" });
   f.store.transitionWork(work.workId, "done", { summary: `Done. token=${secret}` });
   await f.plane.onWorkUpdate({ workId: work.workId, status: "done", summary: `Done. token=${secret}`, reason: null });
-  assert.equal(f.calls.sends[0]!.content, "**工作 `w_done`** · [owner/project] · 已完成\nDone. token=[REDACTED]");
+  assert.equal(f.calls.sends[0]!.content, "### [owner/project] 已完成\n工作租约已结束，无需操作。\nDone. token=[REDACTED]\n-# 工作 `w_done`");
   assert.deepEqual(f.calls.memory, []);
   const handoffs = f.store.listHandoffEventsAfter("900");
   assert.equal(handoffs[0]?.kind, "step_completed");
@@ -368,6 +673,9 @@ test("a merged PR of the Bot's own repository by an authorized GitHub approver r
   assert.deepEqual(f.calls.executor, ["deploy 7 " + "a".repeat(40)]);
   const gate = f.store.listOpenGates()[0]!;
   assert.equal(gate.kind, "self_deploy");
+  const listing = cardResult(await execute(f.plane.planInteraction(slash("gates", "", { ...actor, channelId: "901" })), "defer_reply"));
+  assert.doesNotMatch(listing.previewText!, /fake-deploy-nonce|deployGateId/);
+  assert.match(listing.previewText!, /部署确认卡/);
   assert.equal(gate.messageId, "deploy-fixture-msg");
   assert.match(gate.title, /合入 #7 后部署确认/);
   assert.equal(f.store.getWork(gate.workId)!.status, "handed_off");
@@ -378,6 +686,129 @@ test("a merged PR of the Bot's own repository by an authorized GitHub approver r
   assert.equal(f.store.listOpenGates().length, 1);
   assert.ok(f.store.listHandoffEventsAfter("900").some(event => event.kind === "gate_opened" && event.workId === gate.workId));
   assert.deepEqual(f.calls.memory, []);
+});
+
+test("a missing receipt on the newest step cannot re-enable an older card on hibernation", async context => {
+  const f = fixture(context);
+  const workId = "w_missing_card";
+  f.store.createWork({ workId, repo: repo.repository, channelId: actor.channelId, objective: "start" });
+  for (const stepSeq of [1, 2]) {
+    const summary = `result ${stepSeq}`;
+    f.store.createWorkStep({ workId, intent: "step", contextPath: "context", receiptPath: "receipt" });
+    f.store.settleWorkStep({ workId, stepSeq, outcomeStatus: "completed", summary });
+    f.store.transitionWork(workId, "idle_warm", { summary });
+    f.faults.discord = stepSeq === 2;
+    await f.plane.onWorkUpdate({ workId, stepSeq, status: "idle_warm", summary, reason: null });
+  }
+  f.faults.discord = false;
+  f.store.transitionWork(workId, "hibernated");
+  await f.plane.onWorkUpdate({ workId, stepSeq: 2, status: "hibernated", silent: true, summary: "result 2", reason: null });
+  assert.equal(f.calls.sends.length, 1);
+  const old = f.calls.edits.at(-1)!;
+  assert.equal(old.messageId, "m1");
+  assert.ok(controls(old.message).buttons.every(b => b.disabled));
+  assert.match(old.message.previewText!, /仅供查看.*result 1/s);
+  assert.doesNotMatch(old.message.previewText!, /已休眠|result 2/);
+});
+
+test("a committed card close repairs stale controls after lost authorization unless the tenant changed", async context => {
+  for (const changeTenant of [false, true]) {
+    const f = fixture(context);
+    const channelId = "903", workId = "w_race";
+    f.store.createWork({ workId, channelId, repo: repo.repository, objective: "test" });
+    f.store.transitionWork(workId, "idle_warm", { currentStepSeq: 1, consumedStepSeq: 1 });
+    f.store.setWorkCardRef(workId, "m1", 1);
+    const executor = f.plane["deps"].executor;
+    const stop = executor.stop.bind(executor);
+    executor.stop = async (...args) => {
+      const committed = await stop(...args);
+      if (changeTenant) f.state.topicRepo = repoB.repository;
+      else f.state.approverGroup = "other";
+      return committed;
+    };
+    privateNotice(await execute(f.plane.planInteraction(click("cpw:close:w_race:1", { ...actor, channelId })), "defer_update"), /权限|失效/);
+    assert.equal(f.store.getWork(workId)?.status, "done");
+    assert.equal(f.calls.edits.length, changeTenant ? 0 : 1);
+    if (!changeTenant) {
+      assert.equal(f.calls.edits[0].messageId, "m1");
+      assert.match(f.calls.edits[0].message.previewText!, /已完成/);
+      assert.ok(controls(f.calls.edits[0].message).buttons.every(b => b.disabled));
+    }
+  }
+});
+
+test("legacy work indexes and empty objectives keep the rest of the list and detail accessible", async context => {
+  const f = fixture(context);
+  const work = f.store.createWork({ workId: "w_old", channelId: actor.channelId, repo: repo.repository, objective: "" });
+  f.store.db.prepare("UPDATE works SET work_id = ? WHERE work_id = ?").run("owner/repo:123", work.workId);
+  f.store.createWork({ workId: "w_empty", channelId: actor.channelId, repo: repo.repository, objective: "" });
+  const list = cardResult(await execute(f.plane.planInteraction(slash("works", "all")), "defer_reply"));
+  assert.match(list.previewText!, /共 2 条/);
+  assert.match(list.previewText!, /owner\/repo:123/);
+  const detail = cardResult(await execute(f.plane.planInteraction(click("cpv:item:works:w_empty")), "defer_reply"));
+  assert.match(detail.previewText!, /（无内容）/);
+});
+
+test("step cards preserve long receipts across silent sleep, supersession and one-click closure", async context => {
+  const f = fixture(context);
+  const topic = { ...actor, channelId: "903" };
+  const workId = "w_card";
+  f.store.createWork({ workId, repo: repo.repository, channelId: topic.channelId, objective: "Deliver results" });
+  f.store.updateWork(workId, { branchName: "durable/widget" });
+  const complete = async (summary: string) => {
+    const { stepSeq } = f.store.createWorkStep({ workId, intent: "Update", contextPath: "context", receiptPath: "receipt" });
+    const artifacts = [`docs/step-${stepSeq}.md`];
+    f.store.settleWorkStep({ workId, stepSeq, outcomeStatus: "completed", summary, artifacts });
+    f.store.transitionWork(workId, "idle_warm", { summary });
+    await f.plane.onWorkUpdate({ workId, status: "idle_warm", stepSeq, summary, artifacts, reason: null });
+  };
+  const silence = { workId, status: "hibernated" as const, stepSeq: 1, summary: null, reason: null, silent: true };
+  await f.plane.onWorkUpdate(silence);
+  assert.equal(f.calls.sends.length + f.calls.edits.length, 0);
+  await complete("a".repeat(1601) + secret);
+  const first = f.calls.sends[0].card!;
+  assert.match(first.previewText!, /分支 `durable\/widget`/);
+  assert.equal(first.files![0].name, "step-1-summary.md");
+  assert.match(first.files![0].data.toString(), /\[REDACTED\]\n产物\n- docs\/step-1.md/);
+  assert.equal(f.store.getWork(workId)?.lastCardMessageId, "m1");
+  f.store.transitionWork(workId, "hibernated");
+  f.state.topicRepo = repoB.repository;
+  await f.plane.onWorkUpdate(silence);
+  assert.equal(f.calls.edits.length, 0);
+  f.state.topicRepo = repo.repository;
+  await f.plane.onWorkUpdate(silence);
+  assert.equal(f.calls.sends.length, 1);
+  const sleeping = f.calls.edits[0];
+  assert.equal(sleeping.messageId, "m1");
+  assert.equal(controls(sleeping.message).color, 0x64748B);
+  assert.ok(controls(sleeping.message).buttons.every(button => !button.disabled));
+  assert.deepEqual(sleeping.message.files, first.files);
+  const close = click(controls(first).buttons[0].custom_id, topic);
+  f.store.transitionWork(workId, "running");
+  privateNotice(await execute(f.plane.planInteraction(close), "defer_update"), /失效/);
+  f.store.transitionWork(workId, "blocked");
+  privateNotice(await execute(f.plane.planInteraction(close), "defer_update"), /失效/);
+  f.store.transitionWork(workId, "running");
+  await complete("Second result");
+  assert.equal(f.store.getWork(workId)?.lastCardStepSeq, 2);
+  assert.equal(f.store.getWork(workId)?.lastCardMessageId, "m2");
+  assert.equal(f.calls.edits[1].messageId, "m1");
+  assert.deepEqual(f.calls.edits[1].message.files, first.files);
+  assert.match(f.calls.edits[1].message.previewText!, /已有更新步骤.*最新步骤卡/);
+  assert.ok(controls(f.calls.edits[1].message).buttons.every(b => b.disabled));
+  privateNotice(await execute(f.plane.planInteraction(close), "defer_update"), /失效/);
+  const current = click(controls(f.calls.sends[1].card!).buttons[0].custom_id, topic, "m2");
+  privateNotice(await execute(f.plane.planInteraction({ ...current, channelId: actor.channelId }), "defer_update"), /无权/);
+  f.state.approverGroup = "other";
+  privateNotice(await execute(f.plane.planInteraction(current), "defer_update"), /无权/);
+  f.state.approverGroup = "ops";
+  assert.deepEqual(f.calls.executor, []);
+  const terminal = cardResult(await execute(f.plane.planInteraction(current), "defer_update"), "update");
+  assert.match(terminal.previewText!, /第 2 步 · 已完成.*Second result.*step-2.md/s);
+  assert.ok(controls(terminal).buttons.every(b => b.disabled));
+  privateNotice(await execute(f.plane.planInteraction(current), "defer_update"), /已经结束/);
+  assert.deepEqual(f.calls.edits.at(-1)?.message, terminal);
+  assert.deepEqual(f.calls.executor, ["stop w_card done"]);
 });
 
 test("fleet inspection scopes live rows and exposes the stepped lease identity", async context => {
@@ -490,7 +921,7 @@ test("repo-scoped tools, commands and gate buttons follow the repository approva
   const work = f.store.createWork({ workId: "w_denied", repo: repo.repository, channelId: actor.channelId, objective: "Review" });
   const gate = f.store.openGate({ workId: work.workId, channelId: "900", kind: "approval", title: "Review", payload: "fixture" });
   f.state.approverGroup = "other";
-  assert.match(await f.plane.command("status", "", actor), /活跃工作/);
+  assert.match(await f.plane.command("status", "", actor), /活跃租约/);
   assert.match(await f.plane.command("stop", work.workId, actor), /无权操作/);
   assert.match(await f.plane.command("gate", `${gate.gateId} 1`, actor), /无权决定/);
   assert.match((await f.plane.onButton({ customId: f.plane.gateButtonId(gate.gateId, 0), userId: approver, channelId: "900" }))!, /无权决定/);
@@ -653,7 +1084,7 @@ test("stepped result and gate cards keep their complete redacted details without
   await f.plane.onWorkUpdate(event);
   const [card, replay] = f.calls.sends;
   assert.equal(card?.channelId, "903");
-  assert.equal(card?.content, "**工作 `w_stepped`** · [owner/project] · Step 1 · 热待命（空闲 20m 后休眠）\nFirst line\nSecond line [REDACTED]\n产物\n- docs/receipt.md\n- note [REDACTED]");
+  assert.equal(card?.content, "### [owner/project] 第 1 步 · 热待命\n可继续派发任务，空闲 20 分钟后自动休眠。不再继续时，点「关闭并回收」结束租约并清理干净的工作树，或点「移交人工」保留现场。\nFirst line\nSecond line [REDACTED]\n产物\n- `docs/receipt.md`\n- `note [REDACTED]`\n-# 工作 `w_stepped`");
   assert.match((card!.options as { nonce: string }).nonce, /^[a-f0-9]{24}$/);
   assert.deepEqual(replay, card);
   assert.deepEqual(f.store.listHandoffEventsAfter("903").map(item => item.kind), ["step_completed"]);
@@ -964,13 +1395,13 @@ test("structured gate decisions are visible in card text, truncated buttons and 
   const gate = f.store.openGate({ ...parsed.gate, workId: work.workId, channelId: work.channelId });
   await f.plane.presentGate({ gate, work });
   const message = f.calls.sends[0]!;
-  const optionsLine = `选项：1=[批准] Keep monitoring / 2=[拒绝] ${longLabel}`;
+  const optionsLine = `1. 批准 · Keep monitoring\n2. 拒绝 · ${longLabel}`;
   assert.ok(message.content.includes(optionsLine), message.content);
   assert.ok((await f.plane.command("gates", "", actor)).includes(optionsLine));
-  const buttons = (message.options as { buttons: { label: string }[] }).buttons;
-  assert.equal(buttons[0]?.label, "[批准] Keep monitoring");
-  assert.equal(buttons[1]?.label.length, 80);
-  assert.ok(buttons[1]?.label.startsWith("[拒绝] Hold "));
+  const buttons = message.buttons!;
+  assert.equal(buttons[0]?.label, "批准 · Keep monitoring");
+  assert.equal(buttons[1]?.label?.length, 34);
+  assert.equal(buttons[1]?.label, `拒绝 · ${longLabel}`.slice(0, 33) + "…");
 });
 
 test("a failed worker delivery retries, and permanent skips are never journaled as delivered", async context => {

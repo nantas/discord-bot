@@ -11,7 +11,7 @@
     "ask": "npm start",
     "typecheck": "tsc --noEmit",
     "check": "node scripts/check_invariants.ts",
-    "test": "node --test scripts/check_invariants.test.ts text_redact.test.ts control_store.test.ts policy_provider.test.ts herdr_executor.test.ts herdr_inventory.test.ts durable_worktree.test.ts conversation_memory.test.ts github_templates.test.ts control_plane.test.ts watchdog.test.ts cli.test.ts bot_configuration.test.ts discord_port.test.ts repo_registry.test.ts repo_context.test.ts native_config.test.ts native_runtime.test.ts event_bus.test.ts github_rate_limit.test.ts github_ask_tools.test.ts human_gate.test.ts self_deploy.test.ts discord_reply.test.ts relay/relay.test.ts e2e_verify.test.ts vertical_e2e.test.ts",
+    "test": "node --test scripts/check_invariants.test.ts text_redact.test.ts control_store.test.ts policy_provider.test.ts herdr_executor.test.ts herdr_inventory.test.ts durable_worktree.test.ts conversation_memory.test.ts github_templates.test.ts control_plane.test.ts watchdog.test.ts cli.test.ts bot_configuration.test.ts discord_cards.test.ts discord_port.test.ts repo_registry.test.ts repo_context.test.ts native_config.test.ts native_runtime.test.ts event_bus.test.ts github_rate_limit.test.ts github_ask_tools.test.ts human_gate.test.ts self_deploy.test.ts discord_reply.test.ts relay/relay.test.ts e2e_verify.test.ts vertical_e2e.test.ts",
     "deploy": "node deploy/deploy.ts"
   },
   "dependencies": {

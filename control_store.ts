@@ -56,6 +56,8 @@ export interface WorkRecord {
   lastProjectedTurnSeq: number;
   idleSinceAt: string | null;
   hibernatedAt: string | null;
+  lastCardMessageId: string | null;
+  lastCardStepSeq: number | null;
   summary: string | null;
   errorReason: string | null;
   createdAt: string;
@@ -364,6 +366,8 @@ export class ControlStore {
         last_projected_turn_seq INTEGER NOT NULL DEFAULT 0,
         idle_since_at TEXT,
         hibernated_at TEXT,
+        last_card_message_id TEXT,
+        last_card_step_seq INTEGER,
         summary TEXT,
         error_reason TEXT,
         created_at TEXT NOT NULL,
@@ -420,6 +424,9 @@ export class ControlStore {
       this.db.exec('ALTER TABLE "effects" RENAME TO "legacy_effects_retired"');
     }
     this.db.exec(ControlStore.worksTableSql);
+    const workColumns = this.columns("works");
+    if (!workColumns.has("last_card_message_id")) this.db.exec("ALTER TABLE works ADD COLUMN last_card_message_id TEXT");
+    if (!workColumns.has("last_card_step_seq")) this.db.exec("ALTER TABLE works ADD COLUMN last_card_step_seq INTEGER");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS gates (
         gate_id TEXT PRIMARY KEY,
@@ -697,6 +704,8 @@ export class ControlStore {
       lastProjectedTurnSeq: Number(row.last_projected_turn_seq ?? 0),
       idleSinceAt: row.idle_since_at === null ? null : String(row.idle_since_at),
       hibernatedAt: row.hibernated_at === null ? null : String(row.hibernated_at),
+      lastCardMessageId: row.last_card_message_id === null ? null : String(row.last_card_message_id),
+      lastCardStepSeq: row.last_card_step_seq === null ? null : Number(row.last_card_step_seq),
       summary: row.summary === null ? null : String(row.summary), errorReason: row.error_reason === null ? null : String(row.error_reason),
       createdAt: String(row.created_at), updatedAt: String(row.updated_at), finishedAt: row.finished_at === null ? null : String(row.finished_at),
     };
@@ -742,6 +751,13 @@ export class ControlStore {
   }
 
   getWork(workId: string): WorkRecord | undefined { return this.selectWork(workId); }
+
+  /** A delayed Discord send must not replace the reference for a newer step. */
+  setWorkCardRef(workId: string, messageId: string, stepSeq: number): void {
+    if (!messageId || !Number.isSafeInteger(stepSeq) || stepSeq < 0) throw new Error("invalid_work_card_ref");
+    this.db.prepare(`UPDATE works SET last_card_message_id = ?, last_card_step_seq = ?
+      WHERE work_id = ? AND (last_card_step_seq IS NULL OR last_card_step_seq <= ?)`).run(messageId, stepSeq, workId, stepSeq);
+  }
 
   findWorksByBranch(repo: string, branchName: string, limit = 20): WorkRecord[] {
     const rows = this.db.prepare(`SELECT * FROM works WHERE lower(trim(repo)) = ? AND branch_name = ?

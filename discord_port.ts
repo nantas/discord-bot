@@ -1,9 +1,10 @@
 import { Client, Events, MessageFlags, Routes, type APIMessage, type ButtonInteraction, type ChatInputCommandInteraction,
-  type RESTPostAPIChannelMessageJSONBody } from "discord.js";
+  type ModalSubmitInteraction, type StringSelectMenuInteraction, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
+import { assertValidModal, assertValidV2Message, decodeCustomId, interactionV2Options, type InteractionPlan, type OutboundDiscordMessage } from "./discord_cards.ts";
+import { discordPresentationPort } from "./human_gate.ts";
 import { assertDiscordNonce, splitDiscordReply } from "./discord_reply.ts";
 import { channelBindingTenant, type ControlDiscordPort, type ControlPlane } from "./control_plane.ts";
 import type { PolicyProvider } from "./policy_provider.ts";
-import { redactOutbound } from "./text_redact.ts";
 
 /** Guild slash commands; each maps to `ControlPlane.command(name, "<option values>")`. */
 export const slashCommands = [
@@ -22,57 +23,137 @@ export const slashCommands = [
 export const deployCommand = { name: "deploy", description: "预检并受控更新本机 discord-bot 服务（仅运维授权人员）" };
 
 export interface DeployInteractions {
-  slash(interaction: ChatInputCommandInteraction): Promise<void>;
-  button(interaction: ButtonInteraction): Promise<unknown>;
+  slash(interaction: ChatInputCommandInteraction, stillCurrent: () => boolean): Promise<void>;
+  button(interaction: ButtonInteraction, stillCurrent: () => boolean): Promise<unknown>;
 }
 
-/** Sends already-redacted text for the control plane. Long text is split; buttons and the reply reference ride the first part. */
-export function createDiscordPort(client: Pick<Client, "rest">, shutdown: AbortController): ControlDiscordPort {
+const allowed_mentions = { parse: [] as never[], replied_user: false };
+const allowedMentions = { parse: [] as never[], repliedUser: false };
+function restPayload(message: OutboundDiscordMessage) {
+  if (message.kind === "text") return { body: { content: message.content, allowed_mentions } };
+  assertValidV2Message(message);
+  return { body: { flags: message.flags, components: [...message.components], allowed_mentions },
+    ...(message.files?.length && { files: [...message.files] }) };
+}
+
+/** Single REST boundary for cards and already-redacted conversational replies. */
+export function createDiscordPort(client: Pick<Client, "rest" | "user">, shutdown: AbortController,
+  opsChannel: () => string | undefined = () => undefined): ControlDiscordPort {
+  const deadline = (signal?: AbortSignal) => AbortSignal.any([shutdown.signal, AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]);
   return {
-    async send(channelId, content, options = {}) {
-      if (options.nonce) assertDiscordNonce(options.nonce);
-      const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(30_000)]);
-      const parts = splitDiscordReply(content);
+    get opsChannelId() { return opsChannel(); },
+    async send(channelId, message, options = {}) {
+      if (options.nonce !== undefined) assertDiscordNonce(options.nonce);
+      const signal = deadline();
+      const parts = message.kind === "text" ? splitDiscordReply(message.content).map(content => ({ kind: "text", content } as const)) : [message];
       let first = "";
       let previous: string | undefined;
       for (const [index, part] of parts.entries()) {
-        const body: RESTPostAPIChannelMessageJSONBody = { content: part, allowed_mentions: { parse: [], replied_user: false } };
-        const reference = previous ?? (index === 0 ? options.replyTo : undefined);
+        const payload = restPayload(part);
+        const body: RESTPostAPIChannelMessageJSONBody = payload.body;
+        const reference = previous ?? options.replyTo;
         if (reference) body.message_reference = { message_id: reference, fail_if_not_exists: false };
         if (index === 0 && options.nonce) { body.nonce = options.nonce; body.enforce_nonce = true; }
-        if (index === 0 && options.buttons?.length) {
-          body.components = [{ type: 1, components: options.buttons.map(button => ({ type: 2, style: 1, label: button.label, custom_id: button.customId })) }];
-        }
-        const message = await client.rest.post(Routes.channelMessages(channelId), { body, signal }) as APIMessage;
-        if (typeof message.id !== "string") throw new Error("discord_message_unknown");
-        first ||= message.id;
-        previous = message.id;
+        const sent = await client.rest.post(Routes.channelMessages(channelId), { ...payload, body, signal }) as APIMessage;
+        if (typeof sent.id !== "string") throw new Error("discord_message_unknown");
+        first ||= sent.id;
+        previous = sent.id;
       }
       return first;
     },
+    async edit(channelId, messageId, message) {
+      const path = Routes.channelMessage(channelId, messageId);
+      const signal = deadline();
+      const payload = restPayload(message);
+      try {
+        // Explicitly replace old attachments on each revision, including when the new card has none.
+        const body = message.kind === "v2" ? { ...payload.body,
+          attachments: message.files?.map(({ name }, index) => ({ id: String(index), filename: name })) ?? [] } : payload.body;
+        await client.rest.patch(path, { ...payload, body, signal });
+      } catch (error) {
+        // Only downgrade an invalid-form edit after verifying this is a pre-rollout message.
+        if (message.kind !== "v2" || (error as { code?: number })?.code !== 50035) throw error;
+        const original = await client.rest.get(path, { signal }) as APIMessage;
+        if ((original.flags ?? 0) & MessageFlags.IsComponentsV2 || !original.content) throw error;
+        const content = splitDiscordReply(message.previewText ?? original.content)[0];
+        await client.rest.patch(path, { body: { content, components: [], allowed_mentions }, signal });
+      }
+    },
+    findByMarker: (channel, marker, sinceMs, signal) => discordPresentationPort(client).find(channel, marker, sinceMs, deadline(signal)),
   };
 }
 
 const changedBindingNotice = "频道绑定或操作权限已变更。";
+export type ControlInteraction = { userId: string; channelId: string; stillCurrent: () => boolean } & (
+  | { kind: "slash"; name: string; args: string }
+  | { kind: "button"; customId: string; messageId: string; sourceEphemeral?: boolean }
+  | { kind: "select"; customId: string; messageId: string; values: readonly string[] }
+  | { kind: "submit"; customId: string; messageId?: string; values: readonly string[]; note: string });
+type DiscordInteraction = ChatInputCommandInteraction | ButtonInteraction | StringSelectMenuInteraction | ModalSubmitInteraction;
 
-async function replyText(interaction: ChatInputCommandInteraction, text: string, stillCurrent: () => boolean) {
-  if (!text || !stillCurrent()) {
-    if (interaction.deferred) await interaction.editReply({ content: changedBindingNotice });
-    else await interaction.reply({ content: changedBindingNotice, flags: MessageFlags.Ephemeral });
+async function executePlan(interaction: DiscordInteraction, plan: InteractionPlan, stillCurrent: () => boolean, shutdown: AbortSignal) {
+  const stale = { content: changedBindingNotice, allowedMentions };
+  if (!stillCurrent()) { await interaction.reply({ ...stale, flags: MessageFlags.Ephemeral }); return; }
+  if (plan.mode === "modal") {
+    if (interaction.isModalSubmit() || interaction.deferred || interaction.replied) throw new Error("discord_modal_unavailable");
+    assertValidModal(plan.modal);
+    await interaction.showModal(plan.modal);
     return;
   }
-  const [head, ...rest] = splitDiscordReply(text);
-  if (interaction.deferred) await interaction.editReply({ content: head ?? "" });
-  else await interaction.reply({ content: head ?? "" });
-  for (const part of rest) {
+  if (plan.mode === "defer_update") {
+    if (interaction.isChatInputCommand()) throw new Error("discord_update_unavailable");
+    await interaction.deferUpdate();
+  } else if (!interaction.deferred) {
+    await interaction.deferReply(plan.ephemeral ? { flags: MessageFlags.Ephemeral } : {});
+  }
+  const result = stillCurrent() ? await plan.run() : undefined;
+  // Reload may intentionally change the binding that admitted this command.
+  const reload = interaction.isChatInputCommand() && interaction.commandName === "reload";
+  if (!result || shutdown.aborted || (!reload && !stillCurrent())) {
+    if (plan.mode === "defer_update") await interaction.followUp({ ...stale, flags: MessageFlags.Ephemeral });
+    else await interaction.editReply(stale);
+    return;
+  }
+  if (result.action === "noop") {
+    if (plan.mode === "defer_reply") await interaction.deleteReply();
+    return;
+  }
+  const { message } = result;
+  const [first, ...rest] = message.kind === "text" ? splitDiscordReply(message.content) : [];
+  const payload = message.kind === "v2" ? interactionV2Options(message) : { content: first || changedBindingNotice, allowedMentions };
+  const privateFollowUp = plan.mode === "defer_reply" && !plan.ephemeral && result.action === "reply" && result.ephemeral;
+  const textOnV2 = plan.mode === "defer_update" && result.action === "update" && message.kind === "text"
+    && "message" in interaction && interaction.message?.flags?.has(MessageFlags.IsComponentsV2);
+  const ephemeral = textOnV2 || (plan.mode === "defer_reply" && plan.ephemeral) || (result.action === "reply" && result.ephemeral);
+  if (privateFollowUp) {
+    // Discord fixes visibility at defer time. Complete the public reply before sending private data.
+    await interaction.editReply({ content: "结果仅对你可见。", allowedMentions });
+    if (!stillCurrent()) return;
+  }
+  if (textOnV2 || privateFollowUp || (plan.mode === "defer_update" && result.action === "reply")) {
+    await interaction.followUp({ ...payload, flags: ("flags" in payload ? payload.flags : 0) | (ephemeral ? MessageFlags.Ephemeral : 0) });
+  } else if (plan.mode === "defer_update" && result.action === "update" && message.kind === "v2" && "message" in interaction) {
+    // A legacy card has content that Discord won't accept alongside V2 components.
+    const legacy = () => !interaction.message?.flags?.has(MessageFlags.IsComponentsV2);
+    const clearLegacy = () => interaction.editReply({ content: splitDiscordReply(message.previewText || "操作已完成。")[0], components: [], allowedMentions });
+    if (legacy()) await clearLegacy();
+    else {
+      try { await interaction.editReply(payload); }
+      catch (error) {
+        if ((error as { code?: number })?.code !== 50035 || !legacy() || !stillCurrent()) throw error;
+        await clearLegacy();
+      }
+    }
+  } else await interaction.editReply(payload);
+  for (const content of rest) {
     if (!stillCurrent()) break;
-    await interaction.followUp({ content: part });
+    await interaction.followUp({ content, allowedMentions, ...(ephemeral && { flags: MessageFlags.Ephemeral }) });
   }
 }
 
 /** Routes Discord input using the live binding and admission policy. */
 export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guildId: string; shutdown: AbortController;
-  controlPlane: Pick<ControlPlane, "handleMessage" | "command" | "onButton">;
+  controlPlane: Pick<ControlPlane, "handleMessage" | "command" | "onButton"> & { planInteraction?(input: ControlInteraction): InteractionPlan | undefined };
   policy: Pick<PolicyProvider, "resolveChannelBinding" | "isAuthorizedInChannel">;
   deploy?: DeployInteractions; onError: (error: unknown) => void }): () => Promise<unknown> {
   const running = new Set<Promise<void>>();
@@ -104,26 +185,50 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
     const tenant = channelBindingTenant(deps.policy.resolveChannelBinding(channelId));
     if (tenant === undefined) return;
     const userId = interaction.user.id;
-    const authorized = deps.policy.isAuthorizedInChannel(userId, channelId);
-    const stillCurrent = () => channelBindingTenant(deps.policy.resolveChannelBinding(channelId)) === tenant
-      && (!authorized || deps.policy.isAuthorizedInChannel(userId, channelId));
+    const sameTenant = () => !deps.shutdown.signal.aborted && channelBindingTenant(deps.policy.resolveChannelBinding(channelId)) === tenant;
+    const stillCurrent = () => sameTenant() && deps.policy.isAuthorizedInChannel(userId, channelId);
     const failed = () => deps.onError(new Error("discord_interaction_failed"));
-    if (interaction.isChatInputCommand() && interaction.commandName === deployCommand.name) {
-      track((deps.deploy ? deps.deploy.slash(interaction) : interaction.reply({ content: redactOutbound("此实例未启用部署命令。"), flags: MessageFlags.Ephemeral })).catch(failed));
-    } else if (interaction.isChatInputCommand() && names.has(interaction.commandName)) {
-      const args = interaction.options.data.flatMap(option => option.value === undefined ? [] : [String(option.value)]).join(" ");
-      const canReply = interaction.commandName === "reload" ? () => true : stillCurrent;
-      track(deps.controlPlane.command(interaction.commandName, args, { channelId, userId })
-        .then(answer => replyText(interaction, answer, canReply)).catch(failed));
-    } else if (interaction.isButton() && interaction.customId.startsWith("cpg:")) {
-      track(deps.controlPlane.onButton({ customId: interaction.customId, userId, channelId })
-        .then(answer => {
-          if (!stillCurrent()) return interaction.reply({ content: changedBindingNotice, flags: MessageFlags.Ephemeral });
-          return answer ? interaction.reply({ content: answer, flags: MessageFlags.Ephemeral }) : undefined;
-        }).catch(failed));
-    } else if (interaction.isButton() && deps.deploy && (interaction.customId.startsWith("self-deploy:") || interaction.customId.startsWith("hg:"))) {
-      track(deps.deploy.button(interaction).catch(failed));
-    }
+    const route = async () => {
+      if (!interaction.isChatInputCommand() && !interaction.isButton() && !interaction.isStringSelectMenu() && !interaction.isModalSubmit()) return;
+      const deny = (content: string) => interaction.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions });
+      if (interaction.user.bot || !sameTenant()) return deny("该账号无权使用控制面。");
+      // Deployment has its own live operator group and channel allowlist.
+      if (interaction.isChatInputCommand() && interaction.commandName === deployCommand.name) {
+        return deps.deploy ? deps.deploy.slash(interaction, sameTenant) : deny("此实例未启用部署命令。");
+      }
+      if (interaction.isButton() && /^(self-deploy|hg):/.test(interaction.customId)) return deps.deploy?.button(interaction, sameTenant);
+      if (!stillCurrent()) return deny("该账号无权使用控制面。");
+      const actor = { channelId, userId, stillCurrent };
+      let input: ControlInteraction;
+      if (interaction.isChatInputCommand()) {
+        if (!names.has(interaction.commandName)) return;
+        const args = interaction.options.data.flatMap(option => option.value === undefined ? [] : [String(option.value)]).join(" ");
+        input = { ...actor, kind: "slash", name: interaction.commandName, args };
+      } else {
+        const customId = interaction.customId;
+        if (!/^(cpg|cpw|cpv):/.test(customId)) return;
+        const action = decodeCustomId(customId);
+        if (!action) return deny("此操作无效，请重新查询。");
+        if (interaction.isButton() && action.kind !== "submit") {
+          input = { ...actor, kind: "button", customId, messageId: interaction.message.id,
+            sourceEphemeral: interaction.message.flags?.has(MessageFlags.Ephemeral) };
+        } else if (interaction.isStringSelectMenu() && action.kind === "view") {
+          input = { ...actor, kind: "select", customId, messageId: interaction.message.id, values: interaction.values };
+        } else if (interaction.isModalSubmit() && action.kind === "submit") {
+          input = { ...actor, kind: "submit", customId, messageId: interaction.message?.id,
+            values: interaction.fields.getStringSelectValues("choice"), note: interaction.fields.getTextInputValue("note") };
+        } else return deny("此操作无效，请重新查询。");
+      }
+      const plan = deps.controlPlane.planInteraction?.(input);
+      if (plan) return executePlan(interaction, plan, stillCurrent, deps.shutdown.signal);
+      if (input.kind !== "slash" && input.kind !== "button") return deny("此操作已失效，请重新查询。");
+      return executePlan(interaction, { mode: "defer_reply", ephemeral: input.kind === "button", run: async () => {
+        const content = input.kind === "slash" ? await deps.controlPlane.command(input.name, input.args, actor)
+          : await deps.controlPlane.onButton(input);
+        return { action: "reply", message: { kind: "text", content: content ?? "此操作已失效，请重新查询。" } };
+      } }, stillCurrent, deps.shutdown.signal);
+    };
+    track(route().catch(failed));
   });
   return () => Promise.allSettled(running);
 }

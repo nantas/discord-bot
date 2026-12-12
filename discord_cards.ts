@@ -1,0 +1,500 @@
+import { ButtonStyle, ComponentType as C, MessageFlags, TextInputStyle, type APIButtonComponentWithCustomId,
+  type APIComponentInContainer, type APIMessageComponent, type APIMessageTopLevelComponent,
+  type APIModalInteractionResponseCallbackData, type APITextDisplayComponent } from "discord.js";
+import type { GitHubEvent } from "./github_templates.ts";
+import { redactOutbound } from "./text_redact.ts";
+
+export interface RenderedV2Message {
+  readonly kind: "v2";
+  readonly components: readonly APIMessageTopLevelComponent[];
+  readonly flags: number;
+  readonly files?: readonly { readonly name: string; readonly data: Buffer }[];
+  readonly previewText?: string;
+}
+export type RenderedModal = APIModalInteractionResponseCallbackData;
+export type OutboundDiscordMessage = { readonly kind: "text"; readonly content: string } | RenderedV2Message;
+export type InteractionResult = { action: "update"; message: OutboundDiscordMessage }
+  | { action: "reply"; message: OutboundDiscordMessage; ephemeral?: boolean } | { action: "noop" };
+export type InteractionPlan = { mode: "modal"; modal: RenderedModal }
+  | { mode: "defer_update"; run: () => Promise<InteractionResult> }
+  | { mode: "defer_reply"; ephemeral: boolean; run: () => Promise<InteractionResult> };
+
+/** Discord.js takes AttachmentPayloads for interactions and RawFiles for REST. */
+export function interactionV2Options(message: RenderedV2Message) {
+  assertValidV2Message(message);
+  return { flags: MessageFlags.IsComponentsV2 as const, components: [...message.components], allowedMentions: { parse: [], repliedUser: false },
+    attachments: [],
+    ...(message.files && { files: message.files.map(({ name, data }) => ({ name, attachment: data })) }) };
+}
+
+const colors = { green: 0x22C55E, blue: 0x3B82F6, amber: 0xF59E0B, red: 0xEF4444, slate: 0x64748B, purple: 0x8B5CF6 };
+const views = ["status", "works", "gates", "frictions", "buckets", "repos"] as const;
+export type CardView = typeof views[number];
+export type CardAction =
+  | { kind: "decision"; gateId: string; index: number }
+  | { kind: "modal" | "submit"; gateId: string }
+  | { kind: "close" | "handoff"; workId: string; stepSeq: number }
+  | { kind: "view"; view: CardView; scope: string; page: number; token?: string }
+  | { kind: "item"; view: CardView; id: string };
+
+const token = (value: string) => /^[A-Za-z0-9_-]+$/.test(value);
+const integer = (value: string) => /^(0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(Number(value));
+const isView = (value: string): value is CardView => views.some(view => view === value);
+
+/** Pages and option indices are zero-based. Step zero is reserved for legacy work without a step receipt. */
+export function decodeCustomId(value: unknown): CardAction | null {
+  if (typeof value !== "string" || Buffer.byteLength(value) > 100) return null;
+  const parts = value.split(":");
+  if (!parts.every(token)) return null;
+  const [prefix, op, id, number, extra] = parts;
+  if (prefix === "cpg") {
+    const legacy = parts.length === 3 && op.startsWith("g_");
+    const gateId = legacy ? op : id;
+    if (!/^g_[a-f0-9]{32}$/.test(gateId)) return null;
+    if (parts.length === 3 && (op === "m" || op === "ms")) return { kind: op === "m" ? "modal" : "submit", gateId };
+    const index = legacy ? id : number;
+    if ((legacy || (op === "d" && parts.length === 4)) && integer(index)) return { kind: "decision", gateId, index: Number(index) };
+  }
+  if (prefix === "cpw" && parts.length === 4 && (op === "close" || op === "handoff") && /^[A-Za-z0-9]/.test(id) && integer(number)) {
+    return { kind: op, workId: id, stepSeq: Number(number) };
+  }
+  if (prefix === "cpv" && parts.length === 4 && op === "item" && isView(id)) return { kind: "item", view: id, id: number };
+  if (prefix === "cpv" && (parts.length === 4 || parts.length === 5) && isView(op) && integer(number)) {
+    return { kind: "view", view: op, scope: id, page: Number(number), ...(extra && { token: extra }) };
+  }
+  return null;
+}
+
+export function encodeCustomId(action: CardAction): string {
+  let id: string;
+  switch (action.kind) {
+    case "decision": id = `cpg:d:${action.gateId}:${action.index}`; break;
+    case "modal": case "submit": id = `cpg:${action.kind === "modal" ? "m" : "ms"}:${action.gateId}`; break;
+    case "close": case "handoff": id = `cpw:${action.kind}:${action.workId}:${action.stepSeq}`; break;
+    case "view":
+      if (!token(action.scope)) throw new Error("invalid_card_action");
+      id = `cpv:${action.view}:${action.scope}:${action.page}${action.token === undefined ? "" : `:${action.token}`}`;
+      break;
+    case "item": id = `cpv:item:${action.view}:${action.id}`; break;
+  }
+  if (!decodeCustomId(id)) throw new Error("invalid_card_action");
+  return id;
+}
+
+export function parseSafeGitHubUrl(url: unknown): string | undefined {
+  if (typeof url !== "string" || url.length > 512 || /[\p{Cc}\p{Cf}\s<>"'`\\]/u.test(url)) return;
+  const path = url.split(/[?#]/, 1)[0];
+  const match = /^https:\/\/github\.com(\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:\/.*)?$/.exec(path);
+  if (!match || path.split("/").some(part => /^(?:\.|%2e){1,2}$/i.test(part))) return;
+  const parsed = new URL(url);
+  if (parsed.origin !== "https://github.com" || (parsed.pathname !== match[1] && !parsed.pathname.startsWith(`${match[1]}/`))) return;
+  return url;
+}
+
+function check(ok: unknown, reason: string): asserts ok {
+  if (!ok) throw new Error(`invalid_discord_${reason}`);
+}
+function checkId(ids: Set<string>, id: string) {
+  check(typeof id === "string" && id && Buffer.byteLength(id) <= 100 && !ids.has(id), "custom_id");
+  ids.add(id);
+}
+
+function checkChoices(options: readonly { label: string; value: string; description?: string }[]) {
+  const valid = (s: string) => typeof s === "string" && s.trim().length > 0 && s.length <= 100;
+  check(Array.isArray(options) && options.length > 0 && options.length <= 25 && options.every(option =>
+    option && valid(option.label) && valid(option.value) && (option.description === undefined || valid(option.description))), "select_options");
+}
+
+/** Validate the actual tree, including nested accessories and the multipart attachment manifest. */
+export function assertValidV2Message(message: Omit<RenderedV2Message, "kind"> & { readonly kind?: "v2" }): void {
+  check(Number.isSafeInteger(message.flags) && (message.flags & MessageFlags.IsComponentsV2), "flags");
+  check(!("content" in message) && !("embeds" in message), "legacy_content");
+  const files = new Set((message.files ?? []).map(file => file.name));
+  check(files.size === (message.files?.length ?? 0), "duplicate_files");
+  const ids = new Set<string>();
+  let count = 0, length = 0;
+  function visit(component: APIMessageComponent) {
+    check(++count <= 40, "component_count");
+    if (component.type === C.TextDisplay) {
+      check(typeof component.content === "string" && component.content.length > 0 && (length += component.content.length) <= 4000, "text_length");
+    } else if (component.type === C.Section) {
+      check(component.components.length >= 1 && component.components.length <= 3 && component.components.every(child => child.type === C.TextDisplay), "section_text");
+      check(component.accessory?.type === C.Button || component.accessory?.type === C.Thumbnail, "section_accessory");
+      visit(component.accessory);
+    } else if (component.type === C.File) {
+      const name = component.file?.url?.match(/^attachment:\/\/([^/\\]+)$/)?.[1];
+      check(name && files.delete(name), "attachment");
+    } else if (component.type === C.Button) {
+      if (component.style === ButtonStyle.Link) check(parseSafeGitHubUrl(component.url) && !("custom_id" in component), "link");
+      else if (component.style !== ButtonStyle.Premium) checkId(ids, component.custom_id);
+      if (component.style !== ButtonStyle.Premium) {
+        check((!!component.emoji || !!component.label?.trim()) && (component.label?.length ?? 0) <= 80, "button_label");
+      }
+    } else if (component.type === C.ActionRow) {
+      check(component.components.length > 0 && component.components.length <= 5 &&
+        (component.components.length === 1 || component.components.every(child => child.type === C.Button)), "action_row");
+    } else if ((component.type >= C.UserSelect && component.type <= C.ChannelSelect) || component.type === C.StringSelect) {
+      check("custom_id" in component, "select_id");
+      if (component.type === C.StringSelect) checkChoices(component.options);
+      checkId(ids, component.custom_id);
+    }
+    if ("components" in component) component.components.forEach(visit);
+  }
+  check(message.components.length > 0, "empty");
+  message.components.forEach(visit);
+  check(!files.size, "unreferenced_file");
+}
+
+export function assertValidModal(modal: RenderedModal): void {
+  check(modal.title.length > 0 && modal.title.length <= 45, "modal_title");
+  check(modal.components.length >= 1 && modal.components.length <= 5, "modal_count");
+  const ids = new Set<string>();
+  checkId(ids, modal.custom_id);
+  for (const label of modal.components) {
+    check(label.type === C.Label && label.label.length > 0 && label.label.length <= 45, "modal_label");
+    check(!("disabled" in label && label.disabled) && !("disabled" in label.component && label.component.disabled), "modal_disabled");
+    checkId(ids, label.component.custom_id);
+    if (label.component.type === C.StringSelect) checkChoices(label.component.options);
+  }
+}
+
+type Secrets = readonly string[];
+function clip(text: string, max: number) {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, "").trimEnd()}…`;
+}
+/** Neutralize Discord markup before inserting untrusted text into our own headings or paragraphs. */
+function external(value: string, secrets: Secrets, max = 1600) {
+  return clip(redactOutbound(value, secrets)
+    .replace(/[\u202a-\u202e\u2066-\u2069]/gu, "")
+    .replaceAll("://", "：//").replace(/\bwww\./gi, "www．")
+    .replace(/[@<>`\\*~|]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 0xFEE0))
+    .replace(/\](?=\s*\()/g, "］").replaceAll("__", "＿＿")
+    .replace(/^([ \t]*)(#{1,6}|-#|[-+]|\d+\.)(?=\s)/gm, (_, indent, marker: string) =>
+      indent + marker.replace(/[#.+-]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 0xFEE0))), max);
+}
+const line = (value: string, secrets: Secrets, max = 180) => external(value.replace(/\s+/g, " ").trim(), secrets, max);
+const time = (unix: number) => `<t:${Math.floor(unix)}:R>`;
+const sha = (value: string) => `\`${value.slice(0, 7)}\``;
+const headline = (value: string, secrets: Secrets) => line(value, secrets).replace(/\b[a-f0-9]{40}\b/gi, sha);
+const text = (content: string): APITextDisplayComponent => ({ type: C.TextDisplay, content });
+const separator = { type: C.Separator } as const;
+function button(custom_id: string, label: string, style: APIButtonComponentWithCustomId["style"] = ButtonStyle.Secondary,
+  disabled = false): APIButtonComponentWithCustomId {
+  return { type: C.Button, style, custom_id, label, disabled };
+}
+function rows(buttons: APIButtonComponentWithCustomId[]): APIComponentInContainer[] {
+  const result: APIComponentInContainer[] = [];
+  for (let i = 0; i < buttons.length; i += 5) result.push({ type: C.ActionRow, components: buttons.slice(i, i + 5) });
+  return result;
+}
+
+/** Final serialization boundary shared by messages and modals. Never rewrite routing IDs or option values. */
+function redactDisplay<T>(tree: T, secrets: Secrets): T {
+  return JSON.parse(JSON.stringify(tree, function (key, value) {
+    if (typeof value !== "string") return value;
+    if (key === "value" && this.type !== C.TextInput) return value;
+    if (!["content", "label", "description", "placeholder", "title", "value"].includes(key)) return value;
+    const clean = key === "content" ? redactOutbound(value, secrets) : external(value, secrets, 4000);
+    if (key === "label") return clip(clean.trim(), this.type === C.Button ? 34 : this.type === C.Label ? 45 : 100) || "未命名";
+    if (key === "description") return clip(clean.trim(), 100) || undefined;
+    if (key === "title") return clip(clean.replace(/\s+/g, " "), 45);
+    if (key === "value" && this.type === C.TextInput) return clip(clean, this.max_length ?? 4000);
+    return clean;
+  }));
+}
+
+function card(accent_color: number, parts: APIComponentInContainer[], secrets: Secrets, attachment?: { name: string; text: string }): RenderedV2Message {
+  const files = attachment && [{ name: attachment.name, data: Buffer.from(redactOutbound(attachment.text, secrets)) }];
+  if (attachment) {
+    const controls = parts.findIndex(part => part.type === C.ActionRow);
+    parts.splice(controls < 0 ? parts.length : controls, 0, { type: C.File, file: { url: `attachment://${attachment.name}` } });
+  }
+  const components = redactDisplay<APIMessageTopLevelComponent[]>([{ type: C.Container, accent_color, components: parts }], secrets);
+  const previewText = components.flatMap(container => container.type === C.Container ? container.components.flatMap(part =>
+    part.type === C.TextDisplay ? [part.content] : part.type === C.Section ? part.components.map(item => item.content) : []) : []).join("\n");
+  const message: RenderedV2Message = { kind: "v2", flags: MessageFlags.IsComponentsV2, components, previewText, ...(files && { files }) };
+  assertValidV2Message(message);
+  return message;
+}
+
+const stepStates = {
+  idle_warm: [colors.amber, "热待命", "可继续派发任务，空闲 20 分钟后自动休眠。"],
+  hibernated: [colors.slate, "已休眠", "工作已休眠，继续派发即可唤醒。"],
+  done: [colors.green, "已完成", "工作租约已结束，无需操作。"], stopped: [colors.slate, "已停止", "工作租约已停止，无需操作。"],
+  handed_off: [colors.slate, "已移交人工", "工作现场已保留，请人工接手。接手前工作树将持续保留，不会自动清理或推进。"],
+  failed: [colors.red, "执行失败", "工作已终止，不会自动重试。请核对失败原因后重新派发任务。"],
+} as const;
+
+function excerptOf(value: string, max = 400) {
+  const prefix = value.slice(0, max);
+  const end = [...prefix.matchAll(/\r\n?|\n/g)][5]?.index;
+  return prefix.slice(0, end).replace(/[\uD800-\uDBFF]$/, "");
+}
+
+export type WorkStepView = { repo: string; workId: string; stepSeq: number; status: keyof typeof stepStates;
+  branchName?: string | null; summary?: string | null; artifacts?: readonly string[]; actionsDisabled?: boolean };
+export function renderWorkStepCard(view: WorkStepView, secrets: Secrets = []) {
+  const { workId, stepSeq, status } = view;
+  const [color, state, next] = stepStates[status];
+  const disabled = view.actionsDisabled || (status !== "idle_warm" && status !== "hibernated");
+  const heading = stepSeq ? `第 ${stepSeq} 步 · ${state}` : state;
+  const controls = decodeCustomId(`cpw:handoff:${workId}:${stepSeq}`)?.kind === "handoff";
+  const hint = view.actionsDisabled ? "已有更新步骤，本卡记录仅供查看，无需在本卡操作。如需处置，请前往最新步骤卡或运行 `/works`。"
+    : disabled ? next : next + (controls ? "不再继续时，点「关闭并回收」结束租约并清理干净的工作树，或点「移交人工」保留现场。"
+      : "请用 `/close` 关闭当前租约，或用 `/close handoff` 移交人工。");
+  const summary = redactOutbound(view.summary ?? "", secrets);
+  const artifacts = view.artifacts ?? [];
+  const full = redactOutbound([summary, ...(artifacts.length ? ["产物", ...artifacts.map(item => "- " + item)] : [])].filter(Boolean).join("\n"), secrets);
+  const fileId = token(workId) ? workId : "legacy";
+  const attachment = full.length > 1600 ? { name: stepSeq ? `step-${stepSeq}-summary.md` : `work-${fileId}-summary.md`, text: full } : undefined;
+  const excerpt = attachment ? excerptOf(summary) : summary;
+  const parts: APIComponentInContainer[] = [text(`### [${headline(view.repo, secrets)}] ${heading}\n${hint}`)];
+  const body = external(excerpt, secrets, 1600).trim();
+  if (body) parts.push(separator, text(body));
+  if (attachment) {
+    parts.push(text(`-# 正文已节选，省略 ${summary.length - excerpt.length} 个字符与 ${artifacts.length} 项产物，完整摘要与产物见附件 \`${attachment.name}\`。`));
+  } else if (artifacts.length) {
+    parts.push(text([view.branchName ? "产物（在下方分支中查看）" : "产物", ...artifacts.map(item => `- \`${line(item, secrets, 1600) || "未命名"}\``)].join("\n")));
+  }
+  parts.push(text(`-# 工作 \`${line(workId, secrets)}\`${view.branchName ? ` · 分支 \`${line(view.branchName, secrets)}\`` : ""}`));
+  if (controls) {
+    parts.push(...rows((["close", "handoff"] as const).map(kind => button(encodeCustomId({ kind, workId, stepSeq }),
+      kind === "close" ? "关闭并回收" : "移交人工", ButtonStyle.Secondary, disabled))));
+  }
+  return card(color, parts, secrets, attachment);
+}
+
+export type WorkGateChoice = { label: string; decision?: "approved" | "rejected"; description?: string };
+export type WorkGateView = { gateId: string; workId: string; title: string; payload: string; payloadHash: string; options: readonly WorkGateChoice[];
+  readOnly?: boolean; closedReason?: "expired" | "superseded";
+  resolved?: { decision: "approved" | "rejected"; userId: string; option: string; note?: string | null; unix: number } };
+const choiceStyle = (option: WorkGateChoice) => option.decision === "approved" ? ButtonStyle.Success
+  : option.decision === "rejected" ? ButtonStyle.Danger : ButtonStyle.Secondary;
+function choiceText(option: WorkGateChoice, index: number, secrets: Secrets) {
+  const label = line(option.label, secrets, 100) || `选项 ${index + 1}`;
+  return option.decision ? `${option.decision === "approved" ? "批准" : "拒绝"} · ${label}` : label;
+}
+
+export function renderWorkGateCard(view: WorkGateView, secrets: Secrets = [], allowNote = true) {
+  const { gateId, resolved, options, readOnly } = view;
+  const approved = resolved?.decision === "approved";
+  const status = view.closedReason === "expired" ? "已过期" : view.closedReason === "superseded" ? "已被替代"
+    : !resolved ? "等待确认" : approved ? "已批准" : "已拒绝";
+  const title = headline(view.title, secrets) || "未命名事项";
+  const parts: APIComponentInContainer[] = [];
+  const command = `\`/gate ${gateId} <序号> [说明]\``;
+  let footer = `-# 工作 \`${line(view.workId, secrets, 128)}\` · 确认编号 \`${gateId}\` · 校验 \`${line(view.payloadHash.slice(0, 16), secrets, 16)}\``;
+  if (resolved) {
+    const actor = /^\d{1,20}$/.test(resolved.userId) ? `<@${resolved.userId}>` : line(resolved.userId, secrets, 60);
+    const note = line(resolved.note ?? "", secrets, 500).replace(/[。！？.!?]+$/, "");
+    const outcome = approved ? "工作将继续执行，无需操作。" : "工作已按拒绝处理，无需操作。";
+    parts.push(text(`### ${status} · ${actor} 选择「${line(resolved.option, secrets, 100) || "未命名选项"}」\n${outcome}${note ? `\n说明「${note}」` : ""}`));
+    footer += ` · ${time(resolved.unix)}`;
+  } else {
+    const hint = view.closedReason ? "此确认已结束，无需操作。" : !options.length ? "暂无可选方案，请联系工作发起人核对。"
+      : readOnly ? "请回到原确认卡点击按钮裁决，也可用下方命令在原频道回复。裁决前工作暂停。"
+      : "请点击下方按钮选择方案，裁决前工作暂停。";
+    parts.push(text(`### ${status} · ${title}\n${hint}`));
+    const labels = options.slice(0, 25).map((option, index) => `${index + 1}. ${choiceText(option, index, secrets)}`);
+    if (labels.length) parts.push(text(labels.join("\n")));
+    if (!view.closedReason && options.length) footer += `\n-# ${readOnly ? "在原频道回复" : "也可回复"} ${command}。`;
+  }
+  const payload = redactOutbound(view.payload, secrets);
+  const excerpt = excerptOf(payload, resolved ? 200 : 400);
+  const attachment = payload.length > excerpt.length ? { name: `gate-${gateId}.md`, text: payload } : undefined;
+  const background = external(excerpt, secrets).trim();
+  if (resolved || background) parts.push(separator, text(resolved ? `裁决前的背景 · ${title}${background ? `\n${background}` : ""}` : background));
+  if (attachment) parts.push(text(`-# 省略 ${payload.length - excerpt.length} 个字符，完整背景见附件 \`${attachment.name}\`。`));
+  parts.push(text(footer));
+  if (!readOnly && !view.closedReason && options.length) {
+    const buttons = options.slice(0, 25).map((option, index) => button(encodeCustomId({ kind: "decision", gateId, index }),
+      choiceText(option, index, secrets), choiceStyle(option), !!resolved));
+    if (allowNote) buttons.push(button(encodeCustomId({ kind: "modal", gateId }), "附说明裁决…", ButtonStyle.Secondary, !!resolved));
+    parts.push(...rows(buttons));
+  }
+  return card(view.closedReason ? colors.slate : !resolved ? colors.amber : approved ? colors.green : colors.red, parts, secrets, attachment);
+}
+
+export function renderWorkGateModal(view: Pick<WorkGateView, "gateId" | "options" | "title"> & { note?: string }, secrets: Secrets = []): RenderedModal {
+  const modal = redactDisplay<RenderedModal>({ custom_id: encodeCustomId({ kind: "submit", gateId: view.gateId }), title: `裁决 · ${view.title}`,
+    components: [
+      { type: C.Label, label: "裁决选项", description: "请核对原确认卡中的背景，再选择方案并提交。关闭表单不会提交，工作仍将暂停。",
+        component: { type: C.StringSelect, custom_id: "choice", placeholder: "请选择一项",
+          options: view.options.slice(0, 25).map((option, index) => ({ label: choiceText(option, index, secrets), value: String(index),
+            ...(option.description && { description: option.description }) })) } },
+      { type: C.Label, label: "补充说明", description: "说明将随裁决一起显示。", component: { type: C.TextInput, custom_id: "note",
+        style: TextInputStyle.Paragraph, required: false, max_length: 500, placeholder: "说明理由或后续要求", ...(view.note && { value: view.note }) } },
+    ] }, secrets);
+  assertValidModal(modal);
+  return modal;
+}
+
+export function renderHumanGateV2Card(view: { textBlocks: readonly string[]; buttons: readonly { label: string; customId: string; optionId: string }[];
+  attachment: { filename: string; bytes: Buffer } | null; omitted?: number; omittedChoices?: number }, secrets: Secrets = []) {
+  const parts: APIComponentInContainer[] = view.textBlocks.map((block, index) => {
+    const clean = external(block, secrets, 4000);
+    const content = index === 2 ? clean.replace(/^门禁 ([a-f0-9]{64})\n校验 ([a-f0-9]{64})/, "-# 确认编号 `$1` · 校验 `$2`") : clean;
+    return text((index === 0 ? "### " : "") + (content.trim() ? content : "（无内容）"));
+  });
+  if (view.omitted) parts.push(text(`-# 省略 ${view.omitted} 字，全文见附件。`));
+  const omittedChoices = (view.omittedChoices ?? 0) + Math.max(0, view.buttons.length - 25);
+  if (omittedChoices) parts.push(text(`-# 另有 ${omittedChoices} 个选项未显示按钮，见${view.attachment ? "附件" : "原文"}。`));
+  const buttons = view.buttons.slice(0, 25).map(({ label, customId, optionId }) => button(customId, line(label, secrets, 80) || optionId,
+    ["confirm", "reject", "rejected"].includes(optionId) ? ButtonStyle.Danger : ["approve", "approved"].includes(optionId) ? ButtonStyle.Success : ButtonStyle.Secondary));
+  parts.push(...rows(buttons));
+  return card(colors.amber, parts, secrets, view.attachment ? { name: view.attachment.filename, text: view.attachment.bytes.toString("utf8") } : undefined);
+}
+
+export type StatusView = { ok: boolean; ready: boolean; release: { mode: string; sha: string | null }; pid: number; runtimeVersion: number;
+  repos: number; running: number; blocked: number; idleWarm: number; hibernated: number; openGates: number; pendingEffects: number;
+  frictions: number; policyLoadedUnix: number };
+const viewId = (view: CardView, scope: string, page = 0, token?: string) => encodeCustomId({ kind: "view", view, scope, page, token });
+export function renderStatusCard(view: StatusView, secrets: Secrets = []) {
+  const { release } = view;
+  const valid = release.mode === "checkout" || (release.mode === "dist" && !!release.sha && /^[a-f0-9]{40}$/.test(release.sha));
+  const healthy = view.ok && view.ready && valid;
+  const pending = [view.openGates && `${view.openGates} 项待确认事项`, view.blocked && `${view.blocked} 项阻塞工作`,
+    view.pendingEffects && `${view.pendingEffects} 项待核查操作`].filter(Boolean);
+  const state = healthy ? "控制面状态" : !view.ok ? "服务异常" : !view.ready ? "Discord 未就绪" : "发布清单无效";
+  const next = !view.ok ? "服务可能无法处理指令，请核对本机服务与部署日志，恢复后点击「刷新」复查。"
+    : !view.ready ? "期间无法接收频道指令，请核对本机服务与部署日志，恢复后点击「刷新」复查。"
+    : !valid ? "新部署操作将被拦截，请核对本机发布目录与部署日志，修复后点击「刷新」复查。"
+    : !pending.length ? "服务运行正常，当前无待处理事项，无需操作。"
+    : `服务运行正常，当前有 ${pending.join("、")}。${view.openGates || view.blocked ? "请点击下方按钮查看。" : ""}${view.pendingEffects ? "请核对操作回执。" : ""}`;
+  const version = !valid ? "" : release.mode === "checkout" ? "开发目录 · " : `\`dist\` ${sha(release.sha!)} · `;
+  return card(healthy ? colors.green : colors.red, [
+    { type: C.Section, components: [text(`### ${state}\n${next}`)],
+      accessory: button(viewId("status", "current"), "刷新") }, separator,
+    text(`**运行中** ${view.running} · **阻塞工作** ${view.blocked}\n**热待命** ${view.idleWarm} · **已休眠** ${view.hibernated}`), separator,
+    text(`**待确认事项** ${view.openGates} · **待核查操作** ${view.pendingEffects} · **累计摩擦** ${view.frictions} 条\n-# 待核查操作指尚无明确回执的操作。摩擦记录包括失败、拒绝和移交。\n-# ${version}PID ${view.pid} · 运行时 v${view.runtimeVersion} · ${view.repos} 个仓库 · 策略加载 ${time(view.policyLoadedUnix)}`),
+    ...rows([button(viewId("works", "active"), "活跃租约"), button(viewId("gates", "open"), "待确认事项"), button(viewId("frictions", "recent"), "最近摩擦")]),
+  ], secrets);
+}
+
+export function renderDetailCard(title: string, detail: string, secrets: Secrets = [], work?: Pick<WorkStepView, "workId" | "branchName">) {
+  const full = redactOutbound(detail, secrets);
+  const preview = full.slice(0, 3400).replace(/[\uD800-\uDBFF]$/, "");
+  const attachment = full.length > preview.length ? { name: "details.md", text: full } : undefined;
+  const parts: APIComponentInContainer[] = [text(`### ${headline(title, secrets)}`), separator,
+    text((external(preview, secrets, 3400).trim() || "（无内容）") + (attachment ? `…\n-# 省略 ${full.length - preview.length} 个字符，完整记录见附件。` : ""))];
+  if (work) parts.push(text(`-# 工作 \`${line(work.workId, secrets, 128)}\`${work.branchName ? ` · 分支 \`${line(work.branchName, secrets, 120)}\`` : ""}`));
+  return card(colors.blue, parts, secrets, attachment);
+}
+
+export const listPageSize = 8;
+export type ListView = { scope: string; page: number; total: number; token?: string;
+  /** Only the requested page, filtered for the current actor and tenant before rendering. */
+  items: readonly { title: string; detail?: string; id?: string; identifiers?: readonly string[]; unix?: number;
+    hint?: "blocked" | "missing" | "rejected"; choices?: readonly WorkGateChoice[] }[];
+  scopes?: readonly { label: string; value: string; description?: string }[] };
+const listTitles = { works: "工作租约", gates: "确认", frictions: "摩擦记录", buckets: "分桶历史", repos: "仓库" };
+const scopeLabels = new Map(Object.entries({ active: "活跃租约", all: "最近 30 条", open: "待确认事项", recent: "最近摩擦",
+  days: "按日期", turns: "最近对话", search: "搜索结果", list: "注册表" }));
+function renderList(view: keyof typeof listTitles, model: ListView, secrets: Secrets) {
+  const { items, page, total, scope, scopes, token: queryToken } = model;
+  check(scope !== "filter", "list_scope");
+  check(items.length <= listPageSize, "page_size");
+  const pages = Math.max(1, Math.ceil(total / listPageSize));
+  const id = (index: number) => viewId(view, scope, index, queryToken);
+  const label = scopeLabels.get(scope) ?? "当前范围";
+  const parts: APIComponentInContainer[] = [text(`### ${listTitles[view]} · ${label}（共 ${total} 条）\n-# 第 ${page + 1} / ${pages} 页`), separator];
+  if (view === "gates" && items.some(item => item.choices?.length)) parts.push(text("点击对应的「详情」查看裁决方式。裁决前，相关工作暂停。"));
+  if (view === "buckets" && items.length) parts.push(text(scope === "days" ? "每条记录对应一个日期。切换到「最近对话」查看问答，或用 `/buckets 关键词` 搜索。"
+    : "每条记录对应一轮问答。可用 `/buckets 关键词` 查找相关对话。"));
+  if (!items.length) parts.push(text("没有匹配的记录，无需操作。"));
+  for (const [index, item] of items.entries()) {
+    const number = page * listPageSize + index + 1;
+    const identifiers = item.identifiers?.slice(0, 2).map(value => `\`${line(value, secrets, 65)}\``).join(" · ");
+    const title = line(item.title, secrets, identifiers ? 65 : 130);
+    const heading = [title, identifiers, Number.isFinite(item.unix) ? time(item.unix!) : ""].filter(Boolean).join(" · ");
+    const hint = item.hint === "blocked" ? "等待确认，请运行 `/gates` 查看并处理。裁决前工作暂停。" : item.hint === "missing"
+      ? "目录异常，此条目无法加载。请核对路径，用 `/repos update` 更新或用 `/repos disable` 停用。"
+      : item.hint === "rejected" ? "本次裁决已结束，请在原确认卡查看说明，用 `/works` 查看后续进展。" : "";
+    const choices = item.choices?.map((choice, i) => `方案 ${i + 1} · ${choiceText(choice, i, secrets)}`).join("\n");
+    const summary = [choices && clip(choices, 140), item.detail && line(item.detail, secrets, choices ? 90 : 215)].filter(Boolean).join("\n");
+    const detail = [clip(summary, 440 - heading.length - hint.length), hint].filter(Boolean).join("\n");
+    const entry = text(`${number}. **${heading || "未命名"}**${detail ? `\n${detail}` : ""}`);
+    parts.push(item.id && decodeCustomId(`cpv:item:${view}:${item.id}`)?.kind === "item"
+      ? { type: C.Section, components: [entry], accessory: button(encodeCustomId({ kind: "item", view, id: item.id }), `详情 ${number}`) } : entry);
+  }
+  if (scopes?.length) {
+    check(scopes.length <= 25 && scopes.every(option => token(option.value) && option.value.length <= 100), "scope_options");
+    parts.push({ type: C.ActionRow, components: [{ type: C.StringSelect, custom_id: viewId(view, "filter", 0, queryToken), placeholder: "切换范围",
+      options: scopes.map(option => ({ ...option, default: option.value === scope })) }] });
+  }
+  parts.push(...rows([button(id(Math.max(page - 1, 0)), "上一页", ButtonStyle.Secondary, page === 0),
+    button(id(page + 1), "下一页", ButtonStyle.Secondary, page + 1 >= pages)]));
+  const color = view !== "frictions" ? colors.blue : total ? colors.red : colors.slate;
+  return card(color, parts, secrets);
+}
+export const renderWorksListCard = (view: ListView, secrets: Secrets = []) => renderList("works", view, secrets);
+export const renderGatesListCard = (view: ListView, secrets: Secrets = []) => renderList("gates", view, secrets);
+export const renderFrictionsListCard = (view: ListView, secrets: Secrets = []) => renderList("frictions", view, secrets);
+export const renderBucketsListCard = (view: ListView, secrets: Secrets = []) => renderList("buckets", view, secrets);
+export const renderReposListCard = (view: ListView, secrets: Secrets = []) => renderList("repos", view, secrets);
+
+function deployButtons(id: string, disabled: boolean, gateId?: string) {
+  const action = (name: string) => gateId ? `hg:${gateId}:${name}` : `self-deploy:${name}:${id}`;
+  return rows([button(action("confirm"), "确认部署", ButtonStyle.Danger, disabled), button(action("cancel"), "取消", ButtonStyle.Secondary, disabled)]);
+}
+export function renderDeployPreflightCard(view: { id: string; currentSha: string; targetSha: string; behind: number; subjects: readonly string[];
+  typecheck: boolean; expireUnix: number }, secrets: Secrets = []) {
+  const commits = view.subjects.slice(0, 10).map(subject => line(subject, secrets, 170).replace(/^([a-f0-9]{7,40})\s/, (_, hash) => `${sha(hash)} `));
+  const omitted = view.behind - commits.length;
+  return card(colors.amber, [text(`### 部署预检通过 · 待更新 ${view.behind} 条提交\n确认后将重启服务。\n当前提交 ${sha(view.currentSha)} → 目标提交 ${sha(view.targetSha)}`),
+    separator, text([`重启前 \`typecheck\` 已${view.typecheck ? "开启，将检查代码类型" : "关闭，将跳过代码类型检查"}。`, ...commits,
+      ...(omitted > 0 ? [`-# 仅列出最近 ${commits.length} 条，另有 ${omitted} 条请在仓库提交历史中查看。`] : [])].join("\n")),
+    text(`-# 确认将于 ${time(view.expireUnix)} 过期，逾期请重新运行 \`/deploy\`。`), ...deployButtons(view.id, false)], secrets);
+}
+export function renderDeployUpdateCard(view: { id: string; gateId?: string; targetSha: string; status: "queued" | "cancelled" | "failed"; error?: string }, secrets: Secrets = []) {
+  const [color, title, next] = view.status === "queued" ? [colors.blue, "部署已入队执行", "正在等待本机服务切换至新版本。无需重复确认，结果将发到本频道。"] as const
+    : view.status === "cancelled" ? [colors.slate, "已取消部署", "无需操作。"] as const
+    : [colors.red, "部署失败", line(view.error || "请核对部署日志。", secrets, 500)] as const;
+  return card(color, [text(`### ${title} · ${sha(view.targetSha)}\n${next}`), ...deployButtons(view.id, true, view.gateId)], secrets);
+}
+export function renderDeployReceiptCard(view: { id: string; success: boolean; targetSha?: string; previousPid?: number; newPid?: number;
+  ranNpmCi?: boolean; detail?: string }, secrets: Secrets = []) {
+  const target = view.targetSha && /^[a-f0-9]{40}$/.test(view.targetSha) ? sha(view.targetSha) : "";
+  const detail = view.success ? `健康核验通过，服务已切换至 ${target || "新版本"}，无需操作。`
+    : view.detail ? `${line(view.detail, secrets, 700)}${view.detail.includes("请") ? "" : "\n请核对部署日志。"}` : "请检查 LaunchAgent 与本机日志。";
+  const technical = view.success ? `PID ${view.previousPid} → ${view.newPid} · ${view.ranNpmCi ? "已运行" : "跳过"} \`npm ci\`（安装依赖） · ` : "";
+  const title = view.success ? "部署成功" : `部署失败${target ? ` · ${target}` : ""}`;
+  return card(view.success ? colors.green : colors.red, [text(`### ${title}`), separator,
+    text(detail), text(`-# ${technical}发布编号 self-deploy:${view.id}`)], secrets);
+}
+
+const reviewStates = new Map(Object.entries({ APPROVED: "已批准", CHANGES_REQUESTED: "要求修改", COMMENTED: "仅评论", DISMISSED: "已撤销" }));
+
+/** Only the normalized event URL is eligible to become an external link. */
+export function renderGitHubEventCard(event: GitHubEvent, secrets: Secrets = []) {
+  const { action, type } = event;
+  const merged = type === "PullRequestEvent" && action === "closed" && event.merged === true;
+  const color = merged ? colors.purple : type === "ReleaseEvent" ? colors.green : action === "closed" ? colors.slate : colors.blue;
+  const n = Number.isSafeInteger(event.number) ? ` #${event.number}` : "";
+  const change = action === "opened" ? "已创建" : action === "closed" ? "已关闭" : action === "reopened" ? "已重新打开"
+    : action === "ready_for_review" ? "已就绪待评审" : "有更新";
+  const headlines = {
+    IssuesEvent: `议题${n} ${change}`, PullRequestEvent: `PR${n} ${merged ? "已合并" : action === "closed" && event.merged === false ? "已关闭（未合并）" : action === "opened" ? "已提交" : change}`,
+    PullRequestReviewEvent: `PR${n} 收到评审`, PullRequestReviewCommentEvent: `PR${n} 有新的评审评论`,
+    IssueCommentEvent: `${event.commentTarget === "pull_request" ? "PR" : "议题"}${n} 有新评论`, CommitCommentEvent: "提交有新评论",
+    ReleaseEvent: `发布${event.releasePrerelease ? "预览版" : "新版本"}`, PushEvent: "有新推送",
+  };
+  const url = parseSafeGitHubUrl(event.url);
+  const safe = url && redactOutbound(url, secrets) === url ? url : undefined;
+  const state = event.reviewState && (reviewStates.get(event.reviewState.toUpperCase()) ?? event.reviewState);
+  const comment = event.commentBody && `${event.type === "PullRequestReviewEvent" ? "评审" : "评论"}摘录 · ${event.commentBody}`;
+  const details = [event.title, event.tag, state, event.filePath, comment, event.pullRequestBody, event.releaseBody,
+    event.changeSummary, ...(event.commitSubjects ?? []), event.workflow && [event.workflow.name, event.workflow.status, event.workflow.conclusion].join(" · ")];
+  const full = redactOutbound(details.filter(Boolean).join("\n"), secrets);
+  const excerpt = full.slice(0, 800).replace(/[\uD800-\uDBFF]$/, "");
+  const intro = `### [${headline(event.repository, secrets)}] ${headlines[type]}`;
+  const omitted = full.length - excerpt.length;
+  const body = [intro, event.ref && `分支 \`${line(event.ref, secrets)}\``, external(excerpt, secrets),
+    omitted && `-# 省略 ${omitted} 个字符，${safe ? "点击「查看 GitHub」阅读原文。" : "请到仓库查看原文。"}`,
+    "仅作动态同步，无需在此卡片操作。"].filter(Boolean).join("\n");
+  const when = Date.parse(event.at ?? "");
+  const footer = `-# ${line(event.actor || "未知作者", secrets, 100)} · ${Number.isFinite(when) ? time(when / 1000) : "时间未知"}`;
+  return card(color, [safe ? { type: C.Section, components: [text(body)],
+    accessory: { type: C.Button, style: ButtonStyle.Link, url: safe, label: "查看 GitHub" } } : text(body), text(footer)], secrets);
+}
