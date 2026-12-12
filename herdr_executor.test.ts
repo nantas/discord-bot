@@ -722,12 +722,53 @@ test("external evidence is forwarded only to the owned live terminal of a steppe
   assert.equal(h.herdr.calls.length, callCount);
 });
 
+test("buildHerdrPiCommand preserves PATH for bare Pi with Node first", () => {
+  assert.deepEqual(buildHerdrPiCommand("pi", "/fixture/session.jsonl", "/opt/node/bin/node", {
+    homeDir: "/fixture/home", envPath: ":/custom/bin:/opt/node/bin:/fixture/home/.local/bin:/opt/homebrew/bin::/usr/bin:",
+  }), ["/usr/bin/env",
+    "PATH=/opt/node/bin:/fixture/home/.pi/agent/bin:/fixture/home/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/custom/bin:/usr/bin:/usr/local/bin:/bin:/usr/sbin:/sbin",
+    "pi", "--session", "/fixture/session.jsonl"]);
+});
+
+test("buildHerdrPiCommand prioritizes the absolute Pi directory and accepts an empty home", () => {
+  assert.deepEqual(buildHerdrPiCommand("/custom/pi/bin/pi", "/fixture/session.jsonl", "/usr/bin/node", {
+    homeDir: "", envPath: "/third-party/bin:/custom/pi/bin:/usr/bin",
+  }), ["/usr/bin/env", "PATH=/usr/bin:/custom/pi/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/third-party/bin:/usr/local/bin:/bin:/usr/sbin:/sbin",
+    "/custom/pi/bin/pi", "--session", "/fixture/session.jsonl"]);
+});
+
+test("buildHerdrPiCommand uses the process PATH and home directory by default", () => {
+  const previousPath = process.env.PATH;
+  process.env.PATH = "/fixture/inherited/bin";
+  try {
+    const command = buildHerdrPiCommand("pi", "/fixture/session.jsonl", "/opt/node/bin/node");
+    const dirs = command[1]!.slice("PATH=".length).split(":");
+    assert.equal(dirs[0], "/opt/node/bin");
+    assert.ok(dirs.includes("/fixture/inherited/bin"));
+    if (homedir()) {
+      assert.ok(dirs.includes(join(homedir(), ".pi", "agent", "bin")));
+      assert.ok(dirs.includes(join(homedir(), ".local", "bin")));
+    }
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+  }
+});
+
+test("step 2 continues an idle_warm lease on its live Pi terminal after status done", async context => {
+  const h = await harness(context);
+  const work = await completeFirstStep(h);
+  h.herdr.terminals.get(work.herdrAddress!)!.status = "done";
+  assert.deepEqual(await dispatch(h, "Implement the second change"), {
+    outcome: "sent", workId: leaseId, stepSeq: 2, address: work.herdrAddress, launched: false,
+  });
+  assert.equal(h.herdr.runs().length, 1);
+  assert.deepEqual(h.herdr.sent.map(({ address }) => address), [work.herdrAddress, work.herdrAddress]);
+  assert.equal(h.store.getWorkStep(leaseId, 2)?.deliveryState, "sent");
+});
+
 function assertPiCommand(args: string[], sessionPath: string) {
-  const dirs = [dirname(process.execPath), "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
-  const command = args.slice(args.indexOf("--") + 1);
-  assert.equal(command.length, 5);
-  assert.deepEqual(command.slice(0, 2), ["/usr/bin/env", `PATH=${[...new Set(dirs)].join(":")}`]);
-  assert.deepEqual(command.slice(3), ["--session", sessionPath]);
+  assert.deepEqual(args.slice(args.indexOf("--") + 1), buildHerdrPiCommand("pi", sessionPath));
 }
 
 test("step launch injects Node PATH and waits until the local Pi inventory reports idle", async context => {
@@ -740,8 +781,6 @@ test("step launch injects Node PATH and waits until the local Pi inventory repor
   };
   assert.equal((await dispatch(h)).outcome, "sent");
   assert.deepEqual(h.clock.sleeps, [100]);
-  assert.deepEqual(buildHerdrPiCommand("/fake/pi", "/fake/session.jsonl", "/usr/bin/node"),
-    ["/usr/bin/env", "PATH=/usr/bin:/usr/local/bin:/bin:/usr/sbin:/sbin", "/fake/pi", "--session", "/fake/session.jsonl"]);
   const work = h.store.getWork(leaseId)!;
   assertPiCommand(h.herdr.runs()[0]!, work.sessionPath!);
   const step = h.store.getWorkStep(leaseId, 1)!;

@@ -386,7 +386,9 @@ test("fleet inspection scopes live rows and exposes the stepped lease identity",
   assert.match(await f.runTool("inspect_fleet", { repo: repoB.repository }), /无权读取/);
   assert.deepEqual(f.calls.inventory, []);
   const view = JSON.parse(await f.runTool("inspect_fleet", { repo: repo.repository.toUpperCase() }, ops));
-  assert.deepEqual(view.works[0], { workId: "w_fleet", repo: repo.repository, channelId: "900", branchName: "durable/fixture",
+  assert.deepEqual(view.currentChannel, { channelId: "901", alias: "901", kind: "ops", role: "ops", repo: null });
+  assert.equal(view.currentChannelLeaseWorkId, null);
+  assert.deepEqual(view.works[0], { workId: "w_fleet", repo: repo.repository, channelId: "900", inCurrentChannel: false, branchName: "durable/fixture",
     status: "idle_warm", piSessionId: "pi_fixture", currentStepSeq: 3, consumedStepSeq: 2,
     idleSinceAt: f.store.getWork(work.workId)?.idleSinceAt, hibernatedAt: null, herdrAddress: "t1", objective: "Fix [REDACTED]", summary: null, errorReason: null });
   assert.equal(view.herdr.terminals[0].name, "bot-x");
@@ -396,6 +398,28 @@ test("fleet inspection scopes live rows and exposes the stepped lease identity",
   assert.match(await f.plane.command("works", "", actor), /热待命.*Step 3.*Pi pi_fixture/);
   f.store.transitionWork(work.workId, "hibernated");
   assert.match(await f.plane.command("works", "", actor), /已休眠.*Step 3.*Pi pi_fixture/);
+});
+
+test("fleet inspection distinguishes the topic channel lease from the primary channel lease", async context => {
+  const f = fixture(context);
+  const topic = { ...actor, channelId: "903" };
+  const primaryLease = f.store.createChannelLease({ workId: "w_primary", repo: repo.repository, channelId: actor.channelId, objective: "Primary work" });
+  const topicView = JSON.parse(await f.runTool("inspect_fleet", {}, topic));
+  assert.deepEqual(topicView.currentChannel, { channelId: topic.channelId, alias: "903", kind: "repo", role: "topic", repo: repo.repository });
+  assert.equal(topicView.currentChannelLeaseWorkId, null);
+  assert.deepEqual(topicView.works.map(({ workId, inCurrentChannel }: { workId: string; inCurrentChannel: boolean }) => [workId, inCurrentChannel]),
+    [[primaryLease.workId, false]]);
+
+  const dispatch = JSON.parse(await f.runTool("dispatch_work_step", { intent: "Topic work", new_lease: true }, topic));
+  assert.equal(dispatch.ok, true);
+  const afterDispatch = JSON.parse(await f.plane.inspect(topic));
+  assert.equal(afterDispatch.currentChannelLeaseWorkId, dispatch.workId);
+  assert.equal(afterDispatch.works.find((work: { workId: string }) => work.workId === dispatch.workId)?.inCurrentChannel, true);
+  assert.equal(afterDispatch.works.find((work: { workId: string }) => work.workId === primaryLease.workId)?.inCurrentChannel, false);
+
+  const unboundView = JSON.parse(await f.plane.inspect({ ...actor, channelId: "999" }));
+  assert.deepEqual(unboundView.currentChannel, { channelId: "999" });
+  assert.equal(unboundView.currentChannelLeaseWorkId, null);
 });
 
 test("repo-scoped tools, commands and gate buttons follow the repository approval group", async context => {

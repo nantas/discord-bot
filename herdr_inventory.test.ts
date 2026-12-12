@@ -76,7 +76,7 @@ test("parseLocalHerdrTerminal and getLocalHerdrTerminal parse single hc get resp
   assert.equal(await getLocalHerdrTerminal(async () => "broken", idleAddress), "unknown");
 });
 
-test("isPiIdleTerminal accepts only live idle pi (or unspecified-agent) terminals", () => {
+test("isPiIdleTerminal accepts only live idle or done pi (or unspecified-agent) terminals", () => {
   assert.equal(isPiIdleTerminal({ state: "live", status: "idle", agent: "pi" }), true);
   assert.equal(isPiIdleTerminal({ state: "live", status: "idle" }), true);
   assert.equal(isPiIdleTerminal({ state: "live", status: "idle", agent: "zsh" }), false);
@@ -84,6 +84,10 @@ test("isPiIdleTerminal accepts only live idle pi (or unspecified-agent) terminal
   assert.equal(isPiIdleTerminal({ state: "live", status: "working", agent: "pi" }), false);
   assert.equal(isPiIdleTerminal({ state: "finished", status: "idle", agent: "pi" }), false);
   assert.equal(isPiIdleTerminal({ state: "live", status: undefined, agent: "pi" }), false);
+  assert.equal(isPiIdleTerminal({ state: "live", status: "done", agent: "zsh" }), false);
+  assert.equal(isPiIdleTerminal({ state: "finished", status: "done", agent: "pi" }), false);
+  assert.equal(isPiIdleTerminal({ state: "live", status: "blocked", agent: "pi" }), false);
+  assert.equal(isPiIdleTerminal({ state: "live", status: "error", agent: "pi" }), false);
 
   const missingApp = parseLocalHerdrTerminal(JSON.stringify({ address: "t1", state: "live", status: { state: "idle" } }));
   assert.ok(missingApp !== "unknown");
@@ -112,6 +116,24 @@ test("hc ls string idle status accepts a pi agent or an omitted agent", () => {
   assert.ok(snapshot !== "unknown");
   assert.deepEqual(snapshot.terminals.map(terminal => terminal.agent), [undefined, "pi"]);
   assert.deepEqual(snapshot.terminals.map(isPiIdleTerminal), [true, true]);
+});
+
+test("hc ls flat done status accepts a pi agent or an omitted agent", () => {
+  const snapshot = parseLocalHerdrInventory(JSON.stringify({ terminals: [
+    { address: "t1", state: "live", status: "done", agent: "pi" },
+    { address: "t2", state: "live", status: "done" },
+  ] }));
+  assert.ok(snapshot !== "unknown");
+  assert.deepEqual(snapshot.terminals.map(isPiIdleTerminal), [true, true]);
+});
+
+test("hc get object done status accepts a live Pi terminal after its turn", async () => {
+  const terminal = await getLocalHerdrTerminal(async args => {
+    assert.deepEqual(args, ["get", idleAddress, "--json"]);
+    return JSON.stringify({ address: idleAddress, state: "live", status: { app: "pi", state: "done", msg: "Turn complete" } });
+  }, idleAddress);
+  assert.ok(terminal !== "unknown");
+  assert.equal(isPiIdleTerminal(terminal), true);
 });
 
 test("occupancy fails closed for incomplete inventories and unverifiable local CWDs", () => {

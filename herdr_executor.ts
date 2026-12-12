@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ControlStore, FrictionKind, GateOption, GateRecord, LeaseStatus, PendingResume, WorkRecord, WorkStepRecord } from "./control_store.ts";
@@ -274,8 +275,15 @@ function canonicalDirectory(path: string) {
 
 export { herdrTerminalName } from "./herdr_inventory.ts";
 
-export function buildHerdrPiCommand(piBin: string, sessionPath: string, execPath = process.execPath): string[] {
-  const path = [...new Set([dirname(execPath), "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(":");
+export function buildHerdrPiCommand(piBin: string, sessionPath: string, execPath = process.execPath,
+  options?: { envPath?: string; homeDir?: string }): string[] {
+  const homeDir = options?.homeDir ?? homedir();
+  const inheritedDirs = (options?.envPath ?? process.env.PATH ?? "").split(":").filter(Boolean);
+  const dirs = [dirname(execPath)];
+  if (piBin.includes("/")) dirs.push(dirname(piBin));
+  if (homeDir) dirs.push(join(homeDir, ".pi", "agent", "bin"), join(homeDir, ".local", "bin"));
+  dirs.push("/opt/homebrew/bin", "/opt/homebrew/sbin", ...inheritedDirs, "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin");
+  const path = [...new Set(dirs)].join(":");
   return ["/usr/bin/env", `PATH=${path}`, piBin, "--session", sessionPath];
 }
 
