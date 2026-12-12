@@ -440,7 +440,7 @@ test("vertical A: Discord tool authorization, Relay string work ID, gate and com
   assert.ok(confirmation.action === "reply" && confirmation.ephemeral && confirmation.message.kind === "text");
   assert.match(confirmation.message.content, /已通过.*记录已复核/);
   assert.equal(f.edits[0].messageId, gate.messageId);
-  assert.match(f.edits[0].message.previewText!, /已由 <@10001> 裁决：Approve（记录已复核）/);
+  assert.match(f.edits[0].message.previewText!, /<@10001> 已批准「Approve」.*说明「记录已复核」/s);
   const replay = f.plane.planInteraction({ ...source, kind: "button", customId });
   assert.equal(replay?.mode, "defer_update");
   const replayed = await replay.run();
@@ -619,7 +619,7 @@ test("vertical: an approved gate survives failed delivery and restart, keeps cus
   const [gate] = f.store.listOpenGates(work.workId);
   assert.deepEqual(gate?.options, options);
   const card = f.messages.find(message => message.buttons?.length);
-  assert.deepEqual(card?.buttons?.map(item => item.label), ["[批准] Ship the compatibility patch", "Hold for input", "[批准] Ship the alternative", "附说明裁决…"]);
+  assert.deepEqual(card?.buttons?.map(item => item.label), ["批准 · Ship the compatibility patch", "拒绝 · Hold for input", "批准 · Ship the alternative", "附说明裁决…"]);
   assert.match(await f.command("gate", `${gate!.gateId} reejct`), /选项无效/);
   assert.match(await f.command("gate", `${gate!.gateId} approve`), /选项无效/);
   assert.equal(f.store.getGate(gate!.gateId)?.status, "open");
@@ -1031,7 +1031,7 @@ test("vertical: authorized multi-channel buckets roll at 04:00 and cold-wake the
     }
   }
   assert.equal(f.edits[1].messageId, original);
-  assert.match(f.edits[1].message.previewText!, /已有后续步骤.*Initial damage rule/s);
+  assert.match(f.edits[1].message.previewText!, /已有更新步骤.*Initial damage rule/s);
   assert.doesNotMatch(JSON.stringify(f.edits[1].message), /"disabled":false/);
   const latest = f.store.getWork(workId)!;
   const handoff = f.plane.planInteraction({ ...source, messageId: latest.lastCardMessageId!, customId: f.messages.at(-1)!.buttons![1].custom_id });

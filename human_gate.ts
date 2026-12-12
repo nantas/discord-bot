@@ -433,7 +433,7 @@ export function humanGateChoiceButtons(request: HumanGateRequest) {
     return [{ optionId: "input", label: "输入回复", customId }];
   }
   if (payload.kind === "input" || payload.verbatimRequired.options.length === 0) return [];
-  return payload.verbatimRequired.options.map((option) => {
+  return payload.verbatimRequired.options.slice(0, 25).map((option) => {
     const customId = humanGateButtonId(payload.gateId, option.id);
     if (customId.length > 100) fail("human_gate_button_too_long");
     const label = utf16Prefix(option.label.replace(/\s+/g, " ").trim(), 80) || option.id;
@@ -501,7 +501,8 @@ export function parseHumanGateButton(id: string): { gateId: string; optionId: st
 
 export function renderHumanGatePayload({ request, webPort }: Pick<PreparedHumanGate, "request" | "webPort">) {
   const prepared = renderHumanGate(request, webPort);
-  return renderHumanGateV2Card({ ...prepared, buttons: humanGateChoiceButtons(request),
+  const buttons = humanGateChoiceButtons(request);
+  return renderHumanGateV2Card({ ...prepared, buttons, omittedChoices: Math.max(0, request.payload.verbatimRequired.options.length - buttons.length),
     omitted: prepared.overflow ? prepared.fullText.length - prepared.textBlocks[1].length + 1 : 0 });
 }
 

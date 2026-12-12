@@ -206,7 +206,7 @@ test("operator commands are deterministic redacted tables, and every command nee
   }
   assert.equal(f.reloads(), 0, "an unauthorized /reload never touches the policy");
   f.store.createWork({ workId: "w_abc123", repo: repo.repository, channelId: "900", objective: `Fix login ${secret}`, requesterId: approver });
-  assert.equal(await f.plane.command("status", "", actor), "控制面：运行正常 · 仓库 1 个\n活跃工作 1 · 待确认 0 · 未决效应 0 · 累计摩擦 7");
+  assert.equal(await f.plane.command("status", "", actor), "控制面：运行正常 · 仓库 1 个\n活跃租约 1 · 待确认事项 0 · 待核查操作 0 · 累计摩擦 7 条");
   assert.equal(await f.plane.command("works", "", actor), "• `w_abc123` [owner/project] 运行中 · Fix login [REDACTED]");
   assert.equal(await f.plane.command("gates", "", actor), "没有待确认事项。");
   assert.equal(await f.plane.command("frictions", "", actor), "没有记录到摩擦。");
@@ -253,9 +253,11 @@ test("the dashboard shows global counts but its private shortcuts and detail vie
   }
   const dashboard = cardResult(await execute(f.plane.planInteraction(slash("status")), "defer_reply", false));
   assert.equal(controls(dashboard).color, 0x22C55E);
-  assert.match(dashboard.previewText!, /dist `bbbbbbb` · PID 432 · 运行时 v3/);
-  assert.match(dashboard.previewText!, /运行\*\* 1 .*阻塞中\*\* 1.*待命\*\* 1 .*休眠\*\* 1/s);
-  assert.match(dashboard.previewText!, /开放门禁\*\* 4 .*待核查效应\*\* 3 .*累计摩擦\*\* 7.*2 个仓库 · 策略加载 <t:1767225600:R>/s);
+  assert.match(dashboard.previewText!, /`dist` `bbbbbbb` · PID 432 · 运行时 v3/);
+  assert.match(dashboard.previewText!, /运行中\*\* 1 .*阻塞工作\*\* 1.*热待命\*\* 1 .*已休眠\*\* 1/s);
+  assert.match(dashboard.previewText!, /待确认事项\*\* 4 .*待核查操作\*\* 3 .*累计摩擦\*\* 7 条.*2 个仓库 · 策略加载 <t:1767225600:R>/s);
+  assert.match(dashboard.previewText!, /4 项待确认事项、1 项阻塞工作、3 项待核查操作/);
+  assert.doesNotMatch(dashboard.previewText!, /无需操作/);
   assert.doesNotMatch(dashboard.previewText!, /private|visible|token|\{"/);
   f.health.ready = false;
   const refresh = cardResult(await execute(f.plane.planInteraction(click("cpv:status:current:0")), "defer_update"), "update");
@@ -304,11 +306,33 @@ test("works, gates and frictions paginate after visibility filtering, with read-
   const work = click("cpv:item:works:w_0");
   const gate = click(`cpv:item:gates:${gateId}`);
   assert.match(cardResult(await execute(f.plane.planInteraction(work), "defer_reply")).previewText!, /已停止.*visible0 \[REDACTED\]/s);
-  assert.match(cardResult(await execute(f.plane.planInteraction(gate), "defer_reply")).previewText!, /1=approve.*2=reject.*evidence \[REDACTED\]/s);
+  const preview = cardResult(await execute(f.plane.planInteraction(gate), "defer_reply"));
+  assert.match(preview.previewText!, /等待确认.*请回到原确认卡点击按钮裁决.*裁决前工作暂停。\n1\. 批准 · approve\n2\. 拒绝 · reject\nevidence \[REDACTED\]/s);
+  assert.ok(preview.previewText!.includes(`/gate ${gateId} <序号> [说明]`));
+  assert.equal(controls(preview).buttons.length, 0);
   const pending = [work, gate].map(input => f.plane.planInteraction(input));
   f.state.repos.delete(repo.repository);
   for (const plan of pending) privateNotice(await execute(plan, "defer_reply"), /无权/);
   privateNotice(await execute(f.plane.planInteraction(select("cpv:works:filter:0", "search")), "defer_update"), /失效/);
+});
+
+test("private list copy distinguishes decisions, history and blocked work with concrete next actions", async context => {
+  const f = fixture(context);
+  const work = f.store.createWork({ workId: "w_example", repo: repo.repository, channelId: actor.channelId, objective: "Verify" });
+  f.store.transitionWork(work.workId, "blocked");
+  const gate = f.store.openGate({ ...work, title: "是否继续", payload: "核实结果", kind: "approval", options: ["approve", "reject"] });
+  const active = cardResult(await execute(f.plane.planInteraction(slash("works")), "defer_reply"));
+  assert.match(active.previewText!, /工作租约 · 活跃租约（共 1 条）.*`owner\/project` · `w_example`.*等待确认，请运行 `\/gates` 查看并处理。裁决前工作暂停。/s);
+  const pending = cardResult(await execute(f.plane.planInteraction(slash("gates")), "defer_reply"));
+  assert.match(pending.previewText!, /点击对应的「详情」查看裁决方式。裁决前，相关工作暂停。.*是否继续.*方案 1 · 批准 · approve\n方案 2 · 拒绝 · reject\n核实结果/s);
+  assert.doesNotMatch(pending.previewText!, /1=|选项：|g_[a-f0-9]{32}/);
+  await f.plane.decideGate(gate.gateId, "2", "已暂停。", actor.userId, actor.channelId);
+  const detail = cardResult(await execute(f.plane.planInteraction(click(`cpv:item:gates:${gate.gateId}`)), "defer_reply"));
+  assert.match(detail.previewText!, /已拒绝「reject」.*说明「已暂停」/s);
+  assert.equal(controls(detail).buttons.length, 0);
+  const history = cardResult(await execute(f.plane.planInteraction(slash("frictions")), "defer_reply"));
+  assert.match(history.previewText!, /确认被拒绝 · `w_example` · <t:1767225600:R>.*是否继续.*原确认卡.*`\/works`/s);
+  assert.doesNotMatch(history.previewText!, /gate_rejected|确认被拒绝：/);
 });
 
 test("bucket days count actual turns and search page tokens are bounded, expiring and scoped to user, tenant and channel", async context => {
@@ -358,14 +382,18 @@ test("blank and list slash repos share the operator projection and never reload 
   assert.equal(rows.length, 10);
   assert.equal(rows[0].missing, true);
   assert.ok(!JSON.stringify(rows).includes(dirname(f.registryPath)));
-  for (const args of ["", "  ", "list"]) {
+  for (const args of ["", "  ", "list", "list all", "  list\tmore "]) {
     const first = cardResult(await execute(f.plane.planInteraction(slash("repos", args)), "defer_reply"));
     assert.match(first.previewText!, /共 10 条.*第 1 \/ 2 页/s);
     const last = cardResult(await execute(f.plane.planInteraction(click(controls(first).buttons[1].custom_id)), "defer_update"), "update");
-    assert.match(last.previewText!, /第 2 \/ 2 页.*widget-9/s);
+    assert.match(last.previewText!, /第 2 \/ 2 页.*`widget-9`.*目录异常.*`\/repos update`.*`\/repos disable`/s);
   }
   assert.equal(f.reloads(), 0);
-  assert.equal(f.plane.planInteraction(slash("repos", "disable widget-1")), undefined);
+  for (const sub of ["disable", "enable", "remove", "add", "update", "unknown"]) {
+    const result = await execute(f.plane.planInteraction(slash("repos", `${sub} widget-1`)), "defer_reply");
+    assert.ok(result.action === "reply" && result.ephemeral && result.message.kind === "text");
+    if (sub === "disable") assert.match(result.message.content, /策略已重载/);
+  }
 });
 
 test("/repos manages the registry through repo_registry.ts and reloads the live policy", async context => {
@@ -409,6 +437,9 @@ test("/repos scopes a repository approver's read and rejects every registry muta
   const unchanged = JSON.stringify(registry);
   writeFileSync(f.registryPath, unchanged, { mode: 0o600 });
   assert.deepEqual(projectRepoListRows(f.policy, repoAActor), [{ id: "repo-a", repository: repoA.repository }]);
+  const privateList = cardResult(await execute(f.plane.planInteraction(slash("repos", "list extra", repoAActor)), "defer_reply"));
+  assert.match(privateList.previewText!, /`repo-a` · `owner\/project`/);
+  assert.doesNotMatch(privateList.previewText!, /owner\/other|disabled|skipped/);
   assert.deepEqual(projectRepoListRows(f.policy, { ...actor, channelId: "unbound" }), []);
   assert.equal(projectRepoListRows(f.policy, actor).find(row => row.id === "repo-a")?.inPolicy, true);
   assert.equal(await f.plane.command("repos", "list", repoAActor), "• repo-a owner/project");
@@ -478,10 +509,10 @@ test("the legacy gate loop posts a redacted card, journals it and resumes the wo
   await f.plane.presentGate({ gate, work });
   const card = f.calls.sends[0]!;
   assert.equal(f.store.getGate(gate.gateId)!.messageId, "m1");
-  assert.match(card.content, /^### 需要确认 · Deploy \[REDACTED\]\?'\n-# 工作 `w_gate` · 门禁 `g_[a-f0-9]{32}` · 校验 `[a-f0-9]{16}`\n\{"question":"Ship it\?","options":\["Ship now","Hold","key=\[REDACTED\]"\]\}\n/);
-  assert.match(card.content, /1\. Ship now\n2\. Hold\n3\. key=\[REDACTED\]\n请选择一项，或回复 `\/gate g_[a-f0-9]{32} <序号\|选项> \[说明\]`。裁决前工作暂停。$/);
+  assert.match(card.content, /^### 等待确认 · Deploy \[REDACTED\]\?'\n请点击下方按钮选择方案，裁决前工作暂停。\n1\. 拒绝 · Ship now\n2\. 拒绝 · Hold\n3\. 拒绝 · key=\[REDACTED\]\n/);
+  assert.match(card.content, /\{"question":"Ship it\?","options":\["Ship now","Hold","key=\[REDACTED\]"\]\}\n-# 工作 `w_gate` · 确认编号 `g_[a-f0-9]{32}` · 校验 `[a-f0-9]{16}`\n-# 也可回复 `\/gate g_[a-f0-9]{32} <序号> \[说明\]`。$/);
   const options = card.options as { nonce: string };
-  assert.deepEqual(card.buttons?.map(button => [button.label, button.custom_id]), [["Ship now", `cpg:d:${gate.gateId}:0`], ["Hold", `cpg:d:${gate.gateId}:1`], ["key=[REDACTED]", `cpg:d:${gate.gateId}:2`], ["附说明裁决…", `cpg:m:${gate.gateId}`]]);
+  assert.deepEqual(card.buttons?.map(button => [button.label, button.custom_id]), [["拒绝 · Ship now", `cpg:d:${gate.gateId}:0`], ["拒绝 · Hold", `cpg:d:${gate.gateId}:1`], ["拒绝 · key=[REDACTED]", `cpg:d:${gate.gateId}:2`], ["附说明裁决…", `cpg:m:${gate.gateId}`]]);
   assert.match(options.nonce, /^[a-f0-9]{24}$/);
   const [opened] = f.store.listHandoffEventsAfter("900");
   assert.equal(opened?.kind, "gate_opened");
@@ -494,7 +525,7 @@ test("the legacy gate loop posts a redacted card, journals it and resumes the wo
   assert.equal(await f.plane.command("gate", `${gate.gateId} 9`, actor), "选项无效。可用：1=Ship now / 2=Hold / 3=key=[REDACTED]");
   assert.equal(await f.plane.command("gate", `${gate.gateId} 2 hold ${secret} please`, actor), `确认 \`${gate.gateId}\` 已拒绝：Hold（hold [REDACTED] please）`);
   assert.equal(f.calls.edits[0].messageId, "m1");
-  assert.match(f.calls.edits[0].message.previewText!, /已由 <@42> 裁决：Hold（hold \[REDACTED\] please）/);
+  assert.match(f.calls.edits[0].message.previewText!, /<@42> 已拒绝「Hold」.*说明「hold \[REDACTED\] please」/s);
   // The worker's objective keeps the verbatim title; the decision note is redacted before it leaves.
   assert.equal(f.calls.executor[0], `resume w_gate 确认 ${gate.gateId}「Deploy [REDACTED]?'」已被拒绝。决定：Hold。说明：hold [REDACTED] please。`);
   assert.equal(f.store.listFrictions({ kind: "gate_rejected" }).length, 1);
@@ -534,12 +565,22 @@ test("gate interactions share a single decision, including modal replay, conflic
   assert.equal(stored.decisionNote, "等待复核 [REDACTED]");
   assert.equal(f.calls.edits[0].messageId, stored.messageId);
   const edited = f.calls.edits[0].message;
-  assert.match(edited.previewText!, /-# 已由 <@42> 裁决：暂停（等待复核 \[REDACTED\]） · <t:\d+:R>/);
+  assert.match(edited.previewText!, /^### <@42> 已拒绝「暂停」.*说明「等待复核 \[REDACTED\]」.*校验 `[a-f0-9]{16}` · <t:\d+:R>$/s);
   assert.equal(controls(edited).color, 0xEF4444);
   assert.ok(controls(edited).buttons.every(b => b.disabled));
   f.faults.discord = false;
   privateNotice(await execute(f.plane.planInteraction(click(note.custom_id)), "defer_reply"), /已被处理/);
+  assert.equal(f.calls.edits.length, 2, "the obsolete modal button also repairs a failed card edit");
+  assert.deepEqual(f.calls.edits[1], f.calls.edits[0]);
   privateNotice(await execute(f.plane.planInteraction(click(approve.custom_id)), "defer_update"), /已被处理/);
+  assert.equal(f.calls.edits.length, 3, "a conflicting click repairs a previously failed edit");
+  assert.deepEqual(f.calls.edits[2], f.calls.edits[0]);
+  f.state.repos.set(repoA.repository, repoA);
+  privateNotice(await execute(f.plane.planInteraction(click(reject.custom_id, repoAActor)), "defer_update"), /已被处理/);
+  assert.deepEqual(f.calls.edits[3], f.calls.edits[0], "a different authorized approver restores the original decision and actor");
+  privateNotice(await execute(f.plane.planInteraction(click(reject.custom_id)), "defer_update"), /无权/);
+  assert.equal(f.calls.edits.length, 4, "a revoked approver cannot repair the card");
+  f.state.repos.set(repo.repository, repo);
   const replay = cardResult(await execute(f.plane.planInteraction(click(`cpg:${gate.gateId}:1`)), "defer_update"), "update");
   assert.deepEqual(replay, edited);
   assert.deepEqual(f.store.getGate(gate.gateId), stored);
@@ -572,7 +613,7 @@ test("decision races and late modal submissions respect live gate and channel au
   const [approved, conflict] = await Promise.all([execute(f.plane.planInteraction(choice), "defer_update"), execute(f.plane.planInteraction(submit), "defer_reply")]);
   const resolved = cardResult(approved, "update");
   assert.equal(controls(resolved).color, 0x22C55E);
-  assert.match(resolved.previewText!, /已由 <@42> 裁决：approve/);
+  assert.match(resolved.previewText!, /<@42> 已批准「approve」/);
   assert.ok(controls(resolved).buttons.every(b => b.disabled));
   privateNotice(conflict, /已被处理/);
   assert.equal(f.calls.executor.length, 1);
@@ -589,7 +630,7 @@ test("legacy work updates post directly and journal the redacted outcome", async
   const work = f.store.createWork({ workId: "w_done", repo: repo.repository, channelId: "900", objective: "ship" });
   f.store.transitionWork(work.workId, "done", { summary: `Done. token=${secret}` });
   await f.plane.onWorkUpdate({ workId: work.workId, status: "done", summary: `Done. token=${secret}`, reason: null });
-  assert.equal(f.calls.sends[0]!.content, "### [owner/project] 已完成\n无需操作。\n-# 工作 `w_done`\nDone. token=[REDACTED]");
+  assert.equal(f.calls.sends[0]!.content, "### [owner/project] 已完成\n工作租约已结束，无需操作。\nDone. token=[REDACTED]\n-# 工作 `w_done`");
   assert.deepEqual(f.calls.memory, []);
   const handoffs = f.store.listHandoffEventsAfter("900");
   assert.equal(handoffs[0]?.kind, "step_completed");
@@ -647,6 +688,67 @@ test("a merged PR of the Bot's own repository by an authorized GitHub approver r
   assert.deepEqual(f.calls.memory, []);
 });
 
+test("a missing receipt on the newest step cannot re-enable an older card on hibernation", async context => {
+  const f = fixture(context);
+  const workId = "w_missing_card";
+  f.store.createWork({ workId, repo: repo.repository, channelId: actor.channelId, objective: "start" });
+  for (const stepSeq of [1, 2]) {
+    const summary = `result ${stepSeq}`;
+    f.store.createWorkStep({ workId, intent: "step", contextPath: "context", receiptPath: "receipt" });
+    f.store.settleWorkStep({ workId, stepSeq, outcomeStatus: "completed", summary });
+    f.store.transitionWork(workId, "idle_warm", { summary });
+    f.faults.discord = stepSeq === 2;
+    await f.plane.onWorkUpdate({ workId, stepSeq, status: "idle_warm", summary, reason: null });
+  }
+  f.faults.discord = false;
+  f.store.transitionWork(workId, "hibernated");
+  await f.plane.onWorkUpdate({ workId, stepSeq: 2, status: "hibernated", silent: true, summary: "result 2", reason: null });
+  assert.equal(f.calls.sends.length, 1);
+  const old = f.calls.edits.at(-1)!;
+  assert.equal(old.messageId, "m1");
+  assert.ok(controls(old.message).buttons.every(b => b.disabled));
+  assert.match(old.message.previewText!, /仅供查看.*result 1/s);
+  assert.doesNotMatch(old.message.previewText!, /已休眠|result 2/);
+});
+
+test("a committed card close repairs stale controls after lost authorization unless the tenant changed", async context => {
+  for (const changeTenant of [false, true]) {
+    const f = fixture(context);
+    const channelId = "903", workId = "w_race";
+    f.store.createWork({ workId, channelId, repo: repo.repository, objective: "test" });
+    f.store.transitionWork(workId, "idle_warm", { currentStepSeq: 1, consumedStepSeq: 1 });
+    f.store.setWorkCardRef(workId, "m1", 1);
+    const executor = f.plane["deps"].executor;
+    const stop = executor.stop.bind(executor);
+    executor.stop = async (...args) => {
+      const committed = await stop(...args);
+      if (changeTenant) f.state.topicRepo = repoB.repository;
+      else f.state.approverGroup = "other";
+      return committed;
+    };
+    privateNotice(await execute(f.plane.planInteraction(click("cpw:close:w_race:1", { ...actor, channelId })), "defer_update"), /权限|失效/);
+    assert.equal(f.store.getWork(workId)?.status, "done");
+    assert.equal(f.calls.edits.length, changeTenant ? 0 : 1);
+    if (!changeTenant) {
+      assert.equal(f.calls.edits[0].messageId, "m1");
+      assert.match(f.calls.edits[0].message.previewText!, /已完成/);
+      assert.ok(controls(f.calls.edits[0].message).buttons.every(b => b.disabled));
+    }
+  }
+});
+
+test("legacy work indexes and empty objectives keep the rest of the list and detail accessible", async context => {
+  const f = fixture(context);
+  const work = f.store.createWork({ workId: "w_old", channelId: actor.channelId, repo: repo.repository, objective: "" });
+  f.store.db.prepare("UPDATE works SET work_id = ? WHERE work_id = ?").run("owner/repo:123", work.workId);
+  f.store.createWork({ workId: "w_empty", channelId: actor.channelId, repo: repo.repository, objective: "" });
+  const list = cardResult(await execute(f.plane.planInteraction(slash("works", "all")), "defer_reply"));
+  assert.match(list.previewText!, /共 2 条/);
+  assert.match(list.previewText!, /owner\/repo:123/);
+  const detail = cardResult(await execute(f.plane.planInteraction(click("cpv:item:works:w_empty")), "defer_reply"));
+  assert.match(detail.previewText!, /（无内容）/);
+});
+
 test("step cards preserve long receipts across silent sleep, supersession and one-click closure", async context => {
   const f = fixture(context);
   const topic = { ...actor, channelId: "903" };
@@ -665,7 +767,7 @@ test("step cards preserve long receipts across silent sleep, supersession and on
   assert.equal(f.calls.sends.length + f.calls.edits.length, 0);
   await complete("a".repeat(1601) + secret);
   const first = f.calls.sends[0].card!;
-  assert.match(first.previewText!, /分支 durable\/widget/);
+  assert.match(first.previewText!, /分支 `durable\/widget`/);
   assert.equal(first.files![0].name, "step-1-summary.md");
   assert.match(first.files![0].data.toString(), /\[REDACTED\]\n产物\n- docs\/step-1.md/);
   assert.equal(f.store.getWork(workId)?.lastCardMessageId, "m1");
@@ -692,7 +794,7 @@ test("step cards preserve long receipts across silent sleep, supersession and on
   assert.equal(f.store.getWork(workId)?.lastCardMessageId, "m2");
   assert.equal(f.calls.edits[1].messageId, "m1");
   assert.deepEqual(f.calls.edits[1].message.files, first.files);
-  assert.match(f.calls.edits[1].message.previewText!, /已有后续步骤/);
+  assert.match(f.calls.edits[1].message.previewText!, /已有更新步骤.*最新步骤卡/);
   assert.ok(controls(f.calls.edits[1].message).buttons.every(b => b.disabled));
   privateNotice(await execute(f.plane.planInteraction(close), "defer_update"), /失效/);
   const current = click(controls(f.calls.sends[1].card!).buttons[0].custom_id, topic, "m2");
@@ -819,7 +921,7 @@ test("repo-scoped tools, commands and gate buttons follow the repository approva
   const work = f.store.createWork({ workId: "w_denied", repo: repo.repository, channelId: actor.channelId, objective: "Review" });
   const gate = f.store.openGate({ workId: work.workId, channelId: "900", kind: "approval", title: "Review", payload: "fixture" });
   f.state.approverGroup = "other";
-  assert.match(await f.plane.command("status", "", actor), /活跃工作/);
+  assert.match(await f.plane.command("status", "", actor), /活跃租约/);
   assert.match(await f.plane.command("stop", work.workId, actor), /无权操作/);
   assert.match(await f.plane.command("gate", `${gate.gateId} 1`, actor), /无权决定/);
   assert.match((await f.plane.onButton({ customId: f.plane.gateButtonId(gate.gateId, 0), userId: approver, channelId: "900" }))!, /无权决定/);
@@ -982,7 +1084,7 @@ test("stepped result and gate cards keep their complete redacted details without
   await f.plane.onWorkUpdate(event);
   const [card, replay] = f.calls.sends;
   assert.equal(card?.channelId, "903");
-  assert.equal(card?.content, "### [owner/project] 第 1 步 · 热待命\n可继续派发，空闲 20 分钟后休眠。\n-# 工作 `w_stepped`\nFirst line\nSecond line [REDACTED]\n产物\n－ docs/receipt.md\n－ note [REDACTED]");
+  assert.equal(card?.content, "### [owner/project] 第 1 步 · 热待命\n可继续派发任务，空闲 20 分钟后自动休眠。不再继续时，点「关闭并回收」结束租约并清理干净的工作树，或点「移交人工」保留现场。\nFirst line\nSecond line [REDACTED]\n产物\n- `docs/receipt.md`\n- `note [REDACTED]`\n-# 工作 `w_stepped`");
   assert.match((card!.options as { nonce: string }).nonce, /^[a-f0-9]{24}$/);
   assert.deepEqual(replay, card);
   assert.deepEqual(f.store.listHandoffEventsAfter("903").map(item => item.kind), ["step_completed"]);
@@ -1293,13 +1395,13 @@ test("structured gate decisions are visible in card text, truncated buttons and 
   const gate = f.store.openGate({ ...parsed.gate, workId: work.workId, channelId: work.channelId });
   await f.plane.presentGate({ gate, work });
   const message = f.calls.sends[0]!;
-  const optionsLine = `选项：1=[批准] Keep monitoring / 2=[拒绝] ${longLabel}`;
-  assert.ok(message.content.includes(`1. [批准] Keep monitoring\n2. [拒绝] ${longLabel}`), message.content);
+  const optionsLine = `1. 批准 · Keep monitoring\n2. 拒绝 · ${longLabel}`;
+  assert.ok(message.content.includes(optionsLine), message.content);
   assert.ok((await f.plane.command("gates", "", actor)).includes(optionsLine));
   const buttons = message.buttons!;
-  assert.equal(buttons[0]?.label, "[批准] Keep monitoring");
+  assert.equal(buttons[0]?.label, "批准 · Keep monitoring");
   assert.equal(buttons[1]?.label?.length, 34);
-  assert.equal(buttons[1]?.label, `[拒绝] ${longLabel}`.slice(0, 33) + "…");
+  assert.equal(buttons[1]?.label, `拒绝 · ${longLabel}`.slice(0, 33) + "…");
 });
 
 test("a failed worker delivery retries, and permanent skips are never journaled as delivered", async context => {

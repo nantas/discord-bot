@@ -234,7 +234,7 @@ test("preview is ephemeral and redacted, and confirmation validates its format, 
   assertValidV2Message(card.calls[1][1] as RenderedV2Message);
   assert.ok(!rendered.includes(current) && !rendered.includes(target));
   assert.equal(f.state.readPending(id)?.targetSha, target);
-  for (const expected of ["`aaaaaaa`", "`bbbbbbb`", "待更新 12 条提交", "最近 10 条", "typecheck 开启", "确认部署", "取消", "REDACTED", "-# 确认有效期至 <t:800:R>"]) {
+  for (const expected of ["`aaaaaaa`", "`bbbbbbb`", "待更新 12 条提交", "最近 10 条", "重启前 `typecheck` 已开启", "确认部署", "取消", "REDACTED", "-# 确认将于 <t:800:R> 过期"]) {
     assert.ok(rendered.includes(expected), expected);
   }
   assert.doesNotMatch(rendered, new RegExp(token));
@@ -384,8 +384,8 @@ test("a success record missing its deployed SHA is isolated and blocks another d
   const restarted = createSelfDeploy({ ...f.options, signal: restart.signal, onError })!;
   await restarted.monitor.scan();
   assert.equal(f.sent.length, 1);
-  assert.match(f.sent[0].text, /部署成功 · `bbbbbbb`\nPID 11 → 12/);
-  assert.ok(f.sent[0].text.endsWith(`-# self-deploy:${goodId}`));
+  assert.match(f.sent[0].text, /部署成功\n健康核验通过，服务已切换至 `bbbbbbb`，无需操作。\n-# PID 11 → 12/);
+  assert.ok(f.sent[0].text.endsWith(` · 发布编号 self-deploy:${goodId}`));
   assert.equal(f.state.readJob(goodId)?.notified, true);
   assert.equal(diagnostics.length, 1);
   assert.match(diagnostics[0], new RegExp(`任务 ${id}$`));
@@ -740,7 +740,7 @@ test("a deployment receipt replaces unverified diagnostic text and keeps its rec
     redactSecrets: text => text.replaceAll("synthetic-private-detail", "[REDACTED]") });
   await monitor.scan();
   assert.equal(f.sent.length, 1);
-  assert.equal(f.sent[0].text, `### 部署失败 · \`bbbbbbb\`\n请检查 LaunchAgent 与本机日志。\n-# self-deploy:${id}`);
+  assert.equal(f.sent[0].text, `### 部署失败 · \`bbbbbbb\`\n请检查 LaunchAgent 与本机日志。\n-# 发布编号 self-deploy:${id}`);
   assert.equal(f.state.readJob(id)?.notified, true);
 });
 

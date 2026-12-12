@@ -9,7 +9,7 @@ import { ControlPlane, type ControlPlaneDeps } from "./control_plane.ts";
 import { ControlStore } from "./control_store.ts";
 import { assertValidModal, assertValidV2Message, renderDeployReceiptCard, renderWorkGateModal,
   renderWorkStepCard, type InteractionPlan, type RenderedModal, type RenderedV2Message } from "./discord_cards.ts";
-import { createDiscordPort, listenDiscord, slashCommands, type ControlInteraction } from "./discord_port.ts";
+import { createDiscordPort, listenDiscord, slashCommands, type ControlInteraction, type DeployInteractions } from "./discord_port.ts";
 import { PolicyProvider, type ChannelTriggerMode } from "./policy_provider.ts";
 
 const guildId = "100";
@@ -20,7 +20,7 @@ const unboundChannel = "302";
 const owner = "400";
 const operator = "401";
 
-async function fixture(context: TestContext, planInteraction?: (input: ControlInteraction) => InteractionPlan | undefined) {
+async function fixture(context: TestContext, planInteraction?: (input: ControlInteraction) => InteractionPlan | undefined, deploy?: DeployInteractions) {
   const dir = mkdtempSync(join(tmpdir(), "discord-ingress-"));
   const instancePath = join(dir, "instance.json");
   const workflowPath = join(dir, "workflow.json");
@@ -46,6 +46,8 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
       owners: { discordUserIds: [owner], githubUserIds: [owner] },
       operators: { discordUserIds: [operator], githubUserIds: [operator] },
     },
+    ...(deploy && { selfDeploy: { repoPath: dir, operatorGroup: "operators", allowedChannelAliases: ["project"],
+      launchAgentLabel: "com.example.bot", helperLabel: "com.example.helper" } }),
     discord: { guildId, channelIds: { project: repoChannel, ops: opsChannel, unbound: unboundChannel },
       opsChannels: { ops: { operatorGroup: "operators" } }, secretRef: "env:FAKE_DISCORD" },
     relay: { baseUrl: "https://relay.example.test/", consumerId: "synthetic", secretRef: "env:FAKE_RELAY" },
@@ -71,7 +73,10 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
       chats.set(channelId, channelChats);
       return "回答";
     }, async syncBucketHandoffs() { return 0; }, async askTriage() { return null; }, async close() {} }),
-    executor: { async stop(workId, disposition) {
+    executor: { async resume(workId) {
+      store.setPendingResume(workId, null);
+      return { outcome: "sent", workId, address: "t1", launched: false };
+    }, async stop(workId, disposition) {
       stops.push({ workId, disposition });
       await beforeStop?.();
       return { outcome: "committed_terminal", work: store.transitionWork(workId, disposition).work, herdr: "absent", worktree: null };
@@ -79,7 +84,7 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
       release: { mode: "checkout", sha: null }, runtimeVersion: 3, frictionsCount: 0 }),
   });
   const wait = listenDiscord(client as unknown as Parameters<typeof listenDiscord>[0], {
-    guildId, shutdown, policy, controlPlane: { planInteraction,
+    guildId, shutdown, policy, deploy, controlPlane: { planInteraction,
       handleMessage: controlPlane.handleMessage.bind(controlPlane), command: controlPlane.command.bind(controlPlane),
       async onButton(button) { calls.push(button.customId); return "确认回执"; },
     }, onError: error => errors.push(error),
@@ -106,7 +111,7 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
     },
   });
   const invalidate = () => write(workflowPath, { ...workflow, discordChannels: [{ alias: "project", role: "topic" }] });
-  return { client, policy, store, calls, chats, stops, answers, errors, wait, message, interaction, setMode, invalidate,
+  return { client, policy, store, controlPlane, calls, chats, stops, answers, errors, wait, message, interaction, setMode, invalidate,
     onStop: (callback: typeof beforeStop) => { beforeStop = callback; },
     rebind: () => write(workflowPath, { ...workflow, repository: "owner/rebound", discordChannel: "project" }) };
 }
@@ -268,6 +273,68 @@ function emitInteraction(client: EventEmitter, kind: ControlInteraction["kind"],
   });
   return events;
 }
+
+test("deployment operator admission is independent of repository write access", async context => {
+  const routed: string[] = [];
+  const guards: (() => boolean)[] = [];
+  const f = await fixture(context, undefined, {
+    async slash(i, current) { routed.push(i.commandName); guards.push(current); },
+    async button(i, current) { routed.push(i.customId); guards.push(current); },
+  });
+  const group = f.policy.current().selfDeploy!.operatorGroup;
+  assert.equal(f.policy.isDiscordApprover(operator, group), true);
+  assert.equal(f.policy.isAuthorizedInChannel(operator, repoChannel), false);
+  const ids = ["deploy", `hg:${"a".repeat(64)}:confirm`, "self-deploy:confirm:123456789abc"];
+  for (const id of ids) {
+    const event = { inGuild: () => true, guildId, channelId: repoChannel, user: { id: operator, bot: false }, commandName: id, customId: id,
+      isChatInputCommand: () => id === "deploy", isButton: () => id !== "deploy", reply: async () => routed.push("denied") };
+    f.client.emit(Events.InteractionCreate, event);
+    f.client.emit(Events.InteractionCreate, { ...event, channelId: unboundChannel });
+  }
+  await f.wait();
+  assert.deepEqual(routed, ids);
+  assert.ok(guards.every(current => current()));
+  f.rebind();
+  assert.ok((await f.policy.reload()).ok);
+  assert.ok(guards.every(current => !current()));
+  assert.deepEqual(f.errors, []);
+});
+
+test("registry lists with trailing arguments and mutation results are deferred privately by the live plan", async context => {
+  const f = await fixture(context, input => f.controlPlane.planInteraction(input));
+  const replies: unknown[] = [];
+  const deferrals: unknown[] = [];
+  for (const value of ["list all", "disable widget"]) {
+    f.client.emit(Events.InteractionCreate, { inGuild: () => true, guildId, channelId: repoChannel, user: { id: owner },
+      isChatInputCommand: () => true, isButton: () => false, commandName: "repos", options: { data: [{ name: "args", value }] },
+      deferReply: async (payload: object) => { deferrals.push(payload); }, editReply: async (payload: object) => { replies.push(payload); } });
+    await f.wait();
+  }
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(deferrals, [{ flags: MessageFlags.Ephemeral }, { flags: MessageFlags.Ephemeral }]);
+  assertValidV2Message(replies[0] as RenderedV2Message);
+  assert.match(JSON.stringify(replies[0]), /仓库 · 注册表/);
+  assert.match(JSON.stringify(replies[1]), /无权修改仓库注册表/);
+});
+
+test("legacy gate decision clears controls and replies as text without sending V2 on a legacy message", async context => {
+  const f = await fixture(context, input => f.controlPlane.planInteraction(input));
+  const work = f.store.createWork({ workId: "w_legacy", repo: "owner/project", channelId: repoChannel, objective: "test" });
+  const pending = f.store.openGate({ ...work, messageId: "123", kind: "approval", title: "继续检查", payload: "已完成复核" });
+  const edits: unknown[] = [];
+  f.client.emit(Events.InteractionCreate, { inGuild: () => true, guildId, channelId: repoChannel, user: { id: owner },
+    customId: `cpg:${pending.gateId}:0`, isChatInputCommand: () => false, isButton: () => true, message: { id: "123", flags: { has: () => false } },
+    deferUpdate: async () => {}, editReply: async (payload: object) => {
+      if ("flags" in payload) throw Object.assign(new Error("legacy"), { code: 50035 });
+      edits.push(payload);
+    } });
+  await f.wait();
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.store.getGate(pending.gateId)?.status, "approved");
+  const content = (edits[0] as { content: string }).content;
+  assert.match(content, /^### <@400> 已批准「approve」.*已完成复核/s);
+  assert.deepEqual(edits, [{ content, components: [], allowedMentions: { parse: [], repliedUser: false } }]);
+});
 
 test("interaction plans acknowledge immediately, defer without IsComponentsV2, and submit Label fields", async context => {
   const inputs: ControlInteraction[] = [];

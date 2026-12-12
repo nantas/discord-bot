@@ -69,6 +69,20 @@ test("pending options keep their order and reversing them changes the hash", () 
   assert.notEqual(flipped.request.payload.payloadHash, prepared.request.payload.payloadHash);
 });
 
+test("more than 25 choices preserve the full signed attachment but fit the button budget", () => {
+  const options = Array.from({ length: 36 }, (_, index) => ({ id: `item${index}`, label: `选择 ${index}` }));
+  const prepared = prepareHumanGate(input({ options, prompt: "文".repeat(3500), botProcessable: { background: "摘要", rationale: null } }));
+  const message = renderHumanGatePayload(prepared);
+  assertValidV2Message(message);
+  assert.deepEqual(buttonIds(message), options.slice(0, 25).map(option => `hg:${gateId}:${option.id}`));
+  assert.match(message.previewText!, /另有 11 个选项未显示按钮/);
+  assert.match(message.previewText!, /-# 确认编号 `[a-f0-9]{64}` · 校验 `[a-f0-9]{64}`/);
+  assert.match(message.previewText!, /background: 摘要/);
+  assert.equal(message.files?.[0].data.toString(), prepared.fullText);
+  assert.match(prepared.fullText, /item35 选择 35/);
+  assert.equal(validateHumanGateReply(prepared.request, reply(prepared, { optionId: "item35" }), ["42"], { attachment: message.files![0].data }).optionId, "item35");
+});
+
 test("maximum-length choice ID fits the Discord custom ID and round-trips", () => {
   const optionId = "a123456789".repeat(3) + "_-";
   const prepared = prepareHumanGate(input({ options: [{ id: optionId, label: "Keep" }] }));

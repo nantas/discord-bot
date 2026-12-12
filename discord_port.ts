@@ -132,6 +132,18 @@ async function executePlan(interaction: DiscordInteraction, plan: InteractionPla
   }
   if (textOnV2 || privateFollowUp || (plan.mode === "defer_update" && result.action === "reply")) {
     await interaction.followUp({ ...payload, flags: ("flags" in payload ? payload.flags : 0) | (ephemeral ? MessageFlags.Ephemeral : 0) });
+  } else if (plan.mode === "defer_update" && result.action === "update" && message.kind === "v2" && "message" in interaction) {
+    // A legacy card has content that Discord won't accept alongside V2 components.
+    const legacy = () => !interaction.message?.flags?.has(MessageFlags.IsComponentsV2);
+    const clearLegacy = () => interaction.editReply({ content: splitDiscordReply(message.previewText || "操作已完成。")[0], components: [], allowedMentions });
+    if (legacy()) await clearLegacy();
+    else {
+      try { await interaction.editReply(payload); }
+      catch (error) {
+        if ((error as { code?: number })?.code !== 50035 || !legacy() || !stillCurrent()) throw error;
+        await clearLegacy();
+      }
+    }
   } else await interaction.editReply(payload);
   for (const content of rest) {
     if (!stillCurrent()) break;
@@ -173,23 +185,27 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
     const tenant = channelBindingTenant(deps.policy.resolveChannelBinding(channelId));
     if (tenant === undefined) return;
     const userId = interaction.user.id;
-    const stillCurrent = () => !deps.shutdown.signal.aborted && channelBindingTenant(deps.policy.resolveChannelBinding(channelId)) === tenant
-      && deps.policy.isAuthorizedInChannel(userId, channelId);
+    const sameTenant = () => !deps.shutdown.signal.aborted && channelBindingTenant(deps.policy.resolveChannelBinding(channelId)) === tenant;
+    const stillCurrent = () => sameTenant() && deps.policy.isAuthorizedInChannel(userId, channelId);
     const failed = () => deps.onError(new Error("discord_interaction_failed"));
     const route = async () => {
       if (!interaction.isChatInputCommand() && !interaction.isButton() && !interaction.isStringSelectMenu() && !interaction.isModalSubmit()) return;
       const deny = (content: string) => interaction.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions });
-      if (!stillCurrent() || interaction.user.bot) return deny("该账号无权使用控制面。");
+      if (interaction.user.bot || !sameTenant()) return deny("该账号无权使用控制面。");
+      // Deployment has its own live operator group and channel allowlist.
+      if (interaction.isChatInputCommand() && interaction.commandName === deployCommand.name) {
+        return deps.deploy ? deps.deploy.slash(interaction, sameTenant) : deny("此实例未启用部署命令。");
+      }
+      if (interaction.isButton() && /^(self-deploy|hg):/.test(interaction.customId)) return deps.deploy?.button(interaction, sameTenant);
+      if (!stillCurrent()) return deny("该账号无权使用控制面。");
       const actor = { channelId, userId, stillCurrent };
       let input: ControlInteraction;
       if (interaction.isChatInputCommand()) {
-        if (interaction.commandName === deployCommand.name) return deps.deploy ? deps.deploy.slash(interaction, stillCurrent) : deny("此实例未启用部署命令。");
         if (!names.has(interaction.commandName)) return;
         const args = interaction.options.data.flatMap(option => option.value === undefined ? [] : [String(option.value)]).join(" ");
         input = { ...actor, kind: "slash", name: interaction.commandName, args };
       } else {
         const customId = interaction.customId;
-        if (interaction.isButton() && /^(self-deploy|hg):/.test(customId)) return deps.deploy?.button(interaction, stillCurrent);
         if (!/^(cpg|cpw|cpv):/.test(customId)) return;
         const action = decodeCustomId(customId);
         if (!action) return deny("此操作无效，请重新查询。");

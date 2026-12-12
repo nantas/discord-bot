@@ -68,10 +68,13 @@ test("V2 GitHub notices distinguish confirmed merges, closures, releases, review
   const cases: [Partial<GitHubEvent>, number, RegExp][] = [
     [{ type: "PullRequestEvent", action: "opened" }, 0x3B82F6, /PR #12 已提交/],
     [{ type: "PullRequestEvent", action: "closed", merged: true }, 0x8B5CF6, /PR #12 已合并/],
-    [{ type: "PullRequestEvent", action: "closed", merged: false }, 0x64748B, /PR #12 已关闭/],
+    [{ type: "PullRequestEvent", action: "closed", merged: false }, 0x64748B, /PR #12 已关闭（未合并）/],
     [{ type: "IssuesEvent", action: "closed" }, 0x64748B, /议题 #12 已关闭/],
     [{ type: "ReleaseEvent", action: "published", tag: "v0.1" }, 0x22C55E, /发布新版本.*v0\.1/s],
-    [{ type: "PullRequestReviewEvent", action: "submitted", reviewState: "APPROVED" }, 0x3B82F6, /收到评审.*APPROVED/s],
+    [{ type: "PullRequestReviewEvent", action: "submitted", reviewState: "APPROVED" }, 0x3B82F6, /收到评审.*已批准/s],
+    [{ type: "PullRequestReviewEvent", reviewState: "changes_requested" }, 0x3B82F6, /收到评审.*要求修改/s],
+    [{ type: "PullRequestReviewEvent", reviewState: "COMMENTED" }, 0x3B82F6, /收到评审.*仅评论/s],
+    [{ type: "PullRequestReviewEvent", reviewState: "DISMISSED" }, 0x3B82F6, /收到评审.*已撤销/s],
     [{ type: "IssueCommentEvent", action: "created", commentBody: "body" }, 0x3B82F6, /新评论.*body/s],
     [{ type: "PushEvent", ref: "main", commitSubjects: ["subject"] }, 0x3B82F6, /推送.*main.*subject/s],
     [{}, 0x3B82F6, /议题 #12 已创建/],
@@ -86,7 +89,7 @@ test("V2 GitHub notices distinguish confirmed merges, closures, releases, review
     assert.equal(section.type, ComponentType.Section);
     assert.deepEqual(section.accessory, { type: ComponentType.Button, style: ButtonStyle.Link, label: "查看 GitHub", url: base.url });
     assert.match(section.components[0].content, expected);
-    assert.match(message.previewText!, /-# external-contributor · <t:123:R>$/);
+    assert.match(message.previewText!, /仅作动态同步，无需在此卡片操作。\n-# external-contributor · <t:123:R>$/);
   }
 });
 

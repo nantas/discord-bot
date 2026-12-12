@@ -56,6 +56,9 @@ const workLabels: Record<WorkRecord["status"], string> = { running: "运行中",
 // A legacy string can approve only if the entire label is a recognized affirmation.
 const affirmativeLabels = new Set(["approve", "approved", "yes", "confirm", "allow", "proceed", "deploy", "merge", "ok", "accept", "go ahead",
   "是", "同意", "批准", "通过", "确认", "确认部署"]);
+const frictionLabels = new Map(Object.entries({ manual_correction: "需人工修正", forced_handoff: "已移交人工", work_timeout: "工作超时",
+  herdr_dead: "工作终端已退出", gate_rejected: "确认被拒绝", unknown_effect: "待核查操作", watchdog_alert: "巡检告警",
+  relay_stalled: "事件同步停滞", worker_failed: "执行失败" }));
 const eventConsumer = "github-events";
 const deployTtlSeconds = 5 * 60;
 
@@ -504,10 +507,10 @@ export class ControlPlane {
       visible(item.repo ?? (item.workId ? this.store.getWork(item.workId)?.repo : undefined))).slice(0, limit);
   }
 
-  private gateDetails(gate: GateRecord, preview = false) {
+  private gateDetails(gate: GateRecord) {
     if (gate.kind === "self_deploy") return "请在部署确认卡查看详情。";
-    const payload = preview ? oneLine(gate.redactedPayload, 200) : gate.redactedPayload;
-    return `选项：${listOptions(gateOptions(gate))}\n  ${payload}`;
+    const choices = gateOptions(gate).map((option, index) => `${index + 1}. ${optionDecision(option) === "approved" ? "批准" : "拒绝"} · ${optionLabel(option)}`);
+    return [...choices, oneLine(gate.redactedPayload, 200)].join("\n");
   }
 
   private async runCommand(name: string, args: string, actor: Actor, stillAuthorized: () => boolean): Promise<string> {
@@ -518,11 +521,11 @@ export class ControlPlane {
         const health = this.statusView();
         const active = health.running + health.blocked + health.idleWarm + health.hibernated;
         return this.out([`控制面：${health.ok && health.ready && health.release.mode !== "invalid" ? "运行正常" : "请核对服务与部署日志"} · 仓库 ${health.repos} 个`,
-          `活跃工作 ${active} · 待确认 ${health.openGates} · 未决效应 ${health.pendingEffects} · 累计摩擦 ${health.frictions}`].join("\n"));
+          `活跃租约 ${active} · 待确认事项 ${health.openGates} · 待核查操作 ${health.pendingEffects} · 累计摩擦 ${health.frictions} 条`].join("\n"));
       }
       case "works": {
         const works = this.visibleWorks(actor, head === "all");
-        if (!works.length) return this.out("当前没有活跃工作。用 `/works all` 查看最近记录。");
+        if (!works.length) return this.out("当前没有活跃租约。用 `/works all` 查看最近记录。");
         return this.out(works.map(work => `• \`${work.workId}\` [${work.repo}] ${workLabels[work.status]} · ${oneLine(work.objective, 100)}` +
           (work.currentStepSeq ? ` · Step ${work.currentStepSeq}（已结算 ${work.consumedStepSeq}）` : "") +
           (work.piSessionId ? ` · Pi ${work.piSessionId}` : "") +
@@ -531,7 +534,7 @@ export class ControlPlane {
       case "gates": {
         const gates = this.visibleGates(actor);
         if (!gates.length) return this.out("没有待确认事项。");
-        return this.out(gates.map(gate => `• \`${gate.gateId}\` 工作 ${gate.workId} · ${oneLine(gate.title, 120)}\n  ${this.gateDetails(gate, true)}`).join("\n"));
+        return this.out(gates.map(gate => `• ${oneLine(gate.title, 120)} · 工作 \`${gate.workId}\` · 确认编号 \`${gate.gateId}\`\n${this.gateDetails(gate)}`).join("\n"));
       }
       case "frictions": {
         const frictions = this.visibleFrictions(actor, 10);
@@ -643,7 +646,11 @@ export class ControlPlane {
       const { name } = input;
       const args = input.args.trim();
       if (name === "status") return defer("public", () => ({ action: "reply", message: renderStatusCard(this.statusView(), this.secrets()) }));
-      if (!Object.hasOwn(listScopes, name) || (name === "repos" && args && args !== "list")) return undefined;
+      if (!Object.hasOwn(listScopes, name)) return undefined;
+      const [head] = args.split(/\s+/);
+      if (name === "repos" && head && head !== "list") {
+        return defer("private", async () => this.notice(await this.command(name, args, input) || stale));
+      }
       const view = name as keyof typeof listScopes;
       return defer("private", () => {
         if (tenant === undefined) return this.notice(stale);
@@ -658,15 +665,24 @@ export class ControlPlane {
       const gate = this.store.getGate(action.gateId);
       const reason = this.gateDenial(gate, input);
       if (reason || !gate) return defer("private", () => this.notice(reason ?? invalid));
-      const expired = gate.status === "expired" || (gate.expiresAt && Date.parse(gate.expiresAt) <= (this.deps.now ?? Date.now)());
-      if (expired || gate.status !== "open") return defer("private", () => this.notice(expired ? "该确认已过期。" : "该确认已被处理。"));
       const view = this.gateView(gate);
+      if (view.closedReason || gate.status !== "open") return defer("private", async () => {
+        if (view.resolved && !this.gateDenial(gate, input)) await this.syncGateCard(gate, input.messageId);
+        return this.notice(view.closedReason === "expired" ? "该确认已过期。" : "该确认已被处理。");
+      });
       if (!view.options.length) return defer("private", () => this.notice("此确认没有可选项。"));
       return { mode: "modal", modal: renderWorkGateModal(view, this.secrets()) };
     }
     if (action?.kind === "decision" && input.kind === "button") return defer("update", async () => {
       const result = await this.resolveWorkGate(action.gateId, String(action.index + 1), "", input, current);
-      if (!result.gate || !current()) return this.notice(result.text || stale);
+      if (!result.gate || !current()) {
+        // A prior decision can be durable even if the original message edit failed.
+        const saved = this.store.getGate(action.gateId);
+        if (saved && (saved.status === "approved" || saved.status === "rejected") && current() && !this.gateDenial(saved, input)) {
+          await this.syncGateCard(saved, input.messageId);
+        }
+        return this.notice(result.text || stale);
+      }
       return { action: "update", message: renderWorkGateCard(this.gateView(result.gate), this.secrets()) };
     });
     if (action?.kind === "submit" && input.kind === "submit") return defer("private", async () => {
@@ -720,25 +736,31 @@ export class ControlPlane {
       case "works": {
         if (scope !== "active" && scope !== "all") return this.notice(invalid);
         const works = this.visibleWorks(actor, scope === "all");
-        return result(renderWorksListCard(pageOf(works, work => ({ id: work.workId, title: `${work.repo} · ${work.workId} · ${workLabels[work.status]}`,
-          detail: work.summary || work.objective }), [{ label: "活跃租约", value: "active" }, { label: "最近 30 条", value: "all" }]), secrets));
+        return result(renderWorksListCard(pageOf(works, work => ({ id: work.workId, title: workLabels[work.status], identifiers: [work.repo, work.workId],
+          hint: work.status === "blocked" ? "blocked" : undefined, detail: work.summary || work.objective }),
+          [{ label: "活跃租约", value: "active" }, { label: "最近 30 条", value: "all" }]), secrets));
       }
       case "gates": {
         if (scope !== "open") return this.notice(invalid);
-        return result(renderGatesListCard(pageOf(this.visibleGates(actor), gate => ({ id: gate.gateId, title: `${gate.workId} · ${gate.title}`,
-          detail: `${gate.gateId} · ${this.gateDetails(gate, true)}` })), secrets));
+        return result(renderGatesListCard(pageOf(this.visibleGates(actor), gate => ({ id: gate.gateId, title: gate.title,
+          identifiers: [gate.workId], choices: gate.kind === "self_deploy" ? undefined : this.gateView(gate).options,
+          detail: gate.kind === "self_deploy" ? "请在部署确认卡查看详情。" : gate.redactedPayload })), secrets));
       }
       case "frictions": {
         if (scope !== "recent") return this.notice(invalid);
         const rows = this.visibleFrictions(actor, 30);
-        return result(renderFrictionsListCard(pageOf(rows, row => ({ title: `${row.createdAt.slice(0, 16).replace("T", " ")} UTC · ${row.kind} · ${row.workId ?? row.repo ?? "控制面"}`, detail: row.summary })), secrets));
+        return result(renderFrictionsListCard(pageOf(rows, row => ({ title: frictionLabels.get(row.kind) ?? "工作异常",
+          identifiers: [row.workId ?? row.repo ?? "控制面"], unix: Date.parse(row.createdAt) / 1000,
+          hint: row.kind === "gate_rejected" ? "rejected" : undefined,
+          detail: row.kind === "gate_rejected" ? row.summary.replace(/^确认被拒绝[：:]\s*/, "") : row.summary })), secrets));
       }
       case "repos": {
         if (scope !== "list") return this.notice(invalid);
         let rows: RepoListRow[];
         try { rows = projectRepoListRows(this.deps.policy, actor); }
         catch { return this.notice("暂时无法读取仓库注册表。"); }
-        return result(renderReposListCard(pageOf(rows, repoEntry), secrets));
+        return result(renderReposListCard(pageOf(rows, row => ({ title: "", identifiers: row.repository ? [row.id, row.repository] : [row.id],
+          hint: row.missing ? "missing" : undefined, detail: row.missing ? undefined : repoEntry(row).detail })), secrets));
       }
       case "buckets": {
         const { channelId, userId } = actor;
@@ -767,10 +789,13 @@ export class ControlPlane {
     const gate = view === "gates" ? this.store.getGate(id) : undefined;
     const work = this.store.getWork(gate?.workId ?? id);
     if (!work || !visible(work.repo) || (view !== "works" && !gate)) return this.notice("记录不存在或该账号无权查看。");
-    const title = gate ? `${gate.title} · ${gate.gateId}` : `${work.repo} · ${work.workId} · ${workLabels[work.status]}`;
-    const body = gate ? [`工作 ${work.workId}`, this.gateDetails(gate)]
-      : [work.objective, work.branchName && `分支 ${work.branchName}`, work.currentStepSeq && `第 ${work.currentStepSeq} 步`, work.summary, work.errorReason];
-    return { action: "reply", ephemeral: true, message: renderDetailCard(title, body.filter(Boolean).join("\n"), this.secrets()) };
+    if (gate) {
+      if (gate.kind === "self_deploy") return this.notice("请在部署确认卡查看详情。");
+      return { action: "reply", ephemeral: true, message: renderWorkGateCard({ ...this.gateView(gate), readOnly: true }, this.secrets()) };
+    }
+    const body = [work.objective, work.currentStepSeq && `第 ${work.currentStepSeq} 步`, work.summary, work.errorReason];
+    return { action: "reply", ephemeral: true, message: renderDetailCard(`${work.repo} · ${workLabels[work.status]}`,
+      body.filter(Boolean).join("\n"), this.secrets(), work) };
   }
 
   // ----- HumanGate loop -----
@@ -778,11 +803,13 @@ export class ControlPlane {
   gateButtonId(gateId: string, index: number) { return encodeCustomId({ kind: "decision", gateId, index }); }
 
   private gateView(gate: GateRecord): WorkGateView {
+    const expired = gate.status === "expired" || (gate.status === "open" && gate.expiresAt && Date.parse(gate.expiresAt) <= (this.deps.now ?? Date.now)());
     const resolved = (gate.status === "approved" || gate.status === "rejected") && gate.decidedAt && gate.decidedBy
       ? { decision: gate.status, userId: gate.decidedBy, option: gate.decisionOption ?? (gate.status === "approved" ? "批准" : "拒绝"),
         note: gate.decisionNote, unix: Date.parse(gate.decidedAt) / 1000 } : undefined;
     return { gateId: gate.gateId, workId: gate.workId, title: gate.title, payload: gate.redactedPayload, payloadHash: gate.payloadHash, resolved,
-      options: gateOptions(gate).map(option => ({ label: formatGateOptionDisplay(option), decision: optionDecision(option) })) };
+      closedReason: gate.status === "superseded" ? "superseded" : expired ? "expired" : undefined,
+      options: gateOptions(gate).map(option => ({ label: optionLabel(option), decision: optionDecision(option) })) };
   }
 
   private gateDenial(gate: GateRecord | undefined, { channelId, userId }: Actor) {
@@ -815,15 +842,16 @@ export class ControlPlane {
     return this.decideGate(action.gateId, String(action.index + 1), "", button.userId, button.channelId);
   }
 
+  private syncGateCard(gate: GateRecord, messageId: string) {
+    return this.safe(() => this.deps.discord.edit(gate.channelId, messageId, renderWorkGateCard(this.gateView(gate), this.secrets())), undefined);
+  }
+
   async decideGate(gateId: string, option: string, note: string, userId: string, channelId: string, current = () => true): Promise<string> {
     const tenant = this.channelTenant(channelId);
     const stillAuthorized = () => current() && tenant !== undefined && this.isChannelBoundTo(channelId, tenant)
       && this.deps.policy.isAuthorizedInChannel(userId, channelId);
     const { gate, text } = await this.resolveWorkGate(gateId, option, note, { channelId, userId }, stillAuthorized);
-    if (gate?.messageId && stillAuthorized()) {
-      const messageId = gate.messageId;
-      await this.safe(() => this.deps.discord.edit(channelId, messageId, renderWorkGateCard(this.gateView(gate), this.secrets())), undefined);
-    }
+    if (gate?.messageId && stillAuthorized()) await this.syncGateCard(gate, gate.messageId);
     return gate && !stillAuthorized() ? "" : text;
   }
 
@@ -890,8 +918,13 @@ export class ControlPlane {
     if (!latest()) return this.notice(stale);
     if (work.currentStepSeq === stepSeq && (work.status === "idle_warm" || work.status === "hibernated")) {
       const stopped = await this.deps.executor.stop(workId, disposition, { stepSeq, stillCurrent: latest });
-      if (stopped.outcome === "committed_terminal" && authorized()) {
-        return { action: "update", message: this.savedStepCard(stopped.work, disposition) };
+      if (stopped.outcome === "committed_terminal") {
+        const message = this.savedStepCard(stopped.work, disposition);
+        if (authorized()) return { action: "update", message };
+        if (this.isChannelBoundTo(channelId, work.repo)) {
+          await this.safe(() => this.deps.discord.edit(channelId, messageId, message), undefined);
+        }
+        return this.notice("频道绑定或操作权限已变更。");
       }
     }
     const settled = this.store.getWork(workId);
@@ -916,7 +949,11 @@ export class ControlPlane {
     if (!this.isChannelBoundTo(channelId, work.repo) || (lastCardStepSeq !== null && stepSeq < lastCardStepSeq)) return;
     const closed = status === "done" || status === "stopped" || status === "handed_off";
     if (event.silent || (previous && closed)) {
-      if (previous) await this.safe(() => this.deps.discord.edit(channelId, previous, this.savedStepCard(work, status)), undefined);
+      if (previous) {
+        const superseded = status === "hibernated" && lastCardStepSeq !== stepSeq;
+        await this.safe(() => this.deps.discord.edit(channelId, previous,
+          this.savedStepCard(work, superseded ? "idle_warm" : status, superseded)), undefined);
+      }
       return;
     }
     const card = renderWorkStepCard({ ...work, status, stepSeq, artifacts: event.artifacts,
