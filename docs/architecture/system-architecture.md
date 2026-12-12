@@ -31,7 +31,7 @@
 
 打开账本时幂等迁移，保留兼容游标与有效工作，依据外键依赖处理旧表并验证外键。EventBus inbox、对象快照、对账队列及安装级冷却也共用该库。[控制与执行协议](control-execution-protocol.md)
 
-`control-plane.sqlite3` 的 `BucketSyncDoc`（`kind = 'control-plane.bucket-sync'`）保存 `conversationId` 和 `syncedHandoffSeq`；`ChannelWatermarkDoc`（`kind = 'control-plane.channel-watermark'`）保存 `syncedHandoffSeq` 和 `activeBucketDate`，保证交接事件单调消费，并防止重试或升级时已关闭的旧桶抢占活跃桶。每次对话前按序拉取更高序号的 `handoff_events`，每条事件在独立事务中写入一条对话记录并同时推进水位线。崩溃后从已提交水位线续传，避免丢失与重复；业务账本不反向保存确认列。本地时间 `04:00` 切桶时，新桶继承前日脱敏摘要、未结租约和频道最新水位线。
+`control-plane.sqlite3` 的 `BucketSyncDoc`（`kind = 'control-plane.bucket-sync'`）保存 `conversationId` 和 `syncedHandoffSeq`，`ChannelWatermarkDoc`（`kind = 'control-plane.channel-watermark'`）保存 `syncedHandoffSeq`、`activeBucketDate` 和 `activeBucketRevision`，保证交接事件单调消费，并防止重试或升级时已关闭的旧桶抢占活跃桶。每次对话前按序拉取更高序号的 `handoff_events`，每条事件在独立事务中推进水位线，符合当前绑定范围的事件同时写入对话记录。崩溃后从已提交水位线续传，避免丢失与重复，业务账本不反向保存确认列。本地时间 `04:00` 切桶时，同一仓库绑定的新桶继承前日脱敏摘要、未结租约和频道最新水位线。仓库绑定变化时切换到独立对话桶，清空前桶链接和继承摘要，同日桶 ID 依次追加 `_r2`、`_r3` 等后缀。
 
 ## 阿里云 Webhook 收件箱
 
@@ -39,7 +39,7 @@
 
 ## GitHub 动态与工作反馈
 
-仓库级事件路由至该仓 `primary` 频道当前活跃桶。引用工作 ID 或匹配租约分支的事件回到原发起频道；旧桶关闭后的迟到事件写入 `handoff_events` 并路由至该频道当前活跃桶。需要工兵处理且租约可接收的评论按安全信封投递；普通通知及只读分流不启动 Herdr。投递失败按队列重试并以游标去重。
+仓库级事件路由至该仓 `primary` 频道当前活跃桶。引用工作 ID 或匹配租约分支的事件优先路由至仍绑定该仓的原发起频道，否则回退至该仓 `primary` 频道或全局 `ops` 频道，交接事件写入 `handoff_events`。需要工兵处理且租约可接收的评论按安全信封投递；普通通知及只读分流不启动 Herdr。投递失败按队列重试并以游标去重。
 
 出站文本、卡片、附件及入账摘要通过 `text_redact.ts` 的 `redactOutbound()` 脱敏。状态目录和对话 SQLite 使用私有权限。
 

@@ -12,11 +12,11 @@
 
 ## 自然日 `04:00` 分桶与水位线排查
 
-对话按本地时间 `04:00` 切桶，新桶继承前日脱敏摘要、未结租约和频道最新水位线。每频道至多一个活跃桶。
+对话按本地时间 `04:00` 切桶，同一仓库绑定的新桶继承前日脱敏摘要、未结租约和频道最新水位线。每频道至多一个活跃桶。频道改绑仓库或 `ops` 时切换到独立对话桶，同日新桶 ID 依次追加 `_r2`、`_r3` 等后缀。
 
 - `/buckets [关键词]` 列出频道历史桶；关键词检索优先使用 `bucket_turns` 的 FTS5 索引（进程内工具 `search_past_buckets`），命中不足时自动回退大小写不敏感的字面子串匹配（`instr`），支持中日韩文字及混合词；频道和仓库过滤在 `LIMIT` 前执行。
-- 交接事件按序追加到业务账本的 `handoff_events`；对话库 `control-plane.sqlite3` 每次对话前按序拉取更高序号事件，逐条事务写入并推进水位线，业务账本不反向保存确认列。
-- 水位线卡住或重复时，只读打开 `stateDir/control-plane.sqlite3`，检查 `documents` 表中 `kind = 'control-plane.bucket-sync'` 和 `kind = 'control-plane.channel-watermark'` 的 `syncedHandoffSeq` 及后者的 `activeBucketDate`，并与 `handoff_events` 最大序号对照；崩溃续传从已提交水位线开始，不应出现丢失或重复。诊断只读，不手工改库。
+- 交接事件按序追加到业务账本的 `handoff_events`；对话库 `control-plane.sqlite3` 每次对话前按序拉取更高序号事件，逐条在事务中推进水位线，并将符合当前绑定范围的事件写入对话；业务账本不反向保存确认列。
+- 水位线卡住或重复时，只读打开 `stateDir/control-plane.sqlite3`，检查 `documents` 表中 `kind = 'control-plane.bucket-sync'` 和 `kind = 'control-plane.channel-watermark'` 的 `syncedHandoffSeq` 及后者的 `activeBucketDate`、`activeBucketRevision`，并与 `handoff_events` 最大序号对照；崩溃续传从已提交水位线开始，不应出现丢失或重复。诊断只读，不手工改库。
 
 ## 可休眠分步编码租约运维
 
@@ -47,7 +47,7 @@ node cli.ts audit --state-dir "$state_dir" --json
 
 ## 迟到 GitHub 事件与零进程只读检视
 
-查询状态（`/status`、`/works`、`/gates`、`/frictions`）、查 Issue、对受信仓库基准分支的 Git 只读检视（`read_repo_at_ref`、`github_ask_tools`）以及普通事件分流均不创建工作树、不启动 Herdr 进程。旧桶关闭后的迟到 GitHub 事件写入 `handoff_events` 并路由至原频道当前活跃桶；引用工作 ID 或匹配租约分支的事件回到原发起频道。检视耗 CPU 或磁盘属正常，不代表产生了执行面资源；确认"零进程"以 `node cli.ts works --state-dir "$state_dir" --json` 中无新增运行中租约为准。
+查询状态（`/status`、`/works`、`/gates`、`/frictions`）、查 Issue、对受信仓库基准分支的 Git 只读检视（`read_repo_at_ref`、`github_ask_tools`）以及普通事件分流均不创建工作树、不启动 Herdr 进程。迟到 GitHub 事件写入 `handoff_events`；引用工作 ID 或匹配租约分支时优先路由至仍绑定该仓的原发起频道，否则回退至该仓 `primary` 频道或全局 `ops` 频道。检视耗 CPU 或磁盘属正常，不代表产生了执行面资源；确认"零进程"以 `node cli.ts works --state-dir "$state_dir" --json` 中无新增运行中租约为准。
 
 ## 验收证据
 

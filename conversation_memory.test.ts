@@ -219,6 +219,10 @@ test("GitHub triage has its own history and leaves pending operator handoff even
     assert.equal(await memory.askBucket(askInput), "Fixture response");
     assert.equal(await memory.askTriage(day1.channelId, "request-2", "检查后续事件", askInput.signal), "Fixture response");
     assert.deepEqual(data.history, [["分流此 GitHub 事件"], [observations[0], askInput.text], ["分流此 GitHub 事件", "检查后续事件"]]);
+    const baseId = `bkt_${day1.channelId}_${day1.bucketDate}`;
+    assert.equal(await memory.askTriage(day1.channelId, "bucket-triage", "Repo A triage", askInput.signal, baseId), "Fixture response");
+    assert.equal(await memory.askTriage(day1.channelId, "bucket-triage", "Ops triage", askInput.signal, `${baseId}_r2`), "Fixture response");
+    assert.deepEqual(data.history.slice(-2), [["Repo A triage"], ["Ops triage"]]);
   } finally {
     await memory.close();
   }
@@ -325,6 +329,87 @@ test("a legacy watermark without an active bucket date restores the fence from t
     assert.equal(data.history.at(-1)?.includes(observations[2]), true, "the active bucket model receives the event");
   } finally {
     await memory.close();
+  }
+});
+
+test("same-day rebinding separates conversations and advances past ineligible handoffs", async context => {
+  const data = fixture(context);
+  const channelId = day1.channelId;
+  const baseId = `bkt_${channelId}_${day1.bucketDate}`;
+  const first = { ...day1, bucketId: baseId, repo: "fixture/repo" };
+  const ops = { ...day1, bucketId: `${baseId}_r2`, repo: null };
+  const nextRepo = { ...day1, bucketId: `${baseId}_r3`, repo: "fixture/other" };
+  const cursors: number[] = [];
+  const openMemory = () => data.open({ readHandoffEvents(id, afterSeq) {
+    cursors.push(afterSeq);
+    return data.store.listHandoffEventsAfter(id, afterSeq, 2);
+  } });
+  const ask = (memory: Awaited<ReturnType<typeof openMemory>>, bucket: typeof first | typeof ops | typeof nextRepo, text: string) =>
+    memory.askBucket({ ...askInput, ...bucket, requestId: text, text });
+  const append = (kind: Parameters<ControlStore["appendHandoffEvent"]>[0]["kind"], repo: string | null, payload: unknown) =>
+    data.store.appendHandoffEvent({ channelId, kind, repo, payload });
+  const memory = await openMemory();
+  try {
+    data.appendFirst();
+    assert.equal(await memory.askBucket({ ...askInput, text: "Legacy repo A prompt", carryoverSummary: "Repo A summary" }), "Fixture response");
+    assert.equal(await ask(memory, first, "Repo A retry"), "Fixture response");
+    assert.ok(data.history.at(-1)?.includes("Legacy repo A prompt"), "explicit legacy bucket ID uses the existing conversation");
+
+    for (const kind of ["step_completed", "step_failed", "lease_closed", "gate_decided", "gate_opened"] as const) {
+      append(kind, first.repo, "Repo A lifecycle");
+    }
+    append("late_github_event", first.repo, { bucketId: first.bucketId, notice: "Repo A delivery" });
+    append("late_github_event", first.repo, "Unstructured legacy delivery");
+    append("late_github_event", first.repo, { bucketId: ops.bucketId, notice: "Ops delivery" });
+    append("gate_opened", first.repo, { deployGateId: "deploy-123" });
+    append("lease_closed", null, "Global handoff");
+    const lastSkipped = append("step_completed", first.repo, "Last ineligible event");
+    assert.equal(await memory.syncBucketHandoffs(ops), 3);
+    assert.equal(await ask(memory, ops, "Ops prompt"), "Fixture response");
+    assert.equal(cursors.at(-1), lastSkipped.handoffSeq);
+    assert.deepEqual(data.history.at(-1), [
+      `[控制面观察] 迟到的 GitHub 事件 · fixture/repo\n{"bucketId":"${ops.bucketId}","notice":"Ops delivery"}`,
+      '[控制面观察] 等待确认 · fixture/repo\n{"deployGateId":"deploy-123"}',
+      "[控制面观察] 租约已关闭\nGlobal handoff", "Ops prompt",
+    ]);
+    const global = append("lease_closed", null, "Current bucket only");
+    const reads = cursors.length;
+    assert.equal(await memory.syncBucketHandoffs(first), 0);
+    assert.equal(await ask(memory, first, "Old repo retry"), "Fixture response");
+    assert.equal(cursors.length, reads, "the stale revision does not poll the ledger");
+    assert.equal(await memory.syncBucketHandoffs(ops), 1);
+    assert.equal(cursors.at(-1), global.handoffSeq);
+  } finally {
+    await memory.close();
+  }
+
+  // Strip the revision from the checkpoint to exercise recovery from the persisted bucket keys.
+  {
+    using db = new DatabaseSync(data.statePath);
+    const result = db.prepare(`UPDATE document_revisions SET content = json_remove(content, '$.activeBucketRevision')
+      WHERE document_id IN (SELECT id FROM documents WHERE kind = 'control-plane.channel-watermark' AND key_value = ?)
+      AND json_extract(content, '$.activeBucketRevision') = 2`).run(channelId);
+    assert.equal(result.changes, 1);
+  }
+  append("lease_closed", null, "After restart");
+  const reopened = await openMemory();
+  try {
+    const reads = cursors.length;
+    assert.equal(await reopened.syncBucketHandoffs(first), 0);
+    assert.equal(cursors.length, reads);
+    assert.equal(await reopened.syncBucketHandoffs(ops), 1);
+    append("step_failed", first.repo, "Late Repo A handoff");
+    append("step_completed", nextRepo.repo, "Repo B handoff");
+    const before = append("lease_closed", null, "Global Repo B handoff");
+    assert.equal(await reopened.syncBucketHandoffs(nextRepo), 2);
+    assert.equal(await ask(reopened, nextRepo, "Repo B prompt"), "Fixture response");
+    assert.equal(cursors.at(-1), before.handoffSeq);
+    assert.deepEqual(data.history.at(-1), ["[控制面观察] 步骤完成 · fixture/other\nRepo B handoff",
+      "[控制面观察] 租约已关闭\nGlobal Repo B handoff", "Repo B prompt"]);
+    const prompts = userEntries(data.statePath).filter(row => ["Legacy repo A prompt", "Ops prompt", "Repo B prompt"].includes(String(row.content)));
+    assert.equal(new Set(prompts.map(row => row.conversationId)).size, 3);
+  } finally {
+    await reopened.close();
   }
 });
 
