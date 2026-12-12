@@ -1168,7 +1168,7 @@ export class ControlStore {
     if (filter.status !== undefined) { clauses.push("status = ?"); args.push(filter.status); }
     args.push(filter.limit ?? 100);
     const rows = this.db.prepare(`SELECT * FROM channel_buckets ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
-      ORDER BY bucket_date DESC, opened_at DESC, bucket_id DESC LIMIT ?`).all(...args) as Record<string, unknown>[];
+      ORDER BY bucket_date DESC, opened_at DESC, rowid DESC LIMIT ?`).all(...args) as Record<string, unknown>[];
     return rows.map(row => this.rowToBucket(row));
   }
 

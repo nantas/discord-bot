@@ -15,7 +15,7 @@
 对话按本地时间 `04:00` 切桶，同一仓库绑定的新桶继承前日脱敏摘要、未结租约和频道最新水位线。每频道至多一个活跃桶。频道改绑仓库或 `ops` 时切换到独立对话桶，同日新桶 ID 依次追加 `_r2`、`_r3` 等后缀。
 
 - `/buckets [关键词]` 列出频道历史桶；关键词检索优先使用 `bucket_turns` 的 FTS5 索引（进程内工具 `search_past_buckets`），命中不足时自动回退大小写不敏感的字面子串匹配（`instr`），支持中日韩文字及混合词；频道和仓库过滤在 `LIMIT` 前执行。
-- 交接事件按序追加到业务账本的 `handoff_events`；对话库 `control-plane.sqlite3` 每次对话前按序拉取更高序号事件，逐条在事务中推进水位线，并将符合当前绑定范围的事件写入对话；业务账本不反向保存确认列。
+- 交接事件按序追加到业务账本的 `handoff_events`；对话库 `control-plane.sqlite3` 每次对话前按序拉取更高序号事件，逐条在事务中推进水位线，并将符合当前绑定范围的事件写入对话；业务账本不反向保存确认列。因改绑而跳过的跨仓交接事件仍推进频道水位线，改绑回原仓时也不会补入对话，完整记录可在 `events.sqlite3` 的 `handoff_events` 表中查询。
 - 水位线卡住或重复时，只读打开 `stateDir/control-plane.sqlite3`，检查 `documents` 表中 `kind = 'control-plane.bucket-sync'` 和 `kind = 'control-plane.channel-watermark'` 的 `syncedHandoffSeq` 及后者的 `activeBucketDate`、`activeBucketRevision`，并与 `handoff_events` 最大序号对照；崩溃续传从已提交水位线开始，不应出现丢失或重复。诊断只读，不手工改库。
 
 ## 可休眠分步编码租约运维

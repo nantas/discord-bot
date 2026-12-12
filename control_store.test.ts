@@ -633,6 +633,20 @@ test("same-day rebinding archives each tenant and isolates bucket lineage", cont
   assert.equal(ops.prevBucketId, `${first.bucketId}_r2`);
 });
 
+test("bucket list breaks equal timestamps by insertion order across double-digit revisions", context => {
+  const root = mkdtempSync(join(tmpdir(), "control-store-bucket-order-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const control = new ControlStore(root, { now: () => Date.parse("2026-06-03T05:00:00Z") });
+  context.after(() => control.close());
+  const channelId = "ch-many-rebinds";
+  const bucketDate = "2026-06-03";
+  for (let index = 0; index < 10; index++) {
+    control.ensureActiveBucket({ channelId, bucketDate, repo: index % 2 ? null : "fixture/repo" });
+  }
+  assert.deepEqual(control.listChannelBuckets({ channelId, limit: 2 }).map(bucket => bucket.bucketId),
+    [`bkt_${channelId}_${bucketDate}_r10`, `bkt_${channelId}_${bucketDate}_r9`]);
+});
+
 test("channel lease lookup helpers cross buckets and prioritize unsettled branches", context => {
   const { control } = store(context);
   const first = control.ensureActiveBucket({ channelId: "c", repo: "owner/repo", bucketDate: "2026-01-01" }).bucket;

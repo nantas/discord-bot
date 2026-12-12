@@ -31,10 +31,14 @@ function fixture(context: TestContext) {
   const store = new ControlStore(stateDir, { knownSecrets: () => [secret], now: () => clock });
   context.after(() => store.close());
   const registryPath = join(stateDir, "repo_registry.json");
-  const state = { reloads: 0, approverGroup: "ops", allowCrossRepoRead: false, repos: new Map([[repo.repository, repo as (typeof repo | typeof self)]]) };
+  const state = { reloads: 0, approverGroup: "ops", allowCrossRepoRead: false, primaryBound: true, topicRepo: repo.repository as string | null,
+    repos: new Map([[repo.repository, repo as (typeof repo | typeof self)]]) };
   const current = () => ({ loadedAt: "2026-01-01T00:00:00.000Z", registryPath, repos: state.repos, excludedAuthors: ["self-bot"],
     trustedRoots: [stateDir], discord: { channelIds: { main: "900" } }, selfDeploy: { repoPath: "/example/bot", operatorGroup: "ops" }, knownSecrets: [secret],
-    channels: new Map(["900", "901", "902", "903"].map(id => [id, resolveChannelBinding(id)!])),
+    channels: new Map(["900", "901", "902", "903"].flatMap(id => {
+      const binding = resolveChannelBinding(id);
+      return binding ? [[id, binding] as const] : [];
+    })),
     approverGroups: new Map([["ops", { discordUserIds: [approver], githubUserIds: ["7"] }]]) });
   const groups = new Map([[repoAActor.userId, repoA.approverGroup], [repoBActor.userId, repoB.approverGroup]]);
   const isDiscordApprover = (userId: string, group?: string) => {
@@ -43,9 +47,9 @@ function fixture(context: TestContext) {
   };
   const resolveChannelBinding = (channelId: string): ChannelBindingPolicy | undefined => {
     const common = { channelId, alias: channelId, triggerMode: "all_authorized" as const, dailyCutoffHourLocal: 4 };
-    if (channelId === "901") return { ...common, kind: "ops", operatorGroup: "ops" };
-    if (!["900", "902", "903"].includes(channelId)) return undefined;
-    const repository = channelId === "902" ? repoB.repository : repo.repository;
+    if (channelId === "901" || (channelId === "903" && state.topicRepo === null)) return { ...common, kind: "ops", operatorGroup: "ops" };
+    if (!["900", "902", "903"].includes(channelId) || (channelId === "900" && !state.primaryBound)) return undefined;
+    const repository = channelId === "902" ? repoB.repository : channelId === "903" ? state.topicRepo! : repo.repository;
     return { ...common, kind: "repo", repo: repository, role: channelId === "903" ? "topic" : "primary", allowCrossRepoRead: state.allowCrossRepoRead,
       approverGroup: state.repos.get(repository)?.approverGroup ?? "none" };
   };
@@ -736,6 +740,7 @@ for (const scenario of ["ops", "other repo", "ops fallback"] as const) {
     });
     const pending = post("old-in-flight", "Repo A in-flight prompt");
     await started.promise;
+    const queued = post("old-queued", "Repo A queued-only details");
     try {
       if (scenario === "ops fallback") rmSync(join(workflowDir, "a.json"));
       else writeWorkflow("a", repo.repository, repoRoot, false);
@@ -746,9 +751,11 @@ for (const scenario of ["ops", "other repo", "ops fallback"] as const) {
       await assert.rejects(f.runTool("dispatch_work_step", { intent: "Stale request" }, undefined, plane), /unauthorized/);
     } finally {
       release.resolve("Repo A in-flight answer");
-      await pending;
+      await Promise.all([pending, queued]);
       f.onAsk(undefined);
     }
+    assert.equal(f.store.getBucketTurnByMessage(topic.channelId, "old-queued"), undefined, "old queued content never enters the new tenant's ledger");
+    assert.equal(f.store.getActiveBucket(topic.channelId)?.bucketId, old.bucketId, "the queued request did not create a bucket");
     assert.match(f.calls.sends.at(-1)!.content, /^已重载配置/, "the previous tenant's pending answer was not posted");
     await post("new-chat", "Current binding conversation");
     assert.match(f.calls.sends.at(-1)!.content, /^回答 /);
@@ -794,6 +801,96 @@ for (const scenario of ["ops", "other repo", "ops fallback"] as const) {
     await plane.onWorkUpdate({ workId: work.workId, status: "done", summary: "Prior repo completion", reason: null });
     assert.equal(f.calls.sends.length, sent, "prior repo lifecycle cards are not posted in the rebound channel");
     assert.deepEqual(f.store.listHandoffEventsAfter(topic.channelId).map(item => item.kind), [...handoffKinds, "gate_opened", "step_completed"]);
+  });
+}
+
+for (const text of ["!close", "!stop handoff"]) {
+  test(`queued ${text} cannot mutate the new tenant's lease`, async context => {
+    const f = fixture(context);
+    const topic = { ...actor, channelId: "903" };
+    f.state.topicRepo = null;
+    const work = f.store.createChannelLease({ ...topic, workId: "w_queued_command", repo: repo.repository, objective: "Fixture" });
+    const start = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<string>();
+    f.onAsk(async () => { start.resolve(); return release.promise; });
+    const chat = f.plane.handleMessage({ ...message("Hold the queue"), ...topic });
+    await start.promise;
+    const command = f.plane.handleMessage({ ...message(text), ...topic });
+    f.state.topicRepo = repo.repository;
+    release.resolve("Ops reply");
+    await Promise.all([chat, command]);
+    assert.equal(f.store.getWork(work.workId)?.status, work.status);
+    assert.deepEqual(f.calls.executor, []);
+    assert.deepEqual(f.calls.sends, []);
+  });
+}
+
+for (const name of ["close", "gate", "gate button"]) {
+  test(`in-flight ${name} does not reveal an old tenant result after rebind`, async context => {
+    const f = fixture(context);
+    const topic = { ...actor, channelId: "903" };
+    const work = f.store.createChannelLease({ ...topic, workId: "w_pending_command", repo: repo.repository, objective: "Fixture" });
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const executor = f.plane["deps"].executor;
+    const stop = executor.stop.bind(executor);
+    const resume = executor.resume.bind(executor);
+    executor.stop = async (...args) => { started.resolve(); await release.promise; return stop(...args); };
+    executor.resume = async (...args) => { started.resolve(); await release.promise; return resume(...args); };
+    const gate = name !== "close" ? f.store.openGate({ workId: work.workId, channelId: topic.channelId,
+      kind: "approval", title: "Old tenant gate title", payload: "fixture" }) : undefined;
+    const text = gate ? `!gate ${gate.gateId} approve old-tenant-note` : "!close";
+    const handling = name === "gate button" ? f.plane.onButton({ ...topic, customId: f.plane.gateButtonId(gate!.gateId, 0) })
+      : f.plane.handleMessage({ ...message(text), ...topic });
+    await started.promise;
+    f.state.topicRepo = repoB.repository;
+    release.resolve();
+    if (name === "gate button") assert.equal(await handling, "");
+    else await handling;
+    assert.deepEqual(f.calls.sends, []);
+    if (gate) assert.equal(f.store.getGate(gate.gateId)?.status, "approved");
+    else assert.equal(f.store.getWork(work.workId)?.status, "done");
+  });
+}
+
+for (const legacy of [false, true]) {
+  test(`multi-route GitHub retry tracks each bucket (${legacy ? "legacy plan" : "current plan"})`, async context => {
+    const f = fixture(context);
+    const topic = "903";
+    const work = f.store.createWork({ workId: "w_rerouted", repo: repo.repository, channelId: topic, objective: "Fixture" });
+    f.store.transitionWork(work.workId, "done");
+    const event: GitHubEvent = { id: "rerouted", repository: repo.repository, type: "IssueCommentEvent", actor: "fixture",
+      commentBody: work.workId, url: "https://github.com/owner/project/issues/1" };
+    const deliveryId = `${event.repository}:${event.type}:${event.id}`;
+    const key = `github_delivery:${deliveryId}`;
+    f.faults.discord = true;
+    await assert.rejects(f.plane.onGitHubEvent(event), /fixture Discord unavailable/);
+    const first = f.store.getActiveBucket(topic)!;
+    if (legacy) {
+      f.store.db.prepare("UPDATE handoff_events SET payload_redacted = json_remove(payload_redacted, '$.targetRepo') WHERE channel_id = ?").run(topic);
+      f.store.setRuntimeMeta(key, { workers: [], delivered: [`handoff:${topic}`], channelId: topic, workId: work.workId });
+    }
+    await assert.rejects(f.plane.onGitHubEvent(event), /fixture Discord unavailable/);
+    assert.equal(f.store.listHandoffEventsAfter(topic).length, 1, "same bucket stays idempotent");
+    f.state.topicRepo = null;
+    await assert.rejects(f.plane.onGitHubEvent(event), /fixture Discord unavailable/);
+    assert.equal(f.store.listHandoffEventsAfter(repo.channelId).length, 1);
+    f.state.repos.delete(repo.repository);
+    f.state.primaryBound = false;
+    f.plane["deps"].discord.opsChannelId = topic;
+    const ops = f.store.ensureActiveBucket({ channelId: topic, repo: null, bucketDate: first.bucketDate }).bucket;
+    if (legacy) f.store.setRuntimeMeta(key, { workers: [], delivered: [`handoff:${topic}`, `handoff:${repo.channelId}`],
+      channelId: repo.channelId, workId: work.workId });
+    await assert.rejects(f.plane.onGitHubEvent(event), /fixture Discord unavailable/);
+    await assert.rejects(f.plane.onGitHubEvent(event), /fixture Discord unavailable/);
+    const payloads = f.store.listHandoffEventsAfter(topic).map(item => JSON.parse(item.payloadRedacted));
+    assert.deepEqual(payloads.map(payload => [payload.bucketId, payload.targetRepo]), [[first.bucketId, legacy ? undefined : repo.repository], [ops.bucketId, null]]);
+    const delivered = f.store.getRuntimeMeta<{ delivered: string[] }>(key)?.delivered;
+    assert.ok(delivered?.includes(`handoff:${topic}:${ops.bucketId}`));
+    f.faults.discord = false;
+    await f.plane.onGitHubEvent(event);
+    assert.equal(f.calls.sends.at(-1)?.channelId, topic);
+    assert.equal(f.store.listHandoffEventsAfter(topic).length, 2);
   });
 }
 
@@ -885,13 +982,14 @@ test("a failed worker delivery retries, and permanent skips are never journaled 
   const key = `github_delivery:${deliveryId}`;
   f.faults.workerOutcome = "failed";
   await assert.rejects(f.plane.onGitHubEvent(comment), /github_worker_delivery_pending/);
-  assert.deepEqual(f.store.getRuntimeMeta<{ delivered: string[] }>(key)?.delivered, ["handoff:900"]);
+  const handoffTarget = `handoff:900:${f.store.getActiveBucket("900")!.bucketId}`;
+  assert.deepEqual(f.store.getRuntimeMeta<{ delivered: string[] }>(key)?.delivered, [handoffTarget]);
   assert.equal(f.store.getEventCursor("github-events", deliveryId), undefined);
   f.faults.workerOutcome = "ignored_terminal";
   f.faults.discord = true;
   await assert.rejects(f.plane.onGitHubEvent(comment), /fixture Discord unavailable/);
   const plan = f.store.getRuntimeMeta<{ delivered: string[]; skipped: string[] }>(key);
-  assert.deepEqual(plan?.delivered, ["handoff:900"]);
+  assert.deepEqual(plan?.delivered, [handoffTarget]);
   assert.deepEqual(new Set(plan?.skipped), new Set(["worker:w_target", "worker:w_second"]));
   const sends = f.calls.executor.length;
   f.faults.discord = false;

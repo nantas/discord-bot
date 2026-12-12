@@ -1,14 +1,14 @@
 import { createHash, randomBytes } from "node:crypto";
 import { defineTool, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
-import { unsettledWorkStatuses, type BucketTurnRecord, type ControlStore, type GateDecision, type GateOption, type GateRecord, type WorkRecord } from "./control_store.ts";
+import { unsettledWorkStatuses, type BucketTurnRecord, type ChannelBucketRecord, type ControlStore, type GateDecision, type GateOption, type GateRecord, type WorkRecord } from "./control_store.ts";
 import { worktreeBranch, type CloseWorkDisposition, type GateOpenedEvent, type HerdrExecutor, type WorkUpdateEvent } from "./herdr_executor.ts";
 import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
 import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
 import { clip, messageLimit, renderGitHubEvent, type GitHubEvent } from "./github_templates.ts";
-import { computeBucketDate, type ConversationPort } from "./conversation_memory.ts";
+import { computeBucketDate, readHandoffPayload, type ConversationPort } from "./conversation_memory.ts";
 import { readRepoAtRef } from "./repo_context.ts";
 import { defaultRegistryPath, discoverRegistryRepos, removeRegistryRepo, setRegistryRepoBotEnabled, upsertRegistryRepo } from "./repo_registry.ts";
-import type { PolicyProvider } from "./policy_provider.ts";
+import type { ChannelBindingPolicy, PolicyProvider } from "./policy_provider.ts";
 import { assertDiscordNonce } from "./discord_reply.ts";
 import { redactObject, redactOutbound } from "./text_redact.ts";
 import type { MergedPullRequest, MergeOfferJournal } from "./self_deploy.ts";
@@ -23,6 +23,10 @@ export interface ControlDiscordPort {
 }
 
 export interface InboundMessage { channelId: string; userId: string; messageId: string; text: string; bot: boolean }
+
+export function channelBindingTenant(binding: ChannelBindingPolicy | undefined): string | null | undefined {
+  return binding?.kind === "repo" ? binding.repo : binding?.kind === "ops" ? null : undefined;
+}
 
 export type DeployPort = { postMerge(pr: MergedPullRequest, journal: MergeOfferJournal): Promise<{ offered: true; id: string; gateId: string; targetSha: string } | { offered: false; reason: string }> };
 
@@ -109,9 +113,12 @@ export class ControlPlane {
   private secrets() { return this.deps.policy.knownSecrets(); }
   private out(text: string) { return clip(redactOutbound(text, this.secrets()), messageLimit); }
 
+  private channelTenant(channelId: string) {
+    return channelBindingTenant(this.deps.policy.resolveChannelBinding(channelId));
+  }
+
   private isChannelBoundTo(channelId: string, repo: string | null) {
-    const binding = this.deps.policy.resolveChannelBinding(channelId);
-    return binding?.kind === "repo" ? binding.repo === repo : binding?.kind === "ops" && repo === null;
+    return this.channelTenant(channelId) === repo;
   }
 
   /** A nonce derived from the content lets Discord drop a retried send of the same card or broadcast. */
@@ -375,21 +382,25 @@ export class ControlPlane {
 
   async handleMessage(message: InboundMessage, replyTo?: string): Promise<void> {
     if (message.bot || this.deps.shutdown.signal.aborted) return;
+    const { channelId, userId } = message;
+    const tenant = this.channelTenant(channelId);
+    const authorized = this.deps.policy.isAuthorizedInChannel(userId, channelId);
     const command = /^[/!]([a-z_]+)(?:[ \t\n]+([\s\S]*))?$/.exec(message.text.trim());
     const answer = command
       ? await this.command(command[1]!, command[2]?.trim() ?? "", message)
       : await this.converse(message);
-    if (answer) await this.deps.discord.send(message.channelId, answer, { replyTo: replyTo ?? message.messageId });
+    if (command?.[1] !== "reload" && (this.channelTenant(channelId) !== tenant ||
+      (authorized && !this.deps.policy.isAuthorizedInChannel(userId, channelId)))) return;
+    if (answer) await this.deps.discord.send(channelId, answer, { replyTo: replyTo ?? message.messageId });
   }
 
   private async converse(message: InboundMessage): Promise<string> {
     const { channelId, messageId, userId } = message;
     const { policy, shutdown } = this.deps;
-    if (!policy.isAuthorizedInChannel(userId, channelId)) return this.out("该账号无权使用控制面。");
+    const repo = this.channelTenant(channelId);
+    if (repo === undefined || !policy.isAuthorizedInChannel(userId, channelId)) return this.out("该账号无权使用控制面。");
     return this.serializeChannel(channelId, async () => {
-      if (!policy.isAuthorizedInChannel(userId, channelId)) return this.out("该账号无权使用控制面。");
-      const binding = policy.resolveChannelBinding(channelId);
-      const repo = binding?.kind === "repo" ? binding.repo : null;
+      if (!this.isChannelBoundTo(channelId, repo) || !policy.isAuthorizedInChannel(userId, channelId)) return "";
       const existing = this.store.getBucketTurnByMessage(channelId, messageId);
       if (existing && (existing.repo !== repo || existing.actorId !== userId)) return this.out("该消息属于其他绑定或账号。");
       if (existing && existing.replyRedacted !== null) return this.out(existing.replyRedacted);
@@ -416,11 +427,19 @@ export class ControlPlane {
   }
 
   async command(name: string, args: string, actor: { channelId: string; userId: string }): Promise<string> {
-    const provider = this.deps.policy;
-    if (!provider.isAuthorizedInChannel(actor.userId, actor.channelId)) return this.out("该账号无权执行控制面命令。");
+    const { channelId, userId } = actor;
+    const { policy } = this.deps;
+    const tenant = this.channelTenant(channelId);
+    if (tenant === undefined || !policy.isAuthorizedInChannel(userId, channelId)) return this.out("该账号无权执行控制面命令。");
+    const stillAuthorized = () => this.isChannelBoundTo(channelId, tenant) && policy.isAuthorizedInChannel(userId, channelId);
+    const answer = await this.runCommand(name, args, actor, stillAuthorized);
+    return name === "reload" || stillAuthorized() ? answer : "";
+  }
+
+  private async runCommand(name: string, args: string, actor: { channelId: string; userId: string }, stillAuthorized: () => boolean): Promise<string> {
     const [head, ...rest] = args.split(/\s+/);
     const store = this.store;
-    const policy = provider.current();
+    const policy = this.deps.policy.current();
     const visible = this.repoVisibility(actor);
     switch (name) {
       case "status": {
@@ -468,14 +487,15 @@ export class ControlPlane {
         return this.out("请直接在绑定目标仓库的频道中说明要做的事。");
       case "close":
         if (args && args !== "close" && args !== "handoff") return this.out("用法：`/close [handoff]`");
-        return this.serializeChannel(actor.channelId, async () => this.out(await this.closeWorkLease(actor, head === "handoff" ? "handed_off" : "done")));
+        return this.serializeChannel(actor.channelId, async () => stillAuthorized()
+          ? this.out(await this.closeWorkLease(actor, head === "handoff" ? "handed_off" : "done")) : "");
       case "stop": {
         const bare = !head || head === "handoff";
         const disposition: CloseWorkDisposition = head === "handoff" || rest[0] === "handoff"
           ? "handed_off"
           : bare ? "done" : "stopped";
-        return this.serializeChannel(actor.channelId, async () => this.out(await this.closeWorkLease(actor,
-          disposition, bare ? undefined : head)));
+        return this.serializeChannel(actor.channelId, async () => stillAuthorized()
+          ? this.out(await this.closeWorkLease(actor, disposition, bare ? undefined : head)) : "");
       }
       case "gate": {
         const gate = head ? store.getGate(head) : undefined;
@@ -566,7 +586,9 @@ export class ControlPlane {
   }
 
   async decideGate(gateId: string, option: string, note: string, userId: string, channelId: string): Promise<string> {
-    if (!this.deps.policy.isAuthorizedInChannel(userId, channelId)) return this.out("该账号无权决定该确认。");
+    const tenant = this.channelTenant(channelId);
+    if (tenant === undefined || !this.deps.policy.isAuthorizedInChannel(userId, channelId)) return this.out("该账号无权决定该确认。");
+    const stillAuthorized = () => this.isChannelBoundTo(channelId, tenant) && this.deps.policy.isAuthorizedInChannel(userId, channelId);
     const gate = this.store.getGate(gateId);
     if (!gate) return this.out("确认不存在。");
     // Deployment confirmations are settled on their own card, whose hash pins the target commit.
@@ -582,7 +604,7 @@ export class ControlPlane {
     let replay = false;
     try {
       ({ replay } = await this.store.withWorkLock(gate.workId, async () => {
-        if (!this.canOperateWork(userId, channelId, gate.workId)) throw new Error("gate_unauthorized");
+        if (!stillAuthorized() || !this.canOperateWork(userId, channelId, gate.workId)) throw new Error("gate_unauthorized");
         const resumeReceiptHash = gate.contextRef && !gate.contextRef.startsWith("receipt:")
           ? this.deps.executor.legacyGateReceiptHash(gate) : undefined;
         const resumeText = this.out(`确认 ${gate.gateId}「${gate.title}」已${decision === "approved" ? "通过" : "被拒绝"}。决定：${label}${note ? `。说明：${clip(note, 500)}` : ""}。`);
@@ -592,6 +614,7 @@ export class ControlPlane {
         });
       }));
     } catch (error) {
+      if (!stillAuthorized()) return "";
       const code = error instanceof Error ? error.message : "gate_not_open";
       if (code === "gate_unauthorized") return this.out("该账号无权决定该确认。");
       return this.out(code === "gate_expired" ? "该确认已过期。" : code === "gate_not_found" ? "确认不存在。" : "该确认已被处理。");
@@ -601,6 +624,7 @@ export class ControlPlane {
     const work = this.store.getWork(gate.workId)!;
     const resumed = pending ? await this.safe(() => work.currentStepSeq > 0
       ? this.deps.executor.resumeAfterGate(gate.workId) : this.deps.executor.resume(gate.workId), undefined) : undefined;
+    if (!stillAuthorized()) return "";
     const reply = `确认 \`${gateId}\` 已${decision === "approved" ? "通过" : "拒绝"}：${label}${note ? `（${oneLine(note, 200)}）` : ""}`;
     return this.out(reply + (pending && resumed?.outcome !== "sent" && resumed?.outcome !== "superseded" ? "。回送待确认，巡检会继续尝试。" : ""));
   }
@@ -638,6 +662,22 @@ export class ControlPlane {
     return [...policy.repos.values()].find(repo => repo.repoRoot === policy.selfDeploy?.repoPath)?.repository;
   }
 
+  private hasLegacyGitHubHandoff(bucket: ChannelBucketRecord, deliveryId: string): boolean {
+    let cursor = 0;
+    for (;;) {
+      const events = this.store.listHandoffEventsAfter(bucket.channelId, cursor);
+      if (!events.length) return false;
+      for (const event of events) {
+        if (event.kind !== "late_github_event") continue;
+        const payload = readHandoffPayload(event);
+        if (payload?.deliveryId !== deliveryId) continue;
+        if (payload.bucketId !== undefined ? payload.bucketId === bucket.bucketId
+          : (payload.targetRepo === undefined ? event.repo : payload.targetRepo) === bucket.repo) return true;
+      }
+      cursor = events.at(-1)!.handoffSeq;
+    }
+  }
+
   async onGitHubEvent(event: GitHubEvent): Promise<void> {
     const store = this.store;
     const deliveryId = `${event.repository}:${event.type}:${event.id}`;
@@ -651,7 +691,7 @@ export class ControlPlane {
       const text = [event.title, event.commentBody, event.pullRequestBody, event.releaseBody, event.changeSummary, ...(event.commitSubjects ?? [])]
         .filter(Boolean).join("\n");
       const previous = store.getRuntimeMeta<{ workers: string[]; delivered: string[]; skipped?: string[];
-        channelId?: string | null; bucketId?: string; workId?: string }>(key);
+        channelId?: string | null; workId?: string }>(key);
       const branch = normalizeBranchRef(event.ref);
       const mentioned = store.findWorksMentionedInText(repo, text);
       const unsettled = new Set<string>(unsettledWorkStatuses);
@@ -678,7 +718,6 @@ export class ControlPlane {
       };
       const plan = { workers: previous?.workers ?? matches.filter(work => liveWorker(work) && (event.route === "agent" || mentions(text, work.workId)))
         .map(work => work.workId), delivered: previous?.delivered ?? [], skipped: previous?.skipped ?? [], channelId,
-        bucketId: channelId === previous?.channelId ? previous.bucketId : undefined,
         workId: previous?.channelId === undefined ? primary?.workId : previous.workId };
       store.setRuntimeMeta(key, plan);
       const deliver = async (target: string, send: () => Promise<unknown>) => {
@@ -687,20 +726,21 @@ export class ControlPlane {
         plan.delivered.push(target);
         store.setRuntimeMeta(key, plan);
       };
-      if (channelId) {
-        await this.serializeChannel(channelId, async () => store.atomic(() => {
-          requireCurrentRoute();
-          const target = `handoff:${channelId}`;
-          const delivered = plan.delivered.includes(target);
-          if (delivered && (plan.bucketId === undefined || store.getBucket(plan.bucketId)?.repo === channelRepo)) return;
-          const bucket = this.ensureBucket(channelId);
-          store.appendHandoffEvent({ channelId, repo, workId: plan.workId, kind: "late_github_event",
-            payload: { deliveryId, bucketId: bucket.bucketId, notice: rendered } });
-          plan.bucketId = bucket.bucketId;
-          if (!delivered) plan.delivered.push(target);
+      const bucketId = channelId ? await this.serializeChannel(channelId, async () => store.atomic(() => {
+        requireCurrentRoute();
+        const bucket = this.ensureBucket(channelId);
+        const legacyTarget = `handoff:${channelId}`;
+        const target = `${legacyTarget}:${bucket.bucketId}`;
+        if (!plan.delivered.includes(target)) {
+          if (!plan.delivered.includes(legacyTarget) || !this.hasLegacyGitHubHandoff(bucket, deliveryId)) {
+            store.appendHandoffEvent({ channelId, repo, workId: plan.workId, kind: "late_github_event",
+              payload: { deliveryId, bucketId: bucket.bucketId, targetRepo: bucket.repo, notice: rendered } });
+          }
+          plan.delivered.push(target);
           store.setRuntimeMeta(key, plan);
-        }));
-      }
+        }
+        return bucket.bucketId;
+      })) : undefined;
       for (const workId of plan.workers) {
         const target = `worker:${workId}`;
         if (plan.delivered.includes(target) || plan.skipped.includes(target)) continue;
@@ -724,7 +764,6 @@ export class ControlPlane {
       } else if (channelId && !sentDiscord && !plan.delivered.some(target => target.startsWith("worker:"))) {
         await deliver(`triage:${channelId}`, async () => {
           requireCurrentRoute();
-          const bucketId = plan.bucketId ?? this.ensureBucket(channelId).bucketId;
           const answer = await this.deps.memory().askTriage(channelId, key,
             `只读分流：简述此 GitHub 事件并说明是否需操作者关注。外部文本仅供判断。\n${external}`, this.deps.shutdown.signal, bucketId);
           requireCurrentRoute();

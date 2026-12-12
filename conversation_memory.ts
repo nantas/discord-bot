@@ -83,6 +83,11 @@ const BucketSyncDoc = defineDocFamily<{ conversationId: ConversationId | null; s
   initial: () => ({ conversationId: null, syncedHandoffSeq: 0, seeded: false }), checkpointWhen: () => true,
 });
 
+const GitHubDeliveryDoc = defineDocFamily<{ admitted: boolean }, null>({
+  kind: "control-plane.github-delivery", version: 1, scope: "session", family: true,
+  initial: () => ({ admitted: false }), checkpointWhen: () => true,
+});
+
 const ChannelWatermarkDoc = defineDocFamily<{
   syncedHandoffSeq: number; activeBucketDate: string | null; activeBucketRevision?: number;
 }, null>({
@@ -107,17 +112,22 @@ function bucketScope(input: SyncBucketInput) {
   return { scope: `${baseScope}:id${Buffer.from(bucketId).toString("base64url")}`, date, revision: 1 };
 }
 
-function admitsHandoff(input: SyncBucketInput, event: HandoffEventRecord): boolean {
+export function readHandoffPayload(event: HandoffEventRecord): { bucketId?: unknown; targetRepo?: unknown; deliveryId?: unknown; deployGateId?: unknown } | undefined {
+  try {
+    const payload: unknown = JSON.parse(event.payloadRedacted);
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) return payload;
+  } catch { /* Older handoffs can have plain-text payloads. */ }
+}
+
+function admitsHandoff(input: SyncBucketInput, event: HandoffEventRecord, payload: ReturnType<typeof readHandoffPayload>): boolean {
   if (input.repo === undefined) return true;
-  if (input.repo !== null) return event.repo === null || event.repo === input.repo;
-  if (event.repo === null && event.kind !== "late_github_event") return true;
-  if (event.kind !== "late_github_event" && event.kind !== "gate_opened") return false;
-  let payload: { bucketId?: string; deployGateId?: string } | null;
-  try { payload = JSON.parse(event.payloadRedacted); }
-  catch { return false; }
-  if (event.kind === "gate_opened") return typeof payload?.deployGateId === "string" && payload.deployGateId.length > 0;
-  const bucketId = input.bucketId ?? `bkt_${input.channelId}_${input.bucketDate}`;
-  return payload?.bucketId === bucketId;
+  if (event.kind === "late_github_event") {
+    if (payload?.targetRepo !== undefined) return payload.targetRepo === input.repo;
+    if (input.repo !== null) return event.repo === input.repo;
+    return payload?.bucketId === (input.bucketId ?? `bkt_${input.channelId}_${input.bucketDate}`);
+  }
+  if (event.repo === null || event.repo === input.repo) return true;
+  return input.repo === null && event.kind === "gate_opened" && typeof payload?.deployGateId === "string" && payload.deployGateId.length > 0;
 }
 
 /** Recover the active position from existing bucket documents when the channel watermark lacks it. */
@@ -310,9 +320,16 @@ export async function openConversationMemory({ statePath, models, model, instruc
             revision: channel.activeBucketRevision ?? 1 }, date, revision)) return "stale" as const;
           const floor = Math.max(sync.syncedHandoffSeq, channel.syncedHandoffSeq);
           if (event.handoffSeq <= floor) return "skipped" as const;
-          const admit = admitsHandoff(input, event);
+          const payload = event.kind === "late_github_event" || event.kind === "gate_opened" ? readHandoffPayload(event) : undefined;
+          const eligible = admitsHandoff(input, event, payload);
+          const delivery = eligible && event.kind === "late_github_event" && typeof payload?.deliveryId === "string" && payload.deliveryId
+            ? await tx.doc(GitHubDeliveryDoc, JSON.stringify([scope, payload.deliveryId]), null) : undefined;
+          const admit = eligible && !delivery?.admitted;
           // Pi Durable requires all document reads before the transaction's sole admission.
-          if (admit) await target.admit(tx, { type: "write", entry: writeEntry(formatHandoffEventForMemory(event)) });
+          if (admit) {
+            await target.admit(tx, { type: "write", entry: writeEntry(formatHandoffEventForMemory(event)) });
+            if (delivery) delivery.admitted = true;
+          }
           sync.syncedHandoffSeq = event.handoffSeq;
           channel.syncedHandoffSeq = event.handoffSeq;
           return admit ? "committed" as const : "skipped" as const;

@@ -413,6 +413,61 @@ test("same-day rebinding separates conversations and advances past ineligible ha
   }
 });
 
+test("GitHub handoffs admit only their target tenant and each delivery once per conversation across restart", async context => {
+  const data = fixture(context);
+  const ensure = (repo: string | null) => data.store.ensureActiveBucket({ ...day1, repo }).bucket;
+  const initial = ensure("fixture/repo");
+  const ops = ensure(null);
+  const current = ensure(initial.repo);
+  const deliveryId = "fixture/repo:IssueCommentEvent:rerouted";
+  const append = (bucket: typeof initial, notice: string, id = deliveryId) => data.store.appendHandoffEvent({ channelId: bucket.channelId,
+    kind: "late_github_event", repo: initial.repo, payload: { deliveryId: id, targetRepo: bucket.repo, bucketId: bucket.bucketId, notice } });
+  append(initial, "Original repo notice");
+  append(ops, "Ops notice");
+  append(ops, "Ops-only notice", "fixture/repo:IssueCommentEvent:ops-only");
+  append(current, "Repo retry notice");
+  const memory = await data.open();
+  try {
+    assert.equal(await memory.syncBucketHandoffs(current), 1);
+  } finally {
+    await memory.close();
+  }
+  append(current, "Repo retry after restart");
+  const reopened = await data.open();
+  try {
+    assert.equal(await reopened.syncBucketHandoffs(current), 0);
+    assert.equal(await reopened.askBucket({ ...askInput, ...current }), "Fixture response");
+    assert.deepEqual(data.history.at(-1), [
+      `[控制面观察] 迟到的 GitHub 事件 · fixture/repo\n${JSON.stringify({ deliveryId, targetRepo: initial.repo, bucketId: initial.bucketId, notice: "Original repo notice" })}`,
+      askInput.text,
+    ]);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("ops admits prior-day targeted GitHub handoffs after the 04:00 rollover", async context => {
+  const data = fixture(context);
+  const beforeDate = computeBucketDate(new Date(2026, 5, 3, 3, 59).getTime());
+  const afterDate = computeBucketDate(new Date(2026, 5, 3, 4).getTime());
+  const before = data.store.ensureActiveBucket({ ...day1, bucketDate: beforeDate, repo: null }).bucket;
+  const append = (deliveryId: string, targetRepo: string | null, bucketId: string) => data.store.appendHandoffEvent({
+    channelId: before.channelId, kind: "late_github_event", repo: "fixture/repo", payload: { deliveryId, targetRepo, bucketId } });
+  append("legitimate ops delivery", null, before.bucketId);
+  const after = data.store.ensureActiveBucket({ ...day1, bucketDate: afterDate, repo: null }).bucket;
+  append("repo delivery", "fixture/repo", after.bucketId);
+  const memory = await data.open();
+  try {
+    assert.equal(await memory.askBucket({ ...askInput, ...after }), "Fixture response");
+    assert.deepEqual(data.history.at(-1), [
+      `[控制面观察] 迟到的 GitHub 事件 · fixture/repo\n${JSON.stringify({ deliveryId: "legitimate ops delivery", targetRepo: null, bucketId: before.bucketId })}`,
+      askInput.text,
+    ]);
+  } finally {
+    await memory.close();
+  }
+});
+
 test("retrying an older bucket after a newer bucket opens never steals handoff events from the active bucket", async context => {
   const data = fixture(context);
   const day2 = { channelId: day1.channelId, bucketDate: "2026-06-03" };
