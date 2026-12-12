@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { MessageFlags, type REST } from "discord.js";
+import { assertValidV2Message } from "./discord_cards.ts";
 import { discordPresentationPort, handleHumanGateButtonInteraction, parseHumanGateButton, renderHumanGatePayload, type HumanGatePresentationReceipt } from "./human_gate.ts";
 import { canonicalJson, computeHumanGatePayloadHash, prepareHumanGate, validateHumanGateReply, type PrepareHumanGateInput } from "./human_gate.ts";
 import type { HumanGateReply, HumanGateVerbatim } from "./human_gate.ts";
@@ -132,6 +133,15 @@ test("exact diff bytes survive the verbatim render and the attachment", () => {
   assert.equal(prepared.cardText.includes(diff), false);
 });
 
+test("normalized secrets are redacted before hashing and the uploaded bytes still validate", () => {
+  const prepared = prepareHumanGate(input({ draft: "x".repeat(3200) + " synthetic-\u200bcredential ASIAABCDEFGHIJKLMNOP", knownSecrets: ["synthetic-credential"] }));
+  const rendered = renderHumanGatePayload(prepared);
+  const uploaded = rendered.files![0].data;
+  assert.doesNotMatch(uploaded.toString(), /synthetic-|ASIA[A-Z]{16}/);
+  assert.deepEqual(uploaded, prepared.attachment?.bytes);
+  assert.equal(validateHumanGateReply(prepared.request, reply(prepared), ["42"], { attachment: uploaded }).optionId, "keep");
+});
+
 test("sha must match across verbatim, target ref, and reply", () => {
   const prepared = prepareHumanGate(input({ sha, targetRef: sha, options: [{ id: "keep", label: "Keep" }] }));
   assert.equal(validateHumanGateReply(prepared.request, reply(prepared, { sha }), ["42"]).sha, sha);
@@ -195,6 +205,8 @@ test("long payload splits into a preview, hash, attachment, and local deep link"
   assert.equal(prepared.overflow, true);
   assert.equal(prepared.attachment?.filename, `${gateId}.md`);
   assert.equal(prepared.attachment?.bytes.toString("utf8"), prepared.fullText);
+  assertValidV2Message(rendered);
+  assert.ok(JSON.stringify(rendered.components).includes(`attachment://${gateId}.md`));
   assert.equal(rendered.files?.[0]?.data.equals(prepared.attachment!.bytes), true);
   assert.equal(prepared.cardText.includes(prepared.request.payload.payloadHash), true);
   assert.equal(prepared.cardText.includes(prepared.deepLink), true);
@@ -296,11 +308,12 @@ test("presentation send forwards the gate and exact multipart attachment to Disc
   const result = await presentation.send("channel", { content: "", humanGate: prepared }, "nonce");
   assert.equal(result, "message-1");
   assert.deepEqual(requests[0]?.files, [{ name: `${gateId}.md`, data: Buffer.from("full\n".repeat(1000)) }]);
-  const { files, ...body } = renderHumanGatePayload(prepared);
+  const body = renderHumanGatePayload(prepared);
+  assertValidV2Message(body);
   assert.equal(body.flags, MessageFlags.IsComponentsV2);
-  assert.deepEqual(requests[0]?.body, { ...body, nonce: "nonce", enforce_nonce: true });
+  assert.deepEqual(requests[0]?.body, { components: body.components, flags: body.flags, allowed_mentions: { parse: [], replied_user: false }, nonce: "nonce", enforce_nonce: true });
   await presentation.send("channel", { content: "legacy" }, "nonce");
-  assert.deepEqual(requests[1], { body: { content: "legacy", components: undefined, allowed_mentions: { parse: [] }, nonce: "nonce", enforce_nonce: true }, signal: undefined });
+  assert.deepEqual(requests[1], { body: { content: "legacy", allowed_mentions: { parse: [], replied_user: false }, nonce: "nonce", enforce_nonce: true }, signal: undefined });
 });
 
 function receipt(prepared: ReturnType<typeof prepareHumanGate>, overrides: Partial<HumanGatePresentationReceipt> = {}): HumanGatePresentationReceipt {

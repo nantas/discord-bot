@@ -4,7 +4,9 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readl
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { MessageFlags, type ButtonInteraction, type ChatInputCommandInteraction, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
+import { assertValidV2Message, type RenderedV2Message } from "./discord_cards.ts";
+import { createDiscordPort } from "./discord_port.ts";
+import { ComponentType, MessageFlags, type REST, type ButtonInteraction, type ChatInputCommandInteraction, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import { createSelfDeploy, createSelfDeployMonitor, mergeGateId, openSelfDeployState, type SelfDeployPolicy } from "./self_deploy.ts";
 import type { RuntimeReleaseInfo } from "./runtime_release.ts";
 // @ts-expect-error The standalone helper uses native ESM JavaScript.
@@ -38,7 +40,17 @@ function fixture(context: TestContext, runtime?: RuntimeReleaseInfo) {
   };
   const modes = { counts: "0\t12", target, repoRoot: selfDeploy.repoPath, kickError: false, unmerged: false };
   const gitCalls: string[][] = [];
-  const sent: { channel: string; body: RESTPostAPIChannelMessageJSONBody }[] = [];
+  const sent: { channel: string; body: RESTPostAPIChannelMessageJSONBody; text: string }[] = [];
+  const rest = { async post(route, options) {
+    const body = options!.body as RESTPostAPIChannelMessageJSONBody;
+    assert.ok(!("content" in body));
+    assertValidV2Message(options!.body as RenderedV2Message);
+    const text = body.components!.flatMap(part => part.type === ComponentType.Container
+      ? part.components.flatMap(item => item.type === ComponentType.TextDisplay ? [item.content] : []) : []).join("\n");
+    sent.push({ channel: route.split("/")[2], body, text });
+    return { id: String(sent.length) };
+  } } satisfies Pick<REST, "post">;
+  const discord = createDiscordPort({ rest: rest as REST, user: null }, new AbortController());
   const kicked: string[] = [];
   const state = openSelfDeployState(stateDir);
   let next = 0;
@@ -49,7 +61,7 @@ function fixture(context: TestContext, runtime?: RuntimeReleaseInfo) {
     instance, stateDir, baseUrl: "http://127.0.0.1:4011/", signal: shutdown.signal,
     now, randomId: () => (++next).toString(16).padStart(12, "0"),
     readRelease: () => runtime ?? { mode: "checkout", releaseId: null, sha: null, shortSha: null, builtAt: null, sourceRef: null, lockfileSha256: null },
-    async send(channel, body) { sent.push({ channel, body }); },
+    send: discord.send,
     async gitRun(cwd, args) {
       assert.equal(cwd, selfDeploy.repoPath);
       gitCalls.push(args);
@@ -83,7 +95,13 @@ function fixture(context: TestContext, runtime?: RuntimeReleaseInfo) {
 
 function interaction(customId?: string, overrides: { guildId?: string | null; channelId?: string; user?: { id: string; bot: boolean } } = {}) {
   const calls: [string, unknown][] = [];
-  const record = (action: string) => async (value: unknown) => { calls.push([action, value]); };
+  const record = (action: string) => async (value: unknown) => {
+    if ((action === "editReply" || action === "update") && typeof value === "object" && value !== null) {
+      assertValidV2Message(value as RenderedV2Message);
+      assert.ok(!("content" in value));
+    }
+    calls.push([action, value]);
+  };
   const fake = { guildId, channelId, user: { id: operatorId, bot: false }, ...overrides, customId,
     deferReply: record("deferReply"), editReply: record("editReply"), deferUpdate: record("deferUpdate"),
     reply: record("reply"), update: record("update") };
@@ -198,7 +216,8 @@ test("preflight uses the running dist manifest and rejects an invalid release", 
   const dist = fixture(context, { mode: "dist", releaseId: "aaaaaaaaaaaa-fixture", sha: current, shortSha: current.slice(0, 12),
     builtAt: "2026-12-01T00:00:00.000Z", sourceRef: "origin/main", lockfileSha256: "c".repeat(64) });
   const card = await preview(dist);
-  assert.match(card.response(), new RegExp(`当前提交 ${current}`));
+  assert.ok(card.response().includes(`当前提交 \`${current.slice(0, 7)}\``));
+  assert.ok(!card.response().includes(current));
   assert.equal(dist.state.readPending(id)?.currentSha, current);
   assert.ok(!dist.gitCalls.some(args => args.includes("HEAD") || args[0] === "status"));
   const invalid = fixture(context, { mode: "invalid", releaseId: null, sha: null, shortSha: null, builtAt: null, sourceRef: null, lockfileSha256: null });
@@ -211,7 +230,11 @@ test("preview is ephemeral and redacted, and confirmation validates its format, 
   const card = await preview(f);
   assert.deepEqual(card.calls[0], ["deferReply", { flags: MessageFlags.Ephemeral }]);
   const rendered = card.response();
-  for (const expected of [current, target, "待更新 12 条提交", "最近 10 条", "typecheck 开启", "确认部署", "取消", "REDACTED"]) {
+  assert.equal(card.calls[1][0], "editReply");
+  assertValidV2Message(card.calls[1][1] as RenderedV2Message);
+  assert.ok(!rendered.includes(current) && !rendered.includes(target));
+  assert.equal(f.state.readPending(id)?.targetSha, target);
+  for (const expected of ["`aaaaaaa`", "`bbbbbbb`", "待更新 12 条提交", "最近 10 条", "typecheck 开启", "确认部署", "取消", "REDACTED", "-# 确认有效期至 <t:800:R>"]) {
     assert.ok(rendered.includes(expected), expected);
   }
   assert.doesNotMatch(rendered, new RegExp(token));
@@ -226,7 +249,11 @@ test("preview is ephemeral and redacted, and confirmation validates its format, 
   const stale = interaction(`self-deploy:confirm:${id}`);
   await changed.button(stale.button);
   assert.match(stale.response(), /确认无效/);
-  assert.match((await click(f, `self-deploy:cancel:${id}`)).response(), /已取消/);
+  const cancelled = await click(f, `self-deploy:cancel:${id}`);
+  assert.match(cancelled.response(), /已取消/);
+  assert.ok(!Object.hasOwn(cancelled.calls.at(-1)![1] as object, "content"));
+  assertValidV2Message(cancelled.calls.at(-1)![1] as RenderedV2Message);
+  assert.ok(cancelled.response().includes("`bbbbbbb`"));
   assert.match((await click(f)).response(), /已使用/);
   await preview(f);
   f.advance(300_000);
@@ -235,12 +262,26 @@ test("preview is ephemeral and redacted, and confirmation validates its format, 
   assert.deepEqual(f.kicked, []);
 });
 
+test("a lost preflight edit response never retries the same V2 reply with legacy content", async context => {
+  const f = fixture(context);
+  const slash = interaction().slash;
+  const edits: unknown[] = [];
+  slash.editReply = async payload => { edits.push(payload); throw new Error("lost response"); };
+  await assert.rejects(f.service.slash(slash), /lost response/);
+  assert.equal(edits.length, 1);
+  assertValidV2Message(edits[0] as RenderedV2Message);
+  assert.equal(f.state.readPending(id)?.targetSha, target);
+});
+
 test("only one confirmation queues work and a kickstart failure produces a redacted direct reply", async context => {
   const f = fixture(context);
   await preview(f);
   await preview(f);
   const [first, second, duplicate] = await Promise.all([click(f), click(f, "self-deploy:confirm:000000000002"), click(f)]);
   assert.match(first.response(), /已入队执行/);
+  assert.deepEqual(first.calls.map(call => call[0]), ["deferUpdate", "editReply"]);
+  assertValidV2Message(first.calls.at(-1)![1] as RenderedV2Message);
+  assert.ok(first.response().includes("`bbbbbbb`"));
   assert.match(second.response(), /部署正在进行.*000000000001/);
   assert.match(duplicate.response(), /已使用|正在处理/);
   assert.deepEqual(f.kicked, [helperLabel]);
@@ -252,7 +293,9 @@ test("only one confirmation queues work and a kickstart failure produces a redac
   await f.service.monitor.scan();
   f.modes.kickError = true;
   await preview(f);
-  assert.match((await click(f, "self-deploy:confirm:000000000003")).response(), /无法启动部署 LaunchAgent/);
+  const failedClick = await click(f, "self-deploy:confirm:000000000003");
+  assert.match(failedClick.response(), /无法启动部署 LaunchAgent/);
+  assertValidV2Message(failedClick.calls.at(-1)![1] as RenderedV2Message);
   const failed = f.state.readJob("000000000003");
   assert.equal(failed?.status, "failed");
   assert.equal(failed.notified, true);
@@ -280,8 +323,8 @@ test("a kickstart failure survives a failed Discord edit and is reported once af
   await restarted.scan();
   await restarted.scan();
   assert.equal(f.sent.length, 1);
-  assert.match(f.sent[0].body.content!, /部署失败.*无法启动部署 LaunchAgent/);
-  assert.ok(!f.sent[0].body.content!.includes(token));
+  assert.match(f.sent[0].text, /部署失败.*无法启动部署 LaunchAgent/s);
+  assert.ok(!f.sent[0].text.includes(token));
   assert.equal(f.state.readJob(id)?.notified, true);
 });
 
@@ -341,8 +384,8 @@ test("a success record missing its deployed SHA is isolated and blocks another d
   const restarted = createSelfDeploy({ ...f.options, signal: restart.signal, onError })!;
   await restarted.monitor.scan();
   assert.equal(f.sent.length, 1);
-  assert.match(f.sent[0].body.content!, new RegExp(`部署成功，提交 ${target}.*PID 11 → 12`));
-  assert.ok(f.sent[0].body.content!.endsWith(`self-deploy:${goodId}`));
+  assert.match(f.sent[0].text, /部署成功 · `bbbbbbb`\nPID 11 → 12/);
+  assert.ok(f.sent[0].text.endsWith(`-# self-deploy:${goodId}`));
   assert.equal(f.state.readJob(goodId)?.notified, true);
   assert.equal(diagnostics.length, 1);
   assert.match(diagnostics[0], new RegExp(`任务 ${id}$`));
@@ -469,7 +512,7 @@ async function defaultHelperFixture(context: TestContext, outcome: "success" | "
     assert.equal(pid, previousPid);
     await monitor.scan();
     assert.equal(f.sent.length, 1);
-    assert.match(f.sent[0].body.content ?? "", /部署失败/);
+    assert.match(f.sent[0].text, /部署失败/);
   } else if (outcome !== "success") {
     const healthy = outcome === "forward-timeout";
     const summary = healthy ? `已自动回切至 ${oldId} 并通过健康核验` : `已自动回切至 ${oldId}（恢复健康尚未确认）`;
@@ -482,7 +525,7 @@ async function defaultHelperFixture(context: TestContext, outcome: "success" | "
     assert.deepEqual(snapshots, [[newPid, targetSha], [restoredPid, currentSha]]);
     await monitor.scan();
     assert.equal(f.sent.length, 1);
-    assert.ok(f.sent[0].body.content?.includes(summary));
+    assert.ok(f.sent[0].text.includes(summary));
   } else {
     assert.equal(result.status, "succeeded", result.error);
     assert.equal(result.previousPid, previousPid);
@@ -522,7 +565,7 @@ test("timeout receipt preserves verified recovery when the monitor finishes befo
   assert.equal(result.error, `部署等待超时，已自动回切至 ${release} 并通过健康核验`);
   assert.deepEqual(result.recovery, { autoRolledBack: true, restoredRelease: release, rollbackHealthy: true });
   assert.equal(f.sent.length, 1);
-  assert.ok(f.sent[0].body.content?.includes(result.error));
+  assert.ok(f.sent[0].text.includes(result.error));
 });
 
 test("helper reaps a stale PID, runs the queued job once, and leaves a receipt for the next process", async context => {
@@ -565,9 +608,10 @@ test("helper reaps a stale PID, runs the queued job once, and leaves a receipt f
   await monitor.scan();
   assert.equal(f.sent.length, 1);
   assert.equal(f.sent[0].channel, channelId);
-  assert.deepEqual(f.sent[0].body.allowed_mentions, { parse: [] });
+  assert.deepEqual(f.sent[0].body.allowed_mentions, { parse: [], replied_user: false });
+  assert.equal(f.sent[0].body.nonce, `self-deploy:${id}`);
   assert.equal(f.sent[0].body.enforce_nonce, true);
-  assert.match(f.sent[0].body.content!, /部署成功.*321 → 322/);
+  assert.match(f.sent[0].text, /部署成功.*321 → 322/s);
   assert.equal(f.state.readJob(id)?.notified, true);
 
   const cli = spawnSync(process.execPath, ["scripts/self_deploy_helper.mjs", "--state-dir", f.stateDir], { encoding: "utf8" });
@@ -607,21 +651,24 @@ test("the original monitor reports helper errors safely and reconciles a lost se
   assert.ok(!JSON.stringify(result).includes(token));
   const abort = new AbortController();
   context.after(() => abort.abort());
-  const monitor = createSelfDeployMonitor({ state: f.state, signal: abort.signal, async send(channel, body) {
-    await f.options.send(channel, body, abort.signal);
+  const monitor = createSelfDeployMonitor({ state: f.state, signal: abort.signal, async send(channel, message, options) {
+    await f.options.send(channel, message, options);
     throw new Error("response lost");
   }, async find(channel, marker) {
     assert.equal(channel, channelId);
     assert.equal(marker, `self-deploy:${id}`);
-    return f.sent.find(receipt => receipt.body.content!.endsWith(marker));
+    const port = createDiscordPort({ user: { id: "bot" }, rest: { async get() {
+      return f.sent.map(({ body }, index) => ({ ...body, id: String(index + 1), author: { id: "bot" } }));
+    } } } as unknown as Parameters<typeof createDiscordPort>[0], abort);
+    return port.findByMarker!(channel, marker, f.now());
   } });
   await monitor.scan();
   assert.equal(f.state.readJob(id)?.notified, false);
   await monitor.scan();
   assert.equal(f.state.readJob(id)?.notified, true);
   assert.equal(f.sent.length, 1);
-  assert.match(f.sent[0].body.content!, /部署失败/);
-  assert.ok(!f.sent[0].body.content!.includes(token));
+  assert.match(f.sent[0].text, /部署失败/);
+  assert.ok(!f.sent[0].text.includes(token));
 });
 
 test("helper rejects a healthy response when deploy or dist runtime SHA differs from confirmation", async context => {
@@ -672,7 +719,7 @@ test("monitor times out running work once and late helper completion cannot over
   assert.equal(f.state.readJob(id)?.status, "running");
   f.advance(1);
   await f.service.monitor.scan();
-  assert.match(f.sent[0].body.content!, /部署等待超时/);
+  assert.match(f.sent[0].text, /部署等待超时/);
   assert.match((await preview(f)).response(), /辅助进程仍在运行/);
   gate.resolve();
   await active;
@@ -693,7 +740,7 @@ test("a deployment receipt replaces unverified diagnostic text and keeps its rec
     redactSecrets: text => text.replaceAll("synthetic-private-detail", "[REDACTED]") });
   await monitor.scan();
   assert.equal(f.sent.length, 1);
-  assert.equal(f.sent[0].body.content, `部署失败，请检查 LaunchAgent 与本机日志。\n-# self-deploy:${id}`);
+  assert.equal(f.sent[0].text, `### 部署失败 · \`bbbbbbb\`\n请检查 LaunchAgent 与本机日志。\n-# self-deploy:${id}`);
   assert.equal(f.state.readJob(id)?.notified, true);
 });
 
@@ -719,7 +766,7 @@ test("post-merge confirmation is a hashed HumanGate card that confirms exactly l
   assert.match(String(card.body.nonce), /^[a-f0-9]{24}$/);
   assert.ok(String(card.body.nonce).length <= 25);
   assert.equal(card.body.enforce_nonce, true);
-  assert.deepEqual(card.body.allowed_mentions, { parse: [] });
+  assert.deepEqual(card.body.allowed_mentions, { parse: [], replied_user: false });
   const rendered = JSON.stringify(card.body);
   for (const expected of [current, target, "待更新 12 条提交", `rollout --apply --expected-sha ${target}`, "合入 #7", "45 秒",
     `hg:${result.gateId}:confirm`, `hg:${result.gateId}:cancel`, "确认部署", "取消", "REDACTED"]) {
@@ -754,12 +801,16 @@ test("post-merge confirmation is a hashed HumanGate card that confirms exactly l
   const cancel = interaction(`hg:${cancelled.gateId}:cancel`);
   assert.equal(await f.service.button(cancel.button), true);
   assert.match(cancel.response(), /已取消/);
+  assertValidV2Message(cancel.calls.at(-1)![1] as RenderedV2Message);
+  assert.ok(cancel.response().includes(`hg:${cancelled.gateId}:cancel`));
   assert.equal(f.state.readPending(cancelled.id), undefined);
   assert.deepEqual(f.kicked, []);
   // Any allowlisted operator may confirm the public card; the job is identical to /deploy.
   const operator = interaction(`hg:${result.gateId}:confirm`, { user: { id: secondaryOperator, bot: false } });
   assert.equal(await f.service.button(operator.button), true);
   assert.match(operator.response(), /已入队执行/);
+  assertValidV2Message(operator.calls.at(-1)![1] as RenderedV2Message);
+  assert.ok(operator.response().includes(`hg:${result.gateId}:confirm`));
   assert.deepEqual(f.kicked, [helperLabel]);
   assert.deepEqual(f.state.jobs().map(({ id, status, targetSha, currentSha, requestedBy, confirmedBy, preRestartTypecheck }) =>
     ({ id, status, targetSha, currentSha, requestedBy, confirmedBy, preRestartTypecheck })),
@@ -802,7 +853,8 @@ test("post-merge cards expire after five minutes and are never offered for unmer
   const diagnostics: string[] = [];
   const attempts: unknown[] = [];
   const options = { ...base.options, knownSecrets: () => [token], selfRepository, onError: (message: string) => diagnostics.push(message) };
-  const failing = createSelfDeploy({ ...options, async send(_channel, body) {
+  const failing = createSelfDeploy({ ...options, async send(_channel, message, body) {
+    assertValidV2Message(message);
     attempts.push(body.nonce);
     throw new Error("Discord unavailable");
   } })!;
@@ -813,7 +865,7 @@ test("post-merge cards expire after five minutes and are never offered for unmer
   await failing.button(premature.button);
   assert.match(premature.response(), /待送达确认/);
   assert.deepEqual(base.kicked, []);
-  const restarted = createSelfDeploy({ ...options, async send(_channel, body) { attempts.push(body.nonce); } })!;
+  const restarted = createSelfDeploy({ ...options, async send(_channel, message, body) { assertValidV2Message(message); attempts.push(body.nonce); } })!;
   assert.deepEqual(await restarted.postMerge(merge), { offered: true, id: pending!.id, gateId: pending!.gate!.gateId, targetSha: target });
   assert.deepEqual(attempts, [attempts[0], attempts[0]]);
   assert.equal(base.state.pending()[0]?.gate?.deliveryPending, undefined);
@@ -912,7 +964,8 @@ test("merge-card journal is durable before posting and reconciles the Discord re
   const journals: { sent: boolean; messageId?: string; nonce: string }[] = [];
   const nonces: string[] = [];
   const config = { ...base.options, knownSecrets: () => [token], selfRepository,
-    async send(_channel: string, body: RESTPostAPIChannelMessageJSONBody) {
+    async send(_channel: string, message: RenderedV2Message, body: { nonce: string }) {
+      assertValidV2Message(message);
       const pending = base.state.pending()[0];
       assert.equal(pending?.gate?.deliveryPending, true);
       assert.equal(journals.at(-1)?.sent, false);

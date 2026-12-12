@@ -19,6 +19,32 @@ function store(context: TestContext, suffix = "", knownSecrets: () => readonly s
   return { control, stateDir, db: control.db };
 }
 
+test("upgrade pre-card works twice without losing work, gate or card references", context => {
+  const dir = mkdtempSync(join(tmpdir(), "card-ref-"));
+  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  const original = new ControlStore(dir);
+  const input = { workId: "w_card", channelId: "123", repo: "owner/project", objective: "card migration" };
+  const work = original.createWork(input);
+  const gate = original.openGate({ ...input, kind: "approval", title: "Review", payload: "check" });
+  for (const column of ["last_card_message_id", "last_card_step_seq"]) {
+    if (original.db.prepare("PRAGMA table_info(works)").all().some(row => row.name === column)) {
+      original.db.exec(`ALTER TABLE works DROP COLUMN ${column}`);
+    }
+  }
+  original.close();
+  for (let pass = 0; pass < 2; pass++) {
+    const upgraded = new ControlStore(dir);
+    try {
+      assert.deepEqual(upgraded.db.prepare("PRAGMA foreign_key_check").all(), []);
+      assert.deepEqual(upgraded.getGate(gate.gateId), gate);
+      assert.deepEqual(upgraded.getWork(work.workId), { ...work, lastCardMessageId: pass ? "789" : null, lastCardStepSeq: pass ? 3 : null });
+      upgraded.setWorkCardRef(work.workId, "789", 3);
+      upgraded.setWorkCardRef(work.workId, "older", 2);
+      assert.equal(upgraded.getWork(work.workId)?.lastCardMessageId, "789");
+    } finally { upgraded.close(); }
+  }
+});
+
 test("unsettled works include sleeping leases and exclude terminal works", context => {
   const { control } = store(context);
   const statuses = ["running", "blocked", "idle_warm", "hibernated", "done", "stopped", "handed_off", "failed"] as const;

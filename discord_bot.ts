@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { Client, Events, GatewayIntentBits, Routes, Status, type ButtonInteraction, type ChatInputCommandInteraction } from "discord.js";
+import { Client, Events, GatewayIntentBits, Status } from "discord.js";
 import { configureControlModels } from "./bot_models.ts";
 import { logReady } from "./bot_ready.ts";
 import { exitAfterCleanup } from "./bot_shutdown.ts";
@@ -17,7 +17,6 @@ import { EventStore } from "./event_store.ts";
 import { createRelayTransport, type RelayTransport } from "./event_relay.ts";
 import { startHealthServer, type HealthSnapshot } from "./health_contract.ts";
 import { HerdrExecutor, type WorktreePort } from "./herdr_executor.ts";
-import { discordPresentationPort } from "./human_gate.ts";
 import { openNativeState, readNativeConfig, resolveSecret } from "./native_config.ts";
 import { openNativeGitHub } from "./native_github.ts";
 import { createPolicyProvider, type ControlPolicy, type PolicyProvider } from "./policy_provider.ts";
@@ -125,7 +124,9 @@ export async function openControlRuntime({ store, policy, port, github, isSelfAu
       throw error;
     }
   };
-  const discordPort: ControlDiscordPort = { ...port, send: (...args) => track("Discord 投递", () => port.send(...args)) };
+  const discordPort: ControlDiscordPort = { ...port, get opsChannelId() { return port.opsChannelId; },
+    send: (...args) => track("Discord 投递", () => port.send(...args)),
+    edit: (...args) => track("Discord 编辑", () => port.edit(...args)) };
   const runHerdr: typeof hcExec = args => track(`Herdr ${args[0]}`, () => hcExec(args));
   const requestGitHub: typeof github = (input, init) => track("GitHub HTTP", () => github(input, init), response => response.status >= 500 || response.status === 429);
   const eventTransport: RelayTransport = { ...relay,
@@ -160,7 +161,7 @@ export async function openControlRuntime({ store, policy, port, github, isSelfAu
   const tick = () => {
     const current = policy.current();
     const channel = opsChannel(current);
-    return watchdog.reportOnce(current, store, channel ? content => port.send(channel, content) : undefined);
+    return watchdog.reportOnce(current, store, channel ? content => port.send(channel, { kind: "text", content }) : undefined);
   };
   return { executor, plane, memory, eventBus, watchdog, tick, track };
 }
@@ -184,7 +185,7 @@ async function main() {
   healthServer = await startHealthServer({ ...first.webListener, getSnapshot: snapshot });
 
   const discord = client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent], allowedMentions: { parse: [] } });
-  const port = createDiscordPort(discord, shutdown);
+  const port = createDiscordPort(discord, shutdown, () => opsChannel(policy.current()));
   const github = await openNativeGitHub(config, shutdown.signal, undefined, undefined, { cooldownStore: events.cooldownStore(),
     allowReadRepository: repo => {
       const current = policy.current();
@@ -200,11 +201,8 @@ async function main() {
       const group = current.approverGroups.get(deploy.operatorGroup);
       return { deploy, guildId: current.discord.guildId, channelIds: current.discord.channelIds,
         discordOperators: group?.discordUserIds ?? [], githubOperators: group?.githubUserIds ?? [], selfRepository: selfRepository(current) };
-    }, find: (...args) => discordPresentationPort(discord).find(...args),
-    async send(channel, body, signal, files) { return discord.rest.post(Routes.channelMessages(channel), { body, signal, ...(files?.length ? { files: [...files] } : {}) }); },
-    onError: message => report(message) });
-  const deploy: DeployInteractions | undefined = selfDeploy && { slash: async interaction => selfDeploy.slash(interaction as ChatInputCommandInteraction),
-    button: interaction => selfDeploy.button(interaction as ButtonInteraction) };
+    }, find: port.findByMarker, send: port.send, onError: message => report(message) });
+  const deploy: DeployInteractions | undefined = selfDeploy;
 
   const relay = createRelayTransport(first.relay.baseUrl, first.relay.consumerId, resolveSecret(config.instance.relay.secretRef));
   const { executor, plane, memory, eventBus, watchdog, tick, track } = await openControlRuntime({ store, policy, port, github, isSelfAuthor: github.isSelfAuthor,

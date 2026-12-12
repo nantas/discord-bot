@@ -12,6 +12,8 @@ import { promisify } from "node:util";
 import { createAssistantMessageEventStream, type AssistantMessage, type ProviderStreams, type ToolCall } from "@earendil-works/pi-ai";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { Events, type Client } from "discord.js";
+import { ComponentType, type APIButtonComponentWithCustomId } from "discord.js";
+import { assertValidV2Message } from "./discord_cards.ts";
 import type { ControlPlane, ControlDiscordPort } from "./control_plane.ts";
 import { ControlStore, type WorkRecord } from "./control_store.ts";
 import type { ConversationPort } from "./conversation_memory.ts";
@@ -234,10 +236,17 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
       return { status: "removed" };
     },
   };
-  const messages: { channelId: string; content: string; options?: Parameters<ControlDiscordPort["send"]>[2] }[] = [];
-  const discord: ControlDiscordPort = { opsChannelId: options.buckets ? opsChannel : channel, async send(channelId, content, options) {
+  const messages: { channelId: string; content: string; buttons?: APIButtonComponentWithCustomId[]; options?: Parameters<ControlDiscordPort["send"]>[2] }[] = [];
+  const discord: ControlDiscordPort = { opsChannelId: options.buckets ? opsChannel : channel, async edit() { assert.fail("unexpected edit"); }, async send(channelId, message, options) {
     if (faults.sendDiscord) throw new Error("fixture Discord delivery offline");
-    messages.push({ channelId, content, options }); return String(messages.length);
+    if (message.kind === "text") messages.push({ channelId, content: message.content, options });
+    else {
+      assertValidV2Message(message);
+      const buttons = message.components.flatMap(part => part.type === ComponentType.Container ? part.components.flatMap(row =>
+        row.type === ComponentType.ActionRow ? row.components.filter((item): item is APIButtonComponentWithCustomId => item.type === ComponentType.Button && "custom_id" in item) : []) : []);
+      messages.push({ channelId, content: message.previewText!, options, buttons });
+    }
+    return String(messages.length);
   } };
   const snapshot = () => ({ ok: true, ready: faults.discordReady, pid: process.pid, startedAt: epoch, release: readRuntimeRelease(),
     worksCount: store.listActiveWorks().length, gatesCount: store.listOpenGates().length,
@@ -405,7 +414,7 @@ test("vertical A: Discord tool authorization, Relay string work ID, gate and com
   assert.equal(f.store.getWork(work.workId)?.status, "blocked");
   assert.match(gate.redactedPayload, /Confirm fixture containing/);
   assert.doesNotMatch(JSON.stringify(gate) + JSON.stringify(f.messages), /ghp_onlyForVerticalFixture|private-file/);
-  const card = f.messages.find(message => message.options?.buttons?.length);
+  const card = f.messages.find(message => message.buttons?.length);
   assert.equal(card?.channelId, channel);
   assert.match(card.content, /Review fixture/);
   assert.equal((await f.cli("status")).openGates, 1);
@@ -414,7 +423,7 @@ test("vertical A: Discord tool authorization, Relay string work ID, gate and com
   assert.equal(audit.complete, true);
   assert.equal(audit.works[0].herdr, "live");
   assert.equal(audit.works[0].work_id, work.workId);
-  const customId = card.options!.buttons![0]!.customId;
+  const customId = card.buttons![0]!.custom_id;
   assert.match((await f.plane.onButton({ customId, userId: outsider, channelId: channel }))!, /无权/);
   assert.match((await f.plane.onButton({ customId, userId: actor, channelId: channel }))!, /已通过/);
   await eventually(() => f.store.getWork(work.workId)?.status === "running");
@@ -562,14 +571,14 @@ test("vertical: an approved gate survives failed delivery and restart, keeps cus
   await f.executor.pollActive();
   const [gate] = f.store.listOpenGates(work.workId);
   assert.deepEqual(gate?.options, options);
-  const card = f.messages.find(message => message.options?.buttons?.length);
-  assert.deepEqual(card?.options?.buttons?.map(item => item.label), ["[批准] Ship the compatibility patch", "Hold for input", "[批准] Ship the alternative"]);
+  const card = f.messages.find(message => message.buttons?.length);
+  assert.deepEqual(card?.buttons?.map(item => item.label), ["[批准] Ship the compatibility patch", "Hold for input", "[批准] Ship the alternative"]);
   assert.match(await f.command("gate", `${gate!.gateId} reejct`), /选项无效/);
   assert.match(await f.command("gate", `${gate!.gateId} approve`), /选项无效/);
   assert.equal(f.store.getGate(gate!.gateId)?.status, "open");
   assert.equal(f.store.getPendingResume(work.workId), null);
   f.faults.sendWorker = true;
-  assert.match((await f.plane.onButton({ customId: card!.options!.buttons![0]!.customId, userId: actor, channelId: channel }))!, /回送待确认/);
+  assert.match((await f.plane.onButton({ customId: card!.buttons![0]!.custom_id, userId: actor, channelId: channel }))!, /回送待确认/);
   assert.equal(f.store.getGate(gate!.gateId)?.status, "approved");
   assert.equal(f.store.getGate(gate!.gateId)?.decisionOption, options[0].label);
   assert.match(await f.command("gate", `${gate!.gateId} Ship the alternative`), /已被处理/);
@@ -579,7 +588,7 @@ test("vertical: an approved gate survives failed delivery and restart, keeps cus
   await f.restart();
   await f.executor.pollActive();
   assert.equal(f.store.getPendingResume(work.workId)?.gateId, gate!.gateId);
-  assert.equal(f.messages.filter(item => item.options?.buttons?.length).length, 1);
+  assert.equal(f.messages.filter(item => item.buttons?.length).length, 1);
   f.faults.sendWorker = false;
   assert.equal((await f.executor.pollActive())[0]?.state, "running");
   assert.equal(f.store.getPendingResume(work.workId), null);

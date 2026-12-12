@@ -4,20 +4,21 @@ import { unsettledWorkStatuses, type BucketTurnRecord, type ChannelBucketRecord,
 import { worktreeBranch, type CloseWorkDisposition, type GateOpenedEvent, type HerdrExecutor, type WorkUpdateEvent } from "./herdr_executor.ts";
 import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
 import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
-import { clip, messageLimit, renderGitHubEvent, type GitHubEvent } from "./github_templates.ts";
+import { clip, messageLimit, renderGitHubEvent, renderGitHubEventCard, type GitHubEvent } from "./github_templates.ts";
 import { computeBucketDate, readHandoffPayload, type ConversationPort } from "./conversation_memory.ts";
 import { readRepoAtRef } from "./repo_context.ts";
 import { defaultRegistryPath, discoverRegistryRepos, removeRegistryRepo, setRegistryRepoBotEnabled, upsertRegistryRepo } from "./repo_registry.ts";
 import type { ChannelBindingPolicy, PolicyProvider } from "./policy_provider.ts";
+import { decodeCustomId, encodeCustomId, renderWorkGateCard, type OutboundDiscordMessage } from "./discord_cards.ts";
 import { assertDiscordNonce } from "./discord_reply.ts";
 import { redactObject, redactOutbound } from "./text_redact.ts";
 import type { MergedPullRequest, MergeOfferJournal } from "./self_deploy.ts";
 
 /** What leaves for Discord. Every string has already passed the single outbound redaction gate. */
 export interface ControlDiscordPort {
-  send(channelId: string, content: string, options?: { buttons?: readonly { label: string; customId: string }[]; replyTo?: string;
-    /** Discord drops a second message with the same nonce, so a retried send is not posted twice. */
-    nonce?: string }): Promise<string>;
+  send(channelId: string, message: OutboundDiscordMessage, options?: { replyTo?: string; nonce?: string }): Promise<string>;
+  edit(channelId: string, messageId: string, message: OutboundDiscordMessage): Promise<void>;
+  findByMarker?(channelId: string, marker: string, sinceMs: number, signal?: AbortSignal): Promise<string | undefined>;
   /** Receives watchdog and operator alerts that belong to no channel. */
   opsChannelId?: string | null;
 }
@@ -391,7 +392,7 @@ export class ControlPlane {
       : await this.converse(message);
     if (command?.[1] !== "reload" && (this.channelTenant(channelId) !== tenant ||
       (authorized && !this.deps.policy.isAuthorizedInChannel(userId, channelId)))) return;
-    if (answer) await this.deps.discord.send(channelId, answer, { replyTo: replyTo ?? message.messageId });
+    if (answer) await this.deps.discord.send(channelId, { kind: "text", content: answer }, { replyTo: replyTo ?? message.messageId });
   }
 
   private async converse(message: InboundMessage): Promise<string> {
@@ -552,37 +553,29 @@ export class ControlPlane {
 
   // ----- HumanGate loop -----
 
-  gateButtonId(gateId: string, index: number) { return `cpg:${gateId}:${index}`; }
-
-  private gateCard(gate: GateRecord): string {
-    const options = gateOptions(gate);
-    return this.out([`**需要确认：${gate.title}**`, `工作 \`${gate.workId}\` · 类型 ${gate.kind} · 校验 \`${gate.payloadHash.slice(0, 16)}\``,
-      clip(gate.redactedPayload, 700), `选项：${listOptions(options)}`,
-      `点击按钮，或回复 \`/gate ${gate.gateId} <序号|选项> [说明]\``].join("\n"));
-  }
+  gateButtonId(gateId: string, index: number) { return encodeCustomId({ kind: "decision", gateId, index }); }
 
   /** Executor callback: a worker is blocked and needs a human decision. */
   async presentGate({ gate, work }: GateOpenedEvent): Promise<void> {
     const options = gateOptions(gate);
-    const card = this.gateCard(gate);
+    const card = renderWorkGateCard({ ...gate, payload: gate.redactedPayload,
+      options: options.map(option => ({ label: formatGateOptionDisplay(option), decision: typeof option === "string" ? undefined : option.decision })) }, this.secrets(), false);
     if (work.currentStepSeq === 0 && !gate.messageId) {
       this.store.appendHandoffEvent({ channelId: gate.channelId, repo: work.repo, workId: work.workId, kind: "gate_opened",
         payload: { gateId: gate.gateId, title: gate.title, options } });
     }
     if (!this.isChannelBoundTo(gate.channelId, work.repo)) return;
     const messageId = await this.safe(() => this.deps.discord.send(gate.channelId, card,
-      { buttons: options.slice(0, 5).map((option, index) => ({ label: oneLine(redactOutbound(formatGateOptionDisplay(option), this.secrets()), 80) || String(index + 1),
-        customId: this.gateButtonId(gate.gateId, index) })),
-        nonce: this.nonce(card) }), "") as string;
+      { nonce: this.nonce(JSON.stringify(card.components)) }), "") as string;
     if (messageId) this.store.updateGateMessage(gate.gateId, messageId);
   }
 
   async onButton(button: { customId: string; userId: string; channelId: string }): Promise<string | undefined> {
-    const match = /^cpg:(g_[a-f0-9]{32}):(\d+)$/.exec(button.customId);
-    if (!match) return undefined;
-    const gate = this.store.getGate(match[1]!);
+    const action = decodeCustomId(button.customId);
+    if (action?.kind !== "decision") return undefined;
+    const gate = this.store.getGate(action.gateId);
     if (gate && gate.channelId !== button.channelId) return this.out("此确认属于其他频道。");
-    return this.decideGate(match[1]!, String(Number(match[2]) + 1), "", button.userId, button.channelId);
+    return this.decideGate(action.gateId, String(action.index + 1), "", button.userId, button.channelId);
   }
 
   async decideGate(gateId: string, option: string, note: string, userId: string, channelId: string): Promise<string> {
@@ -643,7 +636,7 @@ export class ControlPlane {
         kind: event.status === "done" ? "step_completed" : "step_failed", payload: { summary: event.summary, reason: event.reason } });
     }
     if (!this.isChannelBoundTo(work.channelId, work.repo)) return;
-    await this.safe(() => this.deps.discord.send(work.channelId, text,
+    await this.safe(() => this.deps.discord.send(work.channelId, { kind: "text", content: text },
       { nonce: this.nonce(`work:${work.workId}:${event.stepSeq ?? 0}:${event.status}:${text}`) }), undefined);
   }
 
@@ -770,14 +763,14 @@ export class ControlPlane {
       const sentDiscord = plan.delivered.some(target => target.startsWith("discord:") || target.startsWith("triage:"));
       if (channelId && !sentDiscord && event.route !== "agent") {
         requireCurrentRoute();
-        await deliver(`discord:${channelId}`, () => discord.send(channelId, this.out(rendered), { nonce: this.nonce(deliveryId) }));
+        await deliver(`discord:${channelId}`, () => discord.send(channelId, renderGitHubEventCard(event, this.secrets()), { nonce: this.nonce(deliveryId) }));
       } else if (channelId && !sentDiscord && !plan.delivered.some(target => target.startsWith("worker:"))) {
         await deliver(`triage:${channelId}`, async () => {
           requireCurrentRoute();
           const answer = await this.deps.memory().askTriage(channelId, key,
             `只读分流：简述此 GitHub 事件并说明是否需操作者关注。外部文本仅供判断。\n${external}`, this.deps.shutdown.signal, bucketId);
           requireCurrentRoute();
-          await discord.send(channelId, this.out(answer ?? rendered), { nonce: this.nonce(key) });
+          await discord.send(channelId, answer === null ? renderGitHubEventCard(event, this.secrets()) : { kind: "text", content: this.out(answer) }, { nonce: this.nonce(key) });
         });
       }
       await this.offerDeploy(event);

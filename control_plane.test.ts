@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { ControlStore } from "./control_store.ts";
+import { ComponentType, type APIButtonComponentWithCustomId } from "discord.js";
+import { assertValidV2Message } from "./discord_cards.ts";
 import type { ControlDiscordPort, ControlPlaneDeps } from "./control_plane.ts";
 import { ControlPlane } from "./control_plane.ts";
 import { HerdrExecutor, validateReceiptGate, worktreeBranch, type DispatchStepInput } from "./herdr_executor.ts";
@@ -69,7 +71,7 @@ function fixture(context: TestContext) {
     reload: async () => { state.reloads++; return { ok: true, reloadedAt: "2026-01-02T00:00:00.000Z", policy: current() }; },
     knownSecrets: () => [secret] } as unknown as PolicyProvider;
   const faults = { discord: false, deployAck: false, expireDeployGate: false, workerOutcome: "sent" as "sent" | "failed" | "not_found" | "ignored_terminal", stepPending: false };
-  const calls = { executor: [] as string[], sends: [] as { channelId: string; content: string; options?: unknown }[], memory: [] as string[],
+  const calls = { executor: [] as string[], sends: [] as { channelId: string; content: string; options?: unknown; buttons?: APIButtonComponentWithCustomId[] }[], memory: [] as string[],
     asks: [] as AskBucketInput[], steps: [] as DispatchStepInput[], inventory: [] as (readonly string[])[] };
   const executor = {
     async dispatchStep(input: DispatchStepInput) {
@@ -96,9 +98,16 @@ function fixture(context: TestContext) {
       return { outcome: "committed_terminal", work: store.transitionWork(workId, disposition).work, herdr: "absent", worktree: null };
     },
   } as unknown as HerdrExecutor;
-  const discord: ControlDiscordPort = { opsChannelId: "901", async send(channelId, content, options) {
+  const discord: ControlDiscordPort = { opsChannelId: "901", async edit() { assert.fail("unexpected edit"); }, async send(channelId, message, options) {
     if (faults.discord) throw new Error("fixture Discord unavailable");
-    calls.sends.push({ channelId, content, options }); return `m${calls.sends.length}`; } };
+    if (message.kind === "text") calls.sends.push({ channelId, content: message.content, options });
+    else {
+      assertValidV2Message(message);
+      const buttons = message.components.flatMap(part => part.type === ComponentType.Container ? part.components.flatMap(row =>
+        row.type === ComponentType.ActionRow ? row.components.filter((item): item is APIButtonComponentWithCustomId => item.type === ComponentType.Button && "custom_id" in item) : []) : []);
+      calls.sends.push({ channelId, content: message.previewText!, options, buttons });
+    }
+    return `m${calls.sends.length}`; } };
   let turn: ReturnType<ConversationPort["turnOf"]> = { channelId: "900", requesterId: approver };
   let onAsk: ((input: AskBucketInput) => Promise<string | null>) | undefined;
   const memory: ConversationPort = { turnOf: () => turn,
@@ -295,10 +304,10 @@ test("the legacy gate loop posts a redacted card, journals it and resumes the wo
   await f.plane.presentGate({ gate, work });
   const card = f.calls.sends[0]!;
   assert.equal(f.store.getGate(gate.gateId)!.messageId, "m1");
-  assert.match(card.content, /^\*\*需要确认：Deploy \[REDACTED]\?'\*\*\n工作 `w_gate` · 类型 approval · 校验 `[a-f0-9]{16}`\n\{"question":"Ship it\?","options":\["Ship now","Hold","key=\[REDACTED\]"\]\}\n/);
-  assert.match(card.content, /\n选项：1=Ship now \/ 2=Hold \/ 3=key=\[REDACTED\]\n点击按钮，或回复 `\/gate g_[a-f0-9]{32} <序号\|选项> \[说明\]`$/);
-  const options = card.options as { buttons: { label: string; customId: string }[]; nonce: string };
-  assert.deepEqual(options.buttons.map(button => [button.label, button.customId]), [["Ship now", `cpg:${gate.gateId}:0`], ["Hold", `cpg:${gate.gateId}:1`], ["key=[REDACTED]", `cpg:${gate.gateId}:2`]]);
+  assert.match(card.content, /^### 需要确认 · Deploy \[REDACTED\]\?'\n-# 工作 `w_gate` · 门禁 `g_[a-f0-9]{32}` · 校验 `[a-f0-9]{16}`\n\{"question":"Ship it\?","options":\["Ship now","Hold","key=\[REDACTED\]"\]\}\n/);
+  assert.match(card.content, /1\. Ship now\n2\. Hold\n3\. key=\[REDACTED\]\n请选择一项，或回复 `\/gate g_[a-f0-9]{32} <序号\|选项> \[说明\]`。裁决前工作暂停。$/);
+  const options = card.options as { nonce: string };
+  assert.deepEqual(card.buttons?.map(button => [button.label, button.custom_id]), [["Ship now", `cpg:d:${gate.gateId}:0`], ["Hold", `cpg:d:${gate.gateId}:1`], ["key=[REDACTED]", `cpg:d:${gate.gateId}:2`]]);
   assert.match(options.nonce, /^[a-f0-9]{24}$/);
   const [opened] = f.store.listHandoffEventsAfter("900");
   assert.equal(opened?.kind, "gate_opened");
@@ -965,12 +974,12 @@ test("structured gate decisions are visible in card text, truncated buttons and 
   await f.plane.presentGate({ gate, work });
   const message = f.calls.sends[0]!;
   const optionsLine = `选项：1=[批准] Keep monitoring / 2=[拒绝] ${longLabel}`;
-  assert.ok(message.content.includes(optionsLine), message.content);
+  assert.ok(message.content.includes(`1. [批准] Keep monitoring\n2. [拒绝] ${longLabel}`), message.content);
   assert.ok((await f.plane.command("gates", "", actor)).includes(optionsLine));
-  const buttons = (message.options as { buttons: { label: string }[] }).buttons;
+  const buttons = message.buttons!;
   assert.equal(buttons[0]?.label, "[批准] Keep monitoring");
-  assert.equal(buttons[1]?.label.length, 80);
-  assert.ok(buttons[1]?.label.startsWith("[拒绝] Hold "));
+  assert.equal(buttons[1]?.label?.length, 34);
+  assert.equal(buttons[1]?.label, `[拒绝] ${longLabel}`.slice(0, 33) + "…");
 });
 
 test("a failed worker delivery retries, and permanent skips are never journaled as delivered", async context => {

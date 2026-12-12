@@ -1,4 +1,6 @@
 import { redactOutbound } from "./text_redact.ts";
+import { parseSafeGitHubUrl } from "./discord_cards.ts";
+export { renderGitHubEventCard } from "./discord_cards.ts";
 
 export type GitHubEventType = "PushEvent" | "PullRequestEvent" | "IssuesEvent" | "ReleaseEvent" | "IssueCommentEvent"
   | "PullRequestReviewEvent" | "PullRequestReviewCommentEvent" | "CommitCommentEvent";
@@ -44,8 +46,6 @@ export type GitHubEventInput = Omit<GitHubEvent, "repository"> & { repository?: 
 /** Discord rejects messages past 2000 characters; the footer of a broadcast reserves the rest. */
 export const messageLimit = 2_000;
 const bodyLimit = 600;
-const githubUrl = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[^\s<>"'`\\]*)?$/;
-
 export function isReleaseAnnouncement(action?: string): boolean {
   return action === "published" || action === "released" || action === "prereleased";
 }
@@ -62,7 +62,7 @@ function excerpt(value: unknown, limit = bodyLimit): string {
 
 /** Links only to GitHub itself; any other URL stays plain text so external text cannot mint a card link. */
 export function githubLink(url: string | undefined, label: string): string {
-  return url && githubUrl.test(url) ? `[${label}](<${url}>)` : label;
+  return parseSafeGitHubUrl(url) ? `[${label}](<${url}>)` : label;
 }
 
 /** Cuts text without splitting a surrogate pair. */
