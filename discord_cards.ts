@@ -222,7 +222,7 @@ const stepStates = {
   idle_warm: [colors.amber, "热待命", "可继续派发任务，空闲 20 分钟后自动休眠。"],
   hibernated: [colors.slate, "已休眠", "工作已休眠，继续派发即可唤醒。"],
   done: [colors.green, "已完成", "工作租约已结束，无需操作。"], stopped: [colors.slate, "已停止", "工作租约已停止，无需操作。"],
-  handed_off: [colors.slate, "已移交人工", "工作现场已保留，请人工接手。"],
+  handed_off: [colors.slate, "已移交人工", "工作现场已保留，请人工接手。接手前工作树将持续保留，不会自动清理或推进。"],
   failed: [colors.red, "执行失败", "工作已终止，不会自动重试。请核对失败原因后重新派发任务。"],
 } as const;
 
@@ -289,7 +289,7 @@ export function renderWorkGateCard(view: WorkGateView, secrets: Secrets = [], al
     const actor = /^\d{1,20}$/.test(resolved.userId) ? `<@${resolved.userId}>` : line(resolved.userId, secrets, 60);
     const note = line(resolved.note ?? "", secrets, 500).replace(/[。！？.!?]+$/, "");
     const outcome = approved ? "工作将继续执行，无需操作。" : "工作已按拒绝处理，无需操作。";
-    parts.push(text(`### ${actor} ${status}「${line(resolved.option, secrets, 100) || "未命名选项"}」\n${outcome}${note ? `\n说明「${note}」` : ""}`));
+    parts.push(text(`### ${status} · ${actor} 选择「${line(resolved.option, secrets, 100) || "未命名选项"}」\n${outcome}${note ? `\n说明「${note}」` : ""}`));
     footer += ` · ${time(resolved.unix)}`;
   } else {
     const hint = view.closedReason ? "此确认已结束，无需操作。" : !options.length ? "暂无可选方案，请联系工作发起人核对。"
@@ -359,16 +359,15 @@ export function renderStatusCard(view: StatusView, secrets: Secrets = []) {
   const state = healthy ? "控制面状态" : !view.ok ? "服务异常" : !view.ready ? "Discord 未就绪" : "发布清单无效";
   const next = !view.ok ? "服务可能无法处理指令，请核对本机服务与部署日志，恢复后点击「刷新」复查。"
     : !view.ready ? "期间无法接收频道指令，请核对本机服务与部署日志，恢复后点击「刷新」复查。"
-    : !valid ? "新部署操作将被拦截，请核对本机发布目录与部署日志。"
+    : !valid ? "新部署操作将被拦截，请核对本机发布目录与部署日志，修复后点击「刷新」复查。"
     : !pending.length ? "服务运行正常，当前无待处理事项，无需操作。"
     : `服务运行正常，当前有 ${pending.join("、")}。${view.openGates || view.blocked ? "请点击下方按钮查看。" : ""}${view.pendingEffects ? "请核对操作回执。" : ""}`;
-  const version = !valid ? "发布清单无效" : release.mode === "checkout" ? "开发目录" : `\`dist\` ${sha(release.sha!)}`;
+  const version = !valid ? "" : release.mode === "checkout" ? "开发目录 · " : `\`dist\` ${sha(release.sha!)} · `;
   return card(healthy ? colors.green : colors.red, [
-    { type: C.Section, components: [text(`### ${state}\n${next}`),
-      text(`-# ${version} · PID ${view.pid} · 运行时 v${view.runtimeVersion}`)],
+    { type: C.Section, components: [text(`### ${state}\n${next}`)],
       accessory: button(viewId("status", "current"), "刷新") }, separator,
     text(`**运行中** ${view.running} · **阻塞工作** ${view.blocked}\n**热待命** ${view.idleWarm} · **已休眠** ${view.hibernated}`), separator,
-    text(`**待确认事项** ${view.openGates} · **待核查操作** ${view.pendingEffects} · **累计摩擦** ${view.frictions} 条\n-# 待核查操作指尚无明确回执的操作。摩擦记录包括失败、拒绝和移交。\n-# ${view.repos} 个仓库 · 策略加载 ${time(view.policyLoadedUnix)}`),
+    text(`**待确认事项** ${view.openGates} · **待核查操作** ${view.pendingEffects} · **累计摩擦** ${view.frictions} 条\n-# 待核查操作指尚无明确回执的操作。摩擦记录包括失败、拒绝和移交。\n-# ${version}PID ${view.pid} · 运行时 v${view.runtimeVersion} · ${view.repos} 个仓库 · 策略加载 ${time(view.policyLoadedUnix)}`),
     ...rows([button(viewId("works", "active"), "活跃租约"), button(viewId("gates", "open"), "待确认事项"), button(viewId("frictions", "recent"), "最近摩擦")]),
   ], secrets);
 }

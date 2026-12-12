@@ -328,7 +328,7 @@ test("private list copy distinguishes decisions, history and blocked work with c
   assert.doesNotMatch(pending.previewText!, /1=|选项：|g_[a-f0-9]{32}/);
   await f.plane.decideGate(gate.gateId, "2", "已暂停。", actor.userId, actor.channelId);
   const detail = cardResult(await execute(f.plane.planInteraction(click(`cpv:item:gates:${gate.gateId}`)), "defer_reply"));
-  assert.match(detail.previewText!, /已拒绝「reject」.*说明「已暂停」/s);
+  assert.match(detail.previewText!, /已拒绝 · <@42> 选择「reject」.*说明「已暂停」/s);
   assert.equal(controls(detail).buttons.length, 0);
   const history = cardResult(await execute(f.plane.planInteraction(slash("frictions")), "defer_reply"));
   assert.match(history.previewText!, /确认被拒绝 · `w_example` · <t:1767225600:R>.*是否继续.*原确认卡.*`\/works`/s);
@@ -525,7 +525,7 @@ test("the legacy gate loop posts a redacted card, journals it and resumes the wo
   assert.equal(await f.plane.command("gate", `${gate.gateId} 9`, actor), "选项无效。可用：1=Ship now / 2=Hold / 3=key=[REDACTED]");
   assert.equal(await f.plane.command("gate", `${gate.gateId} 2 hold ${secret} please`, actor), `确认 \`${gate.gateId}\` 已拒绝：Hold（hold [REDACTED] please）`);
   assert.equal(f.calls.edits[0].messageId, "m1");
-  assert.match(f.calls.edits[0].message.previewText!, /<@42> 已拒绝「Hold」.*说明「hold \[REDACTED\] please」/s);
+  assert.match(f.calls.edits[0].message.previewText!, /已拒绝 · <@42> 选择「Hold」.*说明「hold \[REDACTED\] please」/s);
   // The worker's objective keeps the verbatim title; the decision note is redacted before it leaves.
   assert.equal(f.calls.executor[0], `resume w_gate 确认 ${gate.gateId}「Deploy [REDACTED]?'」已被拒绝。决定：Hold。说明：hold [REDACTED] please。`);
   assert.equal(f.store.listFrictions({ kind: "gate_rejected" }).length, 1);
@@ -565,7 +565,7 @@ test("gate interactions share a single decision, including modal replay, conflic
   assert.equal(stored.decisionNote, "等待复核 [REDACTED]");
   assert.equal(f.calls.edits[0].messageId, stored.messageId);
   const edited = f.calls.edits[0].message;
-  assert.match(edited.previewText!, /^### <@42> 已拒绝「暂停」.*说明「等待复核 \[REDACTED\]」.*校验 `[a-f0-9]{16}` · <t:\d+:R>$/s);
+  assert.match(edited.previewText!, /^### 已拒绝 · <@42> 选择「暂停」.*说明「等待复核 \[REDACTED\]」.*校验 `[a-f0-9]{16}` · <t:\d+:R>$/s);
   assert.equal(controls(edited).color, 0xEF4444);
   assert.ok(controls(edited).buttons.every(b => b.disabled));
   f.faults.discord = false;
@@ -613,7 +613,7 @@ test("decision races and late modal submissions respect live gate and channel au
   const [approved, conflict] = await Promise.all([execute(f.plane.planInteraction(choice), "defer_update"), execute(f.plane.planInteraction(submit), "defer_reply")]);
   const resolved = cardResult(approved, "update");
   assert.equal(controls(resolved).color, 0x22C55E);
-  assert.match(resolved.previewText!, /<@42> 已批准「approve」/);
+  assert.match(resolved.previewText!, /已批准 · <@42> 选择「approve」/);
   assert.ok(controls(resolved).buttons.every(b => b.disabled));
   privateNotice(conflict, /已被处理/);
   assert.equal(f.calls.executor.length, 1);

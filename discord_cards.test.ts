@@ -55,6 +55,7 @@ test("work step lifetime, exact attachment threshold, redaction and Markdown iso
   for (const status of Object.keys(colors) as (keyof typeof colors)[]) {
     const message = renderWorkStepCard({ ...base, status, summary: hostile }, secrets);
     const actions = buttons(message, colors[status]);
+    if (status === "handed_off") assert.match(message.previewText!, /工作现场已保留，请人工接手。接手前工作树将持续保留，不会自动清理或推进。/);
     assert.deepEqual(actions.map(item => item.label), ["关闭并回收", "移交人工"]);
     assert.deepEqual(actions.map(item => item.custom_id), ["cpw:close:w_123:3", "cpw:handoff:w_123:3"]);
     assert.ok(actions.every(item => item.style === ButtonStyle.Secondary && item.disabled === !["idle_warm", "hibernated"].includes(status)));
@@ -150,7 +151,7 @@ test("work gates show semantic choices, safe notes, a Label modal and a disabled
   for (const decision of ["approved", "rejected"] as const) {
     const message = renderWorkGateCard({ ...gate, resolved: { decision, userId: "42", option: "选择", note: hostile, unix: 123 } }, secrets);
     assert.ok(buttons(message, decision === "approved" ? 0x22C55E : 0xEF4444).every(item => item.disabled));
-    assert.match(message.previewText!, /^### <@42> 已(批准|拒绝)「选择」\n.*无需操作。\n说明「.*」.*裁决前的背景.*<t:123:R>$/s);
+    assert.match(message.previewText!, /^### 已(批准|拒绝) · <@42> 选择「选择」\n.*无需操作。\n说明「.*」.*裁决前的背景.*<t:123:R>$/s);
     assert.doesNotMatch(message.previewText!, /@everyone|<@123>|https?:\/\//);
   }
   const modal = renderWorkGateModal({ ...gate, note: secret }, secrets);
@@ -198,7 +199,10 @@ test("step and gate overflow show at most six lines and preserve the original re
   assert.match(wide.previewText!, /省略 1 个字符/);
   const resolved = renderWorkGateCard({ ...gate, resolved: { decision: "approved", userId: "alex", option: "继续", note: "已核实。", unix: 123 } }, secrets);
   parts(resolved, 0x22C55E);
-  assert.match(resolved.previewText!, /^### alex 已批准「继续」\n工作将继续执行，无需操作。\n说明「已核实」\n裁决前的背景/);
+  assert.match(resolved.previewText!, /^### 已批准 · alex 选择「继续」\n工作将继续执行，无需操作。\n说明「已核实」\n裁决前的背景/);
+  const rejected = renderWorkGateCard({ ...gate, resolved: { decision: "rejected", userId: "sam", option: "不再兼容旧参数", unix: 123 } }, secrets);
+  parts(rejected, 0xEF4444);
+  assert.equal(rejected.previewText!.split("\n")[0], "### 已拒绝 · sam 选择「不再兼容旧参数」");
   assert.doesNotMatch(resolved.previewText!, /裁决：|。」/);
 });
 
@@ -210,17 +214,22 @@ test("status uses health, readiness and release validity and shows refresh, coun
   assert.ok(section.type === C.Section && section.accessory.type === C.Button && "label" in section.accessory);
   assert.equal(section.accessory.label, "刷新");
   assert.deepEqual(buttons(message, 0x22C55E).map(item => item.label), ["活跃租约", "待确认事项", "最近摩擦"]);
-  assert.match(message.previewText!, /5 项待确认事项、2 项阻塞工作、6 项待核查操作.*`dist` `aaaaaaa`.*PID 345.*运行中.*阻塞工作.*热待命.*已休眠.*待确认事项.*待核查操作.*累计摩擦.*<t:100:R>/s);
+  assert.equal(section.components.length, 1);
+  assert.match(message.previewText!, /5 项待确认事项、2 项阻塞工作、6 项待核查操作.*运行中.*阻塞工作.*热待命.*已休眠.*待确认事项.*待核查操作.*累计摩擦.*-# `dist` `aaaaaaa` · PID 345 · 运行时 v3 · 2 个仓库 · 策略加载 <t:100:R>$/s);
   assert.doesNotMatch(message.previewText!, /无需操作|待核查效应/);
   const quiet = renderStatusCard({ ...base, release: { mode: "checkout", sha: null }, blocked: 0, openGates: 0, pendingEffects: 0 });
   parts(quiet, 0x22C55E);
-  assert.match(quiet.previewText!, /服务运行正常，当前无待处理事项，无需操作。\n-# 开发目录 · PID/);
+  assert.match(quiet.previewText!, /服务运行正常，当前无待处理事项，无需操作。.*累计摩擦.*\n-# 开发目录 · PID/s);
   assert.doesNotMatch(message.previewText!, /a{40}|\{"/);
   for (const change of [{ ok: false }, { ready: false }, { release: { mode: "invalid", sha: null } }, { release: { mode: "dist", sha: "abc" } }]) {
     const error = renderStatusCard({ ...base, ...change });
     parts(error, 0xEF4444);
     assert.doesNotMatch(error.previewText!, /invalid|  ·|无需操作/);
-    if (change.release) assert.match(error.previewText!, /新部署操作将被拦截.*本机发布目录/);
+    if (change.release) {
+      assert.match(error.previewText!, /^### 发布清单无效\n新部署操作将被拦截，请核对本机发布目录与部署日志，修复后点击「刷新」复查。/);
+      assert.match(error.previewText!, /-# PID 345 · 运行时 v3 · 2 个仓库 · 策略加载 <t:100:R>$/);
+      assert.equal(error.previewText!.match(/发布清单无效/g)?.length, 1);
+    }
     if (change.ready === false) assert.match(error.previewText!, /无法接收频道指令.*刷新/);
   }
 });

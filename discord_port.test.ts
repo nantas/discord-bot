@@ -332,7 +332,7 @@ test("legacy gate decision clears controls and replies as text without sending V
   assert.deepEqual(f.errors, []);
   assert.equal(f.store.getGate(pending.gateId)?.status, "approved");
   const content = (edits[0] as { content: string }).content;
-  assert.match(content, /^### <@400> 已批准「approve」.*已完成复核/s);
+  assert.match(content, /^### 已批准 · <@400> 选择「approve」\n.*已完成复核/s);
   assert.deepEqual(edits, [{ content, components: [], allowedMentions: { parse: [], repliedUser: false } }]);
 });
 

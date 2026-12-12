@@ -440,7 +440,7 @@ test("vertical A: Discord tool authorization, Relay string work ID, gate and com
   assert.ok(confirmation.action === "reply" && confirmation.ephemeral && confirmation.message.kind === "text");
   assert.match(confirmation.message.content, /已通过.*记录已复核/);
   assert.equal(f.edits[0].messageId, gate.messageId);
-  assert.match(f.edits[0].message.previewText!, /<@10001> 已批准「Approve」.*说明「记录已复核」/s);
+  assert.match(f.edits[0].message.previewText!, /^### 已批准 · <@10001> 选择「Approve」\n.*说明「记录已复核」/s);
   const replay = f.plane.planInteraction({ ...source, kind: "button", customId });
   assert.equal(replay?.mode, "defer_update");
   const replayed = await replay.run();
