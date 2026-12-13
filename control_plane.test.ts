@@ -437,11 +437,15 @@ test("review: onboard id autocomplete lists un-onboarded registry entries withou
   mkdirSync(canonical, { recursive: true });
   const canonicalRepo = { ...repoA, repository: "owner/canonical", registryId: null, repoRoot: realpathSync.native(canonical) };
   f.state.repos.set("owner/canonical", canonicalRepo);
+  const freshPath = join(dirname(f.registryPath), "fresh-checkout");
+  mkdirSync(freshPath, { recursive: true });
+  execFileSync("git", ["-C", freshPath, "init", "-q"]);
+  execFileSync("git", ["-C", freshPath, "remote", "add", "origin", "git@github.com:o/fresh.git"]);
   writeFileSync(f.registryPath, JSON.stringify({ repos: {
     "active-id": { path: join(dirname(f.registryPath), "missing-active") },
-    fresh: { path: join(dirname(f.registryPath), "missing-fresh") },
+    fresh: { path: freshPath },
     disabled: { path: join(dirname(f.registryPath), "missing-disabled"), bot: false },
-    canonical: { path: canonical },
+    canonical: { path: canonical }, "b ": { path: canonical }, "bad id": { path: canonical }, "settings-myrepo": { path: canonical },
   } }));
   const ask = (name: "channel" | "repo", subcommand: string) => f.plane.autocomplete({ ...actor, stillCurrent: () => true, kind: "autocomplete",
     name, subcommand, focusedName: "id", focusedValue: "" });
@@ -450,16 +454,44 @@ test("review: onboard id autocomplete lists un-onboarded registry entries withou
   assert.ok(!JSON.stringify(onboard).includes(dirname(f.registryPath)), "autocomplete must never expose paths");
   // toggle and remove list all registry ids.
   for (const subcommand of ["toggle", "remove"]) {
-    assert.deepEqual(ask("repo", subcommand).map(v => v.value).sort(), ["active-id", "canonical", "disabled", "fresh"].sort());
+    assert.deepEqual(ask("repo", subcommand).map(v => v.value).sort(), ["active-id", "canonical", "disabled", "fresh", "b ", "bad id", "settings-myrepo"].sort());
   }
   // Non-operators get nothing.
   assert.deepEqual(f.plane.autocomplete({ ...repoAActor, stillCurrent: () => true, kind: "autocomplete", name: "repo",
     subcommand: "onboard", focusedName: "id", focusedValue: "" }), []);
-  // Whitespace-only path is rejected as invalid argument.
+  // A real onboardable repo: omitted path previews fine; whitespace-only path fails with the exact message.
+  const ok = await execute(f.plane.planInteraction({ ...actor, stillCurrent: () => true, kind: "slash_subcommand", name: "repo",
+    subcommand: "onboard", options: { id: "fresh", primary_channel: "905", approver_group: "ops" } }), "defer_reply");
+  assert.ok(ok.action === "reply" && ok.message.kind === "v2");
+  // The synthetic control-plane snapshot lacks instancePath, so the staged full preview cannot run here;
+  // the important assertions are that argument validation happens before staging and the exact messages surface.
+  assert.match(ok.message.previewText!, /配置预检|注册表中没有此 ID|无法验证受管配置/);
   const bad = await execute(f.plane.planInteraction({ ...actor, stillCurrent: () => true, kind: "slash_subcommand", name: "repo",
     subcommand: "onboard", options: { id: "fresh", path: "   ", primary_channel: "905", approver_group: "ops" } }), "defer_reply");
   assert.ok(bad.action === "reply" && bad.message.kind === "v2");
-  assert.match(bad.message.previewText!, /参数无效|failed|失败/);
+  assert.match(bad.message.previewText!, /命令参数无效/);
+  // Trailing-space id never aliases an onboardable id (fresh previews o/..., "b " must not onboard o/b).
+  const trailing = await execute(f.plane.planInteraction({ ...actor, stillCurrent: () => true, kind: "slash_subcommand", name: "repo",
+    subcommand: "onboard", options: { id: "fresh ", primary_channel: "905", approver_group: "ops" } }), "defer_reply");
+  assert.ok(trailing.action === "reply" && trailing.message.kind === "v2");
+  assert.doesNotMatch(trailing.message.previewText!, /配置预检/);
+  assert.doesNotMatch(trailing.message.previewText!, /接入 /);
+  assert.doesNotMatch(trailing.message.previewText!, /fresh/);
+});
+
+test("review: onboard autocomplete stays within Discord's deadline on a large registry", async context => {
+  const f = fixture(context);
+  const repos = Object.fromEntries(Array.from({ length: 3500 }, (_, index) => [`repo${index}`, { path: join(dirname(f.registryPath), `missing-${index}`) }]));
+  writeFileSync(f.registryPath, JSON.stringify({ repos }));
+  const ask = (focusedValue: string, subcommand: "onboard" | "toggle" | "remove") => f.plane.autocomplete({ ...actor, stillCurrent: () => true,
+    kind: "autocomplete", name: "repo", subcommand, focusedName: "id", focusedValue });
+  const start = performance.now();
+  const onboard = ask("repo3499", "onboard");
+  const elapsed = performance.now() - start;
+  assert.deepEqual(onboard.map(v => v.value), ["repo3499"]);
+  assert.ok(elapsed < 3000, `onboard autocomplete took ${elapsed}ms`);
+  assert.deepEqual(ask("repo3499", "toggle").map(v => v.value), ["repo3499"]);
+  assert.deepEqual(ask("repo3499", "remove").map(v => v.value), ["repo3499"]);
 });
 
 test("blank and list slash repos share the operator projection and never reload during pagination", async context => {

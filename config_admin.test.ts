@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { basename } from "node:path";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { ConfigAdmin, ConfigError, type ConfigAdminAction } from "./config_admin.ts";
 import { ControlStore } from "./control_store.ts";
@@ -400,7 +399,11 @@ test("review: onboard resolves omitted path from the registry and keeps every tr
   await assert.rejects(f.admin.preview({ kind: "repo_onboard", id: "unknown-id", primaryChannelId: "32", approverGroup: "team" }, operator),
     /注册表中没有此 ID，请提供受信仓库绝对路径/);
   // Registered path outside trusted roots still rejects.
-  writeFileSync(f.registryPath, JSON.stringify({ repos: { b: { path: join(f.root, "outside") } } }));
+  const outside = join(f.root, "outside");
+  mkdirSync(outside);
+  execFileSync("git", ["-C", outside, "init", "-q"]);
+  execFileSync("git", ["-C", outside, "remote", "add", "origin", "git@github.com:o/outside.git"]);
+  writeFileSync(f.registryPath, JSON.stringify({ repos: { b: { path: outside } } }));
   await assert.rejects(f.admin.preview({ kind: "repo_onboard", id: "b", primaryChannelId: "33", approverGroup: "team" }, operator), /trustedRoots|受信/);
   // Conflicting registered id with explicit path still rejects.
   const other = join(f.root, "trusted", "d");
@@ -430,6 +433,23 @@ test("review: onboard resolves omitted path from the registry and keeps every tr
   const refresh = await f.policy.reload("managed").catch(() => undefined);
   assert.ok(refresh?.ok);
   await assert.rejects(f.admin.preview({ kind: "channel_bind_repo", channelId: "21", repo: "o/gone", role: "topic" }, operator), /\/repo onboard/);
+});
+
+test("review: registry-derived paths and symlink targets cannot contain secrets", async t => {
+  for (const symlink of [false, true]) {
+    const f = await fixture(t);
+    const sensitive = join(f.root, "trusted", settingsSentinel);
+    renameSync(f.added, sensitive);
+    const path = symlink ? join(f.root, "trusted", "benign-link") : sensitive;
+    if (symlink) symlinkSync(sensitive, path);
+    writeFileSync(f.registryPath, JSON.stringify({ repos: { b: { path } } }));
+    const before = readFileSync(f.registryPath, "utf8");
+    await assert.rejects(f.admin.preview({ kind: "repo_onboard", id: "b", primaryChannelId: "30", approverGroup: "team" }, operator), /敏感/);
+    assert.deepEqual(f.state.checks, []);
+    assert.equal(readFileSync(f.registryPath, "utf8"), before);
+    assert.equal(existsSync(f.channelPath), false);
+    assert.equal(existsSync(join(f.workflows, "b.json")), false);
+  }
 });
 
 test("review: an unavailable registry directory gives a safe conflict instead of a raw filesystem error", async t => {

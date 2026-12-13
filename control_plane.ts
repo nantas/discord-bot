@@ -17,7 +17,6 @@ import { renderConfigPreviewCard, renderConfigReceiptCard, renderRepoRoutingModa
   renderWorkStepCard, type CardView, type InteractionPlan, type InteractionResult, type ListView, type OutboundDiscordMessage,
   type StatusView, type WorkGateView, type WorkStepView } from "./discord_cards.ts";
 import type { ConfigAutocomplete, ControlInteraction } from "./discord_port.ts";
-import { readOptionalLayerFile } from "./native_config.ts";
 import { assertDiscordNonce } from "./discord_reply.ts";
 import { redactObject, redactOutbound } from "./text_redact.ts";
 import type { MergedPullRequest, MergeOfferJournal } from "./self_deploy.ts";
@@ -192,7 +191,7 @@ function configAction({ name, subcommand, options }: Extract<ControlInteraction,
   if (defaultRoute !== undefined && defaultRoute !== "notice" && defaultRoute !== "agent") return invalid();
   if (subcommand === "config") return { kind: "repo_config", repo: required("repo").toLowerCase(), baseBranch, defaultRoute,
     approverGroup: optional("approver_group"), issueStageField: optional("issue_stage_field", false) };
-  const id = required("id");
+  const id = subcommand === "onboard" ? optional("id", false) ?? invalid() : required("id");
   if (subcommand === "onboard") return { kind: "repo_onboard", id, path: optional("path"), primaryChannelId: required("primary_channel"),
     approverGroup: required("approver_group"), githubApp: optional("github_app"), baseBranch, defaultRoute };
   if (subcommand === "remove") return { kind: "repo_remove", id };

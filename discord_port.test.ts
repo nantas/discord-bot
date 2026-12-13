@@ -667,6 +667,11 @@ test("review: /repo onboard autocompletes id and orders optional path after requ
   assert.equal(options[0].name, "id");
   assert.equal(options[0].required, true);
   assert.equal(options[0].autocomplete, true);
+  assert.deepEqual(options.filter(option => option.required).map(option => option.name), ["id", "primary_channel", "approver_group"]);
+  for (const subcommand of ["onboard", "toggle", "remove"]) {
+    const sub = repoCommand.options!.find(item => (item as { name: string }).name === subcommand) as { options: { name: string; autocomplete?: boolean }[] };
+    assert.equal(sub.options.find(option => option.name === "id")?.autocomplete, true);
+  }
   const path = options.find(option => option.name === "path");
   assert.ok(path);
   assert.equal(path.required, false);
