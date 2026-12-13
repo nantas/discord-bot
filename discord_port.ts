@@ -69,6 +69,13 @@ export function createDiscordPort(client: Pick<Client, "rest" | "user">, shutdow
   const deadline = (signal?: AbortSignal) => AbortSignal.any([shutdown.signal, AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]);
   return {
     get opsChannelId() { return opsChannel(); },
+    async startThread(channelId, messageId, name) {
+      const thread = await client.rest.post(Routes.threads(channelId, messageId), {
+        body: { name, auto_archive_duration: 4320 }, signal: deadline(),
+      }) as { id?: string };
+      if (!thread?.id) throw new Error("discord_thread_unknown");
+      return { threadId: thread.id };
+    },
     async send(channelId, message, options = {}) {
       if (options.nonce !== undefined) assertDiscordNonce(options.nonce);
       const signal = deadline();
@@ -111,7 +118,7 @@ export function createDiscordPort(client: Pick<Client, "rest" | "user">, shutdow
 }
 
 const changedBindingNotice = "频道绑定或操作权限已变更。";
-export type ControlInteraction = { userId: string; channelId: string; stillCurrent: () => boolean } & (
+export type ControlInteraction = { userId: string; channelId: string; parentChannelId?: string; stillCurrent: () => boolean } & (
   | { kind: "slash"; name: string; args: string }
   | { kind: "slash_subcommand"; name: "channel" | "repo"; subcommand: string; options: Record<string, string | number | boolean> }
   | { kind: "config_submit"; customId: string; fields: RoutingFields }
@@ -187,9 +194,9 @@ async function executePlan(interaction: DiscordInteraction, plan: InteractionPla
 
 /** Routes Discord input using the live binding and admission policy. */
 export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guildId: string; shutdown: AbortController;
-  controlPlane: Pick<ControlPlane, "handleMessage" | "command" | "onButton"> & { planInteraction?(input: ControlInteraction): InteractionPlan | undefined;
+  controlPlane: Pick<ControlPlane, "handleMessage" | "command" | "onButton" | "resolveEffectiveBinding"> & { planInteraction?(input: ControlInteraction): InteractionPlan | undefined;
     autocomplete?(input: ConfigAutocomplete): { name: string; value: string }[] };
-  policy: Pick<PolicyProvider, "resolveChannelBinding" | "isAuthorizedInChannel">;
+  policy: Pick<PolicyProvider, "isAuthorizedForBinding">;
   deploy?: DeployInteractions; onError: (error: unknown) => void }): () => Promise<unknown> {
   const running = new Set<Promise<void>>();
   const track = (task: Promise<unknown>) => {
@@ -201,7 +208,8 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
     if (deps.shutdown.signal.aborted || !message.inGuild() || message.guildId !== deps.guildId || message.author.bot) return;
     const { channelId } = message;
     const userId = message.author.id;
-    const binding = deps.policy.resolveChannelBinding(channelId);
+    const parentChannelId = message.channel?.isThread() ? message.channel.parentId ?? undefined : undefined;
+    const binding = deps.controlPlane.resolveEffectiveBinding(channelId, parentChannelId);
     if (!binding) return;
     const botId = client.user?.id;
     const content = message.content.trim();
@@ -211,17 +219,19 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
     if (!text) return;
     const addressed = prefixed || (!!botId && message.mentions.users.has(botId));
     const command = /^[/!][a-z_]+(?:[ \t\n]|$)/.test(text);
-    if (!addressed && !command && (binding.triggerMode !== "all_authorized" || !deps.policy.isAuthorizedInChannel(userId, channelId))) return;
-    track(deps.controlPlane.handleMessage({ channelId, userId, messageId: message.id, text, bot: false }));
+    if (!addressed && !command && (binding.triggerMode !== "all_authorized" || !deps.policy.isAuthorizedForBinding(userId, binding))) return;
+    track(deps.controlPlane.handleMessage({ channelId, parentChannelId, userId, messageId: message.id, text, bot: false }));
   });
   client.on(Events.InteractionCreate, interaction => {
     if (deps.shutdown.signal.aborted || !interaction.inGuild() || interaction.guildId !== deps.guildId || !interaction.channelId) return;
     const channelId = interaction.channelId;
-    const tenant = channelBindingTenant(deps.policy.resolveChannelBinding(channelId));
+    const parentChannelId = interaction.channel?.isThread() ? interaction.channel.parentId ?? undefined : undefined;
+    const binding = () => deps.controlPlane.resolveEffectiveBinding(channelId, parentChannelId);
+    const tenant = channelBindingTenant(binding());
     if (tenant === undefined) return;
     const userId = interaction.user.id;
-    const sameTenant = () => !deps.shutdown.signal.aborted && channelBindingTenant(deps.policy.resolveChannelBinding(channelId)) === tenant;
-    const stillCurrent = () => sameTenant() && deps.policy.isAuthorizedInChannel(userId, channelId);
+    const sameTenant = () => !deps.shutdown.signal.aborted && channelBindingTenant(binding()) === tenant;
+    const stillCurrent = () => sameTenant() && deps.policy.isAuthorizedForBinding(userId, binding());
     const failed = () => deps.onError(new Error("discord_interaction_failed"));
     const route = async () => {
       if (interaction.isAutocomplete?.()) {
@@ -242,7 +252,7 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
       }
       if (interaction.isButton() && /^(self-deploy|hg):/.test(interaction.customId)) return deps.deploy?.button(interaction, sameTenant);
       if (!stillCurrent()) return deny("该账号无权使用控制面。");
-      const actor = { channelId, userId, stillCurrent };
+      const actor = { channelId, parentChannelId, userId, stillCurrent };
       let input: ControlInteraction;
       if (interaction.isChatInputCommand()) {
         if (!names.has(interaction.commandName)) return;
@@ -262,7 +272,7 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
         }
       } else {
         const customId = interaction.customId;
-        if (!/^(cpg|cpw|cpv|cfg):/.test(customId)) return;
+        if (!/^(cpg|cpw|cpv|cpr|cpt|cfg):/.test(customId)) return;
         const action = decodeCustomId(customId);
         if (!action) return deny("此操作无效，请重新查询。");
         if (interaction.isModalSubmit?.() && action.kind === "config" && action.op === "submit") {

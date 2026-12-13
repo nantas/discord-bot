@@ -27,6 +27,7 @@ export type ConfigAdminAction = ChannelAction
 export type ConfigActor = { userId: string; channelId: string; stillCurrent: () => boolean };
 export interface ConfigAdminDeps {
   policy: PolicyProvider;
+  resolveBinding?: (channelId: string) => ChannelBindingPolicy | undefined;
   store: ControlStore;
   githubAppCheck?: (repo: string, app: string, signal: AbortSignal) => Promise<{ ok: true; actorId?: string } | { ok: false; reason: string }>;
   now?: () => number;
@@ -184,8 +185,9 @@ export class ConfigAdmin {
 
   private authorize(actor: ConfigActor, write = true) {
     const { policy } = this.deps;
-    if (!actor.stillCurrent() || !policy.isAuthorizedInChannel(actor.userId, actor.channelId)) reject(stale);
-    if (!write) return;
+    const binding = this.deps.resolveBinding ? this.deps.resolveBinding(actor.channelId) : policy.resolveChannelBinding(actor.channelId);
+    if (!actor.stillCurrent() || !policy.isAuthorizedForBinding(actor.userId, binding)) reject(stale);
+    if (!write) return binding;
     if (!policy.current().selfDeploy?.operatorGroup) reject("实例未配置 selfDeploy.operatorGroup，禁止通过 Discord 修改配置。");
     if (!isConfigOperator(policy, actor.userId)) reject("仅全局运维组成员可修改配置。");
   }
@@ -222,10 +224,10 @@ export class ConfigAdmin {
     const { policy } = this.deps;
     const snapshot = policy.current();
     const show = action.kind === "repo_config" && Object.entries(action).every(([key, value]) => key === "kind" || key === "repo" || value === undefined);
-    this.authorize(actor, !show);
+    const binding = this.authorize(actor, !show);
     if (show && action.kind === "repo_config") {
       const operator = isConfigOperator(policy, actor.userId);
-      if (!operator && !policy.canReadRepoInChannel(actor.userId, actor.channelId, action.repo)) reject("无权查看该仓库。");
+      if (!operator && !policy.canReadRepoForBinding(actor.userId, binding, action.repo)) reject("无权查看该仓库。");
       const workflow = snapshot.workflows.find(w => w.repository === action.repo);
       if (!workflow) reject("未找到 v2 工作流。");
       const file = snapshot.workflowFiles.get(action.repo)!;

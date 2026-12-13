@@ -31,18 +31,66 @@ test("upgrade pre-card works twice without losing work, gate or card references"
       original.db.exec(`ALTER TABLE works DROP COLUMN ${column}`);
     }
   }
+  original.db.exec("ALTER TABLE gates DROP COLUMN details_json; DROP TABLE channel_threads");
   original.close();
   for (let pass = 0; pass < 2; pass++) {
     const upgraded = new ControlStore(dir);
     try {
       assert.deepEqual(upgraded.db.prepare("PRAGMA foreign_key_check").all(), []);
       assert.deepEqual(upgraded.getGate(gate.gateId), gate);
+      assert.equal(upgraded.getGate(gate.gateId)?.details, null);
+      assert.equal(gate.payloadHash, sha256(canonicalJson({ kind: "approval", title: "Review", payload: "check" })));
+      const thread = { threadId: "321", parentChannelId: "123", repo: work.repo, sourceKind: "gate" as const,
+        sourceMessageId: "789", workId: work.workId, stepSeq: null, gateId: gate.gateId, title: "Review", seedContextRedacted: secret, createdBy: "22" };
+      if (!pass) {
+        upgraded.createChannelThread(thread);
+        upgraded.markThreadChunkSent(thread.threadId);
+      }
+      const saved = upgraded.getChannelThread(thread.threadId)!;
+      assert.deepEqual(saved, upgraded.getThreadBySourceMessage(thread.sourceMessageId));
+      assert.equal(saved.seededChunkCount, 1);
+      assert.doesNotMatch(saved.seedContextRedacted, /sk-live/);
+      assert.throws(() => upgraded.createChannelThread({ ...thread, threadId: "322" }), /UNIQUE/);
       assert.deepEqual(upgraded.getWork(work.workId), { ...work, lastCardMessageId: pass ? "789" : null, lastCardStepSeq: pass ? 3 : null });
       upgraded.setWorkCardRef(work.workId, "789", 3);
       upgraded.setWorkCardRef(work.workId, "older", 2);
       assert.equal(upgraded.getWork(work.workId)?.lastCardMessageId, "789");
     } finally { upgraded.close(); }
   }
+});
+
+test("structured gate hash covers every redacted detail and rejects stale and tampered approvals", context => {
+  const { control } = store(context);
+  const work = control.createWork({ workId: "w-gate", channelId: "11", repo: "owner/project", objective: "ship" });
+  const option = { label: "Yes", decision: "approved" as const, action: "merge", tradeoff: "risk", description: "soon" };
+  const input = { workId: work.workId, channelId: work.channelId, kind: "approval", title: "Ship?", payload: "Draft",
+    background: secret, impact: "everyone", recommendation: "wait", refs: ["a"], options: [option] };
+  const gate = control.openGate(input);
+  assert.doesNotMatch(JSON.stringify(gate), /sk-live/);
+  assert.equal(gate.details?.background, "[REDACTED]");
+  assert.deepEqual(gate.options, [option]);
+  for (const change of [{ background: "other" }, { impact: "small" }, { recommendation: "go" }, { refs: ["b"] },
+    ...["description", "action", "tradeoff"].map(key => ({ options: [{ ...option, [key]: "changed" }] }))]) {
+    const changed = control.openGate({ ...input, ...change });
+    assert.notEqual(gate.payloadHash, changed.payloadHash);
+    assert.throws(() => control.resolveGate({ gateId: changed.gateId, decision: "approved", decidedBy: "1", expectedPayloadHash: gate.payloadHash }), /gate_payload_mismatch/);
+  }
+  control.db.prepare("UPDATE gates SET details_json = '{}' WHERE gate_id = ?").run(gate.gateId);
+  assert.throws(() => control.resolveGate({ gateId: gate.gateId, decision: "approved", decidedBy: "1" }), /gate_payload_mismatch/);
+});
+
+test("nulling structured details cannot downgrade a gate into a legacy approval", context => {
+  const { control } = store(context);
+  const work = control.createWork({ workId: "w_hash", channelId: "1", repo: "o/r", objective: "review" });
+  const input = { workId: work.workId, channelId: work.channelId, kind: "approval", title: "Publish", payload: "Draft" };
+  const rich = control.openGate({ ...input, impact: "all users" });
+  control.db.prepare("UPDATE gates SET details_json = NULL WHERE gate_id = ?").run(rich.gateId);
+  const decision = { decision: "approved" as const, decidedBy: "11" };
+  assert.throws(() => control.resolveGate({ gateId: rich.gateId, ...decision, expectedPayloadHash: rich.payloadHash }), /gate_payload_mismatch/);
+  assert.equal(control.getGate(rich.gateId)?.status, "open");
+  const legacy = control.openGate(input);
+  assert.equal(legacy.details, null);
+  assert.equal(control.resolveGate({ gateId: legacy.gateId, ...decision, expectedPayloadHash: legacy.payloadHash }).gate.status, "approved");
 });
 
 test("unsettled works include sleeping leases and exclude terminal works", context => {
@@ -185,7 +233,7 @@ test("opening a populated legacy database twice is idempotent, violates no forei
 
       const core = [
         "bucket_turns", "bucket_turns_fts", "bucket_turns_fts_config", "bucket_turns_fts_data",
-        "bucket_turns_fts_docsize", "bucket_turns_fts_idx", "channel_buckets", "effects",
+        "bucket_turns_fts_docsize", "bucket_turns_fts_idx", "channel_buckets", "channel_threads", "effects",
         "event_cursors", "frictions", "gates", "handoff_events", "runtime_meta", "work_steps", "works",
       ];
       assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()
@@ -244,7 +292,7 @@ test("a fresh state directory gets the core tables, FTS5 shadow tables and pragm
   const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => String(row.name));
   assert.deepEqual(tables, [
     "bucket_turns", "bucket_turns_fts", "bucket_turns_fts_config", "bucket_turns_fts_data",
-    "bucket_turns_fts_docsize", "bucket_turns_fts_idx", "channel_buckets", "effects",
+    "bucket_turns_fts_docsize", "bucket_turns_fts_idx", "channel_buckets", "channel_threads", "effects",
     "event_cursors", "frictions", "gates", "handoff_events", "runtime_meta", "work_steps", "works",
   ]);
   assert.equal(db.prepare("PRAGMA foreign_keys").get()?.foreign_keys, 1);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ButtonStyle, ComponentType as C, MessageFlags } from "discord.js";
-import { assertValidModal, assertValidV2Message, decodeCustomId, encodeCustomId, listPageSize, parseSafeGitHubUrl,
+import { paginateMarkdown, safeMarkdown, gateMarkdown, renderMarkdownReader, assertValidModal, assertValidV2Message, decodeCustomId, encodeCustomId, listPageSize, parseSafeGitHubUrl,
   renderConfigPreviewCard, renderConfigReceiptCard, renderChannelListCard, renderRepoRoutingModal,
   renderBucketsListCard, renderDeployPreflightCard, renderDeployReceiptCard, renderDeployUpdateCard,
   renderFrictionsListCard, renderGatesListCard, renderGitHubEventCard, renderHumanGateV2Card, renderReposListCard,
@@ -36,12 +36,15 @@ test("gate, step and view ids round-trip, including legacy gates, while invalid 
   const actions: CardAction[] = [{ kind: "decision", gateId, index: 0 }, { kind: "modal", gateId }, { kind: "submit", gateId },
     { kind: "close", workId: "w_123", stepSeq: 9 }, { kind: "handoff", workId: "w_123", stepSeq: 3 },
     { kind: "view", view: "works", scope: "active", page: 0 }, { kind: "view", view: "buckets", scope: "repo", page: 7, token: "opaque-1" },
-    { kind: "item", view: "gates", id: gateId }];
+    { kind: "item", view: "gates", id: gateId }, { kind: "reader", source: "step", id: "w_1", stepSeq: 11, page: 2 },
+    { kind: "reader", source: "gate", id: gateId, page: 3 }, { kind: "reader", source: "work", id: "w_1", page: 1 },
+    { kind: "thread", source: "step", id: "w_1", stepSeq: 1 }, { kind: "thread", source: "gate", id: gateId }];
   for (const action of actions) assert.deepEqual(decodeCustomId(encodeCustomId(action)), action);
   assert.deepEqual(decodeCustomId(`cpg:${gateId}:0`), actions[0]);
   assert.equal(encodeCustomId(actions[0]), `cpg:d:${gateId}:0`);
   for (const id of [null, undefined, 5, "", "bad:works:a:1", "cpg:fake:0", `cpg:d:${gateId}:1:2`, `cpg:ms:${gateId}:0`,
     `cpg:${gateId}:00`, `cpg:${gateId}:1\n`, "cpw:run:w_123:2", "cpw:close:path/else:3", "cpw:close:w_123:-2", "cpw:handoff:w:1e2",
+    "cpr:step:w_1:2:0", "cpr:gate:bad:1", "cpr:work:w_1:-1", "cpr:step:w_1:1:2:3", "cpt:work:w_1", "cpt:step:w_1:01", "cpt:step:w_1", "cpt:gate:bad",
     "cpv:works:active:9007199254740992", "cpv:other:active:0", "cpv:item:unknown:1", "cpv:item:works:", "cpv:works:all:0:",
     "cpv:buckets:all:0:abc:def", "cpv:repos:a b:1", "cpv:works:all:1.5", `cpv:works:all:0:${"a".repeat(90)}`]) {
     assert.equal(decodeCustomId(id), null, String(id));
@@ -50,24 +53,95 @@ test("gate, step and view ids round-trip, including legacy gates, while invalid 
   assert.throws(() => encodeCustomId({ kind: "view", view: "works", scope: "all:2", page: 1 }));
 });
 
-test("work step lifetime, exact attachment threshold, redaction and Markdown isolation", () => {
+test("work step lifetime, inline threshold, redaction and Markdown isolation", () => {
   const base = { repo: "owner/repo", workId: "w_123", stepSeq: 3, branchName: `branch-${secret}` };
   const colors = { idle_warm: 0xF59E0B, hibernated: 0x64748B, done: 0x22C55E, stopped: 0x64748B, handed_off: 0x64748B, failed: 0xEF4444 };
   for (const status of Object.keys(colors) as (keyof typeof colors)[]) {
     const message = renderWorkStepCard({ ...base, status, summary: hostile }, secrets);
     const actions = buttons(message, colors[status]);
     if (status === "handed_off") assert.match(message.previewText!, /工作现场已保留，请人工接手。接手前工作树将持续保留，不会自动清理或推进。/);
-    assert.deepEqual(actions.map(item => item.label), ["关闭并回收", "移交人工"]);
-    assert.deepEqual(actions.map(item => item.custom_id), ["cpw:close:w_123:3", "cpw:handoff:w_123:3"]);
-    assert.ok(actions.every(item => item.style === ButtonStyle.Secondary && item.disabled === !["idle_warm", "hibernated"].includes(status)));
-    assert.doesNotMatch(message.previewText!, /^# 假|^> |\]\(|https?:\/\/|@everyone|<@123>/m);
+    assert.deepEqual(actions.map(item => item.label), ["关闭并回收", "移交人工", "查看完整摘要", "展开到子区"]);
+    assert.deepEqual(actions.map(item => item.custom_id), ["cpw:close:w_123:3", "cpw:handoff:w_123:3", "cpr:step:w_123:3:1", "cpt:step:w_123:3"]);
+    assert.ok(actions.every((item, i) => item.style === ButtonStyle.Secondary && item.disabled === (i < 2 && !["idle_warm", "hibernated"].includes(status))));
+    assert.match(message.previewText!, /^# 假标题/m);
+    assert.doesNotMatch(message.previewText!, /^> |\]\(|https?:\/\/|@everyone|<@123>/m);
   }
-  assert.equal(renderWorkStepCard({ ...base, status: "done", summary: "a".repeat(1600) }).files, undefined);
-  const long = renderWorkStepCard({ ...base, status: "done", summary: "a".repeat(1600), artifacts: [`output ${secret}`] }, secrets);
-  assert.equal(long.files?.[0].name, "step-3-summary.md");
-  assert.equal(long.files?.[0].data.toString(), `${"a".repeat(1600)}\n产物\n- output [REDACTED]`);
-  assert.match(long.previewText!, /省略 1200 个字符与 1 项产物，完整摘要与产物见附件 `step-3-summary.md`/);
-  assert.ok(parts(long, 0x22C55E).some(item => item.type === C.File && item.file.url === "attachment://step-3-summary.md"));
+  const inline = renderWorkStepCard({ ...base, status: "done", summary: "a".repeat(2800) }, secrets);
+  assert.ok(inline.previewText!.includes("a".repeat(2800)));
+  const long = renderWorkStepCard({ ...base, status: "done", summary: "a".repeat(2801), artifacts: [`output ${secret}`] }, secrets);
+  assert.equal(long.files, undefined);
+  assert.match(long.previewText!, /a{1800}.*产物.*output \[REDACTED\].*已节选/s);
+  assert.ok(!parts(long, 0x22C55E).some(item => item.type === C.File));
+});
+
+test("reader keeps every code point across Markdown sections and continued fences and neutralizes untrusted content", () => {
+  for (const marker of ["```", "````", "~~~"]) {
+    const code = "😀".repeat(6000);
+    const pages = paginateMarkdown(`## Header\n\nFirst paragraph\n\n${marker}ts\n${code}\n${marker}\n- end`, 96);
+    assert.ok(pages.length > 100);
+    assert.equal(pages.join("").match(/😀/gu)?.length, 6000);
+    assert.ok(pages.every(p => p.length <= 96 && p.isWellFormed()));
+    assert.ok(pages.slice(1, -1).every(p => p.startsWith(marker + "ts\n") && p.endsWith("\n" + marker)));
+    assert.match(pages.at(-1)!, /- end/);
+  }
+  const summary = "## Findings\n- `ok`\n```js\nconst x = 1\n```\nhttps://github.com/acme/widget-app/issues/1\n" +
+    "[review](https://github.com/acme/widget-app/issues/2) @everyone @here <@!123> <@&456> \u202e \u0000 /Users/me/secret sk-synthetic-secret " + secret;
+  const card = renderWorkStepCard({ repo: "o/r", workId: "w_1", stepSeq: 1, status: "done", summary }, secrets);
+  assert.match(card.previewText!, /## Findings\n- `ok`\n```js.*https:\/\/github.com.*\[LOCAL PATH\].*\[REDACTED\]/s);
+  assert.ok(card.previewText!.includes("[review](https://github.com/acme/widget-app/issues/2)"));
+  assert.doesNotMatch(card.previewText!, /@|\p{Cf}|\u0000|Users|sk-|synthetic/u);
+  assert.throws(() => paginateMarkdown(summary, 0));
+});
+
+test("Markdown neutralizes adjoining and disguised schemes in summaries, gates, details and readers", () => {
+  const target = "https://evil.com/phish";
+  const payloads = [`foo_${target}`, `x://a[click](${target})`, `x://a${target}`, `1${target}`,
+    `https://github.com/acme/r/issues/1?url=${target}`,
+    ...Array.from("\"'()[],;|<>（）`", delimiter => `x://a${delimiter}${target}`)];
+  const summary = payloads.join("\n");
+  const work = { workId: "w_links", repo: "o/r", stepSeq: 1, status: "done" as const, summary };
+  const messages = [renderWorkStepCard(work), renderWorkGateCard({ ...gate, payload: summary }, secrets),
+    renderDetailCard("links", summary), renderMarkdownReader({ source: "step", id: work.workId, stepSeq: 1 }, summary, 1)];
+  for (const output of [safeMarkdown(summary), ...messages.map(m => m.previewText!)]) {
+    assert.doesNotMatch(output, /:\/\//);
+    assert.equal(output.match(/evil\.com\/phish/g)?.length, payloads.length);
+  }
+  const trusted = "https://github.com/acme/repo/issues/1";
+  assert.equal(safeMarkdown(`[review](${trusted})`), `[review](${trusted})`);
+});
+
+test("gate modal falls back from blank descriptions and budgets readable multi-option summaries", () => {
+  const options = [
+    { label: "Ship", description: "  ", action: " Apply migration ", tradeoff: "downtime" },
+    { label: "Wait", description: "", action: "  ", tradeoff: " Delay launch " },
+    { label: "Manual", description: " Inspect changes ", action: "ignored for description" },
+    { label: "Partial", action: "x".repeat(102), tradeoff: "Keep previous versions" },
+  ];
+  const [summary, label] = renderWorkGateModal({ ...gate, options }, secrets).components;
+  assert.ok(label.type === C.Label && label.component.type === C.StringSelect);
+  assert.deepEqual(label.component.options.map(o => o.description), ["Apply migration", "Delay launch", "Inspect changes", "x".repeat(99) + "…"]);
+  assert.ok(summary.type === C.TextDisplay && summary.content.includes("Keep previous versions"));
+});
+
+test("gate modal bounds both its summary and selector to the same first 25 choices", () => {
+  const options = Array.from({ length: 350 }, (_, i) => ({ label: `choice-${i + 1}`, action: "Read files", tradeoff: "Requires careful review" }));
+  const modal = renderWorkGateModal({ ...gate, options }, secrets);
+  assertValidModal(modal);
+  const [summary, label] = modal.components;
+  assert.ok(summary.type === C.TextDisplay && summary.content.length <= 4000);
+  assert.match(summary.content, /choice-25.*Read files.*Requires careful review/);
+  assert.doesNotMatch(summary.content, /choice-26/);
+  assert.ok(label.type === C.Label && label.component.type === C.StringSelect && label.component.options.length === 25);
+  assert.equal(label.component.options[24].label, "choice-25");
+});
+
+test("modal rejects whitespace TextDisplays and overlong Label descriptions", () => {
+  const modal = renderWorkGateModal(gate, secrets);
+  const label = modal.components[1];
+  assert.ok(label.type === C.Label);
+  assertValidModal({ ...modal, components: [{ ...label, description: "a".repeat(100) }] });
+  assert.throws(() => assertValidModal({ ...modal, components: [{ type: C.TextDisplay, content: " \t\n" }, label] }), /modal_text/);
+  assert.throws(() => assertValidModal({ ...modal, components: [{ ...label, description: "a".repeat(101) }] }), /modal_label/);
 });
 
 test("empty and bidi-only content, options and descriptions remain valid after sanitization", () => {
@@ -81,7 +155,7 @@ test("empty and bidi-only content, options and descriptions remain valid after s
     assert.ok(button.label?.trim());
     const modal = renderWorkGateModal(view, secrets);
     assertValidModal(modal);
-    const select = modal.components[0];
+    const select = modal.components[1];
     assert.ok(select.type === C.Label && select.component.type === C.StringSelect);
     assert.ok(select.component.options[0].label.trim());
     assert.ok(!("description" in select.component.options[0]));
@@ -110,7 +184,7 @@ test("legacy routing keys cannot create controls or unsafe attachment filenames"
   const workId = "owner/repo:123";
   const result = renderWorkStepCard({ workId, repo: "a/b", stepSeq: 0, status: "idle_warm", summary: "x".repeat(1601) });
   assert.equal(buttons(result, 0xF59E0B).length, 0);
-  assert.ok(!result.files![0].name.includes("/"));
+  assert.equal(result.files, undefined);
   const list = renderWorksListCard({ items: [{ title: workId, id: workId }], total: 1, scope: "all", page: 0 });
   assert.ok(!parts(list, 0x3B82F6).some(c => c.type === C.Section));
 });
@@ -136,22 +210,23 @@ test("legacy and superseded work cards describe their own receipt and reserve th
   const legacy = renderWorkStepCard({ ...base, stepSeq: 0, summary: "x".repeat(1601) });
   parts(legacy, 0xF59E0B);
   assert.doesNotMatch(legacy.previewText!, /第 0 步/);
-  assert.equal(legacy.files?.[0].name, "work-w_synthetic-summary.md");
+  assert.equal(legacy.files, undefined);
+  assert.match(legacy.previewText!, /x{1601}/);
   const prior = renderWorkStepCard({ ...base, stepSeq: 1, actionsDisabled: true });
   assert.match(prior.previewText!, /第 1 步 · 热待命\n已有更新步骤，本卡记录仅供查看，无需在本卡操作。.*`\/works`/);
-  assert.ok(buttons(prior, 0xF59E0B).every(button => button.disabled));
+  assert.deepEqual(buttons(prior, 0xF59E0B).map(b => b.disabled), [true, true, false, false]);
   assert.throws(() => renderWorksListCard({ scope: "filter", page: 0, total: 0, items: [] }), /list_scope/);
 });
 
 test("work gates show semantic choices, safe notes, a Label modal and a disabled resolution", () => {
   const open = buttons(renderWorkGateCard(gate, secrets), 0xF59E0B);
-  assert.deepEqual(open.map(item => item.style), [ButtonStyle.Success, ButtonStyle.Danger, ButtonStyle.Secondary, ButtonStyle.Secondary]);
+  assert.deepEqual(open.map(item => item.style), [ButtonStyle.Success, ButtonStyle.Danger, ...Array(4).fill(ButtonStyle.Secondary)]);
   assert.equal(open[0].label, "批准 · 同意 [REDACTED]");
-  assert.equal(open.at(-1)!.label, "附说明裁决…");
-  assert.equal(open.at(-1)!.custom_id, `cpg:m:${gateId}`);
+  assert.deepEqual(open.slice(-3).map(b => b.label), ["附说明裁决…", "查看完整背景", "展开到子区"]);
+  assert.equal(open.at(-3)!.custom_id, `cpg:m:${gateId}`);
   for (const decision of ["approved", "rejected"] as const) {
     const message = renderWorkGateCard({ ...gate, resolved: { decision, userId: "42", option: "选择", note: hostile, unix: 123 } }, secrets);
-    assert.ok(buttons(message, decision === "approved" ? 0x22C55E : 0xEF4444).every(item => item.disabled));
+    assert.deepEqual(buttons(message, decision === "approved" ? 0x22C55E : 0xEF4444).map(item => item.disabled), [true,true,true,true,false,false]);
     assert.match(message.previewText!, /^### 已(批准|拒绝) · <@42> 选择「选择」\n.*无需操作。\n说明「.*」.*裁决前的背景.*<t:123:R>$/s);
     assert.doesNotMatch(message.previewText!, /@everyone|<@123>|https?:\/\//);
   }
@@ -160,7 +235,8 @@ test("work gates show semantic choices, safe notes, a Label modal and a disabled
   assert.equal(modal.custom_id, `cpg:ms:${gateId}`);
   assert.equal(modal.title, "裁决 · 发布 [REDACTED]");
   assert.ok(!JSON.stringify(modal).includes(secret));
-  const [choice, note] = modal.components;
+  const [context, choice, note] = modal.components;
+  assert.ok(context.type === C.TextDisplay && context.content.includes("待裁决问题"));
   assert.ok(choice.type === C.Label && choice.component.type === C.StringSelect);
   assert.deepEqual(choice.component.options[0], { label: "批准 · 同意 [REDACTED]", value: "0", description: "[REDACTED]" });
   assert.ok(note.type === C.Label && note.component.type === C.TextInput);
@@ -168,36 +244,50 @@ test("work gates show semantic choices, safe notes, a Label modal and a disabled
   const many = Array.from({ length: 25 }, (_, i) => ({ label: `${i}${"长".repeat(98)}` }));
   const large = renderWorkGateCard({ ...gate, options: many, payload: "x".repeat(4000) }, secrets);
   assert.ok(large.previewText?.includes(many[24].label));
-  assert.equal(buttons(large, 0xF59E0B).length, 26);
+  assert.equal(buttons(large, 0xF59E0B).length, 28);
+  const full = { ...gate, repo: "owner/project", stepSeq: 2, branchName: "a".repeat(180), objective: "t".repeat(4000),
+    options: many.map(o => ({ ...o, action: "a".repeat(300), tradeoff: "b".repeat(300) })), payload: "c".repeat(4000), background: "d".repeat(4000),
+    summary: "s".repeat(8000), impact: "i".repeat(1500), recommendation: "r".repeat(600), refs: Array(10).fill("e".repeat(300)),
+    artifacts: Array(50).fill("f".repeat(500)) };
+  for (const resolved of [undefined, { decision: "approved" as const, userId: "42", option: "o".repeat(100), note: "n".repeat(500), unix: 42 }]) {
+    const message = renderWorkGateCard({ ...full, resolved }, secrets);
+    assertValidV2Message(message);
+    assert.ok(message.previewText!.length <= 4000);
+    assert.match(message.previewText!, /任务目标.*本步背景.*影响.*工兵建议.*方案对比.*关联资料与产物/s);
+  }
   const localized = renderWorkGateModal(gate, [secret, "说明", "选项", "请选择一项", "理由"]);
   assert.doesNotMatch(JSON.stringify(localized), /说明|选项|请选择一项|理由/);
   const human = renderHumanGateV2Card({ textBlocks: [hostile], buttons: [{ optionId: "confirm", label: secret, customId: "hg:a:confirm" }],
-    attachment: { filename: "draft.md", bytes: Buffer.from(`notes ${secret}`) } }, secrets);
+    attachment: { filename: "draft.diff", bytes: Buffer.from(`notes ${secret}`) } }, secrets);
   assert.equal(human.files![0].data.toString(), "notes [REDACTED]");
   const overflow = renderWorkGateCard({ ...gate, payload: "资料".repeat(1000) + secret }, secrets);
-  assert.equal(overflow.files?.[0].data.toString(), "资料".repeat(1000) + "[REDACTED]");
-  assert.match(overflow.previewText!, /省略 \d+ 个字符.*附件/);
+  assert.equal(overflow.files, undefined);
+  assert.ok(overflow.previewText!.includes("资料".repeat(1000) + "[REDACTED]"));
   assert.equal(buttons(human, 0xF59E0B)[0].style, ButtonStyle.Danger);
 });
 
-test("step and gate overflow show at most six lines and preserve the original redacted attachments", () => {
+test("step and gate retain Markdown, compare rich choices and page the entire redacted dossier", () => {
   const summary = Array.from({ length: 80 }, (_, i) => `记录 ${i + 1} · ${"内容".repeat(10)}`).join("\n");
   const step = renderWorkStepCard({ repo: "acme/widget-app", workId: "w_widget", stepSeq: 2, branchName: "feature/filters", status: "idle_warm",
     summary, artifacts: ["docs/check.md", `notes/${secret}`] }, secrets);
   parts(step, 0xF59E0B);
-  assert.equal(step.previewText!.split("\n").filter(row => row.startsWith("记录")).length, 6);
-  assert.match(step.previewText!, /关闭并回收.*清理干净的工作树.*移交人工.*保留现场.*省略 \d+ 个字符与 2 项产物.*`step-2-summary.md`.*分支 `feature\/filters`$/s);
-  assert.equal(step.files![0].data.toString(), `${summary}\n产物\n- docs/check.md\n- notes/[REDACTED]`);
-  const input = { ...gate, payload: summary.split("\n").slice(0, 7).join("\n") };
+  assert.equal(step.previewText!.split("\n").filter(row => row.startsWith("记录")).length, 80);
+  assert.match(step.previewText!, /关闭并回收.*清理干净的工作树.*移交人工.*保留现场.*docs\/check.md.*notes\/\[REDACTED\].*分支 `feature\/filters`$/s);
+  assert.equal(step.files, undefined);
+  const input = { ...gate, repo: "acme/widget-app", branchName: "feat/test", stepSeq: 2, objective: "稳定交付", background: "上一步已完成",
+    impact: "影响所有读者", recommendation: "建议暂缓", refs: ["https://github.com/acme/widget-app/issues/4"], artifacts: ["some.md"],
+    options: [{ label: "继续", decision: "approved" as const, action: "更新接口", tradeoff: "需要迁移" }], payload: summary };
   const approval = renderWorkGateCard(input, secrets);
   parts(approval, 0xF59E0B);
-  assert.match(approval.previewText!, /^### 等待确认.*裁决前工作暂停.*1\. 批准 · 同意.*2\. 拒绝 · 拒绝.*记录 1 .*记录 6 .*完整背景见附件 `gate-g_.*-# 工作 `w_123`.*`\/gate /s);
-  assert.doesNotMatch(approval.previewText!, /记录 7/);
-  assert.equal(approval.files![0].data.toString(), input.payload);
-  const wide = renderWorkGateCard({ ...gate, payload: "甲".repeat(401) }, secrets);
-  parts(wide, 0xF59E0B);
-  assert.equal(wide.previewText!.match(/甲/g)?.length, 400);
-  assert.match(wide.previewText!, /省略 1 个字符/);
+  assert.match(approval.previewText!, /^### 等待确认.*裁决前工作暂停.*feat\/test.*第 2 步.*记录 80 .*稳定交付.*上一步已完成.*影响所有读者.*工兵建议，由你裁决.*建议暂缓.*批准 · 继续.*更新接口.*需要迁移.*https:.*some.md.*`\/gate /s);
+  assert.equal(approval.files, undefined);
+  const [info, choices] = renderWorkGateModal(input, secrets).components;
+  assert.ok(info.type === C.TextDisplay && info.content.length <= 1000 && /记录 1.*影响所有读者.*建议暂缓.*继续/s.test(info.content));
+  assert.ok(choices.type === C.Label && choices.component.type === C.StringSelect && choices.component.options[0].description === "更新接口");
+  const dossier = gateMarkdown({ ...input, background: "甲".repeat(4000) + secret }, secrets);
+  const reader = renderMarkdownReader({ source: "gate", id: gateId }, dossier, 3, secrets);
+  parts(reader, 0x3B82F6);
+  assert.match(reader.previewText!, /3 \/ 3.*\[REDACTED\].*some.md/s);
   const resolved = renderWorkGateCard({ ...gate, resolved: { decision: "approved", userId: "alex", option: "继续", note: "已核实。", unix: 123 } }, secrets);
   parts(resolved, 0x22C55E);
   assert.match(resolved.previewText!, /^### 已批准 · alex 选择「继续」\n工作将继续执行，无需操作。\n说明「已核实」\n裁决前的背景/);
@@ -311,7 +401,11 @@ test("guards reject invalid sections, excessive nested counts, text, orphan file
     assert.throws(() => validate(patch), /invalid_discord_/);
   }
   const modal = renderWorkGateModal(gate, secrets);
-  const label = modal.components[0];
+  const label = modal.components[1];
+  const block = { type: C.TextDisplay as const, content: "a".repeat(2000) };
+  assertValidModal({ ...modal, components: [block, block, label] });
+  assert.throws(() => assertValidModal({ ...modal, components: [block, block, { ...block, content: "z" }] }), /modal_text/);
+  assert.throws(() => assertValidModal({ ...modal, components: [{ ...block, content: "" }] }), /modal_text/);
   assert.ok(label.type === C.Label);
   for (const patch of [{ title: "x".repeat(46) }, { components: [] }, { components: Array(6).fill(label) },
     { components: [{ ...label, label: "x".repeat(46) }] }, { components: [{ ...label, component: { ...label.component, disabled: true } }] }]) {

@@ -103,6 +103,30 @@ test("uses the local 04:00 cutoff and rolls over calendar boundaries", () => {
   for (const cutoff of [-1, 24, 4.5, NaN]) assert.throws(() => computeBucketDate(0, cutoff), RangeError);
 });
 
+test("thread seed and handoffs commit once across restart, independent of a higher parent watermark", async context => {
+  const data = fixture(context);
+  const thread = { ...askInput, channelId: "901", threadSeed: "parent w_lease on feat/example", text: "Child question" };
+  data.store.appendHandoffEvent({ channelId: thread.channelId, repo: "fixture/repo", kind: "step_completed", payload: "child first" });
+  data.appendFirst();
+  const initial = await data.open();
+  try {
+    await initial.askBucket(askInput);
+    await initial.askBucket(thread);
+  } finally { await initial.close(); }
+  const memory = await data.open();
+  try {
+    data.store.appendHandoffEvent({ channelId: thread.channelId, repo: "fixture/repo", kind: "step_completed", payload: "child second" });
+    data.appendSecond();
+    await memory.askBucket({ ...askInput, requestId: "q2" });
+    await memory.askBucket({ ...thread, requestId: "q3", text: "Child next" });
+    const child = data.history.at(-1)!.join("\n");
+    assert.match(child, /parent w_lease on feat\/example.*child first.*Child question.*child second.*Child next/s);
+    assert.equal(child.match(/子区来源/g)?.length, 1);
+    assert.doesNotMatch(child, /检查通过|等待评审|现在怎么样/);
+    assert.doesNotMatch(data.history.at(-2)!.join("\n"), /child|子区来源/i);
+  } finally { await memory.close(); }
+});
+
 test("restarts before ask, then admits three ledger events in order before the operator input", async context => {
   const data = fixture(context);
   const initial = await data.open();

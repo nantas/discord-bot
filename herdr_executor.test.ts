@@ -582,10 +582,22 @@ test("parseWorkReceipt enforces the contract and renderTask documents it", () =>
     [{ kind: "approval", title: "t", payload: "p", options: [""] }, "receipt_invalid_gate_options"],
   ];
   for (const [gate, error] of gates) assert.deepEqual(validateReceiptGate(gate), { ok: false, error }, JSON.stringify(gate));
+  const choice = { label: "Ship", decision: "approved", description: "d".repeat(100), action: "a".repeat(300), tradeoff: "t".repeat(300) };
+  const rich = { kind: "approval", title: "Ship?", payload: "now?", background: "b".repeat(4000), impact: "i".repeat(1500),
+    recommendation: "r".repeat(600), refs: Array(10).fill("p".repeat(300)), options: [choice] };
+  assert.deepEqual(validateReceiptGate(rich), { ok: true, gate: rich });
+  for (const field of ["background", "impact", "recommendation"] as const) {
+    assert.equal(validateReceiptGate({ ...rich, [field]: rich[field] + "!" }).ok, false);
+  }
+  for (const field of ["action", "tradeoff", "description"] as const) {
+    assert.equal(validateReceiptGate({ ...rich, options: [{ ...choice, [field]: choice[field] + "!" }] }).ok, false);
+  }
+  for (const refs of [Array(11).fill("x"), ["x".repeat(301)], [false]]) assert.equal(validateReceiptGate({ ...rich, refs }).ok, false);
   assert.deepEqual(validateReceiptGate({ kind: "approval", title: "Ship?", payload: { a: 1 }, options: ["Yes", "No"] }),
     { ok: true, gate: { kind: "approval", title: "Ship?", payload: { a: 1 }, options: ["Yes", "No"] } });
   const task = renderTask({ workId: "w-1", objective: "goal", repo: "owner/repo", worktreePath: "/wt", branch: "durable/abc", baseBranch: "dev", taskPath: "/wt-task.md", receiptPath: "/receipt.json" });
-  for (const needle of ["goal", "`owner/repo`", "/wt", "durable/abc", "`dev`", "/receipt.json", '"status": "completed" | "blocked" | "failed"', "Never touch", "main checkout"]) {
+  for (const needle of ["goal", "`owner/repo`", "/wt", "durable/abc", "`dev`", "/receipt.json", '"status": "completed" | "blocked" | "failed"', "Never touch", "main checkout",
+    "background", "impact", "recommendation", "refs", "description", "tradeoff", "action"]) {
     assert.ok(task.includes(needle), needle);
   }
 });

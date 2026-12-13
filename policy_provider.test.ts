@@ -157,6 +157,11 @@ test("one primary, two topics and global ops resolve with strict single-repo wri
     [opsUser, opsChannel, "owner/missing", false, false],
   ] as const;
   for (const [user, channel, repo, read, write] of matrix) {
+    const parent = provider.resolveChannelBinding(channel);
+    const binding = parent?.kind === "repo" ? { ...parent, channelId: "998", role: "topic" as const, parentChannelId: channel, isThread: true as const } : parent;
+    assert.equal(provider.isAuthorizedForBinding(user, binding), provider.isAuthorizedInChannel(user, channel));
+    assert.equal(provider.canReadRepoForBinding(user, binding, repo), read);
+    assert.equal(provider.canWriteRepoForBinding(user, binding, repo), write);
     assert.equal(provider.canReadRepoInChannel(user, channel, repo), read, `${user} reading ${repo} from ${channel}`);
     assert.equal(provider.canWriteRepoInChannel(user, channel, repo), write, `${user} writing ${repo} from ${channel}`);
   }

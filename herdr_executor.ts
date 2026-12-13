@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFi
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { ControlStore, FrictionKind, GateOption, GateRecord, LeaseStatus, PendingResume, WorkRecord, WorkStepRecord } from "./control_store.ts";
+import type { ControlStore, FrictionKind, GateDetails, GateOption, GateRecord, LeaseStatus, PendingResume, WorkRecord, WorkStepRecord } from "./control_store.ts";
 import { getLocalHerdrTerminal, herdrTerminalName, isLocalTerminalAddress, isPiIdleTerminal, listLocalHerdrInventory, localTerminalOccupiesWorkspace, type LocalInventoryResult, type LocalTerminal, type LocalTerminalAddress } from "./herdr_inventory.ts";
 import { gitWorktrees, inspectCleanliness, type WorktreeCleanliness, type WorktreeCleanupResult } from "./durable_worktree.ts";
 import type { PolicyProvider, RepoPolicy } from "./policy_provider.ts";
@@ -44,7 +44,7 @@ export function gitWorktreePort(trustedRoots: readonly string[], options: Parame
 
 export type ReceiptStatus = "completed" | "blocked" | "failed";
 
-export interface WorkReceiptGate {
+export interface WorkReceiptGate extends GateDetails {
   kind: string;
   title: string;
   payload: string | Record<string, unknown>;
@@ -118,13 +118,22 @@ export function validateReceiptGate(value: unknown): ReceiptGateCheck {
   if (typeof value.payload === "string") {
     if (value.payload.length > receiptLimits.payload) return { ok: false, error: "receipt_invalid_gate_payload" };
   } else if (!isPlainObject(value.payload) || JSON.stringify(value.payload).length > receiptLimits.payload) return { ok: false, error: "receipt_invalid_gate_payload" };
+  const fits = (field: unknown, limit: number) => field === undefined || (typeof field === "string" && field.length <= limit);
+  if (!fits(value.background, 4000) || !fits(value.impact, 1500) || !fits(value.recommendation, 600) ||
+      (value.refs !== undefined && (!Array.isArray(value.refs) || value.refs.length > 10 ||
+        !value.refs.every(ref => typeof ref === "string" && ref.length <= 300)))) return { ok: false, error: "receipt_invalid_gate_details" };
   if (value.options !== undefined && (!Array.isArray(value.options) || value.options.length > receiptLimits.options ||
     !value.options.every(option => {
       const label = typeof option === "string" ? option : isPlainObject(option) && option.label;
       return typeof label === "string" && label.trim() && label.length <= 100 &&
-        (typeof option === "string" || (option.decision === "approved" || option.decision === "rejected"));
+        (typeof option === "string" || ((option.decision === "approved" || option.decision === "rejected") &&
+          fits(option.description, 100) && fits(option.action, 300) && fits(option.tradeoff, 300)));
     }))) return { ok: false, error: "receipt_invalid_gate_options" };
   return { ok: true, gate: { kind: value.kind, title: value.title, payload: value.payload as WorkReceiptGate["payload"],
+    ...(value.background !== undefined && { background: value.background as string }),
+    ...(value.impact !== undefined && { impact: value.impact as string }),
+    ...(value.recommendation !== undefined && { recommendation: value.recommendation as string }),
+    ...(value.refs !== undefined && { refs: value.refs as string[] }),
     ...(value.options === undefined ? {} : { options: [...value.options as GateOption[]] }) } };
 }
 
@@ -202,7 +211,10 @@ function renderTaskFile(input: TaskInput, step?: StepTarget): string {
     '  "status": "completed" | "blocked" | "failed",',
     '  "summary": "What you did, what changed, and anything the operator must know.",',
     '  "artifacts": ["optional list of files, commits or URLs you produced"],',
-    '  "gate": { "kind": "approval", "title": "Short question", "payload": "What you need decided", "options": ["Approve", "Reject"] },',
+    '  "gate": { "kind": "approval", "title": "Short question", "payload": "What you need decided",',
+    '    "background": "Why now", "impact": "Affected users and risks", "recommendation": "Preferred option and why", "refs": ["Evidence"],',
+    '    "options": [{"label":"Approve","decision":"approved","description":"Proceed","action":"Apply change","tradeoff":"Migration required"},',
+    '      {"label":"Reject","decision":"rejected","description":"Stop","action":"Keep current behavior","tradeoff":"Delay delivery"}] },',
     '  "updatedAt": "2026-01-01T00:00:00.000Z"',
     "}",
     "```",
@@ -210,6 +222,8 @@ function renderTaskFile(input: TaskInput, step?: StepTarget): string {
     "- `completed`: the goal is achieved. Put a self-contained summary in `summary`.",
     "- `blocked`: you need a human decision. `gate` is REQUIRED: `kind` is a short lowercase identifier, `title` is one line,",
     "  `payload` is the question or draft. Use simple option labels such as Approve and Reject, or specify custom options as objects with `label` and `decision` (`approved` or `rejected`).",
+    "  Include background (<=4000), impact and rollback risks (impact <=1500), recommendation (<=600, advisory only), and refs (<=10 links or artifacts of <=300 characters each).",
+    "  For each option give a description (<=100), the concrete action (<=300) and its tradeoff (<=300). Only the operator can decide.",
     "  An omitted or malformed `gate` opens an alert gate.",
     "- `failed`: the goal cannot be achieved. Explain why in `summary`.",
     ...(step ? [] : ["- Write the receipt atomically (write a temp file in the same directory, then rename it over the target).",
@@ -1055,7 +1069,7 @@ export class HerdrExecutor {
     const { workId, channelId } = work;
     if (gateCheck?.ok) {
       const input = gateCheck.gate;
-      return this.store.openGate({ workId, channelId, kind: input.kind, title: input.title, payload: input.payload,
+      return this.store.openGate({ workId, channelId, ...input,
         contextRef, options: input.options?.length ? input.options : ["approve", "reject"] });
     }
     this.store.recordFriction({ kind: "watchdog_alert", workId, repo: work.repo, summary: "Blocked receipt without a valid gate payload",
