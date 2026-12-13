@@ -545,6 +545,19 @@ function workflowLayerFiles(directory: string, layer: Exclude<WorkflowLayer, "ex
   return names.map((name, index) => ({ path: join(directory, name), location: `${label}[${index}]`, layer }));
 }
 
+// Diagnostics must never make an explicit configuration depend on an unused directory.
+function ignoredWorkflowFiles(directory: string, loaded: ReadonlySet<string>): readonly string[] {
+  let names: string[];
+  try { names = readdirSync(directory); }
+  catch { return []; }
+  return names.filter(name => {
+    if (!name.endsWith(".json")) return false;
+    const path = join(directory, name);
+    try { return statSync(path).isFile() && !loaded.has(realpathSync(path)); }
+    catch { return false; } // An entry may disappear or be an unresolved link.
+  }).sort();
+}
+
 export function readNativeConfig(path: string, options: { builtinConfigDir?: string } = {}) {
   const parsed = parseLayer<InstanceInput>(readPrivateInstance(path), "instance", "私有实例");
   const instanceDir = instanceDirectory(path);
@@ -656,12 +669,14 @@ export function readNativeConfig(path: string, options: { builtinConfigDir?: str
     }
   }
   instance.workflowConfigs = loaded.map((item) => item.file);
-  return { instance, global, trustedRoots, workflows, v2Workflows, channelBindings };
+  const workflowDiscoveryMode = parsed.workflowConfigs === undefined ? "directory" as const : "explicit" as const;
+  const ignoredInstanceWorkflowFiles = workflowDiscoveryMode === "explicit" ? ignoredWorkflowFiles(join(instanceDir, "workflows"), files) : [];
+  return { instance, global, trustedRoots, workflows, v2Workflows, channelBindings, workflowDiscoveryMode, ignoredInstanceWorkflowFiles };
 }
 
-export type NativeConfig = Omit<ReturnType<typeof readNativeConfig>, "v2Workflows"> & {
-  v2Workflows?: Map<string, WorkflowV2 & { configRevision: string }>;
-};
+type OptionalNativeFields = "v2Workflows" | "workflowDiscoveryMode" | "ignoredInstanceWorkflowFiles";
+export type NativeConfig = Omit<ReturnType<typeof readNativeConfig>, OptionalNativeFields>
+  & Partial<Pick<ReturnType<typeof readNativeConfig>, OptionalNativeFields>>;
 
 const execFileAsync = promisify(execFile);
 const keychainCommand = "/usr/bin/security";

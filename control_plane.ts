@@ -543,8 +543,27 @@ export class ControlPlane {
       }
       case "reload": {
         const reloaded = await this.deps.policy.reload();
-        return reloaded.ok ? this.out(`已重载配置（${reloaded.reloadedAt}）：仓库 ${reloaded.policy.repos.size} 个。`)
-          : this.out(`配置重载失败，沿用上一次有效配置：${reloaded.error}`);
+        if (!reloaded.ok) return this.out(`配置重载失败，沿用上一次有效配置：${reloaded.error}`);
+        const { policy, reloadedAt } = reloaded;
+        const explicit = policy.workflowDiscoveryMode === "explicit";
+        const count = policy.workflows.length + policy.legacyWorkflows.size;
+        const summary = `已重载配置（${reloadedAt}）：仓库 ${policy.repos.size} 个，工作流 ${count} 个。\n` +
+          (explicit ? "显式 workflowConfigs" : "目录自动发现");
+        const binding = policy.channels.get(actor.channelId);
+        if (!binding) return this.out(`${summary}\n当前频道已不再绑定。`);
+        if (!stillAuthorized()) return this.out(`${summary}\n频道归属或权限已变更，请重新查询。`);
+        const aliases = [...policy.channels.values()]
+          .filter(channel => binding.kind === "repo" ? channel.kind === "repo" && channel.repo === binding.repo
+            : channel.kind === "ops" || this.deps.policy.canReadRepoInChannel(actor.userId, actor.channelId, channel.repo))
+          .map(channel => `${channel.kind === "ops" ? "ops" : channel.role} ${channel.alias}`).sort();
+        const ignored = policy.ignoredInstanceWorkflowFiles;
+        const details = [`已绑定频道：${aliases.join("、")}`];
+        if (explicit && ignored.length) {
+          details.push(`注意：实例工作流目录中有 ${ignored.length} 个配置文件未加载` +
+            (binding.kind === "ops" ? `：${ignored.join("、")}` : "。"));
+        }
+        const sensitive = [...policy.knownSecrets, ...policy.discord.channelIds.values()];
+        return this.out(`${summary}\n${redactOutbound(details.join("\n"), sensitive)}`);
       }
       case "repos":
         return this.repos(head || "list", rest, actor);

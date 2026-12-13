@@ -27,7 +27,9 @@ const repo = { repository: "owner/project", repoRoot: "/example/project", baseBr
 const repoA = { ...repo, approverGroup: "repo-a", registryId: "repo-a" };
 const repoB = { ...repo, repository: "owner/other", channelId: repoBActor.channelId, approverGroup: "repo-b", registryId: "repo-b" };
 
-function fixture(context: TestContext) {
+const reloadAliases = new Map([["900", "main"], ["901", "operations"], ["902", "other"], ["903", "review"]]);
+
+function fixture(context: TestContext, aliases = new Map<string, string>()) {
   const stateDir = mkdtempSync(join(tmpdir(), "control-plane-"));
   context.after(() => rmSync(stateDir, { recursive: true, force: true }));
   let clock = Date.parse("2026-01-01T00:00:00Z");
@@ -35,9 +37,12 @@ function fixture(context: TestContext) {
   context.after(() => store.close());
   const registryPath = join(stateDir, "repo_registry.json");
   const state = { reloads: 0, approverGroup: "ops", allowCrossRepoRead: false, primaryBound: true, topicRepo: repo.repository as string | null,
+    workflowDiscoveryMode: "directory", ignoredInstanceWorkflowFiles: [] as string[],
     repos: new Map([[repo.repository, repo as (typeof repo | typeof self)]]) };
   const current = () => ({ loadedAt: "2026-01-01T00:00:00.000Z", registryPath, repos: state.repos, excludedAuthors: ["self-bot"],
-    trustedRoots: [stateDir], discord: { channelIds: { main: "900" } }, selfDeploy: { repoPath: "/example/bot", operatorGroup: "ops" }, knownSecrets: [secret],
+    workflowDiscoveryMode: state.workflowDiscoveryMode, ignoredInstanceWorkflowFiles: state.ignoredInstanceWorkflowFiles,
+    workflows: [], legacyWorkflows: new Map(),
+    trustedRoots: [stateDir], discord: { channelIds: new Map([...aliases].map(([id, alias]) => [alias, id])) }, selfDeploy: { repoPath: "/example/bot", operatorGroup: "ops" }, knownSecrets: [secret],
     channels: new Map(["900", "901", "902", "903"].flatMap(id => {
       const binding = resolveChannelBinding(id);
       return binding ? [[id, binding] as const] : [];
@@ -49,7 +54,7 @@ function fixture(context: TestContext) {
     return !!membership && (!group || group === membership);
   };
   const resolveChannelBinding = (channelId: string): ChannelBindingPolicy | undefined => {
-    const common = { channelId, alias: channelId, triggerMode: "all_authorized" as const, dailyCutoffHourLocal: 4 };
+    const common = { channelId, alias: aliases.get(channelId) ?? channelId, triggerMode: "all_authorized" as const, dailyCutoffHourLocal: 4 };
     if (channelId === "901" || (channelId === "903" && state.topicRepo === null)) return { ...common, kind: "ops", operatorGroup: "ops" };
     if (!["900", "902", "903"].includes(channelId) || (channelId === "900" && !state.primaryBound)) return undefined;
     const repository = channelId === "902" ? repoB.repository : channelId === "903" ? state.topicRepo! : repo.repository;
@@ -200,7 +205,7 @@ function controls(message: RenderedV2Message) {
 const message = (text: string, userId = approver) => ({ channelId: "900", userId, messageId: "m1", text, bot: false });
 
 test("operator commands are deterministic redacted tables, and every command needs an approver", async context => {
-  const f = fixture(context);
+  const f = fixture(context, reloadAliases);
   for (const name of ["status", "works", "gates", "frictions", "reload", "repos", "buckets", "close", "start", "send", "stop", "gate", "deploy", "bogus"]) {
     assert.equal(await f.plane.command(name, "", outsiderActor), "该账号无权执行控制面命令。", name);
   }
@@ -210,13 +215,36 @@ test("operator commands are deterministic redacted tables, and every command nee
   assert.equal(await f.plane.command("works", "", actor), "• `w_abc123` [owner/project] 运行中 · Fix login [REDACTED]");
   assert.equal(await f.plane.command("gates", "", actor), "没有待确认事项。");
   assert.equal(await f.plane.command("frictions", "", actor), "没有记录到摩擦。");
-  assert.equal(await f.plane.command("reload", "", actor), "已重载配置（2026-01-02T00:00:00.000Z）：仓库 1 个。");
+  assert.equal(await f.plane.command("reload", "", actor),
+    "已重载配置（2026-01-02T00:00:00.000Z）：仓库 1 个，工作流 0 个。\n目录自动发现\n已绑定频道：primary main、topic review");
   assert.equal(f.reloads(), 1);
   assert.equal(await f.plane.command("deploy", "", actor), "请使用 `/deploy` 斜杠命令预检并确认部署。");
   assert.match(await f.plane.command("bogus", "", actor), /^未知命令。可用：`\/status`/);
   await f.plane.command("stop", "w_abc123 handoff", actor);
   assert.equal(await f.plane.command("stop", "", actor), "当前频道没有未结租约。");
   assert.deepEqual(f.calls.executor, ["stop w_abc123 handed_off"]);
+});
+
+test("reload limits aliases and ignored workflow names to the requesting channel's scope", async context => {
+  const f = fixture(context, reloadAliases);
+  f.state.workflowDiscoveryMode = "explicit";
+  f.state.ignoredInstanceWorkflowFiles = ["a.json", `${secret}.json`, "z-902.json"];
+  f.state.allowCrossRepoRead = true;
+  f.state.repos.set(repoB.repository, { ...repoB, approverGroup: "ops" });
+  const local = await f.plane.command("reload", "", actor);
+  assert.match(local, /显式 workflowConfigs/);
+  assert.match(local, /primary main、topic review/);
+  assert.match(local, /3 个.*未加载/);
+  assert.doesNotMatch(local, /other|operations|\.json|90[0-3]/);
+
+  const ops = { ...actor, channelId: "901" };
+  const global = await f.plane.command("reload", "", ops);
+  assert.match(global, /显式 workflowConfigs/);
+  assert.match(global, /ops operations、primary main、primary other、topic review/);
+  assert.match(global, /a\.json、\[REDACTED\]\.json、z-\[REDACTED\]\.json/);
+  assert.doesNotMatch(global, /synthetic|90[0-3]|\//);
+  f.state.repos.set(repoB.repository, repoB);
+  assert.doesNotMatch(await f.plane.command("reload", "", ops), /primary other/);
 });
 
 test("operations-channel commands can read a repository but cannot change its work or gate", async context => {

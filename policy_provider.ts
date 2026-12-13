@@ -43,6 +43,8 @@ export interface ControlPolicy {
   repos: ReadonlyMap<string, RepoPolicy>;
   workflows: readonly (WorkflowV2 & { configRevision: string })[];
   legacyWorkflows: ReadonlyMap<string, Workflow>;
+  workflowDiscoveryMode: NativeConfigSnapshot["workflowDiscoveryMode"];
+  ignoredInstanceWorkflowFiles: readonly string[];
   /** One binding per Discord channel id. */
   channels: ReadonlyMap<string, Readonly<ChannelBindingPolicy>>;
   approverGroups: ReadonlyMap<string, ApproverGroupPolicy>;
@@ -266,6 +268,8 @@ function buildPolicy({ config, discovered, options, registryPath, secrets, loade
     repos: freezeMap(repos),
     workflows: freeze([...(config.v2Workflows?.values() ?? [])]),
     legacyWorkflows: freezeMap(config.workflows),
+    workflowDiscoveryMode: config.workflowDiscoveryMode ?? "directory",
+    ignoredInstanceWorkflowFiles: freeze(config.ignoredInstanceWorkflowFiles ?? []),
     channels: freezeMap(config.channelBindings),
     approverGroups: freezeMap(Object.entries(instance.approverGroups).map(([name, group]) => [name, { ...group, discordUserIds: [...group.discordUserIds],
       githubUserIds: [...group.githubUserIds] }] as [string, ApproverGroupPolicy])),

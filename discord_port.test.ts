@@ -113,6 +113,7 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
   const invalidate = () => write(workflowPath, { ...workflow, discordChannels: [{ alias: "project", role: "topic" }] });
   return { client, policy, store, controlPlane, calls, chats, stops, answers, errors, wait, message, interaction, setMode, invalidate,
     onStop: (callback: typeof beforeStop) => { beforeStop = callback; },
+    unbind: () => write(workflowPath, { ...workflow, discordChannel: "unbound" }),
     rebind: () => write(workflowPath, { ...workflow, repository: "owner/rebound", discordChannel: "project" }) };
 }
 
@@ -157,6 +158,22 @@ test("a slash reload reports the new policy even if the invoking channel changed
   await f.wait();
   assert.equal(f.policy.resolvePrimaryChannelForRepo("owner/rebound")?.channelId, repoChannel);
   assert.match(f.answers[0], /^已重载配置/);
+  assert.match(f.answers[0], /频道归属或权限已变更/);
+  assert.doesNotMatch(f.answers[0], /project|rebound|\.json/);
+  assert.deepEqual(f.errors, []);
+});
+
+test("reload reports a removed binding once and ignores later messages and slash commands", async context => {
+  const f = await fixture(context);
+  f.unbind();
+  f.interaction(repoChannel, "reload");
+  await f.wait();
+  assert.equal(f.policy.resolveChannelBinding(repoChannel), undefined);
+  assert.equal(f.answers[0], `已重载配置（${f.policy.current().loadedAt}）：仓库 1 个，工作流 1 个。\n显式 workflowConfigs\n当前频道已不再绑定。`);
+  f.message("!reload");
+  f.interaction(repoChannel, "reload");
+  await f.wait();
+  assert.equal(f.answers.length, 1);
   assert.deepEqual(f.errors, []);
 });
 
