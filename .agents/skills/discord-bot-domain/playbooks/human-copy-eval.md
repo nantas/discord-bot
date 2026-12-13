@@ -4,7 +4,7 @@
 
 ## 输入样本
 
-样本文件由实现方放在仓库之外，通常是 `~/.pi/agent/hc-runs/<run>/work/golden-samples-rendered.md`。每个样本写明合成输入与真实渲染输出。按改动覆盖涉及的门禁卡、裁决回执、工作汇总、GitHub 通知、Watchdog 告警或对话回复。对需要裁决的样本保留正文与按钮文案。
+样本文件由实现方放在仓库之外，通常是 `~/.pi/agent/hc-runs/<run>/work/golden-samples-rendered.md`。每个样本写明合成输入与真实渲染输出。卡片评测以 `discord_cards.ts` 渲染的六类真实卡片为目标：状态、列表与详情、人工门禁、步骤结果、GitHub 动态及发布卡。按改动覆盖涉及的门禁卡、裁决回执、工作汇总、GitHub 通知、Watchdog 告警或对话回复。对需要裁决的样本保留正文与按钮文案。
 
 样本必须用自造数据：虚构仓库、虚构人员、虚构凭据占位符（如 `synthetic-credential`）。出现真实标识、真实链接或真实凭据时，样本作废并重做。
 

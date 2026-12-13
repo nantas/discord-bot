@@ -47,6 +47,6 @@
 
 ## 监管与发布
 
-Discord 提供 `/status`、`/works`、`/gates`、`/frictions`、`/reload`、`/repos`、`/buckets`、`/close` 和可选 `/deploy`。本地 `cli.ts` 提供只读状态及 Herdr 对账。`health_contract.ts` 定义回环健康快照。
+注册的 Discord 原生斜杠命令包括 `/status`、`/works`、`/gates`、`/frictions`、`/reload`、`/repos`、`/buckets`、`/close` 和可选 `/deploy`。文本命令 `/stop` 与 `/gate` 见[控制与执行协议](control-execution-protocol.md#discord-入口)。本地 `cli.ts` 提供只读状态及 Herdr 对账。`health_contract.ts` 定义回环健康快照。
 
 独立 Deployer LaunchAgent 构建获批 SHA、切换 dist 并验证替换 PID，Bot 提供预检、确认和回执。[本机运行与独立发布](../native-runtime.md)

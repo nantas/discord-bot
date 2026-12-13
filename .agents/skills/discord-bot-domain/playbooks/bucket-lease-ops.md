@@ -30,7 +30,7 @@ node cli.ts audit --state-dir "$state_dir" --json
 ```
 
 - `works` 输出各租约的 `status`、`consumed_step_seq`、`pi_session_id` 与目标；`idle_warm` 表示终端热待命，`hibernated` 表示进程已回收但会话与工作树保留。
-- `audit` 对照本机 Herdr 清单核对未结租约的终端。清单不完整时状态为 `unknown`；`hibernated` 租约无终端属于正常休眠；未休眠租约在完整清单中缺失已绑定地址时报告 `absent`，地址对应其他名称或路径时报告 `ownership_mismatch`。
+- `cli.ts audit` 按地址或规范名称查找未结租约的终端。清单不完整且未找到终端时为 `unknown`；`hibernated` 租约无终端属于正常休眠；完整清单中未休眠租约缺失终端时为 `absent`。`e2e-verify.mjs audit` 按地址核对名称与路径，不匹配时报告 `ownership_mismatch`。
 - 冷唤醒失败常见于会话校验：确认 `session.jsonl` 首行 `type` 为 `session`、`id` 与 `pi_session_id` 一致且 `cwd` 与工作树真实路径一致；校验失败执行器拒绝启动并保留现场，不覆盖会话文件。
 
 ## 7 天干净工作树归档与显式回收
@@ -39,11 +39,11 @@ node cli.ts audit --state-dir "$state_dir" --json
 
 显式回收在 Discord 进行：
 
-- `/close`：完成或停止当前租约并回收自建资源，仅对干净工作树执行安全检查后删除。
-- `/close handoff`：移交人工，租约转 `handed_off`，终端与工作树继续保留现场。
-- 文本命令 `/stop` 无参和 `/stop handoff` 分别等同于 `/close` 和 `/close handoff`；`/stop <workId>` 将目标租约记为 `stopped`，而 `/close` 不接受 `<workId>`。
+- `/close` 或 `mode=close`：当前租约转 `done`，执行器尝试回收自建资源，仅对干净工作树执行安全检查后删除；`/close` 不接受 `workId`。
+- `/close handoff`：租约转 `handed_off`，终端与工作树继续保留现场。
+- 文本 `/stop` 无参转 `done`，`/stop <workId>` 转 `stopped`；`/stop [workId] handoff` 转 `handed_off`，保留终端与工作树。
 
-归档或回收前先跑 `node cli.ts audit --state-dir "$state_dir" --json` 确认无 `absent` 或 `ownership_mismatch`；保留类结果须人工核实归属后再决定是否回收。
+归档或回收前运行 `node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs audit --state-dir "$state_dir" --base-url "$base_url" --markdown`，检查 `absent` 和 `ownership_mismatch`；保留类结果须人工核实归属后再决定是否回收。
 
 ## 迟到 GitHub 事件与零进程只读检视
 
