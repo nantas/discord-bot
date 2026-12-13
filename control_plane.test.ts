@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -425,6 +425,61 @@ test("native config reads filter cross-group channels, registry and suggestions,
   const denied = await get("channel", "unbind", { channel: "903" });
   assert.match(denied.previewText!, /仅全局运维组/);
   assert.equal(f.reloads(), 0);
+});
+
+test("review: real policy slash onboarding proves omitted path, exact whitespace error and raw id rejection", async context => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "onboard-slash-")));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, "trusted", "a"), added = join(root, "trusted", "b");
+  const workflows = join(root, "workflows");
+  const instancePath = join(root, "settings.local.json");
+  const registryPath = join(root, "registry.json");
+  const write = (path: string, data: object) => writeFileSync(path, JSON.stringify(data), { mode: 0o600 });
+  for (const dir of [repo, added, join(root, "defaults"), workflows]) mkdirSync(dir, { recursive: true });
+  for (const [dir, origin] of [[repo, "git@github.com:o/a.git"], [added, "git@github.com:o/b.git"]] as const) {
+    execFileSync("git", ["-C", dir, "init", "-q", "-b", "main"]);
+    execFileSync("git", ["-C", dir, "remote", "add", "origin", origin]);
+  }
+  write(join(root, "defaults", "control-plane.json"), { version: 1, discordPresentation: { mode: "channel", timezone: "UTC" },
+    webListener: { host: "127.0.0.1", port: 5600 }, transaction: { maxConcurrentTransactions: 2, leaseSeconds: 60, heartbeatSeconds: 15, dispatchTimeoutSeconds: 120 },
+    relayTransport: "sse" });
+  write(instancePath, { version: 1, trustedRoots: [join(root, "trusted")], githubApps: { exec: { ghProfile: "local-agent" }, review: { ghProfile: "grok-bot" } },
+    approverGroups: { ops: { discordUserIds: ["11"], githubUserIds: ["45"] }, team: { discordUserIds: ["11"], githubUserIds: ["42"] } },
+    relay: { baseUrl: "https://relay.example.test/", consumerId: "fixture", secretRef: "env:TEST_RELAY" },
+    discord: { guildId: "100", secretRef: "env:TEST_DISCORD", channelIds: { ops: "10" }, opsChannels: { ops: { operatorGroup: "ops" } } },
+    magpie: { baseUrl: "http://127.0.0.1:3425/v1", model: "fake", secretRef: "env:TEST_MAGPIE" }, web: {},
+    selfDeploy: { repoPath: repo, operatorGroup: "ops", launchAgentLabel: "fixture.bot", helperLabel: "fixture.helper" } });
+  const policy = await PolicyProvider.create({ instancePath, registryPath, builtinConfigDir: join(root, "defaults"),
+    resolveSecret: () => "synthetic-onboard-slash-secret" });
+  const store = new ControlStore(join(root, "state"));
+  context.after(() => store.close());
+  const unexpected = (): never => { throw new Error("unexpected external call"); };
+  const plane = new ControlPlane({ store, policy, shutdown: new AbortController(), hcExec: unexpected,
+    executor: new HerdrExecutor({ store, policy, stateDir: join(root, "state"), hcExec: unexpected }),
+    memory: unexpected, discord: { send: unexpected, edit: unexpected }, health: unexpected, githubAppCheck: async () => ({ ok: true }) });
+  const op = { userId: "11", channelId: "10", stillCurrent: () => true };
+  const run = async (options: Record<string, string>) => {
+    const plan = plane.planInteraction({ ...op, kind: "slash_subcommand", name: "repo", subcommand: "onboard", options });
+    assert.ok(plan?.mode === "defer_reply");
+    const result = await plan.run();
+    assert.ok(result.action === "reply" && result.message.kind === "v2");
+    return result.message.previewText!;
+  };
+  writeFileSync(registryPath, JSON.stringify({ repos: { b: { path: added } } }));
+  assert.ok((await policy.reload("managed")).ok);
+  // (a) omitting path succeeds with a real preview for the registered repo.
+  const ok = await run({ id: "b", primary_channel: "30", approver_group: "team" });
+  assert.match(ok, /配置预检.*接入 o\/b/s);
+  // (b) explicit whitespace-only path rejects on the same repo.
+  assert.match(await run({ id: "b", path: "   ", primary_channel: "30", approver_group: "team" }), /命令参数无效/);
+  // (c) raw id "b " is rejected and never previews o/b.
+  writeFileSync(registryPath, JSON.stringify({ repos: { b: { path: added }, "b ": { path: repo } } }));
+  assert.ok((await policy.reload("managed")).ok);
+  const raw = await run({ id: "b ", primary_channel: "31", approver_group: "team" });
+  assert.doesNotMatch(raw, /接入 o\/b/);
+  assert.doesNotMatch(raw, /接入 o\/a/);
+  assert.match(raw, /安全的仓库短名|参数无效|注册表中没有此 ID/);
+  assert.equal(existsSync(join(workflows, "b.json")), false);
 });
 
 test("review: onboard id autocomplete lists un-onboarded registry entries without paths", async context => {
