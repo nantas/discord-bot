@@ -1,13 +1,40 @@
-import { Client, Events, MessageFlags, Routes, type APIMessage, type ButtonInteraction, type ChatInputCommandInteraction,
+import { ApplicationCommandOptionType as Option, ChannelType, Client, Events, MessageFlags, Routes, type APIMessage, type ButtonInteraction, type ChatInputCommandInteraction,
   type ModalSubmitInteraction, type StringSelectMenuInteraction, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import { assertValidModal, assertValidV2Message, decodeCustomId, interactionV2Options, type InteractionPlan, type OutboundDiscordMessage } from "./discord_cards.ts";
 import { discordPresentationPort } from "./human_gate.ts";
 import { assertDiscordNonce, splitDiscordReply } from "./discord_reply.ts";
 import { channelBindingTenant, type ControlDiscordPort, type ControlPlane, type ReloadNotice } from "./control_plane.ts";
+import type { RoutingFields } from "./config_admin.ts";
 import type { PolicyProvider } from "./policy_provider.ts";
 
-/** Guild slash commands; each maps to `ControlPlane.command(name, "<option values>")`. */
+const sub = (name: string, description: string, options: object[] = []) => ({ type: Option.Subcommand, name, description, options });
+const textOption = (name: string, description: string, required = false, autocomplete = false) => ({ type: Option.String, name, description, required, autocomplete });
+const choice = (name: string, description: string, values: string[], required = false) => ({ type: Option.String, name, description, required,
+  choices: values.map(value => ({ name: value, value })) });
+const channel = { type: Option.Channel, name: "channel", description: "目标文字频道", channel_types: [ChannelType.GuildText], required: true };
+const trigger = choice("trigger_mode", "触发方式", ["all_authorized", "mention_only"]);
+const cutoff = { type: Option.Integer, name: "cutoff_hour", description: "本地切桶小时", min_value: 0, max_value: 23 };
+const cross = { type: Option.Boolean, name: "cross_repo_read", description: "允许跨仓只读" };
+const repo = textOption("repo", "工作流仓库", true, true);
+const id = textOption("id", "注册表 ID", true, true);
+const group = textOption("approver_group", "审批组", true, true);
+const branch = textOption("base_branch", "基准分支");
+const route = choice("default_route", "默认事件路由", ["notice", "agent"]);
 export const slashCommands = [
+  { name: "channel", description: "查看或管理频道绑定", options: [
+    sub("list", "查看生效的频道绑定"),
+    sub("bind-repo", "绑定仓库主频道或话题频道", [channel, repo, choice("role", "频道角色", ["primary", "topic"], true), trigger, cutoff, cross]),
+    sub("bind-ops", "绑定全局只读运维频道", [channel, textOption("operator_group", "运维组", true, true), trigger, cutoff]),
+    sub("update", "更新频道选项", [channel, trigger, cutoff, cross]), sub("unbind", "解除频道绑定", [channel]),
+  ] },
+  { name: "repo", description: "查看仓库、接入或调整工作流", options: [
+    sub("list", "查看仓库和工作流", [choice("scope", "范围", ["all", "workflow", "registry"])]),
+    sub("onboard", "接入 GitHub 仓库", [textOption("id", "注册表 ID", true), textOption("path", "受信仓库绝对路径", true),
+      { ...channel, name: "primary_channel" }, group, branch, textOption("github_app", "已登记的 GitHub App", false, true), route]),
+    sub("config", "查看或修改 v2 工作流", [repo, branch, { ...group, required: false }, route, textOption("issue_stage_field", "Issue 阶段字段")]),
+    sub("toggle", "启停注册表发现", [id, { type: Option.Boolean, name: "enabled", description: "启用发现", required: true }]),
+    sub("remove", "移除注册表条目", [id]),
+  ] },
   { name: "status", description: "查看控制面状态（仅运维授权人员）" },
   { name: "works", description: "列出工作（仅运维授权人员）", options: [{ type: 3, name: "scope", description: "active 或 all", required: false,
     choices: [{ name: "active", value: "active" }, { name: "all", value: "all" }] }] },
@@ -86,9 +113,13 @@ export function createDiscordPort(client: Pick<Client, "rest" | "user">, shutdow
 const changedBindingNotice = "频道绑定或操作权限已变更。";
 export type ControlInteraction = { userId: string; channelId: string; stillCurrent: () => boolean } & (
   | { kind: "slash"; name: string; args: string }
+  | { kind: "slash_subcommand"; name: "channel" | "repo"; subcommand: string; options: Record<string, string | number | boolean> }
+  | { kind: "config_submit"; customId: string; fields: RoutingFields }
   | { kind: "button"; customId: string; messageId: string; sourceEphemeral?: boolean }
   | { kind: "select"; customId: string; messageId: string; values: readonly string[] }
   | { kind: "submit"; customId: string; messageId?: string; values: readonly string[]; note: string });
+export type ConfigAutocomplete = { kind: "autocomplete"; name: "channel" | "repo"; subcommand: string; focusedName: string; focusedValue: string;
+  channelId: string; userId: string; stillCurrent: () => boolean };
 type DiscordInteraction = ChatInputCommandInteraction | ButtonInteraction | StringSelectMenuInteraction | ModalSubmitInteraction;
 
 async function executePlan(interaction: DiscordInteraction, plan: InteractionPlan, stillCurrent: () => boolean, shutdown: AbortSignal,
@@ -109,7 +140,9 @@ async function executePlan(interaction: DiscordInteraction, plan: InteractionPla
   }
   const result = stillCurrent() ? await plan.run() : undefined;
   const replacement = result && !shutdown.aborted ? reloadNotice?.() : undefined;
-  if (!result || shutdown.aborted || replacement !== undefined || !stillCurrent()) {
+  // A successful config confirmation may intentionally rebind its own channel.
+  const confirmed = interaction.isButton() && interaction.customId.startsWith("cfg:confirm:") && result?.action === "update";
+  if (!result || shutdown.aborted || replacement !== undefined || (!confirmed && !stillCurrent())) {
     stale.content = replacement ?? changedBindingNotice;
     if (plan.mode === "defer_update") await interaction.followUp({ ...stale, flags: MessageFlags.Ephemeral });
     else await interaction.editReply(stale);
@@ -154,7 +187,8 @@ async function executePlan(interaction: DiscordInteraction, plan: InteractionPla
 
 /** Routes Discord input using the live binding and admission policy. */
 export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guildId: string; shutdown: AbortController;
-  controlPlane: Pick<ControlPlane, "handleMessage" | "command" | "onButton"> & { planInteraction?(input: ControlInteraction): InteractionPlan | undefined };
+  controlPlane: Pick<ControlPlane, "handleMessage" | "command" | "onButton"> & { planInteraction?(input: ControlInteraction): InteractionPlan | undefined;
+    autocomplete?(input: ConfigAutocomplete): { name: string; value: string }[] };
   policy: Pick<PolicyProvider, "resolveChannelBinding" | "isAuthorizedInChannel">;
   deploy?: DeployInteractions; onError: (error: unknown) => void }): () => Promise<unknown> {
   const running = new Set<Promise<void>>();
@@ -190,6 +224,15 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
     const stillCurrent = () => sameTenant() && deps.policy.isAuthorizedInChannel(userId, channelId);
     const failed = () => deps.onError(new Error("discord_interaction_failed"));
     const route = async () => {
+      if (interaction.isAutocomplete?.()) {
+        const name = interaction.commandName;
+        if (interaction.user.bot || !stillCurrent() || (name !== "repo" && name !== "channel")) return;
+        const focused = interaction.options.getFocused(true);
+        const choices = deps.controlPlane.autocomplete?.({ kind: "autocomplete", name, subcommand: interaction.options.getSubcommand(),
+          focusedName: focused.name, focusedValue: String(focused.value), channelId, userId, stillCurrent });
+        if (choices && stillCurrent()) await interaction.respond(choices.slice(0, 25));
+        return;
+      }
       if (!interaction.isChatInputCommand() && !interaction.isButton() && !interaction.isStringSelectMenu() && !interaction.isModalSubmit()) return;
       const deny = (content: string) => interaction.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions });
       if (interaction.user.bot || !sameTenant()) return deny("该账号无权使用控制面。");
@@ -203,14 +246,30 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
       let input: ControlInteraction;
       if (interaction.isChatInputCommand()) {
         if (!names.has(interaction.commandName)) return;
-        const args = interaction.options.data.flatMap(option => option.value === undefined ? [] : [String(option.value)]).join(" ");
-        input = { ...actor, kind: "slash", name: interaction.commandName, args };
+        const name = interaction.commandName;
+        if (name === "channel" || name === "repo") {
+          const subcommand = interaction.options.data[0];
+          if (subcommand?.type !== Option.Subcommand) return deny("请选择子命令。");
+          const options: Record<string, string | number | boolean> = Object.create(null);
+          for (const option of subcommand.options ?? []) {
+            if (option.type === Option.Channel && option.channel?.type !== ChannelType.GuildText) return deny("请选择文字频道。");
+            if (option.value !== undefined) options[option.name] = option.value;
+          }
+          input = { ...actor, kind: "slash_subcommand", name, subcommand: subcommand.name, options };
+        } else {
+          const args = interaction.options.data.flatMap(option => option.value === undefined ? [] : [String(option.value)]).join(" ");
+          input = { ...actor, kind: "slash", name, args };
+        }
       } else {
         const customId = interaction.customId;
-        if (!/^(cpg|cpw|cpv):/.test(customId)) return;
+        if (!/^(cpg|cpw|cpv|cfg):/.test(customId)) return;
         const action = decodeCustomId(customId);
         if (!action) return deny("此操作无效，请重新查询。");
-        if (interaction.isButton() && action.kind !== "submit") {
+        if (interaction.isModalSubmit?.() && action.kind === "config" && action.op === "submit") {
+          const value = (id: string) => interaction.fields.getTextInputValue(id);
+          input = { ...actor, kind: "config_submit", customId, fields: { defaultRoute: value("default_route"), issue: value("issue_routing"),
+            pullRequest: value("pr_routing"), stageField: value("stage_field") } };
+        } else if (interaction.isButton() && action.kind !== "submit" && !(action.kind === "config" && action.op === "submit")) {
           input = { ...actor, kind: "button", customId, messageId: interaction.message.id,
             sourceEphemeral: interaction.message.flags?.has(MessageFlags.Ephemeral) };
         } else if (interaction.isStringSelectMenu() && action.kind === "view") {

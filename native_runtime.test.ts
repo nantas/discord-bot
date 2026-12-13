@@ -167,8 +167,8 @@ test("native configuration pins dist layers when current is repointed", context 
 test("runtime schemas are the documented Draft 2020-12 schemas", () => {
   const blocks = [...readFileSync(workflowSchema, "utf8").matchAll(/```json\n([\s\S]+?)\n```/g)]
     .map(([, body]) => JSON.parse(body)).filter(block => Object.hasOwn(block, "$schema"));
-  assert.equal(blocks.length, 3);
-  for (const [index, layer] of ["instance", "control-plane", "workflow.v2"].entries()) {
+  assert.equal(blocks.length, 4);
+  for (const [index, layer] of ["instance", "control-plane", "workflow.v2", "channels.override"].entries()) {
     const url = new URL(`./config/schema/${layer}.schema.json`, import.meta.url);
     assert.deepEqual(JSON.parse(readFileSync(url, "utf8")), blocks[index]);
   }
@@ -652,6 +652,11 @@ else if (args[0] === 'step') {
         return mode === 'denied' && iss === '12' ? new Response(installationToken, { status: 404 })
           : Response.json({ app_id: Number(iss), id: Number(iss) + 100, suspended_at: null });
       }
+      if (mode === 'hot-reload' && url.pathname === '/repos/owner/preflight/installation') {
+        assert.equal(options.method, 'GET');
+        return Response.json({ app_id: Number(iss), id: Number(iss) + 100, suspended_at: null,
+          permissions: { contents: 'read', issues: 'write', pull_requests: 'read' } });
+      }
       if (mode === 'hot-reload' && url.pathname === '/repos/owner/dwbonk-design/installation') {
         console.log('fake hot-add installation ' + iss);
         return Response.json({ app_id: Number(iss), id: Number(iss) + 100, suspended_at: null });
@@ -832,6 +837,11 @@ test("GitHub hot-add verifies both installations and shares a scoped token befor
     const excluded = [];
     const read = await openNativeGitHub(config, new AbortController().signal, fetch, undefined,
       { allowReadRepository: repo => repos.has(repo), excludedAuthors: () => excluded });
+    const check = repo => read.githubAppCheck(repo, 'executor', new AbortController().signal);
+    assert.deepEqual(await check('owner/preflight'), { ok: true, actorId: 'synthetic-local-agent[bot]' });
+    assert.equal((await check('owner/project')).ok, false, 'missing permissions');
+    assert.equal((await check('owner/uninstalled')).ok, false);
+    await assert.rejects(read('https://api.github.com/repos/owner/preflight/issues'), /超出已验证的只读仓库范围/);
     const issues = 'https://api.github.com/repos/owner/dwbonk-design/issues';
     await assert.rejects(read(issues), /超出已验证的只读仓库范围/);
     repos.add('owner/dwbonk-design');

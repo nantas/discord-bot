@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { defineTool, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
+import { ConfigAdmin, ConfigError, isConfigOperator, registryTarget, type ConfigAdminAction, type ConfigAdminDeps } from "./config_admin.ts";
 import { isTerminalWorkStatus, unsettledWorkStatuses, type BucketTurnRecord, type ChannelBucketRecord, type ControlStore, type GateDecision, type GateOption, type GateRecord, type WorkRecord } from "./control_store.ts";
 import { worktreeBranch, type CloseWorkDisposition, type GateOpenedEvent, type HerdrExecutor, type WorkUpdateEvent } from "./herdr_executor.ts";
 import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
@@ -7,13 +8,15 @@ import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
 import { clip, messageLimit, renderGitHubEvent, renderGitHubEventCard, type GitHubEvent } from "./github_templates.ts";
 import { computeBucketDate, readHandoffPayload, type ConversationPort } from "./conversation_memory.ts";
 import { readRepoAtRef } from "./repo_context.ts";
-import { defaultRegistryPath, discoverRegistryRepos, removeRegistryRepo, setRegistryRepoBotEnabled, upsertRegistryRepo } from "./repo_registry.ts";
+import { defaultRegistryPath, discoverRegistryRepos, parseRegistryText, removeRegistryRepo, setRegistryRepoBotEnabled, upsertRegistryRepo } from "./repo_registry.ts";
 import type { ChannelBindingPolicy, ControlPolicy, PolicyProvider } from "./policy_provider.ts";
-import { decodeCustomId, encodeCustomId, listPageSize, renderBucketsListCard, renderDetailCard, renderFrictionsListCard,
+import { renderConfigPreviewCard, renderConfigReceiptCard, renderRepoRoutingModal, renderChannelListCard, renderRepoCatalogCard,
+  decodeCustomId, encodeCustomId, listPageSize, renderBucketsListCard, renderDetailCard, renderFrictionsListCard,
   renderGatesListCard, renderReposListCard, renderStatusCard, renderWorkGateCard, renderWorkGateModal, renderWorksListCard,
   renderWorkStepCard, type CardView, type InteractionPlan, type InteractionResult, type ListView, type OutboundDiscordMessage,
   type StatusView, type WorkGateView, type WorkStepView } from "./discord_cards.ts";
-import type { ControlInteraction } from "./discord_port.ts";
+import type { ConfigAutocomplete, ControlInteraction } from "./discord_port.ts";
+import { readOptionalLayerFile } from "./native_config.ts";
 import { assertDiscordNonce } from "./discord_reply.ts";
 import { redactObject, redactOutbound } from "./text_redact.ts";
 import type { MergedPullRequest, MergeOfferJournal } from "./self_deploy.ts";
@@ -45,6 +48,8 @@ export interface ControlPlaneDeps {
   hcExec: (args: readonly string[]) => Promise<string>;
   health: () => Pick<StatusView, "ok" | "ready" | "release" | "pid" | "runtimeVersion"> & { frictionsCount: number };
   github?: GitHubAskOptions;
+  githubAppCheck?: ConfigAdminDeps["githubAppCheck"];
+  audit?: ConfigAdminDeps["audit"];
   deploy?: DeployPort;
   shutdown: AbortController;
   now?: () => number;
@@ -126,8 +131,7 @@ export interface RepoListRow {
 }
 
 function registryOperator(policy: PolicyProvider, actor: Actor) {
-  const group = policy.current().selfDeploy?.operatorGroup;
-  return !!group && policy.isDiscordApprover(actor.userId, group);
+  return isConfigOperator(policy, actor.userId);
 }
 
 /** Project only the registry fields this actor may see. Never expose local paths. */
@@ -151,7 +155,45 @@ function repoEntry(row: RepoListRow) {
       : `${row.botEnabled ? "已启用" : "已禁用"} · ${row.inPolicy ? "已纳入策略" : "未纳入策略"}` };
 }
 
-const listScopes = { works: "active", gates: "open", frictions: "recent", buckets: "days", repos: "list" } as const;
+function configAction({ name, subcommand, options }: Extract<ControlInteraction, { kind: "slash_subcommand" }>): ConfigAdminAction {
+  const invalid = () => { throw new ConfigError("命令参数无效，请重新选择。"); };
+  const optional = (key: string, trim = true) => {
+    const value = options[key];
+    if (value === undefined) return;
+    if (typeof value !== "string" || !value.trim()) return invalid();
+    return trim ? value.trim() : value;
+  };
+  const required = (key: string) => optional(key) ?? invalid();
+  if (name === "channel") {
+    const channelId = required("channel");
+    const triggerMode = optional("trigger_mode");
+    const dailyCutoffHourLocal = options.cutoff_hour, allowCrossRepoRead = options.cross_repo_read;
+    if ((triggerMode !== undefined && triggerMode !== "mention_only" && triggerMode !== "all_authorized")
+      || (dailyCutoffHourLocal !== undefined && typeof dailyCutoffHourLocal !== "number")
+      || (allowCrossRepoRead !== undefined && typeof allowCrossRepoRead !== "boolean")) return invalid();
+    const common = { channelId, triggerMode, dailyCutoffHourLocal, allowCrossRepoRead } as const;
+    if (subcommand === "unbind") return { kind: "channel_unbind", channelId };
+    if (subcommand === "update") return { kind: "channel_update", ...common };
+    if (subcommand === "bind-ops") return { kind: "channel_bind_ops", ...common, operatorGroup: required("operator_group") };
+    const role = required("role");
+    if (subcommand === "bind-repo" && (role === "primary" || role === "topic")) {
+      return { kind: "channel_bind_repo", ...common, repo: required("repo").toLowerCase(), role };
+    }
+    return invalid();
+  }
+  const baseBranch = optional("base_branch"), defaultRoute = optional("default_route");
+  if (defaultRoute !== undefined && defaultRoute !== "notice" && defaultRoute !== "agent") return invalid();
+  if (subcommand === "config") return { kind: "repo_config", repo: required("repo").toLowerCase(), baseBranch, defaultRoute,
+    approverGroup: optional("approver_group"), issueStageField: optional("issue_stage_field", false) };
+  const id = required("id");
+  if (subcommand === "onboard") return { kind: "repo_onboard", id, path: required("path"), primaryChannelId: required("primary_channel"),
+    approverGroup: required("approver_group"), githubApp: optional("github_app"), baseBranch, defaultRoute };
+  if (subcommand === "remove") return { kind: "repo_remove", id };
+  if (subcommand === "toggle" && typeof options.enabled === "boolean") return { kind: "repo_toggle", id, enabled: options.enabled };
+  return invalid();
+}
+
+const listScopes = { channels: "bindings", catalog: "known", works: "active", gates: "open", frictions: "recent", buckets: "days", repos: "list" } as const;
 const expiredSearch = "查询已失效或不属于当前账号和频道，请重新运行 `/buckets <查询词>`。";
 
 /** Channel buckets, work leases, deterministic commands, gate decisions and GitHub delivery. */
@@ -161,8 +203,11 @@ export class ControlPlane {
   private readonly activeTurns = new Map<string, BucketTurnRecord>();
   private readonly searches = new Map<string, Actor & { tenant: string | null; query: string; expires: number }>();
 
+  private readonly admin: ConfigAdmin;
+
   constructor(deps: ControlPlaneDeps) {
     this.deps = deps;
+    this.admin = new ConfigAdmin(deps);
   }
 
   private get store() { return this.deps.store; }
@@ -524,7 +569,7 @@ export class ControlPlane {
         : this.deps.policy.canReadRepoInChannel(actor.userId, actor.channelId, channel.repo))
       .map(channel => `${channel.kind === "ops" ? "ops" : channel.role} ${channel.alias}`).sort();
     const ignored = policy.ignoredInstanceWorkflowFiles;
-    const sensitive = [...policy.knownSecrets, ...policy.discord.channelIds.values()];
+    const sensitive = [...policy.knownSecrets, ...policy.discord.channelIds.values(), ...policy.channels.keys()];
     const lines = [reloadSummary(policy)];
     if (policy.workflowDiscoveryMode === "explicit" && ignored.length) {
       const names = binding.kind === "ops" ? `：${clip(redactOutbound(ignored.join("、"), sensitive), messageLimit / 2)}` : "。";
@@ -643,12 +688,14 @@ export class ControlPlane {
       if (sub === "add" || sub === "update") upsertRegistryRepo(registryPath, id!, path!, { bot: sub === "add" ? true : undefined });
       else if (sub === "enable") setRegistryRepoBotEnabled(registryPath, id!, true);
       else if (sub === "disable") setRegistryRepoBotEnabled(registryPath, id!, false);
-      else if (sub === "remove") removeRegistryRepo(registryPath, id!);
-      else return this.out("未知的 `/repos` 子命令。");
+      else if (sub === "remove") {
+        registryTarget(policy.current(), this.store, id, true);
+        removeRegistryRepo(registryPath, id);
+      } else return this.out("未知的 `/repos` 子命令。");
     } catch (error) {
       return this.out(`仓库注册表更新失败：${error instanceof Error ? error.message : "unknown"}`);
     }
-    const reloaded = await this.deps.policy.reload();
+    const reloaded = await this.deps.policy.reload("managed");
     return this.out([
       ...lines(),
       reloaded.ok ? `策略已重载（${reloaded.reloadedAt}）。` : `策略重载失败，沿用上一次有效配置：${reloaded.error}`,
@@ -669,6 +716,27 @@ export class ControlPlane {
     return { action: "reply", ephemeral: true, message: { kind: "text", content: this.out(content) } };
   }
 
+  autocomplete(input: ConfigAutocomplete) {
+    const { policy } = this.deps;
+    const { userId, channelId, focusedName, focusedValue } = input;
+    if (!input.stillCurrent() || !policy.isAuthorizedInChannel(userId, channelId)) return [];
+    const current = policy.current(), operator = isConfigOperator(policy, userId);
+    let values: string[] = [];
+    if (focusedName === "repo" && (operator || (input.name === "repo" && input.subcommand === "config"))) {
+      values = [...current.repos.values()].filter(repo => repo.channelId && (input.name === "channel" || repo.routing)
+        && (operator || policy.canReadRepoInChannel(userId, channelId, repo.repository))).map(repo => repo.repository);
+    } else if (operator && (focusedName === "operator_group" || focusedName === "approver_group")) values = [...current.approverGroups.keys()];
+    else if (operator && focusedName === "github_app") values = [...current.github.keys()];
+    else if (operator && focusedName === "id") {
+      try {
+        const text = readOptionalLayerFile(current.registryPath, "注册表");
+        if (text) values = Object.keys(parseRegistryText(text).repos);
+      } catch { return []; }
+    }
+    return values.filter(value => value.length <= 100 && value.trim() && value.toLowerCase().includes(focusedValue.toLowerCase())
+      && redactOutbound(value, this.secrets()) === value).slice(0, 25).map(value => ({ name: value, value }));
+  }
+
   /** Decide the acknowledgement synchronously. Only opening a modal reads the gate before deferring. */
   planInteraction(input: ControlInteraction): InteractionPlan | undefined {
     const { channelId, userId } = input;
@@ -681,6 +749,20 @@ export class ControlPlane {
       const run = async () => current() ? execute() : this.notice(stale);
       return mode === "update" ? { mode: "defer_update", run } : { mode: "defer_reply", ephemeral: mode === "private", run };
     };
+    const actor = { channelId, userId, stillCurrent: current };
+    const configFailure = (error: unknown): InteractionResult => ({ action: "reply", ephemeral: true,
+      message: renderConfigReceiptCard("failed", error instanceof ConfigError ? error.message : "无法验证受管配置，请检查文件和字段。", this.secrets()) });
+    if (input.kind === "slash_subcommand") return defer("private", async () => {
+      try {
+        if (input.subcommand === "list") {
+          if (input.name === "channel") return this.listResult(input, "channels", "bindings", 0, undefined, false);
+          const scope = input.options.scope;
+          return this.listResult(input, "catalog", scope === "workflow" || scope === "registry" ? scope : "known", 0, undefined, false);
+        }
+        const view = await this.admin.preview(configAction(input), actor);
+        return { action: "reply", ephemeral: true, message: renderConfigPreviewCard(view, this.secrets()) };
+      } catch (error) { return configFailure(error); }
+    });
     if (input.kind === "slash") {
       const { name } = input;
       const args = input.args.trim();
@@ -699,6 +781,31 @@ export class ControlPlane {
       });
     }
     const action = decodeCustomId(input.customId);
+    if (action?.kind === "config") {
+      const { id, op } = action;
+      if (op === "modal" && input.kind === "button") {
+        try { return { mode: "modal", modal: renderRepoRoutingModal(id, this.admin.routing(id, actor), this.secrets()) }; }
+        catch (error) { return defer("private", () => configFailure(error)); }
+      }
+      if (op === "submit" && input.kind === "config_submit") return defer("private", async () => {
+        try {
+          const view = await this.admin.submit(id, actor, input.fields);
+          return { action: "reply", ephemeral: true, message: renderConfigPreviewCard(view, this.secrets()) };
+        } catch (error) { return configFailure(error); }
+      });
+      if ((op === "confirm" || op === "cancel") && input.kind === "button" && input.sourceEphemeral !== false) return defer("update", async () => {
+        try {
+          if (op === "cancel") {
+            this.admin.cancel(id, actor);
+            return { action: "update", message: renderConfigReceiptCard("cancelled", "未写入任何配置。", this.secrets()) };
+          }
+          const title = await this.admin.confirm(id, actor);
+          return { action: "update", message: renderConfigReceiptCard("applied", title, this.secrets()) };
+        } catch (error) { return configFailure(error); }
+      });
+      return defer("private", () => this.notice(invalid));
+    }
+    if (input.kind === "config_submit") return defer("private", () => this.notice(invalid));
     if (action?.kind === "modal" && input.kind === "button") {
       if (!current()) return defer("private", () => this.notice(stale));
       const gate = this.store.getGate(action.gateId);
@@ -772,6 +879,36 @@ export class ControlPlane {
     const invalid = "此视图已失效，请重新查询。";
     if (token && (view !== "buckets" || scope !== "search")) return this.notice(invalid);
     switch (view) {
+      case "channels": {
+        if (scope !== "bindings") return this.notice(invalid);
+        const { policy } = this.deps;
+        const rows = [...policy.current().channels.values()].filter(c => registryOperator(policy, actor) || (c.kind === "ops"
+          ? policy.isDiscordApprover(actor.userId, c.operatorGroup) : policy.canReadRepoInChannel(actor.userId, actor.channelId, c.repo)));
+        return result(renderChannelListCard(pageOf(rows, c => ({ channelId: c.channelId, title: c.kind === "ops" ? "ops" : `${c.role} · ${c.repo}`,
+          detail: [c.triggerMode, `${c.dailyCutoffHourLocal}:00`, c.kind === "ops" ? c.operatorGroup : `${c.approverGroup} · 跨仓读 ${c.allowCrossRepoRead ? "开" : "关"}`].join(" · ") })), secrets));
+      }
+      case "catalog": {
+        const { policy } = this.deps;
+        if (!["known", "registry", "workflow"].includes(scope)) return this.notice(invalid);
+        const current = policy.current();
+        let registry: RepoListRow[];
+        try { registry = projectRepoListRows(policy, actor); } catch { return this.notice("暂时无法读取仓库注册表。"); }
+        const items: ListView["items"][number][] = [];
+        const used = new Set<string>();
+        for (const repo of current.repos.values()) {
+          if (!repo.channelId || !(registryOperator(policy, actor) || policy.canReadRepoInChannel(actor.userId, actor.channelId, repo.repository))) continue;
+          const entry = registry.find(row => row.id === repo.registryId || row.repository === repo.repository);
+          if (!entry && scope === "registry") continue;
+          if (entry) used.add(entry.id);
+          const channels = [...current.channels.values()].flatMap(c => c.kind === "repo" && c.repo === repo.repository ? [c.channelId] : []);
+          items.push({ title: repo.repository, identifiers: entry && [entry.id], detail: [entry ? "workflow+registry" : "workflow",
+            repo.baseBranch ?? "默认分支", ...channels, entry?.botEnabled === false ? "注册表停用" : "启用"].join(" · ") });
+        }
+        if (scope !== "workflow") for (const row of registry) if (!used.has(row.id)) {
+          items.push({ ...repoEntry(row), detail: `registry · ${repoEntry(row).detail ?? "启用"}` });
+        }
+        return result(renderRepoCatalogCard(pageOf(items, item => item), secrets));
+      }
       case "works": {
         if (scope !== "active" && scope !== "all") return this.notice(invalid);
         const works = this.visibleWorks(actor, scope === "all");

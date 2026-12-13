@@ -73,6 +73,15 @@ type Listener = { host: "127.0.0.1"; port: number };
 type ChannelOptions = { triggerMode?: ChannelTriggerMode; dailyCutoffHourLocal?: number };
 type RepoChannelOptions = ChannelOptions & { allowCrossRepoRead?: boolean };
 type WorkflowChannel = RepoChannelOptions & { alias: string; role: "primary" | "topic" };
+export type ChannelsOverride = {
+  version: 1;
+  channelIds?: Record<string, string>;
+  opsChannels?: InstanceInput["discord"]["opsChannels"];
+  repoChannels?: Record<string, WorkflowChannel & { repo: string }>;
+  channelOverrides?: Record<string, RepoChannelOptions>;
+  unboundChannelIds?: string[];
+};
+
 type ControlPlane = {
   version: 1;
   channels?: Record<string, RepoChannelOptions & { directChat?: boolean }>;
@@ -223,14 +232,27 @@ function validate(value: unknown, schema: Schema, root: Schema, location: string
   }
 }
 
-function parseLayer<T>(text: string, layer: "instance" | "control-plane" | "workflow", location: string): T {
+type Layer = "instance" | "control-plane" | "workflow" | "channels.override";
+function parseLayer<T>(text: string, layer: Layer, location: string): T {
   const schema = layerSchema(layer);
   const value = readJson(text, location);
   validate(value, schema, schema, location);
   return value as T;
 }
 
-function layerSchema(layer: "instance" | "control-plane" | "workflow") {
+export function isReservedConfigKey(key: string) {
+  return key === "__proto__" || key === "constructor" || key === "prototype";
+}
+
+export function parseChannelsOverride(text: string) {
+  const layer = parseLayer<ChannelsOverride>(text, "channels.override", "频道覆盖配置");
+  const aliases = [...Object.keys(layer.channelIds ?? {}), ...Object.keys(layer.opsChannels ?? {}),
+    ...Object.values(layer.repoChannels ?? {}).map(channel => channel.alias)];
+  if (aliases.some(isReservedConfigKey)) invalid("频道覆盖配置", "频道别名不能使用保留名称");
+  return layer;
+}
+
+function layerSchema(layer: Layer) {
   const schema = JSON.parse(readFileSync(new URL(`./config/schema/${layer}.schema.json`, import.meta.url), "utf8")) as Schema & { $schema: string };
   if (schema.$schema !== draft) invalid(layer, "使用了不支持的 Schema 方言");
   return schema;
@@ -289,10 +311,10 @@ function readPrivateInstance(path: string) {
   }
 }
 
-function readLayerFile(path: string, location: string) {
-  const canonical = realPath(path, location, false);
+function readLayerFile(path: string, location: string, candidates?: ReadonlyMap<string, string>) {
+  const canonical = candidates?.has(path) ? path : realPath(path, location, false);
   try {
-    return { canonical, text: readFileSync(canonical, "utf8") };
+    return { canonical, text: candidates?.get(canonical) ?? readFileSync(canonical, "utf8") };
   } catch {
     return invalid(location, "无法读取配置文件");
   }
@@ -459,7 +481,7 @@ function instanceDirectory(path: string) {
 }
 
 // Optional instance-local layers must be plain, non-symlinked regular files.
-function readOptionalLayerFile(path: string, location: string) {
+export function readOptionalLayerFile(path: string, location: string) {
   let fd: number | undefined;
   try {
     if (!lstatSync(path, { throwIfNoEntry: false })) return undefined;
@@ -559,9 +581,31 @@ function ignoredWorkflowFiles(directory: string, loaded: ReadonlySet<string>): r
 }
 
 export function readNativeConfig(path: string, options: { builtinConfigDir?: string } = {}) {
-  const parsed = parseLayer<InstanceInput>(readPrivateInstance(path), "instance", "私有实例");
+  return nativeConfigReader(path, options)();
+}
+
+/** Retain the validated host input privately. Managed previews/reloads never reopen the instance or resolve credentials. */
+export function nativeConfigReader(path: string, options: { builtinConfigDir?: string } = {}) {
+  const host = parseLayer<InstanceInput>(readPrivateInstance(path), "instance", "私有实例");
   const instanceDir = instanceDirectory(path);
   const builtinConfigDir = resolve(options.builtinConfigDir ?? fileURLToPath(new URL("./config", import.meta.url)));
+  return (files: ReadonlyMap<string, string> = new Map()) =>
+    assembleConfig(structuredClone(host), instanceDir, builtinConfigDir, files);
+}
+
+function assembleConfig(parsed: InstanceInput, instanceDir: string, builtinConfigDir: string, candidates: ReadonlyMap<string, string>) {
+  const overridePath = join(instanceDir, "channels.override.json");
+  const overrideText = candidates.get(overridePath) ?? readOptionalLayerFile(overridePath, "频道覆盖配置");
+  const override: ChannelsOverride = overrideText === undefined ? { version: 1 } : parseChannelsOverride(overrideText);
+  const ids = new Map(Object.entries(parsed.discord.channelIds));
+  for (const [alias, id] of Object.entries(override.channelIds ?? {})) {
+    if (!alias.trim() || (ids.has(alias) ? ids.get(alias) !== id : [...ids.values()].includes(id))) {
+      invalid("频道覆盖配置", "Discord 频道 ID 或别名存在重复绑定");
+    }
+    ids.set(alias, id);
+  }
+  parsed.discord.channelIds = Object.fromEntries(ids);
+  const unbound = new Set(override.unboundChannelIds);
   const instance: PrivateInstance = {
     ...parsed,
     stateDir: parsed.stateDir ?? join(instanceDir, "state"),
@@ -609,21 +653,32 @@ export function readNativeConfig(path: string, options: { builtinConfigDir?: str
       dailyCutoffHourLocal: options.dailyCutoffHourLocal ?? defaults?.dailyCutoffHourLocal ?? 4,
     };
   };
-  for (const [alias, options] of Object.entries(instance.discord.opsChannels ?? {})) {
-    const location = "实例 discord.opsChannels";
-    const channelId = channelIdFor(alias, location);
-    if (!Object.hasOwn(instance.approverGroups, options.operatorGroup)) invalid(location, "引用了未登记的运维组");
-    channelBindings.set(channelId, { kind: "ops", alias, channelId, operatorGroup: options.operatorGroup, ...channelOptions(alias, options) });
+  function bindOps(channels: ChannelsOverride["opsChannels"], base: boolean) {
+    for (const [alias, options] of Object.entries(channels ?? {})) {
+      const location = base ? "实例 discord.opsChannels" : "频道覆盖配置 opsChannels";
+      const channelId = channelIdFor(alias, location);
+      if (base && unbound.has(channelId)) continue;
+      if (!Object.hasOwn(instance.approverGroups, options.operatorGroup)) invalid(location, "引用了未登记的运维组");
+      channelBindings.set(channelId, { kind: "ops", alias, channelId, operatorGroup: options.operatorGroup, ...channelOptions(alias, options) });
+    }
   }
-
+  bindOps(instance.discord.opsChannels, true);
+  const localDir = join(instanceDir, "workflows");
+  const workflowDiscoveryMode: "directory" | "explicit" = parsed.workflowConfigs === undefined ? "directory" : "explicit";
   const sources: WorkflowSource[] = parsed.workflowConfigs === undefined
-    ? [...workflowLayerFiles(join(builtinConfigDir, "workflows"), "builtin"),
-      ...workflowLayerFiles(join(instanceDir, "workflows"), "instance")]
+    ? [...workflowLayerFiles(join(builtinConfigDir, "workflows"), "builtin"), ...workflowLayerFiles(localDir, "instance")]
     : parsed.workflowConfigs.map((file, index) => ({ path: file, location: `仓库配置[${index}]`, layer: "explicit" }));
+  if (workflowDiscoveryMode === "directory") {
+    for (const path of candidates.keys()) {
+      if (dirname(path) === localDir && path.endsWith(".json") && !sources.some(source => source.path === path)) {
+        sources.push({ path, layer: "instance", location: "实例仓库配置" });
+      }
+    }
+  }
   const files = new Set([controlPlane.canonical]);
   const loaded: { file: string; location: string; layer: WorkflowLayer; workflow: AnyWorkflow & { configRevision: string } }[] = [];
   for (const source of sources) {
-    const { canonical, text } = readLayerFile(source.path, source.location);
+    const { canonical, text } = readLayerFile(source.path, source.location, candidates);
     if (files.has(canonical)) invalid(source.location, "重复载入配置文件");
     files.add(canonical);
     loaded.push({ file: canonical, location: source.location, layer: source.layer,
@@ -647,11 +702,8 @@ export function readNativeConfig(path: string, options: { builtinConfigDir?: str
     const channels: WorkflowChannel[] = (workflow.version === 2 ? workflow.discordChannels : undefined)
       ?? [{ alias: workflow.discordChannel, role: "primary" }];
     for (const channel of channels) {
-      const { alias, role } = channel;
-      const channelId = channelIdFor(alias, location);
-      const defaults = Object.hasOwn(global.channels ?? {}, alias) ? global.channels![alias] : undefined;
-      channelBindings.set(channelId, { kind: "repo", alias, channelId, repo: repository, role, approverGroup,
-        ...channelOptions(alias, channel), allowCrossRepoRead: channel.allowCrossRepoRead ?? defaults?.allowCrossRepoRead ?? true });
+      const channelId = channelIdFor(channel.alias, location);
+      if (!unbound.has(channelId)) bindRepo(channelId, repository, approverGroup, channel);
     }
     if (workflow.version === 2) {
       if (!Object.hasOwn(instance.githubApps, workflow.serviceIdentity.githubApp)) {
@@ -668,15 +720,47 @@ export function readNativeConfig(path: string, options: { builtinConfigDir?: str
         entrySkill: trustedPath(workflow.entrySkill, trustedRoots, "entrySkill") });
     }
   }
+  function bindRepo(channelId: string, repo: string, approverGroup: string, channel: WorkflowChannel) {
+    const { alias, role } = channel;
+    const defaults = Object.hasOwn(global.channels ?? {}, alias) ? global.channels![alias] : undefined;
+    channelBindings.set(channelId, { kind: "repo", alias, channelId, repo, role, approverGroup,
+      ...channelOptions(alias, channel), allowCrossRepoRead: channel.allowCrossRepoRead ?? defaults?.allowCrossRepoRead ?? true });
+  }
+  bindOps(override.opsChannels, false);
+  for (const [id, channel] of Object.entries(override.repoChannels ?? {})) {
+    const repo = channel.repo.toLowerCase();
+    const workflow = effective.get(repo)?.workflow;
+    if (!workflow || channelIdFor(channel.alias, "频道覆盖配置") !== id) invalid("频道覆盖配置", "仓库工作流或频道 ID 不匹配");
+    bindRepo(id, repo, workflow.approval.approverGroup, channel);
+  }
+  for (const [id, options] of Object.entries(override.channelOverrides ?? {})) {
+    const binding = channelBindings.get(id);
+    if (!binding) invalid("频道覆盖配置", "引用了未绑定的频道");
+    const { allowCrossRepoRead, ...common } = options;
+    Object.assign(binding, common);
+    if (binding.kind === "repo" && allowCrossRepoRead !== undefined) binding.allowCrossRepoRead = allowCrossRepoRead;
+  }
+  const workflowFiles = new Map<string, string>();
+  for (const [repo, { file, location }] of effective) {
+    const channels = [...channelBindings.values()].filter((c): c is Extract<ChannelBindingPolicy, { kind: "repo" }> => c.kind === "repo" && c.repo === repo);
+    const primary = channels.filter(c => c.role === "primary");
+    if (primary.length !== 1) invalid(location, "必须恰好保留一个 primary 频道");
+    const workflow = v2Workflows.get(repo) ?? workflows.get(repo)!;
+    workflow.discordChannel = primary[0].alias;
+    if (workflow.version === 2 && overrideText !== undefined) {
+      workflow.discordChannels = channels.map(({ alias, role, triggerMode, dailyCutoffHourLocal, allowCrossRepoRead }) =>
+        ({ alias, role, triggerMode, dailyCutoffHourLocal, allowCrossRepoRead }));
+    }
+    workflowFiles.set(repo, file);
+  }
   instance.workflowConfigs = loaded.map((item) => item.file);
-  const workflowDiscoveryMode = parsed.workflowConfigs === undefined ? "directory" as const : "explicit" as const;
-  const ignoredInstanceWorkflowFiles = workflowDiscoveryMode === "explicit" ? ignoredWorkflowFiles(join(instanceDir, "workflows"), files) : [];
-  return { instance, global, trustedRoots, workflows, v2Workflows, channelBindings, workflowDiscoveryMode, ignoredInstanceWorkflowFiles };
+  const ignoredInstanceWorkflowFiles = workflowDiscoveryMode === "explicit" ? ignoredWorkflowFiles(localDir, files) : [];
+  return { instance, global, trustedRoots, workflows, v2Workflows, channelBindings, workflowFiles, workflowDiscoveryMode, ignoredInstanceWorkflowFiles };
 }
 
-type OptionalNativeFields = "v2Workflows" | "workflowDiscoveryMode" | "ignoredInstanceWorkflowFiles";
-export type NativeConfig = Omit<ReturnType<typeof readNativeConfig>, OptionalNativeFields>
-  & Partial<Pick<ReturnType<typeof readNativeConfig>, OptionalNativeFields>>;
+type LoadedConfig = ReturnType<typeof readNativeConfig>;
+type OptionalFields = "v2Workflows" | "workflowFiles" | "workflowDiscoveryMode" | "ignoredInstanceWorkflowFiles";
+export type NativeConfig = Omit<LoadedConfig, OptionalFields> & Partial<Pick<LoadedConfig, OptionalFields>>;
 
 const execFileAsync = promisify(execFile);
 const keychainCommand = "/usr/bin/security";

@@ -1,5 +1,5 @@
 import { isAbsolute } from "node:path";
-import { readNativeConfig, resolveSecret, type WorkflowV2 } from "./native_config.ts";
+import { nativeConfigReader, type readNativeConfig, resolveSecret, type WorkflowV2 } from "./native_config.ts";
 import type { Workflow } from "./durable_v2_types.ts";
 import { defaultRegistryPath, discoverRegistryRepos } from "./repo_registry.ts";
 import { redactOutbound } from "./text_redact.ts";
@@ -38,6 +38,7 @@ export interface ControlPolicy {
   loadedAt: string;
   instancePath: string;
   registryPath: string;
+  workflowFiles: ReadonlyMap<string, string>;
   stateDir: string;
   trustedRoots: readonly string[];
   repos: ReadonlyMap<string, RepoPolicy>;
@@ -101,6 +102,7 @@ function safeError(error: unknown, secrets: readonly string[]) {
  */
 export class PolicyProvider {
   private snapshot: ControlPolicy | undefined;
+  #reader?: ReturnType<typeof nativeConfigReader>;
   private readonly options: PolicyProviderOptions;
   private readonly now: () => number;
   private queue: Promise<unknown> = Promise.resolve();
@@ -125,21 +127,31 @@ export class PolicyProvider {
     return this.snapshot;
   }
 
-  reload(): Promise<ReloadResult> {
-    const run = this.queue.then(() => this.load());
+  /** Evaluate staged non-secret files through the same loader, without publishing or reopening the host file. */
+  preview(files: ReadonlyMap<string, string>): ControlPolicy {
+    const { registryPath, knownSecrets, loadedAt } = this.current();
+    const config = this.#reader!(files);
+    const discovered = discoverRegistryRepos({ registryPath, includeDisabled: true }, files.get(registryPath));
+    return buildPolicy({ config, discovered, options: this.options, registryPath, secrets: knownSecrets, loadedAt });
+  }
+
+  reload(mode: "all" | "managed" = "all"): Promise<ReloadResult> {
+    const run = this.queue.then(() => this.load(mode));
     this.queue = run.catch(() => undefined);
     return run;
   }
 
-  private async load(): Promise<ReloadResult> {
+  private async load(mode: "all" | "managed"): Promise<ReloadResult> {
     const previous = this.snapshot;
     const secrets = previous?.knownSecrets ?? [];
     try {
-      const config = readNativeConfig(this.options.instancePath, { builtinConfigDir: this.options.builtinConfigDir });
+      const reader = mode === "managed" ? this.#reader! : nativeConfigReader(this.options.instancePath, this.options);
+      const config = reader();
       const registryPath = this.options.registryPath ?? defaultRegistryPath;
       const discovered = discoverRegistryRepos({ registryPath, includeDisabled: true });
-      const secrets = this.resolveSecrets(config);
+      const secrets = mode === "managed" ? previous!.knownSecrets : this.resolveSecrets(config);
       const snapshot = buildPolicy({ config, discovered, options: this.options, registryPath, secrets, loadedAt: new Date(this.now()).toISOString() });
+      this.#reader = reader;
       this.snapshot = snapshot;
       return { ok: true, policy: snapshot, reloadedAt: snapshot.loadedAt };
     } catch (error) {
@@ -263,6 +275,7 @@ function buildPolicy({ config, discovered, options, registryPath, secrets, loade
     loadedAt,
     instancePath: options.instancePath,
     registryPath,
+    workflowFiles: freezeMap(config.workflowFiles),
     stateDir: instance.stateDir,
     trustedRoots: [...config.trustedRoots],
     repos: freezeMap(repos),

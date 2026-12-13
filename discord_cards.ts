@@ -1,6 +1,7 @@
 import { ButtonStyle, ComponentType as C, MessageFlags, TextInputStyle, type APIButtonComponentWithCustomId,
   type APIComponentInContainer, type APIMessageComponent, type APIMessageTopLevelComponent,
   type APIModalInteractionResponseCallbackData, type APITextDisplayComponent } from "discord.js";
+import type { ConfigPreview, RoutingFields } from "./config_admin.ts";
 import type { GitHubEvent } from "./github_templates.ts";
 import { redactOutbound } from "./text_redact.ts";
 
@@ -28,9 +29,10 @@ export function interactionV2Options(message: RenderedV2Message) {
 }
 
 const colors = { green: 0x22C55E, blue: 0x3B82F6, amber: 0xF59E0B, red: 0xEF4444, slate: 0x64748B, purple: 0x8B5CF6 };
-const views = ["status", "works", "gates", "frictions", "buckets", "repos"] as const;
+const views = ["status", "works", "gates", "frictions", "buckets", "repos", "channels", "catalog"] as const;
 export type CardView = typeof views[number];
 export type CardAction =
+  | { kind: "config"; op: "confirm" | "cancel" | "modal" | "submit"; id: string }
   | { kind: "decision"; gateId: string; index: number }
   | { kind: "modal" | "submit"; gateId: string }
   | { kind: "close" | "handoff"; workId: string; stepSeq: number }
@@ -47,6 +49,8 @@ export function decodeCustomId(value: unknown): CardAction | null {
   const parts = value.split(":");
   if (!parts.every(token)) return null;
   const [prefix, op, id, number, extra] = parts;
+  if (prefix === "cfg" && parts.length === 3 && /^[a-f0-9]{12}$/.test(id)
+    && (op === "confirm" || op === "cancel" || op === "modal" || op === "submit")) return { kind: "config", op, id };
   if (prefix === "cpg") {
     const legacy = parts.length === 3 && op.startsWith("g_");
     const gateId = legacy ? op : id;
@@ -68,6 +72,7 @@ export function decodeCustomId(value: unknown): CardAction | null {
 export function encodeCustomId(action: CardAction): string {
   let id: string;
   switch (action.kind) {
+    case "config": id = `cfg:${action.op}:${action.id}`; break;
     case "decision": id = `cpg:d:${action.gateId}:${action.index}`; break;
     case "modal": case "submit": id = `cpg:${action.kind === "modal" ? "m" : "ms"}:${action.gateId}`; break;
     case "close": case "handoff": id = `cpw:${action.kind}:${action.workId}:${action.stepSeq}`; break;
@@ -385,12 +390,12 @@ export function renderDetailCard(title: string, detail: string, secrets: Secrets
 export const listPageSize = 8;
 export type ListView = { scope: string; page: number; total: number; token?: string;
   /** Only the requested page, filtered for the current actor and tenant before rendering. */
-  items: readonly { title: string; detail?: string; id?: string; identifiers?: readonly string[]; unix?: number;
+  items: readonly { channelId?: string; title: string; detail?: string; id?: string; identifiers?: readonly string[]; unix?: number;
     hint?: "blocked" | "missing" | "rejected"; choices?: readonly WorkGateChoice[] }[];
   scopes?: readonly { label: string; value: string; description?: string }[] };
-const listTitles = { works: "工作租约", gates: "确认", frictions: "摩擦记录", buckets: "分桶历史", repos: "仓库" };
+const listTitles = { works: "工作租约", gates: "确认", frictions: "摩擦记录", buckets: "分桶历史", repos: "仓库", channels: "频道绑定", catalog: "仓库" };
 const scopeLabels = new Map(Object.entries({ active: "活跃租约", all: "最近 30 条", open: "待确认事项", recent: "最近摩擦",
-  days: "按日期", turns: "最近对话", search: "搜索结果", list: "注册表" }));
+  days: "按日期", turns: "最近对话", search: "搜索结果", list: "注册表", bindings: "生效配置", known: "全部", workflow: "工作流", registry: "注册表" }));
 function renderList(view: keyof typeof listTitles, model: ListView, secrets: Secrets) {
   const { items, page, total, scope, scopes, token: queryToken } = model;
   check(scope !== "filter", "list_scope");
@@ -407,7 +412,8 @@ function renderList(view: keyof typeof listTitles, model: ListView, secrets: Sec
     const number = page * listPageSize + index + 1;
     const identifiers = item.identifiers?.slice(0, 2).map(value => `\`${line(value, secrets, 65)}\``).join(" · ");
     const title = line(item.title, secrets, identifiers ? 65 : 130);
-    const heading = [title, identifiers, Number.isFinite(item.unix) ? time(item.unix!) : ""].filter(Boolean).join(" · ");
+    const channel = item.channelId && /^[1-9]\d{0,19}$/.test(item.channelId) ? `<#${item.channelId}>` : "";
+    const heading = [channel, title, identifiers, Number.isFinite(item.unix) ? time(item.unix!) : ""].filter(Boolean).join(" · ");
     const hint = item.hint === "blocked" ? "等待确认，请运行 `/gates` 查看并处理。裁决前工作暂停。" : item.hint === "missing"
       ? "目录异常，此条目无法加载。请核对路径，用 `/repos update` 更新或用 `/repos disable` 停用。"
       : item.hint === "rejected" ? "本次裁决已结束，请在原确认卡查看说明，用 `/works` 查看后续进展。" : "";
@@ -433,6 +439,9 @@ export const renderGatesListCard = (view: ListView, secrets: Secrets = []) => re
 export const renderFrictionsListCard = (view: ListView, secrets: Secrets = []) => renderList("frictions", view, secrets);
 export const renderBucketsListCard = (view: ListView, secrets: Secrets = []) => renderList("buckets", view, secrets);
 export const renderReposListCard = (view: ListView, secrets: Secrets = []) => renderList("repos", view, secrets);
+
+export const renderChannelListCard = (view: ListView, secrets: Secrets = []) => renderList("channels", view, secrets);
+export const renderRepoCatalogCard = (view: ListView, secrets: Secrets = []) => renderList("catalog", view, secrets);
 
 function deployButtons(id: string, disabled: boolean, gateId?: string) {
   const action = (name: string) => gateId ? `hg:${gateId}:${name}` : `self-deploy:${name}:${id}`;
@@ -497,4 +506,42 @@ export function renderGitHubEventCard(event: GitHubEvent, secrets: Secrets = [])
   const footer = `-# ${line(event.actor || "未知作者", secrets, 100)} · ${Number.isFinite(when) ? time(when / 1000) : "时间未知"}`;
   return card(color, [safe ? { type: C.Section, components: [text(body)],
     accessory: { type: C.Button, style: ButtonStyle.Link, url: safe, label: "查看 GitHub" } } : text(body), text(footer)], secrets);
+}
+
+export function renderConfigPreviewCard(view: ConfigPreview, secrets: Secrets = []) {
+  const { id, changed, editable } = view;
+  const full = external(view.detail, secrets, Infinity);
+  const detail = clip(full, 3200);
+  const attachment = detail.length < full.length ? { name: "config-diff.txt", text: view.detail } : undefined;
+  const parts: APIComponentInContainer[] = [text(`### ${changed ? "配置预检" : "当前配置"} · ${line(view.title, secrets)}`), separator,
+    text(detail + (attachment ? "\n完整差异见附件。" : ""))];
+  if (id) {
+    const control = (op: "confirm" | "cancel" | "modal") => encodeCustomId({ kind: "config", op, id });
+    parts.push(text("-# 仅发起人可操作，5 分钟后失效。"), ...rows([
+      ...(changed ? [button(control("confirm"), "确认应用", ButtonStyle.Success)] : []), button(control("cancel"), "取消"),
+      ...(editable ? [button(control("modal"), "编辑高级路由", ButtonStyle.Primary)] : []),
+    ]));
+  }
+  return card(changed ? colors.amber : colors.blue, parts, secrets, attachment);
+}
+
+export function renderConfigReceiptCard(status: "applied" | "cancelled" | "failed", detail: string, secrets: Secrets = []) {
+  const [color, heading] = { applied: [colors.green, "配置已应用并重载"], cancelled: [colors.slate, "配置变更已取消"], failed: [colors.red, "配置未应用"] }[status] as [number, string];
+  return card(color, [text(`### ${heading}\n${external(detail, secrets)}`)], secrets);
+}
+
+export function renderRepoRoutingModal(id: string, fields: RoutingFields, secrets: Secrets = []): RenderedModal {
+  const field = (custom_id: string, label: string, value: string, max_length: number, required = false) => {
+    // Never put a clipped or redacted JSON map back into an editable field.
+    check(value.length <= max_length && redactOutbound(value, secrets) === value, "routing_field");
+    return { type: C.Label, label, component: { type: C.TextInput, custom_id, required, max_length,
+      style: max_length === 4000 ? TextInputStyle.Paragraph : TextInputStyle.Short, ...(value && { value }) } } as const;
+  };
+  const modal: RenderedModal = { custom_id: encodeCustomId({ kind: "config", op: "submit", id }), title: "编辑高级路由",
+    components: [field("default_route", "默认路由（notice 或 agent）", fields.defaultRoute, 6, true),
+      field("issue_routing", "Issue 路由（JSON 对象）", fields.issue, 4000),
+      field("pr_routing", "Pull Request 路由（JSON 对象）", fields.pullRequest, 4000),
+      field("stage_field", "Issue 阶段字段（留空清除）", fields.stageField, 100)] };
+  assertValidModal(modal);
+  return modal;
 }

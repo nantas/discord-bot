@@ -90,7 +90,7 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
       release: { mode: "checkout", sha: null }, runtimeVersion: 3, frictionsCount: 0 }),
   });
   const wait = listenDiscord(client as unknown as Parameters<typeof listenDiscord>[0], {
-    guildId, shutdown, policy, deploy, controlPlane: { planInteraction,
+    guildId, shutdown, policy, deploy, controlPlane: { planInteraction, autocomplete: controlPlane.autocomplete.bind(controlPlane),
       handleMessage: controlPlane.handleMessage.bind(controlPlane), command: controlPlane.command.bind(controlPlane),
       async onButton(button) { calls.push(button.customId); return "确认回执"; },
     }, onError: error => errors.push(error),
@@ -161,6 +161,42 @@ test("reload scopes aliases and ignored filenames using live repo and ops group 
   assert.match(global, /bad\.json、closed\.json、\[REDACTED\]-\[REDACTED\]\.json/);
   assert.doesNotMatch(global.replace(f.policy.current().loadedAt, ""), /synthetic|90[1-5]|\/|opsB/);
   assert.match(global, /ops opsA、primary alpha、primary beta、topic review/);
+});
+
+test("/reload redacts override-only bindings and withholds their details after a concurrent managed rebind", async context => {
+  const f = await reloadFixture(context);
+  const id = "987654321012345678";
+  const alias = `managed-${id}`;
+  const override = join(f.dir, "channels.override.json");
+  const base = { version: 1, channelIds: { [alias]: id } };
+  f.write(override, { ...base, opsChannels: { [alias]: { operatorGroup: "operators" } } });
+  f.write(join(f.dir, "workflows", `ignored-${id}.json`), {});
+  f.interaction("901", "reload", undefined, false, operator);
+  await f.wait();
+  assert.equal(f.policy.resolveChannelBinding(id)?.kind, "ops");
+  assert.match(f.answers[0], /显式 workflowConfigs\n.*4 个.*未加载.*ignored-\[REDACTED\]\.json/);
+  assert.match(f.answers[0], /ops managed-\[REDACTED\]/);
+  assert.ok(!f.answers[0].includes(id));
+
+  const before = f.policy.current();
+  f.interaction(id, "reload", undefined, false, operator);
+  // Let Discord defer and the first read finish before the managed layer changes.
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.notEqual(f.policy.current(), before);
+  f.write(override, { ...base, repoChannels: { [id]: { alias, repo: "owner/beta", role: "topic" } } });
+  assert.ok((await f.policy.reload("managed")).ok);
+  await f.wait();
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.policy.resolveRepoForChannel(id)?.repository, "owner/beta");
+  assert.equal(f.policy.isAuthorizedInChannel(operator, id), false);
+  assert.equal(f.deliveries[1].policy, f.policy.current());
+  assert.equal(f.answers[1], "频道归属或权限已变更，请重新查询。");
+  f.interaction(id, "reload", undefined, false, "402");
+  await f.wait();
+  assert.match(f.answers[2], /primary beta、topic managed-\[REDACTED\]/);
+  assert.ok(!f.answers[2].includes(id));
+  assert.deepEqual(f.errors, []);
 });
 
 test("reload keeps discovery and ignored file count ahead of a long binding preview", async context => {
@@ -571,4 +607,56 @@ test("Discord follows text and slash reloads and keeps the last valid binding af
   await f.wait();
   assert.equal(f.calls.length, 3);
   assert.deepEqual(f.errors, []);
+});
+
+test("native configuration options preserve Discord channels, zero, false and modal text", async context => {
+  const registered = Object.fromEntries(slashCommands.map(command => [command.name, command.options])) as Record<string, { name: string; type: number; options: Record<string, unknown>[] }[]>;
+  for (const [name, subs] of [["channel", ["list", "bind-repo", "bind-ops", "update", "unbind"]], ["repo", ["list", "onboard", "config", "toggle", "remove"]]] as const) {
+    assert.deepEqual(registered[name].map(s => s.name), subs);
+    assert.ok(registered[name].every(s => s.type === 1));
+    for (const option of registered[name].flatMap(s => s.options)) {
+      if (option.type === 7) assert.deepEqual(option.channel_types, [0]);
+      if (option.name === "cutoff_hour") assert.deepEqual([option.type, option.min_value, option.max_value], [4, 0, 23]);
+      if (["repo", "operator_group", "approver_group", "github_app"].includes(String(option.name))) assert.equal(option.autocomplete, true);
+    }
+  }
+  const inputs: ControlInteraction[] = [];
+  const f = await fixture(context, input => {
+    inputs.push(input);
+    return { mode: "defer_reply", ephemeral: true, run: async () => ({ action: "reply", message: receipt }) };
+  });
+  const calls: unknown[] = [];
+  const event = { inGuild: () => true, guildId, channelId: repoChannel, user: { id: owner }, commandName: "channel",
+    isChatInputCommand: () => true, isButton: () => false, isStringSelectMenu: () => false, isModalSubmit: () => false,
+    options: { data: [{ type: 1, name: "update", options: [{ type: 7, name: "channel", value: unboundChannel, channel: { type: 0 } },
+      { type: 4, name: "cutoff_hour", value: 0 }, { type: 5, name: "cross_repo_read", value: false }] }] },
+    deferReply: async (p: unknown) => calls.push(p), editReply: async () => {}, reply: async () => calls.push("denied") };
+  const submit = { ...event, isChatInputCommand: () => false, isModalSubmit: () => true, customId: "cfg:submit:0123456789ab",
+    fields: { getTextInputValue: (name: string) => name } };
+  for (const interaction of [event, submit]) {
+    f.client.emit(Events.InteractionCreate, interaction);
+    f.client.emit(Events.InteractionCreate, { ...interaction, channelId: unboundChannel });
+  }
+  await f.wait();
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(calls, [{ flags: MessageFlags.Ephemeral }, { flags: MessageFlags.Ephemeral }]);
+  assert.equal(inputs.length, 2);
+  assert.ok(inputs[0].kind === "slash_subcommand" && inputs[0].subcommand === "update");
+  assert.deepEqual({ ...inputs[0].options }, { channel: unboundChannel, cutoff_hour: 0, cross_repo_read: false });
+  assert.equal(inputs[1].kind, "config_submit");
+  assert.deepEqual(inputs[1].fields, { defaultRoute: "default_route", issue: "issue_routing", pullRequest: "pr_routing", stageField: "stage_field" });
+});
+
+test("autocomplete filters sensitive registry ids before the limit and silently ignores unauthorized or unbound inputs", async context => {
+  const f = await fixture(context, undefined, { async slash() {}, async button() {} });
+  const ids = ["synthetic-credential", "ghp_syntheticFake", ...Array.from({ length: 30 }, (_, i) => "widget-" + i)];
+  writeFileSync(f.policy.current().registryPath, JSON.stringify({ repos: Object.fromEntries(ids.map(id => [id, { path: "/missing/" + id }])) }));
+  const responses: { name: string; value: string }[][] = [];
+  const input = { inGuild: () => true, guildId, channelId: opsChannel, user: { id: operator }, commandName: "repo", isAutocomplete: () => true,
+    options: { getSubcommand: () => "toggle", getFocused: () => ({ name: "id", value: "" }) }, respond: async (choices: typeof responses[number]) => responses.push(choices) };
+  for (const event of [input, { ...input, channelId: unboundChannel }, { ...input, user: { id: owner } }]) f.client.emit(Events.InteractionCreate, event);
+  await f.wait();
+  assert.deepEqual(f.errors, []);
+  assert.equal(responses.length, 1);
+  assert.deepEqual(responses[0], ids.slice(2, 27).map(value => ({ name: value, value })));
 });

@@ -307,3 +307,20 @@ test("concurrent reloads are serialized and the last successful snapshot wins", 
   assert.ok(provider.current().repos.has("owner/beta"));
   await assert.rejects(PolicyProvider.create({ ...f.options, instancePath: "relative/path" }), /policy_instance_path_must_be_absolute/);
 });
+
+test("managed binding reload changes primary and atomically retains the last valid policy", async context => {
+  const f = fixture(context);
+  const provider = await PolicyProvider.create(f.options);
+  const path = join(f.instanceDir, "channels.override.json");
+  f.writeJson(path, { version: 1, unboundChannelIds: [projectChannel], channelIds: { replacement: topicChannel },
+    repoChannels: { [topicChannel]: { repo: "owner/alpha", alias: "replacement", role: "primary" } } });
+  assert.ok((await provider.reload()).ok);
+  const current = provider.current();
+  assert.equal(current.workflowDiscoveryMode, "directory");
+  assert.deepEqual(current.ignoredInstanceWorkflowFiles, []);
+  assert.equal(provider.resolvePrimaryChannelForRepo("owner/alpha")?.channelId, topicChannel);
+  assert.equal(provider.resolveChannelBinding(projectChannel), undefined);
+  f.writeJson(path, { version: 1, unboundChannelIds: [projectChannel] });
+  assert.equal((await provider.reload()).ok, false);
+  assert.equal(provider.current(), current);
+});

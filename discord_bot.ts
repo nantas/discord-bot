@@ -7,6 +7,7 @@ import { Client, Events, GatewayIntentBits, Status } from "discord.js";
 import { configureControlModels } from "./bot_models.ts";
 import { logReady } from "./bot_ready.ts";
 import { exitAfterCleanup } from "./bot_shutdown.ts";
+import type { ConfigAdminDeps } from "./config_admin.ts";
 import { ControlPlane, type ControlDiscordPort, type DeployPort } from "./control_plane.ts";
 import { ControlStore } from "./control_store.ts";
 import { openConversationMemory, type ConversationPort } from "./conversation_memory.ts";
@@ -72,6 +73,7 @@ type ControlRuntimeOptions = Pick<Parameters<typeof openConversationMemory>[0], 
   policy: PolicyProvider;
   port: ControlDiscordPort;
   github: typeof fetch;
+  githubAppCheck?: ConfigAdminDeps["githubAppCheck"];
   isSelfAuthor: NonNullable<EventBusPorts["pullRequestActivity"]>["isSelfAuthor"];
   relay: RelayTransport;
   hcExec: (args: readonly string[]) => Promise<string>;
@@ -99,7 +101,7 @@ export function trackDiscordReadiness(discord: Client, signal: AbortSignal, erro
 }
 
 /** Production wiring with injectable process and network boundaries. */
-export async function openControlRuntime({ store, policy, port, github, isSelfAuthor, relay, hcExec, worktrees, shutdown,
+export async function openControlRuntime({ store, policy, port, github, githubAppCheck, isSelfAuthor, relay, hcExec, worktrees, shutdown,
   snapshot, discordReady, selfDeploy, model, models, instructions, now = Date.now, report }: ControlRuntimeOptions) {
   const stateDir = policy.current().stateDir;
   const secrets = () => policy.knownSecrets();
@@ -136,7 +138,7 @@ export async function openControlRuntime({ store, policy, port, github, isSelfAu
     onWorkUpdate: event => plane.onWorkUpdate(event).catch(error => report("工作状态通知失败", error)),
     onGateOpened: event => plane.presentGate(event).catch(error => report("确认卡发送失败", error)) });
   const plane: ControlPlane = new ControlPlane({ store, policy, executor, discord: discordPort, hcExec: runHerdr, health: snapshot, github: { fetcher: requestGitHub },
-    deploy: selfDeploy, shutdown, now, memory: () => memory, onError: error => report("控制面处理失败", error) });
+    githubAppCheck, audit: message => console.info(message), deploy: selfDeploy, shutdown, now, memory: () => memory, onError: error => report("控制面处理失败", error) });
   const memory: ConversationPort = await openConversationMemory({ statePath: join(stateDir, "control-plane.sqlite3"), models, model, instructions,
     tools: () => plane.tools(), now, readBucket: bucketId => store.getBucket(bucketId),
     readHandoffEvents: (channelId, afterSeq) => store.listHandoffEventsAfter(channelId, afterSeq) }).catch(error => { throw new Error("无法打开 Pi Durable SQLite 状态", { cause: error }); });
@@ -205,7 +207,7 @@ async function main() {
   const deploy: DeployInteractions | undefined = selfDeploy;
 
   const relay = createRelayTransport(first.relay.baseUrl, first.relay.consumerId, resolveSecret(config.instance.relay.secretRef));
-  const { executor, plane, memory, eventBus, watchdog, tick, track } = await openControlRuntime({ store, policy, port, github, isSelfAuthor: github.isSelfAuthor,
+  const { executor, plane, memory, eventBus, watchdog, tick, track } = await openControlRuntime({ store, policy, port, github, githubAppCheck: github.githubAppCheck, isSelfAuthor: github.isSelfAuthor,
     relay, hcExec, shutdown, snapshot, discordReady: () => discordReady(), selfDeploy, model: modelRef, models, instructions, report });
   discordReady = trackDiscordReadiness(discord, shutdown.signal, watchdog);
   conversation = memory;
