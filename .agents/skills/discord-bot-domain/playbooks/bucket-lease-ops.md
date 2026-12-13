@@ -43,7 +43,7 @@ node cli.ts audit --state-dir "$state_dir" --json
 - `/close handoff`：租约转 `handed_off`，终端与工作树继续保留现场。
 - 文本 `/stop` 无参转 `done`，`/stop <workId>` 转 `stopped`；`/stop [workId] handoff` 转 `handed_off`，保留终端与工作树。
 
-归档或回收前先跑 `node cli.ts audit --state-dir "$state_dir" --json` 确认无 `absent` 或 `ownership_mismatch`，再用 `e2e-verify.mjs audit --state-dir "$state_dir" --base-url "$base_url" --markdown` 复核活跃租约归属（`$base_url` 按实例部署记录填写，见[本机 Durable Agent 运维](durable-agent-ops.md)；该命令不覆盖 `idle_warm`/`hibernated`）。休眠租约的回收前还须人工核实完整 Herdr 清单与工作树占用；保留类结果待核实归属后再决定是否回收。
+归档或回收前先跑 `node cli.ts audit --state-dir "$state_dir" --json`，核对全部未结租约的 `absent` 与 `unknown`；再用 `node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs audit --state-dir "$state_dir" --base-url "$base_url" --markdown` 复核 `running`/`blocked` 租约的 `absent` 和 `ownership_mismatch`（`$base_url` 按实例部署记录填写，见[本机 Durable Agent 运维](durable-agent-ops.md)；该命令不覆盖 `idle_warm`/`hibernated`）。休眠租约的回收前还须人工核实完整 Herdr 清单与工作树占用；保留类结果待核实归属后再决定是否回收。
 
 ## 迟到 GitHub 事件与零进程只读检视
 
