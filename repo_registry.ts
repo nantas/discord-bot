@@ -173,7 +173,7 @@ export function normalizeGitRemote(remote: string): string | null {
 // `git remote get-url` resolves linked worktrees, where `.git` is a file pointing at a gitdir whose
 // per-worktree config has no remotes. The top-level check keeps a registered subdirectory of some
 // other repository from borrowing that repository's identity. Failures report an unknown repository.
-function readRepositoryIdentity(canonicalPath: string): string | null {
+export function readRepositoryIdentity(canonicalPath: string): string | null {
   const git = (...args: string[]) => execFileSync("git", ["-C", canonicalPath, ...args],
     { encoding: "utf8", timeout: gitTimeoutMs, stdio: ["ignore", "pipe", "ignore"] });
   try {
@@ -184,10 +184,10 @@ function readRepositoryIdentity(canonicalPath: string): string | null {
   }
 }
 
-export function discoverRegistryRepos(options: DiscoverRegistryOptions = {}): { repos: DiscoveredRegistryRepo[]; skipped: SkippedRegistryEntry[] } {
+export function discoverRegistryRepos(options: DiscoverRegistryOptions = {}, candidateText?: string): { repos: DiscoveredRegistryRepo[]; skipped: SkippedRegistryEntry[] } {
   const registryPath = options.registryPath ?? defaultRegistryPath;
   const includeDisabled = options.includeDisabled === true;
-  const text = readRegistryText(registryPath);
+  const text = candidateText ?? readRegistryText(registryPath);
   if (text === undefined) {
     // Warnings leave the process, so they carry a stable reason code and never an id or a path.
     options.onWarning?.("repo_registry_unreadable");
@@ -254,12 +254,17 @@ function assertRegistryWritable(path: string) {
 
 // The temp file lives in the target directory so `renameSync` is an atomic same-filesystem replace.
 function writeRegistryAtomic(path: string, registry: RegistryFile) {
+  writeConfigAtomic(path, serializeRegistry(registry));
+}
+
+/** Shared private-mode atomic replacement for managed JSON and byte-for-byte rollback. */
+export function writeConfigAtomic(path: string, text: string) {
   assertRegistryWritable(path);
   const temp = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
   let fd: number | undefined;
   try {
     fd = openSync(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, registryFileMode);
-    writeFileSync(fd, serializeRegistry(registry));
+    writeFileSync(fd, text);
     fsyncSync(fd);
     closeSync(fd);
     fd = undefined;

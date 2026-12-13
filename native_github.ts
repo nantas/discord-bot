@@ -2,7 +2,7 @@ import { createPrivateKey, sign, type KeyObject } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import type { NativeConfig } from "./native_config.ts";
+import { isRepositoryName, type NativeConfig } from "./native_config.ts";
 import { isGitHubAuthorLogin } from "./durable_v2_types.ts";
 
 const api = "https://api.github.com";
@@ -333,26 +333,29 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
   const allowReadRepository = options.allowReadRepository ?? (repo => configuredRepos.has(repo));
   const verifying = new Map<string, Promise<void>>();
 
-  async function verifyRepository(repo: string, writeApp?: App) {
-    const verifyInstallation = async (app: App) => {
-      let kind: FailureKind = "permanent";
-      try {
-        const installation = await appRequest(fetcher, app, `/repos/${repo}/installation`, signal, undefined, (r, b) => recordAppRateLimit(0, r, b), now);
-        if (installation?.app_id === app.id && isId(installation.id) && installation.suspended_at === null) {
-          return { id: installation.id, app, repository: repo };
-        }
-      } catch (error) {
-        if (error instanceof ClassifiedGitHubError) kind = error.kind;
+  async function verifyInstallation(repo: string, app: App, requestSignal: AbortSignal, requireRead = false) {
+    let kind: FailureKind = "permanent";
+    try {
+      const installation = await appRequest(fetcher, app, `/repos/${repo}/installation`, requestSignal, undefined, (r, b) => recordAppRateLimit(0, r, b), now);
+      const permissions = record(installation?.permissions);
+      const readable = ["contents", "issues", "pull_requests"].every(name => permissions?.[name] === "read" || permissions?.[name] === "write");
+      if (installation?.app_id === app.id && isId(installation.id) && installation.suspended_at === null && (!requireRead || readable)) {
+        return { id: installation.id, app, repository: repo };
       }
-      throw new ClassifiedGitHubError("GitHub App 未在配置仓库中有效安装", kind);
-    };
-    const [executionInstallation, reviewInstallation] = await Promise.all([executionApp, reviewApp].map(verifyInstallation));
+    } catch (error) {
+      if (error instanceof ClassifiedGitHubError) kind = error.kind;
+    }
+    throw new ClassifiedGitHubError("GitHub App 未在配置仓库中有效安装", kind);
+  }
+
+  async function verifyRepository(repo: string, writeApp?: App) {
+    const [executionInstallation, reviewInstallation] = await Promise.all([executionApp, reviewApp].map(app => verifyInstallation(repo, app, signal)));
     if (executionInstallation.id === reviewInstallation.id) {
       throw new ClassifiedGitHubError("执行与审查的 GitHub App 安装必须相互独立", "permanent");
     }
     installations.set(repo.toLowerCase(), executionInstallation);
     if (writeApp) writeInstallations.set(repo, writeApp === executionApp ? executionInstallation :
-      writeApp === reviewApp ? reviewInstallation : await verifyInstallation(writeApp));
+      writeApp === reviewApp ? reviewInstallation : await verifyInstallation(repo, writeApp, signal));
   }
 
   async function ensureRepository(repo: string) {
@@ -522,6 +525,19 @@ export async function openNativeGitHub(config: NativeConfig, signal: AbortSignal
     options.excludedAuthors ? [] : config.global.discordPresentation.excludeGithubAuthors);
   return Object.assign(fetchRepository, {
     fetchControlledWrite,
+    async githubAppCheck(repo: string, name: string, caller: AbortSignal) {
+      const app = apps.get(config.instance.githubApps[name]?.ghProfile);
+      if (app && isRepositoryName(repo) && now() >= (getCooldown(0)?.cooldownUntil ?? 0)) {
+        try {
+          // Check the same installation set as startup, without minting tokens or adding a readable repository.
+          const requestSignal = AbortSignal.any([caller, signal]);
+          const installs = await Promise.all([...new Set([executionApp, reviewApp, app])].map(target =>
+            verifyInstallation(repo, target, requestSignal, target === executionApp || target === app)));
+          if (new Set(installs.map(i => i.id)).size === installs.length) return { ok: true, actorId: `${app.slug}[bot]` } as const;
+        } catch { /* Preflight never exposes API errors or request details. */ }
+      }
+      return { ok: false, reason: "installation_unavailable" } as const;
+    },
     isReviewAuthor: (login: string) => login.toLowerCase() === `${review.slug.toLowerCase()}[bot]`,
     isSelfAuthor: (author: { login?: string; id?: number | string } | undefined) => matchesVerifiedAuthor(author) || (!!author &&
       (options.excludedAuthors?.().some(exclusion => exclusion === author.login?.toLowerCase() || exclusion === String(author.id)) ?? false)),

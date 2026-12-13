@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ButtonStyle, ComponentType as C, MessageFlags } from "discord.js";
 import { assertValidModal, assertValidV2Message, decodeCustomId, encodeCustomId, listPageSize, parseSafeGitHubUrl,
+  renderConfigPreviewCard, renderConfigReceiptCard, renderChannelListCard, renderRepoRoutingModal,
   renderBucketsListCard, renderDeployPreflightCard, renderDeployReceiptCard, renderDeployUpdateCard,
   renderFrictionsListCard, renderGatesListCard, renderGitHubEventCard, renderHumanGateV2Card, renderReposListCard,
   renderDetailCard, renderStatusCard, renderWorkGateCard, renderWorkGateModal, renderWorksListCard, renderWorkStepCard,
@@ -316,4 +317,27 @@ test("guards reject invalid sections, excessive nested counts, text, orphan file
     { components: [{ ...label, label: "x".repeat(46) }] }, { components: [{ ...label, component: { ...label.component, disabled: true } }] }]) {
     assert.throws(() => assertValidModal({ ...modal, ...patch } as RenderedModal), /invalid_discord_/);
   }
+});
+
+test("configuration cards use bounded ids, private-safe diffs and a lossless JSON routing modal", () => {
+  const id = "abcdef123456";
+  const preview = renderConfigPreviewCard({ id, title: hostile, changed: true, editable: true, detail: hostile.repeat(80) }, secrets);
+  const controls = buttons(preview, 0xF59E0B);
+  assert.deepEqual(controls.map(b => b.label), ["确认应用", "取消", "编辑高级路由"]);
+  assert.equal(preview.files?.length, 1);
+  const fields = { defaultRoute: "notice", stageField: "Stage", issue: '{"ready":"agent"}', pullRequest: '{"opened":"notice"}' };
+  const modal = renderRepoRoutingModal(id, fields, secrets);
+  assertValidModal(modal);
+  assert.deepEqual(modal.components.map(row => row.type === C.Label && row.component.custom_id), ["default_route", "issue_routing", "pr_routing", "stage_field"]);
+  assert.throws(() => renderRepoRoutingModal(id, { ...fields, issue: secret }, secrets));
+  assert.throws(() => renderRepoRoutingModal(id, { ...fields, issue: "a".repeat(4001) }));
+  for (const value of [...controls.map(b => b.custom_id), modal.custom_id]) {
+    assert.ok(Buffer.byteLength(value) <= 100);
+    assert.equal(encodeCustomId(decodeCustomId(value)!), value);
+  }
+  for (const value of ["cfg:invalid:abcdef123456", "cfg:confirm:bad", "cfg:cancel:abcdef123456:extra"]) assert.equal(decodeCustomId(value), null);
+  assert.equal(buttons(renderConfigReceiptCard("applied", hostile, secrets), 0x22C55E).length, 0);
+  const list = renderChannelListCard({ page: 0, scope: "bindings", total: 1, items: [{ channelId: "123", title: "topic", detail: hostile }] }, secrets);
+  parts(list, 0x3B82F6);
+  assert.match(list.previewText!, /<#123> · topic/);
 });

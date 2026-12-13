@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | 控制面默认值 | 运行代码旁的 `config/control-plane.json`，可由实例目录的 `control-plane.local.json` 覆盖 | `globalConfig` 指向一个完整配置 |
 | 仓库工作流 | 依文件名扫描代码旁及实例目录的 `workflows/*.json`。实例文件可覆盖同仓内置文件 | `workflowConfigs` 指向明确的文件列表，空数组关闭自动发现 |
+| 非密频道覆盖 | 实例目录的可选 `channels.override.json` | 仅接受普通文件，显式工作流列表也会加载频道覆盖 |
 | 状态目录 | 实例文件旁的 `state/` | `stateDir` 指向私有绝对目录 |
 
 同一层的仓库名不区分大小写且须唯一。实例文件和配置使用普通文件，目标仓必须在受信目录内。`webListener` 是回环健康监听的兼容字段。`web`、旧 `transaction` 控制项和部分 `discordPresentation` 字段为加载现有配置而保留。`excludeGithubAuthors` 仍用于过滤 GitHub 作者。 [默认配置](../../config/control-plane.json)
@@ -36,6 +37,47 @@
 仓库绑定可用 `allowCrossRepoRead` 控制读取范围，默认 `true`。获准读取者须属于目标仓审批组或全局运维组。设为 `false` 时只允许读取当前频道的仓库。仓库写操作要求当前频道绑定目标仓且发起人属于该仓审批组。运维频道可跨仓只读，仓库变更需从对应仓库频道发起。
 
 旧控制面文件中的 `bucketSeconds`、`bucketSchedule` 和 `discordPresentation.hourlyThreads` 会在加载时丢弃。频道触发模式由 `triggerMode` 决定。
+
+### 非密频道覆盖
+
+实例文件仍是审批组及成员、GitHub App 身份、受信根、Discord 服务器与私密引用的唯一来源。管理命令复用上次成功加载的实例信息和脱敏规则。宿主机改动须通过 `/reload` 重新载入。未提供 `channels.override.json` 时沿用原有绑定和默认值。覆盖文件的示例如下，原主频道改为话题频道，并以另一个频道接收仓库通知。
+
+```json
+{
+  "version": 1,
+  "channelIds": { "design-main": "102", "ops": "103" },
+  "unboundChannelIds": ["101"],
+  "repoChannels": {
+    "101": { "alias": "design", "repo": "example/design", "role": "topic" },
+    "102": { "alias": "design-main", "repo": "example/design", "role": "primary" }
+  },
+  "opsChannels": { "ops": { "operatorGroup": "operators" } },
+  "channelOverrides": { "101": { "allowCrossRepoRead": false, "dailyCutoffHourLocal": 4 } }
+}
+```
+
+1. 将 `channelIds` 增补到实例别名表。新映射不得改变已有别名的 ID，也不得把已登记的 ID 另配给新别名。
+2. 按实例运维频道和工作流构造基础绑定，跳过 `unboundChannelIds` 中的 ID。该数组只屏蔽基础绑定，允许同一个 ID 在覆盖层重新绑定。
+3. 叠加按别名索引的 `opsChannels` 和按 ID 索引的 `repoChannels`。仓库必须有生效的工作流并继承其审批组。频道别名、ID 和归属须一致，每仓最终必须恰有一个 `primary`。
+4. 最后以 `channelOverrides` 按 ID 覆盖生效频道选项。未绑定的 ID 无效，运维频道忽略 `allowCrossRepoRead`。文件无效时保留上一份有效策略。
+
+### Discord 管理命令
+
+从已绑定且有权使用的频道发起命令，使用文字频道选择器指定目标。未绑定频道的命令、自动补全、按钮和表单均静默忽略。列表和补全按实时权限过滤，补全最多返回 25 项。普通审批人可查看权限范围内的列表和工作流参数。所有新命令的变更都要求发起人同时属于 `selfDeploy.operatorGroup`。未配置该组时拒绝变更。
+
+| 命令 | 行为 |
+| --- | --- |
+| `/channel list` | 查看生效的频道、角色、仓库、审批组、触发方式、日界和跨仓读开关。 |
+| `/channel bind-repo`、`/channel bind-ops` | 为已接入的仓库绑定主频道或话题频道，或指定已登记的运维组。更换主频道会在同一次确认中把原主频道降为话题频道。跨仓或转运维前须结清租约，同日换绑后的新桶使用 `_r2` 等后缀。 |
+| `/channel update`、`/channel unbind` | 更新触发方式、0 至 23 的切桶小时、跨仓读开关，或解绑。解绑前须结清租约，唯一主频道须先迁移或由宿主机移除工作流。 |
+| `/repo list` | 合并查看仓库、工作流和注册表，可用 `all`、`workflow`、`registry` 筛选。旧命令 `/repos` 和 `!repos` 继续管理注册表，空参数等同 `list`。 |
+| `/repo onboard` | 核对受信 Git 根、GitHub origin、审批组、分支和已登记 App 的安装与读取权限，默认分支为 `main`，默认采用执行 App。启用注册表条目，创建 `workflows/<id>.json` 和主频道绑定。 |
+| `/repo config` | 仅给仓库名时查看 v2 工作流。可变更基准分支、审批组、默认路由和 Issue 阶段字段。用「编辑高级路由」提交 Issue 和 PR 的 JSON 映射，值仅限 `notice` 或 `agent`，提交后重新预览。目录发现下修改内置工作流会创建实例覆盖。 |
+| `/repo toggle`、`/repo remove` | 启停注册表发现或移除条目。开关不影响显式工作流，存在工作流或未结租约时禁止移除。 |
+
+`workflowDiscoveryMode` 为 `directory` 时扫描目录。设置 `workflowConfigs` 后变为 `explicit`，`ignoredInstanceWorkflowFiles` 仅记录被忽略的实例工作流文件名。显式模式下禁止新接入，只可编辑已列出的实例目录 v2 工作流。需要自动发现时，由宿主机移除显式列表并重载。
+
+变更预检在内存中验证完整候选策略，私密卡展示字段差异、受影响频道和未结租约。仅发起人在原频道可于 5 分钟内确认或取消。待确认项最多 64 条，重启失效。确认时重新鉴权并核对预览、租约和文件内容。宿主机工作流或频道绑定有未加载的修改时，须先执行 `/reload`。通过预检后，逐文件用同目录 `0600` 临时文件原子替换。重载失败时恢复原内容、移除本次新文件并再次重载。成功后输出含时间、操作者、目标和差异的脱敏审计记录。命令不会改写私有实例文件。
 
 ## 单仓工作流
 
@@ -313,6 +355,70 @@
         "field": {"$ref": "#/$defs/text"},
         "reconcileSeconds": {"type": "integer", "minimum": 60}
       }
+    }
+  }
+}
+```
+
+### 非密频道覆盖层
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "properties": {
+    "version": { "const": 1 },
+    "channelIds": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+    },
+    "opsChannels": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operatorGroup"],
+        "properties": {
+          "operatorGroup": { "type": "string", "minLength": 1 },
+          "triggerMode": { "enum": ["all_authorized", "mention_only"] },
+          "dailyCutoffHourLocal": { "type": "integer", "minimum": 0, "maximum": 23 }
+        }
+      }
+    },
+    "repoChannels": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "alias", "role"],
+        "properties": {
+          "repo": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
+          "alias": { "type": "string", "minLength": 1 },
+          "role": { "enum": ["primary", "topic"] },
+          "triggerMode": { "type": "string", "enum": ["all_authorized", "mention_only"] },
+          "dailyCutoffHourLocal": { "type": "integer", "minimum": 0, "maximum": 23 },
+          "allowCrossRepoRead": { "type": "boolean" }
+        }
+      }
+    },
+    "channelOverrides": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "triggerMode": { "enum": ["all_authorized", "mention_only"] },
+          "dailyCutoffHourLocal": { "type": "integer", "minimum": 0, "maximum": 23 },
+          "allowCrossRepoRead": { "type": "boolean" }
+        }
+      }
+    },
+    "unboundChannelIds": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[1-9][0-9]*$" }
     }
   }
 }

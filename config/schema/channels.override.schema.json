@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "properties": {
+    "version": { "const": 1 },
+    "channelIds": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+    },
+    "opsChannels": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operatorGroup"],
+        "properties": {
+          "operatorGroup": { "type": "string", "minLength": 1 },
+          "triggerMode": { "enum": ["all_authorized", "mention_only"] },
+          "dailyCutoffHourLocal": { "type": "integer", "minimum": 0, "maximum": 23 }
+        }
+      }
+    },
+    "repoChannels": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "alias", "role"],
+        "properties": {
+          "repo": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
+          "alias": { "type": "string", "minLength": 1 },
+          "role": { "enum": ["primary", "topic"] },
+          "triggerMode": { "type": "string", "enum": ["all_authorized", "mention_only"] },
+          "dailyCutoffHourLocal": { "type": "integer", "minimum": 0, "maximum": 23 },
+          "allowCrossRepoRead": { "type": "boolean" }
+        }
+      }
+    },
+    "channelOverrides": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "triggerMode": { "enum": ["all_authorized", "mention_only"] },
+          "dailyCutoffHourLocal": { "type": "integer", "minimum": 0, "maximum": 23 },
+          "allowCrossRepoRead": { "type": "boolean" }
+        }
+      }
+    },
+    "unboundChannelIds": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+    }
+  }
+}

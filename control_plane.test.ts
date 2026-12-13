@@ -374,6 +374,26 @@ test("bucket days count actual turns and search page tokens are bounded, expirin
   await invalid(click(fresh, topic));
 });
 
+test("native config reads filter cross-group channels, registry and suggestions, and reject ordinary approver writes", async context => {
+  const f = fixture(context);
+  f.state.repos.set(repoA.repository, repoA);
+  f.state.repos.set(repoB.repository, repoB);
+  const by = { ...repoAActor, stillCurrent: () => true };
+  const get = async (name: "repo" | "channel", subcommand: string, options: Record<string, string> = {}) =>
+    cardResult(await execute(f.plane.planInteraction({ ...by, kind: "slash_subcommand", name, subcommand, options }), "defer_reply"));
+  for (const list of [await get("channel", "list"), await get("repo", "list", { scope: "workflow" })]) {
+    assert.match(list.previewText!, /owner\/project/);
+    assert.doesNotMatch(list.previewText!, /owner\/other|repo-b|<#901>/);
+  }
+  const request = { ...by, kind: "autocomplete", name: "repo", subcommand: "config", focusedName: "approver_group", focusedValue: "" } as const;
+  assert.deepEqual(f.plane.autocomplete(request), []);
+  assert.deepEqual(f.plane.autocomplete({ ...request, ...actor }), [{ name: "ops", value: "ops" }]);
+  assert.deepEqual(f.plane.autocomplete({ ...request, ...actor, stillCurrent: () => false }), []);
+  const denied = await get("channel", "unbind", { channel: "903" });
+  assert.match(denied.previewText!, /仅全局运维组/);
+  assert.equal(f.reloads(), 0);
+});
+
 test("blank and list slash repos share the operator projection and never reload during pagination", async context => {
   const f = fixture(context);
   const repos = Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`widget-${index}`, { path: join(dirname(f.registryPath), `missing-${index}`) }]));
@@ -411,6 +431,20 @@ test("/repos manages the registry through repo_registry.ts and reloads the live 
   assert.deepEqual(readRegistry(f.registryPath), []);
   assert.match(await f.plane.command("repos", "enable missing", actor), /仓库注册表更新失败：registry_repo_unknown/);
   assert.equal(f.reloads(), 3);
+});
+
+test("legacy registry removal cannot bypass the workflow or unsettled lease guards", async context => {
+  const f = fixture(context);
+  const checkout = dirname(f.registryPath);
+  const prior = JSON.stringify({ repos: { sample: { path: checkout } } });
+  writeFileSync(f.registryPath, prior);
+  f.state.repos.set(repo.repository, { ...repo, registryId: "sample", repoRoot: checkout });
+  assert.match(await f.plane.command("repos", "remove sample", actor), /工作流/);
+  f.state.repos.delete(repo.repository);
+  f.store.createChannelLease({ workId: "w_registered", repo: "sample", channelId: "900", objective: "check" });
+  assert.match(await f.plane.command("repos", "remove sample", actor), /未结租约/);
+  assert.equal(readFileSync(f.registryPath, "utf8"), prior);
+  assert.equal(f.reloads(), 0);
 });
 
 test("/repos scopes a repository approver's read and rejects every registry mutation", async context => {

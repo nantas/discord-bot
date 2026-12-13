@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createAssistantMessageEventStream, type AssistantMessage, type ProviderStreams, type ToolCall } from "@earendil-works/pi-ai";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
-import { Events, type Client } from "discord.js";
+import { Events, MessageFlags, type Client } from "discord.js";
 import { ComponentType, type APIButtonComponentWithCustomId } from "discord.js";
 import { assertValidModal, assertValidV2Message, type RenderedV2Message } from "./discord_cards.ts";
 import type { ControlPlane, ControlDiscordPort } from "./control_plane.ts";
@@ -105,7 +105,7 @@ const bucketRepoA = "owner/repo-a";
 const bucketRepoB = "owner/repo-b";
 const committedCode = "export const damage = 10;\n";
 
-async function fixture(context: TestContext, options: { buckets?: boolean; at?: number } = {}) {
+async function fixture(context: TestContext, options: { buckets?: boolean; at?: number; admin?: boolean } = {}) {
   const repositoryA = options.buckets ? bucketRepoA : repoName;
   const repositoryB = options.buckets ? bucketRepoB : designName;
   const root = realpathSync(mkdtempSync(join(tmpdir(), "thin-vertical-")));
@@ -126,7 +126,8 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
   let executor: HerdrExecutor;
   let tick: Awaited<ReturnType<typeof openControlRuntime>>["tick"];
   let health: Awaited<ReturnType<typeof startHealthServer>> | undefined;
-  const faults = { inventory: false, sendWorker: false, sendDiscord: false, discordReady: true, relayDown: false, ackDown: false,
+  const checks: string[] = [];
+  const faults = { installation: false, inventory: false, sendWorker: false, sendDiscord: false, discordReady: true, relayDown: false, ackDown: false,
     onWorkerSend: undefined as ((text: string) => void) | undefined };
   let clock = options.at ?? epoch;
   const now = () => clock;
@@ -172,6 +173,7 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
     writeJson(join(builtinConfigDir, "workflows", "alpha.json"), workflow(repositoryA, repoRoot, "alpha", "agent"));
   }
   writeJson(instancePath, {
+    ...(options.admin && { selfDeploy: { operatorGroup: "owners", repoPath: repoRoot, launchAgentLabel: "fixture.bot", helperLabel: "fixture.deploy" } }),
     version: 1, stateDir, trustedRoots: [trusted], githubApps: { executor: { ghProfile: "local-agent" }, reviewer: { ghProfile: "grok-bot" } },
     approverGroups: { owners: { discordUserIds: [actor], githubUserIds: ["42"] } },
     relay: { baseUrl: "https://relay.example.test", consumerId: "fixture", secretRef: "env:FIXTURE_RELAY" },
@@ -303,6 +305,10 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
   async function open() {
     store = new ControlStore(stateDir, { now, knownSecrets: () => policy.knownSecrets() });
     const runtime = await openControlRuntime({ store, policy, port: discord, hcExec, worktrees, snapshot, github, relay, shutdown,
+      githubAppCheck: async (repo, app) => {
+        checks.push(`${repo}:${app}`);
+        return faults.installation ? { ok: false, reason: secret } : { ok: true, actorId: "fixture[bot]" };
+      },
       discordReady: () => faults.discordReady, isSelfAuthor: () => false, models: model.models, model: model.modelRef, now,
       instructions: "Fixture control plane", report: (message, error) => { if (message !== "事件总线待处理 (event)" && !(faults.inventory && message === "控制面处理失败")) assert.fail(`${message}: ${String(error)}`); } });
     ({ executor, plane, memory, eventBus: bus, tick } = runtime);
@@ -365,7 +371,7 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
     return JSON.parse(stdout);
   }
   return { get store() { return store; }, get executor() { return executor; }, get plane() { return plane; }, policy, messages, edits, sent, terminals, commands, cleared,
-    launches, terminalCleanup, shutdown, acks, httpRequests, faults, advance(ms: number) { clock += ms; }, setTime(at: number) { clock = at; },
+    launches, terminalCleanup, shutdown, acks, httpRequests, faults, checks, advance(ms: number) { clock += ms; }, setTime(at: number) { clock = at; },
     set limited(value: typeof limited) { limited = value; }, policyPath: registryPath, model, baseUrl, repoRoot, designRoot, worktreesRoot,
     tick: () => tick(), command, inbound, callTool, start, startLegacy, comment, consume, receipt, cli,
     async restart() { await memory.close(); bus.close(); store.close(); await open(); },
@@ -823,6 +829,102 @@ test("vertical: a new blocked receipt supersedes an unconfirmed old resume after
   assert.equal(second?.title, "Second gate");
   assert.equal(f.store.getGate(first!.gateId)?.status, "approved");
   assert.equal(f.sent.length, 2, "the stale first decision was not sent to the second gate");
+});
+
+test("vertical: onboarding rechecks installation at confirmation and only publishes an approved preview", { timeout: 15_000 }, async context => {
+  const f = await fixture(context, { admin: true });
+  const by = { channelId: channel, userId: actor, stillCurrent: () => true };
+  const preview = async () => {
+    const plan = f.plane.planInteraction({ ...by, kind: "slash_subcommand", name: "repo", subcommand: "onboard",
+      options: { id: "design", path: f.designRoot, primary_channel: designChannel, approver_group: "owners" } });
+    assert.ok(plan?.mode === "defer_reply" && plan.ephemeral);
+    const response = await plan.run();
+    assert.ok(response.action === "reply" && response.message.kind === "v2");
+    const json = JSON.stringify(response.message);
+    assert.ok(!json.includes(f.designRoot) && !json.includes(secret));
+    const id = json.match(/cfg:confirm:[a-f0-9]{12}/)?.[0];
+    assert.ok(id, json);
+    return id;
+  };
+  const confirm = async (customId: string) => {
+    const plan = f.plane.planInteraction({ ...by, kind: "button", messageId: "500", sourceEphemeral: true, customId });
+    assert.ok(plan?.mode === "defer_update");
+    return plan.run();
+  };
+  const first = await preview();
+  f.faults.installation = true;
+  const failed = await confirm(first);
+  assert.ok(failed.action === "reply" && failed.ephemeral && failed.message.kind === "v2");
+  assert.match(failed.message.previewText!, /安装/);
+  assert.ok(!JSON.stringify(failed).includes(secret));
+  assert.equal(f.policy.resolveChannelBinding(designChannel), undefined);
+  f.faults.installation = false;
+  const expired = await preview();
+  f.advance(300_000);
+  assert.match(JSON.stringify(await confirm(expired)), /过期/);
+  assert.equal(f.policy.resolveChannelBinding(designChannel), undefined);
+  const applied = await confirm(await preview());
+  assert.equal(applied.action, "update");
+  assert.deepEqual(f.checks, Array(5).fill(`${designName}:executor`));
+  assert.equal(f.policy.resolveRepoForChannel(designChannel)?.serviceIdentity?.actorId, "fixture[bot]");
+  assert.equal(f.policy.resolveRepoForChannel(designChannel)?.source, "workflow+registry");
+  await f.inbound("hello new workflow", designChannel);
+  assert.equal(f.store.getActiveBucket(designChannel)?.repo, designName);
+});
+
+test("vertical: native admin preview, primary-safe topic rebind and routing modal reload isolate same-day chat", { timeout: 15_000 }, async context => {
+  const f = await fixture(context, { buckets: true, admin: true });
+  const gateway = Object.assign(new EventEmitter(), { user: { id: "10003" } });
+  const errors: unknown[] = [];
+  const drain = listenDiscord(gateway as unknown as Pick<Client, "on" | "user">, {
+    guildId: "10000", shutdown: f.shutdown, controlPlane: f.plane, policy: f.policy, onError: error => errors.push(error),
+  });
+  const cards: string[] = [];
+  const common = { inGuild: () => true, guildId: "10000", channelId: opsChannel, user: { id: actor },
+    isButton: () => false, isStringSelectMenu: () => false, isModalSubmit: () => false, isChatInputCommand: () => false,
+    deferReply: async (options: unknown) => assert.deepEqual(options, { flags: MessageFlags.Ephemeral }), deferUpdate: async () => {},
+    editReply: async (message: RenderedV2Message) => { assertValidV2Message(message); cards.push(JSON.stringify(message.components)); },
+    showModal: async (modal: Parameters<typeof assertValidModal>[0]) => { assertValidModal(modal); cards.push(JSON.stringify(modal)); } };
+  const emit = async (event: object) => {
+    gateway.emit(Events.InteractionCreate, { ...common, ...event });
+    await drain();
+    assert.deepEqual(errors, []);
+    assert.ok(cards.length);
+    const result = cards.shift()!;
+    assert.ok(!result.includes(secret));
+    return result;
+  };
+  const slash = (commandName: string, name: string, options: object[]) => emit({ commandName, isChatInputCommand: () => true, options: { data: [{ type: 1, name, options }] } });
+  const click = (card: string, op: string) => {
+    const customId = card.match(new RegExp(`cfg:${op}:[a-f0-9]{12}`))?.[0];
+    assert.ok(customId, card);
+    return emit({ customId, isButton: () => true, message: { id: "100", flags: { has: () => true } } });
+  };
+  await f.inbound("old tenant private history", combatChannel);
+  const previous = f.store.getActiveBucket(combatChannel)!;
+  const repoOption = { type: 3, name: "repo", value: bucketRepoB };
+  const preview = await slash("channel", "bind-repo", [{ type: 7, name: "channel", value: combatChannel, channel: { type: 0 } },
+    repoOption, { type: 3, name: "role", value: "topic" }]);
+  assert.match(preview, /_r2/);
+  assert.equal(f.policy.resolveRepoForChannel(combatChannel)?.repository, bucketRepoA);
+  assert.match(await click(preview, "confirm"), /已应用并重载/);
+  assert.equal(f.policy.resolveRepoForChannel(combatChannel)?.repository, bucketRepoB);
+  assert.match(await f.command("reload"), /已重载配置/);
+  await f.inbound("new tenant hello", combatChannel);
+  const current = f.store.getActiveBucket(combatChannel)!;
+  assert.equal(current.bucketId, previous.bucketId + "_r2");
+  assert.equal(current.repo, bucketRepoB);
+  assert.doesNotMatch(await f.command("buckets", "old tenant", combatChannel), /old tenant private history/);
+  assert.equal(f.policy.resolvePrimaryChannelForRepo(bucketRepoB)?.channelId, designChannel);
+  const config = await slash("repo", "config", [repoOption]);
+  const modal = await click(config, "modal");
+  const fields = { default_route: "notice", issue_routing: '{"ready":"agent"}', pr_routing: "{}", stage_field: "Phase" };
+  const update = await emit({ isModalSubmit: () => true, customId: modal.match(/cfg:submit:[a-f0-9]{12}/)?.[0],
+    fields: { getTextInputValue: (id: keyof typeof fields) => fields[id] } });
+  assert.match(update, /ready/);
+  assert.match(await click(update, "confirm"), /已应用并重载/);
+  assert.deepEqual(f.policy.current().repos.get(bucketRepoB)?.routing?.issue, { ready: "agent" });
+  assert.equal(f.launches.length, 0);
 });
 
 test("vertical: authorized multi-channel buckets roll at 04:00 and cold-wake the original Pi session", { timeout: 15_000 }, async context => {

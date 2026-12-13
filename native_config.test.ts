@@ -260,3 +260,47 @@ test("tolerates missing workflow layers and loads no workflow", context => {
   assert.equal(config.workflows.size, 0);
   assert.equal(config.v2Workflows.size, 0);
 });
+
+test("managed overrides swap the primary, suppress base ops, and validate every binding", context => {
+  const f = fixture(context);
+  const load = () => readNativeConfig(f.instancePath, f);
+  const path = f.localDir("channels.override.json");
+  f.writeJson(f.instancePath, { ...f.instance, discord: { ...f.instance.discord, opsChannels: { other: { operatorGroup: "maintainers" } } } });
+  const before = readFileSync(f.instancePath);
+  const override = { version: 1, channelIds: { ops: "34" }, opsChannels: { ops: { operatorGroup: "maintainers" } },
+    unboundChannelIds: [projectChannel, otherChannel], repoChannels: {
+      [projectChannel]: { repo: "owner/alpha", alias: "project", role: "topic" },
+      [otherChannel]: { repo: "Owner/Alpha", alias: "other", role: "primary" },
+    }, channelOverrides: { [otherChannel]: { dailyCutoffHourLocal: 0, allowCrossRepoRead: false }, "34": { triggerMode: "mention_only", allowCrossRepoRead: true } } };
+  f.writeJson(path, override);
+  const config = load();
+  assert.equal(config.workflowDiscoveryMode, "directory");
+  assert.deepEqual(config.ignoredInstanceWorkflowFiles, []);
+  assert.equal(config.v2Workflows.get("owner/alpha")?.discordChannel, "other");
+  assert.deepEqual(config.channelBindings.get(otherChannel), { kind: "repo", alias: "other", channelId: otherChannel, repo: "owner/alpha",
+    role: "primary", approverGroup: "maintainers", dailyCutoffHourLocal: 0, triggerMode: "all_authorized", allowCrossRepoRead: false });
+  assert.deepEqual(config.channelBindings.get("34"), { kind: "ops", alias: "ops", channelId: "34", operatorGroup: "maintainers",
+    triggerMode: "mention_only", dailyCutoffHourLocal: 4 });
+  for (const change of [{ channelIds: { project: "3" } }, { channelIds: { duplicate: otherChannel } }, { unboundChannelIds: [projectChannel] },
+    { repoChannels: {} }, { repoChannels: { ...override.repoChannels, [projectChannel]: { repo: "owner/alpha", alias: "project", role: "primary" } } },
+    { opsChannels: { ops: { operatorGroup: "missing" } } }, { channelOverrides: { "34": { dailyCutoffHourLocal: 24 } } },
+    { channelOverrides: { "99": {} } }, { secretRef: "env:BAD" }]) {
+    f.writeJson(path, { ...override, ...change });
+    assert.throws(load);
+  }
+  rmSync(path);
+  symlinkSync(f.builtinDir("control-plane.json"), path);
+  assert.throws(load, /普通文件/);
+  assert.deepEqual(readFileSync(f.instancePath), before);
+});
+
+test("explicit discovery counts only ignored local workflow basenames without parsing them", context => {
+  const f = fixture(context);
+  const local = f.localDir("workflows/alpha.json");
+  f.writeJson(local, f.workflow("owner/alpha", f.alphaRoot, "project"));
+  f.writeJson(f.localDir("workflows/ignored.json"), { invalid: true });
+  f.writeJson(f.instancePath, { ...f.instance, workflowConfigs: [local] });
+  const config = readNativeConfig(f.instancePath, f);
+  assert.equal(config.workflowDiscoveryMode, "explicit");
+  assert.deepEqual(config.ignoredInstanceWorkflowFiles, ["ignored.json"]);
+});
