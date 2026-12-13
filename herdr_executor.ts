@@ -144,18 +144,37 @@ export function renderTask(input: TaskInput): string {
   return renderTaskFile(input);
 }
 
-export function renderStepTask(input: TaskInput & { stepSeq: number; contextPath: string }): string {
+type StepTarget = Pick<WorkStepRecord, "workId" | "stepSeq" | "contextPath" | "receiptPath">;
+
+function stepContract({ workId, stepSeq, contextPath, receiptPath }: StepTarget): string {
+  const prior = stepSeq === 1 ? "" : stepSeq === 2 ? " (receipts/step-1.json)"
+    : ` (receipts/step-1.json through receipts/step-${stepSeq - 1}.json)`;
+  return [
+    `## Current step: workId=${workId} stepSeq=${stepSeq}`,
+    `contextPath=${contextPath}`,
+    `receiptPath=${receiptPath}`,
+    "Reread task.md and the current step context at contextPath before acting.",
+    `Prior receipts${prior} are read-only. Do not overwrite them. Never reuse a prior stepSeq or receipt path.`,
+    `Publish only to receiptPath. Write v2 JSON with "stepSeq": ${stepSeq} to a temp file in the same directory, then atomically rename it to \`${receiptPath}\`. Stop if the target already exists.`,
+  ].join("\n");
+}
+
+function stepPrompt(step: WorkStepRecord, taskPath: string): string {
+  return `${step.intentRedacted}\n\nTask file: "${taskPath}". Work only inside the isolated worktree it names.\n\n${stepContract(step)}`;
+}
+
+export function renderStepTask(input: TaskInput & StepTarget): string {
   return renderTaskFile(input, input);
 }
 
-function renderTaskFile(input: TaskInput, step?: { stepSeq: number; contextPath: string }): string {
+function renderTaskFile(input: TaskInput, step?: StepTarget): string {
   return [
     "# Work " + input.workId,
     "",
+    ...(step ? [stepContract(step), ""] : []),
     "## Goal",
     "",
     input.objective,
-    ...(step ? [`Read this step's context first: \`${step.contextPath}\`.`] : []),
     "",
     "## Repository context",
     "",
@@ -193,8 +212,8 @@ function renderTaskFile(input: TaskInput, step?: { stepSeq: number; contextPath:
     "  `payload` is the question or draft. Use simple option labels such as Approve and Reject, or specify custom options as objects with `label` and `decision` (`approved` or `rejected`).",
     "  An omitted or malformed `gate` opens an alert gate.",
     "- `failed`: the goal cannot be achieved. Explain why in `summary`.",
-    "- Write the receipt atomically (write a temp file in the same directory, then rename it over the target).",
-    ...(step ? [] : ["- After a gate decision, write a new receipt when the work next settles."]),
+    ...(step ? [] : ["- Write the receipt atomically (write a temp file in the same directory, then rename it over the target).",
+      "- After a gate decision, write a new receipt when the work next settles."]),
     "",
   ].join("\n");
 }
@@ -223,6 +242,7 @@ export interface HerdrExecutorDeps {
   sleep?: (ms: number) => Promise<void>;
   readyTimeoutMs?: number;
   readyPollMs?: number;
+  missingReceiptGraceMs?: number;
   idleTtlMs?: number;
   archiveTtlMs?: number;
   onWorkUpdate?: (event: WorkUpdateEvent) => Promise<void> | void;
@@ -335,6 +355,18 @@ interface LeaseCloseMeta { disposition: CloseWorkDisposition; worktreeRemoved?: 
 const leaseCloseKey = (workId: string) => `lease_close:${workId}`;
 const stepReadyKey = (workId: string, stepSeq: number) => `step_ready:${workId}:${stepSeq}`;
 const terminalReboundKey = (workId: string) => `terminal_rebound:${workId}`;
+const stepSendKey = (workId: string, seq: number) => `step_send:${workId}:${seq}`;
+const receiptWatchKey = (workId: string, seq: number) => `receipt_watch:${workId}:${seq}`;
+const receiptFingerprintKey = (workId: string) => `receipt_fp:${workId}`;
+interface ReceiptWatch {
+  quietSince?: number;
+  reported?: boolean;
+  correctionAttempted?: boolean;
+  handoffAdvised?: boolean;
+  sentAddress?: string;
+}
+type ValidStepReceipt = { kind: "valid"; receipt: StepReceipt; fingerprint: string };
+type StepReceiptProbe = ValidStepReceipt | { kind: "missing" | "invalid" | "unsafe" };
 
 /** Reads the last assistant message of a Pi session transcript. Diagnostic only; never a completion signal. */
 export function readLatestAssistantText(sessionPath: string): string | null {
@@ -468,9 +500,10 @@ export class HerdrExecutor {
         this.store.settleWorkStep({ workId, stepSeq, outcomeStatus: "failed", deliveryState: "failed", summary: safeSummary });
         this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, stepSeq,
           kind: "step_failed", payload: { summary: safeSummary, reason } });
-        this.store.clearRuntimeMeta(`step_send:${workId}:${stepSeq}`);
+        this.store.clearRuntimeMeta(stepSendKey(workId, stepSeq));
         this.store.clearRuntimeMeta(stepReadyKey(workId, stepSeq));
       }
+      this.clearReceiptTracking(work);
       this.store.clearRuntimeMeta(terminalReboundKey(workId));
       this.store.supersedeOpenGates(workId);
       this.store.recordFriction({ kind: friction.kind, workId, repo: work.repo, summary: friction.summary, details: friction.details ?? {} });
@@ -777,6 +810,8 @@ export class HerdrExecutor {
     const repo = this.deps.policy.current().repos.get(work.repo);
     if (!repo) return wakeFailure("unknown_repository");
     const stepSeq = work.currentStepSeq + 1;
+    // A first-step conflict must not leave a worktree outside the lease record.
+    if (this.probeStepReceipt(work, stepSeq).kind !== "missing") return wakeFailure(`step_receipt_conflict:${stepSeq}`);
     // The completed turn signal belongs to this existing terminal. Replacement terminals must report idle.
     const warmAddress = !coldWake && bound !== "absent" && work.consumedStepSeq > 0 && bound.address === work.herdrAddress &&
       !this.store.getRuntimeMeta(terminalReboundKey(workId)) ? bound.address : null;
@@ -797,11 +832,12 @@ export class HerdrExecutor {
       const taskPath = join(dir, "task.md");
       const sessionPath = work.sessionPath ?? join(dir, "session.jsonl");
       const branch = work.branchName ?? worktreeBranch(workId);
-      writePrivateFile(contextPath, redactOutbound(input.contextMarkdown, this.secrets()));
-      writePrivateFile(taskPath, renderStepTask({ workId, objective: intent, repo: repo.repository, worktreePath, branch,
-        baseBranch: repo.baseBranch, taskPath, receiptPath, contextPath, stepSeq }));
+      const target: StepTarget = { workId, stepSeq, contextPath, receiptPath };
+      writePrivateFile(contextPath, `${stepContract(target)}\n\n${redactOutbound(input.contextMarkdown, this.secrets())}`);
+      writePrivateFile(taskPath, renderStepTask({ ...target, objective: intent, repo: repo.repository, worktreePath, branch,
+        baseBranch: repo.baseBranch, taskPath }));
       step = this.store.atomic(() => {
-        const created = this.store.createWorkStep({ workId, stepSeq, intent, contextPath, receiptPath });
+        const created = this.store.createWorkStep({ ...target, intent });
         if (warmAddress) this.store.setRuntimeMeta(stepReadyKey(workId, stepSeq), warmAddress);
         this.store.updateWork(workId, { taskPath, receiptPath, sessionPath, worktreePath, branchName: branch,
           herdrAddress: bound === "absent" ? null : bound.address });
@@ -833,8 +869,28 @@ export class HerdrExecutor {
     return { outcome: "sent", workId, stepSeq, address, launched };
   }
 
+  /** Unsent files prepared before an upgrade may still have the old step instructions. */
+  private ensurePendingStepContract(work: WorkRecord, step: WorkStepRecord): void {
+    const dir = this.workDir(work.workId);
+    const contextName = `step-${step.stepSeq}-context.md`;
+    if (work.taskPath !== join(dir, "task.md") ||
+        ![join(dir, "steps", contextName), join(dir, contextName)].includes(step.contextPath) ||
+        !lstatSync(dirname(step.contextPath)).isDirectory()) throw new Error("unsafe_step_files");
+    const contract = `${stepContract(step)}\n\n`;
+    for (const path of [work.taskPath, step.contextPath]) {
+      const file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        if (!fstatSync(file).isFile()) throw new Error("unsafe_step_files");
+        const text = readFileSync(file, "utf8");
+        const title = `# Work ${work.workId}\n\n`;
+        const prefix = path === work.taskPath && text.startsWith(title) ? title : "";
+        if (!text.startsWith(prefix + contract)) writePrivateFile(path, prefix + contract + text.slice(prefix.length));
+      } finally { closeSync(file); }
+    }
+  }
+
   private async deliverStep(work: WorkRecord, step: WorkStepRecord, terminal: LocalTerminal): Promise<boolean> {
-    const key = `step_send:${work.workId}:${step.stepSeq}`;
+    const key = stepSendKey(work.workId, step.stepSeq);
     if (this.store.getRuntimeMeta(key)) {
       this.ownershipFriction(work, "step_delivery_unconfirmed");
       return false;
@@ -844,14 +900,25 @@ export class HerdrExecutor {
       this.ownershipFriction(work, sessionError);
       return false;
     }
+    try { this.ensurePendingStepContract(work, step); }
+    catch {
+      this.ownershipFriction(work, `step_instructions_unavailable:${step.stepSeq}`);
+      return false;
+    }
+    // An existing target before the first send cannot be evidence of this step's delivery.
+    if (this.probeStepReceipt(work, step.stepSeq).kind !== "missing") {
+      this.ownershipFriction(work, `step_receipt_conflict:${step.stepSeq}`);
+      return false;
+    }
     this.store.setRuntimeMeta(key, true);
-    try { await this.deps.hcExec(["send", terminal.address, taskPrompt(step.intentRedacted, work.taskPath!)]); }
+    try { await this.deps.hcExec(["send", terminal.address, stepPrompt(step, work.taskPath!)]); }
     catch {
       this.ownershipFriction(work, "step_delivery_unconfirmed");
       return false;
     }
     this.store.atomic(() => {
       this.store.markWorkStepSent(work.workId, step.stepSeq);
+      this.store.setRuntimeMeta(receiptWatchKey(work.workId, step.stepSeq), { sentAddress: terminal.address } satisfies ReceiptWatch);
       this.store.clearRuntimeMeta(key);
       this.store.clearRuntimeMeta(stepReadyKey(work.workId, step.stepSeq));
     });
@@ -997,24 +1064,51 @@ export class HerdrExecutor {
       payload: summary ?? "The worker reported blocked but did not provide a decision payload.", contextRef });
   }
 
-  private readStepReceipt(work: WorkRecord, stepSeq: number): StepReceipt | undefined {
+  private probeStepReceipt(work: WorkRecord, stepSeq: number): StepReceiptProbe {
     const worksDir = join(this.deps.stateDir, "works");
     const workDir = join(worksDir, work.workId);
     const receiptsDir = join(workDir, "receipts");
     let file: number | undefined;
     try {
-      if (![worksDir, workDir, receiptsDir].every(path => lstatSync(path, { throwIfNoEntry: false })?.isDirectory())) return;
+      for (const path of [worksDir, workDir, receiptsDir]) {
+        if (!lstatSync(path).isDirectory()) return { kind: "unsafe" };
+      }
       file = openSync(join(receiptsDir, `step-${stepSeq}.json`), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       const stat = fstatSync(file);
-      if (!stat.isFile() || stat.size > 1024 * 1024) return;
-      const parsed = parseStepReceipt(readFileSync(file, "utf8"), work.workId, stepSeq);
-      if (parsed.ok) return parsed.receipt;
+      if (!stat.isFile() || stat.size > 1024 * 1024) return { kind: "unsafe" };
+      const raw = readFileSync(file);
+      if (raw.length > 1024 * 1024) return { kind: "unsafe" };
+      const parsed = parseStepReceipt(raw.toString("utf8"), work.workId, stepSeq);
+      if (!parsed.ok) return { kind: "invalid" };
+      const fingerprint = createHash("sha256").update(`${stat.dev}:${stat.ino}:${stat.mtimeMs}:`).update(raw).digest("hex");
+      return { kind: "valid", receipt: parsed.receipt, fingerprint };
     } catch (error) {
-      if (!["ENOENT", "ELOOP", "EACCES", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      return { kind: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unsafe" };
     } finally { if (file !== undefined) closeSync(file); }
   }
 
-  private async applyStepReceipt(work: WorkRecord, receipt: StepReceipt): Promise<InspectResult> {
+  private inspectPriorReceipt(work: WorkRecord, seq: number): { mutated: boolean; unsafe: boolean } {
+    const prior = this.probeStepReceipt(work, seq);
+    const unsafe = prior.kind === "unsafe";
+    const saved = this.store.getRuntimeMeta<{ seq: number; fingerprint: string }>(receiptFingerprintKey(work.workId));
+    if (saved?.seq === seq) {
+      // A fingerprint proves that a valid file existed at settlement, including when it has since disappeared.
+      return { mutated: prior.kind !== "valid" || saved.fingerprint !== prior.fingerprint, unsafe };
+    }
+    // Legacy rows prove settlement but cannot establish that a missing file was ever present.
+    const row = this.store.getWorkStep(work.workId, seq);
+    if (!row?.settledAt || prior.kind === "missing") return { mutated: false, unsafe };
+    const mutated = prior.kind !== "valid" || row.outcomeStatus !== prior.receipt.status ||
+      row.summaryRedacted !== (redactOutbound(prior.receipt.summary, this.secrets()) || null);
+    return { mutated, unsafe };
+  }
+
+  private clearReceiptTracking(work: WorkRecord): void {
+    this.store.clearRuntimeMeta(receiptWatchKey(work.workId, work.currentStepSeq));
+    this.store.clearRuntimeMeta(receiptFingerprintKey(work.workId));
+  }
+
+  private async applyStepReceipt(work: WorkRecord, { receipt, fingerprint }: ValidStepReceipt): Promise<InspectResult> {
     const { workId, channelId, repo } = work;
     const { stepSeq } = receipt;
     const secrets = this.secrets();
@@ -1028,7 +1122,10 @@ export class HerdrExecutor {
         deliveryState: status === "failed" ? "failed" : "settled" });
       const updated = this.store.transitionWork(workId, status, { summary, ...(reason ? { errorReason: reason } : {}) }).work;
       this.store.supersedeOpenGates(workId);
-      this.store.clearRuntimeMeta(`step_send:${workId}:${stepSeq}`);
+      this.store.clearRuntimeMeta(stepSendKey(workId, stepSeq));
+      this.store.clearRuntimeMeta(receiptWatchKey(workId, stepSeq));
+      if (status === "failed") this.store.clearRuntimeMeta(receiptFingerprintKey(workId));
+      else this.store.setRuntimeMeta(receiptFingerprintKey(workId), { seq: stepSeq, fingerprint });
       this.store.clearRuntimeMeta(stepReadyKey(workId, stepSeq));
       this.store.clearRuntimeMeta(terminalReboundKey(workId));
       if (status === "blocked") {
@@ -1047,6 +1144,75 @@ export class HerdrExecutor {
     if (result.state === "blocked") await this.deps.onGateOpened?.({ gate: result.gate, work: result.work });
     else await this.notify({ workId, status, summary: result.work.summary, reason, stepSeq, artifacts });
     return result;
+  }
+
+  private resetReceiptQuietWindow(step: WorkStepRecord): void {
+    const key = receiptWatchKey(step.workId, step.stepSeq);
+    const watch = this.store.getRuntimeMeta<ReceiptWatch>(key);
+    if (watch?.quietSince === undefined) return;
+    delete watch.quietSince;
+    this.store.setRuntimeMeta(key, watch);
+  }
+
+  /** Called under the work lock after a complete inventory confirmed the live terminal and its cwd. */
+  private async observeMissingStepLocked(work: WorkRecord, step: WorkStepRecord, terminal: LocalTerminal): Promise<InspectResult | undefined> {
+    const { workId, stepSeq } = step;
+    if (!isPiIdleTerminal(terminal, { allowDone: true })) {
+      this.resetReceiptQuietWindow(step);
+      return;
+    }
+    // The worker may have published while we awaited inventory or hc get.
+    const current = this.probeStepReceipt(work, stepSeq);
+    if (current.kind === "valid") return this.applyStepReceipt(work, current);
+    const key = receiptWatchKey(workId, stepSeq);
+    const watch = this.store.getRuntimeMeta<ReceiptWatch>(key) ?? {};
+    if (watch.handoffAdvised) return;
+    const now = this.now();
+    if (watch.quietSince === undefined) {
+      watch.quietSince = now;
+      this.store.setRuntimeMeta(key, watch);
+    }
+    const elapsed = now - watch.quietSince >= (this.deps.missingReceiptGraceMs ?? 60_000);
+    if (!elapsed && watch.correctionAttempted) return;
+    const prior = stepSeq > 1 ? this.inspectPriorReceipt(work, stepSeq - 1) : { mutated: false, unsafe: false };
+    if (!elapsed && !prior.mutated && !watch.reported) return;
+
+    const sameSession = watch.sentAddress === terminal.address && !this.store.getRuntimeMeta(terminalReboundKey(workId)) &&
+      this.validateColdWake(work) === null;
+    const latest = this.probeStepReceipt(work, stepSeq);
+    if (latest.kind === "valid") return this.applyStepReceipt(work, latest);
+    // Older executors could record a withheld reminder with only `reported` set. Keep that decision manual.
+    let withheld: string | undefined;
+    if (prior.unsafe) withheld = "unsafe prior receipt";
+    else if (current.kind === "unsafe" || latest.kind === "unsafe") withheld = "unsafe current receipt";
+    else if (!sameSession) withheld = "unverified terminal or session";
+    else if (watch.reported) withheld = "previously withheld";
+    const correct = !watch.correctionAttempted && !watch.handoffAdvised && !withheld;
+    const path = `receipts/step-${stepSeq}.json`;
+    const priorSummary = stepSeq > 1 ? `, receipts/step-${stepSeq - 1}.json mutated=${prior.mutated}` : "";
+    const report = (disposition: string) => this.store.recordFriction({ kind: "manual_correction", workId, repo: work.repo,
+      summary: `${workId} stepSeq=${stepSeq} ${path} ${latest.kind}${priorSummary}. ${disposition}`,
+      details: { stepSeq, receiptPath: path, probe: latest.kind, priorReceiptMutated: prior.mutated, terminalStatus: terminal.status, disposition } });
+    this.store.atomic(() => {
+      if (correct) {
+        // Claim before sending. A crash or an ambiguous send must never replay the reminder.
+        report("Attempting one receipt-only reminder.");
+        watch.correctionAttempted = true;
+        watch.quietSince = now;
+      } else {
+        const reason = watch.correctionAttempted ? "" : `Automatic reminder withheld (${withheld}). `;
+        report(`${reason}Authorized operator: inspect the step and use /close handoff to preserve the terminal and worktree.`);
+        watch.handoffAdvised = true;
+      }
+      watch.reported = true;
+      this.store.setRuntimeMeta(key, watch);
+    });
+    if (!correct) return;
+    const correction = `Receipt correction only. Reread task.md at "${work.taskPath}". Stop if the receipt already exists. ` +
+      `Only if work for stepSeq=${stepSeq} is already complete, write ONLY ${path} from existing evidence. ` +
+      `Otherwise stop. In all cases do not redo tasks or external actions.\n\n${stepContract(step)}`;
+    try { await this.deps.hcExec(["send", terminal.address, correction]); }
+    catch { report("Reminder delivery unconfirmed. No retry. Inspect manually."); }
   }
 
   private async reconcileStep(work: WorkRecord): Promise<InspectResult> {
@@ -1076,20 +1242,23 @@ export class HerdrExecutor {
     }
     const nextSeq = work.consumedStepSeq + 1;
     const step = nextSeq <= work.currentStepSeq ? this.store.getWorkStep(workId, nextSeq) : undefined;
-    const receipt = step && this.readStepReceipt(work, nextSeq);
-    if (receipt) return this.applyStepReceipt(work, receipt);
+    const canConsume = step && (step.deliveryState === "sent" ||
+      step.deliveryState === "pending" && this.store.getRuntimeMeta(stepSendKey(workId, nextSeq)) === true);
+    const receipt = canConsume ? this.probeStepReceipt(work, nextSeq) : undefined;
+    if (receipt?.kind === "valid") return this.applyStepReceipt(work, receipt);
     this.observeSessionId(work);
     work = this.store.getWork(workId)!;
     const snapshot = await this.readInventory();
     const bound = this.findTerminal(snapshot, work);
     if (bound === "unknown" || bound === "ownership_mismatch") {
+      if (step?.deliveryState === "sent") this.resetReceiptQuietWindow(step);
       if (bound === "ownership_mismatch") this.ownershipFriction(work, bound);
       return { state: "unknown", workId };
     }
-    const terminal = typeof bound !== "string" && step?.deliveryState === "pending" ? await this.terminalStatus(work, bound) : bound;
+    const terminal = typeof bound !== "string" && step ? await this.terminalStatus(work, bound) : bound;
     if (terminal === "absent" || terminal.state === "finished") {
-      const lateReceipt = step && this.readStepReceipt(work, nextSeq);
-      if (lateReceipt) return this.applyStepReceipt(work, lateReceipt);
+      const lateReceipt = canConsume ? this.probeStepReceipt(work, nextSeq) : undefined;
+      if (lateReceipt?.kind === "valid") return this.applyStepReceipt(work, lateReceipt);
       if (work.status === "idle_warm" && work.idleSinceAt !== null &&
         this.store.getRuntimeMeta(`idle_reap:${workId}`) === work.idleSinceAt) {
         if (await this.reapTerminal(work)) return { state: "hibernated", work: await this.hibernateReapedWork(workId) };
@@ -1109,6 +1278,7 @@ export class HerdrExecutor {
       return { state: "failed", work: this.store.getWork(workId)!, reason: "herdr_dead" };
     }
     if (!this.hasTerminalCwd(work, terminal)) {
+      if (step?.deliveryState === "sent") this.resetReceiptQuietWindow(step);
       this.ownershipFriction(work, "ownership_mismatch");
       return { state: "unknown", workId };
     }
@@ -1116,6 +1286,9 @@ export class HerdrExecutor {
     if (step?.deliveryState === "pending") {
       const allowDone = this.store.getRuntimeMeta(stepReadyKey(workId, step.stepSeq)) === terminal.address;
       if (isPiIdleTerminal(terminal, { allowDone })) await this.deliverStep(work, step, terminal);
+    } else if (work.status === "running" && work.currentStepSeq === nextSeq && step?.deliveryState === "sent" && !step.settledAt) {
+      const settled = await this.observeMissingStepLocked(work, step, terminal);
+      if (settled) return settled;
     }
     if (work.status === "idle_warm") return { state: "idle_warm", work };
     return { state: "running", work, address: terminal.address, herdrStatus: terminal.status ?? null };
@@ -1351,6 +1524,7 @@ export class HerdrExecutor {
         this.store.atomic(() => {
           this.store.updateWork(workId, { worktreePath: null });
           this.store.transitionWork(workId, "done");
+          this.clearReceiptTracking(work);
           this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
             payload: { status: "done", reason: "archived_idle_lease" } });
         });
@@ -1396,6 +1570,7 @@ export class HerdrExecutor {
     const { workId } = work;
     return this.store.atomic(() => {
       this.store.transitionWork(workId, "handed_off", { errorReason: "forced_handoff" });
+      this.clearReceiptTracking(work);
       this.store.supersedeOpenGates(workId);
       this.store.recordFriction({ kind: "forced_handoff", workId, repo: work.repo, summary: "Work handed off to a human operator",
         details: { herdrAddress: work.herdrAddress, worktreePath: work.worktreePath } });
@@ -1469,6 +1644,7 @@ export class HerdrExecutor {
         this.store.updateWork(workId, { worktreePath: null });
       }
       this.store.transitionWork(workId, disposition, disposition === "done" ? {} : { errorReason: "stopped" });
+      this.clearReceiptTracking(work);
       this.store.supersedeOpenGates(workId);
       this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
         payload: { status: disposition, herdr, worktreeStatus: worktree?.status ?? null } });

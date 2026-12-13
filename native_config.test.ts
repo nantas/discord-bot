@@ -87,6 +87,8 @@ test("discovers the built-in layer plus instance-local overrides by directory co
   const canonicalInstanceDir = realpathSync(f.instanceDir);
   const canonicalBuiltinDir = realpathSync(f.builtinConfigDir);
 
+  assert.equal(config.workflowDiscoveryMode, "directory");
+  assert.deepEqual(config.ignoredInstanceWorkflowFiles, []);
   assert.equal(config.instance.stateDir, join(canonicalInstanceDir, "state"));
   assert.equal(config.instance.globalConfig, join(canonicalBuiltinDir, "control-plane.json"));
   // Nested object merge: the local layer only overrides the fields it names.
@@ -174,6 +176,22 @@ test("lets an instance-local workflow override the built-in workflow for the sam
   assert.throws(() => readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir }), /重复配置仓库/);
 });
 
+test("explicit discovery reports only unloaded instance JSON basenames without parsing them", context => {
+  const f = fixture(context);
+  const selected = f.localDir("workflows/selected.json");
+  f.writeJson(selected, f.workflow("owner/alpha", f.alphaRoot, "project"));
+  f.writeJson(f.localDir("workflows/z.json"), { invalid: true });
+  f.writeJson(f.localDir("workflows/a.json"), {});
+  f.writeJson(f.localDir("workflows/notes.txt"), {});
+  mkdirSync(f.localDir("workflows/folder.json"));
+  symlinkSync(selected, f.localDir("workflows/link.json"));
+  f.writeJson(f.instancePath, { ...f.instance, workflowConfigs: [selected] });
+  const config = readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir });
+  assert.equal(config.workflowDiscoveryMode, "explicit");
+  assert.deepEqual(config.ignoredInstanceWorkflowFiles, ["a.json", "z.json"]);
+  assert.deepEqual(config.instance.workflowConfigs, [realpathSync(selected)]);
+});
+
 test("keeps explicit instance paths exactly backwards compatible", context => {
   const f = fixture(context);
   const explicitState = join(f.base, "explicit-state");
@@ -201,6 +219,8 @@ test("keeps explicit instance paths exactly backwards compatible", context => {
   assert.equal(none.instance.stateDir, join(realpathSync(f.instanceDir), "state"));
   assert.deepEqual(none.instance.workflowConfigs, []);
   assert.equal(none.v2Workflows.size, 0);
+  assert.equal(none.workflowDiscoveryMode, "explicit");
+  assert.deepEqual(none.ignoredInstanceWorkflowFiles, ["beta.json"]);
 
   // Mixing one explicit field with discovery reuses the declared state directory.
   writeFileSync(f.instancePath, JSON.stringify({ ...f.instance, stateDir: explicitState }), { mode: 0o600 });

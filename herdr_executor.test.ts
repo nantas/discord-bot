@@ -658,6 +658,27 @@ function dispatch(h: Harness, intentRedacted = "Implement the first change", con
   return h.executor.dispatchStep({ workId: leaseId, intentRedacted, contextMarkdown });
 }
 
+function assertStepDelivery(h: Harness, seq: number, body = "Incremental context") {
+  const work = h.store.getWork(leaseId)!;
+  const step = h.store.getWorkStep(leaseId, seq)!;
+  const prompt = h.herdr.sent.at(-1)!.text;
+  assert.ok(prompt.includes(work.taskPath!));
+  assert.equal(step.contextPath, join(dirname(work.taskPath!), "steps", `step-${seq}-context.md`));
+  assert.equal(step.receiptPath, join(dirname(work.taskPath!), "receipts", `step-${seq}.json`));
+  const context = readFileSync(step.contextPath, "utf8");
+  const header = context.slice(0, context.indexOf("\n\n"));
+  assert.ok(header.startsWith("## Current step"));
+  assert.equal(context, `${header}\n\n${body}`);
+  for (const surface of [prompt, readFileSync(work.taskPath!, "utf8"), header]) {
+    for (const term of [`workId=${leaseId}`, `stepSeq=${seq}`, `contextPath=${step.contextPath}`, `receiptPath=${step.receiptPath}`,
+      "Reread task.md and the current step context", "read-only", "Do not overwrite", "Never reuse a prior stepSeq or receipt path",
+      "v2 JSON", `"stepSeq": ${seq}`, "temp file in the same directory", `rename it to \`${step.receiptPath}\``]) {
+      assert.ok(surface.includes(term), term);
+    }
+    if (seq > 1) assert.ok(surface.includes(`receipts/step-${seq - 1}.json`));
+  }
+}
+
 function writeSession(h: Harness, id = sessionId, cwd = h.store.getWork(leaseId)!.worktreePath!) {
   const work = h.store.getWork(leaseId)!;
   writeFileSync(work.sessionPath!, `${JSON.stringify({ type: "session", version: 3, id, cwd })}\nignored transcript entry\n`);
@@ -774,6 +795,364 @@ test("step 2 continues an idle_warm lease on its live Pi terminal after status d
   assert.equal(h.herdr.runs().length, 1);
   assert.deepEqual(h.herdr.sent.map(({ address }) => address), [work.herdrAddress, work.herdrAddress]);
   assert.equal(h.store.getWorkStep(leaseId, 2)?.deliveryState, "sent");
+  assertStepDelivery(h, 2);
+});
+
+test("gate resume detects a rewritten prior receipt and corrects only step 2 once", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  assert.equal((await dispatch(h)).outcome, "sent");
+  writeSession(h);
+  h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 1, status: "blocked", summary: "Waiting",
+    gate: { kind: "approval", title: "Continue?", payload: "Review" } });
+  const blocked = await h.executor.inspectOne(leaseId);
+  assert.equal(blocked.state, "blocked");
+  const first = h.store.getWorkStep(leaseId, 1)!;
+  h.herdr.terminals.get("t1")!.status = "done";
+  h.store.resolveGate({ gateId: blocked.gate.gateId, decision: "approved", decidedBy: guild, resumeText: `Proceed ${secret}` });
+  assert.equal((await h.executor.resumeAfterGate(leaseId)).outcome, "sent");
+  assertStepDelivery(h, 2, "Proceed [REDACTED]");
+  const wrong = JSON.stringify({ version: 2, workId: leaseId, stepSeq: 1, status: "completed", summary: `Wrong ${secret}` });
+  writeFileSync(first.receiptPath, wrong);
+  await Promise.all([h.executor.pollActive(), h.executor.inspectOne(leaseId)]);
+  const restarted = new HerdrExecutor(h.deps);
+  await restarted.pollActive();
+  assert.deepEqual(h.store.getWorkStep(leaseId, 1), first);
+  assert.equal(first.outcomeStatus, "blocked");
+  assert.equal(h.store.getWorkStep(leaseId, 2)?.deliveryState, "sent");
+  assert.equal(h.store.getWork(leaseId)?.consumedStepSeq, 1);
+  assert.equal(h.store.getWork(leaseId)?.status, "running");
+  assert.deepEqual(h.gates, [blocked.gate.gateId]);
+  assert.deepEqual([...h.updates], []);
+  const friction = h.store.listFrictions({ workId: leaseId, kind: "manual_correction" });
+  assert.equal(friction.length, 1, "missing step 2 and rewritten step 1 must be diagnosed once");
+  for (const term of [leaseId, "stepSeq=2", "receipts/step-2.json", "missing", "receipts/step-1.json", "mutated"]) {
+    assert.ok(friction[0]!.summary.includes(term), term);
+  }
+  assert.equal(JSON.parse(friction[0]!.detailsJson!).priorReceiptMutated, true);
+  for (const term of [h.root, secret, "Wrong"]) assert.ok(!JSON.stringify(friction).includes(term));
+  assert.equal(h.herdr.sent.length, 3);
+  assert.equal(h.herdr.sent[2]!.address, "t1");
+  for (const term of ["task.md", "stepSeq=2", "receipts/step-2.json", '"stepSeq": 2', "already exists", "do not redo", "external actions"]) {
+    assert.ok(h.herdr.sent[2]!.text.includes(term), term);
+  }
+  h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 2, status: "completed", summary: "Recovered" });
+  await Promise.all([restarted.pollActive(), restarted.inspectOne(leaseId)]);
+  assert.equal(h.store.getWork(leaseId)?.status, "idle_warm");
+  assert.equal(h.store.getWork(leaseId)?.consumedStepSeq, 2);
+  assert.equal(h.store.getRuntimeMeta(`receipt_watch:${leaseId}:2`), undefined);
+  assert.equal(readFileSync(first.receiptPath, "utf8"), wrong);
+  assert.deepEqual(h.store.getWorkStep(leaseId, 1), first);
+  assert.deepEqual(h.updates.map(update => update.stepSeq), [2]);
+});
+
+test("idle grace resets on working, unknown status and incomplete inventory, then advises handoff once", async context => {
+  const h = await harness(context);
+  const work = await completeFirstStep(h);
+  assert.equal((await dispatch(h)).outcome, "sent");
+  assertStepDelivery(h, 2);
+  const terminal = h.herdr.terminals.get(work.herdrAddress!)!;
+  const inspect = () => h.executor.inspectOne(leaseId);
+  const friction = () => h.store.listFrictions({ workId: leaseId, kind: "manual_correction" });
+  for (const status of ["working", "unknown", null, "incomplete"]) {
+    terminal.status = "idle";
+    await inspect();
+    h.clock.now += 60_000;
+    terminal.status = status;
+    if (status === "incomplete") h.herdr.state.inventoryJson = JSON.stringify({ terminals: [{ ...terminal, status: "done" }], hidden_finished: 1 });
+    assert.equal((await inspect()).state, status === "incomplete" ? "unknown" : "running");
+    h.herdr.state.inventoryJson = undefined;
+    assert.equal(h.store.getRuntimeMeta<{ quietSince?: number }>(`receipt_watch:${leaseId}:2`)?.quietSince, undefined);
+  }
+  terminal.status = "idle";
+  await inspect();
+  h.clock.now += 59_999;
+  await inspect();
+  assert.equal(friction().length, 0);
+  h.clock.now++;
+  await inspect();
+  assert.equal(friction().length, 1);
+  assert.equal(h.herdr.sent.length, 3);
+  assert.match(friction()[0]!.summary, /stepSeq=2.*missing.*mutated=false/);
+  h.clock.now += 59_999;
+  await inspect();
+  assert.equal(friction().length, 1);
+  h.clock.now++;
+  await Promise.all([inspect(), h.executor.pollActive()]);
+  assert.equal(friction().length, 2);
+  assert.match(friction()[0]!.summary, /\/close handoff/);
+  assert.equal(h.herdr.sent.length, 3);
+  assert.equal(h.store.getWork(leaseId)?.status, "running");
+  assert.equal(h.herdr.terminals.size, 1);
+  assert.deepEqual(h.wt.cleaned, []);
+  assert.equal((await h.executor.stop(leaseId, "handed_off")).outcome, "committed_terminal");
+  assert.equal(h.store.getRuntimeMeta(`receipt_watch:${leaseId}:2`), undefined);
+  assert.equal(h.store.getRuntimeMeta(`receipt_fp:${leaseId}`), undefined);
+  assert.equal(h.herdr.terminals.size, 1);
+  assert.deepEqual(h.wt.cleaned, []);
+});
+
+test("invalid receipt triggers one claimed reminder even if send fails and the executor restarts", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  assert.equal((await dispatch(h)).outcome, "sent");
+  writeSession(h);
+  h.receipt(leaseId, "incomplete json");
+  const deps = { ...h.deps, missingReceiptGraceMs: 50 };
+  let claimed = false;
+  h.herdr.state.beforeCommand = async ([command]) => {
+    if (command !== "send") return;
+    const watch = h.store.getRuntimeMeta<{ correctionAttempted: boolean; quietSince: number }>(`receipt_watch:${leaseId}:1`);
+    claimed = watch?.correctionAttempted === true && watch.quietSince === h.clock.now;
+    throw new Error(`do not log ${h.root} ${secret}`);
+  };
+  const executor = new HerdrExecutor(deps);
+  await executor.pollActive();
+  h.clock.now += 50;
+  await executor.pollActive();
+  assert.ok(claimed);
+  const restarted = new HerdrExecutor(deps);
+  h.clock.now += 50;
+  await Promise.all([restarted.pollActive(), restarted.inspectOne(leaseId)]);
+  assert.equal(h.herdr.calls.filter(([command]) => command === "send").length, 2);
+  const friction = h.store.listFrictions({ workId: leaseId, kind: "manual_correction" });
+  assert.equal(friction.length, 3);
+  assert.ok(friction.every(row => row.summary.includes("receipts/step-1.json invalid")));
+  assert.ok(friction.some(row => row.summary.includes("unconfirmed")));
+  assert.ok(friction.some(row => row.summary.includes("/close handoff")));
+  for (const term of ["do not log", h.root, secret, "incomplete json"]) assert.ok(!JSON.stringify(friction).includes(term));
+  assert.equal(h.store.getWork(leaseId)?.consumedStepSeq, 0);
+  h.herdr.terminals.get("t1")!.state = "finished";
+  assert.equal((await restarted.inspectOne(leaseId)).state, "failed");
+  assert.equal(h.store.getRuntimeMeta(`receipt_watch:${leaseId}:1`), undefined);
+});
+
+for (const unsafe of ["symlink", "oversize", "rebound", "wrong session", "no delivery address"] as const) {
+  test(`receipt recovery preserves the lease and advises manual handoff for ${unsafe}`, async context => {
+    const h = await harness(context);
+    const work = await completeFirstStep(h);
+    assert.equal((await dispatch(h)).outcome, "sent");
+    const step = h.store.getWorkStep(leaseId, 2)!;
+    if (unsafe === "symlink") symlinkSync(work.receiptPath!, step.receiptPath);
+    if (unsafe === "oversize") writeFileSync(step.receiptPath, Buffer.alloc(1024 * 1024 + 1));
+    if (unsafe === "wrong session") writeSession(h, "replacement");
+    if (unsafe === "no delivery address") h.store.clearRuntimeMeta(`receipt_watch:${leaseId}:2`);
+    if (unsafe === "rebound") {
+      const original = h.herdr.terminals.get("t1")!;
+      h.herdr.terminals.delete("t1");
+      h.herdr.terminals.set("t2", { ...original, address: "t2" });
+      await h.executor.pollActive();
+      h.herdr.terminals.delete("t2");
+      h.herdr.terminals.set("t1", original);
+    }
+    await h.executor.pollActive();
+    h.clock.now += 60_000;
+    await Promise.all([h.executor.inspectOne(leaseId), h.executor.pollActive()]);
+    const friction = h.store.listFrictions({ workId: leaseId, kind: "manual_correction" });
+    assert.equal(friction.length, 1);
+    assert.match(friction[0]!.summary, /Automatic reminder withheld.*\/close handoff/);
+    assert.equal(h.store.getRuntimeMeta<{ handoffAdvised: boolean }>(`receipt_watch:${leaseId}:2`)?.handoffAdvised, true);
+    if (unsafe === "symlink" || unsafe === "oversize") assert.ok(friction.every(row => row.summary.includes("unsafe")));
+    assert.equal(h.herdr.calls.filter(([command]) => command === "send").length, 2);
+    assert.equal(h.store.getWork(leaseId)?.consumedStepSeq, 1);
+    assert.deepEqual(h.store.getWorkStep(leaseId, 2), step);
+    assert.equal(h.herdr.terminals.size, 1);
+    assert.deepEqual(h.wt.cleaned, []);
+  });
+}
+
+for (const legacy of [false, true]) {
+  test(`prior mutation is detected using ${legacy ? "the legacy settled summary" : "the settled fingerprint"}`, async context => {
+    const h = await harness(context);
+    const first = await completeFirstStep(h);
+    const key = `receipt_fp:${leaseId}`;
+    const fp = h.store.getRuntimeMeta<{ seq: number; fingerprint: string }>(key)!;
+    assert.equal(fp.seq, 1);
+    assert.match(fp.fingerprint, /^[a-f0-9]{64}$/);
+    if (legacy) h.store.clearRuntimeMeta(key);
+    assert.equal((await dispatch(h)).outcome, "sent");
+    await h.executor.pollActive();
+    assert.equal(h.herdr.sent.length, 2);
+    const prior = JSON.parse(readFileSync(first.receiptPath!, "utf8"));
+    writeFileSync(first.receiptPath!, JSON.stringify({ ...prior, ...(legacy ? { summary: "New summary" } : { artifacts: ["changed"] }) }));
+    await h.executor.pollActive();
+    assert.equal(h.herdr.sent.length, 3);
+    assert.equal(h.store.listFrictions({ kind: "manual_correction" }).length, 1);
+    assert.equal(h.store.getWorkStep(leaseId, 1)?.summaryRedacted, "First change complete");
+  });
+}
+
+for (const [ledger, damage] of [
+  ["legacy", "wrong step"], ["legacy", "truncated"], ["legacy", "symlink"],
+  ["modern", "deleted"], ["modern", "symlink"], ["modern", "oversize"],
+] as const) {
+  test(`prior receipt damage is diagnosed immediately for ${ledger} ledger and ${damage} file`, async context => {
+    const h = await harness(context);
+    const work = await completeFirstStep(h);
+    const frozen = h.store.getWorkStep(leaseId, 1)!;
+    if (ledger === "legacy") h.store.clearRuntimeMeta(`receipt_fp:${leaseId}`);
+    assert.equal((await dispatch(h)).outcome, "sent");
+    const path = work.receiptPath!;
+    if (damage === "wrong step") writeFileSync(path, JSON.stringify({ version: 2, workId: leaseId, stepSeq: 2, status: "completed", summary: "Misplaced" }));
+    if (damage === "truncated") writeFileSync(path, "{truncated");
+    if (damage === "oversize") writeFileSync(path, Buffer.alloc(1024 * 1024 + 1));
+    if (damage === "deleted" || damage === "symlink") rmSync(path);
+    if (damage === "symlink") symlinkSync(work.taskPath!, path);
+    const before = h.clock.now;
+    await h.executor.pollActive();
+    assert.equal(h.clock.now, before);
+    const friction = h.store.listFrictions({ workId: leaseId, kind: "manual_correction" });
+    assert.equal(friction.length, 1);
+    assert.equal(JSON.parse(friction[0]!.detailsJson!).priorReceiptMutated, true);
+    assert.match(friction[0]!.summary, /stepSeq=2.*step-2\.json missing.*step-1\.json mutated=true/);
+    const unsafe = damage === "symlink" || damage === "oversize";
+    assert.equal(h.herdr.sent.length, unsafe ? 2 : 3);
+    if (unsafe) assert.match(friction[0]!.summary, /withheld \(unsafe prior receipt\).*\/close handoff/);
+    assert.deepEqual(h.store.getWorkStep(leaseId, 1), frozen);
+    assert.equal(h.store.getWork(leaseId)?.consumedStepSeq, 1);
+  });
+}
+
+for (const condition of ["unsafe current file", "missing session"] as const) {
+  test(`withheld reminder stays manual after recovery of ${condition}`, async context => {
+    const h = await harness(context);
+    h.createWork(leaseId);
+    assert.equal((await dispatch(h)).outcome, "sent");
+    if (condition !== "missing session") writeSession(h);
+    h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 1, status: "completed", summary: "First change" });
+    assert.equal((await h.executor.inspectOne(leaseId)).state, "idle_warm");
+    const prior = h.store.getWorkStep(leaseId, 1)!;
+    assert.equal((await dispatch(h)).outcome, "sent");
+    const current = h.store.getWorkStep(leaseId, 2)!;
+    writeFileSync(prior.receiptPath, JSON.stringify({ version: 2, workId: leaseId, stepSeq: 1, status: "completed", summary: "Changed" }));
+    if (condition === "unsafe current file") symlinkSync(prior.receiptPath, current.receiptPath);
+    await h.executor.pollActive();
+    const initial = h.store.listFrictions({ workId: leaseId, kind: "manual_correction" });
+    const watch = h.store.getRuntimeMeta<{ reported?: boolean; handoffAdvised?: boolean; correctionAttempted?: boolean }>(`receipt_watch:${leaseId}:2`)!;
+    assert.equal(h.herdr.sent.length, 2);
+    if (condition === "unsafe current file") rmSync(current.receiptPath);
+    else writeSession(h);
+    h.clock.now += 60_000;
+    const restarted = new HerdrExecutor(h.deps);
+    await Promise.all([restarted.inspectOne(leaseId), restarted.pollActive()]);
+    assert.equal(h.herdr.sent.length, 2, "no reminder after referral to a human");
+    assert.equal(initial.length, 1);
+    assert.match(initial[0]!.summary, /withheld.*\/close handoff/);
+    assert.ok(initial[0]!.summary.includes(condition === "unsafe current file" ? "unsafe current receipt" : "unverified terminal or session"));
+    assert.equal(watch.reported, true);
+    assert.equal(watch.handoffAdvised, true);
+    assert.equal(watch.correctionAttempted, undefined);
+    assert.deepEqual(h.store.listFrictions({ workId: leaseId, kind: "manual_correction" }), initial);
+    assert.deepEqual(h.store.getWorkStep(leaseId, 1), prior);
+    h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 2, status: "completed", summary: "Recovered manually" });
+    assert.equal((await restarted.inspectOne(leaseId)).state, "idle_warm");
+    assert.equal(h.store.getRuntimeMeta(`receipt_watch:${leaseId}:2`), undefined);
+  });
+}
+
+test("a previously withheld reminder from an older executor only adds handoff guidance", async context => {
+  const h = await harness(context);
+  const work = await completeFirstStep(h);
+  assert.equal((await dispatch(h)).outcome, "sent");
+  const key = `receipt_watch:${leaseId}:2`;
+  h.store.setRuntimeMeta(key, { sentAddress: work.herdrAddress, quietSince: h.clock.now, reported: true });
+  h.clock.now += 60_000;
+  const restarted = new HerdrExecutor(h.deps);
+  await restarted.pollActive();
+  await restarted.pollActive();
+  assert.equal(h.herdr.sent.length, 2);
+  assert.equal(h.store.getRuntimeMeta<{ handoffAdvised: boolean }>(key)?.handoffAdvised, true);
+  const friction = h.store.listFrictions({ workId: leaseId, kind: "manual_correction" });
+  assert.equal(friction.length, 1);
+  assert.match(friction[0]!.summary, /withheld.*\/close handoff/);
+});
+
+test("fresh receipt conflict is rejected before creating an orphan worktree", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  const dir = join(h.deps.stateDir, "works", leaseId);
+  mkdirSync(join(dir, "receipts"), { recursive: true });
+  const path = join(dir, "receipts", "step-1.json");
+  writeFileSync(path, "stray");
+  const expected = h.wt.path(h.repoRoot, "dev", leaseId);
+  assert.deepEqual(await dispatch(h), { outcome: "failed", workId: leaseId, reason: "step_receipt_conflict:1" });
+  assert.equal(h.store.getWork(leaseId)?.worktreePath, null);
+  assert.equal((await h.executor.stop(leaseId, "stopped")).outcome, "committed_terminal");
+  assert.deepEqual(h.wt.ensured, []);
+  assert.equal(existsSync(expected), false);
+  assert.equal(existsSync(join(dir, "steps")), false);
+  assert.equal(readFileSync(path, "utf8"), "stray");
+  assert.equal(h.herdr.runs().length, 0);
+});
+
+test("a receipt arriving during the inventory round trip wins over a correction", async context => {
+  const h = await harness(context);
+  await completeFirstStep(h);
+  assert.equal((await dispatch(h)).outcome, "sent");
+  await h.executor.pollActive();
+  h.clock.now += 60_000;
+  h.herdr.state.beforeCommand = async ([command]) => {
+    if (command === "ls") h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 2, status: "completed", summary: "Just in time" });
+  };
+  assert.equal((await h.executor.inspectOne(leaseId)).state, "idle_warm");
+  assert.equal(h.herdr.sent.length, 2);
+  assert.deepEqual(h.store.listFrictions({ kind: "manual_correction" }), []);
+});
+
+for (const attempted of [false, true]) {
+  test(`pending receipt ${attempted ? "recovers after an unknown send" : "cannot settle or authorize an unsent step"}`, async context => {
+    const h = await harness(context);
+    h.createWork(leaseId);
+    if (attempted) h.herdr.state.beforeCommand = async ([command]) => { if (command === "send") throw new Error("send interrupted"); };
+    else h.herdr.state.runStatus = "working";
+    assert.equal((await dispatch(h)).outcome, attempted ? "unknown" : "pending");
+    assert.equal(h.store.getRuntimeMeta(`step_send:${leaseId}:1`), attempted ? true : undefined);
+    assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, "pending");
+    h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 1, status: "completed", summary: "Fixture" });
+    h.herdr.terminals.get("t1")!.status = "idle";
+    const restarted = new HerdrExecutor(h.deps);
+    await restarted.pollActive();
+    await restarted.pollActive();
+    assert.equal(h.store.getWork(leaseId)?.status, attempted ? "idle_warm" : "running");
+    assert.equal(h.store.getWork(leaseId)?.consumedStepSeq, attempted ? 1 : 0);
+    assert.equal(h.store.getWorkStep(leaseId, 1)?.deliveryState, attempted ? "settled" : "pending");
+    assert.equal(h.herdr.calls.filter(([cmd]) => cmd === "send").length, attempted ? 1 : 0);
+    assert.equal(h.store.getRuntimeMeta(`step_send:${leaseId}:1`), undefined);
+    assert.equal(h.updates.length, attempted ? 1 : 0);
+  });
+}
+
+test("upgrade restores the step header on legacy pending files before the first send", async context => {
+  const h = await harness(context);
+  const first = await completeFirstStep(h);
+  const terminal = h.herdr.terminals.get(first.herdrAddress!)!;
+  terminal.status = "working";
+  assert.equal((await dispatch(h, "Second change", `Incremental context ${secret}`)).outcome, "pending");
+  const step = h.store.getWorkStep(leaseId, 2)!;
+  const task = readFileSync(first.taskPath!, "utf8");
+  writeFileSync(first.taskPath!, task.slice(0, task.indexOf("## Current step")) + task.slice(task.indexOf("## Goal")));
+  writeFileSync(step.contextPath, "Incremental context [REDACTED]");
+  terminal.status = "idle";
+  const restarted = new HerdrExecutor(h.deps);
+  await restarted.pollActive();
+  assert.equal(h.herdr.sent.length, 2);
+  assertStepDelivery(h, 2, "Incremental context [REDACTED]");
+  assert.match(readFileSync(first.taskPath!, "utf8"), /Second change/);
+});
+
+test("a pre-existing future receipt blocks step creation without changing the settled lease", async context => {
+  const h = await harness(context);
+  const first = await completeFirstStep(h);
+  const path = join(dirname(first.receiptPath!), "step-2.json");
+  const stray = JSON.stringify({ version: 2, workId: leaseId, stepSeq: 2, status: "completed", summary: "Stray" });
+  writeFileSync(path, stray);
+  const task = readFileSync(first.taskPath!);
+  assert.equal((await dispatch(h, "Second change")).outcome, "failed");
+  assert.deepEqual(h.store.getWork(leaseId), first);
+  assert.equal(h.store.getWorkStep(leaseId, 2), undefined);
+  assert.deepEqual(readFileSync(first.taskPath!), task);
+  assert.equal(readFileSync(path, "utf8"), stray);
+  assert.equal(h.herdr.sent.length, 1);
 });
 
 test("a warm pending step still accepts done when polling resumes after a restart", async context => {
@@ -790,6 +1169,7 @@ test("a warm pending step still accepts done when polling resumes after a restar
   assert.equal(h.store.getWorkStep(leaseId, 2)?.deliveryState, "sent");
   assert.deepEqual(h.herdr.sent.map(({ address }) => address), [work.herdrAddress, work.herdrAddress]);
   assert.equal(h.herdr.runs().length, 1);
+  assertStepDelivery(h, 2);
 });
 
 for (const swap of [
@@ -919,7 +1299,7 @@ test("step launch injects Node PATH and waits until the local Pi inventory repor
   assert.ok(h.herdr.sent[0]!.text.includes(work.taskPath!));
   for (const file of [step.contextPath, work.taskPath!]) assert.equal(statSync(file).mode & 0o777, 0o600);
   for (const path of [dirname(step.contextPath), dirname(step.receiptPath)]) assert.equal(statSync(path).mode & 0o777, 0o700);
-  assert.equal(readFileSync(step.contextPath, "utf8"), "Incremental context");
+  assertStepDelivery(h, 1, "Incremental context");
   const task = readFileSync(work.taskPath!, "utf8");
   for (const term of [step.contextPath, step.receiptPath, '"version": 2', '"stepSeq": 1', "rename"]) assert.ok(task.includes(term));
 });
@@ -1101,7 +1481,7 @@ for (const recycled of ["absent", "finished"] as const) {
     assertPiCommand(h.herdr.runs()[1]!, settled.work.sessionPath!);
     assert.equal(h.store.getWork(leaseId)?.piSessionId, sessionId);
     assert.equal(h.store.getPendingResume(leaseId), null);
-    assert.equal(readFileSync(h.store.getWorkStep(leaseId, 2)!.contextPath, "utf8"), "Proceed with the change [REDACTED]");
+    assertStepDelivery(h, 2, "Proceed with the change [REDACTED]");
     assert.deepEqual(h.store.listHandoffEventsAfter(channel).map(event => event.kind), ["gate_opened", "gate_decided"]);
     assert.equal((await h.executor.resumeAfterGate(leaseId)).outcome, "not_found");
     assert.equal(h.herdr.sent.length, 2);
@@ -1166,6 +1546,7 @@ for (const condition of ["clean", "dirty_or_ahead", "unavailable", "occupied", "
     const closes = h.store.listHandoffEventsAfter(channel).filter(({ kind }) => kind === "lease_closed");
     if (condition === "clean") {
       assert.equal(archived.status, "done");
+      assert.equal(h.store.getRuntimeMeta(`receipt_fp:${leaseId}`), undefined);
       assert.deepEqual(h.updates.filter(update => update.status === "done"), [{ workId: leaseId, status: "done", stepSeq: sleeping.currentStepSeq,
         reason: "archived_idle_lease", summary: sleeping.summary, silent: true }]);
       assert.equal(archived.worktreePath, null);

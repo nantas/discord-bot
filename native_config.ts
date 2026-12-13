@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync, type Stats } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -567,6 +567,19 @@ function workflowLayerFiles(directory: string, layer: Exclude<WorkflowLayer, "ex
   return names.map((name, index) => ({ path: join(directory, name), location: `${label}[${index}]`, layer }));
 }
 
+// Diagnostics must never make an explicit configuration depend on an unused directory.
+function ignoredWorkflowFiles(directory: string, loaded: ReadonlySet<string>): readonly string[] {
+  let names: string[];
+  try { names = readdirSync(directory); }
+  catch { return []; }
+  return names.filter(name => {
+    if (!name.endsWith(".json")) return false;
+    const path = join(directory, name);
+    try { return statSync(path).isFile() && !loaded.has(realpathSync(path)); }
+    catch { return false; } // An entry may disappear or be an unresolved link.
+  }).sort();
+}
+
 export function readNativeConfig(path: string, options: { builtinConfigDir?: string } = {}) {
   return nativeConfigReader(path, options)();
 }
@@ -741,15 +754,7 @@ function assembleConfig(parsed: InstanceInput, instanceDir: string, builtinConfi
     workflowFiles.set(repo, file);
   }
   instance.workflowConfigs = loaded.map((item) => item.file);
-  let ignoredInstanceWorkflowFiles: readonly string[] = [];
-  if (workflowDiscoveryMode === "explicit") {
-    // An unreadable ignored directory must not invalidate an explicit configuration.
-    try {
-      ignoredInstanceWorkflowFiles = workflowLayerFiles(localDir, "instance").filter(({ path }) => {
-        try { return !files.has(realpathSync.native(path)); } catch { return true; }
-      }).map(({ path }) => basename(path));
-    } catch { /* diagnostics only */ }
-  }
+  const ignoredInstanceWorkflowFiles = workflowDiscoveryMode === "explicit" ? ignoredWorkflowFiles(localDir, files) : [];
   return { instance, global, trustedRoots, workflows, v2Workflows, channelBindings, workflowFiles, workflowDiscoveryMode, ignoredInstanceWorkflowFiles };
 }
 

@@ -162,6 +162,26 @@ test("one primary, two topics and global ops resolve with strict single-repo wri
   }
 });
 
+test("reload publishes discovery diagnostics atomically with the effective workflows", async context => {
+  const f = fixture(context);
+  const provider = await PolicyProvider.create(f.options);
+  assert.equal(provider.current().workflowDiscoveryMode, "directory");
+  assert.deepEqual(provider.current().ignoredInstanceWorkflowFiles, []);
+  const selected = join(f.instanceDir, "workflows", "active.json");
+  f.writeJson(selected, f.workflow("owner/beta", f.betaRoot, "other"));
+  f.writeJson(join(f.instanceDir, "workflows", "ignored.json"), {});
+  f.writeJson(f.instancePath, { ...f.instance, workflowConfigs: [selected] });
+  const result = await provider.reload();
+  assert.ok(result.ok);
+  assert.equal(result.policy.workflowDiscoveryMode, "explicit");
+  assert.deepEqual(result.policy.ignoredInstanceWorkflowFiles, ["ignored.json"]);
+  assert.ok(Object.isFrozen(result.policy.ignoredInstanceWorkflowFiles));
+  assert.deepEqual([...result.policy.repos.keys()], ["owner/beta"]);
+  f.writeJson(f.instancePath, f.instance);
+  assert.equal((await provider.reload()).ok, false);
+  assert.equal(provider.current(), result.policy);
+});
+
 test("invalid channel ownership and primary cardinality reject creation and keep the last valid reload", async context => {
   const f = multiChannelFixture(context);
   const provider = await PolicyProvider.create(f.options);

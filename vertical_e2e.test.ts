@@ -188,7 +188,7 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
     env: { FIXTURE_RELAY: "vertical-relay-secret", FIXTURE_DISCORD: "vertical-discord-secret", FIXTURE_MAGPIE: "vertical-magpie-secret" } });
   const model = fakeModel();
   const sent: { address: string; text: string }[] = [];
-  const terminals = new Map<string, { address: string; name: string; cwd: string; state: "live" | "finished" }>();
+  const terminals = new Map<string, { address: string; name: string; cwd: string; state: "live" | "finished"; status?: string; agent?: string }>();
   const commands: string[] = [];
   const launches: string[][] = [];
   const terminalCleanup: string[][] = [];
@@ -208,7 +208,7 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
         const cwd = args[args.indexOf("--cwd") + 1]!;
         assert.ok(cwd.startsWith(worktreesRoot + "/"));
         assert.ok(args.includes("--session"));
-        terminals.set(address, { address, cwd, name: args[args.indexOf("--name") + 1]!, state: "live", ...{ status: "idle" } });
+        terminals.set(address, { address, cwd, name: args[args.indexOf("--name") + 1]!, state: "live", status: "idle", agent: "pi" });
         return JSON.stringify({ address });
       }
       case "get": {
@@ -382,6 +382,15 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
   };
 }
 
+function assertCurrentStep(f: Awaited<ReturnType<typeof fixture>>, work: WorkRecord) {
+  const step = f.store.getWorkStep(work.workId, work.currentStepSeq)!;
+  const context = readFileSync(step.contextPath, "utf8");
+  for (const surface of [f.sent.at(-1)!.text, readFileSync(work.taskPath!, "utf8"), context.split("\n\n")[0]!]) {
+    for (const term of [`workId=${work.workId}`, `stepSeq=${work.currentStepSeq}`, `contextPath=${step.contextPath}`,
+      `receiptPath=${work.receiptPath}`, "read-only", "Do not overwrite", "Never reuse", "rename"]) assert.ok(surface.includes(term), term);
+  }
+}
+
 test("vertical A: Discord tool authorization, Relay string work ID, gate and completion feedback, and CLI", { timeout: 15_000 }, async context => {
   const f = await fixture(context);
   const inbound = (messageId: string, userId: string, text: string) => f.plane.handleMessage({ channelId: channel, messageId, userId, text, bot: false });
@@ -404,6 +413,7 @@ test("vertical A: Discord tool authorization, Relay string work ID, gate and com
   assert.equal(git(f.repoRoot, "branch", "--show-current"), "main");
   assert.ok(work.worktreePath!.startsWith(f.worktreesRoot + "/"));
   assert.match(readFileSync(work.taskPath!, "utf8"), /Check the fixture/);
+  assertCurrentStep(f, work);
 
   f.comment(repoName, 1, `Please update ${work.workId} with this fixture feedback`);
   await f.consume();
@@ -419,6 +429,7 @@ test("vertical A: Discord tool authorization, Relay string work ID, gate and com
 
   f.receipt(work, { status: "blocked", summary: "Review needed", gate: { kind: "approval", title: "Review fixture",
     payload: `Confirm fixture containing ${sensitive}`, options: ["Approve", "Reject"] } });
+  const blockedBytes = readFileSync(work.receiptPath!);
   assert.deepEqual((await f.executor.pollActive()).map(item => item.state), ["blocked"]);
   const [gate] = f.store.listOpenGates(work.workId);
   assert.ok(gate?.messageId);
@@ -458,6 +469,7 @@ test("vertical A: Discord tool authorization, Relay string work ID, gate and com
   assert.equal(existsSync(work.receiptPath!), true, "the old receipt remains available for diagnostics");
   const resumed = f.store.getWork(work.workId)!;
   assert.equal(resumed.currentStepSeq, 2);
+  assertCurrentStep(f, resumed);
   assert.ok(f.sent.at(-1)!.text.includes(resumed.taskPath!));
   const continuation = f.store.getWorkStep(work.workId, 2)!;
   assert.ok(readFileSync(resumed.taskPath!, "utf8").includes(continuation.contextPath!));
@@ -467,6 +479,8 @@ test("vertical A: Discord tool authorization, Relay string work ID, gate and com
   const completionNoticeCount = f.messages.length;
   assert.deepEqual((await f.executor.pollActive()).map(item => item.state), ["idle_warm"]);
   assert.equal(f.messages.length, completionNoticeCount, "polling again did not emit the completion twice");
+  assert.deepEqual(readFileSync(work.receiptPath!), blockedBytes);
+  assert.equal(f.sent.length, 3, "two step deliveries and one external comment");
   assert.match(f.messages.at(-1)!.content, /Fixture complete/);
   await inbound("4", actor, "What happened?");
   assert.match(f.model.history.at(-1)!, /\[控制面观察\].*Review fixture.*\[控制面观察\].*Fixture complete/);
@@ -485,6 +499,62 @@ test("vertical A: Discord tool authorization, Relay string work ID, gate and com
   assert.equal(health.snapshot.worksCount, 0);
   const status = await fetch(`${f.baseUrl}/api/status`);
   assert.deepEqual(await status.json(), health.snapshot);
+});
+
+test("vertical gate resume preserves blocked history and recovers a misplaced receipt once across restart", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  const work = await f.start("Read the fixture before approval");
+  const { workId } = work;
+  writeJson(work.sessionPath!, { type: "session", version: 3, id: "fixture-session", cwd: work.worktreePath });
+  f.receipt(work, { status: "blocked", summary: "Approval required", gate: { kind: "approval", title: "Continue?",
+    payload: "Review fixture", options: ["Approve", "Reject"] } });
+  assert.equal((await f.executor.inspectOne(workId)).state, "blocked");
+  const first = f.store.getWorkStep(workId, 1)!;
+  const gate = f.store.listOpenGates(workId)[0]!;
+  assert.ok(gate.messageId);
+  f.terminals.get(work.herdrAddress!)!.status = "done";
+  assert.match(await f.plane.decideGate(gate.gateId, "Approve", "Reviewed", actor, channel), /已通过/);
+  const resumed = f.store.getWork(workId)!;
+  assert.equal(resumed.currentStepSeq, 2);
+  assert.equal(resumed.herdrAddress, work.herdrAddress);
+  assert.equal(resumed.piSessionId, "fixture-session");
+  assertCurrentStep(f, resumed);
+  assert.equal(f.edits.length, 1);
+  assert.equal(f.edits[0]!.messageId, gate.messageId);
+  const messageCount = f.messages.length;
+  f.receipt(work, { status: "completed", summary: `Misplaced ${sensitive}` });
+  const misplaced = readFileSync(work.receiptPath!);
+  await Promise.all([f.executor.pollActive(), f.executor.inspectOne(workId)]);
+  await f.restart();
+  await f.executor.pollActive();
+  assert.equal(f.store.getWork(workId)?.status, "running");
+  assert.equal(f.store.getWork(workId)?.consumedStepSeq, 1);
+  assert.equal(f.store.getWorkStep(workId, 2)?.deliveryState, "sent");
+  assert.deepEqual(f.store.getWorkStep(workId, 1), first);
+  assert.equal(first.outcomeStatus, "blocked");
+  assert.deepEqual(f.store.listOpenGates(workId), []);
+  assert.equal(f.messages.length, messageCount);
+  assert.equal(f.sent.length, 3);
+  assert.match(f.sent[2]!.text, /Receipt correction only.*stepSeq=2.*receipts\/step-2\.json/);
+  assert.equal(f.store.listFrictions({ workId, kind: "manual_correction" }).length, 1);
+  const diagnostic = await f.command("frictions");
+  assert.match(diagnostic, /stepSeq=2.*receipts\/step-2\.json missing.*step-1\.json mutated=true/);
+  assert.doesNotMatch(diagnostic, /Misplaced|ghp_onlyForVerticalFixture|private-file/);
+  f.receipt(resumed, { status: "completed", summary: "Verified after approval" });
+  await Promise.all([f.executor.pollActive(), f.executor.inspectOne(workId)]);
+  assert.equal(f.store.getWork(workId)?.status, "idle_warm");
+  assert.equal(f.store.getWork(workId)?.consumedStepSeq, 2);
+  assert.equal(f.store.getRuntimeMeta(`receipt_watch:${workId}:2`), undefined);
+  assert.deepEqual(f.store.getWorkStep(workId, 1), first);
+  assert.deepEqual(readFileSync(work.receiptPath!), misplaced);
+  assert.deepEqual(f.store.listHandoffEventsAfter(channel).map(event => [event.kind, event.stepSeq]),
+    [["gate_opened", 1], ["gate_decided", 1], ["step_completed", 2]]);
+  assert.equal(f.messages.length, messageCount + 1);
+  assert.match(f.messages.at(-1)!.content, /第 2 步.*Verified after approval/s);
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.sent.length, 3);
+  assert.match(await f.command("close"), /committed_terminal/);
+  assert.equal(f.store.getRuntimeMeta(`receipt_fp:${workId}`), undefined);
 });
 
 test("vertical B: restart preserves terminal state and handoff, dead workers use diagnostic fallback only", { timeout: 15_000 }, async context => {
