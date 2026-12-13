@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -39,7 +39,7 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
     serviceIdentity: { actorId: "synthetic-bot", githubApp: "execution" }, routing: { defaultRoute: "notice" },
   };
   write(workflowPath, { ...workflow, discordChannel: "project" });
-  write(instancePath, {
+  const instance = {
     version: 1, globalConfig: globalPath, workflowConfigs: [workflowPath], trustedRoots: [dir],
     githubApps: { execution: { ghProfile: "local-agent" }, review: { ghProfile: "grok-bot" } },
     approverGroups: {
@@ -52,7 +52,8 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
       opsChannels: { ops: { operatorGroup: "operators" } }, secretRef: "env:FAKE_DISCORD" },
     relay: { baseUrl: "https://relay.example.test/", consumerId: "synthetic", secretRef: "env:FAKE_RELAY" },
     magpie: { baseUrl: "http://127.0.0.1:3425/v1", model: "fake", secretRef: "env:FAKE_MAGPIE" }, web: {},
-  });
+  };
+  write(instancePath, instance);
   const store = new ControlStore(dir);
   context.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   const policy = await PolicyProvider.create({ instancePath, registryPath: join(dir, "registry.json"), resolveSecret: () => "synthetic-credential" });
@@ -61,11 +62,16 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
   const chats = new Map<string, string[]>();
   const stops: { workId: string; disposition: string }[] = [];
   const answers: string[] = [];
+  const deliveries: { channel: string; content: string; policy: ReturnType<PolicyProvider["current"]> }[] = [];
+  const deliver = (channel: string, content: string) => {
+    deliveries.push({ channel, content, policy: policy.current() });
+    answers.push(content);
+  };
   const errors: unknown[] = [];
   const shutdown = new AbortController();
   let beforeStop: (() => Promise<void>) | undefined;
   const controlPlane = new ControlPlane({ policy, store, shutdown,
-    discord: { async edit() { assert.fail("unexpected edit"); }, async send(_channel, message) { answers.push(message.kind === "text" ? message.content : message.previewText!); return "message"; } },
+    discord: { async edit() { assert.fail("unexpected edit"); }, async send(channel, message) { deliver(channel, message.kind === "text" ? message.content : message.previewText!); return "message"; } },
     memory: () => ({ turnOf: () => undefined, async askBucket({ channelId, text }) {
       calls.push(text);
       const channelChats = chats.get(channelId) ?? [];
@@ -97,8 +103,8 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
       mentions: { users: new Set(options.mention ? [botId] : []) },
     });
   };
-  const interaction = (channelId: string, commandName?: string, option?: { name: string; value: string }, deferred = false) => client.emit(Events.InteractionCreate, {
-    inGuild: () => true, guildId, channelId, user: { id: owner }, commandName, deferred, customId: `cpg:g_${"1".repeat(32)}:0`, message: { id: "1" }, options: { data: option ? [option] : [] },
+  const interaction = (channelId: string, commandName?: string, option?: { name: string; value: string }, deferred = false, user = owner) => client.emit(Events.InteractionCreate, {
+    inGuild: () => true, guildId, channelId, user: { id: user }, commandName, deferred, customId: `cpg:g_${"1".repeat(32)}:0`, message: { id: "1" }, options: { data: option ? [option] : [] },
     isChatInputCommand: () => commandName !== undefined, isButton: () => commandName === undefined,
     deferReply: async () => { assert.ok(!deferred); deferred = true; },
     reply: async ({ content }: { content: string }) => {
@@ -107,13 +113,94 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
     },
     editReply: async ({ content }: { content: string }) => {
       assert.ok(deferred);
-      answers.push(content);
+      deliver(channelId, content);
     },
   });
   const invalidate = () => write(workflowPath, { ...workflow, discordChannels: [{ alias: "project", role: "topic" }] });
   return { client, policy, store, controlPlane, calls, chats, stops, answers, errors, wait, message, interaction, setMode, invalidate,
+    instance, instancePath, workflow, workflowPath, dir, write, deliveries,
     onStop: (callback: typeof beforeStop) => { beforeStop = callback; },
+    unbind: () => write(workflowPath, { ...workflow, discordChannel: "unbound" }),
     rebind: () => write(workflowPath, { ...workflow, repository: "owner/rebound", discordChannel: "project" }) };
+}
+
+async function reloadFixture(context: TestContext, topicCount = 0) {
+  const f = await fixture(context);
+  const betaPath = join(f.dir, "beta.json");
+  const topics = Array.from({ length: topicCount }, (_, i) => ({ alias: `team-design-review-topic-${i}`, role: "topic" }));
+  const channelIds = { project: repoChannel, opsA: "901", opsB: "902", alpha: "903", beta: "904", review: "905",
+    ...Object.fromEntries(topics.map(({ alias }, i) => [alias, String(750000 + i)])) };
+  const save = (rebound = false) => {
+    const opsChannels = { opsB: { operatorGroup: "other" }, ...(!rebound && { opsA: { operatorGroup: "operators" } }) };
+    f.write(f.instancePath, { ...f.instance, workflowConfigs: [f.workflowPath, betaPath],
+      approverGroups: { ...f.instance.approverGroups, other: { discordUserIds: ["402"], githubUserIds: ["402"] } },
+      discord: { ...f.instance.discord, channelIds, opsChannels } });
+    f.write(betaPath, { ...f.workflow, repository: "owner/beta", approval: { ...f.workflow.approval, approverGroup: "other" },
+      discordChannels: [{ alias: "beta", role: "primary" }, ...(rebound ? [{ alias: "opsA", role: "topic" }] : [])] });
+  };
+  f.write(f.workflowPath, { ...f.workflow, repository: "owner/alpha",
+    discordChannels: [{ alias: "alpha", role: "primary" }, { alias: "review", role: "topic" }, ...topics] });
+  mkdirSync(join(f.dir, "workflows"));
+  for (const name of ["bad.json", "closed.json", "synthetic-credential-904.json"]) f.write(join(f.dir, "workflows", name), {});
+  save();
+  assert.ok((await f.policy.reload()).ok);
+  return { ...f, rebindOps: () => save(true) };
+}
+
+test("reload scopes aliases and ignored filenames using live repo and ops group permissions", async context => {
+  const f = await reloadFixture(context);
+  const local = await f.controlPlane.command("reload", "", { channelId: "903", userId: owner });
+  assert.match(local, /显式 workflowConfigs/);
+  assert.match(local, /primary alpha、topic review/);
+  assert.match(local, /3 个.*未加载/);
+  assert.doesNotMatch(local.replace(f.policy.current().loadedAt, ""), /beta|opsA|opsB|\.json|90[1-5]/);
+  assert.ok(f.policy.canReadRepoInChannel(operator, "901", "owner/beta"));
+  assert.equal(f.policy.isAuthorizedInChannel(operator, "902"), false);
+  const global = await f.controlPlane.command("reload", "", { channelId: "901", userId: operator });
+  assert.match(global, /显式 workflowConfigs/);
+  assert.match(global, /bad\.json、closed\.json、\[REDACTED\]-\[REDACTED\]\.json/);
+  assert.doesNotMatch(global.replace(f.policy.current().loadedAt, ""), /synthetic|90[1-5]|\/|opsB/);
+  assert.match(global, /ops opsA、primary alpha、primary beta、topic review/);
+});
+
+test("reload keeps discovery and ignored file count ahead of a long binding preview", async context => {
+  const f = await reloadFixture(context, 85);
+  const reply = await f.controlPlane.command("reload", "", { channelId: "903", userId: owner });
+  assert.ok(reply.length <= 2000);
+  assert.match(reply, /显式 workflowConfigs\n.*3 个.*未加载/);
+  assert.match(reply, /primary alpha.*topic team-design-review-topic-0.*…$/);
+});
+
+for (const slash of [true, false]) for (const rebound of [true, false]) {
+  test(`concurrent ${slash ? "/reload" : "!reload"} withholds stale details after ${rebound ? "a rebind" : "another snapshot"}`, async context => {
+    const f = await reloadFixture(context);
+    const before = f.policy.current();
+    for (const [channel, user] of [["901", operator], ["902", "402"]]) {
+      if (slash) f.interaction(channel, "reload", undefined, false, user);
+      else f.message("!reload", { channel, user });
+    }
+    // Slash defers first. Let the first serialized read complete, then change the files before the second read.
+    if (slash) await Promise.resolve();
+    await Promise.resolve();
+    assert.notEqual(f.policy.current(), before);
+    assert.equal(f.policy.resolveChannelBinding("901")?.kind, "ops");
+    if (rebound) f.rebindOps();
+    else rmSync(join(f.dir, "workflows", "closed.json"));
+    await f.wait();
+    assert.deepEqual(f.errors, []);
+    if (rebound) assert.equal(f.policy.resolveRepoForChannel("901")?.repository, "owner/beta");
+    else assert.deepEqual(f.policy.current().ignoredInstanceWorkflowFiles, ["bad.json", "synthetic-credential-904.json"]);
+    assert.equal(f.policy.isAuthorizedInChannel(operator, "901"), !rebound);
+    assert.ok(f.deliveries.some(item => item.channel === "902" && item.content.includes("bad.json")));
+    const stale = f.deliveries.filter(item => item.channel === "901");
+    for (const item of stale) {
+      assert.equal(item.policy, f.policy.current());
+      assert.doesNotMatch(item.content, /opsA|opsB|alpha|beta|review|\.json/);
+    }
+    assert.equal(stale.length, slash || !rebound ? 1 : 0);
+    if (slash && rebound) assert.equal(stale[0].content, "频道归属或权限已变更，请重新查询。");
+    if (!rebound) assert.match(stale[0].content, /^已重载配置/);
+  });
 }
 
 test("Discord admits only bound-channel authorized chatter and honors explicit inputs", async context => {
@@ -157,7 +244,40 @@ test("a slash reload reports the new policy even if the invoking channel changed
   await f.wait();
   assert.equal(f.policy.resolvePrimaryChannelForRepo("owner/rebound")?.channelId, repoChannel);
   assert.match(f.answers[0], /^已重载配置/);
+  assert.match(f.answers[0], /频道归属或权限已变更/);
+  assert.doesNotMatch(f.answers[0], /project|rebound|\.json/);
   assert.deepEqual(f.errors, []);
+});
+
+for (const slash of [true, false]) test(`${slash ? "/reload" : "!reload"} reports a removed binding once and ignores later messages and slash commands`, async context => {
+  const f = await fixture(context);
+  f.unbind();
+  if (slash) f.interaction(repoChannel, "reload");
+  else f.message("!reload");
+  await f.wait();
+  assert.equal(f.policy.resolveChannelBinding(repoChannel), undefined);
+  assert.equal(f.answers[0], `已重载配置（${f.policy.current().loadedAt}）：仓库 1 个，工作流 1 个。\n显式 workflowConfigs\n当前频道已不再绑定。`);
+  f.message("!reload");
+  f.interaction(repoChannel, "reload");
+  await f.wait();
+  assert.equal(f.answers.length, 1);
+  assert.deepEqual(f.errors, []);
+});
+
+for (const slash of [true, false]) test(`${slash ? "/reload" : "!reload"} withholds details after revocation within the same repo`, async context => {
+  const f = await fixture(context);
+  f.write(f.workflowPath, { ...f.workflow, discordChannel: "project", approval: { ...f.workflow.approval, approverGroup: "operators" } });
+  if (slash) f.interaction(repoChannel, "reload");
+  else f.message("!reload");
+  await f.wait();
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.policy.resolveRepoForChannel(repoChannel)?.repository, "owner/project");
+  assert.equal(f.policy.isAuthorizedInChannel(owner, repoChannel), false);
+  assert.equal(f.answers.length, slash ? 1 : 0);
+  if (slash) {
+    assert.equal(f.answers[0], "频道归属或权限已变更，请重新查询。");
+    assert.doesNotMatch(f.answers[0], /project|\.json/);
+  }
 });
 
 test("Discord routes the /buckets query and /close mode", async context => {

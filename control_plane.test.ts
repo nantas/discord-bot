@@ -27,7 +27,9 @@ const repo = { repository: "owner/project", repoRoot: "/example/project", baseBr
 const repoA = { ...repo, approverGroup: "repo-a", registryId: "repo-a" };
 const repoB = { ...repo, repository: "owner/other", channelId: repoBActor.channelId, approverGroup: "repo-b", registryId: "repo-b" };
 
-function fixture(context: TestContext) {
+const reloadAliases = new Map([["900", "main"], ["901", "operations"], ["902", "other"], ["903", "review"]]);
+
+function fixture(context: TestContext, aliases = new Map<string, string>()) {
   const stateDir = mkdtempSync(join(tmpdir(), "control-plane-"));
   context.after(() => rmSync(stateDir, { recursive: true, force: true }));
   let clock = Date.parse("2026-01-01T00:00:00Z");
@@ -37,7 +39,9 @@ function fixture(context: TestContext) {
   const state = { reloads: 0, approverGroup: "ops", allowCrossRepoRead: false, primaryBound: true, topicRepo: repo.repository as string | null,
     repos: new Map([[repo.repository, repo as (typeof repo | typeof self)]]) };
   const current = () => ({ loadedAt: "2026-01-01T00:00:00.000Z", registryPath, repos: state.repos, excludedAuthors: ["self-bot"],
-    trustedRoots: [stateDir], discord: { channelIds: { main: "900" } }, selfDeploy: { repoPath: "/example/bot", operatorGroup: "ops" }, knownSecrets: [secret],
+    workflowDiscoveryMode: "directory", ignoredInstanceWorkflowFiles: [],
+    workflows: [], legacyWorkflows: new Map(),
+    trustedRoots: [stateDir], discord: { channelIds: new Map([...aliases].map(([id, alias]) => [alias, id])) }, selfDeploy: { repoPath: "/example/bot", operatorGroup: "ops" }, knownSecrets: [secret],
     channels: new Map(["900", "901", "902", "903"].flatMap(id => {
       const binding = resolveChannelBinding(id);
       return binding ? [[id, binding] as const] : [];
@@ -49,14 +53,15 @@ function fixture(context: TestContext) {
     return !!membership && (!group || group === membership);
   };
   const resolveChannelBinding = (channelId: string): ChannelBindingPolicy | undefined => {
-    const common = { channelId, alias: channelId, triggerMode: "all_authorized" as const, dailyCutoffHourLocal: 4 };
+    const common = { channelId, alias: aliases.get(channelId) ?? channelId, triggerMode: "all_authorized" as const, dailyCutoffHourLocal: 4 };
     if (channelId === "901" || (channelId === "903" && state.topicRepo === null)) return { ...common, kind: "ops", operatorGroup: "ops" };
     if (!["900", "902", "903"].includes(channelId) || (channelId === "900" && !state.primaryBound)) return undefined;
     const repository = channelId === "902" ? repoB.repository : channelId === "903" ? state.topicRepo! : repo.repository;
     return { ...common, kind: "repo", repo: repository, role: channelId === "903" ? "topic" : "primary", allowCrossRepoRead: state.allowCrossRepoRead,
       approverGroup: state.repos.get(repository)?.approverGroup ?? "none" };
   };
-  const policy = { current, isDiscordApprover, isGithubApprover: (userId: string) => userId === "7",
+  let published: ReturnType<typeof current> | undefined;
+  const policy = { current: () => published ?? current(), isDiscordApprover, isGithubApprover: (userId: string) => userId === "7",
     resolveChannelBinding, resolvePrimaryChannelForRepo: (repository: string) => resolveChannelBinding(state.repos.get(repository)?.channelId ?? ""),
     isAuthorizedInChannel: (userId: string, channelId: string) => (userId === approver && !!resolveChannelBinding(channelId))
       || (userId === repoAActor.userId && [repoAActor.channelId, "903"].includes(channelId)) || (userId === repoBActor.userId && channelId === repoBActor.channelId),
@@ -69,7 +74,11 @@ function fixture(context: TestContext) {
       const binding = resolveChannelBinding(channelId);
       return binding?.kind === "repo" && binding.repo === target && isDiscordApprover(userId, binding.approverGroup);
     },
-    reload: async () => { state.reloads++; return { ok: true, reloadedAt: "2026-01-02T00:00:00.000Z", policy: current() }; },
+    reload: async () => {
+      state.reloads++;
+      published = { ...current(), loadedAt: "2026-01-02T00:00:00.000Z" };
+      return { ok: true, reloadedAt: published.loadedAt, policy: published };
+    },
     knownSecrets: () => [secret] } as unknown as PolicyProvider;
   const faults = { discord: false, deployAck: false, expireDeployGate: false, workerOutcome: "sent" as "sent" | "failed" | "not_found" | "ignored_terminal", stepPending: false };
   const calls = { executor: [] as string[], edits: [] as { channelId: string; messageId: string; message: RenderedV2Message }[],
@@ -200,7 +209,7 @@ function controls(message: RenderedV2Message) {
 const message = (text: string, userId = approver) => ({ channelId: "900", userId, messageId: "m1", text, bot: false });
 
 test("operator commands are deterministic redacted tables, and every command needs an approver", async context => {
-  const f = fixture(context);
+  const f = fixture(context, reloadAliases);
   for (const name of ["status", "works", "gates", "frictions", "reload", "repos", "buckets", "close", "start", "send", "stop", "gate", "deploy", "bogus"]) {
     assert.equal(await f.plane.command(name, "", outsiderActor), "该账号无权执行控制面命令。", name);
   }
@@ -210,7 +219,8 @@ test("operator commands are deterministic redacted tables, and every command nee
   assert.equal(await f.plane.command("works", "", actor), "• `w_abc123` [owner/project] 运行中 · Fix login [REDACTED]");
   assert.equal(await f.plane.command("gates", "", actor), "没有待确认事项。");
   assert.equal(await f.plane.command("frictions", "", actor), "没有记录到摩擦。");
-  assert.equal(await f.plane.command("reload", "", actor), "已重载配置（2026-01-02T00:00:00.000Z）：仓库 1 个。");
+  assert.equal(await f.plane.command("reload", "", actor),
+    "已重载配置（2026-01-02T00:00:00.000Z）：仓库 1 个，工作流 0 个。\n目录自动发现\n已绑定频道：primary main、topic review");
   assert.equal(f.reloads(), 1);
   assert.equal(await f.plane.command("deploy", "", actor), "请使用 `/deploy` 斜杠命令预检并确认部署。");
   assert.match(await f.plane.command("bogus", "", actor), /^未知命令。可用：`\/status`/);
