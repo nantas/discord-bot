@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { ConfigAdmin, ConfigError, type ConfigAdminAction } from "./config_admin.ts";
 import { ControlStore } from "./control_store.ts";
@@ -370,6 +370,86 @@ test("review: stage fields must fit the routing modal and contain no control cha
   assert.equal(f.admin.routing(updated.id!, operator).stageField, stageField);
   await f.admin.confirm(updated.id!, operator);
   assert.equal(f.policy.current().workflows[0].stageSource?.field, stageField);
+});
+
+test("review: onboard resolves omitted path from the registry and keeps every trust guard", async t => {
+  const f = await fixture(t);
+  const disabled = join(f.root, "trusted", "c");
+  mkdirSync(disabled, { recursive: true });
+  f.state.installed = true;
+  const gitC = (...args: string[]) => execFileSync("git", ["-C", disabled, ...args]);
+  gitC("init", "-q");
+  gitC("remote", "add", "origin", "git@github.com:o/c.git");
+  writeFileSync(f.registryPath, JSON.stringify({ repos: {
+    b: { path: f.added },
+    c: { path: disabled, bot: false },
+    gone: { path: join(f.root, "untrusted-x") },
+  } }));
+  // Enabled entry without path succeeds.
+  const view = await f.apply({ kind: "repo_onboard", id: "b", primaryChannelId: "30", approverGroup: "team" });
+  assert.match(view.detail, /接入 o\/b/);
+  assert.equal(JSON.parse(readFileSync(f.registryPath, "utf8")).repos.b.path, realpathSync.native(f.added));
+  // Disabled entry without path re-enables it.
+  const reenabled = await f.apply({ kind: "repo_onboard", id: "c", primaryChannelId: "31", approverGroup: "team" });
+  assert.match(reenabled.detail, /接入 o\/c/);
+  const stored = JSON.parse(readFileSync(f.registryPath, "utf8")).repos;
+  assert.equal(stored.c.bot, undefined);
+  assert.equal(stored.c.path, realpathSync.native(disabled));
+  // Unknown id without path rejects with a clear error.
+  await assert.rejects(f.admin.preview({ kind: "repo_onboard", id: "unknown-id", primaryChannelId: "32", approverGroup: "team" }, operator),
+    /注册表中没有此 ID，请提供受信仓库绝对路径/);
+  // Registered path outside trusted roots still rejects.
+  const outside = join(f.root, "outside");
+  mkdirSync(outside);
+  execFileSync("git", ["-C", outside, "init", "-q"]);
+  execFileSync("git", ["-C", outside, "remote", "add", "origin", "git@github.com:o/outside.git"]);
+  writeFileSync(f.registryPath, JSON.stringify({ repos: { b: { path: outside } } }));
+  await assert.rejects(f.admin.preview({ kind: "repo_onboard", id: "b", primaryChannelId: "33", approverGroup: "team" }, operator), /trustedRoots|受信/);
+  // Conflicting registered id with explicit path still rejects.
+  const other = join(f.root, "trusted", "d");
+  const yetAnother = join(f.root, "trusted", "e");
+  for (const dir of [other, yetAnother]) {
+    mkdirSync(dir, { recursive: true });
+    const run = (...args: string[]) => execFileSync("git", ["-C", dir, ...args]);
+    run("init", "-q");
+    run("remote", "add", "origin", `git@github.com:o/${basename(dir)}.git`);
+  }
+  writeFileSync(f.registryPath, JSON.stringify({ repos: { conflict: { path: other } } }));
+  await assert.rejects(f.admin.preview({ kind: "repo_onboard", id: "conflict", path: yetAnother, primaryChannelId: "33", approverGroup: "team" }, operator),
+    /注册表 ID 已被其他目录占用/);
+  // TOCTOU: registry drift between preview and confirm rejects.
+  const toc = join(f.root, "trusted", "toc");
+  mkdirSync(toc, { recursive: true });
+  const tocGit = (...args: string[]) => execFileSync("git", ["-C", toc, ...args]);
+  tocGit("init", "-q");
+  tocGit("remote", "add", "origin", "git@github.com:o/toc.git");
+  writeFileSync(f.registryPath, JSON.stringify({ repos: { toc: { path: toc } } }));
+  const pending = await f.admin.preview({ kind: "repo_onboard", id: "toc", primaryChannelId: "34", approverGroup: "team" }, operator);
+  writeFileSync(f.registryPath, JSON.stringify({ repos: { toc: { path: toc }, extra: { path: f.added } } }));
+  await assert.rejects(f.admin.confirm(pending.id!, operator), /过期/);
+  // bind-repo missing-workflow error points to /repo onboard: topic-bind an unbound channel (21) to the
+  // registered-but-never-onboarded "gone" entry ("untrusted-x" path never onboarded) to hit the guard.
+  writeFileSync(f.registryPath, JSON.stringify({ repos: { gone: { path: join(f.root, "untrusted-x") } } }));
+  const refresh = await f.policy.reload("managed").catch(() => undefined);
+  assert.ok(refresh?.ok);
+  await assert.rejects(f.admin.preview({ kind: "channel_bind_repo", channelId: "21", repo: "o/gone", role: "topic" }, operator), /\/repo onboard/);
+});
+
+test("review: registry-derived paths and symlink targets cannot contain secrets", async t => {
+  for (const symlink of [false, true]) {
+    const f = await fixture(t);
+    const sensitive = join(f.root, "trusted", settingsSentinel);
+    renameSync(f.added, sensitive);
+    const path = symlink ? join(f.root, "trusted", "benign-link") : sensitive;
+    if (symlink) symlinkSync(sensitive, path);
+    writeFileSync(f.registryPath, JSON.stringify({ repos: { b: { path } } }));
+    const before = readFileSync(f.registryPath, "utf8");
+    await assert.rejects(f.admin.preview({ kind: "repo_onboard", id: "b", primaryChannelId: "30", approverGroup: "team" }, operator), /敏感/);
+    assert.deepEqual(f.state.checks, []);
+    assert.equal(readFileSync(f.registryPath, "utf8"), before);
+    assert.equal(existsSync(f.channelPath), false);
+    assert.equal(existsSync(join(f.workflows, "b.json")), false);
+  }
 });
 
 test("review: an unavailable registry directory gives a safe conflict instead of a raw filesystem error", async t => {

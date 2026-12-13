@@ -29,8 +29,7 @@ export const slashCommands = [
   ] },
   { name: "repo", description: "查看仓库、接入或调整工作流", options: [
     sub("list", "查看仓库和工作流", [choice("scope", "范围", ["all", "workflow", "registry"])]),
-    sub("onboard", "接入 GitHub 仓库", [textOption("id", "注册表 ID", true), textOption("path", "受信仓库绝对路径", true),
-      { ...channel, name: "primary_channel" }, group, branch, textOption("github_app", "已登记的 GitHub App", false, true), route]),
+    sub("onboard", "接入 GitHub 仓库", [id, { ...channel, name: "primary_channel" }, group, textOption("path", "受信仓库绝对路径（id 已在注册表时可省略）", false), branch, textOption("github_app", "已登记的 GitHub App", false, true), route]),
     sub("config", "查看或修改 v2 工作流", [repo, branch, { ...group, required: false }, route, textOption("issue_stage_field", "Issue 阶段字段")]),
     sub("toggle", "启停注册表发现", [id, { type: Option.Boolean, name: "enabled", description: "启用发现", required: true }]),
     sub("remove", "移除注册表条目", [id]),

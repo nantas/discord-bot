@@ -18,7 +18,7 @@ type ChannelAction = { channelId: string } & (
   | { kind: "channel_unbind" });
 export type RoutingFields = { defaultRoute: string; issue: string; pullRequest: string; stageField: string };
 export type ConfigAdminAction = ChannelAction
-  | { kind: "repo_onboard"; id: string; path: string; primaryChannelId: string; approverGroup: string;
+  | { kind: "repo_onboard"; id: string; path?: string; primaryChannelId: string; approverGroup: string;
       baseBranch?: string; githubApp?: string; defaultRoute?: WorkflowV2Route }
   | { kind: "repo_config"; repo: string; baseBranch?: string; approverGroup?: string; defaultRoute?: WorkflowV2Route;
       issueStageField?: string; issue?: WorkflowV2["routing"]["issue"]; pullRequest?: WorkflowV2["routing"]["pullRequest"] }
@@ -48,6 +48,38 @@ const read = (path: string) => readOptionalLayerFile(path, "受管配置");
 export function isConfigOperator(policy: PolicyProvider, userId: string) {
   const group = policy.current().selfDeploy?.operatorGroup;
   return !!group && policy.isDiscordApprover(userId, group);
+}
+
+function assertPathNotSensitive(path: string, secrets: readonly string[]) {
+  const text = path.split("/").join(" ");
+  if (redactOutbound(text, secrets) !== text) reject("参数含敏感信息，请移除后重试。");
+}
+
+function isOnboardRegistryId(id: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(id) && !/^settings/i.test(id);
+}
+
+/** Pure-FS registry id lookup for autocomplete; never invokes git. */
+export function listRegistryIds(snapshot: ControlPolicy, options?: { excludeActiveWorkflows?: boolean }): string[] {
+  try {
+    const text = readOptionalLayerFile(snapshot.registryPath, "注册表");
+    if (!text) return [];
+    const registry = parseRegistryText(text);
+    if (!options?.excludeActiveWorkflows) return Object.keys(registry.repos);
+    const activeIds = new Set<string>();
+    const activeRoots = new Set<string>();
+    for (const repo of snapshot.repos.values()) {
+      if (repo.channelId === null) continue;
+      if (repo.registryId !== null) activeIds.add(repo.registryId);
+      activeRoots.add(repo.repoRoot);
+    }
+    return Object.entries(registry.repos).filter(([id, entry]) => {
+      if (!isOnboardRegistryId(id) || activeIds.has(id)) return false;
+      let canonical: string | undefined;
+      try { canonical = realpathSync.native(entry.path); } catch { /* Missing paths remain candidates. */ }
+      return canonical === undefined || !activeRoots.has(canonical);
+    }).map(([id]) => id);
+  } catch { return []; }
 }
 
 /** Resolve disabled entries too. Both native and compatibility commands must respect active work. */
@@ -150,7 +182,7 @@ function changeChannel(action: ChannelAction, layer: ChannelsOverride, policy: C
     return;
   }
   const target = policy.repos.get(action.repo);
-  if (!target?.channelId) reject("目标仓库没有生效的工作流，请先接入。");
+  if (!target?.channelId) reject("目标仓库没有生效的工作流，请先使用 /repo onboard 接入。");
   const bindings = layer.repoChannels ??= {};
   const prior = policy.channels.get(target.channelId);
   if (action.role === "primary" && prior?.kind === "repo" && prior.channelId !== id) {
@@ -243,7 +275,8 @@ export class ConfigAdmin {
     for (const [field, value] of Object.entries(action)) {
       if (value === undefined) continue;
       // A repository path is an expected input. Check its segments without treating the absolute path itself as a secret.
-      const text = field === "path" ? String(value).split("/").join(" ") : typeof value === "string" ? value : JSON.stringify(value);
+      if (field === "path") { assertPathNotSensitive(String(value), policy.knownSecrets()); continue; }
+      const text = typeof value === "string" ? value : JSON.stringify(value);
       if (redactOutbound(text, policy.knownSecrets()) !== text) reject("参数含敏感信息，请移除后重试。");
     }
     const staged = await this.stage(action, snapshot);
@@ -340,12 +373,16 @@ export class ConfigAdmin {
       const entry = registry.repos[id];
       title = `注册表 ${id}`;
       if (action.kind === "repo_onboard") {
-        if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(id) || /^settings/i.test(id)) reject("请选择安全的仓库短名。");
+        if (!isOnboardRegistryId(id)) reject("请选择安全的仓库短名。");
         validateFields(action.approverGroup, action.baseBranch);
-        if (!isRegistryPath(action.path)) reject("请指定受信根目录内的绝对路径。");
+        const rawPath = action.path ?? entry?.path;
+        if (!rawPath) reject("注册表中没有此 ID，请提供受信仓库绝对路径。");
+        assertPathNotSensitive(rawPath, policy.knownSecrets());
+        if (!isRegistryPath(rawPath)) reject("请指定受信根目录内的绝对路径。");
         let repoRoot: string;
-        try { repoRoot = trustedPath(action.path, snapshot.trustedRoots, "repoRoot"); }
+        try { repoRoot = trustedPath(rawPath, snapshot.trustedRoots, "repoRoot"); }
         catch { return reject("路径必须位于 trustedRoots 内且可用。"); }
+        assertPathNotSensitive(repoRoot, policy.knownSecrets());
         const repo = readRepositoryIdentity(repoRoot);
         if (!repo) reject("路径必须是带 GitHub origin 的 Git 仓库根目录。");
         if (snapshot.repos.get(repo)?.channelId) reject("仓库已有工作流，请使用 /repo config。");
