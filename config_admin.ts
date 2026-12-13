@@ -18,7 +18,7 @@ type ChannelAction = { channelId: string } & (
   | { kind: "channel_unbind" });
 export type RoutingFields = { defaultRoute: string; issue: string; pullRequest: string; stageField: string };
 export type ConfigAdminAction = ChannelAction
-  | { kind: "repo_onboard"; id: string; path: string; primaryChannelId: string; approverGroup: string;
+  | { kind: "repo_onboard"; id: string; path?: string; primaryChannelId: string; approverGroup: string;
       baseBranch?: string; githubApp?: string; defaultRoute?: WorkflowV2Route }
   | { kind: "repo_config"; repo: string; baseBranch?: string; approverGroup?: string; defaultRoute?: WorkflowV2Route;
       issueStageField?: string; issue?: WorkflowV2["routing"]["issue"]; pullRequest?: WorkflowV2["routing"]["pullRequest"] }
@@ -48,6 +48,29 @@ const read = (path: string) => readOptionalLayerFile(path, "受管配置");
 export function isConfigOperator(policy: PolicyProvider, userId: string) {
   const group = policy.current().selfDeploy?.operatorGroup;
   return !!group && policy.isDiscordApprover(userId, group);
+}
+
+/** Pure-FS registry id lookup for autocomplete: no git subprocesses, safe on absent or unreadable files. */
+export function listRegistryIds(snapshot: ControlPolicy, options?: { excludeActiveWorkflows?: boolean }): string[] {
+  let text: string | undefined;
+  try { text = readOptionalLayerFile(snapshot.registryPath, "注册表"); } catch { return []; }
+  if (!text) return [];
+  let ids: string[];
+  try { ids = Object.keys(parseRegistryText(text).repos); } catch { return []; }
+  if (!options?.excludeActiveWorkflows) return ids;
+  const activeRoots = new Set<string>();
+  for (const repo of snapshot.repos.values()) {
+    if (repo.channelId === null) continue;
+    if (repo.registryId !== null) activeRoots.add(repo.registryId);
+    if (repo.repoRoot) activeRoots.add(repo.repoRoot);
+  }
+  return ids.filter(id => {
+    const registry = (() => { try { return parseRegistryText(text!); } catch { return undefined; } })();
+    const entryPath = registry?.repos[id]?.path;
+    let canonical: string | undefined;
+    if (entryPath !== undefined) { try { canonical = realpathSync.native(entryPath); } catch { canonical = undefined; } }
+    return !activeRoots.has(id) && (canonical === undefined || !activeRoots.has(canonical));
+  });
 }
 
 /** Resolve disabled entries too. Both native and compatibility commands must respect active work. */
@@ -150,7 +173,7 @@ function changeChannel(action: ChannelAction, layer: ChannelsOverride, policy: C
     return;
   }
   const target = policy.repos.get(action.repo);
-  if (!target?.channelId) reject("目标仓库没有生效的工作流，请先接入。");
+  if (!target?.channelId) reject("目标仓库没有生效的工作流，请先使用 /repo onboard 接入。");
   const bindings = layer.repoChannels ??= {};
   const prior = policy.channels.get(target.channelId);
   if (action.role === "primary" && prior?.kind === "repo" && prior.channelId !== id) {
@@ -342,9 +365,11 @@ export class ConfigAdmin {
       if (action.kind === "repo_onboard") {
         if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(id) || /^settings/i.test(id)) reject("请选择安全的仓库短名。");
         validateFields(action.approverGroup, action.baseBranch);
-        if (!isRegistryPath(action.path)) reject("请指定受信根目录内的绝对路径。");
+        const rawPath = action.path ?? entry?.path;
+        if (!rawPath) reject("注册表中没有此 ID，请提供受信仓库绝对路径。");
+        if (!isRegistryPath(rawPath)) reject("请指定受信根目录内的绝对路径。");
         let repoRoot: string;
-        try { repoRoot = trustedPath(action.path, snapshot.trustedRoots, "repoRoot"); }
+        try { repoRoot = trustedPath(rawPath, snapshot.trustedRoots, "repoRoot"); }
         catch { return reject("路径必须位于 trustedRoots 内且可用。"); }
         const repo = readRepositoryIdentity(repoRoot);
         if (!repo) reject("路径必须是带 GitHub origin 的 Git 仓库根目录。");

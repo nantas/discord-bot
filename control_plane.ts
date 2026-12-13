@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { defineTool, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
-import { ConfigAdmin, ConfigError, isConfigOperator, registryTarget, type ConfigAdminAction, type ConfigAdminDeps } from "./config_admin.ts";
+import { ConfigAdmin, ConfigError, isConfigOperator, listRegistryIds, registryTarget, type ConfigAdminAction, type ConfigAdminDeps } from "./config_admin.ts";
 import { isTerminalWorkStatus, unsettledWorkStatuses, type BucketTurnRecord, type ChannelBucketRecord, type ControlStore, type GateDecision, type GateOption, type GateRecord, type WorkRecord } from "./control_store.ts";
 import { worktreeBranch, type CloseWorkDisposition, type GateOpenedEvent, type HerdrExecutor, type WorkUpdateEvent } from "./herdr_executor.ts";
 import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
@@ -8,7 +8,7 @@ import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
 import { clip, messageLimit, renderGitHubEvent, renderGitHubEventCard, type GitHubEvent } from "./github_templates.ts";
 import { computeBucketDate, readHandoffPayload, type ConversationPort } from "./conversation_memory.ts";
 import { readRepoAtRef } from "./repo_context.ts";
-import { defaultRegistryPath, discoverRegistryRepos, parseRegistryText, removeRegistryRepo, setRegistryRepoBotEnabled, upsertRegistryRepo } from "./repo_registry.ts";
+import { defaultRegistryPath, discoverRegistryRepos, removeRegistryRepo, setRegistryRepoBotEnabled, upsertRegistryRepo } from "./repo_registry.ts";
 import type { ChannelBindingPolicy, ControlPolicy, PolicyProvider } from "./policy_provider.ts";
 import { renderConfigPreviewCard, renderConfigReceiptCard, renderRepoRoutingModal, renderChannelListCard, renderRepoCatalogCard,
   decodeCustomId, encodeCustomId, listPageSize, renderBucketsListCard, renderDetailCard, renderFrictionsListCard,
@@ -193,7 +193,7 @@ function configAction({ name, subcommand, options }: Extract<ControlInteraction,
   if (subcommand === "config") return { kind: "repo_config", repo: required("repo").toLowerCase(), baseBranch, defaultRoute,
     approverGroup: optional("approver_group"), issueStageField: optional("issue_stage_field", false) };
   const id = required("id");
-  if (subcommand === "onboard") return { kind: "repo_onboard", id, path: required("path"), primaryChannelId: required("primary_channel"),
+  if (subcommand === "onboard") return { kind: "repo_onboard", id, path: optional("path"), primaryChannelId: required("primary_channel"),
     approverGroup: required("approver_group"), githubApp: optional("github_app"), baseBranch, defaultRoute };
   if (subcommand === "remove") return { kind: "repo_remove", id };
   if (subcommand === "toggle" && typeof options.enabled === "boolean") return { kind: "repo_toggle", id, enabled: options.enabled };
@@ -760,10 +760,8 @@ export class ControlPlane {
     } else if (operator && (focusedName === "operator_group" || focusedName === "approver_group")) values = [...current.approverGroups.keys()];
     else if (operator && focusedName === "github_app") values = [...current.github.keys()];
     else if (operator && focusedName === "id") {
-      try {
-        const text = readOptionalLayerFile(current.registryPath, "注册表");
-        if (text) values = Object.keys(parseRegistryText(text).repos);
-      } catch { return []; }
+      try { values = listRegistryIds(current, { excludeActiveWorkflows: input.subcommand === "onboard" }); }
+      catch { return []; }
     }
     return values.filter(value => value.length <= 100 && value.trim() && value.toLowerCase().includes(focusedValue.toLowerCase())
       && redactOutbound(value, this.secrets()) === value).slice(0, 25).map(value => ({ name: value, value }));

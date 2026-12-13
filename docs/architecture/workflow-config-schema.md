@@ -71,7 +71,7 @@
 | `/channel bind-repo`、`/channel bind-ops` | 为已接入的仓库绑定主频道或话题频道，或指定已登记的运维组。更换主频道会在同一次确认中把原主频道降为话题频道。跨仓或转运维前须结清租约，同日换绑后的新桶使用 `_r2` 等后缀。 |
 | `/channel update`、`/channel unbind` | 更新触发方式、0 至 23 的切桶小时、跨仓读开关，或解绑。解绑前须结清租约，唯一主频道须先迁移或由宿主机移除工作流。 |
 | `/repo list` | 合并查看仓库、工作流和注册表，可用 `all`、`workflow`、`registry` 筛选。旧命令 `/repos` 和 `!repos` 继续管理注册表，空参数等同 `list`。 |
-| `/repo onboard` | 核对受信 Git 根、GitHub origin、审批组、分支和已登记 App 的安装与读取权限，默认分支为 `main`，默认采用执行 App。启用注册表条目，创建 `workflows/<id>.json` 和主频道绑定。 |
+| `/repo onboard` | 核对受信 Git 根、GitHub origin、审批组、分支和已登记 App 的安装与读取权限，默认分支为 `main`，默认采用执行 App。启用注册表条目，创建 `workflows/<id>.json` 和主频道绑定。`id` 自动补全未接入的注册表条目；当 `id` 已登记在 `repo_registry.json` 时 `path` 可省略，仅为未登记的仓库必填。 |
 | `/repo config` | 仅给仓库名时查看 v2 工作流。可变更基准分支、审批组、默认路由和 Issue 阶段字段。用「编辑高级路由」提交 Issue 和 PR 的 JSON 映射，值仅限 `notice` 或 `agent`，提交后重新预览。目录发现下修改内置工作流会创建实例覆盖。 |
 | `/repo toggle`、`/repo remove` | 启停注册表发现或移除条目。开关不影响显式工作流，存在工作流或未结租约时禁止移除。 |
 

@@ -657,6 +657,25 @@ test("Discord follows text and slash reloads and keeps the last valid binding af
   assert.deepEqual(f.errors, []);
 });
 
+test("review: /repo onboard autocompletes id and orders optional path after required options", () => {
+  const repoCommand = slashCommands.find(command => command.name === "repo");
+  assert.ok(repoCommand);
+  const onboard = repoCommand.options?.find(sub => (sub as { name: string }).name === "onboard") as {
+    options: { name: string; required?: boolean; autocomplete?: boolean }[];
+  };
+  const options = onboard.options;
+  assert.equal(options[0].name, "id");
+  assert.equal(options[0].required, true);
+  assert.equal(options[0].autocomplete, true);
+  const path = options.find(option => option.name === "path");
+  assert.ok(path);
+  assert.equal(path.required, false);
+  const firstOptional = options.findIndex(option => !option.required);
+  assert.ok(firstOptional > 0);
+  assert.ok(options.slice(0, firstOptional).every(option => option.required === true), "required options must precede optional ones");
+  assert.ok(options.slice(firstOptional).every(option => !option.required), "optional options must not precede required ones");
+});
+
 test("native configuration options preserve Discord channels, zero, false and modal text", async context => {
   const registered = Object.fromEntries(slashCommands.map(command => [command.name, command.options])) as Record<string, { name: string; type: number; options: Record<string, unknown>[] }[]>;
   for (const [name, subs] of [["channel", ["list", "bind-repo", "bind-ops", "update", "unbind"]], ["repo", ["list", "onboard", "config", "toggle", "remove"]]] as const) {

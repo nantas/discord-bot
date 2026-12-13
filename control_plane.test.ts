@@ -427,6 +427,41 @@ test("native config reads filter cross-group channels, registry and suggestions,
   assert.equal(f.reloads(), 0);
 });
 
+test("review: onboard id autocomplete lists un-onboarded registry entries without paths", async context => {
+  const f = fixture(context);
+  f.state.repos.set(repoA.repository, repoA);
+  f.state.repos.set(repoB.repository, repoB);
+  const active = { ...repoA, registryId: "active-id" };
+  f.state.repos.set("owner/active", active);
+  const canonical = join(dirname(f.registryPath), "canonical-checkout");
+  mkdirSync(canonical, { recursive: true });
+  const canonicalRepo = { ...repoA, repository: "owner/canonical", registryId: null, repoRoot: realpathSync.native(canonical) };
+  f.state.repos.set("owner/canonical", canonicalRepo);
+  writeFileSync(f.registryPath, JSON.stringify({ repos: {
+    "active-id": { path: join(dirname(f.registryPath), "missing-active") },
+    fresh: { path: join(dirname(f.registryPath), "missing-fresh") },
+    disabled: { path: join(dirname(f.registryPath), "missing-disabled"), bot: false },
+    canonical: { path: canonical },
+  } }));
+  const ask = (name: "channel" | "repo", subcommand: string) => f.plane.autocomplete({ ...actor, stillCurrent: () => true, kind: "autocomplete",
+    name, subcommand, focusedName: "id", focusedValue: "" });
+  const onboard = ask("repo", "onboard");
+  assert.deepEqual(onboard.map(v => v.value).sort(), ["disabled", "fresh"]);
+  assert.ok(!JSON.stringify(onboard).includes(dirname(f.registryPath)), "autocomplete must never expose paths");
+  // toggle and remove list all registry ids.
+  for (const subcommand of ["toggle", "remove"]) {
+    assert.deepEqual(ask("repo", subcommand).map(v => v.value).sort(), ["active-id", "canonical", "disabled", "fresh"].sort());
+  }
+  // Non-operators get nothing.
+  assert.deepEqual(f.plane.autocomplete({ ...repoAActor, stillCurrent: () => true, kind: "autocomplete", name: "repo",
+    subcommand: "onboard", focusedName: "id", focusedValue: "" }), []);
+  // Whitespace-only path is rejected as invalid argument.
+  const bad = await execute(f.plane.planInteraction({ ...actor, stillCurrent: () => true, kind: "slash_subcommand", name: "repo",
+    subcommand: "onboard", options: { id: "fresh", path: "   ", primary_channel: "905", approver_group: "ops" } }), "defer_reply");
+  assert.ok(bad.action === "reply" && bad.message.kind === "v2");
+  assert.match(bad.message.previewText!, /参数无效|failed|失败/);
+});
+
 test("blank and list slash repos share the operator projection and never reload during pagination", async context => {
   const f = fixture(context);
   const repos = Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`widget-${index}`, { path: join(dirname(f.registryPath), `missing-${index}`) }]));
