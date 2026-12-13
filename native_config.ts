@@ -240,8 +240,16 @@ function parseLayer<T>(text: string, layer: Layer, location: string): T {
   return value as T;
 }
 
+export function isReservedConfigKey(key: string) {
+  return key === "__proto__" || key === "constructor" || key === "prototype";
+}
+
 export function parseChannelsOverride(text: string) {
-  return parseLayer<ChannelsOverride>(text, "channels.override", "频道覆盖配置");
+  const layer = parseLayer<ChannelsOverride>(text, "channels.override", "频道覆盖配置");
+  const aliases = [...Object.keys(layer.channelIds ?? {}), ...Object.keys(layer.opsChannels ?? {}),
+    ...Object.values(layer.repoChannels ?? {}).map(channel => channel.alias)];
+  if (aliases.some(isReservedConfigKey)) invalid("频道覆盖配置", "频道别名不能使用保留名称");
+  return layer;
 }
 
 function layerSchema(layer: Layer) {

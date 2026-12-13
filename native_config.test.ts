@@ -304,3 +304,16 @@ test("explicit discovery counts only ignored local workflow basenames without pa
   assert.equal(config.workflowDiscoveryMode, "explicit");
   assert.deepEqual(config.ignoredInstanceWorkflowFiles, ["ignored.json"]);
 });
+
+test("review: channel overrides reject reserved aliases in mappings, ops and repo bindings", context => {
+  const f = fixture(context);
+  const load = () => readNativeConfig(f.instancePath, f);
+  for (const alias of ["__proto__", "constructor", "prototype"]) {
+    f.writeJson(f.instancePath, { ...f.instance, discord: { ...f.instance.discord, channelIds: { ...f.instance.discord.channelIds, [alias]: "99" } } });
+    for (const layer of [{ channelIds: { [alias]: "99" } }, { opsChannels: { [alias]: { operatorGroup: "maintainers" } } },
+      { repoChannels: { "99": { alias, repo: "owner/alpha", role: "topic" } } }]) {
+      f.writeJson(f.localDir("channels.override.json"), { version: 1, ...layer });
+      assert.throws(load, /频道覆盖配置.*别名/);
+    }
+  }
+});

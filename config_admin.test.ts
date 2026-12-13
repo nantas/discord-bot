@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { ConfigAdmin, type ConfigAdminAction } from "./config_admin.ts";
+import { ConfigAdmin, ConfigError, type ConfigAdminAction } from "./config_admin.ts";
 import { ControlStore } from "./control_store.ts";
 import { PolicyProvider } from "./policy_provider.ts";
 
@@ -280,4 +280,49 @@ test("the final commit boundary rejects a lease created after the async prefligh
   await assert.rejects(confirmation, /租约|过期/);
   assert.equal(f.policy.resolveRepoForChannel(bind.channelId)?.repository, bind.repo);
   f.verifyHost();
+});
+
+test("review: routing rejects reserved keys in either map before issuing a replacement preview", async t => {
+  const f = await fixture(t);
+  const original = readFileSync(f.source);
+  const preview = await f.admin.preview({ kind: "repo_config", repo: "o/a" }, operator);
+  const fields = f.admin.routing(preview.id!, operator);
+  for (const key of ["__proto__", "constructor", "prototype"]) {
+    for (const name of ["issue", "pullRequest"] as const) {
+      const map = { [key]: "agent" as const };
+      await assert.rejects(f.admin.submit(preview.id!, operator, { ...fields, [name]: JSON.stringify(map) }), ConfigError);
+      await assert.rejects(f.admin.preview({ kind: "repo_config", repo: "o/a", [name]: map }, operator), ConfigError);
+    }
+  }
+  assert.deepEqual(readFileSync(f.source), original);
+  assert.deepEqual(f.admin.routing(preview.id!, operator), fields);
+  assert.deepEqual(f.state.audit, []);
+});
+
+test("review: stage fields must fit the routing modal and contain no control characters", async t => {
+  const f = await fixture(t);
+  const original = readFileSync(f.source);
+  const action = { kind: "repo_config", repo: "o/a" } as const;
+  const preview = await f.admin.preview(action, operator);
+  const fields = f.admin.routing(preview.id!, operator);
+  for (const stageField of ["x".repeat(101), "Phase\u0000X", "Stage\n", "\tStage", "A\u0085B"]) {
+    await assert.rejects(f.admin.preview({ ...action, issueStageField: stageField }, operator), ConfigError);
+    await assert.rejects(f.admin.submit(preview.id!, operator, { ...fields, stageField }), ConfigError);
+  }
+  assert.deepEqual(readFileSync(f.source), original);
+  const stageField = "x".repeat(100);
+  const updated = await f.admin.submit(preview.id!, operator, { ...fields, stageField });
+  assert.equal(f.admin.routing(updated.id!, operator).stageField, stageField);
+  await f.admin.confirm(updated.id!, operator);
+  assert.equal(f.policy.current().workflows[0].stageSource?.field, stageField);
+});
+
+test("review: an unavailable registry directory gives a safe conflict instead of a raw filesystem error", async t => {
+  const f = await fixture(t);
+  const prior = JSON.stringify({ repos: { b: { path: join(f.root, "missing-checkout") } } });
+  writeFileSync(f.registryPath, prior);
+  await assert.rejects(f.admin.preview(f.onboard, operator), error => error instanceof ConfigError && error.message === "注册表 ID 已被其他目录占用。");
+  assert.equal(readFileSync(f.registryPath, "utf8"), prior);
+  assert.deepEqual(f.state.checks, []);
+  assert.equal(existsSync(f.channelPath), false);
 });

@@ -374,6 +374,24 @@ test("bucket days count actual turns and search page tokens are bounded, expirin
   await invalid(click(fresh, topic));
 });
 
+test("review: slash stage field validation sees the original input before whitespace normalization", async context => {
+  const f = fixture(context);
+  for (const field of ["Stage\n", "x".repeat(101)]) {
+    const plan = f.plane.planInteraction({ ...actor, stillCurrent: () => true, kind: "slash_subcommand", name: "repo", subcommand: "config",
+      options: { repo: repo.repository, issue_stage_field: field } });
+    assert.match(cardResult(await execute(plan, "defer_reply")).previewText!, /issue_stage_field/);
+  }
+  assert.equal(f.reloads(), 0);
+});
+
+test("review: channel list pagination rejects unrecognized scopes", async context => {
+  const f = fixture(context);
+  const invalid = await execute(f.plane.planInteraction(click("cpv:channels:evil:0")), "defer_update");
+  privateNotice(invalid, /此视图已失效/);
+  const bindings = await execute(f.plane.planInteraction(click("cpv:channels:bindings:0")), "defer_update");
+  assert.match(cardResult(bindings, "update").previewText!, /频道绑定 · 生效配置/);
+});
+
 test("native config reads filter cross-group channels, registry and suggestions, and reject ordinary approver writes", async context => {
   const f = fixture(context);
   f.state.repos.set(repoA.repository, repoA);

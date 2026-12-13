@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { ControlStore } from "./control_store.ts";
-import { isGitBranchName, parseChannelsOverride, parseWorkflowConfigV2, readOptionalLayerFile, trustedPath,
+import { isGitBranchName, isReservedConfigKey, parseChannelsOverride, parseWorkflowConfigV2, readOptionalLayerFile, trustedPath,
   type ChannelsOverride, type WorkflowV2, type WorkflowV2Route } from "./native_config.ts";
 import type { ChannelBindingPolicy, ChannelTriggerMode, ControlPolicy, PolicyProvider } from "./policy_provider.ts";
 import { discoverRegistryRepos, isRegistryId, isRegistryPath, parseRegistryText, readRepositoryIdentity,
@@ -80,13 +80,20 @@ function workflowFields(workflow: WorkflowV2) {
   return { baseBranch: workflow.baseBranch ?? "（默认）", approverGroup: workflow.approval.approverGroup,
     githubApp: workflow.serviceIdentity.githubApp, actorId: workflow.serviceIdentity.actorId, ...routeFields(workflow) };
 }
-function routingMap(text: string) {
-  try {
-    const map = JSON.parse(text.trim() || "{}");
-    if (map && typeof map === "object" && !Array.isArray(map) && Object.entries(map).every(([key, route]) =>
-      key.trim() && !/[\p{Cc}]/u.test(key) && (route === "agent" || route === "notice"))) return map as Record<string, WorkflowV2Route>;
-  } catch { /* Do not echo malformed input. */ }
-  return reject("路由必须是 JSON 对象，值仅限 notice 或 agent。");
+function routingMap(input: string | Record<string, WorkflowV2Route>) {
+  const invalid = "路由必须是 JSON 对象，值仅限 notice 或 agent。";
+  let map: unknown = input;
+  if (typeof input === "string") {
+    try { map = JSON.parse(input.trim() || "{}"); } catch { reject(invalid); }
+  }
+  if (!map || typeof map !== "object" || Array.isArray(map)) reject(invalid);
+  const routes: Record<string, WorkflowV2Route> = Object.create(null);
+  for (const [key, route] of Object.entries(map)) {
+    if (!key.trim() || /[\p{Cc}]/u.test(key) || isReservedConfigKey(key)) reject("路由键不能为空、包含控制字符或使用保留名称。");
+    if (route !== "agent" && route !== "notice") reject(invalid);
+    routes[key] = route;
+  }
+  return routes;
 }
 
 /** A binding replacement always masks the host declaration, including a previously masked workflow channel. */
@@ -206,7 +213,7 @@ export class ConfigAdmin {
     const defaultRoute = fields.defaultRoute.trim();
     if (defaultRoute !== "notice" && defaultRoute !== "agent") reject("默认路由仅限 notice 或 agent。");
     const view = await this.preview({ ...action, defaultRoute, issue: routingMap(fields.issue),
-      pullRequest: routingMap(fields.pullRequest), issueStageField: fields.stageField.trim() }, actor);
+      pullRequest: routingMap(fields.pullRequest), issueStageField: fields.stageField }, actor);
     this.pending.delete(id);
     return view;
   }
@@ -227,6 +234,10 @@ export class ConfigAdmin {
       }
     }
     this.authorize(actor);
+    if (action.kind === "repo_config" && action.issueStageField !== undefined
+      && (action.issueStageField.length > 100 || /[\p{Cc}]/u.test(action.issueStageField))) {
+      reject("issue_stage_field 最多 100 个字符，不能包含控制字符。");
+    }
     for (const [field, value] of Object.entries(action)) {
       if (value === undefined) continue;
       // A repository path is an expected input. Check its segments without treating the absolute path itself as a secret.
@@ -311,7 +322,14 @@ export class ConfigAdmin {
         const old = previous[key as keyof typeof previous];
         notes.push(`${key} = ${old}${value === old ? "" : ` → ${value || "（清除）"}`}`);
       }
-      if (!isDeepStrictEqual(previous, workflowFields(workflow))) workflowFile(path, workflow);
+      if (!isDeepStrictEqual(previous, workflowFields(workflow))) {
+        // Validate both maps again at the write boundary, including preserved host-side entries.
+        for (const key of ["issue", "pullRequest"] as const) {
+          const routes = workflow.routing[key];
+          if (routes !== undefined) workflow.routing[key] = routingMap(routes);
+        }
+        workflowFile(path, workflow);
+      }
     } else {
       const { id } = action;
       if (!isRegistryId(id)) reject("仓库 ID 无效。");
@@ -329,7 +347,11 @@ export class ConfigAdmin {
         const repo = readRepositoryIdentity(repoRoot);
         if (!repo) reject("路径必须是带 GitHub origin 的 Git 仓库根目录。");
         if (snapshot.repos.get(repo)?.channelId) reject("仓库已有工作流，请使用 /repo config。");
-        if (entry && realpathSync.native(entry.path) !== repoRoot) reject("注册表 ID 已被其他目录占用。");
+        if (entry) {
+          let registeredRoot: string | undefined;
+          try { registeredRoot = realpathSync.native(entry.path); } catch { /* Unresolvable entries still reserve their ID. */ }
+          if (registeredRoot !== repoRoot) reject("注册表 ID 已被其他目录占用。");
+        }
         const app = action.githubApp ?? [...snapshot.github].find(([, app]) => app.ghProfile === "local-agent")?.[0]
           ?? (snapshot.github.size === 1 ? snapshot.github.keys().next().value : undefined);
         if (!app || !snapshot.github.has(app)) reject("请选择已登记的 github_app。");

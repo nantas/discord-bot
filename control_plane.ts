@@ -148,10 +148,11 @@ function repoEntry(row: RepoListRow) {
 
 function configAction({ name, subcommand, options }: Extract<ControlInteraction, { kind: "slash_subcommand" }>): ConfigAdminAction {
   const invalid = () => { throw new ConfigError("命令参数无效，请重新选择。"); };
-  const optional = (key: string) => {
+  const optional = (key: string, trim = true) => {
     const value = options[key];
     if (value === undefined) return;
-    return typeof value === "string" && value.trim() ? value.trim() : invalid();
+    if (typeof value !== "string" || !value.trim()) return invalid();
+    return trim ? value.trim() : value;
   };
   const required = (key: string) => optional(key) ?? invalid();
   if (name === "channel") {
@@ -174,7 +175,7 @@ function configAction({ name, subcommand, options }: Extract<ControlInteraction,
   const baseBranch = optional("base_branch"), defaultRoute = optional("default_route");
   if (defaultRoute !== undefined && defaultRoute !== "notice" && defaultRoute !== "agent") return invalid();
   if (subcommand === "config") return { kind: "repo_config", repo: required("repo").toLowerCase(), baseBranch, defaultRoute,
-    approverGroup: optional("approver_group"), issueStageField: optional("issue_stage_field") };
+    approverGroup: optional("approver_group"), issueStageField: optional("issue_stage_field", false) };
   const id = required("id");
   if (subcommand === "onboard") return { kind: "repo_onboard", id, path: required("path"), primaryChannelId: required("primary_channel"),
     approverGroup: required("approver_group"), githubApp: optional("github_app"), baseBranch, defaultRoute };
@@ -840,6 +841,7 @@ export class ControlPlane {
     if (token && (view !== "buckets" || scope !== "search")) return this.notice(invalid);
     switch (view) {
       case "channels": {
+        if (scope !== "bindings") return this.notice(invalid);
         const { policy } = this.deps;
         const rows = [...policy.current().channels.values()].filter(c => registryOperator(policy, actor) || (c.kind === "ops"
           ? policy.isDiscordApprover(actor.userId, c.operatorGroup) : policy.canReadRepoInChannel(actor.userId, actor.channelId, c.repo)));

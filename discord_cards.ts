@@ -510,8 +510,9 @@ export function renderGitHubEventCard(event: GitHubEvent, secrets: Secrets = [])
 
 export function renderConfigPreviewCard(view: ConfigPreview, secrets: Secrets = []) {
   const { id, changed, editable } = view;
-  const detail = external(view.detail, secrets, 3200);
-  const attachment = view.detail.length > 3200 ? { name: "config-diff.txt", text: view.detail } : undefined;
+  const full = external(view.detail, secrets, Infinity);
+  const detail = clip(full, 3200);
+  const attachment = detail.length < full.length ? { name: "config-diff.txt", text: view.detail } : undefined;
   const parts: APIComponentInContainer[] = [text(`### ${changed ? "配置预检" : "当前配置"} · ${line(view.title, secrets)}`), separator,
     text(detail + (attachment ? "\n完整差异见附件。" : ""))];
   if (id) {

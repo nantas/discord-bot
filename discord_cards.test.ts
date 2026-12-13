@@ -341,3 +341,16 @@ test("configuration cards use bounded ids, private-safe diffs and a lossless JSO
   parts(list, 0x3B82F6);
   assert.match(list.previewText!, /<#123> · topic/);
 });
+
+test("review: a diff expanded by redaction attaches the complete safe text while the preview fits V2", () => {
+  const detail = "zz ".repeat(900);
+  const preview = renderConfigPreviewCard({ id: "abcdef123456", title: "配置", changed: true, detail }, ["zz"]);
+  assertValidV2Message(preview);
+  assert.ok(preview.previewText!.length <= 4000);
+  assert.match(preview.previewText!, /完整差异见附件/);
+  assert.equal(preview.files?.[0].name, "config-diff.txt");
+  assert.equal(preview.files?.[0].data.toString(), "[REDACTED] ".repeat(900));
+  const shrunk = renderConfigPreviewCard({ title: "配置", changed: false, detail: (secret + " ").repeat(170) }, secrets);
+  assertValidV2Message(shrunk);
+  assert.equal(shrunk.files, undefined);
+});
