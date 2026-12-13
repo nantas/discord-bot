@@ -1,6 +1,6 @@
 # 面向人类文案的离线双轨评测
 
-用脱敏合成样本验证 Discord 读者能否理解事实、状态与可执行操作。适用于 `control_plane.ts`、`github_templates.ts`、`human_gate.ts` 或 `prompts/control-plane.md` 变更带来的消息变化。
+用脱敏合成样本验证 Discord 读者能否理解事实、状态与可执行操作。适用于 `discord_cards.ts`、`control_plane.ts`、`github_templates.ts`、`human_gate.ts` 或 `prompts/control-plane.md` 变更带来的消息变化。
 
 ## 输入样本
 
