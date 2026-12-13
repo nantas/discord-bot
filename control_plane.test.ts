@@ -1526,13 +1526,18 @@ test("composed ControlPlane and HerdrExecutor record one gate_decided and never 
       }
       if (args[0] === "send") {
         const work = f.store.listWorks()[0]!;
-        if (work.receiptPath) {
-          const step = work.currentStepSeq;
-          writeFileSync(work.receiptPath, JSON.stringify(step === 1
-            ? { version: 2, workId: work.workId, stepSeq: step, status: "blocked", summary: "need approval",
-                gate: { kind: "approval", title: "Approve step", payload: { step }, options: [{ label: "Yes", decision: "approved" }] } }
-            : { version: 2, workId: work.workId, stepSeq: step, status: "completed", summary: "resumed ok" }));
-        }
+        const step = Number(/^## Current step: workId=\S+ stepSeq=(\d+)$/m.exec(args[2]!)?.[1]);
+        const path = /^receiptPath=(.+)$/m.exec(args[2]!)?.[1];
+        assert.equal(step, work.currentStepSeq);
+        assert.ok(path && path.endsWith(`/receipts/step-${step}.json`));
+        assert.equal(path, work.receiptPath);
+        assert.ok(args[2]!.includes(`workId=${work.workId}`));
+        assert.ok(args[2]!.includes(`contextPath=${f.store.getWorkStep(work.workId, step)!.contextPath}`));
+        assert.match(args[2]!, /Prior receipts.*read-only.*Do not overwrite/);
+        writeFileSync(path, JSON.stringify(step === 1
+          ? { version: 2, workId: work.workId, stepSeq: step, status: "blocked", summary: "need approval",
+              gate: { kind: "approval", title: "Approve step", payload: { step }, options: [{ label: "Yes", decision: "approved" }] } }
+          : { version: 2, workId: work.workId, stepSeq: step, status: "completed", summary: "resumed ok" }));
         return "{}";
       }
       return "{}";
@@ -1550,7 +1555,11 @@ test("composed ControlPlane and HerdrExecutor record one gate_decided and never 
   assert.ok(gate);
 
   await plane.decideGate(gate.gateId, "Yes", "", approver, "900");
+  await plane.decideGate(gate.gateId, "Yes", "", approver, "900");
   assert.equal(f.store.getWork(work.workId)?.currentStepSeq, 2);
+  assert.equal(hcCalls.filter(([command]) => command === "send").length, 2);
+  assert.equal((await executor.inspectOne(work.workId)).state, "idle_warm");
+  assert.equal(f.store.getWork(work.workId)?.consumedStepSeq, 2);
   const decisions = f.store.listHandoffEventsAfter("900").filter(e => e.kind === "gate_decided");
   assert.equal(decisions.length, 1, "single gate decision must journal gate_decided strictly once");
 
