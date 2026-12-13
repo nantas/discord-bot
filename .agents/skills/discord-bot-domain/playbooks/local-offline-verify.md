@@ -19,7 +19,7 @@ node --test --test-timeout=15000 policy_provider.test.ts bot_configuration.test.
 ### 进程内合成 Discord 网关入站与控制面权限测试桩
 
 ```sh
-node --test --test-timeout=15000 discord_port.test.ts control_plane.test.ts
+node --test --test-timeout=15000 discord_cards.test.ts discord_port.test.ts control_plane.test.ts
 ```
 
 用合成 `EventEmitter` 模拟 `discord.js` 的 `Client`、`Message` 和 `Interaction`，直接驱动 `listenDiscord` 与 `ControlPlane`，无需 Token。核查 `all_authorized` 获准直聊、未授权静默丢弃、显式 `@bot`、`!`、`/` 拒绝、`/repos` 跨组权限与先过滤后限量，以及 `/reload` 实时切换触发模式。
