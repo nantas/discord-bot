@@ -8,7 +8,7 @@ import { clip, messageLimit, renderGitHubEvent, renderGitHubEventCard, type GitH
 import { computeBucketDate, readHandoffPayload, type ConversationPort } from "./conversation_memory.ts";
 import { readRepoAtRef } from "./repo_context.ts";
 import { defaultRegistryPath, discoverRegistryRepos, removeRegistryRepo, setRegistryRepoBotEnabled, upsertRegistryRepo } from "./repo_registry.ts";
-import type { ChannelBindingPolicy, PolicyProvider } from "./policy_provider.ts";
+import type { ChannelBindingPolicy, ControlPolicy, PolicyProvider } from "./policy_provider.ts";
 import { decodeCustomId, encodeCustomId, listPageSize, renderBucketsListCard, renderDetailCard, renderFrictionsListCard,
   renderGatesListCard, renderReposListCard, renderStatusCard, renderWorkGateCard, renderWorkGateModal, renderWorksListCard,
   renderWorkStepCard, type CardView, type InteractionPlan, type InteractionResult, type ListView, type OutboundDiscordMessage,
@@ -106,6 +106,15 @@ function mentions(text: string, token: string): boolean {
   const escaped = token.replaceAll(/[$()*+.?[\\\]^{|}]/g, "\\$&");
   return new RegExp(`(^|[^A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])`).test(text);
 }
+
+function reloadSummary(policy: ControlPolicy) {
+  const count = policy.workflows.length + policy.legacyWorkflows.size;
+  return `已重载配置（${policy.loadedAt}）：仓库 ${policy.repos.size} 个，工作流 ${count} 个。\n` +
+    (policy.workflowDiscoveryMode === "explicit" ? "显式 workflowConfigs" : "目录自动发现");
+}
+
+// Undefined keeps the original reply. A changed snapshot or permission replaces it at delivery.
+export type ReloadNotice = () => string | undefined;
 
 type Actor = { userId: string; channelId: string };
 export interface RepoListRow {
@@ -440,11 +449,14 @@ export class ControlPlane {
     const tenant = this.channelTenant(channelId);
     const authorized = this.deps.policy.isAuthorizedInChannel(userId, channelId);
     const command = /^[/!]([a-z_]+)(?:[ \t\n]+([\s\S]*))?$/.exec(message.text.trim());
-    const answer = command
-      ? await this.command(command[1]!, command[2]?.trim() ?? "", message)
+    let reloadNotice: ReloadNotice | undefined;
+    let answer = command
+      ? await this.command(command[1]!, command[2]?.trim() ?? "", message, check => { reloadNotice = check; })
       : await this.converse(message);
-    if (command?.[1] !== "reload" && (this.channelTenant(channelId) !== tenant ||
-      (authorized && !this.deps.policy.isAuthorizedInChannel(userId, channelId)))) return;
+    if (reloadNotice) {
+      if (this.channelTenant(channelId) !== undefined && !this.deps.policy.isAuthorizedInChannel(userId, channelId)) return;
+      answer = reloadNotice() ?? answer;
+    } else if (this.channelTenant(channelId) !== tenant || (authorized && !this.deps.policy.isAuthorizedInChannel(userId, channelId))) return;
     if (answer) await this.deps.discord.send(channelId, { kind: "text", content: answer }, { replyTo: replyTo ?? message.messageId });
   }
 
@@ -480,14 +492,46 @@ export class ControlPlane {
     });
   }
 
-  async command(name: string, args: string, actor: { channelId: string; userId: string }): Promise<string> {
+  async command(name: string, args: string, actor: Actor, onReload?: (check: ReloadNotice) => void): Promise<string> {
     const { channelId, userId } = actor;
     const { policy } = this.deps;
     const tenant = this.channelTenant(channelId);
     if (tenant === undefined || !policy.isAuthorizedInChannel(userId, channelId)) return this.out("该账号无权执行控制面命令。");
     const stillAuthorized = () => this.isChannelBoundTo(channelId, tenant) && policy.isAuthorizedInChannel(userId, channelId);
+    if (name === "reload") {
+      const result = await policy.reload();
+      const check = () => {
+        const live = policy.current();
+        if (live === result.policy && stillAuthorized()) return undefined;
+        const changed = "频道归属或权限已变更，请重新查询。";
+        if (!live.channels.has(channelId)) return this.out(reloadSummary(live) + "\n当前频道已不再绑定。");
+        if (!policy.isAuthorizedInChannel(userId, channelId)) return changed;
+        return this.out(reloadSummary(live) + "\n" + changed);
+      };
+      onReload?.(check);
+      return check() ?? (result.ok ? this.reloadDetails(result.policy, actor)
+        : this.out(`配置重载失败，沿用上一次有效配置：${result.error}`));
+    }
     const answer = await this.runCommand(name, args, actor, stillAuthorized);
-    return name === "reload" || stillAuthorized() ? answer : "";
+    return stillAuthorized() ? answer : "";
+  }
+
+  private reloadDetails(policy: ControlPolicy, actor: Actor) {
+    const binding = policy.channels.get(actor.channelId)!;
+    const aliases = [...policy.channels.values()]
+      .filter(channel => binding.kind === "repo" ? channel.kind === "repo" && channel.repo === binding.repo
+        : channel.kind === "ops" ? this.deps.policy.isDiscordApprover(actor.userId, channel.operatorGroup)
+        : this.deps.policy.canReadRepoInChannel(actor.userId, actor.channelId, channel.repo))
+      .map(channel => `${channel.kind === "ops" ? "ops" : channel.role} ${channel.alias}`).sort();
+    const ignored = policy.ignoredInstanceWorkflowFiles;
+    const sensitive = [...policy.knownSecrets, ...policy.discord.channelIds.values()];
+    const lines = [reloadSummary(policy)];
+    if (policy.workflowDiscoveryMode === "explicit" && ignored.length) {
+      const names = binding.kind === "ops" ? `：${clip(redactOutbound(ignored.join("、"), sensitive), messageLimit / 2)}` : "。";
+      lines.push(`注意：实例工作流目录中有 ${ignored.length} 个配置文件未加载${names}`);
+    }
+    lines.push(`已绑定频道：${redactOutbound(aliases.join("、"), sensitive)}`);
+    return this.out(lines.join("\n"));
   }
 
   private visibleWorks(actor: Actor, all: boolean) {
@@ -540,30 +584,6 @@ export class ControlPlane {
         const frictions = this.visibleFrictions(actor, 10);
         if (!frictions.length) return this.out("没有记录到摩擦。");
         return this.out(frictions.map(friction => `• ${friction.createdAt.slice(0, 19).replace("T", " ")} ${friction.kind}${friction.workId ? ` ${friction.workId}` : ""} · ${oneLine(friction.summary, 200)}`).join("\n"));
-      }
-      case "reload": {
-        const reloaded = await this.deps.policy.reload();
-        if (!reloaded.ok) return this.out(`配置重载失败，沿用上一次有效配置：${reloaded.error}`);
-        const { policy, reloadedAt } = reloaded;
-        const explicit = policy.workflowDiscoveryMode === "explicit";
-        const count = policy.workflows.length + policy.legacyWorkflows.size;
-        const summary = `已重载配置（${reloadedAt}）：仓库 ${policy.repos.size} 个，工作流 ${count} 个。\n` +
-          (explicit ? "显式 workflowConfigs" : "目录自动发现");
-        const binding = policy.channels.get(actor.channelId);
-        if (!binding) return this.out(`${summary}\n当前频道已不再绑定。`);
-        if (!stillAuthorized()) return this.out(`${summary}\n频道归属或权限已变更，请重新查询。`);
-        const aliases = [...policy.channels.values()]
-          .filter(channel => binding.kind === "repo" ? channel.kind === "repo" && channel.repo === binding.repo
-            : channel.kind === "ops" || this.deps.policy.canReadRepoInChannel(actor.userId, actor.channelId, channel.repo))
-          .map(channel => `${channel.kind === "ops" ? "ops" : channel.role} ${channel.alias}`).sort();
-        const ignored = policy.ignoredInstanceWorkflowFiles;
-        const details = [`已绑定频道：${aliases.join("、")}`];
-        if (explicit && ignored.length) {
-          details.push(`注意：实例工作流目录中有 ${ignored.length} 个配置文件未加载` +
-            (binding.kind === "ops" ? `：${ignored.join("、")}` : "。"));
-        }
-        const sensitive = [...policy.knownSecrets, ...policy.discord.channelIds.values()];
-        return this.out(`${summary}\n${redactOutbound(details.join("\n"), sensitive)}`);
       }
       case "repos":
         return this.repos(head || "list", rest, actor);
