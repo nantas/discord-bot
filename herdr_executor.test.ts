@@ -949,8 +949,9 @@ for (const unsafe of ["symlink", "oversize", "rebound", "wrong session", "no del
     h.clock.now += 60_000;
     await Promise.all([h.executor.inspectOne(leaseId), h.executor.pollActive()]);
     const friction = h.store.listFrictions({ workId: leaseId, kind: "manual_correction" });
-    assert.equal(friction.length, 2);
-    assert.equal(friction.filter(row => row.summary.includes("/close handoff")).length, 1);
+    assert.equal(friction.length, 1);
+    assert.match(friction[0]!.summary, /Automatic reminder withheld.*\/close handoff/);
+    assert.equal(h.store.getRuntimeMeta<{ handoffAdvised: boolean }>(`receipt_watch:${leaseId}:2`)?.handoffAdvised, true);
     if (unsafe === "symlink" || unsafe === "oversize") assert.ok(friction.every(row => row.summary.includes("unsafe")));
     assert.equal(h.herdr.calls.filter(([command]) => command === "send").length, 2);
     assert.equal(h.store.getWork(leaseId)?.consumedStepSeq, 1);
@@ -980,6 +981,109 @@ for (const legacy of [false, true]) {
     assert.equal(h.store.getWorkStep(leaseId, 1)?.summaryRedacted, "First change complete");
   });
 }
+
+for (const [ledger, damage] of [
+  ["legacy", "wrong step"], ["legacy", "truncated"], ["legacy", "symlink"],
+  ["modern", "deleted"], ["modern", "symlink"], ["modern", "oversize"],
+] as const) {
+  test(`prior receipt damage is diagnosed immediately for ${ledger} ledger and ${damage} file`, async context => {
+    const h = await harness(context);
+    const work = await completeFirstStep(h);
+    const frozen = h.store.getWorkStep(leaseId, 1)!;
+    if (ledger === "legacy") h.store.clearRuntimeMeta(`receipt_fp:${leaseId}`);
+    assert.equal((await dispatch(h)).outcome, "sent");
+    const path = work.receiptPath!;
+    if (damage === "wrong step") writeFileSync(path, JSON.stringify({ version: 2, workId: leaseId, stepSeq: 2, status: "completed", summary: "Misplaced" }));
+    if (damage === "truncated") writeFileSync(path, "{truncated");
+    if (damage === "oversize") writeFileSync(path, Buffer.alloc(1024 * 1024 + 1));
+    if (damage === "deleted" || damage === "symlink") rmSync(path);
+    if (damage === "symlink") symlinkSync(work.taskPath!, path);
+    const before = h.clock.now;
+    await h.executor.pollActive();
+    assert.equal(h.clock.now, before);
+    const friction = h.store.listFrictions({ workId: leaseId, kind: "manual_correction" });
+    assert.equal(friction.length, 1);
+    assert.equal(JSON.parse(friction[0]!.detailsJson!).priorReceiptMutated, true);
+    assert.match(friction[0]!.summary, /stepSeq=2.*step-2\.json missing.*step-1\.json mutated=true/);
+    const unsafe = damage === "symlink" || damage === "oversize";
+    assert.equal(h.herdr.sent.length, unsafe ? 2 : 3);
+    if (unsafe) assert.match(friction[0]!.summary, /withheld \(unsafe prior receipt\).*\/close handoff/);
+    assert.deepEqual(h.store.getWorkStep(leaseId, 1), frozen);
+    assert.equal(h.store.getWork(leaseId)?.consumedStepSeq, 1);
+  });
+}
+
+for (const condition of ["unsafe current file", "missing session"] as const) {
+  test(`withheld reminder stays manual after recovery of ${condition}`, async context => {
+    const h = await harness(context);
+    h.createWork(leaseId);
+    assert.equal((await dispatch(h)).outcome, "sent");
+    if (condition !== "missing session") writeSession(h);
+    h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 1, status: "completed", summary: "First change" });
+    assert.equal((await h.executor.inspectOne(leaseId)).state, "idle_warm");
+    const prior = h.store.getWorkStep(leaseId, 1)!;
+    assert.equal((await dispatch(h)).outcome, "sent");
+    const current = h.store.getWorkStep(leaseId, 2)!;
+    writeFileSync(prior.receiptPath, JSON.stringify({ version: 2, workId: leaseId, stepSeq: 1, status: "completed", summary: "Changed" }));
+    if (condition === "unsafe current file") symlinkSync(prior.receiptPath, current.receiptPath);
+    await h.executor.pollActive();
+    const initial = h.store.listFrictions({ workId: leaseId, kind: "manual_correction" });
+    const watch = h.store.getRuntimeMeta<{ reported?: boolean; handoffAdvised?: boolean; correctionAttempted?: boolean }>(`receipt_watch:${leaseId}:2`)!;
+    assert.equal(h.herdr.sent.length, 2);
+    if (condition === "unsafe current file") rmSync(current.receiptPath);
+    else writeSession(h);
+    h.clock.now += 60_000;
+    const restarted = new HerdrExecutor(h.deps);
+    await Promise.all([restarted.inspectOne(leaseId), restarted.pollActive()]);
+    assert.equal(h.herdr.sent.length, 2, "no reminder after referral to a human");
+    assert.equal(initial.length, 1);
+    assert.match(initial[0]!.summary, /withheld.*\/close handoff/);
+    assert.ok(initial[0]!.summary.includes(condition === "unsafe current file" ? "unsafe current receipt" : "unverified terminal or session"));
+    assert.equal(watch.reported, true);
+    assert.equal(watch.handoffAdvised, true);
+    assert.equal(watch.correctionAttempted, undefined);
+    assert.deepEqual(h.store.listFrictions({ workId: leaseId, kind: "manual_correction" }), initial);
+    assert.deepEqual(h.store.getWorkStep(leaseId, 1), prior);
+    h.receipt(leaseId, { version: 2, workId: leaseId, stepSeq: 2, status: "completed", summary: "Recovered manually" });
+    assert.equal((await restarted.inspectOne(leaseId)).state, "idle_warm");
+    assert.equal(h.store.getRuntimeMeta(`receipt_watch:${leaseId}:2`), undefined);
+  });
+}
+
+test("a previously withheld reminder from an older executor only adds handoff guidance", async context => {
+  const h = await harness(context);
+  const work = await completeFirstStep(h);
+  assert.equal((await dispatch(h)).outcome, "sent");
+  const key = `receipt_watch:${leaseId}:2`;
+  h.store.setRuntimeMeta(key, { sentAddress: work.herdrAddress, quietSince: h.clock.now, reported: true });
+  h.clock.now += 60_000;
+  const restarted = new HerdrExecutor(h.deps);
+  await restarted.pollActive();
+  await restarted.pollActive();
+  assert.equal(h.herdr.sent.length, 2);
+  assert.equal(h.store.getRuntimeMeta<{ handoffAdvised: boolean }>(key)?.handoffAdvised, true);
+  const friction = h.store.listFrictions({ workId: leaseId, kind: "manual_correction" });
+  assert.equal(friction.length, 1);
+  assert.match(friction[0]!.summary, /withheld.*\/close handoff/);
+});
+
+test("fresh receipt conflict is rejected before creating an orphan worktree", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  const dir = join(h.deps.stateDir, "works", leaseId);
+  mkdirSync(join(dir, "receipts"), { recursive: true });
+  const path = join(dir, "receipts", "step-1.json");
+  writeFileSync(path, "stray");
+  const expected = h.wt.path(h.repoRoot, "dev", leaseId);
+  assert.deepEqual(await dispatch(h), { outcome: "failed", workId: leaseId, reason: "step_receipt_conflict:1" });
+  assert.equal(h.store.getWork(leaseId)?.worktreePath, null);
+  assert.equal((await h.executor.stop(leaseId, "stopped")).outcome, "committed_terminal");
+  assert.deepEqual(h.wt.ensured, []);
+  assert.equal(existsSync(expected), false);
+  assert.equal(existsSync(join(dir, "steps")), false);
+  assert.equal(readFileSync(path, "utf8"), "stray");
+  assert.equal(h.herdr.runs().length, 0);
+});
 
 test("a receipt arriving during the inventory round trip wins over a correction", async context => {
   const h = await harness(context);

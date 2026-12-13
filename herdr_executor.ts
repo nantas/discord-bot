@@ -810,6 +810,8 @@ export class HerdrExecutor {
     const repo = this.deps.policy.current().repos.get(work.repo);
     if (!repo) return wakeFailure("unknown_repository");
     const stepSeq = work.currentStepSeq + 1;
+    // A first-step conflict must not leave a worktree outside the lease record.
+    if (this.probeStepReceipt(work, stepSeq).kind !== "missing") return wakeFailure(`step_receipt_conflict:${stepSeq}`);
     // The completed turn signal belongs to this existing terminal. Replacement terminals must report idle.
     const warmAddress = !coldWake && bound !== "absent" && work.consumedStepSeq > 0 && bound.address === work.herdrAddress &&
       !this.store.getRuntimeMeta(terminalReboundKey(workId)) ? bound.address : null;
@@ -831,7 +833,6 @@ export class HerdrExecutor {
       const sessionPath = work.sessionPath ?? join(dir, "session.jsonl");
       const branch = work.branchName ?? worktreeBranch(workId);
       const target: StepTarget = { workId, stepSeq, contextPath, receiptPath };
-      if (this.probeStepReceipt(work, stepSeq).kind !== "missing") return wakeFailure(`step_receipt_conflict:${stepSeq}`);
       writePrivateFile(contextPath, `${stepContract(target)}\n\n${redactOutbound(input.contextMarkdown, this.secrets())}`);
       writePrivateFile(taskPath, renderStepTask({ ...target, objective: intent, repo: repo.repository, worktreePath, branch,
         baseBranch: repo.baseBranch, taskPath }));
@@ -1086,15 +1087,20 @@ export class HerdrExecutor {
     } finally { if (file !== undefined) closeSync(file); }
   }
 
-  private priorReceiptMutated(work: WorkRecord, seq: number): boolean {
+  private inspectPriorReceipt(work: WorkRecord, seq: number): { mutated: boolean; unsafe: boolean } {
     const prior = this.probeStepReceipt(work, seq);
+    const unsafe = prior.kind === "unsafe";
     const saved = this.store.getRuntimeMeta<{ seq: number; fingerprint: string }>(receiptFingerprintKey(work.workId));
-    if (prior.kind !== "valid") return saved?.seq === seq && prior.kind === "invalid";
-    if (saved?.seq === seq) return saved.fingerprint !== prior.fingerprint;
-    // Older ledgers have only the immutable, redacted snapshot. Compare like with like.
+    if (saved?.seq === seq) {
+      // A fingerprint proves that a valid file existed at settlement, including when it has since disappeared.
+      return { mutated: prior.kind !== "valid" || saved.fingerprint !== prior.fingerprint, unsafe };
+    }
+    // Legacy rows prove settlement but cannot establish that a missing file was ever present.
     const row = this.store.getWorkStep(work.workId, seq);
-    return !!row?.settledAt && (row.outcomeStatus !== prior.receipt.status ||
-      row.summaryRedacted !== (redactOutbound(prior.receipt.summary, this.secrets()) || null));
+    if (!row?.settledAt || prior.kind === "missing") return { mutated: false, unsafe };
+    const mutated = prior.kind !== "valid" || row.outcomeStatus !== prior.receipt.status ||
+      row.summaryRedacted !== (redactOutbound(prior.receipt.summary, this.secrets()) || null);
+    return { mutated, unsafe };
   }
 
   private clearReceiptTracking(work: WorkRecord): void {
@@ -1167,33 +1173,38 @@ export class HerdrExecutor {
       this.store.setRuntimeMeta(key, watch);
     }
     const elapsed = now - watch.quietSince >= (this.deps.missingReceiptGraceMs ?? 60_000);
-    if (!elapsed && watch.reported) return;
-    const priorReceiptMutated = stepSeq > 1 && this.priorReceiptMutated(work, stepSeq - 1);
-    if (!elapsed && !priorReceiptMutated) return;
+    if (!elapsed && watch.correctionAttempted) return;
+    const prior = stepSeq > 1 ? this.inspectPriorReceipt(work, stepSeq - 1) : { mutated: false, unsafe: false };
+    if (!elapsed && !prior.mutated && !watch.reported) return;
 
     const sameSession = watch.sentAddress === terminal.address && !this.store.getRuntimeMeta(terminalReboundKey(workId)) &&
       this.validateColdWake(work) === null;
     const latest = this.probeStepReceipt(work, stepSeq);
     if (latest.kind === "valid") return this.applyStepReceipt(work, latest);
-    const correct = !watch.correctionAttempted && sameSession && current.kind !== "unsafe" && latest.kind !== "unsafe";
+    // Older executors could record a withheld reminder with only `reported` set. Keep that decision manual.
+    let withheld: string | undefined;
+    if (prior.unsafe) withheld = "unsafe prior receipt";
+    else if (current.kind === "unsafe" || latest.kind === "unsafe") withheld = "unsafe current receipt";
+    else if (!sameSession) withheld = "unverified terminal or session";
+    else if (watch.reported) withheld = "previously withheld";
+    const correct = !watch.correctionAttempted && !watch.handoffAdvised && !withheld;
     const path = `receipts/step-${stepSeq}.json`;
-    const prior = stepSeq > 1 ? `, receipts/step-${stepSeq - 1}.json mutated=${priorReceiptMutated}` : "";
+    const priorSummary = stepSeq > 1 ? `, receipts/step-${stepSeq - 1}.json mutated=${prior.mutated}` : "";
     const report = (disposition: string) => this.store.recordFriction({ kind: "manual_correction", workId, repo: work.repo,
-      summary: `${workId} stepSeq=${stepSeq} ${path} ${latest.kind}${prior}. ${disposition}`,
-      details: { stepSeq, receiptPath: path, probe: latest.kind, priorReceiptMutated, terminalStatus: terminal.status, disposition } });
+      summary: `${workId} stepSeq=${stepSeq} ${path} ${latest.kind}${priorSummary}. ${disposition}`,
+      details: { stepSeq, receiptPath: path, probe: latest.kind, priorReceiptMutated: prior.mutated, terminalStatus: terminal.status, disposition } });
     this.store.atomic(() => {
-      if (!watch.reported) {
-        report(correct ? "Attempting one receipt-only reminder." : "Automatic reminder withheld. Inspect the current step.");
-        watch.reported = true;
-      }
       if (correct) {
         // Claim before sending. A crash or an ambiguous send must never replay the reminder.
+        report("Attempting one receipt-only reminder.");
         watch.correctionAttempted = true;
         watch.quietSince = now;
-      } else if (elapsed) {
-        report("Authorized operator: inspect the step and use /close handoff to preserve the terminal and worktree.");
+      } else {
+        const reason = watch.correctionAttempted ? "" : `Automatic reminder withheld (${withheld}). `;
+        report(`${reason}Authorized operator: inspect the step and use /close handoff to preserve the terminal and worktree.`);
         watch.handoffAdvised = true;
       }
+      watch.reported = true;
       this.store.setRuntimeMeta(key, watch);
     });
     if (!correct) return;
