@@ -1032,7 +1032,7 @@ export class ControlStore {
         throw new Error(gate.status === "expired" ? "gate_expired" : "gate_not_open");
       }
       if ((input.expectedPayloadHash && input.expectedPayloadHash !== gate.payloadHash) ||
-          (gate.details && gateHash(gate.kind, gate.title, gate.redactedPayload, gate.options, gate.details) !== gate.payloadHash)) {
+          gateHash(gate.kind, gate.title, gate.redactedPayload, gate.options, gate.details) !== gate.payloadHash) {
         throw new Error("gate_payload_mismatch");
       }
       this.db.prepare("UPDATE gates SET status = ?, decided_by = ?, decision_note = ?, decision_option = ?, decided_at = ? WHERE gate_id = ? AND status = 'open'")

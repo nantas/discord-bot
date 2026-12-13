@@ -79,6 +79,20 @@ test("structured gate hash covers every redacted detail and rejects stale and ta
   assert.throws(() => control.resolveGate({ gateId: gate.gateId, decision: "approved", decidedBy: "1" }), /gate_payload_mismatch/);
 });
 
+test("nulling structured details cannot downgrade a gate into a legacy approval", context => {
+  const { control } = store(context);
+  const work = control.createWork({ workId: "w_hash", channelId: "1", repo: "o/r", objective: "review" });
+  const input = { workId: work.workId, channelId: work.channelId, kind: "approval", title: "Publish", payload: "Draft" };
+  const rich = control.openGate({ ...input, impact: "all users" });
+  control.db.prepare("UPDATE gates SET details_json = NULL WHERE gate_id = ?").run(rich.gateId);
+  const decision = { decision: "approved" as const, decidedBy: "11" };
+  assert.throws(() => control.resolveGate({ gateId: rich.gateId, ...decision, expectedPayloadHash: rich.payloadHash }), /gate_payload_mismatch/);
+  assert.equal(control.getGate(rich.gateId)?.status, "open");
+  const legacy = control.openGate(input);
+  assert.equal(legacy.details, null);
+  assert.equal(control.resolveGate({ gateId: legacy.gateId, ...decision, expectedPayloadHash: legacy.payloadHash }).gate.status, "approved");
+});
+
 test("unsettled works include sleeping leases and exclude terminal works", context => {
   const { control } = store(context);
   const statuses = ["running", "blocked", "idle_warm", "hibernated", "done", "stopped", "handed_off", "failed"] as const;

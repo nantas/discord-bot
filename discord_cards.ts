@@ -178,10 +178,11 @@ export function assertValidModal(modal: RenderedModal): void {
   let length = 0;
   for (const label of modal.components) {
     if (label.type === C.TextDisplay) {
-      check(typeof label.content === "string" && label.content.length && (length += label.content.length) <= 4000, "modal_text");
+      check(typeof label.content === "string" && label.content.trim().length && (length += label.content.length) <= 4000, "modal_text");
       continue;
     }
     check(label.type === C.Label && label.label.length > 0 && label.label.length <= 45, "modal_label");
+    check(label.description === undefined || (typeof label.description === "string" && label.description.length <= 100), "modal_label_description");
     check(!("disabled" in label && label.disabled) && !("disabled" in label.component && label.component.disabled), "modal_disabled");
     checkId(ids, label.component.custom_id);
     if (label.component.type === C.StringSelect) checkChoices(label.component.options);
@@ -262,7 +263,9 @@ export function safeMarkdown(value: string, secrets: Secrets = []) {
   return redactOutbound(clean, secrets).replace(/[@<>]/g, c => String.fromCharCode(c.charCodeAt(0) + 0xFEE0))
     .replace(/\](?=\s*\()(?:\(([^()\s]+)\))?/g, (match, url) => parseSafeGitHubUrl(url) ? match : "］" + match.slice(1))
     .replace(/\bwww\./gi, "www．")
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>`）)]+/gi, url => parseSafeGitHubUrl(url) ? url : url.replace("://", "：//"));
+    // A bare delimiter also catches schemes following digits or punctuation. Never whitelist nested schemes.
+    .replace(/(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^\s"'()\[\],;|<>`（）＜＞]+|:\/\//gi,
+      url => parseSafeGitHubUrl(url) && !url.slice("https://".length).includes("://") ? url : url.replaceAll("://", "：//"));
 }
 
 function excerptOf(value: string, max: number) {
@@ -416,17 +419,18 @@ export function renderWorkGateCard(view: WorkGateView, secrets: Secrets = [], al
 }
 
 export function renderWorkGateModal(view: Pick<WorkGateView, "gateId" | "options" | "title" | "impact" | "recommendation" | "revision"> & { note?: string; payload?: string }, secrets: Secrets = []): RenderedModal {
-  const optionBudget = Math.floor(320 / Math.max(1, view.options.length)) - 1;
+  const choices = view.options.slice(0, 25);
+  const optionBudget = Math.min(200, Math.floor(1600 / Math.max(1, choices.length)) - 1);
   const modal = redactDisplay<RenderedModal>({ custom_id: encodeCustomId({ kind: "submit", gateId: view.gateId, revision: view.revision }), title: `裁决 · ${view.title}`,
     components: [
       text([`**待裁决问题** · ${line(view.payload || view.title, secrets, 300)}`,
         view.impact && `**影响** · ${line(view.impact, secrets, 180)}`,
         view.recommendation && `**工兵建议，由你裁决** · ${line(view.recommendation, secrets, 160)}`,
-        view.options.map((o, i) => clip(optionText(o, i, secrets), optionBudget)).join("\n")].filter(Boolean).join("\n")),
+        choices.map((o, i) => clip(optionText(o, i, secrets), optionBudget)).join("\n")].filter(Boolean).join("\n")),
       { type: C.Label, label: "裁决选项", description: "请核对原确认卡中的背景，再选择方案并提交。关闭表单不会提交，工作仍将暂停。",
         component: { type: C.StringSelect, custom_id: "choice", placeholder: "请选择一项",
-          options: view.options.slice(0, 25).map((option, index) => ({ label: choiceText(option, index, secrets), value: String(index),
-            description: option.description ?? option.action ?? option.tradeoff })) } },
+          options: choices.map((option, index) => ({ label: choiceText(option, index, secrets), value: String(index),
+            description: option.description?.trim() || option.action?.trim() || option.tradeoff?.trim() })) } },
       { type: C.Label, label: "补充说明", description: "说明将随裁决一起显示。", component: { type: C.TextInput, custom_id: "note",
         style: TextInputStyle.Paragraph, required: false, max_length: 500, placeholder: "说明理由或后续要求", ...(view.note && { value: view.note }) } },
     ] }, secrets);

@@ -214,7 +214,7 @@ export class ControlPlane {
 
   constructor(deps: ControlPlaneDeps) {
     this.deps = deps;
-    this.admin = new ConfigAdmin(deps);
+    this.admin = new ConfigAdmin({ ...deps, resolveBinding: channelId => this.resolveEffectiveBinding(channelId) });
   }
 
   private get store() { return this.deps.store; }
@@ -1055,29 +1055,35 @@ export class ControlPlane {
         (source.source === "step" && data.work.lastCardStepSeq === source.stepSeq && data.work.lastCardMessageId && data.work.lastCardMessageId !== messageId)) {
         return this.notice("原卡不存在或无权查看。");
       }
-      const saved = this.store.getThreadBySourceMessage(messageId);
-      if (saved) {
-        const matches = saved.parentChannelId === channelId && saved.repo === binding.repo && saved.workId === data.work.workId
-          && saved.sourceKind === source.source && saved.gateId === (data.gate?.gateId ?? null) && saved.stepSeq === (data.stepSeq || null);
-        return matches ? this.notice(`已展开到 <#${saved.threadId}>。`) : this.notice("原卡已失效。");
-      }
       const { discord, policy } = this.deps;
-      const name = data.title.slice(0, 100).replace(/[\uD800-\uDBFF]$/, "") || data.work.workId;
       const fallback = `请用「${data.gate ? "查看完整背景" : "查看完整摘要"}」阅读，并请管理员检查创建公开子区和在子区发消息的权限。`;
-      let threadId: string;
-      try {
-        if (!discord.startThread) return this.notice("无法创建子区。" + fallback);
-        ({ threadId } = await discord.startThread(channelId, messageId, name));
-      } catch { return this.notice("无法创建子区。" + fallback); }
-      this.store.createChannelThread({ threadId, parentChannelId: channelId, repo: binding.repo, sourceKind: source.source,
-        sourceMessageId: messageId, workId: data.work.workId, stepSeq: data.stepSeq || null, gateId: data.gate?.gateId ?? null,
-        title: name, seedContextRedacted: data.content, createdBy: userId });
+      let thread = this.store.getThreadBySourceMessage(messageId);
+      if (thread) {
+        const matches = thread.parentChannelId === channelId && thread.repo === binding.repo && thread.workId === data.work.workId
+          && thread.sourceKind === source.source && thread.gateId === (data.gate?.gateId ?? null) && thread.stepSeq === (data.stepSeq || null);
+        if (!matches) return this.notice("原卡已失效。");
+      } else {
+        const name = (data.title || data.work.workId).slice(0, 100).replace(/[\uD800-\uDBFF]$/, "");
+        let threadId: string;
+        try {
+          if (!discord.startThread) return this.notice("无法创建子区。" + fallback);
+          ({ threadId } = await discord.startThread(channelId, messageId, name));
+        } catch { return this.notice("无法创建子区。" + fallback); }
+        this.store.createChannelThread({ threadId, parentChannelId: channelId, repo: binding.repo, sourceKind: source.source,
+          sourceMessageId: messageId, workId: data.work.workId, stepSeq: data.stepSeq || null, gateId: data.gate?.gateId ?? null,
+          title: name, seedContextRedacted: data.content, createdBy: userId });
+        thread = this.store.getChannelThread(threadId)!;
+      }
+      // Resume the original snapshot even if the work has advanced since the first click.
+      const { threadId, seedContextRedacted, seededChunkCount } = thread;
       const guild = policy.current().discord.guildId;
       const link = guild ? `[返回原卡](https://discord.com/channels/${guild}/${channelId}/${messageId})\n\n` : "";
-      for (const content of paginateMarkdown(link + data.content, 1900)) {
+      const chunks = paginateMarkdown(link + safeMarkdown(seedContextRedacted, this.secrets()), 1900);
+      for (let index = seededChunkCount; index < chunks.length; index++) {
         if (!current() || !this.isChannelBoundTo(threadId, binding.repo)) return this.notice("频道绑定或操作权限已变更。");
-        try { await discord.send(threadId, { kind: "text", content }); }
-        catch { return this.notice(`已创建 <#${threadId}>，但全文未发完。` + fallback); }
+        const nonce = this.nonce(`thread:${threadId}:${index}`);
+        try { await discord.send(threadId, { kind: "text", content: chunks[index] }, { nonce }); }
+        catch { return this.notice(`已创建 <#${threadId}>，但全文未发完。可再次点击「展开到子区」续发。` + fallback); }
         this.store.markThreadChunkSent(threadId);
       }
       return this.notice(`已展开到 <#${threadId}>。`);

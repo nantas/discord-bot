@@ -6,6 +6,10 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { ConfigAdmin, ConfigError, type ConfigAdminAction } from "./config_admin.ts";
 import { ControlStore } from "./control_store.ts";
+import { ControlPlane } from "./control_plane.ts";
+import type { ControlInteraction } from "./discord_port.ts";
+import { HerdrExecutor } from "./herdr_executor.ts";
+import { ComponentType } from "discord.js";
 import { PolicyProvider } from "./policy_provider.ts";
 
 const operator = { userId: "11", channelId: "10", stillCurrent: () => true };
@@ -61,6 +65,57 @@ async function fixture(t: TestContext, mode: "directory" | "explicit" | "missing
   return { admin, policy, store, root, repo, added, git, source, workflows, registryPath, channelPath, state, instancePath, onboard, apply,
     verifyHost() { assert.deepEqual(readFileSync(instancePath), before); assert.equal(reads, 3); assert.ok(!JSON.stringify(state.audit).includes(settingsSentinel)); } };
 }
+
+test("thread config inherits live read and operator rights and rejects stale confirmations", async t => {
+  const f = await fixture(t);
+  const { store, policy } = f;
+  const unexpected = (): never => assert.fail("unexpected external call");
+  const plane = new ControlPlane({ store, policy, shutdown: new AbortController(), hcExec: unexpected,
+    executor: new HerdrExecutor({ store, policy, stateDir: join(f.root, "state"), hcExec: unexpected }),
+    memory: unexpected, discord: { send: unexpected, edit: unexpected }, health: unexpected });
+  const origin = { channelId: "800", parentChannelId: member.channelId, stillCurrent: () => true };
+  const read = { ...origin, kind: "slash_subcommand", name: "repo", subcommand: "config", options: { repo: "o/a" }, userId: member.userId } as const;
+  assert.equal(plane.planInteraction(read), undefined);
+  store.createChannelThread({ threadId: origin.channelId, parentChannelId: origin.parentChannelId, repo: "o/a", sourceKind: "step",
+    sourceMessageId: origin.channelId, workId: null, gateId: null, stepSeq: 1, title: "Discuss", seedContextRedacted: "Context", createdBy: member.userId });
+  assert.equal(plane.planInteraction({ ...read, parentChannelId: "10" }), undefined);
+  const preview = async (command: ControlInteraction) => {
+    const plan = plane.planInteraction(command);
+    assert.ok(plan?.mode === "defer_reply" && plan.ephemeral);
+    const result = await plan.run();
+    assert.ok(result.action === "reply" && result.message.kind === "v2");
+    return result.message;
+  };
+  const confirmation = (card: Awaited<ReturnType<typeof preview>>) => {
+    const container = card.components[0];
+    assert.ok(container.type === ComponentType.Container);
+    const row = container.components.find(component => component.type === ComponentType.ActionRow);
+    const button = row?.components[0];
+    assert.ok(button && "custom_id" in button && button.custom_id.startsWith("cfg:confirm:"));
+    const plan = plane.planInteraction({ ...origin, userId: operator.userId, kind: "button", messageId: "900",
+      sourceEphemeral: true, customId: button.custom_id });
+    assert.equal(plan?.mode, "defer_update");
+    return plan;
+  };
+  assert.match((await preview(read)).previewText!, /当前配置.*defaultRoute = notice/s);
+  assert.match((await preview({ ...read, options: { repo: "o/other" } })).previewText!, /无权查看/);
+  const change = { ...read, options: { repo: "o/a", base_branch: "release" } };
+  assert.match((await preview(change)).previewText!, /仅全局运维组/);
+  const update = await preview({ ...read, name: "channel", subcommand: "update", userId: operator.userId,
+    options: { channel: member.channelId, cutoff_hour: 5 } });
+  assert.equal((await confirmation(update).run()).action, "update");
+  assert.equal(plane.resolveEffectiveBinding(origin.channelId)?.dailyCutoffHourLocal, 5);
+  const pending = await preview({ ...change, userId: operator.userId });
+  assert.match(pending.previewText!, /配置预检.*release/s);
+  const confirm = confirmation(pending);
+  await f.apply({ kind: "channel_bind_repo", channelId: "21", role: "primary", repo: "o/a" });
+  await f.apply({ kind: "channel_unbind", channelId: member.channelId });
+  assert.equal(plane.planInteraction(read), undefined);
+  const revoked = await confirm.run();
+  assert.ok(revoked.action === "reply" && revoked.message.kind === "text" && revoked.message.content.includes("权限"));
+  assert.notEqual(policy.current().repos.get("o/a")?.baseBranch, "release");
+  f.verifyHost();
+});
 
 test("global operators alone can preview writes and authorized members can view their v2 settings", async t => {
   const f = await fixture(t);

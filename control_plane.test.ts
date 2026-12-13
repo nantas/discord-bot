@@ -903,6 +903,62 @@ test("step cards preserve long receipts across silent sleep, supersession and on
   assert.deepEqual(f.calls.executor, ["stop w_card done"]);
 });
 
+test("thread title fallback and emoji boundaries obey Discord's name limit", async context => {
+  const f = fixture(context);
+  const work = f.store.createWork({ workId: "w_" + "x".repeat(126), channelId: "900", repo: repo.repository, objective: "Review" });
+  const names: string[] = [];
+  f.plane["deps"].discord.startThread = async (_channel, messageId, name) => { names.push(name); return { threadId: messageId }; };
+  for (const [id, title] of [["801", "\u202e"], ["802", "a".repeat(99) + "😀"]]) {
+    const gate = f.store.openGate({ ...work, title, messageId: id, payload: "foo_https://evil.com/phish", kind: "approval" });
+    privateNotice(await execute(f.plane.planInteraction(click(`cpt:gate:${gate.gateId}`, actor, id)), "defer_reply"), /已展开/);
+    assert.equal(f.store.getChannelThread(id)?.title, names.at(-1));
+  }
+  assert.deepEqual(names, [work.workId.slice(0, 100), "a".repeat(99)]);
+  assert.ok(names.every(name => name.isWellFormed() && name.length > 0 && name.length <= 100));
+  assert.ok(f.calls.sends.every(m => !m.content.includes("://evil.com")));
+});
+
+test("thread chunk retry resumes a frozen seed once after a partial send, including concurrent clicks", async context => {
+  const f = fixture(context);
+  const work = f.store.createWork({ workId: "w_seed", channelId: "900", repo: repo.repository, objective: "Share" });
+  const summary = "first line\n" + "x".repeat(6000) + "\nlast line";
+  f.store.createWorkStep({ workId: work.workId, intent: "Share", contextPath: "ctx", receiptPath: "receipt" });
+  f.store.settleWorkStep({ workId: work.workId, stepSeq: 1, outcomeStatus: "completed", summary });
+  f.store.setWorkCardRef(work.workId, "801", 1);
+  let starts = 0, attempts = 0;
+  const nonces: (string | undefined)[] = [];
+  const port = f.plane["deps"].discord;
+  port.startThread = async () => { starts++; return { threadId: "801" }; };
+  const send = port.send.bind(port);
+  port.send = async (...args) => {
+    nonces.push(args[2]?.nonce);
+    if (++attempts === 2) throw new Error("transient failure");
+    return send(...args);
+  };
+  let plane = f.plane;
+  const expand = () => execute(plane.planInteraction(click("cpt:step:w_seed:1", actor, "801")), "defer_reply");
+  privateNotice(await expand(), /全文未发完/);
+  assert.equal(f.store.getChannelThread("801")?.seededChunkCount, 1);
+  plane = new ControlPlane(f.plane["deps"]);
+  f.store.updateWork(work.workId, { branchName: "changed-after-creation" });
+  f.state.primaryBound = false;
+  privateNotice(await expand(), /权限/);
+  assert.equal(attempts, 2);
+  f.state.primaryBound = true;
+  for (const result of await Promise.all([expand(), expand()])) privateNotice(result, /已展开到 <#801>/);
+  const sent = f.calls.sends.map(m => m.content);
+  assert.equal(starts, 1);
+  assert.ok(sent.length >= 4);
+  assert.equal(f.store.getChannelThread("801")?.seededChunkCount, sent.length);
+  assert.equal(sent.join(""), f.store.getChannelThread("801")?.seedContextRedacted);
+  assert.ok(sent.join("").includes(summary));
+  assert.doesNotMatch(sent.join(""), /changed-after-creation/);
+  await expand();
+  assert.equal(attempts, sent.length + 1);
+  assert.ok(nonces[1] && nonces[1] === nonces[2]);
+  assert.equal(new Set(nonces).size, sent.length);
+});
+
 test("step readers, work details and thread expansion use durable, live-authorized source records", async context => {
   const f = fixture(context);
   const topic = { ...actor, channelId: "903" };

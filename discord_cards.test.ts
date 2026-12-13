@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ButtonStyle, ComponentType as C, MessageFlags } from "discord.js";
-import { paginateMarkdown, gateMarkdown, renderMarkdownReader, assertValidModal, assertValidV2Message, decodeCustomId, encodeCustomId, listPageSize, parseSafeGitHubUrl,
+import { paginateMarkdown, safeMarkdown, gateMarkdown, renderMarkdownReader, assertValidModal, assertValidV2Message, decodeCustomId, encodeCustomId, listPageSize, parseSafeGitHubUrl,
   renderConfigPreviewCard, renderConfigReceiptCard, renderChannelListCard, renderRepoRoutingModal,
   renderBucketsListCard, renderDeployPreflightCard, renderDeployReceiptCard, renderDeployUpdateCard,
   renderFrictionsListCard, renderGatesListCard, renderGitHubEventCard, renderHumanGateV2Card, renderReposListCard,
@@ -91,6 +91,57 @@ test("reader keeps every code point across Markdown sections and continued fence
   assert.ok(card.previewText!.includes("[review](https://github.com/acme/widget-app/issues/2)"));
   assert.doesNotMatch(card.previewText!, /@|\p{Cf}|\u0000|Users|sk-|synthetic/u);
   assert.throws(() => paginateMarkdown(summary, 0));
+});
+
+test("Markdown neutralizes adjoining and disguised schemes in summaries, gates, details and readers", () => {
+  const target = "https://evil.com/phish";
+  const payloads = [`foo_${target}`, `x://a[click](${target})`, `x://a${target}`, `1${target}`,
+    `https://github.com/acme/r/issues/1?url=${target}`,
+    ...Array.from("\"'()[],;|<>（）`", delimiter => `x://a${delimiter}${target}`)];
+  const summary = payloads.join("\n");
+  const work = { workId: "w_links", repo: "o/r", stepSeq: 1, status: "done" as const, summary };
+  const messages = [renderWorkStepCard(work), renderWorkGateCard({ ...gate, payload: summary }, secrets),
+    renderDetailCard("links", summary), renderMarkdownReader({ source: "step", id: work.workId, stepSeq: 1 }, summary, 1)];
+  for (const output of [safeMarkdown(summary), ...messages.map(m => m.previewText!)]) {
+    assert.doesNotMatch(output, /:\/\//);
+    assert.equal(output.match(/evil\.com\/phish/g)?.length, payloads.length);
+  }
+  const trusted = "https://github.com/acme/repo/issues/1";
+  assert.equal(safeMarkdown(`[review](${trusted})`), `[review](${trusted})`);
+});
+
+test("gate modal falls back from blank descriptions and budgets readable multi-option summaries", () => {
+  const options = [
+    { label: "Ship", description: "  ", action: " Apply migration ", tradeoff: "downtime" },
+    { label: "Wait", description: "", action: "  ", tradeoff: " Delay launch " },
+    { label: "Manual", description: " Inspect changes ", action: "ignored for description" },
+    { label: "Partial", action: "x".repeat(102), tradeoff: "Keep previous versions" },
+  ];
+  const [summary, label] = renderWorkGateModal({ ...gate, options }, secrets).components;
+  assert.ok(label.type === C.Label && label.component.type === C.StringSelect);
+  assert.deepEqual(label.component.options.map(o => o.description), ["Apply migration", "Delay launch", "Inspect changes", "x".repeat(99) + "…"]);
+  assert.ok(summary.type === C.TextDisplay && summary.content.includes("Keep previous versions"));
+});
+
+test("gate modal bounds both its summary and selector to the same first 25 choices", () => {
+  const options = Array.from({ length: 350 }, (_, i) => ({ label: `choice-${i + 1}`, action: "Read files", tradeoff: "Requires careful review" }));
+  const modal = renderWorkGateModal({ ...gate, options }, secrets);
+  assertValidModal(modal);
+  const [summary, label] = modal.components;
+  assert.ok(summary.type === C.TextDisplay && summary.content.length <= 4000);
+  assert.match(summary.content, /choice-25.*Read files.*Requires careful review/);
+  assert.doesNotMatch(summary.content, /choice-26/);
+  assert.ok(label.type === C.Label && label.component.type === C.StringSelect && label.component.options.length === 25);
+  assert.equal(label.component.options[24].label, "choice-25");
+});
+
+test("modal rejects whitespace TextDisplays and overlong Label descriptions", () => {
+  const modal = renderWorkGateModal(gate, secrets);
+  const label = modal.components[1];
+  assert.ok(label.type === C.Label);
+  assertValidModal({ ...modal, components: [{ ...label, description: "a".repeat(100) }] });
+  assert.throws(() => assertValidModal({ ...modal, components: [{ type: C.TextDisplay, content: " \t\n" }, label] }), /modal_text/);
+  assert.throws(() => assertValidModal({ ...modal, components: [{ ...label, description: "a".repeat(101) }] }), /modal_label/);
 });
 
 test("empty and bidi-only content, options and descriptions remain valid after sanitization", () => {

@@ -20,7 +20,7 @@
 
 ## 可休眠分步编码租约运维
 
-从步骤或门禁原卡点「展开到子区」后，以子区 ID 查询独立的桶、交接水位和未结租约。核对 `channel_threads` 的父频道、仓库、来源消息与 `seeded_chunk_count`。无法接入时先确认父频道仍绑定原仓库和操作员权限，再检查 Discord 子区权限。全文未发完时可回原卡点私密阅读按钮，重复展开只返回已有子区。原门禁仍回原卡裁决。[子区与独立租约](../../../../docs/architecture/control-execution-protocol.md#子区与独立租约)
+从步骤或门禁原卡点「展开到子区」后，以子区 ID 查询独立的桶、交接水位和未结租约。核对 `channel_threads` 的父频道、仓库、来源消息与 `seeded_chunk_count`。无法接入时先确认父频道仍绑定原仓库和操作员权限，再检查 Discord 子区权限。全文未发完时可回原卡私密阅读，或在恢复发文权限后再次点「展开到子区」。Bot 按已登记的分块数从原快照续发。全文已发完时，重复点击只返回已有子区。原门禁仍回原卡裁决。[子区与独立租约](../../../../docs/architecture/control-execution-protocol.md#子区与独立租约)
 
 默认流转：在频道内用自然语言派发 -> 控制面绑定或续接该频道唯一未结租约并启动隔离工作树中的原生 Pi -> 工兵回执后直出脱敏结构化结果卡 -> 完成 `completed` 转入 `idle_warm` 热待命 -> 空闲满 20 分钟回收进程转 `hibernated` -> 后续对话凭不可变 `pi_session_id` 校验后冷唤醒。已有未结租约时请求新租约须先 `/close` 或 `/close handoff`。 [裁决与终态](../../../../docs/architecture/control-execution-protocol.md#裁决与终态)
 
