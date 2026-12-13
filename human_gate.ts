@@ -363,10 +363,6 @@ export function humanGateFullText(payload: HumanGatePayload): string {
   return lines.join("\n");
 }
 
-function attachmentName(payload: HumanGatePayload) {
-  return `${payload.gateId}${payload.verbatimRequired.diff === null ? ".md" : ".diff"}`;
-}
-
 export function humanGateDeepLink(port: number, gateId: string) {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) fail("human_gate_web_port");
   if (!/^[a-f0-9]{64}$/.test(gateId)) fail("human_gate_gate_id");
@@ -380,10 +376,10 @@ export function renderHumanGate(request: HumanGateRequest, webPort: number) {
   if (!payload.recognized && (payload.botProcessable.background !== null || payload.botProcessable.rationale !== null)) fail("human_gate_downgrade");
   const { fullText, header, metadata, bodyLimit, overflow } = humanGateLayout(payload);
   const deepLink = humanGateDeepLink(webPort, payload.gateId);
-  const filename = attachmentName(payload);
-  const footer = overflow ? `${metadata}\n${filename}\n${deepLink}` : metadata;
+  const filename = overflow && payload.verbatimRequired.diff !== null ? `${payload.gateId}.diff` : null;
+  const footer = overflow ? [metadata, filename, deepLink].filter(Boolean).join("\n") : metadata;
   const body = overflow ? `${utf16Prefix(fullText, Math.max(0, bodyLimit - (footer.length - metadata.length) - 1))}…` : fullText;
-  const attachment = overflow ? { filename, bytes: Buffer.from(fullText, "utf8") } : null;
+  const attachment = filename ? { filename, bytes: Buffer.from(fullText, "utf8") } : null;
   const textBlocks = [header, body, footer].filter(Boolean);
   const aside = botAside(payload.botProcessable);
   if (aside && textBlocks.join("\n").length + 1 + aside.length <= textLimit) textBlocks.push(aside);
@@ -482,7 +478,7 @@ export function validateHumanGateReply(request: HumanGateRequest, reply: HumanGa
   } else fail("human_gate_kind");
   if (check.requireOverflowAttachment || check.attachmentText != null || check.attachment) {
     const { fullText, overflow } = humanGateLayout(request.payload);
-    if (check.requireOverflowAttachment && overflow && typeof check.attachmentText !== "string") fail("human_gate_attachment");
+    if (check.requireOverflowAttachment && overflow && verbatimRequired.diff !== null && typeof check.attachmentText !== "string") fail("human_gate_attachment");
     if (check.attachmentText != null && check.attachmentText !== fullText) fail("human_gate_attachment");
     if (check.attachment && !check.attachment.equals(Buffer.from(fullText, "utf8"))) fail("human_gate_attachment");
   }

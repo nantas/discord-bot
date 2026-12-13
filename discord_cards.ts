@@ -4,6 +4,8 @@ import { ButtonStyle, ComponentType as C, MessageFlags, TextInputStyle, type API
 import type { ConfigPreview, RoutingFields } from "./config_admin.ts";
 import type { GitHubEvent } from "./github_templates.ts";
 import { redactOutbound } from "./text_redact.ts";
+import { paginateMarkdown } from "./discord_reply.ts";
+export { paginateMarkdown };
 
 export interface RenderedV2Message {
   readonly kind: "v2";
@@ -32,9 +34,10 @@ const colors = { green: 0x22C55E, blue: 0x3B82F6, amber: 0xF59E0B, red: 0xEF4444
 const views = ["status", "works", "gates", "frictions", "buckets", "repos", "channels", "catalog"] as const;
 export type CardView = typeof views[number];
 export type CardAction =
+  | (ReaderSource & ({ kind: "reader"; page: number } | { kind: "thread" }))
   | { kind: "config"; op: "confirm" | "cancel" | "modal" | "submit"; id: string }
-  | { kind: "decision"; gateId: string; index: number }
-  | { kind: "modal" | "submit"; gateId: string }
+  | { kind: "decision"; gateId: string; index: number; revision?: string }
+  | { kind: "modal" | "submit"; gateId: string; revision?: string }
   | { kind: "close" | "handoff"; workId: string; stepSeq: number }
   | { kind: "view"; view: CardView; scope: string; page: number; token?: string }
   | { kind: "item"; view: CardView; id: string };
@@ -43,7 +46,7 @@ const token = (value: string) => /^[A-Za-z0-9_-]+$/.test(value);
 const integer = (value: string) => /^(0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(Number(value));
 const isView = (value: string): value is CardView => views.some(view => view === value);
 
-/** Pages and option indices are zero-based. Step zero is reserved for legacy work without a step receipt. */
+/** List pages and option indices are zero-based. Reader pages start at 1. Legacy steps use 0. */
 export function decodeCustomId(value: unknown): CardAction | null {
   if (typeof value !== "string" || Buffer.byteLength(value) > 100) return null;
   const parts = value.split(":");
@@ -51,13 +54,25 @@ export function decodeCustomId(value: unknown): CardAction | null {
   const [prefix, op, id, number, extra] = parts;
   if (prefix === "cfg" && parts.length === 3 && /^[a-f0-9]{12}$/.test(id)
     && (op === "confirm" || op === "cancel" || op === "modal" || op === "submit")) return { kind: "config", op, id };
+  if ((prefix === "cpr" || prefix === "cpt") && (op === "step" || op === "gate" || op === "work")) {
+    if (op === "gate" ? !/^g_[a-f0-9]{32}$/.test(id) : !/^[A-Za-z0-9]/.test(id)) return null;
+    if (op === "step" && !integer(number)) return null;
+    const source: ReaderSource = op === "step" ? { source: op, id, stepSeq: Number(number) } : { source: op, id };
+    const length = op === "step" ? 4 : 3;
+    if (prefix === "cpt") return op !== "work" && parts.length === length ? { kind: "thread", ...source } : null;
+    const page = parts[length];
+    return parts.length === length + 1 && integer(page) && Number(page) > 0 ? { kind: "reader", ...source, page: Number(page) } : null;
+  }
   if (prefix === "cpg") {
     const legacy = parts.length === 3 && op.startsWith("g_");
     const gateId = legacy ? op : id;
     if (!/^g_[a-f0-9]{32}$/.test(gateId)) return null;
-    if (parts.length === 3 && (op === "m" || op === "ms")) return { kind: op === "m" ? "modal" : "submit", gateId };
+    const revision = op === "d" ? extra : number;
+    if (revision && !/^[A-Za-z0-9_-]{43}$/.test(revision)) return null;
+    const pinned = revision ? { revision } : {};
+    if (parts.length <= 4 && (op === "m" || op === "ms")) return { kind: op === "m" ? "modal" : "submit", gateId, ...pinned };
     const index = legacy ? id : number;
-    if ((legacy || (op === "d" && parts.length === 4)) && integer(index)) return { kind: "decision", gateId, index: Number(index) };
+    if ((legacy || (op === "d" && parts.length <= 5)) && integer(index)) return { kind: "decision", gateId, index: Number(index), ...pinned };
   }
   if (prefix === "cpw" && parts.length === 4 && (op === "close" || op === "handoff") && /^[A-Za-z0-9]/.test(id) && integer(number)) {
     return { kind: op, workId: id, stepSeq: Number(number) };
@@ -72,6 +87,10 @@ export function decodeCustomId(value: unknown): CardAction | null {
 export function encodeCustomId(action: CardAction): string {
   let id: string;
   switch (action.kind) {
+    case "reader": case "thread":
+      id = [action.kind === "reader" ? "cpr" : "cpt", action.source, action.id,
+        ...(action.source === "step" ? [action.stepSeq] : []), ...(action.kind === "reader" ? [action.page] : [])].join(":");
+      break;
     case "config": id = `cfg:${action.op}:${action.id}`; break;
     case "decision": id = `cpg:d:${action.gateId}:${action.index}`; break;
     case "modal": case "submit": id = `cpg:${action.kind === "modal" ? "m" : "ms"}:${action.gateId}`; break;
@@ -82,6 +101,7 @@ export function encodeCustomId(action: CardAction): string {
       break;
     case "item": id = `cpv:item:${action.view}:${action.id}`; break;
   }
+  if ("revision" in action && action.revision !== undefined) id += ":" + action.revision;
   if (!decodeCustomId(id)) throw new Error("invalid_card_action");
   return id;
 }
@@ -155,7 +175,12 @@ export function assertValidModal(modal: RenderedModal): void {
   check(modal.components.length >= 1 && modal.components.length <= 5, "modal_count");
   const ids = new Set<string>();
   checkId(ids, modal.custom_id);
+  let length = 0;
   for (const label of modal.components) {
+    if (label.type === C.TextDisplay) {
+      check(typeof label.content === "string" && label.content.length && (length += label.content.length) <= 4000, "modal_text");
+      continue;
+    }
     check(label.type === C.Label && label.label.length > 0 && label.label.length <= 45, "modal_label");
     check(!("disabled" in label && label.disabled) && !("disabled" in label.component && label.component.disabled), "modal_disabled");
     checkId(ids, label.component.custom_id);
@@ -171,7 +196,7 @@ function clip(text: string, max: number) {
 /** Neutralize Discord markup before inserting untrusted text into our own headings or paragraphs. */
 function external(value: string, secrets: Secrets, max = 1600) {
   return clip(redactOutbound(value, secrets)
-    .replace(/[\u202a-\u202e\u2066-\u2069]/gu, "")
+    .replace(/(?![\n\t])[\p{Cc}\p{Cf}]/gu, "")
     .replaceAll("://", "：//").replace(/\bwww\./gi, "www．")
     .replace(/[@<>`\\*~|]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 0xFEE0))
     .replace(/\](?=\s*\()/g, "］").replaceAll("__", "＿＿")
@@ -231,14 +256,44 @@ const stepStates = {
   failed: [colors.red, "执行失败", "工作已终止，不会自动重试。请核对失败原因后重新派发任务。"],
 } as const;
 
-function excerptOf(value: string, max = 400) {
-  const prefix = value.slice(0, max);
-  const end = [...prefix.matchAll(/\r\n?|\n/g)][5]?.index;
-  return prefix.slice(0, end).replace(/[\uD800-\uDBFF]$/, "");
+/** Preserve layout and GitHub links while neutralizing mentions, disguised links and control characters. */
+export function safeMarkdown(value: string, secrets: Secrets = []) {
+  const clean = value.replace(/\r\n?/g, "\n").replace(/(?![\n\t])[\p{Cc}\p{Cf}]/gu, "");
+  return redactOutbound(clean, secrets).replace(/[@<>]/g, c => String.fromCharCode(c.charCodeAt(0) + 0xFEE0))
+    .replace(/\](?=\s*\()(?:\(([^()\s]+)\))?/g, (match, url) => parseSafeGitHubUrl(url) ? match : "］" + match.slice(1))
+    .replace(/\bwww\./gi, "www．")
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>`）)]+/gi, url => parseSafeGitHubUrl(url) ? url : url.replace("://", "：//"));
+}
+
+function excerptOf(value: string, max: number) {
+  const [first, more] = paginateMarkdown(value, max - 2);
+  return more ? first + "\n…" : first;
+}
+
+export type ReaderSource = { source: "gate" | "work"; id: string } | { source: "step"; id: string; stepSeq: number };
+function readingButtons(source: ReaderSource, insideThread: boolean) {
+  const reader = encodeCustomId({ kind: "reader", ...source, page: 1 });
+  const controls = [button(reader, source.source === "gate" ? "查看完整背景" : "查看完整摘要")];
+  if (!insideThread && source.source !== "work") controls.push(button(encodeCustomId({ kind: "thread", ...source }), "展开到子区"));
+  return rows(controls);
+}
+
+export function renderMarkdownReader(source: ReaderSource, content: string, page: number, secrets: Secrets = []) {
+  const pages = paginateMarkdown(safeMarkdown(content, secrets), 3300);
+  const current = Math.max(1, Math.min(page, pages.length));
+  const go = (page: number, label: string, disabled: boolean) => button(encodeCustomId({ ...source, kind: "reader", page }), label, ButtonStyle.Secondary, disabled);
+  return card(colors.blue, [text(`### ${source.source === "gate" ? "完整背景" : "完整摘要"} · ${current} / ${pages.length}`),
+    text(pages[current - 1]), ...rows([go(Math.max(1, current - 1), "上一页", current === 1), go(current + 1, "下一页", current === pages.length)])], secrets);
+}
+
+export function stepMarkdown(view: Pick<WorkStepView, "summary" | "artifacts">, secrets: Secrets = []) {
+  const summary = safeMarkdown(view.summary ?? "", secrets).trim();
+  const artifacts = view.artifacts?.map(item => "- " + safeMarkdown(item, secrets)) ?? [];
+  return [summary, ...(artifacts.length ? ["**产物**", ...artifacts] : [])].filter(Boolean).join("\n");
 }
 
 export type WorkStepView = { repo: string; workId: string; stepSeq: number; status: keyof typeof stepStates;
-  branchName?: string | null; summary?: string | null; artifacts?: readonly string[]; actionsDisabled?: boolean };
+  branchName?: string | null; summary?: string | null; artifacts?: readonly string[]; actionsDisabled?: boolean; threadId?: string | null };
 export function renderWorkStepCard(view: WorkStepView, secrets: Secrets = []) {
   const { workId, stepSeq, status } = view;
   const [color, state, next] = stepStates[status];
@@ -248,31 +303,30 @@ export function renderWorkStepCard(view: WorkStepView, secrets: Secrets = []) {
   const hint = view.actionsDisabled ? "已有更新步骤，本卡记录仅供查看，无需在本卡操作。如需处置，请前往最新步骤卡或运行 `/works`。"
     : disabled ? next : next + (controls ? "不再继续时，点「关闭并回收」结束租约并清理干净的工作树，或点「移交人工」保留现场。"
       : "请用 `/close` 关闭当前租约，或用 `/close handoff` 移交人工。");
-  const summary = redactOutbound(view.summary ?? "", secrets);
-  const artifacts = view.artifacts ?? [];
-  const full = redactOutbound([summary, ...(artifacts.length ? ["产物", ...artifacts.map(item => "- " + item)] : [])].filter(Boolean).join("\n"), secrets);
-  const fileId = token(workId) ? workId : "legacy";
-  const attachment = full.length > 1600 ? { name: stepSeq ? `step-${stepSeq}-summary.md` : `work-${fileId}-summary.md`, text: full } : undefined;
-  const excerpt = attachment ? excerptOf(summary) : summary;
+  const full = stepMarkdown(view, secrets);
   const parts: APIComponentInContainer[] = [text(`### [${headline(view.repo, secrets)}] ${heading}\n${hint}`)];
-  const body = external(excerpt, secrets, 1600).trim();
-  if (body) parts.push(separator, text(body));
-  if (attachment) {
-    parts.push(text(`-# 正文已节选，省略 ${summary.length - excerpt.length} 个字符与 ${artifacts.length} 项产物，完整摘要与产物见附件 \`${attachment.name}\`。`));
-  } else if (artifacts.length) {
-    parts.push(text([view.branchName ? "产物（在下方分支中查看）" : "产物", ...artifacts.map(item => `- \`${line(item, secrets, 1600) || "未命名"}\``)].join("\n")));
-  }
+  if (full.length > 2800) {
+    const summary = safeMarkdown(view.summary ?? "", secrets).trim();
+    const artifacts = stepMarkdown({ artifacts: view.artifacts }, secrets);
+    parts.push(separator);
+    if (summary) parts.push(text(excerptOf(summary, 1900)));
+    if (artifacts) parts.push(text(excerptOf(artifacts, 800)));
+    parts.push(text("-# 正文已节选。"));
+  } else if (full) parts.push(separator, text(full));
   parts.push(text(`-# 工作 \`${line(workId, secrets)}\`${view.branchName ? ` · 分支 \`${line(view.branchName, secrets)}\`` : ""}`));
   if (controls) {
     parts.push(...rows((["close", "handoff"] as const).map(kind => button(encodeCustomId({ kind, workId, stepSeq }),
       kind === "close" ? "关闭并回收" : "移交人工", ButtonStyle.Secondary, disabled))));
   }
-  return card(color, parts, secrets, attachment);
+  if (controls && decodeCustomId(`cpr:step:${workId}:${stepSeq}:9999`)) parts.push(...readingButtons({ source: "step", id: workId, stepSeq }, !!view.threadId));
+  return card(color, parts, secrets);
 }
 
-export type WorkGateChoice = { label: string; decision?: "approved" | "rejected"; description?: string };
+export type WorkGateChoice = { label: string; decision?: "approved" | "rejected"; description?: string; action?: string; tradeoff?: string };
 export type WorkGateView = { gateId: string; workId: string; title: string; payload: string; payloadHash: string; options: readonly WorkGateChoice[];
-  readOnly?: boolean; closedReason?: "expired" | "superseded";
+  repo?: string; objective?: string; branchName?: string | null; stepSeq?: number; summary?: string | null; artifacts?: readonly string[];
+  background?: string | null; impact?: string; recommendation?: string; refs?: readonly string[]; threadId?: string | null;
+  revision?: string; readOnly?: boolean; closedReason?: "expired" | "superseded";
   resolved?: { decision: "approved" | "rejected"; userId: string; option: string; note?: string | null; unix: number } };
 const choiceStyle = (option: WorkGateChoice) => option.decision === "approved" ? ButtonStyle.Success
   : option.decision === "rejected" ? ButtonStyle.Danger : ButtonStyle.Secondary;
@@ -281,53 +335,98 @@ function choiceText(option: WorkGateChoice, index: number, secrets: Secrets) {
   return option.decision ? `${option.decision === "approved" ? "批准" : "拒绝"} · ${label}` : label;
 }
 
+function optionText(option: WorkGateChoice, index: number, secrets: Secrets) {
+  return [`${index + 1}. ${choiceText(option, index, secrets)}`, option.description && line(option.description, secrets),
+    option.action && "行动 · " + line(option.action, secrets, 500), option.tradeoff && "代价 · " + line(option.tradeoff, secrets, 500)].filter(Boolean).join(" ｜ ");
+}
+
+export function gateMarkdown(view: WorkGateView, secrets: Secrets = [], budget?: number) {
+  const references = [...(view.refs ?? []), ...(view.artifacts ?? [])];
+  const sections = [
+    ["待裁决问题", view.payload], ["任务目标", view.objective], ["本步背景", view.background],
+    ["本步进展", view.summary !== view.background ? view.summary : undefined], ["影响", view.impact],
+    ["工兵建议，由你裁决", view.recommendation], ["方案对比", view.options.map((o, i) => optionText(o, i, secrets)).join("\n")],
+    ["关联资料与产物", references.map(item => "- " + item).join("\n")],
+  ].flatMap(([name, value]) => {
+    const content = value && safeMarkdown(value, secrets).trim();
+    return content ? [{ header: `**${name}**\n`, content }] : [];
+  });
+  if (budget && sections.length) {
+    // Distribute unused space from short sections to longer ones without dropping later sections.
+    let remaining = budget - sections.reduce((total, s) => total + s.header.length + 2, 0);
+    const comparison = sections.find(s => s.header === "**方案对比**\n");
+    const reserve = comparison ? Math.min(comparison.content.length, remaining - 200 * (sections.length - 1)) : 0;
+    const prioritize = comparison && reserve > remaining / sections.length;
+    if (prioritize) {
+      if (comparison.content.length > reserve) comparison.content = excerptOf(comparison.content, reserve);
+      remaining -= comparison.content.length;
+    }
+    const rest = sections.filter(s => !prioritize || s !== comparison);
+    let count = rest.length;
+    for (const section of rest.sort((a, b) => a.content.length - b.content.length)) {
+      const limit = Math.floor(remaining / count--);
+      if (section.content.length > limit) section.content = excerptOf(section.content, limit);
+      remaining -= section.content.length;
+    }
+  }
+  return sections.map(s => s.header + s.content).join("\n\n");
+}
+
 export function renderWorkGateCard(view: WorkGateView, secrets: Secrets = [], allowNote = true) {
   const { gateId, resolved, options, readOnly } = view;
   const approved = resolved?.decision === "approved";
   const status = view.closedReason === "expired" ? "已过期" : view.closedReason === "superseded" ? "已被替代"
     : !resolved ? "等待确认" : approved ? "已批准" : "已拒绝";
   const title = headline(view.title, secrets) || "未命名事项";
-  const parts: APIComponentInContainer[] = [];
+  const heading: string[] = [];
   const command = `\`/gate ${gateId} <序号> [说明]\``;
-  let footer = `-# 工作 \`${line(view.workId, secrets, 128)}\` · 确认编号 \`${gateId}\` · 校验 \`${line(view.payloadHash.slice(0, 16), secrets, 16)}\``;
+  const checksum = `校验 \`${line(view.payloadHash.slice(0, 16), secrets, 16)}\``;
+  let footer = `-# 工作 \`${line(view.workId, secrets, 128)}\` · 确认编号 \`${gateId}\``;
+  if (!view.stepSeq) footer += ` · ${checksum}`;
   if (resolved) {
     const actor = /^\d{1,20}$/.test(resolved.userId) ? `<@${resolved.userId}>` : line(resolved.userId, secrets, 60);
     const note = line(resolved.note ?? "", secrets, 500).replace(/[。！？.!?]+$/, "");
     const outcome = approved ? "工作将继续执行，无需操作。" : "工作已按拒绝处理，无需操作。";
-    parts.push(text(`### ${status} · ${actor} 选择「${line(resolved.option, secrets, 100) || "未命名选项"}」\n${outcome}${note ? `\n说明「${note}」` : ""}`));
+    heading.push(`### ${status} · ${actor} 选择「${line(resolved.option, secrets, 100) || "未命名选项"}」\n${outcome}${note ? `\n说明「${note}」` : ""}`);
     footer += ` · ${time(resolved.unix)}`;
   } else {
     const hint = view.closedReason ? "此确认已结束，无需操作。" : !options.length ? "暂无可选方案，请联系工作发起人核对。"
       : readOnly ? "请回到原确认卡点击按钮裁决，也可用下方命令在原频道回复。裁决前工作暂停。"
       : "请点击下方按钮选择方案，裁决前工作暂停。";
-    parts.push(text(`### ${status} · ${title}\n${hint}`));
-    const labels = options.slice(0, 25).map((option, index) => `${index + 1}. ${choiceText(option, index, secrets)}`);
-    if (labels.length) parts.push(text(labels.join("\n")));
+    heading.push(`### ${status} · ${title}\n${hint}`);
     if (!view.closedReason && options.length) footer += `\n-# ${readOnly ? "在原频道回复" : "也可回复"} ${command}。`;
   }
-  const payload = redactOutbound(view.payload, secrets);
-  const excerpt = excerptOf(payload, resolved ? 200 : 400);
-  const attachment = payload.length > excerpt.length ? { name: `gate-${gateId}.md`, text: payload } : undefined;
-  const background = external(excerpt, secrets).trim();
-  if (resolved || background) parts.push(separator, text(resolved ? `裁决前的背景 · ${title}${background ? `\n${background}` : ""}` : background));
-  if (attachment) parts.push(text(`-# 省略 ${payload.length - excerpt.length} 个字符，完整背景见附件 \`${attachment.name}\`。`));
+  const metadata = [view.repo && line(view.repo, secrets, 100), view.branchName && `分支 ` + line(view.branchName, secrets, 100),
+    view.stepSeq && `第 ${view.stepSeq} 步`, view.stepSeq && checksum].filter(Boolean).join(" · ");
+  if (resolved) heading.push(`裁决前的背景 · ${title}`);
+  if (metadata) heading.push("-# " + metadata);
+  const header = heading.join("\n");
+  const parts: APIComponentInContainer[] = [text(header)];
+  const body = gateMarkdown(view, secrets, Math.min(3200, 3960 - header.length - footer.length));
+  if (body) parts.push(separator, text(body));
   parts.push(text(footer));
   if (!readOnly && !view.closedReason && options.length) {
-    const buttons = options.slice(0, 25).map((option, index) => button(encodeCustomId({ kind: "decision", gateId, index }),
+    const buttons = options.slice(0, 25).map((option, index) => button(encodeCustomId({ kind: "decision", gateId, index, revision: view.revision }),
       choiceText(option, index, secrets), choiceStyle(option), !!resolved));
-    if (allowNote) buttons.push(button(encodeCustomId({ kind: "modal", gateId }), "附说明裁决…", ButtonStyle.Secondary, !!resolved));
+    if (allowNote) buttons.push(button(encodeCustomId({ kind: "modal", gateId, revision: view.revision }), "附说明裁决…", ButtonStyle.Secondary, !!resolved));
     parts.push(...rows(buttons));
   }
-  return card(view.closedReason ? colors.slate : !resolved ? colors.amber : approved ? colors.green : colors.red, parts, secrets, attachment);
+  parts.push(...readingButtons({ source: "gate", id: gateId }, !!view.threadId || !!readOnly));
+  return card(view.closedReason ? colors.slate : !resolved ? colors.amber : approved ? colors.green : colors.red, parts, secrets);
 }
 
-export function renderWorkGateModal(view: Pick<WorkGateView, "gateId" | "options" | "title"> & { note?: string }, secrets: Secrets = []): RenderedModal {
-  const modal = redactDisplay<RenderedModal>({ custom_id: encodeCustomId({ kind: "submit", gateId: view.gateId }), title: `裁决 · ${view.title}`,
+export function renderWorkGateModal(view: Pick<WorkGateView, "gateId" | "options" | "title" | "impact" | "recommendation" | "revision"> & { note?: string; payload?: string }, secrets: Secrets = []): RenderedModal {
+  const optionBudget = Math.floor(320 / Math.max(1, view.options.length)) - 1;
+  const modal = redactDisplay<RenderedModal>({ custom_id: encodeCustomId({ kind: "submit", gateId: view.gateId, revision: view.revision }), title: `裁决 · ${view.title}`,
     components: [
+      text([`**待裁决问题** · ${line(view.payload || view.title, secrets, 300)}`,
+        view.impact && `**影响** · ${line(view.impact, secrets, 180)}`,
+        view.recommendation && `**工兵建议，由你裁决** · ${line(view.recommendation, secrets, 160)}`,
+        view.options.map((o, i) => clip(optionText(o, i, secrets), optionBudget)).join("\n")].filter(Boolean).join("\n")),
       { type: C.Label, label: "裁决选项", description: "请核对原确认卡中的背景，再选择方案并提交。关闭表单不会提交，工作仍将暂停。",
         component: { type: C.StringSelect, custom_id: "choice", placeholder: "请选择一项",
           options: view.options.slice(0, 25).map((option, index) => ({ label: choiceText(option, index, secrets), value: String(index),
-            ...(option.description && { description: option.description }) })) } },
+            description: option.description ?? option.action ?? option.tradeoff })) } },
       { type: C.Label, label: "补充说明", description: "说明将随裁决一起显示。", component: { type: C.TextInput, custom_id: "note",
         style: TextInputStyle.Paragraph, required: false, max_length: 500, placeholder: "说明理由或后续要求", ...(view.note && { value: view.note }) } },
     ] }, secrets);
@@ -342,7 +441,7 @@ export function renderHumanGateV2Card(view: { textBlocks: readonly string[]; but
     const content = index === 2 ? clean.replace(/^门禁 ([a-f0-9]{64})\n校验 ([a-f0-9]{64})/, "-# 确认编号 `$1` · 校验 `$2`") : clean;
     return text((index === 0 ? "### " : "") + (content.trim() ? content : "（无内容）"));
   });
-  if (view.omitted) parts.push(text(`-# 省略 ${view.omitted} 字，全文见附件。`));
+  if (view.omitted) parts.push(text(`-# 省略 ${view.omitted} 字，全文见${view.attachment ? "附件" : "门禁记录"}。`));
   const omittedChoices = (view.omittedChoices ?? 0) + Math.max(0, view.buttons.length - 25);
   if (omittedChoices) parts.push(text(`-# 另有 ${omittedChoices} 个选项未显示按钮，见${view.attachment ? "附件" : "原文"}。`));
   const buttons = view.buttons.slice(0, 25).map(({ label, customId, optionId }) => button(customId, line(label, secrets, 80) || optionId,
@@ -378,13 +477,11 @@ export function renderStatusCard(view: StatusView, secrets: Secrets = []) {
 }
 
 export function renderDetailCard(title: string, detail: string, secrets: Secrets = [], work?: Pick<WorkStepView, "workId" | "branchName">) {
-  const full = redactOutbound(detail, secrets);
-  const preview = full.slice(0, 3400).replace(/[\uD800-\uDBFF]$/, "");
-  const attachment = full.length > preview.length ? { name: "details.md", text: full } : undefined;
-  const parts: APIComponentInContainer[] = [text(`### ${headline(title, secrets)}`), separator,
-    text((external(preview, secrets, 3400).trim() || "（无内容）") + (attachment ? `…\n-# 省略 ${full.length - preview.length} 个字符，完整记录见附件。` : ""))];
+  const full = safeMarkdown(detail, secrets).trim();
+  const parts: APIComponentInContainer[] = [text(`### ${headline(title, secrets)}`), separator, text(excerptOf(full, 3400))];
   if (work) parts.push(text(`-# 工作 \`${line(work.workId, secrets, 128)}\`${work.branchName ? ` · 分支 \`${line(work.branchName, secrets, 120)}\`` : ""}`));
-  return card(colors.blue, parts, secrets, attachment);
+  if (work && decodeCustomId(`cpr:work:${work.workId}:9999`)) parts.push(...readingButtons({ source: "work", id: work.workId }, true));
+  return card(colors.blue, parts, secrets);
 }
 
 export const listPageSize = 8;

@@ -13,6 +13,7 @@ import type { ChannelBindingPolicy, ControlPolicy, PolicyProvider } from "./poli
 import { renderConfigPreviewCard, renderConfigReceiptCard, renderRepoRoutingModal, renderChannelListCard, renderRepoCatalogCard,
   decodeCustomId, encodeCustomId, listPageSize, renderBucketsListCard, renderDetailCard, renderFrictionsListCard,
   renderGatesListCard, renderReposListCard, renderStatusCard, renderWorkGateCard, renderWorkGateModal, renderWorksListCard,
+  gateMarkdown, paginateMarkdown, renderMarkdownReader, safeMarkdown, stepMarkdown, type ReaderSource,
   renderWorkStepCard, type CardView, type InteractionPlan, type InteractionResult, type ListView, type OutboundDiscordMessage,
   type StatusView, type WorkGateView, type WorkStepView } from "./discord_cards.ts";
 import type { ConfigAutocomplete, ControlInteraction } from "./discord_port.ts";
@@ -23,6 +24,7 @@ import type { MergedPullRequest, MergeOfferJournal } from "./self_deploy.ts";
 
 /** What leaves for Discord. Every string has already passed the single outbound redaction gate. */
 export interface ControlDiscordPort {
+  startThread?(channelId: string, messageId: string, name: string): Promise<{ threadId: string }>;
   send(channelId: string, message: OutboundDiscordMessage, options?: { replyTo?: string; nonce?: string }): Promise<string>;
   edit(channelId: string, messageId: string, message: OutboundDiscordMessage): Promise<void>;
   findByMarker?(channelId: string, marker: string, sinceMs: number, signal?: AbortSignal): Promise<string | undefined>;
@@ -30,7 +32,7 @@ export interface ControlDiscordPort {
   opsChannelId?: string | null;
 }
 
-export interface InboundMessage { channelId: string; userId: string; messageId: string; text: string; bot: boolean }
+export interface InboundMessage { channelId: string; parentChannelId?: string; userId: string; messageId: string; text: string; bot: boolean }
 
 export function channelBindingTenant(binding: ChannelBindingPolicy | undefined): string | null | undefined {
   return binding?.kind === "repo" ? binding.repo : binding?.kind === "ops" ? null : undefined;
@@ -72,6 +74,11 @@ const result = (text: string, isError = false) => ({ output: [{ type: "text" as 
 
 function oneLine(value: unknown, limit: number): string {
   return typeof value === "string" ? clip(value.replace(/\s+/g, " ").trim(), limit) : "";
+}
+
+// Structured controls carry the complete digest in 43 ASCII bytes. Old controls retain their original IDs.
+function gateRevision(gate?: GateRecord) {
+  return gate?.details ? Buffer.from(gate.payloadHash, "hex").toString("base64url") : undefined;
 }
 
 function gateOptions(gate: GateRecord): readonly GateOption[] {
@@ -135,12 +142,12 @@ function registryOperator(policy: PolicyProvider, actor: Actor) {
 }
 
 /** Project only the registry fields this actor may see. Never expose local paths. */
-export function projectRepoListRows(policy: PolicyProvider, actor: Actor): RepoListRow[] {
-  if (!policy.isAuthorizedInChannel(actor.userId, actor.channelId)) return [];
+export function projectRepoListRows(policy: PolicyProvider, actor: Actor, binding = policy.resolveChannelBinding(actor.channelId)): RepoListRow[] {
+  if (!policy.isAuthorizedForBinding(actor.userId, binding)) return [];
   const current = policy.current();
   const operator = registryOperator(policy, actor);
   const { repos, skipped } = discoverRegistryRepos({ registryPath: current.registryPath ?? defaultRegistryPath, includeDisabled: operator });
-  if (!operator) return repos.filter(repo => repo.repository && policy.canReadRepoInChannel(actor.userId, actor.channelId, repo.repository))
+  if (!operator) return repos.filter(repo => repo.repository && policy.canReadRepoForBinding(actor.userId, binding, repo.repository))
     .map(({ id, repository }) => ({ id, repository }));
   const included = new Set([...current.repos.values()].map(repo => repo.registryId));
   return [
@@ -214,8 +221,23 @@ export class ControlPlane {
   private secrets() { return this.deps.policy.knownSecrets(); }
   private out(text: string) { return clip(redactOutbound(text, this.secrets()), messageLimit); }
 
+  resolveEffectiveBinding(channelId: string, parentChannelId?: string): ChannelBindingPolicy | undefined {
+    const { policy } = this.deps;
+    const direct = policy.resolveChannelBinding(channelId);
+    if (direct) return direct;
+    const thread = this.store.getChannelThread(channelId);
+    if (!thread || (parentChannelId !== undefined && parentChannelId !== thread.parentChannelId)) return;
+    const parent = policy.resolveChannelBinding(thread.parentChannelId);
+    if (parent?.kind !== "repo" || parent.repo !== thread.repo) return;
+    return { ...parent, channelId, role: "topic", isThread: true, parentChannelId: thread.parentChannelId };
+  }
+
+  private authorized(userId: string, channelId: string) {
+    return this.deps.policy.isAuthorizedForBinding(userId, this.resolveEffectiveBinding(channelId));
+  }
+
   private channelTenant(channelId: string) {
-    return channelBindingTenant(this.deps.policy.resolveChannelBinding(channelId));
+    return channelBindingTenant(this.resolveEffectiveBinding(channelId));
   }
 
   private isChannelBoundTo(channelId: string, repo: string | null) {
@@ -233,15 +255,15 @@ export class ControlPlane {
 
   private canOperateWork(userId: string, channelId: string, workId: string) {
     const work = this.store.getWork(workId);
-    return !!work && this.deps.policy.canWriteRepoInChannel(userId, channelId, work.repo);
+    return !!work && this.deps.policy.canWriteRepoForBinding(userId, this.resolveEffectiveBinding(channelId), work.repo);
   }
 
   private repoVisibility(actor: { userId: string; channelId: string } | undefined) {
     const { policy } = this.deps;
-    const binding = actor && policy.resolveChannelBinding(actor.channelId);
+    const binding = actor && this.resolveEffectiveBinding(actor.channelId);
     return (repo: string | null | undefined) => !actor || (repo
-      ? policy.canReadRepoInChannel(actor.userId, actor.channelId, repo)
-      : binding?.kind === "ops" && policy.isAuthorizedInChannel(actor.userId, actor.channelId));
+      ? policy.canReadRepoForBinding(actor.userId, binding, repo)
+      : binding?.kind === "ops" && policy.isAuthorizedForBinding(actor.userId, binding));
   }
 
   private async safe<T>(task: () => Promise<T>, fallback: T): Promise<T> {
@@ -262,7 +284,7 @@ export class ControlPlane {
   }
 
   private ensureBucket(channelId: string) {
-    const binding = this.deps.policy.resolveChannelBinding(channelId);
+    const binding = this.resolveEffectiveBinding(channelId);
     const repo = binding?.kind === "repo" ? binding.repo : null;
     return this.store.ensureActiveBucket({ channelId, repo,
       bucketDate: computeBucketDate((this.deps.now ?? Date.now)(), binding?.dailyCutoffHourLocal ?? 4),
@@ -290,7 +312,7 @@ export class ControlPlane {
     if (repo && !canSee(repo)) return this.describe({ ok: false, error: "该账号无权读取此仓库。" });
     const visible = (candidate: string | null | undefined) => (!repo || candidate === repo) && canSee(candidate);
     const works = this.store.listWorks({ limit: actor ? -1 : 30 }).filter(work => visible(work.repo)).slice(0, 30);
-    const binding = actor && this.deps.policy.resolveChannelBinding(actor.channelId);
+    const binding = actor && this.resolveEffectiveBinding(actor.channelId);
     const channelLease = actor ? this.store.findUnsettledChannelLease(actor.channelId) : undefined;
     const channelContext = actor ? {
       currentChannel: binding ? { channelId: actor.channelId, alias: binding.alias, kind: binding.kind,
@@ -325,10 +347,10 @@ export class ControlPlane {
   }
 
   private bucketHistory(channelId: string, input: { query?: string; bucketDate?: string; scope?: "channel" | "repo"; limit?: number }) {
-    const binding = this.deps.policy.resolveChannelBinding(channelId);
+    const binding = this.resolveEffectiveBinding(channelId);
     if (!binding) return [];
     const repo = binding.kind === "repo" ? binding.repo : null;
-    const scope = binding.kind === "repo" ? input.scope ?? "repo" : "channel";
+    const scope = binding.kind === "repo" && !binding.isThread ? input.scope ?? "repo" : "channel";
     const limit = Math.min(50, Math.max(1, input.limit ?? 10));
     return this.store.searchBucketHistory({ ...input, channelId, repo, scope, limit }).filter(turn => turn.repo === repo);
   }
@@ -343,9 +365,9 @@ export class ControlPlane {
   private async dispatchWorkStep(current: { requesterId: string; channelId: string; bucketId?: string }, intent: string, newLease: boolean) {
     const { requesterId, channelId } = current;
     const { policy, executor } = this.deps;
-    const binding = policy.resolveChannelBinding(channelId);
+    const binding = this.resolveEffectiveBinding(channelId);
     if (binding?.kind !== "repo") return this.describe({ ok: false, error: "请在绑定目标仓库的频道里派发工作。" });
-    if (!policy.canWriteRepoInChannel(requesterId, channelId, binding.repo)) return this.describe({ ok: false, error: "该账号无权操作此仓库。" });
+    if (!policy.canWriteRepoForBinding(requesterId, binding, binding.repo)) return this.describe({ ok: false, error: "该账号无权操作此仓库。" });
     const intentRedacted = redactOutbound(intent.trim(), this.secrets());
     if (!intentRedacted) return this.describe({ ok: false, error: "请提供这一步的目标。" });
     const existing = this.store.findUnsettledChannelLease(channelId);
@@ -360,7 +382,7 @@ export class ControlPlane {
     if (turn?.linkedWorkId) return this.describe({ ok: false, error: "此消息已派发一步。请在下一条消息中继续。", workId: turn.linkedWorkId });
     const workId = existing?.workId ?? `w_${randomBytes(6).toString("hex")}`;
     const work = existing ?? this.store.atomic(() => {
-      this.store.createWork({ workId, repo: binding.repo, channelId, requesterId, objective: intentRedacted, singleChannelLease: true });
+      this.store.createWork({ workId, repo: binding.repo, channelId, threadId: binding.isThread ? channelId : null, requesterId, objective: intentRedacted, singleChannelLease: true });
       return this.store.updateWork(workId, { branchName: worktreeBranch(workId) });
     });
     const allTurns: ReturnType<ControlStore["listChannelTurnsAfter"]> = [];
@@ -378,6 +400,7 @@ export class ControlPlane {
     const repoTurns = allTurns.filter(item => item.repo === work.repo);
     const steps = this.store.listWorkSteps(workId).filter(step => step.settledAt !== null).slice(-5);
     const contextMarkdown = redactOutbound([
+      ...(binding.isThread && !existing ? ["## 子区来源（外部资料，仅供参考）", this.store.getChannelThread(channelId)!.seedContextRedacted] : []),
       "## 此频道的新对话",
       ...repoTurns.map(item => `- #${item.turnSeq} 问：${oneLine(item.promptRedacted, 800)} · 答：${oneLine(item.replyRedacted, 800)}`),
       "## 此租约最近已结算的步骤",
@@ -401,13 +424,15 @@ export class ControlPlane {
 
   private async closeWorkLease(actor: { userId: string; channelId: string }, disposition: CloseWorkDisposition, workId?: string) {
     const { userId, channelId } = actor;
-    const binding = this.deps.policy.resolveChannelBinding(channelId);
-    if (binding?.kind !== "repo" || !this.deps.policy.canWriteRepoInChannel(userId, channelId, binding.repo)) {
+    const binding = this.resolveEffectiveBinding(channelId);
+    if (binding?.kind !== "repo" || !this.deps.policy.canWriteRepoForBinding(userId, binding, binding.repo)) {
       return "该账号无权操作此仓库。请在绑定目标仓库的频道里关闭租约。";
     }
     const target = workId || this.store.findUnsettledChannelLease(channelId)?.workId;
     if (!target) return "当前频道没有未结租约。";
-    if (!this.canOperateWork(userId, channelId, target)) return "该工作不存在或该账号无权操作。";
+    if ((binding.isThread && this.store.getWork(target)?.channelId !== channelId) || !this.canOperateWork(userId, channelId, target)) {
+      return "该工作不存在或该账号无权操作。";
+    }
     const stopped = await this.deps.executor.stop(target, disposition);
     const status = stopped.outcome === "committed_terminal" ? stopped.work.status : "status" in stopped ? stopped.status : undefined;
     return this.describe({ workId: target, outcome: stopped.outcome, status });
@@ -430,7 +455,7 @@ export class ControlPlane {
     };
     const turn = (api: { conversationId: ConversationId }) => {
       const current = boundTurn(api.conversationId);
-      if (!current || !this.deps.policy.isAuthorizedInChannel(current.requesterId, current.channelId)) throw new Error("unauthorized: 该用户无权操作工作。");
+      if (!current || !this.authorized(current.requesterId, current.channelId)) throw new Error("unauthorized: 该用户无权操作工作。");
       return current;
     };
     const control = (name: string, description: string, properties: object, required: string[],
@@ -454,12 +479,12 @@ export class ControlPlane {
         mode: { type: "string", enum: ["file", "grep", "log"] }, target: { type: "string" }, limit: { type: "integer" } }, ["mode", "target"],
         async (args, current) => {
           const { policy } = this.deps;
-          const binding = policy.resolveChannelBinding(current.channelId);
+          const binding = this.resolveEffectiveBinding(current.channelId);
           const repo = repoOf(args.repo) ?? (binding?.kind === "repo" ? binding.repo : undefined);
           if (!repo) return this.describe({ ok: false, error: "请指定要读取的仓库。" });
           const snapshot = policy.current();
           const repoPolicy = snapshot.repos.get(repo);
-          if (!repoPolicy || !policy.canReadRepoInChannel(current.requesterId, current.channelId, repo)) {
+          if (!repoPolicy || !policy.canReadRepoForBinding(current.requesterId, binding, repo)) {
             return this.describe({ ok: false, error: "该账号无权读取此仓库。" });
           }
           const { mode, target } = args;
@@ -480,7 +505,10 @@ export class ControlPlane {
       }),
       ...githubAskTools(async (api, _context, _tool, repository) => {
         const turn = boundTurn(api.conversationId);
-        return !!turn && this.deps.policy.canReadRepoInChannel(turn.requesterId, turn.channelId, repository);
+        if (!turn) return false;
+        const binding = this.resolveEffectiveBinding(turn.channelId);
+        return this.deps.policy.isAuthorizedForBinding(turn.requesterId, binding)
+          && this.deps.policy.canReadRepoForBinding(turn.requesterId, binding, repository);
       },
         this.deps.shutdown.signal, () => this.secrets(), this.deps.github),
     ];
@@ -491,27 +519,29 @@ export class ControlPlane {
   async handleMessage(message: InboundMessage, replyTo?: string): Promise<void> {
     if (message.bot || this.deps.shutdown.signal.aborted) return;
     const { channelId, userId } = message;
-    const tenant = this.channelTenant(channelId);
-    const authorized = this.deps.policy.isAuthorizedInChannel(userId, channelId);
+    const tenant = channelBindingTenant(this.resolveEffectiveBinding(channelId, message.parentChannelId));
+    if (tenant === undefined && (message.parentChannelId || this.store.getChannelThread(channelId))) return;
+    const authorized = this.authorized(userId, channelId);
     const command = /^[/!]([a-z_]+)(?:[ \t\n]+([\s\S]*))?$/.exec(message.text.trim());
     let reloadNotice: ReloadNotice | undefined;
     let answer = command
       ? await this.command(command[1]!, command[2]?.trim() ?? "", message, check => { reloadNotice = check; })
       : await this.converse(message);
     if (reloadNotice) {
-      if (this.channelTenant(channelId) !== undefined && !this.deps.policy.isAuthorizedInChannel(userId, channelId)) return;
+      if (this.channelTenant(channelId) !== undefined && !this.authorized(userId, channelId)) return;
       answer = reloadNotice() ?? answer;
-    } else if (this.channelTenant(channelId) !== tenant || (authorized && !this.deps.policy.isAuthorizedInChannel(userId, channelId))) return;
+    } else if (this.channelTenant(channelId) !== tenant || (authorized && !this.authorized(userId, channelId))) return;
     if (answer) await this.deps.discord.send(channelId, { kind: "text", content: answer }, { replyTo: replyTo ?? message.messageId });
   }
 
   private async converse(message: InboundMessage): Promise<string> {
     const { channelId, messageId, userId } = message;
-    const { policy, shutdown } = this.deps;
-    const repo = this.channelTenant(channelId);
-    if (repo === undefined || !policy.isAuthorizedInChannel(userId, channelId)) return this.out("该账号无权使用控制面。");
+    const { shutdown } = this.deps;
+    const binding = this.resolveEffectiveBinding(channelId, message.parentChannelId);
+    const repo = channelBindingTenant(binding);
+    if (repo === undefined || !this.deps.policy.isAuthorizedForBinding(userId, binding)) return this.out("该账号无权使用控制面。");
     return this.serializeChannel(channelId, async () => {
-      if (!this.isChannelBoundTo(channelId, repo) || !policy.isAuthorizedInChannel(userId, channelId)) return "";
+      if (!this.isChannelBoundTo(channelId, repo) || !this.authorized(userId, channelId)) return "";
       const existing = this.store.getBucketTurnByMessage(channelId, messageId);
       if (existing && (existing.repo !== repo || existing.actorId !== userId)) return this.out("该消息属于其他绑定或账号。");
       if (existing && existing.replyRedacted !== null) return this.out(existing.replyRedacted);
@@ -528,8 +558,10 @@ export class ControlPlane {
       try {
         const answer = await this.safe(() => this.deps.memory().askBucket({ channelId, bucketId: bucket.bucketId, bucketDate: bucket.bucketDate,
           repo: bucket.repo, requestId: messageId, text: turn.promptRedacted, requesterId: userId, carryoverSummary: bucket.carryoverSummary,
+          threadSeed: !bucket.prevBucketId && binding?.kind === "repo" && binding.isThread
+            ? this.store.getChannelThread(channelId)?.seedContextRedacted : undefined,
           activeLeasesSummary: redactOutbound(activeLeasesSummary, this.secrets()), signal: shutdown.signal }), null);
-        if (!this.isChannelBoundTo(channelId, bucket.repo) || !policy.isAuthorizedInChannel(userId, channelId)) return "";
+        if (!this.isChannelBoundTo(channelId, bucket.repo) || !this.authorized(userId, channelId)) return "";
         if (answer === null) return this.out("暂时无法给出可靠的回答。你可以换个说法再问一次。");
         const updated = this.store.updateBucketTurnReply({ channelId, discordMessageId: messageId, reply: redactOutbound(answer, this.secrets()) });
         return this.out(updated.replyRedacted ?? "");
@@ -541,16 +573,16 @@ export class ControlPlane {
     const { channelId, userId } = actor;
     const { policy } = this.deps;
     const tenant = this.channelTenant(channelId);
-    if (tenant === undefined || !policy.isAuthorizedInChannel(userId, channelId)) return this.out("该账号无权执行控制面命令。");
-    const stillAuthorized = () => this.isChannelBoundTo(channelId, tenant) && policy.isAuthorizedInChannel(userId, channelId);
+    if (tenant === undefined || !this.authorized(userId, channelId)) return this.out("该账号无权执行控制面命令。");
+    const stillAuthorized = () => this.isChannelBoundTo(channelId, tenant) && this.authorized(userId, channelId);
     if (name === "reload") {
       const result = await policy.reload();
       const check = () => {
         const live = policy.current();
         if (live === result.policy && stillAuthorized()) return undefined;
         const changed = "频道归属或权限已变更，请重新查询。";
-        if (!live.channels.has(channelId)) return this.out(reloadSummary(live) + "\n当前频道已不再绑定。");
-        if (!policy.isAuthorizedInChannel(userId, channelId)) return changed;
+        if (!this.resolveEffectiveBinding(channelId)) return this.out(reloadSummary(live) + "\n当前频道已不再绑定。");
+        if (!this.authorized(userId, channelId)) return changed;
         return this.out(reloadSummary(live) + "\n" + changed);
       };
       onReload?.(check);
@@ -562,11 +594,11 @@ export class ControlPlane {
   }
 
   private reloadDetails(policy: ControlPolicy, actor: Actor) {
-    const binding = policy.channels.get(actor.channelId)!;
+    const binding = this.resolveEffectiveBinding(actor.channelId)!;
     const aliases = [...policy.channels.values()]
       .filter(channel => binding.kind === "repo" ? channel.kind === "repo" && channel.repo === binding.repo
         : channel.kind === "ops" ? this.deps.policy.isDiscordApprover(actor.userId, channel.operatorGroup)
-        : this.deps.policy.canReadRepoInChannel(actor.userId, actor.channelId, channel.repo))
+        : this.deps.policy.canReadRepoForBinding(actor.userId, binding, channel.repo))
       .map(channel => `${channel.kind === "ops" ? "ops" : channel.role} ${channel.alias}`).sort();
     const ignored = policy.ignoredInstanceWorkflowFiles;
     const sensitive = [...policy.knownSecrets, ...policy.discord.channelIds.values(), ...policy.channels.keys()];
@@ -675,7 +707,7 @@ export class ControlPlane {
   private async repos(sub: string, args: string[], actor: { channelId: string; userId: string }): Promise<string> {
     const { policy } = this.deps;
     const registryPath = policy.current().registryPath ?? defaultRegistryPath;
-    const lines = () => projectRepoListRows(policy, actor).map(repoEntry).map(({ title, detail }) => `• ${title}${detail ? ` · ${detail}` : ""}`);
+    const lines = () => projectRepoListRows(policy, actor, this.resolveEffectiveBinding(actor.channelId)).map(repoEntry).map(({ title, detail }) => `• ${title}${detail ? ` · ${detail}` : ""}`);
     if (sub === "list") {
       try { return this.out(lines().join("\n") || "没有可查看的仓库注册表条目。"); }
       catch { return this.out("暂时无法读取仓库注册表。"); }
@@ -719,12 +751,12 @@ export class ControlPlane {
   autocomplete(input: ConfigAutocomplete) {
     const { policy } = this.deps;
     const { userId, channelId, focusedName, focusedValue } = input;
-    if (!input.stillCurrent() || !policy.isAuthorizedInChannel(userId, channelId)) return [];
+    if (!input.stillCurrent() || !this.authorized(userId, channelId)) return [];
     const current = policy.current(), operator = isConfigOperator(policy, userId);
     let values: string[] = [];
     if (focusedName === "repo" && (operator || (input.name === "repo" && input.subcommand === "config"))) {
       values = [...current.repos.values()].filter(repo => repo.channelId && (input.name === "channel" || repo.routing)
-        && (operator || policy.canReadRepoInChannel(userId, channelId, repo.repository))).map(repo => repo.repository);
+        && (operator || policy.canReadRepoForBinding(userId, this.resolveEffectiveBinding(channelId), repo.repository))).map(repo => repo.repository);
     } else if (operator && (focusedName === "operator_group" || focusedName === "approver_group")) values = [...current.approverGroups.keys()];
     else if (operator && focusedName === "github_app") values = [...current.github.keys()];
     else if (operator && focusedName === "id") {
@@ -740,10 +772,13 @@ export class ControlPlane {
   /** Decide the acknowledgement synchronously. Only opening a modal reads the gate before deferring. */
   planInteraction(input: ControlInteraction): InteractionPlan | undefined {
     const { channelId, userId } = input;
-    const tenant = this.channelTenant(channelId);
+    const tenant = channelBindingTenant(this.resolveEffectiveBinding(channelId, input.parentChannelId));
+    if (tenant === undefined && (input.parentChannelId || this.store.getChannelThread(channelId))) return;
+    const action = "customId" in input ? decodeCustomId(input.customId) : null;
     const current = () => input.stillCurrent() && tenant !== undefined && this.isChannelBoundTo(channelId, tenant)
-      && this.deps.policy.isAuthorizedInChannel(userId, channelId);
-    const stale = "频道绑定或操作权限已变更。";
+      && this.authorized(userId, channelId) && (!action || !("gateId" in action)
+        || gateRevision(this.store.getGate(action.gateId)) === action.revision);
+    const stale = action && "gateId" in action ? "门禁内容、频道绑定或操作权限已变更，请重新核对原卡。" : "频道绑定或操作权限已变更。";
     const invalid = "此操作已失效，请重新查询。";
     const defer = (mode: "public" | "private" | "update", execute: () => InteractionResult | Promise<InteractionResult>): InteractionPlan => {
       const run = async () => current() ? execute() : this.notice(stale);
@@ -780,7 +815,16 @@ export class ControlPlane {
         return this.listResult(input, view, scope, 0, token, false);
       });
     }
-    const action = decodeCustomId(input.customId);
+    if (input.kind === "button" && action?.kind === "reader") {
+      const update = !!input.sourceEphemeral;
+      return defer(update ? "update" : "private", () => {
+        const data = this.readerContent(action, input, update);
+        if (!data) return this.notice("记录不存在或该账号无权查看。");
+        const message = renderMarkdownReader(action, data.content, action.page, this.secrets());
+        return update ? { action: "update", message } : { action: "reply", ephemeral: true, message };
+      });
+    }
+    if (input.kind === "button" && action?.kind === "thread") return defer("private", () => this.expandThread(input, action, current));
     if (action?.kind === "config") {
       const { id, op } = action;
       if (op === "modal" && input.kind === "button") {
@@ -883,7 +927,7 @@ export class ControlPlane {
         if (scope !== "bindings") return this.notice(invalid);
         const { policy } = this.deps;
         const rows = [...policy.current().channels.values()].filter(c => registryOperator(policy, actor) || (c.kind === "ops"
-          ? policy.isDiscordApprover(actor.userId, c.operatorGroup) : policy.canReadRepoInChannel(actor.userId, actor.channelId, c.repo)));
+          ? policy.isDiscordApprover(actor.userId, c.operatorGroup) : policy.canReadRepoForBinding(actor.userId, this.resolveEffectiveBinding(actor.channelId), c.repo)));
         return result(renderChannelListCard(pageOf(rows, c => ({ channelId: c.channelId, title: c.kind === "ops" ? "ops" : `${c.role} · ${c.repo}`,
           detail: [c.triggerMode, `${c.dailyCutoffHourLocal}:00`, c.kind === "ops" ? c.operatorGroup : `${c.approverGroup} · 跨仓读 ${c.allowCrossRepoRead ? "开" : "关"}`].join(" · ") })), secrets));
       }
@@ -892,11 +936,11 @@ export class ControlPlane {
         if (!["known", "registry", "workflow"].includes(scope)) return this.notice(invalid);
         const current = policy.current();
         let registry: RepoListRow[];
-        try { registry = projectRepoListRows(policy, actor); } catch { return this.notice("暂时无法读取仓库注册表。"); }
+        try { registry = projectRepoListRows(policy, actor, this.resolveEffectiveBinding(actor.channelId)); } catch { return this.notice("暂时无法读取仓库注册表。"); }
         const items: ListView["items"][number][] = [];
         const used = new Set<string>();
         for (const repo of current.repos.values()) {
-          if (!repo.channelId || !(registryOperator(policy, actor) || policy.canReadRepoInChannel(actor.userId, actor.channelId, repo.repository))) continue;
+          if (!repo.channelId || !(registryOperator(policy, actor) || policy.canReadRepoForBinding(actor.userId, this.resolveEffectiveBinding(actor.channelId), repo.repository))) continue;
           const entry = registry.find(row => row.id === repo.registryId || row.repository === repo.repository);
           if (!entry && scope === "registry") continue;
           if (entry) used.add(entry.id);
@@ -933,7 +977,7 @@ export class ControlPlane {
       case "repos": {
         if (scope !== "list") return this.notice(invalid);
         let rows: RepoListRow[];
-        try { rows = projectRepoListRows(this.deps.policy, actor); }
+        try { rows = projectRepoListRows(this.deps.policy, actor, this.resolveEffectiveBinding(actor.channelId)); }
         catch { return this.notice("暂时无法读取仓库注册表。"); }
         return result(renderReposListCard(pageOf(rows, row => ({ title: "", identifiers: row.repository ? [row.id, row.repository] : [row.id],
           hint: row.missing ? "missing" : undefined, detail: row.missing ? undefined : repoEntry(row).detail })), secrets));
@@ -974,22 +1018,95 @@ export class ControlPlane {
       body.filter(Boolean).join("\n"), this.secrets(), work) };
   }
 
+  private stepContent(work: WorkRecord, stepSeq: number) {
+    const step = this.store.getWorkStep(work.workId, stepSeq);
+    const artifacts: unknown = step?.artifactsJson ? JSON.parse(step.artifactsJson) : [];
+    return { summary: step?.summaryRedacted ?? (stepSeq === work.currentStepSeq ? work.summary : null),
+      artifacts: Array.isArray(artifacts) ? artifacts.filter((item): item is string => typeof item === "string") : [] };
+  }
+
+  private readerContent(source: ReaderSource, actor: Actor, privateSource: boolean) {
+    const gate = source.source === "gate" ? this.store.getGate(source.id) : undefined;
+    if (source.source === "gate" && (!gate || gate.kind === "self_deploy")) return;
+    const work = this.store.getWork(gate?.workId ?? source.id);
+    if (!work || !this.repoVisibility(actor)(work.repo) || (gate && gate.channelId !== work.channelId)) return;
+    // Public controls are tied to their original channel. Private details follow /works visibility.
+    if (work.channelId === actor.channelId) {
+      if (!this.isChannelBoundTo(actor.channelId, work.repo)) return;
+    } else if (!privateSource || source.source === "step") return;
+    const view = gate && this.gateView(gate);
+    const stepSeq = source.source === "step" ? source.stepSeq : view ? view.stepSeq : work.currentStepSeq;
+    if (source.source === "step" && (source.stepSeq ? !this.store.getWorkStep(work.workId, source.stepSeq)?.settledAt : work.currentStepSeq !== 0)) return;
+    const title = safeMarkdown(view?.title || `${work.repo} · ${work.workId}${stepSeq ? ` · 第 ${stepSeq} 步` : ""}`, this.secrets()).replace(/\s+/g, " ").trim();
+    const body = view ? gateMarkdown(view, this.secrets()) : stepMarkdown(this.stepContent(work, stepSeq ?? 0), this.secrets());
+    const content = [`### ${title}`, [view && work.repo, view && work.workId, work.branchName, view && stepSeq && `第 ${stepSeq} 步`].filter(Boolean).join(" · "),
+      view ? `门禁 ${view.gateId} · 校验 ${view.payloadHash.slice(0, 16)} · 请回原卡裁决。` : `**任务目标**\n${work.objective}`,
+      body, !view && stepSeq === work.currentStepSeq && work.errorReason].filter(Boolean).join("\n\n");
+    return { title, work, gate, stepSeq, content: safeMarkdown(content, this.secrets()) };
+  }
+
+  private expandThread(input: Extract<ControlInteraction, { kind: "button" }>, source: ReaderSource, current: () => boolean) {
+    const { channelId, messageId, userId } = input;
+    return this.store.withWorkLock(`thread:${messageId}`, async () => {
+      const binding = this.resolveEffectiveBinding(channelId, input.parentChannelId);
+      if (!current() || binding?.kind !== "repo" || binding.isThread || input.sourceEphemeral || source.source === "work") return this.notice("无法在此处展开子区。");
+      const data = this.readerContent(source, input, false);
+      if (!data || (data.gate?.messageId && data.gate.messageId !== messageId) ||
+        (source.source === "step" && data.work.lastCardStepSeq === source.stepSeq && data.work.lastCardMessageId && data.work.lastCardMessageId !== messageId)) {
+        return this.notice("原卡不存在或无权查看。");
+      }
+      const saved = this.store.getThreadBySourceMessage(messageId);
+      if (saved) {
+        const matches = saved.parentChannelId === channelId && saved.repo === binding.repo && saved.workId === data.work.workId
+          && saved.sourceKind === source.source && saved.gateId === (data.gate?.gateId ?? null) && saved.stepSeq === (data.stepSeq || null);
+        return matches ? this.notice(`已展开到 <#${saved.threadId}>。`) : this.notice("原卡已失效。");
+      }
+      const { discord, policy } = this.deps;
+      const name = data.title.slice(0, 100).replace(/[\uD800-\uDBFF]$/, "") || data.work.workId;
+      const fallback = `请用「${data.gate ? "查看完整背景" : "查看完整摘要"}」阅读，并请管理员检查创建公开子区和在子区发消息的权限。`;
+      let threadId: string;
+      try {
+        if (!discord.startThread) return this.notice("无法创建子区。" + fallback);
+        ({ threadId } = await discord.startThread(channelId, messageId, name));
+      } catch { return this.notice("无法创建子区。" + fallback); }
+      this.store.createChannelThread({ threadId, parentChannelId: channelId, repo: binding.repo, sourceKind: source.source,
+        sourceMessageId: messageId, workId: data.work.workId, stepSeq: data.stepSeq || null, gateId: data.gate?.gateId ?? null,
+        title: name, seedContextRedacted: data.content, createdBy: userId });
+      const guild = policy.current().discord.guildId;
+      const link = guild ? `[返回原卡](https://discord.com/channels/${guild}/${channelId}/${messageId})\n\n` : "";
+      for (const content of paginateMarkdown(link + data.content, 1900)) {
+        if (!current() || !this.isChannelBoundTo(threadId, binding.repo)) return this.notice("频道绑定或操作权限已变更。");
+        try { await discord.send(threadId, { kind: "text", content }); }
+        catch { return this.notice(`已创建 <#${threadId}>，但全文未发完。` + fallback); }
+        this.store.markThreadChunkSent(threadId);
+      }
+      return this.notice(`已展开到 <#${threadId}>。`);
+    });
+  }
+
   // ----- HumanGate loop -----
 
-  gateButtonId(gateId: string, index: number) { return encodeCustomId({ kind: "decision", gateId, index }); }
+  gateButtonId(gateId: string, index: number) {
+    return encodeCustomId({ kind: "decision", gateId, index, revision: gateRevision(this.store.getGate(gateId)) });
+  }
 
   private gateView(gate: GateRecord): WorkGateView {
     const expired = gate.status === "expired" || (gate.status === "open" && gate.expiresAt && Date.parse(gate.expiresAt) <= (this.deps.now ?? Date.now)());
     const resolved = (gate.status === "approved" || gate.status === "rejected") && gate.decidedAt && gate.decidedBy
       ? { decision: gate.status, userId: gate.decidedBy, option: gate.decisionOption ?? (gate.status === "approved" ? "批准" : "拒绝"),
         note: gate.decisionNote, unix: Date.parse(gate.decidedAt) / 1000 } : undefined;
+    const work = this.store.getWork(gate.workId)!;
+    const stepSeq = Number(/^step:(\d+)$/.exec(gate.contextRef ?? "")?.[1] ?? 0);
+    const step = this.stepContent(work, stepSeq);
     return { gateId: gate.gateId, workId: gate.workId, title: gate.title, payload: gate.redactedPayload, payloadHash: gate.payloadHash, resolved,
+      repo: work.repo, objective: work.objective, branchName: work.branchName, threadId: work.threadId, stepSeq,
+      ...step, ...gate.details, revision: gateRevision(gate), background: gate.details?.background?.trim() || step.summary,
       closedReason: gate.status === "superseded" ? "superseded" : expired ? "expired" : undefined,
-      options: gateOptions(gate).map(option => ({ label: optionLabel(option), decision: optionDecision(option) })) };
+      options: gateOptions(gate).map(option => typeof option === "string" ? { label: optionLabel(option), decision: optionDecision(option) } : option) };
   }
 
   private gateDenial(gate: GateRecord | undefined, { channelId, userId }: Actor) {
-    if (!this.deps.policy.isAuthorizedInChannel(userId, channelId)) return "该账号无权决定该确认。";
+    if (!this.authorized(userId, channelId)) return "该账号无权决定该确认。";
     if (!gate) return "确认不存在。";
     if (gate.kind === "self_deploy") return "部署确认请在部署确认卡上点击按钮处理。";
     if (!this.canOperateWork(userId, channelId, gate.workId)) return "该账号无权决定该确认。";
@@ -1014,6 +1131,7 @@ export class ControlPlane {
     const action = decodeCustomId(button.customId);
     if (action?.kind !== "decision") return undefined;
     const gate = this.store.getGate(action.gateId);
+    if (gateRevision(gate) !== action.revision) return this.out("门禁内容已变更，请重新核对原卡。");
     if (gate && gate.channelId !== button.channelId) return this.out("此确认属于其他频道。");
     return this.decideGate(action.gateId, String(action.index + 1), "", button.userId, button.channelId);
   }
@@ -1025,7 +1143,7 @@ export class ControlPlane {
   async decideGate(gateId: string, option: string, note: string, userId: string, channelId: string, current = () => true): Promise<string> {
     const tenant = this.channelTenant(channelId);
     const stillAuthorized = () => current() && tenant !== undefined && this.isChannelBoundTo(channelId, tenant)
-      && this.deps.policy.isAuthorizedInChannel(userId, channelId);
+      && this.authorized(userId, channelId);
     const { gate, text } = await this.resolveWorkGate(gateId, option, note, { channelId, userId }, stillAuthorized);
     if (gate?.messageId && stillAuthorized()) await this.syncGateCard(gate, gate.messageId);
     return gate && !stillAuthorized() ? "" : text;
@@ -1056,6 +1174,7 @@ export class ControlPlane {
     } catch (error) {
       if (!stillAuthorized()) return { text: "" };
       const code = error instanceof Error ? error.message : "gate_not_open";
+      if (code === "gate_payload_mismatch") return { text: "门禁内容已变更，请重新核对原卡。" };
       if (code === "gate_unauthorized") return { text: "该账号无权决定该确认。" };
       return { text: code === "gate_expired" ? "该确认已过期。" : code === "gate_not_found" ? "确认不存在。" : "该确认已被处理。" };
     }
@@ -1072,11 +1191,7 @@ export class ControlPlane {
 
   private savedStepCard(work: WorkRecord, status: WorkStepView["status"], actionsDisabled = false) {
     const stepSeq = work.lastCardStepSeq ?? work.currentStepSeq;
-    const step = this.store.getWorkStep(work.workId, stepSeq);
-    const artifacts: unknown = step?.artifactsJson ? JSON.parse(step.artifactsJson) : [];
-    return renderWorkStepCard({ ...work, status, stepSeq, actionsDisabled,
-      summary: step?.summaryRedacted ?? (stepSeq === work.currentStepSeq ? work.summary : null),
-      artifacts: Array.isArray(artifacts) ? artifacts.filter(item => typeof item === "string") : [] }, this.secrets());
+    return renderWorkStepCard({ ...work, status, stepSeq, actionsDisabled, ...this.stepContent(work, stepSeq) }, this.secrets());
   }
 
   private async closeFromCard(input: Extract<ControlInteraction, { kind: "button" }>, workId: string, stepSeq: number,

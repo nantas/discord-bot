@@ -10,7 +10,7 @@ export type ChannelTriggerMode = "all_authorized" | "mention_only";
 
 export type ChannelBindingPolicy =
   | { kind: "ops"; channelId: string; alias: string; operatorGroup: string; triggerMode: ChannelTriggerMode; dailyCutoffHourLocal: number }
-  | { kind: "repo"; channelId: string; alias: string; repo: string; role: "primary" | "topic"; approverGroup: string;
+  | { kind: "repo"; channelId: string; alias: string; repo: string; role: "primary" | "topic"; approverGroup: string; isThread?: true; parentChannelId?: string;
       triggerMode: ChannelTriggerMode; dailyCutoffHourLocal: number; allowCrossRepoRead: boolean };
 
 /** One dispatchable repository: its trusted checkout, optional Discord binding and approval group. */
@@ -194,13 +194,19 @@ export class PolicyProvider {
   }
 
   isAuthorizedInChannel(userId: string, channelId: string): boolean {
-    const binding = this.resolveChannelBinding(channelId);
+    return this.isAuthorizedForBinding(userId, this.resolveChannelBinding(channelId));
+  }
+
+  isAuthorizedForBinding(userId: string, binding: ChannelBindingPolicy | undefined): boolean {
     return !!binding && this.isDiscordApprover(userId, binding.kind === "ops" ? binding.operatorGroup : binding.approverGroup);
   }
 
   canReadRepoInChannel(userId: string, channelId: string, targetRepo: string): boolean {
+    return this.canReadRepoForBinding(userId, this.resolveChannelBinding(channelId), targetRepo);
+  }
+
+  canReadRepoForBinding(userId: string, binding: ChannelBindingPolicy | undefined, targetRepo: string): boolean {
     const { channels, repos, approverGroups } = this.current();
-    const binding = channels.get(channelId);
     const target = repos.get(targetRepo.toLowerCase());
     if (!binding || !target || (binding.kind === "repo" && !binding.allowCrossRepoRead && binding.repo !== target.repository)) return false;
     if (target.approverGroup !== null && isApprover(approverGroups, "discordUserIds", userId, target.approverGroup)) return true;
@@ -211,7 +217,10 @@ export class PolicyProvider {
   }
 
   canWriteRepoInChannel(userId: string, channelId: string, targetRepo: string): boolean {
-    const binding = this.resolveChannelBinding(channelId);
+    return this.canWriteRepoForBinding(userId, this.resolveChannelBinding(channelId), targetRepo);
+  }
+
+  canWriteRepoForBinding(userId: string, binding: ChannelBindingPolicy | undefined, targetRepo: string): boolean {
     return binding?.kind === "repo" && binding.repo === targetRepo.toLowerCase()
       && this.isDiscordApprover(userId, binding.approverGroup);
   }

@@ -69,7 +69,7 @@ test("pending options keep their order and reversing them changes the hash", () 
   assert.notEqual(flipped.request.payload.payloadHash, prepared.request.payload.payloadHash);
 });
 
-test("more than 25 choices preserve the full signed attachment but fit the button budget", () => {
+test("more than 25 choices preserve the full signed snapshot but fit the button budget", () => {
   const options = Array.from({ length: 36 }, (_, index) => ({ id: `item${index}`, label: `选择 ${index}` }));
   const prepared = prepareHumanGate(input({ options, prompt: "文".repeat(3500), botProcessable: { background: "摘要", rationale: null } }));
   const message = renderHumanGatePayload(prepared);
@@ -78,9 +78,9 @@ test("more than 25 choices preserve the full signed attachment but fit the butto
   assert.match(message.previewText!, /另有 11 个选项未显示按钮/);
   assert.match(message.previewText!, /-# 确认编号 `[a-f0-9]{64}` · 校验 `[a-f0-9]{64}`/);
   assert.match(message.previewText!, /background: 摘要/);
-  assert.equal(message.files?.[0].data.toString(), prepared.fullText);
+  assert.equal(message.files, undefined);
   assert.match(prepared.fullText, /item35 选择 35/);
-  assert.equal(validateHumanGateReply(prepared.request, reply(prepared, { optionId: "item35" }), ["42"], { attachment: message.files![0].data }).optionId, "item35");
+  assert.equal(validateHumanGateReply(prepared.request, reply(prepared, { optionId: "item35" }), ["42"], { requireOverflowAttachment: true }).optionId, "item35");
 });
 
 test("maximum-length choice ID fits the Discord custom ID and round-trips", () => {
@@ -116,8 +116,8 @@ test("stale receipts, replayed clicks, and conflicting choices cannot settle a g
   assert.deepEqual([...settled], [gateId]);
 });
 
-test("overflow button accepts only the exact attachment on the presentation receipt", () => {
-  const prepared = prepareHumanGate(input({ prompt: "long 🧪\n".repeat(600) }));
+test("diff overflow button accepts only the exact attachment on the presentation receipt", () => {
+  const prepared = prepareHumanGate(input({ diff: "-a\n+b", prompt: "long 🧪\n".repeat(600) }));
   const [customId] = buttonIds(renderHumanGatePayload(prepared));
   const click = { customId, messageId: "card", user: { id: "42", bot: false } };
   let consumes = 0;
@@ -148,7 +148,7 @@ test("exact diff bytes survive the verbatim render and the attachment", () => {
 });
 
 test("normalized secrets are redacted before hashing and the uploaded bytes still validate", () => {
-  const prepared = prepareHumanGate(input({ draft: "x".repeat(3200) + " synthetic-\u200bcredential ASIAABCDEFGHIJKLMNOP", knownSecrets: ["synthetic-credential"] }));
+  const prepared = prepareHumanGate(input({ diff: "+updated", draft: "x".repeat(3200) + " synthetic-\u200bcredential ASIAABCDEFGHIJKLMNOP", knownSecrets: ["synthetic-credential"] }));
   const rendered = renderHumanGatePayload(prepared);
   const uploaded = rendered.files![0].data;
   assert.doesNotMatch(uploaded.toString(), /synthetic-|ASIA[A-Z]{16}/);
@@ -213,15 +213,24 @@ test("lone surrogates are rejected before verbatim text enters the hash or attac
   assert.throws(() => prepareHumanGate(input({ recognized: false, externalPayload: { nested: lone } })), /human_gate_verbatim/);
 });
 
-test("long payload splits into a preview, hash, attachment, and local deep link", () => {
+test("non-diff overflow validates the durable snapshot against the displayed hash without a file", () => {
+  const prepared = prepareHumanGate(input({ prompt: "long 🧪\n".repeat(600) }));
+  const [customId] = buttonIds(renderHumanGatePayload(prepared));
+  const click = { customId, messageId: "card", user: { id: "42", bot: false } };
+  const handle = () => handleHumanGateButtonInteraction(click, prepared.request, ["42"], receipt(prepared), () => true);
+  assert.equal(handle()?.optionId, "keep");
+  Object.assign(prepared.request.payload.verbatimRequired, { prompt: "changed" });
+  assert.throws(handle, /human_gate_hash/);
+});
+
+test("long payload splits into a preview, hash, and local deep link", () => {
   const prepared = prepareHumanGate(input({ prompt: "y".repeat(3500), options: [], kind: "approval" }));
   const rendered = renderHumanGatePayload(prepared);
   assert.equal(prepared.overflow, true);
-  assert.equal(prepared.attachment?.filename, `${gateId}.md`);
-  assert.equal(prepared.attachment?.bytes.toString("utf8"), prepared.fullText);
+  assert.equal(prepared.attachment, null);
   assertValidV2Message(rendered);
-  assert.ok(JSON.stringify(rendered.components).includes(`attachment://${gateId}.md`));
-  assert.equal(rendered.files?.[0]?.data.equals(prepared.attachment!.bytes), true);
+  assert.doesNotMatch(JSON.stringify(rendered.components), /attachment:\/\/|见附件/);
+  assert.equal(rendered.files, undefined);
   assert.equal(prepared.cardText.includes(prepared.request.payload.payloadHash), true);
   assert.equal(prepared.cardText.includes(prepared.deepLink), true);
   assert.equal(prepared.deepLink, `http://127.0.0.1:${port}/?gate=${gateId}`);
@@ -260,18 +269,18 @@ test("unrecognized external gate keeps unknown fields, redacts secrets, and reje
   })), /human_gate_downgrade/);
 });
 
-test("long unrecognized payload attaches bytes identical to the redacted payload", () => {
+test("long unrecognized payload preserves the redacted snapshot without an attachment", () => {
   const secret = `note ghp_abcdefghijklmnopqrstuvwxyz0123456789 ${"z".repeat(3600)} /Users/alice/proj`;
   const prepared = prepareHumanGate(input({ recognized: false, kind: "input", externalPayload: secret, options: [] }));
   const expected = `note [REDACTED] ${"z".repeat(3600)} [LOCAL PATH]`;
   assert.equal(prepared.fullText, expected);
   assert.equal(prepared.request.payload.verbatimRequired.rawRedactedPayload, expected);
-  assert.equal(prepared.attachment?.bytes.toString("utf8"), expected);
+  assert.equal(prepared.attachment, null);
   assert.equal(prepared.cardText.includes(prepared.deepLink), true);
   assert.equal(prepared.request.payload.botProcessable.rationale, null);
   const rendered = renderHumanGatePayload(prepared);
-  assert.equal(rendered.files?.[0]?.name, `${gateId}.md`);
-  assert.equal(rendered.files?.[0]?.data.equals(Buffer.from(expected)), true);
+  assert.equal(rendered.files, undefined);
+  assert.doesNotMatch(JSON.stringify(rendered.components), /attachment:\/\//);
 });
 
 test("tampered hash, attachment, actor, gate, and option are rejected", () => {
@@ -312,7 +321,7 @@ test("input replies are bounded", async () => {
   assert.throws(() => validateHumanGateReply(prepared.request, reply(prepared, { optionId: null, inputText: "x".repeat(1501) }), ["42"]), /human_gate_input/);
 });
 
-test("presentation send forwards the gate and exact multipart attachment to Discord REST", async () => {
+test("presentation send forwards the gate without a Markdown attachment to Discord REST", async () => {
   const requests: Parameters<REST["post"]>[1][] = [];
   const rest = { async post(_route, options) { requests.push(options); return { id: "message-1" }; } } satisfies Pick<REST, "post">;
   const presentation = discordPresentationPort({ rest: rest as REST, user: null });
@@ -321,7 +330,7 @@ test("presentation send forwards the gate and exact multipart attachment to Disc
   }));
   const result = await presentation.send("channel", { content: "", humanGate: prepared }, "nonce");
   assert.equal(result, "message-1");
-  assert.deepEqual(requests[0]?.files, [{ name: `${gateId}.md`, data: Buffer.from("full\n".repeat(1000)) }]);
+  assert.equal(requests[0]?.files, undefined);
   const body = renderHumanGatePayload(prepared);
   assertValidV2Message(body);
   assert.equal(body.flags, MessageFlags.IsComponentsV2);

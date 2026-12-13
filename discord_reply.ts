@@ -74,7 +74,7 @@ function isClosingFence(open: CodeFence, marker: string, rest: string) {
   return marker[0] === open.marker[0] && marker.length >= open.marker.length && !rest.trim();
 }
 
-export function codeFenceBoundaries(content: string) {
+export function codeFenceBoundaries(content: string, limit = discordReplyLimit) {
   // Standalone fences support up to three leading spaces. List-item fences are outside this grammar.
   const boundaries: { start: number; end: number; lineEnd: number; open?: CodeFence }[] = [];
   let open: CodeFence | undefined;
@@ -85,13 +85,13 @@ export function codeFenceBoundaries(content: string) {
     if (open) {
       if (!isClosingFence(open, marker, rest)) continue;
       const markerLength = line.indexOf(marker) + marker.length;
-      if (open.opener.length + markerLength > discordReplyLimit) continue;
+      if (open.opener.length + markerLength > limit) continue;
       boundaries.push({ start, end: start + markerLength, lineEnd });
       open = undefined;
     } else {
       const opener = line.endsWith("\n") ? line : `${line}\n`;
       // A fence that cannot fit around any payload cannot be reproduced in a Discord message.
-      if (opener.length + marker.length + 3 > discordReplyLimit) continue;
+      if (opener.length + marker.length + 3 > limit) continue;
       open = { opener, marker };
       boundaries.push({ start, end: lineEnd, lineEnd, open });
     }
@@ -107,7 +107,7 @@ function safeSplitPoint(content: string, end: number) {
   return splitsCrLf || splitsSurrogatePair ? end - 1 : end;
 }
 
-function keepFenceContext(content: string, start: number, end: number, open?: CodeFence) {
+function keepFenceContext(content: string, start: number, end: number, limit: number, open?: CodeFence) {
   if (content[end - 1] === "\n" || end === content.length) return end;
   const lineStart = content.lastIndexOf("\n", end - 1) + 1;
   const newline = content.indexOf("\n", end);
@@ -131,7 +131,7 @@ function keepFenceContext(content: string, start: number, end: number, open?: Co
   if (earlier === end) return end;
   const wrappers = open ? open.opener.length + open.marker.length + (newline === -1 ? 1 : 0) : 0;
   const canCutBeforeLine = lineStart > start && (open || content.slice(start, lineStart).trim());
-  if (canCutBeforeLine && lineEnd - lineStart + wrappers <= discordReplyLimit) return lineStart;
+  if (canCutBeforeLine && lineEnd - lineStart + wrappers <= limit) return lineStart;
 
   // A long line may need several parts. Neither fragment may acquire fence syntax at the cut.
   let candidate = safeSplitPoint(content, earlier);
@@ -151,12 +151,12 @@ function continuedLineLimit(content: string, start: number, open?: CodeFence) {
   return start + match[0].indexOf(match[1]) + (open?.marker.length ?? 3) - 1;
 }
 
-function* fencedReplyParts(content: string, maxParts: number, lastPartReserve = 0): Generator<ReplyPart> {
-  if (content.length <= discordReplyLimit) {
+function* fencedReplyParts(content: string, maxParts: number, lastPartReserve = 0, limit = discordReplyLimit, paginate = false): Generator<ReplyPart> {
+  if (!paginate && content.length <= limit) {
     if (content.trim()) yield { prefix: "", source: content, suffix: "" };
     return;
   }
-  const fences = codeFenceBoundaries(content);
+  const fences = codeFenceBoundaries(content, limit);
   const closing = (end: number, fence: CodeFence) => `${content[end - 1] === "\n" ? "" : "\n"}${fence.marker}`;
   let fenceIndex = 0;
   function cutAt(candidate: number) {
@@ -173,9 +173,10 @@ function* fencedReplyParts(content: string, maxParts: number, lastPartReserve = 
     const inherited = fences[fenceIndex - 1]?.open;
     const prefix = inherited?.opener ?? "";
     const reserve = count === maxParts - 1 ? lastPartReserve : 0;
-    const hardEnd = start + discordReplyLimit - prefix.length - reserve;
+    const hardEnd = start + limit - prefix.length - reserve;
     const maxEnd = Math.min(hardEnd, continuedLineLimit(content, start, inherited));
-    const finalSuffix = inherited && fences.at(-1)?.open === inherited ? closing(content.length, inherited) : "";
+    const unclosed = fences.at(-1)?.open;
+    const finalSuffix = unclosed && (paginate || unclosed === inherited) ? closing(content.length, unclosed) : "";
     if (content.length <= maxEnd && content.length + finalSuffix.length <= hardEnd) {
       const source = content.slice(start);
       if (prefix || source.trim()) yield { prefix, source, suffix: finalSuffix };
@@ -185,7 +186,9 @@ function* fencedReplyParts(content: string, maxParts: number, lastPartReserve = 
     const midpoint = start + Math.floor((maxEnd - start) / 2);
     const paragraph = Math.max(content.lastIndexOf("\n\n", maxEnd - 2) + 2, content.lastIndexOf("\r\n\r\n", maxEnd - 4) + 4);
     const line = content.lastIndexOf("\n", maxEnd - 1) + 1;
-    let cut = cutAt(paragraph >= midpoint ? paragraph : line >= midpoint ? line : maxEnd);
+    const heading = paginate ? content.lastIndexOf("\n#", maxEnd - 2) + 1 : 0;
+    const section = Math.max(heading, paragraph);
+    let cut = cutAt(section >= midpoint ? section : line >= midpoint ? line : maxEnd);
     if (!prefix && !cut.open && !content.slice(start, cut.end).trim()) cut = cutAt(maxEnd);
     const next = fences[cut.index];
     // Keep the closing marker with its code, even when the following newline will need its own part.
@@ -193,7 +196,7 @@ function* fencedReplyParts(content: string, maxParts: number, lastPartReserve = 
     while (cut.end > start) {
       const end = cut.open && cut.end + closing(cut.end, cut.open).length > hardEnd
         ? hardEnd - cut.open.marker.length - 1
-        : keepFenceContext(content, start, cut.end, cut.open);
+        : keepFenceContext(content, start, cut.end, limit, cut.open);
       if (end === cut.end) break;
       cut = cutAt(end);
     }
@@ -201,7 +204,12 @@ function* fencedReplyParts(content: string, maxParts: number, lastPartReserve = 
     if (cut.end <= start) return;
     const source = content.slice(start, cut.end);
     const suffix = cut.open ? closing(cut.end, cut.open) : "";
-    if (!prefix && !suffix && !source.trim()) return;
+    if (!prefix && !suffix && !source.trim()) {
+      if (!paginate) return;
+      start = cut.end;
+      fenceIndex = cut.index;
+      continue;
+    }
     yield { prefix, source, suffix };
     count++;
     fenceIndex = cut.index;
@@ -259,6 +267,14 @@ export function discordReplyParts(content: string) {
   }
   truncated.push({ prefix: "", source: "", suffix: omissionNotice });
   return truncated;
+}
+
+/** Unbounded durable reader/Thread pagination shares the conversational reply fence grammar. */
+export function paginateMarkdown(content: string, maxPageChars: number): string[] {
+  if (!Number.isSafeInteger(maxPageChars) || maxPageChars < 16) throw new RangeError("markdown_page_size");
+  const parts = fencedReplyParts(content.toWellFormed(), Infinity, 0, maxPageChars, true);
+  const pages = Array.from(parts, ({ prefix, source, suffix }) => prefix + source + suffix);
+  return pages.length ? pages : ["（无内容）"];
 }
 
 export function splitDiscordReply(content: string): string[] {

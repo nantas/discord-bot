@@ -128,7 +128,35 @@ export interface PendingResume {
 }
 
 export type GateDecision = "approved" | "rejected";
-export type GateOption = string | { label: string; decision: GateDecision };
+export type GateOption = string | { label: string; decision: GateDecision; description?: string; action?: string; tradeoff?: string };
+export interface GateDetails {
+  background?: string;
+  impact?: string;
+  recommendation?: string;
+  refs?: readonly string[];
+}
+
+export interface ChannelThreadRecord {
+  threadId: string;
+  parentChannelId: string;
+  repo: string;
+  sourceKind: "step" | "gate";
+  sourceMessageId: string;
+  workId: string | null;
+  stepSeq: number | null;
+  gateId: string | null;
+  title: string;
+  seedContextRedacted: string;
+  seededChunkCount: number;
+  createdBy: string;
+  createdAt: string;
+}
+
+function gateHash(kind: string, title: string, redactedPayload: string, options: readonly GateOption[] | null, details: GateDetails | null) {
+  let payload: unknown = redactedPayload;
+  try { payload = JSON.parse(redactedPayload); } catch { /* Opaque text is hashed as-is. */ }
+  return sha256(canonicalJson({ kind, title, payload, ...(options && { options }), ...(details && { details }) }));
+}
 
 export interface GateRecord {
   gateId: string;
@@ -142,6 +170,7 @@ export interface GateRecord {
   payloadHash: string;
   contextRef: string | null;
   options: readonly GateOption[] | null;
+  details: GateDetails | null;
   status: GateStatus;
   decidedBy: string | null;
   decisionNote: string | null;
@@ -428,6 +457,22 @@ export class ControlStore {
     if (!workColumns.has("last_card_message_id")) this.db.exec("ALTER TABLE works ADD COLUMN last_card_message_id TEXT");
     if (!workColumns.has("last_card_step_seq")) this.db.exec("ALTER TABLE works ADD COLUMN last_card_step_seq INTEGER");
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS channel_threads (
+        thread_id TEXT PRIMARY KEY,
+        parent_channel_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        source_kind TEXT NOT NULL CHECK (source_kind IN ('step', 'gate')),
+        source_message_id TEXT NOT NULL UNIQUE,
+        work_id TEXT,
+        step_seq INTEGER,
+        gate_id TEXT,
+        title TEXT NOT NULL,
+        seed_context_redacted TEXT NOT NULL,
+        seeded_chunk_count INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS channel_threads_parent ON channel_threads(parent_channel_id);
       CREATE TABLE IF NOT EXISTS gates (
         gate_id TEXT PRIMARY KEY,
         work_id TEXT NOT NULL REFERENCES works(work_id),
@@ -560,6 +605,7 @@ export class ControlStore {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS handoff_events_channel_seq ON handoff_events(channel_id, handoff_seq ASC);
     `);
+    if (!this.columns("gates").has("details_json")) this.db.exec("ALTER TABLE gates ADD COLUMN details_json TEXT");
     if (!this.columns("gates").has("options_json")) this.db.exec("ALTER TABLE gates ADD COLUMN options_json TEXT");
     if (!this.columns("gates").has("decision_option")) this.db.exec("ALTER TABLE gates ADD COLUMN decision_option TEXT");
     if (!this.columns("effects").has("approval_ref")) this.db.exec("ALTER TABLE effects ADD COLUMN approval_ref TEXT");
@@ -879,6 +925,30 @@ export class ControlStore {
     });
   }
 
+  createChannelThread(thread: Omit<ChannelThreadRecord, "createdAt" | "seededChunkCount">): void {
+    const secrets = this.knownSecrets();
+    this.db.prepare(`INSERT INTO channel_threads (thread_id, parent_channel_id, repo, source_kind, source_message_id, work_id,
+      step_seq, gate_id, title, seed_context_redacted, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(thread.threadId, thread.parentChannelId, thread.repo, thread.sourceKind, thread.sourceMessageId, thread.workId,
+        thread.stepSeq, thread.gateId, redactOutbound(thread.title, secrets), redactOutbound(thread.seedContextRedacted, secrets), thread.createdBy, this.timestamp());
+  }
+
+  getChannelThread(threadId: string): ChannelThreadRecord | undefined {
+    return this.db.prepare(`SELECT thread_id AS threadId, parent_channel_id AS parentChannelId, repo, source_kind AS sourceKind,
+      source_message_id AS sourceMessageId, work_id AS workId, step_seq AS stepSeq, gate_id AS gateId, title,
+      seed_context_redacted AS seedContextRedacted, seeded_chunk_count AS seededChunkCount, created_by AS createdBy,
+      created_at AS createdAt FROM channel_threads WHERE thread_id = ?`).get(threadId) as ChannelThreadRecord | undefined;
+  }
+
+  getThreadBySourceMessage(messageId: string): ChannelThreadRecord | undefined {
+    const row = this.db.prepare("SELECT thread_id FROM channel_threads WHERE source_message_id = ?").get(messageId);
+    return row && this.getChannelThread(String(row.thread_id));
+  }
+
+  markThreadChunkSent(threadId: string): void {
+    this.db.prepare("UPDATE channel_threads SET seeded_chunk_count = seeded_chunk_count + 1 WHERE thread_id = ?").run(threadId);
+  }
+
   // ----- gates -----
 
   private rowToGate(row: Record<string, unknown>): GateRecord {
@@ -886,6 +956,7 @@ export class ControlStore {
       gateId: String(row.gate_id), workId: String(row.work_id), channelId: String(row.channel_id),
       messageId: row.message_id === null ? null : String(row.message_id), kind: String(row.kind), title: String(row.title),
       redactedPayload: String(row.redacted_payload), payloadHash: String(row.payload_hash), contextRef: row.context_ref === null ? null : String(row.context_ref),
+      details: row.details_json === null ? null : JSON.parse(String(row.details_json)) as GateDetails,
       options: row.options_json === null ? null : JSON.parse(String(row.options_json)) as GateOption[],
       status: String(row.status) as GateStatus, decidedBy: row.decided_by === null ? null : String(row.decided_by),
       decisionNote: row.decision_note === null ? null : String(row.decision_note), decisionOption: row.decision_option === null ? null : String(row.decision_option),
@@ -895,24 +966,31 @@ export class ControlStore {
   }
 
   /** Persists only redacted text. The hash covers the redacted form so replays compare what was stored. */
-  openGate(input: { workId: string; channelId: string; messageId?: string | null; kind: string; title: string; payload: unknown;
+  openGate(input: GateDetails & { workId: string; channelId: string; messageId?: string | null; kind: string; title: string; payload: unknown;
     contextRef?: string | null; ttlSeconds?: number | null; options?: readonly GateOption[] }): GateRecord {
     if (!input.title.trim()) throw new Error("gate_title_required");
     const secrets = this.knownSecrets();
     const title = redactOutbound(input.title, secrets);
     const redactedPayload = typeof input.payload === "string" ? redactOutbound(input.payload, secrets) : JSON.stringify(redactObject(input.payload, secrets));
-    let hashedPayload: unknown = redactedPayload;
-    try { hashedPayload = JSON.parse(redactedPayload); } catch { /* Opaque text is hashed as-is. */ }
+    const { background, impact, recommendation, refs } = input;
+    const context = { background, impact, recommendation, refs };
     const redactLabel = (label: string) => redactOutbound(label, secrets).replace(/\s+/g, " ").trim();
-    const options = input.options?.map(option => typeof option === "string"
-      ? redactLabel(option) : { label: redactLabel(option.label), decision: option.decision });
-    const payloadHash = sha256(canonicalJson({ kind: input.kind, title, payload: hashedPayload, ...(options && { options }) }));
+    let structured = Object.values(context).some(value => value !== undefined);
+    const options = input.options?.map(option => {
+      if (typeof option === "string") return redactLabel(option);
+      const { label, decision, description, action, tradeoff } = option;
+      structured ||= description !== undefined || action !== undefined || tradeoff !== undefined;
+      return { label: redactLabel(label), decision, ...redactObject({ description, action, tradeoff }, secrets) };
+    }) ?? null;
+    // Even an option-only extension marks a structured gate. Legacy rows must omit details from the hash.
+    const details = structured ? redactObject(context, secrets) : null;
+    const payloadHash = gateHash(input.kind, title, redactedPayload, options, details);
     const now = this.timestamp();
     const expiresAt = input.ttlSeconds ? new Date(this.now() + input.ttlSeconds * 1000).toISOString() : null;
     const gateId = `g_${randomUUID().replaceAll("-", "")}`;
     this.db.prepare(`INSERT INTO gates (gate_id, work_id, channel_id, message_id, kind, title, redacted_payload, payload_hash, context_ref,
-      status, expires_at, created_at, options_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`)
-      .run(gateId, input.workId, input.channelId, input.messageId ?? null, input.kind, title, redactedPayload, payloadHash, input.contextRef ?? null, expiresAt, now, options ? JSON.stringify(options) : null);
+      status, expires_at, created_at, options_json, details_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`)
+      .run(gateId, input.workId, input.channelId, input.messageId ?? null, input.kind, title, redactedPayload, payloadHash, input.contextRef ?? null, expiresAt, now, options ? JSON.stringify(options) : null, details ? JSON.stringify(details) : null);
     return this.rowToGate(this.db.prepare("SELECT * FROM gates WHERE gate_id = ?").get(gateId) as Record<string, unknown>);
   }
 
@@ -953,7 +1031,10 @@ export class ControlStore {
         if (gate.status === input.decision && gate.decidedBy === input.decidedBy && gate.decisionOption === option) return { gate, replay: true };
         throw new Error(gate.status === "expired" ? "gate_expired" : "gate_not_open");
       }
-      if (input.expectedPayloadHash && input.expectedPayloadHash !== gate.payloadHash) throw new Error("gate_payload_mismatch");
+      if ((input.expectedPayloadHash && input.expectedPayloadHash !== gate.payloadHash) ||
+          (gate.details && gateHash(gate.kind, gate.title, gate.redactedPayload, gate.options, gate.details) !== gate.payloadHash)) {
+        throw new Error("gate_payload_mismatch");
+      }
       this.db.prepare("UPDATE gates SET status = ?, decided_by = ?, decision_note = ?, decision_option = ?, decided_at = ? WHERE gate_id = ? AND status = 'open'")
         .run(input.decision, input.decidedBy, redactOutbound(input.note ?? "", this.knownSecrets()) || null, option, this.timestamp(), input.gateId);
       if (input.resumeText !== undefined) {

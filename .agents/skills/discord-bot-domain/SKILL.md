@@ -40,6 +40,11 @@ Lead 在工作单元记录关联 Issue、分支、工作树、基线 SHA、依�
 
 PR 记录命中层级、实际命令、被测目标 SHA、退出码和结果。真实场景逐条前台执行，在上一条结束后启动下一条。真人验收前应取得适用的真实端到端证据。 [接入与发版验收](playbooks/e2e-onboarding-verify.md)
 
+## 门禁、阅读与子区验收
+
+- [#155](https://github.com/nantas/discord-bot/issues/155) 的 L1 验收覆盖 `gates.details_json` 与 `channel_threads` 双开迁移、旧门禁哈希、结构化裁决卡及弹窗、零 Markdown 附件和跨重启私密全文分页。
+- [子区与独立租约](../../../docs/architecture/control-execution-protocol.md#子区与独立租约) 只由获准人员点击原卡创建。验证父频道改绑后拒绝接入、父子对话与租约隔离、原门禁只在原频道裁决。真机检查需要测试实例授权及 Discord 创建公开子区和在子区发消息的权限。
+
 ## Playbook routing
 
 | 任务 | 入口 |

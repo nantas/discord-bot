@@ -23,7 +23,8 @@
 | `works` | 租约身份、仓库、频道、工作树、`pi_session_id`、步骤游标与生命周期，以及最近结果卡的 `last_card_message_id` 和 `last_card_step_seq`。 |
 | `work_steps` | 分步投递状态及首次消费时固化的脱敏回执和产物。 |
 | `handoff_events` | 单调递增、只追加的单向交接事件。 |
-| `gates` | 待裁决项、脱敏载荷、哈希、消息引用和裁决。 |
+| `gates` | 待裁决项、脱敏载荷、结构化背景和建议（`details_json`）、含行动与代价的 `options_json`、哈希、消息引用和裁决。旧门禁保留原哈希。 |
+| `channel_threads` | 以 `thread_id` 为主键，按 `source_message_id` 唯一登记，索引父频道。保存原仓库、来源类型、工作与步骤或门禁、标题、脱敏上下文、已发送块数、创建人和时间。 |
 | `effects` | 外部调用意图、状态和可对账收据。 |
 | `event_cursors` | Relay 游标及已处理 GitHub 事件键。 |
 | `frictions` | 超时、终端退出、人工移交及巡检事实。 |
@@ -32,6 +33,12 @@
 打开账本时幂等迁移，保留兼容游标与有效工作，依据外键依赖处理旧表并验证外键。EventBus inbox、对象快照、对账队列及安装级冷却也共用该库。[控制与执行协议](control-execution-protocol.md)
 
 `control-plane.sqlite3` 的 `BucketSyncDoc`（`kind = 'control-plane.bucket-sync'`）保存 `conversationId` 和 `syncedHandoffSeq`，`ChannelWatermarkDoc`（`kind = 'control-plane.channel-watermark'`）保存 `syncedHandoffSeq`、`activeBucketDate` 和 `activeBucketRevision`，保证交接事件单调消费，并防止重试或升级时已关闭的旧桶抢占活跃桶。每次对话前按序拉取更高序号的 `handoff_events`，每条事件在独立事务中推进水位线，符合当前绑定范围的事件同时写入对话记录。崩溃后从已提交水位线续传，避免丢失与重复，业务账本不反向保存确认列。本地时间 `04:00` 切桶时，同一仓库绑定的新桶继承前日脱敏摘要、未结租约和频道最新水位线。仓库绑定变化时切换到独立对话桶，清空前桶链接和继承摘要，同日桶 ID 依次追加 `_r2`、`_r3` 等后缀。因改绑而跳过的跨仓交接事件仍推进频道水位线，改绑回原仓时也不会补入对话，完整记录保留在 `events.sqlite3` 的 `handoff_events` 表。
+
+## 子区身份与会话边界
+
+[子区协议](control-execution-protocol.md#子区与独立租约)采用独立频道身份。`ControlPlane.resolveEffectiveBinding` 优先返回显式频道绑定。其余输入须在 `channel_threads` 命中，且 Discord 提供的父频道与登记值相符。每次按父频道的实时仓库策略派生 `topic` 绑定，保留子区自身的频道 ID。审批组、触发方式、日界和跨仓读开关随父频道生效，解绑、换仓或改为 `ops` 立即停止接收该子区输入。
+
+`ConversationMemory` 以子区 ID 单独维护桶、回合、`BucketSyncDoc` 和 `ChannelWatermarkDoc`。初始桶首次写入脱敏来源，和已初始化标志同事务提交，再独立消费子区交接事件。父频道与子区各有一个编码租约槽位。阅读器每次从账本按来源重新取数，无需保存交互令牌或单独的全文文件。
 
 ## 阿里云 Webhook 收件箱
 

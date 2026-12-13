@@ -7,7 +7,7 @@ import test, { type TestContext } from "node:test";
 import { Events, MessageFlags, type REST } from "discord.js";
 import { ControlPlane, type ControlPlaneDeps } from "./control_plane.ts";
 import { ControlStore } from "./control_store.ts";
-import { assertValidModal, assertValidV2Message, renderDeployReceiptCard, renderWorkGateModal,
+import { assertValidModal, assertValidV2Message, renderHumanGateV2Card, renderDeployReceiptCard, renderWorkGateModal,
   renderWorkStepCard, type InteractionPlan, type RenderedModal, type RenderedV2Message } from "./discord_cards.ts";
 import { createDiscordPort, listenDiscord, slashCommands, type ControlInteraction, type DeployInteractions } from "./discord_port.ts";
 import { PolicyProvider, type ChannelTriggerMode } from "./policy_provider.ts";
@@ -90,7 +90,7 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
       release: { mode: "checkout", sha: null }, runtimeVersion: 3, frictionsCount: 0 }),
   });
   const wait = listenDiscord(client as unknown as Parameters<typeof listenDiscord>[0], {
-    guildId, shutdown, policy, deploy, controlPlane: { planInteraction, autocomplete: controlPlane.autocomplete.bind(controlPlane),
+    guildId, shutdown, policy, deploy, controlPlane: { planInteraction, resolveEffectiveBinding: controlPlane.resolveEffectiveBinding.bind(controlPlane), autocomplete: controlPlane.autocomplete.bind(controlPlane),
       handleMessage: controlPlane.handleMessage.bind(controlPlane), command: controlPlane.command.bind(controlPlane),
       async onButton(button) { calls.push(button.customId); return "确认回执"; },
     }, onError: error => errors.push(error),
@@ -239,6 +239,44 @@ for (const slash of [true, false]) for (const rebound of [true, false]) {
   });
 }
 
+test("registered threads inherit the live parent policy on both Discord ingress paths and fail closed", async context => {
+  const inputs: ControlInteraction[] = [];
+  const f = await fixture(context, input => { inputs.push(input); return undefined; });
+  const threadId = "771";
+  f.store.createChannelThread({ threadId, sourceMessageId: threadId, sourceKind: "step", repo: "owner/project", parentChannelId: repoChannel,
+    title: "discuss", workId: null, gateId: null, stepSeq: 1, createdBy: owner, seedContextRedacted: "source" });
+  let seq = 0;
+  const emit = async (channelId: string, parentId: string, content: string) => {
+    const common = { inGuild: () => true, guildId, channelId, channel: { id: channelId, isThread: () => true, parentId } };
+    f.client.emit(Events.MessageCreate, { ...common, id: String(++seq), author: { id: owner }, content, mentions: { users: new Set() } });
+    f.client.emit(Events.InteractionCreate, { ...common, user: { id: owner }, message: { id: "123" }, isChatInputCommand: () => false,
+      isButton: () => true, customId: "cpr:step:w_receipt:1:1", deferReply: async () => {}, editReply: async () => {} });
+    await f.wait();
+  };
+  await emit("772", repoChannel, "!status");
+  await emit(threadId, opsChannel, "!status");
+  assert.deepEqual([inputs.length, f.answers.length, f.calls.length], [0, 0, 0]);
+  await emit(threadId, repoChannel, "discussion");
+  assert.equal(inputs[0].channelId, threadId);
+  assert.equal(inputs[0].parentChannelId, repoChannel);
+  assert.deepEqual(f.chats.get(threadId), ["discussion"]);
+  f.setMode("mention_only");
+  assert.ok((await f.policy.reload()).ok);
+  await emit(threadId, repoChannel, "ordinary text");
+  assert.deepEqual(f.chats.get(threadId), ["discussion"]);
+  assert.equal(inputs.length, 2);
+  f.unbind();
+  assert.ok((await f.policy.reload()).ok);
+  assert.equal(inputs[0].stillCurrent(), false);
+  await emit(threadId, repoChannel, "!status");
+  f.rebind();
+  assert.ok((await f.policy.reload()).ok);
+  await emit(threadId, repoChannel, "!status");
+  assert.equal(inputs.length, 2);
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.answers.length, 1);
+});
+
 test("Discord admits only bound-channel authorized chatter and honors explicit inputs", async context => {
   const f = await fixture(context);
   f.message("   direct chat  ");
@@ -384,13 +422,23 @@ test("Discord REST sends chained text and V2 multipart files with a nonce, edits
   assert.deepEqual(posted[2]!.body, { ...body, nonce: "card", enforce_nonce: true });
   assert.deepEqual(posted[2]!.files, step.files);
   await port.edit(repoChannel, "3", step);
-  assert.deepEqual(edited[0]!.body, { ...body, attachments: [{ id: "0", filename: "step-1-summary.md" }] });
+  assert.equal(step.files, undefined);
+  assert.deepEqual(edited[0]!.body, { ...body, attachments: [] });
   assert.deepEqual(edited[0]!.files, step.files);
   await port.edit(repoChannel, "1", { kind: "text", content: "revised" });
   assert.deepEqual(edited[1]!.body, { content: "revised", allowed_mentions });
   assert.equal(await port.findByMarker!(repoChannel, marker, Date.now()), "888");
   await assert.rejects(port.send(repoChannel, { ...step, flags: 0 }), /invalid_discord_flags/);
   assert.equal(posted.length, 3);
+  assert.deepEqual(await port.startThread!(repoChannel, "3", "讨论"), { threadId: "4" });
+  assert.deepEqual(posted[3]!.body, { name: "讨论", auto_archive_duration: 4320 });
+  const diff = renderHumanGateV2Card({ textBlocks: ["review"], buttons: [], attachment: { filename: "case.diff", bytes: Buffer.from("+test") } });
+  await port.send(repoChannel, diff);
+  await port.edit(repoChannel, "5", diff);
+  assert.deepEqual(posted[4]!.files, diff.files);
+  assert.deepEqual(edited[2]!.files, diff.files);
+  assert.deepEqual(edited[2]!.body, { components: diff.components, flags: MessageFlags.IsComponentsV2, allowed_mentions,
+    attachments: [{ id: "0", filename: "case.diff" }] });
 });
 
 test("a failed V2 edit can clear old controls only on a confirmed legacy message", async () => {
@@ -557,12 +605,12 @@ test("immediate modal and deferred results both recheck permission at delivery t
     if (input.kind === "button") { revoke(); return { mode: "modal", modal }; }
     return { mode: "defer_update", run: async () => { revoke(); return { action: "update", message: receipt }; } };
   });
-  const allowed = f.policy.isAuthorizedInChannel.bind(f.policy);
-  revoke = () => { f.policy.isAuthorizedInChannel = () => false; };
+  const allowed = f.policy.isAuthorizedForBinding.bind(f.policy);
+  revoke = () => { f.policy.isAuthorizedForBinding = () => false; };
   const denied = emitInteraction(f.client, "button", `cpg:m:${gateId}`);
   await f.wait();
   assert.deepEqual(denied.map(([name]) => name), ["reply"]);
-  f.policy.isAuthorizedInChannel = allowed;
+  f.policy.isAuthorizedForBinding = allowed;
   const stale = emitInteraction(f.client, "submit", `cpg:ms:${gateId}`);
   await f.wait();
   assert.deepEqual(stale.map(([name]) => name), ["deferUpdate", "followUp"]);

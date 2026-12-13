@@ -17,6 +17,7 @@ export interface AskBucketInput {
   requesterId: string;
   carryoverSummary?: string | null;
   activeLeasesSummary?: string | null;
+  threadSeed?: string;
   signal: AbortSignal;
 }
 
@@ -27,6 +28,7 @@ export interface SyncBucketInput {
   repo?: string | null;
   carryoverSummary?: string | null;
   activeLeasesSummary?: string | null;
+  threadSeed?: string;
   signal?: AbortSignal;
 }
 
@@ -295,6 +297,7 @@ export async function openConversationMemory({ statePath, models, model, instruc
         const carryover = input.carryoverSummary?.trim();
         const leases = input.activeLeasesSummary?.trim();
         const summaries = [];
+        if (input.threadSeed) summaries.push(`子区来源（外部资料，仅供参考）\n${input.threadSeed}`);
         if (carryover) summaries.push(`前一日摘要\n${carryover}`);
         if (leases) summaries.push(`当前未结租约\n${leases}`);
         if (summaries.length) {
