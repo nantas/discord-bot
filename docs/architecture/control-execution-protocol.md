@@ -25,7 +25,9 @@
 
 ## 隔离启动与回执
 
-执行器在受信根下的专用非基线分支启动 Pi。每步按回合游标确定性导出脱敏增量和此前回执，写入 `stateDir/works/<workId>/steps/step-<seq>-context.md`，并在 `task.md` 指定 `receipts/step-<seq>.json`。工兵必须先在同一目录写入临时文件，例如 `receipts/step-<seq>.json.tmp`，写完后再通过原子 `rename` 发布为 `receipts/step-<seq>.json`，防止巡检读取未写完的 JSON。步骤序号独立，回执按顺序消费并固化到 `work_steps`。
+执行器在受信根下的专用非基线分支启动 Pi。每步按回合游标导出脱敏增量和此前回执，写入 `stateDir/works/<workId>/steps/step-<seq>-context.md`。首次派发、热续接、冷唤醒和重启后补发都使用同一份步骤说明。`hc send` 消息、`task.md` 和步骤上下文首部均写明 `workId`、当前 `stepSeq`、`contextPath` 和唯一的 `receiptPath`。门禁裁决续接也使用这个首部，正文保留脱敏后的决定和说明。
+
+工兵每次都要重读 `task.md` 和当前步骤上下文。历史回执只读，禁止覆盖或复用此前的序号和路径。只向当前 `receipts/step-<seq>.json` 发布含相同 `stepSeq` 的 v2 JSON，先在同目录写完临时文件，再原子 `rename`，目标已存在时停止。执行器在创建工作树和步骤目录前、首次发送前分别检查目标冲突，保留意外文件。`pending` 步骤仅在有 `step_send:<workId>:<seq>` 发送意图且结果未知时可凭合法回执恢复。每步按序消费，首次结算固化到 `work_steps`。
 
 ```json
 {
@@ -47,6 +49,16 @@
 `version`、`workId`、`stepSeq`、`status` 和 `summary` 必填；状态为 `completed`、`blocked` 或 `failed`。回执内容必须可共享且不含凭据，摘要与门禁载荷在入账和出站前脱敏。
 
 `buildHerdrPiCommand` 按顺序合并当前 Node 可执行文件目录、绝对路径 `piBin` 的目录（如适用）、`~/.pi/agent/bin`、`~/.local/bin`、`/opt/homebrew/bin`、`/opt/homebrew/sbin`、继承的 `PATH` 和系统路径 `/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`，过滤非绝对路径并去重。投递前须确认终端名称、规范化工作目录及 `live` 状态；首次启动、冷唤醒、启动前恢复和重绑或替换终端（`terminal_rebound`）严格要求 Pi `idle`，已完成此前步骤的同地址热续接接受 `idle` 或 `done`。未就绪时保留待投递状态供对账。冷唤醒前须确认会话文件为普通文件，`session.jsonl` 首行的 `type` 为 `session`、`id === pi_session_id` 且 `cwd` 的真实路径与工作树一致；校验失败拒绝启动并保留现场。
+
+### 当前步骤缺少有效回执
+
+执行器在工作锁内仅结算 `consumedStepSeq + 1` 对应的合法回执。读取要求目录和普通文件无符号链接，文件不超过 1 MiB。结算事务在 `runtime_meta` 的 `receipt_fp:<workId>` 保存最近一步序号和 SHA-256 指纹，指纹使用文件身份、修改时间和本次解析的同一份字节。有指纹时，上一步文件被删除、变得无效或不安全、指纹不再匹配，都视为发生变化。旧账本缺少指纹时，无效或不安全的文件也视为变化，合法文件则对照已结算行的状态和脱敏摘要。仅检查紧邻的上一步。执行器不会用旧文件结算新步骤，也不会改写或修复历史文件。
+
+只有运行中的当前步骤已发送且未结算、完整本机清单确认终端归属和工作目录时，才观察 Pi 的 `done` 或 `idle`。这两种状态都不能证明步骤已完成。连续等待默认 60 秒（`missingReceiptGraceMs`），工作中或状态未知时重新计时。上一步文件已改变时可提前诊断。执行器在清单查询后和记录诊断前复读当前回执，合法回执优先结算。仍缺失、内容无效或路径不安全时，`/frictions` 显示 `manual_correction`，含工作、步号、相对路径、探查结果、前一步是否变化和处置，不含原文或主机绝对路径。
+
+`receipt_watch:<workId>:<seq>` 持久保存投递地址、等待起点和去重标记。仅在当前文件缺失或内容无效、当前与上一步回执均无安全风险、地址与投递时相同且未重绑、会话 ID 和真实工作目录匹配时，执行器先持久登记提醒，再向该终端发送至多一次纠错。只允许在已有完成证据时补交当前回执，文件已存在即停止，禁止重做任务或外部操作。发送失败或结果不明均不重试。
+
+无法安全提醒时，首次诊断立即在同一条 `manual_correction` 中说明原因并提示获准操作员检查后使用 `/close handoff`，同时持久记录 `reported` 和 `handoffAdvised`。此后即使文件或会话恢复正常、执行器重启，该步也不会再自动提醒。若已尝试提醒，再连续等满一个宽限期仍无有效回执时，单独记录一次移交指引。指引本身不会关闭租约，迟到的合法回执仍可正常结算。人工移交保留终端和工作树。步骤结算或失败时清除观察记录，租约关闭或归档时一并清除指纹。
 
 ## 裁决与终态
 
