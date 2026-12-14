@@ -149,6 +149,56 @@ test("explicit discovery blocks create and non-instance edits, permits listed in
   f.verifyHost();
 });
 
+for (const pin of [false, true]) test(`topic rebind ${pin ? "pins only the group" : "is a no-op"} and inherits later alias defaults`, async t => {
+  const f = await fixture(t);
+  await f.apply(bind);
+  const before = readFileSync(f.channelPath);
+  const action = pin ? { ...bind, approverGroup: "team" } : bind;
+  const preview = await f.admin.preview(action, operator);
+  assert.equal(preview.changed, pin);
+  if (pin) {
+    assert.ok(preview.id);
+    await f.admin.confirm(preview.id, operator);
+    await f.apply({ kind: "workflow_edit", repo: "o/a", approverGroup: "ops" });
+  } else {
+    assert.equal(preview.id, undefined);
+    assert.deepEqual(readFileSync(f.channelPath), before);
+  }
+  assert.deepEqual(JSON.parse(readFileSync(f.channelPath, "utf8")).repoChannels["21"], {
+    alias: "channel-21", repo: "o/a", role: "topic", ...(pin && { approverGroup: "team" }),
+  });
+  writeFileSync(join(f.root, "control-plane.local.json"), JSON.stringify({ channels: {
+    "channel-21": { dailyCutoffHourLocal: 9, triggerMode: "mention_only", allowCrossRepoRead: false },
+  } }));
+  assert.ok((await f.policy.reload("managed")).ok);
+  assert.deepEqual(f.policy.resolveChannelBinding("21"), { kind: "repo", channelId: "21", alias: "channel-21", repo: "o/a", role: "topic",
+    approverGroup: "team", triggerMode: "mention_only", dailyCutoffHourLocal: 9, allowCrossRepoRead: false });
+  f.verifyHost();
+});
+
+test("inline same-role rebind only adds requested overrides and never masks the workflow declaration", async t => {
+  const f = await fixture(t);
+  const primary = { ...bind, channelId: "20", role: "primary" } as const;
+  assert.equal((await f.admin.preview(primary, operator)).changed, false);
+  assert.equal(existsSync(f.channelPath), false);
+  await f.apply({ ...primary, dailyCutoffHourLocal: 0, allowCrossRepoRead: false });
+  await f.apply({ ...primary, approverGroup: "team" });
+  assert.deepEqual(JSON.parse(readFileSync(f.channelPath, "utf8")), { version: 1,
+    channelOverrides: { "20": { dailyCutoffHourLocal: 0, allowCrossRepoRead: false, approverGroup: "team" } } });
+  f.verifyHost();
+});
+
+test("managed primary demotion preserves explicit overrides without pinning omitted options", async t => {
+  const f = await fixture(t);
+  await f.apply({ ...bind, role: "primary", dailyCutoffHourLocal: 7 });
+  await f.apply({ kind: "channel_update", channelId: "21", dailyCutoffHourLocal: 0, allowCrossRepoRead: false });
+  await f.apply({ ...bind, channelId: "22", role: "primary" });
+  assert.deepEqual(JSON.parse(readFileSync(f.channelPath, "utf8")).repoChannels["21"], {
+    repo: "o/a", alias: "channel-21", role: "topic", dailyCutoffHourLocal: 0, allowCrossRepoRead: false,
+  });
+  f.verifyHost();
+});
+
 test("promotion retains an explicit topic group equal to the workflow default", async t => {
   const f = await fixture(t);
   await f.apply({ ...bind, approverGroup: "team" });

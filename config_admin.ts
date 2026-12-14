@@ -132,6 +132,15 @@ function routingMap(input: string | Record<string, WorkflowV2Route>) {
   return routes;
 }
 
+/** Keep alias defaults live: only persisted options survive a managed role change. */
+function explicitChannelOptions(layer: ChannelsOverride, channelId: string): ChannelOptions {
+  const { triggerMode, dailyCutoffHourLocal, allowCrossRepoRead } = {
+    ...layer.repoChannels?.[channelId], ...layer.channelOverrides?.[channelId],
+  };
+  return { ...(triggerMode !== undefined && { triggerMode }), ...(dailyCutoffHourLocal !== undefined && { dailyCutoffHourLocal }),
+    ...(allowCrossRepoRead !== undefined && { allowCrossRepoRead }) };
+}
+
 /** A binding replacement always masks the host declaration, including a previously masked workflow channel. */
 function replaceBinding(layer: ChannelsOverride, policy: ControlPolicy, id: string) {
   if (!/^[1-9]\d*$/.test(id)) reject("请选择有效的文字频道。");
@@ -186,12 +195,14 @@ function changeChannel(action: ChannelAction, layer: ChannelsOverride, policy: C
   if (old?.kind === "repo" && old.role === "primary" && policy.workflowFiles.has(old.repo) && !(sameRepo && action.role === "primary")) {
     notes.push("解除主频道后，仓库事件将回退至 ops 频道（若有）。");
   }
-  const pinned = sameRepo && (layer.channelOverrides?.[id]?.approverGroup ?? layer.repoChannels?.[id]?.approverGroup) !== undefined;
-  const alias = replaceBinding(layer, policy, id);
-  if (action.kind === "channel_unbind") return;
+  if (action.kind === "channel_unbind") {
+    replaceBinding(layer, policy, id);
+    return;
+  }
   if (old && !sameRepo && !(action.kind === "channel_bind_ops" && old.kind === "ops")) notes.push("同日换绑会在下次对话时开启独立的 _r2 等新桶，旧仓历史不会带入。");
   if (action.kind === "channel_bind_ops") {
     if (!policy.approverGroups.has(action.operatorGroup)) reject("operator_group 未登记。");
+    const alias = replaceBinding(layer, policy, id);
     layer.opsChannels = { ...layer.opsChannels, [alias]: { operatorGroup: action.operatorGroup, ...options } };
     return;
   }
@@ -199,20 +210,34 @@ function changeChannel(action: ChannelAction, layer: ChannelsOverride, policy: C
   if (!target) reject("目标仓库无工作流且未登记或已停用。");
   const group = action.approverGroup ?? (sameRepo ? old.approverGroup : target.approverGroup) ?? (policy.approverGroups.size === 1 ? policy.approverGroups.keys().next().value : undefined);
   if (!group || !policy.approverGroups.has(group)) reject("请选择已登记的 approver_group。");
-  const bindings = layer.repoChannels ??= {};
   const prior = target.channelId ? policy.channels.get(target.channelId) : undefined;
   const role = action.role ?? (prior ? "topic" : "primary");
+  const hasRepoRow = layer.repoChannels?.[id] !== undefined;
+  if (sameRepo && old.role === role && !hasRepoRow) {
+    // Keep legacy inline bindings in place unless the role actually changes.
+    if (action.approverGroup !== undefined) options.approverGroup = group;
+    if (Object.keys(options).length) {
+      const overrides = layer.channelOverrides ??= {};
+      overrides[id] = { ...overrides[id], ...options };
+    }
+    return;
+  }
+  const priorExplicitOptions = sameRepo ? explicitChannelOptions(layer, id) : {};
+  const pinned = sameRepo && (layer.channelOverrides?.[id]?.approverGroup ?? layer.repoChannels?.[id]?.approverGroup) !== undefined;
+  const alias = replaceBinding(layer, policy, id);
+  const bindings = layer.repoChannels ??= {};
   if (role === "primary" && prior?.kind === "repo" && prior.channelId !== id) {
     const explicitGroup = layer.channelOverrides?.[prior.channelId]?.approverGroup ?? bindings[prior.channelId]?.approverGroup;
+    const priorOptions = bindings[prior.channelId] ? explicitChannelOptions(layer, prior.channelId)
+      : { triggerMode: prior.triggerMode, dailyCutoffHourLocal: prior.dailyCutoffHourLocal, allowCrossRepoRead: prior.allowCrossRepoRead };
     replaceBinding(layer, policy, prior.channelId);
-    bindings[prior.channelId] = { repo: prior.repo, alias: prior.alias, role: "topic", triggerMode: prior.triggerMode,
-      ...(target.configRevision === null || explicitGroup !== undefined ? { approverGroup: prior.approverGroup } : {}),
-      dailyCutoffHourLocal: prior.dailyCutoffHourLocal, allowCrossRepoRead: prior.allowCrossRepoRead };
+    bindings[prior.channelId] = { repo: prior.repo, alias: prior.alias, role: "topic", ...priorOptions,
+      ...(target.configRevision === null || explicitGroup !== undefined ? { approverGroup: prior.approverGroup } : {}) };
     notes.push(`频道 ${prior.channelId} 同步从 primary 降为 topic。`);
   }
   bindings[id] = { repo: action.repo, alias, role,
     ...(target.configRevision === null || action.approverGroup !== undefined || pinned ? { approverGroup: group } : {}),
-    ...(sameRepo && { triggerMode: old.triggerMode, dailyCutoffHourLocal: old.dailyCutoffHourLocal, allowCrossRepoRead: old.allowCrossRepoRead }), ...options };
+    ...priorExplicitOptions, ...options };
 }
 
 function assertSafeTarget(path: string) {
@@ -410,10 +435,9 @@ export class ConfigAdmin {
       title = `频道 ${action.channelId}`;
       if (action.kind === "channel_bind_repo" && snapshot.repos.get(action.repo)?.configRevision === null) registryRoot(action.repo);
       const layer = channels();
-      const previous = serialize(layer);
+      const previous = structuredClone(layer);
       changeChannel(action, layer, snapshot, new Set(store.listUnsettledWorks().map(w => w.channelId)), notes);
-      const candidate = serialize(layer);
-      if (candidate !== previous) files.set(channelPath, candidate);
+      if (!isDeepStrictEqual(layer, previous)) files.set(channelPath, serialize(layer));
     } else if (action.kind === "workflow_create") {
       const repo = targetRepo = action.repo;
       title = "创建工作流 · " + repo;
