@@ -133,10 +133,21 @@ function routingMap(input: string | Record<string, WorkflowV2Route>) {
 }
 
 /** Keep alias defaults live: only persisted options survive a managed role change. */
-function explicitChannelOptions(layer: ChannelsOverride, channelId: string): ChannelOptions {
-  const { triggerMode, dailyCutoffHourLocal, allowCrossRepoRead } = {
-    ...layer.repoChannels?.[channelId], ...layer.channelOverrides?.[channelId],
-  };
+function explicitChannelOptions(layer: ChannelsOverride, policy: ControlPolicy, channelId: string, repo: string, alias: string): ChannelOptions {
+  const row = layer.repoChannels?.[channelId];
+  let inline: ChannelOptions | undefined;
+  if (!row && !layer.unboundChannelIds?.includes(channelId)) {
+    // The snapshot has already merged alias defaults. Recover only declarations from the loaded revision.
+    const current = policy.workflows.find(workflow => workflow.repository === repo);
+    if (current) {
+      const file = policy.workflowFiles.get(repo);
+      const text = file && readOptionalLayerFile(file, "实例工作流");
+      const raw = text && parseWorkflowConfigV2(text);
+      if (!raw || raw.configRevision !== current.configRevision) reject("磁盘工作流已变化，请先执行 /reload 再重试。");
+      inline = raw.discordChannels?.find(channel => channel.alias === alias) ?? reject(stale);
+    }
+  }
+  const { triggerMode, dailyCutoffHourLocal, allowCrossRepoRead } = { ...inline, ...row, ...layer.channelOverrides?.[channelId] };
   return { ...(triggerMode !== undefined && { triggerMode }), ...(dailyCutoffHourLocal !== undefined && { dailyCutoffHourLocal }),
     ...(allowCrossRepoRead !== undefined && { allowCrossRepoRead }) };
 }
@@ -222,14 +233,13 @@ function changeChannel(action: ChannelAction, layer: ChannelsOverride, policy: C
     }
     return;
   }
-  const priorExplicitOptions = sameRepo ? explicitChannelOptions(layer, id) : {};
+  const priorExplicitOptions = sameRepo ? explicitChannelOptions(layer, policy, id, old.repo, old.alias) : {};
   const pinned = sameRepo && (layer.channelOverrides?.[id]?.approverGroup ?? layer.repoChannels?.[id]?.approverGroup) !== undefined;
   const alias = replaceBinding(layer, policy, id);
   const bindings = layer.repoChannels ??= {};
   if (role === "primary" && prior?.kind === "repo" && prior.channelId !== id) {
     const explicitGroup = layer.channelOverrides?.[prior.channelId]?.approverGroup ?? bindings[prior.channelId]?.approverGroup;
-    const priorOptions = bindings[prior.channelId] ? explicitChannelOptions(layer, prior.channelId)
-      : { triggerMode: prior.triggerMode, dailyCutoffHourLocal: prior.dailyCutoffHourLocal, allowCrossRepoRead: prior.allowCrossRepoRead };
+    const priorOptions = explicitChannelOptions(layer, policy, prior.channelId, prior.repo, prior.alias);
     replaceBinding(layer, policy, prior.channelId);
     bindings[prior.channelId] = { repo: prior.repo, alias: prior.alias, role: "topic", ...priorOptions,
       ...(target.configRevision === null || explicitGroup !== undefined ? { approverGroup: prior.approverGroup } : {}) };

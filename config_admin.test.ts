@@ -188,6 +188,71 @@ test("inline same-role rebind only adds requested overrides and never masks the 
   f.verifyHost();
 });
 
+async function inlineFixture(t: TestContext, role: "primary" | "topic", options: Record<string, unknown>) {
+  const f = await fixture(t);
+  const workflow = JSON.parse(readFileSync(f.source, "utf8"));
+  workflow.discordChannels = [{ alias: "main", role, ...options }];
+  writeFileSync(f.source, JSON.stringify(workflow));
+  assert.ok((await f.policy.reload("managed")).ok);
+  return f;
+}
+
+for (const role of ["primary", "topic"] as const) test(`inline role switch to ${role} preserves all declared channel options`, async t => {
+  const explicit = { triggerMode: "mention_only", dailyCutoffHourLocal: 0, allowCrossRepoRead: false };
+  const f = await inlineFixture(t, role === "primary" ? "topic" : "primary", explicit);
+  await f.apply({ ...bind, channelId: "20", role });
+  assert.deepEqual(JSON.parse(readFileSync(f.channelPath, "utf8")).repoChannels["20"], { repo: "o/a", alias: "main", role, ...explicit });
+  assert.deepEqual(f.policy.resolveChannelBinding("20"), { kind: "repo", channelId: "20", repo: "o/a", alias: "main", role, approverGroup: "team", ...explicit });
+  f.verifyHost();
+});
+
+test("inline role switch merges raw options, partial channel overrides and the requested change in order", async t => {
+  const f = await inlineFixture(t, "topic", { triggerMode: "mention_only", dailyCutoffHourLocal: 8, allowCrossRepoRead: false });
+  await f.apply({ kind: "channel_update", channelId: "20", dailyCutoffHourLocal: 0 });
+  await f.apply({ ...bind, channelId: "20", role: "primary" });
+  const row = JSON.parse(readFileSync(f.channelPath, "utf8")).repoChannels["20"];
+  assert.deepEqual(row, { repo: "o/a", alias: "main", role: "primary", triggerMode: "mention_only", dailyCutoffHourLocal: 0, allowCrossRepoRead: false });
+  await f.apply({ ...bind, channelId: "20", triggerMode: "all_authorized" });
+  assert.deepEqual(JSON.parse(readFileSync(f.channelPath, "utf8")).repoChannels["20"], { ...row, role: "topic", triggerMode: "all_authorized" });
+  f.verifyHost();
+});
+
+for (const indirect of [false, true]) test(`inline ${indirect ? "automatic demotion" : "direct demotion"} preserves only explicit options and inherits later defaults`, async t => {
+  const f = await inlineFixture(t, "primary", { allowCrossRepoRead: false });
+  await f.apply(indirect ? { ...bind, role: "primary" } : { ...bind, channelId: "20" });
+  assert.deepEqual(JSON.parse(readFileSync(f.channelPath, "utf8")).repoChannels["20"], {
+    repo: "o/a", alias: "main", role: "topic", allowCrossRepoRead: false,
+  });
+  writeFileSync(join(f.root, "control-plane.local.json"), JSON.stringify({ channels: {
+    main: { dailyCutoffHourLocal: 9, triggerMode: "mention_only", allowCrossRepoRead: true },
+  } }));
+  assert.ok((await f.policy.reload("managed")).ok);
+  assert.deepEqual(f.policy.resolveChannelBinding("20"), { kind: "repo", repo: "o/a", alias: "main", channelId: "20", role: "topic",
+    approverGroup: "team", dailyCutoffHourLocal: 9, triggerMode: "mention_only", allowCrossRepoRead: false });
+  f.verifyHost();
+});
+
+test("role changes never revive options from a masked inline declaration", async t => {
+  const f = await inlineFixture(t, "primary", { triggerMode: "mention_only", dailyCutoffHourLocal: 0, allowCrossRepoRead: false });
+  await f.apply({ kind: "channel_unbind", channelId: "20" });
+  await f.apply({ ...bind, channelId: "20" });
+  await f.apply({ ...bind, channelId: "20", role: "primary" });
+  assert.deepEqual(JSON.parse(readFileSync(f.channelPath, "utf8")).repoChannels["20"], { repo: "o/a", alias: "main", role: "primary" });
+  f.verifyHost();
+});
+
+test("inline role changes reject changed or missing workflow sources before applying", async t => {
+  const f = await inlineFixture(t, "primary", { allowCrossRepoRead: false });
+  const action = { ...bind, channelId: "20" };
+  const preview = await f.admin.preview(action, operator);
+  writeFileSync(f.source, readFileSync(f.source, "utf8") + "\n");
+  await assert.rejects(f.admin.confirm(preview.id!, operator), /reload/);
+  rmSync(f.source);
+  await assert.rejects(f.admin.preview(action, operator), /reload/);
+  assert.equal(existsSync(f.channelPath), false);
+  f.verifyHost();
+});
+
 test("managed primary demotion preserves explicit overrides without pinning omitted options", async t => {
   const f = await fixture(t);
   await f.apply({ ...bind, role: "primary", dailyCutoffHourLocal: 7 });
