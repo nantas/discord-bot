@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 export function herdrTerminalName(workId: string): string {
@@ -94,7 +94,12 @@ export function isPiIdleTerminal(terminal: Pick<LocalTerminal, "state" | "status
 
 function realTerminalPath(path: string) {
   try { return realpathSync.native(path); }
-  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : null; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+    // A dangling link survives its target. Strip trailing separators so lstat inspects the link itself.
+    try { return lstatSync(path.replace(/\/+$/, ""), { throwIfNoEntry: false }) ? null : undefined; }
+    catch { return null; }
+  }
 }
 
 function containsTerminalPath(workspace: string, cwd: string) {

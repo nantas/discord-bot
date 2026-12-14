@@ -449,6 +449,46 @@ test("vertical: independent review reports PR and Issue links and reclaims only 
   assert.equal(f.terminals.get(coding.herdrAddress!)?.state, "live");
 });
 
+test("vertical: after restart close requires a work_id until only one auxiliary lease remains", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  const coding = await f.start("Keep coding");
+  const startAux = async (mode: "review" | "research") => {
+    const { result } = await f.callTool(`Start ${mode}`, { name: "dispatch_work_step", arguments: { mode, intent: `Run ${mode}` } });
+    const work = f.store.getWork(result.workId)!;
+    f.receipt(work, { status: "completed", summary: "Finished inspection" });
+    assert.equal((await f.executor.inspectOne(work.workId)).state, "idle_warm");
+    return work;
+  };
+  const review = await startAux("review");
+  const research = await startAux("research");
+  await f.restart();
+  const close = async (args = "") => {
+    const plan = f.plane.planInteraction({ kind: "slash", name: "close", channelId: channel, userId: actor, args, stillCurrent: () => true });
+    assert.ok(plan?.mode === "defer_reply" && plan.ephemeral);
+    const result = await plan.run();
+    assert.ok(result.action === "reply" && result.message.kind === "text");
+    return result.message.content;
+  };
+  const choices = await close();
+  for (const work of [coding, review, research]) {
+    assert.ok(choices.includes(work.workId) && choices.includes(work.mode), choices);
+    assert.equal(f.terminals.get(work.herdrAddress!)?.state, "live");
+  }
+  assert.deepEqual(f.cleared, []);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM lease_audit_log").get()?.n, 0);
+  assert.equal(JSON.parse(await close(`work_id:${review.workId}`)).status, "done");
+  assert.deepEqual(f.cleared, [review.worktreePath]);
+  assert.equal(f.store.getWork(coding.workId)?.status, "running");
+  assert.equal(JSON.parse(await close(`handoff work_id:${coding.workId}`)).status, "handed_off");
+  const last = await f.callTool("Close the sole remaining research lease", { name: "close_work_lease", arguments: {} });
+  assert.equal(last.result.workId, research.workId);
+  assert.equal(last.result.status, "done");
+  assert.deepEqual(f.cleared, [review.worktreePath, research.worktreePath]);
+  assert.equal(f.terminals.get(coding.herdrAddress!)?.state, "live");
+  assert.equal(git(coding.worktreePath!, "branch", "--show-current"), coding.branchName);
+  assert.equal(await close(), "当前频道没有未结租约。");
+});
+
 test("vertical: a restarted agent burst waits for quiet and projects one triage with canonical receipts", { timeout: 15_000 }, async context => {
   const f = await fixture(context);
   f.comment(repoName, 101, "obsolete note");

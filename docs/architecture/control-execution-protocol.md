@@ -12,16 +12,18 @@
 
 进程内只读工具包括 `inspect_fleet`、`search_past_buckets`、`read_repo_at_ref` 和 `github_ask_tools`。历史检索限定频道或同仓，Git 检视只读取受信仓库基准分支对象。查询状态、Issue、代码及普通事件分流无需工作树或 Herdr 进程。
 
-`dispatch_work_step` 的 `mode` 默认为 `coding`，续接频道或子区唯一未结编码租约，缺席时创建。显式新开第二条编码租约前须结束原编码租约。`review` 和 `research` 每次派发都申请独立辅助槽，可以与编码并行。`ControlStore` 在写事务中检查辅助租约总数，`maxAuxiliaryPerChannel` 默认 2，等待裁决、热待命和休眠都占用原槽位。部署记录由 `is_deployment` 独立标记，旧 `deploy-*` 记录在升级时识别。`close_work_lease` 支持完成、停止或人工移交。`inspect_fleet` 和对话的未结租约摘要展示最近已结算步骤的摘要、交付就绪度和待办。`inspect_fleet` 提供 `works[].mode`、`works[].links`、`currentChannel`、指向编码租约的 `currentChannelLeaseWorkId`、冲突时的 `currentChannelLeaseBlockedByOtherRepo` 和 `works[].inCurrentChannel`。频道换绑后若仍有旧仓未结租约，派发会被阻止且不暴露旧租约的 `workId`；须由具备原仓权限的操作者关闭旧租约，或使用其他话题频道。
+`dispatch_work_step` 的 `mode` 默认为 `coding`，续接频道或子区唯一未结编码租约，缺席时创建。显式新开第二条编码租约前须结束原编码租约。`review` 和 `research` 每次派发都申请独立辅助槽，可以与编码并行。`ControlStore` 在写事务中检查辅助租约总数，`maxAuxiliaryPerChannel` 默认 2，等待裁决、热待命和休眠都占用原槽位。部署记录由 `is_deployment` 独立标记，旧 `deploy-*` 记录在升级时识别。`close_work_lease` 默认按 `done` 检查交付，另支持停止或人工移交。`inspect_fleet` 和对话的未结租约摘要展示最近已结算步骤的摘要、交付就绪度和待办。`inspect_fleet` 提供 `works[].mode`、`works[].links`、`currentChannel`、指向编码租约的 `currentChannelLeaseWorkId`、冲突时的 `currentChannelLeaseBlockedByOtherRepo` 和 `works[].inCurrentChannel`。频道换绑后若仍有旧仓未结租约，派发会被阻止且不暴露旧租约的 `workId`；须由具备原仓权限的操作者关闭旧租约，或使用其他话题频道。
 
 | 命令 | 行为 |
 | --- | --- |
 | `/status`、`/works [all]`、`/gates`、`/frictions` | 查询状态、工作、门禁及摩擦。 |
 | `/reload`、`/repos` | 热加载配置或管理仓库注册表。 |
-| `/buckets [关键词]`、`/close [handoff]` | 斜杠命令：查询历史桶或关闭、移交当前租约；`/close` 仅作用于编码租约且不接受 `workId`。辅助工作使用对应卡片或 `close_work_lease` 的 `work_id` 独立回收。 |
+| `/buckets [关键词]`、`/close [mode] [work_id]` | 查询历史桶，或按 `work_id` 关闭、移交当前频道的工作。`mode` 可选 `close` 或 `handoff`。 |
 | `/stop [workId] [handoff]` | 文本命令：无参按 `/close` 检查交付条件，`handoff` 记为 `handed_off`，指定 `workId` 默认记为 `stopped`。 |
 | `/gate <gateId> <选项> [说明]` | 文本命令，保留给无障碍和自动化调用。门禁卡也可直接裁决或打开「附说明裁决…」表单。 |
 | `/deploy` | 在启用时预检并确认独立发布。 |
+
+`/close` 和 `close_work_lease` 省略 `work_id` 时，在当前频道或子区查找所有未结的编码、审查和调研租约，排除部署记录。仅有一项时处理该项。多项并存时只列出工作 ID、模式和状态，须指定 `work_id` 或点击对应工作卡，不能隐式选择编码租约。换绑后隐藏旧仓工作标识。
 
 `/status` 公开展示全局健康、发布版本、进程和策略信息，并分别统计运行中、阻塞、热待命、已休眠、待确认事项、待核查操作和累计摩擦。仅在服务健康且没有待确认事项、阻塞工作和待核查操作时提示无需操作。「刷新」原地更新面板，三个列表快捷入口只向点击者显示可见记录。文本 `/status` 返回短摘要。
 
@@ -68,7 +70,7 @@ v3 另需 `deliveryReadiness`（`local_unpushed`、`pushed_no_pr`、`pr_open` �
 
 `buildHerdrPiCommand` 按顺序合并当前 Node 可执行文件目录、绝对路径 `piBin` 的目录（如适用）、`~/.pi/agent/bin`、`~/.local/bin`、`/opt/homebrew/bin`、`/opt/homebrew/sbin`、继承的 `PATH` 和系统路径 `/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`，过滤非绝对路径并去重。投递前须确认终端名称、规范化工作目录及 `live` 状态；首次启动、冷唤醒、启动前恢复和重绑或替换终端（`terminal_rebound`）严格要求 Pi `idle`，已完成此前步骤的同地址热续接接受 `idle` 或 `done`。未就绪时保留待投递状态供对账。冷唤醒前须确认会话文件为普通文件，`session.jsonl` 首行的 `type` 为 `session`、`id === pi_session_id` 且 `cwd` 的真实路径与工作树一致；校验失败拒绝启动并保留现场。
 
-Herdr 地址仅用于定位当前终端。地址被不同名称且工作目录明确在本工作树以外的终端复用时，回退到唯一的同名终端。重名、同名目录错误、未知占用或不完整清单均阻止重启。休眠、热待命和门禁裁决后续接共用冷唤醒校验。先移除本工作已退出的终端并复查清单，再验证会话、工作树占用与未决启动副作用。仅 `live` 终端占用工作树。遇到已删除目录，检查逻辑路径以及最近存在祖先的真实路径，确认无关的目录不阻塞其他仓库。`running` 已投递且缺失回执的步骤仍按异常退出处理。
+Herdr 地址仅用于定位当前终端。地址被不同名称且工作目录明确在本工作树以外的终端复用时，回退到唯一的同名终端。重名、同名目录错误、未知占用或不完整清单均阻止重启。休眠、热待命和门禁裁决后续接共用冷唤醒校验。先验证会话、工作树占用与未决启动副作用，拒绝唤醒时保留已退出终端的记录。通过后才能移除本工作的已退出终端，再读取清单并重复校验，防止移除期间有其他进程进入工作树。仅 `live` 终端占用工作树。遇到已删除目录，按逻辑路径和最近存在祖先的真实路径检查占用。`realpath` 返回 `ENOENT` 时，只有 `lstat` 也确认路径不存在才向上查找。残留的悬空符号链接视为占用无法核实。`running` 已投递且缺失回执的步骤仍按异常退出处理。
 
 ### 当前步骤缺少有效回执
 
@@ -92,7 +94,7 @@ Herdr 地址仅用于定位当前终端。地址被不同名称且工作目录�
 
 结果卡记录分支、步骤、摘要与产物，正文最多 2,800 字，超限时给出约 1,900 字预览与关键产物。后续结果卡发出后禁用旧卡的关闭与移交按钮。休眠时复查工作树并编辑原卡。步骤交付尚未就绪、仍有待办或 Git 未确认干净时，显示待继续交付和待办，只保留移交、阅读与展开入口。按钮在工作锁内核对当前步骤、结算进度、待命或休眠状态和操作权限。关闭或移交后原卡显示终态并禁用操作，命令回执独立返回。
 
-关闭在工作锁内核对步骤结算、交付状态和 Git。`complete_clean` 通过检查、停止终端并确认工作树回收后才记为 `done`。Discord 原生 `/close` 或旧卡按钮遇到阻塞时私密提示选择，`handoff_preserve` 保留终端、会话和工作树并记为 `handed_off`，`discard_unpushed` 需要明确点击确认，停止工兵并记为 `stopped`，保留脏或领先的工作树。工具或文本命令返回 `confirmation_required` 时由操作员在 Discord 完成选择。每次处置记录到 `lease_audit_log`，重启后沿用持久关闭意图和操作者信息。
+关闭在工作锁内核对步骤结算、交付状态和 Git。未确认的 `stopped` 请求遇到脏、领先或无法核实的工作树时保留工兵与工作树，记录 `blocked` 审计并返回 `confirmation_required`。`complete_clean` 通过检查、停止终端并确认工作树回收后才记为 `done`。Discord 原生 `/close` 或旧卡按钮遇到阻塞时私密提示选择，`handoff_preserve` 保留终端、会话和工作树并记为 `handed_off`，`discard_unpushed` 需要明确点击确认，停止工兵并记为 `stopped`，保留脏或领先的工作树。工具或文本命令返回 `confirmation_required` 时由操作员在 Discord 完成选择。每次处置记录到 `lease_audit_log`，重启后沿用持久关闭意图和操作者信息。
 
 ## 私密全文阅读
 

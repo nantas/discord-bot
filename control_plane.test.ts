@@ -1608,6 +1608,73 @@ test("pending delivery stays visible in fleet, conversation and the hibernated c
   assert.match(f.calls.asks[0]!.activeLeasesSummary!, /Prepared.*pushed_no_pr.*Open PR \[REDACTED\]/);
 });
 
+for (const entry of ["slash", "tool"] as const) {
+  test(`${entry} close selects a lone review and ignores deployment records`, async context => {
+    const f = fixture(context);
+    const lease = { repo: repo.repository, channelId: actor.channelId, objective: "fixture" };
+    f.store.createWork({ ...lease, workId: "deploy-10", deployment: true });
+    f.store.createChannelLease({ ...lease, workId: "w_review", mode: "review" });
+    f.store.transitionWork("w_review", "idle_warm");
+    if (entry === "slash") privateNotice(await execute(f.plane.planInteraction(slash("close")), "defer_reply"), /w_review.*committed_terminal/);
+    else assert.equal(JSON.parse(await f.runTool("close_work_lease", { disposition: "done" })).workId, "w_review");
+    assert.deepEqual(f.calls.executor, ["stop w_review done"]);
+    assert.equal(f.store.getWork("deploy-10")?.status, "running");
+    assert.equal(await f.runTool("close_work_lease", { disposition: "done" }), "当前频道没有未结租约。");
+  });
+
+  test(`${entry} close refuses an ambiguous channel until a specific work_id is supplied`, async context => {
+    const f = fixture(context);
+    const lease = { repo: repo.repository, channelId: actor.channelId, objective: "fixture" };
+    f.store.createChannelLease({ ...lease, workId: "w_coding" });
+    f.store.createChannelLease({ ...lease, workId: "w_review", mode: "review" });
+    f.store.transitionWork("w_review", "idle_warm");
+    const close = async (id?: string) => {
+      if (entry === "tool") return f.runTool("close_work_lease", { disposition: "done", ...(id && { work_id: id }) });
+      const result = await execute(f.plane.planInteraction(slash("close", id ? `work_id:${id}` : "")), "defer_reply");
+      assert.ok(result.action === "reply" && result.ephemeral && result.message.kind === "text");
+      return result.message.content;
+    };
+    const ambiguous = await close();
+    assert.match(ambiguous, /w_coding.*coding.*running/);
+    assert.match(ambiguous, /w_review.*review.*idle_warm/);
+    assert.match(ambiguous, /work_id/);
+    assert.deepEqual(f.calls.executor, []);
+    assert.equal(f.store.getWork("w_coding")?.status, "running");
+    assert.match(await close("w_review"), /w_review.*committed_terminal/);
+    assert.deepEqual(f.calls.executor, ["stop w_review done"]);
+    assert.equal(f.store.getWork("w_review")?.status, "done");
+    assert.equal(f.store.getWork("w_coding")?.status, "running");
+  });
+}
+
+test("empty close_work_lease defaults to checked completion, including for a sole research lease", async context => {
+  const f = fixture(context);
+  const lease = { repo: repo.repository, channelId: actor.channelId, objective: "fixture" };
+  f.store.createChannelLease({ ...lease, workId: "w_research", mode: "research" });
+  f.store.createChannelLease({ ...lease, workId: "w_review", mode: "review" });
+  assert.match(await f.runTool("close_work_lease", {}), /work_id/);
+  assert.deepEqual(f.calls.executor, []);
+  assert.match(await f.runTool("close_work_lease", { work_id: "w_review" }), /w_review.*committed_terminal/);
+  assert.match(await f.runTool("close_work_lease", {}), /w_research.*committed_terminal/);
+  assert.deepEqual(f.calls.executor, ["stop w_review done", "stop w_research done"]);
+});
+
+test("close selection does not expose stale bindings or fall back to coding for invalid work IDs", async context => {
+  const f = fixture(context);
+  const lease = { channelId: actor.channelId, repo: repo.repository, objective: "fixture" };
+  f.store.createChannelLease({ ...lease, workId: "w_coding" });
+  f.store.createChannelLease({ ...lease, workId: "w_previous", repo: repoB.repository, mode: "research" });
+  const summary = await f.runTool("close_work_lease", { disposition: "done" });
+  assert.doesNotMatch(summary, /w_previous/);
+  assert.deepEqual(f.calls.executor, []);
+  f.store.transitionWork("w_previous", "handed_off");
+  for (const work_id of ["", " ", 1, "w_missing"]) {
+    await f.runTool("close_work_lease", { disposition: "done", work_id });
+    assert.deepEqual(f.calls.executor, []);
+  }
+  assert.equal(f.store.getWork("w_coding")?.status, "running");
+});
+
 test("close tool and command aliases settle the current channel's lease", async context => {
   const f = fixture(context);
   for (const [id, action, disposition] of [

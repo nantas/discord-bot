@@ -2,7 +2,7 @@ import { GitHubDigestEngine, latestComments, objectKind, type DigestOptions } fr
 import { createHash, randomBytes } from "node:crypto";
 import { defineTool, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
 import { ConfigAdmin, ConfigError, isChannelRepoKey, isConfigOperator, listRegistryIds, registryTarget, type ConfigAdminAction, type ConfigAdminDeps } from "./config_admin.ts";
-import { isTerminalWorkStatus, unsettledWorkStatuses, type BucketTurnRecord, type ChannelBucketRecord, type ControlStore, type GateDecision, type GateOption, type GateRecord, type WorkRecord } from "./control_store.ts";
+import { isTerminalWorkStatus, unsettledWorkStatuses, workIdPattern, type BucketTurnRecord, type ChannelBucketRecord, type ControlStore, type GateDecision, type GateOption, type GateRecord, type WorkRecord } from "./control_store.ts";
 import { worktreeBranch, type CloseWorkDisposition, type GateOpenedEvent, type HerdrExecutor, type StopResult, type WorktreeInspection, type WorkUpdateEvent } from "./herdr_executor.ts";
 import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
 import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
@@ -208,6 +208,13 @@ function configAction({ name, subcommand, options }: Extract<ControlInteraction,
   if (subcommand === "remove") return { kind: "repo_remove", id };
   if (subcommand === "toggle" && typeof options.enabled === "boolean") return { kind: "repo_toggle", id, enabled: options.enabled };
   return invalid();
+}
+
+const closeUsage = "用法：/close [handoff] [work_id:工作ID]";
+function parseCloseCommand(args: string) {
+  const match = /^(?:(close|handoff)(?:\s+|$))?(?:work_id:(\S+))?$/.exec(args.trim());
+  if (!match || (match[2] !== undefined && !workIdPattern.test(match[2]))) return;
+  return { disposition: match[1] === "handoff" ? "handed_off" : "done", workId: match[2] } as const;
 }
 
 const listScopes = { channels: "bindings", catalog: "known", works: "active", gates: "open", frictions: "recent", buckets: "days", repos: "list" } as const;
@@ -450,9 +457,18 @@ export class ControlPlane {
     if (binding?.kind !== "repo" || !this.deps.policy.canWriteRepoForBinding(userId, binding, binding.repo)) {
       return "该账号无权操作此仓库。请在绑定目标仓库的频道里关闭租约。";
     }
-    const target = workId || this.store.findUnsettledChannelLease(channelId)?.workId;
-    if (!target) return "当前频道没有未结租约。";
-    if ((binding.isThread && this.store.getWork(target)?.channelId !== channelId) || !this.canOperateWork(userId, channelId, target)) {
+    let target = workId;
+    if (target === undefined) {
+      const leases = this.store.listUnsettledChannelLeases(channelId);
+      if (!leases.length) return "当前频道没有未结租约。";
+      if (leases.some(work => work.repo !== binding.repo)) return "当前频道仍有旧绑定仓库的未结租约。请指定本仓工作的 work_id。";
+      if (leases.length > 1) return [
+        "当前频道有多个未结租约，请指定 work_id 或点击对应工作卡片的按钮。",
+        ...leases.map(work => `• \`${work.workId}\` · ${work.mode} · ${work.status}`),
+      ].join("\n");
+      target = leases[0]!.workId;
+    }
+    if (((binding.isThread || triggerSource === "slash_command") && this.store.getWork(target)?.channelId !== channelId) || !this.canOperateWork(userId, channelId, target)) {
       return "该工作不存在或该账号无权操作。";
     }
     const stopped = await this.deps.executor.stop(target, disposition, undefined, { actorId: userId, triggerSource });
@@ -531,12 +547,12 @@ export class ControlPlane {
         }),
       control("dispatch_work_step", "默认续接 coding，review 和 research 各自创建隔离的辅助任务。", { mode: { type: "string", enum: ["coding", "review", "research"] }, intent: { type: "string" }, new_lease: { type: "boolean" } }, ["intent"],
         async (args, current) => this.dispatchWorkStep(current, typeof args.intent === "string" ? args.intent : "", args.new_lease === true, args.mode)),
-      control("close_work_lease", "结束租约，或保留现场移交给人工。", { work_id: { type: "string" },
-        disposition: { type: "string", enum: ["done", "stopped", "handed_off"] } }, ["disposition"], async (args, current) => {
-        const { disposition, work_id } = args;
+      control("close_work_lease", "默认按 done 检查交付并关闭租约。频道有多个未结租约时必须指定 work_id。", { work_id: { type: "string" },
+        disposition: { type: "string", enum: ["done", "stopped", "handed_off"] } }, [], async (args, current) => {
+        const { disposition = "done", work_id } = args;
         if (disposition !== "done" && disposition !== "stopped" && disposition !== "handed_off") return "请指定有效的关闭方式。";
-        return this.closeWorkLease({ userId: current.requesterId, channelId: current.channelId }, disposition,
-          typeof work_id === "string" ? work_id : undefined, "tool");
+        if (work_id !== undefined && (typeof work_id !== "string" || !workIdPattern.test(work_id))) return "请指定有效的 work_id。";
+        return this.closeWorkLease({ userId: current.requesterId, channelId: current.channelId }, disposition, work_id, "tool");
       }),
       ...githubAskTools(async (api, _context, _tool, repository) => {
         const turn = boundTurn(api.conversationId);
@@ -718,10 +734,12 @@ export class ControlPlane {
       case "start":
       case "send":
         return this.out("请直接在绑定目标仓库的频道中说明要做的事。");
-      case "close":
-        if (args && args !== "close" && args !== "handoff") return this.out("用法：`/close [handoff]`");
+      case "close": {
+        const request = parseCloseCommand(args);
+        if (!request) return this.out(closeUsage);
         return this.serializeChannel(actor.channelId, async () => stillAuthorized()
-          ? this.out(await this.closeWorkLease(actor, head === "handoff" ? "handed_off" : "done")) : "");
+          ? this.out(await this.closeWorkLease(actor, request.disposition, request.workId)) : "");
+      }
       case "stop": {
         const bare = !head || head === "handoff";
         const disposition: CloseWorkDisposition = head === "handoff" || rest[0] === "handoff"
@@ -741,7 +759,7 @@ export class ControlPlane {
       case "deploy":
         return this.out("请使用 `/deploy` 斜杠命令预检并确认部署。");
       default:
-        return this.out("未知命令。可用：`/status` `/works [all]` `/gates` `/frictions` `/repos …` `/reload` `/buckets [查询]` `/close [handoff]` `/stop [workId] [handoff]` `/gate <gateId> <选项> [说明]`");
+        return this.out("未知命令。可用：`/status` `/works [all]` `/gates` `/frictions` `/repos …` `/reload` `/buckets [查询]` `/close [handoff] [work_id:工作ID]` `/stop [workId] [handoff]` `/gate <gateId> <选项> [说明]`");
     }
   }
 
@@ -853,8 +871,9 @@ export class ControlPlane {
       const args = input.args.trim();
       if (name === "close") return defer("private", () => this.serializeChannel(channelId, async () => {
         if (!current()) return this.notice(stale);
-        if (args && args !== "close" && args !== "handoff") return this.notice("用法：/close [handoff]");
-        const result = await this.requestCloseWorkLease(actor, args === "handoff" ? "handed_off" : "done");
+        const request = parseCloseCommand(args);
+        if (!request) return this.notice(closeUsage);
+        const result = await this.requestCloseWorkLease(actor, request.disposition, request.workId);
         if (!current()) return this.notice(stale);
         return typeof result === "string" ? this.notice(result) : this.closeConfirmation(result);
       }));

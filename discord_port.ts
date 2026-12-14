@@ -44,7 +44,8 @@ export const slashCommands = [
     choices: [{ name: "active", value: "active" }, { name: "all", value: "all" }] }] },
   { name: "buckets", description: "查询分桶对话历史", options: [{ type: 3, name: "query", description: "搜索词", required: false }] },
   { name: "close", description: "关闭当前频道的工作租约", options: [{ type: 3, name: "mode", description: "关闭或移交人工", required: false,
-    choices: [{ name: "close", value: "close" }, { name: "handoff", value: "handoff" }] }] },
+    choices: [{ name: "close", value: "close" }, { name: "handoff", value: "handoff" }] },
+    textOption("work_id", "要处理的工作 ID，频道有多个未结租约时必填")] },
   { name: "gates", description: "列出待确认事项（仅运维授权人员）" },
   { name: "frictions", description: "列出最近的摩擦记录（仅运维授权人员）" },
   { name: "reload", description: "重载策略配置（仅运维授权人员）" },
@@ -271,6 +272,12 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
             if (option.value !== undefined) options[option.name] = option.value;
           }
           input = { ...actor, kind: "slash_subcommand", name, subcommand: subcommand.name, options };
+        } else if (name === "close") {
+          // Keep the option names distinct: a work ID may itself be "close" or "handoff".
+          const mode = interaction.options.data.find(option => option.name === "mode")?.value ?? "close";
+          const workId = interaction.options.data.find(option => option.name === "work_id");
+          const args = workId ? `${mode} work_id:${workId.value ?? ""}` : String(mode);
+          input = { ...actor, kind: "slash", name, args };
         } else {
           const args = interaction.options.data.flatMap(option => option.value === undefined ? [] : [String(option.value)]).join(" ");
           input = { ...actor, kind: "slash", name, args };

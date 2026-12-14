@@ -825,35 +825,45 @@ export class HerdrExecutor {
     }
     const coldWake = work.status === "hibernated" || (work.status === "idle_warm" || work.status === "blocked") &&
       (bound === "absent" || bound.state === "finished");
-    if (coldWake) {
-      if (bound !== "absent") {
-        if (bound.state !== "finished" || !this.hasTerminalCwd(work, bound)) return wakeFailure("cold_wake_terminal_conflict");
-        try { await this.deps.hcExec(["rm", bound.address]); }
-        catch { /* A concurrent removal is harmless only if a fresh inventory proves absence. */ }
-        snapshot = await this.readInventory();
-        bound = this.findTerminal(snapshot, work);
-        if (bound !== "absent") return wakeFailure("cold_wake_terminal_cleanup_failed");
-      }
-      const error = this.validateColdWake(work);
-      if (error) return wakeFailure(error);
-      if (snapshot === "unknown" || localTerminalOccupiesWorkspace(work.worktreePath!, snapshot) !== "clear") {
-        return wakeFailure("cold_wake_terminal_conflict");
-      }
-    } else if (bound === "absent" && (work.herdrAddress !== null || work.status === "idle_warm") ||
-      typeof bound !== "string" && bound.state === "finished") {
+    if (!coldWake && (bound === "absent" && (work.herdrAddress !== null || work.status === "idle_warm") ||
+      typeof bound !== "string" && bound.state === "finished")) {
       await this.markDead(work, bound === "absent" ? undefined : bound);
       return { outcome: "failed", workId, reason: "herdr_dead" };
     }
     if (bound !== "absent" && !this.hasTerminalCwd(work, bound)) return wakeFailure("ownership_mismatch");
-    if (bound === "absent" && this.store.listUnknownEffects(workId).some(effect => effect.kind === "herdr_work_start")) {
-      this.ownershipFriction(work, "launch_unconfirmed");
-      return { outcome: "unknown", reason: "inventory_unavailable" };
+    const checkLaunch = (): DispatchStepResult | undefined => {
+      if (coldWake) {
+        const error = this.validateColdWake(work);
+        if (error) return wakeFailure(error);
+        if (snapshot === "unknown" || localTerminalOccupiesWorkspace(work.worktreePath!, snapshot) !== "clear") {
+          return wakeFailure("cold_wake_terminal_conflict");
+        }
+      }
+      if (this.store.listUnknownEffects(workId).some(effect => effect.kind === "herdr_work_start")) {
+        this.ownershipFriction(work, "launch_unconfirmed");
+        return { outcome: "unknown", reason: "inventory_unavailable" };
+      }
+    };
+    if (coldWake || bound === "absent") {
+      const refusal = checkLaunch();
+      if (refusal) return refusal;
     }
     const repo = this.deps.policy.current().repos.get(work.repo);
     if (!repo) return wakeFailure("unknown_repository");
     const stepSeq = work.currentStepSeq + 1;
     // A first-step conflict must not leave a worktree outside the lease record.
     if (this.probeStepReceipt(work, stepSeq).kind !== "missing") return wakeFailure(`step_receipt_conflict:${stepSeq}`);
+    // Keep the finished terminal as evidence until we know a replacement can be launched.
+    if (coldWake && bound !== "absent") {
+      if (bound.state !== "finished") return wakeFailure("cold_wake_terminal_conflict");
+      try { await this.deps.hcExec(["rm", bound.address]); }
+      catch { /* A concurrent removal is harmless only if a fresh inventory proves absence. */ }
+      snapshot = await this.readInventory();
+      bound = this.findTerminal(snapshot, work);
+      if (bound !== "absent") return wakeFailure("cold_wake_terminal_cleanup_failed");
+      const refusal = checkLaunch();
+      if (refusal) return refusal;
+    }
     // The completed turn signal belongs to this existing terminal. Replacement terminals must report idle.
     const warmAddress = !coldWake && bound !== "absent" && work.consumedStepSeq > 0 && bound.address === work.herdrAddress &&
       !this.store.getRuntimeMeta(terminalReboundKey(workId)) ? bound.address : null;
@@ -1707,7 +1717,9 @@ export class HerdrExecutor {
       if (notify) await this.notify({ workId, status: "handed_off", summary: handed.summary, reason: "forced_handoff" });
       return { outcome: "committed_terminal", work: handed, herdr: "preserved", worktree: null };
     }
-    if (disposition === "stopped" && !pendingClose.discard && inspection.worktreeState === "dirty_or_ahead") return refuse("dirty_or_ahead");
+    if (disposition === "stopped" && work.worktreePath && !pendingClose.discard && inspection.worktreeState !== "clean") {
+      return refuse(inspection.worktreeState);
+    }
     if (disposition === "done" && !worktreeAlreadyRemoved) {
       if (inspection.worktreeState !== "clean") return refuse(inspection.worktreeState);
       if (!this.deliveryReady(work)) return refuse("delivery_incomplete");

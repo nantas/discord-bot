@@ -881,12 +881,15 @@ export class ControlStore {
     return this.createWork({ ...input, singleChannelLease: true, deployment: false });
   }
 
-  /** Returns the active/idle_warm/hibernated coding lease for a channel, excluding manual `deploy-*` records. */
+  listUnsettledChannelLeases(channelId: string): WorkRecord[] {
+    return this.db.prepare(`SELECT * FROM works WHERE channel_id=? AND is_deployment=0
+      AND status IN ('running','blocked','idle_warm','hibernated') ORDER BY created_at DESC, work_id DESC`)
+      .all(channelId).map(row => this.rowToWork(row));
+  }
+
+  /** Only coding steps implicitly resume an existing lease. Closing must consider every mode. */
   findUnsettledChannelLease(channelId: string): WorkRecord | undefined {
-    const row = this.db.prepare(`SELECT * FROM works
-      WHERE channel_id = ? AND status IN ('running', 'blocked', 'idle_warm', 'hibernated') AND mode='coding' AND is_deployment=0
-      ORDER BY created_at DESC, work_id DESC LIMIT 1`).get(channelId) as Record<string, unknown> | undefined;
-    return row && this.rowToWork(row);
+    return this.listUnsettledChannelLeases(channelId).find(work => work.mode === "coding");
   }
 
   getWork(workId: string): WorkRecord | undefined { return this.selectWork(workId); }

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { getLocalHerdrTerminal, isPiIdleTerminal, listLocalHerdrInventory, localTerminalOccupiesWorkspace,
-  parseLocalHerdrInventory, parseLocalHerdrTerminal, type LocalTerminal, type LocalTerminalAddress } from "./herdr_inventory.ts";
+  parseLocalHerdrInventory, parseLocalHerdrTerminal, workspaceTerminalOccupancy, type LocalTerminal, type LocalTerminalAddress } from "./herdr_inventory.ts";
 
 const local = { address: "t17", state: "live", cwd: "/fixture/other", parent: null };
 const remote = { address: "linux-work/t17", state: "live", cwd: "/home/nantas" };
@@ -169,6 +169,25 @@ test("workspace occupancy is local to live terminals, including deleted descenda
   assert.equal(check(root, "live", false), "unavailable");
   assert.equal(check(root, "live", true, join(root, "deleted")), "unavailable");
   assert.equal(localTerminalOccupiesWorkspace(join(root, "deleted"), { terminals: [], complete: true, remoteCount: 0 }), "unavailable");
+});
+
+test("a surviving dangling symlink cannot clear a live terminal at or below the link", context => {
+  const root = mkdtempSync(join(tmpdir(), "dangling-workspace-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, "tree");
+  const sub = join(workspace, "gone");
+  const link = join(root, "surviving-link");
+  mkdirSync(sub, { recursive: true });
+  symlinkSync(sub, link);
+  rmSync(sub, { recursive: true });
+  for (const cwd of [link, link + "/", join(link, "child", "nested")]) {
+    const terminal = { ...idlePi, cwd };
+    assert.equal(workspaceTerminalOccupancy(workspace)(terminal), "unavailable", cwd);
+    assert.equal(localTerminalOccupiesWorkspace(workspace, { complete: true, remoteCount: 0, terminals: [terminal] }), "unavailable", cwd);
+    assert.equal(workspaceTerminalOccupancy(workspace)({ state: "finished", cwd }), "clear");
+  }
+  rmSync(link);
+  assert.equal(workspaceTerminalOccupancy(workspace)({ state: "live", cwd: join(link, "child") }), "clear");
 });
 
 test("occupancy fails closed for incomplete inventories and unverifiable local CWDs", () => {

@@ -628,6 +628,55 @@ test("stop never kills a terminal the Bot does not own and tolerates an unknown 
   assert.ok(!h.herdr.calls.some(call => call[0] === "kill"));
 });
 
+test("an index.lock hiding local commits and edits blocks unconfirmed stop without killing the worker", async context => {
+  const h = await harness(context);
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+    "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git(h.repoRoot, "init", "-qb", "dev");
+  git(h.repoRoot, "commit", "--allow-empty", "-qm", "base");
+  h.createWork(leaseId);
+  h.wt.ensure = async (repo, base, workId, path) => {
+    git(repo, "worktree", "add", "-qb", worktreeBranch(workId), path, base!);
+  };
+  h.wt.inspectCleanliness = gitWorktreePort([join(h.root, "trusted")]).inspectCleanliness;
+  assert.equal((await dispatch(h)).outcome, "sent");
+  const work = h.store.getWork(leaseId)!;
+  const path = work.worktreePath!;
+  assert.equal((await h.executor.inspectWorktree(work)).worktreeState, "clean");
+  git(path, "commit", "--allow-empty", "-qm", "unpushed");
+  writeFileSync(join(path, "dirty.txt"), "local edits");
+  assert.equal(git(path, "rev-list", "--count", "dev..HEAD"), "1");
+  assert.equal((await h.executor.inspectWorktree(work)).worktreeState, "dirty_or_ahead");
+  const lock = join(git(path, "rev-parse", "--path-format=absolute", "--git-dir"), "index.lock");
+  writeFileSync(lock, "");
+  assert.equal((await h.executor.inspectWorktree(work)).worktreeState, "unavailable");
+  const result = await h.executor.stop(leaseId, "stopped", undefined, { actorId: guild, triggerSource: "tool" });
+  assert.equal(result.outcome, "confirmation_required");
+  assert.equal(result.outcome === "confirmation_required" && result.reason, "unavailable");
+  assert.deepEqual(h.store.getWork(leaseId), work);
+  assert.equal(h.herdr.terminals.get(work.herdrAddress!)?.state, "live");
+  assert.ok(!h.herdr.calls.some(([cmd]) => cmd === "kill" || cmd === "rm"));
+  assert.deepEqual(h.wt.cleaned, []);
+  const audit = h.store.db.prepare("SELECT * FROM lease_audit_log WHERE work_id=?").get(leaseId)!;
+  assert.deepEqual([audit.action, audit.worktree_state, audit.actor_id, audit.trigger_source], ["blocked", "unavailable", guild, "tool"]);
+  assert.equal((await h.executor.stop(leaseId, "handoff_preserve")).outcome, "committed_terminal");
+  assert.equal(h.herdr.terminals.get(work.herdrAddress!)?.state, "live");
+  assert.equal(readFileSync(join(path, "dirty.txt"), "utf8"), "local edits");
+  assert.ok(existsSync(lock));
+});
+
+test("confirmed discard may stop an unavailable worktree but must keep it intact", async context => {
+  const h = await harness(context);
+  const work = await completeFirstStep(h);
+  h.wt.cleanliness = "unavailable";
+  assert.equal((await h.executor.stop(leaseId, "stopped")).outcome, "confirmation_required");
+  assert.equal((await h.executor.stop(leaseId, "discard_unpushed")).outcome, "committed_terminal");
+  assert.equal(h.store.getWork(leaseId)?.status, "stopped");
+  assert.equal(h.herdr.terminals.size, 0);
+  assert.deepEqual(h.wt.cleaned, []);
+  assert.ok(existsSync(work.worktreePath!));
+});
+
 test("production worktree port creates a real isolated branch and rejects a reused worktree checked out on another branch", async context => {
   const root = realpathSync(mkdtempSync(join(homedir(), ".thin-worktree-test-")));
   context.after(() => rmSync(root, { recursive: true, force: true }));
@@ -1803,6 +1852,47 @@ test("reaping preserves a lease when the observed session ID differs from the lo
   assert.equal(h.herdr.terminals.get(warm.herdrAddress!)?.state, "live");
   assert.equal(h.store.listFrictions({ workId: leaseId, kind: "watchdog_alert" }).length, 1);
 });
+
+test("a surviving dangling symlink under a live terminal prevents dual launch on cold wake", async context => {
+  const h = await harness(context);
+  const work = await hibernate(h);
+  const sub = join(work.worktreePath!, "gone");
+  const link = join(h.root, "surviving-link");
+  mkdirSync(sub);
+  symlinkSync(sub, link);
+  rmSync(sub, { recursive: true });
+  for (const cwd of [link, join(link, "child")]) {
+    h.herdr.terminals.set("tx", { address: "tx", state: "live", name: "other", cwd, status: "working" });
+    assert.deepEqual(await dispatch(h), { outcome: "failed", workId: leaseId, reason: "cold_wake_terminal_conflict" });
+    assert.equal(h.herdr.runs().length, 1);
+    assert.deepEqual(h.store.getWork(leaseId), work);
+    assert.equal(h.herdr.terminals.get("tx")?.state, "live");
+  }
+});
+
+for (const fault of ["session mismatch", "foreign occupant", "unknown launch"] as const) {
+  test("cold wake retains finished terminal evidence on " + fault, async context => {
+    const h = await harness(context);
+    const work = await completeFirstStep(h);
+    const terminal = h.herdr.terminals.get(work.herdrAddress!)!;
+    terminal.state = "finished";
+    terminal.exit_code = 1;
+    if (fault === "session mismatch") writeSession(h, "different-session");
+    if (fault === "foreign occupant") h.herdr.terminals.set("tx", { ...terminal, name: "foreign", address: "tx", state: "live" });
+    if (fault === "unknown launch") {
+      h.store.recordEffect({ workId: leaseId, effectId: "pending-launch", kind: "herdr_work_start" });
+      h.store.markEffectUnknown("pending-launch");
+    }
+    const before = h.herdr.calls.length;
+    const result = await dispatch(h);
+    if (fault === "unknown launch") assert.deepEqual(result, { outcome: "unknown", reason: "inventory_unavailable" });
+    else assert.deepEqual(result, { outcome: "failed", workId: leaseId,
+      reason: fault === "session mismatch" ? "pi_session_id_mismatch" : "cold_wake_terminal_conflict" });
+    assert.deepEqual(h.herdr.calls.slice(before).filter(([cmd]) => cmd !== "ls" && cmd !== "get"), []);
+    assert.equal(h.herdr.terminals.get(terminal.address)?.exit_code, 1);
+    assert.deepEqual(h.store.getWork(leaseId), work);
+  });
+}
 
 test("a newly allocated live terminal after rm blocks a finished cold wake", async context => {
   const h = await harness(context);

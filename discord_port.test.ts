@@ -105,8 +105,8 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
       mentions: { users: new Set(options.mention ? [botId] : []) },
     });
   };
-  const interaction = (channelId: string, commandName?: string, option?: { name: string; value: string }, deferred = false, user = owner) => client.emit(Events.InteractionCreate, {
-    inGuild: () => true, guildId, channelId, user: { id: user }, commandName, deferred, customId: `cpg:g_${"1".repeat(32)}:0`, message: { id: "1" }, options: { data: option ? [option] : [] },
+  const interaction = (channelId: string, commandName?: string, option?: { name: string; value: string } | { name: string; value: string }[], deferred = false, user = owner) => client.emit(Events.InteractionCreate, {
+    inGuild: () => true, guildId, channelId, user: { id: user }, commandName, deferred, customId: `cpg:g_${"1".repeat(32)}:0`, message: { id: "1" }, options: { data: Array.isArray(option) ? option : option ? [option] : [] },
     isChatInputCommand: () => commandName !== undefined, isButton: () => commandName === undefined,
     deferReply: async () => { assert.ok(!deferred); deferred = true; },
     reply: async ({ content }: { content: string }) => {
@@ -354,6 +354,26 @@ for (const slash of [true, false]) test(`${slash ? "/reload" : "!reload"} withho
     assert.equal(f.answers[0], "频道归属或权限已变更，请重新查询。");
     assert.doesNotMatch(f.answers[0], /project|\.json/);
   }
+});
+
+test("Discord registers an optional close work_id and routes it independently of mode and option order", async context => {
+  const close = slashCommands.find(command => command.name === "close")!;
+  const option = close.options!.find(item => item.name === "work_id");
+  assert.equal(option?.type, 3);
+  assert.ok(option && "required" in option);
+  assert.equal(option?.required, false);
+  const f = await fixture(context, input => f.controlPlane.planInteraction(input));
+  const lease = { repo: "owner/project", channelId: repoChannel, objective: "fixture" };
+  f.store.createChannelLease({ ...lease, workId: "w_coding" });
+  f.store.createChannelLease({ ...lease, workId: "w_review", mode: "review" });
+  f.store.createChannelLease({ ...lease, workId: "w_research", mode: "research" });
+  f.interaction(repoChannel, "close", { name: "work_id", value: "w_review" });
+  await f.wait();
+  f.interaction(repoChannel, "close", [{ name: "work_id", value: "w_research" }, { name: "mode", value: "handoff" }]);
+  await f.wait();
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(f.stops, [{ workId: "w_review", disposition: "done" }, { workId: "w_research", disposition: "handed_off" }]);
+  assert.equal(f.store.getWork("w_coding")?.status, "running");
 });
 
 test("Discord routes the /buckets query and /close mode", async context => {
