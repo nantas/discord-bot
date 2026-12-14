@@ -743,6 +743,52 @@ test("vertical D: Watchdog redacts and deduplicates alerts and GitHub 403/429 de
   }
 });
 
+test("vertical: live Git ahead state overrides a ready receipt and requires a private confirmation", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  const work = await f.start("Prepare ahead commit");
+  const path = work.worktreePath!;
+  git(path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "local change");
+  writeJson(work.receiptPath!, { version: 3, workId: work.workId, stepSeq: 1, status: "completed", summary: "Claimed ready",
+    deliveryReadiness: "ready_to_close", pendingActions: [] });
+  assert.equal((await f.executor.inspectOne(work.workId)).state, "idle_warm");
+  assert.match(f.messages.at(-1)!.content, /待继续交付.*领先基线 1 个提交/s);
+  assert.ok(!f.messages.at(-1)!.buttons?.some(button => button.custom_id.startsWith("cpw:close:")));
+  const by = { channelId: channel, userId: actor, stillCurrent: () => true };
+  const slash = f.plane.planInteraction({ ...by, kind: "slash", name: "close", args: "" });
+  assert.ok(slash?.mode === "defer_reply" && slash.ephemeral);
+  const result = await slash.run();
+  assert.ok(result.action === "reply" && result.message.kind === "v2");
+  assertValidV2Message(result.message);
+  assert.match(JSON.stringify(result.message), /保留现场并移交.*确认放弃交付并停止/);
+  assert.equal(f.store.getWork(work.workId)?.status, "idle_warm");
+  assert.equal(f.terminalCleanup.length, 0);
+  const old = f.plane.planInteraction({ ...by, kind: "button", messageId: f.store.getWork(work.workId)!.lastCardMessageId!,
+    customId: `cpw:close:${work.workId}:1` });
+  assert.ok(old?.mode === "defer_update");
+  const followup = await old.run();
+  assert.ok(followup.action === "reply" && followup.ephemeral && followup.message.kind === "v2");
+  const container = result.message.components[0]!;
+  assert.ok(container.type === ComponentType.Container);
+  const row = container.components.at(-1)!;
+  assert.ok(row.type === ComponentType.ActionRow);
+  const discard = row.components[1]!;
+  assert.ok("custom_id" in discard);
+  const confirm = (sourceEphemeral: boolean) => f.plane.planInteraction({ ...by, kind: "button", customId: discard.custom_id, messageId: "private", sourceEphemeral });
+  const invalid = confirm(false);
+  assert.ok(invalid?.mode === "defer_update");
+  assert.equal((await invalid.run()).action, "reply");
+  assert.equal(f.store.getWork(work.workId)?.status, "idle_warm");
+  const confirmed = confirm(true);
+  assert.ok(confirmed?.mode === "defer_update");
+  assert.equal((await confirmed.run()).action, "update");
+  assert.equal(f.store.getWork(work.workId)?.status, "stopped");
+  assert.equal(f.terminals.size, 0);
+  assert.equal(git(path, "log", "-1", "--format=%s"), "local change");
+  assert.deepEqual(f.store.db.prepare("SELECT * FROM lease_audit_log ORDER BY audit_id").all().map(row =>
+    [row.actor_id, row.trigger_source, row.action, row.worktree_state]), [[actor, "slash_command", "blocked", "dirty_or_ahead"],
+    [actor, "button", "blocked", "dirty_or_ahead"], [actor, "button", "discard", "dirty_or_ahead"]]);
+});
+
 test("vertical: text stop and close update the latest receipt in place and keep the command reply", { timeout: 15_000 }, async context => {
   const f = await fixture(context);
   for (const [command, status, label] of [["close", "done", "已完成"], ["stop", "stopped", "已停止"], ["close handoff", "handed_off", "已移交人工"]]) {

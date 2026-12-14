@@ -85,7 +85,9 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
     }, async stop(workId, disposition) {
       stops.push({ workId, disposition });
       await beforeStop?.();
-      return { outcome: "committed_terminal", work: store.transitionWork(workId, disposition).work, herdr: "absent", worktree: null };
+      const status = disposition === "discard_unpushed" ? "stopped" : disposition === "handoff_preserve" ? "handed_off"
+        : disposition === "complete_clean" ? "done" : disposition;
+      return { outcome: "committed_terminal", work: store.transitionWork(workId, status).work, herdr: "absent", worktree: null };
     } } as ControlPlaneDeps["executor"], hcExec: async () => "{}", health: () => ({ ok: true, ready: true, pid: 123,
       release: { mode: "checkout", sha: null }, runtimeVersion: 3, frictionsCount: 0 }),
   });

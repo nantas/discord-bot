@@ -10,7 +10,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createPreviewSecretCache, openNativeState, readNativeConfig, resolveSecret, trustedPath } from "./native_config.ts";
 import { createSelfAuthorMatcher } from "./native_github.ts";
-import { defaultDeployRoot } from "./runtime_release.ts";
+import { defaultDeployRoot, readRuntimeRelease } from "./runtime_release.ts";
 import { EventStore } from "./event_store.ts";
 
 const guild = "123456789012345678";
@@ -969,7 +969,10 @@ test("native startup never declares readiness when GitHub denies the required re
   assertNoCredentials(result.stdout, result.stderr);
   assert.equal(result.status, 1, result.stderr || String(result.error));
   assert.match(result.stdout, /fake GitHub token request/);
-  assert.match(result.stderr, /^无法取得 GitHub App 只读凭据\s*$/);
+  assert.match(result.stderr, /^[^\r\n]+\n$/);
+  const entry = JSON.parse(result.stderr);
+  assert.deepEqual(entry, { ts: new Date(entry.ts).toISOString(), releaseSha: readRuntimeRelease().sha,
+    level: "error", component: "discord_bot", errorKey: "startup", error: "Error", message: "无法取得 GitHub App 只读凭据", suppressed: 0 });
   assert.doesNotMatch(result.stdout, /discord-project-bot ready/);
 });
 

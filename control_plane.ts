@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { defineTool, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
 import { ConfigAdmin, ConfigError, isChannelRepoKey, isConfigOperator, listRegistryIds, registryTarget, type ConfigAdminAction, type ConfigAdminDeps } from "./config_admin.ts";
 import { isTerminalWorkStatus, unsettledWorkStatuses, type BucketTurnRecord, type ChannelBucketRecord, type ControlStore, type GateDecision, type GateOption, type GateRecord, type WorkRecord } from "./control_store.ts";
-import { worktreeBranch, type CloseWorkDisposition, type GateOpenedEvent, type HerdrExecutor, type WorkUpdateEvent } from "./herdr_executor.ts";
+import { worktreeBranch, type CloseWorkDisposition, type GateOpenedEvent, type HerdrExecutor, type StopResult, type WorktreeInspection, type WorkUpdateEvent } from "./herdr_executor.ts";
 import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
 import { githubAskTools, type GitHubAskOptions } from "./github_ask_tools.ts";
 import { clip, messageLimit, renderGitHubEvent, renderGitHubEventCard, type GitHubEvent } from "./github_templates.ts";
@@ -14,7 +14,7 @@ import { renderConfigPreviewCard, renderConfigReceiptCard, renderRepoBasicModal,
   decodeCustomId, encodeCustomId, listPageSize, renderBucketsListCard, renderDetailCard, renderFrictionsListCard,
   renderGatesListCard, renderReposListCard, renderStatusCard, renderWorkGateCard, renderWorkGateModal, renderWorksListCard,
   gateMarkdown, paginateMarkdown, renderMarkdownReader, safeMarkdown, stepMarkdown, type ReaderSource,
-  renderWorkStepCard, type CardView, type InteractionPlan, type InteractionResult, type ListView, type OutboundDiscordMessage,
+  deliveryNote, renderCloseConfirmation, renderWorkStepCard, type CardView, type InteractionPlan, type InteractionResult, type ListView, type OutboundDiscordMessage,
   type StatusView, type WorkGateView, type WorkStepView } from "./discord_cards.ts";
 import type { ConfigAutocomplete, ControlInteraction } from "./discord_port.ts";
 import { assertDiscordNonce } from "./discord_reply.ts";
@@ -313,6 +313,12 @@ export class ControlPlane {
       } }).bucket;
   }
 
+  private latestDelivery(work: WorkRecord) {
+    const step = this.store.getWorkStep(work.workId, work.consumedStepSeq);
+    return { deliveryReadiness: step?.deliveryReadiness ?? null, pendingActions: step?.pendingActions ?? [],
+      latestStepSummary: oneLine(step?.summaryRedacted ?? work.summary, 500) || null };
+  }
+
   async inspect(actor?: { userId: string; channelId: string }, repo?: string): Promise<string> {
     const policy = this.deps.policy.current();
     const canSee = this.repoVisibility(actor);
@@ -336,7 +342,7 @@ export class ControlPlane {
       policyLoadedAt: policy.loadedAt,
       works: works.map(work => ({ workId: work.workId, repo: work.repo, channelId: work.channelId, branchName: work.branchName,
         ...(actor ? { inCurrentChannel: work.channelId === actor.channelId } : {}),
-        status: work.status, piSessionId: work.piSessionId, currentStepSeq: work.currentStepSeq, consumedStepSeq: work.consumedStepSeq,
+        ...this.latestDelivery(work), status: work.status, piSessionId: work.piSessionId, currentStepSeq: work.currentStepSeq, consumedStepSeq: work.consumedStepSeq,
         idleSinceAt: work.idleSinceAt, hibernatedAt: work.hibernatedAt, herdrAddress: work.herdrAddress,
         objective: oneLine(work.objective, 200), summary: work.summary === null ? null : clip(work.summary, 300), errorReason: work.errorReason })),
       gates: this.store.listOpenGates().filter(gate => visible(this.store.getWork(gate.workId)?.repo)).map(gate => ({ gateId: gate.gateId, workId: gate.workId, kind: gate.kind, title: oneLine(gate.title, 200), payloadHash: gate.payloadHash,
@@ -429,7 +435,7 @@ export class ControlPlane {
     return this.describe({ ok: true, workId, stepSeq: dispatched.stepSeq, reusedLease: !!existing, outcome: dispatched.outcome, status: currentWork?.status });
   }
 
-  private async closeWorkLease(actor: { userId: string; channelId: string }, disposition: CloseWorkDisposition, workId?: string) {
+  private async requestCloseWorkLease(actor: Actor, disposition: CloseWorkDisposition, workId?: string, triggerSource: "tool" | "slash_command" = "slash_command") {
     const { userId, channelId } = actor;
     const binding = this.resolveEffectiveBinding(channelId);
     if (binding?.kind !== "repo" || !this.deps.policy.canWriteRepoForBinding(userId, binding, binding.repo)) {
@@ -440,9 +446,22 @@ export class ControlPlane {
     if ((binding.isThread && this.store.getWork(target)?.channelId !== channelId) || !this.canOperateWork(userId, channelId, target)) {
       return "该工作不存在或该账号无权操作。";
     }
-    const stopped = await this.deps.executor.stop(target, disposition);
+    const stopped = await this.deps.executor.stop(target, disposition, undefined, { actorId: userId, triggerSource });
+    if (stopped.outcome === "confirmation_required") return stopped;
     const status = stopped.outcome === "committed_terminal" ? stopped.work.status : "status" in stopped ? stopped.status : undefined;
     return this.describe({ workId: target, outcome: stopped.outcome, status });
+  }
+
+  private async closeWorkLease(...args: Parameters<ControlPlane["requestCloseWorkLease"]>) {
+    const result = await this.requestCloseWorkLease(...args);
+    return typeof result === "string" ? result : this.describe({ ...result,
+      message: "工作尚未交付或无法确认安全回收。请继续派发，或使用 Discord /close 选择保留现场移交或确认放弃交付。" });
+  }
+
+  private closeConfirmation(result: Extract<StopResult, { outcome: "confirmation_required" }>): InteractionResult {
+    const step = this.store.getWorkStep(result.workId, result.stepSeq);
+    return { action: "reply", ephemeral: true, message: renderCloseConfirmation({ ...result,
+      pendingActions: step?.pendingActions, deliveryReadiness: step?.deliveryReadiness }, this.secrets()) };
   }
 
   private describe(outcome: unknown): string {
@@ -508,7 +527,7 @@ export class ControlPlane {
         const { disposition, work_id } = args;
         if (disposition !== "done" && disposition !== "stopped" && disposition !== "handed_off") return "请指定有效的关闭方式。";
         return this.closeWorkLease({ userId: current.requesterId, channelId: current.channelId }, disposition,
-          typeof work_id === "string" ? work_id : undefined);
+          typeof work_id === "string" ? work_id : undefined, "tool");
       }),
       ...githubAskTools(async (api, _context, _tool, repository) => {
         const turn = boundTurn(api.conversationId);
@@ -559,7 +578,12 @@ export class ControlPlane {
         discordMessageId: messageId, actorId: userId, prompt: redactOutbound(message.text, this.secrets()) });
       const activeLeasesSummary = this.store.listWorks({ channelId, repo: repo ?? undefined, statuses: unsettledWorkStatuses, limit: 10 })
         .filter(work => work.repo === repo)
-        .map(work => `- ${work.workId}${work.branchName ? ` · 分支 ${work.branchName}` : ""} · ${workLabels[work.status]} · Step ${work.currentStepSeq} · ${oneLine(work.summary ?? work.objective, 300)}`)
+        .map(work => {
+          const { deliveryReadiness, pendingActions, latestStepSummary } = this.latestDelivery(work);
+          return `- ${work.workId}${work.branchName ? ` · 分支 ${work.branchName}` : ""} · ${workLabels[work.status]} · Step ${work.currentStepSeq}` +
+            ` · ${latestStepSummary ?? oneLine(work.objective, 300)} · deliveryReadiness=${deliveryReadiness ?? "unknown"}` +
+            ` · pendingActions=${oneLine(pendingActions.join("、"), 500) || "[]"}`;
+        })
         .join("\n");
       this.activeTurns.set(channelId, turn);
       try {
@@ -817,6 +841,13 @@ export class ControlPlane {
     if (input.kind === "slash") {
       const { name } = input;
       const args = input.args.trim();
+      if (name === "close") return defer("private", () => this.serializeChannel(channelId, async () => {
+        if (!current()) return this.notice(stale);
+        if (args && args !== "close" && args !== "handoff") return this.notice("用法：/close [handoff]");
+        const result = await this.requestCloseWorkLease(actor, args === "handoff" ? "handed_off" : "done");
+        if (!current()) return this.notice(stale);
+        return typeof result === "string" ? this.notice(result) : this.closeConfirmation(result);
+      }));
       if (name === "status") return defer("public", () => ({ action: "reply", message: renderStatusCard(this.statusView(), this.secrets()) }));
       if (!Object.hasOwn(listScopes, name)) return undefined;
       const [head] = args.split(/\s+/);
@@ -904,6 +935,19 @@ export class ControlPlane {
       if (input.values.length !== 1 || !/^(?:[0-9]|1[0-9]|2[0-4])$/.test(value) || input.note.length > 500) return this.notice("选项或说明无效，请重新提交。");
       return this.notice(await this.decideGate(action.gateId, String(Number(value) + 1), input.note.trim(), userId, channelId, current) || stale);
     });
+    if ((action?.kind === "preserve" || action?.kind === "discard") && input.kind === "button") {
+      return defer("update", async () => {
+        const { workId, stepSeq } = action;
+        const authorized = () => current() && this.store.getWork(workId)?.channelId === channelId && this.canOperateWork(userId, channelId, workId);
+        if (!input.sourceEphemeral || !authorized()) return this.notice(invalid);
+        const result = await this.deps.executor.stop(workId, action.kind === "preserve" ? "handoff_preserve" : "discard_unpushed",
+          { stepSeq, stillCurrent: authorized, confirmation: true }, { actorId: userId, triggerSource: "button" });
+        if (!authorized()) return this.notice(invalid);
+        if (result.outcome === "confirmation_required") return this.notice("尚未确认工兵停止，已保留租约。请检查终端状态或移交人工。");
+        if (result.outcome !== "committed_terminal") return this.notice(invalid);
+        return { action: "update", message: this.savedStepCard(result.work, action.kind === "preserve" ? "handed_off" : "stopped") };
+      });
+    }
     if ((action?.kind === "close" || action?.kind === "handoff") && input.kind === "button") {
       return defer("update", () => this.closeFromCard(input, action.workId, action.stepSeq, action.kind === "close" ? "done" : "handed_off", current));
     }
@@ -1039,7 +1083,8 @@ export class ControlPlane {
       if (gate.kind === "self_deploy") return this.notice("请在部署确认卡查看详情。");
       return { action: "reply", ephemeral: true, message: renderWorkGateCard({ ...this.gateView(gate), readOnly: true }, this.secrets()) };
     }
-    const body = [work.objective, work.currentStepSeq && `第 ${work.currentStepSeq} 步`, work.summary, work.errorReason];
+    const delivery = isTerminalWorkStatus(work.status) ? "" : deliveryNote(this.latestDelivery(work), this.secrets());
+    const body = [work.objective, work.currentStepSeq && `第 ${work.currentStepSeq} 步`, delivery, work.summary, work.errorReason];
     return { action: "reply", ephemeral: true, message: renderDetailCard(`${work.repo} · ${workLabels[work.status]}`,
       body.filter(Boolean).join("\n"), this.secrets(), work) };
   }
@@ -1047,7 +1092,8 @@ export class ControlPlane {
   private stepContent(work: WorkRecord, stepSeq: number) {
     const step = this.store.getWorkStep(work.workId, stepSeq);
     const artifacts: unknown = step?.artifactsJson ? JSON.parse(step.artifactsJson) : [];
-    return { summary: step?.summaryRedacted ?? (stepSeq === work.currentStepSeq ? work.summary : null),
+    return { deliveryReadiness: step?.deliveryReadiness, pendingActions: step?.pendingActions,
+      summary: step?.summaryRedacted ?? (stepSeq === work.currentStepSeq ? work.summary : null),
       artifacts: Array.isArray(artifacts) ? artifacts.filter((item): item is string => typeof item === "string") : [] };
   }
 
@@ -1221,9 +1267,10 @@ export class ControlPlane {
     return { gate: resolved, text: this.out(reply + (pending && resumed?.outcome !== "sent" && resumed?.outcome !== "superseded" ? "。回送待确认，巡检会继续尝试。" : "")) };
   }
 
-  private savedStepCard(work: WorkRecord, status: WorkStepView["status"], actionsDisabled = false) {
+  private savedStepCard(work: WorkRecord, status: WorkStepView["status"], actionsDisabled = false,
+    inspection?: WorktreeInspection) {
     const stepSeq = work.lastCardStepSeq ?? work.currentStepSeq;
-    return renderWorkStepCard({ ...work, status, stepSeq, actionsDisabled, ...this.stepContent(work, stepSeq) }, this.secrets());
+    return renderWorkStepCard({ ...work, status, stepSeq, actionsDisabled, ...inspection, ...this.stepContent(work, stepSeq) }, this.secrets());
   }
 
   private async closeFromCard(input: Extract<ControlInteraction, { kind: "button" }>, workId: string, stepSeq: number,
@@ -1240,7 +1287,8 @@ export class ControlPlane {
     };
     if (!latest()) return this.notice(stale);
     if (work.currentStepSeq === stepSeq && (work.status === "idle_warm" || work.status === "hibernated")) {
-      const stopped = await this.deps.executor.stop(workId, disposition, { stepSeq, stillCurrent: latest });
+      const stopped = await this.deps.executor.stop(workId, disposition, { stepSeq, stillCurrent: latest }, { actorId: userId, triggerSource: "button" });
+      if (stopped.outcome === "confirmation_required" && latest()) return this.closeConfirmation(stopped);
       if (stopped.outcome === "committed_terminal") {
         const message = this.savedStepCard(stopped.work, disposition);
         if (authorized()) return { action: "update", message };
@@ -1260,7 +1308,7 @@ export class ControlPlane {
   }
 
   /** Posts the executor's result directly to the work's channel. */
-  async onWorkUpdate(event: WorkUpdateEvent): Promise<void> {
+  async onWorkUpdate(event: WorkUpdateEvent, snapshot?: WorktreeInspection): Promise<void> {
     const work = this.store.getWork(event.workId);
     if (!work || event.status === "running" || event.status === "blocked") return;
     if (event.stepSeq === undefined && work.currentStepSeq === 0 && (event.status === "done" || event.status === "failed")) {
@@ -1271,15 +1319,18 @@ export class ControlPlane {
     const { status, stepSeq = work.currentStepSeq } = event;
     if (!this.isChannelBoundTo(channelId, work.repo) || (lastCardStepSeq !== null && stepSeq < lastCardStepSeq)) return;
     const closed = status === "done" || status === "stopped" || status === "handed_off";
+    const inspection = snapshot ?? ((status === "idle_warm" || status === "hibernated") && work.worktreePath
+      ? await this.deps.executor.inspectWorktree(work) : undefined);
+    if (!this.isChannelBoundTo(channelId, work.repo)) return;
     if (event.silent || (previous && closed)) {
       if (previous) {
         const superseded = status === "hibernated" && lastCardStepSeq !== stepSeq;
         await this.safe(() => this.deps.discord.edit(channelId, previous,
-          this.savedStepCard(work, superseded ? "idle_warm" : status, superseded)), undefined);
+          this.savedStepCard(work, superseded ? "idle_warm" : status, superseded, inspection)), undefined);
       }
       return;
     }
-    const card = renderWorkStepCard({ ...work, status, stepSeq, artifacts: event.artifacts,
+    const card = renderWorkStepCard({ ...work, ...this.latestDelivery(work), ...inspection, status, stepSeq, artifacts: event.artifacts,
       summary: event.summary || (event.reason ? `原因：${event.reason}` : "") }, this.secrets());
     const messageId = await this.safe(() => this.deps.discord.send(channelId, card,
       { nonce: this.nonce(`work:${workId}:${stepSeq}:${status}:${card.previewText}`) }), undefined);

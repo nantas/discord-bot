@@ -21,6 +21,7 @@ import { HerdrExecutor, type WorktreePort } from "./herdr_executor.ts";
 import { openNativeState, readNativeConfig, resolveSecret } from "./native_config.ts";
 import { openNativeGitHub } from "./native_github.ts";
 import { createPolicyProvider, type ControlPolicy, type PolicyProvider } from "./policy_provider.ts";
+import { runtimeLog as report } from "./runtime_log.ts";
 import { readRuntimeRelease } from "./runtime_release.ts";
 import { createSelfDeploy } from "./self_deploy.ts";
 import { redactOutbound } from "./text_redact.ts";
@@ -37,11 +38,6 @@ let client: Client | undefined;
 let controlStore: ControlStore | undefined;
 let healthServer: Awaited<ReturnType<typeof startHealthServer>> | undefined;
 let finishDiscord: (() => Promise<unknown>) | undefined;
-
-/** Logs never carry exception messages: only the operator-written label and the error class. */
-function report(message: string, error?: unknown) {
-  console.error(redactOutbound(error === undefined ? message : `${message} (${process.env.CP_DEBUG && error instanceof Error ? error.message : error instanceof Error ? error.name : typeof error})`));
-}
 
 function stop() {
   if (!shutdown.signal.aborted) shutdown.abort();
@@ -83,7 +79,7 @@ type ControlRuntimeOptions = Pick<Parameters<typeof openConversationMemory>[0], 
   discordReady: () => boolean;
   selfDeploy?: DeployPort;
   now?: () => number;
-  report: (message: string, error?: unknown) => void;
+  report: typeof report;
 };
 
 /** Track gateway transitions separately because Client.isReady() can remain true during reconnects. */
@@ -135,10 +131,10 @@ export async function openControlRuntime({ store, policy, port, github, githubAp
     pull: (...args) => { lastRelayContactAt ??= now(); return track("Relay 拉取", () => relay.pull(...args)).then(result => { if (!args[2]?.aborted) lastRelayContactAt = now(); return result; }); },
     ack: (...args) => { lastRelayContactAt ??= now(); return track("Relay ACK", () => relay.ack(...args)).then(result => { if (!args[1]?.aborted) lastRelayContactAt = now(); return result; }); } };
   const executor = new HerdrExecutor({ store, stateDir, policy, hcExec: runHerdr, worktrees, now,
-    onWorkUpdate: event => plane.onWorkUpdate(event).catch(error => report("工作状态通知失败", error)),
-    onGateOpened: event => plane.presentGate(event).catch(error => report("确认卡发送失败", error)) });
+    onWorkUpdate: (event, inspection) => plane.onWorkUpdate(event, inspection).catch(error => report("工作状态通知失败", error, { component: "control_plane", workId: event.workId })),
+    onGateOpened: event => plane.presentGate(event).catch(error => report("确认卡发送失败", error, { component: "control_plane", workId: event.work.workId, channelId: event.work.channelId, repo: event.work.repo })) });
   const plane: ControlPlane = new ControlPlane({ store, policy, executor, discord: discordPort, hcExec: runHerdr, health: snapshot, github: { fetcher: requestGitHub },
-    githubAppCheck, audit: message => console.info(message), deploy: selfDeploy, shutdown, now, memory: () => memory, onError: error => report("控制面处理失败", error) });
+    githubAppCheck, audit: message => console.info(message), deploy: selfDeploy, shutdown, now, memory: () => memory, onError: error => report("控制面处理失败", error, { component: "control_plane" }) });
   const memory: ConversationPort = await openConversationMemory({ statePath: join(stateDir, "control-plane.sqlite3"), models, model, instructions,
     tools: () => plane.tools(), now, readBucket: bucketId => store.getBucket(bucketId),
     readHandoffEvents: (channelId, afterSeq) => store.listHandoffEventsAfter(channelId, afterSeq) }).catch(error => { throw new Error("无法打开 Pi Durable SQLite 状态", { cause: error }); });
@@ -158,7 +154,8 @@ export async function openControlRuntime({ store, policy, port, github, githubAp
       readRecentObjects: createRecentGitHubObjectsReader(requestGitHub),
       pullRequestActivity: { ...createGitHubPullRequestActivityReaders(requestGitHub), isSelfAuthor },
       enqueueAnnouncement: (workflow, event) => plane.onGitHubEvent({ ...event, repository: workflow.repository.toLowerCase() }),
-      secrets, onPending: (operation, id) => report(`事件总线待处理 (${operation})${operation === "relay" ? ` ${redactOutbound(id)}` : ""}`),
+      secrets, onPending: (operation, id) => report(`事件总线待处理 (${operation})${operation === "relay" ? ` ${redactOutbound(id)}` : ""}`, undefined,
+        { component: "event_bus", errorKey: `pending_${operation}`, level: "warn" }),
     }, now);
   const tick = () => {
     const current = policy.current();
@@ -221,7 +218,7 @@ async function main() {
     void selfDeploy?.monitor.scan();
     void registerCommands(ready, config.instance.discord.guildId, !!selfDeploy).catch(error => report("注册斜杠命令失败", error));
     void eventBus.run(shutdown.signal).catch(() => { report("事件总线循环退出"); process.exitCode = 1; stop(); });
-    void (async () => { while (!shutdown.signal.aborted) { await track("工作轮询", async () => { await executor.reapIdleLeases(); await executor.pollActive(); }).catch(error => report("工作轮询失败", error)); await sleep(5_000, undefined, { signal: shutdown.signal, ref: false }).catch(() => {}); } })();
+    void (async () => { while (!shutdown.signal.aborted) { await track("工作轮询", async () => { await executor.reapIdleLeases(); await executor.pollActive(); }).catch(error => report("工作轮询失败", error, { component: "herdr_executor", errorKey: "poll" })); await sleep(5_000, undefined, { signal: shutdown.signal, ref: false }).catch(() => {}); } })();
     logReady();
   });
   try { await discord.login(resolveSecret(config.instance.discord.secretRef)); } catch (error) { throw new Error("Discord 登录失败", { cause: error }); }
@@ -231,7 +228,12 @@ if (import.meta.main) {
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
   main().catch((error: unknown) => {
-    if (!shutdown.signal.aborted) { report(error instanceof Error && error.constructor === Error ? error.message : "Discord Bot 启动失败"); process.exitCode = 1; }
+    if (!shutdown.signal.aborted) {
+      const message = error instanceof Error && error.constructor === Error ? error.message : "Discord Bot 启动失败";
+      const component = message.includes("Pi Durable SQLite") ? "conversation_memory" : message.includes("entrySkill") ? "native_config" : "discord_bot";
+      report(message, error, { component, errorKey: "startup" });
+      process.exitCode = 1;
+    }
     stop();
   });
 }

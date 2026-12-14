@@ -12,14 +12,14 @@
 
 进程内只读工具包括 `inspect_fleet`、`search_past_buckets`、`read_repo_at_ref` 和 `github_ask_tools`。历史检索限定频道或同仓，Git 检视只读取受信仓库基准分支对象。查询状态、Issue、代码及普通事件分流无需工作树或 Herdr 进程。
 
-编码工具 `dispatch_work_step` 默认续接频道唯一未结租约，无租约时创建；已有未结租约时请求新租约须先关闭或移交原租约。`close_work_lease` 支持完成、停止或人工移交。`inspect_fleet` 提供 `currentChannel`、`currentChannelLeaseWorkId`、冲突时的 `currentChannelLeaseBlockedByOtherRepo` 和 `works[].inCurrentChannel`。频道换绑后若仍有旧仓未结租约，派发会被阻止且不暴露旧租约的 `workId`；须由具备原仓权限的操作者关闭旧租约，或使用其他话题频道。
+编码工具 `dispatch_work_step` 默认续接频道唯一未结租约，无租约时创建；已有未结租约时请求新租约须先关闭或移交原租约。`close_work_lease` 支持完成、停止或人工移交。`inspect_fleet` 和对话的未结租约摘要展示最近已结算步骤的摘要、交付就绪度和待办。`inspect_fleet` 提供 `currentChannel`、`currentChannelLeaseWorkId`、冲突时的 `currentChannelLeaseBlockedByOtherRepo` 和 `works[].inCurrentChannel`。频道换绑后若仍有旧仓未结租约，派发会被阻止且不暴露旧租约的 `workId`；须由具备原仓权限的操作者关闭旧租约，或使用其他话题频道。
 
 | 命令 | 行为 |
 | --- | --- |
 | `/status`、`/works [all]`、`/gates`、`/frictions` | 查询状态、工作、门禁及摩擦。 |
 | `/reload`、`/repos` | 热加载配置或管理仓库注册表。 |
 | `/buckets [关键词]`、`/close [handoff]` | 斜杠命令：查询历史桶或关闭、移交当前租约；`/close` 不接受 `workId`。 |
-| `/stop [workId] [handoff]` | 文本命令：无参记为 `done`，`handoff` 记为 `handed_off`，指定 `workId` 默认记为 `stopped`。 |
+| `/stop [workId] [handoff]` | 文本命令：无参按 `/close` 检查交付条件，`handoff` 记为 `handed_off`，指定 `workId` 默认记为 `stopped`。 |
 | `/gate <gateId> <选项> [说明]` | 文本命令，保留给无障碍和自动化调用。门禁卡也可直接裁决或打开「附说明裁决…」表单。 |
 | `/deploy` | 在启用时预检并确认独立发布。 |
 
@@ -31,12 +31,15 @@
 
 执行器在受信根下的专用非基线分支启动 Pi。每步按回合游标导出脱敏增量和此前回执，写入 `stateDir/works/<workId>/steps/step-<seq>-context.md`。首次派发、热续接、冷唤醒和重启后补发都使用同一份步骤说明。`hc send` 消息、`task.md` 和步骤上下文首部均写明 `workId`、当前 `stepSeq`、`contextPath` 和唯一的 `receiptPath`。门禁裁决续接也使用这个首部，正文保留脱敏后的决定和说明。
 
-工兵每次都要重读 `task.md` 和当前步骤上下文。历史回执只读，禁止覆盖或复用此前的序号和路径。只向当前 `receipts/step-<seq>.json` 发布含相同 `stepSeq` 的 v2 JSON，先在同目录写完临时文件，再原子 `rename`，目标已存在时停止。执行器在创建工作树和步骤目录前、首次发送前分别检查目标冲突，保留意外文件。`pending` 步骤仅在有 `step_send:<workId>:<seq>` 发送意图且结果未知时可凭合法回执恢复。每步按序消费，首次结算固化到 `work_steps`。
+工兵每次都要重读 `task.md` 和当前步骤上下文。历史回执只读，禁止覆盖或复用此前的序号和路径。只向当前 `receipts/step-<seq>.json` 发布含相同 `stepSeq` 的 v3 JSON，先在同目录写完临时文件，再原子 `rename`，目标已存在时停止。执行器在创建工作树和步骤目录前、首次发送前分别检查目标冲突，保留意外文件。`pending` 步骤仅在有 `step_send:<workId>:<seq>` 发送意图且结果未知时可凭合法回执恢复。每步按序消费，首次结算固化到 `work_steps`。
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "workId": "w_0123456789ab",
+  "deliveryReadiness": "local_unpushed",
+  "pendingActions": ["待裁决后补齐兼容性测试"],
+  "linkedObjects": [{ "kind": "issue", "number": 17, "relation": "refs" }],
   "stepSeq": 1,
   "status": "blocked",
   "summary": "已准备变更，等待选择兼容策略。",
@@ -59,9 +62,13 @@
 
 `version`、`workId`、`stepSeq`、`status` 和 `summary` 必填；状态为 `completed`、`blocked` 或 `failed`。回执内容必须可共享且不含凭据，摘要与门禁载荷在入账和出站前脱敏。
 
+v3 另需 `deliveryReadiness`（`local_unpushed`、`pushed_no_pr`、`pr_open` 或 `ready_to_close`）和 `pendingActions`（至多 50 个非空字符串，每项 500 字以内）。可选 `linkedObjects` 至多 50 项，每项含 `kind`（`issue` 或 `pull_request`）、正整数 `number` 和非空 `relation`（100 字以内）。仍接受旧 v2 回执。完成步骤时实查 Git，只有干净且无领先提交才允许就绪，其他情况按本地未交付保留。已入账的旧步骤在关闭时重新检查。
+
 门禁仍接受字符串选项和原有的 `label`、`decision` 对象。v2 可选 `background`、`impact`、`recommendation` 上限依次为 4,000、1,500、600 个 UTF-16 单元。`refs` 最多 10 条，每条 300。每个对象选项可增加 `description`（100）、`action`（300）、`tradeoff`（300）。非法门禁沿用告警回退。入账前脱敏，结构化内容写入 `gates.details_json`，选项写入 `options_json`。`payload_hash` 对类型、标题、载荷、完整选项和结构化详情的规范 JSON 求 SHA-256。新结构化门禁按钮和表单 ID 携带完整哈希的 base64url 编码，交互时校验版本，裁决事务内再核对持久快照。旧门禁 `details_json IS NULL` 沿用原哈希、按钮 ID 和回放语义。
 
 `buildHerdrPiCommand` 按顺序合并当前 Node 可执行文件目录、绝对路径 `piBin` 的目录（如适用）、`~/.pi/agent/bin`、`~/.local/bin`、`/opt/homebrew/bin`、`/opt/homebrew/sbin`、继承的 `PATH` 和系统路径 `/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`，过滤非绝对路径并去重。投递前须确认终端名称、规范化工作目录及 `live` 状态；首次启动、冷唤醒、启动前恢复和重绑或替换终端（`terminal_rebound`）严格要求 Pi `idle`，已完成此前步骤的同地址热续接接受 `idle` 或 `done`。未就绪时保留待投递状态供对账。冷唤醒前须确认会话文件为普通文件，`session.jsonl` 首行的 `type` 为 `session`、`id === pi_session_id` 且 `cwd` 的真实路径与工作树一致；校验失败拒绝启动并保留现场。
+
+Herdr 地址仅用于定位当前终端。地址被不同名称且工作目录明确在本工作树以外的终端复用时，回退到唯一的同名终端。重名、同名目录错误、未知占用或不完整清单均阻止重启。休眠、热待命和门禁裁决后续接共用冷唤醒校验。先移除本工作已退出的终端并复查清单，再验证会话、工作树占用与未决启动副作用。仅 `live` 终端占用工作树。遇到已删除目录，检查逻辑路径以及最近存在祖先的真实路径，确认无关的目录不阻塞其他仓库。`running` 已投递且缺失回执的步骤仍按异常退出处理。
 
 ### 当前步骤缺少有效回执
 
@@ -79,11 +86,13 @@
 2. `completed` 固化步骤回执并将租约转为 `idle_warm`，不终结租约。`failed` 固化回执并记录失败。控制面直接向原频道发送脱敏结构化结果卡，包括工作、步骤、状态、摘要及产物，不再唤醒对话模型复述。
 3. 交接事件按序追加到 `handoff_events`，下一次对话前按单事件事务同步水位线。迟到 GitHub 事件回到原频道当前活跃桶。
 4. 进入 `idle_warm` 时记录 `idle_since_at`，从该时刻起空闲满 20 分钟后，确认终端归属并回收进程，租约转 `hibernated`，记录实际进入休眠的 `hibernated_at`，保留 `pi_session_id`、会话和工作树以供唤醒。休眠期间无终端属于正常状态。
-5. 从 `hibernated_at` 起满 7 天未唤醒，且确认无终端占用、工作树干净且无领先提交时自动归档；脏、领先或清洁度无法确认的工作树永久保留。归属未知时保留资源并记录摩擦。显式关闭或移交也遵循资源安全检查。
+5. 从 `hibernated_at` 起满 7 天未唤醒，且确认交付就绪、无待办、无终端占用、工作树干净且无领先提交时自动归档；脏、领先或清洁度无法确认的工作树永久保留。归属未知时保留资源并记录摩擦。显式关闭或移交也遵循资源安全检查。
 
 门禁卡标出仓库、分支、工作与步号、校验值，按问题、目标、本步背景与进展、影响、工兵建议、各选项行动和代价、引用与产物组织正文（约 3,200 字）。缺少背景时使用本步脱敏摘要。打开说明表单前同步检查频道绑定、工作写权限、门禁状态和选项。Modal 顶层 `TextDisplay` 复述问题、影响、建议和方案，两个 `Label` 分别包裹单选框和说明输入框。选项描述依次取说明、行动、代价并限制为 100 字。顶层组件 1–5 项，卡片与 Modal 各自的 `TextDisplay` 合计上限为 4,000 字。新旧按钮、表单提交和文本命令共享工作锁内的裁决逻辑。提交后原卡显示裁决人、选项、说明和时间，禁用裁决按钮并保留阅读入口。编辑失败保留已提交的裁决，重复裁决不会再次派发。
 
-结果卡记录分支、步骤、摘要与产物，正文最多 2,800 字，超限时给出约 1,900 字预览与关键产物。后续结果卡发出后禁用旧卡的关闭与移交按钮。休眠只编辑原卡并保留关闭和移交入口。按钮在工作锁内核对当前步骤、结算进度、待命或休眠状态和操作权限。关闭或移交后原卡显示终态并禁用操作，命令回执独立返回。
+结果卡记录分支、步骤、摘要与产物，正文最多 2,800 字，超限时给出约 1,900 字预览与关键产物。后续结果卡发出后禁用旧卡的关闭与移交按钮。休眠时复查工作树并编辑原卡。步骤交付尚未就绪、仍有待办或 Git 未确认干净时，显示待继续交付和待办，只保留移交、阅读与展开入口。按钮在工作锁内核对当前步骤、结算进度、待命或休眠状态和操作权限。关闭或移交后原卡显示终态并禁用操作，命令回执独立返回。
+
+关闭在工作锁内核对步骤结算、交付状态和 Git。`complete_clean` 通过检查、停止终端并确认工作树回收后才记为 `done`。Discord 原生 `/close` 或旧卡按钮遇到阻塞时私密提示选择，`handoff_preserve` 保留终端、会话和工作树并记为 `handed_off`，`discard_unpushed` 需要明确点击确认，停止工兵并记为 `stopped`，保留脏或领先的工作树。工具或文本命令返回 `confirmation_required` 时由操作员在 Discord 完成选择。每次处置记录到 `lease_audit_log`，重启后沿用持久关闭意图和操作者信息。
 
 ## 私密全文阅读
 

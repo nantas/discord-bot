@@ -53,6 +53,22 @@ test("gate, step and view ids round-trip, including legacy gates, while invalid 
   assert.throws(() => encodeCustomId({ kind: "view", view: "works", scope: "all:2", page: 1 }));
 });
 
+test("incomplete delivery hides close on warm and hibernated cards", () => {
+  for (const status of ["idle_warm", "hibernated"] as const) {
+    for (const state of [{ deliveryReadiness: "local_unpushed" }, { deliveryReadiness: "pushed_no_pr" }, { deliveryReadiness: "pr_open" },
+      { deliveryReadiness: "ready_to_close", pendingActions: ["review " + secret] },
+      { deliveryReadiness: "ready_to_close", worktreeState: "dirty_or_ahead", aheadCount: 4 }] as const) {
+      const message = renderWorkStepCard({ workId: "w_1", repo: "o/r", stepSeq: 1, status, ...state }, secrets);
+      assert.match(message.previewText!, /待继续交付/);
+      assert.doesNotMatch(JSON.stringify(message), /关闭并回收|cpw:close/);
+      assert.match(JSON.stringify(message), /移交人工/);
+      if ("pendingActions" in state) assert.match(message.previewText!, /review \[REDACTED\]/);
+      if ("aheadCount" in state) assert.match(message.previewText!, /4.*提交/);
+      assertValidV2Message(message);
+    }
+  }
+});
+
 test("work step lifetime, inline threshold, redaction and Markdown isolation", () => {
   const base = { repo: "owner/repo", workId: "w_123", stepSeq: 3, branchName: `branch-${secret}` };
   const colors = { idle_warm: 0xF59E0B, hibernated: 0x64748B, done: 0x22C55E, stopped: 0x64748B, handed_off: 0x64748B, failed: 0xEF4444 };

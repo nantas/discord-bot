@@ -26,6 +26,7 @@
 - [#148](https://github.com/nantas/discord-bot/issues/148)：修复执行器分步回执契约与安全恢复，无前置依赖。
 - [#149](https://github.com/nantas/discord-bot/issues/149)：排查测试频道绑定与 `/reload` 生效来源，无前置依赖，可与 #148 并行。
 - [#145](https://github.com/nantas/discord-bot/issues/145)：频道与仓库配置管理；架构参考 #149 的生效路径结论，L1 可并行开发。
+- [#161](https://github.com/nantas/discord-bot/issues/161) 承接 #133、#134、#146 和 #148。工作树只受本地活终端影响，终端重建后凭已登记的 Pi 会话接续。人工裁决等待免除执行超时，重复日志退避。交付验收覆盖 v3 回执和旧库兼容、待办和领先提交阻止关闭、操作者二次确认与关闭审计。
 - [#150](https://github.com/nantas/discord-bot/issues/150)：真实客户端、派发与发布验收；依赖 #148、#149 合入并上线及逐项 E 类授权。
 
 运行基线与验证记录见 [#128](https://github.com/nantas/discord-bot/issues/128)。

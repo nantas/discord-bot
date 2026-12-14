@@ -21,7 +21,8 @@
 | `channel_buckets` | 频道自然日桶、状态、前日脱敏摘要和轮转关系，每频道至多一个活跃桶。 |
 | `bucket_turns`、`bucket_turns_fts` | 脱敏回合及 FTS5 索引。检索优先使用 `MATCH` 排序，命中不足 `limit` 时回退到大小写不敏感的字面子串匹配 `instr(lower(...), lower(?)) > 0`，支持中日韩文字及其与 ASCII 的混合子串；频道和仓库边界在 `LIMIT` 前过滤，`ops` 严格限定 `scope: "channel"`、`repo IS NULL`。 |
 | `works` | 租约身份、仓库、频道、工作树、`pi_session_id`、步骤游标与生命周期，以及最近结果卡的 `last_card_message_id` 和 `last_card_step_seq`。 |
-| `work_steps` | 分步投递状态及首次消费时固化的脱敏回执和产物。 |
+| `work_steps` | 分步投递状态、首次消费时固化的脱敏回执、产物、交付就绪度、待办及关联对象。 |
+| `lease_audit_log` | 逐次记录关闭、移交、放弃、拒绝和自动归档的工作、仓库、频道、操作者、触发来源、处置方式、工作树状态和脱敏详情。 |
 | `handoff_events` | 单调递增、只追加的单向交接事件。 |
 | `gates` | 待裁决项、脱敏载荷、结构化背景和建议（`details_json`）、含行动与代价的 `options_json`、哈希、消息引用和裁决。旧门禁保留原哈希。 |
 | `channel_threads` | 以 `thread_id` 为主键，按 `source_message_id` 唯一登记，索引父频道。保存原仓库、来源类型、工作与步骤或门禁、标题、脱敏上下文、已发送块数、创建人和时间。 |
@@ -53,6 +54,8 @@
 出站文本、卡片、附件及入账摘要通过 `text_redact.ts` 的 `redactOutbound()` 脱敏。状态目录和对话 SQLite 使用私有权限。
 
 ## 监管与发布
+
+巡检只对执行停滞或裁决后未恢复的工作记录 `work_timeout`，等待开放门禁裁决时免除超时。运行时告警和错误采用单行 JSON，包含 ISO 时间、发布 SHA（可用时）、组件、错误键及可用的工作、仓库与频道标识。进程内按组件和错误键合并重复记录，首次立即输出，间隔从 1 分钟倍增到至多 1 小时，后续记录附抑制次数。
 
 注册的 Discord 原生斜杠命令包括 `/status`、`/works`、`/gates`、`/frictions`、`/reload`、`/repos`、`/buckets`、`/close` 和可选 `/deploy`。文本命令 `/stop` 与 `/gate` 见[控制与执行协议](control-execution-protocol.md#discord-入口)。本地 `cli.ts` 提供只读状态及 Herdr 对账。`health_contract.ts` 定义回环健康快照。
 

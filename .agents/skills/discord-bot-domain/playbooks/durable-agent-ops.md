@@ -22,7 +22,7 @@ node "$verify" audit --state-dir "$state_dir" --base-url "$base_url" --markdown
 
 `events.sqlite3` 保存租约的当前状态与 Relay inbox。使用只读 CLI 观察，以 `workId`、门禁 ID、仓库和游标标识关联结果。检查活跃工作时，比对 `task.md`、回执文件、当前终端和摩擦条目；`idle_warm` 为热待命，`hibernated` 为进程已回收但保留 `pi_session_id`、会话和工作树，属正常状态。执行器用分步回执结算工作，完成后控制面直出脱敏结构化结果卡。终端缺席或退出且无回执时，查看脱敏 `herdr_dead` 记录。租约流转与唤醒校验详见 [多频道分桶与休眠租约运维](bucket-lease-ops.md#可休眠分步编码租约运维)。
 
-`/close` 或 `mode=close` 将当前租约记为 `done`；`/close handoff` 记为 `handed_off`，`/close` 不接受 `workId`。文本 `/stop` 无参记为 `done`，`/stop <workId>` 记为 `stopped`，`/stop [workId] handoff` 记为 `handed_off`。`handed_off` 保留终端与工作树；`done` 和 `stopped` 后执行器尝试回收自建资源。SQLite 迁移前取得一致备份，获准切换后核对 `PRAGMA foreign_key_check`、游标和已有工作。Pi Durable 对话库 `control-plane.sqlite3` 旧库升级使用 `.pre-v3.bak` 私有备份。 [回执与终态](../../../../docs/architecture/control-execution-protocol.md#裁决与终态)
+`/close` 或 `mode=close` 仅在已交付、无待办且通过 Git 和回收检查时记为 `done`。`/close handoff` 记为 `handed_off` 并保留终端与工作树。`/close` 不接受 `workId`。文本 `/stop` 无参遵循关闭检查，指定工作时请求停止，带 `handoff` 时移交。未交付时用 Discord 原生 `/close` 确认处置方式，放弃交付会记为 `stopped` 并保留脏或领先工作树。按 `work_id` 查 `lease_audit_log` 核对操作者、来源和结果。SQLite 迁移前取得一致备份，获准切换后核对 `PRAGMA foreign_key_check`、游标和已有工作。Pi Durable 对话库 `control-plane.sqlite3` 旧库升级使用 `.pre-v3.bak` 私有备份。 [回执与终态](../../../../docs/architecture/control-execution-protocol.md#裁决与终态)
 
 ## 本机环境与代码修复
 

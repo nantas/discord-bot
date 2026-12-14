@@ -96,6 +96,12 @@ export interface BucketHistoryMatch extends BucketTurnRecord {
   bucketDate: string;
 }
 
+export const deliveryReadinessValues = ["local_unpushed", "pushed_no_pr", "pr_open", "ready_to_close"] as const;
+export type DeliveryReadiness = typeof deliveryReadinessValues[number];
+export type LinkedObject = { kind: "issue" | "pull_request"; number: number; relation: string };
+export type CloseDisposition = "complete_clean" | "handoff_preserve" | "discard_unpushed";
+export type CloseActor = { actorId: string; triggerSource: "button" | "slash_command" | "tool" | "auto" };
+
 export interface WorkStepRecord {
   workId: string;
   stepSeq: number;
@@ -106,6 +112,9 @@ export interface WorkStepRecord {
   outcomeStatus: StepOutcomeStatus | null;
   summaryRedacted: string | null;
   artifactsJson: string | null;
+  deliveryReadiness: DeliveryReadiness | null;
+  pendingActions: string[];
+  linkedObjects: LinkedObject[];
   createdAt: string;
   settledAt: string | null;
 }
@@ -593,6 +602,20 @@ export class ControlStore {
         settled_at TEXT,
         PRIMARY KEY (work_id, step_seq)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS lease_audit_log (
+        audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        work_id TEXT NOT NULL REFERENCES works(work_id),
+        repo TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        trigger_source TEXT NOT NULL,
+        disposition TEXT NOT NULL,
+        worktree_state TEXT NOT NULL,
+        details_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS lease_audit_work ON lease_audit_log(work_id, audit_id);
       CREATE TABLE IF NOT EXISTS handoff_events (
         handoff_seq INTEGER PRIMARY KEY AUTOINCREMENT,
         channel_id TEXT NOT NULL,
@@ -605,6 +628,10 @@ export class ControlStore {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS handoff_events_channel_seq ON handoff_events(channel_id, handoff_seq ASC);
     `);
+    const stepColumns = this.columns("work_steps");
+    for (const name of ["delivery_readiness", "pending_actions_json", "linked_objects_json"]) {
+      if (!stepColumns.has(name)) this.db.exec(`ALTER TABLE work_steps ADD COLUMN ${name} TEXT`);
+    }
     if (!this.columns("gates").has("details_json")) this.db.exec("ALTER TABLE gates ADD COLUMN details_json TEXT");
     if (!this.columns("gates").has("options_json")) this.db.exec("ALTER TABLE gates ADD COLUMN options_json TEXT");
     if (!this.columns("gates").has("decision_option")) this.db.exec("ALTER TABLE gates ADD COLUMN decision_option TEXT");
@@ -1456,6 +1483,18 @@ export class ControlStore {
     return rows.map(row => ({ ...this.rowToBucketTurn(row), bucketDate: String(row.bucket_date) }));
   }
 
+  recordLeaseAudit(work: WorkRecord, input: CloseActor & {
+    action: "close" | "handoff" | "discard" | "blocked" | "stop";
+    disposition: CloseDisposition | "stop_preserve";
+    worktreeState: "clean" | "dirty_or_ahead" | "unavailable" | "removed";
+    details?: unknown;
+  }): void {
+    this.db.prepare(`INSERT INTO lease_audit_log
+      (work_id, repo, channel_id, action, actor_id, trigger_source, disposition, worktree_state, details_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(work.workId, work.repo, work.channelId, input.action, input.actorId,
+      input.triggerSource, input.disposition, input.worktreeState, JSON.stringify(redactObject(input.details ?? {}, this.knownSecrets())), this.timestamp());
+  }
+
   // ----- work_steps (stepped execution receipts) -----
 
   private rowToWorkStep(row: Record<string, unknown>): WorkStepRecord {
@@ -1469,6 +1508,9 @@ export class ControlStore {
       outcomeStatus: row.outcome_status === null ? null : String(row.outcome_status) as StepOutcomeStatus,
       summaryRedacted: row.summary_redacted === null ? null : String(row.summary_redacted),
       artifactsJson: row.artifacts_json === null ? null : String(row.artifacts_json),
+      deliveryReadiness: row.delivery_readiness as DeliveryReadiness | null,
+      pendingActions: JSON.parse(String(row.pending_actions_json ?? "[]")),
+      linkedObjects: JSON.parse(String(row.linked_objects_json ?? "[]")),
       createdAt: String(row.created_at),
       settledAt: row.settled_at === null ? null : String(row.settled_at),
     };
@@ -1531,6 +1573,9 @@ export class ControlStore {
     outcomeStatus: StepOutcomeStatus;
     summary?: string | null;
     artifacts?: unknown;
+    deliveryReadiness?: DeliveryReadiness;
+    pendingActions?: readonly string[];
+    linkedObjects?: readonly LinkedObject[];
     deliveryState?: "settled" | "failed";
   }): { step: WorkStepRecord; settled: boolean } {
     return this.atomic(() => {
@@ -1545,9 +1590,12 @@ export class ControlStore {
       const artifactsJson = input.artifacts === undefined ? null : JSON.stringify(redactObject(input.artifacts, secrets));
       const deliveryState = input.deliveryState ?? "settled";
       this.db.prepare(`UPDATE work_steps
-        SET delivery_state = ?, outcome_status = ?, summary_redacted = ?, artifacts_json = ?, settled_at = ?
+        SET delivery_state = ?, outcome_status = ?, summary_redacted = ?, artifacts_json = ?, settled_at = ?,
+          delivery_readiness = ?, pending_actions_json = ?, linked_objects_json = ?
         WHERE work_id = ? AND step_seq = ? AND settled_at IS NULL`)
-        .run(deliveryState, input.outcomeStatus, summaryRedacted, artifactsJson, now, input.workId, input.stepSeq);
+        .run(deliveryState, input.outcomeStatus, summaryRedacted, artifactsJson, now, input.deliveryReadiness ?? null,
+          JSON.stringify(redactObject(input.pendingActions ?? [], secrets)), JSON.stringify(redactObject(input.linkedObjects ?? [], secrets)),
+          input.workId, input.stepSeq);
       const workRow = this.db.prepare("SELECT consumed_step_seq FROM works WHERE work_id = ?")
         .get(input.workId) as { consumed_step_seq: number };
       let consumed = Number(workRow.consumed_step_seq ?? 0);

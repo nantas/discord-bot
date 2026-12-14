@@ -37,13 +37,13 @@ node cli.ts audit --state-dir "$state_dir" --json
 
 ## 7 天干净工作树归档与显式回收
 
-自 `hibernated_at` 起满 7 天未唤醒，且确认无终端占用、工作树干净且无领先提交时自动归档。脏、领先或清洁度无法确认的工作树永久保留；归属未知时保留资源并记录摩擦。
+自 `hibernated_at` 起满 7 天未唤醒，且确认交付就绪、无待办、无终端占用、工作树干净且无领先提交时自动归档。脏、领先或清洁度无法确认的工作树永久保留；归属未知时保留资源并记录摩擦。
 
 显式回收在 Discord 进行：
 
-- `/close` 或 `mode=close`：当前租约转 `done`，执行器尝试回收自建资源，仅对干净工作树执行安全检查后删除；`/close` 不接受 `workId`。
+- `/close` 或 `mode=close`：仅在步骤结算、交付就绪且无待办时尝试安全回收。工作树干净且无领先提交、回收成功后才转 `done`。`/close` 不接受 `workId`。
 - `/close handoff`：租约转 `handed_off`，终端与工作树继续保留现场。
-- 文本 `/stop` 无参转 `done`，`/stop <workId>` 转 `stopped`；`/stop [workId] handoff` 转 `handed_off`，保留终端与工作树。
+- 文本 `/stop` 无参遵循 `/close` 检查，`/stop <workId>` 请求停止，`/stop [workId] handoff` 移交人工。收到 `confirmation_required` 时使用 Discord 原生 `/close`。确认放弃交付会停止工兵、记为 `stopped`，保留脏或领先工作树。核对 `lease_audit_log` 的来源、操作者、处置和工作树状态。
 
 归档或回收前先跑 `node cli.ts audit --state-dir "$state_dir" --json`，核对全部未结租约的 `absent` 与 `unknown`；再用 `node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs audit --state-dir "$state_dir" --base-url "$base_url" --markdown` 复核 `running`/`blocked` 租约的 `absent` 和 `ownership_mismatch`（`$base_url` 按实例部署记录填写，见[本机 Durable Agent 运维](durable-agent-ops.md)；该命令不覆盖 `idle_warm`/`hibernated`）。休眠租约的回收前还须人工核实完整 Herdr 清单与工作树占用；保留类结果待核实归属后再决定是否回收。
 

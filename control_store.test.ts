@@ -19,6 +19,38 @@ function store(context: TestContext, suffix = "", knownSecrets: () => readonly s
   return { control, stateDir, db: control.db };
 }
 
+test("legacy settled steps and new lease audits survive two database upgrades", context => {
+  const dir = mkdtempSync(join(tmpdir(), "lease-audit-"));
+  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  const original = new ControlStore(dir);
+  const work = original.createWork({ workId: "w_legacy", channelId: "123", repo: "owner/project", objective: "old" });
+  original.createWorkStep({ workId: work.workId, intent: "test", contextPath: "ctx", receiptPath: "receipt" });
+  original.settleWorkStep({ workId: work.workId, stepSeq: 1, outcomeStatus: "completed", summary: "legacy result" });
+  original.db.exec("DROP TABLE IF EXISTS lease_audit_log");
+  for (const { name } of original.db.prepare("PRAGMA table_info(work_steps)").all()) {
+    if (["delivery_readiness", "pending_actions_json", "linked_objects_json"].includes(String(name))) original.db.exec('ALTER TABLE work_steps DROP COLUMN ' + name);
+  }
+  original.close();
+  for (let pass = 0; pass < 2; pass++) {
+    const upgraded = new ControlStore(dir, { knownSecrets: () => [secret] });
+    try {
+      const step = upgraded.getWorkStep(work.workId, 1)!;
+      assert.equal(step.summaryRedacted, "legacy result");
+      assert.equal(step.deliveryReadiness, null);
+      assert.deepEqual(step.pendingActions, []);
+      assert.deepEqual(step.linkedObjects, []);
+      if (!pass) upgraded.recordLeaseAudit(work, { action: "blocked", disposition: "complete_clean", worktreeState: "unavailable",
+        actorId: "12", triggerSource: "button", details: { reason: secret } });
+      const rows = upgraded.db.prepare("SELECT * FROM lease_audit_log").all();
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0]!.repo, work.repo);
+      assert.equal(rows[0]!.channel_id, work.channelId);
+      assert.equal(JSON.parse(String(rows[0]!.details_json)).reason, "[REDACTED]");
+      assert.deepEqual(upgraded.db.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally { upgraded.close(); }
+  }
+});
+
 test("upgrade pre-card works twice without losing work, gate or card references", context => {
   const dir = mkdtempSync(join(tmpdir(), "card-ref-"));
   context.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -234,7 +266,7 @@ test("opening a populated legacy database twice is idempotent, violates no forei
       const core = [
         "bucket_turns", "bucket_turns_fts", "bucket_turns_fts_config", "bucket_turns_fts_data",
         "bucket_turns_fts_docsize", "bucket_turns_fts_idx", "channel_buckets", "channel_threads", "effects",
-        "event_cursors", "frictions", "gates", "handoff_events", "runtime_meta", "work_steps", "works",
+        "event_cursors", "frictions", "gates", "handoff_events", "lease_audit_log", "runtime_meta", "work_steps", "works",
       ];
       assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()
         .map(row => String(row.name)), ["event_inbox", ...core].sort());
@@ -293,7 +325,7 @@ test("a fresh state directory gets the core tables, FTS5 shadow tables and pragm
   assert.deepEqual(tables, [
     "bucket_turns", "bucket_turns_fts", "bucket_turns_fts_config", "bucket_turns_fts_data",
     "bucket_turns_fts_docsize", "bucket_turns_fts_idx", "channel_buckets", "channel_threads", "effects",
-    "event_cursors", "frictions", "gates", "handoff_events", "runtime_meta", "work_steps", "works",
+    "event_cursors", "frictions", "gates", "handoff_events", "lease_audit_log", "runtime_meta", "work_steps", "works",
   ]);
   assert.equal(db.prepare("PRAGMA foreign_keys").get()?.foreign_keys, 1);
   assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");

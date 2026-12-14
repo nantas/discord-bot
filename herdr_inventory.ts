@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 export function herdrTerminalName(workId: string): string {
   return `bot-${createHash("sha256").update(workId, "utf8").digest("hex").slice(0, 16)}`;
@@ -94,7 +94,7 @@ export function isPiIdleTerminal(terminal: Pick<LocalTerminal, "state" | "status
 
 function realTerminalPath(path: string) {
   try { return realpathSync.native(path); }
-  catch { return undefined; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : null; }
 }
 
 function containsTerminalPath(workspace: string, cwd: string) {
@@ -104,25 +104,36 @@ function containsTerminalPath(workspace: string, cwd: string) {
 
 type WorkspaceOccupancy = "occupied" | "clear" | "unavailable";
 
-export function workspaceTerminalOccupancy(workspace: string, resolveRealPath = realTerminalPath):
-  (terminal: Pick<LocalTerminal, "cwd" | "state">) => WorkspaceOccupancy {
-  if (!isAbsolute(workspace)) return () => "unavailable";
+type OccupancyCheck = (terminal: Pick<LocalTerminal, "cwd" | "state">) => WorkspaceOccupancy;
+
+function workspaceGuard(workspace: string, resolveRealPath: typeof realTerminalPath): OccupancyCheck | undefined {
+  if (!isAbsolute(workspace)) return;
+  const canonical = resolveRealPath(workspace);
+  if (!canonical) return;
   const normalized = resolve(workspace);
-  const canonical = resolveRealPath(workspace) ?? normalized;
   const inWorkspace = (cwd: string) => containsTerminalPath(normalized, cwd) || containsTerminalPath(canonical, cwd);
   return ({ cwd, state }) => {
-    if (cwd === undefined || !isAbsolute(cwd)) return "unavailable";
+    if (state !== "live") return "clear";
+    if (!cwd || !isAbsolute(cwd)) return "unavailable";
     if (inWorkspace(resolve(cwd))) return "occupied";
-    const canonicalCwd = resolveRealPath(cwd);
-    if (canonicalCwd && inWorkspace(canonicalCwd)) return "occupied";
-    return !canonicalCwd && state === "live" ? "unavailable" : "clear";
+    // Only ENOENT permits walking upward. A surviving symlink may still point into this workspace.
+    for (let path = cwd; ; path = dirname(path)) {
+      const real = resolveRealPath(path);
+      if (real) return inWorkspace(real) ? "occupied" : "clear";
+      if (real === null || dirname(path) === path || path.split(sep).includes("..")) return "unavailable";
+    }
   };
+}
+
+export function workspaceTerminalOccupancy(workspace: string, resolveRealPath = realTerminalPath): OccupancyCheck {
+  return workspaceGuard(workspace, resolveRealPath) ?? (() => "unavailable");
 }
 
 export function localTerminalOccupiesWorkspace(workspace: string, snapshot: LocalInventorySnapshot,
   resolveRealPath = realTerminalPath): WorkspaceOccupancy {
-  if (!isAbsolute(workspace) || !snapshot.complete) return "unavailable";
-  const occupancy = workspaceTerminalOccupancy(workspace, resolveRealPath);
+  if (!snapshot.complete) return "unavailable";
+  const occupancy = workspaceGuard(workspace, resolveRealPath);
+  if (!occupancy) return "unavailable";
   let result: WorkspaceOccupancy = "clear";
   for (const terminal of snapshot.terminals) {
     const current = occupancy(terminal);

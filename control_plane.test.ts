@@ -1235,6 +1235,7 @@ test("fleet inspection scopes live rows and exposes the stepped lease identity",
   assert.deepEqual(view.currentChannel, { channelId: "901", alias: "901", kind: "ops", role: "ops", repo: null });
   assert.equal(view.currentChannelLeaseWorkId, null);
   assert.deepEqual(view.works[0], { workId: "w_fleet", repo: repo.repository, channelId: "900", inCurrentChannel: false, branchName: "durable/fixture",
+    deliveryReadiness: null, pendingActions: [], latestStepSummary: null,
     status: "idle_warm", piSessionId: "pi_fixture", currentStepSeq: 3, consumedStepSeq: 2,
     idleSinceAt: f.store.getWork(work.workId)?.idleSinceAt, hibernatedAt: null, herdrAddress: "t1", objective: "Fix [REDACTED]", summary: null, errorReason: null });
   assert.equal(view.herdr.terminals[0].name, "bot-x");
@@ -1458,6 +1459,28 @@ test("step dispatch creates and continues the single lease and projects only new
   const continuation = f.store.getBucketTurnByMessage("900", "m3")!;
   assert.equal(f.store.getWork(work.workId)?.lastProjectedTurnSeq, continuation.turnSeq);
   assert.equal(continuation.linkedWorkId, work.workId);
+});
+
+test("pending delivery stays visible in fleet, conversation and the hibernated card", async context => {
+  const f = fixture(context);
+  const workId = "w_pending";
+  f.store.createChannelLease({ workId, repo: repo.repository, channelId: actor.channelId, objective: "Deliver" });
+  f.store.createWorkStep({ workId, intent: "prepare", contextPath: "ctx", receiptPath: "receipt" });
+  f.store.settleWorkStep({ workId, stepSeq: 1, outcomeStatus: "completed", summary: "Prepared", deliveryReadiness: "pushed_no_pr",
+    pendingActions: ["Open PR " + secret] });
+  f.store.transitionWork(workId, "idle_warm");
+  await f.plane.onWorkUpdate({ workId, status: "idle_warm", summary: "Prepared", stepSeq: 1, reason: null });
+  const view = JSON.parse(await f.runTool("inspect_fleet", {})).works[0];
+  assert.equal(view.deliveryReadiness, "pushed_no_pr");
+  assert.equal(view.latestStepSummary, "Prepared");
+  assert.deepEqual(view.pendingActions, ["Open PR [REDACTED]"]);
+  assert.doesNotMatch(JSON.stringify(f.calls.sends[0]), /cpw:close/);
+  f.store.transitionWork(workId, "hibernated");
+  await f.plane.onWorkUpdate({ workId, status: "hibernated", silent: true, summary: "Prepared", stepSeq: 1, reason: null });
+  assert.match(f.calls.edits[0]!.message.previewText!, /待继续交付.*Open PR/s);
+  assert.doesNotMatch(JSON.stringify(f.calls.edits), /cpw:close/);
+  await f.plane.handleMessage(message("检查交付状态"));
+  assert.match(f.calls.asks[0]!.activeLeasesSummary!, /Prepared.*pushed_no_pr.*Open PR \[REDACTED\]/);
 });
 
 test("close tool and command aliases settle the current channel's lease", async context => {
