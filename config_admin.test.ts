@@ -232,6 +232,26 @@ for (const indirect of [false, true]) test(`inline ${indirect ? "automatic demot
   f.verifyHost();
 });
 
+for (const indirect of [false, true]) test(`singular discordChannel supports ${indirect ? "automatic" : "direct"} demotion without pinning defaults`, async t => {
+  const f = await fixture(t);
+  const workflow = JSON.parse(readFileSync(f.source, "utf8"));
+  delete workflow.discordChannels;
+  workflow.discordChannel = "chat";
+  writeFileSync(f.source, JSON.stringify(workflow));
+  writeFileSync(f.channelPath, JSON.stringify({ version: 1, channelIds: { chat: "23" } }));
+  assert.ok((await f.policy.reload("managed")).ok);
+  assert.equal(f.policy.resolvePrimaryChannelForRepo("o/a")?.channelId, "23");
+  await f.apply(indirect ? { ...bind, role: "primary" } : { ...bind, channelId: "23" });
+  assert.deepEqual(JSON.parse(readFileSync(f.channelPath, "utf8")).repoChannels["23"], { repo: "o/a", alias: "chat", role: "topic" });
+  writeFileSync(join(f.root, "control-plane.local.json"), JSON.stringify({ channels: {
+    chat: { triggerMode: "mention_only", dailyCutoffHourLocal: 0, allowCrossRepoRead: false },
+  } }));
+  assert.ok((await f.policy.reload("managed")).ok);
+  assert.deepEqual(f.policy.resolveChannelBinding("23"), { kind: "repo", repo: "o/a", alias: "chat", channelId: "23", role: "topic",
+    approverGroup: "team", triggerMode: "mention_only", dailyCutoffHourLocal: 0, allowCrossRepoRead: false });
+  f.verifyHost();
+});
+
 test("role changes never revive options from a masked inline declaration", async t => {
   const f = await inlineFixture(t, "primary", { triggerMode: "mention_only", dailyCutoffHourLocal: 0, allowCrossRepoRead: false });
   await f.apply({ kind: "channel_unbind", channelId: "20" });
