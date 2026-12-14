@@ -5,7 +5,7 @@
 ## 准备配置
 
 1. 将下面的示例填入私有目录下的 `settings.local.json`。示例地址、ID 和路径均为占位符。用 `chmod 600` 设置文件权限。
-2. 按目录约定加载内置和实例本地配置。在私有实例目录放置 `workflows/*.json`，配置 Discord 频道、仓库与审批组。在运行中执行 `/reload` 更新路由和授权。监听、连接与模型的启动配置通过重启更新。 [配置发现与层叠](architecture/workflow-config-schema.md#配置发现与层叠)
+2. 登记受信仓库、审批组及 `selfDeploy.operatorGroup`，预先配置一个 `ops` 或仓库频道。运维组成员从已有权使用的绑定频道发起 `/channel bind-repo`。需要 GitHub 自动化时可使用 `/workflow create`，或在私有实例目录放置 `workflows/*.json`。通过 Discord 创建或删除工作流要求目录发现模式（省略示例中的 `workflowConfigs`）。在运行中执行 `/reload` 更新路由和授权。监听、连接与模型的启动配置通过重启更新。 [配置发现与层叠](architecture/workflow-config-schema.md#配置发现与层叠)
 3. 在 Pi 的 `~/.pi/agent/gh-agent-identity.json` 登记 `local-agent` 和 `grok-bot`，各自提供 `appId`、`slug` 和 `privateKeyPath`。密钥路径使用绝对路径或 `~/`。两个 App 都须安装到每个配置仓库。GitHub 问答、播报及本机事件总线通过 `local-agent` 的短期仓库只读令牌访问 GitHub，需有 Contents、Issues 和 Pull requests 读取权限。Issue 路由还需能通过仓库的 issue-field-values API 读到配置的组织字段。
 4. 为 Relay、Discord 和 Magpie 填写 `keychain:<服务名>` 或 `env:<环境变量名>`。Keychain 项须允许登录用户的 `/usr/bin/security` 读取。使用环境变量时由启动环境提供值。先验证手动启动，再配置用户 LaunchAgent。
 
@@ -42,7 +42,7 @@
 }
 ```
 
-省略 `stateDir`、`globalConfig` 和 `workflowConfigs` 的等价写法见上面的目录约定；任一个字段给出时按该字段的显式路径加载。任何 `settings*.json` 都不保存凭据明文，只保存 `keychain:` 或 `env:` 引用。
+省略 `workflowConfigs` 时只扫描实例目录的 `workflows/*.json`。代码旁的 `config/workflows` 仅是公开示例与预检模板。升级前若曾依赖内置工作流，请先按实例实际路径、App 和审批组在实例目录准备对应文件。显式列表（含 `[]`）精确限定工作流；不影响频道管理或 `/workflow show` 和实例目录内清单文件的 `/workflow edit`，但新建和删除须由宿主机先移除列表并重载。任何 `settings*.json` 都不保存凭据明文，只保存 `keychain:` 或 `env:` 引用。
 
 ## 独立发布目录
 

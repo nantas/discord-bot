@@ -1,5 +1,5 @@
 import { isAbsolute } from "node:path";
-import { nativeConfigReader, type readNativeConfig, resolveSecret, type WorkflowV2 } from "./native_config.ts";
+import { nativeConfigReader, trustedPath, type readNativeConfig, resolveSecret, type WorkflowV2 } from "./native_config.ts";
 import type { Workflow } from "./durable_v2_types.ts";
 import { defaultRegistryPath, discoverRegistryRepos } from "./repo_registry.ts";
 import { redactOutbound } from "./text_redact.ts";
@@ -128,10 +128,10 @@ export class PolicyProvider {
   }
 
   /** Evaluate staged non-secret files through the same loader, without publishing or reopening the host file. */
-  preview(files: ReadonlyMap<string, string>): ControlPolicy {
+  preview(files: ReadonlyMap<string, string | null>): ControlPolicy {
     const { registryPath, knownSecrets, loadedAt } = this.current();
     const config = this.#reader!(files);
-    const discovered = discoverRegistryRepos({ registryPath, includeDisabled: true }, files.get(registryPath));
+    const discovered = discoverRegistryRepos({ registryPath, includeDisabled: true }, files.get(registryPath) === null ? '{"repos":{}}' : files.get(registryPath) ?? undefined);
     return buildPolicy({ config, discovered, options: this.options, registryPath, secrets: knownSecrets, loadedAt });
   }
 
@@ -211,6 +211,7 @@ export class PolicyProvider {
     if (!binding || !target || (binding.kind === "repo" && !binding.allowCrossRepoRead && binding.repo !== target.repository)) return false;
     if (target.approverGroup !== null && isApprover(approverGroups, "discordUserIds", userId, target.approverGroup)) return true;
     for (const channel of channels.values()) {
+      if (channel.kind === "repo" && channel.repo === target.repository && isApprover(approverGroups, "discordUserIds", userId, channel.approverGroup)) return true;
       if (channel.kind === "ops" && isApprover(approverGroups, "discordUserIds", userId, channel.operatorGroup)) return true;
     }
     return false;
@@ -258,7 +259,7 @@ function buildPolicy({ config, discovered, options, registryPath, secrets, loade
   for (const workflow of [...config.workflows.values(), ...(config.v2Workflows?.values() ?? [])]) {
     repos.set(workflow.repository, {
       repository: workflow.repository, repoRoot: workflow.repoRoot, baseBranch: workflow.baseBranch ?? null,
-      discordChannel: workflow.discordChannel, channelId: instance.discord.channelIds[workflow.discordChannel] ?? null,
+      discordChannel: null, channelId: null,
       approverGroup: workflow.approval.approverGroup,
       serviceIdentity: "serviceIdentity" in workflow ? { ...workflow.serviceIdentity } : null,
       routing: "routing" in workflow ? workflow.routing : null, configRevision: workflow.configRevision,
@@ -279,6 +280,19 @@ function buildPolicy({ config, discovered, options, registryPath, secrets, loade
       repository: key, repoRoot: entry.canonicalPath, baseBranch: null, discordChannel: null, channelId: null, approverGroup: null,
       serviceIdentity: null, routing: null, configRevision: null, source: "registry", registryId: entry.id,
     });
+  }
+  for (const binding of config.channelBindings.values()) {
+    if (binding.kind !== "repo") continue;
+    const target = repos.get(binding.repo);
+    if (!target) throw new Error("频道绑定的仓库未登记或已停用。");
+    if (target.configRevision === null) {
+      trustedPath(target.repoRoot, config.trustedRoots, "repoRoot");
+      if (!target.approverGroup || binding.role === "primary") target.approverGroup = binding.approverGroup;
+    }
+    if (binding.role === "primary") {
+      target.channelId = binding.channelId;
+      target.discordChannel = binding.alias;
+    }
   }
   const policy: ControlPolicy = {
     loadedAt,

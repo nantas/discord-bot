@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { defineTool, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
-import { ConfigAdmin, ConfigError, isConfigOperator, listRegistryIds, registryTarget, type ConfigAdminAction, type ConfigAdminDeps } from "./config_admin.ts";
+import { ConfigAdmin, ConfigError, isChannelRepoKey, isConfigOperator, listRegistryIds, registryTarget, type ConfigAdminAction, type ConfigAdminDeps } from "./config_admin.ts";
 import { isTerminalWorkStatus, unsettledWorkStatuses, type BucketTurnRecord, type ChannelBucketRecord, type ControlStore, type GateDecision, type GateOption, type GateRecord, type WorkRecord } from "./control_store.ts";
 import { worktreeBranch, type CloseWorkDisposition, type GateOpenedEvent, type HerdrExecutor, type WorkUpdateEvent } from "./herdr_executor.ts";
 import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
@@ -10,7 +10,7 @@ import { computeBucketDate, readHandoffPayload, type ConversationPort } from "./
 import { readRepoAtRef } from "./repo_context.ts";
 import { defaultRegistryPath, discoverRegistryRepos, removeRegistryRepo, setRegistryRepoBotEnabled, upsertRegistryRepo } from "./repo_registry.ts";
 import type { ChannelBindingPolicy, ControlPolicy, PolicyProvider } from "./policy_provider.ts";
-import { renderConfigPreviewCard, renderConfigReceiptCard, renderRepoRoutingModal, renderChannelListCard, renderRepoCatalogCard,
+import { renderConfigPreviewCard, renderConfigReceiptCard, renderRepoBasicModal, renderRepoRoutingModal, renderChannelListCard, renderRepoCatalogCard,
   decodeCustomId, encodeCustomId, listPageSize, renderBucketsListCard, renderDetailCard, renderFrictionsListCard,
   renderGatesListCard, renderReposListCard, renderStatusCard, renderWorkGateCard, renderWorkGateModal, renderWorksListCard,
   gateMarkdown, paginateMarkdown, renderMarkdownReader, safeMarkdown, stepMarkdown, type ReaderSource,
@@ -146,7 +146,7 @@ export function projectRepoListRows(policy: PolicyProvider, actor: Actor, bindin
   const current = policy.current();
   const operator = registryOperator(policy, actor);
   const { repos, skipped } = discoverRegistryRepos({ registryPath: current.registryPath ?? defaultRegistryPath, includeDisabled: operator });
-  if (!operator) return repos.filter(repo => repo.repository && policy.canReadRepoForBinding(actor.userId, binding, repo.repository))
+  if (!operator) return repos.filter(repo => policy.canReadRepoForBinding(actor.userId, binding, repo.repository ?? repo.id))
     .map(({ id, repository }) => ({ id, repository }));
   const included = new Set([...current.repos.values()].map(repo => repo.registryId));
   return [
@@ -161,7 +161,7 @@ function repoEntry(row: RepoListRow) {
       : `${row.botEnabled ? "已启用" : "已禁用"} · ${row.inPolicy ? "已纳入策略" : "未纳入策略"}` };
 }
 
-function configAction({ name, subcommand, options }: Extract<ControlInteraction, { kind: "slash_subcommand" }>): ConfigAdminAction {
+function configAction({ name, subcommand, options }: Extract<ControlInteraction, { kind: "slash_subcommand" }>, currentRepo?: string): ConfigAdminAction {
   const invalid = () => { throw new ConfigError("命令参数无效，请重新选择。"); };
   const optional = (key: string, trim = true) => {
     const value = options[key];
@@ -170,6 +170,7 @@ function configAction({ name, subcommand, options }: Extract<ControlInteraction,
     return trim ? value.trim() : value;
   };
   const required = (key: string) => optional(key) ?? invalid();
+  if (typeof options.repo === "string" && options.repo.trim() !== options.repo) return invalid();
   if (name === "channel") {
     const channelId = required("channel");
     const triggerMode = optional("trigger_mode");
@@ -179,21 +180,28 @@ function configAction({ name, subcommand, options }: Extract<ControlInteraction,
       || (allowCrossRepoRead !== undefined && typeof allowCrossRepoRead !== "boolean")) return invalid();
     const common = { channelId, triggerMode, dailyCutoffHourLocal, allowCrossRepoRead } as const;
     if (subcommand === "unbind") return { kind: "channel_unbind", channelId };
-    if (subcommand === "update") return { kind: "channel_update", ...common };
+    if (subcommand === "update") return { kind: "channel_update", ...common, approverGroup: optional("approver_group") };
     if (subcommand === "bind-ops") return { kind: "channel_bind_ops", ...common, operatorGroup: required("operator_group") };
-    const role = required("role");
-    if (subcommand === "bind-repo" && (role === "primary" || role === "topic")) {
-      return { kind: "channel_bind_repo", ...common, repo: required("repo").toLowerCase(), role };
+    const role = optional("role");
+    if (subcommand === "bind-repo" && (role === undefined || role === "primary" || role === "topic")) {
+      return { kind: "channel_bind_repo", ...common, repo: required("repo"), approverGroup: optional("approver_group"), role };
     }
     return invalid();
   }
   const baseBranch = optional("base_branch"), defaultRoute = optional("default_route");
   if (defaultRoute !== undefined && defaultRoute !== "notice" && defaultRoute !== "agent") return invalid();
-  if (subcommand === "config") return { kind: "repo_config", repo: required("repo").toLowerCase(), baseBranch, defaultRoute,
-    approverGroup: optional("approver_group"), issueStageField: optional("issue_stage_field", false) };
-  const id = subcommand === "onboard" ? optional("id", false) ?? invalid() : required("id");
-  if (subcommand === "onboard") return { kind: "repo_onboard", id, path: optional("path"), primaryChannelId: required("primary_channel"),
-    approverGroup: required("approver_group"), githubApp: optional("github_app"), baseBranch, defaultRoute };
+  if (name === "workflow") {
+    const useChannel = subcommand === "show" || subcommand === "edit";
+    if (useChannel && options.repo === undefined && !currentRepo) throw new ConfigError("运维频道请显式指定 repo 参数。");
+    const repo = optional("repo") ?? (useChannel && currentRepo ? currentRepo : invalid());
+    const fields = { repo, baseBranch, defaultRoute, approverGroup: optional("approver_group"), githubApp: optional("github_app") } as const;
+    if (subcommand === "show") return { kind: "workflow_edit", repo };
+    if (subcommand === "edit") return { kind: "workflow_edit", ...fields, issueStageField: optional("issue_stage_field", false) };
+    if (subcommand === "create") return { kind: "workflow_create", ...fields };
+    if (subcommand === "delete") return { kind: "workflow_delete", repo };
+    return invalid();
+  }
+  const id = optional("id", false) ?? invalid();
   if (subcommand === "remove") return { kind: "repo_remove", id };
   if (subcommand === "toggle" && typeof options.enabled === "boolean") return { kind: "repo_toggle", id, enabled: options.enabled };
   return invalid();
@@ -718,7 +726,10 @@ export class ControlPlane {
     try {
       if (sub === "add" || sub === "update") upsertRegistryRepo(registryPath, id!, path!, { bot: sub === "add" ? true : undefined });
       else if (sub === "enable") setRegistryRepoBotEnabled(registryPath, id!, true);
-      else if (sub === "disable") setRegistryRepoBotEnabled(registryPath, id!, false);
+      else if (sub === "disable") {
+        registryTarget(policy.current(), this.store, id, true);
+        setRegistryRepoBotEnabled(registryPath, id, false);
+      }
       else if (sub === "remove") {
         registryTarget(policy.current(), this.store, id, true);
         removeRegistryRepo(registryPath, id);
@@ -753,13 +764,19 @@ export class ControlPlane {
     if (!input.stillCurrent() || !this.authorized(userId, channelId)) return [];
     const current = policy.current(), operator = isConfigOperator(policy, userId);
     let values: string[] = [];
-    if (focusedName === "repo" && (operator || (input.name === "repo" && input.subcommand === "config"))) {
-      values = [...current.repos.values()].filter(repo => repo.channelId && (input.name === "channel" || repo.routing)
-        && (operator || policy.canReadRepoForBinding(userId, this.resolveEffectiveBinding(channelId), repo.repository))).map(repo => repo.repository);
+    if (focusedName === "repo" && (operator || (input.name === "workflow" && input.subcommand === "show"))) {
+      values = [...current.repos.values()].filter(repo => {
+        if (!operator && !policy.canReadRepoForBinding(userId, this.resolveEffectiveBinding(channelId), repo.repository)) return false;
+        if (input.name === "channel" && input.subcommand === "bind-repo") return isChannelRepoKey(repo.repository);
+        if (input.name !== "workflow" || input.subcommand === "show") return true;
+        if (input.subcommand === "delete" && current.workflowDiscoveryMode === "explicit") return false;
+        if (input.subcommand === "create") return repo.configRevision === null && repo.repository.includes("/");
+        return repo.routing !== null;
+      }).map(repo => repo.repository);
     } else if (operator && (focusedName === "operator_group" || focusedName === "approver_group")) values = [...current.approverGroups.keys()];
     else if (operator && focusedName === "github_app") values = [...current.github.keys()];
     else if (operator && focusedName === "id") {
-      try { values = listRegistryIds(current, { excludeActiveWorkflows: input.subcommand === "onboard" }); }
+      try { values = listRegistryIds(current); }
       catch { return []; }
     }
     return values.filter(value => value.length <= 100 && value.trim() && value.toLowerCase().includes(focusedValue.toLowerCase())
@@ -789,9 +806,11 @@ export class ControlPlane {
         if (input.subcommand === "list") {
           if (input.name === "channel") return this.listResult(input, "channels", "bindings", 0, undefined, false);
           const scope = input.options.scope;
-          return this.listResult(input, "catalog", scope === "workflow" || scope === "registry" ? scope : "known", 0, undefined, false);
+          return this.listResult(input, "catalog", scope === "workflow" || scope === "bound" || scope === "registry" ? scope : "known", 0, undefined, false);
         }
-        const view = await this.admin.preview(configAction(input), actor);
+        const binding = this.resolveEffectiveBinding(channelId);
+        if (input.name === "workflow" && input.subcommand === "edit" && !isConfigOperator(this.deps.policy, userId)) throw new ConfigError("仅全局运维组成员可修改配置。");
+        const view = await this.admin.preview(configAction(input, binding?.kind === "repo" ? binding.repo : undefined), actor);
         return { action: "reply", ephemeral: true, message: renderConfigPreviewCard(view, this.secrets()) };
       } catch (error) { return configFailure(error); }
     });
@@ -824,13 +843,21 @@ export class ControlPlane {
     if (input.kind === "button" && action?.kind === "thread") return defer("private", () => this.expandThread(input, action, current));
     if (action?.kind === "config") {
       const { id, op } = action;
+      if (op === "basic" && input.kind === "button") {
+        try { return { mode: "modal", modal: renderRepoBasicModal(id, this.admin.basic(id, actor), this.secrets()) }; }
+        catch (error) { return defer("private", () => configFailure(error)); }
+      }
+      if (op === "delete" && input.kind === "button") return defer("private", async () => {
+        try { return { action: "reply", ephemeral: true, message: renderConfigPreviewCard(await this.admin.stageDelete(id, actor), this.secrets()) }; }
+        catch (error) { return configFailure(error); }
+      });
       if (op === "modal" && input.kind === "button") {
         try { return { mode: "modal", modal: renderRepoRoutingModal(id, this.admin.routing(id, actor), this.secrets()) }; }
         catch (error) { return defer("private", () => configFailure(error)); }
       }
-      if (op === "submit" && input.kind === "config_submit") return defer("private", async () => {
+      if ((op === "submit" && input.kind === "config_submit") || (op === "basic_submit" && input.kind === "basic_submit")) return defer("private", async () => {
         try {
-          const view = await this.admin.submit(id, actor, input.fields);
+          const view = input.kind === "basic_submit" ? await this.admin.submitBasic(id, actor, input.fields) : await this.admin.submitRouting(id, actor, input.fields);
           return { action: "reply", ephemeral: true, message: renderConfigPreviewCard(view, this.secrets()) };
         } catch (error) { return configFailure(error); }
       });
@@ -846,7 +873,7 @@ export class ControlPlane {
       });
       return defer("private", () => this.notice(invalid));
     }
-    if (input.kind === "config_submit") return defer("private", () => this.notice(invalid));
+    if (input.kind === "config_submit" || input.kind === "basic_submit") return defer("private", () => this.notice(invalid));
     if (action?.kind === "modal" && input.kind === "button") {
       if (!current()) return defer("private", () => this.notice(stale));
       const gate = this.store.getGate(action.gateId);
@@ -930,23 +957,25 @@ export class ControlPlane {
       }
       case "catalog": {
         const { policy } = this.deps;
-        if (!["known", "registry", "workflow"].includes(scope)) return this.notice(invalid);
+        if (!["known", "registry", "workflow", "bound"].includes(scope)) return this.notice(invalid);
         const current = policy.current();
         let registry: RepoListRow[];
         try { registry = projectRepoListRows(policy, actor, this.resolveEffectiveBinding(actor.channelId)); } catch { return this.notice("暂时无法读取仓库注册表。"); }
         const items: ListView["items"][number][] = [];
         const used = new Set<string>();
         for (const repo of current.repos.values()) {
-          if (!repo.channelId || !(registryOperator(policy, actor) || policy.canReadRepoForBinding(actor.userId, this.resolveEffectiveBinding(actor.channelId), repo.repository))) continue;
+          if (!(registryOperator(policy, actor) || policy.canReadRepoForBinding(actor.userId, this.resolveEffectiveBinding(actor.channelId), repo.repository))) continue;
           const entry = registry.find(row => row.id === repo.registryId || row.repository === repo.repository);
           if (!entry && scope === "registry") continue;
           if (entry) used.add(entry.id);
           const channels = [...current.channels.values()].flatMap(c => c.kind === "repo" && c.repo === repo.repository ? [c.channelId] : []);
-          items.push({ title: repo.repository, identifiers: entry && [entry.id], detail: [entry ? "workflow+registry" : "workflow",
+          const workflow = repo.configRevision !== null;
+          if ((scope === "workflow" && !workflow) || (scope === "bound" && !channels.length)) continue;
+          items.push({ title: repo.repository, identifiers: entry && [entry.id], detail: [workflow ? "有工作流" : channels.length ? "仅频道（无工作流）" : "仅注册表",
             repo.baseBranch ?? "默认分支", ...channels, entry?.botEnabled === false ? "注册表停用" : "启用"].join(" · ") });
         }
-        if (scope !== "workflow") for (const row of registry) if (!used.has(row.id)) {
-          items.push({ ...repoEntry(row), detail: `registry · ${repoEntry(row).detail ?? "启用"}` });
+        if (scope === "known" || scope === "registry") for (const row of registry) if (!used.has(row.id)) {
+          items.push({ ...repoEntry(row), detail: `仅注册表 · ${repoEntry(row).detail ?? "启用"}` });
         }
         return result(renderRepoCatalogCard(pageOf(items, item => item), secrets));
       }

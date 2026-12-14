@@ -142,7 +142,7 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
   for (const [directory, remote] of [[repoRoot, repositoryA], [designRoot, repositoryB]] as const) {
     mkdirSync(directory, { recursive: true });
     git(directory, "init", "-q", "-b", "main");
-    if (options.buckets) {
+    if (options.buckets || options.admin) {
       writeFileSync(join(directory, "combat.ts"), committedCode);
       git(directory, "add", "combat.ts");
     }
@@ -165,12 +165,12 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
   if (options.buckets) {
     const { discordChannel: _, ...first } = workflow(repositoryA, repoRoot, "repo-a-main", "notice");
     const { discordChannel: __, ...second } = workflow(repositoryB, designRoot, "repo-b-main", "notice");
-    writeJson(join(builtinConfigDir, "workflows", "alpha.json"), {
+    writeJson(join(instance, "workflows", "alpha.json"), {
       ...first, discordChannels: [binding("repo-a-main", "primary"), binding("repo-a-combat", "topic")],
     });
-    writeJson(join(builtinConfigDir, "workflows", "design.json"), { ...second, discordChannels: [binding("repo-b-main", "primary")] });
+    writeJson(join(instance, "workflows", "design.json"), { ...second, discordChannels: [binding("repo-b-main", "primary")] });
   } else {
-    writeJson(join(builtinConfigDir, "workflows", "alpha.json"), workflow(repositoryA, repoRoot, "alpha", "agent"));
+    writeJson(join(instance, "workflows", "alpha.json"), workflow(repositoryA, repoRoot, "alpha", "agent"));
   }
   writeJson(instancePath, {
     ...(options.admin && { selfDeploy: { operatorGroup: "owners", repoPath: repoRoot, launchAgentLabel: "fixture.bot", helperLabel: "fixture.deploy" } }),
@@ -982,12 +982,14 @@ test("vertical: a new blocked receipt supersedes an unconfirmed old resume after
   assert.equal(f.sent.length, 2, "the stale first decision was not sent to the second gate");
 });
 
-test("vertical: onboarding rechecks installation at confirmation and only publishes an approved preview", { timeout: 15_000 }, async context => {
+test("vertical: workflow creation preserves a workflowless channel and lease, rechecks installation at confirmation and only publishes an approved preview", { timeout: 15_000 }, async context => {
   const f = await fixture(context, { admin: true });
   const by = { channelId: channel, userId: actor, stillCurrent: () => true };
-  const preview = async () => {
-    const plan = f.plane.planInteraction({ ...by, kind: "slash_subcommand", name: "repo", subcommand: "onboard",
-      options: { id: "design", path: f.designRoot, primary_channel: designChannel, approver_group: "owners" } });
+  writeJson(f.policyPath, { repos: { alpha: { path: f.repoRoot }, design: { path: f.designRoot } } });
+  assert.ok((await f.policy.reload("managed")).ok);
+  const preview = async (bind = false) => {
+    const plan = f.plane.planInteraction({ ...by, kind: "slash_subcommand", name: bind ? "channel" : "workflow", subcommand: bind ? "bind-repo" : "create",
+      options: bind ? { repo: "design", channel: designChannel } : { repo: "design", github_app: "executor" } });
     assert.ok(plan?.mode === "defer_reply" && plan.ephemeral);
     const response = await plan.run();
     assert.ok(response.action === "reply" && response.message.kind === "v2");
@@ -1002,23 +1004,42 @@ test("vertical: onboarding rechecks installation at confirmation and only publis
     assert.ok(plan?.mode === "defer_update");
     return plan.run();
   };
+  assert.equal((await confirm(await preview(true))).action, "update");
+  const bound = f.policy.resolveChannelBinding(designChannel);
+  assert.equal(f.policy.resolveRepoForChannel(designChannel)?.configRevision, null);
+  await f.inbound("workflowless chat", designChannel);
+  assert.equal(f.store.getActiveBucket(designChannel)?.repo, designName);
+  assert.ok(f.policy.canReadRepoInChannel(actor, channel, designName));
+  for (const channelId of [channel, designChannel]) {
+    const { result } = await f.callTool("read workflowless fixture " + channelId, { name: "read_repo_at_ref",
+      arguments: { mode: "file", target: "combat.ts", ...(channelId === channel && { repo: designName }) } }, channelId);
+    assert.equal(result.output, committedCode);
+    assert.equal(result.ref, "HEAD");
+  }
+  assert.equal(f.launches.length, 0);
+  const lease = await f.start("workflowless coding lease", designChannel);
+  assert.equal(lease.repo, designName);
   const first = await preview();
   f.faults.installation = true;
   const failed = await confirm(first);
   assert.ok(failed.action === "reply" && failed.ephemeral && failed.message.kind === "v2");
   assert.match(failed.message.previewText!, /安装/);
   assert.ok(!JSON.stringify(failed).includes(secret));
-  assert.equal(f.policy.resolveChannelBinding(designChannel), undefined);
+  assert.deepEqual(f.policy.resolveChannelBinding(designChannel), bound);
+  assert.equal(f.policy.resolveRepoForChannel(designChannel)?.configRevision, null);
   f.faults.installation = false;
   const expired = await preview();
   f.advance(300_000);
   assert.match(JSON.stringify(await confirm(expired)), /过期/);
-  assert.equal(f.policy.resolveChannelBinding(designChannel), undefined);
+  assert.deepEqual(f.policy.resolveChannelBinding(designChannel), bound);
+  assert.equal(f.policy.resolveRepoForChannel(designChannel)?.configRevision, null);
   const applied = await confirm(await preview());
   assert.equal(applied.action, "update");
   assert.deepEqual(f.checks, Array(5).fill(`${designName}:executor`));
   assert.equal(f.policy.resolveRepoForChannel(designChannel)?.serviceIdentity?.actorId, "fixture[bot]");
   assert.equal(f.policy.resolveRepoForChannel(designChannel)?.source, "workflow+registry");
+  assert.deepEqual(f.policy.resolveChannelBinding(designChannel), bound);
+  assert.equal(f.store.getWork(lease.workId)?.channelId, designChannel);
   await f.inbound("hello new workflow", designChannel);
   assert.equal(f.store.getActiveBucket(designChannel)?.repo, designName);
 });
@@ -1067,7 +1088,7 @@ test("vertical: native admin preview, primary-safe topic rebind and routing moda
   assert.equal(current.repo, bucketRepoB);
   assert.doesNotMatch(await f.command("buckets", "old tenant", combatChannel), /old tenant private history/);
   assert.equal(f.policy.resolvePrimaryChannelForRepo(bucketRepoB)?.channelId, designChannel);
-  const config = await slash("repo", "config", [repoOption]);
+  const config = await slash("workflow", "show", [repoOption]);
   const modal = await click(config, "modal");
   const fields = { default_route: "notice", issue_routing: '{"ready":"agent"}', pr_routing: "{}", stage_field: "Phase" };
   const update = await emit({ isModalSubmit: () => true, customId: modal.match(/cfg:submit:[a-f0-9]{12}/)?.[0],

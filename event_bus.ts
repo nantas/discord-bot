@@ -19,7 +19,7 @@ export type EventBusPorts = {
   readRecentObjects?: ReadRecentGitHubObjects;
   pullRequestActivity?: PullRequestActivityReaders & { isSelfAuthor: (author: GitHubAuthor) => boolean };
   /** Routine news for the control plane to broadcast; it adds the repository and applies its own redaction gate. */
-  enqueueAnnouncement?: (workflow: Pick<Workflow, "repository" | "discordChannel">, event: GitHubEventInput) => void | Promise<void>;
+  enqueueAnnouncement?: (workflow: Pick<WorkflowV2, "repository" | "discordChannel">, event: GitHubEventInput) => void | Promise<void>;
   secrets?: SecretRedactionConfig;
   // Synchronous durable observers commit with routing and can reconcile independently.
   onObjectEvent?: (pointer: EventPointer, ref: ObjectRef, title?: string | null, state?: ObjectState["state"]) => void;

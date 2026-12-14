@@ -116,7 +116,7 @@ async function fixture(context: TestContext, planInteraction?: (input: ControlIn
       deliver(channelId, content);
     },
   });
-  const invalidate = () => write(workflowPath, { ...workflow, discordChannels: [{ alias: "project", role: "topic" }] });
+  const invalidate = () => write(workflowPath, { ...workflow, discordChannels: [{ alias: "project", role: "primary" }, { alias: "unbound", role: "primary" }] });
   return { client, policy, store, controlPlane, calls, chats, stops, answers, errors, wait, message, interaction, setMode, invalidate,
     instance, instancePath, workflow, workflowPath, dir, write, deliveries,
     onStop: (callback: typeof beforeStop) => { beforeStop = callback; },
@@ -657,33 +657,23 @@ test("Discord follows text and slash reloads and keeps the last valid binding af
   assert.deepEqual(f.errors, []);
 });
 
-test("review: /repo onboard autocompletes id and orders optional path after required options", () => {
-  const repoCommand = slashCommands.find(command => command.name === "repo");
-  assert.ok(repoCommand);
-  const onboard = repoCommand.options?.find(sub => (sub as { name: string }).name === "onboard") as {
-    options: { name: string; required?: boolean; autocomplete?: boolean }[];
-  };
-  const options = onboard.options;
-  assert.equal(options[0].name, "id");
-  assert.equal(options[0].required, true);
-  assert.equal(options[0].autocomplete, true);
-  assert.deepEqual(options.filter(option => option.required).map(option => option.name), ["id", "primary_channel", "approver_group"]);
-  for (const subcommand of ["onboard", "toggle", "remove"]) {
-    const sub = repoCommand.options!.find(item => (item as { name: string }).name === subcommand) as { options: { name: string; autocomplete?: boolean }[] };
-    assert.equal(sub.options.find(option => option.name === "id")?.autocomplete, true);
+test("workflow creation and binding order required options before optional fields", () => {
+  for (const command of slashCommands.filter(c => ["workflow", "channel", "repo"].includes(c.name))) {
+    for (const sub of command.options as {name: string; options: { name: string; required?: boolean; autocomplete?: boolean }[]}[]) {
+      const required = sub.options.filter(o => o.required);
+      assert.deepEqual(sub.options.slice(0, required.length), required);
+      if (sub.name === "create") assert.deepEqual(required.map(o => o.name), ["repo"]);
+      if (sub.name === "bind-repo") assert.deepEqual(required.map(o => o.name), ["channel", "repo"]);
+      if (["toggle", "remove"].includes(sub.name)) assert.equal(sub.options.find(o => o.name === "id")?.autocomplete, true);
+      if (["show", "edit"].includes(sub.name)) assert.equal(required.length, 0);
+      assert.ok(!sub.options.some(o => o.name === "path"));
+    }
   }
-  const path = options.find(option => option.name === "path");
-  assert.ok(path);
-  assert.equal(path.required, false);
-  const firstOptional = options.findIndex(option => !option.required);
-  assert.ok(firstOptional > 0);
-  assert.ok(options.slice(0, firstOptional).every(option => option.required === true), "required options must precede optional ones");
-  assert.ok(options.slice(firstOptional).every(option => !option.required), "optional options must not precede required ones");
 });
 
 test("native configuration options preserve Discord channels, zero, false and modal text", async context => {
   const registered = Object.fromEntries(slashCommands.map(command => [command.name, command.options])) as Record<string, { name: string; type: number; options: Record<string, unknown>[] }[]>;
-  for (const [name, subs] of [["channel", ["list", "bind-repo", "bind-ops", "update", "unbind"]], ["repo", ["list", "onboard", "config", "toggle", "remove"]]] as const) {
+  for (const [name, subs] of [["channel", ["list", "bind-repo", "bind-ops", "update", "unbind"]], ["repo", ["list", "toggle", "remove"]], ["workflow", ["show", "create", "edit", "delete"]]] as const) {
     assert.deepEqual(registered[name].map(s => s.name), subs);
     assert.ok(registered[name].every(s => s.type === 1));
     for (const option of registered[name].flatMap(s => s.options)) {
@@ -705,14 +695,16 @@ test("native configuration options preserve Discord channels, zero, false and mo
     deferReply: async (p: unknown) => calls.push(p), editReply: async () => {}, reply: async () => calls.push("denied") };
   const submit = { ...event, isChatInputCommand: () => false, isModalSubmit: () => true, customId: "cfg:submit:0123456789ab",
     fields: { getTextInputValue: (name: string) => name } };
-  for (const interaction of [event, submit]) {
+  for (const interaction of [event, submit, { ...submit, customId: "cfg:basic_submit:0123456789ab" }]) {
     f.client.emit(Events.InteractionCreate, interaction);
     f.client.emit(Events.InteractionCreate, { ...interaction, channelId: unboundChannel });
   }
   await f.wait();
   assert.deepEqual(f.errors, []);
-  assert.deepEqual(calls, [{ flags: MessageFlags.Ephemeral }, { flags: MessageFlags.Ephemeral }]);
-  assert.equal(inputs.length, 2);
+  assert.deepEqual(calls, Array(3).fill({ flags: MessageFlags.Ephemeral }));
+  assert.equal(inputs.length, 3);
+  assert.equal(inputs[2].kind, "basic_submit");
+  assert.deepEqual(inputs[2].fields, { baseBranch: "base_branch", approverGroup: "approver_group", githubApp: "github_app", stageReconcileSeconds: "stage_reconcile_seconds" });
   assert.ok(inputs[0].kind === "slash_subcommand" && inputs[0].subcommand === "update");
   assert.deepEqual({ ...inputs[0].options }, { channel: unboundChannel, cutoff_hour: 0, cross_repo_read: false });
   assert.equal(inputs[1].kind, "config_submit");

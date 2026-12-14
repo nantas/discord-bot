@@ -93,14 +93,15 @@ async function harness(context: TestContext, options: { worktreePath?: string } 
   const builtinConfigDir = join(root, "code", "config");
   mkdirSync(repoRoot, { recursive: true });
   mkdirSync(instanceDir, { recursive: true, mode: 0o700 });
-  mkdirSync(join(builtinConfigDir, "workflows"), { recursive: true });
+  mkdirSync(builtinConfigDir, { recursive: true });
+  mkdirSync(join(instanceDir, "workflows"));
   const writeJson = (path: string, value: unknown, mode?: number) => writeFileSync(path, JSON.stringify(value), mode === undefined ? undefined : { mode });
   writeJson(join(builtinConfigDir, "control-plane.json"), {
     version: 1, discordPresentation: { mode: "channel", timezone: "Asia/Shanghai", hourlyThreads: { enabled: false } },
     webListener: { host: "127.0.0.1", port: 5432 },
     transaction: { maxConcurrentTransactions: 2, leaseSeconds: 60, heartbeatSeconds: 15, dispatchTimeoutSeconds: 120 }, relayTransport: "sse",
   });
-  writeJson(join(builtinConfigDir, "workflows", "repo.json"), {
+  writeJson(join(instanceDir, "workflows", "repo.json"), {
     version: 2, repository: "owner/repo", repoRoot, baseBranch: "dev", discordChannel: "project",
     approval: { approverGroup: "maintainers", discord: true, github: true }, serviceIdentity: { actorId: "discord-bot", githubApp: "executor" },
     routing: { defaultRoute: "notice" },

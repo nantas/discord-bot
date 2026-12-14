@@ -63,7 +63,7 @@ function fixture(context: TestContext) {
   }
   mkdirSync(join(builtinConfigDir, "workflows"), { recursive: true });
   writeJson(join(builtinConfigDir, "control-plane.json"), controlPlane);
-  writeJson(join(builtinConfigDir, "workflows", "alpha.json"), workflow("owner/alpha", alphaRoot, "project"));
+  writeJson(join(instanceDir, "workflows", "alpha.json"), workflow("owner/alpha", alphaRoot, "project"));
   save();
   return {
     base, instanceDir, builtinConfigDir, instancePath, trustedRoot, alphaRoot, betaRoot,
@@ -73,7 +73,7 @@ function fixture(context: TestContext) {
   };
 }
 
-test("discovers the built-in layer plus instance-local overrides by directory convention", context => {
+test("discovers instance workflows and built-in global defaults by directory convention", context => {
   const f = fixture(context);
   f.writeJson(join(f.instanceDir, "control-plane.local.json"), {
     objectReconcileSeconds: 600,
@@ -109,7 +109,7 @@ test("discovers the built-in layer plus instance-local overrides by directory co
   assert.equal(config.v2Workflows.get("owner/beta")?.repoRoot, realpathSync.native(f.betaRoot));
   assert.equal(config.v2Workflows.get("owner/beta")?.discordChannel, "other");
   assert.deepEqual(config.instance.workflowConfigs, [
-    join(canonicalBuiltinDir, "workflows", "alpha.json"),
+    join(canonicalInstanceDir, "workflows", "alpha.json"),
     join(canonicalInstanceDir, "workflows", "beta.json"),
   ]);
 });
@@ -157,9 +157,10 @@ test("keeps a discovered instance identical when the code directory is relocated
   assert.equal(second.instance.globalConfig, join(realpathSync(relocated), "control-plane.json"));
 });
 
-test("lets an instance-local workflow override the built-in workflow for the same repository", context => {
+test("ignores built-in workflows, including malformed and duplicate examples", context => {
   const f = fixture(context);
-  f.writeJson(join(f.instanceDir, "workflows", "alpha-local.json"),
+  f.writeJson(f.builtinDir("workflows/invalid.json"), {});
+  f.writeJson(join(f.instanceDir, "workflows", "alpha.json"),
     f.workflow("Owner/Alpha", f.betaRoot, "other"));
 
   const config = readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir });
@@ -173,7 +174,7 @@ test("lets an instance-local workflow override the built-in workflow for the sam
   rmSync(join(f.instanceDir, "workflows", "alpha-duplicate.json"));
 
   f.writeJson(f.builtinDir("workflows/beta.json"), f.workflow("owner/alpha", f.alphaRoot, "project"));
-  assert.throws(() => readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir }), /重复配置仓库/);
+  assert.equal(readNativeConfig(f.instancePath, f).v2Workflows.size, 1);
 });
 
 test("explicit discovery reports only unloaded instance JSON basenames without parsing them", context => {
@@ -188,8 +189,10 @@ test("explicit discovery reports only unloaded instance JSON basenames without p
   f.writeJson(f.instancePath, { ...f.instance, workflowConfigs: [selected] });
   const config = readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir });
   assert.equal(config.workflowDiscoveryMode, "explicit");
-  assert.deepEqual(config.ignoredInstanceWorkflowFiles, ["a.json", "z.json"]);
+  assert.deepEqual(config.ignoredInstanceWorkflowFiles, ["a.json", "alpha.json", "z.json"]);
   assert.deepEqual(config.instance.workflowConfigs, [realpathSync(selected)]);
+  f.writeJson(f.instancePath, { ...f.instance, workflowConfigs: [selected, f.localDir("workflows/alpha.json")] });
+  assert.throws(() => readNativeConfig(f.instancePath, f), /重复配置仓库/);
 });
 
 test("keeps explicit instance paths exactly backwards compatible", context => {
@@ -220,7 +223,7 @@ test("keeps explicit instance paths exactly backwards compatible", context => {
   assert.deepEqual(none.instance.workflowConfigs, []);
   assert.equal(none.v2Workflows.size, 0);
   assert.equal(none.workflowDiscoveryMode, "explicit");
-  assert.deepEqual(none.ignoredInstanceWorkflowFiles, ["beta.json"]);
+  assert.deepEqual(none.ignoredInstanceWorkflowFiles, ["alpha.json", "beta.json"]);
 
   // Mixing one explicit field with discovery reuses the declared state directory.
   writeFileSync(f.instancePath, JSON.stringify({ ...f.instance, stateDir: explicitState }), { mode: 0o600 });
@@ -267,6 +270,7 @@ test("rejects unsafe, malformed or misnamed discovery layers", context => {
   writeFileSync(builtinGlobal, savedGlobal);
 
   const workflowsDir = f.localDir("workflows");
+  rmSync(workflowsDir, { recursive: true });
   writeFileSync(workflowsDir, "not a directory");
   assert.throws(() => readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir }), /实例仓库配置.*必须是目录/);
   rmSync(workflowsDir);
@@ -274,11 +278,30 @@ test("rejects unsafe, malformed or misnamed discovery layers", context => {
 
 test("tolerates missing workflow layers and loads no workflow", context => {
   const f = fixture(context);
-  rmSync(f.builtinDir("workflows"), { recursive: true });
+  rmSync(f.localDir("workflows"), { recursive: true });
   const config = readNativeConfig(f.instancePath, { builtinConfigDir: f.builtinConfigDir });
   assert.deepEqual(config.instance.workflowConfigs, []);
   assert.equal(config.workflows.size, 0);
   assert.equal(config.v2Workflows.size, 0);
+});
+
+test("v2 accepts neither channel field but never both; local ids and primary ownership are validated", context => {
+  const f = fixture(context);
+  const file = f.localDir("workflows/alpha.json");
+  const load = () => readNativeConfig(f.instancePath, f);
+  const workflow = f.workflow("owner/alpha", f.alphaRoot, "project");
+  f.writeJson(file, { ...workflow, discordChannels: [] });
+  assert.throws(load, /不能同时/);
+  f.writeJson(file, { ...workflow, discordChannel: undefined });
+  assert.equal(load().channelBindings.size, 0);
+  const first = { repo: "local", role: "primary", alias: "project", approverGroup: "maintainers" };
+  const path = f.localDir("channels.override.json");
+  for (const repo of ["../escape/path", "-unsafe", "x".repeat(101)]) {
+    f.writeJson(path, { version: 1, repoChannels: { [projectChannel]: { ...first, repo } } });
+    assert.throws(load, /频道覆盖配置/);
+  }
+  f.writeJson(path, { version: 1, repoChannels: { [projectChannel]: first, [otherChannel]: { ...first, alias: "other" } } });
+  assert.throws(load, /primary/);
 });
 
 test("managed overrides swap the primary, suppress base ops, and validate every binding", context => {
@@ -304,6 +327,7 @@ test("managed overrides swap the primary, suppress base ops, and validate every 
   for (const change of [{ channelIds: { project: "3" } }, { channelIds: { duplicate: otherChannel } }, { unboundChannelIds: [projectChannel] },
     { repoChannels: {} }, { repoChannels: { ...override.repoChannels, [projectChannel]: { repo: "owner/alpha", alias: "project", role: "primary" } } },
     { opsChannels: { ops: { operatorGroup: "missing" } } }, { channelOverrides: { "34": { dailyCutoffHourLocal: 24 } } },
+    { channelOverrides: { "34": { approverGroup: "maintainers" } } }, { channelOverrides: { [otherChannel]: { approverGroup: "missing" } } },
     { channelOverrides: { "99": {} } }, { secretRef: "env:BAD" }]) {
     f.writeJson(path, { ...override, ...change });
     assert.throws(load);

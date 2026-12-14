@@ -29,7 +29,8 @@
         "additionalProperties": false,
         "required": ["repo", "alias", "role"],
         "properties": {
-          "repo": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
+          "repo": { "type": "string", "pattern": "^(?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9_.-]{0,99})$" },
+          "approverGroup": { "type": "string", "minLength": 1 },
           "alias": { "type": "string", "minLength": 1 },
           "role": { "enum": ["primary", "topic"] },
           "triggerMode": { "type": "string", "enum": ["all_authorized", "mention_only"] },
@@ -44,6 +45,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "approverGroup": { "type": "string", "minLength": 1 },
           "triggerMode": { "enum": ["all_authorized", "mention_only"] },
           "dailyCutoffHourLocal": { "type": "integer", "minimum": 0, "maximum": 23 },
           "allowCrossRepoRead": { "type": "boolean" }
