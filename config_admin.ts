@@ -6,22 +6,24 @@ import type { ControlStore } from "./control_store.ts";
 import { isGitBranchName, isReservedConfigKey, parseChannelsOverride, parseWorkflowConfigV2, readOptionalLayerFile, trustedPath,
   type ChannelsOverride, type WorkflowV2, type WorkflowV2Route } from "./native_config.ts";
 import type { ChannelBindingPolicy, ChannelTriggerMode, ControlPolicy, PolicyProvider } from "./policy_provider.ts";
-import { discoverRegistryRepos, isRegistryId, isRegistryPath, parseRegistryText, readRepositoryIdentity,
+import { discoverRegistryRepos, isRegistryId, parseRegistryText, readRepositoryIdentity,
   workflowSlug, writeConfigAtomic } from "./repo_registry.ts";
 import { redactOutbound } from "./text_redact.ts";
 
 type ChannelOptions = { triggerMode?: ChannelTriggerMode; dailyCutoffHourLocal?: number; allowCrossRepoRead?: boolean };
 type ChannelAction = { channelId: string } & (
-  | ({ kind: "channel_bind_repo"; repo: string; role: "primary" | "topic" } & ChannelOptions)
+  | ({ kind: "channel_bind_repo"; repo: string; role?: "primary" | "topic"; approverGroup?: string } & ChannelOptions)
   | ({ kind: "channel_bind_ops"; operatorGroup: string } & ChannelOptions)
-  | ({ kind: "channel_update" } & ChannelOptions)
+  | ({ kind: "channel_update"; approverGroup?: string } & ChannelOptions)
   | { kind: "channel_unbind" });
 export type RoutingFields = { defaultRoute: string; issue: string; pullRequest: string; stageField: string };
+export type BasicWorkflowFields = { baseBranch: string; approverGroup: string; githubApp: string; stageReconcileSeconds: string };
+type WorkflowOptions = { repo: string; baseBranch?: string; approverGroup?: string; githubApp?: string; defaultRoute?: WorkflowV2Route };
 export type ConfigAdminAction = ChannelAction
-  | { kind: "repo_onboard"; id: string; path?: string; primaryChannelId: string; approverGroup: string;
-      baseBranch?: string; githubApp?: string; defaultRoute?: WorkflowV2Route }
-  | { kind: "repo_config"; repo: string; baseBranch?: string; approverGroup?: string; defaultRoute?: WorkflowV2Route;
-      issueStageField?: string; issue?: WorkflowV2["routing"]["issue"]; pullRequest?: WorkflowV2["routing"]["pullRequest"] }
+  | ({ kind: "workflow_create" } & WorkflowOptions)
+  | ({ kind: "workflow_edit"; issueStageField?: string; stageReconcileSeconds?: number;
+      issueRouting?: WorkflowV2["routing"]["issue"]; pullRequestRouting?: WorkflowV2["routing"]["pullRequest"] } & WorkflowOptions)
+  | { kind: "workflow_delete"; repo: string }
   | { kind: "repo_toggle"; id: string; enabled: boolean }
   | { kind: "repo_remove"; id: string };
 export type ConfigActor = { userId: string; channelId: string; stillCurrent: () => boolean };
@@ -35,10 +37,9 @@ export interface ConfigAdminDeps {
 }
 export type ConfigPreview = { id?: string; title: string; detail: string; editable?: boolean; changed: boolean };
 type Pending = { action: ConfigAdminAction; userId: string; channelId: string; expires: number; fingerprint: string;
-  channels: ControlPolicy["channels"]; routing?: RoutingFields };
-const explicitWarning = "当前实例显式设置了 workflowConfigs。请先移除显式列表或在宿主机登记实例工作流并 /reload。";
+  channels: ControlPolicy["channels"]; basic?: BasicWorkflowFields; routing?: RoutingFields };
+const explicitWarning = "当前实例显式设置了 workflowConfigs。新建或删除工作流前，请在宿主机移除显式列表并 /reload。";
 const stale = "配置预览已过期、绑定或权限已变化，请重新预检。";
-const primaryWarning = "不能解除唯一 primary，请先指定新的 primary 或在宿主机移除工作流。";
 const ttl = 5 * 60_000;
 export class ConfigError extends Error {}
 function reject(message: string): never { throw new ConfigError(message); }
@@ -55,31 +56,24 @@ function assertPathNotSensitive(path: string, secrets: readonly string[]) {
   if (redactOutbound(text, secrets) !== text) reject("参数含敏感信息，请移除后重试。");
 }
 
-function isOnboardRegistryId(id: string): boolean {
-  return /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(id) && !/^settings/i.test(id);
+/** Autocomplete never invokes Git, even for disabled or missing registry entries. */
+export function listRegistryIds(snapshot: ControlPolicy): string[] {
+  const text = readOptionalLayerFile(snapshot.registryPath, "注册表");
+  return text ? Object.keys(parseRegistryText(text).repos) : [];
 }
 
-/** Pure-FS registry id lookup for autocomplete; never invokes git. */
-export function listRegistryIds(snapshot: ControlPolicy, options?: { excludeActiveWorkflows?: boolean }): string[] {
-  try {
-    const text = readOptionalLayerFile(snapshot.registryPath, "注册表");
-    if (!text) return [];
-    const registry = parseRegistryText(text);
-    if (!options?.excludeActiveWorkflows) return Object.keys(registry.repos);
-    const activeIds = new Set<string>();
-    const activeRoots = new Set<string>();
-    for (const repo of snapshot.repos.values()) {
-      if (repo.channelId === null) continue;
-      if (repo.registryId !== null) activeIds.add(repo.registryId);
-      activeRoots.add(repo.repoRoot);
-    }
-    return Object.entries(registry.repos).filter(([id, entry]) => {
-      if (!isOnboardRegistryId(id) || activeIds.has(id)) return false;
-      let canonical: string | undefined;
-      try { canonical = realpathSync.native(entry.path); } catch { /* Missing paths remain candidates. */ }
-      return canonical === undefined || !activeRoots.has(canonical);
-    }).map(([id]) => id);
-  } catch { return []; }
+function repoChannels(snapshot: ControlPolicy, repo: string) {
+  return [...snapshot.channels.values()].filter((c): c is Extract<ChannelBindingPolicy, { kind: "repo" }> => c.kind === "repo" && c.repo === repo);
+}
+
+function resolveTarget(snapshot: ControlPolicy, name: string) {
+  if (!name.includes("/") && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(name)) return;
+  return snapshot.repos.get(name.toLowerCase()) ?? [...snapshot.repos.values()].find(repo => repo.registryId === name);
+}
+
+function trustedRegistryRoot(snapshot: ControlPolicy, path: string) {
+  try { return trustedPath(path, snapshot.trustedRoots, "repoRoot"); }
+  catch { return reject("路径必须位于 trustedRoots 内且可用。"); }
 }
 
 /** Resolve disabled entries too. Both native and compatibility commands must respect active work. */
@@ -91,7 +85,8 @@ export function registryTarget(snapshot: ControlPolicy, store: ControlStore, id:
     || r.repository === match?.repository || r.repoRoot === path);
   const repo = associated[0]?.repository ?? match?.repository ?? id.toLowerCase();
   if (removing) {
-    if (associated.some(r => r.channelId)) reject("存在生效工作流，请先在宿主机移除工作流。");
+    if (associated.some(r => r.configRevision !== null)) reject("存在生效工作流，请先 /workflow delete 或由宿主机移除。");
+    if (associated.some(r => repoChannels(snapshot, r.repository).length)) reject("仓库仍绑定频道，请先 /channel unbind。");
     const names = new Set([id.toLowerCase(), match?.repository, ...associated.map(r => r.repository)]);
     if (store.listUnsettledWorks().some(w => names.has(w.repo.toLowerCase()))) reject("仓库有未结租约。");
   }
@@ -109,9 +104,12 @@ function routeFields(workflow: WorkflowV2): RoutingFields {
   return { defaultRoute: workflow.routing.defaultRoute, stageField: workflow.stageSource?.field ?? "",
     issue: JSON.stringify(workflow.routing.issue ?? {}), pullRequest: JSON.stringify(workflow.routing.pullRequest ?? {}) };
 }
+function basicFields(workflow: WorkflowV2): BasicWorkflowFields {
+  return { baseBranch: workflow.baseBranch ?? "", approverGroup: workflow.approval.approverGroup,
+    githubApp: workflow.serviceIdentity.githubApp, stageReconcileSeconds: workflow.stageSource?.reconcileSeconds.toString() ?? "" };
+}
 function workflowFields(workflow: WorkflowV2) {
-  return { baseBranch: workflow.baseBranch ?? "（默认）", approverGroup: workflow.approval.approverGroup,
-    githubApp: workflow.serviceIdentity.githubApp, actorId: workflow.serviceIdentity.actorId, ...routeFields(workflow) };
+  return { ...basicFields(workflow), actorId: workflow.serviceIdentity.actorId, ...routeFields(workflow) };
 }
 function routingMap(input: string | Record<string, WorkflowV2Route>) {
   const invalid = "路由必须是 JSON 对象，值仅限 notice 或 agent。";
@@ -152,7 +150,7 @@ function changeChannel(action: ChannelAction, layer: ChannelsOverride, policy: C
   if (action.kind === "channel_unbind" || action.kind === "channel_update") {
     if (!old) reject("目标频道尚未绑定。");
   }
-  const options: ChannelOptions = {};
+  const options: ChannelOptions & { approverGroup?: string } = {};
   if (action.kind !== "channel_unbind") {
     if (action.triggerMode !== undefined) options.triggerMode = action.triggerMode;
     if (action.dailyCutoffHourLocal !== undefined) {
@@ -165,6 +163,11 @@ function changeChannel(action: ChannelAction, layer: ChannelsOverride, policy: C
     }
   }
   if (action.kind === "channel_update") {
+    if (action.approverGroup !== undefined) {
+      if (old?.kind !== "repo") reject("ops 频道不可设置 approver_group。");
+      if (!policy.approverGroups.has(action.approverGroup)) reject("approver_group 未登记。");
+      options.approverGroup = action.approverGroup;
+    }
     if (!Object.keys(options).length && !notes.length) reject("请至少选择一项频道设置。");
     const overrides = layer.channelOverrides ??= {};
     overrides[id] = { ...overrides[id], ...options };
@@ -172,7 +175,9 @@ function changeChannel(action: ChannelAction, layer: ChannelsOverride, policy: C
   }
   const sameRepo = action.kind === "channel_bind_repo" && old?.kind === "repo" && old.repo === action.repo;
   if (!sameRepo && leases.has(id)) reject("频道有未结租约，请先关闭或移交。");
-  if (old?.kind === "repo" && old.role === "primary" && !(sameRepo && action.role === "primary")) reject(primaryWarning);
+  if (old?.kind === "repo" && old.role === "primary" && policy.workflowFiles.has(old.repo) && !(sameRepo && action.role === "primary")) {
+    notes.push("解除主频道后，仓库事件将回退至 ops 频道（若有）。");
+  }
   const alias = replaceBinding(layer, policy, id);
   if (action.kind === "channel_unbind") return;
   if (old && !sameRepo && !(action.kind === "channel_bind_ops" && old.kind === "ops")) notes.push("同日换绑会在下次对话时开启独立的 _r2 等新桶，旧仓历史不会带入。");
@@ -182,16 +187,22 @@ function changeChannel(action: ChannelAction, layer: ChannelsOverride, policy: C
     return;
   }
   const target = policy.repos.get(action.repo);
-  if (!target?.channelId) reject("目标仓库没有生效的工作流，请先使用 /repo onboard 接入。");
+  if (!target) reject("目标仓库无工作流且未登记或已停用。");
+  const group = action.approverGroup ?? (sameRepo ? old.approverGroup : target.approverGroup) ?? (policy.approverGroups.size === 1 ? policy.approverGroups.keys().next().value : undefined);
+  if (!group || !policy.approverGroups.has(group)) reject("请选择已登记的 approver_group。");
   const bindings = layer.repoChannels ??= {};
-  const prior = policy.channels.get(target.channelId);
-  if (action.role === "primary" && prior?.kind === "repo" && prior.channelId !== id) {
+  const prior = target.channelId ? policy.channels.get(target.channelId) : undefined;
+  const role = action.role ?? (prior ? "topic" : "primary");
+  if (role === "primary" && prior?.kind === "repo" && prior.channelId !== id) {
+    const explicitGroup = layer.channelOverrides?.[prior.channelId]?.approverGroup ?? bindings[prior.channelId]?.approverGroup;
     replaceBinding(layer, policy, prior.channelId);
     bindings[prior.channelId] = { repo: prior.repo, alias: prior.alias, role: "topic", triggerMode: prior.triggerMode,
+      ...(target.configRevision === null || explicitGroup !== undefined ? { approverGroup: prior.approverGroup } : {}),
       dailyCutoffHourLocal: prior.dailyCutoffHourLocal, allowCrossRepoRead: prior.allowCrossRepoRead };
     notes.push(`频道 ${prior.channelId} 同步从 primary 降为 topic。`);
   }
-  bindings[id] = { repo: action.repo, alias, role: action.role,
+  bindings[id] = { repo: action.repo, alias, role,
+    ...(target.configRevision === null || action.approverGroup !== undefined || group !== target.approverGroup ? { approverGroup: group } : {}),
     ...(sameRepo && { triggerMode: old.triggerMode, dailyCutoffHourLocal: old.dailyCutoffHourLocal, allowCrossRepoRead: old.allowCrossRepoRead }), ...options };
 }
 
@@ -241,13 +252,36 @@ export class ConfigAdmin {
     this.pending.delete(id);
   }
 
-  async submit(id: string, actor: ConfigActor, fields: RoutingFields) {
+  basic(id: string, actor: ConfigActor) {
+    return this.get(id, actor).basic ?? reject(stale);
+  }
+
+  async submitBasic(id: string, actor: ConfigActor, fields: BasicWorkflowFields) {
     const { action } = this.get(id, actor);
-    if (action.kind !== "repo_config") reject(stale);
+    if (action.kind !== "workflow_edit") reject(stale);
+    const seconds = fields.stageReconcileSeconds.trim();
+    if (seconds && (!/^\d+$/.test(seconds) || !Number.isSafeInteger(Number(seconds)) || Number(seconds) < 60)) reject("阶段同步间隔须为至少 60 的整数。");
+    const view = await this.preview({ ...action, baseBranch: fields.baseBranch.trim() || undefined,
+      approverGroup: fields.approverGroup.trim(), githubApp: fields.githubApp.trim(), stageReconcileSeconds: seconds ? Number(seconds) : undefined }, actor);
+    this.pending.delete(id);
+    return view;
+  }
+
+  async stageDelete(id: string, actor: ConfigActor) {
+    const { action } = this.get(id, actor);
+    if (action.kind !== "workflow_edit") reject(stale);
+    const view = await this.preview({ kind: "workflow_delete", repo: action.repo }, actor);
+    this.pending.delete(id);
+    return view;
+  }
+
+  async submitRouting(id: string, actor: ConfigActor, fields: RoutingFields) {
+    const { action } = this.get(id, actor);
+    if (action.kind !== "workflow_edit") reject(stale);
     const defaultRoute = fields.defaultRoute.trim();
     if (defaultRoute !== "notice" && defaultRoute !== "agent") reject("默认路由仅限 notice 或 agent。");
-    const view = await this.preview({ ...action, defaultRoute, issue: routingMap(fields.issue),
-      pullRequest: routingMap(fields.pullRequest), issueStageField: fields.stageField }, actor);
+    const view = await this.preview({ ...action, defaultRoute, issueRouting: routingMap(fields.issue),
+      pullRequestRouting: routingMap(fields.pullRequest), issueStageField: fields.stageField }, actor);
     this.pending.delete(id);
     return view;
   }
@@ -255,27 +289,43 @@ export class ConfigAdmin {
   async preview(action: ConfigAdminAction, actor: ConfigActor): Promise<ConfigPreview> {
     const { policy } = this.deps;
     const snapshot = policy.current();
-    const show = action.kind === "repo_config" && Object.entries(action).every(([key, value]) => key === "kind" || key === "repo" || value === undefined);
+    const show = action.kind === "workflow_edit" && Object.entries(action).every(([key, value]) => key === "kind" || key === "repo" || value === undefined);
     const binding = this.authorize(actor, !show);
-    if (show && action.kind === "repo_config") {
-      const operator = isConfigOperator(policy, actor.userId);
-      if (!operator && !policy.canReadRepoForBinding(actor.userId, binding, action.repo)) reject("无权查看该仓库。");
-      const workflow = snapshot.workflows.find(w => w.repository === action.repo);
-      if (!workflow) reject("未找到 v2 工作流。");
-      const file = snapshot.workflowFiles.get(action.repo)!;
-      if (!operator || (snapshot.workflowDiscoveryMode === "explicit" && dirname(file) !== join(realpathSync.native(dirname(snapshot.instancePath)), "workflows"))) {
-        return { title: action.repo, detail: Object.entries(workflowFields(workflow)).map(([key, value]) => `${key} = ${value}`).join("\n"), changed: false };
+    if ("repo" in action) {
+      if (action.kind === "workflow_create" && !action.repo.includes("/") && /^settings/i.test(action.repo)) reject("请选择安全的仓库标识。");
+      const target = resolveTarget(snapshot, action.repo);
+      if (show && !isConfigOperator(policy, actor.userId) && (!target || !policy.canReadRepoForBinding(actor.userId, binding, target.repository))) reject("无权查看该仓库。");
+      if (!target) reject("仓库无工作流且未登记或已停用。");
+      action = { ...action, repo: target.repository };
+      if (show) {
+        const workflow = snapshot.workflows.find(w => w.repository === target.repository);
+        const file = snapshot.workflowFiles.get(target.repository);
+        const local = file && dirname(file) === join(realpathSync.native(dirname(snapshot.instancePath)), "workflows") && file.endsWith(".json");
+        const channels = repoChannels(snapshot, target.repository).map(c => c.channelId + " · " + c.role + " · " + c.approverGroup);
+        const detail = ["【来源】" + (file ? (local ? "实例 workflows/" : "宿主机清单 · ") + basename(file) : "仅注册表 · 无工作流"),
+          "\n【关联频道】", ...(channels.length ? channels : ["无"]), "\n【基础配置】", "baseBranch = " + (target.baseBranch ?? "默认分支"),
+          "approverGroup = " + (target.approverGroup ?? "未设置")];
+        if (workflow) {
+          detail.push("githubApp = " + workflow.serviceIdentity.githubApp, "actorId = " + workflow.serviceIdentity.actorId,
+            "阶段字段 = " + (workflow.stageSource ? workflow.stageSource.field + " · " + workflow.stageSource.reconcileSeconds + " 秒" : "未配置"),
+            "\n【事件路由】", "defaultRoute = " + workflow.routing.defaultRoute);
+          for (const route of ["agent", "notice"]) {
+            const labels = (["issue", "pullRequest"] as const).flatMap(kind => Object.entries(workflow.routing[kind] ?? {})
+              .filter(([, value]) => value === route).map(([key]) => kind + ": " + key));
+            detail.push(route + " · " + (labels.join("、") || "无"));
+          }
+        } else if (file) detail.push("旧版 v1 工作流 · 只读");
+        const view = { title: target.repository, detail: detail.join("\n"), changed: false };
+        if (!workflow || !local || !isConfigOperator(policy, actor.userId)) return view;
+        return this.remember(action, actor, snapshot, view, "", routeFields(workflow), basicFields(workflow));
       }
     }
-    this.authorize(actor);
-    if (action.kind === "repo_config" && action.issueStageField !== undefined
+    if (action.kind === "workflow_edit" && action.issueStageField !== undefined
       && (action.issueStageField.length > 100 || /[\p{Cc}]/u.test(action.issueStageField))) {
       reject("issue_stage_field 最多 100 个字符，不能包含控制字符。");
     }
-    for (const [field, value] of Object.entries(action)) {
+    for (const value of Object.values(action)) {
       if (value === undefined) continue;
-      // A repository path is an expected input. Check its segments without treating the absolute path itself as a secret.
-      if (field === "path") { assertPathNotSensitive(String(value), policy.knownSecrets()); continue; }
       const text = typeof value === "string" ? value : JSON.stringify(value);
       if (redactOutbound(text, policy.knownSecrets()) !== text) reject("参数含敏感信息，请移除后重试。");
     }
@@ -284,25 +334,31 @@ export class ConfigAdmin {
     if (policy.current() !== snapshot) reject(stale);
     const { view, routing, fingerprint } = staged;
     if (!view.changed && !routing) return view;
+    return this.remember(action, actor, snapshot, view, fingerprint, routing, staged.basic);
+  }
+
+  private remember(action: ConfigAdminAction, actor: ConfigActor, snapshot: ControlPolicy, view: ConfigPreview,
+    fingerprint: string, routing?: RoutingFields, basic?: BasicWorkflowFields) {
     const now = this.now();
     for (const [key, pending] of this.pending) if (pending.expires <= now) this.pending.delete(key);
     if (this.pending.size >= 64) this.pending.delete(this.pending.keys().next().value!);
     const id = randomBytes(6).toString("hex");
     this.pending.set(id, { action: structuredClone(action), userId: actor.userId, channelId: actor.channelId, expires: now + ttl,
-      channels: snapshot.channels, fingerprint, routing });
+      channels: snapshot.channels, fingerprint, routing, basic });
     return { ...view, id, editable: !!routing };
   }
 
   private async stage(action: ConfigAdminAction, snapshot: ControlPolicy) {
     const { policy, store } = this.deps;
-    if (action.kind === "repo_onboard" && snapshot.workflowDiscoveryMode === "explicit") reject(explicitWarning);
+    if ((action.kind === "workflow_create" || action.kind === "workflow_delete") && snapshot.workflowDiscoveryMode === "explicit") reject(explicitWarning);
     const root = realpathSync.native(dirname(snapshot.instancePath));
     const workflows = join(root, "workflows");
     const channelPath = join(root, "channels.override.json");
-    const files = new Map<string, string>();
+    const files = new Map<string, string | null>();
     const before = new Map<string, string | undefined>();
     const notes: string[] = [];
     let routing: RoutingFields | undefined;
+    let basic: BasicWorkflowFields | undefined;
     let title: string;
     let targetRepo: string | undefined;
     const capture = (path: string) => {
@@ -322,48 +378,105 @@ export class ConfigAdmin {
       if (group !== undefined && !snapshot.approverGroups.has(group)) reject("approver_group 未登记。");
       if (branch !== undefined && !isGitBranchName(branch)) reject("base_branch 必须是合法的 Git 分支名。");
     };
+    const registryRoot = (repo: string) => {
+      const target = snapshot.repos.get(repo);
+      if (!target?.registryId) reject("请先登记并启用仓库。");
+      const registry = parseRegistryText(capture(snapshot.registryPath) ?? '{"repos":{}}');
+      const entry = registry.repos[target.registryId];
+      if (!entry || entry.bot === false) reject(stale);
+      assertPathNotSensitive(entry.path, policy.knownSecrets());
+      const path = trustedRegistryRoot(snapshot, entry.path);
+      assertPathNotSensitive(path, policy.knownSecrets());
+      if (path !== target.repoRoot) reject(stale);
+      return path;
+    };
+    const checkApp = async (repo: string, app?: string) => {
+      if (!app || !snapshot.github.has(app)) reject("请选择已登记的 github_app。");
+      const check = await this.deps.githubAppCheck?.(repo, app, AbortSignal.timeout(15_000)).catch(() => undefined);
+      if (!check?.ok) reject("GitHub App 安装或权限检查失败，请核对安装状态和读取权限。");
+      return { actorId: check.actorId ?? app, githubApp: app };
+    };
     if ("channelId" in action) {
       title = `频道 ${action.channelId}`;
+      if (action.kind === "channel_bind_repo" && snapshot.repos.get(action.repo)?.configRevision === null) registryRoot(action.repo);
       const layer = channels();
       changeChannel(action, layer, snapshot, new Set(store.listUnsettledWorks().map(w => w.channelId)), notes);
       files.set(channelPath, serialize(layer));
-    } else if (action.kind === "repo_config") {
+    } else if (action.kind === "workflow_create") {
+      const repo = targetRepo = action.repo;
+      title = "创建工作流 · " + repo;
+      const target = snapshot.repos.get(repo)!;
+      if (target.configRevision !== null) reject("仓库已有工作流，请使用 /workflow edit。");
+      const repoRoot = registryRoot(repo);
+      if (readRepositoryIdentity(repoRoot) !== repo) reject("路径必须是带匹配 GitHub origin 的 Git 仓库根目录。");
+      const group = action.approverGroup ?? target.approverGroup ?? (snapshot.approverGroups.size === 1 ? snapshot.approverGroups.keys().next().value : undefined);
+      if (!group) reject("请选择已登记的 approver_group。");
+      validateFields(group, action.baseBranch);
+      if (action.defaultRoute !== undefined && action.defaultRoute !== "notice" && action.defaultRoute !== "agent") reject("默认路由仅限 notice 或 agent。");
+      const app = action.githubApp ?? (snapshot.github.size === 1 ? snapshot.github.keys().next().value : undefined);
+      const path = join(workflows, workflowSlug(repo) + ".json");
+      if (capture(path) !== undefined) reject("工作流文件已存在。");
+      const serviceIdentity = await checkApp(repo, app);
+      if (readRepositoryIdentity(repoRoot) !== repo) reject(stale);
+      const workflow = workflowFile(path, { version: 2, repository: repo, repoRoot, baseBranch: action.baseBranch ?? "main",
+        approval: { approverGroup: group, discord: true, github: true }, serviceIdentity, routing: { defaultRoute: action.defaultRoute ?? "notice" } });
+      notes.push(...Object.entries(workflowFields(workflow)).map(([key, value]) => key + " → " + value));
+    } else if (action.kind === "workflow_edit" || action.kind === "workflow_delete") {
       title = targetRepo = action.repo;
-      const source = snapshot.workflowFiles.get(action.repo);
+      const path = snapshot.workflowFiles.get(action.repo);
       const current = snapshot.workflows.find(w => w.repository === action.repo);
-      if (!source || !current) reject(snapshot.workflowDiscoveryMode === "explicit" ? explicitWarning : "只可修改已接入的 v2 工作流。");
-      const local = dirname(source) === workflows && source.endsWith(".json");
-      if (!local && snapshot.workflowDiscoveryMode === "explicit") reject(explicitWarning);
-      const path = local ? source : join(workflows, `${workflowSlug(action.repo)}.json`);
-      const prior = capture(path);
-      if (!local && prior !== undefined) reject("工作流文件名冲突。");
-      assertSafeTarget(source);
-      const original = read(source);
+      if (!path || !current) reject("只可修改或删除已接入的 v2 工作流。");
+      if (dirname(path) !== workflows || !path.endsWith(".json")) reject("仅可原地修改实例 workflows/ 下的工作流，请在宿主机检查 workflowConfigs。");
+      const original = capture(path);
       if (!original || parseWorkflowConfigV2(original).configRevision !== current.configRevision) reject(stale);
-      const workflow: WorkflowV2 = JSON.parse(original);
-      validateFields(action.approverGroup, action.baseBranch);
-      if (action.baseBranch !== undefined) workflow.baseBranch = action.baseBranch;
-      if (action.approverGroup !== undefined) workflow.approval.approverGroup = action.approverGroup;
-      if (action.defaultRoute !== undefined) workflow.routing.defaultRoute = action.defaultRoute;
-      if (action.issue !== undefined) workflow.routing.issue = action.issue;
-      if (action.pullRequest !== undefined) workflow.routing.pullRequest = action.pullRequest;
-      if (action.issueStageField !== undefined) {
-        if (!action.issueStageField.trim()) delete workflow.stageSource;
-        else workflow.stageSource = { kind: "github-organization-issue-field", field: action.issueStageField.trim(), reconcileSeconds: workflow.stageSource?.reconcileSeconds ?? 300 };
-      }
-      routing = routeFields(workflow);
-      const previous = workflowFields(current);
-      for (const [key, value] of Object.entries(workflowFields(workflow))) {
-        const old = previous[key as keyof typeof previous];
-        notes.push(`${key} = ${old}${value === old ? "" : ` → ${value || "（清除）"}`}`);
-      }
-      if (!isDeepStrictEqual(previous, workflowFields(workflow))) {
-        // Validate both maps again at the write boundary, including preserved host-side entries.
-        for (const key of ["issue", "pullRequest"] as const) {
-          const routes = workflow.routing[key];
-          if (routes !== undefined) workflow.routing[key] = routingMap(routes);
+      if (action.kind === "workflow_delete") {
+        title = "删除工作流 · " + action.repo;
+        const bound = repoChannels(snapshot, action.repo);
+        if (bound.length) {
+          if (snapshot.repos.get(action.repo)?.source !== "workflow+registry") reject("请先在注册表登记并启用该仓库，或 /channel unbind 解除所有绑定。");
+          registryRoot(action.repo);
+          const layer = channels();
+          for (const { channelId, alias, repo, role, approverGroup, triggerMode, dailyCutoffHourLocal, allowCrossRepoRead } of bound) {
+            replaceBinding(layer, snapshot, channelId);
+            (layer.channelIds ??= {})[alias] = channelId;
+            (layer.repoChannels ??= {})[channelId] = { repo, alias, role, approverGroup, triggerMode, dailyCutoffHourLocal, allowCrossRepoRead };
+          }
+          files.set(channelPath, serialize(layer));
+          notes.push("保留频道及审批组，退回无工作流仓库。");
         }
-        workflowFile(path, workflow);
+        files.set(path, null);
+      } else {
+        const workflow: WorkflowV2 = JSON.parse(original);
+        validateFields(action.approverGroup, action.baseBranch);
+        if (action.baseBranch !== undefined) workflow.baseBranch = action.baseBranch;
+        if (action.approverGroup !== undefined) workflow.approval.approverGroup = action.approverGroup;
+        if (action.defaultRoute !== undefined) workflow.routing.defaultRoute = action.defaultRoute;
+        if (action.githubApp !== undefined && action.githubApp !== workflow.serviceIdentity.githubApp) workflow.serviceIdentity = await checkApp(action.repo, action.githubApp);
+        if (action.issueRouting !== undefined) workflow.routing.issue = action.issueRouting;
+        if (action.pullRequestRouting !== undefined) workflow.routing.pullRequest = action.pullRequestRouting;
+        if (action.issueStageField !== undefined) {
+          if (!action.issueStageField.trim()) delete workflow.stageSource;
+          else workflow.stageSource = { kind: "github-organization-issue-field", field: action.issueStageField.trim(), reconcileSeconds: workflow.stageSource?.reconcileSeconds ?? 300 };
+        }
+        if (action.stageReconcileSeconds !== undefined && action.issueStageField?.trim() !== "") {
+          if (!workflow.stageSource) reject("请先在事件路由中设置阶段字段。");
+          workflow.stageSource.reconcileSeconds = action.stageReconcileSeconds;
+        }
+        basic = basicFields(workflow);
+        routing = routeFields(workflow);
+        const previous = workflowFields(current);
+        for (const [key, value] of Object.entries(workflowFields(workflow))) {
+          const old = previous[key as keyof typeof previous];
+          notes.push(`${key} = ${old}${value === old ? "" : ` → ${value || "（清除）"}`}`);
+        }
+        if (!isDeepStrictEqual(previous, workflowFields(workflow))) {
+          // Validate both maps again at the write boundary, including preserved host-side entries.
+          for (const key of ["issue", "pullRequest"] as const) {
+            const routes = workflow.routing[key];
+            if (routes !== undefined) workflow.routing[key] = routingMap(routes);
+          }
+          workflowFile(path, workflow);
+        }
       }
     } else {
       const { id } = action;
@@ -372,58 +485,16 @@ export class ConfigAdmin {
       const registry = parseRegistryText(capture(registryPath) ?? '{"repos":{}}');
       const entry = registry.repos[id];
       title = `注册表 ${id}`;
-      if (action.kind === "repo_onboard") {
-        if (!isOnboardRegistryId(id)) reject("请选择安全的仓库短名。");
-        validateFields(action.approverGroup, action.baseBranch);
-        const rawPath = action.path ?? entry?.path;
-        if (!rawPath) reject("注册表中没有此 ID，请提供受信仓库绝对路径。");
-        assertPathNotSensitive(rawPath, policy.knownSecrets());
-        if (!isRegistryPath(rawPath)) reject("请指定受信根目录内的绝对路径。");
-        let repoRoot: string;
-        try { repoRoot = trustedPath(rawPath, snapshot.trustedRoots, "repoRoot"); }
-        catch { return reject("路径必须位于 trustedRoots 内且可用。"); }
-        assertPathNotSensitive(repoRoot, policy.knownSecrets());
-        const repo = readRepositoryIdentity(repoRoot);
-        if (!repo) reject("路径必须是带 GitHub origin 的 Git 仓库根目录。");
-        if (snapshot.repos.get(repo)?.channelId) reject("仓库已有工作流，请使用 /repo config。");
-        if (entry) {
-          let registeredRoot: string | undefined;
-          try { registeredRoot = realpathSync.native(entry.path); } catch { /* Unresolvable entries still reserve their ID. */ }
-          if (registeredRoot !== repoRoot) reject("注册表 ID 已被其他目录占用。");
-        }
-        const app = action.githubApp ?? [...snapshot.github].find(([, app]) => app.ghProfile === "local-agent")?.[0]
-          ?? (snapshot.github.size === 1 ? snapshot.github.keys().next().value : undefined);
-        if (!app || !snapshot.github.has(app)) reject("请选择已登记的 github_app。");
-        const path = join(workflows, `${id}.json`);
-        if (capture(path) !== undefined) reject("工作流文件已存在。");
-        const primary = action.primaryChannelId;
-        const layer = channels();
-        if (snapshot.channels.has(primary)) reject("主频道已绑定，请先解除原绑定。");
-        if (store.listUnsettledWorks().some(w => w.channelId === primary)) reject("频道有未结租约。");
-        const alias = replaceBinding(layer, snapshot, primary);
-        (layer.repoChannels ??= {})[primary] = { repo, alias, role: "primary" };
-        files.set(channelPath, serialize(layer));
-        registry.repos[id] = { path: repoRoot };
-        targetRepo = repo;
-        const check = await this.deps.githubAppCheck?.(repo, app, AbortSignal.timeout(15_000)).catch(() => undefined);
-        if (!check?.ok) reject("GitHub App 安装或权限检查失败，请核对安装状态和读取权限。");
-        if (store.listUnsettledWorks().some(w => w.channelId === primary) || readRepositoryIdentity(repoRoot) !== repo) reject(stale);
-        const workflow = workflowFile(path, { version: 2, repository: repo, repoRoot, baseBranch: action.baseBranch ?? "main",
-          discordChannels: [{ alias, role: "primary" }], approval: { approverGroup: action.approverGroup, discord: true, github: true },
-          serviceIdentity: { actorId: check.actorId ?? app, githubApp: app }, routing: { defaultRoute: action.defaultRoute ?? "notice" } });
-        notes.push(`接入 ${repo}，注册表 → 启用`, ...Object.entries(workflowFields(workflow)).map(([key, value]) => `${key} → ${value}`));
+      if (!entry) reject("注册表中没有此 ID。");
+      targetRepo = registryTarget(snapshot, store, id, action.kind === "repo_remove" || !action.enabled);
+      const old = entry.bot === false ? "停用" : "启用";
+      if (action.kind === "repo_toggle") {
+        if (typeof action.enabled !== "boolean") reject("请选择启用或停用。");
+        registry.repos[id] = action.enabled ? { path: entry.path } : { path: entry.path, bot: false };
+        notes.push(targetRepo + " 注册表 " + old + " → " + (action.enabled ? "启用" : "停用"));
       } else {
-        if (!entry) reject("注册表中没有此 ID。");
-        targetRepo = registryTarget(snapshot, store, id, action.kind === "repo_remove");
-        const old = entry.bot === false ? "停用" : "启用";
-        if (action.kind === "repo_toggle") {
-          if (typeof action.enabled !== "boolean") reject("请选择启用或停用。");
-          registry.repos[id] = action.enabled ? { path: entry.path } : { path: entry.path, bot: false };
-          notes.push(`${targetRepo} 注册表 ${old} → ${action.enabled ? "启用" : "停用"}。此开关不改变工作流。`);
-        } else {
-          delete registry.repos[id];
-          notes.push(`${targetRepo} 注册表 ${old} → 移除`);
-        }
+        delete registry.repos[id];
+        notes.push(targetRepo + " 注册表 " + old + " → 移除");
       }
       files.set(registryPath, serialize(registry));
     }
@@ -435,6 +506,7 @@ export class ConfigAdmin {
       || [...baseline.workflowFiles.keys()].some(repo => baseline.repos.get(repo)?.configRevision !== snapshot.repos.get(repo)?.configRevision)) {
       reject("磁盘工作流或频道已变化，请先执行 /reload 再重试。");
     }
+    if ("repo" in action && !isDeepStrictEqual(baseline.repos.get(action.repo), snapshot.repos.get(action.repo))) reject(stale);
     const next = policy.preview(files);
     const affected = new Set<string>();
     for (const id of new Set([...snapshot.channels.keys(), ...next.channels.keys()])) {
@@ -457,7 +529,7 @@ export class ConfigAdmin {
     const changed = files.size > 0 && [...files].some(([path, text]) => before.get(path) !== text);
     const view = { title, detail, changed };
     const fingerprint = createHash("sha256").update(JSON.stringify([[...files], [...before], view])).digest("hex");
-    return { view, routing, fingerprint, files, before, leasesCurrent: () => isDeepStrictEqual(leases, affectedLeases()) };
+    return { view, basic, routing, fingerprint, files, before, leasesCurrent: () => isDeepStrictEqual(leases, affectedLeases()) };
   }
 
   async confirm(id: string, actor: ConfigActor) {
@@ -478,7 +550,8 @@ export class ConfigAdmin {
       try {
         for (const [path, text] of files) {
           mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-          writeConfigAtomic(path, text);
+          if (text === null) unlinkSync(path);
+          else writeConfigAtomic(path, text);
           written.push(path);
         }
         if (!(await policy.reload("managed")).ok) reject("重载失败。");

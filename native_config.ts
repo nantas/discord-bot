@@ -77,8 +77,8 @@ export type ChannelsOverride = {
   version: 1;
   channelIds?: Record<string, string>;
   opsChannels?: InstanceInput["discord"]["opsChannels"];
-  repoChannels?: Record<string, WorkflowChannel & { repo: string }>;
-  channelOverrides?: Record<string, RepoChannelOptions>;
+  repoChannels?: Record<string, WorkflowChannel & { repo: string; approverGroup?: string }>;
+  channelOverrides?: Record<string, RepoChannelOptions & { approverGroup?: string }>;
   unboundChannelIds?: string[];
 };
 
@@ -114,7 +114,7 @@ export type WorkflowV2 = {
   repoRoot: string;
   baseBranch?: string;
   /** Primary alias, also populated when the file specifies discordChannels. */
-  discordChannel: string;
+  discordChannel?: string;
   discordChannels?: WorkflowChannel[];
   approval: { approverGroup: string; discord: true; github: true };
   serviceIdentity: ServiceIdentity;
@@ -311,10 +311,12 @@ function readPrivateInstance(path: string) {
   }
 }
 
-function readLayerFile(path: string, location: string, candidates?: ReadonlyMap<string, string>) {
+function readLayerFile(path: string, location: string, candidates?: ReadonlyMap<string, string | null>) {
   const canonical = candidates?.has(path) ? path : realPath(path, location, false);
   try {
-    return { canonical, text: candidates?.get(canonical) ?? readFileSync(canonical, "utf8") };
+    const candidate = candidates?.get(canonical);
+    if (candidate === null) invalid(location, "文件已删除");
+    return { canonical, text: candidate ?? readFileSync(canonical, "utf8") };
   } catch {
     return invalid(location, "无法读取配置文件");
   }
@@ -392,13 +394,13 @@ export function parseWorkflowConfigV2(text: string, location = "仓库配置"): 
   if (schema.$schema !== draft) invalid("workflow.v2", "使用了不支持的 Schema 方言");
   const parsed = readJson(text, location);
   validate(parsed, schema, schema, location);
-  const workflow = parsed as Omit<WorkflowV2, "discordChannel"> & { discordChannel?: string };
-  if ((workflow.discordChannel === undefined) === (workflow.discordChannels === undefined)) {
-    invalid(location, "必须且只能配置 discordChannel 或 discordChannels");
+  const workflow = parsed as WorkflowV2;
+  if (workflow.discordChannel !== undefined && workflow.discordChannels !== undefined) {
+    invalid(location, "不能同时配置 discordChannel 和 discordChannels");
   }
-  const discordChannels: WorkflowChannel[] = workflow.discordChannels ?? [{ alias: workflow.discordChannel!, role: "primary" }];
+  const discordChannels: WorkflowChannel[] = workflow.discordChannels ?? (workflow.discordChannel ? [{ alias: workflow.discordChannel, role: "primary" }] : []);
   const primary = discordChannels.filter(channel => channel.role === "primary");
-  if (primary.length !== 1) invalid(`${location}.discordChannels`, "必须恰好声明一个 primary 频道");
+  if (primary.length > 1) invalid(`${location}.discordChannels`, "至多声明一个 primary 频道");
   if (new Set(discordChannels.map(channel => channel.alias)).size !== discordChannels.length) {
     invalid(`${location}.discordChannels`, "包含重复的 Discord 频道别名");
   }
@@ -408,7 +410,7 @@ export function parseWorkflowConfigV2(text: string, location = "仓库配置"): 
   if (workflow.baseBranch !== undefined && !isGitBranchName(workflow.baseBranch)) {
     invalid(`${location}.baseBranch`, "必须是合法的 Git 短分支名");
   }
-  return { ...workflow, repository, discordChannels, discordChannel: primary[0]!.alias,
+  return { ...workflow, repository, discordChannels, discordChannel: primary[0]?.alias,
     configRevision: createHash("sha256").update(text).digest("hex") };
 }
 
@@ -538,13 +540,10 @@ function loadControlPlane(explicit: string | undefined, instanceDir: string, bui
   return { canonical: base.canonical, global: finalizeControlPlane(checkedControlPlane(merged)) };
 }
 
-type WorkflowLayer = "builtin" | "instance" | "explicit";
-type WorkflowSource = { path: string; location: string; layer: WorkflowLayer };
+type WorkflowSource = { path: string; location: string };
 
-// Built-in and instance-local workflow layers are declared by directory convention: sorted *.json
-// files under <config>/workflows. A missing directory simply contributes no workflow.
-function workflowLayerFiles(directory: string, layer: Exclude<WorkflowLayer, "explicit">): WorkflowSource[] {
-  const label = layer === "builtin" ? "内置仓库配置" : "实例仓库配置";
+function workflowLayerFiles(directory: string): WorkflowSource[] {
+  const label = "实例仓库配置";
   const stat = (() => {
     try {
       return statSync(directory, { throwIfNoEntry: false });
@@ -564,7 +563,7 @@ function workflowLayerFiles(directory: string, layer: Exclude<WorkflowLayer, "ex
   } catch {
     return invalid(label, "无法读取目录");
   }
-  return names.map((name, index) => ({ path: join(directory, name), location: `${label}[${index}]`, layer }));
+  return names.map((name, index) => ({ path: join(directory, name), location: `${label}[${index}]` }));
 }
 
 // Diagnostics must never make an explicit configuration depend on an unused directory.
@@ -589,13 +588,13 @@ export function nativeConfigReader(path: string, options: { builtinConfigDir?: s
   const host = parseLayer<InstanceInput>(readPrivateInstance(path), "instance", "私有实例");
   const instanceDir = instanceDirectory(path);
   const builtinConfigDir = resolve(options.builtinConfigDir ?? fileURLToPath(new URL("./config", import.meta.url)));
-  return (files: ReadonlyMap<string, string> = new Map()) =>
+  return (files: ReadonlyMap<string, string | null> = new Map()) =>
     assembleConfig(structuredClone(host), instanceDir, builtinConfigDir, files);
 }
 
-function assembleConfig(parsed: InstanceInput, instanceDir: string, builtinConfigDir: string, candidates: ReadonlyMap<string, string>) {
+function assembleConfig(parsed: InstanceInput, instanceDir: string, builtinConfigDir: string, candidates: ReadonlyMap<string, string | null>) {
   const overridePath = join(instanceDir, "channels.override.json");
-  const overrideText = candidates.get(overridePath) ?? readOptionalLayerFile(overridePath, "频道覆盖配置");
+  const overrideText = candidates.has(overridePath) ? candidates.get(overridePath) ?? undefined : readOptionalLayerFile(overridePath, "频道覆盖配置");
   const override: ChannelsOverride = overrideText === undefined ? { version: 1 } : parseChannelsOverride(overrideText);
   const ids = new Map(Object.entries(parsed.discord.channelIds));
   for (const [alias, id] of Object.entries(override.channelIds ?? {})) {
@@ -666,32 +665,29 @@ function assembleConfig(parsed: InstanceInput, instanceDir: string, builtinConfi
   const localDir = join(instanceDir, "workflows");
   const workflowDiscoveryMode: "directory" | "explicit" = parsed.workflowConfigs === undefined ? "directory" : "explicit";
   const sources: WorkflowSource[] = parsed.workflowConfigs === undefined
-    ? [...workflowLayerFiles(join(builtinConfigDir, "workflows"), "builtin"), ...workflowLayerFiles(localDir, "instance")]
-    : parsed.workflowConfigs.map((file, index) => ({ path: file, location: `仓库配置[${index}]`, layer: "explicit" }));
+    ? workflowLayerFiles(localDir).filter(source => candidates.get(source.path) !== null)
+    : parsed.workflowConfigs.map((file, index) => ({ path: file, location: `仓库配置[${index}]` }));
   if (workflowDiscoveryMode === "directory") {
-    for (const path of candidates.keys()) {
+    for (const [path, text] of candidates) {
+      if (text === null) continue;
       if (dirname(path) === localDir && path.endsWith(".json") && !sources.some(source => source.path === path)) {
-        sources.push({ path, layer: "instance", location: "实例仓库配置" });
+        sources.push({ path, location: "实例仓库配置" });
       }
     }
   }
   const files = new Set([controlPlane.canonical]);
-  const loaded: { file: string; location: string; layer: WorkflowLayer; workflow: AnyWorkflow & { configRevision: string } }[] = [];
+  const loaded: { file: string; location: string; workflow: AnyWorkflow & { configRevision: string } }[] = [];
   for (const source of sources) {
     const { canonical, text } = readLayerFile(source.path, source.location, candidates);
     if (files.has(canonical)) invalid(source.location, "重复载入配置文件");
     files.add(canonical);
-    loaded.push({ file: canonical, location: source.location, layer: source.layer,
+    loaded.push({ file: canonical, location: source.location,
       workflow: isWorkflowConfigV2(text) ? parseWorkflowConfigV2(text, source.location) : parseWorkflowConfig(text, source.location) });
   }
-  // An instance-local file for the same repository overrides the built-in file. Duplicates inside
-  // one layer, or between explicit paths, still fail as conflicting repository configurations.
   const effective = new Map<string, (typeof loaded)[number]>();
   for (const item of loaded) {
-    const existing = effective.get(item.workflow.repository);
-    if (!existing) effective.set(item.workflow.repository, item);
-    else if (existing.layer === "builtin" && item.layer === "instance") effective.set(item.workflow.repository, item);
-    else invalid(item.location, "重复配置仓库");
+    if (effective.has(item.workflow.repository)) invalid(item.location, "重复配置仓库");
+    effective.set(item.workflow.repository, item);
   }
   const workflows = new Map<string, Workflow & { configRevision: string }>();
   const v2Workflows = new Map<string, WorkflowV2 & { configRevision: string }>();
@@ -699,8 +695,8 @@ function assembleConfig(parsed: InstanceInput, instanceDir: string, builtinConfi
     const { repository } = workflow;
     const { approverGroup } = workflow.approval;
     if (!Object.hasOwn(instance.approverGroups, approverGroup)) invalid(location, "引用了未登记的审批组");
-    const channels: WorkflowChannel[] = (workflow.version === 2 ? workflow.discordChannels : undefined)
-      ?? [{ alias: workflow.discordChannel, role: "primary" }];
+    const channels: WorkflowChannel[] = workflow.version === 2 ? workflow.discordChannels ?? []
+      : [{ alias: workflow.discordChannel, role: "primary" }];
     for (const channel of channels) {
       const channelId = channelIdFor(channel.alias, location);
       if (!unbound.has(channelId)) bindRepo(channelId, repository, approverGroup, channel);
@@ -730,27 +726,37 @@ function assembleConfig(parsed: InstanceInput, instanceDir: string, builtinConfi
   for (const [id, channel] of Object.entries(override.repoChannels ?? {})) {
     const repo = channel.repo.toLowerCase();
     const workflow = effective.get(repo)?.workflow;
-    if (!workflow || channelIdFor(channel.alias, "频道覆盖配置") !== id) invalid("频道覆盖配置", "仓库工作流或频道 ID 不匹配");
-    bindRepo(id, repo, workflow.approval.approverGroup, channel);
+    if (channelIdFor(channel.alias, "频道覆盖配置") !== id) invalid("频道覆盖配置", "频道 ID 不匹配");
+    const group = channel.approverGroup ?? workflow?.approval.approverGroup;
+    if (!group || !Object.hasOwn(instance.approverGroups, group)) invalid("频道覆盖配置", "必须指定已登记的 approverGroup");
+    bindRepo(id, repo, group, channel);
   }
   for (const [id, options] of Object.entries(override.channelOverrides ?? {})) {
     const binding = channelBindings.get(id);
     if (!binding) invalid("频道覆盖配置", "引用了未绑定的频道");
+    if (options.approverGroup !== undefined && (binding.kind !== "repo" || !Object.hasOwn(instance.approverGroups, options.approverGroup))) {
+      invalid("频道覆盖配置", "仅仓库频道可指定已登记的 approverGroup");
+    }
     const { allowCrossRepoRead, ...common } = options;
     Object.assign(binding, common);
     if (binding.kind === "repo" && allowCrossRepoRead !== undefined) binding.allowCrossRepoRead = allowCrossRepoRead;
   }
   const workflowFiles = new Map<string, string>();
-  for (const [repo, { file, location }] of effective) {
+  const primaries = new Set<string>();
+  for (const binding of channelBindings.values()) {
+    if (binding.kind !== "repo" || binding.role !== "primary") continue;
+    if (primaries.has(binding.repo)) invalid("频道覆盖配置", "每仓至多保留一个 primary 频道");
+    primaries.add(binding.repo);
+  }
+  for (const [repo, { file }] of effective) {
     const channels = [...channelBindings.values()].filter((c): c is Extract<ChannelBindingPolicy, { kind: "repo" }> => c.kind === "repo" && c.repo === repo);
-    const primary = channels.filter(c => c.role === "primary");
-    if (primary.length !== 1) invalid(location, "必须恰好保留一个 primary 频道");
+    const primary = channels.find(c => c.role === "primary");
     const workflow = v2Workflows.get(repo) ?? workflows.get(repo)!;
-    workflow.discordChannel = primary[0].alias;
-    if (workflow.version === 2 && overrideText !== undefined) {
-      workflow.discordChannels = channels.map(({ alias, role, triggerMode, dailyCutoffHourLocal, allowCrossRepoRead }) =>
-        ({ alias, role, triggerMode, dailyCutoffHourLocal, allowCrossRepoRead }));
-    }
+    if (workflow.version === 2) {
+      workflow.discordChannel = primary?.alias;
+      workflow.discordChannels = channels.length ? channels.map(({ alias, role, triggerMode, dailyCutoffHourLocal, allowCrossRepoRead }) =>
+        ({ alias, role, triggerMode, dailyCutoffHourLocal, allowCrossRepoRead })) : undefined;
+    } else workflow.discordChannel = primary?.alias ?? "";
     workflowFiles.set(repo, file);
   }
   instance.workflowConfigs = loaded.map((item) => item.file);

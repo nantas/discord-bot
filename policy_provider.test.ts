@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { inspect } from "node:util";
 import { join } from "node:path";
@@ -65,7 +65,7 @@ function fixture(context: TestContext) {
   };
   mkdirSync(join(builtinConfigDir, "workflows"), { recursive: true });
   writeJson(join(builtinConfigDir, "control-plane.json"), controlPlane);
-  writeJson(join(builtinConfigDir, "workflows", "alpha.json"), workflow("owner/alpha", alphaRoot, "project"));
+  writeJson(join(instanceDir, "workflows", "alpha.json"), workflow("owner/alpha", alphaRoot, "project"));
   writeJson(instancePath, instance, 0o600);
   const env = { ...fakeSecrets };
   const options = { instancePath, registryPath, builtinConfigDir, env };
@@ -105,8 +105,8 @@ test("the first snapshot aggregates workflows, channels, approvers, services and
 
 function multiChannelFixture(context: TestContext) {
   const f = fixture(context);
-  const alphaFile = join(f.builtinConfigDir, "workflows", "alpha.json");
-  const betaFile = join(f.builtinConfigDir, "workflows", "beta.json");
+  const alphaFile = join(f.instanceDir, "workflows", "alpha.json");
+  const betaFile = join(f.instanceDir, "workflows", "beta.json");
   const instance = { ...f.instance,
     approverGroups: { ...f.instance.approverGroups, operators: { discordUserIds: [opsUser], githubUserIds: ["8"] } },
     discord: { ...f.instance.discord, channelIds: { ...f.instance.discord.channelIds, topic: topicChannel,
@@ -179,7 +179,7 @@ test("reload publishes discovery diagnostics atomically with the effective workf
   const result = await provider.reload();
   assert.ok(result.ok);
   assert.equal(result.policy.workflowDiscoveryMode, "explicit");
-  assert.deepEqual(result.policy.ignoredInstanceWorkflowFiles, ["ignored.json"]);
+  assert.deepEqual(result.policy.ignoredInstanceWorkflowFiles, ["alpha.json", "ignored.json"]);
   assert.ok(Object.isFrozen(result.policy.ignoredInstanceWorkflowFiles));
   assert.deepEqual([...result.policy.repos.keys()], ["owner/beta"]);
   f.writeJson(f.instancePath, f.instance);
@@ -192,14 +192,13 @@ test("invalid channel ownership and primary cardinality reject creation and keep
   const provider = await PolicyProvider.create(f.options);
   const before = provider.current();
   const conflict = /Discord 频道 ID 或别名存在重复绑定/;
-  const primary = /恰好声明一个 primary/;
+  const primary = /至多声明一个 primary/;
   const cases = [
     [f.betaFile, f.beta, { ...f.beta, discordChannel: "project" }, conflict],
     [f.betaFile, f.beta, { ...f.beta, discordChannel: "alternate" }, conflict],
     [f.betaFile, f.beta, { ...f.beta, discordChannel: "ops" }, conflict],
     [f.instancePath, f.instance, { ...f.instance, discord: { ...f.instance.discord,
       opsChannels: { alternate: { operatorGroup: "operators" } } } }, conflict],
-    [f.alphaFile, f.alpha, { ...f.alpha, discordChannels: [{ alias: "project", role: "topic" }] }, primary],
     [f.alphaFile, f.alpha, { ...f.alpha, discordChannels: [{ alias: "project", role: "primary" }, { alias: "topic", role: "primary" }] }, primary],
   ] as const;
   for (const [path, valid, invalid, expected] of cases) {
@@ -212,7 +211,9 @@ test("invalid channel ownership and primary cardinality reject creation and keep
     assert.equal(provider.current(), before);
     f.writeJson(path, valid);
   }
+  f.writeJson(f.alphaFile, { ...f.alpha, discordChannels: [{ alias: "project", role: "topic" }] });
   assert.equal((await provider.reload()).ok, true);
+  assert.equal(provider.current().repos.get("owner/alpha")?.channelId, null);
 });
 
 test("secrets never leak into serialized snapshots or inspection output", async context => {
@@ -325,7 +326,41 @@ test("managed binding reload changes primary and atomically retains the last val
   assert.deepEqual(current.ignoredInstanceWorkflowFiles, []);
   assert.equal(provider.resolvePrimaryChannelForRepo("owner/alpha")?.channelId, topicChannel);
   assert.equal(provider.resolveChannelBinding(projectChannel), undefined);
-  f.writeJson(path, { version: 1, unboundChannelIds: [projectChannel] });
+  f.writeJson(path, { version: 1, repoChannels: { [otherChannel]: { repo: "owner/alpha", alias: "other", role: "primary" } } });
   assert.equal((await provider.reload()).ok, false);
   assert.equal(provider.current(), current);
+  f.writeJson(path, { version: 1, unboundChannelIds: [projectChannel] });
+  assert.ok((await provider.reload()).ok);
+  assert.equal(provider.current().repos.get("owner/alpha")?.channelId, null);
+  assert.equal(provider.current().workflows[0].discordChannel, undefined);
+});
+
+test("workflowless registry bindings enforce trust, registered groups and per-channel read/write boundaries", async context => {
+  const f = fixture(context);
+  const provider = await PolicyProvider.create(f.options);
+  const path = join(f.instanceDir, "channels.override.json");
+  const channel = { repo: "local", alias: "other", role: "topic", approverGroup: "observers" };
+  const layer = { version: 1, repoChannels: { [otherChannel]: channel } };
+  f.writeJson(path, layer);
+  const before = provider.current();
+  for (const repos of [{}, { local: { path: f.betaRoot, bot: false } }, { local: { path: f.instanceDir } }]) {
+    f.writeJson(f.registryPath, { repos });
+    assert.equal((await provider.reload()).ok, false);
+    assert.equal(provider.current(), before);
+  }
+  f.writeJson(f.registryPath, { repos: { local: { path: f.betaRoot } } });
+  for (const approverGroup of [undefined, "unknown"]) {
+    f.writeJson(path, { ...layer, repoChannels: { [otherChannel]: { ...channel, approverGroup } } });
+    assert.equal((await provider.reload()).ok, false);
+  }
+  f.writeJson(path, { ...layer, channelOverrides: { [projectChannel]: { approverGroup: "observers" } } });
+  assert.ok((await provider.reload()).ok);
+  assert.equal(provider.current().repos.get("local")?.channelId, null);
+  assert.equal(provider.canWriteRepoInChannel("999", otherChannel, "local"), true);
+  assert.equal(provider.canReadRepoInChannel("999", otherChannel, "owner/alpha"), true);
+  assert.equal(provider.canWriteRepoInChannel("999", otherChannel, "owner/alpha"), false);
+  const file = provider.current().workflowFiles.get("owner/alpha")!;
+  const staged = provider.preview(new Map([[file, null], [realpathSync(path), JSON.stringify(layer)]]));
+  assert.equal(staged.workflows.length, 0);
+  assert.equal(provider.current().workflows.length, 1);
 });

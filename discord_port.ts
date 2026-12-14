@@ -4,7 +4,7 @@ import { assertValidModal, assertValidV2Message, decodeCustomId, interactionV2Op
 import { discordPresentationPort } from "./human_gate.ts";
 import { assertDiscordNonce, splitDiscordReply } from "./discord_reply.ts";
 import { channelBindingTenant, type ControlDiscordPort, type ControlPlane, type ReloadNotice } from "./control_plane.ts";
-import type { RoutingFields } from "./config_admin.ts";
+import type { BasicWorkflowFields, RoutingFields } from "./config_admin.ts";
 import type { PolicyProvider } from "./policy_provider.ts";
 
 const sub = (name: string, description: string, options: object[] = []) => ({ type: Option.Subcommand, name, description, options });
@@ -15,22 +15,27 @@ const channel = { type: Option.Channel, name: "channel", description: "目标文
 const trigger = choice("trigger_mode", "触发方式", ["all_authorized", "mention_only"]);
 const cutoff = { type: Option.Integer, name: "cutoff_hour", description: "本地切桶小时", min_value: 0, max_value: 23 };
 const cross = { type: Option.Boolean, name: "cross_repo_read", description: "允许跨仓只读" };
-const repo = textOption("repo", "工作流仓库", true, true);
+const repo = textOption("repo", "仓库名称或注册表 ID", true, true);
 const id = textOption("id", "注册表 ID", true, true);
-const group = textOption("approver_group", "审批组", true, true);
+const group = textOption("approver_group", "审批组", false, true);
+const app = textOption("github_app", "已登记的 GitHub App", false, true);
 const branch = textOption("base_branch", "基准分支");
 const route = choice("default_route", "默认事件路由", ["notice", "agent"]);
 export const slashCommands = [
   { name: "channel", description: "查看或管理频道绑定", options: [
     sub("list", "查看生效的频道绑定"),
-    sub("bind-repo", "绑定仓库主频道或话题频道", [channel, repo, choice("role", "频道角色", ["primary", "topic"], true), trigger, cutoff, cross]),
+    sub("bind-repo", "绑定仓库主频道或话题频道", [channel, repo, choice("role", "频道角色", ["primary", "topic"]), group, trigger, cutoff, cross]),
     sub("bind-ops", "绑定全局只读运维频道", [channel, textOption("operator_group", "运维组", true, true), trigger, cutoff]),
-    sub("update", "更新频道选项", [channel, trigger, cutoff, cross]), sub("unbind", "解除频道绑定", [channel]),
+    sub("update", "更新频道选项", [channel, group, trigger, cutoff, cross]), sub("unbind", "解除频道绑定", [channel]),
   ] },
-  { name: "repo", description: "查看仓库、接入或调整工作流", options: [
-    sub("list", "查看仓库和工作流", [choice("scope", "范围", ["all", "workflow", "registry"])]),
-    sub("onboard", "接入 GitHub 仓库", [id, { ...channel, name: "primary_channel" }, group, textOption("path", "受信仓库绝对路径（id 已在注册表时可省略）", false), branch, textOption("github_app", "已登记的 GitHub App", false, true), route]),
-    sub("config", "查看或修改 v2 工作流", [repo, branch, { ...group, required: false }, route, textOption("issue_stage_field", "Issue 阶段字段")]),
+  { name: "workflow", description: "查看或管理仓库工作流", options: [
+    sub("show", "查看工作流与关联频道", [{ ...repo, required: false }]),
+    sub("create", "为已登记仓库创建工作流", [repo, group, branch, app, route]),
+    sub("edit", "编辑实例工作流", [{ ...repo, required: false }, branch, group, app, route, textOption("issue_stage_field", "Issue 阶段字段")]),
+    sub("delete", "删除实例工作流并保留频道", [repo]),
+  ] },
+  { name: "repo", description: "查看仓库或管理注册表", options: [
+    sub("list", "查看仓库、频道与工作流", [choice("scope", "范围", ["all", "workflow", "bound", "registry"])]),
     sub("toggle", "启停注册表发现", [id, { type: Option.Boolean, name: "enabled", description: "启用发现", required: true }]),
     sub("remove", "移除注册表条目", [id]),
   ] },
@@ -119,12 +124,13 @@ export function createDiscordPort(client: Pick<Client, "rest" | "user">, shutdow
 const changedBindingNotice = "频道绑定或操作权限已变更。";
 export type ControlInteraction = { userId: string; channelId: string; parentChannelId?: string; stillCurrent: () => boolean } & (
   | { kind: "slash"; name: string; args: string }
-  | { kind: "slash_subcommand"; name: "channel" | "repo"; subcommand: string; options: Record<string, string | number | boolean> }
+  | { kind: "slash_subcommand"; name: "channel" | "repo" | "workflow"; subcommand: string; options: Record<string, string | number | boolean> }
+  | { kind: "basic_submit"; customId: string; fields: BasicWorkflowFields }
   | { kind: "config_submit"; customId: string; fields: RoutingFields }
   | { kind: "button"; customId: string; messageId: string; sourceEphemeral?: boolean }
   | { kind: "select"; customId: string; messageId: string; values: readonly string[] }
   | { kind: "submit"; customId: string; messageId?: string; values: readonly string[]; note: string });
-export type ConfigAutocomplete = { kind: "autocomplete"; name: "channel" | "repo"; subcommand: string; focusedName: string; focusedValue: string;
+export type ConfigAutocomplete = { kind: "autocomplete"; name: "channel" | "repo" | "workflow"; subcommand: string; focusedName: string; focusedValue: string;
   channelId: string; userId: string; stillCurrent: () => boolean };
 type DiscordInteraction = ChatInputCommandInteraction | ButtonInteraction | StringSelectMenuInteraction | ModalSubmitInteraction;
 
@@ -235,7 +241,7 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
     const route = async () => {
       if (interaction.isAutocomplete?.()) {
         const name = interaction.commandName;
-        if (interaction.user.bot || !stillCurrent() || (name !== "repo" && name !== "channel")) return;
+        if (interaction.user.bot || !stillCurrent() || (name !== "repo" && name !== "channel" && name !== "workflow")) return;
         const focused = interaction.options.getFocused(true);
         const choices = deps.controlPlane.autocomplete?.({ kind: "autocomplete", name, subcommand: interaction.options.getSubcommand(),
           focusedName: focused.name, focusedValue: String(focused.value), channelId, userId, stillCurrent });
@@ -256,7 +262,7 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
       if (interaction.isChatInputCommand()) {
         if (!names.has(interaction.commandName)) return;
         const name = interaction.commandName;
-        if (name === "channel" || name === "repo") {
+        if (name === "channel" || name === "repo" || name === "workflow") {
           const subcommand = interaction.options.data[0];
           if (subcommand?.type !== Option.Subcommand) return deny("请选择子命令。");
           const options: Record<string, string | number | boolean> = Object.create(null);
@@ -274,11 +280,15 @@ export function listenDiscord(client: Pick<Client, "on" | "user">, deps: { guild
         if (!/^(cpg|cpw|cpv|cpr|cpt|cfg):/.test(customId)) return;
         const action = decodeCustomId(customId);
         if (!action) return deny("此操作无效，请重新查询。");
-        if (interaction.isModalSubmit?.() && action.kind === "config" && action.op === "submit") {
+        if (interaction.isModalSubmit?.() && action.kind === "config" && action.op === "basic_submit") {
+          const value = (id: string) => interaction.fields.getTextInputValue(id);
+          input = { ...actor, kind: "basic_submit", customId, fields: { baseBranch: value("base_branch"), approverGroup: value("approver_group"),
+            githubApp: value("github_app"), stageReconcileSeconds: value("stage_reconcile_seconds") } };
+        } else if (interaction.isModalSubmit?.() && action.kind === "config" && action.op === "submit") {
           const value = (id: string) => interaction.fields.getTextInputValue(id);
           input = { ...actor, kind: "config_submit", customId, fields: { defaultRoute: value("default_route"), issue: value("issue_routing"),
             pullRequest: value("pr_routing"), stageField: value("stage_field") } };
-        } else if (interaction.isButton() && action.kind !== "submit" && !(action.kind === "config" && action.op === "submit")) {
+        } else if (interaction.isButton() && action.kind !== "submit" && !(action.kind === "config" && (action.op === "submit" || action.op === "basic_submit"))) {
           input = { ...actor, kind: "button", customId, messageId: interaction.message.id,
             sourceEphemeral: interaction.message.flags?.has(MessageFlags.Ephemeral) };
         } else if (interaction.isStringSelectMenu() && action.kind === "view") {

@@ -392,7 +392,7 @@ test("bucket days count actual turns and search page tokens are bounded, expirin
 test("review: slash stage field validation sees the original input before whitespace normalization", async context => {
   const f = fixture(context);
   for (const field of ["Stage\n", "x".repeat(101)]) {
-    const plan = f.plane.planInteraction({ ...actor, stillCurrent: () => true, kind: "slash_subcommand", name: "repo", subcommand: "config",
+    const plan = f.plane.planInteraction({ ...actor, stillCurrent: () => true, kind: "slash_subcommand", name: "workflow", subcommand: "edit",
       options: { repo: repo.repository, issue_stage_field: field } });
     assert.match(cardResult(await execute(plan, "defer_reply")).previewText!, /issue_stage_field/);
   }
@@ -418,7 +418,7 @@ test("native config reads filter cross-group channels, registry and suggestions,
     assert.match(list.previewText!, /owner\/project/);
     assert.doesNotMatch(list.previewText!, /owner\/other|repo-b|<#901>/);
   }
-  const request = { ...by, kind: "autocomplete", name: "repo", subcommand: "config", focusedName: "approver_group", focusedValue: "" } as const;
+  const request = { ...by, kind: "autocomplete", name: "workflow", subcommand: "edit", focusedName: "approver_group", focusedValue: "" } as const;
   assert.deepEqual(f.plane.autocomplete(request), []);
   assert.deepEqual(f.plane.autocomplete({ ...request, ...actor }), [{ name: "ops", value: "ops" }]);
   assert.deepEqual(f.plane.autocomplete({ ...request, ...actor, stillCurrent: () => false }), []);
@@ -427,8 +427,8 @@ test("native config reads filter cross-group channels, registry and suggestions,
   assert.equal(f.reloads(), 0);
 });
 
-test("review: real policy slash onboarding proves omitted path, exact whitespace error and raw id rejection", async context => {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "onboard-slash-")));
+test("review: real policy slash workflow management validates raw ids and keeps channel bindings", async context => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "workflow-slash-")));
   context.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, "trusted", "a"), added = join(root, "trusted", "b");
   const workflows = join(root, "workflows");
@@ -450,7 +450,7 @@ test("review: real policy slash onboarding proves omitted path, exact whitespace
     magpie: { baseUrl: "http://127.0.0.1:3425/v1", model: "fake", secretRef: "env:TEST_MAGPIE" }, web: {},
     selfDeploy: { repoPath: repo, operatorGroup: "ops", launchAgentLabel: "fixture.bot", helperLabel: "fixture.helper" } });
   const policy = await PolicyProvider.create({ instancePath, registryPath, builtinConfigDir: join(root, "defaults"),
-    resolveSecret: () => "synthetic-onboard-slash-secret" });
+    resolveSecret: () => "synthetic-workflow-slash-secret" });
   const store = new ControlStore(join(root, "state"));
   context.after(() => store.close());
   const unexpected = (): never => { throw new Error("unexpected external call"); };
@@ -458,31 +458,61 @@ test("review: real policy slash onboarding proves omitted path, exact whitespace
     executor: new HerdrExecutor({ store, policy, stateDir: join(root, "state"), hcExec: unexpected }),
     memory: unexpected, discord: { send: unexpected, edit: unexpected }, health: unexpected, githubAppCheck: async () => ({ ok: true }) });
   const op = { userId: "11", channelId: "10", stillCurrent: () => true };
-  const run = async (options: Record<string, string>) => {
-    const plan = plane.planInteraction({ ...op, kind: "slash_subcommand", name: "repo", subcommand: "onboard", options });
-    assert.ok(plan?.mode === "defer_reply");
-    const result = await plan.run();
-    assert.ok(result.action === "reply" && result.message.kind === "v2");
-    return result.message.previewText!;
+  const slash = async (name: "workflow" | "channel" | "repo", subcommand: string, options: Record<string, string>, channelId = "10") =>
+    cardResult(await execute(plane.planInteraction({ ...op, channelId, kind: "slash_subcommand", name, subcommand, options }), "defer_reply"));
+  const button = (card: RenderedV2Message, operation: string) => {
+    const id = controls(card).buttons.find(b => b.custom_id.startsWith("cfg:" + operation + ":"))?.custom_id;
+    assert.ok(id);
+    return plane.planInteraction({ ...op, kind: "button", messageId: "999", customId: id, sourceEphemeral: true });
   };
+  const confirm = async (card: RenderedV2Message) => assert.match(cardResult(await execute(button(card, "confirm"), "defer_update"), "update").previewText!, /已应用/);
   writeFileSync(registryPath, JSON.stringify({ repos: { b: { path: added } } }));
   assert.ok((await policy.reload("managed")).ok);
-  // (a) omitting path succeeds with a real preview for the registered repo.
-  const ok = await run({ id: "b", primary_channel: "30", approver_group: "team" });
-  assert.match(ok, /配置预检.*接入 o\/b/s);
-  // (b) explicit whitespace-only path rejects on the same repo.
-  assert.match(await run({ id: "b", path: "   ", primary_channel: "30", approver_group: "team" }), /命令参数无效/);
-  // (c) raw id "b " is rejected and never previews o/b.
-  writeFileSync(registryPath, JSON.stringify({ repos: { b: { path: added }, "b ": { path: repo } } }));
-  assert.ok((await policy.reload("managed")).ok);
-  const raw = await run({ id: "b ", primary_channel: "31", approver_group: "team" });
-  assert.doesNotMatch(raw, /接入 o\/b/);
-  assert.doesNotMatch(raw, /接入 o\/a/);
-  assert.match(raw, /安全的仓库短名|参数无效|注册表中没有此 ID/);
-  assert.equal(existsSync(join(workflows, "b.json")), false);
+  const oldPath = process.env.PATH;
+  writeFileSync(join(root, "git"), '#!/bin/sh\ntouch "${0%/*}/unexpected-git"\nexit 1\n', { mode: 0o700 });
+  try {
+    process.env.PATH = `${root}:${oldPath}`;
+    for (const [name, subcommand, focusedName, expected] of [["workflow", "create", "repo", "o/b"], ["workflow", "show", "repo", "o/b"],
+      ["channel", "bind-repo", "repo", "o/b"], ["repo", "toggle", "id", "b"]] as const) {
+      assert.deepEqual(plane.autocomplete({ ...op, kind: "autocomplete", name, subcommand, focusedName, focusedValue: "" }), [{ name: expected, value: expected }]);
+    }
+  } finally { process.env.PATH = oldPath; }
+  assert.equal(existsSync(join(root, "unexpected-git")), false);
+  const args = { repo: "b", approver_group: "team", github_app: "exec" };
+  for (const invalid of ["   ", "b "]) {
+    const raw = await slash("workflow", "create", { ...args, repo: invalid });
+    assert.match(raw.previewText!, /命令参数无效/);
+    assert.doesNotMatch(raw.previewText!, /配置预检|o\/b|o\/a/);
+  }
+  assert.equal(existsSync(join(workflows, "o__b.json")), false);
+  assert.match((await slash("repo", "list", {})).previewText!, /仅注册表/);
+  await confirm(await slash("channel", "bind-repo", { repo: "b", channel: "30", approver_group: "team" }));
+  assert.match((await slash("repo", "list", { scope: "bound" })).previewText!, /仅频道（无工作流）/);
+  assert.match((await slash("workflow", "show", {}, "30")).previewText!, /无工作流/);
+  await confirm(await slash("workflow", "create", args));
+  assert.match((await slash("repo", "list", { scope: "workflow" })).previewText!, /有工作流/);
+  const show = () => slash("workflow", "show", { repo: "b" });
+  const view = await show();
+  assert.match(view.previewText!, /基础配置.*事件路由.*agent.*notice/s);
+  const basic = button(view, "basic");
+  assert.ok(basic?.mode === "modal");
+  assertValidModal(basic.modal);
+  const basicCard = cardResult(await execute(plane.planInteraction({ ...op, kind: "basic_submit", customId: basic.modal.custom_id,
+    fields: { baseBranch: "dev", approverGroup: "ops", githubApp: "review", stageReconcileSeconds: "" } }), "defer_reply"));
+  await confirm(basicCard);
+  assert.equal(policy.current().workflows[0].baseBranch, "dev");
+  const routing = button(await show(), "modal");
+  assert.ok(routing?.mode === "modal");
+  assertValidModal(routing.modal);
+  await confirm(cardResult(await execute(plane.planInteraction({ ...op, kind: "config_submit", customId: routing.modal.custom_id,
+    fields: { defaultRoute: "agent", stageField: "Stage", issue: "{}", pullRequest: "{}" } }), "defer_reply")));
+  assert.equal(policy.current().workflows[0].routing.defaultRoute, "agent");
+  await confirm(cardResult(await execute(button(await show(), "delete"), "defer_reply")));
+  assert.equal(policy.current().workflows.length, 0);
+  assert.equal(policy.resolveRepoForChannel("30")?.repository, "o/b");
 });
 
-test("review: onboard id autocomplete lists un-onboarded registry entries without paths", async context => {
+test("registry and workflow suggestions use only authorized metadata and never return paths", async context => {
   const f = fixture(context);
   f.state.repos.set(repoA.repository, repoA);
   f.state.repos.set(repoB.repository, repoB);
@@ -504,47 +534,36 @@ test("review: onboard id autocomplete lists un-onboarded registry entries withou
   } }));
   const ask = (name: "channel" | "repo", subcommand: string) => f.plane.autocomplete({ ...actor, stillCurrent: () => true, kind: "autocomplete",
     name, subcommand, focusedName: "id", focusedValue: "" });
-  const onboard = ask("repo", "onboard");
-  assert.deepEqual(onboard.map(v => v.value).sort(), ["disabled", "fresh"]);
-  assert.ok(!JSON.stringify(onboard).includes(dirname(f.registryPath)), "autocomplete must never expose paths");
+  const create = f.plane.autocomplete({ ...actor, stillCurrent: () => true, kind: "autocomplete", name: "workflow", subcommand: "create", focusedName: "repo", focusedValue: "" });
+  assert.deepEqual(create, []); // Active workflows and un-reloaded entries are excluded.
+  assert.ok(!JSON.stringify(create).includes(dirname(f.registryPath)), "autocomplete must never expose paths");
   // toggle and remove list all registry ids.
   for (const subcommand of ["toggle", "remove"]) {
     assert.deepEqual(ask("repo", subcommand).map(v => v.value).sort(), ["active-id", "canonical", "disabled", "fresh", "b ", "bad id", "settings-myrepo"].sort());
   }
   // Non-operators get nothing.
-  assert.deepEqual(f.plane.autocomplete({ ...repoAActor, stillCurrent: () => true, kind: "autocomplete", name: "repo",
-    subcommand: "onboard", focusedName: "id", focusedValue: "" }), []);
-  // A real onboardable repo: omitted path previews fine; whitespace-only path fails with the exact message.
-  const ok = await execute(f.plane.planInteraction({ ...actor, stillCurrent: () => true, kind: "slash_subcommand", name: "repo",
-    subcommand: "onboard", options: { id: "fresh", primary_channel: "905", approver_group: "ops" } }), "defer_reply");
-  assert.ok(ok.action === "reply" && ok.message.kind === "v2");
-  // The synthetic control-plane snapshot lacks instancePath, so the staged full preview cannot run here;
-  // the important assertions are that argument validation happens before staging and the exact messages surface.
-  assert.match(ok.message.previewText!, /配置预检|注册表中没有此 ID|无法验证受管配置/);
-  const bad = await execute(f.plane.planInteraction({ ...actor, stillCurrent: () => true, kind: "slash_subcommand", name: "repo",
-    subcommand: "onboard", options: { id: "fresh", path: "   ", primary_channel: "905", approver_group: "ops" } }), "defer_reply");
-  assert.ok(bad.action === "reply" && bad.message.kind === "v2");
-  assert.match(bad.message.previewText!, /命令参数无效/);
-  // Trailing-space id never aliases an onboardable id (fresh previews o/..., "b " must not onboard o/b).
-  const trailing = await execute(f.plane.planInteraction({ ...actor, stillCurrent: () => true, kind: "slash_subcommand", name: "repo",
-    subcommand: "onboard", options: { id: "fresh ", primary_channel: "905", approver_group: "ops" } }), "defer_reply");
-  assert.ok(trailing.action === "reply" && trailing.message.kind === "v2");
-  assert.doesNotMatch(trailing.message.previewText!, /配置预检/);
-  assert.doesNotMatch(trailing.message.previewText!, /接入 /);
-  assert.doesNotMatch(trailing.message.previewText!, /fresh/);
+  assert.deepEqual(f.plane.autocomplete({ ...repoAActor, stillCurrent: () => true, kind: "autocomplete", name: "workflow",
+    subcommand: "create", focusedName: "repo", focusedValue: "" }), []);
+  for (const invalid of ["fresh ", "   "]) {
+    const bad = await execute(f.plane.planInteraction({ ...actor, stillCurrent: () => true, kind: "slash_subcommand", name: "workflow",
+      subcommand: "create", options: { repo: invalid, approver_group: "ops" } }), "defer_reply");
+    assert.ok(bad.action === "reply" && bad.message.kind === "v2");
+    assert.match(bad.message.previewText!, /命令参数无效/);
+    assert.doesNotMatch(bad.message.previewText!, /配置预检|fresh/);
+  }
 });
 
-test("review: onboard autocomplete stays within Discord's deadline on a large registry", async context => {
+test("review: registry autocomplete stays within Discord's deadline on a large registry", async context => {
   const f = fixture(context);
   const repos = Object.fromEntries(Array.from({ length: 3500 }, (_, index) => [`repo${index}`, { path: join(dirname(f.registryPath), `missing-${index}`) }]));
   writeFileSync(f.registryPath, JSON.stringify({ repos }));
-  const ask = (focusedValue: string, subcommand: "onboard" | "toggle" | "remove") => f.plane.autocomplete({ ...actor, stillCurrent: () => true,
+  const ask = (focusedValue: string, subcommand: "toggle" | "remove") => f.plane.autocomplete({ ...actor, stillCurrent: () => true,
     kind: "autocomplete", name: "repo", subcommand, focusedName: "id", focusedValue });
   const start = performance.now();
-  const onboard = ask("repo3499", "onboard");
+  const choices = ask("repo3499", "toggle");
   const elapsed = performance.now() - start;
-  assert.deepEqual(onboard.map(v => v.value), ["repo3499"]);
-  assert.ok(elapsed < 3000, `onboard autocomplete took ${elapsed}ms`);
+  assert.deepEqual(choices.map(v => v.value), ["repo3499"]);
+  assert.ok(elapsed < 3000, `registry autocomplete took ${elapsed}ms`);
   assert.deepEqual(ask("repo3499", "toggle").map(v => v.value), ["repo3499"]);
   assert.deepEqual(ask("repo3499", "remove").map(v => v.value), ["repo3499"]);
 });
@@ -1437,7 +1456,8 @@ for (const scenario of ["ops", "other repo", "ops fallback"] as const) {
     const f = fixture(context);
     const stateDir = dirname(f.registryPath);
     const builtinConfigDir = join(stateDir, "config");
-    const workflowDir = join(builtinConfigDir, "workflows");
+    const workflowDir = join(stateDir, "workflows");
+    mkdirSync(builtinConfigDir);
     const instancePath = join(stateDir, "fixture.json");
     const repoRoot = join(stateDir, "repo-a");
     const otherRoot = join(stateDir, "repo-b");

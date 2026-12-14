@@ -417,7 +417,7 @@ test("configuration cards use bounded ids, private-safe diffs and a lossless JSO
   const id = "abcdef123456";
   const preview = renderConfigPreviewCard({ id, title: hostile, changed: true, editable: true, detail: hostile.repeat(80) }, secrets);
   const controls = buttons(preview, 0xF59E0B);
-  assert.deepEqual(controls.map(b => b.label), ["确认应用", "取消", "编辑高级路由"]);
+  assert.deepEqual(controls.map(b => b.label), ["确认应用", "取消", "编辑基础配置", "编辑事件路由"]);
   assert.equal(preview.files?.length, 1);
   const fields = { defaultRoute: "notice", stageField: "Stage", issue: '{"ready":"agent"}', pullRequest: '{"opened":"notice"}' };
   const modal = renderRepoRoutingModal(id, fields, secrets);

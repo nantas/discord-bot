@@ -44,6 +44,7 @@ async function fixture(t: TestContext, mode: "directory" | "explicit" | "missing
     ...((mode === "explicit" || mode === "outside") && { workflowConfigs: [source] }),
     ...(mode !== "missing" && { selfDeploy: { repoPath: repo, operatorGroup: "ops", launchAgentLabel: "fixture.bot", helperLabel: "fixture.helper" } }) });
   const before = readFileSync(instancePath);
+  write(registryPath, { repos: { b: { path: added } } });
   let reads = 0;
   const policy = await PolicyProvider.create({ instancePath, registryPath, builtinConfigDir, resolveSecret: () => { reads++; return settingsSentinel; } });
   const store = new ControlStore(join(root, "state"));
@@ -55,14 +56,14 @@ async function fixture(t: TestContext, mode: "directory" | "explicit" | "missing
       state.checks.push(`${repo}:${app}`);
       return state.installed ? { ok: true } : { ok: false, reason: settingsSentinel };
     } });
-  const onboard = { kind: "repo_onboard", id: "b", path: added, primaryChannelId: "30", approverGroup: "team" } as const;
+  const create = { kind: "workflow_create", repo: "b", githubApp: "exec", approverGroup: "team" } as const;
   const apply = async (action: ConfigAdminAction) => {
     const view = await admin.preview(action, operator);
     assert.ok(view.id && view.changed);
     await admin.confirm(view.id, operator);
     return view;
   };
-  return { admin, policy, store, root, repo, added, git, source, workflows, registryPath, channelPath, state, instancePath, onboard, apply,
+  return { admin, policy, store, root, repo, added, git, source, workflows, registryPath, channelPath, state, instancePath, create, apply,
     verifyHost() { assert.deepEqual(readFileSync(instancePath), before); assert.equal(reads, 3); assert.ok(!JSON.stringify(state.audit).includes(settingsSentinel)); } };
 }
 
@@ -74,7 +75,7 @@ test("thread config inherits live read and operator rights and rejects stale con
     executor: new HerdrExecutor({ store, policy, stateDir: join(f.root, "state"), hcExec: unexpected }),
     memory: unexpected, discord: { send: unexpected, edit: unexpected }, health: unexpected });
   const origin = { channelId: "800", parentChannelId: member.channelId, stillCurrent: () => true };
-  const read = { ...origin, kind: "slash_subcommand", name: "repo", subcommand: "config", options: { repo: "o/a" }, userId: member.userId } as const;
+  const read = { ...origin, kind: "slash_subcommand", name: "workflow", subcommand: "show", options: { repo: "o/a" }, userId: member.userId } as const;
   assert.equal(plane.planInteraction(read), undefined);
   store.createChannelThread({ threadId: origin.channelId, parentChannelId: origin.parentChannelId, repo: "o/a", sourceKind: "step",
     sourceMessageId: origin.channelId, workId: null, gateId: null, stepSeq: 1, title: "Discuss", seedContextRedacted: "Context", createdBy: member.userId });
@@ -99,7 +100,7 @@ test("thread config inherits live read and operator rights and rejects stale con
   };
   assert.match((await preview(read)).previewText!, /当前配置.*defaultRoute = notice/s);
   assert.match((await preview({ ...read, options: { repo: "o/other" } })).previewText!, /无权查看/);
-  const change = { ...read, options: { repo: "o/a", base_branch: "release" } };
+  const change = { ...read, subcommand: "edit", options: { repo: "o/a", base_branch: "release" } };
   assert.match((await preview(change)).previewText!, /仅全局运维组/);
   const update = await preview({ ...read, name: "channel", subcommand: "update", userId: operator.userId,
     options: { channel: member.channelId, cutoff_hour: 5 } });
@@ -119,10 +120,10 @@ test("thread config inherits live read and operator rights and rejects stale con
 
 test("global operators alone can preview writes and authorized members can view their v2 settings", async t => {
   const f = await fixture(t);
-  for (const action of [bind, f.onboard, { kind: "repo_config", repo: "o/a", baseBranch: "dev" }, { kind: "repo_remove", id: "b" }] as const) {
+  for (const action of [bind, f.create, { kind: "workflow_edit", repo: "o/a", baseBranch: "dev" }, { kind: "repo_remove", id: "b" }] as const) {
     await assert.rejects(f.admin.preview(action, member), /全局运维组/);
   }
-  const view = await f.admin.preview({ kind: "repo_config", repo: "o/a" }, member);
+  const view = await f.admin.preview({ kind: "workflow_edit", repo: "o/a" }, member);
   assert.equal(view.id, undefined);
   assert.match(view.detail, /defaultRoute = notice/);
   assert.ok(!JSON.stringify(view).includes(f.root));
@@ -132,22 +133,26 @@ test("global operators alone can preview writes and authorized members can view 
   f.verifyHost();
 });
 
-test("explicit discovery blocks onboard and non-instance edits, permits listed instance workflows", async t => {
+test("explicit discovery blocks create and non-instance edits, permits listed instance workflows", async t => {
   const f = await fixture(t, "explicit");
-  await assert.rejects(f.admin.preview(f.onboard, operator), /workflowConfigs/);
+  await assert.rejects(f.admin.preview(f.create, operator), /workflowConfigs/);
   assert.deepEqual(f.state.checks, []);
-  await f.apply({ kind: "repo_config", repo: "o/a", baseBranch: "release/v1" });
+  await assert.rejects(f.admin.preview({ kind: "workflow_delete", repo: "o/a" }, operator), /workflowConfigs/);
+  await f.apply({ kind: "channel_bind_repo", channelId: "30", repo: "b", approverGroup: "team" });
+  await f.apply({ kind: "channel_update", channelId: "30", approverGroup: "ops" });
+  await f.apply({ kind: "channel_unbind", channelId: "30" });
+  await f.apply({ kind: "workflow_edit", repo: "o/a", baseBranch: "release/v1" });
   assert.equal(f.policy.current().repos.get("o/a")?.baseBranch, "release/v1");
   assert.equal(statSync(f.source).mode & 0o777, 0o600);
   const outside = await fixture(t, "outside");
-  await assert.rejects(outside.admin.preview({ kind: "repo_config", repo: "o/a", baseBranch: "dev" }, operator), /workflowConfigs/);
+  await assert.rejects(outside.admin.preview({ kind: "workflow_edit", repo: "o/a", baseBranch: "dev" }, operator), /workflowConfigs/);
   f.verifyHost();
 });
 
 test("target guards and primary transfer preserve options, update ops, unbind and isolate same-day rebindings", async t => {
   const f = await fixture(t);
   const unbind = { kind: "channel_unbind", channelId: "20" } as const;
-  await assert.rejects(f.admin.preview(unbind, operator), /唯一 primary/);
+  assert.match((await f.admin.preview(unbind, operator)).detail, /回退至 ops/);
   await assert.rejects(f.admin.preview({ ...bind, repo: "missing/repo" }, operator), /工作流/);
   await assert.rejects(f.admin.preview({ kind: "channel_bind_ops", channelId: "22", operatorGroup: "missing" }, operator), /operator_group/);
   for (const hour of [-1, 24, 0.5]) await assert.rejects(f.admin.preview({ ...bind, dailyCutoffHourLocal: hour }, operator), /0 至 23/);
@@ -199,45 +204,50 @@ test("previews expire at five minutes, bind the initiator, channel and live auth
   f.verifyHost();
 });
 
-test("onboard preflight checks Git root, origin, group, branch, app, permissions and duplicate registry paths with zero writes", async t => {
+test("workflow creation validates origin, registration, group, branch and app before writing", async t => {
   const f = await fixture(t);
-  for (const [patch, reason] of [[{ path: f.root }, /trustedRoots/], [{ path: f.repo }, /origin/], [{ id: "../escape" }, /ID/],
+  for (const [patch, reason] of [[{ repo: "../escape" }, /未登记/], [{ repo: "settings-danger" }, /安全的仓库标识/],
     [{ approverGroup: "unknown" }, /approver_group/], [{ baseBranch: "a..b" }, /base_branch/], [{ githubApp: "unknown" }, /github_app/],
-    [{ primaryChannelId: "20" }, /已绑定/]] as const) await assert.rejects(f.admin.preview({ ...f.onboard, ...patch }, operator), reason);
+    [{ repo: "o/a" }, /已有工作流/]] as const) await assert.rejects(f.admin.preview({ ...f.create, ...patch }, operator), reason);
+  f.git("remote", "remove", "origin");
+  await assert.rejects(f.admin.preview(f.create, operator), /origin/);
+  f.git("remote", "add", "origin", "git@github.com:o/b.git");
   assert.deepEqual(f.state.checks, []);
   f.state.installed = false;
-  await assert.rejects(f.admin.preview(f.onboard, operator), error => error instanceof Error && /安装/.test(error.message) && !error.message.includes(settingsSentinel));
+  await assert.rejects(f.admin.preview(f.create, operator), error => error instanceof Error && /安装/.test(error.message) && !error.message.includes(settingsSentinel));
   f.state.installed = true;
   const original = f.policy.current();
-  writeFileSync(f.registryPath, JSON.stringify({ repos: { duplicate: { path: f.added } } }));
-  await assert.rejects(f.admin.preview(f.onboard, operator), /duplicate_path/);
+  writeFileSync(f.registryPath, JSON.stringify({ repos: { b: { path: f.added }, duplicate: { path: f.added } } }));
+  await assert.rejects(f.admin.preview(f.create, operator), /duplicate_path/);
   assert.equal(f.policy.current(), original);
   assert.equal(existsSync(f.channelPath), false);
-  assert.equal(existsSync(join(f.workflows, "b.json")), false);
+  assert.equal(existsSync(join(f.workflows, "o__b.json")), false);
   f.verifyHost();
 });
 
-test("onboard, config and routing submit validate the staged policy without touching the host file or resolving secrets", async t => {
+test("workflow create, edit and routing submit validate the staged policy without touching the host file or resolving secrets", async t => {
   const f = await fixture(t);
+  const registry = readFileSync(f.registryPath);
   renameSync(f.instancePath, `${f.instancePath}.offline`);
-  const view = await f.admin.preview(f.onboard, operator);
-  assert.equal(existsSync(f.registryPath), false);
+  const view = await f.admin.preview(f.create, operator);
+  assert.deepEqual(readFileSync(f.registryPath), registry);
   assert.equal(existsSync(f.channelPath), false);
-  assert.equal(f.policy.current().repos.has("o/b"), false);
+  assert.equal(f.policy.current().repos.get("o/b")?.source, "registry");
   assert.ok(!JSON.stringify(view).includes(f.root));
   await f.admin.confirm(view.id!, operator);
   assert.deepEqual(f.state.checks, ["o/b:exec", "o/b:exec"]);
-  for (const path of [f.channelPath, f.registryPath, join(f.workflows, "b.json")]) assert.equal(statSync(path).mode & 0o777, 0o600);
-  const raw = JSON.parse(readFileSync(join(f.workflows, "b.json"), "utf8"));
-  assert.deepEqual(raw.discordChannels, [{ alias: "channel-30", role: "primary" }]);
+  for (const path of [f.registryPath, join(f.workflows, "o__b.json")]) assert.equal(statSync(path).mode & 0o777, 0o600);
+  const raw = JSON.parse(readFileSync(join(f.workflows, "o__b.json"), "utf8"));
+  assert.equal(raw.discordChannels, undefined);
   assert.equal(raw.discordChannel, undefined);
-  assert.equal(f.policy.resolvePrimaryChannelForRepo("o/b")?.channelId, "30");
+  assert.equal(f.policy.resolvePrimaryChannelForRepo("o/b"), undefined);
+  assert.equal(existsSync(f.channelPath), false);
   assert.equal(f.policy.current().repos.get("o/b")?.source, "workflow+registry");
-  const config = await f.admin.preview({ kind: "repo_config", repo: "o/b", baseBranch: "dev", approverGroup: "ops" }, operator);
+  const config = await f.admin.preview({ kind: "workflow_edit", repo: "o/b", baseBranch: "dev", approverGroup: "ops" }, operator);
   assert.ok(config.id && config.editable);
   const fields = f.admin.routing(config.id, operator);
-  for (const issue of ["[]", "broken", '{"wrong":"run"}']) await assert.rejects(f.admin.submit(config.id, operator, { ...fields, issue }), /JSON/);
-  const routed = await f.admin.submit(config.id, operator, { defaultRoute: "agent", issue: '{"ready":"agent"}', pullRequest: '{"opened":"notice"}', stageField: "Stage" });
+  for (const issue of ["[]", "broken", '{"wrong":"run"}']) await assert.rejects(f.admin.submitRouting(config.id, operator, { ...fields, issue }), /JSON/);
+  const routed = await f.admin.submitRouting(config.id, operator, { defaultRoute: "agent", issue: '{"ready":"agent"}', pullRequest: '{"opened":"notice"}', stageField: "Stage" });
   await assert.rejects(f.admin.confirm(config.id, operator), /过期/);
   await f.admin.confirm(routed.id!, operator);
   const wf = f.policy.current().workflows.find(w => w.repository === "o/b")!;
@@ -245,8 +255,8 @@ test("onboard, config and routing submit validate the staged policy without touc
   assert.equal(wf.stageSource?.field, "Stage");
   assert.equal(wf.approval.approverGroup, "ops");
   assert.equal(wf.baseBranch, "dev");
-  await f.apply({ kind: "repo_toggle", id: "b", enabled: false });
-  assert.equal(f.policy.current().repos.get("o/b")?.source, "workflow");
+  await assert.rejects(f.admin.preview({ kind: "repo_toggle", id: "b", enabled: false }, operator), /工作流/);
+  assert.equal(f.policy.current().repos.get("o/b")?.source, "workflow+registry");
   await assert.rejects(f.admin.preview({ kind: "repo_remove", id: "b" }, operator), /工作流/);
   renameSync(`${f.instancePath}.offline`, f.instancePath);
   f.verifyHost();
@@ -266,20 +276,20 @@ test("remove refuses unsettled registry work, then removes a settled registratio
 
 test("failed reload restores previous bytes and removes new files before a second reload", async t => {
   const f = await fixture(t);
-  const prior = '{ "repos": {} }\n';
+  const prior = readFileSync(f.registryPath, "utf8");
   writeFileSync(f.registryPath, prior);
-  const preview = await f.admin.preview(f.onboard, operator);
+  const preview = await f.admin.preview(f.create, operator);
   const reload = f.policy.reload.bind(f.policy);
   const calls: boolean[] = [];
   f.policy.reload = async mode => {
-    calls.push(existsSync(f.channelPath));
+    calls.push(existsSync(join(f.workflows, "o__b.json")));
     return calls.length === 1 ? { ok: false, error: settingsSentinel, policy: f.policy.current() } : reload(mode);
   };
   await assert.rejects(f.admin.confirm(preview.id!, operator), /已回滚/);
   assert.deepEqual(calls, [true, false]);
   assert.equal(readFileSync(f.registryPath, "utf8"), prior);
-  assert.equal(existsSync(join(f.workflows, "b.json")), false);
-  assert.equal(f.policy.current().repos.has("o/b"), false);
+  assert.equal(existsSync(join(f.workflows, "o__b.json")), false);
+  assert.equal(f.policy.current().repos.get("o/b")?.source, "registry");
   assert.equal(f.state.audit.length, 0);
   f.verifyHost();
 });
@@ -292,7 +302,7 @@ test("preview rejects symlinks, invalid candidates and pre-confirm file drift", 
   await assert.rejects(f.admin.confirm(pending.id!, operator), /过期/);
   assert.equal(readFileSync(f.channelPath, "utf8"), prior);
   writeFileSync(f.channelPath, '{"version":1,"unboundChannelIds":["20"]}');
-  await assert.rejects(f.admin.preview(bind, operator), /primary/);
+  await assert.rejects(f.admin.preview(bind, operator), /reload/);
   rmSync(f.channelPath);
   symlinkSync(f.source, f.channelPath);
   await assert.rejects(f.admin.preview(bind, operator), /路径不安全/);
@@ -313,7 +323,7 @@ test("a valid host-side change must reload before a different command can publis
   const f = await fixture(t);
   const prior = JSON.stringify({ version: 1, channelOverrides: { "20": { triggerMode: "mention_only" } } });
   writeFileSync(f.channelPath, prior);
-  await assert.rejects(f.admin.preview({ kind: "repo_config", repo: "o/a", baseBranch: "dev" }, operator), /reload/);
+  await assert.rejects(f.admin.preview({ kind: "workflow_edit", repo: "o/a", baseBranch: "dev" }, operator), /reload/);
   assert.equal(readFileSync(f.channelPath, "utf8"), prior);
   assert.equal(f.policy.resolveChannelBinding("20")?.triggerMode, "all_authorized");
   f.verifyHost();
@@ -321,7 +331,7 @@ test("a valid host-side change must reload before a different command can publis
 
 test("no pending preview or managed file stores a credential passed as a workflow field", async t => {
   const f = await fixture(t);
-  await assert.rejects(f.admin.preview({ kind: "repo_config", repo: "o/a", issueStageField: settingsSentinel }, operator), /敏感/);
+  await assert.rejects(f.admin.preview({ kind: "workflow_edit", repo: "o/a", issueStageField: settingsSentinel }, operator), /敏感/);
   assert.ok(!readFileSync(f.source, "utf8").includes(settingsSentinel));
   f.verifyHost();
 });
@@ -337,16 +347,120 @@ test("the final commit boundary rejects a lease created after the async prefligh
   f.verifyHost();
 });
 
+test("a changed origin or unsafe workflow slug cannot pass preflight or reach the App check", async t => {
+  const f = await fixture(t);
+  const preview = await f.admin.preview(f.create, operator);
+  f.git("remote", "set-url", "origin", "git@github.com:settings-demo/b.git");
+  await assert.rejects(f.admin.confirm(preview.id!, operator), /origin/);
+  assert.ok((await f.policy.reload("managed")).ok);
+  await assert.rejects(f.admin.preview(f.create, operator), /路径不安全/);
+  assert.deepEqual(f.state.checks, ["o/b:exec"]);
+  assert.equal(existsSync(join(f.workflows, "o__b.json")), false);
+  f.verifyHost();
+});
+
+test("workflowless bindings choose roles and groups independently and guard both registry mutations", async t => {
+  const f = await fixture(t);
+  const first = { kind: "channel_bind_repo", channelId: "30", repo: "b" } as const;
+  await assert.rejects(f.admin.preview(first, operator), /approver_group/);
+  await assert.rejects(f.admin.preview({ kind: "channel_update", channelId: "10", approverGroup: "team" }, operator), /ops/);
+  await f.apply({ ...first, approverGroup: "team" });
+  await f.apply({ ...first, channelId: "31" });
+  assert.equal(f.policy.resolvePrimaryChannelForRepo("o/b")?.channelId, "30");
+  await f.apply({ ...first, channelId: "31", role: "primary", approverGroup: "ops" });
+  assert.equal(f.policy.resolvePrimaryChannelForRepo("o/b")?.channelId, "31");
+  assert.equal(f.policy.isAuthorizedForBinding("22", f.policy.resolveChannelBinding("30")), true);
+  assert.equal(f.policy.isAuthorizedForBinding("22", f.policy.resolveChannelBinding("31")), false);
+  assert.equal(f.policy.canReadRepoInChannel("22", "20", "o/b"), true);
+  await f.apply({ kind: "channel_unbind", channelId: "31" });
+  assert.equal(f.policy.current().repos.get("o/b")?.channelId, null);
+  for (const change of [{ kind: "repo_toggle", id: "b", enabled: false }, { kind: "repo_remove", id: "b" }] as const) {
+    await assert.rejects(f.admin.preview(change, operator), /channel unbind/);
+  }
+  await f.apply({ kind: "channel_unbind", channelId: "30" });
+  await f.apply({ kind: "repo_toggle", id: "b", enabled: false });
+  assert.equal(f.policy.current().repos.has("o/b"), false);
+  f.verifyHost();
+});
+
+test("deleting a workflow without registration requires unbinding even its last primary", async t => {
+  const f = await fixture(t);
+  const remove = { kind: "workflow_delete", repo: "o/a" } as const;
+  await assert.rejects(f.admin.preview(remove, operator), /channel unbind/);
+  const preview = await f.apply({ kind: "channel_unbind", channelId: "20" });
+  assert.match(preview.detail, /回退至 ops/);
+  assert.equal(f.policy.resolvePrimaryChannelForRepo("o/a"), undefined);
+  await f.apply(remove);
+  assert.equal(existsSync(f.source), false);
+  assert.equal(f.policy.current().repos.has("o/a"), false);
+  f.verifyHost();
+});
+
+test("delete rolls back both files byte-for-byte then preserves legacy aliases, overrides and leases", async t => {
+  const f = await fixture(t);
+  execFileSync("git", ["-C", f.repo, "init", "-q"]);
+  execFileSync("git", ["-C", f.repo, "remote", "add", "origin", "git@github.com:o/a.git"]);
+  writeFileSync(f.registryPath, JSON.stringify({ repos: { a: { path: f.repo }, b: { path: f.added } } }));
+  assert.ok((await f.policy.reload("managed")).ok);
+  await f.apply(bind);
+  await f.apply({ kind: "channel_update", channelId: "21", approverGroup: "ops", dailyCutoffHourLocal: 0, allowCrossRepoRead: false });
+  f.store.createChannelLease({ workId: "w_existing", repo: "o/a", channelId: "20", objective: "active" });
+  const before = [readFileSync(f.source), readFileSync(f.channelPath)];
+  const bindings = [...f.policy.current().channels.values()];
+  const view = await f.admin.preview({ kind: "workflow_edit", repo: "o/a" }, operator);
+  const pending = await f.admin.stageDelete(view.id!, operator);
+  const reload = f.policy.reload.bind(f.policy);
+  let failed = false;
+  f.policy.reload = async mode => {
+    if (failed) return reload(mode);
+    failed = true;
+    assert.equal(existsSync(f.source), false);
+    return { ok: false, error: "failed", policy: f.policy.current() };
+  };
+  await assert.rejects(f.admin.confirm(pending.id!, operator), /已回滚/);
+  assert.deepEqual([readFileSync(f.source), readFileSync(f.channelPath)], before);
+  assert.equal(f.policy.current().repos.get("o/a")?.source, "workflow+registry");
+  await f.apply({ kind: "workflow_delete", repo: "o/a" });
+  assert.equal(existsSync(f.source), false);
+  const layer = JSON.parse(readFileSync(f.channelPath, "utf8"));
+  assert.equal(layer.channelIds.main, "20");
+  assert.equal(layer.repoChannels["20"].approverGroup, "team");
+  assert.equal(layer.repoChannels["21"].approverGroup, "ops");
+  assert.deepEqual([...f.policy.current().channels.values()], bindings);
+  assert.equal(f.policy.current().repos.get("o/a")?.configRevision, null);
+  assert.equal(f.store.listUnsettledWorks()[0].workId, "w_existing");
+  f.verifyHost();
+});
+
+test("basic modal edits stage timing and rechecks changed app on confirm without rewriting inline channels", async t => {
+  const f = await fixture(t);
+  await f.apply({ kind: "workflow_edit", repo: "o/a", issueStageField: "Phase" });
+  const view = await f.admin.preview({ kind: "workflow_edit", repo: "o/a" }, operator);
+  const fields = f.admin.basic(view.id!, operator);
+  assert.equal(fields.stageReconcileSeconds, "300");
+  for (const value of ["59", "60.5", "nan"]) await assert.rejects(f.admin.submitBasic(view.id!, operator, { ...fields, stageReconcileSeconds: value }), /60/);
+  const pending = await f.admin.submitBasic(view.id!, operator, { ...fields, githubApp: "review", stageReconcileSeconds: "120" });
+  f.state.installed = false;
+  await assert.rejects(f.admin.confirm(pending.id!, operator), /安装/);
+  assert.equal(f.policy.current().workflows[0].stageSource?.reconcileSeconds, 300);
+  f.state.installed = true;
+  await f.admin.confirm(pending.id!, operator);
+  assert.deepEqual(f.state.checks, Array(3).fill("o/a:review"));
+  assert.equal(f.policy.current().workflows[0].stageSource?.reconcileSeconds, 120);
+  assert.deepEqual(JSON.parse(readFileSync(f.source, "utf8")).discordChannels, [{ alias: "main", role: "primary" }]);
+  f.verifyHost();
+});
+
 test("review: routing rejects reserved keys in either map before issuing a replacement preview", async t => {
   const f = await fixture(t);
   const original = readFileSync(f.source);
-  const preview = await f.admin.preview({ kind: "repo_config", repo: "o/a" }, operator);
+  const preview = await f.admin.preview({ kind: "workflow_edit", repo: "o/a" }, operator);
   const fields = f.admin.routing(preview.id!, operator);
   for (const key of ["__proto__", "constructor", "prototype"]) {
     for (const name of ["issue", "pullRequest"] as const) {
       const map = { [key]: "agent" as const };
-      await assert.rejects(f.admin.submit(preview.id!, operator, { ...fields, [name]: JSON.stringify(map) }), ConfigError);
-      await assert.rejects(f.admin.preview({ kind: "repo_config", repo: "o/a", [name]: map }, operator), ConfigError);
+      await assert.rejects(f.admin.submitRouting(preview.id!, operator, { ...fields, [name]: JSON.stringify(map) }), ConfigError);
+      await assert.rejects(f.admin.preview({ kind: "workflow_edit", repo: "o/a", [name + "Routing"]: map }, operator), ConfigError);
     }
   }
   assert.deepEqual(readFileSync(f.source), original);
@@ -357,22 +471,22 @@ test("review: routing rejects reserved keys in either map before issuing a repla
 test("review: stage fields must fit the routing modal and contain no control characters", async t => {
   const f = await fixture(t);
   const original = readFileSync(f.source);
-  const action = { kind: "repo_config", repo: "o/a" } as const;
+  const action = { kind: "workflow_edit", repo: "o/a" } as const;
   const preview = await f.admin.preview(action, operator);
   const fields = f.admin.routing(preview.id!, operator);
   for (const stageField of ["x".repeat(101), "Phase\u0000X", "Stage\n", "\tStage", "A\u0085B"]) {
     await assert.rejects(f.admin.preview({ ...action, issueStageField: stageField }, operator), ConfigError);
-    await assert.rejects(f.admin.submit(preview.id!, operator, { ...fields, stageField }), ConfigError);
+    await assert.rejects(f.admin.submitRouting(preview.id!, operator, { ...fields, stageField }), ConfigError);
   }
   assert.deepEqual(readFileSync(f.source), original);
   const stageField = "x".repeat(100);
-  const updated = await f.admin.submit(preview.id!, operator, { ...fields, stageField });
+  const updated = await f.admin.submitRouting(preview.id!, operator, { ...fields, stageField });
   assert.equal(f.admin.routing(updated.id!, operator).stageField, stageField);
   await f.admin.confirm(updated.id!, operator);
   assert.equal(f.policy.current().workflows[0].stageSource?.field, stageField);
 });
 
-test("review: onboard resolves omitted path from the registry and keeps every trust guard", async t => {
+test("review: workflow creation resolves identity from the registry and keeps every trust guard", async t => {
   const f = await fixture(t);
   const disabled = join(f.root, "trusted", "c");
   mkdirSync(disabled, { recursive: true });
@@ -385,27 +499,29 @@ test("review: onboard resolves omitted path from the registry and keeps every tr
     c: { path: disabled, bot: false },
     gone: { path: join(f.root, "untrusted-x") },
   } }));
-  // Enabled entry without path succeeds.
-  const view = await f.apply({ kind: "repo_onboard", id: "b", primaryChannelId: "30", approverGroup: "team" });
-  assert.match(view.detail, /接入 o\/b/);
+  assert.ok((await f.policy.reload("managed")).ok);
+  const view = await f.apply(f.create);
+  assert.match(view.title, /创建工作流 · o\/b/);
   assert.equal(JSON.parse(readFileSync(f.registryPath, "utf8")).repos.b.path, realpathSync.native(f.added));
-  // Disabled entry without path re-enables it.
-  const reenabled = await f.apply({ kind: "repo_onboard", id: "c", primaryChannelId: "31", approverGroup: "team" });
-  assert.match(reenabled.detail, /接入 o\/c/);
+  await assert.rejects(f.admin.preview({ ...f.create, repo: "c" }, operator), /未登记或已停用/);
+  await f.apply({ kind: "repo_toggle", id: "c", enabled: true });
+  const reenabled = await f.apply({ ...f.create, repo: "c" });
+  assert.match(reenabled.title, /创建工作流 · o\/c/);
   const stored = JSON.parse(readFileSync(f.registryPath, "utf8")).repos;
   assert.equal(stored.c.bot, undefined);
   assert.equal(stored.c.path, realpathSync.native(disabled));
   // Unknown id without path rejects with a clear error.
-  await assert.rejects(f.admin.preview({ kind: "repo_onboard", id: "unknown-id", primaryChannelId: "32", approverGroup: "team" }, operator),
-    /注册表中没有此 ID，请提供受信仓库绝对路径/);
+  await assert.rejects(f.admin.preview({ ...f.create, repo: "unknown-id" }, operator), /未登记/);
   // Registered path outside trusted roots still rejects.
   const outside = join(f.root, "outside");
   mkdirSync(outside);
   execFileSync("git", ["-C", outside, "init", "-q"]);
   execFileSync("git", ["-C", outside, "remote", "add", "origin", "git@github.com:o/outside.git"]);
   writeFileSync(f.registryPath, JSON.stringify({ repos: { b: { path: outside } } }));
-  await assert.rejects(f.admin.preview({ kind: "repo_onboard", id: "b", primaryChannelId: "33", approverGroup: "team" }, operator), /trustedRoots|受信/);
-  // Conflicting registered id with explicit path still rejects.
+  assert.ok((await f.policy.reload("managed")).ok);
+  await assert.rejects(f.admin.preview(f.create, operator), /trustedRoots|受信/);
+  await assert.rejects(f.admin.preview({ ...bind, repo: "b" }, operator), /trustedRoots|受信/);
+  // A registered id resolving to a different checkout than the loaded snapshot is stale.
   const other = join(f.root, "trusted", "d");
   const yetAnother = join(f.root, "trusted", "e");
   for (const dir of [other, yetAnother]) {
@@ -415,8 +531,9 @@ test("review: onboard resolves omitted path from the registry and keeps every tr
     run("remote", "add", "origin", `git@github.com:o/${basename(dir)}.git`);
   }
   writeFileSync(f.registryPath, JSON.stringify({ repos: { conflict: { path: other } } }));
-  await assert.rejects(f.admin.preview({ kind: "repo_onboard", id: "conflict", path: yetAnother, primaryChannelId: "33", approverGroup: "team" }, operator),
-    /注册表 ID 已被其他目录占用/);
+  assert.ok((await f.policy.reload("managed")).ok);
+  writeFileSync(f.registryPath, JSON.stringify({ repos: { conflict: { path: yetAnother } } }));
+  await assert.rejects(f.admin.preview({ ...f.create, repo: "conflict" }, operator), /过期/);
   // TOCTOU: registry drift between preview and confirm rejects.
   const toc = join(f.root, "trusted", "toc");
   mkdirSync(toc, { recursive: true });
@@ -424,15 +541,15 @@ test("review: onboard resolves omitted path from the registry and keeps every tr
   tocGit("init", "-q");
   tocGit("remote", "add", "origin", "git@github.com:o/toc.git");
   writeFileSync(f.registryPath, JSON.stringify({ repos: { toc: { path: toc } } }));
-  const pending = await f.admin.preview({ kind: "repo_onboard", id: "toc", primaryChannelId: "34", approverGroup: "team" }, operator);
+  assert.ok((await f.policy.reload("managed")).ok);
+  const pending = await f.admin.preview({ ...f.create, repo: "toc" }, operator);
   writeFileSync(f.registryPath, JSON.stringify({ repos: { toc: { path: toc }, extra: { path: f.added } } }));
   await assert.rejects(f.admin.confirm(pending.id!, operator), /过期/);
-  // bind-repo missing-workflow error points to /repo onboard: topic-bind an unbound channel (21) to the
-  // registered-but-never-onboarded "gone" entry ("untrusted-x" path never onboarded) to hit the guard.
+  // A missing registry path cannot provide a channel target.
   writeFileSync(f.registryPath, JSON.stringify({ repos: { gone: { path: join(f.root, "untrusted-x") } } }));
   const refresh = await f.policy.reload("managed").catch(() => undefined);
   assert.ok(refresh?.ok);
-  await assert.rejects(f.admin.preview({ kind: "channel_bind_repo", channelId: "21", repo: "o/gone", role: "topic" }, operator), /\/repo onboard/);
+  await assert.rejects(f.admin.preview({ kind: "channel_bind_repo", channelId: "21", repo: "o/gone", role: "topic" }, operator), /未登记/);
 });
 
 test("review: registry-derived paths and symlink targets cannot contain secrets", async t => {
@@ -444,11 +561,13 @@ test("review: registry-derived paths and symlink targets cannot contain secrets"
     if (symlink) symlinkSync(sensitive, path);
     writeFileSync(f.registryPath, JSON.stringify({ repos: { b: { path } } }));
     const before = readFileSync(f.registryPath, "utf8");
-    await assert.rejects(f.admin.preview({ kind: "repo_onboard", id: "b", primaryChannelId: "30", approverGroup: "team" }, operator), /敏感/);
+    assert.ok((await f.policy.reload("managed")).ok);
+    await assert.rejects(f.admin.preview(f.create, operator), /敏感/);
+    await assert.rejects(f.admin.preview({ ...bind, repo: "b" }, operator), /敏感/);
     assert.deepEqual(f.state.checks, []);
     assert.equal(readFileSync(f.registryPath, "utf8"), before);
     assert.equal(existsSync(f.channelPath), false);
-    assert.equal(existsSync(join(f.workflows, "b.json")), false);
+    assert.equal(existsSync(join(f.workflows, "o__b.json")), false);
   }
 });
 
@@ -456,7 +575,7 @@ test("review: an unavailable registry directory gives a safe conflict instead of
   const f = await fixture(t);
   const prior = JSON.stringify({ repos: { b: { path: join(f.root, "missing-checkout") } } });
   writeFileSync(f.registryPath, prior);
-  await assert.rejects(f.admin.preview(f.onboard, operator), error => error instanceof ConfigError && error.message === "注册表 ID 已被其他目录占用。");
+  await assert.rejects(f.admin.preview(f.create, operator), error => error instanceof ConfigError && /trustedRoots/.test(error.message) && !error.message.includes(f.root));
   assert.equal(readFileSync(f.registryPath, "utf8"), prior);
   assert.deepEqual(f.state.checks, []);
   assert.equal(existsSync(f.channelPath), false);

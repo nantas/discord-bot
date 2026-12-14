@@ -416,7 +416,7 @@ function toCompatibleWorkflowForObjectRead(workflow: Workflow | WorkflowV2): Wor
     baseBranch: workflow.baseBranch,
     entrySkill: "/dev/null/SKILL.md",
     identityProfiles: { execution: workflow.serviceIdentity.githubApp, review: workflow.serviceIdentity.githubApp },
-    discordChannel: workflow.discordChannel,
+    discordChannel: workflow.discordChannel ?? "",
     approval: workflow.approval,
     actions: { CONSULT: "", EXEC: "", REVIEW: "", NOTIFY: "", SILENT: "" },
     issue: {

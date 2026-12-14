@@ -1,7 +1,7 @@
 import { ButtonStyle, ComponentType as C, MessageFlags, TextInputStyle, type APIButtonComponentWithCustomId,
   type APIComponentInContainer, type APIMessageComponent, type APIMessageTopLevelComponent,
   type APIModalInteractionResponseCallbackData, type APITextDisplayComponent } from "discord.js";
-import type { ConfigPreview, RoutingFields } from "./config_admin.ts";
+import type { BasicWorkflowFields, ConfigPreview, RoutingFields } from "./config_admin.ts";
 import type { GitHubEvent } from "./github_templates.ts";
 import { redactOutbound } from "./text_redact.ts";
 import { paginateMarkdown } from "./discord_reply.ts";
@@ -35,7 +35,7 @@ const views = ["status", "works", "gates", "frictions", "buckets", "repos", "cha
 export type CardView = typeof views[number];
 export type CardAction =
   | (ReaderSource & ({ kind: "reader"; page: number } | { kind: "thread" }))
-  | { kind: "config"; op: "confirm" | "cancel" | "modal" | "submit"; id: string }
+  | { kind: "config"; op: "confirm" | "cancel" | "modal" | "submit" | "basic" | "basic_submit" | "delete"; id: string }
   | { kind: "decision"; gateId: string; index: number; revision?: string }
   | { kind: "modal" | "submit"; gateId: string; revision?: string }
   | { kind: "close" | "handoff"; workId: string; stepSeq: number }
@@ -53,7 +53,7 @@ export function decodeCustomId(value: unknown): CardAction | null {
   if (!parts.every(token)) return null;
   const [prefix, op, id, number, extra] = parts;
   if (prefix === "cfg" && parts.length === 3 && /^[a-f0-9]{12}$/.test(id)
-    && (op === "confirm" || op === "cancel" || op === "modal" || op === "submit")) return { kind: "config", op, id };
+    && (op === "confirm" || op === "cancel" || op === "modal" || op === "submit" || op === "basic" || op === "basic_submit" || op === "delete")) return { kind: "config", op, id };
   if ((prefix === "cpr" || prefix === "cpt") && (op === "step" || op === "gate" || op === "work")) {
     if (op === "gate" ? !/^g_[a-f0-9]{32}$/.test(id) : !/^[A-Za-z0-9]/.test(id)) return null;
     if (op === "step" && !integer(number)) return null;
@@ -496,7 +496,7 @@ export type ListView = { scope: string; page: number; total: number; token?: str
   scopes?: readonly { label: string; value: string; description?: string }[] };
 const listTitles = { works: "工作租约", gates: "确认", frictions: "摩擦记录", buckets: "分桶历史", repos: "仓库", channels: "频道绑定", catalog: "仓库" };
 const scopeLabels = new Map(Object.entries({ active: "活跃租约", all: "最近 30 条", open: "待确认事项", recent: "最近摩擦",
-  days: "按日期", turns: "最近对话", search: "搜索结果", list: "注册表", bindings: "生效配置", known: "全部", workflow: "工作流", registry: "注册表" }));
+  days: "按日期", turns: "最近对话", search: "搜索结果", list: "注册表", bindings: "生效配置", known: "全部", bound: "已绑定", workflow: "工作流", registry: "注册表" }));
 function renderList(view: keyof typeof listTitles, model: ListView, secrets: Secrets) {
   const { items, page, total, scope, scopes, token: queryToken } = model;
   check(scope !== "filter", "list_scope");
@@ -617,10 +617,11 @@ export function renderConfigPreviewCard(view: ConfigPreview, secrets: Secrets = 
   const parts: APIComponentInContainer[] = [text(`### ${changed ? "配置预检" : "当前配置"} · ${line(view.title, secrets)}`), separator,
     text(detail + (attachment ? "\n完整差异见附件。" : ""))];
   if (id) {
-    const control = (op: "confirm" | "cancel" | "modal") => encodeCustomId({ kind: "config", op, id });
+    const control = (op: Extract<CardAction, { kind: "config" }>["op"]) => encodeCustomId({ kind: "config", op, id });
     parts.push(text("-# 仅发起人可操作，5 分钟后失效。"), ...rows([
       ...(changed ? [button(control("confirm"), "确认应用", ButtonStyle.Success)] : []), button(control("cancel"), "取消"),
-      ...(editable ? [button(control("modal"), "编辑高级路由", ButtonStyle.Primary)] : []),
+      ...(editable ? [button(control("basic"), "编辑基础配置", ButtonStyle.Primary), button(control("modal"), "编辑事件路由", ButtonStyle.Primary),
+        ...(!changed ? [button(control("delete"), "删除工作流", ButtonStyle.Danger)] : [])] : []),
     ]));
   }
   return card(changed ? colors.amber : colors.blue, parts, secrets, attachment);
@@ -631,14 +632,28 @@ export function renderConfigReceiptCard(status: "applied" | "cancelled" | "faile
   return card(color, [text(`### ${heading}\n${external(detail, secrets)}`)], secrets);
 }
 
-export function renderRepoRoutingModal(id: string, fields: RoutingFields, secrets: Secrets = []): RenderedModal {
-  const field = (custom_id: string, label: string, value: string, max_length: number, required = false) => {
-    // Never put a clipped or redacted JSON map back into an editable field.
-    check(value.length <= max_length && redactOutbound(value, secrets) === value, "routing_field");
+function modalField(secrets: Secrets) {
+  return (custom_id: string, label: string, value: string, max_length: number, required = false) => {
+    // Never put clipped or redacted data back into an editable field.
+    check(value.length <= max_length && redactOutbound(value, secrets) === value, "workflow_field");
     return { type: C.Label, label, component: { type: C.TextInput, custom_id, required, max_length,
       style: max_length === 4000 ? TextInputStyle.Paragraph : TextInputStyle.Short, ...(value && { value }) } } as const;
   };
-  const modal: RenderedModal = { custom_id: encodeCustomId({ kind: "config", op: "submit", id }), title: "编辑高级路由",
+}
+
+export function renderRepoBasicModal(id: string, fields: BasicWorkflowFields, secrets: Secrets = []): RenderedModal {
+  const field = modalField(secrets);
+  const modal: RenderedModal = { custom_id: encodeCustomId({ kind: "config", op: "basic_submit", id }), title: "编辑基础配置",
+    components: [field("base_branch", "基准分支（留空不变）", fields.baseBranch, 255), field("approver_group", "审批组", fields.approverGroup, 100, true),
+      field("github_app", "GitHub App", fields.githubApp, 100, true),
+      field("stage_reconcile_seconds", "阶段同步间隔（秒，至少 60，留空不变）", fields.stageReconcileSeconds, 16)] };
+  assertValidModal(modal);
+  return modal;
+}
+
+export function renderRepoRoutingModal(id: string, fields: RoutingFields, secrets: Secrets = []): RenderedModal {
+  const field = modalField(secrets);
+  const modal: RenderedModal = { custom_id: encodeCustomId({ kind: "config", op: "submit", id }), title: "编辑事件路由",
     components: [field("default_route", "默认路由（notice 或 agent）", fields.defaultRoute, 6, true),
       field("issue_routing", "Issue 路由（JSON 对象）", fields.issue, 4000),
       field("pr_routing", "Pull Request 路由（JSON 对象）", fields.pullRequest, 4000),

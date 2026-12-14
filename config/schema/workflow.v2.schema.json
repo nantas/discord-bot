@@ -3,7 +3,7 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "repository", "repoRoot", "approval", "serviceIdentity", "routing"],
-  "oneOf": [{"required": ["discordChannel"]}, {"required": ["discordChannels"]}],
+  "not": {"required": ["discordChannel", "discordChannels"]},
   "$defs": {
     "text": {"type": "string", "minLength": 1},
     "routeV2": {"enum": ["notice", "agent"]},
@@ -18,7 +18,7 @@
     "discordChannels": {
       "type": "array",
       "contains": {"required": ["role"], "properties": {"role": {"const": "primary"}}},
-      "maxContains": 1,
+      "minContains": 0, "maxContains": 1,
       "items": {
         "type": "object", "additionalProperties": false, "required": ["alias", "role"],
         "properties": {
