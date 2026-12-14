@@ -85,7 +85,7 @@ function fixture(context: TestContext, aliases = new Map<string, string>()) {
       return { ok: true, reloadedAt: published.loadedAt, policy: published };
     },
     knownSecrets: () => [secret] } as unknown as PolicyProvider;
-  const faults = { discord: false, deployAck: false, expireDeployGate: false, workerOutcome: "sent" as "sent" | "failed" | "not_found" | "ignored_terminal", stepPending: false };
+  const faults = { discord: false, unknownMessage: false, deployAck: false, expireDeployGate: false, workerOutcome: "sent" as "sent" | "failed" | "not_found" | "ignored_terminal", stepPending: false };
   const calls = { executor: [] as string[], edits: [] as { channelId: string; messageId: string; message: RenderedV2Message }[],
     sends: [] as { channelId: string; content: string; options?: unknown; buttons?: APIButtonComponentWithCustomId[]; card?: RenderedV2Message }[], memory: [] as string[],
     asks: [] as AskBucketInput[], steps: [] as DispatchStepInput[], inventory: [] as (readonly string[])[] };
@@ -118,6 +118,7 @@ function fixture(context: TestContext, aliases = new Map<string, string>()) {
     assert.equal(message.kind, "v2");
     assertValidV2Message(message);
     calls.edits.push({ channelId, messageId, message });
+    if (faults.unknownMessage) throw Object.assign(new Error("Unknown Message"), { code: 10008 });
     if (faults.discord) throw new Error("fixture Discord unavailable");
   }, async send(channelId, message, options) {
     if (faults.discord) throw new Error("fixture Discord unavailable");
@@ -934,6 +935,86 @@ test("legacy work updates post directly and journal the redacted outcome", async
   assert.equal(f.calls.sends.length, 1, "an unknown work has no channel to post to");
 });
 
+test("typed slots run beside coding, cap auxiliary work and close only the requested review", async context => {
+  const f = fixture(context);
+  const start = async (mode: string) => JSON.parse(await f.runTool("dispatch_work_step", { intent: mode, mode, new_lease: true }));
+  const coding = await start("coding");
+  const review = await start("review");
+  const research = await start("research");
+  assert.deepEqual([coding.ok, review.ok, research.ok], [true, true, true]);
+  assert.equal(new Set(f.store.listActiveWorks().map(w => w.branchName)).size, 3);
+  assert.equal((await start("review")).ok, false);
+  assert.equal((await start("coding")).ok, false);
+  await f.runTool("close_work_lease", { work_id: review.workId, disposition: "done" });
+  assert.equal(f.store.getWork(review.workId)?.status, "done");
+  assert.equal(f.store.findUnsettledChannelLease("900")?.workId, coding.workId);
+  assert.equal((await start("review")).ok, true);
+});
+
+test("digest edits one message by comment ID and filters conversation memory", async context => {
+  const f = fixture(context);
+  const comment: GitHubEvent = { id: "created", repository: repo.repository, number: 7, commentId: 11,
+    type: "IssueCommentEvent", action: "created", url: "https://github.com/owner/project/issues/7", commentBody: "first version" };
+  await f.plane.onGitHubEvent(comment);
+  await f.plane.onGitHubEvent({ ...comment, id: "edited", action: "edited", commentBody: "second version" });
+  await f.plane.onGitHubEvent({ ...comment, id: "another", commentId: 12, commentBody: "another comment" });
+  assert.equal(f.calls.sends.length, 1);
+  assert.deepEqual(f.calls.edits.map(e => e.messageId), ["m1", "m1"]);
+  assert.match(f.calls.edits[1]!.message.previewText!, /最新 2 条动态.*second version/s);
+  assert.doesNotMatch(f.calls.edits[1]!.message.previewText!, /first version/);
+  assert.deepEqual(f.store.listHandoffEventsAfter("900").map(h => h.kind), ["github_digest"]);
+  assert.deepEqual(f.store.db.prepare("SELECT event_id, action FROM discord_deliveries ORDER BY rowid").all().map(r => [r.event_id, r.action]),
+    [["created", "send"], ["edited", "edit"], ["another", "edit"]]);
+});
+
+test("digest window slides, isolates objects, retries temporary failures and replaces only deleted cards", async context => {
+  const f = fixture(context);
+  const comment: GitHubEvent = { id: "a", repository: repo.repository, number: 7, commentId: 11,
+    type: "IssueCommentEvent", action: "created", url: "https://github.com/owner/project/issues/7", commentBody: "first version" };
+  const start = Date.UTC(2026, 0, 1);
+  f.setClock(start);
+  await f.plane.onGitHubEvent(comment);
+  await f.plane.onGitHubEvent({ ...comment, number: 8, id: "b" });
+  await f.plane.onGitHubEvent({ ...comment, commentTarget: "pull_request", id: "pr" });
+  assert.equal(f.calls.sends.length, 3);
+  f.setClock(start + 299_000);
+  await f.plane.onGitHubEvent({ ...comment, id: "c", commentId: 12 });
+  f.setClock(start + 598_000);
+  const field: GitHubEvent = { ...comment, type: "IssuesEvent", action: "field_updated", commentId: undefined, id: "d", changeSummary: "ready" };
+  f.faults.discord = true;
+  await assert.rejects(f.plane.onGitHubEvent(field), /fixture Discord unavailable/);
+  assert.equal(f.store.db.prepare("SELECT 1 FROM discord_deliveries WHERE event_id='d'").get(), undefined);
+  assert.equal(f.calls.sends.length, 3);
+  f.faults.discord = false;
+  f.faults.unknownMessage = true;
+  await f.plane.onGitHubEvent(field);
+  f.faults.unknownMessage = false;
+  assert.equal(f.calls.sends.length, 4);
+  assert.match(f.calls.sends.at(-1)!.content, /最新 3 条动态.*ready/s);
+  await f.plane.onGitHubEvent({ ...field, id: "e", action: "labeled" });
+  assert.deepEqual(f.calls.edits.map(e => e.messageId), ["m1", "m1", "m1", "m4"]);
+  assert.deepEqual(f.store.db.prepare("SELECT action,message_id FROM discord_deliveries WHERE event_id IN ('d','e') ORDER BY rowid").all()
+    .map(r => [r.action, r.message_id]), [["send", "m4"], ["edit", "m4"]]);
+  f.setClock(start + 898_000);
+  await f.plane.onGitHubEvent({ ...comment, id: "f" });
+  assert.equal(f.calls.sends.length, 5);
+  assert.deepEqual(f.store.db.prepare("SELECT status,event_count FROM notification_digests WHERE object_number=7 AND object_kind='issue' ORDER BY window_started_at").all()
+    .map(r => [r.status, r.event_count]), [["closed", 4], ["active", 1]]);
+  assert.equal(f.store.listHandoffEventsAfter("900").length, 4);
+});
+
+test("PR opened, review submitted and merge reach memory immediately inside a shared window", async context => {
+  const f = fixture(context);
+  const event: GitHubEvent = { id: "open", type: "PullRequestEvent", number: 17, action: "opened", route: "agent",
+    repository: repo.repository, url: "https://github.com/owner/project/pull/17" };
+  await f.plane.onGitHubEvent(event);
+  await f.plane.onGitHubEvent({ ...event, id: "review", type: "PullRequestReviewEvent", action: "submitted", reviewState: "APPROVED" });
+  await f.plane.onGitHubEvent({ ...event, id: "merge", action: "closed", merged: true });
+  assert.equal(f.calls.sends.length, 1);
+  assert.deepEqual(f.calls.edits.map(e => e.messageId), ["m1", "m1"]);
+  assert.deepEqual(f.store.listHandoffEventsAfter("900").map(h => JSON.parse(h.payloadRedacted).deliveryId), ["open", "review", "merge"]);
+});
+
 test("GitHub events are deduplicated, filtered by author and routed by the string work ID", async context => {
   const f = fixture(context);
   // A numeric-looking work id is matched as a string; Number() would never find it.
@@ -949,12 +1030,20 @@ test("GitHub events are deduplicated, filtered by author and routed by the strin
   await f.plane.onGitHubEvent({ ...comment, id: "c2", actor: "self-bot" });
   assert.equal(f.calls.sends.length, 1, "excluded authors are not echoed");
   await f.plane.onGitHubEvent({ ...comment, id: "c3", route: "agent", commentBody: "no work named here" });
-  assert.equal(f.calls.sends.length, 2, "unmatched agent route posts the read-only triage result");
+  assert.equal(f.calls.memory.length, 0);
+  f.setClock(Date.UTC(2026, 0, 1, 0, 0, 25));
+  await f.plane.flushGitHubDigests();
+  assert.equal(f.calls.sends.length, 1);
+  assert.equal(f.calls.edits.length, 1);
+  assert.match(f.calls.edits[0]!.message.previewText!, /分流 \[REDACTED\]/);
   assert.match(f.calls.memory[0]!, /triage 900 只读分流/);
   assert.equal(f.calls.executor.length, 1, "an agent-routed event that names no work reaches no worker");
   await f.plane.onGitHubEvent({ ...comment, id: "c4", route: "agent" });
+  f.setClock(Date.UTC(2026, 0, 1, 0, 0, 50));
+  await f.plane.flushGitHubDigests();
   assert.equal(f.calls.executor.length, 2, "an agent-routed event that names a work still reaches that worker");
-  assert.equal(f.calls.sends.length, 2);
+  assert.equal(f.calls.sends.length, 1);
+  assert.equal(f.calls.edits.length, 1);
 });
 
 test("a merged PR of the Bot's own repository by an authorized GitHub approver records a gate and offers the deployment card once", async context => {
@@ -1234,7 +1323,7 @@ test("fleet inspection scopes live rows and exposes the stepped lease identity",
   const view = JSON.parse(await f.runTool("inspect_fleet", { repo: repo.repository.toUpperCase() }, ops));
   assert.deepEqual(view.currentChannel, { channelId: "901", alias: "901", kind: "ops", role: "ops", repo: null });
   assert.equal(view.currentChannelLeaseWorkId, null);
-  assert.deepEqual(view.works[0], { workId: "w_fleet", repo: repo.repository, channelId: "900", inCurrentChannel: false, branchName: "durable/fixture",
+  assert.deepEqual(view.works[0], { workId: "w_fleet", mode: "coding", links: [], repo: repo.repository, channelId: "900", inCurrentChannel: false, branchName: "durable/fixture",
     deliveryReadiness: null, pendingActions: [], latestStepSummary: null,
     status: "idle_warm", piSessionId: "pi_fixture", currentStepSeq: 3, consumedStepSeq: 2,
     idleSinceAt: f.store.getWork(work.workId)?.idleSinceAt, hibernatedAt: null, herdrAddress: "t1", objective: "Fix [REDACTED]", summary: null, errorReason: null });
@@ -1459,6 +1548,42 @@ test("step dispatch creates and continues the single lease and projects only new
   const continuation = f.store.getBucketTurnByMessage("900", "m3")!;
   assert.equal(f.store.getWork(work.workId)?.lastProjectedTurnSeq, continuation.turnSeq);
   assert.equal(continuation.linkedWorkId, work.workId);
+});
+
+test("normalized PR title and body refresh the branch graph while an older event cannot regress it", async context => {
+  const f = fixture(context);
+  const work = f.store.createChannelLease({ workId: "w_pr", repo: repo.repository, channelId: "900", objective: "Implement" });
+  f.store.updateWork(work.workId, { branchName: "durable/pr" });
+  const event: GitHubEvent = { id: "draft", type: "PullRequestEvent", repository: repo.repository, action: "opened", at: "2026-01-01T00:00:00Z",
+    title: "Refs #9", pullRequestBody: "Closes #10, fixes #11 and resolves #12", number: 27, draft: true, ref: "refs/heads/durable/pr",
+    url: "https://github.com/owner/project/pull/27" };
+  await f.plane.onGitHubEvent(event);
+  const graph = () => f.store.graph.describeWorkContext(repo.repository, work.workId);
+  assert.deepEqual(graph().issues.sort((a,b) => a-b), [9,10,11,12]);
+  assert.match(f.calls.sends[0]!.content, /PR #27 .*draft.*refs Issue #9/);
+  await f.plane.onGitHubEvent({ ...event, id: "closed", action: "closed", draft: false, pullRequestBody: "Closes #10", at: "2026-01-02T00:00:00Z" });
+  await f.plane.onGitHubEvent({ ...event, id: "late" });
+  assert.deepEqual(graph().issues.sort((a,b) => a-b), [9,10]);
+  assert.match(graph().lines[0]!, /PR #27 .*closed/);
+});
+
+test("receipt and PR relations are visible in fleet, lease context and both card surfaces", async context => {
+  const f = fixture(context);
+  const workId = "w_graph";
+  f.store.createChannelLease({ workId, repo: repo.repository, channelId: actor.channelId, objective: "Deliver" });
+  f.store.createWorkStep({ workId, intent: "prepare", contextPath: "ctx", receiptPath: "receipt" });
+  f.store.settleWorkStep({ workId, stepSeq: 1, outcomeStatus: "completed", summary: "Prepared",
+    linkedObjects: [{ kind: "pull_request", number: 247, relation: "implements" }] });
+  f.store.transitionWork(workId, "idle_warm");
+  f.store.graph.observe(repo.repository, 247, { kind: "pull_request", title: "Refs #243", state: "open", draft: true,
+    headSha: "a".repeat(40), merged: false, closedAt: null, updatedAt: "2026-01-01T00:00:00Z" });
+  await f.plane.onWorkUpdate({ workId, status: "idle_warm", summary: "Prepared", stepSeq: 1, reason: null });
+  await f.plane.onGitHubEvent({ repository: repo.repository, type: "IssuesEvent", id: "i", number: 243, action: "labeled",
+    url: "https://github.com/owner/project/issues/243" });
+  await f.plane.handleMessage(message("检查交付状态"));
+  const line = "Work w_graph ↔ PR #247 (draft) → refs Issue #243";
+  assert.deepEqual(JSON.parse(await f.runTool("inspect_fleet", {})).works[0].links, [line]);
+  for (const text of [f.calls.sends[0]!.content, f.calls.sends[1]!.content, f.calls.asks[0]!.activeLeasesSummary!]) assert.ok(text.includes(line), text);
 });
 
 test("pending delivery stays visible in fleet, conversation and the hibernated card", async context => {
@@ -1787,11 +1912,14 @@ test("a late PR branch event reaches the originating topic's day-two bucket once
   assert.deepEqual(f.calls.inventory, []);
   assert.equal(f.store.getActiveBucket("900"), undefined);
   const handoffs = f.store.listHandoffEventsAfter("903");
-  assert.deepEqual(handoffs.map(item => [item.kind, item.workId]), [["late_github_event", work.workId]]);
+  assert.deepEqual(handoffs.map(item => [item.kind, item.workId]), [["github_digest", work.workId]]);
   assert.equal(JSON.parse(handoffs[0]!.payloadRedacted).bucketId, active.bucketId);
   await f.plane.onGitHubEvent({ ...event, id: "late-triage", route: "agent", ref: "durable/topic" });
+  f.setClock(new Date(2026, 0, 2, 4, 1).getTime());
+  await f.plane.flushGitHubDigests();
   assert.match(f.calls.memory.at(-1)!, /^triage 903 只读分流/);
-  assert.equal(f.calls.sends.at(-1)!.content, "分流 [REDACTED]");
+  assert.equal(f.calls.edits.at(-1)!.messageId, "m2");
+  assert.ok(f.calls.edits.at(-1)!.message.previewText!.includes("分流 [REDACTED]"));
   assert.deepEqual(f.calls.executor, []);
 
   const live = f.store.createWork({ workId: "w_live", repo: repo.repository, channelId: "903", objective: "Live work" });
@@ -1799,6 +1927,8 @@ test("a late PR branch event reaches the originating topic's day-two bucket once
   f.store.transitionWork(live.workId, "idle_warm");
   const sentBefore = f.calls.sends.length;
   await f.plane.onGitHubEvent({ ...event, id: "live-pr", route: "agent" });
+  f.setClock(new Date(2026, 0, 2, 4, 2).getTime());
+  await f.plane.flushGitHubDigests();
   assert.deepEqual(f.calls.executor, ["deliverLiveExternal w_live"]);
   assert.equal(f.calls.sends.length, sentBefore, "worker absorbed the event");
   assert.equal(f.store.listHandoffEventsAfter("903").at(-1)?.workId, live.workId);

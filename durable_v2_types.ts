@@ -32,6 +32,7 @@ export function isGitHubAuthorLogin(value: unknown): value is string {
 }
 export type GitHubAuthor = { id: number; login: string };
 export type PullRequestState = {
+  issueReferences?: { kind: "issue"; number: number; relation: string }[];
   title?: string | null;
   author?: GitHubAuthor;
   mergedBy?: GitHubAuthor | null;
@@ -68,7 +69,7 @@ export function eventIdentity(pointer: EventPointer, state: ObjectState, issueRe
   const { repository, object, event, action = "received", deliveryId } = pointer;
   let identity: (string | number | boolean | null)[];
   if (pointer.commentId) {
-    identity = [event, action, pointer.commentId, action === "edited" ? pointer.updatedAt ?? deliveryId : null];
+    identity = [event, action, pointer.commentId, action === "edited" ? deliveryId : null];
   } else if (pointer.reviewId) {
     identity = [event, action, pointer.reviewId, action === "edited" ? pointer.updatedAt ?? deliveryId : null];
   } else if (state.kind === "pull_request" && event === "pull_request") {
@@ -138,7 +139,8 @@ export function routeEventV2(
   }
   let semanticPart: string | null = null;
   if (pointer.commentId) {
-    semanticPart = `comment:${pointer.commentId}:${action === "edited" ? pointer.updatedAt ?? "" : ""}`;
+    // GitHub timestamps have second precision. Keep distinct deliveries for audit, coalesce by commentId in the digest.
+    semanticPart = `comment:${pointer.commentId}:${action === "edited" ? pointer.deliveryId : ""}`;
   } else if (pointer.reviewId) {
     semanticPart = `review:${pointer.reviewId}:${action === "edited" ? pointer.updatedAt ?? "" : ""}`;
   } else if (state?.kind === "issue") {

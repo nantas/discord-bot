@@ -13,7 +13,7 @@ import { ControlStore } from "./control_store.ts";
 import { openConversationMemory, type ConversationPort } from "./conversation_memory.ts";
 import { createDiscordPort, listenDiscord, registerCommands, type DeployInteractions } from "./discord_port.ts";
 import { EventBus, routedEvent, type EventBusPorts } from "./event_bus.ts";
-import { createGitHubObjectReader, createGitHubPullRequestActivityReaders, createRecentGitHubObjectsReader, createV2ObjectReader } from "./event_github.ts";
+import { createGitHubRelatedPullRequestReader, createGitHubObjectReader, createGitHubPullRequestActivityReaders, createRecentGitHubObjectsReader, createV2ObjectReader } from "./event_github.ts";
 import { EventStore } from "./event_store.ts";
 import { createRelayTransport, type RelayTransport } from "./event_relay.ts";
 import { startHealthServer, type HealthSnapshot } from "./health_contract.ts";
@@ -140,6 +140,7 @@ export async function openControlRuntime({ store, policy, port, github, githubAp
     readHandoffEvents: (channelId, afterSeq) => store.listHandoffEventsAfter(channelId, afterSeq) }).catch(error => { throw new Error("无法打开 Pi Durable SQLite 状态", { cause: error }); });
 
   const readObject = createGitHubObjectReader(requestGitHub, undefined, true);
+  const relatedPullRequests = createGitHubRelatedPullRequestReader(requestGitHub);
   const eventBus = new EventBus(store, eventTransport,
     () => policy.current().legacyWorkflows, {
       readObject, v2Workflows: () => new Map(policy.current().workflows.map(workflow => [workflow.repository, workflow])),
@@ -150,7 +151,26 @@ export async function openControlRuntime({ store, policy, port, github, githubAp
         if (identity?.full_name?.toLowerCase() !== repository.toLowerCase() || typeof identity.id !== "number" || identity.id <= 0) throw new Error(`repository_identity_mismatch:${repository}`);
         return identity.id;
       } }).readObjectV2,
-      routeV2: async intent => { await plane.onGitHubEvent(routedEvent(intent.pointer, intent.workflow, intent.state, intent.eventKey, intent.route, intent.commentBody)); },
+      async onObjectEvent(pointer, ref, state, signal) {
+        const repository = ref.repository.fullName.toLowerCase();
+        const number = ref.object.number;
+        store.graph.observe(repository, number, state);
+        if (state.kind !== "issue" || pointer.event !== "issues") return;
+        const related = await relatedPullRequests.list(ref, { repository }, signal).catch(error => {
+          if (!signal?.aborted) report("读取关联 PR 失败", error, { component: "event_bus", errorKey: "related_pr", level: "warn" });
+          return [];
+        });
+        if (!related.length || signal?.aborted) return;
+        store.atomic(() => {
+          for (const pr of related) if (pr.snapshot) {
+            store.graph.upsertGitHubObject({ repo: repository, kind: "pull_request", number: pr.number, ...pr.snapshot });
+          }
+          store.graph.upsertObjectLinks(repository, related.map(pr => ({ fromKind: "pull_request", fromId: pr.number,
+            kind: "issue", number, relation: "refs", source: "timeline" })));
+        });
+      },
+      flushDigests: () => plane.flushGitHubDigests(),
+      routeV2: async intent => { await plane.onGitHubEvent(routedEvent(intent.pointer, intent.workflow, intent.state, intent.eventKey, intent.route, intent.commentBody, intent.changeSummary)); },
       readRecentObjects: createRecentGitHubObjectsReader(requestGitHub),
       pullRequestActivity: { ...createGitHubPullRequestActivityReaders(requestGitHub), isSelfAuthor },
       enqueueAnnouncement: (workflow, event) => plane.onGitHubEvent({ ...event, repository: workflow.repository.toLowerCase() }),

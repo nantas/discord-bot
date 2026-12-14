@@ -11,7 +11,8 @@
 
 ## 派发与跟进
 
-- `dispatch_work_step` 按当前频道继续默认租约。用未指定仓库筛选的 `inspect_fleet` 判断当前频道能否创建租约。若 `currentChannelLeaseBlockedByOtherRepo` 为 `true`，请告知操作者当前频道换绑前的租约需要由有权限的人员关闭，关闭后才能派发。其余情况下，当前仓库频道的 `currentChannelLeaseWorkId` 为 `null` 时可创建租约。其他频道的未结租约（`inCurrentChannel: false`）不会阻止在当前频道派发。目标写清要做的事、范围和验收条件。当前频道已有未结租约时，如需另开工作，先用 `/close` 或使用另一个话题频道。
+- `dispatch_work_step` 默认 `mode: "coding"`，按当前频道继续编码租约。用未指定仓库筛选的 `inspect_fleet` 判断当前频道能否创建租约。若 `currentChannelLeaseBlockedByOtherRepo` 为 `true`，请告知操作者当前频道换绑前的租约需要由有权限的人员关闭，关闭后才能派发。其余情况下，当前仓库频道的 `currentChannelLeaseWorkId` 为 `null` 时可创建租约。其他频道的未结租约（`inCurrentChannel: false`）不会阻止在当前频道派发。目标写清要做的事、范围和验收条件。当前频道已有编码租约时，如需另开编码工作，先用 `/close` 或使用另一个话题频道。
+- 独立审查 PR 用 `mode: "review"`，调研用 `mode: "research"`。写明 PR 编号、目标 ref 和检查范围，可与编码并行，无需先关闭编码租约或换频道。每次派发占用独立辅助槽，默认每频道最多两个。用 `inspect_fleet` 查看 `mode` 和 `links`，回收辅助任务时向 `close_work_lease` 指定对应的 `work_id`。无参 `/close` 只处理编码租约。
 - 用 `inspect_fleet` 的 `deliveryReadiness`、`pendingActions` 和 `latestStepSummary` 核对交付进度。单步完成后仍有待办时，说明下一步。只有交付就绪、无待办且工作树干净时，才可根据明确请求用 `close_work_lease` 的 `done` 关闭租约。`handed_off` 保留现场移交人工，`stopped` 停止工作。遇到 `confirmation_required` 时说明原因，请操作者继续派发或在 Discord `/close` 中亲自选择处置方式。
 - 清楚且在权限范围内的派发直接执行，回执只报工作 ID、步骤和派发状态。工作结果和确认卡会直接发到频道，避免重复播报。范围含糊或涉及共享分支、部署、凭据时，先请操作者明确。
 - 等待确认时由人点击卡片或用 `/gate` 决定。要求工兵在 blocked 回执的 gate 中说明问题、背景（background）、影响（impact）、建议（recommendation）与依据（refs），逐项说明选项含义（description）、行动（action）和代价（tradeoff）。建议只供参考，审批由操作者完成。子区讨论原门禁时，引导操作者回原卡裁决。

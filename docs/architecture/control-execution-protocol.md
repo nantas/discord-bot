@@ -12,13 +12,13 @@
 
 进程内只读工具包括 `inspect_fleet`、`search_past_buckets`、`read_repo_at_ref` 和 `github_ask_tools`。历史检索限定频道或同仓，Git 检视只读取受信仓库基准分支对象。查询状态、Issue、代码及普通事件分流无需工作树或 Herdr 进程。
 
-编码工具 `dispatch_work_step` 默认续接频道唯一未结租约，无租约时创建；已有未结租约时请求新租约须先关闭或移交原租约。`close_work_lease` 支持完成、停止或人工移交。`inspect_fleet` 和对话的未结租约摘要展示最近已结算步骤的摘要、交付就绪度和待办。`inspect_fleet` 提供 `currentChannel`、`currentChannelLeaseWorkId`、冲突时的 `currentChannelLeaseBlockedByOtherRepo` 和 `works[].inCurrentChannel`。频道换绑后若仍有旧仓未结租约，派发会被阻止且不暴露旧租约的 `workId`；须由具备原仓权限的操作者关闭旧租约，或使用其他话题频道。
+`dispatch_work_step` 的 `mode` 默认为 `coding`，续接频道或子区唯一未结编码租约，缺席时创建。显式新开第二条编码租约前须结束原编码租约。`review` 和 `research` 每次派发都申请独立辅助槽，可以与编码并行。`ControlStore` 在写事务中检查辅助租约总数，`maxAuxiliaryPerChannel` 默认 2，等待裁决、热待命和休眠都占用原槽位。部署记录由 `is_deployment` 独立标记，旧 `deploy-*` 记录在升级时识别。`close_work_lease` 支持完成、停止或人工移交。`inspect_fleet` 和对话的未结租约摘要展示最近已结算步骤的摘要、交付就绪度和待办。`inspect_fleet` 提供 `works[].mode`、`works[].links`、`currentChannel`、指向编码租约的 `currentChannelLeaseWorkId`、冲突时的 `currentChannelLeaseBlockedByOtherRepo` 和 `works[].inCurrentChannel`。频道换绑后若仍有旧仓未结租约，派发会被阻止且不暴露旧租约的 `workId`；须由具备原仓权限的操作者关闭旧租约，或使用其他话题频道。
 
 | 命令 | 行为 |
 | --- | --- |
 | `/status`、`/works [all]`、`/gates`、`/frictions` | 查询状态、工作、门禁及摩擦。 |
 | `/reload`、`/repos` | 热加载配置或管理仓库注册表。 |
-| `/buckets [关键词]`、`/close [handoff]` | 斜杠命令：查询历史桶或关闭、移交当前租约；`/close` 不接受 `workId`。 |
+| `/buckets [关键词]`、`/close [handoff]` | 斜杠命令：查询历史桶或关闭、移交当前租约；`/close` 仅作用于编码租约且不接受 `workId`。辅助工作使用对应卡片或 `close_work_lease` 的 `work_id` 独立回收。 |
 | `/stop [workId] [handoff]` | 文本命令：无参按 `/close` 检查交付条件，`handoff` 记为 `handed_off`，指定 `workId` 默认记为 `stopped`。 |
 | `/gate <gateId> <选项> [说明]` | 文本命令，保留给无障碍和自动化调用。门禁卡也可直接裁决或打开「附说明裁决…」表单。 |
 | `/deploy` | 在启用时预检并确认独立发布。 |
@@ -29,7 +29,7 @@
 
 ## 隔离启动与回执
 
-执行器在受信根下的专用非基线分支启动 Pi。每步按回合游标导出脱敏增量和此前回执，写入 `stateDir/works/<workId>/steps/step-<seq>-context.md`。首次派发、热续接、冷唤醒和重启后补发都使用同一份步骤说明。`hc send` 消息、`task.md` 和步骤上下文首部均写明 `workId`、当前 `stepSeq`、`contextPath` 和唯一的 `receiptPath`。门禁裁决续接也使用这个首部，正文保留脱敏后的决定和说明。
+执行器按 `workId` 分别创建专用非基线分支，在受信根下的独立工作树启动 Pi。审查和调研的 `task.md` 要求只读检视指定 ref，结果写入本工作回执。隔离依赖独立工作树和分支，只读要求由任务说明约束。每步按回合游标导出脱敏增量和此前回执，写入 `stateDir/works/<workId>/steps/step-<seq>-context.md`。首次派发、热续接、冷唤醒和重启后补发都使用同一份步骤说明。`hc send` 消息、`task.md` 和步骤上下文首部均写明 `workId`、当前 `stepSeq`、`contextPath` 和唯一的 `receiptPath`。门禁裁决续接也使用这个首部，正文保留脱敏后的决定和说明。
 
 工兵每次都要重读 `task.md` 和当前步骤上下文。历史回执只读，禁止覆盖或复用此前的序号和路径。只向当前 `receipts/step-<seq>.json` 发布含相同 `stepSeq` 的 v3 JSON，先在同目录写完临时文件，再原子 `rename`，目标已存在时停止。执行器在创建工作树和步骤目录前、首次发送前分别检查目标冲突，保留意外文件。`pending` 步骤仅在有 `step_send:<workId>:<seq>` 发送意图且结果未知时可凭合法回执恢复。每步按序消费，首次结算固化到 `work_steps`。
 
@@ -105,6 +105,14 @@ Discord 全文不再生成 `.md` 附件。通用 HumanGate 从持久脱敏快照
 仅在获准人员点击公开原卡「展开到子区」（`cpt:`）时向 Discord 创建子区，自动归档时间 4,320 分钟。同一来源消息串行处理，创建成功后登记 `channel_threads`，按每条至多 1,900 字发送完整脱敏资料。首条附原卡链接，每次成功累加 `seeded_chunk_count`。缺少创建权限时不登记，提示改用阅读器。发文中断后再次点击，按持久进度从原始脱敏快照补发剩余分块，每块重试使用相同的消息 nonce。全部发送成功后，重复点击只私密返回已有子区的跳转入口。子区可见范围取决于 Discord 父频道权限，Bot 需要 Create Public Threads 与 Send Messages in Threads。
 
 未登记子区静默忽略。已登记子区要求父频道仍绑定原仓库，沿用其当前策略并独立分桶、同步水位和接收交接事件。`/workflow` 和 `/channel` 等管理命令在子区使用父频道的实时授权。修改配置仍需全局运维权限，确认时复核发起者和原子区。首次对话注入原卡脱敏资料与工作、分支信息，不读取父频道对话历史。子区内历史检索限定本子区。编码工作使用 `works.channel_id = works.thread_id = thread_id`，按子区续接租约，结果卡和新门禁只发送到本子区，不显示嵌套展开入口。原门禁只能在原频道裁决。
+
+## GitHub 对象关系与投递
+
+- `ObjectGraphStore` 在 `github_objects` 按仓库、类型和编号更新对象，忽略较旧状态。`object_links` 保存 v3 回执、工作 ID 提及、分支匹配、PR 标题与正文中的 `Refs`、`Closes`、`Fixes` 和 `Resolves #N`，以及 Issue 时间线中经校验的同仓 PR 引用。首次升级回填已有回执。结果卡和动态卡均可显示 `Work w_123 ↔ PR #247 (draft) → refs Issue #243`，已知 PR 状态使用 draft、open、merged 或 closed。
+- `issues/*` 的状态、标签、类型和阶段变化随通知推进快照基线。离线对账只为有具体差异的字段生成 `issue_snapshot/changed`，投递时再次校验最新状态和在途 webhook。时间戳变化、标签重排和空差异静默处理。
+- `agent` 路由在 `github_agent_queue` 中按同仓同对象等待最后一项事件后 25 秒。EventBus 轮询到期对象，将相同 `commentId` 的最后版本交给一次只读分流或原工兵。进程重启后继续等待，失败保留队列供重试。PR 开启、合并和提交评审立即处理。
+- `GitHubDigestEngine` 按频道、仓库、类型和对象编号复用 `notification_digests` 中最近一次更新未满 5 分钟的窗口。第一条发卡，后续条目原地编辑；相同评论 ID 替换旧内容，账本保留最近 50 项，卡片显示最近 6 项。Discord 返回未知消息 10008 时重发并更新消息 ID，其他失败重试原操作。`discord_deliveries` 为每个参与发送或编辑的事件记录投递键、消息 ID、动作和时间，以 `event_id` 对应 `event_inbox`。只交给工兵的事件无需发卡。
+- `handoff_events` 对普通通知每窗口只写一次 `github_digest`，保留来源桶、目标仓库、简短动态和关系。PR 开启、合并、提交评审和直接匹配未结租约时追加关键摘要。对话水位线继续识别旧 `late_github_event`，缺少对象编号的旧事件沿用原投递协议。
 
 ## 发布确认
 

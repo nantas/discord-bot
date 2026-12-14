@@ -19,6 +19,70 @@ function store(context: TestContext, suffix = "", knownSecrets: () => readonly s
   return { control, stateDir, db: control.db };
 }
 
+test("W1 receipts, historical handoffs and deployments survive the graph and digest migration twice", context => {
+  const { control, stateDir, db } = store(context);
+  const repo = "owner/repo", channelId = "123", workId = "w_old";
+  control.createChannelLease({ workId, repo, channelId, objective: "code" });
+  control.createWork({ workId: "deploy-123", repo, channelId: "124", objective: "deploy" });
+  control.createWorkStep({ workId, intent: "test", contextPath: "ctx", receiptPath: "receipt" });
+  control.settleWorkStep({ workId, stepSeq: 1, outcomeStatus: "completed", linkedObjects: [{ kind: "pull_request", number: 247, relation: "implements" }] });
+  db.exec(`
+    ALTER TABLE works DROP COLUMN mode;
+    ALTER TABLE works DROP COLUMN is_deployment;
+    DROP TABLE github_objects;
+    DROP TABLE object_links;
+    DROP TABLE github_agent_queue;
+    DROP TABLE notification_digests;
+    DROP TABLE discord_deliveries;
+    DROP TABLE handoff_events;
+    CREATE TABLE handoff_events (
+      handoff_seq INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT NOT NULL, repo TEXT, work_id TEXT REFERENCES works(work_id),
+      step_seq INTEGER, kind TEXT NOT NULL CHECK(kind IN ('step_completed','gate_opened','gate_decided','step_failed','lease_closed','late_github_event')),
+      payload_redacted TEXT NOT NULL, created_at TEXT NOT NULL
+    ) STRICT;
+    INSERT INTO handoff_events VALUES(9,'123','owner/repo','w_old',1,'late_github_event','{}','2026-01-01');
+  `);
+  control.close();
+  for (let pass = 0; pass < 2; pass++) {
+    const ledger = new ControlStore(stateDir);
+    try {
+      assert.equal(ledger.findUnsettledChannelLease(channelId)?.mode, "coding");
+      assert.equal(ledger.findUnsettledChannelLease("124"), undefined);
+      assert.equal(ledger.getWork("deploy-123")?.status, "running");
+      if (!pass) {
+        ledger.graph.observe(repo, 247, { kind: "pull_request", state: "closed", draft: false, merged: true, headSha: "a".repeat(40),
+          closedAt: "2026-01-02T00:00:00Z", updatedAt: "2026-01-02T00:00:00Z", title: "Closes #243" });
+        ledger.appendHandoffEvent({ workId, channelId, repo, kind: "github_digest", payload: { notice: "merged" } });
+      }
+      assert.deepEqual(ledger.listHandoffEventsAfter(channelId).map(h => [h.handoffSeq, h.kind]), [[9, "late_github_event"], [10, "github_digest"]]);
+      assert.deepEqual(ledger.graph.describeWorkContext(repo, workId).lines, ["Work w_old ↔ PR #247 (merged) → closes Issue #243"]);
+      assert.deepEqual(ledger.graph.describeGitHubObject(repo, "issue", 243).workIds, [workId]);
+      assert.deepEqual(ledger.graph.describeGitHubObject("other/repo", "issue", 243).lines, []);
+      for (const table of ["github_objects", "object_links", "notification_digests", "discord_deliveries", "github_agent_queue"]) {
+        assert.ok(ledger.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table));
+      }
+      assert.deepEqual(ledger.db.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally { ledger.close(); }
+  }
+});
+
+test("auxiliary slots are counted independently per channel through hibernation and release", context => {
+  const { control } = store(context);
+  const start = (workId: string, mode: WorkRecord["mode"], channelId = "1") => control.createChannelLease({ workId, mode, channelId, repo: "o/r", objective: mode });
+  start("review1", "review");
+  start("research1", "research");
+  start("code1", "coding");
+  start("review2", "review", "2");
+  control.transitionWork("research1", "idle_warm");
+  control.transitionWork("research1", "hibernated");
+  assert.throws(() => start("review3", "review"), /channel_auxiliary_limit/);
+  assert.throws(() => start("code2", "coding"), /channel_lease_already_exists/);
+  control.transitionWork("research1", "done");
+  start("review3", "review");
+  assert.equal(control.findUnsettledChannelLease("1")?.workId, "code1");
+  assert.equal(control.auxiliaryCount("1"), 2);
+});
+
 test("legacy settled steps and new lease audits survive two database upgrades", context => {
   const dir = mkdtempSync(join(tmpdir(), "lease-audit-"));
   context.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -267,6 +331,7 @@ test("opening a populated legacy database twice is idempotent, violates no forei
         "bucket_turns", "bucket_turns_fts", "bucket_turns_fts_config", "bucket_turns_fts_data",
         "bucket_turns_fts_docsize", "bucket_turns_fts_idx", "channel_buckets", "channel_threads", "effects",
         "event_cursors", "frictions", "gates", "handoff_events", "lease_audit_log", "runtime_meta", "work_steps", "works",
+        "discord_deliveries", "github_agent_queue", "github_objects", "notification_digests", "object_links",
       ];
       assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()
         .map(row => String(row.name)), ["event_inbox", ...core].sort());
@@ -324,8 +389,9 @@ test("a fresh state directory gets the core tables, FTS5 shadow tables and pragm
   const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => String(row.name));
   assert.deepEqual(tables, [
     "bucket_turns", "bucket_turns_fts", "bucket_turns_fts_config", "bucket_turns_fts_data",
-    "bucket_turns_fts_docsize", "bucket_turns_fts_idx", "channel_buckets", "channel_threads", "effects",
-    "event_cursors", "frictions", "gates", "handoff_events", "lease_audit_log", "runtime_meta", "work_steps", "works",
+    "bucket_turns_fts_docsize", "bucket_turns_fts_idx", "channel_buckets", "channel_threads", "discord_deliveries", "effects",
+    "event_cursors", "frictions", "gates", "github_agent_queue", "github_objects", "handoff_events", "lease_audit_log",
+    "notification_digests", "object_links", "runtime_meta", "work_steps", "works",
   ]);
   assert.equal(db.prepare("PRAGMA foreign_keys").get()?.foreign_keys, 1);
   assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");

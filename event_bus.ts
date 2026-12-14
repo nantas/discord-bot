@@ -15,14 +15,15 @@ export type EventBusPorts = {
   /** Live configuration: a getter is read on every use; a fixed map is accepted for fixtures. */
   v2Workflows?: ReadonlyMap<string, WorkflowV2 & { configRevision: string }> | (() => ReadonlyMap<string, WorkflowV2 & { configRevision: string }>);
   readObjectV2?: (ref: ObjectRef, workflow: WorkflowV2, signal?: AbortSignal) => Promise<ObjectState>;
-  routeV2?: (intent: V2RouteDecision & { pointer: EventPointer; workflow: WorkflowV2; state?: ObjectState; commentBody?: string }, signal?: AbortSignal) => Promise<void>;
+  routeV2?: (intent: V2RouteDecision & { pointer: EventPointer; workflow: WorkflowV2; state?: ObjectState; commentBody?: string; changeSummary?: string }, signal?: AbortSignal) => Promise<void>;
   readRecentObjects?: ReadRecentGitHubObjects;
   pullRequestActivity?: PullRequestActivityReaders & { isSelfAuthor: (author: GitHubAuthor) => boolean };
   /** Routine news for the control plane to broadcast; it adds the repository and applies its own redaction gate. */
   enqueueAnnouncement?: (workflow: Pick<WorkflowV2, "repository" | "discordChannel">, event: GitHubEventInput) => void | Promise<void>;
   secrets?: SecretRedactionConfig;
-  // Synchronous durable observers commit with routing and can reconcile independently.
-  onObjectEvent?: (pointer: EventPointer, ref: ObjectRef, title?: string | null, state?: ObjectState["state"]) => void;
+  // Project the verified object before routing so the first outbound card can read its graph.
+  onObjectEvent?: (pointer: EventPointer, ref: ObjectRef, state: ObjectState, signal?: AbortSignal) => void | Promise<void>;
+  flushDigests?: () => Promise<void>;
   onPending?: (operation: "relay" | "event" | "snapshot" | "discovery" | "pr_broadcast", id: string) => void;
 };
 
@@ -272,6 +273,7 @@ export class EventBus {
   private async process(signal?: AbortSignal): Promise<void> {
     await this.processInbox(signal);
     await this.reconcileIssues(signal);
+    if (!signal?.aborted) await this.ports.flushDigests?.();
     if (signal?.aborted || !this.ports.enqueueAnnouncement || !this.ports.pullRequestActivity) return;
     // Start after inbox processing settles, then let later ticks run even during a slow GitHub detail read.
     this.broadcasting ??= this.processPullRequestBroadcasts(signal)
@@ -294,7 +296,10 @@ export class EventBus {
       try {
         const announcement = await this.pullRequestAnnouncement(pointer, ref, workflow, state, signal);
         if (signal?.aborted) return;
-        if (announcement) await enqueue(workflow, announcement);
+        if (announcement) {
+          this.store.recordAnnouncement(position, announcement.id, announcement.commentBody);
+          await enqueue(workflow, announcement);
+        }
         this.store.finishPullRequestBroadcast(position, announcement ? "sent" : "skipped");
       } catch (error) {
         if (signal?.aborted) return;
@@ -318,11 +323,12 @@ export class EventBus {
     const common = { actor, at: pointer.receivedAt, action };
     if (pointer.event === "release" && releaseTag && isReleaseAnnouncement(action)) {
       if (this.store.releaseSeen(pointer, row.position)) return this.store.finish(row, "duplicate", "duplicate");
-      await enqueue(workflow, { ...common, id: stableKey("release-feed", pointer.repository.id, releaseId ?? releaseTag),
+      const id = stableKey("release-feed", pointer.repository.id, releaseId ?? releaseTag);
+      await enqueue(workflow, { ...common, id,
         type: "ReleaseEvent", url: `${base}/releases/tag/${encodeURIComponent(releaseTag)}`, tag: releaseTag,
         releaseId, at: publishedAt ?? pointer.receivedAt });
+      return this.store.finish(row, "processed", "unsubscribed", { eventKey: id, deliveryId: pointer.deliveryId, name: pointer.event, action: action! });
     } else return this.store.finish(row, "ignored", null);
-    this.store.finish(row, "processed", "unsubscribed");
   }
 
   private async pullRequestAnnouncement(pointer: EventPointer, ref: ObjectRef, workflow: Pick<Workflow, "repository">, state: PullRequestState,
@@ -366,14 +372,14 @@ export class EventBus {
     } else if (event === "issue_comment" && action === "created" && commentId) {
       const comment = await readers.readIssueComment(ref, workflow, commentId, signal);
       if (!comment || !external(comment.author)) return;
-      return { ...common, id: key("pr-issue-comment-feed", commentId), type: "IssueCommentEvent", action, commentTarget: "pull_request",
+      return { ...common, id: key("pr-issue-comment-feed", commentId), commentId, type: "IssueCommentEvent", action, commentTarget: "pull_request",
         actor: comment.author.login, commentBody: text(comment.body), url: comment.url };
     }
   }
 
-  private async readExternalIssueComment(pointer: EventPointer, ref: ObjectRef, workflow: WorkflowV2, allowEdited: boolean, signal?: AbortSignal) {
+  private async readExternalIssueComment(pointer: EventPointer, ref: ObjectRef, workflow: WorkflowV2, signal?: AbortSignal) {
     const readers = this.ports.pullRequestActivity;
-    const readableAction = pointer.action === "created" || (allowEdited && pointer.action === "edited");
+    const readableAction = pointer.action === "created" || pointer.action === "edited";
     if (!readableAction || !pointer.commentId || !readers) return;
     try {
       const comment = await readers.readIssueComment(ref, workflow, pointer.commentId, signal);
@@ -388,8 +394,9 @@ export class EventBus {
     const { number } = ref.object;
     const commentTarget = state.kind === "pull_request" ? "pull_request" : "issue";
     const text = (value?: string | null) => value ? redactSecretText(value, this.ports.secrets?.() ?? []) : undefined;
-    return { id: stableKey(commentTarget === "pull_request" ? "pr-issue-comment-feed" : "issue-comment-feed", ref.repository.id, number, comment.commentId),
-      at: pointer.receivedAt, type: "IssueCommentEvent", action: "created", commentTarget, actor: comment.author.login,
+    const id = stableKey(commentTarget === "pull_request" ? "pr-issue-comment-feed" : "issue-comment-feed", ref.repository.id, number, comment.commentId);
+    return { id: pointer.action === "edited" ? stableKey(id, "edited", pointer.deliveryId) : id,
+      at: pointer.receivedAt, type: "IssueCommentEvent", action: pointer.action, commentId: comment.commentId, commentTarget, actor: comment.author.login,
       number, title: text(state.title), commentBody: text(comment.body), url: comment.url,
       ...(state.kind === "pull_request" && state.headRef ? { ref: state.headRef } : {}) };
   }
@@ -404,28 +411,37 @@ export class EventBus {
         if (pointer.action === "opened" && this.store.discoveredOpening(row, ref)) return this.store.finish(row, "duplicate", "duplicate");
         const state = await this.current(ref, v2Workflow, signal);
         if (isStale(pointer, state)) return this.store.finish(row, "stale", "stale");
+        const changeSummary = pointer.event === "issue_snapshot" && state.kind === "issue" ? this.store.snapshotSummary(row, ref, state) : undefined;
+        if (pointer.event === "issue_snapshot" && !changeSummary) return this.store.finish(row, "stale", "stale");
+        await this.ports.onObjectEvent?.(pointer, ref, state, signal);
+        if (signal?.aborted) return;
         const decision = EventBus.route(v2Workflow, pointer, state);
-        const broadcast = decision.route === "notice" && state.kind === "pull_request" &&
+        let eventId = decision.eventKey;
+        let commentBody: string | undefined;
+        const broadcast = decision.route === "notice" && state.kind === "pull_request" && pointer.event !== "issue_comment" &&
           !!this.ports.pullRequestActivity && !!this.ports.enqueueAnnouncement && isPullRequestBroadcast(pointer, state);
         if (!broadcast) {
           if (pointer.event === "issue_comment") {
-            const comment = await this.readExternalIssueComment(pointer, ref, v2Workflow, decision.route === "agent", signal);
+            const comment = await this.readExternalIssueComment(pointer, ref, v2Workflow, signal);
             if (signal?.aborted) return;
             if (comment) {
+              const announcement = this.issueCommentAnnouncement(pointer, ref, state, comment);
+              commentBody = announcement.commentBody;
               if (decision.route === "notice" && this.ports.enqueueAnnouncement) {
-                await this.ports.enqueueAnnouncement(v2Workflow, this.issueCommentAnnouncement(pointer, ref, state, comment));
+                eventId = announcement.id;
+                await this.ports.enqueueAnnouncement(v2Workflow, announcement);
               } else {
                 await this.ports.routeV2({ ...decision, pointer: { ...pointer, actor: comment.author.login }, workflow: v2Workflow, state,
-                  commentBody: comment.body ? redactSecretText(comment.body, this.ports.secrets?.() ?? []) : undefined }, signal);
+                  commentBody }, signal);
               }
             }
           } else {
-            await this.ports.routeV2({ ...decision, pointer, workflow: v2Workflow, state }, signal);
+            await this.ports.routeV2({ ...decision, pointer, workflow: v2Workflow, state, changeSummary }, signal);
           }
         }
         const storedEvent: StoredInboxEvent = {
           deliveryId: pointer.deliveryId,
-          eventKey: decision.eventKey,
+          eventKey: decision.eventKey, eventId, changeSummary, commentBody,
           name: pointer.event,
           action: pointer.action ?? "received",
         };
@@ -433,10 +449,8 @@ export class EventBus {
           if (broadcast) this.store.queuePullRequestBroadcast(row.position);
           if (state.kind === "issue" && v2Workflow.stageSource && isIssueTransition(pointer)) {
             this.watchIssue(ref);
-            const snapshot = this.store.snapshot(ref, state, this.now() + v2Workflow.stageSource.reconcileSeconds * 1_000);
-            if (!snapshot.baseline && snapshot.changed) this.store.queueSnapshot(ref, state, snapshot.revision, this.now());
+            this.store.snapshot(ref, state, this.now() + v2Workflow.stageSource.reconcileSeconds * 1_000);
           }
-          this.ports.onObjectEvent?.(pointer, ref, state.title, state.state);
           this.store.finish(row, "processed", "unsubscribed", storedEvent, state);
         });
         return;
@@ -447,17 +461,16 @@ export class EventBus {
     if (ref.object.kind === "issue") this.watchIssue(ref);
     const state = await this.current(ref, workflow, signal);
     if (isStale(pointer, state)) return this.store.finish(row, "stale", "stale");
+    await this.ports.onObjectEvent?.(pointer, ref, state, signal);
     // A legacy workflow config only keeps object reconciliation and broadcasts alive. It no longer
     // dispatches transactions: the type/stage matrix, Dispatch Envelope and worker subscriptions are retired.
     this.store.atomic(() => {
       if (state.kind === "issue" && isIssueTransition(pointer)) {
-        const snapshot = this.store.snapshot(ref, state, this.now() + workflow.issue.stageSource.reconcileSeconds * 1_000);
-        if (!snapshot.baseline && snapshot.changed) this.store.queueSnapshot(ref, state, snapshot.revision, this.now());
+        this.store.snapshot(ref, state, this.now() + workflow.issue.stageSource.reconcileSeconds * 1_000);
       }
       if (state.kind === "pull_request" && this.ports.pullRequestActivity && this.ports.enqueueAnnouncement && isPullRequestBroadcast(pointer, state)) {
         this.store.queuePullRequestBroadcast(row.position);
       }
-      this.ports.onObjectEvent?.(pointer, ref, state.title, state.state);
       this.store.finish(row, "processed", "unsubscribed", { deliveryId: pointer.deliveryId,
         eventKey: eventIdentity(pointer, state, 0).eventKey, name: pointer.event, action: pointer.action ?? "received" }, state);
     });
@@ -471,14 +484,15 @@ export class EventBus {
       const workflow = this.workflow(ref);
       const v2 = this.v2Workflow(ref);
       const field = v2 ? v2.stageSource : workflow?.issue.stageSource;
-      if (!field) continue;
+      if (!field || this.store.hasPendingIssueTransition(ref)) continue;
       try {
         const current = await this.current(ref, (v2 ?? workflow)!, signal);
         if (current.kind !== "issue") throw new Error("invalid_issue_snapshot");
         const settledAt = this.now();
         this.store.atomic(() => {
+          if (this.store.hasPendingIssueTransition(ref)) return;
           const snapshot = this.store.snapshot(ref, current, settledAt + field.reconcileSeconds * 1_000);
-          if (!snapshot.baseline && snapshot.changed) this.store.queueSnapshot(ref, current, snapshot.revision, settledAt);
+          if (snapshot.changeSummary) this.store.queueSnapshot(ref, current, snapshot.revision, settledAt, snapshot.changeSummary);
         });
       } catch (error) {
         if (signal?.aborted) return;
@@ -506,14 +520,14 @@ const eventTypes: Record<string, GitHubEvent["type"]> = { issues: "IssuesEvent",
 
 /** A routed (non-broadcast) GitHub occurrence as the control plane sees it: untrusted text plus its workflow routing. */
 export function routedEvent(pointer: EventPointer, workflow: Pick<Workflow, "repository">, state: ObjectState | undefined, eventKey: string,
-  route: V2RouteDecision["route"], commentBody?: string): GitHubEvent & { route: V2RouteDecision["route"] } {
+  route: V2RouteDecision["route"], commentBody?: string, changeSummary?: string): GitHubEvent & { route: V2RouteDecision["route"] } {
   const number = "number" in pointer.object ? pointer.object.number : undefined;
   const repository = workflow.repository.toLowerCase();
   return {
     id: eventKey, type: eventTypes[pointer.event] ?? "IssuesEvent", repository, route,
     url: number === undefined ? `https://github.com/${repository}` : `https://github.com/${repository}/${pointer.object.kind === "pull_request" ? "pull" : "issues"}/${number}`,
     at: pointer.receivedAt, actor: pointer.actor, action: pointer.action ?? "received", number, title: state?.title ?? undefined,
-    commentBody, commentTarget: pointer.event === "issue_comment" && (pointer.object.kind === "issue" || pointer.object.kind === "pull_request")
+    commentBody, commentId: pointer.commentId, changeSummary, commentTarget: pointer.event === "issue_comment" && (pointer.object.kind === "issue" || pointer.object.kind === "pull_request")
       ? pointer.object.kind : undefined,
     merged: state?.kind === "pull_request" ? state.merged : undefined,
     ref: state?.kind === "pull_request" ? state.headRef : undefined,

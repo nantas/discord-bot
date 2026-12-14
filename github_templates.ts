@@ -18,6 +18,7 @@ export type GitHubEvent = {
   number?: number;
   title?: string;
   merged?: boolean;
+  draft?: boolean;
   mergedById?: string | number | null;
   headSha?: string;
   baseBranch?: string | null;
@@ -28,6 +29,7 @@ export type GitHubEvent = {
   pullRequestBody?: string;
   relatedIssueNumbers?: number[];
   changeSummary?: string;
+  commentId?: number;
   commentBody?: string;
   reviewState?: string;
   commentTarget?: "issue" | "pull_request" | "commit";
@@ -87,7 +89,7 @@ function lines(event: GitHubEvent): { head: string; details: string[] } {
         : event.action === "closed" ? `${tag} 议题${n} 已关闭`
         : event.action === "reopened" ? `${tag} 议题${n} 已重新打开`
         : `${tag} 议题${n} 更新（${line(event.action, 40) || "unknown"}）`;
-      return { head: title ? `**${head}**：${title}` : `**${head}**`, details: [] };
+      return { head: title ? `**${head}**：${title}` : `**${head}**`, details: [line(event.changeSummary, 500)] };
     }
     case "PullRequestEvent": {
       const head = event.action === "opened" ? `${tag} PR${n} 已提交`

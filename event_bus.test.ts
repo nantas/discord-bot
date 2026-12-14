@@ -242,20 +242,24 @@ for (const stage of [null, "ready"] as const) {
     } else {
       assert.deepEqual(f.routes, []);
       assert.deepEqual(f.announcements, [{ id: stableKey("issue-comment-feed", repo.id, issue.object.number, 5), at: time,
-        type: "IssueCommentEvent", action: "created", commentTarget: "issue", actor: outside.login, number: issue.object.number,
+        type: "IssueCommentEvent", action: "created", commentId: 5, commentTarget: "issue", actor: outside.login, number: issue.object.number,
         title: "Title [REDACTED]", commentBody: "Comment [REDACTED]", url: `${issueUrl}#issuecomment-5` }]);
     }
   });
 }
 
-test("v2 issue comment notice route skips edited and deleted issue or PR comments and comments without IDs or readers", async (context) => {
-  const readActivity = context.mock.fn(async () => new Response(null, { status: 404 }));
-  const f = issueCommentFixture(context, activityReaders(readActivity));
+test("notice verifies issue and PR edits, skips deletions, self edits and comments without IDs or readers", async (context) => {
+  const readActivity = context.mock.fn(async (input: RequestInfo | URL) => {
+    const id = Number(new URL(String(input)).pathname.split("/").at(-1));
+    return Response.json({ id, issue_url: id === 3 ? apiIssue : issueApiUrl, user: id === 6 ? selfCommentAuthors[0] : outside, body: "edited" });
+  });
+  const f = issueCommentFixture(context, { ...activityReaders(readActivity), isSelfAuthor: isSelfCommentAuthor });
   f.events.push(issueComment(1, issue, "edited"), issueComment(2, issue, "deleted"),
-    issueComment(3, pr, "edited"), issueComment(4, pr, "deleted"), { ...issueComment(5), commentId: undefined });
+    issueComment(3, pr, "edited"), issueComment(4, pr, "deleted"), { ...issueComment(5), commentId: undefined }, issueComment(6, issue, "edited"));
   await f.consume();
-  assert.equal(readActivity.mock.callCount(), 0);
-  assert.deepEqual(f.announcements, []);
+  assert.equal(readActivity.mock.callCount(), 3);
+  assert.deepEqual(f.announcements.map(a => [a.commentTarget, a.commentId, a.action, a.commentBody]),
+    [["issue", 1, "edited", "edited"], ["pull_request", 3, "edited", "edited"]]);
   assert.deepEqual(f.routes, []);
   assert.deepEqual(f.statuses(), f.events.map(() => ({ status: "processed" })));
 
@@ -554,6 +558,80 @@ test("consumes a real signed relay delivery and normalizes PR issue comments", a
   } finally { bus.close(); }
 });
 
+
+function fieldWorkflows(): EventBusPorts["v2Workflows"] {
+  return new Map([[repo.fullName, { version: 2, repository: repo.fullName, repoRoot: "/fake/repo", configRevision: "revision-1",
+    approval: { approverGroup: "maintainers", discord: true, github: true },
+    serviceIdentity: { actorId: "discord-bot", githubApp: "local-agent" }, routing: { defaultRoute: "notice" },
+    stageSource: { kind: "github-organization-issue-field", field: "stage", reconcileSeconds: 60 } }]]);
+}
+
+test("a failed field webhook cannot also escape as an offline snapshot while awaiting retry", async context => {
+  let state = issueState;
+  let fail = true;
+  const routes: string[] = [];
+  const f = fixture(context, {
+    v2Workflows: fieldWorkflows(), readObjectV2: async () => state,
+    routeV2: async intent => {
+      if (fail && intent.pointer.action === "field_added") throw new Error("temporary Discord error");
+      routes.push(intent.pointer.event);
+    },
+  }, new Map());
+  f.events.push(event(1, issue));
+  await f.consume();
+  f.advance();
+  state = { ...issueState, stage: "ready", updatedAt: later };
+  f.events.push(event(2, issue, { action: "field_added", updatedAt: later }));
+  await f.consume();
+  fail = false;
+  f.advance();
+  await f.bus.processOnce();
+  await f.bus.processOnce();
+  assert.deepEqual(routes, ["issues", "issues"]);
+});
+
+test("only offline substantive changes emit one nonempty v2 snapshot, including after a restart", async context => {
+  const routes: { event: string; summary?: string }[] = [];
+  let state: IssueState = { ...issueState, labels: ["a", "b"] };
+  const f = fixture(context, {
+    v2Workflows: fieldWorkflows(), readObjectV2: async () => state,
+    routeV2: async intent => { routes.push({ event: intent.pointer.event, summary: intent.changeSummary }); },
+  }, new Map());
+  f.events.push(event(1, issue));
+  await f.consume();
+  state = { ...state, stage: "ready", updatedAt: later };
+  f.events.push(event(2, issue, { action: "field_added", updatedAt: later }));
+  await f.consume();
+  f.advance();
+  state = { ...state, updatedAt: "2026-01-03T00:00:00Z", labels: ["b", "a", "a"] };
+  await f.bus.processOnce();
+  assert.equal(readRows(f.database, "SELECT status FROM event_inbox").length, 2);
+  state = { ...state, stage: "done", labels: ["b"] };
+  f.advance();
+  await f.bus.processOnce();
+  f.reopen();
+  await f.bus.processOnce();
+  assert.deepEqual(routes.map(route => route.event), ["issues", "issues", "issue_snapshot"]);
+  assert.match(routes.at(-1)!.summary!, /ready.*done.*标签变为 b/);
+  state = { ...state, stage: "review" };
+  f.advance();
+  await f.bus.processOnce();
+  f.events.push(event(3, issue, { action: "field_updated" }));
+  await f.consume();
+  assert.deepEqual(routes.map(route => route.event), ["issues", "issues", "issue_snapshot", "issues"]);
+});
+
+test("field_added advances the baseline without queuing an empty snapshot", async context => {
+  const f = fixture(context);
+  f.events.push(event(1, issue));
+  await f.consume();
+  f.state = { ...issueState, stage: "ready", updatedAt: later };
+  f.events.push(event(2, issue, { action: "field_added", updatedAt: later }));
+  await f.consume();
+  f.advance();
+  await f.bus.processOnce();
+  assert.deepEqual(readRows(f.database, "SELECT status FROM event_inbox"), [{ status: "processed" }, { status: "processed" }]);
+});
 
 test("snapshot polling persists a baseline, retries stage failure and sends verified transitions via the inbox across restarts", async (context) => {
   let failed = false;

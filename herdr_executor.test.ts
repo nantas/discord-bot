@@ -496,6 +496,29 @@ test("an unconfirmed terminal stop cannot complete a confirmed discard", async c
   assert.equal(h.herdr.terminals.size, 1);
 });
 
+test("review has a read-only task and its own terminal, receipt, branch and cleanup", async context => {
+  const h = await harness(context);
+  h.createWork(leaseId);
+  await dispatch(h);
+  const coding = h.store.getWork(leaseId)!;
+  const workId = "w-review";
+  h.store.createChannelLease({ workId, repo: coding.repo, channelId: channel, mode: "review", objective: "Review #5" });
+  assert.equal((await h.executor.dispatchStep({ workId, intentRedacted: "Review #5", contextMarkdown: "review only" })).outcome, "sent");
+  const review = h.store.getWork(workId)!;
+  for (const key of ["herdrAddress", "branchName", "worktreePath", "sessionPath", "receiptPath"] as const) {
+    assert.ok(review[key]);
+    assert.notEqual(review[key], coding[key]);
+  }
+  assert.match(readFileSync(review.taskPath!, "utf8"), /read-only review/);
+  h.receipt(workId, { version: 3, workId, stepSeq: 1, status: "completed", deliveryReadiness: "ready_to_close",
+    summary: "Reviewed", pendingActions: [], linkedObjects: [{ kind: "pull_request", number: 5, relation: "reviews" }] });
+  assert.equal((await h.executor.inspectOne(workId)).state, "idle_warm");
+  assert.equal((await h.executor.stop(workId, "done")).outcome, "committed_terminal");
+  assert.deepEqual(h.wt.cleaned, [review.worktreePath]);
+  assert.equal(h.herdr.terminals.get(coding.herdrAddress!)?.state, "live");
+  assert.deepEqual(h.store.getWork(leaseId), coding);
+});
+
 test("v3 delivery fields are validated and frozen, and v2 receipts remain readable", async context => {
   const v2 = { version: 2, workId: leaseId, stepSeq: 1, status: "completed", summary: "local work" };
   assert.deepEqual(parseStepReceipt(JSON.stringify(v2), leaseId, 1), { ok: true, receipt: v2 });
@@ -516,6 +539,7 @@ test("v3 delivery fields are validated and frozen, and v2 receipts remain readab
   assert.equal(step.deliveryReadiness, "pr_open");
   assert.deepEqual(step.pendingActions, ["review [REDACTED]"]);
   assert.deepEqual(step.linkedObjects, v3.linkedObjects);
+  assert.deepEqual(h.store.graph.describeGitHubObject("owner/repo", "pull_request", 5).workIds, [leaseId]);
   assert.equal((await h.executor.stop(leaseId, "done")).outcome, "confirmation_required");
   h.clock.now += idleTtlMs;
   await h.executor.reapIdleLeases();

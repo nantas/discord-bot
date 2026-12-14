@@ -32,6 +32,21 @@ function buttons(message: RenderedV2Message, accent: number) {
     item.type === C.Button && "custom_id" in item ? [item] : []) : []);
 }
 
+test("work and digest cards preserve the same graph line, redact updates and bound long entries", () => {
+  const links = ["Work w_123 ↔ PR #247 (draft) → refs Issue #243"];
+  const review = renderWorkStepCard({ repo: "owner/project", mode: "review", workId: "w_123", status: "idle_warm", stepSeq: 1, links }, secrets);
+  const news = renderGitHubEventCard({ id: "update", type: "IssuesEvent", repository: "owner/project", number: 243,
+    url: "https://github.com/owner/project/issues/243", title: hostile.repeat(30) }, secrets,
+    { links, entries: Array(6).fill(hostile.repeat(30)), triage: hostile.repeat(20) });
+  for (const card of [review, news]) {
+    assertValidV2Message(card);
+    assert.ok(card.previewText!.includes(links[0]!));
+    assert.ok(!JSON.stringify(card).includes(secret));
+  }
+  assert.match(review.previewText!, /review/);
+  assert.match(news.previewText!, /最新 6 条动态/);
+});
+
 test("gate, step and view ids round-trip, including legacy gates, while invalid fields fail closed", () => {
   const actions: CardAction[] = [{ kind: "decision", gateId, index: 0 }, { kind: "modal", gateId }, { kind: "submit", gateId },
     { kind: "close", workId: "w_123", stepSeq: 9 }, { kind: "handoff", workId: "w_123", stepSeq: 3 },

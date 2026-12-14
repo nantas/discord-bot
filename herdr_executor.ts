@@ -153,6 +153,7 @@ export function validateReceiptGate(value: unknown): ReceiptGateCheck {
 
 /** What the worker is told at launch. Paths are local to the Bot host and never leave it. */
 interface TaskInput {
+  mode?: WorkRecord["mode"];
   workId: string;
   objective: string;
   repo: string;
@@ -211,7 +212,9 @@ function renderTaskFile(input: TaskInput, step?: StepTarget): string {
     "## Rules",
     "",
     "1. Work only inside the isolated worktree. Never touch the repository's main checkout or another worktree.",
-    `2. Commit your changes on \`${input.branch}\`. Do not push, merge or open pull requests unless the goal says so.`,
+    input.mode && input.mode !== "coding"
+      ? `2. This is a read-only ${input.mode} task. Inspect the requested ref without switching branches. Do not change files, commit, push or publish. Report findings in the receipt.`
+      : `2. Commit your changes on \`${input.branch}\`. Do not push, merge or open pull requests unless the goal says so.`,
     "3. Do not read or print credentials, settings files or secrets. Never put tokens, passwords or private keys in the receipt.",
     `4. The receipt file \`${input.receiptPath}\` is the ONLY completion contract. The Bot does not read your transcript for an outcome.`,
     "",
@@ -584,7 +587,7 @@ export class HerdrExecutor {
     const receiptPath = join(dir, "receipt.json");
     const sessionPath = join(dir, "session.jsonl");
     const branch = worktreeBranch(work.workId);
-    writePrivateFile(taskPath, renderTask({ workId: work.workId, objective: redactOutbound(work.objective, this.secrets()), repo: repo.repository, worktreePath, branch, baseBranch: repo.baseBranch,
+    writePrivateFile(taskPath, renderTask({ workId: work.workId, mode: work.mode, objective: redactOutbound(work.objective, this.secrets()), repo: repo.repository, worktreePath, branch, baseBranch: repo.baseBranch,
       taskPath, receiptPath }));
     const prepared = this.store.atomic(() => {
       this.store.setRuntimeMeta(launchKey(work.workId), { sendState: "pending" } satisfies LaunchMeta);
@@ -873,7 +876,7 @@ export class HerdrExecutor {
       const branch = work.branchName ?? worktreeBranch(workId);
       const target: StepTarget = { workId, stepSeq, contextPath, receiptPath };
       writePrivateFile(contextPath, `${stepContract(target)}\n\n${redactOutbound(input.contextMarkdown, this.secrets())}`);
-      writePrivateFile(taskPath, renderStepTask({ ...target, objective: intent, repo: repo.repository, worktreePath, branch,
+      writePrivateFile(taskPath, renderStepTask({ ...target, mode: work.mode, objective: intent, repo: repo.repository, worktreePath, branch,
         baseBranch: repo.baseBranch, taskPath }));
       step = this.store.atomic(() => {
         const created = this.store.createWorkStep({ ...target, intent });

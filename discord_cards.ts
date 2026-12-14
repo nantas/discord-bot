@@ -2,7 +2,7 @@ import { ButtonStyle, ComponentType as C, MessageFlags, TextInputStyle, type API
   type APIComponentInContainer, type APIMessageComponent, type APIMessageTopLevelComponent,
   type APIModalInteractionResponseCallbackData, type APITextDisplayComponent } from "discord.js";
 import type { BasicWorkflowFields, ConfigPreview, RoutingFields } from "./config_admin.ts";
-import type { DeliveryReadiness } from "./control_store.ts";
+import type { DeliveryReadiness, WorkMode } from "./control_store.ts";
 import type { WorktreeCleanliness } from "./durable_worktree.ts";
 import type { GitHubEvent } from "./github_templates.ts";
 import { redactOutbound } from "./text_redact.ts";
@@ -323,7 +323,7 @@ export function renderCloseConfirmation(view: DeliveryView & { workId: string; s
   return card(colors.amber, parts, secrets);
 }
 
-export type WorkStepView = DeliveryView & { repo: string; workId: string; stepSeq: number; status: keyof typeof stepStates;
+export type WorkStepView = DeliveryView & { links?: readonly string[]; mode?: WorkMode; repo: string; workId: string; stepSeq: number; status: keyof typeof stepStates;
   branchName?: string | null; summary?: string | null; artifacts?: readonly string[]; actionsDisabled?: boolean; threadId?: string | null };
 export function renderWorkStepCard(view: WorkStepView, secrets: Secrets = []) {
   const { workId, stepSeq, status } = view;
@@ -339,15 +339,16 @@ export function renderWorkStepCard(view: WorkStepView, secrets: Secrets = []) {
       : "请用 `/close` 关闭当前租约，或用 `/close handoff` 移交人工。");
   const full = stepMarkdown({ summary: view.summary, artifacts: view.artifacts }, secrets);
   const parts: APIComponentInContainer[] = [text(`### [${headline(view.repo, secrets)}] ${heading}\n${hint}`)];
-  if (full.length > 2800) {
+  if (full.length > (view.links?.length ? 2500 : 2800)) {
     const summary = safeMarkdown(view.summary ?? "", secrets).trim();
     const artifacts = stepMarkdown({ artifacts: view.artifacts }, secrets);
     parts.push(separator);
-    if (summary) parts.push(text(excerptOf(summary, 1900)));
+    if (summary) parts.push(text(excerptOf(summary, view.links?.length ? 1600 : 1900)));
     if (artifacts) parts.push(text(excerptOf(artifacts, 800)));
     parts.push(text("-# 正文已节选。"));
   } else if (full) parts.push(separator, text(full));
-  parts.push(text(`-# 工作 \`${line(workId, secrets)}\`${view.branchName ? ` · 分支 \`${line(view.branchName, secrets)}\`` : ""}`));
+  if (view.links?.length) parts.push(text(line(view.links.join(" · "), secrets, 300)));
+  parts.push(text(`-# ${view.mode && view.mode !== "coding" ? `${view.mode} · ` : ""}工作 \`${line(workId, secrets)}\`${view.branchName ? ` · 分支 \`${line(view.branchName, secrets)}\`` : ""}`));
   if (controls) {
     parts.push(...rows((["close", "handoff"] as const).filter(kind => kind !== "close" || !incomplete).map(kind => button(encodeCustomId({ kind, workId, stepSeq }),
       kind === "close" ? "关闭并回收" : "移交人工", ButtonStyle.Secondary, disabled))));
@@ -607,8 +608,20 @@ export function renderDeployReceiptCard(view: { id: string; success: boolean; ta
 
 const reviewStates = new Map(Object.entries({ APPROVED: "已批准", CHANGES_REQUESTED: "要求修改", COMMENTED: "仅评论", DISMISSED: "已撤销" }));
 
+const activityActions = new Map(Object.entries({ created: "新增评论", edited: "已编辑", opened: "已创建", closed: "已关闭",
+  reopened: "重新打开", labeled: "新增标签", unlabeled: "移除标签", field_added: "新增字段", field_updated: "更新字段",
+  field_removed: "移除字段", changed: "字段变化", synchronize: "更新提交", ready_for_review: "就绪待评审", submitted: "提交评审" }));
+
+export function githubActivitySummary(event: GitHubEvent, secrets: Secrets) {
+  const action = event.type === "PullRequestEvent" && event.merged ? "已合并" : activityActions.get(event.action ?? "") ?? "更新";
+  const state = event.reviewState && reviewStates.get(event.reviewState.toUpperCase());
+  return line([event.actor, state || action, event.changeSummary, event.filePath, event.commentBody || event.title].filter(Boolean).join(" · "), secrets, 300);
+}
+
 /** Only the normalized event URL is eligible to become an external link. */
-export function renderGitHubEventCard(event: GitHubEvent, secrets: Secrets = []) {
+export function renderGitHubEventCard(event: GitHubEvent, secrets: Secrets = [], digest?: {
+  links: readonly string[]; entries: readonly string[]; triage?: string;
+}) {
   const { action, type } = event;
   const merged = type === "PullRequestEvent" && action === "closed" && event.merged === true;
   const color = merged ? colors.purple : type === "ReleaseEvent" ? colors.green : action === "closed" ? colors.slate : colors.blue;
@@ -618,7 +631,7 @@ export function renderGitHubEventCard(event: GitHubEvent, secrets: Secrets = [])
   const headlines = {
     IssuesEvent: `议题${n} ${change}`, PullRequestEvent: `PR${n} ${merged ? "已合并" : action === "closed" && event.merged === false ? "已关闭（未合并）" : action === "opened" ? "已提交" : change}`,
     PullRequestReviewEvent: `PR${n} 收到评审`, PullRequestReviewCommentEvent: `PR${n} 有新的评审评论`,
-    IssueCommentEvent: `${event.commentTarget === "pull_request" ? "PR" : "议题"}${n} 有新评论`, CommitCommentEvent: "提交有新评论",
+    IssueCommentEvent: `${event.commentTarget === "pull_request" ? "PR" : "议题"}${n} ${action === "edited" ? "评论已更新" : "有新评论"}`, CommitCommentEvent: "提交有新评论",
     ReleaseEvent: `发布${event.releasePrerelease ? "预览版" : "新版本"}`, PushEvent: "有新推送",
   };
   const url = parseSafeGitHubUrl(event.url);
@@ -627,11 +640,15 @@ export function renderGitHubEventCard(event: GitHubEvent, secrets: Secrets = [])
   const comment = event.commentBody && `${event.type === "PullRequestReviewEvent" ? "评审" : "评论"}摘录 · ${event.commentBody}`;
   const details = [event.title, event.tag, state, event.filePath, comment, event.pullRequestBody, event.releaseBody,
     event.changeSummary, ...(event.commitSubjects ?? []), event.workflow && [event.workflow.name, event.workflow.status, event.workflow.conclusion].join(" · ")];
-  const full = redactOutbound(details.filter(Boolean).join("\n"), secrets);
+  const context = digest ? [event.commentBody && event.title, event.pullRequestBody] : details;
+  const full = redactOutbound(context.filter(Boolean).join("\n"), secrets);
   const excerpt = full.slice(0, 800).replace(/[\uD800-\uDBFF]$/, "");
   const intro = `### [${headline(event.repository, secrets)}] ${headlines[type]}`;
   const omitted = full.length - excerpt.length;
-  const body = [intro, event.ref && `分支 \`${line(event.ref, secrets)}\``, external(excerpt, secrets),
+  const updates = digest?.entries.length ? [`最新 ${digest.entries.length} 条动态`,
+    ...digest.entries.map(item => `- ${line(item, secrets, 220)}`)].join("\n") : "";
+  const body = [intro, digest?.links.length && line(digest.links.join(" · "), secrets, 320),
+    digest?.triage && line(digest.triage, secrets, 600), updates, event.ref && `分支 \`${line(event.ref, secrets)}\``, external(excerpt, secrets),
     omitted && `-# 省略 ${omitted} 个字符，${safe ? "点击「查看 GitHub」阅读原文。" : "请到仓库查看原文。"}`,
     "仅作动态同步，无需在此卡片操作。"].filter(Boolean).join("\n");
   const when = Date.parse(event.at ?? "");
