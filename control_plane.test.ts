@@ -427,12 +427,12 @@ test("native config reads filter cross-group channels, registry and suggestions,
   assert.equal(f.reloads(), 0);
 });
 
-test("review: real policy slash workflow management validates raw ids and keeps channel bindings", async context => {
+async function workflowSlashFixture(context: TestContext, explicit = false) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "workflow-slash-")));
   context.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, "trusted", "a"), added = join(root, "trusted", "b");
   const workflows = join(root, "workflows");
-  const instancePath = join(root, "settings.local.json");
+  const instancePath = join(root, "fixture.json");
   const registryPath = join(root, "registry.json");
   const write = (path: string, data: object) => writeFileSync(path, JSON.stringify(data), { mode: 0o600 });
   for (const dir of [repo, added, join(root, "defaults"), workflows]) mkdirSync(dir, { recursive: true });
@@ -443,8 +443,12 @@ test("review: real policy slash workflow management validates raw ids and keeps 
   write(join(root, "defaults", "control-plane.json"), { version: 1, discordPresentation: { mode: "channel", timezone: "UTC" },
     webListener: { host: "127.0.0.1", port: 5600 }, transaction: { maxConcurrentTransactions: 2, leaseSeconds: 60, heartbeatSeconds: 15, dispatchTimeoutSeconds: 120 },
     relayTransport: "sse" });
-  write(instancePath, { version: 1, trustedRoots: [join(root, "trusted")], githubApps: { exec: { ghProfile: "local-agent" }, review: { ghProfile: "grok-bot" } },
-    approverGroups: { ops: { discordUserIds: ["11"], githubUserIds: ["45"] }, team: { discordUserIds: ["11"], githubUserIds: ["42"] } },
+  const source = join(workflows, "a.json");
+  if (explicit) write(source, { version: 2, repository: "o/a", repoRoot: repo, approval: { approverGroup: "team", discord: true, github: true },
+    serviceIdentity: { actorId: "robot", githubApp: "exec" }, routing: { defaultRoute: "notice" } });
+  write(instancePath, { version: 1, ...(explicit && { workflowConfigs: [source] }), trustedRoots: [join(root, "trusted")],
+    githubApps: { exec: { ghProfile: "local-agent" }, review: { ghProfile: "grok-bot" } },
+    approverGroups: { ops: { discordUserIds: ["11"], githubUserIds: ["45"] }, team: { discordUserIds: ["11", "22"], githubUserIds: ["42"] } },
     relay: { baseUrl: "https://relay.example.test/", consumerId: "fixture", secretRef: "env:TEST_RELAY" },
     discord: { guildId: "100", secretRef: "env:TEST_DISCORD", channelIds: { ops: "10" }, opsChannels: { ops: { operatorGroup: "ops" } } },
     magpie: { baseUrl: "http://127.0.0.1:3425/v1", model: "fake", secretRef: "env:TEST_MAGPIE" }, web: {},
@@ -458,7 +462,7 @@ test("review: real policy slash workflow management validates raw ids and keeps 
     executor: new HerdrExecutor({ store, policy, stateDir: join(root, "state"), hcExec: unexpected }),
     memory: unexpected, discord: { send: unexpected, edit: unexpected }, health: unexpected, githubAppCheck: async () => ({ ok: true }) });
   const op = { userId: "11", channelId: "10", stillCurrent: () => true };
-  const slash = async (name: "workflow" | "channel" | "repo", subcommand: string, options: Record<string, string>, channelId = "10") =>
+  const slash = async (name: "workflow" | "channel" | "repo", subcommand: string, options: Record<string, string | boolean>, channelId = "10") =>
     cardResult(await execute(plane.planInteraction({ ...op, channelId, kind: "slash_subcommand", name, subcommand, options }), "defer_reply"));
   const button = (card: RenderedV2Message, operation: string) => {
     const id = controls(card).buttons.find(b => b.custom_id.startsWith("cfg:" + operation + ":"))?.custom_id;
@@ -468,6 +472,58 @@ test("review: real policy slash workflow management validates raw ids and keeps 
   const confirm = async (card: RenderedV2Message) => assert.match(cardResult(await execute(button(card, "confirm"), "defer_update"), "update").previewText!, /已应用/);
   writeFileSync(registryPath, JSON.stringify({ repos: { b: { path: added } } }));
   assert.ok((await policy.reload("managed")).ok);
+  return { root, registryPath, repo, added, workflows, plane, policy, op, slash, button, confirm };
+}
+
+test("registry autocomplete and confirmation preserve distinct raw ids for toggle and remove", async context => {
+  const { root, registryPath, added, policy, plane, op, slash, confirm } = await workflowSlashFixture(context);
+  const other = join(root, "trusted", "other");
+  mkdirSync(other);
+  execFileSync("git", ["-C", other, "init", "-q"]);
+  execFileSync("git", ["-C", other, "remote", "add", "origin", "git@github.com:o/other.git"]);
+  writeFileSync(registryPath, JSON.stringify({ repos: { b: { path: added }, "b ": { path: other } } }));
+  assert.ok((await policy.reload("managed")).ok);
+  for (const subcommand of ["toggle", "remove"]) {
+    const choices = plane.autocomplete({ ...op, kind: "autocomplete", name: "repo", subcommand, focusedName: "id", focusedValue: "b " });
+    assert.deepEqual(choices, [{ name: "b ", value: "b " }]);
+    const card = await slash("repo", subcommand, { id: choices[0].value, ...(subcommand === "toggle" && { enabled: false }) });
+    assert.match(card.previewText!, /o\/other/);
+    await confirm(card);
+    const { repos } = JSON.parse(readFileSync(registryPath, "utf8"));
+    assert.deepEqual(repos.b, { path: added });
+    assert.deepEqual(repos["b "], subcommand === "toggle" ? { path: other, bot: false } : undefined);
+    assert.equal(policy.current().repos.has("o/b"), true);
+    assert.equal(policy.current().repos.has("o/other"), false);
+    assert.match((await slash("repo", subcommand, { id: "   ", enabled: false })).previewText!, /命令参数无效/);
+  }
+});
+
+test("explicit workflow cards and suggestions offer editing but not deletion", async context => {
+  const { plane, op, slash } = await workflowSlashFixture(context, true);
+  const view = await slash("workflow", "show", { repo: "o/a" });
+  assert.deepEqual(controls(view).buttons.map(b => b.label), ["取消", "编辑基础配置", "编辑事件路由"]);
+  const ask = (subcommand: string) => plane.autocomplete({ ...op, kind: "autocomplete", name: "workflow", subcommand, focusedName: "repo", focusedValue: "" });
+  assert.deepEqual(ask("edit"), [{ name: "o/a", value: "o/a" }]);
+  assert.deepEqual(ask("delete"), []);
+});
+
+test("bind suggestions exclude invalid local keys and ops workflow requests explain missing repo", async context => {
+  const { root, registryPath, added, policy, plane, op, slash } = await workflowSlashFixture(context);
+  const repos: Record<string, { path: string }> = { b: { path: added } };
+  for (const id of ["bad id", "-test", "local"]) {
+    const path = join(root, "trusted", id);
+    mkdirSync(path);
+    repos[id] = { path };
+  }
+  writeFileSync(registryPath, JSON.stringify({ repos }));
+  assert.ok((await policy.reload("managed")).ok);
+  assert.deepEqual(plane.autocomplete({ ...op, kind: "autocomplete", name: "channel", subcommand: "bind-repo", focusedName: "repo", focusedValue: "" })
+    .map(item => item.value).sort(), ["local", "o/b"]);
+  for (const subcommand of ["show", "edit"]) assert.match((await slash("workflow", subcommand, {})).previewText!, /运维频道请显式指定 repo 参数/);
+});
+
+test("review: real policy slash workflow management validates raw ids and keeps channel bindings", async context => {
+  const { root, workflows, plane, policy, op, slash, button, confirm } = await workflowSlashFixture(context);
   const oldPath = process.env.PATH;
   writeFileSync(join(root, "git"), '#!/bin/sh\ntouch "${0%/*}/unexpected-git"\nexit 1\n', { mode: 0o700 });
   try {
@@ -487,6 +543,12 @@ test("review: real policy slash workflow management validates raw ids and keeps 
   assert.equal(existsSync(join(workflows, "o__b.json")), false);
   assert.match((await slash("repo", "list", {})).previewText!, /仅注册表/);
   await confirm(await slash("channel", "bind-repo", { repo: "b", channel: "30", approver_group: "team" }));
+  const candidates = (userId: string) => plane.autocomplete({ ...op, userId, channelId: "30", kind: "autocomplete", name: "workflow",
+    subcommand: "create", focusedName: "repo", focusedValue: "" });
+  assert.ok(policy.isAuthorizedInChannel("22", "30"));
+  assert.deepEqual(candidates(op.userId), [{ name: "o/b", value: "o/b" }]);
+  assert.ok(!JSON.stringify(candidates(op.userId)).includes(root));
+  assert.deepEqual(candidates("22"), []);
   assert.match((await slash("repo", "list", { scope: "bound" })).previewText!, /仅频道（无工作流）/);
   assert.match((await slash("workflow", "show", {}, "30")).previewText!, /无工作流/);
   await confirm(await slash("workflow", "create", args));

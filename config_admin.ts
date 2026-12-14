@@ -35,7 +35,7 @@ export interface ConfigAdminDeps {
   now?: () => number;
   audit?: (message: string) => void;
 }
-export type ConfigPreview = { id?: string; title: string; detail: string; editable?: boolean; changed: boolean };
+export type ConfigPreview = { id?: string; title: string; detail: string; editable?: boolean; deletable?: boolean; changed: boolean };
 type Pending = { action: ConfigAdminAction; userId: string; channelId: string; expires: number; fingerprint: string;
   channels: ControlPolicy["channels"]; basic?: BasicWorkflowFields; routing?: RoutingFields };
 const explicitWarning = "当前实例显式设置了 workflowConfigs。新建或删除工作流前，请在宿主机移除显式列表并 /reload。";
@@ -66,8 +66,13 @@ function repoChannels(snapshot: ControlPolicy, repo: string) {
   return [...snapshot.channels.values()].filter((c): c is Extract<ChannelBindingPolicy, { kind: "repo" }> => c.kind === "repo" && c.repo === repo);
 }
 
+/** Match channels.override.schema.json for both GitHub names and local registry keys. */
+export function isChannelRepoKey(name: string) {
+  return /^(?:[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9_.-]{0,99})$/.test(name);
+}
+
 function resolveTarget(snapshot: ControlPolicy, name: string) {
-  if (!name.includes("/") && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(name)) return;
+  if (!isChannelRepoKey(name)) return;
   return snapshot.repos.get(name.toLowerCase()) ?? [...snapshot.repos.values()].find(repo => repo.registryId === name);
 }
 
@@ -168,7 +173,10 @@ function changeChannel(action: ChannelAction, layer: ChannelsOverride, policy: C
       if (!policy.approverGroups.has(action.approverGroup)) reject("approver_group 未登记。");
       options.approverGroup = action.approverGroup;
     }
-    if (!Object.keys(options).length && !notes.length) reject("请至少选择一项频道设置。");
+    if (!Object.keys(options).length) {
+      if (!notes.length) reject("请至少选择一项频道设置。");
+      return;
+    }
     const overrides = layer.channelOverrides ??= {};
     overrides[id] = { ...overrides[id], ...options };
     return;
@@ -178,6 +186,7 @@ function changeChannel(action: ChannelAction, layer: ChannelsOverride, policy: C
   if (old?.kind === "repo" && old.role === "primary" && policy.workflowFiles.has(old.repo) && !(sameRepo && action.role === "primary")) {
     notes.push("解除主频道后，仓库事件将回退至 ops 频道（若有）。");
   }
+  const pinned = sameRepo && (layer.channelOverrides?.[id]?.approverGroup ?? layer.repoChannels?.[id]?.approverGroup) !== undefined;
   const alias = replaceBinding(layer, policy, id);
   if (action.kind === "channel_unbind") return;
   if (old && !sameRepo && !(action.kind === "channel_bind_ops" && old.kind === "ops")) notes.push("同日换绑会在下次对话时开启独立的 _r2 等新桶，旧仓历史不会带入。");
@@ -202,7 +211,7 @@ function changeChannel(action: ChannelAction, layer: ChannelsOverride, policy: C
     notes.push(`频道 ${prior.channelId} 同步从 primary 降为 topic。`);
   }
   bindings[id] = { repo: action.repo, alias, role,
-    ...(target.configRevision === null || action.approverGroup !== undefined || group !== target.approverGroup ? { approverGroup: group } : {}),
+    ...(target.configRevision === null || action.approverGroup !== undefined || pinned ? { approverGroup: group } : {}),
     ...(sameRepo && { triggerMode: old.triggerMode, dailyCutoffHourLocal: old.dailyCutoffHourLocal, allowCrossRepoRead: old.allowCrossRepoRead }), ...options };
 }
 
@@ -345,7 +354,7 @@ export class ConfigAdmin {
     const id = randomBytes(6).toString("hex");
     this.pending.set(id, { action: structuredClone(action), userId: actor.userId, channelId: actor.channelId, expires: now + ttl,
       channels: snapshot.channels, fingerprint, routing, basic });
-    return { ...view, id, editable: !!routing };
+    return { ...view, id, editable: !!routing, deletable: !!routing && snapshot.workflowDiscoveryMode === "directory" };
   }
 
   private async stage(action: ConfigAdminAction, snapshot: ControlPolicy) {
@@ -361,6 +370,7 @@ export class ConfigAdmin {
     let basic: BasicWorkflowFields | undefined;
     let title: string;
     let targetRepo: string | undefined;
+    let postDeleteRepo: string | undefined;
     const capture = (path: string) => {
       assertSafeTarget(path);
       const text = read(path);
@@ -400,8 +410,10 @@ export class ConfigAdmin {
       title = `频道 ${action.channelId}`;
       if (action.kind === "channel_bind_repo" && snapshot.repos.get(action.repo)?.configRevision === null) registryRoot(action.repo);
       const layer = channels();
+      const previous = serialize(layer);
       changeChannel(action, layer, snapshot, new Set(store.listUnsettledWorks().map(w => w.channelId)), notes);
-      files.set(channelPath, serialize(layer));
+      const candidate = serialize(layer);
+      if (candidate !== previous) files.set(channelPath, candidate);
     } else if (action.kind === "workflow_create") {
       const repo = targetRepo = action.repo;
       title = "创建工作流 · " + repo;
@@ -433,13 +445,22 @@ export class ConfigAdmin {
         title = "删除工作流 · " + action.repo;
         const bound = repoChannels(snapshot, action.repo);
         if (bound.length) {
-          if (snapshot.repos.get(action.repo)?.source !== "workflow+registry") reject("请先在注册表登记并启用该仓库，或 /channel unbind 解除所有绑定。");
-          registryRoot(action.repo);
+          const target = snapshot.repos.get(action.repo);
+          if (target?.source !== "workflow+registry" || !target.registryId) reject("请先在注册表登记并启用该仓库，或 /channel unbind 解除所有绑定。");
+          const root = registryRoot(action.repo);
+          postDeleteRepo = readRepositoryIdentity(root) ?? target.registryId.toLowerCase();
+          if (!isChannelRepoKey(postDeleteRepo)) reject("删除工作流后的仓库标识无效，请先调整注册表 ID 或解绑频道。");
+          if (postDeleteRepo !== target.repository) {
+            if (store.listUnsettledWorks().some(w => w.repo.toLowerCase() === target.repository)) {
+              reject("存在未结租约且删除工作流后仓库标识将变更，请先关闭未结租约。");
+            }
+            notes.push(`仓库标识 ${target.repository} → ${postDeleteRepo}`);
+          }
           const layer = channels();
-          for (const { channelId, alias, repo, role, approverGroup, triggerMode, dailyCutoffHourLocal, allowCrossRepoRead } of bound) {
+          for (const { channelId, alias, role, approverGroup, triggerMode, dailyCutoffHourLocal, allowCrossRepoRead } of bound) {
             replaceBinding(layer, snapshot, channelId);
             (layer.channelIds ??= {})[alias] = channelId;
-            (layer.repoChannels ??= {})[channelId] = { repo, alias, role, approverGroup, triggerMode, dailyCutoffHourLocal, allowCrossRepoRead };
+            (layer.repoChannels ??= {})[channelId] = { repo: postDeleteRepo, alias, role, approverGroup, triggerMode, dailyCutoffHourLocal, allowCrossRepoRead };
           }
           files.set(channelPath, serialize(layer));
           notes.push("保留频道及审批组，退回无工作流仓库。");
@@ -484,7 +505,7 @@ export class ConfigAdmin {
       const registryPath = snapshot.registryPath;
       const registry = parseRegistryText(capture(registryPath) ?? '{"repos":{}}');
       const entry = registry.repos[id];
-      title = `注册表 ${id}`;
+      title = `注册表 ${id.trim() === id ? id : JSON.stringify(id)}`;
       if (!entry) reject("注册表中没有此 ID。");
       targetRepo = registryTarget(snapshot, store, id, action.kind === "repo_remove" || !action.enabled);
       const old = entry.bot === false ? "停用" : "启用";
@@ -508,6 +529,11 @@ export class ConfigAdmin {
     }
     if ("repo" in action && !isDeepStrictEqual(baseline.repos.get(action.repo), snapshot.repos.get(action.repo))) reject(stale);
     const next = policy.preview(files);
+    if (postDeleteRepo && targetRepo) {
+      const original = snapshot.repos.get(targetRepo)!;
+      const retained = next.repos.get(postDeleteRepo);
+      if (retained?.repoRoot !== original.repoRoot || retained.registryId !== original.registryId) reject(stale);
+    }
     const affected = new Set<string>();
     for (const id of new Set([...snapshot.channels.keys(), ...next.channels.keys()])) {
       const old = snapshot.channels.get(id);
@@ -518,8 +544,10 @@ export class ConfigAdmin {
       } else if (targetRepo && old?.kind === "repo" && old.repo === targetRepo) affected.add(id);
     }
     if ("channelId" in action && !affected.size) {
-      files.clear();
-      notes.push("频道设置没有变化。");
+      if (files.has(channelPath)) {
+        affected.add(action.channelId);
+        notes.push(`频道 ${action.channelId} · 持久化频道设置，当前生效值不变。`);
+      } else notes.push("频道设置没有变化。");
     }
     const affectedLeases = () => store.listUnsettledWorks().filter(w => affected.has(w.channelId) || w.repo === targetRepo
       || (action.kind === "repo_remove" && w.repo === action.id.toLowerCase())).map(w => w.workId);

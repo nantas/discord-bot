@@ -413,6 +413,13 @@ test("guards reject invalid sections, excessive nested counts, text, orphan file
   }
 });
 
+test("workflow cards only offer deletion when the discovery mode permits it", () => {
+  const view = { id: "abcdef123456", title: "o/a", changed: false, editable: true, detail: "当前配置" };
+  const labels = (deletable: boolean) => buttons(renderConfigPreviewCard({ ...view, deletable }), 0x3B82F6).map(b => b.label);
+  assert.deepEqual(labels(false), ["取消", "编辑基础配置", "编辑事件路由"]);
+  assert.deepEqual(labels(true), ["取消", "编辑基础配置", "编辑事件路由", "删除工作流"]);
+});
+
 test("configuration cards use bounded ids, private-safe diffs and a lossless JSON routing modal", () => {
   const id = "abcdef123456";
   const preview = renderConfigPreviewCard({ id, title: hostile, changed: true, editable: true, detail: hostile.repeat(80) }, secrets);

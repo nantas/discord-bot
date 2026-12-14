@@ -621,7 +621,7 @@ export function renderConfigPreviewCard(view: ConfigPreview, secrets: Secrets = 
     parts.push(text("-# 仅发起人可操作，5 分钟后失效。"), ...rows([
       ...(changed ? [button(control("confirm"), "确认应用", ButtonStyle.Success)] : []), button(control("cancel"), "取消"),
       ...(editable ? [button(control("basic"), "编辑基础配置", ButtonStyle.Primary), button(control("modal"), "编辑事件路由", ButtonStyle.Primary),
-        ...(!changed ? [button(control("delete"), "删除工作流", ButtonStyle.Danger)] : [])] : []),
+        ...(!changed && view.deletable ? [button(control("delete"), "删除工作流", ButtonStyle.Danger)] : [])] : []),
     ]));
   }
   return card(changed ? colors.amber : colors.blue, parts, secrets, attachment);

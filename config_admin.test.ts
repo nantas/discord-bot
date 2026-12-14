@@ -149,6 +149,28 @@ test("explicit discovery blocks create and non-instance edits, permits listed in
   f.verifyHost();
 });
 
+test("promotion retains an explicit topic group equal to the workflow default", async t => {
+  const f = await fixture(t);
+  await f.apply({ ...bind, approverGroup: "team" });
+  await f.apply({ ...bind, role: "primary" });
+  await f.apply({ kind: "workflow_edit", repo: "o/a", approverGroup: "ops" });
+  assert.equal(f.policy.resolvePrimaryChannelForRepo("o/a")?.approverGroup, "team");
+  assert.equal(JSON.parse(readFileSync(f.channelPath, "utf8")).repoChannels["21"].approverGroup, "team");
+  assert.equal(f.policy.isAuthorizedInChannel("22", "20"), false, "demoted channel continues inheriting the workflow default");
+  f.verifyHost();
+});
+
+test("channel update can pin the inherited group even without an immediate effective change", async t => {
+  const f = await fixture(t);
+  const pin = { kind: "channel_update", channelId: "20", approverGroup: "team" } as const;
+  await f.apply(pin);
+  assert.equal((await f.admin.preview(pin, operator)).changed, false);
+  assert.equal(JSON.parse(readFileSync(f.channelPath, "utf8")).channelOverrides["20"].approverGroup, "team");
+  await f.apply({ kind: "workflow_edit", repo: "o/a", approverGroup: "ops" });
+  assert.equal(f.policy.resolvePrimaryChannelForRepo("o/a")?.approverGroup, "team");
+  f.verifyHost();
+});
+
 test("target guards and primary transfer preserve options, update ops, unbind and isolate same-day rebindings", async t => {
   const f = await fixture(t);
   const unbind = { kind: "channel_unbind", channelId: "20" } as const;
@@ -394,6 +416,55 @@ test("deleting a workflow without registration requires unbinding even its last 
   assert.equal(existsSync(f.source), false);
   assert.equal(f.policy.current().repos.has("o/a"), false);
   f.verifyHost();
+});
+
+async function localRegistryFixture(t: TestContext, id = "a") {
+  const f = await fixture(t);
+  execFileSync("git", ["-C", f.repo, "init", "-q"]);
+  writeFileSync(f.registryPath, JSON.stringify({ repos: { [id]: { path: f.repo } } }));
+  assert.ok((await f.policy.reload("managed")).ok);
+  assert.equal(f.policy.current().repos.get("o/a")?.source, "workflow+registry");
+  return f;
+}
+
+test("delete migrates all bound channels to the same checkout's local registry key without an origin", async t => {
+  const f = await localRegistryFixture(t, "A");
+  await f.apply({ ...bind, approverGroup: "ops" });
+  const preview = await f.apply({ kind: "workflow_delete", repo: "o/a" });
+  assert.match(preview.detail, /仓库标识 o\/a → a/);
+  assert.equal(existsSync(f.source), false);
+  assert.ok((await f.policy.reload("managed")).ok);
+  assert.equal(f.policy.current().repos.has("o/a"), false);
+  const layer = JSON.parse(readFileSync(f.channelPath, "utf8"));
+  for (const [id, group] of [["20", "team"], ["21", "ops"]]) {
+    assert.equal(layer.repoChannels[id].repo, "a");
+    assert.equal(layer.repoChannels[id].approverGroup, group);
+    assert.equal(f.policy.resolveRepoForChannel(id)?.repoRoot, f.repo);
+  }
+  f.verifyHost();
+});
+
+test("delete rejects an identity change for a local repo with unsettled leases", async t => {
+  const f = await localRegistryFixture(t);
+  const deleteWorkflow = { kind: "workflow_delete", repo: "o/a" } as const;
+  const pending = await f.admin.preview(deleteWorkflow, operator);
+  f.store.createChannelLease({ workId: "w_local", repo: "o/a", channelId: "20", objective: "active" });
+  await assert.rejects(f.admin.confirm(pending.id!, operator), /未结租约.*仓库标识/);
+  await assert.rejects(f.admin.preview(deleteWorkflow, operator), /未结租约.*仓库标识/);
+  assert.equal(existsSync(f.source), true);
+  assert.equal(existsSync(f.channelPath), false);
+});
+
+test("delete rejects invalid local keys and never transfers channels to a different checkout", async t => {
+  const f = await localRegistryFixture(t, "bad id");
+  const action = { kind: "workflow_delete", repo: "o/a" } as const;
+  await assert.rejects(f.admin.preview(action, operator), /仓库标识无效/);
+  f.git("remote", "set-url", "origin", "git@github.com:o/a.git");
+  writeFileSync(f.registryPath, JSON.stringify({ repos: { a: { path: f.added } } }));
+  assert.ok((await f.policy.reload("managed")).ok);
+  await assert.rejects(f.admin.preview(action, operator), /过期/);
+  assert.equal(existsSync(f.source), true);
+  assert.equal(existsSync(f.channelPath), false);
 });
 
 test("delete rolls back both files byte-for-byte then preserves legacy aliases, overrides and leases", async t => {

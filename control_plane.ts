@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { defineTool, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
-import { ConfigAdmin, ConfigError, isConfigOperator, listRegistryIds, registryTarget, type ConfigAdminAction, type ConfigAdminDeps } from "./config_admin.ts";
+import { ConfigAdmin, ConfigError, isChannelRepoKey, isConfigOperator, listRegistryIds, registryTarget, type ConfigAdminAction, type ConfigAdminDeps } from "./config_admin.ts";
 import { isTerminalWorkStatus, unsettledWorkStatuses, type BucketTurnRecord, type ChannelBucketRecord, type ControlStore, type GateDecision, type GateOption, type GateRecord, type WorkRecord } from "./control_store.ts";
 import { worktreeBranch, type CloseWorkDisposition, type GateOpenedEvent, type HerdrExecutor, type WorkUpdateEvent } from "./herdr_executor.ts";
 import { listLocalHerdrInventory, type LocalInventoryResult } from "./herdr_inventory.ts";
@@ -191,7 +191,9 @@ function configAction({ name, subcommand, options }: Extract<ControlInteraction,
   const baseBranch = optional("base_branch"), defaultRoute = optional("default_route");
   if (defaultRoute !== undefined && defaultRoute !== "notice" && defaultRoute !== "agent") return invalid();
   if (name === "workflow") {
-    const repo = optional("repo") ?? ((subcommand === "show" || subcommand === "edit") && currentRepo ? currentRepo : invalid());
+    const useChannel = subcommand === "show" || subcommand === "edit";
+    if (useChannel && options.repo === undefined && !currentRepo) throw new ConfigError("运维频道请显式指定 repo 参数。");
+    const repo = optional("repo") ?? (useChannel && currentRepo ? currentRepo : invalid());
     const fields = { repo, baseBranch, defaultRoute, approverGroup: optional("approver_group"), githubApp: optional("github_app") } as const;
     if (subcommand === "show") return { kind: "workflow_edit", repo };
     if (subcommand === "edit") return { kind: "workflow_edit", ...fields, issueStageField: optional("issue_stage_field", false) };
@@ -199,7 +201,7 @@ function configAction({ name, subcommand, options }: Extract<ControlInteraction,
     if (subcommand === "delete") return { kind: "workflow_delete", repo };
     return invalid();
   }
-  const id = required("id");
+  const id = optional("id", false) ?? invalid();
   if (subcommand === "remove") return { kind: "repo_remove", id };
   if (subcommand === "toggle" && typeof options.enabled === "boolean") return { kind: "repo_toggle", id, enabled: options.enabled };
   return invalid();
@@ -765,7 +767,9 @@ export class ControlPlane {
     if (focusedName === "repo" && (operator || (input.name === "workflow" && input.subcommand === "show"))) {
       values = [...current.repos.values()].filter(repo => {
         if (!operator && !policy.canReadRepoForBinding(userId, this.resolveEffectiveBinding(channelId), repo.repository)) return false;
+        if (input.name === "channel" && input.subcommand === "bind-repo") return isChannelRepoKey(repo.repository);
         if (input.name !== "workflow" || input.subcommand === "show") return true;
+        if (input.subcommand === "delete" && current.workflowDiscoveryMode === "explicit") return false;
         if (input.subcommand === "create") return repo.configRevision === null && repo.repository.includes("/");
         return repo.routing !== null;
       }).map(repo => repo.repository);
