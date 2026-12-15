@@ -283,10 +283,14 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
       return Response.json({ id: Number(commentId), issue_url: `${rootUrl}/issues/7`, user: { id: 99, login: "fixture-user" }, body: comments.get(Number(commentId)) });
     }
     if (url.pathname.endsWith("/issue-field-values")) return Response.json([]);
+    if (url.pathname.endsWith("/timeline")) return Response.json([rootUrl, "https://api.github.com/repos/other/repo"].map((repository_url, i) =>
+      ({ event: "cross-referenced", source: { issue: { number: 7 + i, repository_url, state: "open", draft: false,
+        title: "Fixture pull request", updated_at: new Date(epoch).toISOString(), pull_request: { merged_at: null } } } })));
+    if (resource === "243") return Response.json({ number: 243, state: "open", title: "Fixture ticket", labels: [], updated_at: new Date(epoch).toISOString() });
     assert.equal(resource, "7");
     if (url.pathname.endsWith("/pulls/7")) {
       assert.ok(pullRequestHead);
-      return Response.json({ number: 7, state: "open", title: "Fixture pull request", body: "", draft: false, merged: false, closed_at: null,
+      return Response.json({ number: 7, state: "open", title: "Fixture pull request", body: "Fixes #243\nResolves #244", draft: false, merged: false, closed_at: null,
         head: { ref: pullRequestHead, sha: git(repoRoot, "rev-parse", "main") }, base: { ref: "main", repo: { id: 31 } },
         updated_at: new Date(now()).toISOString() });
     }
@@ -351,15 +355,21 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
     assert.equal((await executor.start(workId)).outcome, "started");
     return store.getWork(workId)!;
   }
-  function comment(repository: string, id: number, body: string, deliveryId = `delivery-${id}`, branch?: string) {
+  function comment(repository: string, id: number, body: string, deliveryId = `delivery-${id}`, branch?: string, action = "created") {
     comments.set(id, body);
     const timestamp = new Date(now()).toISOString();
     if (branch) pullRequestHead = branch;
     queue.push({ sequence: queue.length + 1, deliveryId, repository: { id: repository === repositoryA ? 31 : 32, fullName: repository },
       object: { kind: branch ? "pull_request" : "issue", number: 7 },
-      event: "issue_comment", action: "created", actor: "fixture-user", commentId: id, updatedAt: timestamp, receivedAt: timestamp });
+      event: "issue_comment", action, actor: "fixture-user", commentId: id, updatedAt: timestamp, receivedAt: timestamp });
+  }
+  function issueEvent() {
+    const timestamp = new Date(now()).toISOString();
+    queue.push({ sequence: queue.length + 1, deliveryId: "issue-243", repository: { id: 31, fullName: repositoryA },
+      object: { kind: "issue", number: 243 }, event: "issues", action: "opened", actor: "fixture-user", updatedAt: timestamp, receivedAt: timestamp });
   }
   async function consume() { await bus.pullOnce(0); await bus.processOnce(); }
+  async function quiet() { clock += 25_000; await bus.processOnce(); }
   function receipt(work: WorkRecord, value: Omit<WorkReceipt, "version" | "workId">) {
     const path = work.receiptPath!;
     const step = work.currentStepSeq ? { version: 2, stepSeq: work.currentStepSeq } : { version: 1 };
@@ -378,7 +388,7 @@ async function fixture(context: TestContext, options: { buckets?: boolean; at?: 
   return { get store() { return store; }, get executor() { return executor; }, get plane() { return plane; }, policy, messages, threads, edits, sent, terminals, commands, cleared,
     launches, terminalCleanup, shutdown, acks, httpRequests, faults, checks, advance(ms: number) { clock += ms; }, setTime(at: number) { clock = at; },
     set limited(value: typeof limited) { limited = value; }, policyPath: registryPath, model, baseUrl, repoRoot, designRoot, worktreesRoot,
-    tick: () => tick(), command, inbound, callTool, start, startLegacy, comment, consume, receipt, cli,
+    tick: () => tick(), command, inbound, callTool, start, startLegacy, comment, issueEvent, consume, quiet, receipt, cli,
     async restart() { await memory.close(); bus.close(); store.close(); await open(); },
     addDesign() {
       writeJson(join(instance, "workflows", "design.json"), workflow(designName, designRoot, "design", "notice"));
@@ -395,6 +405,135 @@ function assertCurrentStep(f: Awaited<ReturnType<typeof fixture>>, work: WorkRec
       `receiptPath=${work.receiptPath}`, "read-only", "Do not overwrite", "Never reuse", "rename"]) assert.ok(surface.includes(term), term);
   }
 }
+
+test("vertical: an Issue timeline discovers an unseen same-repository PR with its current state", { timeout: 15_000 }, async context => {
+  const f = await fixture(context, { buckets: true });
+  f.issueEvent();
+  await f.consume();
+  assert.deepEqual(f.store.graph.describeGitHubObject(bucketRepoA, "issue", 243).pullRequests, [7]);
+  assert.ok(f.messages.at(-1)!.content.includes("Issue #243 ← refs PR #7 (open)"));
+  assert.doesNotMatch(f.messages.at(-1)!.content, /PR #8/);
+});
+
+test("vertical: independent review reports PR and Issue links and reclaims only its Git worktree", { timeout: 15_000 }, async context => {
+  const f = await fixture(context, { buckets: true });
+  const coding = await f.start("Code the change");
+  const { result } = await f.callTool("Start a separate review", { name: "dispatch_work_step", arguments: { mode: "review", intent: "Review PR #7" } });
+  const review = f.store.getWork(result.workId)!;
+  assert.equal(review.mode, "review");
+  assert.notEqual(review.worktreePath, coding.worktreePath);
+  assert.notEqual(review.sessionPath, coding.sessionPath);
+  assert.notEqual(git(review.worktreePath!, "branch", "--show-current"), coding.branchName);
+  f.comment(bucketRepoA, 88, "Review requested", "pr-branch", coding.branchName!);
+  await f.consume();
+  const graph = f.store.graph.describeWorkContext(bucketRepoA, coding.workId);
+  assert.ok(graph.lines.includes(`Work ${coding.workId} ↔ PR #7 (open) → fixes Issue #243`));
+  assert.match(f.messages.at(-1)!.content, /PR #7 .*resolves Issue #244/);
+  f.issueEvent();
+  await f.consume();
+  assert.ok(f.httpRequests.some(url => url.endsWith("/issues/243/timeline")));
+  assert.deepEqual(f.store.db.prepare("SELECT from_id FROM object_links WHERE source='timeline'").all().map(r => r.from_id), ["7"]);
+  assert.match(f.messages.at(-1)!.content, /Work .*PR #7 .*Issue #243/);
+  writeJson(review.receiptPath!, { version: 3, workId: review.workId, stepSeq: 1, status: "completed", summary: "No findings",
+    deliveryReadiness: "ready_to_close", pendingActions: [], linkedObjects: [{ kind: "pull_request", number: 7, relation: "reviews" }] });
+  assert.equal((await f.executor.inspectOne(review.workId)).state, "idle_warm");
+  assert.match(f.messages.at(-1)!.content, /Work .*PR #7 .*Issue #243/);
+  const fleet = JSON.parse(await f.plane.inspect({ channelId: channel, userId: actor }));
+  assert.equal(fleet.currentChannelLeaseWorkId, coding.workId);
+  assert.match(fleet.works.find((w: WorkRecord) => w.mode === "review").links.join(" "), /PR #7 .*Issue #243/);
+  await f.callTool("Close the review", { name: "close_work_lease", arguments: { work_id: review.workId, disposition: "done" } });
+  assert.deepEqual(f.cleared, [review.worktreePath]);
+  assert.equal(f.store.getWork(review.workId)?.status, "done");
+  assert.equal(f.store.getWork(coding.workId)?.status, "running");
+  assert.equal(git(coding.worktreePath!, "branch", "--show-current"), coding.branchName);
+  assert.equal(f.terminals.get(coding.herdrAddress!)?.state, "live");
+});
+
+test("vertical: after restart close requires a work_id until only one auxiliary lease remains", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  const coding = await f.start("Keep coding");
+  const startAux = async (mode: "review" | "research") => {
+    const { result } = await f.callTool(`Start ${mode}`, { name: "dispatch_work_step", arguments: { mode, intent: `Run ${mode}` } });
+    const work = f.store.getWork(result.workId)!;
+    f.receipt(work, { status: "completed", summary: "Finished inspection" });
+    assert.equal((await f.executor.inspectOne(work.workId)).state, "idle_warm");
+    return work;
+  };
+  const review = await startAux("review");
+  const research = await startAux("research");
+  await f.restart();
+  const close = async (args = "") => {
+    const plan = f.plane.planInteraction({ kind: "slash", name: "close", channelId: channel, userId: actor, args, stillCurrent: () => true });
+    assert.ok(plan?.mode === "defer_reply" && plan.ephemeral);
+    const result = await plan.run();
+    assert.ok(result.action === "reply" && result.message.kind === "text");
+    return result.message.content;
+  };
+  const choices = await close();
+  for (const work of [coding, review, research]) {
+    assert.ok(choices.includes(work.workId) && choices.includes(work.mode), choices);
+    assert.equal(f.terminals.get(work.herdrAddress!)?.state, "live");
+  }
+  assert.deepEqual(f.cleared, []);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM lease_audit_log").get()?.n, 0);
+  assert.equal(JSON.parse(await close(`work_id:${review.workId}`)).status, "done");
+  assert.deepEqual(f.cleared, [review.worktreePath]);
+  assert.equal(f.store.getWork(coding.workId)?.status, "running");
+  assert.equal(JSON.parse(await close(`handoff work_id:${coding.workId}`)).status, "handed_off");
+  const last = await f.callTool("Close the sole remaining research lease", { name: "close_work_lease", arguments: {} });
+  assert.equal(last.result.workId, research.workId);
+  assert.equal(last.result.status, "done");
+  assert.deepEqual(f.cleared, [review.worktreePath, research.worktreePath]);
+  assert.equal(f.terminals.get(coding.herdrAddress!)?.state, "live");
+  assert.equal(git(coding.worktreePath!, "branch", "--show-current"), coding.branchName);
+  assert.equal(await close(), "当前频道没有未结租约。");
+});
+
+test("vertical: a restarted agent burst waits for quiet and projects one triage with canonical receipts", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  f.comment(repoName, 101, "obsolete note");
+  await f.consume();
+  f.advance(20_000);
+  f.comment(repoName, 101, "intermediate change", "edit-101a", undefined, "edited");
+  await f.consume();
+  f.comment(repoName, 101, "revised note", "edit-101b", undefined, "edited");
+  f.comment(repoName, 102, "second note");
+  await f.consume();
+  await f.restart();
+  f.advance(24_999);
+  await f.consume();
+  assert.equal(f.model.history.length, 0);
+  f.advance(1);
+  await f.consume();
+  assert.equal(f.model.history.length, 1);
+  assert.match(f.model.history[0]!, /revised note.*second note/s);
+  assert.doesNotMatch(f.model.history[0]!, /obsolete note|intermediate change/);
+  assert.equal(f.messages.length, 1);
+  assert.match(f.messages[0]!.content, /最新 2 条动态/);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM discord_deliveries JOIN event_inbox USING(event_id)").get()?.n, 4);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM github_agent_queue").get()?.n, 0);
+  assert.deepEqual(f.store.listHandoffEventsAfter(channel).map(h => h.kind), ["github_digest"]);
+});
+
+test("vertical: notice edits survive a restart and only one compact observation reaches Pi", { timeout: 15_000 }, async context => {
+  const f = await fixture(context, { buckets: true });
+  f.comment(bucketRepoA, 91, "first note");
+  await f.consume();
+  await f.restart();
+  f.advance(1000);
+  f.comment(bucketRepoA, 91, "revised note", "edit-91", undefined, "edited");
+  f.comment(bucketRepoA, 92, "second note");
+  await f.consume();
+  assert.equal(f.messages.length, 1);
+  assert.deepEqual(f.edits.map(edit => edit.messageId), ["1", "1"]);
+  assert.match(f.edits[1]!.message.previewText!, /最新 2 条动态.*revised note.*second note/s);
+  assert.doesNotMatch(f.edits[1]!.message.previewText!, /first note/);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM discord_deliveries JOIN event_inbox USING(event_id)").get()?.n, 3);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM event_inbox WHERE json_extract(event,'$.commentBody') IS NOT NULL").get()?.n, 3);
+  await f.inbound("Read digest");
+  assert.match(f.model.history.at(-1)!, /GitHub 动态摘要/);
+  assert.doesNotMatch(f.model.history.at(-1)!, /revised note|second note/);
+});
 
 test("vertical A: Discord tool authorization, Relay string work ID, gate and completion feedback, and CLI", { timeout: 15_000 }, async context => {
   const f = await fixture(context);
@@ -422,6 +561,8 @@ test("vertical A: Discord tool authorization, Relay string work ID, gate and com
 
   f.comment(repoName, 1, `Please update ${work.workId} with this fixture feedback`);
   await f.consume();
+  assert.equal(f.sent.length, 1);
+  await f.quiet();
   await eventually(() => f.sent.length === 2);
   f.comment(repoName, 1, `Please update ${work.workId} with this fixture feedback`, "delivery-1");
   await f.consume();
@@ -651,6 +792,7 @@ test("vertical B: restart preserves terminal state and handoff, dead workers use
   const initialSends = f.sent.length;
   f.comment(repoName, 1, `Late follow-up for ${done.workId}`);
   await f.consume();
+  await f.quiet();
   assert.equal(f.store.getWork(done.workId)?.status, "done");
   assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM event_cursors WHERE source = 'github'").get()?.n, 1);
   assert.equal(f.sent.length, initialSends);
@@ -738,9 +880,56 @@ test("vertical D: Watchdog redacts and deduplicates alerts and GitHub 403/429 de
     assert.equal(f.sent.length, sends);
     f.advance(61_000);
     await f.consume();
+    await f.quiet();
     await eventually(() => f.sent.length === sends + 1);
     assert.match(f.sent.at(-1)!.text, /GitHub resumed/);
   }
+});
+
+test("vertical: live Git ahead state overrides a ready receipt and requires a private confirmation", { timeout: 15_000 }, async context => {
+  const f = await fixture(context);
+  const work = await f.start("Prepare ahead commit");
+  const path = work.worktreePath!;
+  git(path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "local change");
+  writeJson(work.receiptPath!, { version: 3, workId: work.workId, stepSeq: 1, status: "completed", summary: "Claimed ready",
+    deliveryReadiness: "ready_to_close", pendingActions: [] });
+  assert.equal((await f.executor.inspectOne(work.workId)).state, "idle_warm");
+  assert.match(f.messages.at(-1)!.content, /待继续交付.*领先基线 1 个提交/s);
+  assert.ok(!f.messages.at(-1)!.buttons?.some(button => button.custom_id.startsWith("cpw:close:")));
+  const by = { channelId: channel, userId: actor, stillCurrent: () => true };
+  const slash = f.plane.planInteraction({ ...by, kind: "slash", name: "close", args: "" });
+  assert.ok(slash?.mode === "defer_reply" && slash.ephemeral);
+  const result = await slash.run();
+  assert.ok(result.action === "reply" && result.message.kind === "v2");
+  assertValidV2Message(result.message);
+  assert.match(JSON.stringify(result.message), /保留现场并移交.*确认放弃交付并停止/);
+  assert.equal(f.store.getWork(work.workId)?.status, "idle_warm");
+  assert.equal(f.terminalCleanup.length, 0);
+  const old = f.plane.planInteraction({ ...by, kind: "button", messageId: f.store.getWork(work.workId)!.lastCardMessageId!,
+    customId: `cpw:close:${work.workId}:1` });
+  assert.ok(old?.mode === "defer_update");
+  const followup = await old.run();
+  assert.ok(followup.action === "reply" && followup.ephemeral && followup.message.kind === "v2");
+  const container = result.message.components[0]!;
+  assert.ok(container.type === ComponentType.Container);
+  const row = container.components.at(-1)!;
+  assert.ok(row.type === ComponentType.ActionRow);
+  const discard = row.components[1]!;
+  assert.ok("custom_id" in discard);
+  const confirm = (sourceEphemeral: boolean) => f.plane.planInteraction({ ...by, kind: "button", customId: discard.custom_id, messageId: "private", sourceEphemeral });
+  const invalid = confirm(false);
+  assert.ok(invalid?.mode === "defer_update");
+  assert.equal((await invalid.run()).action, "reply");
+  assert.equal(f.store.getWork(work.workId)?.status, "idle_warm");
+  const confirmed = confirm(true);
+  assert.ok(confirmed?.mode === "defer_update");
+  assert.equal((await confirmed.run()).action, "update");
+  assert.equal(f.store.getWork(work.workId)?.status, "stopped");
+  assert.equal(f.terminals.size, 0);
+  assert.equal(git(path, "log", "-1", "--format=%s"), "local change");
+  assert.deepEqual(f.store.db.prepare("SELECT * FROM lease_audit_log ORDER BY audit_id").all().map(row =>
+    [row.actor_id, row.trigger_source, row.action, row.worktree_state]), [[actor, "slash_command", "blocked", "dirty_or_ahead"],
+    [actor, "button", "blocked", "dirty_or_ahead"], [actor, "button", "discard", "dirty_or_ahead"]]);
 });
 
 test("vertical: text stop and close update the latest receipt in place and keep the command reply", { timeout: 15_000 }, async context => {
@@ -910,6 +1099,7 @@ test("vertical: passive observations preserve in-flight operator identity and ag
   f.model.state.tryAgentTool = true;
   f.comment(repoName, 1, "Unowned comment attempts to start another work");
   await f.consume();
+  await f.quiet();
   assert.match(f.model.history.at(-1)!, /只读分流.*Unowned comment/);
   assert.equal(f.model.toolResults.at(-1)?.name, "dispatch_work_step");
   assert.equal(f.model.toolResults.at(-1)?.isError, true);
@@ -1222,7 +1412,7 @@ test("vertical: authorized multi-channel buckets roll at 04:00 and cold-wake the
   await f.consume();
   await eventually(() => f.messages.slice(beforeComment).some(message => message.content.includes(lateNote)));
   assert.deepEqual(f.messages.slice(beforeComment).filter(message => message.content.includes(lateNote)).map(message => message.channelId), [combatChannel]);
-  const lateEvents = f.store.listHandoffEventsAfter(combatChannel, handoffSeq).filter(event => event.kind === "late_github_event");
+  const lateEvents = f.store.listHandoffEventsAfter(combatChannel, handoffSeq).filter(event => event.kind === "github_digest");
   assert.equal(lateEvents.length, 1);
   assert.equal(lateEvents[0]!.workId, workId);
   assert.equal(lateEvents[0]!.repo, bucketRepoA);

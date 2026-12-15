@@ -22,7 +22,7 @@
 
 从步骤或门禁原卡点「展开到子区」后，以子区 ID 查询独立的桶、交接水位和未结租约。核对 `channel_threads` 的父频道、仓库、来源消息与 `seeded_chunk_count`。无法接入时先确认父频道仍绑定原仓库和操作员权限，再检查 Discord 子区权限。全文未发完时可回原卡私密阅读，或在恢复发文权限后再次点「展开到子区」。Bot 按已登记的分块数从原快照续发。全文已发完时，重复点击只返回已有子区。原门禁仍回原卡裁决。[子区与独立租约](../../../../docs/architecture/control-execution-protocol.md#子区与独立租约)
 
-默认流转：在频道内用自然语言派发 -> 控制面绑定或续接该频道唯一未结租约并启动隔离工作树中的原生 Pi -> 工兵回执后直出脱敏结构化结果卡 -> 完成 `completed` 转入 `idle_warm` 热待命 -> 空闲满 20 分钟回收进程转 `hibernated` -> 后续对话凭不可变 `pi_session_id` 校验后冷唤醒。已有未结租约时请求新租约须先 `/close` 或 `/close handoff`。 [裁决与终态](../../../../docs/architecture/control-execution-protocol.md#裁决与终态)
+默认流转：在频道内用自然语言派发 -> 控制面绑定或续接该频道唯一未结编码租约并启动隔离工作树中的原生 Pi -> 工兵回执后直出脱敏结构化结果卡 -> 完成 `completed` 转入 `idle_warm` 热待命 -> 空闲满 20 分钟回收进程转 `hibernated` -> 后续对话凭不可变 `pi_session_id` 校验后冷唤醒。新开第二个编码租约前先结清原编码租约。独立审查和调研默认共享两个辅助槽位，可与编码并行。 [裁决与终态](../../../../docs/architecture/control-execution-protocol.md#裁决与终态)
 
 排障用只读 CLI，注意 `--state-dir` 须为绝对路径：
 
@@ -37,13 +37,13 @@ node cli.ts audit --state-dir "$state_dir" --json
 
 ## 7 天干净工作树归档与显式回收
 
-自 `hibernated_at` 起满 7 天未唤醒，且确认无终端占用、工作树干净且无领先提交时自动归档。脏、领先或清洁度无法确认的工作树永久保留；归属未知时保留资源并记录摩擦。
+自 `hibernated_at` 起满 7 天未唤醒，且确认交付就绪、无待办、无终端占用、工作树干净且无领先提交时自动归档。脏、领先或清洁度无法确认的工作树永久保留；归属未知时保留资源并记录摩擦。
 
 显式回收在 Discord 进行：
 
-- `/close` 或 `mode=close`：当前租约转 `done`，执行器尝试回收自建资源，仅对干净工作树执行安全检查后删除；`/close` 不接受 `workId`。
+- `/close` 或 `mode=close`：仅在步骤结算、交付就绪且无待办时尝试安全回收。工作树干净且无领先提交、回收成功后才转 `done`。`/close` 可用 `work_id` 指定工作。省略时，频道或子区只有一条未结的编码、审查或调研租约才能自动选中。多条并存时按列表中的工作 ID 指定目标，或点击对应结果卡。
 - `/close handoff`：租约转 `handed_off`，终端与工作树继续保留现场。
-- 文本 `/stop` 无参转 `done`，`/stop <workId>` 转 `stopped`；`/stop [workId] handoff` 转 `handed_off`，保留终端与工作树。
+- 文本 `/stop` 无参遵循 `/close` 检查，`/stop <workId>` 请求停止，`/stop [workId] handoff` 移交人工。有本地改动、领先提交或无法核实工作树状态时，停止请求会返回 `confirmation_required`，请在 Discord 原生 `/close` 指定对应 `work_id` 后确认。确认放弃交付会停止工兵、记为 `stopped`，保留脏或领先工作树。核对 `lease_audit_log` 的来源、操作者、处置和工作树状态。
 
 归档或回收前先跑 `node cli.ts audit --state-dir "$state_dir" --json`，核对全部未结租约的 `absent` 与 `unknown`；再用 `node .agents/skills/discord-bot-domain/scripts/e2e-verify.mjs audit --state-dir "$state_dir" --base-url "$base_url" --markdown` 复核 `running`/`blocked` 租约的 `absent` 和 `ownership_mismatch`（`$base_url` 按实例部署记录填写，见[本机 Durable Agent 运维](durable-agent-ops.md)；该命令不覆盖 `idle_warm`/`hibernated`）。休眠租约的回收前还须人工核实完整 Herdr 清单与工作树占用；保留类结果待核实归属后再决定是否回收。
 

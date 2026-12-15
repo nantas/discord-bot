@@ -624,7 +624,7 @@ export async function inspectCleanliness(
   repoRoot: string,
   baseBranch: string | null | undefined,
   worktreePath: string,
-  options?: { trustedRoots?: readonly string[]; signal?: AbortSignal },
+  options?: { trustedRoots?: readonly string[]; signal?: AbortSignal; onAheadCount?: (count: number) => void },
 ): Promise<WorktreeCleanliness> {
   const signal = options?.signal;
   if (signal?.aborted) return "unavailable";
@@ -705,6 +705,7 @@ export async function inspectCleanliness(
 
     const aheadCount = (await run(canonicalWorktree, ["rev-list", "--count", `${baseSha}..HEAD`])).trimEnd();
     if (!/^\d+$/.test(aheadCount)) return "unavailable";
+    options?.onAheadCount?.(Number(aheadCount));
     if (aheadCount !== "0") return "dirty_or_ahead";
 
     if (hasOperationInProgress(wtGitDir)) return "unavailable";

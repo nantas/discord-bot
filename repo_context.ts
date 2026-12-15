@@ -6,6 +6,7 @@ import { resolveWorkspaceReadPath } from "./durable_worktree.ts";
 import type { RepoInstructionContext } from "./durable_v2_types.ts";
 import { defaultRegistryPath, parseRegistryText } from "./repo_registry.ts";
 import { redactOutbound } from "./text_redact.ts";
+import { runtimeLog } from "./runtime_log.ts";
 
 export interface RepoContextSource {
   workflows: ReadonlyMap<string, Pick<NonNullable<ReturnType<NativeConfig["workflows"]["get"]>>, "repoRoot">>;
@@ -35,7 +36,8 @@ export function readRepoInstructionContext(input: {
   const workflow = input.config.workflows.get(input.repository);
   if (!workflow) throw new Error("repository_not_admitted");
   if (!input.allowedRepos.includes(input.repository)) throw new Error("repository_not_allowed");
-  const registry = readRegistry(input.registryPath ?? defaultRegistryPath, input.onWarning ?? ((message) => console.warn(message)));
+  const registry = readRegistry(input.registryPath ?? defaultRegistryPath, input.onWarning ?? (message =>
+    runtimeLog(message, undefined, { component: "repo_context", level: "warn", errorKey: "registry_entry", repo: input.repository })));
   let repoRoot: string;
   try {
     repoRoot = realpathSync.native(workflow.repoRoot);

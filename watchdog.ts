@@ -15,7 +15,7 @@ export interface Anomaly {
   details?: Record<string, unknown>;
 }
 
-export interface WatchedWork { workId: string; repo: string; status: string; updatedAt: string; herdrAddress?: string | null }
+export interface WatchedWork { workId: string; repo: string; status: string; updatedAt: string; herdrAddress?: string | null; piSessionId?: string | null }
 export interface WatchedEffect { effectId: string; workId: string; kind: string }
 
 export interface WatchdogDeps {
@@ -48,6 +48,7 @@ export interface WatchedState {
   /** When present, the watchdog reads the full unsettled set (including idle_warm and hibernated leases). */
   listUnsettledWorks?(): WatchedWork[];
   listUnknownEffects(): WatchedEffect[];
+  listOpenGates?(): { workId: string }[];
   recordFriction(input: { kind: FrictionKind; workId?: string | null; repo?: string | null; summary: string; details?: unknown }): unknown;
 }
 
@@ -89,7 +90,7 @@ export class Watchdog {
   markDiscordReady() { this.discordSeenReady = true; }
 
   /** One observation pass. Returns every anomaly it found, including ones `report` later suppresses as repeats. */
-  async checkOnce(works: readonly WatchedWork[], effects: readonly WatchedEffect[]): Promise<Anomaly[]> {
+  async checkOnce(works: readonly WatchedWork[], effects: readonly WatchedEffect[], openGates = new Set<string>()): Promise<Anomaly[]> {
     const now = this.now();
     this.discordGraceStartedAt ??= now;
     const anomalies: Anomaly[] = [];
@@ -115,8 +116,9 @@ export class Watchdog {
           ? { ...details, lastContactAt: new Date(lastContact!).toISOString() } : details });
     }
     let inventory: LocalInventoryResult = "unknown";
-    // Hibernated leases are expected to have no terminal at all; only terminal-backed works need the inventory.
-    const terminalBackedWorks = works.filter(work => work.status !== "hibernated");
+    // A durable session can be resumed between turns even if hc discarded the old address.
+    const terminalBackedWorks = works.filter(work => work.status !== "hibernated" &&
+      !(work.piSessionId && (work.status === "idle_warm" || work.status === "blocked" && openGates.has(work.workId))));
     if (terminalBackedWorks.length) {
       try { inventory = await listLocalHerdrInventory(this.deps.hcExec); } catch { inventory = "unknown"; }
       if (inventory === "unknown" || !inventory.complete) {
@@ -126,6 +128,7 @@ export class Watchdog {
     }
     for (const work of terminalBackedWorks) {
       if (work.status !== "running" && work.status !== "blocked") continue; // idle_warm waits for the 20-minute reaper, not stalled
+      if (work.status === "blocked" && openGates.has(work.workId)) continue;
       if (now - Date.parse(work.updatedAt) <= this.workStallMs) continue;
       anomalies.push({ kind: "work_timeout", key: `work_timeout:${work.workId}`, friction: "work_timeout",
         summary: `活跃工作 ${work.workId} 超过预期时间没有进展`, details: { workId: work.workId, repo: work.repo, status: work.status } });
@@ -162,7 +165,8 @@ export class Watchdog {
       try { await maintenance.archiveStaleHibernatedLeases(); } catch { this.recordError("租约维护"); ok = false; }
       if (ok) this.recordSuccess("租约维护");
     }
-    const found = await this.checkOnce(state.listUnsettledWorks?.() ?? state.listActiveWorks(), state.listUnknownEffects());
+    const found = await this.checkOnce(state.listUnsettledWorks?.() ?? state.listActiveWorks(), state.listUnknownEffects(),
+      new Set(state.listOpenGates?.().map(gate => gate.workId)));
     const now = this.now();
     const raised: Anomaly[] = [];
     for (const anomaly of found) {

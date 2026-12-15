@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { basename, dirname } from "node:path";
 import type { EventPointer } from "./relay/pointer.ts";
 import { RelayCursorError, type SequencedEvent } from "./event_relay.ts";
-import { issueFingerprint, stableKey, type EventIdentity, type IssueState, type ObjectRef, type ObjectState, type PullRequestState } from "./durable_v2_types.ts";
+import { isIssueTransition, issueFingerprint, stableKey, type EventIdentity, type IssueState, type ObjectRef, type ObjectState, type PullRequestState } from "./durable_v2_types.ts";
 import type { GitHubCooldownState, GitHubCooldownStore } from "./native_github.ts";
 import { ControlStore } from "./control_store.ts";
 
@@ -13,14 +13,14 @@ type Cursor = { consumerId: string; persisted: number; acknowledged: number };
 /** The relay cursor is one row of the control store's `event_cursors`, written in the same transaction as the inbox. */
 const relayCursorId = "relay:cursor";
 export type MatchOutcome = "unsubscribed" | "untrusted" | "stale" | "duplicate" | "ignored";
-export type StoredInboxEvent = EventIdentity & { snapshotEvent?: EventIdentity; snapshotIndependent?: boolean };
+export type StoredInboxEvent = EventIdentity & { eventId?: string; changeSummary?: string; commentBody?: string; snapshotEvent?: EventIdentity; snapshotIndependent?: boolean };
 export type InboxRow = {
   position: number; sequence: number | null; pointer: string; status: string; event: string | null; state: string | null;
   created_at: string | null; updated_at: string | null; match_outcome: MatchOutcome | null;
   next_attempt_at: number; retry_count: number;
 };
 const eventTelemetryColumns = {
-  event_inbox: ["created_at", "updated_at", "match_outcome"],
+  event_inbox: ["created_at", "updated_at", "match_outcome", "event_id"],
 };
 export type IssueSnapshot = {
   repositoryId: number; repository: string; number: number; revision: number; fingerprint: string;
@@ -228,21 +228,28 @@ export class EventStore {
   }
 
   finish(row: InboxRow, status: string, outcome: MatchOutcome | null, event?: StoredInboxEvent, state?: ObjectState): void {
-    this.db.prepare(`UPDATE event_inbox SET status = ?, event = ?, state = ?, match_outcome = ?, updated_at = ?
+    this.db.prepare(`UPDATE event_inbox SET status = ?, event = ?, state = ?, match_outcome = ?, updated_at = ?, event_id = ?
       WHERE position = ? AND status = 'pending'`)
-      .run(status, event ? JSON.stringify(event) : null, state ? JSON.stringify(state) : null, outcome, this.timestamp(), row.position);
+      .run(status, event ? JSON.stringify(event) : null, state ? JSON.stringify(state) : null, outcome, this.timestamp(), event?.eventId ?? event?.eventKey ?? null, row.position);
   }
 
-  issueChangeSummary(ref: ObjectRef, state: IssueState, position: number) {
-    const row = this.db.prepare(`SELECT state FROM event_inbox WHERE repositoryId = ? AND objectKind = 'issue' AND objectNumber = ?
-      AND status = 'processed' AND position < ? AND state IS NOT NULL ORDER BY position DESC LIMIT 1`).get(ref.repository.id,ref.object.number,position);
-    if (!row) return;
-    const previous = JSON.parse(String(row.state)) as IssueState;
-    const changes = [];
-    if (previous.title != null && state.title != null && previous.title !== state.title) changes.push("议题标题已更新");
-    if (previous.stage !== state.stage) changes.push(`阶段从 ${previous.stage ?? "未设置"} 变为 ${state.stage ?? "未设置"}`);
-    if (previous.issueType !== state.issueType) changes.push(`类型变为 ${state.issueType ?? "未设置"}`);
-    return changes.join("，") || undefined;
+  recordAnnouncement(position: number, id: string, comment?: string) {
+    this.db.prepare(`UPDATE event_inbox SET event_id=?, event=json_set(event,'$.commentBody',?) WHERE position=?`)
+      .run(id, comment ?? null, position);
+  }
+
+  snapshotSummary(row: InboxRow, ref: ObjectRef, state: IssueState) {
+    if (!row.event || !row.state) return;
+    const saved = JSON.parse(row.event) as { changeSummary?: string };
+    if (!saved.changeSummary || issueFingerprint(JSON.parse(row.state)) !== issueFingerprint(state)) return;
+    return this.hasPendingIssueTransition(ref) ? undefined : saved.changeSummary;
+  }
+
+  hasPendingIssueTransition(ref: ObjectRef) {
+    const pending = this.db.prepare(`SELECT pointer FROM event_inbox WHERE repositoryId=? AND objectKind='issue'
+      AND objectNumber=? AND status='pending' AND json_extract(pointer,'$.event')='issues'`)
+      .all(ref.repository.id, ref.object.number);
+    return pending.some(row => isIssueTransition(JSON.parse(String(row.pointer))));
   }
 
   queuePullRequestBroadcast(position: number): void {
@@ -309,16 +316,25 @@ export class EventStore {
     this.db.prepare(`UPDATE event_issue_snapshots SET repository = ?, revision = ?, fingerprint = ?, value = ?, dueAt = ?, close_revision = ?, retry_count = 0
       WHERE repositoryId = ? AND number = ?`).run(ref.repository.fullName, revision, fingerprint, JSON.stringify(state),
         state.state === "open" ? dueAt : null, closeRevision, ref.repository.id, ref.object.number);
-    return { revision, changed, baseline, isCloseRevision: closeRevision === revision };
+    const changes: string[] = [];
+    if (previous) {
+      if (previous.state !== state.state) changes.push(`状态从 ${previous.state} 变为 ${state.state}`);
+      if (previous.stage !== state.stage) changes.push(`阶段从 ${previous.stage ?? "未设置"} 变为 ${state.stage ?? "未设置"}`);
+      if ((previous.issueType ?? null) !== (state.issueType ?? null)) changes.push(`类型变为 ${state.issueType ?? "未设置"}`);
+      const labels = (issue: IssueState) => [...new Set(issue.labels)].sort().join("、");
+      if (labels(previous) !== labels(state)) changes.push(`标签变为 ${labels(state) || "无"}`);
+    }
+    return { revision, changed, baseline, changeSummary: changes.join("，"), isCloseRevision: closeRevision === revision };
   }
 
-  queueSnapshot(ref: ObjectRef, state: IssueState, revision: number, now: number): void {
+  queueSnapshot(ref: ObjectRef, state: IssueState, revision: number, now: number, changeSummary: string): void {
+    if (!changeSummary) return;
     const timestamp = new Date(now).toISOString();
     this.insertEvent({ ...ref, deliveryId: stableKey("snapshot", ref.repository.id, ref.object.number, revision),
       receivedAt: timestamp, event: "issue_snapshot", action: "changed", updatedAt: state.updatedAt }, null, timestamp);
     const position = this.inboxPosition();
     this.db.prepare("UPDATE event_inbox SET state = ?, event = ? WHERE position = ?")
-      .run(JSON.stringify(state), String(revision), position);
+      .run(JSON.stringify(state), JSON.stringify({ revision, changeSummary }), position);
   }
 
 }

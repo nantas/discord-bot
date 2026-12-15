@@ -2,6 +2,8 @@ import { ButtonStyle, ComponentType as C, MessageFlags, TextInputStyle, type API
   type APIComponentInContainer, type APIMessageComponent, type APIMessageTopLevelComponent,
   type APIModalInteractionResponseCallbackData, type APITextDisplayComponent } from "discord.js";
 import type { BasicWorkflowFields, ConfigPreview, RoutingFields } from "./config_admin.ts";
+import type { DeliveryReadiness, WorkMode } from "./control_store.ts";
+import type { WorktreeCleanliness } from "./durable_worktree.ts";
 import type { GitHubEvent } from "./github_templates.ts";
 import { redactOutbound } from "./text_redact.ts";
 import { paginateMarkdown } from "./discord_reply.ts";
@@ -38,7 +40,7 @@ export type CardAction =
   | { kind: "config"; op: "confirm" | "cancel" | "modal" | "submit" | "basic" | "basic_submit" | "delete"; id: string }
   | { kind: "decision"; gateId: string; index: number; revision?: string }
   | { kind: "modal" | "submit"; gateId: string; revision?: string }
-  | { kind: "close" | "handoff"; workId: string; stepSeq: number }
+  | { kind: "close" | "handoff" | "preserve" | "discard"; workId: string; stepSeq: number }
   | { kind: "view"; view: CardView; scope: string; page: number; token?: string }
   | { kind: "item"; view: CardView; id: string };
 
@@ -74,7 +76,7 @@ export function decodeCustomId(value: unknown): CardAction | null {
     const index = legacy ? id : number;
     if ((legacy || (op === "d" && parts.length <= 5)) && integer(index)) return { kind: "decision", gateId, index: Number(index), ...pinned };
   }
-  if (prefix === "cpw" && parts.length === 4 && (op === "close" || op === "handoff") && /^[A-Za-z0-9]/.test(id) && integer(number)) {
+  if (prefix === "cpw" && parts.length === 4 && (op === "close" || op === "handoff" || op === "preserve" || op === "discard") && /^[A-Za-z0-9]/.test(id) && integer(number)) {
     return { kind: op, workId: id, stepSeq: Number(number) };
   }
   if (prefix === "cpv" && parts.length === 4 && op === "item" && isView(id)) return { kind: "item", view: id, id: number };
@@ -94,7 +96,7 @@ export function encodeCustomId(action: CardAction): string {
     case "config": id = `cfg:${action.op}:${action.id}`; break;
     case "decision": id = `cpg:d:${action.gateId}:${action.index}`; break;
     case "modal": case "submit": id = `cpg:${action.kind === "modal" ? "m" : "ms"}:${action.gateId}`; break;
-    case "close": case "handoff": id = `cpw:${action.kind}:${action.workId}:${action.stepSeq}`; break;
+    case "close": case "handoff": case "preserve": case "discard": id = `cpw:${action.kind}:${action.workId}:${action.stepSeq}`; break;
     case "view":
       if (!token(action.scope)) throw new Error("invalid_card_action");
       id = `cpv:${action.view}:${action.scope}:${action.page}${action.token === undefined ? "" : `:${action.token}`}`;
@@ -289,36 +291,66 @@ export function renderMarkdownReader(source: ReaderSource, content: string, page
     text(pages[current - 1]), ...rows([go(Math.max(1, current - 1), "上一页", current === 1), go(current + 1, "下一页", current === pages.length)])], secrets);
 }
 
-export function stepMarkdown(view: Pick<WorkStepView, "summary" | "artifacts">, secrets: Secrets = []) {
+export function stepMarkdown(view: Pick<WorkStepView, "summary" | "artifacts" | "pendingActions">, secrets: Secrets = []) {
   const summary = safeMarkdown(view.summary ?? "", secrets).trim();
   const artifacts = view.artifacts?.map(item => "- " + safeMarkdown(item, secrets)) ?? [];
-  return [summary, ...(artifacts.length ? ["**产物**", ...artifacts] : [])].filter(Boolean).join("\n");
+  const pending = view.pendingActions?.map(item => "- " + safeMarkdown(item, secrets)) ?? [];
+  return [summary, ...(pending.length ? ["**待办**", ...pending] : []), ...(artifacts.length ? ["**产物**", ...artifacts] : [])].filter(Boolean).join("\n");
 }
 
-export type WorkStepView = { repo: string; workId: string; stepSeq: number; status: keyof typeof stepStates;
+type DeliveryView = { deliveryReadiness?: DeliveryReadiness | null; pendingActions?: readonly string[];
+  worktreeState?: WorktreeCleanliness; aheadCount?: number };
+
+export function deliveryNote(view: DeliveryView, secrets: Secrets) {
+  const status = view.worktreeState === "unavailable" ? "暂时无法核实工作树状态。"
+    : view.aheadCount ? `当前分支领先基线 ${view.aheadCount} 个提交。`
+    : view.worktreeState === "dirty_or_ahead" || view.deliveryReadiness === "local_unpushed" ? "本地仍有改动或未推送的提交。"
+    : "";
+  const progress = view.deliveryReadiness === "pr_open" ? "PR 尚未合入。" : view.deliveryReadiness === "pushed_no_pr" ? "已推送，尚未创建 PR。" : "";
+  const pending = view.pendingActions?.length ? "待办 · " + excerptOf(safeMarkdown(view.pendingActions.join("、"), secrets).replace(/\s+/g, " "), 450) : "";
+  return [status, progress, pending].filter(Boolean).join("\n");
+}
+
+export function renderCloseConfirmation(view: DeliveryView & { workId: string; stepSeq: number }, secrets: Secrets = []) {
+  const { workId, stepSeq } = view;
+  const parts: APIComponentInContainer[] = [text([`### 工作 ${line(workId, secrets)} 尚未关闭`,
+    deliveryNote(view, secrets) || "交付或回收条件尚未满足。", "可继续派发。移交会保留会话和工作树。确认放弃会停止工兵，保留未推送的本地内容，工作记为已停止。"].join("\n"))];
+  if (decodeCustomId(`cpw:preserve:${workId}:${stepSeq}`)) parts.push(...rows([
+    button(encodeCustomId({ kind: "preserve", workId, stepSeq }), "保留现场并移交"),
+    button(encodeCustomId({ kind: "discard", workId, stepSeq }), "确认放弃交付并停止", ButtonStyle.Danger),
+  ]));
+  else parts.push(text("请使用 /close handoff 移交人工。"));
+  return card(colors.amber, parts, secrets);
+}
+
+export type WorkStepView = DeliveryView & { links?: readonly string[]; mode?: WorkMode; repo: string; workId: string; stepSeq: number; status: keyof typeof stepStates;
   branchName?: string | null; summary?: string | null; artifacts?: readonly string[]; actionsDisabled?: boolean; threadId?: string | null };
 export function renderWorkStepCard(view: WorkStepView, secrets: Secrets = []) {
   const { workId, stepSeq, status } = view;
   const [color, state, next] = stepStates[status];
   const disabled = view.actionsDisabled || (status !== "idle_warm" && status !== "hibernated");
-  const heading = stepSeq ? `第 ${stepSeq} 步 · ${state}` : state;
+  const incomplete = !disabled && (!!view.pendingActions?.length || !!view.worktreeState && view.worktreeState !== "clean" ||
+    !!view.deliveryReadiness && view.deliveryReadiness !== "ready_to_close");
+  const heading = (stepSeq ? `第 ${stepSeq} 步 · ${state}` : state) + (incomplete ? " · 步骤完成（待继续交付）" : "");
   const controls = decodeCustomId(`cpw:handoff:${workId}:${stepSeq}`)?.kind === "handoff";
   const hint = view.actionsDisabled ? "已有更新步骤，本卡记录仅供查看，无需在本卡操作。如需处置，请前往最新步骤卡或运行 `/works`。"
+    : incomplete ? [next, deliveryNote(view, secrets), "也可移交人工，保留现场。"].filter(Boolean).join("\n")
     : disabled ? next : next + (controls ? "不再继续时，点「关闭并回收」结束租约并清理干净的工作树，或点「移交人工」保留现场。"
       : "请用 `/close` 关闭当前租约，或用 `/close handoff` 移交人工。");
-  const full = stepMarkdown(view, secrets);
+  const full = stepMarkdown({ summary: view.summary, artifacts: view.artifacts }, secrets);
   const parts: APIComponentInContainer[] = [text(`### [${headline(view.repo, secrets)}] ${heading}\n${hint}`)];
-  if (full.length > 2800) {
+  if (full.length > (view.links?.length ? 2500 : 2800)) {
     const summary = safeMarkdown(view.summary ?? "", secrets).trim();
     const artifacts = stepMarkdown({ artifacts: view.artifacts }, secrets);
     parts.push(separator);
-    if (summary) parts.push(text(excerptOf(summary, 1900)));
+    if (summary) parts.push(text(excerptOf(summary, view.links?.length ? 1600 : 1900)));
     if (artifacts) parts.push(text(excerptOf(artifacts, 800)));
     parts.push(text("-# 正文已节选。"));
   } else if (full) parts.push(separator, text(full));
-  parts.push(text(`-# 工作 \`${line(workId, secrets)}\`${view.branchName ? ` · 分支 \`${line(view.branchName, secrets)}\`` : ""}`));
+  if (view.links?.length) parts.push(text(line(view.links.join(" · "), secrets, 300)));
+  parts.push(text(`-# ${view.mode && view.mode !== "coding" ? `${view.mode} · ` : ""}工作 \`${line(workId, secrets)}\`${view.branchName ? ` · 分支 \`${line(view.branchName, secrets)}\`` : ""}`));
   if (controls) {
-    parts.push(...rows((["close", "handoff"] as const).map(kind => button(encodeCustomId({ kind, workId, stepSeq }),
+    parts.push(...rows((["close", "handoff"] as const).filter(kind => kind !== "close" || !incomplete).map(kind => button(encodeCustomId({ kind, workId, stepSeq }),
       kind === "close" ? "关闭并回收" : "移交人工", ButtonStyle.Secondary, disabled))));
   }
   if (controls && decodeCustomId(`cpr:step:${workId}:${stepSeq}:9999`)) parts.push(...readingButtons({ source: "step", id: workId, stepSeq }, !!view.threadId));
@@ -576,8 +608,20 @@ export function renderDeployReceiptCard(view: { id: string; success: boolean; ta
 
 const reviewStates = new Map(Object.entries({ APPROVED: "已批准", CHANGES_REQUESTED: "要求修改", COMMENTED: "仅评论", DISMISSED: "已撤销" }));
 
+const activityActions = new Map(Object.entries({ created: "新增评论", edited: "已编辑", opened: "已创建", closed: "已关闭",
+  reopened: "重新打开", labeled: "新增标签", unlabeled: "移除标签", field_added: "新增字段", field_updated: "更新字段",
+  field_removed: "移除字段", changed: "字段变化", synchronize: "更新提交", ready_for_review: "就绪待评审", submitted: "提交评审" }));
+
+export function githubActivitySummary(event: GitHubEvent, secrets: Secrets) {
+  const action = event.type === "PullRequestEvent" && event.merged ? "已合并" : activityActions.get(event.action ?? "") ?? "更新";
+  const state = event.reviewState && reviewStates.get(event.reviewState.toUpperCase());
+  return line([event.actor, state || action, event.changeSummary, event.filePath, event.commentBody || event.title].filter(Boolean).join(" · "), secrets, 300);
+}
+
 /** Only the normalized event URL is eligible to become an external link. */
-export function renderGitHubEventCard(event: GitHubEvent, secrets: Secrets = []) {
+export function renderGitHubEventCard(event: GitHubEvent, secrets: Secrets = [], digest?: {
+  links: readonly string[]; entries: readonly string[]; triage?: string;
+}) {
   const { action, type } = event;
   const merged = type === "PullRequestEvent" && action === "closed" && event.merged === true;
   const color = merged ? colors.purple : type === "ReleaseEvent" ? colors.green : action === "closed" ? colors.slate : colors.blue;
@@ -587,7 +631,7 @@ export function renderGitHubEventCard(event: GitHubEvent, secrets: Secrets = [])
   const headlines = {
     IssuesEvent: `议题${n} ${change}`, PullRequestEvent: `PR${n} ${merged ? "已合并" : action === "closed" && event.merged === false ? "已关闭（未合并）" : action === "opened" ? "已提交" : change}`,
     PullRequestReviewEvent: `PR${n} 收到评审`, PullRequestReviewCommentEvent: `PR${n} 有新的评审评论`,
-    IssueCommentEvent: `${event.commentTarget === "pull_request" ? "PR" : "议题"}${n} 有新评论`, CommitCommentEvent: "提交有新评论",
+    IssueCommentEvent: `${event.commentTarget === "pull_request" ? "PR" : "议题"}${n} ${action === "edited" ? "评论已更新" : "有新评论"}`, CommitCommentEvent: "提交有新评论",
     ReleaseEvent: `发布${event.releasePrerelease ? "预览版" : "新版本"}`, PushEvent: "有新推送",
   };
   const url = parseSafeGitHubUrl(event.url);
@@ -596,11 +640,15 @@ export function renderGitHubEventCard(event: GitHubEvent, secrets: Secrets = [])
   const comment = event.commentBody && `${event.type === "PullRequestReviewEvent" ? "评审" : "评论"}摘录 · ${event.commentBody}`;
   const details = [event.title, event.tag, state, event.filePath, comment, event.pullRequestBody, event.releaseBody,
     event.changeSummary, ...(event.commitSubjects ?? []), event.workflow && [event.workflow.name, event.workflow.status, event.workflow.conclusion].join(" · ")];
-  const full = redactOutbound(details.filter(Boolean).join("\n"), secrets);
+  const context = digest ? [event.commentBody && event.title, event.pullRequestBody] : details;
+  const full = redactOutbound(context.filter(Boolean).join("\n"), secrets);
   const excerpt = full.slice(0, 800).replace(/[\uD800-\uDBFF]$/, "");
   const intro = `### [${headline(event.repository, secrets)}] ${headlines[type]}`;
   const omitted = full.length - excerpt.length;
-  const body = [intro, event.ref && `分支 \`${line(event.ref, secrets)}\``, external(excerpt, secrets),
+  const updates = digest?.entries.length ? [`最新 ${digest.entries.length} 条动态`,
+    ...digest.entries.map(item => `- ${line(item, secrets, 220)}`)].join("\n") : "";
+  const body = [intro, digest?.links.length && line(digest.links.join(" · "), secrets, 320),
+    digest?.triage && line(digest.triage, secrets, 600), updates, event.ref && `分支 \`${line(event.ref, secrets)}\``, external(excerpt, secrets),
     omitted && `-# 省略 ${omitted} 个字符，${safe ? "点击「查看 GitHub」阅读原文。" : "请到仓库查看原文。"}`,
     "仅作动态同步，无需在此卡片操作。"].filter(Boolean).join("\n");
   const when = Date.parse(event.at ?? "");

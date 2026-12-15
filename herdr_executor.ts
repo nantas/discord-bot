@@ -3,12 +3,13 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFi
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { ControlStore, FrictionKind, GateDetails, GateOption, GateRecord, LeaseStatus, PendingResume, WorkRecord, WorkStepRecord } from "./control_store.ts";
-import { getLocalHerdrTerminal, herdrTerminalName, isLocalTerminalAddress, isPiIdleTerminal, listLocalHerdrInventory, localTerminalOccupiesWorkspace, type LocalInventoryResult, type LocalTerminal, type LocalTerminalAddress } from "./herdr_inventory.ts";
+import type { CloseActor, CloseDisposition, ControlStore, DeliveryReadiness, LinkedObject, FrictionKind, GateDetails, GateOption, GateRecord, LeaseStatus, PendingResume, WorkRecord, WorkStepRecord } from "./control_store.ts";
+import { getLocalHerdrTerminal, herdrTerminalName, isLocalTerminalAddress, isPiIdleTerminal, listLocalHerdrInventory, localTerminalOccupiesWorkspace, workspaceTerminalOccupancy, type LocalInventoryResult, type LocalTerminal, type LocalTerminalAddress } from "./herdr_inventory.ts";
 import { gitWorktrees, inspectCleanliness, type WorktreeCleanliness, type WorktreeCleanupResult } from "./durable_worktree.ts";
 import type { PolicyProvider, RepoPolicy } from "./policy_provider.ts";
-import { isTerminalWorkStatus } from "./control_store.ts";
+import { deliveryReadinessValues, isTerminalWorkStatus } from "./control_store.ts";
 import { redactOutbound } from "./text_redact.ts";
+import { runtimeLog } from "./runtime_log.ts";
 
 export type { LeaseStatus, WorkStatus } from "./control_store.ts";
 
@@ -19,7 +20,7 @@ export interface WorktreePort {
   path(repoRoot: string, baseBranch: string | null, workId: string): string;
   ensure(repoRoot: string, baseBranch: string | null, workId: string, workspace: string): Promise<void>;
   cleanup(repoRoot: string, baseBranch: string | null, workId: string, workspace: string): Promise<WorktreeCleanupResult>;
-  inspectCleanliness?(repoRoot: string, baseBranch: string | null, worktreePath: string): Promise<WorktreeCleanliness>;
+  inspectCleanliness?(repoRoot: string, baseBranch: string | null, worktreePath: string, onAheadCount?: (count: number) => void): Promise<WorktreeCleanliness>;
 }
 
 /** A Bot-owned branch per work: never `main`, never the registered checkout. */
@@ -36,7 +37,7 @@ export function gitWorktreePort(trustedRoots: readonly string[], options: Parame
       provider.ensure(asWorkflow(repoRoot, baseBranch), createHash("sha256").update(workId, "utf8").digest("hex"), workspace, true),
     cleanup: async (repoRoot, baseBranch, workId, workspace) =>
       provider.cleanup!(asWorkflow(repoRoot, baseBranch), createHash("sha256").update(workId, "utf8").digest("hex"), workspace),
-    inspectCleanliness: (repoRoot, baseBranch, worktreePath) => inspectCleanliness(repoRoot, baseBranch, worktreePath, { trustedRoots }),
+    inspectCleanliness: (repoRoot, baseBranch, worktreePath, onAheadCount) => inspectCleanliness(repoRoot, baseBranch, worktreePath, { trustedRoots, onAheadCount }),
   };
 }
 
@@ -65,10 +66,10 @@ export interface WorkReceipt {
 
 export const receiptLimits = { summary: 8_000, title: 200, payload: 4_000, artifacts: 50, options: 25, kind: /^[a-z][a-z0-9_-]{0,31}$/ } as const;
 
-export interface StepReceipt extends Omit<WorkReceipt, "version"> {
-  version: 2;
-  stepSeq: number;
-}
+export type StepReceipt = Omit<WorkReceipt, "version"> & { stepSeq: number } & (
+  | { version: 2 }
+  | { version: 3; deliveryReadiness: DeliveryReadiness; pendingActions: string[]; linkedObjects?: LinkedObject[] }
+);
 
 export type ReceiptParseResult = { ok: true; receipt: WorkReceipt } | { ok: false; error: string };
 export type StepReceiptParseResult = { ok: true; receipt: StepReceipt } | { ok: false; error: string };
@@ -92,7 +93,7 @@ function parseReceipt(text: string, workId: string, stepSeq?: number): ReceiptPa
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch { return { ok: false, error: "receipt_invalid_json" }; }
   if (!isPlainObject(parsed)) return { ok: false, error: "receipt_not_an_object" };
-  if (parsed.version !== (stepSeq === undefined ? 1 : 2)) return { ok: false, error: "receipt_unsupported_version" };
+  if (stepSeq === undefined ? parsed.version !== 1 : parsed.version !== 2 && parsed.version !== 3) return { ok: false, error: "receipt_unsupported_version" };
   if (parsed.workId !== workId) return { ok: false, error: "receipt_work_id_mismatch" };
   if (stepSeq !== undefined && (!Number.isSafeInteger(stepSeq) || stepSeq < 1 || parsed.stepSeq !== stepSeq)) {
     return { ok: false, error: "receipt_step_seq_mismatch" };
@@ -107,7 +108,20 @@ function parseReceipt(text: string, workId: string, stepSeq?: number): ReceiptPa
   if (parsed.gate !== undefined) receipt.gate = parsed.gate;
   if (typeof parsed.updatedAt === "string") receipt.updatedAt = parsed.updatedAt;
   if (stepSeq === undefined) return { ok: true, receipt };
-  return { ok: true, receipt: { ...receipt, version: 2, stepSeq } };
+  if (parsed.version === 2) return { ok: true, receipt: { ...receipt, version: 2, stepSeq } };
+  const { deliveryReadiness, pendingActions, linkedObjects } = parsed;
+  if (!deliveryReadinessValues.some(value => value === deliveryReadiness)) return { ok: false, error: "receipt_invalid_readiness" };
+  if (!Array.isArray(pendingActions) || pendingActions.length > 50 ||
+      !pendingActions.every(item => typeof item === "string" && item.trim() && item.length <= 500)) {
+    return { ok: false, error: "receipt_invalid_pending_actions" };
+  }
+  if (linkedObjects !== undefined && (!Array.isArray(linkedObjects) || linkedObjects.length > 50 || !linkedObjects.every(item =>
+    isPlainObject(item) && (item.kind === "issue" || item.kind === "pull_request") && typeof item.number === "number" &&
+    Number.isSafeInteger(item.number) && item.number > 0 && typeof item.relation === "string" && item.relation.trim() && item.relation.length <= 100))) {
+    return { ok: false, error: "receipt_invalid_linked_objects" };
+  }
+  return { ok: true, receipt: { ...receipt, version: 3, stepSeq, deliveryReadiness: deliveryReadiness as DeliveryReadiness, pendingActions,
+    ...(linkedObjects && { linkedObjects: linkedObjects.map(({ kind, number, relation }) => ({ kind, number, relation })) }) } };
 }
 
 /** A blocked receipt must carry a usable gate; anything else makes the Bot open a fallback alert instead. */
@@ -139,6 +153,7 @@ export function validateReceiptGate(value: unknown): ReceiptGateCheck {
 
 /** What the worker is told at launch. Paths are local to the Bot host and never leave it. */
 interface TaskInput {
+  mode?: WorkRecord["mode"];
   workId: string;
   objective: string;
   repo: string;
@@ -164,7 +179,9 @@ function stepContract({ workId, stepSeq, contextPath, receiptPath }: StepTarget)
     `receiptPath=${receiptPath}`,
     "Reread task.md and the current step context at contextPath before acting.",
     `Prior receipts${prior} are read-only. Do not overwrite them. Never reuse a prior stepSeq or receipt path.`,
-    `Publish only to receiptPath. Write v2 JSON with "stepSeq": ${stepSeq} to a temp file in the same directory, then atomically rename it to \`${receiptPath}\`. Stop if the target already exists.`,
+    "Report deliveryReadiness (local_unpushed, pushed_no_pr, pr_open or ready_to_close), pendingActions (string array) and optional linkedObjects.",
+    "Use ready_to_close only for fully delivered work with no remaining actions, local edits or ahead commits.",
+    `Publish only to receiptPath. Write v3 JSON with "stepSeq": ${stepSeq} to a temp file in the same directory, then atomically rename it to \`${receiptPath}\`. Stop if the target already exists.`,
   ].join("\n");
 }
 
@@ -195,7 +212,9 @@ function renderTaskFile(input: TaskInput, step?: StepTarget): string {
     "## Rules",
     "",
     "1. Work only inside the isolated worktree. Never touch the repository's main checkout or another worktree.",
-    `2. Commit your changes on \`${input.branch}\`. Do not push, merge or open pull requests unless the goal says so.`,
+    input.mode && input.mode !== "coding"
+      ? `2. This is a read-only ${input.mode} task. Inspect the requested ref without switching branches. Do not change files, commit, push or publish. Report findings in the receipt.`
+      : `2. Commit your changes on \`${input.branch}\`. Do not push, merge or open pull requests unless the goal says so.`,
     "3. Do not read or print credentials, settings files or secrets. Never put tokens, passwords or private keys in the receipt.",
     `4. The receipt file \`${input.receiptPath}\` is the ONLY completion contract. The Bot does not read your transcript for an outcome.`,
     "",
@@ -205,9 +224,12 @@ function renderTaskFile(input: TaskInput, step?: StepTarget): string {
     "",
     "```json",
     "{",
-    `  "version": ${step ? 2 : 1},`,
+    `  "version": ${step ? 3 : 1},`,
     `  "workId": ${JSON.stringify(input.workId)},`,
-    ...(step ? [`  "stepSeq": ${step.stepSeq},`] : []),
+    ...(step ? [`  "stepSeq": ${step.stepSeq},`,
+      '  "deliveryReadiness": "local_unpushed" | "pushed_no_pr" | "pr_open" | "ready_to_close",',
+      '  "pendingActions": ["remaining action, or use an empty array when complete"],',
+      '  "linkedObjects": [{"kind":"issue" | "pull_request", "number": 1, "relation": "refs"}],'] : []),
     '  "status": "completed" | "blocked" | "failed",',
     '  "summary": "What you did, what changed, and anything the operator must know.",',
     '  "artifacts": ["optional list of files, commits or URLs you produced"],',
@@ -234,6 +256,7 @@ function renderTaskFile(input: TaskInput, step?: StepTarget): string {
 
 // ----- executor -----
 
+export type WorktreeInspection = { worktreeState: WorktreeCleanliness; aheadCount?: number };
 export interface WorkUpdateEvent {
   workId: string;
   status: LeaseStatus;
@@ -259,7 +282,7 @@ export interface HerdrExecutorDeps {
   missingReceiptGraceMs?: number;
   idleTtlMs?: number;
   archiveTtlMs?: number;
-  onWorkUpdate?: (event: WorkUpdateEvent) => Promise<void> | void;
+  onWorkUpdate?: (event: WorkUpdateEvent, inspection?: WorktreeInspection) => Promise<void> | void;
   onGateOpened?: (event: GateOpenedEvent) => Promise<void> | void;
 }
 
@@ -297,6 +320,7 @@ export type InspectResult =
   | { state: "unknown"; workId: string };
 
 export type StopResult =
+  | ({ outcome: "confirmation_required"; workId: string; stepSeq: number; reason: string } & WorktreeInspection)
   | { outcome: "not_found" | "stale_step" }
   | { outcome: "already_terminal" | "disposition_conflict"; status: LeaseStatus }
   | { outcome: "committed_terminal"; work: WorkRecord; herdr: HerdrStopOutcome; worktree: WorktreeCleanupResult | null };
@@ -365,7 +389,12 @@ function writePrivateFile(path: string, contents: string): void {
 
 interface LaunchMeta { sendState: "pending" | "unknown" | "sent" }
 const launchKey = (workId: string) => `launch:${workId}`;
-interface LeaseCloseMeta { disposition: CloseWorkDisposition; worktreeRemoved?: boolean }
+interface LeaseCloseMeta { disposition: CloseWorkDisposition; worktreeRemoved?: boolean; actor?: CloseActor; discard?: boolean }
+function closeAudit(intent: LeaseCloseMeta) {
+  const disposition: CloseDisposition | "stop_preserve" = intent.disposition === "done" ? "complete_clean" : intent.disposition === "handed_off" ? "handoff_preserve"
+    : intent.discard ? "discard_unpushed" : "stop_preserve";
+  return { ...(intent.actor ?? { actorId: "system", triggerSource: "auto" as const }), disposition };
+}
 const leaseCloseKey = (workId: string) => `lease_close:${workId}`;
 const stepReadyKey = (workId: string, stepSeq: number) => `step_ready:${workId}:${stepSeq}`;
 const terminalReboundKey = (workId: string) => `terminal_rebound:${workId}`;
@@ -479,14 +508,13 @@ export class HerdrExecutor {
     const name = herdrTerminalName(work.workId);
     const byName = snapshot.terminals.filter(terminal => terminal.name === name);
     const byAddress = snapshot.terminals.find(terminal => terminal.address === work.herdrAddress);
-    if (byName.length > 1 || (byAddress && byAddress.name !== name)) return "ownership_mismatch";
-    const terminal = byAddress ?? byName[0];
+    if (byName.length > 1) return "ownership_mismatch";
+    // Addresses can be reused after hc restarts. A different name is safe to ignore only outside our tree.
+    if (byAddress && byAddress.name !== name && (!work.worktreePath ||
+      workspaceTerminalOccupancy(work.worktreePath)({ state: "live", cwd: byAddress.cwd }) !== "clear")) return "ownership_mismatch";
+    const terminal = byName[0];
     if (!terminal) return "absent";
-    if (terminal.address !== work.herdrAddress && (!terminal.cwd || !work.worktreePath)) return "ownership_mismatch";
-    if (terminal.cwd && (!work.worktreePath || canonicalDirectory(terminal.cwd) !== canonicalDirectory(work.worktreePath))) {
-      return "ownership_mismatch";
-    }
-    if (!work.worktreePath && !work.herdrAddress) return "ownership_mismatch";
+    if (!this.hasTerminalCwd(work, terminal)) return "ownership_mismatch";
     return terminal;
   }
 
@@ -500,8 +528,8 @@ export class HerdrExecutor {
     });
   }
 
-  private async notify(event: WorkUpdateEvent): Promise<void> {
-    await this.deps.onWorkUpdate?.(event);
+  private async notify(event: WorkUpdateEvent, inspection?: WorktreeInspection): Promise<void> {
+    await this.deps.onWorkUpdate?.(event, inspection);
   }
 
   private async failWork(work: WorkRecord, reason: string, summary: string | null, friction: { kind: FrictionKind; summary: string; details?: Record<string, unknown> }): Promise<void> {
@@ -559,7 +587,7 @@ export class HerdrExecutor {
     const receiptPath = join(dir, "receipt.json");
     const sessionPath = join(dir, "session.jsonl");
     const branch = worktreeBranch(work.workId);
-    writePrivateFile(taskPath, renderTask({ workId: work.workId, objective: redactOutbound(work.objective, this.secrets()), repo: repo.repository, worktreePath, branch, baseBranch: repo.baseBranch,
+    writePrivateFile(taskPath, renderTask({ workId: work.workId, mode: work.mode, objective: redactOutbound(work.objective, this.secrets()), repo: repo.repository, worktreePath, branch, baseBranch: repo.baseBranch,
       taskPath, receiptPath }));
     const prepared = this.store.atomic(() => {
       this.store.setRuntimeMeta(launchKey(work.workId), { sendState: "pending" } satisfies LaunchMeta);
@@ -640,6 +668,7 @@ export class HerdrExecutor {
       if (bound.state === "finished") {
         const applied = await this.readAndApplyReceipt(work);
         if (applied?.state === "done" || applied?.state === "failed") return { outcome: "ignored_terminal", status: applied.work.status };
+        if (applied?.state === "idle_warm") return { outcome: "failed", workId, reason: "step_dispatch_required" };
         await this.markDead(work, bound);
         return { outcome: "failed", workId, reason: "herdr_dead" };
       }
@@ -661,6 +690,7 @@ export class HerdrExecutor {
     if (work.herdrAddress) {
       const applied = await this.readAndApplyReceipt(work);
       if (applied?.state === "done" || applied?.state === "failed") return { outcome: "ignored_terminal", status: applied.work.status };
+      if (applied?.state === "idle_warm") return { outcome: "failed", workId, reason: "step_dispatch_required" };
       await this.markDead(work, undefined);
       return { outcome: "failed", workId, reason: "herdr_dead" };
     }
@@ -787,45 +817,53 @@ export class HerdrExecutor {
       this.ownershipFriction(work, reason);
       return { outcome: "failed", workId, reason };
     };
-    if (work.status === "hibernated") {
-      const error = this.validateColdWake(work);
-      if (error) return wakeFailure(error);
-    }
     let snapshot = await this.readInventory();
     let bound = this.findTerminal(snapshot, work);
     if (bound === "unknown" || bound === "ownership_mismatch") {
       if (bound === "ownership_mismatch") this.ownershipFriction(work, bound);
       return { outcome: "unknown", reason: "inventory_unavailable" };
     }
-    const coldWake = work.status === "hibernated" || !!pending && (bound === "absent" || bound.state === "finished");
-    if (coldWake) {
-      const error = this.validateColdWake(work);
-      if (error) return wakeFailure(error);
-      if (bound !== "absent") {
-        if (!pending || bound.state !== "finished" || !this.hasTerminalCwd(work, bound)) return wakeFailure("cold_wake_terminal_conflict");
-        try { await this.deps.hcExec(["rm", bound.address]); }
-        catch { return wakeFailure("cold_wake_terminal_cleanup_failed"); }
-        snapshot = await this.readInventory();
-        bound = this.findTerminal(snapshot, work);
-      }
-      if (bound !== "absent" || snapshot === "unknown" || localTerminalOccupiesWorkspace(work.worktreePath!, snapshot) !== "clear") {
-        return wakeFailure("cold_wake_terminal_conflict");
-      }
-    } else if (bound === "absent" && (work.herdrAddress !== null || work.status === "idle_warm") ||
-      typeof bound !== "string" && bound.state === "finished") {
+    const coldWake = work.status === "hibernated" || (work.status === "idle_warm" || work.status === "blocked") &&
+      (bound === "absent" || bound.state === "finished");
+    if (!coldWake && (bound === "absent" && (work.herdrAddress !== null || work.status === "idle_warm") ||
+      typeof bound !== "string" && bound.state === "finished")) {
       await this.markDead(work, bound === "absent" ? undefined : bound);
       return { outcome: "failed", workId, reason: "herdr_dead" };
     }
     if (bound !== "absent" && !this.hasTerminalCwd(work, bound)) return wakeFailure("ownership_mismatch");
-    if (bound === "absent" && this.store.listUnknownEffects(workId).some(effect => effect.kind === "herdr_work_start")) {
-      this.ownershipFriction(work, "launch_unconfirmed");
-      return { outcome: "unknown", reason: "inventory_unavailable" };
+    const checkLaunch = (): DispatchStepResult | undefined => {
+      if (coldWake) {
+        const error = this.validateColdWake(work);
+        if (error) return wakeFailure(error);
+        if (snapshot === "unknown" || localTerminalOccupiesWorkspace(work.worktreePath!, snapshot) !== "clear") {
+          return wakeFailure("cold_wake_terminal_conflict");
+        }
+      }
+      if (this.store.listUnknownEffects(workId).some(effect => effect.kind === "herdr_work_start")) {
+        this.ownershipFriction(work, "launch_unconfirmed");
+        return { outcome: "unknown", reason: "inventory_unavailable" };
+      }
+    };
+    if (coldWake || bound === "absent") {
+      const refusal = checkLaunch();
+      if (refusal) return refusal;
     }
     const repo = this.deps.policy.current().repos.get(work.repo);
     if (!repo) return wakeFailure("unknown_repository");
     const stepSeq = work.currentStepSeq + 1;
     // A first-step conflict must not leave a worktree outside the lease record.
     if (this.probeStepReceipt(work, stepSeq).kind !== "missing") return wakeFailure(`step_receipt_conflict:${stepSeq}`);
+    // Keep the finished terminal as evidence until we know a replacement can be launched.
+    if (coldWake && bound !== "absent") {
+      if (bound.state !== "finished") return wakeFailure("cold_wake_terminal_conflict");
+      try { await this.deps.hcExec(["rm", bound.address]); }
+      catch { /* A concurrent removal is harmless only if a fresh inventory proves absence. */ }
+      snapshot = await this.readInventory();
+      bound = this.findTerminal(snapshot, work);
+      if (bound !== "absent") return wakeFailure("cold_wake_terminal_cleanup_failed");
+      const refusal = checkLaunch();
+      if (refusal) return refusal;
+    }
     // The completed turn signal belongs to this existing terminal. Replacement terminals must report idle.
     const warmAddress = !coldWake && bound !== "absent" && work.consumedStepSeq > 0 && bound.address === work.herdrAddress &&
       !this.store.getRuntimeMeta(terminalReboundKey(workId)) ? bound.address : null;
@@ -848,7 +886,7 @@ export class HerdrExecutor {
       const branch = work.branchName ?? worktreeBranch(workId);
       const target: StepTarget = { workId, stepSeq, contextPath, receiptPath };
       writePrivateFile(contextPath, `${stepContract(target)}\n\n${redactOutbound(input.contextMarkdown, this.secrets())}`);
-      writePrivateFile(taskPath, renderStepTask({ ...target, objective: intent, repo: repo.repository, worktreePath, branch,
+      writePrivateFile(taskPath, renderStepTask({ ...target, mode: work.mode, objective: intent, repo: repo.repository, worktreePath, branch,
         baseBranch: repo.baseBranch, taskPath }));
       step = this.store.atomic(() => {
         const created = this.store.createWorkStep({ ...target, intent });
@@ -1040,11 +1078,17 @@ export class HerdrExecutor {
   private async applyReceipt(work: WorkRecord, receipt: WorkReceipt, hash: string): Promise<InspectResult> {
     const summary = redactOutbound(receipt.summary, this.secrets()).slice(0, 1_500) || null;
     if (receipt.status === "completed") {
-      this.store.transitionWork(work.workId, "done", { summary });
-      this.store.supersedeOpenGates(work.workId);
-      const updated = this.store.getWork(work.workId)!;
-      await this.notify({ workId: work.workId, status: "done", summary: updated.summary, reason: null });
-      return { state: "done", work: updated, reason: null };
+      const inspection = await this.inspectWorktree(work);
+      const status = inspection.worktreeState === "clean" ? "done" : "idle_warm";
+      const updated = this.store.atomic(() => {
+        this.observeSessionId(work);
+        this.store.recordLeaseAudit(work, { ...closeAudit({ disposition: "done" }), action: status === "done" ? "close" : "blocked",
+          worktreeState: inspection.worktreeState, details: { reason: "legacy_receipt" } });
+        this.store.supersedeOpenGates(work.workId);
+        return this.store.transitionWork(work.workId, status, { summary }).work;
+      });
+      await this.notify({ workId: work.workId, status, summary: updated.summary, reason: null }, inspection);
+      return { state: status, work: updated, reason: null };
     }
     if (receipt.status === "failed") {
       this.store.transitionWork(work.workId, "failed", { summary, errorReason: "worker_failed" });
@@ -1122,17 +1166,35 @@ export class HerdrExecutor {
     this.store.clearRuntimeMeta(receiptFingerprintKey(work.workId));
   }
 
+  async inspectWorktree(work: WorkRecord): Promise<WorktreeInspection> {
+    const repo = this.deps.policy.current().repos.get(work.repo);
+    if (!repo || !work.worktreePath) return { worktreeState: "unavailable" };
+    try {
+      const port = this.port();
+      let aheadCount: number | undefined;
+      const onAheadCount = (count: number) => { aheadCount = count; };
+      const worktreeState = await (port.inspectCleanliness
+        ? port.inspectCleanliness(repo.repoRoot, repo.baseBranch, work.worktreePath, onAheadCount)
+        : inspectCleanliness(repo.repoRoot, repo.baseBranch, work.worktreePath, { trustedRoots: this.deps.policy.current().trustedRoots, onAheadCount }));
+      return { worktreeState, aheadCount };
+    } catch { return { worktreeState: "unavailable" }; }
+  }
+
   private async applyStepReceipt(work: WorkRecord, { receipt, fingerprint }: ValidStepReceipt): Promise<InspectResult> {
     const { workId, channelId, repo } = work;
     const { stepSeq } = receipt;
     const secrets = this.secrets();
     const summary = redactOutbound(receipt.summary, secrets) || null;
     const artifacts = receipt.artifacts?.map(item => redactOutbound(item, secrets)) ?? [];
+    const inspection = receipt.status === "completed" ? await this.inspectWorktree(work) : undefined;
+    const claimed = receipt.version === 3 ? receipt.deliveryReadiness : "ready_to_close";
+    const deliveryReadiness = claimed === "ready_to_close" && inspection?.worktreeState !== "clean" ? "local_unpushed" : claimed;
     const status = receipt.status === "completed" ? "idle_warm" : receipt.status;
     const reason = status === "failed" ? "worker_failed" : null;
     const result = this.store.atomic(() => {
       this.observeSessionId(work);
-      this.store.settleWorkStep({ workId, stepSeq, outcomeStatus: receipt.status, summary, artifacts,
+      this.store.settleWorkStep({ workId, stepSeq, outcomeStatus: receipt.status, summary, artifacts, deliveryReadiness,
+        ...(receipt.version === 3 && { pendingActions: receipt.pendingActions, linkedObjects: receipt.linkedObjects }),
         deliveryState: status === "failed" ? "failed" : "settled" });
       const updated = this.store.transitionWork(workId, status, { summary, ...(reason ? { errorReason: reason } : {}) }).work;
       this.store.supersedeOpenGates(workId);
@@ -1156,7 +1218,7 @@ export class HerdrExecutor {
       return { state: status, work: updated, reason } as const;
     });
     if (result.state === "blocked") await this.deps.onGateOpened?.({ gate: result.gate, work: result.work });
-    else await this.notify({ workId, status, summary: result.work.summary, reason, stepSeq, artifacts });
+    else await this.notify({ workId, status, summary: result.work.summary, reason, stepSeq, artifacts }, inspection);
     return result;
   }
 
@@ -1235,7 +1297,7 @@ export class HerdrExecutor {
     if (pendingClose) {
       try {
         const finished = await this.finishPendingCloseLocked(work, pendingClose);
-        return { state: "terminal", work: finished.work };
+        return finished.outcome === "confirmation_required" ? { state: "unknown", workId } : { state: "terminal", work: finished.work };
       } catch {
         // The committed close stays durable; the next poll retries it instead of failing the lease.
         return { state: "unknown", workId };
@@ -1250,7 +1312,6 @@ export class HerdrExecutor {
         if (resumed.outcome === "sent") return { state: "running", work: updated, address: resumed.address, herdrStatus: null };
         return { state: "unknown", workId };
       }
-      this.observeSessionId(work);
       const gate = this.store.listOpenGates(workId)[0];
       return gate ? { state: "blocked", work: this.store.getWork(workId)!, gate } : { state: "unknown", workId };
     }
@@ -1260,7 +1321,7 @@ export class HerdrExecutor {
       step.deliveryState === "pending" && this.store.getRuntimeMeta(stepSendKey(workId, nextSeq)) === true);
     const receipt = canConsume ? this.probeStepReceipt(work, nextSeq) : undefined;
     if (receipt?.kind === "valid") return this.applyStepReceipt(work, receipt);
-    this.observeSessionId(work);
+    if (work.status === "running") this.observeSessionId(work);
     work = this.store.getWork(workId)!;
     const snapshot = await this.readInventory();
     const bound = this.findTerminal(snapshot, work);
@@ -1277,6 +1338,12 @@ export class HerdrExecutor {
         this.store.getRuntimeMeta(`idle_reap:${workId}`) === work.idleSinceAt) {
         if (await this.reapTerminal(work)) return { state: "hibernated", work: await this.hibernateReapedWork(workId) };
         return { state: "idle_warm", work: this.store.getWork(workId)! };
+      }
+      // Between turns, the durable Pi session can be resumed even after the terminal disappears.
+      if (work.status === "idle_warm") {
+        const error = this.validateColdWake(work);
+        if (error) this.ownershipFriction(work, error);
+        return { state: "idle_warm", work };
       }
       if (terminal === "absent" && !work.herdrAddress) {
         // A launch with an unknown outcome and no observed address may still appear in later inventory.
@@ -1315,14 +1382,14 @@ export class HerdrExecutor {
     if (pendingClose) {
       try {
         const finished = await this.finishPendingCloseLocked(work, pendingClose);
-        return { state: "terminal", work: finished.work };
+        return finished.outcome === "confirmation_required" ? { state: "unknown", workId } : { state: "terminal", work: finished.work };
       } catch {
         // The committed close stays durable; the next poll retries it instead of failing the lease.
         return { state: "unknown", workId };
       }
     }
     if (work.status === "hibernated") return { state: "hibernated", work };
-    if (work.currentStepSeq > 0) return this.reconcileStep(work);
+    if (work.currentStepSeq > 0 || work.status === "idle_warm") return this.reconcileStep(work);
     const pending = this.store.getPendingResume(workId);
     if (pending) {
       const resumed = await this.resumeLocked(work, pending);
@@ -1385,13 +1452,11 @@ export class HerdrExecutor {
         const work = this.store.getWork(workId);
         if (work?.status !== "idle_warm" || !this.expired(work.idleSinceAt, this.deps.idleTtlMs ?? 20 * 60 * 1000)) return;
         if (this.store.getRuntimeMeta(leaseCloseKey(workId))) return;
-        const header = this.sessionHeader(work);
-        this.observeSessionId(work, header);
-        if (!header) {
-          this.ownershipFriction(work, work.piSessionId ? "pi_session_header_invalid" : "pi_session_id_missing");
+        const sessionError = this.validateColdWake(work);
+        if (sessionError) {
+          this.ownershipFriction(work, sessionError);
           return;
         }
-        if (work.piSessionId && header.id !== work.piSessionId) return;
         if (!await this.reapTerminal(work)) return;
         await this.hibernateReapedWork(workId);
       });
@@ -1460,31 +1525,43 @@ export class HerdrExecutor {
 
   private async reapTerminal(work: WorkRecord): Promise<boolean> {
     const key = `idle_reap:${work.workId}`;
-    const interrupted = this.store.getRuntimeMeta(key) === work.idleSinceAt;
-    let bound = this.findTerminal(await this.readInventory(), work);
-    if (bound === "absent") return interrupted;
+    const cleared = (inventory: LocalInventoryResult) => {
+      if (inventory !== "unknown" && this.findTerminal(inventory, work) === "absent" && work.worktreePath &&
+          localTerminalOccupiesWorkspace(work.worktreePath, inventory) === "clear" && !this.validateColdWake(work) &&
+          !this.store.listUnknownEffects(work.workId).some(effect => effect.kind === "herdr_work_start")) return true;
+      this.ownershipFriction(work, "idle_reap_ownership_unconfirmed");
+      return false;
+    };
+    const snapshot = await this.readInventory();
+    let bound = this.findTerminal(snapshot, work);
+    if (bound === "absent") return cleared(snapshot);
     if (typeof bound === "string" || !this.hasTerminalCwd(work, bound)) {
       this.ownershipFriction(work, "idle_reap_ownership_unconfirmed");
       return false;
     }
-    if (bound.state === "finished" && !interrupted) return false;
     try {
       if (bound.state === "live") {
         const address = bound.address;
         this.store.setRuntimeMeta(key, work.idleSinceAt);
         await this.deps.hcExec(["kill", address]);
-        bound = this.findTerminal(await this.readInventory(), work);
-        if (bound === "absent") return true;
+        const afterKill = await this.readInventory();
+        bound = this.findTerminal(afterKill, work);
+        if (bound === "absent") return cleared(afterKill);
         if (typeof bound === "string" || bound.address !== address || bound.state !== "finished" || !this.hasTerminalCwd(work, bound)) {
           this.ownershipFriction(work, "idle_reap_kill_unconfirmed");
           return false;
         }
       }
       await this.deps.hcExec(["rm", bound.address]);
-      if (this.findTerminal(await this.readInventory(), work) === "absent") return true;
+      return cleared(await this.readInventory());
     } catch { /* An unconfirmed removal must preserve the work record. */ }
     this.ownershipFriction(work, "idle_reap_removal_unconfirmed");
     return false;
+  }
+
+  private logCleanupUnavailable(work: WorkRecord) {
+    runtimeLog("工作树回收条件无法核实，已保留现场", undefined, { component: "herdr_executor", level: "warn",
+      errorKey: "durable_worktree_cleanup_unavailable", workId: work.workId, channelId: work.channelId, repo: work.repo });
   }
 
   async archiveStaleHibernatedLeases(): Promise<void> {
@@ -1495,9 +1572,12 @@ export class HerdrExecutor {
         if (work?.status !== "hibernated" || !work.worktreePath ||
           !this.expired(work.hibernatedAt, this.deps.archiveTtlMs ?? 7 * 24 * 60 * 60 * 1000)) return;
         if (this.store.getRuntimeMeta(leaseCloseKey(workId))) return;
+        let cleanliness: WorktreeCleanliness | undefined;
         const key = `archive_preserved:${workId}`;
         if (this.store.getRuntimeMeta(key) === work.hibernatedAt) return;
+        const audit = closeAudit({ disposition: "done" });
         const preserve = (reason: string) => this.store.atomic(() => {
+          this.store.recordLeaseAudit(work, { ...audit, action: "blocked", worktreeState: cleanliness ?? "unavailable", details: { reason } });
           this.store.setRuntimeMeta(key, work.hibernatedAt);
           this.ownershipFriction(work, reason);
         });
@@ -1505,6 +1585,10 @@ export class HerdrExecutor {
           const snapshot = await this.readInventory();
           const bound = this.findTerminal(snapshot, work);
           if (snapshot === "unknown" || bound === "unknown") {
+            this.logCleanupUnavailable(work);
+            if (this.store.getRuntimeMeta(`ownership:${workId}`) !== "archive_inventory_unavailable") {
+              this.store.recordLeaseAudit(work, { ...audit, action: "blocked", worktreeState: "unavailable", details: { reason: "archive_inventory_unavailable" } });
+            }
             this.ownershipFriction(work, "archive_inventory_unavailable");
             return false;
           }
@@ -1517,7 +1601,6 @@ export class HerdrExecutor {
         if (!await checkInventory()) return;
         const repo = this.deps.policy.current().repos.get(work.repo);
         const port = this.port();
-        let cleanliness: WorktreeCleanliness | undefined;
         try {
           if (repo && lstatSync(repo.repoRoot, { throwIfNoEntry: false })?.isDirectory()) {
             cleanliness = await port.inspectCleanliness?.(repo.repoRoot, repo.baseBranch, work.worktreePath);
@@ -1527,17 +1610,20 @@ export class HerdrExecutor {
           preserve(`archive_${cleanliness ?? "unavailable"}`);
           return;
         }
+        if (!this.deliveryReady(work)) { preserve("archive_delivery_incomplete"); return; }
         if (!await checkInventory()) return;
         let cleanup: WorktreeCleanupResult | undefined;
         try { cleanup = await port.cleanup(repo.repoRoot, repo.baseBranch, workId, work.worktreePath); }
         catch { /* Preserve when removal cannot be confirmed. */ }
         if (cleanup?.status !== "removed") {
+          this.logCleanupUnavailable(work);
           preserve("archive_removal_unconfirmed");
           return;
         }
         this.store.atomic(() => {
           this.store.updateWork(workId, { worktreePath: null });
           this.store.transitionWork(workId, "done");
+          this.store.recordLeaseAudit(work, { ...audit, action: "close", worktreeState: "clean", details: { reason: "archived_idle_lease" } });
           this.clearReceiptTracking(work);
           this.store.appendHandoffEvent({ channelId: work.channelId, repo: work.repo, workId, kind: "lease_closed",
             payload: { status: "done", reason: "archived_idle_lease" } });
@@ -1547,35 +1633,41 @@ export class HerdrExecutor {
     }
   }
 
-  /** `handed_off` preserves everything for a human; `stopped` terminates the terminal and removes the Bot-owned worktree. */
-  async stop(workId: string, disposition: CloseWorkDisposition, card?: { stepSeq: number; stillCurrent: () => boolean }): Promise<StopResult> {
+  private deliveryReady(work: WorkRecord): boolean {
+    if (work.status === "blocked" || work.currentStepSeq !== work.consumedStepSeq || this.store.listOpenGates(work.workId).length) return false;
+    if (!work.currentStepSeq) return true; // Legacy, non-stepped lease. Git still has to be clean.
+    const step = this.store.getWorkStep(work.workId, work.currentStepSeq);
+    return step?.outcomeStatus === "completed" && !step.pendingActions.length &&
+      (step.deliveryReadiness === null || step.deliveryReadiness === "ready_to_close");
+  }
+
+  /** An explicit discard stops the worker and retains unpushed files for recovery. */
+  async stop(workId: string, request: CloseWorkDisposition | CloseDisposition,
+    card?: { stepSeq: number; stillCurrent: () => boolean; confirmation?: boolean }, actor?: CloseActor): Promise<StopResult> {
     return this.store.withWorkLock(workId, async () => {
       const work = this.store.getWork(workId);
       if (!work) return { outcome: "not_found" };
+      const disposition = request === "complete_clean" ? "done" : request === "handoff_preserve" ? "handed_off"
+        : request === "discard_unpushed" ? "stopped" : request;
+      const intent: LeaseCloseMeta = { disposition, worktreeRemoved: false, ...(actor && { actor }),
+        ...(request === "discard_unpushed" && { discard: true }) };
+      const denied = (reason: string) => this.store.recordLeaseAudit(work, { ...closeAudit(intent), action: "blocked",
+        worktreeState: work.worktreePath ? "unavailable" : "removed", details: { reason } });
       if (isTerminalWorkStatus(work.status)) {
+        denied("already_terminal");
         return { outcome: work.status === disposition ? "already_terminal" : "disposition_conflict", status: work.status };
       }
-      // A step may have started or settled while the click waited for this lock.
-      if (card && (!card.stillCurrent() || work.currentStepSeq !== card.stepSeq || work.consumedStepSeq !== card.stepSeq ||
-        (work.status !== "idle_warm" && work.status !== "hibernated"))) return { outcome: "stale_step" };
-      // A persisted close marker is a committed intent: finish it before any branch can decide a different disposition.
-      const existingClose = this.store.getRuntimeMeta<LeaseCloseMeta>(leaseCloseKey(workId));
-      if (existingClose) {
-        const finished = await this.finishPendingCloseLocked(work, existingClose);
-        if (existingClose.disposition !== disposition) {
-          return { outcome: "disposition_conflict", status: finished.work.status };
-        }
-        return { outcome: "committed_terminal", work: finished.work, herdr: finished.herdr, worktree: finished.worktree };
+      if (card && (!card.stillCurrent() || work.currentStepSeq !== card.stepSeq || (!card.confirmation &&
+        (work.consumedStepSeq !== card.stepSeq || (work.status !== "idle_warm" && work.status !== "hibernated"))))) {
+        denied("stale_step");
+        return { outcome: "stale_step" };
       }
-      if (disposition === "handed_off") {
-        const updated = this.commitPreservedCloseLocked(work);
-        if (!card) await this.notify({ workId, status: "handed_off", summary: updated.summary, reason: "forced_handoff" });
-        return { outcome: "committed_terminal", work: updated, herdr: "preserved", worktree: null };
-      }
-      this.store.setRuntimeMeta(leaseCloseKey(workId), { disposition, worktreeRemoved: false } satisfies LeaseCloseMeta);
-      // A button click updates its own card through the interaction response.
-      const finished = await this.finishPendingCloseLocked(work, { disposition, worktreeRemoved: false }, !card);
-      return { outcome: "committed_terminal", work: finished.work, herdr: finished.herdr, worktree: finished.worktree };
+      const existing = this.store.getRuntimeMeta<LeaseCloseMeta>(leaseCloseKey(workId));
+      if (existing) denied("close_already_pending");
+      const finished = await this.finishPendingCloseLocked(work, existing ?? intent, !card || !!card.confirmation);
+      if (finished.outcome === "confirmation_required") return finished;
+      if (existing && existing.disposition !== disposition) return { outcome: "disposition_conflict", status: finished.work.status };
+      return finished;
     });
   }
 
@@ -1602,17 +1694,40 @@ export class HerdrExecutor {
    * a restarted executor, a watchdog poll and an operator retry all converge the same interrupted close exactly once.
    */
   private async finishPendingCloseLocked(work: WorkRecord, pendingClose: LeaseCloseMeta, notify = true):
-    Promise<{ work: WorkRecord; herdr: HerdrStopOutcome; worktree: WorktreeCleanupResult | null }> {
+    Promise<Extract<StopResult, { outcome: "committed_terminal" | "confirmation_required" }>> {
     const { workId } = work;
     const { disposition } = pendingClose;
-    if (disposition === "handed_off") {
-      const handed = this.commitPreservedCloseLocked(work);
-      await this.notify({ workId, status: "handed_off", summary: handed.summary, reason: "forced_handoff" });
-      return { work: handed, herdr: "preserved", worktree: null };
-    }
     const closeKey = leaseCloseKey(workId);
     const worktreeAlreadyRemoved = pendingClose.worktreeRemoved === true;
-    const bound = this.findTerminal(await this.readInventory(), work);
+    const audit = closeAudit(pendingClose);
+    let inspection: WorktreeInspection = worktreeAlreadyRemoved ? { worktreeState: "clean" } : await this.inspectWorktree(work);
+    const refuse = (reason: string) => {
+      this.store.atomic(() => {
+        this.store.recordLeaseAudit(work, { ...audit, action: "blocked", worktreeState: inspection.worktreeState,
+          details: { reason, stepSeq: work.currentStepSeq, aheadCount: inspection.aheadCount } });
+        this.store.clearRuntimeMeta(closeKey);
+      });
+      return { outcome: "confirmation_required", workId, stepSeq: work.currentStepSeq, reason, ...inspection } as const;
+    };
+    if (disposition === "handed_off") {
+      const handed = this.store.atomic(() => {
+        this.store.recordLeaseAudit(work, { ...audit, action: "handoff", worktreeState: inspection.worktreeState });
+        return this.commitPreservedCloseLocked(work);
+      });
+      if (notify) await this.notify({ workId, status: "handed_off", summary: handed.summary, reason: "forced_handoff" });
+      return { outcome: "committed_terminal", work: handed, herdr: "preserved", worktree: null };
+    }
+    if (disposition === "stopped" && work.worktreePath && !pendingClose.discard && inspection.worktreeState !== "clean") {
+      return refuse(inspection.worktreeState);
+    }
+    if (disposition === "done" && !worktreeAlreadyRemoved) {
+      if (inspection.worktreeState !== "clean") return refuse(inspection.worktreeState);
+      if (!this.deliveryReady(work)) return refuse("delivery_incomplete");
+    }
+    // Persist the authorized intent before the first external side effect, including operator attribution.
+    this.store.setRuntimeMeta(closeKey, pendingClose);
+    // A persisted removal receipt is final. The address may already belong to a new process.
+    const bound = worktreeAlreadyRemoved ? "absent" : this.findTerminal(await this.readInventory(), work);
     let herdr: HerdrStopOutcome;
     if (typeof bound === "string") {
       herdr = bound === "absent" && this.store.listUnknownEffects(workId).some(effect => effect.kind === "herdr_work_start")
@@ -1629,27 +1744,37 @@ export class HerdrExecutor {
         } else herdr = "unknown";
       } catch { herdr = "unknown"; }
     }
+    if (pendingClose.discard && herdr !== "killed" && herdr !== "absent") return refuse("terminal_unconfirmed");
     let worktree: WorktreeCleanupResult | null = null;
     if (work.worktreePath && worktreeAlreadyRemoved) {
       worktree = { status: "removed" };
     } else if (work.worktreePath && (herdr === "killed" || herdr === "absent")) {
       const repo = this.deps.policy.current().repos.get(work.repo);
       try {
-        const port = this.port();
-        const root = repo?.repoRoot ?? work.worktreePath;
-        const base = repo?.baseBranch ?? null;
-        const cleanliness = disposition === "done" && port.inspectCleanliness
-          ? await port.inspectCleanliness(root, base, work.worktreePath) : "clean";
-        worktree = cleanliness === "clean" ? await port.cleanup(root, base, workId, work.worktreePath)
-          : cleanliness === "unavailable" ? { status: "unavailable", reason: cleanliness } : { status: "blocked", reason: cleanliness };
+        const snapshot = await this.readInventory();
+        if (!repo || snapshot === "unknown" || localTerminalOccupiesWorkspace(work.worktreePath, snapshot) !== "clear") {
+          worktree = { status: "unavailable", reason: "workspace_unconfirmed" };
+        } else {
+          inspection = await this.inspectWorktree(work);
+          const state = inspection.worktreeState;
+          worktree = state === "clean" ? await this.port().cleanup(repo.repoRoot, repo.baseBranch, workId, work.worktreePath)
+            : state === "unavailable" ? { status: "unavailable", reason: state } : { status: "blocked", reason: state };
+        }
       } catch {
         worktree = { status: "unavailable" };
       }
       if (worktree.status === "removed") {
-        this.store.setRuntimeMeta(closeKey, { disposition, worktreeRemoved: true } satisfies LeaseCloseMeta);
+        this.store.setRuntimeMeta(closeKey, { ...pendingClose, worktreeRemoved: true } satisfies LeaseCloseMeta);
       }
     }
+    if (worktree?.status === "blocked" && (worktree.reason === "dirty_worktree" || worktree.reason === "unpushed_commits")) {
+      inspection = { worktreeState: "dirty_or_ahead" };
+    }
+    if (worktree?.status === "unavailable") this.logCleanupUnavailable(work);
+    if (disposition === "done" && worktree?.status !== "removed") return refuse(worktree?.reason ?? "cleanup_unconfirmed");
     const updated = this.store.atomic(() => {
+      this.store.recordLeaseAudit(work, { ...audit, action: disposition === "done" ? "close" : pendingClose.discard ? "discard" : "stop",
+        worktreeState: inspection.worktreeState, details: { herdr, worktree, aheadCount: inspection.aheadCount } });
       if (herdr === "unknown" || herdr === "ownership_mismatch") this.ownershipFriction(work, herdr);
       if (worktree && worktree.status !== "removed") {
         this.store.recordFriction({ kind: "watchdog_alert", workId, repo: work.repo, summary: "Worktree could not be removed after stop",
@@ -1668,7 +1793,7 @@ export class HerdrExecutor {
       return this.store.getWork(workId)!;
     });
     if (notify) await this.notify({ workId, status: disposition, summary: updated.summary, reason: disposition === "done" ? "closed" : "stopped" });
-    return { work: updated, herdr, worktree };
+    return { outcome: "committed_terminal", work: updated, herdr, worktree };
   }
 }
 

@@ -10,7 +10,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createPreviewSecretCache, openNativeState, readNativeConfig, resolveSecret, trustedPath } from "./native_config.ts";
 import { createSelfAuthorMatcher } from "./native_github.ts";
-import { defaultDeployRoot } from "./runtime_release.ts";
+import { defaultDeployRoot, readRuntimeRelease } from "./runtime_release.ts";
 import { EventStore } from "./event_store.ts";
 
 const guild = "123456789012345678";
@@ -686,11 +686,23 @@ else if (args[0] === 'step') {
     };
     Client.prototype.login = async function (token) {
       assert.equal(token, discordToken);
-      // Every control-plane message is a redacted template with a content-derived nonce; nothing else is posted.
+      let posts = 0, edits = 0;
       this.rest.post = async (route, { body }) => {
         assert.equal(route, '/channels/' + channel + '/messages');
         assert.equal(body.enforce_nonce, true);
         assert.match(body.nonce, /^[a-f0-9]{24}$/);
+        assert.equal(++posts, 1);
+        return verifyCard(body, false);
+      };
+      this.rest.patch = async (route, { body }) => {
+        assert.equal(mode, 'pr-feed');
+        assert.equal(posts, 1);
+        assert.equal(++edits, 1);
+        assert.equal(route, '/channels/' + channel + '/messages/fake-pr-open');
+        assert.deepEqual(body.attachments, []);
+        return verifyCard(body, true);
+      };
+      function verifyCard(body, editing) {
         assert.deepEqual(body.allowed_mentions, { parse: [], replied_user: false });
         assert.equal(body.flags, MessageFlags.IsComponentsV2);
         assert.equal(body.content, undefined);
@@ -706,7 +718,8 @@ else if (args[0] === 'step') {
         const assertLink = url => assert.deepEqual(section.accessory, { type: 2, style: 5, label: '查看 GitHub', url });
         if (mode === 'pr-feed' || mode === 'relay') {
           assert.ok(footer.content.includes('external-contributor'), footer.content);
-          if (mode === 'relay' || text.includes('已提交')) {
+          if (!editing) {
+            assert.ok(mode === 'relay' || text.includes('已提交'), text);
             assertLink('https://github.com/owner/project/pull/1');
             return { id: 'fake-pr-open' };
           }
@@ -714,8 +727,9 @@ else if (args[0] === 'step') {
           assert.ok(text.includes('已批准'), text);
           assert.ok(!text.includes('APPROVED'), text);
           assert.ok(!text.includes('@everyone'), text);
+          assert.ok(text.includes('最新 2 条动态'), text);
           setTimeout(() => console.log('fake external PR activity sent'), 100);
-          return { id: 'fake-external-review' };
+          return { id: 'fake-pr-open' };
         }
         if (mode === 'notify') {
           assertLink('https://github.com/owner/project/issues/1');
@@ -923,7 +937,9 @@ test("native process broadcasts an external PR opening and review from determini
   assert.deepEqual(events.prepare("SELECT sequence, status FROM event_inbox ORDER BY sequence").all().map(row => ({ ...row })),
     [{ sequence: 1, status: "ignored" }, { sequence: 2, status: "processed" }, { sequence: 3, status: "processed" },
       { sequence: 4, status: "processed" }, { sequence: 5, status: "processed" }]);
-  // The review comment and its review both announce review 9; the control plane deduplicates them to one Discord post.
+  // Both sources announce review 9. The PR card is edited exactly once.
+  assert.deepEqual(events.prepare("SELECT action, message_id FROM discord_deliveries ORDER BY rowid").all().map(r => [r.action, r.message_id]),
+    [["send", "fake-pr-open"], ["edit", "fake-pr-open"]]);
   assert.deepEqual(events.prepare("SELECT status, count(*) AS count FROM event_pr_broadcasts GROUP BY status ORDER BY status").all().map(row => ({ ...row })),
     [{ status: "sent", count: 3 }, { status: "skipped", count: 1 }]);
   assert.equal(events.prepare("SELECT count(*) AS count FROM event_cursors WHERE consumer_id = 'github-events'").get()?.count, 2);
@@ -969,7 +985,10 @@ test("native startup never declares readiness when GitHub denies the required re
   assertNoCredentials(result.stdout, result.stderr);
   assert.equal(result.status, 1, result.stderr || String(result.error));
   assert.match(result.stdout, /fake GitHub token request/);
-  assert.match(result.stderr, /^无法取得 GitHub App 只读凭据\s*$/);
+  assert.match(result.stderr, /^[^\r\n]+\n$/);
+  const entry = JSON.parse(result.stderr);
+  assert.deepEqual(entry, { ts: new Date(entry.ts).toISOString(), releaseSha: readRuntimeRelease().sha,
+    level: "error", component: "discord_bot", errorKey: "startup", error: "Error", message: "无法取得 GitHub App 只读凭据", suppressed: 0 });
   assert.doesNotMatch(result.stdout, /discord-project-bot ready/);
 });
 

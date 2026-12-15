@@ -1,3 +1,4 @@
+import { issueReferences } from "./object_graph.ts";
 import { githubLogin, isSequence, jsonObject, validReleaseTag, type EventPointer } from "./relay/pointer.ts";
 import { isGitHubAuthorLogin, stableKey, type GitHubAuthor, type ObjectRef, type ObjectState, type ReadObject, type Workflow } from "./durable_v2_types.ts";
 import type { WorkflowV2 } from "./native_config.ts";
@@ -284,19 +285,32 @@ export function createGitHubApprovalLifecycleReader(fetchRepository: typeof fetc
   };
 }
 
+type RelatedPullRequest = { number: number; snapshot?: { title: string | null; state: "open" | "closed"; draft: boolean; merged: boolean; updatedAt: string } };
 export type ReadRelatedPullRequest = (issue: ObjectRef, number: number, workflow: Workflow, signal?: AbortSignal) => Promise<boolean>;
 
-export function createGitHubRelatedPullRequestReader(fetchRepository: typeof fetch): ReadRelatedPullRequest {
-  return async (issue, number, workflow, signal) => {
+export function createGitHubRelatedPullRequestReader(fetchRepository: typeof fetch) {
+  const list = async (issue: ObjectRef, workflow: Pick<Workflow, "repository">, signal?: AbortSignal) => {
     const repository = `https://api.github.com/repos/${workflow.repository}`;
     const path = `${repository}/issues/${issue.object.number}/timeline`;
-    const related = await timelineIncludes(fetchRepository, path, (event) => {
+    const related = new Map<number, RelatedPullRequest>();
+    await timelineIncludes(fetchRepository, path, (event) => {
       const source = jsonObject(jsonObject(event.source)?.issue);
-      return event.event === "cross-referenced" && source?.number === number && jsonObject(source.pull_request) !== undefined &&
-        typeof source.repository_url === "string" && source.repository_url.toLowerCase() === repository;
+      const pr = jsonObject(source?.pull_request);
+      if (event.event !== "cross-referenced" || typeof source?.number !== "number" || !Number.isSafeInteger(source.number) ||
+        source.number < 1 || !pr || typeof source.repository_url !== "string" || source.repository_url.toLowerCase() !== repository.toLowerCase()) return false;
+      const entry: RelatedPullRequest = { number: source.number };
+      if ((source.state === "open" || source.state === "closed") && typeof source.updated_at === "string" && Number.isFinite(Date.parse(source.updated_at))) {
+        entry.snapshot = { title: textOrNull(source.title), state: source.state, updatedAt: source.updated_at,
+          draft: source.draft === true, merged: typeof pr.merged_at === "string" };
+      }
+      related.set(source.number, entry);
+      return false;
     }, signal);
-    return related === true;
+    return [...related.values()];
   };
+  const includes: ReadRelatedPullRequest = async (issue, number, workflow, signal) =>
+    (await list(issue, workflow, signal)).some(pr => pr.number === number);
+  return Object.assign(includes, { list });
 }
 
 export type ReadIssueFields = (ref: ObjectRef, source: Workflow["issue"]["stageSource"], signal?: AbortSignal) =>
@@ -376,7 +390,8 @@ export function createGitHubObjectReader(fetchRepository: typeof fetch, readIssu
       const scopeFingerprint = stableKey(textOrNull(pr.title), textOrNull(pr.body), textOrNull(baseRef));
       const author = readAuthor(pr.user);
       const mergedBy = pr.merged_by == null ? undefined : readAuthor(pr.merged_by) ?? null;
-      return { kind, title: textOrNull(pr.title), state: pr.state, headSha, ...(typeof headRef === "string" && headRef.trim() ? { headRef } : {}), ...(typeof baseRef === "string" && { baseRef }), draft: pr.draft, merged: pr.merged,
+      const refs = issueReferences([textOrNull(pr.title), textOrNull(pr.body)].join("\n"));
+      return { kind, ...(refs.length && { issueReferences: refs }), title: textOrNull(pr.title), state: pr.state, headSha, ...(typeof headRef === "string" && headRef.trim() ? { headRef } : {}), ...(typeof baseRef === "string" && { baseRef }), draft: pr.draft, merged: pr.merged,
         closedAt: pr.closed_at, updatedAt: pr.updated_at,
         ...(author && { author }), ...(mergedBy !== undefined && { mergedBy }), ...(includeApprovalScope && { scopeFingerprint }) };
     }

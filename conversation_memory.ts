@@ -64,6 +64,7 @@ const handoffLabels: Record<HandoffEventRecord["kind"], string> = {
   gate_opened: "等待确认",
   gate_decided: "确认已处理",
   lease_closed: "租约已关闭",
+  github_digest: "GitHub 动态摘要",
   late_github_event: "迟到的 GitHub 事件",
 };
 
@@ -125,7 +126,7 @@ type ReadBucket = (bucketId: string) => { channelId: string; repo: string | null
 
 function admitsHandoff(input: SyncBucketInput, event: HandoffEventRecord, payload: ReturnType<typeof readHandoffPayload>, readBucket?: ReadBucket): boolean {
   if (input.repo === undefined) return true;
-  if (event.kind === "late_github_event") {
+  if (event.kind === "late_github_event" || event.kind === "github_digest") {
     if (payload?.targetRepo !== undefined) return payload.targetRepo === input.repo;
     if (typeof payload?.bucketId === "string") {
       const origin = readBucket?.(payload.bucketId);
@@ -330,9 +331,9 @@ export async function openConversationMemory({ statePath, models, model, instruc
             revision: channel.activeBucketRevision ?? 1 }, date, revision)) return "stale" as const;
           const floor = Math.max(sync.syncedHandoffSeq, channel.syncedHandoffSeq);
           if (event.handoffSeq <= floor) return "skipped" as const;
-          const payload = event.kind === "late_github_event" || event.kind === "gate_opened" ? readHandoffPayload(event) : undefined;
+          const payload = event.kind === "late_github_event" || event.kind === "github_digest" || event.kind === "gate_opened" ? readHandoffPayload(event) : undefined;
           const eligible = admitsHandoff(input, event, payload, readBucket);
-          const delivery = eligible && event.kind === "late_github_event" && typeof payload?.deliveryId === "string" && payload.deliveryId
+          const delivery = eligible && (event.kind === "late_github_event" || event.kind === "github_digest") && typeof payload?.deliveryId === "string" && payload.deliveryId
             ? await tx.doc(GitHubDeliveryDoc, JSON.stringify([scope, payload.deliveryId]), null) : undefined;
           const admit = eligible && !delivery?.admitted;
           // Pi Durable requires all document reads before the transaction's sole admission.

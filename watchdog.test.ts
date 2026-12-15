@@ -8,6 +8,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { ControlPolicy } from "./policy_provider.ts";
 import { Watchdog, type Anomaly, type WatchedState } from "./watchdog.ts";
+import { createRuntimeLog } from "./runtime_log.ts";
 import { herdrTerminalName } from "./herdr_inventory.ts";
 
 const base = { knownSecrets: ["watchdog-secret-value"] } as unknown as ControlPolicy;
@@ -78,6 +79,48 @@ test("reportOnce runs lease maintenance hooks; a throwing hook records an error 
 });
 
 const quiet = { relayCursor: () => undefined, discordReady: () => true, hcExec: async () => '{"terminals":[]}' };
+
+test("runtime warnings include context, suppress retry storms and back off independently by component and key", () => {
+  const lines: string[] = [];
+  let now = 0;
+  const log = createRuntimeLog("abc1234", () => now, line => lines.push(line));
+  const context = { component: "herdr_executor", errorKey: "cleanup", workId: "w1", channelId: "12", repo: "owner/project" };
+  for (let i = 0; i < 5000; i++) log("retry", new Error("sensitive"), context);
+  assert.equal(lines.length, 1);
+  assert.deepEqual(JSON.parse(lines[0]!), { ...context, ts: new Date(0).toISOString(), releaseSha: "abc1234", level: "error",
+    message: "retry", error: "Error", suppressed: 0 });
+  log("retry", undefined, { ...context, component: "event_bus" });
+  log("retry", undefined, { ...context, errorKey: "snapshot" });
+  assert.equal(lines.length, 3);
+  now = 60_000;
+  log("retry", undefined, context);
+  assert.equal(JSON.parse(lines.at(-1)!).suppressed, 4999);
+  now = 120_000;
+  log("retry", undefined, context);
+  assert.equal(lines.length, 4);
+  now = 180_000;
+  log("retry", undefined, context);
+  assert.equal(lines.length, 5);
+});
+
+test("a recoverable idle lease no longer expects an ephemeral terminal between steps", async () => {
+  const now = Date.now();
+  const idle = { ...work("idle", hour, now, { status: "idle_warm", herdrAddress: "t1" }), piSessionId: "durable" };
+  const watchdog = new Watchdog({ ...quiet, now: () => now });
+  assert.deepEqual(await watchdog.checkOnce([idle], []), []);
+  assert.deepEqual((await watchdog.checkOnce([{ ...idle, status: "running" }], [])).map(item => item.kind), ["herdr_dead"]);
+});
+
+test("only blocked work with an open gate is exempt from timeout friction", async () => {
+  const now = Date.parse("2026-03-01T00:00:00.000Z");
+  const s = state([work("waiting", 3 * hour, now, { status: "blocked" }), work("stalled", 3 * hour, now),
+    work("resuming", 3 * hour, now, { status: "blocked" })]);
+  const watchdog = new Watchdog({ ...quiet, now: () => now });
+  const found = await watchdog.reportOnce(base, { ...s.watched, listOpenGates: () => [{ workId: "waiting" }] });
+  assert.deepEqual(found.map(item => item.key), ["work_timeout:stalled", "work_timeout:resuming"]);
+  assert.deepEqual(s.frictions.map(item => item.kind), ["work_timeout", "work_timeout"]);
+  assert.deepEqual((await watchdog.reportOnce(base, s.watched)).map(item => item.key), ["work_timeout:waiting"]);
+});
 
 test("one pass reports each anomaly kind from read-only state", async () => {
   const now = Date.parse("2026-03-01T00:00:00.000Z");

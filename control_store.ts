@@ -1,3 +1,4 @@
+import { ObjectGraphStore } from "./object_graph.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -19,6 +20,7 @@ export const handoffEventKinds = [
   "step_failed",
   "lease_closed",
   "late_github_event",
+  "github_digest",
 ] as const;
 export const gateStatuses = ["open", "approved", "rejected", "expired", "superseded"] as const;
 export const effectStatuses = ["pending", "committed", "unknown", "failed", "reconciled"] as const;
@@ -36,7 +38,9 @@ export type GateStatus = typeof gateStatuses[number];
 export type EffectStatus = typeof effectStatuses[number];
 export type FrictionKind = typeof frictionKinds[number];
 
+export type WorkMode = "coding" | "review" | "research";
 export interface WorkRecord {
+  mode: WorkMode;
   workId: string;
   repo: string;
   channelId: string;
@@ -96,6 +100,12 @@ export interface BucketHistoryMatch extends BucketTurnRecord {
   bucketDate: string;
 }
 
+export const deliveryReadinessValues = ["local_unpushed", "pushed_no_pr", "pr_open", "ready_to_close"] as const;
+export type DeliveryReadiness = typeof deliveryReadinessValues[number];
+export type LinkedObject = { kind: "issue" | "pull_request"; number: number; relation: string };
+export type CloseDisposition = "complete_clean" | "handoff_preserve" | "discard_unpushed";
+export type CloseActor = { actorId: string; triggerSource: "button" | "slash_command" | "tool" | "auto" };
+
 export interface WorkStepRecord {
   workId: string;
   stepSeq: number;
@@ -106,6 +116,9 @@ export interface WorkStepRecord {
   outcomeStatus: StepOutcomeStatus | null;
   summaryRedacted: string | null;
   artifactsJson: string | null;
+  deliveryReadiness: DeliveryReadiness | null;
+  pendingActions: string[];
+  linkedObjects: LinkedObject[];
   createdAt: string;
   settledAt: string | null;
 }
@@ -308,6 +321,7 @@ export const retiredTables = [
 const legacyWorkDisposition: Record<string, TerminalWorkStatus> = { handed_off: "handed_off", stopped: "stopped" };
 
 export interface ControlStoreOptions {
+  maxAuxiliaryPerChannel?: number;
   now?: () => number;
   /** Database file name inside the state directory; only test fixtures that own a directory choose another. */
   filename?: string;
@@ -318,6 +332,8 @@ export interface ControlStoreOptions {
 export class ControlStore {
   readonly db: DatabaseSync;
   readonly lock: WorkLock;
+  readonly graph: ObjectGraphStore;
+  readonly maxAuxiliaryPerChannel: number;
   private readonly now: () => number;
   private readonly secrets: () => readonly string[];
   private closed = false;
@@ -327,6 +343,9 @@ export class ControlStore {
     this.now = options.now ?? Date.now;
     this.secrets = options.knownSecrets ?? (() => []);
     this.lock = options.lock ?? new WorkLock();
+    this.graph = new ObjectGraphStore(this, this.secrets);
+    this.maxAuxiliaryPerChannel = options.maxAuxiliaryPerChannel ?? 2;
+    if (!Number.isSafeInteger(this.maxAuxiliaryPerChannel) || this.maxAuxiliaryPerChannel < 0) throw new Error("invalid_auxiliary_limit");
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(join(stateDir, options.filename ?? "events.sqlite3"));
     try {
@@ -454,6 +473,35 @@ export class ControlStore {
     }
     this.db.exec(ControlStore.worksTableSql);
     const workColumns = this.columns("works");
+    if (!workColumns.has("mode")) this.db.exec("ALTER TABLE works ADD COLUMN mode TEXT NOT NULL DEFAULT 'coding' CHECK(mode IN ('coding','review','research'))");
+    if (!workColumns.has("is_deployment")) this.db.exec(`
+      ALTER TABLE works ADD COLUMN is_deployment INTEGER NOT NULL DEFAULT 0;
+      UPDATE works SET is_deployment=1 WHERE work_id LIKE 'deploy-%';
+    `);
+    const handoffSql = this.db.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='handoff_events'").get()?.sql;
+    const upgradeHandoff = handoffSql && !String(handoffSql).includes("'github_digest'");
+    if (upgradeHandoff) this.db.exec("ALTER TABLE handoff_events RENAME TO handoff_before_digest; DROP INDEX IF EXISTS handoff_events_channel_seq");
+    const backfillLinks = !this.tableExists("object_links");
+    this.graph.migrate();
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS notification_digests (
+        channel_id TEXT NOT NULL, repo TEXT NOT NULL, object_kind TEXT NOT NULL, object_number INTEGER NOT NULL,
+        window_id TEXT NOT NULL, discord_message_id TEXT, event_count INTEGER NOT NULL, entries_json TEXT NOT NULL,
+        latest_comment_id INTEGER, window_started_at INTEGER NOT NULL, last_event_at INTEGER NOT NULL,
+        memory_synced_at INTEGER, status TEXT NOT NULL,
+        PRIMARY KEY(channel_id,repo,object_kind,object_number,window_id)
+      ) STRICT;
+      CREATE UNIQUE INDEX IF NOT EXISTS active_digest ON notification_digests(channel_id,repo,object_kind,object_number) WHERE status='active';
+      CREATE TABLE IF NOT EXISTS discord_deliveries (
+        delivery_key TEXT PRIMARY KEY, event_id TEXT NOT NULL, channel_id TEXT NOT NULL, message_id TEXT NOT NULL,
+        kind TEXT NOT NULL, action TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS delivery_event ON discord_deliveries(event_id);
+      CREATE TABLE IF NOT EXISTS github_agent_queue (
+        event_id TEXT PRIMARY KEY, object_key TEXT NOT NULL, due_at INTEGER NOT NULL, event_json TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS agent_object ON github_agent_queue(object_key,due_at);
+    `);
     if (!workColumns.has("last_card_message_id")) this.db.exec("ALTER TABLE works ADD COLUMN last_card_message_id TEXT");
     if (!workColumns.has("last_card_step_seq")) this.db.exec("ALTER TABLE works ADD COLUMN last_card_step_seq INTEGER");
     this.db.exec(`
@@ -593,23 +641,52 @@ export class ControlStore {
         settled_at TEXT,
         PRIMARY KEY (work_id, step_seq)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS lease_audit_log (
+        audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        work_id TEXT NOT NULL REFERENCES works(work_id),
+        repo TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        trigger_source TEXT NOT NULL,
+        disposition TEXT NOT NULL,
+        worktree_state TEXT NOT NULL,
+        details_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS lease_audit_work ON lease_audit_log(work_id, audit_id);
       CREATE TABLE IF NOT EXISTS handoff_events (
         handoff_seq INTEGER PRIMARY KEY AUTOINCREMENT,
         channel_id TEXT NOT NULL,
         repo TEXT,
         work_id TEXT REFERENCES works(work_id),
         step_seq INTEGER,
-        kind TEXT NOT NULL CHECK (kind IN ('step_completed', 'gate_opened', 'gate_decided', 'step_failed', 'lease_closed', 'late_github_event')),
+        kind TEXT NOT NULL CHECK (kind IN ('step_completed', 'gate_opened', 'gate_decided', 'step_failed', 'lease_closed', 'late_github_event', 'github_digest')),
         payload_redacted TEXT NOT NULL,
         created_at TEXT NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS handoff_events_channel_seq ON handoff_events(channel_id, handoff_seq ASC);
     `);
+    if (upgradeHandoff) this.db.exec(`
+      INSERT INTO handoff_events (handoff_seq,channel_id,repo,work_id,step_seq,kind,payload_redacted,created_at)
+        SELECT handoff_seq,channel_id,repo,work_id,step_seq,kind,payload_redacted,created_at FROM handoff_before_digest;
+      DROP TABLE handoff_before_digest;
+    `);
+    const stepColumns = this.columns("work_steps");
+    for (const name of ["delivery_readiness", "pending_actions_json", "linked_objects_json"]) {
+      if (!stepColumns.has(name)) this.db.exec(`ALTER TABLE work_steps ADD COLUMN ${name} TEXT`);
+    }
     if (!this.columns("gates").has("details_json")) this.db.exec("ALTER TABLE gates ADD COLUMN details_json TEXT");
     if (!this.columns("gates").has("options_json")) this.db.exec("ALTER TABLE gates ADD COLUMN options_json TEXT");
     if (!this.columns("gates").has("decision_option")) this.db.exec("ALTER TABLE gates ADD COLUMN decision_option TEXT");
     if (!this.columns("effects").has("approval_ref")) this.db.exec("ALTER TABLE effects ADD COLUMN approval_ref TEXT");
     this.importLegacyRows(now);
+    if (backfillLinks) {
+      for (const row of this.db.prepare(`SELECT repo, work_id, linked_objects_json FROM work_steps JOIN works USING(work_id)
+        WHERE settled_at IS NOT NULL AND linked_objects_json IS NOT NULL AND linked_objects_json <> '[]'`).all()) {
+        this.graph.linkWork(String(row.repo), String(row.work_id), JSON.parse(String(row.linked_objects_json)), "receipt");
+      }
+    }
     // Existing thin ledgers may already contain objectives written before write-boundary redaction.
     if (this.getRuntimeMeta("objective_redaction_v1") !== true) {
       const secrets = this.knownSecrets();
@@ -739,7 +816,7 @@ export class ControlStore {
     return {
       workId: String(row.work_id), repo: String(row.repo), channelId: String(row.channel_id),
       threadId: row.thread_id === null ? null : String(row.thread_id), requesterId: row.requester_id === null ? null : String(row.requester_id),
-      objective: String(row.objective), status: String(row.status) as LeaseStatus,
+      mode: row.mode as WorkMode, objective: String(row.objective), status: String(row.status) as LeaseStatus,
       herdrAddress: row.herdr_address === null ? null : String(row.herdr_address),
       worktreePath: row.worktree_path === null ? null : String(row.worktree_path),
       branchName: row.branch_name === null ? null : String(row.branch_name), taskPath: row.task_path === null ? null : String(row.task_path),
@@ -767,33 +844,52 @@ export class ControlStore {
    * New coding leases must use `createChannelLease()` (or pass `singleChannelLease: true`)
    * to enforce at most one unsettled non-deploy lease per channel.
    */
-  createWork(input: { workId: string; repo: string; channelId: string; threadId?: string | null; requesterId?: string | null; objective: string; piSessionId?: string | null; singleChannelLease?: boolean }): WorkRecord {
+  createWork(input: { workId: string; repo: string; channelId: string; threadId?: string | null; requesterId?: string | null; objective: string; piSessionId?: string | null; mode?: WorkMode; deployment?: boolean; singleChannelLease?: boolean }): WorkRecord {
     if (!workIdPattern.test(input.workId)) throw new Error("invalid_work_id");
     return this.atomic(() => {
-      if (input.singleChannelLease && !input.workId.startsWith("deploy-")) {
+      const mode = input.mode ?? "coding";
+      // Old deployment journals only carry a reserved ID. New deployments opt out explicitly.
+      const deployment = input.deployment ?? (!input.mode && !input.singleChannelLease && input.workId.startsWith("deploy-"));
+      if (!deployment && mode !== "coding" && this.auxiliaryCount(input.channelId) >= this.maxAuxiliaryPerChannel) {
+        throw new Error("channel_auxiliary_limit");
+      }
+      if (!deployment && mode === "coding" && (input.singleChannelLease || input.mode)) {
         const unsettled = this.findUnsettledChannelLease(input.channelId);
         if (unsettled) throw new Error(`channel_lease_already_exists:${unsettled.workId}`);
       }
       const now = this.timestamp();
-      this.db.prepare(`INSERT INTO works (work_id, repo, channel_id, thread_id, requester_id, objective, status, pi_session_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)`)
+      this.db.prepare(`INSERT INTO works (work_id, repo, channel_id, thread_id, requester_id, objective, status, pi_session_id, created_at, updated_at, mode, is_deployment)
+        VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)`)
         .run(input.workId, input.repo, input.channelId, input.threadId ?? null, input.requesterId ?? null,
-          redactOutbound(input.objective, this.knownSecrets()), input.piSessionId ?? null, now, now);
+          redactOutbound(input.objective, this.knownSecrets()), input.piSessionId ?? null, now, now, mode, Number(deployment));
       return this.selectWork(input.workId)!;
     });
   }
 
-  /** Creates a coding lease while enforcing at most one unsettled non-deploy lease per channel. */
-  createChannelLease(input: { workId: string; repo: string; channelId: string; threadId?: string | null; requesterId?: string | null; objective: string; piSessionId?: string | null }): WorkRecord {
-    return this.createWork({ ...input, singleChannelLease: true });
+  channelBlockedByOtherRepo(channelId: string, repo: string) {
+    return !!this.db.prepare(`SELECT 1 FROM works WHERE channel_id=? AND repo<>? AND is_deployment=0
+      AND status IN ('running','blocked','idle_warm','hibernated') LIMIT 1`).get(channelId, repo);
   }
 
-  /** Returns the active/idle_warm/hibernated coding lease for a channel, excluding manual `deploy-*` records. */
+  auxiliaryCount(channelId: string) {
+    return Number(this.db.prepare(`SELECT count(*) AS n FROM works WHERE channel_id=? AND mode IN ('review','research')
+      AND status IN ('running','blocked','idle_warm','hibernated') AND is_deployment=0`).get(channelId)!.n);
+  }
+
+  /** Claim the coding slot or one of the bounded auxiliary slots in a write transaction. */
+  createChannelLease(input: { mode?: WorkMode; workId: string; repo: string; channelId: string; threadId?: string | null; requesterId?: string | null; objective: string; piSessionId?: string | null }): WorkRecord {
+    return this.createWork({ ...input, singleChannelLease: true, deployment: false });
+  }
+
+  listUnsettledChannelLeases(channelId: string): WorkRecord[] {
+    return this.db.prepare(`SELECT * FROM works WHERE channel_id=? AND is_deployment=0
+      AND status IN ('running','blocked','idle_warm','hibernated') ORDER BY created_at DESC, work_id DESC`)
+      .all(channelId).map(row => this.rowToWork(row));
+  }
+
+  /** Only coding steps implicitly resume an existing lease. Closing must consider every mode. */
   findUnsettledChannelLease(channelId: string): WorkRecord | undefined {
-    const row = this.db.prepare(`SELECT * FROM works
-      WHERE channel_id = ? AND status IN ('running', 'blocked', 'idle_warm', 'hibernated') AND work_id NOT LIKE 'deploy-%'
-      ORDER BY created_at DESC, work_id DESC LIMIT 1`).get(channelId) as Record<string, unknown> | undefined;
-    return row && this.rowToWork(row);
+    return this.listUnsettledChannelLeases(channelId).find(work => work.mode === "coding");
   }
 
   getWork(workId: string): WorkRecord | undefined { return this.selectWork(workId); }
@@ -1456,6 +1552,18 @@ export class ControlStore {
     return rows.map(row => ({ ...this.rowToBucketTurn(row), bucketDate: String(row.bucket_date) }));
   }
 
+  recordLeaseAudit(work: WorkRecord, input: CloseActor & {
+    action: "close" | "handoff" | "discard" | "blocked" | "stop";
+    disposition: CloseDisposition | "stop_preserve";
+    worktreeState: "clean" | "dirty_or_ahead" | "unavailable" | "removed";
+    details?: unknown;
+  }): void {
+    this.db.prepare(`INSERT INTO lease_audit_log
+      (work_id, repo, channel_id, action, actor_id, trigger_source, disposition, worktree_state, details_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(work.workId, work.repo, work.channelId, input.action, input.actorId,
+      input.triggerSource, input.disposition, input.worktreeState, JSON.stringify(redactObject(input.details ?? {}, this.knownSecrets())), this.timestamp());
+  }
+
   // ----- work_steps (stepped execution receipts) -----
 
   private rowToWorkStep(row: Record<string, unknown>): WorkStepRecord {
@@ -1469,6 +1577,9 @@ export class ControlStore {
       outcomeStatus: row.outcome_status === null ? null : String(row.outcome_status) as StepOutcomeStatus,
       summaryRedacted: row.summary_redacted === null ? null : String(row.summary_redacted),
       artifactsJson: row.artifacts_json === null ? null : String(row.artifacts_json),
+      deliveryReadiness: row.delivery_readiness as DeliveryReadiness | null,
+      pendingActions: JSON.parse(String(row.pending_actions_json ?? "[]")),
+      linkedObjects: JSON.parse(String(row.linked_objects_json ?? "[]")),
       createdAt: String(row.created_at),
       settledAt: row.settled_at === null ? null : String(row.settled_at),
     };
@@ -1531,6 +1642,9 @@ export class ControlStore {
     outcomeStatus: StepOutcomeStatus;
     summary?: string | null;
     artifacts?: unknown;
+    deliveryReadiness?: DeliveryReadiness;
+    pendingActions?: readonly string[];
+    linkedObjects?: readonly LinkedObject[];
     deliveryState?: "settled" | "failed";
   }): { step: WorkStepRecord; settled: boolean } {
     return this.atomic(() => {
@@ -1545,9 +1659,13 @@ export class ControlStore {
       const artifactsJson = input.artifacts === undefined ? null : JSON.stringify(redactObject(input.artifacts, secrets));
       const deliveryState = input.deliveryState ?? "settled";
       this.db.prepare(`UPDATE work_steps
-        SET delivery_state = ?, outcome_status = ?, summary_redacted = ?, artifacts_json = ?, settled_at = ?
+        SET delivery_state = ?, outcome_status = ?, summary_redacted = ?, artifacts_json = ?, settled_at = ?,
+          delivery_readiness = ?, pending_actions_json = ?, linked_objects_json = ?
         WHERE work_id = ? AND step_seq = ? AND settled_at IS NULL`)
-        .run(deliveryState, input.outcomeStatus, summaryRedacted, artifactsJson, now, input.workId, input.stepSeq);
+        .run(deliveryState, input.outcomeStatus, summaryRedacted, artifactsJson, now, input.deliveryReadiness ?? null,
+          JSON.stringify(redactObject(input.pendingActions ?? [], secrets)), JSON.stringify(redactObject(input.linkedObjects ?? [], secrets)),
+          input.workId, input.stepSeq);
+      if (input.linkedObjects?.length) this.graph.linkWork(this.selectWork(input.workId)!.repo, input.workId, input.linkedObjects, "receipt");
       const workRow = this.db.prepare("SELECT consumed_step_seq FROM works WHERE work_id = ?")
         .get(input.workId) as { consumed_step_seq: number };
       let consumed = Number(workRow.consumed_step_seq ?? 0);
